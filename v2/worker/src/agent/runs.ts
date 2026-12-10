@@ -484,8 +484,9 @@ async function respondToAsyncInput(t: Agent, callId: string, body: Parameters<ty
  * calls, or a spent budget refused their delivery) go in front of the run's prompt, results before the user's text.
  * They are marked delivered once pi takes the prompt (`executeRun`). Writes nothing when there are none.
  */
-function promptWithLateResults(t: Agent, runId: string, prompt: string, owner: { actor: string | null; keyScope: string | null }): string {
-  if (!asyncCallsExist(t)) return prompt;
+function promptWithLateResults(t: Agent, runId: string, prompt: string, owner: { actor: string | null; keyScope: string | null }, idempotencyKey: string | null): string {
+  // A delivery run carries its own batch, bounded and in answer order (agent/async-tools.ts): it takes no more.
+  if (idempotencyKey?.startsWith(DELIVERY_KEY_PREFIX) || !asyncCallsExist(t)) return prompt;
   // Only results of the run's own actor and key scope (agent/async-tools.ts delivers the others in runs of theirs).
   const taken = takeForRun(t.ctx.storage.sql, runId, owner);
   return taken.length > 0 ? withLateResults(prompt, formatLateResults(taken, formatCustomToolOutput)) : prompt;
@@ -682,7 +683,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         runId,
         idempotencyKey,
         whileRunning,
-        promptWithLateResults(t, runId, prompt, { actor: actor ?? null, keyScope }),
+        promptWithLateResults(t, runId, prompt, { actor: actor ?? null, keyScope }, idempotencyKey),
         body.outputSchema ? JSON.stringify(body.outputSchema) : null,
         JSON.stringify(emptyUsage()),
         maxSteps,
@@ -930,7 +931,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       runId,
       idempotencyKey,
       whileRunning,
-      promptWithLateResults(t, runId, prompt, { actor: actor ?? null, keyScope }),
+      promptWithLateResults(t, runId, prompt, { actor: actor ?? null, keyScope }, idempotencyKey),
       body.outputSchema ? JSON.stringify(body.outputSchema) : null,
       JSON.stringify(emptyUsage()),
       maxSteps,

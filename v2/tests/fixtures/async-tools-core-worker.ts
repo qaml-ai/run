@@ -1,8 +1,7 @@
 import base, { AgentDO as BaseAgentDO } from "./alarm-jobs-worker.ts";
-import { settleAsyncDeliveries } from "../../worker/src/agent/async-tools.ts";
-import { adoptInTx } from "../../worker/src/pi/engine-run-tracker.ts";
+import { deliverLateResults, settleAsyncDeliveries } from "../../worker/src/agent/async-tools.ts";
 import { CamelRunUserEntry } from "../../worker/src/pi/migrate.ts";
-import { emptyUsage, type Env, type StartRunHints, type StartRunInput } from "../../worker/src/types.ts";
+import { type Env, type StartRunHints, type StartRunInput } from "../../worker/src/types.ts";
 export * from "./alarm-jobs-worker.ts";
 
 type FailMode = "off" | "once" | "always";
@@ -10,7 +9,6 @@ type FailMode = "off" | "once" | "always";
 /** The AgentDO with test hooks for async client tool calls (agent/async-tools.ts), driven over `/test-async`. */
 export class AgentDO extends BaseAgentDO {
   private failDelivery: FailMode = "off";
-  private failSteer: FailMode = "off";
   private periodicAtDelivery: number | null = null;
 
   testAsyncRows() {
@@ -28,20 +26,6 @@ export class AgentDO extends BaseAgentDO {
   /** An async delivery's `startRun` (a queued delivery) throws: once, every time, or not. */
   testFailDelivery(mode: FailMode): void {
     this.failDelivery = mode;
-  }
-
-  /** An async delivery's steer throws before pi takes it: once, every time, or not. */
-  testFailSteer(mode: FailMode): void {
-    this.failSteer = mode;
-    const engine = (this as unknown as { ensurePiEngine(): { steerActiveRun: (...a: unknown[]) => Promise<void>; __steer?: (...a: unknown[]) => Promise<void> } }).ensurePiEngine();
-    engine.__steer ??= engine.steerActiveRun.bind(engine);
-    engine.steerActiveRun = async (...a: unknown[]) => {
-      if (this.failSteer !== "off" && a[3] !== undefined) {
-        if (this.failSteer === "once") this.failSteer = "off";
-        throw new Error("test: steer cut off");
-      }
-      return engine.__steer!(...a);
-    };
   }
 
   /** When `camelrun:periodic` was due at the moment the last async delivery called `startRun`. */
@@ -87,38 +71,14 @@ export class AgentDO extends BaseAgentDO {
     (this as unknown as { mayHaveAsyncToolCalls: boolean }).mayHaveAsyncToolCalls = true;
   }
 
-  /**
-   * The takeover's SQL on its own (pi/engine-run-tracker.ts adoptInTx), against two rows made here: a settling run
-   * with a model, key scope, session budget, spend limit and BYOK usage, and the steer row that takes over.
-   */
-  testAdoptInTx(steerStatus: string) {
-    const sql = this.ctx.storage.sql;
-    const now = Date.now();
-    sql.exec(
-      `INSERT INTO runs (id, status, prompt, usage_json, started_at, billing_model, billing_key_scope, spend_limit_usd, session_budget_usd)
-         VALUES ('run_settle', 'running', 'p', '{}', ?1, 'mock/strong', 'scope-x', 2, 7)`,
-      now,
-    );
-    sql.exec(
-      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, batched_into, usage_json, started_at, ended_at, settlement_enqueued_at)
-         VALUES ('run_steer', 'async:dt', ?1, 'steer', 'r', 'run_settle', '{}', ?2, ?2, ?2)`,
-      steerStatus, now,
-    );
-    const settling = {
-      runId: "run_settle",
-      adoptRunId: "run_steer",
-      followOnUsage: { ...emptyUsage(), byok: true, costUsd: 0.25, outputTokens: 9 },
-      nextRunEntryId: 42 as never,
-      billingModel: "mock/strong",
-      billingKeyScope: "scope-x",
-      spendLimitUsd: 2,
-      usage: { ...emptyUsage(), byok: true, costUsd: 0.5 },
-      delegatedCostUsd: 0.25,
-    };
-    const adopted = this.ctx.storage.transactionSync(() => adoptInTx(sql, settling, now));
-    const row = sql.exec(`SELECT * FROM runs WHERE id = 'run_steer'`).toArray()[0];
-    sql.exec(`DELETE FROM runs WHERE id IN ('run_settle', 'run_steer')`);
-    return { adopted, row };
+  /** Every claimed, undelivered batch back to unclaimed (as a refused delivery leaves it). */
+  testReleaseAll(): void {
+    this.ctx.storage.sql.exec(`UPDATE async_tool_calls SET delivery_key = NULL WHERE status = 'answered' AND delivery_key LIKE 'async:%'`);
+  }
+
+  /** `deliverLateResults` now, as an answer calls it. */
+  async testDeliver(): Promise<string | null> {
+    return (await deliverLateResults(this as never))?.id ?? null;
   }
 
   /** `CamelRunUserEntry.data` of every input in pi's transcript, oldest first. */

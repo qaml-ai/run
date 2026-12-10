@@ -3,19 +3,20 @@
 // Delivery is an outbox on the `async_tool_calls` rows:
 // 1. `deliverLateResults` stamps a batch (one owner, at most ASYNC_BATCH_MAX_BYTES) with a key and arms the alarm
 //    before it awaits anything, so an eviction from here on leaves a keyed batch that the sweep finds.
-// 2. The batch becomes one input: a steer into the open turn of the same actor and key scope (pi request id derived
-//    from the key, so a repeat is deduplicated by pi), or a queued run whose idempotency key is the key.
-// 3. Rows become `delivered` only once pi has placed the input in the transcript (`settleAsyncDeliveries`): after a
-//    run's submit, when a run settles, after an abort and on the maintenance tick. A steer pi withdrew (an abort, a
-//    superseded question) releases its rows to the next run's prompt instead.
+// 2. The batch becomes a queued run of its own (the key is its idempotency key), with the owner's actor and key scope
+//    and the session budget. It is never steered into an open turn: a steer that reaches pi while the model gives its
+//    final answer makes pi start a run of its own that camelRun neither tracks nor bills. A result that arrives
+//    mid-run is read by the run queued right behind that turn.
+// 3. Rows become `delivered` only once pi has placed the run's prompt in the transcript (`executeRun`, then
+//    `settleAsyncDeliveries` when a run settles and on the maintenance tick). A run that ends before it submits
+//    releases its rows to the next run's prompt.
 // No `ctx.waitUntil` is relied on for correctness: the alarm and the sweep are the durable path.
 import type { Agent } from "./context.ts";
 import { logEvent } from "../lib/reliable.ts";
 import { randomId } from "../crypto.ts";
-import { ApiError, emptyUsage, type RunRecord } from "../types.ts";
+import { ApiError, type RunRecord } from "../types.ts";
 import {
   answerCall,
-  asyncResultsData,
   claimForDelivery,
   DELIVERY_KEY_PREFIX,
   formatLateResults,
@@ -34,7 +35,6 @@ import {
 } from "../pi/async-tool-calls.ts";
 import { MAX_PARKED_RESULT_BYTES } from "../pi/custom-tool-parks.ts";
 import { formatCustomToolOutput } from "../pi/engine-extensions.ts";
-import { getTenantStub } from "../tenant-rpc.ts";
 import { findSocketForTool } from "./events.ts";
 import { lifetimeRunSpendUsd, materializeRunRecord, materializeRunRecordOrNull, runActor, runOrigin } from "./runs.ts";
 
@@ -69,6 +69,12 @@ function storedAnswerJson(body: NonNullable<AnswerBody>): string {
 
 /** The limits `respondToInput` puts on an answer, in bytes of UTF-8 (a SQLite value holds 2 MiB). */
 function checkAnswer(body: NonNullable<AnswerBody>): string {
+  if (body.approved !== undefined && typeof body.approved !== "boolean") {
+    throw new ApiError(400, "invalid_approval", "`approved` must be a boolean");
+  }
+  if (body.message !== undefined && body.approved !== false) {
+    throw new ApiError(400, "invalid_request", "`message` is a reason for a decline: send it with `approved: false`");
+  }
   if (body.message !== undefined && (typeof body.message !== "string" || body.message.length > 4_000)) {
     throw new ApiError(400, "invalid_request", "`message` must be a string of at most 4000 characters");
   }
@@ -159,41 +165,10 @@ function sessionBudgetUsd(t: Agent): number | null {
   return row && Number.isFinite(row.b) ? row.b : null;
 }
 
-/** The pi request id (and `runs` id) of a batch's steer: derived from its key, so a repeat is the same submission. */
-export function steerRunIdFor(key: string): string {
-  return `run_s${key.slice(DELIVERY_KEY_PREFIX.length)}`;
-}
-
-/** The open turn a batch of this owner may join: running, or parked on an input. Null: none (start a run). */
-function steerTarget(t: Agent, owner: AsyncOwner): string | null {
-  const engine = t.ensurePiEngine();
-  if (engine.hasActiveRunningTurn()) {
-    const actor = engine.getActiveActor() ?? null;
-    return t.activeRunId && actor === owner.actor && engine.getActiveKeyScope() === owner.keyScope ? t.activeRunId : null;
-  }
-  const parked = engine.pausedInputRun();
-  return parked && (parked.actor ?? null) === owner.actor && parked.keyScope === owner.keyScope ? parked.runId : null;
-}
-
-async function steerBatch(t: Agent, key: string, rows: AsyncToolCallRow[], owner: AsyncOwner, prompt: string, targetRunId: string): Promise<RunRecord> {
-  const cfg = t.requireConfig();
-  const steerRunId = steerRunIdFor(key);
-  await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(steerRunId);
-  await t.ensurePiEngine().steerActiveRun(prompt, steerRunId, owner.actor ?? undefined, asyncResultsData(rows, formatCustomToolOutput));
-  // The row is written once pi holds the steer: a row without a submission would look like a steer pi withdrew.
-  const now = Date.now();
-  t.ctx.storage.sql.exec(
-    `INSERT OR IGNORE INTO runs (id, idempotency_key, status, while_running, prompt, batched_into, text, usage_json, max_steps, started_at, ended_at, spend_limit_usd, actor, billing_key_scope)
-       VALUES (?1, ?2, 'completed', 'steer', ?3, ?4, '', ?5, 0, ?6, ?6, NULL, ?7, ?8)`,
-    steerRunId, key, prompt, targetRunId, JSON.stringify(emptyUsage()), now, owner.actor, owner.keyScope,
-  );
-  return materializeRunRecord(t, steerRunId);
-}
-
 /**
- * Deliver the answered async results no delivery holds yet, one batch (one owner) at a time: a steer into that
- * owner's open turn, or a new run. With `retryKey`, deliver that claimed batch again under the same key. Returns the
- * first run it started or steered, or null. A refusal releases the batch for the next run's prompt; any other error
+ * Deliver the answered async results no delivery holds yet, one batch (one owner) at a time, each in a queued run of
+ * its own, in answer order. With `retryKey`, deliver that claimed batch again under the same key. Returns the first
+ * run it started, or null. A refusal releases the batch for the next run's prompt; any other error
  * leaves it claimed for the sweep.
  */
 export async function deliverLateResults(t: Agent, retryKey?: string): Promise<RunRecord | null> {
@@ -226,10 +201,8 @@ async function deliverBatch(t: Agent, key: string, rows: AsyncToolCallRow[], own
   const sql = t.ctx.storage.sql;
   const prompt = formatLateResults(rows, formatCustomToolOutput);
   try {
-    const target = steerTarget(t, owner);
-    if (target) return await steerBatch(t, key, rows, owner, prompt, target);
-    // A run of its own, queued behind any open turn. A Managed Agents session budget that is spent starts nothing:
-    // the results stay answered and go into the next run's prompt.
+    // A Managed Agents session budget that is spent starts nothing: the results stay answered and go into the next
+    // run's prompt.
     const budget = sessionBudgetUsd(t);
     if (budget !== null && budget - lifetimeRunSpendUsd(t) <= 0) {
       releaseKey(sql, key);
@@ -290,20 +263,19 @@ export async function settleAsyncDeliveries(t: Agent, opts: { sweep: boolean; no
       const run = key.startsWith(RUN_KEY_PREFIX)
         ? sql.exec<KeyRun>(`SELECT id, status, while_running, batched_into FROM runs WHERE id = ?1`, key.slice(RUN_KEY_PREFIX.length)).toArray()[0]
         : sql.exec<KeyRun>(`SELECT id, status, while_running, batched_into FROM runs WHERE idempotency_key = ?1`, key).toArray()[0];
-      // The pi submission that carries the batch: a steer's own id, a run's id, or the run a follower was batched into.
-      const submissionId = run
-        ? run.while_running === "steer" ? run.id : (run.batched_into ?? run.id)
-        : key.startsWith(DELIVERY_KEY_PREFIX) ? steerRunIdFor(key) : null;
+      // The pi submission that carries the batch: its run's own, or the run it was batched into (a row of an older
+      // release; async runs are not batched now).
+      const submissionId = run ? (run.while_running === "steer" ? run.id : (run.batched_into ?? run.id)) : null;
       const sub = submissionId ? await t.ensurePiEngine().piSubmission(submissionId) : null;
       if (sub?.placed) {
         markDelivered(sql, [key]);
       } else if (sub?.withdrawn || (!sub && run && TERMINAL.has(run.status))) {
-        // pi withdrew it (an abort, a superseded question) or its run ended before submitting: the results wait for
-        // the next run's prompt. No new run here, so a run that keeps failing does not loop.
+        // pi withdrew it or its run ended before submitting: the results wait for the next run's prompt. No new run
+        // here, so a run that keeps failing does not loop.
         releaseKey(sql, key);
         logEvent("async_tool_delivery_released", { runId: run?.id ?? submissionId, status: run?.status ?? "withdrawn" }, { level: "warn" });
       } else if (!sub && !run && opts.sweep && key.startsWith(DELIVERY_KEY_PREFIX)) {
-        // No run and no steer was made for the batch (cut off after its claim): deliver it again, same key.
+        // No run was made for the batch (cut off after its claim): deliver it again, same key.
         await deliverLateResults(t, key);
       } else if (!sub && !run) {
         if (!key.startsWith(DELIVERY_KEY_PREFIX)) releaseKey(sql, key); // its run's insert was rolled back

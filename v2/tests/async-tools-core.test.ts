@@ -12,7 +12,8 @@ import { startTestWorker } from "./helpers/test-worker.ts";
 /**
  * Async client tool calls, the core primitive (`asyncTools: { enabled: true }`, pi/async-tool-calls.ts and
  * agent/async-tools.ts): a client tool answers its round at once with a "running" result, and the client's result
- * (`POST /v2/agents/:id/inputs/:toolCallId`) reaches the model later as a message. Mock model; the fixture
+ * (`POST /v2/agents/:id/inputs/:toolCallId`) reaches the model later as a message, in a queued run of its own. Mock
+ * model; the fixture
  * (`async-tools-core-worker.ts`) reaches the AgentDO for state and fault injection.
  */
 
@@ -218,71 +219,49 @@ test("async client tools: core primitive", { timeout: 420_000 }, async (t) => {
     assert.deepEqual(await respond(agentId, "mcall_nope", "x"), { ok: false, reason: "not_waiting" });
   });
 
-  await t.test("2: a result that arrives mid-run (a slow sibling tool) is steered into the same run", async () => {
-    const agentId = await asyncAgent("async-steer", { tools: [lookup, slow] });
+  await t.test("2: a result that arrives mid-run (a slow sibling tool) is read by a run queued right behind that turn", async () => {
+    const agentId = await asyncAgent("async-midrun", { tools: [lookup, slow] });
     const started = await v2<Run>("POST", `/v2/agents/${agentId}/runs`, { prompt: 'Both [PARALLEL_CALL:lookup {"id":"2"}] [PARALLEL_CALL:slow {}]', wait: false });
     const runId = started.body.id;
     await eventually(async () => (await rows(agentId)).length === 1 && held.length === 1, "the async call and the slow sibling never started");
-    await answer(agentId, (await rows(agentId))[0]!.call_id, "order 2 shipped");
+    const res = await answer(agentId, (await rows(agentId))[0]!.call_id, "order 2 shipped");
+    const delivery = (await deliveryRuns(agentId))[0]!;
+    assert.equal(delivery.id, res.id);
+    assert.equal(delivery.while_running, "queue", "never steered into the open turn");
+    assert.equal(delivery.status, "queued", "waits for the turn");
     assert.equal((await rows(agentId))[0]!.status, "answered", "not delivered before pi placed it");
     releaseHook();
-    const done = await waitRun(agentId, runId);
-    assert.match(done.text, /order 2 shipped/, "the same run read the result after its tool round");
-    const steer = (await deliveryRuns(agentId))[0]!;
-    assert.equal(steer.while_running, "steer");
-    assert.equal(steer.batched_into, runId, "the delivery joined the open run");
-    assert.equal((await runRows(agentId)).filter((r) => r.while_running !== "steer").length, 1, "no second run");
+    const turn = await waitRun(agentId, runId);
+    assert.doesNotMatch(turn.text, /order 2 shipped/);
+    assert.match((await waitRun(agentId, delivery.id)).text, /order 2 shipped/, "the next run reads it");
     await eventually(async () => (await rows(agentId))[0]!.status === "delivered", "never marked delivered");
   });
 
-  await t.test("3: a result during the final answer: one follow-on run, taken over with the run's billing, scope and budget", async () => {
+  await t.test("3: a result during the final answer: one queued run, tracked and billed, and no run of pi's own", async () => {
     const agentId = await asyncAgent("async-final");
     const { callId } = await openCall(agentId, "3", { keyScope: "scope-a" });
-    // A session run with a budget, the same key scope, and its only model call held 2 s: the result arrives while the
-    // model is giving its answer, so pi places the steer at the final boundary and starts the next run from it.
+    // A session run with a budget and the same key scope, whose only model call is held 2 s: the result arrives while
+    // the model is giving its answer. A steer then would make pi start a run camelRun does not track.
     const second = await call<Run>(agentId, "startSessionRun", { prompt: "Think it over [DELAY:2000]", wait: false, keyScope: "scope-a" }, undefined, 5);
     await eventually(async () => (await getRun(agentId, second.id)).status === "running", "the run never started");
     await delay(300);
-    await answer(agentId, callId, "order 3 shipped");
+    const res = await answer(agentId, callId, "order 3 shipped");
     await waitRun(agentId, second.id);
-    let followOn: RunRow | undefined;
-    await eventually(async () => (followOn = (await deliveryRuns(agentId))[0])?.status === "completed" && followOn.batched_into === null,
-      "the follow-on run was never taken over and completed");
+    const done = await waitRun(agentId, res.id);
+    assert.match(done.text, /order 3 shipped/);
     const all = await runRows(agentId);
-    assert.equal((await deliveryRuns(agentId)).length, 1, "exactly one delivery run");
-    assert.equal(all.filter((r) => r.while_running !== "steer").length, 2, "no other run");
-    const secondRow = all.find((r) => r.id === second.id)!;
-    assert.doesNotMatch(secondRow.text, /order 3 shipped/, "the steered run had already answered");
-    assert.match(followOn!.text, /order 3 shipped/, "the follow-on run's answer is on its row");
-    // The mock reports no tokens, only a cost: a run that tracked no model call has none.
-    const usage = JSON.parse(followOn!.usage_json) as { costUsd: number };
-    assert.ok(usage.costUsd > 0, `the follow-on run's model call is billed to its row: ${followOn!.usage_json}`);
-    assert.ok((JSON.parse(secondRow.usage_json) as { costUsd: number }).costUsd > 0, "the steered run billed its own response");
-    assert.equal(followOn!.billing_key_scope, "scope-a");
-    assert.equal(followOn!.billing_model, secondRow.billing_model);
-    assert.equal(followOn!.session_budget_usd, 5, "the session budget carries over");
-    assert.ok(followOn!.spend_limit_usd !== null && followOn!.spend_limit_usd <= 5, "what is left of the spend limit");
-    assert.ok(followOn!.settlement_enqueued_at !== null, "the adopted run's charge is owed");
-    await eventually(async () => (await rows(agentId)).find((r) => r.call_id === callId)!.status === "delivered", "never marked delivered");
-  });
-
-  await t.test("3b: the takeover's SQL copies model, key scope, BYOK, budget and remaining limit, and needs the steer row", async () => {
-    const agentId = await asyncAgent("async-adopt-sql");
-    const ok = await call<{ adopted: boolean; row: RunRow & { baseline_entry_id: number } }>(agentId, "testAdoptInTx", "completed");
-    assert.equal(ok.adopted, true);
-    assert.equal(ok.row.status, "running");
-    assert.equal(ok.row.batched_into, null);
-    assert.equal(ok.row.billing_model, "mock/strong");
-    assert.equal(ok.row.billing_key_scope, "scope-x");
-    assert.equal(ok.row.session_budget_usd, 7);
-    assert.equal(ok.row.spend_limit_usd, 1.25, "2 minus the settling run's 0.5 and its delegates' 0.25");
-    assert.equal(ok.row.settlement_enqueued_at, null);
-    assert.equal(ok.row.baseline_entry_id, 41);
-    const usage = JSON.parse(ok.row.usage_json) as { byok?: boolean; costUsd: number };
-    assert.equal(usage.byok, true, "a BYOK run's follow-on stays BYOK");
-    assert.equal(usage.costUsd, 0.25, "the follow-on's responses so far");
-    const refused = await call<{ adopted: boolean }>(agentId, "testAdoptInTx", "running");
-    assert.equal(refused.adopted, false, "only an untouched steer row is taken over");
+    assert.equal(all.length, 3, "the call's run, the steered-at run and the delivery run: nothing else");
+    const delivery = all.find((r) => r.id === res.id)!;
+    assert.equal(delivery.while_running, "queue");
+    assert.doesNotMatch(all.find((r) => r.id === second.id)!.text, /order 3 shipped/);
+    assert.ok((JSON.parse(delivery.usage_json) as { costUsd: number }).costUsd > 0, `the delivery run's model call is billed: ${delivery.usage_json}`);
+    assert.equal(delivery.billing_key_scope, "scope-a", "the caller's key scope");
+    assert.equal(delivery.session_budget_usd, 5, "under the session budget");
+    assert.ok(delivery.settlement_enqueued_at !== null, "its charge is owed");
+    // pi ran exactly the three runs' inputs: nothing it started on its own.
+    const entries = await call<Array<{ runId?: string }>>(agentId, "testUserEntries");
+    assert.deepEqual(entries.map((e) => e.runId), all.map((r) => r.id));
+    await eventually(async () => (await rows(agentId))[0]!.status === "delivered", "never marked delivered");
   });
 
   await t.test("4: approval before result; an early answer is the call's result; finished calls take none", async () => {
@@ -395,40 +374,35 @@ test("async client tools: core primitive", { timeout: 420_000 }, async (t) => {
     await eventually(async () => (await rows(agentId))[0]!.status === "delivered", "never marked delivered");
   });
 
-  await t.test("8b: a steer waiting in pi when the turn is aborted is withdrawn, and the next run's prompt carries it", async () => {
-    const agentId = await asyncAgent("async-abort-steer", { tools: [lookup, slow] });
+  await t.test("8b: an abort cancels a queued delivery run; its results go into the next run's prompt", async () => {
+    const agentId = await asyncAgent("async-abort-queued", { tools: [lookup, slow] });
     const { callId } = await openCall(agentId);
-    const turn = await holdTurn(agentId);
-    await answer(agentId, callId, "order 8 shipped");
-    const steer = (await deliveryRuns(agentId))[0]!;
-    assert.equal(steer.batched_into, turn, "steered into the open turn");
-    assert.equal((await rows(agentId))[0]!.status, "answered", "queued in pi, not yet placed");
+    await holdTurn(agentId);
+    const res = await answer(agentId, callId, "order 8 shipped");
+    assert.equal((await deliveryRuns(agentId))[0]!.status, "queued");
     await v2("POST", `/v2/agents/${agentId}/abort`, {});
     releaseHook();
-    await eventually(async () => (await rows(agentId))[0]!.delivery_key === null, "the withdrawn steer was not released");
+    await eventually(async () => (await rows(agentId))[0]!.delivery_key === null, "the cancelled delivery was not released");
+    assert.equal((await getRun(agentId, res.id)).status, "cancelled");
     assert.equal((await rows(agentId))[0]!.status, "answered");
     const next = await runOnce(agentId, "Go on");
     assert.match((await runRows(agentId)).find((r) => r.id === next.id)!.prompt, /^Result of tool call [^\n]+\(lookup\):\norder 8 shipped\n\nGo on$/);
     await eventually(async () => (await rows(agentId))[0]!.status === "delivered", "never marked delivered");
   });
 
-  await t.test("8c: a steer cut off before pi took it is delivered again under its key once the turn ends", async () => {
-    const agentId = await asyncAgent("async-cut-steer", { tools: [lookup, slow] });
+  await t.test("8c: a new message superseding a parked question does not strand a queued delivery", async () => {
+    const refund = { name: "refund", description: "Refund", parameters: { type: "object", properties: {} }, client: true, requiresApproval: true };
+    const agentId = await asyncAgent("async-supersede", { tools: [lookup, refund] });
     const { callId } = await openCall(agentId);
-    const turn = await holdTurn(agentId);
-    await call(agentId, "testFailSteer", "once");
-    await answer(agentId, callId, "order 88 shipped");
-    const key = (await rows(agentId))[0]!.delivery_key!;
-    assert.match(key, /^async:/);
-    assert.equal((await deliveryRuns(agentId)).length, 0, "no row for a steer pi never took");
-    releaseHook();
-    await waitRun(agentId, turn);
-    await call(agentId, "testSweep", 61_000);
-    const delivered = await deliveryRuns(agentId);
-    assert.equal(delivered.length, 1);
-    assert.equal(delivered[0]!.idempotency_key, key);
-    assert.equal(delivered[0]!.while_running, "queue", "a run of its own: the turn it was meant for had ended");
-    assert.match((await waitRun(agentId, delivered[0]!.id)).text, /order 88 shipped/);
+    const parked = await runOnce(agentId, "Refund [CALL:refund {}]");
+    assert.equal(parked.status, "input_required");
+    const res = await answer(agentId, callId, "order 8c shipped");
+    assert.equal((await getRun(agentId, res.id)).status, "queued", "waits behind the open question");
+    const msg = await runOnce(agentId, "Never mind, new topic");
+    assert.equal(msg.status, "completed");
+    assert.equal((await getRun(agentId, parked.id)).status, "cancelled", "the question was superseded");
+    assert.match((await waitRun(agentId, res.id)).text, /order 8c shipped/, "the delivery still ran");
+    await eventually(async () => (await rows(agentId))[0]!.status === "delivered", "never marked delivered");
   });
 
   await t.test("9: a delivery after the session budget is spent starts no run; the next run's prompt carries it", async () => {
@@ -475,6 +449,8 @@ test("async client tools: core primitive", { timeout: 420_000 }, async (t) => {
     // Multi-byte text: 400,000 characters but 1.2 MB of UTF-8.
     assert.equal((await post(agentId, callId, "€".repeat(400_000))).status, 413);
     assert.equal((await v2("POST", `/v2/agents/${agentId}/inputs/${callId}`, { approved: false, message: "m".repeat(4_001) })).status, 400);
+    assert.equal((await v2("POST", `/v2/agents/${agentId}/inputs/${callId}`, { approved: "false", answer: content("x") })).status, 400, "approved must be a boolean");
+    assert.equal((await v2("POST", `/v2/agents/${agentId}/inputs/${callId}`, { answer: content("x"), message: "why" })).status, 400, "a message only with a decline");
     assert.equal((await rows(agentId))[0]!.status, "open", "nothing stored");
 
     // Two 600 KB results, released together (a spent budget): the next run takes one, the one after the other.
@@ -493,16 +469,34 @@ test("async client tools: core primitive", { timeout: 420_000 }, async (t) => {
     assert.ok(secondPrompt.length > 600_000 && secondPrompt.endsWith("Two"));
   });
 
-  await t.test("verify: an agent with a default verify step still gets its results steered in", async () => {
+  await t.test("verify: an agent with a default verify step gets a result that arrives while a turn finishes", async () => {
     const agentId = await asyncAgent("async-verify", { tools: [lookup, slow], verify: { command: "true" } });
     const { callId } = await openCall(agentId);
     const turn = await holdTurn(agentId);
-    await answer(agentId, callId, "order v shipped");
-    const steer = (await deliveryRuns(agentId))[0];
-    assert.ok(steer, "the delivery was not refused (a steer never inherits the verify step)");
-    assert.equal(steer!.batched_into, turn);
+    const res = await answer(agentId, callId, "order v shipped");
+    assert.equal((await deliveryRuns(agentId))[0]?.id, res.id, "the delivery was not refused");
     releaseHook();
-    assert.match((await waitEnded(agentId, turn)).text, /order v shipped/);
+    await waitEnded(agentId, turn);
+    assert.match((await waitEnded(agentId, res.id)).text, /order v shipped/);
+  });
+
+  await t.test("batches: two large results are delivered in two bounded runs, in answer order", async () => {
+    const agentId = await asyncAgent("async-two-batches");
+    const run = await runOnce(agentId, 'Two [PARALLEL_CALL:lookup {"id":"1"}] [PARALLEL_CALL:lookup {"id":"2"}]');
+    const calls = run.toolCalls.filter((c) => c.name === "lookup").map((c) => c.id);
+    assert.equal(calls.length, 2);
+    await call(agentId, "testFailDelivery", "always");
+    await answer(agentId, calls[0]!, "A".repeat(600_000));
+    await answer(agentId, calls[1]!, "B".repeat(600_000));
+    await call(agentId, "testReleaseAll");
+    await call(agentId, "testFailDelivery", "off");
+    await call(agentId, "testDeliver");
+    const delivered = await deliveryRuns(agentId);
+    assert.equal(delivered.length, 2, "one run per batch");
+    assert.ok(delivered[0]!.prompt.includes("AAAA") && !delivered[0]!.prompt.includes("BBBB"), "the older result first, alone");
+    assert.ok(delivered[1]!.prompt.includes("BBBB") && !delivered[1]!.prompt.includes("AAAA"));
+    for (const d of delivered) assert.ok(d.prompt.length < 700_000, `bounded: ${d.prompt.length}`);
+    for (const d of delivered) await waitRun(agentId, d.id);
   });
 
   await t.test("batch queue mode: a delivery run is never batched with a user's run", async () => {

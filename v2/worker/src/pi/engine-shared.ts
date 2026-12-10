@@ -197,14 +197,6 @@ export interface ActiveRunTracker {
   submissionFinished: boolean;
   answerEntryId: EntryId | null;
   nextRunEntryId: EntryId | null;
-  /**
-   * A steer carrying async tool results started the next pi run at this run's final boundary (pi/engine-run-tracker.ts
-   * prepareAsyncAdoption): the steer's `runs` row that takes it over when this run finishes, and the usage of that
-   * run's responses (generation tasks after `followOnAfterTask`) until then.
-   */
-  adoptRunId?: string | null;
-  followOnUsage?: RunUsage;
-  followOnAfterTask?: number;
   lastEntryId: number | null;
   lastMessageEntryId: number | null;
   generationTaskId: number | null;

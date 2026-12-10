@@ -172,11 +172,10 @@ export class PiAgentEngine {
   pausedInputRun(): { runId: string; actor: string | undefined; keyScope: string | null } | null { return runTracker.pausedInputRun(engine(this)); }
   hasActiveRunningTurn(): boolean { return runTracker.hasActiveRunningTurn(engine(this)); }
   getActiveRunOverlay(runId: string): ReturnType<typeof runTracker.getActiveRunOverlay> { return runTracker.getActiveRunOverlay(engine(this), runId); }
-  steerActiveRun(prompt: string, steerRunId: string, actor?: string, asyncResults?: import("@earendil-works/chord/json").JsonValue): Promise<void> { return runTracker.steerActiveRun(engine(this), prompt, steerRunId, actor, asyncResults); }
+  steerActiveRun(prompt: string, steerRunId: string, actor?: string): Promise<void> { return runTracker.steerActiveRun(engine(this), prompt, steerRunId, actor); }
   /**
    * Where pi has the submission with this operation id: `placed` once its input is in the transcript (placed, answered,
-   * or ended after it was placed), `withdrawn` when it ended without ever being placed (an abort withdrew it). Null:
-   * pi has no such submission.
+   * or ended after it was placed), `withdrawn` when it ended without ever being placed. Null: pi has no such submission.
    */
   async piSubmission(operationId: string): Promise<{ placed: boolean; withdrawn: boolean } | null> {
     await this.ensureStarted();

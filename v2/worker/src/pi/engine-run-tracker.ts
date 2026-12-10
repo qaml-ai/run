@@ -7,7 +7,7 @@ import { AssistantEntry, CompactionEntry, LiveDoc, ROOT_CONVERSATION_ID, ToolRes
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { logSettlementFailure } from "../settlement.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { emptyUsage, extractApiError, type RunErrorShape, type RunUsage, type ToolCallSummary } from "../types.ts";
+import { extractApiError, type RunErrorShape, type RunUsage, type ToolCallSummary } from "../types.ts";
 import { maxOutputTokensError } from "./length-guard.ts";
 import { isRunawayOutputError, runawayOutputError } from "./runaway-guard.ts";
 import { buildOutputGrade, normalizeOutputSchemaRetries, countCorrections, parseStructuredAnswer, type OutputGrade } from "./output-grader.ts";
@@ -16,12 +16,10 @@ import { ackRunReport, peekRunReport } from "./run-report-outbox.ts";
 import { enqueueSettlement, reconcileUnsettledRuns, SETTLEMENT_CLAIM_MS } from "./settlement-outbox.ts";
 import { PI_ACTIVE_JOB } from "./harness-host.ts";
 import { CamelRunUserEntry } from "./migrate.ts";
-import { logEvent } from "../lib/reliable.ts";
-import type { JsonValue } from "@earendil-works/chord/json";
 import { accrueAgentTime } from "./models.ts";
 import { concreteModelId } from "../model-ids.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
-import { type ActiveRunRow, type ActiveRunTracker, BG, type RunProgressEvent, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
+import { type ActiveRunRow, type ActiveRunTracker, BG, type RunProgressEvent } from "./engine-shared.ts";
 import { hasModelOutput, markRunSpeed } from "./run-speed.ts";
 import { flushSettlement } from "./engine-billing.ts";
 import { recordEntryMeta } from "./engine-history.ts";
@@ -108,92 +106,15 @@ export function getActiveRunOverlay(t: Engine, runId: string): {
   };
 }
 
-export async function steerActiveRun(t: Engine, prompt: string, steerRunId: string, actor?: string, asyncResults?: JsonValue): Promise<void> {
+export async function steerActiveRun(t: Engine, prompt: string, steerRunId: string, actor?: string): Promise<void> {
   await t.ensureStarted();
   await t.harness.steer(prompt, {
     operationId: steerRunId,
     entry: {
       kind: CamelRunUserEntry.kind,
-      data: { runId: steerRunId, ...(actor ? { actor } : {}), ...(asyncResults !== undefined ? { asyncResults } : {}) },
+      data: { runId: steerRunId, ...(actor ? { actor } : {}) },
     },
   });
-}
-
-/**
- * A steer that carries async tool results (pi/async-tool-calls.ts) and reached pi while the run was giving its final
- * answer: pi placed it at the `final` boundary and started the next pi run from it in the same commit. That pi run is
- * taken over by the steer's own `runs` row, which tracks and bills it:
- * 1. Here, as soon as the settling run has seen the following run: the steer row is chosen (the first input at that
- *    boundary that carries async results; user steers placed with it are part of the same pi run), and the usage of
- *    the following run's responses goes to `followOnUsage` (handleBillingUsage), not to the settling run.
- * 2. In `finishTrackedRun`'s transaction (adoptInTx): the settling run ends and the steer row becomes `running` with
- *    the settling run's billing model, key scope, BYOK flag, session budget and what is left of its spend limit, in
- *    one commit, so an eviction finds either the settling run open or the adopted run open, never neither.
- * 3. After it: the adopted run takes its own lease before the settled run releases its one, and is reattached.
- * Only async deliveries are taken over: a user steer alone in the same race is left as it is today.
- */
-export async function prepareAsyncAdoption(t: Engine, settling: ActiveRunTracker): Promise<void> {
-  if (settling.nextRunEntryId === null || settling.adoptRunId || !t.host.asyncToolCallsExist?.()) return;
-  const conv = await t.getRootConversation();
-  if (!conv) return;
-  // The inputs one boundary placed come first in the following run; a page of them is plenty (a page, not a cap:
-  // the scan stops at the first entry that is not an input).
-  const page = await conv.entries({ order: "ascending", minEntryId: settling.nextRunEntryId }, 16, undefined, BG);
-  for (const entry of page.items) {
-    if (!CamelRunUserEntry.is(entry)) break;
-    const data = entry.data as { runId?: unknown; asyncResults?: unknown };
-    if (typeof data.runId !== "string" || !Array.isArray(data.asyncResults)) continue;
-    const row = t.host.ctx.storage.sql
-      .exec<{ id: string }>(
-        `SELECT id FROM runs WHERE id = ?1 AND while_running = 'steer' AND status = 'completed' AND batched_into = ?2`,
-        data.runId,
-        settling.runId,
-      )
-      .toArray()[0];
-    if (!row) continue;
-    settling.adoptRunId = row.id;
-    settling.followOnUsage = settling.usage.byok ? { ...emptyUsage(), byok: true } : emptyUsage();
-    settling.followOnAfterTask = settling.generationTaskId ?? 0;
-    return;
-  }
-}
-
-/** In `finishTrackedRun`'s transaction: the steer row takes over the following run. False: it could not. */
-export function adoptInTx(sql: SqlStorage, settling: Pick<ActiveRunTracker, "runId" | "adoptRunId" | "followOnUsage" | "nextRunEntryId" | "billingModel" | "billingKeyScope" | "spendLimitUsd" | "usage" | "delegatedCostUsd">, now: number): boolean {
-  if (!settling.adoptRunId || settling.nextRunEntryId === null) return false;
-  const usage = settling.followOnUsage ?? (settling.usage.byok ? { ...emptyUsage(), byok: true } : emptyUsage());
-  const spent = settling.usage.costUsd + settling.delegatedCostUsd;
-  const res = sql.exec(
-    `UPDATE runs SET status = 'running', batched_into = NULL, ended_at = NULL, text = '', error_json = NULL,
-           started_at = ?2, agent_seg_started_at = ?2, baseline_entry_id = ?3, pi_progress_json = NULL,
-           billing_model = ?4, billing_key_scope = ?5, spend_limit_usd = ?6, usage_json = ?7,
-           session_budget_usd = (SELECT session_budget_usd FROM runs WHERE id = ?8), settlement_enqueued_at = NULL
-       WHERE id = ?1 AND while_running = 'steer' AND status = 'completed' AND batched_into = ?8`,
-    settling.adoptRunId,
-    now,
-    Number(settling.nextRunEntryId) - 1,
-    settling.billingModel,
-    settling.billingKeyScope ?? null,
-    settling.spendLimitUsd === null ? null : Math.max(0, Number((settling.spendLimitUsd - spent).toFixed(8))),
-    JSON.stringify(usage),
-    settling.runId,
-  );
-  return res.rowsWritten > 0;
-}
-
-function addUsage(into: RunUsage, from: RunUsage | undefined): void {
-  if (!from) return;
-  into.inputTokens += from.inputTokens;
-  into.outputTokens += from.outputTokens;
-  into.cacheReadTokens = (into.cacheReadTokens ?? 0) + (from.cacheReadTokens ?? 0);
-  if (from.cacheWriteTokens) into.cacheWriteTokens = (into.cacheWriteTokens ?? 0) + from.cacheWriteTokens;
-  into.costUsd = Number((into.costUsd + from.costUsd).toFixed(8));
-}
-
-/** The following run's responses while the settling run finishes: billed to the run that takes it over. */
-export function routeFollowOnUsage(tracker: ActiveRunTracker, taskId: number): RunUsage | null {
-  if (!tracker.adoptRunId || !tracker.followOnUsage || taskId <= (tracker.followOnAfterTask ?? 0)) return null;
-  return tracker.followOnUsage;
 }
 
 function canAttachTracker(t: Engine, tracker: ActiveRunTracker | null | undefined): tracker is ActiveRunTracker {
@@ -878,9 +799,6 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
         const pi = await t.harness.pi();
         observeFollowingRun(t, tracker, await pi.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BG));
         await t.syncRunEntriesFromPi(tracker);
-        await prepareAsyncAdoption(t, tracker).catch((err: unknown) => {
-          logEvent("async_follow_on_prepare_failed", { runId: tracker.runId, error: err instanceof Error ? err.message : String(err) }, { level: "warn" });
-        });
       }
 
       if (tracker.settled) return;
@@ -1020,12 +938,6 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
         }
       }
       await flushSettlement(t, `run:${tracker.runId}`);
-      if (tracker.adoptRunId) {
-        // The adopted run counts towards concurrency before the settled run's lease goes (renewSlot inserts a lease).
-        await tenantStub.renewSlot(tracker.adoptRunId, cfg.id, SLOT_LEASE_TTL_MS).catch((err: unknown) => {
-          console.warn("concurrency slot renew failed", tracker.adoptRunId, err instanceof Error ? err.message : String(err));
-        });
-      }
       if (tracker.slotAcquired) {
         tracker.slotAcquired = false;
         const pendingReport = peekRunReport(t.host.ctx.storage.sql, tracker.runId);
@@ -1054,13 +966,6 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
       }
       if (t.host.getActiveRunId() === tracker.runId) {
         t.host.setActiveRunId(null);
-      }
-      // Before onRunSettled, whose queue drain must see the adopted run as active.
-      if (tracker.adoptRunId) {
-        logEvent("async_follow_on_run_adopted", { runId: tracker.adoptRunId, after: tracker.runId });
-        await reattachActiveTracker(t).catch((err: unknown) => {
-          logEvent("async_follow_on_adopt_failed", { runId: tracker.runId, error: err instanceof Error ? err.message : String(err) }, { level: "warn" });
-        });
       }
       t.host.onRunSettled?.(tracker.runId);
       if (!t.host.isDestroying()) {
@@ -1155,14 +1060,6 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
   accrueTrackerAgentTime(tracker, endedAt);
   tracker.agentSegStartedAt = null;
   t.host.ctx.storage.transactionSync(() => {
-    // A following run started by an async steer is taken over in this commit (prepareAsyncAdoption above); one that
-    // cannot be (the steer row changed) gives its responses' usage back to this run.
-    if (tracker.adoptRunId && !adoptInTx(t.host.ctx.storage.sql, tracker, endedAt)) {
-      addUsage(tracker.usage, tracker.followOnUsage);
-      tracker.adoptRunId = null;
-    } else if (tracker.adoptRunId) {
-      t.host.recordAndBroadcastEvent(tracker.adoptRunId, "run_started", { runId: tracker.adoptRunId, prompt: "" });
-    }
     const updated = t.host.ctx.storage.sql.exec(
       `UPDATE runs
          SET status = ?1, text = ?2, output_json = ?3, tool_calls_json = ?4,
