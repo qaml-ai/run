@@ -18,8 +18,9 @@ One channel is one app in one workspace. For a second workspace, or a second bot
 The console's **Channels** page walks through this as a checklist ("Finish setup in Slack"), ticking each step from
 what the channel has seen. The same steps with the API:
 
-1. **Create the channel.** In the console, add a Slack channel and pick a definition (or an existing agent). With the
-   API:
+1. **Create the channel.** In the console, add a Slack channel and pick a definition (or copy an agent's setup into a
+   new definition). Answering as an agent you already have (`"agent": "<id or key>"` instead of `definition`) is
+   API-only. With the API:
 
    ```sh
    curl -H "Authorization: Bearer $CAMELRUN_API_KEY" -H 'Content-Type: application/json' \
@@ -41,7 +42,7 @@ what the channel has seen. The same steps with the API:
    A `pending_credentials` channel answers that challenge and nothing else: it has no signing secret yet to check
    anything with. The console ticks **Create the Slack app** when it sees the challenge answered (event log: a
    `handshake` row with outcome `answered`); until then it shows "Waiting for Slack to verify the request URL…". If
-   Slack's check came early or never came, press **I've made it**, then open **Event Subscriptions** in the app and
+   Slack's check comes late or never comes, press **I've made it**, then open **Event Subscriptions** in the app and
    check that the request URL shows **Verified**.
 
 4. **Install the app to your workspace.** In the app's settings, **Install App** (or **OAuth & Permissions**) ›
@@ -90,7 +91,7 @@ that isn't active.
 | Slack's request URL check | `409 channel_pending_credentials` (event log: `inbound` `rejected`, `pending_credentials`) | an event other than the URL challenge arrived before the keys were pasted | Paste the keys; Slack retries events |
 | Slack's request URL check | `404 channel_not_found` | the request URL points at a deleted channel, or the wrong id | Make a new channel and a new app from its link, or fix the URL in **Event Subscriptions** and **Interactivity** |
 | Every request | `401 invalid_signature` (event log: `inbound` `rejected`, `invalid_signature`) | the signing secret pasted doesn't match the app's, or the request is over 5 minutes old | Paste the keys again with the app's **Signing Secret**; the console warns "their signature doesn't match" |
-| Every request | `410 channel_disabled` | the channel was turned off (uninstalled, token revoked, or by you) | See [Troubleshooting](#troubleshooting) |
+| Every request | (none: `200`) | the channel is `disabled` (uninstalled, token revoked, or by you) | Its request URL still verifies and acknowledges requests, and the messages are still taken in, but replies are held, not sent. See [Troubleshooting](#troubleshooting) |
 
 ## The manifest: scopes and events
 
@@ -164,17 +165,20 @@ couldn't be read" (`setup.permissionsUnknown`).
   tool (`assistant.threads.setStatus`). Slack drops a status after two minutes without a message, so camelRun sets it
   again every 90 seconds while a run works without streaming. A top-level DM has no thread, so no status line.
 - **Streaming replies.** In a thread the reply streams with `chat.startStream`, `chat.appendStream` and
-  `chat.stopStream`. A top-level DM has no thread to stream into: the reply is posted, then edited as it grows.
-  Replies are Slack mrkdwn, split at 3,900 characters.
+  `chat.stopStream`, as Markdown that Slack renders. A top-level DM has no thread to stream into: the reply is posted,
+  then edited as it grows. Posted replies (not streamed) are converted to Slack mrkdwn and split at 3,900 characters.
 - **Stop button.** A run still working after about 5 seconds gets a small "Working on it…" message with a **Stop**
   button. It is deleted when the run ends. Stop cancels the run as `POST /v2/agents/:id/runs/:runId/cancel` does, and
   the message then reads "Stopped by <name>.". Quick replies never show one.
 - **Files.** Files people share are downloaded with the bot token, only from `files.slack.com`, and saved to the
-  agent's workspace under `channel-files/` (up to 10 per message and 100 MB each). The agent sends files (up to 100 MB)
-  with `send_channel_message`.
-- **Questions and approvals.** `ask_human`, tools that need approval and MCP elicitations show as Block Kit buttons
-  (**Approve** / **Deny**, or one per option). A reply in the thread that mentions the bot (`yes`, `no`, or the
-  answer) works too. The card is edited to say who answered. Who may answer: [Approvals and
+  agent's workspace under `channel-files/` (up to 10 per message and 100 MB each). The agent sends files with
+  `send_channel_message`: up to 5 per message and 50 MB each (`413 file_too_large` above that).
+- **Questions and approvals.** Tools that need approval (MCP tool approvals included) show **Approve** / **Deny**
+  Block Kit buttons. `ask_human` with options shows one button per option (up to 10); a question without options, and
+  an MCP elicitation, is posted as text with no buttons. A reply in the thread that mentions the bot (`yes`, `no`, or
+  the answer) works too, except for an MCP form elicitation, which needs an object: answer it in the console or with
+  `POST /v2/agents/:id/inputs/:inputId` (a text reply gets "That request could not be answered (invalid_approval)").
+  The message is edited to say who answered. Who may answer: [Approvals and
   questions](channels.md#approvals-and-questions).
 - **Proactive messages.** The agent posts to a thread, a known conversation or a new thread with
   `send_channel_message` (default 100 a day).
@@ -219,7 +223,7 @@ dropped; buttons and replies that mention it still answer.
 In `thread` and `all` mode, for a message that did not mention it, the agent is told it may reply with exactly
 `[quiet]`. That reply (trimmed) posts nothing: no message, no stream, and the status line is cleared (event log:
 `turn` `quiet_reply`). Streaming waits until the text can no longer be `[quiet]`, so the token never shows. A turn
-that could be quiet also posts no "slow down" notice and no "Sorry, …" failure notice. A reply to a mention or a DM,
+that could be quiet also posts no rate-limit notice and no "Sorry, …" failure notice. A reply to a mention or a DM,
 and any reply in `mention` mode, is posted whatever it says.
 
 For example, in an `all` channel, "lunch at 12?" gets `[quiet]` and nothing appears, while "the deploy is failing
@@ -241,14 +245,18 @@ Which threads and channels share an agent is the channel's `scope`: see [Channel
 - **Acknowledge, then run.** Each event is recorded and deduplicated (seven days) before Slack gets its `200`, well
   inside Slack's 3-second limit; the turn runs after. A retried event starts no second turn.
 - **Who may press Stop:** the person whose message started the run, the channel's owner, or an `access.approvers`
-  entry. Anyone else gets "Only the person who asked, the owner or an approver can stop this."
+  entry. Anyone else's press is refused and nothing changes; Slack shows them no message (event log: `action`
+  `denied`, `stop:not_asker_or_approver`).
 - **Who may approve:** on an owner-only channel, the owner. On a channel open beyond its owner (`allowlist`,
   `workspace`, `anyone`, or `owner` with `allow` or `approvers`), only the owner or an approver: the person who asked
-  gets "Waiting for approval from the team…" and their taps are refused. Questions (`ask_human`) go to the person who
+  gets a note without buttons ("Waiting for approval from the team. The agent will continue once it is approved or
+  denied."), and their `yes` replies approve nothing. Questions (`ask_human`) go to the person who
   asked, the owner or an approver.
 - **`workspace` access** lets in people whose Slack team is the one the app is installed in (from `auth.test`).
   People Slack reports as from another workspace (Slack Connect) are not let in.
-- **Uninstalling** the app, or Slack revoking its token, turns the channel off.
+- **Uninstalling** the app, or Slack revoking its token, turns the channel off (`status: "disabled"`). A turned-off
+  channel's request URL is not refused: requests are still verified and acknowledged and their messages taken in, but
+  every reply waits in its queue, unsent, until the channel is turned back on; then they go out in order.
 
 ## Troubleshooting
 
@@ -264,7 +272,7 @@ Which threads and channels share an agent is the channel's `scope`: see [Channel
 | The reinstall banner stays after reinstalling | **Reinstall to Workspace** wasn't clicked, or a new token wasn't pasted | Reinstall, paste a new token if Slack showed one, **Check connection** |
 | Files reach the agent as errors ("Slack answered with a sign-in page") | the app lacks `files:read` | Add the scope and reinstall |
 | Channel is `disabled`, `statusReason` `app_uninstalled` | the app was uninstalled from the workspace | Reinstall the app, then `PATCH` the channel with `{"status":"active"}` (or paste the keys again) |
-| Channel is `disabled`, `statusReason` `credential_revoked` | Slack refused the token while sending (`invalid_auth`, `token_revoked`, …) | Reinstall, paste the new bot token |
+| Channel is `disabled`, `statusReason` `credential_revoked` | Slack refused the token while sending (`invalid_auth`, `token_revoked`, …) | Reinstall, then paste the new bot token and the signing secret (both are required) |
 | "Slack couldn't check the bot token just now" | Slack was unreachable or busy during `auth.test` | Try again |
 | A thread's agent replies "Sorry, the agent couldn't finish this (<code>)" | the run failed (for example out of credit) | See the run in the console; the code is the run's error |
 | The bot tells someone they are over a limit, then ignores them | the sender passed `limits.perSenderPerMinute` (10) or `perSenderPerDay` (200) | Raise `limits` on the channel |
@@ -274,13 +282,15 @@ outcomes, never message bodies: start there.
 
 ## Limits
 
-- Replies split at 3,900 characters (Slack truncates past 40,000 and advises staying near 4,000).
+- Posted replies split at 3,900 characters (Slack truncates past 40,000 and advises staying near 4,000); streamed
+  replies are not split.
 - Outbound rate: about one message a second per Slack channel (bursts of 3) and five a second per bot (bursts of 20);
   Slack's `Retry-After` is honoured.
 - Inbound: 10 messages a minute and 200 a day per sender, 1,000 a day per channel, 100 proactive messages a day
   (defaults; change them with `limits`).
-- Files: 100 MB each way, up to 10 per incoming message.
-- Buttons: 25 per card, labels up to 75 characters (Slack's limits).
+- Files: incoming up to 100 MB each and 10 per message; outgoing (`send_channel_message`) up to 50 MB each and 5 per
+  message.
+- Buttons: up to 10 options on an `ask_human` question; labels up to 75 characters.
 - One workspace per app, one app per channel. No Socket Mode, no Enterprise Grid org-wide install, no Slack agent or
   assistant view, no slash commands.
 - A send that may or may not have reached Slack (a timeout) is not sent again, so nothing posts twice; it shows as
