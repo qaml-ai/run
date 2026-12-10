@@ -12,7 +12,6 @@ import { getAgentStub } from "./agent/shared.ts";
 import { startPreparedRun, type RunCredentials } from "./agent-run-start.ts";
 import { assertTenantScope } from "./auth.ts";
 import { MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs, waitSecondsSchema } from "./run-poll.ts";
-import { findCredentials } from "./credentials/native.ts";
 import { normalizeSandboxInput } from "./lib/agent-policy.ts";
 import {
   coderAgentInput,
@@ -42,7 +41,7 @@ import {
 } from "./lib/github-repos.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
 import { normalizeTaskNotify } from "./lib/task-notify.ts";
-import { assertMayUseStoredCredentials } from "./credentials/github-use.ts";
+import { assertMayUseStoredCredentials, firstStoredCredential } from "./credentials/github-use.ts";
 import type { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RpcStub, type RunRecord } from "./types.ts";
 
@@ -137,12 +136,6 @@ interface McpExtraLike {
   signal: AbortSignal;
 }
 
-/** The first of `keys` with a stored credential, or null. */
-async function firstStoredCredential(env: Env, tenantId: string, tenantStub: TenantStub, keys: string[]): Promise<string | null> {
-  const found = await findCredentials({ env, tenantId, tenant: tenantStub }, keys);
-  const i = found.findIndex((c) => c !== null);
-  return i >= 0 ? keys[i]! : null;
-}
 
 type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean; idempotentHint?: boolean };
 type RegisterFn = <S extends z.ZodRawShape>(

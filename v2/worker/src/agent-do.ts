@@ -198,6 +198,8 @@ export class AgentDO extends DurableObject<Env> {
   getWorkflow(workflowId: string): Promise<WorkflowRecord> { return workflows.getWorkflow(agent(this), workflowId); }
   listWorkflows(opts?: Parameters<typeof workflows.listWorkflows>[1]): Promise<{ workflows: WorkflowRecord[] }> { return workflows.listWorkflows(agent(this), opts); }
   cancelWorkflow(workflowId: string): Promise<WorkflowRecord> { return workflows.cancelWorkflow(agent(this), workflowId); }
+  getWorkflowEventPage(workflowId: string, after?: number): workflows.WorkflowEventsPage { return workflows.getWorkflowEventPage(agent(this), workflowId, after); }
+  waitWorkflow(workflowId: string, timeoutMs: number): Promise<WorkflowRecord> { return workflows.waitWorkflow(agent(this), workflowId, timeoutMs); }
   resumeWorkflow(workflowId: string, opts?: { budgetUsd?: number | null }): Promise<WorkflowRecord> { return Promise.resolve(workflows.resumeWorkflow(agent(this), workflowId, opts)); }
   resumeIdleWorkflows(newBudgetUsd?: number | null): Promise<{ resumed: number }> { return Promise.resolve(workflows.resumeIdleWorkflows(agent(this), newBudgetUsd)); }
   stopAllWorkflows(): Promise<number> { return Promise.resolve(workflows.stopAllWorkflows(agent(this))); }

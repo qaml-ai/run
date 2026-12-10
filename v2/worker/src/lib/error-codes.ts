@@ -87,6 +87,7 @@ export const API_ERROR_CODES = {
   browser_upload_too_large: { status: 413 },
   browser_url_blocked: { status: 400 },
   browser_wait_timeout: { status: 504, retryable: true },
+  budget_required: { status: 400 },
   builtin_unavailable: { status: 400 },
   /** A camelFS object woken on a Worker version without its DO bindings (a script transfer; camelfs/transfer-window.ts). */
   camelfs_binding_pending: { status: 503, retryable: true },
@@ -210,6 +211,7 @@ export const API_ERROR_CODES = {
   github_repos_unavailable: { status: 503, retryable: true },
   /** An unconfigured agent's sealed GitHub tokens could not be deleted at its deletion (agent/deletion.ts). */
   github_tokens_cleanup_failed: { status: 503, retryable: true },
+  idempotency_conflict: { status: 409 },
   identity_changed: { status: 409 },
   identity_conflict: { status: 409 },
   image_conversion_unavailable: { status: 503, retryable: true },
@@ -484,6 +486,7 @@ export const API_ERROR_CODES = {
   webhook_limit_reached: { status: 409 },
   workflow_budget_exceeded: { status: 402 },
   workflow_child_limit_exceeded: { status: 429 },
+  workflow_host_conflict: { status: 409 },
   workflow_limit_exceeded: { status: 429, retryable: true },
   workflow_not_found: { status: 404 },
   workflow_not_started: { status: 500 },

@@ -34,7 +34,7 @@ import {
 } from "./oauth.ts";
 import { DEFAULT_MODEL_ID } from "./model-ids.ts";
 import {
-  DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS, TASK_STATUS_DEFAULT_WAIT_SECONDS, eventCursorSchema, isRunInFlight, parseTaskId,
+  DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS, TASK_STATUS_DEFAULT_WAIT_SECONDS, eventCursorSchema, isRunInFlight, parseTaskId, refuseWorkflowHandle,
   readRunEvents, resolveWaitMs, runTaskId, stillRunningFields, waitSecondsSchema,
 } from "./run-poll.ts";
 import { getSkillStore, normalizeSkillSelectors } from "./skills.ts";
@@ -1617,7 +1617,7 @@ function createTenantMcpServer(
       waitSeconds: waitSecondsSchema.optional(),
       cursor: eventCursorSchema.optional(),
     }, readAnn, async ({ taskId, waitSeconds, cursor }, extra) => {
-      const handle = parseTaskId(taskId);
+      const handle = refuseWorkflowHandle(parseTaskId(taskId));
       switch (handle.kind) {
         case "run":
           return withAgent(handle.agentKey, (agentCtx) => pollRun(agentCtx, { id: handle.runId, byIdempotencyKey: false },

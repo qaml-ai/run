@@ -43,6 +43,9 @@ import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
 import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, normalizeSandboxInput, resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerSwarmRoutes } from "./swarm/routes.ts";
+import { registerWorkflowRoutes } from "./workflow-routes.ts";
+import { workflowBudgetRequired } from "./lib/workflow-host.ts";
+import { workflowRunnerAuth } from "./swarm/workflow-step.ts";
 import { cancelAllTasks } from "./task-control.ts";
 import { AGENT_DEFAULT_STORE_PREFIX } from "./memory-stores.ts";
 import { assertHistoryStoresExist, attachAgentToHistoryStore, detachAgentFromHistoryStoreIfPresent, historyErrorToApiError } from "./history-stores.ts";
@@ -2333,7 +2336,7 @@ app.delete("/v2/agents/:idOrKey/schedules/:scheduleId", agentRoute("admin", asyn
   c.json(await stub.deleteSchedule(param(c, "scheduleId"))),
 ));
 
-app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { stub }) => {
+app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { auth, stub }) => {
   const body = (await c.req.json()) as {
     code: string;
     idempotencyKey?: string;
@@ -2346,8 +2349,10 @@ app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { stub }) 
     timeoutSeconds?: number;
     maxChildren?: number;
     pauseOnBudget?: boolean;
+    notify?: { webhook: string } | null;
   };
-  const out = await stub.runWorkflow(body);
+  // `runnerAuth` is the caller's, never the body's (wf.run({ definition }) credential check, swarm/workflow-step.ts).
+  const out = await stub.runWorkflow({ ...body, runnerAuth: workflowRunnerAuth(auth) });
   // `wait: false` answers `202` with the `running` record; read it with GET .../workflows/:workflowId.
   const statusCode =
     out.status === "running" || out.status === "idle"
@@ -2377,10 +2382,24 @@ app.post("/v2/agents/:idOrKey/workflows/:workflowId/cancel", agentRoute("run", a
   c.json(await stub.cancelWorkflow(param(c, "workflowId"))),
 ));
 
-app.post("/v2/agents/:idOrKey/workflows/:workflowId/resume", agentRoute("run", async (c, { stub }) => {
+app.post("/v2/agents/:idOrKey/workflows/:workflowId/resume", agentRoute("run", async (c, { auth, stub }) => {
   const body = (await c.req.json().catch(() => ({}))) as { budgetUsd?: number | null };
+  // A caller who must start a workflow with a budget may raise it, not remove it.
+  if (body.budgetUsd === null && workflowBudgetRequired(auth)) {
+    throw new ApiError(400, "budget_required", "`budgetUsd: null` removes the budget; this key may only raise it (a number greater than the spend so far)");
+  }
   return c.json(await stub.resumeWorkflow(param(c, "workflowId"), body));
 }));
+
+// `/v2/workflows`: a workflow on an auto-managed host agent, its handle, events, cancel and validation (workflow-routes.ts).
+registerWorkflowRoutes(app, {
+  tenantRoute,
+  agentStub: async (c, agentKey, operation) => (await getAgentTarget(c.env, c.req.raw, agentKey, operation)).stub,
+  upsertAgent: async (c, key, input) => {
+    const creds = await parseRequestCredentials(c.env, c.req.raw);
+    return (await upsertKeyedAgent(c.env, c.executionCtx, creds, key, input)).body;
+  },
+});
 
 app.post("/v2/agents/:idOrKey/dream", agentRoute("run", async (c, { stub }) => c.json(await stub.triggerDream())));
 

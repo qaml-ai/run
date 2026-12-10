@@ -29,6 +29,89 @@ curl -X POST "$CAMELRUN_URL/v2/agents/coordinator/workflows" \
 
 With the SDK: `await agent.runWorkflow(code, { idempotencyKey, name, phases, budgetUsd })`.
 
+## Without an agent: `POST /v2/workflows`
+
+A local agent (Claude Code, Codex, a script) can start a workflow without creating an agent first. camelRun runs it on
+a host agent it manages:
+
+- **With `repo`**: the repository's coding agent `coder-<owner>--<repo>`, the same one Hosted MCP's `delegate_task`
+  uses. Its clone is reused, `wf.bash` runs in it, and `wf.run` children on it get their own branches. The GitHub token
+  is a credential a person stored (`PUT /v2/credentials/github-<owner>-<repo>`, or `github-<owner>`, or `github`; or
+  name one with `credential`). A raw token is refused: never put one in a request or a script.
+- **Without `repo`**: the account's `workflow-host` agent, with `builtins: []`: no bash and no VM, so a workflow of
+  `wf.run` / `wf.map` workers boots no sandbox. A workflow that needs `wf.bash` names a `repo`, or runs on an agent of
+  your own with `POST /v2/agents/:idOrKey/workflows`.
+- The first workflow creates its host agent, which needs the `agent:admin` scope; later ones need only `agent:run`.
+  camelRun never changes a host afterwards (not while another workflow runs on it, and never an agent you created under
+  the same key): a request that would need another model, another credential, or an agent not set up as the host is
+  `409 workflow_host_conflict`. Run on such an agent with `POST /v2/agents/:idOrKey/workflows`.
+- These routes take API keys. Connected apps (OAuth) start workflows through Hosted MCP.
+
+```sh
+curl -X POST "$CAMELRUN_URL/v2/workflows" \
+  -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "repo": "acme/app",
+    "budgetUsd": 5,
+    "idempotencyKey": "fix-flaky-tests-1",
+    "notify": { "webhook": "https://example.com/hooks/camelrun" },
+    "waitSeconds": 30,
+    "code": "const ideas = await wf.map([\"unit\", \"e2e\"], (suite, i, itemWf) => itemWf.run({ config: { model: \"azure/gpt-6-luna\" } }, `Why is the ${suite} suite flaky?`)); const test = await wf.bash(\"npm test\", { timeoutSeconds: 600 }); return { ideas: ideas.map((r) => r.text), exitCode: test.exitCode };"
+  }'
+```
+
+| Field | |
+| --- | --- |
+| `code` | The script (below). Required. |
+| `budgetUsd` | Most the workflow may spend, in USD (> 0), counting its `wf.run` children and its `wf.agent` runs. **Required** for scoped API keys (`400 budget_required`); the account key may omit it. At the budget the workflow pauses (`idle`); at 2x it stops. A key that had to give a budget may raise it on resume, not remove it. |
+| `repo`, `credential`, `model` | The host agent (above); `model` is the model the host agent is created with, for `wf.agent` steps. |
+| `idempotencyKey` | Replays finished steps under this key. The same key with **other code** is `409 idempotency_conflict` (replaying it would hand cached results to the wrong steps): use a new key for changed code. |
+| `name`, `description`, `phases`, `timeoutSeconds`, `maxChildren` | As on the agent route. |
+| `notify` | `{ webhook }`: one signed event per outcome (below). |
+| `wait`, `waitSeconds` | Wait up to 45 s for the workflow (default: answer at once). It keeps running either way. |
+
+The answer is the workflow record plus its handle `taskId: "workflow:<agentKey>:<workflowId>"`, `agentKey`, a
+`cursor`, the first page of `newEvents`, and, while it runs, `nextPollSeconds` and a `hint`. `202` while running or
+idle, `200` when completed or stopped, `422` when failed.
+
+- `GET /v2/workflows/{taskId}?cursor=<n>&waitSeconds=<0-45>`: the record, after waiting up to `waitSeconds` for it to
+  leave `running`. With `cursor`, the workflow's events after it (from its durable `workflow_events`), compacted to at
+  most 50 events / 20 KB, the next `cursor`, and `moreEvents: true` when another page follows. Without `cursor` there are
+  no `newEvents`, only the current `cursor` to start from. The handle goes in the path as is (percent-encode it if your client insists).
+- `POST /v2/workflows/{taskId}/cancel`: stops it (`status: "stopped"`). Raising the budget of an `idle` workflow is
+  `POST /v2/agents/:agentKey/workflows/:workflowId/resume`.
+- `notify.webhook` (SSRF-checked when given and again at send time) receives `task.completed`, `task.failed`,
+  `task.cancelled`, and `task.idle` each time the workflow pauses at its budget, with `data.taskId` the handle, `costUsd`,
+  and a bounded `result` (8,000 JSON characters, else `resultTruncated`) or `error`. Events are written in the same
+  transaction as the status, retried on 5xx, 429 and network errors, and signed with the account's notify secret
+  (`GET /v2/webhooks/notify-secret`), like run and swarm notifications. A result can contain repository content.
+
+### Validate first: `POST /v2/workflows/validate`
+
+Takes the same body and spends nothing: the script is compiled in the codemode sandbox (never run) and checked.
+
+```json
+{
+  "valid": false,
+  "errors": [{ "line": 3, "code": "unknown_wf_method", "message": "wf.askHuman is not a workflow method ...", "fixHint": "a workflow cannot wait for a person yet; ..." }],
+  "warnings": [{ "line": 1, "code": "nondeterministic_time", "message": "...", "fixHint": "const t = await wf.step(\"now\", () => Date.now())" }],
+  "plan": { "hostAgentKey": "workflow-host", "wfRunCallSites": 2, "methods": ["map", "run"], "definitions": [], "budget": { "budgetUsd": 5, "required": true, "pausesAtUsd": 5, "stopsAtUsd": 10, "rule": "..." } }
+}
+```
+
+- **Errors**: `syntax_error` (with the line as written), `unknown_wf_method` (with what to use instead),
+  `secret_literal`, `budget_required`, `invalid_webhook_url`, `invalid_request` (another start option),
+  `definition_not_found` (a `{ definition: "..." }` target that does not exist), `forbidden` (a definition that attaches
+  credentials, a stored credential, or creating the first host, that the key may not), `github_credential_not_found`
+  and `workflow_host_conflict`.
+- **Warnings**: `Date.now()`, `new Date()` and `Math.random()`. A resumed workflow replays its steps by position and
+  arguments, so a value that changes on replay re-runs or misses steps: compute it inside `wf.step`.
+- The checks after compiling are regular expressions over the source, not a parser: a convenience, not a guarantee.
+  **The secret check is a footgun guard, not a security control**: it recognizes common token prefixes, and
+  `"gh" + "p_..."` gets past it. Secrets belong in stored credentials.
+- `plan.wfRunCallSites` counts `wf.run` calls in the source, not children (a `wf.map` multiplies them). There is no cost
+  estimate: the budget rules are what bounds spend.
+
 ## The script
 
 The body of `code` is an async function with `wf` in scope; what it returns is the workflow `result`.
@@ -36,15 +119,33 @@ The body of `code` is an async function with `wf` in scope; what it returns is t
 | Call | What it does |
 | --- | --- |
 | `wf.run(target, promptOrInput, opts?)` | Runs another agent or an ephemeral worker in parallel with other steps. `target` is an existing agent key/id string, `{ definition, ...overrides }`, or an inline `{ config }` object. Returns `{ id, runId, agentId, agentKey, status, text, output, usage, costUsd, branch, filesChanged, error }`. Automatically retries a failed child once on a fresh ephemeral worker (`retries`, default `1`, `0–3`); if all attempts fail it throws a catchable JS error (or returns the failed record when `throwOnFailure: false`). |
-| `wf.map(items, fn, { concurrency?, settle? })` | Runs `fn(item, index, itemWf)` across `items` with bounded concurrency (`default 25`, `max 100`), preserving input order. With `settle: true`, returns `{ ok: true, value } \| { ok: false, error }` per item instead of failing fast. |
+| `wf.map(items, fn, { concurrency?, settle? })` | Runs `fn(item, index, itemWf)` across `items` with bounded concurrency (`default 25`, `max 100`), preserving input order. With `settle: true`, returns `{ ok: true, value } \| { ok: false, error }` per item instead of failing fast. **After an `await` inside `fn`, call `itemWf`**, not the outer `wf` (see below). |
 | `wf.phase(nameOrId, fn)` | Wraps a logical stage of the workflow, emitting `workflow_phase_started` and `workflow_phase_ended` events (even if the stage throws or the workflow is stopped). |
 | `wf.parallel(tasks, { concurrency?, settle? })` | Runs tasks together (`(index, wf) => ...`, prompt string, or `{ prompt, ... }` for `wf.agent`). Optional `concurrency` (`1–100`) bounds in-flight work. |
 | `wf.agent(prompt, { outputSchema? })` | Runs this same agent with that prompt; returns `{ id, status, text, output }`. Runs of one agent serialize, so use `wf.run` / `wf.map` for parallel agent work. |
 | `wf.bash(command, { timeoutSeconds?, cwd?, retryOnResume? })` | Runs a command in the agent's workspace (needs the `bash` builtin); returns `{ exitCode, stdout, stderr, commit? }`. Default timeout 60 s, max 1,170 s. Set `retryOnResume: true` only when the command is idempotent and safe to re-run if the agent restarts mid-command. |
-| `wf.commit(message)` | Points a checkpoint ref (`refs/checkpoints/<slug>`) at the branch head; returns `{ ref, commit, tree }`. |
-| `wf.tool(name, args)` | Calls one of the agent's enabled tools directly. Delegation tools (`delegate`, `spawn_agent`, `wait_agent`, `send_message`) wait for the child result and cache it for replay like other steps. Tools requiring human input, approval, or client execution return `409 tool_requires_input`. |
+| `wf.commit(message, { stepKey? })` | Points a checkpoint ref (`refs/checkpoints/<slug>`) at the branch head; returns `{ ref, commit, tree }`. |
+| `wf.tool(name, args, { stepKey? })` | Calls one of the agent's enabled tools directly. Delegation tools (`delegate`, `spawn_agent`, `wait_agent`, `send_message`) wait for the child result and cache it for replay like other steps. Tools requiring human input, approval, or client execution return `409 tool_requires_input`. |
 | `wf.sleep(ms)` | Waits up to 10,000 ms per call; returns `{ sleptMs, requestedMs? }`. Replays return the cached result without waiting. |
 | `wf.step(name, fn)` | Caches what `fn(wf)` returns under `name`; nested steps are scoped to it. |
+
+Any other name on `wf` throws with what to use instead (`wf.askHuman is not a workflow method: a workflow cannot wait
+for a person yet; ...`).
+
+**Inside `wf.map` / `wf.parallel`, use the item's own `wf` after an `await`.** Each item runs with its own scope
+(`itemWf`, the third argument of a `wf.map` callback, the second of a `wf.parallel` task). The outer `wf` still works
+in the callback's synchronous prefix (before its first `await`, as in `(n) => wf.run(...)`), but after an `await`, with
+more than one item able to run at once in any enclosing `wf.map` / `wf.parallel`, nothing tells which item is calling: its steps would be keyed by the order items
+finish, and a replay would re-run them or hand one item another's result. That call throws
+`... on the outer wf after an await inside wf.map/wf.parallel is ambiguous ...: use the third argument itemWf after
+await`. With `concurrency: 1` the order is fixed and the outer `wf` is allowed.
+
+**Explicit step keys.** `wf.run`, `wf.agent`, `wf.bash`, `wf.tool` (third argument) and `wf.commit` (second argument)
+take `{ stepKey }`: 1-128 letters, digits, `.`, `_`, `:` or `-`. A keyed step is cached under that name in its scope,
+not its position or arguments, so adding steps before it does not move it. A key used twice in one scope in one run
+fails the workflow with `workflow_duplicate_step_key` (the second step would replay the first's result); inside
+`wf.map`, call `itemWf` so each item has its own scope, or put the item in the key. (`wf.run`'s `key` option is still
+the child agent's key; the step's is `stepKey`.)
 
 A step's cache key is its position in the script (per scope) and its arguments. Change the script and rerun with a new
 `idempotencyKey`, or replay finds different steps where cached ones were. Without `idempotencyKey`, each call gets its
@@ -60,6 +161,9 @@ child runs instead of starting duplicate runs or re-forking repositories.
   They default to `builtins: []` and empty `instructions` — never inheriting the leader's `bash`, `files`, `codemode`,
   `delegate`, or system prompt unless requested. (Parent security policies — `network`, read-only `workspace`, and
   `webTools` restrictions — are still inherited so a child cannot widen the leader's policy.)
+- **Definitions with credentials:** a `{ definition }` worker whose definition attaches stored credentials wields them,
+  so a workflow started over REST may run one only with a key that has `credential:read` or `credential:write` (as
+  `/v2/swarms` requires); otherwise the step fails with `403 forbidden` and validate reports it.
 - **Automatic cleanup:** Ephemeral workers created by `wf.run` (and any forked repos they own) are deleted automatically
   right after their step result is written to `step_cache`. Pass `{ keepAgent: true }` to keep a worker and inspect its
   history or branch afterward.
@@ -102,12 +206,14 @@ A failure has `error: { code, message }`: `"workflow_failed"` for script or step
 limits, `"workflow_budget_exceeded"` for budget caps (and `2×` runaway stops), `"workflow_child_limit_exceeded"` for the
 per-workflow child cap, `"workflow_step_interrupted"` when a `wf.bash` step without `retryOnResume: true` was mid-flight
 during a restart, `"workflow_resume_limit"` when the workflow exhausted its 5 automatic resumes, or
+`"workflow_duplicate_step_key"` for an explicit `stepKey` used twice in one scope, or
 `"workflow_interrupted"` for legacy rows recorded without a stored script. Every response carries `startedAt`, `endedAt`,
 `resumeCount` (automatic resumes after restarts), and `resumedAt` (epoch milliseconds of the last resume, or `null`).
 
 - **Endpoints:**
   - `POST /v2/agents/:idOrKey/workflows`: start a workflow (`code`, `idempotencyKey?`, `wait?`, `name?`,
-    `description?`, `phases?`, `budgetUsd?`, `timeoutSeconds?`, `maxChildren?`, `pauseOnBudget?`).
+    `description?`, `phases?`, `budgetUsd?`, `timeoutSeconds?`, `maxChildren?`, `pauseOnBudget?`, `notify?`). The same
+    `idempotencyKey` with other code is `409 idempotency_conflict`.
   - `GET /v2/agents/:idOrKey/workflows`: list workflows on the agent (`limit`, `status`).
   - `GET /v2/agents/:idOrKey/workflows/:workflowId`: read a workflow record.
   - `POST /v2/agents/:idOrKey/workflows/:workflowId/cancel`: stop a running or idle workflow (`status: "stopped"`).
@@ -168,7 +274,9 @@ With `builtins: ["workflows"]` the model gets three tools:
 
 - `run_workflow`: `{ code, idempotencyKey?, wait?, name?, description?, phases?, budgetUsd?, timeoutSeconds?, maxChildren? }`.
   Pass `wait: false` to launch a background workflow and continue or finish the turn; when the workflow ends, camelRun
-  automatically queues a follow-up turn on the agent with the workflow's outcome.
+  automatically queues a follow-up turn on the agent with the workflow's outcome. The turn is written to the agent's
+  outbox with the workflow's final status and delivered with retries, so a restart or a busy account delays it rather
+  than losing it, and a redelivery never starts a second turn.
 - `get_workflow`: `{ workflowId }` — inspect status, phases, cost, and result.
 - `stop_workflow`: `{ workflowId }` — stop an in-flight or idle workflow.
 

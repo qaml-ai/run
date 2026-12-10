@@ -49,38 +49,52 @@ export function resolveWaitMs(input: { wait?: boolean; waitSeconds?: number }, d
 
 export type TaskHandle =
   | { kind: "run"; agentKey: string; runId: string }
-  | { kind: "swarm"; swarmId: string };
+  | { kind: "swarm"; swarmId: string }
+  | { kind: "workflow"; agentKey: string; workflowId: string };
 
 export const runTaskId = (agentKey: string, runId: string): string => `run:${agentKey}:${runId}`;
 
 /**
  * Parses `run:<agentKey>:<runId>` (an agent key may itself contain `:`; run ids never do, so the run id is the part
- * after the last `:`) or `swarm:<swarmId>`. Throws a 400 `invalid_task_id` naming the expected format otherwise.
+ * after the last `:`), `workflow:<agentKey>:<workflowId>` (the same split) or `swarm:<swarmId>`. Throws a 400 `invalid_task_id` naming the expected format otherwise.
  */
 export function parseTaskId(raw: string): TaskHandle {
   const taskId = raw.trim();
   const bad = (why: string) =>
-    new ApiError(400, "invalid_task_id", `Invalid taskId '${taskId.slice(0, 200)}': ${why}. Expected run:<agentKey>:<runId> or swarm:<swarmId>`);
+    new ApiError(400, "invalid_task_id", `Invalid taskId '${taskId.slice(0, 200)}': ${why}. Expected run:<agentKey>:<runId>, workflow:<agentKey>:<workflowId> or swarm:<swarmId>`);
   const sep = taskId.indexOf(":");
   if (sep < 0) throw bad("missing the kind prefix");
   const kind = taskId.slice(0, sep);
   const rest = taskId.slice(sep + 1);
-  if (kind === "run") {
+  if (kind === "run" || kind === "workflow") {
+    const what = kind === "run" ? "run id" : "workflow id";
     const last = rest.lastIndexOf(":");
-    if (last < 0) throw bad("missing the run id");
+    if (last < 0) throw bad(`missing the ${what}`);
     const agentKey = rest.slice(0, last);
-    const runId = rest.slice(last + 1);
+    const id = rest.slice(last + 1);
     if (!agentKey.trim()) throw bad("empty agent key");
     if (agentKey !== agentKey.trim()) throw bad("whitespace around the agent key");
-    if (!runId) throw bad("empty run id");
-    if (/\s/.test(runId)) throw bad("whitespace in the run id");
-    return { kind: "run", agentKey, runId };
+    if (!id) throw bad(`empty ${what}`);
+    if (/\s/.test(id)) throw bad(`whitespace in the ${what}`);
+    return kind === "run" ? { kind: "run", agentKey, runId: id } : { kind: "workflow", agentKey, workflowId: id };
   }
   if (kind === "swarm") {
     if (!rest || rest.includes(":") || /\s/.test(rest)) throw bad("bad swarm id");
     return { kind: "swarm", swarmId: rest };
   }
   throw bad(`unknown kind '${kind.slice(0, 40)}'`);
+}
+
+/**
+ * Hosted MCP's task tools do not serve `workflow:` handles yet (that is the Hosted MCP workflows change); until then
+ * they answer where to read one instead of misreading it as a run or a swarm.
+ */
+export function refuseWorkflowHandle<H extends TaskHandle>(handle: H): Exclude<H, { kind: "workflow" }> {
+  if (handle.kind === "workflow") {
+    throw new ApiError(400, "invalid_task_id",
+      `workflow:<agentKey>:<workflowId> handles are not served by this tool yet; read the workflow with GET /v2/workflows/workflow:${handle.agentKey}:${handle.workflowId} (cancel: POST .../cancel)`);
+  }
+  return handle as Exclude<H, { kind: "workflow" }>;
 }
 
 export interface CompactEvent {
