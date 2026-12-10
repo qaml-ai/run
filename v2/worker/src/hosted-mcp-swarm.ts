@@ -16,7 +16,7 @@ import {
 } from "./lib/fan-out.ts";
 import { normalizeTaskNotify } from "./lib/task-notify.ts";
 import { DeadlineError, withTimeout } from "./lib/reliable.ts";
-import { MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs, waitSecondsSchema } from "./run-poll.ts";
+import { MAX_WAIT_SECONDS, parseTaskId, refuseWorkflowHandle, resolveWaitMs, waitSecondsSchema } from "./run-poll.ts";
 import { callSwarmRpc, cancelSwarmFor, createSwarm, swarmStubFor } from "./swarm/service.ts";
 import { SWARM_MAX_CONCURRENCY, type SwarmSummary } from "./swarm/types.ts";
 import { cancelAllTasks } from "./task-control.ts";
@@ -214,7 +214,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       status: z.enum(["pending", "running", "completed", "failed", "cancelled", "skipped"]).optional().describe("Swarms: only items with this status"),
     }, readAnn,
     async ({ taskId, cursor, limit, status }, extra) => {
-      const handle = parseTaskId(taskId);
+      const handle = refuseWorkflowHandle(parseTaskId(taskId));
       if (handle.kind === "run") return d.pollRunTask(handle, 0, undefined, extra);
       const stub = await swarmStubFor(d.env, tenantId, handle.swarmId);
       const page = await callSwarmRpc("getSwarmTable", () =>
@@ -243,7 +243,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
     { taskId: taskIdParam.describe("Task handle: swarm:<id> or run:<agentKey>:<runId>") },
     { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     async ({ taskId }) => {
-      const handle = parseTaskId(taskId);
+      const handle = refuseWorkflowHandle(parseTaskId(taskId));
       if (handle.kind === "swarm") {
         const summary = await cancelSwarmFor(d.env, tenantId, handle.swarmId);
         return { ...swarmView(summary), cancelled: summary.status === "cancelled" };

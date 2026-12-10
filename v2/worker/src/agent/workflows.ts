@@ -1,7 +1,7 @@
 // AgentDO workflows.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
-import { randomId } from "../crypto.ts";
+import { randomId, sha256Hex } from "../crypto.ts";
 import { nextBoundary } from "../lib/alarm-jobs.ts";
 import { ApiError } from "../types.ts";
 import {
@@ -25,6 +25,8 @@ import {
 } from "../swarm/workflow-step.ts";
 import { normalizeOptionalSpendLimit } from "../swarm/types.ts";
 import { trackAuxiliaryWork } from "./maintenance.ts";
+import { inTransaction, queueWorkflowOutbox } from "../lib/workflow-notify.ts";
+import { armDeliveryAlarmAndDrain, kickDeliveryAlarmAndDrain } from "./delivery.ts";
 
 export type RunWorkflowBody = WorkflowStartOptions;
 
@@ -154,7 +156,29 @@ export async function runWorkflow(t: Agent, body: RunWorkflowBody, insideActiveR
   }
   t.ensureSql();
   const key = typeof body.idempotencyKey === "string" ? body.idempotencyKey.trim() : "";
+  // The script's hash, stored with the workflow: a reused idempotencyKey replays the steps cached under it by
+  // position, so other code under the same key would replay the wrong results (or attach to a workflow running
+  // other code). Refused unless the code is the same.
+  const codeHash = typeof body.code === "string" ? await sha256Hex(body.code) : undefined;
+  body = { ...body, ...(codeHash ? { codeHash } : {}) };
   if (key) {
+    const previous = t.ctx.storage.sql
+      .exec<{ id: string; code_hash: string | null; code: string | null }>(
+        `SELECT id, code_hash, code FROM workflow_runs WHERE scope = ?1 ORDER BY started_at DESC LIMIT 1`,
+        `wf:${key}`,
+      )
+      .toArray()[0];
+    // A row from before code_hash (still running or idle across the deploy) has its code: compare that.
+    const differs = previous?.code_hash
+      ? Boolean(codeHash) && previous.code_hash !== codeHash
+      : typeof previous?.code === "string" && previous.code !== body.code;
+    if (previous && differs) {
+      throw new ApiError(
+        409,
+        "idempotency_conflict",
+        `idempotencyKey '${key.slice(0, 120)}' was used by workflow ${previous.id} with different code; replaying it would mix up cached steps. Use a new idempotencyKey for changed code, or send the same code to attach to that workflow.`,
+      );
+    }
     const running = t.ctx.storage.sql
       .exec<{ id: string }>(
         `SELECT id FROM workflow_runs WHERE scope = ?1 AND status IN ('running', 'idle') ORDER BY started_at DESC LIMIT 1`,
@@ -197,9 +221,14 @@ export async function listWorkflows(t: Agent, opts?: { limit?: number; status?: 
 }
 
 export async function cancelWorkflow(t: Agent, workflowId: string): Promise<WorkflowRecord> {
-  const rec = await cancelWorkflowCtrl(t, workflowId, readWorkflowRecord, writeWorkflowRecord);
+  let queued = false;
+  const rec = await cancelWorkflowCtrl(t, workflowId, readWorkflowRecord, (tt, record) => {
+    queued = writeTerminalWorkflowRecord(tt, record).queued;
+  });
   notifyWorkflowWaiters(t, workflowId, rec);
   cancelWorkflowActiveJobIfIdle(t);
+  // The notification's delivery alarm is armed before the caller hears the workflow stopped.
+  if (queued) await armDeliveryAlarmAndDrain(t);
   return rec;
 }
 
@@ -287,6 +316,80 @@ export async function getWorkflow(t: Agent, workflowId: string): Promise<Workflo
   return record;
 }
 
+/** A page of a workflow's durable events (`workflow_events`, kept per agent up to WF_MAX_EVENTS_RETAINED rows). */
+export interface WorkflowEventsPage {
+  events: Array<{ seq: number; type: string; data: Record<string, unknown>; createdAt: number }>;
+  /** The newest event seq of this workflow (0 when it has none): a cursor that skips everything so far. */
+  latestSeq: number;
+}
+
+/** At most this many events per page (the same page size as the agent's own events, run-poll.ts EVENT_PAGE_SIZE). */
+export const WORKFLOW_EVENTS_PAGE = 500;
+
+/**
+ * `GET /v2/workflows/:handle?cursor=`: the workflow's events after `after` (seq), oldest first. Without `after`, no
+ * events, just `latestSeq`. Reads the indexed `(workflow_id, seq)` rows; the cursor is the table's global seq.
+ */
+export function getWorkflowEventPage(t: Agent, workflowId: string, after?: number): WorkflowEventsPage {
+  t.ensureSql();
+  if (!readWorkflowRecord(t, workflowId)) {
+    throw new ApiError(404, "workflow_not_found", "No workflow with that id on this agent");
+  }
+  const latestSeq = Number(
+    t.ctx.storage.sql
+      .exec<{ s: number | null }>(`SELECT MAX(seq) AS s FROM workflow_events WHERE workflow_id = ?1`, workflowId)
+      .one().s ?? 0,
+  );
+  if (after === undefined) return { events: [], latestSeq };
+  const rows = t.ctx.storage.sql
+    .exec<{ seq: number; type: string; data_json: string; created_at: number }>(
+      `SELECT seq, type, data_json, created_at FROM workflow_events WHERE workflow_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3`,
+      workflowId,
+      after,
+      WORKFLOW_EVENTS_PAGE,
+    )
+    .toArray();
+  return {
+    events: rows.map((r) => {
+      let data: Record<string, unknown> = {};
+      try {
+        data = JSON.parse(r.data_json) as Record<string, unknown>;
+      } catch {
+        // A row that does not parse still moves the cursor.
+      }
+      return { seq: r.seq, type: r.type, data, createdAt: r.created_at };
+    }),
+    latestSeq,
+  };
+}
+
+/** How often `waitWorkflow` reads the workflow's status. */
+const WAIT_TICK_MS = 250;
+
+/**
+ * Waits up to `timeoutMs` (the route caps it at run-poll.ts MAX_WAIT_SECONDS) for a workflow to leave `running`: it
+ * ends, or pauses `idle` at its budget. Answers the record either way; a workflow still running is not an error.
+ */
+export async function waitWorkflow(t: Agent, workflowId: string, timeoutMs: number): Promise<WorkflowRecord> {
+  t.ensureSql();
+  const first = readWorkflowRecord(t, workflowId);
+  if (!first) throw new ApiError(404, "workflow_not_found", "No workflow with that id on this agent");
+  if (first.status !== "running" || !(timeoutMs > 0)) return first;
+  const deadline = Date.now() + timeoutMs;
+  // Each tick reads the status column only (the record, up to 1 MB of JSON, is parsed once at the end), and no waiter
+  // is left behind on the object when the caller gives up.
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, Math.min(WAIT_TICK_MS, Math.max(0, deadline - Date.now()))));
+    const row = t.ctx.storage.sql
+      .exec<{ status: string }>(`SELECT status FROM workflow_runs WHERE id = ?1`, workflowId)
+      .toArray()[0];
+    if (!row || row.status !== "running") break;
+    // A running row no attempt in this isolate owns (an eviction): the full read resumes it, as GET does.
+    if (!t.activeWorkflows.has(workflowId)) readWorkflowRecord(t, workflowId);
+  }
+  return readWorkflowRecord(t, workflowId) ?? first;
+}
+
 export function readWorkflowRecord(t: Agent, workflowId: string): WorkflowRecord | null {
   const row = t.ctx.storage.sql
     .exec<WorkflowRow>(`SELECT * FROM workflow_runs WHERE id = ?1`, workflowId)
@@ -345,7 +448,7 @@ function resumeWorkflowRow(
       },
     };
     if (!t.destroying) {
-      writeWorkflowRecord(t, interrupted, { code: null });
+      writeTerminalWorkflowRecordSync(t, interrupted);
       notifyWorkflowWaiters(t, row.id, interrupted);
       cancelWorkflowActiveJobIfIdle(t);
     }
@@ -373,7 +476,7 @@ function resumeWorkflowRow(
         message: `Workflow time limit: the workflow ran ${totalWallMs / 1000} s, steps included`,
       },
     };
-    writeWorkflowRecord(t, timedOut, { code: null });
+    writeTerminalWorkflowRecordSync(t, timedOut);
     notifyWorkflowWaiters(t, row.id, timedOut);
     cancelWorkflowActiveJobIfIdle(t);
     return timedOut;
@@ -391,7 +494,7 @@ function resumeWorkflowRow(
         message: `Workflow stopped after ${WF_MAX_RESUME_ATTEMPTS} automatic resumes: the agent kept restarting while it ran`,
       },
     };
-    writeWorkflowRecord(t, capped, { code: null });
+    writeTerminalWorkflowRecordSync(t, capped);
     notifyWorkflowWaiters(t, row.id, capped);
     cancelWorkflowActiveJobIfIdle(t);
     return capped;
@@ -463,13 +566,14 @@ export function writeWorkflowRecord(
   t: Agent,
   record: WorkflowRecord,
   options?: { code?: string | null },
-): void {
+): WorkflowRecord {
   let json = JSON.stringify(record);
   let status = record.status;
+  let stored = record;
   if (json.length > WORKFLOW_RECORD_MAX_CHARS) {
     // A DO SQLite row holds at most 2 MB. Keep the record and say what was left out.
     status = "failed";
-    json = JSON.stringify({
+    stored = {
       ...record,
       result: null,
       output: null,
@@ -479,7 +583,8 @@ export function writeWorkflowRecord(
         code: "workflow_result_too_large",
         message: `The workflow's result and logs are ${json.length} characters as JSON; a stored workflow record holds at most ${WORKFLOW_RECORD_MAX_CHARS}. Run it with wait: true to receive the result in the response.`,
       },
-    } satisfies WorkflowRecord);
+    } satisfies WorkflowRecord;
+    json = JSON.stringify(stored);
   }
   const keepCode = status === "running" || status === "idle";
   const hasExplicitCode = options !== undefined && "code" in options;
@@ -503,7 +608,7 @@ export function writeWorkflowRecord(
       record.resumeCount,
       record.resumedAt,
     );
-    return;
+    return stored;
   }
   t.ctx.storage.sql.exec(
     `INSERT INTO workflow_runs (id, scope, status, record_json, started_at, ended_at, code, resume_count, resumed_at)
@@ -525,6 +630,32 @@ export function writeWorkflowRecord(
     record.resumeCount,
     record.resumedAt,
   );
+  return stored;
+}
+
+/**
+ * Writes a workflow's terminal record and, in the same transaction, its outbox rows (lib/workflow-notify.ts): the
+ * `notify.webhook` event unless `notify: false` (the status was already terminal, so it was sent then) and the wake
+ * turn when the workflow asked for one.
+ */
+export function writeTerminalWorkflowRecord(
+  t: Agent,
+  record: WorkflowRecord,
+  opts: { notify?: boolean; wake?: boolean } = {},
+): { record: WorkflowRecord; queued: boolean } {
+  return inTransaction(t, () => {
+    // What was stored (a result too large to keep is stored as failed): the notification says the same.
+    const stored = writeWorkflowRecord(t, record, { code: null });
+    const queued = queueWorkflowOutbox(t, stored, { notify: opts.notify ?? true, wake: opts.wake ?? true });
+    return { record: stored, queued };
+  });
+}
+
+/** The sync callers' version: a terminal write whose outbox rows are armed after the transaction commits. */
+function writeTerminalWorkflowRecordSync(t: Agent, record: WorkflowRecord): WorkflowRecord {
+  const written = writeTerminalWorkflowRecord(t, record);
+  if (written.queued) kickDeliveryAlarmAndDrain(t);
+  return written.record;
 }
 
 export async function executeWorkflowInternal(
@@ -593,10 +724,12 @@ export async function executeWorkflowInternal(
   if (!persistResumable) {
     // Synchronous in-run `run_workflow` tool call: Pi owns turn recovery, so leave `code` null.
     writeWorkflowRecord(t, runningRecord, { code: null });
+    if (body.codeHash) t.ctx.storage.sql.exec(`UPDATE workflow_runs SET code_hash = ?1 WHERE id = ?2`, body.codeHash, workflowId);
   } else {
     try {
       t.ctx.storage.transactionSync(() => {
         writeWorkflowRecord(t, runningRecord, { code: body.code });
+        if (body.codeHash) t.ctx.storage.sql.exec(`UPDATE workflow_runs SET code_hash = ?1 WHERE id = ?2`, body.codeHash, workflowId);
         ensureWorkflowActiveJobSync(t, startedAt);
       });
     } catch (err) {
@@ -689,12 +822,15 @@ function launchWorkflowAttempt(
     );
 
   const settle = async (summary: WorkflowExecutionSummary): Promise<WorkflowRecord> => {
+    // Ephemeral children are deleted first, while the workflow is still active in this isolate: a read during this
+    // await must not see `running` with no live attempt (it would resume a second copy), and the status is read
+    // after it, so a cancel that lands meanwhile is kept (and notified once, by the cancel).
+    await ctrl.flushPendingCleanups();
     const prevStopped = !t.destroying
       ? t.ctx.storage.sql
           .exec<{ status: string; ended_at: number | null }>(`SELECT status, ended_at FROM workflow_runs WHERE id = ?1`, workflowId)
           .toArray()[0]
       : undefined;
-    t.activeWorkflows.delete(workflowId);
     const record: WorkflowRecord =
       prevStopped?.status === "stopped"
         ? {
@@ -713,20 +849,26 @@ function launchWorkflowAttempt(
             resumeCount,
             resumedAt,
           };
-    await ctrl.flushPendingCleanups();
     if (!t.destroying) {
-      writeWorkflowRecord(t, record, { code: null });
+      // A stopped workflow sent its notification and wake turn when it was cancelled.
+      const wasStopped = prevStopped?.status === "stopped";
+      const written = writeTerminalWorkflowRecord(t, record, { notify: !wasStopped, wake: !wasStopped });
+      t.activeWorkflows.delete(workflowId);
       if (persistResumable) cancelWorkflowActiveJobIfIdle(t);
-      ctrl.onSettled(record);
-      notifyWorkflowWaiters(t, workflowId, record);
+      ctrl.onSettled(written.record);
+      notifyWorkflowWaiters(t, workflowId, written.record);
+      if (written.queued) await armDeliveryAlarmAndDrain(t);
+      return written.record;
     } else {
+      t.activeWorkflows.delete(workflowId);
       ctrl.onSettled(record);
       rejectWorkflowWaiters(t, workflowId, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
     }
     return record;
   };
   const fail = async (err: unknown): Promise<never> => {
-    t.activeWorkflows.delete(workflowId);
+    // As in settle: children first, then the status read and write with no await between them.
+    await ctrl.flushPendingCleanups();
     const prevRow = !t.destroying
       ? t.ctx.storage.sql
           .exec<{ status: string; record_json: string }>(`SELECT status, record_json FROM workflow_runs WHERE id = ?1`, workflowId)
@@ -757,13 +899,15 @@ function launchWorkflowAttempt(
             message: err instanceof Error ? err.message : String(err),
           },
         };
-    await ctrl.flushPendingCleanups();
     if (!t.destroying) {
-      writeWorkflowRecord(t, record, { code: null });
+      const written = writeTerminalWorkflowRecord(t, record, { notify: prevRecord === null, wake: prevRecord === null });
+      t.activeWorkflows.delete(workflowId);
       if (persistResumable) cancelWorkflowActiveJobIfIdle(t);
-      ctrl.onFailed(err, record);
-      notifyWorkflowWaiters(t, workflowId, record);
+      ctrl.onFailed(err, written.record);
+      notifyWorkflowWaiters(t, workflowId, written.record);
+      if (written.queued) await armDeliveryAlarmAndDrain(t);
     } else {
+      t.activeWorkflows.delete(workflowId);
       ctrl.onFailed(err, record);
       rejectWorkflowWaiters(t, workflowId, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
     }
@@ -814,11 +958,13 @@ function launchWorkflowAttempt(
               "wf.agent() cannot be called from inside an active run on the same agent (would deadlock waiting for the current run). Run the workflow via POST /v2/agents/:id/workflows or delegate to a child agent instead.",
             );
           }
+          const gate = await ctrl.beforeAgentStep();
           const run = await t.enqueueOrRunPi(
             {
               prompt,
               wait: true,
               admission: "queue",
+              ...(gate.spendLimitUsd !== undefined ? { spendLimitUsd: gate.spendLimitUsd } : {}),
               ...(meta ? { idempotencyKey: `wfstep:${meta.idempotencyKey.slice(0, 32)}` } : {}),
               outputSchema:
                 opts?.outputSchema && typeof opts.outputSchema === "object"
@@ -827,6 +973,7 @@ function launchWorkflowAttempt(
             },
             { waitForQueued: true },
           );
+          ctrl.afterAgentStep(run.usage?.costUsd ?? 0);
           return {
             id: run.id,
             status: run.status,

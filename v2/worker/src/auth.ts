@@ -98,6 +98,8 @@ export async function authenticateRequest(
       return {
         kind: "oauth",
         tenantId: oauth.tenantId,
+        // The grant's account: assertMayUseStoredCredentials checks a team member's grant against it.
+        ...(oauth.accountId ? { accountId: oauth.accountId } : {}),
         keyId: oauth.grantId,
         scopes: oauth.scopes,
       };

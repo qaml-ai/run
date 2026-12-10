@@ -434,6 +434,8 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["code", "TEXT"],
     ["resume_count", "INTEGER NOT NULL DEFAULT 0"],
     ["resumed_at", "INTEGER"],
+    // SHA-256 of the script; a reused idempotencyKey with other code is `409 idempotency_conflict` (agent/workflows.ts).
+    ["code_hash", "TEXT"],
   ]);
   t.sqlReady = true;
   startAlarmJobs(t);

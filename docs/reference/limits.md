@@ -275,6 +275,10 @@ See [Workflows](../guides/workflows.md).
 | Script memory | 32 MiB |
 | Script body (`code`) | 512 KiB UTF-8 (`413 payload_too_large`); keeps `code` + `record_json` comfortably under the 2 MB DO SQLite row limit |
 | Stored workflow record (`workflow_runs.record_json`) | 1,000,000 characters as JSON (`workflow_result_too_large`) |
+| An explicit `stepKey` | 1–128 characters of letters, digits, `.`, `_`, `:` and `-`, unique per scope in one run: long enough for an item id or a URL slug, short enough that a nested step key stays small in `step_cache` |
+| One wait on `/v2/workflows` (`waitSeconds`) | 45 s, the same as `task_status` and `get_run`: it answers before Codex's 60 s default MCP tool timeout, with room for the round trip; a workflow still running is a normal answer with a cursor |
+| Events per `GET /v2/workflows/:handle` page | 50 events or 20 KB of compact JSON, the same as a run poll: one page fits a model's tool result; `moreEvents` says another follows |
+| `POST /v2/workflows/validate` compile | 10 s and 16 MiB in the codemode sandbox: compiling never needs more (the script is not run), and a script that tries to run code at its top level stops there |
 
 ## People
 
