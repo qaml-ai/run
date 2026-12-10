@@ -162,6 +162,12 @@ class TestBaseImagePython(unittest.TestCase):
         self.assertFalse(B.python_satisfies("3.12", "~=3.11.2"))
         self.assertTrue(B.python_satisfies("3.12", "!=3.11.*"))
         self.assertIsNone(B.python_satisfies("3.12", ">=3.10; os_name == 'nt'"))
+        # a minor version stands for the newest 3.12.x (what `uv --python 3.12` picks)
+        self.assertTrue(B.python_satisfies("3.12", ">=3.12.3"))
+        self.assertTrue(B.python_satisfies("3.12", "~=3.12.2"))
+        self.assertFalse(B.python_satisfies("3.12", "<=3.12.0"))
+        self.assertFalse(B.python_satisfies("3.12", "==3.12.1"))
+        self.assertFalse(B.python_satisfies("3.12.1", ">=3.12.3"))
 
 
 class TestPinUvPython(unittest.TestCase):
@@ -192,6 +198,27 @@ class TestPinUvPython(unittest.TestCase):
                     "cd /tmp/new && UV_PROJECT_ENVIRONMENT=/opt/venv uv sync",                 # requires-python excludes 3.12
                     "uv pip install --python /opt/venv/bin/python x"):
             self.assertEqual(self.pin(cmd), cmd)
+
+    def test_interpreter_the_image_names_is_kept(self):
+        files = {**self.FILES, "/opt/p/pyproject.toml": '[project]\nname = "p"\n', "/opt/p/.python-version": "3.11\n"}
+        cmd = "cd /opt/p && UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --locked"
+        self.assertEqual(B.pin_uv_python(cmd, "3.12", self.ROOTS, {}, files.get), cmd)                       # .python-version
+        self.assertEqual(B.pin_uv_python("uv venv /opt/venv", "3.12", self.ROOTS, {}, files.get, "/opt/p"), "uv venv /opt/venv")
+        self.assertEqual(self.pin("uv venv /opt/venv", env={"UV_PYTHON": "3.11"}), "uv venv /opt/venv")       # ENV UV_PYTHON
+        cmd = "export UV_PYTHON=3.11; uv venv /opt/venv"
+        self.assertEqual(self.pin(cmd), cmd)                                                                 # an earlier export
+
+    def test_relative_paths_and_venv_options(self):
+        self.assertEqual(self.pin("cd /tmp && cd new && UV_PROJECT_ENVIRONMENT=/opt/venv uv sync"),
+                         "cd /tmp && cd new && UV_PROJECT_ENVIRONMENT=/opt/venv uv sync")                     # /tmp/new: >=3.13
+        self.assertEqual(self.pin("UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --project new", cwd="/tmp"),
+                         "UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --project new")
+        self.assertEqual(self.pin("UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --project=../new", cwd="/tmp/x"),
+                         "UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --project=../new")
+        self.assertEqual(self.pin("uv venv /opt/venv --prompt foo"), "uv venv --python 3.12 /opt/venv --prompt foo")
+        self.assertEqual(self.pin("uv venv --prompt /opt/x /opt/venv >/dev/null"), "uv venv --python 3.12 --prompt /opt/x /opt/venv >/dev/null")
+        self.assertEqual(self.pin("uv venv /tmp/v >/opt/venv"), "uv venv /tmp/v >/opt/venv")
+        self.assertEqual(self.pin("cd /opt && uv venv venv"), "cd /opt && uv venv --python 3.12 venv")
 
     def test_project_environment_from_env_and_step_cwd(self):
         self.assertEqual(self.pin("uv sync --locked", env={"UV_PROJECT_ENVIRONMENT": "/opt/venv"}, cwd="/opt/verifier-deps"),
@@ -624,28 +651,34 @@ class TestPlanStandIns(TestPlanTaskWithFakeTranslator):
         """vllm/vllm-openai-cpu:v<X>: /opt/venv (3.12) with vLLM X's CPU wheel, first on PATH, in both images; the
         verifier's is its own (the agent image's bootstrap moves the vllm package out of its /opt/venv)."""
         base = {"image": "vllm/vllm-openai-cpu", "tag": "v0.21.0@sha256:fc78", "family": "gpu-ml"}
-        wheel = "https://github.com/vllm-project/vllm/releases/download/v0.21.0/vllm-0.21.0%2Bcpu-cp38-abi3-manylinux_2_34_x86_64.whl"
+        wheel, sha = B.VLLM_CPU_WHEELS["0.21.0"]
 
         def translate(df, context, layout=None):
-            return {"sandbox": {"packages": {}, "setup": [{"command": "mkdir -p /app/x"}], "env": {}}, "base": base,
-                    "unmapped": [{"instruction": "FROM", "line": 1, "reason": "base image vllm/vllm-openai-cpu:v0.21.0 (gpu-ml): the sandbox is one Debian 13 image"}],
+            tests = "pytest" in df
+            return {"sandbox": {"packages": {"pip": ["pytest==9.1.1"] if tests else []}, "setup": [{"command": "mkdir -p /app/x"}], "env": {}}, "base": base,
+                    "unmapped": [{"instruction": "FROM", "line": 1, "reason": "base image docker.io/vllm/vllm-openai-cpu:v0.21.0 (gpu-ml): the sandbox is one Debian 13 image"}],
                     "suggestedLayout": {"paths": {"/app": {"source": "workspace"}}, "workdir": "/app"}}
         with tempfile.TemporaryDirectory() as td:
             t = self._task(Path(td), "FROM vllm/vllm-openai-cpu:v0.21.0\n", {})
-            (t / "tests/Dockerfile").write_text("FROM vllm/vllm-openai-cpu:v0.21.0\n")
+            (t / "tests/Dockerfile").write_text("FROM vllm/vllm-openai-cpu:v0.21.0\nRUN pip install pytest==9.1.1\n")
             (t / "task.toml").write_text('[verifier]\ntimeout_sec = 60\nenvironment_mode = "separate"\n')
-            with mock.patch.object(B, "translate", side_effect=translate), mock.patch.object(B, "vllm_cpu_wheel", return_value=wheel) as w:
+            with mock.patch.object(B, "translate", side_effect=translate), mock.patch("urllib.request.urlopen") as net:
                 plan = B.plan_task(t)
-        w.assert_called_once_with("0.21.0")
-        self.assertEqual(plan.unsupported, [])
+        net.assert_not_called()                                   # a pinned release: no GitHub API call
+        self.assertEqual(plan.unsupported, [])                    # docker.io/ in the reason too
         self.assertIn("/opt/venv", plan.sandbox["layout"]["paths"])
         self.assertEqual(plan.shadowed, ["/opt/venv"])
-        install = B.vllm_cpu_install(wheel)
+        install = B.vllm_cpu_install(wheel, sha)
+        self.assertIn(f"printf '%s  %s\\n' {sha} /tmp/cr-wheels/vllm-0.21.0+cpu-cp38-abi3-manylinux_2_34_x86_64.whl | sha256sum -c - && ", install)
+        self.assertIn("curl --proto =https --proto-redir =https -fsSL --retry 3 -o", install)
         self.assertIn("uv venv --seed --python 3.12 /opt/venv && uv pip install", install)
         self.assertIn(f"--extra-index-url {B.TORCH_CPU_INDEX}", install)
+        self.assertLess(install.index("sha256sum -c"), install.index("uv pip install"))
         setup = [s["command"] for s in plan.sandbox["setup"]]
-        self.assertIn(install, setup)                                                        # the agent image's
-        self.assertTrue(any(c.startswith("unshare") and "uv venv --seed --python 3.12 /opt/venv" in c for c in setup))   # the verifier's, shadowed
+        self.assertIn(install, setup)                                                        # the agent image's (no pip)
+        verifier = [c for c in setup if c.startswith("unshare") and "uv venv --seed --python 3.12 /opt/venv" in c]
+        self.assertEqual(len(verifier), 1)                                                   # the verifier's, shadowed
+        self.assertIn("manylinux_2_34_x86_64.whl pytest==9.1.1 && rm -rf /tmp/cr-wheels", verifier[0])   # its pip install, in /opt/venv
         self.assertIn("/opt/venv/bin", plan.verifier_path)
         self.assertEqual(plan.verifier_env.get("VIRTUAL_ENV"), "/opt/venv")
         env_sh = next(f for f in plan.sandbox["files"] if f["path"] == "cr/env.sh")
@@ -658,15 +691,38 @@ class TestPlanStandIns(TestPlanTaskWithFakeTranslator):
         self.assertEqual(B.vllm_cpu_version({"image": "docker.io/vllm/vllm-openai-cpu", "tag": "v0.21.0"}), "0.21.0")
         self.assertIsNone(B.vllm_cpu_version({"image": "vllm/vllm-openai-cpu", "tag": "latest"}))
         self.assertIsNone(B.vllm_cpu_version({"image": "vllm/vllm-openai", "tag": "v0.21.0"}))   # the CUDA image: not stood in
-        assets = {"assets": [{"name": n, "browser_download_url": "https://x/" + n} for n in (
-            "vllm-0.21.0+cpu-cp38-abi3-manylinux_2_34_aarch64.whl", "vllm-0.21.0+cpu-cp38-abi3-manylinux_2_34_x86_64.whl",
-            "vllm-0.21.0+cu129-cp38-abi3-manylinux_2_34_x86_64.whl", "vllm-0.21.0.tar.gz")]}
+        self.assertIsNone(B.vllm_cpu_version({"image": "vllm/vllm-openai-cpu", "tag": "v0.33.0rc3"}))
+        self.assertEqual(B.vllm_cpu_wheel("0.21.0")[1], "f7473fcd27cc13796e0f13ac79ee55185c283d8821d747d6c9515bef4e10be64")
         import io
-        with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(assets).encode())):
-            self.assertEqual(B.vllm_cpu_wheel("0.21.0"), "https://x/vllm-0.21.0+cpu-cp38-abi3-manylinux_2_34_x86_64.whl")
-        with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"assets": []}')):
+        dl = "https://github.com/vllm-project/vllm/releases/download/v0.99.0/"
+        h = "ab" * 32
+
+        def api(assets):
+            return mock.patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps({"assets": assets}).encode()))
+
+        def asset(n, url=None, digest=f"sha256:{h}"):
+            return {"name": n, "browser_download_url": url or dl + n.replace("+", "%2B"), "digest": digest}
+        good = asset("vllm-0.99.0+cpu-cp38-abi3-manylinux_2_35_x86_64.whl")
+        others = [asset("vllm-0.99.0+cpu-cp38-abi3-manylinux_2_35_aarch64.whl"), asset("vllm-0.99.0+cu129-cp38-abi3-manylinux_2_35_x86_64.whl"),
+                  asset("vllm-0.99.0.tar.gz")]
+        with api([*others, good]):
+            self.assertEqual(B.vllm_cpu_wheel("0.99.0"), (good["browser_download_url"], h))
+        with api(others):
             with self.assertRaisesRegex(RuntimeError, "expected one x86_64 CPU wheel"):
-                B.vllm_cpu_wheel("0.21.0")
+                B.vllm_cpu_wheel("0.99.0")
+        with api([asset(good["name"], url="https://evil.example/" + good["name"])]):
+            with self.assertRaisesRegex(RuntimeError, "is not under"):
+                B.vllm_cpu_wheel("0.99.0")
+        for digest in ("", "md5:00", "sha256:xyz"):
+            with api([asset(good["name"], digest=digest)]):
+                with self.assertRaisesRegex(RuntimeError, "no sha256 digest"):
+                    B.vllm_cpu_wheel("0.99.0")
+        with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(b"not json")):
+            with self.assertRaisesRegex(RuntimeError, "cannot list the release's wheels"):
+                B.vllm_cpu_wheel("0.99.0")
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "t0k"}), api([good]) as net:
+            B.vllm_cpu_wheel("0.99.0")
+        self.assertEqual(net.call_args[0][0].get_header("Authorization"), "Bearer t0k")
 
     def test_vllm_image_venvs_on_its_python(self):
         """vllm-deepseek-streaming: the image's /opt/venv is 3.12; the sandbox's uv picked 3.13, then the controller's
@@ -685,7 +741,7 @@ class TestPlanStandIns(TestPlanTaskWithFakeTranslator):
             t = self._task(Path(td), "FROM vllm/vllm-openai-cpu:v0.21.0\n",
                            {"pyproject.toml": b'[project]\nname = "v"\nrequires-python = ">=3.10"\n',
                             "controller/pyproject.toml": b'[project]\nname = "c"\nrequires-python = ">=3.12,<3.13"\n'})
-            with mock.patch.object(B, "translate", side_effect=translate), mock.patch.object(B, "vllm_cpu_wheel", return_value="https://x/v.whl"):
+            with mock.patch.object(B, "translate", side_effect=translate), mock.patch.object(B, "vllm_cpu_wheel", return_value=("https://x/v.whl", "0" * 64)):
                 plan = B.plan_task(t)
         self.assertIn("/opt/venv", plan.sandbox["layout"]["paths"])
         self.assertIn("/opt/verifier-controller", plan.sandbox["layout"]["paths"])
@@ -701,8 +757,23 @@ class TestPlanStandIns(TestPlanTaskWithFakeTranslator):
                                                  "apt-get install -y jq curl 2>&1 | tail -1\napt-get install -y $PKGS\n")
             with mock.patch.object(B, "translate", side_effect=self._fake(["mkdir -p /app"])):
                 plan = B.plan_task(t, hoist_oracle_apt=True)
-        self.assertEqual([p for p in plan.sandbox["packages"]["system"] if p in ("patch", "jq", "curl")], ["patch", "jq", "curl"])
-        self.assertFalse([p for p in plan.sandbox["packages"]["system"] if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+(=\S+)?", p)])
+        self.assertEqual(plan.sandbox["packages"]["system"], ["patch", "jq", "curl"])   # nothing after `>` or `|` (no `tail`)
+        with tempfile.TemporaryDirectory() as td:
+            t = self._task(Path(td), "FROM ubuntu:24.04\n", {})
+            (t / "solution/solve.sh").write_text("apt-get install -y gcc=4:13.2.0-7ubuntu1 foo=bar) jq\n")
+            with mock.patch.object(B, "translate", side_effect=self._fake(["mkdir -p /app"])):
+                plan = B.plan_task(t, hoist_oracle_apt=True)
+        self.assertEqual(plan.sandbox["packages"]["system"], ["gcc=4:13.2.0-7ubuntu1", "jq"])   # the Worker's Debian name rule
+
+    def test_single_image_verifier_keeps_the_images_environment(self):
+        """No tests/Dockerfile: test.sh runs in the agent's image with its ENV (env.sh), not the sandbox's base PATH."""
+        with tempfile.TemporaryDirectory() as td:
+            t = self._task(Path(td), "FROM ubuntu:24.04\n", {})
+            (t / "tests").mkdir(exist_ok=True)
+            with mock.patch.object(B, "translate", side_effect=self._fake(["mkdir -p /app"])):
+                plan = B.plan_task(t)
+        self.assertNotIn("unset VIRTUAL_ENV", plan.verifier_prefix)
+        self.assertNotIn("CR_BASE_PATH", plan.verifier_prefix)
 
 
 class TestRootHome(unittest.TestCase):

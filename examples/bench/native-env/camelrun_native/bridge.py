@@ -608,55 +608,94 @@ def vllm_cpu_version(base: dict) -> str | None:
     return m.group(1) if m else None
 
 
-def vllm_cpu_wheel(version: str) -> str:
-    """The x86_64 CPU wheel vLLM publishes with release v<version> (vllm-0.21.0+cpu-cp38-abi3-manylinux_2_34_x86_64.whl).
-    The manylinux tag changes between releases, so the name comes from the release's assets."""
+# vLLM's x86_64 CPU wheel per release, pinned with the SHA-256 GitHub reports for the release asset (`digest`), so a
+# moved tag or a replaced asset fails the build instead of installing something else.
+VLLM_CPU_WHEELS = {
+    "0.21.0": ("https://github.com/vllm-project/vllm/releases/download/v0.21.0/vllm-0.21.0%2Bcpu-cp38-abi3-manylinux_2_34_x86_64.whl",
+               "f7473fcd27cc13796e0f13ac79ee55185c283d8821d747d6c9515bef4e10be64"),
+}
+
+
+def vllm_cpu_wheel(version: str) -> tuple[str, str]:
+    """(URL, SHA-256) of the x86_64 CPU wheel vLLM publishes with release v<version>: VLLM_CPU_WHEELS, else the
+    release's assets (GITHUB_TOKEN/GH_TOKEN if set): exactly one `vllm-<version>+cpu-*_x86_64.whl` under the release's
+    download URL, with a sha256 digest. Anything else fails the plan."""
+    if version in VLLM_CPU_WHEELS:
+        return VLLM_CPU_WHEELS[version]
     import urllib.request
     url = f"https://api.github.com/repos/vllm-project/vllm/releases/tags/v{version}"
-    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "camelrun-native-env"})
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "camelrun-native-env"}
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
             assets = json.load(r).get("assets", [])
-    except OSError as e:
+        hits = [a for a in assets if re.fullmatch(rf"vllm-{re.escape(version)}\+cpu-[\w.-]+_x86_64\.whl", a.get("name", ""))]
+    except (OSError, ValueError, AttributeError, TypeError) as e:
         raise RuntimeError(f"vllm/vllm-openai-cpu:v{version}: cannot list the release's wheels ({url}): {e}") from None
-    hits = [a["browser_download_url"] for a in assets if re.fullmatch(rf"vllm-{re.escape(version)}\+cpu-[\w.-]+_x86_64\.whl", a.get("name", ""))]
     if len(hits) != 1:
         raise RuntimeError(f"vllm/vllm-openai-cpu:v{version}: expected one x86_64 CPU wheel in {url}, found {len(hits)}")
-    return hits[0]
+    wheel, digest = hits[0].get("browser_download_url") or "", hits[0].get("digest") or ""
+    prefix = f"https://github.com/vllm-project/vllm/releases/download/v{version}/"
+    if not wheel.startswith(prefix) or "/" in wheel[len(prefix):]:
+        raise RuntimeError(f"vllm/vllm-openai-cpu:v{version}: wheel URL {wheel!r} is not under {prefix}")
+    m = re.fullmatch(r"sha256:([0-9a-f]{64})", digest)
+    if not m:
+        raise RuntimeError(f"vllm/vllm-openai-cpu:v{version}: release asset {hits[0].get('name')} has no sha256 digest ({digest!r})")
+    return wheel, m.group(1)
 
 
-def vllm_cpu_install(wheel: str) -> str:
-    """The image's /opt/venv: `uv venv --python 3.12 --seed /opt/venv`, then vLLM's CPU build with torch from the
-    PyTorch CPU index (the image builds the same vLLM from source against requirements/cpu.txt)."""
-    return (f"uv venv --seed --python 3.12 {VLLM_VENV} && uv pip install -q --python {VLLM_VENV}/bin/python "
-            f"--extra-index-url {TORCH_CPU_INDEX} --index-strategy unsafe-best-match {shlex.quote('vllm @ ' + wheel)}")
+def vllm_cpu_install(wheel: str, sha256: str, reqs: list[str] = ()) -> str:
+    """The image's /opt/venv: `uv venv --python 3.12 --seed /opt/venv`, then vLLM's CPU build (downloaded, checked
+    against its SHA-256) with torch from the PyTorch CPU index (the image builds the same vLLM from source against
+    requirements/cpu.txt), and the image's hoisted `pip install` requirements, which its pip puts in /opt/venv."""
+    name = wheel.rsplit("/", 1)[-1].replace("%2B", "+")
+    local = f"/tmp/cr-wheels/{name}"
+    pkgs = " ".join(shlex.quote(x) for x in [local, *reqs])
+    return (f"mkdir -p /tmp/cr-wheels && curl --proto =https --proto-redir =https -fsSL --retry 3 -o {shlex.quote(local)} {shlex.quote(wheel)} && "
+            f"printf '%s  %s\\n' {sha256} {shlex.quote(local)} | sha256sum -c - && "
+            f"uv venv --seed --python 3.12 {VLLM_VENV} && uv pip install -q --python {VLLM_VENV}/bin/python "
+            f"--extra-index-url {TORCH_CPU_INDEX} --index-strategy unsafe-best-match {pkgs} && rm -rf /tmp/cr-wheels")
 
 
 def python_satisfies(version: str, requires: str) -> bool | None:
-    """Does Python `version` (3.12) satisfy a `requires-python` specifier (">=3.12,<3.13", "~=3.11", "==3.12.*")?
+    """Does Python `version` satisfy a `requires-python` specifier (">=3.12,<3.13", "~=3.11", "==3.12.*")? A minor
+    version (3.12) stands for the newest 3.12.x, which is what `uv --python 3.12` picks (>=3.12.3 yes, <=3.12.0 no).
     None: a clause it cannot read."""
     def key(x: str) -> tuple[int, ...]:
         t = tuple(int(n) for n in x.split("."))
         return t + (0,) * (3 - len(t))
-    have = key(version)
+    clauses = []
     for clause in filter(None, (c.strip() for c in requires.split(","))):
         m = re.fullmatch(r"(~=|===?|!=|<=|>=|<|>)\s*(\d+(?:\.\d+){0,2})(\.\*)?", clause)
         if not m:
             return None
-        op, ver, star = m.groups()
-        want = key(ver)
-        if star or op == "~=":
-            n = len(ver.split(".")) - (op == "~=")
-            prefix = have[:n] == want[:n]
-            ok = (prefix and have >= want) if op == "~=" else prefix if op.startswith("=") else not prefix if op == "!=" else None
-            if ok is None:
-                return None
-        else:
-            ok = {"==": have == want, "===": have == want, "!=": have != want, "<=": have <= want, ">=": have >= want,
-                  "<": have < want, ">": have > want}[op]
-        if not ok:
-            return False
-    return True
+        clauses.append(m.groups())
+
+    def ok(have: tuple[int, ...]) -> bool:
+        for op, ver, star in clauses:
+            want = key(ver)
+            if star or op == "~=":
+                n = len(ver.split(".")) - (op == "~=")
+                prefix = have[:n] == want[:n]
+                good = (prefix and have >= want) if op == "~=" else (not prefix if op == "!=" else prefix)
+            else:
+                good = {"==": have == want, "===": have == want, "!=": have != want, "<=": have <= want, ">=": have >= want,
+                        "<": have < want, ">": have > want}[op]
+            if not good:
+                return False
+        return True
+    parts = version.split(".")
+    if len(parts) >= 3:
+        return ok(key(version))
+    return ok((int(parts[0]), int(parts[1]), 99))   # uv's `--python 3.12` takes the newest 3.12.x it finds
+
+
+# `uv venv` options that take a value (the target is the first other word)
+UV_VENV_VALUE_OPTS = {"--prompt", "--python", "-p", "--index", "--index-url", "--default-index", "--extra-index-url", "-i",
+                      "--find-links", "-f", "--index-strategy", "--keyring-provider", "--link-mode", "--exclude-newer",
+                      "--cache-dir", "--directory", "--project", "--config-file", "--color", "--python-preference"}
 
 
 def pin_uv_python(cmd: str, version: str, roots: set[str], env: dict, project_file, cwd: str | None = None) -> str:
@@ -664,32 +703,47 @@ def pin_uv_python(cmd: str, version: str, roots: set[str], env: dict, project_fi
     `--python <the base image's python>`. In the image's build uv finds that python first; here it finds the sandbox's
     3.13, and a venv on the wrong version is recreated by a later `uv sync` whose project excludes it, which a layout
     path (a mount point) cannot be (vllm-deepseek-streaming: /opt/venv on 3.13, then the controller's
-    requires-python <3.13 made `uv sync` remove /opt/verifier-controller: "Permission denied"). A `uv sync` whose
-    project's requires-python excludes that version is left to choose (`project_file(path)`: a COPY'd file's text)."""
-    out, here = [], cwd
+    requires-python <3.13 made `uv sync` remove /opt/verifier-controller: "Permission denied").
+    Left alone: an interpreter the image names (--python/-p, UV_PYTHON in its ENV or the command, a `.python-version`
+    in the project or working directory), and a `uv sync` whose project's requires-python no version of the base
+    image's python satisfies (`project_file(path)`: a COPY'd file's text)."""
+    if env.get("UV_PYTHON") or re.search(r"\bUV_PYTHON=", cmd):
+        return cmd
+    out, here = [], cwd or "/"
     for seg in re.split(r"(&&|\|\||;|\n)", cmd):
         m = re.search(r"(?<![\w/.-])uv\s+(sync|venv)(?=\s|$)", seg)
         cd = re.match(r"\s*cd\s+(\S+)\s*$", seg)
         if cd:
-            here = cd.group(1).strip("'\"")
-        if not m or re.search(r"(?:^|\s)(?:--python|-p)(?:[\s=]|$)|\bUV_PYTHON=", seg):
+            here = os.path.normpath(os.path.join(here, cd.group(1).strip("'\"")))
+        if not m or re.search(r"(?:^|\s)(?:--python|-p)(?:[\s=]|$)", seg):
             out.append(seg)
             continue
+        words = _shell_words(seg[m.end():])
+        words = words[:next((i for i, w in enumerate(words) if re.match(r"^\d*[<>]", w) or w in ("|", "&")), len(words))]
+        proj = next((words[i + 1] for i, w in enumerate(words[:-1]) if w in ("--project", "--directory")), None) or \
+            next((w.split("=", 1)[1] for w in words if re.match(r"--(?:project|directory)=", w)), None)
+        pdir = os.path.normpath(os.path.join(here, proj)) if proj else here
+        requires = None
         if m.group(1) == "venv":
-            args = [w for w in _shell_words(seg[m.end():]) if not w.startswith("-")]
-            target = args[-1] if args else ".venv"
-            requires = None
+            args, skip = [], False
+            for w in words:
+                if skip:
+                    skip = False
+                elif w.startswith("-"):
+                    skip = w in UV_VENV_VALUE_OPTS
+                else:
+                    args.append(w)
+            target = os.path.normpath(os.path.join(here, args[0])) if args else os.path.join(pdir, ".venv")
         else:
             inline = re.search(r"""(?:^|\s)UV_PROJECT_ENVIRONMENT=(['"]?)([^\s'"]+)\1""", seg)
             target = inline.group(2) if inline else env.get("UV_PROJECT_ENVIRONMENT", "")
-            proj = re.search(r"""--(?:project|directory)[ =](['"]?)([^\s'"]+)\1""", seg)
-            pdir = proj.group(2) if proj else here
-            text = project_file(f"{pdir.rstrip('/')}/pyproject.toml") if pdir else None
+            text = project_file(f"{pdir.rstrip('/')}/pyproject.toml")
             try:
                 requires = (tomllib.loads(text).get("project") or {}).get("requires-python") if text else None
             except tomllib.TOMLDecodeError:
                 requires = None
-        if target.rstrip("/") not in roots or (requires and python_satisfies(version, requires) is False):
+        pinned_by_file = any(project_file(f"{d.rstrip('/')}/.python-version") is not None for d in {pdir, here})
+        if target.rstrip("/") not in roots or pinned_by_file or (requires and python_satisfies(version, requires) is False):
             out.append(seg)
             continue
         out.append(seg[:m.end()] + f" --python {version}" + seg[m.end():])
@@ -1019,7 +1073,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
                 continue   # the dnf install maps to Debian packages below
             if not (u["instruction"] == "ENV" and re.match(r"ENV \w+: the sandbox sets", u["reason"])) and not re.match(r"(COPY|ADD) to /tmp/", u["reason"]) \
                     and not HANDLED_UNMAPPED.match(u["reason"]) and not (v in mamba and u["reason"].startswith("base image mambaorg/micromamba")) \
-                    and not (v in vllm and u["reason"].startswith("base image vllm/vllm-openai-cpu")):
+                    and not (v in vllm and re.match(r"base image (?:docker\.io/)?vllm/vllm-openai-cpu[:@]", u["reason"])):
                 plan.unsupported.append(f"{label} L{u['line']} {u['instruction']}: {u['reason']}")
         pk = (r["sandbox"] or {}).get("packages", {})
         system += [p for p in pk.get("system", []) if p not in system]
@@ -1057,15 +1111,15 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             env.update({k: x for k, x in venv_env.items() if k not in env})
         # The base image's global python comes after the image's own ENV PATH entries, as /usr/local/bin in Docker
         # (roy-polymorph-cn: `ENV PATH=/opt/venv/bin:$PATH` must win over the python:3.12 base's python).
-        plan.verifier_path = vpath + ([f"{VERIFIER_VENV}/bin"] if pyv[True] else [])
+        # vllm/vllm-openai-cpu: /opt/venv/bin is first on the image's ENV PATH, before any global-python stand-in
+        plan.verifier_path = vpath + ([f"{VLLM_VENV}/bin"] if True in vllm else []) + ([f"{VERIFIER_VENV}/bin"] if pyv[True] else [])
         if True in vllm:
-            plan.verifier_path.append(f"{VLLM_VENV}/bin")
             plan.verifier_env.setdefault("VIRTUAL_ENV", VLLM_VENV)
-    if pyv[False]:
-        agent_path.append(f"{AGENT_VENV}/bin")
     if False in vllm:
         agent_path.append(f"{VLLM_VENV}/bin")
         agent_exports.setdefault("VIRTUAL_ENV", VLLM_VENV)
+    if pyv[False]:
+        agent_path.append(f"{AGENT_VENV}/bin")
 
     files: list[dict] = []
     setup: list[dict] = []
@@ -1114,8 +1168,10 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         venv = VERIFIER_VENV if v else AGENT_VENV
         label = "tests" if v else "env"
         if v in vllm:
-            setup.append({"command": vllm_cpu_install(vllm_wheels[vllm[v]]), "_v": v})
-            plan.notes.append(f"{label} base image vllm/vllm-openai-cpu:v{vllm[v]}: {VLLM_VENV} on Python 3.12 with vLLM's CPU wheel {vllm_wheels[vllm[v]].rsplit('/', 1)[-1]}")
+            wheel, sha = vllm_wheels[vllm[v]]
+            setup.append({"command": vllm_cpu_install(wheel, sha, [] if pyv[v] else side_pip.get(v, [])), "_v": v})
+            plan.notes.append(f"{label} base image vllm/vllm-openai-cpu:v{vllm[v]}: {VLLM_VENV} on Python 3.12 with vLLM's CPU wheel "
+                              f"{wheel.rsplit('/', 1)[-1].replace('%2B', '+')} (sha256 {sha[:12]}...)")
         if pyv[v]:
             cmd = f"uv venv --seed --python {pyv[v]} {venv}"
             if tuple(map(int, pyv[v].split("."))) < (3, 12):
@@ -1251,7 +1307,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         # only Debian package names (`2>&1` leaves a `2`, `$PKGS` is unknown here)
         for m in re.finditer(r"apt-get install(?: -\S+)* ([^\n&|;<>]+)", sol.replace("\\\n", " ")):
             for p in m.group(1).replace("\\", " ").split():
-                if re.fullmatch(r"[a-z0-9][a-z0-9+.-]+(=\S+)?", p) and p not in system:
+                if re.fullmatch(r"[a-z0-9][a-z0-9+.-]+(=([0-9]+:)?[0-9][A-Za-z0-9.+~-]*)?", p) and p not in system:
                     system.append(p)
                     plan.notes.append(f"oracle apt package {p} hoisted into the environment")
 
@@ -1290,7 +1346,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         return re.sub(r"chmod -R ([0-7]{3,4}) ((?:/[^\s;&|]+ ?)+?)(?=\s*(?:&&|;|\||$))", chmod, cmd)
 
     # The image's own ENV for the verifier's commands (its PATH, VIRTUAL_ENV, separate-mode ENV), not the agent's.
-    vprefix = BASE_PATH + "".join(f"export {k}={shlex.quote(x)}; " for k, x in plan.verifier_env.items())
+    # One image (no tests/Dockerfile): test.sh runs in the agent's image, with its ENV (env.sh), as in Harbor.
+    vprefix = (BASE_PATH if True in sides else "") + "".join(f"export {k}={shlex.quote(x)}; " for k, x in plan.verifier_env.items())
     if plan.verifier_path:
         vprefix += f"export PATH={shlex.quote(':'.join(plan.verifier_path))}:$PATH; "
     plan.verifier_prefix = vprefix

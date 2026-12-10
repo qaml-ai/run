@@ -59,7 +59,12 @@ container. Here the task's environment is rebuilt as a camelRun **sandbox enviro
   and the RHEL family keep Debian's). Ubuntu-based images
   get Ubuntu's fontconfig default, subpixel rgb (Debian's is none; Chromium text rendering follows it). The
   playwright/python image's python is its Ubuntu release's (noble: 3.12), with the image's `playwright==<v>`. A stand-in
-  venv also gets the image's hoisted `pip install` requirements (`packages.pip` goes to the sandbox's own venv). `python3 -m venv` uses the base image's python3 version;
+  venv also gets the image's hoisted `pip install` requirements (`packages.pip` goes to the sandbox's own venv). `python3 -m venv` uses the base image's python3 version, and so does a `uv sync`/`uv venv` that makes an
+  environment at an `/opt` env layout path without naming an interpreter (unless `UV_PYTHON`, a `.python-version` or
+  the project's `requires-python` says otherwise): a venv on the wrong version cannot be recreated at a mount point.
+  `vllm/vllm-openai-cpu:v<X>` is its `/opt/venv` (Python 3.12, `VIRTUAL_ENV`, first on PATH) with vLLM's own x86_64
+  CPU wheel of release v<X>, checked against the SHA-256 of the release asset (pinned in `VLLM_CPU_WHEELS`, else
+  read from the GitHub release), torch from the PyTorch CPU index, and the image's hoisted `pip install`s;
   `python3 -I -S` sees the stand-in venv's packages; site-packages `artifacts` go from the agent's venv to the
   verifier's.
 - **`ENV PATH`, `VIRTUAL_ENV` and the other reserved names:** the API reports them as unmapped and drops them. The
