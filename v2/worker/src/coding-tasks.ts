@@ -27,8 +27,9 @@ import {
 } from "./lib/coding-task.ts";
 import { CREDENTIAL_KEY_RE } from "./lib/egress-secrets.ts";
 import { apiError } from "./lib/error-codes.ts";
-import { GITHUB_TOKEN_AS_KEY, looksLikeGitHubToken } from "./lib/github-repos.ts";
-import { fetchChecked } from "./lib/reliable.ts";
+import { GITHUB_TOKEN_AS_KEY, githubCredentialHint, looksLikeGitHubToken } from "./lib/github-repos.ts";
+import { DeadlineError, fetchChecked, sleep, withTimeout } from "./lib/reliable.ts";
+import { isRunInFlight } from "./run-poll.ts";
 import { normalizeTaskNotify } from "./lib/task-notify.ts";
 import type { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, extractApiError, type AuthContext, type Env, type RpcStub, type RunRecord } from "./types.ts";
@@ -202,8 +203,10 @@ export async function startCodingTask(deps: StartCodingTaskDeps, raw: StartCodin
         if (existingCred || extractApiError(err)?.status !== 403) throw err;
       }
       if (!credential) {
+        const candidates = githubCredentialCandidates(repo);
+        const hint = githubCredentialHint(candidates[0]!, repo.url, { readOnly: true }).replaceAll("{{BASE_URL}}", deps.publicOrigin);
         throw apiError("github_probe_unavailable",
-          `Cannot verify if ${repo.url} is public (transient error or timed out) and no stored credential found; retry or pass credential.`);
+          `Cannot verify whether ${repo.url} is public (the GitHub check timed out or failed transiently) and no stored credential was found. Retry shortly, or pass a stored credential key. ${hint}`);
       }
     }
   }
@@ -215,7 +218,7 @@ export async function startCodingTask(deps: StartCodingTaskDeps, raw: StartCodin
   if (!state || !coderAgentMatches(state, want)) {
     if (state && (state.status === "running" || state.activeRunId)) {
       throw new ApiError(409, "agent_busy",
-        `Busy on ${key} (${state.model} -> ${want.model}). Wait for run ${state.activeRunId ?? ""} or omit model/credential.`);
+        `Another task is running on ${key}, and this one needs a different model or credential (${state.model} -> ${want.model}). Retry once it finishes (get_run { agent: "${key}", runId: "${state.activeRunId ?? ""}" }), or leave model and credential as they are to queue behind it.`);
     }
     const agent = await deps.upsertAgent({ key, ...want });
     agentId = agent.id;
@@ -228,4 +231,21 @@ export async function startCodingTask(deps: StartCodingTaskDeps, raw: StartCodin
   });
 
   return mk(agentId!, run, false, { model, ...(credential ? { credential } : {}) });
+}
+
+/** Waits up to `waitMs` (capped at `MAX_WAIT_SECONDS`) for a newly started coding run to settle. */
+export async function waitForCodingRunCapped(stub: RpcStub<AgentDO>, run: RunRecord, waitMs: number, signal?: AbortSignal): Promise<RunRecord> {
+  const deadline = Date.now() + waitMs;
+  while (waitMs > 0 && isRunInFlight(run.status) && !signal?.aborted) {
+    const left = deadline - Date.now();
+    if (left <= 0) break;
+    try {
+      await sleep(Math.min(250, left), signal);
+      run = await withTimeout(() => stub.getRun(run.id), Math.max(500, Math.min(2_000, deadline - Date.now() + 500)), "coding wait", { signal });
+    } catch (err) {
+      if (err instanceof DeadlineError || signal?.aborted) break;
+      throw err;
+    }
+  }
+  return run;
 }

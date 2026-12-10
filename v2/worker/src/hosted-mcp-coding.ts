@@ -35,27 +35,27 @@ import { ApiError, type AgentUpsertInput, type AuthContext, type Env, type RpcSt
 
 type TenantStub = ReturnType<typeof getTenantStub>;
 
-const POLL_MS = 2_000;
-
 /** The server instructions' line about coding handoff (appended to hosted-mcp.ts's). */
 export const CODING_MCP_INSTRUCTIONS =
-  "- Coding handoff: delegate_task({ repo: \"owner/name\", task, mode?, budgetUsd? }): mode \"pr\" (default) pushes and opens a PR (needs stored GitHub token; never pass a token); mode \"patch\" clones read-only (no token for public repos), commits locally without pushing, and returns { branch, head, base, summary, testsPassed } (no prUrl). Poll task_status({ taskId, cursor }); task_artifacts({ taskId, kind: \"patch\" | \"diff\" }) returns changes.\n" +
-  "- Changes from any run (no push): attach githubRepos (or clone under /workspace), run send_message, then task_artifacts({ taskId: \"run:<agentKey>:<runId>\", kind: \"diff\" | \"patch\" }); page with offset: nextOffset while truncated.";
+  "- Coding handoff: delegate_task({ repo: \"owner/name\", task, mode?, budgetUsd? }): mode \"pr\" (default) works on a branch and opens a pull request (a person must store the GitHub token as a credential first; never pass a token to a tool); mode \"patch\" clones read-only (public repos need no token), commits locally without pushing, and returns { branch, head, base, summary, testsPassed } (no prUrl). Poll task_status({ taskId, cursor }) until done; task_artifacts({ taskId, kind: \"patch\" | \"diff\" }) returns changes.\n" +
+  "- Getting changes back from any cloud run (no push needed): give the agent a repository (upsert_agent githubRepos, or let it clone under /workspace), send_message the work, then task_artifacts({ taskId: \"run:<agentKey>:<runId>\", kind: \"diff\" | \"patch\" }). kind patch is a git format-patch mbox of its commits for git am; diff also covers uncommitted files for git apply. Fetch every page: while truncated, call again with offset: nextOffset and append.";
 
 const TOKEN_REFUSED =
-  "githubRepos take url, credential, checkout, branch, mountPath, readOnly. A GitHub token is never accepted over MCP (store via PUT /v2/credentials/<key>, allowedHosts github.com and api.github.com).";
+  "githubRepos entries take url, credential, checkout, branch, mountPath and readOnly. A GitHub token is never accepted over MCP " +
+  "(it would land in the model's transcript): the person stores it with PUT /v2/credentials/<key> (allowedHosts " +
+  "github.com and api.github.com), and the entry names it as credential.";
 
 const githubRepoSchema = z.strictObject({
   url: z.string().min(1).describe("https://github.com/<owner>/<repo> (no .git)"),
   credential: z.string().min(1).max(128).nullable().optional()
-    .describe("Stored credential key (PUT /v2/credentials/<key>; never pass a token). Omit to keep existing (none for public read-only); null clears"),
+    .describe("Key of a stored credential holding the repository's GitHub token (stored by a person with PUT /v2/credentials/<key>; never pass a token here). Omit to keep the stored one (none for a public repository, read-only); null clears it."),
   checkout: z.union([
     z.strictObject({ type: z.literal("branch"), name: z.string().min(1) }),
     z.strictObject({ type: z.literal("commit"), sha: z.string().min(7) }),
-  ]).optional().describe("Branch or commit (default branch). Fixed once attached"),
-  branch: z.string().min(1).optional().describe("Branch shorthand"),
-  mountPath: z.string().min(1).optional().describe("Path under /workspace (default /workspace/<repo>)"),
-  readOnly: z.boolean().optional().describe("Read-only clone (no pushurl/GH_TOKEN, fetch-only creds)"),
+  ]).optional().describe("Branch or commit to clone (default: the repository's default branch). Fixed once attached."),
+  branch: z.string().min(1).optional().describe("Shorthand for checkout { type: 'branch', name }"),
+  mountPath: z.string().min(1).optional().describe("Where to clone, under /workspace (default /workspace/<repo>)"),
+  readOnly: z.boolean().optional().describe("Read-only clone: disable remote pushurl, omit GH_TOKEN/GITHUB_TOKEN, and restrict any credential to clone/fetch only"),
 }, { error: (iss) => (iss.code === "unrecognized_keys" ? TOKEN_REFUSED : undefined) });
 
 /**
@@ -64,15 +64,15 @@ const githubRepoSchema = z.strictObject({
  */
 export const codingAgentFieldsSchema = {
   githubRepos: z.array(githubRepoSchema).max(16).nullable().optional()
-    .describe("GitHub repos cloned before runs (auth via stored credential; null detaches)"),
+    .describe("GitHub repositories cloned into the workspace before each run (git, gh and pushes authenticate through the stored credential; the token never enters the sandbox). null detaches them."),
   sandbox: z.record(z.string(), z.unknown()).nullable().optional()
-    .describe("Sandbox: { packages?, setup?, env?, files?, services?, layout?, instanceType?, idleTimeoutSeconds?, prewarm? }; null resets"),
+    .describe("Sandbox environment as PUT /v2/agents takes it: { packages?, setup?, env? (non-secret), files?, services?, layout?, instanceType?, idleTimeoutSeconds?, prewarm? }; null for the bare image"),
   network: z.strictObject({
     allowedHosts: z.array(z.string()).optional(),
     blockedHosts: z.array(z.string()).optional(),
     packageManagers: z.boolean().optional(),
   }).nullable().optional()
-    .describe("Egress: { allowedHosts } (include github.com, api.github.com for repos) or { blockedHosts }; null unrestricted"),
+    .describe("Sandbox egress: { allowedHosts } (an allowlist; include github.com and api.github.com for repositories), or { blockedHosts }; null for unrestricted"),
 };
 
 type McpGitHubRepoArg = z.infer<typeof githubRepoSchema>;
@@ -151,28 +151,28 @@ export interface CodingToolDeps {
 
 export function registerCodingTools(d: CodingToolDeps): void {
   d.register("delegate_task", "Delegate a coding task",
-    `Hand a coding task on GitHub to a cloud agent: default mode "pr" works on camelrun/<task>, runs tests, commits, pushes and opens a pull request using a stored GitHub token (PUT /v2/credentials/github-<owner>-<repo>, github-<owner>, or github; never pass a token). ` +
-    `Mode "patch" clones read-only (no token for public repos; optional read-only stored credential for private), commits locally with pushing/PRs disabled, answering { branch, head, base, summary, testsPassed } without prUrl for task_artifacts. ` +
-    `Returns immediately (or waits up to ${MAX_WAIT_SECONDS}s) with taskId run:<agentKey>:<runId>; poll task_status. Reuses one agent per repo+mode (coder-/patch-); budgetUsd defaults ${DELEGATE_DEFAULT_BUDGET_USD}, max ${DELEGATE_MAX_BUDGET_USD}.`,
+    `Hand a coding task on a GitHub repository to a cloud agent: default mode "pr" works on a new branch camelrun/<task>, follows repository conventions, runs its tests, commits, pushes and opens a pull request, and requires the repository's GitHub token stored by a person as a credential (PUT /v2/credentials/github-<owner>-<repo>, or github-<owner>, or github; never pass a token here). ` +
+    `Mode "patch" clones read-only (no token for public repos; optional read-only stored credential for private), commits locally with push/PR disabled, and returns { branch, head, base, summary, testsPassed } (no prUrl) for task_artifacts. ` +
+    `Returns at once (or after waitSeconds, at most ${MAX_WAIT_SECONDS}) with taskId run:<agentKey>:<runId>; poll task_status { taskId, cursor } (or get_run) until done. Reuses one agent per repo+mode (coder-<owner>--<repo> or patch-<owner>--<repo>); budgetUsd caps spend (default ${DELEGATE_DEFAULT_BUDGET_USD}, at most ${DELEGATE_MAX_BUDGET_USD}).`,
     {
-      repo: z.string().min(1).describe("GitHub repo: owner/name or URL"),
-      task: z.string().min(1).max(100_000).optional().describe("Task instructions"),
+      repo: z.string().min(1).describe("GitHub repository: owner/name or https://github.com/owner/name"),
+      task: z.string().min(1).max(100_000).optional().describe("What to do, as you would tell an engineer (the issue, the bug, the acceptance criteria)"),
       prompt: z.string().min(1).max(100_000).optional().describe("Alias for task"),
       mode: z.enum(["pr", "patch"]).optional()
-        .describe("pr (default: pushes+PR; needs stored token) or patch (read-only clone, no token for public, local commits for task_artifacts)"),
+        .describe("pr (default: commits, pushes, opens a PR; stored GitHub token required) or patch (read-only clone, public repos need no token, commits locally without pushing for task_artifacts)"),
       budgetUsd: z.number().positive().max(DELEGATE_MAX_BUDGET_USD).optional()
-        .describe(`Spend limit USD (default ${DELEGATE_DEFAULT_BUDGET_USD}, max ${DELEGATE_MAX_BUDGET_USD})`),
-      model: z.string().min(1).optional().describe("Model ID (default azure/gpt-6.2-sol)"),
-      preset: z.string().min(1).optional().describe("Preset (camelrun/coder or camelrun/coder-patch)"),
+        .describe(`Spend limit of this task in USD (default ${DELEGATE_DEFAULT_BUDGET_USD})`),
+      model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's, azure/gpt-6.2-sol)"),
+      preset: z.string().min(1).optional().describe("Agent preset (default camelrun/coder in pr mode, camelrun/coder-patch in patch mode)"),
       credential: z.string().min(1).max(128).optional()
-        .describe("Stored GitHub credential key (auto-resolves github-<owner>-<repo>, github-<owner>, github; omitted on public patch repos)"),
+        .describe("Key of the stored credential with the GitHub token (default: the first of github-<owner>-<repo>, github-<owner>, github that exists; omitted for public repos in patch mode)"),
       notify: z.strictObject({ webhook: z.string().url() }).optional()
-        .describe("Signed webhook POST on settle; secret at GET /v2/webhooks/notify-secret"),
+        .describe("Completion notification: one signed POST (task.completed, task.failed, task.cancelled, or task.input_required when it needs an answer) to this https URL; the receiver verifies X-CamelRun-Signature with the account's notify secret (a person reads it from GET /v2/webhooks/notify-secret)"),
       requestId: z.string().min(1).max(120).optional()
-        .describe("Idempotency key"),
-      wait: z.boolean().optional().describe(`Wait up to ${MAX_WAIT_SECONDS}s (keeps running either way)`),
+        .describe("Idempotency key: retrying with the same requestId returns the same task"),
+      wait: z.boolean().optional().describe(`Wait up to ${MAX_WAIT_SECONDS} s for the task to finish (same as waitSeconds: ${MAX_WAIT_SECONDS})`),
       waitSeconds: waitSecondsSchema.optional()
-        .describe(`Wait seconds (0-${MAX_WAIT_SECONDS}, default 0)`),
+        .describe(`Seconds to wait for the task to finish before returning (0-${MAX_WAIT_SECONDS}, default 0); it keeps running either way`),
     },
     { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     async (args, extra) => {
@@ -206,17 +206,19 @@ export function registerCodingTools(d: CodingToolDeps): void {
     { scope: "agent:admin" });
 
   d.register("task_artifacts", "Get a run's diff or patch",
-    "Diff or format-patch mbox of a finished run's git working copy (any run:<agentKey>:<runId>). " +
-    `Returns filesChanged (max 200, caches excluded), base, baseCommit, head, and paged bytes (default ${ARTIFACT_PAGE_BYTES}, max ${ARTIFACT_MAX_PAGE_BYTES}; poll offset: nextOffset while truncated).`,
+    "The changes a finished run made in its agent's git working copy (the agent's githubRepos repository, or the one git clone under /workspace), for any run:<agentKey>:<runId> (send_message, start_agent or delegate_task). " +
+    "kind \"diff\" (default): the unified diff of the commits since base plus uncommitted and untracked files (git apply). kind \"patch\": a git format-patch mbox of the commits since base (git am); with only uncommitted changes it says so, use diff. " +
+    `Returns filesChanged (status and path, at most 200, node_modules and package stores excluded and counted), base, baseCommit, head, and one page of at most maxBytes (default ${ARTIFACT_PAGE_BYTES}, at most ${ARTIFACT_MAX_PAGE_BYTES}); while truncated is true, call again with offset: nextOffset and append the pages in order. ` +
+    "A delegate_task run defaults to its branch. An agent with no git working copy gets no_git_workspace: give it githubRepos. Runs one read-only git command in the agent's sandbox.",
     {
-      taskId: z.string().min(1).describe("run:<agentKey>:<runId>"),
-      kind: z.enum(["diff", "patch"]).optional().describe("diff (commits+uncommitted, default) or patch (git format-patch mbox)"),
-      branch: z.string().min(1).optional().describe("Branch to inspect"),
-      base: z.string().min(1).optional().describe("Base branch, tag, or commit"),
-      mountPath: z.string().min(1).optional().describe("Mount path under /workspace"),
-      offset: z.number().int().min(0).optional().describe("Byte offset (default 0)"),
+      taskId: z.string().min(1).describe("run:<agentKey>:<runId>, as send_message, start_agent, get_run or delegate_task return"),
+      kind: z.enum(["diff", "patch"]).optional().describe("diff (default: commits since base plus uncommitted files) or patch (git format-patch of the commits since base)"),
+      branch: z.string().min(1).optional().describe("Read this branch's commits instead of the working copy (default: the working copy, or a delegate_task's branch)"),
+      base: z.string().min(1).optional().describe("Base branch, tag or commit (default: the remote's default branch)"),
+      mountPath: z.string().min(1).optional().describe("The working copy's path under /workspace when the agent has several"),
+      offset: z.number().int().min(0).optional().describe("Byte offset of the page: 0 (default), then the previous reply's nextOffset"),
       maxBytes: z.number().int().min(ARTIFACT_MIN_PAGE_BYTES).max(ARTIFACT_MAX_PAGE_BYTES).optional()
-        .describe(`Page size bytes (default ${ARTIFACT_PAGE_BYTES}, max ${ARTIFACT_MAX_PAGE_BYTES})`),
+        .describe(`Page size in bytes (default ${ARTIFACT_PAGE_BYTES}, ${ARTIFACT_MIN_PAGE_BYTES} to ${ARTIFACT_MAX_PAGE_BYTES})`),
     },
     { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     async ({ taskId, kind, branch, base, mountPath, offset, maxBytes }) => {

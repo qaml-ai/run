@@ -38,7 +38,7 @@ import { registerCamelfsGcRoutes } from "./camelfs-gc-routes.ts";
 import { registerObjects } from "./camelfs/object-index.ts";
 import { objectKey, storeVerifiedBlob } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
-import { API_ERROR_CODES, DeadlineError, apiError, logEvent, readStreamBounded, sleep, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
+import { API_ERROR_CODES, apiError, logEvent, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { readRunArtifact } from "./lib/run-artifacts.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
@@ -66,7 +66,7 @@ import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
 import { normalizeRunVerify, type RunVerifySpec } from "./lib/run-verify.ts";
 import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
 import { codingTaskView, getPreset, PRESETS } from "./lib/coding-task.ts";
-import { codingTaskExtras, startCodingTask } from "./coding-tasks.ts";
+import { codingTaskExtras, startCodingTask, waitForCodingRunCapped } from "./coding-tasks.ts";
 import { isRunInFlight, MAX_WAIT_SECONDS, resolveWaitMs } from "./run-poll.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
@@ -209,8 +209,6 @@ import {
   type DeclaredModelSpec,
   type Env,
   type QueueMessagePayload,
-  type RpcStub,
-  type RunRecord,
   type StartRunInput,
 } from "./types.ts";
 import {
@@ -808,23 +806,6 @@ app.get("/v2/models", tenantRoute(["models:read", "agent:read"], async (c, auth)
 // and the CLI can make the same agent with PUT /v2/agents/:key.
 app.get("/v2/presets", tenantRoute(["agent:read"], async (c) => c.json({ presets: Object.values(PRESETS) })));
 app.get("/v2/presets/:scope/:name", tenantRoute(["agent:read"], async (c) => c.json(getPreset(`${param(c, "scope")}/${param(c, "name")}`))));
-
-/** Waits up to `waitMs` (capped at `MAX_WAIT_SECONDS`) for a newly started coding run to settle. */
-async function waitForCodingRunCapped(stub: RpcStub<AgentDO>, run: RunRecord, waitMs: number, signal?: AbortSignal): Promise<RunRecord> {
-  const deadline = Date.now() + waitMs;
-  while (waitMs > 0 && isRunInFlight(run.status) && !signal?.aborted) {
-    const left = deadline - Date.now();
-    if (left <= 0) break;
-    try {
-      await sleep(Math.min(250, left), signal);
-      run = await withTimeout(() => stub.getRun(run.id), Math.max(500, Math.min(2_000, deadline - Date.now() + 500)), "coding wait", { signal });
-    } catch (err) {
-      if (err instanceof DeadlineError || signal?.aborted) break;
-      throw err;
-    }
-  }
-  return run;
-}
 
 // Coding handoff (coding-tasks.ts): REST counterpart to Hosted MCP's delegate_task (pr or patch mode).
 app.post("/v2/coding-tasks", tenantRoute("agent:admin", { disallowOAuth: true }, async (c, auth) => {

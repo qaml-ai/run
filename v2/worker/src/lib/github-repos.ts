@@ -234,15 +234,19 @@ export async function storeGitHubToken(
   env: Env, tenant: TenantStub, tenantId: string, parent: string, resourceId: string, token: string | null, credential?: GitHubCredentialRef,
   opts?: { readOnly?: boolean; repoUrl?: string },
 ): Promise<void> {
-  const readOnlyFields = opts?.readOnly ? { read_only: true as const, ...(opts.repoUrl ? { repo_url: opts.repoUrl } : {}) } : {};
-  if (credential) {
-    // A reference to a stored credential (`githubRepos[].credential`): no copy of the value, so a rotation or a delete
-    // of the credential reaches the gateway at its next request.
-    await tenant.compatPut(NS_GITHUB_TOKEN, resourceId, { token: { resource_id: resourceId, session_id: parent, sealed: null, credential_id: credential.id, credential_key: credential.key, ...readOnlyFields, updated_at: new Date().toISOString() } }, parent);
-    return;
-  }
-  const sealed = token === null ? null : await sealSecretBound(token, vaultKeys(env), tokenAad(tenantId, resourceId));
-  await tenant.compatPut(NS_GITHUB_TOKEN, resourceId, { token: { resource_id: resourceId, session_id: parent, sealed, ...readOnlyFields, updated_at: new Date().toISOString() } }, parent);
+  // Credential references store no copy of the value, so rotation or deletion reaches the gateway next request.
+  const fields = credential
+    ? { sealed: null, credential_id: credential.id, credential_key: credential.key }
+    : { sealed: token === null ? null : await sealSecretBound(token, vaultKeys(env), tokenAad(tenantId, resourceId)) };
+  await tenant.compatPut(NS_GITHUB_TOKEN, resourceId, {
+    token: {
+      resource_id: resourceId,
+      session_id: parent,
+      ...fields,
+      ...(opts?.readOnly ? { read_only: true as const, ...(opts.repoUrl ? { repo_url: opts.repoUrl } : {}) } : {}),
+      updated_at: new Date().toISOString(),
+    },
+  }, parent);
 }
 
 /**
@@ -295,7 +299,14 @@ export async function resolveGitHubTokens(
   bindings.forEach((b, i) => {
     const t = tokenDocs[i] ?? null;
     if (!t) return out.set(b.placeholder, { ok: false, reason: "the GitHub repository was detached (its github_repository resource was deleted, or its githubRepos entry removed)" });
-    const readOnlyGuard = t.read_only ? { requestAllowed: (req: Request, url: URL) => githubReadOnlyRequestDenied(req, url, t.repo_url) } : {};
+    const allow = (allowed_hosts: string[], open: () => Promise<string>) =>
+      out.set(b.placeholder, {
+        ok: true,
+        networking: { type: "limited", allowed_hosts },
+        injection: { header: true, body: false },
+        ...(t.read_only ? { requestAllowed: (req: Request, url: URL) => githubReadOnlyRequestDenied(req, url, t.repo_url) } : {}),
+        open,
+      });
     if (typeof t.credential_id === "string") {
       const c = refs.get(t.credential_id) ?? null;
       // Gone: GitHub's hosts get a failed request; any other host gets the placeholder as it is (its hosts are known).
@@ -303,25 +314,12 @@ export async function resolveGitHubTokens(
         return out.set(b.placeholder, { ok: false, reason: `credential '${t.credential_key ?? t.credential_id}' was deleted`, networking: { type: "limited", allowed_hosts: [...GITHUB_TOKEN_HOSTS] } });
       }
       // Only github.com and api.github.com, in the Authorization header, and only those of them the credential allows.
-      const hosts = GITHUB_TOKEN_HOSTS.filter((h) => hostMatches(h, c.allowed_hosts));
       const sealedRef = c.sealed;
-      return out.set(b.placeholder, {
-        ok: true,
-        networking: { type: "limited", allowed_hosts: hosts },
-        injection: { header: true, body: false },
-        ...readOnlyGuard,
-        open: () => openCredentialValue(env, tenantId, "v2", c.id, sealedRef),
-      });
+      return allow(GITHUB_TOKEN_HOSTS.filter((h) => hostMatches(h, c.allowed_hosts)), () => openCredentialValue(env, tenantId, "v2", c.id, sealedRef));
     }
     if (!t.sealed) return out.set(b.placeholder, { ok: false, reason: "the GitHub repository has no token (no authorization_token on the resource, or no token in githubRepos)" });
     const sealed = t.sealed;
-    out.set(b.placeholder, {
-      ok: true,
-      networking: { type: "limited", allowed_hosts: [...GITHUB_TOKEN_HOSTS] },
-      injection: { header: true, body: false },
-      ...readOnlyGuard,
-      open: () => openSecretBound(sealed, vaultKeys(env), tokenAad(tenantId, b.credentialId)),
-    });
+    allow([...GITHUB_TOKEN_HOSTS], () => openSecretBound(sealed, vaultKeys(env), tokenAad(tenantId, b.credentialId)));
   });
 }
 
@@ -349,6 +347,10 @@ export function cloneScript(m: GitHubMount): string {
   const authClone = `git -c credential.helper= -c credential.https://github.com.helper= -c credential.https://github.com.helper="$helper" clone --quiet${branch} -- ${repo} "$dest"`;
   const pushUrlCfg = `config --local --replace-all remote.origin.pushurl ${shq(PUSH_DISABLED_URL)}`;
   const failClean = `{ cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`;
+  const setIdent = (at: string, fail: string, indent = "") =>
+    [["name", DEFAULT_COMMIT_NAME], ["email", DEFAULT_COMMIT_EMAIL]].map(
+      ([k, v]) => `${indent}[ -n "$(git ${at}config user.${k} | tr -d '[:space:]')" ] || git ${at}config --local user.${k} ${shq(v)} || ${fail}`,
+    );
   const lines = [
     "export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never",
     `dest=${shq(m.mountPath)}`,
@@ -360,8 +362,7 @@ export function cloneScript(m: GitHubMount): string {
     m.readOnly
       ? `  git -C "$dest" ${pushUrlCfg} || exit ${EXIT_CLONE}`
       : `  git -C "$dest" config --local --unset-all remote.origin.pushurl ${shq(`^${PUSH_DISABLED_URL}$`)} 2>/dev/null || true`,
-    `  [ -n "$(git -C "$dest" config user.name | tr -d '[:space:]')" ] || git -C "$dest" config --local user.name ${shq(DEFAULT_COMMIT_NAME)} || exit ${EXIT_CLONE}`,
-    `  [ -n "$(git -C "$dest" config user.email | tr -d '[:space:]')" ] || git -C "$dest" config --local user.email ${shq(DEFAULT_COMMIT_EMAIL)} || exit ${EXIT_CLONE}`,
+    ...setIdent('-C "$dest" ', `exit ${EXIT_CLONE}`, "  "),
     `  echo "${REUSED_CLONE_MARKER} $dest"; exit 0`,
     "fi",
     `if [ -e "$dest" ] && [ -n "$(ls -A "$dest" 2>/dev/null)" ]; then echo "$dest already exists and is not empty" >&2; exit ${EXIT_NOT_EMPTY}; fi`,
@@ -387,8 +388,7 @@ export function cloneScript(m: GitHubMount): string {
     // A plain `git commit` works: a default identity in the clone only, when none is configured anywhere.
     // (Local config beats --global: to change it later, set it in the clone, with -c, or GIT_AUTHOR_*/GIT_COMMITTER_*.)
     // A fresh clone that cannot be configured is removed, so the retry clones again instead of reusing it half-made.
-    `[ -n "$(git config user.name | tr -d '[:space:]')" ] || git config --local user.name ${shq(DEFAULT_COMMIT_NAME)} || { cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
-    `[ -n "$(git config user.email | tr -d '[:space:]')" ] || git config --local user.email ${shq(DEFAULT_COMMIT_EMAIL)} || { cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
+    ...setIdent("", failClean),
   );
   if (m.checkout?.type === "commit") {
     const sha = shq(m.checkout.sha);
@@ -664,7 +664,7 @@ export async function assertAgentSupportsGitHubRepos(
         if (!new RegExp(`${method}|not a function|does not exist|no such method`, "i").test(msg)) throw err;
       }
     }
-    if (v !== 1) throw new ApiError(503, "github_repos_unavailable", `Agent runs older code before ${what}; retry shortly.`);
+    if (v !== 1) throw new ApiError(503, "github_repos_unavailable", `This agent runs code from before ${what} (a rollout is in progress); nothing was changed. Retry shortly.`);
   }
 }
 
@@ -689,8 +689,8 @@ export function referencesGitHubCredential(raw: unknown): boolean {
  */
 export function githubCredentialHint(key: string, repoUrl?: string, opts?: { readOnly?: boolean }): string {
   const repo = repoUrl ? ` for ${repoUrl}` : "";
-  const perms = opts?.readOnly ? "Contents: Read-only" : "Contents & Pull requests: R/W";
-  return `An agent cannot store credentials. A person must store a GitHub token${repo} (${perms}) using an account API key: ` +
+  const perms = opts?.readOnly ? "Contents: Read-only" : "Contents and Pull requests: Read and write";
+  return `An agent cannot store credentials. A person must store a fine-grained GitHub personal access token${repo} (${perms}) outside the agent's chat, with an account API key (connected apps cannot manage credentials): ` +
     `curl -X PUT {{BASE_URL}}/v2/credentials/${key} -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" ` +
     `-d '{"value":"<token>","envName":"GITHUB_PAT","allowedHosts":["github.com","api.github.com"]}'`;
 }

@@ -532,4 +532,44 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     assert.equal(retry.json.runId, res.json.runId);
     assert.equal(retry.json.retried, true);
   });
+
+  it("REST: POST /v2/coding-tasks waitSeconds caps slow runs at 202 running and stops waiting on client abort (L-a)", async () => {
+    const t0 = Date.now();
+    const capped = await api("POST", "/v2/coding-tasks", {
+      repo: "acme/public-slow-1",
+      task: "Slow REST task [DELAY:5000]",
+      mode: "patch",
+      model: "mock/default",
+      waitSeconds: 1,
+    });
+    const elapsedCap = Date.now() - t0;
+    assert.equal(capped.status, 202, capped.text);
+    assert.equal(capped.json.status, "running");
+    assert.equal(capped.json.done, false);
+    assert.ok(elapsedCap >= 800 && elapsedCap < 4500, `expected ~1s capped wait, got ${elapsedCap}ms`);
+    await api("POST", `/v2/agents/${capped.json.agentKey}/abort`, {});
+
+    const ac = new AbortController();
+    const abortTimer = setTimeout(() => ac.abort(), 250);
+    const t1 = Date.now();
+    await assert.rejects(
+      fetch(`${base}/v2/coding-tasks`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          repo: "acme/public-slow-2",
+          task: "Slow abortable REST task [DELAY:6000]",
+          mode: "patch",
+          model: "mock/default",
+          waitSeconds: 10,
+        }),
+        signal: ac.signal,
+      }),
+      (err: Error) => err.name === "AbortError" || ac.signal.aborted,
+    );
+    clearTimeout(abortTimer);
+    const elapsedAbort = Date.now() - t1;
+    assert.ok(elapsedAbort < 2000, `expected early abort before 10s waitSeconds, took ${elapsedAbort}ms`);
+    await api("POST", "/v2/agents/patch-acme--public-slow-2/abort", {});
+  });
 });

@@ -5,9 +5,11 @@
  * github.com/api.github.com only, followed live through a rotation and a delete.
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 import {
   CODER_DEFAULT_MODEL,
+  CODER_INSTRUCTIONS,
   CODER_OUTPUT_SCHEMA,
   CODER_PATCH_OUTPUT_SCHEMA,
   CODER_PATCH_PRESET,
@@ -32,7 +34,7 @@ import {
   resolveCodingPreset,
   taskBranch,
 } from "../worker/src/lib/coding-task.ts";
-import { startCodingTask } from "../worker/src/coding-tasks.ts";
+import { startCodingTask, waitForCodingRunCapped } from "../worker/src/coding-tasks.ts";
 import { registerCodingTools } from "../worker/src/hosted-mcp-coding.ts";
 import {
   assertAgentSupportsGitHubRepos,
@@ -94,6 +96,36 @@ describe("coder preset", () => {
     assert.equal(getPreset("coder-patch"), CODER_PATCH_PRESET);
     assert.equal(getPreset("camelrun/coder-patch"), CODER_PATCH_PRESET);
     assert.throws(() => getPreset("camelrun/nope"), errorWith(404, "preset_not_found", /camelrun\/coder/));
+  });
+
+  it("pins PR-mode CODER_INSTRUCTIONS, CODER_PRESET.description, and CODER_OUTPUT_SCHEMA descriptions byte-for-byte (M-a)", () => {
+    // Changing CODER_INSTRUCTIONS changes `coderAgentMatches`, which re-upserts every existing `coder-<owner>--<repo>`
+    // customer agent on the next task and causes busy ones to fail with 409 agent_busy instead of queueing.
+    const pinnedInstructions = [
+      "You are a careful software engineer working in a GitHub repository cloned into your workspace.",
+      "For each task:",
+      "1. Start from the repository's up-to-date default branch: `git fetch origin` then `git checkout -B <branch> origin/HEAD`, with the branch name the task gives (it starts with `camelrun/`). Never commit to the default branch.",
+      "2. Read the repository's conventions first: AGENTS.md, CLAUDE.md, CONTRIBUTING.md and the README, where they exist, and follow them.",
+      "3. Make the change, small and focused on the task.",
+      "4. Run the repository's tests (or the subset that covers the change) and fix what your change broke. If there are no tests or they cannot run here, say so.",
+      "5. Commit with a clear message, `git push -u origin <branch>`, and open a pull request with `gh pr create` (title and body describing the change and how it was tested).",
+      "6. Reply with the pull request's URL and a summary of at most 5 lines.",
+      "Never print, echo or upload GH_TOKEN, GITHUB_TOKEN or any other credential variable.",
+    ].join("\n");
+    assert.equal(CODER_INSTRUCTIONS, pinnedInstructions);
+    assert.equal(CODER_PRESET.instructions, pinnedInstructions);
+    assert.equal(
+      createHash("sha256").update(CODER_INSTRUCTIONS).digest("hex"),
+      "29a10de8ea2fa3abeea329b2af858a6ae2d85aacc9559ce9e2bd492f82cbb196",
+    );
+    assert.equal(
+      CODER_PRESET.description,
+      "Works on a new branch camelrun/<task>, follows the repository's AGENTS.md/CLAUDE.md, runs its tests, commits, pushes and opens a pull request; answers {prUrl, branch, summary, testsPassed}.",
+    );
+    assert.equal(CODER_OUTPUT_SCHEMA.properties.prUrl.description, "The pull request's URL, or null when none was opened");
+    assert.equal(CODER_OUTPUT_SCHEMA.properties.branch.description, "The branch the change was pushed to");
+    assert.equal(CODER_OUTPUT_SCHEMA.properties.summary.description, "At most 5 lines: what changed and why");
+    assert.equal(CODER_OUTPUT_SCHEMA.properties.testsPassed.description, "Whether the repository's tests passed; null when there are none or they could not run");
   });
 
   it("defines camelrun/coder-patch with no prUrl, local-only instructions, and non-claude default model", () => {
@@ -203,7 +235,10 @@ describe("coding task mode, keys, error message, and patch result shape", () => 
       mode: "pr",
     });
     assert.match(prMsg, /An agent cannot store credentials/);
-    assert.match(prMsg, /A person must store/);
+    assert.match(prMsg, /A person must store a fine-grained GitHub personal access token/);
+    assert.match(prMsg, /Contents and Pull requests: Read and write/);
+    assert.match(prMsg, /outside the agent's chat/);
+    assert.match(prMsg, /connected apps cannot manage credentials/);
     assert.match(prMsg, /curl -X PUT https:\/\/run\.example\/v2\/credentials\/github-acme-app/);
     assert.match(prMsg, /mode: "patch"/);
     assert.match(prMsg, /public repository/i);
@@ -215,8 +250,10 @@ describe("coding task mode, keys, error message, and patch result shape", () => 
       mode: "patch",
     });
     assert.match(patchMsg, /An agent cannot store credentials/);
+    assert.match(patchMsg, /fine-grained GitHub personal access token/);
+    assert.match(patchMsg, /outside the agent's chat/);
     assert.match(patchMsg, /not found, or private/);
-    assert.match(patchMsg, /Read-only/);
+    assert.match(patchMsg, /Contents: Read-only/);
     assert.match(patchMsg, /mode: "patch"/);
   });
 
@@ -314,7 +351,7 @@ describe("coding task mode, keys, error message, and patch result shape", () => 
     assert.equal(foundOnUnknown.credential, "github-acme-priv");
     assert.equal(upsertedInputs.length, 1);
 
-    // Authorized caller with no stored credential gets retryable 503 github_probe_unavailable.
+    // Authorized caller with no stored credential gets retryable 503 github_probe_unavailable with store hint (L-b).
     const emptyStore = memoryTenant();
     const noCred = makeFreshTenant(emptyStore);
     await assert.rejects(startCodingTask({
@@ -326,7 +363,42 @@ describe("coding task mode, keys, error message, and patch result shape", () => 
       publicOrigin: "https://run.example",
       upsertAgent: async () => ({ id: "agt_patch_new", key: "patch-acme--priv", model: CODER_DEFAULT_MODEL }),
       probePublicRepo: async () => "unknown",
-    }, { repo: "acme/priv", task: "Fix it", mode: "patch" }), errorWith(503, "github_probe_unavailable", /transient error or timed out/));
+    }, { repo: "acme/priv", task: "Fix it", mode: "patch" }), errorWith(
+      503,
+      "github_probe_unavailable",
+      /timed out or failed transiently[\s\S]*An agent cannot store credentials\. A person must store a fine-grained GitHub personal access token for https:\/\/github\.com\/acme\/priv \(Contents: Read-only\)[\s\S]*PUT https:\/\/run\.example\/v2\/credentials\/github-acme-priv/,
+    ));
+
+    // Busy agent needing a different model returns actionable 409 agent_busy naming get_run and queue fallback (M-a).
+    const busyStub = {
+      getState: async () => ({
+        model: CODER_DEFAULT_MODEL,
+        instructions: CODER_INSTRUCTIONS,
+        builtins: ["files", "bash"],
+        githubRepos: [{ url: "https://github.com/acme/app", credential: "github-acme-priv", mountPath: "/workspace/app" }],
+        status: "running",
+        activeRunId: "run_active",
+      }),
+    };
+    const busyTenant = {
+      resolveAgent: async () => ({ id: "agt_busy", key: "coder-acme--app" }),
+      oauthGrantMayUseCredentials: async () => true,
+      compatGetMany: async (ns: string, ids: string[]) => withCredStore.compatGetMany(ns, ids),
+    };
+    const busyEnv = { ...env, AGENT_DO: { idFromName: (id: string) => id, get: () => busyStub }, TENANT_DO: { idFromName: (id: string) => id, get: () => busyTenant } } as unknown as Env;
+    await assert.rejects(startCodingTask({
+      env: busyEnv,
+      ctx: { waitUntil: () => {} },
+      auth: { kind: "tenant", tenantId: "tenant-1", scopes: ["agent:admin", "agent:run", "credential:read"] },
+      runCreds: { kind: "tenant", tenantId: "tenant-1", tokenHash: "h" },
+      tenantStub: busyTenant as never,
+      publicOrigin: "https://run.example",
+      upsertAgent: async () => ({ id: "agt_busy", key: "coder-acme--app", model: "mock/default" }),
+    }, { repo: "acme/app", task: "Fix it", credential: "github-acme-priv", model: "mock/default" }), errorWith(
+      409,
+      "agent_busy",
+      /get_run \{ agent: "coder-acme--app", runId: "run_active" \}.*or leave model and credential as they are to queue behind it/,
+    ));
 
     // Caller without credential scope gets 503 github_probe_unavailable and never reads stored credentials.
     const unscoped = makeFreshTenant(withCredStore);
@@ -425,6 +497,30 @@ describe("coding task mode, keys, error message, and patch result shape", () => 
       probePublicRepo: async () => "public",
     }, { repo: "acme/public", task: "Public patch task", mode: "patch", wait: true } as unknown as Parameters<typeof startCodingTask>[1]);
     assert.equal(startRunBodies[2]!.wait, false);
+  });
+
+  it("waitForCodingRunCapped stops at deadline, returns settled runs early, and honors client abort (L-a)", async () => {
+    const runningRun = { id: "run_w", status: "running", text: "", output: null, usage: { costUsd: 0 }, error: null } as unknown as RunRecord;
+    const settledRun = { ...runningRun, status: "completed", text: "ok" } as unknown as RunRecord;
+
+    // 1. Stays running past waitMs -> returns running once cap elapses.
+    const t0 = Date.now();
+    const timedOut = await waitForCodingRunCapped({ getRun: async () => runningRun } as never, runningRun, 300);
+    assert.equal(timedOut.status, "running");
+    assert.ok(Date.now() - t0 >= 250, `expected >=250ms wait, got ${Date.now() - t0}`);
+
+    // 2. Client abort ends a long wait early.
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 80);
+    const t1 = Date.now();
+    const aborted = await waitForCodingRunCapped({ getRun: async () => runningRun } as never, runningRun, 10_000, ac.signal);
+    assert.equal(aborted.status, "running");
+    assert.ok(Date.now() - t1 < 1_500, `expected early abort, took ${Date.now() - t1}ms`);
+
+    // 3. Returns completed immediately when the run settles mid-wait.
+    let polls = 0;
+    const finished = await waitForCodingRunCapped({ getRun: async () => (++polls >= 2 ? settledRun : runningRun) } as never, runningRun, 10_000);
+    assert.equal(finished.status, "completed");
   });
 });
 
@@ -612,7 +708,10 @@ describe("githubRepos[].credential: a stored credential as the repository's toke
   it("refuses credential references for an agent object on code from before them (rollouts)", async () => {
     await assertAgentSupportsGitHubRepos({ githubReposVersion: async () => 1 }, false);
     await assertAgentSupportsGitHubRepos({ githubReposVersion: async () => 1, githubRepoCredentialsVersion: async () => 1 }, true);
-    await assert.rejects(assertAgentSupportsGitHubRepos({ githubReposVersion: async () => 1 }, true), errorWith(503, "github_repos_unavailable", /credential references/));
+    await assert.rejects(
+      assertAgentSupportsGitHubRepos({ githubReposVersion: async () => 1 }, true),
+      errorWith(503, "github_repos_unavailable", /before githubRepos credential references \(a rollout is in progress\); nothing was changed\. Retry shortly\./),
+    );
     await assert.rejects(
       assertAgentSupportsGitHubRepos({ githubReposVersion: async () => 1, githubRepoCredentialsVersion: async (): Promise<number> => { throw new Error("does not implement the method \"githubRepoCredentialsVersion\""); } }, true),
       errorWith(503, "github_repos_unavailable"),

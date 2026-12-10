@@ -45,16 +45,16 @@ export const CODER_PRESET_SLUG = "camelrun/coder";
 export const CODER_PATCH_PRESET_SLUG = "camelrun/coder-patch";
 
 const COMMON_OUTPUT = {
-  summary: { type: "string", description: "<= 5 lines: what changed and why" },
-  testsPassed: { type: ["boolean", "null"], description: "Whether tests passed, or null if unrun" },
+  summary: { type: "string", description: "At most 5 lines: what changed and why" },
+  testsPassed: { type: ["boolean", "null"], description: "Whether the repository's tests passed; null when there are none or they could not run" },
 } as const;
 
 /** What a PR coding run answers with (its `output`). */
 export const CODER_OUTPUT_SCHEMA = {
   type: "object",
   properties: {
-    prUrl: { type: ["string", "null"], description: "PR URL, or null" },
-    branch: { type: "string", description: "Branch pushed to" },
+    prUrl: { type: ["string", "null"], description: "The pull request's URL, or null when none was opened" },
+    branch: { type: "string", description: "The branch the change was pushed to" },
     ...COMMON_OUTPUT,
   },
   required: ["prUrl", "branch", "summary", "testsPassed"],
@@ -76,25 +76,25 @@ export const CODER_PATCH_OUTPUT_SCHEMA = {
 
 const CODER_BASE_STEPS = [
   "For each task:",
-  "1. `git fetch origin && git checkout -B <branch> origin/HEAD` (`camelrun/...`; never commit to default branch).",
-  "2. Follow AGENTS.md, CLAUDE.md, CONTRIBUTING.md, README where present.",
-  "3. Make a small, focused change.",
-  "4. Run tests covering the change and fix failures, or note if none.",
+  "1. Start from the repository's up-to-date default branch: `git fetch origin` then `git checkout -B <branch> origin/HEAD`, with the branch name the task gives (it starts with `camelrun/`). Never commit to the default branch.",
+  "2. Read the repository's conventions first: AGENTS.md, CLAUDE.md, CONTRIBUTING.md and the README, where they exist, and follow them.",
+  "3. Make the change, small and focused on the task.",
+  "4. Run the repository's tests (or the subset that covers the change) and fix what your change broke. If there are no tests or they cannot run here, say so.",
 ];
-const CODER_CREDENTIAL_RULE = "Never print/upload GH_TOKEN, GITHUB_TOKEN, or credentials.";
+const CODER_CREDENTIAL_RULE = "Never print, echo or upload GH_TOKEN, GITHUB_TOKEN or any other credential variable.";
 
 export const CODER_INSTRUCTIONS = [
-  "Careful software engineer in a GitHub repo clone:",
+  "You are a careful software engineer working in a GitHub repository cloned into your workspace.",
   ...CODER_BASE_STEPS,
-  "5. Commit, `git push -u origin <branch>`, open PR with `gh pr create`.",
-  "6. Reply with prUrl and <= 5 lines summary.",
+  "5. Commit with a clear message, `git push -u origin <branch>`, and open a pull request with `gh pr create` (title and body describing the change and how it was tested).",
+  "6. Reply with the pull request's URL and a summary of at most 5 lines.",
   CODER_CREDENTIAL_RULE,
 ].join("\n");
 
 export const CODER_PATCH_INSTRUCTIONS = [
-  "Careful software engineer in a read-only repo clone:",
+  "You are a careful software engineer working in a read-only GitHub repository clone in your workspace.",
   ...CODER_BASE_STEPS,
-  "5. Commit locally. NEVER run `git push` or `gh pr create` (retrieved via task_artifacts).",
+  "5. Commit locally with a clear message. NEVER run `git push` or `gh pr create` (pushing is disabled; retrieved via task_artifacts).",
   "6. Reply with branch, head (`git rev-parse HEAD`), base (`git merge-base origin/HEAD HEAD`), testsPassed, and <= 5 lines summary.",
   CODER_CREDENTIAL_RULE,
 ].join("\n");
@@ -113,7 +113,7 @@ export interface AgentPreset {
 export const CODER_PRESET: AgentPreset = {
   slug: CODER_PRESET_SLUG,
   title: "Coder",
-  description: "Fixes on camelrun/<task>, runs tests, pushes and opens PR; returns {prUrl, branch, summary, testsPassed}.",
+  description: "Works on a new branch camelrun/<task>, follows the repository's AGENTS.md/CLAUDE.md, runs its tests, commits, pushes and opens a pull request; answers {prUrl, branch, summary, testsPassed}.",
   model: CODER_DEFAULT_MODEL,
   builtins: ["files", "bash"],
   instructions: CODER_INSTRUCTIONS,
@@ -330,8 +330,7 @@ export function coderRunInput(input: { task: string; repo: RepoRef; branch: stri
  * it comes from a run's output), within git's rules, and no leading `-`.
  */
 export function isSafeRefName(name: string): boolean {
-  return name.length >= 1 && name.length <= 255 && /^[A-Za-z0-9._/+-]+$/.test(name) && !name.startsWith("-") && !name.startsWith("/") && !name.endsWith("/") &&
-    !name.endsWith(".lock") && !name.endsWith(".") && !/[\x00-\x20~^:?*[\\\x7f]|\.\.|@\{|\/\//.test(name);
+  return name.length >= 1 && name.length <= 255 && /^[A-Za-z0-9._/+-]+$/.test(name) && !/(?:^[-/]|[/.]$|\.lock$|\.\.|\/\/)/.test(name);
 }
 
 // ---- Task views over an agent's run ----
