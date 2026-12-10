@@ -52,6 +52,8 @@ const (
 	// rootUsersIDs: uids 0-4294867294 inside, every kernel id from rootUsersSubBase+1 up to the last valid one
 	// (4294967294). Programs pick ids anywhere in Docker's 32-bit range (rewardkit and useradd from 10000 up, a
 	// Terminal-Bench verifier 10000 + randbelow(10^9)); a chown or setresuid to an id outside the map is EINVAL.
+	// The kernel ids go up to 4294967294, so SysProcIDMap.Size, isTenantUID's int and suspend.go's strconv.Atoi
+	// assume a 64-bit int (amd64, arm64: what the container runs); on a 32-bit build the map's Size does not compile.
 	rootUsersIDs = 1<<32 - 1 - rootUsersSubBase
 
 	sandboxInitArg = "__sandbox-init"

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -229,12 +230,33 @@ func TestRootUsersDaemon(t *testing.T) {
 	if err := syscall.Stat(filepath.Join(sess.mountDir, "owned.txt"), &st); err != nil || st.Uid != 110001 || st.Gid != 110001 {
 		t.Errorf("daemon view of owned.txt: uid %d gid %d err %v; want 110001", st.Uid, st.Gid, err)
 	}
-	// A privilege-dropping child with no passwd entry (rewardkit's Worker), and a uid above the mapped range.
+	// A privilege-dropping child with no passwd entry (rewardkit's Worker), uids anywhere in Docker's 32-bit range
+	// (vba-userform-port's worker: 10000 + randbelow(10^9)) up to the last mapped one, and one past it.
 	if got := mustRun(t, sess, `python3 -c "import subprocess; print(subprocess.run(['id','-u'],user=43210,group=43210,capture_output=True,text=True).stdout.strip())"`); got != "43210" {
 		t.Errorf("drop to 43210: %q", got)
 	}
-	if res := shellRun(t, sess, `python3 -c "import os; os.setuid(70000)"`, 30); res.ExitCode == 0 {
-		t.Error("setuid to an unmapped uid succeeded")
+	for _, tc := range []struct{ inside, kernel uint32 }{{1000010000, 1000110000}, {4294867294, 4294967294}} {
+		u := strconv.FormatUint(uint64(tc.inside), 10)
+		cmd := "cd " + sess.mountDir + " && touch high-" + u + " && chown " + u + ":" + u + " high-" + u +
+			` && python3 -c "import os; os.setgroups([]); os.setgid(` + u + `); os.setuid(` + u + `); print(os.getuid(), os.getgid())"`
+		if got := mustRun(t, sess, cmd); got != u+" "+u {
+			t.Errorf("setuid to %s: %q", u, got)
+		}
+		var hs syscall.Stat_t
+		if err := syscall.Stat(filepath.Join(sess.mountDir, "high-"+u), &hs); err != nil || hs.Uid != tc.kernel || hs.Gid != tc.kernel {
+			t.Errorf("daemon view of high-%s: uid %d gid %d err %v; want %d", u, hs.Uid, hs.Gid, err, tc.kernel)
+		}
+	}
+	// 4294867295 is past the map (kernel 4294967295 is no id): chown and setuid are EINVAL.
+	if got := mustRun(t, sess, "cd "+sess.mountDir+` && touch past && python3 -c "
+import errno, os
+for f in (lambda: os.chown('past', 4294867295, 4294867295), lambda: os.setuid(4294867295)):
+    try:
+        f()
+        print('ok')
+    except OSError as e:
+        print(errno.errorcode[e.errno])"`); got != "EINVAL\nEINVAL" {
+		t.Errorf("uid past the map: %q, want EINVAL twice", got)
 	}
 	// Writes outside the workspace land in the VM's own layer, never in the image.
 	mustRun(t, sess, "echo x > /usr/local/bin/rootusers-probe && echo '# probe' >> /etc/ld.so.preload && mkdir -p /app /run/rewardkit && touch /app/x")

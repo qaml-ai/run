@@ -317,8 +317,10 @@ supported); `max_user_namespaces` 24964; no `newuidmap` (not needed: the daemon 
   (`identity.go`); both describe the tenant's own VM. Anything secret must stay out of the allowlisted directories.
 - A privileged service the tenant starts runs under the same rules.
 - **Resources (review I3).** Per-uid kernel limits (signal queues, mqueue, keys, inotify) now apply per uid across
-  65,536 uids, and the VM's layer shares the container's disk with the daemon's state. Both hit only the tenant's own
-  VM (one VM per container), as filling `/tmp` already could for uid 1000. A pids/memory cgroup for the tenant scope
+  the ~4.29 billion mapped uids (0-4294867294); since Linux 5.14 those counts are also charged up the user-namespace
+  hierarchy (`ucounts`), so they stay bounded by the tenant's own namespace, and what remains per uid (`user_struct`,
+  key quotas) is bounded by the VM's memory and pids. The VM's layer shares the container's disk with the daemon's
+  state. Both hit only the tenant's own VM (one VM per container), as filling `/tmp` already could for uid 1000. A pids/memory cgroup for the tenant scope
   and a quota for `sbx/upper` are follow-ups, not blockers. Not done: per-VM seccomp, a PID
 namespace (tenant processes see the daemon's PID, as today), environment builds as root (setup steps still run as
 uid 1000).
@@ -342,7 +344,7 @@ reading stored keys and emits no `ru;` prefix on new keys.
 
 **Tests.** `rootns_test.go` (as root; skipped elsewhere, required with `CAMELFS_REQUIRE_ROOT_USERS=1`): `useradd` and
 `su` to 10001, `chown` seen from both users and from the daemon (kernel uid 110001), a privilege-dropping child at uid
-43210 and a refused setuid outside the range, writes that never reach the image, the daemon's process, memory,
+43210, `chown` and setuid to 1000010000 and 4294867294 (kernel 1000110000 and 4294967294), EINVAL for 4294867295, writes that never reach the image, the daemon's process, memory,
 environment, root and data directory refused, sysrq, uevent_helper, `mknod`, unmounting or rebinding to uncover the
 masked paths, the process scope covering uid 10001, a locked read-only workspace, only allowlisted top-level
 directories and a fresh `/run` (root-only canaries in the container's `/run` and the data directory unreadable;
