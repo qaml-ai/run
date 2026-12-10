@@ -248,7 +248,11 @@ class RunRecord(_RunRecordRequired, total=False):
     batchedInto: Optional[str]
     inputs: List[HumanInput]
     toolCalls: List[RunToolCall]
+    # At most 50 paths, package-manager and tool caches (node_modules, .git, the pnpm store, ...) left out.
     filesChanged: List[str]
+    filesChangedCount: int
+    filesChangedHidden: int
+    filesChangedTruncated: bool
     usage: RunUsage
     error: Union[str, RunError, None]
 

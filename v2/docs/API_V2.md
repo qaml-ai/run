@@ -1009,6 +1009,11 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   themselves are all in the agent's workspace (repository files, `git status`). Why: one `pnpm install` writes
   thousands of store files (about 1,800 paths, 300 KB of names, in our trial), which made a single run read 100 to
   381 KB. The stored record keeps every path.
+  REST bounds only `filesChanged`: `text`, `output`, `toolCalls` and `inputs` come back whole, in the usual key order.
+  REST has no client output limit, it is where Hosted MCP sends a caller for the full value of a field it shortened,
+  and cutting the reply or output there would silently break programmatic callers. Hosted MCP run replies
+  (`get_run`, `task_status`, `send_message`, `start_agent`, `answer_input`, `delegate_task`) are the ones capped at
+  40 KB with `taskId`, `status` and `cursor` first (see [limits](../../docs/reference/limits.md)).
   `usage.inputTokens` counts all input, cache reads and writes included (`cacheReadTokens`, `cacheWriteTokens`).
   A run whose commands waited before running has `environmentWaitMs` (for its sandbox environment's build to finish)
   and `vmBootMs` (for VMs to boot, from the environment's snapshot when it has one); neither is billed as VM time.

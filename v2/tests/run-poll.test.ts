@@ -436,12 +436,75 @@ describe("bounded run replies (task_status, get_run, REST run reads)", () => {
     });
   }
 
-  it("the pnpm run alone (no long text) only loses cache paths, and nothing is marked truncated", async () => {
+  it("the pnpm run alone (no long text): 50 of its 60 own files listed, the reply itself not shortened", async () => {
     const run = settled({ filesChanged: pnpmRunFiles() });
     const reply = await followAndSummarizeRun(stubFor(run) as never, agent, run, 0, extra() as never) as Record<string, any>;
     assert.ok(bytes(sent(reply)) < 10_000);
     assert.equal(reply.truncated, undefined);
     assert.equal(reply.filesChanged.length, 50);
+    assert.equal(reply.filesChangedTruncated, true, "60 files outside caches, 50 listed");
+  });
+
+  it("a cache-heavy run with few files of its own lists them all, not truncated", async () => {
+    const own = Array.from({ length: 12 }, (_, i) => `repo/src/f${i}.ts`);
+    const store = Array.from({ length: 4_900 }, (_, i) => `.local/share/pnpm/store/v10/files/${i % 256}/${i}-index.json`);
+    const run = settled({ filesChanged: [...store.slice(0, 2_000), ...own, ...store.slice(2_000)] });
+    const reply = await followAndSummarizeRun(stubFor(run) as never, agent, run, 0, extra() as never) as Record<string, any>;
+    assert.deepEqual(reply.filesChanged, own);
+    assert.equal(reply.filesChangedCount, 4_912);
+    assert.equal(reply.filesChangedHidden, 4_900);
+    assert.equal(reply.filesChangedTruncated, false);
+    assert.equal(reply.truncated, undefined);
+    assert.deepEqual(boundFilesChanged(reply.filesChanged), { filesChanged: own, filesChangedCount: 12, filesChangedHidden: 0, filesChangedTruncated: false });
+    const once = publicRunRecord(run);
+    assert.deepEqual(publicRunRecord(once), once, "bounding twice changes nothing");
+  });
+
+  it("a tool's own fields (delegate_task) are added from the full run and stay inside the cap", async () => {
+    const run = settled({
+      text: "r".repeat(120_000),
+      output: { prUrl: "https://github.com/acme/app/pull/7", summary: "s".repeat(1_500), testsPassed: true, log: "l".repeat(80_000) },
+      filesChanged: pnpmRunFiles(),
+    });
+    const reply = await followAndSummarizeRun(stubFor(run) as never, agent, run, 0, extra() as never, undefined, {
+      extend: (r) => ({ prUrl: (r.output as { prUrl: string }).prUrl, testsPassed: true, done: true, repo: "acme/app", budgetUsd: 5 }),
+    }) as Record<string, any>;
+    assert.ok(bytes(sent(reply)) <= MAX_RUN_REPLY_BYTES, `reply is ${bytes(sent(reply))} bytes`);
+    assert.equal(reply.prUrl, "https://github.com/acme/app/pull/7", "read from the output before it was left out");
+    assert.equal(reply.testsPassed, true);
+    assert.match(reply.truncated.output, /left out/);
+    assert.deepEqual(Object.keys(reply).slice(0, 3), ["taskId", "status", "cursor"]);
+  });
+
+  it("start_agent's { agent, run } is measured whole: the nested reply fits the cap with the agent and indentation", async () => {
+    const run = settled({ text: "t".repeat(150_000), filesChanged: pnpmRunFiles() });
+    const agentView = { id: "agt_1", key: "pnpm-worker", model: "openai/gpt-x", instructions: "i".repeat(3_000) };
+    const wrap = (r: Record<string, unknown>) => ({ agent: agentView, run: r });
+    const nested = await followAndSummarizeRun(stubFor(run) as never, agent, run, 0, extra() as never, undefined, { wrap });
+    assert.ok(bytes(sent(wrap(nested))) <= MAX_RUN_REPLY_BYTES, `reply is ${bytes(sent(wrap(nested)))} bytes`);
+    assert.equal(nested.taskId, runTaskId("pnpm-worker", "run_1"));
+    assert.match((nested.truncated as Record<string, string>).text, /kept the first/);
+  });
+
+  it("a string error and an error with large extra properties are clipped; counts come before the error", () => {
+    const fromString = boundRunReply({ taskId: "run:a:r", status: "failed", cursor: 1, error: "e".repeat(60_000), filesChangedCount: 3 });
+    assert.ok((fromString.error as string).length <= 2_000);
+    assert.ok(Object.keys(fromString).indexOf("filesChangedCount") < Object.keys(fromString).indexOf("error"));
+    const fromObject = boundRunReply({
+      taskId: "run:a:r", status: "failed", cursor: 1,
+      error: { code: "boom", message: "m".repeat(9_000), providerError: "rate_limited", stack: "s".repeat(60_000) },
+    });
+    assert.deepEqual(Object.keys(fromObject.error as object), ["code", "message", "providerError"]);
+    assert.ok(bytes(sent(fromObject)) < 3_000);
+    const small = { code: "x", message: "short" };
+    assert.equal(boundRunReply({ status: "failed", error: small }).error, small, "a small error is kept as it was");
+  });
+
+  it("a single oversized event is cut to its seq and type", () => {
+    const reply = boundRunReply({ taskId: "run:a:r", status: "running", cursor: 9, newEvents: [{ seq: 9, type: "text", text: "x".repeat(5_000) }] }, 1_000);
+    assert.deepEqual(reply.newEvents, [{ seq: 9, type: "text" }]);
+    assert.equal(reply.cursor, 9);
+    assert.ok(bytes(sent(reply)) <= 1_000);
   });
 
   it("a normal small run is unchanged", async () => {

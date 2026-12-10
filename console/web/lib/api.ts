@@ -346,7 +346,11 @@ export interface RunRecord {
   batchedInto: string | null;
   inputs: PendingInputView[];
   toolCalls: { id: string; name: string; ok: boolean }[];
+  /** At most 50 paths, package-manager and tool caches left out (see filesChangedCount for all). */
   filesChanged: string[];
+  filesChangedCount?: number;
+  filesChangedHidden?: number;
+  filesChangedTruncated?: boolean;
   usage: RunUsage;
   error: { code: string; message: string } | null;
 }
