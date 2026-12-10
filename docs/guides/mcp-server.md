@@ -80,3 +80,18 @@ tests with the same scope checks (`agent:read`, `agent:run`, and `agent:admin` w
 
 All replies stay under 40 KB with cursors, `summary`, and `comparison` first, clipped excerpts/explanations, and
 `truncated` pointing to the REST endpoints for full records. See [Evals and offline A/B tests](../../v2/docs/EVALS.md).
+
+## Hosted MCP tools: memory stores, history stores, and dreams
+
+On the v2 Hosted MCP endpoint (`https://run.camelai.com/mcp` and `/v2/mcp`), six resource-grouped tools mirror the 29 native `/v2/memory-stores`, `/v2/history-stores`, and `/v2/dreams` endpoints (including OAuth callers with `agents`/`mcp` grants):
+
+| Tool | Actions | Required API Key Scope | Safety & Limits |
+|---|---|---|---|
+| `memory_stores_read` | `list_stores`, `get_store`, `list_memories`, `get_memory`, `list_versions`, `get_version` | `agent:read` or `repo:read` | `readOnlyHint: true`; `storeId` accepts `agent:<keyOrId>` |
+| `memory_stores_write` | `create_store`, `update_store`, `archive_store`, `delete_store`, `create_memory`, `update_memory`, `delete_memory` | `agent:write` or `repo:write` | `destructiveHint: true`; `delete_store` and `delete_memory` require `confirm: true` |
+| `history_stores_read` | `list`, `get`, `list_agents`, `search`, `read` | `agent:read` | `readOnlyHint: true`; `read` accepts `agentId` or `agentKey` |
+| `history_stores_write` | `create`, `update`, `delete`, `attach_agent`, `detach_agent` | `agent:write` | `destructiveHint: true`; `delete` requires `confirm: true` |
+| `dreams_read` | `list`, `get` | `agent:read` or `repo:read` | `readOnlyHint: true`; filter by `statuses`, `includeArchived`, or timestamps |
+| `dreams_write` | `create`, `cancel`, `archive`, `trigger_agent` | `agent:run` or `agent:write` (`trigger_agent` requires `agent:run`) | `destructiveHint: true` |
+
+All six tools return valid compact JSON capped at 40 KB (`nextCursor`, `total`, `truncated`, and `prefixes` appear before arrays/items). List calls default to metadata-only (`includeContent: false`), and oversized single-note or transcript reads clip cleanly at UTF-16 boundaries with a `truncated` explanation.

@@ -3,10 +3,12 @@
  */
 import type { Context, Hono } from "hono";
 import {
-  attachAgentToHistoryStore,
+  attachAgentRefToHistoryStore,
   createHistoryStore,
   deleteHistoryStore,
   detachAgentFromHistoryStore,
+  formatHistoryMember,
+  formatHistoryStore,
   getHistoryStore,
   historyErrorToApiError,
   listHistoryStoreMembers,
@@ -14,8 +16,6 @@ import {
   readHistoryStoreAgent,
   searchHistoryStore,
   updateHistoryStore,
-  type CoreHistoryMember,
-  type CoreHistoryStore,
   type HistoryCtx,
 } from "./history-stores.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
@@ -30,27 +30,6 @@ type TenantRouteFn = (
 
 function histCtx(c: C, auth: AuthContext): HistoryCtx {
   return { env: c.env, tenantId: auth.tenantId, tenant: getTenantStub(c.env, auth.tenantId) };
-}
-
-function formatStore(s: CoreHistoryStore): Json {
-  return {
-    id: s.id,
-    name: s.name,
-    description: s.description,
-    metadata: s.metadata,
-    createdAt: s.createdAt,
-    updatedAt: s.updatedAt,
-  };
-}
-
-function formatMember(m: CoreHistoryMember): Json {
-  return {
-    storeId: m.storeId,
-    agentId: m.agentId,
-    agentKey: m.agentKey,
-    ...(m.externalId ? { externalId: m.externalId } : {}),
-    attachedAt: m.attachedAt,
-  };
 }
 
 function parseLimit(raw: string | undefined, def = 50): number {
@@ -101,7 +80,7 @@ export function registerHistoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantR
         metadata: body.metadata,
       }),
     );
-    return c.json({ store: formatStore(store) }, 201);
+    return c.json({ store: formatHistoryStore(store) }, 201);
   }));
 
   app.get("/v2/history-stores", tenantRoute(READ, async (c, auth) => {
@@ -111,12 +90,12 @@ export function registerHistoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantR
         after: c.req.query("after") || undefined,
       }),
     );
-    return c.json({ stores: out.stores.map(formatStore), nextCursor: out.next });
+    return c.json({ stores: out.stores.map(formatHistoryStore), nextCursor: out.next });
   }));
 
   app.get("/v2/history-stores/:storeId", tenantRoute(READ, async (c, auth) => {
     const store = await run(() => getHistoryStore(histCtx(c, auth), c.req.param("storeId")!));
-    return c.json({ store: formatStore(store) });
+    return c.json({ store: formatHistoryStore(store) });
   }));
 
   app.patch("/v2/history-stores/:storeId", tenantRoute(WRITE, async (c, auth) => {
@@ -128,7 +107,7 @@ export function registerHistoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantR
         metadata: body.metadata,
       }),
     );
-    return c.json({ store: formatStore(store) });
+    return c.json({ store: formatHistoryStore(store) });
   }));
 
   app.delete("/v2/history-stores/:storeId", tenantRoute(WRITE, async (c, auth) => {
@@ -138,24 +117,15 @@ export function registerHistoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantR
 
   app.post("/v2/history-stores/:storeId/agents", tenantRoute(WRITE, async (c, auth) => {
     const body = await readBody(c);
-    const ref =
-      typeof body.agentId === "string" && body.agentId.trim()
-        ? body.agentId.trim()
-        : typeof body.agentKey === "string" && body.agentKey.trim()
-          ? body.agentKey.trim()
-          : "";
-    if (!ref) throw new ApiError(400, "invalid_request", "'agentId' or 'agentKey' is required");
     const ctx = histCtx(c, auth);
-    const resolved = await ctx.tenant.resolveAgent(ref);
-    if (!resolved) throw new ApiError(404, "agent_not_found", `No agent '${ref}'`);
     const member = await run(() =>
-      attachAgentToHistoryStore(ctx, c.req.param("storeId")!, {
-        agentId: resolved.id,
-        agentKey: resolved.key,
-        ...(typeof body.externalId === "string" && body.externalId.trim() ? { externalId: body.externalId.trim() } : {}),
+      attachAgentRefToHistoryStore(ctx, c.req.param("storeId")!, {
+        agentId: body.agentId,
+        agentKey: body.agentKey,
+        externalId: body.externalId,
       }),
     );
-    return c.json({ member: formatMember(member) }, 201);
+    return c.json({ member: formatHistoryMember(member) }, 201);
   }));
 
   app.get("/v2/history-stores/:storeId/agents", tenantRoute(READ, async (c, auth) => {
@@ -165,7 +135,7 @@ export function registerHistoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantR
         after: c.req.query("after") || undefined,
       }),
     );
-    return c.json({ agents: out.members.map(formatMember), nextCursor: out.next });
+    return c.json({ agents: out.members.map(formatHistoryMember), nextCursor: out.next });
   }));
 
   app.delete("/v2/history-stores/:storeId/agents/:agentId", tenantRoute(WRITE, async (c, auth) => {

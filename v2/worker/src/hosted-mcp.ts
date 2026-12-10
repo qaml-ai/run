@@ -11,6 +11,7 @@ import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
 import { followSwarmTask, registerSwarmTools, SWARM_MCP_INSTRUCTIONS } from "./hosted-mcp-swarm.ts";
 import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
 import { EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
+import { registerMemoryTools } from "./hosted-mcp-memory.ts";
 import { errorGuidance } from "./lib/mcp-errors.ts";
 import { assertMcpCodingFieldsSupported, CODING_MCP_INSTRUCTIONS, codingAgentFieldsSchema, prepareMcpCodingFields, registerCodingTools, type McpCodingFields } from "./hosted-mcp-coding.ts";
 import type { AgentDO } from "./agent-do.ts";
@@ -1912,6 +1913,9 @@ export function createTenantMcpServer(
     }, readAnn, ({ repoId, pattern, pathPrefix, at, maxMatches }) =>
       withRepo(repoId, (repo) => cfs.grep(repo.lineage, { at: at || repo.defaultRef, pattern, pathPrefix, maxMatches })),
     { scope: "repo:read" });
+
+  // ---- Memory stores, history stores, and dreams (hosted-mcp-memory.ts) ----
+  registerMemoryTools({ env, auth, tenantStub, register: register as never });
 
   return server;
 }
