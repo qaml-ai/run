@@ -2,9 +2,8 @@
 
 Thank you for contributing to the camelAI agent runtime ("the Project"), which is owned
 and maintained by qaml-ai ("we", "us"). This agreement makes clear the rights you grant us
-in what you contribute. It lets us offer the Project under the GNU Affero General Public
-License v3.0 and under separate commercial licenses. You keep the copyright in your
-contributions.
+in what you contribute. It lets us offer the Project under the MIT License. You keep the
+copyright in your contributions.
 
 Read it, then sign by commenting on your pull request as the CLA check asks. Signing
 applies to all your present and future contributions to the Project.

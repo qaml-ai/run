@@ -118,17 +118,13 @@ Building on the code? Start with [AGENTS.md](AGENTS.md) and [v2/README.md](v2/RE
 
 ## License
 
-The runtime (`v2/`, `console/`, `shared/`, and everything else not listed below) is licensed under the
-[GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only).
+camelRun is licensed under the [MIT License](LICENSE), the runtime, SDKs, CLI and plugins alike.
 
-The client SDKs and the CLI are MIT, so you can use them in any application:
+The client SDKs, the CLI and the plugins also carry their own copy of the MIT license:
 
 - `v2/sdk/` (the TypeScript SDK, `@camelai/run`): [MIT](v2/sdk/LICENSE)
 - `v2/sdk-python/` (the Python SDK, `camelai-run`): [MIT](v2/sdk-python/LICENSE)
 - `packages/cli/` (the CLI, `@camelai/camelrun`): [MIT](packages/cli/LICENSE)
 - `plugins/`: MIT, each plugin with its own `LICENSE`
-
-If the AGPL-3.0 doesn't work for your organization, we offer the runtime under a commercial license too. Contact us
-through [camelai.com](https://camelai.com).
 
 Contributions are accepted under our [Contributor License Agreement](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).

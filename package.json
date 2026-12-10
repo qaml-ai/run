@@ -50,5 +50,5 @@
     "vite": "8.0.16",
     "vitest": "^3.2.7"
   },
-  "license": "AGPL-3.0-only"
+  "license": "MIT"
 }
