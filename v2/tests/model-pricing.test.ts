@@ -135,6 +135,12 @@ test("guard: no platform model bills $0 unless it is free (an openrouter :free i
   assert.deepEqual(offenders, []);
 });
 
+test("Muse Ember 1.1: the :free id is free; the paid id (no OpenRouter endpoints) is not catalogued", () => {
+  assert.equal(modelPriceStatus("openrouter/meta/muse-ember-1.1:free"), "free");
+  assert.doesNotThrow(() => assertPlatformModelPriced("openrouter/meta/muse-ember-1.1:free", false));
+  assert.equal(modelPriceStatus("openrouter/meta/muse-ember-1.1"), "unknown");
+});
+
 test("0-priced and variable OpenRouter routers bill OpenRouter's reported cost, never $0", () => {
   for (const model of ["openrouter/openrouter/auto", "openrouter/auto", "openrouter/openrouter/auto-beta",
     "openrouter/typesafe/jev-router", "openrouter/openrouter/free"]) {

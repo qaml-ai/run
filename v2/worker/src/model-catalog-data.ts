@@ -86,6 +86,9 @@ const STATIC_CATALOG_ROWS: readonly CompactModelRow[] = [
   ["anthropic","claude-3-5-haiku-latest",0,200000,8192,1,0.8,4,0.08,1.0],
   ["anthropic","claude-sonnet-4-0",1,200000,64000,1,3,15,0.3,3.75],
   ["openrouter","meta/muse-ember",0,1048576,32768,1,0.1,0.5,0.004,0.125],
+  // Muse Ember 1.1: only the :free id has OpenRouter endpoints (Dec 2026). Reasoning is mandatory on it, so 1 here:
+  // an unset thinking level is sent as "low" (defaultThinkingLevel), never the "none" OpenRouter refuses.
+  ["openrouter","meta/muse-ember-1.1:free",1,1048576,524288,1,0,0],
   ["openrouter","google/gemini-4-carbon",1,1048576,65536,1,2,10,0.1,0.1875],
   ["openrouter","deepseek/deepseek-v4.1-flash",1,1048576,131072,1,0.15,0.6,0.003],
   ["openrouter","openai/gpt-6-luna",1,1050000,128000,1,0.1,0.5,0.01,0.125,[[272000,0.2,0.75,0.02,0.25]]],

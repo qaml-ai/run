@@ -100,6 +100,17 @@ test("a reasoning model with no thinking level sends reasoning low, never none (
   assert.deepEqual(bodies[0].reasoning?.effort, "low");
 });
 
+test("Muse Ember 1.1 (:free, reasoning mandatory) is a reasoning model and sends reasoning low by default", async () => {
+  assert.equal(isReasoningModel("openrouter/meta/muse-ember-1.1:free"), true);
+  assert.equal(agentThinkingLevel(null, "openrouter/meta/muse-ember-1.1:free"), "low");
+  const bodies = stubOpenRouter([() => sse("ok")]);
+  const { text } = await run("openrouter/meta/muse-ember-1.1:free");
+  assert.equal(text, "ok");
+  assert.equal(bodies.length, 1);
+  assert.equal(bodies[0].model, "meta/muse-ember-1.1:free");
+  assert.equal(bodies[0].reasoning?.effort, "low");
+});
+
 test("a non-reasoning model sends no reasoning field", async () => {
   const bodies = stubOpenRouter([() => sse("ok")]);
   await run("openrouter/meta/muse-ember");
