@@ -187,7 +187,7 @@ describe("workflow engine: map scope, explicit step keys, wf method hints", () =
   it("answers an unknown wf method with what to use instead", async () => {
     const out = await engineHost().run(`return await wf.askHuman("Ship it?");`);
     assert.equal(out.status, "failed");
-    assert.match(out.error!.message, /wf\.askHuman is not a workflow method: a workflow cannot wait for a person yet/);
+    assert.match(out.error!.message, /wf\/camelrun\.askHuman is not a workflow method: a workflow cannot wait for a person yet/);
     assert.match(out.error!.message, /Methods: wf\.run, wf\.map/);
     // Promise-like probes and JSON do not trip it.
     const ok = await engineHost().run(`const w = await Promise.resolve(wf); return typeof w.run + JSON.stringify({ k: typeof wf.toString });`);

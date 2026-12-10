@@ -696,6 +696,7 @@ export async function executeWorkflowInternal(
     stepsExecuted: 0,
     cachedSteps: 0,
     costUsd: 0,
+    perModel: {},
     error: null,
     startedAt,
     endedAt: null,
@@ -880,6 +881,7 @@ function launchWorkflowAttempt(
           ...prevRecord,
           ...(ctrl.phases.length > 0 ? { phases: [...ctrl.phases] } : {}),
           costUsd: ctrl.getTotalCostUsd(),
+          perModel: ctrl.getPerModel(),
           status: "stopped",
           error: null,
           endedAt: prevRecord.endedAt ?? Date.now(),
@@ -890,6 +892,7 @@ function launchWorkflowAttempt(
           ...runningRecord,
           ...(ctrl.phases.length > 0 ? { phases: [...ctrl.phases] } : {}),
           costUsd: ctrl.getTotalCostUsd(),
+          perModel: ctrl.getPerModel(),
           status: "failed",
           endedAt: Date.now(),
           resumeCount,
@@ -958,28 +961,23 @@ function launchWorkflowAttempt(
               "wf.agent() cannot be called from inside an active run on the same agent (would deadlock waiting for the current run). Run the workflow via POST /v2/agents/:id/workflows or delegate to a child agent instead.",
             );
           }
-          const gate = await ctrl.beforeAgentStep();
-          const run = await t.enqueueOrRunPi(
-            {
-              prompt,
-              wait: true,
-              admission: "queue",
-              ...(gate.spendLimitUsd !== undefined ? { spendLimitUsd: gate.spendLimitUsd } : {}),
-              ...(meta ? { idempotencyKey: `wfstep:${meta.idempotencyKey.slice(0, 32)}` } : {}),
-              outputSchema:
-                opts?.outputSchema && typeof opts.outputSchema === "object"
-                  ? (opts.outputSchema as Record<string, unknown>)
-                  : null,
-            },
-            { waitForQueued: true },
+          const outputSchema =
+            opts?.outputSchema && typeof opts.outputSchema === "object" && !Array.isArray(opts.outputSchema)
+              ? (opts.outputSchema as Record<string, unknown>)
+              : null;
+          return ctrl.runAgentStep(prompt, opts, meta, ({ spendLimitUsd }) =>
+            t.enqueueOrRunPi(
+              {
+                prompt,
+                wait: true,
+                admission: "queue",
+                ...(spendLimitUsd !== undefined ? { spendLimitUsd } : {}),
+                ...(meta ? { idempotencyKey: `wfstep:${meta.idempotencyKey.slice(0, 32)}` } : {}),
+                outputSchema,
+              },
+              { waitForQueued: true },
+            ),
           );
-          ctrl.afterAgentStep(run.usage?.costUsd ?? 0);
-          return {
-            id: run.id,
-            status: run.status,
-            text: run.text,
-            output: run.output,
-          };
         },
         runBashStep: (cmd, opts) => engine.executeBashStep(cmd, opts),
         runCommitStep: (msg) => engine.executeCommitStep(msg),

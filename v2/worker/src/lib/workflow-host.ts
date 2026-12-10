@@ -76,6 +76,8 @@ export interface ResolvedWorkflowHost {
   agentId: string;
   /** True when this request created the host agent (or, on a dry run, would). */
   created: boolean;
+  /** The host agent's key scope when resolved from an existing host. */
+  keyScope?: string | null;
   /** The stored credential key the repository's host uses. */
   credential?: string;
 }
@@ -131,7 +133,7 @@ export async function resolveWorkflowHost(
       const managed = state.instructions === WORKFLOW_HOST_INSTRUCTIONS && (state.builtins ?? []).length === 0;
       if (!managed) throw hostConflict(key, "its own configuration (not camelRun's workflow host)");
       if (!sameModel(state, input.model)) throw hostConflict(key, `model ${state.model}`);
-      return { agentKey: key, agentId: existing!.id, created: false };
+      return { agentKey: key, agentId: existing!.id, created: false, keyScope: state.keyScope ?? null };
     }
     assertMayCreateHost(auth, key);
     if (opts.dryRun) return { agentKey: key, agentId: "", created: true };
@@ -162,7 +164,7 @@ export async function resolveWorkflowHost(
     const current = repos[0]!.credential;
     if (input.credential !== undefined && current !== input.credential) throw hostConflict(key, `credential ${current ?? "(none)"}`);
     if (!sameModel(state, input.model)) throw hostConflict(key, `model ${state.model}`);
-    return { agentKey: key, agentId: existing!.id, created: false, ...(current ? { credential: current } : {}) };
+    return { agentKey: key, agentId: existing!.id, created: false, keyScope: state.keyScope ?? null, ...(current ? { credential: current } : {}) };
   }
   const candidates = input.credential ? [input.credential] : githubCredentialCandidates(repo);
   const credential = await firstStoredCredential(deps.env, auth.tenantId, deps.tenantStub, candidates);
@@ -177,20 +179,31 @@ export async function resolveWorkflowHost(
   return { agentKey: key, agentId: agent.id, created: true, credential };
 }
 
+export type WorkflowCompactEvent = CompactEvent & { model?: string };
+
 /** One page of a workflow's events in run-poll's compact form (at most 50 events / 20 KB), and the next cursor. */
 export function workflowEventsPage(
   page: { events: Array<{ seq: number; type: string; data: Record<string, unknown>; createdAt: number }> },
   cursor: number,
-): { cursor: number; newEvents: CompactEvent[]; moreEvents?: true } {
-  const events: AgentEventRecord[] = page.events.map((e) => ({
-    seq: e.seq,
-    runId: null,
-    type: e.type,
-    createdAt: e.createdAt,
-    data: { ...e.data, ...(workflowEventText(e.type, e.data) !== undefined ? { text: workflowEventText(e.type, e.data) } : {}) },
-  }));
+): { cursor: number; newEvents: WorkflowCompactEvent[]; moreEvents?: true } {
+  const modelBySeq = new Map<number, string>();
+  const events: AgentEventRecord[] = page.events.map((e) => {
+    if (typeof e.data.model === "string" && e.data.model) modelBySeq.set(e.seq, e.data.model);
+    const text = workflowEventText(e.type, e.data);
+    return {
+      seq: e.seq,
+      runId: null,
+      type: e.type,
+      createdAt: e.createdAt,
+      data: text !== undefined ? { ...e.data, text } : e.data,
+    };
+  });
   const out = compactRunEvents(events, cursor, { pageFull: page.events.length >= EVENT_PAGE_SIZE });
-  return { cursor: out.cursor, newEvents: out.newEvents, ...(out.moreEvents ? { moreEvents: true as const } : {}) };
+  const newEvents: WorkflowCompactEvent[] = out.newEvents.map((ev) => {
+    const model = modelBySeq.get(ev.seq);
+    return model ? { ...ev, model } : ev;
+  });
+  return { cursor: out.cursor, newEvents, ...(out.moreEvents ? { moreEvents: true as const } : {}) };
 }
 
 /** A short text for a workflow event (compactRunEvents shows `text`, errors and messages). */
@@ -201,9 +214,12 @@ function workflowEventText(type: string, data: Record<string, unknown>): string 
     case "workflow_phase_ended":
       return str(data.name);
     case "workflow_child_started":
-      return [str(data.agentName) ?? str(data.definition) ?? str(data.childAgentKey), data.attempt ? `attempt ${String(data.attempt)}` : undefined].filter(Boolean).join(" ") || undefined;
+      return [str(data.agentName) ?? str(data.definition) ?? str(data.childAgentKey), str(data.model), data.attempt ? `attempt ${String(data.attempt)}` : undefined].filter(Boolean).join(" ") || undefined;
     case "workflow_child_ended":
-      return `${str(data.childAgentKey) ?? "child"}: ${str(data.status) ?? "ended"}${typeof data.costUsd === "number" ? ` ($${data.costUsd.toFixed(4)})` : ""}`;
+    case "workflow_agent_ended":
+      return `${str(data.childAgentKey) ?? str(data.agentKey) ?? (type === "workflow_agent_ended" ? "agent" : "child")}${str(data.model) ? ` (${str(data.model)})` : ""}: ${str(data.status) ?? "ended"}${typeof data.costUsd === "number" ? ` ($${data.costUsd.toFixed(4)})` : ""}`;
+    case "workflow_agent_started":
+      return [str(data.agentKey) ?? "agent", str(data.model)].filter(Boolean).join(" ");
     case "workflow_status_idle":
       return `paused at budget${typeof data.budgetUsd === "number" ? ` $${data.budgetUsd}` : ""}`;
     case "workflow_status_ended":
@@ -217,7 +233,7 @@ function workflowEventText(type: string, data: Record<string, unknown>): string 
 export function workflowEntryView(
   agentKey: string,
   record: WorkflowRecord,
-  page: { cursor: number; newEvents?: CompactEvent[]; moreEvents?: true } | undefined,
+  page: { cursor: number; newEvents?: WorkflowCompactEvent[]; moreEvents?: true } | undefined,
   waitedMs: number,
   extra: Record<string, unknown> = {},
 ): Record<string, unknown> {
