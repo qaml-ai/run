@@ -635,7 +635,17 @@ export interface RunRecord<TOutput = unknown> {
   batchedInto: string | null;
   inputs: HumanInput[];
   toolCalls: RunToolCall[];
+  /**
+   * Paths the run changed, bounded: at most 50, leaving out package-manager and tool caches (node_modules, .git,
+   * .cache, the pnpm store and similar). The full set of changes is in the agent's workspace.
+   */
   filesChanged: string[];
+  /** Every path the run changed, cache directories included. */
+  filesChangedCount?: number;
+  /** How many changed paths are in cache directories and so not listed in `filesChanged`. */
+  filesChangedHidden?: number;
+  /** True when more paths outside cache directories changed than `filesChanged` lists. */
+  filesChangedTruncated?: boolean;
   usage: RunUsage;
   error: string | { code?: string; message: string } | null;
 }

@@ -992,10 +992,23 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     "inputs": [],
     "toolCalls": [{ "id": "...", "name": "...", "ok": true }],
     "filesChanged": [],
+    "filesChangedCount": 0,
+    "filesChangedHidden": 0,
+    "filesChangedTruncated": false,
     "usage": { "inputTokens": 0, "outputTokens": 0, "costUsd": 0, "vmMs": 0, "agentMs": 0 },
     "error": null
   }
   ```
+  `filesChanged` is bounded on every read of a run (here, `GET`, cancel, answer, the run list and an agent's
+  `lastRun`): at most 50 paths in the order the run wrote them, leaving out paths in package-manager and tool caches
+  (a `node_modules`, `.git`, `.cache`, `.npm`, `.pnpm-store`, `__pycache__`, `.venv`, `site-packages`, `.mypy_cache`,
+  `.pytest_cache`, `.ruff_cache`, `.tox`, `.gradle`, `.m2` or `.rustup` directory, or `.local/share/pnpm`,
+  `.yarn/cache`, `.yarn/berry`, `.cargo/registry`, `.cargo/git`, `go/pkg/mod`, `.bun/install/cache`).
+  `filesChangedCount` counts every path the run changed, `filesChangedHidden` those left out as caches, and
+  `filesChangedTruncated` is `true` when more paths outside caches changed than are listed. The run's changes
+  themselves are all in the agent's workspace (repository files, `git status`). Why: one `pnpm install` writes
+  thousands of store files (about 1,800 paths, 300 KB of names, in our trial), which made a single run read 100 to
+  381 KB. The stored record keeps every path.
   `usage.inputTokens` counts all input, cache reads and writes included (`cacheReadTokens`, `cacheWriteTokens`).
   A run whose commands waited before running has `environmentWaitMs` (for its sandbox environment's build to finish)
   and `vmBootMs` (for VMs to boot, from the environment's snapshot when it has one); neither is billed as VM time.
