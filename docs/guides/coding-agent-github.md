@@ -112,8 +112,8 @@ curl -X PUT "$CAMELRUN_URL/v2/agents/fix-bot" \
 - The credential's `allowedHosts` must include `github.com`. Only `github.com` and `api.github.com` get the token, in
   the `Authorization` header, as with `token`.
 - Using a credential this way needs the `credential:read` or `credential:write` scope, like attaching one.
-- `token` and `credential` together are refused. An unknown key is `404 github_credential_not_found`, with the command
-  to store it.
+- `token` and `credential` together are refused, and so is a key that looks like a GitHub token (without echoing
+  it). An unknown key is `404 github_credential_not_found`, with the command to store it. `credential: null` clears it.
 
 ## From a local coding agent (Hosted MCP)
 
@@ -145,11 +145,14 @@ What `delegate_task` does:
   `CLAUDE.md`, run the tests, commit, push and open the PR with `gh`, and the output schema above. Its clone persists in
   its workspace, so later tasks skip the clone; tasks on one repository run one after another.
 - **Model**: `azure/gpt-6.2-sol` unless `model` names another (see `list_models`).
-- **Budget**: `budgetUsd` (default $1, at most $25) is the run's spend limit and the agent's.
+- **Budget**: `budgetUsd` (default $1, at most $25) is the task's (its run's) spend limit.
+- **Shared agent, unchanged by retries**: the repository's agent is reconfigured only when its model or credential
+  differs, and never while another task runs on it (`409 agent_busy`: retry once it finishes, or leave `model` and
+  `credential` as they are to queue behind it). `Acme/App` and `acme/app` are the same repository and agent.
 - **Credential**: `credential`, or the first of `github-<owner>-<repo>`, `github-<owner>`, `github` that exists; the
   result names the one used. None: the task is refused before anything starts, with the command to store one.
 - **Waiting**: `waitSeconds` (0 to 45, default 0) waits for the task inside the call; it keeps running either way.
-  `requestId` makes a retry return the same task.
+  `requestId` makes a retry return the same task and branch (`retried: true`), changing nothing.
 - **Not yet**: `notify: { webhook }` is refused (per-task webhooks are planned); use
   [account webhooks](webhooks.md) for `run.completed`, or poll.
 

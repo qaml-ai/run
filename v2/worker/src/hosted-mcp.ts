@@ -6,6 +6,8 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getAgentStub } from "./agent/shared.ts";
+import { ensureSandboxEnvironment } from "./camelfs/environments.ts";
+import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
 import { assertMcpCodingFieldsSupported, CODING_MCP_INSTRUCTIONS, codingAgentFieldsSchema, prepareMcpCodingFields, registerCodingTools, type McpCodingFields } from "./hosted-mcp-coding.ts";
 import type { AgentDO } from "./agent-do.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
@@ -1448,14 +1450,18 @@ function createTenantMcpServer(
     }
     await assertMcpCodingFieldsSupported(agentStub, coding);
     const policy = resolveAgentPolicy(env, defCfg, input);
-    // A definition's native credentials, resolved as `PUT /v2/agents/:key` does (credentials/native.ts).
+    // A definition's native credentials, resolved as `PUT /v2/agents/:key` does (credentials/native.ts); also when
+    // `network` or `sandbox` changes, so the agent's own and its definition's credentials are checked against them
+    // again (hosts reachable, no variable sandbox.env also sets).
     let bindings: EgressSecretBinding[] | undefined;
-    if (defCfg) {
+    if (defCfg || input.network !== undefined || input.sandbox !== undefined) {
       const state = prep.created ? null : await agentStub.getState().catch((err: unknown) => {
         if (extractApiError(err)?.code === "agent_not_initialized") return null;
         throw err;
       });
-      bindings = await definitionAgentBindings({ env, tenantId: prep.tenantId, tenant: tenantStub }, defCfg.credentials, state, policy);
+      let definitionCredentials = defCfg?.credentials;
+      if (!defCfg && state?.definition) definitionCredentials = (await tenantStub.getDefinition(state.definition))?.config.credentials;
+      bindings = await definitionAgentBindings({ env, tenantId: prep.tenantId, tenant: tenantStub }, definitionCredentials, state, policy);
     }
     let initResult: Awaited<ReturnType<typeof agentStub.initAgent>>;
     try {
@@ -1479,6 +1485,9 @@ function createTenantMcpServer(
       throw err;
     }
     if (bindings !== undefined) assertCredentialsConfirmed(initResult.config, bindings, undefined);
+    // A sandbox environment that builds starts (or retries) its build now, as `PUT /v2/agents/:key` does.
+    const buildSpec = sandboxBuildSpec(initResult.config.sandbox);
+    if (buildSpec) await ensureSandboxEnvironment(env, initResult.config.tenantId, buildSpec, initResult.config.network, { retry: input.sandbox !== undefined });
 
     return {
       id: prep.agentId, key: trimmedKey, repoId: prep.repoId, branch: prep.branch,

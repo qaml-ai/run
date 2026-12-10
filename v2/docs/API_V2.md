@@ -533,7 +533,9 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     (`400 github_credential_hosts` otherwise), and only `github.com`/`api.github.com` among them get it, in the
     `Authorization` header as above; its own `inject` and other hosts do not apply here. An unknown key is
     `404 github_credential_not_found` with how to store one. Using one needs a credential scope (`credential:read` or
-    `credential:write`), like attaching a credential. This is how Hosted MCP clients attach private repositories:
+    `credential:write`), like attaching a credential; it is checked before any credential is read. `credential: null`
+    clears it, and a value shaped like a GitHub token (`ghp_…`, `github_pat_…`) is refused without being echoed. This
+    is how Hosted MCP clients attach private repositories:
     MCP never accepts a `token`, which would land in the model's transcript.
     Read back as `githubRepos: [{ id, url, mountPath, checkout, hasToken, credential?, ghEnv? }]` (`credential`: the key the token comes from; `ghEnv`: the repo whose
     placeholder is also in `GH_TOKEN`/`GITHUB_TOKEN`; it moves only when that repo loses its token or is detached),

@@ -261,7 +261,10 @@ export async function resolveGitHubTokens(
     if (!t) return out.set(b.placeholder, { ok: false, reason: "the GitHub repository was detached (its github_repository resource was deleted, or its githubRepos entry removed)" });
     if (typeof t.credential_id === "string") {
       const c = refs.get(t.credential_id) ?? null;
-      if (!c || c.id !== t.credential_id) return out.set(b.placeholder, { ok: false, reason: `credential '${t.credential_key ?? t.credential_id}' was deleted` });
+      // Gone: GitHub's hosts get a failed request; any other host gets the placeholder as it is (its hosts are known).
+      if (!c || c.id !== t.credential_id) {
+        return out.set(b.placeholder, { ok: false, reason: `credential '${t.credential_key ?? t.credential_id}' was deleted`, networking: { type: "limited", allowed_hosts: [...GITHUB_TOKEN_HOSTS] } });
+      }
       // Only github.com and api.github.com, in the Authorization header, and only those of them the credential allows.
       const hosts = GITHUB_TOKEN_HOSTS.filter((h) => hostMatches(h, c.allowed_hosts));
       const sealedRef = c.sealed;
@@ -456,14 +459,16 @@ export function normalizeGitHubReposInput(raw: unknown): AgentGitHubRepoUpsert[]
     const fields = { url: `githubRepos[${i}].url`, token: `githubRepos[${i}].token`, mountPath: `githubRepos[${i}].mountPath`, checkout: `githubRepos[${i}].checkout` };
     const parsed = parseGitHubRepo({ url: o.url, token: o.token, mountPath: o.mountPath, checkout: o.checkout }, fields);
     if (o.credential !== undefined && o.credential !== null) {
+      // A token where a key goes: refused without echoing it (it would land in errors, logs, transcripts).
+      if (typeof o.credential === "string" && looksLikeGitHubToken(o.credential)) throw v2Invalid(GITHUB_TOKEN_AS_KEY);
       if (typeof o.credential !== "string" || !CREDENTIAL_KEY_RE.test(o.credential)) {
         throw v2Invalid(`githubRepos[${i}].credential: must be a stored credential's key (1 to 128 letters, digits, '_' and '-')`);
       }
       if (o.token !== undefined && o.token !== null) throw v2Invalid(`githubRepos[${i}]: give either token or credential, not both`);
       return { ...parsed, keepToken: false, credential: o.credential };
     }
-    // `token` omitted keeps the stored one; `null` clears it.
-    return { ...parsed, keepToken: o.token === undefined };
+    // `token` (and `credential`) omitted keeps the stored one; `null` clears it.
+    return { ...parsed, keepToken: o.token === undefined && o.credential === undefined };
   });
   assertDistinctMounts(out.map((r) => r.mountPath), "githubRepos.mountPath");
   return out.length ? out : null;
@@ -580,6 +585,14 @@ export async function assertAgentSupportsGitHubRepos(
 }
 
 // ---- Stored credentials as repository tokens (`githubRepos[].credential`) ----
+
+/** A GitHub token's shape (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`): never a credential's key. */
+export function looksLikeGitHubToken(value: string): boolean {
+  return /^(?:gh[pousr]_|github_pat_)/.test(value);
+}
+
+export const GITHUB_TOKEN_AS_KEY =
+  "credential: that looks like a GitHub token, not a credential's key. Never pass a token here; a person stores it with PUT /v2/credentials/<key> and you pass that key.";
 
 /** Some entry of a raw `githubRepos` names a stored credential: using one needs what attaching one needs. */
 export function referencesGitHubCredential(raw: unknown): boolean {

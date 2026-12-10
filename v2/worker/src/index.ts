@@ -1572,6 +1572,8 @@ export async function upsertKeyedAgent(
     key,
     // GitHub tokens never cross into the TenantDO's preparation (it does not use them).
     input: withoutGitHubRepos(input),
+    // ...but whether one names a stored credential does: using it needs a credential scope.
+    ...(githubCredentialRefs ? { githubCredentialRefs: true } : {}),
     defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
     candidateAgentId,
     candidateTokenHash: minted.tokenHash,

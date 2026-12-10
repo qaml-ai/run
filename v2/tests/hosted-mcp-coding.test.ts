@@ -37,6 +37,7 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
   let base: string;
   let tenantId: string;
   let key: string;
+  let otherKey: string;
   const texts: string[] = [];
   let rpcId = 1;
 
@@ -110,6 +111,7 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     const a = await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "mcp-coding", initialCreditsUsd: 5 });
     tenantId = a.tenantId;
     key = a.apiKey;
+    otherKey = (await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "mcp-coding-b", initialCreditsUsd: 5 })).apiKey;
   });
 
   after(async () => {
@@ -180,13 +182,26 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     assert.ok(bindings.some((b) => b.kind === "github" && b.ghEnv), "a github binding with GH_TOKEN");
   });
 
-  it("refuses an API key without a credential scope (as attaching a credential does)", async () => {
+  it("refuses a key without a credential scope on MCP and REST, before any credential is read (no existence leak)", async () => {
     const minted = await api("POST", "/v2/tokens", { name: "mcp-no-cred", scopes: ["mcp", "agent:admin", "agent:read", "agent:run"] });
     assert.equal(minted.status, 201, minted.text);
     const scoped = String(minted.json.token ?? minted.json.apiKey ?? minted.json.key ?? "");
-    const res = await call("upsert_agent", { key: "scoped-coder", githubRepos: [{ url: "https://github.com/acme/app", credential: "github-acme-app" }] }, scoped);
-    assert.ok(res.isError, res.text);
-    assert.match(res.text, /credential:read or credential:write/);
+    // A stored key and an unknown one answer the same 403: nothing tells which exist, or their hosts.
+    for (const credential of ["github-acme-app", "no-such-credential"]) {
+      const res = await call("upsert_agent", { key: "scoped-coder", githubRepos: [{ url: "https://github.com/acme/app", credential }] }, scoped);
+      assert.ok(res.isError, res.text);
+      assert.match(res.text, /credential:read or credential:write/);
+      assert.doesNotMatch(res.text, /not_found|allowedHosts/);
+      const del = await call("delegate_task", { repo: "acme/app", task: "x", credential }, scoped);
+      assert.ok(del.isError, del.text);
+      assert.match(del.text, /credential:read or credential:write/);
+      // REST: `githubRepos` is kept out of the TenantDO's input, the scope check is not (review finding #1).
+      const rest = await api("PUT", "/v2/agents/scoped-rest", { githubRepos: [{ url: "https://github.com/acme/app", credential }] }, scoped);
+      assert.equal(rest.status, 403, rest.text);
+      assert.match(rest.text, /credential:read or credential:write/);
+    }
+    assert.equal((await api("GET", "/v2/agents/scoped-rest")).status, 404, "nothing was created");
+    assert.equal((await api("GET", "/v2/agents/coder-acme--app")).status, 404, "delegate_task changed nothing");
     // The same key may attach a public repository (no credential).
     const pub = await call("upsert_agent", { key: "scoped-coder", githubRepos: [{ url: "https://github.com/acme/public" }] }, scoped);
     assert.ok(!pub.isError, pub.text);
@@ -220,7 +235,26 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     assert.ok(tooMuch.isError);
   });
 
-  it("delegate_task: upserts the repo's coder agent with the preset and a $1 budget, and starts the task", async () => {
+  it("another account can use neither the credential nor the tasks", async () => {
+    const res = await call("upsert_agent", { key: "thief", githubRepos: [{ url: "https://github.com/acme/app", credential: "github-acme-app" }] }, otherKey);
+    assert.ok(res.isError);
+    assert.match(res.text, /No stored credential 'github-acme-app'/);
+    const del = await call("delegate_task", { repo: "acme/app", task: "x" }, otherKey);
+    assert.ok(del.isError);
+    assert.match(del.text, /github_credential_not_found|No stored credential/);
+  });
+
+  it("refuses a token passed as a credential key without echoing it", async () => {
+    const res = await call("delegate_task", { repo: "acme/app", task: "x", credential: PAT });
+    assert.ok(res.isError);
+    assert.match(res.text, /looks like a GitHub token/);
+    const up = await call("upsert_agent", { key: "tok-as-key", githubRepos: [{ url: "https://github.com/acme/app", credential: PAT }] });
+    assert.ok(up.isError);
+    assert.match(up.text, /looks like a GitHub token/);
+    // (The after hook checks no response held PAT.)
+  });
+
+  it("delegate_task: upserts the repo's coder agent with the preset, and starts the task with its budget", async () => {
     const res = await call("delegate_task", { repo: "https://github.com/acme/app", task: "Fix issue #42: the install link is broken", model: "mock/default", requestId: "task-42" });
     assert.ok(!res.isError, res.text);
     const out = res.json;
@@ -235,7 +269,7 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     assert.equal(typeof out.done, "boolean");
     const agent = await api("GET", "/v2/agents/coder-acme--app");
     assert.equal(agent.status, 200, agent.text);
-    assert.equal(agent.json.spendLimitUsd, 1);
+    assert.equal(agent.json.model, "mock/default");
     assert.deepEqual(agent.json.builtins, ["files", "bash"]);
     assert.match(agent.json.instructions, /gh pr create/);
     assert.equal(agent.json.githubRepos[0].credential, "github-acme-app");
@@ -250,14 +284,27 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     assert.ok(history.includes(`Branch to create for this task: ${out.branch}`), history.slice(0, 2000));
     assert.ok(history.includes("Fix issue #42"));
     assert.ok(history.includes("https://github.com/acme/app (cloned at /workspace/app)"));
-    // The same requestId is the same task.
-    const again = await call("delegate_task", { repo: "acme/app", task: "Fix issue #42: the install link is broken", model: "mock/default", requestId: "task-42" });
+    const updatedAt = agent.json.updatedAt;
+    // The same requestId is the same task and branch, in any case of the repository's name, and changes nothing
+    // (not even with another model asked for).
+    const again = await call("delegate_task", { repo: "Acme/App", task: "Fix issue #42: the install link is broken", model: "openrouter/other", requestId: "task-42" });
+    assert.ok(!again.isError, again.text);
     assert.equal(again.json.runId, out.runId, again.text);
-    // A budget and the preset's default model when none is given.
-    const second = await call("delegate_task", { repo: "acme/app", task: "Another", budgetUsd: 2.5, requestId: "task-43" });
+    assert.equal(again.json.branch, out.branch);
+    assert.equal(again.json.retried, true);
+    const unchanged = await api("GET", "/v2/agents/coder-acme--app");
+    assert.equal(unchanged.json.updatedAt, updatedAt, "a retry changes nothing shared");
+    assert.equal(unchanged.json.model, "mock/default");
+    // Another task in another case of the name: the same agent and one repository, the clone's token document kept.
+    const second = await call("delegate_task", { repo: "ACME/APP", task: "Another", budgetUsd: 2.5, model: "mock/default", requestId: "task-43" });
+    assert.ok(!second.isError, second.text);
+    assert.equal(second.json.agentKey, "coder-acme--app");
+    assert.equal(second.json.budgetUsd, 2.5);
+    assert.notEqual(second.json.runId, out.runId);
     const after2 = await api("GET", "/v2/agents/coder-acme--app");
-    assert.equal(after2.json.spendLimitUsd, 2.5, second.text);
-    assert.equal(after2.json.model, "azure/gpt-6.2-sol");
+    assert.equal(after2.json.githubRepos.length, 1);
+    assert.equal(after2.json.githubRepos[0].url, "https://github.com/acme/app");
+    assert.equal(after2.json.githubRepos[0].id, agent.json.githubRepos[0].id, "the same repository: no new token document, clone or VM");
   });
 
   it("task_artifacts: a malformed task id and a task still going are refused readably", async () => {
@@ -267,5 +314,11 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     const missing = await call("task_artifacts", { taskId: "run:nobody:run_x" });
     assert.ok(missing.isError);
     assert.match(missing.text, /not found/);
+    // Another account cannot read this account's task.
+    const runs = await api("GET", "/v2/agents/coder-acme--app/runs?limit=1");
+    const runId = (runs.json.runs ?? runs.json.data ?? [])[0]?.id ?? "run_x";
+    const foreign = await call("task_artifacts", { taskId: `run:coder-acme--app:${runId}` }, otherKey);
+    assert.ok(foreign.isError);
+    assert.match(foreign.text, /not found/);
   });
 });

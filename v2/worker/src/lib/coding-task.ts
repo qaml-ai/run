@@ -92,16 +92,22 @@ export interface RepoRef {
 const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
 const NAME_RE = /^[A-Za-z0-9._-]{1,100}$/;
 
-/** `owner/name`, `github.com/owner/name` or `https://github.com/owner/name(.git)(/)`; anything else is a 400. */
+/**
+ * `owner/name`, `github.com/owner/name` or `https://github.com/owner/name(.git)(/)`; anything else is a 400. The result
+ * is lowercase (GitHub ignores case), so `Acme/App` and `acme/app` are one repository: one agent, one clone, one
+ * token document.
+ */
 export function parseRepoRef(raw: string): RepoRef {
   const text = raw.trim();
-  const m = /^(?:https:\/\/)?(?:www\.)?(?:github\.com\/)?([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(text);
+  const m = /^(?:(?:https:\/\/)?(?:www\.)?github\.com\/)?([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(text);
   const owner = m?.[1];
   const name = m?.[2];
   if (!owner || !name || !OWNER_RE.test(owner) || !NAME_RE.test(name) || name === "." || name === ".." || (/^[a-z]+:/i.test(text) && !/^https:\/\//i.test(text))) {
     throw new ApiError(400, "invalid_request", `repo: expected a GitHub repository as owner/name or https://github.com/owner/name (got '${text.includes("@") ? "[a value with credentials, not shown]" : text.slice(0, 120)}')`);
   }
-  return { owner, name, url: `https://github.com/${owner}/${name}` };
+  const o = owner.toLowerCase();
+  const n = name.toLowerCase();
+  return { owner: o, name: n, url: `https://github.com/${o}/${n}` };
 }
 
 /**
@@ -143,14 +149,25 @@ export function delegateBudget(raw: number | undefined): number {
 
 // ---- Branch and prompt ----
 
-/** `camelrun/<slug of the task's first words>-<4 random characters>`: a valid, new git branch name. */
-export function taskBranch(task: string): string {
+/**
+ * `camelrun/<slug of the task's first words>-<4 characters>`: a valid, new git branch name. The 4 characters are random,
+ * or derived from `seed` (a request id), so a retry of the same request names the same branch.
+ */
+export function taskBranch(task: string, seed?: string): string {
   const words = task.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(Boolean).slice(0, 6);
   let slug = words.join("-").slice(0, 40).replace(/-+$/, "");
   if (!slug) slug = "task";
   const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
-  const suffix = Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => alphabet[b % alphabet.length]).join("");
+  const bytes = seed !== undefined ? fnv1aBytes(seed) : crypto.getRandomValues(new Uint8Array(4));
+  const suffix = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
   return `camelrun/${slug}-${suffix}`;
+}
+
+/** 4 bytes of FNV-1a over `text` (a stable, non-cryptographic name suffix). */
+function fnv1aBytes(text: string): Uint8Array {
+  let h = 0x811c9dc5;
+  for (const b of new TextEncoder().encode(text)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+  return new Uint8Array([h >>> 24, (h >>> 16) & 255, (h >>> 8) & 255, h & 255]);
 }
 
 /** The task as the coder agent receives it: the repository, where it is, the branch to create, then the task. */
@@ -162,6 +179,41 @@ export function coderTaskPrompt(input: { task: string; repo: RepoRef; mountPath:
     "Task:",
     input.task.trim(),
   ].join("\n");
+}
+
+/** The coder agent of a repository as an upsert takes it (`PUT /v2/agents/:key`, Hosted MCP's upsert alike). */
+export function coderAgentInput(input: { preset: AgentPreset; repo: RepoRef; credential: string; model?: string }) {
+  return {
+    model: input.model ?? input.preset.model,
+    instructions: input.preset.instructions,
+    builtins: [...input.preset.builtins],
+    githubRepos: [{ url: input.repo.url, credential: input.credential }],
+  };
+}
+
+/**
+ * Whether an existing agent already has `coderAgentInput`'s configuration (so a task changes nothing shared). `state`
+ * is the agent's (its model as stored, `githubRepos` as read back).
+ */
+export function coderAgentMatches(
+  state: { model?: string; instructions?: string; builtins?: readonly string[]; githubRepos?: ReadonlyArray<{ url: string; credential?: string; mountPath: string }> },
+  want: ReturnType<typeof coderAgentInput>,
+): boolean {
+  const repos = state.githubRepos ?? [];
+  return state.model === want.model && state.instructions === want.instructions &&
+    JSON.stringify([...(state.builtins ?? [])].sort()) === JSON.stringify([...want.builtins].sort()) &&
+    repos.length === 1 && repos[0]!.url === want.githubRepos[0]!.url && repos[0]!.credential === want.githubRepos[0]!.credential;
+}
+
+/** A coding task's run: the prompt with its branch, the budget as the run's spend limit, the preset's output schema. */
+export function coderRunInput(input: { task: string; repo: RepoRef; branch: string; budgetUsd: number; preset: AgentPreset; requestId?: string }) {
+  return {
+    prompt: coderTaskPrompt({ task: input.task, repo: input.repo, mountPath: `/workspace/${input.repo.name}`, branch: input.branch }),
+    wait: false as const,
+    spendLimitUsd: input.budgetUsd,
+    outputSchema: input.preset.outputSchema,
+    ...(input.requestId ? { idempotencyKey: input.requestId } : {}),
+  };
 }
 
 // ---- Task handles ----
@@ -192,6 +244,7 @@ const DIFF_MARKER = "@@camelrun-diff@@";
 const EXIT_NO_CLONE = 20;
 const EXIT_NO_BRANCH = 21;
 const EXIT_NO_BASE = 22;
+const EXIT_GIT = 23;
 
 /**
  * A git branch or ref name safe to pass to git: letters, digits and `._/+-` only (stricter than git check-ref-format:
@@ -206,30 +259,49 @@ const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /**
  * The read-only shell command that prints a clone's changes on `branch` since it left `base` (default: the remote's
- * default branch, `origin/HEAD`): a header, the changed files (`git diff --name-status`), the marker, then the diff,
- * cut at `maxBytes + 1` bytes so a truncation shows. `branch` falls back to `origin/<branch>` when only the pushed
- * branch exists. Names are validated and quoted: they come from the run's output.
+ * default branch, `origin/HEAD`, else `origin/main`, else `origin/master`): a header, the changed files
+ * (`git diff --name-status`), the marker, then the diff, cut at `maxBytes + 1` bytes so a truncation shows. `branch`
+ * falls back to `origin/<branch>` when only the pushed branch exists (an `origin/` prefix is accepted).
+ *
+ * It runs in the agent's own shell, which the agent (and the repository it cloned) can shape, so it is hardened:
+ * - a subshell: nothing it sets (cwd, variables, `exit`) touches the agent's shell, whatever `set` options it has;
+ * - a fixed PATH and `command git` (no function or alias named git); `core.fsmonitor` off, `--no-ext-diff` and
+ *   `--no-textconv`, so no command the repository configures runs;
+ * - git's own exit status checked (`PIPESTATUS`): a failure is exit 23 with git's error, never an empty diff; git
+ *   stopped by the cut (SIGPIPE, 141) is the truncation, not an error.
+ * Names are validated and quoted: they come from the run's output.
  */
 export function gitDiffCommand(input: { mountPath: string; branch: string; base?: string; maxBytes?: number }): string {
-  for (const [field, v] of [["branch", input.branch], ["base", input.base]] as const) {
+  const branch = input.branch.replace(/^origin\//, "");
+  for (const [field, v] of [["branch", branch], ["base", input.base]] as const) {
     if (v !== undefined && !isSafeRefName(v)) throw new ApiError(400, "invalid_request", `${field}: '${v.slice(0, 80)}' is not a valid git ref name`);
   }
-  if (!input.mountPath.startsWith("/workspace/") || /[\x00-\x1f]/.test(input.mountPath)) throw new ApiError(400, "invalid_request", "mountPath: must be under /workspace");
+  if (!input.mountPath.startsWith("/workspace/") || /[\x00-\x1f"`$\\]/.test(input.mountPath) || input.mountPath.split("/").some((p) => p === "." || p === "..")) {
+    throw new ApiError(400, "invalid_request", "mountPath: must be a path under /workspace");
+  }
   const max = Math.max(1, Math.min(input.maxBytes ?? DIFF_MAX_BYTES, DIFF_MAX_BYTES));
+  const ok = `s=\${PIPESTATUS[0]}; [ "$s" = 0 ] || [ "$s" = 141 ] || exit ${EXIT_GIT}`;
   return [
-    "export GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat",
-    `cd ${shq(input.mountPath)} 2>/dev/null && [ -d .git ] || { echo "no git clone at ${input.mountPath.replace(/["`$\\]/g, "")}" >&2; exit ${EXIT_NO_CLONE}; }`,
-    `branch=${shq(input.branch)}`,
-    `git rev-parse --verify -q "refs/heads/$branch^{commit}" >/dev/null || { git rev-parse --verify -q "refs/remotes/origin/$branch^{commit}" >/dev/null && branch="origin/$branch"; } || { echo "branch $branch not found in the clone" >&2; exit ${EXIT_NO_BRANCH}; }`,
+    "(",
+    "set +e +u +o pipefail 2>/dev/null",
+    "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat",
+    "unset GIT_EXTERNAL_DIFF GIT_DIFF_OPTS",
+    "unalias -a 2>/dev/null; unset -f git 2>/dev/null",
+    "g() { command git -c core.fsmonitor=false -c core.quotepath=off -c diff.external= \"$@\"; }",
+    `cd ${shq(input.mountPath)} 2>/dev/null && [ -d .git ] || { echo "no git clone at ${input.mountPath}" >&2; exit ${EXIT_NO_CLONE}; }`,
+    `branch=${shq(branch)}`,
+    `g rev-parse --verify -q "refs/heads/$branch^{commit}" >/dev/null || { g rev-parse --verify -q "refs/remotes/origin/$branch^{commit}" >/dev/null && branch="origin/$branch"; } || { echo "branch $branch not found in the clone" >&2; exit ${EXIT_NO_BRANCH}; }`,
     input.base !== undefined
       ? `base=${shq(input.base)}`
-      : `base="$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)"; [ -n "$base" ] || base=origin/main`,
-    `git rev-parse --verify -q "$base^{commit}" >/dev/null || { echo "base $base not found in the clone" >&2; exit ${EXIT_NO_BASE}; }`,
+      : `base="$(g symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)"; [ -n "$base" ] || { g rev-parse --verify -q origin/main >/dev/null && base=origin/main; } || base=origin/master`,
+    `g rev-parse --verify -q "$base^{commit}" >/dev/null || { echo "base $base not found in the clone" >&2; exit ${EXIT_NO_BASE}; }`,
     `echo "base $base"`,
-    `echo "head $(git rev-parse "$branch")"`,
-    `git -c core.quotepath=off diff --no-color --no-ext-diff --name-status "$base...$branch" -- | head -n ${DIFF_MAX_FILES + 1}`,
+    `echo "head $(g rev-parse "$branch")"`,
+    `g diff --no-color --no-ext-diff --no-textconv --name-status "$base...$branch" -- | head -n ${DIFF_MAX_FILES + 1}; ${ok}`,
     `echo ${DIFF_MARKER}`,
-    `git -c core.quotepath=off diff --no-color --no-ext-diff "$base...$branch" -- | head -c ${max + 1}`,
+    `g diff --no-color --no-ext-diff --no-textconv "$base...$branch" -- | head -c ${max + 1}; ${ok}`,
+    "exit 0",
+    ")",
   ].join("\n");
 }
 
@@ -261,6 +333,7 @@ export function parseGitDiffOutput(out: { exitCode: number | null; stdout: strin
   if (out.exitCode === EXIT_NO_CLONE) throw new ApiError(409, "diff_no_clone", `The agent's workspace has no clone of the repository (${detail})`);
   if (out.exitCode === EXIT_NO_BRANCH) throw new ApiError(404, "diff_ref_not_found", `The task's branch is not in the agent's clone (${detail}); pass branch if the run reported another one`);
   if (out.exitCode === EXIT_NO_BASE) throw new ApiError(404, "diff_ref_not_found", `The diff's base is not in the agent's clone (${detail}); pass base`);
+  if (out.exitCode === EXIT_GIT) throw new ApiError(502, "diff_failed", `git diff failed${detail ? `: ${detail}` : ""}`);
   if (out.exitCode !== 0) throw new ApiError(502, "diff_failed", `git diff failed (exit ${out.exitCode ?? "none"})${detail ? `: ${detail}` : ""}`);
   const at = out.stdout.indexOf(`\n${DIFF_MARKER}\n`);
   if (at < 0) throw new ApiError(502, "diff_failed", "git diff printed no result");

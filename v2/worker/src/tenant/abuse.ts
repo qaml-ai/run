@@ -150,6 +150,8 @@ export function checkOAuthAccess(t: Tenant, { accountId, issuedAt }: OAuthAccess
  * credentials. A grant without an account is from before teams: the founder's (demoting the founder cuts those off).
  */
 export function oauthGrantMayUseCredentials(t: Tenant, accountId: string | null): boolean {
+  if (neverInitialized(t)) return false;
+  ensureSql(t);
   if (!accountId) return true;
   return t.ctx.storage.sql.exec("SELECT 1 FROM team_members WHERE account_id=? AND role='admin'", accountId).toArray().length > 0;
 }

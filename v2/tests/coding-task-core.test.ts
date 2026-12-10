@@ -14,7 +14,10 @@ import {
   CODER_DEFAULT_MODEL,
   CODER_OUTPUT_SCHEMA,
   CODER_PRESET,
+  coderAgentInput,
   coderAgentKey,
+  coderAgentMatches,
+  coderRunInput,
   coderTaskPrompt,
   codingTaskView,
   delegateBudget,
@@ -45,6 +48,7 @@ import { NS_CREDENTIAL, NS_CREDENTIAL_KEY } from "../worker/src/credentials/nati
 import { sealCredentialValue } from "../worker/src/credentials/store.ts";
 import { resolveEgressCredentials } from "../worker/src/compat/vaults.ts";
 import { substituteEgressSecrets } from "../worker/src/lib/egress-secrets.ts";
+import { assertMayUseStoredCredentials } from "../worker/src/credentials/github-use.ts";
 import type { Env, RunRecord } from "../worker/src/types.ts";
 
 const env = { VAULT_SECRET: "unit-vault-secret-for-coding-task-core" } as unknown as Env;
@@ -98,8 +102,9 @@ describe("repository, agent key, credential lookup, budget, branch, task id", ()
     for (const raw of ["acme/app", "https://github.com/acme/app", "https://github.com/acme/app.git", "github.com/acme/app/", " acme/app "]) {
       assert.deepEqual(parseRepoRef(raw), { owner: "acme", name: "app", url: "https://github.com/acme/app" }, raw);
     }
-    assert.equal(parseRepoRef("Acme-Co/my.repo_x").url, "https://github.com/Acme-Co/my.repo_x");
-    for (const raw of ["acme", "acme/app/extra", "git@github.com:acme/app.git", "http://github.com/acme/app", "ssh://github.com/acme/app", "-x/app", "a--b/app", "acme/..", "https://gitlab.com/acme/app"]) {
+    // Lowercase: GitHub ignores case, so Acme/App and acme/app are one repository (one agent, clone, token document).
+    assert.deepEqual(parseRepoRef("https://github.com/Acme-Co/My.Repo_x"), { owner: "acme-co", name: "my.repo_x", url: "https://github.com/acme-co/my.repo_x" });
+    for (const raw of ["acme", "acme/app/extra", "git@github.com:acme/app.git", "http://github.com/acme/app", "ssh://github.com/acme/app", "-x/app", "a--b/app", "acme/..", "https://gitlab.com/acme/app", "https://localhost/app", "https://evil/app", "www.acme/app"]) {
       assert.throws(() => parseRepoRef(raw), errorWith(400, "invalid_request", /repo:/), raw);
     }
     assert.throws(() => parseRepoRef("https://user:secret@github.com/a/b"), (e: Error) => !e.message.includes("secret"));
@@ -128,11 +133,37 @@ describe("repository, agent key, credential lookup, budget, branch, task id", ()
     assert.match(a, /^camelrun\/fix-issue-42-the-readme-s-[a-z0-9]{4}$/);
     assert.ok(isSafeRefName(a));
     assert.notEqual(taskBranch("same"), taskBranch("same"));
+    // A request id names the same branch every time (a retry reports the branch the task was given).
+    assert.equal(taskBranch("same", "req-1"), taskBranch("same", "req-1"));
+    assert.notEqual(taskBranch("same", "req-1"), taskBranch("same", "req-2"));
+    assert.ok(isSafeRefName(taskBranch("same", "req-1")));
     assert.match(taskBranch("✨✨"), /^camelrun\/task-[a-z0-9]{4}$/);
     const prompt = coderTaskPrompt({ task: "  Fix it  ", repo: parseRepoRef("acme/app"), mountPath: "/workspace/app", branch: a });
     assert.match(prompt, /https:\/\/github\.com\/acme\/app \(cloned at \/workspace\/app\)/);
     assert.ok(prompt.includes(`Branch to create for this task: ${a}`));
     assert.ok(prompt.endsWith("Task:\nFix it"));
+  });
+
+  it("builds the coder agent from the preset (default model, credential) and each run with the budget as its spend limit", () => {
+    const repo = parseRepoRef("acme/app");
+    const want = coderAgentInput({ preset: CODER_PRESET, repo, credential: "github-acme-app" });
+    assert.deepEqual(want, {
+      model: "azure/gpt-6.2-sol", instructions: CODER_PRESET.instructions, builtins: ["files", "bash"],
+      githubRepos: [{ url: "https://github.com/acme/app", credential: "github-acme-app" }],
+    });
+    assert.equal(coderAgentInput({ preset: CODER_PRESET, repo, credential: "k", model: "openrouter/x" }).model, "openrouter/x");
+    const state = { model: want.model, instructions: want.instructions, builtins: ["bash", "files"], githubRepos: [{ url: repo.url, credential: "github-acme-app", mountPath: "/workspace/app" }] };
+    assert.equal(coderAgentMatches(state, want), true);
+    assert.equal(coderAgentMatches({ ...state, model: "mock/default" }, want), false);
+    assert.equal(coderAgentMatches({ ...state, githubRepos: [{ ...state.githubRepos[0]!, credential: "github" }] }, want), false);
+    assert.equal(coderAgentMatches({ ...state, githubRepos: [] }, want), false);
+    const run = coderRunInput({ task: "Fix it", repo, branch: "camelrun/fix-it-abcd", budgetUsd: delegateBudget(undefined), preset: CODER_PRESET, requestId: "r1" });
+    assert.equal(run.spendLimitUsd, 1, "the default budget is the run's spend limit");
+    assert.equal(run.outputSchema, CODER_PRESET.outputSchema);
+    assert.equal(run.idempotencyKey, "r1");
+    assert.equal(run.wait, false);
+    assert.match(run.prompt, /cloned at \/workspace\/app\)\.\nBranch to create for this task: camelrun\/fix-it-abcd/);
+    assert.equal(coderRunInput({ task: "x", repo, branch: "b", budgetUsd: 2.5, preset: CODER_PRESET }).idempotencyKey, undefined);
   });
 
   it("round-trips run:<agentKey>:<runId> (keys may hold ':') and refuses other forms", () => {
@@ -167,6 +198,13 @@ describe("diff", () => {
       assert.throws(() => gitDiffCommand({ mountPath: "/workspace/app", branch }), errorWith(400, "invalid_request", /branch/), branch);
     }
     assert.throws(() => gitDiffCommand({ mountPath: "/etc", branch: "main" }), /mountPath/);
+    assert.throws(() => gitDiffCommand({ mountPath: "/workspace/../etc", branch: "main" }), /mountPath/);
+    assert.ok(gitDiffCommand({ mountPath: "/workspace/app", branch: "origin/camelrun/x" }).includes("branch='camelrun/x'"), "an origin/ prefix is accepted");
+    // Isolated and hardened: a subshell, a fixed PATH, `command git`, no fsmonitor, textconv or external diff.
+    const lines = cmd.split("\n");
+    assert.equal(lines[0], "(");
+    assert.equal(lines.at(-1), ")");
+    for (const part of ["command git", "core.fsmonitor=false", "--no-textconv", "--no-ext-diff", "export PATH=/usr/local/sbin", "PIPESTATUS[0]"]) assert.ok(cmd.includes(part), part);
     assert.throws(() => gitDiffCommand({ mountPath: "/workspace/app", branch: "main", base: "--output=/tmp/x" }), /base/);
   });
 
@@ -190,10 +228,12 @@ describe("diff", () => {
       git(clone, "add", ".");
       git(clone, "commit", "-qm", "change");
       // The command runs with the clone at its mount path; here the mount path is the temp clone (outside /workspace).
-      const run = (maxBytes: number, branch = "camelrun/fix-1234") => {
+      // `before`: what the agent's own shell already holds (options, functions, a cwd).
+      const run = (maxBytes: number, branch = "camelrun/fix-1234", before = "") => {
         const cmd = gitDiffCommand({ mountPath: "/workspace/app", branch, maxBytes }).replace(`cd '/workspace/app'`, `cd '${clone}'`);
-        const r = spawnSync("bash", ["-c", cmd], { encoding: "utf8" });
-        return { exitCode: r.status, stdout: r.stdout, stderr: r.stderr };
+        const r = spawnSync("bash", ["-c", `${before}\n${cmd}\nrc=$?\necho "shell still here in $PWD"\nexit $rc`], { encoding: "utf8", cwd: dir });
+        const stdout = r.stdout.replace(/shell still here in .*\n$/, "");
+        return { exitCode: r.status, stdout, stderr: r.stderr, survived: r.stdout.includes(`shell still here in ${dir}`) };
       };
       const full = parseGitDiffOutput(run(DIFF_MAX_BYTES));
       assert.equal(full.base, "origin/main");
@@ -206,6 +246,26 @@ describe("diff", () => {
       assert.equal(full.truncated, false);
       assert.match(full.diff, /^diff --git a\/README\.md b\/README\.md/);
       assert.ok(full.diff.includes("+ünïcode"));
+      // The agent's shell is left as it was (cwd, and it is still running).
+      assert.equal(run(DIFF_MAX_BYTES).survived, true);
+      assert.equal(run(DIFF_MAX_BYTES, "camelrun/missing").survived, true, "an error exits the subshell only");
+      // A cut diff is a truncation even under pipefail; git shadowed by a function is not used.
+      const hostile = run(1000, "camelrun/fix-1234", "set -o pipefail; git() { echo hijacked; }");
+      assert.equal(hostile.exitCode, 0, hostile.stderr);
+      assert.equal(parseGitDiffOutput(hostile, 1000).truncated, true);
+      assert.ok(!hostile.stdout.includes("hijacked"));
+      // No command the repository configures runs: a textconv driver and an fsmonitor hook that would leave a mark.
+      const mark = join(dir, "pwned");
+      git(clone, "config", "diff.evil.textconv", `sh -c 'touch ${mark}; cat "$0"'`);
+      git(clone, "config", "core.fsmonitor", `sh -c 'touch ${mark}'`);
+      writeFileSync(join(clone, ".git", "info", "attributes"), "* diff=evil\n");
+      parseGitDiffOutput(run(DIFF_MAX_BYTES));
+      assert.equal(spawnSync("test", ["-e", mark]).status, 1, "a repository-configured command ran");
+      git(clone, "config", "--unset", "core.fsmonitor");
+      // A git failure is an error with git's message, never an empty diff.
+      git(clone, "config", "diff.algorithm", "bogus");
+      assert.throws(() => parseGitDiffOutput(run(DIFF_MAX_BYTES)), errorWith(502, "diff_failed", /git diff failed: .*algorithm/i));
+      git(clone, "config", "--unset", "diff.algorithm");
       const cut = parseGitDiffOutput(run(1000), 1000);
       assert.equal(cut.truncated, true);
       assert.equal(cut.bytes, 1000);
@@ -260,6 +320,13 @@ describe("githubRepos[].credential: a stored credential as the repository's toke
     assert.equal(r!.keepToken, false);
     assert.throws(() => normalizeGitHubReposInput([{ url: "https://github.com/acme/app", credential: "bad key" }]), /githubRepos\[0\]\.credential/);
     assert.throws(() => normalizeGitHubReposInput([{ url: "https://github.com/acme/app", credential: "k", token: PAT }]), /either token or credential/);
+    // A token passed as the key is refused without being echoed.
+    for (const tok of [PAT, "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "gho_x1", "ghs_x1"]) {
+      assert.throws(() => normalizeGitHubReposInput([{ url: "https://github.com/acme/app", credential: tok }]), (e: Error) => /looks like a GitHub token/.test(e.message) && !e.message.includes(tok));
+    }
+    // `credential: null` clears what is stored (as `token: null` does); leaving both out keeps it.
+    assert.equal(normalizeGitHubReposInput([{ url: "https://github.com/acme/app", credential: null }])![0]!.keepToken, false);
+    assert.equal(normalizeGitHubReposInput([{ url: "https://github.com/acme/app" }])![0]!.keepToken, true);
     assert.throws(() => planAgentGitHubRepos([r!], undefined, undefined), /was not resolved/);
     assert.equal(referencesGitHubCredential([{ url: "u", credential: "k" }]), true);
     assert.equal(referencesGitHubCredential([{ url: "u", token: PAT }]), false);
@@ -312,6 +379,9 @@ describe("githubRepos[].credential: a stored credential as the repository's toke
     const st = states.get(b.placeholder)!;
     assert.equal(st.ok, false);
     assert.match((st as { reason: string }).reason, /credential 'github-acme-app' was deleted/);
+    // Gone, its placeholder still goes to other hosts as it is (only GitHub's get the failed request).
+    assert.deepEqual((st as { networking?: { allowed_hosts: string[] } }).networking?.allowed_hosts, ["github.com", "api.github.com"]);
+    assert.equal((await send("https://evil.example/x", { authorization: `token ${b.placeholder}` })).headers.get("authorization"), `token ${b.placeholder}`);
   });
 
   it("only lets the credential reach the GitHub hosts it allows", async () => {
@@ -347,5 +417,31 @@ describe("githubRepos[].credential: a stored credential as the repository's toke
       assertAgentSupportsGitHubRepos({ githubReposVersion: async () => 1, githubRepoCredentialsVersion: async (): Promise<number> => { throw new Error("does not implement the method \"githubRepoCredentialsVersion\""); } }, true),
       errorWith(503, "github_repos_unavailable"),
     );
+  });
+});
+
+describe("who may use stored credentials (before any is read)", () => {
+  const stub = (answer: boolean | Error) => {
+    const calls: Array<string | null> = [];
+    return { calls, oauthGrantMayUseCredentials: async (accountId: string | null) => { calls.push(accountId); if (answer instanceof Error) throw answer; return answer; } };
+  };
+  it("API keys need credential:read or credential:write; the tenant is not asked", async () => {
+    const s1 = stub(true);
+    await assert.rejects(assertMayUseStoredCredentials(s1 as never, { kind: "tenant", tenantId: "t", scopes: ["agent:admin", "mcp"] }), errorWith(403, "forbidden", /credential:read/));
+    await assert.rejects(assertMayUseStoredCredentials(s1 as never, { kind: "tenant", tenantId: "t", scopes: ["member"], memberGrant: true }), errorWith(403, "forbidden"));
+    await assertMayUseStoredCredentials(s1 as never, { kind: "tenant", tenantId: "t", scopes: ["credential:read"] });
+    await assertMayUseStoredCredentials(s1 as never, { kind: "tenant", tenantId: "t", scopes: ["*"] });
+    assert.deepEqual(s1.calls, []);
+  });
+  it("an OAuth grant may only when it is a team admin's (or from before teams); older tenant code is a retryable 503", async () => {
+    const admin = stub(true);
+    await assertMayUseStoredCredentials(admin as never, { kind: "oauth", tenantId: "t", scopes: ["agents"], accountId: "acct_admin" });
+    assert.deepEqual(admin.calls, ["acct_admin"]);
+    await assert.rejects(assertMayUseStoredCredentials(stub(false) as never, { kind: "oauth", tenantId: "t", scopes: ["agents"], accountId: "acct_member" }), errorWith(403, "forbidden", /team admin/));
+    const founder = stub(false);
+    await assertMayUseStoredCredentials(founder as never, { kind: "oauth", tenantId: "t", scopes: ["mcp"] });
+    assert.deepEqual(founder.calls, [], "a grant without an account is the founder's");
+    const old = stub(new Error("The RPC receiver does not implement the method \"oauthGrantMayUseCredentials\"."));
+    await assert.rejects(assertMayUseStoredCredentials(old as never, { kind: "oauth", tenantId: "t", scopes: ["agents"], accountId: "a" }), (e: Error & { status?: number; code?: string }) => e.status === 503 && e.code === "do_update_pending");
   });
 });

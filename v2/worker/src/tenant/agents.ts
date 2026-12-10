@@ -500,7 +500,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
       assertScope(callerAuth, CREDENTIAL_SCOPES, "Attaching credentials needs the credential:read or credential:write scope");
     }
     // A repository whose token is a stored credential (`githubRepos[].credential`) wields it the same way.
-    if (referencesGitHubCredential(params.input.githubRepos)) {
+    if (params.githubCredentialRefs === true || referencesGitHubCredential(params.input.githubRepos)) {
       assertScope(callerAuth, CREDENTIAL_SCOPES, "Using a stored credential as a GitHub token needs the credential:read or credential:write scope");
     }
     allowAgentToken = canReceiveAgentToken(callerAuth);

@@ -14,8 +14,10 @@ import { assertTenantScope } from "./auth.ts";
 import { findCredentials } from "./credentials/native.ts";
 import { normalizeSandboxInput } from "./lib/agent-policy.ts";
 import {
+  coderAgentInput,
   coderAgentKey,
-  coderTaskPrompt,
+  coderAgentMatches,
+  coderRunInput,
   codingTaskView,
   delegateBudget,
   DELEGATE_DEFAULT_BUDGET_USD,
@@ -31,15 +33,17 @@ import {
 import {
   assertAgentSupportsGitHubRepos,
   githubCredentialHint,
+  GITHUB_TOKEN_AS_KEY,
+  looksLikeGitHubToken,
   normalizeGitHubReposInput,
   referencesGitHubCredential,
   resolveGitHubRepoCredentials,
   type AgentGitHubRepoUpsert,
 } from "./lib/github-repos.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
-import { teamsEnabled } from "./teams.ts";
+import { assertMayUseStoredCredentials } from "./credentials/github-use.ts";
 import type { getTenantStub } from "./tenant-rpc.ts";
-import { ApiError, type AgentUpsertInput, type AuthContext, type Env, type RpcStub, type RunRecord } from "./types.ts";
+import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RpcStub, type RunRecord } from "./types.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;
 
@@ -60,8 +64,8 @@ const TOKEN_REFUSED =
 
 const githubRepoSchema = z.strictObject({
   url: z.string().min(1).describe("https://github.com/<owner>/<repo> (no .git)"),
-  credential: z.string().min(1).max(128).optional()
-    .describe("Key of a stored credential holding the repository's GitHub token (stored by a person with PUT /v2/credentials/<key>; never pass a token here). Omit for a public repository (read-only)."),
+  credential: z.string().min(1).max(128).nullable().optional()
+    .describe("Key of a stored credential holding the repository's GitHub token (stored by a person with PUT /v2/credentials/<key>; never pass a token here). Omit to keep the stored one (none for a public repository, read-only); null clears it."),
   checkout: z.union([
     z.strictObject({ type: z.literal("branch"), name: z.string().min(1) }),
     z.strictObject({ type: z.literal("commit"), sha: z.string().min(7) }),
@@ -109,6 +113,9 @@ export async function prepareMcpCodingFields(
   if (input.sandbox !== undefined) input.sandbox = normalizeSandboxInput(env, input.sandbox);
   if (input.githubRepos === undefined) return { credentialRefs: false };
   const args = input.githubRepos as McpGitHubRepoArg[] | null;
+  if (args?.some((r) => r.branch !== undefined && r.checkout !== undefined)) {
+    throw new ApiError(400, "invalid_request", "githubRepos: give either branch or checkout, not both");
+  }
   const raw = args === null ? null : args.map(({ branch, checkout, ...r }) => ({
     ...r,
     ...(checkout !== undefined ? { checkout } : branch !== undefined ? { checkout: { type: "branch" as const, name: branch } } : {}),
@@ -116,9 +123,8 @@ export async function prepareMcpCodingFields(
   // The core input is what the TenantDO's scope check reads.
   input.githubRepos = raw as AgentUpsertInput["githubRepos"];
   const credentialRefs = referencesGitHubCredential(raw);
-  if (credentialRefs && auth.kind === "oauth" && teamsEnabled(env) && !(await tenantStub.oauthGrantMayUseCredentials(auth.accountId ?? null))) {
-    throw new ApiError(403, "forbidden", "Only a team admin's connected app can use stored credentials as GitHub tokens; ask an admin, or use an API key with the credential:read scope");
-  }
+  // Authorized before any credential is read: a caller who may not use them learns nothing about which exist.
+  if (credentialRefs) await assertMayUseStoredCredentials(tenantStub, auth);
   const repos = await resolveGitHubRepoCredentials(tenantStub, normalizeGitHubReposInput(raw), publicOrigin);
   return { githubRepos: repos, credentialRefs };
 }
@@ -203,45 +209,64 @@ export function registerCodingTools(d: CodingToolDeps): void {
       }
       const task = (args.task ?? args.prompt)?.trim();
       if (!task) throw new ApiError(400, "invalid_request", "Provide task (what to do)");
+      if (args.credential !== undefined && looksLikeGitHubToken(args.credential)) throw new ApiError(400, "invalid_request", GITHUB_TOKEN_AS_KEY);
       const repo = parseRepoRef(args.repo);
       const preset = getPreset(args.preset);
       const budgetUsd = delegateBudget(args.budgetUsd);
+      // Before any credential is looked up: a caller who may not use them learns nothing about which exist.
+      await assertMayUseStoredCredentials(d.tenantStub, d.auth);
+      const key = await coderAgentKey(repo);
+      // The same requestId and task name the same branch, so a retry reports the branch the task was given.
+      const branch = taskBranch(task, args.requestId);
+      const extras = { repo: repo.url, preset: preset.slug, budgetUsd };
+      const finish = async (stub: RpcStub<AgentDO>, first: RunRecord, more: Record<string, unknown>) => {
+        const waitSeconds = args.waitSeconds ?? (args.wait ? MCP_MAX_WAIT_SECONDS : 0);
+        const run = waitSeconds > 0 ? await waitForRunSettled(stub, first, waitSeconds, extra.signal) : first;
+        const view = codingTaskView(key, run, { branch });
+        return {
+          ...view, ...extras, ...more,
+          ...(view.done ? {} : { next: `Poll get_run { agent: "${key}", runId: "${run.id}" } until status is completed, then read output.prUrl; task_artifacts { taskId } gives the diff.` }),
+        };
+      };
+
+      const existing = await d.tenantStub.resolveAgent(key);
+      const existingStub = existing ? getAgentStub(d.env, existing.id) : null;
+      // A retry of a task already started returns it, and changes nothing (not the agent, not its model).
+      if (existingStub && args.requestId) {
+        const prior = await existingStub.getRun(args.requestId, true).catch((err: unknown) => {
+          if (extractApiError(err)?.status === 404) return null;
+          throw err;
+        });
+        if (prior) return finish(existingStub, prior, { retried: true });
+      }
+
       const candidates = args.credential ? [args.credential] : githubCredentialCandidates(repo);
       const credential = await firstStoredCredential(d.env, tenantId, d.tenantStub, candidates);
       if (!credential) {
         throw new ApiError(404, "github_credential_not_found",
           `No stored credential holds a GitHub token for ${repo.url} (looked for ${candidates.join(", ")}). ${githubCredentialHint(candidates[0]!, repo.url).replaceAll("{{BASE_URL}}", d.publicOrigin)}. Then call delegate_task again.`);
       }
-      const key = await coderAgentKey(repo);
-      const agent = await d.upsertAgent({
-        key,
-        model: args.model ?? preset.model,
-        instructions: preset.instructions,
-        builtins: preset.builtins,
-        spendLimitUsd: budgetUsd,
-        githubRepos: [{ url: repo.url, credential }],
-      });
-      const branch = taskBranch(task);
-      const stub = getAgentStub(d.env, agent.id);
-      let run = await startPreparedRun(d.env, d.ctx, d.runCreds, agent.id, {
-        prompt: coderTaskPrompt({ task, repo, mountPath: `/workspace/${repo.name}`, branch }),
-        wait: false,
-        spendLimitUsd: budgetUsd,
-        outputSchema: preset.outputSchema,
-        ...(args.requestId ? { idempotencyKey: args.requestId } : {}),
-      });
-      const waitSeconds = args.waitSeconds ?? (args.wait ? MCP_MAX_WAIT_SECONDS : 0);
-      if (waitSeconds > 0) run = await waitForRunSettled(stub, run, waitSeconds, extra.signal);
-      const view = codingTaskView(key, run, { branch });
-      return {
-        ...view,
-        repo: repo.url,
-        preset: preset.slug,
-        model: agent.model,
-        credential,
-        budgetUsd,
-        ...(view.done ? {} : { next: `Poll get_run { agent: "${key}", runId: "${run.id}" } until status is completed, then read output.prUrl; task_artifacts { taskId } gives the diff.` }),
-      };
+      const want = coderAgentInput({ preset, repo, credential, ...(args.model ? { model: args.model } : {}) });
+      // The repository's agent is shared by its tasks: its configuration changes only when it differs, and never
+      // while another task runs on it (that task would continue on another model or token).
+      let agentId = existing?.id;
+      let model = want.model;
+      const state = existingStub ? await existingStub.getState().catch((err: unknown) => {
+        if (extractApiError(err)?.code === "agent_not_initialized") return null;
+        throw err;
+      }) : null;
+      if (!state || !coderAgentMatches(state, want)) {
+        if (state && (state.status === "running" || state.activeRunId)) {
+          throw new ApiError(409, "agent_busy",
+            `Another task is running on ${key}, and this one needs a different model or credential (${state.model} -> ${want.model}). Retry once it finishes (get_run { agent: "${key}", runId: "${state.activeRunId ?? ""}" }), or leave model and credential as they are to queue behind it.`);
+        }
+        const agent = await d.upsertAgent({ key, ...want });
+        agentId = agent.id;
+        model = agent.model;
+      }
+      const stub = getAgentStub(d.env, agentId!);
+      const run = await startPreparedRun(d.env, d.ctx, d.runCreds, agentId!, coderRunInput({ task, repo, branch, budgetUsd, preset, ...(args.requestId ? { requestId: args.requestId } : {}) }));
+      return finish(stub, run, { model, credential });
     },
     { scope: "agent:admin" });
 
