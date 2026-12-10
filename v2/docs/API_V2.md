@@ -13,6 +13,7 @@ and how: [docs/guides/terraform.md](../../docs/guides/terraform.md).
 
 - **Tenant API Key**: `Authorization: Bearer cr_live_<tenantId>.<id>_<secret>` (routed directly to `TenantDO(tenantId)`, hashed with SHA-256 in DO SQLite `api_keys`). Grants full tenant management + agent execution.
 - **Agent Scoped Token**: `Authorization: Bearer agt_tok_<tenantId>.<agentId>.<secret>` (routed directly to `TenantDO` / `AgentDO`, hashed in `agents_index`). Grants running/streaming/answering inputs on that single agent only (`DELETE` and config escalations return `403`).
+- **Repository Scoped Token**: `Authorization: Bearer cr_repo_<tenantId>.<shortId>_<secret>` (routed to `TenantDO(tenantId)`, SHA-256 hashed in DO SQLite `repo_tokens`). Short-lived (`60`–`86400` seconds, default `3600`), revocable, and scoped to one camelFS repository in `read` or `write` mode (`403` everywhere else).
 - **Bootstrap / Admin (`X-Admin-Key: <ADMIN_SECRET>`)**: `POST /v2/tenants` initializes a new `TenantDO`, initial credit grant, and first API key.
 
 Standard error envelope:
@@ -361,6 +362,18 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
     512 MiB each; a larger file stays in the sandbox and is listed in the checkpoint's skipped files. Committed files
     are read lazily from R2 and take no room in the layer until they change, so seed large data without `holder`
     (or before the sandbox starts).
+- **Repository-scoped tokens (`/v2/repos/:repoId/tokens`)**: short-lived, revocable bearer tokens (`cr_repo_<tenantId>.<shortId>_<secret>`) scoped to one repository in `read` or `write` mode so a CI job, sandbox, or local tool can reach that repository without a tenant API key.
+  - **Management (tenant API key with `repo:write`, OAuth/agent/repo tokens refused with `403`)**:
+    - `POST /v2/repos/:repoId/tokens` `{ mode: "read" | "write", ttlSeconds?: number, label?: string }` -> `201 { id, token, repoId, mode, label, createdAt, expiresAt, createdBy }` (`Cache-Control: no-store`). The raw `token` is returned once at mint and only its SHA-256 hash is stored in `TenantDO` SQLite.
+    - `GET /v2/repos/:repoId/tokens` (`?includeRevoked=1`) -> `200 { tokens: [{ id, repoId, mode, label, createdAt, expiresAt, createdBy, revokedAt, lastUsedAt }] }` (`Cache-Control: no-store`; metadata only, never the token or hash).
+    - `DELETE /v2/repos/:repoId/tokens/:tokenId` -> `200 { id, repoId, revoked: true, revokedAt }`. Deleting a repository (`DELETE /v2/repos/:repoId` or agent-owned repo cleanup) also deletes all tokens for that repository.
+    - **Revocation with minting key**: revoking, deleting, or rotating the tenant API key that minted a repository token (including via `DELETE /v2/tokens/:id`, operator key revocation, or team-member removal) immediately invalidates all repository tokens minted by that key (`401`).
+  - **TTL policy & limits**: `ttlSeconds` defaults to `3600` (1 hour), minimum `60` seconds (1 minute), maximum `86400` seconds (24 hours). Out-of-range or non-integer values return `400 invalid_request` (never silently clamped). Reasoning: 60 s avoids clock-skew/RTT failures on short one-shot jobs; 1 hour covers most local tool runs, sandbox syncs, and CI builds without requiring an explicit TTL while bounding leak exposure; 24 hours covers multi-hour CI/eval runs across retries while remaining revocable and single-repo scoped (renewal is a cheap `POST` with a tenant key). Each repository holds at most `100` active (unrevoked, unexpired) tokens (`409 repo_token_limit`); expired tokens are rejected at verification and cleaned up lazily plus via a scheduled `TenantDO` sweep.
+  - **Authorization & default deny**:
+    - `read` tokens allow only single-repo reads on their own `:repoId`: `GET /v2/repos/:repoId` (omitting internal `lineage` and `ownerAgentId`), `/files`, `/read-all`, `/ls`, `POST /grep`, `GET /history`, and `GET /diff`.
+    - `write` tokens additionally allow single-repo writes on their own `:repoId`: `PUT /v2/repos/:repoId/blobs/:hash`, `POST /write`, `POST /refs`, `POST /lease`, and `POST /restore`.
+    - Everything else returns `403 forbidden`, including `POST /v2/repos`, `GET /v2/repos`, `DELETE /v2/repos/:repoId`, `POST /v2/repos/:repoId/fork`, `/v2/repos/:repoId/tokens*`, Hosted MCP, and all non-repo routes. Presenting a token on a different, differently cased, percent-encoded, or nonexistent `repoId` returns `403 forbidden` without checking whether that repository exists. Query `?token=` auth is never accepted for `cr_repo_` tokens on any route (`401`, rejected before any DO lookup).
+    - Logs, `ops_audit`, and Analytics Engine events (`repo_token_minted`, `repo_token_revoked`) record only the token ID (`rtok_...`), never the secret. Writes and restores authenticated by a repository token always force commit `author` to `repo-token:<tokenId>` (ignoring any caller-supplied `author`; put caller details in `message`), and prefix any supplied lease `holder` with `repo-token:<tokenId>:` so a repository token cannot release or write through another principal's lease.
 
 ### Proxied credentials (`/v2/credentials`)
 
@@ -999,6 +1012,30 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   agent's `browser_close` joins that run's usage; a close outside a run (idle timeout, maximum lifetime, agent delete)
   is the agent's own settlement. Sessions persist across runs unless opened with `ephemeral: true`.
 - `GET /v2/agents/:idOrKey/runs/:runId` (while `status` is `"queued"` in the tenant admission queue, includes `queuedAt` and live 1-based `queuePosition`)
+- `GET /v2/agents/:idOrKey/runs/:runId/artifacts?kind=diff|patch&base=&branch=&mountPath=&offset=&limit=` (scope
+  `agent:read`): a settled run's changes in its agent's git working copy, for any run (not only `delegate_task`), so
+  repository work done in the cloud comes back without a push. The working copy is the agent's `githubRepos`
+  repository (`mountPath` picks one of several), else the one git clone at `/workspace` or directly under it (an agent
+  with `bash` that cloned it itself). `kind: "diff"` (default) is the unified diff of the commits since the base plus
+  uncommitted and untracked files (`git apply`); `kind: "patch"` is a `git format-patch` mbox of the commits since the
+  base (`git am`). `branch` reads that branch's commits instead of the working copy (a `delegate_task` run defaults to
+  the branch in its output); `base` defaults to the remote's default branch (`origin/HEAD`, `origin/main`,
+  `origin/master`), and changes count from the merge base. Answers `{ runId, kind, mountPath, repo?, branch?, base,
+  baseCommit, head, commits, uncommitted?, filesChanged?, filesCount?, filesTruncated?, noiseFilesExcluded?, diff | patch,
+  offset, bytes, truncated, nextOffset? }`; the file fields come with the first page only (`offset` 0), and later
+  pages skip the file walk. `filesChanged` is `{ status, path, from? }` (git's status letter, or `?` for an untracked
+  file), at most 200; `node_modules`, `.pnpm-store`, `.local/share/pnpm`,
+  `.yarn/cache`, `.npm`, `.cache`, `.venv` and `__pycache__` at any depth are left out of the list and the content and
+  counted in `noiseFilesExcluded`. The content is paged by UTF-8 bytes: `limit` defaults to 48,000 (4 to 200,000);
+  while `truncated`, request `offset=<nextOffset>` and append, and the pages join to exactly the whole artifact (pages
+  end on a character boundary). This is the working copy as it is now: a later run on the agent changes it (compare
+  `head`). It runs one read-only, offline git command in the agent's sandbox (starting it if it is idle). Errors:
+  `409 task_running` (the run has not settled), `409 no_git_workspace` (no git working copy: attach the repository with
+  `githubRepos`, or have the agent clone it under `/workspace` and pass `mountPath`), `409 diff_no_clone` (a
+  `githubRepos` repository not cloned yet: it is cloned when the agent's next run starts), `409 patch_no_commits`
+  (`kind: "patch"` with no commits since the base; the message says how many uncommitted changes `kind: "diff"`
+  would return), `404 diff_ref_not_found` (`branch` or `base` not in the clone), `400 invalid_request` (a ref, mount
+  path, kind or page that is not valid, or several working copies and no `mountPath`).
 - `POST /v2/agents/:idOrKey/runs/:runId/cancel`: cancels a queued (including admission-queued) or active run and returns its updated `RunRecord` (`409 run_changed` if already `completed` or `failed`)
 - `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }` (also removes cancelled queued runs from the tenant admission queue)
 - `GET /v2/agents/:idOrKey/events?after=0&runId=` (SSE when `Accept: text/event-stream`, JSON page otherwise)
@@ -1062,7 +1099,9 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     (retried on 5xx, 429 and network errors; any other 4xx is final). With `notify: { webhook }` the swarm also POSTs
     one `task.<status>` event with the same `data` to that URL (see "Task notifications").
   - Hosted MCP's `fan_out` is this route with MCP defaults (concurrency 10, a $5 budget, at most 250 items, the
-    `camelrun/research` worker preset); `task_status`, `task_result`, `task_item` and `task_cancel` read and stop swarms
+    `camelrun/shell` worker preset: `bash`, `files`, `web_search` and `web_fetch`, its VM booted only on a worker's first
+    command; `camelrun/research` is web-only and `camelrun/plain` has no tools; a swarm of no-shell workers reports a
+    `workerNote` naming `camelrun/shell`); `task_status`, `task_result`, `task_item` and `task_cancel` read and stop swarms
     by `swarm:<id>` (`docs/guides/swarms-from-mcp.md`). Running workers from a definition that attaches
     credentials (on `fan_out` or `POST /v2/swarms`) takes what attaching a credential takes: a tenant key with
     `credential:read` or `credential:write` (`403` for an OAuth session, a team member's key or a narrower scoped key).

@@ -6,8 +6,10 @@ by its handle:
 - `fan_out { prompt (with {{item}}), items | inputs, preset | definition, model?, concurrency?, budgetUsd?,
   itemBudgetUsd?, outputSchema?, notify?, requestId?, wait | waitSeconds }` is `POST /v2/swarms` with MCP defaults:
   concurrency 10 (REST stays 25, max 100), a budget always ($5 when neither the call nor the preset sets one, at most
-  $50 over MCP), at most 250 items per call, worker preset `camelrun/research` (`web_search`, `web_fetch`, no VM) or
-  `camelrun/plain`. Returns `taskId: "swarm:<id>"` and progress. `repo` and the coder preset are refused for now.
+  $50 over MCP), at most 250 items per call, worker preset `camelrun/shell` by default (`bash`, `files`, `web_search`,
+  `web_fetch`; the VM boots only on a worker's first command), `camelrun/research` (`web_search`, `web_fetch`, no
+  sandbox) or `camelrun/plain` (no tools). A swarm of no-shell workers carries a `workerNote` naming
+  `camelrun/shell`. Returns `taskId: "swarm:<id>"` and progress. `repo` and the coder preset are refused for now.
 - `task_status` now serves `swarm:<id>` (it answered `unsupported_task`): state, progress
   `{ done, total, completed, failed, costUsd, … }` and the items settled since a completion cursor, each exactly once.
 - `task_result` (a swarm's table: index, status, 400-character summary, cost, paginated; a run's result),

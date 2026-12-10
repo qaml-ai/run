@@ -13,8 +13,8 @@
  * - **Agent per repository.** Tasks on one repository reuse one durable agent (`coder-<owner>--<name>`), so its clone
  *   persists in the workspace and later tasks skip the clone. Its tasks run one after another (a second one queues).
  * - **Task handle** `run:<agentKey>:<runId>` (run-poll.ts `runTaskId`/`parseTaskId`, shared with `task_status`).
- * - **Diff** of a finished task: `git diff <base>...<branch>` in the agent's clone, run in its sandbox as a platform
- *   command (not part of the conversation), capped at `DIFF_MAX_BYTES` with `truncated` and the list of files.
+ * - **Diff and patch** of a finished task: lib/run-artifacts.ts (`readRunArtifact`), which serves any run, not only
+ *   coding tasks; a task's branch comes from its output (`coderOutput`).
  */
 import { ApiError, type RunRecord } from "../types.ts";
 import { runTaskId } from "../run-poll.ts";
@@ -217,15 +217,7 @@ export function coderRunInput(input: { task: string; repo: RepoRef; branch: stri
   };
 }
 
-// ---- Diff ----
-
-export const DIFF_MAX_BYTES = 200_000;
-export const DIFF_MAX_FILES = 1_000;
-const DIFF_MARKER = "@@camelrun-diff@@";
-const EXIT_NO_CLONE = 20;
-const EXIT_NO_BRANCH = 21;
-const EXIT_NO_BASE = 22;
-const EXIT_GIT = 23;
+// ---- Refs ----
 
 /**
  * A git branch or ref name safe to pass to git: letters, digits and `._/+-` only (stricter than git check-ref-format:
@@ -234,105 +226,6 @@ const EXIT_GIT = 23;
 export function isSafeRefName(name: string): boolean {
   return name.length >= 1 && name.length <= 255 && /^[A-Za-z0-9._/+-]+$/.test(name) && !name.startsWith("-") && !name.startsWith("/") && !name.endsWith("/") &&
     !name.endsWith(".lock") && !name.endsWith(".") && !/[\x00-\x20~^:?*[\\\x7f]|\.\.|@\{|\/\//.test(name);
-}
-
-const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-
-/**
- * The read-only shell command that prints a clone's changes on `branch` since it left `base` (default: the remote's
- * default branch, `origin/HEAD`, else `origin/main`, else `origin/master`): a header, the changed files
- * (`git diff --name-status`), the marker, then the diff, cut at `maxBytes + 1` bytes so a truncation shows. `branch`
- * falls back to `origin/<branch>` when only the pushed branch exists (an `origin/` prefix is accepted).
- *
- * It runs in the agent's own shell, which the agent (and the repository it cloned) can shape, so it is hardened:
- * - a subshell: nothing it sets (cwd, variables, `exit`) touches the agent's shell, whatever `set` options it has;
- * - a fixed PATH and `command git` (no function or alias named git); `core.fsmonitor` off, `--no-ext-diff` and
- *   `--no-textconv`, so no command the repository configures runs;
- * - git's own exit status checked (`PIPESTATUS`): a failure is exit 23 with git's error, never an empty diff; git
- *   stopped by the cut (SIGPIPE, 141) is the truncation, not an error.
- * Names are validated and quoted: they come from the run's output.
- */
-export function gitDiffCommand(input: { mountPath: string; branch: string; base?: string; maxBytes?: number }): string {
-  const branch = input.branch.replace(/^origin\//, "");
-  for (const [field, v] of [["branch", branch], ["base", input.base]] as const) {
-    if (v !== undefined && !isSafeRefName(v)) throw new ApiError(400, "invalid_request", `${field}: '${v.slice(0, 80)}' is not a valid git ref name`);
-  }
-  if (!input.mountPath.startsWith("/workspace/") || /[\x00-\x1f"`$\\]/.test(input.mountPath) || input.mountPath.split("/").some((p) => p === "." || p === "..")) {
-    throw new ApiError(400, "invalid_request", "mountPath: must be a path under /workspace");
-  }
-  const max = Math.max(1, Math.min(input.maxBytes ?? DIFF_MAX_BYTES, DIFF_MAX_BYTES));
-  const ok = `s=\${PIPESTATUS[0]}; [ "$s" = 0 ] || [ "$s" = 141 ] || exit ${EXIT_GIT}`;
-  return [
-    "(",
-    "set +e +u +o pipefail 2>/dev/null",
-    "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat",
-    "unset GIT_EXTERNAL_DIFF GIT_DIFF_OPTS",
-    "unalias -a 2>/dev/null; unset -f git 2>/dev/null",
-    "g() { command git -c core.fsmonitor=false -c core.quotepath=off -c diff.external= \"$@\"; }",
-    `cd ${shq(input.mountPath)} 2>/dev/null && [ -d .git ] || { echo "no git clone at ${input.mountPath}" >&2; exit ${EXIT_NO_CLONE}; }`,
-    `branch=${shq(branch)}`,
-    `g rev-parse --verify -q "refs/heads/$branch^{commit}" >/dev/null || { g rev-parse --verify -q "refs/remotes/origin/$branch^{commit}" >/dev/null && branch="origin/$branch"; } || { echo "branch $branch not found in the clone" >&2; exit ${EXIT_NO_BRANCH}; }`,
-    input.base !== undefined
-      ? `base=${shq(input.base)}`
-      : `base="$(g symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)"; [ -n "$base" ] || { g rev-parse --verify -q origin/main >/dev/null && base=origin/main; } || base=origin/master`,
-    `g rev-parse --verify -q "$base^{commit}" >/dev/null || { echo "base $base not found in the clone" >&2; exit ${EXIT_NO_BASE}; }`,
-    `echo "base $base"`,
-    `echo "head $(g rev-parse "$branch")"`,
-    `g diff --no-color --no-ext-diff --no-textconv --name-status "$base...$branch" -- | head -n ${DIFF_MAX_FILES + 1}; ${ok}`,
-    `echo ${DIFF_MARKER}`,
-    `g diff --no-color --no-ext-diff --no-textconv "$base...$branch" -- | head -c ${max + 1}; ${ok}`,
-    "exit 0",
-    ")",
-  ].join("\n");
-}
-
-export interface DiffFile {
-  /** git's status letter: A(dded), M(odified), D(eleted), R(enamed, with a score), C(opied), T(ype changed). */
-  status: string;
-  path: string;
-  /** Renames and copies: where it came from. */
-  from?: string;
-}
-
-export interface TaskDiff {
-  base: string;
-  /** The branch's commit. */
-  head: string;
-  files: DiffFile[];
-  /** The file list was cut at `DIFF_MAX_FILES`. */
-  filesTruncated: boolean;
-  diff: string;
-  /** The diff was cut at `maxBytes` bytes. */
-  truncated: boolean;
-  /** The diff's size as returned (bytes). */
-  bytes: number;
-}
-
-/** Reads `gitDiffCommand`'s output; its exit codes become readable errors. */
-export function parseGitDiffOutput(out: { exitCode: number | null; stdout: string; stderr: string }, maxBytes = DIFF_MAX_BYTES): TaskDiff {
-  const detail = out.stderr.trim().split("\n").filter(Boolean).slice(-3).join("; ").slice(0, 500);
-  if (out.exitCode === EXIT_NO_CLONE) throw new ApiError(409, "diff_no_clone", `The agent's workspace has no clone of the repository (${detail})`);
-  if (out.exitCode === EXIT_NO_BRANCH) throw new ApiError(404, "diff_ref_not_found", `The task's branch is not in the agent's clone (${detail}); pass branch if the run reported another one`);
-  if (out.exitCode === EXIT_NO_BASE) throw new ApiError(404, "diff_ref_not_found", `The diff's base is not in the agent's clone (${detail}); pass base`);
-  if (out.exitCode === EXIT_GIT) throw new ApiError(502, "diff_failed", `git diff failed${detail ? `: ${detail}` : ""}`);
-  if (out.exitCode !== 0) throw new ApiError(502, "diff_failed", `git diff failed (exit ${out.exitCode ?? "none"})${detail ? `: ${detail}` : ""}`);
-  const at = out.stdout.indexOf(`\n${DIFF_MARKER}\n`);
-  if (at < 0) throw new ApiError(502, "diff_failed", "git diff printed no result");
-  const header = out.stdout.slice(0, at).split("\n");
-  const base = header.find((l) => l.startsWith("base "))?.slice(5) ?? "";
-  const head = header.find((l) => l.startsWith("head "))?.slice(5) ?? "";
-  const fileLines = header.filter((l) => /^[A-Z][0-9]*\t/.test(l));
-  const files = fileLines.slice(0, DIFF_MAX_FILES).map((l): DiffFile => {
-    const [status, a, b] = l.split("\t");
-    return b !== undefined ? { status: status!, path: b, from: a! } : { status: status!, path: a! };
-  });
-  const max = Math.max(1, Math.min(maxBytes, DIFF_MAX_BYTES));
-  const bytes = new TextEncoder().encode(out.stdout.slice(at + DIFF_MARKER.length + 2));
-  const truncated = bytes.length > max;
-  const kept = truncated ? bytes.slice(0, max) : bytes;
-  // A cut inside a multi-byte character leaves a replacement character at the end, never invalid text.
-  const diff = new TextDecoder().decode(kept);
-  return { base, head, files, filesTruncated: fileLines.length > DIFF_MAX_FILES, diff, truncated, bytes: kept.length };
 }
 
 // ---- Task views over an agent's run ----
@@ -372,44 +265,4 @@ export function codingTaskView(agentKey: string, run: RunLike, extra: { branch?:
     costUsd: run.usage?.costUsd ?? 0,
     ...(run.error ? { error: run.error } : {}),
   };
-}
-
-interface DiffStub {
-  getRun(runId: string, byIdempotencyKey?: boolean): Promise<RunRecord>;
-  getState(): Promise<{ githubRepos?: Array<{ mountPath: string; url: string }> }>;
-  workspaceGitDiff(input: { mountPath: string; branch: string; base?: string; maxBytes?: number }): Promise<{ version: 1; exitCode: number | null; stdout: string; stderr: string }>;
-}
-
-/**
- * A finished coding task's changes: `git diff <base>...<branch>` in the agent's clone, the branch from the run's
- * output unless given. A run still going is `409 task_running`; no branch is a 404 that says to pass one.
- */
-export async function readTaskDiff(
-  stub: DiffStub,
-  runId: string,
-  opts: { branch?: string; base?: string; mountPath?: string; maxBytes?: number } = {},
-): Promise<TaskDiff & { runId: string; branch: string; mountPath: string; repo: string }> {
-  const run = await stub.getRun(runId);
-  if (ACTIVE.has(run.status) || run.status === "input_required") {
-    throw new ApiError(409, "task_running", `The task is ${run.status}; its diff is available once it settles`);
-  }
-  const branch = opts.branch ?? coderOutput(run.output).branch;
-  if (!branch) throw new ApiError(404, "diff_ref_not_found", "The run reported no branch (its output has none); pass branch");
-  const repos = (await stub.getState()).githubRepos ?? [];
-  const repo = opts.mountPath !== undefined ? repos.find((r) => r.mountPath === opts.mountPath) : repos.length === 1 ? repos[0] : undefined;
-  if (!repo) {
-    throw new ApiError(400, "invalid_request", repos.length ? `mountPath: the agent has ${repos.length} repositories; pass one of ${repos.map((r) => r.mountPath).join(", ")}` : "The agent has no GitHub repository");
-  }
-  const maxBytes = Math.max(1, Math.min(opts.maxBytes ?? DIFF_MAX_BYTES, DIFF_MAX_BYTES));
-  let raw: Awaited<ReturnType<DiffStub["workspaceGitDiff"]>>;
-  try {
-    raw = await stub.workspaceGitDiff({ mountPath: repo.mountPath, branch, ...(opts.base !== undefined ? { base: opts.base } : {}), maxBytes });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (/workspaceGitDiff|not a function|does not exist|no such method/i.test(msg)) {
-      throw new ApiError(503, "diff_unavailable", "This agent runs code from before task diffs (a rollout is in progress). Retry shortly.");
-    }
-    throw err;
-  }
-  return { runId: run.id, branch, mountPath: repo.mountPath, repo: repo.url, ...parseGitDiffOutput(raw, maxBytes) };
 }

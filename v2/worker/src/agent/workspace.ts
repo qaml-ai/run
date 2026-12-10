@@ -21,7 +21,7 @@ import type { WorkspaceSetupResult, WorkspaceSetupStep } from "./shared.ts";
 import { randomId } from "../crypto.ts";
 import { logEvent } from "../lib/reliable.ts";
 import { trackAuxiliaryWork } from "./maintenance.ts";
-import { gitDiffCommand } from "../lib/coding-task.ts";
+import { gitArtifactCommand, type GitArtifactInput } from "../lib/run-artifacts.ts";
 import { recordAndBroadcastEvent } from "./events.ts";
 import { agentRepoMount, classifyCloneFailure, cloneStep, cloneStepId, GITHUB_REUSED_KV, githubUnreachable, readReusedGitHubRepos, REUSED_CLONE_MARKER, scrub } from "../lib/github-repos.ts";
 
@@ -227,18 +227,16 @@ export async function runWorkspaceSetup(t: Agent, steps: WorkspaceSetupStep[]): 
 }
 
 /**
- * A coding task's diff (lib/coding-task.ts `gitDiffCommand`): one read-only git command in the agent's sandbox, as the
- * platform's (the same VM, policy and billing as a setup step; not part of the conversation, never cached). The mount
- * path must be one of the agent's `githubRepos`. `version` 1 is this contract (code from before it has no method).
+ * A run's diff or patch (lib/run-artifacts.ts `gitArtifactCommand`): one read-only git command in the agent's sandbox,
+ * as the platform's (the same VM, policy and billing as a setup step; not part of the conversation, never cached).
+ * The working copy is any path under /workspace (the command validates it), or the one it finds there. `version` 1 is
+ * this contract (code from before it has no method).
  */
-export async function workspaceGitDiff(t: Agent, input: { mountPath: string; branch: string; base?: string; maxBytes?: number }): Promise<{ version: 1; exitCode: number | null; stdout: string; stderr: string }> {
+export async function workspaceGitArtifact(t: Agent, input: GitArtifactInput): Promise<{ version: 1; exitCode: number | null; stdout: string; stderr: string }> {
   t.ensureSql();
   if (t.destroying) throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
-  const cfg = t.requireConfig();
-  if (!(cfg.githubRepos ?? []).some((r) => r.mountPath === input.mountPath)) {
-    throw new ApiError(404, "diff_no_repository", `The agent has no GitHub repository at ${String(input.mountPath).slice(0, 200)}`);
-  }
-  const command = gitDiffCommand(input);
+  t.requireConfig();
+  const command = gitArtifactCommand(input);
   const out = await trackAuxiliaryWork(t, () => t.ensurePiEngine().executeSetupCommand(command, 120));
   return { version: 1, exitCode: out.exitCode, stdout: out.stdout, stderr: out.stderr.slice(-2000) };
 }
@@ -356,9 +354,15 @@ export async function resolveAgentRepository(t: Agent): Promise<{
 
   async function provision(stub: typeof tenantStub) {
     const startedAt = Date.now();
+    // Not once the agent is being deleted (deletionWipe waits for one already in flight, then deletes what it made).
+    const refuseIfDeleting = () => {
+      if (t.destroying) throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+    };
+    refuseIfDeleting();
     // The agent creates its lineage itself, under the id it keeps (createReservedLineage), so a prewarm can boot on
     // it while the TenantDO records the repo (ensureAgentLineage). The TenantDO only records it.
     const own = await t.createReservedLineage();
+    refuseIfDeleting();
     // One call creates the repo and points the agent's index row at it.
     const created = await stub.createRepo({
       name: `${cfg.key}-repo`,

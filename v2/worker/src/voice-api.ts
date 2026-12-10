@@ -44,9 +44,13 @@ async function readJsonBody(req: Request, maxBytes = 64 * 1024, allowEmpty = tru
 
 export async function handleCreateVoiceCall(c: Context<{ Bindings: Env }>): Promise<Response> {
   const auth = await authenticateRequest(c.env, c.req.raw);
+  if (auth.kind === "repo") {
+    throw new ApiError(403, "forbidden", "Repository-scoped tokens cannot access voice endpoints");
+  }
   const raw = await readJsonBody(c.req.raw, 512 * 1024, false);
   const options = parseSchema(voiceSchemas().VoiceCallInput, raw);
 
+  assertScope(auth, "agent:run");
   const tenantStub = getTenantStub(c.env, auth.tenantId);
   const agentRow = await tenantStub.resolveAgent(options.agent);
   if (!agentRow) {

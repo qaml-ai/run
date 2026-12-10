@@ -9,6 +9,7 @@ import { type RepoRecord, parsePaginationCursor } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
 import type { RepoForkedFromInput } from "../camelfs/repo-events.ts";
 import { kickTenantWebhookOutbox } from "./cma-webhooks.ts";
+import { recordOpsAuditSync } from "./ops.ts";
 import { queueRepoForkedEventInTx } from "./repo-events.ts";
 
 // ---- 4b. Tenant-Scoped Skills ----
@@ -457,6 +458,7 @@ export async function deleteAgentOwnedRepos(t: Tenant, agentId: string): Promise
         continue;
       }
       sql.exec(`DELETE FROM repos WHERE id = ?1`, repo.id);
+      deleteRepoTokensForRepoSync(t, repo.id);
       sql.exec(
         `INSERT OR IGNORE INTO repo_lineage_deletions (lineage, repo_id, agent_id, created_at) VALUES (?1, ?2, ?3, ?4)`,
         repo.lineage, repo.id, agentId, Date.now(),
@@ -481,6 +483,29 @@ export async function deleteAgentOwnedRepos(t: Tenant, agentId: string): Promise
   return { v: 1, deleted, kept };
 }
 
+/** Deletes all tokens belonging to `repoId` when the repository is deleted (called inside the deletion transaction). */
+export function deleteRepoTokensForRepoSync(t: Tenant, repoId: string, now = Date.now()): number {
+  const sql = t.ctx.storage.sql;
+  const activeCount = Number(
+    sql.exec<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM repo_tokens WHERE repo_id = ?1 AND revoked_at IS NULL AND expires_at > ?2`,
+      repoId,
+      now,
+    ).one().cnt ?? 0,
+  );
+  sql.exec(`DELETE FROM repo_tokens WHERE repo_id = ?1`, repoId);
+  if (activeCount > 0) {
+    recordOpsAuditSync(
+      t,
+      [{ action: "repo_tokens_revoked_on_delete", field: repoId, oldValue: { activeCount }, newValue: null }],
+      "tenant",
+      null,
+      now,
+    );
+  }
+  return activeCount;
+}
+
 export async function deleteRepo(t: Tenant, repoId: string): Promise<{ deleted: true }> {
   const profile = requireProfile(t);
   const repo = await t.getRepo(repoId);
@@ -493,6 +518,9 @@ export async function deleteRepo(t: Tenant, repoId: string): Promise<{ deleted: 
       throw err;
     }
   }
-  t.ctx.storage.sql.exec(`DELETE FROM repos WHERE id = ?1`, repoId);
+  t.ctx.storage.transactionSync(() => {
+    t.ctx.storage.sql.exec(`DELETE FROM repos WHERE id = ?1`, repoId);
+    deleteRepoTokensForRepoSync(t, repoId);
+  });
   return { deleted: true };
 }

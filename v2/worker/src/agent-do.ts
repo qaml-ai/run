@@ -24,6 +24,7 @@ import * as storage from "./agent/storage.ts";
 import * as workflows from "./agent/workflows.ts";
 import * as workspace from "./agent/workspace.ts";
 import * as swarmBatch from "./swarm/batch-engine.ts";
+import type { GitArtifactInput } from "./lib/run-artifacts.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
 export { getAgentStub, type WorkspaceSetupStep, type WorkspaceSetupResult, type OpsHealthRun } from "./agent/shared.ts";
@@ -110,7 +111,7 @@ export class AgentDO extends DurableObject<Env> {
   /** 1: this code takes `githubRepos[].credential` references (older code would store such a repo without a token). */
   githubRepoCredentialsVersion(): 1 { return 1; }
   runWorkspaceSetup(steps: WorkspaceSetupStep[]): Promise<{ version: 1; results: WorkspaceSetupResult[] }> { return workspace.runWorkspaceSetup(agent(this), steps); }
-  workspaceGitDiff(input: { mountPath: string; branch: string; base?: string; maxBytes?: number }): Promise<{ version: 1; exitCode: number | null; stdout: string; stderr: string }> { return workspace.workspaceGitDiff(agent(this), input); }
+  workspaceGitArtifact(input: GitArtifactInput): Promise<{ version: 1; exitCode: number | null; stdout: string; stderr: string }> { return workspace.workspaceGitArtifact(agent(this), input); }
 
   private setupChain: Promise<unknown> = Promise.resolve();
   ensureAgentRepository(): ReturnType<typeof workspace.ensureAgentRepository> { return workspace.ensureAgentRepository(agent(this)); }

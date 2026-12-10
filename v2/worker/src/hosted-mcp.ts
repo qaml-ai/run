@@ -234,6 +234,9 @@ Most tools accept either an agent's key or its ID (agt_...).`,
 - fan_out({ prompt: "... {{item}} ...", items, budgetUsd?, concurrency?, preset?|definition?, model?, outputSchema?,
   notify?: { webhook }, requestId? }) runs one worker per item (at most 250; concurrency 10 and a $5 budget by
   default) and returns taskId swarm:<id>.
+- Presets: camelrun/shell (default: bash and files in an empty sandbox plus web tools, for items that run commands; the
+  VM boots only on a command), camelrun/research (web only, cheapest for lookups), camelrun/plain (no tools). A swarm
+  of no-shell workers carries workerNote naming camelrun/shell.
 - task_status({ taskId: "swarm:...", cursor }) returns progress and newItems settled since cursor (each item once);
   task_result({ taskId, cursor?, limit? }) pages the table; task_item({ taskId, index }) gives one item in full.
 - task_cancel({ taskId }) stops one run or swarm; cancel_all({ confirm: true }) stops every running swarm and run.
@@ -465,6 +468,12 @@ async function authenticateMcpRequest(
       clientKind = oauth.clientKind;
     } else {
       const creds = await parseRequestCredentials(env, request);
+      if (creds.kind === "repo") {
+        credential = "bearer";
+        const verified = await getTenantStub(env, creds.tenantId).verifyRepoToken(creds.tokenHash);
+        if (!verified) return unauthorized();
+        return forbidden("Repository-scoped tokens cannot access Hosted MCP");
+      }
       credential = creds.kind === "agent" ? "agent_token" : "api_key";
       if (creds.kind === "agent" && agentIdOrKey === undefined) {
         return forbidden("Agent-scoped tokens cannot access the tenant MCP server; connect to /v2/agents/<agent>/mcp instead");

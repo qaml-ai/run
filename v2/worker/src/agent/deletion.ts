@@ -284,6 +284,10 @@ export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }>
   if (wroteGitHubTokens || cfgBeforeWipe?.githubRepos?.length) {
     await getTenantStub(t.env, record.tenantId).compatDeleteByParent(NS_GITHUB_TOKEN, record.agentId);
   }
+  // A repository still being created (provisionRepoEarly runs under waitUntil) settles first: recorded, it is the
+  // tenant's owned-repo step's to delete; refused or failed, its reserved lineage is deleted just below. Without this
+  // wait a fast ephemeral worker could be wiped before its repository row lands, leaving that row with no owner.
+  await t.repoProvisioning?.catch(() => {});
   await deleteUnrecordedLineage(t);
   await t.alarmJobs.clearAlarm();
   await t.ctx.storage.deleteAll();

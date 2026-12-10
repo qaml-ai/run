@@ -23,7 +23,7 @@ export function scrubProviderError(message: string, max = PROVIDER_ERROR_MAX_CHA
     .replace(/\b(sk|rk|pk)-[A-Za-z0-9_-]{8,}/g, "[redacted]")
     .replace(/\bAIza[0-9A-Za-z_-]{20,}/g, "[redacted]")
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g, "[redacted]")
-    .replace(/\b(cr_live|cr_test)_[A-Za-z0-9._-]+/g, "[redacted]")
+    .replace(/\b(cr_live|cr_test|cr_repo|agt_tok)_[A-Za-z0-9._-]+/g, "[redacted]")
     .replace(
       /\b(api[_-]?key|x-api-key|key|token|secret|password|authorization|access_token)(["']?\s*[:=]\s*["']?)[^\s"'&,;]+/gi,
       "$1$2[redacted]",

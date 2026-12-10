@@ -278,7 +278,9 @@ export interface Env {
   AGENT_VOICE_SESSIONS_PER_TENANT?: string;
 }
 
-export type AuthKind = "admin" | "tenant" | "oauth" | "agent";
+export type RepoTokenMode = "read" | "write";
+
+export type AuthKind = "admin" | "tenant" | "oauth" | "agent" | "repo";
 
 export interface AuthContext {
   accountId?: string;
@@ -288,6 +290,8 @@ export interface AuthContext {
   tenantId: string;
   keyId?: string;
   agentId?: string;
+  repoId?: string;
+  repoMode?: RepoTokenMode;
   scopes: string[];
 }
 

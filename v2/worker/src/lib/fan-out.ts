@@ -9,11 +9,22 @@
  * - **at most 250 items per call** (`FAN_OUT_MAX_ITEMS` = `SWARM_SYNC_MAX_ITEMS`, one Swarm DO wave's subrequest budget).
  *   Larger lists are split into several calls (each is its own swarm) or go to REST (2,000).
  * - **a budget always**: `budgetUsd`, else the preset's, else $5 per swarm (`FAN_OUT_DEFAULT_BUDGET_USD`, approved by
- *   Miguel 2026-12-10). Measured no-VM research workers cost $0.0001-0.007 each, so $5 covers a 250-item research
- *   fan-out with room; it is the swarm's total `spendLimitUsd` (new workers stop at 1x, in-flight abort at 2x).
+ *   Miguel 2026-12-10). Measured no-VM research workers cost $0.0001-0.007 each and a worker that installs and tests a
+ *   package about $0.02, so $5 covers a 250-item web fan-out with room and stops a shell fan-out at about 250 such items; it is the swarm's total `spendLimitUsd` (new workers stop at 1x, in-flight abort at 2x).
  *   At most `FAN_OUT_MAX_BUDGET_USD` over MCP; a larger swarm goes through REST with a full API key.
- * - **preset `camelrun/research`** when neither `preset`, `definition` nor `model` names the worker: `web_search` and
- *   `web_fetch`, no bash, so a worker boots no VM.
+ * - **preset `camelrun/shell`** when neither `preset` nor `definition` names the worker: `bash`, `files`, `web_search`
+ *   and `web_fetch`. In dogfood-1 (2026-12-10) a fan_out whose items had to run commands failed 3 of 3 on the old
+ *   web-only default ("no terminal or shell tool is available"). A shell costs nothing until it is used: a worker's VM
+ *   boots on its first command (or as the model streams a `bash` call), never at run start (swarm workers skip the run
+ *   prewarm, pi/engine-extensions.ts `vmPrewarmAllowed`), and its workspace repository is created then too, not at
+ *   run start (`provisionRepoEarly`). Funding is checked at swarm and run admission as for every preset, and VM time
+ *   is billed per command (`recordVmBillableMs`, counted in the worker's cost and spend limits), so a worker that only
+ *   searches the web boots no VM, creates no repository and pays no VM time. What it does add: the bash and file
+ *   tools' definitions in each model call (about 5 KB, roughly 1,500 input tokens, mostly cached after the first).
+ *   `camelrun/research` stays for web-only lists that want neither.
+ *   A shell worker gets no more than any agent with `bash` on the account: no stored credential (a fan_out worker
+ *   inherits none and names none), the account's default sandbox egress, and its own throwaway workspace, so it has
+ *   nothing to push to a remote with; the budget, item budget and concurrency limits above apply as to any preset.
  */
 import { apiError } from "./error-codes.ts";
 import { SWARM_MAX_CONCURRENCY, SWARM_SYNC_MAX_ITEMS, type SwarmCreateInput, type SwarmTarget, type SwarmWorkerConfig } from "../swarm/types.ts";
@@ -44,29 +55,52 @@ export interface FanOutPreset {
 }
 
 export const FAN_OUT_PRESETS: Readonly<Record<string, FanOutPreset>> = {
+  "camelrun/shell": {
+    slug: "camelrun/shell",
+    description: "the default: bash and files in its own empty Linux sandbox, plus web_search and web_fetch; for items that run commands (tests, builds, installs, scripts); the VM boots only on the first command",
+    builtins: ["bash", "files", "web_search", "web_fetch"],
+    instructions:
+      "You are one worker in a parallel batch. Do exactly the task in the message for its one item. You have bash and file tools in your own empty Linux sandbox (nothing from the caller's machine is in it: clone or download what you need, install what you need) and web_search and web_fetch. You have no stored credentials; never push to a remote. Reply with the result only, concise and self-contained: the commands that mattered, their outcome (exit codes, versions, the failing lines) and sources as URLs; when an output schema is given, fill it.",
+  },
   "camelrun/research": {
     slug: "camelrun/research",
-    description: "Web research worker: web_search and web_fetch, no sandbox (no VM)",
+    description: "web_search and web_fetch only, no shell and no sandbox; the cheapest worker for web lookups",
     builtins: ["web_search", "web_fetch"],
     instructions:
       "You are one worker in a parallel batch. Do exactly the task in the message for its one item, using web_search and web_fetch when facts are needed, and cite sources as URLs. Reply with the result only, concise and self-contained; when an output schema is given, fill it.",
   },
   "camelrun/plain": {
     slug: "camelrun/plain",
-    description: "Model-only worker: no tools (classification, extraction, rewriting)",
+    description: "no tools, the model only; for classification, extraction and rewriting",
     builtins: [],
     instructions:
       "You are one worker in a parallel batch. Do exactly the task in the message for its one item and reply with the result only; when an output schema is given, fill it.",
   },
 };
-export const FAN_OUT_DEFAULT_PRESET = "camelrun/research";
+export const FAN_OUT_DEFAULT_PRESET = "camelrun/shell";
+
+/** A preset by exact slug: own keys only, so "toString" or "__proto__" is unknown, not an Object.prototype member. */
+const ownPreset = (slug: string): FanOutPreset | undefined =>
+  Object.hasOwn(FAN_OUT_PRESETS, slug) ? FAN_OUT_PRESETS[slug] : undefined;
+
+/**
+ * For a fan_out swarm whose preset has no shell (`metadata.preset`, set by `fanOutSwarmInput`): one line saying so and
+ * naming `camelrun/shell`, so an item that answers "I cannot run commands" is explained in the task's status instead
+ * of reading as a success. Nothing is switched or rerun. Other swarms (a definition, REST): undefined.
+ */
+export function fanOutWorkerNote(metadata: Record<string, unknown> | null | undefined): string | undefined {
+  if (metadata?.source !== "fan_out" || typeof metadata.preset !== "string") return undefined;
+  const preset = ownPreset(metadata.preset);
+  if (!preset || preset.builtins.includes("bash")) return undefined;
+  return `${preset.slug} workers have no shell and cannot run commands; if an item needs one, run it again with fan_out preset "camelrun/shell".`;
+}
 
 export function getFanOutPreset(raw: string): FanOutPreset {
   const slug = raw.trim();
-  const preset = FAN_OUT_PRESETS[slug] ?? FAN_OUT_PRESETS[`camelrun/${slug}`];
+  const preset = ownPreset(slug) ?? ownPreset(`camelrun/${slug}`);
   if (preset) return preset;
   if (slug === "camelrun/coder" || slug === "coder") {
-    throw apiError("preset_unsupported", "fan_out does not run the coder preset yet (each worker would need its own clone and branch); use delegate_task for one coding task, or a definition of your own");
+    throw apiError("preset_unsupported", "fan_out does not run the coder preset yet (each worker would need its own clone and branch); use preset camelrun/shell to run commands per item, delegate_task for one coding task that becomes a pull request, or a definition of your own");
   }
   throw apiError("preset_not_found", `Unknown fan_out preset '${slug.slice(0, 80)}'. Presets: ${Object.keys(FAN_OUT_PRESETS).join(", ")}; or pass definition`);
 }
