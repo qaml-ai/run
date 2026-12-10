@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -10,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
+import { startTestWorker } from "./helpers/test-worker.ts";
 
 /**
  * A just-used agent stays resident while its VM does (agent/maintenance.ts KEEP_RESIDENT_JOB): a settled pi run (the
@@ -27,18 +27,6 @@ const ADMIN_SECRET = "test-cf-cold-boot-admin";
 const VAULT_SECRET = "test-cf-cold-boot-vault-32-bytes!!";
 const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
 const IDLE_TIMEOUT_S = 15;
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -93,8 +81,6 @@ describe("a just-used agent stays resident", () => {
       controlToken: DAEMON_TOKEN,
       readBlob: (key, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(key)}/${hash}`),
     });
-    const workerPort = await getFreePort();
-    workerUrl = `http://127.0.0.1:${workerPort}`;
     const baseConfig = JSON.parse(readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""));
     const testConfigPath = join(tempDir, "wrangler.keep-resident-test.json");
     writeFileSync(testConfigPath, JSON.stringify({
@@ -124,10 +110,11 @@ describe("a just-used agent stays resident", () => {
       },
       migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO"] }],
     }, null, 2));
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: testConfigPath,
-      dev: { persist: join(tempDir, "wrangler-state"), server: { hostname: "127.0.0.1", port: workerPort }, logLevel: "none" },
+      dev: { persist: join(tempDir, "wrangler-state"), server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
+    workerUrl = (await worker.url).origin;
     await waitFor("worker health", async () => (await fetch(`${workerUrl}/healthz`).catch(() => null))?.ok);
   });
 

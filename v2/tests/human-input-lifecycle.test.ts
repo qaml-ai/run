@@ -1,28 +1,16 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun, CamelRunError, defineTool } from "../sdk/src/index.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-input-lifecycle";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 describe("human input lifecycle: supersede, abort, expiry, and multi-actor isolation", () => {
   let tempDir: string;
@@ -120,24 +108,16 @@ describe("human input lifecycle: supersede, abort, expiry, and multi-actor isola
       }),
     );
 
-    const workerPort = await getFreePort();
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: configPath,
       dev: {
         persist: false,
-        server: { hostname: "127.0.0.1", port: workerPort },
+        server: { hostname: "127.0.0.1" },
         logLevel: "none",
       },
     });
-    workerUrl = `http://127.0.0.1:${workerPort}`;
-    const healthDeadline = Date.now() + 10_000;
-    while (Date.now() < healthDeadline) {
-      try {
-        const res = await fetch(`${workerUrl}/healthz`);
-        if (res.ok) break;
-      } catch {}
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    workerUrl = (await worker.url).origin;
+    await waitForWorkerHealth(workerUrl, { timeoutMs: 10_000 });
   });
 
   after(async () => {

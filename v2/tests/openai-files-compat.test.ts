@@ -15,7 +15,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -25,6 +24,7 @@ import { unstable_startWorker } from "wrangler";
 import { ItemBuilder, parseEnvironmentFiles, parseInput, parseToolOutput } from "../worker/src/compat/openai/mapping.ts";
 import { parseExpiresAfter, parsePurpose } from "../worker/src/compat/openai/files.ts";
 import { CamelRun } from "../sdk/src/index.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-openai-files";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -33,18 +33,6 @@ const IMPORT_KEY = "sk-proj-FILESIMPORTKEY0123456789abcdef";
 const BLUE_B64 = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nGPg0vhEU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAArpkD3TPLPgAAAAAElFTkSuQmCC";
 const BLUE = Buffer.from(BLUE_B64, "base64");
 const BLUE_URL = `data:image/png;base64,${BLUE_B64}`;
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 async function waitFor<T>(read: () => Promise<T>, done: (v: T) => boolean, ms = 30_000): Promise<T> {
   const until = Date.now() + ms;
@@ -219,19 +207,12 @@ describe("the Files API against the Worker", () => {
         ],
       }),
     );
-    const workerPort = await getFreePort();
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1", port: workerPort }, logLevel: "none" },
+      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
-    workerUrl = `http://127.0.0.1:${workerPort}`;
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      try {
-        if ((await fetch(`${workerUrl}/healthz`)).ok) break;
-      } catch {}
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    workerUrl = (await worker.url).origin;
+    await waitForWorkerHealth(workerUrl);
     const tenant = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "openai-files", initialCreditsUsd: 5 });
     tenantKey = tenant.apiKey;
     const second = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "openai-files-b", initialCreditsUsd: 1 });

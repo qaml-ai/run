@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
+import { startTestWorker } from "./helpers/test-worker.ts";
 
 /**
  * camelFS workspace VM recovery on the Cloudflare backend:
@@ -111,8 +112,6 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     });
     containerUrl = containers.controlUrl;
 
-    const workerPort = await getFreePort();
-    workerUrl = `http://127.0.0.1:${workerPort}`;
     const baseConfig = JSON.parse(
       readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""),
     );
@@ -162,14 +161,15 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
       ),
     );
 
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: testConfigPath,
       dev: {
         persist: join(tempDir, "wrangler-state"),
-        server: { hostname: "127.0.0.1", port: workerPort },
+        server: { hostname: "127.0.0.1" },
         logLevel: "none",
       },
     });
+    workerUrl = (await worker.url).origin;
     await waitForHealth(`${workerUrl}/healthz`);
   });
 

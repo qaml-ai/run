@@ -13,7 +13,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -30,6 +29,7 @@ import {
 } from "../worker/src/pi/runaway-guard.ts";
 import { payloadHasTools } from "../worker/src/pi/structured-output.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
+import { startTestWorker } from "./helpers/test-worker.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-output-schema-runaway-admin";
@@ -37,18 +37,6 @@ const VAULT_SECRET = "test-output-schema-runaway-vault-32b!";
 const DAEMON_TOKEN = "test-output-schema-runaway-daemon-32!";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 async function waitForHealth(url: string, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -275,8 +263,6 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
       readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
     });
 
-    const workerPort = await getFreePort();
-    workerUrl = `http://127.0.0.1:${workerPort}`;
     const baseConfig = JSON.parse(readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""));
     const testConfigPath = join(tempDir, "wrangler.schema-runaway-test.json");
     writeFileSync(
@@ -323,14 +309,15 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
         2,
       ),
     );
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: testConfigPath,
       dev: {
         persist: join(tempDir, "wrangler-state"),
-        server: { hostname: "127.0.0.1", port: workerPort },
+        server: { hostname: "127.0.0.1" },
         logLevel: "none",
       },
     });
+    workerUrl = (await worker.url).origin;
     await waitForHealth(`${workerUrl}/healthz`);
   });
 

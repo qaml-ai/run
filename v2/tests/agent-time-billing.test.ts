@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it, test } from "node:test";
@@ -14,6 +13,7 @@ import {
   AGENT_TIME_USD_PER_SECOND,
   calculateAgentTimeCostUsd,
 } from "../worker/src/pi/models.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-agent-time";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -56,18 +56,6 @@ test("docs/pricing.md states the rate from AGENT_TIME_USD_PER_HOUR", () => {
   assert.ok(row.includes(`$${AGENT_TIME_USD_PER_HOUR} per hour`), `row must state $${AGENT_TIME_USD_PER_HOUR} per hour: ${row}`);
   assert.ok(row.includes(`$${AGENT_TIME_USD_PER_SECOND.toFixed(7)} per second`), "row states the per-second rate");
 });
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 describe("agent time billing through TenantDO", () => {
   let tempDir: string;
@@ -113,17 +101,12 @@ describe("agent time billing through TenantDO", () => {
         { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
       ],
     }));
-    const port = await getFreePort();
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none" },
+      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
-    workerUrl = `http://127.0.0.1:${port}`;
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline) {
-      try { if ((await fetch(`${workerUrl}/healthz`)).ok) break; } catch {}
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    workerUrl = (await worker.url).origin;
+    await waitForWorkerHealth(workerUrl, { timeoutMs: 10_000 });
   });
 
   after(async () => {

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -10,6 +9,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
 import { exchangeRefreshToken, scrubBody } from "../worker/src/compat/vault-oauth.ts";
 import { CamelRun } from "../sdk/src/index.ts";
+import { startTestWorker } from "./helpers/test-worker.ts";
 
 /**
  * Managed Agents `mcp_oauth` vault credentials with the official `@anthropic-ai/sdk` 1.14.0, against a real OAuth token
@@ -27,18 +27,6 @@ const VAULT_SECRET = "test-vault-secret-32-bytes-minimum-oauth!!";
 const CLIENT_SECRET = "cs-ROT-5b1e9f0a";
 /** Every secret this test gave camelRun or its token endpoint issued: none may appear on a read or in a log. */
 const SECRETS = new Set<string>([CLIENT_SECRET, "cs-flaky-1", "AT-R0", "RT-R0", "AT-B0", "RT-BAD-1", "RT-FIX-1", "AT-FL0", "RT-503-1", "AT-S0", "RT-S0", "AT-X0", "RT-X0"]);
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 async function waitFor<T>(what: string, probe: () => Promise<T | undefined> | T | undefined, ms = 30_000): Promise<T> {
   const until = Date.now() + ms;
@@ -225,12 +213,11 @@ describe("Managed Agents mcp_oauth vault credentials (/anthropic/v1/vaults) with
         ],
       }),
     );
-    const workerPort = await getFreePort();
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1", port: workerPort }, logLevel: "none" },
+      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
-    workerUrl = `http://127.0.0.1:${workerPort}`;
+    workerUrl = (await worker.url).origin;
     await waitFor("the worker", async () => ((await fetch(`${workerUrl}/healthz`).catch(() => null))?.ok ? true : undefined), 15_000);
     const a = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "vault-oauth-a", initialCreditsUsd: 5 });
     tenantKey = a.apiKey;

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -10,6 +9,7 @@ import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { calculateAgentTimeCostUsd, calculateVmCostUsd } from "../worker/src/pi/models.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
+import { startTestWorker } from "./helpers/test-worker.ts";
 
 /**
  * `sandbox.instanceType` on the native API (Cloudflare backend, local daemon): validated, stored apart from the
@@ -23,18 +23,6 @@ const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-sandbox-instance-type-admin";
 const VAULT_SECRET = "test-sandbox-instance-type-vault-32b!";
 const DAEMON_TOKEN = "test-instance-type-daemon-token-32-bytes";
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 async function waitForHealth(url: string, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -75,8 +63,6 @@ describe("sandbox.instanceType: native API, VM boots and per-size VM billing", (
       controlToken: DAEMON_TOKEN,
       readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
     });
-    const workerPort = await getFreePort();
-    workerUrl = `http://127.0.0.1:${workerPort}`;
     const baseConfig = JSON.parse(readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""));
     const testConfigPath = join(tempDir, "wrangler.instance-type-test.json");
     writeFileSync(testConfigPath, JSON.stringify({
@@ -107,10 +93,11 @@ describe("sandbox.instanceType: native API, VM boots and per-size VM billing", (
       },
       migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO"] }],
     }, null, 2));
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: testConfigPath,
-      dev: { persist: join(tempDir, "wrangler-state"), server: { hostname: "127.0.0.1", port: workerPort }, logLevel: "none" },
+      dev: { persist: join(tempDir, "wrangler-state"), server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
+    workerUrl = (await worker.url).origin;
     await waitForHealth(`${workerUrl}/healthz`);
   });
 

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -12,6 +11,7 @@ import { unstable_startWorker } from "wrangler";
 import { redactUrl, restoreRedactedMcpUrls } from "../worker/src/compat/anthropic/mapping.ts";
 import { anthropicApiOrigin, scrubber } from "../worker/src/compat/anthropic/importer.ts";
 import { CamelRun } from "../sdk/src/index.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 /**
  * Security properties of the Managed Agents facade (`/anthropic/v1`): authentication, tenant isolation, redaction of
@@ -24,18 +24,6 @@ const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
 const ANTHROPIC_KEY = "sk-ant-api03-HYGIENE-k3y-9f8e7d6c5b4a3210";
 const WRONG_KEY = "sk-ant-api03-WRONG-k3y-0011223344556677";
 const MCP_SECRET = "mcpQuerySecret7788";
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 function filesUnder(dir: string): string[] {
   const out: string[] = [];
@@ -185,21 +173,14 @@ describe("Managed Agents facade security", () => {
         ],
       }),
     );
-    const workerPort = await getFreePort();
     // Persist to disk, so the test can read every byte the Durable Objects wrote. Worker logs are printed so the
     // test can read them too.
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: configPath,
-      dev: { persist: stateDir as never, server: { hostname: "127.0.0.1", port: workerPort }, logLevel: "log" },
+      dev: { persist: stateDir as never, server: { hostname: "127.0.0.1" }, logLevel: "log" },
     });
-    workerUrl = `http://127.0.0.1:${workerPort}`;
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      try {
-        if ((await fetch(`${workerUrl}/healthz`)).ok) break;
-      } catch {}
-      await delay(50);
-    }
+    workerUrl = (await worker.url).origin;
+    await waitForWorkerHealth(workerUrl);
     const mk = async (name: string) => {
       const t = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name, initialCreditsUsd: 5 });
       return { key: t.apiKey, client: new Anthropic({ baseURL: `${workerUrl}/anthropic`, apiKey: t.apiKey, maxRetries: 0 }) };

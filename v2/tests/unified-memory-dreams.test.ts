@@ -6,7 +6,6 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -31,21 +30,10 @@ import {
   parseDreamConflictResolutions,
 } from "../worker/src/pi/dream-core.ts";
 import { ApiError } from "../worker/src/types.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-unified-dreams";
 const VAULT_SECRET = "test-vault-unified-dreams-32-bytes!";
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, timeoutMs = 20_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
@@ -295,19 +283,12 @@ describe("Unified agent memory & one-behavior branch-edit-merge dreams (E2E)", {
       }),
     );
 
-    const port = await getFreePort();
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none" },
+      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
-    workerUrl = `http://127.0.0.1:${port}`;
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      try {
-        if ((await fetch(`${workerUrl}/healthz`)).ok) break;
-      } catch {}
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    workerUrl = (await worker.url).origin;
+    await waitForWorkerHealth(workerUrl);
 
     const tenant = await CamelRun.createTenant({
       baseUrl: workerUrl,
@@ -1276,22 +1257,12 @@ describe("Legacy MEMORY.md import transient-failure & defense-in-depth safety", 
       }),
     );
 
-    const port = await getFreePort();
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none" },
+      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
-    workerUrl = `http://127.0.0.1:${port}`;
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      try {
-        const res = await fetch(`${workerUrl}/health`);
-        if (res.ok) break;
-      } catch {
-        // retry
-      }
-      await new Promise((r) => setTimeout(r, 100));
-    }
+    workerUrl = (await worker.url).origin;
+    await waitForWorkerHealth(workerUrl);
 
     const created = await CamelRun.createTenant({
       baseUrl: workerUrl,

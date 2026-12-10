@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -11,6 +10,7 @@ import { unstable_startWorker } from "wrangler";
 import { applyVaultHeaders, mcpUrlKey } from "../worker/src/compat/vaults.ts";
 import type { McpServerSpec } from "../worker/src/types.ts";
 import { CamelRun } from "../sdk/src/index.ts";
+import { startTestWorker } from "./helpers/test-worker.ts";
 
 /**
  * Managed Agents vaults (`/anthropic/v1/vaults`) with the official `@anthropic-ai/sdk` 1.14.0: the exact read shapes
@@ -27,18 +27,6 @@ const TOKEN_OTHER_VAULT = "crm-token-FIRSTVAULT-0a9b";
 const ENV_SECRET_1 = "ntn-ENV-secret-ONE-4b7d2c";
 const ENV_SECRET_2 = "ntn-ENV-secret-TWO-91ae0f";
 const ENV_SECRET_3 = "gh-ENV-secret-THREE-55c1";
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 async function waitFor<T>(what: string, probe: () => Promise<T | undefined> | T | undefined, ms = 20_000): Promise<T> {
   const until = Date.now() + ms;
@@ -123,12 +111,11 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
         ],
       }),
     );
-    const workerPort = await getFreePort();
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1", port: workerPort }, logLevel: "none" },
+      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
-    workerUrl = `http://127.0.0.1:${workerPort}`;
+    workerUrl = (await worker.url).origin;
     await waitFor("the worker", async () => ((await fetch(`${workerUrl}/healthz`).catch(() => null))?.ok ? true : undefined), 15_000);
     const a = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "vaults-a", initialCreditsUsd: 5 });
     const b = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "vaults-b", initialCreditsUsd: 5 });

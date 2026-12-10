@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -9,23 +8,12 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
+import { startTestWorker } from "./helpers/test-worker.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-cf-camelfs-admin";
 const VAULT_SECRET = "test-cf-camelfs-vault-secret-32b!!";
 const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 async function waitForHealth(url: string, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -41,7 +29,6 @@ async function waitForHealth(url: string, timeoutMs = 10_000): Promise<void> {
   }
   throw new Error(`Timed out waiting for ${url}: ${String(lastErr)}`);
 }
-
 
 describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO <-> live FUSE containerd)", () => {
   let tempDir: string;
@@ -70,8 +57,6 @@ describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO
     containerUrl = containers.controlUrl;
 
     // 2. Start real Cloudflare workerd with CAMELFS_BACKEND=cloudflare (NO external camelfsd!)
-    const workerPort = await getFreePort();
-    workerUrl = `http://127.0.0.1:${workerPort}`;
     const baseConfig = JSON.parse(
       readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""),
     );
@@ -123,14 +108,15 @@ describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO
       ),
     );
 
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: testConfigPath,
       dev: {
         persist: join(tempDir, "wrangler-state"),
-        server: { hostname: "127.0.0.1", port: workerPort },
+        server: { hostname: "127.0.0.1" },
         logLevel: "none",
       },
     });
+    workerUrl = (await worker.url).origin;
     await waitForHealth(`${workerUrl}/healthz`);
   });
 
@@ -140,7 +126,6 @@ describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO
     ["stop the camelfs daemons", () => containers?.close()],
     ["remove the temp dir", () => tempDir && rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 })],
   ]));
-
 
   async function setup(name: string) {
     const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name, initialCreditsUsd: 25 });
