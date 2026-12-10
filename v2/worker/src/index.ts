@@ -30,13 +30,26 @@ import {
   verifyAdminHeader,
 } from "./auth.ts";
 import { recordCamelRunAnalytics } from "./analytics.ts";
-import { CamelFsClient, forkTrackedRepo, useCloudflareCamelfsBackend } from "./camelfs.ts";
+import { CamelFsClient, useCloudflareCamelfsBackend } from "./camelfs.ts";
 import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { registerVaultResealRoute } from "./vault-reseal-routes.ts";
 import { registerCamelfsGcRoutes } from "./camelfs-gc-routes.ts";
-import { registerObjects } from "./camelfs/object-index.ts";
-import { objectKey, storeVerifiedBlob } from "./camelfs/objects.ts";
+import { objectKey } from "./camelfs/objects.ts";
+import {
+  diffRepo,
+  forkRepo,
+  getRepoHistory,
+  getRepoWithRefs,
+  leaseRepoRef,
+  readAllRepoFiles,
+  REPO_WRITE_JSON_MAX_BYTES,
+  type RepoBatchWriteInput,
+  restoreRepo,
+  updateRepoRef,
+  uploadRepoBlob,
+  writeRepoBatch,
+} from "./camelfs/repo-ops.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { API_ERROR_CODES, apiError, logEvent, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
@@ -70,12 +83,7 @@ import { codingTaskExtras, startCodingTask, waitForCodingRunCapped } from "./cod
 import { isRunInFlight, MAX_WAIT_SECONDS, resolveWaitMs } from "./run-poll.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
-import {
-  computeRepoDiff,
-  DIFF_DEFAULT_CONTEXT_LINES,
-  DIFF_DEFAULT_MAX_BYTES,
-  validateRefName,
-} from "./lib/repo-diff.ts";
+import { normalizeImportHistoryInput } from "./agent/import-history-input.ts";
 import {
   channelEmailDomain,
   channelEvents,
@@ -152,7 +160,7 @@ import { adminTestMessage } from "./email/admin-test.ts";
 import { memoryOutbox } from "./email/outbox.ts";
 import { validAddress } from "./email/validation.ts";
 import { anthropicIdentity } from "./compat/anthropic/identity.ts";
-import { releasePreacquiredSlot, startPreparedRun } from "./agent-run-start.ts";
+import { releasePreacquiredSlot, startAgentRun } from "./agent-run-start.ts";
 import { registerCompatTimer } from "./lib/compat-timers.ts";
 import { registerAutomationInternalFetch } from "./compat/openai/automation-workflow.ts";
 import { concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
@@ -1083,11 +1091,6 @@ type RepoHandler = (c: Context<{ Bindings: Env }>, target: RepoTarget) => Respon
 
 const repoTokenAllowedHandlers = new WeakSet<Function>();
 
-function scopedRepoHolder(auth: AuthContext, holder: string | undefined): string | undefined {
-  if (!holder) return undefined;
-  return auth.kind === "repo" ? `repo-token:${auth.keyId}:${holder}` : holder;
-}
-
 function repoRoute(scope: string, fn: RepoHandler): (c: Context<{ Bindings: Env }>) => Promise<Response>;
 function repoRoute(scope: string, opts: RepoRouteOpts, fn: RepoHandler): (c: Context<{ Bindings: Env }>) => Promise<Response>;
 function repoRoute(
@@ -1133,19 +1136,9 @@ app.get("/v2/repos", tenantRoute("repo:read", async (c, auth) =>
   c.json({ repos: await getTenantStub(c.env, auth.tenantId).listRepos() }),
 ));
 
-app.get("/v2/repos/:repoId", repoRoute("repo:read", { allowRepoToken: true }, async (c, { auth, repo, cfs }) => {
-  let refs: unknown[] = [];
-  try {
-    refs = (await cfs.listRefs(repo.lineage)).refs;
-  } catch {
-    refs = [];
-  }
-  if (auth.kind === "repo") {
-    const { lineage: _lineage, ownerAgentId: _ownerAgentId, ...publicRepo } = repo;
-    return c.json({ ...publicRepo, refs });
-  }
-  return c.json({ ...repo, refs });
-}));
+app.get("/v2/repos/:repoId", repoRoute("repo:read", { allowRepoToken: true }, async (c, { auth, repo, cfs }) =>
+  c.json(await getRepoWithRefs(cfs, repo, auth)),
+));
 
 app.delete("/v2/repos/:repoId", tenantRoute("repo:write", async (c, auth) =>
   c.json(await getTenantStub(c.env, auth.tenantId).deleteRepo(c.req.param("repoId")!)),
@@ -1248,39 +1241,12 @@ app.get("/v2/repos/:repoId/files", repoRoute("repo:read", { allowRepoToken: true
   }));
 }));
 
-const READ_ALL_MAX_FILES = 1_000;
-const READ_ALL_MAX_BYTES = 16 * 1024 * 1024;
-
-app.get("/v2/repos/:repoId/read-all", repoRoute("repo:read", { allowRepoToken: true }, async (c, { repo, cfs }) => {
-  const listed = await cfs.ls(repo.lineage, { at: c.req.query("at") || repo.defaultRef, path: c.req.query("path") || "", recursive: true });
-  const fileEntries = listed.entries.filter((e) => e.type === "file");
-  if (fileEntries.length > READ_ALL_MAX_FILES) {
-    throw new ApiError(413, "repo_too_many_files", `Repository has ${fileEntries.length} files (limit ${READ_ALL_MAX_FILES})`);
-  }
-  let totalBytes = 0;
-  for (const e of fileEntries) totalBytes += e.size;
-  if (totalBytes > READ_ALL_MAX_BYTES) {
-    throw new ApiError(413, "repo_too_large", `Repository total size ${totalBytes} exceeds ${READ_ALL_MAX_BYTES} bytes`);
-  }
-  // One Lineage RPC per batch of files, not one per file (docs/perf/worker-profile-2026-12-05.md).
-  const reads = await cfs.readMany(repo.lineage, listed.commit, fileEntries.map((e) => e.path));
-  const files = fileEntries.map((entry, i) => {
-    const read = reads[i]!;
-    return { path: entry.path, size: read.size, mode: read.mode, hash: entry.hash, binary: read.binary, content: read.content, base64: read.base64 };
-  });
-  return c.json({ commit: listed.commit, files });
-}));
-
-// A JSON write reaches the repository's Durable Object in one RPC, whose serialized arguments Workers caps at 32 MiB
-// (base64 file bytes included). A larger body could never be written, and parsing it whole can exhaust the Worker's
-// 128 MB, so it is refused up front with the way to send large files instead (blob uploads, below).
-const REPO_WRITE_JSON_MAX_BYTES = 32 * 1024 * 1024;
-// One uploaded file. Its bytes stream from the request into R2 (8 MiB multipart parts) and are hashed on the way, so
-// neither the Worker nor any RPC holds the file. The limit is the request body run.camelai.com's Cloudflare plan
-// accepts: measured 2026-12-08, a 499 MiB body reached the Worker and 501 MiB was refused at the edge (413). It also
-// stays under the 512 MiB a sandbox can hold and commit for one file (the overlay's writable tmpfs and camelfsd's
-// MaxDeltaFileBytes), so every file uploaded here can be edited in a sandbox and checkpointed again.
-const REPO_BLOB_MAX_BYTES = 500 * 1024 * 1024;
+app.get("/v2/repos/:repoId/read-all", repoRoute("repo:read", { allowRepoToken: true }, async (c, { repo, cfs }) =>
+  c.json(await readAllRepoFiles(cfs, repo, {
+    at: c.req.query("at") || undefined,
+    path: c.req.query("path") || undefined,
+  })),
+));
 
 /**
  * Reads a refused request's body to its end, keeping nothing, so the client gets the error answer instead of a reset
@@ -1310,44 +1276,13 @@ app.put("/v2/repos/:repoId/blobs/:hash", repoRoute("repo:write", { allowRepoToke
     throw new ApiError(400, "object_length_required", "A blob upload needs a Content-Length header (the file's size in bytes)");
   }
   const size = Number(length);
-  if (size > REPO_BLOB_MAX_BYTES) {
-    await discardRequestBody(c);
-    throw new ApiError(413, "file_too_large", `A file is at most ${REPO_BLOB_MAX_BYTES} bytes (500 MiB); this one is ${size}`);
-  }
-  const bucket = c.env.CAMELFS_BUCKET;
-  if (!bucket) throw new ApiError(503, "camelfs_not_configured", "CAMELFS_BUCKET R2 binding is not configured");
-  // Counted against the tenant's storage before a byte is stored; a refused or failed upload gives it back.
-  const key = objectKey(hash);
-  let token: string;
-  // The tenant is recorded as the object's owner in the object index (camelfs/object-index.ts) before the object is
-  // stored or found already there, alongside the reservation: from then on no tenant purge deletes it from under us.
-  const [reserved, registered] = await Promise.allSettled([
-    tenantStub.beginAbuseStorageWrite(key, size),
-    registerObjects(c.env, auth.tenantId, [{ hash, bytes: size }]),
-  ]);
-  if (reserved.status === "rejected" || registered.status === "rejected") {
-    if (reserved.status === "fulfilled" && reserved.value) await tenantStub.cancelAbuseStorageWrite(reserved.value).catch(() => {});
-    await discardRequestBody(c); // over the storage quota (507), suspended, or a purged tenant: answered, not reset
-    throw reserved.status === "rejected" ? reserved.reason : (registered as PromiseRejectedResult).reason;
-  }
-  token = reserved.value;
-  let stored: "stored" | "exists";
-  try {
-    // The bucket is shared by every tenant: an object already there is still hashed from this body (proveExisting),
-    // so only a caller holding the bytes can name the hash in its repo.
-    stored = await storeVerifiedBlob(bucket, hash, size, c.req.raw.body ?? new Blob([]).stream(), undefined, { proveExisting: true });
-  } catch (err) {
-    // Refused bytes (4xx) stored nothing: the reservation is given back. Any other failure may have stored the object
-    // (R2 can commit a multipart upload and still fail the call), so the reservation stays until reconciled.
-    if (token) {
-      if (err instanceof ApiError && err.status < 500) await tenantStub.cancelAbuseStorageWrite(token).catch(() => {});
-      else await tenantStub.failAbuseStorageWrite(token).catch(() => {});
-    }
-    throw err;
-  }
-  if (token) await tenantStub.finishAbuseStorageWrite(token);
-  await cfs.stageUploadedBlob(repo.lineage, hash, size);
-  return c.json({ hash, size, stored: stored === "stored" }, stored === "stored" ? 201 : 200);
+  const out = await uploadRepoBlob(c.env, auth, tenantStub, cfs, repo, {
+    hash,
+    size,
+    body: c.req.raw.body ?? new Blob([]).stream(),
+    onRefuse: () => discardRequestBody(c),
+  });
+  return c.json(out, out.stored ? 201 : 200);
 }));
 
 app.post("/v2/repos/:repoId/write", repoRoute("repo:write", { allowRepoToken: true }, async (c, { auth, tenantStub, repo, cfs }) => {
@@ -1360,30 +1295,8 @@ app.post("/v2/repos/:repoId/write", repoRoute("repo:write", { allowRepoToken: tr
       `A JSON write is at most ${REPO_WRITE_JSON_MAX_BYTES} bytes; upload large files with PUT /v2/repos/:repoId/blobs/:hash and write them as {"path", "blob": "<hash>"}`,
     );
   }
-  const body = (await c.req.json()) as {
-    ref?: string;
-    expectedCommit?: string;
-    holder?: string;
-    author?: string;
-    message?: string;
-    puts?: Array<{ path: string; content?: string; base64?: string; blob?: string; mode?: number }>;
-    deletes?: string[];
-    moves?: Array<{ from: string; to: string }>;
-  };
-  const rawHolder = typeof body.holder === "string" && body.holder.trim() ? body.holder.trim() : undefined;
-  const out = await cfs.write(repo.lineage, {
-    ref: body.ref || repo.defaultRef,
-    expectedCommit: body.expectedCommit,
-    holder: scopedRepoHolder(auth, rawHolder),
-    author: auth.kind === "repo" ? `repo-token:${auth.keyId}` : (body.author || `tenant:${auth.tenantId}`),
-    message: body.message || "api write",
-    puts: body.puts,
-    deletes: body.deletes,
-    moves: body.moves,
-    eventSource: "api",
-  });
-  await tenantStub.updateRepoCommit(repo.repoId, out.commit);
-  return c.json(out);
+  const body = (await c.req.json()) as RepoBatchWriteInput;
+  return c.json(await writeRepoBatch(auth, tenantStub, cfs, repo, { ...body, eventSource: "api" }));
 }));
 
 app.get("/v2/repos/:repoId/ls", repoRoute("repo:read", { allowRepoToken: true }, async (c, { repo, cfs }) =>
@@ -1406,46 +1319,16 @@ app.post("/v2/repos/:repoId/grep", repoRoute("repo:read", { allowRepoToken: true
 }));
 
 app.get("/v2/repos/:repoId/history", repoRoute("repo:read", { allowRepoToken: true }, async (c, { repo, cfs }) =>
-  c.json(await cfs.history(repo.lineage, {
-    ref: c.req.query("ref") || repo.defaultRef,
-    limit: c.req.query("limit") ? Number(c.req.query("limit")) : 20,
+  c.json(await getRepoHistory(cfs, repo, {
+    ref: c.req.query("ref") || undefined,
+    limit: c.req.query("limit") ? Number(c.req.query("limit")) : undefined,
   })),
 ));
 
 app.post("/v2/repos/:repoId/fork", repoRoute("repo:write", async (c, { auth, tenantStub, repo, cfs }) => {
   const body = await readOptionalJson<{ name?: string; sourceRef?: string; atCommit?: string; shallow?: unknown }>(c);
-  if (body.shallow !== undefined && typeof body.shallow !== "boolean") {
-    throw new ApiError(400, "invalid_request", "`shallow` must be a boolean");
-  }
-  return c.json(await forkTrackedRepo(
-    cfs,
-    tenantStub,
-    body.name || `${repo.name}-fork`,
-    repo.lineage,
-    body.sourceRef || repo.defaultRef,
-    "api",
-    `tenant:${auth.tenantId}`,
-    repo.repoId,
-    body.atCommit,
-    body.shallow,
-    repo.commit,
-  ), 201);
+  return c.json(await forkRepo(auth, tenantStub, cfs, repo, body), 201);
 }));
-
-function rethrowConflictAs409(err: unknown): never {
-  const apiErr = extractApiError(err);
-  if (
-    apiErr &&
-    (apiErr.status === 409 ||
-      apiErr.code === "cas_conflict" ||
-      apiErr.code === "ref_conflict" ||
-      apiErr.code === "ref_leased" ||
-      apiErr.code === "conflict")
-  ) {
-    throw new ApiError(409, apiErr.code, apiErr.message);
-  }
-  throw err;
-}
 
 app.post("/v2/repos/:repoId/refs", repoRoute("repo:write", { allowRepoToken: true }, async (c, { auth, tenantStub, repo, cfs }) => {
   const body = await readOptionalJson<{
@@ -1455,130 +1338,31 @@ app.post("/v2/repos/:repoId/refs", repoRoute("repo:write", { allowRepoToken: tru
     holder?: unknown;
     delete?: unknown;
   }>(c);
-  const ref = validateRefName(body.ref);
-  const isDelete = Boolean(body.delete);
-  const commit = typeof body.commit === "string" ? body.commit.trim() : undefined;
-  if (!isDelete && !commit) {
-    throw new ApiError(400, "invalid_request", "`commit` is required unless `delete` is true");
-  }
-  const expectedCommit = typeof body.expectedCommit === "string" && body.expectedCommit.trim() ? body.expectedCommit.trim() : undefined;
-  const rawHolder = typeof body.holder === "string" && body.holder.trim() ? body.holder.trim() : undefined;
-  const holder = scopedRepoHolder(auth, rawHolder);
-
-  try {
-    const out = await cfs.updateRef(repo.lineage, {
-      ref,
-      ...(commit ? { commit } : {}),
-      ...(expectedCommit ? { expectedCommit } : {}),
-      ...(holder ? { holder } : {}),
-      ...(isDelete ? { delete: true } : {}),
-    });
-    if (!isDelete && out.ref === repo.defaultRef && out.commit) {
-      await tenantStub.updateRepoCommit(repo.repoId, out.commit);
-    }
-    return c.json(out);
-  } catch (err) {
-    rethrowConflictAs409(err);
-  }
+  return c.json(await updateRepoRef(auth, tenantStub, cfs, repo, body));
 }));
 
 app.post("/v2/repos/:repoId/lease", repoRoute("repo:write", { allowRepoToken: true }, async (c, { auth, repo, cfs }) => {
   const body = await readOptionalJson<{ ref?: unknown; holder?: unknown; ttlMs?: unknown; release?: unknown }>(c);
-  const ref = body.ref !== undefined ? validateRefName(body.ref) : repo.defaultRef;
-  const rawHolder = typeof body.holder === "string" ? body.holder.trim() : "";
-  if (!rawHolder) throw new ApiError(400, "invalid_request", "`holder` is required");
-  const holder = scopedRepoHolder(auth, rawHolder)!;
-  let ttlMs: number | undefined;
-  if (body.ttlMs !== undefined) {
-    const parsedTtl = Number(body.ttlMs);
-    if (!Number.isFinite(parsedTtl) || parsedTtl <= 0) {
-      throw new ApiError(400, "invalid_request", "`ttlMs` must be a positive number");
-    }
-    ttlMs = Math.floor(parsedTtl);
-  }
-  try {
-    return c.json(await cfs.leaseRef(repo.lineage, {
-      ref,
-      holder,
-      ...(ttlMs !== undefined ? { ttlMs } : {}),
-      ...(body.release ? { release: true } : {}),
-    }));
-  } catch (err) {
-    rethrowConflictAs409(err);
-  }
+  return c.json(await leaseRepoRef(auth, cfs, repo, body));
 }));
 
 app.get("/v2/repos/:repoId/diff", repoRoute("repo:read", { allowRepoToken: true }, async (c, { repo, cfs }) => {
-  const from = c.req.query("from")?.trim() ?? "";
-  if (!from) throw new ApiError(400, "invalid_request", "`from` query parameter is required");
   const statRaw = (c.req.query("statOnly") ?? "").trim().toLowerCase();
   const maxBytesRaw = c.req.query("maxBytes");
-  let maxBytes = DIFF_DEFAULT_MAX_BYTES;
-  if (maxBytesRaw !== undefined && maxBytesRaw !== "") {
-    maxBytes = Number(maxBytesRaw);
-    if (!Number.isFinite(maxBytes) || maxBytes < 0) {
-      throw new ApiError(400, "invalid_request", "`maxBytes` must be a non-negative integer");
-    }
-  }
   const ctxRaw = c.req.query("contextLines");
-  let contextLines = DIFF_DEFAULT_CONTEXT_LINES;
-  if (ctxRaw !== undefined && ctxRaw !== "") {
-    contextLines = Number(ctxRaw);
-    if (!Number.isFinite(contextLines) || contextLines < 0 || contextLines > 20) {
-      throw new ApiError(400, "invalid_request", "`contextLines` must be between 0 and 20");
-    }
-  }
-  return c.json(await computeRepoDiff(cfs, repo.lineage, {
-    from,
-    to: c.req.query("to")?.trim() || repo.defaultRef,
-    defaultRef: repo.defaultRef,
+  return c.json(await diffRepo(cfs, repo, {
+    from: c.req.query("from"),
+    to: c.req.query("to"),
     path: c.req.query("path") || undefined,
     statOnly: statRaw === "1" || statRaw === "true",
-    maxBytes,
-    contextLines,
+    maxBytes: maxBytesRaw !== undefined && maxBytesRaw !== "" ? Number(maxBytesRaw) : undefined,
+    contextLines: ctxRaw !== undefined && ctxRaw !== "" ? Number(ctxRaw) : undefined,
   }));
 }));
 
 app.post("/v2/repos/:repoId/restore", repoRoute("repo:write", { allowRepoToken: true }, async (c, { auth, tenantStub, repo, cfs }) => {
   const body = (await c.req.json()) as { ref?: string; targetCommit: string; expectedCommit?: string; holder?: string; message?: string };
-  if (!body.targetCommit || typeof body.targetCommit !== "string" || !body.targetCommit.trim()) {
-    throw new ApiError(400, "invalid_request", "`targetCommit` is required");
-  }
-  const targetRef = body.ref?.trim() || repo.defaultRef;
-  const expectedCommit = typeof body.expectedCommit === "string" && body.expectedCommit.trim() ? body.expectedCommit.trim() : undefined;
-  const rawHolder = typeof body.holder === "string" && body.holder.trim() ? body.holder.trim() : undefined;
-  const holder = scopedRepoHolder(auth, rawHolder);
-  if (expectedCommit) {
-    const current = (await cfs.listRefs(repo.lineage, targetRef)).refs.find((r) => r.name === targetRef);
-    if (!current || current.commit !== expectedCommit) {
-      throw new ApiError(
-        409,
-        "conflict",
-        `Expected commit '${expectedCommit}' on ref '${targetRef}', got '${current?.commit ?? "missing"}'`,
-      );
-    }
-  }
-
-  let out: { commit: string; tree: string };
-  try {
-    out = await cfs.restore(repo.lineage, {
-      ref: targetRef,
-      targetCommit: body.targetCommit.trim(),
-      ...(expectedCommit ? { expectedCommit } : {}),
-      ...(holder ? { holder } : {}),
-      author: auth.kind === "repo" ? `repo-token:${auth.keyId}` : `tenant:${auth.tenantId}`,
-      message: body.message || "restore",
-      eventSource: "api",
-    });
-  } catch (err) {
-    const apiErr = extractApiError(err);
-    if (apiErr && (apiErr.status === 409 || apiErr.code === "cas_conflict")) {
-      throw new ApiError(409, apiErr.code === "ref_leased" ? "ref_leased" : "conflict", apiErr.message);
-    }
-    throw err;
-  }
-  await tenantStub.updateRepoCommit(repo.repoId, out.commit);
-  return c.json(out);
+  return c.json(await restoreRepo(auth, tenantStub, cfs, repo, { ...body, eventSource: "api" }));
 }));
 
 // ---- 3. Durable Keyed Agents (`/v2/agents`, Native AgentDO RPC) ----
@@ -2335,55 +2119,19 @@ app.get("/v2/agents/:idOrKey/deletion", async (c) => {
 
 app.put("/v2/agents/:idOrKey/repo", agentRoute("admin", async (c, { stub }) => c.json(await stub.ensureAgentRepository())));
 
-async function startAgentRun(request: Request, env: Env, ctx: Pick<ExecutionContext, "waitUntil">, idOrKey: string) {
-  const creds = await parseRequestCredentials(env, request);
+app.post("/v2/agents/:idOrKey/runs", async (c) => {
+  const creds = await parseRequestCredentials(c.env, c.req.raw);
   if (creds.kind === "repo") {
-    return await rejectRepoToken(env, creds, "Repository-scoped tokens cannot access agent endpoints");
+    return await rejectRepoToken(c.env, creds, "Repository-scoped tokens cannot access agent endpoints");
   }
   if (creds.kind === "admin") {
     throw new ApiError(401, "unauthorized", "Missing Bearer token");
   }
-  const body = (await request.json()) as StartRunInput;
-  if (body.admission !== undefined && body.admission !== "reject" && body.admission !== "queue") {
-    throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
-  }
-  if (body.actor !== undefined && creds.kind !== "tenant") {
-    throw new ApiError(403, "forbidden", "A tenant credential is required to set the run actor");
-  }
-  if (body.keyScope !== undefined && creds.kind !== "tenant") {
-    throw new ApiError(403, "forbidden", "A tenant credential is required to override keyScope");
-  }
-  const preacquireRunId = body.whileRunning !== "steer" ? randomId("run", 8) : undefined;
-  const tenantStub = getTenantStub(env, creds.tenantId);
-  const prep = await tenantStub.authorizeAndPrepareRun({
-    credKind: creds.kind,
-    tokenHash: creds.tokenHash,
-    agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
-    idOrKey,
-    defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
-    ...(body.keyScope !== undefined ? { keyScopeOverride: body.keyScope?.trim() || null } : {}),
-    operation: "run",
-    includeProviderCredentials: true,
-    preacquireRunId,
-    ...(body.admission === "queue" ? { allowQueue: true } : {}),
-  });
-  const rec = publicRunRecord(
-    await startPreparedRun(env, ctx, creds.tenantId, prep, preacquireRunId, async (stub, hints) => {
-      if (body.verify !== undefined) {
-        const normalized = normalizeRunVerify(body.verify);
-        if (normalized && body.whileRunning !== "steer" && verifyHasRedactedValue(normalized)) {
-          const current = await stub.getState();
-          body.verify = restoreVerifySpec(normalized, [current.verify], { requireSameCommandAndCwd: true });
-        }
-      }
-      return stub.startRun(body, hints);
-    }),
-  );
+  const body = (await c.req.json()) as StartRunInput;
+  const rec = publicRunRecord(await startAgentRun(c.env, c.executionCtx, creds, c.req.param("idOrKey"), body));
   const status = rec.status === "queued" && rec.queuedAt !== undefined ? 202 : 200;
   return Response.json(rec, { status });
-}
-
-app.post("/v2/agents/:idOrKey/runs", (c) => startAgentRun(c.req.raw, c.env, c.executionCtx, c.req.param("idOrKey")));
+});
 
 app.get("/v2/agents/:idOrKey/runs", agentRoute("read", async (c, { stub }) => {
   const state = await stub.getRunState();
@@ -2463,33 +2211,8 @@ app.post("/v2/import/langgraph", (c) =>
 );
 
 app.post("/v2/agents/:idOrKey/import-history", agentRoute("admin", async (c, { stub }) => {
-  const body = (await c.req.json().catch(() => null)) as {
-    messages?: unknown;
-    append?: unknown;
-    compaction?: { id: string; upToSeq: number; summary: string; createdAt: number } | null;
-    appendFromAgentId?: unknown;
-  } | null;
-  if (!body || typeof body !== "object") {
-    throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
-  }
-  if (body.messages !== undefined && !Array.isArray(body.messages)) {
-    throw new ApiError(400, "invalid_request", "`messages` must be an array");
-  }
-  if (
-    body.appendFromAgentId !== undefined &&
-    body.appendFromAgentId !== null &&
-    typeof body.appendFromAgentId !== "string"
-  ) {
-    throw new ApiError(400, "invalid_request", "`appendFromAgentId` must be a string or null");
-  }
-  return c.json(
-    await stub.importHistory({
-      messages: body.messages as import("./types.ts").StoredMessage[] | undefined,
-      append: Boolean(body.append),
-      compaction: body.compaction ?? null,
-      appendFromAgentId: (body.appendFromAgentId as string | null | undefined) ?? null,
-    }),
-  );
+  const raw = await c.req.json().catch(() => null);
+  return c.json(await stub.importHistory(normalizeImportHistoryInput(raw)));
 }));
 
 app.post("/v2/agents/:idOrKey/compact", agentRoute("run", async (c, { stub }) =>

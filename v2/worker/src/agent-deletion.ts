@@ -132,6 +132,21 @@ export async function readAgentDeletion(env: Env, tenantId: string, agentId: str
 }
 
 /**
+ * Resolves `idOrKey` (allowing post-deletion `agt_*` lookups once the index entry is gone) and returns its
+ * deletion record for `tenantId`, throwing 404 (`agent_not_found` or `deletion_not_found`) when absent.
+ */
+export async function readAgentDeletionForTenant(env: Env, tenantId: string, idOrKey: string): Promise<AgentDeletionStatus> {
+  const target = idOrKey.trim();
+  if (!target) throw new ApiError(400, "invalid_request", "Provide an agent key or id");
+  const entry = await getTenantStub(env, tenantId).resolveAgent(target);
+  const agentId = entry?.id ?? (target.startsWith("agt_") ? target : null);
+  if (!agentId) throw new ApiError(404, "agent_not_found", `Agent '${idOrKey}' not found`);
+  const deletion = await readAgentDeletion(env, tenantId, agentId);
+  if (!deletion) throw new ApiError(404, "deletion_not_found", "This agent has no deletion");
+  return deletion;
+}
+
+/**
  * How long a compatibility facade waits for a deletion its vendor API reports as synchronous. The vendor object
  * (session) is gone at once either way and the agent refuses new runs; the wait only lets a short teardown finish
  * before the answer. A deletion that `failed` is an error, never reported as deleted.

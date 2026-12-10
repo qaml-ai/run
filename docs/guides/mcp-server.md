@@ -95,3 +95,22 @@ On the v2 Hosted MCP endpoint (`https://run.camelai.com/mcp` and `/v2/mcp`), six
 | `dreams_write` | `create`, `cancel`, `archive`, `trigger_agent` | `agent:run` or `agent:write` (`trigger_agent` requires `agent:run`) | `destructiveHint: true` |
 
 All six tools return valid compact JSON capped at 40 KB (`nextCursor`, `total`, `truncated`, and `prefixes` appear before arrays/items). List calls default to metadata-only (`includeContent: false`), and oversized single-note or transcript reads clip cleanly at UTF-16 boundaries with a `truncated` explanation.
+
+## Tenant Hosted MCP: repositories, swarms, and agent maintenance
+
+The tenant Hosted MCP server (`/mcp` and `/v2/mcp`) exposes resource-grouped tools alongside the existing agent, file, and task tools:
+
+- **`repos_read`** (`repo:read`, `readOnlyHint: true`): inspect camelFS repositories with `action`:
+  - `get` — repository metadata and refs
+  - `history` — paginated commit log (`ref`, `limit`, `cursor`)
+  - `diff` — diff between refs/commits (`from`, `to?`, `path?`, `statOnly?`, `contextLines?`, `maxBytes?`)
+  - `read_all` — cursor- and byte-bounded repository snapshot (`at?`, `path?`, `limit?`, `cursor?`, `maxBytes? <= 49152`)
+  - `list_tokens` — repository token metadata only (never returns secret tokens; requires tenant API key with `repo:write`, denied for OAuth tokens). Minting and revoking repo tokens (`POST`/`DELETE /v2/repos/:repoId/tokens*`) remain REST/console-only.
+- **`repos_write`** (`repo:write`, `destructiveHint: true`): mutate camelFS repositories with `action`:
+  - `create`, `delete` (`confirm: true`), `fork` (`name?`, `sourceRef?`, `atCommit?`, `shallow?`), `refs` (create/update ref; `delete: true` requires `confirm: true`), `lease` (acquire/release ref lock), `restore` (`targetCommit`, `confirm: true`), `write_batch` (`puts`/`deletes`/`moves`/uploaded `blob` hashes), and `upload_blob` (`<= 1 MiB` inline; larger blobs stream via `PUT /v2/repos/:repoId/blobs/:hash`).
+- **`swarms_read`** (`agent:read`, `readOnlyHint: true`): `list` swarms with optional `status`, `limit`, and `cursor`.
+- **`swarms_write`** (`agent:run`, `destructiveHint: true`): `delete` a swarm permanently (`confirm: true`).
+- **`agent_maintenance_read`** (`agent:read`, `readOnlyHint: true`): `list_runs` (paginated run window) and `get_deletion` (deletion status, including post-deletion `agt_*` ID lookups).
+- **`agent_maintenance_write`** (`agent:run` / `agent:admin`, `destructiveHint: true`): `ensure_repo` (`agent:admin`), `compact` (`agent:run`), `reset_context` (`agent:run`, `confirm: true`), and `import_history` (`agent:admin`, `confirm: true`).
+
+Existing Hosted MCP tools also accept optional parity parameters: `delete_agent` (`keepRepo`), `get_history` (`before`), `abort_agent` (`supersedeInputs`), and `fan_out` (`timeoutSeconds`).

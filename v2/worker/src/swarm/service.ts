@@ -11,7 +11,15 @@ import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { extractApiError, type AuthContext, type Env } from "../types.ts";
 import { assertMayRunDefinitionWorkers } from "./definition-access.ts";
 import { validateSwarmCreateInput } from "./batch-engine.ts";
-import { normalizeSwarmTarget, swarmDoName, type SwarmCreateInput, type SwarmDetail, type SwarmSummary, type SwarmTarget } from "./types.ts";
+import {
+  normalizeSwarmTarget,
+  swarmDoName,
+  type SwarmCreateInput,
+  type SwarmDetail,
+  type SwarmIndexEntry,
+  type SwarmSummary,
+  type SwarmTarget,
+} from "./types.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;
 
@@ -126,7 +134,45 @@ export async function swarmStubFor(env: Env, tenantId: string, swarmId: string) 
   return getAgentStub(env, swarmDoName(tenantId, swarmId));
 }
 
+export async function listSwarmsFor(
+  env: Env,
+  tenantId: string,
+  opts?: { limit?: number; status?: string | null },
+): Promise<SwarmIndexEntry[]> {
+  if (opts?.limit !== undefined && (!Number.isInteger(opts.limit) || opts.limit < 1 || opts.limit > 100)) {
+    throw apiError("invalid_request", "`limit` must be an integer between 1 and 100");
+  }
+  const status = opts?.status?.trim() || null;
+  if (status && !["running", "completed", "failed", "cancelled"].includes(status)) {
+    throw apiError("invalid_request", `Invalid swarm status filter '${status}'`);
+  }
+  const tenant = getTenantStub(env, tenantId);
+  return callSwarmRpc("listSwarms", () => tenant.listSwarms({ limit: opts?.limit, status }));
+}
+
 export async function cancelSwarmFor(env: Env, tenantId: string, swarmId: string): Promise<SwarmSummary> {
   const stub = await swarmStubFor(env, tenantId, swarmId);
   return callSwarmRpc("cancelSwarm", () => stub.cancelSwarm(tenantId));
+}
+
+export async function deleteSwarmFor(
+  env: Env,
+  tenantId: string,
+  swarmId: string,
+): Promise<{ deleted: true; id: string }> {
+  const tenant = getTenantStub(env, tenantId);
+  const idx = await callSwarmRpc("getSwarmIndex", () => tenant.getSwarmIndex(swarmId));
+  if (!idx) throw apiError("swarm_not_found", `Swarm '${swarmId}' not found`);
+
+  const swarmStub = getAgentStub(env, swarmDoName(tenantId, swarmId));
+  const notFound = (err: unknown) => {
+    if (err && typeof err === "object" && "code" in err && (err as { code?: string }).code === "swarm_not_found") return;
+    throw err;
+  };
+  // Stop it, unindex it, then drop its tables: an idempotent retry in between finds no index row and creates a new
+  // swarm with every check, never a swarm under this id that the index no longer lists (and cancel_all cannot see).
+  await callSwarmRpc("cancelSwarm", () => swarmStub.cancelSwarm(tenantId)).catch(notFound);
+  await callSwarmRpc("deleteSwarmIndex", () => tenant.deleteSwarmIndex(swarmId));
+  await callSwarmRpc("deleteSwarm", () => swarmStub.deleteSwarm(tenantId)).catch(notFound);
+  return { deleted: true, id: swarmId };
 }

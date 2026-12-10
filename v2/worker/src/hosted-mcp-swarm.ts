@@ -19,7 +19,12 @@ import { DeadlineError, withTimeout } from "./lib/reliable.ts";
 import { MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs, waitSecondsSchema } from "./run-poll.ts";
 import { cancelWorkflowTask, followWorkflowTask } from "./hosted-mcp-workflows.ts";
 import { callSwarmRpc, cancelSwarmFor, createSwarm, swarmStubFor } from "./swarm/service.ts";
-import { SWARM_MAX_CONCURRENCY, type SwarmSummary } from "./swarm/types.ts";
+import {
+  SWARM_MAX_CONCURRENCY,
+  SWARM_MAX_ITEM_TIMEOUT_SECONDS,
+  SWARM_MIN_ITEM_TIMEOUT_SECONDS,
+  type SwarmSummary,
+} from "./swarm/types.ts";
 import { cancelAllTasks } from "./task-control.ts";
 import type { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, extractApiError, type AuthContext, type Env, type RpcStub } from "./types.ts";
@@ -187,6 +192,8 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       budgetUsd: z.number().positive().max(FAN_OUT_MAX_BUDGET_USD).optional()
         .describe(`Spend limit of the whole swarm in USD (default ${FAN_OUT_DEFAULT_BUDGET_USD}, at most ${FAN_OUT_MAX_BUDGET_USD})`),
       itemBudgetUsd: z.number().positive().max(FAN_OUT_MAX_BUDGET_USD).optional().describe("Spend limit of each worker in USD (at most budgetUsd)"),
+      timeoutSeconds: z.number().int().min(SWARM_MIN_ITEM_TIMEOUT_SECONDS).max(SWARM_MAX_ITEM_TIMEOUT_SECONDS).optional()
+        .describe(`Per-worker timeout in seconds (${SWARM_MIN_ITEM_TIMEOUT_SECONDS}-${SWARM_MAX_ITEM_TIMEOUT_SECONDS}, default 3600)`),
       outputSchema: z.record(z.string(), z.unknown()).optional().describe("JSON Schema each worker's answer must match (structured output per item)"),
       notify: z.strictObject({ webhook: z.string().url() }).optional()
         .describe("Completion notification: one signed POST (task.completed, task.failed or task.cancelled) to this https URL when the swarm settles; the receiver verifies X-CamelRun-Signature with the account's notify secret (a person reads it from GET /v2/webhooks/notify-secret)"),
