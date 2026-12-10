@@ -1012,6 +1012,30 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   agent's `browser_close` joins that run's usage; a close outside a run (idle timeout, maximum lifetime, agent delete)
   is the agent's own settlement. Sessions persist across runs unless opened with `ephemeral: true`.
 - `GET /v2/agents/:idOrKey/runs/:runId` (while `status` is `"queued"` in the tenant admission queue, includes `queuedAt` and live 1-based `queuePosition`)
+- `GET /v2/agents/:idOrKey/runs/:runId/artifacts?kind=diff|patch&base=&branch=&mountPath=&offset=&limit=` (scope
+  `agent:read`): a settled run's changes in its agent's git working copy, for any run (not only `delegate_task`), so
+  repository work done in the cloud comes back without a push. The working copy is the agent's `githubRepos`
+  repository (`mountPath` picks one of several), else the one git clone at `/workspace` or directly under it (an agent
+  with `bash` that cloned it itself). `kind: "diff"` (default) is the unified diff of the commits since the base plus
+  uncommitted and untracked files (`git apply`); `kind: "patch"` is a `git format-patch` mbox of the commits since the
+  base (`git am`). `branch` reads that branch's commits instead of the working copy (a `delegate_task` run defaults to
+  the branch in its output); `base` defaults to the remote's default branch (`origin/HEAD`, `origin/main`,
+  `origin/master`), and changes count from the merge base. Answers `{ runId, kind, mountPath, repo?, branch?, base,
+  baseCommit, head, commits, uncommitted?, filesChanged?, filesCount?, filesTruncated?, noiseFilesExcluded?, diff | patch,
+  offset, bytes, truncated, nextOffset? }`; the file fields come with the first page only (`offset` 0), and later
+  pages skip the file walk. `filesChanged` is `{ status, path, from? }` (git's status letter, or `?` for an untracked
+  file), at most 200; `node_modules`, `.pnpm-store`, `.local/share/pnpm`,
+  `.yarn/cache`, `.npm`, `.cache`, `.venv` and `__pycache__` at any depth are left out of the list and the content and
+  counted in `noiseFilesExcluded`. The content is paged by UTF-8 bytes: `limit` defaults to 48,000 (4 to 200,000);
+  while `truncated`, request `offset=<nextOffset>` and append, and the pages join to exactly the whole artifact (pages
+  end on a character boundary). This is the working copy as it is now: a later run on the agent changes it (compare
+  `head`). It runs one read-only, offline git command in the agent's sandbox (starting it if it is idle). Errors:
+  `409 task_running` (the run has not settled), `409 no_git_workspace` (no git working copy: attach the repository with
+  `githubRepos`, or have the agent clone it under `/workspace` and pass `mountPath`), `409 diff_no_clone` (a
+  `githubRepos` repository not cloned yet: it is cloned when the agent's next run starts), `409 patch_no_commits`
+  (`kind: "patch"` with no commits since the base; the message says how many uncommitted changes `kind: "diff"`
+  would return), `404 diff_ref_not_found` (`branch` or `base` not in the clone), `400 invalid_request` (a ref, mount
+  path, kind or page that is not valid, or several working copies and no `mountPath`).
 - `POST /v2/agents/:idOrKey/runs/:runId/cancel`: cancels a queued (including admission-queued) or active run and returns its updated `RunRecord` (`409 run_changed` if already `completed` or `failed`)
 - `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }` (also removes cancelled queued runs from the tenant admission queue)
 - `GET /v2/agents/:idOrKey/events?after=0&runId=` (SSE when `Accept: text/event-stream`, JSON page otherwise)

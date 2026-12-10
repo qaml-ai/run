@@ -295,7 +295,7 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
   it("task_artifacts: a malformed task id and a task still going are refused readably", async () => {
     const bad = await call("task_artifacts", { taskId: "swarm:sw_1" });
     assert.ok(bad.isError);
-    assert.match(bad.text, /task_artifacts takes a coding task's run:<agentKey>:<runId>|invalid_task_id/);
+    assert.match(bad.text, /task_artifacts takes a run's task id, run:<agentKey>:<runId>|invalid_task_id/);
     const missing = await call("task_artifacts", { taskId: "run:nobody:run_x" });
     assert.ok(missing.isError);
     assert.match(missing.text, /not found/);
@@ -305,6 +305,35 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     const foreign = await call("task_artifacts", { taskId: `run:coder-acme--app:${runId}` }, otherKey);
     assert.ok(foreign.isError);
     assert.match(foreign.text, /not found/);
+  });
+
+  it("task_artifacts and GET .../artifacts take any run; an agent without a git working copy gets no_git_workspace", async () => {
+    const list = await rpc("tools/list", {});
+    const tool = (list.result.tools as Array<{ name: string; description: string; inputSchema: Record<string, any> }>).find((t) => t.name === "task_artifacts")!;
+    assert.deepEqual(tool.inputSchema.properties.kind.enum, ["diff", "patch"]);
+    assert.ok(tool.inputSchema.properties.offset, "offset");
+    assert.match(tool.description, /any run:<agentKey>:<runId>/);
+    assert.match(tool.description, /nextOffset/);
+    const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+    assert.match(init.result.instructions, /task_artifacts\(\{ taskId: "run:<agentKey>:<runId>", kind: "diff" \| "patch" \}\)/);
+
+    const created = await api("PUT", "/v2/agents/plain-notes", { model: "mock/echo", builtins: ["files"] });
+    assert.ok(created.status === 200 || created.status === 201, created.text);
+    const run = await api("POST", "/v2/agents/plain-notes/runs", { prompt: "hello", wait: true });
+    assert.equal(run.status, 200, run.text);
+    const viaMcp = await call("task_artifacts", { taskId: `run:plain-notes:${run.json.id}`, kind: "patch" });
+    assert.ok(viaMcp.isError, viaMcp.text);
+    assert.match(viaMcp.text, /no_git_workspace|no git working copy/);
+    assert.match(viaMcp.text, /githubRepos/);
+    const viaRest = await api("GET", `/v2/agents/plain-notes/runs/${run.json.id}/artifacts?kind=patch&offset=0`);
+    assert.equal(viaRest.status, 409, viaRest.text);
+    assert.equal(viaRest.json.error?.code ?? viaRest.json.code, "no_git_workspace");
+    // Input is validated before the agent is asked anything.
+    for (const q of ["kind=zip", "offset=-1", "limit=999999999", "branch=$(id)", "mountPath=/etc"]) {
+      const bad = await api("GET", `/v2/agents/plain-notes/runs/${run.json.id}/artifacts?${q}`);
+      assert.equal(bad.status, 400, `${q}: ${bad.text}`);
+    }
+    assert.equal((await api("GET", `/v2/agents/plain-notes/runs/${run.json.id}/artifacts`, undefined, otherKey)).status, 404, "another account");
   });
 
   it("delegate_task: notify POSTs one signed task event for the task when it settles", async () => {
