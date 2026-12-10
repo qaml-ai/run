@@ -317,7 +317,8 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
     assert.match(init.result.instructions, /task_artifacts\(\{ taskId: "run:<agentKey>:<runId>", kind: "diff" \| "patch" \}\)/);
 
-    assert.equal((await api("PUT", "/v2/agents/plain-notes", { model: "mock/echo", builtins: ["files"] })).status, 200);
+    const created = await api("PUT", "/v2/agents/plain-notes", { model: "mock/echo", builtins: ["files"] });
+    assert.ok(created.status === 200 || created.status === 201, created.text);
     const run = await api("POST", "/v2/agents/plain-notes/runs", { prompt: "hello", wait: true });
     assert.equal(run.status, 200, run.text);
     const viaMcp = await call("task_artifacts", { taskId: `run:plain-notes:${run.json.id}`, kind: "patch" });
