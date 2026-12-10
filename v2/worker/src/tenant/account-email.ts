@@ -33,13 +33,9 @@ function markAccountEmailVerified(t: Tenant, accountId: string, email: string, n
 function releaseFreebuffConversion(t: Tenant, accountId: string, now: number) {
   const sql = t.ctx.storage.sql;
   if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'freebuff_conversions'").toArray().length) return;
-  const released = sql.exec(
-    `UPDATE freebuff_conversions SET status = 'pending', next_at = ?1, created_at = ?1, updated_at = ?1,
-       body = json_object('clickId', click_id, 'eventType', 'signup_completed', 'eventId', 'signup_completed:' || tenant_id,
-         'occurredAt', ?2)
-       WHERE account_id = ?3 AND status = 'awaiting_verification'`,
-    now, new Date(now).toISOString(), accountId,
-  ).rowsWritten;
+  const released = sql.exec("UPDATE freebuff_conversions SET status='pending', next_at=?1, created_at=?1, updated_at=?1, body=json_object(" +
+    "'clickId', click_id, 'eventType', 'signup_completed', 'eventId', 'signup_completed:' || tenant_id, 'occurredAt', ?2) " +
+    "WHERE account_id=?3 AND status='awaiting_verification'", now, new Date(now).toISOString(), accountId).rowsWritten;
   if (released > 0) {
     t.alarmJobs.pushSync({ id: FREEBUFF_CONVERSION_JOB, fn: FREEBUFF_CONVERSION_JOB,
       time: Math.min(now, t.alarmJobs.dueAt(FREEBUFF_CONVERSION_JOB) ?? Infinity), retry: "retry" });

@@ -28,6 +28,7 @@ const MAX_RETRY_MS = 60 * 60_000;
 /** Without the key at send time (it was removed after the row was queued): look again this much later. */
 const NO_KEY_RETRY_MS = 60 * 60_000;
 const BATCH = 10;
+const NO_KEY = "freebuff: FREEBUFF_INGEST_KEY not set; skipping conversion";
 
 type Env = { FREEBUFF_INGEST_KEY?: string };
 type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -45,18 +46,9 @@ function ingestKey(env: Env): string | null {
 }
 
 export function ensureFreebuffTables(sql: SqlStorage): void {
-  sql.exec(`CREATE TABLE IF NOT EXISTS freebuff_conversions (
-    tenant_id TEXT PRIMARY KEY,
-    account_id TEXT,
-    click_id TEXT NOT NULL,
-    body TEXT,
-    status TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_at INTEGER,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    last_error TEXT
-  )`);
+  sql.exec("CREATE TABLE IF NOT EXISTS freebuff_conversions (tenant_id TEXT PRIMARY KEY, account_id TEXT, click_id TEXT NOT NULL, " +
+    "body TEXT, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER, created_at INTEGER NOT NULL, " +
+    "updated_at INTEGER NOT NULL, last_error TEXT)");
   const columns = new Set(sql.exec<{ name: string }>(`PRAGMA table_info(ops_tenants)`).toArray().map((c) => c.name));
   if (!columns.has("freebuff_click_id")) sql.exec(`ALTER TABLE ops_tenants ADD COLUMN freebuff_click_id TEXT`);
   if (!columns.has("freebuff_click_id_captured_at")) sql.exec(`ALTER TABLE ops_tenants ADD COLUMN freebuff_click_id_captured_at INTEGER`);
@@ -102,27 +94,24 @@ export function recordFreebuffClick(sql: SqlStorage, env: Env, input: {
   ensureFreebuffTables(sql);
   const now = input.now ?? Date.now();
   const stored = sql.exec(
-    `UPDATE ops_tenants SET freebuff_click_id = ?1, freebuff_click_id_captured_at = ?2
-       WHERE tenant_id = ?3 AND freebuff_click_id IS NULL`,
+    "UPDATE ops_tenants SET freebuff_click_id=?1, freebuff_click_id_captured_at=?2 WHERE tenant_id=?3 AND freebuff_click_id IS NULL",
     clickId, now, input.tenantId,
   ).rowsWritten > 0;
   if (!stored) return null;
   logEvent("freebuff_click_captured", { message: "freebuff: captured click id", length: clickId.length });
   if (!ingestKey(env)) {
-    logEvent("freebuff_conversion_skipped", { message: "freebuff: FREEBUFF_INGEST_KEY not set; skipping conversion" });
+    logEvent("freebuff_conversion_skipped", { message: NO_KEY });
     return null;
   }
   if (input.awaitVerificationOf) {
     sql.exec(
-      `INSERT INTO freebuff_conversions (tenant_id, account_id, click_id, body, status, attempts, next_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, NULL, 'awaiting_verification', 0, NULL, ?4, ?4) ON CONFLICT(tenant_id) DO NOTHING`,
+      "INSERT OR IGNORE INTO freebuff_conversions (tenant_id, account_id, click_id, status, created_at, updated_at) VALUES (?1, ?2, ?3, 'awaiting_verification', ?4, ?4)",
       input.tenantId, input.awaitVerificationOf, clickId, now,
     );
     return null;
   }
   sql.exec(
-    `INSERT INTO freebuff_conversions (tenant_id, click_id, body, status, attempts, next_at, created_at, updated_at)
-       VALUES (?1, ?2, ?3, 'pending', 0, ?4, ?4, ?4) ON CONFLICT(tenant_id) DO NOTHING`,
+    "INSERT OR IGNORE INTO freebuff_conversions (tenant_id, click_id, body, status, next_at, created_at, updated_at) VALUES (?1, ?2, ?3, 'pending', ?4, ?4, ?4)",
     input.tenantId, clickId, freebuffConversionBody(clickId, input.tenantId, input.createdAt), now,
   );
   return now;
@@ -135,14 +124,11 @@ export function nextFreebuffConversionAt(sql: SqlStorage): number | null {
   return row?.at == null ? null : Number(row.at);
 }
 
+/** Freebuff's error code (`{ "error": "invalid_click_id" }`), else the status. */
 function errorCode(error: FetchError): string {
   try {
-    const parsed = JSON.parse(error.body ?? "") as { error?: unknown; code?: unknown };
-    const code = typeof parsed.error === "string" ? parsed.error
-      : parsed.error && typeof parsed.error === "object" && typeof (parsed.error as { code?: unknown }).code === "string"
-        ? (parsed.error as { code: string }).code
-        : typeof parsed.code === "string" ? parsed.code : "";
-    if (code) return code.slice(0, 64);
+    const code = (JSON.parse(error.body ?? "") as { error?: unknown }).error;
+    if (typeof code === "string" && code) return code.slice(0, 64);
   } catch {
     // Not JSON: the status says enough.
   }
@@ -154,8 +140,7 @@ export async function runFreebuffConversions(sql: SqlStorage, env: Env, opts: { 
   ensureFreebuffTables(sql);
   const now = opts.now ?? Date.now;
   const rows = sql.exec<OutboxRow>(
-    `SELECT tenant_id, body, attempts, created_at FROM freebuff_conversions
-       WHERE status = 'pending' AND next_at <= ?1 ORDER BY next_at LIMIT ${BATCH}`,
+    `SELECT tenant_id, body, attempts, created_at FROM freebuff_conversions WHERE status='pending' AND next_at<=?1 ORDER BY next_at LIMIT ${BATCH}`,
     now(),
   ).toArray();
   for (const row of rows) {
@@ -169,7 +154,7 @@ export async function runFreebuffConversions(sql: SqlStorage, env: Env, opts: { 
         attempts, at, now(), lastError, row.tenant_id);
     const key = ingestKey(env);
     if (!key) {
-      logEvent("freebuff_conversion_skipped", { message: "freebuff: FREEBUFF_INGEST_KEY not set; skipping conversion", tenantId: row.tenant_id });
+      logEvent("freebuff_conversion_skipped", { message: NO_KEY, tenantId: row.tenant_id });
       const at = now() + NO_KEY_RETRY_MS;
       if (at - createdAt > FREEBUFF_RETRY_WINDOW_MS) finish("failed", "ingest_key_unset");
       else sql.exec(`UPDATE freebuff_conversions SET next_at = ?1, updated_at = ?2, last_error = 'ingest_key_unset' WHERE tenant_id = ?3`, at, now(), row.tenant_id);

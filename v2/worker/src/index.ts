@@ -157,7 +157,6 @@ import { concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
 import type { ConsoleAccountInput } from "./tenant/accounts.ts";
 import { inviteErrorPath, isTeamInviteError } from "../../shared/team-invites.ts";
-import { freebuffClickId } from "../../shared/freebuff.ts";
 import { consoleKeyCurrent } from "./console-key.ts";
 import { acceptPendingInviteOnVerified, acceptTeamInvite, assertSessionCurrent, consoleInviteStatus, consoleTeamSession, invitedSignup, listConsoleTeams, memberSession, teamInviteToken } from "./console-teams.ts";
 import { storeIssuedKey, teamRpc, teamsEnabled } from "./teams.ts";
@@ -3262,8 +3261,9 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
   const login = typeof body.login === "string" && body.login.trim() ? body.login.trim() : email;
   const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : null;
   const signupSource = extractSignupSource(body);
-  // The ingress sends one only from a hosted deployment and an allowed country (shared/freebuff.ts).
-  const freebuffClick = freebuffClickId(body.freebuffClickId);
+  // The ingress sends one only from a hosted deployment and an allowed country. Validated where it is stored
+  // (freebuff-conversions.ts, loaded only then).
+  const freebuffClick = typeof body.freebuffClickId === "string" ? body.freebuffClickId : null;
 
   const providerIdentity = `${provider}:${externalId}`;
   const identityKeys = [providerIdentity];
@@ -3460,7 +3460,7 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
   }
   const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 120) : null;
   const signupSource = extractSignupSource(body);
-  const freebuffClick = freebuffClickId(body.freebuffClickId);
+  const freebuffClick = typeof body.freebuffClickId === "string" ? body.freebuffClickId : null;
 
   const accountsStub = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);
   const existing = await accountsStub.lookupConsoleAccount({ identityKeys: [`email:${email}`], email });

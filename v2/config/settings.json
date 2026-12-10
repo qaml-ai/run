@@ -1597,7 +1597,7 @@
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#freebuff-ad-conversions",
-      "note": "camelAI's own: Freebuff's tag id (public). Set, the console page carries Freebuff's tag and sign-ups keep the ad click id, outside the EEA, UK and Switzerland. Leave unset when self-hosting"
+      "note": "camelAI's own Freebuff tag id (public); unset when self-hosting"
     },
     {
       "name": "FREEBUFF_INGEST_KEY",
@@ -1610,7 +1610,7 @@
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#freebuff-ad-conversions",
-      "note": "camelAI's own: Freebuff ingest key for signup_completed postbacks, on the Worker that runs TenantDO (camelrun-v2-prod-tenant in production). Unset: nothing is sent"
+      "note": "camelAI's own Freebuff ingest key, on the Worker running TenantDO; unset sends nothing"
     },
     {
       "name": "GITHUB_CLIENT_ID",
