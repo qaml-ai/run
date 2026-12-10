@@ -10,6 +10,7 @@ import { ensureSandboxEnvironment } from "./camelfs/environments.ts";
 import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
 import { followSwarmTask, registerSwarmTools, SWARM_MCP_INSTRUCTIONS } from "./hosted-mcp-swarm.ts";
 import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
+import { EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
 import { errorGuidance } from "./lib/mcp-errors.ts";
 import { assertMcpCodingFieldsSupported, CODING_MCP_INSTRUCTIONS, codingAgentFieldsSchema, prepareMcpCodingFields, registerCodingTools, type McpCodingFields } from "./hosted-mcp-coding.ts";
 import type { AgentDO } from "./agent-do.ts";
@@ -197,6 +198,7 @@ Available topics (call read_docs with topic):
 - schedules: Cron, interval, and one-shot agent schedules
 - camelfs: Versioned CamelFS repositories and file tools
 - skills: Tenant-scoped reusable markdown skills
+- evals: User-defined eval sets, A/B eval runs, and comparisons
 - auth: API keys, agent tokens, and RFC 9728 discovery metadata
 - workflows: run_workflow
 
@@ -289,6 +291,8 @@ Tools: list_skills, get_skill, upsert_skill, delete_skill.
 
   workflows: RUN_WORKFLOW_DOC,
 
+  evals: EVALS_MCP_DOC,
+
   auth: `# Authentication & Discovery
 
 - Tenant API keys (cr_live_...) grant full tenant access on /mcp, /v2/mcp, /v2/agents/:idOrKey/mcp, and /v2/* REST endpoints.
@@ -304,7 +308,7 @@ const DOC_ALIASES: Record<string, string> = {
   "": "index", index: "index", "llms.txt": "index", overview: "overview",
   mcp: "mcp", "guides/mcp-server": "mcp", "reference/cli": "mcp",
   agents: "agents", definitions: "agents", "guides/definitions": "agents", "guides/tools": "agents",
-  schedules: "schedules", workflows: "workflows", camelfs: "camelfs", repos: "camelfs", skills: "skills", auth: "auth",
+  schedules: "schedules", workflows: "workflows", camelfs: "camelfs", repos: "camelfs", skills: "skills", evals: "evals", auth: "auth",
 };
 
 interface McpExtra {
@@ -1103,7 +1107,7 @@ function createTenantMcpServer(
 
   const server = new McpServer(
     { name: "camelrun", title: "CamelRun", version: MCP_SERVER_VERSION },
-    { instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}`, publicOrigin) },
+    { instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}`, publicOrigin) },
   );
 
   const readAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
@@ -1268,7 +1272,7 @@ function createTenantMcpServer(
   register("read_docs", "Read CamelRun docs",
     "Read concise CamelRun v2 API and Hosted MCP documentation. Omit topic for the documentation index.",
     {
-      topic: z.string().optional().describe("Topic name: overview, mcp, agents, workflows, schedules, camelfs, skills, auth (default: index)"),
+      topic: z.string().optional().describe("Topic name: overview, mcp, agents, workflows, schedules, camelfs, skills, evals, auth (default: index)"),
       path: z.string().optional().describe("Alias for topic (v1 compatibility, e.g. 'llms.txt' or 'guides/definitions.md')"),
     }, readAnn, async ({ topic, path }) => {
       const raw = (topic ?? path ?? "index").trim().toLowerCase();
@@ -1673,6 +1677,9 @@ function createTenantMcpServer(
     pollRunTask: (handle, waitMs, cursor, extra) =>
       withAgent(handle.agentKey, (agentCtx) => pollRun(agentCtx, { id: handle.runId, byIdempotencyKey: false }, waitMs, cursor, extra as McpExtra)),
   });
+
+  // ---- Evals and A/B tests (hosted-mcp-evals.ts) ----
+  registerEvalTools({ env, auth, register: register as never });
 
   registerAgent("get_history", "Get agent history",
     "Read an agent's conversation messages (role, text, tool calls, tool results).",

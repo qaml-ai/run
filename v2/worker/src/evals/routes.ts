@@ -28,9 +28,12 @@ import {
   EVAL_MAX_TRIALS,
   EVAL_RESULTS_PAGE_MAX,
   EVAL_MAX_VARIANTS,
+  type EvalComparison,
   type EvalRunInput,
+  type EvalRunView,
   type EvalSet,
   type EvalSetInput,
+  type EvalSetSummary,
   type EvalVariantConfig,
   type GraderSpec,
 } from "./types.ts";
@@ -71,10 +74,15 @@ async function readBody(c: C): Promise<Record<string, unknown>> {
   return parsed as Record<string, unknown>;
 }
 
+export function assertEvalSlug(raw: unknown): string {
+  if (typeof raw !== "string" || !SLUG_RE.test(raw)) {
+    throw apiError("invalid_request", "Eval set slug must be 1-100 of [A-Za-z0-9._-], starting with a letter or digit");
+  }
+  return raw;
+}
+
 function slugParam(c: C): string {
-  const slug = c.req.param("slug") ?? "";
-  if (!SLUG_RE.test(slug)) throw apiError("invalid_request", "Eval set slug must be 1-100 of [A-Za-z0-9._-], starting with a letter or digit");
-  return slug;
+  return assertEvalSlug(c.req.param("slug") ?? "");
 }
 
 function intQuery(raw: string | undefined, name: string, min: number, max: number): number | undefined {
@@ -243,7 +251,7 @@ function judgeModels(set: EvalSet): string[] {
   return [...out];
 }
 
-async function createEvalRun(env: Env, auth: AuthContext, raw: Record<string, unknown>): Promise<Response> {
+export async function createEvalRun(env: Env, auth: AuthContext, raw: Record<string, unknown>): Promise<EvalRunView> {
   const input = normalizeEvalRunInput(raw);
   // An `agent` variant runs a copy of that agent with its credentials (MCP and tool headers) under new settings: the
   // same power as editing or forking it, so it needs the scope those need.
@@ -326,7 +334,7 @@ async function createEvalRun(env: Env, auth: AuthContext, raw: Record<string, un
       });
       swarmIds[v.name] = swarm.id;
     }
-    return Response.json(await evals.evalStartRun(runId, swarmIds), { status: 202 });
+    return evals.evalStartRun(runId, swarmIds);
   } catch (err) {
     const api = extractApiError(err);
     await evals.evalFailRun(runId, { code: api?.code ?? "eval_run_start_failed", message: api?.message ?? String(err).slice(0, 500) }, Object.values(swarmIds))
@@ -370,24 +378,116 @@ export function restoreEvalSetSecrets(input: EvalSetInput, previous: Pick<EvalSe
   };
 }
 
+export async function upsertEvalSet(
+  env: Env,
+  tenantId: string,
+  slug: string,
+  raw: Record<string, unknown>,
+): Promise<{ set: EvalSet; created: boolean }> {
+  const cleanSlug = assertEvalSlug(slug);
+  const evals = evalsStub(env, tenantId);
+  const input = restoreEvalSetSecrets(normalizeEvalSetInput(raw), await evals.evalGetSet(cleanSlug));
+  const { set, created } = await evals.evalPutSet(cleanSlug, input);
+  return { set: redactEvalSet(set), created };
+}
+
+export async function listEvalSetsForTenant(env: Env, tenantId: string): Promise<{ sets: EvalSetSummary[] }> {
+  return { sets: await evalsStub(env, tenantId).evalListSets() };
+}
+
+export async function getEvalSetForTenant(env: Env, tenantId: string, slug: string, version?: number): Promise<EvalSet> {
+  const cleanSlug = assertEvalSlug(slug);
+  if (version !== undefined) intField(version, "version", 1, Number.MAX_SAFE_INTEGER, 1);
+  const set = await evalsStub(env, tenantId).evalGetSet(cleanSlug, version);
+  if (!set) throw apiError("eval_set_not_found", `Eval set '${cleanSlug}'${version !== undefined ? ` version ${version}` : ""} not found`);
+  return redactEvalSet(set);
+}
+
+export async function listEvalRunsForTenant(
+  env: Env,
+  tenantId: string,
+  opts: { evalSet?: string; limit?: number; cursor?: string } = {},
+): Promise<{ runs: EvalRunView[]; nextCursor: string | null }> {
+  if (opts.evalSet !== undefined && !SLUG_RE.test(opts.evalSet)) throw apiError("invalid_request", "`evalSet` must be an eval set slug");
+  const limit = intField(opts.limit, "limit", 1, 200, 50);
+  return evalsStub(env, tenantId).evalListRuns({
+    ...(opts.evalSet ? { evalSet: opts.evalSet } : {}),
+    limit,
+    ...(opts.cursor ? { cursor: opts.cursor } : {}),
+  });
+}
+
+export async function getEvalRunForTenant(
+  env: Env,
+  tenantId: string,
+  id: string,
+  opts: { results?: boolean; limit?: number; cursor?: string } = {},
+): Promise<EvalRunView> {
+  const limit = opts.limit === undefined ? undefined : intField(opts.limit, "resultsLimit", 1, EVAL_RESULTS_PAGE_MAX, 1);
+  const run = await evalsStub(env, tenantId).evalGetRun(id, {
+    results: opts.results ?? true,
+    ...(limit !== undefined ? { limit } : {}),
+    ...(opts.cursor ? { cursor: opts.cursor } : {}),
+  });
+  if (!run) throw apiError("eval_run_not_found", `Eval run '${id.slice(0, 80)}' not found`);
+  return run;
+}
+
+export async function cancelEvalRunForTenant(env: Env, tenantId: string, id: string): Promise<EvalRunView> {
+  return evalsStub(env, tenantId).evalCancelRun(id);
+}
+
+export async function compareEvalRunsForTenant(
+  env: Env,
+  tenantId: string,
+  body: Record<string, unknown>,
+): Promise<EvalComparison> {
+  const runs = body.runs;
+  if (!Array.isArray(runs) || runs.length !== 2 || !runs.every((r) => typeof r === "string" && r)) {
+    throw apiError("invalid_request", "`runs` must list exactly two eval run ids");
+  }
+  const variants = body.variants;
+  if (variants !== undefined && (!Array.isArray(variants) || variants.length !== 2 || !variants.every((v) => typeof v === "string"))) {
+    throw apiError("invalid_request", "`variants` must list one variant name per run");
+  }
+  const evals = evalsStub(env, tenantId);
+  const [a, b] = await Promise.all((runs as string[]).map((id) => evals.evalGetRun(id, { results: false })));
+  if (!a) throw apiError("eval_run_not_found", `Eval run '${String(runs[0]).slice(0, 80)}' not found`);
+  if (!b) throw apiError("eval_run_not_found", `Eval run '${String(runs[1]).slice(0, 80)}' not found`);
+  for (const r of [a, b]) {
+    if (r.summary.length === 0) throw apiError("eval_comparison_unavailable", `Eval run '${r.id}' is ${r.status}; compare it once it has ended`);
+  }
+  if (a.evalSet !== b.evalSet || a.evalSetVersion !== b.evalSetVersion) {
+    throw apiError("eval_set_version_mismatch",
+      `The runs used different eval sets (${a.evalSet} v${a.evalSetVersion}, ${b.evalSet} v${b.evalSetVersion}); compare runs on the same set version`);
+  }
+  const names = (variants as string[] | undefined) ?? [a.summary[0]!.name, b.summary[0]!.name];
+  for (const [i, r] of [a, b].entries()) {
+    if (!r.summary.some((s) => s.name === names[i])) throw apiError("invalid_request", `Eval run '${r.id}' has no variant '${String(names[i]).slice(0, 64)}'`);
+  }
+  if (a.id === b.id && names[0] === names[1]) throw apiError("invalid_request", "Compare two different variants or two different runs");
+  // Only the two compared variants' results, without output excerpts, cross the RPC boundary.
+  const [ra, rb] = await Promise.all([evals.evalRunVariantResults(a.id, names[0]!), evals.evalRunVariantResults(b.id, names[1]!)]);
+  return compareRuns(
+    { id: a.id, summary: a.summary, results: ra },
+    { id: b.id, summary: b.summary, results: rb },
+    { variantA: names[0]!, variantB: names[1]! },
+  );
+}
+
 export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: TenantRouteFn): void {
   app.put("/v2/evals/sets/:slug", tenantRoute("agent:run", async (c, auth) => {
-    const slug = slugParam(c);
-    const evals = evalsStub(c.env, auth.tenantId);
-    const input = restoreEvalSetSecrets(normalizeEvalSetInput(await readBody(c)), await evals.evalGetSet(slug));
-    const { set, created } = await evals.evalPutSet(slug, input);
-    return c.json(redactEvalSet(set), created ? 201 : 200);
+    const { set, created } = await upsertEvalSet(c.env, auth.tenantId, slugParam(c), await readBody(c));
+    return c.json(set, created ? 201 : 200);
   }));
 
   app.get("/v2/evals/sets", tenantRoute("agent:read", async (c, auth) =>
-    c.json({ sets: await evalsStub(c.env, auth.tenantId).evalListSets() })));
+    c.json(await listEvalSetsForTenant(c.env, auth.tenantId))));
 
   app.get("/v2/evals/sets/:slug", tenantRoute("agent:read", async (c, auth) => {
     const slug = slugParam(c);
     const version = intQuery(c.req.query("version"), "version", 1, Number.MAX_SAFE_INTEGER);
-    const set = await evalsStub(c.env, auth.tenantId).evalGetSet(slug, version);
-    if (!set) throw apiError("eval_set_not_found", `Eval set '${slug}'${version !== undefined ? ` version ${version}` : ""} not found`);
-    return c.json(redactEvalSet(set));
+    return c.json(await getEvalSetForTenant(c.env, auth.tenantId, slug, version));
   }));
 
   app.delete("/v2/evals/sets/:slug", tenantRoute("agent:run", async (c, auth) => {
@@ -397,72 +497,36 @@ export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: Te
     return c.json({ deleted: true });
   }));
 
-  app.post("/v2/evals/runs", tenantRoute("agent:run", async (c, auth) => createEvalRun(c.env, auth, await readBody(c))));
+  app.post("/v2/evals/runs", tenantRoute("agent:run", async (c, auth) =>
+    c.json(await createEvalRun(c.env, auth, await readBody(c)), 202)));
 
   app.get("/v2/evals/runs", tenantRoute("agent:read", async (c, auth) => {
     const evalSet = c.req.query("evalSet") || undefined;
-    if (evalSet !== undefined && !SLUG_RE.test(evalSet)) throw apiError("invalid_request", "`evalSet` must be an eval set slug");
     const limit = intQuery(c.req.query("limit"), "limit", 1, 200) ?? 50;
     const cursor = c.req.query("cursor") || undefined;
-    return c.json(await evalsStub(c.env, auth.tenantId).evalListRuns({ ...(evalSet ? { evalSet } : {}), limit, ...(cursor ? { cursor } : {}) }));
+    return c.json(await listEvalRunsForTenant(c.env, auth.tenantId, { evalSet, limit, cursor }));
   }));
 
   app.get("/v2/evals/runs/:id", tenantRoute("agent:read", async (c, auth) => {
     const id = c.req.param("id") ?? "";
     const limit = intQuery(c.req.query("resultsLimit"), "resultsLimit", 1, EVAL_RESULTS_PAGE_MAX);
     const cursor = c.req.query("resultsCursor") || undefined;
-    const run = await evalsStub(c.env, auth.tenantId).evalGetRun(id, {
-      results: boolQuery(c.req.query("results"), true), ...(limit ? { limit } : {}), ...(cursor ? { cursor } : {}),
-    });
-    if (!run) throw apiError("eval_run_not_found", `Eval run '${id.slice(0, 80)}' not found`);
-    return c.json(run);
+    return c.json(await getEvalRunForTenant(c.env, auth.tenantId, id, {
+      results: boolQuery(c.req.query("results"), true), limit, cursor,
+    }));
   }));
 
   app.get("/v2/evals/runs/:id/comparison", tenantRoute("agent:read", async (c, auth) => {
     const id = c.req.param("id") ?? "";
-    const run = await evalsStub(c.env, auth.tenantId).evalGetRun(id, { results: false });
-    if (!run) throw apiError("eval_run_not_found", `Eval run '${id.slice(0, 80)}' not found`);
+    const run = await getEvalRunForTenant(c.env, auth.tenantId, id, { results: false });
     if (run.variants.length < 2) throw apiError("eval_comparison_unavailable", "This run has one variant; compare two runs with POST /v2/evals/compare");
     if (!run.comparison) throw apiError("eval_comparison_unavailable", `The run is ${run.status}; its comparison is ready when it ends`);
     return c.json({ runId: run.id, status: run.status, summary: run.summary, ...run.comparison });
   }));
 
   app.post("/v2/evals/runs/:id/cancel", tenantRoute("agent:run", async (c, auth) =>
-    c.json(await evalsStub(c.env, auth.tenantId).evalCancelRun(c.req.param("id") ?? ""))));
+    c.json(await cancelEvalRunForTenant(c.env, auth.tenantId, c.req.param("id") ?? ""))));
 
-  app.post("/v2/evals/compare", tenantRoute("agent:read", async (c, auth) => {
-    const body = await readBody(c);
-    const runs = body.runs;
-    if (!Array.isArray(runs) || runs.length !== 2 || !runs.every((r) => typeof r === "string" && r)) {
-      throw apiError("invalid_request", "`runs` must list exactly two eval run ids");
-    }
-    const variants = body.variants;
-    if (variants !== undefined && (!Array.isArray(variants) || variants.length !== 2 || !variants.every((v) => typeof v === "string"))) {
-      throw apiError("invalid_request", "`variants` must list one variant name per run");
-    }
-    const evals = evalsStub(c.env, auth.tenantId);
-    const [a, b] = await Promise.all((runs as string[]).map((id) => evals.evalGetRun(id, { results: false })));
-    if (!a) throw apiError("eval_run_not_found", `Eval run '${String(runs[0]).slice(0, 80)}' not found`);
-    if (!b) throw apiError("eval_run_not_found", `Eval run '${String(runs[1]).slice(0, 80)}' not found`);
-    for (const r of [a, b]) {
-      if (r.summary.length === 0) throw apiError("eval_comparison_unavailable", `Eval run '${r.id}' is ${r.status}; compare it once it has ended`);
-    }
-    if (a.evalSet !== b.evalSet || a.evalSetVersion !== b.evalSetVersion) {
-      throw apiError("eval_set_version_mismatch",
-        `The runs used different eval sets (${a.evalSet} v${a.evalSetVersion}, ${b.evalSet} v${b.evalSetVersion}); compare runs on the same set version`);
-    }
-    const names = (variants as string[] | undefined) ?? [a.summary[0]!.name, b.summary[0]!.name];
-    for (const [i, r] of [a, b].entries()) {
-      if (!r.summary.some((s) => s.name === names[i])) throw apiError("invalid_request", `Eval run '${r.id}' has no variant '${String(names[i]).slice(0, 64)}'`);
-    }
-    if (a.id === b.id && names[0] === names[1]) throw apiError("invalid_request", "Compare two different variants or two different runs");
-    // Only the two compared variants' results, without output excerpts, cross the RPC boundary.
-    const [ra, rb] = await Promise.all([evals.evalRunVariantResults(a.id, names[0]!), evals.evalRunVariantResults(b.id, names[1]!)]);
-    const comparison = compareRuns(
-      { id: a.id, summary: a.summary, results: ra },
-      { id: b.id, summary: b.summary, results: rb },
-      { variantA: names[0]!, variantB: names[1]! },
-    );
-    return c.json(comparison);
-  }));
+  app.post("/v2/evals/compare", tenantRoute("agent:read", async (c, auth) =>
+    c.json(await compareEvalRunsForTenant(c.env, auth.tenantId, await readBody(c)))));
 }
