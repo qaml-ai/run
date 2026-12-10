@@ -1149,7 +1149,7 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     assert.deepEqual((await t.req<{ rows: unknown[] }>(`/_test/lineage/${repo1.lineage}/outbox`)).rows, []);
 
     // L1 floor: if a ready row fails and stays overdue/retried, alarm re-arms at >= now + 1000ms (never tight-spinning at now).
-    await t.req(`/_test/lineage/${repo1.lineage}/rpc-fault`, "POST", { fault: { mode: "missing_method", remaining: 1 }, retryMs: 1 });
+    await t.req(`/_test/lineage/${repo1.lineage}/rpc-fault`, "POST", { fault: { mode: "missing_method" }, retryMs: 1 });
     await t.req(`/v2/repos/${repo1.repoId}/write`, "POST", { puts: [{ path: "floor.txt", content: "floor" }] });
     await t.req(`/_test/lineage/${repo1.lineage}/make-due`, "POST");
     const beforeFloorWake = Date.now();

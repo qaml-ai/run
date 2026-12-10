@@ -713,7 +713,7 @@ interface CoalescingCheckpointDraft {
 export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly sql: SqlStorage;
   private flushInFlight: Promise<number> | null = null;
-  private repoEventFlushInFlight: Promise<void> | null = null;
+  private repoEventFlushInFlight: Promise<{ hadError: boolean }> | null = null;
   /** vmIds with an exec in progress on this isolate (command + collect + commit); reapers skip them. */
   private readonly activeExecs = new Map<string, number>();
   /** Coalesces concurrent retries of the same `(vmId, execId)` (e.g. a verify step resumed after an AgentDO restart). */
@@ -1178,8 +1178,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             if (!prearmed || this.countOutbox() > 0) return;
             const current = await this.ctx.storage.getAlarm().catch(() => null);
             if (current !== prearmAt || this.countOutbox() > 0) return;
-            if (previousAlarm !== null) {
-              await this.ctx.storage.setAlarm(previousAlarm).catch((err) => {
+            const nextPendingDestroy = this.nextPendingVmDestroyAt();
+            const nextRepoEvent = this.nextRepoEventAlarmTarget();
+            const candidates: number[] = [];
+            if (previousAlarm !== null) candidates.push(previousAlarm);
+            if (nextPendingDestroy !== null) candidates.push(Math.max(nextPendingDestroy, Date.now() + 1_000));
+            if (nextRepoEvent !== null) candidates.push(nextRepoEvent);
+            const restoreAt = candidates.length > 0 ? Math.min(...candidates) : null;
+            if (restoreAt !== null) {
+              await this.ctx.storage.setAlarm(restoreAt).catch((err) => {
                 console.error("camelfs: restore prior alarm after outbox drain failed", err instanceof Error ? err.message : String(err));
               });
             } else {
@@ -1191,23 +1198,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
               console.error("camelfs: schedule reap alarm after outbox drain failed", err instanceof Error ? err.message : String(err));
             });
             this.scheduleMaintenanceAlarm();
-            const nextPendingDestroy = this.nextPendingVmDestroyAt();
-            if (nextPendingDestroy !== null) {
-              await this.armAlarmNoLaterThan(Math.max(nextPendingDestroy, Date.now() + 1_000)).catch((err) => {
-                console.error("camelfs: re-arm pending vm destroy alarm failed", err instanceof Error ? err.message : String(err));
-              });
-            }
-            if (this.countOutbox() > 0) {
-              await this.armAlarmNoLaterThan(Date.now() + OUTBOX_RETRY_MS).catch((err) => {
-                console.error("camelfs: re-arm outbox alarm failed", err instanceof Error ? err.message : String(err));
-              });
-            }
-            const nextRepoEvent = this.nextRepoEventAlarmTarget();
-            if (nextRepoEvent !== null) {
-              await this.armAlarmNoLaterThan(nextRepoEvent).catch((err) => {
-                console.error("camelfs: re-arm repo event alarm failed", err instanceof Error ? err.message : String(err));
-              });
-            }
           })
           .catch(async (err) => {
             console.warn("camelfs: outbox flush failed; retrying from alarm", err instanceof Error ? err.message : String(err));
@@ -1512,17 +1502,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return true;
   }
 
-  protected async flushDueRepoEvents(now = Date.now()): Promise<void> {
+  protected async flushDueRepoEvents(now = Date.now()): Promise<{ hadError: boolean }> {
     if (this.repoEventFlushInFlight) {
       return this.repoEventFlushInFlight;
     }
-    const run = (async () => {
+    const run = (async (): Promise<{ hadError: boolean }> => {
       let hadError = false;
       for (;;) {
         const meta = this.getLineageMeta();
         if (!meta) {
           this.sql.exec(`DELETE FROM repo_event_outbox`);
-          return;
+          return { hadError: false };
         }
         const flushNow = Math.max(now, Date.now());
         const batch: Array<{ rowKey: string; attempts: number; openedAt: number; event: SealedRepoEvent }> = [];
@@ -1679,10 +1669,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       if (nextAt !== null) {
         await this.armAlarmNoLaterThan(nextAt);
       }
+      return { hadError };
     })();
     this.repoEventFlushInFlight = run;
     try {
-      await run;
+      return await run;
     } finally {
       if (this.repoEventFlushInFlight === run) {
         this.repoEventFlushInFlight = null;
@@ -3490,16 +3481,16 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       committed = true;
       if(reservations.length) await tenant.finishAbuseStorageWrites(reservations);
 
-      if (outboxToEnqueue.length > 0) {
-        this.triggerAsyncOutboxFlush();
-      }
       if (checkpointDueAt !== null) {
         await this.armAlarmNoLaterThan(checkpointDueAt).catch((err) => {
           console.warn("camelfs: arm repo event alarm failed", err instanceof Error ? err.message : String(err));
         });
-        if (checkpointDueAt <= Date.now()) {
-          this.ctx.waitUntil(this.flushDueRepoEvents().catch(() => {}));
-        }
+      }
+      if (outboxToEnqueue.length > 0) {
+        this.triggerAsyncOutboxFlush();
+      }
+      if (checkpointDueAt !== null && checkpointDueAt <= Date.now()) {
+        this.ctx.waitUntil(this.flushDueRepoEvents().catch(() => {}));
       }
 
       return {
@@ -3861,11 +3852,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       });
       committed = true;
       if (reservations.length) await tenant.finishAbuseStorageWrites(reservations);
-      this.triggerAsyncOutboxFlush();
       if (restoreEventRecorded) {
         await this.armAlarmNoLaterThan(Date.now()).catch((err) => {
           console.warn("camelfs: arm repo event alarm failed", err instanceof Error ? err.message : String(err));
         });
+      }
+      this.triggerAsyncOutboxFlush();
+      if (restoreEventRecorded) {
         this.ctx.waitUntil(this.flushDueRepoEvents().catch(() => {}));
       }
       return { commit: newCommit, tree: targetObj.tree };
@@ -5329,14 +5322,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         if (err instanceof ApiError && err.code === "cas_conflict" && attempt === 0) continue;
         throw err;
       }
-      this.triggerAsyncOutboxFlush();
       if (checkpointDueAt !== null) {
         await this.armAlarmNoLaterThan(checkpointDueAt).catch((err) => {
           console.warn("camelfs: arm repo event alarm failed", err instanceof Error ? err.message : String(err));
         });
-        if (checkpointDueAt <= Date.now()) {
-          this.ctx.waitUntil(this.flushDueRepoEvents().catch(() => {}));
-        }
+      }
+      this.triggerAsyncOutboxFlush();
+      if (checkpointDueAt !== null && checkpointDueAt <= Date.now()) {
+        this.ctx.waitUntil(this.flushDueRepoEvents().catch(() => {}));
       }
       return { changed: true, commit: built.commit, tree: built.tree, filesChanged: built.filesChanged };
     }
@@ -5896,10 +5889,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     await this.drainPendingVmDestroys(now);
     let repoEventFlushFailed = false;
-    await this.flushDueRepoEvents(Date.now()).catch((err) => {
-      repoEventFlushFailed = true;
-      console.warn("camelfs: alarm repo event flush failed", err instanceof Error ? err.message : String(err));
-    });
+    await this.flushDueRepoEvents(Date.now())
+      .then(({ hadError }) => {
+        if (hadError) repoEventFlushFailed = true;
+      })
+      .catch((err) => {
+        repoEventFlushFailed = true;
+        console.warn("camelfs: alarm repo event flush failed", err instanceof Error ? err.message : String(err));
+      });
     await this.scheduleReapAlarm();
     const nextPendingDestroy = this.nextPendingVmDestroyAt();
     if (nextPendingDestroy !== null) {
