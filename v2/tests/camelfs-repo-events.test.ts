@@ -1524,9 +1524,10 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     assert.ok(Date.now() - delT0 < 450, "delete must not block on 600ms hang");
 
     assert.equal((await t.req<{ rows: unknown[] }>(`/_test/lineage/${repo.lineage}/outbox`)).rows.length, 0);
-    const meta = await t.req<{ alarm: number | null; criticalSignals: Array<{ detail: string }> }>(`/_test/lineage/${repo.lineage}/meta`);
-    assert.equal(meta.alarm, null);
+    const meta = await t.req<{ criticalSignals: Array<{ detail: string }> }>(`/_test/lineage/${repo.lineage}/meta`);
     assert.ok(meta.criticalSignals.some((s) => s.detail.includes("dropped 1 pending event")));
+    await t.req(`/_test/lineage/${repo.lineage}/wake`, "POST");
+    assert.equal((await t.req<{ alarm: number | null }>(`/_test/lineage/${repo.lineage}/meta`)).alarm, null);
   });
 
   it("19. omits changes when checkpoint mute TTL expires mid-commit (F6)", async () => {
