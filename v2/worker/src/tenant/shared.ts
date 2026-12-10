@@ -95,6 +95,11 @@ export interface PrepareAgentParams {
    * resolved agent id at `agentIdField`. Refused (409) unless the agent is new.
    */
   compatPut?: { namespace: string; id: string; parent?: string | null; doc: Record<string, unknown>; agentIdField: string };
+  /**
+   * Some `githubRepos` entry names a stored credential (`githubRepos[].credential`). Sent apart because the Worker
+   * leaves `githubRepos` (and its tokens) out of `input`; the credential scope is checked on it.
+   */
+  githubCredentialRefs?: boolean;
 }
 
 export interface PreparedAgent {
@@ -125,6 +130,8 @@ export interface PreparedAgent {
    * scope. Absent from code before that check, so the Worker refuses the attachment (503) rather than skip it.
    */
   credentialScopeChecked?: true;
+  /** True: this object also checked the scope for `githubRepos[].credential` references (absent before: 503). */
+  githubCredentialScopeChecked?: true;
 }
 
 export interface AgentListEntry {

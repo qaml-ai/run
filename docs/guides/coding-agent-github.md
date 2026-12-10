@@ -93,6 +93,72 @@ and the run goes on. Saving again with the same `url` and `mountPath` keeps the 
 `token: null` clears it, `"githubRepos": null` detaches it. Definitions and channels can't hold `githubRepos`, and a
 fork doesn't copy it. Reference: `githubRepos` in [the v2 API](../../v2/docs/API_V2.md).
 
+### A stored credential as the token
+
+Instead of a `token` in every agent, store the token once as a [proxied credential](proxied-credentials.md) and name
+it with `credential`. The repository then follows the credential: rotating it reaches the next `git push`, deleting it
+stops it.
+
+```bash
+curl -X PUT "$CAMELRUN_URL/v2/credentials/github-acme-app" \
+  -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
+  -d '{ "value": "'"$GITHUB_TOKEN"'", "envName": "GITHUB_PAT", "allowedHosts": ["github.com", "api.github.com"] }'
+
+curl -X PUT "$CAMELRUN_URL/v2/agents/fix-bot" \
+  -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
+  -d '{ "githubRepos": [{ "url": "https://github.com/acme/app", "credential": "github-acme-app" }] }'
+```
+
+- The credential's `allowedHosts` must include `github.com`. Only `github.com` and `api.github.com` get the token, in
+  the `Authorization` header, as with `token`.
+- Using a credential this way needs the `credential:read` or `credential:write` scope, like attaching one.
+- `token` and `credential` together are refused, and so is a key that looks like a GitHub token (without echoing
+  it). An unknown key is `404 github_credential_not_found`, with the command to store it. `credential: null` clears it.
+
+## From a local coding agent (Hosted MCP)
+
+Claude Code, Codex or OpenCode, connected to camelRun's [Hosted MCP server](../../v2/docs/API_V2.md), can hand a
+repository task to the cloud and get a pull request back. Nothing runs on your laptop once the task starts.
+
+1. **Store the token yourself**, as above: a fine-grained PAT for the one repository (Contents and Pull requests:
+   Read and write), as the credential `github-<owner>-<repo>` (or `github-<owner>` for an organization, or `github`
+   for every repository). Use an API key: connected apps (OAuth) cannot manage credentials. **Never give a token to
+   the local agent**: it would land in its transcript and logs, and MCP tools refuse one.
+2. **Ask the local agent**, for example: "Use camelrun to fix issue #42 in acme/app in the cloud, budget $1." It calls
+
+   ```
+   delegate_task { repo: "acme/app", task: "Fix issue #42 ...", budgetUsd: 1 }
+   -> { taskId: "run:coder-acme--app:run_…", agentKey: "coder-acme--app", runId: "run_…",
+        status: "running", branch: "camelrun/fix-issue-42-…", credential: "github-acme-app", budgetUsd: 1 }
+   ```
+
+3. **Check later**: `task_status { taskId, cursor }` (or `get_run`) until it is `completed`; its `output` is
+   `{ prUrl, branch, summary, testsPassed }`. `task_artifacts { taskId }` returns the diff
+   (`git diff <default branch>...<branch>` from the agent's clone): `filesChanged`, the diff capped at 60 KB by
+   default (`maxBytes` up to 200 KB) with `truncated`, and the base and head commits. Locally:
+   `git fetch origin && git checkout <branch>`.
+
+What `delegate_task` does:
+
+- **One agent per repository**, `coder-<owner>--<repo>`, made from the `camelrun/coder` preset (`GET /v2/presets`):
+  `files` and `bash`, instructions to branch from the default branch as `camelrun/<task>`, follow `AGENTS.md` and
+  `CLAUDE.md`, run the tests, commit, push and open the PR with `gh`, and the output schema above. Its clone persists in
+  its workspace, so later tasks skip the clone; tasks on one repository run one after another.
+- **Model**: `azure/gpt-6.2-sol` unless `model` names another (see `list_models`).
+- **Budget**: `budgetUsd` (default $1, at most $25) is the task's (its run's) spend limit.
+- **Shared agent, unchanged by retries**: the repository's agent is reconfigured only when its model or credential
+  differs, and never while another task runs on it (`409 agent_busy`: retry once it finishes, or leave `model` and
+  `credential` as they are to queue behind it). `Acme/App` and `acme/app` are the same repository and agent.
+- **Credential**: `credential`, or the first of `github-<owner>-<repo>`, `github-<owner>`, `github` that exists; the
+  result names the one used. None: the task is refused before anything starts, with the command to store one.
+- **Waiting**: `waitSeconds` (0 to 45, default 0) waits for the task inside the call; it keeps running either way.
+  `requestId` makes a retry return the same task and branch (`retried: true`), changing nothing.
+- **Not yet**: `notify: { webhook }` is refused (per-task webhooks are planned); use
+  [account webhooks](webhooks.md) for `run.completed`, or poll.
+
+`upsert_agent` and `start_agent` take `githubRepos` (with `credential`, never `token`), `sandbox` and `network` too,
+for agents you configure yourself.
+
 ## How the token stays out of the VM
 
 The token is sealed (encrypted) when the session is created and is never returned by the API or written to the

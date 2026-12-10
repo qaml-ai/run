@@ -144,6 +144,18 @@ export function checkOAuthAccess(t: Tenant, { accountId, issuedAt }: OAuthAccess
   return !cutoff || issuedAt > Number(cutoff.v);
 }
 
+/**
+ * Whether a connected app's OAuth grant may use the account's stored credentials (a GitHub token named by
+ * `githubRepos[].credential`): a team admin's grant may; a member's may not, as a member's API key cannot attach
+ * credentials. A grant without an account is from before teams: the founder's (demoting the founder cuts those off).
+ */
+export function oauthGrantMayUseCredentials(t: Tenant, accountId: string | null): boolean {
+  if (neverInitialized(t)) return false;
+  ensureSql(t);
+  if (!accountId) return true;
+  return t.ctx.storage.sql.exec("SELECT 1 FROM team_members WHERE account_id=? AND role='admin'", accountId).toArray().length > 0;
+}
+
 export async function admitAbuseRun(t: Tenant, id: string): Promise<void> { (await ensureAbuseIdentity(t)).admitRun(id); }
 
 export async function admitAbuseStorage(t: Tenant, objects: Array<{key:string;bytes:number}>): Promise<void> {

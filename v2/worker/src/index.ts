@@ -40,24 +40,24 @@ import { API_ERROR_CODES, apiError, logEvent, readStreamBounded, StreamTooLargeE
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
-import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
+import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, normalizeSandboxInput, resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerSwarmRoutes } from "./swarm/routes.ts";
 import { AGENT_DEFAULT_STORE_PREFIX } from "./memory-stores.ts";
 import { assertHistoryStoresExist, attachAgentToHistoryStore, detachAgentFromHistoryStoreIfPresent, historyErrorToApiError } from "./history-stores.ts";
 import { registerHistoryStoreRoutes } from "./history-store-routes.ts";
 import { registerMemoryStoreRoutes } from "./memory-store-routes.ts";
-import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
-import { normalizeVmIdleTimeout } from "./lib/vm-idle.ts";
+import { effectiveVmSize } from "./lib/vm-size.ts";
 import { normalizeVmPrewarm } from "./lib/vm-prewarm.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import { egressSecretsUnconfirmed, isPreNativeBindingRejection, type EgressSecretBinding } from "./lib/egress-secrets.ts";
-import { assertAgentSupportsGitHubRepos, normalizeGitHubReposInput, refuseGitHubRepos } from "./lib/github-repos.ts";
+import { assertAgentSupportsGitHubRepos, normalizeGitHubReposInput, referencesGitHubCredential, refuseGitHubRepos, resolveGitHubRepoCredentials } from "./lib/github-repos.ts";
 import { actorOf, assertCredentialsConfirmed, attachesCredential, attachmentChanges, combineBindings, credentialsUnconfirmed, findCredentials, normalizeCredentialAttachments, recordAudit, resolveNativeBindings } from "./credentials/native.ts";
 import { registerCredentialRoutes } from "./credential-routes.ts";
 import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
 import { normalizeRunVerify, type RunVerifySpec } from "./lib/run-verify.ts";
-import { normalizeSandboxEnvironment, sandboxBuildSpec } from "./lib/sandbox-env.ts";
+import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
+import { getPreset, PRESETS } from "./lib/coding-task.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
 import {
@@ -764,6 +764,11 @@ app.get("/v2/models", tenantRoute(["models:read", "agent:read"], async (c, auth)
     keyScope: c.req.query("keyScope"),
   }));
 }));
+
+// Built-in agent presets (lib/coding-task.ts): the configuration Hosted MCP's delegate_task uses, readable so the API
+// and the CLI can make the same agent with PUT /v2/agents/:key.
+app.get("/v2/presets", tenantRoute(["agent:read"], async (c) => c.json({ presets: Object.values(PRESETS) })));
+app.get("/v2/presets/:scope/:name", tenantRoute(["agent:read"], async (c) => c.json(getPreset(`${param(c, "scope")}/${param(c, "name")}`))));
 
 // Dockerfile to sandbox environment, without side effects: what `sandbox.dockerfile` would store, and the lines it
 // does not reproduce (lib/sandbox-dockerfile-api.ts).
@@ -1474,7 +1479,8 @@ export async function upsertKeyedAgent(
     input.skills = normalizeSkillSelectors(input.skills);
   }
   // GitHub repositories (lib/github-repos.ts): validated before anything is claimed; tokens are sealed by the agent.
-  const normalizedGitHubRepos = input.githubRepos !== undefined ? normalizeGitHubReposInput(input.githubRepos) : undefined;
+  let normalizedGitHubRepos = input.githubRepos !== undefined ? normalizeGitHubReposInput(input.githubRepos) : undefined;
+  const githubCredentialRefs = referencesGitHubCredential(input.githubRepos);
   const normalizedMemoryStores =
     input.memoryStores !== undefined ? normalizeMemoryStoreBindings(input.memoryStores) : undefined;
   if (normalizedMemoryStores !== undefined) {
@@ -1508,24 +1514,7 @@ export async function upsertKeyedAgent(
     assertRootUsersSupported(rawWorkspace, useCloudflareCamelfsBackend(env));
   }
   if (input.sandbox !== undefined) {
-    // `sandbox` is the environment, the VM's instance type, its idle window, and its prewarm mode, set together
-    // (lib/agent-policy.ts splits them).
-    const split = splitSandboxInput(input.sandbox);
-    const environment = normalizeSandboxEnvironment(split.environment);
-    const instanceType = normalizeInstanceType(split.instanceType, env);
-    const idleTimeoutSeconds = normalizeVmIdleTimeout(split.idleTimeoutSeconds, effectiveVmSize(instanceType, env));
-    const prewarm = split.prewarm;
-    input.sandbox = environment || instanceType || idleTimeoutSeconds || prewarm
-      ? {
-          ...environment,
-          ...(instanceType ? { instanceType } : {}),
-          ...(idleTimeoutSeconds ? { idleTimeoutSeconds } : {}),
-          ...(prewarm ? { prewarm } : {}),
-        }
-      : null;
-    if (sandboxBuildSpec(environment) && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
-      throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
-    }
+    input.sandbox = normalizeSandboxInput(env, input.sandbox);
   }
   if (input.delegateRoster !== undefined) {
     input.delegateRoster = normalizeDelegateRoster(input.delegateRoster);
@@ -1583,6 +1572,8 @@ export async function upsertKeyedAgent(
     key,
     // GitHub tokens never cross into the TenantDO's preparation (it does not use them).
     input: withoutGitHubRepos(input),
+    // ...but whether one names a stored credential does: using it needs a credential scope.
+    ...(githubCredentialRefs ? { githubCredentialRefs: true } : {}),
     defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
     candidateAgentId,
     candidateTokenHash: minted.tokenHash,
@@ -1659,12 +1650,17 @@ export async function upsertKeyedAgent(
   try {
     // An agent object on code from before `githubRepos` (deferred updates during a rollout) would drop the field:
     // refused first, before any side effect (a default memory store), config write or run.
-    if (normalizedGitHubRepos !== undefined) await assertAgentSupportsGitHubRepos(agentStub);
+    if (normalizedGitHubRepos !== undefined) await assertAgentSupportsGitHubRepos(agentStub, githubCredentialRefs);
     // An attachment needs a credential scope, which the TenantDO checks before it writes anything: one on code from
     // before that check does not confirm it, and the attachment is refused (503, retry) rather than unchecked.
-    if (creds.kind === "tenant" && attachesCredential(input.credentials) && prep.credentialScopeChecked !== true) {
+    if (creds.kind === "tenant" && ((attachesCredential(input.credentials) && prep.credentialScopeChecked !== true) || (githubCredentialRefs && prep.githubCredentialScopeChecked !== true))) {
       credentialStep = true;
       throw credentialsUnconfirmed("The account's object");
+    }
+    // Repos whose token is a stored credential: each key resolved now (a missing one is refused with how to store it).
+    if (githubCredentialRefs) {
+      credentialStep = true;
+      normalizedGitHubRepos = await resolveGitHubRepoCredentials(tenantStub, normalizedGitHubRepos ?? null);
     }
     const resolvedLanguage = resolveUpsertLanguage({
       inputLanguage: normalizedInputLanguage,
