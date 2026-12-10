@@ -49,7 +49,10 @@ test("click ids are kept verbatim and refused when empty, too long, or holding w
   assert.equal(freebuffClickId(CLICK), CLICK);
   assert.equal(freebuffClickId("bfc_1.a%2Fb+c="), "bfc_1.a%2Fb+c=");
   assert.equal(freebuffClickId("x".repeat(600)), "x".repeat(600));
-  for (const bad of ["", "x".repeat(601), "bfc 1", " bfc_1", "bfc_1\n", "bfc_1\t", "bfc_1\u0000", "bfc_1\u007f", undefined, null, 42, {}]) {
+  // Printable ASCII is kept verbatim even when odd; it only ever goes out JSON-encoded or as a bound SQL parameter.
+  for (const odd of [`bfc_1."quoted"`, "bfc_1.<script>alert(1)</script>", "bfc_1.a;b=c", "~".repeat(600)]) assert.equal(freebuffClickId(odd), odd);
+  for (const bad of ["", "x".repeat(601), "bfc 1", " bfc_1", "bfc_1\n", "bfc_1\t", "bfc_1\u0000", "bfc_1\u007f", "bfc_1.é", "bfc_1.\u2028",
+    "bfc_1.😀", undefined, null, 42, {}]) {
     assert.equal(freebuffClickId(bad), null, JSON.stringify(bad));
   }
 });
@@ -169,4 +172,35 @@ test("retries stop after about 24 hours", async () => {
   assert.equal(outbox(sql)!.status, "failed");
   assert.ok(now - CREATED <= FREEBUFF_RETRY_WINDOW_MS, "no attempt after the window");
   assert.ok(calls > 20 && calls < 40, `${calls} attempts`);
+});
+
+test("a password sign-up's row waits for verification and is never sent before it", async () => {
+  const sql = directory();
+  assert.equal(recordFreebuffClick(sql, KEY_ENV, { tenantId: "tnt_new", clickId: CLICK, createdAt: CREATED, now: CREATED, awaitVerificationOf: "acct_1" }), null);
+  assert.equal(outbox(sql)!.status, "awaiting_verification");
+  assert.equal(outbox(sql)!.body, null);
+  assert.equal(nextFreebuffConversionAt(sql), null);
+  const fetch = async () => { throw new Error("nothing is sent before verification"); };
+  assert.equal(await runFreebuffConversions(sql, KEY_ENV, { fetch, now: () => CREATED + FREEBUFF_RETRY_WINDOW_MS * 2 }), null);
+  assert.equal(outbox(sql)!.status, "awaiting_verification");
+});
+
+test("a key removed after a conversion was queued: no fetch, looked at again hourly, failed after 24 hours", async () => {
+  const sql = directory();
+  recordFreebuffClick(sql, KEY_ENV, { tenantId: "tnt_new", clickId: CLICK, createdAt: CREATED, now: CREATED });
+  const fetch = async () => { throw new Error("no fetch without a key"); };
+  let now = CREATED;
+  let next = await runFreebuffConversions(sql, {}, { fetch, now: () => now });
+  assert.equal(next, CREATED + 3_600_000);
+  assert.equal(outbox(sql)!.status, "pending");
+  assert.equal(outbox(sql)!.last_error, "ingest_key_unset");
+  assert.equal(outbox(sql)!.attempts, 0, "no attempt was made");
+  let rounds = 1;
+  while (next !== null && rounds < 50) {
+    now = next;
+    next = await runFreebuffConversions(sql, {}, { fetch, now: () => now });
+    rounds++;
+  }
+  assert.equal(outbox(sql)!.status, "failed");
+  assert.ok(rounds >= 23 && rounds <= 25, `${rounds} hourly looks`);
 });

@@ -9,6 +9,11 @@
  * hours; any other 4xx stops. Signup never waits for it: the row is written after the account is committed and the
  * POST runs in the alarm.
  *
+ * Freebuff counts `signup_completed` once a verified account exists. A Google or GitHub sign-up has a provider-verified
+ * address and is queued at creation. A password sign-up's row waits (`awaiting_verification`, with its account id)
+ * until its address is verified: tenant/account-email.ts then builds the body once, with `occurredAt` the verification
+ * time, and wakes the job.
+ *
  * Without the `FREEBUFF_INGEST_KEY` secret nothing is queued (one log line per sign-up), so setting the key later
  * reports new sign-ups only; nothing is backfilled.
  */
@@ -42,7 +47,9 @@ function ingestKey(env: Env): string | null {
 export function ensureFreebuffTables(sql: SqlStorage): void {
   sql.exec(`CREATE TABLE IF NOT EXISTS freebuff_conversions (
     tenant_id TEXT PRIMARY KEY,
-    body TEXT NOT NULL,
+    account_id TEXT,
+    click_id TEXT NOT NULL,
+    body TEXT,
     status TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     next_at INTEGER,
@@ -87,6 +94,8 @@ export function recordFreebuffClick(sql: SqlStorage, env: Env, input: {
   clickId: unknown;
   createdAt: number;
   now?: number;
+  /** A password sign-up: the account whose email verification queues the conversion. */
+  awaitVerificationOf?: string;
 }): number | null {
   const clickId = freebuffClickId(input.clickId);
   if (!clickId) return null;
@@ -103,10 +112,18 @@ export function recordFreebuffClick(sql: SqlStorage, env: Env, input: {
     logEvent("freebuff_conversion_skipped", { message: "freebuff: FREEBUFF_INGEST_KEY not set; skipping conversion" });
     return null;
   }
+  if (input.awaitVerificationOf) {
+    sql.exec(
+      `INSERT INTO freebuff_conversions (tenant_id, account_id, click_id, body, status, attempts, next_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, NULL, 'awaiting_verification', 0, NULL, ?4, ?4) ON CONFLICT(tenant_id) DO NOTHING`,
+      input.tenantId, input.awaitVerificationOf, clickId, now,
+    );
+    return null;
+  }
   sql.exec(
-    `INSERT INTO freebuff_conversions (tenant_id, body, status, attempts, next_at, created_at, updated_at)
-       VALUES (?1, ?2, 'pending', 0, ?3, ?3, ?3) ON CONFLICT(tenant_id) DO NOTHING`,
-    input.tenantId, freebuffConversionBody(clickId, input.tenantId, input.createdAt), now,
+    `INSERT INTO freebuff_conversions (tenant_id, click_id, body, status, attempts, next_at, created_at, updated_at)
+       VALUES (?1, ?2, ?3, 'pending', 0, ?4, ?4, ?4) ON CONFLICT(tenant_id) DO NOTHING`,
+    input.tenantId, clickId, freebuffConversionBody(clickId, input.tenantId, input.createdAt), now,
   );
   return now;
 }

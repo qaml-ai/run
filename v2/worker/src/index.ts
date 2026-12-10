@@ -3528,7 +3528,8 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
     email: saved.email,
     login: saved.login,
     ...(signupSource ? { signupSource } : {}),
-    ...(freebuffClick ? { freebuffClickId: freebuffClick } : {}),
+    // Counted once the address is verified (freebuff-conversions.ts): Freebuff's signup_completed is a verified account.
+    ...(freebuffClick ? { freebuffClickId: freebuffClick, freebuffAwaitAccountId: saved.id } : {}),
   });
   recordAccountSignedUp(c.env, {
     tenantId: saved.tenantId, provider: "email", credit: signupCreditOutcome(v1Excluded, signupCredits), ref: signupSource?.ref,

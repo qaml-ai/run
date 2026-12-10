@@ -160,9 +160,14 @@ export async function registerOpsTenant(t: Tenant, input: {
     signupSource?: { ref?: string; referrer?: string } | null;
     /** A new account's Freebuff click id (freebuff-conversions.ts); kept only when the row has none. */
     freebuffClickId?: string | null;
+    /** A password sign-up's account: its conversion waits for the email to be verified. */
+    freebuffAwaitAccountId?: string;
     createdAt?: number;
   }): Promise<OpsRegisteredTenant> {
   ensureConsoleAccountTables(t);
+  // Loaded only for a sign-up with a click id (the tenant script's cold isolate stays small: do-script-split.test.ts),
+  // and before any write, so the account's row and its click are written together.
+  const freebuff = input.freebuffClickId ? await import("../freebuff-conversions.ts").catch(() => null) : null;
   const now = Date.now();
   const tenantId = input.tenantId.trim();
   if (!tenantId) {
@@ -227,19 +232,19 @@ export async function registerOpsTenant(t: Tenant, input: {
     now,
   );
 
-  if (input.freebuffClickId) {
-    // After the account is committed, and never failing the registration: the conversion is the alarm's job.
+  if (freebuff && input.freebuffClickId) {
+    // In the same synchronous step as the account's row, and never failing the registration: the POST is the alarm's.
     try {
-      // Loaded only for a sign-up with a click id: the tenant script's cold isolate stays small (do-script-split.test.ts).
-      const { recordFreebuffClick } = await import("../freebuff-conversions.ts");
-      const at = recordFreebuffClick(t.ctx.storage.sql, t.env, { tenantId, clickId: input.freebuffClickId, createdAt, now });
+      const at = freebuff.recordFreebuffClick(t.ctx.storage.sql, t.env, { tenantId, clickId: input.freebuffClickId, createdAt, now,
+        ...(input.freebuffAwaitAccountId ? { awaitVerificationOf: input.freebuffAwaitAccountId } : {}) });
       if (at !== null) {
-        await t.alarmJobs.push({ id: FREEBUFF_CONVERSION_JOB, fn: FREEBUFF_CONVERSION_JOB,
+        t.alarmJobs.pushSync({ id: FREEBUFF_CONVERSION_JOB, fn: FREEBUFF_CONVERSION_JOB,
           time: Math.min(at, t.alarmJobs.dueAt(FREEBUFF_CONVERSION_JOB) ?? Infinity), retry: "retry" });
       }
     } catch (error) {
       logEvent("freebuff_click_record_failed", { tenantId, error: error instanceof Error ? error.message : String(error) }, { level: "error" });
     }
+    await t.alarmJobs.rearm().catch(() => {});
   }
 
   let parsedSource: { ref?: string; referrer?: string } | null = null;

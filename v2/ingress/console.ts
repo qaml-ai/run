@@ -111,10 +111,19 @@ function freebuffSignupClickId(request: Request, env: ConsoleEnv, given: unknown
   return freebuffClickId(given) ?? freebuffClickId(parseCookies(request.headers.get("cookie"))[FREEBUFF_CLICK_PARAM]) ?? undefined;
 }
 
+/** Browsers drop a cookie over about 4 KB, and with it `ref` and `referrer`: a click id that would get there is left out. */
+const SOURCE_COOKIE_MAX_VALUE = 3000;
+
 /** The sign-in source cookie's value, with the Freebuff click id beside `ref` and `referrer` (never sent as either). */
 function sourceCookieValue(source: KeptSignupSource, clickId: string | undefined): string {
-  return encodeURIComponent(JSON.stringify({ ...source, ...(clickId ? { bfcid: clickId } : {}) }));
+  const plain = encodeURIComponent(JSON.stringify(source));
+  if (!clickId) return plain;
+  const withClick = encodeURIComponent(JSON.stringify({ ...source, bfcid: clickId }));
+  return withClick.length <= SOURCE_COOKIE_MAX_VALUE ? withClick : plain;
 }
+
+/** The console paths a signed-out visitor signs in or up on: the only pages Freebuff's tag is served on. */
+const FREEBUFF_TAG_PATHS = new Set(["/", "/sign-in", "/signup"]);
 
 function decodeSourceClickId(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
@@ -1490,14 +1499,18 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
   }
 
   const indexRes = await env.ASSETS.fetch(new Request(new URL("/index.html", url.origin), { method: request.method }));
-  // Freebuff's tag, per request: not on pages whose address carries a token (invites, email links), and not for a
-  // restricted or unknown country. The page is then rendered per country, so no shared cache may keep it.
+  // Freebuff's tag, per request, only for a signed-out visitor on the sign-in and sign-up entry pages: never in the
+  // signed-in console (no session cookie), on token pages, for a restricted or unknown country, or with Global Privacy
+  // Control. The console finishes a password sign-in with a full page load, so the dashboard never runs it. The page
+  // then differs per request, so no shared cache may keep it.
   const tagId = freebuffTagId(env.FREEBUFF_TAG_ID);
-  const withTag = Boolean(tagId && indexRes.ok && !invitePage && !emailPage && freebuffAllowedCountry(requestCountry(request)));
+  const withTag = Boolean(tagId && indexRes.ok && !invitePage && !emailPage && FREEBUFF_TAG_PATHS.has(subPath)
+    && !parseCookies(request.headers.get("cookie"))[COOKIE_NAME] && !browserRefusedMeasurement(request)
+    && freebuffAllowedCountry(requestCountry(request)));
   const page = withTag ? await withFreebuffTag(indexRes, tagId!, request.method) : indexRes;
   const response = indexRes.ok ? withSecurityHeaders(page, emailPage ? "no-store" : tagId ? "private, no-cache" : "no-cache", withTag)
     : jsonError(503, "console_unavailable", "Console assets are unavailable");
-  if (tagId && indexRes.ok) response.headers.set("Vary", "CF-IPCountry");
+  if (tagId && indexRes.ok) response.headers.append("Vary", "CF-IPCountry, Sec-GPC, Cookie");
   if (invitePage || emailPage) response.headers.set("Referrer-Policy", "no-referrer");
   return response;
 }

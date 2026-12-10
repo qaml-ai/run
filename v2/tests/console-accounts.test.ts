@@ -24,6 +24,8 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
         OPS_REPORT_SOURCE: "live",
         VAULT_SECRET,
         CAMELFS_URL: "http://127.0.0.1:9",
+        // Freebuff postbacks go to the fake outbound below (freebuff-conversions.ts).
+        FREEBUFF_INGEST_KEY: "fbadv_test_console_accounts",
       },
       durable_objects: {
         bindings: [
@@ -40,7 +42,18 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
   );
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
+  const freebuffPosts: Array<Record<string, unknown>> = [];
+  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none",
+    outboundService: async (request: Request) => {
+      const url = new URL(request.url);
+      if (url.origin === "https://freebuff.com" && url.pathname === "/api/advertisers/conversions") {
+        freebuffPosts.push(await request.json() as Record<string, unknown>);
+        return Response.json({ accepted: true });
+      }
+      // Everything else as before (Miniflare's Request is not this process's Request class: copy it).
+      const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
+      return fetch(request.url, { method: request.method, headers: [...request.headers.entries()], body, redirect: "manual" });
+    } } as never });
   t.after(() => worker.dispose());
 
   const adminPost = async (path: string, body: unknown, includeAdmin = true) =>
@@ -112,6 +125,18 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
   assert.equal(signupRes.status, 201);
   const signup = (await signupRes.json()) as { tenantId: string; apiKey: string; email: string; created: boolean };
   assert.equal(signup.created, true);
+
+  // Freebuff: the new GitHub account's click id is reported once. The Google sign-in to the same account (an
+  // existing account) stores and sends nothing, and the password sign-up waits for its email to be verified.
+  const deadline = Date.now() + 10_000;
+  while (freebuffPosts.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  const again = await adminPost("/v2/admin/console/oauth-login", { provider: "github", emailVerified: true, externalId: "9001",
+    email: "dev@example.com", login: "devuser", name: "Dev User", freebuffClickId: "bfc_1.existing-login" });
+  assert.equal(again.status, 200);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.deepEqual(freebuffPosts, [{ clickId: "bfc_1.console-accounts-test", eventType: "signup_completed",
+    eventId: `signup_completed:${gh1.tenantId}`, occurredAt: freebuffPosts[0]?.occurredAt }]);
+  assert.match(String(freebuffPosts[0]?.occurredAt), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
   assert.equal(signup.email, "ada@example.com");
   assert.notEqual(signup.tenantId, gh1.tenantId);
 

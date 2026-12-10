@@ -45,12 +45,12 @@ export function requestCountry(request: Request): string | undefined {
 }
 
 /**
- * A click id as received, or null. Kept verbatim (it is signed): no decoding, trimming or case change. Refused when it
- * is not a string, is empty, is longer than 600 characters, or holds whitespace or control characters.
+ * A click id as received, or null. Kept verbatim (it is signed): no decoding, trimming or case change. Only printable
+ * ASCII without spaces (Freebuff's ids are ASCII), 1 to 600 characters; anything else is refused.
  */
 export function freebuffClickId(raw: unknown): string | null {
-  if (typeof raw !== "string" || raw.length === 0 || raw.length > FREEBUFF_CLICK_ID_MAX) return null;
-  return /^[^\s\p{Cc}]+$/u.test(raw) ? raw : null;
+  if (typeof raw !== "string") return null;
+  return /^[\x21-\x7E]{1,600}$/.test(raw) ? raw : null;
 }
 
 /** The configured tag id, or null when it is unset or not a tag id (so nothing odd ever lands in the page). */

@@ -23,8 +23,10 @@ export function acceptedNext(returned: string | undefined, asked: string | undef
 }
 
 function finishSignIn(accepted: string | undefined, onSignedIn: () => void) {
-  if (accepted) {
-    location.assign(accepted);
+  // A sign-in page can carry Freebuff's ad tag (ingress/console.ts). The signed-in console then loads as a new page,
+  // which the ingress serves without it, so the third-party script never runs next to the account.
+  if (accepted || document.querySelector('script[src^="https://freebuff.com/"]')) {
+    location.assign(accepted ?? "/console/");
     return;
   }
   history.replaceState(history.state, "", "/console/");
