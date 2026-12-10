@@ -8,6 +8,7 @@ import { foldAgentKey } from "../lib/agent-key-prefix.ts";
 import type { AlarmJob, AlarmJobOutcome } from "../lib/alarm-jobs.ts";
 import { INVITE_EMAIL_JOB } from "./team-invites.ts";
 import { runInviteEmailJob } from "./team-invite-email.ts";
+import { FREEBUFF_CONVERSION_JOB, runFreebuffConversions } from "../freebuff-conversions.ts";
 import { replayTeamSync, TEAM_SYNC_JOB } from "./team-members.ts";
 import { END_SESSIONS_JOB, retryAccountSessionsEnd, type SessionRotation } from "./account-sessions.ts";
 import { abuseAlarm } from "./abuse.ts";
@@ -505,6 +506,10 @@ export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutc
     return at === null ? undefined : { rescheduleAt: at };
   }
   if (job.fn === END_SESSIONS_JOB) return retryAccountSessionsEnd(t, job.payload as SessionRotation);
+  if (job.id === FREEBUFF_CONVERSION_JOB) {
+    const at = await runFreebuffConversions(t.ctx.storage.sql, t.env);
+    return at === null ? undefined : { rescheduleAt: at };
+  }
   const id=job.id as TenantAlarmJobId;
   t.runningJobs.set(id,null);
   let next:number|null;

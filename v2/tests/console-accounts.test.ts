@@ -65,6 +65,8 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
     email: "dev@example.com",
     login: "devuser",
     name: "Dev User",
+    // A Freebuff click id never changes the sign-up; without FREEBUFF_INGEST_KEY nothing is sent (freebuff.test.ts).
+    freebuffClickId: "bfc_1.console-accounts-test",
   });
   assert.equal(gh1Res.status, 200, await gh1Res.clone().text());
   const gh1 = (await gh1Res.json()) as { tenantId: string; apiKey: string; created: boolean };
@@ -86,6 +88,7 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
     externalId: "goog-sub-555",
     email: "DEV@EXAMPLE.COM",
     name: "Dev User",
+    freebuffClickId: "bfc_1.a-later-sign-in",
   });
   assert.equal(googRes.status, 200);
   const goog = (await googRes.json()) as { tenantId: string; apiKey: string; created: boolean };
@@ -104,6 +107,7 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
     email: "ada@example.com",
     password: "correct-horse-battery",
     name: "Ada Lovelace",
+    freebuffClickId: "bfc_1.password-signup",
   });
   assert.equal(signupRes.status, 201);
   const signup = (await signupRes.json()) as { tenantId: string; apiKey: string; email: string; created: boolean };

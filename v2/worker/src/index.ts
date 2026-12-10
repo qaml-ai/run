@@ -157,6 +157,7 @@ import { concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
 import type { ConsoleAccountInput } from "./tenant/accounts.ts";
 import { inviteErrorPath, isTeamInviteError } from "../../shared/team-invites.ts";
+import { freebuffClickId } from "../../shared/freebuff.ts";
 import { consoleKeyCurrent } from "./console-key.ts";
 import { acceptPendingInviteOnVerified, acceptTeamInvite, assertSessionCurrent, consoleInviteStatus, consoleTeamSession, invitedSignup, listConsoleTeams, memberSession, teamInviteToken } from "./console-teams.ts";
 import { storeIssuedKey, teamRpc, teamsEnabled } from "./teams.ts";
@@ -3144,6 +3145,7 @@ async function finishTeamSignIn(c: Context<{ Bindings: Env }>, account: SignInAc
   provider: "google" | "github" | "password"; email: string | null; oauthMigrationKeys?: () => Promise<string[]>;
   teamInvite?: string; inviteCode?: unknown; authContext?: Parameters<typeof consoleAuthContext>[0];
   signupSource?: ReturnType<typeof extractSignupSource>;
+  freebuffClickId?: string | null;
 }) {
   const env = c.env;
   let inviteError: string | undefined;
@@ -3195,7 +3197,8 @@ async function finishTeamSignIn(c: Context<{ Bindings: Env }>, account: SignInAc
         throw error;
       }
       await recordOpsTenantRegistration(env, { tenantId: pending.id, name, email, login: account.login, kind: "self_serve",
-        signIn: input.provider === "password" ? "email" : input.provider, ...(input.signupSource && { signupSource: input.signupSource }) });
+        signIn: input.provider === "password" ? "email" : input.provider, ...(input.signupSource && { signupSource: input.signupSource }),
+        ...(input.freebuffClickId && { freebuffClickId: input.freebuffClickId }) });
       if (input.provider !== "password" && matches.length) {
         try {
           await claimV1Migrations(env, { v2Tenant: pending.id, matches, fetchSelf: selfFetcher(c) });
@@ -3227,6 +3230,7 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
     signupSource?: unknown;
     ref?: unknown;
     from?: unknown;
+    freebuffClickId?: unknown;
     proof?: unknown;
   }>(c);
   const provider = body.provider === "github" || body.provider === "google" ? body.provider : null;
@@ -3258,6 +3262,8 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
   const login = typeof body.login === "string" && body.login.trim() ? body.login.trim() : email;
   const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : null;
   const signupSource = extractSignupSource(body);
+  // The ingress sends one only from a hosted deployment and an allowed country (shared/freebuff.ts).
+  const freebuffClick = freebuffClickId(body.freebuffClickId);
 
   const providerIdentity = `${provider}:${externalId}`;
   const identityKeys = [providerIdentity];
@@ -3350,7 +3356,7 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
   const saved = enabled ? await teamRpc(() => accountsStub.saveTeamSignIn(accountInput)) : await accountsStub.saveConsoleAccount(accountInput);
   if (enabled && saved.tenantId && updateAbuse) await getTenantStub(c.env, saved.tenantId).configureAbuseIdentity(abuseIdentity);
   const teamSession = enabled ? await finishTeamSignIn(c, saved, { provider, email, oauthMigrationKeys, teamInvite, signupSource,
-    inviteCode: body.inviteCode, authContext: body.authContext }) : null;
+    freebuffClickId: existing ? null : freebuffClick, inviteCode: body.inviteCode, authContext: body.authContext }) : null;
   let resolvedApiKey: string;
   if (teamSession) {
     resolvedApiKey = teamSession.apiKey;
@@ -3380,6 +3386,7 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
     email: saved.email ?? email,
     login: saved.login,
     ...(saved.created && signupSource ? { signupSource } : {}),
+    ...(!existing && saved.created && freebuffClick ? { freebuffClickId: freebuffClick } : {}),
   });
   if (!existing && saved.created) {
     recordAccountSignedUp(c.env, {
@@ -3437,6 +3444,7 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
     signupSource?: unknown;
     ref?: unknown;
     from?: unknown;
+    freebuffClickId?: unknown;
   }>(c);
   const email = normalizeConsoleEmail(body.email);
   if (!email) {
@@ -3452,6 +3460,7 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
   }
   const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 120) : null;
   const signupSource = extractSignupSource(body);
+  const freebuffClick = freebuffClickId(body.freebuffClickId);
 
   const accountsStub = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);
   const existing = await accountsStub.lookupConsoleAccount({ identityKeys: [`email:${email}`], email });
@@ -3519,6 +3528,7 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
     email: saved.email,
     login: saved.login,
     ...(signupSource ? { signupSource } : {}),
+    ...(freebuffClick ? { freebuffClickId: freebuffClick } : {}),
   });
   recordAccountSignedUp(c.env, {
     tenantId: saved.tenantId, provider: "email", credit: signupCreditOutcome(v1Excluded, signupCredits), ref: signupSource?.ref,

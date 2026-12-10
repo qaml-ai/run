@@ -274,6 +274,7 @@ export function SignUpForm({
           ...(next ? { next } : {}),
           ...(source?.ref ? { ref: source.ref } : {}),
           ...(source?.from ? { from: source.from } : {}),
+          ...(source?.bfcid ? { bfcid: source.bfcid } : {}),
         },
       });
       if (finish) await finish(result);

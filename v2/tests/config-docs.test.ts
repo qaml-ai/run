@@ -284,7 +284,7 @@ describe("example configs (wrangler.example.jsonc) match production", () => {
       assert.deepEqual(containers(ex), containers(prod), `${example}: containers differ (other than name)`);
       // Every production var an operator outside camelAI needs is in the example (camelAI-only ones are not).
       const exVars = Object.keys((ex.vars ?? {}) as object);
-      const skip = (n: string) => ["internal", "test-only"].includes(byName.get(n)?.required ?? "") || ["STRIPE_BILLING_URL", "AGENT_ADMIN_ACCESS_TEAM", "AGENT_ADMIN_ACCESS_AUD"].includes(n);
+      const skip = (n: string) => ["internal", "test-only"].includes(byName.get(n)?.required ?? "") || ["STRIPE_BILLING_URL", "AGENT_ADMIN_ACCESS_TEAM", "AGENT_ADMIN_ACCESS_AUD", "FREEBUFF_TAG_ID"].includes(n);
       const missing = Object.keys((prod.vars ?? {}) as object).filter((n) => !skip(n) && !exVars.includes(n));
       assert.deepEqual(missing, [], `${example} lacks production vars: ${missing.join(", ")}`);
     });

@@ -8,6 +8,8 @@ import { claimAndScheduleAdmissionDrainSync, executeDrainPlan, hasPendingAdmissi
 import { pruneExpiredLeases } from "./agents.ts";
 import { pruneUsageLedger, readStarterCredit } from "./ledger.ts";
 import { ensureSql, neverInitialized } from "./runtime.ts";
+import { logEvent } from "../lib/reliable.ts";
+import { FREEBUFF_CONVERSION_JOB, recordFreebuffClick } from "../freebuff-conversions.ts";
 
 export function parseAgentUsageNote(note: string): { agentKey: string; agentId: string } | null {
   const match = /^Agent (.+) \(([^()]+)\)$/.exec(note);
@@ -157,6 +159,8 @@ export async function registerOpsTenant(t: Tenant, input: {
     email?: string | null;
     login?: string | null;
     signupSource?: { ref?: string; referrer?: string } | null;
+    /** A new account's Freebuff click id (freebuff-conversions.ts); kept only when the row has none. */
+    freebuffClickId?: string | null;
     createdAt?: number;
   }): Promise<OpsRegisteredTenant> {
   ensureConsoleAccountTables(t);
@@ -223,6 +227,19 @@ export async function registerOpsTenant(t: Tenant, input: {
     createdAt,
     now,
   );
+
+  if (input.freebuffClickId) {
+    // After the account is committed, and never failing the registration: the conversion is the alarm's job.
+    try {
+      const at = recordFreebuffClick(t.ctx.storage.sql, t.env, { tenantId, clickId: input.freebuffClickId, createdAt, now });
+      if (at !== null) {
+        await t.alarmJobs.push({ id: FREEBUFF_CONVERSION_JOB, fn: FREEBUFF_CONVERSION_JOB,
+          time: Math.min(at, t.alarmJobs.dueAt(FREEBUFF_CONVERSION_JOB) ?? Infinity), retry: "retry" });
+      }
+    } catch (error) {
+      logEvent("freebuff_click_record_failed", { tenantId, error: error instanceof Error ? error.message : String(error) }, { level: "error" });
+    }
+  }
 
   let parsedSource: { ref?: string; referrer?: string } | null = null;
   if (signupSourceJson) {
