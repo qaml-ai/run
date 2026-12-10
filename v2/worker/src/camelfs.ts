@@ -49,6 +49,11 @@ function blobsUpdating(): ApiError {
   return new ApiError(503, "camelfs_updating", "This repository's storage is still updating to support blob uploads; retry in a minute");
 }
 
+/** A lineage object still on code from before shallow forks (a deferred update): it updates when it next idles. */
+function shallowForkUpdating(): ApiError {
+  return new ApiError(503, "camelfs_updating", "This repository's storage is still updating to support shallow forks; retry in a minute");
+}
+
 export interface CamelFsWriteResponse {
   commit: string;
   tree: string;
@@ -422,10 +427,23 @@ export class CamelFsClient {
       sourceRef?: string;
       targetRef?: string;
       atCommit?: string;
+      shallow?: boolean;
     },
   ): Promise<{ lineage: string; ref: string; commit: string; tree: string }> {
     if (this.nativeCloudflare) {
+      if (opts?.shallow) {
+        const { shallow: _shallow, ...rest } = opts;
+        try {
+          return await this.lineageStub(lineage).forkLineageShallow({ ...rest, tenantId: this.tenantId });
+        } catch (error) {
+          if (isMissingRpcMethod(error, "forkLineageShallow")) throw shallowForkUpdating();
+          throw error;
+        }
+      }
       return this.lineageStub(lineage).forkLineage({ ...(opts ?? {}), tenantId: this.tenantId });
+    }
+    if (opts?.shallow) {
+      throw new ApiError(501, "shallow_fork_unsupported", "Shallow forks need the Cloudflare camelFS backend");
     }
     return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/fork`, {
       lineage: "*",

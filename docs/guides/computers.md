@@ -53,4 +53,4 @@ which is the agent's camelFS repository. This page says what that workspace is; 
 
 A delegated child works on its parent's repository and branch, or on a fork with `forkRepo: true`
 ([multi-agent](multi-agent.md)). `POST /v2/agents/:idOrKey/fork` makes a new agent with a fork of the repository.
-`POST /v2/repos/:repoId/fork` forks a repository on its own.
+`POST /v2/repos/:repoId/fork` forks a repository on its own (pass `{ shallow: true }` to start from a single root commit at that tree with no history).
