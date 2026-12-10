@@ -13,7 +13,7 @@ on:
     inputs:
       ref: { description: Commit to test, type: string, required: true }
       label: { description: Name of this targeted run (artifact names), type: string, required: true }
-      jobs: { description: 'Space-separated jobs to run (checks v2-build v2-tests v2-perf terraform-provider conformance)', type: string, required: true }
+      jobs: { description: 'Space-separated jobs to run (checks v2-build v2-tests v2-perf zapier terraform-provider conformance)', type: string, required: true }
       tests: { description: Space-separated v2 test files for v2-tests (empty runs the whole suite), type: string, required: false, default: '' }
 permissions:
   contents: read
@@ -26,6 +26,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      # integrations/zapier changed (or a full run): its own small job runs. A change only there runs nothing else.
+      zapier: ${{ steps.filter.outputs.zapier }}
       # The jobs to run, space-padded (" checks v2-tests "); empty for a docs-only change.
       jobs: ${{ steps.filter.outputs.code == 'true' && format(' {0} ', inputs.label && inputs.jobs || 'checks v2-build v2-tests v2-perf terraform-provider conformance') || '' }}
       # The commit this run is compared with: the PR base, main for next (everything since the last promotion), else
@@ -38,8 +40,13 @@ jobs:
         env:
           LABEL: ${{ inputs.label }}
         run: |
-          if [[ -n "$LABEL" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+          if [[ -n "$LABEL" ]]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "zapier=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
@@ -57,12 +64,17 @@ jobs:
           echo "base=$base" >> "$GITHUB_OUTPUT"
           if [[ -z "$base" || "$base" == "0000000000000000000000000000000000000000" ]]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "zapier=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          files=$(git diff --name-only "$range" 2>/dev/null) || { echo "code=true" >> "$GITHUB_OUTPUT"; exit 0; }
+          files=$(git diff --name-only "$range" 2>/dev/null) || { echo "code=true" >> "$GITHUB_OUTPUT"; echo "zapier=true" >> "$GITHUB_OUTPUT"; exit 0; }
           if [[ -z "$files" ]]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "zapier=true" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          if grep -q '^integrations/zapier/' <<< "$files"; then
+            echo "zapier=true" >> "$GITHUB_OUTPUT"
           fi
           while IFS= read -r f; do
             [[ -z "$f" ]] && continue
@@ -75,13 +87,17 @@ jobs:
             if [[ "$f" == docs/* ]]; then
               continue
             fi
+            # The Zapier app is its own package (the zapier job): nothing else builds, tests or deploys it.
+            if [[ "$f" == integrations/zapier/* ]]; then
+              continue
+            fi
             if [[ "$f" == *.md && "/$f" != */tests/* ]]; then
               continue
             fi
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           done <<< "$files"
-          echo "Docs-only change detected; skipping heavy CI jobs."
+          echo "Docs-only (or integrations/zapier-only) change detected; skipping heavy CI jobs."
           echo "code=false" >> "$GITHUB_OUTPUT"
 
   checks:
@@ -306,6 +322,25 @@ jobs:
         env: { BASE_DIR: '${{ steps.base.outputs.dir }}' }
         run: npm run perf:budget -- ${BASE_DIR:+--base-dir "$BASE_DIR"}
 
+  # The Zapier app (integrations/zapier): its own install, typecheck, build, unit tests and schema validation, offline.
+  zapier:
+    needs: changes
+    if: needs.changes.outputs.zapier == 'true' || contains(needs.changes.outputs.jobs, ' zapier ')
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: integrations/zapier
+    steps:
+      - uses: actions/checkout@v6
+        with: { ref: '${{ inputs.ref }}' }
+      - uses: actions/setup-node@v6
+        with: { node-version: 22, cache: npm, cache-dependency-path: integrations/zapier/package-lock.json }
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+
   terraform-provider:
     needs: changes
     if: contains(needs.changes.outputs.jobs, ' terraform-provider ')
@@ -391,7 +426,7 @@ jobs:
     name: CI success
     timeout-minutes: 5
     if: always()
-    needs: [changes, checks, v2-build, v2-perf, v2-tests, onboarding, terraform-provider, conformance]
+    needs: [changes, checks, v2-build, v2-perf, v2-tests, onboarding, zapier, terraform-provider, conformance]
     runs-on: ubuntu-latest
     steps:
       # A targeted run (ci-red.yml) reports its result as an artifact for the triage to read.
