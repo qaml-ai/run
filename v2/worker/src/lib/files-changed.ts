@@ -62,6 +62,6 @@ export function boundFilesChanged(files: readonly string[] | null | undefined): 
 
 /** A run record as callers see it: `filesChanged` bounded, with its count fields (other fields as they were). */
 export function boundRunFilesChanged<T extends { filesChanged?: readonly string[] | null }>(run: T): T & Partial<BoundedFilesChanged> {
-  if (!run || typeof run !== "object" || !Array.isArray(run.filesChanged)) return run;
+  if (!run || typeof run !== "object" || !Array.isArray(run.filesChanged)) return run as T & Partial<BoundedFilesChanged>;
   return { ...run, ...boundFilesChanged(run.filesChanged) };
 }
