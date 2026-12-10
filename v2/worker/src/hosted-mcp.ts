@@ -712,7 +712,8 @@ export async function followAgentRun(
     const left = remaining();
     if (left === Infinity) return stub.getRun(targetRunId);
     try {
-      return await withTimeout(stub.getRun(targetRunId), Math.max(1, left + graceMs), "follow run: getRun");
+      // A thunk, not the call's result: an RPC promise is itself callable, and withTimeout would call it with a signal.
+      return await withTimeout(() => stub.getRun(targetRunId), Math.max(1, left + graceMs), "follow run: getRun");
     } catch (err) {
       if (err instanceof DeadlineError) return current;
       throw err;
@@ -1112,7 +1113,7 @@ function createTenantMcpServer(
     const events = await readRunEventsWithin(stub, current.id, cursor);
     if (isRunInFlight(current.status) && events.newEvents?.some((e) => TERMINAL_EVENT_TYPES.has(e.type))) {
       // Settled between the run read and the event read: report the settled run, not "running".
-      current = await withTimeout(stub.getRun(current.id), DEADLINE_READ_GRACE_MS, "poll run: getRun").catch((err: unknown) => {
+      current = await withTimeout(() => stub.getRun(current.id), DEADLINE_READ_GRACE_MS, "poll run: getRun").catch((err: unknown) => {
         if (err instanceof DeadlineError) return current;
         throw err;
       });
