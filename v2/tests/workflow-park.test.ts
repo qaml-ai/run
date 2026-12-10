@@ -4,7 +4,7 @@
  * interactive waits (`ask_human`, approvals, signed-MCP elicitation), `/waits` & `/inputs/:id` fallback.
  */
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHmac, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
@@ -26,6 +26,7 @@ import {
 } from "../worker/src/lib/codemode-park-policy.ts";
 import { intersectScopes } from "../worker/src/lib/scopes.ts";
 import type { Agent } from "../worker/src/agent/context.ts";
+import type { LiveWorkflowAttempt, WaitOutcome } from "../worker/src/agent/workflow-waits.ts";
 import type { AgentConfig } from "../worker/src/types.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
 
@@ -56,6 +57,8 @@ cfHooks.deregister();
 
 const ADMIN_SECRET = "test-admin-secret-wf-park";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
+const TOOL_IDENTITY_ISSUER = "http://127.0.0.1:9/v2";
+const toolIdentityKey = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
 
 async function until<T>(
   read: () => Promise<T>,
@@ -184,7 +187,7 @@ describe("codemode-park-policy & park primitives (unit)", () => {
       kind: "mcp_task",
       thresholdMs: 0,
     });
-    assert.deepEqual(classifyToolParkPolicy("bash"), {
+    assert.deepEqual(classifyToolParkPolicy("read"), {
       parkClass: "never",
       thresholdMs: Number.POSITIVE_INFINITY,
     });
@@ -310,7 +313,7 @@ describe("codemode-park-policy & park primitives (unit)", () => {
     );
 
     agent.activeWorkflows.add(wfId);
-    const attempt = {
+    const attempt: LiveWorkflowAttempt = {
       workflowId: wfId,
       scope,
       epoch: 1,
@@ -328,7 +331,7 @@ describe("codemode-park-policy & park primitives (unit)", () => {
     registerLiveAttempt(agent, attempt);
 
     let liveDelivered: unknown = null;
-    attempt.liveWaitResolvers.set("wait_race", (outcome) => {
+    attempt.liveWaitResolvers.set("wait_race", (outcome: WaitOutcome) => {
       liveDelivered = outcome;
     });
     const now = Date.now();
@@ -584,6 +587,8 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
       vars: {
         ADMIN_SECRET,
         VAULT_SECRET,
+        TOOL_IDENTITY_ISSUER,
+        TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
         DEFAULT_MODEL: "mock/default",
         ALLOW_MOCK_MODEL: "true",
         ALLOW_PRIVATE_TOOL_URLS: "true",
@@ -1104,7 +1109,6 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
   await t.test("11. budget preserved without double-count across park, and idle pauseOnBudget tears down VM and resumes cleanly", async () => {
     const ag = await upsertAgent("wf-budget-park", {
       builtins: ["human"],
-      workflowRoster: { definitions: [], inline: { maxWorkers: 5 } },
     });
     const start = await api("POST", "/v2/agents/wf-budget-park/workflows", {
       wait: false,
@@ -1230,5 +1234,154 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     );
     const wakes = pDone.runs.filter((r) => (r.idempotency_key ?? "").startsWith("wfwake:"));
     assert.equal(wakes.length, 1, `expected single wfwake turn, got ${JSON.stringify(wakes)}`);
+  });
+
+  await t.test("14. Hosted MCP parity (/v2/mcp): tools/list exposes list_waits, list_inputs returns workflowWaits[], list_waits filters, answer_input answers and declines workflow waits", async () => {
+    let mcpRpcId = 1;
+    const callMcp = async (method: string, params?: Record<string, unknown>) => {
+      const res = await fetch(`${baseUrl}/v2/mcp`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: mcpRpcId++, method, ...(params ? { params } : {}) }),
+      });
+      const text = await res.text();
+      assert.equal(res.status, 200, text);
+      let envelope: Record<string, unknown> | undefined;
+      for (const line of text.split(/\r?\n/)) {
+        if (!line.startsWith("data:")) continue;
+        const rawData = line.slice(5).trim();
+        if (rawData) envelope = JSON.parse(rawData) as Record<string, unknown>;
+      }
+      if (!envelope) envelope = JSON.parse(text) as Record<string, unknown>;
+      return envelope.result as Record<string, unknown>;
+    };
+
+    const callMcpTool = async (name: string, args: Record<string, unknown>) => {
+      const result = await callMcp("tools/call", { name, arguments: args });
+      const content = result.content as Array<{ text?: string }>;
+      const rawText = content?.[0]?.text ?? "";
+      return {
+        isError: result.isError === true,
+        text: rawText,
+        json: () => JSON.parse(rawText),
+      };
+    };
+
+    await callMcp("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "wf-park-mcp-test", version: "1.0.0" },
+    });
+
+    const toolsList = (await callMcp("tools/list")) as {
+      tools: Array<{ name: string; inputSchema?: { properties?: Record<string, unknown> } }>;
+    };
+    const byName = new Map(toolsList.tools.map((tool) => [tool.name, tool]));
+    assert.ok(byName.has("list_waits"), "Hosted MCP must expose list_waits");
+    assert.ok(byName.has("list_inputs"));
+    assert.ok(byName.has("answer_input"));
+    const answerProps = byName.get("answer_input")?.inputSchema?.properties ?? {};
+    assert.ok("waitId" in answerProps, "answer_input schema must accept waitId");
+    assert.ok("actor" in answerProps, "answer_input schema must accept actor");
+
+    await upsertAgent("wf-mcp-parity", {
+      builtins: ["human"],
+      tools: [
+        {
+          name: "mcp_guarded_op",
+          description: "Protected op",
+          requiresApproval: true,
+          inputSchema: { type: "object", properties: { tag: { type: "string" } } },
+          url: `${serverUrl}/tool/count`,
+        },
+      ],
+    });
+
+    // A) ask_human workflow with actor -> list_inputs + list_waits + wrong actor error + answer_input(waitId, actor)
+    const sHuman = await api("POST", "/v2/agents/wf-mcp-parity/workflows", {
+      wait: false,
+      actor: "mcp-alice",
+      code: `const r = await wf.tool("ask_human", { question: "MCP approve?" }); return r.answer;`,
+    });
+    const wfHuman = sHuman.json.workflowId as string;
+    const wHuman = (await waitParked("wf-mcp-parity", wfHuman)).waiting[0].waitId as string;
+
+    const listedInputs = await callMcpTool("list_inputs", { agent: "wf-mcp-parity" });
+    assert.equal(listedInputs.isError, false, listedInputs.text);
+    assert.equal(
+      listedInputs.json().workflowWaits.some((w: { waitId: string }) => w.waitId === wHuman),
+      true,
+      "MCP list_inputs must expose workflowWaits[]",
+    );
+
+    const listedWaiting = await callMcpTool("list_waits", {
+      agent: "wf-mcp-parity",
+      workflowId: wfHuman,
+      status: "waiting",
+    });
+    assert.equal(listedWaiting.isError, false, listedWaiting.text);
+    assert.equal(listedWaiting.json().waits.length, 1);
+    assert.equal(listedWaiting.json().waits[0].waitId, wHuman);
+    assert.equal(listedWaiting.json().waits[0].actor, "mcp-alice");
+
+    const wrongActor = await callMcpTool("answer_input", {
+      agent: "wf-mcp-parity",
+      waitId: wHuman,
+      actor: "mcp-bob",
+      answer: "nope",
+    });
+    assert.equal(wrongActor.isError, true, "wrong actor via MCP answer_input must fail");
+    assert.match(wrongActor.text, /actor/i);
+
+    const okAnswer = await callMcpTool("answer_input", {
+      agent: "wf-mcp-parity",
+      waitId: wHuman,
+      actor: "mcp-alice",
+      answer: "from-mcp",
+      wait: true,
+    });
+    assert.equal(okAnswer.isError, false, okAnswer.text);
+    assert.equal(okAnswer.json().status, "delivered");
+    const mcpHumanWorkflow =
+      okAnswer.json().workflow.status === "completed"
+        ? okAnswer.json().workflow
+        : await waitTerminal("wf-mcp-parity", wfHuman);
+    assert.equal(mcpHumanWorkflow.status, "completed");
+    assert.equal(mcpHumanWorkflow.result, "from-mcp");
+
+    const listedResolved = await callMcpTool("list_waits", {
+      agent: "wf-mcp-parity",
+      workflowId: wfHuman,
+      status: "resolved",
+    });
+    assert.equal(listedResolved.json().waits.length, 1);
+    assert.equal(listedResolved.json().waits[0].status, "resolved");
+
+    // B) Approval tool declined via MCP answer_input(!inp fallback)
+    const sDeny = await api("POST", "/v2/agents/wf-mcp-parity/workflows", {
+      wait: false,
+      code: `return await wf.tool("mcp_guarded_op", { tag: "mcp_deny" });`,
+    });
+    const wfDeny = sDeny.json.workflowId as string;
+    const wDeny = (await waitParked("wf-mcp-parity", wfDeny)).waiting[0].waitId as string;
+    const denied = await callMcpTool("answer_input", {
+      agent: "wf-mcp-parity",
+      inputId: wDeny,
+      approved: false,
+      message: "denied via mcp",
+      wait: true,
+    });
+    assert.equal(denied.isError, false, denied.text);
+    const denyDone =
+      denied.json().workflow.status === "failed"
+        ? denied.json().workflow
+        : await waitTerminal("wf-mcp-parity", wfDeny);
+    assert.equal(denyDone.status, "failed");
+    assert.equal(denyDone.error?.code, "tool_denied");
+    assert.equal(toolCounts.get("mcp_deny") ?? 0, 0);
   });
 });

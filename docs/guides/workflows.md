@@ -349,9 +349,10 @@ waiting (`status: "parked"`). Synchronous (`wait: true`) calls still fail with `
   `{ inputId, answered, answer?, approved?, declined?, expired?, message? }`. Tool approvals and signed-runtime MCP
   waits reject with `tool_denied` or `input_expired` on decline or expiry.
 - **Answering and notifications**: Pending waits appear on `record.waiting[]`, `GET /v2/agents/:idOrKey/waits`,
-  `workflowWaits[]` on `GET /v2/agents/:idOrKey/inputs`, and Hosted MCP `list_inputs`. Respond via
-  `POST /v2/agents/:idOrKey/waits/:waitId` or `POST /v2/agents/:idOrKey/inputs/:inputId` (or Hosted MCP
-  `answer_input`). Webhooks configured with `notify.webhook` receive `task.input_required` once per parked wait, and
+  `workflowWaits[]` on `GET /v2/agents/:idOrKey/inputs`, and Hosted MCP (`list_waits` with optional `workflowId` /
+  `status` filters, and `list_inputs`). Respond via `POST /v2/agents/:idOrKey/waits/:waitId`,
+  `POST /v2/agents/:idOrKey/inputs/:inputId`, or Hosted MCP `answer_input` (`inputId` or `waitId`, plus `actor` when
+  started with one). Webhooks configured with `notify.webhook` receive `task.input_required` once per parked wait, and
   resume checks re-validate caller scopes and runtime prelude compatibility (`workflow_runtime_incompatible`,
   `workflow_auth_revoked`).
 

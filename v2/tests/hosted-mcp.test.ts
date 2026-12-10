@@ -509,6 +509,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
     "task_status",
     "get_history",
     "list_inputs",
+    "list_waits",
     "answer_input",
     "abort_agent",
     "list_schedules",
