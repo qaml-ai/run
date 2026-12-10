@@ -698,6 +698,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     ...(cfg.compactOnIdle !== undefined ? { compactOnIdle: cfg.compactOnIdle } : {}),
     dreaming: cfg.dreaming,
     history: { enabled: cfg.history?.enabled !== false },
+    ...(cfg.asyncTools?.enabled ? { asyncTools: { enabled: true } } : {}),
     ...(cfg.memoryStores?.length ? { memoryStores: cfg.memoryStores } : {}),
     ...(cfg.historyStores?.length ? { historyStores: cfg.historyStores } : {}),
     ...(cfg.browser ? { browser: cfg.browser } : {}),

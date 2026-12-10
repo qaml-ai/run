@@ -173,11 +173,18 @@ export class PiAgentEngine {
   hasActiveRunningTurn(): boolean { return runTracker.hasActiveRunningTurn(engine(this)); }
   getActiveRunOverlay(runId: string): ReturnType<typeof runTracker.getActiveRunOverlay> { return runTracker.getActiveRunOverlay(engine(this), runId); }
   steerActiveRun(prompt: string, steerRunId: string, actor?: string, asyncResults?: import("@earendil-works/chord/json").JsonValue): Promise<void> { return runTracker.steerActiveRun(engine(this), prompt, steerRunId, actor, asyncResults); }
-  /** True when pi holds a submission with this operation id (it dedupes on it: a second submit writes nothing). */
-  async hasPiSubmission(operationId: string): Promise<boolean> {
+  /**
+   * Where pi has the submission with this operation id: `placed` once its input is in the transcript (placed, answered,
+   * or ended after it was placed), `withdrawn` when it ended without ever being placed (an abort withdrew it). Null:
+   * pi has no such submission.
+   */
+  async piSubmission(operationId: string): Promise<{ placed: boolean; withdrawn: boolean } | null> {
     await this.ensureStarted();
     const storage = await this.harness.storage();
-    return Boolean(await storage.submissionByRequest(ROOT_CONVERSATION_ID, operationId, BG));
+    const sub = await storage.submissionByRequest(ROOT_CONVERSATION_ID, operationId, BG);
+    if (!sub) return null;
+    const placed = (sub as { entry?: unknown }).entry !== undefined;
+    return { placed, withdrawn: !placed && sub.status === "unanswered" };
   }
   /**
    * The tool call `callId` of the run that is open now (running or waiting on an input), when the model made it in
@@ -196,6 +203,9 @@ export class PiAgentEngine {
       const page = await conv.entries({ order: "descending", minEntryId: (tracker.baselineEntryId + 1) as EntryId }, 32, cursor, BG);
       for (const entry of page.items) {
         const msg = entry.model?.[0];
+        // Newest first: a call's result comes after it, so a call seen with a result has finished (denied, failed,
+        // answered or run): it takes no early answer.
+        if (msg?.role === "toolResult" && (msg as { toolCallId?: unknown }).toolCallId === callId) return null;
         if (!msg || msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
         for (const block of msg.content) {
           if (block.type === "toolCall" && block.id === callId) return { runId: tracker.runId, toolName: block.name };

@@ -22,7 +22,7 @@ import { assertPlatformModelPriced, calculateVmCostUsd, assertModelCostResolved,
 import { type ActiveRunTracker, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
 import { updateRepoCommit } from "./engine-extensions.ts";
 import { pinLegacyModel } from "./engine-models.ts";
-import { getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
+import { getOrRehydrateActiveTracker, persistTrackerProgress, routeFollowOnUsage, trackBillingWork } from "./engine-run-tracker.ts";
 
 // Mirrors camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S (PROXY_MAX 20 min - 30 s grace): a command can never run longer, so a lease never needs more.
 export const MAX_COMMAND_LEASE_TIMEOUT_S = 1170;
@@ -587,6 +587,20 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
     return;
   }
   const cfg = t.host.getConfig();
+  // A response of the pi run an async steer started at this run's final boundary, while this run finishes: it is
+  // the adopted run's (pi/engine-run-tracker.ts prepareAsyncAdoption), not this one's.
+  const followOn = routeFollowOnUsage(tracker, ev.taskId);
+  if (followOn) {
+    followOn.inputTokens += ev.inputTokens;
+    followOn.outputTokens += ev.outputTokens;
+    followOn.cacheReadTokens = (followOn.cacheReadTokens ?? 0) + ev.cacheReadTokens;
+    if (ev.cacheWriteTokens) followOn.cacheWriteTokens = (followOn.cacheWriteTokens ?? 0) + ev.cacheWriteTokens;
+    followOn.costUsd = Number((followOn.costUsd + ev.costUsd).toFixed(8));
+    if ((ev.costPending || ev.costUnknown) && !followOn.byok) {
+      await owePendingCost(t, cfg, ev, `${tracker.adoptRunId}:${ev.taskId}${response}`, tracker.actor);
+    }
+    return;
+  }
   renewConcurrencySlotIfDue(t, tracker);
   tracker.usage.inputTokens += ev.inputTokens;
   tracker.usage.outputTokens += ev.outputTokens;

@@ -14,6 +14,7 @@ import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
 import { PARENT_NOTIFY_SCHEMA } from "../pi/parent-notify-outbox.ts";
 import { ASYNC_TOOL_CALLS_DDL, closeOpenCalls, openCallToolNames } from "../pi/async-tool-calls.ts";
+import { asyncCallsExist, settleAsyncDeliveries } from "./async-tools.ts";
 import { PiAgentEngine } from "../pi/agent-engine.ts";
 import { hasRunningVerification } from "../pi/engine-verify.ts";
 import { ensureRunSettlementColumn, SETTLEMENT_OUTBOX_SCHEMA } from "../pi/settlement-outbox.ts";
@@ -110,8 +111,14 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
           }
         }
       },
+      asyncToolCallsExist: () => asyncCallsExist(t),
+      noteAsyncToolCall: () => {
+        t.mayHaveAsyncToolCalls = true;
+      },
       onRunSettled: (runId) => {
         if (t.destroying || !t.sqlReady) return;
+        // Async results the run's input carried are marked delivered (the sweep is the durable path; this is eager).
+        if (asyncCallsExist(t)) t.ctx.waitUntil(settleAsyncDeliveries(t, { sweep: false }).catch(() => {}));
         // The object stays resident while the agent's VM does (agent/maintenance.ts KEEP_RESIDENT_JOB).
         scheduleKeepResident(t);
         t.ensurePiEngine().harness.noteRunSettled();
@@ -524,10 +531,9 @@ export function writeConfig(t: Agent, cfg: AgentConfig): void {
   const now = Math.max(Date.now(), (t.cachedConfig?.updatedAt ?? 0) + 1);
   const normalized: AgentConfig = { ...cfg, engine: "pi", updatedAt: now };
   // An async client tool call whose tool this config removes (or makes no longer a client tool) is closed: the model
-  // reads "stopped before it finished" on its next run. Only agents that have had async tools on can hold such calls.
-  const previous = t.cachedConfig ?? t.readConfigOrNull();
-  if (previous?.asyncTools?.enabled || normalized.asyncTools?.enabled) {
-    const clientTools = new Set((normalized.tools ?? []).filter((tool) => tool.client).map((tool) => tool.name));
+  // reads "stopped before it finished" on its next run. Whatever the flag says now: only rows decide.
+  if (asyncCallsExist(t)) {
+    const clientTools = new Set((normalized.tools ?? []).filter((tool) => tool.client && !tool.url).map((tool) => tool.name));
     const removed = openCallToolNames(t.ctx.storage.sql).filter((name) => !clientTools.has(name));
     if (removed.length > 0) closeOpenCalls(t.ctx.storage.sql, "tool_removed", removed, now);
   }

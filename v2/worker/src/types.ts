@@ -670,6 +670,8 @@ export interface AgentUpsertInput {
   dreaming?: Partial<DreamingConfig>;
   /** `{ enabled: false }` opts the agent out of the history tools; `{ enabled: true }` or `null` is the default (on). */
   history?: { enabled?: boolean } | null;
+  /** `{ enabled: true }` makes client custom tools async (see `AgentConfig.asyncTools`); `{ enabled: false }` or `null` turns it off. */
+  asyncTools?: { enabled: boolean } | null;
   /** `{ provider: "cloudflare", engine?: "kitesurf" | "chromium" }` or `{ provider: "cdp" }`; `null` clears it. */
   browser?: BrowserConfig | null;
   /** `{ provider?, fallback? }` for web_search; `null` clears it. */

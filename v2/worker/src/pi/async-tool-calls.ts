@@ -121,13 +121,13 @@ export function markEarlyDelivered(sql: SqlStorage, callId: string, now = Date.n
 
 /**
  * Close open calls: they become answered with `ASYNC_STOPPED_TEXT` and wait for the next run's prompt (no run is
- * started for them). With `toolNames`, only calls of those tools. An early answer whose `execute` never ran (the
- * run was stopped first) is handed to the next run's prompt too.
+ * started for them). With `toolNames`, only calls of those tools. On an interrupt, an early answer whose `execute`
+ * never ran is closed too, without delivery: the call never ran, so its result must not reach the model.
  */
 export function closeOpenCalls(sql: SqlStorage, reason: "interrupt" | "tool_removed", toolNames?: readonly string[], now = Date.now()): number {
+  if (toolNames && toolNames.length === 0) return 0;
   const stopped = JSON.stringify({ answer: { is_error: true, error: ASYNC_STOPPED_TEXT } });
   const filter = toolNames ? ` AND tool_name IN (${toolNames.map((_, i) => `?${i + 4}`).join(", ")})` : "";
-  if (toolNames && toolNames.length === 0) return 0;
   const res = sql.exec(
     `UPDATE async_tool_calls SET status = 'answered', closed_by = ?1, result_json = ?2, updated_at = ?3
        WHERE status = 'open'${filter}`,
@@ -135,11 +135,28 @@ export function closeOpenCalls(sql: SqlStorage, reason: "interrupt" | "tool_remo
   );
   if (reason === "interrupt") {
     sql.exec(
-      `UPDATE async_tool_calls SET delivery_key = NULL, updated_at = ?1 WHERE status = 'answered' AND delivery_key = ?2`,
+      `UPDATE async_tool_calls SET status = 'delivered', updated_at = ?1 WHERE status = 'answered' AND delivery_key = ?2`,
       now, EARLY_KEY,
     );
   }
   return res.rowsWritten;
+}
+
+/**
+ * A context reset: the calls leave the model's context, so nothing about them is delivered. Open calls are closed
+ * (a later answer is ignored), and answered results no delivery holds are dropped. Batches already in flight finish.
+ */
+export function closeForReset(sql: SqlStorage, now = Date.now()): void {
+  const stopped = JSON.stringify({ answer: { is_error: true, error: ASYNC_STOPPED_TEXT } });
+  sql.exec(
+    `UPDATE async_tool_calls SET status = 'delivered', closed_by = 'interrupt', result_json = ?1, updated_at = ?2 WHERE status = 'open'`,
+    stopped, now,
+  );
+  sql.exec(
+    `UPDATE async_tool_calls SET status = 'delivered', updated_at = ?1
+       WHERE status = 'answered' AND (delivery_key IS NULL OR delivery_key = ?2)`,
+    now, EARLY_KEY,
+  );
 }
 
 /** Open calls (any tool), for the config update that removes tools. */
@@ -150,19 +167,82 @@ export function openCallToolNames(sql: SqlStorage): string[] {
     .map((r) => r.tool_name);
 }
 
-/** Stamp every answered row no delivery holds with a new key, and return the batch (null: nothing to deliver). */
-export function claimForDelivery(sql: SqlStorage, key: string, now = Date.now()): AsyncToolCallRow[] | null {
-  const res = sql.exec(
-    `UPDATE async_tool_calls SET delivery_key = ?1, updated_at = ?2 WHERE status = 'answered' AND delivery_key IS NULL`,
-    key, now,
-  );
-  if (res.rowsWritten === 0) return null;
-  return rowsForKey(sql, key);
+/**
+ * The most result bytes one delivery (one input, one `runs.prompt`) carries. A result is at most
+ * MAX_PARKED_RESULT_BYTES (1 MB), and the input's text lives in a `runs.prompt` value and a pi entry, each in one
+ * SQLite value (2 MiB at most): 1 MB of results leaves room for the user's own text. The first result of a batch is
+ * always taken (it is at most 1 MB itself); the rest wait for the next batch.
+ */
+export const ASYNC_BATCH_MAX_BYTES = 1_000_000;
+
+export function utf8Bytes(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
 }
 
-/** In a new run's insert transaction: the answered rows no delivery holds go into that run's prompt. */
-export function takeForRun(sql: SqlStorage, runId: string, now = Date.now()): AsyncToolCallRow[] {
-  return claimForDelivery(sql, RUN_KEY_PREFIX + runId, now) ?? [];
+/** Who a result belongs to: the actor and key scope of the run that made the call. */
+export type AsyncOwner = { actor: string | null; keyScope: string | null };
+
+type ClaimRow = { call_id: string; result_json: string | null; actor: string | null; key_scope: string | null };
+
+function claim(sql: SqlStorage, key: string, owner: AsyncOwner | null, now: number): { rows: AsyncToolCallRow[]; owner: AsyncOwner } | null {
+  const candidates = sql
+    .exec<ClaimRow>(
+      `SELECT c.call_id, c.result_json, r.actor AS actor, r.billing_key_scope AS key_scope
+         FROM async_tool_calls c LEFT JOIN runs r ON r.id = c.run_id
+         WHERE c.status = 'answered' AND c.delivery_key IS NULL
+         ORDER BY c.updated_at, c.rowid`,
+    )
+    .toArray();
+  const first = owner ?? (candidates[0] ? { actor: candidates[0].actor, keyScope: candidates[0].key_scope } : null);
+  if (!first) return null;
+  const ids: string[] = [];
+  let bytes = 0;
+  for (const c of candidates) {
+    // One actor and key scope per delivery: a result never reaches another actor's turn or another scope's keys.
+    if (c.actor !== first.actor || c.key_scope !== first.keyScope) continue;
+    const size = utf8Bytes(c.result_json ?? "");
+    if (ids.length > 0 && bytes + size > ASYNC_BATCH_MAX_BYTES) break;
+    ids.push(c.call_id);
+    bytes += size;
+  }
+  if (ids.length === 0) return null;
+  for (const id of ids) {
+    sql.exec(
+      `UPDATE async_tool_calls SET delivery_key = ?1, updated_at = ?2 WHERE call_id = ?3 AND status = 'answered' AND delivery_key IS NULL`,
+      key, now, id,
+    );
+  }
+  return { rows: rowsForKey(sql, key), owner: first };
+}
+
+/**
+ * Stamp the oldest answered rows no delivery holds, of one owner and within ASYNC_BATCH_MAX_BYTES, with a new key,
+ * and return the batch and its owner (null: nothing to deliver).
+ */
+export function claimForDelivery(sql: SqlStorage, key: string, now = Date.now()): { rows: AsyncToolCallRow[]; owner: AsyncOwner } | null {
+  return claim(sql, key, null, now);
+}
+
+/** In a new run's insert transaction: the answered rows of the run's own actor and key scope go into its prompt. */
+export function takeForRun(sql: SqlStorage, runId: string, owner: AsyncOwner, now = Date.now()): AsyncToolCallRow[] {
+  return claim(sql, RUN_KEY_PREFIX + runId, owner, now)?.rows ?? [];
+}
+
+/** Touch a batch so the sweep looks at it again only after ASYNC_DELIVERY_RETRY_MS. */
+export function touchKey(sql: SqlStorage, key: string, now = Date.now()): void {
+  sql.exec(`UPDATE async_tool_calls SET updated_at = ?2 WHERE delivery_key = ?1 AND status = 'answered'`, key, now);
+}
+
+/** The owner of a batch: the actor and key scope of the run that made its first call. */
+export function ownerOfKey(sql: SqlStorage, key: string): AsyncOwner {
+  const row = sql
+    .exec<{ actor: string | null; key_scope: string | null }>(
+      `SELECT r.actor AS actor, r.billing_key_scope AS key_scope FROM async_tool_calls c LEFT JOIN runs r ON r.id = c.run_id
+         WHERE c.delivery_key = ?1 ORDER BY c.updated_at, c.rowid LIMIT 1`,
+      key,
+    )
+    .toArray()[0];
+  return { actor: row?.actor ?? null, keyScope: row?.key_scope ?? null };
 }
 
 export function rowsForKey(sql: SqlStorage, key: string): AsyncToolCallRow[] {

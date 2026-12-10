@@ -611,16 +611,15 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
             });
           }
           if (spec.client) {
-            // Async client tools (pi/async-tool-calls.ts): the mode is fixed at the call's first execute (a memo, and
-            // then the call's row), so a config change while the client runs it cannot switch it. A call that parked
-            // (sync mode) wakes with `api.wake`; an async call never parks. With the flag off and no row, the call
-            // takes the synchronous path below and nothing is read from or written to pi here.
+            // Async client tools (pi/async-tool-calls.ts): the call's row fixes its mode, so a config change while the
+            // client runs it cannot switch it. A call that parked (sync mode) wakes with `api.wake` and stays sync; an
+            // async call never parks. With the flag off on an agent with no async rows, nothing more is read here.
             const sql = host.ctx.storage.sql;
-            let asyncMode = readCall(sql, api.callId) !== null;
-            if (!asyncMode && !api.wake && curCfg.asyncTools?.enabled === true) {
-              asyncMode = (await api.memo<boolean>(`client_tool.async:${api.callId}`, true, context)) === true;
-            }
+            const asyncMode =
+              (host.asyncToolCallsExist?.() === true && readCall(sql, api.callId) !== null) ||
+              (!api.wake && curCfg.asyncTools?.enabled === true);
             if (asyncMode) {
+              host.noteAsyncToolCall?.();
               const row = openCall(sql, { callId: api.callId, runId, toolName: spec.name });
               if (row.delivery_key === EARLY_KEY && row.result_json) {
                 // The client answered before this ran: its answer is the call's result, with no "running" step.
@@ -1107,7 +1106,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
             "async_tools",
             async () => {
               const cur = t.host.readConfigOrNull();
-              return cur?.asyncTools?.enabled && (cur.tools ?? []).some((tool) => tool.client) ? ASYNC_TOOLS_PROMPT_SECTION : undefined;
+              return cur?.asyncTools?.enabled && (cur.tools ?? []).some((tool) => tool.client && !tool.url) ? ASYNC_TOOLS_PROMPT_SECTION : undefined;
             },
             { tag: false },
           ),
