@@ -109,12 +109,12 @@ async function sealGitHubRepoTokens(t: Agent, merged: AgentConfig, existing: Age
       if (changed()) throw new ApiError(409, "agent_busy", "The agent's config changed while this request was prepared; retry the request");
       t.ctx.storage.sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, '1')", GITHUB_TOKENS_WRITTEN_KV);
       await withTimeout(async (signal) => {
-        for (const { id, token, credential } of plan.tokens) {
+        for (const { id, token, credential, readOnly, repoUrl } of plan.tokens) {
           // Past the deadline nothing more is written: no write happens outside the block.
           if (signal.aborted) return;
           // Recorded before the write, so the rollback also covers a write in flight at the deadline.
           if (!known.has(id)) written.push(id);
-          await storeGitHubToken(t.env, tenant, merged.tenantId, merged.id, id, token, credential);
+          await storeGitHubToken(t.env, tenant, merged.tenantId, merged.id, id, token, credential, readOnly ? { readOnly: true, repoUrl } : undefined);
         }
       }, SEAL_TIMEOUT_MS, "seal GitHub tokens").catch((err: unknown) => {
         // At most the one write in flight lands late: a new id is unreferenced (no config binds it) and goes with the

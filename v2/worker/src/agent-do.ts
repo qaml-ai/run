@@ -111,6 +111,8 @@ export class AgentDO extends DurableObject<Env> {
   githubReposVersion(): 1 { return 1; }
   /** 1: this code takes `githubRepos[].credential` references (older code would store such a repo without a token). */
   githubRepoCredentialsVersion(): 1 { return 1; }
+  /** 1: this code isolates `githubRepos[].readOnly` tokens and omits `GH_TOKEN`. */
+  githubRepoReadOnlyVersion(): 1 { return 1; }
   runWorkspaceSetup(steps: WorkspaceSetupStep[]): Promise<{ version: 1; results: WorkspaceSetupResult[] }> { return workspace.runWorkspaceSetup(agent(this), steps); }
   workspaceGitArtifact(input: GitArtifactInput): Promise<{ version: 1; exitCode: number | null; stdout: string; stderr: string }> { return workspace.workspaceGitArtifact(agent(this), input); }
 

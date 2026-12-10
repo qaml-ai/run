@@ -295,8 +295,13 @@ older grants and unused codes that predate the change and have no account ID.
   `{ slug, title, description, model, builtins, instructions, outputSchema }`. `camelrun/coder` (default model
   `azure/gpt-6.2-sol`, builtins `files` and `bash`) works on a new branch `camelrun/<task>`, follows the repository's
   `AGENTS.md`/`CLAUDE.md`, runs its tests, commits, pushes, opens a pull request with `gh`, and answers
-  `{ prUrl, branch, summary, testsPassed }`. Hosted MCP's `delegate_task` uses it; through the API, put its fields on
+  `{ prUrl, branch, summary, testsPassed }`. `camelrun/coder-patch` is the patch-only variant: works in a read-only
+  clone without pushing or opening a PR, commits locally, and answers `{ branch, head, base, summary, testsPassed }`.
+  Hosted MCP's `delegate_task` and `POST /v2/coding-tasks` use them; through `/v2/agents`, put its fields on
   `PUT /v2/agents/:key` (with `githubRepos`) and send each task with its `outputSchema`. Needs `agent:read`.
+- `POST /v2/coding-tasks` (scopes `agent:admin` and `agent:run`, tenant API key): `{ repo, task (or prompt), mode?: "pr" | "patch", budgetUsd?, model?, preset?, credential?, notify?, requestId?, wait?, waitSeconds? }` -> `202` (`200` on `requestId` retry or settled wait; `wait: true` / `waitSeconds` is capped at `45` s and returns `202` if still running at the deadline) with `{ taskId, agentKey, runId, status, done, mode, branch, repo, preset, budgetUsd, ... }`.
+  - Default `mode: "pr"` reuses `coder-<owner>--<name>` with `camelrun/coder` and requires a stored GitHub credential (`404 github_credential_not_found` otherwise).
+  - `mode: "patch"` reuses `patch-<owner>--<name>` with `camelrun/coder-patch` and a `readOnly: true` clone (no stored credential needed for public GitHub repositories; private repositories resolve a stored credential read-only for git clone/fetch only, never setting `GH_TOKEN`/`GITHUB_TOKEN` and setting `remote.origin.pushurl = disabled://push-disabled`; if GitHub's visibility probe fails transiently and no stored credential exists, returns `503 github_probe_unavailable`). Answers `{ branch, head, base, summary, testsPassed }` (no `prUrl`); retrieve changes via `GET /v2/agents/:key/runs/:runId/artifacts` (`kind=patch|diff`). Invalid `mode` returns `400 invalid_coding_mode`.
 
 ### Domain Skills (`/v2/skills`)
 Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs follow `^[a-z0-9][a-z0-9/_-]{0,127}$` (supports flat slugs like `sql-storage` and slash-namespaced slugs like `camel-bots/sql-storage`; no `..`, no leading/trailing `/`). Each skill is capped at 512 KiB total across `markdown` (`SKILL.md`) and up to 50 relative reference files in `files`.
@@ -530,11 +535,14 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     browser_session_limit`, naming the limit. A session's engine is fixed when it
     opens; what Kitesurf cannot do is `browser_engine_unsupported`, never a switch to Chromium. Kitesurf sessions need
     the deployment's `BROWSER_RUN_ACCOUNT_ID` and secret `BROWSER_RUN_API_TOKEN`.
-  - `githubRepos: [{ url, token?, credential?, mountPath?, checkout? }]` (at most 16; `null` or `[]` detaches them all; omitted:
+  - `githubRepos: [{ url, token?, credential?, mountPath?, checkout?, readOnly? }]` (at most 16; `null` or `[]` detaches them all; omitted:
     unchanged) clones GitHub repositories into the agent's workspace, as Claude Managed Agents' `github_repository`
     session resources do (one implementation, `lib/github-repos.ts`). `url` is `https://github.com/<owner>/<repo>`
     without `.git`; `mountPath` is a directory under `/workspace` (default `/workspace/<repo>`), and mount paths may not
-    overlap; `checkout` is `{ "type": "branch", "name" }` or `{ "type": "commit", "sha" }`. Before each run the agent
+    overlap; `checkout` is `{ "type": "branch", "name" }` or `{ "type": "commit", "sha" }`. `readOnly: true` sets
+    `remote.origin.pushurl = disabled://push-disabled`, never sets `GH_TOKEN`/`GITHUB_TOKEN`, and restricts any attached
+    credential at the egress gateway to git clone/fetch (`git-upload-pack`, `HEAD`, `/objects/`) on that repository's
+    `github.com` path (blocking `git-receive-pack` and `api.github.com`). Before each run the agent
     clones what is not cloned yet, in its own sandbox, and the run waits for it; the clone is a real git clone in the
     workspace (it persists like any file) with a github.com credential helper, so `git fetch`/`push` just work. A
     failed clone is a `run_warning` event (`code: "github_clone_failed"`, `errorType`: `repository_clone_error`,

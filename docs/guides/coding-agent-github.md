@@ -118,7 +118,33 @@ curl -X PUT "$CAMELRUN_URL/v2/agents/fix-bot" \
 ## From a local coding agent (Hosted MCP)
 
 Claude Code, Codex or OpenCode, connected to camelRun's [Hosted MCP server](../../v2/docs/API_V2.md), can hand a
-repository task to the cloud and get a pull request back. Nothing runs on your laptop once the task starts.
+repository task to the cloud and either open a pull request (`mode: "pr"`, default) or get local commits back as a
+patch without pushing (`mode: "patch"`). Nothing runs on your laptop once the task starts.
+
+### Patch-only mode (no push, no token for public repos)
+
+Pass `mode: "patch"` when you do not want a pull request or push access:
+
+```
+delegate_task { repo: "acme/public-app", task: "Fix issue #42 ...", mode: "patch", budgetUsd: 1 }
+-> { taskId: "run:patch-acme--public-app:run_…", agentKey: "patch-acme--public-app", runId: "run_…",
+     status: "running", mode: "patch", branch: "camelrun/fix-issue-42-…", budgetUsd: 1 }
+```
+
+- **No token for public repos**: camelRun probes anonymous clone access; public repositories clone with no stored
+  credential (`GH_TOKEN`, `GITHUB_TOKEN`, and `CMA_GITHUB_TOKEN_*` are absent from the sandbox). Private repositories in
+  `mode: "patch"` use a stored credential (`credential`, or `github-<owner>-<repo>`, `github-<owner>`, `github`) only for
+  read-only git clone/fetch (`git-upload-pack`): pushing (`git-receive-pack`) and `api.github.com` requests are blocked
+  at the egress gateway, and `GH_TOKEN`/`GITHUB_TOKEN` are never set.
+- **Push disabled in the clone**: `remote.origin.pushurl` is set to `disabled://push-disabled`, so `git push` fails
+  locally. The agent (`camelrun/coder-patch` preset) runs tests, commits on `camelrun/<task>`, and answers
+  `{ branch, head, base, summary, testsPassed }` (no `prUrl`).
+- **Retrieve the changes**: poll `task_status { taskId, cursor }` until settled, then call
+  `task_artifacts { taskId, kind: "patch" }` (for `git am`) or `task_artifacts { taskId }` (`kind: "diff"`, for
+  `git apply`).
+- **REST**: `POST /v2/coding-tasks` accepts the same fields (`mode: "pr" | "patch"`).
+
+### Pull-request mode (default)
 
 1. **Store the token yourself**, as above: a fine-grained PAT for the one repository (Contents and Pull requests:
    Read and write), as the credential `github-<owner>-<repo>` (or `github-<owner>` for an organization, or `github`
@@ -129,7 +155,7 @@ repository task to the cloud and get a pull request back. Nothing runs on your l
    ```
    delegate_task { repo: "acme/app", task: "Fix issue #42 ...", budgetUsd: 1 }
    -> { taskId: "run:coder-acme--app:run_…", agentKey: "coder-acme--app", runId: "run_…",
-        status: "running", branch: "camelrun/fix-issue-42-…", credential: "github-acme-app", budgetUsd: 1 }
+        status: "running", mode: "pr", branch: "camelrun/fix-issue-42-…", credential: "github-acme-app", budgetUsd: 1 }
    ```
 
 3. **Check later**: `task_status { taskId, cursor }` (or `get_run`) until it is `completed`; its `output` is
@@ -158,25 +184,28 @@ have the agent commit. An agent with no git working copy answers `no_git_workspa
 
 What `delegate_task` does:
 
-- **One agent per repository**, `coder-<owner>--<repo>`, made from the `camelrun/coder` preset (`GET /v2/presets`):
-  `files` and `bash`, instructions to branch from the default branch as `camelrun/<task>`, follow `AGENTS.md` and
-  `CLAUDE.md`, run the tests, commit, push and open the PR with `gh`, and the output schema above. Its clone persists in
-  its workspace, so later tasks skip the clone; tasks on one repository run one after another.
+- **One agent per repository and mode**: `coder-<owner>--<repo>` in `mode: "pr"` (`camelrun/coder` preset,
+  `{ prUrl, branch, summary, testsPassed }`), and `patch-<owner>--<repo>` in `mode: "patch"` (`camelrun/coder-patch`
+  preset, `{ branch, head, base, summary, testsPassed }`, read-only clone). Separate agent keys ensure PR tasks' write
+  credentials and patch tasks' push-disabled clones never interfere with each other; within each mode the clone
+  persists across tasks and tasks run one after another.
 - **Model**: `azure/gpt-6.2-sol` unless `model` names another (see `list_models`).
 - **Budget**: `budgetUsd` (default $1, at most $25) is the task's (its run's) spend limit.
 - **Shared agent, unchanged by retries**: the repository's agent is reconfigured only when its model or credential
   differs, and never while another task runs on it (`409 agent_busy`: retry once it finishes, or leave `model` and
   `credential` as they are to queue behind it). `Acme/App` and `acme/app` are the same repository and agent.
 - **Credential**: `credential`, or the first of `github-<owner>-<repo>`, `github-<owner>`, `github` that exists; the
-  result names the one used. None: the task is refused before anything starts, with the command to store one.
+  result names the one used. Omitted in `mode: "patch"` for a public repo. If missing when required, the task is refused
+  before anything starts (`404 github_credential_not_found`), noting that an agent cannot store credentials, how a person
+  stores one, and that `mode: "patch"` works on public repos without a token.
 - **Waiting**: `waitSeconds` (0 to 45, default 0) waits for the task inside the call; it keeps running either way.
   `requestId` makes a retry return the same task and branch (`retried: true`), changing nothing.
 - **Notification**: `notify: { webhook }` POSTs one signed `task.completed`, `task.failed`, `task.cancelled` (or
   `task.input_required`) event to that URL; see [swarms-from-mcp.md](swarms-from-mcp.md#completion-notifications).
   `task_cancel { taskId }` stops the task; [fan_out](swarms-from-mcp.md) runs many workers in parallel.
 
-`upsert_agent` and `start_agent` take `githubRepos` (with `credential`, never `token`), `sandbox` and `network` too,
-for agents you configure yourself.
+`upsert_agent` and `start_agent` take `githubRepos` (with `credential`, never `token`, and optional `readOnly: true`),
+`sandbox` and `network` too, for agents you configure yourself.
 
 ## How the token stays out of the VM
 

@@ -13,7 +13,7 @@
  * (an echo of the request), and every request that reached "upstream" is recorded (`GET /__sandbox/upstream`).
  */
 import worker from "../../worker/src/index.ts";
-import { egressSecretsShellEnv, type EgressSecretBinding } from "../../worker/src/lib/egress-secrets.ts";
+import { egressSecretsShellEnv, githubTokenAliasEnv, type EgressSecretBinding } from "../../worker/src/lib/egress-secrets.ts";
 import { ensureChannelAgent, type ChannelAgentSource } from "../../worker/src/channels/agents.ts";
 import { getAgentStub } from "../../worker/src/agent/shared.ts";
 
@@ -79,9 +79,26 @@ async function echo(request: Request): Promise<Response> {
 
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const request = new Request(input as RequestInfo, init);
-  const host = new URL(request.url).hostname;
+  const url = new URL(request.url);
+  const host = url.hostname.toLowerCase();
   // A connection failure whose message holds the URL (as runtime fetch errors can): the gateway must not pass it on.
   if (host === "down.proxied-example.com") throw new TypeError(`fetch failed: ${request.url}`);
+  if (host === "github.com" || host === "api.github.com") {
+    if (host === "github.com" && url.pathname.endsWith("/info/refs") && !request.headers.has("authorization")) {
+      const lower = url.pathname.toLowerCase();
+      const isPrivate = lower.startsWith("/acme/private") || lower.startsWith("/other/private") || lower.startsWith("/private/");
+      if (isPrivate) return new Response("Unauthorized\n", { status: 401 });
+      return new Response("001e# service=git-upload-pack\n0000", {
+        status: 200,
+        headers: { "content-type": "application/x-git-upload-pack-advertisement" },
+      });
+    }
+    const res = await echo(request);
+    if (res.webSocket) return res;
+    const bytes = new Uint8Array(await res.clone().arrayBuffer());
+    upstream.at(-1)!.responseSha256 = await sha256Hex(bytes);
+    return res;
+  }
   if (host.endsWith(".proxied-example.com") || host.endsWith(".proxied-example.net")) {
     const res = await echo(request);
     if (res.webSocket) return res;
@@ -129,7 +146,7 @@ export default {
     }
     if (url.pathname === "/__sandbox/env") {
       const { bindings } = (await request.json()) as { bindings: EgressSecretBinding[] };
-      return Response.json(egressSecretsShellEnv(bindings));
+      return Response.json({ ...githubTokenAliasEnv(bindings), ...egressSecretsShellEnv(bindings) });
     }
     if (url.pathname === "/__sandbox/channel-agent") {
       const { source, agentKey } = (await request.json()) as { source: ChannelAgentSource; agentKey: string };

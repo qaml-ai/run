@@ -203,6 +203,8 @@ export const API_ERROR_CODES = {
   forbidden: { status: 403 },
   github_credential_hosts: { status: 400 },
   github_credential_not_found: { status: 404 },
+  /** GitHub visibility probe failed transiently in patch mode and no usable stored credential was found. */
+  github_probe_unavailable: { status: 503, retryable: true },
   history_store_member_not_found: { status: 404 },
   history_store_not_found: { status: 404 },
   fork_cross_tenant_refused: { status: 403 },
@@ -245,6 +247,7 @@ export const API_ERROR_CODES = {
   invalid_browser_engine: { status: 400 },
   invalid_callback_token: { status: 401 },
   invalid_checkpoint_ref: { status: 400 },
+  invalid_coding_mode: { status: 400 },
   invalid_credentials: { status: 400 },
   invalid_credit_ref: { status: 400 },
   invalid_cursor: { status: 400 },
