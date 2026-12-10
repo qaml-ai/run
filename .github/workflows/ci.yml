@@ -328,18 +328,28 @@ jobs:
     if: needs.changes.outputs.zapier == 'true' || contains(needs.changes.outputs.jobs, ' zapier ')
     timeout-minutes: 10
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: integrations/zapier
     steps:
       - uses: actions/checkout@v6
         with: { ref: '${{ inputs.ref }}' }
-      - uses: actions/setup-node@v6
+      # A targeted run (ci-red.yml) can check out a commit from before the app existed: nothing to test there.
+      - id: exists
+        run: |
+          if [[ -f integrations/zapier/package-lock.json ]]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "No integrations/zapier at this commit; skipping."
+          fi
+      - if: steps.exists.outputs.ok == 'true'
+        uses: actions/setup-node@v6
         with: { node-version: 22, cache: npm, cache-dependency-path: integrations/zapier/package-lock.json }
-      - run: npm ci --no-audit --no-fund
-      - run: npm run typecheck
-      - run: npm run build
-      - run: npm test
+      - if: steps.exists.outputs.ok == 'true'
+        working-directory: integrations/zapier
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm run build
+          npm test
 
   terraform-provider:
     needs: changes
