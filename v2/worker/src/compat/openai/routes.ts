@@ -2955,3 +2955,18 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
   }));
   return app;
 }
+
+/** Registered OpenAI Agents compat routes (used by mcp-parity tests). */
+export function registeredOpenAIRoutes(): Array<{ method: string; path: string }> {
+  const noop = (() => Promise.reject(new Error("unused"))) as unknown;
+  const seen = new Set<string>();
+  const out: Array<{ method: string; path: string }> = [];
+  for (const r of createOpenAICompatApp(noop as InternalFetch, { upsertKeyedAgent: noop } as DirectHandlers).routes) {
+    const path = `/openai/v1${r.path}`;
+    const key = `${r.method} ${path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ method: r.method, path });
+  }
+  return out;
+}
