@@ -320,10 +320,11 @@ catch (e) { return { ok: false, name: String((e && e.name) || "Error"), message:
 }
 
 /** The budget rules a workflow will run under, as validate reports them (no estimate: see the module comment). */
-export function workflowBudgetPlan(budgetUsd: number | undefined, required: boolean): Record<string, unknown> {
+export function workflowBudgetPlan(budgetUsd: number | undefined, required: boolean, maxUsd?: number): Record<string, unknown> {
   return {
     budgetUsd: budgetUsd ?? null,
     required,
+    ...(maxUsd !== undefined ? { maxUsd } : {}),
     pausesAtUsd: budgetUsd ?? null,
     stopsAtUsd: budgetUsd !== undefined ? Number((budgetUsd * SWARM_RUNAWAY_SPEND_FACTOR).toFixed(6)) : null,
     rule: `Spend is counted as child runs report it (nothing is reserved up front). At budgetUsd the workflow pauses (status idle, task.idle notification) until the budget is raised with POST .../resume; at ${SWARM_RUNAWAY_SPEND_FACTOR}x budgetUsd it stops (workflow_budget_exceeded).`,
