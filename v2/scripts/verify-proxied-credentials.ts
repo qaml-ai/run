@@ -160,7 +160,7 @@ echo "FILE_HITS=$(grep -rlaF "$PFX" /workspace /tmp "$HOME" 2>/dev/null | while 
 command -v sha256sum >/dev/null && echo "HASHER=ok"
 # An echo from an allowed host holds the real value (responses are not masked): kept in a shell variable (never
 # exported, never in a file or on a command line) and printed only as counts and the echoed field's SHA-256.
-jval() { grep -i "\"$1\":" | head -n1 | sed 's/^[^:]*: *"\([^"]*\)".*/\1/'; }
+jval() { grep -i "\"$1\":" | head -n1 | sed -n 's/^[[:space:]]*"[^"]*": *"\([^"]*\)".*/\1/p'; }
 shaof() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
 R=$(curl -sS -D - -H "X-Verify: $${ENV}" https://httpbin.org/headers)
 echo "ALLOWED_STATUS=$(printf '%s' "$R" | head -n1 | tr -d '\r')"
@@ -169,10 +169,15 @@ echo "ALLOWED_MARKER=$(printf '%s' "$R" | grep -c 'camelrun_masked')"
 echo "ALLOWED_PH=$(printf '%s' "$R" | grep -c 'camelrun_ph_')"
 echo "ALLOWED_ECHO_SHA=$(shaof "$(printf '%s' "$R" | jval X-Verify)")"
 R=$(curl -sS -X POST --data-raw "v=$${ENV}" https://httpbin.org/anything)
-echo "BODY_LENGTH=$(printf '%s' "$R" | jval Content-Length)"
+echo "BODY_LENGTH=$(printf '%s' "$R" | jval Content-Length | grep -oE '^[0-9]+$' | head -n1)"
 echo "BODY_ECHO_SHA=$(shaof "$(printf '%s' "$R" | jval v)")"
 R=
-echo "OTHER_BEGIN"; curl -sS -D /dev/stdout -H "X-Verify: $${ENV}" https://postman-echo.com/headers; echo; echo "OTHER_END"
+# Never "curl -D /dev/stdout": when the step's stdout is a regular file, curl reopens that path and truncates it,
+# erasing everything printed before (OTHER_BEGIN included) and failing with "(23) Failed writing received data".
+# Capture into a shell variable ("-D -" is curl's own stdout) and print it between the markers.
+O=$(curl -sS -D - -H "X-Verify: $${ENV}" https://postman-echo.com/headers 2>&1)
+echo "OTHER_BEGIN"; printf '%s\n' "$O"; echo "OTHER_END"
+O=
 for i in $(seq 1 ${n}); do curl -sS -o /dev/null -w 'T_SUB %{time_total}\n' -H "X-Verify: $${ENV}" https://httpbin.org/get; done
 for i in $(seq 1 ${n}); do curl -sS -o /dev/null -w 'T_PLAIN %{time_total}\n' -H "X-Verify: none" https://httpbin.org/get; done
 true
@@ -213,7 +218,43 @@ async function sandboxRun(value: string): Promise<string> {
   }
 }
 
-const between = (out: string, tag: string) => out.split(`${tag}_BEGIN`)[1]?.split(`${tag}_END`)[0] ?? "";
+/** The text between `<tag>_BEGIN` and `<tag>_END`, or null when either marker is missing (reported as such). */
+const between = (out: string, tag: string): string | null => {
+  const start = out.indexOf(`${tag}_BEGIN`);
+  const end = start < 0 ? -1 : out.indexOf(`${tag}_END`, start);
+  return start < 0 || end < 0 ? null : out.slice(start + `${tag}_BEGIN`.length, end);
+};
+const PLACEHOLDER = /camelrun_ph_[A-Za-z0-9_-]{43}/;
+const VERIFY_OUTPUT_KEYS = new Set(["command", "stdout", "stderr"]);
+/**
+ * A copy of parsed JSON without this script's own verify step text: `command`/`stdout`/`stderr` under any
+ * `verification` object (run reads; agent reads embed `lastRun.verification`) and in `run_verification` events
+ * (top level or under `data`). That text is ours, not a leak: the command holds the literal `camelrun_ph_` (in its
+ * `grep -c`) and the sandbox's stdout prints the placeholder on purpose (`VAR=`, the postman-echo echo), since the
+ * sandbox is meant to hold the placeholder. Real values are still scanned for in every whole response (apiTexts).
+ */
+function withoutVerifyOutput(v: unknown, strip = false): unknown {
+  if (Array.isArray(v)) return v.map((x) => withoutVerifyOutput(x));
+  if (!v || typeof v !== "object") return v;
+  const o = v as Record<string, unknown>;
+  const isVerifyEvent = o.type === "run_verification";
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(o)) {
+    if ((strip || isVerifyEvent) && VERIFY_OUTPUT_KEYS.has(k)) continue;
+    out[k] = withoutVerifyOutput(x, k === "verification" || (isVerifyEvent && k === "data"));
+  }
+  return out;
+}
+/** Whether an API response holds a full placeholder outside this script's own verify step text. */
+function holdsPlaceholder(text: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return PLACEHOLDER.test(text); // not JSON: scan it whole
+  }
+  return PLACEHOLDER.test(JSON.stringify(withoutVerifyOutput(parsed)));
+}
 const line = (out: string, name: string) => new RegExp(`^${name}=(.*)$`, "m").exec(out)?.[1]?.trim() ?? "";
 const stats = (xs: number[]) => {
   const s = [...xs].sort((a, b) => a - b);
@@ -235,8 +276,9 @@ function inspect(out: string, label: string, value: string): { bootId: string; b
   check(`${label}: httpbin.org echo has no placeholder`, line(out, "ALLOWED_PH") === "0", `ALLOWED_PH=${line(out, "ALLOWED_PH")}`);
   check(`${label}: httpbin.org response is not masked`, line(out, "ALLOWED_MARKER") === "0" && line(out, "ALLOWED_MASKED_HEADER") === "0");
   const other = between(out, "OTHER");
-  check(`${label}: postman-echo.com gets the literal placeholder back`, placeholder !== "" && other.includes(placeholder));
-  check(`${label}: postman-echo.com never got the value`, !holdsValue(other));
+  const markers = other === null ? "OTHER_BEGIN/OTHER_END marker missing from the verify output" : undefined;
+  check(`${label}: postman-echo.com gets the literal placeholder back`, other !== null && placeholder !== "" && other.includes(placeholder), markers);
+  check(`${label}: postman-echo.com never got the value`, other !== null && !holdsValue(other), markers);
   check(`${label}: no value in the sandbox's output`, !holdsValue(out));
   const length = Number(line(out, "BODY_LENGTH") || NaN);
   check(`${label}: the body went upstream with the value (length ${length})`, length === 2 + value.length, `expected ${2 + value.length}`);
@@ -283,11 +325,11 @@ try {
   for (const path of [`/v2/credentials/${CRED}`, `/v2/credentials`, `/v2/credentials/${CRED}/audit`, `/v2/agents/${AGENT}/runs`, `/v2/agents/${AGENT}/events`, `/v2/agents/${AGENT}/history`]) {
     const r = await api("GET", path);
     check(`GET ${path.replace(runTag, "*")} answered 200`, r.status === 200, `${r.status}`);
-    check(`GET ${path.replace(runTag, "*")} holds no placeholder`, !r.text.includes("camelrun_ph_"));
+    check(`GET ${path.replace(runTag, "*")} holds no placeholder`, !holdsPlaceholder(r.text));
   }
   const agentRead = await api("GET", `/v2/agents/${AGENT}`);
   check("agent read answered 200", agentRead.status === 200, `${agentRead.status}`);
-  check("agent read shows the attachment, no placeholder", agentRead.text.includes(CRED) && !agentRead.text.includes("camelrun_ph_"));
+  check("agent read shows the attachment, no placeholder", agentRead.text.includes(CRED) && !holdsPlaceholder(agentRead.text));
 } catch (err) {
   check("verification ran to the end", false, err instanceof Error ? err.message : String(err));
 } finally {

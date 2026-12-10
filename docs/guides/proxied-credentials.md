@@ -117,7 +117,7 @@ as `<disallowed>`).
 
 | Limit | Value | Why |
 |---|---|---|
-| Value | 8–8192 characters | It becomes a header value |
+| Value | 8–8192 characters | Lower bound avoids trivial values; upper bound fits a header value |
 | `allowedHosts` | 1–100 | Matched on every request that carries the placeholder |
 | Credentials per agent | 64 | Each binding is part of the VM key and the shell environment |
 | git helper hosts | 16 | Two environment variables per host |

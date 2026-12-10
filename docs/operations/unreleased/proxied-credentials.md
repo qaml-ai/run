@@ -14,7 +14,6 @@ the value puts it in the sandbox. Guide:
 - **git over HTTPS** works through `git: { username }` on an attachment.
 - **Audit.** `GET /v2/credentials/:key/audit` lists admin events. Per-request usage goes to Analytics Engine.
 - **Gateway changes for facade vault credentials too.**
-  - Responses are not masked or rewritten; the sandbox's `Accept-Encoding` is sent as it is.
   - Values are never substituted to IP addresses or to ports other than 443.
   - A host the credential does not allow keeps the placeholder before any 502.
   - Requests without a placeholder skip the vault lookup.
