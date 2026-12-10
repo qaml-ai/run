@@ -4,7 +4,6 @@
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -14,18 +13,6 @@ import { CamelRun } from "../sdk/src/index.ts";
 
 const ADMIN_SECRET = "test-admin-secret-swarm-core";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 describe("Native /v2/swarms API and builtins: ['swarm'] leader tools", () => {
   let worker: Awaited<ReturnType<typeof unstable_startWorker>> | undefined;
@@ -96,19 +83,30 @@ describe("Native /v2/swarms API and builtins: ['swarm'] leader tools", () => {
       }),
     );
 
-    const workerPort = await getFreePort();
+    // Port 0: workerd binds a kernel-assigned port atomically and worker.url reports it. A port picked by a probe and
+    // released before wrangler binds it can be handed to another listener first (miniflare's own loopback server binds
+    // port 0 in this process): the test then talked to that server, got its plain-text "403 Forbidden", and every
+    // swarm test was cancelled by the failed before hook.
     worker = await unstable_startWorker({
       config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1", port: workerPort }, logLevel: "none" },
+      dev: { persist: false, server: { hostname: "127.0.0.1", port: 0 }, logLevel: "none" },
     });
-    workerUrl = `http://127.0.0.1:${workerPort}`;
+    workerUrl = (await worker.url).origin;
     const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
+    let health = "no response";
+    let healthy = false;
+    while (!healthy && Date.now() < deadline) {
       try {
-        if ((await fetch(`${workerUrl}/healthz`)).ok) break;
-      } catch {}
+        const res = await fetch(`${workerUrl}/healthz`);
+        healthy = res.ok;
+        if (healthy) break;
+        health = `${res.status} ${(await res.text()).slice(0, 200)}`;
+      } catch (err) {
+        health = String(err);
+      }
       await new Promise((r) => setTimeout(r, 50));
     }
+    if (!healthy) throw new Error(`worker at ${workerUrl} never became healthy (last: ${health})`);
 
     const tenant = await CamelRun.createTenant({
       baseUrl: workerUrl,
