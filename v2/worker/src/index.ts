@@ -66,7 +66,7 @@ import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
 import { normalizeRunVerify, type RunVerifySpec } from "./lib/run-verify.ts";
 import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
 import { codingTaskView, getPreset, PRESETS } from "./lib/coding-task.ts";
-import { startCodingTask } from "./coding-tasks.ts";
+import { codingTaskExtras, startCodingTask } from "./coding-tasks.ts";
 import { isRunInFlight, MAX_WAIT_SECONDS, resolveWaitMs } from "./run-poll.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
@@ -810,33 +810,20 @@ app.get("/v2/presets", tenantRoute(["agent:read"], async (c) => c.json({ presets
 app.get("/v2/presets/:scope/:name", tenantRoute(["agent:read"], async (c) => c.json(getPreset(`${param(c, "scope")}/${param(c, "name")}`))));
 
 /** Waits up to `waitMs` (capped at `MAX_WAIT_SECONDS`) for a newly started coding run to settle. */
-async function waitForCodingRunCapped(
-  stub: RpcStub<AgentDO>,
-  run: RunRecord,
-  waitMs: number,
-  signal?: AbortSignal,
-): Promise<RunRecord> {
-  let current = run;
-  if (waitMs <= 0 || !isRunInFlight(current.status)) return current;
+async function waitForCodingRunCapped(stub: RpcStub<AgentDO>, run: RunRecord, waitMs: number, signal?: AbortSignal): Promise<RunRecord> {
   const deadline = Date.now() + waitMs;
-  while (isRunInFlight(current.status) && !signal?.aborted) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
+  while (waitMs > 0 && isRunInFlight(run.status) && !signal?.aborted) {
+    const left = deadline - Date.now();
+    if (left <= 0) break;
     try {
-      await sleep(Math.min(250, remaining), signal);
-    } catch {
-      if (signal?.aborted) break;
-      throw new Error("sleep aborted unexpectedly");
-    }
-    const readGrace = Math.max(500, Math.min(2_000, deadline - Date.now() + 500));
-    try {
-      current = await withTimeout(() => stub.getRun(current.id), readGrace, "coding task wait: getRun", { signal });
+      await sleep(Math.min(250, left), signal);
+      run = await withTimeout(() => stub.getRun(run.id), Math.max(500, Math.min(2_000, deadline - Date.now() + 500)), "coding wait", { signal });
     } catch (err) {
       if (err instanceof DeadlineError || signal?.aborted) break;
       throw err;
     }
   }
-  return current;
+  return run;
 }
 
 // Coding handoff (coding-tasks.ts): REST counterpart to Hosted MCP's delegate_task (pr or patch mode).
@@ -844,26 +831,17 @@ app.post("/v2/coding-tasks", tenantRoute("agent:admin", { disallowOAuth: true },
   assertTenantScope(auth, "agent:run");
   const creds = await parseRequestCredentials(c.env, c.req.raw);
   if (creds.kind !== "tenant") throw new ApiError(403, "forbidden", "A tenant API key is required");
-  const rawBody = await c.req.json().catch(() => null);
-  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
-    throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
-  }
-  const body = rawBody as Record<string, unknown>;
-  if (body.wait !== undefined && typeof body.wait !== "boolean") {
-    throw new ApiError(400, "invalid_request", "wait: must be a boolean");
-  }
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new ApiError(400, "invalid_request", "JSON object required");
+  if (body.wait !== undefined && typeof body.wait !== "boolean") throw new ApiError(400, "invalid_request", "wait: boolean");
   if (body.waitSeconds !== undefined && (typeof body.waitSeconds !== "number" || !Number.isInteger(body.waitSeconds) || body.waitSeconds < 0 || body.waitSeconds > MAX_WAIT_SECONDS)) {
-    throw new ApiError(400, "invalid_request", `waitSeconds: must be an integer from 0 to ${MAX_WAIT_SECONDS}`);
+    throw new ApiError(400, "invalid_request", `waitSeconds: 0..${MAX_WAIT_SECONDS}`);
   }
   const waitMs = resolveWaitMs({ wait: body.wait as boolean | undefined, waitSeconds: body.waitSeconds as number | undefined }, 0);
   const publicOrigin = c.env.VOICE_PUBLIC_URL?.trim().replace(/\/+$/, "") || new URL(c.req.url).origin;
   const started = await startCodingTask({
-    env: c.env,
-    ctx: c.executionCtx,
-    auth,
-    runCreds: { kind: "tenant", tenantId: creds.tenantId, tokenHash: creds.tokenHash },
-    tenantStub: getTenantStub(c.env, auth.tenantId),
-    publicOrigin,
+    env: c.env, ctx: c.executionCtx, auth, runCreds: { kind: "tenant", tenantId: creds.tenantId, tokenHash: creds.tokenHash },
+    tenantStub: getTenantStub(c.env, auth.tenantId), publicOrigin,
     upsertAgent: async ({ key, ...rest }) => {
       const { body: agent } = await upsertKeyedAgent(c.env, c.executionCtx, creds, key, rest as AgentUpsertInput);
       return { id: agent.id, key: String(agent.key), model: String(agent.model) };
@@ -871,17 +849,7 @@ app.post("/v2/coding-tasks", tenantRoute("agent:admin", { disallowOAuth: true },
   }, body);
   const run = await waitForCodingRunCapped(getAgentStub(c.env, started.agentId), started.run, waitMs, c.req.raw.signal);
   const view = codingTaskView(started.agentKey, publicRunRecord(run), { branch: started.branch, mode: started.mode });
-  const settled = !isRunInFlight(run.status);
-  return c.json({
-    ...view,
-    repo: started.repo,
-    mode: started.mode,
-    preset: started.preset,
-    budgetUsd: started.budgetUsd,
-    ...(started.model ? { model: started.model } : {}),
-    ...(started.credential ? { credential: started.credential } : {}),
-    ...(started.retried ? { retried: true } : {}),
-  }, started.retried || settled ? 200 : 202);
+  return c.json({ ...view, ...codingTaskExtras(started) }, started.retried || !isRunInFlight(run.status) ? 200 : 202);
 }));
 
 // Dockerfile to sandbox environment, without side effects: what `sandbox.dockerfile` would store, and the lines it

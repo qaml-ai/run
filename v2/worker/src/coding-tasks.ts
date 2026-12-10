@@ -76,29 +76,39 @@ export interface StartedCodingTask {
   retried: boolean;
 }
 
-const PROBE_TIMEOUT_MS = 5_000;
+/** Response metadata shared by `POST /v2/coding-tasks` and Hosted MCP's `delegate_task`. */
+export function codingTaskExtras(s: StartedCodingTask) {
+  return {
+    repo: s.repo,
+    mode: s.mode,
+    preset: s.preset,
+    budgetUsd: s.budgetUsd,
+    ...(s.model ? { model: s.model } : {}),
+    ...(s.credential ? { credential: s.credential } : {}),
+    ...(s.retried ? { retried: true } : {}),
+  };
+}
 
-/**
- * Probes whether `repo` allows anonymous git clone/fetch (`git-upload-pack`) without authentication. Returns
- * `"public"` on HTTP 200, `"auth_required"` on 401/403/404, and `"unknown"` on network or transient errors.
- */
+const PROBE_STATUSES = new Set([200, 301, 302, 307, 308, 401, 403, 404]);
+
+/** Probes whether `repo` allows anonymous git clone/fetch without auth (`public`, `auth_required`, or `unknown`). */
 export async function probePublicGitHubRepo(repo: RepoRef): Promise<GitHubRepoVisibilityProbe> {
   let url = `${repo.url}.git/info/refs?service=git-upload-pack`;
   for (let hop = 0; hop < 2; hop++) {
     try {
       const res = await fetchChecked(url, {
-        timeoutMs: PROBE_TIMEOUT_MS,
+        timeoutMs: 5_000,
         stream: true,
         label: "github repo visibility probe",
-        okStatuses: (s) => s === 200 || s === 301 || s === 302 || s === 307 || s === 308 || s === 401 || s === 403 || s === 404,
+        okStatuses: (s) => PROBE_STATUSES.has(s),
         init: { method: "GET", redirect: "manual", headers: { "User-Agent": "git/2.43.0" } },
       });
       await res.body?.cancel().catch(() => {});
       if (res.status === 200) return "public";
-      if (res.status === 401 || res.status === 403 || res.status === 404) return "auth_required";
-      const location = res.headers.get("location");
-      if (!location) return "unknown";
-      const next = new URL(location, url);
+      if (res.status >= 400) return "auth_required";
+      const loc = res.headers.get("location");
+      if (!loc) return "unknown";
+      const next = new URL(loc, url);
       if (next.protocol !== "https:" || next.hostname.toLowerCase() !== "github.com") return "unknown";
       url = next.toString();
     } catch {
@@ -108,71 +118,49 @@ export async function probePublicGitHubRepo(repo: RepoRef): Promise<GitHubRepoVi
   return "unknown";
 }
 
+const bad = (msg: string) => new ApiError(400, "invalid_request", msg);
+
+function optStr(val: unknown, name: string, max?: number): string | undefined {
+  if (val === undefined) return undefined;
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s || (max !== undefined && s.length > max)) throw bad(max ? `${name}: 1-${max} chars` : `${name}: non-empty string`);
+  return s;
+}
+
 /** Validates, resolves credentials, configures the per-repo agent, and starts a coding handoff run. */
 export async function startCodingTask(deps: StartCodingTaskDeps, raw: StartCodingTaskInput): Promise<StartedCodingTask> {
-  if (typeof raw.repo !== "string" || !raw.repo.trim()) {
-    throw new ApiError(400, "invalid_request", "repo: expected a GitHub repository as owner/name or https://github.com/owner/name");
-  }
+  if (typeof raw.repo !== "string" || !raw.repo.trim()) throw bad("repo: owner/name or GitHub URL");
   const mode = normalizeCodingMode(raw.mode);
   const notify = normalizeTaskNotify(deps.env, raw.notify);
   const rawTask = raw.task ?? raw.prompt;
-  if (rawTask !== undefined && typeof rawTask !== "string") {
-    throw new ApiError(400, "invalid_request", "task: must be a string");
-  }
+  if (rawTask !== undefined && typeof rawTask !== "string") throw bad("task: must be string");
   const task = rawTask?.trim() ?? "";
-  if (!task) throw new ApiError(400, "invalid_request", "Provide task (what to do)");
-  if (task.length > 100_000) throw new ApiError(400, "invalid_request", "task: must be at most 100,000 characters");
+  if (!task || task.length > 100_000) throw bad("task: 1-100,000 chars required");
 
   let credentialArg: string | undefined;
   if (raw.credential !== undefined) {
-    if (typeof raw.credential !== "string") throw new ApiError(400, "invalid_request", "credential: must be a stored credential's key");
-    if (looksLikeGitHubToken(raw.credential)) throw new ApiError(400, "invalid_request", GITHUB_TOKEN_AS_KEY);
-    if (!CREDENTIAL_KEY_RE.test(raw.credential)) {
-      throw new ApiError(400, "invalid_request", "credential: must be a stored credential's key (1 to 128 letters, digits, '_' and '-')");
-    }
+    if (typeof raw.credential !== "string") throw bad("credential: stored credential key");
+    if (looksLikeGitHubToken(raw.credential)) throw bad(GITHUB_TOKEN_AS_KEY);
+    if (!CREDENTIAL_KEY_RE.test(raw.credential)) throw bad("credential: 1-128 chars [A-Za-z0-9_-]");
     credentialArg = raw.credential;
   }
 
-  let requestId: string | undefined;
-  if (raw.requestId !== undefined) {
-    if (typeof raw.requestId !== "string" || !raw.requestId.trim() || raw.requestId.trim().length > 120) {
-      throw new ApiError(400, "invalid_request", "requestId: must be a string of 1-120 characters");
-    }
-    requestId = raw.requestId.trim();
-  }
-
-  let modelArg: string | undefined;
-  if (raw.model !== undefined) {
-    if (typeof raw.model !== "string" || !raw.model.trim()) {
-      throw new ApiError(400, "invalid_request", "model: must be a non-empty string");
-    }
-    modelArg = raw.model.trim();
-  }
-
-  let presetArg: string | undefined;
-  if (raw.preset !== undefined) {
-    if (typeof raw.preset !== "string" || !raw.preset.trim()) {
-      throw new ApiError(400, "invalid_request", "preset: must be a non-empty string");
-    }
-    presetArg = raw.preset;
-  }
-
-  if (raw.budgetUsd !== undefined && typeof raw.budgetUsd !== "number") {
-    throw new ApiError(400, "invalid_request", "budgetUsd: must be a positive number");
-  }
+  const requestId = optStr(raw.requestId, "requestId", 120);
+  const modelArg = optStr(raw.model, "model");
+  const presetArg = optStr(raw.preset, "preset");
+  if (raw.budgetUsd !== undefined && typeof raw.budgetUsd !== "number") throw bad("budgetUsd: positive number");
 
   const repo = parseRepoRef(raw.repo);
   const preset = resolveCodingPreset(presetArg, mode);
   const budgetUsd = delegateBudget(raw.budgetUsd as number | undefined);
 
-  // Before any credential is looked up: a caller who may not use stored credentials learns nothing about which exist.
-  // Public repositories in `mode: "patch"` (without an explicit `credential`) need no stored credential or scope.
-  if (mode === "pr" || credentialArg !== undefined) {
-    await assertMayUseStoredCredentials(deps.tenantStub, deps.auth);
-  }
+  if (mode === "pr" || credentialArg !== undefined) await assertMayUseStoredCredentials(deps.tenantStub, deps.auth);
 
   const key = await coderAgentKey(repo, mode);
   const branch = taskBranch(task, requestId);
+  const mk = (agentId: string, run: RunRecord, retried: boolean, more?: { model?: string; credential?: string }): StartedCodingTask => ({
+    agentId, agentKey: key, run, repo: repo.url, mode, preset: preset.slug, budgetUsd, branch, retried, ...more,
+  });
 
   const existing = await deps.tenantStub.resolveAgent(key);
   const existingStub: RpcStub<AgentDO> | null = existing ? getAgentStub(deps.env, existing.id) : null;
@@ -181,82 +169,41 @@ export async function startCodingTask(deps: StartCodingTaskDeps, raw: StartCodin
       if (extractApiError(err)?.status === 404) return null;
       throw err;
     });
-    if (prior) {
-      return {
-        agentId: existing!.id,
-        agentKey: key,
-        run: prior,
-        repo: repo.url,
-        mode,
-        preset: preset.slug,
-        budgetUsd,
-        branch,
-        retried: true,
-      };
-    }
+    if (prior) return mk(existing!.id, prior, true);
   }
 
   let statePromise: Promise<Awaited<ReturnType<RpcStub<AgentDO>["getState"]>> | null> | undefined;
-  const getState = () => {
-    if (!existingStub) return Promise.resolve(null);
-    statePromise ??= existingStub.getState().catch((err: unknown) => {
-      if (extractApiError(err)?.code === "agent_not_initialized") return null;
-      throw err;
-    });
-    return statePromise;
-  };
+  const getState = () => (statePromise ??= existingStub
+    ? existingStub.getState().catch((err: unknown) => (extractApiError(err)?.code === "agent_not_initialized" ? null : Promise.reject(err)))
+    : Promise.resolve(null));
 
   let credential: string | null = null;
   const tenantId = deps.auth.tenantId;
-  if (mode === "pr") {
-    const candidates = credentialArg ? [credentialArg] : githubCredentialCandidates(repo);
-    credential = await firstStoredCredential(deps.env, tenantId, deps.tenantStub, candidates);
-    if (!credential) {
-      throw new ApiError(404, "github_credential_not_found", missingGitHubCredentialMessage({
-        repoUrl: repo.url, candidates, publicOrigin: deps.publicOrigin, mode,
-      }));
-    }
-  } else if (credentialArg !== undefined) {
-    const candidates = [credentialArg];
-    credential = await firstStoredCredential(deps.env, tenantId, deps.tenantStub, candidates);
-    if (!credential) {
-      throw new ApiError(404, "github_credential_not_found", missingGitHubCredentialMessage({
-        repoUrl: repo.url, candidates, publicOrigin: deps.publicOrigin, mode,
-      }));
-    }
+  const requireCred = async (candidates: string[]) => {
+    const found = await firstStoredCredential(deps.env, tenantId, deps.tenantStub, candidates);
+    if (found) return found;
+    throw new ApiError(404, "github_credential_not_found", missingGitHubCredentialMessage({
+      repoUrl: repo.url, candidates, publicOrigin: deps.publicOrigin, mode,
+    }));
+  };
+  if (mode === "pr" || credentialArg !== undefined) {
+    credential = await requireCred(credentialArg ? [credentialArg] : githubCredentialCandidates(repo));
   } else {
     const visibility = await (deps.probePublicRepo ?? probePublicGitHubRepo)(repo);
     if (visibility === "auth_required") {
       await assertMayUseStoredCredentials(deps.tenantStub, deps.auth);
-      const candidates = githubCredentialCandidates(repo);
-      credential = await firstStoredCredential(deps.env, tenantId, deps.tenantStub, candidates);
-      if (!credential) {
-        throw new ApiError(404, "github_credential_not_found", missingGitHubCredentialMessage({
-          repoUrl: repo.url, candidates, publicOrigin: deps.publicOrigin, mode,
-        }));
-      }
+      credential = await requireCred(githubCredentialCandidates(repo));
     } else if (visibility === "unknown") {
       const existingCred = (await getState())?.githubRepos?.[0]?.credential;
-      if (existingCred) {
+      try {
         await assertMayUseStoredCredentials(deps.tenantStub, deps.auth);
-        credential = existingCred;
-      } else {
-        let mayUseCreds = false;
-        try {
-          await assertMayUseStoredCredentials(deps.tenantStub, deps.auth);
-          mayUseCreds = true;
-        } catch (err) {
-          if (extractApiError(err)?.status !== 403) throw err;
-        }
-        if (mayUseCreds) {
-          credential = await firstStoredCredential(deps.env, tenantId, deps.tenantStub, githubCredentialCandidates(repo));
-        }
-        if (!credential) {
-          throw apiError(
-            "github_probe_unavailable",
-            `Could not verify whether ${repo.url} is public (GitHub returned a transient error or timed out) and no usable stored GitHub credential was found. Retry in a moment, or pass a stored credential key.`,
-          );
-        }
+        credential = existingCred ?? await firstStoredCredential(deps.env, tenantId, deps.tenantStub, githubCredentialCandidates(repo));
+      } catch (err) {
+        if (existingCred || extractApiError(err)?.status !== 403) throw err;
+      }
+      if (!credential) {
+        throw apiError("github_probe_unavailable",
+          `Cannot verify if ${repo.url} is public (transient error or timed out) and no stored credential found; retry or pass credential.`);
       }
     }
   }
@@ -268,7 +215,7 @@ export async function startCodingTask(deps: StartCodingTaskDeps, raw: StartCodin
   if (!state || !coderAgentMatches(state, want)) {
     if (state && (state.status === "running" || state.activeRunId)) {
       throw new ApiError(409, "agent_busy",
-        `Another task is running on ${key}, and this one needs a different model or credential (${state.model} -> ${want.model}). Retry once it finishes (get_run { agent: "${key}", runId: "${state.activeRunId ?? ""}" }), or leave model and credential as they are to queue behind it.`);
+        `Busy on ${key} (${state.model} -> ${want.model}). Wait for run ${state.activeRunId ?? ""} or omit model/credential.`);
     }
     const agent = await deps.upsertAgent({ key, ...want });
     agentId = agent.id;
@@ -276,29 +223,9 @@ export async function startCodingTask(deps: StartCodingTaskDeps, raw: StartCodin
   }
 
   const run = await startPreparedRun(deps.env, deps.ctx, deps.runCreds, agentId!, {
-    ...coderRunInput({
-      task,
-      repo,
-      branch,
-      budgetUsd,
-      preset,
-      mode,
-      ...(requestId ? { requestId } : {}),
-    }),
+    ...coderRunInput({ task, repo, branch, budgetUsd, preset, mode, ...(requestId ? { requestId } : {}) }),
     ...(notify ? { notify } : {}),
   });
 
-  return {
-    agentId: agentId!,
-    agentKey: key,
-    run,
-    repo: repo.url,
-    mode,
-    preset: preset.slug,
-    budgetUsd,
-    branch,
-    model,
-    ...(credential ? { credential } : {}),
-    retried: false,
-  };
+  return mk(agentId!, run, false, { model, ...(credential ? { credential } : {}) });
 }

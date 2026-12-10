@@ -44,14 +44,18 @@ export const CODER_DEFAULT_MODEL = "azure/gpt-6.2-sol";
 export const CODER_PRESET_SLUG = "camelrun/coder";
 export const CODER_PATCH_PRESET_SLUG = "camelrun/coder-patch";
 
+const COMMON_OUTPUT = {
+  summary: { type: "string", description: "<= 5 lines: what changed and why" },
+  testsPassed: { type: ["boolean", "null"], description: "Whether tests passed, or null if unrun" },
+} as const;
+
 /** What a PR coding run answers with (its `output`). */
 export const CODER_OUTPUT_SCHEMA = {
   type: "object",
   properties: {
-    prUrl: { type: ["string", "null"], description: "The pull request's URL, or null when none was opened" },
-    branch: { type: "string", description: "The branch the change was pushed to" },
-    summary: { type: "string", description: "At most 5 lines: what changed and why" },
-    testsPassed: { type: ["boolean", "null"], description: "Whether the repository's tests passed; null when there are none or they could not run" },
+    prUrl: { type: ["string", "null"], description: "PR URL, or null" },
+    branch: { type: "string", description: "Branch pushed to" },
+    ...COMMON_OUTPUT,
   },
   required: ["prUrl", "branch", "summary", "testsPassed"],
   additionalProperties: false,
@@ -61,38 +65,38 @@ export const CODER_OUTPUT_SCHEMA = {
 export const CODER_PATCH_OUTPUT_SCHEMA = {
   type: "object",
   properties: {
-    branch: { type: "string", description: "The local branch the changes were committed to" },
-    head: { type: "string", description: "The full 40-character HEAD commit SHA on the branch" },
-    base: { type: "string", description: "The full 40-character base commit SHA the branch started from (git merge-base)" },
-    summary: { type: "string", description: "At most 5 lines: what changed and why" },
-    testsPassed: { type: ["boolean", "null"], description: "Whether the repository's tests passed; null when there are none or they could not run" },
+    branch: { type: "string", description: "Local branch" },
+    head: { type: "string", description: "HEAD SHA" },
+    base: { type: "string", description: "Base SHA" },
+    ...COMMON_OUTPUT,
   },
   required: ["branch", "head", "base", "summary", "testsPassed"],
   additionalProperties: false,
 } as const;
 
-export const CODER_INSTRUCTIONS = [
-  "You are a careful software engineer working in a GitHub repository cloned into your workspace.",
+const CODER_BASE_STEPS = [
   "For each task:",
-  "1. Start from the repository's up-to-date default branch: `git fetch origin` then `git checkout -B <branch> origin/HEAD`, with the branch name the task gives (it starts with `camelrun/`). Never commit to the default branch.",
-  "2. Read the repository's conventions first: AGENTS.md, CLAUDE.md, CONTRIBUTING.md and the README, where they exist, and follow them.",
-  "3. Make the change, small and focused on the task.",
-  "4. Run the repository's tests (or the subset that covers the change) and fix what your change broke. If there are no tests or they cannot run here, say so.",
-  "5. Commit with a clear message, `git push -u origin <branch>`, and open a pull request with `gh pr create` (title and body describing the change and how it was tested).",
-  "6. Reply with the pull request's URL and a summary of at most 5 lines.",
-  "Never print, echo or upload GH_TOKEN, GITHUB_TOKEN or any other credential variable.",
+  "1. `git fetch origin && git checkout -B <branch> origin/HEAD` (`camelrun/...`; never commit to default branch).",
+  "2. Follow AGENTS.md, CLAUDE.md, CONTRIBUTING.md, README where present.",
+  "3. Make a small, focused change.",
+  "4. Run tests covering the change and fix failures, or note if none.",
+];
+const CODER_CREDENTIAL_RULE = "Never print/upload GH_TOKEN, GITHUB_TOKEN, or credentials.";
+
+export const CODER_INSTRUCTIONS = [
+  "Careful software engineer in a GitHub repo clone:",
+  ...CODER_BASE_STEPS,
+  "5. Commit, `git push -u origin <branch>`, open PR with `gh pr create`.",
+  "6. Reply with prUrl and <= 5 lines summary.",
+  CODER_CREDENTIAL_RULE,
 ].join("\n");
 
 export const CODER_PATCH_INSTRUCTIONS = [
-  "You are a careful software engineer working in a read-only clone of a GitHub repository in your workspace.",
-  "For each task:",
-  "1. Start from the repository's up-to-date default branch: `git fetch origin` then `git checkout -B <branch> origin/HEAD`, with the branch name the task gives (it starts with `camelrun/`). Never commit to the default branch.",
-  "2. Read the repository's conventions first: AGENTS.md, CLAUDE.md, CONTRIBUTING.md and the README, where they exist, and follow them.",
-  "3. Make the change, small and focused on the task.",
-  "4. Run the repository's tests (or the subset that covers the change) and fix what your change broke. If there are no tests or they cannot run here, say so.",
-  "5. Commit your changes locally on `<branch>` with a clear message. NEVER run `git push`, `gh pr create`, or open a pull request — pushing and GitHub API writes are disabled in this mode; the caller retrieves your commits via task_artifacts.",
-  "6. Record `base` (`git merge-base origin/HEAD HEAD`) and `head` (`git rev-parse HEAD`), and reply with branch, head, base, testsPassed, and a summary of at most 5 lines.",
-  "Never print, echo or upload GH_TOKEN, GITHUB_TOKEN or any other credential variable.",
+  "Careful software engineer in a read-only repo clone:",
+  ...CODER_BASE_STEPS,
+  "5. Commit locally. NEVER run `git push` or `gh pr create` (retrieved via task_artifacts).",
+  "6. Reply with branch, head (`git rev-parse HEAD`), base (`git merge-base origin/HEAD HEAD`), testsPassed, and <= 5 lines summary.",
+  CODER_CREDENTIAL_RULE,
 ].join("\n");
 
 export interface AgentPreset {
@@ -109,7 +113,7 @@ export interface AgentPreset {
 export const CODER_PRESET: AgentPreset = {
   slug: CODER_PRESET_SLUG,
   title: "Coder",
-  description: "Works on a new branch camelrun/<task>, follows the repository's AGENTS.md/CLAUDE.md, runs its tests, commits, pushes and opens a pull request; answers {prUrl, branch, summary, testsPassed}.",
+  description: "Fixes on camelrun/<task>, runs tests, pushes and opens PR; returns {prUrl, branch, summary, testsPassed}.",
   model: CODER_DEFAULT_MODEL,
   builtins: ["files", "bash"],
   instructions: CODER_INSTRUCTIONS,
@@ -119,7 +123,7 @@ export const CODER_PRESET: AgentPreset = {
 export const CODER_PATCH_PRESET: AgentPreset = {
   slug: CODER_PATCH_PRESET_SLUG,
   title: "Coder (patch-only)",
-  description: "Works on a new local branch camelrun/<task> in a read-only clone without pushing or opening a PR, runs tests, commits locally; answers {branch, head, base, summary, testsPassed}. Retrieve changes via task_artifacts.",
+  description: "Works on camelrun/<task> read-only without push/PR; returns {branch, head, base, summary, testsPassed} for task_artifacts.",
   model: CODER_DEFAULT_MODEL,
   builtins: ["files", "bash"],
   instructions: CODER_PATCH_INSTRUCTIONS,
@@ -142,14 +146,13 @@ export function getPreset(raw: string | undefined): AgentPreset {
 /** Picks the preset for `mode` (defaulting to `camelrun/coder` for `pr` and `camelrun/coder-patch` for `patch`). */
 export function resolveCodingPreset(raw: string | undefined, mode: CodingTaskMode): AgentPreset {
   if (raw === undefined) return mode === "patch" ? CODER_PATCH_PRESET : CODER_PRESET;
-  const requested = getPreset(raw);
-  if (mode === "patch" && requested.slug === CODER_PRESET_SLUG) {
-    throw new ApiError(400, "invalid_request", `preset '${requested.slug}' is for mode: "pr" (omit preset or use '${CODER_PATCH_PRESET_SLUG}' for mode: "patch")`);
+  const p = getPreset(raw);
+  if ((mode === "patch" && p.slug === CODER_PRESET_SLUG) || (mode === "pr" && p.slug === CODER_PATCH_PRESET_SLUG)) {
+    const other = mode === "patch" ? "pr" : "patch";
+    const wantSlug = mode === "patch" ? CODER_PATCH_PRESET_SLUG : CODER_PRESET_SLUG;
+    throw new ApiError(400, "invalid_request", `preset '${p.slug}' is for mode: "${other}" (omit preset or use '${wantSlug}' for mode: "${mode}")`);
   }
-  if (mode === "pr" && requested.slug === CODER_PATCH_PRESET_SLUG) {
-    throw new ApiError(400, "invalid_request", `preset '${requested.slug}' is for mode: "patch" (omit preset or use '${CODER_PRESET_SLUG}' for mode: "pr")`);
-  }
-  return requested;
+  return p;
 }
 
 // ---- Repository ----
@@ -189,11 +192,10 @@ export function parseRepoRef(raw: string): RepoRef {
  * never share a key; a key over 80 characters ends in a hash of the mode and repository instead.
  */
 export async function coderAgentKey(repo: RepoRef, mode: CodingTaskMode = "pr"): Promise<string> {
-  const prefix = mode === "patch" ? "patch" : "coder";
-  const key = `${prefix}-${repo.owner}--${repo.name}`.toLowerCase();
+  const key = `${mode === "patch" ? "patch" : "coder"}-${repo.owner}--${repo.name}`.toLowerCase();
   if (key.length <= 80) return key;
-  const seed = mode === "patch" ? `patch:${repo.owner}/${repo.name}` : `${repo.owner}/${repo.name}`;
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(seed.toLowerCase())));
+  const seed = `${mode === "patch" ? "patch:" : ""}${repo.owner}/${repo.name}`.toLowerCase();
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(seed)));
   const hex = Array.from(digest.slice(0, 6), (b) => b.toString(16).padStart(2, "0")).join("");
   return `${key.slice(0, 67)}-${hex}`;
 }
@@ -209,10 +211,11 @@ export function missingGitHubCredentialMessage(opts: {
   mode: CodingTaskMode;
 }): string {
   const hint = githubCredentialHint(opts.candidates[0]!, opts.repoUrl, { readOnly: opts.mode === "patch" }).replaceAll("{{BASE_URL}}", opts.publicOrigin);
-  if (opts.mode === "patch") {
-    return `No stored credential holds a GitHub token for ${opts.repoUrl} (repository not found, or private; looked for ${opts.candidates.join(", ")}). Public repositories work without any token in mode: "patch"; verify the owner/name if it is public, or have a person store a read-only token if it is private. ${hint}. Then call delegate_task again.`;
-  }
-  return `No stored credential holds a GitHub token for ${opts.repoUrl} (looked for ${opts.candidates.join(", ")}). ${hint}. If this is a public repository and you do not need a pull request or push, call delegate_task with mode: "patch" (works without any GitHub token and returns changes via task_artifacts). Otherwise store the credential and call delegate_task again.`;
+  const cands = opts.candidates.join(", ");
+  const tail = opts.mode === "patch"
+    ? `(not found, or private; checked ${cands}). Public repos need no token in mode: "patch"; ${hint}`
+    : `(checked ${cands}). ${hint}. Public repository without pushing? Use mode: "patch" (no token)`;
+  return `No GitHub credential for ${opts.repoUrl} ${tail}.`;
 }
 
 /**

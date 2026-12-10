@@ -252,33 +252,26 @@ export async function storeGitHubToken(
  * are refused without opening the token.
  */
 export function githubReadOnlyRequestDenied(request: Request, url: URL, repoUrl?: string): string | null {
-  const host = url.hostname.toLowerCase().replace(/\.$/, "");
-  if (host !== "github.com") return "read-only GitHub repositories only allow git clone/fetch from github.com (API writes and PRs are disabled)";
-  if (!repoUrl) return "read-only GitHub repository URL is missing";
-  const rawPath = url.pathname;
-  if (/(\.\.|\\|\x00|%2f|%2e|%5c)/i.test(rawPath) || rawPath.includes("//")) return "read-only GitHub repositories refuse ambiguous paths";
+  const deny = (why: string) => `read-only GitHub: ${why}`;
+  if (url.hostname.toLowerCase().replace(/\.$/, "") !== "github.com") return deny("only github.com clone/fetch allowed");
+  if (!repoUrl) return deny("URL missing");
+  const p = url.pathname;
+  if (/(\.\.|\\|\x00|%2f|%2e|%5c)/i.test(p) || p.includes("//")) return deny("ambiguous path");
   const parsed = URL_RE.exec(repoUrl);
-  if (!parsed) return "read-only GitHub repository URL is invalid";
+  if (!parsed) return deny("invalid URL");
   const prefix = `/${parsed[1]}/${parsed[2]}`.toLowerCase();
-  const lower = rawPath.toLowerCase();
-  const subpath = lower.startsWith(`${prefix}.git/`)
-    ? rawPath.slice(prefix.length + 4)
-    : lower.startsWith(`${prefix}/`)
-      ? rawPath.slice(prefix.length)
-      : null;
-  if (subpath === null) return `read-only GitHub repositories only allow git clone/fetch for ${repoUrl}`;
+  const lower = p.toLowerCase();
+  const sub = lower.startsWith(`${prefix}.git/`) ? p.slice(prefix.length + 4) : lower.startsWith(`${prefix}/`) ? p.slice(prefix.length) : null;
+  if (sub === null) return deny(`limited to ${repoUrl}`);
   const method = request.method.toUpperCase();
-  if (method === "GET" && subpath === "/info/refs") {
+  if (method === "GET" && sub === "/info/refs") {
     for (const [k, v] of url.searchParams) {
-      if (k.toLowerCase() !== "service" || v !== "git-upload-pack") {
-        return "read-only GitHub repositories forbid non-upload-pack info/refs requests (pushing is disabled)";
-      }
+      if (k.toLowerCase() !== "service" || v !== "git-upload-pack") return deny("non-upload-pack info/refs disabled");
     }
     return null;
   }
-  if (method === "POST" && subpath === "/git-upload-pack") return null;
-  if (method === "GET" && (subpath === "/HEAD" || subpath.startsWith("/objects/"))) return null;
-  return `read-only GitHub repositories forbid ${method} ${subpath} (pushing and API access are disabled)`;
+  if ((method === "POST" && sub === "/git-upload-pack") || (method === "GET" && (sub === "/HEAD" || sub.startsWith("/objects/")))) return null;
+  return deny(`${method} ${sub} disabled`);
 }
 
 /**
@@ -349,26 +342,24 @@ export const EXIT_CHECKOUT = 12;
 export function cloneScript(m: GitHubMount): string {
   const helper = `!f() { test "$1" = get || return 0; echo username=x-access-token; echo "password=$${m.envName}"; }; f`;
   const branch = m.checkout?.type === "branch" ? ` --branch ${shq(m.checkout.name)}` : "";
-  const roHelper = m.readOnly && !m.hasToken ? "''" : '"$helper"';
-  const reuseHelper = m.readOnly
-    ? `  git -C "$dest" config --local --replace-all credential.helper '' && git -C "$dest" config --local --replace-all credential.https://github.com.helper ${roHelper} || exit ${EXIT_CLONE}`
-    : `  git -C "$dest" config --local --replace-all credential.helper '' && git -C "$dest" config --local --replace-all credential.https://github.com.helper "$helper" || exit ${EXIT_CLONE}`;
-  const reusePushUrl = m.readOnly
-    ? `  git -C "$dest" config --local --replace-all remote.origin.pushurl ${shq(PUSH_DISABLED_URL)} || exit ${EXIT_CLONE}`
-    : `  git -C "$dest" config --local --unset-all remote.origin.pushurl ${shq(`^${PUSH_DISABLED_URL}$`)} 2>/dev/null || true`;
+  const repo = shq(`${m.url}.git`);
+  const setCfg = (at: string, h: string) =>
+    `git ${at}config --local --replace-all credential.helper '' && git ${at}config --local --replace-all credential.https://github.com.helper ${h}`;
+  const anonClone = `git -c credential.helper= -c credential.https://github.com.helper= clone --quiet${branch} -- ${repo} "$dest"`;
+  const authClone = `git -c credential.helper= -c credential.https://github.com.helper= -c credential.https://github.com.helper="$helper" clone --quiet${branch} -- ${repo} "$dest"`;
+  const pushUrlCfg = `config --local --replace-all remote.origin.pushurl ${shq(PUSH_DISABLED_URL)}`;
+  const failClean = `{ cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`;
   const lines = [
     "export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never",
     `dest=${shq(m.mountPath)}`,
     `helper=${shq(helper)}`,
-    // A clone already there (the workspace keeps it; a repo attached again, or a fork's) is reused only if it is this
-    // repository, and its credential helper is pointed at this attachment's variable.
     `if [ -d "$dest/.git" ]; then`,
     `  have="$(git -C "$dest" config --get remote.origin.url 2>/dev/null)"`,
-    `  if [ "$have" != ${shq(`${m.url}.git`)} ] && [ "$have" != ${shq(m.url)} ]; then echo "$dest already holds another repository" >&2; exit ${EXIT_NOT_EMPTY}; fi`,
-    // --replace-all: a config that has several values for either key (git config --add) is rewritten, not refused.
-    // The requested `checkout` is not applied to a reused clone (its branch is the agent's to change with git).
-    reuseHelper,
-    reusePushUrl,
+    `  if [ "$have" != ${repo} ] && [ "$have" != ${shq(m.url)} ]; then echo "$dest already holds another repository" >&2; exit ${EXIT_NOT_EMPTY}; fi`,
+    `  ${setCfg('-C "$dest" ', m.readOnly && !m.hasToken ? "''" : '"$helper"')} || exit ${EXIT_CLONE}`,
+    m.readOnly
+      ? `  git -C "$dest" ${pushUrlCfg} || exit ${EXIT_CLONE}`
+      : `  git -C "$dest" config --local --unset-all remote.origin.pushurl ${shq(`^${PUSH_DISABLED_URL}$`)} 2>/dev/null || true`,
     `  [ -n "$(git -C "$dest" config user.name | tr -d '[:space:]')" ] || git -C "$dest" config --local user.name ${shq(DEFAULT_COMMIT_NAME)} || exit ${EXIT_CLONE}`,
     `  [ -n "$(git -C "$dest" config user.email | tr -d '[:space:]')" ] || git -C "$dest" config --local user.email ${shq(DEFAULT_COMMIT_EMAIL)} || exit ${EXIT_CLONE}`,
     `  echo "${REUSED_CLONE_MARKER} $dest"; exit 0`,
@@ -376,43 +367,22 @@ export function cloneScript(m: GitHubMount): string {
     `if [ -e "$dest" ] && [ -n "$(ls -A "$dest" 2>/dev/null)" ]; then echo "$dest already exists and is not empty" >&2; exit ${EXIT_NOT_EMPTY}; fi`,
     `mkdir -p "$(dirname "$dest")" || exit ${EXIT_CLONE}`,
   ];
-  if (m.readOnly) {
-    if (m.hasToken) {
-      lines.push(
-        "used_auth=0",
-        `if ! git -c credential.helper= -c credential.https://github.com.helper= clone --quiet${branch} -- ${shq(`${m.url}.git`)} "$dest" 2>/dev/null; then`,
-        `  rm -rf "$dest"`,
-        "  used_auth=1",
-        `  git -c credential.helper= -c credential.https://github.com.helper= -c credential.https://github.com.helper="$helper" clone --quiet${branch} -- ${shq(`${m.url}.git`)} "$dest" || { rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
-        "fi",
-        `cd "$dest" || exit ${EXIT_CLONE}`,
-        `if [ "$used_auth" = 1 ]; then`,
-        `  git config --local --replace-all credential.helper '' && git config --local --replace-all credential.https://github.com.helper "$helper" || { cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
-        "else",
-        `  git config --local --replace-all credential.helper '' && git config --local --replace-all credential.https://github.com.helper '' || { cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
-        "fi",
-      );
-    } else {
-      lines.push(
-        `git -c credential.helper= -c credential.https://github.com.helper= clone --quiet${branch} -- ${shq(`${m.url}.git`)} "$dest" || { rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
-        `cd "$dest" || exit ${EXIT_CLONE}`,
-        `git config --local --replace-all credential.helper '' && git config --local --replace-all credential.https://github.com.helper '' || { cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
-      );
-    }
+  const pushCfg = m.readOnly ? `git config --local --replace-all remote.origin.pushurl ${shq(PUSH_DISABLED_URL)} || ${failClean}` : "";
+  if (m.readOnly && m.hasToken) {
     lines.push(
-      `git config --local --replace-all remote.origin.pushurl ${shq(PUSH_DISABLED_URL)} || { cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
+      "used_auth=0",
+      `if ! ${anonClone} 2>/dev/null; then rm -rf "$dest"; used_auth=1; ${authClone} || { rm -rf "$dest"; exit ${EXIT_CLONE}; }; fi`,
+      `cd "$dest" || exit ${EXIT_CLONE}`,
+      `if [ "$used_auth" = 1 ]; then ${setCfg("", '"$helper"')}; else ${setCfg("", "''")}; fi || ${failClean}`,
     );
   } else {
-    const clone = m.hasToken
-      ? `git -c credential.helper= -c credential.https://github.com.helper= -c credential.https://github.com.helper="$helper" clone --quiet${branch} -- ${shq(`${m.url}.git`)} "$dest"`
-      : `git -c credential.helper= -c credential.https://github.com.helper= clone --quiet${branch} -- ${shq(`${m.url}.git`)} "$dest"`;
     lines.push(
-      `${clone} || { rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
+      `${m.hasToken && !m.readOnly ? authClone : anonClone} || { rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
       `cd "$dest" || exit ${EXIT_CLONE}`,
-      // Later fetches and pushes: only this helper, for github.com.
-      `git config --local --replace-all credential.helper '' && git config --local --replace-all credential.https://github.com.helper "$helper" || { cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`,
+      `${setCfg("", m.readOnly ? "''" : '"$helper"')} || ${failClean}`,
     );
   }
+  if (pushCfg) lines.push(pushCfg);
   lines.push(
     // A plain `git commit` works: a default identity in the clone only, when none is configured anywhere.
     // (Local config beats --global: to change it later, set it in the clone, with -c, or GIT_AUTHOR_*/GIT_COMMITTER_*.)
@@ -475,13 +445,11 @@ export function githubNote(mounts: GitHubMount[], where = "this session"): strin
     const ro = m.readOnly && !allReadOnly ? " (read-only: push disabled)" : "";
     return `- ${m.url} at ${m.mountPath}${at}${ro}`;
   });
-  const intro = allReadOnly
-    ? `GitHub repositories cloned read-only into ${where} (git clones: fetch and commit locally on a new branch; remote pushing and opening pull requests are disabled — remote push URL is disabled and no push credentials are configured):`
-    : `GitHub repositories cloned into ${where} (git clones: commit, fetch and push with git; github.com credentials are configured in each clone${
-      mounts.some((m) => m.ghEnv) ? "; gh and the GitHub API are authenticated through GH_TOKEN, so `gh pr create` works" : ""
-    }):`;
+  const modeDesc = allReadOnly
+    ? "fetch and commit locally; pushing and PRs are disabled (no push credentials)"
+    : `commit, fetch and push with git; github.com credentials are configured in each clone${mounts.some((m) => m.ghEnv) ? "; gh and the GitHub API are authenticated through GH_TOKEN, so `gh pr create` works" : ""}`;
   return [
-    intro,
+    `GitHub repositories cloned${allReadOnly ? " read-only" : ""} into ${where} (git clones: ${modeDesc}):`,
     ...lines,
     "Each clone has a default commit identity in its local config when none was configured; to commit as someone else, run `git config user.name …` and `git config user.email …` inside the clone (not --global, which the local value overrides).",
   ].join("\n");
@@ -600,6 +568,8 @@ export function planAgentGitHubRepos(
     const ref = r.credentialRef;
     const credentialView = ref ? { credential: ref.key } : {};
     const wantReadOnly = Boolean(r.readOnly);
+    const roField = wantReadOnly ? { readOnly: true as const } : {};
+    const tokenDoc = (id: string) => ({ id, token: r.token, ...(ref ? { credential: ref } : {}), ...(wantReadOnly ? { readOnly: true as const, repoUrl: r.url } : {}) });
     const prev = existing?.find((e) => e.url === r.url && e.mountPath === r.mountPath && Boolean(e.readOnly) === wantReadOnly && !kept.has(e.id));
     const prevBinding = prev && existingSecrets?.find((b) => b.kind === "github" && b.credentialId === prev.id);
     if (prev && (prevBinding || (prev.readOnly && !prev.hasToken))) {
@@ -613,23 +583,21 @@ export function planAgentGitHubRepos(
       // Read-only clones never expose GH_TOKEN/GITHUB_TOKEN; a repo without a token cannot authenticate gh either.
       const ghEnv = !wantReadOnly && prevBinding?.ghEnv === true && hasToken;
       const keptView = keep && prev.credential !== undefined ? { credential: prev.credential } : credentialView;
-      repos.push({ id: prev.id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken, ...keptView, ...(wantReadOnly ? { readOnly: true as const } : {}), ...(ghEnv ? { ghEnv: true as const } : {}) });
+      repos.push({ id: prev.id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken, ...keptView, ...roField, ...(ghEnv ? { ghEnv: true as const } : {}) });
       if (!wantReadOnly || hasToken) {
         const baseBinding = prevBinding ?? githubBinding(prev.id);
         const { ghEnv: _gh, ...plain } = baseBinding;
         bindings.push(ghEnv ? baseBinding : plain);
       }
-      if (!keep && (!wantReadOnly || hasToken || prev.hasToken)) {
-        tokens.push({ id: prev.id, token: r.token, ...(ref ? { credential: ref } : {}), ...(wantReadOnly ? { readOnly: true as const, repoUrl: r.url } : {}) });
-      }
+      if (!keep && (!wantReadOnly || hasToken || prev.hasToken)) tokens.push(tokenDoc(prev.id));
       continue;
     }
     const id = newGitHubRepoId();
     const hasToken = ref !== undefined || r.token !== null;
-    repos.push({ id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken, ...credentialView, ...(wantReadOnly ? { readOnly: true as const } : {}) });
+    repos.push({ id, url: r.url, mountPath: r.mountPath, checkout: r.checkout, hasToken, ...credentialView, ...roField });
     if (!wantReadOnly || hasToken) {
       bindings.push(githubBinding(id));
-      tokens.push({ id, token: r.token, ...(ref ? { credential: ref } : {}), ...(wantReadOnly ? { readOnly: true as const, repoUrl: r.url } : {}) });
+      tokens.push(tokenDoc(id));
     }
   }
   // `ghEnv` (GH_TOKEN/GITHUB_TOKEN) stays on the kept binding that has it while it has a token, never moved (that
@@ -680,29 +648,23 @@ export async function assertAgentSupportsGitHubRepos(
   credentials = false,
   readOnly = false,
 ): Promise<void> {
-  const probe = async (call: () => Promise<number> | number, method: string): Promise<number | null> => {
-    try {
-      return await call();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!new RegExp(`${method}|not a function|does not exist|no such method`, "i").test(msg)) throw err;
-      return null;
+  const checks: Array<[boolean, (() => Promise<number> | number) | undefined, string, string]> = [
+    [true, () => stub.githubReposVersion(), "githubReposVersion", "githubRepos"],
+    [credentials, stub.githubRepoCredentialsVersion ? () => stub.githubRepoCredentialsVersion!() : undefined, "githubRepoCredentialsVersion", "githubRepos credential references"],
+    [readOnly, stub.githubRepoReadOnlyVersion ? () => stub.githubRepoReadOnlyVersion!() : undefined, "githubRepoReadOnlyVersion", "read-only githubRepos"],
+  ];
+  for (const [needed, call, method, what] of checks) {
+    if (!needed) continue;
+    let v: number | null = null;
+    if (call) {
+      try {
+        v = await call();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!new RegExp(`${method}|not a function|does not exist|no such method`, "i").test(msg)) throw err;
+      }
     }
-  };
-  if ((await probe(() => stub.githubReposVersion(), "githubReposVersion")) !== 1) {
-    throw new ApiError(503, "github_repos_unavailable", "This agent runs code from before githubRepos (a rollout is in progress); nothing was changed. Retry shortly.");
-  }
-  if (credentials) {
-    const v = stub.githubRepoCredentialsVersion ? await probe(() => stub.githubRepoCredentialsVersion!(), "githubRepoCredentialsVersion") : null;
-    if (v !== 1) {
-      throw new ApiError(503, "github_repos_unavailable", "This agent runs code from before githubRepos credential references (a rollout is in progress); nothing was changed. Retry shortly.");
-    }
-  }
-  if (readOnly) {
-    const v = stub.githubRepoReadOnlyVersion ? await probe(() => stub.githubRepoReadOnlyVersion!(), "githubRepoReadOnlyVersion") : null;
-    if (v !== 1) {
-      throw new ApiError(503, "github_repos_unavailable", "This agent runs code from before read-only githubRepos (a rollout is in progress); nothing was changed. Retry shortly.");
-    }
+    if (v !== 1) throw new ApiError(503, "github_repos_unavailable", `Agent runs older code before ${what}; retry shortly.`);
   }
 }
 
@@ -727,8 +689,8 @@ export function referencesGitHubCredential(raw: unknown): boolean {
  */
 export function githubCredentialHint(key: string, repoUrl?: string, opts?: { readOnly?: boolean }): string {
   const repo = repoUrl ? ` for ${repoUrl}` : "";
-  const perms = opts?.readOnly ? "Contents: Read-only" : "Contents and Pull requests: Read and write";
-  return `An agent cannot store credentials. A person must store a fine-grained GitHub personal access token${repo} (${perms}) outside the agent's chat using an account API key (connected apps cannot manage credentials): ` +
+  const perms = opts?.readOnly ? "Contents: Read-only" : "Contents & Pull requests: R/W";
+  return `An agent cannot store credentials. A person must store a GitHub token${repo} (${perms}) using an account API key: ` +
     `curl -X PUT {{BASE_URL}}/v2/credentials/${key} -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" ` +
     `-d '{"value":"<token>","envName":"GITHUB_PAT","allowedHosts":["github.com","api.github.com"]}'`;
 }
