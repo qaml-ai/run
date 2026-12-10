@@ -34,6 +34,8 @@ export interface Env {
   SIGNUP_MODE?: "open" | "oauth_only" | "invite";
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET?: string;
+  /** Freebuff's ingest key for signup conversions (freebuff-conversions.ts). Unset: nothing is reported. */
+  FREEBUFF_INGEST_KEY?: string;
   AUTH_RATE_LIMIT_ENABLED?: string;
   SIGNUP_IP_LIMIT?: string;
   SIGNUP_ASN_LIMIT?: string;

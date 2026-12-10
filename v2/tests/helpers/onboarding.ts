@@ -86,6 +86,8 @@ export interface Stack {
   byok: { openrouterBaseUrl: string; anthropicBaseUrl: string; calls: { openrouter: number; anthropic: number } };
   /** Outbound requests the Worker made to hosts the stack does not fake. Each test asserts this stays empty. */
   unexpectedOutbound: string[];
+  /** With `freebuff: true`: the conversion bodies the Worker posted to Freebuff. */
+  freebuffPosts: Array<Record<string, unknown>>;
 }
 
 export function pkce(): { verifier: string; challenge: string } {
@@ -236,7 +238,11 @@ function lastUserText(body: Record<string, unknown>): string {
   return "";
 }
 
-export async function startOnboardingStack(t: TestContext, options: { vars?: Record<string, string>; emailBinding?: boolean; fakeEmail?: boolean } = {}): Promise<Stack> {
+export async function startOnboardingStack(t: TestContext, options: {
+  vars?: Record<string, string>; emailBinding?: boolean; fakeEmail?: boolean;
+  /** Freebuff configured as in production (tag id on the ingress, ingest key on the Worker), visitors from the US. */
+  freebuff?: boolean;
+} = {}): Promise<Stack> {
   // ---- Fake identity providers and the Luna upstream, one local server ----
   const { privateKey, publicKey } = await generateKeyPair("RS256");
   const jwk: JWK = { ...(await exportJWK(publicKey)), kid: "onboarding-key", alg: "RS256", use: "sig" };
@@ -433,6 +439,7 @@ export default {
       GITHUB_API_URL: `${base}/api`,
       GITHUB_CLIENT_ID,
       GITHUB_CLIENT_SECRET: "github-secret-test-only",
+      ...(options.freebuff ? { FREEBUFF_INGEST_KEY: "fbadv_test_onboarding" } : {}),
       ...options.vars,
     },
     send_email: options.emailBinding ? [{ name: "EMAIL", allowed_sender_addresses: ["no-reply@mail.camelai.com"] }] : [],
@@ -462,6 +469,7 @@ export default {
   }));
 
   const unexpectedOutbound: string[] = [];
+  const freebuffPosts: Array<Record<string, unknown>> = [];
   const worker = await unstable_startWorker({
     config,
     dev: {
@@ -484,6 +492,11 @@ export default {
           return Response.json(ok
             ? { success: true, action, hostname: "run.camelai.com" }
             : { success: false, "error-codes": ["invalid-input-response"] });
+        }
+        if (options.freebuff && url.origin === "https://freebuff.com" && url.pathname === "/api/advertisers/conversions" && request.method === "POST") {
+          if (request.headers.get("authorization") !== "Bearer fbadv_test_onboarding") return Response.json({ error: "unauthorized" }, { status: 401 });
+          freebuffPosts.push(await request.json() as Record<string, unknown>);
+          return Response.json({ accepted: true, campaignId: "onboarding" });
         }
         if (url.origin === base) {
           // Miniflare's Request is not this process's Request class: copy it.
@@ -524,6 +537,7 @@ export default {
     GITHUB_CLIENT_SECRET: "github-secret-test-only",
     GITHUB_WEB_URL: base,
     GITHUB_API_URL: `${base}/api`,
+    ...(options.freebuff ? { FREEBUFF_TAG_ID: "fbt_NmZ9ovRTQ2GKCERpFjZVLw" } : {}),
     ASSETS: {
       fetch: async () => new Response("<!doctype html><html><body>console</body></html>", { status: 200, headers: { "content-type": "text/html" } }),
     },
@@ -534,6 +548,7 @@ export default {
     const headers = new Headers(rest.headers);
     // Cloudflare sets this on every request; the signup limiter keys on it.
     headers.set("cf-connecting-ip", ip);
+    if (options.freebuff && !headers.has("cf-ipcountry")) headers.set("cf-ipcountry", "US");
     return ingressWorker.fetch(new Request(`${origin}${path}`, { ...rest, headers, redirect: "manual" }), ingressEnv as never);
   };
 
@@ -563,6 +578,7 @@ export default {
     luna: stackState.luna,
     byok: { openrouterBaseUrl: `${base}/byok-openrouter`, anthropicBaseUrl: `${base}/byok-anthropic`, calls: stackState.byok },
     unexpectedOutbound,
+    freebuffPosts,
   };
   return stack;
 }

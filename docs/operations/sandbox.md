@@ -19,7 +19,11 @@ WebAssembly (`quickjs-wasi`).
 - **Limits**, from `v2/worker/src/pi/codemode-extension.ts`:
   - 32 MiB of memory;
   - an interrupt budget of 500,000;
-  - 30 s of wall time per execution.
+  - 15 minutes of active execution time (excluding parked waits; lowerable via `// @options: {"timeout_ms": ...}`).
+- **Parked script replay and upgrades (`A-H2`).**
+  - A parked script replays deterministically on wake from pi-durable's journal without holding `CodemodeSandbox`.
+  - Replay refuses to continue (returning an error result to the model and logging `codemode_resume_incompatible`) when `CODEMODE_MODULE_VERSION` in `@earendil-works/pi-durable` changes or when the VM fingerprint in `camelrun-v2-codemode-sandbox` changes (QuickJS / `quickjs-wasi` version, prelude hash, determinism version, stack size, memory limit, or interrupt budget).
+  - Per-fingerprint sandbox routing is not yet implemented, so check `GET /v2/agents` (`counts.needsInput`) / open parked runs before bumping `@earendil-works/pi-durable`, `@earendil-works/pi-codemode`, or `CodemodeSandbox` limits, and watch `codemode_resume_incompatible` logs after deploy.
 - **Isolation.**
   - The sandbox is a separate Worker (`camelrun-v2-codemode-sandbox`), reached
     through a cross-script DO binding.

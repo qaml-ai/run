@@ -16,7 +16,6 @@ import {
   createCodemodeAttachmentsExtension,
   memoryAttachmentStore,
 } from "../worker/src/pi/codemode-attachments.ts";
-import { DEFAULT_CODEMODE_TIMEOUT_MS } from "../worker/src/pi/codemode-extension.ts";
 import { DIRECT_MODEL_TOOL_NAMES } from "../worker/src/pi/workflow-guards.ts";
 
 const ADMIN_SECRET = "test-admin-secret-codemode-first";
@@ -127,8 +126,8 @@ describe("codemode-first unit invariants", () => {
     );
   });
 
-  it("caps a script at 15 min by default and caps explicit // @options timeout_ms", async () => {
-    assert.equal(DEFAULT_CODEMODE_TIMEOUT_MS, 15 * 60_000);
+  it("caps explicit // @options timeout_ms at 15 min with no default timeout", async () => {
+    assert.equal(CODEMODE_MAX_TIMEOUT_MS, 15 * 60_000);
     const ext = createCodemodeAttachmentsExtension({
       tenantId: "t-1",
       store: memoryAttachmentStore(),

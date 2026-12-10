@@ -2221,6 +2221,8 @@ export async function recordOpsTenantRegistration(
     email?: string | null;
     login?: string | null;
     signupSource?: SignupSource | null;
+    freebuffClickId?: string | null;
+    freebuffAwaitAccountId?: string;
     createdAt?: number;
   },
 ): Promise<void> {

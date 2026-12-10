@@ -180,10 +180,77 @@ export async function reattachActiveTracker(t: Engine): Promise<void> {
 
   const shouldAttach =
     t.harness.isActive() || (await t.harness.isSubmissionSettledOrMissing(tracker.runId));
-  if (!shouldAttach || !canAttachTracker(t, tracker)) {
+  if (!shouldAttach) {
+    if (!tracker.settled && !tracker.pausedForInput) {
+      await pauseTrackerForPendingInputIfParked(t, tracker);
+    }
+    return;
+  }
+  if (!canAttachTracker(t, tracker)) {
     return;
   }
   t.trackSubmissionSettlement(tracker, t.host.hasEventSubscribers());
+}
+
+/**
+ * After `resumeRunAfterInput` resumes a multi-input run, if pi parks again while another `inputs` row is still
+ * pending, flip the run back to `input_required` and release the re-acquired concurrency slot.
+ */
+export async function pauseTrackerForPendingInputIfParked(
+  t: Engine,
+  tracker: ActiveRunTracker,
+): Promise<boolean> {
+  if (tracker.settled || tracker.pausedForInput || t.harness.isActive()) return false;
+  const rows = t.host.ctx.storage.sql
+    .exec<{ id: string }>(`SELECT id FROM inputs WHERE run_id = ?1 AND status = 'pending'`, tracker.runId)
+    .toArray();
+  if (!rows.some((r) => !t.answeringInputs.has(r.id))) return false;
+
+  accrueTrackerAgentTime(tracker);
+  tracker.agentSegStartedAt = null;
+  tracker.pausedForInput = true;
+  persistTrackerProgress(t, tracker);
+  t.host.ctx.storage.sql.exec(
+    `UPDATE runs SET status = 'input_required' WHERE id = ?1 AND status = 'running'`,
+    tracker.runId,
+  );
+  t.host.onRunInputRequired?.(tracker.runId, { repaused: true });
+  if (t.host.getActiveRunId() === tracker.runId) {
+    t.host.setActiveRunId(null);
+  }
+  await releaseTrackerSlot(t, tracker);
+  t.host.notifyRunWaiters(tracker.runId);
+  if (!t.host.isDestroying()) {
+    await t.host.scheduleNextAlarm().catch(() => {});
+  }
+  return true;
+}
+
+async function releaseTrackerSlot(t: Engine, tracker: ActiveRunTracker): Promise<void> {
+  if (!tracker.slotAcquired) return;
+  tracker.slotAcquired = false;
+  const cfg = t.host.readConfigOrNull();
+  if (!cfg) return;
+  const tenantStub = getTenantStub(t.host.env, cfg.tenantId);
+  const pendingReport = peekRunReport(t.host.ctx.storage.sql, tracker.runId);
+  const reportOpts = pendingReport ? { agentId: cfg.id, report: pendingReport } : undefined;
+  let ackSeq: number | undefined;
+  let releaseFailed = false;
+  try {
+    const res = await tenantStub.releaseSlot(tracker.runId, reportOpts);
+    const rawAck = res && typeof res === "object" ? (res as { reportAckSeq?: unknown }).reportAckSeq : undefined;
+    if (typeof rawAck === "number") ackSeq = rawAck;
+  } catch (err: unknown) {
+    releaseFailed = true;
+    console.warn("concurrency slot release failed", tracker.runId, err instanceof Error ? err.message : String(err));
+  }
+  if (pendingReport) {
+    if (!releaseFailed && reportOpts && ackSeq === pendingReport.seq) {
+      ackRunReport(t.host.ctx.storage.sql, tracker.runId, pendingReport.seq);
+    } else if (t.host.flushRunReports) {
+      await t.host.flushRunReports().catch(() => {});
+    }
+  }
 }
 
 export function rehydrateTracker(t: Engine, row: ActiveRunRow): ActiveRunTracker {
@@ -731,7 +798,6 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
   let work!: Promise<void>;
   work = (async () => {
     const cfg = t.host.getConfig();
-    const tenantStub = getTenantStub(t.host.env, cfg.tenantId);
     let warnedAboutBoundary = false;
     const warnIfBoundaryMissing = () => {
       if (tracker.baselineEntryId !== null || warnedAboutBoundary) return;
@@ -775,6 +841,10 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
           const pi = await t.harness.pi();
           observeFollowingRun(t, tracker, await pi.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BG));
           await t.syncRunEntriesFromPi(tracker);
+        }
+        if (await pauseTrackerForPendingInputIfParked(t, tracker)) {
+          detachedForPark = true;
+          return;
         }
         if (!tracker.settled && !tracker.pausedForInput) {
           // MONEY: while pi is parked/sleeping and holding no isolate invocation, stop metering agent time.
@@ -938,29 +1008,7 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
         }
       }
       await flushSettlement(t, `run:${tracker.runId}`);
-      if (tracker.slotAcquired) {
-        tracker.slotAcquired = false;
-        const pendingReport = peekRunReport(t.host.ctx.storage.sql, tracker.runId);
-        const cfg = pendingReport ? t.host.readConfigOrNull() : null;
-        const reportOpts = pendingReport && cfg ? { agentId: cfg.id, report: pendingReport } : undefined;
-        let ackSeq: number | undefined;
-        let releaseFailed = false;
-        try {
-          const res = await tenantStub.releaseSlot(tracker.runId, reportOpts);
-          const rawAck = res && typeof res === "object" ? (res as { reportAckSeq?: unknown }).reportAckSeq : undefined;
-          if (typeof rawAck === "number") ackSeq = rawAck;
-        } catch (err: unknown) {
-          releaseFailed = true;
-          console.warn("concurrency slot release failed", tracker.runId, err instanceof Error ? err.message : String(err));
-        }
-        if (pendingReport) {
-          if (!releaseFailed && reportOpts && ackSeq === pendingReport.seq) {
-            ackRunReport(t.host.ctx.storage.sql, tracker.runId, pendingReport.seq);
-          } else if (t.host.flushRunReports) {
-            await t.host.flushRunReports().catch(() => {});
-          }
-        }
-      }
+      await releaseTrackerSlot(t, tracker);
       if (t.activeTracker === tracker) {
         t.activeTracker = null;
       }
