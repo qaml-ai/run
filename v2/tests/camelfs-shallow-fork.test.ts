@@ -692,7 +692,7 @@ export default {
       await call("refs", { lineage: "lin_old_tgt" }, 404);
     });
 
-    it("default->tenant shallow fork succeeds inline and pins 403 fork_import_refused above FORK_FLUSH_INLINE_MAX", async () => {
+    it("default->tenant shallow fork succeeds both inline and via handover above FORK_FLUSH_INLINE_MAX", async () => {
       await call("create", { lineage: "lin_def_ok_src", tenantId: "default" }, 200);
       await call("hold", { lineage: "lin_def_ok_src", at: "after_gc_register", ms: 500 }, 200);
       const okPuts = Array.from({ length: 50 }, (_, i) => ({ path: `ok-${i}.txt`, content: `ok-${i}` }));
@@ -705,12 +705,30 @@ export default {
       await call("hold", { lineage: "lin_def_over_src", at: "after_gc_register", ms: 600_000 }, 200);
       const overPuts = Array.from({ length: 105 }, (_, i) => ({ path: `over-${i}.txt`, content: `over-${i}` }));
       await call("write", { lineage: "lin_def_over_src", req: { ref: "refs/heads/main", puts: overPuts } }, 200);
-      const errRes = await call("fork", {
+      await call("hold", { lineage: "lin_def_over_tgt", at: "after_gc_register", ms: 600_000 }, 200);
+      await call("fork", {
         lineage: "lin_def_over_src",
         req: { tenantId: "tnt_a", targetLineage: "lin_def_over_tgt", shallow: true },
+      }, 200);
+      assert.equal((await call("read", { lineage: "lin_def_over_tgt", req: { path: "over-0.txt", bypassCache: true } }, 200)).body.content, "over-0");
+      assert.equal((await call("read", { lineage: "lin_def_over_tgt", req: { path: "over-104.txt", bypassCache: true } }, 200)).body.content, "over-104");
+      const overHist = (await call<{ commits: Array<{ commit: string }> }>("history", { lineage: "lin_def_over_tgt", req: { limit: 10 } }, 200)).body;
+      assert.equal(overHist.commits.length, 1);
+
+      const lateImport = await call("import", {
+        lineage: "lin_def_over_tgt",
+        req: { from: "lin_def_over_src", tenantId: "default", objects: [] },
       }, 403);
-      assert.equal(errRes.body.error.code, "fork_import_refused");
-      await call("refs", { lineage: "lin_def_over_tgt" }, 404);
+      assert.equal(lateImport.body.error.code, "fork_import_refused");
+
+      await call("create", { lineage: "lin_xtenant_src", tenantId: "tnt_b" }, 200);
+      const crossTenant = await call("create", {
+        lineage: "lin_xtenant_tgt",
+        tenantId: "tnt_a",
+        forkedFrom: "lin_xtenant_src",
+        forkedFromTenantId: "tnt_b",
+      }, 403);
+      assert.equal(crossTenant.body.error.code, "fork_cross_tenant_refused");
     });
 
     it("GC ownership, backfill, and tenant purge on shallow fork", async () => {
