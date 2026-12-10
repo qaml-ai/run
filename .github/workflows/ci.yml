@@ -178,8 +178,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A targeted run of named files is one job; the whole suite is 4 shards.
-        shard: ${{ fromJSON(inputs.tests && '[1]' || '[1, 2, 3, 4]') }}
+        # A targeted run of named files is one job; the whole suite is 9 shards. Node's --test-shard takes every Nth file
+        # in sorted order, so the few slow files (channels-e2e, camelfs-large-delta-batches, swarm-core, ~1-2.5 min each)
+        # land where the index falls; 9 keeps the slowest shard near 7 min against the 15-minute timeout, where 4 put
+        # 14+ min on one shard. Add shards rather than raising the timeout. The count is only written here.
+        shard: ${{ fromJSON(inputs.tests && '[1]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9]') }}
     steps:
       - uses: actions/checkout@v6
         with: { ref: '${{ inputs.ref }}' }
@@ -198,7 +201,7 @@ jobs:
       - name: Build v2 camelfsd
         working-directory: v2/camelfsd
         run: go build -o bin/camelfsd ./cmd/camelfsd
-      - name: Run v2 Worker & Ingress E2E tests (shard ${{ matrix.shard }}/4)
+      - name: Run v2 Worker & Ingress E2E tests (shard ${{ matrix.shard }}/${{ strategy.job-total }})
         env:
           TESTS: ${{ inputs.tests }}
           LKGR_FAILED_FILES: ${{ runner.temp }}/failed-files.txt
@@ -216,7 +219,7 @@ jobs:
             # The onboarding group runs in its own job (onboarding, below), so it is named on every PR.
             files=()
             for f in v2/tests/*.test.ts; do [[ "$f" == v2/tests/onboarding-* ]] || files+=("$f"); done
-            shard=(--test-shard=${{ matrix.shard }}/4)
+            shard=(--test-shard=${{ matrix.shard }}/${{ strategy.job-total }})
           fi
           # Names each failing file in $LKGR_FAILED_FILES, for the red-tip triage on next.
           reporter=()
