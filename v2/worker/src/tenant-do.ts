@@ -13,7 +13,8 @@ import type { InfraCreditRecord } from "./ops-metadata.ts";
 import type { FundingHeadroom } from "./funding-guard.ts";
 import { AlarmJobs } from "./lib/alarm-jobs.ts";
 import type { VaultOAuthTokenRequest, VaultOAuthTokenResult } from "./compat/vault-oauth.ts";
-import { WagTokenBroker, type VaultWagTokenRequest, type VaultWagTokenResult } from "./credentials/wag-exchange.ts";
+// Types only: the exchange code is loaded on the first `vaultWagToken` (tenant/compat.ts), off the cold-isolate path.
+import type { VaultWagTokenRequest, VaultWagTokenResult, WagTokenBroker } from "./credentials/wag-exchange.ts";
 import type { SkillRecord, SkillSummary, SkillUpsertInput } from "./skills.ts";
 import type { AccountSettingsPatch, AgentUpsertInput, Env, ProviderCredentials, QueueMessagePayload } from "./types.ts";
 import type { AgentIndexEntry, AgentListEntry, AgentListOptions, AgentListPage, ApiKeyView, ChannelCreateInput, ChannelInternalRecord, ChannelView, FirstApiRun, OpsAuditEntry, OpsRegisteredTenant, OpsRollupCapture, OpsRollupWindow, PrepareAgentParams, PreparedAgent, RepoRecord, TenantProfile, V1MigrationClaim, V1MigrationNotice, V1MigrationNoticeEntry, VerifiedApiKey, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant/shared.ts";
@@ -105,7 +106,7 @@ export class TenantDO extends DurableObject<Env> {
   /** Vault OAuth refreshes running in this object, one per credential (`compat/vault-oauth.ts`). */
   private readonly vaultOAuthInFlight = new Map<string, Promise<VaultOAuthTokenResult>>();
   /** Vault `wag` credentials' access tokens, per (credential, agent), in memory only (credentials/wag-exchange.ts). */
-  private readonly wagBroker = new WagTokenBroker();
+  private wagBroker: WagTokenBroker | null = null;
   private mayHaveAdmissionQueue = true;
   private ensureSql(): void { return runtime.ensureSql(tenant(this)); }
   private recordFirstApiKeyRun(credential: "agent_token" | VerifiedApiKey): void { return accounts.recordFirstApiKeyRun(tenant(this), credential); }

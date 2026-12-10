@@ -36,7 +36,8 @@ export interface TenantInternals {
   /** Vault OAuth refreshes running in this object, one per credential (`compat/vault-oauth.ts`). */
   readonly vaultOAuthInFlight: Map<string, Promise<VaultOAuthTokenResult>>;
   /** Vault `wag` credentials' tokens (credentials/wag-exchange.ts). */
-  readonly wagBroker: WagTokenBroker;
+  /** Made on the first `vaultWagToken` (the module is loaded then). */
+  wagBroker: WagTokenBroker | null;
   /** Fast-path flag: false once a probe found `admission_queue` empty; set true on every enqueue. */
   mayHaveAdmissionQueue: boolean;
 }

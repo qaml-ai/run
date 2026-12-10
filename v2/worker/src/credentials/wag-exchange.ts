@@ -125,7 +125,10 @@ function inserted(url: URL, suffix: string): string {
  */
 function urlProblem(env: WebhookUrlEnv, raw: string, opts: { noQuery?: boolean } = {}): string | null {
   if (raw !== raw.trim() || !raw) return "has surrounding spaces or is empty";
-  if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(raw)) return "has userinfo";
+  // As parseWagAuth (credentials/wag.ts): what is sent must be what URL parsing reads.
+  if (/[\x00-\x1f\x7f]/.test(raw)) return "has control characters";
+  if (!/^https?:\/\//i.test(raw)) return "does not start with http(s)://";
+  if (/^https?:\/\/[^/?#]*[@\\]/i.test(raw)) return "has userinfo";
   if (raw.includes("#")) return "has a fragment";
   if (opts.noQuery && raw.includes("?")) return "has a query";
   try {
@@ -201,7 +204,8 @@ async function authorizationServer(env: WebhookUrlEnv, fetcher: Fetcher, asIssue
       continue;
     }
     if (res.status !== 200 || !res.json) {
-      firstFailure ??= refused(`the authorization server publishes no metadata (HTTP ${res.status}${res.status === 200 ? ", not a JSON object" : ""})`, res.status);
+      // A 404 is the usual "not here" of a location the AS does not use: a later, more specific refusal wins.
+      if (res.status !== 404) firstFailure ??= refused(`the authorization server publishes no metadata (HTTP ${res.status}${res.status === 200 ? ", not a JSON object" : ""})`, res.status);
       continue;
     }
     const meta = res.json;

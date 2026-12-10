@@ -451,10 +451,14 @@ describe("wag exchange: hardening (timeouts, size caps, SSRF, redirects, discove
     const r1 = await discoverWag(prod, world.mcpUrl("ssrf"));
     assert.match(r1.ok ? "" : r1.reason, /not allowed/);
     assert.equal(world.seen.length, seen, "no request to a URL the guard refuses");
-    for (const [name, resource] of [["frag", `${world.mcpUrl("frag")}#x`], ["ui", world.mcpUrl("ui").replace("http://", "http://u:p@")], ["sp", ` ${world.mcpUrl("sp")}`]] as const) {
+    for (const [name, resource] of [
+      ["frag", `${world.mcpUrl("frag")}#x`], ["ui", world.mcpUrl("ui").replace("http://", "http://u:p@")], ["sp", ` ${world.mcpUrl("sp")}`],
+      ["tab", `${world.mcpUrl("tab")}\t`], ["ctl", world.mcpUrl("ctl").replace("/mcp/", "/mc\np/")], ["eui", world.mcpUrl("eui").replace("http://", "http://@")],
+      ["slash", world.mcpUrl("slash").replace("http://", "http:/")], ["bs", world.mcpUrl("bs").replace("http://", "http:\\\\")],
+    ] as const) {
       prm(name, { resource, authorization_servers: [world.asIssuer] });
       const r = await discoverWag({}, world.mcpUrl(name));
-      assert.match(r.ok ? "" : r.reason, /resource (has a fragment|has userinfo|has surrounding spaces)/, name);
+      assert.match(r.ok ? "" : r.reason, /resource (has a fragment|has userinfo|has surrounding spaces|has control characters|does not start with http)/, name);
     }
     for (const [name, as, re] of [
       ["as10", "https://10.0.0.1/as", /issuer is not allowed/],

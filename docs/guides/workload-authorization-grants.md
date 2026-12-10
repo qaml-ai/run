@@ -89,6 +89,8 @@ not emitted yet: read them from `GET /v2/agents/cma_<session id>/events` (`run_w
 ## Operators
 
 The signing key is the `WAG_SIGNING_PRIVATE_JWK` Worker secret (EC P-256, with a `kid`), separate from the tool
-identity key. `WAG_ISSUER_BASE_URL` (`https://<host>/v2`) and `WAG_ISSUER_MODE` (`tenant` or `deployment`) are plain
+identity key. The API Worker publishes the issuers' keys and the account's TenantDO signs the grants, so a deployment
+that runs TenantDO in its own script (production's `camelrun-v2-prod-tenant`) sets the secret, and any rotation slot,
+on that script as well, with the same value. `WAG_ISSUER_BASE_URL` (`https://<host>/v2`) and `WAG_ISSUER_MODE` (`tenant` or `deployment`) are plain
 vars. The BYO installer (`v2/scripts/byo-deploy.ts`) generates the key once into the state directory's `secrets.json`
 and sets `deployment` mode. Rotation: [Rotating the WAG signing key](../operations/deploy-your-own-cloudflare.md#rotating-the-wag-signing-key).
