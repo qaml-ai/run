@@ -5,7 +5,7 @@ import type { RunReport } from "../pi/run-report-outbox.ts";
 import type { ChannelRuntimeConfig } from "../channels/types.ts";
 import { isInternalBilling, type PlatformBilling } from "../starter-credit.ts";
 import { reportFundingBlocked } from "../funding-guard.ts";
-import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings, type Env, type ProviderCredentials } from "../types.ts";
+import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings, type Env, type ProviderCredentials, type RepoTokenMode } from "../types.ts";
 
 export interface TenantProfile {
   defaultModel: string | null;
@@ -179,6 +179,48 @@ export interface RepoRecord {
   createdAt: number;
   /** The agent this repo was provisioned for: its deletion deletes the repo when nothing else uses it. */
   ownerAgentId?: string;
+}
+
+export const REPO_TOKEN_MIN_TTL_SECONDS = 60;
+export const REPO_TOKEN_DEFAULT_TTL_SECONDS = 3_600;
+export const REPO_TOKEN_MAX_TTL_SECONDS = 86_400;
+export const REPO_TOKENS_MAX_ACTIVE = 100;
+
+export interface RepoTokenView {
+  id: string;
+  repoId: string;
+  mode: RepoTokenMode;
+  label: string | null;
+  createdAt: number;
+  expiresAt: number;
+  createdBy: string | null;
+  revokedAt: number | null;
+  lastUsedAt: number | null;
+}
+
+export interface VerifiedRepoToken {
+  id: string;
+  tenantId: string;
+  repoId: string;
+  mode: RepoTokenMode;
+}
+
+export interface CreateRepoTokenInput {
+  id: string;
+  repoId: string;
+  tokenHash: string;
+  mode: RepoTokenMode;
+  label: string | null;
+  createdByKeyId: string | null;
+  ttlSeconds: number;
+}
+
+export interface RevokeRepoTokenResult {
+  id: string;
+  repoId: string;
+  revoked: true;
+  revokedAt: number;
+  alreadyRevoked: boolean;
 }
 
 export interface WebhookView {
@@ -587,9 +629,11 @@ export const TENANT_WEBHOOK_OUTBOX_JOB = "tenant:webhook-outbox";
 
 export const TENANT_ADMISSION_QUEUE_JOB = "tenant:admission-queue";
 
+export const TENANT_REPO_TOKENS_SWEEP_JOB = "tenant:repo-tokens-sweep";
+
 export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, TENANT_ADMISSION_QUEUE_JOB] as const;
 
-export type TenantAlarmJobId = (typeof TENANT_ALARM_JOBS)[number] | typeof AUTO_TOP_UP_JOB;
+export type TenantAlarmJobId = (typeof TENANT_ALARM_JOBS)[number] | typeof AUTO_TOP_UP_JOB | typeof TENANT_REPO_TOKENS_SWEEP_JOB;
 
 export function parsePaginationCursor(cursor?: string): number {
   if (cursor === undefined || cursor === null || cursor === "") return 0;

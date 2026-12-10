@@ -55,7 +55,7 @@ export function assertScope(
 
 export function assertCanMintScopes(auth: AuthContext, requestedScopes: readonly string[]): void {
   if (auth.kind === "admin") return;
-  if (auth.kind === "agent" || auth.kind === "oauth") {
+  if (auth.kind === "agent" || auth.kind === "oauth" || auth.kind === "repo") {
     throw new ApiError(403, "forbidden", "Only tenant API keys can mint API tokens");
   }
   assertScope(auth, ["tokens:write", "admin"], "Missing required scope to mint API tokens");

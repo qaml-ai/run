@@ -90,7 +90,13 @@ export type CamelRunAnalyticsEventName =
    * status and double12 the HTTP status, errorCode the credential (oauth, api_key, agent_token, bearer, none),
    * definitionSlug the OAuth client kind. tenantId "" when unauthenticated. No arguments or results.
    */
-  | "mcp_request";
+  | "mcp_request"
+  /**
+   * Short-lived repository token lifecycle: agentId `repo:<repoId>`, runId the token id (`rtok_...`, never the secret),
+   * model the token mode (`read` or `write`) on mint, durationMs the requested TTL in ms on mint.
+   */
+  | "repo_token_minted"
+  | "repo_token_revoked";
 
 export type CamelRunAnalyticsStatus =
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
@@ -212,6 +218,8 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   signup_refused: "blocked",
   oauth_token_issued: "created",
   mcp_request: "200",
+  repo_token_minted: "created",
+  repo_token_revoked: "completed",
 };
 
 /** Clip complete Unicode characters to a UTF-8 byte budget, including the 96-byte index limit. */
@@ -232,6 +240,7 @@ function clipUtf8(value: string | undefined, maxBytes: number): string {
 export function redactSecretText(msg: string): string {
   return msg
     .replace(/\bBearer\s+[^\s,;"'<>]+/gi, "Bearer [redacted]")
+    .replace(/\b(?:cr_(?:live|repo)_[A-Za-z0-9_.-]+|agt_tok_[A-Za-z0-9_.-]+)\b/g, "[redacted]")
     .replace(/\bpostgres(?:ql)?:\/\/[^\s"'<>]+/gi, "[redacted]")
     .replace(/\bhttps?:\/\/[^\s/?#]*:[^\s/?#]*@[^\s"'<>]+/gi, "[redacted]")
     .replace(/\bsk-[a-z0-9_-]+/gi, "[redacted]")

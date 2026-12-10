@@ -1,7 +1,9 @@
 import {
   constantTimeEqual,
   parseAgentTokenIds,
+  parseRepoTokenTenant,
   parseTenantApiKeyTenant,
+  REPO_TOKEN_PREFIX,
   sha256Hex,
 } from "./crypto.ts";
 import {
@@ -43,7 +45,8 @@ export function verifyAdminHeader(env: Env, req: Request): boolean {
 export type ParsedRequestCredentials =
   | { kind: "admin"; tenantId: string }
   | { kind: "tenant"; tenantId: string; tokenHash: string }
-  | { kind: "agent"; tenantId: string; agentId: string; tokenHash: string };
+  | { kind: "agent"; tenantId: string; agentId: string; tokenHash: string }
+  | { kind: "repo"; tenantId: string; tokenHash: string };
 
 export async function parseRequestCredentials(
   env: Env,
@@ -80,7 +83,27 @@ export async function parseRequestCredentials(
     return { kind: "agent", tenantId: ids.tenantId, agentId: ids.agentId, tokenHash };
   }
 
+  if (token.startsWith(REPO_TOKEN_PREFIX)) {
+    const tenantId = parseRepoTokenTenant(token);
+    if (!tenantId) {
+      throw new ApiError(401, "unauthorized", "Invalid repo token");
+    }
+    return { kind: "repo", tenantId, tokenHash };
+  }
+
   throw new ApiError(401, "unauthorized", "Unrecognized token format");
+}
+
+export async function rejectRepoToken(
+  env: Env,
+  creds: Extract<ParsedRequestCredentials, { kind: "repo" }>,
+  message = "Repository-scoped tokens cannot access this endpoint",
+): Promise<never> {
+  const verified = await getTenantStub(env, creds.tenantId).verifyRepoToken(creds.tokenHash);
+  if (!verified) {
+    throw new ApiError(401, "unauthorized", "Invalid, expired, or revoked repo token");
+  }
+  throw new ApiError(403, "forbidden", message);
 }
 
 export async function authenticateRequest(
@@ -121,6 +144,21 @@ export async function authenticateRequest(
     return tenantKeyAuth(verified);
   }
 
+  if (creds.kind === "repo") {
+    const verified = await getTenantStub(env, creds.tenantId).verifyRepoToken(creds.tokenHash);
+    if (!verified) {
+      throw new ApiError(401, "unauthorized", "Invalid, expired, or revoked repo token");
+    }
+    return {
+      kind: "repo",
+      tenantId: verified.tenantId,
+      keyId: verified.id,
+      repoId: verified.repoId,
+      repoMode: verified.mode,
+      scopes: [],
+    };
+  }
+
   const verified = await getTenantStub(env, creds.tenantId).verifyAgentToken(
     creds.agentId,
     creds.tokenHash,
@@ -144,6 +182,9 @@ export function assertTenantScope(
   if (auth.kind === "agent") {
     throw new ApiError(403, "forbidden", "Agent-scoped tokens cannot access tenant management routes");
   }
+  if (auth.kind === "repo") {
+    throw new ApiError(403, "forbidden", "Repository-scoped tokens cannot access this endpoint");
+  }
   if (options?.disallowOAuth && auth.kind === "oauth") {
     throw new ApiError(403, "forbidden", "OAuth tokens cannot access this endpoint");
   }
@@ -155,6 +196,9 @@ export function assertAgentAccess(
   targetAgentId: string,
   operation: "read" | "run" | "input" | "admin",
 ): void {
+  if (auth.kind === "repo") {
+    throw new ApiError(403, "forbidden", "Repository-scoped tokens cannot access agent endpoints");
+  }
   if (auth.kind === "agent") {
     if (auth.agentId !== targetAgentId) {
       throw new ApiError(403, "forbidden", "Agent token is scoped to a different agent");

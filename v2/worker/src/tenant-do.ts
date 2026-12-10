@@ -17,7 +17,7 @@ import type { VaultOAuthTokenRequest, VaultOAuthTokenResult } from "./compat/vau
 import type { VaultWagTokenRequest, VaultWagTokenResult, WagTokenBroker } from "./credentials/wag-exchange.ts";
 import type { SkillRecord, SkillSummary, SkillUpsertInput } from "./skills.ts";
 import type { AccountSettingsPatch, AgentUpsertInput, Env, ProviderCredentials, QueueMessagePayload } from "./types.ts";
-import type { AgentIndexEntry, AgentListEntry, AgentListOptions, AgentListPage, ApiKeyView, ChannelCreateInput, ChannelInternalRecord, ChannelView, FirstApiRun, OpsAuditEntry, OpsRegisteredTenant, OpsRollupCapture, OpsRollupWindow, PrepareAgentParams, PreparedAgent, RepoRecord, TenantProfile, V1MigrationClaim, V1MigrationNotice, V1MigrationNoticeEntry, VerifiedApiKey, WebhookCreateResult, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant/shared.ts";
+import type { AgentIndexEntry, AgentListEntry, AgentListOptions, AgentListPage, ApiKeyView, ChannelCreateInput, ChannelInternalRecord, ChannelView, CreateRepoTokenInput, FirstApiRun, OpsAuditEntry, OpsRegisteredTenant, OpsRollupCapture, OpsRollupWindow, PrepareAgentParams, PreparedAgent, RepoRecord, RepoTokenView, RevokeRepoTokenResult, TenantProfile, V1MigrationClaim, V1MigrationNotice, V1MigrationNoticeEntry, VerifiedApiKey, VerifiedRepoToken, WebhookCreateResult, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant/shared.ts";
 import type { Tenant } from "./tenant/context.ts";
 import * as abuse from "./tenant/abuse.ts";
 import * as accountEmail from "./tenant/account-email.ts";
@@ -35,6 +35,7 @@ import type { MemberRevision, MembershipChange, OAuthAccess, OAuthCutoffs } from
 import * as keys from "./tenant/keys.ts";
 import * as ledger from "./tenant/ledger.ts";
 import * as ops from "./tenant/ops.ts";
+import * as repoTokens from "./tenant/repo-tokens.ts";
 import * as repos from "./tenant/repos.ts";
 import * as runtime from "./tenant/runtime.ts";
 import * as swarms from "./tenant/swarms.ts";
@@ -42,7 +43,7 @@ import * as taskControl from "./tenant/task-control.ts";
 import * as voice from "./tenant/voice.ts";
 
 export { getTenantStub } from "./tenant-rpc.ts";
-export { type TenantProfile, type BillingMode, type OpsAuditEntry, type ApiKeyView, type AgentIndexEntry, type RepoRecord, type WebhookView, type WebhookCreateResult, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord, type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, type OpsRollupWindow, type OpsRollupCapture, platformCreditReserve, assertByokInfraFunds, isScanLoginTenantId, TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_ALARM_JOBS, type TenantAlarmJobId } from "./tenant/shared.ts";
+export { type TenantProfile, type BillingMode, type OpsAuditEntry, type ApiKeyView, type AgentIndexEntry, type RepoRecord, type RepoTokenView, type VerifiedRepoToken, type CreateRepoTokenInput, type RevokeRepoTokenResult, REPO_TOKEN_MIN_TTL_SECONDS, REPO_TOKEN_DEFAULT_TTL_SECONDS, REPO_TOKEN_MAX_TTL_SECONDS, REPO_TOKENS_MAX_ACTIVE, TENANT_REPO_TOKENS_SWEEP_JOB, type WebhookView, type WebhookCreateResult, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord, type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, type OpsRollupWindow, type OpsRollupCapture, platformCreditReserve, assertByokInfraFunds, isScanLoginTenantId, TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_ALARM_JOBS, type TenantAlarmJobId } from "./tenant/shared.ts";
 export type { ReleaseSlotReportOpts, ReleaseSlotResult } from "./tenant/agents.ts";
 export { PENDING_COST_UNRESOLVED_ATTEMPTS } from "./tenant/ledger.ts";
 export { legacyGithubMissingEmail } from "./tenant/accounts.ts";
@@ -343,6 +344,10 @@ export class TenantDO extends DurableObject<Env> {
   updateRepoCommit(repoId: string, commit: string): Promise<void> { return repos.updateRepoCommit(tenant(this), repoId, commit); }
   deleteAgentOwnedRepos(agentId: string): ReturnType<typeof repos.deleteAgentOwnedRepos> { return repos.deleteAgentOwnedRepos(tenant(this), agentId); }
   deleteRepo(repoId: string): Promise<{ deleted: true }> { return repos.deleteRepo(tenant(this), repoId); }
+  verifyRepoToken(tokenHash: string): Promise<VerifiedRepoToken | null> { return repoTokens.verifyRepoToken(tenant(this), tokenHash); }
+  createRepoToken(input: CreateRepoTokenInput): Promise<RepoTokenView> { return repoTokens.createRepoToken(tenant(this), input); }
+  listRepoTokens(repoId: string, opts?: { includeRevoked?: boolean }): Promise<RepoTokenView[]> { return repoTokens.listRepoTokens(tenant(this), repoId, opts); }
+  revokeRepoToken(repoId: string, tokenId: string, actorKeyId?: string | null): Promise<RevokeRepoTokenResult> { return repoTokens.revokeRepoToken(tenant(this), repoId, tokenId, actorKeyId); }
   createWebhook(input: Parameters<typeof channels.createWebhook>[1]): Promise<WebhookCreateResult> { return channels.createWebhook(tenant(this), input); }
   listWebhooks(): Promise<WebhookView[]> { return channels.listWebhooks(tenant(this)); }
   updateWebhook(webhookId: string, patch: WebhookPatch): Promise<WebhookView | null> { return channels.updateWebhook(tenant(this), webhookId, patch); }

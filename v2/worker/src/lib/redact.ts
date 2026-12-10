@@ -6,7 +6,7 @@ import type { TenantDO } from "../tenant-do.ts";
 import { ApiError, type AgentUpsertInput } from "../types.ts";
 import { scrubRunVerification, scrubVerifyOutput, type ScrubbableVerification } from "./verify-scrub.ts";
 
-const SECRET_KEY_RE = /^(token|agentToken|sealedToken|apiKey|secret|password|authorization)$/i;
+const SECRET_KEY_RE = /^(token|agentToken|repoToken|sealedToken|apiKey|secret|password|authorization)$/i;
 export const REDACTED = "***";
 
 function redactHeaderRecord(headers: Record<string, unknown>): Record<string, string> {

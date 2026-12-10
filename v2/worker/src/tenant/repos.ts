@@ -7,6 +7,7 @@ import { compareSlug, normalizeAndValidateSkill, selectSkillsBySelectors, type S
 import { ApiError, extractApiError } from "../types.ts";
 import { type RepoRecord, parsePaginationCursor } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
+import { deleteRepoTokensForRepoSync } from "./repo-tokens.ts";
 
 // ---- 4b. Tenant-Scoped Skills ----
 
@@ -428,6 +429,7 @@ export async function deleteAgentOwnedRepos(t: Tenant, agentId: string): Promise
         continue;
       }
       sql.exec(`DELETE FROM repos WHERE id = ?1`, repo.id);
+      deleteRepoTokensForRepoSync(t, repo.id);
       sql.exec(
         `INSERT OR IGNORE INTO repo_lineage_deletions (lineage, repo_id, agent_id, created_at) VALUES (?1, ?2, ?3, ?4)`,
         repo.lineage, repo.id, agentId, Date.now(),
@@ -464,6 +466,9 @@ export async function deleteRepo(t: Tenant, repoId: string): Promise<{ deleted: 
       throw err;
     }
   }
-  t.ctx.storage.sql.exec(`DELETE FROM repos WHERE id = ?1`, repoId);
+  t.ctx.storage.transactionSync(() => {
+    t.ctx.storage.sql.exec(`DELETE FROM repos WHERE id = ?1`, repoId);
+    deleteRepoTokensForRepoSync(t, repoId);
+  });
   return { deleted: true };
 }

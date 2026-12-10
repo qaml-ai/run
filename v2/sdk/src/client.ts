@@ -8,7 +8,7 @@ import {
   type DecisionRequest, type DecisionResult, type DefinitionConfig, type DockerfileTranslation, type FetchLike, type SandboxLayout,
   type GenerateImageInput, type ImageRecord, type ListModelsOptions, type ListSkillsOptions, type ModelInfo, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoCommit,
   type RepoDiffOptions, type RepoDiffResult, type RepoEntry, type RepoGrepMatch, type RepoInfo, type RepoLeaseRefInput,
-  type RepoLeaseRefResult, type RepoReadResult, type RepoUpdateRefInput, type RepoUpdateRefResult,
+  type RepoLeaseRefResult, type RepoReadResult, type RepoTokenCreateInput, type RepoTokenCreated, type RepoTokenRevokeResult, type RepoTokenSummary, type RepoUpdateRefInput, type RepoUpdateRefResult,
   type RepoWriteInput, type RepoWriteResult, type ResponseLike, type RunRecord, type SkillRecord, type SkillSummary, type SkillUpsertInput, type SpeechInput,
   type SpeechResult, type StatelessRunOptions, type SwarmCreateInput, type SwarmDetail, type SwarmGetOptions, type SwarmIndexEntry, type SwarmItemRecord, type SwarmListOptions, type SwarmSummary, type SwarmWaitOptions, type TenantInfo, type TranscribeInput,
   type TranscriptionResult, type UpsertOptions, type WebhookEndpoint, type WebhookTestResult, type WebhookUpdateInput, type WebSocketConstructorLike,
@@ -203,6 +203,22 @@ export class CamelRun {
     history: async (repoId: string, options?: { ref?: string; limit?: number }): Promise<{ commits: RepoCommit[] }> => {
       const res = await this.requestJson<unknown>("GET", `/v2/repos/${encodeURIComponent(repoId)}/history${buildQuery(options ?? {})}`);
       return Array.isArray(res) ? { commits: res as RepoCommit[] } : (res as { commits: RepoCommit[] });
+    },
+    tokens: {
+      create: (repoId: string, input: RepoTokenCreateInput): Promise<RepoTokenCreated> =>
+        this.requestJson("POST", `/v2/repos/${encodeURIComponent(repoId)}/tokens`, input),
+      list: async (repoId: string, options?: { includeRevoked?: boolean }): Promise<RepoTokenSummary[]> =>
+        unwrapList<RepoTokenSummary>(
+          await this.requestJson(
+            "GET",
+            `/v2/repos/${encodeURIComponent(repoId)}/tokens${buildQuery({
+              includeRevoked: options?.includeRevoked ? 1 : undefined,
+            })}`,
+          ),
+          "tokens",
+        ),
+      revoke: (repoId: string, tokenId: string): Promise<RepoTokenRevokeResult> =>
+        this.requestJson("DELETE", `/v2/repos/${encodeURIComponent(repoId)}/tokens/${encodeURIComponent(tokenId)}`),
     },
   };
 

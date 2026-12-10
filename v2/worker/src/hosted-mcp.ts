@@ -465,6 +465,12 @@ async function authenticateMcpRequest(
       clientKind = oauth.clientKind;
     } else {
       const creds = await parseRequestCredentials(env, request);
+      if (creds.kind === "repo") {
+        credential = "bearer";
+        const verified = await getTenantStub(env, creds.tenantId).verifyRepoToken(creds.tokenHash);
+        if (!verified) return unauthorized();
+        return forbidden("Repository-scoped tokens cannot access Hosted MCP");
+      }
       credential = creds.kind === "agent" ? "agent_token" : "api_key";
       if (creds.kind === "agent" && agentIdOrKey === undefined) {
         return forbidden("Agent-scoped tokens cannot access the tenant MCP server; connect to /v2/agents/<agent>/mcp instead");

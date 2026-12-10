@@ -94,7 +94,10 @@ export async function changeAutoTopUp(env: Env, request: Request, action: AutoTo
   const auth = on ? await credentials : await credentials.catch(() => null);
   if (!auth || (!on && auth.kind !== "tenant")) return null;
   if (auth.kind !== "tenant") throw new ApiError(403, "forbidden", auth.kind === "oauth"
-    ? "OAuth tokens cannot access this endpoint" : "Agent-scoped tokens cannot access tenant management routes");
+    ? "OAuth tokens cannot access this endpoint"
+    : auth.kind === "repo"
+      ? "Repository-scoped tokens cannot access this endpoint"
+      : "Agent-scoped tokens cannot access tenant management routes");
   const { kind, keyId, scopes } = auth;
   if (on && (action === "settings" || action === "complete")) body = await readBody();
   return getTenantStub(env, auth.tenantId).changeAutoTopUp({ kind, keyId, scopes }, action, body, request.url);
