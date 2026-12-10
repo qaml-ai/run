@@ -183,7 +183,8 @@ test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoi
     const http = await Promise.all(Array.from({ length: 6 }, () => create({ url, events: ["run.completed"] })));
     assert.deepEqual(http.map((r) => r.status).sort(), [200, 200, 200, 200, 200, 201]);
     assert.equal(new Set(http.map((r) => r.body.id)).size, 1);
-    assert.equal(new Set(http.map((r) => r.body.secret)).size, 1);
+    // The create's answer has the secret; the others, matched to it, have none.
+    assert.deepEqual(http.map((r) => typeof r.body.secret).sort(), ["string", "undefined", "undefined", "undefined", "undefined", "undefined"]);
     assert.equal((await list()).length, 1);
 
     // Straight to the Durable Object, all in flight at once.
