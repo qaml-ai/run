@@ -12,7 +12,7 @@ import type { AgentDO } from "./agent-do.ts";
 import { getAgentStub } from "./agent/shared.ts";
 import {
   FAN_OUT_DEFAULT_BUDGET_USD, FAN_OUT_DEFAULT_CONCURRENCY, FAN_OUT_DEFAULT_PRESET, FAN_OUT_MAX_BUDGET_USD, FAN_OUT_MAX_ITEMS,
-  FAN_OUT_PRESETS, fanOutSwarmInput, ITEM_PLACEHOLDER,
+  FAN_OUT_PRESETS, fanOutSwarmInput, fanOutWorkerNote, ITEM_PLACEHOLDER,
 } from "./lib/fan-out.ts";
 import { normalizeTaskNotify } from "./lib/task-notify.ts";
 import { DeadlineError, withTimeout } from "./lib/reliable.ts";
@@ -38,7 +38,7 @@ const RESULT_MAX_LIMIT = 200;
 
 /** The server instructions' line about swarms and task control (appended to hosted-mcp.ts's). */
 export const SWARM_MCP_INSTRUCTIONS =
-  `- Parallel work: fan_out({ prompt: "... ${ITEM_PLACEHOLDER} ...", items: [...], budgetUsd }) runs one cloud worker per item (at most ${FAN_OUT_MAX_ITEMS}, ${FAN_OUT_DEFAULT_CONCURRENCY} at a time by default, $${FAN_OUT_DEFAULT_BUDGET_USD} budget by default) and returns taskId swarm:<id>. Poll task_status({ taskId, cursor }) for progress and newly finished items, then task_result({ taskId }) for the table and task_item({ taskId, index }) for one item in full. task_cancel({ taskId }) stops one task; cancel_all({ confirm: true }) stops everything running on the account.`;
+  `- Parallel work: fan_out({ prompt: "... ${ITEM_PLACEHOLDER} ...", items: [...], budgetUsd }) runs one cloud worker per item (at most ${FAN_OUT_MAX_ITEMS}, ${FAN_OUT_DEFAULT_CONCURRENCY} at a time by default, $${FAN_OUT_DEFAULT_BUDGET_USD} budget by default) and returns taskId swarm:<id>. Workers use preset ${FAN_OUT_DEFAULT_PRESET} by default (bash and files in an empty sandbox plus web tools: it can run tests, builds and scripts); camelrun/research is web-only and camelrun/plain has no tools. Poll task_status({ taskId, cursor }) for progress and newly finished items, then task_result({ taskId }) for the table and task_item({ taskId, index }) for one item in full. task_cancel({ taskId }) stops one task; cancel_all({ confirm: true }) stops everything running on the account.`;
 
 interface McpExtraLike {
   signal: AbortSignal;
@@ -83,6 +83,7 @@ function swarmProgress(summary: SwarmSummary) {
 }
 
 function swarmView(summary: SwarmSummary) {
+  const workerNote = fanOutWorkerNote(summary.metadata);
   return {
     taskId: `swarm:${summary.id}`,
     kind: "swarm" as const,
@@ -94,6 +95,7 @@ function swarmView(summary: SwarmSummary) {
     ...(summary.itemSpendLimitUsd !== null ? { itemBudgetUsd: summary.itemSpendLimitUsd } : {}),
     ...(summary.budgetExceeded ? { budgetExceeded: true } : {}),
     ...(summary.error ? { error: summary.error } : {}),
+    ...(workerNote ? { workerNote } : {}),
   };
 }
 
@@ -164,13 +166,13 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
   d.register("fan_out", "Fan out work to parallel cloud workers",
     `Run one prompt over a list of items with parallel cloud workers (a swarm): each item gets its own worker, and its prompt is the template with ${ITEM_PLACEHOLDER} replaced by the item (or the item appended after a blank line when the template has no ${ITEM_PLACEHOLDER}). ` +
     `At most ${FAN_OUT_MAX_ITEMS} items per call (split longer lists over several calls). Returns at once (or after waitSeconds, at most ${MAX_WAIT_SECONDS}) with taskId swarm:<id> and progress; poll task_status { taskId, cursor }, then task_result { taskId }. ` +
-    `Workers: preset (default ${FAN_OUT_DEFAULT_PRESET}; ${presets}), or a definition of yours; model overrides the model. ` +
+    `Workers: preset, one of ${presets}; or a definition of yours. model overrides the model. ` +
     `budgetUsd caps the whole swarm's spend (default $${FAN_OUT_DEFAULT_BUDGET_USD}, at most $${FAN_OUT_MAX_BUDGET_USD}): new workers stop starting once it is spent. concurrency defaults to ${FAN_OUT_DEFAULT_CONCURRENCY}. Results are kept 30 days.`,
     {
       prompt: z.string().min(1).max(100_000).describe(`Prompt template; ${ITEM_PLACEHOLDER} is replaced by each item (a string as is, anything else as JSON)`),
       items: z.array(z.unknown()).min(1).max(FAN_OUT_MAX_ITEMS).optional().describe(`The items, one worker each (1-${FAN_OUT_MAX_ITEMS})`),
       inputs: z.array(z.unknown()).min(1).max(FAN_OUT_MAX_ITEMS).optional().describe("Alias for items"),
-      preset: z.string().min(1).optional().describe(`Worker preset (default ${FAN_OUT_DEFAULT_PRESET})`),
+      preset: z.string().min(1).optional().describe(`Worker preset (default ${FAN_OUT_DEFAULT_PRESET}, which can run commands; camelrun/research for web-only lookups)`),
       definition: z.string().min(1).optional().describe("Slug of one of your definitions to run as each worker (instead of a preset)"),
       model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's or definition's, else the account default)"),
       repo: z.string().min(1).optional().describe("Not supported yet (refused): use delegate_task for coding work on a repository"),
