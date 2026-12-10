@@ -1,7 +1,8 @@
 // TenantDO Managed Agents (CMA) webhook endpoints and durable webhook outbox.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Tenant } from "./context.ts";
-import { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverWebhookMessage, WebhookRetryableError } from "../webhooks.ts";
+import { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverWebhookMessage, WebhookRetryableError, webhookSubscribes } from "../webhooks.ts";
+import { readWebhookEvents } from "./channels.ts";
 import * as cmaWebhooks from "../compat/anthropic/webhook-store.ts";
 import type { CmaWebhookEvent } from "../compat/anthropic/webhook-events.ts";
 import { vaultKeys } from "../crypto.ts";
@@ -50,6 +51,14 @@ export function insertTenantWebhookDeliverySync(
     required,
   );
 }
+
+export const repoEventDeps = {
+  sub: (eventsJson: string, eventType: string): boolean => {
+    const events = readWebhookEvents(eventsJson);
+    return events !== null && webhookSubscribes(events, eventType);
+  },
+  insert: insertTenantWebhookDeliverySync,
+};
 
 /**
  * Persists outbound webhook messages synchronously to TenantDO SQLite, durably arms the

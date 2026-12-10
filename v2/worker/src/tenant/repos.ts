@@ -8,7 +8,7 @@ import { ApiError, extractApiError } from "../types.ts";
 import { type RepoRecord, parsePaginationCursor } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
 import type { RepoForkedFromInput } from "../camelfs/repo-events.ts";
-import { kickTenantWebhookOutbox, runTenantTx } from "./cma-webhooks.ts";
+import { kickTenantWebhookOutbox, repoEventDeps, runTenantTx } from "./cma-webhooks.ts";
 import { recordOpsAuditSync } from "./ops.ts";
 
 // ---- 4b. Tenant-Scoped Skills ----
@@ -286,7 +286,7 @@ export async function createRepo(t: Tenant, body?: {
       );
     }
     return queueFork
-      ? queueFork(t.ctx.storage.sql, profile.id, repoId, lineage, defaultRef, commit, createdAt, body!.forkedFrom!)
+      ? queueFork(t.ctx.storage.sql, profile.id, repoId, lineage, defaultRef, commit, createdAt, body!.forkedFrom!, repoEventDeps)
       : false;
   });
   if (forkEventEnqueued) await kickTenantWebhookOutbox(t, createdAt);
