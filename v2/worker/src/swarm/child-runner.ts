@@ -530,7 +530,7 @@ async function resolveOrCreateWorkerAgent(
       // Tag forked repo with `forAgent` so `cleanupEphemeralAgent` -> `deleteAgentOwnedRepos`
       // deletes it automatically unless `keepAgent: true`.
       const cfs = new CamelFsClient(env, tenantId);
-      const forked = await cfs.forkLineage(sourceLineage, { sourceRef: sourceBranch });
+      const forked = await cfs.forkLineage(sourceLineage, { sourceRef: sourceBranch, internal: true });
       const repoRec = await tenantStub.createRepo({
         name: `${workerKey}-fork`,
         existingLineage: forked.lineage,

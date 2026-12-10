@@ -517,7 +517,7 @@ export async function createMemoryStore(ctx: MemoryCtx, input: CreateMemoryStore
   const description = validateStoreDescription(input.description);
   const metadata = validateStoreMetadata(input.metadata);
   const id = memId("memstore");
-  const repo = await ctx.tenant.createRepo({ name: `memory-store-${id}` });
+  const repo = await ctx.tenant.createRepo({ name: `memory-store-${id}`, internal: true });
   const now = new Date().toISOString();
   const store: StoredStore = {
     id,
@@ -806,6 +806,7 @@ async function applyChanges(
     message,
     ...(puts.length > 0 ? { puts } : {}),
     ...(deletes.length > 0 ? { deletes } : {}),
+    suppressEvent: true,
   });
   await ctx.tenant.updateRepoCommit(doc.repoId, out.commit).catch(() => {});
   const now = new Date().toISOString();
@@ -1287,7 +1288,7 @@ export async function importMemoryStore(
   }
   const now = new Date().toISOString();
   const time = (v: unknown) => (typeof v === "string" && Number.isFinite(Date.parse(v)) ? v : now);
-  const repo = await ctx.tenant.createRepo({ name: `memory-store-${id}` });
+  const repo = await ctx.tenant.createRepo({ name: `memory-store-${id}`, internal: true });
   const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
   const parsed = memories.map((m) => normalizeMemoryPath(m.path, { requireLeadingSlash: true }));
   const commits: string[] = new Array(memories.length);
@@ -1528,6 +1529,7 @@ async function writeRepoBatched(
       message: opts.message,
       ...(puts.length > 0 ? { puts } : {}),
       ...(dels.length > 0 ? { deletes: dels } : {}),
+      suppressEvent: true,
     });
     head = out.commit;
     opts.onCommit?.(start, end, out.commit);

@@ -51,4 +51,61 @@ describe("Add webhook dialog", () => {
     expect(screen.getByText("Copy your signing secret now")).toBeTruthy();
     expect(screen.queryByText("This webhook already exists")).toBeNull();
   });
+
+  it("lets users opt into repository events alone and renders their labels", async () => {
+    const writes: Array<{ body: unknown }> = [];
+    const repoHook = {
+      id: "wh_repo",
+      url: "https://hooks.example.com/repo",
+      events: ["repo.checkpoint", "repo.forked"],
+      enabled: true,
+      createdAt: 3,
+    };
+    let hooks = [existing];
+    vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/console/v2/webhooks" && init?.method === "POST") {
+        writes.push({ body: JSON.parse(String(init.body)) });
+        hooks = [repoHook, existing];
+        return json({ ...repoHook, secret: "whsec_repo" }, 201);
+      }
+      return json({ webhooks: hooks });
+    }));
+
+    const dialog = await openDialog(repoHook.url);
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "All events" }));
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /^Repo checkpoint/ }));
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /^Repo forked/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add webhook" }));
+
+    expect(await screen.findByText("Copy your signing secret now")).toBeTruthy();
+    expect(writes).toEqual([{ body: { url: repoHook.url, events: ["repo.checkpoint", "repo.forked"] } }]);
+    expect((await screen.findAllByText("Repo checkpoint, Repo forked")).length).toBeGreaterThan(0);
+  });
+
+  it("lets users opt into repository events alongside All events", async () => {
+    const writes: Array<{ body: unknown }> = [];
+    const bothHook = {
+      id: "wh_both",
+      url: "https://hooks.example.com/both",
+      events: ["*", "repo.restored"],
+      enabled: true,
+      createdAt: 4,
+    };
+    let hooks = [existing];
+    vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/console/v2/webhooks" && init?.method === "POST") {
+        writes.push({ body: JSON.parse(String(init.body)) });
+        hooks = [bothHook, existing];
+        return json({ ...bothHook, secret: "whsec_both" }, 201);
+      }
+      return json({ webhooks: hooks });
+    }));
+
+    const dialog = await openDialog(bothHook.url);
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /^Repo restored/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add webhook" }));
+
+    expect(await screen.findByText("Copy your signing secret now")).toBeTruthy();
+    expect(writes).toEqual([{ body: { url: bothHook.url, events: ["*", "repo.restored"] } }]);
+  });
 });

@@ -22,10 +22,13 @@ export function nextTenantWebhookDueAt(t: Tenant): number | null {
   return next === null ? null : Math.max(next, Date.now() + 250);
 }
 
-/**
- * Persists outbound webhook messages synchronously to TenantDO SQLite, durably arms the
- * `TENANT_WEBHOOK_OUTBOX_JOB` alarm before returning, and kicks an optional fast-path drain via `waitUntil`.
- */
+/** Arms `TENANT_WEBHOOK_OUTBOX_JOB` durably before returning and kicks an optional fast-path drain via `waitUntil`. */
+export async function kickTenantWebhookOutbox(t: Tenant, now = Date.now()): Promise<void> {
+  await scheduleJob(t, TENANT_WEBHOOK_OUTBOX_JOB, now + 250);
+  // Start now; the armed alarm is the durable backstop if this isolate goes away.
+  t.ctx.waitUntil(drainTenantWebhookOutboxNow(t));
+}
+
 async function enqueueTenantWebhookDeliveries(
   t: Tenant,
   entries: Array<{ id: string; message: QueueMessagePayload; required: 0 | 1 | 2 }>,
@@ -36,8 +39,7 @@ async function enqueueTenantWebhookDeliveries(
   const write = () => {
     for (const entry of entries) {
       sql.exec(
-        `INSERT OR IGNORE INTO tenant_webhook_deliveries (id, message_json, next_attempt_at, required, created_at)
-           VALUES (?1, ?2, ?3, ?4, ?3)`,
+        "INSERT OR IGNORE INTO tenant_webhook_deliveries(id,message_json,next_attempt_at,required,created_at)VALUES(?1,?2,?3,?4,?3)",
         entry.id,
         JSON.stringify(entry.message),
         now,
@@ -45,14 +47,9 @@ async function enqueueTenantWebhookDeliveries(
       );
     }
   };
-  if (typeof t.ctx.storage.transactionSync === "function") {
-    t.ctx.storage.transactionSync(write);
-  } else {
-    write();
-  }
-  await scheduleJob(t, TENANT_WEBHOOK_OUTBOX_JOB, now + 250);
-  // Start now; the armed alarm is the durable backstop if this isolate goes away.
-  t.ctx.waitUntil(drainTenantWebhookOutboxNow(t));
+  if (typeof t.ctx.storage.transactionSync === "function") t.ctx.storage.transactionSync(write);
+  else write();
+  await kickTenantWebhookOutbox(t, now);
 }
 
 function drainTenantWebhookOutboxNow(t: Tenant): Promise<void> {

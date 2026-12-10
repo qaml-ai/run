@@ -761,6 +761,56 @@ export interface ModelInfo {
 }
 export interface ListModelsOptions { provider?: string; includeUnavailable?: boolean; keyScope?: string; }
 
+export type RepoWebhookEventType = "repo.checkpoint" | "repo.forked" | "repo.restored";
+export type RepoEventSource = "api" | "mcp" | "agent" | "auto_checkpoint" | "channel";
+export interface RepoFileChangeCounts {
+  added: number;
+  modified: number;
+  deleted: number;
+}
+export interface RepoCheckpointEventData {
+  repoId: string | null;
+  lineage: string;
+  tenantId: string;
+  ref: string;
+  commit: string;
+  parentCommit: string | null;
+  firstCommit?: string;
+  commitCount: number;
+  seq: number;
+  source: RepoEventSource;
+  actor?: string;
+  changes: RepoFileChangeCounts;
+  coalesced: boolean;
+  windowMs?: number;
+}
+export interface RepoForkedEventData {
+  repoId: string;
+  lineage: string;
+  tenantId: string;
+  ref: string;
+  commit: string;
+  sourceRepoId: string | null;
+  sourceLineage: string;
+  sourceRef?: string;
+  atCommit: string;
+  source: "api" | "agent";
+  actor?: string;
+}
+export interface RepoRestoredEventData {
+  repoId: string | null;
+  lineage: string;
+  tenantId: string;
+  ref: string;
+  commit: string;
+  parentCommit: string;
+  previousCommit: string;
+  targetCommit: string;
+  seq: number;
+  source: "api" | "agent";
+  actor?: string;
+}
+
 export type WebhookDeliveryError = `http_${number}` | "timeout" | "redirect" | "invalid_webhook_url" | "network";
 export interface WebhookDelivery {
   at: number;

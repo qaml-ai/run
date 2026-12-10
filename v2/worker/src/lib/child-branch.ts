@@ -1,4 +1,4 @@
-import { CamelFsClient } from "../camelfs.ts";
+import { CamelFsClient, forkTrackedRepo } from "../camelfs.ts";
 import type { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, type Env } from "../types.ts";
 import { isRestricted, type WorkspaceAccess } from "./workspace-access.ts";
@@ -160,14 +160,16 @@ export async function provisionChildWorkspace(
   }
 
   if (forkRepo && parentLineage) {
-    const cfs = new CamelFsClient(env, tenantId);
-    const forked = await cfs.forkLineage(parentLineage, { sourceRef: parent.branch });
-    const repoRec = await tenantStub.createRepo({
-      name: `${childKey}-fork`,
-      existingLineage: forked.lineage,
-      defaultRef: forked.ref,
-      commit: forked.commit,
-    });
+    const repoRec = await forkTrackedRepo(
+      new CamelFsClient(env, tenantId),
+      tenantStub,
+      `${childKey}-fork`,
+      parentLineage,
+      parent.branch,
+      "agent",
+      parent.agentId ? `agent:${parent.agentId}` : undefined,
+      parentRepoId,
+    );
     return { repoId: repoRec.repoId, lineage: repoRec.lineage, branch: repoRec.defaultRef };
   }
 

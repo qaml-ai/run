@@ -4,6 +4,7 @@ import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { isSuspensionEnforced, suspensionError } from "../abuse-controls.ts";
 import { randomId } from "../crypto.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
+import { recordCriticalSignal } from "../critical-signal.ts";
 import { activationOf, newActivation, type Activation } from "../lib/isolate-first.ts";
 import { BINDING_PENDING_CODE, isBindingPending, lineageBindingPending, refuseBindingPending } from "./transfer-window.ts";
 import { ApiError, extractApiError, type Env, type RpcStub } from "../types.ts";
@@ -40,6 +41,28 @@ import { sandboxServicesKey, type SandboxService } from "../lib/sandbox-env.ts";
 import { effectiveVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { clampVmIdleTimeoutS, VM_IDLE_TIMEOUT_HARD_MAX_S } from "../lib/vm-idle.ts";
 import { logEvent, singleFlight } from "../lib/reliable.ts";
+import {
+  REPO_CHECKPOINT_COALESCE_MAX_WAIT_MS,
+  REPO_CHECKPOINT_COALESCE_MS,
+  REPO_EVENT_MISSING_METHOD_MAX_AGE_MS,
+  REPO_EVENT_MISSING_METHOD_RETRY_MS,
+  REPO_EVENTS_NO_SUBSCRIBER_TTL_MS,
+  type EmitRepoEventsResult,
+  type RepoEventSource,
+  type RepoFileChangeCounts,
+  type SealedRepoEvent,
+} from "./repo-events.ts";
+import {
+  changeTracker,
+  clearRepoEventsStorage,
+  errMsg,
+  flushRepoEventsOutbox,
+  hasPendingRepoEvents,
+  nextRepoEventAlarmTarget,
+  recordCheckpointEvent,
+  recordRestoredEvent,
+  REPO_EVENTS_MODE_KEY,
+} from "./lineage-repo-events.ts";
 import { GC_REGISTER_MAX, gcControl, gcIndexNamespace, registerObjects, type GcItem } from "./object-index.ts";
 import {
   accessFromKey,
@@ -671,12 +694,16 @@ const READ_MANY_CONCURRENCY = 8;
 export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly sql: SqlStorage;
   private flushInFlight: Promise<number> | null = null;
+  private repoEventFlushInFlight: Promise<{ hadError: boolean }> | null = null;
   /** vmIds with an exec in progress on this isolate (command + collect + commit); reapers skip them. */
   private readonly activeExecs = new Map<string, number>();
   /** Coalesces concurrent retries of the same `(vmId, execId)` (e.g. a verify step resumed after an AgentDO restart). */
   private readonly inFlightExecs = singleFlight<string, CamelFsVmExecResult>();
   /** Coalesces concurrent retries of the same shallow fork on this source lineage. */
-  private readonly inFlightShallowForks = singleFlight<string, { lineage: string; ref: string; commit: string; tree: string }>();
+  private readonly inFlightShallowForks = singleFlight<
+    string,
+    { lineage: string; ref: string; commit: string; tree: string; sourceCommit?: string }
+  >();
   /** vmIds whose stop is in progress; a concurrent exec waits for it and then reports vm_stopped. */
   private readonly stopping = new Map<string, Promise<unknown>>();
   /** vmIds currently running `tryDestroyPendingVm` on this isolate, so an alarm does not overlap an eager destroy. */
@@ -714,7 +741,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     this.sql = ctx.storage.sql;
     this.initSchema();
     const nextPendingDestroy = this.nextPendingVmDestroyAt();
-    if (this.countOutbox() > 0 || nextPendingDestroy !== null) {
+    const pendingRepoEvents = hasPendingRepoEvents(ctx.storage.kv);
+    if (this.countOutbox() > 0 || nextPendingDestroy !== null || pendingRepoEvents) {
       this.ctx.waitUntil(
         (async () => {
           if (this.countOutbox() > 0) {
@@ -723,6 +751,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           const destroyAt = this.nextPendingVmDestroyAt();
           if (destroyAt !== null) {
             await this.armAlarmNoLaterThan(Math.max(destroyAt, Date.now() + 1_000));
+          }
+          if (hasPendingRepoEvents(ctx.storage.kv)) {
+            const repoEventAt = nextRepoEventAlarmTarget(ctx.storage.kv);
+            if (repoEventAt !== null) {
+              await this.armAlarmNoLaterThan(repoEventAt);
+            }
           }
         })().catch((err) => {
           console.error("camelfs: constructor recovery alarm arm failed", err instanceof Error ? err.message : String(err));
@@ -1124,8 +1158,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             if (!prearmed || this.countOutbox() > 0) return;
             const current = await this.ctx.storage.getAlarm().catch(() => null);
             if (current !== prearmAt || this.countOutbox() > 0) return;
-            if (previousAlarm !== null) {
-              await this.ctx.storage.setAlarm(previousAlarm).catch((err) => {
+            const d = this.nextPendingVmDestroyAt();
+            const r = nextRepoEventAlarmTarget(this.ctx.storage.kv);
+            const dt = d !== null ? Math.max(d, Date.now() + 1_000) : Infinity;
+            const rt = r ?? Infinity;
+            const restoreAt = Math.min(previousAlarm ?? Infinity, dt, rt);
+            if (Number.isFinite(restoreAt)) {
+              await this.ctx.storage.setAlarm(restoreAt).catch((err) => {
                 console.error("camelfs: restore prior alarm after outbox drain failed", err instanceof Error ? err.message : String(err));
               });
             } else {
@@ -1137,17 +1176,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
               console.error("camelfs: schedule reap alarm after outbox drain failed", err instanceof Error ? err.message : String(err));
             });
             this.scheduleMaintenanceAlarm();
-            const nextPendingDestroy = this.nextPendingVmDestroyAt();
-            if (nextPendingDestroy !== null) {
-              await this.armAlarmNoLaterThan(Math.max(nextPendingDestroy, Date.now() + 1_000)).catch((err) => {
-                console.error("camelfs: re-arm pending vm destroy alarm failed", err instanceof Error ? err.message : String(err));
-              });
-            }
-            if (this.countOutbox() > 0) {
-              await this.armAlarmNoLaterThan(Date.now() + OUTBOX_RETRY_MS).catch((err) => {
-                console.error("camelfs: re-arm outbox alarm failed", err instanceof Error ? err.message : String(err));
-              });
-            }
           })
           .catch(async (err) => {
             console.warn("camelfs: outbox flush failed; retrying from alarm", err instanceof Error ? err.message : String(err));
@@ -1164,6 +1192,84 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const existing = await this.ctx.storage.getAlarm();
     if (existing !== null && existing <= at) return;
     await this.ctx.storage.setAlarm(at);
+  }
+
+  protected repoEventMs(index: number): number {
+    return [
+      REPO_CHECKPOINT_COALESCE_MS,
+      REPO_CHECKPOINT_COALESCE_MAX_WAIT_MS,
+      REPO_EVENTS_NO_SUBSCRIBER_TTL_MS,
+      REPO_EVENT_MISSING_METHOD_RETRY_MS,
+      REPO_EVENT_MISSING_METHOD_MAX_AGE_MS,
+    ][index];
+  }
+
+  protected deliverRepoEventsToTenant(tenantId: string, events: SealedRepoEvent[]): Promise<EmitRepoEventsResult> {
+    return getTenantStub(this.env, tenantId).emitRepoEvents(events);
+  }
+
+  protected recordRepoEventCriticalSignal(tenantId: string, detail: string): void {
+    recordCriticalSignal(this.env.ANALYTICS, "outbound_delivery_dropped", { tenantId, detail });
+  }
+
+  private onCheckpoint(
+    ref: string,
+    commit: string,
+    parent: string | null,
+    explicit: RepoEventSource | undefined,
+    holder: string,
+    author: string,
+    changes: RepoFileChangeCounts,
+    now: number,
+  ): number | null {
+    return recordCheckpointEvent(
+      this.ctx.storage.kv,
+      this.requireLineage().tenant_id,
+      ref,
+      commit,
+      parent,
+      explicit,
+      holder,
+      author,
+      changes,
+      now,
+      this.repoEventMs(0),
+      this.repoEventMs(1),
+    );
+  }
+
+  private async afterRepoEvent(dueAt: number | null, flushOutbox: boolean, arm = true): Promise<void> {
+    if (arm && dueAt !== null) await this.armAlarmNoLaterThan(dueAt).catch(() => {});
+    if (flushOutbox) this.triggerAsyncOutboxFlush();
+    if (dueAt !== null && dueAt <= Date.now()) {
+      this.ctx.waitUntil(this.flushDueRepoEvents().catch(() => {}));
+    }
+  }
+
+  protected async flushDueRepoEvents(now = Date.now(), beforeDelete = false): Promise<{ hadError: boolean }> {
+    if (this.repoEventFlushInFlight && !beforeDelete) return this.repoEventFlushInFlight;
+    const prev = this.repoEventFlushInFlight;
+    const run = (async () => {
+      if (beforeDelete && prev) await prev.catch(() => {});
+      return flushRepoEventsOutbox(
+        this.ctx,
+        () => this.getLineageMeta(),
+        now,
+        {
+          deliver: (t, e) => this.deliverRepoEventsToTenant(t, e),
+          signal: (t, d) => this.recordRepoEventCriticalSignal(t, d),
+          ms: (k) => this.repoEventMs(k),
+          arm: (at) => this.armAlarmNoLaterThan(at),
+        },
+        beforeDelete,
+      );
+    })();
+    this.repoEventFlushInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.repoEventFlushInFlight === run) this.repoEventFlushInFlight = null;
+    }
   }
 
   // ---- Storage maintenance ----
@@ -1714,6 +1820,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
      * until it closes the handover (finishForkImport).
      */
     forkedFrom?: string;
+    /** True for internal non-workspace lineages (memory stores, dreams, staged files, swarm scratch forks). */
+    internal?: boolean;
     /** Source lineage's tenant when different from `tenantId` (allowed only for `"default"` -> tenant forks). */
     forkedFromTenantId?: string;
     /**
@@ -1813,6 +1921,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         this.putMetaRow("commit", commitHash, JSON.stringify(initCommitObj));
       }
       this.indexCommits([commitHash]);
+      if (req.internal) this.ctx.storage.kv.put(REPO_EVENTS_MODE_KEY, "off");
       if (req.forkedFrom) {
         const parentMeta: ForkParentMeta = req.shallowFork
           ? {
@@ -1882,6 +1991,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         logLabel: "destroy container on lineage delete",
       });
     }
+    await this.flushDueRepoEvents(Date.now(), true);
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`DELETE FROM exec_receipts`);
       this.sql.exec(`DELETE FROM exec_receipt_outputs`);
@@ -1901,6 +2011,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       this.sql.exec(`DROP TABLE IF EXISTS gc_backfill_hashes`);
       this.ctx.storage.kv.delete(GC_LINEAGE_NOTED_KEY);
       this.ctx.storage.kv.delete(GC_BACKFILL_KEY);
+      clearRepoEventsStorage(this.ctx.storage.kv);
     });
     this.treeCache.clear();
     this.treeCacheBytes = 0;
@@ -2097,7 +2208,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     targetRef?: string;
     atCommit?: string;
     tenantId?: string;
-  }): Promise<{ lineage: string; ref: string; commit: string; tree: string }> {
+    internal?: boolean;
+  }): Promise<{ lineage: string; ref: string; commit: string; tree: string; sourceCommit?: string }> {
     return this.forkLineage({ ...req, shallow: true });
   }
 
@@ -2107,8 +2219,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     targetRef?: string;
     atCommit?: string;
     tenantId?: string;
+    internal?: boolean;
     shallow?: boolean;
-  }): Promise<{ lineage: string; ref: string; commit: string; tree: string }> {
+  }): Promise<{ lineage: string; ref: string; commit: string; tree: string; sourceCommit?: string }> {
     if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "forkLineage");
     const meta = this.requireLineage();
     const targetLineage = (req.targetLineage ?? "").trim() || randomId("lin");
@@ -2129,10 +2242,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       if (explicitTarget) {
         const key = `${targetLineage}\0${targetTenant}\0${targetRef}\0${resolved.hash}`;
         return this.inFlightShallowForks.run(key, () =>
-          this.forkLineageShallowInternal(meta, targetLineage, targetTenant, targetRef, resolved),
+          this.forkLineageShallowInternal(meta, targetLineage, targetTenant, targetRef, resolved, Boolean(req.internal)),
         );
       }
-      return this.forkLineageShallowInternal(meta, targetLineage, targetTenant, targetRef, resolved);
+      return this.forkLineageShallowInternal(meta, targetLineage, targetTenant, targetRef, resolved, Boolean(req.internal));
     }
     const treeEntries = await this.getTreeFast(resolved.commit.tree);
 
@@ -2153,6 +2266,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       initialTreeEntries: treeEntries,
       failIfExists: true,
       forkedFrom: meta.lineage,
+      ...(req.internal ? { internal: true } : {}),
       forkedFromTenantId: meta.tenant_id,
     });
     try {
@@ -2169,6 +2283,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       ref: targetRef,
       commit: resolved.hash,
       tree: resolved.commit.tree,
+      sourceCommit: resolved.hash,
     };
   }
 
@@ -2178,7 +2293,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     targetTenant: string,
     targetRef: string,
     resolved: { hash: string; commit: CommitObject },
-  ): Promise<{ lineage: string; ref: string; commit: string; tree: string }> {
+    internal = false,
+  ): Promise<{ lineage: string; ref: string; commit: string; tree: string; sourceCommit?: string }> {
     const treeEntries = await this.getTreeFast(resolved.commit.tree);
 
     // Strip parent links so the shallow fork starts as a single root commit with no source history.
@@ -2221,6 +2337,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       initialTreeEntries: treeEntries,
       failIfExists: true,
       forkedFrom: meta.lineage,
+      ...(internal ? { internal: true } : {}),
       forkedFromTenantId: meta.tenant_id,
       shallowFork: {
         sourceCommit: resolved.hash,
@@ -2256,6 +2373,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       ref: created.defaultRef,
       commit: created.commit,
       tree: created.tree,
+      sourceCommit: resolved.hash,
     };
   }
 
@@ -2776,6 +2894,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const latestRef = this.getRefRow(refName)!;
     const entries = await this.getTreeFast(latestRef.tree_hash);
     const treeMap = new Map<string, TreeEntry>(entries.map((e) => [e.path, e]));
+    const tracker = changeTracker(this.ctx.storage.kv, now, treeMap, !req.suppressEvent);
 
     const vmOps: WorkspaceFileOp[] = [];
     const changedSet = new Set<string>();
@@ -2786,6 +2905,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       const to = normalizeRelPath(mv.to, false);
       const src = treeMap.get(from);
       if (!src) throw new ApiError(404, "not_found", `move source "${from}" does not exist`);
+      tracker.mark(from);
+      tracker.mark(to);
       treeMap.delete(from);
       treeMap.set(to, { ...src, path: to });
       changedSet.add(from);
@@ -2795,6 +2916,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
     for (const d of req.deletes ?? []) {
       const norm = normalizeRelPath(d, false);
+      tracker.mark(norm);
       treeMap.delete(norm);
       changedSet.add(norm);
       vmOps.push({ kind: "delete", path: norm });
@@ -2822,6 +2944,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
     const blobHashes = await Promise.all(preparedPuts.map((item) => item.data ? hashObject("blob", item.data) : item.blob));
     preparedPuts.forEach((item, idx) => {
+      tracker.mark(item.norm);
       treeMap.set(item.norm, {
         path: item.norm,
         type: "file",
@@ -2837,6 +2960,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     });
 
     const newTreeEntries = [...treeMap.values()];
+    const changes = tracker.done(changedSet);
     // Refused before anything is written: the ref keeps its head.
     assertMountableTree(newTreeEntries);
     const newTreeBytes = encodeTreeBytes(newTreeEntries);
@@ -2856,9 +2980,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       ...preparedPuts.flatMap((item,index)=>item.data ? [{hash:blobHashes[index]!,data:item.data}] : []),
       {hash:newTreeHash,data:newTreeBytes}, {hash:newCommitHash,data:newCommitBytes},
     ];
-    const tenant = getTenantStub(this.env, this.requireLineage().tenant_id);
+    const meta = this.requireLineage();
+    const tenant = getTenantStub(this.env, meta.tenant_id);
     let reservations: string[] = [];
     let committed = false;
+    let checkpointDueAt = null as number | null;
     try {
       // Reserve before any writes, but only charge hot/outbox objects permanently
       // after the ref CAS commits. A CAS loser must not consume ghost storage.
@@ -2977,15 +3103,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
               liveVm.vm_id,
             );
           }
+          if (!req.suppressEvent) {
+            checkpointDueAt = this.onCheckpoint(refName, newCommitHash, latestRef.commit_hash, req.eventSource, holder, author, changes, now);
+          }
         });
       });
 
       committed = true;
+      if (checkpointDueAt !== null) await this.armAlarmNoLaterThan(checkpointDueAt).catch(() => {});
       if(reservations.length) await tenant.finishAbuseStorageWrites(reservations);
 
-      if (outboxToEnqueue.length > 0) {
-        this.triggerAsyncOutboxFlush();
-      }
+      await this.afterRepoEvent(checkpointDueAt, outboxToEnqueue.length > 0, false);
 
       return {
         commit: newCommitHash,
@@ -3230,6 +3358,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     holder?: string;
     author?: string;
     message?: string;
+    eventSource?: RepoEventSource;
   }): Promise<{ commit: string; tree: string }> {
     this.requireLineage();
     return this.asRefWrite((req.ref ?? "").trim() || DEFAULT_REF, () => this.restoreOnRef(req));
@@ -3267,12 +3396,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     holder?: string;
     author?: string;
     message?: string;
+    eventSource?: RepoEventSource;
   }): Promise<{ commit: string; tree: string }> {
     const refName = (req.ref ?? "").trim() || DEFAULT_REF;
     if (!req.targetCommit?.trim()) {
       throw new ApiError(400, "invalid_request", "targetCommit is required");
     }
-    const { commit: targetObj } = await this.resolveCommit(req.targetCommit);
+    const { hash: targetCommitHash, commit: targetObj } = await this.resolveCommit(req.targetCommit);
     const holder = (req.holder ?? "").trim();
 
     this.assertRestoreReady(refName, holder, req.expectedCommit);
@@ -3300,9 +3430,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     };
     const newCommitBytes = encodeCommitBytes(newCommitObj);
     const newCommit = await hashObject("commit", newCommitBytes);
-    const tenant = getTenantStub(this.env, this.requireLineage().tenant_id);
+    const meta = this.requireLineage();
+    const tenant = getTenantStub(this.env, meta.tenant_id);
     let reservations: string[] = [];
     let committed = false;
+    let restoreDueAt: number | null = null;
     try {
       // The admission RPC can let another writer change the ref or lease. Keep
       // this temporary until the transaction accepts the restore's new commit.
@@ -3327,10 +3459,23 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           txNow,
           refName,
         );
+        restoreDueAt = recordRestoredEvent(
+          this.ctx.storage.kv,
+          meta,
+          refName,
+          newCommit,
+          parentCommit,
+          targetCommitHash,
+          req.eventSource,
+          holder,
+          newCommitObj.author,
+          txNow,
+        );
       });
       committed = true;
+      if (restoreDueAt !== null) await this.armAlarmNoLaterThan(restoreDueAt).catch(() => {});
       if (reservations.length) await tenant.finishAbuseStorageWrites(reservations);
-      this.triggerAsyncOutboxFlush();
+      await this.afterRepoEvent(restoreDueAt, true, false);
       return { commit: newCommit, tree: targetObj.tree };
     } finally {
       if (!committed) {
@@ -3671,7 +3816,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   /** Daemon call scoped to a VM: a 410 vm_lost marks the row lost before the error propagates. */
-  private async vmDaemon<T>(vmId: string, path: string, payload: unknown): Promise<T> {
+  protected async vmDaemon<T>(vmId: string, path: string, payload: unknown): Promise<T> {
     try {
       return await callContainerDaemon<T>(this.env, vmId, path, "POST", payload);
     } catch (err) {
@@ -3693,7 +3838,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
   }
 
-  private async stopVmContainer(
+  protected async stopVmContainer(
     vmId: string,
     mode: "destroy" | "unmount_and_destroy" | "strict" | "strict_tolerate_unavailable",
     logLabel: string,
@@ -4144,6 +4289,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         const stageStart = Date.now();
         const out = await this.checkpointWorkspace(vmId, author, message, {
           first: execOut.delta,
+          eventSource: "agent",
           onCommitted: (commit, batch) => {
             if (batch === 0) recordExec(commit);
             else this.updateExecReceiptCommitSync(vmId, execId, commit);
@@ -4343,7 +4489,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
    * answers JSON, which is read the same; a container DO from before proxyBytes (a deferred code update) fails the
    * call, and the chunk is asked for again as JSON. Either is remembered per VM and logged once.
    */
-  private async collectDeltaChunk(vmId: string, afterPath: string): Promise<ContainerDeltaResponse> {
+  protected async collectDeltaChunk(vmId: string, afterPath: string): Promise<ContainerDeltaResponse> {
     const payload = { vmId, twoPhase: true, afterPath, ...DELTA_COLLECT_OPTIONS };
     if (!this.binaryDeltaUnsupported.has(vmId)) {
       try {
@@ -4605,11 +4751,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     author: string,
     message: string,
     updates: TreeUpdate[],
+    now = Date.now(),
   ): Promise<{
     changed: boolean;
     commit: string;
     tree: string;
     filesChanged: string[];
+    changes: RepoFileChangeCounts;
     treeEntries: TreeEntry[];
     treeBytes: Uint8Array;
     commitObj: CommitObject;
@@ -4617,8 +4765,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   } | null> {
     const entries = await this.getTreeFast(baseTreeHash);
     const treeMap = new Map<string, TreeEntry>(entries.map((e) => [e.path, e]));
+    const tracker = changeTracker(this.ctx.storage.kv, now, treeMap, true);
     const changed = new Set<string>();
     for (const u of updates) {
+      tracker.mark(u.path);
       if (u.entry === null) {
         if (treeMap.delete(u.path)) changed.add(u.path);
         continue;
@@ -4630,14 +4780,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
     }
     if (changed.size === 0) return null;
+    const changes = tracker.done(changed);
     const treeEntries = [...treeMap.values()];
     assertMountableTree(treeEntries);
     const treeBytes = encodeTreeBytes(treeEntries);
     const tree = await hashObject("tree", treeBytes);
-    const commitObj: CommitObject = { tree, parents: [baseCommit], author, message, createdAt: Date.now() };
+    const commitObj: CommitObject = { tree, parents: [baseCommit], author, message, createdAt: now };
     const commitBytes = encodeCommitBytes(commitObj);
     const commit = await hashObject("commit", commitBytes);
-    return { changed: true, commit, tree, filesChanged: [...changed].sort(), treeEntries, treeBytes, commitObj, commitBytes };
+    return { changed: true, commit, tree, filesChanged: [...changed].sort(), changes, treeEntries, treeBytes, commitObj, commitBytes };
   }
 
   /**
@@ -4655,11 +4806,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     preserve=false,
     /** Runs inside the transaction that moves the ref, with the commit it publishes (the exec's receipt). */
     onCommitted?: (commit: CamelFsVmExecResult["commit"]) => void,
+    eventSource: RepoEventSource = "agent",
   ): Promise<CamelFsVmExecResult["commit"]> {
     await this.testHold("before_commit");
     const ref = this.getVmRow(vmId)?.ref;
     if (!ref) throw new ApiError(410, "vm_stopped", `vm "${vmId}" stopped before its workspace changes were committed`);
-    return this.withRefLock(ref, () => this.commitStagedDeltaLocked(vmId, author, message, staged, preserve, onCommitted));
+    return this.withRefLock(ref, () => this.commitStagedDeltaLocked(vmId, author, message, staged, preserve, onCommitted, eventSource));
   }
 
   /**
@@ -4684,14 +4836,16 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
   }
 
-  private async commitStagedDeltaLocked(
+  protected async commitStagedDeltaLocked(
     vmId: string,
     author: string,
     message: string,
     staged: StagedWorkspaceDelta,
     preserve: boolean,
     onCommitted?: (commit: CamelFsVmExecResult["commit"]) => void,
+    eventSource: RepoEventSource = "agent",
   ): Promise<CamelFsVmExecResult["commit"]> {
+    const meta = this.requireLineage();
     for (let attempt = 0; ; attempt++) {
       const vm = this.getVmRow(vmId);
       if (!vm || vm.state !== "running") {
@@ -4708,6 +4862,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
       await this.admitObjects([{hash:built.tree,data:built.treeBytes},{hash:built.commit,data:built.commitBytes}],preserve);
       const now = Date.now();
+      let checkpointDueAt = null as number | null;
       try {
         this.ctx.storage.transactionSync(() => {
           const freshVm = this.getVmRow(vmId);
@@ -4760,13 +4915,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
               this.sql.exec(`INSERT OR IGNORE INTO pending_acks (vm_id, delta_id, created_at) VALUES (?, ?, ?)`, vmId, id, now);
             }
           }
+          checkpointDueAt = this.onCheckpoint(freshVm.ref, built.commit, base, eventSource, "", author, built.changes, now);
           onCommitted?.({ changed: true, commit: built.commit, tree: built.tree, filesChanged: built.filesChanged });
         });
       } catch (err) {
         if (err instanceof ApiError && err.code === "cas_conflict" && attempt === 0) continue;
         throw err;
       }
-      this.triggerAsyncOutboxFlush();
+      await this.afterRepoEvent(checkpointDueAt, true);
       return { changed: true, commit: built.commit, tree: built.tree, filesChanged: built.filesChanged };
     }
   }
@@ -4786,6 +4942,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     opts: {
       first?: ContainerDeltaResponse;
       preserve?: () => boolean;
+      eventSource?: RepoEventSource;
       onCommitted?: (commit: CamelFsVmExecResult["commit"], batch: number) => void;
     } = {},
   ): Promise<{
@@ -4835,6 +4992,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             staged,
             opts.preserve?.() ?? false,
             opts.onCommitted ? (c) => opts.onCommitted!(withFiles(c), n) : undefined,
+            opts.eventSource ?? "agent",
           );
           publishMs += Date.now() - publishStart;
           if (cr.changed) {
@@ -5094,6 +5252,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       try {
         const out = await this.checkpointWorkspace(vmId, `agent:${vm.holder}`, "vm stop: final workspace sync", {
           preserve: refreshAbuse,
+          eventSource: "auto_checkpoint",
         });
         if (out.commit?.changed) headCommit = out.commit.commit;
         if (!out.more && out.skipped.length) {
@@ -5321,6 +5480,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
     }
     await this.drainPendingVmDestroys(now);
+    let repoEventFlushFailed = false;
+    if (hasPendingRepoEvents(this.ctx.storage.kv)) {
+      repoEventFlushFailed = await this.flushDueRepoEvents(Date.now())
+        .then((r) => r.hadError)
+        .catch(() => true);
+    }
     await this.scheduleReapAlarm();
     const nextPendingDestroy = this.nextPendingVmDestroyAt();
     if (nextPendingDestroy !== null) {
@@ -5332,6 +5497,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (this.countOutbox() > 0) {
       // A large outbox continues after a brief pause (the flush wrote its share); a failed flush waits before it tries again.
       await this.armAlarmNoLaterThan(Date.now() + (outboxFailed ? OUTBOX_RETRY_MS : OUTBOX_CONTINUE_MS));
+    }
+    if (hasPendingRepoEvents(this.ctx.storage.kv)) {
+      const nextRepoEvent = nextRepoEventAlarmTarget(this.ctx.storage.kv, repoEventFlushFailed);
+      if (nextRepoEvent !== null) {
+        await this.armAlarmNoLaterThan(nextRepoEvent);
+      }
     }
     await this.runStorageMaintenance().catch((err) => {
       console.error("camelfs: storage maintenance failed", err instanceof Error ? err.message : String(err));

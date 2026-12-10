@@ -30,7 +30,7 @@ import {
   verifyAdminHeader,
 } from "./auth.ts";
 import { recordCamelRunAnalytics } from "./analytics.ts";
-import { CamelFsClient, useCloudflareCamelfsBackend } from "./camelfs.ts";
+import { CamelFsClient, forkTrackedRepo, useCloudflareCamelfsBackend } from "./camelfs.ts";
 import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { registerVaultResealRoute } from "./vault-reseal-routes.ts";
@@ -1380,6 +1380,7 @@ app.post("/v2/repos/:repoId/write", repoRoute("repo:write", { allowRepoToken: tr
     puts: body.puts,
     deletes: body.deletes,
     moves: body.moves,
+    eventSource: "api",
   });
   await tenantStub.updateRepoCommit(repo.repoId, out.commit);
   return c.json(out);
@@ -1411,22 +1412,24 @@ app.get("/v2/repos/:repoId/history", repoRoute("repo:read", { allowRepoToken: tr
   })),
 ));
 
-app.post("/v2/repos/:repoId/fork", repoRoute("repo:write", async (c, { tenantStub, repo, cfs }) => {
+app.post("/v2/repos/:repoId/fork", repoRoute("repo:write", async (c, { auth, tenantStub, repo, cfs }) => {
   const body = await readOptionalJson<{ name?: string; sourceRef?: string; atCommit?: string; shallow?: unknown }>(c);
   if (body.shallow !== undefined && typeof body.shallow !== "boolean") {
     throw new ApiError(400, "invalid_request", "`shallow` must be a boolean");
   }
-  const forked = await cfs.forkLineage(repo.lineage, {
-    sourceRef: body.sourceRef || repo.defaultRef,
-    atCommit: body.atCommit,
-    ...(body.shallow !== undefined ? { shallow: body.shallow } : {}),
-  });
-  return c.json(await tenantStub.createRepo({
-    name: body.name || `${repo.name}-fork`,
-    existingLineage: forked.lineage,
-    defaultRef: forked.ref,
-    commit: forked.commit,
-  }), 201);
+  return c.json(await forkTrackedRepo(
+    cfs,
+    tenantStub,
+    body.name || `${repo.name}-fork`,
+    repo.lineage,
+    body.sourceRef || repo.defaultRef,
+    "api",
+    `tenant:${auth.tenantId}`,
+    repo.repoId,
+    body.atCommit,
+    body.shallow,
+    repo.commit,
+  ), 201);
 }));
 
 function rethrowConflictAs409(err: unknown): never {
@@ -1565,6 +1568,7 @@ app.post("/v2/repos/:repoId/restore", repoRoute("repo:write", { allowRepoToken: 
       ...(holder ? { holder } : {}),
       author: auth.kind === "repo" ? `repo-token:${auth.keyId}` : `tenant:${auth.tenantId}`,
       message: body.message || "restore",
+      eventSource: "api",
     });
   } catch (err) {
     const apiErr = extractApiError(err);

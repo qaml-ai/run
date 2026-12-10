@@ -1140,6 +1140,7 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
           message: `dream ${jobId}: chunk ${chunkIdx + 1}/${row.total_chunks}`,
           ...(normalizedPuts.length > 0 ? { puts: normalizedPuts } : {}),
           ...(normalizedDeletes.length > 0 ? { deletes: normalizedDeletes } : {}),
+          suppressEvent: true,
         });
 
         const nextIdx = chunkIdx + 1;
@@ -1600,6 +1601,7 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
             ? { puts: [...branchPuts.entries()].map(([path, content]) => ({ path, content, mode: 0o644 })) }
             : {}),
           ...(branchDeletes.size > 0 ? { deletes: [...branchDeletes] } : {}),
+          suppressEvent: true,
         });
 
         const now = Date.now();

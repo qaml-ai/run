@@ -7,6 +7,8 @@ import { compareSlug, normalizeAndValidateSkill, selectSkillsBySelectors, type S
 import { ApiError, extractApiError } from "../types.ts";
 import { type RepoRecord, parsePaginationCursor } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
+import type { RepoForkedFromInput } from "../camelfs/repo-events.ts";
+import { kickTenantWebhookOutbox } from "./cma-webhooks.ts";
 import { recordOpsAuditSync } from "./ops.ts";
 
 // ---- 4b. Tenant-Scoped Skills ----
@@ -227,8 +229,12 @@ export async function createRepo(t: Tenant, body?: {
     existingLineage?: string;
     defaultRef?: string;
     commit?: string;
+    /** True for internal non-workspace repositories (memory stores, dreams, staged files); suppresses `repo.*` events. */
+    internal?: boolean;
     /** Also points this agent at the new repo (what `updateAgentRepo` does), in the same call; `branch` defaults to the repo's. */
     forAgent?: { agentId: string; branch?: string };
+    /** Source fork details; when set, emits a transactional `repo.forked` webhook event. */
+    forkedFrom?: RepoForkedFromInput;
   }): Promise<RepoRecord> {
   const profile = requireProfile(t);
   const repoId = body?.repoId || randomId("repo", 8);
@@ -242,7 +248,7 @@ export async function createRepo(t: Tenant, body?: {
   if (!lineage) {
     const cfs = new CamelFsClient(t.env, profile.id);
     const calledAt = Date.now();
-    const created = await cfs.createLineage();
+    const created = await cfs.createLineage(undefined, body);
     const lineageMs = Date.now() - calledAt;
     const serverMs = (created as { serverMs?: number }).serverMs;
     // A new repository's lineage: the call into its new Durable Object (lineageHopMs, its creation) and the lineage's
@@ -257,25 +263,32 @@ export async function createRepo(t: Tenant, body?: {
     commit = created.commit;
   }
 
-  t.ctx.storage.sql.exec(
-    `INSERT INTO repos (id, name, lineage, default_ref, commit_hash, created_at, owner_agent_id)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
-    repoId,
-    name,
-    lineage,
-    defaultRef,
-    commit,
-    createdAt,
-    body?.forAgent?.agentId ?? null,
-  );
-  if (body?.forAgent) {
-    t.ctx.storage.sql.exec(
-      `UPDATE agents_index SET repo_id = ?1, branch = ?2, updated_at = ?3 WHERE id = ?4`,
+  const sql = t.ctx.storage.sql;
+  const writeRepo = () => {
+    sql.exec(
+      "INSERT INTO repos(id,name,lineage,default_ref,commit_hash,created_at,owner_agent_id)VALUES(?1,?2,?3,?4,?5,?6,?7)",
       repoId,
-      body.forAgent.branch || defaultRef,
-      Date.now(),
-      body.forAgent.agentId,
+      name,
+      lineage,
+      defaultRef,
+      commit,
+      createdAt,
+      body?.forAgent?.agentId ?? null,
     );
+    if (body?.forAgent) {
+      sql.exec(
+        "UPDATE agents_index SET repo_id=?1,branch=?2,updated_at=?3 WHERE id=?4",
+        repoId,
+        body.forAgent.branch || defaultRef,
+        Date.now(),
+        body.forAgent.agentId,
+      );
+    }
+  };
+  if (body?.forkedFrom) {
+    await (await import("./repo-events.ts")).commitForkRepo(t, profile.id, repoId, lineage, defaultRef, commit, createdAt, body.forkedFrom, writeRepo, kickTenantWebhookOutbox);
+  } else {
+    writeRepo();
   }
 
   return {

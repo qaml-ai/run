@@ -196,7 +196,12 @@ export async function processEventsQueueBatch(
  * Event types an endpoint gets only by naming one in its `events`: never through `*` or an empty list (which means
  * `*`), so adding one never changes what an existing endpoint receives.
  */
-export const OPT_IN_WEBHOOK_EVENTS: ReadonlySet<string> = new Set(["usage.tool_recorded"]);
+export const OPT_IN_WEBHOOK_EVENTS: ReadonlySet<string> = new Set([
+  "usage.tool_recorded",
+  "repo.checkpoint",
+  "repo.forked",
+  "repo.restored",
+]);
 
 const INVALID_EVENTS = 'events must be an array of event type strings, such as ["run.completed"]. Leave it out to get every event.';
 

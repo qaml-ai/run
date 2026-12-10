@@ -1834,7 +1834,7 @@ function createTenantMcpServer(
       if (content === undefined && base64 === undefined) throw new ApiError(400, "invalid_request", "Provide either `content` or `base64`");
       return withRepo(repoId, async (repo) => {
         const out = await cfs.write(repo.lineage, {
-          ref: ref || repo.defaultRef, expectedCommit, author: `tenant:${tenantId}`, message: message || `mcp write ${path}`, puts: [{ path, content, base64 }],
+          ref: ref || repo.defaultRef, expectedCommit, author: `tenant:${tenantId}`, message: message || `mcp write ${path}`, puts: [{ path, content, base64 }], eventSource: "mcp",
         });
         await tenantStub.updateRepoCommit(repo.repoId, out.commit);
         return out;
