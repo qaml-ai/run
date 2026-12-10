@@ -47,6 +47,12 @@ const appTester = createAppTester(App);
 const bundle = (inputData = {}, extra = {}) => ({ authData: { apiKey }, inputData, ...extra });
 const safe = (err) => redact(String(err?.message ?? err), apiKey);
 const log = (...args) => console.log(...args.map((a) => (typeof a === 'string' ? redact(a, apiKey) : a)));
+const failures = [];
+/** Records one check: logs it, and any false check fails the run (exit 1). */
+function check(name, ok, detail = '') {
+  if (!ok) failures.push(name);
+  log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? `: ${detail}` : ''}`);
+}
 
 async function deleteAgent(idOrKey) {
   const res = await fetch(apiUrl(`/v2/agents/${encodeURIComponent(idOrKey)}`), {
@@ -64,23 +70,23 @@ let failed = false;
 try {
   const me = await appTester(App.authentication.test, bundle());
   const label = await appTester(App.authentication.connectionLabel, bundle(me));
-  log(`auth test: ok (connection label present: ${Boolean(label)}, label contains key: ${String(label).includes(apiKey)})`);
+  check('auth test and connection label', Boolean(label) && !String(label).includes(apiKey));
 
   const agent = await appTester(
     App.creates.upsert_agent.operation.perform,
     bundle({ key, model: MODEL, instructions: 'Reply with the single word ok.', spend_limit_usd: '0.05' }),
   );
   agentCreated = true;
-  log(`create agent: ${agent.key} (${agent.id}) created=${agent.created} model=${agent.effective_model ?? agent.model}`);
+  check('create agent', agent.created === true && agent.key === key, `${agent.key} (${agent.id}) model=${agent.effective_model ?? agent.model}`);
 
   const found = await appTester(App.searches.find_agent.operation.perform, bundle({ agent: key }));
-  log(`find agent by key: ${found.length === 1 && found[0].id === agent.id ? 'ok' : 'MISMATCH'}`);
+  check('find agent by key', found.length === 1 && found[0].id === agent.id, `status=${found[0]?.status}`);
 
   const hook = await appTester(App.triggers.run_completed.operation.performSubscribe, bundle({}, { targetUrl: HOOK_URL }));
   hookId = hook.id;
-  log(`subscribe webhook: ${hook.id} events=${JSON.stringify(hook.events)} secret stored: ${'secret' in hook}`);
+  check('subscribe webhook', Boolean(hook.id) && !('secret' in hook) && JSON.stringify(hook.events) === '["run.completed"]', hook.id);
   const unsub = await appTester(App.triggers.run_completed.operation.performUnsubscribe, bundle({}, { subscribeData: { id: hookId } }));
-  log(`unsubscribe webhook: ${JSON.stringify(unsub)}`);
+  check('unsubscribe webhook', unsub?.deleted === true);
   hookId = null;
 
   const started = Date.now();
@@ -88,13 +94,14 @@ try {
     App.creates.send_message.operation.perform,
     bundle({ agent: agent.id, prompt: 'Say ok', idempotency_key: `${key}-1` }),
   );
-  log(`send message: run ${sent.run_id} status=${sent.status} returned in ${Date.now() - started} ms`);
+  const sendMs = Date.now() - started;
+  check('send message (async)', Boolean(sent.run_id) && sendMs < 25_000, `run ${sent.run_id} status=${sent.status} in ${sendMs} ms`);
 
   const again = await appTester(
     App.creates.send_message.operation.perform,
     bundle({ agent: agent.id, prompt: 'Say ok', idempotency_key: `${key}-1` }),
   );
-  log(`send message retry (same idempotency key): same run=${again.run_id === sent.run_id}`);
+  check('send message retry returns the same run', again.run_id === sent.run_id);
 
   let run = null;
   const deadline = Date.now() + MAX_WAIT_MS;
@@ -104,14 +111,13 @@ try {
     if (run && ['completed', 'failed', 'cancelled', 'input_required'].includes(run.status)) break;
     await new Promise((resolve) => setTimeout(resolve, POLL_MS));
   }
-  log(`find run: status=${run?.status ?? 'not found'} costUsd=${run?.cost_usd ?? 'n/a'} waited ${Math.round((Date.now() - started) / 1000)} s`);
-  if (run?.status !== 'completed') failed = true;
+  check('find run until completed', run?.status === 'completed', `status=${run?.status ?? 'not found'} costUsd=${run?.cost_usd ?? 'n/a'} waited ${Math.round((Date.now() - started) / 1000)} s`);
 
   const [history] = await appTester(App.searches.get_history.operation.perform, bundle({ agent: agent.id, limit: 10 }));
-  log(`get history: ${history?.message_count ?? 0} messages, has agent reply: ${Boolean(history?.last_assistant_text)}`);
+  check('get history', (history?.message_count ?? 0) >= 2 && Boolean(history?.last_assistant_text), `${history?.message_count ?? 0} messages`);
 
   const samples = await appTester(App.triggers.run_completed.operation.performList, bundle({ agent: agent.id }));
-  log(`run completed samples (performList): ${samples.length}, first is this run: ${samples[0]?.run_id === sent.run_id}`);
+  check('run completed samples (performList)', samples[0]?.run_id === sent.run_id, `${samples.length} sample(s)`);
 } catch (err) {
   failed = true;
   console.error(`smoke step failed: ${safe(err)}`);
@@ -119,7 +125,7 @@ try {
   if (hookId) {
     try {
       await appTester(App.triggers.run_completed.operation.performUnsubscribe, bundle({}, { subscribeData: { id: hookId } }));
-      log(`cleanup: webhook ${hookId} deleted`);
+      check('cleanup: webhook deleted', true, hookId);
     } catch (err) {
       failed = true;
       console.error(`cleanup: webhook delete failed: ${safe(err)}`);
@@ -127,7 +133,8 @@ try {
   }
   if (agentCreated) {
     try {
-      log(`cleanup: delete agent ${key}: HTTP ${await deleteAgent(key)}`);
+      const status = await deleteAgent(key);
+      check('cleanup: delete agent', status === 200 || status === 202, `${key}: HTTP ${status}`);
     } catch (err) {
       failed = true;
       console.error(`cleanup: agent delete failed: ${safe(err)}`);
@@ -135,5 +142,6 @@ try {
   }
 }
 
-log(failed ? 'SMOKE: FAILED' : 'SMOKE: OK');
+if (failures.length) failed = true;
+log(failed ? `SMOKE: FAILED${failures.length ? ` (${failures.join('; ')})` : ''}` : 'SMOKE: OK');
 process.exit(failed ? 1 : 0);
