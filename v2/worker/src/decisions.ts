@@ -3,6 +3,7 @@ import { withFundingReport } from "./funding-guard.ts";
 import { randomId } from "./crypto.ts";
 import {
   calculatePiCostUsd,
+  estimatePiCostUsd,
   isReasoningModel,
   modelPriceStatus,
   assertPlatformModelPriced,
@@ -11,6 +12,7 @@ import {
   owePendingModelCost,
   resolveTenantByokProvider,
   streamPiModel,
+  warmOpenRouterPrice,
 } from "./pi/models.ts";
 import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model-ids.ts";
 import { canonicalDecisionModel, classifyWithJev, decisionModelSpec, type JevResult } from "./decision-classifiers.ts";
@@ -940,9 +942,11 @@ async function prepareDecisionContext(
   const { keyScope, actor, maxUsd } = validateCommonOptions(req);
   const model = resolveDecisionModel(env, req.model);
   const { isByok, prefetchedCredentials, budgetUsd } = await resolveProviderContext(env, tenantId, model, keyScope, billing, maxUsd);
-  if (budgetUsd !== undefined && modelPriceStatus(model) === "priced") {
+  if (budgetUsd !== undefined) {
+    const concrete = concreteModelId(model, env);
+    await warmOpenRouterPrice(concrete);
     const est = estimateTokensFn();
-    if (calculatePiCostUsd(model, est.inputTokens, est.outputTokens) > budgetUsd) {
+    if (estimatePiCostUsd(concrete, est.inputTokens, est.outputTokens) > budgetUsd) {
       throw new ApiError(402, "spend_limit", budgetMessage);
     }
   }

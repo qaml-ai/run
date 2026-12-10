@@ -334,6 +334,22 @@ export function calculatePiCostUsd(
   return Number((tokenCost + vmCost).toFixed(8));
 }
 
+/** Conservative USD/1M-token ceiling for pre-run budget checks when an OpenRouter model has no per-token table price (e.g. openrouter/auto or cold table). */
+export const OPENROUTER_CONSERVATIVE_ESTIMATE_COST = { input: 15, output: 75 } as const;
+
+/** Pre-run token cost estimate for budget checks: live/catalog price when known, 0 for `:free`, conservative ceiling for unpriced/variable OpenRouter models (never 0, never throws). */
+export function estimatePiCostUsd(model: string, inputTokens: number, outputTokens: number): number {
+  const resolved = VIRTUAL_MODEL_ALIASES[model] ?? model;
+  const status = modelPriceStatus(resolved);
+  if (status === "priced" || status === "free") return calculatePiCostUsd(resolved, inputTokens, outputTokens);
+  if (resolved.startsWith("openrouter/")) {
+    return Number(
+      ((inputTokens * OPENROUTER_CONSERVATIVE_ESTIMATE_COST.input + outputTokens * OPENROUTER_CONSERVATIVE_ESTIMATE_COST.output) / 1_000_000).toFixed(8),
+    );
+  }
+  return calculatePiCostUsd(resolved, inputTokens, outputTokens);
+}
+
 /**
  * How a platform-billed call to the model is priced:
  * - `priced`: a positive token price (pi-ai, OpenRouter's live table or the static catalog);

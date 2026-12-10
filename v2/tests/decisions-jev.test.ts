@@ -17,7 +17,7 @@ const hooks = registerHooks({
   },
 });
 const { DEFAULT_DECISION_MODEL_ID, resolveDecisionModel, runDecisionClassifier } = await import("../worker/src/decisions.ts");
-const { hasKnownModelPrice, calculatePiCostUsd } = await import("../worker/src/pi/models.ts");
+const { hasKnownModelPrice, calculatePiCostUsd, estimatePiCostUsd } = await import("../worker/src/pi/models.ts");
 const { resetOpenRouterPriceCache } = await import("../worker/src/pi/openrouter-prices.ts");
 hooks.deregister();
 
@@ -42,6 +42,7 @@ function mockEnv(opts: { starterOnly?: boolean; providers?: Record<string, Provi
     async hasUnresolvedModelCost() {
       return false;
     },
+    async assertModelCostResolved() {},
     async owePendingCost() {},
   };
   const env = {
@@ -270,7 +271,7 @@ test("omitted decision models preserve scoped and tenant-wide Jev keys on starte
   }
 });
 
-test("decisions on cost_reported routers and cold-table OpenRouter models do not throw on pre-run estimates", async () => {
+test("decisions warm cold OpenRouter prices on demand and enforce conservative estimates on routers/cold tables", async () => {
   const sseReply = (cost: number) => {
     const chunks = [
       { id: "gen-d1", choices: [{ index: 0, delta: { role: "assistant", content: JSON.stringify({ answers: { spam: { type: "noul", noul: 0.2 } } }) } }] },
@@ -280,37 +281,82 @@ test("decisions on cost_reported routers and cold-table OpenRouter models do not
   };
   const q = { state: "hello world", questions: { spam: { type: "noul" as const, instructions: "Spam?" } } };
 
-  // 1. cost_reported router (openrouter/openrouter/auto) with maxUsd succeeds and bills OpenRouter reported cost.
+  // 1. Cold table -> loaded on demand -> live price enforced (platform & BYOK maxUsd).
   resetOpenRouterPriceCache();
+  let modelsFetches = 0;
+  let llmCalls = 0;
   const { env: e1, settlements: s1 } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "or-key" } });
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = input instanceof Request ? input.url : String(input);
-    if (url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [{ id: "openrouter/auto", pricing: { prompt: "-1", completion: "-1" } }] });
-    return sseReply(0.0021);
+    if (url.startsWith("https://openrouter.ai/api/v1/models")) {
+      modelsFetches++;
+      return Response.json({ data: [{ id: "deepseek/deepseek-v4.1-flash", pricing: { prompt: "0.00000012", completion: "0.00000048" } }] });
+    }
+    llmCalls++;
+    return sseReply(0.0012);
   }) as typeof fetch;
-  const r1 = await runDecisionClassifier(e1, "t_test", { ...q, model: "openrouter/openrouter/auto", maxUsd: 0.5 });
-  assert.equal(r1.costUsd, 0.0021);
+  await assert.rejects(
+    () => runDecisionClassifier(e1, "t_test", { ...q, model: "openrouter/deepseek/deepseek-v4.1-flash", maxUsd: 1e-6 }),
+    (e: unknown) => e instanceof ApiError && e.status === 402 && e.code === "spend_limit",
+  );
+  assert.equal(modelsFetches, 1);
+  assert.equal(llmCalls, 0);
+  // Between live (~$0.000035) and conservative (~$0.0048): succeeds, proving live price was used.
+  const rLive = await runDecisionClassifier(e1, "t_test", { ...q, model: "openrouter/deepseek/deepseek-v4.1-flash", maxUsd: 0.001 });
+  assert.equal(rLive.costUsd, 0.0012);
   assert.equal(s1.at(-1)?.costSource, "openrouter");
+  assert.equal(llmCalls, 1);
 
-  // 2. Cold-table catalogued OpenRouter model (/api/v1/models 503) still succeeds instead of throwing 400 model_price_unknown.
   resetOpenRouterPriceCache();
+  modelsFetches = 0;
+  llmCalls = 0;
+  const { env: eByok } = mockEnv({ providers: { openrouter: { provider: "openrouter", apiKey: "own-key" } as ProviderCredentials } });
+  await assert.rejects(
+    () => runDecisionClassifier(eByok, "t_test", { ...q, model: "openrouter/deepseek/deepseek-v4.1-flash", maxUsd: 1e-6 }),
+    (e: unknown) => e instanceof ApiError && e.status === 402 && e.code === "spend_limit",
+  );
+  assert.equal(modelsFetches, 1);
+  assert.equal(llmCalls, 0);
+
+  // 2. Variable router (openrouter/openrouter/auto, -1 pricing) -> conservative estimate enforced, never 0 or 400.
+  resetOpenRouterPriceCache();
+  llmCalls = 0;
   const { env: e2, settlements: s2 } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "or-key" } });
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = input instanceof Request ? input.url : String(input);
-    if (url.startsWith("https://openrouter.ai/api/v1/models")) return new Response("down", { status: 503 });
-    return sseReply(0.0042);
+    if (url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [{ id: "openrouter/auto", pricing: { prompt: "-1", completion: "-1" } }] });
+    llmCalls++;
+    return sseReply(0.0021);
   }) as typeof fetch;
-  const r2 = await runDecisionClassifier(e2, "t_test", { ...q, model: "openrouter/deepseek/deepseek-v4.1-flash", maxUsd: 0.5 });
-  assert.equal(r2.costUsd, 0.0042);
-  assert.equal(s2.at(-1)?.costSource, "openrouter");
-
-  // 3. Warm-table priced OpenRouter model still enforces maxUsd pre-run budget check without undercounting.
-  resetOpenRouterPriceCache();
-  const { env: e3 } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "or-key" } });
-  globalThis.fetch = (async () =>
-    Response.json({ data: [{ id: "deepseek/deepseek-v4.1-flash", pricing: { prompt: "0.00000012", completion: "0.00000048" } }] })) as typeof fetch;
   await assert.rejects(
-    () => runDecisionClassifier(e3, "t_test", { ...q, model: "openrouter/deepseek/deepseek-v4.1-flash", maxUsd: 1e-9 }),
+    () => runDecisionClassifier(e2, "t_test", { ...q, model: "openrouter/openrouter/auto", maxUsd: 0.001 }),
     (e: unknown) => e instanceof ApiError && e.status === 402 && e.code === "spend_limit",
   );
+  assert.equal(llmCalls, 0);
+  const rRouter = await runDecisionClassifier(e2, "t_test", { ...q, model: "openrouter/openrouter/auto", maxUsd: 0.5 });
+  assert.equal(rRouter.costUsd, 0.0021);
+  assert.equal(s2.at(-1)?.costSource, "openrouter");
+  assert.equal(llmCalls, 1);
+
+  // 3. Cold unreachable table (/api/v1/models 503) -> conservative estimate enforced, never 0 or 400.
+  resetOpenRouterPriceCache();
+  llmCalls = 0;
+  const { env: e3, settlements: s3 } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "or-key" } });
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.startsWith("https://openrouter.ai/api/v1/models")) return new Response("down", { status: 503 });
+    llmCalls++;
+    return sseReply(0.0042);
+  }) as typeof fetch;
+  await assert.rejects(
+    () => runDecisionClassifier(e3, "t_test", { ...q, model: "openrouter/deepseek/deepseek-v4.1-flash", maxUsd: 0.001 }),
+    (e: unknown) => e instanceof ApiError && e.status === 402 && e.code === "spend_limit",
+  );
+  assert.equal(llmCalls, 0);
+  const rCold = await runDecisionClassifier(e3, "t_test", { ...q, model: "openrouter/deepseek/deepseek-v4.1-flash", maxUsd: 0.5 });
+  assert.equal(rCold.costUsd, 0.0042);
+  assert.equal(s3.at(-1)?.costSource, "openrouter");
+  assert.equal(llmCalls, 1);
+
+  assert.equal(estimatePiCostUsd("openrouter/meta/muse-ember-1.1:free", 1000, 500), 0);
 });
