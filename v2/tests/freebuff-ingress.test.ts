@@ -14,6 +14,7 @@ const TAG_ID = "fbt_NmZ9ovRTQ2GKCERpFjZVLw";
 const TAG = `<script async src="https://freebuff.com/freebuff-tag.v2.js?t=${TAG_ID}"></script>`;
 const CLICK = "bfc_1.eyJjIjoiY2FtcGFpZ24ifQ.c2lnbmF0dXJl";
 const ORIGIN = "https://run.camelai.com";
+const AGENTS_ORIGIN = "https://agents.camelai.dev";
 const PAGE = "<!doctype html><html><head><title>camelRun</title></head><body><div id=root></div></body></html>";
 
 function env(extra: Record<string, unknown> = {}, calls: Array<{ path: string; body: Record<string, unknown> }> = [], assetVary?: string) {
@@ -61,7 +62,7 @@ test("the console page carries the tag only on a hosted deployment, outside the 
   assert.equal(us.headers.get("vary"), "CF-IPCountry, Sec-GPC, Cookie");
   assert.equal(us.headers.get("etag"), null);
 
-  for (const country of ["DE", "FR", "GB", "CH", "NO", "XX", undefined]) {
+  for (const country of ["DE", "FR", "GB", "CH", "NO", "RE", "AX", "GI", "JE", "XX", undefined]) {
     const res = await worker.fetch(page("/console/sign-in", country), hosted);
     const body = await res.text();
     assert.equal(body, PAGE, `no tag for ${country ?? "an unknown country"}`);
@@ -101,11 +102,12 @@ async function githubSignup(e: ReturnType<typeof env>, start: Request, t: TestCo
     if (url.endsWith("/user/emails")) return Response.json([{ email: "octo@example.com", primary: true, verified: true }]);
     throw new Error(`Unexpected external fetch: ${url}`);
   });
+  const origin = new URL(start.url).origin;
   const started = await worker.fetch(start, e);
   assert.equal(started.status, 302);
   const state = new URL(started.headers.get("location")!).searchParams.get("state")!;
   const cookies = setCookies(started).filter((c) => /^cr_oauth_(state|source|signup)=/.test(c)).map((c) => c.split(";")[0]).join("; ");
-  const done = await worker.fetch(new Request(`${ORIGIN}/console/auth/callback?code=fixture&state=${state}`, { headers: { Cookie: cookies } }), e);
+  const done = await worker.fetch(new Request(`${origin}/console/auth/callback?code=fixture&state=${state}`, { headers: { Cookie: cookies } }), e);
   assert.equal(done.status, 302);
 }
 
@@ -206,4 +208,84 @@ test("hostile click ids: odd ASCII is carried verbatim and safely, anything else
   // The click id never reaches the page.
   const html = await (await worker.fetch(page(`/console/sign-in?bfcid=${encodeURIComponent("<script>x</script>")}`, "US"), env({ FREEBUFF_TAG_ID: TAG_ID }))).text();
   assert.doesNotMatch(html, /<script>x/);
+});
+
+test("agents.camelai.dev and other hosts get no Freebuff tag, no freebuff in CSP, and no bfcid capture", async (t) => {
+  const hosted = env({ FREEBUFF_TAG_ID: TAG_ID });
+  for (const path of ["/console/", "/console/sign-in", "/console/signup"]) {
+    const res = await worker.fetch(new Request(`${AGENTS_ORIGIN}${path}?bfcid=${CLICK}`, { headers: { "CF-IPCountry": "US" } }), hosted);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), PAGE, `no tag on agents.camelai.dev ${path}`);
+    assert.doesNotMatch(res.headers.get("content-security-policy") ?? "", /freebuff/);
+    assert.equal(res.headers.get("cache-control"), "no-cache");
+    assert.equal(res.headers.get("vary"), null);
+  }
+
+  // Other custom hosts (even with FREEBUFF_TAG_ID set) get no tag or freebuff CSP either.
+  const otherHost = await worker.fetch(
+    new Request("https://run.example.com/console/", { headers: { "CF-IPCountry": "US" } }),
+    env({ PUBLIC_HOSTNAMES: "run.example.com", FREEBUFF_TAG_ID: TAG_ID }),
+  );
+  assert.equal(await otherHost.text(), PAGE);
+  assert.doesNotMatch(otherHost.headers.get("content-security-policy") ?? "", /freebuff/);
+  assert.equal(otherHost.headers.get("cache-control"), "no-cache");
+  assert.equal(otherHost.headers.get("vary"), null);
+
+  // OAuth sign-up on agents.camelai.dev drops bfcid on start and keeps ref.
+  const oauthCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const oauthEnv = env({ FREEBUFF_TAG_ID: TAG_ID }, oauthCalls);
+  const startReq = new Request(`${AGENTS_ORIGIN}/console/auth/github?ref=ad&bfcid=${CLICK}`, {
+    headers: { "CF-IPCountry": "US", Cookie: `bfcid=${CLICK}` },
+  });
+  const started = await worker.fetch(startReq, oauthEnv);
+  const sourceCookie = setCookies(started).find((c) => c.startsWith("cr_oauth_source="))!;
+  assert.deepEqual(JSON.parse(decodeURIComponent(sourceCookie.split(";")[0]!.slice("cr_oauth_source=".length))), { ref: "ad" });
+
+  await githubSignup(oauthEnv, new Request(`${AGENTS_ORIGIN}/console/auth/github?ref=ad&bfcid=${CLICK}`, {
+    headers: { "CF-IPCountry": "US", Cookie: `bfcid=${CLICK}` },
+  }), t);
+  t.mock.restoreAll();
+  const loginBody = oauthCalls.find((c) => c.path === "/v2/admin/console/oauth-login")!.body;
+  assert.equal(loginBody.freebuffClickId, undefined);
+  assert.deepEqual(loginBody.signupSource, { ref: "ad" });
+
+  // Defense-in-depth on callback: even a crafted source cookie with bfcid is ignored on agents.camelai.dev.
+  const forgedCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const forgedEnv = env({ FREEBUFF_TAG_ID: TAG_ID }, forgedCalls);
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.endsWith("/login/oauth/access_token")) return Response.json({ access_token: "gho_fixture" });
+    if (url.endsWith("/user")) return Response.json({ id: 4242, login: "octocat", name: "Octo" });
+    if (url.endsWith("/user/emails")) return Response.json([{ email: "octo@example.com", primary: true, verified: true }]);
+    throw new Error(`Unexpected external fetch: ${url}`);
+  });
+  try {
+    const state = new URL(started.headers.get("location")!).searchParams.get("state")!;
+    const cookies = setCookies(started)
+      .filter((c) => /^cr_oauth_(state|signup)=/.test(c))
+      .map((c) => c.split(";")[0])
+      .concat(`cr_oauth_source=${encodeURIComponent(JSON.stringify({ bfcid: CLICK }))}`)
+      .join("; ");
+    const cb = await worker.fetch(new Request(`${AGENTS_ORIGIN}/console/auth/callback?code=fixture&state=${state}`, { headers: { Cookie: cookies } }), forgedEnv);
+    assert.equal(cb.status, 302);
+    assert.equal(forgedCalls.find((c) => c.path === "/v2/admin/console/oauth-login")!.body.freebuffClickId, undefined);
+  } finally {
+    t.mock.restoreAll();
+  }
+
+  // Password sign-up on agents.camelai.dev drops bfcid from both body and cookie.
+  const pwCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const pwRes = await worker.fetch(new Request(`${AGENTS_ORIGIN}/console/auth/signup`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Origin: AGENTS_ORIGIN,
+      "X-Agent-Runtime-Console": "1",
+      "CF-IPCountry": "US",
+      Cookie: `bfcid=${CLICK}`,
+    },
+    body: JSON.stringify({ email: "agents@example.com", password: "correct-horse", bfcid: CLICK }),
+  }), env({ FREEBUFF_TAG_ID: TAG_ID }, pwCalls));
+  assert.equal(pwRes.status, 201);
+  assert.equal(pwCalls.find((c) => c.path === "/v2/admin/console/password-signup")!.body.freebuffClickId, undefined);
 });

@@ -12,7 +12,8 @@ import { normalizeConsoleEmail } from "../shared/console-email.ts";
 import { sha256Hex } from "../shared/sha256.ts";
 import { inviteErrorPath, isTeamInviteError } from "../shared/team-invites.ts";
 import {
-  FREEBUFF_CLICK_PARAM, FREEBUFF_ORIGIN, freebuffAllowedCountry, freebuffClickId, freebuffTagHtml, freebuffTagId, requestCountry,
+  FREEBUFF_CLICK_PARAM, FREEBUFF_ORIGIN, freebuffAllowedCountry, freebuffAllowedHost, freebuffClickId, freebuffTagHtml,
+  freebuffTagId, requestCountry,
 } from "../shared/freebuff.ts";
 import { handleAccountEmail, isAccountEmailPage } from "./account-email.ts";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
@@ -40,8 +41,9 @@ export interface ConsoleEnv {
   GITHUB_API_URL?: string;
   GOOGLE_ISSUER?: string;
   /**
-   * Freebuff's tag id (shared/freebuff.ts). Set only in camelRun's own ingress config: the console page then carries
-   * Freebuff's tag and a new account keeps its ad click id, outside the EEA, UK and Switzerland. Unset: neither.
+   * Freebuff's tag id (shared/freebuff.ts). Set only in camelRun's own ingress config: on `run.camelai.com` only (never
+   * `agents.camelai.dev`), the console entry pages carry Freebuff's tag and a new account keeps its ad click id, outside
+   * the 43 restricted EU/EEA, UK and Swiss territories. Unset or other hosts: neither.
    */
   FREEBUFF_TAG_ID?: string;
 }
@@ -100,13 +102,19 @@ function securityHeaders(freebuff: boolean): Record<string, string> {
 const SECURITY_HEADERS = securityHeaders(false);
 const SECURITY_HEADERS_FREEBUFF = securityHeaders(true);
 
+/** Configured Freebuff tag id when the request arrived on an allowed host (`run.camelai.com`), else null. */
+function freebuffTagForHost(url: URL, env: ConsoleEnv): string | null {
+  return freebuffAllowedHost(url.hostname) ? freebuffTagId(env.FREEBUFF_TAG_ID) : null;
+}
+
 /**
  * The Freebuff click id to keep with a sign-up started by this request: the `bfcid` given with it (query or body),
- * else the `bfcid` cookie Freebuff's tag sets. None on a deployment without `FREEBUFF_TAG_ID`, from a restricted or
- * unknown country, or from a browser that sends Global Privacy Control.
+ * else the `bfcid` cookie Freebuff's tag sets. None outside `run.camelai.com`, on a deployment without
+ * `FREEBUFF_TAG_ID`, from a restricted or unknown country/territory, or from a browser that sends Global Privacy
+ * Control.
  */
-function freebuffSignupClickId(request: Request, env: ConsoleEnv, given: unknown): string | undefined {
-  if (!freebuffTagId(env.FREEBUFF_TAG_ID) || browserRefusedMeasurement(request)) return undefined;
+function freebuffSignupClickId(request: Request, url: URL, env: ConsoleEnv, given: unknown): string | undefined {
+  if (!freebuffTagForHost(url, env) || browserRefusedMeasurement(request)) return undefined;
   if (!freebuffAllowedCountry(requestCountry(request))) return undefined;
   return freebuffClickId(given) ?? freebuffClickId(parseCookies(request.headers.get("cookie"))[FREEBUFF_CLICK_PARAM]) ?? undefined;
 }
@@ -891,7 +899,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     );
     const cookiesToSet = [...linkCookies,
       buildCookie(GITHUB_STATE_COOKIE, state, url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
-      buildCookie(SOURCE_COOKIE, sourceCookieValue(source, freebuffSignupClickId(request, env, input.bfcid)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
+      buildCookie(SOURCE_COOKIE, sourceCookieValue(source, freebuffSignupClickId(request, url, env, input.bfcid)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
     ];
     cookiesToSet.push(buildCookie(SIGNUP_COOKIE, await sealOAuthSignup({
       type: "oauth_signup", provider: "github", state, ...(link ? { link } : {}),
@@ -922,7 +930,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const code = url.searchParams.get("code") ?? "";
     const signupContext = signup?.state === state ? signup : null;
     const signupSource = decodeSourceCookie(reqCookies[SOURCE_COOKIE]);
-    const freebuffClick = freebuffTagId(env.FREEBUFF_TAG_ID) ? decodeSourceClickId(reqCookies[SOURCE_COOKIE]) : undefined;
+    const freebuffClick = freebuffTagForHost(url, env) ? decodeSourceClickId(reqCookies[SOURCE_COOKIE]) : undefined;
 
     if (!state || !expected || !constantTimeEqual(state, expected) || (signup?.teamInvite && !signupContext)) {
       return await failInvite("state_mismatch", []) ?? staleOAuthCallback(request, env, next);
@@ -1088,7 +1096,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       );
       const cookiesToSet = [...linkCookies,
         buildCookie(GOOGLE_STATE_COOKIE, `${state}.${nonce}.${verifier}`, url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
-        buildCookie(SOURCE_COOKIE, sourceCookieValue(source, freebuffSignupClickId(request, env, input.bfcid)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
+        buildCookie(SOURCE_COOKIE, sourceCookieValue(source, freebuffSignupClickId(request, url, env, input.bfcid)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
       ];
       cookiesToSet.push(buildCookie(SIGNUP_COOKIE, await sealOAuthSignup({
         type: "oauth_signup", provider: "google", state, ...(link ? { link } : {}),
@@ -1122,7 +1130,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const code = url.searchParams.get("code") ?? "";
     const signupContext = signup?.state === state ? signup : null;
     const signupSource = decodeSourceCookie(reqCookies[SOURCE_COOKIE]);
-    const freebuffClick = freebuffTagId(env.FREEBUFF_TAG_ID) ? decodeSourceClickId(reqCookies[SOURCE_COOKIE]) : undefined;
+    const freebuffClick = freebuffTagForHost(url, env) ? decodeSourceClickId(reqCookies[SOURCE_COOKIE]) : undefined;
 
     if (!state || !expected || !nonce || !verifier || !constantTimeEqual(state, expected) || (signup?.teamInvite && !signupContext)) {
       return await failInvite("state_mismatch", []) ?? staleOAuthCallback(request, env, next);
@@ -1301,7 +1309,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       { ref: body?.ref, from: body?.from },
       browserRefusedMeasurement(request),
     );
-    const freebuffClick = freebuffSignupClickId(request, env, body?.bfcid);
+    const freebuffClick = freebuffSignupClickId(request, url, env, body?.bfcid);
     const acct = await callV2AdminAccount<AdminAccountResult | { pendingVerification: true; next: string; signupAccountId?: string }>(env, url.origin, "/v2/admin/console/password-signup", {
       email: body?.email,
       password: body?.password,
@@ -1499,11 +1507,11 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
   }
 
   const indexRes = await env.ASSETS.fetch(new Request(new URL("/index.html", url.origin), { method: request.method }));
-  // Freebuff's tag, per request, only for a signed-out visitor on the sign-in and sign-up entry pages: never in the
-  // signed-in console (no session cookie), on token pages, for a restricted or unknown country, or with Global Privacy
-  // Control. The console finishes a password sign-in with a full page load, so the dashboard never runs it. The page
-  // then differs per request, so no shared cache may keep it.
-  const tagId = freebuffTagId(env.FREEBUFF_TAG_ID);
+  // Freebuff's tag, per request, only on `run.camelai.com` (never `agents.camelai.dev`), only for a signed-out visitor
+  // on the sign-in and sign-up entry pages: never in the signed-in console (no session cookie), on token pages, for a
+  // restricted or unknown country/territory, or with Global Privacy Control. The console finishes a password sign-in with
+  // a full page load, so the dashboard never runs it. The page then differs per request, so no shared cache may keep it.
+  const tagId = freebuffTagForHost(url, env);
   const withTag = Boolean(tagId && indexRes.ok && !invitePage && !emailPage && FREEBUFF_TAG_PATHS.has(subPath)
     && !parseCookies(request.headers.get("cookie"))[COOKIE_NAME] && !browserRefusedMeasurement(request)
     && freebuffAllowedCountry(requestCountry(request)));

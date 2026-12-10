@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
-import { browse, cookieJar, startOnboardingStack, teamBrowser, type Stack } from "./helpers/onboarding.ts";
+import { AGENTS_ORIGIN, browse, cookieJar, startOnboardingStack, teamBrowser, type Stack } from "./helpers/onboarding.ts";
 
 const CLICK = (name: string) => `bfc_1.onboarding-${name}.c2lnbmF0dXJl`;
 
@@ -65,6 +65,8 @@ test("onboarding: Freebuff signup_completed is reported once per new verified ac
   const password = teamBrowser(stack);
   assert.equal((await password.password("signup", "ad.password@example.org", { bfcid: CLICK("password") })).status, 201);
   const passwordTenant = await me(password);
+  const passwordSignedIn = await stack.ingress("/console/", { headers: { Cookie: password.jar.header() } });
+  assert.doesNotMatch(passwordSignedIn.headers.get("content-security-policy") ?? "", /freebuff/);
   assert.equal((await settle(stack, 1)).length, 1, "not before verification");
   const token = await verifyLink(stack, "ad.password@example.org");
   const verified = await password.call("/console/auth/email/verify", { token });
@@ -84,6 +86,13 @@ test("onboarding: Freebuff signup_completed is reported once per new verified ac
   const start = germany.take(await stack.ingress(`/console/auth/google?bfcid=${CLICK("de")}`, { headers: { "CF-IPCountry": "DE" } }));
   assert.equal(start.status, 302);
   assert.equal((await browse(stack, germany, start.headers.get("location")!)).url.pathname, "/console/");
+
+  // 7. agents.camelai.dev is out of scope: logged-out pages get no tag or freebuff CSP, and sign-ups capture nothing.
+  const agentsPage = await stack.ingress("/console/", { origin: AGENTS_ORIGIN });
+  assert.doesNotMatch(agentsPage.headers.get("content-security-policy") ?? "", /freebuff/);
+  const agentsJar = cookieJar();
+  stack.idp.signInAs({ provider: "google", id: "freebuff-agents-dev", email: "ad.agents@example.org" });
+  assert.equal((await browse(stack, agentsJar, `/console/auth/google?bfcid=${CLICK("agents-dev")}`, { origin: AGENTS_ORIGIN })).url.pathname, "/console/");
 
   const posts = await settle(stack, 2);
   assert.deepEqual(posts.map((p) => p.clickId), [CLICK("google"), CLICK("password")]);

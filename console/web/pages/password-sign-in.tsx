@@ -22,10 +22,10 @@ export function acceptedNext(returned: string | undefined, asked: string | undef
   return returned.startsWith("/oauth/authorize?") && !/[\s\\]/.test(returned) ? returned : undefined;
 }
 
-function finishSignIn(accepted: string | undefined, onSignedIn: () => void) {
+export function finishSignIn(accepted: string | undefined, onSignedIn: () => void) {
   // A sign-in page can carry Freebuff's ad tag (ingress/console.ts). The signed-in console then loads as a new page,
   // which the ingress serves without it, so the third-party script never runs next to the account.
-  if (accepted || document.querySelector('script[src^="https://freebuff.com/"]')) {
+  if (accepted || document.querySelector('script[src^="https://freebuff.com/"]') || "freebuff" in window) {
     location.assign(accepted ?? "/console/");
     return;
   }

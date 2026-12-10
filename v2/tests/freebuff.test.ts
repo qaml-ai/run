@@ -6,7 +6,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  FREEBUFF_CONVERSIONS_URL, freebuffAllowedCountry, freebuffClickId, freebuffTagHtml, freebuffTagId, requestCountry,
+  FREEBUFF_CONVERSIONS_URL, FREEBUFF_RESTRICTED_COUNTRIES, freebuffAllowedCountry, freebuffAllowedHost,
+  freebuffClickId, freebuffTagHtml, freebuffTagId, requestCountry,
 } from "../shared/freebuff.ts";
 import {
   FREEBUFF_RETRY_WINDOW_MS, ensureFreebuffTables, freebuffConversionBody, freebuffRetryAt, freebuffStatusOutcome, nextFreebuffConversionAt,
@@ -36,13 +37,33 @@ function outbox(sql: SqlStorage) {
     `SELECT status, attempts, next_at, last_error, body FROM freebuff_conversions WHERE tenant_id = 'tnt_new'`).toArray()[0];
 }
 
-test("country gate: the tag and capture run outside the EEA, UK and Switzerland only", () => {
+test("country gate: the tag and capture run outside the 43 restricted EU/EEA, UK and Swiss territories only", () => {
+  assert.equal(FREEBUFF_RESTRICTED_COUNTRIES.size, 43);
   for (const country of ["US", "us", "CA", "BR", "IN", "JP"]) assert.equal(freebuffAllowedCountry(country), true, country);
   for (const country of ["DE", "FR", "GB", "CH", "NO", "IS", "LI", "IE", "SE", "PL"]) assert.equal(freebuffAllowedCountry(country), false, country);
+  // EU outermost regions, Åland, Gibraltar and UK Crown Dependencies added alongside sales-site PR #155.
+  const territories = ["RE", "GP", "MQ", "GF", "YT", "MF", "AX", "GI", "JE", "GG", "IM"];
+  for (const code of territories) {
+    assert.equal(freebuffAllowedCountry(code), false, code);
+    assert.equal(freebuffAllowedCountry(code.toLowerCase()), false, code.toLowerCase());
+  }
+  for (const code of FREEBUFF_RESTRICTED_COUNTRIES) assert.equal(freebuffAllowedCountry(code), false, code);
   // Unknown is treated as restricted: no country, empty, Cloudflare's XX and Tor's T1.
   for (const country of [undefined, null, "", "XX", "T1", "USA"]) assert.equal(freebuffAllowedCountry(country), false, String(country));
   assert.equal(requestCountry(new Request("https://run.camelai.com/", { headers: { "cf-ipcountry": "DE" } })), "DE");
   assert.equal(requestCountry(new Request("https://run.camelai.com/")), undefined);
+});
+
+test("host gate: Freebuff runs on run.camelai.com only, never agents.camelai.dev or other hosts", () => {
+  for (const host of ["run.camelai.com", "RUN.CAMELAI.COM", " run.camelai.com "]) {
+    assert.equal(freebuffAllowedHost(host), true, host);
+  }
+  for (const host of [
+    "agents.camelai.dev", "camelai.com", "sub.run.camelai.com", "run.camelai.com.evil.com",
+    "evilrun.camelai.com", "localhost", "127.0.0.1", "", null, undefined,
+  ]) {
+    assert.equal(freebuffAllowedHost(host), false, String(host));
+  }
 });
 
 test("click ids are kept verbatim and refused when empty, too long, or holding whitespace or control characters", () => {

@@ -3261,9 +3261,12 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
   const login = typeof body.login === "string" && body.login.trim() ? body.login.trim() : email;
   const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : null;
   const signupSource = extractSignupSource(body);
-  // The ingress sends one only from a hosted deployment and an allowed country. Validated where it is stored
-  // (freebuff-conversions.ts, loaded only then).
-  const freebuffClick = typeof body.freebuffClickId === "string" ? body.freebuffClickId : null;
+  // The ingress sends one only from a hosted `run.camelai.com` deployment and an allowed country. Validated where it is
+  // stored (freebuff-conversions.ts, loaded only then); also refuse non-run.camelai.com hosts here in depth.
+  const freebuffHost = typeof body.authContext?.hostname === "string" ? body.authContext.hostname.trim().toLowerCase() : "";
+  const freebuffClick = typeof body.freebuffClickId === "string" && (!freebuffHost || freebuffHost === "run.camelai.com")
+    ? body.freebuffClickId
+    : null;
 
   const providerIdentity = `${provider}:${externalId}`;
   const identityKeys = [providerIdentity];
@@ -3460,7 +3463,10 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
   }
   const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 120) : null;
   const signupSource = extractSignupSource(body);
-  const freebuffClick = typeof body.freebuffClickId === "string" ? body.freebuffClickId : null;
+  const freebuffHost = typeof body.authContext?.hostname === "string" ? body.authContext.hostname.trim().toLowerCase() : "";
+  const freebuffClick = typeof body.freebuffClickId === "string" && (!freebuffHost || freebuffHost === "run.camelai.com")
+    ? body.freebuffClickId
+    : null;
 
   const accountsStub = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);
   const existing = await accountsStub.lookupConsoleAccount({ identityKeys: [`email:${email}`], email });
