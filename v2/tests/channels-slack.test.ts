@@ -148,6 +148,54 @@ describe("slack adapter", () => {
     assert.equal(await file.text(), "bytes");
   });
 
+  it("sends privately with chat.postEphemeral (a link button and Done/Cancel), or by DM when the person isn't reachable there", async () => {
+    let unreachable = false;
+    const { calls, fetcher } = stubFetch(call => {
+      if (call.url.endsWith("/chat.postEphemeral")) return json(unreachable ? { ok: false, error: "user_not_in_channel" } : { ok: true, message_ts: "1700.0200" });
+      if (call.url.endsWith("/conversations.open")) return json({ ok: true, channel: { id: "D9" } });
+      return json({ ok: true, ts: "1700.0300", channel: "D9" });
+    });
+    const ctx = ctxFor(slackAdapter, { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, fetcher);
+    assert.equal(slackAdapter.manifest.capabilities.privateSend, "ephemeral");
+    const to = { conversation: "C1", thread: "1700.0001" };
+    const card = { type: "card" as const, card: { title: "Sign-in needed", text: "Connect Acme", link: { label: "Open sign-in page", url: "https://auth.example/x?s=1" }, actions: [{ id: "done", label: "Done", value: "inp:i:y" }] } };
+    const sent = await slackAdapter.sendPrivate!(ctx, to, "U1", card);
+    assert.equal(sent.ref, "C1:1700.0200");
+    const body = JSON.parse(calls[0]!.body);
+    assert.deepEqual([body.channel, body.user, body.thread_ts], ["C1", "U1", "1700.0001"]);
+    const [link, done] = body.blocks.at(-1).elements;
+    assert.deepEqual([link.url, link.value, done.value], ["https://auth.example/x?s=1", undefined, "inp:i:y"]);
+    unreachable = true;
+    const dm = await slackAdapter.sendPrivate!(ctx, to, "U1", card);
+    assert.equal(dm.ref, "D9:1700.0300");
+    assert.deepEqual(calls.slice(-2).map(call => call.url.split("/").pop()), ["conversations.open", "chat.postMessage"]);
+    assert.equal(JSON.parse(calls.at(-2)!.body).users, "U1");
+    assert.equal(JSON.parse(calls.at(-1)!.body).channel, "D9");
+  });
+
+  it("a press on an ephemeral card carries its response_url, which ackAction uses to replace it; nothing else is acked", async () => {
+    const pressed = (extra: Record<string, unknown>) => slackInternals.parseBlockActions({
+      type: "block_actions", trigger_id: "t", user: { id: "U1", team_id: "T1" }, channel: { id: "C1" },
+      container: { type: "message", message_ts: "1700.0200", channel_id: "C1" }, actions: [{ action_id: "camelrun_0", value: "inp:i:y" }], ...extra,
+    })!;
+    const ephemeral = pressed({ container: { type: "message", message_ts: "1700.0200", channel_id: "C1", is_ephemeral: true }, response_url: "https://hooks.slack.com/actions/T1/1/abc" });
+    assert.equal(ephemeral.meta?.responseUrl, "https://hooks.slack.com/actions/T1/1/abc");
+    const publicPress = pressed({ response_url: "https://hooks.slack.com/actions/T1/1/abc" });
+    assert.equal(publicPress.meta, undefined, "a public message is edited by the core, as before");
+    const linkClick = slackInternals.parseBlockActions({ type: "block_actions", user: { id: "U1" }, channel: { id: "C1" }, actions: [{ action_id: "camelrun_link" }] });
+    assert.equal(linkClick, null, "a link button's click is acked and ignored");
+    const { calls, fetcher } = stubFetch(() => json({ ok: true }));
+    const ctx = ctxFor(slackAdapter, { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, fetcher);
+    await slackAdapter.ackAction!(ctx, ephemeral, "Thanks, continuing.");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.url, "https://hooks.slack.com/actions/T1/1/abc");
+    assert.deepEqual(JSON.parse(calls[0]!.body), { replace_original: true, text: "Thanks, continuing." });
+    assert.equal(calls[0]!.headers.get("authorization"), null, "no bot token to the hook");
+    await slackAdapter.ackAction!(ctx, publicPress, "Got it.");
+    await slackAdapter.ackAction!(ctx, { ...ephemeral, meta: { responseUrl: "https://evil.example/hook" } }, "x");
+    assert.equal(calls.length, 1, "only a hooks.slack.com URL from an ephemeral press");
+  });
+
   it("reacts with reactions.add/remove, treats already-there as done, and surfaces missing_scope by code", async () => {
     let answer: Record<string, unknown> = { ok: true };
     const { calls, fetcher } = stubFetch(() => json(answer));

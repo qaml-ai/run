@@ -26,6 +26,10 @@ import { FetchError, throwIfNotOk } from "../../lib/reliable.ts";
 
 const API = "https://slack.com/api";
 const FILE_HOST = "files.slack.com";
+/** Where an interaction's `response_url` points: it replaces an ephemeral message after a button press on it. */
+const HOOKS_HOST = "hooks.slack.com";
+/** chat.postEphemeral can't reach the person there (not a member, or the bot isn't): a DM instead. */
+const NOT_REACHABLE_IN_PLACE = new Set(["user_not_in_channel", "channel_not_found", "not_in_channel"]);
 const MAX_SKEW_S = 5 * 60;
 const MAX_FILE_BYTES = 100 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
@@ -75,7 +79,7 @@ export const SLACK_MANIFEST = {
   id: "slack",
   version: "1.0.0",
   label: "Slack",
-  egressHosts: ["slack.com", FILE_HOST],
+  egressHosts: ["slack.com", FILE_HOST, HOOKS_HOST],
   secrets: [
     { name: "botToken", label: "Bot User OAuth Token (xoxb-…)", pattern: "^xoxb-[A-Za-z0-9-]{10,250}$", hosts: ["slack.com", FILE_HOST] },
     // Never sent anywhere: it verifies Slack's signatures.
@@ -96,6 +100,7 @@ export const SLACK_MANIFEST = {
     // Slack drops a thread status after two minutes without a message: set it again before then.
     typingIntervalMs: 90_000,
     stopControl: true,
+    privateSend: "ephemeral",
   },
   // chat.postMessage: about one a second per channel; Tier 3 (50 a minute) for the rest.
   rateLimits: [
@@ -211,16 +216,20 @@ function blocksFor(part: OutboundPart): { text: string; blocks?: unknown[] } {
       blocks.push({ type: "section", fields: card.fields.slice(0, 10).map(([k, v]) => ({ type: "mrkdwn", text: `*${k}*\n${v}`.slice(0, 2000) })) });
     }
     if (card.imageUrl) blocks.push({ type: "image", image_url: card.imageUrl, alt_text: card.title ?? "image" });
-    if (card.actions?.length) {
+    // A link button opens its URL; Slack still posts a block_actions for it, without a value, which parse ignores.
+    const link = card.link && card.link.url.length <= 3000
+      ? [{ type: "button", action_id: "camelrun_link", text: { type: "plain_text", text: card.link.label.slice(0, 75) }, url: card.link.url }]
+      : [];
+    if (card.actions?.length || link.length) {
       blocks.push({
         type: "actions",
-        elements: card.actions.slice(0, 25).map((action, index) => ({
+        elements: [...link, ...(card.actions ?? []).slice(0, 25 - link.length).map((action, index) => ({
           type: "button",
           action_id: `camelrun_${index}`,
           text: { type: "plain_text", text: action.label.slice(0, 75) },
           value: action.value.slice(0, 2000),
           ...(action.style ? { style: action.style } : {}),
-        })),
+        }))],
       });
     }
     return { text: markdownToSlackMrkdwn(cardToMarkdown({ ...card, actions: [] })), blocks };
@@ -294,6 +303,8 @@ function parseBlockActions(payload: any): InboundEvent | null {
   const messageTs = payload?.message?.ts ?? payload?.container?.message_ts;
   if (!action || typeof action.value !== "string" || typeof channel !== "string" || typeof payload?.user?.id !== "string") return null;
   const thread = payload?.message?.thread_ts ?? payload?.container?.thread_ts;
+  // A press on an ephemeral message (only its one recipient sees it): its response_url can replace it afterwards.
+  const responseUrl = payload?.container?.is_ephemeral === true && typeof payload?.response_url === "string" ? payload.response_url : undefined;
   return {
     id: `slack:action:${payload.trigger_id ?? `${channel}:${messageTs}:${action.action_ts}`}`,
     kind: "action",
@@ -305,6 +316,7 @@ function parseBlockActions(payload: any): InboundEvent | null {
     files: [],
     action: { id: String(action.action_id ?? ""), value: action.value, messageRef: `${channel}:${messageTs}` },
     at: Date.now(),
+    ...(responseUrl ? { meta: { responseUrl } } : {}),
   };
 }
 
@@ -437,6 +449,44 @@ export const slackAdapter: ChannelAdapter = {
     const place = where(to);
     const sent = await call(ctx, "chat.postMessage", { ...place, ...blocksFor(part), unfurl_links: false, unfurl_media: false });
     return { ref: `${sent.channel ?? to.conversation}:${sent.ts}`, ...(!place.thread_ts && typeof sent.ts === "string" ? { thread: sent.ts } : {}) };
+  },
+
+  async sendPrivate(ctx, to, userId, part) {
+    if (part.type === "file") throw new SendError("Slack can't send a file privately", { permanent: true });
+    const content = blocksFor(part);
+    try {
+      const sent = await call(ctx, "chat.postEphemeral", { ...where(to), user: userId, ...content });
+      return { ref: `${to.conversation}:${sent.message_ts ?? ""}` };
+    } catch (error) {
+      if (!NOT_REACHABLE_IN_PLACE.has((error as SendError).code ?? "")) throw error;
+    }
+    // Not reachable in the conversation: their DM with the bot (im:write).
+    const { channel } = await call(ctx, "conversations.open", { users: userId });
+    const dm = typeof channel?.id === "string" ? channel.id : null;
+    if (!dm) throw new SendError("Slack conversations.open gave no channel", { permanent: true });
+    const sent = await call(ctx, "chat.postMessage", { channel: dm, ...content, unfurl_links: false, unfurl_media: false });
+    return { ref: `${dm}:${sent.ts}` };
+  },
+
+  async ackAction(ctx, event, text) {
+    // Only a press on an ephemeral card (a sign-in) is answered: it is replaced by the outcome, since an ephemeral
+    // message can't be edited with chat.update. Elsewhere the core edits the message, as before.
+    const responseUrl = event.meta?.responseUrl;
+    if (!responseUrl || !text) return;
+    let url: URL;
+    try {
+      url = new URL(responseUrl);
+    } catch {
+      return;
+    }
+    const testHost = ctx.apiBase ? new URL(ctx.apiBase).host : null;
+    if (url.host !== HOOKS_HOST && url.host !== testHost) return;
+    const response = await ctx.fetch(url.href, {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ replace_original: true, text }),
+    });
+    response.body?.cancel().catch(() => {});
   },
 
   async edit(ctx, to, ref, part) {

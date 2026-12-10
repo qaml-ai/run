@@ -60,6 +60,11 @@ export interface Card {
   fields?: [string, string][];
   imageUrl?: string;
   actions?: { id: string; label: string; value: string; style?: "primary" | "danger" }[];
+  /**
+   * A button that opens a URL in the person's browser (no postback). Adapters without link buttons show it as text.
+   * The core only puts one on a card that goes privately to one person (see `capabilities.privateSend`).
+   */
+  link?: { label: string; url: string };
 }
 
 /** Bytes the core already holds for an outbound file. */
@@ -176,6 +181,13 @@ export interface AdapterManifest {
      * `delete`. An adapter whose stream ends with `sendFinal` would see that reply queued behind the deletion.
      */
     stopControl?: boolean;
+    /**
+     * How the adapter delivers a part only one person may see (`sendPrivate`): `ephemeral` shows it in place, to them
+     * alone (Slack chat.postEphemeral); `dm` sends it in a direct conversation with them. Absent or `none`: it can't,
+     * and the core never puts private content (a sign-in link) in a group conversation there. A conversation of type
+     * `dm` is private already: a normal send is used.
+     */
+    privateSend?: "ephemeral" | "dm" | "none";
   };
   /** Outbound token buckets. `scope` picks the key: the conversation (`chat`/`channel`) or the whole bot. */
   rateLimits: { scope: "chat" | "channel" | "bot" | "route"; perSecond: number; burst?: number }[];
@@ -268,6 +280,11 @@ export interface ChannelAdapter {
   fetchFile(ctx: Ctx, ref: Ref): Promise<Response>;
   send(ctx: Ctx, to: Target, part: OutboundPart): Promise<SendResult>;
   edit?(ctx: Ctx, to: Target, ref: Ref, part: OutboundPart): Promise<void>;
+  /**
+   * Send a part that only `userId` (an `InboundSender.id`) sees, in or next to `to` (`capabilities.privateSend`).
+   * Not edited later by the core: a button press on it is acknowledged with `ackAction`, which may replace it.
+   */
+  sendPrivate?(ctx: Ctx, to: Target, userId: string, part: OutboundPart): Promise<SendResult>;
   delete?(ctx: Ctx, to: Target, ref: Ref): Promise<void>;
   /** Show progress: a typing indicator, or a status line where the platform has one. `""` clears a status line. */
   typing?(ctx: Ctx, to: Target, status?: string): Promise<void>;

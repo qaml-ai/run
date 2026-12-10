@@ -125,11 +125,14 @@ export function markdownToPlainText(markdown: string): string {
 }
 
 /** A card as plain Markdown, for platforms (or failures) without buttons. */
-export function cardToMarkdown(card: { title?: string; text?: string; fields?: [string, string][]; actions?: { label: string; value: string }[] }): string {
+export function cardToMarkdown(card: {
+  title?: string; text?: string; fields?: [string, string][]; actions?: { label: string; value: string }[]; link?: { label: string; url: string };
+}): string {
   const lines: string[] = [];
   if (card.title) lines.push(`**${card.title}**`);
   if (card.text) lines.push(card.text);
   for (const [name, value] of card.fields ?? []) lines.push(`${name}: ${value}`);
+  if (card.link) lines.push(`${card.link.label}: ${card.link.url}`);
   if (card.actions?.length) lines.push(`Reply with one of: ${card.actions.map(action => action.label).join(", ")}`);
   return lines.join("\n");
 }

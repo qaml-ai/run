@@ -189,6 +189,28 @@ export function sharedBeyondOwner(access: ChannelAccess): boolean {
   return access.mode !== "owner" || access.allow.length > 0 || access.approvers.length > 0;
 }
 
+/** A pending input's kind on a channel for a URL-mode request (an MCP server's "open this page to sign in"). */
+export const URL_INPUT = "url";
+
+/**
+ * The page a URL-mode request asks the person to open, when the input is one: an absolute https URL Slack and the
+ * others can carry in a link button (at most 3000 characters). Anything else is not shown as a link.
+ */
+export function signInUrl(input: { kind: string; prompt?: Record<string, unknown> }): { url: string; message: string } | { url: null; message: string } | null {
+  const elicitation = input.prompt?.elicitation as { mode?: unknown; url?: unknown; message?: unknown } | undefined;
+  if (input.kind !== "question" || !elicitation || elicitation.mode !== "url") return null;
+  const raw = typeof input.prompt?.question === "string" ? input.prompt.question : typeof elicitation.message === "string" ? elicitation.message : "";
+  const message = raw.trim().slice(0, 1000) || "Sign in to continue.";
+  let url: URL | null = null;
+  try {
+    url = typeof elicitation.url === "string" ? new URL(elicitation.url) : null;
+  } catch {
+    url = null;
+  }
+  const ok = url !== null && url.protocol === "https:" && !url.username && !url.password && url.href.length <= 3000;
+  return ok ? { url: url!.href, message } : { url: null, message };
+}
+
 /**
  * Who may answer an agent's question or approval on a channel. The owner and `access.approvers` answer both, as a
  * verified sender only: an unverified email From can name anyone. The person whose message started the turn answers
@@ -200,6 +222,8 @@ export function mayAnswer(
   input: { asker: string; kind: string },
   sender: Pick<InboundEvent["sender"], "id" | "handle" | "verified">,
 ): boolean {
+  // A sign-in (`url`, a URL-mode request) is the asker's own account: nobody else completes or cancels it.
+  if (input.kind === URL_INPUT) return sender.id === input.asker;
   if (sender.verified) {
     if (access.owner && access.owner.toLowerCase() === sender.id.toLowerCase()) return true;
     const ids = [sender.id.toLowerCase(), ...(sender.handle ? [sender.handle.toLowerCase()] : [])];
