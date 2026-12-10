@@ -21,7 +21,6 @@ Guides marked **Retired v1 API** describe the API retired on 2026-11-21.
    - [Incoming webhook triggers](guides/triggers.md)
    - [Monitors](guides/monitors.md)
    - [Scheduled agents and email reports](guides/schedules.md)
-   - [Workspaces](guides/workspaces.md): group agents and definitions and see model and tool spend by project
    - [Application metadata](guides/agents.md): project data in agent lists and indexed filtering
    - [Projects](guides/projects.md): an agent builds a bot, site or report; your app checks and publishes versions
    - [Computers](guides/computers.md): the agent's workspace in v2 (files, `bash` containers, read-only and network policies, environments); v1 computers are retired
@@ -47,12 +46,10 @@ Guides marked **Retired v1 API** describe the API retired on 2026-11-21.
    - [Channels](guides/channels.md): Slack, Telegram, GitHub, email and any service that sends webhooks
    - [Slack: bring your own app](guides/slack.md): your own Slack app from a manifest link: setup, scopes, reinstalling, trigger modes, one agent per channel, troubleshooting
    - [Agents as MCP servers](guides/mcp-server.md): connect Claude or Cursor to an agent
-   - [Coming from the OpenAI Agents SDK or LangGraph](guides/migrating.md): each concept mapped, and what camelRun does not have
    - [Migrating from Claude Managed Agents](guides/migrate-from-claude-managed-agents.md): the Anthropic SDK against camelRun with a new base URL and key, the importer, and the gaps
    - [Terraform](guides/terraform.md): which provider to use (Anthropic's `anthropics/anthropic` for Managed Agents Terraform, or camelRun's `qaml-ai/camelrun` for the native API), examples, import, destroy, troubleshooting
    - [Dreaming](guides/dreaming.md): nightly consolidation into a memory volume
    - [Session transcripts](guides/session-transcripts.md): time-filtered pages from an agent and its descendants
-   - [Exporting your data](guides/export.md): the account export, and moving to a self-hosted runtime
 2. **[Production checklist](production.md)**
 3. **Reference**
    - [Provision an application](reference/apply.md): volumes, definitions and agents in one transaction

@@ -9,8 +9,8 @@ The Workers job-host plane was removed.
 
 Status: design, 2026-11-12, revised the same day after an adversarial review and Miguel's substrate decisions; merged in #874; §6 records the v0 defaults he approved (questions 8, 9, 10, 12). Docs
 only; nothing here creates AWS resources (Miguel applies every AWS change himself). It supersedes the file half of
-[swarm-workflows.md](swarm-workflows.md) Part 2 (the repository object, layers, search, git without a VM,
-`camel-sync`), the disk half of [job-hosts-plan.md](job-hosts-plan.md) (S3 snapshots, host-side sync) and #869
+`swarm-workflows.md` (removed 2026-12-10) Part 2 (the repository object, layers, search, git without a VM,
+`camel-sync`), the disk half of `job-hosts-plan.md` (removed 2026-12-10) (S3 snapshots, host-side sync) and #869
 (whole-disk snapshots, parked). The host, VM, enrollment and placement halves of the job-hosts plan stand; this
 design runs on them, moved from Graviton + Nitro Sandboxes to Intel + nested KVM (§1.4). Every limitation,
 shortcoming or slowness met while building and using Prototype v0 (§4) is recorded in
