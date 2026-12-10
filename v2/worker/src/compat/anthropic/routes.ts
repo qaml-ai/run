@@ -517,7 +517,8 @@ async function syncSessionVaults(cma: Cma, doc: SessionDoc): Promise<void> {
     changed = true;
   }
   // Roster definitions: a thread started from now on gets the current credentials (one already running keeps its own).
-  for (const e of doc.roster ?? []) {
+  // Delegated and workflow roster definitions alike (a `wag` credential binds to either).
+  for (const e of allSessionRoster(doc)) {
     const def = await cma.tenant.getDefinition(e.slug);
     const defServers = def?.config.mcpServers ?? [];
     if (!def || defServers.length === 0) continue;

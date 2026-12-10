@@ -86,7 +86,8 @@ async function mcpRpcCall(
   });
   const safeUrl = assertSafeWebhookUrl(server.url, identity.env);
   // A vault `wag` server: the account's object returns an access token for this agent (credentials/wag-exchange.ts).
-  const wagRef = !server.auth ? vaultWagRefOf(server.vaultWag) : null;
+  // One vault credential per server: an `mcp_oauth` reference wins (as in pi/extensions.ts), never both retries.
+  const wagRef = !server.auth && !vaultOAuthRefOf(server.vaultOAuth) ? vaultWagRefOf(server.vaultWag) : null;
   const wagUrlKey = wagRef ? mcpUrlKey(server.url) : null;
   if (wagRef && wagUrlKey) headers.set("Authorization", await wagAuthorization(identity.env, identity.agent, wagRef, wagUrlKey));
   if (server.auth) {
@@ -226,7 +227,9 @@ export async function discoverMcpTools(
           });
         }
       } catch (error) {
-        if (server.auth || (error instanceof ApiError && (error.code === "invalid_webhook_url" || error.code.startsWith("tool_header_")))) {
+        // A vault credential's named failure (`mcp_oauth_*`, a `wag` token's) is reported by its name, not swallowed.
+        if (server.auth || (error instanceof ApiError && (error.code === "invalid_webhook_url" || error.code.startsWith("tool_header_") ||
+          error.code.startsWith("mcp_oauth_") || error.code === "mcp_authentication_failed_error" || error.code === "mcp_connection_failed_error"))) {
           throw error;
         }
         // Non-fatal: unreachable MCP servers should not break the entire turn if unused
