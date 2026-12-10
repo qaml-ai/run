@@ -3,11 +3,11 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { CamelRun } from "../sdk/src/index.ts";
 import { CamelFsClient } from "../worker/src/camelfs.ts";
-import { encodeCommitBytes, hashObject, objectKey } from "../worker/src/camelfs/objects.ts";
+import { CHUNK_INDEX_MIN_BYTES, chunkIndexKey, encodeCommitBytes, hashObject, objectKey } from "../worker/src/camelfs/objects.ts";
 import { ApiError } from "../worker/src/types.ts";
 import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
@@ -55,22 +55,77 @@ describe("camelFS shallow fork", () => {
     assert.equal(updErr.code, "camelfs_updating");
   });
 
-  it("supports REST & DO shallow forks, idempotent retries, reachable-only handover, safety cleanup, and GC ownership", { timeout: 300_000 }, async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), "v2-shallow-fork-"));
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
-    const indexEntry = fileURLToPath(new URL("../worker/src/index.ts", import.meta.url));
-    const gcEntry = fileURLToPath(new URL("../worker/src/camelfs/object-index.ts", import.meta.url));
-    const wrapperPath = join(dir, "wrapper.ts");
+  describe("workerd integration", { timeout: 300_000 }, () => {
+    let dir = "";
+    let worker: Awaited<ReturnType<typeof startTestWorker>> | undefined;
+    let workerUrl = "";
+    let call: <T = any>(op: string, body?: Record<string, unknown>, expectStatus?: number) => Promise<{ status: number; body: T }>;
+    let gc: <T = any>(body: Record<string, unknown>, expectStatus?: number) => Promise<T>;
 
-    writeFileSync(
-      wrapperPath,
-      `
+    before(async () => {
+      dir = mkdtempSync(join(tmpdir(), "v2-shallow-fork-"));
+      const indexEntry = fileURLToPath(new URL("../worker/src/index.ts", import.meta.url));
+      const gcEntry = fileURLToPath(new URL("../worker/src/camelfs/object-index.ts", import.meta.url));
+      const objectsEntry = fileURLToPath(new URL("../worker/src/camelfs/objects.ts", import.meta.url));
+      const wrapperPath = join(dir, "wrapper.ts");
+
+      writeFileSync(
+        wrapperPath,
+        `
 import app, { CamelfsLineageDO as Base } from ${JSON.stringify(indexEntry)};
 import { CamelfsObjectIndexDO, gcShardNames, GC_CONTROL_NAME } from ${JSON.stringify(gcEntry)};
+import { encodeCommitBytes, encodeTreeBytes, hashObject } from ${JSON.stringify(objectsEntry)};
 export * from ${JSON.stringify(indexEntry)};
 export { CamelfsObjectIndexDO };
 
+const OLD_CREATE_KEY = "__test_ignore_shallow_fork";
+
 export class CamelfsLineageDO extends Base {
+  async simulateOldCreateLineage(enabled = true): Promise<void> {
+    if (enabled) this.ctx.storage.kv.put(OLD_CREATE_KEY, true);
+    else this.ctx.storage.kv.delete(OLD_CREATE_KEY);
+  }
+  async createLineage(req: any): Promise<any> {
+    if (this.ctx.storage.kv.get(OLD_CREATE_KEY)) {
+      const { shallowFork: _drop, ...legacyReq } = req;
+      const res = await super.createLineage(legacyReq);
+      if (res && typeof res === "object") {
+        const { shallow: _omit, ...legacyRes } = res;
+        return legacyRes;
+      }
+      return res;
+    }
+    return super.createLineage(req);
+  }
+  async seedSymlinkCommit(req: { path: string; linkTarget: string; ref?: string }): Promise<{ commit: string; tree: string; targetBlobHash: string }> {
+    const refName = req.ref ?? "refs/heads/main";
+    const resolved = await (this as any).resolveCommit(refName);
+    const existingEntries = await (this as any).getTreeFast(resolved.commit.tree);
+    const targetBytes = new TextEncoder().encode(req.linkTarget);
+    const targetBlobHash = await hashObject("blob", targetBytes);
+    const nextEntries = [
+      ...existingEntries.filter((e: any) => e.path !== req.path),
+      { path: req.path, type: "symlink", size: targetBytes.byteLength, mode: 0o777, hash: targetBlobHash, linkTarget: req.linkTarget },
+    ].sort((a: any, b: any) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const treeBytes = encodeTreeBytes(nextEntries);
+    const treeHash = await hashObject("tree", treeBytes);
+    const now = Date.now();
+    const commitObj = { tree: treeHash, parents: [resolved.hash], author: "system", message: "symlink", createdAt: now };
+    const commitBytes = encodeCommitBytes(commitObj);
+    const commitHash = await hashObject("commit", commitBytes);
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("UPDATE refs SET commit_hash = ?, tree_hash = ?, updated_at = ? WHERE name = ?", commitHash, treeHash, now, refName);
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO meta_objects (hash, kind, json_body, size, created_at) VALUES (?, 'tree', ?, ?, ?)", treeHash, JSON.stringify(nextEntries), treeBytes.byteLength, now);
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO meta_objects (hash, kind, json_body, size, created_at) VALUES (?, 'commit', ?, ?, ?)", commitHash, JSON.stringify(commitObj), commitBytes.byteLength, now);
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO blob_index (hash) VALUES (?)", targetBlobHash);
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO commit_index (hash) VALUES (?)", commitHash);
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO hot_blobs (hash, data, size, updated_at) VALUES (?, ?, ?, ?)", targetBlobHash, targetBytes, targetBytes.byteLength, now);
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'blob', ?, ?)", targetBlobHash, targetBytes, now);
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'tree', ?, ?)", treeHash, treeBytes, now);
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'commit', ?, ?)", commitHash, commitBytes, now);
+    });
+    return { commit: commitHash, tree: treeHash, targetBlobHash };
+  }
   async queueExtraOutbox(n: number, tag: string): Promise<string[]> {
     const hashes: string[] = [];
     const now = Date.now();
@@ -137,6 +192,8 @@ export default {
       case "/_t/queue": return wrap(() => lin(env, b.lineage).queueExtraOutbox(b.n, b.tag));
       case "/_t/import": return wrap(() => lin(env, b.lineage).importPendingObjects(b.req));
       case "/_t/outbox-hashes": return wrap(() => lin(env, b.lineage).outboxHashes());
+      case "/_t/simulate-old": return wrap(() => lin(env, b.lineage).simulateOldCreateLineage(b.enabled ?? true));
+      case "/_t/seed-symlink": return wrap(() => lin(env, b.lineage).seedSymlinkCommit(b));
       case "/_t/hot-hashes": return wrap(() => lin(env, b.lineage).hotBlobHashes());
       case "/_t/commit-hashes": return wrap(() => lin(env, b.lineage).commitIndexHashes());
       case "/_t/meta-rows": return wrap(() => lin(env, b.lineage).metaObjectRows());
@@ -193,35 +250,44 @@ export default {
       }),
     );
 
-    const worker = await startTestWorker({ config, dev: { persist: false, logLevel: "none" } });
-    t.after(() => worker.dispose());
-    const workerUrl = (await worker.url).origin;
-    await waitForWorkerHealth(workerUrl);
+      worker = await startTestWorker({ config, dev: { persist: false, logLevel: "none" } });
+      workerUrl = (await worker.url).origin;
+      await waitForWorkerHealth(workerUrl);
 
-    const call = async <T = any>(op: string, body: Record<string, unknown> = {}, expectStatus?: number): Promise<{ status: number; body: T }> => {
-      const res = await fetch(`${workerUrl}/_t/${op}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(120_000),
-      });
-      const parsed = (await res.json()) as T;
-      if (expectStatus !== undefined) assert.equal(res.status, expectStatus, `${op}: ${JSON.stringify(parsed)}`);
-      return { status: res.status, body: parsed };
-    };
-    const gc = async <T = any>(body: Record<string, unknown>, expectStatus = 200): Promise<T> => {
-      const res = await fetch(`${workerUrl}/v2/admin/camelfs-gc`, {
-        method: "POST",
-        headers: { "X-Admin-Key": ADMIN_SECRET, "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(120_000),
-      });
-      const parsed = (await res.json()) as T;
-      assert.equal(res.status, expectStatus, `gc ${String(body.op)}: ${JSON.stringify(parsed)}`);
-      return parsed;
-    };
+      call = async <T = any>(op: string, body: Record<string, unknown> = {}, expectStatus?: number): Promise<{ status: number; body: T }> => {
+        const res = await fetch(`${workerUrl}/_t/${op}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(120_000),
+        });
+        const parsed = (await res.json()) as T;
+        if (expectStatus !== undefined) assert.equal(res.status, expectStatus, `${op}: ${JSON.stringify(parsed)}`);
+        return { status: res.status, body: parsed };
+      };
+      gc = async <T = any>(body: Record<string, unknown>, expectStatus = 200): Promise<T> => {
+        const res = await fetch(`${workerUrl}/v2/admin/camelfs-gc`, {
+          method: "POST",
+          headers: { "X-Admin-Key": ADMIN_SECRET, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(120_000),
+        });
+        const parsed = (await res.json()) as T;
+        assert.equal(res.status, expectStatus, `gc ${String(body.op)}: ${JSON.stringify(parsed)}`);
+        return parsed;
+      };
 
-    // ==== A. REST API: shallow fork has no history, keeps exact tree/files, atCommit works, non-shallow unchanged ====
+      await call("init-tenant", { tenant: "tnt_a" }, 200);
+      await call("init-tenant", { tenant: "tnt_b" }, 200);
+      await call("init-tenant", { tenant: "default" }, 200);
+    });
+
+    after(async () => {
+      if (worker) await worker.dispose();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    });
+
+    it("REST API: shallow fork has no history, keeps exact tree/files, atCommit works, non-shallow unchanged", async (t) => {
     const { apiKey } = await CamelRun.createTenant({
       baseUrl: workerUrl,
       adminKey: ADMIN_SECRET,
@@ -344,10 +410,9 @@ export default {
     assert.equal(reShallow.status, 201);
     const reShallowRepo = (await reShallow.json()) as { commit: string };
     assert.equal(reShallowRepo.commit, atC1Repo.commit);
+    });
 
-    // ==== B. Idempotency & conflicts with targetLineage ====
-    await call("init-tenant", { tenant: "tnt_a" }, 200);
-    await call("init-tenant", { tenant: "tnt_b" }, 200);
+    it("idempotency & conflicts with targetLineage, crash recovery, and concurrent coalescing", async () => {
     await call("create", { lineage: "lin_idem_src", tenantId: "tnt_a" }, 200);
     const ic1 = (await call("write", { lineage: "lin_idem_src", req: { ref: "refs/heads/main", puts: [{ path: "f.txt", content: "v1" }] } }, 200)).body;
     const ic2 = (await call("write", { lineage: "lin_idem_src", req: { ref: "refs/heads/main", puts: [{ path: "f.txt", content: "v2" }] } }, 200)).body;
@@ -414,8 +479,9 @@ export default {
       call("fork", { lineage: "lin_conc_src", req: { tenantId: "tnt_a", targetLineage: "lin_conc_tgt", shallow: true } }, 200),
     ]);
     assert.deepEqual(p1.body, p2.body);
+    });
 
-    // ==== C. Reachable-only handover (including >FORK_IMPORT_HASH_CHUNK = 500 objects) ====
+    it("reachable-only handover (>FORK_IMPORT_HASH_CHUNK) skips history/unreachable objects and survives source deletion", async () => {
     await call("create", { lineage: "lin_reach_src", tenantId: "tnt_a" }, 200);
     await call("hold", { lineage: "lin_reach_src", at: "after_gc_register", ms: 600_000 }, 200);
     const rc1 = (
@@ -480,22 +546,25 @@ export default {
     await call("delete", { lineage: "lin_reach_src" }, 200);
     assert.equal((await call("read", { lineage: "lin_reach_shallow", req: { path: "over.txt" } }, 200)).body.content, "over-v2");
     assert.equal((await call("read", { lineage: "lin_reach_shallow", req: { path: "files/f-604.txt" } }, 200)).body.content, "live-body-604");
+    });
 
-    // ==== D. Cross-tenant refusal, handover guard, and source-deleted cleanup ====
-    await call("create", { lineage: "lin_sec_src", tenantId: "tnt_a" }, 200);
-    await call("fork", { lineage: "lin_sec_src", req: { tenantId: "tnt_b", shallow: true } }, 403);
-    // Cross-tenant collision on an existing targetLineage owned by tnt_a
-    await call("create", { lineage: "lin_b_src", tenantId: "tnt_b" }, 200);
-    await call("fork", { lineage: "lin_b_src", req: { tenantId: "tnt_b", targetLineage: "lin_idem_tgt", shallow: true } }, 409);
+    it("cross-tenant refusal, closed/invalid handover guards, and source-deleted cleanup", async () => {
+      await call("create", { lineage: "lin_sec_src", tenantId: "tnt_a" }, 200);
+      await call("fork", { lineage: "lin_sec_src", req: { tenantId: "tnt_b", shallow: true } }, 403);
+      await call("create", { lineage: "lin_d_src", tenantId: "tnt_a" }, 200);
+      await call("fork", { lineage: "lin_d_src", req: { tenantId: "tnt_a", targetLineage: "lin_d_tgt", shallow: true } }, 200);
+      // Cross-tenant collision on an existing targetLineage owned by tnt_a
+      await call("create", { lineage: "lin_b_src", tenantId: "tnt_b" }, 200);
+      await call("fork", { lineage: "lin_b_src", req: { tenantId: "tnt_b", targetLineage: "lin_d_tgt", shallow: true } }, 409);
 
-    // Closed handover refuses importPendingObjects
-    const intruderHash = blobHash("intruder");
-    const intruderObj = { hash: intruderHash, kind: "blob", data: Array.from(Buffer.from("intruder")) };
-    const closedImport = await call("import", {
-      lineage: "lin_idem_tgt",
-      req: { from: "lin_idem_src", tenantId: "tnt_a", objects: [intruderObj] },
-    }, 403);
-    assert.equal(closedImport.body.error.code, "fork_import_refused");
+      // Closed handover refuses importPendingObjects
+      const intruderHash = blobHash("intruder");
+      const intruderObj = { hash: intruderHash, kind: "blob", data: Array.from(Buffer.from("intruder")) };
+      const closedImport = await call("import", {
+        lineage: "lin_d_tgt",
+        req: { from: "lin_d_src", tenantId: "tnt_a", objects: [intruderObj] },
+      }, 403);
+      assert.equal(closedImport.body.error.code, "fork_import_refused");
 
     // Open handover refuses wrong parent / wrong tenant / bad hash; source deleted mid-handover cleans up target
     await call("create", { lineage: "lin_del_src", tenantId: "tnt_a" }, 200);
@@ -514,7 +583,137 @@ export default {
     assert.equal(doomedRes.status, 409, JSON.stringify(doomedRes.body));
     assert.equal(doomedRes.body.error.code, "fork_source_deleted");
     await call("refs", { lineage: "lin_del_tgt" }, 404);
+    });
 
+    it("symlink entries and blobs survive shallow fork and source deletion", async () => {
+      await call("create", { lineage: "lin_sym_src", tenantId: "tnt_a" }, 200);
+      await call("hold", { lineage: "lin_sym_src", at: "after_gc_register", ms: 600_000 }, 200);
+      await call("write", { lineage: "lin_sym_src", req: { ref: "refs/heads/main", puts: [{ path: "target.txt", content: "sym-target-body" }] } }, 200);
+      const symCommit = (await call<{ commit: string; tree: string; targetBlobHash: string }>("seed-symlink", {
+        lineage: "lin_sym_src",
+        path: "link.txt",
+        linkTarget: "target.txt",
+      }, 200)).body;
+
+      await call("hold", { lineage: "lin_sym_tgt", at: "after_gc_register", ms: 600_000 }, 200);
+      const symFork = (await call("fork", {
+        lineage: "lin_sym_src",
+        req: { tenantId: "tnt_a", targetLineage: "lin_sym_tgt", shallow: true },
+      }, 200)).body;
+
+      const tgtHot = new Set((await call<string[]>("hot-hashes", { lineage: "lin_sym_tgt" }, 200)).body);
+      const tgtOutbox = new Set((await call<string[]>("outbox-hashes", { lineage: "lin_sym_tgt" }, 200)).body);
+      assert.ok(tgtHot.has(symCommit.targetBlobHash), "symlink target blob handed over to hot_blobs");
+      assert.ok(tgtOutbox.has(symCommit.targetBlobHash), "symlink target blob handed over to r2_outbox");
+      assert.ok(tgtOutbox.has(symFork.commit));
+
+      await call("delete", { lineage: "lin_sym_src" }, 200);
+      const listed = (await call("ls", { lineage: "lin_sym_tgt", req: { recursive: true } }, 200)).body;
+      const symEntry = listed.entries.find((e: any) => e.path === "link.txt");
+      assert.ok(symEntry, `missing symlink entry in ${JSON.stringify(listed.entries)}`);
+      assert.equal(symEntry.type, "symlink");
+      assert.equal(symEntry.linkTarget, "target.txt");
+      assert.equal(symEntry.hash, symCommit.targetBlobHash);
+      assert.equal((await call("read", { lineage: "lin_sym_tgt", req: { path: "link.txt" } }, 200)).body.content, "target.txt");
+    });
+
+    it("large direct-R2 chunked blob (>= CHUNK_INDEX_MIN_BYTES) is readable on shallow fork", async (t) => {
+      const { apiKey } = await CamelRun.createTenant({
+        baseUrl: workerUrl,
+        adminKey: ADMIN_SECRET,
+        name: "shallow-large-blob-tenant",
+        initialCreditsUsd: 50,
+      });
+      const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+      t.after(() => camel.close());
+
+      const bigSrc = await camel.repos.create({ name: "big-src" });
+      const bigBuf = Buffer.alloc(CHUNK_INDEX_MIN_BYTES);
+      for (let i = 0; i < bigBuf.length; i += 4096) bigBuf.writeUInt32BE(i, i);
+      const bigHash = blobHash(bigBuf);
+
+      const putRes = await fetch(`${workerUrl}/v2/repos/${encodeURIComponent(bigSrc.repoId)}/blobs/${bigHash}`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${apiKey}`, "Content-Length": String(bigBuf.byteLength) },
+        body: bigBuf,
+        signal: AbortSignal.timeout(120_000),
+      });
+      assert.ok([200, 201].includes(putRes.status), `blob upload status ${putRes.status}: ${await putRes.text()}`);
+
+      const writeRes = await fetch(`${workerUrl}/v2/repos/${encodeURIComponent(bigSrc.repoId)}/write`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ message: "add 16MiB blob", puts: [{ path: "big.bin", blob: bigHash }] }),
+        signal: AbortSignal.timeout(120_000),
+      });
+      assert.equal(writeRes.status, 200, await writeRes.text());
+
+      const r2Keys = (await call<Record<string, boolean>>("r2", { keys: [objectKey(bigHash), chunkIndexKey(bigHash)] }, 200)).body;
+      assert.equal(r2Keys[objectKey(bigHash)], true);
+      assert.equal(r2Keys[chunkIndexKey(bigHash)], true, "chunks/v1 index written for >= 16 MiB blob");
+
+      const forkRes = await fetch(`${workerUrl}/v2/repos/${encodeURIComponent(bigSrc.repoId)}/fork`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "big-shallow", shallow: true }),
+      });
+      const forkText = await forkRes.text();
+      assert.equal(forkRes.status, 201, forkText);
+      const bigFork = JSON.parse(forkText) as { repoId: string; lineage: string };
+
+      // Source repo deletion does not break reading the direct-R2 blob on the shallow fork
+      const delSrc = await fetch(`${workerUrl}/v2/repos/${encodeURIComponent(bigSrc.repoId)}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${apiKey}` },
+      });
+      assert.equal(delSrc.status, 200);
+
+      const whole = await camel.repos.read(bigFork.repoId, { path: "big.bin" });
+      assert.equal(whole.size, CHUNK_INDEX_MIN_BYTES);
+      const decoded = whole.binary ? Buffer.from(whole.base64 ?? "", "base64") : Buffer.from(whole.content ?? "", "utf8");
+      assert.equal(blobHash(decoded), bigHash);
+
+      const slice = await camel.repos.read(bigFork.repoId, { path: "big.bin", offset: 1048576, limit: 4096 });
+      const sliceBuf = Buffer.from(slice.base64 ?? "", "base64");
+      assert.equal(sliceBuf.byteLength, 4096);
+      assert.equal(sliceBuf.readUInt32BE(0), 1048576);
+    });
+
+    it("target DO running older createLineage fails closed with 503 camelfs_updating and cleans up", async () => {
+      await call("create", { lineage: "lin_old_src", tenantId: "tnt_a" }, 200);
+      await call("write", { lineage: "lin_old_src", req: { ref: "refs/heads/main", puts: [{ path: "f.txt", content: "v1" }] } }, 200);
+      await call("simulate-old", { lineage: "lin_old_tgt", enabled: true }, 200);
+
+      const errRes = await call("fork", {
+        lineage: "lin_old_src",
+        req: { tenantId: "tnt_a", targetLineage: "lin_old_tgt", shallow: true },
+      }, 503);
+      assert.equal(errRes.body.error.code, "camelfs_updating");
+      await call("refs", { lineage: "lin_old_tgt" }, 404);
+    });
+
+    it("default->tenant shallow fork succeeds inline and pins 403 fork_import_refused above FORK_FLUSH_INLINE_MAX", async () => {
+      await call("create", { lineage: "lin_def_ok_src", tenantId: "default" }, 200);
+      await call("hold", { lineage: "lin_def_ok_src", at: "after_gc_register", ms: 500 }, 200);
+      const okPuts = Array.from({ length: 50 }, (_, i) => ({ path: `ok-${i}.txt`, content: `ok-${i}` }));
+      await call("write", { lineage: "lin_def_ok_src", req: { ref: "refs/heads/main", puts: okPuts } }, 200);
+      assert.ok((await call<string[]>("outbox-hashes", { lineage: "lin_def_ok_src" }, 200)).body.length >= 50);
+      await call("fork", { lineage: "lin_def_ok_src", req: { tenantId: "tnt_a", targetLineage: "lin_def_ok_tgt", shallow: true } }, 200);
+      assert.equal((await call("read", { lineage: "lin_def_ok_tgt", req: { path: "ok-0.txt" } }, 200)).body.content, "ok-0");
+
+      await call("create", { lineage: "lin_def_over_src", tenantId: "default" }, 200);
+      await call("hold", { lineage: "lin_def_over_src", at: "after_gc_register", ms: 600_000 }, 200);
+      const overPuts = Array.from({ length: 105 }, (_, i) => ({ path: `over-${i}.txt`, content: `over-${i}` }));
+      await call("write", { lineage: "lin_def_over_src", req: { ref: "refs/heads/main", puts: overPuts } }, 200);
+      const errRes = await call("fork", {
+        lineage: "lin_def_over_src",
+        req: { tenantId: "tnt_a", targetLineage: "lin_def_over_tgt", shallow: true },
+      }, 403);
+      assert.equal(errRes.body.error.code, "fork_import_refused");
+      await call("refs", { lineage: "lin_def_over_tgt" }, 404);
+    });
+
+    it("GC ownership, backfill, and tenant purge on shallow fork", async () => {
     // ==== E. GC ownership & backfill on shallow fork ====
     await call("init-tenant", { tenant: "tnt_gc_a" }, 200);
     await call("init-tenant", { tenant: "tnt_gc_b" }, 200);
@@ -590,5 +789,6 @@ export default {
     assert.equal(r2After[objectKey(gcShallow.commit)], false, "synthesized shallow commit deleted after purge");
     assert.equal(r2After[objectKey(hUnique)], false, "unique blob deleted after purge");
     assert.equal(r2After[objectKey(hShared)], true, "shared blob kept for tnt_gc_b");
+    });
   });
 });

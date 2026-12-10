@@ -401,8 +401,8 @@ const GC_BACKFILL_COMMITS_PER_STEP = 32;
 const GC_BACKFILL_TREE_BYTES = 16 * 1024 * 1024;
 const FORK_IMPORT_MAX_ROWS = 2000;
 const FORK_IMPORT_MAX_BYTES = 8 * 1024 * 1024;
-// Probe size for reachable-hash lookups against r2_outbox via json_each(?): 500 64-hex hashes serialize to ~34 KB
-// JSON and use 1 SQLite bind parameter, staying well under Cloudflare DO SQLite's 100-param / 100 KB statement limits.
+// Probe size for reachable-hash lookups against r2_outbox via json_each(?): keeps each probe's JSON
+// argument and SQLite result batch small, well under Cloudflare DO SQLite's limits.
 const FORK_IMPORT_HASH_CHUNK = 500;
 
 interface ForkParentMeta {
@@ -1574,6 +1574,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     tree: string;
     alreadyExisted?: boolean;
     handoverOpen?: boolean;
+    shallow?: boolean;
   } | null {
     if (!existing) return null;
     if (req.shallowFork && req.forkedFrom) {
@@ -1597,6 +1598,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           tree,
           alreadyExisted: true,
           handoverOpen: parent.open,
+          shallow: true,
         };
       }
       throw new ApiError(409, "cas_conflict", `target lineage "${req.lineage}" already exists`);
@@ -1630,7 +1632,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     forkedFrom?: string;
     /**
      * Set by shallow forkLineage so repeated calls with the same targetLineage, source lineage, source commit, ref,
-     * and tenant are idempotent, and so a newly synthesized root commit is flushed once handover finishes.
+     * and tenant are idempotent, and so a newly synthesized root commit is persisted to r2_outbox to flush to R2.
      */
     shallowFork?: {
       sourceCommit: string;
@@ -1644,6 +1646,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     serverMs?: number;
     alreadyExisted?: boolean;
     handoverOpen?: boolean;
+    shallow?: boolean;
   }> {
     const calledAt = Date.now();
     const defaultRef = (req.defaultRef ?? "").trim() || DEFAULT_REF;
@@ -1689,6 +1692,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (storageObjects.length > 0) {
       await getTenantStub(this.env, tenantId).admitAbuseStorage(storageObjects);
       // Re-check after awaiting admission so concurrent creates never race on INSERT INTO lineage_meta.
+      // Low 9: a losing concurrent create racer has already paid ~200 B of admission for its synthesized root commit,
+      // which is negligible compared to tracking/reversing per-attempt admission here.
       const racedResult = this.resolveExistingLineage(this.getLineageMeta(), req, tenantId, defaultRef);
       if (racedResult) return racedResult;
     }
@@ -1751,14 +1756,18 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
     });
 
-    // Defer async outbox flush for shallow forks until finishForkImport so an aborted fork
-    // (deleteLineage on fork_source_deleted) does not start background R2 writes or GC registration,
-    // and so flushing does not contend with importPendingObjects RPCs.
-    if ((initTreeBytes || initCommitBytes) && !req.shallowFork) {
+    if (initTreeBytes || initCommitBytes) {
       this.triggerAsyncOutboxFlush();
     }
 
-    return { lineage: req.lineage, defaultRef, commit: commitHash, tree: treeHash, serverMs: Date.now() - calledAt };
+    return {
+      lineage: req.lineage,
+      defaultRef,
+      commit: commitHash,
+      tree: treeHash,
+      serverMs: Date.now() - calledAt,
+      ...(req.shallowFork ? { shallow: true } : {}),
+    };
   }
 
   async deleteLineage(): Promise<{ deleted: boolean }> {
@@ -2114,6 +2123,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       },
     });
 
+    if (synthesizedNewCommit && !created.shallow) {
+      await targetStub.deleteLineage().catch(() => {});
+      throw new ApiError(
+        503,
+        "camelfs_updating",
+        "This repository's target storage is still updating to support shallow forks; retry in a minute",
+      );
+    }
+
     if (!created.alreadyExisted || created.handoverOpen) {
       try {
         await this.handPendingObjectsTo(targetStub, reachable, meta);
@@ -2312,12 +2330,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   /** Closes the handover from the fork parent (forkLineage, once every pending object was handed over). */
   async finishForkImport(from: string): Promise<void> {
     this.requireLineage();
-    const parent = this.ctx.storage.kv.get<ForkParentMeta>(FORK_PARENT_KEY);
+    const parent = this.ctx.storage.kv.get<{ lineage: string; tenantId: string; open: boolean }>(FORK_PARENT_KEY);
     if (!parent || parent.lineage !== from) throw new ApiError(403, "fork_import_refused", "only this lineage's fork parent may close its handover");
     this.ctx.storage.kv.put(FORK_PARENT_KEY, { ...parent, open: false });
-    if (parent.shallow && this.countOutbox() > 0) {
-      this.triggerAsyncOutboxFlush();
-    }
   }
 
   async listRefs(prefix?: string): Promise<{ refs: CamelFsRefInfo[] }> {

@@ -7,6 +7,12 @@ backend (`v2/worker/src/camelfs/lineage-do.ts`).
   with no parent history, and hands over only pending source objects reachable from that tree (plus the root commit)
   instead of the entire source outbox.
 - When `targetLineage` is supplied to `forkLineage`, shallow forks are idempotent and retry-safe for the same source
-  lineage, source commit, target ref, and tenant (`409 cas_conflict` on mismatch).
-- Non-shallow forks are unchanged; standalone `camelfsd` answers `501 shallow_fork_unsupported` when `shallow: true`.
+  lineage, resolved source commit, target ref, and tenant (`409 cas_conflict` on mismatch; pin `atCommit` for retries
+  if `sourceRef` can advance). `POST /v2/repos/:repoId/fork` always generates a new repository, so REST calls are not
+  idempotent.
+- The Worker `CamelFsClient` (`v2/worker/src/camelfs.ts`) refuses `shallow: true` on standalone `camelfsd` with
+  `501 shallow_fork_unsupported`; `camelfsd` itself ignores unknown fork fields.
+- Non-shallow paths are preserved except for two hardening fixes: passing captured source metadata into handover maps a
+  deleted-source race to `409 fork_source_deleted` instead of `404 not_found`, and `createLineage` re-checks existence
+  after storage admission so concurrent creates return cleanly instead of failing on SQLite `UNIQUE`.
 - No config change.
