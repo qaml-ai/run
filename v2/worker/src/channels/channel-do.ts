@@ -140,6 +140,8 @@ interface OutboxPartJson {
   /** `send_private`: only `userId` sees it (`ChannelAdapter.sendPrivate`); its part is blanked once it went out. */
   op: "send" | "edit" | "stream_end" | "delete" | "send_private";
   userId?: string;
+  /** A sign-in's private card or thread line: not sent once that input is no longer pending. */
+  forInput?: string;
   part?: OutboundPart | { type: "file"; r2Key: string; name: string; contentType: string; caption?: string };
   ref?: string;
   /** stream_end: what to finish the stream with. */
@@ -1020,6 +1022,12 @@ export class ChannelDO extends DurableObject<Env> {
          WHERE p.agent_id = ?1 AND p.asker = ?2 AND p.kind = 'approval' AND p.state = 'pending' AND t.status = 'input'`,
         agentId, event.sender.id,
       ).toArray().some(input => !mayAnswer(cfg.access, input, event.sender));
+      // Nor does it end their own open sign-in ("@bot done" after signing in): the agent reads it once the sign-in is
+      // finished (Done) or cancelled, in the same run.
+      const signInOpen = this.sql().exec(
+        "SELECT 1 FROM pending_inputs WHERE (agent_id = ?1 OR target_key = ?4) AND asker = ?2 AND kind = ?3 AND state = 'pending' LIMIT 1",
+        agentId, event.sender.id, URL_INPUT, tkey,
+      ).toArray().length > 0;
       const origin: ChannelOrigin = {
         channel: { id: cfg.id, kind: cfg.adapter! },
         conversation: { id: target.conversation, type: event.conversation.type, ...(typeof target.thread === "string" ? { thread: target.thread } : {}) },
@@ -1039,7 +1047,7 @@ export class ChannelDO extends DurableObject<Env> {
         channelWatch: { channelId: cfg.id, tenantId: cfg.tenantId, stream: adapter.manifest.capabilities.streaming !== "none" },
         ...(files.length ? { files } : {}),
         // Nor may an unaddressed turn, queued before a run asks something, supersede that question.
-        ...(waitsOnOthers || !event.mentionsBot ? { supersedeInputs: false } : {}),
+        ...(waitsOnOthers || signInOpen || !event.mentionsBot ? { supersedeInputs: false } : {}),
       });
       const now = Date.now();
       const inserted = this.sql().exec(
@@ -1150,9 +1158,9 @@ export class ChannelDO extends DurableObject<Env> {
 
   // ---- Human input: buttons and text answers ----
 
-  private async ack(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent, message?: string, ctx?: Ctx): Promise<void> {
+  private async ack(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent, message?: string, ctx?: Ctx, replace = false): Promise<void> {
     if (!adapter.ackAction || this.turnedOff()) return;
-    await adapter.ackAction(ctx ?? (await this.ctxFor(cfg)), event, message).catch(() => {});
+    await adapter.ackAction(ctx ?? (await this.ctxFor(cfg)), event, message, replace ? { replace: true } : undefined).catch(() => {});
   }
 
   private async handleAction(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent, who: Who): Promise<void> {
@@ -1175,7 +1183,8 @@ export class ChannelDO extends DurableObject<Env> {
     ).toArray()[0];
     if (!row || row.state !== "pending") {
       this.log("action", "ignored", { eventId: event.id, detail: "input_not_pending", who });
-      await this.ack(cfg, adapter, event, "This request is no longer open.", ctx);
+      // A sign-in card is private, so nothing edits it: the press replaces it.
+      await this.ack(cfg, adapter, event, "This request is no longer open.", ctx, row?.kind === URL_INPUT);
       return;
     }
     const signIn = row.kind === URL_INPUT;
@@ -1197,7 +1206,15 @@ export class ChannelDO extends DurableObject<Env> {
     const options = JSON.parse(row.options_json) as string[];
     // A sign-in's Done and Cancel answer it as hosted MCP does: accept is `approved: true`, decline `approved: false`.
     const body = choice === "y" ? { approved: true } : choice === "n" ? { approved: false } : { answer: options[Number(choice!.slice(1))] ?? "" };
-    await this.ack(cfg, adapter, event, signIn ? (choice === "y" ? "Thanks, continuing." : "Sign-in cancelled.") : "Got it.", ctx);
+    if (signIn) {
+      // Answered first: the private card is replaced by what actually happened, and nothing more goes in public.
+      const outcome = await this.answerInput(cfg, inputId!, body, event, row.target_key, who, false);
+      await this.ack(cfg, adapter, event, outcome === "closed" ? "This request is no longer open."
+        : outcome === "failed" ? "That request could not be answered. Finish it in the camelRun console."
+        : choice === "y" ? "Thanks, continuing." : "Sign-in cancelled.", ctx, true);
+      return;
+    }
+    await this.ack(cfg, adapter, event, "Got it.", ctx);
     if (await this.answerInput(cfg, inputId!, body, event, row.target_key, who) === "closed") {
       this.enqueue(row.target_key, null, { op: "send", part: { type: "text", markdown: "This request is no longer open." } });
     }
@@ -1239,6 +1256,8 @@ export class ChannelDO extends DurableObject<Env> {
     event: InboundEvent,
     tkey: string,
     who: Who,
+    /** Post "could not be answered" in the conversation on failure (a sign-in says so on its private card instead). */
+    notify = true,
   ): Promise<"answered" | "closed" | "failed"> {
     const row = this.sql().exec<{ agent_id: string; run_id: string; message_ref: string | null; asker: string; kind: string }>(
       "SELECT agent_id, run_id, message_ref, asker, kind FROM pending_inputs WHERE input_id = ?1", inputId,
@@ -1258,7 +1277,7 @@ export class ChannelDO extends DurableObject<Env> {
         return "closed";
       }
       this.log("input", "failed", { eventId: event.id, detail: code, who });
-      this.enqueue(tkey, null, { op: "send", part: { type: "text", markdown: `That request could not be answered (${code}).` } });
+      if (notify) this.enqueue(tkey, null, { op: "send", part: { type: "text", markdown: `That request could not be answered (${code}).` } });
       return "failed";
     }
     this.sql().exec("UPDATE pending_inputs SET state = 'answered' WHERE input_id = ?1", inputId);
@@ -1397,10 +1416,11 @@ export class ChannelDO extends DurableObject<Env> {
 
   /**
    * A URL-mode request (an MCP server asking the person to open a page, usually to connect an account). The page goes
-   * only to the person whose message started the turn: privately in place where the adapter can (Slack ephemeral), or
-   * in their DM. A group conversation sees a neutral line without it, and where nothing private is possible the person
-   * can only cancel there (and finish it in the console or the API). Done and Cancel answer it; a text reply never
-   * does. The URL is never logged.
+   * only to the person whose message started the turn, and only through the adapter's `sendPrivate`, which addresses
+   * them directly: never by an ordinary send, whose recipient can be someone else (an email thread's latest sender).
+   * A group conversation sees a neutral line without it. An adapter that can't send privately (email) shows a notice
+   * without it, with Cancel where it has buttons: finish it in the console or the API. Done and Cancel answer it; a
+   * text reply never does. The URL is never logged.
    */
   private requestSignIn(
     cfg: ChannelRuntimeConfig,
@@ -1420,34 +1440,60 @@ export class ChannelDO extends DurableObject<Env> {
     const meta = thread ? JSON.parse(thread.meta_json) as Record<string, string> : {};
     const inDm = meta.chatType === "dm";
     const buttons = adapter.manifest.capabilities.buttons;
-    const done = { id: "done", label: "Done", value: `inp:${input.id}:y`, style: "primary" as const };
-    const cancel = { id: "cancel", label: "Cancel", value: `inp:${input.id}:n` };
-    const card = (text: string, link: boolean, actions: NonNullable<Card["actions"]>): OutboundPart => {
-      const full: Card = { title: "Sign-in needed", text, ...(link && signIn.url ? { link: { label: "Open sign-in page", url: signIn.url } } : {}), actions };
-      return buttons && actions.length ? { type: "card", card: full } : { type: "text", markdown: cardToMarkdown(full) };
-    };
-    const privateText = `${signIn.message}\n\nOpen the page, finish there, then press Done. Only you can see this.`;
     const name = this.freshName(`u:${turn.asker}`)?.name ?? turn.asker_handle ?? "Someone";
-    const privateSend = adapter.manifest.capabilities.privateSend ?? "none";
-    let how: string;
-    if (signIn.url && inDm) {
-      // A DM is private already: a normal card, edited when answered.
-      const text = buttons ? `${signIn.message}\n\nOpen the page, finish there, then press Done.` : `${signIn.message}\n\nOpen the page and finish there, then answer this request in the camelRun console: a reply here doesn't.`;
-      this.enqueue(turn.target_key, message.runId, { op: "send", part: card(text, true, buttons ? [done, cancel] : []), recordFor: { inputId: input.id } });
-      how = "dm";
-    } else if (signIn.url && privateSend !== "none" && adapter.sendPrivate) {
-      this.enqueue(turn.target_key, message.runId, { op: "send_private", userId: turn.asker, part: card(privateText, true, [done, cancel]) });
-      this.enqueue(turn.target_key, message.runId, {
-        op: "send", part: { type: "text", markdown: `${name} needs to connect an account to continue; check your private message.` }, recordFor: { inputId: input.id },
-      });
-      how = "private";
+    const privately = Boolean(signIn.url) && (adapter.manifest.capabilities.privateSend ?? "none") !== "none" && Boolean(adapter.sendPrivate);
+    if (privately) {
+      const card: Card = {
+        title: "Sign-in needed",
+        text: buttons
+          ? `${signIn.message}\n\nOpen the page, finish there, then press Done. Only you can see this.`
+          : `${signIn.message}\n\nOpen the page and finish there, then answer this request in the camelRun console: a reply here doesn't.`,
+        link: { label: "Open sign-in page", url: signIn.url! },
+        actions: buttons ? [this.signInAction(input.id, "done"), this.signInAction(input.id, "cancel")] : [],
+      };
+      const part: OutboundPart = buttons ? { type: "card", card } : { type: "text", markdown: cardToMarkdown(card) };
+      this.enqueue(turn.target_key, message.runId, { op: "send_private", userId: turn.asker, part, forInput: input.id });
+      // A DM is the person's own: the card says it all.
+      if (!inDm) {
+        this.enqueue(turn.target_key, message.runId, {
+          op: "send", part: { type: "text", markdown: `${name} needs to connect an account to continue; check your private message.` },
+          recordFor: { inputId: input.id }, forInput: input.id,
+        });
+      }
     } else {
-      // Nowhere private to put the page: never in a group conversation. The asker may still cancel here.
-      const text = `${name} needs to connect an account to continue. The sign-in page can't be shown privately here: finish it in the camelRun console${buttons ? ", or cancel" : ""}.`;
-      this.enqueue(turn.target_key, message.runId, { op: "send", part: card(text, false, buttons ? [cancel] : []), recordFor: { inputId: input.id } });
-      how = signIn.url ? "no_private" : "invalid_url";
+      this.enqueue(turn.target_key, message.runId, { op: "send", part: this.signInNotice(adapter, input.id, `${name} needs to connect an account to continue. The sign-in page can't be shown here`), recordFor: { inputId: input.id } });
     }
-    this.log("turn", "input_required", { detail: `${message.runId}:url:${how}` });
+    this.log("turn", "input_required", { detail: `${message.runId}:url:${privately ? "private" : signIn.url ? "no_private" : "invalid_url"}` });
+  }
+
+  private signInAction(inputId: string, which: "done" | "cancel"): NonNullable<Card["actions"]>[number] {
+    return which === "done"
+      ? { id: "done", label: "Done", value: `inp:${inputId}:y`, style: "primary" }
+      : { id: "cancel", label: "Cancel", value: `inp:${inputId}:n` };
+  }
+
+  /** A sign-in notice for everyone in the conversation: never the page; Cancel where there are buttons. */
+  private signInNotice(adapter: ChannelAdapter, inputId: string, lead: string): OutboundPart {
+    const buttons = adapter.manifest.capabilities.buttons;
+    const card: Card = {
+      title: "Sign-in needed",
+      text: `${lead}: finish it in the camelRun console${buttons ? ", or cancel" : ""}.`,
+      actions: buttons ? [this.signInAction(inputId, "cancel")] : [],
+    };
+    return buttons ? { type: "card", card } : { type: "text", markdown: cardToMarkdown(card) };
+  }
+
+  /** A sign-in's private part didn't (or may not have) reached its person: forget the page and say so, without it. */
+  private privateUndelivered(row: { id: number; target_key: string; run_id: string | null }, body: OutboxPartJson, sure: boolean): void {
+    this.blankPrivate(row.id);
+    const cfg = this.cfg ?? this.readConfig();
+    if (!cfg?.adapter || !body.forInput) return;
+    const open = this.sql().exec("SELECT 1 FROM pending_inputs WHERE input_id = ?1 AND state = 'pending'", body.forInput).toArray().length > 0;
+    if (!open) return;
+    this.enqueue(row.target_key, row.run_id, {
+      op: "send", forInput: body.forInput,
+      part: this.signInNotice(getAdapter(cfg.adapter), body.forInput, sure ? "The sign-in page couldn't be sent privately" : "The sign-in page may not have been sent privately"),
+    });
   }
 
   /** The final reply: finish the stream, then the rest as ordered outbox parts. */
@@ -1796,6 +1842,7 @@ export class ChannelDO extends DurableObject<Env> {
         sql.exec("UPDATE outbox SET state = 'pending' WHERE id = ?1", row.id);
       } else {
         sql.exec("UPDATE outbox SET state = 'uncertain', error = 'interrupted while sending' WHERE id = ?1", row.id);
+        if (op === "send_private") this.privateUndelivered({ id: row.id, target_key: row.target_key, run_id: null }, JSON.parse(row.body_json) as OutboxPartJson, false);
         this.log("outbound", "uncertain", { conversation: row.target_key.split("|")[0], detail: "interrupted while sending" });
       }
     }
@@ -1815,6 +1862,7 @@ export class ChannelDO extends DurableObject<Env> {
         const thread = this.readThread(row.target_key);
         if (!thread) {
           sql.exec("UPDATE outbox SET state = 'failed', error = 'unknown conversation' WHERE id = ?1", row.id);
+          if ((JSON.parse(row.body_json) as OutboxPartJson).op === "send_private") this.blankPrivate(row.id);
           continue;
         }
         const target = this.threadTarget(thread);
@@ -1865,6 +1913,12 @@ export class ChannelDO extends DurableObject<Env> {
           return;
         }
         body.ref = ref;
+      }
+      if (body.forInput && this.sql().exec("SELECT 1 FROM pending_inputs WHERE input_id = ?1 AND state = 'pending'", body.forInput).toArray().length === 0) {
+        // Answered, cancelled or ended while it waited (a backoff, a turned-off channel): never a stale sign-in card.
+        sql.exec("UPDATE outbox SET state = 'sent', attempts = attempts + 1 WHERE id = ?1", row.id);
+        if (body.op === "send_private") this.blankPrivate(row.id);
+        return;
       }
       const stopTurn = body.recordFor?.stopFor ? this.readTurn(body.recordFor.stopFor) : null;
       if (stopTurn && stopTurn.status !== "running") {
@@ -1921,10 +1975,9 @@ export class ChannelDO extends DurableObject<Env> {
       const settleError = async (state: "failed" | "uncertain", disableReason?: string) => {
         sql.exec("UPDATE outbox SET state = ?2, attempts = ?3, error = ?4 WHERE id = ?1", row.id, state, attempts, message);
         if (body.op === "send_private") {
-          this.blankPrivate(row.id);
           // The thread was told to check a private message that never came: say so, still without the page.
-          if (!disableReason) this.enqueue(row.target_key, row.run_id, { op: "send", part: { type: "text", markdown:
-            "The sign-in page couldn't be sent privately. Finish it in the camelRun console, or ask again in a DM with me." } });
+          if (disableReason) this.blankPrivate(row.id);
+          else this.privateUndelivered(row, body, state === "failed");
         }
         if (disableReason) await this.disable(cfg, disableReason);
         else this.log("outbound", state, { conversation: target.conversation, detail: message });

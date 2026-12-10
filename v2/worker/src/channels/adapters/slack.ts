@@ -232,7 +232,8 @@ function blocksFor(part: OutboundPart): { text: string; blocks?: unknown[] } {
         }))],
       });
     }
-    return { text: markdownToSlackMrkdwn(cardToMarkdown({ ...card, actions: [] })), blocks };
+    // The fallback text (notifications, previews) never carries a link the button already shows.
+    return { text: markdownToSlackMrkdwn(cardToMarkdown({ ...card, actions: [], ...(link.length ? { link: undefined } : {}) })), blocks };
   }
   return { text: part.caption ?? part.file.name };
 }
@@ -303,8 +304,8 @@ function parseBlockActions(payload: any): InboundEvent | null {
   const messageTs = payload?.message?.ts ?? payload?.container?.message_ts;
   if (!action || typeof action.value !== "string" || typeof channel !== "string" || typeof payload?.user?.id !== "string") return null;
   const thread = payload?.message?.thread_ts ?? payload?.container?.thread_ts;
-  // A press on an ephemeral message (only its one recipient sees it): its response_url can replace it afterwards.
-  const responseUrl = payload?.container?.is_ephemeral === true && typeof payload?.response_url === "string" ? payload.response_url : undefined;
+  // The press's response_url, with which ackAction replaces a private card (an ephemeral message can't be edited).
+  const responseUrl = typeof payload?.response_url === "string" ? payload.response_url : undefined;
   return {
     id: `slack:action:${payload.trigger_id ?? `${channel}:${messageTs}:${action.action_ts}`}`,
     kind: "action",
@@ -468,11 +469,11 @@ export const slackAdapter: ChannelAdapter = {
     return { ref: `${dm}:${sent.ts}` };
   },
 
-  async ackAction(ctx, event, text) {
-    // Only a press on an ephemeral card (a sign-in) is answered: it is replaced by the outcome, since an ephemeral
-    // message can't be edited with chat.update. Elsewhere the core edits the message, as before.
+  async ackAction(ctx, event, text, options) {
+    // Only `replace` is answered (a private card, which chat.update can't reach): with the press's response_url.
+    // Elsewhere the core edits the message itself, and Slack shows nothing for a plain acknowledgement.
     const responseUrl = event.meta?.responseUrl;
-    if (!responseUrl || !text) return;
+    if (!options?.replace || !responseUrl || !text) return;
     let url: URL;
     try {
       url = new URL(responseUrl);
@@ -480,7 +481,8 @@ export const slackAdapter: ChannelAdapter = {
       return;
     }
     const testHost = ctx.apiBase ? new URL(ctx.apiBase).host : null;
-    if (url.host !== HOOKS_HOST && url.host !== testHost) return;
+    if (url.username || url.password) return;
+    if (!(url.host === HOOKS_HOST && url.protocol === "https:") && url.host !== testHost) return;
     const response = await ctx.fetch(url.href, {
       method: "POST",
       headers: { "Content-Type": "application/json; charset=utf-8" },

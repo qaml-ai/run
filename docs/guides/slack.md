@@ -182,16 +182,18 @@ couldn't be read" (`setup.permissionsUnknown`).
   questions](channels.md#approvals-and-questions).
 - **Sign-in requests (connect card).** When an MCP server asks the person to open a page (a URL elicitation, usually
   "connect your account"), the page goes only to the person whose message started the turn: a card only they can see
-  (`chat.postEphemeral`, covered by `chat:write`) with a link button and **Done** / **Cancel**. The thread gets
-  "<name> needs to connect an account to continue; check your private message.", never the link. **Done** continues
-  the tool call (the elicitation's accept), **Cancel** declines it; the card is then replaced by the outcome and the
-  thread line edited ("Account connected by <name>." or "Sign-in cancelled by <name>."). Only that person may press
-  them, not the owner or an approver; a reply in the thread never answers it (it reaches the agent as a message). If
-  Slack can't show the card there (the person or the bot isn't in the channel), it goes to the person's DM with the
-  bot instead. In a DM the card is an ordinary message. Ephemeral cards are not saved by Slack: they disappear on
-  reload and don't show on the person's other devices; if it is gone, answer in the console or with
-  `POST /v2/agents/:id/inputs/:inputId`. The link is a link only to an `https` page, and is never written to the event
-  log.
+  (`chat.postEphemeral`, covered by `chat:write`) with a link button and **Done** / **Cancel**. In a channel the thread
+  also gets "<name> needs to connect an account to continue; check your private message.", never the link; in a DM
+  the card is all there is. **Done** continues the tool call (the elicitation's accept), **Cancel** declines it; once
+  the answer is in, the card is replaced by the outcome ("Thanks, continuing.", "Sign-in cancelled.", or "This request
+  is no longer open." when it expired or was answered elsewhere) and the thread line edited ("Account connected by
+  <name>."). Only that person may press them, not the owner or an approver. A reply never answers it, and a message
+  from them while it waits doesn't cancel it either: the agent reads that message once the sign-in is finished or
+  cancelled. If Slack can't show the card there (the person or the bot isn't in the channel), it goes to their DM with
+  the bot; if that fails too, the thread is told so, with a **Cancel** button and still without the link. Ephemeral
+  cards are not saved by Slack: they disappear on reload and don't show on the person's other devices; if it is gone,
+  answer in the console or with `POST /v2/agents/:id/inputs/:inputId`. Only an `https` page is shown; the link is
+  never written to the event log, nor kept in the channel's delivery queue once sent.
 - **Proactive messages.** The agent posts to a thread, a known conversation or a new thread with
   `send_channel_message` (default 100 a day).
 - **What it ignores.** Messages from bots (its own, other apps, Slackbot reminders), edits, deletions and joins.

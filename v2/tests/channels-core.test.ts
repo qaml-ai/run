@@ -345,5 +345,6 @@ describe("sign-in requests (URL-mode inputs)", () => {
     const input = { asker: "5", kind: URL_INPUT };
     assert.equal(mayAnswer(access, input, { id: "5", verified: true }), true);
     for (const id of ["1", "9", "6"]) assert.equal(mayAnswer(access, input, { id, verified: true }), false, id);
+    assert.equal(mayAnswer(access, input, { id: "5", verified: false }), false, "an unverified sender is nobody's sign-in");
   });
 });

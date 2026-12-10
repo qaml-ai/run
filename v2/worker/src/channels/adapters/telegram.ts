@@ -48,6 +48,8 @@ export const TELEGRAM_MANIFEST = {
     proactive: "any",
     idempotentSend: false,
     typingIntervalMs: 4_000,
+    // A user's id is their private chat with the bot (once they have started it).
+    privateSend: "dm",
   },
   // About one message a second per chat and 20 a minute per group; 30 a second across the bot.
   rateLimits: [
@@ -328,9 +330,27 @@ export const telegramAdapter: ChannelAdapter = {
     },
   },
 
-  async ackAction(ctx, event, text) {
+  async sendPrivate(ctx, _to, userId, part) {
+    if (part.type === "file") throw new SendError("Telegram can't send a file privately here", { permanent: true });
+    // Never `to`: a private part goes to the user's own chat, whatever conversation it was asked in.
+    if (!/^\d{1,20}$/.test(userId)) throw new SendError("Not a Telegram user id", { permanent: true });
+    const to: Target = { conversation: userId };
+    if (part.type === "text") return { ref: `${userId}:${(await sendText(ctx, to, part.markdown)).message_id}` };
+    const actions = part.card.actions ?? [];
+    const sent = await sendText(ctx, to, cardToMarkdown({ ...part.card, actions: [] }), actions.length ? { reply_markup: inlineKeyboard(actions) } : {});
+    return { ref: `${userId}:${sent.message_id}` };
+  },
+
+  async ackAction(ctx, event, text, options) {
     if (!event.action) return;
     await call(ctx, "answerCallbackQuery", { callback_query_id: event.action.id, ...(text ? { text: text.slice(0, 200) } : {}) });
+    if (!options?.replace || !text) return;
+    // The card the button was on: its text replaced and its buttons gone.
+    const ref = event.action.messageRef;
+    const at = ref.lastIndexOf(":");
+    await call(ctx, "editMessageText", {
+      chat_id: ref.slice(0, at), message_id: Number(ref.slice(at + 1)), text: markdownToTelegramHtml(text), parse_mode: "HTML",
+    });
   },
 
   pairLink(account, code) {

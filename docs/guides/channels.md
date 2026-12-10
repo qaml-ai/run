@@ -290,11 +290,12 @@ Who can answer:
 - **Questions** (`ask_human`, an MCP elicitation): the person whose message started the turn, the owner, or an
   `access.approvers` entry. This is how the agent asks the person it is talking to.
 - **Sign-in requests** (an MCP URL elicitation: "open this page", usually to connect an account): only the person
-  whose message started the turn, with **Done** / **Cancel**; a text reply never answers one. The page goes to them
-  privately: on Slack a card only they see ([Slack](slack.md)), in a DM an ordinary message. Email has no buttons:
-  the email shows the link, and the request is finished in the console or the API.
-  Where a channel can't send privately (a Telegram group) the group gets a notice without the link, with **Cancel**:
-  finish it in the console or with `POST /v2/agents/:id/inputs/:inputId`.
+  whose message started the turn, with **Done** / **Cancel**; a text reply never answers one, and their messages wait
+  behind it instead of cancelling it. The page only ever goes to them directly: on Slack a card only they see
+  ([Slack](slack.md)), on Telegram their private chat with the bot (the group gets a line without the link; if they
+  never started the bot it can't reach them, and the group is told so, with **Cancel**). Email can't address one
+  person privately (a thread may have several), so an email never carries the page: it says to finish the request in
+  the console or with `POST /v2/agents/:id/inputs/:inputId`.
 - **Approvals** on an owner-only channel (`access.mode` `owner`, no `allow` or `approvers`): the owner, who is the
   only one who can start a turn there.
 - **Approvals** on a channel open beyond its owner (`allowlist`, `workspace`, `anyone`, or `owner` with `allow` or

@@ -282,7 +282,9 @@ export interface ChannelAdapter {
   edit?(ctx: Ctx, to: Target, ref: Ref, part: OutboundPart): Promise<void>;
   /**
    * Send a part that only `userId` (an `InboundSender.id`) sees, in or next to `to` (`capabilities.privateSend`).
-   * Not edited later by the core: a button press on it is acknowledged with `ackAction`, which may replace it.
+   * It must be addressed to `userId` itself, never to whoever `to` (or its mutable `meta`) names: the core sends a
+   * sign-in page only this way. Not edited later by the core: a press on it is acknowledged with `ackAction` and
+   * `replace`.
    */
   sendPrivate?(ctx: Ctx, to: Target, userId: string, part: OutboundPart): Promise<SendResult>;
   delete?(ctx: Ctx, to: Target, ref: Ref): Promise<void>;
@@ -296,8 +298,12 @@ export interface ChannelAdapter {
   react?(ctx: Ctx, to: Target, messageRef: Ref, emoji: string, on: boolean): Promise<void>;
   /** Native streaming. Absent (or `start` answering null for this target): post-and-edit when `edit` exists. */
   stream?: NativeStream;
-  /** Answer a button press so the platform stops its spinner (Telegram answerCallbackQuery). */
-  ackAction?(ctx: Ctx, event: InboundEvent, text?: string): Promise<void>;
+  /**
+   * Answer a button press so the platform stops its spinner (Telegram answerCallbackQuery). With `replace`, `text`
+   * also replaces the message the button was on and its buttons go, where the platform can (a private card the core
+   * can't edit: Slack's response_url, Telegram's editMessageText).
+   */
+  ackAction?(ctx: Ctx, event: InboundEvent, text?: string, options?: { replace?: boolean }): Promise<void>;
   /** A link that opens a DM with the bot and pairs the sender, when the platform has one. */
   pairLink?(account: Record<string, string>, code: string): string | null;
   /** Where the user sets the platform up (Slack's "create app from manifest" link), given the channel's inbound URL. */

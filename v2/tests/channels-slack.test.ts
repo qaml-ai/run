@@ -5,6 +5,7 @@ import {
   missingSlackScopes, parseSlackScopes, SLACK_BOT_EVENTS, SLACK_BOT_SCOPES, SLACK_MANIFEST_VERSION,
   slackAdapter, slackInternals, slackManifest, slackManifestUrl,
 } from "../worker/src/channels/adapters/slack.ts";
+import { telegramAdapter } from "../worker/src/channels/adapters/telegram.ts";
 import { createEgressFetch } from "../worker/src/channels/egress.ts";
 import type { ChannelAdapter, Ctx, RawRequest } from "../worker/src/channels/contract.ts";
 
@@ -165,6 +166,7 @@ describe("slack adapter", () => {
     assert.deepEqual([body.channel, body.user, body.thread_ts], ["C1", "U1", "1700.0001"]);
     const [link, done] = body.blocks.at(-1).elements;
     assert.deepEqual([link.url, link.value, done.value], ["https://auth.example/x?s=1", undefined, "inp:i:y"]);
+    assert.ok(!String(body.text).includes("auth.example"), "the notification text never carries the link");
     unreachable = true;
     const dm = await slackAdapter.sendPrivate!(ctx, to, "U1", card);
     assert.equal(dm.ref, "D9:1700.0300");
@@ -173,27 +175,30 @@ describe("slack adapter", () => {
     assert.equal(JSON.parse(calls.at(-1)!.body).channel, "D9");
   });
 
-  it("a press on an ephemeral card carries its response_url, which ackAction uses to replace it; nothing else is acked", async () => {
+  it("a press carries its response_url; ackAction uses it only to replace a private card (replace), only on hooks.slack.com", async () => {
     const pressed = (extra: Record<string, unknown>) => slackInternals.parseBlockActions({
       type: "block_actions", trigger_id: "t", user: { id: "U1", team_id: "T1" }, channel: { id: "C1" },
       container: { type: "message", message_ts: "1700.0200", channel_id: "C1" }, actions: [{ action_id: "camelrun_0", value: "inp:i:y" }], ...extra,
     })!;
     const ephemeral = pressed({ container: { type: "message", message_ts: "1700.0200", channel_id: "C1", is_ephemeral: true }, response_url: "https://hooks.slack.com/actions/T1/1/abc" });
     assert.equal(ephemeral.meta?.responseUrl, "https://hooks.slack.com/actions/T1/1/abc");
-    const publicPress = pressed({ response_url: "https://hooks.slack.com/actions/T1/1/abc" });
-    assert.equal(publicPress.meta, undefined, "a public message is edited by the core, as before");
+    const dmCard = pressed({ response_url: "https://hooks.slack.com/actions/T1/1/abc" });
+    assert.equal(dmCard.meta?.responseUrl, "https://hooks.slack.com/actions/T1/1/abc", "a DM fallback card can be replaced too");
     const linkClick = slackInternals.parseBlockActions({ type: "block_actions", user: { id: "U1" }, channel: { id: "C1" }, actions: [{ action_id: "camelrun_link" }] });
     assert.equal(linkClick, null, "a link button's click is acked and ignored");
     const { calls, fetcher } = stubFetch(() => json({ ok: true }));
     const ctx = ctxFor(slackAdapter, { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, fetcher);
-    await slackAdapter.ackAction!(ctx, ephemeral, "Thanks, continuing.");
+    await slackAdapter.ackAction!(ctx, ephemeral, "Got it.");
+    assert.equal(calls.length, 0, "a plain acknowledgement shows nothing, as before");
+    await slackAdapter.ackAction!(ctx, ephemeral, "Thanks, continuing.", { replace: true });
     assert.equal(calls.length, 1);
     assert.equal(calls[0]!.url, "https://hooks.slack.com/actions/T1/1/abc");
     assert.deepEqual(JSON.parse(calls[0]!.body), { replace_original: true, text: "Thanks, continuing." });
     assert.equal(calls[0]!.headers.get("authorization"), null, "no bot token to the hook");
-    await slackAdapter.ackAction!(ctx, publicPress, "Got it.");
-    await slackAdapter.ackAction!(ctx, { ...ephemeral, meta: { responseUrl: "https://evil.example/hook" } }, "x");
-    assert.equal(calls.length, 1, "only a hooks.slack.com URL from an ephemeral press");
+    for (const responseUrl of ["https://evil.example/hook", "http://hooks.slack.com/actions/x", "https://u:p@hooks.slack.com/actions/x"]) {
+      await slackAdapter.ackAction!(ctx, { ...ephemeral, meta: { responseUrl } }, "x", { replace: true });
+    }
+    assert.equal(calls.length, 1, "only an https hooks.slack.com URL without credentials");
   });
 
   it("reacts with reactions.add/remove, treats already-there as done, and surfaces missing_scope by code", async () => {
@@ -434,5 +439,25 @@ describe("slack adapter", () => {
     assert.equal(pending.permissionsUnknown, undefined);
     assert.deepEqual(pending.missingScopes, []);
   });
-});
 
+  it("telegram sends privately to the user's own chat, never the conversation asked in; replace edits the card", async () => {
+    const { calls, fetcher } = stubFetch(() => json({ ok: true, result: { message_id: 77 } }));
+    const ctx = ctxFor(telegramAdapter, { botToken: TG_TOKEN }, fetcher);
+    assert.equal(telegramAdapter.manifest.capabilities.privateSend, "dm");
+    const sent = await telegramAdapter.sendPrivate!(ctx, { conversation: "-100", meta: { chatType: "group" } }, "42", {
+      type: "card", card: { text: "Connect", link: { label: "Open", url: "https://auth.example/x" }, actions: [{ id: "d", label: "Done", value: "inp:i:y" }] },
+    });
+    assert.equal(sent.ref, "42:77");
+    const body = JSON.parse(calls[0]!.body);
+    assert.equal(String(body.chat_id), "42");
+    assert.ok(body.text.includes("https://auth.example/x"));
+    await assert.rejects(telegramAdapter.sendPrivate!(ctx, { conversation: "-100" }, "bob@example", { type: "text", markdown: "x" }), /Not a Telegram user id/);
+    const press = { id: "tg:1", kind: "action" as const, conversation: { id: "42", type: "dm" as const }, sender: { id: "42", isBot: false, verified: true }, mentionsBot: true, text: "", files: [], at: 0, action: { id: "cb1", value: "inp:i:y", messageRef: "42:77" } };
+    await telegramAdapter.ackAction!(ctx, press, "Got it.");
+    assert.equal(calls.at(-1)!.url.split("/").pop(), "answerCallbackQuery");
+    await telegramAdapter.ackAction!(ctx, press, "Thanks, continuing.", { replace: true });
+    const edit = JSON.parse(calls.at(-1)!.body);
+    assert.equal(calls.at(-1)!.url.split("/").pop(), "editMessageText");
+    assert.deepEqual([String(edit.chat_id), edit.message_id, edit.reply_markup], ["42", 77, undefined]);
+  });
+});

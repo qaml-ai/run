@@ -223,7 +223,7 @@ export function mayAnswer(
   sender: Pick<InboundEvent["sender"], "id" | "handle" | "verified">,
 ): boolean {
   // A sign-in (`url`, a URL-mode request) is the asker's own account: nobody else completes or cancels it.
-  if (input.kind === URL_INPUT) return sender.id === input.asker;
+  if (input.kind === URL_INPUT) return sender.verified && sender.id === input.asker;
   if (sender.verified) {
     if (access.owner && access.owner.toLowerCase() === sender.id.toLowerCase()) return true;
     const ids = [sender.id.toLowerCase(), ...(sender.handle ? [sender.handle.toLowerCase()] : [])];
