@@ -23,6 +23,7 @@ import { ApiError, type AgentUpsertInput, type AuthContext, type Env } from "./t
 import {
   cancelWorkflowEntry, newRpc, readWorkflowEntry, startWorkflowEntry, validateWorkflowEntry, type WorkflowEntryDeps,
 } from "./workflow-routes.ts";
+import { WF_MAX_CHILDREN_HARD } from "./swarm/workflow-step.ts";
 import type { WorkflowRecord } from "./workflows.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;
@@ -119,15 +120,19 @@ export function registerWorkflowTools(d: WorkflowToolDeps): void {
   };
   d.register("run_workflow", "Run a workflow in the cloud", RUN_WORKFLOW_DOC,
     {
-      code: z.string().min(1).describe("Body of an async function with wf in scope"),
+      code: z.string().min(1).describe("Body of an async function with camelrun (alias wf) in scope"),
       budgetUsd: z.number({ error: BUDGET_ERROR }).gt(0, BUDGET_ERROR).max(FAN_OUT_MAX_BUDGET_USD, BUDGET_ERROR)
         .describe("USD cap; pauses there, stops at 2x"),
       validateOnly: z.boolean().optional().describe("Check only; spends nothing"),
-      repo: z.string().min(1).optional().describe("owner/name: run on its coding agent (wf.bash)"),
+      repo: z.string().min(1).optional().describe("owner/name: run on its coding agent (camelrun.bash / wf.bash)"),
       credential: z.string().min(1).max(128).optional().describe("Stored credential key for repo (never a token)"),
+      model: z.string().min(1).max(200).optional().describe("Default model for host agent (camelrun.agent / wf.agent)"),
       name: z.string().max(128).optional(),
+      description: z.string().max(512).optional(),
       // Checked by the core (startOptionProblems): each a { name } of 1-128 characters.
       phases: z.array(z.looseObject({ name: z.string() })).optional(),
+      timeoutSeconds: z.number().positive().max(86_400).optional(),
+      maxChildren: z.number().int().min(1).max(WF_MAX_CHILDREN_HARD).optional(),
       notify: z.strictObject({ webhook: z.string().url() }).optional().describe("Signed task.* POST on each outcome"),
       idempotencyKey: z.string().min(1).max(200).optional(),
       requestId: z.string().min(1).max(200).optional().describe("Alias for idempotencyKey"),
@@ -141,8 +146,12 @@ export function registerWorkflowTools(d: WorkflowToolDeps): void {
         budgetUsd: args.budgetUsd,
         repo: args.repo,
         credential: args.credential,
+        model: args.model,
         name: args.name,
+        description: args.description,
         phases: args.phases,
+        timeoutSeconds: args.timeoutSeconds,
+        maxChildren: args.maxChildren,
         notify: args.notify,
         idempotencyKey: args.idempotencyKey ?? args.requestId,
         ...(args.wait !== undefined ? { wait: args.wait } : {}),
@@ -162,5 +171,5 @@ export function registerWorkflowTools(d: WorkflowToolDeps): void {
  * run_workflow's description, and read_docs topic `workflows` (one text: the bundle budget is tight;
  * docs/skills/camelrun-workflows/SKILL.md is the long form).
  */
-export const RUN_WORKFLOW_DOC = `Run long work asynchronously in the cloud (delegate_task: one coding task; fan_out: one prompt over a list; run_workflow: steps, loops, mixed workers). validateOnly: true checks it free. Returns taskId at once; notify.webhook gets a signed task.* event per outcome, or poll task_status until completed, failed, stopped or idle.
-code: async function body; wf.run(target, prompt), wf.map(items, (item, i, itemWf) => ...) (itemWf after an await), wf.parallel, wf.phase, wf.step, wf.sleep, wf.agent, wf.bash (needs repo). No tokens in code.`;
+export const RUN_WORKFLOW_DOC = `Run long work asynchronously in the cloud (delegate_task: one coding task; fan_out: one prompt over a list; run_workflow: steps, loops, mixed workers). validateOnly: true checks syntax, methods, definitions and models free (plan.models). Returns taskId at once; notify.webhook gets a signed task.* event per outcome, or poll task_status until completed, failed, stopped or idle; results report perModel spend.
+code: async function body; camelrun (alias wf) in scope: camelrun.run(target, prompt, { model? }), camelrun.map(items, (item, i, itemWf) => ...) (itemWf after an await), camelrun.parallel, camelrun.phase, camelrun.step, camelrun.sleep, camelrun.agent(prompt, { model? }), camelrun.bash (needs repo). Optional top-level model sets the host default. No tokens in code.`;
