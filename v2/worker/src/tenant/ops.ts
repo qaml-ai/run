@@ -2,14 +2,13 @@
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Tenant } from "./context.ts";
 import { ApiError } from "../types.ts";
-import { type BillingMode, type FirstApiRun, type OpsAuditEntry, type OpsRegisteredTenant, type OpsRollupCapture, type OpsRollupWindow, type OpsWindowStats, type TenantOpsSnapshot, type TenantProfile, extractAgentFeatureKeys, isScanLoginTenantId } from "./shared.ts";
+import { FREEBUFF_CONVERSION_JOB, type BillingMode, type FirstApiRun, type OpsAuditEntry, type OpsRegisteredTenant, type OpsRollupCapture, type OpsRollupWindow, type OpsWindowStats, type TenantOpsSnapshot, type TenantProfile, extractAgentFeatureKeys, isScanLoginTenantId } from "./shared.ts";
 import { ensureConsoleAccountTables, firstApiRunSync, readProfileOrNull, requireProfile } from "./accounts.ts";
 import { claimAndScheduleAdmissionDrainSync, executeDrainPlan, hasPendingAdmissionQueueSync, type DrainPlan } from "./admission-queue.ts";
 import { pruneExpiredLeases } from "./agents.ts";
 import { pruneUsageLedger, readStarterCredit } from "./ledger.ts";
 import { ensureSql, neverInitialized } from "./runtime.ts";
 import { logEvent } from "../lib/reliable.ts";
-import { FREEBUFF_CONVERSION_JOB, recordFreebuffClick } from "../freebuff-conversions.ts";
 
 export function parseAgentUsageNote(note: string): { agentKey: string; agentId: string } | null {
   const match = /^Agent (.+) \(([^()]+)\)$/.exec(note);
@@ -231,6 +230,8 @@ export async function registerOpsTenant(t: Tenant, input: {
   if (input.freebuffClickId) {
     // After the account is committed, and never failing the registration: the conversion is the alarm's job.
     try {
+      // Loaded only for a sign-up with a click id: the tenant script's cold isolate stays small (do-script-split.test.ts).
+      const { recordFreebuffClick } = await import("../freebuff-conversions.ts");
       const at = recordFreebuffClick(t.ctx.storage.sql, t.env, { tenantId, clickId: input.freebuffClickId, createdAt, now });
       if (at !== null) {
         await t.alarmJobs.push({ id: FREEBUFF_CONVERSION_JOB, fn: FREEBUFF_CONVERSION_JOB,

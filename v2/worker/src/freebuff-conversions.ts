@@ -4,7 +4,7 @@
  * The console's sign-up keeps a new account's Freebuff click id on its `ops_tenants` row in the `__console_accounts__`
  * TenantDO (`freebuff_click_id`, `freebuff_click_id_captured_at`), never overwriting one already there. The same write
  * queues one `signup_completed` conversion in `freebuff_conversions`, an outbox drained by the object's alarm job
- * `FREEBUFF_CONVERSION_JOB`: the request body is built once and resent byte for byte, so `eventId` and `occurredAt`
+ * `FREEBUFF_CONVERSION_JOB` (tenant/shared.ts): the request body is built once and resent byte for byte, so `eventId` and `occurredAt`
  * never change between attempts. 200 is done; 429, 5xx, timeouts and network errors retry with backoff for up to 24
  * hours; any other 4xx stops. Signup never waits for it: the row is written after the account is committed and the
  * POST runs in the alarm.
@@ -16,7 +16,6 @@
 import { FREEBUFF_CONVERSIONS_URL, freebuffClickId } from "../../shared/freebuff.ts";
 import { FetchError, fetchChecked, logEvent } from "./lib/reliable.ts";
 
-export const FREEBUFF_CONVERSION_JOB = "directory:freebuff-conversions";
 export const FREEBUFF_TIMEOUT_MS = 5_000;
 export const FREEBUFF_RETRY_WINDOW_MS = 24 * 60 * 60_000;
 const FIRST_RETRY_MS = 30_000;
