@@ -1739,8 +1739,6 @@ export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; superse
   }> {
   t.ensureSql();
   const res = await t.ensurePiEngine().abortRuns(body);
-  // Async results steered into the aborted turn and withdrawn by pi go back to waiting for the next run's prompt.
-  await settleAsyncDeliveries(t, { sweep: false }).catch(() => {});
   // A cancelled turn's admission hint goes too; its lease release is an alarm job (SLOT_RELEASE_JOB_FN).
   for (const runId of res.cancelledRunIds) t.preRunHints.delete(runId);
   for (const runId of res.cancelledRunIds) {
@@ -1781,6 +1779,10 @@ export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; superse
   if (body?.keepQueued && !t.destroying) {
     t.ctx.waitUntil(t.drainRunQueue());
   }
+  // Async results steered into the aborted turn and withdrawn by pi go back to waiting for the next run's prompt.
+  // After the alarm work above (a batch left claimed is swept by that alarm), and not even awaited on an agent that
+  // never had an async call.
+  if (!t.destroying && asyncCallsExist(t)) await settleAsyncDeliveries(t, { sweep: false }).catch(() => {});
   return res;
 }
 
