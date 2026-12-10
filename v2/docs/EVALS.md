@@ -456,9 +456,29 @@ comparison=$(curl -fsS -H "$auth" "${base%/}/v2/evals/runs/$run_id/comparison") 
 jq . <<< "$comparison"
 ```
 
+## Hosted MCP tools
+
+Tenant Hosted MCP (`/mcp` and `/v2/mcp`) exposes seven eval tools over the same core validation, scope checks,
+and code-grader `env` redaction (`"***"`) as the REST routes:
+
+| Tool | Core route | Scope | Notes |
+| --- | --- | --- | --- |
+| `eval_set_upsert` | `PUT /v2/evals/sets/:slug` | `agent:run` | Creates or versions a set (`cases` paged if > 40 KB) |
+| `eval_set_get` | `GET /v2/evals/sets/:slug` / `GET /v2/evals/sets` | `agent:read` | Reads a set (`version?`, `cursor?`) or lists sets when `slug` is omitted |
+| `eval_run_start` | `POST /v2/evals/runs` | `agent:run` (`agent:admin` for `agent` variants) | Starts 1–5 variants with required `budget: { maxSpendUsd }` |
+| `eval_run_get` | `GET /v2/evals/runs/:id` | `agent:read` | Returns status, spend, summary, comparison, and paged `results` (`results: false` while polling) |
+| `eval_runs_list` | `GET /v2/evals/runs` | `agent:read` | Lists runs newest first (`evalSet?`, `limit?`, `cursor?`) |
+| `eval_run_cancel` | `POST /v2/evals/runs/:id/cancel` | `agent:run` | Cancels an in-flight run (keeps finished trials) |
+| `eval_compare` | `POST /v2/evals/compare` | `agent:read` | Compares one variant from each of two runs on the same set version |
+
+All eval MCP replies are capped at 40 KB of pretty-printed JSON, placing identifiers, cursors (`resultsNextCursor` /
+`nextCursor`), `summary`, and `comparison` before paged lists. Per-trial `outputExcerpt` (300 characters), grader
+`explanation` (240 characters), and errors (300 characters) are clipped when needed, and `truncated` names any
+shortened fields with where to read the full data (`GET /v2/evals/...`).
+
 ## Follow-ups
 
 Config versions, online traffic splitting, the optimizer, the self-improving loop, confidence intervals and
 judge agreement are follow-ups. Promptfoo and JSONL import, creating cases from runs, trajectory, file and
-budget graders, human labels, per-case workspace seeds, Hosted MCP tools, CLI commands, console UI, SSE
+budget graders, human labels, per-case workspace seeds, CLI commands, console UI, SSE
 progress and eval-agent transcript retention are also follow-ups.
