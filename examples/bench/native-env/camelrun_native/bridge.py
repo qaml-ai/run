@@ -1195,9 +1195,11 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
 
     if hoist_oracle_apt:
         sol = (task_dir / "solution/solve.sh").read_text() if (task_dir / "solution/solve.sh").exists() else ""
-        for m in re.finditer(r"apt-get install(?: -\S+)* ([^\n&|;]+)", sol.replace("\\\n", " ")):
+        # up to a redirection or the next command (vllm-deepseek-streaming: `apt-get install -y patch >/dev/null`);
+        # only Debian package names (`2>&1` leaves a `2`, `$PKGS` is unknown here)
+        for m in re.finditer(r"apt-get install(?: -\S+)* ([^\n&|;<>]+)", sol.replace("\\\n", " ")):
             for p in m.group(1).replace("\\", " ").split():
-                if not p.startswith("-") and p not in system:
+                if re.fullmatch(r"[a-z0-9][a-z0-9+.-]+(=\S+)?", p) and p not in system:
                     system.append(p)
                     plan.notes.append(f"oracle apt package {p} hoisted into the environment")
 

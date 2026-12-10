@@ -646,6 +646,17 @@ class TestPlanStandIns(TestPlanTaskWithFakeTranslator):
         self.assertIn("UV_PROJECT_ENVIRONMENT=/opt/verifier-controller uv sync --python 3.12 --project /tmp/controller-deps", setup)
 
 
+    def test_oracle_apt_hoist_stops_at_redirections(self):
+        with tempfile.TemporaryDirectory() as td:
+            t = self._task(Path(td), "FROM ubuntu:24.04\n", {})
+            (t / "solution/solve.sh").write_text("apt-get update -qq\napt-get install -y --no-install-recommends patch >/dev/null\n"
+                                                 "apt-get install -y jq curl 2>&1 | tail -1\napt-get install -y $PKGS\n")
+            with mock.patch.object(B, "translate", side_effect=self._fake(["mkdir -p /app"])):
+                plan = B.plan_task(t, hoist_oracle_apt=True)
+        self.assertEqual([p for p in plan.sandbox["packages"]["system"] if p in ("patch", "jq", "curl")], ["patch", "jq", "curl"])
+        self.assertFalse([p for p in plan.sandbox["packages"]["system"] if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+(=\S+)?", p)])
+
+
 class TestRootHome(unittest.TestCase):
     def test_entries_and_prefix(self):
         self.assertTrue(B.ROOT_HOME_ENTRY.match("/root/.cargo/bin"))
