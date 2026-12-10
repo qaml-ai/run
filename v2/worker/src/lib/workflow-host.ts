@@ -55,10 +55,19 @@ export function workflowBudgetRequired(auth: AuthContext): boolean {
   return !(auth.kind === "tenant" && (auth.scopes ?? []).includes("*"));
 }
 
-/** `budgetUsd` as `POST /v2/workflows` takes it: a positive number, required unless {@link workflowBudgetRequired} says not. */
-export function normalizeWorkflowEntryBudget(raw: unknown, auth: AuthContext): number | undefined {
+/** A caller's budget rules beyond the key's: Hosted MCP requires a budget of at most $50 from every caller. */
+export interface WorkflowBudgetPolicy {
+  requireBudget?: boolean;
+  maxBudgetUsd?: number;
+}
+
+/**
+ * `budgetUsd` as `POST /v2/workflows` takes it: a positive number, required unless {@link workflowBudgetRequired} says
+ * not (or the caller's `policy` requires one), and at most `policy.maxBudgetUsd`.
+ */
+export function normalizeWorkflowEntryBudget(raw: unknown, auth: AuthContext, policy: WorkflowBudgetPolicy = {}): number | undefined {
   if (raw === undefined || raw === null) {
-    if (workflowBudgetRequired(auth)) {
+    if (policy.requireBudget || workflowBudgetRequired(auth)) {
       throw new ApiError(400, "budget_required",
         "`budgetUsd` is required (> 0) for scoped API keys: the most this workflow may spend, in USD. It pauses there and stops at 2x.");
     }
@@ -66,6 +75,10 @@ export function normalizeWorkflowEntryBudget(raw: unknown, auth: AuthContext): n
   }
   if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
     throw new ApiError(400, "invalid_request", "`budgetUsd` must be a number greater than 0 (USD)");
+  }
+  if (policy.maxBudgetUsd !== undefined && raw > policy.maxBudgetUsd) {
+    throw new ApiError(400, "invalid_request",
+      `\`budgetUsd\` is at most ${policy.maxBudgetUsd} here`);
   }
   return raw;
 }
@@ -99,8 +112,13 @@ async function hostState(env: Env, agentId: string) {
 const sameModel = (state: { model?: string; followsDefault?: true }, model: string | undefined): boolean =>
   model === undefined || state.model === model || (model === "camelrun/default" && state.followsDefault === true);
 
+/**
+ * Creating a host agent needs `agent:admin`, or an OAuth grant (Hosted MCP authorizes a connected app's `agents` or
+ * `mcp` grant for every agent tool, `upsert_agent` and `delegate_task` included).
+ */
 function assertMayCreateHost(auth: AuthContext, key: string): void {
-  if (!hasScope(auth, "agent:admin")) {
+  const oauthAgents = auth.kind === "oauth" && (auth.scopes ?? []).some((s) => s === "agents" || s === "mcp");
+  if (!oauthAgents && !hasScope(auth, "agent:admin")) {
     throw new ApiError(403, "forbidden",
       `Starting the first workflow here creates the host agent ${key}, which needs the agent:admin scope. Start one workflow with a key that has it (later ones need only agent:run), or create ${key} yourself and use POST /v2/agents/${key}/workflows.`);
   }

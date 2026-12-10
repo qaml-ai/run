@@ -153,7 +153,7 @@ export function registerCodingTools(d: CodingToolDeps): void {
   d.register("delegate_task", "Delegate a coding task",
     `Hand a coding task on a GitHub repository to a cloud agent: default mode "pr" works on a new branch camelrun/<task>, follows repository conventions, runs its tests, commits, pushes and opens a pull request, and requires the repository's GitHub token stored by a person as a credential (PUT /v2/credentials/github-<owner>-<repo>, or github-<owner>, or github; never pass a token here). ` +
     `Mode "patch" clones read-only (no token for public repos; optional read-only stored credential for private), commits locally with push/PR disabled, and returns { branch, head, base, summary, testsPassed } (no prUrl) for task_artifacts. ` +
-    `Returns at once (or after waitSeconds, at most ${MAX_WAIT_SECONDS}) with taskId run:<agentKey>:<runId>; poll task_status { taskId, cursor } (or get_run) until done. Reuses one agent per repo+mode (coder-<owner>--<repo> or patch-<owner>--<repo>); budgetUsd caps spend (default ${DELEGATE_DEFAULT_BUDGET_USD}, at most ${DELEGATE_MAX_BUDGET_USD}).`,
+    `Returns at once (or after waitSeconds, at most ${MAX_WAIT_SECONDS}) with taskId run:<agentKey>:<runId>; poll task_status { taskId, cursor } (or get_run) until done. Reuses one agent per repo+mode (coder-<owner>--<repo> or patch-<owner>--<repo>); budgetUsd caps spend (default ${DELEGATE_DEFAULT_BUDGET_USD}, at most ${DELEGATE_MAX_BUDGET_USD}). For steps or loops see run_workflow.`,
     {
       repo: z.string().min(1).describe("GitHub repository: owner/name or https://github.com/owner/name"),
       task: z.string().min(1).max(100_000).optional().describe("What to do, as you would tell an engineer (the issue, the bug, the acceptance criteria)"),
