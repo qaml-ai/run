@@ -11,7 +11,7 @@ import { ApiError, normalizeCompactOnIdleConfig, type AgentConfig, type CompactO
 import { useCloudflareCamelfsBackend } from "../camelfs.ts";
 import { assertRootUsersSupported, hasWorkspacePolicy, normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
-import { normalizeAsyncToolsConfig, normalizeDelegateConfig, normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
+import { normalizeDelegateConfig, normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
 import { rebindPlaceholders } from "../credentials/bindings.ts";
 import { GITHUB_TOKENS_WRITTEN_KV, NS_GITHUB_TOKEN, planAgentGitHubRepos, storeGitHubToken, withGitHubRepoBindings, type AgentGitHubRepoUpsert } from "../lib/github-repos.ts";
@@ -26,9 +26,7 @@ import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 import { readDefaultMemoryStoreId } from "./workspace.ts";
 
-export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "workflowRoster" | "instanceType" | "vmIdleTimeoutS" | "vmPrewarm" | "parentAgentId" | "egressSecrets" | "credentials" | "githubRepos" | "history" | "memoryStores" | "historyStores" | "verify" | "asyncTools">> & {
-  /** `{ enabled: boolean }` turns async client tools on or off; `null` turns them off (lib/agent-policy.ts). */
-  asyncTools?: { enabled: boolean } | null;
+export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "workflowRoster" | "instanceType" | "vmIdleTimeoutS" | "vmPrewarm" | "parentAgentId" | "egressSecrets" | "credentials" | "githubRepos" | "history" | "memoryStores" | "historyStores" | "verify">> & {
   /** The runs' default verify step (normalized by the Worker, lib/run-verify.ts); `null` clears it. */
   verify?: AgentConfig["verify"] | null;
   /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
@@ -258,9 +256,6 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       const h = incoming.history !== undefined ? normalizeHistoryConfig(incoming.history) : existing?.history;
       return h && h.enabled === false ? { history: { enabled: false } } : {};
     })()),
-    ...((incoming.asyncTools !== undefined ? normalizeAsyncToolsConfig(incoming.asyncTools) : existing?.asyncTools?.enabled ? { enabled: true as const } : undefined)
-      ? { asyncTools: { enabled: true } }
-      : {}),
     ...((incoming.browser !== undefined ? incoming.browser : existing?.browser)
       ? { browser: (incoming.browser !== undefined ? incoming.browser : existing?.browser)! }
       : {}),
@@ -698,7 +693,6 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     ...(cfg.compactOnIdle !== undefined ? { compactOnIdle: cfg.compactOnIdle } : {}),
     dreaming: cfg.dreaming,
     history: { enabled: cfg.history?.enabled !== false },
-    ...(cfg.asyncTools?.enabled ? { asyncTools: { enabled: true } } : {}),
     ...(cfg.memoryStores?.length ? { memoryStores: cfg.memoryStores } : {}),
     ...(cfg.historyStores?.length ? { historyStores: cfg.historyStores } : {}),
     ...(cfg.browser ? { browser: cfg.browser } : {}),

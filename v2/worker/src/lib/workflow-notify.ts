@@ -146,6 +146,68 @@ export function queueWorkflowOutbox(t: Agent, record: WorkflowRecord, opts: { no
   return queued;
 }
 
+/** The outbox and envelope id of a workflow `task.input_required` notification. */
+export const workflowInputRequiredEventId = (workflowId: string, waitId: string): string =>
+  `evt_task_${workflowId}_input_required_${waitId}`;
+
+/**
+ * Enqueues a `task.input_required` webhook onto the agent's outbox when a background workflow
+ * parks on an interactive wait (`ask_human`, approval, signed-MCP elicitation).
+ * Must be called inside the caller's SQLite transaction with the wait/park commit.
+ */
+export function queueWorkflowInputRequiredOutbox(
+  t: Agent,
+  workflowId: string,
+  wait: {
+    waitId: string;
+    kind: string;
+    toolName?: string | null;
+    prompt?: Record<string, unknown> | null;
+    expiresAt: number;
+  },
+): boolean {
+  if (t.destroying || !t.sqlReady) return false;
+  const cfg = t.readConfigOrNull();
+  if (!cfg) return false;
+  const state = readNotifyState(t, workflowId);
+  if (!state || typeof state.notifyWebhook !== "string" || !state.notifyWebhook) return false;
+  const prompt = wait.prompt ? boundedJson(wait.prompt, 4_000) : undefined;
+  const payload: Record<string, unknown> = {
+    taskId: workflowTaskId(cfg.key, workflowId),
+    kind: "workflow",
+    status: "input_required",
+    agentId: cfg.id,
+    agentKey: cfg.key,
+    workflowId,
+    input: {
+      inputId: wait.waitId,
+      waitId: wait.waitId,
+      kind: wait.kind,
+      ...(wait.toolName ? { tool: wait.toolName } : {}),
+      ...(prompt !== undefined
+        ? { prompt }
+        : wait.prompt !== undefined && wait.prompt !== null
+          ? { promptTruncated: true }
+          : {}),
+      expiresAt: wait.expiresAt,
+    },
+  };
+  const message = taskNotifyMessage(
+    cfg.tenantId,
+    state.notifyWebhook,
+    "task.input_required",
+    workflowInputRequiredEventId(workflowId, wait.waitId),
+    payload,
+  );
+  const res = t.ctx.storage.sql.exec(
+    "INSERT OR IGNORE INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
+    message.eventId,
+    JSON.stringify(message),
+    message.createdAt,
+  );
+  return res.rowsWritten > 0;
+}
+
 /** `transactionSync` when the storage has it (unit tests stub storage with `sql` only). */
 export function inTransaction<T>(t: Agent, fn: () => T): T {
   return typeof t.ctx.storage.transactionSync === "function" ? t.ctx.storage.transactionSync(fn) : fn();

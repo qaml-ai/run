@@ -43,10 +43,10 @@ import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { readRunArtifact } from "./lib/run-artifacts.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
-import { normalizeApprovalRequired, normalizeAsyncToolsConfig, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, normalizeSandboxInput, resolveAgentPolicy } from "./lib/agent-policy.ts";
+import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, normalizeSandboxInput, resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerSwarmRoutes } from "./swarm/routes.ts";
-import { registerWorkflowRoutes } from "./workflow-routes.ts";
+import { newRpc, registerWorkflowRoutes } from "./workflow-routes.ts";
 import { workflowBudgetRequired } from "./lib/workflow-host.ts";
 import { workflowRunnerAuth } from "./swarm/workflow-step.ts";
 import { registerEvalRoutes } from "./evals/routes.ts";
@@ -1765,8 +1765,6 @@ export async function upsertKeyedAgent(
   if (normalizedInputCompactOnIdle !== undefined) {
     input.compactOnIdle = normalizedInputCompactOnIdle;
   }
-  // Strict before anything is written: an unknown key or a non-boolean `enabled` is a 400 (lib/agent-policy.ts).
-  if (input.asyncTools !== undefined) normalizeAsyncToolsConfig(input.asyncTools);
   const identity = input.toolIdentity;
   assertValidToolIdentity(identity);
   const candidateAgentId = opts.candidateAgentId ?? randomId("agt", 8);
@@ -2045,7 +2043,6 @@ export async function upsertKeyedAgent(
         ...((input.history !== undefined ? input.history : defCfg?.history) !== undefined
           ? { history: (input.history !== undefined ? input.history : defCfg?.history)! }
           : {}),
-        ...(input.asyncTools !== undefined ? { asyncTools: input.asyncTools } : {}),
         browser:
           input.browser !== undefined
             ? input.browser
@@ -2184,8 +2181,6 @@ export async function upsertKeyedAgent(
         ...(initResult.config.vmPrewarm ? { prewarm: initResult.config.vmPrewarm } : {}),
       },
       ...(sandboxStatus ? { sandboxStatus } : {}),
-      // Only when on (an agent with it off answers as before).
-      ...(initResult.config.asyncTools?.enabled ? { asyncTools: { enabled: true } } : {}),
       ...(initResult.run ? { run: publicRunRecord(initResult.run) } : {}),
     },
     status: initResult.run?.status === "queued" && initResult.run.queuedAt !== undefined
@@ -2527,6 +2522,7 @@ app.post("/v2/agents/:idOrKey/fork", agentRoute("admin", async (c, { auth, stub 
 }));
 
 app.post("/v2/agents/:idOrKey/inputs/:inputId", agentRoute("input", async (c, { auth, stub }) => {
+  const inputId = param(c, "inputId");
   const body = await readOptionalJson<{
     approved?: boolean;
     answer?: unknown;
@@ -2537,12 +2533,76 @@ app.post("/v2/agents/:idOrKey/inputs/:inputId", agentRoute("input", async (c, { 
   if (body.actor !== undefined && auth.kind !== "tenant") {
     throw new ApiError(403, "forbidden", "A tenant credential is required to set the input actor");
   }
-  return c.json(publicRunRecord(await stub.respondToInput(param(c, "inputId"), body, auth.kind === "tenant")));
+  try {
+    return c.json(publicRunRecord(await stub.respondToInput(inputId, body, auth.kind === "tenant")));
+  } catch (err) {
+    if (extractApiError(err)?.code !== "input_not_found") throw err;
+    try {
+      return c.json(await stub.respondToWorkflowWait(inputId, body, auth.kind === "tenant"));
+    } catch (waitErr) {
+      if (isMissingRpcMethod(waitErr, "respondToWorkflowWait") || extractApiError(waitErr)?.code === "workflow_wait_not_found") {
+        throw err;
+      }
+      throw waitErr;
+    }
+  }
 }));
 
-app.get("/v2/agents/:idOrKey/inputs", agentRoute("read", async (c, { stub }) =>
-  c.json({ runs: (await stub.getRunsWithPendingInputs()).map(publicRunRecord) }),
-));
+app.get("/v2/agents/:idOrKey/inputs", agentRoute("read", async (c, { stub }) => {
+  const [runs, workflowWaits] = await Promise.all([
+    stub.getRunsWithPendingInputs(),
+    stub.getWorkflowWaits({ status: "waiting" }).catch((err) => {
+      if (isMissingRpcMethod(err, "getWorkflowWaits")) return [];
+      throw err;
+    }),
+  ]);
+  return c.json({ runs: runs.map(publicRunRecord), workflowWaits });
+}));
+
+app.get("/v2/agents/:idOrKey/waits", agentRoute("read", async (c, { stub }) => {
+  const workflowId = c.req.query("workflowId")?.trim() || undefined;
+  const statusRaw = c.req.query("status")?.trim();
+  if (
+    statusRaw !== undefined &&
+    statusRaw !== "" &&
+    statusRaw !== "waiting" &&
+    statusRaw !== "resolved" &&
+    statusRaw !== "expired" &&
+    statusRaw !== "cancelled"
+  ) {
+    throw new ApiError(400, "invalid_request", "`status` must be waiting, resolved, expired, or cancelled");
+  }
+  const status =
+    statusRaw === "waiting" || statusRaw === "resolved" || statusRaw === "expired" || statusRaw === "cancelled"
+      ? statusRaw
+      : undefined;
+  return c.json({
+    waits: await newRpc("getWorkflowWaits", () =>
+      stub.getWorkflowWaits({
+        ...(workflowId ? { workflowId } : {}),
+        ...(status ? { status } : {}),
+      }),
+    ),
+  });
+}));
+
+app.post("/v2/agents/:idOrKey/waits/:waitId", agentRoute("input", async (c, { auth, stub }) => {
+  const body = await readOptionalJson<{
+    approved?: boolean;
+    answer?: unknown;
+    wait?: boolean;
+    actor?: string;
+    message?: string;
+  }>(c);
+  if (body.actor !== undefined && auth.kind !== "tenant") {
+    throw new ApiError(403, "forbidden", "A tenant credential is required to set the wait actor");
+  }
+  return c.json(
+    await newRpc("respondToWorkflowWait", () =>
+      stub.respondToWorkflowWait(param(c, "waitId"), body, auth.kind === "tenant"),
+    ),
+  );
+}));
 
 app.post("/v2/agents/:idOrKey/schedules", agentRoute("admin", async (c, { stub }) => {
   const body = (await c.req.json()) as {
@@ -2577,13 +2637,29 @@ app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { auth, st
     timeoutSeconds?: number;
     maxChildren?: number;
     pauseOnBudget?: boolean;
+    actor?: string;
     notify?: { webhook: string } | null;
   };
-  // `runnerAuth` is the caller's, never the body's (wf.run({ definition }) credential check, swarm/workflow-step.ts).
-  const out = await stub.runWorkflow({ ...body, runnerAuth: workflowRunnerAuth(auth) });
-  // `wait: false` answers `202` with the `running` record; read it with GET .../workflows/:workflowId.
+  if (body.actor !== undefined) {
+    if (auth.kind !== "tenant") {
+      throw new ApiError(403, "forbidden", "A tenant credential is required to set the workflow actor");
+    }
+    if (typeof body.actor !== "string" || !body.actor.trim() || body.actor.length > 200) {
+      throw new ApiError(400, "invalid_request", "`actor` must be a non-empty string of at most 200 characters");
+    }
+  }
+  // Strip internal/host-only fields from client request bodies (`runnerAuth` is always minted server-side).
+  const {
+    allowInteractivePark: _stripAllow,
+    codeHash: _stripCodeHash,
+    preludeHash: _stripPreludeHash,
+    runnerAuth: _stripRunnerAuth,
+    ...safeBody
+  } = body as Record<string, unknown>;
+  const out = await stub.runWorkflow({ ...(safeBody as typeof body), runnerAuth: workflowRunnerAuth(auth) });
+  // `wait: false` answers `202` with the `running` / `parked` / `idle` record; read it with GET .../workflows/:workflowId.
   const statusCode =
-    out.status === "running" || out.status === "idle"
+    out.status === "running" || out.status === "idle" || out.status === "parked"
       ? 202
       : out.status === "completed" || out.status === "stopped"
         ? 200
@@ -2596,7 +2672,7 @@ app.get("/v2/agents/:idOrKey/workflows", agentRoute("read", async (c, { stub }) 
   const statusRaw = c.req.query("status");
   const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
   const status =
-    statusRaw === "running" || statusRaw === "idle" || statusRaw === "completed" || statusRaw === "stopped" || statusRaw === "failed"
+    statusRaw === "running" || statusRaw === "idle" || statusRaw === "parked" || statusRaw === "completed" || statusRaw === "stopped" || statusRaw === "failed"
       ? statusRaw
       : undefined;
   return c.json(await stub.listWorkflows({ ...(Number.isFinite(limit) ? { limit } : {}), ...(status ? { status } : {}) }));

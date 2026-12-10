@@ -865,6 +865,22 @@ function grantAccess(env: Env, record: OAuthGrantRecord | OAuthCodeRecord) {
   return checkOAuthAccess(env, record.tenantId, { accountId: record.accountId, issuedAt: record.createdAt });
 }
 
+/** Inspect whether an OAuth grant is active and return its current scopes (used on workflow wake). */
+export async function inspectOAuthGrant(
+  env: Env,
+  tenantId: string,
+  grantId: string,
+): Promise<{ active: boolean; scopes?: string[] }> {
+  const stored = await storeGetJsonVersioned<OAuthGrantRecord>(env, grantKey(tenantId, grantId));
+  const grant = stored?.value;
+  if (!stored || !grant || grant.revokedAt != null) return { active: false };
+  if (!(await grantAccess(env, grant))) return { active: false };
+  return {
+    active: true,
+    scopes: grant.scope.split(/\s+/).filter(Boolean),
+  };
+}
+
 /**
  * Verifies an opaque `aro_...` OAuth access token from R2, returning the bound tenant/grant
  * and updating `grant.usedAt` at most once every 5 minutes so R2 writes stay tiny.

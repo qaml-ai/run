@@ -166,8 +166,6 @@ export class AgentDO extends DurableObject<Env> {
    */
   private mayHaveParkedWaits = true;
   private mayHaveParentNotifications = true;
-  /** Async tool call rows (agent/async-tools.ts asyncCallsExist): same pattern. */
-  private mayHaveAsyncToolCalls = true;
   listChildAgents(limit = 1000): ReturnType<typeof delegation.listChildAgents> { return delegation.listChildAgents(agent(this), limit); }
   archiveChildAgent(handleId: string): ReturnType<typeof delegation.archiveChildAgent> { return delegation.archiveChildAgent(agent(this), handleId); }
   deliverChildRunSettled(msg: Parameters<typeof delegation.deliverChildRunSettled>[1]): ReturnType<typeof delegation.deliverChildRunSettled> { return delegation.deliverChildRunSettled(agent(this), msg); }
@@ -212,6 +210,8 @@ export class AgentDO extends DurableObject<Env> {
   cancelOpenWorkflows(): Promise<string[]> { return workflows.cancelOpenWorkflows(agent(this)); }
   stopAllWorkflows(): Promise<number> { return Promise.resolve(workflows.stopAllWorkflows(agent(this))); }
   hasOpenWorkflows(): Promise<boolean> { return Promise.resolve(workflows.hasOpenWorkflows(agent(this))); }
+  getWorkflowWaits(opts?: Parameters<typeof workflows.getWorkflowWaits>[1]): Promise<ReturnType<typeof workflows.getWorkflowWaits>> { return Promise.resolve(workflows.getWorkflowWaits(agent(this), opts)); }
+  respondToWorkflowWait(waitId: string, body?: Parameters<typeof workflows.respondToWorkflowWait>[2], trustedResponder = false, onBehalfOf?: string): ReturnType<typeof workflows.respondToWorkflowWait> { return workflows.respondToWorkflowWait(agent(this), waitId, body, trustedResponder, onBehalfOf); }
   private executeWorkflowInternal(body: workflows.RunWorkflowBody, insideActiveRun: boolean, onStarted?: (record: WorkflowRecord, alarmArmed?: Promise<void>) => void): Promise<WorkflowRecord> { return workflows.executeWorkflowInternal(agent(this), body, insideActiveRun, onStarted); }
   startSwarm(params: Parameters<typeof swarmBatch.startSwarm>[1]): ReturnType<typeof swarmBatch.startSwarm> { return swarmBatch.startSwarm(agent(this), params); }
   getSwarm(opts: Parameters<typeof swarmBatch.getSwarm>[1]): ReturnType<typeof swarmBatch.getSwarm> { return swarmBatch.getSwarm(agent(this), opts); }

@@ -9,9 +9,45 @@ import { randomId } from "../crypto.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
 import { normalizeCheckpointRef } from "./workflow-guards.ts";
 import { approvalListMatches } from "../lib/approval.ts";
+import { normalizeHumanWaitTtlMs, type WorkflowWaitKind } from "../lib/codemode-park-policy.ts";
 import { BG } from "./engine-shared.ts";
 import { buildExecutionEnv, ensureExtensionsInstalled, ensureMcpExtensionReady, resolveEnabledTools } from "./engine-extensions.ts";
+import { HumanInputSignal, type HumanInputRequiredEvent } from "./extensions.ts";
 import { ChildRunSettled, DelegateSlotAvailable } from "./park-signals.ts";
+
+export interface WorkflowToolInteractiveOptions {
+  allowInteractivePark?: boolean;
+  approvedBypass?: boolean;
+  mcpResume?: { checkpoint: Record<string, unknown>; signal: Record<string, unknown> };
+}
+
+export interface WorkflowToolParkPayload {
+  waitId: string;
+  kind: WorkflowWaitKind;
+  source: "ask_human" | "approval" | "signed_mcp";
+  toolName: string;
+  prompt: Record<string, unknown>;
+  expiresAt: number;
+  meta: {
+    source: "ask_human" | "approval" | "signed_mcp";
+    mcpCheckpoint?: Record<string, unknown>;
+    mcpInput?: Record<string, unknown>;
+  };
+}
+
+/** Control-flow error thrown by `executeRegisteredTool` when a background workflow must park for Class A input. */
+export class WorkflowToolParkRequest extends Error {
+  readonly request: WorkflowToolParkPayload;
+  constructor(request: WorkflowToolParkPayload) {
+    super(`Workflow tool '${request.toolName}' requires interactive wait '${request.waitId}'`);
+    this.name = "WorkflowToolParkRequest";
+    this.request = request;
+  }
+}
+
+export function isWorkflowToolParkRequest(err: unknown): err is WorkflowToolParkRequest {
+  return err instanceof WorkflowToolParkRequest;
+}
 
 /** Signal types a workflow tool step (`executeRegisteredTool`) can wait on without human or client interaction. */
 const WORKFLOW_WAITABLE_SIGNALS = new Set<string>([ChildRunSettled.name, DelegateSlotAvailable.name]);
@@ -228,7 +264,15 @@ export async function executeCommitStep(t: Engine, message: string): Promise<{ r
   });
 }
 
-export async function executeRegisteredTool(t: Engine, toolName: string, args: Record<string, unknown>, callId = randomId("tool", 6), insideActiveRun = false, abortSignal?: AbortSignal): Promise<unknown> {
+export async function executeRegisteredTool(
+  t: Engine,
+  toolName: string,
+  args: Record<string, unknown>,
+  callId = randomId("tool", 6),
+  insideActiveRun = false,
+  abortSignal?: AbortSignal,
+  workflowInteractive?: WorkflowToolInteractiveOptions,
+): Promise<unknown> {
   const cfg = t.host.getConfig();
   await ensureExtensionsInstalled(t, cfg);
   if ((cfg.mcpServers?.length ?? 0) > 0) {
@@ -245,11 +289,52 @@ export async function executeRegisteredTool(t: Engine, toolName: string, args: R
     throw new ApiError(404, "unknown_tool", `Tool '${toolName}' is not registered on this agent`);
   }
   const customSpec = cfg.tools?.find((t) => t.name === toolName);
-  if (customSpec?.requiresApproval || approvalListMatches(cfg.approvalRequired, toolName)) {
-    throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive approval`);
-  }
   if (customSpec?.client && !customSpec.url) {
     throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' is executed by the client and cannot be invoked directly`);
+  }
+  if (toolName === "ask_human") {
+    if (!workflowInteractive?.allowInteractivePark) {
+      throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive input`);
+    }
+    const question = typeof args.question === "string" ? args.question.trim() : "";
+    if (!question) {
+      throw new ApiError(400, "invalid_request", "Tool 'ask_human' requires a non-empty `question` string");
+    }
+    const ttlMs = normalizeHumanWaitTtlMs(args.timeoutSeconds ?? args.ttlSeconds);
+    throw new WorkflowToolParkRequest({
+      waitId: `inp_${randomId("h", 8)}`,
+      kind: "human",
+      source: "ask_human",
+      toolName: "ask_human",
+      prompt: {
+        question,
+        ...(args.options !== undefined ? { options: args.options } : {}),
+        args,
+      },
+      expiresAt: Date.now() + ttlMs,
+      meta: { source: "ask_human" },
+    });
+  }
+  if (
+    !workflowInteractive?.approvedBypass &&
+    (customSpec?.requiresApproval || approvalListMatches(cfg.approvalRequired, toolName))
+  ) {
+    if (!workflowInteractive?.allowInteractivePark) {
+      throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive approval`);
+    }
+    throw new WorkflowToolParkRequest({
+      waitId: `inp_${randomId("a", 8)}`,
+      kind: "approval",
+      source: "approval",
+      toolName,
+      prompt: {
+        tool: toolName,
+        args,
+        message: `Approve execution of tool '${toolName}'?`,
+      },
+      expiresAt: Date.now() + normalizeHumanWaitTtlMs(undefined),
+      meta: { source: "approval" },
+    });
   }
   const vmBilling = toolName === "bash" ? await t.assertVmComputeCredits(cfg) : undefined;
   const pendingSettlements: Promise<void>[] = [];
@@ -262,6 +347,29 @@ export async function executeRegisteredTool(t: Engine, toolName: string, args: R
   const signals = new Map<string, StandaloneSignalState>();
   let wake: { reason: "woken" | "expired" } | undefined;
   let checkpoint: unknown;
+  if (workflowInteractive?.mcpResume) {
+    checkpoint = workflowInteractive.mcpResume.checkpoint;
+    wake = { reason: "woken" };
+    const cpInputId =
+      checkpoint && typeof checkpoint === "object"
+        ? (checkpoint as Record<string, unknown>).inputId
+        : undefined;
+    if (typeof cpInputId === "string" && cpInputId) {
+      signals.set(`${HumanInputSignal.name}\0${cpInputId}`, {
+        kind: "value",
+        value: workflowInteractive.mcpResume.signal,
+      });
+    }
+  }
+  const captured: { ev?: HumanInputRequiredEvent } = {};
+  const takeCaptured = () => {
+    const ev = captured.ev;
+    captured.ev = undefined;
+    return ev;
+  };
+  t.standaloneInputCaptures.set(callId, (ev) => {
+    captured.ev = ev;
+  });
   const fakeApi = {
     callId,
     conversationId: ROOT_CONVERSATION_ID,
@@ -288,9 +396,27 @@ export async function executeRegisteredTool(t: Engine, toolName: string, args: R
   try {
     let out: unknown;
     for (let parkCount = 0; ; parkCount++) {
+      captured.ev = undefined;
       out = await t.standaloneTool.run(!insideActiveRun, () => entry.tool.execute(args as never, fakeApi as never, BG));
       if (!out || typeof out !== "object" || !("kind" in out) || (out.kind !== "sleep" && out.kind !== "wait")) {
         break;
+      }
+      const ev = takeCaptured();
+      if (ev && workflowInteractive?.allowInteractivePark) {
+        const rawCp = (out as { checkpoint?: unknown }).checkpoint;
+        throw new WorkflowToolParkRequest({
+          waitId: ev.inputId,
+          kind: ev.kind === "approval" ? "approval" : "human",
+          source: "signed_mcp",
+          toolName,
+          prompt: ev.prompt,
+          expiresAt: ev.expiresAt ?? Date.now() + normalizeHumanWaitTtlMs(undefined),
+          meta: {
+            source: "signed_mcp",
+            ...(rawCp && typeof rawCp === "object" ? { mcpCheckpoint: rawCp as Record<string, unknown> } : {}),
+            ...(ev.mcpInput ? { mcpInput: ev.mcpInput } : {}),
+          },
+        });
       }
       if (!isWorkflowWaitablePark(out)) {
         throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive input`);
@@ -333,6 +459,7 @@ export async function executeRegisteredTool(t: Engine, toolName: string, args: R
       return text;
     }
   } finally {
+    t.standaloneInputCaptures.delete(callId);
     if (pendingSettlements.length > 0) {
       await Promise.all(pendingSettlements);
     }

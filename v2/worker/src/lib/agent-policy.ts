@@ -225,26 +225,6 @@ export function resolveDelegateMaxParallel(cfg: Pick<AgentConfig, "delegate"> | 
   return Math.max(DELEGATE_MAX_PARALLEL_MIN, Math.min(DELEGATE_MAX_PARALLEL_MAX, Math.floor(configured)));
 }
 
-/**
- * `asyncTools`: `{ enabled: boolean }`, or `null` (off). Strict: any other key, or a non-boolean `enabled`, is a 400.
- * Returns what is stored: `{ enabled: true }`, or undefined for off (an agent with it off keeps its config as before).
- */
-export function normalizeAsyncToolsConfig(raw: unknown): { enabled: true } | undefined {
-  if (raw === null) return undefined;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new ApiError(400, "invalid_request", "`asyncTools` must be an object like { \"enabled\": true }, or null");
-  }
-  const unknown = Object.keys(raw).filter((k) => k !== "enabled");
-  if (unknown.length > 0) {
-    throw new ApiError(400, "invalid_request", `Unknown field in \`asyncTools\`: '${unknown[0]!.slice(0, 64)}'`);
-  }
-  const enabled = (raw as { enabled?: unknown }).enabled;
-  if (typeof enabled !== "boolean") {
-    throw new ApiError(400, "invalid_request", "`asyncTools.enabled` must be a boolean");
-  }
-  return enabled ? { enabled: true } : undefined;
-}
-
 /** `history`: `{ enabled?: boolean }` or `null` (the default: on). Anything else is a 400. */
 export function normalizeHistoryConfig(raw: unknown): { enabled: boolean } {
   if (raw === null) return { enabled: true };

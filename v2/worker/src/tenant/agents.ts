@@ -765,6 +765,7 @@ export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrep
       kind: "agent",
       tenantId: verified.tenantId,
       agentId: verified.agentId,
+      ...(params.tokenHash ? { agentTokenHash: params.tokenHash } : {}),
       scopes: ["agent:run", "agent:read", "agent:input"],
     };
     if (params.operation === "admin") {

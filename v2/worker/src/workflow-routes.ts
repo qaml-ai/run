@@ -65,6 +65,7 @@ export interface WorkflowEntryBody {
   timeoutSeconds?: number;
   maxChildren?: number;
   notify?: unknown;
+  actor?: unknown;
   wait?: unknown;
   waitSeconds?: unknown;
 }
@@ -121,7 +122,7 @@ function workflowHandle(c: C): { agentKey: string; workflowId: string; taskId: s
 }
 
 const statusCode = (status: WorkflowRecord["status"]): 200 | 202 | 422 =>
-  status === "running" || status === "idle" ? 202 : status === "failed" ? 422 : 200;
+  status === "running" || status === "idle" || status === "parked" ? 202 : status === "failed" ? 422 : 200;
 
 /** A call to an RPC this change adds: an object still on older code (deferred rollout) is `503 do_update_pending`. */
 export async function newRpc<T>(method: string, call: () => T | Promise<T>): Promise<Awaited<T>> {
@@ -306,6 +307,10 @@ export async function startWorkflowEntry(
   const problems = startOptionProblems(body);
   if (problems.length) throw new ApiError(400, "invalid_request", problems.join("; "));
   const idempotencyKey = optionalString(body.idempotencyKey, "idempotencyKey", 200);
+  const actor = optionalString(body.actor, "actor", 200);
+  if (actor !== undefined && auth.kind !== "tenant") {
+    throw new ApiError(403, "forbidden", "A tenant credential is required to set the workflow actor");
+  }
   const host = await resolveWorkflowHost(d, auth, {
     repo: optionalString(body.repo, "repo"),
     credential: optionalString(body.credential, "credential", 128),
@@ -321,6 +326,7 @@ export async function startWorkflowEntry(
     wait: false,
     runnerAuth: workflowRunnerAuth(auth),
     ...(idempotencyKey ? { idempotencyKey } : {}),
+    ...(actor ? { actor } : {}),
     ...(body.name !== undefined ? { name: body.name } : {}),
     ...(body.description !== undefined ? { description: body.description } : {}),
     ...(body.phases !== undefined ? { phases: body.phases } : {}),

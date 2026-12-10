@@ -40,8 +40,6 @@ export interface CamelRunUserEntryData {
   requestId?: string | null;
   files?: StoredRunFile[];
   meta?: Record<string, unknown>;
-  /** The late results of async client tool calls this input carries (pi/async-tool-calls.ts), in its text. */
-  asyncResults?: Array<{ callId: string; toolName: string; isError: boolean }>;
 }
 
 export const CamelRunUserEntry = defineEntry<JsonObject>("camelrun.user");

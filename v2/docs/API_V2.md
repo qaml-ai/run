@@ -849,17 +849,6 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     or any JSON value; it becomes the tool result. `{ is_error: true, error: "message" }` fails the call with that
     message as its text. `{ approved: false, message? }` declines the call, with `message` as the reason. The input expires after
     14 days (pi owns the expiry: the model gets an error result and the run goes on).
-  - `asyncTools: { enabled: boolean }` (off by default; `null` or `enabled: false` turns it off, any other key is
-    `400`; `GET` shows it only when on) makes those client tools asynchronous. A call answers the model at once that
-    it started and is still running (no input, no `input_required`), so the model keeps working or ends its turn. Post
-    the result with `POST /v2/agents/:idOrKey/inputs/:toolCallId` (the tool call id in place of an input id), with the
-    same body and limits as an input answer; it is accepted in any run state, and the post returns at once with the
-    run that will deliver it (`wait` is ignored; poll `GET /v2/agents/:idOrKey/runs/:runId`). The model reads it as a
-    message that starts "Result of tool call <id> (<tool>):", in a queued run of its own, with the calling run's actor
-    and key scope (behind any open turn; never steered into one). The same result again is `200` and does nothing; a different one is `409 input_already_resolved`.
-    An abort, a context reset, or removing the tool closes open calls ("This tool call was stopped before it
-    finished. Its outcome is unknown." on the next run); a result for a closed call is `200` and ignored. A tool with
-    `requiresApproval` takes its result only after the approval. A new message never cancels an open call.
   - `/anthropic/v1/*` serves the Claude Managed Agents API on top of these: see
     [compat/anthropic-managed-agents.md](compat/anthropic-managed-agents.md).
 - `GET /v2/agents` / `GET /v2/agents/:idOrKey` / `DELETE /v2/agents/:idOrKey`

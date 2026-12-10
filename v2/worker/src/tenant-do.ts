@@ -223,6 +223,7 @@ export class TenantDO extends DurableObject<Env> {
   listVisibleTokens() { return keys.listApiKeys(tenant(this), true); }
   async deleteVisibleToken(id: string, activeId?: string) { return keys.deleteVisibleToken(tenant(this), id, activeId); }
   verifyApiKey(keyHash: string): Promise<VerifiedApiKey["auth"] | null> { return keys.verifyApiKey(tenant(this), keyHash); }
+  inspectApiKeyById(keyId: string): Promise<{ active: boolean; scopes?: string[]; memberGrant?: true; accountId?: string }> { return keys.inspectApiKeyById(tenant(this), keyId); }
   verifyAgentToken(agentId: string, tokenHash: string): Promise<{ tenantId: string; agentId: string } | null> { return keys.verifyAgentToken(tenant(this), agentId, tokenHash); }
   createApiKey(input: Parameters<typeof keys.insertApiKey>[1]): Promise<ApiKeyView> { return keys.createApiKey(tenant(this), input); }
   ensureConsoleSessionKey(tenantId: string, name: string, credits: { initialStarterCreditUsd?: number; initialInfraCreditUsd?: number }): Promise<string> { return keys.ensureConsoleSessionKey(tenant(this), tenantId, name, credits); }

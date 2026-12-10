@@ -333,6 +333,29 @@ Mid-flight step semantics on an agent restart:
 A record over 1,000,000 characters as JSON is stored without its `result`, `output`, and `logs`, as `failed` with
 `error.code: "workflow_result_too_large"`; a waited call still returns them in its response.
 
+### Interactive waits and parking (`ask_human`, approvals, signed MCP)
+
+Background workflows (`wait: false` on `POST /v2/agents/:idOrKey/workflows`, `POST /v2/workflows`, or `run_workflow`)
+can pause for human input on Class A interactive tool calls—`wf.tool("ask_human", { question, options?, timeoutSeconds? })`,
+custom or built-in tools marked `requiresApproval: true` or matching `approvalRequired`, and signed-runtime MCP tools
+(`auth: { type: "runtime" }`) returning `input_required` or `elicitation/create`—without billing active VM compute while
+waiting (`status: "parked"`). Synchronous (`wait: true`) calls still fail with `409 tool_requires_input`.
+
+- **Timeouts and budgets**: Parked wait time and budget-paused `idle` time are excluded from `timeoutSeconds` via
+  `active_elapsed_ms`. Prior spend is preserved across parks without double-counting replayed steps from `step_cache`,
+  and pausing `idle` on `pauseOnBudget` tears down the workflow VM until resumed.
+- **Wait TTL**: Human and approval waits default to `24 h` and can be configured up to `30 d` via `timeoutSeconds`.
+- **`ask_human` return shape**: `wf.tool("ask_human", ...)` always resolves with a structured object:
+  `{ inputId, answered, answer?, approved?, declined?, expired?, message? }`. Tool approvals and signed-runtime MCP
+  waits reject with `tool_denied` or `input_expired` on decline or expiry.
+- **Answering and notifications**: Pending waits appear on `record.waiting[]`, `GET /v2/agents/:idOrKey/waits`,
+  `workflowWaits[]` on `GET /v2/agents/:idOrKey/inputs`, and Hosted MCP (`list_waits` with optional `workflowId` /
+  `status` filters, and `list_inputs`). Respond via `POST /v2/agents/:idOrKey/waits/:waitId`,
+  `POST /v2/agents/:idOrKey/inputs/:inputId`, or Hosted MCP `answer_input` (`inputId` or `waitId`, plus `actor` when
+  started with one). Webhooks configured with `notify.webhook` receive `task.input_required` once per parked wait, and
+  resume checks re-validate caller scopes and runtime prelude compatibility (`workflow_runtime_incompatible`,
+  `workflow_auth_revoked`).
+
 ## From the agent: `run_workflow`, `get_workflow`, `stop_workflow`
 
 With `builtins: ["workflows"]` the model gets three tools:

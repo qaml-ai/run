@@ -4,6 +4,7 @@ import type { BrowserSessionManager } from "../browser-session/engine.ts";
 import type { SkillRecord } from "../skills.ts";
 import type { PiAgentEngine, PiAgentHost } from "./agent-engine.ts";
 import type { TmpScratchEntry } from "./camelfs-env.ts";
+import type { HumanInputRequiredEvent } from "./extensions.ts";
 import type { ActiveRunTracker } from "./engine-shared.ts";
 import type { PiHarnessHost } from "./harness-host.ts";
 import type { buildPiModels } from "./models.ts";
@@ -36,6 +37,8 @@ export interface EngineInternals {
   readonly standaloneTool: AsyncLocalStorage<boolean>;
   /** Standalone workflow tool signal waiters/buffer (`executeRegisteredTool`, taskId = 0), keyed by `signal\0key`. */
   readonly standaloneSignals: Map<string, StandaloneSignalSlot>;
+  /** Standalone workflow interactive `onInputRequired` capture (`executeRegisteredTool`, taskId = 0), keyed by `callId`. */
+  readonly standaloneInputCaptures: Map<string, (ev: HumanInputRequiredEvent) => void>;
   activeTracker: ActiveRunTracker | null;
   /** Compaction tasks whose bounded summary failed and declined (`onCompactionFailed`), read by idle and manual compaction. */
   readonly failedCompactions: Map<number, { reason: string; message: string }>;

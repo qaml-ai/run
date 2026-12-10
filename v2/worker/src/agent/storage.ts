@@ -13,8 +13,6 @@ import { recordCamelRunAnalytics } from "../analytics.ts";
 import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
 import { PARENT_NOTIFY_SCHEMA } from "../pi/parent-notify-outbox.ts";
-import { ASYNC_TOOL_CALLS_DDL, closeOpenCalls, openCallToolNames } from "../pi/async-tool-calls.ts";
-import { asyncCallsExist, settleAsyncDeliveries } from "./async-tools.ts";
 import { PiAgentEngine } from "../pi/agent-engine.ts";
 import { hasRunningVerification } from "../pi/engine-verify.ts";
 import { ensureRunSettlementColumn, SETTLEMENT_OUTBOX_SCHEMA } from "../pi/settlement-outbox.ts";
@@ -114,14 +112,8 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
           }
         }
       },
-      asyncToolCallsExist: () => asyncCallsExist(t),
-      noteAsyncToolCall: () => {
-        t.mayHaveAsyncToolCalls = true;
-      },
       onRunSettled: (runId) => {
         if (t.destroying || !t.sqlReady) return;
-        // Async results the run's input carried are marked delivered (the sweep is the durable path; this is eager).
-        if (asyncCallsExist(t)) t.ctx.waitUntil(settleAsyncDeliveries(t, { sweep: false }).catch(() => {}));
         // The object stays resident while the agent's VM does (agent/maintenance.ts KEEP_RESIDENT_JOB).
         scheduleKeepResident(t);
         t.ensurePiEngine().harness.noteRunSettled();
@@ -362,6 +354,30 @@ export function ensureSql(t: Agent): void {
         created_at INTEGER NOT NULL,
         PRIMARY KEY (scope, step_key)
       );
+      CREATE TABLE IF NOT EXISTS workflow_waits (
+        wait_id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        call_id INTEGER,
+        kind TEXT NOT NULL,
+        tool_name TEXT,
+        status TEXT NOT NULL DEFAULT 'waiting',
+        is_slow INTEGER NOT NULL DEFAULT 0,
+        actor TEXT,
+        key_id TEXT,
+        prompt_json TEXT,
+        meta_json TEXT,
+        answer_json TEXT,
+        created_at INTEGER NOT NULL,
+        slow_at INTEGER,
+        next_poll_at INTEGER,
+        expires_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_wf_waits_wf ON workflow_waits(workflow_id, status);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_wf_waits_step ON workflow_waits(scope, step_key) WHERE status = 'waiting';
+      CREATE INDEX IF NOT EXISTS idx_wf_waits_due ON workflow_waits(status, expires_at);
       CREATE TABLE IF NOT EXISTS vm_session (
         branch TEXT PRIMARY KEY,
         vm_id TEXT NOT NULL,
@@ -376,9 +392,22 @@ export function ensureSql(t: Agent): void {
   t.ctx.storage.sql.exec(RUN_REPORT_SCHEMA);
   t.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
   t.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
-  // Async client tool calls (pi/async-tool-calls.ts). Created on every agent so an answer, a delivery or the
-  // maintenance sweep can read it whatever the agent's current flag says.
-  t.ctx.storage.sql.exec(ASYNC_TOOL_CALLS_DDL);
+  // Close any orphaned open rows from the retired #1820 async_tool_calls path on pre-existing DOs.
+  if (
+    t.ctx.storage.sql
+      .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'async_tool_calls' LIMIT 1`)
+      .toArray().length > 0
+  ) {
+    t.ctx.storage.sql.exec(
+      `UPDATE async_tool_calls
+          SET status = 'delivered',
+              closed_by = 'interrupt',
+              result_json = '{"answer":{"is_error":true,"error":"This tool call was stopped before it finished. Its outcome is unknown."}}',
+              updated_at = ?1
+        WHERE status = 'open'`,
+      Date.now(),
+    );
+  }
   // Standalone workflow tool calls (`task_id = 0`) live in isolate memory: clear rows left by a prior isolate
   // and revert any pi-task slot promotions interrupted mid-delivery.
   t.ctx.storage.sql.exec(`DELETE FROM delegate_slots WHERE task_id = 0`);
@@ -439,6 +468,10 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["resumed_at", "INTEGER"],
     // SHA-256 of the script; a reused idempotencyKey with other code is `409 idempotency_conflict` (agent/workflows.ts).
     ["code_hash", "TEXT"],
+    ["park_count", "INTEGER NOT NULL DEFAULT 0"],
+    ["attempt_epoch", "INTEGER NOT NULL DEFAULT 1"],
+    ["active_elapsed_ms", "INTEGER NOT NULL DEFAULT 0"],
+    ["prelude_hash", "TEXT"],
   ]);
   t.sqlReady = true;
   startAlarmJobs(t);
@@ -535,13 +568,6 @@ export function requireConfig(t: Agent): AgentConfig {
 export function writeConfig(t: Agent, cfg: AgentConfig): void {
   const now = Math.max(Date.now(), (t.cachedConfig?.updatedAt ?? 0) + 1);
   const normalized: AgentConfig = { ...cfg, engine: "pi", updatedAt: now };
-  // An async client tool call whose tool this config removes (or makes no longer a client tool) is closed: the model
-  // reads "stopped before it finished" on its next run. Whatever the flag says now: only rows decide.
-  if (asyncCallsExist(t)) {
-    const clientTools = new Set((normalized.tools ?? []).filter((tool) => tool.client && !tool.url).map((tool) => tool.name));
-    const removed = openCallToolNames(t.ctx.storage.sql).filter((name) => !clientTools.has(name));
-    if (removed.length > 0) closeOpenCalls(t.ctx.storage.sql, "tool_removed", removed, now);
-  }
   t.ctx.storage.sql.exec(
     `INSERT INTO config (id, config_json, updated_at, headers_sealed_by)
        VALUES (1, ?1, ?2, ?3)

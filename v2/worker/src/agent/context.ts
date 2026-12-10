@@ -76,7 +76,6 @@ export interface AgentInternals {
   parentNotifyDrain: Promise<void> | null;
   mayHaveParkedWaits: boolean;
   mayHaveParentNotifications: boolean;
-  mayHaveAsyncToolCalls: boolean;
   // Protected and private test-hook delegators kept on AgentDO:
   ensurePiEngine: Method<typeof storage.ensurePiEngine>;
   ensureSql: Method<typeof storage.ensureSql>;
