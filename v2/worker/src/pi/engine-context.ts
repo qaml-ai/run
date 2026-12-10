@@ -4,6 +4,7 @@ import type { BrowserSessionManager } from "../browser-session/engine.ts";
 import type { SkillRecord } from "../skills.ts";
 import type { PiAgentEngine, PiAgentHost } from "./agent-engine.ts";
 import type { TmpScratchEntry } from "./camelfs-env.ts";
+import type { DiscoveredMcpToolMeta } from "../lib/mcp-tasks.ts";
 import type { HumanInputRequiredEvent } from "./extensions.ts";
 import type { ActiveRunTracker } from "./engine-shared.ts";
 import type { PiHarnessHost } from "./harness-host.ts";
@@ -50,6 +51,7 @@ export interface EngineInternals {
   installedMcpFingerprint: string;
   /** The MCP server list the installed `camelrun-mcp` tools were discovered from (set even when discovery failed). */
   mcpToolsFingerprint: string;
+  readonly mcpToolMeta: Map<string, DiscoveredMcpToolMeta>;
   lastAppliedAgentConfigFp: string;
   readonly tmpEntries: Map<string, TmpScratchEntry>;
   readonly activeBillingWork: Set<Promise<unknown>>;

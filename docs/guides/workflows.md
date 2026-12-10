@@ -353,17 +353,49 @@ pause without billing active VM compute (`status: "parked"`) on both interactive
   `active_elapsed_ms`. Prior spend is preserved across parks without double-counting replayed steps from `step_cache`,
   and pausing `idle` on `pauseOnBudget` tears down the workflow VM until resumed.
 - **Wait TTL**: Human, approval, `client: true` tool, and durable timer waits support up to `30 d` (`24 h` default for
-  human, approval, and client waits).
+  human, approval, and client waits); MCP Task waits are capped at `24 h`.
 - **Return and error shapes**: `wf.tool("ask_human", ...)` always resolves with a structured object:
   `{ inputId, answered, answer?, approved?, declined?, expired?, message? }`. Tool approvals reject with `tool_denied`
   on decline; `client: true` tools reject with `client_tool_declined`; timed-out async webhooks and dropped WebSocket
   tools reject with `tool_timeout`; expired interactive waits reject with `input_expired`.
 - **Answering and notifications**: All waits appear on `record.waiting[]`; interactive waits also appear on
-  `workflowWaits[]` in `GET /v2/agents/:idOrKey/inputs` and Hosted MCP `list_inputs`. Respond to interactive waits via
+  `workflowWaits[]` in `GET /v2/agents/:idOrKey/inputs` (excluding background-polling `mcp_task` waits until `status` is
+  `input_required`) and Hosted MCP `list_inputs`. Respond to interactive waits via
   `POST /v2/agents/:idOrKey/inputs/:inputId` or Hosted MCP `answer_input` (`inputId` or `waitId`, plus `actor` when
   started with one). Webhooks configured with `notify.webhook` receive `task.input_required` once per interactive
-  parked wait, and resume checks re-validate caller scopes and runtime prelude compatibility
-  (`workflow_runtime_incompatible`, `workflow_auth_revoked`).
+  parked wait (and once per distinct `inputRequests` key on `mcp_task` waits), and resume checks re-validate caller
+  scopes and runtime prelude compatibility (`workflow_runtime_incompatible`, `workflow_auth_revoked`).
+
+### MCP Tasks (`io.modelcontextprotocol/tasks`, spec 2026-07-28)
+
+Background workflows (`wait: false`) automatically negotiate the MCP `io.modelcontextprotocol/tasks` extension
+before sending `tools/call` whenever both the server (via `initialize` capabilities or `server/discover`) and tool
+(`execution.taskSupport !== "forbidden"`) support it:
+
+- **Pre-send negotiation (no mid-flight upgrade)**: Task capability is declared on the initial `tools/call` request
+  only for parked-capable background workflows. Non-Tasks servers run normal synchronous `tools/call` without task
+  metadata; tools with `execution.taskSupport: "required"` in non-parkable sync/foreground contexts fail immediately
+  with `409 mcp_task_unsupported`.
+- **$0 Durable polling & exactly-once create**: `step_cache` records an in-flight create marker before `tools/call`
+  and persists the `workflow_waits` row as soon as `CreateTaskResult` arrives. If interrupted before a `taskId` is
+  recorded, creation fails closed with `409 workflow_step_interrupted` unless the tool is listed in the server's
+  `idempotentTools` or `readOnlyTools`. Parked tasks release active VM time (`status: "parked"`, `kind: "mcp_task"`).
+  Scheduled Durable Object alarms batch up to 32 concurrent polled MCP tasks per agent (`6` in flight at once), sending
+  `tasks/get` with `Mcp-Name: <taskId>`, `Mcp-Method: tasks/get`, freshly opened server headers, and proactive OAuth /
+  WAG token refresh (`403 mcp_auth_expired` on terminal expiration).
+- **Mid-task input requests (`task.input_required`)**: When a polled task enters `status: "input_required"` with
+  `elicitation/create` (`form` or `url`) or `agent-runtime/approval` entries in `inputRequests`, the wait surfaces in
+  `record.waiting[]`, `GET /v2/agents/:idOrKey/inputs` (`workflowWaits[]`), Hosted MCP `list_inputs`, and webhook
+  `task.input_required`. Answering via `POST /v2/agents/:idOrKey/inputs/:waitId` or Hosted MCP `answer_input` submits
+  `tasks/update` and resumes alarm polling (calling `answer_input` while `status: "working"` returns
+  `409 task_running`). Unsupported `inputRequests` methods cancel the remote task and fail with
+  `422 mcp_task_input_unsupported`.
+- **Cancellation and structured errors**: Cancelling the workflow (`POST .../cancel` or Hosted MCP `task_cancel`) or
+  expiring the wait TTL (capped at 24 h) sends cooperative `tasks/cancel`. Failures surface structured error codes on
+  step rejection and workflow failure: `mcp_tool_error` (`isError: true`), `mcp_task_failed`, `mcp_task_cancelled`,
+  `mcp_task_expired`, `mcp_task_poll_failed`, `mcp_task_protocol_error`, `mcp_task_result_too_large`,
+  `mcp_auth_expired`, `mcp_task_unsupported`, `mcp_task_input_unsupported`, `mcp_task_limit_exceeded` (over 32
+  concurrent polled tasks), and `workflow_step_interrupted`.
 
 ## From the agent: `run_workflow`, `get_workflow`, `stop_workflow`
 

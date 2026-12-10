@@ -57,11 +57,20 @@ export function isInteractiveWaitKind(kind: WorkflowWaitKind): boolean {
   return kind === "human" || kind === "approval" || kind === "client_tool";
 }
 
-export function isInteractiveWorkflowWait(wait: { kind: WorkflowWaitKind; prompt?: Record<string, unknown> }): boolean {
+export function isInteractiveWorkflowWait(wait: {
+  kind: WorkflowWaitKind;
+  prompt?: Record<string, unknown>;
+  mcpTask?: { status?: string };
+}): boolean {
+  if (wait.kind === "mcp_task") {
+    return wait.mcpTask?.status === "input_required" || wait.prompt !== undefined;
+  }
   return isInteractiveWaitKind(wait.kind) && !(wait.kind === "client_tool" && wait.prompt?.wsTool === true);
 }
 
-export function hasInteractiveWait(waits?: ReadonlyArray<{ kind: WorkflowWaitKind; prompt?: Record<string, unknown> }>): boolean {
+export function hasInteractiveWait(
+  waits?: ReadonlyArray<{ kind: WorkflowWaitKind; prompt?: Record<string, unknown>; mcpTask?: { status?: string } }>,
+): boolean {
   return Boolean(waits?.some(isInteractiveWorkflowWait));
 }
 
@@ -93,16 +102,81 @@ export function isOwnerMutatingTool(
   return false;
 }
 
-export type WorkflowWaitKind =
-  | "human"
-  | "approval"
-  | "client_tool"
-  | "mcp_task"
-  | "webhook_callback"
-  | "child_run"
-  | "timer"
-  | "slow_call";
+export const MCP_TASKS_EXTENSION_ID = "io.modelcontextprotocol/tasks";
+export const WF_MAX_CONCURRENT_MCP_TASKS = 32;
+export const WF_MCP_TASK_DEFAULT_TTL_MS = 24 * 60 * 60 * 1000; // 24 h
+export const WF_MCP_TASK_MAX_TTL_MS = 24 * 60 * 60 * 1000; // 24 h
+export const WF_MCP_TASK_DEFAULT_POLL_MS = 5_000;
+export const WF_MCP_TASK_MIN_POLL_MS = 1_000;
+export const WF_MCP_TASK_MAX_POLL_MS = 60_000;
+export const WF_MCP_TASK_MAX_ERROR_BACKOFF_MS = 5 * 60 * 1000; // 5 min
 
+export const WORKFLOW_WAIT_KINDS = [
+  "human",
+  "approval",
+  "client_tool",
+  "mcp_task",
+  "webhook_callback",
+  "child_run",
+  "timer",
+  "slow_call",
+] as const;
+
+export type WorkflowWaitKind = (typeof WORKFLOW_WAIT_KINDS)[number];
+
+export type McpToolTaskSupport = "forbidden" | "optional" | "required";
+
+export interface McpTaskNegotiationInput {
+  serverSupportsTasks: boolean;
+  toolTaskSupport?: McpToolTaskSupport;
+  callerCanPark: boolean;
+}
+
+export type McpTaskNegotiationDecision =
+  | { mode: "task_augmented" }
+  | { mode: "standard" }
+  | { mode: "reject_unsupported"; code: "mcp_task_unsupported"; message: string };
+
+/**
+ * Pre-send MCP Tasks negotiation (spec 2026-07-28, B-M3): decide BEFORE sending `tools/call`
+ * whether to attach the `io.modelcontextprotocol/tasks` client capability. Never upgrades a
+ * non-task call mid-flight.
+ */
+export function decideMcpTaskAugmentation(input: McpTaskNegotiationInput): McpTaskNegotiationDecision {
+  if (!input.serverSupportsTasks || input.toolTaskSupport === "forbidden") {
+    return { mode: "standard" };
+  }
+  if (!input.callerCanPark) {
+    if (input.toolTaskSupport === "required") {
+      return {
+        mode: "reject_unsupported",
+        code: "mcp_task_unsupported",
+        message: "This MCP tool requires asynchronous task execution (run in a background workflow with wait: false)",
+      };
+    }
+    return { mode: "standard" };
+  }
+  return { mode: "task_augmented" };
+}
+
+/** Bound an MCP Task's TTL by 24 h (falls back to 24 h when null/absent; >= 50 ms for tests). */
+export function normalizeMcpTaskTtlMs(serverTtlMs: unknown): number {
+  if (serverTtlMs === null || serverTtlMs === undefined) {
+    return WF_MCP_TASK_DEFAULT_TTL_MS;
+  }
+  if (typeof serverTtlMs === "number" && Number.isFinite(serverTtlMs) && serverTtlMs > 0) {
+    return Math.min(Math.max(50, Math.round(serverTtlMs)), WF_MCP_TASK_MAX_TTL_MS);
+  }
+  return WF_MCP_TASK_DEFAULT_TTL_MS;
+}
+
+/** Clamp server-advised `pollIntervalMs` into [1 s, 60 s] (default 5 s). */
+export function clampMcpTaskPollIntervalMs(pollIntervalMs: unknown): number {
+  if (typeof pollIntervalMs === "number" && Number.isFinite(pollIntervalMs) && pollIntervalMs > 0) {
+    return Math.min(Math.max(WF_MCP_TASK_MIN_POLL_MS, Math.round(pollIntervalMs)), WF_MCP_TASK_MAX_POLL_MS);
+  }
+  return WF_MCP_TASK_DEFAULT_POLL_MS;
+}
 /**
  * Normalize an `ask_human` / interactive wait TTL (`timeoutSeconds`): defaults to 24 h, capped at 30 d.
  * Allows sub-second finite values (>= 50 ms) for deterministic tests.

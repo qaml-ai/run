@@ -1398,12 +1398,14 @@ export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Prom
   // earlier tools, and one whose discovery now fails simply has no tools this run (with the run_warning below).
   if (mcpFp !== t.mcpToolsFingerprint) {
     t.registry.install(defineExtension({ name: "camelrun-mcp", tools: [] }));
+    t.mcpToolMeta.clear();
     t.mcpToolsFingerprint = mcpFp;
     t.installedMcpFingerprint = "";
   }
   if ((cfg.mcpServers ?? []).length > 0) {
     let hadDiscoveryError = false;
     const unreachable: Array<{ name: string; error: string; code?: string }> = [];
+    let discoveredMeta: import("../lib/mcp-tasks.ts").DiscoveredMcpToolMeta[] = [];
     const mcpExt = await createCamelRunMcpExtension({
       env: t.host.env,
       agent: cfg,
@@ -1432,6 +1434,9 @@ export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Prom
         // A vault `wag` server whose token could not be had keeps its own name (credentials/wag-exchange.ts).
         const wagCode = wagErrorCodeOf(error);
         unreachable.push({ name, error: scrubProviderError(error instanceof Error ? error.message : String(error), 400), ...(wagCode ? { code: wagCode } : {}) });
+      },
+      onToolsDiscovered: (metas) => {
+        discoveredMeta = metas;
       },
       deferByDefault,
     });
@@ -1470,12 +1475,17 @@ export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Prom
       t.registry.snapshot().extension("camelrun-mcp")?.tools?.length ?? 0;
     if (!hadDiscoveryError || (mcpExt.tools?.length ?? 0) > 0 || existingToolsCount === 0) {
       t.registry.install(applyCodemodeCallers(mcpExt));
+      t.mcpToolMeta.clear();
+      for (const meta of discoveredMeta) {
+        t.mcpToolMeta.set(meta.qualifiedName, meta);
+      }
     }
     if (!hadDiscoveryError) {
       t.installedMcpFingerprint = mcpFp;
     }
   } else {
     t.registry.install(defineExtension({ name: "camelrun-mcp", tools: [] }));
+    t.mcpToolMeta.clear();
     t.installedMcpFingerprint = mcpFp;
   }
 }

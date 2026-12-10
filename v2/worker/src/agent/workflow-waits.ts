@@ -7,6 +7,7 @@ import type { Agent } from "./context.ts";
 import { nextBoundary } from "../lib/alarm-jobs.ts";
 import {
   isInteractiveWaitKind,
+  WF_MAX_CONCURRENT_MCP_TASKS,
   WF_MAX_PARKS,
   WF_MAX_PARKED_PER_AGENT,
   WF_PRELOAD_INLINE_MAX_BYTES,
@@ -17,6 +18,16 @@ import { apiError } from "../lib/error-codes.ts";
 import { inTransaction, queueWorkflowInputRequiredOutbox } from "../lib/workflow-notify.ts";
 import { MAX_PARKED_RESULT_BYTES } from "../pi/custom-tool-parks.ts";
 import { ApiError } from "../types.ts";
+import {
+  answerMcpTaskInputWait,
+  cancelMcpTasksBestEffort,
+  extractMcpCancelTargetsFromRows,
+  scheduleMcpTaskPollAlarmSync,
+  toMcpTaskSummary,
+  type McpTaskCancelTarget,
+  type WorkflowMcpTaskMeta,
+  type WorkflowMcpTaskSummary,
+} from "./workflow-mcp-tasks.ts";
 import {
   isWorkflowCtrlEnvelope,
   isWorkflowErrorEnvelope,
@@ -75,9 +86,11 @@ export interface WorkflowWaitMeta {
     | "client_tool"
     | "ws_tool"
     | "webhook_callback"
-    | "timer";
+    | "timer"
+    | "mcp_task";
   mcpCheckpoint?: Record<string, unknown>;
   mcpInput?: Record<string, unknown>;
+  mcpTask?: WorkflowMcpTaskMeta;
   socket?: string;
   tool?: string;
   startedAt?: number;
@@ -116,6 +129,7 @@ export interface WorkflowWaitRecord {
   status: "waiting" | "resolved" | "expired" | "cancelled";
   actor?: string;
   prompt?: Record<string, unknown>;
+  mcpTask?: WorkflowMcpTaskSummary;
   createdAt: number;
   expiresAt: number;
   resolvedAt?: number | null;
@@ -149,6 +163,7 @@ export interface ParkedWaitSpec {
   prompt?: Record<string, unknown>;
   meta?: WorkflowWaitMeta;
   expiresAt: number;
+  nextPollAt?: number | null;
   emitInputRequiredOutbox: boolean;
   priorWaitId?: string;
 }
@@ -674,6 +689,18 @@ export function getLiveAttempt(t: Agent, workflowId: string): LiveWorkflowAttemp
   return liveAttempts.get(t)?.get(workflowId);
 }
 
+export function countPendingMcpTaskParks(t: Agent): number {
+  let count = 0;
+  for (const wfId of t.activeWorkflows) {
+    const attempt = getLiveAttempt(t, wfId);
+    if (!attempt || attempt.parked || attempt.finished) continue;
+    for (const spec of attempt.pendingParks.values()) {
+      if (spec.kind === "mcp_task" && !readWorkflowWait(t, spec.waitId)) count++;
+    }
+  }
+  return count;
+}
+
 export function deleteLiveAttemptIfMatch(t: Agent, attempt: LiveWorkflowAttempt): void {
   const map = liveAttempts.get(t);
   if (map?.get(attempt.workflowId) === attempt) {
@@ -767,6 +794,7 @@ const WAIT_META_SOURCES = new Set<string>([
   "ws_tool",
   "webhook_callback",
   "timer",
+  "mcp_task",
 ]);
 
 export function parseWaitMeta(raw: string | null | undefined): WorkflowWaitMeta | undefined {
@@ -807,18 +835,21 @@ export function readStepCacheRaw(t: Agent, scope: string, stepKey: string): stri
 
 function toWaitSummary(row: WorkflowWaitRow): WorkflowWaitSummary {
   const prompt = parseJsonObject(row.prompt_json);
+  const mcpTask = row.kind === "mcp_task" ? toMcpTaskSummary(row) : undefined;
   return {
     waitId: row.wait_id,
     kind: row.kind,
     stepKey: row.step_key,
     ...(row.tool_name ? { toolName: row.tool_name } : {}),
     ...(prompt ? { prompt } : {}),
+    ...(mcpTask ? { mcpTask } : {}),
     expiresAt: row.expires_at,
   };
 }
 
 function toWaitRecord(row: WorkflowWaitRow): WorkflowWaitRecord {
   const prompt = parseJsonObject(row.prompt_json);
+  const mcpTask = row.kind === "mcp_task" ? toMcpTaskSummary(row) : undefined;
   return {
     waitId: row.wait_id,
     workflowId: row.workflow_id,
@@ -828,6 +859,7 @@ function toWaitRecord(row: WorkflowWaitRow): WorkflowWaitRecord {
     status: row.status,
     ...(row.actor ? { actor: row.actor } : {}),
     ...(prompt ? { prompt } : {}),
+    ...(mcpTask ? { mcpTask } : {}),
     createdAt: row.created_at,
     expiresAt: row.expires_at,
     resolvedAt: row.resolved_at,
@@ -851,8 +883,11 @@ export function hasInteractiveWaitingRowTx(t: Agent, workflowId: string): boolea
         `SELECT 1 FROM workflow_waits
           WHERE workflow_id = ?1
             AND status = 'waiting'
-            AND kind IN ('human', 'approval', 'client_tool')
-            AND COALESCE(json_extract(meta_json, '$.source'), '') != 'ws_tool'
+            AND (
+              (kind IN ('human', 'approval', 'client_tool')
+                AND COALESCE(json_extract(meta_json, '$.source'), '') != 'ws_tool')
+              OR (kind = 'mcp_task' AND prompt_json IS NOT NULL)
+            )
           LIMIT 1`,
         workflowId,
       )
@@ -881,43 +916,277 @@ export function getWorkflowWaits(
   opts?: {
     workflowId?: string;
     status?: "waiting" | "resolved" | "expired" | "cancelled";
+    kind?: WorkflowWaitKind;
     interactiveOnly?: boolean;
+    inputOnly?: boolean;
   },
 ): WorkflowWaitRecord[] {
   t.ensureSql();
   const status = opts?.status ?? "waiting";
-  const rows = opts?.workflowId
+  const clauses: string[] = ["status = ?"];
+  const params: SqlStorageValue[] = [status];
+  if (opts?.workflowId) {
+    clauses.push("workflow_id = ?");
+    params.push(opts.workflowId);
+  }
+  if (opts?.kind) {
+    clauses.push("kind = ?");
+    params.push(opts.kind);
+  }
+  const rows = t.ctx.storage.sql
+    .exec<WorkflowWaitRow>(
+      `SELECT * FROM workflow_waits WHERE ${clauses.join(" AND ")} ORDER BY created_at ASC, rowid ASC`,
+      ...params,
+    )
+    .toArray();
+  const filtered =
+    opts?.interactiveOnly || opts?.inputOnly
+      ? rows.filter(
+          (row) =>
+            (isInteractiveWaitKind(row.kind) && parseWaitMeta(row.meta_json)?.source !== "ws_tool") ||
+            (row.kind === "mcp_task" && row.prompt_json !== null),
+        )
+      : rows;
+  return filtered.map(toWaitRecord);
+}
+
+export function listWaitingMcpTasksTx(t: Agent, workflowId?: string): McpTaskCancelTarget[] {
+  const rows = workflowId
     ? t.ctx.storage.sql
-        .exec<WorkflowWaitRow>(
-          `SELECT * FROM workflow_waits WHERE workflow_id = ?1 AND status = ?2 ORDER BY created_at ASC, rowid ASC`,
-          opts.workflowId,
-          status,
+        .exec<Pick<WorkflowWaitRow, "kind" | "meta_json">>(
+          `SELECT kind, meta_json FROM workflow_waits WHERE workflow_id = ?1 AND status = 'waiting' AND kind = 'mcp_task'`,
+          workflowId,
         )
         .toArray()
     : t.ctx.storage.sql
-        .exec<WorkflowWaitRow>(
-          `SELECT * FROM workflow_waits WHERE status = ?1 ORDER BY created_at ASC, rowid ASC`,
-          status,
+        .exec<Pick<WorkflowWaitRow, "kind" | "meta_json">>(
+          `SELECT kind, meta_json FROM workflow_waits WHERE status = 'waiting' AND kind = 'mcp_task'`,
         )
         .toArray();
-  const filtered = opts?.interactiveOnly
-    ? rows.filter((row) => isInteractiveWaitKind(row.kind) && parseWaitMeta(row.meta_json)?.source !== "ws_tool")
-    : rows;
-  return filtered.map(toWaitRecord);
+  return extractMcpCancelTargetsFromRows(rows);
 }
 
 export function cancelOpenWorkflowWaitsTx(t: Agent, workflowId: string, now = Date.now()): number {
   const res = t.ctx.storage.sql.exec(
     `UPDATE workflow_waits
-        SET status = 'cancelled', resolved_at = ?2
+        SET status = 'cancelled', resolved_at = ?2, next_poll_at = NULL
       WHERE workflow_id = ?1 AND status = 'waiting'`,
     workflowId,
     now,
   );
   if (res.rowsWritten > 0) {
     scheduleWorkflowWaitExpiryAlarmSync(t);
+    scheduleMcpTaskPollAlarmSync(t);
   }
   return res.rowsWritten;
+}
+
+export function cancelWorkflowWaitsByIdsTx(
+  t: Agent,
+  waitIds: readonly string[],
+  scope: string,
+  stepKeys: readonly string[],
+  now = Date.now(),
+): void {
+  let changed = false;
+  inTransaction(t, () => {
+    for (let i = 0; i < waitIds.length; i++) {
+      const waitId = waitIds[i]!;
+      const upd = t.ctx.storage.sql.exec(
+        `UPDATE workflow_waits
+            SET status = 'cancelled', resolved_at = ?2, next_poll_at = NULL
+          WHERE wait_id = ?1 AND status = 'waiting'`,
+        waitId,
+        now,
+      );
+      if (upd.rowsWritten > 0) changed = true;
+      const stepKey = stepKeys[i];
+      if (stepKey) {
+        t.ctx.storage.sql.exec(
+          `DELETE FROM step_cache
+            WHERE scope = ?1 AND step_key = ?2
+              AND json_extract(result_json, '$.__camelrun_wf_inflight_v1__') = 1
+              AND json_extract(result_json, '$.waitId') = ?3`,
+          scope,
+          stepKey,
+          waitId,
+        );
+      }
+    }
+    if (changed) {
+      scheduleWorkflowWaitExpiryAlarmSync(t);
+      scheduleMcpTaskPollAlarmSync(t);
+    }
+  });
+}
+
+function writeWaitAndInflightTx(
+  t: Agent,
+  attempt: LiveWorkflowAttempt,
+  w: ParkedWaitSpec,
+  now: number,
+  allowResumeOrInflightOverwrite = false,
+): boolean {
+  const existing = readWorkflowWait(t, w.waitId);
+  let insertedWait = false;
+  if (!existing) {
+    const ins = t.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO workflow_waits (
+         wait_id, workflow_id, scope, step_key, call_id, kind, tool_name, status, is_slow,
+         actor, key_id, prompt_json, meta_json, created_at, next_poll_at, expires_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'waiting', 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14)`,
+      w.waitId,
+      attempt.workflowId,
+      attempt.scope,
+      w.stepKey,
+      w.callId,
+      w.kind,
+      w.toolName ?? null,
+      w.actor ?? null,
+      w.keyId ?? null,
+      w.prompt ? JSON.stringify(w.prompt) : null,
+      w.meta ? JSON.stringify(w.meta) : null,
+      now,
+      w.nextPollAt ?? null,
+      w.expiresAt,
+    );
+    insertedWait = ins.rowsWritten > 0;
+  } else if (existing.call_id === null && w.callId !== null) {
+    t.ctx.storage.sql.exec(
+      `UPDATE workflow_waits SET call_id = ?2 WHERE wait_id = ?1 AND call_id IS NULL`,
+      w.waitId,
+      w.callId,
+    );
+  }
+
+  const inflightJson = JSON.stringify({
+    [WF_INFLIGHT_ENVELOPE_KEY]: true,
+    kind: w.kind,
+    waitId: w.waitId,
+    workflowId: attempt.workflowId,
+    startedAt: now,
+  } satisfies WorkflowInflightEnvelope);
+
+  if (w.priorWaitId) {
+    t.ctx.storage.sql.exec(
+      `INSERT INTO step_cache (scope, step_key, result_json, created_at, call_id, delivery_seq, delivered_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
+         ON CONFLICT(scope, step_key) DO UPDATE SET
+           result_json = excluded.result_json,
+           created_at = excluded.created_at,
+           call_id = excluded.call_id,
+           delivery_seq = NULL,
+           delivered_at = NULL
+         WHERE (json_extract(step_cache.result_json, '$.__camelrun_wf_resume_tool_v1__') = 1
+                AND json_extract(step_cache.result_json, '$.waitId') = ?6)
+            OR (json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1
+                AND json_extract(step_cache.result_json, '$.waitId') IS NULL)`,
+      attempt.scope,
+      w.stepKey,
+      inflightJson,
+      now,
+      w.callId,
+      w.priorWaitId,
+    );
+  } else {
+    t.ctx.storage.sql.exec(
+      allowResumeOrInflightOverwrite
+        ? `INSERT INTO step_cache (scope, step_key, result_json, created_at, call_id, delivery_seq, delivered_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
+             ON CONFLICT(scope, step_key) DO UPDATE SET
+               result_json = excluded.result_json,
+               created_at = excluded.created_at,
+               call_id = excluded.call_id,
+               delivery_seq = NULL,
+               delivered_at = NULL
+             WHERE json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1
+                OR json_extract(step_cache.result_json, '$.__camelrun_wf_resume_tool_v1__') = 1`
+        : `INSERT INTO step_cache (scope, step_key, result_json, created_at, call_id, delivery_seq, delivered_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
+             ON CONFLICT(scope, step_key) DO UPDATE SET
+               result_json = excluded.result_json,
+               created_at = excluded.created_at,
+               call_id = excluded.call_id,
+               delivery_seq = NULL,
+               delivered_at = NULL
+             WHERE json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1
+               AND json_extract(step_cache.result_json, '$.waitId') IS NULL`,
+      attempt.scope,
+      w.stepKey,
+      inflightJson,
+      now,
+      w.callId,
+    );
+  }
+  attempt.stepCache?.noteExternalWrite(w.stepKey, inflightJson);
+
+  if (w.emitInputRequiredOutbox && insertedWait) {
+    const eventSuffix = w.meta?.source === "mcp_task" ? w.meta.mcpTask?.pendingInputKey : undefined;
+    if (
+      queueWorkflowInputRequiredOutbox(
+        t,
+        attempt.workflowId,
+        {
+          waitId: w.waitId,
+          kind: w.kind,
+          toolName: w.toolName ?? null,
+          prompt: w.prompt ?? null,
+          expiresAt: w.expiresAt,
+        },
+        eventSuffix ? { eventSuffix } : undefined,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Eagerly persist an MCP Task wait row + `step_cache` inflight envelope (`waitId`) and arm polling
+ * alarms immediately upon `CreateTaskResult` (Blocker 1: prevents duplicate create or orphaned remote
+ * tasks if eviction occurs before the park barrier commits).
+ */
+export function persistMcpTaskWaitTx(
+  t: Agent,
+  attempt: LiveWorkflowAttempt,
+  spec: ParkedWaitSpec,
+): { persisted: boolean; queuedOutbox: boolean } {
+  if (!isAttemptEpochCurrent(t, attempt)) {
+    return { persisted: false, queuedOutbox: false };
+  }
+  let persisted = false;
+  let queuedOutbox = false;
+  const now = Date.now();
+  inTransaction(t, () => {
+    const wfRow = t.ctx.storage.sql
+      .exec<{ status: string; attempt_epoch: number | null }>(
+        `SELECT status, attempt_epoch FROM workflow_runs WHERE id = ?1 LIMIT 1`,
+        attempt.workflowId,
+      )
+      .toArray()[0];
+    if (!wfRow || wfRow.status !== "running" || Number(wfRow.attempt_epoch ?? 1) !== attempt.epoch) {
+      return;
+    }
+    const mcpWaitingRow = t.ctx.storage.sql
+      .exec<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM workflow_waits WHERE status = 'waiting' AND kind = 'mcp_task'`,
+      )
+      .one();
+    if (Number(mcpWaitingRow?.cnt ?? 0) >= WF_MAX_CONCURRENT_MCP_TASKS) {
+      throw apiError(
+        "mcp_task_limit_exceeded",
+        `Agent has reached the limit of ${WF_MAX_CONCURRENT_MCP_TASKS} concurrent polled MCP tasks`,
+      );
+    }
+    if (writeWaitAndInflightTx(t, attempt, spec, now, true)) {
+      queuedOutbox = true;
+    }
+    scheduleWorkflowWaitExpiryAlarmSync(t);
+    scheduleMcpTaskPollAlarmSync(t);
+    persisted = true;
+  });
+  return { persisted, queuedOutbox };
 }
 
 export function outcomeToStepCacheJson(waitId: string, outcome: WaitOutcome): string {
@@ -1076,100 +1345,24 @@ export function parkWorkflowTx(
       );
     }
 
+    const newMcpCount = resolvedWaits.filter((w) => w.kind === "mcp_task" && !readWorkflowWait(t, w.waitId)).length;
+    if (newMcpCount > 0) {
+      const mcpWaitingRow = t.ctx.storage.sql
+        .exec<{ cnt: number }>(
+          `SELECT COUNT(*) AS cnt FROM workflow_waits WHERE status = 'waiting' AND kind = 'mcp_task'`,
+        )
+        .one();
+      if (Number(mcpWaitingRow?.cnt ?? 0) + newMcpCount > WF_MAX_CONCURRENT_MCP_TASKS) {
+        throw apiError(
+          "mcp_task_limit_exceeded",
+          `Agent has reached the limit of ${WF_MAX_CONCURRENT_MCP_TASKS} concurrent polled MCP tasks`,
+        );
+      }
+    }
+
     for (const w of resolvedWaits) {
-      const existing = readWorkflowWait(t, w.waitId);
-      let insertedWait = false;
-      if (!existing) {
-        const ins = t.ctx.storage.sql.exec(
-          `INSERT OR IGNORE INTO workflow_waits (
-             wait_id, workflow_id, scope, step_key, call_id, kind, tool_name, status, is_slow,
-             actor, key_id, prompt_json, meta_json, created_at, expires_at
-           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'waiting', 0, ?8, ?9, ?10, ?11, ?12, ?13)`,
-          w.waitId,
-          attempt.workflowId,
-          attempt.scope,
-          w.stepKey,
-          w.callId,
-          w.kind,
-          w.toolName ?? null,
-          w.actor ?? null,
-          w.keyId ?? null,
-          w.prompt ? JSON.stringify(w.prompt) : null,
-          w.meta ? JSON.stringify(w.meta) : null,
-          now,
-          w.expiresAt,
-        );
-        insertedWait = ins.rowsWritten > 0;
-      } else if (existing.call_id === null && w.callId !== null) {
-        t.ctx.storage.sql.exec(
-          `UPDATE workflow_waits SET call_id = ?2 WHERE wait_id = ?1 AND call_id IS NULL`,
-          w.waitId,
-          w.callId,
-        );
-      }
-
-      const inflightJson = JSON.stringify({
-        [WF_INFLIGHT_ENVELOPE_KEY]: true,
-        kind: w.kind,
-        waitId: w.waitId,
-        workflowId: attempt.workflowId,
-        startedAt: now,
-      } satisfies WorkflowInflightEnvelope);
-
-      if (w.priorWaitId) {
-        t.ctx.storage.sql.exec(
-          `INSERT INTO step_cache (scope, step_key, result_json, created_at, call_id, delivery_seq, delivered_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
-             ON CONFLICT(scope, step_key) DO UPDATE SET
-               result_json = excluded.result_json,
-               created_at = excluded.created_at,
-               call_id = excluded.call_id,
-               delivery_seq = NULL,
-               delivered_at = NULL
-             WHERE (json_extract(step_cache.result_json, '$.__camelrun_wf_resume_tool_v1__') = 1
-                    AND json_extract(step_cache.result_json, '$.waitId') = ?6)
-                OR (json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1
-                    AND json_extract(step_cache.result_json, '$.waitId') IS NULL)`,
-          attempt.scope,
-          w.stepKey,
-          inflightJson,
-          now,
-          w.callId,
-          w.priorWaitId,
-        );
-      } else {
-        t.ctx.storage.sql.exec(
-          `INSERT INTO step_cache (scope, step_key, result_json, created_at, call_id, delivery_seq, delivered_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
-             ON CONFLICT(scope, step_key) DO UPDATE SET
-               result_json = excluded.result_json,
-               created_at = excluded.created_at,
-               call_id = excluded.call_id,
-               delivery_seq = NULL,
-               delivered_at = NULL
-             WHERE json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1
-               AND json_extract(step_cache.result_json, '$.waitId') IS NULL`,
-          attempt.scope,
-          w.stepKey,
-          inflightJson,
-          now,
-          w.callId,
-        );
-      }
-      attempt.stepCache?.noteExternalWrite(w.stepKey, inflightJson);
-
-      if (w.emitInputRequiredOutbox && insertedWait) {
-        if (
-          queueWorkflowInputRequiredOutbox(t, attempt.workflowId, {
-            waitId: w.waitId,
-            kind: w.kind,
-            toolName: w.toolName ?? null,
-            prompt: w.prompt ?? null,
-            expiresAt: w.expiresAt,
-          })
-        ) {
-          queuedOutbox = true;
-        }
+      if (writeWaitAndInflightTx(t, attempt, w, now)) {
+        queuedOutbox = true;
       }
     }
 
@@ -1196,6 +1389,7 @@ export function parkWorkflowTx(
     attempt.persistCtrlStateTx?.();
     cancelWorkflowActiveJobIfIdle(t);
     scheduleWorkflowWaitExpiryAlarmSync(t);
+    scheduleMcpTaskPollAlarmSync(t);
     committed = true;
   });
 
@@ -1285,8 +1479,8 @@ function settleWorkflowWaitTx(
 
   const upd = t.ctx.storage.sql.exec(
     nextStatus === "resolved"
-      ? `UPDATE workflow_waits SET status = 'resolved', resolved_at = ?2, answer_json = ?3 WHERE wait_id = ?1 AND status = 'waiting'`
-      : `UPDATE workflow_waits SET status = 'expired', resolved_at = ?2 WHERE wait_id = ?1 AND status = 'waiting'`,
+      ? `UPDATE workflow_waits SET status = 'resolved', resolved_at = ?2, next_poll_at = NULL, answer_json = ?3 WHERE wait_id = ?1 AND status = 'waiting'`
+      : `UPDATE workflow_waits SET status = 'expired', resolved_at = ?2, next_poll_at = NULL WHERE wait_id = ?1 AND status = 'waiting'`,
     ...(nextStatus === "resolved" ? [waitId, now, options.answerJson ?? null] : [waitId, now]),
   );
   if (upd.rowsWritten === 0) {
@@ -1319,6 +1513,7 @@ function settleWorkflowWaitTx(
 
   if (!options.deferExpiryAlarm) {
     scheduleWorkflowWaitExpiryAlarmSync(t);
+    scheduleMcpTaskPollAlarmSync(t);
   }
 
   const wf = t.ctx.storage.sql
@@ -1470,6 +1665,37 @@ export function buildTimerResolvedOutcome(row: WorkflowWaitRow, now = Date.now()
 
 export function buildExpiredWaitOutcome(row: WorkflowWaitRow): WaitOutcome {
   const meta = parseWaitMeta(row.meta_json);
+  if (row.kind === "mcp_task") {
+    const mt = meta?.mcpTask;
+    const taskId = mt?.taskId;
+    const toolName = row.tool_name ?? mt?.remoteName ?? "mcp_tool";
+    if (mt && mt.consecutivePollErrors > 0) {
+      return {
+        kind: "error",
+        code: "mcp_task_poll_failed",
+        message: `Polling MCP task '${taskId ?? row.wait_id}' for tool '${toolName}' failed after ${mt.consecutivePollErrors} consecutive attempt(s)${mt.lastPollError ? `: ${mt.lastPollError}` : ""}`,
+        properties: {
+          error: "mcp_task_poll_failed",
+          code: "mcp_task_poll_failed",
+          tool: toolName,
+          ...(taskId ? { taskId } : {}),
+          attempts: mt.consecutivePollErrors,
+          ...(mt.lastPollError ? { lastPollError: mt.lastPollError } : {}),
+        },
+      };
+    }
+    return {
+      kind: "error",
+      code: "mcp_task_expired",
+      message: `MCP task '${taskId ?? row.wait_id}' for tool '${toolName}' expired before completion`,
+      properties: {
+        error: "mcp_task_expired",
+        code: "mcp_task_expired",
+        tool: toolName,
+        ...(taskId ? { taskId } : {}),
+      },
+    };
+  }
   if (meta?.source === "ask_human" || (!meta && row.kind === "human")) {
     return {
       kind: "value",
@@ -1544,8 +1770,18 @@ export async function expireWorkflowWait(
   waitId: string,
   wakeWorkflow?: WorkflowWakeLauncher,
 ): Promise<boolean> {
-  const res = inTransaction(t, () => expireWorkflowWaitTx(t, waitId, Date.now()));
+  let cancelTargets: McpTaskCancelTarget[] = [];
+  const res = inTransaction(t, () => {
+    const existing = readWorkflowWait(t, waitId);
+    if (existing && existing.status === "waiting") {
+      cancelTargets = extractMcpCancelTargetsFromRows([existing]);
+    }
+    return expireWorkflowWaitTx(t, waitId, Date.now());
+  });
   if (!res.expired) return false;
+  if (cancelTargets.length > 0) {
+    t.ctx.waitUntil(cancelMcpTasksBestEffort(t, cancelTargets).catch(() => {}));
+  }
   const wakePromise = res.workflowId && wakeWorkflow ? wakeWorkflow(t, res.workflowId) : undefined;
   if (res.liveTarget) {
     deliverLiveWaitTarget(waitId, res.liveTarget);
@@ -1562,19 +1798,23 @@ export async function expireDueWorkflowWaits(
   if (t.destroying || !t.sqlReady) return 0;
   const now = Date.now();
   const due = t.ctx.storage.sql
-    .exec<{ wait_id: string; kind: WorkflowWaitKind }>(
-      `SELECT wait_id, kind FROM workflow_waits WHERE status = 'waiting' AND expires_at <= ?1 ORDER BY expires_at ASC, rowid ASC`,
+    .exec<WorkflowWaitRow>(
+      `SELECT * FROM workflow_waits WHERE status = 'waiting' AND expires_at <= ?1 ORDER BY expires_at ASC, rowid ASC`,
       now,
     )
     .toArray();
   if (due.length === 0) {
-    inTransaction(t, () => scheduleWorkflowWaitExpiryAlarmSync(t));
+    inTransaction(t, () => {
+      scheduleWorkflowWaitExpiryAlarmSync(t);
+      scheduleMcpTaskPollAlarmSync(t);
+    });
     await t.alarmJobs.rearm().catch(() => {});
     return 0;
   }
 
   const wakeIds = new Set<string>();
   const liveTargets: Array<{ waitId: string; target: LiveDeliveryTarget }> = [];
+  const cancelTargets: McpTaskCancelTarget[] = [];
   let expiredCount = 0;
 
   inTransaction(t, () => {
@@ -1597,11 +1837,17 @@ export async function expireDueWorkflowWaits(
       const res = expireWorkflowWaitTx(t, row.wait_id, now, true);
       if (!res.expired) continue;
       expiredCount++;
+      cancelTargets.push(...extractMcpCancelTargetsFromRows([row]));
       if (res.workflowId) wakeIds.add(res.workflowId);
       if (res.liveTarget) liveTargets.push({ waitId: row.wait_id, target: res.liveTarget });
     }
     scheduleWorkflowWaitExpiryAlarmSync(t);
+    scheduleMcpTaskPollAlarmSync(t);
   });
+
+  if (cancelTargets.length > 0) {
+    t.ctx.waitUntil(cancelMcpTasksBestEffort(t, cancelTargets).catch(() => {}));
+  }
 
   const wakePromises: Promise<void>[] = [];
   if (wakeWorkflow) {
@@ -1713,6 +1959,20 @@ export async function respondToWorkflowWaitImpl(
   if (row.expires_at <= now) {
     await expireWorkflowWait(t, waitId, deps.wakeWorkflow);
     throw new ApiError(410, "input_expired", `Workflow wait '${waitId}' has expired`);
+  }
+
+  if (row.kind === "mcp_task") {
+    const res = await answerMcpTaskInputWait(t, row, body, trustedResponder, {
+      wakeWorkflow: deps.wakeWorkflow,
+      readWorkflow: deps.readWorkflow,
+      readWorkflowWait,
+      resolveWorkflowWait,
+      scheduleExpiryAlarmSync: scheduleWorkflowWaitExpiryAlarmSync,
+    });
+    if (body?.wait === true && res.workflow.status === "running") {
+      res.workflow = await deps.waitForWorkflow(t, row.workflow_id, 30_000);
+    }
+    return res;
   }
 
   const source =
