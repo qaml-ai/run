@@ -11,7 +11,7 @@ Status: design, 2026-11-12, revised the same day after an adversarial review and
 only; nothing here creates AWS resources (Miguel applies every AWS change himself). It supersedes the file half of
 `swarm-workflows.md` (removed 2026-12-10) Part 2 (the repository object, layers, search, git without a VM,
 `camel-sync`), the disk half of `job-hosts-plan.md` (removed 2026-12-10) (S3 snapshots, host-side sync) and #869
-(whole-disk snapshots, parked). The host, VM, enrollment and placement halves of the job-hosts plan stand; this
+(whole-disk snapshots, parked). The host, VM, enrollment and placement halves of the job-hosts plan (removed 2026-12-10) stand; this
 design runs on them, moved from Graviton + Nitro Sandboxes to Intel + nested KVM (§1.4). Every limitation,
 shortcoming or slowness met while building and using Prototype v0 (§4) is recorded in
 [camel-fs-v0-limitations.md](camel-fs-v0-limitations.md), the ledger v1 works from.
@@ -95,7 +95,7 @@ Three parts, one binary:
 - **`camelfsd` runs in two roles.** `api` on a small stateless tier behind an ALB (what Workers, laptops and git talk
   to); `host` on every VM host (image files, the lazy origin, the cache, checkpoints, search indexing). Same Go
   module, same object and tree code.
-- **Hosts are the job hosts.** The job-hosts plan's fleet gains the host role and the long-lived computers move onto
+- **Hosts are the job hosts.** The fleet from the job-hosts plan (removed 2026-12-10) gains the host role and the long-lived computers move onto
   it, replacing Cloudflare containers. The NVMe is the image store and the chunk cache.
 
 ### 1.1 Objects and versions
@@ -456,8 +456,8 @@ so the cost is a bigger simultaneous re-place, bounded by the warm pool.
 **Superseded (2026-11-14):** one VM shape remains, the `bash` session on an agent's branch (camel-fs-compute.md §6).
 The job column below is the replaced design.
 
-Both run as Firecracker microVMs on the fleet, with the job-hosts plan's image, netns pool, egress proxy and
-isolation suite. The difference is the lease:
+Both run as Firecracker microVMs on the fleet, with the image, netns pool, egress proxy and isolation suite from the
+job-hosts plan (removed 2026-12-10). The difference is the lease:
 
 | | job (`job()`, `job_run`) | computer (an agent's long-lived machine) |
 |---|---|---|
@@ -674,7 +674,7 @@ live sets; the sweep is a sorted merge over the inventory (daily, a few cents pe
   device to one image file. No S3 or DynamoDB credential, no token, no other tenant's address exists in the guest.
   **The host never parses a guest filesystem**, mounts a guest image, runs e2fsprogs over it, or unpacks anything
   without a size cap and a reserved budget.
-- **Hosts** hold an instance role scoped to the bucket prefixes and tables, as the job-hosts plan's role is scoped,
+- **Hosts** hold an instance role scoped to the bucket prefixes and tables, as the role in the job-hosts plan (removed 2026-12-10) is scoped,
   and enroll with the STS attestation already landed (`shared/job-host-attest.ts`). They accept one mTLS port from
   the API tier's security group and nothing from the internet.
 - **Tokens** are signed by camelRun (Ed25519 JWTs from the runtime's existing `RuntimeSigner`, family `camelfs+jwt`;
@@ -712,7 +712,7 @@ branch. There is no shard map to operate and no shard to rebalance. The API tier
 whole answer, and it is made of four things we already own: **multi-AZ pools** (every pool spans the three pool
 subnets, placement spreads across AZs, and an AZ loss leaves two thirds of capacity and every image reachable from
 S3); **capacity headroom** (each pool's target keeps enough free slots for the largest expected burst plus one
-host's worth, scaled on queue depth as the job-hosts plan already does, so a lost host is absorbed without a cold
+host's worth, scaled on queue depth as the job-hosts plan (removed 2026-12-10) already does, so a lost host is absorbed without a cold
 boot of a new one); **fast host replacement** (an ASG replaces a failed host in minutes from a baked AMI, enrolls
 it through the attestation path, and it is useful at once because nothing on a host is truth and caches fill
 lazily); and **retry on another host** (a job whose host died is reissued by key, as today; a computer whose host
@@ -947,7 +947,7 @@ the VM. Nothing new runs a job over HTTP; what is new is how the tree gets there
 `firecracker.ts`, `network.ts`, the guest protocol) keeps the VM lifecycle, the netns pool, the egress proxy and the
 isolation suite. `camelfsd` (Go) owns storage only: mount, fork, checkpoint, release, the trees and blobs import,
 the chunk cache and the lazy origin. The two share nothing but the image file's path. This keeps v0 from rewriting
-the working VM code in another language, and it is the production split too: the job-hosts plan's agent stays the
+the working VM code in another language, and it is the production split too: the agent from the job-hosts plan (removed 2026-12-10) stays the
 host's control plane, camelFS is its storage service.
 
 **What v0 deliberately skips:** HA and a second AZ; more than one host; GC **sweep** (the mark runs and logs what it

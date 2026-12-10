@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,27 +25,14 @@ const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-cf-cold-boot-admin";
 const VAULT_SECRET = "test-cf-cold-boot-vault-32-bytes!!";
 const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
-const IDLE_TIMEOUT_S = 15;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-interface VmRowView { vmId: string; state: string; createdAt: number }
-
-const b64url = (s: string) => Buffer.from(s).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
 describe("a just-used agent stays resident", () => {
   let tempDir: string;
   let containers: Awaited<ReturnType<typeof startLocalCamelfsHarness>>;
   let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
   let workerUrl: string;
-
-  const admin = async <T>(path: string, method = "GET"): Promise<T> => {
-    const res = await fetch(`${workerUrl}${path}`, { method, headers: { "X-Admin-Key": ADMIN_SECRET } });
-    assert.equal(res.status, 200, `${path}: ${res.status}`);
-    return (await res.json()) as T;
-  };
-  const vmsOf = async (lineage: string) =>
-    (await admin<{ vms: VmRowView[] }>(`/v2/internal/camelfs/lineages/${encodeURIComponent(lineage)}/vms`)).vms;
 
   async function bashAgent(name: string, builtins = ["files", "bash"]) {
     const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name, initialCreditsUsd: 50 });
@@ -64,11 +50,6 @@ describe("a just-used agent stays resident", () => {
       await sleep(100);
     }
   }
-  const postJson = async (path: string, body: unknown) => {
-    const res = await fetch(`${workerUrl}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    return { status: res.status, body: (await res.json()) as { error?: { code: string; message: string } } & Record<string, unknown> };
-  };
-  const LIMITED = { allowedHosts: ["example.com"] };
 
   before(async () => {
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-v2-cold-boot-"));

@@ -107,9 +107,6 @@ export function heroPalette(
   return faded;
 }
 
-/** The custom display font, with Silkscreen as the until-loaded fallback. */
-export const HERO_FONT_FAMILY = '"CamelCool", "Silkscreen", monospace';
-
 /**
  * Low-resolution intensity buffer + ordered-dither presenter.
  * `field` holds one brightness float per cell; `flush` quantizes it through
@@ -178,155 +175,10 @@ export class DitherBuffer {
   }
 }
 
-export type Wordmark = {
-  /** 0/1 per low-res cell. */
-  mask: Float32Array;
-  /** Font size (in low-res cells) that was actually used. */
-  fontPx: number;
-  /** Row range that contains glyph cells (for glitch bands etc.). */
-  top: number;
-  bottom: number;
-};
-
-/**
- * Rasterize a wordmark into a low-res 0/1 mask using the display font.
- * Call again once `document.fonts` resolves — before that the fallback font
- * renders, which is fine for the first few frames.
- */
-export function rasterizeWordmark(
-  cols: number,
-  rows: number,
-  text = "AI FOR ALL",
-  centerY = 0.45,
-  maxWidthFrac = 0.9,
-  fontFamily = HERO_FONT_FAMILY,
-  fontWeight = 400,
-): Wordmark {
-  const empty: Wordmark = {
-    mask: new Float32Array(cols * rows),
-    fontPx: 0,
-    top: 0,
-    bottom: 0,
-  };
-  if (typeof document === "undefined") return empty;
-
-  // 3x supersampling: the display font has inline channels inside its
-  // strokes; sampling glyph coverage per cell (instead of point-sampling
-  // alpha) renders that detail faithfully at grid scale instead of
-  // aliasing it into moiré checkers.
-  const SS = 3;
-  const canvas = document.createElement("canvas");
-  canvas.width = cols * SS;
-  canvas.height = rows * SS;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) return empty;
-
-  let fontPx = Math.round(rows * 0.3) * SS;
-  const font = (px: number) => `${fontWeight} ${px}px ${fontFamily}`;
-  ctx.font = font(fontPx);
-  const w = ctx.measureText(text).width;
-  if (w > 0) {
-    fontPx = Math.max(
-      6 * SS,
-      Math.min(
-        Math.round(rows * 0.3) * SS,
-        Math.floor((fontPx * cols * SS * maxWidthFrac) / w),
-      ),
-    );
-  }
-  ctx.clearRect(0, 0, cols * SS, rows * SS);
-  ctx.font = font(fontPx);
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillStyle = "#fff";
-  ctx.fillText(text, (cols * SS) / 2, Math.round(rows * centerY) * SS);
-
-  const data = ctx.getImageData(0, 0, cols * SS, rows * SS).data;
-  const mask = new Float32Array(cols * rows);
-  const full = SS * SS;
-  let top = rows;
-  let bottom = 0;
-  for (let y = 0; y < rows; y++) {
-    for (let x = 0; x < cols; x++) {
-      let cover = 0;
-      for (let sy = 0; sy < SS; sy++) {
-        const rowBase = (y * SS + sy) * cols * SS;
-        for (let sx = 0; sx < SS; sx++) {
-          if (data[(rowBase + x * SS + sx) * 4 + 3] > 110) cover++;
-        }
-      }
-      if (cover / full > 0.42) {
-        mask[y * cols + x] = 1;
-        if (y < top) top = y;
-        if (y > bottom) bottom = y;
-      }
-    }
-  }
-  if (top > bottom) return { ...empty, fontPx: fontPx / SS };
-  return { mask, fontPx: fontPx / SS, top, bottom };
-}
-
-/** Separable box blur of a cell mask — used for soft halos around glyphs. */
-export function blurMask(
-  src: Float32Array,
-  cols: number,
-  rows: number,
-  radius: number,
-): Float32Array {
-  const tmp = new Float32Array(src.length);
-  const out = new Float32Array(src.length);
-  const norm = 1 / (radius * 2 + 1);
-  for (let y = 0; y < rows; y++) {
-    const base = y * cols;
-    let acc = 0;
-    for (let x = -radius; x <= radius; x++) {
-      acc += src[base + Math.min(cols - 1, Math.max(0, x))];
-    }
-    for (let x = 0; x < cols; x++) {
-      tmp[base + x] = acc * norm;
-      const add = Math.min(cols - 1, x + radius + 1);
-      const sub = Math.max(0, x - radius);
-      acc += src[base + add] - src[base + sub];
-    }
-  }
-  for (let x = 0; x < cols; x++) {
-    let acc = 0;
-    for (let y = -radius; y <= radius; y++) {
-      acc += tmp[Math.min(rows - 1, Math.max(0, y)) * cols + x];
-    }
-    for (let y = 0; y < rows; y++) {
-      out[y * cols + x] = acc * norm;
-      const add = Math.min(rows - 1, y + radius + 1) * cols + x;
-      const sub = Math.max(0, y - radius) * cols + x;
-      acc += tmp[add] - tmp[sub];
-    }
-  }
-  return out;
-}
-
 /** Deterministic 2D hash noise in [0, 1) — static texture, no allocation. */
 export function hash2(x: number, y: number): number {
   let h = (x * 374761393 + y * 668265263) | 0;
   h = (h ^ (h >> 13)) | 0;
   h = Math.imul(h, 1274126177);
   return ((h ^ (h >> 16)) >>> 0) / 4294967296;
-}
-
-/** Resolves once the hero fonts (CamelCool + Silkscreen) are usable. */
-export function whenHeroFontsReady(cb: () => void): () => void {
-  let cancelled = false;
-  if (typeof document !== "undefined" && document.fonts?.load) {
-    Promise.all([
-      document.fonts.load('400 64px "CamelCool"'),
-      document.fonts.load('700 64px "Silkscreen"'),
-      document.fonts.load('400 16px "Silkscreen"'),
-    ])
-      .then(() => {
-        if (!cancelled) cb();
-      })
-      .catch(() => undefined);
-  }
-  return () => {
-    cancelled = true;
-  };
 }

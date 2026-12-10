@@ -18,8 +18,6 @@ export const FREEBUFF_TAG_SRC = `${FREEBUFF_ORIGIN}/freebuff-tag.v2.js`;
 export const FREEBUFF_CONVERSIONS_URL = `${FREEBUFF_ORIGIN}/api/advertisers/conversions`;
 /** The cookie the Freebuff tag keeps the click id in, and the query parameter an ad click lands with. */
 export const FREEBUFF_CLICK_PARAM = "bfcid";
-/** Freebuff's limit for a click id. */
-export const FREEBUFF_CLICK_ID_MAX = 600;
 
 /**
  * EU/EEA (27 EU states + IS, LI, NO), EU outermost regions & Åland (RE, GP, MQ, GF, YT, MF, AX),

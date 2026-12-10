@@ -48,7 +48,6 @@ import { credentialHostRuleProblem } from "../worker/src/lib/public-suffix.ts";
 import { validEnvName } from "../worker/src/lib/sandbox-env.ts";
 import { redactAgentConfigFields } from "../worker/src/lib/redact.ts";
 
-const enc = new TextEncoder();
 const dec = new TextDecoder();
 const SECRET = "sk_live_REAL-value_9f3a&x=1#frag+%2F";
 const CRD = "crd_AAAAAAAAAAAAAAAAAAAAAAAA";

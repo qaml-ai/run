@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  formatCostShort,
   formatDate,
   formatDateTime,
   formatDay,
@@ -32,10 +31,6 @@ describe("formatUsd", () => {
     [9.999, "$10.00"],
   ])("formats %s as %s", (value, expected) => {
     expect(formatUsd(value)).toBe(expected);
-  });
-
-  it("exports the same formatter as formatCostShort", () => {
-    expect(formatCostShort).toBe(formatUsd);
   });
 });
 

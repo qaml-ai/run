@@ -4,7 +4,7 @@ import app, {
   type CamelfsContainerDO,
 } from "../../worker/src/index.ts";
 import type { AgentConfig, Env } from "../../worker/src/types.ts";
-import { ApiError, extractApiError } from "../../worker/src/types.ts";
+import { extractApiError } from "../../worker/src/types.ts";
 import type { NetworkPolicy } from "../../worker/src/lib/network-policy.ts";
 import { getAgentStub } from "../../worker/src/agent-do.ts";
 import { createCodemodeFsGlobals } from "../../worker/src/pi/tool-guards.ts";

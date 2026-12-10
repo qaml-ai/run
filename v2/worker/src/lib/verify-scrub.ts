@@ -182,15 +182,6 @@ export function verifyEnvScrubNeedles(env?: Record<string, string>): string[] {
   return sortLongestFirst(needles);
 }
 
-export function scrubWithNeedles(text: string, needles: readonly string[]): string {
-  if (!text || !needles.length) return text;
-  let out = text;
-  for (const needle of needles) {
-    if (out.includes(needle)) out = out.replaceAll(needle, VERIFY_SCRUB_REPLACEMENT);
-  }
-  return out;
-}
-
 interface HexDumpByte {
   start: number;
   end: number;

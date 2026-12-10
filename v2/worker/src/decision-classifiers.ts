@@ -63,9 +63,6 @@ export function canonicalDecisionModel(raw: string): string | null {
   return SHORT_IDS[id] ?? null;
 }
 
-/** @deprecated name kept for callers: canonicalDecisionModel. */
-export const canonicalJevModel = canonicalDecisionModel;
-
 /** The host and price of a decision model (canonical or short id). */
 export function decisionModelSpec(raw: string): DecisionModelSpec | undefined {
   const canonical = canonicalDecisionModel(raw);

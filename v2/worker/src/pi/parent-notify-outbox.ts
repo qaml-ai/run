@@ -87,11 +87,6 @@ export function parentNotificationDueAt(sql: SqlStorage): number | null {
   return row.due;
 }
 
-export function hasDueParentNotification(sql: SqlStorage, now: number): boolean {
-  const due = parentNotificationDueAt(sql);
-  return due !== null && due <= now;
-}
-
 type DueRow = {
   run_id: string;
   parent_task_id: number;

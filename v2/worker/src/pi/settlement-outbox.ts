@@ -61,7 +61,6 @@ export const SETTLEMENT_CLAIM_MS = 60_000;
  * Retry backoff: 1 s · 2^attempts, capped at one hour. During a long TenantDO outage every AgentDO holding an owed
  * row wakes at most hourly (a billed alarm per wake), and the charge is never dropped.
  */
-export const SETTLEMENT_MAX_BACKOFF_EXPONENT = 12;
 export const SETTLEMENT_MAX_BACKOFF_MS = 3_600_000;
 /** A row that reached this many failed attempts (~1.1 h of retries) is reported once as `settlement_stuck`. */
 export const SETTLEMENT_STUCK_ATTEMPTS = 12;
@@ -238,10 +237,6 @@ export async function reconcileUnsettledRuns(
 export function settlementDueAt(sql: SqlStorage): number | null {
   const row = sql.exec<{ due: number | null }>("SELECT MIN(next_attempt_at) AS due FROM settlements").one();
   return row.due;
-}
-
-export function hasDueSettlement(sql: SqlStorage, now: number): boolean {
-  return sql.exec("SELECT 1 FROM settlements WHERE next_attempt_at <= ?1 LIMIT 1", now).toArray().length > 0;
 }
 
 /**

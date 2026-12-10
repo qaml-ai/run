@@ -18,7 +18,6 @@ import { ApiError } from "../worker/src/types.ts";
 // Providers camelRun can bill on the platform key (see `platformHas` in worker/src/models.ts).
 const PLATFORM_PROVIDERS = new Set(["openai", "azure", "anthropic", "gemini", "openrouter"]);
 const SNAPSHOT_PATH = fileURLToPath(new URL("./fixtures/platform-model-prices.json", import.meta.url));
-const DEFAULT_PRICE_COST_1M = 0.5 + 2; // calculatePiCostUsd's silent fallback for 1M in + 1M out
 
 type SnapshotRow = [id: string, cost: ModelCostSpec];
 

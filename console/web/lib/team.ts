@@ -117,8 +117,6 @@ export const renameTeam = (name: string) =>
 export const listTeams = () => api<{ teams: TeamSummary[] }>("/console/auth/teams");
 export const switchTeam = (teamId: string) =>
   api<{ team: { id: string; name: string; role: Role } }>("/console/auth/teams/switch", { method: "POST", body: { teamId } });
-export const lookupInvite = (token: string) =>
-  api<InviteLookup>(`/console/auth/invites/${encodeURIComponent(token)}`);
 export const acceptInvite = (token: string) =>
   api<{ team: { id: string; name: string; role: Role } }>(`/console/auth/invites/${encodeURIComponent(token)}/accept`, { method: "POST", body: {} });
 /**
@@ -142,9 +140,6 @@ export function teamErrorMessage(caught: unknown): string {
 }
 
 // ---- Roles ----
-
-/** The one sentence on roles, said the same way everywhere. */
-export const ROLES_SENTENCE = "Admins manage people and billing.";
 
 export const ROLE_LABELS: Record<Role, string> = { admin: "Admin", member: "Member" };
 

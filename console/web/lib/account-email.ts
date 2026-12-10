@@ -85,7 +85,6 @@ export type ResetCheck =
   | { status: ResetLinkStatus };
 
 export const RESET_LINK_STATUSES: readonly ResetLinkStatus[] = ["expired", "used", "replaced", "invalid"];
-export const VERIFY_STATUSES: readonly VerifyStatus[] = ["verified", "already_verified", "expired", "replaced", "invalid", "sign_in_required"];
 
 /**
  * `POST /console/auth/password/reset`: signed in (the cookie came with it, `next` says where), or, for a signup through

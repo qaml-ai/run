@@ -4,13 +4,11 @@ import type { Engine } from "./engine-context.ts";
 import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { AssistantEntry, CompactionEntry, ToolResultEntry, type Cursor, type EntryId, type EntryRecord, type SubmissionId } from "@earendil-works/pi-durable";
 import { ApiError, DEFAULT_COMPACT_ON_IDLE_KEEP_RECENT_TOKENS, type AgentConfig } from "../types.ts";
-import type { BillingUsageEvent } from "./extensions.ts";
 import { estimateRequestTokens } from "./bounded-compaction.ts";
 import { DREAM_MAX_CHUNKS } from "./dream-core.ts";
 import { extractTextContent, isUserContentEntry, unwrapCompactionSummary, wrapCompactionSummary } from "./migrate.ts";
-import type { completePiModel } from "./models.ts";
 import { BG } from "./engine-shared.ts";
-import { assertPlatformLlmCredits, owe, owePendingCost } from "./engine-billing.ts";
+import { assertPlatformLlmCredits } from "./engine-billing.ts";
 import { hasPiRootConversation } from "./engine-history.ts";
 import { activeRunMaxTurns, activeRunRow, refreshModels, syncConversationConfig } from "./engine-models.ts";
 import { getOrRehydrateActiveTracker } from "./engine-run-tracker.ts";
@@ -298,41 +296,4 @@ export async function consolidateDream(t: Engine): Promise<{
 /** True once a dream wrote MEMORY.md: the system prompt then says it exists (`MEMORY_FILE_PROMPT_LINE`). */
 export function memoryFileWritten(t: Engine): boolean {
   return t.host.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'memory_file_written'`).toArray().length > 0;
-}
-
-export async function oweDreamCompletion(
-  t: Engine,
-  cfg: AgentConfig,
-  completion: Awaited<ReturnType<typeof completePiModel>>,
-  isByok: boolean,
-  refId: string,
-): Promise<void> {
-  const dreamCostUsd = isByok ? 0 : completion.costUsd;
-  if ((completion.costPending || completion.costUnknown) && !isByok) {
-    await owePendingCost(
-      t,
-      cfg,
-      { provider: completion.message.provider, model: completion.message.model, costPending: completion.costPending } as BillingUsageEvent,
-      `${refId}:pending`,
-    );
-  }
-  if (completion.inputTokens > 0 || completion.outputTokens > 0 || dreamCostUsd > 0) {
-    await owe(t, {
-      refId,
-      tenantId: cfg.tenantId,
-      kind: "dream",
-      input: {
-        responseCount: 0,
-        model: cfg.model,
-        inputTokens: completion.inputTokens,
-        outputTokens: completion.outputTokens,
-        cacheReadTokens: completion.cacheReadTokens,
-        vmMs: 0,
-        costUsd: dreamCostUsd,
-        note: `Dream ${cfg.key} (${cfg.id})`,
-        agentId: cfg.id,
-        ...(isByok ? { byok: true } : {}),
-      },
-    });
-  }
 }

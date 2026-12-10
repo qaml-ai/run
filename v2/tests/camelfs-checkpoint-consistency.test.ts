@@ -69,16 +69,6 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
     return ((await res.json()) as { vms: VmRowView[] }).vms;
   }
 
-  async function daemonCollect(vmId: string): Promise<{ puts: unknown[]; deletes: string[]; deltaId?: string }> {
-    const res = await fetch(`${containerUrl}/collect_delta`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Camelfs-Daemon-Token": DAEMON_TOKEN, "X-Camel-Vm-Id": vmId },
-      body: JSON.stringify({ vmId, twoPhase: true }),
-    });
-    assert.equal(res.status, 200);
-    return (await res.json()) as { puts: unknown[]; deletes: string[]; deltaId?: string };
-  }
-
   before(async () => {
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-v2-cf-consistency-"));
     chmodSync(tempDir, 0o711); // A root-run daemon starts tenant shells as UID 1000.

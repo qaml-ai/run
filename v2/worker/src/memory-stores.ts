@@ -1935,20 +1935,6 @@ export async function getAgentDefaultMemoryStoreId(ctx: MemoryCtx, agentId: stri
 }
 
 /**
- * Resolves either a concrete `memstore_...` id or the logical alias `agent:<agentId>` (returning null if the
- * agent has not created a default store yet).
- */
-export async function resolveMemoryStoreAlias(ctx: MemoryCtx, idOrAlias: string): Promise<string | null> {
-  if (STORE_ID_RE.test(idOrAlias)) return idOrAlias;
-  if (idOrAlias.startsWith(AGENT_DEFAULT_STORE_PREFIX)) {
-    const agentId = idOrAlias.slice(AGENT_DEFAULT_STORE_PREFIX.length).trim();
-    if (!agentId) return null;
-    return getAgentDefaultMemoryStoreId(ctx, agentId);
-  }
-  return null;
-}
-
-/**
  * Returns true only for a definite camelFS 404 not-found error (missing path/ref/lineage),
  * never for transient RPC, timeout, network, or 5xx errors.
  */

@@ -276,8 +276,6 @@ type CowFuseServer struct {
 	demandActive atomic.Int32               // on-demand blob fetches in flight; prefetch yields to them
 	ranged       *rangedState               // chunked reads of large lower blobs (ranged.go)
 
-	negotiatedFlags  atomic.Uint32
-	negotiatedFlags2 atomic.Uint32
 	fuseRequests     atomic.Int64
 	metadataCalls    atomic.Int64
 	readCalls        atomic.Int64
@@ -304,10 +302,6 @@ const (
 	pollHackName = ".camelfs-poll-hack"
 	pollHackIno  = ^uint64(0)
 )
-
-func (s *CowFuseServer) NegotiatedFlags() (uint32, uint32) {
-	return s.negotiatedFlags.Load(), s.negotiatedFlags2.Load()
-}
 
 func normalizeEntryMode(e TreeEntry) uint32 {
 	if e.Type == "dir" {
@@ -1363,8 +1357,6 @@ func (s *CowFuseServer) handleInit(unique uint64, body []byte) []byte {
 	if len(body) >= 20 && inFlags&capInitExt != 0 {
 		inFlags2 = le.Uint32(body[16:20])
 	}
-	s.negotiatedFlags.Store(inFlags)
-	s.negotiatedFlags2.Store(inFlags2)
 	log.Printf("cowfuse: FUSE_INIT in=%d.%d flags=0x%08x flags2=0x%08x bodyLen=%d", inMajor, inMinor, inFlags, inFlags2, len(body))
 
 	wantFlags := capAsyncRead | capAtomicOTrunc | capBigWrites | capDoReaddirplus | capReaddirplusAut | capParallelDirops | capMaxPages
