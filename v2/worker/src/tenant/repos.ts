@@ -8,7 +8,7 @@ import { ApiError, extractApiError } from "../types.ts";
 import { type RepoRecord, parsePaginationCursor } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
 import type { RepoForkedFromInput } from "../camelfs/repo-events.ts";
-import { kickTenantWebhookOutbox, repoEventDeps, runTenantTx } from "./cma-webhooks.ts";
+import { kickTenantWebhookOutbox } from "./cma-webhooks.ts";
 import { recordOpsAuditSync } from "./ops.ts";
 
 // ---- 4b. Tenant-Scoped Skills ----
@@ -263,11 +263,10 @@ export async function createRepo(t: Tenant, body?: {
     commit = created.commit;
   }
 
-  const queueFork = body?.forkedFrom ? (await import("./repo-events.ts")).queueRepoForkedEventInTx : null;
-  const forkEventEnqueued = runTenantTx(t, () => {
-    t.ctx.storage.sql.exec(
-      `INSERT INTO repos (id, name, lineage, default_ref, commit_hash, created_at, owner_agent_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+  const sql = t.ctx.storage.sql;
+  const writeRepo = () => {
+    sql.exec(
+      "INSERT INTO repos(id,name,lineage,default_ref,commit_hash,created_at,owner_agent_id)VALUES(?1,?2,?3,?4,?5,?6,?7)",
       repoId,
       name,
       lineage,
@@ -277,19 +276,20 @@ export async function createRepo(t: Tenant, body?: {
       body?.forAgent?.agentId ?? null,
     );
     if (body?.forAgent) {
-      t.ctx.storage.sql.exec(
-        `UPDATE agents_index SET repo_id = ?1, branch = ?2, updated_at = ?3 WHERE id = ?4`,
+      sql.exec(
+        "UPDATE agents_index SET repo_id=?1,branch=?2,updated_at=?3 WHERE id=?4",
         repoId,
         body.forAgent.branch || defaultRef,
         Date.now(),
         body.forAgent.agentId,
       );
     }
-    return queueFork
-      ? queueFork(t.ctx.storage.sql, profile.id, repoId, lineage, defaultRef, commit, createdAt, body!.forkedFrom!, repoEventDeps)
-      : false;
-  });
-  if (forkEventEnqueued) await kickTenantWebhookOutbox(t, createdAt);
+  };
+  if (body?.forkedFrom) {
+    await (await import("./repo-events.ts")).commitForkRepo(t, profile.id, repoId, lineage, defaultRef, commit, createdAt, body.forkedFrom, writeRepo, kickTenantWebhookOutbox);
+  } else {
+    writeRepo();
+  }
 
   return {
     repoId,

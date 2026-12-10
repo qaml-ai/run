@@ -2,20 +2,60 @@
 // Leaf module with zero runtime imports so dynamic `import()` never splits a shared TenantDO chunk.
 import type { EmitRepoEventsResult, RepoForkedFromInput, SealedRepoEvent } from "../camelfs/repo-events.ts";
 import type { QueueMessagePayload } from "../types.ts";
+import type { Tenant } from "./context.ts";
 
-export interface RepoEventDeps {
-  sub: (eventsJson: string, eventType: string) => boolean;
-  insert: (sql: SqlStorage, id: string, message: QueueMessagePayload, nextAttemptAt: number) => void;
+const seenReady = new WeakSet<SqlStorage>();
+
+function ensureSeen(sql: SqlStorage): void {
+  if (seenReady.has(sql)) return;
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS repo_event_seen(event_id TEXT PRIMARY KEY,seen_at INTEGER NOT NULL);" +
+    "CREATE INDEX IF NOT EXISTS idx_repo_event_seen_at ON repo_event_seen(seen_at);",
+  );
+  seenReady.add(sql);
 }
+
+const normEv = (s: string) => s.replace(/^agent\./, "").replaceAll(".", "_");
+
+function optInSubscribed(eventsJson: string, eventType: string): boolean {
+  let val: unknown;
+  try {
+    val = JSON.parse(eventsJson);
+  } catch {
+    return false;
+  }
+  const items =
+    typeof val === "string" && val.trim().length > 0
+      ? [val]
+      : Array.isArray(val)
+        ? val.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : null;
+  if (!items || !items.length) return false;
+  const target = normEv(eventType);
+  return items.some((s) => s === eventType || normEv(s) === target);
+}
+
+const runTx = <R>(t: Tenant, fn: () => R): R =>
+  t.ctx.storage.transactionSync ? t.ctx.storage.transactionSync(fn) : fn();
 
 const qHooks = (sql: SqlStorage) =>
   sql.exec<{ events_json: string }>("SELECT events_json FROM webhooks WHERE enabled=1").toArray();
 
-const hasSub = (rows: Array<{ events_json: string }>, ev: string, deps: RepoEventDeps) =>
-  rows.some((r) => deps.sub(r.events_json, ev));
+const hasSub = (rows: Array<{ events_json: string }>, ev: string) =>
+  rows.some((r) => optInSubscribed(r.events_json, ev));
 
 const repoIdOf = (sql: SqlStorage, lineage: string): string | null =>
   sql.exec<{ id: string }>("SELECT id FROM repos WHERE lineage=? LIMIT 1", lineage).toArray()[0]?.id ?? null;
+
+function insertDelivery(sql: SqlStorage, id: string, message: QueueMessagePayload, nextAttemptAt: number): void {
+  sql.exec(
+    "INSERT OR IGNORE INTO tenant_webhook_deliveries(id,message_json,next_attempt_at,required,created_at)VALUES(?,?,?,0,?)",
+    id,
+    JSON.stringify(message),
+    nextAttemptAt,
+    nextAttemptAt,
+  );
+}
 
 function deliverUnseen(
   sql: SqlStorage,
@@ -25,20 +65,15 @@ function deliverUnseen(
   createdAt: number,
   now: number,
   prune: boolean,
-  deps: RepoEventDeps,
   buildPayload: () => Record<string, unknown>,
 ): boolean {
   if (prune) sql.exec("DELETE FROM repo_event_seen WHERE seen_at<?", now - 86_400_000);
   if (sql.exec("INSERT OR IGNORE INTO repo_event_seen VALUES(?,?)", eventId, now).rowsWritten <= 0) return false;
-  deps.insert(sql, eventId, { kind: "webhook", tenantId, eventType, eventId, createdAt, payload: buildPayload() }, now);
+  insertDelivery(sql, eventId, { kind: "webhook", tenantId, eventType, eventId, createdAt, payload: buildPayload() }, now);
   return true;
 }
 
-/**
- * Enqueues `repo.forked` into `tenant_webhook_deliveries` inside the caller's `transactionSync` block (with
- * `INSERT INTO repos`) when at least one enabled webhook subscribes to `repo.forked`.
- */
-export function queueRepoForkedEventInTx(
+function queueRepoForkedEventInTx(
   sql: SqlStorage,
   tenantId: string,
   repoId: string,
@@ -47,11 +82,10 @@ export function queueRepoForkedEventInTx(
   commit: string,
   createdAt: number,
   f: RepoForkedFromInput,
-  deps: RepoEventDeps,
 ): boolean {
-  if (!hasSub(qHooks(sql), "repo.forked", deps)) return false;
+  if (!hasSub(qHooks(sql), "repo.forked")) return false;
   const a = f.actor?.trim();
-  return deliverUnseen(sql, `evt_repo_fork_${repoId}`, tenantId, "repo.forked", createdAt, createdAt, true, deps, () => ({
+  return deliverUnseen(sql, `evt_repo_fork_${repoId}`, tenantId, "repo.forked", createdAt, createdAt, true, () => ({
     repoId,
     lineage,
     tenantId,
@@ -67,48 +101,82 @@ export function queueRepoForkedEventInTx(
 }
 
 /**
- * Deduplicates `repo.checkpoint` and `repo.restored` events in `repo_event_seen`, attaches `repoId` when
- * registered, and inserts subscribed deliveries onto `tenant_webhook_deliveries` inside `runTenantTx`.
+ * Commits a newly forked repository row alongside its `repo.forked` delivery inside one TenantDO transaction
+ * and kicks the outbound webhook alarm when subscribed.
  */
-export function emitRepoEventsInTx(
-  sql: SqlStorage,
+export async function commitForkRepo(
+  t: Tenant,
   tenantId: string,
-  events: SealedRepoEvent[],
-  now: number,
-  deps: RepoEventDeps,
-): EmitRepoEventsResult {
-  const rows = qHooks(sql);
-  const chk = hasSub(rows, "repo.checkpoint", deps);
-  const rst = hasSub(rows, "repo.restored", deps);
-  let lastLin: string | null = null;
-  let lastRepo: string | null = null;
-  let pruned = false;
-  let accepted = 0;
-  let enqueued = 0;
+  repoId: string,
+  lineage: string,
+  ref: string,
+  commit: string,
+  createdAt: number,
+  f: RepoForkedFromInput,
+  writeRepo: () => void,
+  kick: (t: Tenant, now: number) => Promise<void>,
+): Promise<void> {
+  const sql = t.ctx.storage.sql;
+  ensureSeen(sql);
+  const enqueued = runTx(t, () => {
+    writeRepo();
+    return queueRepoForkedEventInTx(sql, tenantId, repoId, lineage, ref, commit, createdAt, f);
+  });
+  if (enqueued) await kick(t, createdAt);
+}
 
-  for (const ev of events ?? []) {
-    if (ev?.tenantId !== tenantId || !ev.eventId || !ev.lineage || (ev.eventType !== "repo.checkpoint" && ev.eventType !== "repo.restored")) continue;
-    accepted++;
-    if (!(ev.eventType === "repo.checkpoint" ? chk : rst)) continue;
-    const ok = deliverUnseen(
-      sql,
-      ev.eventId,
-      tenantId,
-      ev.eventType,
-      Number.isFinite(ev.createdAt) ? ev.createdAt : now,
-      now,
-      !pruned,
-      deps,
-      () => {
-        if (ev.lineage !== lastLin) {
-          lastLin = ev.lineage;
-          lastRepo = repoIdOf(sql, lastLin);
-        }
-        return { ...ev.data, repoId: lastRepo, tenantId };
-      },
-    );
-    pruned = true;
-    if (ok) enqueued++;
-  }
-  return { accepted, enqueued, subscribed: { checkpoint: chk, restored: rst } };
+/**
+ * Deduplicates `repo.checkpoint` and `repo.restored` events in `repo_event_seen`, attaches `repoId` when
+ * registered, inserts subscribed deliveries onto `tenant_webhook_deliveries`, and kicks the outbox alarm.
+ */
+export async function emitRepoEvents(
+  t: Tenant,
+  events: SealedRepoEvent[],
+  neverInit: (t: Tenant) => boolean,
+  readProfile: (t: Tenant) => { id: string } | null,
+  kick: (t: Tenant, now: number) => Promise<void>,
+): Promise<EmitRepoEventsResult> {
+  const profile = neverInit(t) ? null : readProfile(t);
+  if (!profile) return { accepted: 0, enqueued: 0, subscribed: { checkpoint: false, restored: false } };
+  const tenantId = profile.id;
+  const now = Date.now();
+  const sql = t.ctx.storage.sql;
+  ensureSeen(sql);
+  const res = runTx(t, (): EmitRepoEventsResult => {
+    const rows = qHooks(sql);
+    const chk = hasSub(rows, "repo.checkpoint");
+    const rst = hasSub(rows, "repo.restored");
+    let lastLin: string | null = null;
+    let lastRepo: string | null = null;
+    let pruned = false;
+    let accepted = 0;
+    let enqueued = 0;
+
+    for (const ev of events ?? []) {
+      if (ev?.tenantId !== tenantId || !ev.eventId || !ev.lineage || (ev.eventType !== "repo.checkpoint" && ev.eventType !== "repo.restored")) continue;
+      accepted++;
+      if (!(ev.eventType === "repo.checkpoint" ? chk : rst)) continue;
+      const ok = deliverUnseen(
+        sql,
+        ev.eventId,
+        tenantId,
+        ev.eventType,
+        Number.isFinite(ev.createdAt) ? ev.createdAt : now,
+        now,
+        !pruned,
+        () => {
+          if (ev.lineage !== lastLin) {
+            lastLin = ev.lineage;
+            lastRepo = repoIdOf(sql, lastLin);
+          }
+          return { ...ev.data, repoId: lastRepo, tenantId };
+        },
+      );
+      pruned = true;
+      if (ok) enqueued++;
+    }
+    return { accepted, enqueued, subscribed: { checkpoint: chk, restored: rst } };
+  });
+  if (res.enqueued > 0) await kick(t, now);
+  return res;
 }

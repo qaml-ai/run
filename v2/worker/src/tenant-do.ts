@@ -386,14 +386,7 @@ export class TenantDO extends DurableObject<Env> {
   recordCmaWebhookDelivery(result: WebhookDeliveryResult, disableReason?: string): Promise<void> { return cmaEndpoints.recordCmaWebhookDelivery(tenant(this), result, disableReason); }
   emitCmaWebhooks(events: CmaWebhookEvent[]): Promise<number> { return cmaEndpoints.emitCmaWebhooks(tenant(this), events); }
   async emitRepoEvents(events: import("./camelfs/repo-events.ts").SealedRepoEvent[]): Promise<import("./camelfs/repo-events.ts").EmitRepoEventsResult> {
-    const t = tenant(this);
-    const profile = runtime.neverInitialized(t) ? null : accounts.readProfileOrNull(t);
-    if (!profile) return { accepted: 0, enqueued: 0, subscribed: { checkpoint: false, restored: false } };
-    const now = Date.now();
-    const { emitRepoEventsInTx } = await import("./tenant/repo-events.ts");
-    const res = cmaEndpoints.runTenantTx(t, () => emitRepoEventsInTx(t.ctx.storage.sql, profile.id, events, now, cmaEndpoints.repoEventDeps));
-    if (res.enqueued > 0) await cmaEndpoints.kickTenantWebhookOutbox(t, now);
-    return res;
+    return (await import("./tenant/repo-events.ts")).emitRepoEvents(tenant(this), events, runtime.neverInitialized, accounts.readProfileOrNull, cmaEndpoints.kickTenantWebhookOutbox);
   }
   enqueueWebhookDelivery(message: Extract<QueueMessagePayload, { kind: "webhook" }>, required: boolean | "server_errors" = "server_errors"): Promise<{ id: string }> { return cmaEndpoints.enqueueWebhookDelivery(tenant(this), message, required); }
   createRoutedChannel(input: ChannelCreateInput): Promise<ChannelView> { return channels.createRoutedChannel(tenant(this), input); }
