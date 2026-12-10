@@ -135,12 +135,68 @@ export class AgentDO extends RuntimeAgentDO {
       startedAt,
     );
   }
+
+  forceWorkflowRunning(workflowId: string): void {
+    const res = this.ctx.storage.sql.exec(
+      `UPDATE workflow_runs SET status = 'running' WHERE id = ?1`,
+      workflowId,
+    );
+    if (res.rowsWritten === 0) throw new Error(`workflow ${workflowId} not found`);
+  }
+
+  corruptWorkflowStateJson(workflowId: string, stateJson: string): void {
+    const res = this.ctx.storage.sql.exec(
+      `UPDATE workflow_runs SET state_json = ?1 WHERE id = ?2`,
+      stateJson,
+      workflowId,
+    );
+    if (res.rowsWritten === 0) throw new Error(`workflow ${workflowId} not found`);
+  }
+
+  seedOpenAsyncToolCall(callId: string): void {
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS async_tool_calls (
+        call_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'client',
+        status TEXT NOT NULL CHECK (status IN ('open', 'answered', 'delivered')),
+        closed_by TEXT CHECK (closed_by IN ('client', 'interrupt', 'tool_removed')),
+        result_json TEXT,
+        delivery_key TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO async_tool_calls (call_id, run_id, tool_name, kind, status, closed_by, result_json, delivery_key, created_at, updated_at)
+       VALUES (?1, 'run_legacy', 'legacy_client_tool', 'client', 'open', NULL, NULL, NULL, ?2, ?2)`,
+      callId,
+      now,
+    );
+  }
+
+  peekAsyncToolCalls() {
+    return this.ctx.storage.sql
+      .exec<{ call_id: string; status: string; closed_by: string | null; result_json: string | null }>(
+        `SELECT call_id, status, closed_by, result_json FROM async_tool_calls`,
+      )
+      .toArray();
+  }
 }
 
 export default {
   ...app,
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/test-oauth-code" && request.method === "POST") {
+      const record = (await request.json()) as { codeHash: string };
+      await env.MEDIA_BUCKET!.put(`oauth/codes/${record.codeHash}.json`, JSON.stringify(record), {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+      });
+      return new Response(null, { status: 204 });
+    }
     const tenantMatch = /^\/test-wf-tenant\/([^/]+)\/([^/]+)$/.exec(url.pathname);
     if (tenantMatch) {
       const stub = env.TENANT_DO.getByName(tenantMatch[1]!) as unknown as TenantDO;
@@ -200,6 +256,23 @@ export default {
         });
         return Response.json(rec);
       }
+      case "force-running": {
+        const body = (await request.json()) as { workflowId: string };
+        await stub.forceWorkflowRunning(body.workflowId);
+        return new Response(null, { status: 204 });
+      }
+      case "corrupt-state": {
+        const body = (await request.json()) as { workflowId: string; stateJson: string };
+        await stub.corruptWorkflowStateJson(body.workflowId, body.stateJson);
+        return new Response(null, { status: 204 });
+      }
+      case "seed-async-tool-call": {
+        const body = (await request.json()) as { callId: string };
+        await stub.seedOpenAsyncToolCall(body.callId);
+        return new Response(null, { status: 204 });
+      }
+      case "peek-async-tool-calls":
+        return Response.json(await stub.peekAsyncToolCalls());
       default:
         return new Response(null, { status: 404 });
     }
