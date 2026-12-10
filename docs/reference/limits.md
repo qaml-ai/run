@@ -167,8 +167,8 @@ with `POST /v2/agents/:idOrKey/runs/:runId/cancel` or `POST /v2/agents/:idOrKey/
 | `Idempotency-Key` header (any other POST) | 1–255 characters; its answer is kept for 24 hours |
 | Stateless run (`POST /v1/runs`) body | 7 MiB, with inline files (4 MiB of files in all) |
 | A stateless run's `wait` | at most 60 seconds on create, 25 on `GET /v1/runs/{id}`; it then answers with the run still running |
-| A Hosted MCP wait (`send_message`, `start_agent`, `get_run`, `task_status`) | at most 45 seconds (`waitSeconds` 0 to 45; 45 when `wait` is true, 20 for `task_status`); it then answers `status: "running"` with a `taskId`, an event `cursor` and `nextPollSeconds`, not an error. 45 s stays under Codex's default 60 s MCP tool timeout |
-| Hosted MCP `newEvents` per poll | 50 events or 20 KB, whichever comes first (`moreEvents: true` when more remain; poll again with the returned `cursor`) |
+| A Hosted MCP wait (`send_message`, `start_agent`, `answer_input`, `get_run`, `task_status`) | at most 45 seconds (`waitSeconds` 0 to 45; 45 when `wait` is true, 20 for `task_status`), plus at most 2 s each for the last run read and event read; it then answers `status: "running"` with a `taskId`, an event `cursor` and `nextPollSeconds`, not an error. 45 s stays under Codex's default 60 s MCP tool timeout. The per-agent MCP `message` tool is not capped: it answers with the reply |
+| Hosted MCP `newEvents` per poll | 50 events or 20 KB (UTF-8), whichever comes first (`moreEvents: true` when more remain; poll again with the returned `cursor`) |
 | A stateless run's retention | its result, events and messages are kept for a day after it ends (`retentionSeconds`: 60 to 604800; the operator's default is `AGENT_RUN_RETENTION_SECONDS`), then deleted. Its `Idempotency-Key` names it for as long. A run whose end was never recorded (its node died at that moment) is deleted 7 days after its retention would have begun |
 | Stateless runs and limits | each counts against runs per minute and busy agents, as an agent's run does; not against agent creates or the agents a tenant has |
 

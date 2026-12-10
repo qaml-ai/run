@@ -89,6 +89,64 @@ describe("wait cap", () => {
     }
   });
 
+  /** Runs followAgentRun under fake timers and reports when (in fake ms) it answered. */
+  async function followWithFakeTimers(stub: Record<string, unknown>, deadlineMs: number, horizonMs: number) {
+    mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+    try {
+      const running = { id: "run_1", status: "running", inputs: [] } as unknown as RunRecord;
+      const extra = { requestId: 1, signal: new AbortController().signal, async sendNotification() {} };
+      const box: { outcome?: Awaited<ReturnType<typeof followAgentRun>>; at?: number } = {};
+      let now = 0;
+      void followAgentRun(stub as never, running, extra, { deadlineMs }).then((o) => { box.outcome = o; box.at = now; });
+      const flush = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+      await flush();
+      while (now < horizonMs && !box.outcome) {
+        mock.timers.tick(250);
+        now += 250;
+        await flush();
+      }
+      return box;
+    } finally {
+      mock.timers.reset();
+    }
+  }
+
+  it("holds the cap when getRun is slower than the poll interval (polls coalesce)", async () => {
+    let getRunCalls = 0;
+    const stub = {
+      getRun() {
+        getRunCalls++;
+        return new Promise((resolve) => setTimeout(() => resolve({ id: "run_1", status: "running", inputs: [] }), 2_000));
+      },
+      async fetch() { return new Response(null, { status: 404 }); },
+    };
+    const box = await followWithFakeTimers(stub, 45_000, 120_000);
+    assert.ok(box.outcome, "answered");
+    assert.equal(box.outcome.kind, "deadline");
+    assert.ok(box.at! <= 47_000, `answered at ${box.at} ms, cap 45 s + 2 s last read`);
+    assert.ok(getRunCalls <= 30, `polls coalesce: ${getRunCalls} reads in 45 s at 2 s each`);
+  });
+
+  it("holds the cap when getRun never answers", async () => {
+    const stub = { getRun: () => new Promise(() => {}), async fetch() { return new Response(null, { status: 404 }); } };
+    const box = await followWithFakeTimers(stub, 45_000, 120_000);
+    assert.ok(box.outcome, "answered");
+    assert.equal(box.outcome.kind, "deadline");
+    assert.equal(box.outcome.run.status, "running", "last known run");
+    assert.ok(box.at! <= 47_000, `answered at ${box.at} ms`);
+  });
+
+  it("holds the cap when the event socket never opens", async () => {
+    const stub = {
+      async getRun() { return { id: "run_1", status: "running", inputs: [] }; },
+      fetch: () => new Promise(() => {}),
+    };
+    const box = await followWithFakeTimers(stub, 3_000, 60_000);
+    assert.ok(box.outcome, "answered");
+    assert.equal(box.outcome.kind, "deadline");
+    assert.ok(box.at! <= 5_000, `answered at ${box.at} ms`);
+  });
+
   it("a run that settles before the deadline returns settled", async () => {
     const done = { id: "run_1", status: "completed", inputs: [] } as unknown as RunRecord;
     const stub = { async getRun() { return done; }, async fetch() { return new Response(null, { status: 404 }); } };
@@ -113,7 +171,10 @@ describe("task handles", () => {
     assert.deepEqual(parseTaskId("swarm:swm_1"), { kind: "swarm", swarmId: "swm_1" });
   });
 
-  for (const bad of ["", "run_x", "run:", "run:agent", "run::run_x", "run:agent:", "swarm:", "swarm:a:b", "job:1:2"]) {
+  for (const bad of [
+    "", "run_x", "run:", "run:agent", "run::run_x", "run:agent:", "swarm:", "swarm:a:b", "job:1:2",
+    "run:   :run_1", "run:a: run_1", "run: a:run_1", "swarm:a b",
+  ]) {
     it(`rejects '${bad}' with 400 invalid_task_id`, () => {
       assert.throws(() => parseTaskId(bad), (err: { status?: number; code?: string; message?: string }) =>
         err.status === 400 && err.code === "invalid_task_id" && /run:<agentKey>:<runId>/.test(String(err.message)));
@@ -167,6 +228,40 @@ describe("event cursor", () => {
     assert.ok(sized.newEvents.every((e) => (e.text?.length ?? 0) <= 300));
     assert.equal(sized.moreEvents, true);
     assert.equal(sized.cursor, sized.newEvents.at(-1)!.seq);
+  });
+
+  it("measures UTF-8 bytes, not UTF-16 units", () => {
+    const cjk = Array.from({ length: 50 }, (_, i) => ev(i + 1, "run_failed", { error: { message: "漢".repeat(400) } }));
+    const page = compactRunEvents(cjk, 0);
+    const bytes = new TextEncoder().encode(JSON.stringify(page.newEvents)).byteLength;
+    assert.ok(bytes <= 20_000, `${bytes} UTF-8 bytes`);
+    assert.ok(page.newEvents.length < 50, "multibyte text hits the byte cap before the count cap");
+    assert.equal(page.moreEvents, true);
+    assert.equal(page.cursor, page.newEvents.at(-1)!.seq);
+  });
+
+  it("always moves the cursor, even past one event bigger than the byte cap", () => {
+    const events = [ev(5, "run_failed", { error: { message: "x".repeat(300) } }), ev(6, "run_started")];
+    const page = compactRunEvents(events, 0, { maxBytes: 50 });
+    assert.deepEqual(page.newEvents, [{ seq: 5, type: "run_failed" }]);
+    assert.equal(page.cursor, 5);
+    assert.equal(page.moreEvents, true);
+    assert.deepEqual(compactRunEvents(events, page.cursor, { maxBytes: 50 }).newEvents, [{ seq: 6, type: "run_started" }]);
+  });
+
+  it("bounds tool names, keeps text whole across skipped events, and never splits a surrogate pair", () => {
+    const [tool] = compactRunEvents([ev(1, "tool_call_start", { name: "t".repeat(5_000) })], 0).newEvents;
+    assert.ok(tool!.tool!.length <= 100);
+    const merged = compactRunEvents([
+      ev(1, "text_delta", { delta: "Hel" }), ev(2, "thinking_start"), ev(3, "text_delta", { delta: "lo" }), ev(4, "thinking_start"),
+    ], 0);
+    assert.deepEqual(merged.newEvents, [{ seq: 4, type: "text", text: "Hello" }]);
+    assert.equal(merged.cursor, 4);
+    const emoji = compactRunEvents([ev(1, "text_delta", { delta: "a" + "😀".repeat(400) })], 0).newEvents[0]!.text!;
+    assert.ok(emoji.startsWith("…"));
+    assert.doesNotThrow(() => encodeURIComponent(emoji), "no lone surrogate");
+    const head = compactRunEvents([ev(1, "run_failed", { error: { message: "😀".repeat(400) } })], 0).newEvents[0]!.text!;
+    assert.doesNotThrow(() => encodeURIComponent(head), "no lone surrogate");
   });
 
   it("readRunEvents returns only the head cursor without one, and a page with one", async () => {

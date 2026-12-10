@@ -1039,6 +1039,23 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   const billingGate = await postMcp("/v2/mcp", { jsonrpc: "2.0", id: 999, method: "tools/list" }, billingOnlyKey);
   assert.equal(billingGate.status, 403, "billing:read-only key must be denied at /v2/mcp gate");
 
+  // task_status handles are scoped to the caller's tenant and the named agent, and need agent:read.
+  assert.equal((await callWithToken(agentsOnlyKey, "task_status", { taskId: heldJson.taskId, waitSeconds: 0 })).isError, false);
+  const mcpOnlyTask = await callWithToken(mcpOnlyKey, "task_status", { taskId: heldJson.taskId, waitSeconds: 0 });
+  assert.equal(mcpOnlyTask.isError, true, 'scopes:["mcp"] MUST be denied on task_status');
+  assert.match(mcpOnlyTask.text, /forbidden|Missing required scope/i);
+  assert.equal((await callTenantTool("upsert_agent", { key: "mcp-isolation-probe", instructions: "probe" })).isError, false);
+  const otherAgentsRun = await callTenantTool("task_status", { taskId: `run:mcp-isolation-probe:${heldJson.runId}`, waitSeconds: 0 });
+  assert.equal(otherAgentsRun.isError, true, "another agent's run is not reachable through this agent's handle");
+  assert.match(otherAgentsRun.rawText, /run_not_found/);
+  const tenantB = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "mcp-test-tenant-b", initialCreditsUsd: 1 });
+  for (const foreignTaskId of [heldJson.taskId, `run:${agent1.id}:${heldJson.runId}`]) {
+    const foreign = await callWithToken(tenantB.apiKey, "task_status", { taskId: foreignTaskId, waitSeconds: 0 });
+    assert.equal(foreign.isError, true, `tenant B must not read tenant A's task ${foreignTaskId}`);
+    assert.match(foreign.text, /agent_not_found/);
+    assert.doesNotMatch(foreign.text, /HOLD_TURN/);
+  }
+
   // ---- D. Per-Agent Hosted MCP (`/v2/agents/:idOrKey/mcp`) ----
 
   // Create a second agent via REST so we have its scoped `agt_tok_*` token

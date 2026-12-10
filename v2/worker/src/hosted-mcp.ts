@@ -17,7 +17,7 @@ import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultKeys } from "./cr
 import { resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
-import { readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
+import { DeadlineError, readStreamBounded, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
 import { listV2Models } from "./models.ts";
 import {
   OAUTH_ACCESS_PREFIX,
@@ -65,6 +65,10 @@ const MAX_RESULT = 100_000;
 const HEARTBEAT_MS = 20_000;
 const TEXT_EVERY_MS = 1_000;
 const FALLBACK_POLL_MS = 2_000;
+/** Opening the agent event socket gives up after this (then the follow polls). */
+const SOCKET_OPEN_MS = 5_000;
+/** A capped wait's last run read, and its event read, may take this much past the deadline (45 + 2 + 2 < 60 s). */
+const DEADLINE_READ_GRACE_MS = 2_000;
 const ELICIT_PREFIX = "input:";
 const TERMINAL_EVENT_TYPES = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
 
@@ -212,7 +216,8 @@ Most tools accept either an agent's key or its ID (agt_...).`,
 
 ## Streaming & Long Runs
 - Include _meta.progressToken on tools/call to receive SSE progress notifications.
-- No call blocks longer than 45 s. send_message and start_agent wait up to waitSeconds (default 45, max 45); a run still
+- On the tenant MCP no call waits on a run longer than 45 s (about 49 s at worst with its last reads). send_message,
+  start_agent and answer_input wait up to waitSeconds (default 45, max 45); a run still
   going then returns { status: "running", taskId, cursor, nextPollSeconds, hint } as a normal result, not an error.
 - Long-poll to follow a run: task_status({ taskId, cursor, waitSeconds }) or get_run({ agent, runId, cursor, waitSeconds })
   returns newEvents since cursor (type, seq, tool name or short text; at most 50 events / 20 KB) and the next cursor.
@@ -229,7 +234,8 @@ Most tools accept either an agent's key or its ID (agt_...).`,
 - Agents (upsert_agent, start_agent, configure_agent, list_agents, get_agent, fork_agent, delete_agent):
   Created/updated by durable key. Use configure_agent to patch model, instructions, spendLimitUsd, compactThresholdTokens, skills, repoId, or branch without losing history.
 - Runs & Human Inputs (send_message, get_run, task_status, get_history, list_inputs, answer_input, abort_agent):
-  Waits are capped at 45 s; a run still going returns status "running" with taskId and cursor: poll task_status.
+  Waits (send_message, start_agent, answer_input, get_run, task_status) are capped at 45 s; a run still going returns
+  status "running" with taskId and cursor: poll task_status.
   If a run returns status "input_required", inspect pending inputs via list_inputs and resume with answer_input.`,
 
   schedules: `# Agent Schedules
@@ -292,7 +298,7 @@ const HOSTED_MCP_INSTRUCTIONS = `First time? Create an agent and talk to it: sta
 Manage durable agents, definitions, skills, schedules, CamelFS repositories, and account billing on CamelRun v2 ({{BASE_URL}}).
 
 - An agent is durable and keyed: the same key refers to the same agent and its conversation history until deleted. Agent tools accept either the agent's key or its id (agt_...).
-- Use start_agent to create an agent and send its first message in one call, upsert_agent to create or update an agent, configure_agent to patch specific settings, fork_agent to branch an agent's history/repo, and send_message to run a prompt. No call waits longer than 45 s: a run still going returns status "running" with a taskId and cursor; keep polling task_status({ taskId, cursor }) until it settles (or pass wait: false and poll from the start).
+- Use start_agent to create an agent and send its first message in one call, upsert_agent to create or update an agent, configure_agent to patch specific settings, fork_agent to branch an agent's history/repo, and send_message to run a prompt. No call here waits on a run longer than 45 s: a run still going returns status "running" with a taskId and cursor; keep polling task_status({ taskId, cursor }) until it settles (or pass wait: false and poll from the start).
 - Omit model in upsert_agent or upsert_definition to use the account default (whoami shows defaultModel and any starterCreditUsd/starterCreditModel; starter credit covers azure/gpt-6-luna on platform keys with no payment upfront; with the account's own provider key for any provider, starter credit covers agent time and VM for any model).
 - If a run pauses with status "input_required", inspect pending items with list_inputs and call answer_input with the inputId to resume the turn.
 - Use list_schedules, add_schedule, and delete_schedule to manage cron, interval, or one-shot wake-ups.
@@ -694,30 +700,65 @@ export async function followAgentRun(
     ) => Promise<boolean>;
   },
 ): Promise<FollowOutcome> {
+  // With a deadline, every step answers by it: the deadline is fixed before any I/O, each run read is bounded by the
+  // time left, and the loop checks the deadline and abort before any queued item (polls and events queue up behind a
+  // slow read; they must not delay the answer).
+  const deadlineAt = opts?.deadlineMs !== undefined ? Date.now() + Math.max(0, opts.deadlineMs) : undefined;
+  const remaining = () => (deadlineAt === undefined ? Infinity : deadlineAt - Date.now());
   const targetRunId = initialRun.batchedInto ?? initialRun.id;
-  let current = targetRunId !== initialRun.id ? await stub.getRun(targetRunId) : initialRun;
+  let current = initialRun;
+  /** Reads the run; with a deadline, gives up after the time left (+ `graceMs`) and keeps the last known record. */
+  const readRun = async (graceMs = 0): Promise<RunRecord> => {
+    const left = remaining();
+    if (left === Infinity) return stub.getRun(targetRunId);
+    try {
+      return await withTimeout(stub.getRun(targetRunId), Math.max(1, left + graceMs), "follow run: getRun");
+    } catch (err) {
+      if (err instanceof DeadlineError) return current;
+      throw err;
+    }
+  };
+  if (targetRunId !== initialRun.id) current = await readRun();
   const handlesInput = Boolean(opts?.onInputRequired);
   if (isSettledStatus(current.status, handlesInput)) return { kind: "settled", run: current };
   if (extra.signal.aborted) return { kind: "aborted", run: current };
 
+  const atDeadline = async (): Promise<FollowOutcome> => {
+    current = await readRun(DEADLINE_READ_GRACE_MS);
+    return isSettledStatus(current.status, handlesInput) ? { kind: "settled", run: current } : { kind: "deadline", run: current };
+  };
   const inbox = new AsyncInbox<FollowItem>();
   const progress = createProgressReporter(extra);
   const onAbort = () => inbox.push({ kind: "aborted" });
   extra.signal.addEventListener("abort", onAbort, { once: true });
-  const socket = await openAgentEventSocket(stub, inbox);
-  const pollTimer = setInterval(() => inbox.push({ kind: "poll" }), socket ? FALLBACK_POLL_MS : 250);
-  const deadlineTimer = opts?.deadlineMs !== undefined
-    ? setTimeout(() => inbox.push({ kind: "deadline" }), Math.max(0, opts.deadlineMs))
+  let deadlineHit = false;
+  const deadlineTimer = deadlineAt !== undefined
+    ? setTimeout(() => {
+      deadlineHit = true;
+      inbox.push({ kind: "deadline" });
+    }, Math.max(0, remaining()))
     : undefined;
+  let socket: WebSocket | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
   const askedIds = new Set<string>();
   try {
-    if (socket && current.status !== "input_required") current = await stub.getRun(targetRunId);
+    socket = await openAgentEventSocketWithin(stub, inbox, Math.max(1, Math.min(SOCKET_OPEN_MS, remaining())));
+    // Coalesced: at most one poll waits in the inbox, however slow a read is.
+    let pollQueued = false;
+    pollTimer = setInterval(() => {
+      if (pollQueued) return;
+      pollQueued = true;
+      inbox.push({ kind: "poll" });
+    }, socket ? FALLBACK_POLL_MS : 250);
+    if (socket && current.status !== "input_required" && !deadlineHit) current = await readRun();
     for (;;) {
       if (isSettledStatus(current.status, handlesInput)) return { kind: "settled", run: current };
+      if (extra.signal.aborted) return { kind: "aborted", run: current };
+      if (deadlineHit || remaining() <= 0) return await atDeadline();
       if (current.status === "input_required" && opts?.onInputRequired) {
         const pending = (current.inputs ?? []).filter((inp) => inp.status === "pending");
         if (pending.length === 0) {
-          current = await stub.getRun(targetRunId);
+          current = await readRun();
           continue;
         }
         const nextUnasked = pending.find((inp) => !askedIds.has(inp.id));
@@ -732,38 +773,63 @@ export async function followAgentRun(
       }
 
       const item = await inbox.next();
-      if (item.kind === "aborted") return { kind: "aborted", run: current };
-      if (item.kind === "deadline") {
-        current = await stub.getRun(targetRunId);
-        return isSettledStatus(current.status, handlesInput) ? { kind: "settled", run: current } : { kind: "deadline", run: current };
-      }
+      // Abort and the deadline win over whatever else is queued.
+      if (item.kind === "aborted" || extra.signal.aborted) return { kind: "aborted", run: current };
+      if (item.kind === "deadline" || deadlineHit || remaining() <= 0) return await atDeadline();
       if (item.kind === "poll") {
-        current = await stub.getRun(targetRunId);
+        pollQueued = false;
+        current = await readRun();
       } else if (item.kind === "reply") {
         const settled = await settleElicitationReply(stub, item.input, item.message, item.trustedResponder);
-        current = await stub.getRun(targetRunId);
+        current = await readRun();
         if (!settled) {
           const stillPending = (current.inputs ?? []).filter((inp) => inp.status === "pending");
           if (stillPending.length > 0) return { kind: "input_required", run: current, inputs: stillPending };
         }
       } else if (item.kind === "event" && item.runId === targetRunId) {
         if (TERMINAL_EVENT_TYPES.has(item.event.type) || item.event.type === "input_resolved") {
-          current = await stub.getRun(targetRunId);
+          current = await readRun();
         } else {
           progress.event(item.event);
         }
       }
     }
   } finally {
-    clearInterval(pollTimer);
+    if (pollTimer !== undefined) clearInterval(pollTimer);
     if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
     extra.signal.removeEventListener("abort", onAbort);
     progress.stop();
-    try {
-      socket?.close(1000, "done");
-    } catch {
-      // Ignore close errors
-    }
+    closeQuietly(socket);
+  }
+}
+
+function closeQuietly(socket: WebSocket | null): void {
+  try {
+    socket?.close(1000, "done");
+  } catch {
+    // Ignore close errors
+  }
+}
+
+/** One event poll, bounded so a capped wait still answers on time; on timeout the cursor stays where it was. */
+async function readRunEventsWithin(stub: RpcStub<AgentDO>, runId: string, cursor: number | undefined): ReturnType<typeof readRunEvents> {
+  try {
+    return await withTimeout(readRunEvents(stub, runId, cursor), DEADLINE_READ_GRACE_MS, "poll run: getEvents");
+  } catch (err) {
+    if (!(err instanceof DeadlineError)) throw err;
+    return cursor === undefined ? {} : { cursor, newEvents: [], moreEvents: true };
+  }
+}
+
+/** Opens the agent event socket within `ms`, else follows by polling (a socket that opens late is closed). */
+async function openAgentEventSocketWithin(stub: RpcStub<AgentDO>, inbox: AsyncInbox<FollowItem>, ms: number): Promise<WebSocket | null> {
+  const opening = openAgentEventSocket(stub, inbox);
+  try {
+    return await withTimeout(opening, ms, "follow run: open event socket");
+  } catch (err) {
+    if (!(err instanceof DeadlineError)) throw err;
+    void opening.then(closeQuietly, () => {});
+    return null;
   }
 }
 
@@ -1039,8 +1105,18 @@ function createTenantMcpServer(
         };
       }
       current = outcome.run;
+    } else if (run.batchedInto) {
+      // A steered message folded into another run: its events and result are that run's.
+      current = await stub.getRun(run.batchedInto);
     }
-    const events = await readRunEvents(stub, current.id, cursor);
+    const events = await readRunEventsWithin(stub, current.id, cursor);
+    if (isRunInFlight(current.status) && events.newEvents?.some((e) => TERMINAL_EVENT_TYPES.has(e.type))) {
+      // Settled between the run read and the event read: report the settled run, not "running".
+      current = await withTimeout(stub.getRun(current.id), DEADLINE_READ_GRACE_MS, "poll run: getRun").catch((err: unknown) => {
+        if (err instanceof DeadlineError) return current;
+        throw err;
+      });
+    }
     return {
       ...summarizeRun(agent, current),
       taskId: runTaskId(agent.key, current.id),
@@ -1540,7 +1616,7 @@ function createTenantMcpServer(
     }, "agent:read");
 
   registerAgent("answer_input", "Answer pending input",
-    "Answer a pending approval or human question on an agent and resume its paused run. Supports both v2 (inputId, approved, answer) and v1/alias (id, value) parameters.",
+    `Answer a pending approval or human question on an agent and resume its paused run. Supports both v2 (inputId, approved, answer) and v1/alias (id, value) parameters. Waits for the resumed run at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a run still going then returns status running with taskId and cursor: poll task_status.`,
     {
       inputId: z.string().min(1).optional().describe("Pending input ID (inp_...)"),
       id: z.string().min(1).optional().describe("Alias for inputId"),
@@ -1551,9 +1627,10 @@ function createTenantMcpServer(
         .describe("Alias for approved/answer (v1 compatibility: boolean approves/declines, 'decline' declines, else sets answer)"),
       message: z.string().max(4000).optional()
         .describe("Reason for a decline (with approved: false); the agent's model sees it with the denial"),
-      wait: z.boolean().optional().describe("Wait for the resumed run to settle (default true)"),
+      wait: z.boolean().optional().describe(`Wait for the resumed run to settle (default true, at most ${MAX_WAIT_SECONDS} s)`),
+      waitSeconds: waitSecondsSchema.optional(),
     }, { ...destructiveAnn, openWorldHint: true },
-    async ({ inputId, id, approved, answer, value, message, wait }, { entry, stub }) => {
+    async ({ inputId, id, approved, answer, value, message, wait, waitSeconds }, { entry, stub }, extra) => {
       const resolvedInputId = (inputId ?? id)?.trim();
       if (!resolvedInputId) throw new ApiError(400, "invalid_request", "Provide `inputId` (or `id`)");
       let resolvedApproved = approved;
@@ -1563,9 +1640,11 @@ function createTenantMcpServer(
         else if (value === "decline") resolvedApproved = false;
         else resolvedAnswer = value;
       }
-      return summarizeRun(entry, await stub.respondToInput(
-        resolvedInputId, pickDefined({ approved: resolvedApproved, answer: resolvedAnswer, wait: wait !== false, message }), true,
-      ));
+      // Answer without waiting in the agent, then follow the resumed run here under the same 45 s cap as send_message.
+      const run = await stub.respondToInput(
+        resolvedInputId, pickDefined({ approved: resolvedApproved, answer: resolvedAnswer, wait: false, message }), true,
+      );
+      return followAndSummarizeRun(stub, entry, run, resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS), extra);
     }, "agent:input");
 
   registerAgent("abort_agent", "Abort agent run",

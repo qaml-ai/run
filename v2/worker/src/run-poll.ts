@@ -22,10 +22,12 @@ export const DEFAULT_WAIT_SECONDS = MAX_WAIT_SECONDS;
 export const TASK_STATUS_DEFAULT_WAIT_SECONDS = 20;
 /** At most this many compact events per poll. */
 export const MAX_POLL_EVENTS = 50;
-/** At most this many bytes of compact events (JSON) per poll. */
+/** At most this many UTF-8 bytes of compact events (JSON) per poll. */
 export const MAX_POLL_EVENT_BYTES = 20_000;
 /** Text carried by one compact event (the tail of a coalesced text stream, or an error/question). */
 export const MAX_EVENT_TEXT = 300;
+/** A tool name in a compact event is cut to this. */
+export const MAX_TOOL_NAME = 100;
 /** `AgentDO.getEvents` returns at most this many events per page; a full page means more may follow. */
 export const EVENT_PAGE_SIZE = 500;
 
@@ -68,12 +70,14 @@ export function parseTaskId(raw: string): TaskHandle {
     if (last < 0) throw bad("missing the run id");
     const agentKey = rest.slice(0, last);
     const runId = rest.slice(last + 1);
-    if (!agentKey) throw bad("empty agent key");
+    if (!agentKey.trim()) throw bad("empty agent key");
+    if (agentKey !== agentKey.trim()) throw bad("whitespace around the agent key");
     if (!runId) throw bad("empty run id");
+    if (/\s/.test(runId)) throw bad("whitespace in the run id");
     return { kind: "run", agentKey, runId };
   }
   if (kind === "swarm") {
-    if (!rest || rest.includes(":")) throw bad("bad swarm id");
+    if (!rest || rest.includes(":") || /\s/.test(rest)) throw bad("bad swarm id");
     return { kind: "swarm", swarmId: rest };
   }
   throw bad(`unknown kind '${kind.slice(0, 40)}'`);
@@ -100,17 +104,31 @@ export interface CompactEventsPage {
 /** Event types with no value to a polling client (the cursor still moves past them). */
 const SKIPPED_EVENT_TYPES = new Set(["thinking_start", "message_start", "message_end", "text_end"]);
 
+const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+/** The first `n` UTF-16 units of `s`, never ending on half a surrogate pair. */
+const headOf = (s: string, n: number) => (isHighSurrogate(s.charCodeAt(n - 1)) ? s.slice(0, n - 1) : s.slice(0, n));
+/** The last `n` UTF-16 units of `s`, never starting on half a surrogate pair. */
+const tailOf = (s: string, n: number) => {
+  const t = s.slice(-n);
+  return t.length > 0 && isLowSurrogate(t.charCodeAt(0)) ? t.slice(1) : t;
+};
+
 const shortText = (value: unknown, max = MAX_EVENT_TEXT): string | undefined => {
   if (typeof value !== "string" || value.length === 0) return undefined;
-  return value.length > max ? `${value.slice(0, max - 1)}…` : value;
+  return value.length > max ? `${headOf(value, max - 1)}…` : value;
 };
+
+const utf8 = new TextEncoder();
+const jsonBytes = (value: unknown) => utf8.encode(JSON.stringify(value)).byteLength;
 
 function compactOne(ev: AgentEventRecord): CompactEvent | null {
   if (SKIPPED_EVENT_TYPES.has(ev.type)) return null;
   const data = ev.data ?? {};
   const out: CompactEvent = { seq: ev.seq, type: ev.type };
   if (ev.type === "tool_call_start" || ev.type === "tool_call_end") {
-    if (typeof data.name === "string") out.tool = data.name;
+    const tool = shortText(data.name, MAX_TOOL_NAME);
+    if (tool !== undefined) out.tool = tool;
     if (typeof data.ok === "boolean") out.ok = data.ok;
     return out;
   }
@@ -123,9 +141,10 @@ function compactOne(ev: AgentEventRecord): CompactEvent | null {
 }
 
 /**
- * Compacts raw events (seq-ascending, all newer than `cursor`) into at most `maxEvents` items and `maxBytes` of JSON.
- * Consecutive `text_delta`s become one `{ type: "text", text: <tail> }`. The returned cursor is the last raw seq the
- * page covers, so the next poll neither repeats nor skips an event.
+ * Compacts raw events (seq-ascending, all newer than `cursor`) into at most `maxEvents` items and `maxBytes` UTF-8
+ * bytes of JSON. Consecutive `text_delta`s become one `{ type: "text", text: <tail> }` (events with nothing to show,
+ * such as `thinking_start`, do not split it). The returned cursor is the last raw seq the page covers, so the next poll
+ * neither repeats nor skips an event, and it always moves past at least one event when there are any.
  */
 export function compactRunEvents(
   events: readonly AgentEventRecord[],
@@ -141,7 +160,7 @@ export function compactRunEvents(
   let textBuf = "";
   const flushText = () => {
     if (textSeq < 0) return;
-    const tail = textBuf.length > MAX_EVENT_TEXT ? `…${textBuf.slice(-(MAX_EVENT_TEXT - 1))}` : textBuf;
+    const tail = textBuf.length > MAX_EVENT_TEXT ? `…${tailOf(textBuf, MAX_EVENT_TEXT - 1)}` : textBuf;
     items.push({ ev: tail ? { seq: textSeq, type: "text", text: tail } : null, upTo: textSeq });
     textSeq = -1;
     textBuf = "";
@@ -155,8 +174,14 @@ export function compactRunEvents(
       textBuf = (textBuf + delta).slice(-MAX_EVENT_TEXT * 2);
       continue;
     }
+    const compact = compactOne(ev);
+    if (compact === null && textSeq >= 0) {
+      // Nothing to show: the open text item covers it, so the text is not split.
+      textSeq = ev.seq;
+      continue;
+    }
     flushText();
-    items.push({ ev: compactOne(ev), upTo: ev.seq });
+    items.push({ ev: compact, upTo: ev.seq });
   }
   flushText();
 
@@ -166,12 +191,18 @@ export function compactRunEvents(
   let cut = false;
   for (const item of items) {
     if (item.ev) {
-      const size = JSON.stringify(item.ev).length + 1;
+      let ev = item.ev;
+      let size = jsonBytes(ev) + 1;
       if (newEvents.length >= maxEvents || bytes + size > maxBytes) {
-        cut = true;
-        break;
+        if (newEvents.length > 0) {
+          cut = true;
+          break;
+        }
+        // The first event alone is over the byte cap: send its bare type so the cursor still moves on.
+        ev = { seq: ev.seq, type: ev.type };
+        size = jsonBytes(ev) + 1;
       }
-      newEvents.push(item.ev);
+      newEvents.push(ev);
       bytes += size;
     }
     next = item.upTo;
@@ -187,7 +218,7 @@ export interface RunEventSource {
 /** One poll: compact events of `runId` after `cursor`, or (no cursor) just the run's current cursor. */
 export async function readRunEvents(
   source: RunEventSource, runId: string, cursor: number | undefined,
-): Promise<{ cursor: number; newEvents?: CompactEvent[]; moreEvents?: boolean }> {
+): Promise<{ cursor?: number; newEvents?: CompactEvent[]; moreEvents?: boolean }> {
   if (cursor === undefined) {
     const { nextAfter } = await source.getEvents({ after: "latest", runId });
     return { cursor: nextAfter };

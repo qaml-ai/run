@@ -79,7 +79,7 @@ account default model (paid by the starter credit) and returns its first reply i
 
 1. `upsert_agent({ key: "quickstart", model: "azure/gpt-6-luna", instructions: "Answer in one sentence." })`
 2. `send_message({ agent: "quickstart", message: "What is a durable agent?" })`
-3. No call waits longer than 45 s. If the run is still queued or running, it returns `status: "running"` with a `taskId` and `cursor`: call `task_status({ taskId, cursor })` (or `get_run({ agent: "quickstart", runId, cursor, waitSeconds: 45 })`) until it settles. For tool and workflow details, call `read_docs({ topic: "mcp" })`.
+3. Hosted MCP tools wait on a run at most 45 s. If the run is still queued or running, it returns `status: "running"` with a `taskId` and `cursor`: call `task_status({ taskId, cursor })` (or `get_run({ agent: "quickstart", runId, cursor, waitSeconds: 45 })`) until it settles. For tool and workflow details, call `read_docs({ topic: "mcp" })`.
 
 ## Compatibility APIs
 
