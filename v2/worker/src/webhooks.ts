@@ -4,15 +4,27 @@ import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { openSecret, randomId, signStandardWebhook, signWebhookPayload, vaultKeys } from "./crypto.ts";
 import { CMA_WEBHOOK_TEST_EVENT, cmaWebhookData, cmaWebhookEnvelope } from "./compat/anthropic/webhook-events.ts";
 import { DISABLED_INVALID_ADDRESS, DISABLED_REDIRECT } from "./compat/anthropic/webhook-store.ts";
-import type { WebhookDelivery, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant-do.ts";
+import type { WebhookCreateResult, WebhookDelivery, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant-do.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type QueueMessagePayload } from "./types.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 import { isOpsAlertEvent } from "./ops-alert-events.ts";
 
-export type { WebhookView };
+export type { WebhookCreateResult, WebhookView };
 
 export const MAX_WEBHOOK_RETRY_AFTER_MS = 300_000;
+
+/**
+ * Webhook endpoints per tenant, enabled or paused; `POST /v2/webhooks` past it is `409 webhook_limit_reached`, and a
+ * tenant already above it keeps its endpoints. Chosen from our delivery costs, not copied from v1's 16: every event is
+ * POSTed to every matching endpoint, all started at once in one invocation (`deliverWebhookMessage`), and a failure
+ * retries the whole message to all of them, so each endpoint adds a POST to every event and every retry. Past 6 the
+ * sends also queue behind Workers' 6 open connections while their 10 s deadlines run, so slow receivers can time out
+ * healthy ones (a delivery-code issue no cap fully fixes: the outboxes drain 10 events at once). One endpoint takes any
+ * number of event types, so 12 covers one per receiver (production, staging, a few Zaps or workflows); raising it later
+ * breaks no one, lowering it would. See docs/operations/unreleased/webhook-create-idempotent.md.
+ */
+export const MAX_WEBHOOKS_PER_TENANT = 12;
 
 export class WebhookRetryableError extends Error {
   readonly status: number;
@@ -42,8 +54,8 @@ export function parseRetryAfterMs(headerValue: string | null, now = Date.now()):
 export async function createWebhookRecord(
   env: Env,
   tenantId: string,
-  input: { url: string; events?: unknown; secret?: string },
-): Promise<WebhookView & { secret: string }> {
+  input: { url: string; events?: unknown; secret?: unknown },
+): Promise<WebhookCreateResult> {
   assertSafeWebhookUrl(input.url, env);
   return getTenantStub(env, tenantId).createWebhook(input);
 }

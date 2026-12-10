@@ -2759,7 +2759,10 @@ app.post("/v2/webhooks", tenantRoute(async (c, auth) => {
   };
   assertSafeWebhookUrl(body.url, c.env);
   body.events = parseWebhookEvents(body.events);
-  return c.json(await createWebhookRecord(c.env, auth.tenantId, body), 201);
+  // An identical create (same URL and events) returns the existing endpoint with 200 instead of adding one: a retry
+  // after a lost 201 must not double every delivery. A Durable Object still on older code sends no `created`.
+  const { created, ...hook } = await createWebhookRecord(c.env, auth.tenantId, body);
+  return c.json(hook, created === false ? 200 : 201);
 }));
 
 app.get("/v2/webhooks", tenantRoute(async (c, auth) =>

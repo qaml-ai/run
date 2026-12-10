@@ -1052,6 +1052,28 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   `503 history_unconfirmed`, nothing stored.
 - `POST /v2/webhooks` / `GET /v2/webhooks` / `PATCH /v2/webhooks/:id` / `DELETE /v2/webhooks/:id` /
   `POST /v2/webhooks/:id/test` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default, or `null`, or `[]`) is `["*"]`, every type except opt-in ones.
+  - `POST /v2/webhooks` is idempotent. If the account already has an enabled webhook with the same `url` and the
+    same `events`, nothing is added and that webhook is returned with `200` instead of `201`.
+    - The `url` is compared as a parsed URL, so host case, a default port, a `#fragment` and a trailing dot on the host
+      do not matter. The `events` are compared as a set: order and repeats do not matter, and none and `["*"]` are the
+      same.
+    - A client whose `201` was lost (a timeout) can send the same request again without getting a second endpoint and
+      every event twice.
+    - A create never rotates the secret, and never shows it to a caller that doesn't already know it:
+      - A request that sends `secret` must send the stored one. It gets that secret back; a different one is
+        `409 webhook_exists` (the message names the webhook).
+      - A request that sends no `secret` gets the webhook without `secret`. If you lost the first answer and need the
+        generated secret, delete the webhook and add it again.
+      - A `secret` that is not a string is `400 invalid_request`.
+    - A deleted webhook is gone and a paused one (`enabled: false`) gets nothing, so neither stops a new create with the
+      same URL and events. A different URL or event set is always a new webhook.
+  - An account has at most 12 webhooks, enabled or paused.
+    - Past it, `POST /v2/webhooks` is `409 webhook_limit_reached` and nothing is created. Delete one first, or give one
+      endpoint several event types.
+    - A retry of an existing webhook (above) still works at the limit.
+    - An account that already had more keeps them: they list, change, test and deliver as before.
+    - The reason: every event goes to every matching webhook, and a failed send retries the event to all of them, so
+      each webhook adds a request to every event and every retry.
   - `events` must be an array of event type strings, none blank, kept as sent (V2-L20). Anything else is
     `400 invalid_request` and nothing is created. Webhooks created before this check can hold a string or an array
     with other entries: delivery reads a string as the one type it names, keeps an array's non-blank strings, and
