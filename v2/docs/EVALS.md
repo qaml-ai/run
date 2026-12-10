@@ -16,7 +16,9 @@ Use the base URL `https://run.camelai.com` and the header `Authorization: Bearer
 tenant-scoped. Use `Content-Type: application/json` for requests with a JSON body.
 
 Set and run reads, including comparisons, require `agent:read`. Creating or deleting a set, starting a run
-and cancelling a run require `agent:run`. Errors use this shape.
+and cancelling a run require `agent:run`. A run with a variant copied from an existing agent (`agent`) also requires
+`agent:admin`: it runs that agent's tools and MCP servers, with their credentials, under the settings you give, which
+is the same power as editing or forking the agent. Errors use this shape.
 
 ```json
 {
@@ -99,11 +101,15 @@ Lists sets with their current version and case count. The request has no body.
 ### `GET /v2/evals/sets/:slug?version=N`
 
 Returns the same eval set JSON as PUT. The request has no body. Omit `version` for the latest version.
-Old versions stay readable so you can run the same cases again.
+The newest 20 versions stay readable, plus any version a kept run used, so you can run the same cases again.
+
+A `code` grader's `env` values are write-only, like a run's `verify.env`: every read returns `"***"`. A PUT that
+sends `"***"` back keeps the saved value of the same grader (same case, grader id, command and cwd); otherwise it
+fails with `400 redacted_value_unmatched`. So a set read with GET can be sent back with PUT as it is.
 
 ### `DELETE /v2/evals/sets/:slug`
 
-Deletes the set. Past runs stay readable. The request has no body.
+Deletes the set. Past runs stay readable, with the set versions they used. The request has no body.
 
 ```json
 { "deleted": true }
@@ -142,7 +148,7 @@ Each needs a `name` and either an agent key in `agent` with optional `overrides`
 
 Both `overrides` and `config` accept `model`, `instructions`, `builtins`, `builtinTools`, `skills`,
 `tools`, `mcpServers`, `thinkingLevel`, `network`, `webTools`, `sandbox`, `instanceType`, `keyScope`,
-`language`, `browser`, `search` and `maxSteps`. These are a subset of the
+`language`, `browser` and `search`. These are a subset of the
 [keyed agent config fields](API_V2.md#durable-keyed-agents-v2agents).
 
 ```json
@@ -211,8 +217,9 @@ budget after the trials. Once a share or the budget runs out, the run ends `budg
 
 ### `GET /v2/evals/runs/:id`
 
-Returns the run view, including per-trial results by default. The request has no body. Use `?results=false`
-to omit `results` when polling or reading only aggregate metrics.
+Returns the run view, including a page of per-trial results by default (200, in variant, case and trial order;
+`?resultsLimit=` up to 1,000). `resultsNextCursor` is set while more remain: pass it as `?resultsCursor=`. The
+request has no body. Use `?results=false` to omit `results` when polling or reading only aggregate metrics.
 
 ```json
 {
@@ -334,11 +341,12 @@ least one graded trial of that case. `ungradedCases` lists cases where at least 
 
 ### `POST /v2/evals/runs/:id/cancel`
 
-Cancels the run and keeps finished trials. The request has no body. The response is a run view with
-status `cancelled`. This example shows its ID and status.
+Cancels the run and keeps finished trials. The request has no body. The response is the run view with
+`cancelling: true` while running swarms stop and finished trials are graded; the status becomes `cancelled`
+(with `endedAt`) once that is done. A run that has already ended is returned as it is.
 
 ```json
-{ "id": "evr_a", "status": "cancelled" }
+{ "id": "evr_a", "status": "running", "cancelling": true }
 ```
 
 ### `POST /v2/evals/compare`
@@ -400,7 +408,11 @@ All statuses except `queued` and `running` are terminal.
 | --- | --- |
 | 200 cases per set | Each variant uses a swarm with one item per case and trial. A swarm holds up to 2,000 items. |
 | 10 trials per case and variant | Repeats measure variation in agent runs. Beyond 10, cost grows faster than the additional signal. |
-| 5 variants per run | At most 10,000 trials (5 × 200 × 10), a size intended to fit in a day with a spend cap. |
+| 5 variants per run | Enough for an A/B/n comparison; more variants split the budget and concurrency too thin. |
+| 2,000 trials per run (cases × trials × variants) | A swarm holds at most 2,000 items, and a run's results are aggregated in one Durable Object. Split a bigger study into several runs. |
+| 2,000 LLM judgements per run (trials × `llm` graders) | Judges run in swarms of 100; the same bound keeps a run's grading in one object's memory. |
+| 200 eval sets per account, 200 finished runs kept | Older finished runs and their results are deleted when a new run finishes. |
+| `trialSpendLimitUsd` at most a variant's budget share | A trial cannot spend more than its variant may. |
 | 64 KiB per case as JSON | Larger fixtures belong in workspace files. |
 | 20 graders per case | Split cases that need more than 20 checks on one answer. |
 | 100 concurrent trials | Matches the swarm concurrency cap. |

@@ -18,12 +18,12 @@ export interface PendingJudgeRow {
   answer: string;
 }
 
-export interface JudgeMetadata {
+export type JudgeMetadata = {
   variant: string;
   caseId: string;
   trial: number;
   graderId: string;
-}
+};
 
 export interface JudgeItem {
   prompt: string;
