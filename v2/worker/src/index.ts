@@ -1220,8 +1220,15 @@ app.get("/v2/repos/:repoId/history", repoRoute("repo:read", async (c, { repo, cf
 ));
 
 app.post("/v2/repos/:repoId/fork", repoRoute("repo:write", async (c, { tenantStub, repo, cfs }) => {
-  const body = await readOptionalJson<{ name?: string; sourceRef?: string; atCommit?: string }>(c);
-  const forked = await cfs.forkLineage(repo.lineage, { sourceRef: body.sourceRef || repo.defaultRef, atCommit: body.atCommit });
+  const body = await readOptionalJson<{ name?: string; sourceRef?: string; atCommit?: string; shallow?: unknown }>(c);
+  if (body.shallow !== undefined && typeof body.shallow !== "boolean") {
+    throw new ApiError(400, "invalid_request", "`shallow` must be a boolean");
+  }
+  const forked = await cfs.forkLineage(repo.lineage, {
+    sourceRef: body.sourceRef || repo.defaultRef,
+    atCommit: body.atCommit,
+    ...(body.shallow !== undefined ? { shallow: body.shallow } : {}),
+  });
   return c.json(await tenantStub.createRepo({
     name: body.name || `${repo.name}-fork`,
     existingLineage: forked.lineage,

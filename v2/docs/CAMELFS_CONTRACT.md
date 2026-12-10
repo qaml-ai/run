@@ -36,7 +36,8 @@ Stops any active VMs on the lineage, marks it deleted, and purges refs/objects.
 
 ### `POST /v1/lineages/{lineage}/fork`
 Creates `targetLineage` initialized from `sourceRef` (default `refs/heads/main`), copying/sharing reachable objects so both lineages evolve independently.
-- Request: `{ "targetLineage"?: string, "sourceRef"?: string, "targetRef"?: string, "atCommit"?: string }`
+- Request: `{ "targetLineage"?: string, "sourceRef"?: string, "targetRef"?: string, "atCommit"?: string, "shallow"?: boolean }`
+  - `shallow: true` (Cloudflare backend; standalone `camelfsd` answers `501 shallow_fork_unsupported`): creates a single root commit (`parents: []`) at the resolved tree with no parent history, hands over only pending objects reachable from that tree (plus the root commit), and makes explicit `targetLineage` forks idempotent across retries for the same source lineage, commit, ref, and tenant (`409 cas_conflict` on mismatch).
 - Response `200`: `{ "lineage": "lin_...", "ref": "refs/heads/main", "commit": "<sha256>", "tree": "<sha256>" }`
 
 ### `GET /v1/lineages/{lineage}/refs?prefix=refs/heads/`

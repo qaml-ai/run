@@ -383,6 +383,7 @@ export const API_ERROR_CODES = {
   services_unsupported: { status: 501 },
   settlement_failed: { status: 503, retryable: true },
   settlement_pending: { status: 503, retryable: true },
+  shallow_fork_unsupported: { status: 501 },
   signup_identity_conflict: { status: 409 },
   signup_unavailable: { status: 503, retryable: true },
   skill_not_found: { status: 404 },

@@ -308,6 +308,7 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
   - A repo camelRun provisioned for an agent carries `ownerAgentId`: deleting that agent deletes the repo when nothing
     else uses it (see `DELETE /v2/agents/:idOrKey`).
 - `GET /v2/repos/:repoId/files?at=&path=` / `POST /v2/repos/:repoId/write` / `GET /v2/repos/:repoId/ls` / `POST /v2/repos/:repoId/grep` / `POST /v2/repos/:repoId/restore` / `GET /v2/repos/:repoId/history`
+- `POST /v2/repos/:repoId/fork`: `{ name?, sourceRef?, atCommit?, shallow? }` -> `201` new forked repository (`shallow: true` creates a single root commit at that tree with no parent history and hands over only reachable pending objects; Cloudflare camelFS backend only).
 - **Large files.** `POST /v2/repos/:repoId/write` takes its file bytes inline (`content`, `base64`) and is at most
   32 MiB of JSON (`413 request_too_large`): the write reaches the repo's Durable Object in one RPC, whose serialized
   arguments Workers caps at 32 MiB. Larger files go up first, one per request, and the write names them:
