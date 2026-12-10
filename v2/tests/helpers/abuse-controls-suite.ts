@@ -164,6 +164,18 @@ export function abuseControlsSuite(engine: DurableTaskEngine): void {
     }
   });
 
+  await t.test("VM time straddling the quota-day boundary counts toward the day it ran in",async()=>{
+    // The CI failure near 00:03 UTC, made deterministic: five minutes of VM time of which only one is in today.
+    const tenant="quota-day-boundary",vm="vm-boundary";
+    await call(tenant,"init",{id:tenant});
+    await call(tenant,"vm",{id:vm});
+    await call(tenant,"advance-vms",{ms:300_000});
+    await call(tenant,"quota-day-started",{ago:60_000});
+    const status=await call(tenant,"sample",{id:vm,at:Date.now(),bytes:0});
+    assert.ok(status.usage.vmMinutes>=1 && status.usage.vmMinutes<1.5,`today has only the minute since the boundary: ${status.usage.vmMinutes}`);
+    assert.equal(status.suspended,false,"yesterday's four minutes do not count toward today's quota");
+  });
+
   await t.test("recovery Workflow: joined by instance id, a transient resume failure retried",async()=>{
     const tenant="wf-recovery",vm="wf-vm";
     await call(tenant,"init",{id:tenant});

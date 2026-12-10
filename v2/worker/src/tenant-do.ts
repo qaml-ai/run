@@ -7,7 +7,7 @@ import type { RunReport } from "./pi/run-report-outbox.ts";
 import type { ChannelRuntimeConfig } from "./channels/types.ts";
 import * as cmaWebhooks from "./compat/anthropic/webhook-store.ts";
 import type { CmaWebhookEvent } from "./compat/anthropic/webhook-events.ts";
-import { TenantAbuseControls, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult } from "./abuse-controls.ts";
+import { TenantAbuseControls, type AbuseControlsOptions, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult } from "./abuse-controls.ts";
 import type { AbuseVmOutcome, AbuseWorkflowRecord } from "./abuse-workflow-record.ts";
 import type { InfraCreditRecord } from "./ops-metadata.ts";
 import type { FundingHeadroom } from "./funding-guard.ts";
@@ -93,6 +93,8 @@ export class TenantDO extends DurableObject<Env> {
   /** Jobs running in this isolate, with the earliest time a caller asked for while each ran. */
   private readonly runningJobs = new Map<string, number | null>();
   private abuseState?: TenantAbuseControls;
+  /** Options for the abuse controls; a test fixture pins the quota day here. */
+  protected readonly abuseControlsOptions: AbuseControlsOptions = {};
   private abuseInventoryStep?: Promise<{done:boolean;phase:string;objects:number;bytes:number;skipped:number;status:AbuseStatus}>;
   private textRunSchemaReady = false;
   private voiceSchemaReady = false;

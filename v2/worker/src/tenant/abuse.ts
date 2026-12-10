@@ -15,7 +15,7 @@ import { ensureSql, neverInitialized, scheduleJob } from "./runtime.ts";
 
 export function abuseControls(t: Tenant): TenantAbuseControls {
   ensureSql(t);
-  return t.abuseState ??= new TenantAbuseControls(t.ctx.storage, t.env, () => requireProfile(t));
+  return t.abuseState ??= new TenantAbuseControls(t.ctx.storage, t.env, () => requireProfile(t), t.abuseControlsOptions);
 }
 
 export async function ensureAbuseIdentity(t: Tenant): Promise<TenantAbuseControls> {

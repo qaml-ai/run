@@ -5,6 +5,7 @@ import { AbuseStopWorkflow as RuntimeStop, AbuseUnsuspendWorkflow as RuntimeUnsu
 import { FAST_ABUSE_RETRIES, settleAbuseWorkflows } from "../helpers/abuse-workflows.ts";
 import { registerDurableWorkflow } from "../../worker/src/lib/durable-task.ts";
 import { DurableTaskDO as RuntimeDurableTaskDO } from "../../worker/src/lib/durable-task-do.ts";
+import { middayQuotaDayKey, middayQuotaDayShift } from "../helpers/quota-day.ts";
 
 export class AbuseStopWorkflow extends RuntimeStop { protected override readonly retries = FAST_ABUSE_RETRIES; }
 export class AbuseUnsuspendWorkflow extends RuntimeUnsuspend { protected override readonly retries = FAST_ABUSE_RETRIES; }
@@ -14,6 +15,8 @@ registerDurableWorkflow("abuse_unsuspend", AbuseUnsuspendWorkflow as never);
 export class DurableTaskDO extends RuntimeDurableTaskDO {}
 
 export class TenantDO extends RuntimeTenantDO {
+  // Pin the quota day away from UTC midnight (tests/helpers/quota-day.ts); usage rows below use its key.
+  protected override readonly abuseControlsOptions = { quotaDayShiftMs: middayQuotaDayShift() };
   async fixture(action: string): Promise<void> {
     if (action === "suspend") this.ctx.storage.sql.exec("UPDATE abuse_state SET reason='fixture suspension',suspended_at=?", Date.now());
     if (action === "reject-vm") this.ctx.storage.kv.put("reject-vm", true);
@@ -21,13 +24,13 @@ export class TenantDO extends RuntimeTenantDO {
     if (action === "age-vm") this.ctx.storage.sql.exec("UPDATE abuse_vms SET accounted_at=accounted_at-? WHERE id='fixture-vm'",55*60_000);
     if (action === "recorded-55") {
       await this.raiseAbuseQuota({vmMinutesPerDay:60},"fixture");
-      this.ctx.storage.sql.exec("INSERT INTO abuse_daily(day,vm_ms) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET vm_ms=excluded.vm_ms",new Date().toISOString().slice(0,10),55*60_000);
+      this.ctx.storage.sql.exec("INSERT INTO abuse_daily(day,vm_ms) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET vm_ms=excluded.vm_ms",middayQuotaDayKey(),55*60_000);
       this.ctx.storage.sql.exec("UPDATE abuse_vms SET accounted_at=accounted_at-? WHERE id='fixture-vm'",300*60_000);
     }
     if (action === "allow-vm") this.ctx.storage.kv.delete("reject-vm");
     if (action === "mode-log") this.env.AUTO_SUSPEND_MODE="log";
     if (action === "mode-enforce") this.env.AUTO_SUSPEND_MODE="enforce";
-    if (action === "exhaust-vm-quota") this.ctx.storage.sql.exec("INSERT INTO abuse_daily(day,vm_ms) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET vm_ms=excluded.vm_ms",new Date().toISOString().slice(0,10),60_000);
+    if (action === "exhaust-vm-quota") this.ctx.storage.sql.exec("INSERT INTO abuse_daily(day,vm_ms) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET vm_ms=excluded.vm_ms",middayQuotaDayKey(),60_000);
     if (action === "alarm") { await this.makeAlarmJobsDue(); await super.alarm(); await settleAbuseWorkflows(this,"stop"); }
     if (action === "purchase") this.ctx.storage.sql.exec("INSERT INTO credit_ledger(id,ref_id,amount_usd,kind,created_at) VALUES('fixture-payment','stripe:fixture',10,'purchase',?)",Date.now());
     if (action === "operator") await this.configureAbuseIdentity({kind:"operator_made",email:"operator@example.com",verified:true,provider:"github"});

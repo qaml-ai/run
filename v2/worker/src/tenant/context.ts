@@ -1,5 +1,5 @@
 import type { AutoTopUp } from "../auto-top-up.ts";
-import type { AbuseStatus, TenantAbuseControls } from "../abuse-controls.ts";
+import type { AbuseControlsOptions, AbuseStatus, TenantAbuseControls } from "../abuse-controls.ts";
 import type { VaultOAuthTokenResult } from "../compat/vault-oauth.ts";
 import type { WagTokenBroker } from "../credentials/wag-exchange.ts";
 import type { AlarmJobs } from "../lib/alarm-jobs.ts";
@@ -23,6 +23,8 @@ export interface TenantInternals {
   /** Jobs running in this isolate, with the earliest time a caller asked for while each ran. */
   readonly runningJobs: Map<string, number | null>;
   abuseState?: TenantAbuseControls;
+  /** Options for `abuseState` (tests pin the quota day; production passes none). */
+  readonly abuseControlsOptions: AbuseControlsOptions;
   abuseInventoryStep?: Promise<{done:boolean;phase:string;objects:number;bytes:number;skipped:number;status:AbuseStatus}>;
   textRunSchemaReady: boolean;
   voiceSchemaReady: boolean;

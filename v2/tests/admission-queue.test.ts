@@ -130,24 +130,28 @@ test("admission queue: 20 queue-able runs with limit=3 never fail, respect concu
     ),
   );
 
+  // Hold all 3 slots while submitting and inspecting, so the queue's contents are a fact, not a race against the drain:
+  // with free slots, 250 ms runs on a slow runner drained the whole queue before the mid-point checks (CI: queued 0).
+  const blockers = ["blocker-0", "blocker-1", "blocker-2"];
+  for (const runId of blockers) {
+    assert.equal((await fixture(owner.tenantId, "acquire", { runId, agentId: `agt-${runId}`, ttlMs: 60_000 })).status, 200);
+  }
+
   // Start 20 queue-able runs sequentially (so submission order 0..19 is deterministic) with wait:false and [DELAY:250].
   const submitted: Array<{ idx: number; runId: string; status: number; body: Record<string, any> }> = [];
   for (let i = 0; i < 20; i++) {
     const res = await api(owner.apiKey, `/v2/agents/w-${i}/runs`, {
       body: { prompt: `[DELAY:250] task-${i}`, wait: false, admission: "queue" },
     });
-    assert.ok(res.status === 200 || res.status === 202, `run ${i} unexpected status ${res.status}: ${JSON.stringify(res.json)}`);
+    assert.equal(res.status, 202, `run ${i}: ${JSON.stringify(res.json)}`);
     submitted.push({ idx: i, runId: res.json.id, status: res.status, body: res.json });
   }
 
-  // First 3 should be immediately admitted (200), remaining 17 should be 202 queued with queuedAt and queuePosition.
-  const accepted202 = submitted.filter((s) => s.status === 202);
-  assert.ok(accepted202.length >= 10, `expected most runs past limit=3 to return 202, got ${accepted202.length}`);
-  for (const item of accepted202) {
+  // Every slot is held, so all 20 were accepted as queued (202), in submission order.
+  for (const item of submitted) {
     assert.equal(item.body.status, "queued");
     assert.equal(typeof item.body.queuedAt, "number");
-    assert.equal(typeof item.body.queuePosition, "number");
-    assert.ok(item.body.queuePosition >= 1);
+    assert.equal(item.body.queuePosition, item.idx + 1);
   }
 
   // While the queue is full/active, a non-queue run on w-20 MUST still get 429 concurrency_limit_exceeded.
@@ -160,21 +164,19 @@ test("admission queue: 20 queue-able runs with limit=3 never fail, respect concu
   // Visibility: GET /v2/me, GET /v2/billing, and GET run on the tail run show queued status & counts.
   const meMid = await api(owner.apiKey, "/v2/me");
   assert.equal(meMid.status, 200);
-  assert.ok(meMid.json.busyAgents.active <= 3, `active exceeded limit 3: ${JSON.stringify(meMid.json.busyAgents)}`);
-  assert.equal(meMid.json.busyAgents.limit, 3);
-  assert.ok(meMid.json.busyAgents.queued >= 1, `expected queued >= 1, got ${JSON.stringify(meMid.json.busyAgents)}`);
+  assert.deepEqual(meMid.json.busyAgents, { active: 3, limit: 3, queued: 20 });
 
   const billingMid = await api(owner.apiKey, "/v2/billing");
   assert.equal(billingMid.status, 200);
-  assert.ok(billingMid.json.busyAgents.busy <= 3);
-  assert.ok(billingMid.json.busyAgents.queued >= 1);
+  assert.equal(billingMid.json.busyAgents.busy, 3);
+  assert.equal(billingMid.json.busyAgents.queued, 20);
 
   const tail = submitted[submitted.length - 1]!;
   const tailView = await api(owner.apiKey, `/v2/agents/w-${tail.idx}/runs/${tail.runId}`);
   assert.equal(tailView.status, 200);
   assert.equal(tailView.json.status, "queued");
   assert.equal(typeof tailView.json.queuedAt, "number");
-  assert.equal(typeof tailView.json.queuePosition, "number");
+  assert.equal(tailView.json.queuePosition, 20);
 
   // Sample active concurrency while draining to confirm busy never exceeds 3.
   let maxObservedActive = meMid.json.busyAgents.active;
@@ -189,6 +191,9 @@ test("admission queue: 20 queue-able runs with limit=3 never fail, respect concu
     }
   })();
 
+  // Free the slots: the queue drains through them, three at a time.
+  for (const runId of blockers) assert.equal((await fixture(owner.tenantId, "release", { runId })).status, 200);
+
   // Wait for all 20 runs to complete.
   const settled = await Promise.all(
     submitted.map((s) => pollUntilTerminal(api, owner.apiKey, `/v2/agents/w-${s.idx}/runs/${s.runId}`, 30_000)),
@@ -202,7 +207,7 @@ test("admission queue: 20 queue-able runs with limit=3 never fail, respect concu
     assert.match(settled[i]!.text, new RegExp(`task-${i}`));
   }
 
-  // FIFO check: average completion time of first wave of queued runs (indices 3..8) must precede the last wave (indices 14..19).
+  // FIFO check: average completion time of an early wave of queued runs (indices 3..8) must precede the last wave (14..19).
   const avgEnded = (slice: Array<Record<string, any>>) =>
     slice.reduce((sum, r) => sum + Number(r.endedAt ?? 0), 0) / slice.length;
   const earlyQueuedAvg = avgEnded(settled.slice(3, 9));
@@ -216,6 +221,10 @@ test("admission queue: 20 queue-able runs with limit=3 never fail, respect concu
   const meEnd = await api(owner.apiKey, "/v2/me");
   assert.equal(meEnd.json.busyAgents.active, 0);
   assert.equal(meEnd.json.busyAgents.queued, 0);
+
+  // With a slot free, admission: "queue" is admitted at once (200; 202 would mean it waited in the queue).
+  const immediate = await api(owner.apiKey, "/v2/agents/w-20/runs", { body: { prompt: "free slot", wait: false, admission: "queue" } });
+  assert.equal(immediate.status, 200, JSON.stringify(immediate.json));
 });
 
 test("admission queue: cancel queued agent run, abort queued run, and idempotencyKey dedup while queued", { timeout: 60_000 }, async (t) => {
@@ -283,7 +292,9 @@ test("admission queue: bounded depth (429 admission_queue_full) and bounded age 
   const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-bounds", initialCreditsUsd: 10 });
 
   assert.equal((await fixture(owner.tenantId, "limit", { limit: 1 })).status, 200);
-  assert.equal((await fixture(owner.tenantId, "queueLimits", { maxDepth: 2, maxAgeMs: 400 })).status, 200);
+  // Depth first, with an age limit no runner is slow enough to reach: depth counts only unexpired entries, so with the
+  // 400 ms limit of the age check below, b1 could expire before b3 arrived and b3 was queued (CI: 202, position 2).
+  assert.equal((await fixture(owner.tenantId, "queueLimits", { maxDepth: 2, maxAgeMs: 60_000 })).status, 200);
   assert.equal((await fixture(owner.tenantId, "acquire", { runId: "hold-1", agentId: "agt-hold", ttlMs: 60_000 })).status, 200);
 
   for (const key of ["b1", "b2", "b3"]) {
@@ -300,12 +311,24 @@ test("admission queue: bounded depth (429 admission_queue_full) and bounded age 
   assert.equal(r3.status, 429, `expected 429 admission_queue_full, got ${r3.status}: ${JSON.stringify(r3.json)}`);
   assert.equal(r3.json.error?.code, "admission_queue_full");
 
-  // Wait past maxAgeMs=400ms and fire the TenantDO alarm -> b1 and b2 expire with admission_queue_timeout!
+  // Then age: empty the queue, shorten the limit, and queue two fresh runs (an entry's expiry is fixed when it is queued).
+  for (const [key, r] of [["b1", r1], ["b2", r2]] as const) {
+    const cancelled = await api(owner.apiKey, `/v2/agents/${key}/runs/${r.json.id}/cancel`, { method: "POST" });
+    assert.equal(cancelled.status, 200, JSON.stringify(cancelled.json));
+  }
+  assert.equal((await api(owner.apiKey, "/v2/me")).json.busyAgents.queued, 0);
+  assert.equal((await fixture(owner.tenantId, "queueLimits", { maxDepth: 2, maxAgeMs: 400 })).status, 200);
+  const a1 = await api(owner.apiKey, "/v2/agents/b1/runs", { body: { prompt: "one again", admission: "queue" } });
+  const a2 = await api(owner.apiKey, "/v2/agents/b2/runs", { body: { prompt: "two again", admission: "queue" } });
+  assert.equal(a1.status, 202, JSON.stringify(a1.json));
+  assert.equal(a2.status, 202, JSON.stringify(a2.json));
+
+  // Wait past maxAgeMs=400ms and fire the TenantDO alarm -> both expire with admission_queue_timeout!
   await new Promise((r) => setTimeout(r, 500));
   assert.equal((await fixture(owner.tenantId, "alarm")).status, 200);
 
-  const b1Done = await pollUntilTerminal(api, owner.apiKey, `/v2/agents/b1/runs/${r1.json.id}`);
-  const b2Done = await pollUntilTerminal(api, owner.apiKey, `/v2/agents/b2/runs/${r2.json.id}`);
+  const b1Done = await pollUntilTerminal(api, owner.apiKey, `/v2/agents/b1/runs/${a1.json.id}`);
+  const b2Done = await pollUntilTerminal(api, owner.apiKey, `/v2/agents/b2/runs/${a2.json.id}`);
   assert.equal(b1Done.status, "failed");
   assert.equal(b1Done.error?.code, "admission_queue_timeout");
   assert.equal(b2Done.status, "failed");

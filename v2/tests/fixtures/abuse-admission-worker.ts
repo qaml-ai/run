@@ -1,10 +1,13 @@
 import app, { AgentDO, SignupGuardDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
 import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { middayQuotaDayShift } from "../helpers/quota-day.ts";
 
 export { AgentDO, SignupGuardDO };
 
 /** Real TenantDO admissions; only elapsed VM time is controlled by the fixture. */
 export class TenantDO extends RuntimeTenantDO {
+  // The overrun backdates VM time three minutes and expects all of it in today: pin the quota day away from midnight.
+  protected override readonly abuseControlsOptions = { quotaDayShiftMs: middayQuotaDayShift() };
   async simulateVmOverrun() {
     const id = "fixture-overrun";
     await this.admitAbuseVm(id, "fixture-lineage");
