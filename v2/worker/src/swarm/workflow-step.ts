@@ -144,6 +144,7 @@ export type WorkflowRunnerAuth = Pick<AuthContext, "kind" | "tenantId" | "scopes
   keyId?: string;
   accountId?: string;
   agentId?: string;
+  agentTokenHash?: string;
   oauthGrantId?: string;
 };
 
@@ -156,6 +157,7 @@ export function workflowRunnerAuth(auth: AuthContext): WorkflowRunnerAuth {
     ...(auth.kind !== "oauth" && auth.keyId ? { keyId: auth.keyId } : {}),
     ...(auth.accountId ? { accountId: auth.accountId } : {}),
     ...(auth.agentId ? { agentId: auth.agentId } : {}),
+    ...(auth.kind === "agent" && auth.agentTokenHash ? { agentTokenHash: auth.agentTokenHash } : {}),
     ...(auth.kind === "oauth" && auth.keyId ? { oauthGrantId: auth.keyId } : {}),
   };
 }

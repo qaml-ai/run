@@ -718,7 +718,7 @@ async function runWakePreflight(
         };
       }
       const apiErr = extractApiError(err);
-      if (apiErr?.code === "account_suspended") {
+      if (apiErr?.code === "account_suspended" || apiErr?.code === "tenant_suspended") {
         return {
           ok: false,
           retryable: false,
@@ -738,6 +738,37 @@ async function runWakePreflight(
     }
     currentScopes = info.scopes ?? [];
     currentMemberGrant = undefined;
+  } else if (startAuth.kind === "agent") {
+    if (!startAuth.agentId || !startAuth.agentTokenHash) {
+      return {
+        ok: false,
+        retryable: false,
+        error: apiError("workflow_auth_revoked", "Agent token that started this workflow cannot be verified"),
+      };
+    }
+    try {
+      const verified = await getTenantStub(t.env, startAuth.tenantId).verifyAgentToken(
+        startAuth.agentId,
+        startAuth.agentTokenHash,
+      );
+      if (!verified) {
+        return {
+          ok: false,
+          retryable: false,
+          error: apiError("workflow_auth_revoked", "Agent token that started this workflow was rotated or revoked"),
+        };
+      }
+    } catch (err) {
+      const apiErr = extractApiError(err);
+      if (apiErr?.code === "account_suspended" || apiErr?.code === "tenant_suspended") {
+        return {
+          ok: false,
+          retryable: false,
+          error: apiError("workflow_auth_revoked", apiErr.message),
+        };
+      }
+      throw err;
+    }
   }
 
   const intersected = intersectScopes(
@@ -1945,7 +1976,7 @@ function launchWorkflowAttempt(
               }
 
               const existingRow = getSchemaCaps(t).hasWaitsTable ? readWorkflowWait(t, currentExistingWaitId) : null;
-              if (existingRow) {
+              if (existingRow && existingRow.workflow_id === workflowId && existingRow.step_key === stepKey) {
                 if (existingRow.status === "waiting") {
                   const reattachSpec: ParkedWaitSpec = {
                     waitId: existingRow.wait_id,

@@ -180,6 +180,7 @@ export async function authenticateRequest(
     kind: "agent",
     tenantId: verified.tenantId,
     agentId: verified.agentId,
+    agentTokenHash: creds.tokenHash,
     scopes: ["agent:run", "agent:read", "agent:input"],
   };
 }

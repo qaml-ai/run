@@ -204,12 +204,12 @@ class ScriptClock {
   }
 }
 
-const WF_STEP_ENVELOPE_KEY = "__camelrun_wf_step_v1__";
+export const WF_STEP_ENVELOPE_KEY = "__camelrun_wf_step_v1__";
 export const WF_INFLIGHT_ENVELOPE_KEY = "__camelrun_wf_inflight_v1__";
 export const WF_ERROR_ENVELOPE_KEY = "__camelrun_wf_error_v1__";
 export const WF_RESUME_TOOL_ENVELOPE_KEY = "__camelrun_wf_resume_tool_v1__";
 
-interface WorkflowStepEnvelope {
+export interface WorkflowStepEnvelope {
   [WF_STEP_ENVELOPE_KEY]: true;
   value: unknown;
   /** Legacy pre-R7 field; no longer written or applied since scopes have independent counters. */
@@ -241,12 +241,24 @@ export interface WorkflowResumeToolEnvelope {
   signal?: Record<string, unknown>;
 }
 
-function isWorkflowStepEnvelope(value: unknown): value is WorkflowStepEnvelope {
+export function isWorkflowStepEnvelope(value: unknown): value is WorkflowStepEnvelope {
   return (
     typeof value === "object" &&
     value !== null &&
     (value as Record<string, unknown>)[WF_STEP_ENVELOPE_KEY] === true
   );
+}
+
+/**
+ * Wrap a completed user/tool/step value in `WorkflowStepEnvelope` so arbitrary result objects
+ * containing reserved internal keys (`__camelrun_wf_*`) can never be interpreted as engine
+ * state envelopes on `step_cache` replay.
+ */
+export function wrapWorkflowStepValue(value: unknown): WorkflowStepEnvelope {
+  return {
+    [WF_STEP_ENVELOPE_KEY]: true,
+    value: value ?? null,
+  };
 }
 
 export function isWorkflowInflightEnvelope(value: unknown): value is WorkflowInflightEnvelope {
@@ -682,13 +694,19 @@ export async function executeAgentWorkflow(
   ): Promise<T> => {
     const { stepKey, idempotencyKey } = await computeStepKey(scopePrefix, kind, keyPayload, explicitKey);
     const cached = callbacks.getCachedStep(scope, stepKey);
-    if (cached !== undefined && !isWorkflowInflightEnvelope(cached) && !isWorkflowResumeToolEnvelope(cached)) {
-      cachedSteps++;
-      if (isWorkflowErrorEnvelope(cached)) {
-        structuredHostError = { code: cached.code, message: cached.message };
-        throw new Error(cached.message);
+    if (cached !== undefined) {
+      if (isWorkflowStepEnvelope(cached)) {
+        cachedSteps++;
+        return cached.value as T;
       }
-      return cached as T;
+      if (!isWorkflowInflightEnvelope(cached) && !isWorkflowResumeToolEnvelope(cached)) {
+        cachedSteps++;
+        if (isWorkflowErrorEnvelope(cached)) {
+          structuredHostError = { code: cached.code, message: cached.message };
+          throw new Error(cached.message);
+        }
+        return cached as T;
+      }
     }
     let fresh: T;
     try {
@@ -701,7 +719,7 @@ export async function executeAgentWorkflow(
       throw err;
     }
     checkEpoch();
-    callbacks.putCachedStep(scope, stepKey, fresh);
+    callbacks.putCachedStep(scope, stepKey, wrapWorkflowStepValue(fresh));
     stepsExecuted++;
     if (opts?.afterCache && callbacks.afterRunStepCached) {
       await callbacks.afterRunStepCached(stepKey);
@@ -807,6 +825,10 @@ export async function executeAgentWorkflow(
         const { stepKey, idempotencyKey } = await computeStepKey(scopePrefix, "bash", { command, opts: keyOpts }, payload.stepKey);
         const cached = callbacks.getCachedStep(scope, stepKey);
         if (cached !== undefined) {
+          if (isWorkflowStepEnvelope(cached)) {
+            cachedSteps++;
+            return cached.value;
+          }
           if (isWorkflowInflightEnvelope(cached)) {
             if (!retryOnResume) {
               const message =
@@ -836,7 +858,7 @@ export async function executeAgentWorkflow(
             ),
           );
           checkEpoch();
-          callbacks.putCachedStep(scope, stepKey, fresh);
+          callbacks.putCachedStep(scope, stepKey, wrapWorkflowStepValue(fresh));
           stepsExecuted++;
           return fresh;
         } catch (err) {
@@ -890,6 +912,10 @@ export async function executeAgentWorkflow(
         let resumeTool: WorkflowResumeToolEnvelope | undefined;
         let existingWaitId: string | undefined;
         if (cached !== undefined) {
+          if (isWorkflowStepEnvelope(cached)) {
+            cachedSteps++;
+            return cached.value;
+          }
           if (isWorkflowErrorEnvelope(cached)) {
             cachedSteps++;
             structuredHostError = { code: cached.code, message: cached.message };
@@ -923,7 +949,7 @@ export async function executeAgentWorkflow(
           throw err;
         }
         checkEpoch();
-        callbacks.putCachedStep(scope, stepKey, fresh);
+        callbacks.putCachedStep(scope, stepKey, wrapWorkflowStepValue(fresh));
         stepsExecuted++;
         return fresh;
       }
@@ -952,10 +978,7 @@ export async function executeAgentWorkflow(
 
       if (op === "wf:step_save") {
         const stepKey = String(payload.key ?? "");
-        const envelope: WorkflowStepEnvelope = {
-          [WF_STEP_ENVELOPE_KEY]: true,
-          value: payload.value ?? null,
-        };
+        const envelope = wrapWorkflowStepValue(payload.value);
         checkEpoch();
         callbacks.putCachedStep(scope, stepKey, envelope);
         stepsExecuted++;

@@ -19,9 +19,11 @@ import {
   isWorkflowErrorEnvelope,
   isWorkflowInflightEnvelope,
   isWorkflowResumeToolEnvelope,
+  isWorkflowStepEnvelope,
   WF_ERROR_ENVELOPE_KEY,
   WF_INFLIGHT_ENVELOPE_KEY,
   WF_RESUME_TOOL_ENVELOPE_KEY,
+  wrapWorkflowStepValue,
   type WorkflowErrorEnvelope,
   type WorkflowInflightEnvelope,
   type WorkflowRecord,
@@ -498,7 +500,7 @@ export function cancelOpenWorkflowWaitsTx(t: Agent, workflowId: string, now = Da
 
 export function outcomeToStepCacheJson(waitId: string, outcome: WaitOutcome): string {
   if (outcome.kind === "value") {
-    return JSON.stringify(outcome.value ?? null);
+    return JSON.stringify(wrapWorkflowStepValue(outcome.value));
   }
   if (outcome.kind === "error") {
     return JSON.stringify({
@@ -514,11 +516,15 @@ export function outcomeToStepCacheJson(waitId: string, outcome: WaitOutcome): st
       ...outcome.resume,
     } satisfies WorkflowResumeToolEnvelope);
   }
-  return JSON.stringify(null);
+  return JSON.stringify(wrapWorkflowStepValue(null));
 }
 
 export function stepCacheRawToOutcome(rawJson: string): WaitOutcome | null {
   const parsed = JSON.parse(rawJson) as unknown;
+  // Check step wrapper first so user/tool answers holding reserved keys are returned verbatim.
+  if (isWorkflowStepEnvelope(parsed)) {
+    return { kind: "value", value: parsed.value };
+  }
   if (isWorkflowInflightEnvelope(parsed)) {
     return null;
   }

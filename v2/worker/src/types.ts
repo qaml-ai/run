@@ -292,6 +292,7 @@ export interface AuthContext {
   tenantId: string;
   keyId?: string;
   agentId?: string;
+  agentTokenHash?: string;
   repoId?: string;
   repoMode?: RepoTokenMode;
   scopes: string[];
