@@ -971,6 +971,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   const codemodeAttachmentStore = sqlAttachmentStore(t.host.ctx.storage.sql);
 
   // Install before camelrun-human so nested calls inside codemode are persisted before approval hooks can park them.
+  // INVARIANT: never register wrapTool / wraps targeting "codemode" — pi-durable rejects outer parks on wrapped tools (invalid_park).
   if (!snap.extension("pi.codemode") && !snap.extension("codemode")) {
     t.registry.install(
       createCamelRunCodemodeExtension({

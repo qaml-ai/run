@@ -284,9 +284,13 @@ calls it; `codemode` scripts find deferred tools with `searchTools()`.
 ## Tools from code: `codemode`
 
 With `builtins: ["codemode"]` the model can write one JavaScript script that calls many tools and returns only what it
-needs, instead of a model round trip per call. Scripts run in an isolated QuickJS sandbox, with 32 MiB of memory and 30
-seconds by default (a first line `// @options: {"timeout_ms": 300000}` raises it, up to 15 minutes). Images that tools
-return inside a script are attached to the `codemode` result, so the model sees them.
+needs, instead of a model round trip per call. Scripts run in an isolated QuickJS sandbox with 32 MiB of memory and a
+15-minute active execution limit (excluding parked wait time; an optional first line `// @options: {"timeout_ms": 300000}`
+sets a lower active-time cap up to 15 minutes). When all outstanding tool calls in a script are parked (such as
+approvals, client/WebSocket/async `202` webhook tools, signed-MCP elicitation, or delegation via `delegate`/`wait_agent`),
+the outer `codemode` call parks at `$0` and releases its sandbox until a result arrives, then replays deterministically
+from its journal. Images that tools return inside a script are retained for up to 30 days across parks and attached to
+the `codemode` result, so the model sees them.
 
 ### Tools in codemode
 

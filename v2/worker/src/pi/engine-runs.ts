@@ -770,7 +770,8 @@ export async function respondToInput(t: Engine, inputRow: {
     if (!wait) {
       return t.host.materializeRunRecord(inputRow.run_id);
     }
-    return settlement!;
+    await settlement!;
+    return t.host.materializeRunRecord(inputRow.run_id);
   } finally {
     t.answeringInputs.delete(inputRow.id);
   }
