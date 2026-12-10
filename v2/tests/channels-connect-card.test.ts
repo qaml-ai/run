@@ -271,6 +271,13 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
       await fixture("event", { id: sl.id, event: urlInput("inp_u", "run_u", "agent_slack", sl.id) });
       const follow = await waitFor("follow-up", () => calls.slice(before).find(call => call.path === "/slack/api/chat.postMessage" && /couldn't be sent privately/.test(call.body.text)));
       assert.deepEqual(follow.body.blocks.at(-1).elements.map((b: any) => b.value), ["inp:inp_u:n"]);
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const publicPosts = calls.slice(before).filter(call => call.path === "/slack/api/chat.postMessage" && call.body.channel === "C8");
+      assert.equal(publicPosts.length, 1, `one public notice, not "check your private message" and then another: ${publicPosts.map(c => c.body.text).join(" | ")}`);
+      // Answering it edits that one notice.
+      const pressAt = calls.length;
+      assert.equal((await press("U1", "inp:inp_u:n", "unreach", "C8", "1700000018.000100", false)).status, 200);
+      await waitFor("notice edited", () => calls.slice(pressAt).find(call => call.path === "/slack/api/chat.update" && /Sign-in cancelled by Ada/.test(call.body.text)));
       assert.ok(calls.slice(before).some(call => call.path === "/slack/api/conversations.open" && call.body.users === "U1"), "a DM was tried");
       assert.deepEqual(leaks(calls.slice(before).filter(call => call.path !== "/slack/api/chat.postEphemeral" && call.path !== "/slack/api/conversations.open")), []);
       const state = await fixture("state", { id: sl.id });
@@ -286,7 +293,10 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
     await waitFor("line", () => calls.find(call => call.path === "/slack/api/chat.postMessage" && call.body.channel === "C9"));
     const before = calls.length;
     await fixture("interrupted", { id: sl.id, seed: { targetKey: "C9|1700000019.000100", inputId: "inp_i", url: SECRET_URL } });
-    await waitFor("notice", () => calls.slice(before).find(call => call.path === "/slack/api/chat.postMessage" && /may not have been sent privately/.test(call.body.text)));
+    // The thread's line already went out: it is edited into the notice, not followed by a second message.
+    await waitFor("notice", () => calls.slice(before).find(call => call.path === "/slack/api/chat.update" && /may not have been sent privately/.test(call.body.text)));
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(calls.slice(before).filter(call => call.path === "/slack/api/chat.postMessage" && call.body.channel === "C9").length, 0);
     const state = await fixture("state", { id: sl.id });
     assert.ok(state.outbox.some((row: any) => row.state === "uncertain"));
     assert.ok(!URL_MARKERS.some(marker => JSON.stringify(state.outbox).includes(marker)), "blanked");

@@ -1483,17 +1483,35 @@ export class ChannelDO extends DurableObject<Env> {
     return buttons ? { type: "card", card } : { type: "text", markdown: cardToMarkdown(card) };
   }
 
-  /** A sign-in's private part didn't (or may not have) reached its person: forget the page and say so, without it. */
+  /**
+   * A sign-in's private part didn't (or may not have) reached its person: forget the page and say so, without it, in
+   * one public message. The thread's "check your private message" line becomes that notice: rewritten while it still
+   * waits behind the private part (it always does: one queue per conversation), edited if it went out already, and
+   * posted only where there is none (a DM).
+   */
   private privateUndelivered(row: { id: number; target_key: string; run_id: string | null }, body: OutboxPartJson, sure: boolean): void {
     this.blankPrivate(row.id);
     const cfg = this.cfg ?? this.readConfig();
     if (!cfg?.adapter || !body.forInput) return;
-    const open = this.sql().exec("SELECT 1 FROM pending_inputs WHERE input_id = ?1 AND state = 'pending'", body.forInput).toArray().length > 0;
-    if (!open) return;
-    this.enqueue(row.target_key, row.run_id, {
-      op: "send", forInput: body.forInput,
-      part: this.signInNotice(getAdapter(cfg.adapter), body.forInput, sure ? "The sign-in page couldn't be sent privately" : "The sign-in page may not have been sent privately"),
-    });
+    const input = this.sql().exec<{ message_ref: string | null }>(
+      "SELECT message_ref FROM pending_inputs WHERE input_id = ?1 AND state = 'pending'", body.forInput,
+    ).toArray()[0];
+    if (!input) return;
+    const adapter = getAdapter(cfg.adapter);
+    const part = this.signInNotice(adapter, body.forInput, sure ? "The sign-in page couldn't be sent privately" : "The sign-in page may not have been sent privately");
+    const notice: OutboxPartJson = { op: "send", part, recordFor: { inputId: body.forInput }, forInput: body.forInput };
+    const queued = this.sql().exec<{ id: number }>(
+      `SELECT id FROM outbox WHERE target_key = ?1 AND state = 'pending' AND json_extract(body_json, '$.op') = 'send'
+       AND json_extract(body_json, '$.forInput') = ?2 ORDER BY id LIMIT 1`,
+      row.target_key, body.forInput,
+    ).toArray()[0];
+    if (queued) {
+      this.sql().exec("UPDATE outbox SET body_json = ?2 WHERE id = ?1", queued.id, JSON.stringify(notice));
+    } else if (input.message_ref && adapter.manifest.capabilities.edit) {
+      this.enqueue(row.target_key, row.run_id, { op: "edit", ref: input.message_ref, part, forInput: body.forInput });
+    } else {
+      this.enqueue(row.target_key, row.run_id, notice);
+    }
   }
 
   /** The final reply: finish the stream, then the rest as ordered outbox parts. */
