@@ -4,6 +4,7 @@ import json, os, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+BRIDGE = HERE.parent   # this checkout's camelrun_native (examples/bench/native-env)
 FAILS = []
 
 
@@ -22,7 +23,7 @@ def setup(plan=None):
 
 
 def cmd(root, *extra):
-    return [sys.executable, str(HERE / "fullrun.py"), "--dry-run", "--root", str(root), "--tick", "0.2", "--status-every", "1", *extra]
+    return [sys.executable, str(HERE / "fullrun.py"), "--dry-run", "--root", str(root), "--bridge", str(BRIDGE), "--tick", "0.2", "--status-every", "1", *extra]
 
 
 def events(root):
@@ -39,12 +40,22 @@ def starts(root):
     return out
 
 
-def max_overlap(root):
+def max_overlap(root, stage=None):
     cur = best = 0
-    for _, k, _ in sorted(events(root)):
+    for _, k, job in sorted(events(root)):
+        if stage and not job.startswith(stage + "/"):
+            continue
         cur += 1 if k == "start" else -1
         best = max(best, cur)
     return best
+
+
+def gaps(root, job):
+    """Seconds from each attempt's end to the next attempt's start, for one stage/task."""
+    ev = sorted((t, k) for t, k, j in events(root) if j == job)
+    ends = [t for t, k in ev if k == "end"]
+    st = [t for t, k in ev if k == "start"]
+    return [round(st[i + 1] - ends[i], 2) for i in range(len(st) - 1)]
 
 
 tasks8 = ",".join(f"t{i}" for i in range(1, 9))
@@ -191,6 +202,104 @@ check("dry run all: status counts of 47", "(of 47)" in (root / "status.txt").rea
 rr = subprocess.run([sys.executable, str(HERE / "report.py"), "--root", str(root), "--no-chart"], capture_output=True, text=True, timeout=60)
 rows = (root / "results.csv").read_text().splitlines()[1:] if (root / "results.csv").exists() else []
 check("report: no crash, 47 rows, other bucket 24/24 pass", rr.returncode == 0 and len(rows) == 47 and "| 16/16 | 7/7 | 24/24 |" in rr.stdout, (rr.stdout + rr.stderr)[-300:])
+
+# 9. muse stage: per-stage concurrency (default 2, --stage-concurrency up to 3), alone and alongside luna; model/effort/cap
+RL = {"code": "model_error", "message": "429: {\"message\":\"Provider returned error\",\"code\":429,\"metadata\":{\"raw\":\"meta/muse-ember-1.1:free is temporarily rate-limited upstream.\"}}",
+      "providerError": "rate_limited"}   # shape of ~/camelrun-reports/models/slice/gsea-proteomics.agent.json run.error
+tasks6 = ",".join(f"t{i}" for i in range(1, 7))
+root, env = setup({f"t{i}": [{"sleep": 1.0}] for i in range(1, 7)})
+r = subprocess.run(cmd(root, "--stages", "muse", "--tasks", tasks6, "--concurrency", "6"), env=env, capture_output=True, text=True, timeout=120)
+st = json.loads((root / "state.json").read_text())["jobs"]
+check("muse alone: --concurrency 6 still runs at most 2 muse trials, and 2 reached", r.returncode == 0 and max_overlap(root) == 2 and len(starts(root)) == 6,
+      f"rc {r.returncode} overlap {max_overlap(root)} {r.stderr[-200:]}")
+check("muse: model openrouter/meta/muse-ember-1.1:free, effort max, cap $1",
+      {(v["model"], v["effort"], v["cap"]) for v in st.values()} == {("openrouter/meta/muse-ember-1.1:free", "max", 1.0)}, str({(v.get("model"), v.get("effort"), v.get("cap")) for v in st.values()}))
+check("muse: stage-concurrency shown in progress and status", "stage-concurrency=muse=2" in (root / "progress.md").read_text() and "stage-concurrency=muse=2" in (root / "status.txt").read_text())
+
+root, env = setup({f"t{i}": [{"sleep": 1.0}] for i in range(1, 7)})
+r = subprocess.run(cmd(root, "--stages", "muse", "--tasks", tasks6, "--concurrency", "6", "--stage-concurrency", "muse=3", "--efforts", "muse=xhigh"),
+                   env=env, capture_output=True, text=True, timeout=120)
+st = json.loads((root / "state.json").read_text())["jobs"]
+check("muse: --stage-concurrency muse=3 -> 3 at once", max_overlap(root) == 3, f"overlap {max_overlap(root)}")
+check("muse: --efforts muse=xhigh reaches the runner's --effort", {v["effort"] for v in st.values()} == {"xhigh"}
+      and "--effort xhigh" in (root / "logs/muse/t1.log").read_text())
+
+root, env = setup({f"t{i}": [{"sleep": 1.0}] for i in range(1, 7)})
+r = subprocess.run(cmd(root, "--stages", "muse", "--tasks", tasks6, "--concurrency", "2", "--stage-concurrency", "muse=3"), env=env, capture_output=True, text=True, timeout=120)
+check("muse: global --concurrency still bounds it (2 < muse=3)", max_overlap(root) == 2, f"overlap {max_overlap(root)}")
+
+for bad, why in (("muse=4", "1..3"), ("muse=0", "1..3"), ("luna=2", "no per-stage limit")):
+    root, env = setup()
+    r = subprocess.run(cmd(root, "--stages", "muse", "--tasks", "t1", "--stage-concurrency", bad), env=env, capture_output=True, text=True, timeout=30)
+    check(f"--stage-concurrency {bad} rejected", r.returncode == 2 and why in r.stderr and starts(root) == {}, r.stderr[-120:])
+
+tasks4 = ",".join(f"t{i}" for i in range(1, 5))
+root, env = setup({f"t{i}": [{"sleep": 1.2}] for i in range(1, 5)})
+r = subprocess.run(cmd(root, "--stages", "muse,luna", "--tasks", tasks4, "--concurrency", "5"), env=env, capture_output=True, text=True, timeout=120)
+order = [l.split("launch ")[1].split()[0] for l in (root / "progress.md").read_text().splitlines() if ": launch " in l]
+check("muse+luna: muse never above 2, luna unaffected (all 4 at once), total <= 5",
+      max_overlap(root, "muse") == 2 and max_overlap(root, "luna") == 4 and max_overlap(root) <= 5 and len(starts(root)) == 8,
+      f"muse {max_overlap(root, 'muse')} luna {max_overlap(root, 'luna')} total {max_overlap(root)}")
+check("muse+luna: stage priority keeps luna first; a full muse stage does not block luna", order[:4] == [f"luna/t{i}" for i in range(1, 5)] and order[4:6] == ["muse/t1", "muse/t2"], " ".join(order))
+
+# 10. provider 429 retry with exponential backoff (muse only): base 1s, cap 2s -> gaps 1, 2, 2
+plan = {"muse/a": [{"outcome": "fail", "cost": 0.03, "run_error": RL}, {"outcome": "fail", "cost": 0.02, "run_error": RL}, {"outcome": "pass", "cost": 0.01}],
+        "muse/b": [{"outcome": "fail", "cost": 0.05, "run_error": RL}] * 4,                                    # exhausts 3 retries
+        "muse/c": [{"outcome": "fail", "cost": 0.04, "run_error": {"code": "model_error", "message": "500: upstream boom"}}],  # not a 429
+        "muse/d": [{"outcome": "pass", "cost": 0.06, "run_error": RL}],                                         # passed anyway: kept
+        "muse/e": [{"outcome": "fail", "cost": 0.07, "run_error": {"code": "model_error", "message": "x", "providerError": "rate_limited"}}, {}],
+        "luna/a": [{"outcome": "fail", "cost": 0.08, "run_error": RL}, {}]}                                     # luna: never 429-retried
+root, env = setup(plan)
+r = subprocess.run(cmd(root, "--stages", "luna,muse", "--tasks", "a,b,c,d,e", "--stage-concurrency", "muse=3", "--rl-backoff-base", "1", "--rl-backoff-max", "2"),
+                   env=env, capture_output=True, text=True, timeout=180)
+s = starts(root)
+st = json.loads((root / "state.json").read_text())["jobs"]
+prog = (root / "progress.md").read_text()
+check("429: muse a/b/e retried (b 3 times), c/d and luna/* not", s == {"muse/a": 3, "muse/b": 4, "muse/c": 1, "muse/d": 1, "muse/e": 2,
+      "luna/a": 1, "luna/b": 1, "luna/c": 1, "luna/d": 1, "luna/e": 1}, str(s))
+ga, gb = gaps(root, "muse/a"), gaps(root, "muse/b")
+check("429: backoff respected (a: >=1s then >=2s; b capped at 2s)", len(ga) == 2 and ga[0] >= 1.0 and ga[1] >= 2.0 and len(gb) == 3
+      and gb[0] >= 1.0 and gb[1] >= 2.0 and 2.0 <= gb[2] < 3.5, f"a {ga} b {gb}")
+check("429: final states (a pass after 2 retries, b fail after 3, luna/a fail)", st["muse/a"]["outcome"] == "pass" and st["muse/a"]["rl_retries"] == 2
+      and st["muse/b"]["outcome"] == "fail" and st["muse/b"]["rl_retries"] == 3 and st["muse/b"]["attempts"] == 4
+      and st["luna/a"]["outcome"] == "fail" and "rl_retries" not in st["luna/a"], str({k: (v.get("outcome"), v.get("rl_retries")) for k, v in st.items()}))
+check("429: earlier attempts kept as attemptN JSONs", all((root / f"jobs/muse/{f}").exists() for f in
+      ("a.agent.attempt1.json", "a.agent.attempt2.json", "b.agent.attempt1.json", "b.agent.attempt2.json", "b.agent.attempt3.json", "e.agent.attempt1.json"))
+      and not (root / "jobs/muse/b.agent.attempt4.json").exists() and not list((root / "jobs/luna").glob("*attempt*")))
+check("429: history marks rate-limited attempts", [bool(h.get("rate_limited")) for h in st["muse/b"]["history"]] == [True] * 4
+      and [bool(h.get("rate_limited")) for h in st["muse/a"]["history"]] == [True, True, False])
+check("429: progress logs the backoff and the final", "retry 1/3 after 1s backoff" in prog and "retry 3/3 after 2s backoff" in prog
+      and "final (provider 429 after 3 backoff retries" in prog)
+expect = round(0.03 + 0.02 + 0.01 + 4 * 0.05 + 0.04 + 0.06 + 0.07 + 0.1 + 5 * 0.1 - 0.1 + 0.08, 4)   # luna a: 0.08, luna b-e: 0.1 each
+done = [l for l in prog.splitlines() if "orchestrator done; spent $" in l]
+check("429: every attempt's cost counted exactly once", done and done[-1].endswith(f"spent ${expect:.2f}"), f"{done[-1:]} expected ${expect:.2f}")
+
+# 10b. spend guard applies to a 429 retry: spent 0.6 + reserve cap 1 > budget 1.5 -> held, then stop
+root, env = setup({"muse/a": [{"outcome": "fail", "cost": 0.6, "run_error": RL}, {}]})
+r = subprocess.run(cmd(root, "--stages", "muse", "--tasks", "a", "--budget-stop", "1.5", "--rl-backoff-base", "0.5"), env=env, capture_output=True, text=True, timeout=60)
+check("429: retry held by the spend guard, orchestrator stops", r.returncode == 0 and starts(root) == {"muse/a": 1} and "cannot fit the budget" in r.stdout, r.stdout[-200:])
+
+# 10c. orchestrator restarted during a backoff does not launch the retry early
+root, env = setup({"muse/a": [{"outcome": "fail", "cost": 0.01, "run_error": RL, "sleep": 0.2}, {"sleep": 0.2}]})
+p = subprocess.Popen(cmd(root, "--stages", "muse", "--tasks", "a", "--rl-backoff-base", "3"), env=env, stdout=subprocess.DEVNULL)
+time.sleep(1.5)
+p.send_signal(signal.SIGTERM); p.wait(timeout=30)
+mid = json.loads((root / "state.json").read_text())["jobs"]["muse/a"]
+r = subprocess.run(cmd(root, "--stages", "muse", "--tasks", "a", "--rl-backoff-base", "3"), env=env, capture_output=True, text=True, timeout=60)
+g = gaps(root, "muse/a")
+check("429: backoff survives an orchestrator restart", mid.get("status") == "backoff" and starts(root) == {"muse/a": 2} and g and g[0] >= 3.0, f"{mid.get('status')} gaps {g}")
+
+# 11. root/bridge configuration: the repo copy has no default root; FULLRUN_ROOT / FULLRUN_BRIDGE env work
+env = {k: v for k, v in os.environ.items() if k not in ("CAMELRUN_API_KEY", "FULLRUN_ROOT", "FULLRUN_BRIDGE")}
+r = subprocess.run([sys.executable, str(HERE / "fullrun.py"), "--dry-run", "--stages", "muse", "--tasks", "t1"], env=env, capture_output=True, text=True, timeout=30)
+check("root: no --root and no FULLRUN_ROOT -> error, nothing written", r.returncode == 2 and "--root is required" in r.stderr, r.stderr[-150:])
+r = subprocess.run([sys.executable, str(HERE / "fullrun.py"), "--dry-run", "--root", "/tmp/x", "--bridge", "/nonexistent", "--tasks", "t1"], env=env, capture_output=True, text=True, timeout=30)
+check("bridge: missing camelrun_native -> error", r.returncode == 2 and "no camelrun_native/run.py" in r.stderr, r.stderr[-150:])
+root, env2 = setup({"t1": [{"sleep": 0.1}]})
+env2.update(FULLRUN_ROOT=str(root), FULLRUN_BRIDGE=str(BRIDGE))
+r = subprocess.run([sys.executable, str(HERE / "fullrun.py"), "--dry-run", "--stages", "muse", "--tasks", "t1", "--tick", "0.2"], env=env2, capture_output=True, text=True, timeout=60)
+check("root/bridge from env: dry run lands in $FULLRUN_ROOT/dryrun", r.returncode == 0 and (root / "dryrun/jobs/muse/t1.agent.json").exists()
+      and f"bridge={BRIDGE}" in r.stdout, (r.stdout + r.stderr)[-200:])
 
 print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED: {FAILS}")
 sys.exit(1 if FAILS else 0)

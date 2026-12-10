@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds FR/results.csv and FR/chart.png from FR/jobs/<stage>/*.agent.json and prints a markdown summary.
 
-  uv run --with matplotlib python3 scripts/report.py [--root FR]
+  uv run --with matplotlib python3 scripts/report.py [--root FR]     (the repo copy has no default FR: pass --root)
 """
 from __future__ import annotations
 
@@ -83,7 +83,8 @@ def build(root: Path) -> list[dict]:
             jp = sdir / f"{task}.agent.json"
             j = json.loads(jp.read_text()) if jp.exists() else None
             outcome, fclass, reason = classify(j, state.get(f"{stage}/{task}"))
-            r = {"stage": stage, "model": model, "effort": effort, "task": task, "bucket": bucket(task), "outcome": outcome,
+            rec = state.get(f"{stage}/{task}") or {}
+            r = {"stage": stage, "model": rec.get("model", model), "effort": rec.get("effort", effort), "task": task, "bucket": bucket(task), "outcome": outcome,
                  "failure_class": fclass, "infra_reason": reason,
                  "wall_timeout": bool(j and j.get("wall_timeout")), "job_path": str(jp) if j else ""}
             if j:
@@ -164,7 +165,7 @@ def chart(summary: dict, path: Path) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--root", type=Path, default=FR)
+    ap.add_argument("--root", type=Path, default=FR, required=FR is None)
     ap.add_argument("--no-chart", action="store_true")
     a = ap.parse_args()
     rows = build(a.root)

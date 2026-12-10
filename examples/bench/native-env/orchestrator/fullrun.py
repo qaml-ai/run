@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """Full Terminal-Bench 4.1 run on camelRun's native bridge: one trial per (stage, task), resumable, spend-guarded.
 
-  setsid nohup python3 fullrun.py --stages luna,sol > FR/fullrun.out 2>&1 &
-  python3 fullrun.py --stop-all       # SIGTERM every running job: each aborts its run and deletes its agent/repo
+  setsid nohup python3 fullrun.py --stages luna,sol --root FR > FR/fullrun.out 2>&1 &
+  python3 fullrun.py --stop-all --root FR   # SIGTERM every running job: each aborts its run and deletes its agent/repo
+
+FR (output root): --root, else $FULLRUN_ROOT, else -- only when this file sits in the reports layout FR/scripts/fullrun.py -- FR.
+The in-repo copy has no default root: pass --root (a real run never guesses where to write). See README.md.
+BRIDGE (the camelrun_native checkout that runs each job): --bridge, else $FULLRUN_BRIDGE, else
+~/agent-runtime-worktrees/bench-native-env/examples/bench/native-env (the worktree the existing runs use).
 
 Jobs run in their own sessions, so killing or restarting the orchestrator leaves them running; a restart adopts them
 (pid + cmdline check) instead of launching them again. Stdlib only.
@@ -23,8 +28,10 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-FR = Path(__file__).resolve().parent.parent
-BRIDGE = Path.home() / "agent-runtime-worktrees/bench-native-env/examples/bench/native-env"
+HERE = Path(__file__).resolve().parent
+# reports layout (FR/scripts/fullrun.py): FR is the default root, as before; anywhere else (the repo copy): no default root
+FR: Path | None = Path(os.environ["FULLRUN_ROOT"]).expanduser() if os.environ.get("FULLRUN_ROOT") else (HERE.parent if HERE.name == "scripts" else None)
+BRIDGE = Path(os.environ.get("FULLRUN_BRIDGE") or Path.home() / "agent-runtime-worktrees/bench-native-env/examples/bench/native-env").expanduser()
 TASKS_DIR = Path.home() / "bench-smoke/tb41/tasks"
 CT = ZoneInfo("America/Chicago")
 
@@ -32,7 +39,17 @@ STAGES = {  # stage: (model, effort, per-task spend cap USD), in launch-priority
     "luna": ("azure/gpt-6-luna", "max", 5.0),
     "sol": ("azure/gpt-6.2-sol", "max", 25.0),
     "astra": ("openai/gpt-6.2-astra", "max", 40.0),
+    # free on OpenRouter: costUsd is camelRun's own run cost (slice of 8 tasks: $0.003-$0.13 each); $1 only stops a runaway VM
+    "muse": ("openrouter/meta/muse-ember-1.1:free", "max", 1.0),
 }
+# Per-stage options (absent = the stage behaves exactly as before):
+#   concurrency: (default, hard max) running trials of this stage at once, on top of the global --concurrency;
+#                --stage-concurrency muse=3 raises it up to the hard max. The free Muse pool rate-limits (429) when pushed.
+#   retry_429:   retry a run that ended on a provider 429 / rate_limited error after an exponential backoff (see RL_*).
+STAGE_OPTS: dict[str, dict] = {
+    "muse": {"concurrency": (2, 3), "retry_429": True},
+}
+RL_RETRIES, RL_BACKOFF_BASE, RL_BACKOFF_MAX = 3, 60.0, 600.0   # 429 retries: 60s, 120s, 240s (doubling, capped at 10 min)
 PARITY16 = ("atrx-vep-crispr cad-model fin-saccr-rwa foodstuff-beta-activity glycan-ms2-elucidation gsea-proteomics "
             "hof-topology-interpenetration layout-config-recreation2 music-harmony photonic-waveguide-routing "
             "pretrain-shard-corruption protein-autointerp-disulfide roy-polymorph-cn satb-audio-transcription "
@@ -110,6 +127,26 @@ def select_tasks(spec: str | None, tasks_dir: Path = TASKS_DIR) -> tuple[list[st
              for t in tasks if (tasks_dir / t / "task.toml").is_file() and (r := skip_reasons(tasks_dir / t))]
     return tasks, notes
 PRE_RUN_INFRA = ("env_failed", "bootstrap_failed")   # retried once: no model run happened
+
+
+def rate_limited(j: dict) -> str | None:
+    """A short reason if the job's run ended on a provider 429 / rate_limited model error (and did not pass), else None.
+    Shape seen on Muse: run.status "failed", run.error {"code": "model_error", "message": "429: {...rate-limited upstream...}",
+    "providerError": "rate_limited"}; the verifier still ran on the partial work, so outcome is "fail"."""
+    if j.get("outcome") == "pass":
+        return None
+    run = j.get("run") or {}
+    if run.get("status") == "completed":
+        return None
+    err = run.get("error")
+    if isinstance(err, str):
+        err = {"message": err}
+    if not isinstance(err, dict):
+        return None
+    msg = str(err.get("message") or "")
+    if err.get("providerError") == "rate_limited" or err.get("code") in ("rate_limited", "rate_limit") or re.match(r"\s*429\b", msg):
+        return f"{err.get('code') or '?'}/{err.get('providerError') or '?'}: {msg[:80]}"
+    return None
 
 
 def now_ct() -> str:
@@ -192,7 +229,7 @@ class Orchestrator:
         (self.jobs_dir / stage).mkdir(parents=True, exist_ok=True)
         logp = self.root / "logs" / stage / f"{task}.log"
         logp.parent.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ, NATIVE_OUT=str(self.jobs_dir / stage), PYTHONUNBUFFERED="1")
+        env = dict(os.environ, NATIVE_OUT=str(self.jobs_dir / stage), PYTHONUNBUFFERED="1", FULLRUN_BRIDGE=str(self.a.bridge))
         args = ["agent", str(TASKS_DIR / task), "--model", model, "--effort", effort, "--spend", str(cap), "--max-steps", str(self.a.max_steps)]
         if self.a.root_users:
             env["CAMELRUN_ROOT_USERS"] = "1"
@@ -201,13 +238,14 @@ class Orchestrator:
             env.pop("CAMELRUN_API_KEY", None)
             cmd, cwd = [sys.executable, str(Path(__file__).with_name("fake_runner.py"))] + args, str(self.root)
         else:
-            cmd, cwd = [sys.executable, "-m", "camelrun_native.run"] + args, str(BRIDGE)
+            cmd, cwd = [sys.executable, "-m", "camelrun_native.run"] + args, str(self.a.bridge)
         with open(logp, "a") as log:
             log.write(f"\n=== {now_ct()} attempt {rec['attempts']}: {' '.join(cmd[1:])}\n")
             log.flush()
             p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
         self.procs[key] = p
         rec.update(status="running", pid=p.pid, started=time.time(), cap=cap, model=model, effort=effort)
+        rec.pop("not_before", None)
         self.save()
         self.progress(f"launch {key} (attempt {rec['attempts']}, cap ${cap:g}, pid {p.pid}); spent ${self.spent():.2f}, reserved ${self.reserved():.2f}")
 
@@ -218,10 +256,11 @@ class Orchestrator:
             self.procs.pop(key, None)
             stage, task = key.split("/", 1)
             jp = self.job_json(stage, task)
-            outcome, cost, started_run = "no_result", 0.0, None
+            outcome, cost, started_run, rl = "no_result", 0.0, None, None
             if jp.exists():
                 j = json.loads(jp.read_text())
                 outcome, cost = j.get("outcome", "?"), job_cost(j)
+                rl = rate_limited(j) if STAGE_OPTS.get(stage, {}).get("retry_429") else None
                 started_run = bool((j.get("run") or {}).get("id")) or bool(j.get("run_started"))
             else:
                 # run.py writes its JSON whenever a run exists; no JSON + a traceback = it failed before the run
@@ -231,21 +270,41 @@ class Orchestrator:
                     outcome, started_run = "exception_pre_run", False
             retryable = started_run is False and (outcome in PRE_RUN_INFRA or outcome in ("error", "exception_pre_run")) and cost == 0
             entry = {"attempt": rec["attempts"], "outcome": outcome, "cost": cost, "s": round(time.time() - rec["started"])}
+            if rl:
+                entry["rate_limited"] = rl
             rec["history"].append(entry)
-            if retryable and rec["attempts"] < 2 and not self.stopping:
+            rl_done = rec.get("rl_retries", 0)   # 429 retries do not use up the one pre-run infra retry (always 0 on luna/sol)
+            if rl and rl_done < self.a.rl_retries and not self.stopping:
+                # the failed attempt's JSON is kept as attemptN (its cost is real and counted once by spent(); never reserved again)
+                jp.rename(jp.with_name(f"{task}.agent.attempt{rec['attempts']}.json"))
+                delay = min(self.a.rl_backoff_base * 2 ** rl_done, self.a.rl_backoff_max)
+                rec.update(status="backoff", pid=None, rl_retries=rl_done + 1, not_before=time.time() + delay)
+                when = datetime.fromtimestamp(rec["not_before"], CT).strftime("%H:%M:%S %Z")
+                note = f"provider 429 ({rl}); retry {rl_done + 1}/{self.a.rl_retries} after {delay:g}s backoff, not before {when}"
+            elif retryable and rec["attempts"] - rl_done < 2 and not self.stopping:
                 if jp.exists():
                     jp.rename(jp.with_name(f"{task}.agent.attempt{rec['attempts']}.json"))
                 rec.update(status="retry", pid=None)
                 note = "will retry once (pre-run infra)"
             else:
                 rec.update(status="finished", pid=None, outcome=outcome, cost=cost)
-                note = "final"
+                note = "final" + (f" (provider 429 after {rl_done} backoff retries: {rl})" if rl else "")
             self.save()
             self.progress(f"finish {key}: {outcome}, cost ${cost:.4f}, cumulative ${self.spent():.2f} ({note})")
 
     def stage_cfg(self, stage: str) -> tuple[str, str, float]:
         model, effort, cap = STAGES[stage]
-        return model, effort, self.a.caps.get(stage, cap)
+        return model, self.a.efforts.get(stage, effort), self.a.caps.get(stage, cap)
+
+    def stage_limit(self, stage: str) -> int | None:
+        """Max running trials of this stage (None = only the global --concurrency applies, as for luna/sol)."""
+        if stage in self.a.stage_concurrency:
+            return self.a.stage_concurrency[stage]
+        c = STAGE_OPTS.get(stage, {}).get("concurrency")
+        return c[0] if c else None
+
+    def stage_running(self, stage: str) -> int:
+        return sum(1 for k in self.running() if k.split("/", 1)[0] == stage)
 
     def candidates(self) -> list[tuple[str, str]]:
         out = []
@@ -276,10 +335,17 @@ class Orchestrator:
         if spent >= self.a.budget_stop:
             self.decide(f"spend guard: spent ${spent:.2f} >= budget-stop ${self.a.budget_stop:g}; no more launches ({len(cands)} not started)")
             return False
-        blocked = []
+        blocked, waiting = [], []
         for stage, task in cands:
             if len(self.running()) >= self.a.concurrency:
                 break
+            rec = self.state["jobs"].get(f"{stage}/{task}") or {}
+            if rec.get("status") == "backoff" and time.time() < rec.get("not_before", 0):
+                waiting.append(f"{stage}/{task}")   # 429 backoff: never launched before its time
+                continue
+            lim = self.stage_limit(stage)
+            if lim is not None and self.stage_running(stage) >= lim:
+                continue   # this stage is full; later candidates of other stages may still launch
             cap = self.stage_cfg(stage)[2]
             reserved = self.reserved()
             if spent + reserved + cap > self.a.budget_stop:
@@ -288,16 +354,22 @@ class Orchestrator:
             self.launch(stage, task)
         if blocked:
             self.decide(f"spend guard: holding {len(blocked)} job(s) (first {blocked[0]}): spent ${spent:.2f} + reserved ${self.reserved():.2f} + cap > ${self.a.budget_stop:g}")
-            if not self.running():   # nothing will free up reserve or change spend: they can never start
+            if not self.running() and not waiting:   # nothing will free up reserve or change spend: they can never start
                 self.decide(f"spend guard: {len(blocked)} job(s) cannot fit the budget; stopping")
                 return False
         return True
 
     def write_status(self) -> None:
-        lines = [f"updated {now_ct()}  stages={','.join(self.a.stages)}  concurrency={self.a.concurrency}  budget-stop=${self.a.budget_stop:g}  root_users={self.a.root_users}",
+        lims = {s: self.stage_limit(s) for s in self.a.stages if self.stage_limit(s) is not None}
+        lines = [f"updated {now_ct()}  stages={','.join(self.a.stages)}  concurrency={self.a.concurrency}  budget-stop=${self.a.budget_stop:g}  root_users={self.a.root_users}"
+                 + ("  stage-concurrency=" + ",".join(f"{k}={v}" for k, v in lims.items()) if lims else ""),
                  f"spent ${self.spent():.2f}  reserved ${self.reserved():.2f}", "", "running:"]
         for key, rec in sorted(self.running().items()):
             lines.append(f"  {key:45s} pid {rec['pid']:<8} age {int(time.time() - rec['started']) // 60:>4} min  cap ${rec['cap']:g}  attempt {rec['attempts']}")
+        backoff = {k: v for k, v in self.state["jobs"].items() if v.get("status") == "backoff"}
+        if backoff:
+            lines += ["", "429 backoff:"] + [f"  {k:45s} retry {v.get('rl_retries')}/{self.a.rl_retries} in {max(0, int(v['not_before'] - time.time()))}s"
+                                             for k, v in sorted(backoff.items())]
         counts: dict[str, dict[str, int]] = {}
         for key, rec in self.state["jobs"].items():
             stage = key.split("/", 1)[0]
@@ -310,7 +382,9 @@ class Orchestrator:
         self.last_status = time.time()
 
     def loop(self) -> int:
+        lims = ",".join(f"{s}={self.stage_limit(s)}" for s in self.a.stages if self.stage_limit(s) is not None)
         self.progress(f"orchestrator start pid {os.getpid()} stages={','.join(self.a.stages)} concurrency={self.a.concurrency} "
+                      + (f"stage-concurrency={lims} " if lims else "") + f"bridge={self.a.bridge} "
                       f"budget-stop=${self.a.budget_stop:g} root_users={self.a.root_users} dry_run={self.a.dry_run}; adopted {len(self.running())} running job(s)")
         while True:
             self.reconcile()
@@ -346,15 +420,26 @@ def main() -> int:
     ap.add_argument("--tasks", help="comma list, or 'all' = every runnable task dir (no sidecars, cpus<=4, no GPU); default: the 23 (PARITY16+ROOT7)")
     ap.add_argument("--list", action="store_true", help="print the selected tasks and skip notes, then exit (launches nothing)")
     ap.add_argument("--caps", default="", help="override caps, e.g. luna=5,sol=25 (tests)")
+    ap.add_argument("--efforts", default="", help="override efforts (thinkingLevel), e.g. muse=xhigh")
+    ap.add_argument("--stage-concurrency", default="", help="per-stage running limits within --concurrency, e.g. muse=3 "
+                    "(only for stages with a limit in STAGE_OPTS; muse: default 2, max 3)")
+    ap.add_argument("--rl-retries", type=int, default=RL_RETRIES, help="provider-429 retries per job on retry_429 stages (muse)")
+    ap.add_argument("--rl-backoff-base", type=float, default=RL_BACKOFF_BASE, help="first 429 backoff, seconds; doubles per retry")
+    ap.add_argument("--rl-backoff-max", type=float, default=RL_BACKOFF_MAX, help="429 backoff cap, seconds")
+    ap.add_argument("--bridge", type=Path, default=BRIDGE, help=f"camelrun_native checkout that runs each job (or $FULLRUN_BRIDGE; default {BRIDGE})")
     ap.add_argument("--dry-run", action="store_true", help="fake runner, no API calls; root defaults to FR/dryrun")
     ap.add_argument("--root-users", action="store_true", default=os.environ.get("CAMELRUN_ROOT_USERS", "").strip().lower() in ("1", "true", "yes", "on"),
                     help="create task agents with workspace.rootUsers=true (or set CAMELRUN_ROOT_USERS=1)")
-    ap.add_argument("--root", type=Path, help="output root (default FR, or FR/dryrun with --dry-run)")
+    ap.add_argument("--root", type=Path, help="output root (or $FULLRUN_ROOT; default FR in the reports layout, FR/dryrun with --dry-run; "
+                    "the repo copy has no default)")
     ap.add_argument("--tick", type=float, default=5.0)
     ap.add_argument("--status-every", type=float, default=60.0)
     ap.add_argument("--stop-all", action="store_true", help="SIGTERM all running jobs (each cancels its run and cleans up)")
     a = ap.parse_args()
-    a.root = (a.root or (FR / "dryrun" if a.dry_run else FR)).resolve()
+    if a.root is None and FR is None and not a.list:
+        ap.error("--root is required (or set FULLRUN_ROOT): this copy is not in the FR/scripts/ reports layout, so it has no default output root")
+    a.root = (a.root or (FR / "dryrun" if a.dry_run else FR)).expanduser().resolve() if (a.root or FR) else None
+    a.bridge = a.bridge.expanduser().resolve()
     if a.stop_all:
         return stop_all(a.root)
     a.stages = [s.strip() for s in a.stages.split(",") if s.strip()]
@@ -369,6 +454,18 @@ def main() -> int:
         print(f"{len(a.tasks)} task(s): " + " ".join(a.tasks))
         return 0
     a.caps = {k: float(v) for k, v in (kv.split("=") for kv in a.caps.split(",") if kv)}
+    a.efforts = {k.strip(): v.strip() for k, v in (kv.split("=") for kv in a.efforts.split(",") if kv)}
+    a.stage_concurrency = {k.strip(): int(v) for k, v in (kv.split("=") for kv in a.stage_concurrency.split(",") if kv)}
+    for k, v in a.stage_concurrency.items():
+        c = STAGE_OPTS.get(k, {}).get("concurrency")
+        if not c:
+            ap.error(f"--stage-concurrency: stage {k!r} has no per-stage limit (only {[s for s, o in STAGE_OPTS.items() if o.get('concurrency')]})")
+        if not 1 <= v <= c[1]:
+            ap.error(f"--stage-concurrency {k}={v}: must be 1..{c[1]}")
+    if a.rl_retries < 0 or a.rl_backoff_base < 0 or a.rl_backoff_max < a.rl_backoff_base:
+        ap.error("--rl-retries >= 0 and 0 <= --rl-backoff-base <= --rl-backoff-max")
+    if not (a.bridge / "camelrun_native" / "run.py").is_file():
+        ap.error(f"bridge {a.bridge} has no camelrun_native/run.py (pass --bridge or set FULLRUN_BRIDGE)")
     if not a.dry_run:
         if not os.environ.get("CAMELRUN_API_KEY"):
             ap.error("CAMELRUN_API_KEY is not set")
