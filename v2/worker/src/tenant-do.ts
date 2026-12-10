@@ -13,6 +13,8 @@ import type { InfraCreditRecord } from "./ops-metadata.ts";
 import type { FundingHeadroom } from "./funding-guard.ts";
 import { AlarmJobs } from "./lib/alarm-jobs.ts";
 import type { VaultOAuthTokenRequest, VaultOAuthTokenResult } from "./compat/vault-oauth.ts";
+// Types only: the exchange code is loaded on the first `vaultWagToken` (tenant/compat.ts), off the cold-isolate path.
+import type { VaultWagTokenRequest, VaultWagTokenResult, WagTokenBroker } from "./credentials/wag-exchange.ts";
 import type { SkillRecord, SkillSummary, SkillUpsertInput } from "./skills.ts";
 import type { AccountSettingsPatch, AgentUpsertInput, Env, ProviderCredentials, QueueMessagePayload } from "./types.ts";
 import type { AgentIndexEntry, AgentListEntry, AgentListOptions, AgentListPage, ApiKeyView, ChannelCreateInput, ChannelInternalRecord, ChannelView, FirstApiRun, OpsAuditEntry, OpsRegisteredTenant, OpsRollupCapture, OpsRollupWindow, PrepareAgentParams, PreparedAgent, RepoRecord, TenantProfile, V1MigrationClaim, V1MigrationNotice, V1MigrationNoticeEntry, VerifiedApiKey, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant/shared.ts";
@@ -103,6 +105,8 @@ export class TenantDO extends DurableObject<Env> {
   private channelMutation: Promise<unknown> = Promise.resolve();
   /** Vault OAuth refreshes running in this object, one per credential (`compat/vault-oauth.ts`). */
   private readonly vaultOAuthInFlight = new Map<string, Promise<VaultOAuthTokenResult>>();
+  /** Vault `wag` credentials' access tokens, per (credential, agent), in memory only (credentials/wag-exchange.ts). */
+  private wagBroker: WagTokenBroker | null = null;
   private mayHaveAdmissionQueue = true;
   private ensureSql(): void { return runtime.ensureSql(tenant(this)); }
   private recordFirstApiKeyRun(credential: "agent_token" | VerifiedApiKey): void { return accounts.recordFirstApiKeyRun(tenant(this), credential); }
@@ -278,6 +282,7 @@ export class TenantDO extends DurableObject<Env> {
   compatPut(namespace: string, id: string, doc: Record<string, unknown>, parent?: string | null, opts?: { ifAbsent?: boolean; createdAt?: number }): Promise<{ createdAt: number; updatedAt: number; written: boolean }> { return compat.compatPut(tenant(this), namespace, id, doc, parent, opts); }
   vaultCredentialCas(namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string, expectedSealed?: Array<string | null>): Promise<boolean> { return compat.vaultCredentialCas(tenant(this), namespace, id, expectedUpdatedAt, credential, parent, expectedSealed); }
   vaultOAuthToken(req: VaultOAuthTokenRequest): Promise<VaultOAuthTokenResult> { return compat.vaultOAuthToken(tenant(this), req); }
+  vaultWagToken(req: VaultWagTokenRequest): Promise<VaultWagTokenResult> { return compat.vaultWagToken(tenant(this), req); }
   compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null> { return compat.compatGet(tenant(this), namespace, id); }
   compatList(namespace: string, opts?: { parent?: string | null; limit?: number; after?: string; afterId?: string | null; order?: "asc" | "desc" }): Promise<{ docs: Array<Record<string, unknown>>; next: string | null }> { return compat.compatList(tenant(this), namespace, opts); }
   compatDelete(namespace: string, id: string): Promise<boolean> { return compat.compatDelete(tenant(this), namespace, id); }

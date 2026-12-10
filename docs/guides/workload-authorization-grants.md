@@ -60,15 +60,37 @@ All tenants' issuers on run.camelai.com share the deployment's signing key. What
 signs a grant only for the issuer of the account whose agent connects, so an AS that checks `iss` (as the draft
 requires) never accepts another account's grant.
 
-## Status
+## At connect time
 
-camelRun issues and publishes the issuer and its keys. The token exchange at MCP connect time (discovering the AS,
-`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, caching the token per agent and credential) lands in the
-next change. Until then, an MCP server bound to a `wag` credential connects without a token.
+When a session's MCP server is bound to a `wag` credential, camelRun:
+
+1. reads the server's protected resource metadata (RFC 9728: `/.well-known/oauth-protected-resource` inserted before
+   the URL's path, then at the root, then the `resource_metadata` of a 401), whose `resource` must be the MCP URL;
+2. reads the first authorization server's metadata (RFC 8414 or OpenID Connect Discovery), whose `issuer` must match
+   exactly and whose `grant_types_supported` must include `urn:ietf:params:oauth:grant-type:jwt-bearer`;
+3. signs a grant (`aud` = that issuer) and posts `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`,
+   `assertion`, `resource` and `scope` (when set) to its `token_endpoint`, without client authentication.
+
+The access token is kept per agent and credential (every session of a Managed Agents agent shares it), in memory
+only, and renewed a minute before it expires or when the MCP server answers 401. Every request is SSRF-checked,
+follows no redirect, has a deadline and reads at most 64 KB.
+
+Failures are named in the run's warnings (and as the tool call's error):
+
+- `mcp_authentication_failed_error`: the authorization server refused the grant or issued no usable token, or the
+  server's metadata doesn't offer jwt-bearer grants. camelRun then sends no grant for that agent and credential for
+  30 seconds, doubling up to 15 minutes, even from new sessions. Replacing the credential retries at once.
+- `mcp_connection_failed_error`: the metadata or token endpoint couldn't be reached (network, timeout, 5xx, 429). The
+  next connect tries again.
+
+The server's tools are left out of that run; the turn goes on. Managed Agents `session.error` events for these are
+not emitted yet: read them from `GET /v2/agents/cma_<session id>/events` (`run_warning`).
 
 ## Operators
 
 The signing key is the `WAG_SIGNING_PRIVATE_JWK` Worker secret (EC P-256, with a `kid`), separate from the tool
-identity key. `WAG_ISSUER_BASE_URL` (`https://<host>/v2`) and `WAG_ISSUER_MODE` (`tenant` or `deployment`) are plain
+identity key. The API Worker publishes the issuers' keys and the account's TenantDO signs the grants, so a deployment
+that runs TenantDO in its own script (production's `camelrun-v2-prod-tenant`) sets the secret, and any rotation slot,
+on that script as well, with the same value. `WAG_ISSUER_BASE_URL` (`https://<host>/v2`) and `WAG_ISSUER_MODE` (`tenant` or `deployment`) are plain
 vars. The BYO installer (`v2/scripts/byo-deploy.ts`) generates the key once into the state directory's `secrets.json`
 and sets `deployment` mode. Rotation: [Rotating the WAG signing key](../operations/deploy-your-own-cloudflare.md#rotating-the-wag-signing-key).

@@ -282,6 +282,8 @@ export const TENANT_SCRIPT_ENV: readonly string[] = [
   "OPENAI_AUTOMATION_WORKFLOW", "OPENROUTER_API_KEY", "OPS_ABUSE_ALERT_TENANT_ID", "OPS_INTERNAL_DOMAINS",
   "PENDING_COST_RETRY_BASE_MS", "SIGNUP_GUARD_DO", "STRIPE_AUTO_TOP_UP", "STRIPE_BILLING_URL", "STRIPE_MODE",
   "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "TEAMS_ENABLED", "TENANT_DO", "VAULT_SECRET", "VAULT_SECRET_NEXT", "VAULT_SEAL_KEY", "VOICE_PUBLIC_URL",
+  // Workload authorization grants: the TenantDO signs them (credentials/wag-exchange.ts, loaded on first use).
+  "WAG_SIGNING_NEXT_PUBLIC_JWK", "WAG_SIGNING_PREVIOUS_PUBLIC_JWK", "WAG_SIGNING_PRIVATE_JWK",
 ];
 
 /** A config whose Worker is the camelfs script (built from worker/src/entry-camelfs.ts). */

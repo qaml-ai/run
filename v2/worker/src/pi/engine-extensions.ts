@@ -1397,7 +1397,7 @@ export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Prom
   }
   if ((cfg.mcpServers ?? []).length > 0) {
     let hadDiscoveryError = false;
-    const unreachable: Array<{ name: string; error: string }> = [];
+    const unreachable: Array<{ name: string; error: string; code?: string }> = [];
     const mcpExt = await createCamelRunMcpExtension({
       env: t.host.env,
       agent: cfg,
@@ -1423,7 +1423,9 @@ export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Prom
       },
       onDiscoveryError: (name, error) => {
         hadDiscoveryError = true;
-        unreachable.push({ name, error: scrubProviderError(error instanceof Error ? error.message : String(error), 200) });
+        // A vault `wag` server whose token could not be had keeps its own name (credentials/wag-exchange.ts).
+        const wagCode = wagErrorCodeOf(error);
+        unreachable.push({ name, error: scrubProviderError(error instanceof Error ? error.message : String(error), 400), ...(wagCode ? { code: wagCode } : {}) });
       },
       deferByDefault,
     });
@@ -1437,11 +1439,22 @@ export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Prom
       if (required.length > 0) {
         throw new ApiError(502, "mcp_server_unavailable", `MCP server${required.length > 1 ? "s" : ""} unreachable: ${describe(required)}`);
       }
-      t.host.recordAndBroadcastEvent(t.activeTracker?.runId ?? null, "run_warning", {
+      // `wag` failures: one warning each, named `mcp_authentication_failed_error` or `mcp_connection_failed_error`.
+      for (const u of unreachable) {
+        if (!u.code) continue;
+        t.host.recordAndBroadcastEvent(t.activeTracker?.runId ?? null, "run_warning", {
+          ...(t.activeTracker?.runId ? { runId: t.activeTracker.runId } : {}),
+          code: u.code,
+          servers: [u.name],
+          message: `MCP server '${u.name}': ${u.error}. Its tools are not available this run`,
+        });
+      }
+      const others = unreachable.filter((u) => !u.code);
+      if (others.length > 0) t.host.recordAndBroadcastEvent(t.activeTracker?.runId ?? null, "run_warning", {
         ...(t.activeTracker?.runId ? { runId: t.activeTracker.runId } : {}),
         code: "mcp_server_unavailable",
-        servers: unreachable.map((u) => u.name),
-        message: `MCP server${unreachable.length > 1 ? "s" : ""} unreachable, ${unreachable.length > 1 ? "their" : "its"} tools are not available this run: ${describe(unreachable)}`,
+        servers: others.map((u) => u.name),
+        message: `MCP server${others.length > 1 ? "s" : ""} unreachable, ${others.length > 1 ? "their" : "its"} tools are not available this run: ${describe(others)}`,
       });
     }
     // Another call with a newer server list started while this one was discovering: its tools win.
@@ -1473,4 +1486,13 @@ export async function resolveDefaultConfig(t: Engine, cfg: AgentConfig, defaultM
   }
   const model = concreteModelId(requested, t.host.env);
   return model === cfg.model ? cfg : { ...cfg, model };
+}
+
+/** The name of a vault `wag` token failure (credentials/wag-exchange.ts) in an error or its causes, if it is one. */
+function wagErrorCodeOf(err: unknown): "mcp_authentication_failed_error" | "mcp_connection_failed_error" | null {
+  for (let e = err, i = 0; e && i < 5; e = (e as { cause?: unknown }).cause, i++) {
+    const m = e instanceof ApiError ? e.code : e instanceof Error ? /^(mcp_(?:authentication|connection)_failed_error): vault credential/.exec(e.message)?.[1] : undefined;
+    if (m === "mcp_authentication_failed_error" || m === "mcp_connection_failed_error") return m;
+  }
+  return null;
 }

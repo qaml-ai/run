@@ -359,6 +359,12 @@ export interface McpServerSpec {
    * for this credential, only for this server's URL) and retries once.
    */
   vaultOAuth?: { facade: "cma" | "oai"; credentialId: string };
+  /**
+   * Set by the Managed Agents facade on a server bound to a vault `wag` credential (credentials/wag-exchange.ts): the
+   * agent's MCP client asks the account's object for an access token at connect (and again after a 401). The grant
+   * names the agent from the agent's own state and its session, never from this reference.
+   */
+  vaultWag?: { facade: "cma"; credentialId: string };
 }
 
 export interface ToolIdentity {

@@ -312,9 +312,8 @@ configuration.
   `allowed_hosts` (plus the package registries with `allow_package_managers`), and everything else is blocked.
 - **Vaults hold `static_bearer`, `mcp_oauth`, `environment_variable` and `wag` credentials.** A `wag` credential names
   camelRun's issuer, so the MCP server's authorization server must trust that issuer instead of Anthropic's.
-  See [Workload authorization grants](workload-authorization-grants.md). Until the token exchange lands, a session's
-  MCP server bound to a `wag` credential connects without a token (the `wag` credential still wins the server's URL
-  over later vaults).
+  See [Workload authorization grants](workload-authorization-grants.md). A failed exchange is a `run_warning`
+  (`mcp_authentication_failed_error` or `mcp_connection_failed_error`), not yet a `session.error`.
 - **No prebuilt skills or self-hosted
   environments.** These answer with a clear `400`. Use camelRun repos, skills and `delegate` instead.
 - **Multiagent: the subagents roster only.** `multiagent` runs its roster on camelRun's `delegate` builtin, with

@@ -57,6 +57,7 @@ import {
   type TokenEndpointAuthType,
   type VaultOAuthRef,
 } from "./vault-oauth.ts";
+import type { VaultWagRef } from "../credentials/wag-exchange.ts";
 
 /** The vendors' limit (both document 20). */
 export const MAX_CREDENTIALS_PER_VAULT = 20;
@@ -551,7 +552,8 @@ export async function bindSessionCredentials(
   const pools: CredentialRecord[][] = [];
   for (const id of vaultIds) {
     const vault = await findVault(s, id);
-    // A `wag` credential has nothing sealed but is bound all the same: it wins its URL like any other credential.
+    // A `wag` credential has nothing sealed: it wins its URL, and its token is obtained at connect time
+    // (credentials/wag-exchange.ts).
     pools.push(vault && !vault.archived_at ? (await allCredentials(s, id)).filter((c) => !c.archived_at && (c.sealed || isWagCredential(c)) && !isEnvCredential(c)) : []);
   }
   const all = pools.flat();
@@ -642,6 +644,14 @@ export function vaultOAuthRefs(s: VaultScope, bound: Map<string, CredentialRecor
   return out;
 }
 
+/** The `vaultWag` reference of each server bound to a `wag` credential (its MCP client asks for a token at connect). */
+export function vaultWagRefs(s: VaultScope, bound: Map<string, CredentialRecord>): Map<string, VaultWagRef> {
+  const out = new Map<string, VaultWagRef>();
+  if (s.prefix !== "cma") return out;
+  for (const [name, cred] of bound) if (isWagCredential(cred) && !cred.archived_at) out.set(name, { facade: "cma", credentialId: cred.id });
+  return out;
+}
+
 /** What a session records of its binding (no secret): server name → `credential id@updated_at`. */
 export function bindingFingerprint(bound: Map<string, CredentialRecord>): Record<string, string> {
   return Object.fromEntries([...bound].map(([name, c]) => [name, `${c.id}@${c.updated_at}`]).sort(([a], [b]) => a.localeCompare(b)));
@@ -657,17 +667,26 @@ export function applyVaultHeaders(
   auth: Map<string, string>,
   previous: Iterable<string> = [],
   oauth: Map<string, VaultOAuthRef> = new Map(),
+  wag: Map<string, VaultWagRef> = new Map(),
 ): McpServerSpec[] {
   const prev = new Set(previous);
   return servers.map((sv) => {
     const value = auth.get(sv.name);
     const ref = oauth.get(sv.name);
-    // A server that is not bound now loses a stale `vaultOAuth` reference too.
-    if (value === undefined && !prev.has(sv.name) && !sv.vaultOAuth) return sv;
-    const headers = Object.fromEntries(Object.entries(sv.headers ?? {}).filter(([k]) => value === undefined && !prev.has(sv.name) ? true : k.toLowerCase() !== "authorization"));
+    const wagRef = value === undefined ? wag.get(sv.name) : undefined;
+    // Bound now (a bearer, or a `wag` credential whose token comes at connect): the vault owns `Authorization`.
+    const bound = value !== undefined || wagRef !== undefined;
+    // A server that is not bound now loses a stale `vaultOAuth` or `vaultWag` reference too.
+    if (!bound && !prev.has(sv.name) && !sv.vaultOAuth && !sv.vaultWag) return sv;
+    const headers = Object.fromEntries(Object.entries(sv.headers ?? {}).filter(([k]) => !bound && !prev.has(sv.name) ? true : k.toLowerCase() !== "authorization"));
     if (value !== undefined) headers.Authorization = value;
-    const { headers: _old, vaultOAuth: _ref, ...rest } = sv;
-    return { ...rest, ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(value !== undefined && ref ? { vaultOAuth: ref } : {}) };
+    const { headers: _old, vaultOAuth: _ref, vaultWag: _wag, ...rest } = sv;
+    return {
+      ...rest,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      ...(value !== undefined && ref ? { vaultOAuth: ref } : {}),
+      ...(wagRef ? { vaultWag: wagRef } : {}),
+    };
   });
 }
 
