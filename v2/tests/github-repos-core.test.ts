@@ -5,24 +5,31 @@
  * gateway substituting a native agent's sealed token on github.com.
  */
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   agentInstructionsWithRepos,
+  PUSH_DISABLED_URL,
   REUSED_CLONE_MARKER,
   assertAgentSupportsGitHubRepos,
   agentRepoMount,
   cloneScript,
   githubBinding,
+  githubReadOnlyRequestDenied,
   githubUnreachable,
   refuseGitHubRepos,
   normalizeGitHubReposInput,
   planAgentGitHubRepos,
+  resolveGitHubTokens,
   storeGitHubToken,
   withGitHubRepoBindings,
 } from "../worker/src/lib/github-repos.ts";
 import { resolveEgressCredentials } from "../worker/src/compat/vaults.ts";
 import { redactAgentConfigFields } from "../worker/src/lib/redact.ts";
-import { normalizeEgressSecrets, substituteEgressSecrets, type EgressSecretBinding } from "../worker/src/lib/egress-secrets.ts";
+import { normalizeEgressSecrets, substituteEgressSecrets, type EgressCredentialState, type EgressSecretBinding } from "../worker/src/lib/egress-secrets.ts";
 import type { Env } from "../worker/src/types.ts";
 
 const TOKEN = "ghp_NATIVEtokenValue0123456789abcdefABCD";
@@ -209,13 +216,154 @@ describe("githubRepos tokens at the egress gateway", () => {
 describe("githubRepos rollout guard", () => {
   it("refuses an agent object on code from before githubRepos with 503 github_repos_unavailable, and passes current code", async () => {
     await assertAgentSupportsGitHubRepos({ githubReposVersion: async () => 1 });
+    await assertAgentSupportsGitHubRepos({ githubReposVersion: async () => 1, githubRepoReadOnlyVersion: async () => 1 }, false, true);
     for (const stub of [
       { githubReposVersion: async (): Promise<number> => { throw new Error("The RPC receiver does not implement the method \"githubReposVersion\"."); } },
       { githubReposVersion: async () => 2 },
     ]) {
       await assert.rejects(assertAgentSupportsGitHubRepos(stub), (e: Error & { status?: number; code?: string }) => e.status === 503 && e.code === "github_repos_unavailable");
     }
+    await assert.rejects(
+      assertAgentSupportsGitHubRepos({ githubReposVersion: async () => 1 }, false, true),
+      (e: Error & { status?: number; code?: string }) => e.status === 503 && e.code === "github_repos_unavailable" && /read-only/.test(e.message),
+    );
     // Any other failure is not mistaken for old code.
     await assert.rejects(assertAgentSupportsGitHubRepos({ githubReposVersion: async (): Promise<number> => { throw new Error("network down"); } }), /network down/);
+  });
+});
+
+describe("readOnly githubRepos: no push credentials, disabled pushurl, and clone-only egress", () => {
+  it("validates readOnly, omits egress bindings when tokenless, never sets ghEnv, and swaps ids when toggling readOnly", () => {
+    assert.throws(() => normalizeGitHubReposInput([{ url: "https://github.com/acme/app", readOnly: "yes" }]), /readOnly: must be a boolean/);
+
+    const pub = normalizeGitHubReposInput([{ url: "https://github.com/acme/public", readOnly: true }])!;
+    assert.equal(pub[0]!.readOnly, true);
+    const pubPlan = planAgentGitHubRepos(pub, undefined, undefined);
+    assert.equal(pubPlan.repos[0]!.readOnly, true);
+    assert.equal(pubPlan.repos[0]!.hasToken, false);
+    assert.equal(pubPlan.bindings.length, 0, "tokenless readOnly emits no egress bindings");
+    assert.equal(pubPlan.tokens.length, 0);
+
+    // Re-upserting the same tokenless readOnly repo keeps its id without creating bindings.
+    const pubAgain = planAgentGitHubRepos(pub, pubPlan.repos, []);
+    assert.equal(pubAgain.repos[0]!.id, pubPlan.repos[0]!.id);
+    assert.deepEqual(pubAgain.removed, []);
+    assert.equal(pubAgain.bindings.length, 0);
+
+    // Credentialed readOnly repo emits a binding without ghEnv (never sets GH_TOKEN/GITHUB_TOKEN) and marks token readOnly.
+    const priv = normalizeGitHubReposInput([{ url: "https://github.com/acme/private", token: TOKEN, readOnly: true }])!;
+    const privPlan = planAgentGitHubRepos(priv, undefined, undefined);
+    assert.equal(privPlan.repos[0]!.readOnly, true);
+    assert.equal(privPlan.repos[0]!.ghEnv, undefined);
+    assert.equal(privPlan.bindings.length, 1);
+    assert.equal(privPlan.bindings[0]!.ghEnv, undefined);
+    assert.equal(privPlan.tokens[0]!.readOnly, true);
+    assert.equal(privPlan.tokens[0]!.repoUrl, "https://github.com/acme/private");
+
+    // Switching from readOnly to writable replaces the repo id so cloneScript re-runs and restores push.
+    const rw = normalizeGitHubReposInput([{ url: "https://github.com/acme/private", token: TOKEN }])!;
+    const rwPlan = planAgentGitHubRepos(rw, privPlan.repos, privPlan.bindings);
+    assert.notEqual(rwPlan.repos[0]!.id, privPlan.repos[0]!.id);
+    assert.deepEqual(rwPlan.removed, [privPlan.repos[0]!.id]);
+    assert.equal(rwPlan.bindings[0]!.ghEnv, true);
+  });
+
+  it("blocks git-receive-pack, api.github.com, other repos, and path smuggling on read_only token bindings", async () => {
+    const tenant = memoryTenant();
+    const { repos, bindings, tokens } = planAgentGitHubRepos(
+      normalizeGitHubReposInput([{ url: "https://github.com/acme/private", token: TOKEN, readOnly: true }])!,
+      undefined,
+      undefined,
+    );
+    for (const t of tokens) await storeGitHubToken(env, tenant as never, "tenant-1", "agent_ro", t.id, t.token, undefined, { readOnly: t.readOnly, repoUrl: t.repoUrl });
+    const out = new Map<string, EgressCredentialState>();
+    await resolveGitHubTokens(env, tenant as never, "tenant-1", bindings, out);
+    const st = out.get(bindings[0]!.placeholder)!;
+    assert.equal(st.ok, true);
+    assert.deepEqual((st as { networking: { allowed_hosts: string[] } }).networking.allowed_hosts, ["github.com", "api.github.com"]);
+
+    const send = (url: string, method = "GET") =>
+      substituteEgressSecrets(new Request(url, { method, headers: { authorization: `token ${bindings[0]!.placeholder}` } }), bindings, async () => out);
+
+    // Clone / fetch allowed
+    for (const okUrl of [
+      "https://github.com/acme/private.git/info/refs?service=git-upload-pack",
+      "https://github.com/Acme/Private.git/info/refs",
+      "https://github.com/acme/private.git/HEAD",
+      "https://github.com/acme/private/objects/info/packs",
+    ]) {
+      const r = await send(okUrl, "GET");
+      assert.ok(r instanceof Request, okUrl);
+      assert.equal(r.headers.get("authorization"), `token ${TOKEN}`);
+    }
+    assert.ok((await send("https://github.com/acme/private.git/git-upload-pack", "POST")) instanceof Request);
+
+    // Push, API calls, wrong repo, duplicate/case service smuggling, extra params, traversal, missing repoUrl refused
+    for (const [badUrl, method] of [
+      ["https://github.com/acme/private.git/info/refs?service=git-receive-pack", "GET"],
+      ["https://github.com/acme/private.git/info/refs?SERVICE=git-receive-pack", "GET"],
+      ["https://github.com/acme/private.git/info/refs?service=git-upload-pack&foo=1", "GET"],
+      ["https://github.com/acme/private.git/info/refs?service=git-upload-pack&service=git-receive-pack", "GET"],
+      ["https://github.com/acme/private.git/git-receive-pack", "POST"],
+      ["https://api.github.com/repos/acme/private/pulls", "POST"],
+      ["https://github.com/acme/other.git/info/refs?service=git-upload-pack", "GET"],
+      ["https://github.com/acme/private.git//info/refs?service=git-upload-pack", "GET"],
+      ["https://github.com/acme//private.git/info/refs?service=git-upload-pack", "GET"],
+      ["https://github.com/acme/private.git/../other/info/refs?service=git-upload-pack", "GET"],
+      ["https://github.com/acme/private.git/%2e%2e/other/info/refs", "GET"],
+    ] as const) {
+      const r = await send(badUrl, method);
+      assert.ok(r instanceof Response && r.status === 502, `${method} ${badUrl}`);
+    }
+    assert.equal(githubReadOnlyRequestDenied(new Request("https://github.com/acme/private.git/git-receive-pack", { method: "POST" }), new URL("https://github.com/acme/private.git/git-receive-pack"), repos[0]!.url) !== null, true);
+    assert.match(githubReadOnlyRequestDenied(new Request("https://github.com/acme/private.git/info/refs"), new URL("https://github.com/acme/private.git/info/refs"), undefined)!, /missing/);
+  });
+
+  it("cloneScript for readOnly sets remote.origin.pushurl to disabled://push-disabled and blocks git push locally", () => {
+    const hasGit = spawnSync("git", ["--version"]).status === 0 && spawnSync("bash", ["--version"]).status === 0;
+    if (!hasGit) return;
+    const dir = mkdtempSync(join(tmpdir(), "ro-clone-"));
+    try {
+      const bare = join(dir, "upstream.git");
+      const seed = join(dir, "seed");
+      const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", ...args], { cwd, stdio: "pipe" }).toString();
+      git(dir, "init", "--bare", "-q", bare);
+      git(dir, "clone", "-q", bare, seed);
+      writeFileSync(join(seed, "README.md"), "hi\n");
+      git(seed, "add", ".");
+      git(seed, "commit", "-qm", "init");
+      git(seed, "push", "-q", "origin", "HEAD:main");
+
+      const dest = join(dir, "workspace", "app");
+      const mount = { url: "https://github.com/acme/app", mountPath: dest, checkout: null, envName: "CMA_GITHUB_TOKEN_x", hasToken: false, readOnly: true };
+      const script = cloneScript(mount)
+        .replaceAll("'https://github.com/acme/app.git'", `'${bare}'`)
+        .replaceAll("'https://github.com/acme/app'", `'${bare}'`);
+      const res = spawnSync("bash", ["-ec", script], { encoding: "utf8" });
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(git(dest, "config", "--get", "remote.origin.pushurl").trim(), PUSH_DISABLED_URL);
+      assert.equal(git(dest, "config", "--get", "credential.https://github.com.helper").trim(), "");
+
+      // Local commit + fetch work, while push fails locally on disabled://push-disabled.
+      writeFileSync(join(dest, "README.md"), "edited\n");
+      git(dest, "commit", "-qam", "local");
+      assert.equal(spawnSync("git", ["-C", dest, "fetch", "origin"], { encoding: "utf8" }).status, 0);
+      const pushed = spawnSync("git", ["-C", dest, "push", "origin", "HEAD"], { encoding: "utf8" });
+      assert.notEqual(pushed.status, 0);
+
+      // Reusing the clone preserves disabled pushurl.
+      const reused = spawnSync("bash", ["-ec", script], { encoding: "utf8" });
+      assert.equal(reused.status, 0, reused.stderr);
+      assert.match(reused.stdout, /already cloned at/);
+      assert.equal(git(dest, "config", "--get", "remote.origin.pushurl").trim(), PUSH_DISABLED_URL);
+
+      // Note omits GH_TOKEN and explicitly says push is disabled.
+      const note = agentInstructionsWithRepos("Work locally.", [{ id: "sesrsc_1", url: mount.url, mountPath: "/workspace/app", checkout: null, hasToken: false, readOnly: true }]);
+      assert.doesNotMatch(note, /GH_TOKEN/);
+      assert.match(note, /read-only/i);
+      assert.match(note, /push.*disabled/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
