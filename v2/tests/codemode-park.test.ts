@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -10,6 +10,7 @@ import {
   serveCodemodeRemote,
   type CodemodeRemote,
 } from "@earendil-works/pi-codemode/portable";
+import { CODEMODE_TOOL_NAME } from "@earendil-works/pi-durable/codemode";
 import {
   createRegistry,
   defineDoc,
@@ -19,6 +20,7 @@ import {
   MemoryStorage,
   type JsonObject,
   type TaskId,
+  type ToolExecutionApi,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -879,8 +881,8 @@ test("codemode exposes shouldParkNestedCall hook, tracks active-only maxActiveMs
     assert.match(toolOut.text, /active-ok/);
   });
 
-  // 6b. Exceeding maxActiveMs rejects cleanly on resume
-  await t.test("maxActiveMs exceeding budget fails cleanly after wake", async (subT) => {
+  // 6b. Exceeding maxActiveMs before park refuses to park and cancels pending input
+  await t.test("maxActiveMs exhausted before park fails immediately without parking", async (subT) => {
     const models = await buildPiModels({
       env: makeBaseEnv(),
       tenantId: "tnt_park_max_active_over",
@@ -888,6 +890,7 @@ test("codemode exposes shouldParkNestedCall hook, tracks active-only maxActiveMs
     });
     const remote = makeTrackedRemote(wasm);
     const pendingInputs: HumanInputRequiredEvent[] = [];
+    const cancelledInputs: string[] = [];
     let clock = 1_700_000_000_000;
 
     const registry = createRegistry();
@@ -897,6 +900,9 @@ test("codemode exposes shouldParkNestedCall hook, tracks active-only maxActiveMs
           pendingInputs.push(ev);
           // Advance clock synchronously before outer codemode records activeMs at park.
           clock += 100;
+        },
+        onInputCancelled: (inputId) => {
+          cancelledInputs.push(inputId);
         },
       }),
     );
@@ -926,52 +932,490 @@ test("codemode exposes shouldParkNestedCall hook, tracks active-only maxActiveMs
       BACKGROUND_CONTEXT,
     );
 
-    await waitFor(
-      () =>
-        !harness.wake().active &&
-        remote.stats().activeRemoteExecutions === 0 &&
-        pendingInputs.length === 1,
-    );
-
-    await harness.signal(
-      pendingInputs[0]!.taskId as TaskId,
-      HumanInputSignal,
-      pendingInputs[0]!.inputId,
-      { approved: true, answer: "late", at: clock },
-      BACKGROUND_CONTEXT,
-    );
     const settled = await sub.wait(BACKGROUND_CONTEXT);
     assert.equal(settled.status, "done");
+    assert.equal(pendingInputs.length, 1);
+    assert.ok(cancelledInputs.includes(pendingInputs[0]!.inputId));
+    assert.equal((await harness.inspect(BACKGROUND_CONTEXT)).tasks.length, 0);
     const view = await root.context(BACKGROUND_CONTEXT);
     const toolOut = lastToolResultText(view.messages);
     assert.equal(toolOut.isError, true);
     assert.match(toolOut.text, /Script exceeded active execution time limit \(40ms\)/);
   });
 
-  // 6c. sqlAttachmentStore 14-day TTL
-  assert.equal(CODEMODE_ATTACHMENT_TTL_MS, 14 * 24 * 60 * 60_000);
+  // 6c. sqlAttachmentStore 30-day TTL (covers chained 14-day parked waits)
+  assert.equal(CODEMODE_ATTACHMENT_TTL_MS, 30 * 24 * 60 * 60_000);
   const sql = createSqliteShim(t);
   const storeInit = sqlAttachmentStore(sql);
   storeInit.add("init", { tool: "shot", block: { type: "image", data: "", mimeType: "image/png" } });
   const now = Date.now();
-  const sevenDaysAgo = now - 7 * 24 * 60 * 60_000;
-  const fifteenDaysAgo = now - 15 * 24 * 60 * 60_000;
+  const twentyDaysAgo = now - 20 * 24 * 60 * 60_000;
+  const thirtyOneDaysAgo = now - 31 * 24 * 60 * 60_000;
   const imgJson = JSON.stringify({ type: "image", data: "", mimeType: "image/png" });
   sql.exec(
     `INSERT INTO codemode_attachments (parent_call_id, tool, block_json, created_at) VALUES (?1, 'shot', ?2, ?3)`,
-    "p-7d",
+    "p-20d",
     imgJson,
-    sevenDaysAgo,
+    twentyDaysAgo,
   );
   sql.exec(
     `INSERT INTO codemode_attachments (parent_call_id, tool, block_json, created_at) VALUES (?1, 'shot', ?2, ?3)`,
-    "p-15d",
+    "p-31d",
     imgJson,
-    fifteenDaysAgo,
+    thirtyOneDaysAgo,
   );
 
-  // Fresh store triggers ensure() sweep on first take(): 7-day-old kept, 15-day-old deleted.
+  // Fresh store triggers ensure() sweep on first take(): 20-day-old kept, 31-day-old deleted.
   const storeAfter = sqlAttachmentStore(sql);
-  assert.equal(storeAfter.take("p-7d").length, 1);
-  assert.equal(storeAfter.take("p-15d").length, 0);
+  assert.equal(storeAfter.take("p-20d").length, 1);
+  assert.equal(storeAfter.take("p-31d").length, 0);
+});
+
+test("codemode @options timeout_ms uses active time across parks and enforces live timeout without running parked approvals twice (H1/M2)", async (t) => {
+  const wasm = await wasmPromise;
+
+  await t.test("@options timeout_ms allows park > wall timeout, runs approved tool once, and preserves max_output_tokens", async (subT) => {
+    const models = await buildPiModels({
+      env: makeBaseEnv(),
+      tenantId: "tnt_park_opt_h1",
+      credentialLookup: async () => null,
+    });
+    const remote = makeTrackedRemote(wasm);
+    const pendingInputs: HumanInputRequiredEvent[] = [];
+    const deployedTargets: string[] = [];
+    let clock = 1_700_000_000_000;
+
+    const deployTool = defineTool({
+      name: "deploy",
+      description: "Deploy release",
+      parameters: obj({ target: str() }, { open: true }),
+      structuredOutputSchema: obj({ deployed: str() }),
+      async execute(args) {
+        deployedTargets.push(args.target);
+        return {
+          output: [{ type: "text", text: `deployed:${args.target}` }],
+          structuredOutput: { deployed: args.target },
+        };
+      },
+    });
+
+    const registry = createRegistry();
+    registry.install(defineExtension({ name: "deploy-ext", tools: [deployTool as unknown as ToolRegistration] }));
+    registry.install(
+      createCamelRunHumanExtension({
+        requiresApproval: (name) => name === "deploy",
+        onInputRequired: (ev) => {
+          pendingInputs.push(ev);
+        },
+      }),
+    );
+    registry.install(createCamelRunCodemodeExtension({ remote: remote.remoteFactory, models: false }));
+
+    const harness = await Harness.open(
+      new MemoryStorage(),
+      { models, registry, now: () => clock },
+      BACKGROUND_CONTEXT,
+    );
+    subT.after(() => harness.close(BACKGROUND_CONTEXT));
+    const root = await harness.root(BACKGROUND_CONTEXT, {
+      agent: { model: { provider: "mock", modelId: "default" } },
+    });
+
+    const code = '// @options: {"max_output_tokens": 2000, "timeout_ms": 500}\nreturn await tools.deploy({ target: "prod-us" });';
+    const sub = await root.submit(
+      { type: "input", content: `[CALL:codemode ${JSON.stringify({ code })}] done` },
+      BACKGROUND_CONTEXT,
+    );
+
+    await waitFor(() => !harness.wake().active && remote.stats().activeRemoteExecutions === 0 && pendingInputs.length === 1);
+    assert.deepEqual(deployedTargets, []);
+
+    const codemodeTask = await findCodemodeTask(harness);
+    assert.ok(codemodeTask);
+    const runDoc = await harness.snapshot(CodemodeRunInspectDoc, codemodeTask.record.id, BACKGROUND_CONTEXT);
+    assert.equal(runDoc?.start?.deadline, undefined, "timeout_ms must be stripped so wall-clock sleep cannot expire parked run");
+
+    // Advance virtual clock 2 hours (> 500ms timeout_ms): parked run must wake cleanly without timing out.
+    clock += 2 * 60 * 60_000;
+    await harness.signal(
+      pendingInputs[0]!.taskId as TaskId,
+      HumanInputSignal,
+      pendingInputs[0]!.inputId,
+      { approved: true, at: clock },
+      BACKGROUND_CONTEXT,
+    );
+    const settled = await sub.wait(BACKGROUND_CONTEXT);
+    assert.equal(settled.status, "done");
+    assert.deepEqual(deployedTargets, ["prod-us"]);
+    const view = await root.context(BACKGROUND_CONTEXT);
+    const toolOut = lastToolResultText(view.messages);
+    assert.equal(toolOut.isError, false);
+    assert.match(toolOut.text, /prod-us/);
+  });
+
+  await t.test("live active-time timer aborts unparked long-running tool at @options timeout_ms", async (subT) => {
+    const models = await buildPiModels({
+      env: makeBaseEnv(),
+      tenantId: "tnt_live_timeout_h1",
+      credentialLookup: async () => null,
+    });
+    const remote = makeTrackedRemote(wasm);
+    let slowCalls = 0;
+
+    const slowTool = defineTool({
+      name: "slow_non_parked",
+      description: "Slow synchronous tool",
+      parameters: obj({}, { open: true }),
+      async execute(_args, _api, ctx) {
+        slowCalls++;
+        await new Promise<void>((resolve, reject) => {
+          if (ctx.abortSignal?.aborted) return reject(ctx.abortSignal.reason);
+          const timer = setTimeout(resolve, 5_000);
+          ctx.abortSignal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              reject(ctx.abortSignal?.reason);
+            },
+            { once: true },
+          );
+        });
+        return { output: [{ type: "text", text: "finished" }] };
+      },
+    });
+
+    const registry = createRegistry();
+    registry.install(defineExtension({ name: "slow-ext", tools: [slowTool as unknown as ToolRegistration] }));
+    registry.install(createCamelRunCodemodeExtension({ remote: remote.remoteFactory, models: false }));
+
+    const harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
+    subT.after(() => harness.close(BACKGROUND_CONTEXT));
+    const root = await harness.root(BACKGROUND_CONTEXT, {
+      agent: { model: { provider: "mock", modelId: "default" } },
+    });
+
+    const code = '// @options: {"timeout_ms": 120}\ntry { return await tools.slow_non_parked({}); } catch (e) { return "caught:" + e.message; }';
+    const sub = await root.submit(
+      { type: "input", content: `[CALL:codemode ${JSON.stringify({ code })}] done` },
+      BACKGROUND_CONTEXT,
+    );
+
+    const settled = await sub.wait(BACKGROUND_CONTEXT);
+    assert.equal(settled.status, "done");
+    assert.equal(slowCalls, 1);
+    assert.equal(remote.stats().activeRemoteExecutions, 0);
+    const view = await root.context(BACKGROUND_CONTEXT);
+    const toolOut = lastToolResultText(view.messages);
+    assert.equal(toolOut.isError, true);
+    assert.match(toolOut.text, /Script exceeded active execution time limit \(120ms\)/);
+  });
+});
+
+test("codemode fallback barrier timer recovers from transient getTask failure and catch path returns pre-written CodemodeRunDoc.result (H2/M1)", async (t) => {
+  const wasm = await wasmPromise;
+
+  // H2: transient getTask error logs codemode_barrier_check_failed and fallback timer recovers to park
+  await t.test("fallback barrier timer recovers from transient getTask error", async (subT) => {
+    const models = await buildPiModels({
+      env: makeBaseEnv(),
+      tenantId: "tnt_park_fallback_h2",
+      credentialLookup: async () => null,
+    });
+    const remote = makeTrackedRemote(wasm);
+    const pendingInputs: HumanInputRequiredEvent[] = [];
+    const loggedFailures: string[] = [];
+    subT.mock.method(console, "log", (...args: unknown[]) => {
+      if (typeof args[0] === "string" && args[0].includes("codemode_barrier_check_failed")) {
+        loggedFailures.push(args[0]);
+      }
+    });
+
+    const baseCodemode = createCamelRunCodemodeExtension({
+      remote: remote.remoteFactory,
+      models: false,
+      barrierPollMs: 40,
+    });
+    let getTaskCalls = 0;
+    const origCodemode = baseCodemode.tools![0]!;
+    const wrappedExt = {
+      ...baseCodemode,
+      tools: [
+        {
+          ...origCodemode,
+          execute(args: unknown, api: ToolExecutionApi, ctx: Parameters<typeof origCodemode.execute>[2]) {
+            const flakyApi: ToolExecutionApi = {
+              ...api,
+              async getTask(id, c) {
+                getTaskCalls++;
+                if (getTaskCalls === 1) throw new Error("transient getTask read error");
+                return api.getTask(id, c);
+              },
+            };
+            return origCodemode.execute(args as never, flakyApi, ctx);
+          },
+        } as ToolRegistration,
+      ],
+    };
+
+    const registry = createRegistry();
+    registry.install(
+      createCamelRunHumanExtension({
+        onInputRequired: (ev) => {
+          pendingInputs.push(ev);
+        },
+      }),
+    );
+    registry.install(wrappedExt);
+
+    const harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
+    subT.after(() => harness.close(BACKGROUND_CONTEXT));
+    const root = await harness.root(BACKGROUND_CONTEXT, {
+      agent: { model: { provider: "mock", modelId: "default" } },
+    });
+
+    const sub = await root.submit(
+      {
+        type: "input",
+        content: `[CALL:codemode ${JSON.stringify({ code: 'return await tools.ask_human({ question: "Recover?" });' })}] done`,
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    await waitFor(
+      () =>
+        !harness.wake().active &&
+        remote.stats().activeRemoteExecutions === 0 &&
+        pendingInputs.length === 1 &&
+        getTaskCalls >= 2,
+    );
+    assert.ok(loggedFailures.length >= 1, "expected codemode_barrier_check_failed log");
+
+    await harness.signal(
+      pendingInputs[0]!.taskId as TaskId,
+      HumanInputSignal,
+      pendingInputs[0]!.inputId,
+      { approved: true, answer: "recovered", at: Date.now() },
+      BACKGROUND_CONTEXT,
+    );
+    const settled = await sub.wait(BACKGROUND_CONTEXT);
+    assert.equal(settled.status, "done");
+    assert.match(lastToolResultText((await root.context(BACKGROUND_CONTEXT)).messages).text, /recovered/);
+  });
+
+  // M1: catch path sees CodemodeRunDoc.result already committed during inner abort and returns decided result instead of parking
+  await t.test("catch path returns already-written CodemodeRunDoc.result instead of parking", async (subT) => {
+    const models = await buildPiModels({
+      env: makeBaseEnv(),
+      tenantId: "tnt_park_decided_m1",
+      credentialLookup: async () => null,
+    });
+    const remote = makeTrackedRemote(wasm);
+    const pendingInputs: HumanInputRequiredEvent[] = [];
+    const cancelledInputs: string[] = [];
+    const incompatibleLogs: string[] = [];
+    subT.mock.method(console, "log", (...args: unknown[]) => {
+      if (typeof args[0] === "string" && args[0].includes("codemode_resume_incompatible")) {
+        incompatibleLogs.push(args[0]);
+      }
+    });
+
+    let harness!: Harness;
+    const registry = createRegistry();
+    registry.install(
+      createCamelRunHumanExtension({
+        onInputRequired: async (ev) => {
+          pendingInputs.push(ev);
+          const cm = await findCodemodeTask(harness);
+          assert.ok(cm);
+          await harness.commit(async (tx) => {
+            const doc = await tx.doc(CodemodeRunInspectDoc, cm.record.id);
+            doc.result = {
+              output: [{ type: "text", text: "The script cannot resume: simulated concurrent decision" }],
+              isError: true,
+            };
+          }, BACKGROUND_CONTEXT);
+        },
+        onInputCancelled: (inputId) => {
+          cancelledInputs.push(inputId);
+        },
+      }),
+    );
+    registry.install(createCamelRunCodemodeExtension({ remote: remote.remoteFactory, models: false }));
+
+    harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
+    subT.after(() => harness.close(BACKGROUND_CONTEXT));
+    const root = await harness.root(BACKGROUND_CONTEXT, {
+      agent: { model: { provider: "mock", modelId: "default" } },
+    });
+
+    const sub = await root.submit(
+      {
+        type: "input",
+        content: `[CALL:codemode ${JSON.stringify({ code: 'return await tools.ask_human({ question: "Decided?" });' })}] done`,
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    const settled = await sub.wait(BACKGROUND_CONTEXT);
+    assert.equal(settled.status, "done");
+    assert.equal(pendingInputs.length, 1);
+    assert.ok(cancelledInputs.includes(pendingInputs[0]!.inputId), "nested ask_human must be aborted when decided result stands");
+    assert.equal((await harness.inspect(BACKGROUND_CONTEXT)).tasks.length, 0);
+    assert.equal(incompatibleLogs.length, 1);
+
+    const view = await root.context(BACKGROUND_CONTEXT);
+    const toolOut = lastToolResultText(view.messages);
+    assert.equal(toolOut.isError, true);
+    assert.match(toolOut.text, /simulated concurrent decision/);
+  });
+});
+
+test("codemode park handles cancel while parked, try/catch around parked call, console.log replay, and no-wraps invariant (L2/L3)", async (t) => {
+  const wasm = await wasmPromise;
+
+  // L2a: cancelling a parked codemode run aborts nested task and ignores late signals
+  await t.test("cancelling a parked run aborts nested ask_human and settles submission", async (subT) => {
+    const models = await buildPiModels({
+      env: makeBaseEnv(),
+      tenantId: "tnt_park_cancel",
+      credentialLookup: async () => null,
+    });
+    const remote = makeTrackedRemote(wasm);
+    const pendingInputs: HumanInputRequiredEvent[] = [];
+    const cancelledInputs: string[] = [];
+
+    const registry = createRegistry();
+    registry.install(
+      createCamelRunHumanExtension({
+        onInputRequired: (ev) => {
+          pendingInputs.push(ev);
+        },
+        onInputCancelled: (inputId) => {
+          cancelledInputs.push(inputId);
+        },
+      }),
+    );
+    registry.install(createCamelRunCodemodeExtension({ remote: remote.remoteFactory, models: false }));
+
+    const harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
+    subT.after(() => harness.close(BACKGROUND_CONTEXT));
+    const root = await harness.root(BACKGROUND_CONTEXT, {
+      agent: { model: { provider: "mock", modelId: "default" } },
+    });
+
+    const sub = await root.submit(
+      {
+        type: "input",
+        content: `[CALL:codemode ${JSON.stringify({ code: 'return await tools.ask_human({ question: "Cancel me?" });' })}] done`,
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    await waitFor(() => !harness.wake().active && pendingInputs.length === 1);
+    const cm = await findCodemodeTask(harness);
+    assert.ok(cm);
+    await root.abort(BACKGROUND_CONTEXT);
+
+    const settled = await sub.wait(BACKGROUND_CONTEXT);
+    assert.notEqual(settled.status, "done");
+    assert.ok(cancelledInputs.includes(pendingInputs[0]!.inputId));
+    assert.equal(
+      await harness.signal(
+        pendingInputs[0]!.taskId as TaskId,
+        HumanInputSignal,
+        pendingInputs[0]!.inputId,
+        { approved: true, answer: "late", at: Date.now() },
+        BACKGROUND_CONTEXT,
+      ),
+      "closed",
+    );
+  });
+
+  // L2b + L2c: try/catch around parked call cannot swallow inner abort, and console.log appears once across replay
+  await t.test("try/catch around parked call still parks and console output appears once across replay", async (subT) => {
+    const models = await buildPiModels({
+      env: makeBaseEnv(),
+      tenantId: "tnt_park_try_console",
+      credentialLookup: async () => null,
+    });
+    const remote = makeTrackedRemote(wasm);
+    const pendingInputs: HumanInputRequiredEvent[] = [];
+
+    const registry = createRegistry();
+    registry.install(
+      createCamelRunHumanExtension({
+        onInputRequired: (ev) => {
+          pendingInputs.push(ev);
+        },
+      }),
+    );
+    registry.install(createCamelRunCodemodeExtension({ remote: remote.remoteFactory, models: false }));
+
+    const harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
+    subT.after(() => harness.close(BACKGROUND_CONTEXT));
+    const root = await harness.root(BACKGROUND_CONTEXT, {
+      agent: { model: { provider: "mock", modelId: "default" } },
+    });
+
+    const code = `
+      console.log("before-park-marker");
+      let val;
+      try {
+        val = await tools.ask_human({ question: "Proceed?" });
+      } catch (e) {
+        return "caught:" + e.message;
+      }
+      console.log("after-park-marker");
+      return val;
+    `;
+    const sub = await root.submit(
+      { type: "input", content: `[CALL:codemode ${JSON.stringify({ code })}] done` },
+      BACKGROUND_CONTEXT,
+    );
+
+    await waitFor(() => !harness.wake().active && pendingInputs.length === 1);
+    await harness.signal(
+      pendingInputs[0]!.taskId as TaskId,
+      HumanInputSignal,
+      pendingInputs[0]!.inputId,
+      { approved: true, answer: "clean-yes", at: Date.now() },
+      BACKGROUND_CONTEXT,
+    );
+
+    const settled = await sub.wait(BACKGROUND_CONTEXT);
+    assert.equal(settled.status, "done");
+    const toolOut = lastToolResultText((await root.context(BACKGROUND_CONTEXT)).messages);
+    assert.equal(toolOut.isError, false);
+    assert.match(toolOut.text, /clean-yes/);
+    assert.doesNotMatch(toolOut.text, /caught:/);
+    assert.equal((toolOut.text.match(/before-park-marker/g) ?? []).length, 1);
+    assert.equal((toolOut.text.match(/after-park-marker/g) ?? []).length, 1);
+  });
+
+  // L3: installed codemode extension has no wraps and worker/src has no wrapTool targeting codemode
+  assert.equal(CODEMODE_TOOL_NAME, "codemode");
+  const wasmRoot = makeTrackedRemote(wasm);
+  const ext = createCamelRunCodemodeExtension({ remote: wasmRoot.remoteFactory, models: false });
+  assert.equal(ext.wraps?.length ?? 0, 0);
+
+  const workerSrcDir = join(import.meta.dirname, "..", "worker", "src");
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".ts")) files.push(full);
+    }
+  };
+  walk(workerSrcDir);
+  for (const file of files) {
+    const src = readFileSync(file, "utf8");
+    const rel = relative(workerSrcDir, file);
+    if (!src.includes("wrapTool(") && !src.includes("wraps:")) continue;
+    assert.doesNotMatch(
+      src,
+      /wrapTool\([^)]*codemode|tool:\s*["']codemode["']|tool:\s*CODEMODE_TOOL_NAME/s,
+      `worker/src/${rel} must never wrap codemode (invalid_park)`,
+    );
+  }
 });
