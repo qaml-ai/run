@@ -67,7 +67,7 @@ export interface ChannelResponse extends ChannelView {
 }
 
 /** The public origin channel webhook URLs are built on. */
-export function channelPublicOrigin(env: Env, request: Request): string {
+export function channelPublicOrigin(env: Env, originOrRequest: Request | string): string {
   const configured = (env.CHANNEL_PUBLIC_URL ?? env.VOICE_PUBLIC_URL)?.trim().replace(/\/+$/, "");
   if (configured) {
     try {
@@ -76,7 +76,7 @@ export function channelPublicOrigin(env: Env, request: Request): string {
       throw new ApiError(500, "invalid_public_url", "CHANNEL_PUBLIC_URL is not a URL");
     }
   }
-  return new URL(request.url).origin;
+  return new URL(typeof originOrRequest === "string" ? originOrRequest : originOrRequest.url).origin;
 }
 
 export function channelWebhookUrl(origin: string, channelId: string): string {
@@ -530,7 +530,7 @@ export async function createChannelRecord(
   env: Env,
   tenantId: string,
   input: ChannelCreateBody,
-  request: Request,
+  originOrRequest: Request | string,
 ): Promise<ChannelResponse> {
   if (input.id !== undefined && (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id))) {
     throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
@@ -541,7 +541,7 @@ export async function createChannelRecord(
   // Before any route or webhook is registered: a refused config leaves nothing behind.
   refuseGitHubRepos(input.agentConfig, "a channel's agentConfig");
   const resolved = resolveKind(input);
-  const origin = channelPublicOrigin(env, request);
+  const origin = channelPublicOrigin(env, originOrRequest);
   const tenantStub = getTenantStub(env, tenantId);
   if (resolved.mode === "legacy") {
     if (input.outboundUrl !== undefined && input.outboundUrl !== "") assertSafeWebhookUrl(input.outboundUrl, env);
@@ -554,7 +554,10 @@ export async function createChannelRecord(
   if (adapter === "email") assertChannelEmailConfigured(env);
   if (!env.CHANNEL_DO) throw new ApiError(503, "channels_unavailable", "This deployment has no CHANNEL_DO binding; channels need it");
   if (input.id !== undefined) throw new ApiError(400, "invalid_request", "Only legacy channels keep an imported id");
-  if (adapter === "http" && (input.credentials !== undefined)) throw new ApiError(400, "invalid_request", "An http channel takes secret and webhookSettings, not credentials");
+  if (adapter === "http") {
+    if (input.credentials !== undefined) throw new ApiError(400, "invalid_request", "An http channel takes secret and webhookSettings, not credentials");
+    if (input.outboundUrl !== undefined && input.outboundUrl !== "") assertSafeWebhookUrl(input.outboundUrl, env);
+  }
   const { scope, keyTemplate } = normalizeScope(adapter, input.scope, input.keyTemplate);
   const access = normalizeAccess(adapter, input.access);
   const limits = normalizeLimits(adapter, input.limits);
@@ -604,16 +607,16 @@ export async function createChannelRecord(
   return finishResponse(env, view, origin, { pair: access.mode !== "anyone" });
 }
 
-export async function listChannelRecords(env: Env, tenantId: string, request: Request): Promise<ChannelResponse[]> {
-  const origin = channelPublicOrigin(env, request);
+export async function listChannelRecords(env: Env, tenantId: string, originOrRequest: Request | string): Promise<ChannelResponse[]> {
+  const origin = channelPublicOrigin(env, originOrRequest);
   const views = await getTenantStub(env, tenantId).listChannels();
   return Promise.all(views.map(view => finishResponse(env, view, origin, {})));
 }
 
-export async function getChannelRecord(env: Env, tenantId: string, channelId: string, request: Request): Promise<ChannelResponse & { summary?: unknown }> {
+export async function getChannelRecord(env: Env, tenantId: string, channelId: string, originOrRequest: Request | string): Promise<ChannelResponse & { summary?: unknown }> {
   const view = await getTenantStub(env, tenantId).getChannel(channelId);
   if (!view) throw new ApiError(404, "not_found", "Channel not found");
-  const response = await finishResponse(env, view, channelPublicOrigin(env, request), {});
+  const response = await finishResponse(env, view, channelPublicOrigin(env, originOrRequest), {});
   if (view.adapter && env.CHANNEL_DO) return { ...response, summary: await getChannelStub(env, channelId).summary() };
   return response;
 }
@@ -623,12 +626,12 @@ export async function updateChannelRecord(
   tenantId: string,
   channelId: string,
   input: ChannelCreateBody & { status?: "active" | "disabled" },
-  request: Request,
+  originOrRequest: Request | string,
 ): Promise<ChannelResponse> {
   const tenantStub = getTenantStub(env, tenantId);
   const runtime = await tenantStub.getChannelRuntime(channelId);
   if (!runtime) throw new ApiError(404, "not_found", "Channel not found");
-  const origin = channelPublicOrigin(env, request);
+  const origin = channelPublicOrigin(env, originOrRequest);
   if (input.kind !== undefined && input.kind !== runtime.kind) throw new ApiError(400, "invalid_request", "A channel's kind can't change");
   if (input.check !== undefined && typeof input.check !== "boolean") throw new ApiError(400, "invalid_request", "check must be a boolean");
   const agentChange = await checkChannelAgentChange(env, tenantId, runtime, input);

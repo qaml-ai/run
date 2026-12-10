@@ -159,3 +159,23 @@ The tenant Hosted MCP server (`/mcp` and `/v2/mcp`) also exposes resource-groupe
 - `utilities_run` (`agent:run`): `run_stateless` (inline custom webhook tools disallow plaintext `headers` over MCP) and `classify_decision` (legacy, structured, and batch modes).
 
 All money-costing operations (`voice_calls_write.create`, `media_write.speech`, `media_write.transcribe`, `media_write.generate_image`, `utilities_run.run_stateless`, `utilities_run.classify_decision`) share the exact REST balance, monthly cap, and settlement guards (`402 insufficient_credits` / `monthly_cap_exceeded`).
+
+## Channels and webhooks (Hosted MCP v2)
+
+The tenant Hosted MCP server (`/mcp`, `/v2/mcp`) also exposes channels and webhooks through four resource-grouped tools:
+
+| Tool | Actions | Required scope / OAuth |
+| --- | --- | --- |
+| `channels_read` | `list`, `get`, `events` | `*` / `admin` API key, or OAuth (`agents` / `mcp`) |
+| `channels_write` | `create`, `update`, `delete`, `pair`, `test` | `*` / `admin` API key, or OAuth (`agents` / `mcp`) |
+| `webhooks_read` | `list` | `*` / `admin` API key, or OAuth (`agents` / `mcp`) |
+| `webhooks_write` | `create`, `update`, `delete`, `test` | `*` / `admin` API key, or OAuth (`agents` / `mcp`) |
+
+Security and bounding rules:
+
+- **No plaintext secrets over MCP.** `channels_write` refuses raw `credentials` and `secret`, and `webhooks_write` refuses raw `secret`. Store bot or signing secrets outside MCP via `PUT /v2/credentials/<key>` (with `allowedHosts` matching `api.telegram.org`, `slack.com`, or your webhook domain) and pass `credentialRefs` (for Telegram/Slack) or `secretCredential` (for HTTP/legacy channels or webhooks). Webhook signing secrets are never returned by `webhooks_write` (`create`) or `webhooks_read`.
+- **OAuth credential boundaries.** Non-admin team members' OAuth grants cannot resolve `credentialRefs` or `secretCredential`, and OAuth callers cannot attach definitions or `agentConfig` that bind native credentials.
+- **Explicit confirmation.** `confirm: true` is required for `channels_write` `delete`, `access.mode: "anyone"` (open channel access), and `outboundUrl`, as well as `webhooks_write` `create`, `delete`, and `update` when changing `url` or `events` (toggling `enabled` alone does not require `confirm`).
+- **SSRF protection.** Webhook URLs and channel `outboundUrl` values are checked with `assertSafeWebhookUrl` (HTTPS only, no private/loopback/metadata IPs or local hostnames).
+- **Cursor-bounded replies.** Responses are capped at 40 KB of valid JSON with `limit`, `cursor`, `nextCursor`, `total`, and `truncated` serialized before data arrays.
+- **Held back.** `GET /v2/webhooks/notify-secret` and `POST /v2/webhooks/notify-secret/rotate` remain REST and console-only.
