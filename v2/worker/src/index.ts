@@ -38,6 +38,7 @@ import { objectKey, storeVerifiedBlob } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { API_ERROR_CODES, apiError, logEvent, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
+import { readRunArtifact } from "./lib/run-artifacts.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
 import { normalizeApprovalRequired, normalizeAsyncToolsConfig, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, normalizeSandboxInput, resolveAgentPolicy } from "./lib/agent-policy.ts";
@@ -2189,6 +2190,15 @@ app.get("/v2/agents/:idOrKey/runs", agentRoute("read", async (c, { stub }) => {
 app.get("/v2/agents/:idOrKey/runs/:runId", agentRoute("read", async (c, { stub }) =>
   c.json(redactRunRecord(await stub.getRun(param(c, "runId"), c.req.query("by") === "idempotency-key"))),
 ));
+
+// A settled run's changes in the agent's git working copy: a diff or a format-patch mbox, paged (lib/run-artifacts.ts).
+app.get("/v2/agents/:idOrKey/runs/:runId/artifacts", agentRoute("read", async (c, { stub }) => {
+  const q = (name: string) => c.req.query(name) || undefined;
+  const num = (name: string) => (q(name) !== undefined ? Number(q(name)) : undefined);
+  return c.json(await readRunArtifact(stub, param(c, "runId"), {
+    kind: q("kind"), branch: q("branch"), base: q("base"), mountPath: q("mountPath"), offset: num("offset"), limit: num("limit"),
+  }));
+}));
 
 app.post("/v2/agents/:idOrKey/runs/:runId/cancel", agentRoute("run", async (c, { stub }) => {
   try {
