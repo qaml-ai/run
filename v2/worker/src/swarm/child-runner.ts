@@ -33,7 +33,7 @@ import { assertSafeWebhookUrl } from "../lib/webhook-url.ts";
 import { hasWorkspacePolicy, isRestricted } from "../lib/workspace-access.ts";
 import { concreteModelId } from "../model-ids.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
+import { callTenantRpcOrPending, getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { childEgressSecrets } from "../credentials/native.ts";
 import {
   emptyUsage,
@@ -174,6 +174,17 @@ export function createSwarmBudgetController(
   };
 }
 
+export interface SwarmForkSpec {
+  swarmId: string;
+  itemIndex: number;
+  attempt: number;
+  baseRepoId?: string;
+  baseLineage?: string;
+  baseRef?: string;
+  baseCommit?: string;
+  ownerKind: "swarm" | "agent";
+}
+
 export interface ExecuteSwarmChildParams {
   env: Env;
   tenantId: string;
@@ -184,6 +195,7 @@ export interface ExecuteSwarmChildParams {
   /** Deterministic key for an ephemeral worker agent (ignored when targeting an existing agent). */
   ephemeralKey?: string;
   options?: SwarmRunOptions;
+  swarmFork?: SwarmForkSpec;
   parentContext?: SwarmParentContext;
   /** Optional cached concrete default model for the tenant (avoids N calls to `tenant.getMe()`). */
   cachedDefaultModel?: string;
@@ -191,13 +203,17 @@ export interface ExecuteSwarmChildParams {
   definitionCache?: Map<string, { slug: string; config: Partial<SwarmWorkerConfig> } | null>;
   budget?: SwarmBudgetController;
   signal?: AbortSignal;
-  /** Called immediately after an ephemeral worker is created/resolved, before `startRun`, so callers can clean it up on throw/timeout. */
+  /** Called immediately after an ephemeral worker is created/resolved, before `startRun`, so callers can clean it up on throw/timeout or persist fork provenance. */
   onWorkerProvisioned?: (info: {
     agentId: string;
     agentKey: string;
     ephemeral: boolean;
     branch: string | null;
-  }) => void;
+    repoId?: string | null;
+    lineage?: string | null;
+    forkCommit?: string | null;
+    forkTree?: string | null;
+  }) => Promise<void> | void;
   /** Called as soon as the child agent/run is resolved or started, for durable checkpointing and cancel. */
   onChildStarted?: (info: {
     agentId: string;
@@ -277,10 +293,42 @@ function resolveChildEffectiveSpendLimit(
   return itemLimit !== undefined && Number.isFinite(itemLimit) && itemLimit >= 0 ? itemLimit : undefined;
 }
 
+async function forkShallowWithFallback(
+  cfs: CamelFsClient,
+  sourceLineage: string,
+  opts: {
+    targetLineage?: string;
+    sourceRef?: string;
+    targetRef?: string;
+    atCommit?: string;
+    internal?: boolean;
+  },
+): Promise<{ lineage: string; ref: string; commit: string; tree: string; sourceCommit?: string }> {
+  try {
+    return await cfs.forkLineage(sourceLineage, { ...opts, shallow: true });
+  } catch (err) {
+    const api = extractApiError(err);
+    if (api?.status === 501 && api.code === "shallow_fork_unsupported") {
+      return await cfs.forkLineage(sourceLineage, { ...opts, shallow: false });
+    }
+    throw err;
+  }
+}
+
 async function resolveOrCreateWorkerAgent(
   params: ExecuteSwarmChildParams,
   normalized: NormalizedSwarmTarget,
-): Promise<{ agentId: string; agentKey: string; ephemeral: boolean; repoId: string | null; branch: string; model: string }> {
+): Promise<{
+  agentId: string;
+  agentKey: string;
+  ephemeral: boolean;
+  repoId: string | null;
+  lineage: string | null;
+  branch: string;
+  forkCommit: string | null;
+  forkTree: string | null;
+  model: string;
+}> {
   const { env, tenantId, options, parentContext } = params;
   const tenantStub = getTenantStub(env, tenantId);
   const concreteModelFor = async (rawModel: string | undefined | null): Promise<string> =>
@@ -304,7 +352,10 @@ async function resolveOrCreateWorkerAgent(
       agentKey: entry.key,
       ephemeral: false,
       repoId: entry.repoId ?? null,
+      lineage: null,
       branch: entry.branch ?? "refs/heads/main",
+      forkCommit: null,
+      forkTree: null,
       model: await concreteModelFor(entry.model),
     };
   }
@@ -338,7 +389,10 @@ async function resolveOrCreateWorkerAgent(
       agentKey: existing.key,
       ephemeral: true,
       repoId: existing.repoId ?? null,
+      lineage: null,
       branch: existing.branch ?? "refs/heads/main",
+      forkCommit: null,
+      forkTree: null,
       model: await concreteModelFor(existing.model),
     };
   }
@@ -492,25 +546,29 @@ async function resolveOrCreateWorkerAgent(
               : null;
 
   const agentId = randomId("agt", 8);
-  const wantsFork = Boolean(options?.fork || options?.forkRepo);
+  const swarmFork = params.swarmFork;
+  const wantsFork = Boolean(options?.fork || options?.forkRepo || swarmFork);
   const requestedBranch: SwarmBranchMode | undefined = options?.branch ?? overrides.branch ?? defCfg?.branch;
 
   // Resolve workspace repository & branch isolation.
-  // If a shared repo is configured (explicitly on target/definition, or inherited from parent when fork/branch:"new" requested),
-  // default to creating a dedicated branch `refs/heads/sw-<short>` so parallel siblings never hit `409 ref_leased`.
+  // If a shared repo is configured (via top-level `swarmFork`, target/definition, or inherited from parent when fork/branch:"new" requested),
+  // default to shallow per-attempt fork (`fork: true` / `repo`) or dedicated branch `refs/heads/sw-<short>`.
   // Pure-LLM workers with no repo stay repoId:null (0 lineages, 0 VMs).
   let sourceRepoId: string | null =
-    overrides.repoId !== undefined
-      ? overrides.repoId
-      : defCfg?.repoId !== undefined
-        ? defCfg.repoId
-        : (wantsFork || options?.branch === "new") && parentCfg?.repoId
-          ? parentCfg.repoId
-          : null;
-  let sourceLineage: string | null = null;
-  let sourceBranch = "refs/heads/main";
+    swarmFork?.baseRepoId
+      ? swarmFork.baseRepoId
+      : overrides.repoId !== undefined
+        ? overrides.repoId
+        : defCfg?.repoId !== undefined
+          ? defCfg.repoId
+          : (wantsFork || options?.branch === "new") && parentCfg?.repoId
+            ? parentCfg.repoId
+            : null;
+  let sourceLineage: string | null = swarmFork?.baseLineage ?? null;
+  let sourceBranch = swarmFork?.baseRef || "refs/heads/main";
+  const sourceAtCommit = swarmFork?.baseCommit || undefined;
 
-  if (sourceRepoId) {
+  if (sourceRepoId && !sourceLineage) {
     if (parentCfg && sourceRepoId === parentCfg.repoId && parentCfg.lineage) {
       sourceLineage = parentCfg.lineage;
       sourceBranch = parentCfg.branch || "refs/heads/main";
@@ -524,23 +582,72 @@ async function resolveOrCreateWorkerAgent(
   let childRepoId: string | null = sourceRepoId;
   let childLineage: string | null = sourceLineage;
   let childBranch = sourceBranch;
+  let forkCommit: string | null = null;
+  let forkTree: string | null = null;
 
   if (sourceRepoId && sourceLineage) {
     if (wantsFork) {
-      // Tag forked repo with `forAgent` so `cleanupEphemeralAgent` -> `deleteAgentOwnedRepos`
-      // deletes it automatically unless `keepAgent: true`.
       const cfs = new CamelFsClient(env, tenantId);
-      const forked = await cfs.forkLineage(sourceLineage, { sourceRef: sourceBranch, internal: true });
-      const repoRec = await tenantStub.createRepo({
-        name: `${workerKey}-fork`,
-        existingLineage: forked.lineage,
-        defaultRef: forked.ref,
-        commit: forked.commit,
-        forAgent: { agentId, branch: forked.ref },
-      });
+      const keepAgent = Boolean(options?.keepAgent || options?.keep);
+      const swarmOwned = swarmFork?.ownerKind === "swarm" && !keepAgent;
+      const targetLineage = swarmFork
+        ? `swm-${swarmFork.swarmId}-i${swarmFork.itemIndex}-a${swarmFork.attempt}`
+        : undefined;
+      const targetRef = swarmFork
+        ? `refs/heads/swarm/${swarmFork.swarmId}/item-${swarmFork.itemIndex}`
+        : sourceBranch;
+      const repoName = targetLineage ?? `${workerKey}-fork`;
+      const forkOpts = {
+        sourceRef: sourceBranch,
+        ...(sourceAtCommit ? { atCommit: sourceAtCommit } : {}),
+        ...(targetLineage ? { targetLineage } : {}),
+        targetRef,
+        internal: true,
+      };
+      let forked: Awaited<ReturnType<typeof forkShallowWithFallback>>;
+      let repoRec: Awaited<ReturnType<typeof tenantStub.createRepo>>;
+
+      if (swarmOwned && swarmFork) {
+        // M2 + M7: register swarm-owned repo row BEFORE forking (fail 503 do_update_pending on old TenantDO, never createRepo).
+        repoRec = await callTenantRpcOrPending("createSwarmOwnedRepo", () =>
+          tenantStub.createSwarmOwnedRepo({
+            name: repoName,
+            existingLineage: targetLineage!,
+            defaultRef: targetRef,
+            commit: sourceAtCommit ?? "",
+            internal: true,
+            ownerSwarmId: swarmFork.swarmId,
+          }),
+          "Tenant service",
+        );
+        try {
+          forked = await forkShallowWithFallback(cfs, sourceLineage, forkOpts);
+          await tenantStub.updateRepoCommit(repoRec.repoId, forked.commit).catch(() => {});
+        } catch (err) {
+          await tenantStub.deleteSwarmOwnedRepo(swarmFork.swarmId, repoRec.repoId).catch(() => {});
+          throw err;
+        }
+      } else {
+        // M3: workflow forks (`workflow-step.ts`) and `keepAgent` forks stay owned by the child agent (`forAgent`).
+        forked = await forkShallowWithFallback(cfs, sourceLineage, forkOpts);
+        try {
+          repoRec = await tenantStub.createRepo({
+            name: repoName,
+            existingLineage: forked.lineage,
+            defaultRef: forked.ref,
+            commit: forked.commit,
+            forAgent: { agentId, branch: forked.ref },
+          });
+        } catch (err) {
+          await cfs.deleteLineage(forked.lineage).catch(() => {});
+          throw err;
+        }
+      }
       childRepoId = repoRec.repoId;
-      childLineage = repoRec.lineage;
-      childBranch = repoRec.defaultRef;
+      childLineage = forked.lineage;
+      childBranch = forked.ref;
+      forkCommit = forked.commit;
+      forkTree = forked.tree;
     } else {
       const shortTag = (await sha256Hex(`${workerKey}:${agentId}`)).slice(0, 12);
       const provisioned = await provisionChildWorkspace({
@@ -639,7 +746,17 @@ async function resolveOrCreateWorkerAgent(
     branch: childBranch,
   });
 
-  return { agentId, agentKey: workerKey, ephemeral: !isCallerKey, repoId: childRepoId, branch: childBranch, model: concreteModel };
+  return {
+    agentId,
+    agentKey: workerKey,
+    ephemeral: !isCallerKey,
+    repoId: childRepoId,
+    lineage: childLineage,
+    branch: childBranch,
+    forkCommit,
+    forkTree,
+    model: concreteModel,
+  };
 }
 
 /**
@@ -761,11 +878,15 @@ export async function executeSwarmChild(params: ExecuteSwarmChildParams): Promis
   const deadlineMs = Date.now() + timeoutSeconds * 1000;
 
   const worker = await resolveOrCreateWorkerAgent(params, normalized);
-  params.onWorkerProvisioned?.({
+  await params.onWorkerProvisioned?.({
     agentId: worker.agentId,
     agentKey: worker.agentKey,
     ephemeral: worker.ephemeral,
     branch: worker.branch,
+    repoId: worker.repoId,
+    lineage: worker.lineage,
+    forkCommit: worker.forkCommit,
+    forkTree: worker.forkTree,
   });
 
   const runBody: StartRunInput = {
@@ -807,6 +928,11 @@ export async function executeSwarmChild(params: ExecuteSwarmChildParams): Promis
     costUsd,
     branch: worker.branch,
     repoId: worker.repoId,
+    lineage: worker.lineage,
+    forkCommit: worker.forkCommit,
+    forkTree: worker.forkTree,
+    ...(run.commitPending ? { commitPending: true } : {}),
+    ...(run.skippedFiles?.length ? { skippedFiles: run.skippedFiles } : {}),
     filesChanged: run.filesChanged ?? [],
     error: run.error ?? null,
     ephemeral: worker.ephemeral,

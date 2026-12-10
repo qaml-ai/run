@@ -7,7 +7,10 @@
  * - Leader agent builtin tools (`builtins: ["swarm"]`: `map_agents`, `run_agents`, `get_swarm_result`)
  */
 import { apiError } from "../lib/error-codes.ts";
+import type { BoundedFilesChanged } from "../lib/files-changed.ts";
+import type { RepoDiffResult } from "../lib/repo-diff.ts";
 import type { RunVerifySpec } from "../lib/run-verify.ts";
+import type { SwarmRepoInput, SwarmRepoSummary } from "../lib/swarm-repo.ts";
 import type {
   AgentConfig,
   AgentUpsertInput,
@@ -214,6 +217,7 @@ export interface SwarmCreateInput {
   forkRepo?: boolean;
   keepAgents?: boolean;
   keepAgent?: boolean;
+  repo?: SwarmRepoInput;
   idempotencyKey?: string;
   metadata?: Record<string, unknown> | null;
   wait?: boolean;
@@ -224,7 +228,21 @@ export interface SwarmCreateInput {
 // ---- Durable Swarm Records & Views ----
 
 export type SwarmStatus = "running" | "completed" | "failed" | "cancelled";
+export type SwarmPrepareState = "pending" | "done" | "failed";
 export type SwarmItemStatus = "pending" | "running" | "completed" | "failed" | "cancelled" | "skipped";
+
+export interface SwarmItemDiffStat {
+  added: number;
+  modified: number;
+  deleted: number;
+  totalFiles: number;
+}
+
+export interface SwarmItemSkippedFile {
+  path: string;
+  size: number;
+  limit?: number;
+}
 
 export interface SwarmProgress {
   total: number;
@@ -246,7 +264,7 @@ export interface SwarmAggregateUsage {
   agentMs: number;
 }
 
-export interface SwarmItemRecord {
+export interface SwarmItemRecord extends Partial<BoundedFilesChanged> {
   index: number;
   status: SwarmItemStatus;
   metadata: Record<string, unknown> | null;
@@ -259,6 +277,12 @@ export interface SwarmItemRecord {
   usage: RunUsage | null;
   costUsd: number;
   branch: string | null;
+  repoId?: string | null;
+  forkCommit?: string | null;
+  headCommit?: string | null;
+  diffStat?: SwarmItemDiffStat | null;
+  skipped?: SwarmItemSkippedFile[];
+  diff?: RepoDiffResult | null;
   filesChanged: string[];
   filesChangedCount?: number;
   filesChangedHidden?: number;
@@ -271,6 +295,8 @@ export interface SwarmItemRecord {
 export interface SwarmSummary {
   id: string;
   status: SwarmStatus;
+  phase?: "preparing";
+  repo?: SwarmRepoSummary;
   idempotencyKey: string | null;
   target: SwarmTarget | null;
   concurrency: number;
@@ -317,6 +343,11 @@ export interface SwarmChildResult {
   costUsd: number;
   branch: string | null;
   repoId: string | null;
+  lineage?: string | null;
+  forkCommit?: string | null;
+  forkTree?: string | null;
+  commitPending?: boolean;
+  skippedFiles?: SwarmItemSkippedFile[];
   filesChanged: string[];
   error: { code: string; message: string } | null;
   ephemeral: boolean;

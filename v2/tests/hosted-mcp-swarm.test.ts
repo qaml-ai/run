@@ -108,7 +108,14 @@ describe("fan_out core mapping (lib/fan-out.ts)", () => {
     err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], inputs: ["b"] }), /not both/);
     err(() => fanOutSwarmInput({ prompt: "x", items: [] }), /non-empty/);
     err(() => fanOutSwarmInput({ prompt: "x", items: ["ok", ""] }), /items\[1\] is empty/);
-    err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], repo: "acme/app" }), /does not take a repository/);
+    assert.equal(fanOutSwarmInput({ prompt: "x", items: ["a"] }).input.repo, undefined);
+    const withRepo = fanOutSwarmInput({ prompt: "Check {{item}}", items: ["src/a.ts"], repo: "acme/app" });
+    assert.equal(withRepo.input.repo, "acme/app");
+    const withRepoInstr = (withRepo.input.target as { config: { instructions: string } }).config.instructions;
+    assert.match(withRepoInstr, /\/workspace/);
+    assert.match(withRepoInstr, /no \.git/);
+    const withObjRepo = fanOutSwarmInput({ prompt: "Check {{item}}", items: ["b"], repo: { id: "repo_abcd1234", ref: "main" } });
+    assert.deepEqual(withObjRepo.input.repo, { id: "repo_abcd1234", ref: "main" });
     err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], preset: "coder" }), /camelrun\/shell.*delegate_task/);
     // Own keys only: an Object.prototype member is an unknown preset (404), not a crash.
     for (const preset of ["toString", "__proto__", "constructor"]) err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], preset }), /Unknown fan_out preset/);
@@ -320,7 +327,8 @@ describe("swarms and task control over Hosted MCP", () => {
       [{ prompt: "x", items: ["a"], inputs: ["b"] }, /not both/],
       [{ prompt: "x", items: ["a"], budgetUsd: 0 }, /budgetUsd|too_small|Too small/i],
       [{ prompt: "x", items: ["a"], concurrency: 101 }, /concurrency|too_big|Too big/i],
-      [{ prompt: "x", items: ["a"], repo: "acme/app" }, /repo_unsupported/],
+      [{ prompt: "x", items: ["a"], repo: "ghp_1234567890abcdef123456" }, /invalid_request|secret/i],
+      [{ prompt: "x", items: ["a"], repo: { id: "repo_abcd", github: "acme/app" } }, /exactly one/i],
       [{ prompt: "x", items: ["a"], notify: { webhook: "https://169.254.169.254/x" } }, /invalid_webhook_url/],
       [{ prompt: "x", items: ["a"], definition: "missing-def" }, /definition_not_found/],
     ];
@@ -743,5 +751,88 @@ describe("swarms and task control over Hosted MCP", () => {
     assert.deepEqual(now.json.failures, []);
     assert.equal((await call("task_status", { taskId: again.json.taskId, waitSeconds: 0 })).json.status, "cancelled");
     await stateless;
+  });
+
+  it("fan_out with camelFS repo: shallow fork per item, bounded task_item diff, and repo:read gating", async () => {
+    const repoRes = await api("POST", "/v2/repos", { name: "mcp-swarm-repo" });
+    assert.equal(repoRes.status, 201, repoRes.text);
+    const repoId = repoRes.json.repoId as string;
+    const writeRes = await api("POST", `/v2/repos/${repoId}/write`, {
+      message: "init",
+      puts: [
+        { path: "README.md", content: "hello\n" },
+        { path: "big.txt", content: `${"A".repeat(25_000)}\n` },
+      ],
+    });
+    assert.equal(writeRes.status, 200, writeRes.text);
+    const baseCommit = writeRes.json.commit as string;
+
+    const fan = await call("fan_out", {
+      prompt: "[CALL:write({\"path\":\"/workspace/out-{{item}}.txt\",\"content\":\"edited {{item}}\\n\"})]Done {{item}}",
+      items: ["one", "two"],
+      repo: repoId,
+      model: "mock/default",
+      budgetUsd: 2,
+      waitSeconds: 30,
+    });
+    assert.ok(!fan.isError, fan.text);
+    assert.equal(fan.json.repo?.repoId, repoId);
+    let status = fan.json;
+    for (let i = 0; i < 40 && status.status === "running"; i++) {
+      status = (await call("task_status", { taskId: fan.json.taskId, waitSeconds: 2 })).json;
+    }
+    assert.equal(status.status, "completed", JSON.stringify(status));
+    assert.equal(status.progress.completed, 2);
+
+    const result = await call("task_result", { taskId: fan.json.taskId });
+    assert.ok(!result.isError, result.text);
+    assert.equal(result.json.items.length, 2);
+    assert.ok(result.json.items[0].repoId, "changed item keeps fork repoId");
+    assert.equal(result.json.items[0].diffStat.added, 1);
+
+    // Default task_item includes diff when caller holds repo:read.
+    const item0 = await call("task_item", { taskId: fan.json.taskId, index: 0 });
+    assert.ok(!item0.isError, item0.text);
+    assert.ok(item0.json.forkCommit && item0.json.forkCommit !== baseCommit, "shallow fork has its own root commit");
+    assert.ok(item0.json.headCommit && item0.json.headCommit !== item0.json.forkCommit);
+    assert.ok(item0.json.diff, "diff should be included by default with repo:read");
+    assert.match(JSON.stringify(item0.json.diff), /edited one/);
+
+    // Scoped key without repo:read cannot create a repo swarm, and on task_item gets no diff by default & 403 on explicit includeDiff: true.
+    const noRepoTok = await api("POST", "/v2/tokens", { name: "no-repo-read", scopes: ["agent:read", "agent:run", "mcp"] });
+    assert.equal(noRepoTok.status, 201, noRepoTok.text);
+    const noRepoKey = noRepoTok.json.token as string;
+    const deniedCreate = await call("fan_out", { prompt: "x", items: ["a"], repo: repoId }, noRepoKey);
+    assert.ok(deniedCreate.isError);
+    assert.match(deniedCreate.text, /repo:read/i);
+
+    const itemNoDiff = await call("task_item", { taskId: fan.json.taskId, index: 0 }, noRepoKey);
+    assert.ok(!itemNoDiff.isError, itemNoDiff.text);
+    assert.equal(itemNoDiff.json.diff, undefined);
+    assert.ok(itemNoDiff.json.diffStat);
+
+    const itemExplicitDenied = await call("task_item", { taskId: fan.json.taskId, index: 0, includeDiff: true }, noRepoKey);
+    assert.ok(itemExplicitDenied.isError);
+    assert.match(itemExplicitDenied.text, /repo:read|forbidden/i);
+
+    // Oversized text + diff is bounded cleanly to valid JSON <= 40 KB.
+    const bigFan = await call("fan_out", {
+      prompt: `[CALL:write({"path":"/workspace/large.txt","content":"${"B".repeat(25_000)}"})]Result ${"X".repeat(35_000)} {{item}}`,
+      items: ["big"],
+      repo: repoId,
+      model: "mock/default",
+      waitSeconds: 30,
+    });
+    assert.ok(!bigFan.isError, bigFan.text);
+    let bigStatus = bigFan.json;
+    for (let i = 0; i < 40 && bigStatus.status === "running"; i++) {
+      bigStatus = (await call("task_status", { taskId: bigFan.json.taskId, waitSeconds: 2 })).json;
+    }
+    assert.equal(bigStatus.status, "completed");
+    const bounded = await call("task_item", { taskId: bigFan.json.taskId, index: 0, diffMaxBytes: 32_768 });
+    assert.ok(!bounded.isError, bounded.text);
+    assert.ok(Buffer.byteLength(bounded.text, "utf8") <= 40_000, `Expected <= 40000 bytes, got ${Buffer.byteLength(bounded.text, "utf8")}`);
+    assert.equal(bounded.json.taskId, bigFan.json.taskId);
+    assert.ok(bounded.json.truncated, "oversized fields should be noted in truncated");
   });
 });

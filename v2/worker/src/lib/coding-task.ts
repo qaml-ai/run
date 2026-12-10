@@ -207,13 +207,15 @@ export function missingGitHubCredentialMessage(opts: {
   repoUrl: string;
   candidates: readonly string[];
   publicOrigin: string;
-  mode: CodingTaskMode;
+  mode: CodingTaskMode | "swarm";
 }): string {
-  const hint = githubCredentialHint(opts.candidates[0]!, opts.repoUrl, { readOnly: opts.mode === "patch" }).replaceAll("{{BASE_URL}}", opts.publicOrigin);
+  const hint = githubCredentialHint(opts.candidates[0]!, opts.repoUrl, { readOnly: opts.mode === "patch" || opts.mode === "swarm" }).replaceAll("{{BASE_URL}}", opts.publicOrigin);
   const cands = opts.candidates.join(", ");
-  const tail = opts.mode === "patch"
-    ? `(not found, or private; checked ${cands}). Public repos need no token in mode: "patch"; ${hint}`
-    : `(checked ${cands}). ${hint}. Public repository without pushing? Use mode: "patch" (no token)`;
+  const tail = opts.mode === "swarm"
+    ? `(not found, or private; checked ${cands}). Public repos need no token; ${hint}`
+    : opts.mode === "patch"
+      ? `(not found, or private; checked ${cands}). Public repos need no token in mode: "patch"; ${hint}`
+      : `(checked ${cands}). ${hint}. Public repository without pushing? Use mode: "patch" (no token)`;
   return `No GitHub credential for ${opts.repoUrl} ${tail}.`;
 }
 

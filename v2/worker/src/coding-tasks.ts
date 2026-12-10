@@ -9,15 +9,18 @@
 import type { AgentDO } from "./agent-do.ts";
 import { getAgentStub } from "./agent/shared.ts";
 import { startPreparedRun, type RunCredentials } from "./agent-run-start.ts";
-import { assertMayUseStoredCredentials, firstStoredCredential } from "./credentials/github-use.ts";
+import {
+  assertMayUseStoredCredentials,
+  probePublicGitHubRepo,
+  resolveGitHubCredential,
+  type GitHubRepoVisibilityProbe,
+} from "./credentials/github-use.ts";
 import {
   coderAgentInput,
   coderAgentKey,
   coderAgentMatches,
   coderRunInput,
   delegateBudget,
-  githubCredentialCandidates,
-  missingGitHubCredentialMessage,
   normalizeCodingMode,
   parseRepoRef,
   resolveCodingPreset,
@@ -26,17 +29,16 @@ import {
   type RepoRef,
 } from "./lib/coding-task.ts";
 import { CREDENTIAL_KEY_RE } from "./lib/egress-secrets.ts";
-import { apiError } from "./lib/error-codes.ts";
-import { GITHUB_TOKEN_AS_KEY, githubCredentialHint, looksLikeGitHubToken } from "./lib/github-repos.ts";
-import { DeadlineError, fetchChecked, sleep, withTimeout } from "./lib/reliable.ts";
+import { GITHUB_TOKEN_AS_KEY, looksLikeGitHubToken } from "./lib/github-repos.ts";
+import { DeadlineError, sleep, withTimeout } from "./lib/reliable.ts";
 import { isRunInFlight } from "./run-poll.ts";
 import { normalizeTaskNotify } from "./lib/task-notify.ts";
 import type { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, extractApiError, type AuthContext, type Env, type RpcStub, type RunRecord } from "./types.ts";
 
-type TenantStub = ReturnType<typeof getTenantStub>;
+export { probePublicGitHubRepo, type GitHubRepoVisibilityProbe };
 
-export type GitHubRepoVisibilityProbe = "public" | "auth_required" | "unknown";
+type TenantStub = ReturnType<typeof getTenantStub>;
 
 export interface StartCodingTaskInput {
   repo?: unknown;
@@ -88,35 +90,6 @@ export function codingTaskExtras(s: StartedCodingTask) {
     ...(s.credential ? { credential: s.credential } : {}),
     ...(s.retried ? { retried: true } : {}),
   };
-}
-
-const PROBE_STATUSES = new Set([200, 301, 302, 307, 308, 401, 403, 404]);
-
-/** Probes whether `repo` allows anonymous git clone/fetch without auth (`public`, `auth_required`, or `unknown`). */
-export async function probePublicGitHubRepo(repo: RepoRef): Promise<GitHubRepoVisibilityProbe> {
-  let url = `${repo.url}.git/info/refs?service=git-upload-pack`;
-  for (let hop = 0; hop < 2; hop++) {
-    try {
-      const res = await fetchChecked(url, {
-        timeoutMs: 5_000,
-        stream: true,
-        label: "github repo visibility probe",
-        okStatuses: (s) => PROBE_STATUSES.has(s),
-        init: { method: "GET", redirect: "manual", headers: { "User-Agent": "git/2.43.0" } },
-      });
-      await res.body?.cancel().catch(() => {});
-      if (res.status === 200) return "public";
-      if (res.status >= 400) return "auth_required";
-      const loc = res.headers.get("location");
-      if (!loc) return "unknown";
-      const next = new URL(loc, url);
-      if (next.protocol !== "https:" || next.hostname.toLowerCase() !== "github.com") return "unknown";
-      url = next.toString();
-    } catch {
-      return "unknown";
-    }
-  }
-  return "unknown";
 }
 
 const bad = (msg: string) => new ApiError(400, "invalid_request", msg);
@@ -178,38 +151,19 @@ export async function startCodingTask(deps: StartCodingTaskDeps, raw: StartCodin
     ? existingStub.getState().catch((err: unknown) => (extractApiError(err)?.code === "agent_not_initialized" ? null : Promise.reject(err)))
     : Promise.resolve(null));
 
-  let credential: string | null = null;
-  const tenantId = deps.auth.tenantId;
-  const requireCred = async (candidates: string[]) => {
-    const found = await firstStoredCredential(deps.env, tenantId, deps.tenantStub, candidates);
-    if (found) return found;
-    throw new ApiError(404, "github_credential_not_found", missingGitHubCredentialMessage({
-      repoUrl: repo.url, candidates, publicOrigin: deps.publicOrigin, mode,
-    }));
-  };
-  if (mode === "pr" || credentialArg !== undefined) {
-    credential = await requireCred(credentialArg ? [credentialArg] : githubCredentialCandidates(repo));
-  } else {
-    const visibility = await (deps.probePublicRepo ?? probePublicGitHubRepo)(repo);
-    if (visibility === "auth_required") {
-      await assertMayUseStoredCredentials(deps.tenantStub, deps.auth);
-      credential = await requireCred(githubCredentialCandidates(repo));
-    } else if (visibility === "unknown") {
-      const existingCred = (await getState())?.githubRepos?.[0]?.credential;
-      try {
-        await assertMayUseStoredCredentials(deps.tenantStub, deps.auth);
-        credential = existingCred ?? await firstStoredCredential(deps.env, tenantId, deps.tenantStub, githubCredentialCandidates(repo));
-      } catch (err) {
-        if (existingCred || extractApiError(err)?.status !== 403) throw err;
-      }
-      if (!credential) {
-        const candidates = githubCredentialCandidates(repo);
-        const hint = githubCredentialHint(candidates[0]!, repo.url, { readOnly: true }).replaceAll("{{BASE_URL}}", deps.publicOrigin);
-        throw apiError("github_probe_unavailable",
-          `Cannot verify whether ${repo.url} is public (the GitHub check timed out or failed transiently) and no stored credential was found. Retry shortly, or pass a stored credential key. ${hint}`);
-      }
-    }
-  }
+  const resolvedCred = await resolveGitHubCredential({
+    env: deps.env,
+    tenantId: deps.auth.tenantId,
+    tenantStub: deps.tenantStub,
+    auth: deps.auth,
+    repo,
+    credential: credentialArg,
+    publicOrigin: deps.publicOrigin,
+    mode,
+    getExistingCredential: async () => (await getState())?.githubRepos?.[0]?.credential,
+    probePublicRepo: deps.probePublicRepo,
+  });
+  const credential = resolvedCred?.key ?? null;
 
   const want = coderAgentInput({ preset, repo, credential, ...(modelArg ? { model: modelArg } : {}), mode });
   let agentId = existing?.id;

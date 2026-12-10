@@ -8,6 +8,7 @@ import { CamelRun, CamelRunError, type AgentConfig, type AgentEvent, type RunOpt
 import { DEFAULT_URL, forget, readSaved, resolve, save } from "./config.ts";
 import { checkToken, credentialBody, credentialKey, parseRepo, scrub, tokenWarning } from "./github.ts";
 import { API_KEY_ENV, CLIENTS, hasCodexSection, installPlan, isClient, mergeCodexConfig, renderPlan, shellLine } from "./install.ts";
+import { repoCommand } from "./repo.ts";
 import { TERMINAL, followRun, formatTaskId, isLifecycleEvent, parseTaskId } from "./task.ts";
 import { VERSION } from "./version.ts";
 
@@ -50,6 +51,16 @@ Tasks (a task id is run:<agent>:<runId>)
   task result <task>               The reply and structured output of a finished task
   task cancel <task>
 
+Repositories (camelFS, for fan_out / swarms & agents)
+  repo push [dir] [--repo id] [--name n] [--ref ref] [--concurrency n] [--exclude glob]... [--include-secrets] [--dry-run]
+                                   Upload a local folder (respects .gitignore & skips secrets by default)
+  repo diff <repoId> --from <commit> [--to commit] [--ref ref] [--stat] [--max-bytes n]
+                                   Print a git-apply unified diff (or summary with --stat)
+  repo apply <repoId> [dir] --from <commit> [--to commit] [--ref ref] [--dry-run]
+                                   Apply changes from a repository commit range locally
+  repo pull <repoId> [dir] --from <commit> [--to commit] [--ref ref] [--dry-run]
+                                   Download files changed in a commit range into dir
+
 API keys
   keys list
   keys create [--name n]           Prints the new key once
@@ -75,10 +86,15 @@ const OPTIONS = {
   run: { type: "boolean" }, "with-api-key": { type: "boolean" },
   "from-gh": { type: "boolean" }, "token-stdin": { type: "boolean" },
   budget: { type: "string" }, timeout: { type: "string" }, follow: { type: "boolean", short: "f" },
+  repo: { type: "string" }, exclude: { type: "string", multiple: true },
+  "include-secrets": { type: "boolean" }, "dry-run": { type: "boolean" },
+  concurrency: { type: "string" },
+  from: { type: "string" }, to: { type: "string" }, stat: { type: "boolean" },
+  "max-bytes": { type: "string" }, ref: { type: "string" },
 } as const;
 
-type Flags = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>["values"];
-type Print = (value: unknown, human?: () => string) => void;
+export type Flags = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>["values"];
+export type Print = (value: unknown, human?: () => string) => void;
 
 export interface Io {
   out: (text: string) => void;
@@ -101,7 +117,7 @@ export interface Io {
   home?: string;
 }
 
-class UsageError extends Error {}
+export class UsageError extends Error {}
 /** Exit 3: the task has not finished (task wait --timeout, task result). */
 class StillRunning extends Error {}
 
@@ -193,6 +209,7 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
       case "install": return await install(args, flags, io, print);
       case "github": return await github(args, flags, io, print);
       case "task": return await task(args, flags, io, api, print, json);
+      case "repo": return await repoCommand(args, flags, io, api, print, flags.json === true);
       case "mcp":
         throw new UsageError("camelrun mcp was removed in 2.0. Connect your MCP client to the hosted server instead: https://run.camelai.com/mcp");
       default:

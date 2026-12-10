@@ -178,14 +178,17 @@ Most tools accept either an agent's key or its ID (agt_...).`,
 - taskId format: run:<agentKey>:<runId>, swarm:<id> or workflow:<agentKey>:<id>. Progress notifications (_meta.progressToken) keep working while a call waits.
 
 ## Parallel work (fan_out) and task control
-- fan_out({ prompt: "... {{item}} ...", items, budgetUsd?, concurrency?, preset?|definition?, model?, outputSchema?,
+- fan_out({ prompt: "... {{item}} ...", items, repo?, budgetUsd?, concurrency?, preset?|definition?, model?, outputSchema?,
   notify?: { webhook }, requestId? }) runs one worker per item (at most 250; concurrency 10 and a $5 budget by
   default) and returns taskId swarm:<id>.
-- Presets: camelrun/shell (default: bash and files in an empty sandbox plus web tools, for items that run commands; the
+- Pass repo ("repo_*", GitHub "owner/name", or { id?, github?, ref?, credential? }; requires repo:read) to mount each
+  worker's own shallow fork at /workspace (no .git or credentials; edits return as branch, diffStat and bounded diff).
+  Push local folders first with \`camelrun repo push\`.
+- Presets: camelrun/shell (default: bash and files in its Linux sandbox plus web tools, for items that run commands; the
   VM boots only on a command), camelrun/research (web only, cheapest for lookups), camelrun/plain (no tools).
 - task_status({ taskId: "swarm:...", cursor }) returns progress and newItems settled since cursor (each item once);
-  task_result({ taskId, cursor?, limit? }) pages the table; task_item({ taskId, index }) reads one item (capped at 40 KB,
-  with filesChanged capped at 50 non-cache paths).
+  task_result({ taskId, cursor?, limit? }) pages the table; task_item({ taskId, index, includeDiff?, diffMaxBytes? })
+  reads one item and its bounded diff (capped at 40 KB, with filesChanged capped at 50 non-cache paths).
 - get_billing returns a compact summary by default; pass detail: true for daily usage rows and ledger entries, or limit/cursor for ledger entries.
 - task_cancel({ taskId }) stops one run or swarm; cancel_all({ confirm: true }) stops every running swarm and run.
 - delegate_task({ repo: "owner/name", task, mode?, budgetUsd? }): mode "pr" (default) opens a PR (stored token required); mode "patch" clones read-only (public repos need no token), commits locally, and serves changes via task_artifacts.
@@ -1422,7 +1425,7 @@ export function createTenantMcpServer(
 
   // ---- Swarms and task control (hosted-mcp-swarm.ts) ----
   registerSwarmTools({
-    env, auth, tenantStub, register: register as never,
+    env, auth, tenantStub, publicOrigin, register: register as never,
     pollRunTask: (handle, waitMs, cursor, extra) =>
       withAgent(handle.agentKey, (agentCtx) => pollRun(agentCtx, { id: handle.runId, byIdempotencyKey: false }, waitMs, cursor, extra as McpExtra)),
   });

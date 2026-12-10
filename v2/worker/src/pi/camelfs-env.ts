@@ -268,8 +268,54 @@ export interface CamelFsExecutionEnvOptions {
   takePrewarmBootSource?: () => VmBootSource | null;
   /** A boot or reuse answered how long the VM stays up after a command (CamelFsVmInfo.activeIdleTimeoutS). */
   onVmActiveIdle?: (activeIdleTimeoutS: number) => void;
+  /** Latest checkpoint pending/skipped state from a sandbox command (`commit.pending`, `commit.skipped`). */
+  onCommitState?: (state: { pending: boolean; skipped?: Array<{ path: string; size: number; limit?: number }> }) => void;
   /** Optional deterministic execId for an idempotent single-command env (e.g. a run's verify step). */
   execId?: string;
+}
+
+export interface VmBootRequest {
+  network: NetworkPolicy | undefined;
+  egressSecrets: EgressSecretBinding[];
+  access: WorkspaceAccess | undefined;
+  requestedIdleTimeoutS?: number;
+  size: VmSize | null;
+  servicesKey: string;
+  vmAccess: Record<string, unknown>;
+  policy: ReturnType<typeof sandboxPolicyKeys>;
+  policyKey: string;
+}
+
+/**
+ * Builds the VM boot request and expected sandbox policy keys (`network`, `access`, `environment`, `size`,
+ * `egressSecrets`, `services`). Shared by agent sandboxes and swarm GitHub import VMs (M4).
+ */
+export function buildVmBootRequest(params: {
+  network?: NetworkPolicy | null;
+  egressSecrets?: EgressSecretBinding[];
+  access?: WorkspaceAccess | null;
+  size?: VmSize | null;
+  environment?: { envKey: string; snapshotId: string } | null;
+  requestedIdleTimeoutS?: number | null;
+  services?: SandboxService[];
+}): VmBootRequest {
+  const network = params.network ?? undefined;
+  const egressSecrets = params.egressSecrets ?? [];
+  const access = params.access ?? undefined;
+  const size = params.size ?? null;
+  const requestedIdleTimeoutS = params.requestedIdleTimeoutS ?? undefined;
+  const services = params.services ?? [];
+  const servicesKey = sandboxServicesKey(services);
+  const vmAccess = {
+    ...(requestedIdleTimeoutS ? { requestedIdleTimeoutS } : {}),
+    ...(services.length ? { services, servicesKey } : {}),
+    ...(hasWorkspacePolicy(access) ? { access } : {}),
+    ...(params.environment ? { environment: params.environment } : {}),
+    ...(size ? { size } : {}),
+    ...(egressSecrets.length ? { egressSecrets } : {}),
+  };
+  const policy = sandboxPolicyKeys(network, access, params.environment?.envKey, vmSizeKey(size), egressSecrets, servicesKey);
+  return { network, egressSecrets, access, requestedIdleTimeoutS, size, servicesKey, vmAccess, policy, policyKey: sandboxPolicyKey(policy) };
 }
 
 /**
@@ -277,27 +323,60 @@ export interface CamelFsExecutionEnvOptions {
  * under (a cached VM is reused only when it was booted under the same `policyKey`). Shared by a command and a prewarm,
  * so a prewarmed VM is the one the command would have booted.
  */
-function vmRequestFor(opts: CamelFsExecutionEnvOptions, environment: { envKey: string; snapshotId: string } | null) {
-  const network = opts.getNetwork?.();
-  const egressSecrets = opts.getEgressSecrets?.() ?? [];
-  const access = opts.getWorkspaceAccess?.();
-  // The agent's own instance type (absent: the deployment's default), applied when its VM boots.
-  const size = opts.getInstanceType?.() ?? null;
-  const requestedIdleTimeoutS = opts.getIdleTimeoutS?.();
-  const services = opts.getServices?.() ?? [];
-  const servicesKey = sandboxServicesKey(services);
-  const vmAccess = {
-    ...(requestedIdleTimeoutS ? { requestedIdleTimeoutS } : {}),
-    ...(services.length ? { services, servicesKey } : {}),
-    ...(hasWorkspacePolicy(access) ? { access } : {}),
-    ...(environment ? { environment } : {}),
-    ...(size ? { size } : {}),
-    ...(egressSecrets.length ? { egressSecrets } : {}),
-  };
-  // The policy a VM must run under, confirmed by the lineage DO on every boot; a cached VM is reused only when it
-  // was booted under the same one (a cache entry from before policies counts as unrestricted and writable).
-  const policy = sandboxPolicyKeys(network, access, environment?.envKey, vmSizeKey(size), egressSecrets, servicesKey);
-  return { network, egressSecrets, access, size, servicesKey, vmAccess, policy, policyKey: sandboxPolicyKey(policy) };
+function vmRequestFor(opts: CamelFsExecutionEnvOptions, environment: { envKey: string; snapshotId: string } | null): VmBootRequest {
+  return buildVmBootRequest({
+    network: opts.getNetwork?.(),
+    egressSecrets: opts.getEgressSecrets?.(),
+    access: opts.getWorkspaceAccess?.(),
+    size: opts.getInstanceType?.() ?? null,
+    requestedIdleTimeoutS: opts.getIdleTimeoutS?.(),
+    services: opts.getServices?.(),
+    environment,
+  });
+}
+
+/**
+ * Boots or reuses a VM via `cfs.ensureVm` and confirms that the lineage DO + container applied the full sandbox policy
+ * (network egress, workspace access, rootUsers, environment, instance type, vault bindings, services). Refuses
+ * pre-native-binding lineages with `503 sandbox_policy_unconfirmed`.
+ */
+export async function bootConfirmedVm(
+  cfs: CamelFsClientLike,
+  params: {
+    lineage: string;
+    ref: string;
+    holder: string;
+    leaseS?: number;
+    idleTimeoutS?: number;
+    req: VmBootRequest;
+    where?: string;
+  },
+): Promise<{ vm: CamelFsVmInfo; bootMs: number }> {
+  const { req } = params;
+  if (req.network || req.egressSecrets.length) cfs.assertCanLimitNetwork?.();
+  const bootStartedAt = Date.now();
+  let vm: CamelFsVmInfo;
+  try {
+    vm = await cfs.ensureVm({
+      lineage: params.lineage,
+      ref: params.ref,
+      holder: params.holder,
+      leaseS: params.leaseS ?? 600,
+      ...(params.idleTimeoutS !== undefined ? { idleTimeoutS: params.idleTimeoutS } : {}),
+      ...(req.network ? { network: req.network } : {}),
+      ...req.vmAccess,
+    });
+  } catch (err) {
+    // A CamelfsLineageDO on code from before native credentials refuses a `v2` binding: retryable, like a policy it
+    // did not confirm, never a 400 (and never a VM without the binding).
+    if (isPreNativeBindingRejection(err)) {
+      throw new ApiError(503, "sandbox_policy_unconfirmed", "The workspace VM's object runs code from before native credentials; refused rather than run without them. Retry: a rollout may be in progress");
+    }
+    throw err;
+  }
+  const bootMs = Date.now() - bootStartedAt;
+  assertSandboxPolicyConfirmed(params.where ?? "the workspace VM", req.policy, vm);
+  return { vm, bootMs };
 }
 
 /** Seconds a prewarmed VM nobody has run a command on stays up (the first command raises it to the usual idle timeout). */
@@ -313,31 +392,18 @@ async function bootAndSaveVm(
   opts: CamelFsExecutionEnvOptions,
   lineage: string,
   branch: string,
-  req: ReturnType<typeof vmRequestFor>,
+  req: VmBootRequest,
   idleTimeoutS?: number,
 ): Promise<{ vm: CamelFsVmInfo; bootMs: number }> {
-  const bootStartedAt = Date.now();
-  let vm: CamelFsVmInfo;
-  try {
-    vm = await cfs.ensureVm({
-      lineage,
-      ref: branch,
-      holder: opts.agentId,
-      leaseS: 600,
-      ...(idleTimeoutS !== undefined ? { idleTimeoutS } : {}),
-      ...(req.network ? { network: req.network } : {}),
-      ...req.vmAccess,
-    });
-  } catch (err) {
-    // A CamelfsLineageDO on code from before native credentials refuses a `v2` binding: retryable, like a policy it
-    // did not confirm, never a 400 (and never a VM without the binding).
-    if (isPreNativeBindingRejection(err)) {
-      throw new ApiError(503, "sandbox_policy_unconfirmed", "The workspace VM's object runs code from before native credentials; refused rather than run without them. Retry: a rollout may be in progress");
-    }
-    throw err;
-  }
-  const bootMs = Date.now() - bootStartedAt;
-  assertSandboxPolicyConfirmed("the workspace VM", req.policy, vm);
+  const { vm, bootMs } = await bootConfirmedVm(cfs, {
+    lineage,
+    ref: branch,
+    holder: opts.agentId,
+    leaseS: 600,
+    ...(idleTimeoutS !== undefined ? { idleTimeoutS } : {}),
+    req,
+    where: "the workspace VM",
+  });
   opts.saveVmSession?.(branch, vm.vmId, vm.leaseExpiresAt, req.policyKey, lineage);
   if (vm.activeIdleTimeoutS) opts.onVmActiveIdle?.(vm.activeIdleTimeoutS);
   return { vm, bootMs };
@@ -1154,7 +1220,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           accessKey: workspaceAccessKey(access),
           envKey: environment?.envKey ?? "",
           sizeKey: vmSizeKey(size),
-          ...(vmReq.vmAccess.requestedIdleTimeoutS ? { requestedIdleTimeoutS: vmReq.vmAccess.requestedIdleTimeoutS } : {}),
+          ...(vmReq.requestedIdleTimeoutS ? { requestedIdleTimeoutS: vmReq.requestedIdleTimeoutS } : {}),
           ...(servicesKey ? { servicesKey } : {}),
           commit: {
             author: `agent:${opts.agentId}`,
@@ -1249,6 +1315,12 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         }
         if (execRes.commit?.commit) {
           await opts.onRepoCommit?.(repoId, execRes.commit.commit);
+        }
+        if (execRes.commit) {
+          opts.onCommitState?.({
+            pending: Boolean(execRes.commit.pending),
+            ...(execRes.commit.skipped?.length ? { skipped: execRes.commit.skipped } : {}),
+          });
         }
 
         if (execRes.commit?.error) {

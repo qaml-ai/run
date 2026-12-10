@@ -179,6 +179,8 @@ export interface RepoRecord {
   createdAt: number;
   /** The agent this repo was provisioned for: its deletion deletes the repo when nothing else uses it. */
   ownerAgentId?: string;
+  /** The swarm this repo was provisioned for: hidden from default repo lists and deleted with the swarm. */
+  ownerSwarmId?: string;
 }
 
 export interface RepoTokenView {
@@ -628,9 +630,15 @@ export const TENANT_ADMISSION_QUEUE_JOB = "tenant:admission-queue";
 
 export const TENANT_REPO_TOKENS_SWEEP_JOB = "tenant:repo-tokens-sweep";
 
+export const TENANT_REPO_DELETIONS_JOB = "tenant:repo-deletions";
+
 export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, TENANT_ADMISSION_QUEUE_JOB] as const;
 
-export type TenantAlarmJobId = (typeof TENANT_ALARM_JOBS)[number] | typeof AUTO_TOP_UP_JOB | typeof TENANT_REPO_TOKENS_SWEEP_JOB;
+export type TenantAlarmJobId =
+  | (typeof TENANT_ALARM_JOBS)[number]
+  | typeof AUTO_TOP_UP_JOB
+  | typeof TENANT_REPO_TOKENS_SWEEP_JOB
+  | typeof TENANT_REPO_DELETIONS_JOB;
 
 export function parsePaginationCursor(cursor?: string): number {
   if (cursor === undefined || cursor === null || cursor === "") return 0;

@@ -337,14 +337,17 @@ export const EXIT_CHECKOUT = 12;
  * without a token the clone itself asks for no credentials, so a private repository fails as unauthenticated. Both
  * reset the github.com helpers git may have from elsewhere (`-c` outranks the environment's GIT_CONFIG_*).
  */
-export function cloneScript(m: GitHubMount): string {
+export function cloneScript(m: GitHubMount, opts?: { depth?: number }): string {
   const helper = `!f() { test "$1" = get || return 0; echo username=x-access-token; echo "password=$${m.envName}"; }; f`;
   const branch = m.checkout?.type === "branch" ? ` --branch ${shq(m.checkout.name)}` : "";
+  const depth = opts?.depth && Number.isInteger(opts.depth) && opts.depth > 0 && m.checkout?.type !== "commit"
+    ? ` --depth ${opts.depth} --single-branch`
+    : "";
   const repo = shq(`${m.url}.git`);
   const setCfg = (at: string, h: string) =>
     `git ${at}config --local --replace-all credential.helper '' && git ${at}config --local --replace-all credential.https://github.com.helper ${h}`;
-  const anonClone = `git -c credential.helper= -c credential.https://github.com.helper= clone --quiet${branch} -- ${repo} "$dest"`;
-  const authClone = `git -c credential.helper= -c credential.https://github.com.helper= -c credential.https://github.com.helper="$helper" clone --quiet${branch} -- ${repo} "$dest"`;
+  const anonClone = `git -c credential.helper= -c credential.https://github.com.helper= clone --quiet${depth}${branch} -- ${repo} "$dest"`;
+  const authClone = `git -c credential.helper= -c credential.https://github.com.helper= -c credential.https://github.com.helper="$helper" clone --quiet${depth}${branch} -- ${repo} "$dest"`;
   const pushUrlCfg = `config --local --replace-all remote.origin.pushurl ${shq(PUSH_DISABLED_URL)}`;
   const failClean = `{ cd /; rm -rf "$dest"; exit ${EXIT_CLONE}; }`;
   const setIdent = (at: string, fail: string, indent = "") =>

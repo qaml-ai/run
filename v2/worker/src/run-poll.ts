@@ -264,7 +264,8 @@ const MIN_KEPT_TEXT = 200;
  * truncates the reply itself.
  */
 const RUN_REPLY_HEAD = [
-  "taskId", "index", "status", "cursor", "moreEvents", "nextPollSeconds", "agentId", "agentKey", "runId", "usage",
+  "taskId", "index", "status", "cursor", "moreEvents", "nextPollSeconds", "agentId", "agentKey", "runId",
+  "repoId", "branch", "forkCommit", "headCommit", "diffStat", "skipped", "costUsd", "usage",
   "filesChangedCount", "filesChangedHidden", "filesChangedTruncated", "truncated", "hint", "note", "error",
 ];
 /** Where a trimmed field can be read in full. */

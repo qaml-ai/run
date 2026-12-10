@@ -27,6 +27,7 @@
  *   nothing to push to a remote with; the budget, item budget and concurrency limits above apply as to any preset.
  */
 import { apiError } from "./error-codes.ts";
+import type { SwarmRepoInput } from "./swarm-repo.ts";
 import { SWARM_MAX_CONCURRENCY, SWARM_SYNC_MAX_ITEMS, type SwarmCreateInput, type SwarmTarget, type SwarmWorkerConfig } from "../swarm/types.ts";
 
 export const FAN_OUT_DEFAULT_CONCURRENCY = 10;
@@ -57,10 +58,10 @@ export interface FanOutPreset {
 export const FAN_OUT_PRESETS: Readonly<Record<string, FanOutPreset>> = {
   "camelrun/shell": {
     slug: "camelrun/shell",
-    description: "the default: bash and files in its own empty Linux sandbox, plus web_search and web_fetch; for items that run commands (tests, builds, installs, scripts); the VM boots only on the first command",
+    description: "the default: bash and files in its own Linux sandbox (/workspace holds the snapshot when repo is set, else empty), plus web_search and web_fetch; for items that run commands (tests, builds, installs, scripts); the VM boots only on the first command",
     builtins: ["bash", "files", "web_search", "web_fetch"],
     instructions:
-      "You are one worker in a parallel batch. Do exactly the task in the message for its one item. You have bash and file tools in your own empty Linux sandbox (nothing from the caller's machine is in it: clone or download what you need, install what you need) and web_search and web_fetch. You have no stored credentials; never push to a remote. Reply with the result only, concise and self-contained: the commands that mattered, their outcome (exit codes, versions, the failing lines) and sources as URLs; when an output schema is given, fill it.",
+      "You are one worker in a parallel batch. Do exactly the task in the message for its one item. You have bash and file tools in your own Linux sandbox and web_search and web_fetch. You have no stored credentials; never push to a remote. Reply with the result only, concise and self-contained: the commands that mattered, their outcome (exit codes, versions, the failing lines) and sources as URLs; when an output schema is given, fill it.",
   },
   "camelrun/research": {
     slug: "camelrun/research",
@@ -100,7 +101,7 @@ export interface FanOutArgs {
   preset?: string;
   definition?: string;
   model?: string;
-  repo?: string;
+  repo?: SwarmRepoInput;
   concurrency?: number;
   budgetUsd?: number;
   itemBudgetUsd?: number;
@@ -159,10 +160,6 @@ export function fanOutSwarmInput(args: FanOutArgs): { input: SwarmCreateInput; b
   if (total > FAN_OUT_MAX_TOTAL_PROMPT_CHARS) {
     throw apiError("payload_too_large", `The items' prompts would total ${total} characters; at most ${FAN_OUT_MAX_TOTAL_PROMPT_CHARS} per fan_out (split the list over several calls)`);
   }
-  if (args.repo !== undefined) {
-    throw apiError("repo_unsupported",
-      "fan_out does not take a repository yet (each worker would need its own clone, credential and branch); use delegate_task for coding work on a repository. Nothing was started.");
-  }
   if (args.definition !== undefined && args.preset !== undefined) {
     throw apiError("invalid_request", "Give preset or definition, not both");
   }
@@ -177,11 +174,16 @@ export function fanOutSwarmInput(args: FanOutArgs): { input: SwarmCreateInput; b
     const preset = getFanOutPreset(args.preset ?? FAN_OUT_DEFAULT_PRESET);
     presetSlug = preset.slug;
     presetBudget = preset.budgetUsd;
+    const workspaceNote = preset.slug === "camelrun/shell"
+      ? (args.repo !== undefined
+          ? " A repository snapshot is mounted at /workspace (plain tree: no .git directory and no git credentials). Do not run git commands or push to any remote; inspect and edit files directly in /workspace and your edits will be returned as a branch and diff."
+          : " Nothing from the caller's machine is in your sandbox: clone or download what you need and install what you need.")
+      : "";
     target = {
       config: {
         ...(model ? { model } : {}),
         builtins: [...preset.builtins],
-        instructions: preset.instructions,
+        instructions: `${preset.instructions}${workspaceNote}`,
       },
     };
   }
@@ -204,6 +206,7 @@ export function fanOutSwarmInput(args: FanOutArgs): { input: SwarmCreateInput; b
     concurrency,
     spendLimitUsd: budgetUsd,
     ...(args.itemBudgetUsd !== undefined ? { itemSpendLimitUsd: args.itemBudgetUsd } : {}),
+    ...(args.repo !== undefined ? { repo: args.repo } : {}),
     ...(args.outputSchema ? { outputSchema: args.outputSchema } : {}),
     ...(args.timeoutSeconds !== undefined ? { timeoutSeconds: args.timeoutSeconds } : {}),
     ...(args.notify ? { notify: args.notify } : {}),

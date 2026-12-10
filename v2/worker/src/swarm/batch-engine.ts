@@ -13,14 +13,29 @@
 import type { Agent } from "../agent/context.ts";
 import { trackAuxiliaryWork } from "../agent/maintenance.ts";
 import { getAgentStub } from "../agent/shared.ts";
+import { CamelFsClient } from "../camelfs.ts";
+import {
+  cleanupSwarmImportToken,
+  importGitHubRepoToCamelFs,
+  stopSwarmImportVm,
+  stopVmFlushed,
+} from "../camelfs/github-import.ts";
 import { sha256Hex } from "../crypto.ts";
 import type { AlarmJobOutcome } from "../lib/alarm-jobs.ts";
-import { apiError } from "../lib/error-codes.ts";
+import { API_ERROR_CODES, apiError } from "../lib/error-codes.ts";
 import { boundFilesChanged } from "../lib/files-changed.ts";
 import { redactSecretObject, redactVerifySpec } from "../lib/redact.ts";
-import { logEvent } from "../lib/reliable.ts";
+import { logEvent, sleep } from "../lib/reliable.ts";
+import { computeRepoDiff } from "../lib/repo-diff.ts";
+import {
+  assertNoSwarmRepoConflicts,
+  normalizeSwarmRepoInput,
+  redactSwarmRepoConfig,
+  type NormalizedSwarmRepo,
+  type SwarmRepoConfig,
+} from "../lib/swarm-repo.ts";
 import { openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
-import { getTenantStub } from "../tenant-rpc.ts";
+import { callTenantRpcOrPending, getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type Env, type QueueMessagePayload, type RunUsage } from "../types.ts";
 import { boundedJson, normalizeTaskNotify, taskNotifyMessage, type TaskNotify } from "../lib/task-notify.ts";
 import { deliverDueAppWebhooks } from "../agent/delivery.ts";
@@ -53,8 +68,11 @@ import {
   type SwarmBranchMode,
   type SwarmCreateInput,
   type SwarmDetail,
+  type SwarmItemDiffStat,
   type SwarmItemRecord,
+  type SwarmItemSkippedFile,
   type SwarmItemStatus,
+  type SwarmPrepareState,
   type SwarmProgress,
   type SwarmStatus,
   type SwarmSummary,
@@ -77,6 +95,7 @@ interface SwarmStoredConfig {
   branch?: SwarmBranchMode;
   fork?: boolean;
   keepAgents: boolean;
+  repo?: SwarmRepoConfig | null;
   metadata: Record<string, unknown> | null;
   /** The swarm's own completion notification (lib/task-notify.ts); absent on swarms created before it. */
   notify?: TaskNotify | null;
@@ -93,6 +112,9 @@ type SwarmMetaRow = {
   tenant_id: string;
   idempotency_key: string | null;
   status: SwarmStatus;
+  prepare_state?: SwarmPrepareState | null;
+  import_vm_ms?: number | null;
+  import_cost_usd?: number | null;
   config_json: string;
   total_items: number;
   spend_limit_usd: number | null;
@@ -132,12 +154,20 @@ type SwarmItemRow = {
   started_at: number | null;
   ended_at: number | null;
   attempts: number;
+  repo_id?: string | null;
+  lineage?: string | null;
+  fork_commit?: string | null;
+  fork_tree?: string | null;
+  head_commit?: string | null;
+  diff_stat_json?: string | null;
+  skipped_json?: string | null;
 };
 
 interface SwarmRuntime {
   drivePromise: Promise<void> | null;
   abortController: AbortController | null;
   runningAgents: Map<number, { agentId: string; agentKey: string; ephemeral: boolean }>;
+  importVm: { vmId: string; lineage: string } | null;
 }
 
 const swarmRuntimes = new WeakMap<Agent, SwarmRuntime>();
@@ -145,21 +175,43 @@ const swarmRuntimes = new WeakMap<Agent, SwarmRuntime>();
 function getRuntime(t: Agent): SwarmRuntime {
   let rt = swarmRuntimes.get(t);
   if (!rt) {
-    rt = { drivePromise: null, abortController: null, runningAgents: new Map() };
+    rt = { drivePromise: null, abortController: null, runningAgents: new Map(), importVm: null };
     swarmRuntimes.set(t, rt);
   }
   return rt;
 }
 
+const MAX_GITHUB_IMPORT_ATTEMPTS = 3;
+const swarmColsReady = new WeakSet<Agent>();
+
+function ensureSwarmColumns(t: Agent, includeItems: boolean): void {
+  if (swarmColsReady.has(t)) return;
+  const sql = t.ctx.storage.sql;
+  const ensure = (table: string, cols: ReadonlyArray<readonly [string, string]>) => {
+    const have = new Set(sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map((c) => c.name));
+    for (const [n, d] of cols) if (!have.has(n)) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${n} ${d}`);
+  };
+  ensure("swarm_meta", [["prepare_state", "TEXT"], ["import_vm_ms", "INTEGER NOT NULL DEFAULT 0"], ["import_cost_usd", "REAL NOT NULL DEFAULT 0"]]);
+  if (includeItems) {
+    ensure("swarm_items", [["done_seq", "INTEGER"], ["repo_id", "TEXT"], ["lineage", "TEXT"], ["fork_commit", "TEXT"], ["fork_tree", "TEXT"], ["head_commit", "TEXT"], ["diff_stat_json", "TEXT"], ["skipped_json", "TEXT"]]);
+    sql.exec("CREATE INDEX IF NOT EXISTS idx_swarm_items_done_seq ON swarm_items(done_seq)");
+  }
+  swarmColsReady.add(t);
+}
+
 function ensureSwarmSql(t: Agent): void {
   t.ensureSql();
-  t.ctx.storage.sql.exec(`
+  const sql = t.ctx.storage.sql;
+  sql.exec(`
     CREATE TABLE IF NOT EXISTS swarm_meta (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       swarm_id TEXT NOT NULL,
       tenant_id TEXT NOT NULL,
       idempotency_key TEXT,
       status TEXT NOT NULL,
+      prepare_state TEXT,
+      import_vm_ms INTEGER NOT NULL DEFAULT 0,
+      import_cost_usd REAL NOT NULL DEFAULT 0,
       config_json TEXT NOT NULL,
       total_items INTEGER NOT NULL,
       spend_limit_usd REAL,
@@ -198,25 +250,36 @@ function ensureSwarmSql(t: Agent): void {
       started_at INTEGER,
       ended_at INTEGER,
       attempts INTEGER NOT NULL DEFAULT 0,
-      done_seq INTEGER
+      done_seq INTEGER,
+      repo_id TEXT,
+      lineage TEXT,
+      fork_commit TEXT,
+      fork_tree TEXT,
+      head_commit TEXT,
+      diff_stat_json TEXT,
+      skipped_json TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_swarm_items_status ON swarm_items(status, idx ASC);
   `);
+  ensureSwarmColumns(t, true);
 }
 
 function readMetaOrNull(t: Agent): SwarmMetaRow | null {
-  const hasTable = t.ctx.storage.sql
-    .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'swarm_meta' LIMIT 1`)
-    .toArray().length > 0;
+  const sql = t.ctx.storage.sql;
+  const hasTable = sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'swarm_meta' LIMIT 1`).toArray().length > 0;
   if (!hasTable) return null;
+  if (!swarmColsReady.has(t)) {
+    const hasItems = sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'swarm_items' LIMIT 1`).toArray().length > 0;
+    ensureSwarmColumns(t, hasItems);
+  }
   return (
-    t.ctx.storage.sql
+    sql
       .exec<SwarmMetaRow>(`SELECT * FROM swarm_meta WHERE id = 1 LIMIT 1`)
       .toArray()[0] ?? null
   );
 }
 
-function readProgressAndUsage(t: Agent, totalItems: number): { progress: SwarmProgress; usage: SwarmAggregateUsage } {
+function readProgressAndUsage(t: Agent, totalItems: number, meta?: Pick<SwarmMetaRow, "import_vm_ms" | "import_cost_usd">): { progress: SwarmProgress; usage: SwarmAggregateUsage } {
   const progress: SwarmProgress = {
     total: totalItems,
     pending: 0,
@@ -257,7 +320,9 @@ function readProgressAndUsage(t: Agent, totalItems: number): { progress: SwarmPr
     `)
     .toArray()[0];
 
-  const costUsd = Number((Number(agg?.cost_usd ?? 0)).toFixed(8));
+  const importVmMs = Number(meta?.import_vm_ms ?? 0);
+  const importCostUsd = Number(meta?.import_cost_usd ?? 0);
+  const costUsd = Number((Number(agg?.cost_usd ?? 0) + importCostUsd).toFixed(8));
   return {
     progress,
     usage: {
@@ -266,13 +331,17 @@ function readProgressAndUsage(t: Agent, totalItems: number): { progress: SwarmPr
       cacheReadTokens: Number(agg?.cache_read_tokens ?? 0),
       cacheWriteTokens: Number(agg?.cache_write_tokens ?? 0),
       costUsd,
-      vmMs: Number(agg?.vm_ms ?? 0),
+      vmMs: Number(agg?.vm_ms ?? 0) + importVmMs,
       agentMs: Number(agg?.agent_ms ?? 0),
     },
   };
 }
 
 function rowToItemRecord(row: SwarmItemRow): SwarmItemRecord {
+  const rawFilesChanged = row.files_changed_json ? (JSON.parse(row.files_changed_json) as string[]) : [];
+  const boundedFiles = boundFilesChanged(rawFilesChanged);
+  const diffStat = row.diff_stat_json ? (JSON.parse(row.diff_stat_json) as SwarmItemDiffStat) : null;
+  const skipped = row.skipped_json ? (JSON.parse(row.skipped_json) as SwarmItemSkippedFile[]) : undefined;
   return {
     index: row.idx,
     status: row.status,
@@ -286,7 +355,12 @@ function rowToItemRecord(row: SwarmItemRow): SwarmItemRecord {
     usage: row.usage_json ? (JSON.parse(row.usage_json) as RunUsage) : null,
     costUsd: Number((Number(row.cost_usd ?? 0)).toFixed(8)),
     branch: row.branch,
-    ...boundFilesChanged(row.files_changed_json ? (JSON.parse(row.files_changed_json) as string[]) : []),
+    ...(row.repo_id ? { repoId: row.repo_id } : {}),
+    ...(row.fork_commit ? { forkCommit: row.fork_commit } : {}),
+    ...(row.head_commit ? { headCommit: row.head_commit } : {}),
+    ...(diffStat ? { diffStat } : {}),
+    ...(skipped && skipped.length > 0 ? { skipped } : {}),
+    ...boundedFiles,
     error: row.error_json ? (JSON.parse(row.error_json) as { code: string; message: string }) : null,
     startedAt: row.started_at,
     endedAt: row.ended_at,
@@ -350,6 +424,7 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
   keepAgents: boolean;
   defaultTarget: SwarmTarget | null;
   notify: TaskNotify | null;
+  repo: NormalizedSwarmRepo | null;
   normalizedItems: Array<{
     idx: number;
     prompt: string;
@@ -388,6 +463,7 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
   const timeoutSeconds = normalizeItemTimeoutSeconds(input.timeoutSeconds);
   const keepAgents = Boolean(input.keepAgents ?? input.keepAgent ?? false);
   const notify = normalizeTaskNotify(env, input.notify);
+  const repo = normalizeSwarmRepoInput(input.repo);
   const defaultTarget = input.target !== undefined ? input.target : null;
   if (defaultTarget !== null) {
     validateSwarmTargetConfig(env, defaultTarget);
@@ -408,6 +484,7 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
         timeoutSeconds: null as number | null,
         branch: null as string | null,
         fork: false,
+        forkExplicitFalse: false,
         keepAgent: null as boolean | null,
       };
     }
@@ -436,9 +513,14 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
       timeoutSeconds: itemTimeout,
       branch: typeof raw.branch === "string" && raw.branch.trim() ? raw.branch.trim() : null,
       fork: Boolean(raw.fork || raw.forkRepo),
+      forkExplicitFalse: raw.fork === false || raw.forkRepo === false,
       keepAgent: typeof raw.keepAgent === "boolean" ? raw.keepAgent : null,
     };
   });
+
+  if (repo !== null) {
+    assertNoSwarmRepoConflicts(input, repo, defaultTarget, normalizedItems);
+  }
 
   return {
     concurrency,
@@ -448,16 +530,20 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
     keepAgents,
     defaultTarget,
     notify,
-    normalizedItems,
+    repo,
+    normalizedItems: normalizedItems.map(({ forkExplicitFalse: _f, ...rest }) => rest),
   };
 }
 
 function buildSummary(t: Agent, meta: SwarmMetaRow): SwarmSummary {
   const cfg = JSON.parse(meta.config_json) as SwarmStoredConfig;
-  const { progress, usage } = readProgressAndUsage(t, meta.total_items);
+  const { progress, usage } = readProgressAndUsage(t, meta.total_items, meta);
+  const repoSummary = redactSwarmRepoConfig(cfg.repo);
   return {
     id: meta.swarm_id,
     status: meta.status,
+    ...(meta.status === "running" && meta.prepare_state === "pending" ? { phase: "preparing" as const } : {}),
+    ...(repoSummary ? { repo: repoSummary } : {}),
     idempotencyKey: meta.idempotency_key,
     target: redactSwarmTarget(cfg.target),
     concurrency: cfg.concurrency,
@@ -480,6 +566,7 @@ export interface StartSwarmParams {
   swarmId: string;
   tenantId: string;
   input: SwarmCreateInput;
+  resolvedRepo?: SwarmRepoConfig | null;
   parentContext?: SwarmParentContext | null;
 }
 
@@ -511,6 +598,8 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
     notify,
     normalizedItems,
   } = validateSwarmCreateInput(t.env, input);
+  const resolvedRepo = params.resolvedRepo ?? null;
+  const prepareState: SwarmPrepareState = resolvedRepo?.source === "github" ? "pending" : "done";
 
   // Seal tool and MCP auth headers before persisting into Swarm DO SQLite (#1447 invariant).
   const sealedDefaultTarget = await sealSwarmTarget(t.env, params.tenantId, defaultTarget);
@@ -528,8 +617,9 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
         : null,
     timeoutSeconds,
     ...(input.branch !== undefined ? { branch: input.branch } : {}),
-    ...(input.fork || input.forkRepo ? { fork: true } : {}),
+    ...(input.fork || input.forkRepo || resolvedRepo ? { fork: true } : {}),
     keepAgents,
+    ...(resolvedRepo ? { repo: resolvedRepo } : {}),
     metadata: input.metadata && typeof input.metadata === "object" && !Array.isArray(input.metadata) ? input.metadata : null,
     ...(notify ? { notify } : {}),
     parentContext: params.parentContext
@@ -556,13 +646,14 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
     if (readMetaOrNull(t)) return true;
     t.ctx.storage.sql.exec(
       `INSERT INTO swarm_meta (
-         id, swarm_id, tenant_id, idempotency_key, status, config_json, total_items,
+         id, swarm_id, tenant_id, idempotency_key, status, prepare_state, import_vm_ms, import_cost_usd, config_json, total_items,
          spend_limit_usd, item_spend_limit_usd, spent_usd, budget_exceeded,
          created_at, started_at, ended_at, cancelled_at, error_json
-       ) VALUES (1, ?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7, 0, 0, ?8, ?8, NULL, NULL, NULL)`,
+       ) VALUES (1, ?1, ?2, ?3, 'running', ?4, 0, 0, ?5, ?6, ?7, ?8, 0, 0, ?9, ?9, NULL, NULL, NULL)`,
       params.swarmId,
       params.tenantId,
       input.idempotencyKey?.trim() || null,
+      prepareState,
       JSON.stringify(storedConfig),
       normalizedItems.length,
       spendLimitUsd ?? null,
@@ -807,6 +898,14 @@ export async function cancelSwarm(t: Agent, tenantId: string): Promise<SwarmSumm
   );
 
   await t.alarmJobs.cancel(SWARM_TICK_JOB).catch(() => {});
+  const tenantStub = getTenantStub(t.env, tenantId);
+  await cleanupSwarmImportToken(tenantStub, meta.swarm_id);
+  if (rt.importVm) {
+    await stopSwarmImportVm(t.env, tenantId, rt.importVm.vmId, rt.importVm.lineage);
+  }
+  if (meta.prepare_state === "pending" && cfg.repo?.source === "github") {
+    await tenantStub.deleteSwarmOwnedRepos(meta.swarm_id).catch(() => {});
+  }
   await scheduleSwarmRetentionCleanup(t);
 
   const updated = readMetaOrNull(t)!;
@@ -829,6 +928,12 @@ async function scheduleSwarmRetentionCleanup(t: Agent): Promise<void> {
   }
 }
 
+async function deleteSwarmOwnedReposForCleanup(tenantId: string, swarmId: string, env: Env): Promise<void> {
+  const tenantStub = getTenantStub(env, tenantId);
+  await cleanupSwarmImportToken(tenantStub, swarmId);
+  await callTenantRpcOrPending("deleteSwarmOwnedRepos", () => tenantStub.deleteSwarmOwnedRepos(swarmId), "Tenant service");
+}
+
 export async function deleteSwarm(t: Agent, tenantId: string): Promise<{ deleted: true }> {
   t.ensureSql();
   const meta = readMetaOrNull(t);
@@ -842,6 +947,7 @@ export async function deleteSwarm(t: Agent, tenantId: string): Promise<{ deleted
   if (rt.drivePromise) {
     await rt.drivePromise.catch(() => {});
   }
+  await deleteSwarmOwnedReposForCleanup(tenantId, meta.swarm_id, t.env);
   await t.alarmJobs.cancel(SWARM_TICK_JOB).catch(() => {});
   await t.alarmJobs.cancel(SWARM_CLEANUP_JOB).catch(() => {});
   t.ctx.storage.transactionSync(() => {
@@ -854,6 +960,7 @@ export async function deleteSwarm(t: Agent, tenantId: string): Promise<{ deleted
 export async function runSwarmCleanupAlarm(t: Agent): Promise<void> {
   const meta = readMetaOrNull(t);
   if (!meta || !isTerminalSwarmStatus(meta.status)) return;
+  await deleteSwarmOwnedReposForCleanup(meta.tenant_id, meta.swarm_id, t.env);
   // The tenant's index row goes first (a retry of the job finds the tables still there): an idempotency key whose
   // swarm is gone must not name it any more.
   await getTenantStub(t.env, meta.tenant_id).deleteSwarmIndex(meta.swarm_id);
@@ -960,24 +1067,32 @@ export interface SwarmCompactItem {
   status: SwarmItemStatus;
   summary: string;
   costUsd: number;
+  repoId?: string;
+  branch?: string;
+  diffStat?: SwarmItemDiffStat;
   error?: { code: string; message: string };
 }
 
-function compactItem(row: Pick<SwarmItemRow, "idx" | "status" | "summary" | "text" | "output_json" | "cost_usd" | "error_json">, maxChars: number): SwarmCompactItem {
+function compactItem(
+  row: Pick<SwarmItemRow, "idx" | "status" | "summary" | "text" | "output_json" | "cost_usd" | "error_json" | "repo_id" | "branch" | "diff_stat_json">,
+  maxChars: number,
+): SwarmCompactItem {
   const error = row.error_json ? (JSON.parse(row.error_json) as { code: string; message: string }) : null;
   const source = row.summary || row.text || row.output_json || error?.message || "";
+  const diffStat = row.diff_stat_json ? (JSON.parse(row.diff_stat_json) as SwarmItemDiffStat) : null;
   return {
     index: row.idx,
     status: row.status,
     summary: truncateSummary(source, maxChars).summary,
     costUsd: Number((Number(row.cost_usd ?? 0)).toFixed(8)),
+    ...(row.repo_id ? { repoId: row.repo_id, ...(row.branch ? { branch: row.branch } : {}), ...(diffStat ? { diffStat } : {}) } : {}),
     ...(error ? { error: { code: error.code, message: truncateSummary(error.message, 300).summary } } : {}),
   };
 }
 
 // Only the head of a long reply or output is read: a compact row shows at most a few hundred characters of it.
 const COMPACT_COLUMNS = "idx, status, summary, CASE WHEN summary IS NULL OR summary = '' THEN substr(text, 1, 1000) END AS text, "
-  + "CASE WHEN (summary IS NULL OR summary = '') AND (text IS NULL OR text = '') THEN substr(output_json, 1, 1000) END AS output_json, cost_usd, error_json";
+  + "CASE WHEN (summary IS NULL OR summary = '') AND (text IS NULL OR text = '') THEN substr(output_json, 1, 1000) END AS output_json, cost_usd, error_json, repo_id, branch, diff_stat_json";
 /**
  * A page of compact items stays under this many JSON characters, so Hosted MCP's pretty-printed result (indentation
  * adds about a fifth) never reaches its 100,000-character cap and loses `nextCursor`.
@@ -994,24 +1109,9 @@ function fitPage(items: SwarmCompactItem[]): number {
   return items.length;
 }
 
-/** Swarm DOs whose `swarm_items` already has `done_seq` (checked once per isolate, not on every poll). */
-const doneSeqReady = new WeakSet<Agent>();
-
-/**
- * Settled items get a completion sequence (`done_seq`) the first time a reader asks: every item settled since the last
- * read gets a number above every number already handed out, so a cursor over it never skips or repeats an item, even
- * though items finish out of order. Assigned in a read, not at each of the engine's settle writes, so it covers swarms
- * created before the column existed.
- */
 function assignDoneSeqs(t: Agent): void {
+  ensureSwarmColumns(t, true);
   const sql = t.ctx.storage.sql;
-  if (!doneSeqReady.has(t)) {
-    // Swarms created before the column: add it (and its index) once.
-    const hasColumn = sql.exec<{ name: string }>("PRAGMA table_info(swarm_items)").toArray().some((c) => c.name === "done_seq");
-    if (!hasColumn) sql.exec("ALTER TABLE swarm_items ADD COLUMN done_seq INTEGER");
-    sql.exec("CREATE INDEX IF NOT EXISTS idx_swarm_items_done_seq ON swarm_items(done_seq)");
-    doneSeqReady.add(t);
-  }
   t.ctx.storage.transactionSync(() => {
     const pending = sql.exec<{ idx: number }>(
       "SELECT idx FROM swarm_items WHERE done_seq IS NULL AND status NOT IN ('pending', 'running') ORDER BY ended_at, idx",
@@ -1109,13 +1209,85 @@ export function driveSwarm(t: Agent): Promise<void> {
   if (rt.drivePromise) return rt.drivePromise;
 
   const work = trackAuxiliaryWork(t, async () => {
-    const meta = readMetaOrNull(t);
+    let meta = readMetaOrNull(t);
     if (!meta || meta.status !== "running") return;
 
-    const cfg = JSON.parse(meta.config_json) as SwarmStoredConfig;
+    let cfg = JSON.parse(meta.config_json) as SwarmStoredConfig;
     const tenantStub = getTenantStub(t.env, meta.tenant_id);
     const abortController = new AbortController();
     rt.abortController = abortController;
+
+    // Async GitHub import phase (M1, M4, M5): keeps status='running' while prepare_state='pending'.
+    if (meta.prepare_state === "pending" && cfg.repo?.source === "github") {
+      const githubCfg = cfg.repo;
+      let imported: Awaited<ReturnType<typeof importGitHubRepoToCamelFs>> | null = null;
+      for (let attempt = (githubCfg.importAttempt ?? 0) + 1; ; attempt++) {
+        const nextCfg: SwarmStoredConfig = { ...cfg, repo: { ...githubCfg, importAttempt: attempt } };
+        t.ctx.storage.sql.exec(`UPDATE swarm_meta SET config_json = ?1 WHERE id = 1`, JSON.stringify(nextCfg));
+        cfg = nextCfg;
+        try {
+          imported = await importGitHubRepoToCamelFs({
+            env: t.env, tenantId: meta.tenant_id, swarmId: meta.swarm_id, repo: githubCfg.github, ref: githubCfg.ref, attempt, signal: abortController.signal,
+            credential: githubCfg.credentialId && githubCfg.credentialKey ? { id: githubCfg.credentialId, key: githubCfg.credentialKey } : null,
+            onVmStarted: (vmInfo) => { rt.importVm = vmInfo; },
+          });
+          rt.importVm = null;
+          await cleanupSwarmImportToken(tenantStub, meta.swarm_id);
+          break;
+        } catch (err) {
+          rt.importVm = null;
+          await cleanupSwarmImportToken(tenantStub, meta.swarm_id);
+          const cur = readMetaOrNull(t);
+          if (!cur || cur.status !== "running" || abortController.signal.aborted) return;
+          const api = extractApiError(err);
+          if (api?.code === "concurrency_limit_exceeded") {
+            const restored: SwarmStoredConfig = { ...cfg, repo: { ...githubCfg, importAttempt: attempt - 1 } };
+            t.ctx.storage.sql.exec(`UPDATE swarm_meta SET config_json = ?1 WHERE id = 1`, JSON.stringify(restored));
+            return;
+          }
+          // F2: retry transient import errors up to MAX_GITHUB_IMPORT_ATTEMPTS before failing the swarm.
+          if ((!api || Boolean((API_ERROR_CODES as Record<string, { retryable?: boolean }>)[api.code]?.retryable)) && attempt < MAX_GITHUB_IMPORT_ATTEMPTS) {
+            logEvent("swarm_github_import_retry", { swarmId: meta.swarm_id, attempt, code: api?.code ?? "network_error", error: err instanceof Error ? err.message : String(err) });
+            await sleep(Math.min(1_000, 250 * attempt), abortController.signal).catch(() => {});
+            const afterWait = readMetaOrNull(t);
+            if (!afterWait || afterWait.status !== "running" || abortController.signal.aborted) return;
+            continue;
+          }
+          const now = Date.now(), errJson = JSON.stringify({ code: api?.code ?? "repository_clone_error", message: api?.message ?? (err instanceof Error ? err.message : String(err)) });
+          t.ctx.storage.transactionSync(() => {
+            t.ctx.storage.sql.exec(`UPDATE swarm_meta SET status = 'failed', prepare_state = 'failed', ended_at = ?1, error_json = ?2 WHERE id = 1 AND status = 'running'`, now, errJson);
+            t.ctx.storage.sql.exec(`UPDATE swarm_items SET status = 'skipped', ended_at = ?1, error_json = ?2 WHERE status IN ('pending', 'running')`, now, errJson);
+            queueSwarmSettledInTx(t);
+          });
+          await armSwarmOutbox(t);
+          await t.alarmJobs.cancel(SWARM_TICK_JOB).catch(() => {});
+          await scheduleSwarmRetentionCleanup(t);
+          const failedMeta = readMetaOrNull(t);
+          if (failedMeta) await syncSwarmIndex(t, buildSummary(t, failedMeta));
+          return;
+        }
+      }
+      const afterImportMeta = readMetaOrNull(t);
+      if (!imported || !afterImportMeta || afterImportMeta.status !== "running" || abortController.signal.aborted) return;
+      const finalizedCfg: SwarmStoredConfig = {
+        ...cfg,
+        repo: {
+          ...githubCfg,
+          importAttempt: cfg.repo?.source === "github" ? cfg.repo.importAttempt : undefined,
+          baseRepoId: imported.baseRepoId, baseLineage: imported.baseLineage, baseRef: imported.baseRef, baseCommit: imported.baseCommit, sourceSha: imported.sourceSha,
+        },
+      };
+      t.ctx.storage.transactionSync(() => {
+        t.ctx.storage.sql.exec(
+          `UPDATE swarm_meta SET prepare_state = 'done', import_vm_ms = import_vm_ms + ?1, import_cost_usd = ROUND(import_cost_usd + ?2, 8), spent_usd = ROUND(spent_usd + ?2, 8), config_json = ?3 WHERE id = 1 AND status = 'running'`,
+          imported.vmMs, imported.costUsd, JSON.stringify(finalizedCfg),
+        );
+      });
+      meta = readMetaOrNull(t)!;
+      if (!meta || meta.status !== "running") return;
+      cfg = JSON.parse(meta.config_json) as SwarmStoredConfig;
+      await syncSwarmIndex(t, buildSummary(t, meta));
+    }
 
     // Fetch tenant's default model once per drive pass to avoid N redundant `getMe()` calls.
     let cachedDefaultModel: string | undefined;
@@ -1187,6 +1359,7 @@ export function driveSwarm(t: Agent): Promise<void> {
       }
 
       const startedAt = row.started_at ?? Date.now();
+      const attempt = row.attempts + 1;
       t.ctx.storage.sql.exec(
         `UPDATE swarm_items SET status = 'running', started_at = COALESCE(started_at, ?1), attempts = attempts + 1 WHERE idx = ?2 AND status IN ('pending', 'running')`,
         startedAt,
@@ -1214,8 +1387,10 @@ export function driveSwarm(t: Agent): Promise<void> {
         Math.max(5, Math.floor((wallDeadline - Date.now()) / 1000)),
       );
       const keepAgent = row.keep_agent !== null ? row.keep_agent === 1 : cfg.keepAgents;
+      const isForkItem = row.fork === 1 || cfg.fork === true || Boolean(cfg.repo);
 
       let ephemeralAgentToCleanup: { agentId: string; agentKey: string } | null = null;
+      let emptyForkToDelete: string | null = null;
       try {
         const res = await executeSwarmChild({
           env: t.env,
@@ -1234,37 +1409,64 @@ export function driveSwarm(t: Agent): Promise<void> {
             spendLimitUsd: itemSpendLimit,
             timeoutSeconds: itemTimeoutSeconds,
             branch: (row.branch ?? cfg.branch) as SwarmBranchMode | undefined,
-            fork: row.fork === 1 || cfg.fork === true,
+            fork: isForkItem,
             keepAgent,
           },
-          onWorkerProvisioned: (info) => {
-            if (info.ephemeral && !keepAgent) {
-              ephemeralAgentToCleanup = { agentId: info.agentId, agentKey: info.agentKey };
-            }
+          ...(isForkItem ? { swarmFork: { swarmId: meta.swarm_id, itemIndex: row.idx, attempt, ownerKind: keepAgent ? ("agent" as const) : ("swarm" as const), ...(cfg.repo?.baseRepoId ? { baseRepoId: cfg.repo.baseRepoId, baseLineage: cfg.repo.baseLineage, baseRef: cfg.repo.baseRef, baseCommit: cfg.repo.baseCommit } : {}) } } : {}),
+          onWorkerProvisioned: async (info) => {
+            if (info.ephemeral && !keepAgent) ephemeralAgentToCleanup = { agentId: info.agentId, agentKey: info.agentKey };
+            if (!info.repoId) return;
+            // B2 + M7: delete superseded retry fork and record fork provenance before child starts.
+            const prev = t.ctx.storage.sql.exec<{ repo_id: string | null }>(`SELECT repo_id FROM swarm_items WHERE idx = ?1 LIMIT 1`, row.idx).toArray()[0];
+            if (prev?.repo_id && prev.repo_id !== info.repoId) await tenantStub.deleteSwarmOwnedRepo(meta.swarm_id, prev.repo_id).catch(() => {});
+            t.ctx.storage.sql.exec(
+              `UPDATE swarm_items SET child_agent_id = COALESCE(child_agent_id, ?1), child_agent_key = COALESCE(child_agent_key, ?2), repo_id = ?3, lineage = COALESCE(?4, lineage), fork_commit = COALESCE(?5, fork_commit), fork_tree = COALESCE(?6, fork_tree), branch = COALESCE(?7, branch) WHERE idx = ?8`,
+              info.agentId, info.agentKey, info.repoId, info.lineage ?? null, info.forkCommit ?? null, info.forkTree ?? null, info.branch, row.idx,
+            );
           },
           onChildStarted: (info) => {
-            if (info.ephemeral && !keepAgent) {
-              ephemeralAgentToCleanup = { agentId: info.agentId, agentKey: info.agentKey };
-            }
-            rt.runningAgents.set(row.idx, {
-              agentId: info.agentId,
-              agentKey: info.agentKey,
-              ephemeral: info.ephemeral,
-            });
+            if (info.ephemeral && !keepAgent) ephemeralAgentToCleanup = { agentId: info.agentId, agentKey: info.agentKey };
+            rt.runningAgents.set(row.idx, { agentId: info.agentId, agentKey: info.agentKey, ephemeral: info.ephemeral });
             t.ctx.storage.sql.exec(
               `UPDATE swarm_items SET child_agent_id = ?1, child_agent_key = ?2, child_run_id = ?3, branch = COALESCE(?4, branch) WHERE idx = ?5`,
-              info.agentId,
-              info.agentKey,
-              info.runId,
-              info.branch,
-              row.idx,
+              info.agentId, info.agentKey, info.runId, info.branch, row.idx,
             );
           },
         });
 
         rt.runningAgents.delete(row.idx);
-        if (res.ephemeral && !keepAgent) {
-          ephemeralAgentToCleanup = { agentId: res.agentId, agentKey: res.agentKey };
+        if (res.ephemeral && !keepAgent) ephemeralAgentToCleanup = { agentId: res.agentId, agentKey: res.agentKey };
+
+        // B1 + N3 + F9: flush VM delta only when pending, compute diffStat, fail closed on branch match, drop empty forks.
+        const storedFork = t.ctx.storage.sql
+          .exec<{ repo_id: string | null; lineage: string | null; fork_commit: string | null; fork_tree: string | null; branch: string | null }>(
+            `SELECT repo_id, lineage, fork_commit, fork_tree, branch FROM swarm_items WHERE idx = ?1 LIMIT 1`, row.idx,
+          ).toArray()[0];
+        let finalRepoId = storedFork?.repo_id ?? null, finalForkCommit = storedFork?.fork_commit ?? null;
+        const finalForkTree = storedFork?.fork_tree ?? null, finalLineage = storedFork?.lineage ?? null;
+        const finalBranch = res.branch ?? storedFork?.branch ?? null;
+        let finalHeadCommit: string | null = null, finalDiffStat: SwarmItemDiffStat | null = null;
+
+        if (isForkItem && finalRepoId && finalLineage && finalForkCommit && finalForkTree) {
+          const cfs = new CamelFsClient(t.env, meta.tenant_id);
+          if (res.commitPending) {
+            const { vmIds } = await getAgentStub(t.env, res.agentId).deletionListVms().catch(() => ({ vmIds: [] as string[] }));
+            for (const vmId of vmIds) await stopVmFlushed(cfs, vmId, finalLineage, { attempts: 30, signal: abortController.signal }).catch(() => {});
+          }
+          const listed = await cfs.listRefs(finalLineage).catch(() => ({ refs: [] as Array<{ name: string; commit: string; tree: string }> }));
+          const refRow = finalBranch ? listed.refs.find((r) => r.name === finalBranch) : undefined;
+          if (refRow) {
+            if (refRow.tree === finalForkTree && !keepAgent) {
+              emptyForkToDelete = finalRepoId; finalRepoId = null; finalForkCommit = null;
+            } else {
+              finalHeadCommit = refRow.commit;
+              if (refRow.tree === finalForkTree) finalDiffStat = { added: 0, modified: 0, deleted: 0, totalFiles: 0 };
+              else {
+                const diffRes = await computeRepoDiff(cfs, finalLineage, { from: finalForkCommit, to: refRow.commit, defaultRef: finalBranch ?? refRow.name, statOnly: true, excludeNoise: true }).catch(() => null);
+                if (diffRes) finalDiffStat = diffRes.summary;
+              }
+            }
+          }
         }
 
         const now = Date.now();
@@ -1297,8 +1499,13 @@ export function driveSwarm(t: Agent): Promise<void> {
                     branch = COALESCE(?10, branch),
                     files_changed_json = ?11,
                     error_json = ?12,
-                    ended_at = ?13
-              WHERE idx = ?14 AND status = 'running'`,
+                    ended_at = ?13,
+                    repo_id = ?14,
+                    fork_commit = ?15,
+                    head_commit = ?16,
+                    diff_stat_json = ?17,
+                    skipped_json = ?18
+              WHERE idx = ?19 AND status = 'running'`,
             itemStatus,
             res.agentId,
             res.agentKey,
@@ -1312,6 +1519,11 @@ export function driveSwarm(t: Agent): Promise<void> {
             JSON.stringify(res.filesChanged ?? []),
             itemError ? JSON.stringify(itemError) : null,
             now,
+            finalRepoId,
+            finalForkCommit,
+            finalHeadCommit,
+            finalDiffStat ? JSON.stringify(finalDiffStat) : null,
+            res.skippedFiles?.length ? JSON.stringify(res.skippedFiles) : null,
             row.idx,
           );
           if (!budget && res.costUsd > 0) {
@@ -1370,6 +1582,9 @@ export function driveSwarm(t: Agent): Promise<void> {
             ephemeralAgentToCleanup.agentId,
             ephemeralAgentToCleanup.agentKey,
           );
+        }
+        if (emptyForkToDelete && !keepAgent) {
+          await tenantStub.deleteSwarmOwnedRepo(meta.swarm_id, emptyForkToDelete).catch(() => {});
         }
       }
     };

@@ -844,6 +844,8 @@ export interface RunRecord {
   inputs: PendingInputView[];
   toolCalls: ToolCallSummary[];
   filesChanged: string[];
+  commitPending?: boolean;
+  skippedFiles?: Array<{ path: string; size: number; limit?: number }>;
   usage: RunUsage;
   error: RunErrorShape | null;
 }
