@@ -1,0 +1,773 @@
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { verifyWebhook } from "../sdk/src/webhooks.ts";
+import { assertSafeWebhookUrl } from "../worker/src/lib/webhook-url.ts";
+import type { ApiError } from "../worker/src/types.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
+const ADMIN_SECRET = "test-repo-events-admin";
+const VAULT_SECRET = "test-repo-events-vault-secret-32b!";
+
+interface CapturedDelivery {
+  path: string;
+  method: string;
+  headers: Record<string, string | string[] | undefined>;
+  rawBody: string;
+  parsed: {
+    id: string;
+    type: string;
+    tenantId: string;
+    createdAt: number;
+    data: Record<string, unknown>;
+  } | null;
+}
+
+async function waitFor<T>(fn: () => Promise<T | null | undefined | false> | T | null | undefined | false, timeoutMs = 15_000, msg = "timed out waiting"): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr: unknown;
+  while (Date.now() < deadline) {
+    try {
+      const value = await fn();
+      if (value) return value;
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  throw new Error(lastErr ? `${msg}: ${String(lastErr)}` : msg);
+}
+
+describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restored)", () => {
+  let tempDir: string;
+  let worker: Awaited<ReturnType<typeof startTestWorker>>;
+  let workerUrl: string;
+  let receiverUrl: string;
+  let receiverServer: ReturnType<typeof createServer>;
+  const deliveries: CapturedDelivery[] = [];
+  const pendingSlowTimers = new Set<ReturnType<typeof setTimeout>>();
+  const routeCounters = new Map<string, number>();
+
+  // Per-path behavior overrides for receiver tests.
+  let slowHoldMs = 2_500;
+  let retryFailCount = 1;
+
+  before(async () => {
+    receiverServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      const urlPath = req.url ?? "/";
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      let parsed: CapturedDelivery["parsed"] = null;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        parsed = null;
+      }
+
+      if (urlPath === "/redirect-target") {
+        routeCounters.set(urlPath, (routeCounters.get(urlPath) ?? 0) + 1);
+        res.writeHead(200).end("redirected");
+        return;
+      }
+
+      deliveries.push({
+        path: urlPath,
+        method: req.method ?? "GET",
+        headers: req.headers,
+        rawBody,
+        parsed,
+      });
+
+      const count = (routeCounters.get(urlPath) ?? 0) + 1;
+      routeCounters.set(urlPath, count);
+
+      if (urlPath === "/retry") {
+        if (count <= retryFailCount) {
+          res.writeHead(500).end("transient failure");
+          return;
+        }
+        res.writeHead(200).end("ok");
+        return;
+      }
+
+      if (urlPath === "/down") {
+        res.writeHead(503).end("service unavailable");
+        return;
+      }
+
+      if (urlPath === "/slow") {
+        const timer = setTimeout(() => {
+          pendingSlowTimers.delete(timer);
+          if (!res.writableEnded) res.writeHead(200).end("slow ok");
+        }, slowHoldMs);
+        timer.unref();
+        pendingSlowTimers.add(timer);
+        return;
+      }
+
+      if (urlPath === "/redirect") {
+        res.writeHead(302, { Location: `${receiverUrl}/redirect-target` }).end();
+        return;
+      }
+
+      res.writeHead(204).end();
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      receiverServer.once("error", reject).listen(0, "127.0.0.1", resolve);
+    });
+    const addr = receiverServer.address() as { port: number };
+    receiverUrl = `http://127.0.0.1:${addr.port}`;
+
+    tempDir = mkdtempSync(join(tmpdir(), "camelrun-repo-events-test-"));
+    const configPath = join(tempDir, "wrangler.json");
+    // Omit CAMELFS_BACKEND and CAMELFS_URL so useCloudflareCamelfsBackend(env) is true (DO + R2) AND
+    // assertSafeWebhookUrl permits http://127.0.0.1:<port>/... for the local test receiver.
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        name: "camelfs-repo-events-test",
+        main: fileURLToPath(new URL("./fixtures/camelfs-repo-events-worker.ts", import.meta.url)),
+        compatibility_date: "2026-11-05",
+        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+        vars: {
+          ADMIN_SECRET,
+          VAULT_SECRET,
+        },
+        r2_buckets: [{ binding: "CAMELFS_BUCKET", bucket_name: "camelfs-repo-events-test" }],
+        durable_objects: {
+          bindings: [
+            { name: "TENANT_DO", class_name: "TenantDO" },
+            { name: "AGENT_DO", class_name: "AgentDO" },
+            { name: "CHANNEL_DO", class_name: "ChannelDO" },
+            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+            { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
+            { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
+            { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
+          ],
+        },
+        migrations: [
+          {
+            tag: "v1",
+            new_sqlite_classes: [
+              "TenantDO",
+              "AgentDO",
+              "ChannelDO",
+              "VoiceCallDO",
+              "SignupGuardDO",
+              "CamelfsLineageDO",
+              "CamelfsContainerDO",
+            ],
+          },
+        ],
+      }),
+    );
+
+    worker = await startTestWorker({
+      config: configPath,
+      dev: { persist: false, logLevel: "none", inspector: false },
+    });
+    workerUrl = (await worker.url).origin;
+    await waitForWorkerHealth(workerUrl);
+  });
+
+  after(async () => {
+    for (const timer of pendingSlowTimers) clearTimeout(timer);
+    pendingSlowTimers.clear();
+    await worker?.dispose();
+    receiverServer?.closeAllConnections();
+    receiverServer?.close();
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 });
+  });
+
+  async function api(path: string, opts: { method?: string; headers?: Record<string, string>; body?: unknown } = {}) {
+    const res = await fetch(`${workerUrl}${path}`, {
+      method: opts.method ?? "GET",
+      headers: {
+        "content-type": "application/json",
+        ...(opts.headers ?? {}),
+      },
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = text;
+    }
+    return { status: res.status, body: json };
+  }
+
+  async function newTenant(name: string) {
+    const res = await api("/v2/tenants", {
+      method: "POST",
+      headers: { "X-Admin-Key": ADMIN_SECRET },
+      body: { name, initialCreditsUsd: 25 },
+    });
+    assert.equal(res.status, 201, `create tenant failed: ${JSON.stringify(res.body)}`);
+    const tenantId: string = res.body.tenantId;
+    const auth = { Authorization: `Bearer ${res.body.apiKey}` };
+    const req = async <T = any>(path: string, method = "GET", body?: unknown, expectedStatus = 200): Promise<T> => {
+      const r = await api(path, { method, headers: auth, body });
+      assert.equal(r.status, expectedStatus, `${method} ${path} expected ${expectedStatus}, got ${r.status}: ${JSON.stringify(r.body)}`);
+      return r.body as T;
+    };
+    const raw = (path: string, method = "GET", body?: unknown) => api(path, { method, headers: auth, body });
+    return { tenantId, req, raw };
+  }
+
+  function deliveriesForPath(pathPrefix: string, tenantId?: string): CapturedDelivery[] {
+    return deliveries.filter((d) => d.path === pathPrefix && (!tenantId || d.parsed?.tenantId === tenantId));
+  }
+
+  async function verifySignedDelivery(d: CapturedDelivery, secret: string) {
+    const sigHeader = d.headers["x-camelrun-signature"] as string | undefined;
+    const tsHeader = d.headers["x-camelrun-timestamp"] as string | undefined;
+    const eventHeader = d.headers["x-camelrun-event"] as string | undefined;
+    const deliveryHeader = d.headers["x-camelrun-delivery"] as string | undefined;
+
+    assert.ok(sigHeader, "missing X-CamelRun-Signature");
+    assert.ok(tsHeader, "missing X-CamelRun-Timestamp");
+    assert.ok(eventHeader, "missing X-CamelRun-Event");
+    assert.ok(deliveryHeader, "missing X-CamelRun-Delivery");
+
+    const mac = createHmac("sha256", secret).update(`${tsHeader}.${d.rawBody}`).digest("hex");
+    assert.equal(sigHeader, `t=${tsHeader},v1=${mac}`);
+
+    const verified = await verifyWebhook<Record<string, unknown>>({
+      payload: d.rawBody,
+      signature: sigHeader,
+      secret,
+    });
+    assert.equal(verified.id, deliveryHeader);
+    assert.equal(verified.type, eventHeader);
+    assert.equal(typeof verified.createdAt, "number");
+    return verified;
+  }
+
+  it("1. enforces opt-in filtering for POST and PATCH /v2/webhooks", async () => {
+    const t = await newTenant("opt-in-filtering");
+    const tag = `/optin-${t.tenantId}`;
+
+    // Validate malformed event lists are rejected cleanly.
+    const bad = await t.raw("/v2/webhooks", "POST", { url: `${receiverUrl}${tag}/bad`, events: ["repo.checkpoint", ""] });
+    assert.equal(bad.status, 400);
+    assert.equal(bad.body.error.code, "invalid_request");
+
+    await t.req("/v2/webhooks", "POST", { url: `${receiverUrl}${tag}/wild`, events: ["*"] }, 201);
+    await t.req("/v2/webhooks", "POST", { url: `${receiverUrl}${tag}/empty`, events: [] }, 201);
+    await t.req("/v2/webhooks", "POST", { url: `${receiverUrl}${tag}/omitted` }, 201);
+    await t.req("/v2/webhooks", "POST", { url: `${receiverUrl}${tag}/runs`, events: ["run.completed"] }, 201);
+    const chkHook = await t.req<{ id: string; secret: string; events: string[] }>(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}${tag}/chk`, events: ["repo.checkpoint"] },
+      201,
+    );
+    assert.deepEqual(chkHook.events, ["repo.checkpoint"]);
+
+    const repo = await t.req<{ repoId: string; lineage: string; commit: string }>("/v2/repos", "POST", { name: "optin-repo" }, 201);
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 50, maxWaitMs: 150 });
+
+    const w1 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [{ path: "hello.txt", content: "hi" }],
+    });
+    const fork1 = await t.req<{ repoId: string }>(`/v2/repos/${repo.repoId}/fork`, "POST", { name: "fork1" }, 201);
+    await t.req(`/v2/repos/${fork1.repoId}/restore`, "POST", { targetCommit: repo.commit });
+
+    await waitFor(() => deliveriesForPath(`${tag}/chk`, t.tenantId).length >= 1, 15_000, "chk webhook delivery");
+    // Give any async fanout a moment to settle before asserting non-delivery.
+    await new Promise((r) => setTimeout(r, 250));
+
+    assert.equal(deliveriesForPath(`${tag}/chk`, t.tenantId).length, 1);
+    assert.equal(deliveriesForPath(`${tag}/chk`, t.tenantId)[0]!.parsed?.type, "repo.checkpoint");
+    for (const silent of [`${tag}/wild`, `${tag}/empty`, `${tag}/omitted`, `${tag}/runs`]) {
+      assert.equal(deliveriesForPath(silent, t.tenantId).length, 0, `expected 0 repo.* deliveries on ${silent}`);
+    }
+
+    // PATCH to opt into repo.forked and repo.restored as well.
+    const patched = await t.req<{ events: string[] }>(`/v2/webhooks/${chkHook.id}`, "PATCH", {
+      events: ["repo.checkpoint", "repo.forked", "repo.restored"],
+    });
+    assert.deepEqual(patched.events, ["repo.checkpoint", "repo.forked", "repo.restored"]);
+
+    await t.req(`/v2/repos/${repo.repoId}/fork`, "POST", { name: "fork2" }, 201);
+    await t.req(`/v2/repos/${repo.repoId}/restore`, "POST", { targetCommit: repo.commit });
+
+    const chkDeliveries = await waitFor(
+      () => {
+        const list = deliveriesForPath(`${tag}/chk`, t.tenantId);
+        return list.length >= 3 ? list : null;
+      },
+      15_000,
+      "patched repo.forked and repo.restored deliveries",
+    );
+    assert.deepEqual(
+      chkDeliveries.map((d) => d.parsed?.type).sort(),
+      ["repo.checkpoint", "repo.forked", "repo.restored"],
+    );
+
+    // Wildcard/empty/omitted/runs still get 0 deliveries.
+    for (const silent of [`${tag}/wild`, `${tag}/empty`, `${tag}/omitted`, `${tag}/runs`]) {
+      assert.equal(deliveriesForPath(silent, t.tenantId).length, 0, `expected 0 deliveries on ${silent} after PATCH`);
+    }
+    void w1;
+  });
+
+  it("2. signs all three events with the account secret and sends bounded, accurate payloads", async () => {
+    const t = await newTenant("payload-shapes");
+    const hookPath = `/all-${t.tenantId}`;
+    const hook = await t.req<{ id: string; secret: string }>(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}${hookPath}`, events: ["repo.checkpoint", "repo.forked", "repo.restored"] },
+      201,
+    );
+
+    const repo = await t.req<{ repoId: string; lineage: string; commit: string; defaultRef: string }>(
+      "/v2/repos",
+      "POST",
+      { name: "shapes-repo" },
+      201,
+    );
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 50, maxWaitMs: 150 });
+
+    const w1 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [
+        { path: "a.txt", content: "secret-file-body-never-in-webhook" },
+        { path: "b.txt", content: "another-secret-body" },
+      ],
+    });
+    const d1 = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[0], 15_000, "first repo.checkpoint");
+    const env1 = await verifySignedDelivery(d1, hook.secret);
+    assert.equal(env1.type, "repo.checkpoint");
+    assert.equal(env1.tenantId, t.tenantId);
+    assert.equal(d1.rawBody.includes("secret-file-body-never-in-webhook"), false);
+    assert.equal(d1.rawBody.includes("another-secret-body"), false);
+    assert.deepEqual(env1.data, {
+      repoId: repo.repoId,
+      lineage: repo.lineage,
+      tenantId: t.tenantId,
+      ref: repo.defaultRef,
+      commit: w1.commit,
+      parentCommit: repo.commit,
+      commitCount: 1,
+      seq: 1,
+      source: "api",
+      actor: `tenant:${t.tenantId}`,
+      changes: { added: 2, modified: 0, deleted: 0 },
+      coalesced: false,
+    });
+
+    const w2 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [{ path: "a.txt", content: "updated" }],
+      deletes: ["b.txt"],
+    });
+    const d2 = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[1], 15_000, "second repo.checkpoint");
+    const env2 = await verifySignedDelivery(d2, hook.secret);
+    assert.equal(env2.type, "repo.checkpoint");
+    assert.deepEqual(env2.data, {
+      repoId: repo.repoId,
+      lineage: repo.lineage,
+      tenantId: t.tenantId,
+      ref: repo.defaultRef,
+      commit: w2.commit,
+      parentCommit: w1.commit,
+      commitCount: 1,
+      seq: 2,
+      source: "api",
+      actor: `tenant:${t.tenantId}`,
+      changes: { added: 0, modified: 1, deleted: 1 },
+      coalesced: false,
+    });
+
+    const fork = await t.req<{ repoId: string; lineage: string; commit: string; defaultRef: string }>(
+      `/v2/repos/${repo.repoId}/fork`,
+      "POST",
+      { name: "shapes-fork" },
+      201,
+    );
+    const dFork = await waitFor(
+      () => deliveriesForPath(hookPath, t.tenantId).find((d) => d.parsed?.type === "repo.forked"),
+      15_000,
+      "repo.forked delivery",
+    );
+    const envFork = await verifySignedDelivery(dFork, hook.secret);
+    assert.deepEqual(envFork.data, {
+      repoId: fork.repoId,
+      lineage: fork.lineage,
+      tenantId: t.tenantId,
+      ref: fork.defaultRef,
+      commit: fork.commit,
+      sourceRepoId: repo.repoId,
+      sourceLineage: repo.lineage,
+      sourceRef: repo.defaultRef,
+      atCommit: fork.commit,
+      source: "api",
+      actor: `tenant:${t.tenantId}`,
+    });
+
+    const restore = await t.req<{ commit: string; tree: string }>(`/v2/repos/${repo.repoId}/restore`, "POST", {
+      targetCommit: w1.commit,
+    });
+    const dRestore = await waitFor(
+      () => deliveriesForPath(hookPath, t.tenantId).find((d) => d.parsed?.type === "repo.restored"),
+      15_000,
+      "repo.restored delivery",
+    );
+    const envRestore = await verifySignedDelivery(dRestore, hook.secret);
+    assert.deepEqual(envRestore.data, {
+      repoId: repo.repoId,
+      lineage: repo.lineage,
+      tenantId: t.tenantId,
+      ref: repo.defaultRef,
+      commit: restore.commit,
+      parentCommit: w2.commit,
+      previousCommit: w2.commit,
+      targetCommit: w1.commit,
+      seq: 3,
+      source: "api",
+      actor: `tenant:${t.tenantId}`,
+    });
+
+    // Ensure restore did NOT emit a duplicate repo.checkpoint.
+    await new Promise((r) => setTimeout(r, 200));
+    const checkpoints = deliveriesForPath(hookPath, t.tenantId).filter((d) => d.parsed?.type === "repo.checkpoint");
+    assert.equal(checkpoints.length, 2);
+  });
+
+  it("3. does not emit events for repo create, manual ref update, or suppressEvent writes", async () => {
+    const t = await newTenant("non-triggers");
+    const hookPath = `/nontriggers-${t.tenantId}`;
+    await t.req(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}${hookPath}`, events: ["repo.checkpoint", "repo.forked", "repo.restored"] },
+      201,
+    );
+
+    const repo = await t.req<{ repoId: string; lineage: string; commit: string }>("/v2/repos", "POST", { name: "quiet-repo" }, 201);
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 25, maxWaitMs: 50 });
+
+    await t.req(`/v2/repos/${repo.repoId}/refs`, "POST", { ref: "refs/heads/side", commit: repo.commit });
+    await t.req(`/_test/lineage/${repo.lineage}/write-suppressed`, "POST", {
+      puts: [{ path: "internal.json", content: "{}" }],
+    });
+
+    await new Promise((r) => setTimeout(r, 200));
+    const outbox = await t.req<{ rows: unknown[] }>(`/_test/lineage/${repo.lineage}/outbox`);
+    assert.deepEqual(outbox.rows, []);
+    assert.equal(deliveriesForPath(hookPath, t.tenantId).length, 0);
+  });
+
+  it("4. coalesces rapid burst writes and seals open checkpoints immediately on restore", async () => {
+    const t = await newTenant("coalescing");
+    const hookPath = `/coalesce-${t.tenantId}`;
+    const hook = await t.req<{ id: string; secret: string }>(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}${hookPath}`, events: ["repo.checkpoint", "repo.restored"] },
+      201,
+    );
+
+    const repo = await t.req<{ repoId: string; lineage: string; commit: string; defaultRef: string }>(
+      "/v2/repos",
+      "POST",
+      { name: "burst-repo" },
+      201,
+    );
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 500, maxWaitMs: 1_500 });
+
+    const w1 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [
+        { path: "f1.txt", content: "1" },
+        { path: "f2.txt", content: "2" },
+      ],
+    });
+    await t.req(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [{ path: "f1.txt", content: "1b" }],
+    });
+    await t.req(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [{ path: "f3.txt", content: "3" }],
+    });
+    const w4 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", {
+      deletes: ["f2.txt"],
+    });
+
+    const dBurst = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[0], 15_000, "coalesced burst delivery");
+    const envBurst = await verifySignedDelivery(dBurst, hook.secret);
+    assert.equal(envBurst.type, "repo.checkpoint");
+    assert.equal(envBurst.data.coalesced, true);
+    assert.equal(envBurst.data.commitCount, 4);
+    assert.equal(envBurst.data.firstCommit, w1.commit);
+    assert.equal(envBurst.data.commit, w4.commit);
+    assert.equal(envBurst.data.parentCommit, repo.commit);
+    assert.equal(envBurst.data.seq, 1);
+    assert.deepEqual(envBurst.data.changes, { added: 3, modified: 1, deleted: 1 });
+    assert.equal(typeof envBurst.data.windowMs, "number");
+    assert.ok((envBurst.data.windowMs as number) >= 0);
+
+    // Ensure no trailing duplicate arrived for the burst.
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(deliveriesForPath(hookPath, t.tenantId).length, 1);
+
+    // Open a long coalescing window, then restore immediately to verify the open checkpoint seals with seq = N
+    // and repo.restored follows with seq = N + 1 without waiting 60s.
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
+    const w5 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [{ path: "f4.txt", content: "4" }],
+    });
+    const openOutbox = await t.req<{ rows: Array<{ status: string }> }>(`/_test/lineage/${repo.lineage}/outbox`);
+    assert.equal(openOutbox.rows.length, 1);
+    assert.equal(openOutbox.rows[0]!.status, "coalescing");
+    assert.equal(deliveriesForPath(hookPath, t.tenantId).length, 1);
+
+    const restore = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/restore`, "POST", {
+      targetCommit: w1.commit,
+    });
+
+    const all = await waitFor(
+      () => {
+        const list = deliveriesForPath(hookPath, t.tenantId);
+        return list.length >= 3 ? list : null;
+      },
+      15_000,
+      "sealed checkpoint and restore deliveries",
+    );
+    const envSealed = await verifySignedDelivery(
+      all.find((d) => d.parsed?.type === "repo.checkpoint" && d.parsed.data.commit === w5.commit)!,
+      hook.secret,
+    );
+    const envRestored = await verifySignedDelivery(
+      all.find((d) => d.parsed?.type === "repo.restored")!,
+      hook.secret,
+    );
+    assert.equal(envSealed.data.seq, 2);
+    assert.equal(envRestored.data.seq, 3);
+    assert.equal(envRestored.data.commit, restore.commit);
+    assert.equal(envRestored.data.previousCommit, w5.commit);
+    assert.equal(envRestored.data.targetCommit, w1.commit);
+  });
+
+  it("5. keeps event ids idempotent across 500 retries, DO isolate resets, and duplicate emitRepoEvents handoffs", async () => {
+    const t = await newTenant("idempotent-ids");
+    routeCounters.set("/retry", 0);
+    retryFailCount = 1;
+
+    const hook = await t.req<{ id: string; secret: string }>(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}/retry`, events: ["repo.forked", "repo.checkpoint"] },
+      201,
+    );
+
+    const repo = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "retry-src" }, 201);
+    await t.req(`/v2/repos/${repo.repoId}/fork`, "POST", { name: "retry-fork" }, 201);
+
+    const attempt1 = await waitFor(
+      () => deliveriesForPath("/retry", t.tenantId)[0],
+      15_000,
+      "first 500 delivery attempt",
+    );
+    // Wait until TenantDO finishes recording the failed attempt onto tenant_webhook_deliveries.
+    await waitFor(
+      async () => {
+        const out = await t.req<{ rows: Array<{ attempts: number }> }>(`/_test/tenant/${t.tenantId}/outbox`);
+        return out.rows.some((r) => Number(r.attempts) >= 1) ? out : null;
+      },
+      15_000,
+      "failed attempt recorded in tenant outbox",
+    );
+
+    await t.req(`/_test/tenant/${t.tenantId}/wake-webhooks`, "POST");
+    const attempt2 = await waitFor(
+      () => deliveriesForPath("/retry", t.tenantId)[1],
+      15_000,
+      "second 200 delivery attempt",
+    );
+
+    assert.equal(attempt2.parsed?.id, attempt1.parsed?.id);
+    assert.equal(attempt2.headers["x-camelrun-delivery"], attempt1.headers["x-camelrun-delivery"]);
+    await verifySignedDelivery(attempt2, hook.secret);
+
+    await waitFor(
+      async () => {
+        const out = await t.req<{ rows: unknown[] }>(`/_test/tenant/${t.tenantId}/outbox`);
+        return out.rows.length === 0 ? true : null;
+      },
+      15_000,
+      "tenant outbox drained after 200",
+    );
+
+    // Lineage DO isolate reset while a coalescing row is persisted, then make-due + wake.
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
+    await t.req(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [{ path: "persist.txt", content: "survive abort" }],
+    });
+    const beforeReset = await t.req<{ rows: Array<{ status: string }> }>(`/_test/lineage/${repo.lineage}/outbox`);
+    assert.equal(beforeReset.rows.length, 1);
+    assert.equal(beforeReset.rows[0]!.status, "coalescing");
+
+    await t.req(`/_test/lineage/${repo.lineage}/reset`, "POST");
+
+    const afterReset = await t.req<{ rows: Array<{ status: string }> }>(`/_test/lineage/${repo.lineage}/outbox`);
+    assert.equal(afterReset.rows.length, 1);
+    assert.equal(afterReset.rows[0]!.status, "coalescing");
+
+    await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${repo.lineage}/wake`, "POST");
+
+    const chkDelivery = await waitFor(
+      () => deliveriesForPath("/retry", t.tenantId).find((d) => d.parsed?.type === "repo.checkpoint"),
+      15_000,
+      "checkpoint delivered after DO reset",
+    );
+    const verifiedChk = await verifySignedDelivery(chkDelivery, hook.secret);
+
+    // Duplicate handoff with same eventId must be deduplicated by repo_event_seen.
+    const dupRes = await t.req<{ accepted: number; enqueued: number }>(
+      `/_test/tenant/${t.tenantId}/emit-repo-events`,
+      "POST",
+      {
+        events: [
+          {
+            eventId: verifiedChk.id,
+            eventType: "repo.checkpoint",
+            tenantId: t.tenantId,
+            lineage: repo.lineage,
+            createdAt: verifiedChk.createdAt,
+            data: verifiedChk.data,
+          },
+        ],
+      },
+    );
+    assert.deepEqual(dupRes, { accepted: 1, enqueued: 0 });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(deliveriesForPath("/retry", t.tenantId).filter((d) => d.parsed?.type === "repo.checkpoint").length, 1);
+  });
+
+  it("6. never blocks or fails repo write, fork, or restore when receivers are slow or down", async () => {
+    const t = await newTenant("receiver-down-or-slow");
+    await t.req(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}/slow`, events: ["repo.checkpoint", "repo.forked", "repo.restored"] },
+      201,
+    );
+    await t.req(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}/down`, events: ["repo.checkpoint", "repo.forked", "repo.restored"] },
+      201,
+    );
+
+    const repo = await t.req<{ repoId: string; lineage: string; commit: string }>("/v2/repos", "POST", { name: "nonblocking" }, 201);
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 10, maxWaitMs: 20 });
+
+    const t0 = Date.now();
+    const w = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [{ path: "fast.txt", content: "nonblocking" }],
+    });
+    const fork = await t.req<{ repoId: string }>(`/v2/repos/${repo.repoId}/fork`, "POST", { name: "nonblocking-fork" }, 201);
+    const restore = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/restore`, "POST", {
+      targetCommit: repo.commit,
+    });
+    const elapsedMs = Date.now() - t0;
+
+    assert.ok(w.commit);
+    assert.ok(fork.repoId);
+    assert.ok(restore.commit);
+    assert.ok(elapsedMs < 1_500, `repo ops took ${elapsedMs}ms; webhook delivery blocked the critical path`);
+
+    // Confirm /down actually received failed attempts asynchronously.
+    await waitFor(() => deliveriesForPath("/down", t.tenantId).length >= 1, 15_000, "async /down attempt");
+  });
+
+  it("7. strictly isolates repository events per tenant", async () => {
+    const tenantA = await newTenant("isolation-a");
+    const tenantB = await newTenant("isolation-b");
+    const pathA = `/tenant-a-${tenantA.tenantId}`;
+    const pathB = `/tenant-b-${tenantB.tenantId}`;
+
+    await tenantA.req(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}${pathA}`, events: ["repo.checkpoint", "repo.forked", "repo.restored"] },
+      201,
+    );
+    await tenantB.req(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}${pathB}`, events: ["repo.checkpoint", "repo.forked", "repo.restored"] },
+      201,
+    );
+
+    const repoA = await tenantA.req<{ repoId: string; lineage: string; commit: string }>("/v2/repos", "POST", { name: "a-repo" }, 201);
+    await tenantA.req(`/_test/lineage/${repoA.lineage}/coalesce`, "POST", { coalesceMs: 50, maxWaitMs: 150 });
+    await tenantA.req(`/v2/repos/${repoA.repoId}/write`, "POST", { puts: [{ path: "x.txt", content: "1" }] });
+    await tenantA.req(`/v2/repos/${repoA.repoId}/fork`, "POST", { name: "a-fork" }, 201);
+    await tenantA.req(`/v2/repos/${repoA.repoId}/restore`, "POST", { targetCommit: repoA.commit });
+
+    await waitFor(() => deliveriesForPath(pathA, tenantA.tenantId).length >= 3, 15_000, "tenant A deliveries");
+    await new Promise((r) => setTimeout(r, 250));
+
+    assert.equal(deliveriesForPath(pathB).length, 0);
+  });
+
+  it("8. enforces SSRF URL checks on create/patch, production loopback guard, and no redirects", async () => {
+    const t = await newTenant("ssrf-protection");
+    const hook = await t.req<{ id: string }>(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}/redirect`, events: ["repo.forked"] },
+      201,
+    );
+
+    for (const unsafeUrl of [
+      "http://169.254.169.254/latest/meta-data",
+      "http://10.0.0.1/hook",
+      "http://localhost:8080/hook",
+    ]) {
+      const postRes = await t.raw("/v2/webhooks", "POST", { url: unsafeUrl, events: ["repo.forked"] });
+      assert.equal(postRes.status, 400, `POST should reject ${unsafeUrl}`);
+      assert.equal(postRes.body.error.code, "invalid_webhook_url");
+
+      const patchRes = await t.raw(`/v2/webhooks/${hook.id}`, "PATCH", { url: unsafeUrl });
+      assert.equal(patchRes.status, 400, `PATCH should reject ${unsafeUrl}`);
+      assert.equal(patchRes.body.error.code, "invalid_webhook_url");
+    }
+
+    assert.throws(
+      () => assertSafeWebhookUrl("http://127.0.0.1:1234/hook", { CAMELFS_BACKEND: "cloudflare" } as never),
+      (err: unknown) => (err as ApiError)?.code === "invalid_webhook_url",
+    );
+
+    const repo = await t.req<{ repoId: string }>("/v2/repos", "POST", { name: "ssrf-src" }, 201);
+    await t.req(`/v2/repos/${repo.repoId}/fork`, "POST", { name: "ssrf-fork" }, 201);
+
+    await waitFor(() => deliveriesForPath("/redirect", t.tenantId).length >= 1, 15_000, "302 redirect attempt");
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(routeCounters.get("/redirect-target") ?? 0, 0);
+
+    await waitFor(
+      async () => {
+        const list = await t.req<{ webhooks: Array<{ id: string; lastDelivery: { error: string | null; status: number | null } | null }> }>(
+          "/v2/webhooks",
+        );
+        const found = list.webhooks.find((w) => w.id === hook.id);
+        return found?.lastDelivery?.error === "redirect" ? found : null;
+      },
+      15_000,
+      "recorded redirect delivery error",
+    );
+  });
+});
