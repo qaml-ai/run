@@ -571,6 +571,14 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
       ["available", "contextWindow", "cost", "id", "modelId", "provider", "reasoning"]);
     assert.equal((await get("?limit=0")).status, 400);
     assert.equal((await get("?detail=maybe&limit=5")).status, 400);
+    assert.equal((await get("?detail=maybe")).status, 400, "detail is validated without paging too");
+    const compactAll = (await get("?provider=openai&detail=false")).body as View[];
+    assert.ok(Array.isArray(compactAll) && compactAll.length === openai.length);
+    assert.equal(compactAll[0]!.maxTokens, undefined, "detail=false is honoured on the unpaged array");
+    const none = (await get("?q=no-such-model-anywhere&limit=30")).body;
+    assert.deepEqual([none.models, none.total, none.nextCursor], [[], 0, undefined]);
+    const past = (await get("?cursor=99999")).body;
+    assert.deepEqual([past.models.length, past.nextCursor], [0, undefined]);
     const bad = await get("?cursor=abc");
     assert.equal(bad.status, 400);
     assert.equal(bad.body.error.code, "invalid_cursor");

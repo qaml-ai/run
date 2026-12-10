@@ -591,6 +591,15 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.deepEqual(luna.models.map((m: { id: string }) => m.id), ["azure/gpt-6-luna"]);
   assert.equal(luna.total, 1);
   assert.equal(luna.nextCursor, undefined);
+  const byDefault = await callTenantTool("list_models", {});
+  assert.ok(byDefault.rawText.length < 8_000, `list_models({}) reply is ${byDefault.rawText.length} chars`);
+  assert.ok(byDefault.rawText.startsWith('{"defaultModel"'), "metadata comes before the models");
+  assert.ok(byDefault.json().models.every((m: { available: boolean }) => m.available));
+  assert.ok((await callTenantTool("list_models", { reasoning: false, limit: 100 })).json().models
+    .every((m: { reasoning: boolean }) => !m.reasoning));
+  const badCursor = await callTenantTool("list_models", { cursor: "nope" });
+  assert.equal(badCursor.isError, true);
+  assert.match(badCursor.rawText, /invalid_cursor|Invalid pagination cursor/);
   const detailed = (await callTenantTool("list_models", { available: false, query: "gpt-6-luna", provider: "azure", detail: true })).json();
   assert.equal(typeof detailed.models[0].maxTokens, "number", "detail: true returns the full object");
   assert.ok(Array.isArray(detailed.models[0].input));
