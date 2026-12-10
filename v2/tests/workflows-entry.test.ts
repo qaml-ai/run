@@ -22,7 +22,8 @@ import { fileURLToPath } from "node:url";
 import type { CodemodeRemote } from "@earendil-works/pi-codemode/portable";
 import { CamelRun } from "../sdk/src/index.ts";
 import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
-import { executeAgentWorkflow, type WorkflowHostCallbacks } from "../worker/src/workflows.ts";
+import { executeAgentWorkflow, type WorkflowHostCallbacks, type WorkflowRecord } from "../worker/src/workflows.ts";
+import { workflowEntryView } from "../worker/src/lib/workflow-host.ts";
 import { lintWorkflowCode, wfMethodFixHint } from "../worker/src/lib/workflow-validate.ts";
 
 // ---------------------------------------------------------------------------
@@ -218,6 +219,43 @@ describe("workflow validate lint", () => {
     assert.deepEqual(lint.definitions, ["classifier"]);
     assert.deepEqual(lint.methods, ["map", "run", "step"]);
     assert.equal(wfMethodFixHint("totallyUnknown").startsWith("use one of wf.run"), true);
+  });
+});
+
+describe("workflowEntryView hint encoding", () => {
+  const baseRecord = (status: WorkflowRecord["status"]): WorkflowRecord => ({
+    workflowId: "wf_enc1",
+    scope: "wf:wf_enc1",
+    status,
+    result: null,
+    output: null,
+    logs: [],
+    stepsExecuted: 0,
+    cachedSteps: 0,
+    error: null,
+    startedAt: 1,
+    endedAt: null,
+    resumeCount: 0,
+    resumedAt: null,
+  });
+
+  it("encodes taskId and agentKey path segments in running and idle REST hints", () => {
+    const agentKey = "org:team/bot?v=1#frag";
+    const running = workflowEntryView(agentKey, baseRecord("running"), { cursor: 0 }, 0);
+    assert.equal(running.taskId, `workflow:${agentKey}:wf_enc1`);
+    const runningPath = String(running.hint).match(/GET (\S+)/)?.[1];
+    assert.ok(runningPath, String(running.hint));
+    const runningUrl = new URL(`https://example.test${runningPath}`);
+    assert.equal(runningUrl.pathname, `/v2/workflows/${encodeURIComponent(String(running.taskId))}`);
+    assert.equal(decodeURIComponent(runningUrl.pathname.slice("/v2/workflows/".length)), String(running.taskId));
+    assert.equal(runningUrl.searchParams.get("cursor"), "<cursor>");
+    assert.equal(runningUrl.searchParams.get("waitSeconds"), "45");
+
+    const idle = workflowEntryView(agentKey, baseRecord("idle"), { cursor: 0 }, 0);
+    const idlePath = String(idle.hint).match(/POST (\S+)/)?.[1];
+    assert.ok(idlePath, String(idle.hint));
+    const idleUrl = new URL(`https://example.test${idlePath}`);
+    assert.equal(idleUrl.pathname, `/v2/agents/${encodeURIComponent(agentKey)}/workflows/wf_enc1/resume`);
   });
 });
 
@@ -605,5 +643,32 @@ describe("/v2/workflows (workerd)", { timeout: 240_000 }, () => {
     await new Promise((r) => setTimeout(r, 1_500));
     const runs = (await peek(agentId)).runs.filter((r) => r.idempotency_key === `wfwake:${workflowId}`);
     assert.equal(runs.length, 1);
+  });
+
+  it("URL-encodes agent keys with ':' in workflowEntryView idle resume hints", async () => {
+    const colonKey = "team:wf-colon";
+    const put = await api("PUT", `/v2/agents/${encodeURIComponent(colonKey)}`, { model: "mock/echo", builtins: [] });
+    assert.ok([200, 201].includes(put.status), put.text);
+    const started = await api("POST", `/v2/agents/${encodeURIComponent(colonKey)}/workflows`, {
+      wait: false,
+      budgetUsd: 0.0015,
+      code: "const w = { config: { model: 'mock/echo', builtins: [] } }; await wf.run(w, '[COST:0.002] one'); return (await wf.run(w, '[COST:0.002] two')).text;",
+    });
+    assert.equal(started.status, 202, started.text);
+    const taskId = `workflow:${colonKey}:${started.json.workflowId}`;
+    const idle = await waitFor("idle workflow", async () => {
+      const r = await api("GET", `/v2/workflows/${encodeURIComponent(taskId)}`);
+      return r.json.status === "idle" ? r : null;
+    });
+    const resumePath = String(idle.json.hint).match(/POST (\/v2\/agents\/\S+\/resume)/)?.[1];
+    assert.ok(resumePath, idle.text);
+    assert.ok(resumePath.includes("team%3Awf-colon"), resumePath);
+    const resumed = await api("POST", resumePath, { budgetUsd: 1 });
+    assert.equal(resumed.status, 200, resumed.text);
+    const done = await waitFor("resumed workflow completed", async () => {
+      const r = await api("GET", `/v2/workflows/${encodeURIComponent(taskId)}`);
+      return r.json.status === "completed" ? r : null;
+    });
+    assert.equal(done.json.status, "completed");
   });
 });
