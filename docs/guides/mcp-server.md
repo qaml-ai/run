@@ -63,3 +63,20 @@ connector, with the agent's URL. Cursor and other clients configured with JSON:
   inputs aside.
 - **Errors** (a failed run, a spend limit, a model error, a refused request)
   come back as tool errors carrying the runtime's message.
+
+## Hosted MCP eval tools (v2)
+
+The tenant Hosted MCP server (`https://run.camelai.com/mcp` and `/v2/mcp`) exposes camelRun v2 evals and offline A/B
+tests with the same scope checks (`agent:read`, `agent:run`, and `agent:admin` when copying an agent) and code-grader
+`env` redaction (`"***"`) as `/v2/evals`:
+
+- `eval_set_upsert` (`PUT /v2/evals/sets/:slug`, `agent:run`): create or update a versioned eval set.
+- `eval_set_get` (`GET /v2/evals/sets/:slug` or `GET /v2/evals/sets`, `agent:read`): read a set (`version?`, `limit?`, `cursor?`) or omit `slug` to list sets.
+- `eval_run_start` (`POST /v2/evals/runs`, `agent:run`, plus `agent:admin` for `agent` variants): run 1–5 variants with a required `budget: { maxSpendUsd }`.
+- `eval_run_get` (`GET /v2/evals/runs/:id`, `agent:read`): poll run status (`results: false` while running), read `summary`, `comparison`, and page `results` with `resultsLimit` / `resultsCursor`.
+- `eval_runs_list` (`GET /v2/evals/runs`, `agent:read`): list runs newest first (`evalSet?`, `limit?`, `cursor?`).
+- `eval_run_cancel` (`POST /v2/evals/runs/:id/cancel`, `agent:run`): cancel an active run while keeping finished trials.
+- `eval_compare` (`POST /v2/evals/compare`, `agent:read`): compare one variant from each of two runs on the same eval set version (`limit?`, `cursor?` for disagreements).
+
+All replies stay under 40 KB with cursors, `summary`, and `comparison` first, clipped excerpts/explanations, and
+`truncated` pointing to the REST endpoints for full records. See [Evals and offline A/B tests](../../v2/docs/EVALS.md).

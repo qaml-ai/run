@@ -1,0 +1,691 @@
+/**
+ * Hosted MCP's evals and offline A/B testing tools (`eval_set_upsert`, `eval_set_get`, `eval_run_start`,
+ * `eval_run_get`, `eval_runs_list`, `eval_run_cancel`, `eval_compare`): a thin adapter over the `/v2/evals` core in
+ * `evals/routes.ts` and `evals/store.ts`.
+ *
+ * Validation, grading, scope checks (`agent:read`, `agent:run`, and `agent:admin` for `agent` variants), and
+ * code-grader `env` redaction/restoration all run in the core. Every MCP reply is bounded to 40 KB of pretty-printed
+ * JSON (`MAX_RUN_REPLY_BYTES`), with identifiers, cursors, summary, and comparison before paged items.
+ */
+import { z } from "zod";
+import {
+  cancelEvalRunForTenant,
+  compareEvalRunsForTenant,
+  createEvalRun,
+  getEvalRunForTenant,
+  getEvalSetForTenant,
+  listEvalRunsForTenant,
+  listEvalSetsForTenant,
+  upsertEvalSet,
+} from "./evals/routes.ts";
+import {
+  EVAL_MAX_CASES,
+  EVAL_MAX_CONCURRENCY,
+  EVAL_MAX_TRIALS,
+  EVAL_MAX_VARIANTS,
+  EVAL_RESULTS_PAGE_MAX,
+  type CaseResult,
+  type EvalComparison,
+  type EvalRunView,
+  type EvalSet,
+  type EvalSetSummary,
+} from "./evals/types.ts";
+import { apiError } from "./lib/error-codes.ts";
+import { MAX_RUN_REPLY_BYTES } from "./run-poll.ts";
+import type { AuthContext, Env } from "./types.ts";
+
+export const MAX_EVAL_REPLY_BYTES = MAX_RUN_REPLY_BYTES;
+export const MCP_EXCERPT_CHARS = 300;
+export const MCP_EXPLANATION_CHARS = 240;
+export const MCP_ERROR_CHARS = 300;
+export const MCP_RESULTS_DEFAULT_LIMIT = 25;
+export const MCP_RUNS_LIST_DEFAULT_LIMIT = 20;
+
+export const EVALS_MCP_INSTRUCTIONS =
+  "- Evals & A/B tests: eval_set_upsert creates/versions a case set (eval_set_get reads or lists sets); eval_run_start runs 1-5 variants against it within a required budget { maxSpendUsd }; poll eval_run_get({ id, results: false }) until terminal, then page results or call eval_compare / eval_runs_list / eval_run_cancel.";
+
+export const EVALS_MCP_DOC = `# Evals and Offline A/B Tests
+
+Tools: eval_set_upsert, eval_set_get, eval_run_start, eval_run_get, eval_runs_list, eval_run_cancel, eval_compare.
+- eval_set_upsert({ slug, name?, description?, defaults?, cases }): creates or updates a versioned eval set (same content keeps version). Code-grader env values are redacted as "***" on read; sending "***" back keeps the saved value (same case, grader id, command and cwd).
+- eval_set_get({ slug?, version?, limit?, cursor? }): reads a set (paged) or lists all sets when slug is omitted.
+- eval_run_start({ evalSet, version?, variants, trials?, budget: { maxSpendUsd }, maxConcurrency?, trialSpendLimitUsd?, trialTimeoutSeconds?, label? }): starts 1-5 variants (inline config or existing agent + overrides; agent variants require agent:admin).
+- eval_run_get({ id, results?, resultsLimit?, resultsCursor? }): returns status, spend, summary, comparison and paged trial results. Pass results: false while polling.
+- eval_runs_list({ evalSet?, limit?, cursor? }), eval_run_cancel({ id }), eval_compare({ runs, variants?, limit?, cursor? }).
+- Replies are capped at 40 KB (cursor, summary and comparison first; excerpts/explanations clipped and results paged). Full records are on GET /v2/evals/*.`;
+
+const utf8 = new TextEncoder();
+const prettyBytes = (value: unknown): number => utf8.encode(JSON.stringify(value, null, 2)).byteLength;
+const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
+const headOf = (s: string, n: number): string => (n > 0 && isHighSurrogate(s.charCodeAt(n - 1)) ? s.slice(0, n - 1) : s.slice(0, n));
+
+function clipText(s: string, max: number): { text: string; clipped: boolean } {
+  if (s.length <= max) return { text: s, clipped: false };
+  if (max <= 1) return { text: headOf(s, max), clipped: true };
+  return { text: `${headOf(s, max - 1)}…`, clipped: true };
+}
+
+function pickDefined<T extends Record<string, unknown>>(obj: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v;
+  return out as { [K in keyof T]?: Exclude<T[K], undefined> };
+}
+
+function parseOffsetCursor(raw: string | undefined): number {
+  if (raw === undefined || raw === "") return 0;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) throw apiError("invalid_request", "Invalid cursor");
+  const n = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(n) || n < 0) throw apiError("invalid_request", "Invalid cursor");
+  return n;
+}
+
+/** Binary-searches the largest prefix length in `[minKeep..items.length]` where `fits(k)` holds (or `minKeep`). */
+function fitPrefix<T>(items: readonly T[], minKeep: number, fits: (k: number) => boolean): number {
+  if (items.length <= minKeep || fits(items.length)) return items.length;
+  let lo = minKeep;
+  let hi = items.length - 1;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fits(mid)) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+function compactError(
+  err: { code: string; message: string } | null | undefined,
+  maxChars = MCP_ERROR_CHARS,
+): { value: { code: string; message: string } | null | undefined; clipped: boolean } {
+  if (!err) return { value: err, clipped: false };
+  const clipped = clipText(err.message, maxChars);
+  return { value: clipped.clipped ? { code: err.code, message: clipped.text } : err, clipped: clipped.clipped };
+}
+
+function compactCaseResult(
+  r: CaseResult,
+  runId: string,
+  notes: Record<string, string>,
+): CaseResult {
+  let outputExcerpt = r.outputExcerpt;
+  if (typeof outputExcerpt === "string") {
+    const c = clipText(outputExcerpt, MCP_EXCERPT_CHARS);
+    if (c.clipped) {
+      outputExcerpt = c.text;
+      notes.outputExcerpt = `clipped to ${MCP_EXCERPT_CHARS} characters; GET /v2/evals/runs/${runId} has full excerpts`;
+    }
+  }
+  let changedGraders = false;
+  const graders = r.graders.map((g) => {
+    if (typeof g.explanation !== "string") return g;
+    const c = clipText(g.explanation, MCP_EXPLANATION_CHARS);
+    if (!c.clipped) return g;
+    changedGraders = true;
+    notes.graders = `explanations clipped to ${MCP_EXPLANATION_CHARS} characters; GET /v2/evals/runs/${runId} has full results`;
+    return { ...g, explanation: c.text };
+  });
+  const err = compactError(r.error);
+  if (err.clipped) {
+    notes.error = `clipped to ${MCP_ERROR_CHARS} characters; GET /v2/evals/runs/${runId} has full errors`;
+  }
+  if (outputExcerpt === r.outputExcerpt && !changedGraders && !err.clipped) return r;
+  return {
+    ...r,
+    outputExcerpt,
+    graders,
+    ...(r.error !== undefined ? { error: err.value } : {}),
+  };
+}
+
+/**
+ * Bounds an `EvalRunView` for Hosted MCP to `maxBytes` (default 40 KB) of pretty-printed JSON. Fixed status/cursor
+ * fields, `summary`, and `comparison` precede `results`. Compacts excerpts/explanations/errors, then pages `results`
+ * (keeping at least 1 result when present so `resultsNextCursor` advances), then trims `comparison` disagreements if
+ * still oversized, and finally strips excerpt/explanation from a lone oversized result.
+ */
+export function boundEvalRunReply(
+  run: EvalRunView,
+  opts: { includeResults?: boolean; startOffset?: number; maxBytes?: number; hint?: string } = {},
+): Record<string, unknown> {
+  const includeResults = opts.includeResults ?? (run.results !== undefined);
+  const startOffset = opts.startOffset ?? 0;
+  const maxBytes = opts.maxBytes ?? MAX_EVAL_REPLY_BYTES;
+  const notes: Record<string, string> = {};
+
+  const runErr = compactError(run.error);
+  if (runErr.clipped) {
+    notes.error = `clipped to ${MCP_ERROR_CHARS} characters; GET /v2/evals/runs/${run.id} has full errors`;
+  }
+  const inFlight = run.status === "queued" || run.status === "running";
+  const hint = opts.hint ?? (inFlight
+    ? `Eval run is ${run.status}. Poll eval_run_get({ id: "${run.id}", results: false }) until terminal.`
+    : undefined);
+
+  const rawResults = includeResults ? (run.results ?? []) : [];
+  const compactedResults = includeResults ? rawResults.map((r) => compactCaseResult(r, run.id, notes)) : [];
+
+  const assemble = (
+    keptResults: CaseResult[],
+    nextCursor: string | null,
+    comparison: unknown,
+    extraNotes: Record<string, string>,
+  ): Record<string, unknown> => {
+    const mergedNotes = { ...notes, ...extraNotes };
+    return {
+      id: run.id,
+      evalSet: run.evalSet,
+      evalSetVersion: run.evalSetVersion,
+      status: run.status,
+      ...(run.cancelling ? { cancelling: true } : {}),
+      partial: run.partial,
+      ...(includeResults ? { resultsNextCursor: nextCursor } : {}),
+      ...(hint !== undefined ? { hint } : {}),
+      ...(Object.keys(mergedNotes).length ? { truncated: mergedNotes } : {}),
+      label: run.label,
+      trials: run.trials,
+      maxConcurrency: run.maxConcurrency,
+      budget: run.budget,
+      spend: run.spend,
+      variants: run.variants,
+      createdAt: run.createdAt,
+      endedAt: run.endedAt,
+      error: runErr.value ?? null,
+      summary: run.summary,
+      comparison,
+      ...(includeResults ? { results: keptResults } : {}),
+    };
+  };
+
+  let keptResults = compactedResults;
+  let nextCursor: string | null = includeResults ? (run.resultsNextCursor ?? null) : null;
+  let comparisonVal: unknown = run.comparison;
+  const extraNotes: Record<string, string> = {};
+
+  const resultsCursorFor = (n: number): { cursor: string | null; note?: string } => {
+    if (n < compactedResults.length) {
+      const c = String(startOffset + n);
+      return {
+        cursor: c,
+        note: `kept ${n} of ${compactedResults.length} results in this page (40 KB cap); pass resultsCursor: "${c}" for more`,
+      };
+    }
+    return { cursor: run.resultsNextCursor ?? null };
+  };
+
+  if (prettyBytes(assemble(keptResults, nextCursor, comparisonVal, extraNotes)) > maxBytes) {
+    if (includeResults && compactedResults.length > 1) {
+      const k = fitPrefix(compactedResults, 1, (n) => {
+        const { cursor, note } = resultsCursorFor(n);
+        return prettyBytes(assemble(compactedResults.slice(0, n), cursor, comparisonVal, note ? { results: note } : {})) <= maxBytes;
+      });
+      const { cursor, note } = resultsCursorFor(k);
+      keptResults = compactedResults.slice(0, k);
+      nextCursor = cursor;
+      if (note) extraNotes.results = note;
+    }
+
+    if (prettyBytes(assemble(keptResults, nextCursor, comparisonVal, extraNotes)) > maxBytes && run.comparison &&
+        (run.comparison.disagreements.length > 0 || run.comparison.ungradedCases.length > 0)) {
+      const cmp = run.comparison;
+      const makeCmp = (disagreements: EvalComparison["disagreements"], ungradedCases: string[]) => ({
+        baseline: cmp.baseline,
+        deltas: cmp.deltas,
+        disagreementCount: cmp.disagreements.length,
+        ungradedCaseCount: cmp.ungradedCases.length,
+        disagreements,
+        ungradedCases,
+      });
+      const cmpNote = (dCount: number, uCount: number) =>
+        `kept ${dCount} of ${cmp.disagreements.length} disagreements` +
+        (uCount < cmp.ungradedCases.length ? ` and ${uCount} of ${cmp.ungradedCases.length} ungradedCases` : "") +
+        `; use eval_compare or GET /v2/evals/runs/${run.id}/comparison for the full comparison`;
+
+      const dKeep = fitPrefix(cmp.disagreements, 0, (d) =>
+        prettyBytes(assemble(
+          keptResults,
+          nextCursor,
+          makeCmp(cmp.disagreements.slice(0, d), cmp.ungradedCases),
+          { ...extraNotes, comparison: cmpNote(d, cmp.ungradedCases.length) },
+        )) <= maxBytes,
+      );
+      let uKeep = cmp.ungradedCases.length;
+      if (dKeep === 0 && uKeep > 0 && prettyBytes(assemble(
+        keptResults,
+        nextCursor,
+        makeCmp([], cmp.ungradedCases),
+        { ...extraNotes, comparison: cmpNote(0, cmp.ungradedCases.length) },
+      )) > maxBytes) {
+        uKeep = fitPrefix(cmp.ungradedCases, 0, (u) =>
+          prettyBytes(assemble(
+            keptResults,
+            nextCursor,
+            makeCmp([], cmp.ungradedCases.slice(0, u)),
+            { ...extraNotes, comparison: cmpNote(0, u) },
+          )) <= maxBytes,
+        );
+      }
+      if (dKeep < cmp.disagreements.length || uKeep < cmp.ungradedCases.length) {
+        comparisonVal = makeCmp(cmp.disagreements.slice(0, dKeep), cmp.ungradedCases.slice(0, uKeep));
+        extraNotes.comparison = cmpNote(dKeep, uKeep);
+      }
+    }
+
+    if (prettyBytes(assemble(keptResults, nextCursor, comparisonVal, extraNotes)) > maxBytes && keptResults.length === 1) {
+      const only = keptResults[0]!;
+      keptResults = [{
+        ...only,
+        outputExcerpt: null,
+        graders: only.graders.map(({ explanation: _e, ...g }) => g),
+      }];
+      notes.outputExcerpt = `omitted (40 KB cap); GET /v2/evals/runs/${run.id} has full excerpts`;
+      if (only.graders.some((g) => g.explanation !== undefined)) {
+        notes.graders = `explanations omitted (40 KB cap); GET /v2/evals/runs/${run.id} has full results`;
+      }
+    }
+  }
+
+  return assemble(keptResults, nextCursor, comparisonVal, extraNotes);
+}
+
+/** Bounds `eval_runs_list` to `maxBytes` (default 40 KB) with `nextCursor` first and compact comparisons. */
+export function boundEvalRunsListReply(
+  page: { runs: EvalRunView[]; nextCursor: string | null },
+  maxBytes = MAX_EVAL_REPLY_BYTES,
+): Record<string, unknown> {
+  const notes: Record<string, string> = {};
+  const compactRuns = page.runs.map((r) => {
+    const { results: _res, resultsNextCursor: _nc, ...rest } = r;
+    const err = compactError(r.error);
+    if (err.clipped) notes.error = `clipped to ${MCP_ERROR_CHARS} characters; GET /v2/evals/runs/<id> has full errors`;
+    const comparison = r.comparison
+      ? {
+          baseline: r.comparison.baseline,
+          deltas: r.comparison.deltas,
+          disagreementCount: r.comparison.disagreements.length,
+          ungradedCaseCount: r.comparison.ungradedCases.length,
+        }
+      : null;
+    return { ...rest, error: err.value ?? null, comparison };
+  });
+
+  const assemble = (runs: typeof compactRuns, nextCursor: string | null, extra?: string): Record<string, unknown> => {
+    const merged = extra ? { ...notes, runs: extra } : notes;
+    return {
+      nextCursor,
+      ...(Object.keys(merged).length ? { truncated: merged } : {}),
+      runs,
+    };
+  };
+
+  if (prettyBytes(assemble(compactRuns, page.nextCursor)) <= maxBytes || compactRuns.length <= 1) {
+    return assemble(compactRuns, page.nextCursor);
+  }
+  const k = fitPrefix(compactRuns, 1, (n) => {
+    const kept = compactRuns.slice(0, n);
+    const last = kept[kept.length - 1]!;
+    const cursor = `${last.createdAt}:${last.id}`;
+    return prettyBytes(assemble(kept, cursor, `kept ${n} of ${compactRuns.length} runs (40 KB cap); pass cursor: "${cursor}" for more`)) <= maxBytes;
+  });
+  const kept = compactRuns.slice(0, k);
+  const last = kept[kept.length - 1]!;
+  const cursor = k < compactRuns.length ? `${last.createdAt}:${last.id}` : page.nextCursor;
+  const note = k < compactRuns.length ? `kept ${k} of ${compactRuns.length} runs (40 KB cap); pass cursor: "${cursor}" for more` : undefined;
+  return assemble(kept, cursor, note);
+}
+
+/** Bounds `eval_compare` to `maxBytes` (default 40 KB) with `baseline`, `nextCursor`, and `deltas` first. */
+export function boundEvalCompareReply(
+  cmp: EvalComparison,
+  opts: { offset?: number; limit?: number; maxBytes?: number } = {},
+): Record<string, unknown> {
+  const offset = opts.offset ?? 0;
+  const maxBytes = opts.maxBytes ?? MAX_EVAL_REPLY_BYTES;
+  const sliced = opts.limit !== undefined
+    ? cmp.disagreements.slice(offset, offset + opts.limit)
+    : cmp.disagreements.slice(offset);
+
+  const assemble = (
+    disagreements: EvalComparison["disagreements"],
+    ungradedCases: string[],
+    nextCursor: string | null,
+    truncated: Record<string, string>,
+  ): Record<string, unknown> => ({
+    baseline: cmp.baseline,
+    nextCursor,
+    disagreementCount: cmp.disagreements.length,
+    ungradedCaseCount: cmp.ungradedCases.length,
+    ...(Object.keys(truncated).length ? { truncated } : {}),
+    deltas: cmp.deltas,
+    disagreements,
+    ungradedCases,
+  });
+
+  const cursorFor = (n: number): string | null =>
+    (offset + n < cmp.disagreements.length ? String(offset + n) : null);
+
+  const initialCursor = cursorFor(sliced.length);
+  if (prettyBytes(assemble(sliced, cmp.ungradedCases, initialCursor, {})) <= maxBytes) {
+    return assemble(sliced, cmp.ungradedCases, initialCursor, {});
+  }
+
+  const notes: Record<string, string> = {};
+  let keptDisagreements = sliced;
+  if (sliced.length > 1) {
+    const k = fitPrefix(sliced, 1, (n) => {
+      const c = cursorFor(n);
+      const note = `kept ${n} of ${cmp.disagreements.length} disagreements (40 KB cap); pass cursor: "${c}" for more`;
+      return prettyBytes(assemble(sliced.slice(0, n), cmp.ungradedCases, c, { disagreements: note })) <= maxBytes;
+    });
+    keptDisagreements = sliced.slice(0, k);
+    if (k < sliced.length) {
+      notes.disagreements = `kept ${k} of ${cmp.disagreements.length} disagreements (40 KB cap); pass cursor: "${cursorFor(k)}" for more`;
+    }
+  }
+  let keptUngraded = cmp.ungradedCases;
+  const cursor = cursorFor(keptDisagreements.length);
+  if (prettyBytes(assemble(keptDisagreements, keptUngraded, cursor, notes)) > maxBytes && keptUngraded.length > 0) {
+    const u = fitPrefix(keptUngraded, 0, (n) => {
+      const nMap = {
+        ...notes,
+        ungradedCases: `kept ${n} of ${cmp.ungradedCases.length} ungradedCases (40 KB cap); POST /v2/evals/compare has the full list`,
+      };
+      return prettyBytes(assemble(keptDisagreements, keptUngraded.slice(0, n), cursor, nMap)) <= maxBytes;
+    });
+    keptUngraded = keptUngraded.slice(0, u);
+    notes.ungradedCases = `kept ${u} of ${cmp.ungradedCases.length} ungradedCases (40 KB cap); POST /v2/evals/compare has the full list`;
+  }
+  return assemble(keptDisagreements, keptUngraded, cursor, notes);
+}
+
+/** Bounds a single `EvalSet` reply (`eval_set_upsert` / `eval_set_get`) to `maxBytes` (default 40 KB) with case paging. */
+export function boundEvalSetReply(
+  set: EvalSet,
+  opts: { created?: boolean; offset?: number; limit?: number; maxBytes?: number } = {},
+): Record<string, unknown> {
+  const offset = opts.offset ?? 0;
+  const maxBytes = opts.maxBytes ?? MAX_EVAL_REPLY_BYTES;
+  const sliced = opts.limit !== undefined ? set.cases.slice(offset, offset + opts.limit) : set.cases.slice(offset);
+  const cursorFor = (n: number): string | null => (offset + n < set.cases.length ? String(offset + n) : null);
+
+  const assemble = (
+    cases: EvalSet["cases"],
+    nextCursor: string | null,
+    truncated: Record<string, string>,
+    defaults: unknown = set.defaults,
+  ): Record<string, unknown> => ({
+    slug: set.slug,
+    version: set.version,
+    ...(opts.created !== undefined ? { created: opts.created } : {}),
+    caseCount: set.cases.length,
+    nextCursor,
+    ...(Object.keys(truncated).length ? { truncated } : {}),
+    name: set.name,
+    description: set.description,
+    contentHash: set.contentHash,
+    createdAt: set.createdAt,
+    updatedAt: set.updatedAt,
+    defaults,
+    cases,
+  });
+
+  const initialCursor = cursorFor(sliced.length);
+  if (prettyBytes(assemble(sliced, initialCursor, {})) <= maxBytes) {
+    return assemble(sliced, initialCursor, {});
+  }
+
+  const notes: Record<string, string> = {};
+  let kept = sliced;
+  if (sliced.length > 1) {
+    const k = fitPrefix(sliced, 1, (n) => {
+      const c = cursorFor(n);
+      const note = `kept ${n} of ${set.cases.length} cases starting at ${offset} (40 KB cap); pass cursor: "${c}" to eval_set_get for more`;
+      return prettyBytes(assemble(sliced.slice(0, n), c, { cases: note })) <= maxBytes;
+    });
+    kept = sliced.slice(0, k);
+    if (k < sliced.length) {
+      notes.cases = `kept ${k} of ${set.cases.length} cases starting at ${offset} (40 KB cap); pass cursor: "${cursorFor(k)}" to eval_set_get for more`;
+    }
+  }
+  const cursor = cursorFor(kept.length);
+  let defaultsVal: unknown = set.defaults;
+
+  if (prettyBytes(assemble(kept, cursor, notes, defaultsVal)) > maxBytes && kept.length === 1) {
+    const only = kept[0]!;
+    notes.cases = `case '${only.id}' exceeded 40 KB cap; GET /v2/evals/sets/${set.slug}?version=${set.version} has the full case`;
+    let c: EvalSet["cases"][number] = { ...only, input: { ...only.input } };
+    const fits = (cand: EvalSet["cases"][number], defs: unknown = defaultsVal) =>
+      prettyBytes(assemble([cand], cursor, notes, defs)) <= maxBytes;
+
+    if (!fits(c) && c.expected !== undefined) {
+      const { expected: _e, ...withoutExpected } = c;
+      c = withoutExpected;
+    }
+    if (!fits(c) && c.graders !== undefined && !fits({ ...c, input: { prompt: clipText(c.input.prompt, 200).text } })) {
+      const { graders: _g, ...withoutGraders } = c;
+      c = withoutGraders;
+    }
+    if (!fits(c) && c.input.prompt.length > 200) {
+      const prompt = c.input.prompt;
+      let lo = 0;
+      let hi = prompt.length;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        const clipped = clipText(prompt, mid).text;
+        if (fits({ ...c, input: { prompt: clipped } })) lo = mid;
+        else hi = mid - 1;
+      }
+      c = { ...c, input: { prompt: clipText(prompt, lo).text } };
+    }
+    if (!fits(c) && c.graders !== undefined) {
+      const { graders: _g, ...withoutGraders } = c;
+      c = withoutGraders;
+    }
+    if (!fits(c)) {
+      defaultsVal = { graderCount: set.defaults.graders.length };
+      notes.defaults = `omitted (40 KB cap); GET /v2/evals/sets/${set.slug}?version=${set.version} has defaults`;
+    }
+    kept = [c];
+  }
+  return assemble(kept, cursor, notes, defaultsVal);
+}
+
+/** Bounds `eval_set_get` (list mode, without `slug`) to `maxBytes` (default 40 KB). */
+export function boundEvalSetsListReply(
+  sets: EvalSetSummary[],
+  opts: { offset?: number; limit?: number; maxBytes?: number } = {},
+): Record<string, unknown> {
+  const offset = opts.offset ?? 0;
+  const maxBytes = opts.maxBytes ?? MAX_EVAL_REPLY_BYTES;
+  const sliced = opts.limit !== undefined ? sets.slice(offset, offset + opts.limit) : sets.slice(offset);
+  const cursorFor = (n: number): string | null => (offset + n < sets.length ? String(offset + n) : null);
+
+  const assemble = (items: EvalSetSummary[], nextCursor: string | null, note?: string): Record<string, unknown> => ({
+    nextCursor,
+    total: sets.length,
+    ...(note ? { truncated: { sets: note } } : {}),
+    sets: items,
+  });
+
+  const initialCursor = cursorFor(sliced.length);
+  if (prettyBytes(assemble(sliced, initialCursor)) <= maxBytes || sliced.length <= 1) {
+    return assemble(sliced, initialCursor);
+  }
+  const k = fitPrefix(sliced, 1, (n) => {
+    const c = cursorFor(n);
+    return prettyBytes(assemble(sliced.slice(0, n), c, `kept ${n} of ${sets.length} sets (40 KB cap); pass cursor: "${c}" for more`)) <= maxBytes;
+  });
+  const cursor = cursorFor(k);
+  const note = k < sliced.length ? `kept ${k} of ${sets.length} sets (40 KB cap); pass cursor: "${cursor}" for more` : undefined;
+  return assemble(sliced.slice(0, k), cursor, note);
+}
+
+type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean; idempotentHint?: boolean };
+type RegisterFn = <S extends z.ZodRawShape>(
+  name: string,
+  title: string,
+  description: string,
+  inputSchema: S,
+  annotations: ToolAnn,
+  handler: (args: z.infer<z.ZodObject<S>>) => Promise<unknown>,
+  options: { scope: string | readonly string[]; skipCap?: boolean },
+) => void;
+
+export interface EvalToolDeps {
+  env: Env;
+  auth: AuthContext;
+  register: RegisterFn;
+}
+
+export function registerEvalTools(d: EvalToolDeps): void {
+  const tenantId = d.auth.tenantId;
+  const readAnn: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+
+  d.register("eval_set_upsert", "Upsert eval set",
+    'Create or update a versioned eval set by slug (same content keeps the version; changes bump it). Code-grader env values read back as "***"; sending "***" back keeps the saved value (same case, grader id, command and cwd).',
+    {
+      slug: z.string().min(1).max(100).describe("Eval set slug (1-100 of [A-Za-z0-9._-], starting with a letter or digit)"),
+      name: z.string().nullable().optional().describe("Optional display name"),
+      description: z.string().nullable().optional().describe("Optional short description"),
+      defaults: z.looseObject({
+        graders: z.array(z.record(z.string(), z.unknown())).optional().describe("Default graders for cases without their own"),
+      }).optional().describe("Optional set-level defaults"),
+      cases: z.array(z.looseObject({
+        id: z.string().min(1).describe("Case ID (1-128 of [A-Za-z0-9_.-], unique in the set)"),
+        input: z.looseObject({ prompt: z.string().min(1) }).describe("Case input { prompt }"),
+        expected: z.looseObject({
+          text: z.string().optional(),
+          output: z.unknown().optional(),
+        }).optional().describe("Optional expected text / structured output"),
+        graders: z.array(z.record(z.string(), z.unknown())).optional().describe("Case graders (replaces defaults.graders when set)"),
+        tags: z.array(z.string()).optional().describe("Optional tags (up to 20)"),
+      })).min(1).max(EVAL_MAX_CASES).describe(`Eval cases (1-${EVAL_MAX_CASES})`),
+    },
+    { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true },
+    async ({ slug, name, description, defaults, cases }) => {
+      const { set, created } = await upsertEvalSet(d.env, tenantId, slug.trim(), pickDefined({ name, description, defaults, cases }));
+      return boundEvalSetReply(set, { created });
+    },
+    { scope: "agent:run" });
+
+  d.register("eval_set_get", "Get or list eval sets",
+    "Read a versioned eval set by slug (and optional version) with paged cases, or omit slug to list all eval sets.",
+    {
+      slug: z.string().min(1).max(100).optional().describe("Eval set slug (omit to list all eval sets)"),
+      version: z.number().int().min(1).optional().describe("Optional set version (requires slug; default: latest)"),
+      limit: z.number().int().min(1).max(EVAL_MAX_CASES).optional().describe(`Max cases (or sets when listing) per page (1-${EVAL_MAX_CASES})`),
+      cursor: z.string().min(1).optional().describe("Pagination cursor (nextCursor from a previous reply)"),
+    },
+    readAnn,
+    async ({ slug, version, limit, cursor }) => {
+      const offset = parseOffsetCursor(cursor);
+      if (slug === undefined) {
+        if (version !== undefined) throw apiError("invalid_request", "`version` requires `slug`");
+        const { sets } = await listEvalSetsForTenant(d.env, tenantId);
+        return boundEvalSetsListReply(sets, { offset, limit });
+      }
+      const set = await getEvalSetForTenant(d.env, tenantId, slug.trim(), version);
+      return boundEvalSetReply(set, { offset, limit });
+    },
+    { scope: "agent:read" });
+
+  d.register("eval_run_start", "Start eval run",
+    `Start an eval or offline A/B test run over an eval set with 1-${EVAL_MAX_VARIANTS} variants and a required budget { maxSpendUsd }. Variants can use an inline config or copy an existing agent (agent variants require agent:admin). Poll eval_run_get until terminal.`,
+    {
+      evalSet: z.string().min(1).max(100).describe("Eval set slug"),
+      version: z.number().int().min(1).optional().describe("Eval set version to run (default: latest)"),
+      variants: z.array(z.looseObject({
+        name: z.string().min(1).max(64).describe("Variant name (1-64 of [A-Za-z0-9._-])"),
+        agent: z.string().min(1).optional().describe("Existing agent key or id to copy config from (requires agent:admin)"),
+        overrides: z.record(z.string(), z.unknown()).optional().describe("Config overrides when using `agent`"),
+        config: z.record(z.string(), z.unknown()).optional().describe("Inline variant config (model, instructions, builtins, etc.)"),
+      })).min(1).max(EVAL_MAX_VARIANTS).describe(`1 to ${EVAL_MAX_VARIANTS} variants (2+ compare against the first as baseline)`),
+      trials: z.number().int().min(1).max(EVAL_MAX_TRIALS).optional().describe(`Trials per case and variant (1-${EVAL_MAX_TRIALS}, default 1)`),
+      budget: z.looseObject({
+        maxSpendUsd: z.number().positive().describe("Required total spend cap in USD across agent runs and LLM judges"),
+      }).describe("Run spend budget: { maxSpendUsd }"),
+      maxConcurrency: z.number().int().min(1).max(EVAL_MAX_CONCURRENCY).optional().describe(`Concurrent trials across the run (1-${EVAL_MAX_CONCURRENCY}, default 4)`),
+      trialSpendLimitUsd: z.number().positive().optional().describe("Optional per-trial spend cap in USD (at most a variant's budget share)"),
+      trialTimeoutSeconds: z.number().int().min(5).max(6 * 3600).optional().describe("Per-trial timeout in seconds (5-21600, default 600)"),
+      label: z.string().max(200).optional().describe("Optional label (at most 200 characters)"),
+    },
+    { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    async (args) => {
+      const run = await createEvalRun(d.env, d.auth, pickDefined(args));
+      return boundEvalRunReply(run, {
+        includeResults: false,
+        hint: "Eval run started. Poll eval_run_get({ id, results: false }) until status is terminal, then eval_run_get({ id }) for summary, comparison and paged results.",
+      });
+    },
+    { scope: "agent:run" });
+
+  d.register("eval_run_get", "Get eval run",
+    "Get an eval run's status, spend, per-variant summary, comparison, and a bounded page of per-trial results (excerpts clipped; pass results: false while polling).",
+    {
+      id: z.string().min(1).describe("Eval run ID (evr_...)"),
+      results: z.boolean().optional().describe("Include a page of per-trial results (default true; pass false while polling)"),
+      resultsLimit: z.number().int().min(1).max(EVAL_RESULTS_PAGE_MAX).optional()
+        .describe(`Per-trial results per page (1-${EVAL_RESULTS_PAGE_MAX}, default ${MCP_RESULTS_DEFAULT_LIMIT})`),
+      resultsCursor: z.string().min(1).optional().describe("Pagination cursor (resultsNextCursor from a previous reply)"),
+    },
+    readAnn,
+    async ({ id, results, resultsLimit, resultsCursor }) => {
+      const includeResults = results !== false;
+      const startOffset = parseOffsetCursor(resultsCursor);
+      const run = await getEvalRunForTenant(d.env, tenantId, id.trim(), {
+        results: includeResults,
+        ...(includeResults ? { limit: resultsLimit ?? MCP_RESULTS_DEFAULT_LIMIT } : {}),
+        ...(resultsCursor ? { cursor: resultsCursor.trim() } : {}),
+      });
+      return boundEvalRunReply(run, { includeResults, startOffset });
+    },
+    { scope: "agent:read" });
+
+  d.register("eval_runs_list", "List eval runs",
+    "List eval runs newest first, optionally filtered by evalSet, with pagination and compact variant summaries.",
+    {
+      evalSet: z.string().min(1).max(100).optional().describe("Filter runs to this eval set slug"),
+      limit: z.number().int().min(1).max(100).optional().describe(`Max runs per page (1-100, default ${MCP_RUNS_LIST_DEFAULT_LIMIT})`),
+      cursor: z.string().min(1).optional().describe("Pagination cursor (nextCursor from a previous reply)"),
+    },
+    readAnn,
+    async ({ evalSet, limit, cursor }) => {
+      const page = await listEvalRunsForTenant(d.env, tenantId, {
+        ...(evalSet !== undefined ? { evalSet: evalSet.trim() } : {}),
+        limit: limit ?? MCP_RUNS_LIST_DEFAULT_LIMIT,
+        ...(cursor !== undefined ? { cursor } : {}),
+      });
+      return boundEvalRunsListReply(page);
+    },
+    { scope: "agent:read" });
+
+  d.register("eval_run_cancel", "Cancel eval run",
+    "Cancel an eval run in progress (finished trials stay readable). An already finished run is returned as it is.",
+    {
+      id: z.string().min(1).describe("Eval run ID (evr_...) to cancel"),
+    },
+    { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    async ({ id }) => {
+      const run = await cancelEvalRunForTenant(d.env, tenantId, id.trim());
+      return boundEvalRunReply(run, { includeResults: false });
+    },
+    { scope: "agent:run" });
+
+  d.register("eval_compare", "Compare eval runs",
+    "Compare one variant from each of two finished eval runs on the same eval set version (deltas, paged disagreements, ungraded cases).",
+    {
+      runs: z.array(z.string().min(1)).length(2).describe("Two eval run IDs [baselineRunId, candidateRunId] on the same eval set version"),
+      variants: z.array(z.string().min(1)).length(2).optional().describe("Optional variant name per run [variantA, variantB] (default: first variant of each run)"),
+      limit: z.number().int().min(1).max(200).optional().describe("Max disagreements per page (1-200)"),
+      cursor: z.string().min(1).optional().describe("Pagination cursor for disagreements (nextCursor from a previous reply)"),
+    },
+    readAnn,
+    async ({ runs, variants, limit, cursor }) => {
+      const offset = parseOffsetCursor(cursor);
+      const cmp = await compareEvalRunsForTenant(d.env, tenantId, {
+        runs,
+        ...(variants !== undefined ? { variants } : {}),
+      });
+      return boundEvalCompareReply(cmp, { offset, limit });
+    },
+    { scope: "agent:read" });
+}
