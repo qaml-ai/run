@@ -28,6 +28,10 @@ import {
   resolveOAuthAccessToken,
 } from "./oauth.ts";
 import { DEFAULT_MODEL_ID } from "./model-ids.ts";
+import {
+  DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS, TASK_STATUS_DEFAULT_WAIT_SECONDS, eventCursorSchema, isRunInFlight, parseTaskId,
+  readRunEvents, resolveWaitMs, runTaskId, stillRunningFields, waitSecondsSchema,
+} from "./run-poll.ts";
 import { getSkillStore, normalizeSkillSelectors } from "./skills.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
@@ -208,7 +212,13 @@ Most tools accept either an agent's key or its ID (agt_...).`,
 
 ## Streaming & Long Runs
 - Include _meta.progressToken on tools/call to receive SSE progress notifications.
-- Use send_message with wait: false to start a run asynchronously, then poll with get_run({ agent, runId }).`,
+- No call blocks longer than 45 s. send_message and start_agent wait up to waitSeconds (default 45, max 45); a run still
+  going then returns { status: "running", taskId, cursor, nextPollSeconds, hint } as a normal result, not an error.
+- Long-poll to follow a run: task_status({ taskId, cursor, waitSeconds }) or get_run({ agent, runId, cursor, waitSeconds })
+  returns newEvents since cursor (type, seq, tool name or short text; at most 50 events / 20 KB) and the next cursor.
+  Call again with that cursor until status is completed, failed, cancelled or input_required.
+- For long work: send_message({ ..., wait: false }), then poll task_status with the returned taskId and cursor.
+- taskId format: run:<agentKey>:<runId>. Progress notifications (_meta.progressToken) keep working while a call waits.`,
 
   agents: `# Agents & Definitions
 
@@ -218,7 +228,8 @@ Most tools accept either an agent's key or its ID (agt_...).`,
 - First agent: start_agent({ key, message }) creates the agent (account default model) and sends its first message in one call.
 - Agents (upsert_agent, start_agent, configure_agent, list_agents, get_agent, fork_agent, delete_agent):
   Created/updated by durable key. Use configure_agent to patch model, instructions, spendLimitUsd, compactThresholdTokens, skills, repoId, or branch without losing history.
-- Runs & Human Inputs (send_message, get_run, get_history, list_inputs, answer_input, abort_agent):
+- Runs & Human Inputs (send_message, get_run, task_status, get_history, list_inputs, answer_input, abort_agent):
+  Waits are capped at 45 s; a run still going returns status "running" with taskId and cursor: poll task_status.
   If a run returns status "input_required", inspect pending inputs via list_inputs and resume with answer_input.`,
 
   schedules: `# Agent Schedules
@@ -281,7 +292,7 @@ const HOSTED_MCP_INSTRUCTIONS = `First time? Create an agent and talk to it: sta
 Manage durable agents, definitions, skills, schedules, CamelFS repositories, and account billing on CamelRun v2 ({{BASE_URL}}).
 
 - An agent is durable and keyed: the same key refers to the same agent and its conversation history until deleted. Agent tools accept either the agent's key or its id (agt_...).
-- Use start_agent to create an agent and send its first message in one call, upsert_agent to create or update an agent, configure_agent to patch specific settings, fork_agent to branch an agent's history/repo, and send_message to run a prompt (or pass wait: false and check progress with get_run).
+- Use start_agent to create an agent and send its first message in one call, upsert_agent to create or update an agent, configure_agent to patch specific settings, fork_agent to branch an agent's history/repo, and send_message to run a prompt. No call waits longer than 45 s: a run still going returns status "running" with a taskId and cursor; keep polling task_status({ taskId, cursor }) until it settles (or pass wait: false and poll from the start).
 - Omit model in upsert_agent or upsert_definition to use the account default (whoami shows defaultModel and any starterCreditUsd/starterCreditModel; starter credit covers azure/gpt-6-luna on platform keys with no payment upfront; with the account's own provider key for any provider, starter credit covers agent time and VM for any model).
 - If a run pauses with status "input_required", inspect pending items with list_inputs and call answer_input with the inputId to resume the turn.
 - Use list_schedules, add_schedule, and delete_schedule to manage cron, interval, or one-shot wake-ups.
@@ -610,6 +621,7 @@ type FollowItem =
   | { kind: "event"; runId: string | null; event: { type: string; data: Record<string, unknown> } }
   | { kind: "reply"; input: PendingInputView; message: Record<string, unknown>; trustedResponder: boolean }
   | { kind: "poll" }
+  | { kind: "deadline" }
   | { kind: "aborted" };
 
 class AsyncInbox<T> {
@@ -659,16 +671,20 @@ async function openAgentEventSocket(stub: RpcStub<AgentDO>, inbox: AsyncInbox<Fo
 type FollowOutcome =
   | { kind: "settled"; run: RunRecord }
   | { kind: "aborted"; run: RunRecord }
+  /** `deadlineMs` passed with the run still going: a normal "still running" answer, not an error. */
+  | { kind: "deadline"; run: RunRecord }
   | { kind: "input_required"; run: RunRecord; inputs: PendingInputView[] };
 
 const isSettledStatus = (status: RunRecord["status"], handlesInput: boolean) =>
   status === "completed" || status === "failed" || status === "cancelled" || (!handlesInput && status === "input_required");
 
-async function followAgentRun(
+export async function followAgentRun(
   stub: RpcStub<AgentDO>,
   initialRun: RunRecord,
   extra: McpExtra,
   opts?: {
+    /** Stop following after this many ms (see run-poll.ts MAX_WAIT_SECONDS); the run itself goes on. */
+    deadlineMs?: number;
     onInputRequired?: (
       input: PendingInputView,
       helpers: {
@@ -690,6 +706,9 @@ async function followAgentRun(
   extra.signal.addEventListener("abort", onAbort, { once: true });
   const socket = await openAgentEventSocket(stub, inbox);
   const pollTimer = setInterval(() => inbox.push({ kind: "poll" }), socket ? FALLBACK_POLL_MS : 250);
+  const deadlineTimer = opts?.deadlineMs !== undefined
+    ? setTimeout(() => inbox.push({ kind: "deadline" }), Math.max(0, opts.deadlineMs))
+    : undefined;
   const askedIds = new Set<string>();
   try {
     if (socket && current.status !== "input_required") current = await stub.getRun(targetRunId);
@@ -714,6 +733,10 @@ async function followAgentRun(
 
       const item = await inbox.next();
       if (item.kind === "aborted") return { kind: "aborted", run: current };
+      if (item.kind === "deadline") {
+        current = await stub.getRun(targetRunId);
+        return isSettledStatus(current.status, handlesInput) ? { kind: "settled", run: current } : { kind: "deadline", run: current };
+      }
       if (item.kind === "poll") {
         current = await stub.getRun(targetRunId);
       } else if (item.kind === "reply") {
@@ -733,6 +756,7 @@ async function followAgentRun(
     }
   } finally {
     clearInterval(pollTimer);
+    if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
     extra.signal.removeEventListener("abort", onAbort);
     progress.stop();
     try {
@@ -996,18 +1020,43 @@ function createTenantMcpServer(
       }),
     );
 
+  /**
+   * Waits up to `waitMs` (already capped by run-poll.ts resolveWaitMs) for the run, then summarizes it with its task
+   * handle and event cursor. Given `cursor`, also returns the run's compact events newer than it. A run still going
+   * at the deadline (or when not waiting) gets where-to-poll-next fields; that is a normal result, never an error.
+   */
   async function followAndSummarizeRun(
-    stub: RpcStub<AgentDO>, agent: { id: string; key: string }, run: RunRecord, wait: boolean, extra: McpExtra,
+    stub: RpcStub<AgentDO>, agent: { id: string; key: string }, run: RunRecord, waitMs: number, extra: McpExtra,
+    cursor?: number,
   ) {
-    if (!wait) return summarizeRun(agent, run);
-    const outcome = await followAgentRun(stub, run, extra);
-    if (outcome.kind === "aborted") {
-      return {
-        agentId: agent.id, agentKey: agent.key, runId: run.id, status: "cancelled_wait",
-        note: "The MCP call was cancelled; the agent's run continues in the background.",
-      };
+    let current = run;
+    if (waitMs > 0) {
+      const outcome = await followAgentRun(stub, run, extra, { deadlineMs: waitMs });
+      if (outcome.kind === "aborted") {
+        return {
+          agentId: agent.id, agentKey: agent.key, runId: run.id, status: "cancelled_wait",
+          note: "The MCP call was cancelled; the agent's run continues in the background.",
+        };
+      }
+      current = outcome.run;
     }
-    return summarizeRun(agent, outcome.run);
+    const events = await readRunEvents(stub, current.id, cursor);
+    return {
+      ...summarizeRun(agent, current),
+      taskId: runTaskId(agent.key, current.id),
+      ...pickDefined(events),
+      ...(isRunInFlight(current.status) ? stillRunningFields(agent.key, current.id, waitMs) : {}),
+    };
+  }
+
+  /** get_run and task_status: one run, optionally long-polled and resumed from an event cursor. */
+  async function pollRun(
+    { entry, stub }: AgentCtx,
+    lookup: { id: string; byIdempotencyKey: boolean },
+    waitMs: number, cursor: number | undefined, extra: McpExtra,
+  ) {
+    const run = await stub.getRun(lookup.id, lookup.byIdempotencyKey);
+    return followAndSummarizeRun(stub, entry, run, waitMs, extra, cursor);
   }
 
   function register<S extends z.ZodRawShape>(
@@ -1267,19 +1316,21 @@ function createTenantMcpServer(
     }, { ...addAnn, idempotentHint: true }, async (args) => upsertAgent(args), { scope: "agent:admin" });
 
   register("start_agent", "Start an agent",
-    "The quickest first step: create (or reuse) the agent with this key and send it a first message, in one call. Omit model for the account default (covered by a new account's starter credit). Returns the agent and its run: the reply text when it settles, or the run to follow with get_run when wait is false.",
+    `The quickest first step: create (or reuse) the agent with this key and send it a first message, in one call. Omit model for the account default (covered by a new account's starter credit). Returns the agent and its run: the reply text when it settles. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a run still going then returns status running with taskId and cursor: poll with task_status or get_run until it settles.`,
     {
       key: z.string().min(1).max(80).describe("Durable key for the agent, e.g. 'my-first-agent'"),
       message: z.string().min(1).describe("The first message / prompt for the agent"),
       instructions: z.string().optional().describe("Optional system prompt / instructions"),
       model: agentConfigFieldsSchema.model,
-      wait: z.boolean().optional().describe("Wait for the reply (default true)"),
-    }, { ...addAnn, openWorldHint: true }, async ({ key, message, instructions, model, wait }, extra) => {
+      wait: z.boolean().optional().describe(`Wait for the reply (default true, at most ${MAX_WAIT_SECONDS} s)`),
+      waitSeconds: waitSecondsSchema.optional(),
+    }, { ...addAnn, openWorldHint: true }, async ({ key, message, instructions, model, wait, waitSeconds }, extra) => {
       // Creating needs agent:admin (checked by register) and the first message agent:run; OAuth sessions hold both.
       if (auth.kind !== "oauth") assertTenantScope(auth, "agent:run");
       const agent = await upsertAgent({ key, ...pickDefined({ instructions, model }) });
       const run = await startPreparedRun(env, ctx, runCreds, agent.id, { prompt: message, wait: false });
-      return { agent, run: await followAndSummarizeRun(getAgentStub(env, agent.id), { id: agent.id, key: agent.key }, run, wait !== false, extra) };
+      const waitMs = resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS);
+      return { agent, run: await followAndSummarizeRun(getAgentStub(env, agent.id), { id: agent.id, key: agent.key }, run, waitMs, extra) };
     }, { scope: "agent:admin" });
 
   async function upsertAgent({ key, ...rest }: { key: string } & Record<string, unknown>) {
@@ -1412,39 +1463,60 @@ function createTenantMcpServer(
     }), "agent:admin");
 
   registerAgent("send_message", "Send message to agent",
-    "Send a prompt to an agent and wait for its turn to settle (streaming progress when requested). Returns reply text, structured output, usage, filesChanged, and pending inputs if status is input_required.",
+    `Send a prompt to an agent and wait for its turn to settle (streaming progress when requested). Returns reply text, structured output, usage, filesChanged, and pending inputs if status is input_required. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a turn still going then returns status running with taskId and cursor (not an error): keep polling task_status or get_run with that cursor until it settles. For long work pass wait: false and poll.`,
     {
       message: z.string().min(1).describe("Message / prompt to send to the agent"),
       requestId: z.string().min(1).max(120).optional()
         .describe("Optional idempotency key; retrying with the same requestId returns the same run"),
       whileRunning: z.enum(["queue", "steer"]).optional()
         .describe("Queue behind or steer an active run (default queue)"),
-      wait: z.boolean().optional().describe("Wait for the turn to settle (default true)"),
+      wait: z.boolean().optional().describe(`Wait for the turn to settle (default true, at most ${MAX_WAIT_SECONDS} s)`),
+      waitSeconds: waitSecondsSchema.optional(),
       maxSteps: z.number().int().min(1).optional(),
       spendLimitUsd: z.number().min(0).optional(),
       outputSchema: z.record(z.string(), z.unknown()).optional(),
     }, { ...addAnn, openWorldHint: true },
-    async ({ message, requestId, whileRunning, wait, maxSteps, spendLimitUsd, outputSchema }, { entry, stub }, extra) => {
+    async ({ message, requestId, whileRunning, wait, waitSeconds, maxSteps, spendLimitUsd, outputSchema }, { entry, stub }, extra) => {
       const run = await startPreparedRun(env, ctx, runCreds, entry.id, {
         prompt: message, idempotencyKey: requestId, whileRunning, wait: false, maxSteps, spendLimitUsd, outputSchema,
       });
-      return followAndSummarizeRun(stub, entry, run, wait !== false, extra);
+      return followAndSummarizeRun(stub, entry, run, resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS), extra);
     }, "agent:run");
 
   registerAgent("get_run", "Get agent run",
-    "Fetch a run's status, reply text, structured output, usage, pending inputs, or error. Useful after send_message with wait: false.",
+    `Fetch a run's status, reply text, structured output, usage, pending inputs, or error. To follow a run in progress (after send_message with wait: false, or a status running result), long-poll: pass waitSeconds (max ${MAX_WAIT_SECONDS}) and the cursor from the last result; each call returns newEvents since the cursor (type, seq, tool name or short text) and the next cursor, and returns status running at the deadline. Repeat until status is completed, failed, cancelled or input_required.`,
     {
       runId: z.string().min(1).optional().describe("Run ID (run_...)"),
       requestId: z.string().min(1).optional().describe("Idempotency key / requestId (alternative to runId)"),
       byIdempotencyKey: z.boolean().optional()
         .describe("Look up runId as an idempotency key (default false unless requestId is used)"),
-      wait: z.boolean().optional().describe("Wait for the run to settle if still running (default false)"),
-    }, readAnn, async ({ runId, requestId, byIdempotencyKey, wait }, { entry, stub }, extra) => {
+      wait: z.boolean().optional().describe(`Wait for the run to settle if still running (default false; true waits up to ${DEFAULT_WAIT_SECONDS} s)`),
+      waitSeconds: waitSecondsSchema.optional(),
+      cursor: eventCursorSchema.optional(),
+    }, readAnn, async ({ runId, requestId, byIdempotencyKey, wait, waitSeconds, cursor }, agentCtx, extra) => {
       const lookupId = (runId ?? requestId)?.trim();
       if (!lookupId) throw new ApiError(400, "invalid_request", "Provide `runId` or `requestId`");
-      const run = await stub.getRun(lookupId, Boolean(byIdempotencyKey || (!runId && requestId)));
-      return followAndSummarizeRun(stub, entry, run, Boolean(wait), extra);
+      return pollRun(agentCtx, { id: lookupId, byIdempotencyKey: Boolean(byIdempotencyKey || (!runId && requestId)) },
+        resolveWaitMs({ wait, waitSeconds }, 0), cursor, extra);
     }, "agent:read");
+
+  register("task_status", "Task status",
+    `Status of a task started from here, by its taskId (run:<agentKey>:<runId>, returned by send_message, start_agent and get_run). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}) and returns status, the reply when settled, newEvents since cursor and the next cursor. Status running is normal: call again with the returned cursor until status is completed, failed, cancelled or input_required.`,
+    {
+      taskId: z.string().min(1).max(300).describe("Task handle: run:<agentKey>:<runId>"),
+      waitSeconds: waitSecondsSchema.optional(),
+      cursor: eventCursorSchema.optional(),
+    }, readAnn, async ({ taskId, waitSeconds, cursor }, extra) => {
+      const handle = parseTaskId(taskId);
+      switch (handle.kind) {
+        case "run":
+          return withAgent(handle.agentKey, (agentCtx) => pollRun(agentCtx, { id: handle.runId, byIdempotencyKey: false },
+            resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra));
+        case "swarm":
+          // Swarm tasks (fan_out) dispatch here once Hosted MCP exposes swarms.
+          throw new ApiError(400, "unsupported_task", "swarm: task handles are not available on Hosted MCP yet");
+      }
+    }, { scope: "agent:read" });
 
   registerAgent("get_history", "Get agent history",
     "Read an agent's conversation messages (role, text, tool calls, tool results).",

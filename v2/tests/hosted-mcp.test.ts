@@ -124,7 +124,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
         }
         const userItems = items.filter((m) => m.role === "user");
         const lastUserText = extractText(userItems.at(-1)?.content ?? "");
-        const delayMs = lastUserText.includes("SLOW_TURN") ? 120 : 0;
+        const delayMs = lastUserText.includes("HOLD_TURN") ? 2_500 : lastUserText.includes("SLOW_TURN") ? 120 : 0;
         setTimeout(() => {
           if (lastUserText.includes("NEEDS_INPUT")) {
             respond("ask_human", "");
@@ -506,6 +506,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
     "delete_agent",
     "send_message",
     "get_run",
+    "task_status",
     "get_history",
     "list_inputs",
     "answer_input",
@@ -745,6 +746,39 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   });
   assert.equal(gotRunByReqId.isError, false);
   assert.equal(gotRunByReqId.json().runId, asyncRunId);
+  assert.equal(gotRunByReqId.json().taskId, `run:mcp-agent-1:${asyncRunId}`);
+  assert.equal(typeof gotRunByReqId.json().cursor, "number");
+
+  // Capped wait: a turn longer than waitSeconds answers status running (not an error) with where to poll next.
+  const held = await callTenantTool("send_message", { agent: "mcp-agent-1", message: "HOLD_TURN capped wait", waitSeconds: 1 });
+  assert.equal(held.isError, false, held.rawText);
+  const heldJson = held.json() as { status: string; runId: string; taskId: string; cursor: number; nextPollSeconds: number; hint: string };
+  assert.ok(heldJson.status === "running" || heldJson.status === "queued", held.rawText);
+  assert.equal(heldJson.taskId, `run:mcp-agent-1:${heldJson.runId}`);
+  assert.equal(typeof heldJson.cursor, "number");
+  assert.equal(heldJson.nextPollSeconds, 0);
+  assert.match(heldJson.hint, /task_status/);
+  const overCap = await callTenantTool("get_run", { agent: "mcp-agent-1", runId: heldJson.runId, waitSeconds: 46 });
+  assert.equal(overCap.isError, true, "waitSeconds above 45 is rejected");
+
+  // task_status resumes from the cursor: only newer events, then nothing new from the returned cursor.
+  const polled = await callTenantTool("task_status", { taskId: heldJson.taskId, cursor: heldJson.cursor, waitSeconds: 30 });
+  assert.equal(polled.isError, false, polled.rawText);
+  const polledJson = polled.json() as { status: string; text: string; cursor: number; newEvents: Array<{ seq: number; type: string }> };
+  assert.equal(polledJson.status, "completed");
+  assert.equal(polledJson.text, "Reply: HOLD_TURN capped wait");
+  assert.ok(polledJson.newEvents.every((e) => e.seq > heldJson.cursor), JSON.stringify(polledJson.newEvents));
+  assert.ok(polledJson.newEvents.some((e) => e.type === "run_completed"), JSON.stringify(polledJson.newEvents));
+  assert.ok(polledJson.cursor > heldJson.cursor);
+  const repoll = await callTenantTool("task_status", { taskId: heldJson.taskId, cursor: polledJson.cursor, waitSeconds: 0 });
+  assert.deepEqual(repoll.json().newEvents, []);
+  assert.equal(repoll.json().cursor, polledJson.cursor);
+  const badTask = await callTenantTool("task_status", { taskId: "mcp-agent-1/run_x" });
+  assert.equal(badTask.isError, true);
+  assert.match(badTask.rawText, /invalid_task_id/);
+  const swarmTask = await callTenantTool("task_status", { taskId: "swarm:swm_123" });
+  assert.equal(swarmTask.isError, true);
+  assert.match(swarmTask.rawText, /unsupported_task/);
 
   // get_history
   const hist = await callTenantTool("get_history", { agent: "mcp-agent-1", limit: 10 });
