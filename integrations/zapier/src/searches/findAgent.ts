@@ -8,7 +8,7 @@ export async function findAgent(z: ZObject, bundle: Bundle<{ agent: string }>): 
   const agent = String(bundle.inputData.agent ?? '').trim();
   if (!agent) throw new z.errors.Error('Agent Key or ID is required.', 'invalid_request', 400);
   const response = await z.request({
-    url: apiUrl(`/v2/agents/${seg(agent)}`),
+    url: apiUrl(`/v2/agents/${seg(agent, 'Agent')}`),
     method: 'GET',
     skipThrowForStatus: true,
   });

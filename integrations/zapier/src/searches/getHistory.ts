@@ -15,7 +15,7 @@ export async function getHistory(z: ZObject, bundle: Bundle<{ agent: string; lim
   const raw = Number(bundle.inputData.limit ?? 20);
   const limit = Number.isFinite(raw) ? Math.min(MAX_LIMIT, Math.max(1, Math.floor(raw))) : 20;
   const response = await z.request({
-    url: apiUrl(`/v2/agents/${seg(agent)}/history`),
+    url: apiUrl(`/v2/agents/${seg(agent, 'Agent')}/history`),
     method: 'GET',
     params: { before: 'latest', limit: String(limit) },
     skipThrowForStatus: true,

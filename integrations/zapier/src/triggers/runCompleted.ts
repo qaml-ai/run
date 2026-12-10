@@ -25,7 +25,7 @@ export async function unsubscribeHook(z: ZObject, bundle: Bundle<Input>) {
   const id = String((bundle.subscribeData as { id?: string } | undefined)?.id ?? '').trim();
   if (!id) return { deleted: false };
   const response = await z.request({
-    url: apiUrl(`/v2/webhooks/${seg(id)}`),
+    url: apiUrl(`/v2/webhooks/${seg(id, 'Webhook ID')}`),
     method: 'DELETE',
     skipThrowForStatus: true,
   });
@@ -58,8 +58,8 @@ export async function performList(z: ZObject, bundle: Bundle<Input>): Promise<Fl
   const agent = String(bundle.inputData.agent ?? '').trim();
   if (agent) {
     const [agentRes, runsRes] = await Promise.all([
-      z.request({ url: apiUrl(`/v2/agents/${seg(agent)}`), method: 'GET' }),
-      z.request({ url: apiUrl(`/v2/agents/${seg(agent)}/runs`), method: 'GET' }),
+      z.request({ url: apiUrl(`/v2/agents/${seg(agent, 'Agent')}`), method: 'GET' }),
+      z.request({ url: apiUrl(`/v2/agents/${seg(agent, 'Agent')}/runs`), method: 'GET' }),
     ]);
     const info = agentRes.data as { id?: string; key?: string };
     const runs = ((runsRes.data as { runs?: Record<string, any>[] })?.runs ?? [])

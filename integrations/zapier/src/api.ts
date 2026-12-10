@@ -1,4 +1,4 @@
-import type { Bundle, HttpRequestOptions, HttpResponse, ZObject } from 'zapier-platform-core';
+import { errors, type Bundle, type HttpRequestOptions, type HttpResponse, type ZObject } from 'zapier-platform-core';
 
 /** Production API. `CAMELRUN_BASE_URL` overrides it for tests and local runs only; never set it on the live app. */
 export const DEFAULT_BASE_URL = 'https://run.camelai.com';
@@ -11,9 +11,16 @@ export function apiUrl(path: string): string {
   return `${baseUrl()}${path.startsWith('/') ? path : `/${path}`}`;
 }
 
-/** Path segment for an agent id or key, or a run id. */
-export function seg(value: unknown): string {
-  return encodeURIComponent(String(value ?? '').trim());
+/**
+ * Path segment for an agent id or key, a run id or a webhook id. Empty, `.` and `..` are refused: URL normalization
+ * would resolve them and send the request (with the key) to another `/v2` route.
+ */
+export function seg(value: unknown, label = 'ID'): string {
+  const text = String(value ?? '').trim();
+  if (!text || text === '.' || text === '..') {
+    throw new errors.Error(`${label} must not be empty, "." or "..".`, 'invalid_request', 400);
+  }
+  return encodeURIComponent(text);
 }
 
 /**

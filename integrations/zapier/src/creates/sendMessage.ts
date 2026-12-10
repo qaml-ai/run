@@ -42,7 +42,7 @@ export async function sendMessage(z: ZObject, bundle: Bundle<Input>) {
     body.whileRunning = 'queue';
   }
   const response = await z.request({
-    url: apiUrl(`/v2/agents/${seg(agent)}/runs`),
+    url: apiUrl(`/v2/agents/${seg(agent, 'Agent')}/runs`),
     method: 'POST',
     body,
     timeout: 25_000,

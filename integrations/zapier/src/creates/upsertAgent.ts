@@ -41,7 +41,7 @@ export async function upsertAgent(z: ZObject, bundle: Bundle<Input>): Promise<Fl
     }
     body.spendLimitUsd = limit;
   }
-  const response = await z.request({ url: apiUrl(`/v2/agents/${seg(key)}`), method: 'PUT', body });
+  const response = await z.request({ url: apiUrl(`/v2/agents/${seg(key, 'Agent Key')}`), method: 'PUT', body });
   const out = response.data as Record<string, unknown>;
   return flattenUpsertedAgent({ key, ...out });
 }

@@ -9,7 +9,7 @@ export async function findRun(z: ZObject, bundle: Bundle<{ agent: string; run_id
   const runId = String(bundle.inputData.run_id ?? '').trim();
   if (!agent || !runId) throw new z.errors.Error('Agent and Run ID are required.', 'invalid_request', 400);
   const response = await z.request({
-    url: apiUrl(`/v2/agents/${seg(agent)}/runs/${seg(runId)}`),
+    url: apiUrl(`/v2/agents/${seg(agent, 'Agent')}/runs/${seg(runId, 'Run ID')}`),
     method: 'GET',
     skipThrowForStatus: true,
   });
