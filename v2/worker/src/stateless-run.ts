@@ -463,3 +463,53 @@ export async function executeStatelessRun(
     error,
   };
 }
+
+/**
+ * Shared rate-limit, concurrency-slot, and validation wrapper for stateless runs
+ * (`POST /v2/runs` and Hosted MCP `utilities_run`).
+ */
+export async function runStateless(
+  env: Env,
+  tenantId: string,
+  rawBody: unknown,
+  signal?: AbortSignal,
+) {
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
+  }
+  const body = { ...(rawBody as StatelessRunInput & Record<string, unknown>) };
+  const rawAdmission = body.admission as unknown;
+  if (rawAdmission === "queue") {
+    throw new ApiError(
+      400,
+      "invalid_request",
+      'Stateless runs (POST /v2/runs) do not support admission: "queue"; use an agent run (POST /v2/agents/:idOrKey/runs) or omit admission',
+    );
+  }
+  if (rawAdmission !== undefined && rawAdmission !== "reject") {
+    throw new ApiError(400, "invalid_request", '`admission` on stateless runs must be "reject"');
+  }
+  if (body.notify !== undefined && body.notify !== null) {
+    throw new ApiError(400, "invalid_request", "`notify` applies to agent runs (POST /v2/agents/:idOrKey/runs) and swarms; a stateless run answers in its response");
+  }
+  if (body.browserCredentials !== undefined) {
+    throw new ApiError(400, "invalid_request", "`browserCredentials` apply to an agent's browser sessions (POST /v2/agents/:id/runs); a stateless run has none");
+  }
+  if (body.language !== undefined) {
+    body.language = languageInput(body.language);
+  }
+  // Same gate as an agent run: tenant rate limit and a busy slot for the run's duration. Balance and BYOK
+  // resolution happen inside executeStatelessRun.
+  const tenant = getTenantStub(env, tenantId);
+  const leaseId = randomId("srun", 8);
+  await tenant.checkRateLimit("runs");
+  const slot = await tenant.acquireSlot(leaseId, leaseId);
+  try {
+    return await executeStatelessRun(env, tenantId, body, signal, false, undefined, slot.defaultModel);
+  } finally {
+    // The lease expires on its own (600 s) if this release is lost; nothing about money depends on it.
+    await tenant.releaseSlot(leaseId).catch((error) => {
+      console.warn(JSON.stringify({ event: "stateless_run_slot_release_failed", leaseId, error: error instanceof Error ? error.message : String(error) }));
+    });
+  }
+}

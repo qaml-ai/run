@@ -3,15 +3,11 @@ import { registerTeamRoutes } from "./team-routes.ts";
 import { dismissV1Migration, getV1MigrationStatus, listTenantProviders, listTenantTokens, parseProviderKeyScope } from "./tenant/account-view.ts";
 import { readTenantUsage } from "./tenant-usage.ts";
 import { checkSpeedAlert } from "./speed.ts";
-import { SVG_RENDER_LIMITS } from "../../svg-renderer/limits.ts";
 import { redactDefinition, publicRunRecord, restoreVerifySpec, verifyHasRedactedValue } from "./lib/redact.ts";
 import {
   handleMediaDeleteRequest,
   handleMediaUploadRequest,
   readSvgRequest,
-  recordSvgRenderUsage,
-  renderSvg,
-  resolveRenderFiles,
 } from "./svg-render.ts";
 import { Hono, type Context } from "hono";
 import { rethrowNonErrorThrow } from "./lib/hono-compat.ts";
@@ -127,6 +123,7 @@ import {
   vaultKeys,
 } from "./crypto.ts";
 import { runDecisionClassifier, type DecisionEndpointRequest } from "./decisions.ts";
+import { renderSvgForTenant } from "./media-core.ts";
 import {
   handleImageGenerateRequest,
   handleImageGetRequest,
@@ -159,7 +156,7 @@ import {
 } from "./ops-metadata.ts";
 import { requestsDefaultModel, SELF_SERVE_STARTER_CREDIT_USD } from "./starter-credit.ts";
 import { recordAccountSignedUp, recordSignupRefused, type SignupCreditOutcome } from "./funnel-analytics.ts";
-import { executeStatelessRun, parseStatelessRunImages, type StatelessRunInput } from "./stateless-run.ts";
+import { executeStatelessRun, parseStatelessRunImages, runStateless } from "./stateless-run.ts";
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
 import { receiveChannelEmail } from "./channels/email-inbound.ts";
@@ -2039,42 +2036,8 @@ app.post("/v2/agents/:idOrKey/dream", agentRoute("run", async (c, { stub }) => c
 // ---- 4. Stateless Runs, Decisions, Voice (on AgentDO), Channels, Media & Webhooks ----
 
 app.post("/v2/runs", tenantRoute("agent:run", async (c, auth) => {
-  const body = (await c.req.json()) as StatelessRunInput;
-  const rawAdmission = (body as { admission?: unknown }).admission;
-  if (rawAdmission === "queue") {
-    throw new ApiError(
-      400,
-      "invalid_request",
-      'Stateless runs (POST /v2/runs) do not support admission: "queue"; use an agent run (POST /v2/agents/:idOrKey/runs) or omit admission',
-    );
-  }
-  if (rawAdmission !== undefined && rawAdmission !== "reject") {
-    throw new ApiError(400, "invalid_request", '`admission` on stateless runs must be "reject"');
-  }
-  if ((body as { notify?: unknown }).notify !== undefined && (body as { notify?: unknown }).notify !== null) {
-    throw new ApiError(400, "invalid_request", "`notify` applies to agent runs (POST /v2/agents/:idOrKey/runs) and swarms; a stateless run answers in its response");
-  }
-  if ((body as { browserCredentials?: unknown }).browserCredentials !== undefined) {
-    throw new ApiError(400, "invalid_request", "`browserCredentials` apply to an agent's browser sessions (POST /v2/agents/:id/runs); a stateless run has none");
-  }
-  if (body.language !== undefined) {
-    body.language = languageInput(body.language);
-  }
-  // Same gate as an agent run: tenant rate limit and a busy slot for the run's duration. Balance and BYOK
-  // resolution happen inside executeStatelessRun.
-  const tenant = getTenantStub(c.env, auth.tenantId);
-  const leaseId = randomId("srun", 8);
-  await tenant.checkRateLimit("runs");
-  const slot = await tenant.acquireSlot(leaseId, leaseId);
-  try {
-    const out = await executeStatelessRun(c.env, auth.tenantId, body, c.req.raw.signal, false, undefined, slot.defaultModel);
-    return c.json(out);
-  } finally {
-    // The lease expires on its own (600 s) if this release is lost; nothing about money depends on it.
-    await tenant.releaseSlot(leaseId).catch((error) => {
-      console.warn(JSON.stringify({ event: "stateless_run_slot_release_failed", leaseId, error: error instanceof Error ? error.message : String(error) }));
-    });
-  }
+  const body = await c.req.json();
+  return c.json(await runStateless(c.env, auth.tenantId, body, c.req.raw.signal));
 }));
 
 app.post("/v2/runs/text", tenantRoute("agent:run", async (c, auth) => {
@@ -2321,28 +2284,13 @@ app.delete("/v2/media/:id", tenantRoute((c, auth) => handleMediaDeleteRequest(c.
 
 app.post("/v2/images/render", tenantRoute(async (c, auth) => {
   const body = await readSvgRequest(c.req.raw);
-  if (!body || typeof body !== "object" || body.format !== undefined && body.format !== "png") {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new ApiError(400, "invalid_svg", "Supply an SVG and select PNG output");
   }
-  const startedAt = Date.now();
-  const deadline = {
-    deadlineAt: startedAt + SVG_RENDER_LIMITS.renderTimeoutMs,
-    timeoutMs: SVG_RENDER_LIMITS.renderTimeoutMs,
-  };
-  const tenantStub = getTenantStub(c.env, auth.tenantId);
-  let rendered: Awaited<ReturnType<typeof renderSvg>>;
-  try {
-    const files = await resolveRenderFiles(c.env, auth.tenantId, body.files, deadline);
-    rendered = await renderSvg(c.env, body.svg, files, deadline);
-  } catch (error) {
-    c.executionCtx.waitUntil(recordSvgRenderUsage(tenantStub, Date.now() - startedAt, "POST /v2/images/render", {
-      ok: false,
-      code: error instanceof ApiError ? error.code : "internal_error",
-    }));
-    throw error;
-  }
-  // Usage is recorded off the response path: the caller gets the PNG without waiting on the TenantDO call.
-  c.executionCtx.waitUntil(recordSvgRenderUsage(tenantStub, Date.now() - startedAt, "POST /v2/images/render"));
+  const rendered = await renderSvgForTenant(c.env, c.executionCtx, auth.tenantId, {
+    ...(body as Record<string, unknown>),
+    note: "POST /v2/images/render",
+  });
   if (rendered.fallbackScripts && rendered.fallbackScripts.length > 0) {
     c.header("X-Fallback-Scripts", rendered.fallbackScripts.join(","));
   }
@@ -2351,7 +2299,7 @@ app.post("/v2/images/render", tenantRoute(async (c, auth) => {
 
 const MEDIA_READ_SCOPES = ["media:read", "repo:read", "agent:read", "mcp"] as const;
 
-const getImageHandler = async (c: {
+const makeMediaGetHandler = (allowSpeech: boolean) => async (c: {
   env: Env;
   req: {
     raw: Request;
@@ -2399,11 +2347,12 @@ const getImageHandler = async (c: {
     exp,
     sig,
     requireSignedUrl,
+    allowSpeech,
   });
 };
 
-app.get("/v2/images/:id", getImageHandler);
-app.get("/v2/media/:id", getImageHandler);
+app.get("/v2/images/:id", makeMediaGetHandler(false));
+app.get("/v2/media/:id", makeMediaGetHandler(true));
 
 // The task notification secret (lib/task-notify.ts): signs every `notify: { webhook }` delivery of this account. The
 // account's own key or an admin's (scope `admin`): never an OAuth session, a team member's key or a narrower scoped key,

@@ -22,6 +22,7 @@ import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, R
 import { EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
 import { registerMemoryTools } from "./hosted-mcp-memory.ts";
 import { registerReposSwarmsAgentTools } from "./hosted-mcp-repos.ts";
+import { registerMediaTools } from "./hosted-mcp-media.ts";
 import { errorGuidance } from "./lib/mcp-errors.ts";
 import { CODING_MCP_INSTRUCTIONS, registerCodingTools } from "./hosted-mcp-coding.ts";
 import type { AgentDO } from "./agent-do.ts";
@@ -1394,6 +1395,7 @@ export function createTenantMcpServer(
     pollRunTask: (handle, waitMs, cursor, extra) =>
       withAgent(handle.agentKey, (agentCtx) => pollRun(agentCtx, { id: handle.runId, byIdempotencyKey: false }, waitMs, cursor, extra as McpExtra)),
   });
+  registerMediaTools({ env, ctx, auth, publicOrigin, register: register as never });
 
   // ---- Evals and A/B tests (hosted-mcp-evals.ts) ----
   registerEvalTools({ env, auth, register: register as never });

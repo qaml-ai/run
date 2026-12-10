@@ -6,8 +6,19 @@ import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-h
 import { ApiError, jsonResponse, type Env } from "./types.ts";
 
 const MEDIA_ID_RE = /^img_[A-Za-z0-9_-]{1,64}$/;
+const SPEECH_ID_RE = /^tts_[A-Za-z0-9_-]{1,64}$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 export const MEDIA_SIGNED_URL_TTL_SECONDS = 3600;
+
+export interface UploadedMediaResult {
+  id: string;
+  url: string;
+  expiresAt: string;
+  contentType: "image/png" | "image/jpeg";
+  width: number;
+  height: number;
+  sizeBytes: number;
+}
 
 export async function signMediaUrlParams(
   env: VaultEnv,
@@ -194,66 +205,14 @@ export async function normalizeSvgRasterInput(
   return { bytes: converted, contentType: "image/png", width: outHeader.width, height: outHeader.height };
 }
 
-export async function handleMediaUploadRequest(
+export async function uploadMediaFromBytes(
   env: Env,
   tenantId: string,
-  request: Request,
-): Promise<Response> {
+  rawBytes: Buffer,
+): Promise<UploadedMediaResult> {
   if (!env.MEDIA_BUCKET) {
     throw new ApiError(501, "media_bucket_unconfigured", "MEDIA_BUCKET R2 binding is not configured");
   }
-  const rawCt = (request.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
-  let rawBytes: Buffer;
-
-  if (RASTER_IMAGE_MIME_TYPES.has(rawCt)) {
-    rawBytes = await readStreamWithLimit(
-      request,
-      LIMITS.imageBytes,
-      "payload_too_large",
-      "Image exceeds the 10 MiB limit",
-      "invalid_image",
-      "Image body is empty",
-    );
-  } else if (rawCt === "application/json") {
-    const jsonBuf = await readStreamWithLimit(
-      request,
-      LIMITS.imageBase64Bytes + 4096,
-      "payload_too_large",
-      "Image exceeds the 10 MiB limit",
-      "invalid_request",
-      "Request requires a JSON body with base64 `data`",
-    );
-    let parsed: { data?: unknown; contentType?: unknown };
-    try {
-      parsed = JSON.parse(jsonBuf.toString("utf8")) as { data?: unknown; contentType?: unknown };
-    } catch {
-      throw new ApiError(400, "invalid_request", "Request requires a valid JSON body");
-    }
-    if (!parsed || typeof parsed !== "object" || typeof parsed.data !== "string" || !parsed.data.trim()) {
-      throw new ApiError(400, "invalid_request", "JSON body requires non-empty base64 `data`");
-    }
-    if (parsed.contentType !== undefined) {
-      if (typeof parsed.contentType !== "string") {
-        throw new ApiError(400, "invalid_request", "`contentType` must be a valid image MIME type");
-      }
-      const declared = parsed.contentType.split(";")[0]!.trim().toLowerCase();
-      if (!RASTER_IMAGE_MIME_TYPES.has(declared)) {
-        throw new ApiError(400, "invalid_image", "Unsupported image contentType; expected PNG, JPEG, WebP, or GIF");
-      }
-    }
-    const compact = parsed.data.replace(/\s+/g, "");
-    if (!compact || compact.length % 4 === 1 || !BASE64_RE.test(compact)) {
-      throw new ApiError(400, "invalid_image", "Invalid base64 image data");
-    }
-    rawBytes = Buffer.from(compact, "base64");
-  } else {
-    throw new ApiError(
-      400,
-      "invalid_request",
-      "Content-Type must be image/png, image/jpeg, image/webp, image/gif, or application/json",
-    );
-  }
-
   const normalized = await normalizeSvgRasterInput(env, rawBytes);
   const id = randomId("img", 8);
   await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET).put(`images/${id}`, new Uint8Array(normalized.bytes), {
@@ -268,7 +227,7 @@ export async function handleMediaUploadRequest(
   });
 
   const signed = await signMediaUrlParams(env, id, tenantId);
-  return jsonResponse({
+  return {
     id,
     url: `/v2/images/${id}?exp=${signed.exp}&sig=${signed.sig}`,
     expiresAt: signed.expiresAt,
@@ -276,7 +235,110 @@ export async function handleMediaUploadRequest(
     width: normalized.width,
     height: normalized.height,
     sizeBytes: normalized.bytes.length,
-  });
+  };
+}
+
+export async function uploadMediaFromBase64(
+  env: Env,
+  tenantId: string,
+  data: unknown,
+  contentType?: unknown,
+): Promise<UploadedMediaResult> {
+  if (!env.MEDIA_BUCKET) {
+    throw new ApiError(501, "media_bucket_unconfigured", "MEDIA_BUCKET R2 binding is not configured");
+  }
+  if (typeof data !== "string" || !data.trim()) {
+    throw new ApiError(400, "invalid_request", "JSON body requires non-empty base64 `data`");
+  }
+  if (contentType !== undefined) {
+    if (typeof contentType !== "string") {
+      throw new ApiError(400, "invalid_request", "`contentType` must be a valid image MIME type");
+    }
+    const declared = contentType.split(";")[0]!.trim().toLowerCase();
+    if (!RASTER_IMAGE_MIME_TYPES.has(declared)) {
+      throw new ApiError(400, "invalid_image", "Unsupported image contentType; expected PNG, JPEG, WebP, or GIF");
+    }
+  }
+  const compact = data.replace(/\s+/g, "");
+  if (compact.length > LIMITS.imageBase64Bytes) {
+    throw new ApiError(413, "payload_too_large", "Image exceeds the 10 MiB limit");
+  }
+  if (!compact || compact.length % 4 === 1 || !BASE64_RE.test(compact)) {
+    throw new ApiError(400, "invalid_image", "Invalid base64 image data");
+  }
+  return uploadMediaFromBytes(env, tenantId, Buffer.from(compact, "base64"));
+}
+
+export async function handleMediaUploadRequest(
+  env: Env,
+  tenantId: string,
+  request: Request,
+): Promise<Response> {
+  if (!env.MEDIA_BUCKET) {
+    throw new ApiError(501, "media_bucket_unconfigured", "MEDIA_BUCKET R2 binding is not configured");
+  }
+  const rawCt = (request.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+
+  if (RASTER_IMAGE_MIME_TYPES.has(rawCt)) {
+    const rawBytes = await readStreamWithLimit(
+      request,
+      LIMITS.imageBytes,
+      "payload_too_large",
+      "Image exceeds the 10 MiB limit",
+      "invalid_image",
+      "Image body is empty",
+    );
+    return jsonResponse(await uploadMediaFromBytes(env, tenantId, rawBytes));
+  }
+  if (rawCt === "application/json") {
+    const jsonBuf = await readStreamWithLimit(
+      request,
+      LIMITS.imageBase64Bytes + 4096,
+      "payload_too_large",
+      "Image exceeds the 10 MiB limit",
+      "invalid_request",
+      "Request requires a JSON body with base64 `data`",
+    );
+    let parsed: { data?: unknown; contentType?: unknown };
+    try {
+      parsed = JSON.parse(jsonBuf.toString("utf8")) as { data?: unknown; contentType?: unknown };
+    } catch {
+      throw new ApiError(400, "invalid_request", "Request requires a valid JSON body");
+    }
+    if (!parsed || typeof parsed !== "object") {
+      throw new ApiError(400, "invalid_request", "JSON body requires non-empty base64 `data`");
+    }
+    return jsonResponse(await uploadMediaFromBase64(env, tenantId, parsed.data, parsed.contentType));
+  }
+  throw new ApiError(
+    400,
+    "invalid_request",
+    "Content-Type must be image/png, image/jpeg, image/webp, image/gif, or application/json",
+  );
+}
+
+export async function deleteMediaObject(
+  env: Env,
+  tenantId: string,
+  id: string,
+): Promise<{ ok: true; id: string; deleted: true }> {
+  const key = MEDIA_ID_RE.test(id)
+    ? `images/${id}`
+    : SPEECH_ID_RE.test(id)
+      ? `speech/${id}`
+      : null;
+  if (!key) {
+    throw new ApiError(400, "invalid_request", "Invalid media ID");
+  }
+  if (!env.MEDIA_BUCKET) {
+    throw new ApiError(501, "media_bucket_unconfigured", "MEDIA_BUCKET R2 binding is not configured");
+  }
+  const existing = await env.MEDIA_BUCKET.head(key);
+  if (!existing || existing.customMetadata?.tenantId !== tenantId) {
+    throw new ApiError(404, "media_not_found", `Media '${id}' not found`);
+  }
+  await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET).delete(key);
+  return { ok: true, id, deleted: true };
 }
 
 export async function handleMediaDeleteRequest(
@@ -284,18 +346,7 @@ export async function handleMediaDeleteRequest(
   tenantId: string,
   id: string,
 ): Promise<Response> {
-  if (!MEDIA_ID_RE.test(id)) {
-    throw new ApiError(400, "invalid_request", "Invalid media ID");
-  }
-  if (!env.MEDIA_BUCKET) {
-    throw new ApiError(501, "media_bucket_unconfigured", "MEDIA_BUCKET R2 binding is not configured");
-  }
-  const existing = await env.MEDIA_BUCKET.head(`images/${id}`);
-  if (!existing || existing.customMetadata?.tenantId !== tenantId) {
-    throw new ApiError(404, "media_not_found", `Media '${id}' not found`);
-  }
-  await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET).delete(`images/${id}`);
-  return jsonResponse({ ok: true, id, deleted: true });
+  return jsonResponse(await deleteMediaObject(env, tenantId, id));
 }
 
 export async function resolveRenderFiles(
