@@ -8,10 +8,10 @@ import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings, type Env 
 import { adapterAgentKey, ensureChannelAgent } from "./channels/agents.ts";
 import { getChannelStub } from "./channels/stub.ts";
 import { buildAdapterCtx } from "./channels/ctx.ts";
-import { isSendError, type AccessMode, type ChannelScope, type ChannelSetupStatus, type RawRequest } from "./channels/contract.ts";
+import { isSendError, type AccessMode, type ChannelScope, type ChannelSetupStatus, type JsonSchemaLike, type RawRequest } from "./channels/contract.ts";
 import { getAdapter, isAdapterId, type AdapterId } from "./channels/registry.ts";
 import { processHttpInbound } from "./channels/http-inbound.ts";
-import { sharedBeyondOwner } from "./channels/channel-do-pure.ts";
+import { normalizeDeclaredSettings, sharedBeyondOwner } from "./channels/channel-do-pure.ts";
 import { extractApiError } from "./types.ts";
 import { refuseGitHubRepos } from "./lib/github-repos.ts";
 import { DEFAULT_LIMITS, EMAIL_DEFAULT_LIMITS, type ChannelAccess, type ChannelLimits, type ChannelRuntimeConfig } from "./channels/types.ts";
@@ -293,8 +293,17 @@ function emailAddress(env: Env, requested: unknown): string {
 function normalizeSettings(adapter: AdapterId, env: Env, input: Record<string, unknown> | undefined, current?: Record<string, unknown>): Record<string, unknown> {
   if (input !== undefined && (!input || typeof input !== "object" || Array.isArray(input))) throw new ApiError(400, "invalid_request", "settings must be an object");
   if (adapter !== "email") {
-    if (input && Object.keys(input).length) throw new ApiError(400, "invalid_request", `${getAdapter(adapter).manifest.label} channels have no settings`);
-    return {};
+    const manifest = getAdapter(adapter).manifest;
+    const schema: JsonSchemaLike | undefined = manifest.settings;
+    if (!schema) {
+      if (input && Object.keys(input).length) throw new ApiError(400, "invalid_request", `${manifest.label} channels have no settings`);
+      return {};
+    }
+    try {
+      return normalizeDeclaredSettings(manifest.label, schema, input, current);
+    } catch (error) {
+      throw new ApiError(400, "invalid_request", (error as Error).message);
+    }
   }
   const merged = { ...current, ...input };
   for (const key of Object.keys(merged)) {

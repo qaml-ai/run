@@ -26,6 +26,7 @@ import type { ChannelOrigin, ChannelRunEvent, ChannelRuntimeConfig } from "./typ
 
 export { getChannelStub } from "./stub.ts";
 import { approvalVerdict, configChanges, framePrompt, mayAnswer, pairingCodeIn, readInboundFile, replyBody, sharedBeyondOwner } from "./channel-do-pure.ts";
+import { isQuietReply, mayBecomeQuiet, quietAllowed, triggerMode, triggers } from "./channel-do-pure.ts";
 import { outboxBackoffMs } from "../lib/retry-schedules.ts";
 import { createKeyedSerializer } from "../lib/reliable.ts";
 
@@ -117,6 +118,11 @@ interface TurnRow {
   status_text: string | null;
   /** Who pressed Stop. */
   stopped_by: string | null;
+  /**
+   * 1 when a message that did not address the agent started this turn (trigger mode thread/all): it may answer
+   * `[quiet]`, its stream is held while it still could, and a failure posts no notice.
+   */
+  quiet_ok: number | null;
 }
 
 interface ThreadRow {
@@ -218,7 +224,7 @@ export class ChannelDO extends DurableObject<Env> {
       const turnColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(turns)").toArray();
       for (const [column, type] of [
         ["asker_handle", "TEXT"], ["asker_verified", "INTEGER"], ["ack_ref", "TEXT"], ["stop_ref", "TEXT"],
-        ["status_text", "TEXT"], ["stopped_by", "TEXT"],
+        ["status_text", "TEXT"], ["stopped_by", "TEXT"], ["quiet_ok", "INTEGER"],
       ] as const) {
         if (!turnColumns.some(({ name }) => name === column)) {
           this.ctx.storage.sql.exec(`ALTER TABLE turns ADD COLUMN ${column} ${type}`);
@@ -402,7 +408,8 @@ export class ChannelDO extends DurableObject<Env> {
     const who = this.whoNow(cfg, event);
     if (cfg.adapter !== "slack" || !who.sender || event.sender.isBot) return who;
     // Chatter in a thread the bot isn't in is dropped: no lookup, so no names of people who never wrote to it.
-    if (event.kind === "message" && !event.mentionsBot && !this.readThread(this.targetKey(this.targetFor(event)))?.agent_id) return who;
+    if (event.kind === "message" && !event.mentionsBot && triggerMode(cfg.settings) !== "all"
+      && !this.readThread(this.targetKey(this.targetFor(event)))?.agent_id) return who;
     try {
       const ctx = await this.ctxFor(cfg);
       const group = event.conversation.type !== "dm";
@@ -450,6 +457,9 @@ export class ChannelDO extends DurableObject<Env> {
     let recorded = 0;
     this.ctx.storage.transactionSync(() => {
       for (const event of events) {
+        // A message nobody addressed to the bot, opening a new thread: no agent is in it, so unless the channel
+        // answers everything it is neither a turn nor context. Not recorded, as before adapters passed these on.
+        if (event.kind === "message" && !event.mentionsBot && event.thread?.isNew && triggerMode(cfg.settings) !== "all") continue;
         const who = this.whoNow(cfg, event);
         const fresh = sql.exec(
           "INSERT INTO dedupe (event_id, at) VALUES (?1, ?2) ON CONFLICT DO NOTHING RETURNING event_id", event.id, now,
@@ -644,6 +654,8 @@ export class ChannelDO extends DurableObject<Env> {
   /** A turn that could not start tells the sender so, once: never a silent drop. */
   private async notifyFailure(cfg: ChannelRuntimeConfig, event: InboundEvent, code: string): Promise<void> {
     if (event.kind !== "message" && event.kind !== "command") return;
+    // Chatter a trigger mode picked up was never aimed at the agent: no public apology for it.
+    if (!event.mentionsBot) return;
     const target = this.targetFor(event);
     const key = this.targetKey(target);
     this.upsertThread(key, target, event.meta);
@@ -746,7 +758,7 @@ export class ChannelDO extends DurableObject<Env> {
   }
 
   /** Inbound limits: per sender a minute and a day, per channel a day. One notice per window, then quiet. */
-  private overLimit(cfg: ChannelRuntimeConfig, senderId: string): { over: boolean; notify: boolean; which?: string } {
+  private overLimit(cfg: ChannelRuntimeConfig, senderId: string, mayNotify = true): { over: boolean; notify: boolean; which?: string } {
     const now = Date.now();
     const checks: [string, number, number][] = [
       [`s1m:${senderId}`, 60_000, cfg.limits.perSenderPerMinute],
@@ -759,6 +771,8 @@ export class ChannelDO extends DurableObject<Env> {
         "SELECT count, window_start, notified FROM counters WHERE key = ?1", key,
       ).toArray()[0];
       if (row && now - row.window_start < windowMs && row.count >= max) {
+        // Only a notice actually sent uses up the window's one notice.
+        if (!mayNotify) return { over: true, notify: false, which: key.split(":")[0] };
         sql.exec("UPDATE counters SET notified = 1 WHERE key = ?1", key);
         return { over: true, notify: row.notified === 0, which: key.split(":")[0] };
       }
@@ -788,22 +802,39 @@ export class ChannelDO extends DurableObject<Env> {
     }
     const code = pairingCodeIn(event);
     if (code && event.kind !== "action" && await this.tryPair(cfg, adapter, event, code, who)) return;
-    // In a group or channel, only an addressed message starts a turn. In a thread the bot is in, the rest (from
-    // anyone in it) is context for that thread's agent: it never runs a turn, so access does not apply.
+    // In a group or channel, an addressed message starts a turn; so does an unaddressed one the channel's trigger mode
+    // takes (`thread`: in a thread the bot is in; `all`: any) from a sender access allows. Otherwise, in a thread the
+    // bot is in, it (from anyone in it) is context for that thread's agent: it never runs a turn, so access does not apply.
+    const trigger = triggerMode(cfg.settings);
     if (event.kind === "message" && !event.mentionsBot) {
       const target = this.targetFor(event);
-      const thread = this.readThread(this.targetKey(target));
-      if (thread?.agent_id) {
+      const key = this.targetKey(target);
+      const thread = this.readThread(key);
+      // While the agent waits on a question or approval here, unaddressed chatter must neither answer it by text ("ok,
+      // checking with finance") nor supersede it with a new turn. Nor can it be a context note: the note is written into
+      // the agent's conversation, which waits behind the parked turn, and would hold this inbox until the answer.
+      const waiting = this.sql().exec("SELECT 1 FROM pending_inputs WHERE target_key = ?1 AND state = 'pending' LIMIT 1", key).toArray().length > 0;
+      if (waiting) {
+        this.log("inbound", "dropped", { eventId: event.id, detail: "awaiting_input", who });
+        return;
+      }
+      const wanted = triggers(trigger, Boolean(thread?.agent_id));
+      const allowed = wanted ? this.accessFor(cfg, event.sender) : undefined;
+      const taken = wanted && allowed!.ok;
+      if (!taken && thread?.agent_id) {
         const senderLabel = event.sender.name ?? event.sender.handle ?? event.sender.id;
         await getAgentStub(this.env, thread.agent_id).appendPassiveNote(
           `[Channel message from ${senderLabel} (id ${event.sender.id}) in this thread, not addressed to you]\n${event.text}`,
           { channel: cfg.id, eventId: event.id },
         );
         this.log("inbound", "context_note", { eventId: event.id, conversation: target.conversation, who });
-      } else {
-        this.log("inbound", "dropped", { eventId: event.id, detail: "not_addressed", who });
+        return;
       }
-      return;
+      if (!taken) {
+        if (allowed && !allowed.ok) this.log("inbound", "access_denied", { eventId: event.id, conversation: event.conversation.id, detail: allowed.reason, who });
+        else this.log("inbound", "dropped", { eventId: event.id, detail: "not_addressed", who });
+        return;
+      }
     }
     const access = this.accessFor(cfg, event.sender);
     if (!access.ok) {
@@ -839,7 +870,8 @@ export class ChannelDO extends DurableObject<Env> {
       }
     }
 
-    const limit = this.overLimit(cfg, event.sender.id);
+    // A message nobody addressed to the agent gets no notice: the channel would hear about chatter it never aimed at it.
+    const limit = this.overLimit(cfg, event.sender.id, event.mentionsBot);
     if (limit.over) {
       this.log("inbound", "rate_limited", { eventId: event.id, conversation: target.conversation, detail: limit.which, who });
       if (limit.notify) {
@@ -881,7 +913,7 @@ export class ChannelDO extends DurableObject<Env> {
         public: cfg.adapter === "email",
       };
       const run: RunRecord = await agentStub.startRun({
-        prompt: framePrompt(event, origin, notes),
+        prompt: framePrompt(event, origin, notes, trigger),
         actor: `channel:${cfg.adapter}:${event.sender.id}`,
         idempotencyKey: `channel:${cfg.id}:${event.id}`,
         wait: false,
@@ -892,9 +924,10 @@ export class ChannelDO extends DurableObject<Env> {
       });
       const now = Date.now();
       const inserted = this.sql().exec(
-        `INSERT INTO turns (run_id, agent_id, target_key, asker, asker_handle, asker_verified, status, started_at, typing_at, ack_ref)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, 0, ?8) ON CONFLICT(run_id) DO NOTHING`,
+        `INSERT INTO turns (run_id, agent_id, target_key, asker, asker_handle, asker_verified, status, started_at, typing_at, ack_ref, quiet_ok)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, 0, ?8, ?9) ON CONFLICT(run_id) DO NOTHING`,
         run.id, agentId, tkey, event.sender.id, event.sender.handle ?? null, event.sender.verified ? 1 : 0, now, ackRef,
+        quietAllowed(trigger) && !event.mentionsBot ? 1 : 0,
       ).rowsWritten > 0;
       // A retried inbox row whose turn exists already: the reaction stays only while that turn still owns it.
       if (!inserted && ackRef && this.readTurn(run.id)?.ack_ref !== ackRef) this.reactLater(cfg, adapter, target, ackRef, false);
@@ -1193,7 +1226,15 @@ export class ChannelDO extends DurableObject<Env> {
     this.sql().exec("UPDATE turns SET status = 'done' WHERE run_id = ?1", message.runId);
     if (message.type === "failed") {
       const code = message.error?.code ?? "run_failed";
-      this.enqueue(turn.target_key, message.runId, { op: "send", part: { type: "text", markdown: `Sorry, the agent couldn't finish this (${code}).` } });
+      if (turn.quiet_ok) {
+        // Unaddressed chatter: no public apology (out of credit, every message in the channel would get one).
+        if (turn.stream_ref && turn.stream_mode === "native") {
+          this.enqueue(turn.target_key, message.runId, { op: "stream_end", ref: turn.stream_ref, text: "", streamLen: turn.stream_len });
+        }
+        await this.clearStatus(cfg, adapter, turn);
+      } else {
+        this.enqueue(turn.target_key, message.runId, { op: "send", part: { type: "text", markdown: `Sorry, the agent couldn't finish this (${code}).` } });
+      }
       if (turn.stop_ref !== null) this.enqueue(turn.target_key, message.runId, { op: "delete", stopOf: message.runId });
       this.log("turn", "failed", { detail: `${message.runId}:${code}` });
     } else {
@@ -1218,11 +1259,14 @@ export class ChannelDO extends DurableObject<Env> {
   private async finishTurn(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, turn: TurnRow, text: string): Promise<void> {
     this.sql().exec("UPDATE turns SET status = 'done' WHERE run_id = ?1", turn.run_id);
     const max = adapter.manifest.capabilities.maxTextLength;
-    if (!text.trim()) {
+    const quiet = Boolean(turn.quiet_ok) && isQuietReply(text);
+    if (!text.trim() || quiet) {
       if (turn.stream_ref && turn.stream_mode === "native") {
         this.enqueue(turn.target_key, turn.run_id, { op: "stream_end", ref: turn.stream_ref, text: "", streamLen: turn.stream_len });
       }
-      this.log("turn", "empty_reply", { detail: turn.run_id });
+      // Nothing is posted, so nothing replaces the status line: clear it.
+      await this.clearStatus(cfg, adapter, turn);
+      this.log("turn", quiet ? "quiet_reply" : "empty_reply", { detail: turn.run_id });
       return;
     }
     if (turn.stream_ref && turn.stream_mode === "native") {
@@ -1234,6 +1278,18 @@ export class ChannelDO extends DurableObject<Env> {
       ? (this.enqueue(turn.target_key, turn.run_id, { op: "edit", ref: turn.stream_ref, part: { type: "text", markdown: chunks[0]! } }), chunks.slice(1))
       : chunks;
     for (const chunk of rest) this.enqueue(turn.target_key, turn.run_id, { op: "send", part: { type: "text", markdown: chunk } });
+  }
+
+  /** A turn that ends without a reply: take its status line down (`typing(…, "")`; a typing indicator ends by itself). */
+  private async clearStatus(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, turn: TurnRow): Promise<void> {
+    if (!adapter.typing || !adapter.manifest.capabilities.typing || turn.stream_ref) return;
+    const thread = this.readThread(turn.target_key);
+    if (!thread) return;
+    try {
+      await adapter.typing(await this.ctxFor(cfg), this.threadTarget(thread), "");
+    } catch (error) {
+      this.log("typing", "failed", { detail: (error as Error).message });
+    }
   }
 
   private readTurn(runId: string): TurnRow | null {
@@ -1270,6 +1326,8 @@ export class ChannelDO extends DurableObject<Env> {
     }
     const text = message.text;
     if (!text.trim() || text.length <= turn.stream_len) return;
+    // Where the agent may answer `[quiet]`, nothing starts showing until the text can no longer be exactly that.
+    if (!turn.stream_ref && turn.quiet_ok && mayBecomeQuiet(text)) return;
     const max = adapter.manifest.capabilities.maxTextLength;
     const mode = turn.stream_mode ?? (adapter.stream ? "native" : adapter.manifest.capabilities.edit ? "edit" : "none");
     if (mode === "none") return;
@@ -1395,12 +1453,20 @@ export class ChannelDO extends DurableObject<Env> {
 
   // ---- Typing ----
 
-  private async typingNow(cfg: ChannelRuntimeConfig, runId: string): Promise<void> {
+  /**
+   * Shows (or refreshes) a running turn's status. In the turn's chain, after a check that it is still running and not
+   * streaming: a fast reply (a `[quiet]` one clears the status) never has "is thinking…" land after it.
+   */
+  private typingNow(cfg: ChannelRuntimeConfig, runId: string): Promise<void> {
+    return this.turnChains.run(runId, () => this.typingInChain(cfg, runId));
+  }
+
+  private async typingInChain(cfg: ChannelRuntimeConfig, runId: string): Promise<void> {
     const adapter = getAdapter(cfg.adapter!);
     if (!adapter.typing || !adapter.manifest.capabilities.typing) return;
     const turn = this.readTurn(runId);
     const thread = turn ? this.readThread(turn.target_key) : null;
-    if (!turn || !thread) return;
+    if (!turn || !thread || turn.status !== "running" || turn.stream_ref) return;
     try {
       await adapter.typing(await this.ctxFor(cfg), this.threadTarget(thread), turn.status_text ?? undefined);
     } catch (error) {

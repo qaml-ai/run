@@ -156,6 +156,35 @@ for await (const event of camel.channels.http(channel.id).stream({ endUser: "use
   started before the change are still signed with the old secret. A secret can't be removed: make a new channel
   without one.
 
+## Trigger modes: which messages the agent answers
+
+`settings.trigger` sets which group or channel messages start a turn (Slack today; `PATCH /v2/channels/:id` with
+`{"settings":{"trigger":"thread"}}`, `null` goes back to the default):
+
+| `trigger` | Starts a turn | Other messages |
+| --- | --- | --- |
+| `mention` (default) | an @mention, a DM, a button | in a thread the agent is in: context, not turns |
+| `thread` | also every message in a thread the agent is already in | elsewhere: ignored |
+| `all` | every message in every channel the bot is a member of (and DMs) | none |
+
+Messages from bots (the agent's own, other apps, Slackbot reminders), and edits, deletions and joins never start a
+turn. Access still applies: a message from someone access doesn't let in starts nothing (in a thread the agent is in it
+stays context). Slack only sends channel messages for channels the bot has been added to (`/invite @yourbot`).
+
+A message without a mention never answers an open question or approval by text and never supersedes it: while the
+agent waits on one in a thread, other messages there are dropped (buttons and replies that mention it still answer).
+A turn such a message started posts no "slow down" notice and no "Sorry, …" failure notice: on an `all` channel out of
+credit, every message would get one.
+
+In `thread` and `all` mode the agent is told, for a message that did not mention it, that it may reply with exactly
+`[quiet]`. That reply (trimmed) posts nothing: no message, no stream, and the status line is cleared. Streaming waits
+until the text can no longer be `[quiet]`, so the token never shows. A reply to a mention or a DM, or any reply in
+`mention` mode, is posted whatever it says. Mentions of other people stay in the text the agent sees (`<@U…>`), so it
+can tell a message meant for a colleague.
+
+A message that arrives while the thread's agent is still answering an earlier one does not join that run: it starts
+its own run, which the agent queues behind the first, and gets its own reply.
+
 ## Access
 
 | `access.mode` | Who may start turns | Notes |

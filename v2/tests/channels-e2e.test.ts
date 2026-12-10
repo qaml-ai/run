@@ -58,13 +58,19 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     if (path.startsWith("/azure")) {
       const text = JSON.stringify(body.input ?? "");
       const slow = text.includes("SLOW_STREAM");
-      const deltas = slow ? ["Part one. ", "Part two. ", "Part three. ", "Part four. ", "Part five."] : ["reply ok"];
+      // The agent choosing silence, slowly enough that its first half ("[qu") reaches the channel as progress.
+      const quiet = text.includes("QUIET_PLEASE");
+      // A reply that starts like "[quiet]" and turns into a normal one: what was held back must still all show.
+      const fakeout = text.includes("QUIET_FAKEOUT");
+      const deltas = slow ? ["Part one. ", "Part two. ", "Part three. ", "Part four. ", "Part five."]
+        : quiet ? ["[qu", "iet]"] : fakeout ? ["[qu", "ite a reply]"] : text.includes("QUIET_FAST") ? ["[quiet]"] : ["reply ok"];
       res.writeHead(200, { "content-type": "text/event-stream" });
       const write = (event: Record<string, unknown>) => res.write(`event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`);
       write({ type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] } });
       for (const delta of deltas) {
         write({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta });
         if (slow) await new Promise(resolve => setTimeout(resolve, 900));
+        if (quiet || fakeout) await new Promise(resolve => setTimeout(resolve, 1_500));
       }
       const full = deltas.join("");
       write({ type: "response.output_item.done", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: full }] } });
@@ -770,6 +776,155 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     await json(await request(`${runPath}/cancel`, "POST", {}, auth));
     await waitFor("stream closed", () => callsOf("slack:chat.stopStream").find(call => call.body.channel === "C15" && call.body.ts === started.ts), 20_000);
     assert.equal((await json(await request(runPath, "GET", undefined, auth))).status, "cancelled");
+  });
+
+  await t.test("slack: trigger modes (mention, thread, all), [quiet] replies, no bot loops", async () => {
+    const tr = await json(await request("/v2/channels", "POST", {
+      kind: "slack", definition: "streamer", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, access: { mode: "workspace" },
+    }, auth), 201);
+    assert.deepEqual(tr.settings ?? {}, {}, "no trigger setting: mention");
+    assert.match(await (await request(`/v2/channels/${tr.id}`, "PATCH", { settings: { trigger: "everything" } }, auth)).text(), /settings\.trigger must be one of/);
+    const C = "C20";
+    let n = 0;
+    const ts = () => `1700001${String(++n).padStart(3, "0")}.000100`;
+    const settle = () => new Promise(resolve => setTimeout(resolve, 1_500));
+    const replied = (thread: string) => inThread(C, thread).length > 0;
+    const log = async () => (await events(tr.id)).events as any[];
+
+    // mention (default): top-level chatter is not even recorded; a reply in the bot's thread is context.
+    const chatter = ts();
+    await slackEvent(tr.id, { type: "message", channel: C, user: "U1", ts: chatter, text: "plain chatter" });
+    const opened = ts();
+    await slackEvent(tr.id, { type: "app_mention", channel: C, user: "U1", ts: opened, text: "<@UBOT> hello" });
+    await waitFor("mention reply", () => replied(opened));
+    await slackEvent(tr.id, { type: "message", channel: C, user: "U2", ts: ts(), thread_ts: opened, text: "fyi" });
+    await waitFor("context note", async () => (await log()).some(e => e.outcome === "context_note"));
+    await settle();
+    assert.equal(replied(chatter), false);
+    assert.equal(inThread(C, opened).length, 1, "mention mode: the reply in the thread is context, not a turn");
+    assert.ok(!(await log()).some(e => e.eventId === `slack:${C}:${chatter}`), "unaddressed top-level chatter is not recorded");
+
+    // thread: every reply in a thread the agent is in starts a turn; elsewhere nothing changes.
+    const patched = await json(await request(`/v2/channels/${tr.id}`, "PATCH", { settings: { trigger: "thread" } }, auth));
+    assert.deepEqual(patched.settings, { trigger: "thread" });
+    await slackEvent(tr.id, { type: "message", channel: C, user: "U2", ts: ts(), thread_ts: opened, text: "and now?" });
+    await waitFor("thread reply answered", () => inThread(C, opened).length === 2);
+    const strangerThread = ts();
+    await slackEvent(tr.id, { type: "message", channel: C, user: "U1", ts: strangerThread, text: "a thread without the bot" });
+    await slackEvent(tr.id, { type: "message", channel: C, user: "U2", ts: ts(), thread_ts: strangerThread, text: "reply in it" });
+    await settle();
+    assert.equal(replied(strangerThread), false, "thread mode: not in threads the agent isn't in");
+
+    // all: every message in the channel; bots (another, or this one) never start a turn.
+    await json(await request(`/v2/channels/${tr.id}`, "PATCH", { settings: { trigger: "all" } }, auth));
+    // Fake Slack on loopback: from the webhook POST, how long until Slack is answered, the status line shows, and the
+    // reply starts (a stub model answers at once, so this is our code: agent creation, run start, outbox). One Slack
+    // channel each, so Slack's own one-message-a-second channel bucket doesn't set the number.
+    const timings: { ack: number; status: number; reply: number }[] = [];
+    for (let i = 0; i < 8; i++) {
+      const thread = ts();
+      const C = `C3${i}`;
+      const sent = Date.now();
+      const response = await slackEvent(tr.id, { type: "message", channel: C, user: "U3", ts: thread, text: `all mode ${i}` });
+      assert.equal(response.status, 200);
+      const ack = Date.now() - sent;
+      await waitFor("all-mode reply", () => inThread(C, thread).length > 0);
+      const first = (path: string) => Math.min(...callsOf(path)
+        .filter(call => (call.body.channel ?? call.body.channel_id) === C && call.body.thread_ts === thread).map(call => call.at));
+      timings.push({
+        ack,
+        status: first("slack:assistant.threads.setStatus") - sent,
+        reply: Math.min(first("slack:chat.startStream"), first("slack:chat.postMessage")) - sent,
+      });
+    }
+    if (process.env.CHANNEL_E2E_TIMINGS) console.log(`TRIGGER_ALL_TIMINGS ${JSON.stringify(timings)}`);
+    const botThread = ts();
+    await slackEvent(tr.id, { type: "message", channel: C, user: "UOTHER", bot_id: "B2", ts: botThread, text: "I am a bot" });
+    const ownThread = ts();
+    await slackEvent(tr.id, { type: "message", channel: C, user: "UBOT", bot_id: "B1", ts: ownThread, text: "reply ok" });
+    await settle();
+    assert.equal(replied(botThread), false, "another bot's message starts nothing");
+    assert.equal(replied(ownThread), false, "the agent's own message starts nothing");
+
+    // [quiet] in all mode: nothing posted or streamed (not even "[qu"), and the status line is cleared.
+    const hush = ts();
+    await slackEvent(tr.id, { type: "message", channel: C, user: "U1", ts: hush, text: "QUIET_PLEASE" });
+    const quietReplies = async () => (await log()).filter(e => e.type === "turn" && e.outcome === "quiet_reply").length;
+    await waitFor("quiet reply", async () => (await quietReplies()) === 1, 30_000);
+    await settle();
+    const statusOf = (thread: string) => callsOf("slack:assistant.threads.setStatus").filter(call => call.body.thread_ts === thread);
+    assert.deepEqual(inThread(C, hush), [], "a [quiet] reply posts and streams nothing");
+    assert.equal(statusOf(hush).at(-1)?.body.status, "", "the status line is cleared last");
+    // A model that answers "[quiet]" at once: the status line set at the turn's start never lands after the clear.
+    const fast = ts();
+    await slackEvent(tr.id, { type: "message", channel: C, user: "U1", ts: fast, text: "QUIET_FAST" });
+    await waitFor("fast quiet reply", async () => (await quietReplies()) === 2, 30_000);
+    await settle();
+    assert.deepEqual(inThread(C, fast), []);
+    assert.ok(statusOf(fast).every(call => call.body.status === "") || statusOf(fast).at(-1)?.body.status === "", "no status left showing");
+    // Held text that stops looking like [quiet] is streamed whole.
+    const fakeout = ts();
+    await slackEvent(tr.id, { type: "message", channel: C, user: "U1", ts: fakeout, text: "QUIET_FAKEOUT" });
+    const first = await waitFor("fakeout shown", () => callsOf("slack:chat.startStream").find(call => call.body.thread_ts === fakeout)
+      ?? posts(C).find(call => call.body.thread_ts === fakeout), 30_000);
+    let shown = String(first.body.text ?? "");
+    if (first.path === "slack:chat.startStream") {
+      await waitFor("fakeout stream stopped", () => callsOf("slack:chat.stopStream").some(call => call.body.ts === first.ts), 30_000);
+      shown = [first, ...callsOf("slack:chat.appendStream"), ...callsOf("slack:chat.stopStream")]
+        .filter(call => call === first || call.body.ts === first.ts).map(call => call.body.markdown_text ?? "").join("");
+    }
+    assert.equal(shown, "[quite a reply]");
+
+    // A sender access doesn't let in starts nothing, and the log says why.
+    const outsider = ts();
+    const body = JSON.stringify({ type: "event_callback", team_id: "T2", event_id: `Ev${++updateId}`, event: { type: "message", team: "T2", channel: C, user: "UOUT", ts: outsider, text: "from another workspace" } });
+    await request(`/v2/channels/${tr.id}/inbound`, "POST", body, slackSign(body));
+    await waitFor("outsider denied", async () => (await log()).some(e => e.eventId === `slack:${C}:${outsider}` && e.outcome === "access_denied"));
+    assert.equal(replied(outsider), false);
+
+    // Back to mention (null resets): [quiet] is an ordinary reply there.
+    assert.deepEqual((await json(await request(`/v2/channels/${tr.id}`, "PATCH", { settings: { trigger: null } }, auth))).settings, {});
+    const loud = ts();
+    await slackEvent(tr.id, { type: "app_mention", channel: C, user: "U1", ts: loud, text: "<@UBOT> QUIET_PLEASE" });
+    await waitFor("[quiet] posted in mention mode", () => replied(loud), 30_000);
+  });
+
+  await t.test("slack: in thread mode, unaddressed replies never answer or supersede an open question, nor hold the inbox", async () => {
+    const asking = await json(await request("/v2/channels", "POST", {
+      kind: "slack", definition: "asker", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, access: { mode: "workspace" },
+      settings: { trigger: "thread" },
+    }, auth), 201);
+    const thread = "1700002001.000100";
+    await slackEvent(asking.id, { type: "app_mention", channel: "C40", user: "U1", ts: thread, text: '<@UBOT> [CALL:ask_human {"question":"Deploy?","options":["go","stop"]}]' });
+    const card = await waitFor("question card", () => posts("C40").find(call => call.body.thread_ts === thread && call.body.blocks));
+    await slackEvent(asking.id, { type: "message", channel: "C40", user: "U1", ts: "1700002002.000100", thread_ts: thread, text: "go ask finance first" });
+    // Dropped, not a context note: the agent's conversation waits behind the parked turn, and the inbox must not.
+    await waitFor("dropped while waiting", async () => (await events(asking.id)).events.some((e: any) => e.eventId === "slack:C40:1700002002.000100" && e.outcome === "dropped" && e.detail === "awaiting_input"));
+    assert.ok(!callsOf("slack:chat.update").some(call => call.body.ts === card.ts), "the question is still open");
+    // The button still answers it.
+    const actions = card.body.blocks.find((block: any) => block.type === "actions");
+    const payload = JSON.stringify({
+      type: "block_actions", trigger_id: `tr${++updateId}`, user: { id: "U1", team_id: "T1" }, channel: { id: "C40" },
+      message: { ts: card.ts, thread_ts: thread }, actions: [{ action_id: actions.elements[1].action_id, value: actions.elements[1].value }],
+    });
+    const form = `payload=${encodeURIComponent(payload)}`;
+    await request(`/v2/channels/${asking.id}/inbound`, "POST", form, slackSign(form, "application/x-www-form-urlencoded"));
+    await waitFor("answered by the button", () => callsOf("slack:chat.update").some(call => String(call.body.text).includes("Answered: stop")));
+  });
+
+  await t.test("slack: over a limit, unaddressed chatter gets no notice and doesn't use up the one a mention gets", async () => {
+    const limited = await json(await request("/v2/channels", "POST", {
+      kind: "slack", definition: "streamer", credentials: { botToken: SLACK_TOKEN, signingSecret: SLACK_SECRET }, access: { mode: "workspace" },
+      settings: { trigger: "all" }, limits: { perSenderPerMinute: 1 },
+    }, auth), 201);
+    await slackEvent(limited.id, { type: "message", channel: "C41", user: "U5", ts: "1700002101.000100", text: "first" });
+    await waitFor("first answered", () => inThread("C41", "1700002101.000100").length > 0);
+    await slackEvent(limited.id, { type: "message", channel: "C41", user: "U5", ts: "1700002102.000100", text: "second" });
+    await waitFor("rate limited", async () => (await events(limited.id)).events.some((e: any) => e.eventId === "slack:C41:1700002102.000100" && e.outcome === "rate_limited"));
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+    assert.deepEqual(inThread("C41", "1700002102.000100"), [], "no notice for chatter");
+    await slackEvent(limited.id, { type: "app_mention", channel: "C41", user: "U5", ts: "1700002103.000100", text: "<@UBOT> third" });
+    await waitFor("the mention gets the notice", () => posts("C41").some(call => call.body.thread_ts === "1700002103.000100" && /faster than this agent accepts/.test(String(call.body.text))));
   });
 
   // ---------------------------------------------------------------- Email

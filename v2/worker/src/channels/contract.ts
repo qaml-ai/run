@@ -105,6 +105,28 @@ export interface JsonSchemaLike {
   additionalProperties?: boolean;
 }
 
+/**
+ * When a group or channel message that does not address the bot starts a turn (the core's `trigger` setting, for
+ * adapters that list it in `manifest.settings`). `mention` (the default): only a mention, a DM or a button; other
+ * messages in a thread the bot is in are context. `thread`: also every message in a thread the bot is already in.
+ * `all`: every message in every conversation the bot is in. Adapters always emit such messages with
+ * `mentionsBot: false`; the core decides.
+ */
+export type TriggerMode = "mention" | "thread" | "all";
+export const TRIGGER_MODES: readonly TriggerMode[] = ["mention", "thread", "all"];
+export const TRIGGER_SETTING = {
+  type: "string",
+  enum: TRIGGER_MODES,
+  default: "mention",
+  description: "mention: only mentions and DMs start a turn. thread: also every reply in a thread the agent is in. all: every message in the conversations the agent is in.",
+} as const;
+
+/**
+ * A final reply that is exactly this (trimmed), on a channel whose trigger is `thread` or `all`, posts nothing: the
+ * agent saw a message that needs no answer from it. Elsewhere it is an ordinary reply.
+ */
+export const QUIET_REPLY = "[quiet]";
+
 export interface AdapterManifest {
   contract: typeof CHANNEL_CONTRACT;
   id: string;
@@ -114,6 +136,7 @@ export interface AdapterManifest {
   egressHosts: string[];
   /** Credentials the user supplies. `hosts` limits where each secret placeholder may be substituted. */
   secrets: { name: string; label: string; pattern?: string; hosts?: string[] }[];
+  /** Settings the user may set on the channel (`settings` on create and PATCH), validated against this. */
   settings?: JsonSchemaLike;
   capabilities: {
     threads: boolean;
