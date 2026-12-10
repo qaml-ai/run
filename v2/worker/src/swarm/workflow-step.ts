@@ -126,6 +126,12 @@ export interface WorkflowStartOptions {
   notify?: { webhook: string } | null;
   /** Set by `runWorkflow`: the SHA-256 of `code`, so a reused `idempotencyKey` with other code is refused. */
   codeHash?: string;
+  /** Set by `runWorkflow`: the SHA-256 of the workflow JS prelude, checked on wake (`workflow_runtime_incompatible`). */
+  preludeHash?: string;
+  /** Optional caller-supplied actor identity (tenant credential only) enforced on interactive waits. */
+  actor?: string;
+  /** True for background workflows (`wait: false`) where Class A interactive calls may park. */
+  allowInteractivePark?: boolean;
   /**
    * Set by the REST routes (never taken from a request body): who started the workflow. `wf.run({ definition })`
    * workers wield the definition's stored credentials, so a definition that attaches any needs what
@@ -134,11 +140,26 @@ export interface WorkflowStartOptions {
   runnerAuth?: WorkflowRunnerAuth;
 }
 
-/** The parts of the caller's AuthContext the definition-credential check reads. */
-export type WorkflowRunnerAuth = Pick<AuthContext, "kind" | "tenantId" | "scopes"> & { memberGrant?: true };
+/** The parts of the caller's AuthContext the definition-credential check & wake auth check read. */
+export type WorkflowRunnerAuth = Pick<AuthContext, "kind" | "tenantId" | "scopes"> & {
+  memberGrant?: true;
+  keyId?: string;
+  accountId?: string;
+  agentId?: string;
+  oauthGrantId?: string;
+};
 
 export function workflowRunnerAuth(auth: AuthContext): WorkflowRunnerAuth {
-  return { kind: auth.kind, tenantId: auth.tenantId, scopes: [...(auth.scopes ?? [])], ...(auth.memberGrant ? { memberGrant: true as const } : {}) };
+  return {
+    kind: auth.kind,
+    tenantId: auth.tenantId,
+    scopes: [...(auth.scopes ?? [])],
+    ...(auth.memberGrant ? { memberGrant: true as const } : {}),
+    ...(auth.kind !== "oauth" && auth.keyId ? { keyId: auth.keyId } : {}),
+    ...(auth.accountId ? { accountId: auth.accountId } : {}),
+    ...(auth.agentId ? { agentId: auth.agentId } : {}),
+    ...(auth.kind === "oauth" && auth.keyId ? { oauthGrantId: auth.keyId } : {}),
+  };
 }
 
 export interface WorkflowPersistedState {
@@ -151,6 +172,8 @@ export interface WorkflowPersistedState {
   notifyOnComplete?: boolean;
   notifyWebhook?: string | null;
   runnerAuth?: WorkflowRunnerAuth | null;
+  actor?: string | null;
+  allowInteractivePark?: boolean;
   maxChildren?: number;
   maxWallMs?: number;
   insideActiveRun?: boolean;
@@ -508,7 +531,7 @@ function pruneCompletedStepCache(t: Agent): void {
       `DELETE FROM step_cache
         WHERE rowid IN (
           SELECT sc.rowid FROM step_cache sc
-           WHERE sc.scope NOT IN (SELECT scope FROM workflow_runs WHERE status IN ('running', 'idle'))
+           WHERE sc.scope NOT IN (SELECT scope FROM workflow_runs WHERE status IN ('running', 'idle', 'parked'))
            ORDER BY sc.created_at DESC
            LIMIT -1 OFFSET ?1
         )`,
@@ -519,11 +542,21 @@ function pruneCompletedStepCache(t: Agent): void {
   }
 }
 
+export class WorkflowIdlePausedError extends Error {
+  constructor() {
+    super("Workflow paused at budget");
+    this.name = "WorkflowIdlePausedError";
+  }
+}
+
 export interface WorkflowExecutionController {
   readonly name: string | undefined;
   readonly description: string | null | undefined;
   readonly phases: WorkflowPhase[];
   readonly maxWallMs: number;
+  readonly actor: string | null;
+  readonly allowInteractivePark: boolean;
+  readonly runnerAuth: WorkflowRunnerAuth | null;
   readonly signal: AbortSignal;
   readonly callbacks: Pick<
     WorkflowHostCallbacks,
@@ -534,6 +567,9 @@ export interface WorkflowExecutionController {
   getPerModel(): Record<string, WorkflowPerModelUsage>;
   enrichSummary(summary: WorkflowExecutionSummary): WorkflowExecutionSummary;
   flushPendingCleanups(): Promise<void>;
+  persistStateJsonTx(): void;
+  emitDurableEvent(type: string, data: Record<string, unknown>): void;
+  detachController(): void;
   /**
    * Executes `wf.agent(prompt, opts)`: runs on the host agent when `opts.model` is omitted or matches the host's
    * model, or on an ephemeral worker configured from the host agent with `opts.model` when overriding per step.
@@ -557,13 +593,22 @@ export function createWorkflowExecutionController(
   insideActiveRun: boolean,
   writeRecord: (record: WorkflowRecord) => void,
   getBaseRecord: () => WorkflowRecord,
-  restore?: { restoredState?: WorkflowPersistedState | null; resumeCount?: number },
+  restore?: {
+    restoredState?: WorkflowPersistedState | null;
+    resumeCount?: number;
+    onIdleTeardown?: (persistTx: () => boolean, emitIdle: () => void) => Promise<void>;
+  },
 ): WorkflowExecutionController {
   const controllers = getControllerMap(t);
   const restored = restore?.restoredState ?? null;
   const parentRunId = insideActiveRun ? t.activeRunId : null;
 
-  if (controllers.size >= WF_MAX_OPEN_PER_AGENT) {
+  const dbOpenCount = Number(
+    t.ctx.storage.sql
+      .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM workflow_runs WHERE status IN ('running', 'idle') AND id != ?1`, workflowId)
+      .one()?.cnt ?? 0,
+  );
+  if (Math.max(controllers.size, dbOpenCount) >= WF_MAX_OPEN_PER_AGENT) {
     const message = `Agent already has ${WF_MAX_OPEN_PER_AGENT} open workflow runs`;
     const now = Date.now();
     const payload = { workflowId: null, code: "workflow_limit_exceeded", message };
@@ -634,6 +679,19 @@ export function createWorkflowExecutionController(
         : null;
 
   const runnerAuth: WorkflowRunnerAuth | null = body.runnerAuth ?? restored?.runnerAuth ?? null;
+  const inheritedParentActor =
+    body.actor === undefined && restored?.actor === undefined && parentRunId
+      ? t.ctx.storage.sql
+          .exec<{ actor: string | null }>(`SELECT actor FROM runs WHERE id = ?1 LIMIT 1`, parentRunId)
+          .toArray()[0]?.actor ?? null
+      : null;
+  const actor: string | null =
+    typeof body.actor === "string" && body.actor.trim()
+      ? body.actor.trim()
+      : typeof restored?.actor === "string" && restored.actor.trim()
+        ? restored.actor.trim()
+        : inheritedParentActor;
+  const allowInteractivePark = body.allowInteractivePark ?? restored?.allowInteractivePark ?? (body.wait === false);
   const checkedDefinitions = new Set<string>();
 
   const abortController = new AbortController();
@@ -682,6 +740,37 @@ export function createWorkflowExecutionController(
     };
   };
 
+  const serializePersistedState = (): string =>
+    JSON.stringify({
+      budgetUsd: budgetUsd ?? null,
+      totalCostUsd,
+      perModel: snapshotPerModel(),
+      childrenStarted,
+      keptChildrenCount,
+      pauseOnBudget,
+      notifyOnComplete,
+      notifyWebhook,
+      runnerAuth,
+      actor,
+      allowInteractivePark,
+      maxChildren,
+      maxWallMs,
+      insideActiveRun,
+      name: name ?? null,
+      description: description ?? null,
+      phases,
+      completedPhaseScopes: [...completedPhaseScopes],
+    } satisfies WorkflowPersistedState);
+
+  const persistStateJsonTx = () => {
+    if (t.destroying) return;
+    t.ctx.storage.sql.exec(
+      `UPDATE workflow_runs SET state_json = ?1 WHERE id = ?2`,
+      serializePersistedState(),
+      workflowId,
+    );
+  };
+
   const persistDurableState = (statusOverride?: WorkflowStatus) => {
     if (t.destroying) return;
     const base = getBaseRecord();
@@ -698,28 +787,7 @@ export function createWorkflowExecutionController(
     };
     writeRecord(updated);
     try {
-      t.ctx.storage.sql.exec(
-        `UPDATE workflow_runs SET state_json = ?1 WHERE id = ?2`,
-        JSON.stringify({
-          budgetUsd: budgetUsd ?? null,
-          totalCostUsd,
-          perModel: modelSummary,
-          childrenStarted,
-          keptChildrenCount,
-          pauseOnBudget,
-          notifyOnComplete,
-          notifyWebhook,
-          runnerAuth,
-          maxChildren,
-          maxWallMs,
-          insideActiveRun,
-          name: name ?? null,
-          description: description ?? null,
-          phases,
-          completedPhaseScopes: [...completedPhaseScopes],
-        } satisfies WorkflowPersistedState),
-        workflowId,
-      );
+      persistStateJsonTx();
     } catch {
       // Best-effort state_json update.
     }
@@ -859,6 +927,30 @@ export function createWorkflowExecutionController(
         );
       }
       if (!idle) {
+        if (restore?.onIdleTeardown) {
+          await restore.onIdleTeardown(
+            () => {
+              idle = true;
+              if (t.destroying) return false;
+              persistDurableState("idle");
+              return queueWorkflowOutbox(
+                t,
+                { ...getBaseRecord(), status: "idle", costUsd: totalCostUsd },
+                { notify: true, wake: true },
+              );
+            },
+            () => {
+              if (!t.destroying) {
+                emitDurable("workflow_status_idle", {
+                  reason: "budget_reached",
+                  costUsd: totalCostUsd,
+                  budgetUsd,
+                });
+              }
+            },
+          );
+          throw new WorkflowIdlePausedError();
+        }
         idle = true;
         if (!t.destroying) {
           const queued = inTransaction(t, () => {
@@ -927,10 +1019,16 @@ export function createWorkflowExecutionController(
     );
   };
 
-  const finalize = (record: WorkflowRecord, failedErr?: unknown) => {
-    controllers.delete(workflowId);
+  const detachController = () => {
+    if (controllers.get(workflowId) === entry) {
+      controllers.delete(workflowId);
+    }
     idle = false;
     wakeWaiters();
+  };
+
+  const finalize = (record: WorkflowRecord, failedErr?: unknown) => {
+    detachController();
     closeOpenPhases();
     // Flush any remaining pending cleanups best-effort in background if caller didn't await flushPendingCleanups().
     if (pendingCleanups.size > 0) {
@@ -976,6 +1074,9 @@ export function createWorkflowExecutionController(
     description,
     phases,
     maxWallMs,
+    actor,
+    allowInteractivePark,
+    runnerAuth,
     signal: abortController.signal,
     emitStarted() {
       persistDurableState("running");
@@ -1004,6 +1105,9 @@ export function createWorkflowExecutionController(
       };
     },
     flushPendingCleanups,
+    persistStateJsonTx,
+    emitDurableEvent: emitDurable,
+    detachController,
     async runAgentStep(prompt, opts, meta, runOnHost) {
       assertActive();
       let requestedModel: string | undefined;

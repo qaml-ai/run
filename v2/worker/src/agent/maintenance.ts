@@ -26,7 +26,7 @@ import { deliverDueAppWebhooks } from "./delivery.ts";
 import { syncIndexedModel } from "./lifecycle.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, nextEnqueuingRecoveryAt, notifyRunWaiters, queuedRunSupersedingInput, recoverEnqueuingRuns, reportStalledRuns, unstickRunQueue, watchableRuns } from "./runs.ts";
 import { reportAlarmJobFailure } from "./storage.ts";
-import { resumeInterruptedWorkflows, WORKFLOW_ACTIVE_FN } from "./workflows.ts";
+import { expireDueWorkflowWaits, resumeInterruptedWorkflows, WORKFLOW_ACTIVE_FN, WORKFLOW_WAIT_EXPIRY_FN } from "./workflows.ts";
 
 /**
  * A local tool over the hibernatable WebSocket may run as long as an MCP call. The pending call is
@@ -524,6 +524,9 @@ export async function runAlarmJob(t: Agent, job: AlarmJob, generation: number): 
     case WORKFLOW_ACTIVE_FN:
       resumeInterruptedWorkflows(t);
       return;
+    case WORKFLOW_WAIT_EXPIRY_FN:
+      await expireDueWorkflowWaits(t);
+      return;
     case VERIFY_ACTIVE_FN:
       if (!hasRunningVerification(t.ctx.storage.sql)) {
         t.alarmJobs.cancelSync(VERIFY_ACTIVE_JOB);
@@ -687,6 +690,7 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
       )
       .toArray();
     for (const inp of expiredInputs) t.expirePendingInputRow(inp);
+    await expireDueWorkflowWaits(t);
 
     reportStalledRuns(t, now);
     await unstickRunQueue(t, now).catch((error: unknown) => {
