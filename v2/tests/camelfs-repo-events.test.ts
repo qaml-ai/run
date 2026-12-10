@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { verifyWebhook } from "../sdk/src/webhooks.ts";
+import { resolveForkSourceCommit } from "../worker/src/camelfs.ts";
 import { assertSafeWebhookUrl } from "../worker/src/lib/webhook-url.ts";
 import type { ApiError } from "../worker/src/types.ts";
 import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
@@ -55,7 +56,7 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
   const routeCounters = new Map<string, number>();
 
   // Per-path behavior overrides for receiver tests.
-  let slowHoldMs = 2_500;
+  let slowHoldPromise: Promise<void> | null = null;
   let retryFailCount = 1;
 
   before(async () => {
@@ -103,10 +104,15 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
       }
 
       if (urlPath === "/slow") {
+        if (slowHoldPromise) {
+          await slowHoldPromise;
+          if (!res.writableEnded) res.writeHead(200).end("slow ok");
+          return;
+        }
         const timer = setTimeout(() => {
           pendingSlowTimers.delete(timer);
           if (!res.writableEnded) res.writeHead(200).end("slow ok");
-        }, slowHoldMs);
+        }, 50);
         timer.unref();
         pendingSlowTimers.add(timer);
         return;
@@ -634,7 +640,7 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     const verifiedChk = await verifySignedDelivery(chkDelivery, hook.secret);
 
     // Duplicate handoff with same eventId must be deduplicated by repo_event_seen.
-    const dupRes = await t.req<{ accepted: number; enqueued: number }>(
+    const dupRes = await t.req<{ accepted: number; enqueued: number; subscribed: { checkpoint: boolean; restored: boolean } }>(
       `/_test/tenant/${t.tenantId}/emit-repo-events`,
       "POST",
       {
@@ -650,12 +656,12 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
         ],
       },
     );
-    assert.deepEqual(dupRes, { accepted: 1, enqueued: 0 });
+    assert.deepEqual(dupRes, { accepted: 1, enqueued: 0, subscribed: { checkpoint: true, restored: false } });
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(deliveriesForPath("/retry", t.tenantId).filter((d) => d.parsed?.type === "repo.checkpoint").length, 1);
   });
 
-  it("6. never blocks or fails repo write, fork, or restore when receivers are slow or down", async () => {
+  it("6. never blocks or fails repo write, fork, or restore while receivers are hung or down", async () => {
     const t = await newTenant("receiver-down-or-slow");
     await t.req(
       "/v2/webhooks",
@@ -673,20 +679,37 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     const repo = await t.req<{ repoId: string; lineage: string; commit: string }>("/v2/repos", "POST", { name: "nonblocking" }, 201);
     await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 10, maxWaitMs: 20 });
 
-    const t0 = Date.now();
-    const w = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", {
-      puts: [{ path: "fast.txt", content: "nonblocking" }],
+    let releaseSlow!: () => void;
+    let slowSettled = false;
+    slowHoldPromise = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    }).then(() => {
+      slowSettled = true;
     });
-    const fork = await t.req<{ repoId: string }>(`/v2/repos/${repo.repoId}/fork`, "POST", { name: "nonblocking-fork" }, 201);
-    const restore = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/restore`, "POST", {
-      targetCommit: repo.commit,
-    });
-    const elapsedMs = Date.now() - t0;
 
-    assert.ok(w.commit);
-    assert.ok(fork.repoId);
-    assert.ok(restore.commit);
-    assert.ok(elapsedMs < 1_500, `repo ops took ${elapsedMs}ms; webhook delivery blocked the critical path`);
+    try {
+      // Trigger one fork so TenantDO holds an open HTTP request to /slow behind slowHoldPromise.
+      await t.req(`/v2/repos/${repo.repoId}/fork`, "POST", { name: "slow-trigger-fork" }, 201);
+      await waitFor(() => deliveriesForPath("/slow", t.tenantId).length >= 1, 15_000, "/slow request in flight");
+      assert.equal(slowSettled, false);
+
+      // All three repo mutations must complete while /slow is still blocked.
+      const w = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", {
+        puts: [{ path: "fast.txt", content: "nonblocking" }],
+      });
+      const fork = await t.req<{ repoId: string }>(`/v2/repos/${repo.repoId}/fork`, "POST", { name: "nonblocking-fork" }, 201);
+      const restore = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/restore`, "POST", {
+        targetCommit: repo.commit,
+      });
+
+      assert.ok(w.commit);
+      assert.ok(fork.repoId);
+      assert.ok(restore.commit);
+      assert.equal(slowSettled, false, "repo operations returned before the pending /slow request completed");
+    } finally {
+      releaseSlow();
+      slowHoldPromise = null;
+    }
 
     // Confirm /down actually received failed attempts asynchronously.
     await waitFor(() => deliveriesForPath("/down", t.tenantId).length >= 1, 15_000, "async /down attempt");
@@ -769,5 +792,383 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
       15_000,
       "recorded redirect delivery error",
     );
+  });
+
+  it("9. gates unsubscribed tenants at the source after one probe with zero outbox rows or alarms (H1)", async () => {
+    const t = await newTenant("source-gating");
+    const hookPath = `/gated-${t.tenantId}`;
+    // Wildcard subscriber only: does NOT subscribe to repo.* opt-in events.
+    await t.req("/v2/webhooks", "POST", { url: `${receiverUrl}${hookPath}`, events: ["*"] }, 201);
+
+    const repo = await t.req<{ repoId: string; lineage: string; commit: string }>("/v2/repos", "POST", { name: "gated-repo" }, 201);
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 10, maxWaitMs: 20 });
+
+    // First write probes TenantDO once and caches repo_events_off_until.
+    const w1 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [{ path: "one.txt", content: "1" }],
+    });
+    const afterProbe = await waitFor(
+      async () => {
+        const meta = await t.req<{ offUntil: number | null; rpcCalls: number; alarm: number | null }>(
+          `/_test/lineage/${repo.lineage}/meta`,
+        );
+        return meta.offUntil !== null && meta.alarm === null ? meta : null;
+      },
+      15_000,
+      "no-subscriber TTL cached after initial probe",
+    );
+    assert.equal(afterProbe.rpcCalls, 1);
+    assert.ok(afterProbe.offUntil! > Date.now());
+
+    // Subsequent writes and restore must create ZERO outbox rows, ZERO alarms, and ZERO TenantDO RPCs.
+    await t.req(`/v2/repos/${repo.repoId}/write`, "POST", { puts: [{ path: "two.txt", content: "2" }] });
+    await t.req(`/v2/repos/${repo.repoId}/write`, "POST", { puts: [{ path: "three.txt", content: "3" }] });
+    await t.req(`/v2/repos/${repo.repoId}/restore`, "POST", { targetCommit: w1.commit });
+    await new Promise((r) => setTimeout(r, 150));
+
+    const outbox = await t.req<{ rows: unknown[] }>(`/_test/lineage/${repo.lineage}/outbox`);
+    assert.deepEqual(outbox.rows, []);
+    const afterMuted = await t.req<{ rpcCalls: number; alarm: number | null }>(`/_test/lineage/${repo.lineage}/meta`);
+    assert.equal(afterMuted.rpcCalls, 1);
+    assert.equal(afterMuted.alarm, null);
+    assert.equal(deliveriesForPath(hookPath, t.tenantId).length, 0);
+
+    // Once a repo.checkpoint subscriber is added and the TTL expires, events resume and clear the cache.
+    const subHook = await t.req<{ id: string; secret: string }>(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}${hookPath}-sub`, events: ["repo.checkpoint"] },
+      201,
+    );
+    await t.req(`/_test/lineage/${repo.lineage}/expire-ttl`, "POST");
+    const w4 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [{ path: "four.txt", content: "4" }],
+    });
+
+    const delivered = await waitFor(() => deliveriesForPath(`${hookPath}-sub`, t.tenantId)[0], 15_000, "resumed repo.checkpoint");
+    const verified = await verifySignedDelivery(delivered, subHook.secret);
+    assert.equal(verified.data.commit, w4.commit);
+
+    const afterResumed = await t.req<{ offUntil: number | null; rpcCalls: number }>(`/_test/lineage/${repo.lineage}/meta`);
+    assert.equal(afterResumed.offUntil, null);
+    assert.equal(afterResumed.rpcCalls, 2);
+  });
+
+  it("10. retries missing emitRepoEvents without burning attempts, drops after maxAge/maxAttempts with critical signals (M1/M3)", async () => {
+    const t = await newTenant("handoff-retries");
+    const hookPath = `/handoff-${t.tenantId}`;
+    const hook = await t.req<{ id: string; secret: string }>(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}${hookPath}`, events: ["repo.checkpoint"] },
+      201,
+    );
+
+    const repo = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "skew-repo" }, 201);
+    // Keep coalescing window long so each flush is driven deterministically via make-due + flush.
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
+    await t.req(`/_test/lineage/${repo.lineage}/rpc-fault`, "POST", {
+      fault: { mode: "missing_method", remaining: 2 },
+      retryMs: 25,
+      maxAgeMs: 60_000,
+    });
+
+    const w1 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [{ path: "m1.txt", content: "skew" }],
+    });
+
+    // Two missing-method failures retain the row and keep attempts === 0.
+    await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${repo.lineage}/flush`, "POST");
+    const rowsAfter1 = (await t.req<{ rows: Array<{ event_id: string | null; attempts: number; status: string }> }>(`/_test/lineage/${repo.lineage}/outbox`)).rows;
+    assert.equal(rowsAfter1.length, 1);
+    assert.equal(rowsAfter1[0]!.status, "ready");
+    assert.equal(Number(rowsAfter1[0]!.attempts), 0);
+    const sealedEventId = rowsAfter1[0]!.event_id!;
+    assert.ok(sealedEventId.startsWith("evt_repo_chk_"));
+
+    await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${repo.lineage}/flush`, "POST");
+    const rowsAfter2 = (await t.req<{ rows: Array<{ event_id: string | null; attempts: number }> }>(`/_test/lineage/${repo.lineage}/outbox`)).rows;
+    assert.equal(rowsAfter2.length, 1);
+    assert.equal(Number(rowsAfter2[0]!.attempts), 0);
+    assert.equal(rowsAfter2[0]!.event_id, sealedEventId);
+
+    // 3rd flush succeeds and delivers the exact same event id.
+    await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${repo.lineage}/flush`, "POST");
+    assert.equal((await t.req<{ rows: unknown[] }>(`/_test/lineage/${repo.lineage}/outbox`)).rows.length, 0);
+
+    const d1 = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[0], 15_000, "recovered missing-method event");
+    const verified1 = await verifySignedDelivery(d1, hook.secret);
+    assert.equal(verified1.id, sealedEventId);
+    assert.equal(verified1.data.commit, w1.commit);
+
+    // Missing-method exceeding maxAge drops the row and records a critical signal.
+    await t.req(`/_test/lineage/${repo.lineage}/rpc-fault`, "POST", {
+      fault: { mode: "missing_method" },
+      retryMs: 25,
+      maxAgeMs: 1,
+    });
+    await t.req(`/v2/repos/${repo.repoId}/write`, "POST", { puts: [{ path: "m2.txt", content: "expired" }] });
+    await new Promise((r) => setTimeout(r, 15));
+    await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${repo.lineage}/flush`, "POST");
+    assert.equal((await t.req<{ rows: unknown[] }>(`/_test/lineage/${repo.lineage}/outbox`)).rows.length, 0);
+    const metaAfterExpire = await t.req<{ criticalSignals: Array<{ detail: string }> }>(`/_test/lineage/${repo.lineage}/meta`);
+    assert.ok(metaAfterExpire.criticalSignals.some((s) => s.detail.includes("TenantDO missing emitRepoEvents")));
+
+    // Transient TenantDO errors increment attempts cleanly and reuse the same eventId upon recovery.
+    await t.req(`/_test/lineage/${repo.lineage}/rpc-fault`, "POST", { fault: { mode: "throw", remaining: 2 } });
+    const w3 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [{ path: "m3.txt", content: "retry-ok" }],
+    });
+    await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${repo.lineage}/flush`, "POST");
+    const tRows1 = (await t.req<{ rows: Array<{ event_id: string | null; attempts: number }> }>(`/_test/lineage/${repo.lineage}/outbox`)).rows;
+    assert.equal(Number(tRows1[0]!.attempts), 1);
+    const transientEventId = tRows1[0]!.event_id!;
+
+    await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${repo.lineage}/flush`, "POST");
+    const tRows2 = (await t.req<{ rows: Array<{ attempts: number }> }>(`/_test/lineage/${repo.lineage}/outbox`)).rows;
+    assert.equal(Number(tRows2[0]!.attempts), 2);
+
+    await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${repo.lineage}/flush`, "POST");
+    const d3 = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[1], 15_000, "recovered transient throw event");
+    const verified3 = await verifySignedDelivery(d3, hook.secret);
+    assert.equal(verified3.id, transientEventId);
+    assert.equal(verified3.data.commit, w3.commit);
+
+    // 12 consecutive handoff failures drop the event and record a critical signal.
+    await t.req(`/_test/lineage/${repo.lineage}/rpc-fault`, "POST", { fault: { mode: "throw", remaining: 20 } });
+    await t.req(`/v2/repos/${repo.repoId}/write`, "POST", { puts: [{ path: "m4.txt", content: "drop-12" }] });
+    for (let i = 0; i < 12; i++) {
+      await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+      await t.req(`/_test/lineage/${repo.lineage}/flush`, "POST");
+    }
+    assert.equal((await t.req<{ rows: unknown[] }>(`/_test/lineage/${repo.lineage}/outbox`)).rows.length, 0);
+    const metaAfter12 = await t.req<{ criticalSignals: Array<{ detail: string }> }>(`/_test/lineage/${repo.lineage}/meta`);
+    assert.ok(metaAfter12.criticalSignals.some((s) => s.detail.includes("after 12 attempts")));
+    await t.req(`/_test/lineage/${repo.lineage}/rpc-fault`, "POST", { fault: null });
+  });
+
+  it("11. suppresses events on internal lineages (memory stores and swarm scratch forks) (M2/M3)", async () => {
+    const t = await newTenant("internal-lineages");
+    const hookPath = `/internal-${t.tenantId}`;
+    await t.req(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}${hookPath}`, events: ["repo.checkpoint", "repo.forked", "repo.restored"] },
+      201,
+    );
+
+    // Real public API: create a memory store and write a memory to it.
+    const createdStore = await t.req<{ store: { id: string } }>("/v2/memory-stores", "POST", { name: "notes" }, 201);
+    await t.req(`/v2/memory-stores/${createdStore.store.id}/memories`, "POST", {
+      path: "/fact.md",
+      content: "internal memory body",
+    }, 201);
+
+    const listedRepos = await t.req<{ repos: Array<{ repoId: string; name: string; lineage: string; commit: string }> }>("/v2/repos");
+    const memRepo = listedRepos.repos.find((r) => r.name === `memory-store-${createdStore.store.id}`);
+    assert.ok(memRepo, "expected backing repo for memory store");
+    const memMeta = await t.req<{ mode: string | null; rpcCalls: number }>(`/_test/lineage/${memRepo.lineage}/meta`);
+    assert.equal(memMeta.mode, "off");
+    assert.equal(memMeta.rpcCalls, 0);
+
+    // Even direct restore or VM delta on the internal memory-store lineage produces zero events.
+    await t.req(`/v2/repos/${memRepo.repoId}/restore`, "POST", { targetCommit: memRepo.commit });
+    await t.req(`/_test/lineage/${memRepo.lineage}/commit-vm-delta`, "POST", {
+      holder: "agt_internal",
+      path: "extra.txt",
+      content: "silent",
+      eventSource: "agent",
+    });
+    assert.deepEqual((await t.req<{ rows: unknown[] }>(`/_test/lineage/${memRepo.lineage}/outbox`)).rows, []);
+
+    // Internal fork (matching swarm child scratch forks): fork/writes/VM deltas/restore all stay silent.
+    const wsRepo = await t.req<{ repoId: string; lineage: string; commit: string }>("/v2/repos", "POST", { name: "ws" }, 201);
+    const intFork = await t.req<{ lineage: string; commit: string }>(`/_test/lineage/${wsRepo.lineage}/fork-internal`, "POST");
+    const intMeta = await t.req<{ mode: string | null }>(`/_test/lineage/${intFork.lineage}/meta`);
+    assert.equal(intMeta.mode, "off");
+    await t.req(`/_test/lineage/${intFork.lineage}/commit-vm-delta`, "POST", {
+      holder: "swarm_child",
+      path: "scratch.txt",
+      content: "temp",
+      eventSource: "agent",
+    });
+    assert.deepEqual((await t.req<{ rows: unknown[] }>(`/_test/lineage/${intFork.lineage}/outbox`)).rows, []);
+
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(deliveriesForPath(hookPath, t.tenantId).length, 0);
+  });
+
+  it("12. emits repo.checkpoint from commitStagedDeltaLocked (bash exec and auto_checkpoint VM stop) (M3)", async () => {
+    const t = await newTenant("vm-delta-commits");
+    const hookPath = `/vm-delta-${t.tenantId}`;
+    const hook = await t.req<{ id: string; secret: string }>(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}${hookPath}`, events: ["repo.checkpoint"] },
+      201,
+    );
+
+    const repo = await t.req<{ repoId: string; lineage: string; commit: string }>("/v2/repos", "POST", { name: "vm-repo" }, 201);
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 25, maxWaitMs: 60 });
+
+    const vm1 = await t.req<{ changed: boolean; commit: string }>(`/_test/lineage/${repo.lineage}/commit-vm-delta`, "POST", {
+      holder: "agt_vm",
+      path: "out.txt",
+      content: "bash output",
+      author: "agent:agt_vm",
+      message: "bash exec",
+      eventSource: "agent",
+    });
+    assert.equal(vm1.changed, true);
+
+    const d1 = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[0], 15_000, "agent bash checkpoint");
+    const env1 = await verifySignedDelivery(d1, hook.secret);
+    assert.equal(env1.type, "repo.checkpoint");
+    assert.equal(env1.data.source, "agent");
+    assert.equal(env1.data.actor, "agent:agt_vm");
+    assert.equal(env1.data.commit, vm1.commit);
+    assert.equal(env1.data.parentCommit, repo.commit);
+    assert.deepEqual(env1.data.changes, { added: 1, modified: 0, deleted: 0 });
+
+    const vm2 = await t.req<{ changed: boolean; commit: string }>(`/_test/lineage/${repo.lineage}/commit-vm-delta`, "POST", {
+      holder: "agt_vm",
+      path: "out.txt",
+      content: "final stop sync",
+      author: "agent:agt_vm",
+      message: "final sync on stop",
+      eventSource: "auto_checkpoint",
+    });
+    assert.equal(vm2.changed, true);
+
+    const d2 = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[1], 15_000, "auto_checkpoint on VM stop");
+    const env2 = await verifySignedDelivery(d2, hook.secret);
+    assert.equal(env2.type, "repo.checkpoint");
+    assert.equal(env2.data.source, "auto_checkpoint");
+    assert.equal(env2.data.actor, "agent:agt_vm");
+    assert.equal(env2.data.commit, vm2.commit);
+    assert.equal(env2.data.parentCommit, vm1.commit);
+    assert.deepEqual(env2.data.changes, { added: 0, modified: 1, deleted: 0 });
+  });
+
+  it("13. records source-side atCommit on repo.forked including explicit atCommit and shallow-fork semantics (M4)", async () => {
+    const t = await newTenant("fork-at-commit");
+    const hookPath = `/fork-at-${t.tenantId}`;
+    const hook = await t.req<{ id: string; secret: string }>(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}${hookPath}`, events: ["repo.forked"] },
+      201,
+    );
+
+    const repo = await t.req<{ repoId: string; lineage: string; commit: string }>("/v2/repos", "POST", { name: "fork-src" }, 201);
+    const w1 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", { puts: [{ path: "v1.txt", content: "v1" }] });
+    await t.req(`/v2/repos/${repo.repoId}/write`, "POST", { puts: [{ path: "v2.txt", content: "v2" }] });
+
+    const forkedAtW1 = await t.req<{ repoId: string }>(`/v2/repos/${repo.repoId}/fork`, "POST", {
+      name: "fork-at-v1",
+      atCommit: w1.commit,
+    }, 201);
+
+    const dFork = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[0], 15_000, "repo.forked with explicit atCommit");
+    const verified = await verifySignedDelivery(dFork, hook.secret);
+    assert.equal(verified.data.repoId, forkedAtW1.repoId);
+    assert.equal(verified.data.atCommit, w1.commit);
+
+    // Direct check of shallow-fork resolution where new fork head differs from source commit (#1823).
+    const mockCfs = {
+      async listRefs() {
+        return { refs: [{ name: "refs/heads/main", commit: "source_head_hash", tree: "t", updatedAt: 0, leasedBy: null, leaseExpiresAt: 0 }] };
+      },
+    };
+    assert.equal(
+      await resolveForkSourceCommit(mockCfs, "lin_src", "refs/heads/main", { commit: "shallow_root_hash", sourceCommit: "src_exact_hash" }),
+      "src_exact_hash",
+    );
+    assert.equal(
+      await resolveForkSourceCommit(mockCfs, "lin_src", "refs/heads/main", { commit: "shallow_root_hash" }, "explicit_src_hash"),
+      "explicit_src_hash",
+    );
+    assert.equal(
+      await resolveForkSourceCommit(mockCfs, "lin_src", "refs/heads/main", { commit: "shallow_root_hash" }),
+      "source_head_hash",
+    );
+  });
+
+  it("14. drops poison outbox rows without alarm spin (L1) and best-effort flushes before repo delete (L2)", async () => {
+    const t = await newTenant("poison-and-delete");
+    const hookPath = `/l1l2-${t.tenantId}`;
+    const hook = await t.req<{ id: string; secret: string }>(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}${hookPath}`, events: ["repo.checkpoint"] },
+      201,
+    );
+
+    // L1: inject corrupt row alongside a real checkpoint -> corrupt row dropped with signal, real row delivered, no alarm loop.
+    const repo1 = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "l1-repo" }, 201);
+    await t.req(`/_test/lineage/${repo1.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
+    const wGood = await t.req<{ commit: string }>(`/v2/repos/${repo1.repoId}/write`, "POST", {
+      puts: [{ path: "good.txt", content: "ok" }],
+    });
+    await t.req(`/_test/lineage/${repo1.lineage}/inject-corrupt`, "POST", { rowKey: "corrupt:1" });
+    await t.req(`/_test/lineage/${repo1.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${repo1.lineage}/wake`, "POST");
+
+    const dGood = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[0], 15_000, "good checkpoint after corrupt row");
+    const verifiedGood = await verifySignedDelivery(dGood, hook.secret);
+    assert.equal(verifiedGood.data.commit, wGood.commit);
+
+    const meta1 = await waitFor(
+      async () => {
+        const m = await t.req<{ alarm: number | null; criticalSignals: Array<{ detail: string }> }>(`/_test/lineage/${repo1.lineage}/meta`);
+        return m.alarm === null && m.criticalSignals.some((s) => s.detail.includes("corrupt row")) ? m : null;
+      },
+      15_000,
+      "corrupt row dropped and no alarm left spinning",
+    );
+    assert.equal(meta1.alarm, null);
+    assert.deepEqual((await t.req<{ rows: unknown[] }>(`/_test/lineage/${repo1.lineage}/outbox`)).rows, []);
+
+    // L1 floor: if a ready row fails and stays overdue/retried, alarm re-arms at >= now + 1000ms (never tight-spinning at now).
+    await t.req(`/_test/lineage/${repo1.lineage}/rpc-fault`, "POST", { fault: { mode: "missing_method", remaining: 1 }, retryMs: 1 });
+    await t.req(`/v2/repos/${repo1.repoId}/write`, "POST", { puts: [{ path: "floor.txt", content: "floor" }] });
+    await t.req(`/_test/lineage/${repo1.lineage}/make-due`, "POST");
+    const beforeFloorWake = Date.now();
+    await t.req(`/_test/lineage/${repo1.lineage}/wake`, "POST");
+    const metaFloor = await t.req<{ alarm: number | null }>(`/_test/lineage/${repo1.lineage}/meta`);
+    assert.ok(metaFloor.alarm !== null && metaFloor.alarm >= beforeFloorWake + 800, `expected >=1s floor alarm, got ${metaFloor.alarm}`);
+    await t.req(`/_test/lineage/${repo1.lineage}/rpc-fault`, "POST", { fault: null });
+
+    // L2: delete repo with open 60s coalescing checkpoint -> best-effort final handoff delivers before delete completes.
+    const repo2 = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "l2-repo" }, 201);
+    await t.req(`/_test/lineage/${repo2.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
+    const wFinal = await t.req<{ commit: string }>(`/v2/repos/${repo2.repoId}/write`, "POST", {
+      puts: [{ path: "final.txt", content: "last" }],
+    });
+    const delOk = await t.req<{ deleted: boolean }>(`/v2/repos/${repo2.repoId}`, "DELETE");
+    assert.equal(delOk.deleted, true);
+
+    const dFinal = await waitFor(
+      () => deliveriesForPath(hookPath, t.tenantId).find((d) => d.parsed?.data.commit === wFinal.commit),
+      15_000,
+      "final checkpoint flushed before repo delete",
+    );
+    const verifiedFinal = await verifySignedDelivery(dFinal, hook.secret);
+    assert.equal(verifiedFinal.data.repoId, repo2.repoId);
+
+    // L2 non-blocking guard: repo delete still succeeds when TenantDO RPC fails during final handoff.
+    const repo3 = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "l2-fault-repo" }, 201);
+    await t.req(`/_test/lineage/${repo3.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
+    await t.req(`/_test/lineage/${repo3.lineage}/rpc-fault`, "POST", { fault: { mode: "throw", remaining: 5 } });
+    await t.req(`/v2/repos/${repo3.repoId}/write`, "POST", { puts: [{ path: "drop.txt", content: "fail" }] });
+    const delFaultOk = await t.req<{ deleted: boolean }>(`/v2/repos/${repo3.repoId}`, "DELETE");
+    assert.equal(delFaultOk.deleted, true);
   });
 });
