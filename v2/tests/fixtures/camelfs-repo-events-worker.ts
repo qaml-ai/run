@@ -3,7 +3,8 @@ import app, {
   TenantDO as RuntimeTenantDO,
 } from "../../worker/src/index.ts";
 import type { CamelFsWriteRequest } from "../../worker/src/camelfs.ts";
-import { DEFAULT_FILE_MODE, DEFAULT_REF, hashObject } from "../../worker/src/camelfs/objects.ts";
+import { bytesToBase64, DEFAULT_FILE_MODE, DEFAULT_REF, hashObject } from "../../worker/src/camelfs/objects.ts";
+import type { ContainerDeltaResponse } from "../../worker/src/camelfs/delta-wire.ts";
 import type { EmitRepoEventsResult, SealedRepoEvent } from "../../worker/src/camelfs/repo-events.ts";
 import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
 
@@ -77,6 +78,8 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
   }
 
   testExpireNoSubscriberTtl(): void {
+    this.ctx.storage.kv.delete("repo_events_off_until:checkpoint");
+    this.ctx.storage.kv.delete("repo_events_off_until:restored");
     this.ctx.storage.kv.delete("repo_events_off_until");
   }
 
@@ -92,18 +95,161 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
 
   async testGetRepoEventsMeta(): Promise<{
     mode: string | null;
-    offUntil: number | null;
+    offUntilCheckpoint: number | null;
+    offUntilRestored: number | null;
+    handoffBlockedUntil: number | null;
     alarm: number | null;
     rpcCalls: number;
     criticalSignals: Array<{ tenantId: string; detail: string }>;
   }> {
     return {
       mode: this.ctx.storage.kv.get<string>("repo_events") ?? null,
-      offUntil: this.ctx.storage.kv.get<number>("repo_events_off_until") ?? null,
+      offUntilCheckpoint: this.ctx.storage.kv.get<number>("repo_events_off_until:checkpoint") ?? null,
+      offUntilRestored: this.ctx.storage.kv.get<number>("repo_events_off_until:restored") ?? null,
+      handoffBlockedUntil: this.ctx.storage.kv.get<number>("repo_events_handoff_blocked_until") ?? null,
       alarm: await this.ctx.storage.getAlarm(),
       rpcCalls: Number(this.ctx.storage.kv.get<number>("test:tenant_rpc_calls") ?? 0),
       criticalSignals: this.ctx.storage.kv.get<Array<{ tenantId: string; detail: string }>>("test:critical_signals") ?? [],
     };
+  }
+
+  protected override async vmDaemon<T>(vmId: string, path: string, payload: unknown): Promise<T> {
+    if (!vmId.startsWith("vm_mock_")) return super.vmDaemon<T>(vmId, path, payload);
+    if (path === "/exec") {
+      const key = `test:mock_exec:${vmId}`;
+      const delta = this.ctx.storage.kv.get<ContainerDeltaResponse>(key);
+      this.ctx.storage.kv.delete(key);
+      return {
+        exitCode: 0,
+        stdout: "ok\n",
+        stderr: "",
+        cwd: "/workspace",
+        timedOut: false,
+        ...(delta ? { delta } : {}),
+      } as T;
+    }
+    if (path === "/check_delta") return { stale: [], unknown: [] } as T;
+    if (path === "/ack_delta") return { acked: 1, unknown: 0 } as T;
+    if (path === "/apply_ops" || path === "/apply_blob_ops") return { ok: true } as T;
+    throw new Error(`unhandled mock vmDaemon route: ${path}`);
+  }
+
+  protected override async collectDeltaChunk(vmId: string, afterPath: string): Promise<ContainerDeltaResponse> {
+    if (!vmId.startsWith("vm_mock_")) return super.collectDeltaChunk(vmId, afterPath);
+    const key = `test:mock_collect:${vmId}`;
+    const delta = this.ctx.storage.kv.get<ContainerDeltaResponse>(key);
+    this.ctx.storage.kv.delete(key);
+    return delta ?? { puts: [], deletes: [], deltaId: `delta_empty_${Date.now()}` };
+  }
+
+  protected override async stopVmContainer(
+    vmId: string,
+    mode: "destroy" | "unmount_and_destroy" | "strict" | "strict_tolerate_unavailable",
+    logLabel: string,
+  ): Promise<void> {
+    if (vmId.startsWith("vm_mock_")) return;
+    return super.stopVmContainer(vmId, mode, logLabel);
+  }
+
+  async testExecVmDelta(input: {
+    holder: string;
+    ref?: string;
+    command?: string;
+    path: string;
+    content: string;
+  }) {
+    const refName = (input.ref ?? "").trim() || DEFAULT_REF;
+    const lease = await this.leaseRef({ ref: refName, holder: input.holder, ttlMs: 600_000 });
+    const vmId = `vm_mock_${refName.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT OR REPLACE INTO vms (vm_id, ref, holder, lease_epoch, state, head_commit, vcpus, memory_mib, idle_timeout_s, created_at, last_active_at, lease_expires_at, root_users)
+       VALUES (?, ?, ?, ?, 'running', ?, 2, 1024, 60, ?, ?, ?, 1)`,
+      vmId,
+      refName,
+      input.holder,
+      lease.epoch,
+      lease.commit,
+      now,
+      now,
+      lease.expiresAt,
+    );
+    const bytes = new TextEncoder().encode(input.content);
+    this.ctx.storage.kv.put<ContainerDeltaResponse>(`test:mock_exec:${vmId}`, {
+      puts: [{ path: input.path, mode: DEFAULT_FILE_MODE, base64: bytesToBase64(bytes) }],
+      deletes: [],
+      deltaId: `delta_exec_${now}_${Math.random().toString(36).slice(2, 8)}`,
+    });
+    const execResult = await this.execVm(vmId, {
+      command: input.command ?? `printf ok > ${input.path}`,
+    });
+    return { vmId, execResult };
+  }
+
+  async testStopVmWithDelta(input: { vmId: string; path: string; content: string }) {
+    const bytes = new TextEncoder().encode(input.content);
+    const now = Date.now();
+    this.ctx.storage.kv.put<ContainerDeltaResponse>(`test:mock_collect:${input.vmId}`, {
+      puts: [{ path: input.path, mode: DEFAULT_FILE_MODE, base64: bytesToBase64(bytes) }],
+      deletes: [],
+      deltaId: `delta_stop_${now}_${Math.random().toString(36).slice(2, 8)}`,
+    });
+    return this.stopVm(input.vmId);
+  }
+
+  testInjectReadyEvents(count: number): { inserted: number; eventIds: string[] } {
+    const meta = this.ctx.storage.sql
+      .exec<{ lineage: string; tenant_id: string }>(`SELECT lineage, tenant_id FROM lineage_meta WHERE id = 1 LIMIT 1`)
+      .toArray()[0];
+    if (!meta) throw new Error("missing lineage_meta");
+    const stateRow = this.ctx.storage.sql
+      .exec<{ next_seq: number }>(`SELECT next_seq FROM repo_event_state WHERE id = 1 LIMIT 1`)
+      .toArray()[0];
+    let seq = stateRow ? Number(stateRow.next_seq) : 100;
+    const now = Date.now();
+    const eventIds: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const curSeq = seq++;
+      const commit = curSeq.toString(16).padStart(64, "a");
+      const eventId = `evt_repo_chk_${meta.lineage}_${curSeq}_${commit.slice(0, 12)}`;
+      const sealed: SealedRepoEvent = {
+        eventId,
+        eventType: "repo.checkpoint",
+        tenantId: meta.tenant_id,
+        lineage: meta.lineage,
+        createdAt: now,
+        data: {
+          repoId: null,
+          lineage: meta.lineage,
+          tenantId: meta.tenant_id,
+          ref: DEFAULT_REF,
+          commit,
+          parentCommit: null,
+          commitCount: 1,
+          seq: curSeq,
+          source: "api",
+          changes: { added: 1, modified: 0, deleted: 0 },
+          coalesced: false,
+        },
+      };
+      this.ctx.storage.sql.exec(
+        `INSERT INTO repo_event_outbox (row_key, event_id, event_type, ref, status, seq, payload_json, opened_at, due_at, attempts, next_attempt_at)
+         VALUES (?, ?, 'repo.checkpoint', ?, 'ready', ?, ?, ?, 0, 0, 0)`,
+        `inj:${curSeq}`,
+        eventId,
+        DEFAULT_REF,
+        curSeq,
+        JSON.stringify(sealed),
+        now,
+      );
+      eventIds.push(eventId);
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO repo_event_state (id, next_seq) VALUES (1, ?)
+       ON CONFLICT(id) DO UPDATE SET next_seq = excluded.next_seq`,
+      seq,
+    );
+    return { inserted: count, eventIds };
   }
 
   async testCommitVmDelta(input: {
@@ -212,6 +358,7 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
   }
 
   testMakeRepoEventsDue(): void {
+    this.ctx.storage.kv.delete("repo_events_handoff_blocked_until");
     this.ctx.storage.sql.exec("UPDATE repo_event_outbox SET due_at = 0, next_attempt_at = 0");
   }
 
@@ -340,6 +487,18 @@ export default {
             suppressEvent: true,
           });
           return Response.json(out);
+        }
+        if (action === "exec-vm-delta" && request.method === "POST") {
+          const body = (await request.json()) as Parameters<CamelfsLineageDO["testExecVmDelta"]>[0];
+          return Response.json(await stub.testExecVmDelta(body));
+        }
+        if (action === "stop-vm-delta" && request.method === "POST") {
+          const body = (await request.json()) as Parameters<CamelfsLineageDO["testStopVmWithDelta"]>[0];
+          return Response.json(await stub.testStopVmWithDelta(body));
+        }
+        if (action === "inject-ready" && request.method === "POST") {
+          const body = (await request.json()) as { count: number };
+          return Response.json(await stub.testInjectReadyEvents(body.count));
         }
       }
 

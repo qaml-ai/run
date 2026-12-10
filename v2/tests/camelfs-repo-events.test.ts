@@ -809,16 +809,20 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     });
     const afterProbe = await waitFor(
       async () => {
-        const meta = await t.req<{ offUntil: number | null; rpcCalls: number; alarm: number | null }>(
-          `/_test/lineage/${repo.lineage}/meta`,
-        );
-        return meta.offUntil !== null && meta.alarm === null ? meta : null;
+        const meta = await t.req<{
+          offUntilCheckpoint: number | null;
+          offUntilRestored: number | null;
+          rpcCalls: number;
+          alarm: number | null;
+        }>(`/_test/lineage/${repo.lineage}/meta`);
+        return meta.offUntilCheckpoint !== null && meta.offUntilRestored !== null && meta.alarm === null ? meta : null;
       },
       15_000,
       "no-subscriber TTL cached after initial probe",
     );
     assert.equal(afterProbe.rpcCalls, 1);
-    assert.ok(afterProbe.offUntil! > Date.now());
+    assert.ok(afterProbe.offUntilCheckpoint! > Date.now());
+    assert.ok(afterProbe.offUntilRestored! > Date.now());
 
     // Subsequent writes and restore must create ZERO outbox rows, ZERO alarms, and ZERO TenantDO RPCs.
     await t.req(`/v2/repos/${repo.repoId}/write`, "POST", { puts: [{ path: "two.txt", content: "2" }] });
@@ -849,9 +853,67 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     const verified = await verifySignedDelivery(delivered, subHook.secret);
     assert.equal(verified.data.commit, w4.commit);
 
-    const afterResumed = await t.req<{ offUntil: number | null; rpcCalls: number }>(`/_test/lineage/${repo.lineage}/meta`);
-    assert.equal(afterResumed.offUntil, null);
+    const afterResumed = await t.req<{ offUntilCheckpoint: number | null; offUntilRestored: number | null; rpcCalls: number }>(
+      `/_test/lineage/${repo.lineage}/meta`,
+    );
+    assert.equal(afterResumed.offUntilCheckpoint, null);
+    assert.ok(afterResumed.offUntilRestored! > Date.now());
     assert.equal(afterResumed.rpcCalls, 2);
+
+    // N3: per-type gate keeps repo.checkpoint muted while repo.restored stays active.
+    const tRestOnly = await newTenant("source-gating-restore-only");
+    const restorePath = `/restore-only-${tRestOnly.tenantId}`;
+    const restoreHook = await tRestOnly.req<{ id: string; secret: string }>(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}${restorePath}`, events: ["repo.restored"] },
+      201,
+    );
+    const repoR = await tRestOnly.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "restore-only-repo" }, 201);
+    await tRestOnly.req(`/_test/lineage/${repoR.lineage}/coalesce`, "POST", { coalesceMs: 10, maxWaitMs: 20 });
+
+    const rw1 = await tRestOnly.req<{ commit: string }>(`/v2/repos/${repoR.repoId}/write`, "POST", {
+      puts: [{ path: "r1.txt", content: "1" }],
+    });
+    const rMeta1 = await waitFor(
+      async () => {
+        const m = await tRestOnly.req<{ offUntilCheckpoint: number | null; offUntilRestored: number | null; rpcCalls: number; alarm: number | null }>(
+          `/_test/lineage/${repoR.lineage}/meta`,
+        );
+        return m.offUntilCheckpoint !== null && m.alarm === null ? m : null;
+      },
+      15_000,
+      "checkpoint gated independently from restore-only subscription",
+    );
+    assert.equal(rMeta1.offUntilRestored, null);
+    assert.equal(rMeta1.rpcCalls, 1);
+
+    await tRestOnly.req(`/v2/repos/${repoR.repoId}/write`, "POST", { puts: [{ path: "r2.txt", content: "2" }] });
+    await new Promise((r) => setTimeout(r, 150));
+    const rMeta2 = await tRestOnly.req<{ rpcCalls: number; alarm: number | null }>(`/_test/lineage/${repoR.lineage}/meta`);
+    assert.equal(rMeta2.rpcCalls, 1);
+    assert.equal(rMeta2.alarm, null);
+    assert.deepEqual((await tRestOnly.req<{ rows: unknown[] }>(`/_test/lineage/${repoR.lineage}/outbox`)).rows, []);
+    assert.equal(deliveriesForPath(restorePath, tRestOnly.tenantId).length, 0);
+
+    // Restore still fires immediately without unmuting repo.checkpoint.
+    const restored = await tRestOnly.req<{ commit: string }>(`/v2/repos/${repoR.repoId}/restore`, "POST", {
+      targetCommit: rw1.commit,
+    });
+    const dRestore = await waitFor(() => deliveriesForPath(restorePath, tRestOnly.tenantId)[0], 15_000, "repo.restored while checkpoint gated");
+    const vRestore = await verifySignedDelivery(dRestore, restoreHook.secret);
+    assert.equal(vRestore.type, "repo.restored");
+    assert.equal(vRestore.data.commit, restored.commit);
+
+    const rMeta3 = await tRestOnly.req<{ offUntilCheckpoint: number | null; offUntilRestored: number | null }>(`/_test/lineage/${repoR.lineage}/meta`);
+    assert.ok(rMeta3.offUntilCheckpoint! > Date.now());
+    assert.equal(rMeta3.offUntilRestored, null);
+
+    // Further checkpoints remain suppressed with zero outbox rows or RPCs.
+    await tRestOnly.req(`/v2/repos/${repoR.repoId}/write`, "POST", { puts: [{ path: "r3.txt", content: "3" }] });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.deepEqual((await tRestOnly.req<{ rows: unknown[] }>(`/_test/lineage/${repoR.lineage}/outbox`)).rows, []);
+    assert.equal((await tRestOnly.req<{ rpcCalls: number }>(`/_test/lineage/${repoR.lineage}/meta`)).rpcCalls, 2);
   });
 
   it("10. retries missing emitRepoEvents without burning attempts, drops after maxAge/maxAttempts with critical signals (M1/M3)", async () => {
@@ -952,6 +1014,81 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     const metaAfter12 = await t.req<{ criticalSignals: Array<{ detail: string }> }>(`/_test/lineage/${repo.lineage}/meta`);
     assert.ok(metaAfter12.criticalSignals.some((s) => s.detail.includes("after 12 attempts")));
     await t.req(`/_test/lineage/${repo.lineage}/rpc-fault`, "POST", { fault: null });
+
+    // N1: 25+ ready rows under missing_method defer the entire lineage (1 RPC per retry interval, not ceil(N/20)/sec),
+    // and open coalescing rows stay unsealed until handoff is unblocked.
+    const bRepo = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "backlog-repo" }, 201);
+    await t.req(`/_test/lineage/${bRepo.lineage}/coalesce`, "POST", { coalesceMs: 1, maxWaitMs: 1 });
+    await t.req(`/_test/lineage/${bRepo.lineage}/rpc-fault`, "POST", {
+      fault: { mode: "missing_method" },
+      retryMs: 60_000,
+      maxAgeMs: 24 * 60 * 60_000,
+    });
+    await t.req(`/v2/repos/${bRepo.repoId}/write`, "POST", { puts: [{ path: "c0.txt", content: "c0" }] });
+    await new Promise((r) => setTimeout(r, 15));
+    await t.req(`/_test/lineage/${bRepo.lineage}/inject-ready`, "POST", { count: 25 });
+
+    const beforeWake1 = Date.now();
+    await t.req(`/_test/lineage/${bRepo.lineage}/wake`, "POST");
+    const bMeta1 = await t.req<{ handoffBlockedUntil: number | null; rpcCalls: number; alarm: number | null }>(
+      `/_test/lineage/${bRepo.lineage}/meta`,
+    );
+    assert.equal(bMeta1.rpcCalls, 1);
+    assert.ok(bMeta1.handoffBlockedUntil !== null && bMeta1.handoffBlockedUntil >= beforeWake1 + 50_000);
+    assert.ok(bMeta1.alarm !== null && bMeta1.alarm >= beforeWake1 + 50_000);
+
+    const bOutbox1 = (await t.req<{
+      rows: Array<{ status: string; attempts: number; next_attempt_at: number }>;
+    }>(`/_test/lineage/${bRepo.lineage}/outbox`)).rows;
+    assert.equal(bOutbox1.length, 26);
+    for (const row of bOutbox1) {
+      assert.equal(row.status, "ready");
+      assert.equal(Number(row.attempts), 0);
+      assert.ok(Number(row.next_attempt_at) >= beforeWake1 + 50_000);
+    }
+
+    // Commits arriving while blocked fold into ONE open coalescing row that stays unsealed while blocked.
+    await t.req(`/v2/repos/${bRepo.repoId}/write`, "POST", { puts: [{ path: "b1.txt", content: "1" }] });
+    const bFoldedLast = await t.req<{ commit: string }>(`/v2/repos/${bRepo.repoId}/write`, "POST", {
+      puts: [{ path: "b2.txt", content: "2" }],
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    await t.req(`/_test/lineage/${bRepo.lineage}/wake`, "POST");
+    const bMeta2 = await t.req<{ rpcCalls: number }>(`/_test/lineage/${bRepo.lineage}/meta`);
+    assert.equal(bMeta2.rpcCalls, 1);
+    const bOutbox2 = (await t.req<{ rows: Array<{ status: string }> }>(`/_test/lineage/${bRepo.lineage}/outbox`)).rows;
+    assert.equal(bOutbox2.filter((r) => r.status === "ready").length, 26);
+    assert.equal(bOutbox2.filter((r) => r.status === "coalescing").length, 1);
+
+    // Next retry interval makes 1 RPC attempt across the lineage, still keeping backlog intact.
+    await t.req(`/_test/lineage/${bRepo.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${bRepo.lineage}/wake`, "POST");
+    const bMeta3 = await t.req<{ rpcCalls: number; handoffBlockedUntil: number | null }>(
+      `/_test/lineage/${bRepo.lineage}/meta`,
+    );
+    assert.equal(bMeta3.rpcCalls, 2);
+    assert.ok(bMeta3.handoffBlockedUntil !== null);
+    assert.equal((await t.req<{ rows: unknown[] }>(`/_test/lineage/${bRepo.lineage}/outbox`)).rows.length, 27);
+
+    // Recovery drains all 27 rows (25 injected + 2 checkpoints including folded commitCount: 2).
+    await t.req(`/_test/lineage/${bRepo.lineage}/rpc-fault`, "POST", { fault: null });
+    await t.req(`/_test/lineage/${bRepo.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${bRepo.lineage}/wake`, "POST");
+    assert.equal((await t.req<{ rows: unknown[] }>(`/_test/lineage/${bRepo.lineage}/outbox`)).rows.length, 0);
+    const bMetaAfter = await t.req<{ handoffBlockedUntil: number | null; alarm: number | null }>(
+      `/_test/lineage/${bRepo.lineage}/meta`,
+    );
+    assert.equal(bMetaAfter.handoffBlockedUntil, null);
+    assert.equal(bMetaAfter.alarm, null);
+    const dFolded = await waitFor(
+      () => deliveriesForPath(hookPath, t.tenantId).find((d) => d.parsed?.data.commit === bFoldedLast.commit),
+      15_000,
+      "folded checkpoint drained after N1 unblock",
+    );
+    const vFolded = await verifySignedDelivery(dFolded, hook.secret);
+    assert.equal(vFolded.data.coalesced, true);
+    assert.equal(vFolded.data.commitCount, 2);
   });
 
   it("11. suppresses events on internal lineages (memory stores and swarm scratch forks) (M2/M3)", async () => {
@@ -1018,42 +1155,47 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     const repo = await t.req<{ repoId: string; lineage: string; commit: string }>("/v2/repos", "POST", { name: "vm-repo" }, 201);
     await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 25, maxWaitMs: 60 });
 
-    const vm1 = await t.req<{ changed: boolean; commit: string }>(`/_test/lineage/${repo.lineage}/commit-vm-delta`, "POST", {
+    // Drive real execVm -> checkpointWorkspace({ eventSource: "agent" }) -> commitStagedDeltaLocked.
+    const execOut = await t.req<{
+      vmId: string;
+      execResult: { exitCode: number; commit: { changed: boolean; commit: string } };
+    }>(`/_test/lineage/${repo.lineage}/exec-vm-delta`, "POST", {
       holder: "agt_vm",
       path: "out.txt",
       content: "bash output",
-      author: "agent:agt_vm",
-      message: "bash exec",
-      eventSource: "agent",
     });
-    assert.equal(vm1.changed, true);
+    assert.equal(execOut.execResult.exitCode, 0);
+    assert.equal(execOut.execResult.commit.changed, true);
 
-    const d1 = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[0], 15_000, "agent bash checkpoint");
+    const d1 = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[0], 15_000, "agent bash checkpoint via execVm");
     const env1 = await verifySignedDelivery(d1, hook.secret);
     assert.equal(env1.type, "repo.checkpoint");
     assert.equal(env1.data.source, "agent");
     assert.equal(env1.data.actor, "agent:agt_vm");
-    assert.equal(env1.data.commit, vm1.commit);
+    assert.equal(env1.data.commit, execOut.execResult.commit.commit);
     assert.equal(env1.data.parentCommit, repo.commit);
     assert.deepEqual(env1.data.changes, { added: 1, modified: 0, deleted: 0 });
 
-    const vm2 = await t.req<{ changed: boolean; commit: string }>(`/_test/lineage/${repo.lineage}/commit-vm-delta`, "POST", {
-      holder: "agt_vm",
-      path: "out.txt",
-      content: "final stop sync",
-      author: "agent:agt_vm",
-      message: "final sync on stop",
-      eventSource: "auto_checkpoint",
-    });
-    assert.equal(vm2.changed, true);
+    // Drive real stopVm -> stopVmInternal -> checkpointWorkspace({ eventSource: "auto_checkpoint" }).
+    const stopOut = await t.req<{ vmId: string; state: string; commit: string }>(
+      `/_test/lineage/${repo.lineage}/stop-vm-delta`,
+      "POST",
+      {
+        vmId: execOut.vmId,
+        path: "out.txt",
+        content: "final stop sync",
+      },
+    );
+    assert.equal(stopOut.state, "stopped");
+    assert.notEqual(stopOut.commit, execOut.execResult.commit.commit);
 
-    const d2 = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[1], 15_000, "auto_checkpoint on VM stop");
+    const d2 = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[1], 15_000, "auto_checkpoint via stopVm");
     const env2 = await verifySignedDelivery(d2, hook.secret);
     assert.equal(env2.type, "repo.checkpoint");
     assert.equal(env2.data.source, "auto_checkpoint");
     assert.equal(env2.data.actor, "agent:agt_vm");
-    assert.equal(env2.data.commit, vm2.commit);
-    assert.equal(env2.data.parentCommit, vm1.commit);
+    assert.equal(env2.data.commit, stopOut.commit);
+    assert.equal(env2.data.parentCommit, execOut.execResult.commit.commit);
     assert.deepEqual(env2.data.changes, { added: 0, modified: 1, deleted: 0 });
   });
 
@@ -1093,23 +1235,44 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     assert.equal(verifiedShallow.data.commit, shallowFork.commit);
     assert.equal(verifiedShallow.data.atCommit, w2.commit);
 
-    // Direct check of shallow-fork resolution where new fork head differs from source commit (#1823).
+    // Direct check of shallow-fork resolution where new fork head differs from source commit (#1823), plus 64-hex validation (N5).
+    const srcExactHex = "a".repeat(64);
+    const explicitHex = "b".repeat(64);
+    const sourceHeadHex = "c".repeat(64);
+    const featureHeadHex = "d".repeat(64);
     const mockCfs = {
       async listRefs() {
-        return { refs: [{ name: "refs/heads/main", commit: "source_head_hash", tree: "t", updatedAt: 0, leasedBy: null, leaseExpiresAt: 0 }] };
+        return {
+          refs: [
+            { name: "refs/heads/main", commit: sourceHeadHex, tree: "t", updatedAt: 0, leasedBy: null, leaseExpiresAt: 0 },
+            { name: "refs/heads/feature", commit: featureHeadHex, tree: "t", updatedAt: 0, leasedBy: null, leaseExpiresAt: 0 },
+          ],
+        };
       },
     };
     assert.equal(
-      await resolveForkSourceCommit(mockCfs, "lin_src", "refs/heads/main", { commit: "shallow_root_hash", sourceCommit: "src_exact_hash" }),
-      "src_exact_hash",
+      await resolveForkSourceCommit(mockCfs, "lin_src", "refs/heads/main", { commit: "shallow_root_hash", sourceCommit: srcExactHex }),
+      srcExactHex,
     );
     assert.equal(
-      await resolveForkSourceCommit(mockCfs, "lin_src", "refs/heads/main", { commit: "shallow_root_hash" }, "explicit_src_hash"),
-      "explicit_src_hash",
+      await resolveForkSourceCommit(mockCfs, "lin_src", "refs/heads/main", { commit: "shallow_root_hash" }, explicitHex),
+      explicitHex,
+    );
+    assert.equal(
+      await resolveForkSourceCommit(mockCfs, "lin_src", "refs/heads/main", { commit: "shallow_root_hash" }, "main"),
+      sourceHeadHex,
+    );
+    assert.equal(
+      await resolveForkSourceCommit(mockCfs, "lin_src", "refs/heads/main", { commit: "shallow_root_hash" }, "refs/heads/feature"),
+      featureHeadHex,
+    );
+    assert.equal(
+      await resolveForkSourceCommit(mockCfs, "lin_src", "refs/heads/main", { commit: "shallow_root_hash" }, "nonexistent-branch"),
+      sourceHeadHex,
     );
     assert.equal(
       await resolveForkSourceCommit(mockCfs, "lin_src", "refs/heads/main", { commit: "shallow_root_hash" }),
-      "source_head_hash",
+      sourceHeadHex,
     );
   });
 
