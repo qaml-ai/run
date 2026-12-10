@@ -7,7 +7,6 @@ import { STARTER_CREDIT_MODEL } from "../starter-credit.ts";
 import { foldAgentKey } from "../lib/agent-key-prefix.ts";
 import type { AlarmJob, AlarmJobOutcome } from "../lib/alarm-jobs.ts";
 import { INVITE_EMAIL_JOB } from "./team-invites.ts";
-import { runInviteEmailJob } from "./team-invite-email.ts";
 import { replayTeamSync, TEAM_SYNC_JOB } from "./team-members.ts";
 import { END_SESSIONS_JOB, retryAccountSessionsEnd, type SessionRotation } from "./account-sessions.ts";
 import { abuseAlarm } from "./abuse.ts";
@@ -501,7 +500,9 @@ export async function alarm(t: Tenant): Promise<void> {
 
 export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutcome> {
   if (job.id === TEAM_SYNC_JOB || job.id === INVITE_EMAIL_JOB) {
-    const at = job.id === TEAM_SYNC_JOB ? await replayTeamSync(t) : await runInviteEmailJob(t);
+    const at = job.id === TEAM_SYNC_JOB
+      ? await replayTeamSync(t)
+      : await (await import("./team-invite-email.ts")).runInviteEmailJob(t);
     return at === null ? undefined : { rescheduleAt: at };
   }
   if (job.fn === END_SESSIONS_JOB) return retryAccountSessionsEnd(t, job.payload as SessionRotation);
