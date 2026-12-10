@@ -371,7 +371,7 @@ describe("swarms and task control over Hosted MCP", () => {
     const secret = (await api("GET", "/v2/webhooks/notify-secret")).json.secret as string;
     assert.match(secret, /^whsec_/);
     assert.equal((await api("GET", "/v2/webhooks/notify-secret")).json.secret, secret, "stable until rotated");
-    // A full API key only: another account's key reads its own secret, never this one.
+    // Each account has its own secret: another account's key reads its own, never this one.
     assert.notEqual((await api("GET", "/v2/webhooks/notify-secret", undefined, otherKey)).json.secret, secret);
     const hook = await api("POST", "/v2/webhooks", { url: `${hookBase}/account`, events: ["swarm.completed"] });
     assert.ok(hook.status === 201 || hook.status === 200, hook.text);
@@ -529,6 +529,49 @@ describe("swarms and task control over Hosted MCP", () => {
     assert.ok(res.isError, res.text);
     assert.match(res.text, /^402 \((insufficient_credits|monthly_cap_exceeded)\).*Nothing was started/s);
     assert.equal(await swarmCount(broke), 0);
+  });
+
+  it("idempotent retries: return the existing swarm without re-checking funding, converge under concurrency, never revive a deleted one", async () => {
+    // (a) A $0 account's swarm on a mock model (no funding needed), retried with a body that would need funding: the
+    // retry returns the existing swarm, waiting or not, and starts nothing new.
+    const broke = (await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "mcp-swarm-retry", initialCreditsUsd: 0 })).apiKey;
+    const first = await api("POST", "/v2/swarms", { target: { config: { model: "mock/echo", builtins: [] } }, items: ["r1", "r2"], idempotencyKey: "retry-k" }, broke);
+    assert.equal(first.status, 202, first.text);
+    const paid = { target: { config: { model: "azure/gpt-6.2-sol", builtins: [] } }, items: ["other"], idempotencyKey: "retry-k" };
+    const again = await api("POST", "/v2/swarms", paid, broke);
+    assert.ok(again.status === 200 || again.status === 202, again.text);
+    assert.equal(again.json.id, first.json.id);
+    assert.equal(again.json.items, undefined, "a non-waiting retry answers a summary, as the first call did");
+    const waited = await api("POST", "/v2/swarms", { ...paid, wait: true }, broke);
+    assert.equal(waited.status, 200, waited.text);
+    assert.equal(waited.json.id, first.json.id);
+    assert.equal(waited.json.status, "completed");
+    assert.deepEqual(waited.json.items.map((i: { index: number }) => i.index), [0, 1], "the original items, not the retry's");
+    assert.equal(await swarmCount(broke), 1);
+    // Without the key, the same paid body is refused: the retry path was the only thing that let it through.
+    assert.equal((await api("POST", "/v2/swarms", { ...paid, idempotencyKey: undefined }, broke)).status, 402);
+
+    // (b) Concurrent creates with one key converge on one swarm, which stays indexed (listed and cancellable).
+    const body = { target: { config: { model: "mock/echo", builtins: [] } }, items: Array.from({ length: 30 }, (_, i) => `c${i}`), idempotencyKey: "race-k" };
+    const before = await swarmCount();
+    const racers = await Promise.all(Array.from({ length: 6 }, () => api("POST", "/v2/swarms", body)));
+    for (const r of racers) assert.ok(r.status === 200 || r.status === 202, r.text);
+    const ids = new Set(racers.map((r) => r.json.id));
+    assert.equal(ids.size, 1, `converged on ${[...ids].join(", ")}`);
+    const [raceId] = [...ids];
+    assert.equal(await swarmCount(), before + 1);
+    assert.ok((await api("GET", "/v2/swarms?limit=100")).json.swarms.some((sw: { id: string }) => sw.id === raceId));
+    assert.equal((await api("GET", `/v2/swarms/${raceId}?includeItems=false`)).json.progress.total, 30);
+
+    // (c) A deleted swarm is never revived under its id: a retry with its key is a new, fully checked swarm.
+    const doomed = await api("POST", "/v2/swarms", { target: { config: { model: "mock/echo", builtins: [] } }, items: ["d"], idempotencyKey: "deleted-k" });
+    assert.equal(doomed.status, 202, doomed.text);
+    assert.equal((await api("DELETE", `/v2/swarms/${doomed.json.id}`)).status, 200);
+    const revived = await api("POST", "/v2/swarms", { target: { config: { model: "mock/echo", builtins: [] } }, items: ["d2"], idempotencyKey: "deleted-k", wait: true });
+    assert.equal(revived.status, 200, revived.text);
+    assert.notEqual(revived.json.id, doomed.json.id);
+    assert.equal((await api("GET", `/v2/swarms/${doomed.json.id}`)).status, 404);
+    assert.equal((await api("GET", `/v2/swarms/${revived.json.id}?includeItems=false`)).status, 200);
   });
 
   it("task_cancel stops one swarm or one run; a finished one is reported, not an error", async () => {

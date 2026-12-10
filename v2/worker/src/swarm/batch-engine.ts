@@ -544,7 +544,10 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
     }),
   );
 
-  t.ctx.storage.transactionSync(() => {
+  // Two starts of the same swarm (a concurrent idempotent retry that passed every check) both awaited above: the one
+  // that writes first wins, and the other returns that swarm rather than failing on swarm_meta's primary key.
+  const raced = t.ctx.storage.transactionSync(() => {
+    if (readMetaOrNull(t)) return true;
     t.ctx.storage.sql.exec(
       `INSERT INTO swarm_meta (
          id, swarm_id, tenant_id, idempotency_key, status, config_json, total_items,
@@ -589,7 +592,13 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
       time: now + SWARM_TICK_INTERVAL_MS,
       retry: "retry",
     });
+    return false;
   });
+  if (raced) {
+    const winner = readMetaOrNull(t)!;
+    if (winner.tenant_id !== params.tenantId) throw apiError("swarm_not_found", `Swarm '${params.swarmId}' not found`);
+    return input.wait === true ? waitSwarm(t, params.tenantId) : buildSummary(t, winner);
+  }
 
   await t.alarmJobs.rearm().catch((err) => {
     logEvent("swarm_alarm_arm_failed", { swarmId: params.swarmId, error: err }, { level: "warn" });
@@ -611,6 +620,18 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
 
   const meta = readMetaOrNull(t)!;
   return buildSummary(t, meta);
+}
+
+/**
+ * A waiting retry of an existing swarm: drives it to the end (as `wait: true` does) and returns it with its items. Never
+ * creates one: a swarm that is gone is `swarm_not_found`, so the caller goes through every create check again.
+ */
+export async function waitSwarm(t: Agent, tenantId: string): Promise<SwarmDetail> {
+  t.ensureSql();
+  const meta = readMetaOrNull(t);
+  if (!meta || meta.tenant_id !== tenantId) throw apiError("swarm_not_found", "Swarm not found");
+  if (meta.status === "running") await driveSwarm(t);
+  return getSwarm(t, { tenantId, includeItems: true, limit: Math.min(meta.total_items, SWARM_PAGE_MAX_LIMIT) });
 }
 
 export async function getSwarm(

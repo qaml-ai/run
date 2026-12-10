@@ -205,6 +205,8 @@ export class AgentDO extends DurableObject<Env> {
   private executeWorkflowInternal(body: workflows.RunWorkflowBody, insideActiveRun: boolean, onStarted?: (record: WorkflowRecord, alarmArmed?: Promise<void>) => void): Promise<WorkflowRecord> { return workflows.executeWorkflowInternal(agent(this), body, insideActiveRun, onStarted); }
   startSwarm(params: Parameters<typeof swarmBatch.startSwarm>[1]): ReturnType<typeof swarmBatch.startSwarm> { return swarmBatch.startSwarm(agent(this), params); }
   getSwarm(opts: Parameters<typeof swarmBatch.getSwarm>[1]): ReturnType<typeof swarmBatch.getSwarm> { return swarmBatch.getSwarm(agent(this), opts); }
+  /** Waits on an existing swarm and returns it; never creates one (an idempotent retry with wait: true). */
+  waitSwarm(tenantId: string): ReturnType<typeof swarmBatch.waitSwarm> { return swarmBatch.waitSwarm(agent(this), tenantId); }
   getSwarmItem(tenantId: string, index: number): ReturnType<typeof swarmBatch.getSwarmItem> { return swarmBatch.getSwarmItem(agent(this), tenantId, index); }
   cancelSwarm(tenantId: string): ReturnType<typeof swarmBatch.cancelSwarm> { return swarmBatch.cancelSwarm(agent(this), tenantId); }
   /** Compact items settled after a completion cursor (Hosted MCP task_status on swarm: handles). */

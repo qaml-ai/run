@@ -65,22 +65,18 @@ export async function createSwarm(
       throw err;
     });
     if (existing) {
-      // Only a swarm that still exists is returned: read it first. startSwarm on an object whose swarm is gone (cleaned
-      // up after 30 days, or a start that failed) would create a new one from this request without the checks below.
+      // Only a swarm that exists is returned, in one Durable Object call that never creates one (no read-then-start
+      // window). A swarm that is gone (its start failed, or it is being deleted) falls through to every check below; the
+      // index row is left alone, so a concurrent first create keeps it, and registerSwarm converges on the same id.
       const stub = getAgentStub(env, swarmDoName(tenantId, existing.id));
-      const current = await callSwarmRpc("getSwarm", () => stub.getSwarm({ tenantId, includeItems: false })).catch((err: unknown) => {
+      const current = await (body.wait === true
+        ? callSwarmRpc("waitSwarm", () => stub.waitSwarm(tenantId))
+        : callSwarmRpc("getSwarm", () => stub.getSwarm({ tenantId, includeItems: false })).then(({ items: _i, nextCursor: _n, ...summary }) => summary)
+      ).catch((err: unknown) => {
         if (extractApiError(err)?.code === "swarm_not_found") return null;
         throw err;
       });
-      if (current) {
-        // A waiting retry waits on the existing swarm (startSwarm only drives it: its swarm_meta exists).
-        const swarm = body.wait === true
-          ? await callSwarmRpc("startSwarm", () => stub.startSwarm({ swarmId: existing.id, tenantId, input: { ...body, idempotencyKey } }))
-          : current;
-        return { swarm, created: false };
-      }
-      // A stale index row: drop it, then create the swarm with every check below.
-      await tenant.deleteSwarmIndex(existing.id);
+      if (current) return { swarm: current, created: false };
     }
   }
   await tenant.assertAbuseAdmission();

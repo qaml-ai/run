@@ -164,13 +164,15 @@ export function registerSwarmRoutes(
       if (!idx) throw apiError("swarm_not_found", `Swarm '${swarmId}' not found`);
 
       const swarmStub = getAgentStub(c.env, swarmDoName(auth.tenantId, swarmId));
-      await callSwarmRpc("deleteSwarm", () => swarmStub.deleteSwarm(auth.tenantId)).catch((err) => {
-        if (err && typeof err === "object" && "code" in err && (err as { code?: string }).code === "swarm_not_found") {
-          return;
-        }
+      const notFound = (err: unknown) => {
+        if (err && typeof err === "object" && "code" in err && (err as { code?: string }).code === "swarm_not_found") return;
         throw err;
-      });
+      };
+      // Stop it, unindex it, then drop its tables: an idempotent retry in between finds no index row and creates a new
+      // swarm with every check, never a swarm under this id that the index no longer lists (and cancel_all cannot see).
+      await callSwarmRpc("cancelSwarm", () => swarmStub.cancelSwarm(auth.tenantId)).catch(notFound);
       await callSwarmRpc("deleteSwarmIndex", () => tenant.deleteSwarmIndex(swarmId));
+      await callSwarmRpc("deleteSwarm", () => swarmStub.deleteSwarm(auth.tenantId)).catch(notFound);
       return c.json({ deleted: true, id: swarmId });
     }),
   );
