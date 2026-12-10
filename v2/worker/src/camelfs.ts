@@ -921,10 +921,13 @@ export function normalizeRepoPath(rawPath: string): string {
   return cleaned;
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
 /**
  * Resolves the source-side commit hash at which a fork was cut (`repo.forked.atCommit`). Prefers
  * `forked.sourceCommit` returned directly by `forkLineage` (correct even when shallow forks mint a
- * fresh root commit), then explicit `atCommit`, then the source ref head, then `fallbackCommit`.
+ * fresh root commit), then explicit 64-hex `atCommit` (resolving ref/branch names via `listRefs`),
+ * then the source ref head, then `fallbackCommit`.
  */
 export async function resolveForkSourceCommit(
   cfs: Pick<CamelFsClient, "listRefs">,
@@ -936,7 +939,19 @@ export async function resolveForkSourceCommit(
 ): Promise<string> {
   if (forked.sourceCommit) return forked.sourceCommit;
   const explicit = explicitAtCommit?.trim();
-  if (explicit) return explicit;
+  if (explicit && SHA256_HEX_RE.test(explicit)) return explicit;
+  if (explicit) {
+    const candidates = explicit.startsWith("refs/") ? [explicit] : [explicit, `refs/heads/${explicit}`];
+    try {
+      const refs = (await cfs.listRefs(sourceLineage, candidates.length === 1 ? candidates[0] : undefined)).refs;
+      for (const candidate of candidates) {
+        const matched = refs.find((r) => r.name === candidate)?.commit;
+        if (matched) return matched;
+      }
+    } catch {
+      // Best effort: fall back to sourceRef head below.
+    }
+  }
   try {
     const refHead = (await cfs.listRefs(sourceLineage, sourceRef)).refs.find((r) => r.name === sourceRef)?.commit;
     if (refHead) return refHead;
