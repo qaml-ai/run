@@ -30,6 +30,7 @@ export class CamelfsLineageDO extends Base {
   r2PutsAtFinish: number | null = null;
   constructor(ctx: DurableObjectState, env: any) {
     let onPut = () => {};
+    let isPutBlocked = () => false;
     const orig = env.CAMELFS_BUCKET;
     const counted = orig
       ? new Proxy(orig, {
@@ -37,6 +38,7 @@ export class CamelfsLineageDO extends Base {
             if (prop === "put") {
               return (...args: any[]) => {
                 onPut();
+                if (isPutBlocked()) return Promise.reject(new Error("test: R2 put blocked"));
                 return target.put(...args);
               };
             }
@@ -56,6 +58,11 @@ export class CamelfsLineageDO extends Base {
     onPut = () => {
       this.r2Puts++;
     };
+    isPutBlocked = () => Boolean(this.ctx.storage.kv.get("__test_block_r2_put"));
+  }
+  async setBlockR2Puts(blocked: boolean): Promise<void> {
+    if (blocked) this.ctx.storage.kv.put("__test_block_r2_put", true);
+    else this.ctx.storage.kv.delete("__test_block_r2_put");
   }
   async finishForkImport(from: string): Promise<void> {
     this.r2PutsAtFinish = this.r2Puts;
@@ -107,7 +114,7 @@ export default {
       case "/_t/queue": return wrap(() => lin(env, q("lineage")).queue(Number(q("n")), q("tag")));
       case "/_t/fork": return wrap(() => lin(env, q("lineage")).forkLineage({ tenantId: q("tenant"), targetLineage: q("target"), ...(q("shallow") === "1" ? { shallow: true } : {}) }));
       case "/_t/hold": return wrap(() => lin(env, q("lineage")).setTestHook("fork_import_page", Number(q("ms"))));
-      case "/_t/hold-at": return wrap(() => lin(env, q("lineage")).setTestHook(q("at"), Number(q("ms"))));
+      case "/_t/block-r2-puts": return wrap(() => lin(env, q("lineage")).setBlockR2Puts(q("blocked") !== "0"));
       case "/_t/delete": return wrap(() => lin(env, q("lineage")).deleteLineage());
       case "/_t/outbox": return wrap(() => lin(env, q("lineage")).outboxCount());
       case "/_t/r2-stats": return wrap(() => lin(env, q("lineage")).getR2PutStats());
@@ -213,10 +220,11 @@ export default {
   const abortedStats = await call<{ total: number; atFinish: number | null }>("/_t/r2-stats?lineage=lin_fork3");
   assert.equal(abortedStats.body.total, 0, "aborted fork target never started R2 puts");
 
-  // 4. Plain & shallow fork of a 3-commit x 300-file repo with R2 held (regression check for 063179e01 history 404).
-  assert.equal((await call("/_t/hold-at?lineage=lin_hist_src&at=after_gc_register&ms=600000")).status, 200);
-  assert.equal((await call("/_t/hold-at?lineage=lin_hist_plain&at=after_gc_register&ms=600000")).status, 200);
-  assert.equal((await call("/_t/hold-at?lineage=lin_hist_shallow&at=after_gc_register&ms=600000")).status, 200);
+  // 4. Plain & shallow fork of a 3-commit x 300-file repo with R2 puts blocked (regression check for 063179e01 history 404).
+  // Persist the block in DO KV rather than in-memory testHooks so local workerd idle eviction cannot drop it.
+  assert.equal((await call("/_t/block-r2-puts?lineage=lin_hist_src&blocked=1")).status, 200);
+  assert.equal((await call("/_t/block-r2-puts?lineage=lin_hist_plain&blocked=1")).status, 200);
+  assert.equal((await call("/_t/block-r2-puts?lineage=lin_hist_shallow&blocked=1")).status, 200);
   const histInit = await call<{ commit: string }>("/_t/init?lineage=lin_hist_src&tenant=tnt_a");
   assert.equal(histInit.status, 200, JSON.stringify(histInit.body));
   const batchFiles = (tag: string) =>
@@ -240,6 +248,7 @@ export default {
     deletes: ["only-c2.txt"],
   });
   assert.equal(c3.status, 200, JSON.stringify(c3.body));
+  assert.equal((await call<number>("/_t/outbox?lineage=lin_hist_src")).body, 912);
   for (const h of [c1.body.commit, c1.body.tree, c2.body.commit, c2.body.tree, c3.body.commit, c3.body.tree]) {
     assert.equal((await call<boolean>(`/_t/r2-has?hash=${h}`)).body, false, `object ${h} must not be in R2 before fork`);
   }
@@ -248,8 +257,9 @@ export default {
   const plainHistFork = await call<{ lineage: string; commit: string }>("/_t/fork?lineage=lin_hist_src&tenant=tnt_a&target=lin_hist_plain");
   assert.equal(plainHistFork.status, 200, JSON.stringify(plainHistFork.body));
   assert.equal((await call<{ atFinish: number | null }>("/_t/r2-stats?lineage=lin_hist_plain")).body.atFinish, 0, "zero target R2 puts before finishForkImport");
-  for (const h of [c1.body.commit, c2.body.commit, c3.body.commit]) {
-    assert.equal((await call<boolean>(`/_t/r2-has?hash=${h}`)).body, false, `commit ${h} still not in R2`);
+  assert.equal((await call<number>("/_t/outbox?lineage=lin_hist_plain")).body, 912);
+  for (const h of [c1.body.commit, c1.body.tree, c2.body.commit, c2.body.tree, c3.body.commit, c3.body.tree]) {
+    assert.equal((await call<boolean>(`/_t/r2-has?hash=${h}`)).body, false, `object ${h} still not in R2`);
   }
 
   const plainHist = await call<{ commits: Array<{ commit: string }> }>("/_t/history?lineage=lin_hist_plain", { limit: 20 });
@@ -272,6 +282,10 @@ export default {
   const shallowHistFork = await call<{ lineage: string; commit: string; tree: string }>("/_t/fork?lineage=lin_hist_src&tenant=tnt_a&target=lin_hist_shallow&shallow=1");
   assert.equal(shallowHistFork.status, 200, JSON.stringify(shallowHistFork.body));
   assert.equal((await call<{ atFinish: number | null }>("/_t/r2-stats?lineage=lin_hist_shallow")).body.atFinish, 0, "zero target R2 puts before finishForkImport");
+  assert.equal((await call<number>("/_t/outbox?lineage=lin_hist_shallow")).body, 303);
+  for (const h of [shallowHistFork.body.commit, c3.body.tree]) {
+    assert.equal((await call<boolean>(`/_t/r2-has?hash=${h}`)).body, false, `shallow object ${h} still not in R2`);
+  }
   const shallowHist = await call<{ commits: Array<{ commit: string; parents: string[]; tree: string }> }>("/_t/history?lineage=lin_hist_shallow", { limit: 20 });
   assert.equal(shallowHist.status, 200, JSON.stringify(shallowHist.body));
   assert.equal(shallowHist.body.commits.length, 1);
