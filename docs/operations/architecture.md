@@ -13,7 +13,7 @@ client (curl, v2 SDK, console, MCP client)
        /v2/*, /mcp      -> API Worker camelrun-v2-prod (v2/worker, Hono)
             TenantDO(tenantId)       keys, credit ledger, definitions, skills, agent index, repos, channels, webhooks
             AgentDO(agentId)         pi-durable agent loop and the agent's own SQLite state
-              -> CodemodeSandbox     cross-script DO (v2/codemode-sandbox): QuickJS, 32 MiB, 30 s
+              -> CodemodeSandbox     cross-script DO (v2/codemode-sandbox): QuickJS, 32 MiB, 15 min active
               -> CamelfsLineageDO    repo storage: SQLite + R2 (camelFS)
                    -> CamelfsContainerDO(vmId) -> Cloudflare Container running camelfs-cf-containerd
             VoiceCallDO              realtime voice calls
