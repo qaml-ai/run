@@ -116,7 +116,7 @@ import { runCustomerAttentionMonitor } from "./customer-health.ts";
 import { runNewCustomerAlerts } from "./new-customer-alerts.ts";
 import { deepHealth } from "./health-deep.ts";
 import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
-import { listV2Models } from "./models.ts";
+import { listV2Models, listV2ModelsPage } from "./models.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
 import { assertRootUsersSupported, normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
 import { normalizeSearchConfig } from "./pi/web-search.ts";
@@ -757,12 +757,33 @@ app.delete("/v2/key-scopes/:scope", tenantRoute(async (c, auth) => {
 
 app.get("/v2/models", tenantRoute(["models:read", "agent:read"], async (c, auth) => {
   // Usable models only by default; `?include=unavailable` (or `?available=false`) adds the rest, each with its
-  // `unavailableReason`.
+  // `unavailableReason`. `q` and `reasoning` narrow the list. Like GET /v2/agents, `limit` or `cursor` opts into a
+  // page ({ models, total, nextCursor, defaultModel }); without them the reply is the whole array, as before.
+  const { limit, cursor, detail, reasoning } = c.req.query();
   const include = (c.req.query("include") ?? "").split(",").map((v) => v.trim().toLowerCase());
-  return c.json(await listV2Models(c.env, auth.tenantId, {
+  if (reasoning !== undefined && reasoning !== "true" && reasoning !== "false") {
+    throw new ApiError(400, "invalid_request", "reasoning must be true or false");
+  }
+  const filters = {
     provider: c.req.query("provider"),
     availableOnly: !include.includes("unavailable") && c.req.query("available") !== "false",
     keyScope: c.req.query("keyScope"),
+    query: c.req.query("q"),
+    reasoning: reasoning === undefined ? null : reasoning === "true",
+  };
+  if (limit === undefined && cursor === undefined) return c.json(await listV2Models(c.env, auth.tenantId, filters));
+  if (limit !== undefined && (!/^\d+$/.test(limit) || !Number.isSafeInteger(Number(limit)) || Number(limit) < 1)) {
+    throw new ApiError(400, "invalid_request", "limit must be a positive integer");
+  }
+  if (detail !== undefined && detail !== "true" && detail !== "false") {
+    throw new ApiError(400, "invalid_request", "detail must be true or false");
+  }
+  // REST pages keep the full objects unless asked for the compact view (`detail=false`); limit is capped at 100.
+  return c.json(await listV2ModelsPage(c.env, auth.tenantId, {
+    ...filters,
+    limit: limit === undefined ? undefined : Number(limit),
+    cursor,
+    detail: detail !== "false",
   }));
 }));
 

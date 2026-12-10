@@ -5,9 +5,10 @@ import {
   type ModelCostTier,
   type V2ModelCatalogEntry,
 } from "./model-catalog-data.ts";
-import { modelRetirement } from "./model-ids.ts";
+import { DEFAULT_MODEL_ID, modelRetirement } from "./model-ids.ts";
 import { modelUnavailableReason, type ModelUnavailableReason } from "./model-availability.ts";
 import { ensureOpenRouterPrices } from "./pi/openrouter-prices.ts";
+import { parsePaginationCursor } from "./tenant/shared.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import type { Env } from "./types.ts";
 
@@ -27,19 +28,27 @@ export interface V2ModelView extends Omit<V2ModelCatalogEntry, "contextWindow" |
   retiredOn?: string;
 }
 
+export interface V2ModelFilters {
+  provider?: string | null;
+  availableOnly?: boolean;
+  keyScope?: string | null;
+  /** Case-insensitive substring of the id (which ends in the provider's model id), e.g. "luna" or "gpt-6". */
+  query?: string | null;
+  /** Only models with (true) or without (false) reasoning support. */
+  reasoning?: boolean | null;
+}
+
 export async function listV2Models(
   env: Env,
   tenantId: string,
-  options?: {
-    provider?: string | null;
-    availableOnly?: boolean;
-    keyScope?: string | null;
-  },
+  options?: V2ModelFilters,
 ): Promise<V2ModelView[]> {
   const rawFilter = options?.provider?.trim().toLowerCase() || null;
   const providerFilter = rawFilter === "google" ? "gemini" : rawFilter === "openai-responses" ? "openai" : rawFilter;
   const availableOnly = Boolean(options?.availableOnly);
   const keyScope = options?.keyScope?.trim() || null;
+  const query = options?.query?.trim().toLowerCase() || null;
+  const reasoning = options?.reasoning ?? null;
   const [tenantProviders] = await Promise.all([
     getTenantStub(env, tenantId).listProviders(keyScope),
     // OpenRouter's live list (cached 6h, never throws) marks ids OpenRouter no longer serves.
@@ -83,6 +92,70 @@ export async function listV2Models(
     }
   }
   return models.filter(
-    (m) => (!providerFilter || m.provider === providerFilter) && (!availableOnly || m.available),
+    (m) =>
+      (!providerFilter || m.provider === providerFilter) &&
+      (!availableOnly || m.available) &&
+      (!query || m.id.toLowerCase().includes(query)) &&
+      (reasoning === null || m.reasoning === reasoning),
   );
+}
+
+/**
+ * Page sizes for a paged model list. Measured on prod (dogfood-1, 2026-12): the unpaged list was 331 models and
+ * 88,742 characters, which Claude Code refused as one tool result. A compact entry is 140-244 bytes (full: avg 267,
+ * max 467), so the default 30 stays under ~7.4 KB even at the largest entry, small enough for any agent's tool
+ * output; the max 100 keeps even a full-detail page under ~47 KB, about half the size Claude Code rejected.
+ */
+export const MODELS_PAGE_DEFAULT = 30;
+export const MODELS_PAGE_MAX = 100;
+
+/** The fields an agent needs to pick a model. `cost` is USD per million tokens, as in the full view. */
+export type V2ModelCompactView = Pick<V2ModelView, "id" | "provider" | "modelId" | "reasoning" | "contextWindow" | "available" | "unavailableReason" | "replacement"> & {
+  cost: { input: number; output: number } | null;
+};
+
+export function compactModelView(m: V2ModelView): V2ModelCompactView {
+  return {
+    id: m.id,
+    provider: m.provider,
+    modelId: m.modelId,
+    reasoning: m.reasoning,
+    contextWindow: m.contextWindow,
+    cost: m.cost ? { input: m.cost.input, output: m.cost.output } : null,
+    available: m.available,
+    ...(m.unavailableReason ? { unavailableReason: m.unavailableReason } : {}),
+    ...(m.replacement ? { replacement: m.replacement } : {}),
+  };
+}
+
+export interface V2ModelPage {
+  models: (V2ModelView | V2ModelCompactView)[];
+  /** Models matching the filters, across all pages. */
+  total: number;
+  /** Pass as `cursor` for the next page; absent on the last page. */
+  nextCursor?: string;
+  /** The model an agent or task that names none runs on. */
+  defaultModel: string;
+}
+
+/**
+ * One page of the filtered list, in catalog order. The cursor is an offset into that order, so a page boundary can
+ * shift if the catalog or the account's provider keys change between calls.
+ */
+export async function listV2ModelsPage(
+  env: Env,
+  tenantId: string,
+  options: V2ModelFilters & { limit?: number; cursor?: string; detail?: boolean },
+): Promise<V2ModelPage> {
+  const limit = Math.min(MODELS_PAGE_MAX, Math.max(1, Math.floor(options.limit ?? MODELS_PAGE_DEFAULT)));
+  const offset = parsePaginationCursor(options.cursor);
+  const [models, me] = await Promise.all([listV2Models(env, tenantId, options), getTenantStub(env, tenantId).getMe()]);
+  const page = models.slice(offset, offset + limit);
+  const next = offset + page.length;
+  return {
+    models: options.detail ? page : page.map(compactModelView),
+    total: models.length,
+    ...(next < models.length ? { nextCursor: String(next) } : {}),
+    defaultModel: me.defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
+  };
 }
