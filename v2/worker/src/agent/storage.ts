@@ -3,7 +3,7 @@
 import type { Agent } from "./context.ts";
 import { drainParentNotifications, parkedWaitsExist } from "./delegation.ts";
 import { activeRunStreamsToChannel, enqueueAppWebhook, enqueueCmaWebhooks, flushPendingChannelReply, flushPendingChannelReplyInTx } from "./delivery.ts";
-import { broadcastEphemeralEvent, dispatchWebSocketTool, findSocketForTool } from "./events.ts";
+import { broadcastEphemeralEvent, dispatchWebSocketTool, findSocketForTool, nextEventSeq } from "./events.ts";
 import { runAgentDreamNow } from "./dreams.ts";
 import { failRunsForCrashLoop, scheduleKeepResident, startAlarmJobs } from "./maintenance.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, materializeRunRecordOrNull, notifyRunWaiters, waitForRunSettlement } from "./runs.ts";
@@ -98,10 +98,13 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
       onRunTerminalInTx: (runId, replyText) => {
         flushPendingChannelReplyInTx(t, runId, replyText);
       },
-      onRunInputRequired: (runId) => {
+      onRunInputRequired: (runId, opts) => {
         if (t.destroying || !t.sqlReady) return;
         const rec = materializeRunRecordOrNull(t, runId);
         if (!rec || rec.status !== "input_required") return;
+        if (opts?.repaused) {
+          t.queueRunReport(runId, nextEventSeq(t), "input_required", Date.now(), undefined);
+        }
         const followerIds = followerIdsFor(t, runId);
         if (followerIds.length > 0) {
           finalizeFollowers(t, rec, followerIds);

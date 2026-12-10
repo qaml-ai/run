@@ -17,7 +17,7 @@ import { adoptLegacyAutomationSchedules, fireCompatTimers } from "./compat.ts";
 import { resolvePendingCosts } from "./ledger.ts";
 import { ensureOpsAggregates } from "./ops.ts";
 import { ensureAdmissionQueueSchema, runAdmissionQueueAlarm } from "./admission-queue.ts";
-import { TENANT_ABUSE_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, TENANT_REPO_TOKENS_SWEEP_JOB, TENANT_WEBHOOK_OUTBOX_JOB, type TenantAlarmJobId } from "./shared.ts";
+import { FREEBUFF_CONVERSION_JOB, TENANT_ABUSE_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, TENANT_REPO_TOKENS_SWEEP_JOB, TENANT_WEBHOOK_OUTBOX_JOB, type TenantAlarmJobId } from "./shared.ts";
 import { isTenantBindingPending } from "./transfer-window.ts";
 
 /** Adds any missing columns to `table` in one `PRAGMA table_info`, returning the column names that were added. */
@@ -505,6 +505,11 @@ export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutc
     return at === null ? undefined : { rescheduleAt: at };
   }
   if (job.fn === END_SESSIONS_JOB) return retryAccountSessionsEnd(t, job.payload as SessionRotation);
+  if (job.id === FREEBUFF_CONVERSION_JOB) {
+    const { runFreebuffConversions } = await import("../freebuff-conversions.ts");
+    const at = await runFreebuffConversions(t.ctx.storage.sql, t.env);
+    return at === null ? undefined : { rescheduleAt: at };
+  }
   const id=job.id as TenantAlarmJobId;
   t.runningJobs.set(id,null);
   let next:number|null;

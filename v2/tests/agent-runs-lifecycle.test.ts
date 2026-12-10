@@ -4,6 +4,8 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import type { Agent } from "../worker/src/agent/context.ts";
 import { RUN_STALL_AFTER_MS } from "../worker/src/agent/shared.ts";
+import type { Engine } from "../worker/src/pi/engine-context.ts";
+import type { RunReport } from "../worker/src/pi/run-report-outbox.ts";
 import { emptyUsage, type AgentConfig, type Env, type RunRecord } from "../worker/src/types.ts";
 
 const hooks = registerHooks({
@@ -21,8 +23,9 @@ const hooks = registerHooks({
   },
 });
 const { AgentDO, TenantDO } = await import("../worker/src/index.ts");
-const { enqueueOrRunPi, finalizeFollowers, reportStalledRuns } = await import("../worker/src/agent/runs.ts");
+const { enqueueOrRunPi, finalizeFollowers, reportStalledRuns, STALLED_RUN_FAIL_AFTER_MS, waitForRunSettlement } = await import("../worker/src/agent/runs.ts");
 const { ensureSql } = await import("../worker/src/agent/storage.ts");
+const { reattachActiveTracker, rehydrateTracker, trackSubmissionSettlement } = await import("../worker/src/pi/engine-run-tracker.ts");
 hooks.deregister();
 
 function objectState(t: TestContext) {
@@ -305,6 +308,108 @@ test("reportStalledRuns suppresses queued false positives behind active/parked r
   insertRunRow(a, { id: "q-orphan", status: "queued", startedAt: now - RUN_STALL_AFTER_MS - 1_000 });
   reportStalledRuns(a, now);
   assert.deepEqual(stalls.map((s) => [s.runId, s.status]), [["q-orphan", "queued"]]);
+});
+
+test("multi-input re-park flips running run back to input_required and releases slot while non-parked inputs still stall (M4/H2)", async (t) => {
+  const releaseCalls: Array<{ runId: string; opts?: { agentId: string; report: RunReport } }> = [];
+  const env = {
+    DEFAULT_MODEL: "mock/default",
+    TENANT_DO: {
+      idFromName: (n: string) => n,
+      get: () => ({
+        async releaseSlot(runId: string, opts?: { agentId: string; report: RunReport }) {
+          releaseCalls.push({ runId, opts });
+          return { released: true, ...(opts?.report ? { reportAckSeq: opts.report.seq } : {}) };
+        },
+      }),
+    },
+  } as unknown as Env;
+  const { a } = makeAgent(t, env);
+  const now = 50_000_000;
+  const stalls: Array<{ runId?: string; status?: string }> = [];
+  t.mock.method(console, "error", (payload: unknown) => {
+    if (payload && typeof payload === "object" && (payload as { event?: string }).event === "run_stalled") {
+      stalls.push(payload as { runId?: string; status?: string });
+    }
+  });
+
+  // H2: a running run with a pending input but NO parked_waits row must NOT suppress stall reporting.
+  insertRunRow(a, { id: "r-stalled-input", status: "running", startedAt: now - STALLED_RUN_FAIL_AFTER_MS - 60_000 });
+  a.ctx.storage.sql.exec(
+    `INSERT INTO inputs (id, run_id, tool_call_id, kind, prompt_json, status, answer_json, pending_turn_json, expires_at)
+       VALUES ('inp_stalled', 'r-stalled-input', 'tc_1/c2', 'question', '{"question":"Q2?"}', 'pending', NULL, '{}', ?1)`,
+    now + 60_000,
+  );
+  reportStalledRuns(a, now);
+  assert.deepEqual(stalls.map((s) => [s.runId, s.status]), [["r-stalled-input", "running"]]);
+
+  // M4 (via reattachActiveTracker): when pi is parked (!isActive && !isSubmissionSettledOrMissing) and a second input
+  // remains pending, the run flips back to input_required, stops agent time, and releases its concurrency slot.
+  a.ctx.storage.sql.exec("DELETE FROM inputs");
+  a.ctx.storage.sql.exec("DELETE FROM runs");
+  insertRunRow(a, { id: "r-repark", status: "running", startedAt: now - 10_000 });
+  a.ctx.storage.sql.exec(
+    `INSERT INTO inputs (id, run_id, tool_call_id, kind, prompt_json, status, answer_json, pending_turn_json, expires_at)
+       VALUES ('inp_1', 'r-repark', 'tc_1/c1', 'approval', '{"tool":"t1"}', 'answered', 'true', NULL, ?1),
+              ('inp_2', 'r-repark', 'tc_1/c2', 'approval', '{"tool":"t2"}', 'pending', NULL, '{}', ?1)`,
+    now + 60_000,
+  );
+
+  const engine = a.ensurePiEngine() as unknown as Engine;
+  (engine as unknown as { harness: Engine["harness"] }).harness = {
+    isOpen: () => true,
+    isActive: () => false,
+    isSubmissionSettledOrMissing: async () => false,
+    waitWhileActive: async () => ({ parked: true }),
+    pi: async () => ({ snapshot: async () => undefined }),
+  } as unknown as Engine["harness"];
+
+  const makeTracker = (runId: string) => ({
+    ...rehydrateTracker(engine, {
+      id: runId,
+      status: "running",
+      actor: null,
+      output_schema_json: null,
+      output_schema_retries: null,
+      spend_limit_usd: null,
+      baseline_entry_id: null,
+      pi_progress_json: null,
+      agent_seg_started_at: now - 1_000,
+      billing_model: "mock/default",
+      billing_key_scope: null,
+    }),
+    slotAcquired: true,
+    pausedForInput: false,
+  });
+
+  // First check: if the only pending input is currently being answered (answeringInputs), must NOT repark prematurely.
+  engine.activeTracker = makeTracker("r-repark");
+  engine.answeringInputs.add("inp_2");
+  await reattachActiveTracker(engine);
+  assert.equal(a.ctx.storage.sql.exec<{ status: string }>("SELECT status FROM runs WHERE id = 'r-repark'").one().status, "running");
+  assert.equal(releaseCalls.length, 0);
+  engine.answeringInputs.delete("inp_2");
+
+  // Once only remaining unanswered pending input exists, reattachActiveTracker flips back to input_required and releases slot.
+  const settledPromise = waitForRunSettlement(a, "r-repark");
+  await reattachActiveTracker(engine);
+  const pausedRec = await settledPromise;
+  assert.equal(pausedRec.status, "input_required");
+  assert.equal(engine.activeTracker.pausedForInput, true);
+  assert.equal(engine.activeTracker.agentSegStartedAt, null);
+  assert.equal(a.ctx.storage.sql.exec<{ agent_seg_started_at: number | null }>("SELECT agent_seg_started_at FROM runs WHERE id = 'r-repark'").one().agent_seg_started_at, null);
+  assert.equal(releaseCalls.length, 1);
+  assert.equal(releaseCalls[0]!.runId, "r-repark");
+  assert.equal(releaseCalls[0]!.opts?.report.status, "input_required");
+
+  // M4 (via trackSubmissionSettlement outcome.parked): same re-park transition on parked settlement.
+  a.ctx.storage.sql.exec("UPDATE runs SET status = 'running', agent_seg_started_at = ?1 WHERE id = 'r-repark'", now);
+  const tracker2 = makeTracker("r-repark");
+  engine.activeTracker = tracker2;
+  await trackSubmissionSettlement(engine, tracker2, false);
+  assert.equal(a.ctx.storage.sql.exec<{ status: string }>("SELECT status FROM runs WHERE id = 'r-repark'").one().status, "input_required");
+  assert.equal(tracker2.pausedForInput, true);
+  assert.equal(releaseCalls.length, 2);
 });
 
 test("TenantDO.releaseSlot atomically applies RunReport and preserves backwards compatibility", async (t) => {

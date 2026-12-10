@@ -86,6 +86,17 @@ idle, `200` when completed or stopped, `422` when failed.
   transaction as the status, retried on 5xx, 429 and network errors, and signed with the account's notify secret
   (`GET /v2/webhooks/notify-secret`), like run and swarm notifications. A result can contain repository content.
 
+### From Hosted MCP: `run_workflow`
+
+Over Hosted MCP the same entry is the `run_workflow` tool, the way to run long work asynchronously from a local agent:
+`run_workflow { code, budgetUsd, validateOnly?, repo?, credential?, name?, phases?, notify?, idempotencyKey, waitSeconds }`.
+`budgetUsd` is required there and at most $50 (as for `fan_out`: an unattended agent holds the key); `validateOnly: true`
+is validate below. It returns at once with the `workflow:` handle; `task_status { taskId, cursor, waitSeconds }`,
+`task_result`, `task_cancel` and `cancel_all` take it. The completion signal is `notify.webhook` (below); a workflow an
+agent starts from inside its own run with `wait: false` also wakes that agent with a follow-up turn, exactly once per
+outcome and once per budget pause. Poll until the status is `completed`, `failed`, `stopped` or `idle`. The
+skill [camelrun-workflows](../skills/camelrun-workflows/SKILL.md) is the short version for agents.
+
 ### Validate first: `POST /v2/workflows/validate`
 
 Takes the same body and spends nothing: the script is compiled in the codemode sandbox (never run) and checked.

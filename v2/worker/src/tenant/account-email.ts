@@ -4,6 +4,7 @@ import { accountAddressVerified, ensureConsoleAccountTables, readConsoleAccountB
 import { accountSessionsNotBefore, scheduleAccountSessionsEnd } from "./account-sessions.ts";
 import type { Tenant } from "./context.ts";
 import { pendingInvite } from "./team-invites.ts";
+import { FREEBUFF_CONVERSION_JOB } from "./shared.ts";
 
 type Account = NonNullable<ReturnType<typeof readConsoleAccountById>>;
 export type PasswordAccount = Pick<Account, "id" | "tenantId" | "email" | "login" | "name" | "sealedConsoleKey">;
@@ -22,6 +23,23 @@ export function ensureAccountEmailTables(sql: SqlStorage) {
 
 function markAccountEmailVerified(t: Tenant, accountId: string, email: string, now: number) {
   t.ctx.storage.sql.exec("UPDATE console_accounts SET email_verified = ?, email_verified_at = ? WHERE id = ?", email, now, accountId);
+  releaseFreebuffConversion(t, accountId, now);
+}
+
+/**
+ * A password sign-up's Freebuff conversion waits for this (freebuff-conversions.ts): its body is built here, once, with
+ * `occurredAt` the verification time, in the same transaction as the verification. The caller re-arms the alarm.
+ */
+function releaseFreebuffConversion(t: Tenant, accountId: string, now: number) {
+  const sql = t.ctx.storage.sql;
+  if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'freebuff_conversions'").toArray().length) return;
+  const released = sql.exec("UPDATE freebuff_conversions SET status='pending', next_at=?1, created_at=?1, updated_at=?1, body=json_object(" +
+    "'clickId', click_id, 'eventType', 'signup_completed', 'eventId', 'signup_completed:' || tenant_id, 'occurredAt', ?2) " +
+    "WHERE account_id=?3 AND status='awaiting_verification'", now, new Date(now).toISOString(), accountId).rowsWritten;
+  if (released > 0) {
+    t.alarmJobs.pushSync({ id: FREEBUFF_CONVERSION_JOB, fn: FREEBUFF_CONVERSION_JOB,
+      time: Math.min(now, t.alarmJobs.dueAt(FREEBUFF_CONVERSION_JOB) ?? Infinity), retry: "retry" });
+  }
 }
 
 function transaction<T>(t: Tenant, fn: () => T): T {

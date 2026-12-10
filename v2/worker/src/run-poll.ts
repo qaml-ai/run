@@ -85,18 +85,6 @@ export function parseTaskId(raw: string): TaskHandle {
   throw bad(`unknown kind '${kind.slice(0, 40)}'`);
 }
 
-/**
- * Hosted MCP's task tools do not serve `workflow:` handles yet (that is the Hosted MCP workflows change); until then
- * they answer where to read one instead of misreading it as a run or a swarm.
- */
-export function refuseWorkflowHandle<H extends TaskHandle>(handle: H): Exclude<H, { kind: "workflow" }> {
-  if (handle.kind === "workflow") {
-    throw new ApiError(400, "invalid_task_id",
-      `workflow:<agentKey>:<workflowId> handles are not served by this tool yet; read the workflow with GET /v2/workflows/workflow:${handle.agentKey}:${handle.workflowId} (cancel: POST .../cancel)`);
-  }
-  return handle as Exclude<H, { kind: "workflow" }>;
-}
-
 export interface CompactEvent {
   seq: number;
   type: string;
@@ -280,7 +268,7 @@ const RUN_REPLY_HEAD = [
   "filesChangedCount", "filesChangedHidden", "filesChangedTruncated", "truncated", "hint", "note", "error",
 ];
 /** Where a trimmed field can be read in full. */
-const RUN_REPLY_REST: Record<string, string> = {
+export const RUN_REPLY_REST: Record<string, string> = {
   filesChanged: "every change is in the agent's workspace (list_files, or git status in its repository)",
   toolCalls: "get_history lists every tool call",
   output: "get_history, or GET /v2/agents/<agent>/runs/<runId>, returns the full output",
@@ -323,6 +311,7 @@ function boundedError(err: unknown): unknown {
  */
 export function boundRunReply(
   reply: Record<string, unknown>, maxBytes = MAX_RUN_REPLY_BYTES, wrap: (reply: Record<string, unknown>) => unknown = (r) => r,
+  restHints: Record<string, string> = RUN_REPLY_REST,
 ): Record<string, unknown> {
   const head: Record<string, unknown> = {};
   const body: Record<string, unknown> = {};
@@ -348,7 +337,7 @@ export function boundRunReply(
       ? others.reduce((a, b) => (prettyBytes(body[b]) > prettyBytes(body[a]) ? b : a))
       : "newEvents";
     const value = body[key];
-    const rest = RUN_REPLY_REST[key] ?? "not shown here";
+    const rest = restHints[key] ?? "not shown here";
     if (key === "newEvents") {
       if (!Array.isArray(value)) break; // Nothing left to trim: only the fixed fields (each bounded) remain.
       if (value.length <= 1) {

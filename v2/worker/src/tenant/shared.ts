@@ -621,6 +621,8 @@ export const TENANT_PENDING_COSTS_JOB = "tenant:pending-costs";
 export const TENANT_COMPAT_TIMERS_JOB = "tenant:compat-timers";
 
 export const TENANT_WEBHOOK_OUTBOX_JOB = "tenant:webhook-outbox";
+/** Freebuff signup conversions in `__console_accounts__` (freebuff-conversions.ts, loaded only when there is one). */
+export const FREEBUFF_CONVERSION_JOB = "directory:freebuff-conversions";
 
 export const TENANT_ADMISSION_QUEUE_JOB = "tenant:admission-queue";
 

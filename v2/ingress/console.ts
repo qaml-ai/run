@@ -11,6 +11,10 @@
 import { normalizeConsoleEmail } from "../shared/console-email.ts";
 import { sha256Hex } from "../shared/sha256.ts";
 import { inviteErrorPath, isTeamInviteError } from "../shared/team-invites.ts";
+import {
+  FREEBUFF_CLICK_PARAM, FREEBUFF_ORIGIN, freebuffAllowedCountry, freebuffAllowedHost, freebuffClickId, freebuffTagHtml,
+  freebuffTagId, requestCountry,
+} from "../shared/freebuff.ts";
 import { handleAccountEmail, isAccountEmailPage } from "./account-email.ts";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import {
@@ -36,6 +40,12 @@ export interface ConsoleEnv {
   GITHUB_WEB_URL?: string;
   GITHUB_API_URL?: string;
   GOOGLE_ISSUER?: string;
+  /**
+   * Freebuff's tag id (shared/freebuff.ts). Set only in camelRun's own ingress config: on `run.camelai.com` only (never
+   * `agents.camelai.dev`), the console entry pages carry Freebuff's tag and a new account keeps its ad click id, outside
+   * the 43 restricted EU/EEA, UK and Swiss territories. Unset or other hosts: neither.
+   */
+  FREEBUFF_TAG_ID?: string;
 }
 
 const GITHUB_STATE_COOKIE = "cr_oauth_state";
@@ -68,23 +78,70 @@ interface OidcDiscovery {
 }
 const oidcCache = new Map<string, { value: OidcDiscovery; expiresAt: number }>();
 
-const SECURITY_HEADERS: Record<string, string> = {
-  "X-Frame-Options": "DENY",
-  "X-Content-Type-Options": "nosniff",
-  "Referrer-Policy": "same-origin",
-  "Content-Security-Policy": [
-    "default-src 'self'",
-    "script-src 'self' https://challenges.cloudflare.com",
-    "style-src 'self' 'unsafe-inline'",
-    "font-src 'self'",
-    "img-src 'self' data: blob:",
-    "connect-src 'self' https://challenges.cloudflare.com",
-    "frame-src 'self' https://challenges.cloudflare.com",
-    "frame-ancestors 'none'",
-    "base-uri 'self'",
-    "form-action 'self'",
-  ].join("; "),
-};
+function securityHeaders(freebuff: boolean): Record<string, string> {
+  // Freebuff's tag loads from and reports to its origin; allowed only where the tag can be served.
+  const extra = freebuff ? ` ${FREEBUFF_ORIGIN}` : "";
+  return {
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+    "Content-Security-Policy": [
+      "default-src 'self'",
+      `script-src 'self' https://challenges.cloudflare.com${extra}`,
+      "style-src 'self' 'unsafe-inline'",
+      "font-src 'self'",
+      "img-src 'self' data: blob:",
+      `connect-src 'self' https://challenges.cloudflare.com${extra}`,
+      "frame-src 'self' https://challenges.cloudflare.com",
+      "frame-ancestors 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+    ].join("; "),
+  };
+}
+const SECURITY_HEADERS = securityHeaders(false);
+const SECURITY_HEADERS_FREEBUFF = securityHeaders(true);
+
+/** Configured Freebuff tag id when the request arrived on an allowed host (`run.camelai.com`), else null. */
+function freebuffTagForHost(url: URL, env: ConsoleEnv): string | null {
+  return freebuffAllowedHost(url.hostname) ? freebuffTagId(env.FREEBUFF_TAG_ID) : null;
+}
+
+/**
+ * The Freebuff click id to keep with a sign-up started by this request: the `bfcid` given with it (query or body),
+ * else the `bfcid` cookie Freebuff's tag sets. None outside `run.camelai.com`, on a deployment without
+ * `FREEBUFF_TAG_ID`, from a restricted or unknown country/territory, or from a browser that sends Global Privacy
+ * Control.
+ */
+function freebuffSignupClickId(request: Request, url: URL, env: ConsoleEnv, given: unknown): string | undefined {
+  if (!freebuffTagForHost(url, env) || browserRefusedMeasurement(request)) return undefined;
+  if (!freebuffAllowedCountry(requestCountry(request))) return undefined;
+  return freebuffClickId(given) ?? freebuffClickId(parseCookies(request.headers.get("cookie"))[FREEBUFF_CLICK_PARAM]) ?? undefined;
+}
+
+/** Browsers drop a cookie over about 4 KB, and with it `ref` and `referrer`: a click id that would get there is left out. */
+const SOURCE_COOKIE_MAX_VALUE = 3000;
+
+/** The sign-in source cookie's value, with the Freebuff click id beside `ref` and `referrer` (never sent as either). */
+function sourceCookieValue(source: KeptSignupSource, clickId: string | undefined): string {
+  const plain = encodeURIComponent(JSON.stringify(source));
+  if (!clickId) return plain;
+  const withClick = encodeURIComponent(JSON.stringify({ ...source, bfcid: clickId }));
+  return withClick.length <= SOURCE_COOKIE_MAX_VALUE ? withClick : plain;
+}
+
+/** The console paths a signed-out visitor signs in or up on: the only pages Freebuff's tag is served on. */
+const FREEBUFF_TAG_PATHS = new Set(["/", "/sign-in", "/signup"]);
+
+function decodeSourceClickId(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(decodeURIComponent(raw)) as { bfcid?: unknown } | null;
+    return freebuffClickId(parsed?.bfcid) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function randomBase64Url(byteLength: number): string {
   const buf = new Uint8Array(byteLength);
@@ -686,9 +743,9 @@ async function teamAuthRoute(request: Request, env: ConsoleEnv, url: URL, operat
 const STATIC_EXT = /\.(?:js|mjs|css|woff2?|ttf|otf|svg|ico|png|jpe?g|gif|webp|json|map|txt)$/i;
 const ROOT_FAVICONS = new Set(["/favicon.svg", "/favicon.ico", "/apple-touch-icon.png"]);
 
-function withSecurityHeaders(response: Response, cacheControl: string): Response {
+function withSecurityHeaders(response: Response, cacheControl: string, freebuff = false): Response {
   const headers = new Headers(response.headers);
-  for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
+  for (const [k, v] of Object.entries(freebuff ? SECURITY_HEADERS_FREEBUFF : SECURITY_HEADERS)) headers.set(k, v);
   headers.set("Cache-Control", cacheControl);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
@@ -842,7 +899,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     );
     const cookiesToSet = [...linkCookies,
       buildCookie(GITHUB_STATE_COOKIE, state, url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
-      buildCookie(SOURCE_COOKIE, encodeURIComponent(JSON.stringify(source)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
+      buildCookie(SOURCE_COOKIE, sourceCookieValue(source, freebuffSignupClickId(request, url, env, input.bfcid)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
     ];
     cookiesToSet.push(buildCookie(SIGNUP_COOKIE, await sealOAuthSignup({
       type: "oauth_signup", provider: "github", state, ...(link ? { link } : {}),
@@ -873,6 +930,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const code = url.searchParams.get("code") ?? "";
     const signupContext = signup?.state === state ? signup : null;
     const signupSource = decodeSourceCookie(reqCookies[SOURCE_COOKIE]);
+    const freebuffClick = freebuffTagForHost(url, env) ? decodeSourceClickId(reqCookies[SOURCE_COOKIE]) : undefined;
 
     if (!state || !expected || !constantTimeEqual(state, expected) || (signup?.teamInvite && !signupContext)) {
       return await failInvite("state_mismatch", []) ?? staleOAuthCallback(request, env, next);
@@ -944,6 +1002,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         // The API Worker reads the identity from GitHub with this token rather than trust the fields above (review R2).
         proof: { githubAccessToken: tokenBody.access_token },
         ...(signupSource !== undefined ? { signupSource } : {}),
+        ...(freebuffClick ? { freebuffClickId: freebuffClick } : {}),
       });
       if (!acct.ok) return await refusedSignIn(acct.code, acct.message, clear);
       const destination = signInDestination(acct.data, signupContext?.teamInvite, next, pending) ?? "/console/";
@@ -1037,7 +1096,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       );
       const cookiesToSet = [...linkCookies,
         buildCookie(GOOGLE_STATE_COOKIE, `${state}.${nonce}.${verifier}`, url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
-        buildCookie(SOURCE_COOKIE, encodeURIComponent(JSON.stringify(source)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
+        buildCookie(SOURCE_COOKIE, sourceCookieValue(source, freebuffSignupClickId(request, url, env, input.bfcid)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
       ];
       cookiesToSet.push(buildCookie(SIGNUP_COOKIE, await sealOAuthSignup({
         type: "oauth_signup", provider: "google", state, ...(link ? { link } : {}),
@@ -1071,6 +1130,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const code = url.searchParams.get("code") ?? "";
     const signupContext = signup?.state === state ? signup : null;
     const signupSource = decodeSourceCookie(reqCookies[SOURCE_COOKIE]);
+    const freebuffClick = freebuffTagForHost(url, env) ? decodeSourceClickId(reqCookies[SOURCE_COOKIE]) : undefined;
 
     if (!state || !expected || !nonce || !verifier || !constantTimeEqual(state, expected) || (signup?.teamInvite && !signupContext)) {
       return await failInvite("state_mismatch", []) ?? staleOAuthCallback(request, env, next);
@@ -1144,6 +1204,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         // The API Worker verifies Google's signed ID token itself rather than trust the fields above (review R2).
         proof: { googleIdToken: tokenBody.id_token },
         ...(signupSource !== undefined ? { signupSource } : {}),
+        ...(freebuffClick ? { freebuffClickId: freebuffClick } : {}),
       });
       if (!acct.ok) return await refusedSignIn(acct.code, acct.message, clear);
       const destination = signInDestination(acct.data, signupContext?.teamInvite, next, pending) ?? "/console/";
@@ -1239,6 +1300,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       next?: unknown;
       ref?: unknown;
       from?: unknown;
+      bfcid?: unknown;
       turnstileToken?: unknown;
       inviteCode?: unknown;
       teamInvite?: unknown;
@@ -1247,12 +1309,14 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       { ref: body?.ref, from: body?.from },
       browserRefusedMeasurement(request),
     );
+    const freebuffClick = freebuffSignupClickId(request, url, env, body?.bfcid);
     const acct = await callV2AdminAccount<AdminAccountResult | { pendingVerification: true; next: string; signupAccountId?: string }>(env, url.origin, "/v2/admin/console/password-signup", {
       email: body?.email,
       password: body?.password,
       teamInvite: body?.teamInvite,
       name: body?.name,
       signupSource,
+      ...(freebuffClick ? { freebuffClickId: freebuffClick } : {}),
       turnstileToken: body?.turnstileToken,
       inviteCode: body?.inviteCode,
       authContext: authContext(request, url),
@@ -1443,8 +1507,30 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
   }
 
   const indexRes = await env.ASSETS.fetch(new Request(new URL("/index.html", url.origin), { method: request.method }));
-  const response = indexRes.ok ? withSecurityHeaders(indexRes, emailPage ? "no-store" : "no-cache")
+  // Freebuff's tag, per request, only on `run.camelai.com` (never `agents.camelai.dev`), only for a signed-out visitor
+  // on the sign-in and sign-up entry pages: never in the signed-in console (no session cookie), on token pages, for a
+  // restricted or unknown country/territory, or with Global Privacy Control. The console finishes a password sign-in with
+  // a full page load, so the dashboard never runs it. The page then differs per request, so no shared cache may keep it.
+  const tagId = freebuffTagForHost(url, env);
+  const withTag = Boolean(tagId && indexRes.ok && !invitePage && !emailPage && FREEBUFF_TAG_PATHS.has(subPath)
+    && !parseCookies(request.headers.get("cookie"))[COOKIE_NAME] && !browserRefusedMeasurement(request)
+    && freebuffAllowedCountry(requestCountry(request)));
+  const page = withTag ? await withFreebuffTag(indexRes, tagId!, request.method) : indexRes;
+  const response = indexRes.ok ? withSecurityHeaders(page, emailPage ? "no-store" : tagId ? "private, no-cache" : "no-cache", withTag)
     : jsonError(503, "console_unavailable", "Console assets are unavailable");
+  if (tagId && indexRes.ok) response.headers.append("Vary", "CF-IPCountry, Sec-GPC, Cookie");
   if (invitePage || emailPage) response.headers.set("Referrer-Policy", "no-referrer");
   return response;
+}
+
+/** The console page with Freebuff's tag at the end of its `<head>` (a page without one is returned unchanged). */
+async function withFreebuffTag(page: Response, tagId: string, method: string): Promise<Response> {
+  const headers = new Headers(page.headers);
+  headers.delete("Content-Length");
+  headers.delete("ETag");
+  if (method === "HEAD") return new Response(null, { status: page.status, statusText: page.statusText, headers });
+  const html = await page.text();
+  const at = html.search(/<\/head>/i);
+  const body = at < 0 ? html : `${html.slice(0, at)}${freebuffTagHtml(tagId)}${html.slice(at)}`;
+  return new Response(body, { status: page.status, statusText: page.statusText, headers });
 }

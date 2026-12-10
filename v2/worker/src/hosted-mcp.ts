@@ -9,6 +9,7 @@ import { getAgentStub } from "./agent/shared.ts";
 import { ensureSandboxEnvironment } from "./camelfs/environments.ts";
 import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
 import { followSwarmTask, registerSwarmTools, SWARM_MCP_INSTRUCTIONS } from "./hosted-mcp-swarm.ts";
+import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
 import { EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
 import { errorGuidance } from "./lib/mcp-errors.ts";
 import { assertMcpCodingFieldsSupported, CODING_MCP_INSTRUCTIONS, codingAgentFieldsSchema, prepareMcpCodingFields, registerCodingTools, type McpCodingFields } from "./hosted-mcp-coding.ts";
@@ -36,7 +37,7 @@ import {
 } from "./oauth.ts";
 import { DEFAULT_MODEL_ID } from "./model-ids.ts";
 import {
-  DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS, TASK_STATUS_DEFAULT_WAIT_SECONDS, eventCursorSchema, isRunInFlight, parseTaskId, refuseWorkflowHandle,
+  DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS, TASK_STATUS_DEFAULT_WAIT_SECONDS, eventCursorSchema, isRunInFlight, parseTaskId,
   MAX_RUN_REPLY_BYTES, boundRunReply, readRunEvents, resolveWaitMs, runTaskId, stillRunningFields, waitSecondsSchema,
 } from "./run-poll.ts";
 import { getSkillStore, normalizeSkillSelectors } from "./skills.ts";
@@ -199,6 +200,7 @@ Available topics (call read_docs with topic):
 - skills: Tenant-scoped reusable markdown skills
 - evals: User-defined eval sets, A/B eval runs, and comparisons
 - auth: API keys, agent tokens, and RFC 9728 discovery metadata
+- workflows: run_workflow
 
 Full docs: https://camelai.com/docs/camelrun/overview`,
 
@@ -234,7 +236,7 @@ Most tools accept either an agent's key or its ID (agt_...).`,
   as node_modules and the pnpm store left out, filesChangedCount counts all); a shortened field is named in truncated
   with where to read the rest.
 - For long work: send_message({ ..., wait: false }), then poll task_status with the returned taskId and cursor.
-- taskId format: run:<agentKey>:<runId> or swarm:<id>. Progress notifications (_meta.progressToken) keep working while a call waits.
+- taskId format: run:<agentKey>:<runId>, swarm:<id> or workflow:<agentKey>:<id>. Progress notifications (_meta.progressToken) keep working while a call waits.
 
 ## Parallel work (fan_out) and task control
 - fan_out({ prompt: "... {{item}} ...", items, budgetUsd?, concurrency?, preset?|definition?, model?, outputSchema?,
@@ -287,6 +289,8 @@ Tools: list_skills, get_skill, upsert_skill, delete_skill.
 - Skills are tenant-scoped markdown bundles (slug like "team/deploy-guide", optional tags and reference files).
 - Attach skills to agents or definitions via skills: ["team/*"] and include "skills" in builtins so agents can discover and read them on demand.`,
 
+  workflows: RUN_WORKFLOW_DOC,
+
   evals: EVALS_MCP_DOC,
 
   auth: `# Authentication & Discovery
@@ -304,7 +308,7 @@ const DOC_ALIASES: Record<string, string> = {
   "": "index", index: "index", "llms.txt": "index", overview: "overview",
   mcp: "mcp", "guides/mcp-server": "mcp", "reference/cli": "mcp",
   agents: "agents", definitions: "agents", "guides/definitions": "agents", "guides/tools": "agents",
-  schedules: "schedules", camelfs: "camelfs", repos: "camelfs", skills: "skills", evals: "evals", auth: "auth",
+  schedules: "schedules", workflows: "workflows", camelfs: "camelfs", repos: "camelfs", skills: "skills", evals: "evals", auth: "auth",
 };
 
 interface McpExtra {
@@ -1103,7 +1107,7 @@ function createTenantMcpServer(
 
   const server = new McpServer(
     { name: "camelrun", title: "CamelRun", version: MCP_SERVER_VERSION },
-    { instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}`, publicOrigin) },
+    { instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}`, publicOrigin) },
   );
 
   const readAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
@@ -1268,7 +1272,7 @@ function createTenantMcpServer(
   register("read_docs", "Read CamelRun docs",
     "Read concise CamelRun v2 API and Hosted MCP documentation. Omit topic for the documentation index.",
     {
-      topic: z.string().optional().describe("Topic name: overview, mcp, agents, schedules, camelfs, skills, evals, auth (default: index)"),
+      topic: z.string().optional().describe("Topic name: overview, mcp, agents, workflows, schedules, camelfs, skills, evals, auth (default: index)"),
       path: z.string().optional().describe("Alias for topic (v1 compatibility, e.g. 'llms.txt' or 'guides/definitions.md')"),
     }, readAnn, async ({ topic, path }) => {
       const raw = (topic ?? path ?? "index").trim().toLowerCase();
@@ -1642,13 +1646,13 @@ function createTenantMcpServer(
     }, "agent:read");
 
   register("task_status", "Task status",
-    `Status of a task by its taskId: run:<agentKey>:<runId> (send_message, start_agent, get_run, delegate_task) or swarm:<id> (fan_out). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}). A run returns status, the reply when settled, newEvents since cursor and the next cursor. A swarm returns state, progress { done, total, completed, failed, costUsd }, newItems (index, status, short summary, cost) settled since cursor and the next cursor. Status running is normal: call again with the returned cursor until the task is completed, failed, cancelled or input_required. A run reply is at most 40 KB, taskId, status and cursor first; a shortened field is named in truncated.`,
+    `Status of a task by its taskId: run:<agentKey>:<runId> (send_message, start_agent, get_run, delegate_task), swarm:<id> (fan_out) or workflow:<agentKey>:<id> (run_workflow). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}). A run returns status, the reply when settled, newEvents since cursor and the next cursor. A swarm returns state, progress { done, total, completed, failed, costUsd }, newItems (index, status, short summary, cost) settled since cursor and the next cursor. Status running is normal: call again with the returned cursor until the task is completed, failed, cancelled, input_required, stopped or idle. A reply is at most 40 KB, taskId, status and cursor first; a shortened field is named in truncated.`,
     {
-      taskId: z.string().min(1).max(300).describe("Task handle: run:<agentKey>:<runId> or swarm:<id>"),
+      taskId: z.string().min(1).max(300).describe("Task handle: run:<agentKey>:<runId>, swarm:<id> or workflow:<agentKey>:<id>"),
       waitSeconds: waitSecondsSchema.optional(),
       cursor: eventCursorSchema.optional(),
     }, readAnn, async ({ taskId, waitSeconds, cursor }, extra) => {
-      const handle = refuseWorkflowHandle(parseTaskId(taskId));
+      const handle = parseTaskId(taskId);
       switch (handle.kind) {
         case "run":
           return withAgent(handle.agentKey, (agentCtx) => pollRun(agentCtx, { id: handle.runId, byIdempotencyKey: false },
@@ -1656,11 +1660,16 @@ function createTenantMcpServer(
         case "swarm":
           return followSwarmTask(env, tenantId, handle.swarmId,
             resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra);
+        case "workflow":
+          return followWorkflowTask(env, tenantStub, handle, resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra);
       }
     }, { scope: "agent:read" });
 
   // ---- Coding handoff (hosted-mcp-coding.ts) ----
   registerCodingTools({ env, ctx, auth, runCreds, tenantStub, publicOrigin, register: register as never, upsertAgent, followRun: followAndSummarizeRun as never });
+
+  // ---- Workflows (hosted-mcp-workflows.ts) ----
+  registerWorkflowTools({ env, auth, tenantStub, publicOrigin, register: register as never, upsertAgent });
 
   // ---- Swarms and task control (hosted-mcp-swarm.ts) ----
   registerSwarmTools({

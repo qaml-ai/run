@@ -6,7 +6,7 @@
  *   workflow ends, and `task.idle` each time it pauses at its budget (`budgetUsd` reached; raise it with
  *   `POST .../resume`). `data.taskId` is the workflow's handle, `workflow:<agentKey>:<workflowId>`.
  * - **The wake turn** of a background workflow started from inside a run (`run_workflow` with `wait: false`): a
- *   follow-up turn on the agent with the outcome. Until 2026-12-10 it was started with `ctx.waitUntil(...).catch()`
+ *   follow-up turn on the agent with the outcome, and one per budget pause (since 2026-12-11). Until 2026-12-10 it was started with `ctx.waitUntil(...).catch()`
  *   after the status was written, so an eviction in between (or a busy tenant answering 429) lost it without a trace.
  *   Now it is an outbox row delivered with retries; the turn's idempotency key (`wfwake:<workflowId>`) makes a
  *   redelivery start nothing new.
@@ -23,10 +23,15 @@ export interface WorkflowWakeTurnMessage {
   tenantId: string;
   workflowId: string;
   prompt: string;
+  /** The turn's idempotency key (absent on rows from before 2026-12-11: the terminal key). */
+  idempotencyKey?: string;
 }
 
 /** The idempotency key of a workflow's wake turn: a redelivered message finds the run it already started. */
 export const workflowWakeIdempotencyKey = (workflowId: string): string => `wfwake:${workflowId}`;
+
+/** A budget pause's wake key: the spend at the pause tells pauses apart (as the idle notification's event id does). */
+const idleWakeSuffix = (record: WorkflowRecord): string => `idle_${Math.round((record.costUsd ?? 0) * 1e6)}`;
 
 /** What `task.*` event a workflow status is, or null (running). */
 export function workflowNotifyStatus(status: WorkflowRecord["status"]): "completed" | "failed" | "cancelled" | "idle" | null {
@@ -71,6 +76,9 @@ export function workflowWakePrompt(record: WorkflowRecord): string {
     return `${label} completed (cost: $${(record.costUsd ?? 0).toFixed(4)}). Result: ${JSON.stringify(record.result ?? null).slice(0, 4000)}`;
   }
   if (record.status === "stopped") return `${label} was stopped.`;
+  if (record.status === "idle") {
+    return `${label} paused at its budget ($${(record.costUsd ?? 0).toFixed(4)} spent) until resumed with a higher budgetUsd or stopped.`;
+  }
   return `${label} failed (${record.error?.code ?? "workflow_failed"}): ${record.error?.message ?? "unknown error"}`;
 }
 
@@ -119,16 +127,19 @@ export function queueWorkflowOutbox(t: Agent, record: WorkflowRecord, opts: { no
     );
     queued = true;
   }
-  if (opts.wake && state.notifyOnComplete === true && status !== null && status !== "idle") {
+  if (opts.wake && state.notifyOnComplete === true && status !== null) {
+    // Each budget pause wakes the agent once too (its own row and turn key); the terminal outcome once.
+    const suffix = status === "idle" ? `_${idleWakeSuffix(record)}` : "";
     const message: WorkflowWakeTurnMessage = {
       kind: "workflow_wake_turn",
       tenantId: cfg.tenantId,
       workflowId: record.workflowId,
       prompt: workflowWakePrompt(record).slice(0, TASK_NOTIFY_TEXT_MAX * 4),
+      idempotencyKey: `${workflowWakeIdempotencyKey(record.workflowId)}${suffix ? `:${suffix.slice(1)}` : ""}`,
     };
     sql.exec(
       "INSERT OR IGNORE INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
-      `wfwake_${record.workflowId}`, JSON.stringify(message), Date.now(),
+      `wfwake_${record.workflowId}${suffix}`, JSON.stringify(message), Date.now(),
     );
     queued = true;
   }

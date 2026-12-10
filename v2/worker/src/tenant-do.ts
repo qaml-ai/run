@@ -317,6 +317,8 @@ export class TenantDO extends DurableObject<Env> {
   deleteSwarmIndex(swarmId: string): ReturnType<typeof swarms.deleteSwarmIndex> { return swarms.deleteSwarmIndex(tenant(this), swarmId); }
   /** Running and queued runs' agents and running swarms, for the `cancel_all` kill switch (task-control.ts). */
   listActiveWork(opts?: { afterAgentId?: string }): Promise<taskControl.ActiveWork> { return taskControl.listActiveWork(tenant(this), opts); }
+  async markWorkflowAgent(agentId: string): Promise<void> { taskControl.markWorkflowAgent(tenant(this), agentId); }
+  async clearWorkflowAgents(agentIds: string[], listedAt: number): Promise<void> { taskControl.clearWorkflowAgents(tenant(this), agentIds, listedAt); }
   /** The sealed task notification secret (lib/task-notify.ts), created on first use. */
   getTaskNotifySecret(): Promise<string> { return taskControl.getTaskNotifySecret(tenant(this)); }
   revealTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.revealTaskNotifySecret(tenant(this)); }
@@ -438,7 +440,9 @@ export class TenantDO extends DurableObject<Env> {
   async issueAccountEmailToken(input: Parameters<typeof accountEmail.issueAccountEmailToken>[1]) { return accountEmail.issueAccountEmailToken(tenant(this), input); }
   async verifyTokenAccount(hash: string) { return accountEmail.verifyTokenAccount(tenant(this), hash); }
   async redeemAccountVerifyToken(hash: string, binding?: accountEmail.VerifyBinding) {
-    return accountEmail.redeemAccountVerifyToken(tenant(this), hash, binding);
+    const result = accountEmail.redeemAccountVerifyToken(tenant(this), hash, binding);
+    await this.alarmJobs.rearm();
+    return result;
   }
   async checkAccountResetToken(hash: string) { return accountEmail.checkAccountResetToken(tenant(this), hash); }
   async passwordChangeAccount(input: Parameters<typeof accountEmail.passwordChangeAccount>[1]) {

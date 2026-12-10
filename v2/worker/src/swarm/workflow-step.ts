@@ -863,7 +863,7 @@ export function createWorkflowExecutionController(
         if (!t.destroying) {
           const queued = inTransaction(t, () => {
             persistDurableState("idle");
-            return queueWorkflowOutbox(t, { ...getBaseRecord(), status: "idle", costUsd: totalCostUsd }, { notify: true, wake: false });
+            return queueWorkflowOutbox(t, { ...getBaseRecord(), status: "idle", costUsd: totalCostUsd }, { notify: true, wake: true });
           });
           if (queued) await armDeliveryAlarmAndDrain(t);
           emitDurable("workflow_status_idle", {
@@ -1460,19 +1460,23 @@ export function createWorkflowExecutionController(
 }
 
 /** Cancel a running or idle workflow on this agent. */
-export async function cancelWorkflow(
+/**
+ * Stops a running or idle workflow, synchronously (no await between the read and the write, so a caller can stop
+ * several before cold-start recovery runs). `cancelled` is whether this call stopped it.
+ */
+export function cancelWorkflow(
   t: Agent,
   workflowId: string,
   readRecord: (t: Agent, id: string) => WorkflowRecord | null,
   writeRecord: (t: Agent, record: WorkflowRecord) => void,
-): Promise<WorkflowRecord> {
+): { record: WorkflowRecord; cancelled: boolean } {
   t.ensureSql();
   const record = readRecord(t, workflowId);
   if (!record) {
     throw new ApiError(404, "workflow_not_found", "No workflow with that id on this agent");
   }
   if (record.status === "completed" || record.status === "stopped" || record.status === "failed") {
-    return record;
+    return { record, cancelled: false };
   }
   const entry = getControllerMap(t).get(workflowId);
   if (entry) {
@@ -1485,7 +1489,7 @@ export async function cancelWorkflow(
     error: null,
   };
   writeRecord(t, stopped);
-  return stopped;
+  return { record: stopped, cancelled: true };
 }
 
 /** Stop every active/idle workflow on this agent (e.g. session archive or agent deletion). */

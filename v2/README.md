@@ -149,3 +149,5 @@ After deployment, verify `/v2` and `/v2/health` report the v2 Worker and that
 `/v2/repos` rejects an unauthenticated request. Test an authenticated v2 repo
 write, first command, live edit, stop, and restart with a test tenant, and that
 the console and `/ops` load through ingress.
+
+Before bumping `@earendil-works/pi-durable`, `@earendil-works/pi-codemode`, or `CodemodeSandbox` limits in `v2/codemode-sandbox`, check open parked runs / `GET /v2/agents` (`counts.needsInput`): changing `CODEMODE_MODULE_VERSION` or the VM fingerprint invalidates parked codemode scripts (`codemode_resume_incompatible`; see `docs/operations/sandbox.md`).
