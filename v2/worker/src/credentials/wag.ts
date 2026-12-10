@@ -67,8 +67,12 @@ export function parseWagAuth(s: CredentialParseErrors, fields: Record<string, un
   if (typeof raw !== "string" || !raw.trim()) throw s.errors.invalid(`${urlParam} is required`, urlParam);
   const url = raw.trim();
   if (url.length > WAG_MAX_URL_CHARS) throw s.errors.invalid(`${urlParam} must be at most ${WAG_MAX_URL_CHARS} characters`, urlParam);
-  // Any `@` in the authority, even an empty userinfo that URL parsing drops (`https://@host/`).
-  if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(url)) throw s.errors.invalid(`${urlParam} may not contain userinfo`, urlParam);
+  // The URL is stored and sent as written, so it must be what URL parsing reads: WHATWG parsing drops tabs and line
+  // breaks anywhere and accepts `https:/host`, `https:\\host` and an empty userinfo (`https://@host/`), none of
+  // which may reach the record.
+  if (/[\x00-\x1f\x7f]/.test(url)) throw s.errors.invalid(`${urlParam} may not contain control characters`, urlParam);
+  if (!/^https?:\/\//i.test(url)) throw s.errors.invalid(`${urlParam} must start with https://`, urlParam);
+  if (/^https?:\/\/[^/?#]*[@\\]/i.test(url)) throw s.errors.invalid(`${urlParam} may not contain userinfo or a backslash in its host`, urlParam);
   // RFC 8707: the resource sent in the token request is an absolute URI without a fragment.
   if (url.includes("#")) throw s.errors.invalid(`${urlParam} may not have a fragment`, urlParam);
   let parsed: URL;
@@ -133,6 +137,8 @@ export function wagIssuerConfig(env: Pick<Env, "WAG_ISSUER_BASE_URL" | "WAG_ISSU
   } catch {
     throw new WagNotConfiguredError("invalid", "WAG_ISSUER_BASE_URL must be an https URL of this deployment");
   }
+  // Canonical issuers: a trailing dot would name another issuer than the same host without it.
+  if (url.hostname.endsWith(".")) throw new WagNotConfiguredError("invalid", "WAG_ISSUER_BASE_URL may not end its host with a dot");
   // draft-02 §5.1: the issuer is a URL without query or fragment.
   if (url.search || url.hash || raw.includes("?") || raw.includes("#")) throw new WagNotConfiguredError("invalid", "WAG_ISSUER_BASE_URL may not have a query or fragment");
   const mode = env.WAG_ISSUER_MODE?.trim() || "tenant";

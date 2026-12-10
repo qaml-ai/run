@@ -36,7 +36,8 @@
 import { sealSecretBound, vaultKeys } from "../crypto.ts";
 import { MAX_EGRESS_SECRETS, type CredentialNetworking, type InjectionLocation } from "../lib/egress-secrets.ts";
 import { credentialAad, isEnvCredential, isWagCredential, openCredentialValue, parseBearerToken, sealCredentialValue, type CredentialRecord } from "../credentials/store.ts";
-import { issuerFor, WagNotConfiguredError, type WagState } from "../credentials/wag.ts";
+import { issuerFor, wagIssuerConfig, WagNotConfiguredError, type WagState } from "../credentials/wag.ts";
+import { logEvent } from "../lib/reliable.ts";
 
 // The shared credentials core (credentials/): re-exported for the facades' existing importers.
 export { MAX_CREDENTIAL_HOSTS, parseBearerToken, parseCredentialNetworking, parseSecretName, type CredentialRecord } from "../credentials/store.ts";
@@ -324,8 +325,8 @@ export async function createCredential(
     throw s.errors.invalid(`A vault holds at most ${MAX_CREDENTIALS_PER_VAULT} active credentials`);
   }
   const key = "env" in input ? envKeyOf(input.env.secretName) : input.url.key;
-  // A `wag` credential's issuer: named (minted once per tenant) only once the request is otherwise valid.
-  const issuer = "wag" in input && !active.some((c) => c.url_key === key) ? await wagIssuer(s) : null;
+  // A `wag` credential on a deployment without (or with broken) issuer settings is refused before anything is written.
+  if ("wag" in input) checkWagConfig(s);
   const claimed = await s.tenant.compatPut(nsKey(s), keyId(vault.id, key), { credential_id: input.id }, vault.id, { ifAbsent: true });
   if (!claimed.written) {
     throw "env" in input
@@ -334,6 +335,9 @@ export async function createCredential(
   }
   // From here on the URL is claimed: any failure releases the claim, so a retry is not refused as a duplicate.
   try {
+    // The tenant's issuer is named (minted once) only now that this request holds the URL: every `wag` credential
+    // written has one, whatever another request archived or created meanwhile.
+    const wag: WagState | null = "wag" in input ? { ...input.wag, issuer: await wagIssuer(s) } : null;
     const now = Date.now();
     const cred: CredentialRecord = {
       id: input.id,
@@ -349,7 +353,7 @@ export async function createCredential(
       archived_at: null,
       // A `wag` credential seals nothing, so it never needs VAULT_SECRET.
       sealed: "wag" in input ? null : await sealCredentialValue(s.env, s.tenantId, s.prefix, input.id, "oauth" in input ? input.oauth.accessToken : input.token),
-      ...("wag" in input ? { wag: { ...input.wag, issuer: issuer! } } : {}),
+      ...(wag ? { wag } : {}),
     };
     if ("oauth" in input) {
       const secret = vaultKeys(s.env);
@@ -372,18 +376,30 @@ export async function createCredential(
   }
 }
 
-/**
- * The issuer a new `wag` credential names. Unset `WAG_ISSUER_BASE_URL` (wag off on this deployment) is the caller's
- * 400; a malformed setting is the operator's, a 503 that names no value (the detail goes to the log).
- */
+/** A `WagNotConfiguredError` as the facade's error: unset is the caller's 400; malformed is the operator's 503. */
+function wagConfigError(s: VaultScope, err: WagNotConfiguredError): Error {
+  if (err.reason === "unset") return s.errors.invalid(err.message, "auth.type");
+  // The reason is logged (a static message), never a setting's value.
+  logEvent("wag_issuer_misconfigured", { detail: err.message }, { level: "error" });
+  return new ApiError(503, "wag_unavailable", "wag credentials are misconfigured on this deployment (WAG_ISSUER_BASE_URL or WAG_ISSUER_MODE); an operator must fix them");
+}
+
+/** Read-only: whether this deployment can name `wag` issuers (no write to the tenant's object). */
+function checkWagConfig(s: VaultScope): void {
+  try {
+    wagIssuerConfig(s.env);
+  } catch (err) {
+    throw err instanceof WagNotConfiguredError ? wagConfigError(s, err) : err;
+  }
+}
+
+/** The issuer a new `wag` credential names: the tenant's, minted once (credentials/wag.ts). */
 async function wagIssuer(s: VaultScope): Promise<string> {
   try {
     return await issuerFor(s.env, s.tenant);
   } catch (err) {
     if (!(err instanceof WagNotConfiguredError)) throw err;
-    if (err.reason === "unset") throw s.errors.invalid(err.message, "auth.type");
-    console.error(JSON.stringify({ event: "wag_issuer_misconfigured", detail: err.message }));
-    throw new ApiError(503, "wag_unavailable", "wag credentials are misconfigured on this deployment (WAG_ISSUER_BASE_URL or WAG_ISSUER_MODE); an operator must fix them");
+    throw wagConfigError(s, err);
   }
 }
 

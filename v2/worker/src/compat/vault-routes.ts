@@ -10,7 +10,7 @@ import {
   deleteVault, envBindingFingerprint, getCredential, getVault, listCredentials, listVaults, parseBearerToken,
   parseCredentialNetworking, parseExpiresAt, parseMcpServerUrl, parseOAuthCreate, parseSecretName, putVault,
   renderRefresh, updateCredential, type CredentialRecord, type OAuthPatch, type SessionMcpServer, type TenantStub,
-  type VaultErrors, type VaultRecord, type VaultScope,
+  type VaultErrors, type VaultRecord, type VaultScope, mcpUrlKey,
 } from "./vaults.ts";
 import { WAG_AUTH_FIELDS, parseWagAuth } from "../credentials/wag.ts";
 
@@ -159,7 +159,7 @@ export interface SharedVaultRoutesOpts<T> {
   };
 }
 
-async function parseCreateCredentialInput<T>(s: VaultScope, body: Json, opts: SharedVaultRoutesOpts<T>): Promise<Parameters<typeof createCredential>[2]> {
+function parseCreateCredentialInput<T>(s: VaultScope, body: Json, opts: SharedVaultRoutesOpts<T>): Parameters<typeof createCredential>[2] {
   const auth = body.auth as Json | undefined;
   const a = opts.authOpts;
   if (!auth || typeof auth !== "object" || Array.isArray(auth)) throw s.errors.invalid(msg(a.quotedErrors, "auth", "is required"), "auth");
@@ -182,7 +182,8 @@ async function parseCreateCredentialInput<T>(s: VaultScope, body: Json, opts: Sh
     // The issuer is the tenant's: named by createCredential once the request is otherwise valid.
     return {
       id, name: (credName(a.credentialNameRequired) ?? null) as string | null, metadata: opts.normalizeMetadata(body.metadata),
-      url: parseMcpServerUrl(s, wag.url, "auth.mcp_server_url"), wag: { scope: wag.scope, aud_tenant: wag.audTenant },
+      // parseWagAuth ran the SSRF guard on the URL already: only its matching key is computed here.
+      url: { url: wag.url, key: mcpUrlKey(wag.url)! }, wag: { scope: wag.scope, aud_tenant: wag.audTenant },
     };
   }
   if (auth.type !== "static_bearer" && auth.type !== "mcp_oauth") {
@@ -291,7 +292,7 @@ export function registerSharedVaultRoutes<T>(opts: SharedVaultRoutesOpts<T>): vo
   app.post(p("/:id/credentials"), writeRoute(async (c, ctx) => {
     const s = opts.scope(ctx);
     const vault = await getVault(s, vaultParamId(c, s, "id", "vault"));
-    const cred = await createCredential(s, vault, await parseCreateCredentialInput(s, await opts.readBody(c), opts));
+    const cred = await createCredential(s, vault, parseCreateCredentialInput(s, await opts.readBody(c), opts));
     await opts.hooks?.onCredentialCreated?.(ctx, cred);
     return reply(c, opts.renderCredential(cred));
   }));

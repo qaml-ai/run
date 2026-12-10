@@ -670,6 +670,16 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
     };
     assert.equal(native.mcpServers.find((m) => m.name === "tix")?.headers, undefined);
     assert.ok(!native.egressSecrets?.length, "no sandbox binding for a wag credential");
+    // Mixed vaults for one URL: the first vault in vault_ids wins, a wag credential included (no bearer header then).
+    const bearerVault = await client.beta.vaults.create({ display_name: "bearer for the wag URL" });
+    await client.beta.vaults.credentials.create(bearerVault.id, { auth: { type: "static_bearer", mcp_server_url: `${mcpBase}/wag`, token: "mixed-bearer-0b1c" } });
+    const headersOf = async (vaultIds: string[]) => {
+      const sess = await client.beta.sessions.create({ agent: agent.id, environment_id: env.id, vault_ids: vaultIds });
+      const body = (await (await fetch(`${workerUrl}/v2/agents/cma_${sess.id}`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as { mcpServers: Array<{ name: string; headers?: Record<string, string> }> };
+      return body.mcpServers.find((m) => m.name === "tix")?.headers;
+    };
+    assert.equal(await headersOf([v.id, bearerVault.id]), undefined, "the wag vault comes first: no bearer falls through");
+    assert.deepEqual(await headersOf([bearerVault.id, v.id]), { Authorization: "***" }, "the bearer vault comes first");
 
     // Archived: no scope, aud_tenant or issuer; the URL is free for a replacement.
     const archived = await client.beta.vaults.credentials.archive(cred.id, { vault_id: v.id });
