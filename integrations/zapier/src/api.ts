@@ -61,6 +61,9 @@ export function optionalSpendLimit(value: unknown): number | undefined {
   return limit;
 }
 
+/** Request timeout unless a call sets its own (Zapier stops a step at 30 s). */
+export const DEFAULT_TIMEOUT_MS = 25_000;
+
 /** Adds `Authorization: Bearer <key>` to every request. */
 export function includeApiKey<T extends HttpRequestOptions>(request: T, z: ZObject, bundle: Bundle): T {
   const key = String(bundle.authData?.apiKey ?? '').trim();
@@ -68,17 +71,19 @@ export function includeApiKey<T extends HttpRequestOptions>(request: T, z: ZObje
     request.headers = { ...(request.headers ?? {}), Authorization: `Bearer ${key}` };
   }
   request.headers = { Accept: 'application/json', ...(request.headers ?? {}) };
+  // Under Zapier's 30 s limit for a step, so a slow answer is an error we can name.
+  if (request.timeout === undefined) request.timeout = DEFAULT_TIMEOUT_MS;
   // Our afterResponse maps 429 itself, keeping the API's error code and message (core's early handler drops them).
   (request as { throwForThrottlingEarly?: boolean }).throwForThrottlingEarly = false;
   return request;
 }
 
 type ApiErrorBody = {
-  error?: { code?: string; message?: string } | string;
+  error?: { code?: string; message?: string; retryAfterSeconds?: number } | string;
   message?: string;
 };
 
-function readError(response: HttpResponse): { code: string; message: string } {
+function readError(response: HttpResponse): { code: string; message: string; retryAfterSeconds?: number } {
   let body: ApiErrorBody | undefined;
   try {
     body = (response.data ?? JSON.parse(response.content)) as ApiErrorBody;
@@ -87,11 +92,34 @@ function readError(response: HttpResponse): { code: string; message: string } {
   }
   const err = body?.error;
   if (err && typeof err === 'object') {
-    return { code: err.code ?? `http_${response.status}`, message: err.message ?? response.content };
+    return {
+      code: err.code ?? `http_${response.status}`,
+      message: err.message ?? response.content,
+      retryAfterSeconds: typeof err.retryAfterSeconds === 'number' ? err.retryAfterSeconds : undefined,
+    };
   }
   if (typeof err === 'string') return { code: err, message: body?.message ?? err };
   const text = (response.content ?? '').trim().slice(0, 500);
   return { code: `http_${response.status}`, message: text || `HTTP ${response.status}` };
+}
+
+const DEFAULT_RETRY_SECONDS = 60;
+
+/**
+ * Seconds to wait after a 429: the `Retry-After` header (seconds, or an HTTP date), else the body's
+ * `error.retryAfterSeconds`, else 60; at least 1.
+ */
+export function retryAfter(response: Pick<HttpResponse, 'getHeader'>, bodySeconds?: number, now = Date.now()): number {
+  const header = response.getHeader('retry-after')?.trim();
+  let seconds: number | undefined;
+  if (header && /^\d+$/.test(header)) {
+    seconds = Number(header);
+  } else if (header) {
+    const at = Date.parse(header);
+    if (Number.isFinite(at)) seconds = Math.ceil((at - now) / 1000);
+  }
+  if (seconds === undefined && bodySeconds !== undefined && Number.isFinite(bodySeconds)) seconds = Math.ceil(bodySeconds);
+  return Math.max(1, seconds ?? DEFAULT_RETRY_SECONDS);
 }
 
 /**
@@ -103,7 +131,7 @@ export function handleErrors(response: HttpResponse, z: ZObject, bundle: Bundle)
   if (response.status < 400) return response;
   if (response.status === 404 && response.request?.skipThrowForStatus) return response;
   const apiKey = String(bundle.authData?.apiKey ?? '').trim();
-  const { code, message } = readError(response);
+  const { code, message, retryAfterSeconds } = readError(response);
   const safe = redact(message, apiKey);
   if (response.status === 401) {
     throw new z.errors.ExpiredAuthError(
@@ -111,9 +139,7 @@ export function handleErrors(response: HttpResponse, z: ZObject, bundle: Bundle)
     );
   }
   if (response.status === 429) {
-    const header = response.getHeader('retry-after');
-    const seconds = header && /^\d+$/.test(header.trim()) ? Number(header.trim()) : 60;
-    throw new z.errors.ThrottledError(`camelRun rate limit (${code}): ${safe}`, seconds);
+    throw new z.errors.ThrottledError(`camelRun rate limit (${code}): ${safe}`, retryAfter(response, retryAfterSeconds));
   }
   throw new z.errors.Error(`camelRun API error ${response.status} (${code}): ${safe}`, code, response.status);
 }

@@ -48,6 +48,8 @@ export async function perform(z: ZObject, bundle: Bundle<Input>): Promise<FlatRu
 }
 
 const SAMPLE_RUNS = 3;
+/** Per request in `performList`, which can make up to 4 (the list, then the runs in parallel). */
+const SAMPLE_REQUEST_TIMEOUT_MS = 10_000;
 
 /**
  * Sample data when the trigger is tested: the latest completed runs, read from the API (there is no list of runs
@@ -58,8 +60,8 @@ export async function performList(z: ZObject, bundle: Bundle<Input>): Promise<Fl
   const agent = String(bundle.inputData.agent ?? '').trim();
   if (agent) {
     const [agentRes, runsRes] = await Promise.all([
-      z.request({ url: apiUrl(`/v2/agents/${seg(agent, 'Agent')}`), method: 'GET' }),
-      z.request({ url: apiUrl(`/v2/agents/${seg(agent, 'Agent')}/runs`), method: 'GET' }),
+      z.request({ url: apiUrl(`/v2/agents/${seg(agent, 'Agent')}`), method: 'GET', timeout: SAMPLE_REQUEST_TIMEOUT_MS }),
+      z.request({ url: apiUrl(`/v2/agents/${seg(agent, 'Agent')}/runs`), method: 'GET', timeout: SAMPLE_REQUEST_TIMEOUT_MS }),
     ]);
     const info = agentRes.data as { id?: string; key?: string };
     const runs = ((runsRes.data as { runs?: Record<string, any>[] })?.runs ?? [])
@@ -72,6 +74,7 @@ export async function performList(z: ZObject, bundle: Bundle<Input>): Promise<Fl
     url: apiUrl('/v2/agents'),
     method: 'GET',
     params: { limit: '20', order: 'recent' },
+    timeout: SAMPLE_REQUEST_TIMEOUT_MS,
   });
   const agents = ((list.data as { agents?: Record<string, any>[] })?.agents ?? [])
     .filter((a) => a.latestRun?.status === 'completed' && a.latestRun?.id)
@@ -82,6 +85,7 @@ export async function performList(z: ZObject, bundle: Bundle<Input>): Promise<Fl
         url: apiUrl(`/v2/agents/${seg(a.id)}/runs/${seg(a.latestRun.id)}`),
         method: 'GET',
         skipThrowForStatus: true,
+        timeout: SAMPLE_REQUEST_TIMEOUT_MS,
       });
       if (res.status === 404) return null;
       res.throwForStatus();

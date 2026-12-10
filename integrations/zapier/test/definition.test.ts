@@ -32,6 +32,22 @@ describe('app definition', () => {
     }
   });
 
+  it('output field labels are unique within each operation', () => {
+    for (const op of operations()) {
+      const labels = (op.operation.outputFields ?? []).map((f: any) => f.label);
+      expect(new Set(labels).size, `${op.key}: ${labels.join(', ')}`).toBe(labels.length);
+    }
+  });
+
+  it('samples carry the keys their output fields name', () => {
+    for (const op of operations()) {
+      for (const field of op.operation.outputFields ?? []) {
+        if (field.key.includes('[]')) continue;
+        expect(op.operation.sample, `${op.key}.${field.key}`).toHaveProperty(field.key);
+      }
+    }
+  });
+
   it('trigger descriptions start "Triggers when"', () => {
     for (const trigger of Object.values(App.triggers ?? {}) as any[]) {
       expect(trigger.display.description).toMatch(/^Triggers when .*\.$/);

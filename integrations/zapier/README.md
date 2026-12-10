@@ -102,10 +102,10 @@ npm run build     # src/ -> dist/; index.js loads dist/
 Tests: `test/*.test.ts`, one file per area, using `createAppTester` from `zapier-platform-core` and `nock`. The
 `run.completed` envelope and run record in `test/helpers.ts` follow the shapes the Worker sends.
 `test/definition.test.ts` validates the whole definition with `zapier-platform-schema` (offline, the same schema
-`zapier validate` uses) and checks the conventions: Title Case labels, trigger descriptions that start "Triggers
+`zapier-platform validate` uses) and checks the conventions: Title Case labels, trigger descriptions that start "Triggers
 when", help text on every input, samples and output fields on every operation, ISO-8601 sample dates, dropdowns on
 agent fields, no destructive operation, and none of the automation-product wording in the listing text.
-`zapier validate` itself is not run: it needs the Zapier CLI and its style check calls Zapier's servers.
+`zapier-platform validate` itself is not run: it needs the Zapier CLI and its style check calls Zapier's servers.
 
 ### Live smoke test (not in CI)
 
@@ -122,8 +122,9 @@ deletes the agent. It prints statuses and cost, never the key. A run costs about
 
 ## Publishing (needs a person; nothing here talks to Zapier)
 
-Steps with the Zapier CLI, by the account owner: `npm i -g zapier-platform-cli`, `zapier login`, `zapier register
-"camelRun"` (creates `.zapierapprc`, which stays out of git), `zapier push`, then the listing form and "Submit for
+Steps with the Zapier CLI (`zapier-platform-cli` 19 installs the `zapier-platform` command), by the account owner:
+`npm i -g zapier-platform-cli`, `zapier-platform login`, `zapier-platform register "camelRun"` (creates
+`.zapierapprc`, which stays out of git), `zapier-platform push`, then the listing form and "Submit for
 review" in the developer dashboard.
 
 Zapier's publishing requirements and where each stands:

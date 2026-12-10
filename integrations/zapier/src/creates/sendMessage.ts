@@ -41,7 +41,6 @@ export async function sendMessage(z: ZObject, bundle: Bundle<Input>) {
     url: apiUrl(`/v2/agents/${seg(agent, 'Agent')}/runs`),
     method: 'POST',
     body,
-    timeout: 25_000,
   });
   const run = response.data as Record<string, any>;
   return {
@@ -98,7 +97,7 @@ export default defineCreate({
     ],
     sample: sendMessageSample,
     outputFields: [
-      { key: 'id', label: 'Run ID' },
+      { key: 'id', label: 'ID' },
       { key: 'run_id', label: 'Run ID' },
       { key: 'agent', label: 'Agent' },
       { key: 'agent_id', label: 'Agent ID' },

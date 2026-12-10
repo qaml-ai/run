@@ -44,7 +44,8 @@ export default defineSearch({
     ],
     sample: runSample,
     outputFields: [
-      { key: 'id', label: 'Run ID' },
+      { key: 'id', label: 'ID' },
+      { key: 'run_id', label: 'Run ID' },
       { key: 'agent_id', label: 'Agent ID' },
       { key: 'status', label: 'Status' },
       { key: 'text', label: 'Reply Text' },

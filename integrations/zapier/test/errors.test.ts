@@ -1,5 +1,6 @@
 import nock from 'nock';
 import { afterEach, describe, expect, it } from 'vitest';
+import { DEFAULT_TIMEOUT_MS, includeApiKey, retryAfter } from '../src/api';
 import { App, api, appTester, bundle } from './helpers';
 
 afterEach(() => nock.cleanAll());
@@ -15,6 +16,40 @@ describe('error mapping', () => {
     expect(err.name).toBe('ThrottledError');
     expect(err.message).toContain('Too many requests');
     expect(JSON.parse(err.message).delay ?? err.delay).toBe(17);
+  });
+
+  it('429 Retry-After: 0 waits at least a second; the body\'s retryAfterSeconds is the fallback', async () => {
+    api().get('/v2/agents/a1').reply(429, { error: { code: 'concurrency_limit_exceeded', message: 'busy' } }, { 'Retry-After': '0' });
+    const zero: any = await appTester(findAgent, bundle({ agent: 'a1' })).catch((e) => e);
+    expect(JSON.parse(zero.message).delay).toBe(1);
+    api().get('/v2/agents/a1').reply(429, { error: { code: 'rate_limited', message: 'slow down', retryAfterSeconds: 42 } });
+    const body: any = await appTester(findAgent, bundle({ agent: 'a1' })).catch((e) => e);
+    expect(JSON.parse(body.message)).toEqual({ message: 'camelRun rate limit (rate_limited): slow down', delay: 42 });
+    api().get('/v2/agents/a1').reply(429, 'Too Many Requests');
+    const none: any = await appTester(findAgent, bundle({ agent: 'a1' })).catch((e) => e);
+    expect(JSON.parse(none.message).delay).toBe(60);
+  });
+
+  it('an HTTP-date Retry-After is turned into seconds', () => {
+    const now = Date.parse('2026-12-10T12:00:00Z');
+    const at = new Date(now + 30_000).toUTCString();
+    expect(retryAfter({ getHeader: () => at } as any, undefined, now)).toBe(30);
+    expect(retryAfter({ getHeader: () => new Date(now - 5_000).toUTCString() } as any, undefined, now)).toBe(1);
+  });
+
+  it('every request gets a 25 s timeout unless it sets one', () => {
+    const req: any = includeApiKey({ url: 'x' } as any, {} as any, { authData: { apiKey: ' k ' } } as any);
+    expect(req.timeout).toBe(DEFAULT_TIMEOUT_MS);
+    expect(DEFAULT_TIMEOUT_MS).toBe(25_000);
+    expect(req.headers.Authorization).toBe('Bearer k');
+    expect(includeApiKey({ url: 'x', timeout: 10_000 } as any, {} as any, { authData: {} } as any).timeout).toBe(10_000);
+  });
+
+  it.each([401, 429, 500])('skipThrowForStatus only lets a 404 through, not a %i', async (status) => {
+    api().get('/v2/agents/a/runs/r').reply(status, { error: { code: 'x', message: 'nope' } });
+    const err: any = await appTester(App.searches!.find_run.operation.perform as any, bundle({ agent: 'a', run_id: 'r' })).catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err.name).toBe(status === 401 ? 'ExpiredAuthError' : status === 429 ? 'ThrottledError' : 'AppError');
   });
 
   it('a 400 carries the API message and code', async () => {
