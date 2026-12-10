@@ -8,12 +8,6 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { verifyWebhook } from "../sdk/src/webhooks.ts";
 import { resolveForkSourceCommit } from "../worker/src/camelfs.ts";
-import {
-  changeTracker,
-  hasPendingRepoEvents,
-  nextRepoEventAlarmTarget,
-  recordCheckpointEvent,
-} from "../worker/src/camelfs/lineage-repo-events.ts";
 import { assertSafeWebhookUrl } from "../worker/src/lib/webhook-url.ts";
 import type { ApiError } from "../worker/src/types.ts";
 import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
@@ -1517,96 +1511,25 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     assert.equal((await verifySignedDelivery(d4, hook.secret)).id, f4EventId);
   });
 
-  it("18. retains pending events on delete-flush timeout for durable retry and signals on exhaustion (F5)", async () => {
-    const t = await newTenant("f5-delete-retain");
-    const hookPath = `/f5-${t.tenantId}`;
-    const hook = await t.req<{ secret: string }>("/v2/webhooks", "POST", { url: `${receiverUrl}${hookPath}`, events: ["repo.checkpoint"] }, 201);
-
-    const repoA = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "f5-a" }, 201);
-    await t.req(`/_test/lineage/${repoA.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
-    await t.req(`/_test/lineage/${repoA.lineage}/rpc-fault`, "POST", { fault: { mode: "hang", delayMs: 600, remaining: 1 }, deleteFlushTimeoutMs: 60 });
-    const wA = await t.req<{ commit: string }>(`/v2/repos/${repoA.repoId}/write`, "POST", { puts: [{ path: "last.txt", content: "keep" }] });
+  it("18. emits a critical signal with dropped count when delete-flush times out (F5)", async () => {
+    const t = await newTenant("f5-delete-signal");
+    await t.req("/v2/webhooks", "POST", { url: `${receiverUrl}/f5-${t.tenantId}`, events: ["repo.checkpoint"] }, 201);
+    const repo = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "f5-repo" }, 201);
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
+    await t.req(`/_test/lineage/${repo.lineage}/rpc-fault`, "POST", { fault: { mode: "hang", delayMs: 600, remaining: 1 }, deleteFlushTimeoutMs: 60 });
+    await t.req(`/v2/repos/${repo.repoId}/write`, "POST", { puts: [{ path: "last.txt", content: "drop" }] });
 
     const delT0 = Date.now();
-    assert.equal((await t.req<{ deleted: boolean }>(`/v2/repos/${repoA.repoId}`, "DELETE")).deleted, true);
+    assert.equal((await t.req<{ deleted: boolean }>(`/v2/repos/${repo.repoId}`, "DELETE")).deleted, true);
     assert.ok(Date.now() - delT0 < 450, "delete must not block on 600ms hang");
 
-    const outA = (await t.req<{ rows: Array<{ event_id: string | null; status: string }> }>(`/_test/lineage/${repoA.lineage}/outbox`)).rows;
-    assert.equal(outA.length, 1);
-    assert.equal(outA[0]!.status, "ready");
-    assert.notEqual((await t.req<{ alarm: number | null }>(`/_test/lineage/${repoA.lineage}/meta`)).alarm, null);
-
-    await t.req(`/_test/lineage/${repoA.lineage}/make-due`, "POST");
-    await t.req(`/_test/lineage/${repoA.lineage}/wake`, "POST");
-    assert.equal((await t.req<{ rows: unknown[] }>(`/_test/lineage/${repoA.lineage}/outbox`)).rows.length, 0);
-    assert.equal((await t.req<{ alarm: number | null }>(`/_test/lineage/${repoA.lineage}/meta`)).alarm, null);
-    const dA = await waitFor(() => deliveriesForPath(hookPath, t.tenantId).find((d) => d.parsed?.data.commit === wA.commit), 15_000, "retained post-delete event");
-    const vA = await verifySignedDelivery(dA, hook.secret);
-    assert.equal(vA.id, outA[0]!.event_id);
-    assert.equal(vA.data.repoId, null);
-
-    // Persistent failure exhausts post-delete retries and surfaces critical signal.
-    const repoB = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "f5-b" }, 201);
-    await t.req(`/_test/lineage/${repoB.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
-    await t.req(`/_test/lineage/${repoB.lineage}/rpc-fault`, "POST", { fault: { mode: "throw", remaining: 20 } });
-    await t.req(`/v2/repos/${repoB.repoId}/write`, "POST", { puts: [{ path: "fail.txt", content: "fail" }] });
-    assert.equal((await t.req<{ deleted: boolean }>(`/v2/repos/${repoB.repoId}`, "DELETE")).deleted, true);
-    for (let i = 1; i < 12; i++) {
-      await t.req(`/_test/lineage/${repoB.lineage}/make-due`, "POST");
-      await t.req(`/_test/lineage/${repoB.lineage}/wake`, "POST");
-    }
-    const metaB = await t.req<{ alarm: number | null; criticalSignals: Array<{ detail: string }> }>(`/_test/lineage/${repoB.lineage}/meta`);
-    assert.equal(metaB.alarm, null);
-    assert.ok(metaB.criticalSignals.some((s) => s.detail.includes("after 12 attempts")));
+    assert.equal((await t.req<{ rows: unknown[] }>(`/_test/lineage/${repo.lineage}/outbox`)).rows.length, 0);
+    const meta = await t.req<{ alarm: number | null; criticalSignals: Array<{ detail: string }> }>(`/_test/lineage/${repo.lineage}/meta`);
+    assert.equal(meta.alarm, null);
+    assert.ok(meta.criticalSignals.some((s) => s.detail.includes("dropped 1 pending event")));
   });
 
-  it("19. omits changes when mute TTL expires mid-commit (F6) and caches nextRepoEventAlarmTarget (F7)", async () => {
-    const mkKv = (map = new Map<string, unknown>(), onList?: () => void) => ({
-      get: <T>(k: string) => map.get(k) as T | undefined,
-      put: (k: string, v: unknown) => { map.set(k, v); },
-      delete: (k: string) => map.delete(k),
-      list: ({ prefix = "", limit }: { prefix?: string; limit?: number } = {}) => {
-        onList?.();
-        const entries = [...map.entries()].filter(([k]) => k.startsWith(prefix)).sort((a, b) => a[0].localeCompare(b[0]));
-        return new Map(limit ? entries.slice(0, limit) : entries);
-      },
-    }) as unknown as DurableObjectStorage["kv"];
-
-    // F6 unit: untracked and mixed untracked+tracked drafts omit changes.
-    const f6Map = new Map<string, unknown>([["repo_events_off_until:checkpoint", 1_050]]);
-    const f6Kv = mkKv(f6Map);
-    const tr = changeTracker(f6Kv, 1_000, new Map(), true);
-    assert.equal(tr.tracked, false);
-    assert.equal(tr.done(["a.txt"]), undefined);
-    recordCheckpointEvent(f6Kv, "tnt_1", "refs/heads/main", "c1".padEnd(64, "0"), null, "api", "", "api", undefined, 1_100, 5_000, 10_000, tr.tracked);
-    assert.equal("changes" in (f6Map.get("re:c:refs/heads/main") as { d: Record<string, unknown> }).d, false);
-    recordCheckpointEvent(f6Kv, "tnt_1", "refs/heads/main", "c2".padEnd(64, "0"), null, "api", "", "api", { added: 2, modified: 0, deleted: 0 }, 1_200, 5_000, 10_000, true);
-    assert.equal("changes" in (f6Map.get("re:c:refs/heads/main") as { d: Record<string, unknown> }).d, false);
-
-    // F7 unit: 50 rows hinted -> 0 kv.list calls on repeated checks and single-draft burst extension.
-    let lists = 0;
-    const f7Map = new Map<string, unknown>();
-    const f7Kv = mkKv(f7Map, () => { lists++; });
-    const baseNow = Date.now();
-    for (let i = 1; i <= 50; i++) {
-      f7Map.set(`re:r:${String(i).padStart(10, "0")}:evt_${i}`, {
-        o: baseNow, at: i === 17 ? baseNow + 5_000 : baseNow + 10_000, n: 0,
-        e: { eventId: `evt_${i}`, eventType: "repo.checkpoint", tenantId: "tnt_1", lineage: "lin_1", createdAt: baseNow, data: {} },
-      });
-    }
-    assert.equal(nextRepoEventAlarmTarget(f7Kv), baseNow + 5_000);
-    lists = 0;
-    for (let i = 0; i < 10; i++) {
-      assert.equal(hasPendingRepoEvents(f7Kv), true);
-      assert.equal(nextRepoEventAlarmTarget(f7Kv), baseNow + 5_000);
-    }
-    assert.equal(lists, 0);
-    recordCheckpointEvent(f7Kv, "tnt_1", "refs/heads/main", "c3".padEnd(64, "0"), null, "api", "", "api", { added: 1, modified: 0, deleted: 0 }, baseNow, 1_000, 5_000, true);
-    lists = 0;
-    assert.equal(nextRepoEventAlarmTarget(f7Kv), baseNow + 1_000);
-    assert.equal(lists, 0);
-
-    // F6 E2E: mute expires between buildCommitFromUpdates and commitStagedDeltaLocked tx -> changes omitted.
+  it("19. omits changes when checkpoint mute TTL expires mid-commit (F6)", async () => {
     const t = await newTenant("f6-mute-expiry");
     const hookPath = `/f6-${t.tenantId}`;
     const hook = await t.req<{ secret: string }>("/v2/webhooks", "POST", { url: `${receiverUrl}${hookPath}`, events: ["repo.checkpoint"] }, 201);

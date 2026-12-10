@@ -7,7 +7,7 @@ export function insertTenantWebhookDelivery(
   id: string,
   message: QueueMessagePayload,
   nextAttemptAt: number,
-  required: 0 | 1 | 2 = 0,
+  required: 0 | 1 | 2,
 ): void {
   sql.exec(
     "INSERT OR IGNORE INTO tenant_webhook_deliveries(id,message_json,next_attempt_at,required,created_at)VALUES(?1,?2,?3,?4,?3)",

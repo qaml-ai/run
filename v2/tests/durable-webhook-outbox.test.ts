@@ -47,7 +47,6 @@ const engineRuns = await import("../worker/src/pi/engine-runs.ts");
 const cmaStore = await import("../worker/src/compat/anthropic/webhook-store.ts");
 const tenantCma = await import("../worker/src/tenant/cma-webhooks.ts");
 const tenantRepoEvents = await import("../worker/src/tenant/repo-events.ts");
-const tenantWebhookSql = await import("../worker/src/tenant/webhook-delivery-sql.ts");
 const tenantRuntime = await import("../worker/src/tenant/runtime.ts");
 const { TENANT_WEBHOOK_OUTBOX_JOB } = await import("../worker/src/tenant/shared.ts");
 const { refreshVaultCredential } = await import("../worker/src/compat/vault-oauth.ts");
@@ -732,7 +731,7 @@ describe("Durable CMA webhooks (AgentDO + TenantDO outbox)", () => {
     assert.notEqual(fx.getAlarm(), null, "TenantDO alarm must be armed before returning");
   });
 
-  it("shares tenant_webhook_deliveries SQL across outboxes (N2) and repairs lost setAlarm on deduped retry (F2)", async (t) => {
+  it("repairs lost TenantDO webhook outbox setAlarm on deduped repo-event retry (F2)", async (t) => {
     const deliveredIds: string[] = [];
     t.mock.method(globalThis, "fetch", async (input: RequestInfo, init?: RequestInit) => {
       if (String(input).includes("/repo")) deliveredIds.push(new Headers(init?.headers).get("x-camelrun-delivery") ?? "");
@@ -745,14 +744,6 @@ describe("Durable CMA webhooks (AgentDO + TenantDO outbox)", () => {
     await createWebhook(fx.tenant, { url: "https://hooks.example.com/repo", events: ["repo.checkpoint"] });
     (fx.tenant as unknown as Record<string, unknown>).listEnabledWebhookTargets = () => listEnabledWebhookTargets(fx.tenant);
     (fx.tenant as unknown as Record<string, unknown>).recordWebhookDeliveries = async () => {};
-
-    // N2 parity against real tenant_webhook_deliveries DDL.
-    const msg: Extract<QueueMessagePayload, { kind: "webhook" }> = {
-      kind: "webhook", tenantId: TENANT_ID, eventType: "repo.checkpoint", eventId: "evt_parity", createdAt: 1_000, payload: {},
-    };
-    tenantWebhookSql.insertTenantWebhookDelivery(fx.sql, "evt_parity", msg, 1_234, 0);
-    assert.equal(tenantWebhookSql.minTenantWebhookDueAt(fx.sql), 1_234);
-    fx.sql.exec("DELETE FROM tenant_webhook_deliveries WHERE id = 'evt_parity'");
 
     // F2: inject setAlarm failure after pushSync writes the job row, then verify deduped retry repairs the alarm.
     const origSetAlarm = fx.storage.setAlarm.bind(fx.storage);

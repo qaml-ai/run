@@ -40,7 +40,7 @@ import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import { sandboxServicesKey, type SandboxService } from "../lib/sandbox-env.ts";
 import { effectiveVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { clampVmIdleTimeoutS, VM_IDLE_TIMEOUT_HARD_MAX_S } from "../lib/vm-idle.ts";
-import { logEvent, singleFlight, withTimeout } from "../lib/reliable.ts";
+import { logEvent, singleFlight } from "../lib/reliable.ts";
 import {
   REPO_CHECKPOINT_COALESCE_MAX_WAIT_MS,
   REPO_CHECKPOINT_COALESCE_MS,
@@ -49,7 +49,6 @@ import {
   REPO_EVENT_MISSING_METHOD_MAX_AGE_MS,
   REPO_EVENT_MISSING_METHOD_RETRY_MS,
   REPO_EVENTS_NO_SUBSCRIBER_TTL_MS,
-  REPO_TIMING_DELETE_FLUSH_TIMEOUT,
   type EmitRepoEventsResult,
   type RepoEventSource,
   type RepoFileChangeCounts,
@@ -58,15 +57,12 @@ import {
 import {
   changeTracker,
   clearRepoEventsStorage,
-  errMsg,
   flushRepoEventsOutbox,
   hasPendingRepoEvents,
   nextRepoEventAlarmTarget,
   recordCheckpointEvent,
   recordRestoredEvent,
   REPO_EVENTS_MODE_KEY,
-  retainOrClearRepoEventsOnDelete,
-  type RepoEventsHost,
 } from "./lineage-repo-events.ts";
 import { GC_REGISTER_MAX, gcControl, gcIndexNamespace, registerObjects, type GcItem } from "./object-index.ts";
 import {
@@ -1259,29 +1255,19 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (this.repoEventFlushInFlight && !beforeDelete) return this.repoEventFlushInFlight;
     const prev = this.repoEventFlushInFlight;
     const run = (async () => {
-      const host: RepoEventsHost = {
-        deliver: (t, e) => this.deliverRepoEventsToTenant(t, e),
-        signal: (t, d) => this.recordRepoEventCriticalSignal(t, d),
-        ms: (k) => this.repoEventMs(k),
-        arm: (at) => this.armAlarmNoLaterThan(at),
-      };
-      if (!beforeDelete) {
-        return flushRepoEventsOutbox(this.ctx, () => this.getLineageMeta(), now, host, false);
-      }
-      const meta = this.getLineageMeta();
-      if (!meta) return { hadError: false };
-      return withTimeout(
-        async (signal) => {
-          if (prev) await prev.catch(() => {});
-          if (signal.aborted) return { hadError: true };
-          return flushRepoEventsOutbox(this.ctx, () => this.getLineageMeta(), now, host, true, signal);
+      if (beforeDelete && prev) await prev.catch(() => {});
+      return flushRepoEventsOutbox(
+        this.ctx,
+        () => this.getLineageMeta(),
+        now,
+        {
+          deliver: (t, e) => this.deliverRepoEventsToTenant(t, e),
+          signal: (t, d) => this.recordRepoEventCriticalSignal(t, d),
+          ms: (k) => this.repoEventMs(k),
+          arm: (at) => this.armAlarmNoLaterThan(at),
         },
-        this.repoEventMs(REPO_TIMING_DELETE_FLUSH_TIMEOUT),
-        "repo flush",
-      ).catch((err) => {
-        console.warn("camelfs: repo delete flush", meta.lineage, errMsg(err));
-        return { hadError: true };
-      });
+        beforeDelete,
+      );
     })();
     this.repoEventFlushInFlight = run;
     try {
@@ -2011,7 +1997,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       });
     }
     await this.flushDueRepoEvents(Date.now(), true);
-    let retained = 0;
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`DELETE FROM exec_receipts`);
       this.sql.exec(`DELETE FROM exec_receipt_outputs`);
@@ -2031,16 +2016,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       this.sql.exec(`DROP TABLE IF EXISTS gc_backfill_hashes`);
       this.ctx.storage.kv.delete(GC_LINEAGE_NOTED_KEY);
       this.ctx.storage.kv.delete(GC_BACKFILL_KEY);
-      retained = retainOrClearRepoEventsOnDelete(this.ctx.storage.kv, meta, Date.now(), (t, d) =>
-        this.recordRepoEventCriticalSignal(t, d),
-      );
+      clearRepoEventsStorage(this.ctx.storage.kv, meta, (t, d) => this.recordRepoEventCriticalSignal(t, d));
     });
     this.treeCache.clear();
     this.treeCacheBytes = 0;
-    if (retained > 0) {
-      const next = nextRepoEventAlarmTarget(this.ctx.storage.kv, true);
-      if (next !== null) await this.armAlarmNoLaterThan(next).catch(() => {});
-    }
     return { deleted: true };
   }
 
@@ -2085,7 +2064,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (!meta) return { deleted: false, reason: "missing" };
     if (meta.tenant_id !== tenantId) return { deleted: false, reason: "other_tenant" };
     await this.deleteLineage();
-    clearRepoEventsStorage(this.ctx.storage.kv);
     return { deleted: true };
   }
 

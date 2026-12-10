@@ -249,7 +249,6 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
       eventIds.push(eventId);
     }
     this.ctx.storage.kv.put("repo_event_seq", seq);
-    this.ctx.storage.kv.delete("repo_event_next_at");
     return { inserted: count, eventIds };
   }
 
@@ -348,7 +347,6 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
 
   testInjectCorruptOutboxRow(rowKey = "corrupt:1"): void {
     this.ctx.storage.kv.put(`re:r:0000000000:${rowKey}`, "{not-json");
-    this.ctx.storage.kv.delete("repo_event_next_at");
   }
 
   testReset(): void {
@@ -357,7 +355,6 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
 
   testMakeRepoEventsDue(): void {
     this.ctx.storage.kv.delete("repo_events_handoff_blocked_until");
-    this.ctx.storage.kv.delete("repo_event_next_at");
     for (const [k, v] of [...this.ctx.storage.kv.list<Record<string, unknown>>({ prefix: "re:" })]) {
       if (v && typeof v === "object") this.ctx.storage.kv.put(k, { ...v, at: 0 });
     }
