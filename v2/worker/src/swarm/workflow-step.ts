@@ -130,8 +130,6 @@ export interface WorkflowStartOptions {
   preludeHash?: string;
   /** Optional caller-supplied actor identity (tenant credential only) enforced on interactive waits. */
   actor?: string;
-  /** True for background workflows (`wait: false`) where Class A interactive calls may park. */
-  allowInteractivePark?: boolean;
   /**
    * Set by the REST routes (never taken from a request body): who started the workflow. `wf.run({ definition })`
    * workers wield the definition's stored credentials, so a definition that attaches any needs what
@@ -594,6 +592,7 @@ export function createWorkflowExecutionController(
   writeRecord: (record: WorkflowRecord) => void,
   getBaseRecord: () => WorkflowRecord,
   restore?: {
+    isResume?: boolean;
     restoredState?: WorkflowPersistedState | null;
     resumeCount?: number;
     onIdleTeardown?: (persistTx: () => boolean, emitIdle: () => void) => Promise<void>;
@@ -603,18 +602,20 @@ export function createWorkflowExecutionController(
   const restored = restore?.restoredState ?? null;
   const parentRunId = insideActiveRun ? t.activeRunId : null;
 
-  const dbOpenCount = Number(
-    t.ctx.storage.sql
-      .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM workflow_runs WHERE status IN ('running', 'idle') AND id != ?1`, workflowId)
-      .one()?.cnt ?? 0,
-  );
-  if (Math.max(controllers.size, dbOpenCount) >= WF_MAX_OPEN_PER_AGENT) {
-    const message = `Agent already has ${WF_MAX_OPEN_PER_AGENT} open workflow runs`;
-    const now = Date.now();
-    const payload = { workflowId: null, code: "workflow_limit_exceeded", message };
-    persistWorkflowEvent(t, null, "workflow_error", payload, now);
-    t.recordAndBroadcastEvent(parentRunId, "workflow_error", payload);
-    throw new ApiError(429, "workflow_limit_exceeded", message);
+  if (!restore?.isResume) {
+    const dbOpenCount = Number(
+      t.ctx.storage.sql
+        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM workflow_runs WHERE status IN ('running', 'idle') AND id != ?1`, workflowId)
+        .one()?.cnt ?? 0,
+    );
+    if (Math.max(controllers.size, dbOpenCount) >= WF_MAX_OPEN_PER_AGENT) {
+      const message = `Agent already has ${WF_MAX_OPEN_PER_AGENT} open workflow runs`;
+      const now = Date.now();
+      const payload = { workflowId: null, code: "workflow_limit_exceeded", message };
+      persistWorkflowEvent(t, null, "workflow_error", payload, now);
+      t.recordAndBroadcastEvent(parentRunId, "workflow_error", payload);
+      throw new ApiError(429, "workflow_limit_exceeded", message);
+    }
   }
 
   const name =
@@ -691,7 +692,7 @@ export function createWorkflowExecutionController(
       : typeof restored?.actor === "string" && restored.actor.trim()
         ? restored.actor.trim()
         : inheritedParentActor;
-  const allowInteractivePark = body.allowInteractivePark ?? restored?.allowInteractivePark ?? (body.wait === false);
+  const allowInteractivePark = restored?.allowInteractivePark ?? (body.wait === false);
   const checkedDefinitions = new Set<string>();
 
   const abortController = new AbortController();

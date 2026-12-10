@@ -517,8 +517,11 @@ export function outcomeToStepCacheJson(waitId: string, outcome: WaitOutcome): st
   return JSON.stringify(null);
 }
 
-export function stepCacheRawToOutcome(rawJson: string): WaitOutcome {
+export function stepCacheRawToOutcome(rawJson: string): WaitOutcome | null {
   const parsed = JSON.parse(rawJson) as unknown;
+  if (isWorkflowInflightEnvelope(parsed)) {
+    return null;
+  }
   if (isWorkflowErrorEnvelope(parsed)) {
     return { kind: "error", code: parsed.code, message: parsed.message };
   }
@@ -527,6 +530,20 @@ export function stepCacheRawToOutcome(rawJson: string): WaitOutcome {
     return { kind: "resume_tool", resume };
   }
   return { kind: "value", value: parsed };
+}
+
+/**
+ * Wake a parked workflow only when the last open `workflow_waits` row in its wave has settled,
+ * avoiding `N` wake replays when `N` concurrent waits settle one by one.
+ */
+export function shouldWakeWorkflowWaveTx(t: Agent, workflowId: string): boolean {
+  const row = t.ctx.storage.sql
+    .exec<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM workflow_waits WHERE workflow_id = ?1 AND status = 'waiting'`,
+      workflowId,
+    )
+    .one();
+  return Number(row?.cnt ?? 0) === 0;
 }
 
 /**
@@ -780,6 +797,7 @@ function settleWorkflowWaitTx(
   transitioned: boolean;
   workflowId?: string;
   wakeWorkflowId?: string;
+  stillParked?: boolean;
   liveTarget?: LiveDeliveryTarget;
 } {
   const row = readWorkflowWait(t, waitId);
@@ -852,6 +870,14 @@ function settleWorkflowWaitTx(
   }
 
   if (wf.status === "parked" && wf.code !== null) {
+    if (!shouldWakeWorkflowWaveTx(t, wf.id)) {
+      return {
+        status: "delivered",
+        transitioned: true,
+        workflowId: row.workflow_id,
+        stillParked: true,
+      };
+    }
     const claimed = t.ctx.storage.sql.exec(
       `UPDATE workflow_runs
           SET status = 'running',
@@ -885,7 +911,7 @@ export async function resolveWorkflowWait(
     answerJson?: string | null;
     wakeWorkflow?: WorkflowWakeLauncher;
   } = {},
-): Promise<{ status: "delivered" | "duplicate" | "closed"; workflowId?: string }> {
+): Promise<{ status: "delivered" | "duplicate" | "closed"; workflowId?: string; stillParked?: boolean }> {
   const res = inTransaction(t, () =>
     settleWorkflowWaitTx(t, waitId, "resolved", () => outcome, Date.now(), {
       answerJson: options.answerJson,
@@ -906,7 +932,11 @@ export async function resolveWorkflowWait(
   await t.alarmJobs.rearm().catch(() => {});
   if (wakePromise) await wakePromise;
 
-  return { status: res.status, workflowId: res.workflowId };
+  return {
+    status: res.status,
+    workflowId: res.workflowId,
+    ...(res.stillParked ? { stillParked: true } : {}),
+  };
 }
 
 export function buildExpiredWaitOutcome(row: WorkflowWaitRow): WaitOutcome {
@@ -1222,7 +1252,7 @@ export async function respondToWorkflowWaitImpl(
     throw apiError("workflow_wait_closed", `Workflow wait '${waitId}' is closed`);
   }
 
-  const shouldWait = body?.wait === true && resolved.status === "delivered";
+  const shouldWait = body?.wait === true && resolved.status === "delivered" && !resolved.stillParked;
   const workflow = shouldWait
     ? await deps.waitForWorkflow(t, row.workflow_id, 30_000)
     : deps.readWorkflow(t, row.workflow_id);
