@@ -37,6 +37,8 @@ code) and tap **Start**: you are now the bot's owner, and only your messages rea
 
 ## Slack (your own app, one workspace)
 
+The full guide, with the scopes, reinstalling and troubleshooting: [Slack: bring your own app](slack.md).
+
 1. Create the channel without credentials. The response's `installUrl` opens Slack's "Create app from manifest" with
    the bot scopes, events and both request URLs filled in.
 
