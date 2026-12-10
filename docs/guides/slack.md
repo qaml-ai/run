@@ -286,14 +286,16 @@ for the other scopes.
   People Slack reports as from another workspace (Slack Connect) are not let in.
 - **Turning off.** Uninstalling the app, or Slack revoking its token, turns the channel off (`status: "disabled"`,
   `statusReason` `app_uninstalled` or `credential_revoked`); so does `PATCH /v2/channels/:id` with
-  `{"status":"disabled"}` (`disabled_by_owner`). A turned-off channel's request URL is not refused: requests are still
-  verified and acknowledged with `200` (a refusal would make Slack turn the app's events off), but whatever reason it is
-  off, it takes in no work: messages and button presses are dropped (event log: `inbound` `dropped`,
-  `channel_disabled`), start no runs and spend no credit, and messages taken in just before it was turned off are
-  dropped the same way. A run already working when it was turned off finishes but makes no more calls to Slack: no
-  streamed text, status line or reaction changes. Its reply, like other queued deliveries (question and approval
-  cards, failure notices), waits unsent until the channel is turned back on, then goes out in order;
-  `send_channel_message`, the Stop control and the 90-second status refresh are off.
+  `{"status":"disabled"}` (`disabled_by_owner`), and deleting the agent the channel answers as (`agent_deleted`). A
+  turned-off channel's request URL is not refused: requests are still verified and acknowledged with `200` (a refusal
+  would make Slack turn the app's events off), but whatever reason it is off, it takes in no work: messages and button
+  presses are dropped (event log: `inbound` `dropped`, `channel_disabled`), start no runs and spend no credit, and
+  messages taken in just before it was turned off are dropped the same way (including ones waiting to retry), so nothing
+  from that time runs when it is turned back on. A Stop press is dropped too, and the run keeps going. A run already
+  working when it was turned off finishes but makes no more calls to Slack: no streamed text, status line or reaction
+  changes (its :eyes: stays). Its reply, like other queued deliveries (question and approval cards, failure notices),
+  waits unsent until the channel is turned back on, then goes out in order; `send_channel_message`, the Stop control and
+  the 90-second status refresh are off.
 
 ## Troubleshooting
 
