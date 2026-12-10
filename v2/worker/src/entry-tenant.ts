@@ -5,14 +5,12 @@
 // pi/models.ts, pi-ai or zod: tests/do-script-split.test.ts keeps it small. The API Worker (src/index.ts) still exports
 // both classes: their tombstones there, and a rollback by reverse transfer, need them.
 import { registerCompatTimer } from "./lib/compat-timers.ts";
-import { fireOpenAIAutomation } from "./compat/openai/automation-timer.ts";
-import { fireAnthropicDeployment } from "./compat/anthropic/deployment-timer.ts";
 
 export { TenantDO } from "./tenant-do.ts";
 export { SignupGuardDO } from "./signup-guard-do.ts";
 
-registerCompatTimer("oai.automation", (env, _exec, tenantId, id, dueAt) => fireOpenAIAutomation(env, tenantId, id, dueAt));
-registerCompatTimer("cma.deployment", (env, _exec, tenantId, id, dueAt) => fireAnthropicDeployment(env, tenantId, id, dueAt));
+registerCompatTimer("oai.automation", async (env, _exec, tenantId, id, dueAt) => (await import("./compat/openai/automation-timer.ts")).fireOpenAIAutomation(env, tenantId, id, dueAt));
+registerCompatTimer("cma.deployment", async (env, _exec, tenantId, id, dueAt) => (await import("./compat/anthropic/deployment-timer.ts")).fireAnthropicDeployment(env, tenantId, id, dueAt));
 
 /** Only Durable Object RPC reaches this script; it has no routes and no workers.dev URL. */
 export default {
