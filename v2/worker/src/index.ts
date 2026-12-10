@@ -43,6 +43,9 @@ import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
 import { normalizeApprovalRequired, normalizeAsyncToolsConfig, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, normalizeSandboxInput, resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerSwarmRoutes } from "./swarm/routes.ts";
+import { registerWorkflowRoutes } from "./workflow-routes.ts";
+import { workflowBudgetRequired } from "./lib/workflow-host.ts";
+import { workflowRunnerAuth } from "./swarm/workflow-step.ts";
 import { cancelAllTasks } from "./task-control.ts";
 import { AGENT_DEFAULT_STORE_PREFIX } from "./memory-stores.ts";
 import { assertHistoryStoresExist, attachAgentToHistoryStore, detachAgentFromHistoryStoreIfPresent, historyErrorToApiError } from "./history-stores.ts";
@@ -116,7 +119,7 @@ import { runCustomerAttentionMonitor } from "./customer-health.ts";
 import { runNewCustomerAlerts } from "./new-customer-alerts.ts";
 import { deepHealth } from "./health-deep.ts";
 import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
-import { listV2Models } from "./models.ts";
+import { compactModelView, listV2Models, listV2ModelsPage } from "./models.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
 import { assertRootUsersSupported, normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
 import { normalizeSearchConfig } from "./pi/web-search.ts";
@@ -757,12 +760,37 @@ app.delete("/v2/key-scopes/:scope", tenantRoute(async (c, auth) => {
 
 app.get("/v2/models", tenantRoute(["models:read", "agent:read"], async (c, auth) => {
   // Usable models only by default; `?include=unavailable` (or `?available=false`) adds the rest, each with its
-  // `unavailableReason`.
+  // `unavailableReason`. `q` and `reasoning` narrow the list. Like GET /v2/agents, `limit` or `cursor` opts into a
+  // page ({ models, total, nextCursor, defaultModel }); without them the reply is the whole array, as before.
+  const { limit, cursor, detail, reasoning } = c.req.query();
   const include = (c.req.query("include") ?? "").split(",").map((v) => v.trim().toLowerCase());
-  return c.json(await listV2Models(c.env, auth.tenantId, {
+  if (reasoning !== undefined && reasoning !== "true" && reasoning !== "false") {
+    throw new ApiError(400, "invalid_request", "reasoning must be true or false");
+  }
+  const filters = {
     provider: c.req.query("provider"),
     availableOnly: !include.includes("unavailable") && c.req.query("available") !== "false",
     keyScope: c.req.query("keyScope"),
+    query: c.req.query("q"),
+    reasoning: reasoning === undefined ? null : reasoning === "true",
+  };
+  if (detail !== undefined && detail !== "true" && detail !== "false") {
+    throw new ApiError(400, "invalid_request", "detail must be true or false");
+  }
+  // REST keeps the full objects unless asked for the compact view (`detail=false`), paged or not.
+  if (limit === undefined && cursor === undefined) {
+    const models = await listV2Models(c.env, auth.tenantId, filters);
+    return c.json(detail === "false" ? models.map(compactModelView) : models);
+  }
+  if (limit !== undefined && (!/^\d+$/.test(limit) || !Number.isSafeInteger(Number(limit)) || Number(limit) < 1)) {
+    throw new ApiError(400, "invalid_request", "limit must be a positive integer");
+  }
+  // limit is capped at 100 (MODELS_PAGE_MAX).
+  return c.json(await listV2ModelsPage(c.env, auth.tenantId, {
+    ...filters,
+    limit: limit === undefined ? undefined : Number(limit),
+    cursor,
+    detail: detail !== "false",
   }));
 }));
 
@@ -2357,7 +2385,7 @@ app.delete("/v2/agents/:idOrKey/schedules/:scheduleId", agentRoute("admin", asyn
   c.json(await stub.deleteSchedule(param(c, "scheduleId"))),
 ));
 
-app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { stub }) => {
+app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { auth, stub }) => {
   const body = (await c.req.json()) as {
     code: string;
     idempotencyKey?: string;
@@ -2370,8 +2398,10 @@ app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { stub }) 
     timeoutSeconds?: number;
     maxChildren?: number;
     pauseOnBudget?: boolean;
+    notify?: { webhook: string } | null;
   };
-  const out = await stub.runWorkflow(body);
+  // `runnerAuth` is the caller's, never the body's (wf.run({ definition }) credential check, swarm/workflow-step.ts).
+  const out = await stub.runWorkflow({ ...body, runnerAuth: workflowRunnerAuth(auth) });
   // `wait: false` answers `202` with the `running` record; read it with GET .../workflows/:workflowId.
   const statusCode =
     out.status === "running" || out.status === "idle"
@@ -2401,10 +2431,24 @@ app.post("/v2/agents/:idOrKey/workflows/:workflowId/cancel", agentRoute("run", a
   c.json(await stub.cancelWorkflow(param(c, "workflowId"))),
 ));
 
-app.post("/v2/agents/:idOrKey/workflows/:workflowId/resume", agentRoute("run", async (c, { stub }) => {
+app.post("/v2/agents/:idOrKey/workflows/:workflowId/resume", agentRoute("run", async (c, { auth, stub }) => {
   const body = (await c.req.json().catch(() => ({}))) as { budgetUsd?: number | null };
+  // A caller who must start a workflow with a budget may raise it, not remove it.
+  if (body.budgetUsd === null && workflowBudgetRequired(auth)) {
+    throw new ApiError(400, "budget_required", "`budgetUsd: null` removes the budget; this key may only raise it (a number greater than the spend so far)");
+  }
   return c.json(await stub.resumeWorkflow(param(c, "workflowId"), body));
 }));
+
+// `/v2/workflows`: a workflow on an auto-managed host agent, its handle, events, cancel and validation (workflow-routes.ts).
+registerWorkflowRoutes(app, {
+  tenantRoute,
+  agentStub: async (c, agentKey, operation) => (await getAgentTarget(c.env, c.req.raw, agentKey, operation)).stub,
+  upsertAgent: async (c, key, input) => {
+    const creds = await parseRequestCredentials(c.env, c.req.raw);
+    return (await upsertKeyedAgent(c.env, c.executionCtx, creds, key, input)).body;
+  },
+});
 
 app.post("/v2/agents/:idOrKey/dream", agentRoute("run", async (c, { stub }) => c.json(await stub.triggerDream())));
 

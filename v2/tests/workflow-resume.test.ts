@@ -933,11 +933,12 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
     const gate = armHold();
 
     const ac = new AbortController();
+    const dropCode = `const h = await wf.tool("hold_step", { tag: "drop" }); const c = await wf.tool("count_side_effect", { tag: "drop-after" }); return { held: h.held, count: c.count };`;
     const pendingReq = fetch(`${baseUrl}/v2/agents/${agent.key}/workflows`, {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({
-        code: `const h = await wf.tool("hold_step", { tag: "drop" }); const c = await wf.tool("count_side_effect", { tag: "drop-after" }); return { held: h.held, count: c.count };`,
+        code: dropCode,
         idempotencyKey: "wait-drop-1",
         wait: true,
       }),
@@ -954,8 +955,8 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
     ac.abort();
     await pendingReq;
 
-    // Also verify a wait:false poll with the same idempotencyKey returns the still-running workflow, not a duplicate.
-    const attached = await agent.runWorkflow("ignored", { idempotencyKey: "wait-drop-1", wait: false });
+    // Also verify a wait:false poll with the same idempotencyKey (and code) returns the still-running workflow, not a duplicate.
+    const attached = await agent.runWorkflow(dropCode, { idempotencyKey: "wait-drop-1", wait: false });
     assert.equal(attached.workflowId, wfRow.id);
     assert.equal(attached.status, "running");
 
@@ -976,7 +977,8 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
     holdEnteredCount = 0;
     const gate = armHold();
 
-    const started = await agent.runWorkflow(`return await wf.tool("hold_step", { tag: "del" });`, {
+    const delCode = `return await wf.tool("hold_step", { tag: "del" });`;
+    const started = await agent.runWorkflow(delCode, {
       idempotencyKey: "wf-del-1",
       wait: false,
     });
@@ -987,7 +989,7 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
     const waiterResPromise = fetch(`${baseUrl}/v2/agents/${agent.key}/workflows`, {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ code: "ignored", idempotencyKey: "wf-del-1", wait: true }),
+      body: JSON.stringify({ code: delCode, idempotencyKey: "wf-del-1", wait: true }),
     });
 
     // Give the waiter a moment to register in AgentDO.workflowWaiters, then begin deletion.

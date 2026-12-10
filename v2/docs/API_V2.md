@@ -275,6 +275,20 @@ older grants and unused codes that predate the change and have no account ID.
     `If-None-Match` value is `400 invalid_request` (there are no ETags). Without the header the `PUT` upserts, as
     before. For up to a day after a deploy, an account whose data still runs older code answers a create-only `PUT`
     with `503 create_only_unavailable` and saves nothing.
+- `GET /v2/models` (scope `models:read` or `agent:read`): the models the account can use now, as one array of full
+  objects `{ id, provider, modelId, reasoning, contextWindow, maxTokens, input, cost, available, unavailableReason? }`
+  (`cost` in USD per million tokens). Filters, all optional: `provider`, `q` (case-insensitive text the id must
+  contain), `reasoning=true|false`, `keyScope`, and `include=unavailable` (or `available=false`) to add the models the
+  account cannot use, each with its `unavailableReason` (see docs/guides/models-and-keys.md). `?limit=` or `?cursor=`
+  opts into a page instead of the array: `{ defaultModel, total, nextCursor?, models }`, `limit` 1–100 (larger is
+  capped at 100, default 30), `nextCursor` passed back as `cursor` (absent on the last page), `total` the count that
+  match the filters, `defaultModel` the model an agent that names none runs on. `detail=false` (paged or not) gives compact
+  entries `{ id, provider, modelId, reasoning, contextWindow, cost: { input, output }, available, unavailableReason?,
+  replacement? }`. A page is an offset in catalog order, so it can shift if your provider keys change while you page.
+  A bad `limit`, `reasoning` or `detail` is `400 invalid_request`; a bad `cursor` is `400 invalid_cursor`. Hosted MCP
+  `list_models` takes `provider`, `query`, `reasoning`, `available`, `keyScope`, `limit`, `cursor` and `detail` and always returns
+  a page, compact unless `detail: true`. The whole unpaged list was 331 models and 88,742 characters (Dec 2026), more
+  than an agent's tool output can take.
 - `GET /v2/presets` -> `{ presets: [...] }`; `GET /v2/presets/camelrun/coder` -> one preset (`404 preset_not_found`
   otherwise). Built-in agent configurations, the same on every account and not editable (unlike definitions):
   `{ slug, title, description, model, builtins, instructions, outputSchema }`. `camelrun/coder` (default model
@@ -1031,6 +1045,9 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   JSON is stored without `result`, `output`, and `logs`, `failed` with `workflow_result_too_large`.
 - `POST /v2/agents/:idOrKey/workflows/:workflowId/cancel` -> stops a `running` or `idle` workflow (`status: "stopped"`).
 - `POST /v2/agents/:idOrKey/workflows/:workflowId/resume` -> `{ budgetUsd?: number | null }` resumes an `idle` workflow.
+- `POST /v2/workflows`: `{ code, budgetUsd, repo?, credential?, model?, idempotencyKey?, name?, description?, phases?, timeoutSeconds?, maxChildren?, notify?: { webhook }, wait?, waitSeconds? }` -> runs the workflow on an auto-managed host agent (`coder-<owner>--<repo>` with `repo`, else the account's `workflow-host` with `builtins: []`) and answers its record with `taskId: "workflow:<agentKey>:<workflowId>"`, `agentKey`, `cursor` and `newEvents` (`202` running or idle, `200` completed or stopped, `422` failed). API keys only (OAuth apps use Hosted MCP). The first workflow creates the host (`agent:admin`); an existing host is never changed (`409 workflow_host_conflict`). `budgetUsd` (> 0, counting `wf.run` and `wf.agent` spend) is required for scoped keys (`400 budget_required`); the same `idempotencyKey` with other code is `409 idempotency_conflict` (on the agent route too); a stored credential key only (a raw token is `400`), `404 github_credential_not_found` when none exists. `waitSeconds` 0-45. See [Workflows](../../docs/guides/workflows.md#without-an-agent-post-v2workflows).
+- `GET /v2/workflows/:taskId?cursor=&waitSeconds=` -> the record after waiting up to `waitSeconds` (0-45) for it to leave `running`; with `cursor`, `newEvents` from `workflow_events` after it (at most 50 / 20 KB), the next `cursor` and `moreEvents`. `POST /v2/workflows/:taskId/cancel` stops it.
+- `POST /v2/workflows/validate` -> `{ valid, errors[{ line?, code, message, fixHint }], warnings[], plan: { hostAgentKey, wfRunCallSites, methods, definitions, budget } }`: compiles the script in the codemode sandbox without running it, lints `wf.*` method names, `Date.now`/`Math.random` and secret-looking literals (a footgun guard, not a security control), and preflights the budget, `notify` URL, `{ definition }` targets and repository credential. No spend.
 - **Swarms (Batch / Fan-out API)**: durable parallel fan-out hosted on an unconfigured `AgentDO` (`swarm:<tenantId>:<swarmId>`) sharing the core `executeSwarmChild` engine:
   - `POST /v2/swarms`: `{ target?, items (or inputs), concurrency?, outputSchema?, spendLimitUsd?, itemSpendLimitUsd?, timeoutSeconds?, branch?, fork?, keepAgents?, idempotencyKey?, metadata?, notify?, wait? }` -> `202` (`wait: false`) or `200` (`wait: true`) with `SwarmSummary` / `SwarmDetail`. Up to 2,000 items (chunked 250 items per `AlarmJobs` wave; `wait: true` capped at 250 items), concurrency `1–100` (default `25`), total request body <= 16 MiB. Runs upfront validation and funding (`402 insufficient_credits`) before indexing, seals tool/MCP auth headers in SQLite, and redacts them on reads.
   - `GET /v2/swarms`: list recent swarms (`?limit=50&status=...`; retains up to 500 newest terminal rows per tenant).

@@ -518,4 +518,69 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
     // Guard: nothing offered on the platform key lacks a price to bill (item: zero-priced models).
     for (const m of usable) assert.notEqual(modelPriceStatus(m.id), "unknown", m.id);
   });
+
+  await t.test("GET /v2/models filters by q and reasoning, and pages only when asked (limit/cursor)", async () => {
+    const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey, name: "catalog-pager", initialCreditsUsd: 5 });
+    const headers = { Authorization: `Bearer ${owner.apiKey}` };
+    const get = async (query: string) => {
+      const res = await worker.fetch(`${origin}/v2/models${query}`, { headers });
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    type View = { id: string; reasoning: boolean; maxTokens?: number; cost: Record<string, unknown> | null };
+
+    // q and reasoning narrow the array; nothing is merged across providers.
+    const luna = (await get("?include=unavailable&q=GPT-6-LUNA")).body as View[];
+    assert.ok(luna.length >= 3 && luna.every((m) => m.id.toLowerCase().includes("gpt-6-luna")));
+    for (const id of ["azure/gpt-6-luna", "openai/gpt-6-luna"]) assert.ok(luna.some((m) => m.id === id), id);
+    const openai = (await get("?provider=openai")).body as View[];
+    const reasoning = (await get("?provider=openai&reasoning=true")).body as View[];
+    const plain = (await get("?provider=openai&reasoning=false")).body as View[];
+    assert.ok(reasoning.length > 0 && plain.length > 0);
+    assert.ok(reasoning.every((m) => m.reasoning) && plain.every((m) => !m.reasoning));
+    assert.equal(reasoning.length + plain.length, openai.length);
+    assert.equal((await get("?reasoning=yes")).status, 400);
+
+    // Without limit or cursor the reply stays the whole array of full objects (SDKs, console, Terraform, Zapier).
+    const all = (await get("?include=unavailable")).body as View[];
+    assert.ok(Array.isArray(all) && all.length > 100);
+
+    // Paging: every model exactly once, in order, total and defaultModel on each page.
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    do {
+      const { status, body } = await get(`?include=unavailable&limit=100${cursor ? `&cursor=${cursor}` : ""}`);
+      assert.equal(status, 200);
+      assert.equal(body.total, all.length);
+      assert.equal(typeof body.defaultModel, "string");
+      assert.ok(body.models.length <= 100);
+      assert.ok(typeof body.models[0].maxTokens === "number" || body.models[0].maxTokens === null, "REST pages are full by default");
+      seen.push(...(body.models as View[]).map((m) => m.id));
+      cursor = body.nextCursor;
+      pages += 1;
+    } while (cursor && pages < 50);
+    assert.deepEqual(seen, all.map((m) => m.id), "no duplicates or gaps across pages");
+    assert.ok(pages > 1);
+
+    // The default page size, the cap, and the compact view.
+    const first = (await get("?cursor=0")).body;
+    assert.equal(first.models.length, Math.min(30, first.total));
+    assert.equal((await get("?limit=1000")).body.models.length, Math.min(100, first.total));
+    const compact = (await get("?limit=5&detail=false")).body;
+    assert.deepEqual(Object.keys(compact.models[0]).filter((k) => !["unavailableReason", "replacement"].includes(k)).sort(),
+      ["available", "contextWindow", "cost", "id", "modelId", "provider", "reasoning"]);
+    assert.equal((await get("?limit=0")).status, 400);
+    assert.equal((await get("?detail=maybe&limit=5")).status, 400);
+    assert.equal((await get("?detail=maybe")).status, 400, "detail is validated without paging too");
+    const compactAll = (await get("?provider=openai&detail=false")).body as View[];
+    assert.ok(Array.isArray(compactAll) && compactAll.length === openai.length);
+    assert.equal(compactAll[0]!.maxTokens, undefined, "detail=false is honoured on the unpaged array");
+    const none = (await get("?q=no-such-model-anywhere&limit=30")).body;
+    assert.deepEqual([none.models, none.total, none.nextCursor], [[], 0, undefined]);
+    const past = (await get("?cursor=99999")).body;
+    assert.deepEqual([past.models.length, past.nextCursor], [0, undefined]);
+    const bad = await get("?cursor=abc");
+    assert.equal(bad.status, 400);
+    assert.equal(bad.body.error.code, "invalid_cursor");
+  });
 });

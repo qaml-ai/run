@@ -20,7 +20,11 @@ import { broadcastEphemeralEvent } from "../agent/events.ts";
 import { randomId, sha256Hex } from "../crypto.ts";
 import { rosterChildKey } from "../lib/delegate-roster.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { ApiError, type AgentConfig } from "../types.ts";
+import { normalizeTaskNotify } from "../lib/task-notify.ts";
+import { inTransaction, queueWorkflowOutbox } from "../lib/workflow-notify.ts";
+import { armDeliveryAlarmAndDrain } from "../agent/delivery.ts";
+import { ApiError, type AgentConfig, type AuthContext } from "../types.ts";
+import { assertMayRunDefinitionWorkers } from "./definition-access.ts";
 import {
   WF_MAX_WALL_MS,
   type WorkflowExecutionSummary,
@@ -40,6 +44,7 @@ import {
 import {
   normalizeOptionalSpendLimit,
   normalizeSwarmPrompt,
+  normalizeSwarmTarget,
   SWARM_RUNAWAY_SPEND_FACTOR,
   type SwarmBranchMode,
   type SwarmRunOptions,
@@ -111,6 +116,23 @@ export interface WorkflowStartOptions {
   maxChildren?: number;
   pauseOnBudget?: boolean;
   notifyOnComplete?: boolean;
+  /** `{ webhook }`: a signed `task.*` event when the workflow ends or pauses at its budget (lib/workflow-notify.ts). */
+  notify?: { webhook: string } | null;
+  /** Set by `runWorkflow`: the SHA-256 of `code`, so a reused `idempotencyKey` with other code is refused. */
+  codeHash?: string;
+  /**
+   * Set by the REST routes (never taken from a request body): who started the workflow. `wf.run({ definition })`
+   * workers wield the definition's stored credentials, so a definition that attaches any needs what
+   * `/v2/swarms` needs (swarm/definition-access.ts): a key with a credential scope.
+   */
+  runnerAuth?: WorkflowRunnerAuth;
+}
+
+/** The parts of the caller's AuthContext the definition-credential check reads. */
+export type WorkflowRunnerAuth = Pick<AuthContext, "kind" | "tenantId" | "scopes"> & { memberGrant?: true };
+
+export function workflowRunnerAuth(auth: AuthContext): WorkflowRunnerAuth {
+  return { kind: auth.kind, tenantId: auth.tenantId, scopes: [...(auth.scopes ?? [])], ...(auth.memberGrant ? { memberGrant: true as const } : {}) };
 }
 
 export interface WorkflowPersistedState {
@@ -120,6 +142,8 @@ export interface WorkflowPersistedState {
   keptChildrenCount?: number;
   pauseOnBudget?: boolean;
   notifyOnComplete?: boolean;
+  notifyWebhook?: string | null;
+  runnerAuth?: WorkflowRunnerAuth | null;
   maxChildren?: number;
   maxWallMs?: number;
   insideActiveRun?: boolean;
@@ -292,11 +316,12 @@ function resolveWorkflowTarget(
 ): { target: SwarmTarget; definitionSlug?: string; instructions?: string; sanitizedOpts: SwarmRunOptions & { retries?: number; throwOnFailure?: boolean; name?: string } } {
   const roster = cfg.workflowRoster;
   if (!roster) {
+    // The slug as executeSwarmChild will read it (normalizeSwarmTarget trims it), so the definition-credential check
+    // and the worker see the same definition: `{ definition: " x " }` is definition `x` for both.
+    const norm = normalizeSwarmTarget(rawTarget);
     return {
-      target: rawTarget as SwarmTarget,
-      ...(typeof rawTarget === "object" && rawTarget !== null && "definition" in rawTarget
-        ? { definitionSlug: String((rawTarget as { definition: unknown }).definition) }
-        : {}),
+      target: norm.kind === "definition" ? ({ ...(rawTarget as object), definition: norm.definition } as SwarmTarget) : (rawTarget as SwarmTarget),
+      ...(norm.kind === "definition" ? { definitionSlug: norm.definition } : {}),
       ...(opts.instructions !== undefined ? { instructions: opts.instructions } : {}),
       sanitizedOpts: opts,
     };
@@ -496,6 +521,13 @@ export interface WorkflowExecutionController {
   getTotalCostUsd(): number;
   enrichSummary(summary: WorkflowExecutionSummary): WorkflowExecutionSummary;
   flushPendingCleanups(): Promise<void>;
+  /**
+   * `wf.agent` steps (runs of the host agent) against the budget, as `wf.run` children are: wait while paused at it
+   * (or fail when the workflow does not pause), and the run's spend limit is what is left before the 2x stop.
+   */
+  beforeAgentStep(): Promise<{ spendLimitUsd?: number }>;
+  /** Adds a finished `wf.agent` run's cost; at 2x the budget the workflow stops (not catchable by the script). */
+  afterAgentStep(costUsd: number): void;
   onSettled(record: WorkflowRecord): void;
   onFailed(err: unknown, record: WorkflowRecord): void;
 }
@@ -577,6 +609,16 @@ export function createWorkflowExecutionController(
     body.notifyOnComplete ??
     restored?.notifyOnComplete ??
     (insideActiveRun && body.wait === false);
+  // SSRF-checked again here (the route checked it too) and again at send time (webhooks.ts).
+  const notifyWebhook =
+    body.notify !== undefined
+      ? normalizeTaskNotify(t.env, body.notify)?.webhook ?? null
+      : typeof restored?.notifyWebhook === "string"
+        ? restored.notifyWebhook
+        : null;
+
+  const runnerAuth: WorkflowRunnerAuth | null = body.runnerAuth ?? restored?.runnerAuth ?? null;
+  const checkedDefinitions = new Set<string>();
 
   const abortController = new AbortController();
   let totalCostUsd =
@@ -626,6 +668,8 @@ export function createWorkflowExecutionController(
           keptChildrenCount,
           pauseOnBudget,
           notifyOnComplete,
+          notifyWebhook,
+          runnerAuth,
           maxChildren,
           maxWallMs,
           insideActiveRun,
@@ -755,7 +799,11 @@ export function createWorkflowExecutionController(
       if (!idle) {
         idle = true;
         if (!t.destroying) {
-          persistDurableState("idle");
+          const queued = inTransaction(t, () => {
+            persistDurableState("idle");
+            return queueWorkflowOutbox(t, { ...getBaseRecord(), status: "idle", costUsd: totalCostUsd }, { notify: true, wake: false });
+          });
+          if (queued) await armDeliveryAlarmAndDrain(t);
           emitDurable("workflow_status_idle", {
             reason: "budget_reached",
             costUsd: totalCostUsd,
@@ -817,25 +865,6 @@ export function createWorkflowExecutionController(
     }
   };
 
-  const scheduleWakeTurn = (record: WorkflowRecord) => {
-    if (!notifyOnComplete || t.destroying) return;
-    const summaryText =
-      record.status === "completed"
-        ? `Workflow ${record.workflowId}${record.name ? ` (${record.name})` : ""} completed (cost: $${(record.costUsd ?? 0).toFixed(4)}). Result: ${JSON.stringify(record.result ?? null).slice(0, 4000)}`
-        : record.status === "stopped"
-          ? `Workflow ${record.workflowId}${record.name ? ` (${record.name})` : ""} was stopped.`
-          : `Workflow ${record.workflowId}${record.name ? ` (${record.name})` : ""} failed (${record.error?.code ?? "workflow_failed"}): ${record.error?.message ?? "unknown error"}`;
-    t.ctx.waitUntil(
-      t
-        .enqueueOrRunPi({
-          prompt: summaryText,
-          wait: false,
-          whileRunning: "queue",
-        })
-        .catch(() => {}),
-    );
-  };
-
   const flushPendingCleanups = async (): Promise<void> => {
     if (pendingCleanups.size === 0) return;
     const leftovers = [...pendingCleanups.values()];
@@ -874,7 +903,7 @@ export function createWorkflowExecutionController(
       error: record.error ?? null,
     });
     pruneCompletedStepCache(t);
-    scheduleWakeTurn(record);
+    // The wake turn (notifyOnComplete) is an outbox row written with the terminal status (agent/workflows.ts).
   };
 
   return {
@@ -906,6 +935,33 @@ export function createWorkflowExecutionController(
       };
     },
     flushPendingCleanups,
+    async beforeAgentStep() {
+      if (runawayExceeded) {
+        throw new ApiError(402, "workflow_budget_exceeded", `Workflow runaway spend stopped ($${totalCostUsd.toFixed(6)})`);
+      }
+      if (abortController.signal.aborted) {
+        throw new ApiError(409, "workflow_stopped", "Workflow was stopped");
+      }
+      await waitWhilePausedForBudget();
+      if (budgetUsd === undefined || budgetUsd <= 0) return {};
+      const left = Number((budgetUsd * SWARM_RUNAWAY_SPEND_FACTOR - totalCostUsd).toFixed(8));
+      return left > 0 ? { spendLimitUsd: left } : {};
+    },
+    afterAgentStep(costUsd: number) {
+      if (!(costUsd > 0)) return;
+      totalCostUsd = Number((totalCostUsd + costUsd).toFixed(8));
+      // Concurrent wf.run siblings read the same budget: they stop launching once wf.agent spend exhausts it too.
+      innerBudget?.recordSpend(costUsd);
+      persistDurableState();
+      if (budgetUsd !== undefined && budgetUsd > 0 && totalCostUsd >= budgetUsd * SWARM_RUNAWAY_SPEND_FACTOR) {
+        triggerRunawayAbort(totalCostUsd, budgetUsd);
+        throw new ApiError(
+          402,
+          "workflow_budget_exceeded",
+          `Workflow runaway spend stopped ($${totalCostUsd.toFixed(6)} >= ${SWARM_RUNAWAY_SPEND_FACTOR}x budget $${budgetUsd.toFixed(6)})`,
+        );
+      }
+    },
     onSettled(record: WorkflowRecord) {
       finalize(record);
     },
@@ -972,6 +1028,12 @@ export function createWorkflowExecutionController(
         const keepForRoster =
           explicitKeep === undefined && Boolean(cfg.workflowRoster) && keptChildrenCount < WF_ROSTER_KEEP_CHILDREN_CAP;
         const keepAgent = Boolean(explicitKeep ?? keepForRoster);
+
+        if (runnerAuth && resolved.definitionSlug && !checkedDefinitions.has(resolved.definitionSlug)) {
+          const def = await getTenantStub(t.env, cfg.tenantId).getDefinition(resolved.definitionSlug);
+          if (def) assertMayRunDefinitionWorkers(runnerAuth as AuthContext, resolved.definitionSlug, def.config as { credentials?: unknown });
+          checkedDefinitions.add(resolved.definitionSlug);
+        }
 
         await waitWhilePausedForBudget();
 

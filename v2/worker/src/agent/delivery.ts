@@ -13,6 +13,7 @@ import { recordCriticalSignal } from "../critical-signal.ts";
 import { retry } from "../lib/reliable.ts";
 import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
 import { materializeRunRecordOrNull } from "./runs.ts";
+import { workflowWakeIdempotencyKey, type WorkflowWakeTurnMessage } from "../lib/workflow-notify.ts";
 
 /** Non-required outbox deliveries (run-terminal webhooks, channel replies) are dropped after this many attempts (~25 min). */
 export const APP_WEBHOOK_MAX_ATTEMPTS = 12;
@@ -22,7 +23,8 @@ export const CHANNEL_PROGRESS_INTERVAL_MS = 900;
 
 type AgentOutboxMessage =
   | QueueMessagePayload
-  | { kind: "cma_webhook_emit"; tenantId: string; events: CmaWebhookEvent[] };
+  | { kind: "cma_webhook_emit"; tenantId: string; events: CmaWebhookEvent[] }
+  | WorkflowWakeTurnMessage;
 
 /** Fast-path outbox drain; the armed DO alarm is always the durable backstop. */
 export function drainDueAppWebhooksNow(t: Agent): Promise<void> {
@@ -550,6 +552,17 @@ export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () 
         await deliverCmaWebhookMessage(t.env, message, attempt);
       } else if (message.kind === "task_notify") {
         await deliverTaskNotifyMessage(t.env, message, attempt);
+      } else if (message.kind === "workflow_wake_turn") {
+        // A background workflow's follow-up turn on this agent (lib/workflow-notify.ts). The idempotency key makes a
+        // redelivery (a crash after the run started, before this row was deleted) return the run it started.
+        await t.enqueueOrRunPi({
+          prompt: message.prompt,
+          wait: false,
+          whileRunning: "queue",
+          // A busy account queues the turn in its admission queue rather than failing the delivery.
+          admission: "queue",
+          idempotencyKey: workflowWakeIdempotencyKey(message.workflowId),
+        });
       } else {
         await deliverWebhookMessage(t.env, message, required === 1, attempt);
       }

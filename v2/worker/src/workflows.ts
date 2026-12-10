@@ -204,6 +204,53 @@ function isWorkflowInflightEnvelope(value: unknown): value is WorkflowInflightEn
   );
 }
 
+/** The methods of `wf` (the script's API); anything else on `wf` throws with a hint (see WF_METHOD_HINTS). */
+export const WF_METHODS = [
+  "run", "map", "parallel", "phase", "step", "agent", "bash", "commit", "tool", "sleep",
+] as const;
+
+/**
+ * What to use instead of a `wf.*` name that does not exist, for the names a model reaches for. Used by the script's
+ * `wf` Proxy at run time and by `POST /v2/workflows/validate` before anything runs.
+ */
+export const WF_METHOD_HINTS: Readonly<Record<string, string>> = {
+  askHuman: "a workflow cannot wait for a person yet; end the workflow with what needs an answer, then start another with the answer",
+  ask: "a workflow cannot wait for a person yet; end the workflow with the question, then start another with the answer",
+  input: "a workflow cannot wait for a person yet; end the workflow with the question, then start another with the answer",
+  approve: "a workflow cannot wait for an approval yet; end the workflow before the step that needs it",
+  wait: "use wf.sleep(ms) for a short pause (at most 10 s per call); a workflow cannot wait for a person or an event yet",
+  delay: "use wf.sleep(ms)",
+  sleepMs: "use wf.sleep(ms)",
+  exec: "use wf.bash(command, { timeoutSeconds })",
+  shell: "use wf.bash(command, { timeoutSeconds })",
+  sh: "use wf.bash(command, { timeoutSeconds })",
+  runCommand: "use wf.bash(command, { timeoutSeconds })",
+  spawn: "use wf.run(target, prompt, opts) for another agent or an ephemeral worker",
+  delegate: "use wf.run(target, prompt, opts) for another agent or an ephemeral worker",
+  subagent: "use wf.run(target, prompt, opts) for another agent or an ephemeral worker",
+  call: "use wf.run(target, prompt, opts) for an agent or wf.tool(name, args) for a tool",
+  llm: "use wf.run({ config: { model } }, prompt) or wf.agent(prompt)",
+  prompt: "use wf.run(target, prompt) or wf.agent(prompt)",
+  all: "use wf.parallel(tasks) or wf.map(items, fn)",
+  fanOut: "use wf.map(items, (item, i, itemWf) => itemWf.run(...))",
+  forEach: "use wf.map(items, (item, i, itemWf) => ...)",
+  checkpoint: "use wf.commit(message) for a git checkpoint or wf.step(name, fn) to cache a value",
+  cache: "use wf.step(name, fn)",
+  log: "use console.log(...)",
+  stage: "use wf.phase(name, fn)",
+};
+
+/** An explicit `stepKey`: 1-128 characters of letters, digits and `._:-`. */
+const EXPLICIT_STEP_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function normalizeExplicitStepKey(raw: unknown): string {
+  const key = typeof raw === "number" && Number.isInteger(raw) ? String(raw) : raw;
+  if (typeof key !== "string" || !EXPLICIT_STEP_KEY_RE.test(key)) {
+    throw new Error(`stepKey must be 1-128 characters of letters, digits, '.', '_', ':' or '-' (got ${JSON.stringify(raw)?.slice(0, 80)})`);
+  }
+  return key;
+}
+
 export async function executeAgentWorkflow(
   workflowId: string,
   scope: string,
@@ -224,11 +271,34 @@ export async function executeAgentWorkflow(
     return seq;
   };
 
+  // Explicit `stepKey`s used in this attempt, per scope: a second use in one scope would replay the first's result.
+  const explicitKeysUsed = new Set<string>();
+
   const computeStepKey = async (
     scopePrefix: string,
     kind: string,
     payload: unknown,
+    explicitKey?: unknown,
   ): Promise<{ stepKey: string; stepScope: string; idempotencyKey: string }> => {
+    if (explicitKey !== undefined && explicitKey !== null) {
+      // An explicit key names the step on its own: it takes no position in the scope (so adding or removing it does
+      // not move the positional keys of the steps after it) and no hash of the arguments.
+      const key = normalizeExplicitStepKey(explicitKey);
+      const scoped = `${scopePrefix}\u0000${key}`;
+      if (explicitKeysUsed.has(scoped)) {
+        const message = `Duplicate stepKey "${key}"${scopePrefix ? ` in scope ${scopePrefix}` : ""}: each stepKey must be unique within its scope (inside wf.map / wf.parallel, call the item's own itemWf so each item has its own scope, or make the key include the item)`;
+        structuredHostError = { code: "workflow_duplicate_step_key", message };
+        throw new Error(message);
+      }
+      explicitKeysUsed.add(scoped);
+      const localKey = `k:${key}:${kind}`;
+      const stepKey = scopePrefix ? `${scopePrefix}/${localKey}` : localKey;
+      return {
+        stepKey,
+        stepScope: scopePrefix ? `${scopePrefix}/k:${key}` : `k:${key}`,
+        idempotencyKey: await sha256Hex(`${scope}:${stepKey}`),
+      };
+    }
     const idx = nextScopeSeq(scopePrefix);
     const digest = (await sha256Hex(JSON.stringify(payload ?? null))).slice(0, 16);
     const localKey = `s${idx}:${kind}:${digest}`;
@@ -246,8 +316,9 @@ export async function executeAgentWorkflow(
     kind: string,
     keyPayload: unknown,
     compute: (meta: WorkflowStepMeta) => Promise<T>,
+    explicitKey?: unknown,
   ): Promise<T> => {
-    const { stepKey, idempotencyKey } = await computeStepKey(scopePrefix, kind, keyPayload);
+    const { stepKey, idempotencyKey } = await computeStepKey(scopePrefix, kind, keyPayload, explicitKey);
     const cached = callbacks.getCachedStep(scope, stepKey);
     if (cached !== undefined && !isWorkflowInflightEnvelope(cached)) {
       cachedSteps++;
@@ -294,6 +365,7 @@ export async function executeAgentWorkflow(
             : {};
         return runCached(scopePrefix, "agent", { prompt, opts }, (meta) =>
           clock.step(() => callbacks.runAgentStep(prompt, opts, meta)),
+          payload.stepKey,
         );
       }
 
@@ -311,7 +383,7 @@ export async function executeAgentWorkflow(
           target: target ?? null,
           prompt: prompt ?? null,
           opts,
-        });
+        }, payload.stepKey);
         const cached = callbacks.getCachedStep(scope, stepKey);
         if (cached !== undefined && !isWorkflowInflightEnvelope(cached)) {
           cachedSteps++;
@@ -359,7 +431,7 @@ export async function executeAgentWorkflow(
             : {};
         const retryOnResume = opts.retryOnResume === true;
         const { retryOnResume: _ignored, ...keyOpts } = opts;
-        const { stepKey, idempotencyKey } = await computeStepKey(scopePrefix, "bash", { command, opts: keyOpts });
+        const { stepKey, idempotencyKey } = await computeStepKey(scopePrefix, "bash", { command, opts: keyOpts }, payload.stepKey);
         const cached = callbacks.getCachedStep(scope, stepKey);
         if (cached !== undefined) {
           if (isWorkflowInflightEnvelope(cached)) {
@@ -402,6 +474,7 @@ export async function executeAgentWorkflow(
         const message = String(payload.message ?? "workflow checkpoint");
         return runCached(scopePrefix, "commit", { message }, (meta) =>
           clock.step(() => callbacks.runCommitStep(message, meta)),
+          payload.stepKey,
         );
       }
 
@@ -428,6 +501,7 @@ export async function executeAgentWorkflow(
             : {};
         return runCached(scopePrefix, `tool:${name}`, { name, args }, (meta) =>
           clock.step(() => callbacks.runToolStep(name, args, deadline.signal, meta)),
+          payload.stepKey,
         );
       }
 
@@ -486,7 +560,16 @@ const __singleDeepestParallelStep = () => {
   return deepest;
 };
 
-const __resolveScope = (boundScope) => {
+// How many items of each open wf.map / wf.parallel scope may run at once (its pool width).
+const __parallelWidths = new Map();
+// Parallel scopes end in any order (sibling items' inner maps finish when they finish): remove by value.
+const __removeParallelScope = (scope) => {
+  const i = __parallelScopeStack.lastIndexOf(scope);
+  if (i >= 0) __parallelScopeStack.splice(i, 1);
+  __parallelWidths.delete(scope);
+};
+
+const __resolveScope = (boundScope, method) => {
   if (boundScope !== null) return boundScope;
   if (__syncScope !== null) return __syncScope;
   if (__parallelScopeStack.length === 0) {
@@ -494,7 +577,23 @@ const __resolveScope = (boundScope) => {
   }
   const deepestStep = __singleDeepestParallelStep();
   if (deepestStep !== null) return deepestStep;
-  return __parallelScopeStack[__parallelScopeStack.length - 1];
+  const top = __parallelScopeStack[__parallelScopeStack.length - 1];
+  // The outer wf, called after an await inside a wf.map / wf.parallel callback while more than one item can run (in any
+  // open map or parallel, not only the newest: an item of a wide outer map may be inside a narrow inner one): which
+  // item called is unknowable here, so the step would be keyed by completion order and a replay would miss or mix up
+  // cached steps. Before the first await (the synchronous prefix) the item is known, and that keeps working.
+  // (An outer wf inside one item's wf.step / wf.phase resolves to that step above, as before.)
+  let widest = 0;
+  for (const open of __parallelScopeStack) widest = Math.max(widest, __parallelWidths.get(open) || 0);
+  if (widest > 1) {
+    throw new Error(
+      "wf." + (method || "call") + "() on the outer wf after an await inside wf.map/wf.parallel is ambiguous (" +
+        widest + " items can run at once, so replay could not tell them apart): use the third argument itemWf after await, " +
+        "as in wf.map(items, async (item, i, itemWf) => { const a = await itemWf.run(...); return itemWf.run(...); }) " +
+        "(wf.parallel passes it second: (i, branchWf) => ...)",
+    );
+  }
+  return top;
 };
 
 const __withSyncScope = (scope, fn) => {
@@ -550,21 +649,31 @@ const __runPool = async (count, concurrency, runAt, settle) => {
   return results;
 };
 
-const __makeWf = (boundScope) => ({
-  agent: (prompt, opts = {}) =>
-    __wfHostCall("wf:agent", { scopePrefix: __resolveScope(boundScope), prompt: String(prompt), opts }),
-  run: (target, input, opts = {}) =>
-    __wfHostCall("wf:run", { scopePrefix: __resolveScope(boundScope), target, prompt: input, opts }),
-  bash: (command, opts = {}) =>
-    __wfHostCall("wf:bash", { scopePrefix: __resolveScope(boundScope), command: String(command), opts }),
-  commit: (message = "workflow checkpoint") =>
-    __wfHostCall("wf:commit", { scopePrefix: __resolveScope(boundScope), message: String(message) }),
+const __makeWfRaw = (boundScope) => ({
+  agent: (prompt, opts = {}) => {
+    const [stepKey, rest] = __splitStepKey(opts);
+    return __wfHostCall("wf:agent", { scopePrefix: __resolveScope(boundScope, "agent"), prompt: String(prompt), opts: rest, stepKey });
+  },
+  run: (target, input, opts = {}) => {
+    const [stepKey, rest] = __splitStepKey(opts);
+    return __wfHostCall("wf:run", { scopePrefix: __resolveScope(boundScope, "run"), target, prompt: input, opts: rest, stepKey });
+  },
+  bash: (command, opts = {}) => {
+    const [stepKey, rest] = __splitStepKey(opts);
+    return __wfHostCall("wf:bash", { scopePrefix: __resolveScope(boundScope, "bash"), command: String(command), opts: rest, stepKey });
+  },
+  commit: (message = "workflow checkpoint", opts = {}) => {
+    const [stepKey] = __splitStepKey(opts);
+    return __wfHostCall("wf:commit", { scopePrefix: __resolveScope(boundScope, "commit"), message: String(message), stepKey });
+  },
   sleep: (ms = 0) =>
-    __wfHostCall("wf:sleep", { scopePrefix: __resolveScope(boundScope), ms: Number(ms) || 0 }),
-  tool: (name, args = {}) =>
-    __wfHostCall("wf:tool", { scopePrefix: __resolveScope(boundScope), name: String(name), args }),
+    __wfHostCall("wf:sleep", { scopePrefix: __resolveScope(boundScope, "sleep"), ms: Number(ms) || 0 }),
+  tool: (name, args = {}, opts = {}) => {
+    const [stepKey] = __splitStepKey(opts);
+    return __wfHostCall("wf:tool", { scopePrefix: __resolveScope(boundScope, "tool"), name: String(name), args, stepKey });
+  },
   step: async (name, fn) => {
-    const ownerScope = __resolveScope(boundScope);
+    const ownerScope = __resolveScope(boundScope, "step");
     const hit = await __wfHostCall("wf:step_check", { scopePrefix: ownerScope, name: String(name) });
     if (hit && hit.found) return hit.value;
     const childScope = hit.stepScope;
@@ -589,7 +698,7 @@ const __makeWf = (boundScope) => ({
   },
   phase: async (nameOrId, fn) => {
     if (typeof fn !== "function") throw new Error("wf.phase expects (nameOrId, fn)");
-    const ownerScope = __resolveScope(boundScope);
+    const ownerScope = __resolveScope(boundScope, "phase");
     const began = await __wfHostCall("wf:phase_begin", { scopePrefix: ownerScope, name: String(nameOrId) });
     const phaseScope = began.phaseScope;
     const phaseWf = __makeWf(phaseScope);
@@ -615,10 +724,11 @@ const __makeWf = (boundScope) => ({
     if (typeof fn !== "function") throw new Error("wf.map expects a mapper function (item, index, wf) => ...");
     const concurrency = __normalizeConcurrency(opts && opts.concurrency, __WF_DEFAULT_CONCURRENCY);
     const settle = Boolean(opts && opts.settle === true);
-    const ownerScope = __resolveScope(boundScope);
+    const ownerScope = __resolveScope(boundScope, "map");
     const began = await __wfHostCall("wf:map_begin", { scopePrefix: ownerScope });
     const mapScope = began.mapScope;
     __parallelScopeStack.push(mapScope);
+    __parallelWidths.set(mapScope, Math.min(concurrency, items.length));
     try {
       return await __runPool(items.length, concurrency, (idx) => {
         const itemScope = mapScope + ".i" + idx;
@@ -626,12 +736,12 @@ const __makeWf = (boundScope) => ({
         return Promise.resolve().then(() => __withSyncScope(itemScope, () => fn(items[idx], idx, itemWf)));
       }, settle);
     } finally {
-      __parallelScopeStack.pop();
+      __removeParallelScope(mapScope);
     }
   },
   parallel: async (tasks, opts = {}) => {
     if (!Array.isArray(tasks)) throw new Error("wf.parallel expects an array");
-    const ownerScope = __resolveScope(boundScope);
+    const ownerScope = __resolveScope(boundScope, "parallel");
     const began = await __wfHostCall("wf:parallel_begin", { scopePrefix: ownerScope });
     const parallelScope = began.parallelScope;
     __parallelScopeStack.push(parallelScope);
@@ -653,16 +763,38 @@ const __makeWf = (boundScope) => ({
       };
       const requested = opts && opts.concurrency !== undefined ? __normalizeConcurrency(opts.concurrency, __WF_DEFAULT_CONCURRENCY) : null;
       const limit = requested !== null ? requested : (tasks.length > __WF_MAX_CONCURRENCY ? __WF_MAX_CONCURRENCY : tasks.length);
+      __parallelWidths.set(parallelScope, Math.min(limit, tasks.length));
       if (limit < tasks.length) {
         return await __runPool(tasks.length, limit, runTask, Boolean(opts && opts.settle === true));
       }
       const promises = tasks.map((_, idx) => runTask(idx));
       return await Promise.all(promises);
     } finally {
-      __parallelScopeStack.pop();
+      __removeParallelScope(parallelScope);
     }
   },
 });
+
+const __WF_METHODS = ${JSON.stringify(WF_METHODS)};
+const __WF_HINTS = ${JSON.stringify(WF_METHOD_HINTS)};
+const __splitStepKey = (opts) => {
+  if (!opts || typeof opts !== "object" || !("stepKey" in opts)) return [undefined, opts];
+  const { stepKey, ...rest } = opts;
+  return [stepKey, rest];
+};
+// wf is a Proxy so a method that does not exist fails with what to use instead, not "not a function".
+const __makeWf = (boundScope) =>
+  new Proxy(__makeWfRaw(boundScope), {
+    get(target, prop, receiver) {
+      if (typeof prop !== "string" || prop in target || prop === "then" || prop === "toJSON" || prop in Object.prototype) {
+        return Reflect.get(target, prop, receiver);
+      }
+      const hint = __WF_HINTS[prop];
+      throw new TypeError(
+        "wf." + prop + " is not a workflow method" + (hint ? ": " + hint : "") + ". Methods: " + __WF_METHODS.map((m) => "wf." + m).join(", "),
+      );
+    },
+  });
 
 const wf = __makeWf(null);
 return await (async () => {

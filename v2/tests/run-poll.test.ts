@@ -171,6 +171,14 @@ describe("task handles", () => {
     assert.deepEqual(parseTaskId("swarm:swm_1"), { kind: "swarm", swarmId: "swm_1" });
   });
 
+  it("parses workflow handles like run handles (the workflow id after the last colon)", () => {
+    assert.deepEqual(parseTaskId("workflow:workflow-host:wf_0123456789abcdef"), { kind: "workflow", agentKey: "workflow-host", workflowId: "wf_0123456789abcdef" });
+    assert.deepEqual(parseTaskId("workflow:team:coder-a--b:wf_1"), { kind: "workflow", agentKey: "team:coder-a--b", workflowId: "wf_1" });
+    for (const bad of ["workflow:", "workflow:a", "workflow::wf_1", "workflow:a:", "workflow:a:wf 1"]) {
+      assert.throws(() => parseTaskId(bad), (err: { code?: string }) => err.code === "invalid_task_id", bad);
+    }
+  });
+
   for (const bad of [
     "", "run_x", "run:", "run:agent", "run::run_x", "run:agent:", "swarm:", "swarm:a:b", "job:1:2",
     "run:   :run_1", "run:a: run_1", "run: a:run_1", "swarm:a b",

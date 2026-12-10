@@ -5,7 +5,8 @@
 import { assertScope, CREDENTIAL_SCOPES } from "../lib/scopes.ts";
 import { teamRpc } from "../teams.ts";
 import type { getTenantStub } from "../tenant-rpc.ts";
-import { ApiError, type AuthContext } from "../types.ts";
+import { ApiError, type AuthContext, type Env } from "../types.ts";
+import { findCredentials } from "./native.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;
 
@@ -26,3 +27,10 @@ export async function assertMayUseStoredCredentials(tenantStub: Pick<TenantStub,
   }
 }
 
+
+/** The first of `keys` with a stored credential, or null (Hosted MCP's `delegate_task`, `POST /v2/workflows`). */
+export async function firstStoredCredential(env: Env, tenantId: string, tenantStub: TenantStub, keys: string[]): Promise<string | null> {
+  const found = await findCredentials({ env, tenantId, tenant: tenantStub }, keys);
+  const i = found.findIndex((c) => c !== null);
+  return i >= 0 ? keys[i]! : null;
+}
