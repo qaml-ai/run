@@ -1328,31 +1328,6 @@ function runLastProgressAt(t: Agent, run: { id: string; status: string; started_
   return lastAt;
 }
 
-function hasActiveParkOrPendingInput(t: Agent, runId: string, now: number): boolean {
-  const sql = t.ctx.storage.sql;
-  if (
-    parkedWaitsExist(t) &&
-    sql
-      .exec(
-        "SELECT 1 FROM parked_waits WHERE run_id = ?1 AND until_at > ?2 LIMIT 1",
-        runId,
-        now - PARK_WATCH_GRACE_MS,
-      )
-      .toArray().length > 0
-  ) {
-    return true;
-  }
-  return (
-    sql
-      .exec(
-        "SELECT 1 FROM inputs WHERE run_id = ?1 AND status = 'pending' AND expires_at > ?2 LIMIT 1",
-        runId,
-        now - PARK_WATCH_GRACE_MS,
-      )
-      .toArray().length > 0
-  );
-}
-
 export function reportStalledRuns(t: Agent, now: number): void {
   const sql = t.ctx.storage.sql;
   const watchable = watchableRuns(t, now);
@@ -1374,7 +1349,14 @@ export function reportStalledRuns(t: Agent, now: number): void {
     : undefined;
   const runningProgress =
     runningPrimary && now - runningPrimary.started_at >= RUN_STALL_AFTER_MS
-      ? hasActiveParkOrPendingInput(t, runningPrimary.id, now)
+      ? parkedWaitsExist(t) &&
+        sql
+          .exec(
+            "SELECT 1 FROM parked_waits WHERE run_id = ?1 AND until_at > ?2 LIMIT 1",
+            runningPrimary.id,
+            now - PARK_WATCH_GRACE_MS,
+          )
+          .toArray().length > 0
         ? now
         : lastProgressAtFor({ ...runningPrimary, status: "running" })
       : runningPrimary?.started_at ?? 0;
@@ -1383,7 +1365,6 @@ export function reportStalledRuns(t: Agent, now: number): void {
   for (const run of watchable) {
     if (run.status === "queued" && activeRunningHealthy) continue;
     if (now - run.started_at < RUN_STALL_AFTER_MS) continue;
-    if (run.status === "running" && hasActiveParkOrPendingInput(t, run.id, now)) continue;
     const lastProgressAt = run.id === runningPrimary?.id ? runningProgress : lastProgressAtFor(run);
     if (now - lastProgressAt < RUN_STALL_AFTER_MS) continue;
     const key = `last_stall_${run.status}`;
@@ -1404,10 +1385,9 @@ export function reportStalledRuns(t: Agent, now: number): void {
 }
 
 /**
- * A running run with no progress for this long is failed (`run_stalled`). Above every bounded unparked wait a healthy
- * run has without an event, an entry or a task update (such as a command's 19.5 min lease or an explicit `// @options`
- * 15 min codemode cap). Parked waits (delegation, webhooks, client tools, including parked codemode scripts) and
- * questions are never counted as stalled.
+ * A running run with no progress for this long is failed (`run_stalled`). Above every bounded wait a healthy run has
+ * without an event, an entry or a task update: a command's lease (19.5 min), a codemode script (15 min). Parked waits
+ * (delegation, webhooks, client tools) and questions are never counted as stalled.
  */
 export const STALLED_RUN_FAIL_AFTER_MS = 25 * 60_000;
 
@@ -1442,7 +1422,7 @@ export async function unstickRunQueue(t: Agent, now: number): Promise<string | n
     )
     .toArray()[0];
   if (!running || now - running.started_at < STALLED_RUN_FAIL_AFTER_MS) return null;
-  if (hasActiveParkOrPendingInput(t, running.id, now)) {
+  if (parkedWaitsExist(t) && sql.exec("SELECT 1 FROM parked_waits WHERE run_id = ?1 AND until_at > ?2 LIMIT 1", running.id, now - PARK_WATCH_GRACE_MS).toArray().length > 0) {
     return null;
   }
   const lastProgressAt = runLastProgressAt(t, running, now, () => readPiProgressAtSql(t));

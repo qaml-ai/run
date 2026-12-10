@@ -126,7 +126,7 @@ export interface PiAgentHost {
   noteRunActivity?(runId: string): void;
   /** Runs synchronously inside the terminal run SQLite transaction when a run transitions to terminal. */
   onRunTerminalInTx?(runId: string, replyText: string): void;
-  onRunInputRequired?(runId: string): void;
+  onRunInputRequired?(runId: string, opts?: { repaused?: boolean }): void;
   onRunSettled?(runId: string): void;
   /** This object may hold async tool call rows (pi/async-tool-calls.ts): false skips every read of the table. */
   asyncToolCallsExist?(): boolean;
