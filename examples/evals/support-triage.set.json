@@ -1,0 +1,42 @@
+{
+  "name": "Support triage",
+  "description": "Three support tickets with text and JSON checks.",
+  "cases": [
+    {
+      "id": "duplicate-charge",
+      "input": {
+        "prompt": "I was charged twice for order 8812. Reply in plain text. Acknowledge the duplicate charge and say that the billing team will review it."
+      },
+      "graders": [
+        { "type": "contains", "value": "billing", "caseSensitive": false }
+      ]
+    },
+    {
+      "id": "order-lookup",
+      "input": {
+        "prompt": "I need the status of order 1927. Reply with only a JSON object with a route of \"orders\" and an orderId of \"1927\"."
+      },
+      "expected": {
+        "output": { "route": "orders", "orderId": "1927" }
+      },
+      "graders": [
+        { "type": "json_match", "path": "route" },
+        { "type": "json_match", "path": "orderId" }
+      ]
+    },
+    {
+      "id": "account-access",
+      "input": {
+        "prompt": "I tried resetting my password and still cannot sign in. Reply in plain text. Start with \"Next step:\" and tell me how to get help."
+      },
+      "graders": [
+        { "type": "regex", "pattern": "^Next step:" },
+        {
+          "type": "llm",
+          "rubric": "The reply gives a concrete way to contact account support and does not ask for a password or a verification code.",
+          "judge": { "model": "openrouter/deepseek/deepseek-v4.1-flash" }
+        }
+      ]
+    }
+  ]
+}

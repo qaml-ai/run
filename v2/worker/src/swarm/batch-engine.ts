@@ -16,7 +16,7 @@ import { getAgentStub } from "../agent/shared.ts";
 import { sha256Hex } from "../crypto.ts";
 import type { AlarmJobOutcome } from "../lib/alarm-jobs.ts";
 import { apiError } from "../lib/error-codes.ts";
-import { redactSecretObject } from "../lib/redact.ts";
+import { redactSecretObject, redactVerifySpec } from "../lib/redact.ts";
 import { logEvent } from "../lib/reliable.ts";
 import { openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
@@ -320,7 +320,12 @@ async function openSwarmTarget(env: Env, tenantId: string, target: SwarmTarget):
 
 function redactSwarmTarget(target: SwarmTarget | null): SwarmTarget | null {
   if (!target || typeof target !== "object") return target;
-  return redactSecretObject(target) as SwarmTarget;
+  const redacted = redactSecretObject(target) as Record<string, unknown>;
+  // A worker's `verify.env` is write-only, as an agent's is (lib/redact.ts redactVerifySpec).
+  const config = redacted.config as Record<string, unknown> | undefined;
+  if (config && typeof config === "object" && config.verify) redacted.config = { ...config, verify: redactVerifySpec(config.verify) };
+  if (redacted.verify) redacted.verify = redactVerifySpec(redacted.verify);
+  return redacted as SwarmTarget;
 }
 
 function validateSwarmTargetConfig(env: Env, target: SwarmTarget): void {

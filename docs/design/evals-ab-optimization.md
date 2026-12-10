@@ -1,6 +1,6 @@
 # Evals, A/B experiments and agent optimization
 
-Status: **design, not built.** The founder signs off before any code lands. Nothing here changes behaviour today.
+Status: **v1 shipped a slice of Phase 1 and offline A/B tests.** It includes versioned eval sets, `exact`, `contains`, `not_contains`, `regex`, `json_match`, `output_schema`, `code` and `llm` graders, eval runs with variants, trials and budgets, per-variant summaries, comparisons within a run, run history and comparison of two runs. Eval data is stored in a per-tenant Durable Object and trials run on swarms. Phase 0 config versions, online experiments, the optimizer, the self-improving loop, statistics with confidence intervals, judge agreement and Promptfoo import remain design only.
 
 camelRun should tell a customer whether a change to an agent makes it better. If it can tell, it can try changes for
 them. Four features, each built on the one before:

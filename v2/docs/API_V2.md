@@ -1141,6 +1141,34 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   `files`, `bash` or `codemode` get one constant system prompt line naming it. Before 2026-12, a pass read only the
   newest 100 messages and the last compaction summary.
 
+### Evals (`/v2/evals`)
+
+An eval runs a versioned set of cases against an agent config. Use two to five variants for an offline A/B
+test with the first variant as the baseline. Each trial uses an ephemeral agent. A variant can supply a
+config or copy an existing keyed agent's current config with overrides.
+
+Use a tenant API key. Reads and comparisons require `agent:read`. Set writes, run creation and cancellation
+require `agent:run`.
+
+| Route | Result |
+| --- | --- |
+| `PUT /v2/evals/sets/:slug` | Store cases and optional grader defaults. Returns the set (`201` on create, `200` on update). Identical content keeps the version. |
+| `GET /v2/evals/sets` | List current set summaries. |
+| `GET /v2/evals/sets/:slug?version=N` | Read a set. Omit `version` for the latest. |
+| `DELETE /v2/evals/sets/:slug` | Delete the set. Past runs stay readable. |
+| `POST /v2/evals/runs` | Start an eval (`202`). Supply `evalSet`, `variants` and `budget.maxSpendUsd`. |
+| `GET /v2/evals/runs?evalSet=<slug>&limit=&cursor=` | List run history newest first, with `nextCursor`. |
+| `GET /v2/evals/runs/:id` | Read status, spend, variant summaries and trial results. Use `?results=false` to omit trial results. |
+| `GET /v2/evals/runs/:id/comparison` | Read baseline deltas, case disagreements and ungraded cases. Requires at least two variants. |
+| `POST /v2/evals/runs/:id/cancel` | Cancel a run and keep finished trials. |
+| `POST /v2/evals/compare` | Compare one variant from each of two runs on the same eval set version. |
+
+Every agent and judge model needs a known price (`503 model_cost_unresolved` otherwise, before anything runs). The budget
+covers agent and judge spend. When it runs out, new trials stop launching. The run ends
+`budget_exhausted` with `partial: true`.
+
+See [Evals and offline A/B tests](EVALS.md) for request and response examples, graders, limits and a curl walkthrough.
+
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks
 - `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools? }` -> one-shot stateless run without persisting an agent. Stateless runs remain on the reject (`429 concurrency_limit_exceeded`) path when over the busy-agents limit (`admission: "queue"` returns `400 invalid_request`; use agent runs for queued fan-out).
 - `POST /v2/decisions`: `{ input, choices: ["billing", "technical", "spam"], instructions?, model? }` -> `{ choice, confidence, scores, costUsd }`.
