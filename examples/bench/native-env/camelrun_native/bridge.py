@@ -1551,7 +1551,7 @@ def verifier_script(plan: Plan, bundle: bool, root_users: bool = True) -> str:
                        f"elif [ -e {q} ] || [ -L {q} ]; then mkdir -p {st_parent} && cp -a {q} {st}; fi")
             placed.append(f"if [ -d {st} ]; then mkdir -p {q} && cp -a {st}/. {q}/; "
                           f"elif [ -e {st} ] || [ -L {st} ]; then mkdir -p {parent} && cp -a {st} {q}; fi")
-    inner = [f"( cd {shlex.quote(s['cwd'])} && {s['command']} ) || {{ echo \"##CR## verifier step {i + 1} failed: $?\"; exit 98; }}" for i, s in enumerate(plan.verifier_bootstrap)]
+    inner = [verifier_step(i, st) for i, st in enumerate(plan.verifier_bootstrap)]
     # the bridge's caches go before test.sh even with no verifier steps: the agent or solve.sh may have run uv/pip
     inner.append(DROP_CACHES)
     inner += placed
@@ -1653,6 +1653,13 @@ def _bash_short(key: str, command: str, timeout_s: int) -> dict:
     r = workflow(key, f"const r = await wf.bash({json.dumps(command)}, {json.dumps({'timeoutSeconds': timeout_s})}); return r;", timeout_s + 60)
     res = r.get("result") or {}
     return {"status": r.get("status"), "error": r.get("error"), "exitCode": res.get("exitCode"), "stdout": res.get("stdout", ""), "stderr": res.get("stderr", "")}
+
+
+def verifier_step(i: int, step: dict) -> str:
+    """One verifier runtime step in a subshell; a failure stops the verifier (exit 98). The command ends on its own
+    line: a RUN with a heredoc (vpp-loss-divergence: `python - <<'PYEOF' ... PYEOF`) needs its terminator alone on
+    the last line, and ` )` after it would leave the heredoc open ("delimited by end-of-file")."""
+    return f"( cd {shlex.quote(step['cwd'])} && {step['command']}\n) || {{ echo \"##CR## verifier step {i + 1} failed: $?\"; exit 98; }}"
 
 
 def bash(key: str, command: str, timeout_s: int = 1170) -> dict:

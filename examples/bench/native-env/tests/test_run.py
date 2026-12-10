@@ -776,6 +776,20 @@ class TestPlanStandIns(TestPlanTaskWithFakeTranslator):
         self.assertNotIn("CR_BASE_PATH", plan.verifier_prefix)
 
 
+class TestVerifierSteps(unittest.TestCase):
+    def test_heredoc_step_keeps_its_terminator_alone(self):
+        """vpp-loss-divergence: `RUN python - <<'PYEOF' ... PYEOF` as a verifier runtime step."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            ok = B.verifier_step(0, {"cwd": td, "command": "export X=1; cat <<'PYEOF' > out.txt\nline $X\nPYEOF"})
+            bad = B.verifier_step(1, {"cwd": td, "command": "false"})
+            r = subprocess.run(["bash", "-c", ok + "\necho after"], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "after\n", ""))
+            self.assertEqual(Path(td, "out.txt").read_text(), "line $X\n")
+            r = subprocess.run(["bash", "-c", bad + "\necho after"], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout), (98, "##CR## verifier step 2 failed: 1\n"))
+
+
 class TestRootHome(unittest.TestCase):
     def test_entries_and_prefix(self):
         self.assertTrue(B.ROOT_HOME_ENTRY.match("/root/.cargo/bin"))
