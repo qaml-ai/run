@@ -1,7 +1,7 @@
 import { defineCreate, type Bundle, type ZObject } from 'zapier-platform-core';
 import { apiUrl, seg } from '../api';
-import { agentSample } from '../samples';
-import { flattenAgent, type FlatAgent } from '../shape';
+import { upsertedAgentSample } from '../samples';
+import { flattenUpsertedAgent, type FlatUpsertedAgent } from '../shape';
 
 /** Tool suites an agent can be given (`builtins` on `PUT /v2/agents/:key`). */
 export const BUILTIN_CHOICES = {
@@ -24,7 +24,7 @@ type Input = {
 };
 
 /** `PUT /v2/agents/:key`: creates the agent, or updates the fields given on the one with that key. */
-export async function upsertAgent(z: ZObject, bundle: Bundle<Input>): Promise<FlatAgent> {
+export async function upsertAgent(z: ZObject, bundle: Bundle<Input>): Promise<FlatUpsertedAgent> {
   const input = bundle.inputData;
   const key = String(input.key ?? '').trim();
   if (!key) throw new z.errors.Error('Agent Key is required.', 'invalid_request', 400);
@@ -43,7 +43,7 @@ export async function upsertAgent(z: ZObject, bundle: Bundle<Input>): Promise<Fl
   }
   const response = await z.request({ url: apiUrl(`/v2/agents/${seg(key)}`), method: 'PUT', body });
   const out = response.data as Record<string, unknown>;
-  return flattenAgent({ key, ...out });
+  return flattenUpsertedAgent({ key, ...out });
 }
 
 export default defineCreate({
@@ -100,7 +100,7 @@ export default defineCreate({
         helpText: 'Optional: the most this agent may spend in total, in US dollars, such as `5`.',
       },
     ],
-    sample: agentSample,
+    sample: upsertedAgentSample,
     outputFields: [
       { key: 'id', label: 'Agent ID' },
       { key: 'key', label: 'Agent Key' },

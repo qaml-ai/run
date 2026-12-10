@@ -1,21 +1,31 @@
-import type { FlatAgent, FlatMessage, FlatRun, FlatRunCompleted } from './shape';
+import type { FlatAgent, FlatMessage, FlatRun, FlatRunCompleted, FlatUpsertedAgent } from './shape';
 
 export const agentSample: FlatAgent = {
   id: 'agt_3f9c2a71',
   key: 'support-triage',
   model: 'azure/gpt-6-luna',
-  effective_model: 'azure/gpt-6-luna',
   instructions: 'Read each support ticket and reply with a one-line summary and a priority.',
   definition: null,
   repo_id: 'repo_8d1e04b2',
   branch: 'refs/heads/main',
+  status: 'idle',
   running: false,
-  created: true,
+  message_count: 12,
   created_at: '2026-12-09T18:04:11.000Z',
   updated_at: '2026-12-09T18:04:11.000Z',
   latest_run_id: 'run_5b7a90de',
   latest_run_status: 'completed',
   latest_run_at: '2026-12-09T18:05:02.000Z',
+};
+
+export const upsertedAgentSample: FlatUpsertedAgent = {
+  id: 'agt_3f9c2a71',
+  key: 'support-triage',
+  model: 'camelrun/default',
+  effective_model: 'azure/gpt-6-luna',
+  repo_id: 'repo_8d1e04b2',
+  branch: 'refs/heads/main',
+  created: true,
 };
 
 export const runSample: FlatRun = {

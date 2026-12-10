@@ -21,7 +21,10 @@ describe('Create or Update Agent', () => {
         branch: 'refs/heads/main',
         model: 'azure/gpt-6-luna',
         effectiveModel: 'azure/gpt-6-luna',
+        language: null,
+        engine: 'pi',
         created: true,
+        sandbox: { instanceType: 'standard-2' },
       });
     const out = await appTester(
       upsert,
@@ -34,7 +37,15 @@ describe('Create or Update Agent', () => {
       }),
     );
     expect(body).toEqual({ instructions: 'Be concise.', model: 'azure/gpt-6-luna', builtins: ['files', 'web_search'], spendLimitUsd: 5 });
-    expect(out).toMatchObject({ id: 'agt_3f9c2a71', key: 'support-triage', created: true, repo_id: 'repo_8d1e04b2' });
+    expect(out).toEqual({
+      id: 'agt_3f9c2a71',
+      key: 'support-triage',
+      model: 'azure/gpt-6-luna',
+      effective_model: 'azure/gpt-6-luna',
+      repo_id: 'repo_8d1e04b2',
+      branch: 'refs/heads/main',
+      created: true,
+    });
     expect(JSON.stringify(out)).not.toContain('agt_tok');
   });
 

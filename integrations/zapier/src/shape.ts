@@ -24,13 +24,13 @@ export type FlatAgent = {
   id: string;
   key: string;
   model: string | null;
-  effective_model: string | null;
   instructions: string | null;
   definition: string | null;
   repo_id: string | null;
   branch: string | null;
+  status: string | null;
   running: boolean | null;
-  created: boolean | null;
+  message_count: number | null;
   created_at: string | null;
   updated_at: string | null;
   latest_run_id: string | null;
@@ -38,23 +38,52 @@ export type FlatAgent = {
   latest_run_at: string | null;
 };
 
+/**
+ * An agent from `GET /v2/agents` (list rows: `running`, `latestRun: { id, status, at }`) or `GET /v2/agents/:idOrKey`
+ * (`AgentDO.getState`, agent/lifecycle.ts: `status: "running" | "idle"`, `messageCount`, `lastRun: RunRecord | null`).
+ */
 export function flattenAgent(agent: Obj): FlatAgent {
+  const last = (agent.latestRun ?? agent.lastRun ?? null) as Obj | null;
+  const status = typeof agent.status === 'string' ? agent.status : null;
+  return {
+    id: String(agent.id ?? ''),
+    key: String(agent.key ?? ''),
+    model: agent.model ?? null,
+    instructions: agent.instructions ?? null,
+    definition: agent.definition ?? null,
+    repo_id: agent.repoId ?? null,
+    branch: agent.branch ?? null,
+    status: status ?? (typeof agent.running === 'boolean' ? (agent.running ? 'running' : 'idle') : null),
+    running: typeof agent.running === 'boolean' ? agent.running : status ? status === 'running' : null,
+    message_count: num(agent.messageCount),
+    created_at: iso(agent.createdAt),
+    updated_at: iso(agent.updatedAt),
+    latest_run_id: last?.id ?? null,
+    latest_run_status: last?.status ?? null,
+    latest_run_at: iso(last?.at ?? last?.endedAt ?? last?.startedAt),
+  };
+}
+
+export type FlatUpsertedAgent = {
+  id: string;
+  key: string;
+  model: string | null;
+  effective_model: string | null;
+  repo_id: string | null;
+  branch: string | null;
+  created: boolean | null;
+};
+
+/** The answer of `PUT /v2/agents/:key`: `{ id, key, agentToken?, repoId, branch, model, effectiveModel, created, ... }`. The token is left out. */
+export function flattenUpsertedAgent(agent: Obj): FlatUpsertedAgent {
   return {
     id: String(agent.id ?? ''),
     key: String(agent.key ?? ''),
     model: agent.model ?? null,
     effective_model: agent.effectiveModel ?? null,
-    instructions: agent.instructions ?? null,
-    definition: agent.definition ?? null,
     repo_id: agent.repoId ?? null,
     branch: agent.branch ?? null,
-    running: typeof agent.running === 'boolean' ? agent.running : null,
     created: typeof agent.created === 'boolean' ? agent.created : null,
-    created_at: iso(agent.createdAt),
-    updated_at: iso(agent.updatedAt),
-    latest_run_id: agent.latestRun?.id ?? null,
-    latest_run_status: agent.latestRun?.status ?? null,
-    latest_run_at: iso(agent.latestRun?.at),
   };
 }
 
