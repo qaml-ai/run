@@ -418,8 +418,11 @@ const FORK_FLUSH_INLINE_MAX = 100;
 const FORK_PARENT_KEY = "fork_parent";
 // kv: `"off"` for internal lineages (memory stores, dreams, staged files, swarm scratch forks) so repo events stay suppressed.
 const REPO_EVENTS_MODE_KEY = "repo_events";
-// kv: epoch ms until which source-side repo.checkpoint/repo.restored emission is muted after TenantDO reported zero subscribers.
-const REPO_EVENTS_OFF_UNTIL_KEY = "repo_events_off_until";
+// kv: epoch ms until which source-side repo.checkpoint / repo.restored emission is muted per type.
+const REPO_EVENTS_OFF_CHECKPOINT_KEY = "repo_events_off_until:checkpoint";
+const REPO_EVENTS_OFF_RESTORED_KEY = "repo_events_off_until:restored";
+// kv: epoch ms until which TenantDO repo-event handoffs are deferred lineage-wide after missing_rpc_method.
+const REPO_EVENTS_HANDOFF_BLOCKED_UNTIL_KEY = "repo_events_handoff_blocked_until";
 // kv: this lineage told the object index's control instance which tenant it belongs to (a purge finds it there).
 const GC_LINEAGE_NOTED_KEY = "gc_lineage_noted";
 // kv: the object index backfill of this lineage (gcBackfillStep): its phase and cursor.
@@ -1248,10 +1251,16 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return this.ctx.storage.kv.get<string>(REPO_EVENTS_MODE_KEY) === "off";
   }
 
-  private repoEventsMutedAt(now: number): boolean {
+  private repoEventsMutedAt(kind: "checkpoint" | "restored", now: number): boolean {
     if (this.isInternalLineage()) return true;
-    const offUntil = this.ctx.storage.kv.get<number>(REPO_EVENTS_OFF_UNTIL_KEY);
+    const key = kind === "checkpoint" ? REPO_EVENTS_OFF_CHECKPOINT_KEY : REPO_EVENTS_OFF_RESTORED_KEY;
+    const offUntil = this.ctx.storage.kv.get<number>(key);
     return typeof offUntil === "number" && Number.isFinite(offUntil) && offUntil > now;
+  }
+
+  private repoEventsHandoffBlockedUntil(now: number): number | null {
+    const until = this.ctx.storage.kv.get<number>(REPO_EVENTS_HANDOFF_BLOCKED_UNTIL_KEY);
+    return typeof until === "number" && Number.isFinite(until) && until > now ? until : null;
   }
 
   private nextRepoEventSeqSync(): number {
@@ -1274,12 +1283,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return row?.next_at === null || row?.next_at === undefined ? null : Number(row.next_at);
   }
 
-  /** Computes the next alarm timestamp for `repo_event_outbox`, enforcing a floor after errors/overdue rows to prevent alarm loops. */
+  /** Computes the next alarm timestamp for `repo_event_outbox`, enforcing a floor after errors/overdue rows and honoring missing-method cooldowns. */
   private nextRepoEventAlarmTarget(failed = false): number | null {
     const nextAt = this.nextRepoEventAt();
     if (nextAt === null) return null;
     const nowMs = Date.now();
-    return failed || nextAt <= nowMs ? Math.max(nextAt, nowMs + REPO_EVENT_ALARM_MIN_RETRY_MS) : nextAt;
+    const blockedUntil = this.repoEventsHandoffBlockedUntil(nowMs);
+    const target = blockedUntil !== null && nextAt < blockedUntil ? blockedUntil : nextAt;
+    return failed || target <= nowMs ? Math.max(target, nowMs + REPO_EVENT_ALARM_MIN_RETRY_MS) : target;
   }
 
   private dropCorruptRepoEventRowSync(meta: LineageRow, row: RepoEventOutboxRow, reason: string, err: unknown): void {
@@ -1307,9 +1318,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     changes: RepoFileChangeCounts;
     now: number;
   }): number | null {
-    if (this.repoEventsMutedAt(input.now)) return null;
+    if (this.repoEventsMutedAt("checkpoint", input.now)) return null;
     const coalesceMs = this.checkpointCoalesceMs();
     const maxWaitMs = Math.max(coalesceMs, this.checkpointCoalesceMaxWaitMs());
+    const alarmTargetFor = (dueAt: number): number => {
+      const blocked = this.repoEventsHandoffBlockedUntil(input.now);
+      return blocked !== null ? Math.max(dueAt, blocked) : dueAt;
+    };
     const rowKey = `chk:${input.ref}`;
     const existing = this.sql
       .exec<Record<string, SqlStorageValue>>(
@@ -1350,7 +1365,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           dueAt,
           rowKey,
         );
-        return dueAt;
+        return alarmTargetFor(dueAt);
       }
       this.sql.exec(`DELETE FROM repo_event_outbox WHERE row_key = ?`, rowKey);
     }
@@ -1379,7 +1394,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       dueAt,
       dueAt,
     );
-    return dueAt;
+    return alarmTargetFor(dueAt);
   }
 
   private sealCoalescingRowSync(row: RepoEventOutboxRow, lineage: string, now: number): void {
@@ -1450,7 +1465,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     actor?: string;
     now: number;
   }): boolean {
-    if (this.repoEventsMutedAt(input.now)) return false;
+    if (this.isInternalLineage()) return false;
+    const restoredMuted = this.repoEventsMutedAt("restored", input.now);
+    const checkpointMuted = this.repoEventsMutedAt("checkpoint", input.now);
+    if (restoredMuted && checkpointMuted) return false;
+    let sealedOpenCheckpoint = false;
     const openCheckpoint = this.sql
       .exec<Record<string, SqlStorageValue>>(
         `SELECT * FROM repo_event_outbox WHERE row_key = ? AND status = 'coalescing' LIMIT 1`,
@@ -1460,10 +1479,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (openCheckpoint) {
       try {
         this.sealCoalescingRowSync(openCheckpoint, input.lineage, input.now);
+        sealedOpenCheckpoint = true;
       } catch {
         this.sql.exec(`DELETE FROM repo_event_outbox WHERE row_key = ?`, openCheckpoint.row_key);
       }
     }
+    if (restoredMuted) return sealedOpenCheckpoint;
     const seq = this.nextRepoEventSeqSync();
     const eventId = buildRepoRestoredEventId(input.lineage, seq, input.commit);
     const data: Omit<RepoRestoredEventData, "repoId"> = {
@@ -1515,6 +1536,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           return { hadError: false };
         }
         const flushNow = Math.max(now, Date.now());
+        if (this.repoEventsHandoffBlockedUntil(flushNow) !== null) {
+          // Leave due coalescing rows open and defer ready batches until the lineage-wide missing-method window elapses.
+          break;
+        }
         const batch: Array<{ rowKey: string; attempts: number; openedAt: number; event: SealedRepoEvent }> = [];
         this.ctx.storage.transactionSync(() => {
           const dueCoalescing = this.sql
@@ -1576,11 +1601,18 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             for (const item of batch) {
               this.sql.exec(`DELETE FROM repo_event_outbox WHERE row_key = ?`, item.rowKey);
             }
+            this.ctx.storage.kv.delete(REPO_EVENTS_HANDOFF_BLOCKED_UNTIL_KEY);
             if (res && typeof res === "object" && res.subscribed) {
-              if (!res.subscribed.checkpoint && !res.subscribed.restored) {
-                this.ctx.storage.kv.put(REPO_EVENTS_OFF_UNTIL_KEY, Date.now() + this.repoEventsNoSubscriberTtlMs());
+              const offUntil = Date.now() + this.repoEventsNoSubscriberTtlMs();
+              if (res.subscribed.checkpoint) {
+                this.ctx.storage.kv.delete(REPO_EVENTS_OFF_CHECKPOINT_KEY);
               } else {
-                this.ctx.storage.kv.delete(REPO_EVENTS_OFF_UNTIL_KEY);
+                this.ctx.storage.kv.put(REPO_EVENTS_OFF_CHECKPOINT_KEY, offUntil);
+              }
+              if (res.subscribed.restored) {
+                this.ctx.storage.kv.delete(REPO_EVENTS_OFF_RESTORED_KEY);
+              } else {
+                this.ctx.storage.kv.put(REPO_EVENTS_OFF_RESTORED_KEY, offUntil);
               }
             }
           });
@@ -1591,6 +1623,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             const maxAgeMs = this.repoEventMissingMethodMaxAgeMs();
             const retryDelayMs = this.repoEventMissingMethodRetryMs();
             this.ctx.storage.transactionSync(() => {
+              let deferredAny = false;
+              const retryAt = errNow + retryDelayMs;
               for (const item of batch) {
                 if (errNow - item.openedAt >= maxAgeMs) {
                   this.sql.exec(`DELETE FROM repo_event_outbox WHERE row_key = ?`, item.rowKey);
@@ -1609,24 +1643,32 @@ export class CamelfsLineageDO extends DurableObject<Env> {
                     `repo event ${item.event.eventType} ${item.event.eventId} dropped after ${Math.round((errNow - item.openedAt) / 1000)}s (TenantDO missing emitRepoEvents)`,
                   );
                 } else {
+                  deferredAny = true;
                   // Undo the claim attempt increment so deferred TenantDO rollout skew does not burn the 12-attempt budget.
-                  const retryAt = errNow + retryDelayMs;
                   this.sql.exec(
                     `UPDATE repo_event_outbox SET attempts = ?, next_attempt_at = ? WHERE row_key = ?`,
                     item.attempts,
                     retryAt,
                     item.rowKey,
                   );
-                  console.warn(JSON.stringify({
-                    event: "repo_event_handoff_deferred",
-                    reason: "missing_rpc_method",
-                    tenantId: meta.tenant_id,
-                    lineage: meta.lineage,
-                    eventId: item.event.eventId,
-                    eventType: item.event.eventType,
-                    retryAt,
-                  }));
                 }
+              }
+              if (deferredAny) {
+                // Defer every ready row on this lineage and record a lineage-wide cooldown so backlogged rows never amplify RPC traffic.
+                this.sql.exec(
+                  `UPDATE repo_event_outbox SET next_attempt_at = ? WHERE status = 'ready' AND next_attempt_at < ?`,
+                  retryAt,
+                  retryAt,
+                );
+                this.ctx.storage.kv.put(REPO_EVENTS_HANDOFF_BLOCKED_UNTIL_KEY, retryAt);
+                console.warn(JSON.stringify({
+                  event: "repo_event_handoff_deferred",
+                  reason: "missing_rpc_method",
+                  tenantId: meta.tenant_id,
+                  lineage: meta.lineage,
+                  batchSize: batch.length,
+                  retryAt,
+                }));
               }
             });
             break;
@@ -2394,7 +2436,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       this.ctx.storage.kv.delete(GC_LINEAGE_NOTED_KEY);
       this.ctx.storage.kv.delete(GC_BACKFILL_KEY);
       this.ctx.storage.kv.delete(REPO_EVENTS_MODE_KEY);
-      this.ctx.storage.kv.delete(REPO_EVENTS_OFF_UNTIL_KEY);
+      this.ctx.storage.kv.delete(REPO_EVENTS_OFF_CHECKPOINT_KEY);
+      this.ctx.storage.kv.delete(REPO_EVENTS_OFF_RESTORED_KEY);
+      this.ctx.storage.kv.delete("repo_events_off_until");
+      this.ctx.storage.kv.delete(REPO_EVENTS_HANDOFF_BLOCKED_UNTIL_KEY);
     });
     this.treeCache.clear();
     this.treeCacheBytes = 0;
@@ -3249,8 +3294,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
     const latestRef = this.getRefRow(refName)!;
     const entries = await this.getTreeFast(latestRef.tree_hash);
-    const oldPaths = new Set(entries.map((e) => e.path));
     const treeMap = new Map<string, TreeEntry>(entries.map((e) => [e.path, e]));
+    const needChangeCounts = !req.suppressEvent && !this.repoEventsMutedAt("checkpoint", now);
+    const hadBefore = needChangeCounts ? new Map<string, boolean>() : null;
+    const trackBefore = (path: string) => {
+      if (hadBefore && !hadBefore.has(path)) hadBefore.set(path, treeMap.has(path));
+    };
 
     const vmOps: WorkspaceFileOp[] = [];
     const changedSet = new Set<string>();
@@ -3261,6 +3310,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       const to = normalizeRelPath(mv.to, false);
       const src = treeMap.get(from);
       if (!src) throw new ApiError(404, "not_found", `move source "${from}" does not exist`);
+      trackBefore(from);
+      trackBefore(to);
       treeMap.delete(from);
       treeMap.set(to, { ...src, path: to });
       changedSet.add(from);
@@ -3270,6 +3321,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
     for (const d of req.deletes ?? []) {
       const norm = normalizeRelPath(d, false);
+      trackBefore(norm);
       treeMap.delete(norm);
       changedSet.add(norm);
       vmOps.push({ kind: "delete", path: norm });
@@ -3297,6 +3349,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
     const blobHashes = await Promise.all(preparedPuts.map((item) => item.data ? hashObject("blob", item.data) : item.blob));
     preparedPuts.forEach((item, idx) => {
+      trackBefore(item.norm);
       treeMap.set(item.norm, {
         path: item.norm,
         type: "file",
@@ -3313,12 +3366,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
     const newTreeEntries = [...treeMap.values()];
     const changes: RepoFileChangeCounts = { added: 0, modified: 0, deleted: 0 };
-    for (const p of changedSet) {
-      const had = oldPaths.has(p);
-      const has = treeMap.has(p);
-      if (!had && has) changes.added++;
-      else if (had && !has) changes.deleted++;
-      else if (had && has) changes.modified++;
+    if (hadBefore) {
+      for (const p of changedSet) {
+        const had = hadBefore.get(p) ?? false;
+        const has = treeMap.has(p);
+        if (!had && has) changes.added++;
+        else if (had && !has) changes.deleted++;
+        else if (had && has) changes.modified++;
+      }
     }
     // Refused before anything is written: the ref keeps its head.
     assertMountableTree(newTreeEntries);
@@ -3853,13 +3908,16 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       committed = true;
       if (reservations.length) await tenant.finishAbuseStorageWrites(reservations);
       if (restoreEventRecorded) {
-        await this.armAlarmNoLaterThan(Date.now()).catch((err) => {
+        const blocked = this.repoEventsHandoffBlockedUntil(Date.now());
+        await this.armAlarmNoLaterThan(blocked ?? Date.now()).catch((err) => {
           console.warn("camelfs: arm repo event alarm failed", err instanceof Error ? err.message : String(err));
         });
-      }
-      this.triggerAsyncOutboxFlush();
-      if (restoreEventRecorded) {
-        this.ctx.waitUntil(this.flushDueRepoEvents().catch(() => {}));
+        this.triggerAsyncOutboxFlush();
+        if (blocked === null) {
+          this.ctx.waitUntil(this.flushDueRepoEvents().catch(() => {}));
+        }
+      } else {
+        this.triggerAsyncOutboxFlush();
       }
       return { commit: newCommit, tree: targetObj.tree };
     } finally {
@@ -4201,7 +4259,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   /** Daemon call scoped to a VM: a 410 vm_lost marks the row lost before the error propagates. */
-  private async vmDaemon<T>(vmId: string, path: string, payload: unknown): Promise<T> {
+  protected async vmDaemon<T>(vmId: string, path: string, payload: unknown): Promise<T> {
     try {
       return await callContainerDaemon<T>(this.env, vmId, path, "POST", payload);
     } catch (err) {
@@ -4223,7 +4281,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
   }
 
-  private async stopVmContainer(
+  protected async stopVmContainer(
     vmId: string,
     mode: "destroy" | "unmount_and_destroy" | "strict" | "strict_tolerate_unavailable",
     logLabel: string,
@@ -4874,7 +4932,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
    * answers JSON, which is read the same; a container DO from before proxyBytes (a deferred code update) fails the
    * call, and the chunk is asked for again as JSON. Either is remembered per VM and logged once.
    */
-  private async collectDeltaChunk(vmId: string, afterPath: string): Promise<ContainerDeltaResponse> {
+  protected async collectDeltaChunk(vmId: string, afterPath: string): Promise<ContainerDeltaResponse> {
     const payload = { vmId, twoPhase: true, afterPath, ...DELTA_COLLECT_OPTIONS };
     if (!this.binaryDeltaUnsupported.has(vmId)) {
       try {
@@ -5136,6 +5194,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     author: string,
     message: string,
     updates: TreeUpdate[],
+    now = Date.now(),
   ): Promise<{
     changed: boolean;
     commit: string;
@@ -5148,10 +5207,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     commitBytes: Uint8Array;
   } | null> {
     const entries = await this.getTreeFast(baseTreeHash);
-    const oldPaths = new Set(entries.map((e) => e.path));
     const treeMap = new Map<string, TreeEntry>(entries.map((e) => [e.path, e]));
+    const needChangeCounts = !this.repoEventsMutedAt("checkpoint", now);
+    const hadBefore = needChangeCounts ? new Map<string, boolean>() : null;
     const changed = new Set<string>();
     for (const u of updates) {
+      if (hadBefore && !hadBefore.has(u.path)) {
+        hadBefore.set(u.path, treeMap.has(u.path));
+      }
       if (u.entry === null) {
         if (treeMap.delete(u.path)) changed.add(u.path);
         continue;
@@ -5164,18 +5227,20 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (changed.size === 0) return null;
     const changes: RepoFileChangeCounts = { added: 0, modified: 0, deleted: 0 };
-    for (const p of changed) {
-      const had = oldPaths.has(p);
-      const has = treeMap.has(p);
-      if (!had && has) changes.added++;
-      else if (had && !has) changes.deleted++;
-      else if (had && has) changes.modified++;
+    if (hadBefore) {
+      for (const p of changed) {
+        const had = hadBefore.get(p) ?? false;
+        const has = treeMap.has(p);
+        if (!had && has) changes.added++;
+        else if (had && !has) changes.deleted++;
+        else if (had && has) changes.modified++;
+      }
     }
     const treeEntries = [...treeMap.values()];
     assertMountableTree(treeEntries);
     const treeBytes = encodeTreeBytes(treeEntries);
     const tree = await hashObject("tree", treeBytes);
-    const commitObj: CommitObject = { tree, parents: [baseCommit], author, message, createdAt: Date.now() };
+    const commitObj: CommitObject = { tree, parents: [baseCommit], author, message, createdAt: now };
     const commitBytes = encodeCommitBytes(commitObj);
     const commit = await hashObject("commit", commitBytes);
     return { changed: true, commit, tree, filesChanged: [...changed].sort(), changes, treeEntries, treeBytes, commitObj, commitBytes };

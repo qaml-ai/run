@@ -25,8 +25,8 @@ export const REPO_CHECKPOINT_COALESCE_MS = 5_000;
 /** Maximum age from the first commit in an open window before a burst flushes anyway. */
 export const REPO_CHECKPOINT_COALESCE_MAX_WAIT_MS = 10_000;
 
-/** Source-side cooldown when TenantDO reports zero `repo.checkpoint`/`repo.restored` subscribers. */
-export const REPO_EVENTS_NO_SUBSCRIBER_TTL_MS = 10 * 60_000;
+/** Source-side cooldown when TenantDO reports zero `repo.checkpoint` or `repo.restored` subscribers. */
+export const REPO_EVENTS_NO_SUBSCRIBER_TTL_MS = 2 * 60_000;
 /** Retry interval when TenantDO is on an older release lacking `emitRepoEvents` (deferred DO update). */
 export const REPO_EVENT_MISSING_METHOD_RETRY_MS = 60_000;
 /** Maximum age an unhanded event waits across missing-method retries before being dropped with a critical signal. */
