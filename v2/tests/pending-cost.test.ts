@@ -195,9 +195,9 @@ test("OpenRouter calls bill reported cost with costSource recorded and cron-warm
   assert.equal(estRun.usage.costUsd, 0.6);
   assert.equal(estRun.usage.costSource, "estimate");
   const rows = await ledger(orTenant.apiKey);
-  assert.equal(rows.find((r) => r.refId === reportedRun.id)?.costSource, "openrouter");
-  assert.equal(Math.abs(rows.find((r) => r.refId === reportedRun.id)!.amountUsd), 0.59);
-  assert.equal(rows.find((r) => r.refId === estRun.id)?.costSource, "estimate");
+  assert.equal(rows.find((r) => r.refId === `srun:${reportedRun.id}`)?.costSource, "openrouter");
+  assert.equal(Math.abs(rows.find((r) => r.refId === `srun:${reportedRun.id}`)!.amountUsd), 0.59);
+  assert.equal(rows.find((r) => r.refId === `srun:${estRun.id}`)?.costSource, "estimate");
 
   // Durable AgentDO run with OpenRouter reported cost records costSource: "openrouter".
   const camel = new CamelRun({ baseUrl: origin, apiKey: orTenant.apiKey });
@@ -206,7 +206,7 @@ test("OpenRouter calls bill reported cost with costSource recorded and cron-warm
   assert.equal(agentRun.status, "completed", JSON.stringify(agentRun.error));
   assert.equal(agentRun.usage?.costUsd, 0.59);
   assert.equal(agentRun.usage?.costSource, "openrouter");
-  const agentRow = await waitFor("durable agent ledger", async () => (await ledger(orTenant.apiKey)).find((r) => r.refId === agentRun.id));
+  const agentRow = await waitFor("durable agent ledger", async () => (await ledger(orTenant.apiKey)).find((r) => r.refId === `run:${agentRun.id}`));
   assert.equal(agentRow.costSource, "openrouter");
 });
 

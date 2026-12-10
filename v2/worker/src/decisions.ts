@@ -759,7 +759,6 @@ async function runDecisionBackend<T>(params: {
   const { instructions, userContent, outputSchema } = params.llmInput();
   let rawText = "";
   let doneUsage: DecisionItemUsage | undefined;
-  let pendingOwed = false;
   for await (const chunk of streamPiModel({
     env,
     tenantId,
@@ -779,7 +778,6 @@ async function runDecisionBackend<T>(params: {
     } else if (chunk.type === "metered" || chunk.type === "done") {
       // MONEY: `metered` is a billed failed response (#1441); `done` is the terminal message.
       if ((chunk.costPending || chunk.costUnknown) && !isByok) {
-        pendingOwed = true;
         await owePendingModelCost(env, tenantId, {
           refId: `cost:dec:${randomId("d", 8)}`,
           model: `${chunk.message.provider}/${chunk.message.model}`,
@@ -800,16 +798,8 @@ async function runDecisionBackend<T>(params: {
     }
   }
 
-  const fallback = (): DecisionItemUsage => {
-    const concrete = concreteModelId(model, env);
-    return {
-      ...est,
-      cacheReadTokens: 0,
-      costUsd: pendingOwed ? 0 : estimatePiCostUsd(concrete, est.inputTokens, est.outputTokens),
-      ...(!pendingOwed && concrete.startsWith("openrouter/") ? { costSource: "estimate" as const } : {}),
-    };
-  };
-  return { ...params.onLlm(parseJsonObject(rawText)), ...(doneUsage ?? fallback()) };
+  if (!doneUsage) throw new ApiError(502, "model_error", "Decision model stream ended without a completion event");
+  return { ...params.onLlm(parseJsonObject(rawText)), ...doneUsage };
 }
 
 async function evaluateStructuredItem(params: {
