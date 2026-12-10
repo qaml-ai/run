@@ -28,7 +28,7 @@ import {
   verifyAdminHeader,
 } from "./auth.ts";
 import { recordCamelRunAnalytics } from "./analytics.ts";
-import { CamelFsClient, useCloudflareCamelfsBackend } from "./camelfs.ts";
+import { CamelFsClient } from "./camelfs.ts";
 import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { registerVaultResealRoute } from "./vault-reseal-routes.ts";
@@ -52,7 +52,6 @@ import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { API_ERROR_CODES, apiError, logEvent, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { readRunArtifact } from "./lib/run-artifacts.ts";
-import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerSwarmRoutes } from "./swarm/routes.ts";
@@ -228,7 +227,6 @@ import {
   createWebhookRecord,
   deleteWebhookRecord,
   listWebhookRecords,
-  parseWebhookEvents,
   sendWebhookTest,
   updateWebhookRecord,
   processEventsQueueBatch,
@@ -2386,8 +2384,6 @@ app.post("/v2/webhooks", tenantRoute(async (c, auth) => {
     events?: unknown;
     secret?: string;
   };
-  assertSafeWebhookUrl(body.url, c.env);
-  body.events = parseWebhookEvents(body.events);
   // An identical create (same URL and events) returns the existing endpoint with 200 instead of adding one: a retry
   // after a lost 201 must not double every delivery. A Durable Object still on older code sends no `created`.
   const { created, ...hook } = await createWebhookRecord(c.env, auth.tenantId, body);

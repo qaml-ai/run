@@ -18,6 +18,7 @@ import {
 } from "./hosted-mcp-agent-config.ts";
 import { followSwarmTask, registerSwarmTools, SWARM_MCP_INSTRUCTIONS } from "./hosted-mcp-swarm.ts";
 import { registerAccountTools } from "./hosted-mcp-account.ts";
+import { registerIntegrationTools } from "./hosted-mcp-integrations.ts";
 import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
 import { EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
 import { registerMemoryTools } from "./hosted-mcp-memory.ts";
@@ -1404,6 +1405,9 @@ export function createTenantMcpServer(
 
   // ---- CamelFS repos, swarm list/delete, and agent maintenance (hosted-mcp-repos.ts) ----
   registerReposSwarmsAgentTools({ env, auth, tenantStub, cfs, register: register as never });
+
+  // ---- Channels and webhooks (hosted-mcp-integrations.ts) ----
+  registerIntegrationTools({ env, auth, tenantStub, publicOrigin, register: register as never });
 
   registerAgent("get_history", "Get agent history",
     "Read an agent's conversation messages (role, text, tool calls, tool results).",

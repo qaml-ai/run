@@ -58,7 +58,8 @@ export async function createWebhookRecord(
   input: { url: string; events?: unknown; secret?: unknown },
 ): Promise<WebhookCreateResult> {
   assertSafeWebhookUrl(input.url, env);
-  return getTenantStub(env, tenantId).createWebhook(input);
+  const events = parseWebhookEvents(input.events);
+  return getTenantStub(env, tenantId).createWebhook({ ...input, events });
 }
 
 export async function listWebhookRecords(env: Env, tenantId: string): Promise<WebhookView[]> {
