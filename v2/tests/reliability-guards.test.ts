@@ -58,7 +58,6 @@ const RAW_FETCH_ALLOWLIST: Record<string, number> = {
   "browser-session/page-helper.ts": 1,
   "camelfs/container-do.ts": 3,
   "lib/cdp.ts": 1,
-  "media.ts": 3,
   "ops-api.ts": 1,
   "pi/models.ts": 1,
   "signup-guard.ts": 1,

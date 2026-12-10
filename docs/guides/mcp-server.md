@@ -146,3 +146,16 @@ Connect to the tenant Hosted MCP server at `/mcp` or `/v2/mcp` with an API key (
   - `configure_agent` patches any configuration field (including `githubRepos`, `sandbox`, `network`, stores, and `verify`) or performs idle compare-and-swap updates via `expectedModel` / `expectedSpendLimitUsd`, returning the same redacted view as `GET /v2/agents/:idOrKey` (`get_agent`).
 - **Agent listings (`list_agents`, `definition_agents`)**: accept `order: "id" | "recent"`, keep `failures24h`, and return bounded valid JSON (<= 40 KB) with adjusted `nextCursor` pagination.
 - **Credentials & approvals over OAuth**: native `credentials` attachments are API-key-only (`credential:read`/`credential:write`) and rejected (`403`) on OAuth sessions and OAuth agents created from credential-bearing definitions; `githubRepos[].credential` follows tenant OAuth credential policy (`oauthGrantMayUseCredentials`). Tenant-wide OAuth grants and tenant API keys count as trusted responders on `answer_input` (matching per-agent MCP).
+
+## Hosted MCP tools for voice calls, media, presets and utilities
+
+The tenant Hosted MCP server (`/mcp` and `/v2/mcp`) also exposes resource-grouped tools for voice calls, media/audio/images/SVG, built-in presets, and stateless utilities (`hosted-mcp-media.ts`). All replies are bounded to 40 KB of valid UTF-8 JSON with pagination and metadata fields first, and media generation/upload/rendering tools return `mediaId` and signed `/v2/images/:id` or `/v2/media/:id` URLs rather than inline base64 blobs.
+
+- `voice_calls_read` (`voice:read` or `agent:read`, `readOnlyHint: true`): `list` (cursor-paginated, optional `state: "live" | "ended"`) and `get`.
+- `voice_calls_write` (`voice:write` or `agent:run`, `create` also requires `agent:run`; `destructiveHint: true`): `create` (accepts agent key or `agt_...` id), `update`, `end` (requires `confirm: true`), and `transcript`.
+- `media_read` (`media:read`, `repo:read`, `agent:read`, or `mcp` for `get_media`; full tenant `*` key or OAuth for `search_voices` and `moderate_image`; `readOnlyHint: true`): `get_media` (`img_*` and `tts_*` metadata and URL), `search_voices` (`elevenlabs`, `openai`, `grok`, `gemini` with cursor paging), and `moderate_image` (by `mediaId` or base64 PNG/JPEG).
+- `media_write` (`*` or OAuth; `destructiveHint: true`): `transcribe` (base64 audio or `tts_*` `mediaId`), `speech` (returns `mediaId` and signed `/v2/media/tts_*` URL), `generate_image` (supports `{ mediaId }` reference edits), `upload_media`, `render_svg` (stores PNG in `MEDIA_BUCKET` and returns signed URL), and `delete_media` (requires `confirm: true`).
+- `utilities_read` (`agent:read` for `list_presets` and `get_preset`; `agent:read` or `agent:write` for `translate_dockerfile`; `readOnlyHint: true`): `list_presets`, `get_preset`, and `translate_dockerfile`.
+- `utilities_run` (`agent:run`): `run_stateless` (inline custom webhook tools disallow plaintext `headers` over MCP) and `classify_decision` (legacy, structured, and batch modes).
+
+All money-costing operations (`voice_calls_write.create`, `media_write.speech`, `media_write.transcribe`, `media_write.generate_image`, `utilities_run.run_stateless`, `utilities_run.classify_decision`) share the exact REST balance, monthly cap, and settlement guards (`402 insufficient_credits` / `monthly_cap_exceeded`).

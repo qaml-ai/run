@@ -1,31 +1,24 @@
 import { createHmac } from "node:crypto";
 import type { Context } from "hono";
-import { assertAgentAccess, assertScope, assertTenantScope, authenticateRequest, verifyAdminHeader } from "./auth.ts";
+import { assertScope, assertTenantScope, authenticateRequest, verifyAdminHeader } from "./auth.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
-import { ApiError, type AuthContext, type Env } from "./types.ts";
+import { ApiError, type Env } from "./types.ts";
 import { equalVoiceSecret, getVoiceCallStub } from "./voice-call-do.ts";
 import {
   elevenlabsCalls,
   VOICE_ELEVENLABS_INDEX_DO_NAME,
   type ElevenLabsPostCall,
 } from "./voice/elevenlabs.ts";
-import { voiceSchemas, type VoiceCallInput } from "./voice/schema.ts";
+import {
+  createVoiceCall,
+  endVoiceCall,
+  getVoiceCall,
+  listVoiceCalls,
+  recordVoiceCallTranscript,
+  updateVoiceCall,
+} from "./voice-service.ts";
 
 const NO_STORE = { "Cache-Control": "no-store" };
-
-function parseSchema<T>(
-  schema: {
-    safeParse(value: unknown):
-      | { success: true; data: T }
-      | { success: false; error: { issues: Array<{ path: PropertyKey[]; message: string }> } };
-  },
-  value: unknown,
-): T {
-  const result = schema.safeParse(value);
-  if (result.success) return result.data;
-  const issue = result.error.issues[0];
-  throw new ApiError(400, "invalid_request", `${issue?.path.join(".") || "body"}: ${issue?.message ?? "Invalid request"}`);
-}
 
 async function readJsonBody(req: Request, maxBytes = 64 * 1024, allowEmpty = true): Promise<unknown> {
   const buf = await req.arrayBuffer();
@@ -48,109 +41,60 @@ export async function handleCreateVoiceCall(c: Context<{ Bindings: Env }>): Prom
     throw new ApiError(403, "forbidden", "Repository-scoped tokens cannot access voice endpoints");
   }
   const raw = await readJsonBody(c.req.raw, 512 * 1024, false);
-  const options = parseSchema(voiceSchemas().VoiceCallInput, raw);
-
-  assertScope(auth, "agent:run");
-  const tenantStub = getTenantStub(c.env, auth.tenantId);
-  const agentRow = await tenantStub.resolveAgent(options.agent);
-  if (!agentRow) {
-    throw new ApiError(404, "agent_not_found", `Unknown agent: ${options.agent}`);
-  }
-  assertAgentAccess(auth, agentRow.id, "run");
-
-  if (auth.kind === "agent") {
-    if (options.keyScope !== undefined) {
-      throw new ApiError(403, "forbidden", "A tenant credential is required to override voice call keyScope");
-    }
-    if (options.subject !== undefined) {
-      throw new ApiError(403, "forbidden", "A tenant credential is required to set the voice call subject");
-    }
-  } else if (options.subject === undefined) {
-    throw new ApiError(400, "invalid_request", "subject: subject is required");
-  }
-
-  const agentKeyScope = agentRow.keyScope?.trim() || undefined;
-  const effectiveKeyScope = auth.kind === "agent" ? agentKeyScope : (options.keyScope ?? agentKeyScope);
-  const effectiveOptions: VoiceCallInput = {
-    ...options,
-    subject: options.subject ?? `agent:${agentRow.id}`,
-    ...(effectiveKeyScope !== undefined ? { keyScope: effectiveKeyScope } : {}),
-  };
-
-  const id = "vc_" + crypto.randomUUID().replaceAll("-", "").slice(0, 24);
-  const origin = new URL(c.req.url).origin;
-  const created = await getVoiceCallStub(c.env, id).createCall({
-    id,
-    tenant: auth.tenantId,
-    v2AgentId: agentRow.id,
-    options: effectiveOptions,
-    origin,
-    trustedActor: auth.kind !== "agent",
-  });
+  const { onceSecret, ...callCreated } = await createVoiceCall(c.env, auth, raw, new URL(c.req.url).origin);
 
   const headers: Record<string, string> = { ...NO_STORE };
-  if (created.onceSecret && c.req.header("idempotency-key")) {
+  if (onceSecret && c.req.header("idempotency-key")) {
     headers["Idempotency-Secret"] = "once";
   }
-  return c.json({ ...created.call, connect: created.connect }, 201, headers);
+  return c.json(callCreated, 201, headers);
 }
 
 export async function handleListVoiceCalls(c: Context<{ Bindings: Env }>): Promise<Response> {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth, ["voice:read", "agent:read"]);
-  const stateParam = c.req.query("state");
-  if (stateParam !== undefined && stateParam !== "live" && stateParam !== "ended") {
-    throw new ApiError(400, "invalid_request", "state must be live or ended");
-  }
-  const limit = Math.trunc(Math.min(100, Math.max(1, Number(c.req.query("limit")) || 50)));
-  const ids = await getTenantStub(c.env, auth.tenantId).listVoiceCallIds({
-    state: stateParam ?? null,
-    limit,
+  const { calls } = await listVoiceCalls(c.env, auth, {
+    state: c.req.query("state"),
+    limit: Number(c.req.query("limit")) || 50,
   });
-  const calls = await Promise.all(ids.map((id) => getVoiceCallStub(c.env, id).getCall(auth.tenantId)));
   return c.json({ calls, next: null }, 200, NO_STORE);
-}
-
-function scopedAgentId(auth: AuthContext): string | undefined {
-  return auth.kind === "agent" ? (auth.agentId ?? "") : undefined;
 }
 
 export async function handleGetVoiceCall(c: Context<{ Bindings: Env }>): Promise<Response> {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertScope(auth, ["voice:read", "agent:read"]);
-  const id = c.req.param("id") ?? "";
-  if (!id.startsWith("vc_")) throw new ApiError(404, "voice_call_not_found", "Voice call not found");
-  const call = await getVoiceCallStub(c.env, id).getCall(auth.tenantId, scopedAgentId(auth));
+  const call = await getVoiceCall(c.env, auth, c.req.param("id") ?? "");
   return c.json(call, 200, NO_STORE);
 }
 
 export async function handleUpdateVoiceCall(c: Context<{ Bindings: Env }>): Promise<Response> {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertScope(auth, ["voice:write", "agent:run"]);
-  const id = c.req.param("id") ?? "";
-  if (!id.startsWith("vc_")) throw new ApiError(404, "voice_call_not_found", "Voice call not found");
-  const patch = parseSchema(voiceSchemas().VoiceCallUpdate, await readJsonBody(c.req.raw));
-  const call = await getVoiceCallStub(c.env, id).updateCall(auth.tenantId, patch, scopedAgentId(auth));
+  const call = await updateVoiceCall(c.env, auth, c.req.param("id") ?? "", await readJsonBody(c.req.raw));
   return c.json(call, 200, NO_STORE);
 }
 
 export async function handleEndVoiceCall(c: Context<{ Bindings: Env }>, withBody: boolean): Promise<Response> {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertScope(auth, ["voice:write", "agent:run"]);
-  const id = c.req.param("id") ?? "";
-  if (!id.startsWith("vc_")) throw new ApiError(404, "voice_call_not_found", "Voice call not found");
-  const input = withBody ? parseSchema(voiceSchemas().VoiceCallEndInput, await readJsonBody(c.req.raw)) : {};
-  const call = await getVoiceCallStub(c.env, id).endCall(auth.tenantId, input.reason ?? "requested", scopedAgentId(auth));
+  const call = await endVoiceCall(
+    c.env,
+    auth,
+    c.req.param("id") ?? "",
+    withBody ? await readJsonBody(c.req.raw) : undefined,
+  );
   return c.json(call, 200, NO_STORE);
 }
 
 export async function handleVoiceCallTranscript(c: Context<{ Bindings: Env }>): Promise<Response> {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertScope(auth, ["voice:write", "agent:run"]);
-  const id = c.req.param("id") ?? "";
-  if (!id.startsWith("vc_")) throw new ApiError(404, "voice_call_not_found", "Voice call not found");
-  const input = parseSchema(voiceSchemas().VoiceTranscriptInput, await readJsonBody(c.req.raw, 64 * 1024, false));
-  const out = await getVoiceCallStub(c.env, id).recordTranscript(auth.tenantId, input, scopedAgentId(auth));
+  const out = await recordVoiceCallTranscript(
+    c.env,
+    auth,
+    c.req.param("id") ?? "",
+    await readJsonBody(c.req.raw, 64 * 1024, false),
+  );
   return c.json(out, 202, NO_STORE);
 }
 
