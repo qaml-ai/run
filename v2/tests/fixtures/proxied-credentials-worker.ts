@@ -3,7 +3,8 @@
  * the platform a Miniflare run has no container for:
  *
  * - `POST /__sandbox/gateway`: a request as the sandbox makes it, sent through `CamelfsEgressGateway` (through
- *   `ctx.exports`, with the VM's props, exactly as the container's outbound intercept calls it).
+ *   `ctx.exports`, with the VM's props, exactly as the container's outbound intercept calls it). A WebSocket upgrade
+ *   is answered with one message exchanged over the socket the gateway handed back.
  * - `POST /__sandbox/env`: the variables the shell gets for the VM's bindings at `/mount` (`egressSecretsShellEnv`).
  * - `POST /__sandbox/channel-agent`: a channel delivery's agent upsert (`ensureChannelAgent`), without the delivery.
  * - `POST /__sandbox/init-agent`: an AgentDO `initAgent` call as a delegating parent makes it (inherited bindings).
@@ -48,6 +49,22 @@ async function echo(request: Request): Promise<Response> {
     for (let i = 0; i < pack.length; i++) pack[i] = (i * 2654435761) >>> 24;
     return new Response(pack, { headers: { "content-type": "application/x-git-upload-pack-result" } });
   }
+  if (url.pathname === "/zstd") {
+    // An answer labelled zstd (opaque bytes, sent as they are): its framing headers must reach the sandbox unmodified.
+    const bytes = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, ...new TextEncoder().encode(`opaque ${headers["x-key"] ?? ""}`)]);
+    return new Response(bytes, {
+      encodeBody: "manual",
+      headers: { "content-type": "application/json", "content-encoding": "zstd", "content-length": String(bytes.length), vary: "Accept-Encoding" },
+    } as ResponseInit);
+  }
+  if (url.pathname === "/ws") {
+    // A WebSocket upgrade: the upstream end answers each message with "echo:<message>".
+    const pair = new WebSocketPair();
+    const server = pair[1];
+    server.accept();
+    server.addEventListener("message", (e) => server.send(`echo:${String(e.data)}`));
+    return new Response(null, { status: 101, webSocket: pair[0] });
+  }
   if (url.pathname === "/chunked") {
     // No Content-Length (chunked, as HTTP/2 and compressed responses are), in two chunks that split the echo.
     const text = JSON.stringify({ headers, url: request.url, data: body });
@@ -67,6 +84,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (host === "down.proxied-example.com") throw new TypeError(`fetch failed: ${request.url}`);
   if (host.endsWith(".proxied-example.com") || host.endsWith(".proxied-example.net")) {
     const res = await echo(request);
+    if (res.webSocket) return res;
     // A tee: the original still streams in its own chunks.
     const bytes = new Uint8Array(await res.clone().arrayBuffer());
     upstream.at(-1)!.responseSha256 = await sha256Hex(bytes);
@@ -95,6 +113,16 @@ export default {
       const gateway = exports.CamelfsEgressGateway({ props: { allowedHosts: call.allowedHosts, secrets: { tenantId: call.tenantId, bindings: call.bindings } } });
       // The container gets redirects as they are (it follows them itself, each hop through the gateway again).
       const res = await gateway.fetch(new Request(call.request.url, { method: call.request.method ?? "GET", headers: call.request.headers ?? {}, body: call.request.body, redirect: "manual" }));
+      if (res.webSocket) {
+        // An upgrade: one message through the socket the sandbox got, to show it is the upstream's, untouched.
+        const ws = res.webSocket;
+        ws.accept();
+        const reply = new Promise<string>((resolve) => ws.addEventListener("message", (e) => resolve(String(e.data))));
+        ws.send("ping");
+        const message = await reply;
+        ws.close(1000, "done");
+        return Response.json({ status: res.status, headers: Object.fromEntries(res.headers), body: "", sha256: "", webSocket: true, message });
+      }
       const bytes = new Uint8Array(await res.arrayBuffer());
       const sha256 = await sha256Hex(bytes);
       return Response.json({ status: res.status, headers: Object.fromEntries(res.headers), body: new TextDecoder().decode(bytes), sha256 });

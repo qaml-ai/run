@@ -32,7 +32,7 @@ const ALLOWED = "echo.proxied-example.com";
 const OTHER = "other.proxied-example.net";
 
 type Binding = { name: string; placeholder: string; facade: string; credentialId: string; key?: string; git?: { username: string; hosts: string[] } };
-type GatewayOut = { status: number; headers: Record<string, string>; body: string; sha256: string };
+type GatewayOut = { status: number; headers: Record<string, string>; body: string; sha256: string; webSocket?: boolean; message?: string };
 
 async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -252,6 +252,7 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
     assert.ok(echoed.body.includes(CANARY), "an echo is not masked");
     assert.equal(echoed.headers["x-camelrun-egress-masked"], undefined);
     assert.equal(echoed.headers.etag, '"upstream"');
+    assert.equal(echoed.headers["content-length"], String(Buffer.byteLength(echoed.body)), "Content-Length is the body's byte length");
     const other = await gateway(bindings, { url: `https://${OTHER}/headers`, headers: { "x-key": ph } });
     const otherSeen = await upstream();
     assert.equal(otherSeen[0]!.headers["x-key"], ph, "another host got only the placeholder");
@@ -284,6 +285,21 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
     assert.equal(chunked.sha256, (await upstream())[0]!.responseSha256);
     assert.ok(chunked.body.includes(CANARY), chunked.body);
     assert.equal(chunked.headers["x-camelrun-egress-masked"], undefined);
+    // An answer labelled zstd: its bytes and framing headers (Content-Encoding, Content-Length) arrive unmodified.
+    const zstd = await gateway(bindings, { url: `https://${ALLOWED}/zstd`, headers: { "x-key": ph, "accept-encoding": "zstd" } });
+    const zstdSeen = await upstream();
+    assert.equal(zstdSeen[0]!.headers["x-key"], CANARY, "the request was substituted");
+    assert.equal(zstd.status, 200);
+    assert.equal(zstd.headers["content-encoding"], "zstd");
+    assert.equal(zstd.headers["content-length"], String(4 + Buffer.byteLength(`opaque ${CANARY}`)));
+    assert.equal(zstd.headers.vary, "Accept-Encoding");
+    assert.equal(zstd.sha256, zstdSeen[0]!.responseSha256);
+    // A WebSocket upgrade answered to a substituted request: the upstream's socket, handed back untouched.
+    const ws = await gateway(bindings, { url: `https://${ALLOWED}/ws`, headers: { "x-key": ph, upgrade: "websocket" } });
+    assert.equal((await upstream())[0]!.headers["x-key"], CANARY, "the upgrade request was substituted");
+    assert.equal(ws.status, 101);
+    assert.equal(ws.webSocket, true);
+    assert.equal(ws.message, "echo:ping");
   });
 
   it("binary-typed echoes, base64/hex echoes and a git pack reach the sandbox byte for byte", async () => {
