@@ -34,6 +34,9 @@ code) and tap **Start**: you are now the bot's owner, and only your messages rea
 - Photos, documents, voice notes and videos up to 20 MB are saved to the agent's workspace under `channel-files/`.
 - Telegram allows about one message a second per chat and 20 a minute per group; camelRun queues to stay under that and
   waits out any `retry_after`.
+- A disabled channel (`PATCH {"status": "disabled"}`, a revoked token, or its agent deleted) still answers Telegram's
+  webhook with `200`, so Telegram doesn't retry, but drops the updates (event log: `inbound` `dropped`,
+  `channel_disabled`) and makes no calls to Telegram, as a disabled Slack channel does (below).
 
 ## Slack (your own app, one workspace)
 
@@ -78,7 +81,8 @@ How it behaves:
 - A disabled channel (whatever the reason, including `PATCH {"status": "disabled"}`) takes in no work: Slack's requests are
   still verified and answered `200`, but messages and button presses are dropped (the event log shows `inbound`
   `dropped`, `channel_disabled`) and start no runs. A run already working when it was turned off finishes, but stops
-  posting progress (no stream, status line or reaction); its reply waits and goes out when the channel is turned back on.
+  posting progress (no stream, status line or reaction; its :eyes: stays); its reply waits and goes out when the
+  channel is turned back on. Messages taken in but not yet started when it was turned off are dropped, not kept.
 
 The scopes: `app_mentions:read`, `chat:write`, `im:history`, `im:read`, `im:write`, `mpim:history`, `mpim:read`,
 `channels:history`, `channels:read`, `groups:history`, `groups:read`, `files:read`, `files:write`, `reactions:write`,
