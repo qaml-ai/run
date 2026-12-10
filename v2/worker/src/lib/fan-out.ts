@@ -16,10 +16,11 @@
  *   and `web_fetch`. In dogfood-1 (2026-12-10) a fan_out whose items had to run commands failed 3 of 3 on the old
  *   web-only default ("no terminal or shell tool is available"). A shell costs nothing until it is used: a worker's VM
  *   boots on its first command (or as the model streams a `bash` call), never at run start (swarm workers skip the run
- *   prewarm, pi/engine-extensions.ts `vmPrewarmAllowed`), VM credit is checked and VM time billed per command, so a
- *   worker that only searches the web boots no VM. What it does add at run start: its own empty workspace repository
- *   (one camelFS lineage, created in the background and deleted with the worker), and the bash and file tools'
- *   definitions in each model call (about 5 KB, roughly 1,500 input tokens, mostly cached after the first call).
+ *   prewarm, pi/engine-extensions.ts `vmPrewarmAllowed`), and its workspace repository is created then too, not at
+ *   run start (`provisionRepoEarly`). Funding is checked at swarm and run admission as for every preset, and VM time
+ *   is billed per command (`recordVmBillableMs`, counted in the worker's cost and spend limits), so a worker that only
+ *   searches the web boots no VM, creates no repository and pays no VM time. What it does add: the bash and file
+ *   tools' definitions in each model call (about 5 KB, roughly 1,500 input tokens, mostly cached after the first).
  *   `camelrun/research` stays for web-only lists that want neither.
  *   A shell worker gets no more than any agent with `bash` on the account: no stored credential (a fan_out worker
  *   inherits none and names none), the account's default sandbox egress, and its own throwaway workspace, so it has
@@ -78,6 +79,10 @@ export const FAN_OUT_PRESETS: Readonly<Record<string, FanOutPreset>> = {
 };
 export const FAN_OUT_DEFAULT_PRESET = "camelrun/shell";
 
+/** A preset by exact slug: own keys only, so "toString" or "__proto__" is unknown, not an Object.prototype member. */
+const ownPreset = (slug: string): FanOutPreset | undefined =>
+  Object.hasOwn(FAN_OUT_PRESETS, slug) ? FAN_OUT_PRESETS[slug] : undefined;
+
 /**
  * For a fan_out swarm whose preset has no shell (`metadata.preset`, set by `fanOutSwarmInput`): one line saying so and
  * naming `camelrun/shell`, so an item that answers "I cannot run commands" is explained in the task's status instead
@@ -85,14 +90,14 @@ export const FAN_OUT_DEFAULT_PRESET = "camelrun/shell";
  */
 export function fanOutWorkerNote(metadata: Record<string, unknown> | null | undefined): string | undefined {
   if (metadata?.source !== "fan_out" || typeof metadata.preset !== "string") return undefined;
-  const preset = FAN_OUT_PRESETS[metadata.preset];
+  const preset = ownPreset(metadata.preset);
   if (!preset || preset.builtins.includes("bash")) return undefined;
-  return `${preset.slug} workers have no shell: an item that had to run commands could not. Run those items again with fan_out preset "camelrun/shell".`;
+  return `${preset.slug} workers have no shell and cannot run commands; if an item needs one, run it again with fan_out preset "camelrun/shell".`;
 }
 
 export function getFanOutPreset(raw: string): FanOutPreset {
   const slug = raw.trim();
-  const preset = FAN_OUT_PRESETS[slug] ?? FAN_OUT_PRESETS[`camelrun/${slug}`];
+  const preset = ownPreset(slug) ?? ownPreset(`camelrun/${slug}`);
   if (preset) return preset;
   if (slug === "camelrun/coder" || slug === "coder") {
     throw apiError("preset_unsupported", "fan_out does not run the coder preset yet (each worker would need its own clone and branch); use preset camelrun/shell to run commands per item, delegate_task for one coding task that becomes a pull request, or a definition of your own");

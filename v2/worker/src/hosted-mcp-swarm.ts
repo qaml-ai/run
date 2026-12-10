@@ -172,7 +172,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       prompt: z.string().min(1).max(100_000).describe(`Prompt template; ${ITEM_PLACEHOLDER} is replaced by each item (a string as is, anything else as JSON)`),
       items: z.array(z.unknown()).min(1).max(FAN_OUT_MAX_ITEMS).optional().describe(`The items, one worker each (1-${FAN_OUT_MAX_ITEMS})`),
       inputs: z.array(z.unknown()).min(1).max(FAN_OUT_MAX_ITEMS).optional().describe("Alias for items"),
-      preset: z.string().min(1).optional().describe(`Worker preset (default ${FAN_OUT_DEFAULT_PRESET}, which can run commands; camelrun/research for web-only lookups)`),
+      preset: z.string().min(1).optional().describe(`Worker preset (default ${FAN_OUT_DEFAULT_PRESET}, which can run commands; camelrun/research for web-only lookups; camelrun/plain for no tools)`),
       definition: z.string().min(1).optional().describe("Slug of one of your definitions to run as each worker (instead of a preset)"),
       model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's or definition's, else the account default)"),
       repo: z.string().min(1).optional().describe("Not supported yet (refused): use delegate_task for coding work on a repository"),

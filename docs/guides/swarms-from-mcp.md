@@ -30,7 +30,8 @@ fan_out {
   preset's or definition's, else the account default. The presets:
   - `camelrun/shell` (the default): `bash` and `files` in the worker's own empty Linux sandbox, plus `web_search` and
     `web_fetch`. For items that run commands: tests on several runtimes, builds, installs, scripts. The VM boots only
-    on the worker's first command, so a worker that only searches the web boots none and pays no VM time.
+    on the worker's first command, and its workspace repository is created then too, so a worker that only searches
+    the web boots no VM, creates no repository and pays no VM time.
   - `camelrun/research`: `web_search` and `web_fetch` only, no shell and no sandbox. The cheapest worker for web
     lookups; an item that has to run commands cannot, and the task's `workerNote` says so.
   - `camelrun/plain`: no tools, the model only (classification, extraction, rewriting).
@@ -40,7 +41,7 @@ fan_out {
   and a throwaway workspace deleted with the worker, so it has nothing to push to a remote with. `repo` and the
   `coder` preset are refused for now: a coding worker needs its own clone, credential and branch; use
   `delegate_task`.
-- **`workerNote`**: `fan_out`, `task_status` and `task_result` on a swarm of `camelrun/research` or `camelrun/plain`
+- **`workerNote`**: `fan_out`, `task_status`, `task_result` and `task_cancel` on a swarm of `camelrun/research` or `camelrun/plain`
   workers carry one line saying its workers have no shell and naming `camelrun/shell`, so an item that answers "I
   cannot run commands" reads as what it is. Nothing is switched or rerun for you.
 - **Budget, always.** `budgetUsd` caps the whole swarm (default **$5**, at most $50 over MCP): new workers stop

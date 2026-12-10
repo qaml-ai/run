@@ -92,6 +92,7 @@ describe("fan_out core mapping (lib/fan-out.ts)", () => {
     assert.equal(fanOutWorkerNote({ source: "fan_out", definition: "mine" }), undefined);
     assert.equal(fanOutWorkerNote({ preset: "camelrun/research" }), undefined, "only fan_out swarms");
     assert.equal(fanOutWorkerNote(null), undefined);
+    assert.equal(fanOutWorkerNote({ source: "fan_out", preset: "toString" }), undefined, "a REST swarm's metadata cannot crash it");
   });
 
   it("maps requestId, itemBudgetUsd, outputSchema, notify, definition and model", () => {
@@ -115,7 +116,9 @@ describe("fan_out core mapping (lib/fan-out.ts)", () => {
     err(() => fanOutSwarmInput({ prompt: "x", items: [] }), /non-empty/);
     err(() => fanOutSwarmInput({ prompt: "x", items: ["ok", ""] }), /items\[1\] is empty/);
     err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], repo: "acme/app" }), /does not take a repository/);
-    err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], preset: "coder" }), /delegate_task/);
+    err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], preset: "coder" }), /camelrun\/shell.*delegate_task/);
+    // Own keys only: an Object.prototype member is an unknown preset (404), not a crash.
+    for (const preset of ["toString", "__proto__", "constructor"]) err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], preset }), /Unknown fan_out preset/);
     err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], preset: "nope" }), /Unknown fan_out preset/);
     err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], budgetUsd: 51 }), /at most 50/);
     err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], budgetUsd: 1, itemBudgetUsd: 2 }), /at most budgetUsd/);
@@ -385,6 +388,7 @@ describe("swarms and task control over Hosted MCP", () => {
       const page = await call("task_result", { taskId: out.taskId, cursor: next, limit: 5 });
       assert.ok(!page.isError, page.text);
       pages.push(page.json.items.map((r: { index: number }) => r.index));
+      assert.match(page.json.workerNote, /camelrun\/plain workers have no shell/);
       for (const row of page.json.items) {
         assert.equal(row.status, "completed");
         assert.ok(row.summary.length <= 400);
@@ -407,7 +411,8 @@ describe("swarms and task control over Hosted MCP", () => {
     assert.match(missing.text, /swarm_item_not_found/);
   });
 
-  it("the default shell preset runs a worker that never uses its shell to completion, with no note", async () => {
+  it("the default shell preset runs a worker that never uses its shell to completion, with no note and no repository", async () => {
+    const reposBefore = (await api("GET", "/v2/repos")).json.repos.length;
     const res = await call("fan_out", { prompt: "Echo {{item}}", items: ["one", "two"], model: "mock/echo", waitSeconds: 30 });
     assert.ok(!res.isError, res.text);
     assert.equal(res.json.preset, "camelrun/shell");
@@ -416,6 +421,8 @@ describe("swarms and task control over Hosted MCP", () => {
     for (let i = 0; i < 20 && st.status === "running"; i++) st = (await call("task_status", { taskId: res.json.taskId, waitSeconds: 5 })).json;
     assert.equal(st.status, "completed", JSON.stringify(st));
     assert.equal(st.progress.completed, 2);
+    // No run-start workspace for swarm workers (provisionRepoEarly): nothing created, so nothing to leak or clean up.
+    assert.equal((await api("GET", "/v2/repos")).json.repos.length, reposBefore);
   });
 
   it("notify: a swarm and a run each POST one signed task event; account webhooks get swarm.completed", async () => {
