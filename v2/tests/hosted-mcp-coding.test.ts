@@ -121,7 +121,12 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     }
     const delegate = byName.get("delegate_task")!;
     assert.match(delegate.description, /never pass a token/);
+    assert.match(delegate.description, /^[^.]+opens a pull request[^.]*token[^.]*\./i);
+    assert.match(delegate.description, /^[^.]+\.[^.]*mode "patch"[^.]*read-only/i);
+    assert.deepEqual(delegate.inputSchema.properties.mode.enum, ["pr", "patch"]);
     assert.deepEqual(delegate.inputSchema.required, ["repo"]);
+    const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+    assert.match(init.result.instructions, /mode "patch" clones read-only/);
   });
 
   it("refuses a token in githubRepos over MCP, before anything is created", async () => {
@@ -215,9 +220,13 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     assert.ok(none.isError);
     assert.match(none.text, /github-other-thing, github-other, github/);
     assert.match(none.text, /\/v2\/credentials\/github-other-thing/);
+    assert.match(none.text, /An agent cannot store credentials/);
+    assert.match(none.text, /mode: "patch"/);
     for (const k of ["coder-acme--app", "coder-other--thing"]) assert.equal((await api("GET", `/v2/agents/${k}`)).status, 404, `${k} was not created`);
     const tooMuch = await call("delegate_task", { repo: "acme/app", task: "Fix it", budgetUsd: 1000 });
     assert.ok(tooMuch.isError);
+    const badMode = await call("delegate_task", { repo: "acme/app", task: "Fix it", mode: "push" });
+    assert.ok(badMode.isError);
   });
 
   it("another account can use neither the credential nor the tasks", async () => {
@@ -364,5 +373,154 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
     }
+  });
+
+  it("delegate_task mode: 'patch' needs no stored credential for a public repo, withholds push tokens, returns {branch, head, base, summary, testsPassed} without prUrl, and isolates from pr mode", async () => {
+    const headSha = "0123456789abcdef0123456789abcdef01234567";
+    const baseSha = "fedcba9876543210fedcba9876543210fedcba98";
+    const taskPrompt = `Fix public bug [JSON:${JSON.stringify({ branch: "camelrun/fix-public-bug-1a2b", head: headSha, base: baseSha, summary: "Fixed public bug.", testsPassed: true })}]`;
+
+    // Account with zero credentials (`otherKey`) and a scoped key lacking `credential:read` can both run patch mode on a public repo.
+    const minted = await api("POST", "/v2/tokens", { name: "mcp-patch-public", scopes: ["mcp", "agent:admin", "agent:read", "agent:run"] }, otherKey);
+    assert.equal(minted.status, 201, minted.text);
+    const scopedNoCred = String(minted.json.token ?? minted.json.apiKey ?? minted.json.key ?? "");
+
+    const res = await call("delegate_task", {
+      repo: "acme/public",
+      task: taskPrompt,
+      mode: "patch",
+      model: "mock/default",
+      requestId: "patch-pub-1",
+      waitSeconds: 20,
+    }, scopedNoCred);
+    assert.ok(!res.isError, res.text);
+    const out = res.json;
+    assert.equal(out.agentKey, "patch-acme--public");
+    assert.equal(out.mode, "patch");
+    assert.equal(out.preset, "camelrun/coder-patch");
+    assert.equal(out.credential, undefined);
+    assert.equal(out.prUrl, undefined);
+    assert.equal("prUrl" in out, false);
+    assert.equal(out.status, "completed");
+    assert.equal(out.done, true);
+    assert.equal(out.branch, "camelrun/fix-public-bug-1a2b");
+    assert.equal(out.head, headSha);
+    assert.equal(out.base, baseSha);
+    assert.equal(out.summary, "Fixed public bug.");
+    assert.equal(out.testsPassed, true);
+    assert.equal(out.output?.prUrl, undefined);
+
+    const agent = await api("GET", "/v2/agents/patch-acme--public", undefined, otherKey);
+    assert.equal(agent.status, 200, agent.text);
+    assert.equal(agent.json.githubRepos[0].readOnly, true);
+    assert.equal(agent.json.githubRepos[0].hasToken, false);
+    assert.match(agent.json.instructions, /NEVER run `git push`/);
+
+    // Sandbox receives zero GitHub tokens / GH_TOKEN / GITHUB_TOKEN.
+    const op = await fetch(`${base}/v2/agents/patch-acme--public`, {
+      headers: { "x-admin-key": ADMIN_SECRET, "x-tenant-id": (await api("GET", "/v2/me", undefined, otherKey)).json.tenantId },
+    });
+    const bindings = ((await op.json()) as { egressSecrets?: Array<Record<string, unknown>> }).egressSecrets ?? [];
+    assert.equal(bindings.length, 0, JSON.stringify(bindings));
+    const sandboxEnv = (await (await fetch(`${base}/__sandbox/env`, { method: "POST", body: JSON.stringify({ bindings }) })).json()) as Record<string, string>;
+    assert.equal(sandboxEnv.GH_TOKEN, undefined);
+    assert.equal(sandboxEnv.GITHUB_TOKEN, undefined);
+    assert.deepEqual(Object.keys(sandboxEnv), []);
+
+    // task_status reflects the same patch output shape without prUrl.
+    const polled = await call("task_status", { taskId: out.taskId }, scopedNoCred);
+    assert.ok(!polled.isError, polled.text);
+    assert.equal(polled.json.output.branch, "camelrun/fix-public-bug-1a2b");
+    assert.equal(polled.json.output.head, headSha);
+    assert.equal(polled.json.output.base, baseSha);
+    assert.equal(polled.json.output.prUrl, undefined);
+  });
+
+  it("delegate_task mode: 'patch' on private repo requires stored credential read-only, withholds GH_TOKEN, and blocks push/API at egress gateway", async () => {
+    // Private repo without stored credential: 404 github_credential_not_found, no agent created.
+    const missing = await call("delegate_task", { repo: "acme/private", task: "Fix private bug", mode: "patch" });
+    assert.ok(missing.isError);
+    assert.match(missing.text, /github_credential_not_found/);
+    assert.match(missing.text, /An agent cannot store credentials/);
+    assert.equal((await api("GET", "/v2/agents/patch-acme--private")).status, 404);
+
+    // Scoped key without credential scope gets 403 forbidden before any credential check.
+    const minted = await api("POST", "/v2/tokens", { name: "mcp-patch-nocred", scopes: ["mcp", "agent:admin", "agent:read", "agent:run"] });
+    const scoped = String(minted.json.token ?? minted.json.apiKey ?? minted.json.key ?? "");
+    const forbidden = await call("delegate_task", { repo: "acme/private", task: "Fix private bug", mode: "patch" }, scoped);
+    assert.ok(forbidden.isError);
+    assert.match(forbidden.text, /credential:read or credential:write/);
+
+    // Stored credential on private repo in patch mode: readOnly: true, no GH_TOKEN, gateway allows fetch only.
+    assert.equal((await api("PUT", "/v2/credentials/github-acme-private", { value: PAT, envName: "GITHUB_PAT", allowedHosts: ["github.com", "api.github.com"] })).status, 201);
+    const res = await call("delegate_task", { repo: "acme/private", task: "Fix private bug", mode: "patch", model: "mock/default", requestId: "patch-priv-1" });
+    assert.ok(!res.isError, res.text);
+    assert.equal(res.json.agentKey, "patch-acme--private");
+    assert.equal(res.json.credential, "github-acme-private");
+
+    const op = await fetch(`${base}/v2/agents/patch-acme--private`, { headers: { "x-admin-key": ADMIN_SECRET, "x-tenant-id": tenantId } });
+    const bindings = ((await op.json()) as { egressSecrets?: Array<Record<string, unknown>> }).egressSecrets ?? [];
+    assert.equal(bindings.length, 1);
+    assert.equal(bindings[0]!.ghEnv, undefined);
+    const sandboxEnv = (await (await fetch(`${base}/__sandbox/env`, { method: "POST", body: JSON.stringify({ bindings }) })).json()) as Record<string, string>;
+    assert.equal(sandboxEnv.GH_TOKEN, undefined);
+    assert.equal(sandboxEnv.GITHUB_TOKEN, undefined);
+
+    const ph = String(bindings[0]!.placeholder);
+    const gw = async (url: string, method = "GET") =>
+      (await fetch(`${base}/__sandbox/gateway`, {
+        method: "POST",
+        body: JSON.stringify({ tenantId, bindings, allowedHosts: ["github.com", "api.github.com"], request: { url, method, headers: { authorization: `token ${ph}` } } }),
+      })).json() as Promise<{ status: number }>;
+    assert.equal((await gw("https://github.com/acme/private.git/info/refs?service=git-upload-pack")).status, 200);
+    assert.equal((await gw("https://github.com/acme/private.git/git-upload-pack", "POST")).status, 200);
+    assert.equal((await gw("https://github.com/acme/private.git/git-receive-pack", "POST")).status, 502);
+    assert.equal((await gw("https://api.github.com/repos/acme/private/pulls", "POST")).status, 502);
+    await fetch(`${base}/__sandbox/upstream`); // clear recorded echo
+
+    // PR mode and patch mode on the same repo (acme/app) use separate agents and never overwrite each other.
+    const patchOnApp = await call("delegate_task", { repo: "acme/app", task: "Patch alongside PR", mode: "patch", model: "mock/default", requestId: "patch-on-app" });
+    assert.ok(!patchOnApp.isError, patchOnApp.text);
+    assert.equal(patchOnApp.json.agentKey, "patch-acme--app");
+    const prAgent = await api("GET", "/v2/agents/coder-acme--app");
+    const patchAgent = await api("GET", "/v2/agents/patch-acme--app");
+    assert.equal(prAgent.json.githubRepos[0].readOnly, undefined);
+    assert.equal(patchAgent.json.githubRepos[0].readOnly, true);
+  });
+
+  it("REST: POST /v2/coding-tasks and GET /v2/presets/camelrun/coder-patch support pr and patch modes and reject invalid mode", async () => {
+    const preset = await api("GET", "/v2/presets/camelrun/coder-patch");
+    assert.equal(preset.status, 200, preset.text);
+    assert.equal(preset.json.slug, "camelrun/coder-patch");
+
+    const bad = await api("POST", "/v2/coding-tasks", { repo: "acme/public", task: "Fix it", mode: "nope" });
+    assert.equal(bad.status, 400, bad.text);
+    assert.equal(bad.json.error?.code ?? bad.json.code, "invalid_coding_mode");
+
+    const headSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const baseSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const res = await api("POST", "/v2/coding-tasks", {
+      repo: "acme/public-rest",
+      task: `REST patch [JSON:${JSON.stringify({ branch: "camelrun/rest-patch-1234", head: headSha, base: baseSha, summary: "Done.", testsPassed: true })}]`,
+      mode: "patch",
+      model: "mock/default",
+      requestId: "rest-patch-1",
+      wait: true,
+    });
+    assert.equal(res.status, 200, res.text);
+    assert.equal(res.json.agentKey, "patch-acme--public-rest");
+    assert.equal(res.json.mode, "patch");
+    assert.equal(res.json.branch, "camelrun/rest-patch-1234");
+    assert.equal(res.json.head, headSha);
+    assert.equal(res.json.base, baseSha);
+    assert.equal(res.json.summary, "Done.");
+    assert.equal(res.json.testsPassed, true);
+    assert.equal("prUrl" in res.json, false);
+
+    // Retry returns same task idempotently.
+    const retry = await api("POST", "/v2/coding-tasks", { repo: "acme/public-rest", task: "ignored", mode: "patch", requestId: "rest-patch-1" });
+    assert.equal(retry.status, 200, retry.text);
+    assert.equal(retry.json.runId, res.json.runId);
+    assert.equal(retry.json.retried, true);
   });
 });
