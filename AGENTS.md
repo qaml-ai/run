@@ -29,7 +29,7 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
 - **Repo root**: `npm run typecheck` (console SPA, `packages/cli`, `plugins/`), `npm run test:ui` (console), `npm run test:sdk` (SDK and CLI against the API stub), `npm run test:smoke` (packed tarballs and wheel), `npm run build:console`,
   `npm run test:v2` (= the v2 suite; root `npm test` runs the same).
 - **CI** (`.github/workflows/ci.yml`): `checks` (typecheck, UI tests, `scripts/ci` tests), `v2-build` (gofmt/vet/go test, console
-  build, typecheck and bundle every v2 Worker), `v2-tests` (the E2E suite in 4 shards), `conformance` and the `ci`
+  build, typecheck and bundle every v2 Worker), `v2-tests` (the E2E suite in 9 shards), `conformance` and the `ci`
   gate that requires all of them. Docs-only changes skip the heavy jobs except when they change an onboarding document the
   ingress serves from `console/dist` (`docs/SKILL.md` or `docs/llms-full.txt`).
 - **Onboarding (must pass)**: `v2/tests/onboarding-*.test.ts` (`npm run test:onboarding` in `v2/`) walks a brand-new
