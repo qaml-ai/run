@@ -466,6 +466,8 @@ export const API_ERROR_CODES = {
   voice_unavailable: { status: 503, retryable: true },
   wag_grant_invalid: { status: 500 },
   wag_unavailable: { status: 503 },
+  webhook_exists: { status: 409 },
+  webhook_limit_reached: { status: 409 },
   workflow_budget_exceeded: { status: 402 },
   workflow_child_limit_exceeded: { status: 429 },
   workflow_limit_exceeded: { status: 429, retryable: true },

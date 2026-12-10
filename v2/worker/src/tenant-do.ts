@@ -17,7 +17,7 @@ import type { VaultOAuthTokenRequest, VaultOAuthTokenResult } from "./compat/vau
 import type { VaultWagTokenRequest, VaultWagTokenResult, WagTokenBroker } from "./credentials/wag-exchange.ts";
 import type { SkillRecord, SkillSummary, SkillUpsertInput } from "./skills.ts";
 import type { AccountSettingsPatch, AgentUpsertInput, Env, ProviderCredentials, QueueMessagePayload } from "./types.ts";
-import type { AgentIndexEntry, AgentListEntry, AgentListOptions, AgentListPage, ApiKeyView, ChannelCreateInput, ChannelInternalRecord, ChannelView, FirstApiRun, OpsAuditEntry, OpsRegisteredTenant, OpsRollupCapture, OpsRollupWindow, PrepareAgentParams, PreparedAgent, RepoRecord, TenantProfile, V1MigrationClaim, V1MigrationNotice, V1MigrationNoticeEntry, VerifiedApiKey, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant/shared.ts";
+import type { AgentIndexEntry, AgentListEntry, AgentListOptions, AgentListPage, ApiKeyView, ChannelCreateInput, ChannelInternalRecord, ChannelView, FirstApiRun, OpsAuditEntry, OpsRegisteredTenant, OpsRollupCapture, OpsRollupWindow, PrepareAgentParams, PreparedAgent, RepoRecord, TenantProfile, V1MigrationClaim, V1MigrationNotice, V1MigrationNoticeEntry, VerifiedApiKey, WebhookCreateResult, WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord, WebhookView } from "./tenant/shared.ts";
 import type { Tenant } from "./tenant/context.ts";
 import * as abuse from "./tenant/abuse.ts";
 import * as accountEmail from "./tenant/account-email.ts";
@@ -41,7 +41,7 @@ import * as swarms from "./tenant/swarms.ts";
 import * as voice from "./tenant/voice.ts";
 
 export { getTenantStub } from "./tenant-rpc.ts";
-export { type TenantProfile, type BillingMode, type OpsAuditEntry, type ApiKeyView, type AgentIndexEntry, type RepoRecord, type WebhookView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord, type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, type OpsRollupWindow, type OpsRollupCapture, platformCreditReserve, assertByokInfraFunds, isScanLoginTenantId, TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_ALARM_JOBS, type TenantAlarmJobId } from "./tenant/shared.ts";
+export { type TenantProfile, type BillingMode, type OpsAuditEntry, type ApiKeyView, type AgentIndexEntry, type RepoRecord, type WebhookView, type WebhookCreateResult, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord, type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, type FirstApiRun, type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, type OpsRollupWindow, type OpsRollupCapture, platformCreditReserve, assertByokInfraFunds, isScanLoginTenantId, TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_WEBHOOK_OUTBOX_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_ALARM_JOBS, type TenantAlarmJobId } from "./tenant/shared.ts";
 export type { ReleaseSlotReportOpts, ReleaseSlotResult } from "./tenant/agents.ts";
 export { PENDING_COST_UNRESOLVED_ATTEMPTS } from "./tenant/ledger.ts";
 export { legacyGithubMissingEmail } from "./tenant/accounts.ts";
@@ -332,7 +332,7 @@ export class TenantDO extends DurableObject<Env> {
   updateRepoCommit(repoId: string, commit: string): Promise<void> { return repos.updateRepoCommit(tenant(this), repoId, commit); }
   deleteAgentOwnedRepos(agentId: string): ReturnType<typeof repos.deleteAgentOwnedRepos> { return repos.deleteAgentOwnedRepos(tenant(this), agentId); }
   deleteRepo(repoId: string): Promise<{ deleted: true }> { return repos.deleteRepo(tenant(this), repoId); }
-  createWebhook(input: Parameters<typeof channels.createWebhook>[1]): Promise<WebhookView & { secret: string }> { return channels.createWebhook(tenant(this), input); }
+  createWebhook(input: Parameters<typeof channels.createWebhook>[1]): Promise<WebhookCreateResult> { return channels.createWebhook(tenant(this), input); }
   listWebhooks(): Promise<WebhookView[]> { return channels.listWebhooks(tenant(this)); }
   updateWebhook(webhookId: string, patch: WebhookPatch): Promise<WebhookView | null> { return channels.updateWebhook(tenant(this), webhookId, patch); }
   recordWebhookDeliveries(results: WebhookDeliveryResult[]): Promise<void> { return channels.recordWebhookDeliveries(tenant(this), results); }

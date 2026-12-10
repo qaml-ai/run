@@ -3,12 +3,12 @@
 import type { Tenant } from "./context.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "../channels/types.ts";
-import { parseWebhookEvents, storedWebhookEvents } from "../webhooks.ts";
-import { mintChannelId, parseChannelTenantId, randomId, sealSecret, vaultKeys } from "../crypto.ts";
+import { MAX_WEBHOOKS_PER_TENANT, WEBHOOK_CREATE_REPLAY_MS, parseWebhookEvents, storedWebhookEvents } from "../webhooks.ts";
+import { constantTimeEqual, mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret, vaultKeys } from "../crypto.ts";
 import { configJsonNeedsSealing, configJsonSealState, sealConfigJson } from "../lib/tool-header-seal.ts";
 import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings } from "../types.ts";
 import { refuseGitHubRepos } from "../lib/github-repos.ts";
-import { CONSOLE_ACCOUNTS_DO_NAME, type ChannelAdapterRecord, type ChannelCreateInput, type ChannelInternalRecord, type ChannelRow, type ChannelView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type WebhookTargetRow, type WebhookView, type WebhookViewRow, adapterJsonOf } from "./shared.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, type ChannelAdapterRecord, type ChannelCreateInput, type ChannelInternalRecord, type ChannelRow, type ChannelView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookPatch, type WebhookTargetRecord, type WebhookCreateResult, type WebhookTargetRow, type WebhookView, type WebhookViewRow, adapterJsonOf } from "./shared.ts";
 import { ensureConsoleAccountTables, readProfileOrNull, requireProfile } from "./accounts.ts";
 import { neverInitialized } from "./runtime.ts";
 import { refuseTenantBindingPending, tenantBindingPending } from "./transfer-window.ts";
@@ -85,29 +85,113 @@ export function channelRuntimeOf(row: ChannelRow, tenantId: string): ChannelRunt
 
 // ---- 7. Webhooks & Channels ----
 
+/**
+ * `POST /v2/webhooks`: a create, or the endpoint an identical earlier create made.
+ *
+ * A create is a retry when the tenant already has an enabled endpoint with the same URL (as `new URL().href` spells
+ * it) and the same event set (order and repeats aside). Then nothing is added and the existing endpoint comes back with
+ * `created: false` (the route answers 200, not 201), so a client whose first 201 was lost does not end up with two
+ * endpoints and every event twice. Its secret is never rotated:
+ * - a request that sends a `secret` must send the stored one (`409 webhook_exists` otherwise), and gets it back;
+ * - one that sends none gets the stored secret back only within `WEBHOOK_CREATE_REPLAY_MS` of the endpoint's creation
+ *   (the client that lost the first answer never saw it); later the answer has no `secret`.
+ * A deleted endpoint is gone and a paused one (`enabled: false`) delivers nothing, so neither blocks a new create.
+ *
+ * A new endpoint is refused with `409 webhook_limit_reached` once the tenant has `MAX_WEBHOOKS_PER_TENANT`, enabled or
+ * paused; a tenant already above it keeps its endpoints. The match, the count and the insert run in one synchronous
+ * block (no await between them), so concurrent creates in this Durable Object cannot both insert.
+ */
 export async function createWebhook(t: Tenant, input: {
     url: string;
     events?: unknown;
     secret?: string;
-  }): Promise<WebhookView & { secret: string }> {
+  }): Promise<WebhookCreateResult> {
   requireProfile(t);
   const events = parseWebhookEvents(input.events);
-  const id = randomId("wh", 8);
-  const secret = input.secret?.trim() || randomId("whsec", 16);
+  const suppliedSecret = typeof input.secret === "string" ? input.secret.trim() || undefined : undefined;
+  const secret = suppliedSecret ?? randomId("whsec", 16);
+  // Sealed before the critical section: an await inside it would let another create interleave.
   const sealedSecret = await sealSecret(secret, vaultKeys(t.env));
-  const createdAt = Date.now();
+  const urlKey = webhookUrlKey(input.url);
+  const eventsKey = webhookEventsKey(events);
+  const sql = t.ctx.storage.sql;
 
-  t.ctx.storage.sql.exec(
-    `INSERT INTO webhooks (id, url, events_json, sealed_secret, enabled, created_at)
-       VALUES (?1, ?2, ?3, ?4, 1, ?5)`,
-    id,
-    input.url,
-    JSON.stringify(events),
-    sealedSecret,
-    createdAt,
-  );
+  const outcome = t.ctx.storage.transactionSync((): { existing: WebhookExistingRow } | { created: WebhookCreateResult } => {
+    const rows = sql.exec<WebhookExistingRow>(
+      "SELECT id, url, events_json, sealed_secret, enabled, created_at FROM webhooks ORDER BY created_at DESC, id DESC",
+    ).toArray();
+    const existing = rows.find((row) => {
+      if (!row.enabled || webhookUrlKey(row.url) !== urlKey) return false;
+      const stored = readWebhookEvents(row.events_json);
+      return stored !== null && webhookEventsKey(stored) === eventsKey;
+    });
+    if (existing) return { existing };
+    if (rows.length >= MAX_WEBHOOKS_PER_TENANT) {
+      throw new ApiError(
+        409,
+        "webhook_limit_reached",
+        `An account can have at most ${MAX_WEBHOOKS_PER_TENANT} webhooks, enabled or paused. Delete one first (DELETE /v2/webhooks/:id), or let one endpoint take several event types.`,
+      );
+    }
+    const id = randomId("wh", 8);
+    const createdAt = Date.now();
+    sql.exec(
+      `INSERT INTO webhooks (id, url, events_json, sealed_secret, enabled, created_at)
+         VALUES (?1, ?2, ?3, ?4, 1, ?5)`,
+      id,
+      input.url,
+      JSON.stringify(events),
+      sealedSecret,
+      createdAt,
+    );
+    return { created: { id, url: input.url, events, enabled: true, createdAt, secret, created: true } };
+  });
+  if ("created" in outcome) return outcome.created;
 
-  return { id, url: input.url, events, enabled: true, createdAt, secret };
+  const row = outcome.existing;
+  const base: WebhookCreateResult = {
+    id: row.id,
+    url: row.url,
+    events: readWebhookEvents(row.events_json),
+    enabled: true,
+    createdAt: row.created_at,
+    created: false,
+  };
+  const stored = await openSecret(row.sealed_secret, vaultKeys(t.env));
+  if (suppliedSecret !== undefined) {
+    if (!constantTimeEqual(suppliedSecret, stored)) {
+      throw new ApiError(
+        409,
+        "webhook_exists",
+        `Webhook ${row.id} already sends these events to this URL with another secret. Delete it first to use a new secret.`,
+      );
+    }
+    return { ...base, secret: stored };
+  }
+  return Date.now() - row.created_at < WEBHOOK_CREATE_REPLAY_MS ? { ...base, secret: stored } : base;
+}
+
+type WebhookExistingRow = {
+  id: string;
+  url: string;
+  events_json: string;
+  sealed_secret: string;
+  enabled: number;
+  created_at: number;
+};
+
+/** A webhook URL as create compares it: `new URL().href` (host case, default port, empty path); as sent if it does not parse. */
+export function webhookUrlKey(url: string): string {
+  try {
+    return new URL(url).href;
+  } catch {
+    return url;
+  }
+}
+
+/** An event set as create compares it: order and repeats do not matter. */
+export function webhookEventsKey(events: readonly string[]): string {
+  return JSON.stringify([...new Set(events.length ? events : ["*"])].sort());
 }
 
 export function webhookView(t: Tenant, r: WebhookViewRow): WebhookView {

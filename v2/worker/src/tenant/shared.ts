@@ -185,6 +185,15 @@ export interface WebhookView {
   consecutiveFailures?: number;
 }
 
+/**
+ * What TenantDO.createWebhook returns: the endpoint, `created: false` when an identical earlier create made it (the
+ * route answers 200 instead of 201), and its `secret` unless it is an old endpoint matched without one (see createWebhook).
+ */
+export type WebhookCreateResult = Omit<WebhookView, "lastDelivery" | "lastSuccessAt" | "consecutiveFailures"> & {
+  secret?: string;
+  created: boolean;
+};
+
 /** A webhook's latest delivery attempt as `GET /v2/webhooks` reports it (V2-L12). `error` is a fixed code, never text. */
 export interface WebhookDelivery {
   at: number;
