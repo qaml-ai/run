@@ -67,10 +67,22 @@ interface ReadyEntry {
 
 export const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-const list = <T = unknown>(kv: KV, prefix: string, limit?: number) =>
-  [...kv.list<T>({ prefix, ...(limit ? { limit } : {}) })];
+const list = <T = unknown>(kv: KV, prefix: string, limit?: number): Array<[string, T]> => {
+  if (typeof kv?.list !== "function") return [];
+  const it = kv.list<T>({ prefix, ...(limit ? { limit } : {}) });
+  if (!it) return [];
+  const out: Array<[string, T]> = [];
+  for (const e of it) {
+    if (typeof e?.[0] === "string" && e[0].startsWith(prefix)) {
+      out.push(e);
+      if (limit && out.length >= limit) break;
+    }
+  }
+  return out;
+};
 
 const kvNum = (kv: KV, k: string): number | null => {
+  if (typeof kv?.get !== "function") return null;
   const v = kv.get<number>(k);
   return Number.isFinite(v) ? v! : null;
 };
@@ -90,9 +102,14 @@ const validDraft = (e: unknown): e is CoalescingEntry => {
 };
 
 export function repoEventsMutedAt(kv: KV, kind: "checkpoint" | "restored", now: number): boolean {
-  if (kv.get<string>(REPO_EVENTS_MODE_KEY) === "off") return true;
+  if (typeof kv?.get === "function" && kv.get<string>(REPO_EVENTS_MODE_KEY) === "off") return true;
   const until = kvNum(kv, offKey(kind));
   return until !== null && until > now;
+}
+
+export function hasPendingRepoEvents(kv: KV): boolean {
+  if (typeof kv?.get === "function" && kv.get<string>(REPO_EVENTS_MODE_KEY) === "off") return false;
+  return list(kv, OUTBOX_PREFIX, 1).length > 0;
 }
 
 const blockedUntil = (kv: KV, now: number): number | null => {
@@ -127,8 +144,9 @@ export function changeTracker(kv: KV, now: number, treeMap: Map<string, unknown>
 }
 
 export function nextRepoEventAlarmTarget(kv: KV, failed = false): number | null {
+  if ((typeof kv?.get === "function" && kv.get<string>(REPO_EVENTS_MODE_KEY) === "off") || typeof kv?.list !== "function") return null;
   let minAt: number | null = null;
-  for (const [, v] of kv.list<{ at?: number }>({ prefix: OUTBOX_PREFIX })) {
+  for (const [, v] of list<{ at?: number }>(kv, OUTBOX_PREFIX)) {
     const t = Number.isFinite(v?.at) ? v!.at! : 0;
     if (minAt === null || t < minAt) minAt = t;
   }
@@ -398,9 +416,10 @@ export function flushRepoEventsOutbox(
   host: RepoEventsHost,
   beforeDelete = false,
 ): Promise<{ hadError: boolean }> {
+  if (!hasPendingRepoEvents(ctx.storage.kv)) return Promise.resolve({ hadError: false });
   if (!beforeDelete) return runFlush(ctx, getMeta, now, host, false);
   const meta = getMeta();
-  if (!meta || !list(ctx.storage.kv, OUTBOX_PREFIX, 1).length) return Promise.resolve({ hadError: false });
+  if (!meta) return Promise.resolve({ hadError: false });
   return withTimeout(
     () => runFlush(ctx, getMeta, now, host, true),
     REPO_EVENT_DELETE_FLUSH_TIMEOUT_MS,

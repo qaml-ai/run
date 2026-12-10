@@ -57,6 +57,7 @@ import {
   clearRepoEventsStorage,
   errMsg,
   flushRepoEventsOutbox,
+  hasPendingRepoEvents,
   nextRepoEventAlarmTarget,
   recordCheckpointEvent,
   recordRestoredEvent,
@@ -727,8 +728,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     this.sql = ctx.storage.sql;
     this.initSchema();
     const nextPendingDestroy = this.nextPendingVmDestroyAt();
-    const repoEventAt = nextRepoEventAlarmTarget(ctx.storage.kv);
-    if (this.countOutbox() > 0 || nextPendingDestroy !== null || repoEventAt !== null) {
+    if (this.countOutbox() > 0 || nextPendingDestroy !== null) {
       this.ctx.waitUntil(
         (async () => {
           if (this.countOutbox() > 0) {
@@ -737,9 +737,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           const destroyAt = this.nextPendingVmDestroyAt();
           if (destroyAt !== null) {
             await this.armAlarmNoLaterThan(Math.max(destroyAt, Date.now() + 1_000));
-          }
-          if (repoEventAt !== null) {
-            await this.armAlarmNoLaterThan(repoEventAt);
           }
         })().catch((err) => {
           console.error("camelfs: constructor recovery alarm arm failed", err instanceof Error ? err.message : String(err));
@@ -5348,9 +5345,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
     }
     await this.drainPendingVmDestroys(now);
-    const repoEventFlushFailed = await this.flushDueRepoEvents(Date.now())
-      .then((r) => r.hadError)
-      .catch(() => true);
+    let repoEventFlushFailed = false;
+    if (hasPendingRepoEvents(this.ctx.storage.kv)) {
+      repoEventFlushFailed = await this.flushDueRepoEvents(Date.now())
+        .then((r) => r.hadError)
+        .catch(() => true);
+    }
     await this.scheduleReapAlarm();
     const nextPendingDestroy = this.nextPendingVmDestroyAt();
     if (nextPendingDestroy !== null) {
@@ -5363,9 +5363,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       // A large outbox continues at once (the flush wrote its share); a failed flush waits before it tries again.
       await this.armAlarmNoLaterThan(Date.now() + (outboxFailed ? OUTBOX_RETRY_MS : 0));
     }
-    const nextRepoEvent = nextRepoEventAlarmTarget(this.ctx.storage.kv, repoEventFlushFailed);
-    if (nextRepoEvent !== null) {
-      await this.armAlarmNoLaterThan(nextRepoEvent);
+    if (hasPendingRepoEvents(this.ctx.storage.kv)) {
+      const nextRepoEvent = nextRepoEventAlarmTarget(this.ctx.storage.kv, repoEventFlushFailed);
+      if (nextRepoEvent !== null) {
+        await this.armAlarmNoLaterThan(nextRepoEvent);
+      }
     }
     await this.runStorageMaintenance().catch((err) => {
       console.error("camelfs: storage maintenance failed", err instanceof Error ? err.message : String(err));
