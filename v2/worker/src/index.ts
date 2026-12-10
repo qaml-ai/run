@@ -46,7 +46,7 @@ import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
 import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, normalizeSandboxInput, resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerSwarmRoutes } from "./swarm/routes.ts";
-import { newRpc, registerWorkflowRoutes } from "./workflow-routes.ts";
+import { registerWorkflowRoutes, workflowStatusCode } from "./workflow-routes.ts";
 import { workflowBudgetRequired } from "./lib/workflow-host.ts";
 import { workflowRunnerAuth } from "./swarm/workflow-step.ts";
 import { registerEvalRoutes } from "./evals/routes.ts";
@@ -2559,51 +2559,6 @@ app.get("/v2/agents/:idOrKey/inputs", agentRoute("read", async (c, { stub }) => 
   return c.json({ runs: runs.map(publicRunRecord), workflowWaits });
 }));
 
-app.get("/v2/agents/:idOrKey/waits", agentRoute("read", async (c, { stub }) => {
-  const workflowId = c.req.query("workflowId")?.trim() || undefined;
-  const statusRaw = c.req.query("status")?.trim();
-  if (
-    statusRaw !== undefined &&
-    statusRaw !== "" &&
-    statusRaw !== "waiting" &&
-    statusRaw !== "resolved" &&
-    statusRaw !== "expired" &&
-    statusRaw !== "cancelled"
-  ) {
-    throw new ApiError(400, "invalid_request", "`status` must be waiting, resolved, expired, or cancelled");
-  }
-  const status =
-    statusRaw === "waiting" || statusRaw === "resolved" || statusRaw === "expired" || statusRaw === "cancelled"
-      ? statusRaw
-      : undefined;
-  return c.json({
-    waits: await newRpc("getWorkflowWaits", () =>
-      stub.getWorkflowWaits({
-        ...(workflowId ? { workflowId } : {}),
-        ...(status ? { status } : {}),
-      }),
-    ),
-  });
-}));
-
-app.post("/v2/agents/:idOrKey/waits/:waitId", agentRoute("input", async (c, { auth, stub }) => {
-  const body = await readOptionalJson<{
-    approved?: boolean;
-    answer?: unknown;
-    wait?: boolean;
-    actor?: string;
-    message?: string;
-  }>(c);
-  if (body.actor !== undefined && auth.kind !== "tenant") {
-    throw new ApiError(403, "forbidden", "A tenant credential is required to set the wait actor");
-  }
-  return c.json(
-    await newRpc("respondToWorkflowWait", () =>
-      stub.respondToWorkflowWait(param(c, "waitId"), body, auth.kind === "tenant"),
-    ),
-  );
-}));
-
 app.post("/v2/agents/:idOrKey/schedules", agentRoute("admin", async (c, { stub }) => {
   const body = (await c.req.json()) as {
     id?: string;
@@ -2658,13 +2613,7 @@ app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { auth, st
   } = body as Record<string, unknown>;
   const out = await stub.runWorkflow({ ...(safeBody as typeof body), runnerAuth: workflowRunnerAuth(auth) });
   // `wait: false` answers `202` with the `running` / `parked` / `idle` record; read it with GET .../workflows/:workflowId.
-  const statusCode =
-    out.status === "running" || out.status === "idle" || out.status === "parked"
-      ? 202
-      : out.status === "completed" || out.status === "stopped"
-        ? 200
-        : 422;
-  return c.json(out, statusCode);
+  return c.json(out, workflowStatusCode(out.status));
 }));
 
 app.get("/v2/agents/:idOrKey/workflows", agentRoute("read", async (c, { stub }) => {
@@ -2683,7 +2632,7 @@ app.get("/v2/agents/:idOrKey/workflows/:workflowId", agentRoute("read", async (c
 ));
 
 app.post("/v2/agents/:idOrKey/workflows/:workflowId/cancel", agentRoute("run", async (c, { stub }) =>
-  c.json(await stub.cancelWorkflow(param(c, "workflowId"))),
+  c.json((await stub.stopWorkflow(param(c, "workflowId"))).record),
 ));
 
 app.post("/v2/agents/:idOrKey/workflows/:workflowId/resume", agentRoute("run", async (c, { auth, stub }) => {

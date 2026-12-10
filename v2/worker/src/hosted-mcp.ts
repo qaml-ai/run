@@ -261,14 +261,14 @@ Most tools accept either an agent's key or its ID (agt_...).`,
 - First agent: start_agent({ key, message }) creates the agent (account default model) and sends its first message in one call.
 - Agents (upsert_agent, start_agent, configure_agent, list_agents, get_agent, fork_agent, delete_agent):
   Created/updated by durable key. Use configure_agent to patch model, instructions, spendLimitUsd, compactThresholdTokens, skills, repoId, or branch without losing history.
-- Runs & Human Inputs (send_message, get_run, task_status, get_history, list_inputs, list_waits, answer_input, abort_agent):
+- Runs & Human Inputs (send_message, get_run, task_status, get_history, list_inputs, answer_input, abort_agent):
   Waits (send_message, start_agent, answer_input, get_run, task_status) are capped at 45 s; a run still going returns
   status "running" with taskId and cursor: poll task_status. A run reply is at most 40 KB with taskId, status and
   cursor first; filesChanged lists at most 50 paths (caches such as node_modules left out, filesChangedCount counts
   all), and anything shortened is named in truncated with where to read the rest.
   If a run returns status "input_required", inspect pending inputs via list_inputs and resume with answer_input.
   Parked background workflows waiting on ask_human, approval, or signed-MCP also appear in list_inputs (under
-  workflowWaits[]) and list_waits, and resume via answer_input (using inputId or waitId, and actor if required).`,
+  workflowWaits[]), and resume via answer_input (using inputId or waitId, and actor if required).`,
 
   schedules: `# Agent Schedules
 
@@ -1711,26 +1711,6 @@ export function createTenantMcpServer(
       return { agentId: entry.id, agentKey: entry.key, inputs, workflowWaits, runs: runs.map((r) => summarizeRun(entry, r)) };
     }, "agent:read");
 
-  registerAgent("list_waits", "List workflow waits",
-    "List interactive waits (`ask_human`, approvals, signed-MCP) created by background workflows on an agent.",
-    {
-      workflowId: z.string().min(1).max(200).optional().describe("Filter waits to a single workflowId"),
-      status: z.enum(["waiting", "resolved", "expired", "cancelled"]).optional().describe("Wait status filter (default: waiting)"),
-    }, readAnn, async ({ workflowId, status }, { entry, stub }) => {
-      try {
-        const waits = await stub.getWorkflowWaits({
-          ...(workflowId ? { workflowId } : {}),
-          ...(status ? { status } : {}),
-        });
-        return { agentId: entry.id, agentKey: entry.key, waits };
-      } catch (err) {
-        if (isMissingRpcMethod(err, "getWorkflowWaits")) {
-          throw new ApiError(503, "do_update_pending", "This agent is still running the previous release; retry in a minute");
-        }
-        throw err;
-      }
-    }, "agent:read");
-
   registerAgent("answer_input", "Answer pending input",
     `Answer a pending approval, human question, or parked background workflow wait on an agent and resume its paused run or workflow. Supports both v2 (inputId/waitId, approved, answer, actor, message) and v1/alias (id, value) parameters. Waits for the resumed run/workflow at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a run still going returns status running with taskId and cursor.`,
     {
@@ -1791,7 +1771,7 @@ export function createTenantMcpServer(
           ...waitRes,
           workflow,
           ...(workflow.status === "parked"
-            ? { hint: "The workflow parked on another wait; call list_waits or list_inputs and answer_input with the next waitId." }
+            ? { hint: "The workflow parked on another wait; call list_inputs and answer_input with the next waitId." }
             : {}),
         };
       }

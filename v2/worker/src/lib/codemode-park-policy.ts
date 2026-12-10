@@ -1,10 +1,9 @@
 /**
  * Shared park-policy module for camelRun codemode (background workflows & foreground codemode).
  *
- * Single source of truth for Class A (immediate 0 s park) vs Class B (timer-based park) vs never-park
- * classification, foreground barrier predicates, wait TTL bounds, and bounded preload thresholds. Keep
- * internal runtime limits as code constants here so `v2/config/settings.json` stays synced only with
- * real env bindings/vars.
+ * Single source of truth for foreground Class A barrier predicates, wait/input TTL bounds,
+ * workflow wait kinds, and bounded preload thresholds. Keep internal runtime limits as code
+ * constants here so `v2/config/settings.json` stays synced only with real env bindings/vars.
  */
 import type { TaskId, TaskRecord } from "@earendil-works/pi-durable";
 import { ApiError } from "../types.ts";
@@ -35,8 +34,8 @@ export function isClassAParkedCall(call: CodemodeBarrierCallState): boolean {
   return !call.abortRequested && (call.status === "sleeping" || call.status === "waiting");
 }
 
-export const WF_AUTO_PARK_THRESHOLD_MS = 15_000;
-export const WF_CHILD_PARK_THRESHOLD_MS = 120_000;
+/** Default TTL for foreground human inputs (`ask_human`, signed-MCP elicitation) and client-executed tools (14 d). */
+export const DEFAULT_HUMAN_INPUT_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
 export const WF_HUMAN_DEFAULT_TTL_MS = 24 * 60 * 60 * 1000; // 24 h
 export const WF_HUMAN_MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 d
@@ -56,69 +55,6 @@ export type WorkflowWaitKind =
   | "child_run"
   | "timer"
   | "slow_call";
-
-export type ParkClass = "class_a" | "class_b" | "never";
-
-export interface ToolParkClassification {
-  parkClass: ParkClass;
-  kind?: WorkflowWaitKind;
-  thresholdMs: number;
-}
-
-const LOCAL_NEVER_PARK_TOOLS = new Set([
-  "read",
-  "write",
-  "edit",
-  "list_files",
-  "grep_files",
-  "delete_file",
-  "memory_list",
-  "memory_read",
-  "memory_write",
-  "memory_delete",
-  "search_skills",
-  "read_skill",
-  "history_search",
-  "history_read",
-  "history_list",
-]);
-
-const CHILD_RUN_TOOLS = new Set(["delegate", "wait_agent", "send_message"]);
-
-export interface ToolPolicySpec {
-  requiresApproval?: boolean;
-  approvalRequired?: boolean;
-  client?: boolean;
-  url?: string;
-  async?: boolean;
-  mcpTasks?: boolean;
-}
-
-/** Classify a tool call into immediate Class A, timer-backed Class B, or never-park. */
-export function classifyToolParkPolicy(toolName: string, spec?: ToolPolicySpec): ToolParkClassification {
-  if (toolName === "ask_human") {
-    return { parkClass: "class_a", kind: "human", thresholdMs: 0 };
-  }
-  if (spec?.requiresApproval || spec?.approvalRequired) {
-    return { parkClass: "class_a", kind: "approval", thresholdMs: 0 };
-  }
-  if (spec?.client && !spec.url) {
-    return { parkClass: "class_a", kind: "client_tool", thresholdMs: 0 };
-  }
-  if (spec?.async) {
-    return { parkClass: "class_a", kind: "webhook_callback", thresholdMs: 0 };
-  }
-  if (spec?.mcpTasks) {
-    return { parkClass: "class_a", kind: "mcp_task", thresholdMs: 0 };
-  }
-  if (LOCAL_NEVER_PARK_TOOLS.has(toolName)) {
-    return { parkClass: "never", thresholdMs: Number.POSITIVE_INFINITY };
-  }
-  if (CHILD_RUN_TOOLS.has(toolName)) {
-    return { parkClass: "class_b", kind: "child_run", thresholdMs: WF_CHILD_PARK_THRESHOLD_MS };
-  }
-  return { parkClass: "class_b", kind: "slow_call", thresholdMs: WF_AUTO_PARK_THRESHOLD_MS };
-}
 
 /**
  * Normalize an `ask_human` / interactive wait TTL (`timeoutSeconds`): defaults to 24 h, capped at 30 d.

@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { SignalKey, ToolExecutionApi, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
+import { DEFAULT_HUMAN_INPUT_TTL_MS } from "../lib/codemode-park-policy.ts";
 import { ClientToolResult, WebhookToolCallback } from "./park-signals.ts";
 
 /** How long a WebSocket client tool call, or an async webhook tool, may stay parked (as the old in-memory timer did). */
@@ -179,7 +180,7 @@ export async function executeAsyncWebhookTool(opts: {
 }
 
 /** A client-executed tool may wait as long as a person would (the `ask_human` default). */
-export const CLIENT_TOOL_TIMEOUT_MS = 14 * 24 * 60 * 60_000;
+export const CLIENT_TOOL_TIMEOUT_MS = DEFAULT_HUMAN_INPUT_TTL_MS;
 
 export type ClientToolCheckpoint = { inputId: string };
 

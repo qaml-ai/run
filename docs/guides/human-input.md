@@ -42,15 +42,12 @@ The body is `{ approved?, answer?, message?, wait? }`:
 
 With the SDK: `await agent.answerInput(inputId, { approved: true })`, `{ answer: "..." }`, or
 `{ approved: false, message: "Not on production." }`. The hosted MCP server's `list_inputs` (including
-`workflowWaits[]` from parked background workflows), `list_waits` (filtering workflow waits by `workflowId` and
-`status`), and `answer_input` (accepting `inputId` or `waitId`, plus `actor`) handle both paused runs and parked
-workflows.
+`workflowWaits[]` from parked background workflows) and `answer_input` (accepting `inputId` or `waitId`, plus
+`actor`) handle both paused runs and parked workflows.
 
-`GET /v2/agents/:idOrKey/inputs` lists the runs that wait on input alongside `workflowWaits[]`, and
-`GET /v2/agents/:idOrKey/waits` lists workflow waits by `workflowId` and `status`. `POST /v2/agents/:idOrKey/inputs/:inputId`
-also answers a parked workflow wait when no run owns that id (`POST /v2/agents/:idOrKey/waits/:waitId` targets workflow waits
-directly). The event stream has `input_required` (with the input) when one opens and `input_resolved` (`{ id, status }`)
-when it closes.
+`GET /v2/agents/:idOrKey/inputs` lists the runs that wait on input alongside `workflowWaits[]`.
+`POST /v2/agents/:idOrKey/inputs/:inputId` also answers a parked workflow wait when no run owns that id. The event
+stream has `input_required` (with the input) when one opens and `input_resolved` (`{ id, status }`) when it closes.
 
 An input that is no longer pending answers `409 input_already_resolved`, an expired one `410 input_expired`, an
 unknown one `404 input_not_found`.

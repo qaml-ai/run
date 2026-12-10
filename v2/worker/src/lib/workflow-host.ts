@@ -273,7 +273,7 @@ export function workflowEntryView(
         ? { hint: `Paused at its budget. POST /v2/agents/${encodeURIComponent(agentKey)}/workflows/${encodeURIComponent(record.workflowId)}/resume with a higher budgetUsd continues it.` }
         : record.status === "parked"
           ? {
-              hint: `Waiting for input. POST /v2/agents/${encodeURIComponent(agentKey)}/waits/<waitId> (or /inputs/<waitId>) answers the pending wait and resumes it.`,
+              hint: `Waiting for input. POST /v2/agents/${encodeURIComponent(agentKey)}/inputs/<waitId> answers the pending wait and resumes it.`,
             }
           : {}),
   };

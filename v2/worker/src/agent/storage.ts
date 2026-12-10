@@ -211,7 +211,7 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
       },
       runWorkflow: (body) => t.runWorkflow(body, true),
       getWorkflow: (workflowId) => t.getWorkflow(workflowId),
-      cancelWorkflow: (workflowId) => t.cancelWorkflow(workflowId),
+      cancelWorkflow: (workflowId) => t.stopWorkflow(workflowId).then((r) => r.record),
       failRunsForCrashLoop: (strikes) => failRunsForCrashLoop(t, strikes),
     });
   }
