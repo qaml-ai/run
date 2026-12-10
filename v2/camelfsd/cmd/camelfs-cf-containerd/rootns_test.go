@@ -86,7 +86,8 @@ func TestRootUsersIDMapping(t *testing.T) {
 		in     uint32
 		out    uint32
 		mapped bool
-	}{{0, 1000, true}, {1, 100001, true}, {10001, 110001, true}, {65535, 165535, true}, {65536, 0, false}} {
+	}{{0, 1000, true}, {1, 100001, true}, {10001, 110001, true}, {65535, 165535, true}, {65536, 165536, true},
+		{1000010000, 1000110000, true}, {4294867294, 4294967294, true}, {4294867295, 0, false}, {4294967295, 0, false}} {
 		got, ok := mapToRootUsers(tc.in)
 		if got != tc.out || ok != tc.mapped {
 			t.Errorf("mapToRootUsers(%d) = %d, %v", tc.in, got, ok)
@@ -95,7 +96,7 @@ func TestRootUsersIDMapping(t *testing.T) {
 			t.Errorf("isTenantUID(%d) = false", got)
 		}
 	}
-	for _, uid := range []int{0, 999, 1001, 100000, 165536} {
+	for _, uid := range []int{0, 999, 1001, 100000, 4294967295} {
 		if isTenantUID(uid) {
 			t.Errorf("isTenantUID(%d) = true", uid)
 		}
@@ -208,7 +209,7 @@ func TestRootUsersDaemon(t *testing.T) {
 	sess := mountRootUsers(t, d, "vm_root_users_1", []any{})
 
 	if got := mustRun(t, sess, "id -u; id -g; cat /proc/self/uid_map | tr -s ' '"); !strings.HasPrefix(got, "0\n0\n") ||
-		!strings.Contains(got, " 0 1000 1") || !strings.Contains(got, " 1 100001 65535") {
+		!strings.Contains(got, " 0 1000 1") || !strings.Contains(got, " 1 100001 4294867294") {
 		t.Fatalf("identity: %q", got)
 	}
 	// useradd and su to uid 10001.

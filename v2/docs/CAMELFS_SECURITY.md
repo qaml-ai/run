@@ -198,7 +198,7 @@ purpose; scope it, e.g. a fine-grained token on one repository).
 
 ## Root users (always-on for Cloudflare sandboxes)
 
-Every Cloudflare sandbox VM runs its commands as root of its own user namespace with uids and gids 0-65535:
+Every Cloudflare sandbox VM runs its commands as root of its own user namespace with uids and gids 0-4294867294:
 Terminal-Bench verifiers (rewardkit's `Worker` picks a random uid from 10000 up), `useradd`/`su`, `apt-get install`,
 Postgres and nginx dropping privileges all work out of the box. Code: `camelfsd/cmd/camelfs-cf-containerd/rootns.go`.
 Root-in-userns is the only sandbox mode in dedicated Cloudflare containers (`--container-process-scope`): there is no
@@ -216,7 +216,8 @@ supported); `max_user_namespaces` 24964; no `newuidmap` (not needed: the daemon 
 
 - **Identity.** The shell is the daemon binary re-executed (`__sandbox-init`, a static binary from the trusted image
   layer) with `CLONE_NEWUSER|CLONE_NEWNS`. The daemon writes the maps: inside 0 -> 1000 (the tenant's uid today, so the
-  workspace belongs to root inside), inside 1-65535 -> 100001-165535 (ids that own nothing in the container). The
+  workspace belongs to root inside), inside 1-4294867294 -> 100001-4294967294 (ids that own nothing in the
+  container; programs pick ids anywhere in Docker's 32-bit range, and an unmapped one is EINVAL). The
   daemon's uid and gid 0 are **not mapped**: inside they are the overflow id 65534. Supplementary groups are cleared
   before the first exec (the daemon's group 0 never reaches the tenant). `no_new_privs` stays set, so setuid binaries
   and file capabilities never raise privileges; root inside has every capability, but only in its own user namespace.
@@ -287,7 +288,7 @@ supported); `max_user_namespaces` 24964; no `newuidmap` (not needed: the daemon 
   apply to the container's network namespace (owned by the initial one), so the egress policy and the egress byte
   count are unchanged; `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_MKNOD` for devices, `CAP_SYS_TIME` have no effect.
 - **Kernel attack surface.** Unchanged: every tenant can already create user namespaces (`unshare -Urm` works for
-  uid 1000), and with them get the same namespaced capabilities. What is new is only that the daemon maps 65535 more
+  uid 1000), and with them get the same namespaced capabilities. What is new is only that the daemon maps the other
   ids, owning nothing, and builds overlays over the image for the VM.
 - **The platform's runtime state.** `/run` (crun's state, `cloudchamber.pid`, `/run/cloudchamber/{proc,sys}`) is not
   in the tenant's root at all. An image directory with another filesystem mounted over it is never cloned.

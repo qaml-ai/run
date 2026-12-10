@@ -1,13 +1,14 @@
 package main
 
 // Root users (root-in-userns): tenant commands in every dedicated Cloudflare container run as root of their own user
-// namespace, with uids and gids 0-65535, in a root filesystem of their own. The threat model is in
+// namespace, with uids and gids 0-4294867294 (Docker's range but for its last 100000 ids), in a root filesystem of
+// their own. The threat model is in
 // v2/docs/CAMELFS_SECURITY.md ("Root users").
 //
 // The mapping (inside -> kernel id):
 //
 //	0          -> 1000            the tenant's uid today: the workspace's files belong to root inside
-//	1..65535   -> 100001..165535  ids that own nothing outside the namespace
+//	1..4294867294 -> 100001..4294967294  ids that own nothing outside the namespace (4294967295 is no id)
 //
 // Nothing the daemon owns is mapped: uid/gid 0 outside is the overflow id (65534) inside, so the tenant's root has
 // no capability over the daemon's processes, memory, files or mounts. Its capabilities hold only in its own user
@@ -48,8 +49,10 @@ const (
 	rootUsersTenantUID = 1000
 	// rootUsersSubBase + n is the kernel id of uid n inside (1 <= n < rootUsersIDs).
 	rootUsersSubBase = 100000
-	// rootUsersIDs: uids 0-65535 inside (rewardkit and useradd pick from 10000 up; 65534 is nobody).
-	rootUsersIDs = 65536
+	// rootUsersIDs: uids 0-4294867294 inside, every kernel id from rootUsersSubBase+1 up to the last valid one
+	// (4294967294). Programs pick ids anywhere in Docker's 32-bit range (rewardkit and useradd from 10000 up, a
+	// Terminal-Bench verifier 10000 + randbelow(10^9)); a chown or setresuid to an id outside the map is EINVAL.
+	rootUsersIDs = 1<<32 - 1 - rootUsersSubBase
 
 	sandboxInitArg = "__sandbox-init"
 	usernsHoldArg  = "__userns-hold"

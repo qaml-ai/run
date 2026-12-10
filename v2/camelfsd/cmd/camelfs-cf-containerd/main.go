@@ -598,7 +598,7 @@ type vmSession struct {
 	sessionLink bool
 	// memoryDir: the mount linked /mnt/memory to the workspace's mnt/memory (see memory_dir.go).
 	memoryDir bool
-	// rootUsers: commands run as root of a user namespace with uids 0-65535, in sandbox (rootns.go).
+	// rootUsers: commands run as root of a user namespace with uids 0-4294867294, in sandbox (rootns.go).
 	rootUsers bool
 	sandbox   *sandboxRoot
 	// blobs holds the large files of collected chunks until the Worker read them (delta_blobs.go).

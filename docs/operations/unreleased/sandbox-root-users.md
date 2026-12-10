@@ -1,7 +1,7 @@
 ### Root users is the only Cloudflare sandbox mode
 
 Every Cloudflare sandbox VM now runs its commands (and `sandbox.services`) as root of its own user namespace with uids
-and gids 0-65535, in a root filesystem of its own: `useradd`, `su`, `chown` to any of those ids, `apt-get install` and
+and gids 0-4294867294 (Docker's 32-bit range but for its last 100000 ids), in a root filesystem of its own: `useradd`, `su`, `chown` to any of those ids, `apt-get install` and
 services that drop privileges (Postgres, nginx) work out of the box. Changes outside `/workspace` last for the VM's
 life; checkpoints keep content and the executable bit, never owners (existing non-root workspace files are owned by uid
 1000, which maps to root inside). Threat model in `v2/docs/CAMELFS_SECURITY.md` ("Root users").
