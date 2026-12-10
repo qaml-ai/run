@@ -13,6 +13,15 @@ export class TenantDO extends RuntimeTenantDO {
     if (res.rowsWritten === 0) throw new Error(`API key ${keyId} not found`);
     return { keyId, scopes };
   }
+
+  rotateAgentTokenForTest(agentId: string): { agentId: string } {
+    const res = this.ctx.storage.sql.exec(
+      `UPDATE agents_index SET token_hash = 'rotated_' || ?1 WHERE id = ?1`,
+      agentId,
+    );
+    if (res.rowsWritten === 0) throw new Error(`Agent ${agentId} not found`);
+    return { agentId };
+  }
 }
 
 /**
@@ -204,6 +213,10 @@ export default {
         case "set-key-scopes": {
           const body = (await request.json()) as { keyId: string; scopes: string[] };
           return Response.json(await stub.setKeyScopesForTest(body.keyId, body.scopes));
+        }
+        case "rotate-agent-token": {
+          const body = (await request.json()) as { agentId: string };
+          return Response.json(await stub.rotateAgentTokenForTest(body.agentId));
         }
         default:
           return new Response(null, { status: 404 });
