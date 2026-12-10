@@ -108,6 +108,7 @@ import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted,
 import { createProviderRequestHook, responseCost, wasReasoningRetried } from "./models.ts";
 import { concreteModelId } from "../model-ids.ts";
 import { assertDelegateAllowed, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
+import { DEFAULT_HUMAN_INPUT_TTL_MS } from "../lib/codemode-park-policy.ts";
 import { resolveDelegateMaxParallel } from "../lib/agent-policy.ts";
 import { provisionChildWorkspace } from "../lib/child-branch.ts";
 
@@ -904,7 +905,7 @@ type AskHumanCheckpoint = {
 export function createCamelRunHumanExtension(
   options?: CamelRunHumanExtensionOptions,
 ): Extension {
-  const timeoutMs = options?.defaultTimeoutMs ?? 14 * 24 * 60 * 60 * 1000;
+  const timeoutMs = options?.defaultTimeoutMs ?? DEFAULT_HUMAN_INPUT_TTL_MS;
 
   const askHumanTool = defineTool<
     ReturnType<typeof askHumanSchema>,
@@ -1778,7 +1779,7 @@ function buildStatelessMcpTool(
   discovered: DiscoveredMcpTool,
   options: CamelRunMcpExtensionOptions,
 ): ToolRegistration {
-  const timeoutMs = options.defaultInputTimeoutMs ?? 14 * 24 * 60 * 60 * 1000;
+  const timeoutMs = options.defaultInputTimeoutMs ?? DEFAULT_HUMAN_INPUT_TTL_MS;
   // Signed runtime MCP servers can mark interactive human-prompt tools `_meta["agent-runtime/exposure"] = "direct"`:
   // keep them directly callable by the model (outside codemode and non-deferred so tool_search stays off).
   const isDirectOnly = discovered.server.auth?.type === "runtime" && discovered.exposure === "direct";

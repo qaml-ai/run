@@ -509,7 +509,6 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
     "task_status",
     "get_history",
     "list_inputs",
-    "list_waits",
     "answer_input",
     "abort_agent",
     "list_schedules",
@@ -523,6 +522,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   ]) {
     assert.ok(toolNames.has(expected), `Missing tool ${expected}`);
   }
+  assert.equal(toolNames.has("list_waits"), false, "duplicate list_waits tool should be removed");
 
   let rpcId = 10;
   const callTenantTool = async (

@@ -5,9 +5,10 @@ description: Run long or multi-step work in camelRun's cloud from a local coding
 
 # camelRun workflows from Hosted MCP
 
-**Pick the tool.** `delegate_task`: one coding task on a repository (branch and pull request). `fan_out`: one prompt over
-a list of items. `run_workflow`: anything with steps, loops, fix-until-green or mixed workers. All three run on the same
-engine and return a `taskId`; `run_workflow` is the general way to run work asynchronously.
+**Pick the tool.** `delegate_task`: one coding task on a repository (branch and pull request, coding core). `fan_out`: one
+prompt over a list of items (swarm batch engine). `run_workflow`: anything with steps, loops, fix-until-green or mixed
+workers (JS workflow runner). All three return a `taskId` for `task_status`, `task_result`, and `task_cancel`;
+`run_workflow` is the general way to run work asynchronously.
 
 1. **Validate first**: `run_workflow({ code, budgetUsd, validateOnly: true, model? })` compiles and preflights the
    script (syntax, methods, literal `model` ids reported in `plan.models`, definitions, and host) and spends nothing. Fix

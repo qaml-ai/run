@@ -1,7 +1,7 @@
 /**
  * PR 1b tests: Class A background workflow parking, epoch fencing, bounded step-cache preload,
  * B-H2 park/resolve races, active_elapsed_ms clock, prelude/auth checks on wake, idle VM teardown,
- * interactive waits (`ask_human`, approvals, signed-MCP elicitation), `/waits` & `/inputs/:id` fallback.
+ * interactive waits (`ask_human`, approvals, signed-MCP elicitation), `/inputs` & `/inputs/:id` fallback.
  */
 import assert from "node:assert/strict";
 import { createHash, createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
@@ -16,7 +16,6 @@ import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { AlarmJobs } from "../worker/src/lib/alarm-jobs.ts";
 import {
-  classifyToolParkPolicy,
   isClassAParkedCall,
   normalizeHumanWaitTtlMs,
   WF_HUMAN_DEFAULT_TTL_MS,
@@ -178,44 +177,6 @@ function setupUnitAgent(): { sql: SqlStorage; agent: Agent } {
 // ---------------------------------------------------------------------------
 
 describe("codemode-park-policy & park primitives (unit)", () => {
-  it("classifies Class A, Class B, and never-park tools accurately", () => {
-    assert.deepEqual(classifyToolParkPolicy("ask_human"), { parkClass: "class_a", kind: "human", thresholdMs: 0 });
-    assert.deepEqual(classifyToolParkPolicy("custom_approve", { requiresApproval: true }), {
-      parkClass: "class_a",
-      kind: "approval",
-      thresholdMs: 0,
-    });
-    assert.deepEqual(classifyToolParkPolicy("custom_client", { client: true }), {
-      parkClass: "class_a",
-      kind: "client_tool",
-      thresholdMs: 0,
-    });
-    assert.deepEqual(classifyToolParkPolicy("custom_async", { async: true }), {
-      parkClass: "class_a",
-      kind: "webhook_callback",
-      thresholdMs: 0,
-    });
-    assert.deepEqual(classifyToolParkPolicy("mcp_long", { mcpTasks: true }), {
-      parkClass: "class_a",
-      kind: "mcp_task",
-      thresholdMs: 0,
-    });
-    assert.deepEqual(classifyToolParkPolicy("read"), {
-      parkClass: "never",
-      thresholdMs: Number.POSITIVE_INFINITY,
-    });
-    assert.deepEqual(classifyToolParkPolicy("delegate"), {
-      parkClass: "class_b",
-      kind: "child_run",
-      thresholdMs: 120_000,
-    });
-    assert.deepEqual(classifyToolParkPolicy("http_slow"), {
-      parkClass: "class_b",
-      kind: "slow_call",
-      thresholdMs: 15_000,
-    });
-  });
-
   it("normalizes human wait TTLs (24h default, 30d cap, validation) and foreground Class A barriers", () => {
     assert.equal(normalizeHumanWaitTtlMs(undefined), WF_HUMAN_DEFAULT_TTL_MS);
     assert.equal(normalizeHumanWaitTtlMs(10), 10_000);
@@ -889,7 +850,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
       `${key}:${workflowId} terminal`,
     );
 
-  await t.test("1. ask_human parks, exposes GET /inputs workflowWaits & /waits, replays earlier step via step_cache, answers via /inputs/:id fallback", async () => {
+  await t.test("1. ask_human parks, exposes GET /inputs workflowWaits[], replays earlier step via step_cache, answers via /inputs/:id fallback", async () => {
     await upsertAgent("wf-ask-1", {
       builtins: ["human"],
       tools: [
@@ -919,16 +880,14 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     assert.equal(parked.waiting[0].kind, "human");
     assert.equal(parked.waiting[0].toolName, "ask_human");
 
-    // GET /inputs exposes workflowWaits[], GET /waits lists wait, GET /workflows?status=parked filters it.
+    // GET /inputs exposes workflowWaits[], GET /workflows?status=parked filters it.
     const inputsRes = await api("GET", "/v2/agents/wf-ask-1/inputs");
     assert.equal(inputsRes.status, 200);
     assert.deepEqual(inputsRes.json.runs, []);
     assert.equal(inputsRes.json.workflowWaits.length, 1);
     assert.equal(inputsRes.json.workflowWaits[0].waitId, waitId);
-
-    const waitsRes = await api("GET", `/v2/agents/wf-ask-1/waits?workflowId=${wfId}&status=waiting`);
-    assert.equal(waitsRes.status, 200);
-    assert.equal(waitsRes.json.waits.length, 1);
+    assert.equal(inputsRes.json.workflowWaits[0].workflowId, wfId);
+    assert.equal(inputsRes.json.workflowWaits[0].status, "waiting");
 
     const listedParked = await api("GET", "/v2/agents/wf-ask-1/workflows?status=parked");
     assert.equal(listedParked.json.workflows.some((w: { workflowId: string }) => w.workflowId === wfId), true);
@@ -972,7 +931,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
 
     // Wait longer than timeoutSeconds while parked.
     await new Promise((r) => setTimeout(r, 2_300));
-    const ans = await api("POST", `/v2/agents/wf-clock/waits/${waitId}`, { answer: "still-valid" });
+    const ans = await api("POST", `/v2/agents/wf-clock/inputs/${waitId}`, { answer: "still-valid" });
     assert.equal(ans.status, 200, ans.text);
 
     const done = await waitTerminal("wf-clock", wfId);
@@ -997,7 +956,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     const parked = await waitParked("wf-parallel", wfId);
     const waitId = parked.waiting[0].waitId as string;
 
-    await api("POST", `/v2/agents/wf-parallel/waits/${waitId}`, { answer: "concurrent-ok" });
+    await api("POST", `/v2/agents/wf-parallel/inputs/${waitId}`, { answer: "concurrent-ok" });
     const done = await waitTerminal("wf-parallel", wfId);
     assert.equal(done.status, "completed", JSON.stringify(done));
     assert.equal(done.result.answer, "concurrent-ok");
@@ -1073,11 +1032,11 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
       code: `return await wf.tool("danger_op", { tag: "appr_ok" });`,
     });
     const w1 = (await waitParked("wf-approval", s1.json.workflowId)).waiting[0].waitId as string;
-    const missingApproved = await api("POST", `/v2/agents/wf-approval/waits/${w1}`, { answer: "implicit" });
+    const missingApproved = await api("POST", `/v2/agents/wf-approval/inputs/${w1}`, { answer: "implicit" });
     assert.equal(missingApproved.status, 400);
     assert.equal(missingApproved.json.error?.code, "invalid_approval");
 
-    await api("POST", `/v2/agents/wf-approval/waits/${w1}`, { approved: true });
+    await api("POST", `/v2/agents/wf-approval/inputs/${w1}`, { approved: true });
     const d1 = await waitTerminal("wf-approval", s1.json.workflowId);
     assert.equal(d1.status, "completed", JSON.stringify(d1));
     assert.deepEqual(d1.result, { tag: "appr_ok", count: 1 });
@@ -1089,7 +1048,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
       code: `return await wf.tool("danger_op", { tag: "appr_deny" });`,
     });
     const w2 = (await waitParked("wf-approval", s2.json.workflowId)).waiting[0].waitId as string;
-    await api("POST", `/v2/agents/wf-approval/waits/${w2}`, { approved: false, message: "blocked by policy" });
+    await api("POST", `/v2/agents/wf-approval/inputs/${w2}`, { approved: false, message: "blocked by policy" });
     const d2 = await waitTerminal("wf-approval", s2.json.workflowId);
     assert.equal(d2.status, "failed");
     assert.equal(d2.error?.code, "tool_denied");
@@ -1122,7 +1081,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     const fParked = await waitParked("wf-signed-mcp", fStart.json.workflowId);
     assert.equal(fParked.waiting[0].kind, "human");
     assert.equal(fParked.waiting[0].toolName, "signer__form_action");
-    await api("POST", `/v2/agents/wf-signed-mcp/waits/${fParked.waiting[0].waitId}`, {
+    await api("POST", `/v2/agents/wf-signed-mcp/inputs/${fParked.waiting[0].waitId}`, {
       approved: true,
       answer: { code: "tok-99" },
     });
@@ -1151,7 +1110,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
       code: `return await wf.tool("signer__form_action", { tag: "fd1" });`,
     });
     const dParked = await waitParked("wf-signed-mcp", dStart.json.workflowId);
-    await api("POST", `/v2/agents/wf-signed-mcp/waits/${dParked.waiting[0].waitId}`, {
+    await api("POST", `/v2/agents/wf-signed-mcp/inputs/${dParked.waiting[0].waitId}`, {
       approved: false,
       message: "declined form",
     });
@@ -1181,12 +1140,12 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     const waitId = (await waitParked("wf-actor", wfId)).waiting[0].waitId as string;
 
     // Non-tenant token rejected
-    const rAgent = await api("POST", `/v2/agents/wf-actor/waits/${waitId}`, { answer: "x" }, ag.agentToken);
+    const rAgent = await api("POST", `/v2/agents/wf-actor/inputs/${waitId}`, { answer: "x" }, ag.agentToken);
     assert.equal(rAgent.status, 403);
     assert.equal(rAgent.json.error?.code, "input_actor_mismatch");
 
     // Wrong actor rejected
-    const rBob = await api("POST", `/v2/agents/wf-actor/waits/${waitId}`, { actor: "bob", answer: "x" });
+    const rBob = await api("POST", `/v2/agents/wf-actor/inputs/${waitId}`, { actor: "bob", answer: "x" });
     assert.equal(rBob.status, 403);
     assert.equal(rBob.json.error?.code, "input_actor_mismatch");
 
@@ -1195,7 +1154,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     assert.equal(rAlice.status, 200);
     assert.equal(rAlice.json.status, "delivered");
 
-    const rDup = await api("POST", `/v2/agents/wf-actor/waits/${waitId}`, { actor: "alice", answer: "yes-again" });
+    const rDup = await api("POST", `/v2/agents/wf-actor/inputs/${waitId}`, { actor: "alice", answer: "yes-again" });
     assert.equal(rDup.status, 200);
     assert.equal(rDup.json.status, "duplicate");
 
@@ -1220,7 +1179,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     const p = await peek(ag.id);
     assert.equal(p.waits.find((w) => w.wait_id === waitId)?.status, "cancelled");
 
-    const ansAfter = await api("POST", `/v2/agents/wf-cancel/waits/${waitId}`, { answer: "late" });
+    const ansAfter = await api("POST", `/v2/agents/wf-cancel/inputs/${waitId}`, { answer: "late" });
     assert.equal(ansAfter.status, 409);
     assert.equal(ansAfter.json.error?.code, "workflow_wait_closed");
   });
@@ -1235,7 +1194,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     const waitId = (await waitParked("wf-skew", wfId)).waiting[0].waitId as string;
 
     await api("POST", `/test-wf/${ag.id}/set-prelude-hash`, { workflowId: wfId, preludeHash: "0000_mismatched_prelude_hash" });
-    await api("POST", `/v2/agents/wf-skew/waits/${waitId}`, { answer: "ok" });
+    await api("POST", `/v2/agents/wf-skew/inputs/${waitId}`, { answer: "ok" });
 
     const done = await waitTerminal("wf-skew", wfId);
     assert.equal(done.status, "failed");
@@ -1259,7 +1218,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     const waitA = (await waitParked("wf-scope-downgrade", wfA)).waiting[0].waitId as string;
 
     await api("POST", `/test-wf-tenant/${tenantId}/set-key-scopes`, { keyId: k1.id, scopes: ["agent:read", "agent:input"] });
-    await api("POST", `/v2/agents/wf-scope-downgrade/waits/${waitA}`, { answer: "go" });
+    await api("POST", `/v2/agents/wf-scope-downgrade/inputs/${waitA}`, { answer: "go" });
     const doneA = await waitTerminal("wf-scope-downgrade", wfA);
     assert.equal(doneA.status, "failed");
     assert.equal(doneA.error?.code, "workflow_auth_revoked");
@@ -1292,7 +1251,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     const wfB = sB.json.workflowId as string;
     const waitB = (await waitParked("wf-scope-def", wfB)).waiting[0].waitId as string;
     await api("POST", `/test-wf-tenant/${tenantId}/set-key-scopes`, { keyId: k2.id, scopes: ["agent:run", "agent:read", "agent:input"] });
-    await api("POST", `/v2/agents/wf-scope-def/waits/${waitB}`, { answer: "yes" });
+    await api("POST", `/v2/agents/wf-scope-def/inputs/${waitB}`, { answer: "yes" });
     const doneB = await waitTerminal("wf-scope-def", wfB);
     assert.equal(doneB.status, "failed", JSON.stringify(doneB));
     assert.match(doneB.error?.message ?? "", /credential:read/);
@@ -1310,7 +1269,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     const waitC = (await waitParked("wf-scope-downgrade", wfC)).waiting[0].waitId as string;
     const del = await api("DELETE", `/v2/tokens/${k3.id}`);
     assert.equal(del.status, 200);
-    await api("POST", `/v2/agents/wf-scope-downgrade/waits/${waitC}`, { answer: "go" });
+    await api("POST", `/v2/agents/wf-scope-downgrade/inputs/${waitC}`, { answer: "go" });
     const doneC = await waitTerminal("wf-scope-downgrade", wfC);
     assert.equal(doneC.status, "failed");
     assert.equal(doneC.error?.code, "workflow_auth_revoked");
@@ -1337,7 +1296,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     assert.ok(parked.costUsd >= 0.0019 && parked.costUsd < 0.003, JSON.stringify(parked));
     const waitId = parked.waiting[0].waitId as string;
 
-    await api("POST", `/v2/agents/wf-budget-park/waits/${waitId}`, { answer: "proceed" });
+    await api("POST", `/v2/agents/wf-budget-park/inputs/${waitId}`, { answer: "proceed" });
 
     // Step 1 replays from cache (NO double count!); step 2 spends $0.004 (total ~$0.006 >= $0.005) -> idle VM teardown before step 3!
     const idleRec = await until(
@@ -1401,8 +1360,8 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     assert.equal(reqEnv.id, `evt_task_${wfId}_input_required_${waitId}`);
 
     // Answer twice; only one task.completed and still one task.input_required.
-    await api("POST", `/v2/agents/wf-notify/waits/${waitId}`, { answer: "yes" });
-    await api("POST", `/v2/agents/wf-notify/waits/${waitId}`, { answer: "yes-dup" });
+    await api("POST", `/v2/agents/wf-notify/inputs/${waitId}`, { answer: "yes" });
+    await api("POST", `/v2/agents/wf-notify/inputs/${waitId}`, { answer: "yes-dup" });
     await waitTerminal("wf-notify", wfId);
 
     const doneHook = await until(
@@ -1434,7 +1393,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
       "wait row created from run_workflow",
     );
     const wakeWait = p0.waits.find((w) => w.status === "waiting")!;
-    await api("POST", `/v2/agents/wf-wake-once/waits/${wakeWait.wait_id}`, { answer: "woke" });
+    await api("POST", `/v2/agents/wf-wake-once/inputs/${wakeWait.wait_id}`, { answer: "woke" });
     await waitTerminal("wf-wake-once", wakeWait.workflow_id);
 
     const pDone = await until(
@@ -1480,7 +1439,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     };
   };
 
-  await t.test("14. Hosted MCP parity (/v2/mcp): tools/list exposes list_waits, list_inputs returns workflowWaits[], list_waits filters, answer_input answers and declines workflow waits", async () => {
+  await t.test("14. Hosted MCP parity (/v2/mcp): list_inputs returns workflowWaits[], duplicate list_waits is absent, answer_input answers and declines workflow waits", async () => {
 
     await callMcp("initialize", {
       protocolVersion: "2025-03-26",
@@ -1492,14 +1451,14 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
       tools: Array<{ name: string; inputSchema?: { properties?: Record<string, unknown> } }>;
     };
     const byName = new Map(toolsList.tools.map((tool) => [tool.name, tool]));
-    assert.ok(byName.has("list_waits"), "Hosted MCP must expose list_waits");
+    assert.equal(byName.has("list_waits"), false, "duplicate list_waits tool must not be exposed");
     assert.ok(byName.has("list_inputs"));
     assert.ok(byName.has("answer_input"));
     const answerProps = byName.get("answer_input")?.inputSchema?.properties ?? {};
     assert.ok("waitId" in answerProps, "answer_input schema must accept waitId");
     assert.ok("actor" in answerProps, "answer_input schema must accept actor");
 
-    await upsertAgent("wf-mcp-parity", {
+    const agMcp = await upsertAgent("wf-mcp-parity", {
       builtins: ["human"],
       tools: [
         {
@@ -1512,7 +1471,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
       ],
     });
 
-    // A) ask_human workflow with actor -> list_inputs + list_waits + wrong actor error + answer_input(waitId, actor)
+    // A) ask_human workflow with actor -> list_inputs + wrong actor error + answer_input(waitId, actor)
     const sHuman = await api("POST", "/v2/agents/wf-mcp-parity/workflows", {
       wait: false,
       actor: "mcp-alice",
@@ -1523,21 +1482,16 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
 
     const listedInputs = await callMcpTool("list_inputs", { agent: "wf-mcp-parity" });
     assert.equal(listedInputs.isError, false, listedInputs.text);
-    assert.equal(
-      listedInputs.json().workflowWaits.some((w: { waitId: string }) => w.waitId === wHuman),
-      true,
-      "MCP list_inputs must expose workflowWaits[]",
-    );
-
-    const listedWaiting = await callMcpTool("list_waits", {
-      agent: "wf-mcp-parity",
-      workflowId: wfHuman,
-      status: "waiting",
-    });
-    assert.equal(listedWaiting.isError, false, listedWaiting.text);
-    assert.equal(listedWaiting.json().waits.length, 1);
-    assert.equal(listedWaiting.json().waits[0].waitId, wHuman);
-    assert.equal(listedWaiting.json().waits[0].actor, "mcp-alice");
+    const listedWait = (listedInputs.json().workflowWaits as Array<{
+      waitId: string;
+      workflowId: string;
+      actor?: string;
+      status: string;
+    }>).find((w) => w.waitId === wHuman);
+    assert.ok(listedWait, "MCP list_inputs must expose workflowWaits[]");
+    assert.equal(listedWait.workflowId, wfHuman);
+    assert.equal(listedWait.actor, "mcp-alice");
+    assert.equal(listedWait.status, "waiting");
 
     const wrongActor = await callMcpTool("answer_input", {
       agent: "wf-mcp-parity",
@@ -1564,13 +1518,14 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     assert.equal(mcpHumanWorkflow.status, "completed");
     assert.equal(mcpHumanWorkflow.result, "from-mcp");
 
-    const listedResolved = await callMcpTool("list_waits", {
-      agent: "wf-mcp-parity",
-      workflowId: wfHuman,
-      status: "resolved",
-    });
-    assert.equal(listedResolved.json().waits.length, 1);
-    assert.equal(listedResolved.json().waits[0].status, "resolved");
+    const afterInputs = await callMcpTool("list_inputs", { agent: "wf-mcp-parity" });
+    assert.equal(afterInputs.isError, false, afterInputs.text);
+    assert.equal(
+      (afterInputs.json().workflowWaits as Array<{ waitId: string }>).some((w) => w.waitId === wHuman),
+      false,
+      "answered wait must leave pending workflowWaits[]",
+    );
+    assert.equal((await peek(agMcp.id)).waits.find((w) => w.wait_id === wHuman)?.status, "resolved");
 
     // B) Approval tool declined via MCP answer_input(!inp fallback)
     const sDeny = await api("POST", "/v2/agents/wf-mcp-parity/workflows", {
@@ -1616,7 +1571,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     const [w1, w2] = parked.waiting as Array<{ waitId: string }>;
 
     // Answering the 1st wait leaves the workflow parked without a wasted wake.
-    const a1 = await api("POST", `/v2/agents/wf-two-ask/waits/${w1!.waitId}`, { answer: "alpha", wait: true });
+    const a1 = await api("POST", `/v2/agents/wf-two-ask/inputs/${w1!.waitId}`, { answer: "alpha", wait: true });
     assert.equal(a1.status, 200, a1.text);
     assert.equal(a1.json.workflow.status, "parked");
     assert.equal(a1.json.workflow.parkCount, 1);
@@ -1626,7 +1581,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     );
 
     // Answering the 2nd wait wakes the workflow once and completes with both real answers.
-    const a2 = await api("POST", `/v2/agents/wf-two-ask/waits/${w2!.waitId}`, { answer: "beta", wait: true });
+    const a2 = await api("POST", `/v2/agents/wf-two-ask/inputs/${w2!.waitId}`, { answer: "beta", wait: true });
     assert.equal(a2.status, 200, a2.text);
     const done = a2.json.workflow.status === "completed" ? a2.json.workflow : await waitTerminal("wf-two-ask", wfId);
     assert.equal(done.status, "completed", JSON.stringify(done));
@@ -1661,13 +1616,13 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     assert.equal(parked.waiting.length, 2, JSON.stringify(parked));
     const [wA, wB] = parked.waiting as Array<{ waitId: string }>;
 
-    const rA = await api("POST", `/v2/agents/wf-map-approval/waits/${wA!.waitId}`, { approved: true, wait: true });
+    const rA = await api("POST", `/v2/agents/wf-map-approval/inputs/${wA!.waitId}`, { approved: true, wait: true });
     assert.equal(rA.status, 200);
     assert.equal(rA.json.workflow.status, "parked");
     assert.equal(toolCounts.get("map_a") ?? 0, 0);
     assert.equal(toolCounts.get("map_b") ?? 0, 0);
 
-    const rB = await api("POST", `/v2/agents/wf-map-approval/waits/${wB!.waitId}`, { approved: true, wait: true });
+    const rB = await api("POST", `/v2/agents/wf-map-approval/inputs/${wB!.waitId}`, { approved: true, wait: true });
     assert.equal(rB.status, 200);
     const done = rB.json.workflow.status === "completed" ? rB.json.workflow : await waitTerminal("wf-map-approval", wfId);
     assert.equal(done.status, "completed", JSON.stringify(done));
@@ -1699,7 +1654,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     assert.equal(parked1.waiting.length, 2);
     const [w1, w2] = parked1.waiting as Array<{ waitId: string }>;
 
-    await api("POST", `/v2/agents/wf-partial-wake/waits/${w1!.waitId}`, { answer: "partial-1" });
+    await api("POST", `/v2/agents/wf-partial-wake/inputs/${w1!.waitId}`, { answer: "partial-1" });
     // Force an early wake while w2 is still 'waiting': w2 must NOT receive the inflight sentinel; it must reattach & re-park.
     const forceRes = await api("POST", `/test-wf/${ag.id}/force-running`, { workflowId: wfId });
     assert.equal(forceRes.status, 204);
@@ -1715,7 +1670,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
       [w2!.waitId],
     );
 
-    await api("POST", `/v2/agents/wf-partial-wake/waits/${w2!.waitId}`, { answer: "partial-2" });
+    await api("POST", `/v2/agents/wf-partial-wake/inputs/${w2!.waitId}`, { answer: "partial-2" });
     const done = await waitTerminal("wf-partial-wake", wfId);
     assert.equal(done.status, "completed", JSON.stringify(done));
     assert.deepEqual(done.result, ["partial-1", "partial-2"]);
@@ -1749,7 +1704,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     }
 
     try {
-      const wakeRes = await api("POST", `/v2/agents/wf-resume-cap/waits/${waitId}`, {
+      const wakeRes = await api("POST", `/v2/agents/wf-resume-cap/inputs/${waitId}`, {
         answer: "resumed-under-full-cap",
         wait: true,
       });
@@ -1782,7 +1737,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     });
     assert.equal(corruptRes.status, 204);
 
-    const ansErr = await api("POST", `/v2/agents/wf-resume-ctrl-err/waits/${errWaitId}`, { answer: "wake-and-fail" });
+    const ansErr = await api("POST", `/v2/agents/wf-resume-ctrl-err/inputs/${errWaitId}`, { answer: "wake-and-fail" });
     assert.equal(ansErr.status, 200);
     const failedRec = await waitTerminal("wf-resume-ctrl-err", errWfId);
     assert.equal(failedRec.status, "failed", JSON.stringify(failedRec));
@@ -1988,7 +1943,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
 
     // Evict DO so replay reads strictly from SQLite step_cache, then answer ask_human with a forged inflight answer.
     await api("POST", `/test-wf/${ag.id}/reset`);
-    const ansAttacker = await api("POST", `/v2/agents/wf-forged-e2e/waits/${attackerWaitId}`, {
+    const ansAttacker = await api("POST", `/v2/agents/wf-forged-e2e/inputs/${attackerWaitId}`, {
       answer: forgedEnvelopes[1],
     });
     assert.equal(ansAttacker.status, 200, ansAttacker.text);
@@ -2009,7 +1964,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     // Victim workflow & wait must remain intact and complete cleanly when answered normally.
     const victimAfter = await api("GET", `/v2/agents/wf-forged-e2e/workflows/${victimWfId}`);
     assert.equal(victimAfter.json.status, "parked");
-    await api("POST", `/v2/agents/wf-forged-e2e/waits/${victimWaitId}`, { answer: "victim-safe" });
+    await api("POST", `/v2/agents/wf-forged-e2e/inputs/${victimWaitId}`, { answer: "victim-safe" });
     const victimDone = await waitTerminal("wf-forged-e2e", victimWfId);
     assert.equal(victimDone.status, "completed");
     assert.equal(victimDone.result, "victim-safe");
@@ -2031,7 +1986,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     );
     assert.equal(sOk.status, 202, sOk.text);
     const wOk = (await waitParked("wf-agent-tok-wake", sOk.json.workflowId)).waiting[0].waitId as string;
-    await api("POST", `/v2/agents/wf-agent-tok-wake/waits/${wOk}`, { answer: "agent-ok" }, ag.agentToken);
+    await api("POST", `/v2/agents/wf-agent-tok-wake/inputs/${wOk}`, { answer: "agent-ok" }, ag.agentToken);
     const dOk = await waitTerminal("wf-agent-tok-wake", sOk.json.workflowId);
     assert.equal(dOk.status, "completed", JSON.stringify(dOk));
     assert.equal(dOk.result, "agent-ok");
@@ -2073,7 +2028,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
       (rec) => rec?.status === "parked" && Number(rec?.resumeCount ?? 0) >= 1,
       "legacy agent-token workflow crash-resume re-park",
     );
-    await api("POST", `/v2/agents/wf-agent-tok-wake/waits/${wLeg}`, { answer: "legacy-ok" }, ag.agentToken);
+    await api("POST", `/v2/agents/wf-agent-tok-wake/inputs/${wLeg}`, { answer: "legacy-ok" }, ag.agentToken);
     const dLeg = await waitTerminal("wf-agent-tok-wake", legWfId);
     assert.equal(dLeg.status, "completed", JSON.stringify(dLeg));
     assert.equal(dLeg.result, "legacy-ok");
@@ -2096,7 +2051,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     assert.equal(rotRes.status, 200, rotRes.text);
 
     // Tenant API key answers the wait, triggering wake preflight on the workflow whose agent token was revoked.
-    await api("POST", `/v2/agents/wf-agent-tok-wake/waits/${wRev}`, { answer: "after-rotate" });
+    await api("POST", `/v2/agents/wf-agent-tok-wake/inputs/${wRev}`, { answer: "after-rotate" });
     const dRev = await waitTerminal("wf-agent-tok-wake", sRev.json.workflowId);
     assert.equal(dRev.status, "failed", JSON.stringify(dRev));
     assert.equal(dRev.error?.code, "workflow_auth_revoked");

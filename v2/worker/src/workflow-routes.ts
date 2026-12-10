@@ -121,7 +121,7 @@ function workflowHandle(c: C): { agentKey: string; workflowId: string; taskId: s
   return { agentKey: handle.agentKey, workflowId: handle.workflowId, taskId: raw };
 }
 
-const statusCode = (status: WorkflowRecord["status"]): 200 | 202 | 422 =>
+export const workflowStatusCode = (status: WorkflowRecord["status"]): 200 | 202 | 422 =>
   status === "running" || status === "idle" || status === "parked" ? 202 : status === "failed" ? 422 : 200;
 
 /** A call to an RPC this change adds: an object still on older code (deferred rollout) is `503 do_update_pending`. */
@@ -390,7 +390,7 @@ export function registerWorkflowRoutes(app: Hono<{ Bindings: Env }>, deps: Workf
 
   app.post("/v2/workflows", route("agent:run", async (c, auth) => {
     const { record, view } = await startWorkflowEntry(entryDeps(c, auth), auth, await readBody(c));
-    return c.json(view, statusCode(record.status));
+    return c.json(view, workflowStatusCode(record.status));
   }));
 
   app.get("/v2/workflows/:handle", route("agent:read", async (c, auth) => {

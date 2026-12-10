@@ -6,8 +6,9 @@
  * run_workflow is the way to run long work asynchronously: it returns at once (waitSeconds 0) with a taskId, and the
  * workflow keeps running in the cloud. The caller learns it settled from a signed `notify.webhook` event (exactly once
  * per terminal status and per budget pause, durable across restarts: lib/workflow-notify.ts), or by polling
- * task_status. delegate_task (one coding task on a repository) and fan_out (one prompt over a list) are presets of the
- * same engine for the two most common shapes.
+ * task_status. delegate_task runs one coding task on a repository through the coding core, and fan_out runs one prompt
+ * over a list on the swarm batch engine; all three share task_status, task_result, and task_cancel handles (and
+ * child-runner.ts for child execution).
  *
  * `budgetUsd` is required here and at most `FAN_OUT_MAX_BUDGET_USD` ($50), for fan_out's reason (lib/fan-out.ts): an
  * unattended local agent holds this key, so a mistake must cost a bounded amount. A larger workflow goes through
