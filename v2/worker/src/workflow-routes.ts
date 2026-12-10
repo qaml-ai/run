@@ -289,9 +289,14 @@ export async function validateWorkflowEntry(
   };
 }
 
+export type WorkflowWaitFn = (
+  stub: RpcStub<AgentDO>, workflowId: string, waitMs: number, initial: WorkflowRecord,
+) => Promise<WorkflowRecord>;
+
 /** `POST /v2/workflows`: resolve (or create) the host agent, start the workflow, wait up to `waitSeconds`. */
 export async function startWorkflowEntry(
   d: WorkflowEntryDeps, auth: AuthContext, body: WorkflowEntryBody, policy: WorkflowBudgetPolicy = {},
+  wait?: WorkflowWaitFn,
 ): Promise<{ record: WorkflowRecord; view: Record<string, unknown> }> {
   if (typeof body.code !== "string" || !body.code.trim()) throw new ApiError(400, "invalid_request", "`code` is required");
   const budgetUsd = normalizeWorkflowEntryBudget(body.budgetUsd, auth, policy);
@@ -326,7 +331,9 @@ export async function startWorkflowEntry(
   });
   if (waitMs > 0 && record.status === "running") {
     const id = record.workflowId;
-    record = await newRpc("waitWorkflow", () => stub.waitWorkflow(id, waitMs));
+    record = wait
+      ? await wait(stub, id, waitMs, record)
+      : await newRpc("waitWorkflow", () => stub.waitWorkflow(id, waitMs));
   }
   const id = record.workflowId;
   const page = workflowEventsPage(await newRpc("getWorkflowEventPage", () => stub.getWorkflowEventPage(id, 0)), 0);

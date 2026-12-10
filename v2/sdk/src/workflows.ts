@@ -1,9 +1,9 @@
 /**
  * Typed workflow script helpers for camelRun v2 (`POST /v2/agents/:id/workflows`).
  *
- * Allows TypeScript callers to write type-checked workflow bodies using `wf.run`, `wf.map`,
- * `wf.parallel`, `wf.agent`, `wf.bash`, `wf.commit`, `wf.tool`, `wf.sleep`, and `wf.step`,
- * or generate a map-over-items workflow script safely without manual string interpolation.
+ * Allows TypeScript callers to write type-checked workflow bodies using `camelrun` (`wf` permanent alias) —
+ * `.run`, `.map`, `.parallel`, `.phase`, `.agent`, `.bash`, `.commit`, `.tool`, `.sleep`, and `.step` — or generate a
+ * map-over-items workflow script safely without manual string interpolation.
  */
 import type { RunUsage, SwarmBranchMode, SwarmTarget } from "./types.ts";
 
@@ -70,7 +70,7 @@ export interface WfSettledErr {
 
 export type WfSettled<T> = WfSettledOk<T> | WfSettledErr;
 
-/** Runtime `wf` object injected into every camelRun workflow script. */
+/** Runtime `camelrun` (`wf` alias) object injected into every camelRun workflow script. */
 export interface WfContext {
   agent<TOutput = unknown>(prompt: string, opts?: { outputSchema?: Record<string, unknown>; model?: string }): Promise<WfAgentResult<TOutput>>;
   run<TOutput = unknown>(target: SwarmTarget, promptOrInput: unknown, opts?: WfRunOptions): Promise<WfRunResult<TOutput>>;
@@ -80,6 +80,7 @@ export interface WfContext {
     tasks: ReadonlyArray<((index: number, wf: WfContext) => Promise<T> | T) | string | { prompt: string; outputSchema?: Record<string, unknown>; model?: string }>,
     opts?: WfParallelOptions,
   ): Promise<T[]>;
+  phase<T = unknown>(name: string, fn: (wf: WfContext) => Promise<T> | T): Promise<T>;
   bash(command: string, opts?: { timeoutSeconds?: number; cwd?: string }): Promise<{ exitCode: number; stdout: string; stderr: string; commit?: string }>;
   commit(message?: string): Promise<{ ref: string; commit: string; tree: string }>;
   sleep(ms: number): Promise<{ sleptMs: number; requestedMs?: number }>;
