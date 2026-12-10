@@ -698,13 +698,14 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
     (listedAgents.json().agents as Array<{ key: string }>).some((a) => a.key === "mcp-agent-1"),
   );
   assert.equal(listedAgents.json().total, 1);
-  // The MCP rows are the TenantDO's paged rows (V2-L19); the MCP page itself stays { agents, nextCursor?, total }.
+  // The MCP rows are the TenantDO's paged rows (V2-L19), preserving failures24h summary alongside bounded agents.
   assert.equal(listedAgents.json().agents[0].failedRuns24h, 0);
-  assert.equal(listedAgents.json().failures24h, undefined);
+  assert.deepEqual(listedAgents.json().failures24h, { runs: 0, agents: 0 });
 
   const defAgents = await callTenantTool("definition_agents", { definitionId: "support-bot" });
   assert.equal(defAgents.isError, false);
   assert.equal(defAgents.json().definitionId, "support-bot");
+  assert.deepEqual(defAgents.json().failures24h, { runs: 0, agents: 0 });
   assert.equal(defAgents.json().agents.length, 1);
   assert.equal(defAgents.json().agents[0].key, "mcp-agent-1");
   assert.equal(defAgents.json().agents[0].failedRuns24h, 0);
