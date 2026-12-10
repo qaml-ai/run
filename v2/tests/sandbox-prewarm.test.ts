@@ -83,6 +83,59 @@ async function waitForHealth(url: string, timeoutMs = 15_000): Promise<void> {
   throw new Error(`Timed out waiting for ${url}: ${String(lastErr)}`);
 }
 
+/**
+ * A fake OpenAI-compatible provider that answers no model request until `parties` have arrived, so every run of a burst
+ * is provably in flight (holding its tenant slot) at once. A run decides on its prewarm when it takes its slot, before its
+ * first model call, so once all `parties` requests are here every decision has been made against a burst that really
+ * overlaps. If fewer arrive within `holdMs` it answers anyway and reports how many it saw, so the test fails on that
+ * count instead of hanging.
+ */
+async function startBarrierProvider(parties: number, holdMs = 30_000) {
+  let arrived = 0;
+  let releasedWith: number | undefined;
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  const timer = setTimeout(() => {
+    releasedWith ??= arrived;
+    release();
+  }, holdMs);
+  const server: Server = createHttpServer(async (req, res) => {
+    for await (const _ of req) {
+      // drain the request body
+    }
+    arrived++;
+    if (arrived >= parties && releasedWith === undefined) {
+      releasedWith = arrived;
+      clearTimeout(timer);
+      release();
+    }
+    await released;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(
+      `data: ${JSON.stringify({
+        id: "chatcmpl-burst",
+        choices: [{ index: 0, delta: { role: "assistant", content: "no bash" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 10, completion_tokens: 2 },
+      })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    stats: () => ({ arrived, releasedWith }),
+    close: () => {
+      clearTimeout(timer);
+      release();
+      return new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
 async function startCountingProxy(upstreamUrl: string) {
   const uniqueVms = new Set<string>();
   let mounts = 0;
@@ -569,24 +622,41 @@ describe("sandbox.prewarm & zero-VM workers (E2E with local camelfsd)", () => {
     assert.equal(proxy.stats().uniqueVms, 1);
 
     // 4. Concurrent burst in default "auto": 8 simultaneous non-bash workers suppress speculative prewarm once active > 3.
-    proxy.reset();
-    await Promise.all(
-      Array.from({ length: 8 }, (_, i) =>
-        call("PUT", `/v2/agents/burst-${i}`, { model: "mock/default", builtins: ["files", "bash"] }),
-      ),
-    );
-    assert.equal(proxy.stats().uniqueVms, 0, "auto: 0 VMs on bulk upsert");
-    const burstRuns = await Promise.all(
-      Array.from({ length: 8 }, (_, i) =>
-        call("POST", `/v2/agents/burst-${i}/runs`, { prompt: `[DELAY:400] no bash ${i}`, wait: true }),
-      ),
-    );
-    assert.ok(burstRuns.every((r) => r.body.status === "completed"));
-    await sleep(800);
-    assert.ok(
-      proxy.stats().uniqueVms <= PREWARM_MAX_CONCURRENT_AGENTS,
-      `burst of 8 simultaneous non-bash runs should boot at most ${PREWARM_MAX_CONCURRENT_AGENTS} VMs, got ${proxy.stats().uniqueVms}`,
-    );
+    // Each run's model call is held until all 8 are in flight, so the 8 runs really overlap however slowly a loaded runner
+    // admits them: the k-th run to take a slot sees k busy agents, so exactly the first PREWARM_MAX_CONCURRENT_AGENTS
+    // prewarm. (With a fixed [DELAY:400] model, an early run could finish before a late one was admitted; that late
+    // run then rightly prewarmed, and CI saw 4 VMs.)
+    const barrier = await startBarrierProvider(8);
+    try {
+      assert.equal(
+        (await call("PUT", "/v2/providers/openrouter", { apiKey: "fake-openrouter-key", baseUrl: `${barrier.url}/v1` })).status,
+        200,
+      );
+      proxy.reset();
+      await Promise.all(
+        Array.from({ length: 8 }, (_, i) =>
+          call("PUT", `/v2/agents/burst-${i}`, { model: "openrouter/deepseek/deepseek-v4.1-flash", builtins: ["files", "bash"] }),
+        ),
+      );
+      assert.equal(proxy.stats().uniqueVms, 0, "auto: 0 VMs on bulk upsert");
+      const burstRuns = await Promise.all(
+        Array.from({ length: 8 }, (_, i) =>
+          call("POST", `/v2/agents/burst-${i}/runs`, { prompt: `no bash ${i}`, wait: true }),
+        ),
+      );
+      assert.deepEqual(barrier.stats(), { arrived: 8, releasedWith: 8 }, "all 8 burst runs were in flight at once");
+      assert.ok(burstRuns.every((r) => r.body.status === "completed"), JSON.stringify(burstRuns.map((r) => r.body.status)));
+      // Every prewarm decision was made before the barrier released; wait only for the allowed prewarms' boots to land.
+      const deadline = Date.now() + 10_000;
+      while (proxy.stats().uniqueVms < PREWARM_MAX_CONCURRENT_AGENTS && Date.now() < deadline) await sleep(50);
+      assert.equal(
+        proxy.stats().uniqueVms,
+        PREWARM_MAX_CONCURRENT_AGENTS,
+        `burst of 8 overlapping non-bash runs should prewarm exactly the first ${PREWARM_MAX_CONCURRENT_AGENTS} admitted, got ${proxy.stats().uniqueVms}`,
+      );
+    } finally {
+      await barrier.close();
+    }
   });
 
   it("wf.map over 20 ephemeral workers with bash builtin and 0 exec boots 0 VMs; exec and prewarm:'always' behave as configured", async () => {
