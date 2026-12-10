@@ -367,6 +367,7 @@ describe("swarms and task control over Hosted MCP", () => {
       const st = await call("task_status", { taskId: out.taskId, cursor, waitSeconds: 3 });
       assert.ok(!st.isError, st.text);
       for (const it of st.json.newItems) seen.set(it.index, (seen.get(it.index) ?? 0) + 1);
+      assert.ok(st.text.indexOf('"cursor"') < st.text.indexOf('"newItems"'), "cursor comes before newItems");
       assert.ok(st.json.cursor >= cursor, "the cursor never goes back");
       cursor = st.json.cursor;
       status = st.json.status;

@@ -140,9 +140,12 @@ export async function followSwarmTask(
     });
   }
   const running = !isTerminal(page.summary.status);
+  // cursor, moreItems, nextPollSeconds and hint come before newItems, so a client that cuts the reply keeps them. Size:
+  // at most SWARM_FEED_LIMIT (50) items of a 200-character summary and a 300-character error each (batch-engine.ts
+  // compactItem), about 650 bytes pretty-printed for ASCII text, so about 33 KB, under run-poll.ts MAX_RUN_REPLY_BYTES
+  // (40 KB); multibyte text can make it larger, which is why the polling fields come first.
   return {
     ...swarmView(page.summary),
-    ...(cursor !== undefined ? { newItems: page.items } : {}),
     cursor: page.cursor,
     ...(page.more ? { moreItems: true } : {}),
     ...(running
@@ -155,6 +158,7 @@ export async function followSwarmTask(
             ? "Finished. More newly settled items wait: call task_status with the new cursor, or task_result { taskId } for the whole table."
             : "Finished. task_result { taskId } pages the table (index, status, summary, cost); task_item { taskId, index } gives one item in full.",
         }),
+    ...(cursor !== undefined ? { newItems: page.items } : {}),
   };
 }
 
