@@ -5,6 +5,7 @@
 import type { TenantDO } from "../tenant-do.ts";
 import { ApiError, type AgentUpsertInput } from "../types.ts";
 import { scrubRunVerification, scrubVerifyOutput, type ScrubbableVerification } from "./verify-scrub.ts";
+import { boundRunFilesChanged } from "./files-changed.ts";
 
 const SECRET_KEY_RE = /^(token|agentToken|repoToken|sealedToken|apiKey|secret|password|authorization)$/i;
 export const REDACTED = "***";
@@ -88,6 +89,14 @@ export function redactRunRecord<T extends { verify?: unknown; verification?: unk
   };
 }
 
+/**
+ * A run record as the REST API returns it: secrets redacted (redactRunRecord) and `filesChanged` bounded, with its
+ * count fields (lib/files-changed.ts). The stored record keeps every path.
+ */
+export function publicRunRecord<T extends { verify?: unknown; verification?: unknown; filesChanged?: readonly string[] | null }>(run: T): T {
+  return boundRunFilesChanged(redactRunRecord(run));
+}
+
 export function redactAgentConfigFields<T extends {
   agentToken?: unknown;
   sealedToken?: unknown;
@@ -111,7 +120,7 @@ export function redactAgentConfigFields<T extends {
   if (Array.isArray(copy.mcpServers)) copy.mcpServers = copy.mcpServers.map((s) => redactSecretObject(s));
   if (Array.isArray(copy.tools)) copy.tools = copy.tools.map((t) => redactSecretObject(t));
   if (copy.verify !== undefined) copy.verify = redactVerifySpec(copy.verify);
-  if (copy.lastRun && typeof copy.lastRun === "object") copy.lastRun = redactRunRecord(copy.lastRun as { verify?: unknown; verification?: unknown });
+  if (copy.lastRun && typeof copy.lastRun === "object") copy.lastRun = publicRunRecord(copy.lastRun as { verify?: unknown; verification?: unknown; filesChanged?: string[] });
   return copy;
 }
 

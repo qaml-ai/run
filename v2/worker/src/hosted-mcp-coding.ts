@@ -151,7 +151,10 @@ export interface CodingToolDeps {
   publicOrigin: string;
   register: RegisterFn;
   /** hosted-mcp.ts's capped wait and summary (the same as get_run's: task handle, cursor, where to poll next). */
-  followRun: (stub: RpcStub<AgentDO>, agent: { id: string; key: string }, run: RunRecord, waitMs: number, extra: McpExtraLike) => Promise<Record<string, any>>;
+  followRun: (
+    stub: RpcStub<AgentDO>, agent: { id: string; key: string }, run: RunRecord, waitMs: number, extra: McpExtraLike,
+    cursor?: number, shape?: { extend?: (run: RunRecord) => Record<string, unknown> },
+  ) => Promise<Record<string, any>>;
   /** hosted-mcp.ts's upsert (the same as `upsert_agent`). */
   upsertAgent: (args: { key: string } & Record<string, unknown>) => Promise<{ id: string; key: string; model: string }>;
 }
@@ -201,16 +204,19 @@ export function registerCodingTools(d: CodingToolDeps): void {
       const extras = { repo: repo.url, preset: preset.slug, budgetUsd };
       // The wait is Hosted MCP's (run-poll.ts): at most MAX_WAIT_SECONDS, and a run still going is a normal result
       // with where to poll next (task_status { taskId, cursor }).
+      // The task view is built from the settled run itself (prUrl, summary and testsPassed come from its full output)
+      // and added inside the reply's 40 KB bound (run-poll.ts boundRunReply). Its text and filesChanged are left to the
+      // run summary, which already carries them bounded.
       const finish = async (agentId: string, first: RunRecord, more: Record<string, unknown>) => {
         const summary = await d.followRun(getAgentStub(d.env, agentId), { id: agentId, key }, first,
-          resolveWaitMs({ wait: args.wait, waitSeconds: args.waitSeconds }, 0), extra);
+          resolveWaitMs({ wait: args.wait, waitSeconds: args.waitSeconds }, 0), extra, undefined, {
+            extend: (run) => {
+              const { text: _text, filesChanged: _files, ...view } = codingTaskView(key, run, { branch });
+              return { ...view, ...extras, ...more };
+            },
+          });
         if (summary.status === "cancelled_wait") return { ...summary, ...extras, ...more };
-        const view = codingTaskView(key, {
-          id: String(summary.runId), status: summary.status as RunRecord["status"], text: String(summary.text ?? ""),
-          output: summary.output ?? null, usage: summary.usage as RunRecord["usage"], error: (summary.error ?? null) as RunRecord["error"],
-          filesChanged: (summary.filesChanged ?? []) as string[],
-        }, { branch });
-        return { ...summary, ...view, ...extras, ...more };
+        return summary;
       };
 
       const existing = await d.tenantStub.resolveAgent(key);

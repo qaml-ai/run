@@ -2,7 +2,7 @@ import { CREDENTIAL_PROVIDER_PREFIX, validateCredentialRecordUpsert } from "./br
 import { registerTeamRoutes } from "./team-routes.ts";
 import { checkSpeedAlert } from "./speed.ts";
 import { SVG_RENDER_LIMITS } from "../../svg-renderer/limits.ts";
-import { redactAgentConfigFields, redactDefinition, redactRunRecord, restoreDefinitionForWrite, restoreVerifySpec, verifyHasRedactedValue } from "./lib/redact.ts";
+import { redactAgentConfigFields, redactDefinition, publicRunRecord, restoreDefinitionForWrite, restoreVerifySpec, verifyHasRedactedValue } from "./lib/redact.ts";
 import {
   handleMediaDeleteRequest,
   handleMediaUploadRequest,
@@ -2163,7 +2163,7 @@ export async function upsertKeyedAgent(
       ...(sandboxStatus ? { sandboxStatus } : {}),
       // Only when on (an agent with it off answers as before).
       ...(initResult.config.asyncTools?.enabled ? { asyncTools: { enabled: true } } : {}),
-      ...(initResult.run ? { run: redactRunRecord(initResult.run) } : {}),
+      ...(initResult.run ? { run: publicRunRecord(initResult.run) } : {}),
     },
     status: initResult.run?.status === "queued" && initResult.run.queuedAt !== undefined
       ? 202
@@ -2349,7 +2349,7 @@ async function startAgentRun(request: Request, env: Env, ctx: Pick<ExecutionCont
     preacquireRunId,
     ...(body.admission === "queue" ? { allowQueue: true } : {}),
   });
-  const rec = redactRunRecord(
+  const rec = publicRunRecord(
     await startPreparedRun(env, ctx, creds.tenantId, prep, preacquireRunId, async (stub, hints) => {
       if (body.verify !== undefined) {
         const normalized = normalizeRunVerify(body.verify);
@@ -2369,11 +2369,11 @@ app.post("/v2/agents/:idOrKey/runs", (c) => startAgentRun(c.req.raw, c.env, c.ex
 
 app.get("/v2/agents/:idOrKey/runs", agentRoute("read", async (c, { stub }) => {
   const state = await stub.getRunState();
-  return c.json({ ...state, runs: state.runs.map(redactRunRecord) });
+  return c.json({ ...state, runs: state.runs.map(publicRunRecord) });
 }));
 
 app.get("/v2/agents/:idOrKey/runs/:runId", agentRoute("read", async (c, { stub }) =>
-  c.json(redactRunRecord(await stub.getRun(param(c, "runId"), c.req.query("by") === "idempotency-key"))),
+  c.json(publicRunRecord(await stub.getRun(param(c, "runId"), c.req.query("by") === "idempotency-key"))),
 ));
 
 // A settled run's changes in the agent's git working copy: a diff or a format-patch mbox, paged (lib/run-artifacts.ts).
@@ -2388,7 +2388,7 @@ app.get("/v2/agents/:idOrKey/runs/:runId/artifacts", agentRoute("read", async (c
 
 app.post("/v2/agents/:idOrKey/runs/:runId/cancel", agentRoute("run", async (c, { stub }) => {
   try {
-    return c.json(redactRunRecord(await stub.cancelRun(param(c, "runId"))));
+    return c.json(publicRunRecord(await stub.cancelRun(param(c, "runId"))));
   } catch (err) {
     if (isMissingRpcMethod(err, "cancelRun")) {
       throw apiError("do_update_pending", "Agent is updating. Retry shortly.");
@@ -2514,11 +2514,11 @@ app.post("/v2/agents/:idOrKey/inputs/:inputId", agentRoute("input", async (c, { 
   if (body.actor !== undefined && auth.kind !== "tenant") {
     throw new ApiError(403, "forbidden", "A tenant credential is required to set the input actor");
   }
-  return c.json(redactRunRecord(await stub.respondToInput(param(c, "inputId"), body, auth.kind === "tenant")));
+  return c.json(publicRunRecord(await stub.respondToInput(param(c, "inputId"), body, auth.kind === "tenant")));
 }));
 
 app.get("/v2/agents/:idOrKey/inputs", agentRoute("read", async (c, { stub }) =>
-  c.json({ runs: (await stub.getRunsWithPendingInputs()).map(redactRunRecord) }),
+  c.json({ runs: (await stub.getRunsWithPendingInputs()).map(publicRunRecord) }),
 ));
 
 app.post("/v2/agents/:idOrKey/schedules", agentRoute("admin", async (c, { stub }) => {
