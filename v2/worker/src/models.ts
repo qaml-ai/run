@@ -129,13 +129,13 @@ export function compactModelView(m: V2ModelView): V2ModelCompactView {
 }
 
 export interface V2ModelPage {
-  models: (V2ModelView | V2ModelCompactView)[];
+  /** The model an agent or task that names none runs on. */
+  defaultModel: string;
   /** Models matching the filters, across all pages. */
   total: number;
   /** Pass as `cursor` for the next page; absent on the last page. */
   nextCursor?: string;
-  /** The model an agent or task that names none runs on. */
-  defaultModel: string;
+  models: (V2ModelView | V2ModelCompactView)[];
 }
 
 /**
@@ -147,15 +147,18 @@ export async function listV2ModelsPage(
   tenantId: string,
   options: V2ModelFilters & { limit?: number; cursor?: string; detail?: boolean },
 ): Promise<V2ModelPage> {
-  const limit = Math.min(MODELS_PAGE_MAX, Math.max(1, Math.floor(options.limit ?? MODELS_PAGE_DEFAULT)));
+  const limit = Number.isFinite(options.limit)
+    ? Math.min(MODELS_PAGE_MAX, Math.max(1, Math.floor(options.limit!)))
+    : MODELS_PAGE_DEFAULT;
   const offset = parsePaginationCursor(options.cursor);
   const [models, me] = await Promise.all([listV2Models(env, tenantId, options), getTenantStub(env, tenantId).getMe()]);
   const page = models.slice(offset, offset + limit);
   const next = offset + page.length;
+  // Metadata first, so a client that clips a long reply still sees the default model and the cursor.
   return {
-    models: options.detail ? page : page.map(compactModelView),
+    defaultModel: me.defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
     total: models.length,
     ...(next < models.length ? { nextCursor: String(next) } : {}),
-    defaultModel: me.defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
+    models: options.detail ? page : page.map(compactModelView),
   };
 }

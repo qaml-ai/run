@@ -116,7 +116,7 @@ import { runCustomerAttentionMonitor } from "./customer-health.ts";
 import { runNewCustomerAlerts } from "./new-customer-alerts.ts";
 import { deepHealth } from "./health-deep.ts";
 import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
-import { listV2Models, listV2ModelsPage } from "./models.ts";
+import { compactModelView, listV2Models, listV2ModelsPage } from "./models.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
 import { assertRootUsersSupported, normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
 import { normalizeSearchConfig } from "./pi/web-search.ts";
@@ -771,14 +771,18 @@ app.get("/v2/models", tenantRoute(["models:read", "agent:read"], async (c, auth)
     query: c.req.query("q"),
     reasoning: reasoning === undefined ? null : reasoning === "true",
   };
-  if (limit === undefined && cursor === undefined) return c.json(await listV2Models(c.env, auth.tenantId, filters));
-  if (limit !== undefined && (!/^\d+$/.test(limit) || !Number.isSafeInteger(Number(limit)) || Number(limit) < 1)) {
-    throw new ApiError(400, "invalid_request", "limit must be a positive integer");
-  }
   if (detail !== undefined && detail !== "true" && detail !== "false") {
     throw new ApiError(400, "invalid_request", "detail must be true or false");
   }
-  // REST pages keep the full objects unless asked for the compact view (`detail=false`); limit is capped at 100.
+  // REST keeps the full objects unless asked for the compact view (`detail=false`), paged or not.
+  if (limit === undefined && cursor === undefined) {
+    const models = await listV2Models(c.env, auth.tenantId, filters);
+    return c.json(detail === "false" ? models.map(compactModelView) : models);
+  }
+  if (limit !== undefined && (!/^\d+$/.test(limit) || !Number.isSafeInteger(Number(limit)) || Number(limit) < 1)) {
+    throw new ApiError(400, "invalid_request", "limit must be a positive integer");
+  }
+  // limit is capped at 100 (MODELS_PAGE_MAX).
   return c.json(await listV2ModelsPage(c.env, auth.tenantId, {
     ...filters,
     limit: limit === undefined ? undefined : Number(limit),
