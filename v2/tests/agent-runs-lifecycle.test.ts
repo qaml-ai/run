@@ -21,7 +21,7 @@ const hooks = registerHooks({
   },
 });
 const { AgentDO, TenantDO } = await import("../worker/src/index.ts");
-const { enqueueOrRunPi, finalizeFollowers, reportStalledRuns } = await import("../worker/src/agent/runs.ts");
+const { enqueueOrRunPi, finalizeFollowers, reportStalledRuns, STALLED_RUN_FAIL_AFTER_MS, unstickRunQueue } = await import("../worker/src/agent/runs.ts");
 const { ensureSql } = await import("../worker/src/agent/storage.ts");
 hooks.deregister();
 
@@ -305,6 +305,36 @@ test("reportStalledRuns suppresses queued false positives behind active/parked r
   insertRunRow(a, { id: "q-orphan", status: "queued", startedAt: now - RUN_STALL_AFTER_MS - 1_000 });
   reportStalledRuns(a, now);
   assert.deepEqual(stalls.map((s) => [s.runId, s.status]), [["q-orphan", "queued"]]);
+});
+
+test("reportStalledRuns and unstickRunQueue leave running runs with unexpired pending inputs alone", async (t) => {
+  const { a } = makeAgent(t, {} as Env);
+  const now = 50_000_000;
+  const stalls: Array<{ runId?: string; status?: string }> = [];
+  t.mock.method(console, "error", (payload: unknown) => {
+    if (payload && typeof payload === "object" && (payload as { event?: string }).event === "run_stalled") {
+      stalls.push(payload as { runId?: string; status?: string });
+    }
+  });
+
+  // Simulates a Promise.all([input1, input2]) codemode run whose first input woke it (status='running')
+  // while it is parked again waiting on the still-pending second input.
+  insertRunRow(a, { id: "r-parked-input", status: "running", startedAt: now - STALLED_RUN_FAIL_AFTER_MS - 60_000 });
+  a.ctx.storage.sql.exec(
+    `INSERT INTO inputs (id, run_id, tool_call_id, kind, prompt_json, status, answer_json, pending_turn_json, expires_at)
+       VALUES ('inp_pending', 'r-parked-input', 'tc_1/c2', 'question', '{"question":"Q2?"}', 'pending', NULL, '{}', ?1)`,
+    now + 60_000,
+  );
+
+  reportStalledRuns(a, now);
+  assert.equal(stalls.length, 0, "pending input must shield parked running run from reportStalledRuns");
+
+  const unstuck = await unstickRunQueue(a, now);
+  assert.equal(unstuck, null, "pending input must shield parked running run from unstickRunQueue");
+  const row = a.ctx.storage.sql
+    .exec<{ status: string }>("SELECT status FROM runs WHERE id = 'r-parked-input'")
+    .one();
+  assert.equal(row.status, "running");
 });
 
 test("TenantDO.releaseSlot atomically applies RunReport and preserves backwards compatibility", async (t) => {
