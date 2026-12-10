@@ -262,6 +262,10 @@ node -e 'const {generateKeyPairSync, randomUUID} = require("node:crypto");
   const jwk = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
   console.log(JSON.stringify({ ...jwk, kid: randomUUID() }))' > ~/camelrun-secrets/tool-identity.jwk
 npx wrangler secret put TOOL_IDENTITY_PRIVATE_JWK -c worker/wrangler.mine.jsonc < ~/camelrun-secrets/tool-identity.jwk
+node -e 'const {generateKeyPairSync, randomUUID} = require("node:crypto");
+  const jwk = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" });
+  console.log(JSON.stringify({ ...jwk, kid: randomUUID() }))' > ~/camelrun-secrets/wag-signing.jwk
+npx wrangler secret put WAG_SIGNING_PRIVATE_JWK -c worker/wrangler.mine.jsonc < ~/camelrun-secrets/wag-signing.jwk
 ```
 
 `Worker` below is the API Worker (`-c worker/wrangler.mine.jsonc`), `ingress` is `-c ingress/wrangler.mine.jsonc`.
@@ -279,6 +283,8 @@ Put each secret on every Worker the table names, with the same value.
 | `TOOL_IDENTITY_NEXT_PUBLIC_JWK` | Worker | Only while rotating the tool identity key | The public half (no `d`) of the key that will sign next, with its own `kid`: published in `/v2/.well-known/jwks.json` beside the signing key before the switch. See [Rotating the tool identity key](#rotating-the-tool-identity-key) | The public half of a new key |
 | `MCP_AUDIENCE_POLICY` | Worker | Only while checking the MCP audience rule | A plain var. `observe`: MCP runtime tokens keep the entry's `audience` as given, and each call the tenant-bound rule would change or refuse logs `mcp_runtime_audience_change` (tenant, server name, origin, old and new `aud`). Unset: the rule is enforced | `observe` for a short scan before enforcing |
 | `TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK` | Worker | Only right after a planned rotation | The public half of the key that signed until the switch: still published, and its callback tokens still accepted, while they live. Never set it to a leaked key | The old key's public half |
+| `WAG_SIGNING_PRIVATE_JWK` | Worker | `wag` vault credentials | EC P-256 private JWK with a `kid`, separate from the tool identity key; signs workload authorization grants (ES256, `typ: oauth-wag+jwt`). Its public key is served at `<issuer>/jwks.json`. Needs the plain vars `WAG_ISSUER_BASE_URL` (`https://<host>/v2`) and `WAG_ISSUER_MODE` (`deployment` on self-host). Missing or malformed: `wag_unavailable`. See [Workload authorization grants](../guides/workload-authorization-grants.md) | The second `node` command above |
+| `WAG_SIGNING_NEXT_PUBLIC_JWK`, `WAG_SIGNING_PREVIOUS_PUBLIC_JWK` | Worker | Only while rotating the WAG key | Public halves (no `d`) of the next and previous grant signing keys, published beside the signing key. See [Rotating the WAG signing key](#rotating-the-wag-signing-key) | The public half of a key |
 | `CAMELFS_SIGNING_KEY` | Worker | Only with `CAMELFS_BACKEND=http` | Signs tokens to an external camelfsd. Not used on Cloudflare (`CAMELFS_BACKEND=cloudflare`) | `openssl rand -hex 32` (an Ed25519 seed) |
 | `TURNSTILE_SECRET` | Worker, ingress | Public sign-up | Turnstile Siteverify. See [Sign-up](#sign-up-and-abuse-controls) | The Turnstile widget |
 | `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` | Worker | At least one, or tenants' own keys | Platform model keys. See [Model provider keys](#model-provider-keys) | The provider's console |
@@ -315,6 +321,17 @@ A rotation slot holding a private key (`d`), or a `kid` reused for a different k
 signing key still signs MCP and webhook-tool tokens. It breaks verification on our side instead: `GET
 /v2/.well-known/jwks.json` and `/v2/tool-callbacks/:callId` answer `503 tool_identity_unavailable` until the slot is
 fixed, rather than publish an ambiguous key set. Check the JWKS right after setting a slot.
+
+### Rotating the WAG signing key
+
+`WAG_SIGNING_PRIVATE_JWK` signs workload authorization grants; authorization servers that trust your issuer fetch its
+keys from `<issuer>/jwks.json` (`max-age=60`; they also refetch when a grant names a `kid` they don't hold). Rotate it
+the same two-step way, with `WAG_SIGNING_NEXT_PUBLIC_JWK` and `WAG_SIGNING_PREVIOUS_PUBLIC_JWK`. A grant lives 30
+seconds, so the previous slot can go a minute after the switch, and a leaked key leaves at once. Never reuse the tool
+identity key here: the two are separate on purpose.
+If a WAG key or slot is malformed (not P-256, a private part in a public slot, one `kid` for two keys, a key pair that
+does not match), every issuer's `<issuer>/.well-known/openid-configuration` and `<issuer>/jwks.json` answer
+`503 wag_unavailable` and no grant is signed, until the secret is fixed.
 
 ## Deploy
 
@@ -794,7 +811,7 @@ Errors name what is missing. In a run they are in `error.code`; from the API, in
 | `browser_not_configured` | No `BROWSER` binding | Add `"browser": {"binding": "BROWSER"}` |
 | `browser_provider_not_configured` | `browser: {provider: "cdp"}` without a `cdp` provider record | `PUT /v2/providers/cdp` |
 | `tool_identity_unavailable` | `TOOL_IDENTITY_ISSUER` or `TOOL_IDENTITY_PRIVATE_JWK` missing or not an Ed25519 JWK with `kid` | Generate it as in [Secrets](#secrets) |
-| `wag_unavailable` | `WAG_ISSUER_BASE_URL` or `WAG_ISSUER_MODE` is malformed (the reason is logged as `wag_issuer_misconfigured`, never the value) | Set them as in [Core settings](#core-settings) |
+| `wag_unavailable` | `WAG_SIGNING_PRIVATE_JWK` missing or not a usable P-256 JWK with `kid`, a broken rotation slot, or `WAG_ISSUER_BASE_URL` / `WAG_ISSUER_MODE` malformed (the reason is logged as `wag_issuer_misconfigured`, never the value) | Generate the key as in [Secrets](#secrets); set the vars as in [Core settings](#core-settings) |
 | `camelfs_not_configured`, `compute_not_configured` | The camelFS Durable Objects or container are not bound | Copy `durable_objects`, `containers` and `migrations` from the example |
 | `media_bucket_unconfigured` | No `MEDIA_BUCKET` | Bind the R2 bucket |
 | `image_conversion_unavailable` | No `IMAGES` binding | Add `"images": {"binding": "IMAGES"}` |

@@ -99,7 +99,7 @@ describe("wag credentials: inputs (Managed Agents API parity)", () => {
 describe("wag credentials: issuers", () => {
   it("is not available without WAG_ISSUER_BASE_URL, and refuses a base that is not an https URL", () => {
     assert.throws(() => wagIssuerConfig(env({})), WagNotConfiguredError);
-    for (const bad of ["https://run.example.com./v2", "http://run.example.com/v2", "https://run.example.com/v2?x=1", "https://run.example.com/v2#f", "https://localhost/v2", "nope"]) {
+    for (const bad of ["https://run.example.com./v2", "https://run.example.com", "https://run.example.com/v1", "https://run.example.com/v2/x", "http://run.example.com/v2", "https://run.example.com/v2?x=1", "https://run.example.com/v2#f", "https://localhost/v2", "nope"]) {
       assert.throws(() => wagIssuerConfig(env({ WAG_ISSUER_BASE_URL: bad, CAMELFS_BACKEND: "cloudflare" })), WagNotConfiguredError, bad);
     }
     const secretish = "shared-SECRET-VALUE-123";

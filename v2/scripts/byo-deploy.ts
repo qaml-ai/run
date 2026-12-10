@@ -96,6 +96,7 @@ export interface SecretBundle {
   VAULT_SECRET: string;
   CONSOLE_SESSION_SECRET: string;
   TOOL_IDENTITY_PRIVATE_JWK: string;
+  WAG_SIGNING_PRIVATE_JWK: string;
   [providerKey: string]: string;
 }
 
@@ -328,6 +329,15 @@ export function generateToolIdentityPrivateJwk(): string {
 }
 
 /**
+ * The workload authorization grant signing key (worker/src/wag-issuer.ts): an EC P-256 private JWK with a `kid`,
+ * separate from the Ed25519 tool identity key. It lives only in secrets.json (mode 0600) and the Worker's secrets.
+ */
+export function generateWagSigningPrivateJwk(): string {
+  const jwk = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" }) as Record<string, unknown>;
+  return JSON.stringify({ ...jwk, kid: randomUUID() });
+}
+
+/**
  * Loads <stateDir>/secrets.json if present and fills only missing keys; never regenerates
  * existing values (regenerating VAULT_SECRET would make sealed tenant data unreadable).
  * Model keys are optional: when omitted, tenants can bring their own via PUT /v2/providers/:provider.
@@ -359,6 +369,9 @@ export function ensureSecrets(
     VAULT_SECRET: () => randomBytes(32).toString("base64"),
     CONSOLE_SESSION_SECRET: () => randomBytes(32).toString("base64"),
     TOOL_IDENTITY_PRIVATE_JWK: generateToolIdentityPrivateJwk,
+    // Not a core secret (CORE_SECRET_KEYS): nothing is sealed with it, so an upgrade of an instance that predates it
+    // just gets one. Once made, it is reused like the others: authorization servers trust its kid.
+    WAG_SIGNING_PRIVATE_JWK: generateWagSigningPrivateJwk,
   };
 
   for (const [key, gen] of Object.entries(generators)) {
@@ -431,6 +444,7 @@ export function splitWorkerSecrets(
     VAULT_SECRET: secrets.VAULT_SECRET,
     CONSOLE_SESSION_SECRET: secrets.CONSOLE_SESSION_SECRET,
     TOOL_IDENTITY_PRIVATE_JWK: secrets.TOOL_IDENTITY_PRIVATE_JWK,
+    WAG_SIGNING_PRIVATE_JWK: secrets.WAG_SIGNING_PRIVATE_JWK,
   };
   if (modelSecretKey && secrets[modelSecretKey]) {
     worker[modelSecretKey] = secrets[modelSecretKey]!;
@@ -519,6 +533,9 @@ export function renderWranglerConfigs(input: RenderConfigsInput): RenderedConfig
   const apiVars: Record<string, unknown> = { ...((api.cfg.vars ?? {}) as Record<string, unknown>) };
   apiVars.PUBLIC_HOSTNAMES = host;
   apiVars.TOOL_IDENTITY_ISSUER = `${origin}/v2`;
+  // One customer per deployment: one workload authorization grant issuer, `<origin>/v2/issuers/deployment`.
+  apiVars.WAG_ISSUER_BASE_URL = `${origin}/v2`;
+  apiVars.WAG_ISSUER_MODE = "deployment";
   apiVars.VOICE_PUBLIC_URL = origin;
   apiVars.DEFAULT_MODEL = input.defaultModel.trim();
   apiVars.OPS_REPORT_SOURCE = noD1 ? "live" : "d1";
@@ -1337,6 +1354,7 @@ export function formatDryRunPlan(opts: DeployOptions, names: ResourceNames, v2Di
     "VAULT_SECRET",
     "CONSOLE_SESSION_SECRET",
     "TOOL_IDENTITY_PRIVATE_JWK",
+    "WAG_SIGNING_PRIVATE_JWK",
     ...(modelKeyEnv && opts.modelKeyFile ? [modelKeyEnv] : []),
   ].join(", ");
 

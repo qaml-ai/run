@@ -55,6 +55,10 @@
     // A model one of your platform keys serves (GET /v2/models lists them).
     "DEFAULT_MODEL": "anthropic/claude-sonnet-5-5",
     "TOOL_IDENTITY_ISSUER": "https://run.example.com/v2",
+    // Workload authorization grants (docs/guides/workload-authorization-grants.md): one issuer for the deployment,
+    // https://run.example.com/v2/issuers/deployment. Its key is the WAG_SIGNING_PRIVATE_JWK secret.
+    "WAG_ISSUER_BASE_URL": "https://run.example.com/v2",
+    "WAG_ISSUER_MODE": "deployment",
     "VOICE_PUBLIC_URL": "https://run.example.com",
     "AGENT_PRICE_ELEVENLABS_AGENTS_MINUTE_USD": "0.08",
     "AGENT_PRICE_ELEVENLABS_LLM_MINUTE_USD": "0.001",

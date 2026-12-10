@@ -227,6 +227,12 @@ export interface Env {
   WAG_ISSUER_BASE_URL?: string;
   /** `tenant` (default, hosted): one issuer per tenant; `deployment` (self-host, BYO): one issuer for the deployment. */
   WAG_ISSUER_MODE?: string;
+  /** Secret: the EC P-256 private JWK (with a `kid`) that signs workload authorization grants (wag-issuer.ts). */
+  WAG_SIGNING_PRIVATE_JWK?: string;
+  /** Rotation: the public JWK that will sign grants next, published ahead of the switch. */
+  WAG_SIGNING_NEXT_PUBLIC_JWK?: string;
+  /** Rotation: the public JWK that signed grants until the switch, published while its grants live. Never a leaked key. */
+  WAG_SIGNING_PREVIOUS_PUBLIC_JWK?: string;
   /** Rollout only: `observe` signs MCP audiences the old way and logs what the new rule would change (tool-identity.ts). */
   MCP_AUDIENCE_POLICY?: string;
   DEFAULT_MODEL?: string;

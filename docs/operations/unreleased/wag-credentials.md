@@ -9,5 +9,14 @@ immutable; an archived `wag` credential has no `scope`, `aud_tenant` or `issuer`
 256 printable ASCII characters without spaces).
 
 Config changes: `WAG_ISSUER_BASE_URL` (the issuers' base, e.g. `https://run.camelai.com/v2`; unset: `wag` credentials
-are refused with a 400 naming it; malformed: `503 wag_unavailable`) and `WAG_ISSUER_MODE` (`tenant`, the default, or
-`deployment`).
+are refused with a 400 naming it; malformed: `503 wag_unavailable`), `WAG_ISSUER_MODE` (`tenant`, the default, or
+`deployment`), secret `WAG_SIGNING_PRIVATE_JWK` (EC P-256 private JWK with a `kid`) and rotation slots
+`WAG_SIGNING_NEXT_PUBLIC_JWK` and `WAG_SIGNING_PREVIOUS_PUBLIC_JWK`. Production does not set `WAG_ISSUER_BASE_URL`
+yet: an operator enables it together with the secret.
+
+camelRun is a grant issuer (draft-carleton-workload-authz-grant-02): grants are ES256 JWTs with `typ: oauth-wag+jwt`,
+signed by a new key separate from the tool identity key, living 30 seconds. Each issuer publishes
+`<issuer>/.well-known/openid-configuration` (also at the RFC 8414 §3 locations
+`/.well-known/openid-configuration/v2/issuers/<id>` and `/.well-known/oauth-authorization-server/v2/issuers/<id>`,
+which the ingress forwards) and its JWKS at `<issuer>/jwks.json`. The BYO installer generates the key into
+`secrets.json` and sets `WAG_ISSUER_BASE_URL=https://<host>/v2` and `WAG_ISSUER_MODE=deployment`.

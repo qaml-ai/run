@@ -141,6 +141,8 @@ export function wagIssuerConfig(env: Pick<Env, "WAG_ISSUER_BASE_URL" | "WAG_ISSU
   if (url.hostname.endsWith(".")) throw new WagNotConfiguredError("invalid", "WAG_ISSUER_BASE_URL may not end its host with a dot");
   // draft-02 §5.1: the issuer is a URL without query or fragment.
   if (url.search || url.hash || raw.includes("?") || raw.includes("#")) throw new WagNotConfiguredError("invalid", "WAG_ISSUER_BASE_URL may not have a query or fragment");
+  // The Worker serves issuers' metadata under `/v2/issuers/` (index.ts), so the base is the deployment's `/v2`.
+  if (url.pathname.replace(/\/+$/, "") !== "/v2") throw new WagNotConfiguredError("invalid", "WAG_ISSUER_BASE_URL must be this deployment's https://<host>/v2");
   const mode = env.WAG_ISSUER_MODE?.trim() || "tenant";
   if (mode !== "tenant" && mode !== "deployment") throw new WagNotConfiguredError("invalid", "WAG_ISSUER_MODE must be 'tenant' or 'deployment'");
   return { base: `${url.origin}${url.pathname.replace(/\/+$/, "")}`, mode };

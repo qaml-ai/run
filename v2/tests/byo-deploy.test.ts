@@ -8,6 +8,7 @@ import {
   assertSafeAccountId,
   buildResourceNames,
   buildWranglerEnv,
+  assertSecretsSafeForExistingInstance,
   ensureSecrets,
   modelSecretName,
   parseCliArgs,
@@ -161,6 +162,8 @@ describe("byo-deploy config rendering", () => {
       const apiVars = rendered.worker.vars as Record<string, string>;
       assert.equal(apiVars.PUBLIC_HOSTNAMES, host);
       assert.equal(apiVars.TOOL_IDENTITY_ISSUER, `https://${host}/v2`);
+      assert.equal(apiVars.WAG_ISSUER_BASE_URL, `https://${host}/v2`);
+      assert.equal(apiVars.WAG_ISSUER_MODE, "deployment");
       assert.equal(apiVars.VOICE_PUBLIC_URL, `https://${host}`);
       assert.equal(apiVars.DEFAULT_MODEL, "openrouter/openai/gpt-5");
       assert.equal(apiVars.OPS_REPORT_SOURCE, "d1");
@@ -252,6 +255,29 @@ describe("byo-deploy secrets reuse", () => {
       assert.equal(second.secrets.ADMIN_SECRET, first.secrets.ADMIN_SECRET);
       assert.equal(second.secrets.CONSOLE_SESSION_SECRET, first.secrets.CONSOLE_SESSION_SECRET);
       assert.equal(second.secrets.TOOL_IDENTITY_PRIVATE_JWK, first.secrets.TOOL_IDENTITY_PRIVATE_JWK);
+      // The WAG signing key: a separate EC P-256 private JWK with a kid, made once and reused.
+      const wag = JSON.parse(first.secrets.WAG_SIGNING_PRIVATE_JWK) as Record<string, unknown>;
+      assert.equal(wag.kty, "EC");
+      assert.equal(wag.crv, "P-256");
+      assert.equal(typeof wag.d, "string");
+      assert.equal(typeof wag.kid, "string");
+      assert.notEqual(wag.kid, jwk.kid);
+      assert.equal(second.secrets.WAG_SIGNING_PRIVATE_JWK, first.secrets.WAG_SIGNING_PRIVATE_JWK);
+
+      // An instance from before WAG (the 4 core secrets only): an upgrade adds the WAG key and changes nothing else,
+      // and it is not a core secret, so the existing-instance guard lets the upgrade through.
+      const preWag = makeTempDir("byo-secrets-prewag-");
+      try {
+        const core = { ADMIN_SECRET: "a", VAULT_SECRET: "v", CONSOLE_SESSION_SECRET: "c", TOOL_IDENTITY_PRIVATE_JWK: first.secrets.TOOL_IDENTITY_PRIVATE_JWK };
+        writeFileSync(join(preWag, "secrets.json"), JSON.stringify(core));
+        assert.equal(assertSecretsSafeForExistingInstance({ stateDir: preWag, apiWorkerName: "acme-api", workerScripts: ["acme-api"] }), null);
+        const up = ensureSecrets(preWag, null, undefined);
+        assert.deepEqual(up.createdKeys, ["WAG_SIGNING_PRIVATE_JWK"]);
+        for (const [k, v] of Object.entries(core)) assert.equal(up.secrets[k], v, k);
+        assert.equal((JSON.parse(up.secrets.WAG_SIGNING_PRIVATE_JWK) as { crv: string }).crv, "P-256");
+      } finally {
+        rmSync(preWag, { recursive: true, force: true });
+      }
       assert.equal(second.secrets.OPENROUTER_API_KEY, "sk-or-test-1");
       assert.deepEqual(second.createdKeys, []);
 
@@ -561,6 +587,13 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
         assert.equal(allOutput.includes(secret), false, "secret leaked in logs or last-run.json");
       }
       assert.equal(statSync(join(stateDir, "operator.json")).mode & 0o777, 0o600);
+      // The WAG signing key: in the API Worker's secrets file only, never in logs, last-run.json or the ingress's.
+      const wagD = (JSON.parse(savedSecrets.WAG_SIGNING_PRIVATE_JWK!) as { d: string }).d;
+      assert.equal(allOutput.includes(wagD), false, "the WAG signing key leaked in logs or last-run.json");
+      const workerSecrets = JSON.parse(readFileSync(join(stateDir, "worker-secrets.json"), "utf8")) as Record<string, string>;
+      const ingressSecrets = readFileSync(join(stateDir, "ingress-secrets.json"), "utf8");
+      assert.equal(workerSecrets.WAG_SIGNING_PRIVATE_JWK, savedSecrets.WAG_SIGNING_PRIVATE_JWK);
+      assert.equal(ingressSecrets.includes("WAG_SIGNING_PRIVATE_JWK") || ingressSecrets.includes(wagD), false);
 
       // 2. Re-run upgrade on same instance (without --model-key-file, reusing saved secrets & operator.json)
       mock.execCalls.length = 0;
