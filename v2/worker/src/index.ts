@@ -38,7 +38,7 @@ import { registerCamelfsGcRoutes } from "./camelfs-gc-routes.ts";
 import { registerObjects } from "./camelfs/object-index.ts";
 import { objectKey, storeVerifiedBlob } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
-import { API_ERROR_CODES, apiError, logEvent, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
+import { API_ERROR_CODES, DeadlineError, apiError, logEvent, readStreamBounded, sleep, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { readRunArtifact } from "./lib/run-artifacts.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
@@ -67,6 +67,7 @@ import { normalizeRunVerify, type RunVerifySpec } from "./lib/run-verify.ts";
 import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
 import { codingTaskView, getPreset, PRESETS } from "./lib/coding-task.ts";
 import { startCodingTask } from "./coding-tasks.ts";
+import { isRunInFlight, MAX_WAIT_SECONDS, resolveWaitMs } from "./run-poll.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
 import {
@@ -208,6 +209,8 @@ import {
   type DeclaredModelSpec,
   type Env,
   type QueueMessagePayload,
+  type RpcStub,
+  type RunRecord,
   type StartRunInput,
 } from "./types.ts";
 import {
@@ -806,6 +809,36 @@ app.get("/v2/models", tenantRoute(["models:read", "agent:read"], async (c, auth)
 app.get("/v2/presets", tenantRoute(["agent:read"], async (c) => c.json({ presets: Object.values(PRESETS) })));
 app.get("/v2/presets/:scope/:name", tenantRoute(["agent:read"], async (c) => c.json(getPreset(`${param(c, "scope")}/${param(c, "name")}`))));
 
+/** Waits up to `waitMs` (capped at `MAX_WAIT_SECONDS`) for a newly started coding run to settle. */
+async function waitForCodingRunCapped(
+  stub: RpcStub<AgentDO>,
+  run: RunRecord,
+  waitMs: number,
+  signal?: AbortSignal,
+): Promise<RunRecord> {
+  let current = run;
+  if (waitMs <= 0 || !isRunInFlight(current.status)) return current;
+  const deadline = Date.now() + waitMs;
+  while (isRunInFlight(current.status) && !signal?.aborted) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try {
+      await sleep(Math.min(250, remaining), signal);
+    } catch {
+      if (signal?.aborted) break;
+      throw new Error("sleep aborted unexpectedly");
+    }
+    const readGrace = Math.max(500, Math.min(2_000, deadline - Date.now() + 500));
+    try {
+      current = await withTimeout(() => stub.getRun(current.id), readGrace, "coding task wait: getRun", { signal });
+    } catch (err) {
+      if (err instanceof DeadlineError || signal?.aborted) break;
+      throw err;
+    }
+  }
+  return current;
+}
+
 // Coding handoff (coding-tasks.ts): REST counterpart to Hosted MCP's delegate_task (pr or patch mode).
 app.post("/v2/coding-tasks", tenantRoute("agent:admin", { disallowOAuth: true }, async (c, auth) => {
   assertTenantScope(auth, "agent:run");
@@ -816,6 +849,13 @@ app.post("/v2/coding-tasks", tenantRoute("agent:admin", { disallowOAuth: true },
     throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
   }
   const body = rawBody as Record<string, unknown>;
+  if (body.wait !== undefined && typeof body.wait !== "boolean") {
+    throw new ApiError(400, "invalid_request", "wait: must be a boolean");
+  }
+  if (body.waitSeconds !== undefined && (typeof body.waitSeconds !== "number" || !Number.isInteger(body.waitSeconds) || body.waitSeconds < 0 || body.waitSeconds > MAX_WAIT_SECONDS)) {
+    throw new ApiError(400, "invalid_request", `waitSeconds: must be an integer from 0 to ${MAX_WAIT_SECONDS}`);
+  }
+  const waitMs = resolveWaitMs({ wait: body.wait as boolean | undefined, waitSeconds: body.waitSeconds as number | undefined }, 0);
   const publicOrigin = c.env.VOICE_PUBLIC_URL?.trim().replace(/\/+$/, "") || new URL(c.req.url).origin;
   const started = await startCodingTask({
     env: c.env,
@@ -829,8 +869,9 @@ app.post("/v2/coding-tasks", tenantRoute("agent:admin", { disallowOAuth: true },
       return { id: agent.id, key: String(agent.key), model: String(agent.model) };
     },
   }, body);
-  const view = codingTaskView(started.agentKey, started.run, { branch: started.branch, mode: started.mode });
-  const settled = started.run.status !== "queued" && started.run.status !== "running";
+  const run = await waitForCodingRunCapped(getAgentStub(c.env, started.agentId), started.run, waitMs, c.req.raw.signal);
+  const view = codingTaskView(started.agentKey, publicRunRecord(run), { branch: started.branch, mode: started.mode });
+  const settled = !isRunInFlight(run.status);
   return c.json({
     ...view,
     repo: started.repo,

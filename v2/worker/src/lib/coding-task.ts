@@ -143,7 +143,9 @@ export function getPreset(raw: string | undefined): AgentPreset {
 export function resolveCodingPreset(raw: string | undefined, mode: CodingTaskMode): AgentPreset {
   if (raw === undefined) return mode === "patch" ? CODER_PATCH_PRESET : CODER_PRESET;
   const requested = getPreset(raw);
-  if (mode === "patch" && requested.slug === CODER_PRESET_SLUG) return CODER_PATCH_PRESET;
+  if (mode === "patch" && requested.slug === CODER_PRESET_SLUG) {
+    throw new ApiError(400, "invalid_request", `preset '${requested.slug}' is for mode: "pr" (omit preset or use '${CODER_PATCH_PRESET_SLUG}' for mode: "patch")`);
+  }
   if (mode === "pr" && requested.slug === CODER_PATCH_PRESET_SLUG) {
     throw new ApiError(400, "invalid_request", `preset '${requested.slug}' is for mode: "patch" (omit preset or use '${CODER_PRESET_SLUG}' for mode: "pr")`);
   }
@@ -208,7 +210,7 @@ export function missingGitHubCredentialMessage(opts: {
 }): string {
   const hint = githubCredentialHint(opts.candidates[0]!, opts.repoUrl, { readOnly: opts.mode === "patch" }).replaceAll("{{BASE_URL}}", opts.publicOrigin);
   if (opts.mode === "patch") {
-    return `No stored credential holds a GitHub token for ${opts.repoUrl} (looked for ${opts.candidates.join(", ")}); private repositories need a read-only token to clone, while public repositories work without any token in mode: "patch". ${hint}. Then call delegate_task again.`;
+    return `No stored credential holds a GitHub token for ${opts.repoUrl} (repository not found, or private; looked for ${opts.candidates.join(", ")}). Public repositories work without any token in mode: "patch"; verify the owner/name if it is public, or have a person store a read-only token if it is private. ${hint}. Then call delegate_task again.`;
   }
   return `No stored credential holds a GitHub token for ${opts.repoUrl} (looked for ${opts.candidates.join(", ")}). ${hint}. If this is a public repository and you do not need a pull request or push, call delegate_task with mode: "patch" (works without any GitHub token and returns changes via task_artifacts). Otherwise store the credential and call delegate_task again.`;
 }
@@ -307,11 +309,11 @@ export function coderAgentMatches(
     Boolean(repos[0]!.readOnly) === Boolean(wantRepo.readOnly);
 }
 
-/** A coding task's run: the prompt with its branch, the budget as the run's spend limit, the preset's output schema. */
-export function coderRunInput(input: { task: string; repo: RepoRef; branch: string; budgetUsd: number; preset: AgentPreset; mode?: CodingTaskMode; requestId?: string; wait?: boolean }) {
+/** A coding task's run: the prompt with its branch, the budget as the run's spend limit, the preset's output schema. Always starts non-blocking (`wait: false`); adapters cap any wait themselves. */
+export function coderRunInput(input: { task: string; repo: RepoRef; branch: string; budgetUsd: number; preset: AgentPreset; mode?: CodingTaskMode; requestId?: string }) {
   return {
     prompt: coderTaskPrompt({ task: input.task, repo: input.repo, mountPath: `/workspace/${input.repo.name}`, branch: input.branch, mode: input.mode }),
-    wait: (input.wait ?? false) as boolean,
+    wait: false as const,
     spendLimitUsd: input.budgetUsd,
     outputSchema: input.preset.outputSchema,
     ...(input.requestId ? { idempotencyKey: input.requestId } : {}),

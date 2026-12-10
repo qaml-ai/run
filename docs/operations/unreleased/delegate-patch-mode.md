@@ -17,7 +17,8 @@ or `mode: "patch"`:
   other.
 - **Patch output shape**: patch tasks return `{ branch, head, base, summary, testsPassed }` with no `prUrl`, and changes
   are retrieved via `task_artifacts` (`kind: "patch"` or `"diff"`, paged).
-- **New error code**: `400 invalid_coding_mode` when `mode` is neither `"pr"` nor `"patch"`.
+- **New error codes**: `400 invalid_coding_mode` when `mode` is neither `"pr"` nor `"patch"`, and `503 github_probe_unavailable` (retryable) when GitHub's public-repo visibility probe fails transiently in `mode: "patch"` and no usable stored credential is available.
+- **Rollout note**: Private-repo read-only enforcement at the egress gateway (`v2/worker/src/lib/github-repos.ts` `resolveGitHubTokens`) reads `read_only` from the sealed token document. During a rolling deploy, ensure both the Worker and `CamelfsEgressGateway` are on this release before relying on private-repo `mode: "patch"` with a stored write-capable token (public-repo patch mode attaches no token and needs no gateway enforcement).
 
 #### Config changes
 

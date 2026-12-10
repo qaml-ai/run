@@ -441,6 +441,7 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     const missing = await call("delegate_task", { repo: "acme/private", task: "Fix private bug", mode: "patch" });
     assert.ok(missing.isError);
     assert.match(missing.text, /github_credential_not_found/);
+    assert.match(missing.text, /not found, or private/);
     assert.match(missing.text, /An agent cannot store credentials/);
     assert.equal((await api("GET", "/v2/agents/patch-acme--private")).status, 404);
 
@@ -496,6 +497,14 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     const bad = await api("POST", "/v2/coding-tasks", { repo: "acme/public", task: "Fix it", mode: "nope" });
     assert.equal(bad.status, 400, bad.text);
     assert.equal(bad.json.error?.code ?? bad.json.code, "invalid_coding_mode");
+
+    const badWait = await api("POST", "/v2/coding-tasks", { repo: "acme/public", task: "Fix it", wait: "yes" });
+    assert.equal(badWait.status, 400, badWait.text);
+    const badWaitSecs = await api("POST", "/v2/coding-tasks", { repo: "acme/public", task: "Fix it", waitSeconds: 46 });
+    assert.equal(badWaitSecs.status, 400, badWaitSecs.text);
+
+    const badPreset = await api("POST", "/v2/coding-tasks", { repo: "acme/public", task: "Fix it", mode: "patch", preset: "camelrun/coder" });
+    assert.equal(badPreset.status, 400, badPreset.text);
 
     const headSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const baseSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

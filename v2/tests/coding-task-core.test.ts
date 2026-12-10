@@ -33,6 +33,7 @@ import {
   taskBranch,
 } from "../worker/src/lib/coding-task.ts";
 import { startCodingTask } from "../worker/src/coding-tasks.ts";
+import { registerCodingTools } from "../worker/src/hosted-mcp-coding.ts";
 import {
   assertAgentSupportsGitHubRepos,
   normalizeGitHubReposInput,
@@ -105,7 +106,9 @@ describe("coder preset", () => {
     assert.match(CODER_PATCH_PRESET.instructions, /task_artifacts/);
     assert.equal(resolveCodingPreset(undefined, "pr"), CODER_PRESET);
     assert.equal(resolveCodingPreset(undefined, "patch"), CODER_PATCH_PRESET);
-    assert.equal(resolveCodingPreset("camelrun/coder", "patch"), CODER_PATCH_PRESET);
+    assert.equal(resolveCodingPreset("camelrun/coder", "pr"), CODER_PRESET);
+    assert.equal(resolveCodingPreset("camelrun/coder-patch", "patch"), CODER_PATCH_PRESET);
+    assert.throws(() => resolveCodingPreset("camelrun/coder", "patch"), errorWith(400, "invalid_request", /mode: "pr"/));
     assert.throws(() => resolveCodingPreset("camelrun/coder-patch", "pr"), errorWith(400, "invalid_request", /mode: "patch"/));
   });
 });
@@ -212,6 +215,7 @@ describe("coding task mode, keys, error message, and patch result shape", () => 
       mode: "patch",
     });
     assert.match(patchMsg, /An agent cannot store credentials/);
+    assert.match(patchMsg, /not found, or private/);
     assert.match(patchMsg, /Read-only/);
     assert.match(patchMsg, /mode: "patch"/);
   });
@@ -269,6 +273,158 @@ describe("coding task mode, keys, error message, and patch result shape", () => 
       upsertAgent: async () => { upserts++; return { id: "agt_patch_priv", key: "patch-acme--private", model: CODER_DEFAULT_MODEL }; },
       probePublicRepo: async () => "unknown",
     }, { repo: "acme/private", task: "Fix it", mode: "patch" }), errorWith(403, "forbidden", /credential:read/));
+
+    // When no agent exists yet and probe returns unknown: look up stored candidates; use one if found, else 503 github_probe_unavailable.
+    const makeFreshTenant = (tenantStore: ReturnType<typeof memoryTenant>) => {
+      let compatGets = 0;
+      const stub = {
+        resolveAgent: async () => null,
+        authorizeAndPrepareRun: async () => ({ agentId: "agt_patch_new", slotAcquired: false }),
+        oauthGrantMayUseCredentials: async () => true,
+        compatGetMany: async (ns: string, ids: string[]) => {
+          compatGets++;
+          return tenantStore.compatGetMany(ns, ids);
+        },
+      };
+      return {
+        stub,
+        compatGets: () => compatGets,
+        env: {
+          ...env,
+          AGENT_DO: { idFromName: (id: string) => id, get: () => fakeAgentStub },
+          TENANT_DO: { idFromName: (id: string) => id, get: () => stub },
+        } as unknown as Env,
+      };
+    };
+
+    const withCredStore = memoryTenant();
+    await putCredential(withCredStore, "github-acme-priv", "crd_priv", PAT, ["github.com"]);
+    const withCred = makeFreshTenant(withCredStore);
+    const upsertedInputs: Array<Record<string, unknown>> = [];
+    const foundOnUnknown = await startCodingTask({
+      env: withCred.env,
+      ctx: { waitUntil: () => {} },
+      auth: { kind: "tenant", tenantId: "tenant-1", scopes: ["agent:admin", "agent:run", "credential:read"] },
+      runCreds: { kind: "tenant", tenantId: "tenant-1", tokenHash: "h" },
+      tenantStub: withCred.stub as never,
+      publicOrigin: "https://run.example",
+      upsertAgent: async (args) => { upsertedInputs.push(args); return { id: "agt_patch_new", key: String(args.key), model: CODER_DEFAULT_MODEL }; },
+      probePublicRepo: async () => "unknown",
+    }, { repo: "acme/priv", task: "Fix it", mode: "patch" });
+    assert.equal(foundOnUnknown.credential, "github-acme-priv");
+    assert.equal(upsertedInputs.length, 1);
+
+    // Authorized caller with no stored credential gets retryable 503 github_probe_unavailable.
+    const emptyStore = memoryTenant();
+    const noCred = makeFreshTenant(emptyStore);
+    await assert.rejects(startCodingTask({
+      env: noCred.env,
+      ctx: { waitUntil: () => {} },
+      auth: { kind: "tenant", tenantId: "tenant-1", scopes: ["agent:admin", "agent:run", "credential:read"] },
+      runCreds: { kind: "tenant", tenantId: "tenant-1", tokenHash: "h" },
+      tenantStub: noCred.stub as never,
+      publicOrigin: "https://run.example",
+      upsertAgent: async () => ({ id: "agt_patch_new", key: "patch-acme--priv", model: CODER_DEFAULT_MODEL }),
+      probePublicRepo: async () => "unknown",
+    }, { repo: "acme/priv", task: "Fix it", mode: "patch" }), errorWith(503, "github_probe_unavailable", /transient error or timed out/));
+
+    // Caller without credential scope gets 503 github_probe_unavailable and never reads stored credentials.
+    const unscoped = makeFreshTenant(withCredStore);
+    await assert.rejects(startCodingTask({
+      env: unscoped.env,
+      ctx: { waitUntil: () => {} },
+      auth: { kind: "tenant", tenantId: "tenant-1", scopes: ["agent:admin", "agent:run"] },
+      runCreds: { kind: "tenant", tenantId: "tenant-1", tokenHash: "h" },
+      tenantStub: unscoped.stub as never,
+      publicOrigin: "https://run.example",
+      upsertAgent: async () => ({ id: "agt_patch_new", key: "patch-acme--priv", model: CODER_DEFAULT_MODEL }),
+      probePublicRepo: async () => "unknown",
+    }, { repo: "acme/priv", task: "Fix it", mode: "patch" }), errorWith(503, "github_probe_unavailable"));
+    assert.equal(unscoped.compatGets(), 0);
+  });
+
+  it("always starts runs with wait: false in core while MCP followRun caps wait per adapter (H1)", async () => {
+    const startRunBodies: Array<Record<string, unknown>> = [];
+    const followWaitMs: number[] = [];
+    const handlers = new Map<string, (args: Record<string, unknown>, extra: { signal: AbortSignal }) => Promise<unknown>>();
+    const tenantStore = memoryTenant();
+    await putCredential(tenantStore, "github-acme-app", "crd_app", PAT, ["github.com"]);
+
+    const fakeAgentStub = {
+      startRun: async (body: Record<string, unknown>) => {
+        startRunBodies.push(body);
+        return {
+          id: `run_${startRunBodies.length}`,
+          status: "running",
+          text: "",
+          output: null,
+          usage: { costUsd: 0 },
+          error: null,
+        } as unknown as RunRecord;
+      },
+    };
+    const fakeTenantStub = {
+      resolveAgent: async () => null,
+      authorizeAndPrepareRun: async () => ({ agentId: "agt_1", slotAcquired: false }),
+      compatGetMany: (ns: string, ids: string[]) => tenantStore.compatGetMany(ns, ids),
+      oauthGrantMayUseCredentials: async () => true,
+    };
+    const fakeEnv = {
+      ...env,
+      AGENT_DO: { idFromName: (id: string) => id, get: () => fakeAgentStub },
+      TENANT_DO: { idFromName: (id: string) => id, get: () => fakeTenantStub },
+    } as unknown as Env;
+
+    registerCodingTools({
+      env: fakeEnv,
+      ctx: { waitUntil: () => {} },
+      auth: { kind: "tenant", tenantId: "tenant-1", scopes: ["agent:admin", "agent:run", "credential:read"] },
+      runCreds: { kind: "tenant", tenantId: "tenant-1", tokenHash: "h" },
+      tenantStub: fakeTenantStub as never,
+      publicOrigin: "https://run.example",
+      register: ((name, _title, _desc, _schema, _ann, handler) => {
+        handlers.set(name, handler as (args: Record<string, unknown>, extra: { signal: AbortSignal }) => Promise<unknown>);
+      }),
+      upsertAgent: async (args) => ({ id: "agt_1", key: String(args.key), model: CODER_DEFAULT_MODEL }),
+      followRun: async (_stub, agent, run, waitMs) => {
+        followWaitMs.push(waitMs);
+        return { agentId: agent.id, agentKey: agent.key, runId: run.id, status: "running", taskId: `run:${agent.key}:${run.id}` };
+      },
+    });
+
+    const delegate = handlers.get("delegate_task")!;
+    assert.ok(delegate);
+    const ac = new AbortController();
+
+    const prRes = await delegate({ repo: "acme/app", task: "Long PR task", wait: true }, { signal: ac.signal }) as Record<string, unknown>;
+    assert.equal(prRes.status, "running");
+    assert.equal(startRunBodies[0]!.wait, false, "MCP delegate_task with wait: true must start run with wait: false");
+    assert.equal(followWaitMs[0], 45_000, "MCP adapter caps wait via followRun");
+
+    const patchRes = await delegate({
+      repo: "acme/app",
+      task: "Long patch task",
+      mode: "patch",
+      credential: "github-acme-app",
+      wait: true,
+      waitSeconds: 10,
+    }, { signal: ac.signal }) as Record<string, unknown>;
+    assert.equal(patchRes.status, "running");
+    assert.equal(startRunBodies[1]!.wait, false, "MCP patch task with wait: true must start run with wait: false");
+    assert.equal(followWaitMs[1], 10_000);
+
+    // Even direct callers of startCodingTask cannot force startRun wait: true.
+    await startCodingTask({
+      env: fakeEnv,
+      ctx: { waitUntil: () => {} },
+      auth: { kind: "tenant", tenantId: "tenant-1", scopes: ["agent:admin", "agent:run"] },
+      runCreds: { kind: "tenant", tenantId: "tenant-1", tokenHash: "h" },
+      tenantStub: fakeTenantStub as never,
+      publicOrigin: "https://run.example",
+      upsertAgent: async (args) => ({ id: "agt_1", key: String(args.key), model: CODER_DEFAULT_MODEL }),
+      probePublicRepo: async () => "public",
+    }, { repo: "acme/public", task: "Public patch task", mode: "patch", wait: true } as unknown as Parameters<typeof startCodingTask>[1]);
+    assert.equal(startRunBodies[2]!.wait, false);
   });
 });
 

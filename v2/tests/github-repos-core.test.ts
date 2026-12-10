@@ -357,6 +357,20 @@ describe("readOnly githubRepos: no push credentials, disabled pushurl, and clone
       assert.match(reused.stdout, /already cloned at/);
       assert.equal(git(dest, "config", "--get", "remote.origin.pushurl").trim(), PUSH_DISABLED_URL);
 
+      // Reusing as non-readOnly unsets our disabled://push-disabled marker, while preserving any custom pushurl.
+      const rwScript = cloneScript({ ...mount, readOnly: false })
+        .replaceAll("'https://github.com/acme/app.git'", `'${bare}'`)
+        .replaceAll("'https://github.com/acme/app'", `'${bare}'`);
+      const cleared = spawnSync("bash", ["-ec", rwScript], { encoding: "utf8" });
+      assert.equal(cleared.status, 0, cleared.stderr);
+      assert.equal(spawnSync("git", ["-C", dest, "config", "--get", "remote.origin.pushurl"], { encoding: "utf8" }).status, 1);
+
+      const customPushUrl = "https://github.com/fork/app.git";
+      git(dest, "config", "--local", "remote.origin.pushurl", customPushUrl);
+      const keptCustom = spawnSync("bash", ["-ec", rwScript], { encoding: "utf8" });
+      assert.equal(keptCustom.status, 0, keptCustom.stderr);
+      assert.equal(git(dest, "config", "--get", "remote.origin.pushurl").trim(), customPushUrl);
+
       // Note omits GH_TOKEN and explicitly says push is disabled.
       const note = agentInstructionsWithRepos("Work locally.", [{ id: "sesrsc_1", url: mount.url, mountPath: "/workspace/app", checkout: null, hasToken: false, readOnly: true }]);
       assert.doesNotMatch(note, /GH_TOKEN/);

@@ -189,7 +189,18 @@ export function registerCodingTools(d: CodingToolDeps): void {
         tenantStub: d.tenantStub,
         publicOrigin: d.publicOrigin,
         upsertAgent: d.upsertAgent,
-      }, args);
+      }, {
+        repo: args.repo,
+        task: args.task,
+        prompt: args.prompt,
+        mode: args.mode,
+        budgetUsd: args.budgetUsd,
+        model: args.model,
+        preset: args.preset,
+        credential: args.credential,
+        notify: args.notify,
+        requestId: args.requestId,
+      });
       const extras = {
         repo: started.repo,
         mode: started.mode,

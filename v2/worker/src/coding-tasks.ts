@@ -26,6 +26,7 @@ import {
   type RepoRef,
 } from "./lib/coding-task.ts";
 import { CREDENTIAL_KEY_RE } from "./lib/egress-secrets.ts";
+import { apiError } from "./lib/error-codes.ts";
 import { GITHUB_TOKEN_AS_KEY, looksLikeGitHubToken } from "./lib/github-repos.ts";
 import { fetchChecked } from "./lib/reliable.ts";
 import { normalizeTaskNotify } from "./lib/task-notify.ts";
@@ -47,7 +48,6 @@ export interface StartCodingTaskInput {
   credential?: unknown;
   notify?: unknown;
   requestId?: unknown;
-  wait?: unknown;
 }
 
 export interface StartCodingTaskDeps {
@@ -160,9 +160,6 @@ export async function startCodingTask(deps: StartCodingTaskDeps, raw: StartCodin
   if (raw.budgetUsd !== undefined && typeof raw.budgetUsd !== "number") {
     throw new ApiError(400, "invalid_request", "budgetUsd: must be a positive number");
   }
-  if (raw.wait !== undefined && typeof raw.wait !== "boolean") {
-    throw new ApiError(400, "invalid_request", "wait: must be a boolean");
-  }
 
   const repo = parseRepoRef(raw.repo);
   const preset = resolveCodingPreset(presetArg, mode);
@@ -243,6 +240,23 @@ export async function startCodingTask(deps: StartCodingTaskDeps, raw: StartCodin
       if (existingCred) {
         await assertMayUseStoredCredentials(deps.tenantStub, deps.auth);
         credential = existingCred;
+      } else {
+        let mayUseCreds = false;
+        try {
+          await assertMayUseStoredCredentials(deps.tenantStub, deps.auth);
+          mayUseCreds = true;
+        } catch (err) {
+          if (extractApiError(err)?.status !== 403) throw err;
+        }
+        if (mayUseCreds) {
+          credential = await firstStoredCredential(deps.env, tenantId, deps.tenantStub, githubCredentialCandidates(repo));
+        }
+        if (!credential) {
+          throw apiError(
+            "github_probe_unavailable",
+            `Could not verify whether ${repo.url} is public (GitHub returned a transient error or timed out) and no usable stored GitHub credential was found. Retry in a moment, or pass a stored credential key.`,
+          );
+        }
       }
     }
   }
@@ -270,7 +284,6 @@ export async function startCodingTask(deps: StartCodingTaskDeps, raw: StartCodin
       preset,
       mode,
       ...(requestId ? { requestId } : {}),
-      ...(typeof raw.wait === "boolean" ? { wait: raw.wait } : {}),
     }),
     ...(notify ? { notify } : {}),
   });

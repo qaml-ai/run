@@ -355,7 +355,7 @@ export function cloneScript(m: GitHubMount): string {
     : `  git -C "$dest" config --local --replace-all credential.helper '' && git -C "$dest" config --local --replace-all credential.https://github.com.helper "$helper" || exit ${EXIT_CLONE}`;
   const reusePushUrl = m.readOnly
     ? `  git -C "$dest" config --local --replace-all remote.origin.pushurl ${shq(PUSH_DISABLED_URL)} || exit ${EXIT_CLONE}`
-    : `  git -C "$dest" config --local --unset-all remote.origin.pushurl 2>/dev/null || true`;
+    : `  git -C "$dest" config --local --unset-all remote.origin.pushurl ${shq(`^${PUSH_DISABLED_URL}$`)} 2>/dev/null || true`;
   const lines = [
     "export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never",
     `dest=${shq(m.mountPath)}`,
