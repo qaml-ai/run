@@ -74,6 +74,8 @@ function base64Forms(bytes: Uint8Array): string[] {
  * as `\u003c`, `\u003e`, `\u0026`); base64 of its UTF-8 bytes (`base64Forms`); hex of them, lower- and uppercase.
  */
 export function secretMaskForms(secret: string): string[] {
+  // Too short to mask (`MIN_MASK_CHARS`): so are its forms, though its base64 or hex may be 8 characters.
+  if (secret.length < MIN_MASK_CHARS) return [];
   const forms = new Set<string>([secret]);
   try {
     const encoded = encodeURIComponent(secret);
@@ -94,6 +96,16 @@ export function secretMaskForms(secret: string): string[] {
   forms.add(hex);
   forms.add(hex.toUpperCase());
   return [...forms];
+}
+
+/**
+ * The forms of the Basic credentials value the gateway put on a request (`base64("user:secret")`; the secret itself is
+ * masked by its own `secretMaskForms`): as it is, and URL-encoded (`+`, `/`, `=`; upper- and lowercase hex), as a
+ * redirect or a form echoes it. Its JSON escape is the same text; its own base64 and hex would only add patterns.
+ */
+export function basicMaskForms(encoded: string): string[] {
+  const url = encodeURIComponent(encoded);
+  return [...new Set([encoded, url, url.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase())])];
 }
 
 /** The patterns to mask, longest first (a longer overlapping form wins), without short or repeated ones. */
@@ -139,16 +151,23 @@ function concat(parts: Uint8Array[]): Uint8Array {
 /**
  * Replaces patterns in a byte stream. A chunk's bytes are final except a tail that is a proper prefix of some
  * pattern: only that is held for the next chunk.
+ *
+ * Linear in the body: each pattern's next occurrence is kept until a match passes it (a body with many echoes is not
+ * rescanned per echo), the held-tail scan looks only at bytes some pattern starts with, and a chunk with nothing to
+ * mask goes on as it came (no copy).
  */
 export class ByteMasker {
   private held = new Uint8Array(0);
   private readonly patterns: Uint8Array[];
+  /** The patterns by their first byte. */
+  private readonly byFirst: (Uint8Array[] | undefined)[] = new Array(256);
   private readonly maxLen: number;
   fired = false;
 
   constructor(patterns: readonly string[]) {
     this.patterns = maskPatterns(patterns).map((p) => encoder.encode(p)).sort((a, b) => b.length - a.length);
     this.maxLen = this.patterns.reduce((m, p) => Math.max(m, p.length), 0);
+    for (const p of this.patterns) (this.byFirst[p[0]!] ??= []).push(p);
   }
 
   get empty(): boolean {
@@ -163,23 +182,41 @@ export class ByteMasker {
     // Before the last chunk, a match is final only when no pattern could still start at or before it and run past
     // the end of what has arrived (that one may be longer, or leftmost, once the next chunk comes): the output is the
     // same as for the whole body at once, wherever the chunks split.
+    const tailStart = Math.max(0, buf.length - (this.maxLen - 1));
+    let pendingCache = -1;
+    let pendingCacheFrom = Infinity;
     const pendingFrom = (from: number): number => {
       if (last) return buf.length;
-      for (let j = Math.max(from, buf.length - (this.maxLen - 1)); j < buf.length; j++) {
+      // The first pending start at or after `from` is a property of `buf` alone: a result found from an earlier
+      // `from` holds for every `from` up to it.
+      if (pendingCacheFrom <= from && from <= pendingCache) return pendingCache;
+      let found = buf.length;
+      for (let j = Math.max(from, tailStart); j < buf.length; j++) {
+        const candidates = this.byFirst[buf[j]!];
+        if (!candidates) continue;
         const n = buf.length - j;
-        if (this.patterns.some((p) => p.length > n && startsWith(buf, j, p, n))) return j;
+        if (candidates.some((p) => p.length > n && startsWith(buf, j, p, n))) {
+          found = j;
+          break;
+        }
       }
-      return buf.length;
+      pendingCacheFrom = from;
+      pendingCache = found;
+      return found;
     };
+    // Each pattern's next occurrence at or after the cursor: -2 not searched yet, -1 none left in `buf`.
+    const next = new Int32Array(this.patterns.length).fill(-2);
     for (;;) {
       let best = -1;
       let bestLen = 0;
-      for (const p of this.patterns) {
-        const at = indexOfBytes(buf, p, cursor);
+      for (let i = 0; i < this.patterns.length; i++) {
+        let at = next[i]!;
+        if (at === -1) continue;
+        if (at < cursor) next[i] = at = indexOfBytes(buf, this.patterns[i]!, cursor);
         // Patterns are longest first: an equal position keeps the longer one.
         if (at !== -1 && (best === -1 || at < best)) {
           best = at;
-          bestLen = p.length;
+          bestLen = this.patterns[i]!.length;
         }
       }
       if (best === -1 || pendingFrom(cursor) <= best) break;
@@ -189,8 +226,9 @@ export class ByteMasker {
     }
     // The longest tail that could still become a match is held for the next chunk.
     const keepFrom = pendingFrom(cursor);
+    this.held = keepFrom < buf.length ? buf.slice(keepFrom) : new Uint8Array(0);
+    if (out.length === 0) return keepFrom === buf.length ? buf : buf.subarray(0, keepFrom);
     out.push(buf.subarray(cursor, keepFrom));
-    this.held = buf.slice(keepFrom);
     return concat(out);
   }
 }

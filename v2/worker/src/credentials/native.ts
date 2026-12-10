@@ -563,6 +563,10 @@ export function attachmentChanges(before: readonly EgressSecretBinding[], after:
  * like session bindings) are the parent's credentials, never a definition child's. An inline child, which works in
  * the parent's clones, keeps them without `ghEnv` (GH_TOKEN/GITHUB_TOKEN stays with the token's owner, and the child
  * can attach repos of its own, whose first token takes `ghEnv`: lib/github-repos.ts).
+ *
+ * A definition child keeps `kind: "github"` session bindings only when the parent is a CMA session
+ * (`keepSessionGitHub`: its `delegateRoster`): elsewhere such a binding is some ancestor's `githubRepos` (an inline
+ * child that inherited its parent's repos, then started a swarm or workflow worker, no longer knows their ids).
  */
 export async function childEgressSecrets(
   ctx: NativeCtx,
@@ -571,6 +575,7 @@ export async function childEgressSecrets(
   network: NetworkPolicy | null | undefined,
   sandboxEnv?: Record<string, string> | null,
   parentRepoIds: readonly string[] = [],
+  keepSessionGitHub = false,
 ): Promise<EgressSecretBinding[] | null> {
   const owned = new Set(parentRepoIds);
   const isParentRepo = (b: EgressSecretBinding) => b.kind === "github" && owned.has(b.credentialId);
@@ -588,7 +593,9 @@ export async function childEgressSecrets(
   }
   const own = normalizeCredentialAttachments(definition.credentials, "definition.credentials");
   const native = own ? await resolveNativeBindings(ctx, { definition: own }, { network, sandboxEnv: sandboxEnv ?? null }) : [];
-  const facade = (parent ?? []).filter((b) => b.facade !== "v2" && !isParentRepo(b) && !native.some((n) => n.name === b.name));
+  const facade = (parent ?? []).filter(
+    (b) => b.facade !== "v2" && !isParentRepo(b) && (keepSessionGitHub || b.kind !== "github") && !native.some((n) => n.name === b.name),
+  );
   const all = combineBindings(facade, native);
   return all.length ? all : null;
 }

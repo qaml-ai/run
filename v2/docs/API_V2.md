@@ -403,7 +403,7 @@ credential's `allowedHosts`, and only in the parts of the request its `inject` a
 - **Host first:** a host the credential does not allow gets the placeholder as it is, even when the credential is deleted (its hosts are kept as a tombstone).
 - **Failure:** on an allowed host, a deleted or undecryptable credential fails the request with a 502 naming the variable. The request is not sent.
 - **Masking:** the response to a substituted request is masked.
-  - What is replaced with `[camelrun_masked]`: the raw, URL-encoded, JSON-escaped, base64 (standard and URL-safe, at any alignment inside longer base64) and hex (either case) forms of the value, and the exact Basic value sent.
+  - What is replaced with `[camelrun_masked]`: the raw, URL-encoded, JSON-escaped, base64 (standard and URL-safe, at any alignment inside longer base64) and hex (either case) forms of the value, and the exact Basic value sent (also URL-encoded). A value under 8 characters (vault credentials only) is not masked in any form; the Basic value carrying it is.
   - Where: every header (`Location` included) and every body, whatever its type. Known binary types (`application/x-git-*` included) are masked as they stream, never buffered, and stay byte-identical unless they hold a masked form.
   - A WebSocket upgrade on a substituted request is refused (`502`, `X-Camelrun-Egress: mask_failed`): its frames cannot be scanned.
   - Masked responses drop `Content-Length`, `ETag` and `Content-Encoding`. Substituted requests ask for `gzip, br` only. A body in another encoding is refused (`502`, `X-Camelrun-Egress: mask_failed`).

@@ -44,7 +44,7 @@
  * `Authorization: token …`) and curl work against api.github.com; a vault or native credential named either keeps its name.
  */
 import { ApiError } from "../types.ts";
-import { SUBSTITUTED_ACCEPT_ENCODING, secretMaskForms } from "./egress-mask.ts";
+import { SUBSTITUTED_ACCEPT_ENCODING, basicMaskForms, secretMaskForms } from "./egress-mask.ts";
 import { hostMatches, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
 
 /** What every placeholder starts with: grep logs, transcripts and workspaces for it. */
@@ -751,7 +751,7 @@ export async function substituteEgressRequest(
         if (secret === null) throw new EgressSubstitutionError(b, "its value has characters Basic credentials cannot carry");
         const encoded = btoa(basic.decoded.replaceAll(b.placeholder, secret));
         // An echo of the Authorization header returns exactly this (or URL-encoded, in a redirect or a form).
-        for (const form of secretMaskForms(encoded)) masks.add(form);
+        for (const form of basicMaskForms(encoded)) masks.add(form);
         value = `${basic.scheme}${basic.space}${encoded}`;
         used(b, "basic", "injected");
       }

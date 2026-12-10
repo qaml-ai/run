@@ -94,7 +94,8 @@ The gateway masks the response to every substituted request:
 - **What is masked.** The value, its URL-encoded (either hex case, or form-encoded), JSON-escaped, base64 (standard
   or URL-safe, also inside a longer base64 text) and hex (either case) forms, and the exact Basic credentials sent
   (also URL-encoded) all become `[camelrun_masked]`. This covers headers (`Location` too) and every body, whatever
-  its content type.
+  its content type. A value under 8 characters (possible only for vault credentials) is not masked in any form; the
+  Basic credentials carrying it still are.
 - **Header.** `X-Camelrun-Egress-Masked: 1` says it fired in the headers or in a body scanned before the headers
   went: one with a known length up to 8 MiB, or one without (chunked or compressed) up to 256 KiB that arrives within
   2 seconds. A longer body, an event stream or NDJSON is masked as it streams, without the header.

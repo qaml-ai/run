@@ -28,7 +28,7 @@ import {
 import { resolveEgressCredentials } from "../worker/src/credentials/resolver.ts";
 import { openCredentialValue, sealCredentialValue } from "../worker/src/credentials/store.ts";
 import { bindingsFor } from "../worker/src/credentials/bindings.ts";
-import { ByteMasker, EGRESS_MASK_MARKER, maskChunks, maskEgressResponse, secretMaskForms } from "../worker/src/lib/egress-mask.ts";
+import { ByteMasker, EGRESS_MASK_MARKER, basicMaskForms, maskChunks, maskEgressResponse, secretMaskForms } from "../worker/src/lib/egress-mask.ts";
 import { assertCanMintScopes, hasScope, scopeGrants } from "../worker/src/lib/scopes.ts";
 import { assertTenantScope } from "../worker/src/auth.ts";
 import { assertSandboxPolicyConfirmed } from "../worker/src/lib/sandbox-policy.ts";
@@ -263,6 +263,13 @@ describe("gateway substitution rules", () => {
     assert.match(plusSlash, /[+/=]/);
     assert.ok(withForms.masks.includes(encodeURIComponent(plusSlash)), "URL-encoded Basic value");
     assert.ok(withForms.masks.includes(encodeURIComponent(plusSlash).replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase())), "lowercase hex");
+    // Only those (its own base64 and hex would add patterns, no protection): the secret's forms are masked anyway.
+    assert.deepEqual(basicMaskForms(plusSlash), [plusSlash, encodeURIComponent(plusSlash), encodeURIComponent(plusSlash).replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase())]);
+    assert.deepEqual(new Set(on.masks), new Set([...secretMaskForms("secret-basic-123"), ...basicMaskForms(encoded)]));
+    // A secret under 8 characters (compat vaults allow it) is not masked, but the Basic value carrying it is.
+    const short = await sent(await substituteEgressRequest(new Request("https://api.example.com/", { headers: { authorization: basic } }), [b], resolver({ K: ok("abc", { basic: true }) })));
+    assert.deepEqual(short.masks, basicMaskForms(btoa("oauth2:abc")));
+    assert.ok(short.masks.includes(btoa("oauth2:abc")));
     // A git helper turns it on for its binding.
     const git = { ...b, git: { username: "oauth2", hosts: ["api.example.com"] } };
     const viaGit = await sent(await substituteEgressRequest(new Request("https://api.example.com/", { headers: { authorization: basic } }), [git], resolver({ K: ok("secret-basic-123") })));
@@ -356,6 +363,92 @@ describe("response masking", () => {
     const lower = encodeURIComponent(secret).replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
     assert.ok(f.includes(lower));
     assert.equal(dec.decode(maskChunks([enc.encode(`?t=${lower}`)], f).bytes), `?t=${EGRESS_MASK_MARKER}`);
+  });
+
+  it("masks no form of a secret under 8 characters (its base64 and hex would be 8 or more)", () => {
+    for (const v of ["0000", "prod", "1234567"]) assert.deepEqual(secretMaskForms(v), [], v);
+    assert.ok(secretMaskForms("12345678").includes(Buffer.from("12345678").toString("hex")));
+    assert.equal(maskChunks([enc.encode(`x ${Buffer.from("prod").toString("hex")} ${btoa("prod")} y`)], secretMaskForms("prod")).fired, false);
+  });
+
+  it("stays linear on a multi-megabyte body with hundreds of echoes, wherever the chunks split", () => {
+    // A GitHub-token-shaped secret on a git request: its forms and the Basic value's.
+    const pat = `ghp_${"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}`;
+    const basicValue = btoa(`x-access-token:${pat}`);
+    const patterns = [...secretMaskForms(pat), ...basicMaskForms(basicValue)];
+    assert.ok(patterns.length <= 24, `${patterns.length} patterns`);
+    const filler = "lorem ipsum dolor sit amet, consectetur adipiscing elit; ".repeat(4);
+    const echoes = [pat, encodeURIComponent(pat), btoa(pat), Buffer.from(pat).toString("hex"), basicValue];
+    const parts: string[] = [];
+    const expected: string[] = [];
+    let size = 0;
+    for (let i = 0; size < 4 * 1024 * 1024; i++) {
+      // 600 echoes in the first part (each used to rescan the rest of the body for every pattern), then filler.
+      const echo = i < 600 ? echoes[i % echoes.length]! : null;
+      parts.push(filler, echo ?? "");
+      expected.push(filler, echo === null ? "" : EGRESS_MASK_MARKER);
+      size += filler.length + (echo?.length ?? 0);
+    }
+    const all = enc.encode(parts.join(""));
+    const want = expected.join("");
+    const t0 = performance.now();
+    const whole = maskChunks([all], patterns);
+    const wholeMs = performance.now() - t0;
+    assert.ok(whole.fired);
+    assert.equal(dec.decode(whole.bytes), want);
+    assert.ok(wholeMs < 5000, `whole body masked in ${wholeMs.toFixed(0)} ms`);
+    for (const chunk of [1024, 4096, 7919, 65536]) {
+      const chunks: Uint8Array[] = [];
+      for (let o = 0; o < all.length; o += chunk) chunks.push(all.subarray(o, o + chunk));
+      const t = performance.now();
+      const split = maskChunks(chunks, patterns);
+      const ms = performance.now() - t;
+      assert.equal(dec.decode(split.bytes), want, `chunks of ${chunk}`);
+      assert.ok(ms < 5000, `chunks of ${chunk} masked in ${ms.toFixed(0)} ms`);
+    }
+  });
+
+  it("streams a large binary body past many long patterns quickly, unchanged and without copying clean chunks", () => {
+    // xorshift32: deterministic pseudo-random bytes, as a git pack or an archive looks.
+    let x = 0x9e3779b9;
+    const rand = () => ((x ^= x << 13), (x ^= x >>> 17), (x ^= x << 5), x >>> 0);
+    const secrets = Array.from({ length: 20 }, (_, i) => Array.from({ length: i === 0 ? 8192 : 8 + i * 7 }, () => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[rand() % 62]).join(""));
+    const patterns = secrets.flatMap((v) => secretMaskForms(v));
+    const body = new Uint8Array(2 * 1024 * 1024);
+    for (let i = 0; i < body.length; i += 4) new DataView(body.buffer).setUint32(i, rand());
+    const t0 = performance.now();
+    const m = new ByteMasker(patterns);
+    const out: Uint8Array[] = [];
+    let zeroCopy = 0;
+    for (let o = 0; o < body.length; o += 4096) {
+      const res = m.push(body.subarray(o, o + 4096), o + 4096 >= body.length);
+      // A chunk with nothing to mask goes on as it came (its own bytes, or the part before a held tail); only one
+      // after a held tail (joined to it) is new memory.
+      if (res.buffer === body.buffer) zeroCopy++;
+      out.push(res);
+    }
+    assert.ok(zeroCopy > body.length / 4096 / 2, `${zeroCopy} of ${body.length / 4096} chunks passed on without a copy`);
+    const ms = performance.now() - t0;
+    assert.equal(m.fired, false);
+    assert.equal(Buffer.compare(Buffer.concat(out), Buffer.from(body)), 0);
+    assert.ok(ms < 5000, `2 MiB streamed in ${ms.toFixed(0)} ms`);
+    // With echoes of several forms spliced in: the stream's output equals the whole body's, at several chunk sizes.
+    const echoes = [secrets[0]!, btoa(secrets[3]!), Buffer.from(secrets[7]!).toString("hex").toUpperCase(), encodeURIComponent(secrets[19]!)];
+    const pieces: Uint8Array[] = [];
+    for (let i = 0; i < 64; i++) pieces.push(body.subarray(i * 32768, i * 32768 + 30000), enc.encode(echoes[i % echoes.length]!));
+    const withEchoes = Buffer.concat(pieces);
+    const whole = maskChunks([withEchoes], patterns);
+    assert.ok(whole.fired);
+    assert.equal(whole.bytes.length, withEchoes.length - pieces.reduce((n, p, i) => (i % 2 ? n + p.length - EGRESS_MASK_MARKER.length : n), 0));
+    for (const chunk of [1000, 4096, 16411]) {
+      const chunks: Uint8Array[] = [];
+      for (let o = 0; o < withEchoes.length; o += chunk) chunks.push(withEchoes.subarray(o, o + chunk));
+      const t = performance.now();
+      const split = maskChunks(chunks, patterns);
+      const splitMs = performance.now() - t;
+      assert.equal(Buffer.compare(Buffer.from(split.bytes), Buffer.from(whole.bytes)), 0, `chunks of ${chunk}`);
+      assert.ok(splitMs < 5000, `chunks of ${chunk} masked in ${splitMs.toFixed(0)} ms`);
+    }
   });
 
   it("prefers the longer of overlapping forms and skips forms shorter than 8 characters", () => {
@@ -579,10 +672,21 @@ describe("attachments, merge and children", () => {
     const withRepos = [...parent, own, session];
     const inlineRepos = await childEgressSecrets(ctx, withRepos, null, null, null, [own.credentialId]);
     assert.deepEqual(inlineRepos?.map((b) => [b.name, Boolean(b.ghEnv)]), [["STRIPE", false], ["VAULT_X", false], ["CMA_GITHUB_TOKEN_OWN", false], ["CMA_GITHUB_TOKEN_SES", false]]);
-    const defRepos = await childEgressSecrets(ctx, withRepos, { credentials: [{ credential: "gitlab" }] }, { allowedHosts: ["gitlab.example.com"] }, null, [own.credentialId]);
+    // A CMA session parent (its roster: keepSessionGitHub) passes its session repo bindings to a definition child.
+    const defRepos = await childEgressSecrets(ctx, withRepos, { credentials: [{ credential: "gitlab" }] }, { allowedHosts: ["gitlab.example.com"] }, null, [own.credentialId], true);
     assert.deepEqual(defRepos?.map((b) => b.name), ["CMA_GITHUB_TOKEN_SES", "GITLAB_TOKEN", "VAULT_X"]);
-    const goneRepos = await childEgressSecrets(ctx, withRepos, {}, null, null, [own.credentialId]);
+    const goneRepos = await childEgressSecrets(ctx, withRepos, {}, null, null, [own.credentialId], true);
     assert.deepEqual(goneRepos?.map((b) => b.name), ["CMA_GITHUB_TOKEN_SES", "VAULT_X"]);
+    // Any other parent: no GitHub binding goes to a definition child.
+    const defNoSession = await childEgressSecrets(ctx, withRepos, { credentials: [{ credential: "gitlab" }] }, { allowedHosts: ["gitlab.example.com"] }, null, [own.credentialId]);
+    assert.deepEqual(defNoSession?.map((b) => b.name), ["GITLAB_TOKEN", "VAULT_X"]);
+    // Two hops: a native agent with githubRepos -> inline delegate (inherits the repo binding, knows no repo ids) ->
+    // definition swarm/workflow worker (child-runner passes the inline child's empty githubRepos): never the grandparent's repos.
+    const hop1 = await childEgressSecrets(ctx, [parent[0]!, own], null, null, null, [own.credentialId]);
+    assert.deepEqual(hop1?.map((b) => b.name), ["STRIPE", "CMA_GITHUB_TOKEN_OWN"]);
+    const hop2 = await childEgressSecrets(ctx, hop1!, { credentials: [{ credential: "gitlab" }] }, { allowedHosts: ["gitlab.example.com"] }, null, []);
+    assert.deepEqual(hop2?.map((b) => b.name), ["GITLAB_TOKEN"]);
+    assert.equal(await childEgressSecrets(ctx, hop1!, {}, null, null, []), null);
     // The child's sandbox.env may not set a bound variable.
     await assert.rejects(childEgressSecrets(ctx, parent, null, null, { STRIPE: "x" }), (e: Error & { code?: string }) => e.code === "credential_env_conflict");
     await assert.rejects(childEgressSecrets(ctx, parent, { credentials: [{ credential: "gitlab" }] }, { allowedHosts: ["gitlab.example.com"] }, { GITLAB_TOKEN: "x" }), (e: Error & { code?: string }) => e.code === "credential_env_conflict");

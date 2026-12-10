@@ -2540,6 +2540,8 @@ export function createCamelRunDelegateExtension(
         config.network ?? defCfg?.network ?? null,
         null,
         (config.githubRepos ?? []).map((r) => r.id),
+        // Session GitHub bindings go to a definition child only from a CMA session (its roster).
+        Boolean(config.delegateRoster),
       ),
       egressSecretsRebind: true,
       skills: defCfg?.skills ?? config.skills,
