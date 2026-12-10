@@ -244,7 +244,7 @@ Differences from the plan:
 ## Rehearsal (2026-12-05)
 
 Throwaway Workers `dosplit-rehearsal-main-r12052152` (the real camelfs classes, a stand-in `TenantDO` and an HTTP
-driver: `v2/scripts/dosplit-rehearsal/`) and `dosplit-rehearsal-camelfs-r12052152` (the real `entry-camelfs.ts`),
+driver, removed after the split shipped; last in commit `471aa918e`) and `dosplit-rehearsal-camelfs-r12052152` (the real `entry-camelfs.ts`),
 workers.dev only, their own R2 bucket and DO namespaces, a container application on the production image's digest,
 `standard-1` containers. The source started on `migrations`, as production is. Steps: f0 (source as today), f1–f4, a
 VM stop and boot, r2–r4, then f2–f4 again. A load generator ran throughout: reads of three seeded lineages at 4/s (each

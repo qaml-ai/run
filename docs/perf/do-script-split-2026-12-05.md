@@ -73,7 +73,7 @@ The import fixes (all in `v2/worker/src`; behaviour unchanged):
 
 ## 2. Startup per script (`wrangler check startup`)
 
-`v2/scripts/dosplit-probe/startup.sh`: 11 interleaved runs per script on one throwaway sprite (8 vCPU), median. These
+The probe's `startup.sh` (removed after the split shipped; last in commit `471aa918e`): 11 interleaved runs per script on one throwaway sprite (8 vCPU), median. These
 are sprite numbers: compare the rows with each other, not with CI's GitHub runner.
 
 | Script | Uploaded | Static closure | Startup median (min–max) |
@@ -276,7 +276,7 @@ undocumented Containers behaviour. The reward is ~170 ms off each cold Lineage o
 ## Files (branch `perf/do-script-split`)
 
 - `v2/scripts/do-closure.mjs`: closures per class, `--why`, `--cut`.
-- `v2/scripts/dosplit-probe/`: the probe Workers, `build.mjs`, `build-thin.mjs` and `startup.sh`. The probes were
+- Probe Workers, `build.mjs`, `build-thin.mjs` and `startup.sh` (removed after the split shipped; last in commit `471aa918e`). The probes were
   uploaded through the Cloudflare API.
 - `v2/worker/src/entry-camelfs.ts`, `v2/worker/wrangler.pilot-camelfs.jsonc`: the prototype camelfs script, not
   deployed. `split-build.mjs` takes `--entry` and `--outdir`.
