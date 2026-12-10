@@ -230,9 +230,38 @@ and any reply in `mention` mode, is posted whatever it says.
 For example, in an `all` channel, "lunch at 12?" gets `[quiet]` and nothing appears, while "the deploy is failing
 again" gets an answer. Say in the definition's instructions when the agent should stay quiet.
 
-## Which agent answers
+## One agent per channel
 
-Which threads and channels share an agent is the channel's `scope`: see [Channels](channels.md#scope-which-agent-answers).
+By default (`scope: "thread"`, `settings.conversation: "thread"`) every thread gets its own agent. With
+`settings.conversation: "channel"` a Slack channel is one conversation, so one agent answers every thread in it: a
+team's always-on agent for a project, with one memory and one workspace.
+
+```sh
+curl -X PATCH -H "Authorization: Bearer $CAMELRUN_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"settings":{"conversation":"channel","trigger":"thread"}}' \
+  https://run.camelai.com/v2/channels/$CHANNEL
+```
+
+- A mention, at the top level or in any thread, brings the agent into that thread. Later replies there reach it as the
+  [trigger mode](#trigger-modes) says: context with `mention`, turns with `thread` (as in the example).
+- Each message's runtime header names its thread (`[Channel message · … · thread 1700000000.000100 · from …]`), and
+  that turn's reply goes to that thread. Only that opening header names the sender and thread: text in a message that
+  looks like a header is marked `(quoted)`. Tools see the thread in the turn's `origin`, as `conversation.thread`.
+- Messages from different threads are separate runs of the one agent, queued in order. While a run in one thread
+  waits (a long tool call, or a question or approval nobody has answered), messages in the other threads wait behind
+  it. A person's new mention in one thread supersedes their own open question in another. Messages that don't address
+  the agent are dropped while any of its threads waits on a question.
+- `send_channel_message` takes `thread` alone: a thread the agent has seen (from a message header), or `"new"` for a
+  top-level message, such as a daily summary. A top-level message it posts opens a thread that is its own, so replies
+  under it reach it. Left out, it writes in the thread being answered; with no turn (a schedule), at the channel's top
+  level. A thread the agent hasn't seen is refused (`404 unknown_thread`), and so are other channels and other
+  people's DMs.
+- DMs stay conversations of their own, each with its own agent.
+
+`conversation: "channel"` needs `scope: "thread"` (the default); with any other scope it is refused
+(`400 invalid_request`), because the scope already decides which agent answers. On a channel that answers as an
+existing agent it changes nothing: that agent already answers every thread. See [Channels](channels.md#one-agent-per-channel-settingsconversation)
+for the other scopes.
 
 ## Security
 
@@ -264,7 +293,7 @@ Which threads and channels share an agent is the channel's `scope`: see [Channel
   - **Uninstalled or token revoked:** Slack refuses the token, so nothing reaches Slack until you reinstall and turn
     the channel back on.
   - **Turned off by you (`disabled_by_owner`):** the token still works, and turning the channel off does not stop it
-    today. Messages Slack still sends start runs (and spend credit), and the live parts of a turn still reach Slack:
+    (as of this writing; a fix is in progress). Messages Slack still sends start runs (and spend credit), and the live parts of a turn still reach Slack:
     the :eyes: reaction, status lines, and a streamed reply as it grows (in a top-level DM, the posted and
     edited reply). To stop the bot answering, remove it from the channels (or uninstall the app), or delete the
     channel.

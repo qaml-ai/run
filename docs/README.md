@@ -45,7 +45,7 @@ Guides marked **Retired v1 API** describe the API retired on 2026-11-21.
    - [Definitions](guides/definitions.md): reusable configurations and rolling out changes
    - [Schedules](guides/schedules.md): cron and calendar timing, fresh runs, per-run budgets and email reports
    - [Channels](guides/channels.md): Slack, Telegram, GitHub, email and any service that sends webhooks
-   - [Slack: bring your own app](guides/slack.md): your own Slack app from a manifest link: setup, scopes, reinstalling, trigger modes, troubleshooting
+   - [Slack: bring your own app](guides/slack.md): your own Slack app from a manifest link: setup, scopes, reinstalling, trigger modes, one agent per channel, troubleshooting
    - [Agents as MCP servers](guides/mcp-server.md): connect Claude or Cursor to an agent
    - [Coming from the OpenAI Agents SDK or LangGraph](guides/migrating.md): each concept mapped, and what camelRun does not have
    - [Migrating from Claude Managed Agents](guides/migrate-from-claude-managed-agents.md): the Anthropic SDK against camelRun with a new base URL and key, the importer, and the gaps
