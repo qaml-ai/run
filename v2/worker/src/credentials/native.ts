@@ -3,7 +3,7 @@
  * sees. Attached to a definition or an agent (`credentials: [{ credential, env?, git? }]`), a credential becomes an
  * environment variable holding a placeholder, and the egress gateway puts the value in its place only on HTTPS
  * requests to the credential's `allowedHosts`, in the parts of the request its `inject` allows
- * (`lib/egress-secrets.ts`); the response is masked (`lib/egress-mask.ts`).
+ * (`lib/egress-secrets.ts`); the response is passed on unmodified.
  *
  * Storage (the tenant's TenantDO `compat_docs`):
  * - `v2.credential` / `crd_…`: the record, its value sealed with VAULT_SECRET bound to
@@ -30,7 +30,6 @@ import {
   nativeEnvNameProblem,
   type EgressSecretBinding,
 } from "../lib/egress-secrets.ts";
-import { MIN_MASK_CHARS } from "../lib/egress-mask.ts";
 import { hostMatches, isDenylist, normalizeHostPattern, sandboxAllowedHosts, type NetworkPolicy } from "../lib/network-policy.ts";
 import { credentialHostRuleProblem } from "../lib/public-suffix.ts";
 import type { getTenantStub } from "../tenant-do.ts";
@@ -44,8 +43,8 @@ export const NS_CREDENTIAL_KEY = "v2.credential_key";
 export const NS_CREDENTIAL_TOMBSTONE = "v2.credential_tombstone";
 export const NS_CREDENTIAL_AUDIT = "v2.credential_audit";
 
-/** A native credential's value: 8 (shorter values cannot be masked in responses) to 8192 characters. */
-export const MIN_VALUE_CHARS = Math.max(8, MIN_MASK_CHARS);
+/** A native credential's value: 8 to 8192 characters. */
+export const MIN_VALUE_CHARS = 8;
 export const MAX_VALUE_CHARS = 8192;
 /** `allowedHosts` per credential: matched linearly on every request that carries the placeholder. */
 export const MAX_NATIVE_HOSTS = 100;

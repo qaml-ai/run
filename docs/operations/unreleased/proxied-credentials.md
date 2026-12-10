@@ -3,7 +3,8 @@
 Give agents API keys they never see. Store a credential with `PUT /v2/credentials/:key`, giving `value`, `envName`,
 `allowedHosts` and an optional `inject`. Attach it with `credentials: [{ credential }]` on a definition or an agent.
 The sandbox's variable holds a placeholder. The egress gateway substitutes the value only on HTTPS requests to the
-credential's hosts, and masks any echo in the response as `[camelrun_masked]`. Guide:
+credential's hosts. Responses are passed on unmodified, as in Claude Managed Agents: an upstream that echoes
+the value puts it in the sandbox. Guide:
 `docs/guides/proxied-credentials.md`.
 
 - **Who can manage them.** Tenant API keys only. OAuth tokens and agent tokens are refused. Scopes are
@@ -13,7 +14,7 @@ credential's hosts, and masks any echo in the response as `[camelrun_masked]`. G
 - **git over HTTPS** works through `git: { username }` on an attachment.
 - **Audit.** `GET /v2/credentials/:key/audit` lists admin events. Per-request usage goes to Analytics Engine.
 - **Gateway changes for facade vault credentials too.**
-  - Responses to substituted requests are masked.
+  - Responses are not masked or rewritten; the sandbox's `Accept-Encoding` is sent as it is.
   - Values are never substituted to IP addresses or to ports other than 443.
   - A host the credential does not allow keeps the placeholder before any 502.
   - Requests without a placeholder skip the vault lookup.

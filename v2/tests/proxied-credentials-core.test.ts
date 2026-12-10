@@ -1,14 +1,13 @@
 /**
- * Proxied credentials, the shared core (credentials/, lib/egress-secrets.ts, lib/egress-mask.ts,
+ * Proxied credentials, the shared core (credentials/, lib/egress-secrets.ts,
  * lib/public-suffix.ts): host rules, native bindings and their VM key, the git helper's environment, the gateway's
- * substitution rules (host first, query per parameter, Basic opt-in, never to IPs or other ports, the pre-scan),
- * response masking, attachments and their merge, placeholders of children and forks, and that facade records sealed
+ * substitution rules (host first, query per parameter, Basic opt-in, never to IPs or other ports, the pre-scan; the
+ * response is never touched), attachments and their merge, placeholders of children and forks, and that facade records sealed
  * before the core existed still open (fixtures).
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
-import { gzipSync } from "node:zlib";
 import { rebindPlaceholders } from "../worker/src/credentials/bindings.ts";
 import {
   assertCredentialsConfirmed,
@@ -28,7 +27,6 @@ import {
 import { resolveEgressCredentials } from "../worker/src/credentials/resolver.ts";
 import { openCredentialValue, sealCredentialValue } from "../worker/src/credentials/store.ts";
 import { bindingsFor } from "../worker/src/credentials/bindings.ts";
-import { ByteMasker, EGRESS_MASK_MARKER, basicMaskForms, maskChunks, maskEgressResponse, secretMaskForms } from "../worker/src/lib/egress-mask.ts";
 import { assertCanMintScopes, hasScope, scopeGrants } from "../worker/src/lib/scopes.ts";
 import { assertTenantScope } from "../worker/src/auth.ts";
 import { assertSandboxPolicyConfirmed } from "../worker/src/lib/sandbox-policy.ts";
@@ -79,9 +77,9 @@ function resolver(states: Record<string, EgressCredentialState>) {
   return Object.assign(fn, { calls });
 }
 
-async function sent(r: Awaited<ReturnType<typeof substituteEgressRequest>>): Promise<{ url: string; headers: Headers; body: string; masks: string[] }> {
+async function sent(r: Awaited<ReturnType<typeof substituteEgressRequest>>): Promise<{ url: string; headers: Headers; body: string }> {
   assert.ok(!(r instanceof Response), "the request is sent");
-  return { url: r.request.url, headers: r.request.headers, body: r.request.body ? dec.decode(new Uint8Array(await r.request.arrayBuffer())) : "", masks: r.masks };
+  return { url: r.request.url, headers: r.request.headers, body: r.request.body ? dec.decode(new Uint8Array(await r.request.arrayBuffer())) : "" };
 }
 
 describe("host rules: public suffixes, internal names, IPs and ports", () => {
@@ -181,12 +179,13 @@ describe("gateway substitution rules", () => {
     const r = resolver({ K: ok(SECRET) });
     const allowed = await sent(await substituteEgressRequest(new Request("https://api.example.com/x", { headers: { authorization: `Bearer ${b.placeholder}` } }), [b], r));
     assert.equal(allowed.headers.get("authorization"), `Bearer ${SECRET}`);
-    assert.ok(allowed.masks.includes(SECRET));
-    assert.equal(allowed.headers.get("accept-encoding"), "gzip, br");
+    // The sandbox's own Accept-Encoding goes on as it is (no response scanning to normalize it for).
+    assert.equal(allowed.headers.get("accept-encoding"), null);
+    const withEncoding = await sent(await substituteEgressRequest(new Request("https://api.example.com/x", { headers: { authorization: `Bearer ${b.placeholder}`, "accept-encoding": "zstd" } }), [b], r));
+    assert.equal(withEncoding.headers.get("accept-encoding"), "zstd");
     const other = await substituteEgressRequest(new Request("https://evil.example.net/x", { headers: { authorization: `Bearer ${b.placeholder}` } }), [b], r);
     const o = await sent(other);
     assert.equal(o.headers.get("authorization"), `Bearer ${b.placeholder}`);
-    assert.deepEqual(o.masks, []);
     assert.equal((other as { usage: Array<{ result: string }> }).usage[0]!.result, "host_not_allowed");
   });
 
@@ -230,7 +229,6 @@ describe("gateway substitution rules", () => {
     assert.equal([...u.searchParams.keys()].length, 4);
     assert.ok(u.pathname.includes(b.placeholder), "the path is never substituted");
     assert.ok(u.search.includes(`${b.placeholder}=x`), "a parameter name is never substituted");
-    assert.ok(on.masks.includes(encodeURIComponent(SECRET)));
   });
 
   it("a placeholder only in a parameter name or the path is never resolved, counted or failed", async () => {
@@ -242,13 +240,12 @@ describe("gateway substitution rules", () => {
       const out = await substituteEgressRequest(new Request(url), [b], r);
       assert.ok(!(out instanceof Response), "not a 502");
       assert.equal(out.request.url, url);
-      assert.deepEqual(out.masks, [], "nothing decrypted, nothing masked");
       assert.deepEqual(out.usage, [], "no usage point");
       assert.equal(r.calls.length, 0, "the resolver is skipped");
     }
   });
 
-  it("substitutes inside Basic only for opted-in credentials and masks the exact Basic value", async () => {
+  it("substitutes inside Basic only for opted-in credentials", async () => {
     const b = nb("K");
     const basic = `Basic ${btoa(`oauth2:${b.placeholder}`)}`;
     const off = await sent(await substituteEgressRequest(new Request("https://api.example.com/", { headers: { authorization: basic } }), [b], resolver({ K: ok("secret-basic-123") })));
@@ -256,20 +253,6 @@ describe("gateway substitution rules", () => {
     const on = await sent(await substituteEgressRequest(new Request("https://api.example.com/", { headers: { authorization: basic } }), [b], resolver({ K: ok("secret-basic-123", { basic: true }) })));
     const encoded = btoa("oauth2:secret-basic-123");
     assert.equal(on.headers.get("authorization"), `Basic ${encoded}`);
-    assert.ok(on.masks.includes(encoded));
-    // Its URL-encoded forms too (a redirect's query, a form body): base64's + / = are %-encoded there.
-    const plusSlash = btoa("u:\xfb\xff\xbf-secret-basic");
-    const withForms = await sent(await substituteEgressRequest(new Request("https://api.example.com/", { headers: { authorization: `Basic ${btoa(`u:${b.placeholder}`)}` } }), [b], resolver({ K: ok("\xfb\xff\xbf-secret-basic", { basic: true }) })));
-    assert.match(plusSlash, /[+/=]/);
-    assert.ok(withForms.masks.includes(encodeURIComponent(plusSlash)), "URL-encoded Basic value");
-    assert.ok(withForms.masks.includes(encodeURIComponent(plusSlash).replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase())), "lowercase hex");
-    // Only those (its own base64 and hex would add patterns, no protection): the secret's forms are masked anyway.
-    assert.deepEqual(basicMaskForms(plusSlash), [plusSlash, encodeURIComponent(plusSlash), encodeURIComponent(plusSlash).replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase())]);
-    assert.deepEqual(new Set(on.masks), new Set([...secretMaskForms("secret-basic-123"), ...basicMaskForms(encoded)]));
-    // A secret under 8 characters (compat vaults allow it) is not masked, but the Basic value carrying it is.
-    const short = await sent(await substituteEgressRequest(new Request("https://api.example.com/", { headers: { authorization: basic } }), [b], resolver({ K: ok("abc", { basic: true }) })));
-    assert.deepEqual(short.masks, basicMaskForms(btoa("oauth2:abc")));
-    assert.ok(short.masks.includes(btoa("oauth2:abc")));
     // A git helper turns it on for its binding.
     const git = { ...b, git: { username: "oauth2", hosts: ["api.example.com"] } };
     const viaGit = await sent(await substituteEgressRequest(new Request("https://api.example.com/", { headers: { authorization: basic } }), [git], resolver({ K: ok("secret-basic-123") })));
@@ -308,283 +291,6 @@ describe("gateway substitution rules", () => {
     assert.deepEqual(g.networking, { type: "limited", allowed_hosts: ["api.gone.com"] });
     // Bound to its id: a value sealed for another record does not open.
     await assert.rejects(openCredentialValue(env, tenantId, "v2", "crd_OTHEROTHEROTHEROTHEROTH", sealed));
-  });
-});
-
-describe("response masking", () => {
-  const forms = secretMaskForms(SECRET);
-
-  it("masks the raw, URL-encoded and JSON-escaped forms with a fixed marker", () => {
-    for (const form of [SECRET, encodeURIComponent(SECRET), JSON.stringify(SECRET).slice(1, -1)]) assert.ok(forms.includes(form), form);
-    const { bytes, fired } = maskChunks([enc.encode(`a ${SECRET} b ${encodeURIComponent(SECRET)} c`)], forms);
-    assert.ok(fired);
-    assert.equal(dec.decode(bytes), `a ${EGRESS_MASK_MARKER} b ${EGRESS_MASK_MARKER} c`);
-  });
-
-  it("masks across every chunk boundary and holds back only a possible prefix", () => {
-    const text = `{"echo":"${SECRET}","n":1}`;
-    const all = enc.encode(text);
-    for (let cut = 1; cut < all.length; cut++) {
-      const { bytes } = maskChunks([all.subarray(0, cut), all.subarray(cut)], forms);
-      assert.equal(dec.decode(bytes), `{"echo":"${EGRESS_MASK_MARKER}","n":1}`, `cut at ${cut}`);
-    }
-    // A chunk that cannot start a secret is passed on whole before the stream ends (server-sent events keep flowing).
-    const m = new ByteMasker(forms);
-    assert.equal(dec.decode(m.push(enc.encode("data: hello\n\n"), false)), "data: hello\n\n");
-    // A chunk ending in the start of a secret holds back exactly that start, and no more.
-    assert.equal(dec.decode(m.push(enc.encode(`data: ${SECRET.slice(0, 6)}`), false)), "data: ");
-    assert.equal(dec.decode(m.push(enc.encode(`${SECRET.slice(6)}\n\n`), false)), `${EGRESS_MASK_MARKER}\n\n`);
-  });
-
-  it("never emits a shorter match whose longer pattern completes in the next chunk", () => {
-    const s1 = "abcdefgh";
-    const s2 = "abcdefgh_tail_secret";
-    const s3 = "xxabcdefgh_other";
-    const text = `[${s2}] [${s1}] [${s3}] [${s1}.]`;
-    const whole = dec.decode(maskChunks([enc.encode(text)], [s1, s2, s3]).bytes);
-    assert.equal(whole, `[${EGRESS_MASK_MARKER}] [${EGRESS_MASK_MARKER}] [${EGRESS_MASK_MARKER}] [${EGRESS_MASK_MARKER}.]`);
-    const all = enc.encode(text);
-    for (let cut = 1; cut < all.length; cut++) {
-      const split = dec.decode(maskChunks([all.subarray(0, cut), all.subarray(cut)], [s1, s2, s3]).bytes);
-      assert.equal(split, whole, `cut at ${cut}`);
-      for (let cut2 = cut + 1; cut2 < all.length; cut2 += 3) {
-        assert.equal(dec.decode(maskChunks([all.subarray(0, cut), all.subarray(cut, cut2), all.subarray(cut2)], [s1, s2, s3]).bytes), whole, `cuts ${cut}/${cut2}`);
-      }
-    }
-  });
-
-  it("masks the lowercase-hex, form-encoded and Go-escaped forms", () => {
-    const secret = "a<b>&c d+e/f=g";
-    const f = secretMaskForms(secret);
-    for (const form of [encodeURIComponent(secret).toLowerCase().replace(/[a-f0-9]/g, (c) => c), new URLSearchParams({ v: secret }).toString().slice(2), "a\\u003cb\\u003e\\u0026c d+e/f=g"]) {
-      const echoed = maskChunks([enc.encode(`x ${form} y`)], f);
-      assert.ok(echoed.fired, form);
-    }
-    const lower = encodeURIComponent(secret).replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
-    assert.ok(f.includes(lower));
-    assert.equal(dec.decode(maskChunks([enc.encode(`?t=${lower}`)], f).bytes), `?t=${EGRESS_MASK_MARKER}`);
-  });
-
-  it("masks no form of a secret under 8 characters (its base64 and hex would be 8 or more)", () => {
-    for (const v of ["0000", "prod", "1234567"]) assert.deepEqual(secretMaskForms(v), [], v);
-    assert.ok(secretMaskForms("12345678").includes(Buffer.from("12345678").toString("hex")));
-    assert.equal(maskChunks([enc.encode(`x ${Buffer.from("prod").toString("hex")} ${btoa("prod")} y`)], secretMaskForms("prod")).fired, false);
-  });
-
-  it("stays linear on a multi-megabyte body with hundreds of echoes, wherever the chunks split", () => {
-    // A GitHub-token-shaped secret on a git request: its forms and the Basic value's.
-    const pat = `ghp_${"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}`;
-    const basicValue = btoa(`x-access-token:${pat}`);
-    const patterns = [...secretMaskForms(pat), ...basicMaskForms(basicValue)];
-    assert.ok(patterns.length <= 24, `${patterns.length} patterns`);
-    const filler = "lorem ipsum dolor sit amet, consectetur adipiscing elit; ".repeat(4);
-    const echoes = [pat, encodeURIComponent(pat), btoa(pat), Buffer.from(pat).toString("hex"), basicValue];
-    const parts: string[] = [];
-    const expected: string[] = [];
-    let size = 0;
-    for (let i = 0; size < 4 * 1024 * 1024; i++) {
-      // 600 echoes in the first part (each used to rescan the rest of the body for every pattern), then filler.
-      const echo = i < 600 ? echoes[i % echoes.length]! : null;
-      parts.push(filler, echo ?? "");
-      expected.push(filler, echo === null ? "" : EGRESS_MASK_MARKER);
-      size += filler.length + (echo?.length ?? 0);
-    }
-    const all = enc.encode(parts.join(""));
-    const want = expected.join("");
-    const t0 = performance.now();
-    const whole = maskChunks([all], patterns);
-    const wholeMs = performance.now() - t0;
-    assert.ok(whole.fired);
-    assert.equal(dec.decode(whole.bytes), want);
-    assert.ok(wholeMs < 5000, `whole body masked in ${wholeMs.toFixed(0)} ms`);
-    for (const chunk of [1024, 4096, 7919, 65536]) {
-      const chunks: Uint8Array[] = [];
-      for (let o = 0; o < all.length; o += chunk) chunks.push(all.subarray(o, o + chunk));
-      const t = performance.now();
-      const split = maskChunks(chunks, patterns);
-      const ms = performance.now() - t;
-      assert.equal(dec.decode(split.bytes), want, `chunks of ${chunk}`);
-      assert.ok(ms < 5000, `chunks of ${chunk} masked in ${ms.toFixed(0)} ms`);
-    }
-  });
-
-  it("streams a large binary body past many long patterns quickly, unchanged and without copying clean chunks", () => {
-    // xorshift32: deterministic pseudo-random bytes, as a git pack or an archive looks.
-    let x = 0x9e3779b9;
-    const rand = () => ((x ^= x << 13), (x ^= x >>> 17), (x ^= x << 5), x >>> 0);
-    const secrets = Array.from({ length: 20 }, (_, i) => Array.from({ length: i === 0 ? 8192 : 8 + i * 7 }, () => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[rand() % 62]).join(""));
-    const patterns = secrets.flatMap((v) => secretMaskForms(v));
-    const body = new Uint8Array(2 * 1024 * 1024);
-    for (let i = 0; i < body.length; i += 4) new DataView(body.buffer).setUint32(i, rand());
-    const t0 = performance.now();
-    const m = new ByteMasker(patterns);
-    const out: Uint8Array[] = [];
-    let zeroCopy = 0;
-    for (let o = 0; o < body.length; o += 4096) {
-      const res = m.push(body.subarray(o, o + 4096), o + 4096 >= body.length);
-      // A chunk with nothing to mask goes on as it came (its own bytes, or the part before a held tail); only one
-      // after a held tail (joined to it) is new memory.
-      if (res.buffer === body.buffer) zeroCopy++;
-      out.push(res);
-    }
-    assert.ok(zeroCopy > body.length / 4096 / 2, `${zeroCopy} of ${body.length / 4096} chunks passed on without a copy`);
-    const ms = performance.now() - t0;
-    assert.equal(m.fired, false);
-    assert.equal(Buffer.compare(Buffer.concat(out), Buffer.from(body)), 0);
-    assert.ok(ms < 5000, `2 MiB streamed in ${ms.toFixed(0)} ms`);
-    // With echoes of several forms spliced in: the stream's output equals the whole body's, at several chunk sizes.
-    const echoes = [secrets[0]!, btoa(secrets[3]!), Buffer.from(secrets[7]!).toString("hex").toUpperCase(), encodeURIComponent(secrets[19]!)];
-    const pieces: Uint8Array[] = [];
-    for (let i = 0; i < 64; i++) pieces.push(body.subarray(i * 32768, i * 32768 + 30000), enc.encode(echoes[i % echoes.length]!));
-    const withEchoes = Buffer.concat(pieces);
-    const whole = maskChunks([withEchoes], patterns);
-    assert.ok(whole.fired);
-    assert.equal(whole.bytes.length, withEchoes.length - pieces.reduce((n, p, i) => (i % 2 ? n + p.length - EGRESS_MASK_MARKER.length : n), 0));
-    for (const chunk of [1000, 4096, 16411]) {
-      const chunks: Uint8Array[] = [];
-      for (let o = 0; o < withEchoes.length; o += chunk) chunks.push(withEchoes.subarray(o, o + chunk));
-      const t = performance.now();
-      const split = maskChunks(chunks, patterns);
-      const splitMs = performance.now() - t;
-      assert.equal(Buffer.compare(Buffer.from(split.bytes), Buffer.from(whole.bytes)), 0, `chunks of ${chunk}`);
-      assert.ok(splitMs < 5000, `chunks of ${chunk} masked in ${splitMs.toFixed(0)} ms`);
-    }
-  });
-
-  it("prefers the longer of overlapping forms and skips forms shorter than 8 characters", () => {
-    const { bytes } = maskChunks([enc.encode("xx abcdefghij yy abcdefgh")], ["abcdefgh", "abcdefghij", "short"]);
-    assert.equal(dec.decode(bytes), `xx ${EGRESS_MASK_MARKER} yy ${EGRESS_MASK_MARKER}`);
-    const short = maskChunks([enc.encode("a short b")], ["short"]);
-    assert.equal(short.fired, false);
-  });
-
-  it("masks headers (Location too), drops length, ETag and encoding, and sets the masked header", async () => {
-    const res = new Response(JSON.stringify({ headers: { "X-Key": SECRET } }), {
-      status: 302,
-      headers: { "content-type": "application/json", location: `https://x.example.com/?t=${encodeURIComponent(SECRET)}`, etag: '"abc"', "content-length": "999" },
-    });
-    const out = await maskEgressResponse(res, forms);
-    assert.equal(out.status, 302);
-    assert.equal(out.headers.get("location"), `https://x.example.com/?t=${EGRESS_MASK_MARKER}`);
-    assert.equal(out.headers.get("etag"), null);
-    assert.equal(out.headers.get("content-length"), null);
-    assert.equal(out.headers.get("x-camelrun-egress-masked"), "1");
-    assert.equal(await out.text(), JSON.stringify({ headers: { "X-Key": EGRESS_MASK_MARKER } }));
-  });
-
-  it("masks every body type, binary ones (git's included) as a stream, and refuses undecodable encodings", async () => {
-    for (const type of ["application/octet-stream", ""]) {
-      const out = await maskEgressResponse(new Response(`x${SECRET}x`, { headers: type ? { "content-type": type, "content-length": "10" } : {} }), forms);
-      assert.equal(await out.text(), `x${EGRESS_MASK_MARKER}x`, type || "untyped");
-    }
-    for (const type of ["application/x-git-upload-pack-result", "image/png", "application/zip", "application/pdf", "font/woff2"]) {
-      const out = await maskEgressResponse(new Response(`x${SECRET}x`, { headers: { "content-type": type, "content-length": "10" } }), forms);
-      assert.equal(await out.text(), `x${EGRESS_MASK_MARKER}x`, type);
-      assert.equal(out.headers.get("content-length"), null);
-    }
-    const zstd = await maskEgressResponse(new Response(gzipSync(Buffer.from(SECRET)), { headers: { "content-type": "text/plain", "content-encoding": "zstd" } }), forms);
-    assert.equal(zstd.status, 502);
-    assert.equal(zstd.headers.get("x-camelrun-egress"), "mask_failed");
-  });
-
-  it("masks a body without Content-Length (chunked or compressed) whole, with the masked header", async () => {
-    const stream = new ReadableStream<Uint8Array>({
-      start(c) {
-        c.enqueue(enc.encode(`{"echo":"${SECRET.slice(0, 9)}`));
-        c.enqueue(enc.encode(`${SECRET.slice(9)}"}`));
-        c.close();
-      },
-    });
-    const out = await maskEgressResponse(new Response(stream, { headers: { "content-type": "application/json", "content-encoding": "gzip" } }), forms);
-    assert.equal(out.headers.get("x-camelrun-egress-masked"), "1");
-    assert.equal(out.headers.get("content-encoding"), null);
-    assert.equal(await out.text(), `{"echo":"${EGRESS_MASK_MARKER}"}`);
-  });
-
-  it("streams a slow body of unknown length after a short wait, and NDJSON at once", async () => {
-    let close!: () => void;
-    const slow = new ReadableStream<Uint8Array>({
-      start(c) {
-        c.enqueue(enc.encode(`one ${SECRET} `));
-        close = () => {
-          c.enqueue(enc.encode(`two ${SECRET}`));
-          c.close();
-        };
-      },
-    });
-    const t0 = Date.now();
-    const out = await maskEgressResponse(new Response(slow, { headers: { "content-type": "text/plain" } }), forms);
-    assert.ok(Date.now() - t0 < 5000, "headers go before the body ends");
-    assert.equal(out.headers.get("x-camelrun-egress-masked"), null, "not known when the headers go");
-    close();
-    assert.equal(await out.text(), `one ${EGRESS_MASK_MARKER} two ${EGRESS_MASK_MARKER}`);
-    let closeNd!: () => void;
-    const nd = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(enc.encode("{}\n")); closeNd = () => c.close(); } });
-    const t1 = Date.now();
-    const ndOut = await maskEgressResponse(new Response(nd, { headers: { "content-type": "application/x-ndjson" } }), forms);
-    assert.ok(Date.now() - t1 < 1000, "an NDJSON stream is never buffered");
-    closeNd();
-    assert.equal(await ndOut.text(), "{}\n");
-  });
-
-  it("streams an event stream through the masker without the masked header", async () => {
-    const stream = new ReadableStream<Uint8Array>({
-      start(c) {
-        c.enqueue(enc.encode(`data: ${SECRET.slice(0, 5)}`));
-        c.enqueue(enc.encode(`${SECRET.slice(5)}\n\n`));
-        c.close();
-      },
-    });
-    const out = await maskEgressResponse(new Response(stream, { headers: { "content-type": "text/event-stream" } }), forms);
-    assert.equal(out.headers.get("x-camelrun-egress-masked"), null);
-    assert.equal(await out.text(), `data: ${EGRESS_MASK_MARKER}\n\n`);
-  });
-
-  it("masks base64 (standard, URL-safe, at any alignment) and hex forms", () => {
-    const bytes = enc.encode(SECRET);
-    for (let pre = 0; pre < 4; pre++) {
-      for (const tail of ["", "!", "!?"]) {
-        const whole = Buffer.concat([Buffer.alloc(pre, 0x41), Buffer.from(bytes), Buffer.from(tail)]);
-        for (const text of [whole.toString("base64"), whole.toString("base64url")]) {
-          const { bytes: out, fired } = maskChunks([enc.encode(`{"b":"${text}"}`)], forms);
-          assert.ok(fired, `base64 at offset ${pre} with tail ${tail.length}`);
-          const masked = dec.decode(out);
-          // What is left decodes to at most a couple of the secret's edge bytes: never the secret.
-          assert.ok(!Buffer.from(masked.slice(6, -2).replaceAll(EGRESS_MASK_MARKER, ""), "base64").toString("latin1").includes(SECRET.slice(2, -2)));
-        }
-      }
-    }
-    for (const hex of [Buffer.from(bytes).toString("hex"), Buffer.from(bytes).toString("hex").toUpperCase()]) {
-      assert.equal(dec.decode(maskChunks([enc.encode(`h=${hex};`)], forms).bytes), `h=${EGRESS_MASK_MARKER};`);
-    }
-  });
-
-  it("passes a large random binary body byte for byte through the streaming masker", async () => {
-    const pack = new Uint8Array(3 * 1024 * 1024);
-    for (let o = 0; o < pack.length; o += 65536) crypto.getRandomValues(pack.subarray(o, o + 65536));
-    const chunks: Uint8Array[] = [];
-    for (let o = 0; o < pack.length; o += 16384 + (o % 7)) chunks.push(pack.subarray(o, Math.min(pack.length, o + 16384 + (o % 7))));
-    const stream = new ReadableStream<Uint8Array>({ start(c) { for (const ch of chunks) c.enqueue(ch); c.close(); } });
-    const out = await maskEgressResponse(new Response(stream, { headers: { "content-type": "application/x-git-upload-pack-result" } }), forms);
-    assert.deepEqual(new Uint8Array(await out.arrayBuffer()), pack);
-    assert.equal(out.headers.get("x-camelrun-egress-masked"), null);
-  });
-
-  it("refuses a WebSocket upgrade to a substituted request (502) and closes its socket; passes one otherwise", async () => {
-    const calls: string[] = [];
-    const socket = { accept: () => calls.push("accept"), close: (code?: number) => calls.push(`close ${code}`) };
-    const upgrade = () => Object.assign(new Response(null, { status: 200 }), { webSocket: socket });
-    const refused = await maskEgressResponse(upgrade(), forms);
-    assert.equal(refused.status, 502);
-    assert.equal(refused.headers.get("x-camelrun-egress"), "mask_failed");
-    assert.deepEqual(calls, ["accept", "close 1011"]);
-    const untouched = upgrade();
-    assert.equal(await maskEgressResponse(untouched, []), untouched);
-  });
-
-  it("returns the response as it is when nothing was substituted", async () => {
-    const res = new Response("plain", { headers: { etag: '"e"' } });
-    assert.equal(await maskEgressResponse(res, []), res);
   });
 });
 

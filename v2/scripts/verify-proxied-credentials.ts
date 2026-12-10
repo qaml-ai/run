@@ -13,12 +13,14 @@
 //     every candidate it finds (a run of that length starting with the prefix) to compare:
 //     - the canary is absent from `env`, every /proc/*/environ and cmdline, `ps auxe`, and every file under
 //       /workspace, /tmp and $HOME;
-//     - https://httpbin.org/headers with the placeholder in a header: the echo is `[camelrun_masked]` with
-//       `X-Camelrun-Egress-Masked: 1`, and holds neither the placeholder nor the canary;
-//     - https://postman-echo.com/headers (reachable, but not one of the credential's hosts): the placeholder comes
-//       back as it is, with no marker;
-//     - a POST to httpbin.org/anything with the placeholder in the body: httpbin reports the body's length, which
-//       shows the value's length upstream without echoing it;
+//     - https://httpbin.org/headers with the placeholder in a header: responses are not masked (as in Claude Managed
+//       Agents), so httpbin echoes the real value. The sandbox keeps the response in a shell variable and prints only
+//       the SHA-256 of the echoed header (and whether a placeholder or a masking marker came back); this script
+//       compares it with the value's SHA-256 and reports pass/fail, so the value is never printed or stored;
+//     - https://postman-echo.com/headers (reachable, but not one of the credential's hosts): the literal placeholder
+//       comes back;
+//     - a POST to httpbin.org/anything with the placeholder in the body: the body's length and the SHA-256 of the
+//       echoed form value, compared the same way;
 //     - per-request latency of `--requests` requests with and without a placeholder (median, p90);
 //  3. rotates the credential to a value of another length and checks the same VM (same boot id) sends the new value;
 //  4. reads back everything a value could leak into (credential reads, audit, agent, runs, events, history), checks
@@ -77,7 +79,6 @@ const ENV = "PC_VERIFY_TOKEN";
 // what the sandbox looks for; the rest is random.
 const VALUE_1 = `pcv1${rand(28)}`;
 const VALUE_2 = `pcv2${rand(36)}`;
-const MARKER = "[camelrun_masked]";
 const SLICE = 16;
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -157,9 +158,21 @@ echo "CMDLINE_HITS=$(cat /proc/[0-9]*/cmdline 2>/dev/null | found)"
 echo "PS_HITS=$(ps auxe 2>/dev/null | found)"
 echo "FILE_HITS=$(grep -rlaF "$PFX" /workspace /tmp "$HOME" 2>/dev/null | while IFS= read -r f; do cat "$f" 2>/dev/null; echo; done | found)"
 command -v sha256sum >/dev/null && echo "HASHER=ok"
-echo "ALLOWED_BEGIN"; curl -sS -D /dev/stdout -H "X-Verify: $${ENV}" https://httpbin.org/headers; echo; echo "ALLOWED_END"
+# An echo from an allowed host holds the real value (responses are not masked): kept in a shell variable (never
+# exported, never in a file or on a command line) and printed only as counts and the echoed field's SHA-256.
+jval() { grep -i "\"$1\":" | head -n1 | sed 's/^[^:]*: *"\([^"]*\)".*/\1/'; }
+shaof() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+R=$(curl -sS -D - -H "X-Verify: $${ENV}" https://httpbin.org/headers)
+echo "ALLOWED_STATUS=$(printf '%s' "$R" | head -n1 | tr -d '\r')"
+echo "ALLOWED_MASKED_HEADER=$(printf '%s' "$R" | grep -ci '^x-camelrun-egress-masked')"
+echo "ALLOWED_MARKER=$(printf '%s' "$R" | grep -c 'camelrun_masked')"
+echo "ALLOWED_PH=$(printf '%s' "$R" | grep -c 'camelrun_ph_')"
+echo "ALLOWED_ECHO_SHA=$(shaof "$(printf '%s' "$R" | jval X-Verify)")"
+R=$(curl -sS -X POST --data-raw "v=$${ENV}" https://httpbin.org/anything)
+echo "BODY_LENGTH=$(printf '%s' "$R" | jval Content-Length)"
+echo "BODY_ECHO_SHA=$(shaof "$(printf '%s' "$R" | jval v)")"
+R=
 echo "OTHER_BEGIN"; curl -sS -D /dev/stdout -H "X-Verify: $${ENV}" https://postman-echo.com/headers; echo; echo "OTHER_END"
-echo "BODY_BEGIN"; curl -sS -X POST --data-raw "v=$${ENV}" https://httpbin.org/anything; echo; echo "BODY_END"
 for i in $(seq 1 ${n}); do curl -sS -o /dev/null -w 'T_SUB %{time_total}\n' -H "X-Verify: $${ENV}" https://httpbin.org/get; done
 for i in $(seq 1 ${n}); do curl -sS -o /dev/null -w 'T_PLAIN %{time_total}\n' -H "X-Verify: none" https://httpbin.org/get; done
 true
@@ -215,17 +228,19 @@ function inspect(out: string, label: string, value: string): { bootId: string; b
   for (const name of ["ENV_HITS", "ENVIRON_HITS", "CMDLINE_HITS", "PS_HITS", "FILE_HITS"]) {
     check(`${label}: value absent (${name.replace("_HITS", "").toLowerCase()})`, line(out, name) === "0", `${name}=${line(out, name)}`);
   }
-  const allowed = between(out, "ALLOWED");
-  check(`${label}: httpbin.org echo is masked`, allowed.includes(MARKER));
-  check(`${label}: httpbin.org response has X-Camelrun-Egress-Masked: 1`, /^x-camelrun-egress-masked:\s*1\s*$/im.test(allowed));
-  check(`${label}: httpbin.org echo has no placeholder`, !allowed.includes("camelrun_ph_"));
+  // Pass/fail only: the hashes are compared here and never printed.
+  const want = sha256(value);
+  check(`${label}: httpbin.org answered 200`, /^HTTP\/\S+ 200\b/.test(line(out, "ALLOWED_STATUS")), line(out, "ALLOWED_STATUS"));
+  check(`${label}: httpbin.org received the real value (echo SHA-256 matches)`, line(out, "ALLOWED_ECHO_SHA") === want);
+  check(`${label}: httpbin.org echo has no placeholder`, line(out, "ALLOWED_PH") === "0", `ALLOWED_PH=${line(out, "ALLOWED_PH")}`);
+  check(`${label}: httpbin.org response is not masked`, line(out, "ALLOWED_MARKER") === "0" && line(out, "ALLOWED_MASKED_HEADER") === "0");
   const other = between(out, "OTHER");
-  check(`${label}: postman-echo.com gets the placeholder as it is`, placeholder !== "" && other.includes(placeholder));
-  check(`${label}: postman-echo.com response is not masked`, !other.includes(MARKER) && !/x-camelrun-egress-masked/i.test(other));
+  check(`${label}: postman-echo.com gets the literal placeholder back`, placeholder !== "" && other.includes(placeholder));
+  check(`${label}: postman-echo.com never got the value`, !holdsValue(other));
   check(`${label}: no value in the sandbox's output`, !holdsValue(out));
-  const body = between(out, "BODY");
-  const length = Number(/"Content-Length":\s*"(\d+)"/.exec(body)?.[1] ?? NaN);
+  const length = Number(line(out, "BODY_LENGTH") || NaN);
   check(`${label}: the body went upstream with the value (length ${length})`, length === 2 + value.length, `expected ${2 + value.length}`);
+  check(`${label}: httpbin.org received the real value in the body (echo SHA-256 matches)`, line(out, "BODY_ECHO_SHA") === want);
   const sub = [...out.matchAll(/^T_SUB ([\d.]+)$/gm)].map((m) => Number(m[1]));
   const plain = [...out.matchAll(/^T_PLAIN ([\d.]+)$/gm)].map((m) => Number(m[1]));
   if (sub.length && plain.length) {

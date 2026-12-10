@@ -18,7 +18,8 @@ import { getAgentStub } from "../../worker/src/agent/shared.ts";
 
 export * from "../../worker/src/index.ts";
 
-type Seen = { url: string; method: string; headers: Record<string, string>; body: string };
+/** `responseSha256`: of the bytes the upstream answered, so a test can prove the sandbox got exactly those. */
+type Seen = { url: string; method: string; headers: Record<string, string>; body: string; responseSha256?: string };
 const upstream: Seen[] = [];
 const realFetch = globalThis.fetch;
 
@@ -32,7 +33,7 @@ async function echo(request: Request): Promise<Response> {
   }
   if (url.pathname === "/stored") return Response.json({ stored: "nothing echoed here" });
   if (url.pathname === "/as-zip") {
-    // An echo labelled as a binary type: masked all the same.
+    // An echo labelled as a binary type: passed on as it is.
     return new Response(JSON.stringify({ headers, data: body }), { headers: { "content-type": "application/zip" } });
   }
   if (url.pathname === "/as-base64") {
@@ -42,13 +43,13 @@ async function echo(request: Request): Promise<Response> {
     return Response.json({ b64: btoa(String.fromCharCode(...raw)), hex });
   }
   if (url.pathname === "/pack") {
-    // A git pack-like binary body: passed on byte for byte.
+    // A git pack-like binary body.
     const pack = new Uint8Array(70_000);
     for (let i = 0; i < pack.length; i++) pack[i] = (i * 2654435761) >>> 24;
     return new Response(pack, { headers: { "content-type": "application/x-git-upload-pack-result" } });
   }
   if (url.pathname === "/chunked") {
-    // No Content-Length (chunked, as HTTP/2 and compressed responses are): still masked whole, with the header.
+    // No Content-Length (chunked, as HTTP/2 and compressed responses are), in two chunks that split the echo.
     const text = JSON.stringify({ headers, url: request.url, data: body });
     const bytes = new TextEncoder().encode(text);
     const cut = Math.floor(bytes.length / 2);
@@ -64,9 +65,19 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const host = new URL(request.url).hostname;
   // A connection failure whose message holds the URL (as runtime fetch errors can): the gateway must not pass it on.
   if (host === "down.proxied-example.com") throw new TypeError(`fetch failed: ${request.url}`);
-  if (host.endsWith(".proxied-example.com") || host.endsWith(".proxied-example.net")) return echo(request);
+  if (host.endsWith(".proxied-example.com") || host.endsWith(".proxied-example.net")) {
+    const res = await echo(request);
+    // A tee: the original still streams in its own chunks.
+    const bytes = new Uint8Array(await res.clone().arrayBuffer());
+    upstream.at(-1)!.responseSha256 = await sha256Hex(bytes);
+    return res;
+  }
   return realFetch(request);
 }) as typeof fetch;
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 interface GatewayCall {
   tenantId: string;
@@ -85,7 +96,7 @@ export default {
       // The container gets redirects as they are (it follows them itself, each hop through the gateway again).
       const res = await gateway.fetch(new Request(call.request.url, { method: call.request.method ?? "GET", headers: call.request.headers ?? {}, body: call.request.body, redirect: "manual" }));
       const bytes = new Uint8Array(await res.arrayBuffer());
-      const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
+      const sha256 = await sha256Hex(bytes);
       return Response.json({ status: res.status, headers: Object.fromEntries(res.headers), body: new TextDecoder().decode(bytes), sha256 });
     }
     if (url.pathname === "/__sandbox/env") {
