@@ -145,6 +145,15 @@ function cancelWorkflowActiveJobIfIdle(t: Agent): void {
   }
 }
 
+const workflowCancelEpoch = new WeakMap<Agent, number>();
+
+async function markAgentWorkflow(t: Agent): Promise<void> {
+  const cfg = t.requireConfig();
+  await getTenantStub(t.env, cfg.tenantId).markWorkflowAgent(cfg.id).catch((err: unknown) => {
+    if (!isMissingRpcMethod(err, "markWorkflowAgent")) throw err;
+  });
+}
+
 /**
  * `POST /v2/agents/:id/workflows`. With `wait: false` the workflow starts in the background and the answer is its
  * `running` record, read later with `getWorkflow`; a `running` workflow under the same `idempotencyKey` is returned
@@ -193,17 +202,27 @@ export async function runWorkflow(t: Agent, body: RunWorkflowBody, insideActiveR
       }
     }
   }
-  if (!insideActiveRun || body.wait === false) {
+  const shouldMark = !insideActiveRun || body.wait === false;
+  const cancelEpochBefore = workflowCancelEpoch.get(t) ?? 0;
+  if (shouldMark) {
     // A durable workflow can outlive every run of this agent: the kill switch (task-control.ts) finds it by this mark,
     // written before it starts. An object still on the previous release has no such RPC: the workflow starts unmarked
     // during the rollout.
-    const cfg = t.requireConfig();
-    await getTenantStub(t.env, cfg.tenantId).markWorkflowAgent(cfg.id).catch((err: unknown) => {
-      if (!isMissingRpcMethod(err, "markWorkflowAgent")) throw err;
-    });
+    await markAgentWorkflow(t);
   }
+  const remarkIfCancelled = () =>
+    shouldMark && (workflowCancelEpoch.get(t) ?? 0) !== cancelEpochBefore
+      // cancelOpenWorkflows ran while the initial mark was in flight (before this workflow's row existed):
+      // re-mark now so clearWorkflowAgents cannot drop the agent while the new workflow stays open.
+      ? markAgentWorkflow(t).catch(() => {})
+      : undefined;
   if (body.wait !== false) {
-    const done = t.executeWorkflowInternal(body, insideActiveRun);
+    let started = false;
+    const done = t.executeWorkflowInternal(body, insideActiveRun, () => {
+      started = true;
+    });
+    const remark = started ? remarkIfCancelled() : undefined;
+    if (remark) t.ctx.waitUntil(remark);
     // Detach execution from the inbound HTTP connection so a client disconnect does not abort the workflow.
     t.ctx.waitUntil(done.catch(() => {}));
     return done;
@@ -221,8 +240,10 @@ export async function runWorkflow(t: Agent, body: RunWorkflowBody, insideActiveR
     await done;
     throw new ApiError(500, "workflow_not_started", "The workflow did not record a start");
   }
+  const remark = remarkIfCancelled();
   // Pre-arm the durable recovery alarm before answering 202 so an immediate eviction still wakes and resumes.
   if (alarmArmed) await alarmArmed;
+  if (remark) await remark;
   return started;
 }
 
@@ -328,6 +349,7 @@ export function resumeIdleWorkflows(t: Agent, newBudgetUsd?: number | null): { r
 
 /** cancel_all: stops this agent's running and idle workflows (each notified once, as a cancel); their ids. */
 export async function cancelOpenWorkflows(t: Agent): Promise<string[]> {
+  workflowCancelEpoch.set(t, (workflowCancelEpoch.get(t) ?? 0) + 1);
   if (t.destroying) return [];
   t.ensureSql();
   const ids = t.ctx.storage.sql

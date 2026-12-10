@@ -20,7 +20,7 @@ shapes.
 | A channel | the agent answers on an adapter channel | `send_channel_message` |
 
 An agent with none of these has only the history tools: `builtins` defaults to `[]`. The same selection applies to the model, to
-`codemode` scripts and to workflow `wf.tool` calls: a tool that is not enabled is `403 tool_not_enabled` there.
+`codemode` scripts and to workflow `camelrun.tool` (`wf.tool`) calls: a tool that is not enabled is `403 tool_not_enabled` there.
 
 ## Custom tools
 

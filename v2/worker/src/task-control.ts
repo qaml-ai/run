@@ -74,8 +74,10 @@ export async function cancelAllTasks(env: Env, tenantId: string, opts: { cursor?
     }
     try {
       const res = await stub.abortRuns({ keepQueued: false });
-      result.agentsStopped.push({ id: agent.id, key: agent.key, cancelledRunIds: res.cancelledRunIds });
-      result.runsCancelled += res.cancelledRunIds.length;
+      if (res.cancelledRunIds.length > 0) {
+        result.agentsStopped.push({ id: agent.id, key: agent.key, cancelledRunIds: res.cancelledRunIds });
+        result.runsCancelled += res.cancelledRunIds.length;
+      }
     } catch (err) {
       const code = extractApiError(err)?.code ?? "error";
       // Deleted (or being deleted, as a finished swarm's workers are) since it was listed: nothing to stop.
