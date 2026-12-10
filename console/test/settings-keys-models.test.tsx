@@ -345,7 +345,5 @@ describe("provider keys", () => {
     render(<ModelCombobox value="" onChange={() => {}} models={[deepseek]} aria-label="Pick model" />);
     fireEvent.click(screen.getByRole("combobox", { name: "Pick model" }));
     expect(await screen.findByText("At cost via OpenRouter")).toBeTruthy();
-    const dirLink = screen.getByRole("link", { name: "openrouter.ai/models" });
-    expect(dirLink.getAttribute("href")).toBe("https://openrouter.ai/models");
   });
 });

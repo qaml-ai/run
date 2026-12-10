@@ -99,7 +99,11 @@ test.after(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
-async function start() {
+let started: Promise<{ call: (path: string, init?: RequestInit & { bearer?: string; admin?: boolean }) => Promise<Response>; tenant: (name: string) => Promise<{ tenantId: string; apiKey: string }>; origin: string; mf: Miniflare }> | undefined;
+function start() {
+  return (started ??= startOnce());
+}
+async function startOnce() {
   dir = mkdtempSync(join(tmpdir(), "camelrun-pending-cost-"));
   const out = join(dir, "worker");
   execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "worker/wrangler.jsonc", "--outdir", out], {
@@ -160,11 +164,8 @@ async function waitFor<T>(what: string, probe: () => Promise<T | undefined>, tim
   }
 }
 
-test("pending costs, scheduled OpenRouter price sync, cost_source ledger tracking, and 'At cost via OpenRouter' listings", async () => {
+test("OpenRouter calls bill reported cost with costSource recorded and cron-warmed live fallback", async () => {
   const { call, tenant, origin, mf } = await start();
-  type Pending = { refId: string; model: string; generationId: string | null; unresolvedAt: number | null };
-  const pending = async (tenantId: string) =>
-    ((await (await call(`/v2/admin/ops/account/pending-costs?tenantId=${encodeURIComponent(tenantId)}`, { admin: true })).json()) as { pendingCosts: Pending[] }).pendingCosts;
   const ledger = async (apiKey: string) =>
     ((await (await call("/v2/billing", { bearer: apiKey })).json()) as {
       recent: Array<{ refId: string; amountUsd: number; costSource?: string }>;
@@ -172,7 +173,6 @@ test("pending costs, scheduled OpenRouter price sync, cost_source ledger trackin
   const run = (apiKey: string, model: string, input: string) =>
     call("/v2/runs", { method: "POST", bearer: apiKey, body: JSON.stringify({ model, input }) });
 
-  // 0a. Scheduled */15 cron warms the live OpenRouter table; GET /v2/models displays 'At cost via OpenRouter' and reuses cache.
   const worker = await mf.getWorker("camelrun-worker-v2");
   await worker.scheduled({ cron: "*/15 * * * *", scheduledTime: new Date(Date.UTC(2026, 11, 10, 12, 35)) });
   assert.equal(modelsCalls, 1, "cron warmed /api/v1/models");
@@ -185,9 +185,9 @@ test("pending costs, scheduled OpenRouter price sync, cost_source ledger trackin
     const ds = (Array.isArray(body) ? body : body.models).find((m) => m.id === "openrouter/deepseek/deepseek-v4.1-flash");
     assert.deepEqual([ds?.cost, ds?.pricingNote, ds?.pricingUrl], [null, "At cost via OpenRouter", "https://openrouter.ai/models"], path);
   }
-  assert.equal(modelsCalls, 1, "subsequent /v2/models calls reuse cron-warmed table");
+  assert.equal(modelsCalls, 1, "subsequent /v2/models calls reuse warmed table");
 
-  // 0b. Stateless run: reported usage.cost wins ($0.59, "openrouter"); missing usage.cost falls back ($0.60, "estimate").
+  // Stateless run: reported usage.cost wins ($0.59, "openrouter"); missing usage.cost falls back ($0.60, "estimate").
   const reportedRun = await (await run(orTenant.apiKey, "openrouter/deepseek/deepseek-v4.1-flash", "case:reported-cost")).json() as { id: string; usage: { costUsd: number; costSource?: string } };
   assert.equal(reportedRun.usage.costUsd, 0.59);
   assert.equal(reportedRun.usage.costSource, "openrouter");
@@ -199,7 +199,7 @@ test("pending costs, scheduled OpenRouter price sync, cost_source ledger trackin
   assert.equal(Math.abs(rows.find((r) => r.refId === reportedRun.id)!.amountUsd), 0.59);
   assert.equal(rows.find((r) => r.refId === estRun.id)?.costSource, "estimate");
 
-  // 0c. Durable AgentDO run with OpenRouter reported cost records costSource: "openrouter".
+  // Durable AgentDO run with OpenRouter reported cost records costSource: "openrouter".
   const camel = new CamelRun({ baseUrl: origin, apiKey: orTenant.apiKey });
   const agent = await camel.agents.upsert("deepseek-reporter", { model: "openrouter/deepseek/deepseek-v4.1-flash", instructions: "Answer briefly." });
   const agentRun = await agent.run("case:reported-cost");
@@ -208,6 +208,20 @@ test("pending costs, scheduled OpenRouter price sync, cost_source ledger trackin
   assert.equal(agentRun.usage?.costSource, "openrouter");
   const agentRow = await waitFor("durable agent ledger", async () => (await ledger(orTenant.apiKey)).find((r) => r.refId === agentRun.id));
   assert.equal(agentRow.costSource, "openrouter");
+});
+
+test("pending costs: read from OpenRouter afterwards, settled once, or unresolved and paused until an operator acts", async () => {
+  const { call, tenant } = await start();
+  type Pending = { refId: string; model: string; generationId: string | null; unresolvedAt: number | null };
+  const pending = async (tenantId: string) =>
+    ((await (await call(`/v2/admin/ops/account/pending-costs?tenantId=${encodeURIComponent(tenantId)}`, { admin: true })).json()) as { pendingCosts: Pending[] }).pendingCosts;
+  const ledger = async (apiKey: string) =>
+    ((await (await call("/v2/billing", { bearer: apiKey })).json()) as {
+      recent: Array<{ refId: string; amountUsd: number; costSource?: string }>;
+    }).recent;
+  const run = (apiKey: string, model: string, input: string) =>
+    call("/v2/runs", { method: "POST", bearer: apiKey, body: JSON.stringify({ model, input }) });
+
   // 1. No usage.cost: a pending charge, then the alarm's lookup (lagging once) settles the exact cost, once.
   const a = await tenant("pending-ok");
   const okRes = await run(a.apiKey, ROUTER, "case:ok");

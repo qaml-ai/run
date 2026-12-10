@@ -392,14 +392,15 @@ export function responseCost(rawModel: string, message: AssistantMessage): Respo
   const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
   const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
   const reported = message.usage?.cost;
-  if (message.provider === "mock") return { costUsd: Math.max(0, reported?.total ?? 0), costSource: "estimate" };
+  if (message.provider === "mock") return { costUsd: Math.max(0, reported?.total ?? 0) };
   if (message.provider === "openrouter" && reported?.totalFromProvider === true && Number.isFinite(reported.total) && reported.total >= 0) {
     return { costUsd: Number(reported.total.toFixed(8)), costSource: "openrouter" };
   }
   const status = modelPriceStatus(rawModel);
   if (status === "cost_reported") return { costUsd: 0, pending: { generationId: message.responseId || null } };
   if (status === "unknown") return { costUsd: 0, unknown: true };
-  return { costUsd: calculatePiCostUsd(rawModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens), costSource: "estimate" };
+  const costUsd = calculatePiCostUsd(rawModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens);
+  return message.provider === "openrouter" ? { costUsd, costSource: "estimate" } : { costUsd };
 }
 
 /** `responseCost(...).costUsd`: the amount known now (0 while a cost is pending or unknown). */

@@ -154,7 +154,7 @@ older grants and unused codes that predate the change and have no account ID.
 - `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, busyAgents: { busy, limit, queued }, infraCreditUsd?, autoTopUp?, usage?: [...], recent?: [...], nextCursor?, monthlyCapControl? }`
   - `recent` is one page of the credit ledger, newest first in the order entries were recorded (V2-L18): `{ id,
     refId, amountUsd, kind, note, costSource?, createdAt, agentId?, agentKey? }`, `kind` one of `usage`, `topup`,
-    `purchase`, `grant`, `refund` (`costSource` on usage rows is `"openrouter"` when billed from OpenRouter request or generation data, or `"estimate"` when computed from a price table). `?limit=` sets the page size (1–200, default 50). `nextCursor` is opaque: pass it back as
+    `purchase`, `grant`, `refund` (`costSource` on OpenRouter usage rows is `"openrouter"` when billed from OpenRouter request or generation data, or `"estimate"` when computed from a price table, covering the model cost portion). `?limit=` sets the page size (1–200, default 50). `nextCursor` is opaque: pass it back as
     `?cursor=` for the next page; `null` means there is no more. An entry recorded while you page lands on a new first
     page, so a cursor never repeats or skips one. `?detail=false` omits `usage` and `recent` (unless `limit`/`cursor`
     asks for a ledger page). A bad `limit` or `detail` is `400 invalid_request`; an empty or altered `cursor` is

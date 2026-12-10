@@ -105,7 +105,7 @@ export interface JevResult {
   outputTokens: number;
   /** The host's reported charge when present (OpenRouter), else tokens x the model's list price. */
   costUsd: number;
-  costSource: CostSource;
+  costSource?: CostSource;
 }
 
 /**
@@ -211,5 +211,11 @@ export async function classifyWithJev(params: {
   const costUsd = providerBilled
     ? Number(reported.total.toFixed(8))
     : Number(((inputTokens * spec.cost.input + outputTokens * spec.cost.output) / 1_000_000).toFixed(8));
-  return { answers, inputTokens, outputTokens, costUsd, costSource: providerBilled ? "openrouter" : "estimate" };
+  return {
+    answers,
+    inputTokens,
+    outputTokens,
+    costUsd,
+    ...(spec.host === "openrouter" ? { costSource: providerBilled ? "openrouter" : "estimate" } : {}),
+  };
 }

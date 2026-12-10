@@ -18,6 +18,7 @@ const hooks = registerHooks({
 });
 const { DEFAULT_DECISION_MODEL_ID, resolveDecisionModel, runDecisionClassifier } = await import("../worker/src/decisions.ts");
 const { hasKnownModelPrice, calculatePiCostUsd } = await import("../worker/src/pi/models.ts");
+const { resetOpenRouterPriceCache } = await import("../worker/src/pi/openrouter-prices.ts");
 hooks.deregister();
 
 const realFetch = globalThis.fetch;
@@ -38,6 +39,10 @@ function mockEnv(opts: { starterOnly?: boolean; providers?: Record<string, Provi
       settlements.push(input);
       return { settled: true };
     },
+    async hasUnresolvedModelCost() {
+      return false;
+    },
+    async owePendingCost() {},
   };
   const env = {
     ...(opts.extraEnv ?? {}),
@@ -263,4 +268,49 @@ test("omitted decision models preserve scoped and tenant-wide Jev keys on starte
     assert.equal(response.model, DEFAULT_DECISION_MODEL_ID);
     assert.equal(calls[0]?.auth, "Bearer own-key");
   }
+});
+
+test("decisions on cost_reported routers and cold-table OpenRouter models do not throw on pre-run estimates", async () => {
+  const sseReply = (cost: number) => {
+    const chunks = [
+      { id: "gen-d1", choices: [{ index: 0, delta: { role: "assistant", content: JSON.stringify({ answers: { spam: { type: "noul", noul: 0.2 } } }) } }] },
+      { id: "gen-d1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 20, cost, is_byok: false } },
+    ];
+    return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+  };
+  const q = { state: "hello world", questions: { spam: { type: "noul" as const, instructions: "Spam?" } } };
+
+  // 1. cost_reported router (openrouter/openrouter/auto) with maxUsd succeeds and bills OpenRouter reported cost.
+  resetOpenRouterPriceCache();
+  const { env: e1, settlements: s1 } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "or-key" } });
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [{ id: "openrouter/auto", pricing: { prompt: "-1", completion: "-1" } }] });
+    return sseReply(0.0021);
+  }) as typeof fetch;
+  const r1 = await runDecisionClassifier(e1, "t_test", { ...q, model: "openrouter/openrouter/auto", maxUsd: 0.5 });
+  assert.equal(r1.costUsd, 0.0021);
+  assert.equal(s1.at(-1)?.costSource, "openrouter");
+
+  // 2. Cold-table catalogued OpenRouter model (/api/v1/models 503) still succeeds instead of throwing 400 model_price_unknown.
+  resetOpenRouterPriceCache();
+  const { env: e2, settlements: s2 } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "or-key" } });
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.startsWith("https://openrouter.ai/api/v1/models")) return new Response("down", { status: 503 });
+    return sseReply(0.0042);
+  }) as typeof fetch;
+  const r2 = await runDecisionClassifier(e2, "t_test", { ...q, model: "openrouter/deepseek/deepseek-v4.1-flash", maxUsd: 0.5 });
+  assert.equal(r2.costUsd, 0.0042);
+  assert.equal(s2.at(-1)?.costSource, "openrouter");
+
+  // 3. Warm-table priced OpenRouter model still enforces maxUsd pre-run budget check without undercounting.
+  resetOpenRouterPriceCache();
+  const { env: e3 } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "or-key" } });
+  globalThis.fetch = (async () =>
+    Response.json({ data: [{ id: "deepseek/deepseek-v4.1-flash", pricing: { prompt: "0.00000012", completion: "0.00000048" } }] })) as typeof fetch;
+  await assert.rejects(
+    () => runDecisionClassifier(e3, "t_test", { ...q, model: "openrouter/deepseek/deepseek-v4.1-flash", maxUsd: 1e-9 }),
+    (e: unknown) => e instanceof ApiError && e.status === 402 && e.code === "spend_limit",
+  );
 });

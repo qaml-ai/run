@@ -60,13 +60,11 @@ export async function listV2Models(
   const configured = new Set(tenantProviders.map((p) => p.provider.toLowerCase()));
 
   const models: V2ModelView[] = v2ModelCatalog().map((m) => {
-    const isOpenRouter = m.provider === "openrouter";
     const reason = modelUnavailableReason(m, env, configured, keyScope);
     const retirement = reason === "model_retired" ? modelRetirement(m.id) : undefined;
     return {
       ...m,
-      cost: isOpenRouter ? null : m.cost,
-      ...(isOpenRouter ? { pricingNote: OPENROUTER_PRICING_NOTE, pricingUrl: OPENROUTER_PRICING_URL } : {}),
+      ...(m.provider === "openrouter" ? { pricingNote: OPENROUTER_PRICING_NOTE, pricingUrl: OPENROUTER_PRICING_URL } : {}),
       available: !reason,
       ...(reason ? { unavailableReason: reason } : {}),
       ...(retirement ? { replacement: retirement.replacement, retiredOn: retirement.retiredOn } : {}),

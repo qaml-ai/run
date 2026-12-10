@@ -4,6 +4,7 @@ import { randomId } from "./crypto.ts";
 import {
   calculatePiCostUsd,
   isReasoningModel,
+  modelPriceStatus,
   assertPlatformModelPriced,
   assertModelCostResolved,
   mergeCostSource,
@@ -735,7 +736,7 @@ async function runDecisionBackend<T>(params: {
 
   if (model === "mock" || model.startsWith("mock/")) {
     const out = params.onMock();
-    const usage: DecisionItemUsage = { ...est, cacheReadTokens: 0, costUsd: calculatePiCostUsd(model, est.inputTokens, est.outputTokens, 0, 0), costSource: "estimate" };
+    const usage: DecisionItemUsage = { ...est, cacheReadTokens: 0, costUsd: calculatePiCostUsd(model, est.inputTokens, est.outputTokens, 0, 0) };
     onUsage?.(usage);
     return { ...out, ...usage };
   }
@@ -748,7 +749,7 @@ async function runDecisionBackend<T>(params: {
       outputTokens: jev.outputTokens,
       cacheReadTokens: 0,
       costUsd: jev.costUsd,
-      costSource: jev.costSource,
+      ...(jev.costSource ? { costSource: jev.costSource } : {}),
     };
     onUsage?.(usage);
     return { ...params.onJev(jev), ...usage };
@@ -796,13 +797,16 @@ async function runDecisionBackend<T>(params: {
     }
   }
 
-  const fallbackUsage: DecisionItemUsage = {
-    ...est,
-    cacheReadTokens: 0,
-    costUsd: calculatePiCostUsd(model, est.inputTokens, est.outputTokens, 0, 0),
-    costSource: "estimate",
+  const fallback = (): DecisionItemUsage => {
+    const priced = modelPriceStatus(model) === "priced";
+    return {
+      ...est,
+      cacheReadTokens: 0,
+      costUsd: priced ? calculatePiCostUsd(model, est.inputTokens, est.outputTokens, 0, 0) : 0,
+      ...(priced && model.startsWith("openrouter/") ? { costSource: "estimate" as const } : {}),
+    };
   };
-  return { ...params.onLlm(parseJsonObject(rawText)), ...(doneUsage ?? fallbackUsage) };
+  return { ...params.onLlm(parseJsonObject(rawText)), ...(doneUsage ?? fallback()) };
 }
 
 async function evaluateStructuredItem(params: {
@@ -936,7 +940,7 @@ async function prepareDecisionContext(
   const { keyScope, actor, maxUsd } = validateCommonOptions(req);
   const model = resolveDecisionModel(env, req.model);
   const { isByok, prefetchedCredentials, budgetUsd } = await resolveProviderContext(env, tenantId, model, keyScope, billing, maxUsd);
-  if (budgetUsd !== undefined) {
+  if (budgetUsd !== undefined && modelPriceStatus(model) === "priced") {
     const est = estimateTokensFn();
     if (calculatePiCostUsd(model, est.inputTokens, est.outputTokens) > budgetUsd) {
       throw new ApiError(402, "spend_limit", budgetMessage);

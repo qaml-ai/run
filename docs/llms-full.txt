@@ -426,7 +426,7 @@ Standard error envelope:
 - `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, infraCreditUsd?, usage: [...], recent: [...], nextCursor?, monthlyCapControl? }`
   - `recent` is one page of the credit ledger, newest first in the order entries were recorded (V2-L18): `{ id,
     refId, amountUsd, kind, note, costSource?, createdAt, agentId?, agentKey? }`, `kind` one of `usage`, `topup`,
-    `purchase`, `grant`, `refund` (`costSource` on usage entries is `"openrouter"` or `"estimate"`). `?limit=` sets the page size (1–200, default 50). `nextCursor` is opaque: pass it back as
+    `purchase`, `grant`, `refund` (`costSource` on OpenRouter usage rows is `"openrouter"` or `"estimate"` for the model cost portion). `?limit=` sets the page size (1–200, default 50). `nextCursor` is opaque: pass it back as
     `?cursor=` for the next page; `null` means there is no more. An entry recorded while you page lands on a new first
     page, so a cursor never repeats or skips one. A bad `limit` is `400 invalid_request`; an empty or altered
     `cursor` is `400 invalid_cursor`. Hosted MCP `get_billing` takes the same `limit` and `cursor` and returns the

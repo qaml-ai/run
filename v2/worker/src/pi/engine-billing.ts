@@ -615,7 +615,7 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
         input: ev.inputTokens,
         output: ev.outputTokens,
         cacheRead: ev.cacheReadTokens,
-        cost: { usd: ev.costUsd, source: ev.costSource === "openrouter" ? "openrouter" : ev.provider === "openrouter" ? "estimate" : "catalog" },
+        cost: { usd: ev.costUsd, source: ev.costSource ?? "catalog" },
       });
     });
     void t.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
