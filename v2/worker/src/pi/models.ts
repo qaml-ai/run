@@ -94,6 +94,7 @@ import {
 import {
   ensureOpenRouterPrices,
   getDynamicOpenRouterPrice,
+  getMaxOpenRouterPrice,
   getOpenRouterListing,
   type DynamicOpenRouterPrice,
 } from "./openrouter-prices.ts";
@@ -334,18 +335,19 @@ export function calculatePiCostUsd(
   return Number((tokenCost + vmCost).toFixed(8));
 }
 
-/** Conservative USD/1M-token ceiling for pre-run budget checks when an OpenRouter model has no per-token table price (e.g. openrouter/auto or cold table). */
-export const OPENROUTER_CONSERVATIVE_ESTIMATE_COST = { input: 15, output: 75 } as const;
+/** Floor USD/1M-token ceiling when an OpenRouter model has no per-token table price and the live table is cold/cheaper. */
+export const OPENROUTER_CONSERVATIVE_ESTIMATE_COST = { input: 30, output: 180 } as const;
 
-/** Pre-run token cost estimate for budget checks: live/catalog price when known, 0 for `:free`, conservative ceiling for unpriced/variable OpenRouter models (never 0, never throws). */
+/** Pre-run token cost estimate: live/catalog price when known, 0 for `:free`, max live OpenRouter rate (floored at $30/$180) for unpriced/variable OpenRouter models. */
 export function estimatePiCostUsd(model: string, inputTokens: number, outputTokens: number): number {
   const resolved = VIRTUAL_MODEL_ALIASES[model] ?? model;
   const status = modelPriceStatus(resolved);
   if (status === "priced" || status === "free") return calculatePiCostUsd(resolved, inputTokens, outputTokens);
   if (resolved.startsWith("openrouter/")) {
-    return Number(
-      ((inputTokens * OPENROUTER_CONSERVATIVE_ESTIMATE_COST.input + outputTokens * OPENROUTER_CONSERVATIVE_ESTIMATE_COST.output) / 1_000_000).toFixed(8),
-    );
+    const liveMax = getMaxOpenRouterPrice();
+    const inputRate = Math.max(OPENROUTER_CONSERVATIVE_ESTIMATE_COST.input, liveMax?.input ?? 0);
+    const outputRate = Math.max(OPENROUTER_CONSERVATIVE_ESTIMATE_COST.output, liveMax?.output ?? 0);
+    return Number(((inputTokens * inputRate + outputTokens * outputRate) / 1_000_000).toFixed(8));
   }
   return calculatePiCostUsd(resolved, inputTokens, outputTokens);
 }

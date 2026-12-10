@@ -318,18 +318,26 @@ test("decisions warm cold OpenRouter prices on demand and enforce conservative e
   assert.equal(modelsFetches, 1);
   assert.equal(llmCalls, 0);
 
-  // 2. Variable router (openrouter/openrouter/auto, -1 pricing) -> conservative estimate enforced, never 0 or 400.
+  // 2. Variable router (openrouter/openrouter/auto, -1 pricing) -> cached live max rate ($50/$250) enforced, never 0 or 400.
   resetOpenRouterPriceCache();
   llmCalls = 0;
   const { env: e2, settlements: s2 } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "or-key" } });
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = input instanceof Request ? input.url : String(input);
-    if (url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [{ id: "openrouter/auto", pricing: { prompt: "-1", completion: "-1" } }] });
+    if (url.startsWith("https://openrouter.ai/api/v1/models")) {
+      return Response.json({
+        data: [
+          { id: "openrouter/auto", pricing: { prompt: "-1", completion: "-1" } },
+          { id: "acme/expensive-pro", pricing: { prompt: "0.000050", completion: "0.000250" } },
+        ],
+      });
+    }
     llmCalls++;
     return sseReply(0.0021);
   }) as typeof fetch;
+  // Between $30/$180 cold floor (~$0.01035) and $50/$250 live max (~$0.01585): proves live max is enforced.
   await assert.rejects(
-    () => runDecisionClassifier(e2, "t_test", { ...q, model: "openrouter/openrouter/auto", maxUsd: 0.001 }),
+    () => runDecisionClassifier(e2, "t_test", { ...q, model: "openrouter/openrouter/auto", maxUsd: 0.012 }),
     (e: unknown) => e instanceof ApiError && e.status === 402 && e.code === "spend_limit",
   );
   assert.equal(llmCalls, 0);
@@ -338,7 +346,7 @@ test("decisions warm cold OpenRouter prices on demand and enforce conservative e
   assert.equal(s2.at(-1)?.costSource, "openrouter");
   assert.equal(llmCalls, 1);
 
-  // 3. Cold unreachable table (/api/v1/models 503) -> conservative estimate enforced, never 0 or 400.
+  // 3. Cold unreachable table (/api/v1/models 503) -> $30/$180 cold floor enforced, never 0 or 400.
   resetOpenRouterPriceCache();
   llmCalls = 0;
   const { env: e3, settlements: s3 } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "or-key" } });
@@ -349,7 +357,7 @@ test("decisions warm cold OpenRouter prices on demand and enforce conservative e
     return sseReply(0.0042);
   }) as typeof fetch;
   await assert.rejects(
-    () => runDecisionClassifier(e3, "t_test", { ...q, model: "openrouter/deepseek/deepseek-v4.1-flash", maxUsd: 0.001 }),
+    () => runDecisionClassifier(e3, "t_test", { ...q, model: "openrouter/deepseek/deepseek-v4.1-flash", maxUsd: 0.008 }),
     (e: unknown) => e instanceof ApiError && e.status === 402 && e.code === "spend_limit",
   );
   assert.equal(llmCalls, 0);
@@ -358,5 +366,6 @@ test("decisions warm cold OpenRouter prices on demand and enforce conservative e
   assert.equal(s3.at(-1)?.costSource, "openrouter");
   assert.equal(llmCalls, 1);
 
+  assert.equal(estimatePiCostUsd("openrouter/openrouter/auto", 1_000_000, 1_000_000), 210);
   assert.equal(estimatePiCostUsd("openrouter/meta/muse-ember-1.1:free", 1000, 500), 0);
 });
