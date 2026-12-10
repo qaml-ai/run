@@ -32,6 +32,8 @@ export function includeApiKey<T extends HttpRequestOptions>(request: T, z: ZObje
     request.headers = { ...(request.headers ?? {}), Authorization: `Bearer ${key}` };
   }
   request.headers = { Accept: 'application/json', ...(request.headers ?? {}) };
+  // Our afterResponse maps 429 itself, keeping the API's error code and message (core's early handler drops them).
+  (request as { throwForThrottlingEarly?: boolean }).throwForThrottlingEarly = false;
   return request;
 }
 
