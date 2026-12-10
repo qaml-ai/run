@@ -9,26 +9,27 @@ description: Run long or multi-step work in camelRun's cloud from a local coding
 a list of items. `run_workflow`: anything with steps, loops, fix-until-green or mixed workers. All three run on the same
 engine and return a `taskId`; `run_workflow` is the general way to run work asynchronously.
 
-1. **Validate first**: `run_workflow({ code, budgetUsd, validateOnly: true })` compiles and preflights the script and
-   spends nothing. Fix each error by its `fixHint`.
-2. **Start it**: `run_workflow({ code, budgetUsd, notify: { webhook }, idempotencyKey })`. It returns at once with
-   `taskId` (`workflow:<agentKey>:<id>`) and `cursor`, and keeps running after you disconnect.
+1. **Validate first**: `run_workflow({ code, budgetUsd, validateOnly: true, model? })` compiles and preflights the
+   script (syntax, methods, literal `model` ids reported in `plan.models`, definitions, and host) and spends nothing. Fix
+   each error by its `fixHint`.
+2. **Start it**: `run_workflow({ code, budgetUsd, model?, description?, timeoutSeconds?, maxChildren?, notify: { webhook }, idempotencyKey })`.
+   It returns at once with `taskId` (`workflow:<agentKey>:<id>`) and `cursor`, and keeps running after you disconnect.
 3. **Get the outcome**: the webhook receives one signed `task.completed`, `task.failed`, `task.cancelled` (and
    `task.idle` at the budget). Or poll `task_status({ taskId, cursor, waitSeconds: 45 })` with each returned `cursor`
    until the status is `completed`, `failed`, `stopped` or `idle` (paused at its budget: cancel it, or a person raises
-   the budget). Then `task_result({ taskId })`. `task_cancel({ taskId })` stops one; `cancel_all({ confirm: true })`
-   stops every running swarm, open workflow and run on the account.
+   the budget). Then `task_result({ taskId })` (results break down spend by model in `perModel`). `task_cancel({ taskId })`
+   stops one; `cancel_all({ confirm: true })` stops every running swarm, open workflow and run on the account.
 
-**`code`** is the body of an async function with `wf` in scope; return the result.
+**`code`** is the body of an async function with `camelrun` (permanent alias `wf`) in scope; return the result.
 
-- `wf.run(target, prompt)`: a worker. `target` is an agent key, `{ definition }` or `{ config: { model, instructions } }`.
-- `wf.map(items, (item, i, itemWf) => ..., { concurrency })`: in parallel. **After an `await` inside it, use `itemWf`**.
-- `wf.parallel([...])`, `wf.phase(name, fn)`, `wf.step(name, fn)`, `wf.sleep(ms)` (at most 10 s per call).
-- `wf.agent(prompt)` asks the host agent; `wf.bash(cmd)` and `wf.commit(msg)` need `repo: "owner/name"`.
-- Replays are deterministic: no `Date.now()` or `Math.random()` outside `wf.step`; changed code needs a new `idempotencyKey`.
+- `camelrun.run(target, prompt, opts?)`: a worker. `target` is an agent key, `{ definition, model? }` or `{ config: { model, instructions } }` (`opts.model` also works on ephemeral/definition workers; overriding an existing agent's model is rejected).
+- `camelrun.map(items, (item, i, itemWf) => ..., { concurrency })`: in parallel. **After an `await` inside it, use `itemWf`**.
+- `camelrun.parallel([...])`, `camelrun.phase(name, fn)`, `camelrun.step(name, fn)`, `camelrun.sleep(ms)` (at most 10 s per call).
+- `camelrun.agent(prompt, { model? })` asks the host agent (or an ephemeral worker when `model` overrides the host default); `camelrun.bash(cmd)` and `camelrun.commit(msg)` need `repo: "owner/name"`.
+- Replays are deterministic: no `Date.now()` or `Math.random()` outside `camelrun.step`; changed code needs a new `idempotencyKey`.
 
-**Budgets.** `budgetUsd` is required over MCP and at most $50. It counts every `wf.run` worker and `wf.agent` step; the
-workflow pauses at it (`idle`) and stops at 2x.
+**Budgets.** `budgetUsd` is required over MCP and at most $50. It counts every `camelrun.run` worker and `camelrun.agent`
+step (rolled up in `perModel`); the workflow pauses at it (`idle`) and stops at 2x.
 
 **Never paste tokens** into `code`, prompts or tool arguments. `repo` uses a GitHub token that a person stored as a
 credential (`PUT /v2/credentials/github-<owner>-<repo>`).
