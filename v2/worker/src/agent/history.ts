@@ -3,7 +3,7 @@
 import { asyncCallsExist } from "./async-tools.ts";
 import { closeForReset } from "../pi/async-tool-calls.ts";
 import type { Agent } from "./context.ts";
-import { CamelFsClient, resolveForkSourceCommit } from "../camelfs.ts";
+import { CamelFsClient, forkTrackedRepo } from "../camelfs.ts";
 import { mintAgentToken, randomId, sealSecret, vaultKeys } from "../crypto.ts";
 import type { ForkPage } from "../pi/agent-engine.ts";
 import { importChunks } from "../pi/migrate.ts";
@@ -331,26 +331,17 @@ export async function forkAgent(t: Agent, body?: {
     : null;
 
   if (sourceLineage) {
-    const cfs = new CamelFsClient(t.env, sourceCfg.tenantId);
-    const forkedLin = await cfs.forkLineage(sourceLineage, {
-      sourceRef: sourceCfg.branch,
-      ...(resolvedAtCommit ? { atCommit: resolvedAtCommit } : {}),
-    });
-    const sourceCommit = await resolveForkSourceCommit(cfs, sourceLineage, sourceCfg.branch, forkedLin, resolvedAtCommit);
-    const repoRec = await tenantStub.createRepo({
-      name: `${newKey}-repo`,
-      existingLineage: forkedLin.lineage,
-      defaultRef: forkedLin.ref,
-      commit: forkedLin.commit,
-      forkedFrom: {
-        repoId: sourceCfg.repoId ?? null,
-        lineage: sourceLineage,
-        sourceRef: sourceCfg.branch,
-        atCommit: sourceCommit,
-        source: "agent",
-        actor: `agent:${sourceCfg.id}`,
-      },
-    });
+    const repoRec = await forkTrackedRepo(
+      new CamelFsClient(t.env, sourceCfg.tenantId),
+      tenantStub,
+      `${newKey}-repo`,
+      sourceLineage,
+      sourceCfg.branch,
+      "agent",
+      `agent:${sourceCfg.id}`,
+      sourceCfg.repoId,
+      resolvedAtCommit,
+    );
     forkedRepoId = repoRec.repoId;
     forkedLineage = repoRec.lineage;
     forkedBranch = repoRec.defaultRef;

@@ -464,7 +464,6 @@ async function writeEnvironmentFiles(
       author: "openai-compat",
       message: `environment.files (${batch.length}) for session ${doc.id}`,
       puts: batch,
-      eventSource: "api",
     });
     commit = out.commit;
     batch = [];

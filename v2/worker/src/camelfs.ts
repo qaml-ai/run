@@ -11,6 +11,8 @@ import { vmSizesSupported, type VmSize } from "./lib/vm-size.ts";
 import { FetchError, fetchChecked } from "./lib/reliable.ts";
 import { retryWhileBindingPending } from "./camelfs/transfer-window.ts";
 import type { RepoEventSource } from "./camelfs/repo-events.ts";
+import type { TenantDO } from "./tenant-do.ts";
+import type { RepoRecord } from "./tenant/shared.ts";
 
 export interface CamelFsRefInfo {
   name: string;
@@ -412,7 +414,7 @@ export class CamelFsClient {
       return this.lineageStub(id).createLineage({
         lineage: id,
         tenantId: this.tenantId,
-        ...(opts?.internal ? { internal: true } : {}),
+        internal: opts?.internal,
       });
     }
     return this.request("POST", "/v1/lineages", {
@@ -445,9 +447,8 @@ export class CamelFsClient {
   ): Promise<{ lineage: string; ref: string; commit: string; tree: string; sourceCommit?: string }> {
     if (this.nativeCloudflare) {
       if (opts?.shallow) {
-        const { shallow: _shallow, ...rest } = opts;
         try {
-          return await this.lineageStub(lineage).forkLineageShallow({ ...rest, tenantId: this.tenantId });
+          return await this.lineageStub(lineage).forkLineageShallow({ ...opts, tenantId: this.tenantId });
         } catch (error) {
           if (isMissingRpcMethod(error, "forkLineageShallow")) throw shallowForkUpdating();
           throw error;
@@ -455,14 +456,13 @@ export class CamelFsClient {
       }
       return this.lineageStub(lineage).forkLineage({ ...(opts ?? {}), tenantId: this.tenantId });
     }
-    const { internal: _internal, shallow, ...httpOpts } = opts ?? {};
-    if (shallow) {
+    if (opts?.shallow) {
       throw new ApiError(501, "shallow_fork_unsupported", "Shallow forks need the Cloudflare camelFS backend");
     }
     return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/fork`, {
       lineage: "*",
       scopes: ["repo:read", "repo:write"],
-      body: httpOpts,
+      body: opts ?? {},
     });
   }
 
@@ -588,11 +588,10 @@ export class CamelFsClient {
     if (req.puts?.some((p) => p.blob != null)) {
       throw new ApiError(501, "blob_upload_unsupported", "Blob puts need the Cloudflare camelFS backend");
     }
-    const { eventSource: _eventSource, suppressEvent: _suppressEvent, ...httpReq } = req;
     return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/write`, {
       lineage,
       scopes: ["repo:write"],
-      body: httpReq,
+      body: req,
     });
   }
 
@@ -743,11 +742,10 @@ export class CamelFsClient {
     if (this.nativeCloudflare) {
       return this.lineageStub(lineage).restore(req);
     }
-    const { eventSource: _eventSource, ...httpReq } = req;
     return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/restore`, {
       lineage,
       scopes: ["repo:write"],
-      body: httpReq,
+      body: req,
     });
   }
 
@@ -921,8 +919,6 @@ export function normalizeRepoPath(rawPath: string): string {
   return cleaned;
 }
 
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-
 /**
  * Resolves the source-side commit hash at which a fork was cut (`repo.forked.atCommit`). Prefers
  * `forked.sourceCommit` returned directly by `forkLineage` (correct even when shallow forks mint a
@@ -938,25 +934,46 @@ export async function resolveForkSourceCommit(
   fallbackCommit?: string | null,
 ): Promise<string> {
   if (forked.sourceCommit) return forked.sourceCommit;
-  const explicit = explicitAtCommit?.trim();
-  if (explicit && SHA256_HEX_RE.test(explicit)) return explicit;
-  if (explicit) {
-    const candidates = explicit.startsWith("refs/") ? [explicit] : [explicit, `refs/heads/${explicit}`];
-    try {
-      const refs = (await cfs.listRefs(sourceLineage, candidates.length === 1 ? candidates[0] : undefined)).refs;
-      for (const candidate of candidates) {
-        const matched = refs.find((r) => r.name === candidate)?.commit;
-        if (matched) return matched;
-      }
-    } catch {
-      // Best effort: fall back to sourceRef head below.
-    }
-  }
+  const e = explicitAtCommit?.trim();
+  if (e && /^[0-9a-f]{64}$/.test(e)) return e;
   try {
-    const refHead = (await cfs.listRefs(sourceLineage, sourceRef)).refs.find((r) => r.name === sourceRef)?.commit;
-    if (refHead) return refHead;
-  } catch {
-    // Best effort: fall back below if the source lineage is unreachable.
-  }
-  return fallbackCommit?.trim() || forked.commit;
+    const names = e ? [e, ...(e.startsWith("refs/") ? [] : [`refs/heads/${e}`]), sourceRef] : [sourceRef];
+    const refs = (await cfs.listRefs(sourceLineage, e ? undefined : sourceRef)).refs;
+    for (const n of names) {
+      const c = refs.find((r) => r.name === n)?.commit;
+      if (c) return c;
+    }
+  } catch {}
+  return fallbackCommit || forked.commit;
+}
+
+/** Forks a source lineage, resolves the true source commit for shallow/named refs, and registers the repo with `forkedFrom`. */
+export async function forkTrackedRepo(
+  cfs: CamelFsClient,
+  tenantStub: Pick<RpcStub<TenantDO>, "createRepo">,
+  name: string,
+  sourceLineage: string,
+  sourceRef: string,
+  source: "api" | "agent",
+  actor?: string,
+  sourceRepoId?: string | null,
+  atCommit?: string,
+  shallow?: boolean,
+  fallbackCommit?: string,
+): Promise<RepoRecord> {
+  const forked = await cfs.forkLineage(sourceLineage, { sourceRef, atCommit, shallow });
+  return tenantStub.createRepo({
+    name,
+    existingLineage: forked.lineage,
+    defaultRef: forked.ref,
+    commit: forked.commit,
+    forkedFrom: {
+      repoId: sourceRepoId ?? null,
+      lineage: sourceLineage,
+      sourceRef,
+      atCommit: await resolveForkSourceCommit(cfs, sourceLineage, sourceRef, forked, atCommit, fallbackCommit),
+      source,
+      ...(actor ? { actor } : {}),
+    },
+  });
 }

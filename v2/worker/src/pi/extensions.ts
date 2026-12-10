@@ -188,7 +188,6 @@ async function writeRepoCommit(
     ref: opts.branch,
     holder: opts.agentId,
     author: `agent:${opts.agentId}`,
-    eventSource: "agent",
     ...write,
   });
   opts.onFilesChanged?.(out.changed);
@@ -561,7 +560,6 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
         holder: options.agentId,
         author: `agent:${options.agentId}`,
         message: args.message ?? "restore checkpoint",
-        eventSource: "agent",
       });
       await options.onRepoCommit?.(repoId, out.commit);
       return formatToolOutput(out);

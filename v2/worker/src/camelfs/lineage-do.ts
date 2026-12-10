@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { isSuspensionEnforced, suspensionError } from "../abuse-controls.ts";
 import { randomId } from "../crypto.ts";
@@ -40,30 +40,28 @@ import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import { sandboxServicesKey, type SandboxService } from "../lib/sandbox-env.ts";
 import { effectiveVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { clampVmIdleTimeoutS, VM_IDLE_TIMEOUT_HARD_MAX_S } from "../lib/vm-idle.ts";
-import { logEvent, singleFlight, withTimeout } from "../lib/reliable.ts";
+import { logEvent, singleFlight } from "../lib/reliable.ts";
 import {
-  boundRepoEventActor,
-  buildRepoCheckpointEventId,
-  buildRepoRestoredEventId,
-  inferRepoEventSource,
   REPO_CHECKPOINT_COALESCE_MAX_WAIT_MS,
   REPO_CHECKPOINT_COALESCE_MS,
-  REPO_EVENT_ALARM_MIN_RETRY_MS,
-  REPO_EVENT_CHECKPOINT,
-  REPO_EVENT_DELETE_FLUSH_TIMEOUT_MS,
-  REPO_EVENT_HANDOFF_MAX_ATTEMPTS,
   REPO_EVENT_MISSING_METHOD_MAX_AGE_MS,
   REPO_EVENT_MISSING_METHOD_RETRY_MS,
-  REPO_EVENT_RESTORED,
   REPO_EVENTS_NO_SUBSCRIBER_TTL_MS,
-  repoEventHandoffBackoffMs,
   type EmitRepoEventsResult,
-  type RepoCheckpointEventData,
   type RepoEventSource,
   type RepoFileChangeCounts,
-  type RepoRestoredEventData,
   type SealedRepoEvent,
 } from "./repo-events.ts";
+import {
+  changeTracker,
+  clearRepoEventsStorage,
+  errMsg,
+  flushRepoEventsOutbox,
+  nextRepoEventAlarmTarget,
+  recordCheckpointEvent,
+  recordRestoredEvent,
+  REPO_EVENTS_MODE_KEY,
+} from "./lineage-repo-events.ts";
 import { GC_REGISTER_MAX, gcControl, gcIndexNamespace, registerObjects, type GcItem } from "./object-index.ts";
 import {
   accessFromKey,
@@ -416,13 +414,6 @@ const OUTBOX_FLUSH_MAX_PER_CALL = 500;
 const FORK_FLUSH_INLINE_MAX = 100;
 // kv: the lineage this one was forked from and whether its object handover is still open (importPendingObjects).
 const FORK_PARENT_KEY = "fork_parent";
-// kv: `"off"` for internal lineages (memory stores, dreams, staged files, swarm scratch forks) so repo events stay suppressed.
-const REPO_EVENTS_MODE_KEY = "repo_events";
-// kv: epoch ms until which source-side repo.checkpoint / repo.restored emission is muted per type.
-const REPO_EVENTS_OFF_CHECKPOINT_KEY = "repo_events_off_until:checkpoint";
-const REPO_EVENTS_OFF_RESTORED_KEY = "repo_events_off_until:restored";
-// kv: epoch ms until which TenantDO repo-event handoffs are deferred lineage-wide after missing_rpc_method.
-const REPO_EVENTS_HANDOFF_BLOCKED_UNTIL_KEY = "repo_events_handoff_blocked_until";
 // kv: this lineage told the object index's control instance which tenant it belongs to (a purge finds it there).
 const GC_LINEAGE_NOTED_KEY = "gc_lineage_noted";
 // kv: the object index backfill of this lineage (gcBackfillStep): its phase and cursor.
@@ -686,33 +677,6 @@ export function getCamelfsLineageStub(env: Env, lineage: string): RpcStub<Camelf
 /** `readMany`: blob reads in flight at once. */
 const READ_MANY_CONCURRENCY = 8;
 
-interface RepoEventOutboxRow {
-  row_key: string;
-  event_id: string | null;
-  event_type: typeof REPO_EVENT_CHECKPOINT | typeof REPO_EVENT_RESTORED;
-  ref: string;
-  status: "coalescing" | "ready";
-  seq: number | null;
-  payload_json: string;
-  opened_at: number;
-  due_at: number;
-  attempts: number;
-  next_attempt_at: number;
-}
-
-interface CoalescingCheckpointDraft {
-  tenantId: string;
-  ref: string;
-  commit: string;
-  parentCommit: string | null;
-  firstCommit: string;
-  commitCount: number;
-  source: RepoEventSource;
-  actor?: string;
-  changes: RepoFileChangeCounts;
-  createdAt: number;
-}
-
 export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly sql: SqlStorage;
   private flushInFlight: Promise<number> | null = null;
@@ -763,8 +727,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     this.sql = ctx.storage.sql;
     this.initSchema();
     const nextPendingDestroy = this.nextPendingVmDestroyAt();
-    const nextRepoEvent = this.nextRepoEventAt();
-    if (this.countOutbox() > 0 || nextPendingDestroy !== null || nextRepoEvent !== null) {
+    const repoEventAt = nextRepoEventAlarmTarget(ctx.storage.kv);
+    if (this.countOutbox() > 0 || nextPendingDestroy !== null || repoEventAt !== null) {
       this.ctx.waitUntil(
         (async () => {
           if (this.countOutbox() > 0) {
@@ -774,7 +738,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           if (destroyAt !== null) {
             await this.armAlarmNoLaterThan(Math.max(destroyAt, Date.now() + 1_000));
           }
-          const repoEventAt = this.nextRepoEventAlarmTarget();
           if (repoEventAt !== null) {
             await this.armAlarmNoLaterThan(repoEventAt);
           }
@@ -908,25 +871,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         attempts INTEGER NOT NULL DEFAULT 0,
         next_attempt_at INTEGER NOT NULL
       );
-
-      CREATE TABLE IF NOT EXISTS repo_event_state (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        next_seq INTEGER NOT NULL DEFAULT 1
-      );
-
-      CREATE TABLE IF NOT EXISTS repo_event_outbox (
-        row_key TEXT PRIMARY KEY,
-        event_id TEXT,
-        event_type TEXT NOT NULL,
-        ref TEXT NOT NULL,
-        status TEXT NOT NULL,
-        seq INTEGER,
-        payload_json TEXT NOT NULL,
-        opened_at INTEGER NOT NULL,
-        due_at INTEGER NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        next_attempt_at INTEGER NOT NULL
-      );
     `);
     const metaColumns = new Set(
       (this.sql.exec(`PRAGMA table_info(meta_objects)`).toArray() as unknown as Array<{ name: string }>).map(
@@ -957,7 +901,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS idx_exec_receipts_created ON exec_receipts (created_at);
       CREATE INDEX IF NOT EXISTS idx_exec_receipt_outputs_created ON exec_receipt_outputs (created_at);
       CREATE INDEX IF NOT EXISTS idx_pending_vm_destroys_next ON pending_vm_destroys (next_attempt_at);
-      CREATE INDEX IF NOT EXISTS idx_repo_event_outbox_due ON repo_event_outbox (status, next_attempt_at);
     `);
     const vmColumns = new Set(
       (this.sql.exec(`PRAGMA table_info(vms)`).toArray() as unknown as Array<{ name: string }>).map((c) => c.name),
@@ -1181,14 +1124,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             if (!prearmed || this.countOutbox() > 0) return;
             const current = await this.ctx.storage.getAlarm().catch(() => null);
             if (current !== prearmAt || this.countOutbox() > 0) return;
-            const nextPendingDestroy = this.nextPendingVmDestroyAt();
-            const nextRepoEvent = this.nextRepoEventAlarmTarget();
-            const candidates: number[] = [];
-            if (previousAlarm !== null) candidates.push(previousAlarm);
-            if (nextPendingDestroy !== null) candidates.push(Math.max(nextPendingDestroy, Date.now() + 1_000));
-            if (nextRepoEvent !== null) candidates.push(nextRepoEvent);
-            const restoreAt = candidates.length > 0 ? Math.min(...candidates) : null;
-            if (restoreAt !== null) {
+            const d = this.nextPendingVmDestroyAt();
+            const r = nextRepoEventAlarmTarget(this.ctx.storage.kv);
+            const dt = d !== null ? Math.max(d, Date.now() + 1_000) : Infinity;
+            const rt = r ?? Infinity;
+            const restoreAt = Math.min(previousAlarm ?? Infinity, dt, rt);
+            if (Number.isFinite(restoreAt)) {
               await this.ctx.storage.setAlarm(restoreAt).catch((err) => {
                 console.error("camelfs: restore prior alarm after outbox drain failed", err instanceof Error ? err.message : String(err));
               });
@@ -1219,24 +1160,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(at);
   }
 
-  protected checkpointCoalesceMs(): number {
-    return REPO_CHECKPOINT_COALESCE_MS;
-  }
-
-  protected checkpointCoalesceMaxWaitMs(): number {
-    return REPO_CHECKPOINT_COALESCE_MAX_WAIT_MS;
-  }
-
-  protected repoEventsNoSubscriberTtlMs(): number {
-    return REPO_EVENTS_NO_SUBSCRIBER_TTL_MS;
-  }
-
-  protected repoEventMissingMethodRetryMs(): number {
-    return REPO_EVENT_MISSING_METHOD_RETRY_MS;
-  }
-
-  protected repoEventMissingMethodMaxAgeMs(): number {
-    return REPO_EVENT_MISSING_METHOD_MAX_AGE_MS;
+  protected repoEventMs(index: number): number {
+    return [
+      REPO_CHECKPOINT_COALESCE_MS,
+      REPO_CHECKPOINT_COALESCE_MAX_WAIT_MS,
+      REPO_EVENTS_NO_SUBSCRIBER_TTL_MS,
+      REPO_EVENT_MISSING_METHOD_RETRY_MS,
+      REPO_EVENT_MISSING_METHOD_MAX_AGE_MS,
+    ][index];
   }
 
   protected deliverRepoEventsToTenant(tenantId: string, events: SealedRepoEvent[]): Promise<EmitRepoEventsResult> {
@@ -1247,521 +1178,63 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     recordCriticalSignal(this.env.ANALYTICS, "outbound_delivery_dropped", { tenantId, detail });
   }
 
-  private isInternalLineage(): boolean {
-    return this.ctx.storage.kv.get<string>(REPO_EVENTS_MODE_KEY) === "off";
-  }
-
-  private repoEventsMutedAt(kind: "checkpoint" | "restored", now: number): boolean {
-    if (this.isInternalLineage()) return true;
-    const key = kind === "checkpoint" ? REPO_EVENTS_OFF_CHECKPOINT_KEY : REPO_EVENTS_OFF_RESTORED_KEY;
-    const offUntil = this.ctx.storage.kv.get<number>(key);
-    return typeof offUntil === "number" && Number.isFinite(offUntil) && offUntil > now;
-  }
-
-  private repoEventsHandoffBlockedUntil(now: number): number | null {
-    const until = this.ctx.storage.kv.get<number>(REPO_EVENTS_HANDOFF_BLOCKED_UNTIL_KEY);
-    return typeof until === "number" && Number.isFinite(until) && until > now ? until : null;
-  }
-
-  private nextRepoEventSeqSync(): number {
-    const row = this.sql
-      .exec<{ next_seq: number }>(`SELECT next_seq FROM repo_event_state WHERE id = 1 LIMIT 1`)
-      .toArray()[0];
-    const seq = row ? Number(row.next_seq) : 1;
-    this.sql.exec(
-      `INSERT INTO repo_event_state (id, next_seq) VALUES (1, ?)
-       ON CONFLICT(id) DO UPDATE SET next_seq = excluded.next_seq`,
-      seq + 1,
-    );
-    return seq;
-  }
-
-  private nextRepoEventAt(): number | null {
-    const row = this.sql
-      .exec<{ next_at: number | null }>(`SELECT MIN(next_attempt_at) AS next_at FROM repo_event_outbox`)
-      .toArray()[0];
-    return row?.next_at === null || row?.next_at === undefined ? null : Number(row.next_at);
-  }
-
-  /** Computes the next alarm timestamp for `repo_event_outbox`, enforcing a floor after errors/overdue rows and honoring missing-method cooldowns. */
-  private nextRepoEventAlarmTarget(failed = false): number | null {
-    const nextAt = this.nextRepoEventAt();
-    if (nextAt === null) return null;
-    const nowMs = Date.now();
-    const blockedUntil = this.repoEventsHandoffBlockedUntil(nowMs);
-    const target = blockedUntil !== null && nextAt < blockedUntil ? blockedUntil : nextAt;
-    return failed || target <= nowMs ? Math.max(target, nowMs + REPO_EVENT_ALARM_MIN_RETRY_MS) : target;
-  }
-
-  private dropCorruptRepoEventRowSync(meta: LineageRow, row: RepoEventOutboxRow, reason: string, err: unknown): void {
-    this.sql.exec(`DELETE FROM repo_event_outbox WHERE row_key = ?`, row.row_key);
-    console.error(JSON.stringify({
-      event: "repo_event_corrupt_row_dropped",
-      reason,
-      tenantId: meta.tenant_id,
-      lineage: meta.lineage,
-      rowKey: row.row_key,
-      eventType: row.event_type,
-      error: err instanceof Error ? err.message : String(err),
-    }));
-    this.recordRepoEventCriticalSignal(meta.tenant_id, `repo event corrupt row ${row.row_key} (${reason})`);
-  }
-
-  private recordCheckpointEventSync(input: {
-    lineage: string;
-    tenantId: string;
-    ref: string;
-    commit: string;
-    parentCommit: string | null;
-    source: RepoEventSource;
-    actor?: string;
-    changes: RepoFileChangeCounts;
-    now: number;
-  }): number | null {
-    if (this.repoEventsMutedAt("checkpoint", input.now)) return null;
-    const coalesceMs = this.checkpointCoalesceMs();
-    const maxWaitMs = Math.max(coalesceMs, this.checkpointCoalesceMaxWaitMs());
-    const alarmTargetFor = (dueAt: number): number => {
-      const blocked = this.repoEventsHandoffBlockedUntil(input.now);
-      return blocked !== null ? Math.max(dueAt, blocked) : dueAt;
-    };
-    const rowKey = `chk:${input.ref}`;
-    const existing = this.sql
-      .exec<Record<string, SqlStorageValue>>(
-        `SELECT * FROM repo_event_outbox WHERE row_key = ? AND status = 'coalescing' LIMIT 1`,
-        rowKey,
-      )
-      .toArray()[0] as unknown as RepoEventOutboxRow | undefined;
-
-    if (existing) {
-      let prev: CoalescingCheckpointDraft | null = null;
-      try {
-        prev = JSON.parse(existing.payload_json) as CoalescingCheckpointDraft;
-      } catch {
-        prev = null;
-      }
-      if (prev && typeof prev.commit === "string" && typeof prev.commitCount === "number" && prev.changes) {
-        const nextDraft: CoalescingCheckpointDraft = {
-          tenantId: input.tenantId,
-          ref: input.ref,
-          commit: input.commit,
-          parentCommit: prev.parentCommit,
-          firstCommit: prev.firstCommit,
-          commitCount: prev.commitCount + 1,
-          source: input.source,
-          ...(input.actor ? { actor: input.actor } : prev.actor ? { actor: prev.actor } : {}),
-          changes: {
-            added: prev.changes.added + input.changes.added,
-            modified: prev.changes.modified + input.changes.modified,
-            deleted: prev.changes.deleted + input.changes.deleted,
-          },
-          createdAt: input.now,
-        };
-        const dueAt = Math.min(Number(existing.opened_at) + maxWaitMs, input.now + coalesceMs);
-        this.sql.exec(
-          `UPDATE repo_event_outbox SET payload_json = ?, due_at = ?, next_attempt_at = ? WHERE row_key = ?`,
-          JSON.stringify(nextDraft),
-          dueAt,
-          dueAt,
-          rowKey,
-        );
-        return alarmTargetFor(dueAt);
-      }
-      this.sql.exec(`DELETE FROM repo_event_outbox WHERE row_key = ?`, rowKey);
-    }
-
-    const draft: CoalescingCheckpointDraft = {
-      tenantId: input.tenantId,
-      ref: input.ref,
-      commit: input.commit,
-      parentCommit: input.parentCommit,
-      firstCommit: input.commit,
-      commitCount: 1,
-      source: input.source,
-      ...(input.actor ? { actor: input.actor } : {}),
-      changes: input.changes,
-      createdAt: input.now,
-    };
-    const dueAt = input.now + coalesceMs;
-    this.sql.exec(
-      `INSERT INTO repo_event_outbox (row_key, event_id, event_type, ref, status, seq, payload_json, opened_at, due_at, attempts, next_attempt_at)
-       VALUES (?, NULL, ?, ?, 'coalescing', NULL, ?, ?, ?, 0, ?)`,
-      rowKey,
-      REPO_EVENT_CHECKPOINT,
-      input.ref,
-      JSON.stringify(draft),
-      input.now,
-      dueAt,
-      dueAt,
-    );
-    return alarmTargetFor(dueAt);
-  }
-
-  private sealCoalescingRowSync(row: RepoEventOutboxRow, lineage: string, now: number): void {
-    const draft = JSON.parse(row.payload_json) as CoalescingCheckpointDraft;
-    if (
-      !draft ||
-      typeof draft !== "object" ||
-      typeof draft.tenantId !== "string" ||
-      typeof draft.ref !== "string" ||
-      typeof draft.commit !== "string" ||
-      !draft.commit ||
-      typeof draft.commitCount !== "number" ||
-      !draft.changes
-    ) {
-      throw new Error("invalid coalescing checkpoint draft");
-    }
-    const seq = this.nextRepoEventSeqSync();
-    const eventId = buildRepoCheckpointEventId(lineage, seq, draft.commit);
-    const coalesced = draft.commitCount > 1;
-    const windowMs = coalesced ? Math.max(0, draft.createdAt - Number(row.opened_at)) : undefined;
-    const data: Omit<RepoCheckpointEventData, "repoId"> = {
-      lineage,
-      tenantId: draft.tenantId,
-      ref: draft.ref,
-      commit: draft.commit,
-      parentCommit: draft.parentCommit,
-      ...(coalesced ? { firstCommit: draft.firstCommit } : {}),
-      commitCount: draft.commitCount,
-      seq,
-      source: draft.source,
-      ...(draft.actor ? { actor: draft.actor } : {}),
-      changes: draft.changes,
-      coalesced,
-      ...(coalesced && windowMs !== undefined ? { windowMs } : {}),
-    };
-    const sealed: SealedRepoEvent = {
-      eventId,
-      eventType: REPO_EVENT_CHECKPOINT,
-      tenantId: draft.tenantId,
-      lineage,
-      createdAt: draft.createdAt,
-      data,
-    };
-    this.sql.exec(`DELETE FROM repo_event_outbox WHERE row_key = ?`, row.row_key);
-    this.sql.exec(
-      `INSERT OR IGNORE INTO repo_event_outbox (row_key, event_id, event_type, ref, status, seq, payload_json, opened_at, due_at, attempts, next_attempt_at)
-       VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, 0, ?)`,
-      eventId,
-      eventId,
-      REPO_EVENT_CHECKPOINT,
-      draft.ref,
-      seq,
-      JSON.stringify(sealed),
-      row.opened_at,
+  private onCheckpoint(
+    ref: string,
+    commit: string,
+    parent: string | null,
+    explicit: RepoEventSource | undefined,
+    holder: string,
+    author: string,
+    changes: RepoFileChangeCounts,
+    now: number,
+  ): number | null {
+    return recordCheckpointEvent(
+      this.ctx.storage.kv,
+      this.requireLineage().tenant_id,
+      ref,
+      commit,
+      parent,
+      explicit,
+      holder,
+      author,
+      changes,
       now,
-      now,
+      this.repoEventMs(0),
+      this.repoEventMs(1),
     );
   }
 
-  private recordRestoredEventSync(input: {
-    lineage: string;
-    tenantId: string;
-    ref: string;
-    commit: string;
-    previousCommit: string;
-    targetCommit: string;
-    source: "api" | "agent";
-    actor?: string;
-    now: number;
-  }): boolean {
-    if (this.isInternalLineage()) return false;
-    const restoredMuted = this.repoEventsMutedAt("restored", input.now);
-    const checkpointMuted = this.repoEventsMutedAt("checkpoint", input.now);
-    if (restoredMuted && checkpointMuted) return false;
-    let sealedOpenCheckpoint = false;
-    const openCheckpoint = this.sql
-      .exec<Record<string, SqlStorageValue>>(
-        `SELECT * FROM repo_event_outbox WHERE row_key = ? AND status = 'coalescing' LIMIT 1`,
-        `chk:${input.ref}`,
-      )
-      .toArray()[0] as unknown as RepoEventOutboxRow | undefined;
-    if (openCheckpoint) {
-      try {
-        this.sealCoalescingRowSync(openCheckpoint, input.lineage, input.now);
-        sealedOpenCheckpoint = true;
-      } catch {
-        this.sql.exec(`DELETE FROM repo_event_outbox WHERE row_key = ?`, openCheckpoint.row_key);
-      }
+  private async afterRepoEvent(dueAt: number | null, flushOutbox: boolean): Promise<void> {
+    if (dueAt !== null) await this.armAlarmNoLaterThan(dueAt).catch(() => {});
+    if (flushOutbox) this.triggerAsyncOutboxFlush();
+    if (dueAt !== null && dueAt <= Date.now()) {
+      this.ctx.waitUntil(this.flushDueRepoEvents().catch(() => {}));
     }
-    if (restoredMuted) return sealedOpenCheckpoint;
-    const seq = this.nextRepoEventSeqSync();
-    const eventId = buildRepoRestoredEventId(input.lineage, seq, input.commit);
-    const data: Omit<RepoRestoredEventData, "repoId"> = {
-      lineage: input.lineage,
-      tenantId: input.tenantId,
-      ref: input.ref,
-      commit: input.commit,
-      parentCommit: input.previousCommit,
-      previousCommit: input.previousCommit,
-      targetCommit: input.targetCommit,
-      seq,
-      source: input.source,
-      ...(input.actor ? { actor: input.actor } : {}),
-    };
-    const sealed: SealedRepoEvent = {
-      eventId,
-      eventType: REPO_EVENT_RESTORED,
-      tenantId: input.tenantId,
-      lineage: input.lineage,
-      createdAt: input.now,
-      data,
-    };
-    const blockedUntil = this.repoEventsHandoffBlockedUntil(input.now);
-    const nextAttemptAt = blockedUntil ?? input.now;
-    this.sql.exec(
-      `INSERT OR IGNORE INTO repo_event_outbox (row_key, event_id, event_type, ref, status, seq, payload_json, opened_at, due_at, attempts, next_attempt_at)
-       VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, 0, ?)`,
-      eventId,
-      eventId,
-      REPO_EVENT_RESTORED,
-      input.ref,
-      seq,
-      JSON.stringify(sealed),
-      input.now,
-      input.now,
-      nextAttemptAt,
-    );
-    return true;
   }
 
-  protected async flushDueRepoEvents(now = Date.now()): Promise<{ hadError: boolean }> {
-    if (this.repoEventFlushInFlight) {
-      return this.repoEventFlushInFlight;
-    }
-    const run = (async (): Promise<{ hadError: boolean }> => {
-      let hadError = false;
-      for (;;) {
-        const meta = this.getLineageMeta();
-        if (!meta) {
-          this.sql.exec(`DELETE FROM repo_event_outbox`);
-          return { hadError: false };
-        }
-        const flushNow = Math.max(now, Date.now());
-        if (this.repoEventsHandoffBlockedUntil(flushNow) !== null) {
-          // Leave due coalescing rows open and defer ready batches until the lineage-wide missing-method window elapses.
-          break;
-        }
-        const batch: Array<{ rowKey: string; attempts: number; openedAt: number; event: SealedRepoEvent }> = [];
-        this.ctx.storage.transactionSync(() => {
-          const dueCoalescing = this.sql
-            .exec<Record<string, SqlStorageValue>>(
-              `SELECT * FROM repo_event_outbox WHERE status = 'coalescing' AND due_at <= ? ORDER BY opened_at ASC`,
-              flushNow,
-            )
-            .toArray() as unknown as RepoEventOutboxRow[];
-          for (const row of dueCoalescing) {
-            try {
-              this.sealCoalescingRowSync(row, meta.lineage, flushNow);
-            } catch (err) {
-              this.dropCorruptRepoEventRowSync(meta, row, "coalesce_seal", err);
-            }
-          }
-          const ready = this.sql
-            .exec<Record<string, SqlStorageValue>>(
-              `SELECT * FROM repo_event_outbox WHERE status = 'ready' AND next_attempt_at <= ? ORDER BY COALESCE(seq, 0) ASC, opened_at ASC LIMIT 20`,
-              flushNow,
-            )
-            .toArray() as unknown as RepoEventOutboxRow[];
-          if (!ready.length) return;
-          const claimUntil = flushNow + 60_000;
-          for (const row of ready) {
-            try {
-              const parsed = JSON.parse(row.payload_json) as SealedRepoEvent | null;
-              if (
-                !parsed ||
-                typeof parsed !== "object" ||
-                typeof parsed.eventId !== "string" ||
-                !parsed.eventId ||
-                (parsed.eventType !== REPO_EVENT_CHECKPOINT && parsed.eventType !== REPO_EVENT_RESTORED) ||
-                typeof parsed.data !== "object" ||
-                !parsed.data
-              ) {
-                throw new Error("invalid sealed repo event shape");
-              }
-              this.sql.exec(
-                `UPDATE repo_event_outbox SET next_attempt_at = ?, attempts = attempts + 1 WHERE row_key = ?`,
-                claimUntil,
-                row.row_key,
-              );
-              batch.push({
-                rowKey: row.row_key,
-                attempts: Number(row.attempts),
-                openedAt: Number(row.opened_at),
-                event: parsed,
-              });
-            } catch (err) {
-              this.dropCorruptRepoEventRowSync(meta, row, "ready_parse", err);
-            }
-          }
-        });
-        if (!batch.length) break;
-
-        try {
-          const res = await this.deliverRepoEventsToTenant(meta.tenant_id, batch.map((b) => b.event));
-          this.ctx.storage.transactionSync(() => {
-            for (const item of batch) {
-              this.sql.exec(`DELETE FROM repo_event_outbox WHERE row_key = ?`, item.rowKey);
-            }
-            this.ctx.storage.kv.delete(REPO_EVENTS_HANDOFF_BLOCKED_UNTIL_KEY);
-            if (res && typeof res === "object" && res.subscribed) {
-              const offUntil = Date.now() + this.repoEventsNoSubscriberTtlMs();
-              if (res.subscribed.checkpoint) {
-                this.ctx.storage.kv.delete(REPO_EVENTS_OFF_CHECKPOINT_KEY);
-              } else {
-                this.ctx.storage.kv.put(REPO_EVENTS_OFF_CHECKPOINT_KEY, offUntil);
-              }
-              if (res.subscribed.restored) {
-                this.ctx.storage.kv.delete(REPO_EVENTS_OFF_RESTORED_KEY);
-              } else {
-                this.ctx.storage.kv.put(REPO_EVENTS_OFF_RESTORED_KEY, offUntil);
-              }
-            }
-          });
-        } catch (err) {
-          hadError = true;
-          if (isMissingRpcMethod(err, "emitRepoEvents")) {
-            const errNow = Date.now();
-            const maxAgeMs = this.repoEventMissingMethodMaxAgeMs();
-            const retryDelayMs = this.repoEventMissingMethodRetryMs();
-            this.ctx.storage.transactionSync(() => {
-              let deferredAny = false;
-              const retryAt = errNow + retryDelayMs;
-              for (const item of batch) {
-                if (errNow - item.openedAt >= maxAgeMs) {
-                  this.sql.exec(`DELETE FROM repo_event_outbox WHERE row_key = ?`, item.rowKey);
-                  console.error(JSON.stringify({
-                    event: "repo_event_handoff_dropped",
-                    reason: "missing_rpc_method_expired",
-                    tenantId: meta.tenant_id,
-                    lineage: meta.lineage,
-                    eventId: item.event.eventId,
-                    eventType: item.event.eventType,
-                    ageMs: errNow - item.openedAt,
-                    error: err instanceof Error ? err.message : String(err),
-                  }));
-                  this.recordRepoEventCriticalSignal(
-                    meta.tenant_id,
-                    `repo event ${item.event.eventType} ${item.event.eventId} dropped after ${Math.round((errNow - item.openedAt) / 1000)}s (TenantDO missing emitRepoEvents)`,
-                  );
-                } else {
-                  deferredAny = true;
-                  // Undo the claim attempt increment so deferred TenantDO rollout skew does not burn the 12-attempt budget.
-                  this.sql.exec(
-                    `UPDATE repo_event_outbox SET attempts = ?, next_attempt_at = ? WHERE row_key = ?`,
-                    item.attempts,
-                    retryAt,
-                    item.rowKey,
-                  );
-                }
-              }
-              if (deferredAny) {
-                // Defer every ready row on this lineage and record a lineage-wide cooldown so backlogged rows never amplify RPC traffic.
-                this.sql.exec(
-                  `UPDATE repo_event_outbox SET next_attempt_at = ? WHERE status = 'ready' AND next_attempt_at < ?`,
-                  retryAt,
-                  retryAt,
-                );
-                this.ctx.storage.kv.put(REPO_EVENTS_HANDOFF_BLOCKED_UNTIL_KEY, retryAt);
-                console.warn(JSON.stringify({
-                  event: "repo_event_handoff_deferred",
-                  reason: "missing_rpc_method",
-                  tenantId: meta.tenant_id,
-                  lineage: meta.lineage,
-                  batchSize: batch.length,
-                  retryAt,
-                }));
-              }
-            });
-            break;
-          } else {
-            const errNow = Date.now();
-            this.ctx.storage.transactionSync(() => {
-              for (const item of batch) {
-                const nextAttemptCount = item.attempts + 1;
-                if (nextAttemptCount >= REPO_EVENT_HANDOFF_MAX_ATTEMPTS) {
-                  this.sql.exec(`DELETE FROM repo_event_outbox WHERE row_key = ?`, item.rowKey);
-                  console.error(JSON.stringify({
-                    event: "repo_event_handoff_dropped",
-                    tenantId: meta.tenant_id,
-                    lineage: meta.lineage,
-                    eventId: item.event.eventId,
-                    eventType: item.event.eventType,
-                    attempts: nextAttemptCount,
-                    error: err instanceof Error ? err.message : String(err),
-                  }));
-                  this.recordRepoEventCriticalSignal(
-                    meta.tenant_id,
-                    `repo event ${item.event.eventType} ${item.event.eventId} after ${nextAttemptCount} attempts`,
-                  );
-                } else {
-                  const retryAt = errNow + repoEventHandoffBackoffMs(nextAttemptCount);
-                  this.sql.exec(
-                    `UPDATE repo_event_outbox SET next_attempt_at = ? WHERE row_key = ?`,
-                    retryAt,
-                    item.rowKey,
-                  );
-                }
-              }
-            });
-            break;
-          }
-        }
-        if (batch.length < 20) break;
-      }
-      const nextAt = this.nextRepoEventAlarmTarget(hadError);
-      if (nextAt !== null) {
-        await this.armAlarmNoLaterThan(nextAt);
-      }
-      return { hadError };
+  protected async flushDueRepoEvents(now = Date.now(), beforeDelete = false): Promise<{ hadError: boolean }> {
+    if (this.repoEventFlushInFlight && !beforeDelete) return this.repoEventFlushInFlight;
+    const prev = this.repoEventFlushInFlight;
+    const run = (async () => {
+      if (beforeDelete && prev) await prev.catch(() => {});
+      return flushRepoEventsOutbox(
+        this.ctx,
+        () => this.getLineageMeta(),
+        now,
+        {
+          deliver: (t, e) => this.deliverRepoEventsToTenant(t, e),
+          signal: (t, d) => this.recordRepoEventCriticalSignal(t, d),
+          ms: (k) => this.repoEventMs(k),
+          arm: (at) => this.armAlarmNoLaterThan(at),
+        },
+        beforeDelete,
+      );
     })();
     this.repoEventFlushInFlight = run;
     try {
       return await run;
     } finally {
-      if (this.repoEventFlushInFlight === run) {
-        this.repoEventFlushInFlight = null;
-      }
-    }
-  }
-
-  /** Seals any open coalescing checkpoints and makes one bounded best-effort handoff before lineage deletion. */
-  private async flushPendingRepoEventsBeforeDelete(): Promise<void> {
-    const meta = this.getLineageMeta();
-    if (!meta) return;
-    if (this.sql.exec(`SELECT 1 FROM repo_event_outbox LIMIT 1`).toArray().length === 0) return;
-
-    const now = Date.now();
-    this.ctx.storage.transactionSync(() => {
-      const coalescing = this.sql
-        .exec<Record<string, SqlStorageValue>>(
-          `SELECT * FROM repo_event_outbox WHERE status = 'coalescing' ORDER BY opened_at ASC`,
-        )
-        .toArray() as unknown as RepoEventOutboxRow[];
-      for (const row of coalescing) {
-        try {
-          this.sealCoalescingRowSync(row, meta.lineage, now);
-        } catch (err) {
-          this.dropCorruptRepoEventRowSync(meta, row, "delete_seal", err);
-        }
-      }
-      this.sql.exec(`UPDATE repo_event_outbox SET next_attempt_at = ? WHERE status = 'ready'`, now);
-    });
-    try {
-      await withTimeout(
-        async () => {
-          if (this.repoEventFlushInFlight) await this.repoEventFlushInFlight.catch(() => {});
-          return this.flushDueRepoEvents(now);
-        },
-        REPO_EVENT_DELETE_FLUSH_TIMEOUT_MS,
-        "flush pending repo events before delete",
-      );
-    } catch (err) {
-      console.warn(
-        "camelfs: best-effort repo event flush before delete failed",
-        meta.lineage,
-        err instanceof Error ? err.message : String(err),
-      );
+      if (this.repoEventFlushInFlight === run) this.repoEventFlushInFlight = null;
     }
   }
 
@@ -2415,7 +1888,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         logLabel: "destroy container on lineage delete",
       });
     }
-    await this.flushPendingRepoEventsBeforeDelete();
+    await this.flushDueRepoEvents(Date.now(), true);
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`DELETE FROM exec_receipts`);
       this.sql.exec(`DELETE FROM exec_receipt_outputs`);
@@ -2431,17 +1904,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       this.sql.exec(`DELETE FROM blob_index`);
       this.sql.exec(`DELETE FROM indexed_blob_trees`);
       this.sql.exec(`DELETE FROM gc_registered`);
-      this.sql.exec(`DELETE FROM repo_event_outbox`);
-      this.sql.exec(`DELETE FROM repo_event_state`);
       this.sql.exec(`DROP TABLE IF EXISTS gc_backfill_commits`);
       this.sql.exec(`DROP TABLE IF EXISTS gc_backfill_hashes`);
       this.ctx.storage.kv.delete(GC_LINEAGE_NOTED_KEY);
       this.ctx.storage.kv.delete(GC_BACKFILL_KEY);
-      this.ctx.storage.kv.delete(REPO_EVENTS_MODE_KEY);
-      this.ctx.storage.kv.delete(REPO_EVENTS_OFF_CHECKPOINT_KEY);
-      this.ctx.storage.kv.delete(REPO_EVENTS_OFF_RESTORED_KEY);
-      this.ctx.storage.kv.delete("repo_events_off_until");
-      this.ctx.storage.kv.delete(REPO_EVENTS_HANDOFF_BLOCKED_UNTIL_KEY);
+      clearRepoEventsStorage(this.ctx.storage.kv);
     });
     this.treeCache.clear();
     this.treeCacheBytes = 0;
@@ -3297,11 +2764,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const latestRef = this.getRefRow(refName)!;
     const entries = await this.getTreeFast(latestRef.tree_hash);
     const treeMap = new Map<string, TreeEntry>(entries.map((e) => [e.path, e]));
-    const needChangeCounts = !req.suppressEvent && !this.repoEventsMutedAt("checkpoint", now);
-    const hadBefore = needChangeCounts ? new Map<string, boolean>() : null;
-    const trackBefore = (path: string) => {
-      if (hadBefore && !hadBefore.has(path)) hadBefore.set(path, treeMap.has(path));
-    };
+    const tracker = changeTracker(this.ctx.storage.kv, now, treeMap, !req.suppressEvent);
 
     const vmOps: WorkspaceFileOp[] = [];
     const changedSet = new Set<string>();
@@ -3312,8 +2775,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       const to = normalizeRelPath(mv.to, false);
       const src = treeMap.get(from);
       if (!src) throw new ApiError(404, "not_found", `move source "${from}" does not exist`);
-      trackBefore(from);
-      trackBefore(to);
+      tracker.mark(from);
+      tracker.mark(to);
       treeMap.delete(from);
       treeMap.set(to, { ...src, path: to });
       changedSet.add(from);
@@ -3323,7 +2786,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
     for (const d of req.deletes ?? []) {
       const norm = normalizeRelPath(d, false);
-      trackBefore(norm);
+      tracker.mark(norm);
       treeMap.delete(norm);
       changedSet.add(norm);
       vmOps.push({ kind: "delete", path: norm });
@@ -3351,7 +2814,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
     const blobHashes = await Promise.all(preparedPuts.map((item) => item.data ? hashObject("blob", item.data) : item.blob));
     preparedPuts.forEach((item, idx) => {
-      trackBefore(item.norm);
+      tracker.mark(item.norm);
       treeMap.set(item.norm, {
         path: item.norm,
         type: "file",
@@ -3367,16 +2830,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     });
 
     const newTreeEntries = [...treeMap.values()];
-    const changes: RepoFileChangeCounts = { added: 0, modified: 0, deleted: 0 };
-    if (hadBefore) {
-      for (const p of changedSet) {
-        const had = hadBefore.get(p) ?? false;
-        const has = treeMap.has(p);
-        if (!had && has) changes.added++;
-        else if (had && !has) changes.deleted++;
-        else if (had && has) changes.modified++;
-      }
-    }
+    const changes = tracker.done(changedSet);
     // Refused before anything is written: the ref keeps its head.
     assertMountableTree(newTreeEntries);
     const newTreeBytes = encodeTreeBytes(newTreeEntries);
@@ -3520,17 +2974,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             );
           }
           if (!req.suppressEvent) {
-            checkpointDueAt = this.recordCheckpointEventSync({
-              lineage: meta.lineage,
-              tenantId: meta.tenant_id,
-              ref: refName,
-              commit: newCommitHash,
-              parentCommit: latestRef.commit_hash,
-              source: inferRepoEventSource(req.eventSource, holder, author),
-              actor: boundRepoEventActor(author),
-              changes,
-              now,
-            });
+            checkpointDueAt = this.onCheckpoint(refName, newCommitHash, latestRef.commit_hash, req.eventSource, holder, author, changes, now);
           }
         });
       });
@@ -3538,17 +2982,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       committed = true;
       if(reservations.length) await tenant.finishAbuseStorageWrites(reservations);
 
-      if (checkpointDueAt !== null) {
-        await this.armAlarmNoLaterThan(checkpointDueAt).catch((err) => {
-          console.warn("camelfs: arm repo event alarm failed", err instanceof Error ? err.message : String(err));
-        });
-      }
-      if (outboxToEnqueue.length > 0) {
-        this.triggerAsyncOutboxFlush();
-      }
-      if (checkpointDueAt !== null && checkpointDueAt <= Date.now()) {
-        this.ctx.waitUntil(this.flushDueRepoEvents().catch(() => {}));
-      }
+      await this.afterRepoEvent(checkpointDueAt, outboxToEnqueue.length > 0);
 
       return {
         commit: newCommitHash,
@@ -3869,7 +3303,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const tenant = getTenantStub(this.env, meta.tenant_id);
     let reservations: string[] = [];
     let committed = false;
-    let restoreEventRecorded = false;
+    let restoreDueAt: number | null = null;
     try {
       // The admission RPC can let another writer change the ref or lease. Keep
       // this temporary until the transaction accepts the restore's new commit.
@@ -3894,33 +3328,22 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           txNow,
           refName,
         );
-        const restoredSource = inferRepoEventSource(req.eventSource, holder, newCommitObj.author) === "agent" ? "agent" : "api";
-        restoreEventRecorded = this.recordRestoredEventSync({
-          lineage: meta.lineage,
-          tenantId: meta.tenant_id,
-          ref: refName,
-          commit: newCommit,
-          previousCommit: parentCommit,
-          targetCommit: targetCommitHash,
-          source: restoredSource,
-          actor: boundRepoEventActor(newCommitObj.author),
-          now: txNow,
-        });
+        restoreDueAt = recordRestoredEvent(
+          this.ctx.storage.kv,
+          meta,
+          refName,
+          newCommit,
+          parentCommit,
+          targetCommitHash,
+          req.eventSource,
+          holder,
+          newCommitObj.author,
+          txNow,
+        );
       });
       committed = true;
       if (reservations.length) await tenant.finishAbuseStorageWrites(reservations);
-      if (restoreEventRecorded) {
-        const blocked = this.repoEventsHandoffBlockedUntil(Date.now());
-        await this.armAlarmNoLaterThan(blocked ?? Date.now()).catch((err) => {
-          console.warn("camelfs: arm repo event alarm failed", err instanceof Error ? err.message : String(err));
-        });
-        this.triggerAsyncOutboxFlush();
-        if (blocked === null) {
-          this.ctx.waitUntil(this.flushDueRepoEvents().catch(() => {}));
-        }
-      } else {
-        this.triggerAsyncOutboxFlush();
-      }
+      await this.afterRepoEvent(restoreDueAt, true);
       return { commit: newCommit, tree: targetObj.tree };
     } finally {
       if (!committed) {
@@ -5210,13 +4633,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   } | null> {
     const entries = await this.getTreeFast(baseTreeHash);
     const treeMap = new Map<string, TreeEntry>(entries.map((e) => [e.path, e]));
-    const needChangeCounts = !this.repoEventsMutedAt("checkpoint", now);
-    const hadBefore = needChangeCounts ? new Map<string, boolean>() : null;
+    const tracker = changeTracker(this.ctx.storage.kv, now, treeMap, true);
     const changed = new Set<string>();
     for (const u of updates) {
-      if (hadBefore && !hadBefore.has(u.path)) {
-        hadBefore.set(u.path, treeMap.has(u.path));
-      }
+      tracker.mark(u.path);
       if (u.entry === null) {
         if (treeMap.delete(u.path)) changed.add(u.path);
         continue;
@@ -5228,16 +4648,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
     }
     if (changed.size === 0) return null;
-    const changes: RepoFileChangeCounts = { added: 0, modified: 0, deleted: 0 };
-    if (hadBefore) {
-      for (const p of changed) {
-        const had = hadBefore.get(p) ?? false;
-        const has = treeMap.has(p);
-        if (!had && has) changes.added++;
-        else if (had && !has) changes.deleted++;
-        else if (had && has) changes.modified++;
-      }
-    }
+    const changes = tracker.done(changed);
     const treeEntries = [...treeMap.values()];
     assertMountableTree(treeEntries);
     const treeBytes = encodeTreeBytes(treeEntries);
@@ -5372,32 +4783,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
               this.sql.exec(`INSERT OR IGNORE INTO pending_acks (vm_id, delta_id, created_at) VALUES (?, ?, ?)`, vmId, id, now);
             }
           }
-          checkpointDueAt = this.recordCheckpointEventSync({
-            lineage: meta.lineage,
-            tenantId: meta.tenant_id,
-            ref: freshVm.ref,
-            commit: built.commit,
-            parentCommit: base,
-            source: eventSource,
-            actor: boundRepoEventActor(author),
-            changes: built.changes,
-            now,
-          });
+          checkpointDueAt = this.onCheckpoint(freshVm.ref, built.commit, base, eventSource, "", author, built.changes, now);
           onCommitted?.({ changed: true, commit: built.commit, tree: built.tree, filesChanged: built.filesChanged });
         });
       } catch (err) {
         if (err instanceof ApiError && err.code === "cas_conflict" && attempt === 0) continue;
         throw err;
       }
-      if (checkpointDueAt !== null) {
-        await this.armAlarmNoLaterThan(checkpointDueAt).catch((err) => {
-          console.warn("camelfs: arm repo event alarm failed", err instanceof Error ? err.message : String(err));
-        });
-      }
-      this.triggerAsyncOutboxFlush();
-      if (checkpointDueAt !== null && checkpointDueAt <= Date.now()) {
-        this.ctx.waitUntil(this.flushDueRepoEvents().catch(() => {}));
-      }
+      await this.afterRepoEvent(checkpointDueAt, true);
       return { changed: true, commit: built.commit, tree: built.tree, filesChanged: built.filesChanged };
     }
   }
@@ -5955,15 +5348,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
     }
     await this.drainPendingVmDestroys(now);
-    let repoEventFlushFailed = false;
-    await this.flushDueRepoEvents(Date.now())
-      .then(({ hadError }) => {
-        if (hadError) repoEventFlushFailed = true;
-      })
-      .catch((err) => {
-        repoEventFlushFailed = true;
-        console.warn("camelfs: alarm repo event flush failed", err instanceof Error ? err.message : String(err));
-      });
+    const repoEventFlushFailed = await this.flushDueRepoEvents(Date.now())
+      .then((r) => r.hadError)
+      .catch(() => true);
     await this.scheduleReapAlarm();
     const nextPendingDestroy = this.nextPendingVmDestroyAt();
     if (nextPendingDestroy !== null) {
@@ -5976,7 +5363,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       // A large outbox continues at once (the flush wrote its share); a failed flush waits before it tries again.
       await this.armAlarmNoLaterThan(Date.now() + (outboxFailed ? OUTBOX_RETRY_MS : 0));
     }
-    const nextRepoEvent = this.nextRepoEventAlarmTarget(repoEventFlushFailed);
+    const nextRepoEvent = nextRepoEventAlarmTarget(this.ctx.storage.kv, repoEventFlushFailed);
     if (nextRepoEvent !== null) {
       await this.armAlarmNoLaterThan(nextRepoEvent);
     }

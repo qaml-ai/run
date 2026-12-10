@@ -30,7 +30,7 @@ import {
   verifyAdminHeader,
 } from "./auth.ts";
 import { recordCamelRunAnalytics } from "./analytics.ts";
-import { CamelFsClient, resolveForkSourceCommit, useCloudflareCamelfsBackend } from "./camelfs.ts";
+import { CamelFsClient, forkTrackedRepo, useCloudflareCamelfsBackend } from "./camelfs.ts";
 import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { registerVaultResealRoute } from "./vault-reseal-routes.ts";
@@ -1387,27 +1387,19 @@ app.post("/v2/repos/:repoId/fork", repoRoute("repo:write", async (c, { auth, ten
   if (body.shallow !== undefined && typeof body.shallow !== "boolean") {
     throw new ApiError(400, "invalid_request", "`shallow` must be a boolean");
   }
-  const sourceRef = body.sourceRef || repo.defaultRef;
-  const forked = await cfs.forkLineage(repo.lineage, {
-    sourceRef,
-    atCommit: body.atCommit,
-    ...(body.shallow !== undefined ? { shallow: body.shallow } : {}),
-  });
-  const atCommit = await resolveForkSourceCommit(cfs, repo.lineage, sourceRef, forked, body.atCommit, repo.commit);
-  return c.json(await tenantStub.createRepo({
-    name: body.name || `${repo.name}-fork`,
-    existingLineage: forked.lineage,
-    defaultRef: forked.ref,
-    commit: forked.commit,
-    forkedFrom: {
-      repoId: repo.repoId,
-      lineage: repo.lineage,
-      sourceRef,
-      atCommit,
-      source: "api",
-      actor: `tenant:${auth.tenantId}`,
-    },
-  }), 201);
+  return c.json(await forkTrackedRepo(
+    cfs,
+    tenantStub,
+    body.name || `${repo.name}-fork`,
+    repo.lineage,
+    body.sourceRef || repo.defaultRef,
+    "api",
+    `tenant:${auth.tenantId}`,
+    repo.repoId,
+    body.atCommit,
+    body.shallow,
+    repo.commit,
+  ), 201);
 }));
 
 function rethrowConflictAs409(err: unknown): never {

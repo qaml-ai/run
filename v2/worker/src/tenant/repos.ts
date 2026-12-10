@@ -8,7 +8,7 @@ import { ApiError, extractApiError } from "../types.ts";
 import { type RepoRecord, parsePaginationCursor } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
 import type { RepoForkedFromInput } from "../camelfs/repo-events.ts";
-import { kickTenantWebhookOutbox } from "./cma-webhooks.ts";
+import { kickTenantWebhookOutbox, runTenantTx } from "./cma-webhooks.ts";
 import { recordOpsAuditSync } from "./ops.ts";
 import { queueRepoForkedEventInTx } from "./repo-events.ts";
 
@@ -249,7 +249,7 @@ export async function createRepo(t: Tenant, body?: {
   if (!lineage) {
     const cfs = new CamelFsClient(t.env, profile.id);
     const calledAt = Date.now();
-    const created = await cfs.createLineage(undefined, body?.internal ? { internal: true } : undefined);
+    const created = await cfs.createLineage(undefined, body);
     const lineageMs = Date.now() - calledAt;
     const serverMs = (created as { serverMs?: number }).serverMs;
     // A new repository's lineage: the call into its new Durable Object (lineageHopMs, its creation) and the lineage's
@@ -264,8 +264,7 @@ export async function createRepo(t: Tenant, body?: {
     commit = created.commit;
   }
 
-  let forkEventEnqueued = false;
-  const persist = () => {
+  const forkEventEnqueued = runTenantTx(t, () => {
     t.ctx.storage.sql.exec(
       `INSERT INTO repos (id, name, lineage, default_ref, commit_hash, created_at, owner_agent_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
@@ -286,26 +285,11 @@ export async function createRepo(t: Tenant, body?: {
         body.forAgent.agentId,
       );
     }
-    if (body?.forkedFrom) {
-      forkEventEnqueued = queueRepoForkedEventInTx(t, {
-        tenantId: profile.id,
-        repoId,
-        lineage,
-        defaultRef,
-        commit,
-        createdAt,
-        forkedFrom: body.forkedFrom,
-      });
-    }
-  };
-  if (typeof t.ctx.storage.transactionSync === "function") {
-    t.ctx.storage.transactionSync(persist);
-  } else {
-    persist();
-  }
-  if (forkEventEnqueued) {
-    await kickTenantWebhookOutbox(t, createdAt);
-  }
+    return body?.forkedFrom
+      ? queueRepoForkedEventInTx(t.ctx.storage.sql, profile.id, repoId, lineage, defaultRef, commit, createdAt, body.forkedFrom)
+      : false;
+  });
+  if (forkEventEnqueued) await kickTenantWebhookOutbox(t, createdAt);
 
   return {
     repoId,

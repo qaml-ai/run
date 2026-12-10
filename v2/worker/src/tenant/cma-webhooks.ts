@@ -29,6 +29,28 @@ export async function kickTenantWebhookOutbox(t: Tenant, now = Date.now()): Prom
   t.ctx.waitUntil(drainTenantWebhookOutboxNow(t));
 }
 
+/** Runs `fn` inside a synchronous SQLite transaction when supported by storage. */
+export function runTenantTx<R>(t: Tenant, fn: () => R): R {
+  return t.ctx.storage.transactionSync ? t.ctx.storage.transactionSync(fn) : fn();
+}
+
+/** Inserts a webhook delivery row idempotently on `id` into `tenant_webhook_deliveries`. */
+export function insertTenantWebhookDeliverySync(
+  sql: SqlStorage,
+  id: string,
+  message: QueueMessagePayload,
+  nextAttemptAt: number,
+  required: 0 | 1 | 2 = 0,
+): void {
+  sql.exec(
+    "INSERT OR IGNORE INTO tenant_webhook_deliveries(id,message_json,next_attempt_at,required,created_at)VALUES(?1,?2,?3,?4,?3)",
+    id,
+    JSON.stringify(message),
+    nextAttemptAt,
+    required,
+  );
+}
+
 /**
  * Persists outbound webhook messages synchronously to TenantDO SQLite, durably arms the
  * `TENANT_WEBHOOK_OUTBOX_JOB` alarm before returning, and kicks an optional fast-path drain via `waitUntil`.
@@ -40,23 +62,9 @@ async function enqueueTenantWebhookDeliveries(
   if (!entries.length) return;
   const now = Date.now();
   const sql = t.ctx.storage.sql;
-  const write = () => {
-    for (const entry of entries) {
-      sql.exec(
-        `INSERT OR IGNORE INTO tenant_webhook_deliveries (id, message_json, next_attempt_at, required, created_at)
-           VALUES (?1, ?2, ?3, ?4, ?3)`,
-        entry.id,
-        JSON.stringify(entry.message),
-        now,
-        entry.required,
-      );
-    }
-  };
-  if (typeof t.ctx.storage.transactionSync === "function") {
-    t.ctx.storage.transactionSync(write);
-  } else {
-    write();
-  }
+  runTenantTx(t, () => {
+    for (const entry of entries) insertTenantWebhookDeliverySync(sql, entry.id, entry.message, now, entry.required);
+  });
   await kickTenantWebhookOutbox(t, now);
 }
 

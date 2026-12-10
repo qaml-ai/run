@@ -20,25 +20,17 @@ interface TestRpcFault {
  * TenantDO RPC faults, driving synthetic VM delta commits (`commitStagedDeltaLocked`), resetting isolates, waking
  * alarms, inspecting state/signals, and injecting corrupt outbox rows.
  */
+const TEST_TIMING_KEYS = [
+  "test:coalesce_ms",
+  "test:coalesce_max_ms",
+  "test:no_sub_ttl_ms",
+  "test:missing_retry_ms",
+  "test:missing_max_age_ms",
+];
+
 export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
-  protected override checkpointCoalesceMs(): number {
-    return this.ctx.storage.kv.get<number>("test:coalesce_ms") ?? super.checkpointCoalesceMs();
-  }
-
-  protected override checkpointCoalesceMaxWaitMs(): number {
-    return this.ctx.storage.kv.get<number>("test:coalesce_max_ms") ?? super.checkpointCoalesceMaxWaitMs();
-  }
-
-  protected override repoEventsNoSubscriberTtlMs(): number {
-    return this.ctx.storage.kv.get<number>("test:no_sub_ttl_ms") ?? super.repoEventsNoSubscriberTtlMs();
-  }
-
-  protected override repoEventMissingMethodRetryMs(): number {
-    return this.ctx.storage.kv.get<number>("test:missing_retry_ms") ?? super.repoEventMissingMethodRetryMs();
-  }
-
-  protected override repoEventMissingMethodMaxAgeMs(): number {
-    return this.ctx.storage.kv.get<number>("test:missing_max_age_ms") ?? super.repoEventMissingMethodMaxAgeMs();
+  protected override repoEventMs(index: number): number {
+    return this.ctx.storage.kv.get<number>(TEST_TIMING_KEYS[index]) ?? super.repoEventMs(index);
   }
 
   protected override async deliverRepoEventsToTenant(
@@ -203,10 +195,7 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
       .exec<{ lineage: string; tenant_id: string }>(`SELECT lineage, tenant_id FROM lineage_meta WHERE id = 1 LIMIT 1`)
       .toArray()[0];
     if (!meta) throw new Error("missing lineage_meta");
-    const stateRow = this.ctx.storage.sql
-      .exec<{ next_seq: number }>(`SELECT next_seq FROM repo_event_state WHERE id = 1 LIMIT 1`)
-      .toArray()[0];
-    let seq = stateRow ? Number(stateRow.next_seq) : 100;
+    let seq = this.ctx.storage.kv.get<number>("repo_event_seq") ?? 100;
     const now = Date.now();
     const eventIds: string[] = [];
     for (let i = 0; i < count; i++) {
@@ -232,23 +221,15 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
           coalesced: false,
         },
       };
-      this.ctx.storage.sql.exec(
-        `INSERT INTO repo_event_outbox (row_key, event_id, event_type, ref, status, seq, payload_json, opened_at, due_at, attempts, next_attempt_at)
-         VALUES (?, ?, 'repo.checkpoint', ?, 'ready', ?, ?, ?, 0, 0, 0)`,
-        `inj:${curSeq}`,
-        eventId,
-        DEFAULT_REF,
-        curSeq,
-        JSON.stringify(sealed),
-        now,
-      );
+      this.ctx.storage.kv.put(`re:r:${String(curSeq).padStart(10, "0")}:${eventId}`, {
+        o: now,
+        at: 0,
+        n: 0,
+        e: sealed,
+      });
       eventIds.push(eventId);
     }
-    this.ctx.storage.sql.exec(
-      `INSERT INTO repo_event_state (id, next_seq) VALUES (1, ?)
-       ON CONFLICT(id) DO UPDATE SET next_seq = excluded.next_seq`,
-      seq,
-    );
+    this.ctx.storage.kv.put("repo_event_seq", seq);
     return { inserted: count, eventIds };
   }
 
@@ -346,11 +327,7 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
   }
 
   testInjectCorruptOutboxRow(rowKey = "corrupt:1"): void {
-    this.ctx.storage.sql.exec(
-      `INSERT OR REPLACE INTO repo_event_outbox (row_key, event_id, event_type, ref, status, seq, payload_json, opened_at, due_at, attempts, next_attempt_at)
-       VALUES (?, NULL, 'repo.checkpoint', 'refs/heads/main', 'ready', NULL, '{not-json', 0, 0, 0, 0)`,
-      rowKey,
-    );
+    this.ctx.storage.kv.put(`re:r:0000000000:${rowKey}`, "{not-json");
   }
 
   testReset(): void {
@@ -359,7 +336,9 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
 
   testMakeRepoEventsDue(): void {
     this.ctx.storage.kv.delete("repo_events_handoff_blocked_until");
-    this.ctx.storage.sql.exec("UPDATE repo_event_outbox SET due_at = 0, next_attempt_at = 0");
+    for (const [k, v] of [...this.ctx.storage.kv.list<Record<string, unknown>>({ prefix: "re:" })]) {
+      if (v && typeof v === "object") this.ctx.storage.kv.put(k, { ...v, at: 0 });
+    }
   }
 
   async testWake(): Promise<void> {
@@ -372,11 +351,44 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
   }
 
   testRepoEventOutboxRows(): Array<Record<string, SqlStorageValue>> {
-    return this.ctx.storage.sql
-      .exec<Record<string, SqlStorageValue>>(
-        "SELECT row_key, event_id, event_type, ref, status, seq, attempts, due_at, next_attempt_at FROM repo_event_outbox ORDER BY opened_at",
-      )
-      .toArray();
+    return [...this.ctx.storage.kv.list<{
+      o?: number;
+      at?: number;
+      n?: number;
+      d?: { ref?: string };
+      e?: SealedRepoEvent;
+    }>({ prefix: "re:" })]
+      .sort((a, b) => (typeof a[1]?.o === "number" ? a[1].o : 0) - (typeof b[1]?.o === "number" ? b[1].o : 0))
+      .map(([k, v]) => {
+        if (k.startsWith("re:c:")) {
+          const at = typeof v?.at === "number" ? v.at : 0;
+          return {
+            row_key: k,
+            event_id: null,
+            event_type: "repo.checkpoint",
+            ref: v?.d?.ref ?? k.slice(5),
+            status: "coalescing",
+            seq: null,
+            attempts: 0,
+            due_at: at,
+            next_attempt_at: at,
+          };
+        }
+        const ev = v && typeof v === "object" ? v.e : undefined;
+        const at = typeof v?.at === "number" ? v.at : 0;
+        const seq = ev?.data && typeof ev.data.seq === "number" ? ev.data.seq : null;
+        return {
+          row_key: k,
+          event_id: ev?.eventId ?? null,
+          event_type: ev?.eventType ?? "repo.checkpoint",
+          ref: ev?.data?.ref ?? DEFAULT_REF,
+          status: "ready",
+          seq,
+          attempts: typeof v?.n === "number" ? v.n : 0,
+          due_at: at,
+          next_attempt_at: at,
+        };
+      });
   }
 }
 

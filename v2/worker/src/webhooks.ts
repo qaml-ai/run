@@ -9,7 +9,6 @@ import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type QueueMessagePayload } from "./types.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 import { isOpsAlertEvent } from "./ops-alert-events.ts";
-import { REPO_WEBHOOK_EVENTS } from "./camelfs/repo-events.ts";
 import type { TaskNotifyMessage } from "./lib/task-notify.ts";
 
 export type { WebhookCreateResult, WebhookView };
@@ -199,7 +198,9 @@ export async function processEventsQueueBatch(
  */
 export const OPT_IN_WEBHOOK_EVENTS: ReadonlySet<string> = new Set([
   "usage.tool_recorded",
-  ...REPO_WEBHOOK_EVENTS,
+  "repo.checkpoint",
+  "repo.forked",
+  "repo.restored",
 ]);
 
 const INVALID_EVENTS = 'events must be an array of event type strings, such as ["run.completed"]. Leave it out to get every event.';
