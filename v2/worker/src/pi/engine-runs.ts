@@ -417,7 +417,7 @@ export async function executeRun(t: Engine, params: {
         if (t.activeTracker !== tracker || tracker.aborted) return { record: t.host.materializeRunRecord(runId), parked: false };
       }
     }
-    provisionRepoEarly(t, cfg);
+    provisionRepoEarly(t, cfg, "run");
     // The workspace VM boots while the model reads the prompt (gated: interactive bash agents, not swarm children/bursts).
     t.prewarmVm(cfg, "run", { activeBusyAgents: hints?.activeBusyAgents });
 

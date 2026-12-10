@@ -1099,7 +1099,9 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     (retried on 5xx, 429 and network errors; any other 4xx is final). With `notify: { webhook }` the swarm also POSTs
     one `task.<status>` event with the same `data` to that URL (see "Task notifications").
   - Hosted MCP's `fan_out` is this route with MCP defaults (concurrency 10, a $5 budget, at most 250 items, the
-    `camelrun/research` worker preset); `task_status`, `task_result`, `task_item` and `task_cancel` read and stop swarms
+    `camelrun/shell` worker preset: `bash`, `files`, `web_search` and `web_fetch`, its VM booted only on a worker's first
+    command; `camelrun/research` is web-only and `camelrun/plain` has no tools; a swarm of no-shell workers reports a
+    `workerNote` naming `camelrun/shell`); `task_status`, `task_result`, `task_item` and `task_cancel` read and stop swarms
     by `swarm:<id>` (`docs/guides/swarms-from-mcp.md`). Running workers from a definition that attaches
     credentials (on `fan_out` or `POST /v2/swarms`) takes what attaching a credential takes: a tenant key with
     `credential:read` or `credential:write` (`403` for an OAuth session, a team member's key or a narrower scoped key).

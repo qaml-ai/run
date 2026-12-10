@@ -1,7 +1,8 @@
 /**
  * Swarms over Hosted MCP (hosted-mcp-swarm.ts, lib/fan-out.ts, swarm/service.ts) and task control (task-control.ts),
  * through the real Worker, TenantDO, AgentDO and Swarm DOs with mock models:
- * - fan_out's MCP defaults (concurrency 10, a $5 budget, the research preset), its 250-item cap and schema errors,
+ * - fan_out's MCP defaults (concurrency 10, a $5 budget, the camelrun/shell preset), its presets, its 250-item cap and
+ *   schema errors,
  *   with nothing created on a refusal;
  * - task_status on swarm: handles (progress, a completion cursor that yields every item exactly once), task_result
  *   pagination and task_item;
@@ -23,7 +24,8 @@ import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import {
   FAN_OUT_MAX_ITEM_PROMPT_CHARS,
-  FAN_OUT_DEFAULT_BUDGET_USD, FAN_OUT_DEFAULT_CONCURRENCY, FAN_OUT_MAX_ITEMS, fanOutSwarmInput, renderItemPrompt,
+  FAN_OUT_DEFAULT_BUDGET_USD, FAN_OUT_DEFAULT_CONCURRENCY, FAN_OUT_DEFAULT_PRESET, FAN_OUT_MAX_ITEMS, FAN_OUT_PRESETS,
+  fanOutSwarmInput, fanOutWorkerNote, renderItemPrompt,
 } from "../worker/src/lib/fan-out.ts";
 import { errorGuidance } from "../worker/src/lib/mcp-errors.ts";
 import { runNotifyEventId, runNotifyPayload, TASK_NOTIFY_JSON_MAX } from "../worker/src/lib/task-notify.ts";
@@ -48,7 +50,7 @@ async function getFreePort(): Promise<number> {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe("fan_out core mapping (lib/fan-out.ts)", () => {
-  it("applies the MCP defaults: concurrency 10, a $5 budget, the research preset, no wait", () => {
+  it("applies the MCP defaults: concurrency 10, a $5 budget, the shell preset, no wait", () => {
     const { input, budgetUsd, concurrency, preset } = fanOutSwarmInput({ prompt: "Profile {{item}}: pricing", items: ["Acme", { name: "Beta" }] });
     assert.equal(concurrency, FAN_OUT_DEFAULT_CONCURRENCY);
     assert.equal(concurrency, 10);
@@ -56,11 +58,41 @@ describe("fan_out core mapping (lib/fan-out.ts)", () => {
     assert.equal(input.spendLimitUsd, 5);
     assert.equal(input.concurrency, 10);
     assert.equal(input.wait, false);
-    assert.equal(preset, "camelrun/research");
-    const target = input.target as { config: { builtins: string[]; model?: string } };
-    assert.deepEqual(target.config.builtins, ["web_search", "web_fetch"]);
+    assert.equal(preset, "camelrun/shell");
+    assert.equal(FAN_OUT_DEFAULT_PRESET, "camelrun/shell");
+    const target = input.target as { config: { builtins: string[]; model?: string; instructions: string } };
+    // dogfood-1: a default worker must be able to run the item's commands, and keep its web tools.
+    assert.deepEqual(target.config.builtins, ["bash", "files", "web_search", "web_fetch"]);
+    assert.match(target.config.instructions, /never push/);
     assert.equal(target.config.model, undefined, "no model: the account default");
+    assert.deepEqual(input.metadata, { source: "fan_out", preset: "camelrun/shell" });
     assert.deepEqual(input.items, [{ prompt: "Profile Acme: pricing" }, { prompt: "Profile {\"name\":\"Beta\"}: pricing" }]);
+  });
+
+  it("presets: shell (default), research and plain; the limits apply to each; a no-shell swarm says so", () => {
+    assert.deepEqual(Object.keys(FAN_OUT_PRESETS).sort(), ["camelrun/plain", "camelrun/research", "camelrun/shell"]);
+    const builtins = (preset: string) => (fanOutSwarmInput({ prompt: "x", items: ["a"], preset }).input.target as { config: { builtins: string[] } }).config.builtins;
+    assert.deepEqual(builtins("research"), ["web_search", "web_fetch"], "research stays web-only (no sandbox)");
+    assert.deepEqual(builtins("camelrun/plain"), []);
+    assert.deepEqual(builtins("shell"), ["bash", "files", "web_search", "web_fetch"]);
+    // A worker gets no credential from fan_out: an inline config with no credentials, sandbox env or network override.
+    const cfg = (fanOutSwarmInput({ prompt: "x", items: ["a"] }).input.target as { config: Record<string, unknown> }).config;
+    assert.deepEqual(Object.keys(cfg).sort(), ["builtins", "instructions"]);
+    for (const preset of Object.keys(FAN_OUT_PRESETS)) {
+      const { input, budgetUsd, concurrency } = fanOutSwarmInput({ prompt: "x", items: ["a", "b"], preset, itemBudgetUsd: 0.05 });
+      assert.equal(budgetUsd, 5, preset);
+      assert.equal(input.spendLimitUsd, 5, preset);
+      assert.equal(input.itemSpendLimitUsd, 0.05, preset);
+      assert.equal(concurrency, 10, preset);
+      assert.throws(() => fanOutSwarmInput({ prompt: "x", items: ["a"], preset, budgetUsd: 51 }), /at most 50/);
+    }
+    assert.match(fanOutWorkerNote({ source: "fan_out", preset: "camelrun/research" })!, /no shell.*preset "camelrun\/shell"/);
+    assert.match(fanOutWorkerNote({ source: "fan_out", preset: "camelrun/plain" })!, /camelrun\/shell/);
+    assert.equal(fanOutWorkerNote({ source: "fan_out", preset: "camelrun/shell" }), undefined);
+    assert.equal(fanOutWorkerNote({ source: "fan_out", definition: "mine" }), undefined);
+    assert.equal(fanOutWorkerNote({ preset: "camelrun/research" }), undefined, "only fan_out swarms");
+    assert.equal(fanOutWorkerNote(null), undefined);
+    assert.equal(fanOutWorkerNote({ source: "fan_out", preset: "toString" }), undefined, "a REST swarm's metadata cannot crash it");
   });
 
   it("maps requestId, itemBudgetUsd, outputSchema, notify, definition and model", () => {
@@ -84,7 +116,9 @@ describe("fan_out core mapping (lib/fan-out.ts)", () => {
     err(() => fanOutSwarmInput({ prompt: "x", items: [] }), /non-empty/);
     err(() => fanOutSwarmInput({ prompt: "x", items: ["ok", ""] }), /items\[1\] is empty/);
     err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], repo: "acme/app" }), /does not take a repository/);
-    err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], preset: "coder" }), /delegate_task/);
+    err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], preset: "coder" }), /camelrun\/shell.*delegate_task/);
+    // Own keys only: an Object.prototype member is an unknown preset (404), not a crash.
+    for (const preset of ["toString", "__proto__", "constructor"]) err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], preset }), /Unknown fan_out preset/);
     err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], preset: "nope" }), /Unknown fan_out preset/);
     err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], budgetUsd: 51 }), /at most 50/);
     err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], budgetUsd: 1, itemBudgetUsd: 2 }), /at most budgetUsd/);
@@ -275,6 +309,12 @@ describe("swarms and task control over Hosted MCP", () => {
     assert.equal(fanOut.inputSchema.properties.concurrency.maximum, 100);
     assert.deepEqual(fanOut.inputSchema.required, ["prompt"]);
     assert.match(fanOut.description, /default \$5/);
+    // Every preset, each with when to use it; the default named.
+    for (const slug of ["camelrun/shell", "camelrun/research", "camelrun/plain"]) assert.match(fanOut.description, new RegExp(`${slug} \\(`), slug);
+    assert.match(fanOut.description, /camelrun\/shell \(the default: bash/);
+    assert.match(fanOut.inputSchema.properties.preset.description, /default camelrun\/shell/);
+    const init = await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+    assert.match(String(init.result?.instructions ?? ""), /preset camelrun\/shell by default.*camelrun\/research is web-only/);
     assert.deepEqual(byName.get("cancel_all")!.inputSchema.required, ["confirm"]);
     assert.match(byName.get("task_status")!.description, /swarm:<id>/);
   });
@@ -348,6 +388,7 @@ describe("swarms and task control over Hosted MCP", () => {
       const page = await call("task_result", { taskId: out.taskId, cursor: next, limit: 5 });
       assert.ok(!page.isError, page.text);
       pages.push(page.json.items.map((r: { index: number }) => r.index));
+      assert.match(page.json.workerNote, /camelrun\/plain workers have no shell/);
       for (const row of page.json.items) {
         assert.equal(row.status, "completed");
         assert.ok(row.summary.length <= 400);
@@ -357,6 +398,9 @@ describe("swarms and task control over Hosted MCP", () => {
     }
     assert.deepEqual(pages, [[0, 1, 2, 3, 4], [5, 6, 7, 8, 9], [10, 11]]);
 
+    assert.match(out.workerNote, /camelrun\/plain workers have no shell/, "fan_out's own response says it too");
+    assert.match(done.json.workerNote, /camelrun\/plain workers have no shell.*camelrun\/shell/);
+
     const item = await call("task_item", { taskId: out.taskId, index: 3 });
     assert.ok(!item.isError, item.text);
     assert.equal(item.json.index, 3);
@@ -365,6 +409,20 @@ describe("swarms and task control over Hosted MCP", () => {
     const missing = await call("task_item", { taskId: out.taskId, index: 99 });
     assert.ok(missing.isError);
     assert.match(missing.text, /swarm_item_not_found/);
+  });
+
+  it("the default shell preset runs a worker that never uses its shell to completion, with no note and no repository", async () => {
+    const reposBefore = (await api("GET", "/v2/repos")).json.repos.length;
+    const res = await call("fan_out", { prompt: "Echo {{item}}", items: ["one", "two"], model: "mock/echo", waitSeconds: 30 });
+    assert.ok(!res.isError, res.text);
+    assert.equal(res.json.preset, "camelrun/shell");
+    assert.equal(res.json.workerNote, undefined);
+    let st = res.json;
+    for (let i = 0; i < 20 && st.status === "running"; i++) st = (await call("task_status", { taskId: res.json.taskId, waitSeconds: 5 })).json;
+    assert.equal(st.status, "completed", JSON.stringify(st));
+    assert.equal(st.progress.completed, 2);
+    // No run-start workspace for swarm workers (provisionRepoEarly): nothing created, so nothing to leak or clean up.
+    assert.equal((await api("GET", "/v2/repos")).json.repos.length, reposBefore);
   });
 
   it("notify: a swarm and a run each POST one signed task event; account webhooks get swarm.completed", async () => {

@@ -354,9 +354,15 @@ export async function resolveAgentRepository(t: Agent): Promise<{
 
   async function provision(stub: typeof tenantStub) {
     const startedAt = Date.now();
+    // Not once the agent is being deleted (deletionWipe waits for one already in flight, then deletes what it made).
+    const refuseIfDeleting = () => {
+      if (t.destroying) throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+    };
+    refuseIfDeleting();
     // The agent creates its lineage itself, under the id it keeps (createReservedLineage), so a prewarm can boot on
     // it while the TenantDO records the repo (ensureAgentLineage). The TenantDO only records it.
     const own = await t.createReservedLineage();
+    refuseIfDeleting();
     // One call creates the repo and points the agent's index row at it.
     const created = await stub.createRepo({
       name: `${cfg.key}-repo`,
