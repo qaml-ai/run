@@ -265,10 +265,10 @@ export function workflowEntryView(
     ...(record.status === "running"
       ? {
           nextPollSeconds: waitedMs > 0 ? 0 : 5,
-          hint: `Still running. GET /v2/workflows/${taskId}?cursor=<cursor>&waitSeconds=${MAX_WAIT_SECONDS} returns new events and waits up to ${MAX_WAIT_SECONDS} s.`,
+          hint: `Still running. GET /v2/workflows/${encodeURIComponent(taskId)}?cursor=<cursor>&waitSeconds=${MAX_WAIT_SECONDS} returns new events and waits up to ${MAX_WAIT_SECONDS} s.`,
         }
       : record.status === "idle"
-        ? { hint: `Paused at its budget. POST /v2/agents/${agentKey}/workflows/${record.workflowId}/resume with a higher budgetUsd continues it.` }
+        ? { hint: `Paused at its budget. POST /v2/agents/${encodeURIComponent(agentKey)}/workflows/${encodeURIComponent(record.workflowId)}/resume with a higher budgetUsd continues it.` }
         : {}),
   };
 }

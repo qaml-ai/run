@@ -51,20 +51,29 @@ export async function rotateTaskNotifySecret(t: Tenant): Promise<{ secret: strin
 /**
  * Agents that started a durable workflow (`workflow_agents`): a workflow waiting on a step or paused at its budget holds
  * no busy slot, so the kill switch finds it here. Marked before the workflow starts (agent/workflows.ts); cleared by
- * `cancel_all` once it has stopped an agent's open workflows (rows marked after the listing stay).
+ * `cancel_all` once it has stopped an agent's open workflows (same-millisecond and newer marks stay conservatively,
+ * cleared on a later `cancel_all`).
  */
+const lastTaskClock = new WeakMap<Tenant, number>();
+function taskClockNow(t: Tenant): number {
+  const now = Math.max(Date.now(), lastTaskClock.get(t) ?? 0);
+  lastTaskClock.set(t, now);
+  return now;
+}
+
 function ensureWorkflowAgentsTable(t: Tenant): void {
   t.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS workflow_agents (agent_id TEXT PRIMARY KEY, marked_at INTEGER NOT NULL)`);
 }
 
 export function markWorkflowAgent(t: Tenant, agentId: string): void {
   ensureWorkflowAgentsTable(t);
-  t.ctx.storage.sql.exec(`INSERT OR REPLACE INTO workflow_agents (agent_id, marked_at) VALUES (?1, ?2)`, agentId, Date.now());
+  t.ctx.storage.sql.exec(`INSERT OR REPLACE INTO workflow_agents (agent_id, marked_at) VALUES (?1, ?2)`, agentId, taskClockNow(t));
 }
 
 export function clearWorkflowAgents(t: Tenant, agentIds: readonly string[], listedAt: number): void {
   ensureWorkflowAgentsTable(t);
-  for (const id of agentIds) t.ctx.storage.sql.exec(`DELETE FROM workflow_agents WHERE agent_id = ?1 AND marked_at <= ?2`, id, listedAt);
+  // Strict `<` keeps marks written in the same millisecond as `listActiveWork`; a later `cancel_all` clears them.
+  for (const id of agentIds) t.ctx.storage.sql.exec(`DELETE FROM workflow_agents WHERE agent_id = ?1 AND marked_at < ?2`, id, listedAt);
 }
 
 export interface ActiveWork {
@@ -87,7 +96,7 @@ export interface ActiveWork {
 export async function listActiveWork(t: Tenant, opts: { afterAgentId?: string } = {}): Promise<ActiveWork> {
   requireProfile(t);
   const sql = t.ctx.storage.sql;
-  const now = Date.now();
+  const now = taskClockNow(t);
   pruneExpiredLeases(t, now);
   ensureAdmissionQueueSchema(sql);
   ensureWorkflowAgentsTable(t);

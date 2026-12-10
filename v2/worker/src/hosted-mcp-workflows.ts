@@ -16,7 +16,8 @@
 import { z } from "zod";
 import { getAgentStub } from "./agent/shared.ts";
 import { FAN_OUT_MAX_BUDGET_USD } from "./lib/fan-out.ts";
-import { boundRunReply, MAX_RUN_REPLY_BYTES, MAX_WAIT_SECONDS, RUN_REPLY_REST } from "./run-poll.ts";
+import { DeadlineError, withTimeout } from "./lib/reliable.ts";
+import { boundRunReply, MAX_RUN_REPLY_BYTES, MAX_WAIT_SECONDS, resolveWaitMs, RUN_REPLY_REST } from "./run-poll.ts";
 import { sendProgress, type McpExtraLike } from "./hosted-mcp-swarm.ts";
 import type { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type AgentUpsertInput, type AuthContext, type Env } from "./types.ts";
@@ -37,8 +38,9 @@ export const WORKFLOW_MCP_INSTRUCTIONS = "- Long work: run_workflow.";
 
 const RUNNING_HINT = "Running; wait for notify.webhook or poll task_status { taskId, cursor }.";
 
-/** One slice of a task_status wait: a progress heartbeat and an abort check between slices. */
+/** One slice of a workflow wait: a progress heartbeat and an abort check between slices. */
 const WAIT_SLICE_MS = 5_000;
+const WAIT_SLICE_GRACE_MS = 2_000;
 const FULL_RECORD = "GET /v2/workflows/<taskId> has the whole record";
 /** Where a trimmed workflow field can be read in full (run-poll.ts boundRunReply). */
 const WORKFLOW_REPLY_REST: Record<string, string> = { ...RUN_REPLY_REST, result: FULL_RECORD, output: FULL_RECORD, logs: FULL_RECORD };
@@ -65,6 +67,39 @@ const agentStubOf = (env: Env, tenantStub: TenantStub) => async (agentKey: strin
 };
 
 /**
+ * Waits up to `waitMs` in `WAIT_SLICE_MS` slices for a workflow to leave `running`, sending a progress heartbeat
+ * between slices (when the client asked for one) and stopping right away when the client aborts.
+ */
+export async function waitWorkflowSliced(
+  stub: { waitWorkflow: (workflowId: string, timeoutMs: number) => Promise<WorkflowRecord> },
+  workflowId: string,
+  waitMs: number,
+  extra?: McpExtraLike,
+  initial?: WorkflowRecord,
+  sliceMs = WAIT_SLICE_MS,
+): Promise<WorkflowRecord | undefined> {
+  const deadline = Date.now() + waitMs;
+  let beats = 0;
+  let last = initial;
+  for (let left = waitMs; left > 0 && !extra?.signal.aborted; left = deadline - Date.now()) {
+    const slice = Math.min(sliceMs, left);
+    const call = () => newRpc("waitWorkflow", () => stub.waitWorkflow(workflowId, slice));
+    try {
+      last = extra?.signal
+        ? await withTimeout(call, slice + WAIT_SLICE_GRACE_MS, "waitWorkflow", { signal: extra.signal })
+        : await call();
+    } catch (err) {
+      if (extra?.signal.aborted) break;
+      if (err instanceof DeadlineError) continue;
+      throw err;
+    }
+    if (last.status !== "running") break;
+    if (extra && !extra.signal.aborted) sendProgress(extra, ++beats, "running");
+  }
+  return last;
+}
+
+/**
  * task_status / task_result on a workflow: handle (task_result is task_status without a wait or cursor). Waits in
  * slices, with a progress heartbeat between them and an end when the client gives up.
  */
@@ -72,15 +107,9 @@ export async function followWorkflowTask(
   env: Env, tenantStub: TenantStub, handle: Handle, waitMs: number, cursor: number | undefined, extra?: McpExtraLike,
 ): Promise<Record<string, unknown>> {
   const agentStub = agentStubOf(env, tenantStub);
-  if (waitMs > 0) {
+  if (waitMs > 0 && !extra?.signal.aborted) {
     const stub = await agentStub(handle.agentKey);
-    const deadline = Date.now() + waitMs;
-    let beats = 0;
-    for (let left = waitMs; left > 0 && !extra?.signal.aborted; left = deadline - Date.now()) {
-      const rec = await newRpc("waitWorkflow", () => stub.waitWorkflow(handle.workflowId, Math.min(WAIT_SLICE_MS, left)));
-      if (rec.status !== "running") break;
-      if (extra) sendProgress(extra, ++beats, "running");
-    }
+    await waitWorkflowSliced(stub, handle.workflowId, waitMs, extra);
   }
   const { record, view } = await readWorkflowEntry({ agentStub }, handle, cursor, 0);
   return mcpView(record, view, waitMs);
@@ -96,7 +125,7 @@ export async function cancelWorkflowTask(env: Env, tenantStub: TenantStub, handl
 type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean };
 type RegisterFn = <S extends z.ZodRawShape>(
   name: string, title: string, description: string, inputSchema: S, annotations: ToolAnn,
-  handler: (args: z.infer<z.ZodObject<S>>) => Promise<unknown>, options: { scope: string | readonly string[] },
+  handler: (args: z.infer<z.ZodObject<S>>, extra: McpExtraLike) => Promise<unknown>, options: { scope: string | readonly string[] },
 ) => void;
 
 export interface WorkflowToolDeps {
@@ -135,7 +164,7 @@ export function registerWorkflowTools(d: WorkflowToolDeps): void {
       waitSeconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional(),
     },
     { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-    async (args) => {
+    async (args, extra) => {
       const body = {
         code: args.code,
         budgetUsd: args.budgetUsd,
@@ -149,11 +178,14 @@ export function registerWorkflowTools(d: WorkflowToolDeps): void {
         ...(args.waitSeconds !== undefined ? { waitSeconds: args.waitSeconds } : {}),
       };
       if (args.validateOnly) {
-        const report = await validateWorkflowEntry(deps, d.auth, body, MCP_BUDGET_POLICY);
-        return report;
+        return validateWorkflowEntry(deps, d.auth, body, MCP_BUDGET_POLICY);
       }
-      const { record, view } = await startWorkflowEntry(deps, d.auth, body, MCP_BUDGET_POLICY);
-      return { ...mcpView(record, view), ...(args.notify ? { notify: "webhook" } : {}) };
+      const waitMs = resolveWaitMs({ wait: args.wait, waitSeconds: args.waitSeconds }, 0);
+      const { record, view } = await startWorkflowEntry(
+        deps, d.auth, body, MCP_BUDGET_POLICY,
+        async (stub, workflowId, ms, initial) => (await waitWorkflowSliced(stub, workflowId, ms, extra, initial)) ?? initial,
+      );
+      return mcpView(record, args.notify ? { ...view, notify: "webhook" } : view, waitMs);
     },
     { scope: "agent:run" });
 }
