@@ -6,6 +6,7 @@ import { AbuseStopWorkflow as RuntimeStop, AbuseUnsuspendWorkflow as RuntimeUnsu
 import type { AbuseVmRecovery } from "../../worker/src/abuse-controls.ts";
 import { FAST_ABUSE_RETRIES, settleAbuseWorkflows } from "../helpers/abuse-workflows.ts";
 import { registerDurableWorkflow } from "../../worker/src/lib/durable-task.ts";
+import { middayQuotaDayShift, quotaDayShift } from "../helpers/quota-day.ts";
 import { EvictableDurableTaskDO, evictBeforeStep, evictionCount, stepAttempts } from "../helpers/evictable-durable-task-do.ts";
 
 export class AbuseStopWorkflow extends RuntimeStop { protected override readonly retries = FAST_ABUSE_RETRIES; }
@@ -16,6 +17,9 @@ registerDurableWorkflow("abuse_unsuspend", AbuseUnsuspendWorkflow as never);
 export class DurableTaskDO extends EvictableDurableTaskDO<Env> {}
 
 export class AbuseTestTenant extends TenantDO {
+  // Tests backdate VM time by minutes ("advance-vms") and expect all of it in today: pin the quota day away from midnight.
+  // ("quota-day-started" moves one object's boundary on purpose.)
+  protected override readonly abuseControlsOptions={quotaDayShiftMs:middayQuotaDayShift()};
   constructor(ctx:DurableObjectState,env:Env) {
     super(ctx,{...env,EVENTS_QUEUE:{send:async(message:unknown)=>{
       const alerts=ctx.storage.kv.get<unknown[]>("fixture-alerts")??[];
@@ -26,6 +30,12 @@ export class AbuseTestTenant extends TenantDO {
     if(op==="unsuspend-start") return this.unsuspendAbuse("Reviewed", "operator@example.com");
     if(op==="abuse-workflow") return this.getAbuseWorkflow(String(body.instanceId));
     if(op==="config") { Object.assign(this.env,body.config); return this.getAbuseStatus(); }
+    if(op==="quota-day-started") {
+      // Move the quota-day boundary to `ago` ms before now (a run just after midnight), then rebuild the controls.
+      this.abuseControlsOptions.quotaDayShiftMs=quotaDayShift(Number(body.ago));
+      (this as unknown as {abuseState?:TenantAbuseControls}).abuseState=undefined;
+      return this.getAbuseStatus();
+    }
     if(op==="init" || op==="init-legacy") {
       await this.initTenant({tenantId:String(body.id),name:"Test",keyId:"key",keyHash:"hash",keyPrefix:"test"});
       if(op==="init-legacy") {
@@ -76,7 +86,7 @@ export class AbuseTestTenant extends TenantDO {
         const value=Reflect.get(target,property,target);return typeof value==="function"?value.bind(target):value;
       }});
       const profile=await this.getProfile();
-      const controls=new TenantAbuseControls(trackedStorage,this.env,()=>profile!);
+      const controls=new TenantAbuseControls(trackedStorage,this.env,()=>profile!,this.abuseControlsOptions);
       queries.length=0;
       for(let i=0;i<3;i++) controls.status();
       return {queries};
@@ -139,7 +149,7 @@ export class AbuseTestTenant extends TenantDO {
     }
     if(op==="sample") {
       const profile=await this.getProfile();
-      const controls=new TenantAbuseControls(this.ctx.storage,{...this.env,...body.config as Partial<Env>},()=>profile!);
+      const controls=new TenantAbuseControls(this.ctx.storage,{...this.env,...body.config as Partial<Env>},()=>profile!,this.abuseControlsOptions);
       return controls.sampleVm(String(body.id),Number(body.bytes),Number(body.at));
     }
     throw new Error("Unknown fixture operation");
