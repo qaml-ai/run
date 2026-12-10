@@ -163,6 +163,11 @@ describe('Get Agent History', () => {
     expect(out.message_count).toBe(0);
   });
 
+  it('returns nothing for an unknown agent', async () => {
+    api().get('/v2/agents/nope/history').query(true).reply(404, { error: { code: 'agent_not_found', message: "No agent 'nope'" } });
+    expect(await appTester(perform, bundle({ agent: 'nope' }))).toEqual([]);
+  });
+
   it('clamps the limit to 100', async () => {
     api().get('/v2/agents/a/history').query({ before: 'latest', limit: '100' }).reply(200, { messages: [], compaction: null, nextAfter: 0 });
     const [out]: any = await appTester(perform, bundle({ agent: 'a', limit: '5000' }));

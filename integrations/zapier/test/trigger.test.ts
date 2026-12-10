@@ -62,6 +62,23 @@ describe('Run Completed (REST hook)', () => {
     expect(other).toEqual([]);
   });
 
+  it('perform maps a run started with an actor (no usage, context left out)', async () => {
+    const actorEnvelope = {
+      ...runCompletedEnvelope,
+      id: 'evt_actor',
+      data: { agentId: 'agt_3f9c2a71', agentKey: 'support-triage', runId: 'run_a1', actor: 'user_42', context: { plan: 'pro' }, text: 'ok' },
+    };
+    const [out]: any = await appTester(op.perform, bundle({}, { cleanedRequest: actorEnvelope }));
+    expect(out).toMatchObject({ id: 'evt_actor', actor: 'user_42', text: 'ok', cost_usd: null, input_tokens: null, output_tokens: null });
+    expect(JSON.stringify(out)).not.toContain('pro');
+  });
+
+  it('unsubscribe without a stored webhook id calls nothing', async () => {
+    nock.disableNetConnect();
+    expect(await appTester(op.performUnsubscribe, bundle({}, { subscribeData: {} }))).toEqual({ deleted: false });
+    nock.enableNetConnect();
+  });
+
   it('perform ignores other event types', async () => {
     const out = await appTester(op.perform, bundle({}, { cleanedRequest: { ...runCompletedEnvelope, type: 'webhook.test', data: { webhookId: 'wh_1' } } }));
     expect(out).toEqual([]);
@@ -85,6 +102,22 @@ describe('Run Completed (REST hook)', () => {
     // The same fields as a live delivery, so mapped steps work with both.
     const live: any = await appTester(op.perform, bundle({}, { cleanedRequest: runCompletedEnvelope }));
     expect(Object.keys(out[0]).sort()).toEqual(Object.keys(live[0]).sort());
+  });
+
+  it('performList skips a run that is gone (404)', async () => {
+    api()
+      .get('/v2/agents')
+      .query({ limit: '20', order: 'recent' })
+      .reply(200, {
+        agents: [
+          { id: 'agt_1', key: 'one', latestRun: { id: 'run_gone', status: 'completed', at: 1765303502000 } },
+          { id: 'agt_3f9c2a71', key: 'support-triage', latestRun: { id: 'run_5b7a90de', status: 'completed', at: 1765303502000 } },
+        ],
+      });
+    api().get('/v2/agents/agt_1/runs/run_gone').reply(404, { error: { code: 'run_not_found', message: 'Run not found' } });
+    api().get('/v2/agents/agt_3f9c2a71/runs/run_5b7a90de').reply(200, completedRun);
+    const out: any = await appTester(op.performList, bundle({}));
+    expect(out.map((r: any) => r.id)).toEqual(['run_5b7a90de']);
   });
 
   it("performList with an agent reads that agent's runs", async () => {
