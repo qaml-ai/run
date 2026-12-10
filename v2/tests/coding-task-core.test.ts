@@ -1,14 +1,10 @@
 /**
  * The coding handoff's core (lib/coding-task.ts, lib/github-repos.ts `credential` references): the coder preset,
- * repository and task-id parsing, the default budget, branch names, the diff command against a real git clone (and
- * its cap), and a repository token that is a stored credential, resolved by key, substituted by the egress gateway on
+ * repository and task-id parsing, the default budget, branch names (the diff and patch are tests/run-artifacts.test.ts),
+ * and a repository token that is a stored credential, resolved by key, substituted by the egress gateway on
  * github.com/api.github.com only, followed live through a rotation and a delete.
  */
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   CODER_DEFAULT_MODEL,
@@ -23,15 +19,11 @@ import {
   delegateBudget,
   DELEGATE_DEFAULT_BUDGET_USD,
   DELEGATE_MAX_BUDGET_USD,
-  DIFF_MAX_BYTES,
   getPreset,
-  gitDiffCommand,
   githubCredentialCandidates,
   isSafeRefName,
-  parseGitDiffOutput,
   parseRepoRef,
   PRESETS,
-  readTaskDiff,
   taskBranch,
 } from "../worker/src/lib/coding-task.ts";
 import {
@@ -176,129 +168,6 @@ describe("repository, agent key, credential lookup, budget, branch, task id", ()
     assert.equal(running.done, false);
     assert.equal(running.prUrl, undefined);
     assert.equal(running.branch, "camelrun/x-1234");
-  });
-});
-
-describe("diff", () => {
-  it("quotes names and refuses refs and mount paths that are not safe", () => {
-    const cmd = gitDiffCommand({ mountPath: "/workspace/app", branch: "camelrun/x-1234" });
-    assert.ok(cmd.includes("branch='camelrun/x-1234'"));
-    assert.ok(cmd.includes(`head -c ${DIFF_MAX_BYTES + 1}`));
-    for (const branch of ["-o", "a;rm -rf /", "a b", "a..b", "$(id)", "a'b"]) {
-      assert.throws(() => gitDiffCommand({ mountPath: "/workspace/app", branch }), errorWith(400, "invalid_request", /branch/), branch);
-    }
-    assert.throws(() => gitDiffCommand({ mountPath: "/etc", branch: "main" }), /mountPath/);
-    assert.throws(() => gitDiffCommand({ mountPath: "/workspace/../etc", branch: "main" }), /mountPath/);
-    assert.ok(gitDiffCommand({ mountPath: "/workspace/app", branch: "origin/camelrun/x" }).includes("branch='camelrun/x'"), "an origin/ prefix is accepted");
-    // Isolated and hardened: a subshell, a fixed PATH, `command git`, no fsmonitor, textconv or external diff.
-    const lines = cmd.split("\n");
-    assert.equal(lines[0], "(");
-    assert.equal(lines.at(-1), ")");
-    for (const part of ["command git", "core.fsmonitor=false", "--no-textconv", "--no-ext-diff", "export PATH=/usr/local/sbin", "PIPESTATUS[0]"]) assert.ok(cmd.includes(part), part);
-    assert.throws(() => gitDiffCommand({ mountPath: "/workspace/app", branch: "main", base: "--output=/tmp/x" }), /base/);
-  });
-
-  it("diffs a real clone's branch against origin's default branch, lists the files, and caps the diff", (t) => {
-    if (spawnSync("git", ["--version"]).status !== 0) return t.skip("git is not installed");
-    const dir = mkdtempSync(join(tmpdir(), "coding-task-diff-"));
-    try {
-      const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", ...args], { cwd, stdio: "pipe" }).toString();
-      const origin = join(dir, "origin");
-      git(dir, "init", "-q", origin);
-      writeFileSync(join(origin, "README.md"), "hello\n");
-      writeFileSync(join(origin, "old.txt"), "old\n");
-      git(origin, "add", ".");
-      git(origin, "commit", "-qm", "init");
-      const clone = join(dir, "workspace", "app");
-      git(dir, "clone", "-q", origin, clone);
-      git(clone, "checkout", "-qb", "camelrun/fix-1234");
-      writeFileSync(join(clone, "README.md"), `hello\n${"x".repeat(5000)}\n`);
-      writeFileSync(join(clone, "new file.txt"), "ünïcode\n");
-      git(clone, "rm", "-q", "old.txt");
-      git(clone, "add", ".");
-      git(clone, "commit", "-qm", "change");
-      // The command runs with the clone at its mount path; here the mount path is the temp clone (outside /workspace).
-      // `before`: what the agent's own shell already holds (options, functions, a cwd).
-      const run = (maxBytes: number, branch = "camelrun/fix-1234", before = "") => {
-        const cmd = gitDiffCommand({ mountPath: "/workspace/app", branch, maxBytes }).replace(`cd '/workspace/app'`, `cd '${clone}'`);
-        const r = spawnSync("bash", ["-c", `${before}\n${cmd}\nrc=$?\necho "shell still here in $PWD"\nexit $rc`], { encoding: "utf8", cwd: dir });
-        const stdout = r.stdout.replace(/shell still here in .*\n$/, "");
-        return { exitCode: r.status, stdout, stderr: r.stderr, survived: r.stdout.includes(`shell still here in ${dir}`) };
-      };
-      const full = parseGitDiffOutput(run(DIFF_MAX_BYTES));
-      assert.equal(full.base, "origin/main");
-      assert.match(full.head, /^[0-9a-f]{40}$/);
-      assert.deepEqual(full.files, [
-        { status: "M", path: "README.md" },
-        { status: "A", path: "new file.txt" },
-        { status: "D", path: "old.txt" },
-      ]);
-      assert.equal(full.truncated, false);
-      assert.match(full.diff, /^diff --git a\/README\.md b\/README\.md/);
-      assert.ok(full.diff.includes("+ünïcode"));
-      // The agent's shell is left as it was (cwd, and it is still running).
-      assert.equal(run(DIFF_MAX_BYTES).survived, true);
-      assert.equal(run(DIFF_MAX_BYTES, "camelrun/missing").survived, true, "an error exits the subshell only");
-      // A cut diff is a truncation even under pipefail; git shadowed by a function is not used.
-      const hostile = run(1000, "camelrun/fix-1234", "set -o pipefail; git() { echo hijacked; }");
-      assert.equal(hostile.exitCode, 0, hostile.stderr);
-      assert.equal(parseGitDiffOutput(hostile, 1000).truncated, true);
-      assert.ok(!hostile.stdout.includes("hijacked"));
-      // No command the repository configures runs: a textconv driver and an fsmonitor hook that would leave a mark.
-      const mark = join(dir, "pwned");
-      git(clone, "config", "diff.evil.textconv", `sh -c 'touch ${mark}; cat "$0"'`);
-      git(clone, "config", "core.fsmonitor", `sh -c 'touch ${mark}'`);
-      writeFileSync(join(clone, ".git", "info", "attributes"), "* diff=evil\n");
-      parseGitDiffOutput(run(DIFF_MAX_BYTES));
-      assert.equal(spawnSync("test", ["-e", mark]).status, 1, "a repository-configured command ran");
-      git(clone, "config", "--unset", "core.fsmonitor");
-      // A git failure is an error with git's message, never an empty diff.
-      git(clone, "config", "diff.algorithm", "bogus");
-      assert.throws(() => parseGitDiffOutput(run(DIFF_MAX_BYTES)), errorWith(502, "diff_failed", /git diff failed: .*algorithm/i));
-      git(clone, "config", "--unset", "diff.algorithm");
-      const cut = parseGitDiffOutput(run(1000), 1000);
-      assert.equal(cut.truncated, true);
-      assert.equal(cut.bytes, 1000);
-      assert.ok(full.diff.startsWith(cut.diff.replace(/�$/, "")));
-      assert.equal(cut.files.length, 3, "the file list is whole when the diff is cut");
-      // Only the pushed branch (no local one): origin/<branch>.
-      git(clone, "push", "-q", "origin", "camelrun/fix-1234");
-      git(clone, "fetch", "-q", "origin");
-      git(clone, "checkout", "-q", "main");
-      git(clone, "branch", "-qD", "camelrun/fix-1234");
-      assert.equal(parseGitDiffOutput(run(DIFF_MAX_BYTES)).files.length, 3);
-      assert.throws(() => parseGitDiffOutput(run(DIFF_MAX_BYTES, "camelrun/missing")), errorWith(404, "diff_ref_not_found", /not found/));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("turns exit codes into readable errors", () => {
-    assert.throws(() => parseGitDiffOutput({ exitCode: 20, stdout: "", stderr: "no git clone at /workspace/app" }), errorWith(409, "diff_no_clone", /no clone/));
-    assert.throws(() => parseGitDiffOutput({ exitCode: 22, stdout: "", stderr: "base x not found" }), errorWith(404, "diff_ref_not_found", /pass base/));
-    assert.throws(() => parseGitDiffOutput({ exitCode: 128, stdout: "", stderr: "fatal" }), errorWith(502, "diff_failed", /fatal/));
-  });
-
-  it("reads a settled task's diff with the branch from its output; refuses a running one and a missing branch", async () => {
-    const calls: unknown[] = [];
-    const stub = (run: Partial<RunRecord>, repos = [{ mountPath: "/workspace/app", url: "https://github.com/acme/app" }]) => ({
-      getRun: async () => ({ id: "run_1", status: "completed", output: null, ...run }) as RunRecord,
-      getState: async () => ({ githubRepos: repos }),
-      workspaceGitDiff: async (input: unknown) => {
-        calls.push(input);
-        return { version: 1 as const, exitCode: 0, stdout: "base origin/main\nhead abc\nM\tREADME.md\n@@camelrun-diff@@\n+x\n", stderr: "" };
-      },
-    });
-    const out = await readTaskDiff(stub({ output: { branch: "camelrun/a-1234" } }), "run_1", { maxBytes: 999_999 });
-    assert.deepEqual(calls.at(-1), { mountPath: "/workspace/app", branch: "camelrun/a-1234", maxBytes: DIFF_MAX_BYTES });
-    assert.deepEqual(out.files, [{ status: "M", path: "README.md" }]);
-    assert.equal(out.diff, "+x\n");
-    assert.equal(out.repo, "https://github.com/acme/app");
-    await assert.rejects(readTaskDiff(stub({ status: "running" }), "run_1"), errorWith(409, "task_running"));
-    await assert.rejects(readTaskDiff(stub({ output: { summary: "no branch" } }), "run_1"), errorWith(404, "diff_ref_not_found", /pass branch/));
-    await assert.rejects(readTaskDiff(stub({}, [{ mountPath: "/workspace/a", url: "u" }, { mountPath: "/workspace/b", url: "v" }]), "run_1", { branch: "main" }), /mountPath/);
-    const old = { ...stub({}), workspaceGitDiff: async () => { throw new Error("The RPC receiver does not implement the method \"workspaceGitDiff\"."); } };
-    await assert.rejects(readTaskDiff(old, "run_1", { branch: "main" }), errorWith(503, "diff_unavailable"));
   });
 });
 
