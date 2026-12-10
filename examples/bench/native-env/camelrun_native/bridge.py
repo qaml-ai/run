@@ -1639,6 +1639,7 @@ def wait_env(key: str, timeout: int = 1500, not_env: str | None = None) -> dict:
 WF_ATTEMPTS = 3              # tries per logical workflow call when the failure is transient (below)
 WF_BACKOFF_S = 10.0          # first backoff; doubles per retry, capped at WF_BACKOFF_MAX_S, with jitter
 WF_BACKOFF_MAX_S = 60.0
+POLL_INTERVAL_S = 8          # between polls of a detached job
 WORKFLOW_RETRIES: list[dict] = []   # each transient retry, reported in the job result ("retries")
 TRANSIENT_NET = (OSError, http.client.HTTPException)   # URLError, socket timeouts, resets, RemoteDisconnected
 
@@ -1662,60 +1663,88 @@ def transient(e: BaseException) -> bool:
 
 
 def backoff_s(retry: int) -> float:
-    """Exponential backoff with jitter for retry 1, 2, ...: 10 s, 20 s, 40 s (capped), each scaled by 0.5-1.0."""
+    """Exponential backoff with jitter for retry 1, 2, ...: 10 s, 20 s, 40 s, 60 s (capped), each scaled by 0.5-1.0."""
     return min(WF_BACKOFF_MAX_S, WF_BACKOFF_S * 2 ** (retry - 1)) * random.uniform(0.5, 1.0)
 
 
-def workflow(key: str, code: str, timeout: int = 1500, idempotency_key: str | None = None) -> dict:
-    """Starts a workflow and polls it until it leaves `running`. GET errors that are transient are polled through
-    (a GET is read-only); a POST error is raised (the caller retries it under the same `idempotency_key`, so a POST
-    whose answer was lost is never a second run). Raises WorkflowTimeout when `timeout` passes with the workflow
-    still running."""
-    body: dict = {"code": code, "wait": False}
-    if idempotency_key:
-        body["idempotencyKey"] = idempotency_key
-    r = call("POST", f"/v2/agents/{key}/workflows", body)
-    wid = r["workflowId"]
+def workflow(key: str, code: str, timeout: int = 1500, idempotency_key: str | None = None,
+             workflow_id: str | None = None) -> dict:
+    """Starts a workflow (POST) and polls it until it leaves `running`; with `workflow_id`, polls that workflow and
+    never POSTs (a retry of a workflow whose id is known). Transient GET errors are polled through (a GET is
+    read-only); a POST error is raised. The status is checked after every GET, so a workflow that finished on the last
+    GET is returned, never reported as a timeout. Raises WorkflowTimeout when `timeout` passes with it still running."""
     t0 = time.time()
-    while time.time() - t0 < timeout:
-        if r.get("status") != "running":
-            return r
+    if workflow_id:
+        wid, r = workflow_id, {"status": "running"}
+        try:
+            r = call("GET", f"/v2/agents/{key}/workflows/{wid}")
+        except Exception as e:  # noqa: BLE001
+            if not transient(e):
+                raise
+    else:
+        body: dict = {"code": code, "wait": False}
+        if idempotency_key:
+            body["idempotencyKey"] = idempotency_key
+        r = call("POST", f"/v2/agents/{key}/workflows", body)
+        wid = r["workflowId"]
+    while r.get("status") == "running":
+        if time.time() - t0 >= timeout:
+            raise WorkflowTimeout(wid, time.time() - t0)
         time.sleep(2)
         try:
             r = call("GET", f"/v2/agents/{key}/workflows/{wid}")
         except Exception as e:  # noqa: BLE001
-            if transient(e):
-                continue
-            raise
-    raise WorkflowTimeout(wid, time.time() - t0)
+            if not transient(e):
+                raise
+    return r
 
 
-def note_retry(what: str, attempt: int, e: BaseException, wid: str | None, of: int | str = WF_ATTEMPTS) -> None:
-    """Logs a transient failure (stderr and WORKFLOW_RETRIES) and sleeps the backoff before the next attempt."""
+def find_workflow(key: str, idempotency_key: str) -> str | None:
+    """The id of the newest workflow started under `idempotency_key` (its scope is `wf:<key>`), or None."""
+    listed = call("GET", f"/v2/agents/{key}/workflows?limit=50")
+    for w in listed.get("workflows") or []:
+        if w.get("scope") == f"wf:{idempotency_key}":
+            return w.get("workflowId")
+    return None
+
+
+def note_retry(what: str, attempt: int, e: BaseException, wid: str | None, of: str = f"{WF_ATTEMPTS}",
+               max_wait: float | None = None) -> None:
+    """Logs a transient failure (stderr and WORKFLOW_RETRIES) and sleeps the backoff (at most `max_wait`)."""
     wait = backoff_s(attempt)
+    if max_wait is not None:
+        wait = max(0.0, min(wait, max_wait))
     rec = {"what": what[:120], "attempt": attempt, "of": of, "error": f"{type(e).__name__}: {e}"[:300],
            "workflowId": getattr(e, "workflow_id", None) or wid, "backoff_s": round(wait, 1), "at": round(time.time(), 1)}
     WORKFLOW_RETRIES.append(rec)
-    print(f"[bridge] transient {rec['error']} on {rec['what']!r}: retry {attempt + 1}/{of} in {wait:.0f}s",
-          file=sys.stderr, flush=True)
+    print(f"[bridge] transient {rec['error']} on {rec['what']!r} (workflow {rec['workflowId']}): attempt {attempt + 1} "
+          f"of {of} in {wait:.0f}s", file=sys.stderr, flush=True)
     time.sleep(wait)
 
 
-def _bash_short(key: str, command: str, timeout_s: int, attempts: int = WF_ATTEMPTS, idem: str | None = None) -> dict:
-    """One wf.bash call. Every call gets its own idempotency key, kept across its retries: while the first workflow
-    still runs, a retry attaches to it (the same workflow, polled again); after it finished, the retry's wf.bash
-    returns the step's cached result from that key's scope instead of running the command again. So a retry never
-    runs a command twice, and only transient failures (transient()) are retried, at most WF_ATTEMPTS times."""
-    idem = idem or f"cr-bash-{uuid.uuid4().hex}"
+def _bash_short(key: str, command: str, timeout_s: int, attempts: int = WF_ATTEMPTS, state: dict | None = None) -> dict:
+    """One wf.bash call, retried only on transient failures (transient()), at most `attempts` times, never run twice:
+    - once the workflow's id is known (from the POST, or a WorkflowTimeout), a retry only polls that same workflow
+      (GET), so one that finished meanwhile, `completed` or `failed`, is returned as it is;
+    - a POST that failed may still have started one: the retry first looks it up by its idempotency key, and POSTs
+      again (same key) only when there is none. While a workflow runs under that key, the API returns it instead of
+      starting another.
+    `state` ({"idem", "wid"}) carries the call across invocations (bash()'s polls of one job); it is updated in place."""
+    st = state if state is not None else {}
+    st.setdefault("idem", f"cr-bash-{uuid.uuid4().hex}")
     code = f"const r = await wf.bash({json.dumps(command)}, {json.dumps({'timeoutSeconds': timeout_s})}); return r;"
     for attempt in range(1, attempts + 1):
         try:
-            r = workflow(key, code, timeout_s + 60, idempotency_key=idem)
+            if not st.get("wid") and st.get("posted"):
+                st["wid"] = find_workflow(key, st["idem"])
+            st["posted"] = True
+            r = workflow(key, code, timeout_s + 60, idempotency_key=st["idem"], workflow_id=st.get("wid"))
             break
         except Exception as e:  # noqa: BLE001
+            st["wid"] = getattr(e, "workflow_id", None) or st.get("wid")
             if not transient(e) or attempt == attempts:
                 raise
-            note_retry(command.split("\n", 1)[0], attempt, e, None)
+            note_retry(command.split("\n", 1)[0], attempt, e, st.get("wid"))
     res = r.get("result") or {}
     return {"status": r.get("status"), "error": r.get("error"), "exitCode": res.get("exitCode"), "stdout": res.get("stdout", ""), "stderr": res.get("stderr", "")}
 
@@ -1728,40 +1757,45 @@ def verifier_step(i: int, step: dict) -> str:
 
 
 def bash(key: str, command: str, timeout_s: int = 1170) -> dict:
-    """Runs a command in the agent's sandbox. A workflow step is cut at 120 s by the platform whatever `timeoutSeconds`
-    says (measured), so anything longer runs detached in the VM and is polled with short calls (which also keep the VM
-    from idling out)."""
+    """Runs a command in the agent's sandbox. Up to 90 s it is one wf.bash; anything longer runs detached in the VM
+    (one wf.bash may take up to 1,170 s, but the bridge's 3,600 s steps cannot) and is polled with short calls, which
+    also keep the VM from idling out."""
     if timeout_s <= 90:
         return _bash_short(key, command, timeout_s)
     job = f"/tmp/cr-job-{int(time.time() * 1000) % 10**9}-{uuid.uuid4().hex[:6]}"
-    # `mkdir {job}/launched` is atomic: the job starts at most once for this directory, whatever happens to the call
-    # that starts it (the start and each poll are retried by _bash_short only on transient failures).
-    start = (f"mkdir -p {job} && if mkdir {job}/launched 2>/dev/null; then echo {b64(command.encode())} | base64 -d > {job}/cmd.sh && "
-             f"(setsid nohup bash -c 'bash {job}/cmd.sh > {job}/out 2>&1; echo $? > {job}/exit' > /dev/null 2>&1 < /dev/null &) ; fi; echo started")
+    # `mkdir {job}/launched` is atomic: the job starts at most once for this directory. The group's status is
+    # mkdir/base64's: a failure there fails the start (exit != 0) instead of printing `started`; a start that finds the
+    # job already launched still says `started`. The exit status goes through exit.tmp, so a poll never reads it half
+    # written.
+    start = (f"mkdir -p {job} && {{ if mkdir {job}/launched 2>/dev/null; then echo {b64(command.encode())} | base64 -d > {job}/cmd.sh && "
+             f"(setsid nohup bash -c 'bash {job}/cmd.sh > {job}/out 2>&1; echo $? > {job}/exit.tmp && mv {job}/exit.tmp {job}/exit' "
+             f"> /dev/null 2>&1 < /dev/null &) ; fi; }} && echo started")
     r = _bash_short(key, start, 60)
     if r["exitCode"] != 0:
         return r
     # A poll only reads the job's files, so a poll that failed transiently (still running when we stopped waiting, a
-    # 5xx, a dropped connection) is simply polled again, with backoff, until the command's own timeout: a slow poll
-    # never fails the command, and the command never runs twice. The next poll keeps the failed poll's idempotency
-    # key, so it attaches to that poll's workflow if it still runs (one poll at a time, never a queue of them) or gets
-    # its result if it finished. A poll's wf.bash can be slow when the job writes much to the workspace: each wf.bash
-    # checkpoints the workspace after its command, the job's files included.
+    # 5xx, a dropped connection) is polled again, with backoff, until the command's own timeout: a slow poll never
+    # fails the command, and the command never runs twice. The retry keeps the failed poll's workflow (one poll at a
+    # time, never a queue of them). A poll's wf.bash can be slow when the job writes much to the workspace: each
+    # wf.bash checkpoints the workspace after its command, the job's files included (takens: 204 s and 234 s).
     t0 = time.time()
-    poll_key, fails = None, 0
-    poll = f"cat {job}/exit 2>/dev/null && echo @@ && cat {job}/out"
+    poll, fails, wait = f"cat {job}/exit 2>/dev/null && echo @@ && cat {job}/out", 0, POLL_INTERVAL_S
+    st: dict = {}
     while time.time() - t0 < timeout_s:
-        time.sleep(8)
-        poll_key = poll_key or f"cr-poll-{uuid.uuid4().hex}"
+        time.sleep(wait)
         try:
-            p = _bash_short(key, poll, 60, attempts=1, idem=poll_key)
+            p = _bash_short(key, poll, 60, attempts=1, state=st)
         except Exception as e:  # noqa: BLE001
             if not transient(e):
                 raise
+            left = timeout_s - (time.time() - t0)
+            if left <= 0:
+                break
             fails += 1
-            note_retry(f"poll {job}", fails, e, None, of="command timeout")
+            note_retry(f"poll {job}", fails, e, st.get("wid"), of="until the command timeout", max_wait=left)
+            wait = 0
             continue
-        poll_key, fails = None, 0
+        st, fails, wait = {}, 0, POLL_INTERVAL_S
         if p["exitCode"] == 0 and p["stdout"].strip():
             code, _, out = p["stdout"].partition("@@\n")
             return {"status": "completed", "error": None, "exitCode": int(code.strip() or 1), "stdout": out, "stderr": ""}

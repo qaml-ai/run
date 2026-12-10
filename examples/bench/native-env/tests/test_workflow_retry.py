@@ -39,8 +39,12 @@ class FakeTime:
 
 
 class FakeApi:
-    """Workflows that finish `run_s` seconds of fake time after they start, with `result` (a wf.bash answer).
-    `post_errors` / `get_errors`: exceptions raised by the next POSTs / GETs, in order."""
+    """The v2 workflow API as the bridge sees it, on a fake clock. A workflow finishes `run_s` seconds after it
+    starts, with `status` / `result` / `error`. Under an idempotency key, as the server does: a POST while a workflow
+    runs under the key returns that workflow; after one `completed`, a new POST is a new workflow whose wf.bash replays
+    the step cache (the command does not run again); after one `failed`, the cache was cleared and it runs again.
+    `post_errors` / `get_errors`: exceptions raised by the next POSTs / GETs; `lost_posts`: POSTs that start their
+    workflow but whose answer is lost (raise a 502 after)."""
 
     def __init__(self, clock: FakeTime, run_s: float = 5, result=None, status: str = "completed", error=None):
         self.clock = clock
@@ -50,20 +54,24 @@ class FakeApi:
         self.error = error
         self.post_errors: list[BaseException] = []
         self.get_errors: list[BaseException] = []
+        self.lost_posts = 0
         self.posts: list[dict] = []
-        self.workflows: dict[str, dict] = {}   # id -> {key, code, done_at}
-        self.started: list[str] = []          # ids of workflows really started (a command run)
+        self.gets: list[str] = []
+        self.workflows: dict[str, dict] = {}   # id -> {key, code, done_at, replay}
+        self.started: list[str] = []          # ids of workflows whose command really ran
         self.results_for: dict[str, object] = {}   # code substring -> result (bash() polls)
 
     def record(self, wid: str) -> dict:
         w = self.workflows[wid]
         if self.clock.now < w["done_at"]:
-            return {"workflowId": wid, "status": "running", "result": None, "error": None}
+            return {"workflowId": wid, "scope": f"wf:{w['key']}", "status": "running", "result": None, "error": None}
+        if w.get("replay"):
+            return {"workflowId": wid, "scope": f"wf:{w['key']}", "status": "completed", "result": w["replay"], "error": None}
         result = self.result
         for needle, res in self.results_for.items():
             if needle in w["code"]:
                 result = res
-        return {"workflowId": wid, "status": self.status, "result": result, "error": self.error}
+        return {"workflowId": wid, "scope": f"wf:{w['key']}", "status": self.status, "result": result, "error": self.error}
 
     def __call__(self, method: str, path: str, body=None, timeout: float = 900):
         if method == "POST" and path.endswith("/workflows"):
@@ -71,15 +79,27 @@ class FakeApi:
             if self.post_errors:
                 raise self.post_errors.pop(0)
             k = body.get("idempotencyKey")
+            replay = None
             for wid, w in self.workflows.items():
-                if k and w["key"] == k and self.clock.now < w["done_at"]:
-                    return self.record(wid)   # the running workflow under this key, not a second one
+                if k and w["key"] == k:
+                    rec = self.record(wid)
+                    if rec["status"] == "running":
+                        return rec   # the running workflow under this key, not a second one
+                    if rec["status"] == "completed":
+                        replay = rec["result"]   # the step cache answers; the command does not run again
             wid = f"wf_{len(self.workflows) + 1}"
-            self.workflows[wid] = {"key": k, "code": body["code"], "done_at": self.clock.now + self.run_s}
-            self.started.append(wid)
+            self.workflows[wid] = {"key": k, "code": body["code"], "done_at": self.clock.now + (0 if replay else self.run_s), "replay": replay}
+            if not replay:
+                self.started.append(wid)
+            if self.lost_posts:
+                self.lost_posts -= 1
+                raise ApiError(502, "bad gateway (the workflow started)")
             return self.record(wid)
-        m = re.match(r"^/v2/agents/[^/]+/workflows/([^/]+)$", path)
+        if method == "GET" and re.match(r"^/v2/agents/[^/]+/workflows\?", path):
+            return {"workflows": [self.record(wid) for wid in reversed(list(self.workflows))]}
+        m = re.match(r"^/v2/agents/[^/]+/workflows/([^/?]+)$", path)
         if method == "GET" and m:
+            self.gets.append(m.group(1))
             if self.get_errors:
                 raise self.get_errors.pop(0)
             return self.record(m.group(1))
@@ -124,15 +144,14 @@ class TestWorkflowRetry(RetryCase):
         self.assertEqual(r["status"], "completed")
         self.assertEqual(r["exitCode"], 0)
         self.assertEqual(api.started, ["wf_1"])
-        self.assertEqual(len(api.posts), 2)
-        self.assertEqual(api.posts[0]["idempotencyKey"], api.posts[1]["idempotencyKey"])
+        self.assertEqual(len(api.posts), 1, "a workflow whose id is known is never POSTed again")
         self.assertEqual(len(B.WORKFLOW_RETRIES), 1)
         rec = B.WORKFLOW_RETRIES[0]
         self.assertEqual(rec["workflowId"], "wf_1")
         self.assertEqual(rec["attempt"], 1)
         self.assertIn("WorkflowTimeout", rec["error"])
         self.assertIn(10.0, self.clock.sleeps)   # the first backoff
-        self.assertIn("retry 2/3", sys.stderr.getvalue())
+        self.assertIn("attempt 2 of 3", sys.stderr.getvalue())
 
     def test_workflow_running_forever_gives_up_after_three_attempts(self):
         api = self.api(run_s=10**9)
@@ -140,8 +159,9 @@ class TestWorkflowRetry(RetryCase):
             B._bash_short("agent", "echo stuck", 60)
         self.assertEqual(cm.exception.workflow_id, "wf_1")
         self.assertEqual(api.started, ["wf_1"])
-        self.assertEqual(len(api.posts), 3)
+        self.assertEqual(len(api.posts), 1)
         self.assertEqual([r["attempt"] for r in B.WORKFLOW_RETRIES], [1, 2])
+        self.assertEqual({r["workflowId"] for r in B.WORKFLOW_RETRIES}, {"wf_1"})
         self.assertEqual([r["backoff_s"] for r in B.WORKFLOW_RETRIES], [10.0, 20.0])
         self.assertIsInstance(cm.exception, TimeoutError)   # callers catching TimeoutError still do
 
@@ -197,6 +217,35 @@ class TestWorkflowRetry(RetryCase):
         self.assertEqual(len(api.posts), 1)
         self.assertEqual(B.WORKFLOW_RETRIES, [])
 
+    def test_workflow_that_fails_during_backoff_is_returned_not_rerun(self):
+        # Gemini #3: wf_1 outlives the client's wait, then fails in-process during the backoff (the server clears its
+        # step cache). The retry polls wf_1 and returns its failure; a second POST would have run the command again.
+        err = {"code": "workflow_failed", "message": "Bash command failed"}
+        api = self.api(run_s=125, status="failed", result={}, error=err)
+        r = B._bash_short("agent", "apt-get install -y foo", 60)
+        self.assertEqual(r["status"], "failed")
+        self.assertEqual(r["error"], err)
+        self.assertEqual(api.started, ["wf_1"])
+        self.assertEqual(len(api.posts), 1)
+        self.assertEqual(len(B.WORKFLOW_RETRIES), 1)
+
+    def test_lost_post_answer_is_found_by_key_not_posted_again(self):
+        # The POST started wf_1 but its answer was lost (502): the retry finds wf_1 by its idempotency key.
+        api = self.api(run_s=5)
+        api.lost_posts = 1
+        r = B._bash_short("agent", "echo ok", 60)
+        self.assertEqual(r["exitCode"], 0)
+        self.assertEqual(len(api.posts), 1)
+        self.assertEqual(api.started, ["wf_1"])
+        self.assertIn("wf_1", api.gets)
+
+    def test_completed_on_the_last_get_is_returned_not_a_timeout(self):
+        # Gemini #7: the GET that sees `completed` lands exactly at the deadline.
+        api = self.api(run_s=10)
+        r = B.workflow("agent", "return 1;", 10)
+        self.assertEqual(r["status"], "completed")
+        self.assertEqual(len(api.posts), 1)
+
     def test_workflow_alone_never_reposts(self):
         api = self.api()
         api.post_errors = [ApiError(502, "bad gateway")]
@@ -228,12 +277,11 @@ class TestLongBashRetry(RetryCase):
         starts = [p for p in api.posts if "echo started" in p["code"]]
         self.assertEqual(len(starts), 1)
         self.assertIn("/launched 2>/dev/null; then", starts[0]["code"])
-        # the hung poll was re-POSTed under its own key (attached to the running workflow), on the same job dir
-        self.assertEqual(len(polls), 2)
-        self.assertEqual(polls[0]["idempotencyKey"], polls[1]["idempotencyKey"])
-        self.assertEqual(polls[0]["code"], polls[1]["code"])
+        # the hung poll's own workflow was polled again (GET), never a second poll workflow behind it
+        self.assertEqual(len(polls), 1)
         self.assertEqual(len(api.workflows), 2)   # one start, one poll workflow
         self.assertEqual(len(B.WORKFLOW_RETRIES), 1)
+        self.assertEqual(B.WORKFLOW_RETRIES[0]["workflowId"], "wf_2")
 
     def poll_api(self, fail_polls: int, error: BaseException | None = None) -> tuple[FakeApi, list]:
         """The first `fail_polls` poll POSTs fail with `error` (a 503 by default); the job's exit is then readable."""
@@ -264,7 +312,7 @@ class TestLongBashRetry(RetryCase):
         self.assertEqual(len({p["idempotencyKey"] for p in polls}), 1)   # the same poll, attached again
         self.assertEqual([r["attempt"] for r in B.WORKFLOW_RETRIES], [1, 2, 3, 4, 5, 6])
         self.assertEqual(max(r["backoff_s"] for r in B.WORKFLOW_RETRIES), B.WF_BACKOFF_MAX_S)
-        self.assertTrue(all(r["of"] == "command timeout" for r in B.WORKFLOW_RETRIES))
+        self.assertTrue(all(r["of"] == "until the command timeout" for r in B.WORKFLOW_RETRIES))
 
     def test_polls_failing_until_the_command_timeout_return_a_timeout(self):
         api, polls = self.poll_api(fail_polls=10**6, error=urllib.error.URLError("down"))
@@ -273,7 +321,12 @@ class TestLongBashRetry(RetryCase):
         self.assertEqual(r["status"], "failed")
         self.assertEqual(r["error"]["code"], "timeout")
         self.assertIsNone(r["exitCode"])
-        self.assertLess(self.clock.now - t0, 600 + 200)   # bounded by the command's timeout (+ the last backoff)
+        self.assertLess(self.clock.now - t0, 600 + 130)   # the timeout, the last poll's wait and the pkill
+        # no retry is logged (or slept) past the command's timeout, which counts from the end of the start call
+        started = next(w["done_at"] for w in api.workflows.values() if "echo started" in w["code"])
+        # (the client sees the start finish on its next GET, at most 2 s after it did)
+        self.assertTrue(all(r["at"] - started < 602 for r in B.WORKFLOW_RETRIES))
+        self.assertLessEqual(max(r["at"] + r["backoff_s"] for r in B.WORKFLOW_RETRIES) - started, 602.2)
         self.assertEqual(len([p for p in api.posts if "echo started" in p["code"]]), 1)
         self.assertTrue(any("pkill" in p["code"] for p in api.posts))
 
@@ -282,6 +335,26 @@ class TestLongBashRetry(RetryCase):
         with self.assertRaises(ApiError):
             B.bash("agent", "make all", 600)
         self.assertEqual(B.WORKFLOW_RETRIES, [])
+
+    def start_command(self, command: str) -> str:
+        captured = {}
+
+        def fake_short(key, cmd, timeout_s):
+            captured.setdefault("start", cmd)
+            return {"status": "completed", "error": None, "exitCode": 1, "stdout": "", "stderr": ""}
+
+        with mock.patch.object(B, "_bash_short", fake_short):
+            B.bash("agent", command, 600)
+        return captured["start"]
+
+    def test_start_fails_when_the_job_dir_cannot_be_made(self):
+        # Gemini #6: a mkdir/base64 failure fails the start instead of printing `started`
+        start = self.start_command("echo hi")
+        m = re.search(r"/tmp/cr-job-[0-9a-f-]+", start)
+        bad = start.replace(m.group(0), "/proc/cr-no-such-dir/job")
+        p = subprocess.run(["bash", "-c", bad], capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn("started", p.stdout)
 
     def test_start_command_launches_once_when_run_twice(self):
         # A start retried after its first call did run must not start the job again (mkdir {job}/launched).
