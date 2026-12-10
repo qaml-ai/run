@@ -1,18 +1,18 @@
 {
   "tolerance": 0.1,
-  "measuredAt": "2026-12-08",
-  "commit": "c934fc1e3",
+  "measuredAt": "2026-12-10",
+  "commit": "bc34db3a1",
   "workers": {
     "worker": {
       "config": "worker/wrangler.production.jsonc",
-      "rawKiB": 5438.02,
-      "gzipKiB": 1500.87,
+      "rawKiB": 5931.4,
+      "gzipKiB": 1652.31,
       "ceilingGzipKiB": 3072
     },
     "ingress": {
       "config": "ingress/wrangler.jsonc",
-      "rawKiB": 77.18,
-      "gzipKiB": 24.37,
+      "rawKiB": 81.59,
+      "gzipKiB": 25.45,
       "ceilingGzipKiB": 1024
     },
     "ops-mcp": {
