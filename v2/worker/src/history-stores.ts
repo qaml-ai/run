@@ -408,3 +408,47 @@ export async function readHistoryStoreAgent(
     text,
   };
 }
+
+// ---- shared REST / MCP projections & route helpers ----
+
+export function formatHistoryStore(s: CoreHistoryStore): Json {
+  return {
+    id: s.id,
+    name: s.name,
+    description: s.description,
+    metadata: s.metadata,
+    createdAt: s.createdAt,
+    updatedAt: s.updatedAt,
+  };
+}
+
+export function formatHistoryMember(m: CoreHistoryMember): Json {
+  return {
+    storeId: m.storeId,
+    agentId: m.agentId,
+    agentKey: m.agentKey,
+    ...(m.externalId ? { externalId: m.externalId } : {}),
+    attachedAt: m.attachedAt,
+  };
+}
+
+export async function attachAgentRefToHistoryStore(
+  ctx: HistoryCtx,
+  storeId: string,
+  input: { agentId?: unknown; agentKey?: unknown; externalId?: unknown },
+): Promise<CoreHistoryMember> {
+  const ref =
+    typeof input.agentId === "string" && input.agentId.trim()
+      ? input.agentId.trim()
+      : typeof input.agentKey === "string" && input.agentKey.trim()
+        ? input.agentKey.trim()
+        : "";
+  if (!ref) throw new ApiError(400, "invalid_request", "'agentId' or 'agentKey' is required");
+  const resolved = await ctx.tenant.resolveAgent(ref);
+  if (!resolved) throw new ApiError(404, "agent_not_found", `No agent '${ref}'`);
+  return attachAgentToHistoryStore(ctx, storeId, {
+    agentId: resolved.id,
+    agentKey: resolved.key,
+    ...(typeof input.externalId === "string" && input.externalId.trim() ? { externalId: input.externalId.trim() } : {}),
+  });
+}

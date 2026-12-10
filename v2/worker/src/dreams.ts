@@ -559,3 +559,79 @@ export async function listDreams(ctx: DreamCtx, q: ListDreamsQuery): Promise<{ d
   }
   return { dreams, next };
 }
+
+// ---- shared REST / MCP input parsing & projections ----
+
+export function formatDream(d: CoreDreamJob): Record<string, unknown> {
+  return {
+    id: d.id,
+    status: d.status,
+    trigger: d.trigger,
+    agentId: d.agentId,
+    inputs: d.inputs,
+    targetStoreId: d.targetStoreId,
+    model: d.model,
+    instructions: d.instructions,
+    budgetUsd: d.budgetUsd,
+    branchRef: d.branchRef,
+    baseCommit: d.baseCommit,
+    dreamHead: d.dreamHead,
+    mergeCommit: d.mergeCommit,
+    chunks: d.chunks,
+    remaining: Boolean(d.remaining),
+    unprocessedChunks: d.unprocessedChunks ?? 0,
+    unreadSessions: d.unreadSessions ?? 0,
+    unreadNotes: d.unreadNotes ?? 0,
+    stopReason: d.stopReason ?? null,
+    consolidatedThrough: d.consolidatedThrough,
+    usage: d.usage,
+    error: d.error,
+    archivedAt: d.archivedAt,
+    createdAt: d.createdAt,
+    updatedAt: d.updatedAt,
+    endedAt: d.endedAt,
+  };
+}
+
+export function parseDreamInputs(raw: unknown): DreamInput[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new ApiError(400, "invalid_request", "'inputs' must be a non-empty array");
+  }
+  const out: DreamInput[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new ApiError(400, "invalid_request", "Each entry in 'inputs' must be an object");
+    }
+    const o = item as Record<string, unknown>;
+    if (o.type === "memory_store") {
+      if (typeof o.memoryStoreId !== "string" || !o.memoryStoreId.trim()) {
+        throw new ApiError(400, "invalid_request", "memory_store input requires 'memoryStoreId'");
+      }
+      out.push({ type: "memory_store", memoryStoreId: o.memoryStoreId.trim() });
+    } else if (o.type === "sessions") {
+      if (!Array.isArray(o.agentIds) || o.agentIds.length === 0) {
+        throw new ApiError(400, "invalid_request", "sessions input requires a non-empty 'agentIds' array");
+      }
+      const agentIds = (o.agentIds as unknown[]).map((a) => {
+        if (typeof a !== "string" || !a.trim()) {
+          throw new ApiError(400, "invalid_request", "sessions.agentIds must contain non-empty strings");
+        }
+        return a.trim();
+      });
+      out.push({ type: "sessions", agentIds });
+    } else if (o.type === "agent") {
+      if (typeof o.agentId !== "string" || !o.agentId.trim()) {
+        throw new ApiError(400, "invalid_request", "agent input requires 'agentId'");
+      }
+      out.push({ type: "sessions", agentIds: [o.agentId.trim()] });
+    } else if (o.type === "history_store") {
+      if (typeof o.historyStoreId !== "string" || !o.historyStoreId.trim()) {
+        throw new ApiError(400, "invalid_request", "history_store input requires 'historyStoreId'");
+      }
+      out.push({ type: "history_store", historyStoreId: o.historyStoreId.trim() });
+    } else {
+      throw new ApiError(400, "invalid_request", `Unsupported dream input type '${String(o.type)}'`);
+    }
+  }
+  return out;
+}

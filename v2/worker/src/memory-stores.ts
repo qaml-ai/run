@@ -24,7 +24,7 @@ import { normalizeRelPath } from "./camelfs/objects.ts";
 import { logEvent } from "./lib/reliable.ts";
 import { deniesWrite, normalizeWorkspaceAccess, type WorkspaceAccess } from "./lib/workspace-access.ts";
 import type { getTenantStub } from "./tenant-rpc.ts";
-import { ApiError, extractApiError, type Env } from "./types.ts";
+import { ApiError, extractApiError, type AuthContext, type Env } from "./types.ts";
 
 type Json = Record<string, unknown>;
 type Tenant = ReturnType<typeof getTenantStub>;
@@ -2262,4 +2262,92 @@ export async function mergeDreamBranchIntoStore(
       writtenVersions,
     };
   });
+}
+
+// ---- shared REST / MCP projections & route helpers ----
+
+export function memoryActorOf(auth: Pick<AuthContext, "keyId" | "kind">): MemoryActor {
+  return { type: "api_actor", api_key_id: auth.keyId ?? auth.kind };
+}
+
+export async function resolveStoreParam(ctx: MemoryCtx, rawId: string): Promise<string> {
+  if (!rawId.startsWith(AGENT_DEFAULT_STORE_PREFIX)) return rawId;
+  const agentRef = rawId.slice(AGENT_DEFAULT_STORE_PREFIX.length).trim();
+  if (!agentRef) throw new ApiError(404, "memory_store_not_found", `Memory store '${rawId}' not found`);
+  const agent = await ctx.tenant.resolveAgent(agentRef);
+  if (!agent) throw new ApiError(404, "memory_store_not_found", `Memory store '${rawId}' not found`);
+  const storeId = await getAgentDefaultMemoryStoreId(ctx, agent.id);
+  if (!storeId) throw new ApiError(404, "memory_store_not_found", `Default memory store for agent '${agentRef}' has not been created yet`);
+  return storeId;
+}
+
+export function normalizeMemoryPrefixFilter(rawPrefix: string | undefined): string | undefined {
+  if (!rawPrefix) return undefined;
+  const p = rawPrefix.startsWith("/") ? rawPrefix : `/${rawPrefix}`;
+  return p.endsWith("/") ? p : `${p}/`;
+}
+
+export function formatMemoryStore(s: CoreMemoryStore): Json {
+  return {
+    id: s.id,
+    name: s.name,
+    description: s.description,
+    metadata: s.metadata,
+    count: s.count,
+    createdAt: s.createdAt,
+    updatedAt: s.updatedAt,
+    archivedAt: s.archivedAt,
+  };
+}
+
+export function formatMemory(m: CoreMemory): Json {
+  return {
+    id: m.id,
+    storeId: m.storeId,
+    path: m.path,
+    versionId: m.versionId,
+    revision: m.revision,
+    contentSha256: m.contentSha256,
+    contentSizeBytes: m.contentSizeBytes,
+    content: m.content,
+    createdAt: m.createdAt,
+    updatedAt: m.updatedAt,
+  };
+}
+
+export function formatMemoryVersion(v: CoreMemoryVersion): Json {
+  return {
+    id: v.id,
+    memoryId: v.memoryId,
+    storeId: v.storeId,
+    operation: v.operation,
+    path: v.path,
+    contentSha256: v.contentSha256,
+    contentSizeBytes: v.contentSizeBytes,
+    content: v.content,
+    createdAt: v.createdAt,
+    createdBy: v.createdBy,
+    redactedAt: v.redactedAt,
+  };
+}
+
+export async function listMemoriesPage(
+  ctx: MemoryCtx,
+  storeId: string,
+  q: { limit?: number; after?: string; prefix?: string; depth?: string; includeContent: boolean },
+): Promise<{ memories: Json[]; prefixes: string[]; nextCursor: string | null }> {
+  const out = await listMemoriesByPath(ctx, storeId, {
+    limit: q.limit,
+    page: q.after,
+    pathPrefix: normalizeMemoryPrefixFilter(q.prefix),
+    depth: q.depth,
+    includeContent: q.includeContent,
+  });
+  const memories: Json[] = [];
+  const prefixes: string[] = [];
+  for (const item of out.items) {
+    if ((item as CoreMemoryPrefix).prefix) prefixes.push(item.path);
+    else memories.push(formatMemory(item as CoreMemory));
+  }
+  return { memories, prefixes, nextCursor: out.nextPage };
 }

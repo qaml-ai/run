@@ -11,13 +11,13 @@ import {
   cancelDream,
   createDream,
   dreamErrorToApiError,
+  formatDream,
   getDream,
   listDreams,
-  type CoreDreamJob,
+  parseDreamInputs,
   type DreamCtx,
-  type DreamInput,
 } from "./dreams.ts";
-import type { MemoryActor } from "./memory-stores.ts";
+import { memoryActorOf } from "./memory-stores.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type AuthContext, type Env } from "./types.ts";
 
@@ -30,41 +30,6 @@ type TenantRouteFn = (
 
 function dreamCtx(c: C, auth: AuthContext): DreamCtx {
   return { env: c.env, tenantId: auth.tenantId, tenant: getTenantStub(c.env, auth.tenantId) };
-}
-
-function actorOf(auth: AuthContext): MemoryActor {
-  return { type: "api_actor", api_key_id: auth.keyId ?? auth.kind };
-}
-
-function formatDream(d: CoreDreamJob): Json {
-  return {
-    id: d.id,
-    status: d.status,
-    trigger: d.trigger,
-    agentId: d.agentId,
-    inputs: d.inputs,
-    targetStoreId: d.targetStoreId,
-    model: d.model,
-    instructions: d.instructions,
-    budgetUsd: d.budgetUsd,
-    branchRef: d.branchRef,
-    baseCommit: d.baseCommit,
-    dreamHead: d.dreamHead,
-    mergeCommit: d.mergeCommit,
-    chunks: d.chunks,
-    remaining: Boolean(d.remaining),
-    unprocessedChunks: d.unprocessedChunks ?? 0,
-    unreadSessions: d.unreadSessions ?? 0,
-    unreadNotes: d.unreadNotes ?? 0,
-    stopReason: d.stopReason ?? null,
-    consolidatedThrough: d.consolidatedThrough,
-    usage: d.usage,
-    error: d.error,
-    archivedAt: d.archivedAt,
-    createdAt: d.createdAt,
-    updatedAt: d.updatedAt,
-    endedAt: d.endedAt,
-  };
 }
 
 function parseBoolQuery(raw: string | undefined, def: boolean): boolean {
@@ -96,49 +61,6 @@ async function readBody(c: C): Promise<Json> {
   return parsed as Json;
 }
 
-function parseInputs(raw: unknown): DreamInput[] {
-  if (!Array.isArray(raw) || raw.length === 0) {
-    throw new ApiError(400, "invalid_request", "'inputs' must be a non-empty array");
-  }
-  const out: DreamInput[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      throw new ApiError(400, "invalid_request", "Each entry in 'inputs' must be an object");
-    }
-    const o = item as Json;
-    if (o.type === "memory_store") {
-      if (typeof o.memoryStoreId !== "string" || !o.memoryStoreId.trim()) {
-        throw new ApiError(400, "invalid_request", "memory_store input requires 'memoryStoreId'");
-      }
-      out.push({ type: "memory_store", memoryStoreId: o.memoryStoreId.trim() });
-    } else if (o.type === "sessions") {
-      if (!Array.isArray(o.agentIds) || o.agentIds.length === 0) {
-        throw new ApiError(400, "invalid_request", "sessions input requires a non-empty 'agentIds' array");
-      }
-      const agentIds = (o.agentIds as unknown[]).map((a) => {
-        if (typeof a !== "string" || !a.trim()) {
-          throw new ApiError(400, "invalid_request", "sessions.agentIds must contain non-empty strings");
-        }
-        return a.trim();
-      });
-      out.push({ type: "sessions", agentIds });
-    } else if (o.type === "agent") {
-      if (typeof o.agentId !== "string" || !o.agentId.trim()) {
-        throw new ApiError(400, "invalid_request", "agent input requires 'agentId'");
-      }
-      out.push({ type: "sessions", agentIds: [o.agentId.trim()] });
-    } else if (o.type === "history_store") {
-      if (typeof o.historyStoreId !== "string" || !o.historyStoreId.trim()) {
-        throw new ApiError(400, "invalid_request", "history_store input requires 'historyStoreId'");
-      }
-      out.push({ type: "history_store", historyStoreId: o.historyStoreId.trim() });
-    } else {
-      throw new ApiError(400, "invalid_request", `Unsupported dream input type '${String(o.type)}'`);
-    }
-  }
-  return out;
-}
-
 async function run<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
@@ -153,7 +75,7 @@ export function registerDreamRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: T
 
   app.post("/v2/dreams", tenantRoute(WRITE, async (c, auth) => {
     const body = await readBody(c);
-    const inputs = parseInputs(body.inputs);
+    const inputs = parseDreamInputs(body.inputs);
     if (body.targetStoreId !== undefined && body.targetStoreId !== null && typeof body.targetStoreId !== "string") {
       throw new ApiError(400, "invalid_request", "'targetStoreId' must be a string");
     }
@@ -186,7 +108,7 @@ export function registerDreamRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: T
           budgetUsd: (body.budgetUsd as number | null | undefined) ?? null,
           trigger: "job",
         },
-        actorOf(auth),
+        memoryActorOf(auth),
       ),
     );
     return c.json({ dream: formatDream(dream) }, 201);
