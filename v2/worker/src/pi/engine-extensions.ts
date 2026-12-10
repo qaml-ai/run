@@ -382,7 +382,7 @@ export function prewarmVm(
     const envWaitMs = Date.now() - envWaitAt;
     // A new agent's repository is recorded while its VM boots on its lineage's empty workspace: the boot waits only
     // for the lineage, the first command's commit for the repository.
-    provisionRepoEarly(t, cfg);
+    provisionRepoEarly(t, cfg, trigger);
     const execOpts = executionEnvOptions(t);
     const done = await prewarmCamelFsVm(execOpts, environment);
     markVmWarm(t, prewarmIdleTimeoutS(t.host.env));
@@ -423,11 +423,16 @@ export async function resolveSandboxEnvironment(t: Engine, waitMs: number): Prom
  * Durable Object) while the model thinks, instead of when the first workspace tool call needs it. Nothing waits for
  * it here: every user of the repository still calls `ensureAgentRepository`, which joins this one in-flight creation
  * or, if it failed, tries again and reports that error to the tool call. A failure here is logged, never hidden.
+ * At run start (`trigger` "run") a child or swarm worker (`parentAgentId`) skips it, as it skips the run prewarm
+ * (`vmPrewarmAllowed`): a 250-item fan_out of `camelrun/shell` workers that only use the web would otherwise create
+ * and delete 250 lineages. Such a worker's repository is created by its first streamed `bash` call (the "toolcall"
+ * prewarm) or its first workspace tool call.
  */
-export function provisionRepoEarly(t: Engine, cfg: AgentConfig): void {
+export function provisionRepoEarly(t: Engine, cfg: AgentConfig, trigger: PrewarmTrigger): void {
   const builtins = cfg.builtins ?? [];
   if (!builtins.includes("bash") && !builtins.includes("files")) return;
   if (cfg.repoId) return;
+  if (trigger === "run" && cfg.parentAgentId) return;
   t.host.ctx.waitUntil(t.host.ensureAgentRepository().then(
     () => {},
     (err: unknown) => {
