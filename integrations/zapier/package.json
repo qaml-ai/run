@@ -1,0 +1,29 @@
+{
+  "name": "camelrun-zapier",
+  "version": "1.0.0",
+  "description": "camelRun is a managed agent runtime for developers: create agents with their own computer, send them messages and read the results.",
+  "private": true,
+  "main": "index.js",
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "validate": "zapier-platform validate",
+    "_zapier-build": "npm run build",
+    "smoke:live": "node scripts/live-smoke.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "zapier-platform-core": "19.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "nock": "^15.0.7",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2",
+    "zapier-platform-schema": "19.3.0"
+  }
+}

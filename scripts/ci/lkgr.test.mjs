@@ -183,7 +183,7 @@ describe("triage and bisect", () => {
   test("unknown failing jobs re-run everything; v2-tests without file names re-runs the whole suite", () => {
     const { work, plan } = redBatch(2, 1);
     const all = planTriage(work, { red: plan.red, green: plan.green, failedJobs: [] });
-    assert.equal(all.jobs.length, 6);
+    assert.equal(all.jobs.length, 7);
     const whole = planTriage(work, { red: plan.red, green: plan.green, failedJobs: ["v2-tests", "checks"], failedFiles: ["a"], filesComplete: false });
     assert.deepEqual(whole.jobs, ["checks", "v2-tests"]);
     assert.deepEqual(whole.tests, []);

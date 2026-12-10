@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** CI's jobs that a targeted run can select (ci.yml `jobs` input), in ci.yml order. */
-export const ALL_JOBS = ["checks", "v2-build", "v2-tests", "v2-perf", "terraform-provider", "conformance"];
+export const ALL_JOBS = ["checks", "v2-build", "v2-tests", "v2-perf", "zapier", "terraform-provider", "conformance"];
 /** At most this many batch commits get a targeted run of their own; a longer batch is sampled evenly. */
 export const MAX_BISECT = 6;
 export const FLAKE_ISSUE = "CI flakes on next";
