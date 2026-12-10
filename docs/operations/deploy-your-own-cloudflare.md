@@ -742,6 +742,23 @@ tenants whose credit is replenished), `RUN_FOLLOWUP_TENANT_IDS` (tenants whose a
 what the customer did next, for the `run_followup` analytics event; empty, the default, turns it off), `V1_MIGRATION` (above), and the security-scanner login `SCAN_LOGIN_SECRET`,
 `SCAN_LOGIN_ADMIN_TOKEN`, `SCAN_LOGIN_USER` and `SCAN_LOGIN_IPS` (with the `scan-login-edge` Worker).
 
+### Freebuff ad conversions
+
+camelAI's own ad tracking on `run.camelai.com` only (never `agents.camelai.dev` or other hosts); leave both unset when self-hosting, and nothing changes.
+
+| Name | Kind | What it does |
+| --- | --- | --- |
+| `FREEBUFF_TAG_ID` | ingress var (public) | Freebuff's tag id. Set, on `run.camelai.com` only (never `agents.camelai.dev`), the signed-out sign-in and sign-up pages (`/console/`, `/console/sign-in`, `/console/signup`, no console session cookie, no Global Privacy Control) carry Freebuff's tag in `<head>`, CSP allows `https://freebuff.com` in `script-src` and `connect-src`, and a new account keeps the ad click id (`bfcid`, from the sign-up request or the tag's `bfcid` cookie) on its `ops_tenants` row |
+| `FREEBUFF_INGEST_KEY` | secret on the Worker that runs TenantDO | Freebuff ingest key. Set, each new account with a click id is reported once as `signup_completed` from the backend (a password account once its email is verified) (an alarm job in the `__console_accounts__` TenantDO, retried for up to 24 hours). Unset, the Worker logs `freebuff: FREEBUFF_INGEST_KEY not set; skipping conversion` and sends nothing; setting it later reports new sign-ups only |
+
+Country gate: for visitors Cloudflare places in the 43 restricted EU/EEA, UK or Swiss codes — the 27 EU states, `IS`, `LI`, `NO`, EU outermost regions and Åland (`RE`, `GP`, `MQ`, `GF`, `YT`, `MF`, `AX`), the UK (`GB`), Gibraltar and UK Crown Dependencies (`GI`, `JE`, `GG`, `IM`), and Switzerland (`CH`) — or in no known country, the ingress
+serves the page without the tag and keeps no click id, so no conversion is sent (`v2/shared/freebuff.ts`). On `run.camelai.com` when configured, the page is
+rendered per request with `Cache-Control: private, no-cache` and `Vary: CF-IPCountry, Sec-GPC, Cookie`. A browser that sends Global
+Privacy Control keeps no click id either.
+
+In camelRun's production the secret goes on `camelrun-v2-prod-tenant`:
+`npm exec -- wrangler secret put FREEBUFF_INGEST_KEY --name camelrun-v2-prod-tenant` (from `v2/`).
+
 ### Tests only
 
 `EMAIL_OUTBOX=memory` captures the latest 100 product emails per isolate. Use `GET /v2/admin/email/outbox` to read them

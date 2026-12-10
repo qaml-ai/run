@@ -5,6 +5,8 @@ import type { ReactNode } from "react";
 vi.mock("../web/components/auth-layout", () => ({
   AuthLayout: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }));
+import { consoleLoginUrl, signupSource } from "../web/lib/signup-source";
+import { finishSignIn } from "../web/pages/password-sign-in";
 import { SignIn, signInError } from "../web/pages/sign-in";
 
 const json = (body: unknown, status = 200) =>
@@ -17,6 +19,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  for (const el of document.querySelectorAll('script[src^="https://freebuff.com/"]')) el.remove();
+  delete (window as Window & { freebuff?: unknown }).freebuff;
 });
 
 describe("v2 console sign-in (GitHub, Google, Email/Password)", () => {
@@ -144,6 +148,139 @@ describe("v2 console sign-in (GitHub, Google, Email/Password)", () => {
       if (origReferrer) Object.defineProperty(document, "referrer", origReferrer);
       else Object.defineProperty(document, "referrer", { value: "", configurable: true });
     }
+  });
+
+  it("forces a full document navigation after password sign-in when Freebuff is present, and keeps SPA transition without it", async () => {
+    const withTag = document.createElement("script");
+    withTag.src = "https://freebuff.com/freebuff-tag.v2.js?t=fbt_NmZ9ovRTQ2GKCERpFjZVLw";
+    document.head.appendChild(withTag);
+    const assign = vi.fn();
+    vi.stubGlobal("location", Object.assign(new URL(document.URL), { assign }));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/console/auth/methods") return json({ github: true, google: true, password: true, signup: true });
+        if (path === "/console/auth/password") return json({ ok: true, tenant: "tnt_1" });
+        return json({});
+      }),
+    );
+    const onSignedIn = vi.fn();
+
+    render(<SignIn onSignedIn={onSignedIn} />);
+    fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "ada@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct-horse-battery" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in with email" }));
+
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("/console/"));
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(onSignedIn).not.toHaveBeenCalled();
+
+    cleanup();
+    withTag.remove();
+    assign.mockClear();
+    onSignedIn.mockClear();
+
+    render(<SignIn onSignedIn={onSignedIn} />);
+    fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "ada@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct-horse-battery" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in with email" }));
+
+    await waitFor(() => expect(onSignedIn).toHaveBeenCalledTimes(1));
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("forces a full document navigation after password sign-up when Freebuff is present, and keeps SPA transition without it", async () => {
+    history.replaceState(null, "", "/console/signup");
+    const withTag = document.createElement("script");
+    withTag.src = "https://freebuff.com/freebuff-tag.v2.js?t=fbt_NmZ9ovRTQ2GKCERpFjZVLw";
+    document.head.appendChild(withTag);
+    const assign = vi.fn();
+    vi.stubGlobal("location", Object.assign(new URL(document.URL), { assign }));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/console/auth/methods") return json({ github: true, google: true, password: true, signup: true });
+        if (path === "/console/auth/signup") return json({ ok: true, tenant: "tnt_new" }, 201);
+        return json({});
+      }),
+    );
+    const onSignedIn = vi.fn();
+
+    render(<SignIn onSignedIn={onSignedIn} />);
+    fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "ada@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "supersecret123" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("/console/"));
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(onSignedIn).not.toHaveBeenCalled();
+
+    cleanup();
+    withTag.remove();
+    assign.mockClear();
+    onSignedIn.mockClear();
+
+    render(<SignIn onSignedIn={onSignedIn} />);
+    fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "ada2@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "supersecret123" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+
+    await waitFor(() => expect(onSignedIn).toHaveBeenCalledTimes(1));
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("forwards ?bfcid= to OAuth links and the email sign-up body, and never sends it on password sign-in", async () => {
+    history.replaceState(null, "", "/console/?ref=ad&bfcid=bfc_1.ui-test.sig");
+    const fetchMock = vi.fn(async (path: string, _init?: RequestInit) => {
+      if (path === "/console/auth/methods") return json({ github: true, google: true, password: true, signup: true });
+      if (path === "/console/auth/password") return json({ ok: true, tenant: "tnt_pw" });
+      if (path === "/console/auth/signup") return json({ ok: true, tenant: "tnt_bf" }, 201);
+      return json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const onSignedIn = vi.fn();
+
+    render(<SignIn onSignedIn={onSignedIn} />);
+
+    const gh = await screen.findByRole("link", { name: /Continue with GitHub/ });
+    const google = screen.getByRole("link", { name: /Continue with Google/ });
+    expect(gh.getAttribute("href")).toBe("/console/auth/github?ref=ad&bfcid=bfc_1.ui-test.sig");
+    expect(google.getAttribute("href")).toBe("/console/auth/google?ref=ad&bfcid=bfc_1.ui-test.sig");
+
+    fireEvent.click(screen.getByRole("button", { name: "Create an account" }));
+    expect(location.pathname).toBe("/console/signup");
+    expect(location.search).toBe("?ref=ad&bfcid=bfc_1.ui-test.sig");
+    expect(screen.getByRole("link", { name: /Continue with GitHub/ }).getAttribute("href"))
+      .toBe("/console/auth/github?ref=ad&bfcid=bfc_1.ui-test.sig");
+    expect(screen.getByRole("link", { name: /Continue with Google/ }).getAttribute("href"))
+      .toBe("/console/auth/google?ref=ad&bfcid=bfc_1.ui-test.sig");
+
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "bfcid@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "supersecret123" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+
+    await waitFor(() => expect(onSignedIn).toHaveBeenCalledTimes(1));
+    const signupCall = fetchMock.mock.calls.find(([p]) => p === "/console/auth/signup");
+    expect(JSON.parse(String((signupCall![1] as RequestInit).body))).toEqual({
+      email: "bfcid@example.com",
+      password: "supersecret123",
+      ref: "ad",
+      bfcid: "bfc_1.ui-test.sig",
+    });
+
+    cleanup();
+    history.replaceState(null, "", "/console/?ref=ad&bfcid=bfc_1.ui-test.sig");
+    render(<SignIn onSignedIn={onSignedIn} />);
+    fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "existing@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "supersecret123" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in with email" }));
+
+    await waitFor(() => expect(onSignedIn).toHaveBeenCalledTimes(2));
+    const pwCall = fetchMock.mock.calls.find(([p]) => p === "/console/auth/password");
+    expect(JSON.parse(String((pwCall![1] as RequestInit).body))).toEqual({
+      email: "existing@example.com",
+      password: "supersecret123",
+    });
   });
 });
 
@@ -395,5 +532,65 @@ describe("acceptedNext", () => {
     expect(acceptedNext("https://evil.example/oauth/authorize?x=1", undefined)).toBeUndefined();
     expect(acceptedNext("//evil.example/oauth/authorize?x=1", undefined)).toBeUndefined();
     expect(acceptedNext("/oauth/authorize?x=1\\@evil", undefined)).toBeUndefined();
+  });
+});
+
+describe("finishSignIn", () => {
+  it("keeps SPA navigation when no Freebuff tag or next path is present, and forces a full reload otherwise", () => {
+    history.replaceState(null, "", "/console/sign-in");
+    const assign = vi.fn();
+    vi.stubGlobal("location", Object.assign(new URL(document.URL), { assign }));
+
+    const onSignedIn = vi.fn();
+    finishSignIn(undefined, onSignedIn);
+    expect(assign).not.toHaveBeenCalled();
+    expect(onSignedIn).toHaveBeenCalledTimes(1);
+    expect(new URL(document.URL).pathname).toBe("/console/");
+
+    onSignedIn.mockClear();
+    const script = document.createElement("script");
+    script.async = true;
+    script.src = "https://freebuff.com/freebuff-tag.v2.js?t=fbt_NmZ9ovRTQ2GKCERpFjZVLw";
+    document.head.appendChild(script);
+    try {
+      finishSignIn(undefined, onSignedIn);
+      expect(assign).toHaveBeenCalledWith("/console/");
+      expect(onSignedIn).not.toHaveBeenCalled();
+    } finally {
+      script.remove();
+    }
+
+    assign.mockClear();
+    (window as Window & { freebuff?: unknown }).freebuff = () => {};
+    try {
+      finishSignIn(undefined, onSignedIn);
+      expect(assign).toHaveBeenCalledWith("/console/");
+      expect(onSignedIn).not.toHaveBeenCalled();
+    } finally {
+      delete (window as Window & { freebuff?: unknown }).freebuff;
+    }
+
+    assign.mockClear();
+    finishSignIn("/console/agents", onSignedIn);
+    expect(assign).toHaveBeenCalledWith("/console/agents");
+    expect(onSignedIn).not.toHaveBeenCalled();
+  });
+});
+
+describe("signupSource and consoleLoginUrl (bfcid)", () => {
+  it("extracts bfcid from search and forwards it into OAuth URLs", () => {
+    expect(signupSource("?ref=ad&bfcid=bfc_1.test.sig", "https://camelai.com/run", "https://run.camelai.com")).toEqual({
+      ref: "ad",
+      from: "camelai.com",
+      bfcid: "bfc_1.test.sig",
+    });
+    expect(signupSource("?bfcid=bfc_1.a%2Fb%2Bc%3D", "", "https://run.camelai.com")).toEqual({
+      bfcid: "bfc_1.a/b+c=",
+    });
+    expect(signupSource("", "", "https://run.camelai.com")).toEqual({});
+    expect(consoleLoginUrl("github", "/console/agents", { ref: "ad", bfcid: "bfc_1.a/b+c=" }))
+      .toBe("/console/auth/github?next=%2Fconsole%2Fagents&ref=ad&bfcid=bfc_1.a%2Fb%2Bc%3D");
+    expect(consoleLoginUrl("google", undefined, { bfcid: "bfc_1.test.sig" }))
+      .toBe("/console/auth/google?bfcid=bfc_1.test.sig");
   });
 });
