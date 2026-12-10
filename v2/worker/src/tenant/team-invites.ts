@@ -27,7 +27,7 @@ export type InviteRow = {
   status: "pending" | "expired" | "revoked" | "accepted";
   email_status: "sending" | "sent" | "failed" | "not_configured"; email_attempts: number; last_send_at: number;
 };
-export const inviteSelect = "SELECT i.*, a.name AS inviter_name FROM team_invites i JOIN console_accounts a ON a.id=i.invited_by";
+export const inviteSelect = "SELECT i.*, a.name AS inviter_name FROM team_invites i LEFT JOIN console_accounts a ON a.id=i.invited_by";
 
 async function newToken(t: Tenant, id: string) {
   const token = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
@@ -54,7 +54,11 @@ function fetchInvite(t: Tenant, tenantId: string, id: string) {
   return row;
 }
 
-function assertAdmin(t: Tenant, tenantId: string, actorId: string) {
+function assertAdmin(t: Tenant, tenantId: string, actorId: string, trustedAdmin = false) {
+  if (trustedAdmin) {
+    backfill(t, "tenant", tenantId);
+    return;
+  }
   if (getMembership(t, tenantId, actorId)?.role !== "admin") throw apiError("forbidden", "Only a team admin can manage invites");
 }
 
@@ -140,13 +144,13 @@ function inviteCapacity(t: Tenant, tenantId: string) {
   return Math.min(TEAM_LIMITS.maxPendingInvites - pending, TEAM_LIMITS.maxMembers - members - pending);
 }
 
-export async function createTeamInvites(t: Tenant, tenantId: string, actorId: string, emails: string[], role: TeamRole) {
+export async function createTeamInvites(t: Tenant, tenantId: string, actorId: string, emails: string[], role: TeamRole, opts?: { trustedAdmin?: boolean }) {
   if (!Array.isArray(emails) || emails.length > 50 || !emails.every(email => typeof email === "string")) {
     throw apiError("invalid_request", "Supply a list of up to 50 email addresses");
   }
   const host = primaryHostname(t.env);
   if (!host) throw apiError("invite_unavailable", "The deployment needs a primary public hostname");
-  assertAdmin(t, tenantId, actorId);
+  assertAdmin(t, tenantId, actorId, opts?.trustedAdmin);
   const unique = new Map<string, string>();
   for (const value of emails) {
     const email = value.trim();
@@ -158,7 +162,7 @@ export async function createTeamInvites(t: Tenant, tenantId: string, actorId: st
   }));
   const sql = t.ctx.storage.sql;
   const { rows, skipped } = t.ctx.storage.transactionSync(() => {
-    assertAdmin(t, tenantId, actorId);
+    assertAdmin(t, tenantId, actorId, opts?.trustedAdmin);
     const now = Date.now();
     expireInvites(t, now, tenantId);
     let slots = inviteCapacity(t, tenantId);
@@ -198,10 +202,10 @@ function assertUnused(status: InviteRow["status"]) {
   if (status === "revoked") throw apiError("team_invite_revoked", "Invite has been revoked");
 }
 
-export async function resendTeamInvite(t: Tenant, tenantId: string, actorId: string, id: string) {
+export async function resendTeamInvite(t: Tenant, tenantId: string, actorId: string, id: string, opts?: { trustedAdmin?: boolean }) {
   const token = await newToken(t, id);
   const result = t.ctx.storage.transactionSync(() => {
-    assertAdmin(t, tenantId, actorId);
+    assertAdmin(t, tenantId, actorId, opts?.trustedAdmin);
     const now = Date.now();
     expireInvites(t, now, tenantId);
     const row = fetchInvite(t, tenantId, id);
@@ -231,9 +235,9 @@ export async function resendTeamInvite(t: Tenant, tenantId: string, actorId: str
 
 const stopSending = "email_next_at=NULL, email_status=CASE WHEN email_status='sending' THEN 'failed' ELSE email_status END";
 
-export async function revokeTeamInvite(t: Tenant, tenantId: string, actorId: string, id: string) {
+export async function revokeTeamInvite(t: Tenant, tenantId: string, actorId: string, id: string, opts?: { trustedAdmin?: boolean }) {
   t.ctx.storage.transactionSync(() => {
-    assertAdmin(t, tenantId, actorId);
+    assertAdmin(t, tenantId, actorId, opts?.trustedAdmin);
     const row = fetchInvite(t, tenantId, id);
     if (row.status === "revoked") return;
     assertUnused(row.status);

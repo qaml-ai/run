@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
-import { AgentCoreWorld, createTenant } from "./helpers/agentcore-harness.ts";
+import { AgentCoreWorld, ADMIN_SECRET, createTenant } from "./helpers/agentcore-harness.ts";
 import { founder, inviteDirectory, teamId } from "./helpers/team-directory.ts";
+import { sha256Hex } from "../worker/src/crypto.ts";
+import { memoryOutbox } from "../worker/src/email/outbox.ts";
 import type { TenantDO } from "../worker/src/tenant-do.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../worker/src/tenant/shared.ts";
 
@@ -42,7 +45,56 @@ test("team routes, permissions, audit and immediate session changes", async t =>
     ["PATCH", `/v2/team/members/${founder}`, { role: "member" }],
     ["DELETE", `/v2/team/members/${founder}`],
   ] as const;
-  for (const [method, path, body] of routes) assert.equal((await req(apiKey, method, path, body)).status, 403, path);
+  const readOnlyKey = await (await req(admin, "POST", "/v2/tokens", { name: "read-only-team", scopes: ["team:read"] })).json<{ token: string }>();
+  for (const [method, path, body] of routes) assert.equal((await req(readOnlyKey.token, method, path, body)).status, 403, `readOnlyKey ${method} ${path}`);
+
+  // Mint a real OAuth token (aro_...) for founder and verify all /v2/team* & /v2/me/teams routes disallow OAuth (403).
+  const oauthToken = await (async () => {
+    const redirectUri = "http://127.0.0.1:49888/cb";
+    const reg = await h.fetch("/oauth/register", {
+      method: "POST",
+      body: JSON.stringify({ client_name: "Team Test OAuth", redirect_uris: [redirectUri] }),
+    });
+    assert.equal(reg.status, 201);
+    const { client_id } = await reg.json<{ client_id: string }>();
+    const verifier = "team-api-oauth-pkce-verifier-0123456789abcdef0123456789";
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const authHeaders = {
+      "X-Admin-Key": ADMIN_SECRET,
+      "X-OAuth-Session": JSON.stringify({ tenantId, accountId: founder, email: "admin@example.org", name: "Ada" }),
+    };
+    const q = new URLSearchParams({
+      client_id, redirect_uri: redirectUri, response_type: "code",
+      code_challenge: challenge, code_challenge_method: "S256", scope: "agents mcp", resource: `${h.origin}/mcp`,
+    });
+    const consent = await h.fetch(`/oauth/authorize?${q}`, { headers: authHeaders });
+    assert.equal(consent.status, 200);
+    const html = await consent.text();
+    const csrfToken = /name="csrf_token"\s+value="([^"]+)"/.exec(html)![1]!;
+    const csrfCookie = /cr_oauth_csrf=([^;]+)/.exec(consent.headers.get("set-cookie") ?? "")![1]!;
+    const approved = await h.fetch("/oauth/authorize", {
+      method: "POST",
+      redirect: "manual",
+      headers: { ...authHeaders, Cookie: `cr_oauth_csrf=${csrfCookie}`, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams([...q.entries(), ["decision", "allow"], ["csrf_token", csrfToken]]).toString(),
+    });
+    assert.equal(approved.status, 302);
+    const code = new URL(approved.headers.get("location")!).searchParams.get("code")!;
+    const tok = await h.fetch("/oauth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code", code, redirect_uri: redirectUri,
+        client_id, code_verifier: verifier, resource: `${h.origin}/mcp`,
+      }).toString(),
+    });
+    assert.equal(tok.status, 200);
+    return (await tok.json<{ access_token: string }>()).access_token;
+  })();
+  assert.match(oauthToken, /^aro_/);
+  for (const [method, path, body] of [["GET", "/v2/team"], ["GET", "/v2/me/teams"], ...routes] as const) {
+    assert.equal((await req(oauthToken, method, path, body)).status, 403, `oauth ${method} ${path}`);
+  }
   const plain = await (await req(apiKey, "GET", "/v2/team")).json<Roster>();
   assert.equal(plain.you, null);
   assert.deepEqual(plain.limits, { maxMembers: 100, maxPendingInvites: 50 });
@@ -112,15 +164,19 @@ test("team routes, permissions, audit and immediate session changes", async t =>
   });
   assert.equal(listing.members.find((m: { accountId: string }) => m.accountId === founder)!.provider, "google");
   await t.test("a Member receives 403 on every people-management and money write", async () => {
+    const memberApiKey = await (await req(member, "POST", "/v2/tokens", { name: "member-rest-key" })).json<{ token: string }>();
     for (const [method, path, body] of [
       ...routes, ["POST", "/v2/billing/checkout", { amountUsd: 5 }], ["PATCH", "/v2/billing", { monthlyCapUsd: 7 }],
       ["PATCH", "/v2/billing/auto-top-up", { enabled: false }], ["PATCH", "/v2/billing/auto-top-up", { enabled: true }],
       ["POST", "/v2/billing/auto-top-up/card"], ["POST", "/v2/billing/auto-top-up/card/complete"], ["DELETE", "/v2/billing/auto-top-up/card"],
     ] as const) assert.equal((await req(member, method, path, body)).status, 403, `${method} ${path}`);
+    for (const [method, path, body] of [...routes, ["DELETE", `/v2/team/members/${guest}`]] as const) {
+      assert.equal((await req(memberApiKey.token, method, path, body)).status, 403, `memberApiKey ${method} ${path}`);
+    }
     for (const scope of ["*", "admin", "billing:write", "team:write"]) {
       assert.equal((await req(member, "POST", "/v2/tokens", { scopes: [scope] })).status, 403);
     }
-    for (const path of ["/v2/billing", "/v2/billing/auto-top-up", "/v2/usage"]) await get(member, path);
+    for (const path of ["/v2/billing", "/v2/billing/auto-top-up", "/v2/usage", "/v2/me/teams"]) await get(member, path);
   });
   assert.equal((await req(admin, "DELETE", `/v2/team/invites/${second.id}`)).status, 204);
   assert.equal((await req(admin, "DELETE", `/v2/team/invites/${invite.id}`)).status, 409);
@@ -156,9 +212,166 @@ test("team routes, permissions, audit and immediate session changes", async t =>
     assert.ok(audit.some(a => a.action === action && a.actor === `account:${guest}`), action);
   }
 
+  await t.test("full-admin API keys (initial and minted) manage teams over REST with /v2/me/teams single-tenant isolation", async () => {
+    const initialAuth = await tenant.verifyApiKey(await sha256Hex(apiKey));
+    assert.ok(initialAuth);
+    const keyActor = `key:${initialAuth.keyId}`;
+
+    // Re-add guest and create a second team for founder so /v2/me/teams verifies multi-team console vs single-tenant key.
+    const extraTeam = await createTenant(h, "Second Team");
+    await dir.changeMembership({ tenantId: extraTeam.tenantId, accountId: founder, action: "add", role: "member", invitedBy: founder, inviteId: "tinv_extra" });
+    const founderTeams = await get<{ teams: Array<{ id: string; name: string; role: string; active: boolean }> }>(admin, "/v2/me/teams");
+    assert.equal(founderTeams.teams.length, 2);
+    assert.equal(founderTeams.teams.find(tm => tm.id === tenantId)?.active, true);
+    assert.equal(founderTeams.teams.find(tm => tm.id === extraTeam.tenantId)?.active, false);
+
+    // 1. Initial tenant API key (no createdByAccountId) -> actor is key:<keyId>.
+    const renamed = await req(apiKey, "PATCH", "/v2/team", { name: "API Renamed" });
+    assert.equal(renamed.status, 200);
+    assert.equal((await renamed.json<{ team: Team }>()).team.name, "API Renamed");
+
+    const invitedByKey = await req(apiKey, "POST", "/v2/team/invites", { emails: ["primary@example.org"], role: "member" });
+    assert.equal(invitedByKey.status, 200);
+    const keyBatch = await invitedByKey.json<InviteBatch>();
+    assert.equal(keyBatch.invites.length, 1);
+    const keyInvite = keyBatch.invites[0]!;
+    assert.deepEqual(keyInvite.invitedBy, { accountId: keyActor, name: null });
+    // GET /v2/team still returns invite via LEFT JOIN without leaking secret url to non-console API key.
+    const teamRoster = await get(apiKey);
+    const listedKeyInvite = teamRoster.invites.find(i => i.id === keyInvite.id);
+    assert.ok(listedKeyInvite);
+    assert.equal(listedKeyInvite.url, undefined);
+    assert.deepEqual(listedKeyInvite.invitedBy, { accountId: keyActor, name: null });
+
+    // Resend exercises assertAdmin + rate-limit path; missing id exercises 404 after auth.
+    assert.equal((await req(apiKey, "POST", `/v2/team/invites/${keyInvite.id}/resend`)).status, 429);
+    assert.equal((await req(apiKey, "POST", "/v2/team/invites/tinv_missing/resend")).status, 404);
+    assert.equal((await req(apiKey, "DELETE", `/v2/team/invites/${keyInvite.id}`)).status, 204);
+
+    // Re-create invite with minted admin key (createdByAccountId === founder) -> authorized by founder's current admin role,
+    // audited as key:<keyId> (createdBy:<founder>).
+    const keepAuth = await tenant.verifyApiKey(await sha256Hex(keep.token));
+    assert.ok(keepAuth);
+    const keepActor = `key:${keepAuth.keyId} (createdBy:${founder})`;
+    assert.equal((await req(keep.token, "PATCH", "/v2/team", { name: "Founder Key Renamed" })).status, 200);
+    const invitedByMinted = await req(keep.token, "POST", "/v2/team/invites", { emails: ["primary@example.org"], role: "admin" });
+    assert.equal(invitedByMinted.status, 200);
+    const mintedBatch = await invitedByMinted.json<InviteBatch>();
+    assert.deepEqual(mintedBatch.invites[0]!.invitedBy, { accountId: founder, name: "Ada" });
+    // Single-tenant API key minted by founder MUST NOT leak extraTeam in /v2/me/teams!
+    const mintedMeTeams = await get<{ teams: Array<{ id: string; name: string; role: string; active: boolean }> }>(keep.token, "/v2/me/teams");
+    assert.deepEqual(mintedMeTeams.teams.map(tm => ({ id: tm.id, role: tm.role, active: tm.active })), [{ id: tenantId, role: "admin", active: true }]);
+
+    // Guest accepts as admin, mints elevated + narrow keys, then gets demoted -> elevated keys revoked, B1 blocks stale keys.
+    const acceptedGuest = await dir.acceptVerifiedInvite(tokenOf(mintedBatch.invites[0]!), guest);
+    const guestSessionKey = (await tenant.applyMember(acceptedGuest)).apiKey!;
+    const guestMintedElevated: string[] = [];
+    for (const [kname, scopes] of [
+      ["guest-star", ["*"]],
+      ["guest-admin", ["admin"]],
+      ["guest-team-write", ["team:write"]],
+      ["guest-billing", ["billing:read"]],
+      ["guest-tokens", ["tokens:read"]],
+      ["guest-cred", ["credential:read"]],
+    ] as const) {
+      const kRes = await req(guestSessionKey, "POST", "/v2/tokens", { name: kname, scopes: [...scopes] });
+      assert.equal(kRes.status, 201, kname);
+      guestMintedElevated.push((await kRes.json<{ token: string }>()).token);
+    }
+    const guestStarKey = guestMintedElevated[0]!;
+    // B2: child keys minted by K1 inherit createdByAccountId = guest; children minted by unattributed root apiKey remain NULL.
+    const guestChildRes = await req(guestStarKey, "POST", "/v2/tokens", { name: "guest-child-star", scopes: ["*"] });
+    assert.equal(guestChildRes.status, 201);
+    const guestChildKey = (await guestChildRes.json<{ id: string; token: string }>());
+    assert.equal((await tenant.verifyApiKey(await sha256Hex(guestChildKey.token)))?.createdByAccountId, guest);
+    const acChildRes = await req(guestStarKey, "POST", "/v2/agentcore/access-keys", { name: "guest-ac" });
+    assert.equal(acChildRes.status, 201);
+    const acChild = await acChildRes.json<{ apiKeyId: string }>();
+    assert.equal((await tenant.listApiKeys()).find(k => k.id === acChild.apiKeyId)?.createdBy?.accountId, guest);
+    const rootChildRes = await req(apiKey, "POST", "/v2/tokens", { name: "root-child", scopes: ["*"] });
+    assert.equal(rootChildRes.status, 201);
+    const rootChildKey = await rootChildRes.json<{ token: string }>();
+    assert.equal((await tenant.verifyApiKey(await sha256Hex(rootChildKey.token)))?.createdByAccountId, undefined);
+
+    const guestNarrowKey = await (await req(guestSessionKey, "POST", "/v2/tokens", { name: "guest-narrow", scopes: ["agent:read", "team:read"] })).json<{ token: string }>();
+    const guestMemberKey = await (await req(guestSessionKey, "POST", "/v2/tokens", { name: "guest-member", scopes: ["member"] })).json<{ token: string }>();
+
+    const guestRevokedTarget = await tenant.verifyApiKey(await sha256Hex(guestStarKey));
+    assert.ok(guestRevokedTarget);
+
+    // B1+B2 (directory-first demotion before TenantDO mirror catches up): guest's * key (K1) and its child (K2) CANNOT re-promote self,
+    // remove founder, invite, or self-leave (returns 403 synchronously from directory or 401 once alarm revokes it).
+    await dir.changeMembership({ tenantId, accountId: guest, action: "role", role: "member", actorId: founder });
+    for (const candidateKey of [guestStarKey, guestChildKey.token]) {
+      for (const [method, path, body] of [
+        ["POST", "/v2/team/invites", { emails: ["evil@example.org"] }],
+        ["PATCH", `/v2/team/members/${guest}`, { role: "admin" }],
+        ["DELETE", `/v2/team/members/${founder}`],
+        ["DELETE", `/v2/team/members/${guest}`],
+      ] as const) {
+        const status = (await req(candidateKey, method, path, body)).status;
+        assert.ok(status === 403 || status === 401, `B1/B2 demoted creator key ${method} ${path} got ${status}`);
+      }
+    }
+
+    // Full demotion via REST syncs TenantDO, revoking all elevated creator-bound keys (including K2) while keeping narrow keys alive.
+    const patched = await req(apiKey, "PATCH", `/v2/team/members/${guest}`, { role: "member" });
+    assert.equal(patched.status, 200);
+    const patchedMember = (await patched.json<{ member: Roster["members"][number] }>()).member;
+    assert.equal(patchedMember.role, "member");
+    assert.equal(patchedMember.you, false);
+    for (const [idx, tok] of [...guestMintedElevated, guestChildKey.token].entries()) {
+      assert.equal((await req(tok, "GET", "/v2/me")).status, 401, `elevated/child key #${idx} must be revoked on demotion`);
+    }
+    assert.equal((await req(guestChildKey.token, "PATCH", `/v2/team/members/${guest}`, { role: "admin" })).status, 401);
+    assert.equal((await req(rootChildKey.token, "GET", "/v2/me")).status, 200, "root-minted key unaffected by guest demotion");
+    assert.equal((await req(guestNarrowKey.token, "GET", "/v2/team")).status, 200, "narrow non-privileged key survives demotion");
+    assert.equal((await req(guestMemberKey.token, "GET", "/v2/me")).status, 200, "member-scoped key survives demotion");
+    assert.equal((await req(guestNarrowKey.token, "PATCH", "/v2/team", { name: "Blocked" })).status, 403);
+    assert.equal((await req(guestMemberKey.token, "PATCH", "/v2/team", { name: "Blocked" })).status, 403);
+    // team_last_admin still enforced for API keys.
+    assert.equal((await req(apiKey, "PATCH", `/v2/team/members/${founder}`, { role: "member" })).status, 409);
+
+    // B1+B2 (removed creator without revokeKeys): * key and its child stay valid on general routes, yet every /v2/team* mutation returns 403
+    // and removed creator cannot mint grandchild keys (401)!
+    assert.equal((await req(apiKey, "PATCH", `/v2/team/members/${guest}`, { role: "admin" })).status, 200);
+    const removedCreatorKey = await (await req(guestSessionKey, "POST", "/v2/tokens", { name: "guest-removed-no-purge", scopes: ["*"] })).json<{ token: string }>();
+    const removedChildKey = await (await req(removedCreatorKey.token, "POST", "/v2/tokens", { name: "guest-removed-child", scopes: ["*"] })).json<{ token: string }>();
+    assert.equal((await req(keep.token, "DELETE", `/v2/team/members/${guest}`)).status, 204);
+    assert.equal((await req(removedCreatorKey.token, "GET", "/v2/me")).status, 200);
+    assert.equal((await req(removedChildKey.token, "GET", "/v2/me")).status, 200);
+    assert.equal((await req(removedChildKey.token, "POST", "/v2/tokens", { name: "grandchild", scopes: ["*"] })).status, 401);
+    for (const staleKey of [removedCreatorKey.token, removedChildKey.token]) {
+      for (const [method, path, body] of [...routes.slice(0, 4), ["PATCH", `/v2/team/members/${guest}`, { role: "admin" }], ["DELETE", `/v2/team/members/${guest}`]] as const) {
+        assert.equal((await req(staleKey, method, path, body)).status, 403, `B1/B2 removed creator key ${method} ${path}`);
+      }
+    }
+
+    // Re-add as admin briefly to exercise ?revokeKeys=true via creator-bound keep.token (purges both removedCreatorKey and removedChildKey).
+    const reInvite = await (await req(keep.token, "POST", "/v2/team/invites", { emails: ["primary@example.org"], role: "member" })).json<InviteBatch>();
+    const acceptedAgain = await dir.acceptVerifiedInvite(tokenOf(reInvite.invites[0]!), guest);
+    const guestSessionAgain = (await tenant.applyMember(acceptedAgain)).apiKey!;
+    assert.equal((await req(keep.token, "DELETE", `/v2/team/members/${guest}?revokeKeys=true`)).status, 204);
+    assert.equal((await req(guestSessionAgain, "GET", "/v2/me")).status, 401);
+    assert.equal((await req(removedCreatorKey.token, "GET", "/v2/me")).status, 401);
+    assert.equal((await req(removedChildKey.token, "GET", "/v2/me")).status, 401);
+    assert.equal((await req(apiKey, "DELETE", `/v2/team/members/${guest}`)).status, 204);
+    assert.equal((await req(apiKey, "DELETE", "/v2/team/members/usr_nonexistent")).status, 404);
+
+    const apiAudit = await tenant.listOpsAudit(150);
+    for (const action of ["team_renamed", "team_invite_created", "team_invite_revoked", "team_member_role"]) {
+      assert.ok(apiAudit.some(a => a.action === action && a.actor === keyActor), `expected ${action} by ${keyActor}`);
+    }
+    assert.ok(apiAudit.some(a => a.action === "team_renamed" && a.actor === keepActor), `expected team_renamed by ${keepActor}`);
+    assert.ok(apiAudit.some(a => a.action === "team_invite_created" && a.actor === keepActor), `expected team_invite_created by ${keepActor}`);
+    assert.ok(apiAudit.some(a => a.action === "team_member_removed" && a.actor === keepActor && a.field === guest), `expected team_member_removed by ${keepActor}`);
+    assert.ok(apiAudit.some(a => a.action === "key_revoked_on_demotion" && a.field === guestRevokedTarget.keyId && a.actor === `account:${guest}`));
+    assert.ok(apiAudit.some(a => a.action === "key_revoked_on_demotion" && a.field === guestChildKey.id && a.actor === `account:${guest}`));
+  });
+
   await h.stop();
   const off = await world.start();
-  for (const [method, path] of [["GET", "/v2/team"], ...routes]) {
+  for (const [method, path] of [["GET", "/v2/team"], ["GET", "/v2/me/teams"], ...routes]) {
     const response = await off.fetch(path, { method }); // an unknown route requires no authentication
     assert.equal(response.status, 404);
     assert.deepEqual(await response.json(), { error: { code: "not_found", message: `Route not found: ${method} ${path}` } });
@@ -168,7 +381,7 @@ test("team routes, permissions, audit and immediate session changes", async t =>
 });
 
 test("directory accept is single use and revocation and token replacement survive retries", async t => {
-  const { stub, sql, save, create, advance } = await inviteDirectory(t);
+  const { stub, sql, env, save, create, advance } = await inviteDirectory(t);
   await save(guest, "", { identityKeys: ["google:guest"], verifiedEmails: ["guest@example.org"] });
   await save("other");
   const invite = (await create(["guest@example.org"], "admin")).invites[0]!;
@@ -206,6 +419,20 @@ test("directory accept is single use and revocation and token replacement surviv
   assert.equal(sql.exec("SELECT COUNT(*) AS n FROM team_sync WHERE account_id=?", winner).one().n, 1);
   await stub.changeMembership({ tenantId: teamId, action: "remove", accountId: winner, actorId: founder });
   await assert.rejects(stub.acceptVerifiedInvite(current, winner), { code: "team_invite_used" });
+
+  // trustedAdmin API key actor ("key:...") can create, resend (after cooldown), deliver email, and revoke invites.
+  const keyCreated = (await stub.createTeamInvites(teamId, "key:key_api", ["apikey-guest@example.org"], "member", { trustedAdmin: true })).invites[0]!;
+  assert.deepEqual(keyCreated.invitedBy, { accountId: "key:key_api", name: null });
+  assert.equal((await stub.getTeamRoster(teamId, null, true)).invites.some(i => i.id === keyCreated.id), true);
+  advance(minute);
+  const keyResent = (await stub.resendTeamInvite(teamId, "key:key_api", keyCreated.id, { trustedAdmin: true })).invite!;
+  assert.equal(keyResent.status, "pending");
+  assert.deepEqual(keyResent.invitedBy, { accountId: "key:key_api", name: null });
+  await stub.alarm();
+  assert.equal(sql.exec("SELECT email_status FROM team_invites WHERE id=?", keyCreated.id).one().email_status, "sent");
+  assert.equal(memoryOutbox(env)?.at(-1)?.to, "apikey-guest@example.org");
+  await stub.revokeTeamInvite(teamId, "key:key_api", keyCreated.id, { trustedAdmin: true });
+  assert.equal((await stub.lookupInvite(tokenOf(keyResent))).status, "revoked");
 });
 
 test("rolling email budgets, invite capacity and acceptance limits", async t => {

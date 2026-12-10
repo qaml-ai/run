@@ -12,12 +12,16 @@ export type OAuthAccess = { accountId?: string; issuedAt: number };
 export type TeamRevision = MemberRevision & OAuthCutoffs & { tenantId: string };
 export type MembershipChange = { tenantId: string; accountId: string } & (
   | { action: "add"; role: TeamRole; invitedBy: string; inviteId: string; invitedEmail?: string }
-  | { action: "role"; role: TeamRole; actorId: string }
-  | { action: "remove"; actorId: string; revokeKeys?: boolean }
+  | { action: "role"; role: TeamRole; actorId: string; trustedAdmin?: boolean }
+  | { action: "remove"; actorId: string; revokeKeys?: boolean; trustedAdmin?: boolean; selfLeave?: boolean }
 );
 
 export function teamsEnabled(env: Pick<Env, "TEAMS_ENABLED">): boolean {
   return env.TEAMS_ENABLED === "true";
+}
+
+export function formatTeamAuditActor(actorId: string): string {
+  return actorId.startsWith("account:") || actorId.startsWith("key:") || actorId === "admin" ? actorId : `account:${actorId}`;
 }
 
 export async function teamRpc<T>(call: () => Promise<T>): Promise<T> {
@@ -32,7 +36,7 @@ export async function teamRpc<T>(call: () => Promise<T>): Promise<T> {
 /** The dedicated RPC records an explicit member grant. A pre-Teams key with that literal scope stays narrow. */
 export function storeIssuedKey(env: Env, tenant: ReturnType<typeof getTenantStub>, auth: AuthContext,
   input: Parameters<typeof tenant.createApiKey>[0]) {
-  const key = { ...input, createdByAccountId: auth.accountId };
+  const key = { ...input, createdByAccountId: auth.accountId ?? auth.createdByAccountId };
   return teamsEnabled(env)
     ? teamRpc(() => tenant.createTeamApiKey(key, auth.memberGrant === true || auth.scopes.includes("*")))
     : tenant.createApiKey(key);

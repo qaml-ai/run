@@ -1,7 +1,7 @@
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { logEvent } from "../lib/reliable.ts";
-import { applyTeamRevision, type MembershipChange, type TeamRevision } from "../teams.ts";
+import { applyTeamRevision, formatTeamAuditActor, type MembershipChange, type TeamRevision } from "../teams.ts";
 import { getMemberMirror } from "./keys.ts";
 import { recordOpsAuditSync } from "./ops.ts";
 import { requireProfile, ensureConsoleAccountTables } from "./accounts.ts";
@@ -41,13 +41,13 @@ export function getMembership(t: Tenant, tenantId: string, accountId: string) {
   return membership(t, tenantId, accountId);
 }
 
-export function renameTeam(t: Tenant, actorId: string, name: string) {
+export function renameTeam(t: Tenant, actorId: string, name: string, opts?: { trustedAdmin?: boolean; auditActor?: string }) {
   const profile = requireProfile(t);
-  if (getMemberMirror(t, actorId)?.role !== "admin") throw apiError("forbidden", "Only a team admin can rename the team");
+  if (!opts?.trustedAdmin && getMemberMirror(t, actorId)?.role !== "admin") throw apiError("forbidden", "Only a team admin can rename the team");
   if (!name || [...name].length > 60 || /:\/\/|[<>]/.test(name)) throw apiError("team_name_invalid", "Invalid team name");
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec("UPDATE tenant_profile SET name=? WHERE id=1", name);
-    recordOpsAuditSync(t, [{ action: "team_renamed", field: "name", oldValue: profile.name, newValue: name }], `account:${actorId}`, null);
+    recordOpsAuditSync(t, [{ action: "team_renamed", field: "name", oldValue: profile.name, newValue: name }], formatTeamAuditActor(opts?.auditActor ?? actorId), null);
   });
   return { id: profile.id, name, createdAt: new Date(profile.createdAt).toISOString() };
 }
@@ -94,8 +94,8 @@ export function changeMembershipSync(t: Tenant, change: MembershipChange): TeamR
       invite_id=excluded.invite_id, invited_email=excluded.invited_email, removed_at=NULL, removed_by=NULL`,
       tenantId, accountId, role, rev, now, change.invitedBy, change.inviteId, change.invitedEmail ?? null);
   } else {
-    const leave = change.action === "remove" && change.actorId === accountId;
-    if (!leave && membership(t, tenantId, change.actorId)?.role !== "admin") {
+    const leave = change.action === "remove" && change.selfLeave !== false && !change.trustedAdmin && change.actorId === accountId;
+    if (!change.trustedAdmin && !leave && membership(t, tenantId, change.actorId)?.role !== "admin") {
       throw apiError("forbidden", "Only a team admin can change another membership");
     }
     if (!previous || (previous.role === "removed" && change.action !== "remove")) {

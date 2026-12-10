@@ -19,8 +19,8 @@ export const LEGACY_CONSOLE_KEY_CUTOFF = Date.UTC(2026, 11, 2);
 
 export function activeApiKeySync(t: Tenant, column: "key_hash" | "id", value: string) {
   const row = t.ctx.storage.sql
-    .exec<{ id: string; name: string; prefix: string; account_id: string | null; scopes_json: string; created_at: number; last_used_at: number | null }>(
-      `SELECT id, name, prefix, account_id, scopes_json, created_at, last_used_at FROM api_keys WHERE ${column} = ?1 LIMIT 1`,
+    .exec<{ id: string; name: string; prefix: string; account_id: string | null; created_by_account_id: string | null; scopes_json: string; created_at: number; last_used_at: number | null }>(
+      `SELECT id, name, prefix, account_id, created_by_account_id, scopes_json, created_at, last_used_at FROM api_keys WHERE ${column} = ?1 LIMIT 1`,
       value,
     )
     .toArray()[0];
@@ -35,7 +35,7 @@ export function activeApiKeySync(t: Tenant, column: "key_hash" | "id", value: st
     // Unreadable scopes fall back below, as verification always has.
   }
   // A key stored without usable scopes is a full-access key: the same rule for authentication and for the cap write.
-  return { accountId: row.account_id, id: row.id, name: row.name, createdAt: row.created_at, prefix: row.prefix, lastUsedAt: row.last_used_at, scopes: scopes.length ? scopes : ["*"] };
+  return { accountId: row.account_id, createdByAccountId: row.created_by_account_id, id: row.id, name: row.name, createdAt: row.created_at, prefix: row.prefix, lastUsedAt: row.last_used_at, scopes: scopes.length ? scopes : ["*"] };
 }
 
 export function verifyApiKeySync(t: Tenant, profile: TenantProfile, keyHash: string): VerifiedApiKey | null {
@@ -64,6 +64,7 @@ export function verifyApiKeySync(t: Tenant, profile: TenantProfile, keyHash: str
     auth: {
       tenantId: profile.id, keyId: row.id, scopes: row.scopes,
       ...(row.accountId && { accountId: row.accountId }),
+      ...(row.createdByAccountId && { createdByAccountId: row.createdByAccountId }),
       ...(row.scopes.includes("member") && (row.accountId || t.ctx.storage.sql.exec(
         "SELECT 1 FROM tenant_kv WHERE k=?", `member_scope:${row.id}`).toArray().length) && { memberGrant: true as const }),
     },
@@ -207,6 +208,47 @@ function insertMemberKey(t: Tenant, accountId: string, scopes: string, key: Awai
     VALUES (?, ?, ?, ?, ?, ?, ?)`, key.id, CONSOLE_MEMBER_KEY_NAME, key.prefix, key.keyHash, scopes, Date.now(), accountId);
 }
 
+/**
+ * Scopes that exceed a non-admin member's role or grant billing, token, or credential access.
+ * Keys created by an account holding any of these scopes (or empty/unparseable scopes, which default to "*")
+ * are revoked automatically when that account is demoted to member.
+ */
+function isDemotionRevokedScope(scope: string): boolean {
+  return (
+    scope === "*"
+    || scope === "admin"
+    || scope === "team:write"
+    || scope === "team:*"
+    || scope.startsWith("billing:")
+    || scope.startsWith("tokens:")
+    || scope.startsWith("credential:")
+  );
+}
+
+function revokeElevatedKeysOnDemotionSync(t: Tenant, accountId: string): number {
+  const sql = t.ctx.storage.sql;
+  const rows = sql.exec<{ id: string; name: string; prefix: string; scopes_json: string }>(
+    "SELECT id, name, prefix, scopes_json FROM api_keys WHERE created_by_account_id=? AND account_id IS NULL",
+    accountId,
+  ).toArray();
+  const revoked: Array<{ action: string; field: string; oldValue: unknown; newValue: unknown }> = [];
+  for (const row of rows) {
+    const scopes = parseScopes(row.scopes_json).filter((s) => s.trim().length > 0);
+    if (scopes.length === 0 || scopes.some(isDemotionRevokedScope)) {
+      sql.exec("DELETE FROM api_keys WHERE id=?", row.id);
+      sql.exec("DELETE FROM tenant_kv WHERE k=?", `member_scope:${row.id}`);
+      revoked.push({
+        action: "key_revoked_on_demotion",
+        field: row.id,
+        oldValue: { name: row.name, prefix: row.prefix, scopes: scopes.length ? scopes : ["*"] },
+        newValue: null,
+      });
+    }
+  }
+  if (revoked.length) recordOpsAuditSync(t, revoked, `account:${accountId}`, "demoted_from_admin");
+  return revoked.length;
+}
+
 export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRevision, revokeKeysRev = 0, cutoffs?: OAuthCutoffs) {
   const tenantId = requireProfile(t).id;
   const sql = t.ctx.storage.sql;
@@ -231,6 +273,9 @@ export async function applyMember(t: Tenant, { accountId, role, rev }: MemberRev
     if (revokeKeysRev > (current?.rev ?? 0)) {
       sql.exec("DELETE FROM tenant_kv WHERE k IN (SELECT 'member_scope:' || id FROM api_keys WHERE created_by_account_id=?)", accountId);
       sql.exec("DELETE FROM api_keys WHERE created_by_account_id=?", accountId);
+    }
+    if (role === "member") {
+      revokeElevatedKeysOnDemotionSync(t, accountId);
     }
     let keyId = current?.keyId ?? null;
     let sealed = current?.sealed ?? null;

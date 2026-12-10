@@ -37,10 +37,11 @@ they omit scopes. `GET /v2/tokens` hides console keys and reports `createdBy: { 
 visible key. The name can be null. `console-member` is a reserved key name.
 
 All routes below require `TEAMS_ENABLED=true`. Worker team routes refuse OAuth. Reads require `team:read`.
-Writes require a member's console key and `team:write`, except that members may leave their own team.
+Writes require `team:write` on either a team admin's console key, a creator-bound tenant API key whose creator is currently a team `admin` (cannot self-leave without console auth), or an unattributed tenant root API key (`!accountId && !createdByAccountId`). Child API keys minted by a creator-bound key inherit its `createdByAccountId`. Member keys and keys created by a demoted or removed account get `403`, except that signed-in console members may leave their own team via `DELETE /v2/team/members/:accountId`. Demoting a team `admin` to `member` automatically revokes elevated API keys they created (`*`, `admin`, `team:write`, `team:*`, `billing:*`, `tokens:*`, `credential:*`), while preserving narrow non-privileged keys. Team write audit entries attribute console sessions as `account:<id>` and API keys as `key:<id>` (with ` (createdBy:<accountId>)` when creator-bound).
 
 | Worker route | Request and result |
 | --- | --- |
+| `GET /v2/me/teams` | Returns `{ teams: [{ id, name, role, memberCount, active }] }`. A signed-in console key lists all teams the account belongs to; a single-tenant API key lists only the authenticated tenant (where `role` reflects whether the key holds `team:write`). |
 | `GET /v2/team` | Returns `team`, `you`, `members`, pending and expired `invites`, `limits` and `emailEnabled`. `you` is null for a regular API key. A member has `invitedEmail` when the invitation used a different verified address from their account email. Invite URLs are visible only to signed-in admins. |
 | `PATCH /v2/team` | Send `{ name }` (1–60 characters, excluding `://`, `<` and `>`). Returns `{ team }`. |
 | `POST /v2/team/invites` | Send `{ emails, role? }` with up to 50 addresses. The default role is `member`. Returns `{ invites, skipped }` with a reason for each skipped address. |

@@ -9,6 +9,7 @@ import { getAgentStub } from "./agent/shared.ts";
 import { ensureSandboxEnvironment } from "./camelfs/environments.ts";
 import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
 import { followSwarmTask, registerSwarmTools, SWARM_MCP_INSTRUCTIONS } from "./hosted-mcp-swarm.ts";
+import { registerAccountTools } from "./hosted-mcp-account.ts";
 import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
 import { EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
 import { registerMemoryTools } from "./hosted-mcp-memory.ts";
@@ -1676,6 +1677,9 @@ export function createTenantMcpServer(
 
   // ---- Workflows (hosted-mcp-workflows.ts) ----
   registerWorkflowTools({ env, auth, tenantStub, publicOrigin, register: register as never, upsertAgent });
+
+  // ---- Account & metadata (hosted-mcp-account.ts) ----
+  registerAccountTools({ env, auth, tenantStub, publicOrigin, register: register as never });
 
   // ---- Swarms and task control (hosted-mcp-swarm.ts) ----
   registerSwarmTools({

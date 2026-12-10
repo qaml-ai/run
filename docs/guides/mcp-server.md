@@ -114,3 +114,23 @@ The tenant Hosted MCP server (`/mcp` and `/v2/mcp`) exposes resource-grouped too
 - **`agent_maintenance_write`** (`agent:run` / `agent:admin`, `destructiveHint: true`): `ensure_repo` (`agent:admin`), `compact` (`agent:run`), `reset_context` (`agent:run`, `confirm: true`), and `import_history` (`agent:admin`, `confirm: true`).
 
 Existing Hosted MCP tools also accept optional parity parameters: `delete_agent` (`keepRepo`), `get_history` (`before`), `abort_agent` (`supersedeInputs`), and `fan_out` (`timeoutSeconds`).
+
+## v2 Hosted Tenant MCP: Account, Usage, Providers, Credentials, Team, Tokens
+
+The v2 Hosted Tenant MCP server (`/mcp`, `/v2/mcp`) provides two resource-grouped tools for tenant API keys (`disallowOAuth: true`; omitted from OAuth `tools/list` and refused with `403` over OAuth to match REST, never returning raw secrets or invite links):
+
+- **`account_read`** (`readOnlyHint: true`, bounded to 40 KB valid JSON with pagination/metadata fields first and cursor paging via `limit`/`cursor`):
+  - `get_settings` (scope `tenant:read`): account default model, availability, agent model breakdown, and onboarding `setup` state (`GET /v2/settings`).
+  - `get_usage` (scope `billing:read`, optional `days` 1–365, `by: "agent"`, `agent`, `limit`, `cursor`): daily usage rows or per-agent spend breakdown (`GET /v2/usage`).
+  - `get_auto_top_up` (scope `billing:read`): auto top-up configuration and masked card summary (`GET /v2/billing/auto-top-up`).
+  - `list_providers` (scope `*`, optional `keyScope`, paged): configured provider metadata (`provider`, `baseUrl`, `apiStyle`, `modelAliases`, declared `models`, `updatedAt`); never returns keys or header values (`GET /v2/providers`, `GET /v2/key-scopes/:scope/providers`).
+  - `list_credentials`, `get_credential` (`key`), `credential_audit` (`key`, `limit`, `cursor`) (scope `credential:read` or `credential:write`, withheld from team `member` grants): stored credential metadata and admin audit events; never returns plaintext secret values, sealed ciphertext, or placeholders (`GET /v2/credentials*`).
+  - `get_team` (scope `team:read`, behind `TEAMS_ENABLED`, paged members): team profile, members, and pending/expired invites (`GET /v2/team`; `invites[].url` is always stripped).
+  - `list_my_teams` (scope `team:read`, behind `TEAMS_ENABLED`, paged): team memberships visible to the caller (`GET /v2/me/teams`; single authenticated tenant for non-console API keys).
+  - `list_tokens` (scope `tokens:read`, `tokens:write`, or `admin`, paged): API key metadata (`id`, `name`, `prefix`, `scopes`, `createdBy`, `current`); never returns token secrets and hides internal console sign-in keys (`GET /v2/tokens`).
+  - `v1_migration` (scope `*`): pending v1 migration notice if not dismissed (`GET /v2/me/v1-migration`).
+- **`account_settings_write`** (`readOnlyHint: false`, `destructiveHint: false`, scope `*`):
+  - `update_settings`: requires `confirm: true`; updates `defaultModel` and/or `setup` (`PATCH /v2/settings`).
+  - `dismiss_v1_migration`: dismisses the v1 migration notice (`POST /v2/me/v1-migration/dismiss`).
+
+**Held back from Hosted MCP** (use the web console or direct authenticated REST API keys): minting or revoking API keys or repo tokens, writing/deleting provider keys or stored credentials, reading/rotating `webhooks/notify-secret`, billing checkout / monthly cap / auto-top-up card & charge mutations, and mutating team invites or member roles.

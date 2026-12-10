@@ -57,7 +57,7 @@ export interface ApiKeyView {
 }
 
 export interface VerifiedApiKey {
-  auth: { tenantId: string; keyId: string; scopes: string[]; accountId?: string; memberGrant?: true };
+  auth: { tenantId: string; keyId: string; scopes: string[]; accountId?: string; createdByAccountId?: string; memberGrant?: true };
   isConsoleSignInKey: boolean;
   isLegacyConsoleKeyCandidate: boolean;
 }

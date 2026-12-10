@@ -14,6 +14,7 @@ import {
   listAudit,
   listCredentials,
   parseCredentialKey,
+  parseCredentialPageParams,
   parseCredentialPut,
   putCredential,
   renderCredential,
@@ -37,12 +38,7 @@ function ctxOf(c: C, auth: AuthContext): NativeCtx {
 }
 
 function pageParams(c: C): { limit: number; after?: string } {
-  const raw = c.req.query("limit");
-  if (raw !== undefined && !/^\d{1,4}$/.test(raw)) throw new ApiError(400, "invalid_request", "limit must be a positive integer");
-  const limit = Math.min(100, Math.max(1, raw === undefined ? 50 : Number(raw)));
-  const cursor = c.req.query("cursor");
-  if (cursor !== undefined && !/^\d{1,16}:[A-Za-z0-9_-]{1,140}$/.test(cursor)) throw new ApiError(400, "invalid_request", "cursor is malformed");
-  return { limit, ...(cursor ? { after: cursor } : {}) };
+  return parseCredentialPageParams({ limit: c.req.query("limit"), cursor: c.req.query("cursor") });
 }
 
 export function registerCredentialRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: TenantRouteFn, createOnlyRequested: (r: Request) => boolean): void {
