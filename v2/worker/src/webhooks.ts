@@ -9,6 +9,7 @@ import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type QueueMessagePayload } from "./types.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 import { isOpsAlertEvent } from "./ops-alert-events.ts";
+import type { TaskNotifyMessage } from "./lib/task-notify.ts";
 
 export type { WebhookCreateResult, WebhookView };
 
@@ -150,6 +151,8 @@ export function describeQueueMessage(body: QueueMessagePayload): Record<string, 
   if (body.kind === "webhook") return { kind: body.kind, tenantId: body.tenantId, eventType: body.eventType, eventId: body.eventId };
   if (body.kind === "channel_reply") return { kind: body.kind, tenantId: body.tenantId, channelId: body.channelId, runId: body.runId };
   if (body.kind === "cma_webhook") return { kind: body.kind, tenantId: body.tenantId, eventType: body.eventType, eventId: body.eventId, endpointId: body.endpointId };
+  // Never the URL: a notify URL can carry its own token (a Slack or Zapier hook).
+  if (body.kind === "task_notify") return { kind: body.kind, tenantId: body.tenantId, eventType: body.eventType, eventId: body.eventId };
   return { kind: body.kind, tenantId: body.tenantId };
 }
 
@@ -166,6 +169,8 @@ export async function processEventsQueueBatch(
         await deliverChannelReplyMessage(env, body);
       } else if (body.kind === "cma_webhook") {
         await deliverCmaWebhookMessage(env, body, msg.attempts);
+      } else if (body.kind === "task_notify") {
+        await deliverTaskNotifyMessage(env, body, msg.attempts);
       }
       msg.ack();
     } catch (error) {
@@ -387,6 +392,38 @@ export async function deliverWebhookMessage(
   });
   if (recordable.length) await recordDeliveries(tenant, item, recordable);
   if (first) throw first.error;
+}
+
+/**
+ * One task's own notification (`notify: { webhook }`, lib/task-notify.ts) to its one URL: the account webhooks' envelope
+ * and `X-CamelRun-*` HMAC headers, signed with the tenant's task notification secret. The URL is checked again here (it
+ * was at create). 2xx is done; a 5xx, 429 or network error throws for a retry (a 429's or 503's Retry-After wins); any
+ * other 4xx, or a URL that no longer passes the SSRF check, is final and logged without the URL.
+ */
+export async function deliverTaskNotifyMessage(env: Env, item: TaskNotifyMessage, attempt = 1): Promise<void> {
+  const tenant = getTenantStub(env, item.tenantId);
+  const sealedSecret = await tenant.getTaskNotifySecret();
+  const envelope = webhookEnvelope({ ...item, kind: "webhook" });
+  const sent = await sendToWebhook(env, { url: item.url, sealedSecret }, item, envelope, attempt);
+  const log = { tenantId: item.tenantId, eventType: item.eventType, eventId: item.eventId, attempt };
+  if ("error" in sent) {
+    if (sent.delivery.error === "invalid_webhook_url" || sent.delivery.error === "redirect") {
+      console.warn({ message: "Task notification refused; not retried", ...log, reason: sent.delivery.error });
+      return;
+    }
+    // Not the fetch error itself: a runtime error message can embed the URL, and a notify URL can hold a token.
+    throw new WebhookRetryableError(`Task notification ${item.eventId} failed: ${sent.delivery.error ?? "network"}`, 0);
+  }
+  const res = sent.response;
+  // The body is never read: release the connection.
+  await res.body?.cancel().catch(() => {});
+  if (res.ok) return;
+  if (res.status < 500 && res.status !== 429) {
+    console.warn({ message: "Task notification refused by its receiver; not retried", ...log, status: res.status });
+    return;
+  }
+  const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res.headers.get("retry-after")) : undefined;
+  throw new WebhookRetryableError(`Task notification ${item.eventId} failed with HTTP ${res.status}`, res.status, retryAfterMs);
 }
 
 export const OPS_ALERT_NO_RECEIVER = "No enabled webhook of the ops alert tenant (OPS_ABUSE_ALERT_TENANT_ID) subscribes to this event";

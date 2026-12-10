@@ -1,0 +1,277 @@
+/**
+ * Hosted MCP's swarms and task control (`fan_out`, `task_result`, `task_item`, `task_cancel`, `cancel_all`, and
+ * `task_status` on `swarm:<id>` handles): a thin adapter over the core in swarm/service.ts, swarm/batch-engine.ts,
+ * lib/fan-out.ts and task-control.ts, kept apart from hosted-mcp.ts so that file only wires it in.
+ *
+ * Waits follow run-poll.ts: no call blocks longer than `MAX_WAIT_SECONDS`, and a swarm still running at the deadline is
+ * a normal result with where to poll next. A swarm's cursor is its completion sequence (items in the order they
+ * settled, swarm/batch-engine.ts `getSwarmCompletions`), so polls resume exactly where the last one stopped.
+ */
+import { z } from "zod";
+import type { AgentDO } from "./agent-do.ts";
+import { getAgentStub } from "./agent/shared.ts";
+import {
+  FAN_OUT_DEFAULT_BUDGET_USD, FAN_OUT_DEFAULT_CONCURRENCY, FAN_OUT_DEFAULT_PRESET, FAN_OUT_MAX_BUDGET_USD, FAN_OUT_MAX_ITEMS,
+  FAN_OUT_PRESETS, fanOutSwarmInput, ITEM_PLACEHOLDER,
+} from "./lib/fan-out.ts";
+import { normalizeTaskNotify } from "./lib/task-notify.ts";
+import { DeadlineError, withTimeout } from "./lib/reliable.ts";
+import { MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs, waitSecondsSchema } from "./run-poll.ts";
+import { callSwarmRpc, cancelSwarmFor, createSwarm, swarmStubFor } from "./swarm/service.ts";
+import { SWARM_MAX_CONCURRENCY, type SwarmSummary } from "./swarm/types.ts";
+import { cancelAllTasks } from "./task-control.ts";
+import type { getTenantStub } from "./tenant-rpc.ts";
+import { ApiError, extractApiError, type AuthContext, type Env, type RpcStub } from "./types.ts";
+
+type TenantStub = ReturnType<typeof getTenantStub>;
+
+/** Between reads of a swarm while waiting (each read is one Durable Object call). */
+const SWARM_POLL_MS = 2_000;
+/** A read during a wait may take this much past the deadline (45 + 2 s, well under Codex's 60 s). */
+const READ_GRACE_MS = 2_000;
+/** A swarm still going after a poll that did not wait: come back in this long. */
+const SWARM_IDLE_POLL_SECONDS = 10;
+/** Settled items per task_status poll, and per task_result page by default (max 200). */
+const SWARM_FEED_LIMIT = 50;
+const RESULT_DEFAULT_LIMIT = 50;
+const RESULT_MAX_LIMIT = 200;
+
+/** The server instructions' line about swarms and task control (appended to hosted-mcp.ts's). */
+export const SWARM_MCP_INSTRUCTIONS =
+  `- Parallel work: fan_out({ prompt: "... ${ITEM_PLACEHOLDER} ...", items: [...], budgetUsd }) runs one cloud worker per item (at most ${FAN_OUT_MAX_ITEMS}, ${FAN_OUT_DEFAULT_CONCURRENCY} at a time by default, $${FAN_OUT_DEFAULT_BUDGET_USD} budget by default) and returns taskId swarm:<id>. Poll task_status({ taskId, cursor }) for progress and newly finished items, then task_result({ taskId }) for the table and task_item({ taskId, index }) for one item in full. task_cancel({ taskId }) stops one task; cancel_all({ confirm: true }) stops everything running on the account.`;
+
+interface McpExtraLike {
+  signal: AbortSignal;
+  _meta?: { progressToken?: string | number };
+  sendNotification?(notification: Record<string, unknown>): Promise<void>;
+}
+
+type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean; idempotentHint?: boolean };
+type RegisterFn = <S extends z.ZodRawShape>(
+  name: string, title: string, description: string, inputSchema: S, annotations: ToolAnn,
+  handler: (args: z.infer<z.ZodObject<S>>, extra: McpExtraLike) => Promise<unknown>,
+  options: { scope: string | readonly string[]; skipCap?: boolean },
+) => void;
+
+export interface SwarmToolDeps {
+  env: Env;
+  auth: AuthContext;
+  tenantStub: TenantStub;
+  register: RegisterFn;
+  /** hosted-mcp.ts's run poll (as task_status on run: handles): the run's summary, task handle and cursor. */
+  pollRunTask: (handle: { agentKey: string; runId: string }, waitMs: number, cursor: number | undefined, extra: McpExtraLike) => Promise<Record<string, unknown>>;
+}
+
+const taskIdParam = z.string().min(1).max(300);
+const isTerminal = (status: string) => status === "completed" || status === "failed" || status === "cancelled";
+/** `state` as task handles report it (the scope's names): a swarm that finished is `done`, whatever its items did. */
+const swarmState = (status: SwarmSummary["status"]) => (status === "completed" ? "done" : status);
+
+function swarmProgress(summary: SwarmSummary) {
+  const p = summary.progress;
+  return {
+    done: p.completed + p.failed + p.cancelled + p.skipped,
+    total: p.total,
+    completed: p.completed,
+    failed: p.failed,
+    cancelled: p.cancelled,
+    skipped: p.skipped,
+    running: p.running,
+    pending: p.pending,
+    costUsd: summary.costUsd,
+  };
+}
+
+function swarmView(summary: SwarmSummary) {
+  return {
+    taskId: `swarm:${summary.id}`,
+    kind: "swarm" as const,
+    swarmId: summary.id,
+    status: summary.status,
+    state: swarmState(summary.status),
+    progress: swarmProgress(summary),
+    budgetUsd: summary.spendLimitUsd,
+    ...(summary.itemSpendLimitUsd !== null ? { itemBudgetUsd: summary.itemSpendLimitUsd } : {}),
+    ...(summary.budgetExceeded ? { budgetExceeded: true } : {}),
+    ...(summary.error ? { error: summary.error } : {}),
+  };
+}
+
+const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) => {
+  if (signal.aborted) return resolve();
+  const timer = setTimeout(() => { signal.removeEventListener("abort", done); resolve(); }, ms);
+  const done = () => { clearTimeout(timer); resolve(); };
+  signal.addEventListener("abort", done, { once: true });
+});
+
+/**
+ * task_status (and fan_out's optional wait) on a swarm: waits up to `waitMs` (already capped) for it to settle, then
+ * reports progress and, given `cursor`, the items settled since it (compact) with the next cursor. A swarm still
+ * running at the deadline is a normal result with `nextPollSeconds` and a hint.
+ */
+export async function followSwarmTask(
+  env: Env, tenantId: string, swarmId: string, waitMs: number, cursor: number | undefined, extra: McpExtraLike,
+): Promise<Record<string, unknown>> {
+  const stub: RpcStub<AgentDO> = await swarmStubFor(env, tenantId, swarmId);
+  const read = () => callSwarmRpc("getSwarmCompletions", () =>
+    stub.getSwarmCompletions({ tenantId, ...(cursor !== undefined ? { after: cursor } : {}), limit: SWARM_FEED_LIMIT }));
+  const deadline = Date.now() + waitMs;
+  const token = extra._meta?.progressToken;
+  let notified = 0;
+  let page = await read();
+  // Waits end when the swarm settles, at the deadline, on cancel, or as soon as a full page of new items is ready.
+  while (!isTerminal(page.summary.status) && !(cursor !== undefined && page.more) && Date.now() < deadline && !extra.signal.aborted) {
+    if (token !== undefined && extra.sendNotification) {
+      const p = swarmProgress(page.summary);
+      void extra.sendNotification({
+        method: "notifications/progress",
+        params: { progressToken: token, progress: ++notified, message: `${p.done}/${p.total} items done, $${p.costUsd.toFixed(4)}` },
+      }).catch(() => {});
+    }
+    await sleep(Math.min(SWARM_POLL_MS, Math.max(0, deadline - Date.now())), extra.signal);
+    if (extra.signal.aborted) break;
+    // A slow read near the deadline keeps the last page rather than overshooting the wait cap.
+    const last = page;
+    page = await withTimeout(read, Math.max(1_000, deadline - Date.now() + READ_GRACE_MS), "swarm poll").catch((err: unknown) => {
+      if (err instanceof DeadlineError) return last;
+      throw err;
+    });
+  }
+  const running = !isTerminal(page.summary.status);
+  return {
+    ...swarmView(page.summary),
+    ...(cursor !== undefined ? { newItems: page.items } : {}),
+    cursor: page.cursor,
+    ...(page.more ? { moreItems: true } : {}),
+    ...(running
+      ? {
+          nextPollSeconds: page.more || waitMs > 0 ? 0 : SWARM_IDLE_POLL_SECONDS,
+          hint: `Still running. Call task_status { taskId, cursor } (waitSeconds up to ${MAX_WAIT_SECONDS}) to keep waiting; each call returns within ${MAX_WAIT_SECONDS} s.`,
+        }
+      : {
+          hint: page.more
+            ? "Finished. More newly settled items wait: call task_status with the new cursor, or task_result { taskId } for the whole table."
+            : "Finished. task_result { taskId } pages the table (index, status, summary, cost); task_item { taskId, index } gives one item in full.",
+        }),
+  };
+}
+
+export function registerSwarmTools(d: SwarmToolDeps): void {
+  const tenantId = d.auth.tenantId;
+  const readAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+  const presets = Object.values(FAN_OUT_PRESETS).map((p) => `${p.slug} (${p.description})`).join("; ");
+
+  d.register("fan_out", "Fan out work to parallel cloud workers",
+    `Run one prompt over a list of items with parallel cloud workers (a swarm): each item gets its own worker, and its prompt is the template with ${ITEM_PLACEHOLDER} replaced by the item (or the item appended after a blank line when the template has no ${ITEM_PLACEHOLDER}). ` +
+    `At most ${FAN_OUT_MAX_ITEMS} items per call (split longer lists over several calls). Returns at once (or after waitSeconds, at most ${MAX_WAIT_SECONDS}) with taskId swarm:<id> and progress; poll task_status { taskId, cursor }, then task_result { taskId }. ` +
+    `Workers: preset (default ${FAN_OUT_DEFAULT_PRESET}; ${presets}), or a definition of yours; model overrides the model. ` +
+    `budgetUsd caps the whole swarm's spend (default $${FAN_OUT_DEFAULT_BUDGET_USD}, at most $${FAN_OUT_MAX_BUDGET_USD}): new workers stop starting once it is spent. concurrency defaults to ${FAN_OUT_DEFAULT_CONCURRENCY}. Results are kept 30 days.`,
+    {
+      prompt: z.string().min(1).max(100_000).describe(`Prompt template; ${ITEM_PLACEHOLDER} is replaced by each item (a string as is, anything else as JSON)`),
+      items: z.array(z.unknown()).min(1).max(FAN_OUT_MAX_ITEMS).optional().describe(`The items, one worker each (1-${FAN_OUT_MAX_ITEMS})`),
+      inputs: z.array(z.unknown()).min(1).max(FAN_OUT_MAX_ITEMS).optional().describe("Alias for items"),
+      preset: z.string().min(1).optional().describe(`Worker preset (default ${FAN_OUT_DEFAULT_PRESET})`),
+      definition: z.string().min(1).optional().describe("Slug of one of your definitions to run as each worker (instead of a preset)"),
+      model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's or definition's, else the account default)"),
+      repo: z.string().min(1).optional().describe("Not supported yet (refused): use delegate_task for coding work on a repository"),
+      concurrency: z.number().int().min(1).max(SWARM_MAX_CONCURRENCY).optional()
+        .describe(`Workers running at once (default ${FAN_OUT_DEFAULT_CONCURRENCY}, max ${SWARM_MAX_CONCURRENCY})`),
+      budgetUsd: z.number().positive().max(FAN_OUT_MAX_BUDGET_USD).optional()
+        .describe(`Spend limit of the whole swarm in USD (default ${FAN_OUT_DEFAULT_BUDGET_USD}, at most ${FAN_OUT_MAX_BUDGET_USD})`),
+      itemBudgetUsd: z.number().positive().max(FAN_OUT_MAX_BUDGET_USD).optional().describe("Spend limit of each worker in USD (at most budgetUsd)"),
+      outputSchema: z.record(z.string(), z.unknown()).optional().describe("JSON Schema each worker's answer must match (structured output per item)"),
+      notify: z.strictObject({ webhook: z.string().url() }).optional()
+        .describe("Completion notification: one signed POST (task.completed, task.failed or task.cancelled) to this https URL when the swarm settles; the receiver verifies X-CamelRun-Signature with the account's notify secret (a person reads it from GET /v2/webhooks/notify-secret)"),
+      requestId: z.string().min(1).max(120).optional().describe("Idempotency key: retrying with the same requestId returns the same swarm"),
+      wait: z.boolean().optional().describe(`Wait up to ${MAX_WAIT_SECONDS} s for the swarm to finish (same as waitSeconds: ${MAX_WAIT_SECONDS})`),
+      waitSeconds: waitSecondsSchema.optional().describe(`Seconds to wait for the swarm to finish before returning (0-${MAX_WAIT_SECONDS}, default 0); it keeps running either way`),
+    },
+    { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    async (args, extra) => {
+      // Validated here as well as in the core, so a bad URL is refused before anything else is looked at.
+      if (args.notify) normalizeTaskNotify(d.env, args.notify);
+      const { input, budgetUsd, concurrency, preset } = fanOutSwarmInput(args);
+      const { swarm, created } = await createSwarm(d.env, d.auth, input);
+      const followed = await followSwarmTask(d.env, tenantId, swarm.id,
+        resolveWaitMs({ wait: args.wait, waitSeconds: args.waitSeconds }, 0), 0, extra);
+      return {
+        ...followed,
+        concurrency: swarm.concurrency ?? concurrency,
+        budgetUsd: swarm.spendLimitUsd ?? budgetUsd,
+        ...(preset ? { preset } : { definition: args.definition }),
+        ...(args.notify ? { notify: "webhook" } : {}),
+        ...(created ? {} : { retried: true }),
+      };
+    },
+    { scope: "agent:run" });
+
+  d.register("task_result", "Task result",
+    `A task's result by taskId. For swarm:<id> (fan_out), a page of its table: index, status, a summary of up to 400 characters and the cost of each item, with nextCursor (an item index) while more remain; task_item { taskId, index } gives one item in full. For run:<agentKey>:<runId>, the run's reply, structured output, usage and status (as get_run).`,
+    {
+      taskId: taskIdParam.describe("Task handle: swarm:<id> or run:<agentKey>:<runId>"),
+      cursor: z.number().int().min(0).optional().describe("Swarms: the item index to start at (nextCursor from the last page)"),
+      limit: z.number().int().min(1).max(RESULT_MAX_LIMIT).optional().describe(`Swarms: items per page (default ${RESULT_DEFAULT_LIMIT}, max ${RESULT_MAX_LIMIT})`),
+      status: z.enum(["pending", "running", "completed", "failed", "cancelled", "skipped"]).optional().describe("Swarms: only items with this status"),
+    }, readAnn,
+    async ({ taskId, cursor, limit, status }, extra) => {
+      const handle = parseTaskId(taskId);
+      if (handle.kind === "run") return d.pollRunTask(handle, 0, undefined, extra);
+      const stub = await swarmStubFor(d.env, tenantId, handle.swarmId);
+      const page = await callSwarmRpc("getSwarmTable", () =>
+        stub.getSwarmTable({ tenantId, ...(cursor !== undefined ? { cursor } : {}), limit: limit ?? RESULT_DEFAULT_LIMIT, ...(status ? { status } : {}) }));
+      return { ...swarmView(page.summary), items: page.items, nextCursor: page.nextCursor };
+    },
+    { scope: "agent:read" });
+
+  d.register("task_item", "Task item",
+    "One item of a swarm (fan_out) in full: its text, structured output, files changed, branch, usage, cost, error and the worker's agent and run ids.",
+    {
+      taskId: taskIdParam.describe("Task handle: swarm:<id>"),
+      index: z.number().int().min(0).describe("Item index (0-based, the order of fan_out's items)"),
+    }, readAnn,
+    async ({ taskId, index }) => {
+      const handle = parseTaskId(taskId);
+      if (handle.kind !== "swarm") throw new ApiError(400, "invalid_task_id", "task_item takes a swarm:<id> handle; for a run use task_result or get_run");
+      const stub = await swarmStubFor(d.env, tenantId, handle.swarmId);
+      const item = await callSwarmRpc("getSwarmItem", () => stub.getSwarmItem(tenantId, index));
+      return { taskId: taskId.trim(), ...item };
+    },
+    { scope: "agent:read" });
+
+  d.register("task_cancel", "Cancel a task",
+    "Stop one task by taskId. swarm:<id>: cancels the swarm (no new workers; running workers are aborted; finished items are kept). run:<agentKey>:<runId>: cancels that run (aborts it if running, drops it if queued). A task already finished is reported, not an error.",
+    { taskId: taskIdParam.describe("Task handle: swarm:<id> or run:<agentKey>:<runId>") },
+    { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    async ({ taskId }) => {
+      const handle = parseTaskId(taskId);
+      if (handle.kind === "swarm") {
+        const summary = await cancelSwarmFor(d.env, tenantId, handle.swarmId);
+        return { ...swarmView(summary), cancelled: summary.status === "cancelled" };
+      }
+      const entry = await d.tenantStub.resolveAgent(handle.agentKey);
+      if (!entry) throw new ApiError(404, "agent_not_found", `Agent '${handle.agentKey}' not found`);
+      const stub = getAgentStub(d.env, entry.id);
+      try {
+        const run = await stub.cancelRun(handle.runId);
+        return { taskId: taskId.trim(), kind: "run", runId: run.id, status: run.status, cancelled: run.status === "cancelled" };
+      } catch (err) {
+        if (extractApiError(err)?.code !== "run_changed") throw err;
+        const run = await stub.getRun(handle.runId);
+        return { taskId: taskId.trim(), kind: "run", runId: run.id, status: run.status, cancelled: false, note: `The run had already ${run.status === "completed" ? "completed" : "ended"}; nothing to cancel.` };
+      }
+    },
+    { scope: "agent:run" });
+
+  d.register("cancel_all", "Cancel all tasks",
+    "Kill switch: cancel every running swarm and abort every running or queued run on this account (all agents, not only tasks started here). Runs paused for input, schedules and voice calls are left alone. Requires confirm: true. Returns what was stopped; more: true means call again with the returned cursor.",
+    {
+      confirm: z.boolean().describe("Must be true: this stops all running work on the account"),
+      cursor: z.string().min(1).max(200).nullish().describe("From a previous result with more: true, to continue after the agents it reached"),
+    },
+    { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    async ({ confirm, cursor }) => {
+      if (confirm !== true) throw new ApiError(400, "confirmation_required", "cancel_all stops every running task on the account; call it again with confirm: true if that is what your person wants. Nothing was stopped.");
+      return cancelAllTasks(d.env, tenantId, cursor ? { cursor } : {});
+    },
+    { scope: "agent:run" });
+}

@@ -31,6 +31,8 @@ import { readWatchableRuns } from "./alarm-sources.ts";
 import { PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist, watchRunForParent } from "./delegation.ts";
 import { broadcastEphemeralEvent } from "./events.ts";
+import { registerRunTaskNotify } from "./delivery.ts";
+import { normalizeTaskNotify } from "../lib/task-notify.ts";
 import { assertNotForkSeeding, sealStoredHeaders } from "./storage.ts";
 import { readMemoryMounts } from "./workspace.ts";
 
@@ -527,6 +529,11 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     throw new ApiError(400, "invalid_verify", "A run with a verify step must use whileRunning: queue");
   }
   const idempotencyKey = body.idempotencyKey?.trim() || null;
+  // The run's own completion notification (lib/task-notify.ts): SSRF-checked before anything is written.
+  const notify = normalizeTaskNotify(t.env, body.notify);
+  if (notify && whileRunning === "steer") {
+    throw new ApiError(400, "invalid_request", "A run with notify must use whileRunning: queue");
+  }
 
   if (idempotencyKey) {
     const existing = t.ctx.storage.sql
@@ -674,6 +681,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
           runId, body.channelWatch.channelId, body.channelWatch.tenantId, now, body.channelWatch.stream ? 1 : 0,
         );
       }
+      if (notify) registerRunTaskNotify(t, runId, notify.webhook, now);
       if (files.length > 0) {
         t.ctx.storage.sql.exec(
           `INSERT INTO run_files (run_id, files_json) VALUES (?1, ?2)`,
@@ -713,6 +721,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
             t.ctx.storage.transactionSync(() => {
               t.ctx.storage.sql.exec(`DELETE FROM run_files WHERE run_id = ?1`, runId);
               t.ctx.storage.sql.exec(`DELETE FROM channel_run_watches WHERE run_id = ?1`, runId);
+              t.ctx.storage.sql.exec(`DELETE FROM run_task_notifies WHERE run_id = ?1`, runId);
               t.ctx.storage.sql.exec(`DELETE FROM runs WHERE id = ?1 AND status = 'queued'`, runId);
             });
             throw abuseErr;
@@ -755,6 +764,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       t.ctx.storage.transactionSync(() => {
         t.ctx.storage.sql.exec(`DELETE FROM run_files WHERE run_id = ?1`, runId);
         t.ctx.storage.sql.exec(`DELETE FROM channel_run_watches WHERE run_id = ?1`, runId);
+        t.ctx.storage.sql.exec(`DELETE FROM run_task_notifies WHERE run_id = ?1`, runId);
         t.ctx.storage.sql.exec(`DELETE FROM runs WHERE id = ?1 AND status = 'queued' AND admission_state = 'enqueuing'`, runId);
       });
       throw err;
@@ -917,6 +927,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         runId, body.channelWatch.channelId, body.channelWatch.tenantId, now, body.channelWatch.stream ? 1 : 0,
       );
     }
+    if (notify) registerRunTaskNotify(t, runId, notify.webhook, now);
     if (files.length > 0) {
       t.ctx.storage.sql.exec(
         `INSERT INTO run_files (run_id, files_json) VALUES (?1, ?2)`,

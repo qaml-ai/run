@@ -891,6 +891,11 @@ export interface StartRunInput {
    * asks for the run's text as it is written (a channel that streams counts as an event subscriber).
    */
   channelWatch?: { channelId: string; tenantId: string; stream: boolean };
+  /**
+   * Completion notification for this run (lib/task-notify.ts): when it completes, fails, is cancelled or asks for
+   * input, one signed `task.*` event is POSTed to `webhook` (SSRF-checked, retried). `null` or absent: none.
+   */
+  notify?: { webhook: string } | null;
 }
 
 export const CONSOLE_SESSION_KEY_NAME = "console-session";
@@ -1090,6 +1095,20 @@ export type QueueMessagePayload =
       createdAt: number;
       /** The event's `data`: `type`, `id`, `organization_id`, `workspace_id` and the type's own ids. */
       data: Record<string, unknown>;
+    }
+  | {
+      /**
+       * A task's own completion notification (`notify: { webhook }` on a run or swarm, lib/task-notify.ts): one signed
+       * POST to that one URL, with the account webhooks' envelope and HMAC headers, signed with the tenant's task
+       * notification secret (`GET /v2/webhooks/notify-secret`).
+       */
+      kind: "task_notify";
+      tenantId: string;
+      url: string;
+      eventType: string;
+      eventId: string;
+      createdAt: number;
+      payload: Record<string, unknown>;
     };
 
 export class ApiError extends Error {

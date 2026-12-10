@@ -899,6 +899,11 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   browser sessions: sealed in the agent for the run, applied to their origin only, removed from every session
   (cookies included) when the run ends, and never logged or returned. Not with `whileRunning: "steer"`, and not on
   `POST /v2/runs` (400).
+  The optional `notify: { webhook: "https://..." }` is the run's own completion notification (`lib/task-notify.ts`):
+  when the run completes, fails or is cancelled, and each time it pauses for input, one signed event is POSTed to that
+  URL (`task.completed`, `task.failed`, `task.cancelled`, `task.input_required`; see "Task notifications" under
+  Webhooks). The URL passes the same SSRF check as account webhooks when the run is created (`400
+  invalid_webhook_url`) and again at each send. Not with `whileRunning: "steer"` (400).
   The optional `spendLimitUsd` stops a run when metered usage reaches the limit. Charges from a model response or VM command that crosses the limit still count. A limit of zero stops the run before calling the model. A request that supplies a limit must use `whileRunning: "queue"`. Steering an active run keeps its existing limit.
 
   A new message normally supersedes a run parked on a pending input (`input_required`): the input is closed and the
@@ -1015,12 +1020,31 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
 - `POST /v2/agents/:idOrKey/workflows/:workflowId/cancel` -> stops a `running` or `idle` workflow (`status: "stopped"`).
 - `POST /v2/agents/:idOrKey/workflows/:workflowId/resume` -> `{ budgetUsd?: number | null }` resumes an `idle` workflow.
 - **Swarms (Batch / Fan-out API)**: durable parallel fan-out hosted on an unconfigured `AgentDO` (`swarm:<tenantId>:<swarmId>`) sharing the core `executeSwarmChild` engine:
-  - `POST /v2/swarms`: `{ target?, items (or inputs), concurrency?, outputSchema?, spendLimitUsd?, itemSpendLimitUsd?, timeoutSeconds?, branch?, fork?, keepAgents?, idempotencyKey?, metadata?, wait? }` -> `202` (`wait: false`) or `200` (`wait: true`) with `SwarmSummary` / `SwarmDetail`. Up to 2,000 items (chunked 250 items per `AlarmJobs` wave; `wait: true` capped at 250 items), concurrency `1–100` (default `25`), total request body <= 16 MiB. Runs upfront validation and funding (`402 insufficient_credits`) before indexing, seals tool/MCP auth headers in SQLite, and redacts them on reads.
+  - `POST /v2/swarms`: `{ target?, items (or inputs), concurrency?, outputSchema?, spendLimitUsd?, itemSpendLimitUsd?, timeoutSeconds?, branch?, fork?, keepAgents?, idempotencyKey?, metadata?, notify?, wait? }` -> `202` (`wait: false`) or `200` (`wait: true`) with `SwarmSummary` / `SwarmDetail`. Up to 2,000 items (chunked 250 items per `AlarmJobs` wave; `wait: true` capped at 250 items), concurrency `1–100` (default `25`), total request body <= 16 MiB. Runs upfront validation and funding (`402 insufficient_credits`) before indexing, seals tool/MCP auth headers in SQLite, and redacts them on reads.
   - `GET /v2/swarms`: list recent swarms (`?limit=50&status=...`; retains up to 500 newest terminal rows per tenant).
   - `GET /v2/swarms/:swarmId`: progress counts, aggregate `usage` / `costUsd`, and paginated `items` (`?limit=50&cursor=...&status=...&includeItems=true`).
   - `GET /v2/swarms/:swarmId/items/:index`: read a single item's full output, structured data, branch, and usage.
   - `POST /v2/swarms/:swarmId/cancel`: cancel a running swarm and mark remaining items `cancelled`.
   - `DELETE /v2/swarms/:swarmId`: cancel (if running), wipe Swarm DO storage, and remove from `swarms_index` (terminal swarms also self-clean after 30 days).
+  - Settling: every swarm that completes, fails (its 6-hour limit) or is cancelled raises the account webhook event
+    `swarm.completed`, `swarm.failed` or `swarm.cancelled` (`data`: `taskId: "swarm:<id>"`, `swarmId`, `status`,
+    `progress { total, completed, failed, cancelled, skipped }`, `costUsd`, `spendLimitUsd`, `budgetExceeded`, `error?`,
+    `metadata?`; envelope `id` `evt_swarm_<id>_<status>`), from the Swarm DO's outbox in the transaction that settles it
+    (retried on 5xx, 429 and network errors; any other 4xx is final). With `notify: { webhook }` the swarm also POSTs
+    one `task.<status>` event with the same `data` to that URL (see "Task notifications").
+  - Hosted MCP's `fan_out` is this route with MCP defaults (concurrency 10, a $5 budget, at most 250 items, the
+    `camelrun/research` worker preset); `task_status`, `task_result`, `task_item` and `task_cancel` read and stop swarms
+    by `swarm:<id>` (`docs/guides/swarms-from-mcp.md`). Running workers from a definition that attaches
+    credentials (on `fan_out` or `POST /v2/swarms`) takes what attaching a credential takes: a tenant key with
+    `credential:read` or `credential:write` (`403` for an OAuth session, a team member's key or a narrower scoped key).
+- `POST /v2/cancel-all` with `{ "confirm": true }` (scope `agent:run`): the account's kill switch. Cancels every
+  running swarm, then aborts every agent that has a run holding a busy slot or waiting in the admission queue (its
+  running and queued runs). Runs paused on `input_required`, schedules and voice calls are left alone. At most 100
+  swarms and 400 agents per call (stateless runs are not agents and end on their own). Returns `{ swarmsCancelled:
+  [ids], agentsStopped: [{ id, key, cancelledRunIds }], runsCancelled, failures: [{ kind, id, code }], more, cursor }`;
+  `more: true` means call again with `{ "confirm": true, "cursor": <cursor> }`, which continues after the agents
+  already reached. Without `confirm: true`:
+  `400 confirmation_required`, nothing stopped. Hosted MCP's `cancel_all` is the same.
   - Agents with `builtins: ["swarm"]` get `map_agents`, `run_agents`, and `get_swarm_result` (up to 250 items synchronously, capped at 24,000 chars per tool response, self-targeting refused).
 - `POST /v2/agents/:idOrKey/dream`: triggers an immediate or scheduled memory-consolidation pass writing `/workspace/MEMORY.md`.
   A pass folds the history it has not seen yet into the file (compacted turns included), oldest first, in chunks
@@ -1132,6 +1156,26 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     - `kind: "search"`: `agentId`, `runId`, `actor`, `context`, `keyScope?`, `model` (`web_search:<provider>`), `provider` (the one that answered), `fallbackFrom?` (`[{ provider, code }]`: what failed first when a listed fallback answered), `searches: 1`, `billingMode` (`platform`; `byok` when the tenant's own search key answered, at `costUsd: 0`), `costUsd`, `callId`, `cost: { usd: costUsd, source: "catalog" }`. A search that failed on every provider is no event.
     - `kind: "browser"`: the same identity, `model` (`browser:<engine>`), `provider` (`cloudflare` or `cdp`), `engine`, `browserMs` (`null` when Browser Run sent no `X-Browser-Ms-Used`; billed nothing), `billingMode` (`platform`; `byok` for the tenant's own CDP browser, at $0), `costUsd`, `callId` (`session:<sessionId>` for a session's time), `cost`. A session's event carries the identity of the run that opened it (`runId`, `actor`, `context`, `keyScope?`, stored when it opened), `closedBy`: `close` (`browser_close`), `idle` (its idle timeout), `run_end` (an ephemeral session at its run's end), `agent_delete` or `max_lifetime` (4 hours after it opened), and `idleMs` (its open time with no browser call in flight); `closedInRunId` names the later run it was closed in, when that is not the opening run. Its time joins the opening run's `usage` only when it closes in that run; otherwise it is settled on its own. A session opened by a run without an `actor` (or outside a run) sends no event.
     - The envelope `id` (and `X-CamelRun-Delivery`) is stable per call (`evt_usage_search_<callId>_<runId>`, `evt_usage_browser_<callId>_<n>_<runId>`; a session's is `evt_usage_browser_session%3A<sessionId>_0_<runId>`, `runId` being the opening run): a retried delivery or a re-executed call is the same event; count each `id` once. The run's `usage` totals the same costs in `webSearchUsd` and `browserUsd`.
+
+- **Task notifications** (`notify: { webhook }` on `POST /v2/agents/:idOrKey/runs`, `POST /v2/swarms`, and Hosted
+  MCP's `delegate_task` and `fan_out`): one POST per event to that task's own URL, separate from the account's
+  webhooks. The same envelope (`{ id, type, tenantId, createdAt, data }`) and headers (`X-CamelRun-Signature:
+  t=<unix>,v1=<hex HMAC-SHA256 of "<t>.<body>">`, `X-CamelRun-Event`, `X-CamelRun-Delivery`, `X-CamelRun-Timestamp`)
+  as account webhooks, signed with the account's **task notification secret**. Types: `task.completed`,
+  `task.failed`, `task.cancelled` (a run or swarm settled) and `task.input_required` (a run paused for an answer; not
+  terminal, it can come again). `data.taskId` is the handle (`run:<agentKey>:<runId>` or `swarm:<id>`); a run's `data`
+  adds `agentKey`, `runId`, `text` (at most 2,000 characters), `output` (left out above 8,000 JSON characters, with
+  `outputTruncated: true`), `error`, and for `task.input_required` `input: { inputId, kind, prompt }`; a swarm's is
+  the `swarm.*` data above. The envelope `id` is stable per task and type (`evt_task_<runId or swarmId>_<status>`, and
+  `evt_task_<runId>_input_required_<inputId>` per input): count it once. Sent
+  from the task's Durable Object outbox in the transaction that settles it, with the account webhooks' SSRF check
+  (again at send time), 10-second limit and no redirects; 5xx, 429 and network errors are retried with backoff (about
+  25 minutes in all), any other 4xx is final. Slack and email targets are not supported yet (`400`).
+  - `GET /v2/webhooks/notify-secret` returns `{ secret }` (created on first use); `POST
+    /v2/webhooks/notify-secret/rotate` replaces it and returns the new one, and later deliveries use it. Both need the
+    account's own key or the `admin` scope: never an OAuth session, a team member's key or a narrower scoped key, so a
+    local agent's MCP session never sees the secret (it would land in the model's transcript). One secret per account
+    keeps every receiver's check the same. `notify` on `POST /v2/runs` (stateless) is `400`.
 
 ## Channels
 

@@ -285,6 +285,11 @@ export function ensureSql(t: Agent): void {
         created_at INTEGER NOT NULL,
         stream INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS run_task_notifies (
+        run_id TEXT PRIMARY KEY,
+        url TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS inputs (
         id TEXT PRIMARY KEY,
         run_id TEXT NOT NULL,

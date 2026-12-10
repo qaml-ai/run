@@ -20,7 +20,9 @@ import { redactSecretObject } from "../lib/redact.ts";
 import { logEvent } from "../lib/reliable.ts";
 import { openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { extractApiError, type Env, type RunUsage } from "../types.ts";
+import { extractApiError, type Env, type QueueMessagePayload, type RunUsage } from "../types.ts";
+import { boundedJson, normalizeTaskNotify, taskNotifyMessage, type TaskNotify } from "../lib/task-notify.ts";
+import { deliverDueAppWebhooks } from "../agent/delivery.ts";
 import {
   cleanupEphemeralAgent,
   createSwarmBudgetController,
@@ -43,6 +45,7 @@ import {
   SWARM_PAGE_MAX_LIMIT,
   SWARM_RETENTION_MS,
   SWARM_SYNC_MAX_ITEMS,
+  SWARM_TOOL_SUMMARY_MAX_CHARS,
   SWARM_WAVE_MAX_ITEMS,
   truncateSummary,
   type SwarmAggregateUsage,
@@ -74,6 +77,8 @@ interface SwarmStoredConfig {
   fork?: boolean;
   keepAgents: boolean;
   metadata: Record<string, unknown> | null;
+  /** The swarm's own completion notification (lib/task-notify.ts); absent on swarms created before it. */
+  notify?: TaskNotify | null;
   parentContext?: {
     parentAgentId: string;
     parentKey: string;
@@ -191,7 +196,8 @@ function ensureSwarmSql(t: Agent): void {
       error_json TEXT,
       started_at INTEGER,
       ended_at INTEGER,
-      attempts INTEGER NOT NULL DEFAULT 0
+      attempts INTEGER NOT NULL DEFAULT 0,
+      done_seq INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_swarm_items_status ON swarm_items(status, idx ASC);
   `);
@@ -337,6 +343,7 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
   timeoutSeconds: number;
   keepAgents: boolean;
   defaultTarget: SwarmTarget | null;
+  notify: TaskNotify | null;
   normalizedItems: Array<{
     idx: number;
     prompt: string;
@@ -374,6 +381,7 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
   const itemSpendLimitUsd = normalizeOptionalSpendLimit(input.itemSpendLimitUsd, "itemSpendLimitUsd");
   const timeoutSeconds = normalizeItemTimeoutSeconds(input.timeoutSeconds);
   const keepAgents = Boolean(input.keepAgents ?? input.keepAgent ?? false);
+  const notify = normalizeTaskNotify(env, input.notify);
   const defaultTarget = input.target !== undefined ? input.target : null;
   if (defaultTarget !== null) {
     validateSwarmTargetConfig(env, defaultTarget);
@@ -433,6 +441,7 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
     timeoutSeconds,
     keepAgents,
     defaultTarget,
+    notify,
     normalizedItems,
   };
 }
@@ -493,6 +502,7 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
     timeoutSeconds,
     keepAgents,
     defaultTarget,
+    notify,
     normalizedItems,
   } = validateSwarmCreateInput(t.env, input);
 
@@ -515,6 +525,7 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
     ...(input.fork || input.forkRepo ? { fork: true } : {}),
     keepAgents,
     metadata: input.metadata && typeof input.metadata === "object" && !Array.isArray(input.metadata) ? input.metadata : null,
+    ...(notify ? { notify } : {}),
     parentContext: params.parentContext
       ? {
           parentAgentId: params.parentContext.parentAgentId,
@@ -533,7 +544,10 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
     }),
   );
 
-  t.ctx.storage.transactionSync(() => {
+  // Two starts of the same swarm (a concurrent idempotent retry that passed every check) both awaited above: the one
+  // that writes first wins, and the other returns that swarm rather than failing on swarm_meta's primary key.
+  const raced = t.ctx.storage.transactionSync(() => {
+    if (readMetaOrNull(t)) return true;
     t.ctx.storage.sql.exec(
       `INSERT INTO swarm_meta (
          id, swarm_id, tenant_id, idempotency_key, status, config_json, total_items,
@@ -578,7 +592,13 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
       time: now + SWARM_TICK_INTERVAL_MS,
       retry: "retry",
     });
+    return false;
   });
+  if (raced) {
+    const winner = readMetaOrNull(t)!;
+    if (winner.tenant_id !== params.tenantId) throw apiError("swarm_not_found", `Swarm '${params.swarmId}' not found`);
+    return input.wait === true ? waitSwarm(t, params.tenantId) : buildSummary(t, winner);
+  }
 
   await t.alarmJobs.rearm().catch((err) => {
     logEvent("swarm_alarm_arm_failed", { swarmId: params.swarmId, error: err }, { level: "warn" });
@@ -600,6 +620,18 @@ export async function startSwarm(t: Agent, params: StartSwarmParams): Promise<Sw
 
   const meta = readMetaOrNull(t)!;
   return buildSummary(t, meta);
+}
+
+/**
+ * A waiting retry of an existing swarm: drives it to the end (as `wait: true` does) and returns it with its items. Never
+ * creates one: a swarm that is gone is `swarm_not_found`, so the caller goes through every create check again.
+ */
+export async function waitSwarm(t: Agent, tenantId: string): Promise<SwarmDetail> {
+  t.ensureSql();
+  const meta = readMetaOrNull(t);
+  if (!meta || meta.tenant_id !== tenantId) throw apiError("swarm_not_found", "Swarm not found");
+  if (meta.status === "running") await driveSwarm(t);
+  return getSwarm(t, { tenantId, includeItems: true, limit: Math.min(meta.total_items, SWARM_PAGE_MAX_LIMIT) });
 }
 
 export async function getSwarm(
@@ -733,7 +765,9 @@ export async function cancelSwarm(t: Agent, tenantId: string): Promise<SwarmSumm
       now,
       JSON.stringify({ code: "swarm_cancelled", message: "Swarm was cancelled" }),
     );
+    queueSwarmSettledInTx(t);
   });
+  await armSwarmOutbox(t);
 
   const hasActiveLoop = rt.drivePromise !== null;
   // Abort active worker loop immediately.
@@ -814,6 +848,9 @@ export async function deleteSwarm(t: Agent, tenantId: string): Promise<{ deleted
 export async function runSwarmCleanupAlarm(t: Agent): Promise<void> {
   const meta = readMetaOrNull(t);
   if (!meta || !isTerminalSwarmStatus(meta.status)) return;
+  // The tenant's index row goes first (a retry of the job finds the tables still there): an idempotency key whose
+  // swarm is gone must not name it any more.
+  await getTenantStub(t.env, meta.tenant_id).deleteSwarmIndex(meta.swarm_id);
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(`DROP TABLE IF EXISTS swarm_items`);
     t.ctx.storage.sql.exec(`DROP TABLE IF EXISTS swarm_meta`);
@@ -833,6 +870,211 @@ export async function runSwarmTickAlarm(t: Agent): Promise<AlarmJobOutcome> {
     return { rescheduleAt: Date.now() + (remaining > 0 ? SWARM_WAVE_RESCHEDULE_MS : SWARM_TICK_INTERVAL_MS) };
   }
   return;
+}
+
+// ---- Settle events, completion cursor and compact views (Hosted MCP `fan_out`, `task_status`, `task_result`) ----
+
+export const SWARM_OUTBOX_JOB = "camelrun:swarm_outbox";
+export const SWARM_OUTBOX_JOB_FN = "camelrun_swarm_outbox";
+
+/** The account webhook event for a settled swarm (`swarm.completed`, `swarm.failed`, `swarm.cancelled`). */
+export const swarmEventType = (status: SwarmStatus): string => `swarm.${status}`;
+
+/** `data` of a swarm's settle events: the handle, counts and cost (items: task_result / GET /v2/swarms/:id). */
+export function swarmSettledPayload(summary: SwarmSummary): Record<string, unknown> {
+  return {
+    taskId: `swarm:${summary.id}`,
+    kind: "swarm",
+    swarmId: summary.id,
+    status: summary.status,
+    progress: {
+      total: summary.progress.total,
+      completed: summary.progress.completed,
+      failed: summary.progress.failed,
+      cancelled: summary.progress.cancelled,
+      skipped: summary.progress.skipped,
+    },
+    costUsd: summary.costUsd,
+    spendLimitUsd: summary.spendLimitUsd,
+    budgetExceeded: summary.budgetExceeded,
+    ...(summary.error ? { error: summary.error } : {}),
+    ...(summary.metadata ? (boundedJson(summary.metadata) !== undefined ? { metadata: summary.metadata } : { metadataTruncated: true }) : {}),
+  };
+}
+
+/**
+ * Inside the transaction that settles the swarm: the account event (`swarm.<status>`, every account webhook that
+ * subscribes) and, with `notify`, the swarm's own `task.<status>` notification, on this object's outbox. Event ids are
+ * the swarm's and the status's, so settling twice adds nothing. A swarm DO has no agent config, so its outbox is
+ * driven by the `camelrun_swarm_outbox` alarm job (`armSwarmOutbox`), not the agent's periodic alarm.
+ */
+function queueSwarmSettledInTx(t: Agent): void {
+  const meta = readMetaOrNull(t);
+  if (!meta || !isTerminalSwarmStatus(meta.status)) return;
+  const summary = buildSummary(t, meta);
+  const payload = swarmSettledPayload(summary);
+  const now = Date.now();
+  const insert = (id: string, message: unknown, required: number) => t.ctx.storage.sql.exec(
+    "INSERT OR IGNORE INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, ?)",
+    id, JSON.stringify(message), now, required,
+  );
+  const accountEventId = `evt_swarm_${meta.swarm_id}_${meta.status}`;
+  // required 0, as run.completed: retried on 5xx, 429 and network errors up to APP_WEBHOOK_MAX_ATTEMPTS (about
+  // 25 minutes), a receiver's other 4xx is final. Never uncapped: a dead endpoint must not keep this object waking.
+  insert(accountEventId, {
+    kind: "webhook", tenantId: meta.tenant_id, eventType: swarmEventType(meta.status), eventId: accountEventId,
+    createdAt: now, payload,
+  } satisfies QueueMessagePayload, 0);
+  const cfg = JSON.parse(meta.config_json) as SwarmStoredConfig;
+  if (cfg.notify?.webhook) {
+    const message = taskNotifyMessage(meta.tenant_id, cfg.notify.webhook, `task.${meta.status}`, `evt_task_${meta.swarm_id}_${meta.status}`, payload);
+    insert(message.eventId, message, 0);
+  }
+  t.alarmJobs.pushSync({ id: SWARM_OUTBOX_JOB, fn: SWARM_OUTBOX_JOB_FN, time: now, retry: "retry" });
+}
+
+async function armSwarmOutbox(t: Agent): Promise<void> {
+  await t.alarmJobs.rearm().catch((err) => {
+    logEvent("swarm_outbox_arm_failed", { error: err }, { level: "warn" });
+  });
+}
+
+/** The swarm outbox job: deliver what is due, then come back for retries (backoff is in the rows). */
+export async function runSwarmOutboxAlarm(t: Agent): Promise<AlarmJobOutcome> {
+  await deliverDueAppWebhooks(t, Date.now(), () => t.destroying);
+  const next = t.ctx.storage.sql
+    .exec<{ due: number | null }>("SELECT MIN(next_attempt_at) AS due FROM app_webhook_deliveries")
+    .one().due;
+  return next === null ? undefined : { rescheduleAt: Math.max(Date.now() + 250, next) };
+}
+
+/** One row of a swarm's compact table (`task_result`) and of its completion feed (`task_status` newItems). */
+export interface SwarmCompactItem {
+  index: number;
+  status: SwarmItemStatus;
+  summary: string;
+  costUsd: number;
+  error?: { code: string; message: string };
+}
+
+function compactItem(row: Pick<SwarmItemRow, "idx" | "status" | "summary" | "text" | "output_json" | "cost_usd" | "error_json">, maxChars: number): SwarmCompactItem {
+  const error = row.error_json ? (JSON.parse(row.error_json) as { code: string; message: string }) : null;
+  const source = row.summary || row.text || row.output_json || error?.message || "";
+  return {
+    index: row.idx,
+    status: row.status,
+    summary: truncateSummary(source, maxChars).summary,
+    costUsd: Number((Number(row.cost_usd ?? 0)).toFixed(8)),
+    ...(error ? { error: { code: error.code, message: truncateSummary(error.message, 300).summary } } : {}),
+  };
+}
+
+// Only the head of a long reply or output is read: a compact row shows at most a few hundred characters of it.
+const COMPACT_COLUMNS = "idx, status, summary, CASE WHEN summary IS NULL OR summary = '' THEN substr(text, 1, 1000) END AS text, "
+  + "CASE WHEN (summary IS NULL OR summary = '') AND (text IS NULL OR text = '') THEN substr(output_json, 1, 1000) END AS output_json, cost_usd, error_json";
+/**
+ * A page of compact items stays under this many JSON characters, so Hosted MCP's pretty-printed result (indentation
+ * adds about a fifth) never reaches its 100,000-character cap and loses `nextCursor`.
+ */
+const COMPACT_PAGE_MAX_CHARS = 60_000;
+
+/** How many of `items` fit in the page budget (always at least one, so a cursor moves). */
+function fitPage(items: SwarmCompactItem[]): number {
+  let chars = 2;
+  for (let i = 0; i < items.length; i++) {
+    chars += JSON.stringify(items[i]).length + 1;
+    if (chars > COMPACT_PAGE_MAX_CHARS && i > 0) return i;
+  }
+  return items.length;
+}
+
+/** Swarm DOs whose `swarm_items` already has `done_seq` (checked once per isolate, not on every poll). */
+const doneSeqReady = new WeakSet<Agent>();
+
+/**
+ * Settled items get a completion sequence (`done_seq`) the first time a reader asks: every item settled since the last
+ * read gets a number above every number already handed out, so a cursor over it never skips or repeats an item, even
+ * though items finish out of order. Assigned in a read, not at each of the engine's settle writes, so it covers swarms
+ * created before the column existed.
+ */
+function assignDoneSeqs(t: Agent): void {
+  const sql = t.ctx.storage.sql;
+  if (!doneSeqReady.has(t)) {
+    // Swarms created before the column: add it (and its index) once.
+    const hasColumn = sql.exec<{ name: string }>("PRAGMA table_info(swarm_items)").toArray().some((c) => c.name === "done_seq");
+    if (!hasColumn) sql.exec("ALTER TABLE swarm_items ADD COLUMN done_seq INTEGER");
+    sql.exec("CREATE INDEX IF NOT EXISTS idx_swarm_items_done_seq ON swarm_items(done_seq)");
+    doneSeqReady.add(t);
+  }
+  t.ctx.storage.transactionSync(() => {
+    const pending = sql.exec<{ idx: number }>(
+      "SELECT idx FROM swarm_items WHERE done_seq IS NULL AND status NOT IN ('pending', 'running') ORDER BY ended_at, idx",
+    ).toArray();
+    if (!pending.length) return;
+    let next = Number(sql.exec<{ m: number | null }>("SELECT MAX(done_seq) AS m FROM swarm_items").one().m ?? 0);
+    for (const { idx } of pending) sql.exec("UPDATE swarm_items SET done_seq = ?1 WHERE idx = ?2", ++next, idx);
+  });
+}
+
+function readTenantMeta(t: Agent, tenantId: string): SwarmMetaRow {
+  t.ensureSql();
+  const meta = readMetaOrNull(t);
+  if (!meta || meta.tenant_id !== tenantId) throw apiError("swarm_not_found", "Swarm not found");
+  // Resume a swarm an eviction interrupted (as getSwarm does).
+  if (meta.status === "running" && !getRuntime(t).drivePromise) t.ctx.waitUntil(driveSwarm(t).catch(() => {}));
+  return meta;
+}
+
+/**
+ * The swarm's summary and the items settled after completion cursor `after` (oldest first, at most `limit`), compact.
+ * `cursor` is the last item's sequence (pass it back); `more` says more settled items wait. Without `after`, no items
+ * and the current cursor (0 is the start: every settled item).
+ */
+export async function getSwarmCompletions(
+  t: Agent, opts: { tenantId: string; after?: number; limit?: number; summaryChars?: number },
+): Promise<{ summary: SwarmSummary; items: SwarmCompactItem[]; cursor: number; more: boolean }> {
+  const meta = readTenantMeta(t, opts.tenantId);
+  assignDoneSeqs(t);
+  if (opts.after === undefined) {
+    // No cursor yet: where the feed stands now, so the next poll returns only what settles after it.
+    const max = Number(t.ctx.storage.sql.exec<{ m: number | null }>("SELECT MAX(done_seq) AS m FROM swarm_items").one().m ?? 0);
+    return { summary: buildSummary(t, meta), items: [], cursor: max, more: false };
+  }
+  const after = Math.max(0, Math.floor(opts.after));
+  const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)));
+  const rows = t.ctx.storage.sql.exec<Parameters<typeof compactItem>[0] & { done_seq: number }>(
+    `SELECT ${COMPACT_COLUMNS}, done_seq FROM swarm_items WHERE done_seq > ?1 ORDER BY done_seq LIMIT ?2`, after, limit + 1,
+  ).toArray();
+  const compact = rows.slice(0, limit).map((r) => compactItem(r, opts.summaryChars ?? 200));
+  const fit = fitPage(compact);
+  return {
+    summary: buildSummary(t, meta),
+    items: compact.slice(0, fit),
+    cursor: fit ? rows[fit - 1]!.done_seq : after,
+    more: rows.length > fit,
+  };
+}
+
+/** A page of the swarm's compact table by item index (`task_result`): 400-character summaries and costs. */
+export async function getSwarmTable(
+  t: Agent, opts: { tenantId: string; cursor?: number; limit?: number; status?: SwarmItemStatus },
+): Promise<{ summary: SwarmSummary; items: SwarmCompactItem[]; nextCursor: number | null }> {
+  const meta = readTenantMeta(t, opts.tenantId);
+  const start = Math.max(0, Math.floor(opts.cursor ?? 0));
+  const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)));
+  const rows = (opts.status
+    ? t.ctx.storage.sql.exec<Parameters<typeof compactItem>[0]>(
+        `SELECT ${COMPACT_COLUMNS} FROM swarm_items WHERE status = ?1 AND idx >= ?2 ORDER BY idx LIMIT ?3`, opts.status, start, limit + 1)
+    : t.ctx.storage.sql.exec<Parameters<typeof compactItem>[0]>(
+        `SELECT ${COMPACT_COLUMNS} FROM swarm_items WHERE idx >= ?1 ORDER BY idx LIMIT ?2`, start, limit + 1)
+  ).toArray();
+  const compact = rows.slice(0, limit).map((r) => compactItem(r, SWARM_TOOL_SUMMARY_MAX_CHARS));
+  const fit = fitPage(compact);
+  return {
+    summary: buildSummary(t, meta),
+    items: compact.slice(0, fit),
+    nextCursor: rows.length > fit ? rows[fit]!.idx : null,
+  };
 }
 
 async function syncSwarmIndex(t: Agent, summary: SwarmSummary): Promise<void> {
@@ -1182,15 +1424,21 @@ export function driveSwarm(t: Agent): Promise<void> {
               now,
               JSON.stringify({ code: "swarm_timeout", message: "Swarm exceeded 6-hour wall-clock limit" }),
             );
+            queueSwarmSettledInTx(t);
           });
+          await armSwarmOutbox(t);
         } else if (remaining === 0) {
           const now = Date.now();
           const finalStatus: SwarmStatus = finalMeta.cancelled_at !== null ? "cancelled" : "completed";
-          t.ctx.storage.sql.exec(
-            `UPDATE swarm_meta SET status = ?1, ended_at = ?2 WHERE id = 1 AND status = 'running'`,
-            finalStatus,
-            now,
-          );
+          t.ctx.storage.transactionSync(() => {
+            const changed = t.ctx.storage.sql.exec(
+              `UPDATE swarm_meta SET status = ?1, ended_at = ?2 WHERE id = 1 AND status = 'running'`,
+              finalStatus,
+              now,
+            ).rowsWritten > 0;
+            if (changed) queueSwarmSettledInTx(t);
+          });
+          await armSwarmOutbox(t);
         } else {
           // More waves remain: sync intermediate progress and immediately reschedule next wave via AlarmJobs.
           await syncSwarmIndex(t, buildSummary(t, finalMeta));

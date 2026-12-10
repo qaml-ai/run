@@ -92,6 +92,15 @@ export async function registerSwarm(
   };
 }
 
+/** The swarm registered under an idempotency key, if any (a retried create returns it before any funding check). */
+export async function findSwarmByIdempotencyKey(t: Tenant, key: string): Promise<SwarmIndexEntry | null> {
+  ensureSwarmsIndexSql(t);
+  const row = t.ctx.storage.sql
+    .exec<SwarmIndexRow>(`SELECT * FROM swarms_index WHERE idempotency_key = ?1 LIMIT 1`, key.trim())
+    .toArray()[0];
+  return row ? toEntry(row) : null;
+}
+
 export async function getSwarmIndex(t: Tenant, swarmId: string): Promise<SwarmIndexEntry | null> {
   ensureSwarmsIndexSql(t);
   const row = t.ctx.storage.sql

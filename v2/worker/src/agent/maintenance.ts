@@ -12,7 +12,7 @@ import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiH
 import { hasRunningVerification, VERIFY_ACTIVE_FN, VERIFY_ACTIVE_JOB } from "../pi/engine-verify.ts";
 import { deliverDueSettlements, closeRunAgentSegmentSql, reconcileUnsettledRuns, settlementDueAt } from "../pi/settlement-outbox.ts";
 import { DREAM_SETTLEMENT_JOB, DREAM_SETTLEMENT_JOB_FN, DREAM_STEP_JOB_FN, drainDreamRunnerSettlements, hasActiveDreamJob, readDreamIdleCooldownUntil, runDreamStepJob, startIdleAgentDream } from "./dreams.ts";
-import { runSwarmCleanupAlarm, runSwarmTickAlarm, SWARM_CLEANUP_JOB_FN, SWARM_TICK_JOB_FN } from "../swarm/batch-engine.ts";
+import { runSwarmCleanupAlarm, runSwarmOutboxAlarm, runSwarmTickAlarm, SWARM_CLEANUP_JOB_FN, SWARM_OUTBOX_JOB_FN, SWARM_TICK_JOB_FN } from "../swarm/batch-engine.ts";
 import { computeNextScheduleDue } from "../schedules.ts";
 import { readAlarmSources } from "./alarm-sources.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
@@ -472,6 +472,8 @@ export async function runAlarmJob(t: Agent, job: AlarmJob, generation: number): 
     case SWARM_CLEANUP_JOB_FN:
       await runSwarmCleanupAlarm(t);
       return;
+    case SWARM_OUTBOX_JOB_FN:
+      return await runSwarmOutboxAlarm(t);
     case "camelrun_idle_compact":
       await t.runIdleCompactionJob(job.payload);
       return;

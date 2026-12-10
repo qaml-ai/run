@@ -8,6 +8,7 @@ export const vaultSites: Record<VaultNamespace, Record<string, readonly string[]
     provider_keys: ["sealed_api_key", "sealed_headers_json"],
     scoped_provider_keys: ["sealed_api_key", "sealed_headers_json"],
     webhooks: ["sealed_secret"],
+    task_notify_secrets: ["sealed_secret"],
     cma_webhook_endpoints: ["sealed_secret"],
     channels: ["sealed_secret", "sealed_credentials", "sealed_webhook_secret", "agent_config_json"],
     definitions: ["config_json"],

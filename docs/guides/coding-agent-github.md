@@ -153,8 +153,9 @@ What `delegate_task` does:
   result names the one used. None: the task is refused before anything starts, with the command to store one.
 - **Waiting**: `waitSeconds` (0 to 45, default 0) waits for the task inside the call; it keeps running either way.
   `requestId` makes a retry return the same task and branch (`retried: true`), changing nothing.
-- **Not yet**: `notify: { webhook }` is refused (per-task webhooks are planned); use
-  [account webhooks](webhooks.md) for `run.completed`, or poll.
+- **Notification**: `notify: { webhook }` POSTs one signed `task.completed`, `task.failed`, `task.cancelled` (or
+  `task.input_required`) event to that URL; see [swarms-from-mcp.md](swarms-from-mcp.md#completion-notifications).
+  `task_cancel { taskId }` stops the task; [fan_out](swarms-from-mcp.md) runs many workers in parallel.
 
 `upsert_agent` and `start_agent` take `githubRepos` (with `credential`, never `token`), `sandbox` and `network` too,
 for agents you configure yourself.

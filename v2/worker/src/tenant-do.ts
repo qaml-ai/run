@@ -38,6 +38,7 @@ import * as ops from "./tenant/ops.ts";
 import * as repos from "./tenant/repos.ts";
 import * as runtime from "./tenant/runtime.ts";
 import * as swarms from "./tenant/swarms.ts";
+import * as taskControl from "./tenant/task-control.ts";
 import * as voice from "./tenant/voice.ts";
 
 export { getTenantStub } from "./tenant-rpc.ts";
@@ -310,9 +311,16 @@ export class TenantDO extends DurableObject<Env> {
   updateAgentRepo(agentId: string, repoId: string | null, branch: string): Promise<void> { return agents.updateAgentRepo(tenant(this), agentId, repoId, branch); }
   registerSwarm(input: Parameters<typeof swarms.registerSwarm>[1]): ReturnType<typeof swarms.registerSwarm> { return swarms.registerSwarm(tenant(this), input); }
   getSwarmIndex(swarmId: string): ReturnType<typeof swarms.getSwarmIndex> { return swarms.getSwarmIndex(tenant(this), swarmId); }
+  findSwarmByIdempotencyKey(key: string): ReturnType<typeof swarms.findSwarmByIdempotencyKey> { return swarms.findSwarmByIdempotencyKey(tenant(this), key); }
   updateSwarmIndex(patch: Parameters<typeof swarms.updateSwarmIndex>[1]): Promise<void> { return swarms.updateSwarmIndex(tenant(this), patch); }
   listSwarms(opts?: Parameters<typeof swarms.listSwarms>[1]): ReturnType<typeof swarms.listSwarms> { return swarms.listSwarms(tenant(this), opts); }
   deleteSwarmIndex(swarmId: string): ReturnType<typeof swarms.deleteSwarmIndex> { return swarms.deleteSwarmIndex(tenant(this), swarmId); }
+  /** Running and queued runs' agents and running swarms, for the `cancel_all` kill switch (task-control.ts). */
+  listActiveWork(opts?: { afterAgentId?: string }): Promise<taskControl.ActiveWork> { return taskControl.listActiveWork(tenant(this), opts); }
+  /** The sealed task notification secret (lib/task-notify.ts), created on first use. */
+  getTaskNotifySecret(): Promise<string> { return taskControl.getTaskNotifySecret(tenant(this)); }
+  revealTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.revealTaskNotifySecret(tenant(this)); }
+  rotateTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.rotateTaskNotifySecret(tenant(this)); }
   reportRunStates(agentId: string, reports: RunReport[]): Promise<void> { return agents.reportRunStates(tenant(this), agentId, reports); }
 
   async listAgents(): Promise<AgentListEntry[]>;

@@ -211,6 +211,8 @@ export interface SwarmCreateInput {
   idempotencyKey?: string;
   metadata?: Record<string, unknown> | null;
   wait?: boolean;
+  /** Completion notification (lib/task-notify.ts): one signed `task.<status>` POST to `webhook` when the swarm settles. */
+  notify?: { webhook: string } | null;
 }
 
 // ---- Durable Swarm Records & Views ----

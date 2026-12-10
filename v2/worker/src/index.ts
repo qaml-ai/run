@@ -43,6 +43,7 @@ import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
 import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, normalizeSandboxInput, resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerSwarmRoutes } from "./swarm/routes.ts";
+import { cancelAllTasks } from "./task-control.ts";
 import { AGENT_DEFAULT_STORE_PREFIX } from "./memory-stores.ts";
 import { assertHistoryStoresExist, attachAgentToHistoryStore, detachAgentFromHistoryStoreIfPresent, historyErrorToApiError } from "./history-stores.ts";
 import { registerHistoryStoreRoutes } from "./history-store-routes.ts";
@@ -2398,6 +2399,9 @@ app.post("/v2/runs", tenantRoute("agent:run", async (c, auth) => {
   if (rawAdmission !== undefined && rawAdmission !== "reject") {
     throw new ApiError(400, "invalid_request", '`admission` on stateless runs must be "reject"');
   }
+  if ((body as { notify?: unknown }).notify !== undefined && (body as { notify?: unknown }).notify !== null) {
+    throw new ApiError(400, "invalid_request", "`notify` applies to agent runs (POST /v2/agents/:idOrKey/runs) and swarms; a stateless run answers in its response");
+  }
   if ((body as { browserCredentials?: unknown }).browserCredentials !== undefined) {
     throw new ApiError(400, "invalid_request", "`browserCredentials` apply to an agent's browser sessions (POST /v2/agents/:id/runs); a stateless run has none");
   }
@@ -2746,6 +2750,25 @@ const getImageHandler = async (c: {
 
 app.get("/v2/images/:id", getImageHandler);
 app.get("/v2/media/:id", getImageHandler);
+
+// The task notification secret (lib/task-notify.ts): signs every `notify: { webhook }` delivery of this account. The
+// account's own key or an admin's (scope `admin`): never an OAuth session, a team member's key or a narrower scoped key,
+// so never a local agent's MCP session.
+app.get("/v2/webhooks/notify-secret", tenantRoute("admin", { disallowOAuth: true }, async (c, auth) =>
+  c.json(await getTenantStub(c.env, auth.tenantId).revealTaskNotifySecret()),
+));
+app.post("/v2/webhooks/notify-secret/rotate", tenantRoute("admin", { disallowOAuth: true }, async (c, auth) =>
+  c.json(await getTenantStub(c.env, auth.tenantId).rotateTaskNotifySecret()),
+));
+
+// Kill switch (task-control.ts): cancel every running swarm and abort every running or queued run of this account.
+app.post("/v2/cancel-all", tenantRoute("agent:run", async (c, auth) => {
+  const body = await c.req.json().catch(() => null) as { confirm?: unknown; cursor?: unknown } | null;
+  if (body?.confirm !== true) {
+    throw new ApiError(400, "confirmation_required", "Send {\"confirm\": true} to cancel every running swarm and abort every running or queued run of this account");
+  }
+  return c.json(await cancelAllTasks(c.env, auth.tenantId, typeof body.cursor === "string" && body.cursor ? { cursor: body.cursor } : {}));
+}));
 
 app.post("/v2/webhooks", tenantRoute(async (c, auth) => {
   const body = (await c.req.json()) as {
