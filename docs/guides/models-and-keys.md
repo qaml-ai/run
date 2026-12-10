@@ -40,8 +40,8 @@ OpenRouter 266). The console's model pickers offer the usable ones.
 
 `q` (text the id must contain, e.g. `?q=luna`) and `reasoning=true|false` narrow the list, as `provider` does. The same
 model can be listed under several providers (`azure/gpt-6-luna`, `openai/gpt-6-luna`, `openrouter/openai/gpt-6-luna`):
-each is its own route and price, so nothing is merged. `?limit=` (1–100) and `?cursor=` return a page `{ models, total,
-nextCursor?, defaultModel }`, with `detail=false` for compact entries; Hosted MCP `list_models` always pages (30
+each is its own route and price, so nothing is merged. `?limit=` (1–100) and `?cursor=` return a page `{ defaultModel,
+total, nextCursor?, models }`; `detail=false` gives compact entries, paged or not; Hosted MCP `list_models` always pages (30
 compact models by default). Without them the reply is the whole array, as before.
 
 **Retired models.** When a provider retires a model, camelRun keeps its catalog row, so usage already recorded on it
