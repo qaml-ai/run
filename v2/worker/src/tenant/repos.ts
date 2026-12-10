@@ -229,6 +229,8 @@ export async function createRepo(t: Tenant, body?: {
     existingLineage?: string;
     defaultRef?: string;
     commit?: string;
+    /** True for internal non-workspace repositories (memory stores, dreams, staged files); suppresses `repo.*` events. */
+    internal?: boolean;
     /** Also points this agent at the new repo (what `updateAgentRepo` does), in the same call; `branch` defaults to the repo's. */
     forAgent?: { agentId: string; branch?: string };
     /** Source fork details; when set, emits a transactional `repo.forked` webhook event. */
@@ -246,7 +248,7 @@ export async function createRepo(t: Tenant, body?: {
   if (!lineage) {
     const cfs = new CamelFsClient(t.env, profile.id);
     const calledAt = Date.now();
-    const created = await cfs.createLineage();
+    const created = await cfs.createLineage(undefined, body?.internal ? { internal: true } : undefined);
     const lineageMs = Date.now() - calledAt;
     const serverMs = (created as { serverMs?: number }).serverMs;
     // A new repository's lineage: the call into its new Durable Object (lineageHopMs, its creation) and the lineage's

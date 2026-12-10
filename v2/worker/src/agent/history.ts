@@ -3,7 +3,7 @@
 import { asyncCallsExist } from "./async-tools.ts";
 import { closeForReset } from "../pi/async-tool-calls.ts";
 import type { Agent } from "./context.ts";
-import { CamelFsClient } from "../camelfs.ts";
+import { CamelFsClient, resolveForkSourceCommit } from "../camelfs.ts";
 import { mintAgentToken, randomId, sealSecret, vaultKeys } from "../crypto.ts";
 import type { ForkPage } from "../pi/agent-engine.ts";
 import { importChunks } from "../pi/migrate.ts";
@@ -336,6 +336,7 @@ export async function forkAgent(t: Agent, body?: {
       sourceRef: sourceCfg.branch,
       ...(resolvedAtCommit ? { atCommit: resolvedAtCommit } : {}),
     });
+    const sourceCommit = await resolveForkSourceCommit(cfs, sourceLineage, sourceCfg.branch, forkedLin, resolvedAtCommit);
     const repoRec = await tenantStub.createRepo({
       name: `${newKey}-repo`,
       existingLineage: forkedLin.lineage,
@@ -345,7 +346,7 @@ export async function forkAgent(t: Agent, body?: {
         repoId: sourceCfg.repoId ?? null,
         lineage: sourceLineage,
         sourceRef: sourceCfg.branch,
-        atCommit: forkedLin.commit,
+        atCommit: sourceCommit,
         source: "agent",
         actor: `agent:${sourceCfg.id}`,
       },

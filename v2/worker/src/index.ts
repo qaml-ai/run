@@ -28,7 +28,7 @@ import {
   parseRequestCredentials,
   verifyAdminHeader,
 } from "./auth.ts";
-import { CamelFsClient, useCloudflareCamelfsBackend } from "./camelfs.ts";
+import { CamelFsClient, resolveForkSourceCommit, useCloudflareCamelfsBackend } from "./camelfs.ts";
 import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { registerVaultResealRoute } from "./vault-reseal-routes.ts";
@@ -1224,6 +1224,7 @@ app.post("/v2/repos/:repoId/fork", repoRoute("repo:write", async (c, { auth, ten
   const body = await readOptionalJson<{ name?: string; sourceRef?: string; atCommit?: string }>(c);
   const sourceRef = body.sourceRef || repo.defaultRef;
   const forked = await cfs.forkLineage(repo.lineage, { sourceRef, atCommit: body.atCommit });
+  const atCommit = await resolveForkSourceCommit(cfs, repo.lineage, sourceRef, forked, body.atCommit, repo.commit);
   return c.json(await tenantStub.createRepo({
     name: body.name || `${repo.name}-fork`,
     existingLineage: forked.lineage,
@@ -1233,7 +1234,7 @@ app.post("/v2/repos/:repoId/fork", repoRoute("repo:write", async (c, { auth, ten
       repoId: repo.repoId,
       lineage: repo.lineage,
       sourceRef,
-      atCommit: forked.commit,
+      atCommit,
       source: "api",
       actor: `tenant:${auth.tenantId}`,
     },

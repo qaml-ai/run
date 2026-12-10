@@ -43,7 +43,7 @@ export async function stageFileToRepo(
   let repo = existingRepo ?? null;
   let created = false;
   if (!repo) {
-    const res = await ctx.tenant.createRepo({ name: opts.repoName });
+    const res = await ctx.tenant.createRepo({ name: opts.repoName, internal: true });
     repo = { repoId: res.repoId, lineage: res.lineage, ref: res.defaultRef };
     created = true;
   }

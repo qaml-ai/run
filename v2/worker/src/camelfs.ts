@@ -390,7 +390,10 @@ export class CamelFsClient {
     }
   }
 
-  async createLineage(lineage?: string): Promise<{
+  async createLineage(
+    lineage?: string,
+    opts?: { internal?: boolean },
+  ): Promise<{
     lineage: string;
     defaultRef: string;
     commit: string;
@@ -401,7 +404,11 @@ export class CamelFsClient {
       if (id.includes("/")) {
         throw new ApiError(400, "invalid_request", "lineage id must not contain '/'");
       }
-      return this.lineageStub(id).createLineage({ lineage: id, tenantId: this.tenantId });
+      return this.lineageStub(id).createLineage({
+        lineage: id,
+        tenantId: this.tenantId,
+        ...(opts?.internal ? { internal: true } : {}),
+      });
     }
     return this.request("POST", "/v1/lineages", {
       lineage: lineage ?? "*",
@@ -427,15 +434,17 @@ export class CamelFsClient {
       sourceRef?: string;
       targetRef?: string;
       atCommit?: string;
+      internal?: boolean;
     },
-  ): Promise<{ lineage: string; ref: string; commit: string; tree: string }> {
+  ): Promise<{ lineage: string; ref: string; commit: string; tree: string; sourceCommit?: string }> {
     if (this.nativeCloudflare) {
       return this.lineageStub(lineage).forkLineage({ ...(opts ?? {}), tenantId: this.tenantId });
     }
+    const { internal: _internal, ...httpOpts } = opts ?? {};
     return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/fork`, {
       lineage: "*",
       scopes: ["repo:read", "repo:write"],
-      body: opts ?? {},
+      body: httpOpts,
     });
   }
 
@@ -892,4 +901,29 @@ export function normalizeRepoPath(rawPath: string): string {
   }
   cleaned = cleaned.replace(/^\/+/, "");
   return cleaned;
+}
+
+/**
+ * Resolves the source-side commit hash at which a fork was cut (`repo.forked.atCommit`). Prefers
+ * `forked.sourceCommit` returned directly by `forkLineage` (correct even when shallow forks mint a
+ * fresh root commit), then explicit `atCommit`, then the source ref head, then `fallbackCommit`.
+ */
+export async function resolveForkSourceCommit(
+  cfs: Pick<CamelFsClient, "listRefs">,
+  sourceLineage: string,
+  sourceRef: string,
+  forked: { commit: string; sourceCommit?: string },
+  explicitAtCommit?: string | null,
+  fallbackCommit?: string | null,
+): Promise<string> {
+  if (forked.sourceCommit) return forked.sourceCommit;
+  const explicit = explicitAtCommit?.trim();
+  if (explicit) return explicit;
+  try {
+    const refHead = (await cfs.listRefs(sourceLineage, sourceRef)).refs.find((r) => r.name === sourceRef)?.commit;
+    if (refHead) return refHead;
+  } catch {
+    // Best effort: fall back below if the source lineage is unreachable.
+  }
+  return fallbackCommit?.trim() || forked.commit;
 }
