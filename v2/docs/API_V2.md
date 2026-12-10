@@ -1034,8 +1034,9 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     one `task.<status>` event with the same `data` to that URL (see "Task notifications").
   - Hosted MCP's `fan_out` is this route with MCP defaults (concurrency 10, a $5 budget, at most 250 items, the
     `camelrun/research` worker preset); `task_status`, `task_result`, `task_item` and `task_cancel` read and stop swarms
-    by `swarm:<id>` (`docs/guides/swarms-from-mcp.md`). A connected app (OAuth) cannot run workers from a definition
-    that attaches credentials (`403`), as with `upsert_agent`.
+    by `swarm:<id>` (`docs/guides/swarms-from-mcp.md`). Running workers from a definition that attaches
+    credentials (on `fan_out` or `POST /v2/swarms`) takes what attaching a credential takes: a tenant key with
+    `credential:read` or `credential:write` (`403` for an OAuth session, a team member's key or a narrower scoped key).
 - `POST /v2/cancel-all` with `{ "confirm": true }` (scope `agent:run`): the account's kill switch. Cancels every
   running swarm, then aborts every agent that has a run holding a busy slot or waiting in the admission queue (its
   running and queued runs). Runs paused on `input_required`, schedules and voice calls are left alone. At most 100

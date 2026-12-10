@@ -9,7 +9,7 @@
  *   send, 10 s deadline, no redirects, retries with backoff on 5xx, 429 and network errors; any other 4xx is final.
  * - **Signing**: the tenant's *task notification secret*, one per account, never sent over MCP (it would land in the
  *   model's transcript): a person reads it with `GET /v2/webhooks/notify-secret` and rotates it with
- *   `POST /v2/webhooks/notify-secret/rotate` (full API key). A per-task secret returned by `fan_out` would put a
+ *   `POST /v2/webhooks/notify-secret/rotate` (the account key or the `admin` scope). A per-task secret returned by `fan_out` would put a
  *   signing secret into every transcript that started a task; one account secret keeps receivers simple too.
  * - **Events**: `task.completed`, `task.failed`, `task.cancelled` and (runs only, not terminal) `task.input_required`;
  *   `data.taskId` is the task handle (`run:<agentKey>:<runId>` or `swarm:<id>`). Account webhooks also get
@@ -102,7 +102,7 @@ function runNotifyInput(data: Record<string, unknown>): Record<string, unknown> 
   return {
     inputId,
     ...(typeof data.kind === "string" ? { kind: data.kind } : {}),
-    ...(prompt !== undefined ? { prompt } : data.prompt !== undefined ? { promptTruncated: true } : {}),
+    ...(prompt !== undefined ? { prompt } : data.prompt !== undefined && data.prompt !== null ? { promptTruncated: true } : {}),
   };
 }
 

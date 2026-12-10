@@ -266,7 +266,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
     "Kill switch: cancel every running swarm and abort every running or queued run on this account (all agents, not only tasks started here). Runs paused for input, schedules and voice calls are left alone. Requires confirm: true. Returns what was stopped; more: true means call again with the returned cursor.",
     {
       confirm: z.boolean().describe("Must be true: this stops all running work on the account"),
-      cursor: z.string().min(1).max(200).optional().describe("From a previous result with more: true, to continue after the agents it reached"),
+      cursor: z.string().min(1).max(200).nullish().describe("From a previous result with more: true, to continue after the agents it reached"),
     },
     { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     async ({ confirm, cursor }) => {

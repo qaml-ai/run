@@ -20,6 +20,10 @@ by its handle:
   check and retries. Signed with the account's task notification secret: `GET /v2/webhooks/notify-secret`,
   `POST /v2/webhooks/notify-secret/rotate` (account key or `admin` scope only; never over MCP).
 - Account webhooks get `swarm.completed`, `swarm.failed` and `swarm.cancelled` for every swarm.
+- Running swarm workers from a definition that attaches credentials (`fan_out { definition }`, `POST /v2/swarms`
+  `{ target: { definition } }`) now needs a tenant key with `credential:read` or `credential:write`, as attaching one
+  does: `403` for OAuth sessions, team member keys and narrower scoped keys (`POST /v2/swarms` took any `agent:run`
+  key before).
 - Hosted MCP errors for `402` (out of credit, monthly cap) and `429` (busy agents, rate limits) now say what to do.
 
 See `docs/guides/swarms-from-mcp.md` and `v2/docs/API_V2.md` (Swarms, Webhooks).

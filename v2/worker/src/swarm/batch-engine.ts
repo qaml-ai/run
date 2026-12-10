@@ -827,6 +827,9 @@ export async function deleteSwarm(t: Agent, tenantId: string): Promise<{ deleted
 export async function runSwarmCleanupAlarm(t: Agent): Promise<void> {
   const meta = readMetaOrNull(t);
   if (!meta || !isTerminalSwarmStatus(meta.status)) return;
+  // The tenant's index row goes first (a retry of the job finds the tables still there): an idempotency key whose
+  // swarm is gone must not name it any more.
+  await getTenantStub(t.env, meta.tenant_id).deleteSwarmIndex(meta.swarm_id);
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(`DROP TABLE IF EXISTS swarm_items`);
     t.ctx.storage.sql.exec(`DROP TABLE IF EXISTS swarm_meta`);

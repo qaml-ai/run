@@ -22,10 +22,13 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import {
+  FAN_OUT_MAX_ITEM_PROMPT_CHARS,
   FAN_OUT_DEFAULT_BUDGET_USD, FAN_OUT_DEFAULT_CONCURRENCY, FAN_OUT_MAX_ITEMS, fanOutSwarmInput, renderItemPrompt,
 } from "../worker/src/lib/fan-out.ts";
 import { errorGuidance } from "../worker/src/lib/mcp-errors.ts";
 import { runNotifyEventId, runNotifyPayload, TASK_NOTIFY_JSON_MAX } from "../worker/src/lib/task-notify.ts";
+import { assertMayRunDefinitionWorkers } from "../worker/src/swarm/definition-access.ts";
+import type { AuthContext } from "../worker/src/types.ts";
 
 const ADMIN_SECRET = "test-admin-secret-mcp-swarm";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -92,6 +95,12 @@ describe("fan_out core mapping (lib/fan-out.ts)", () => {
     assert.equal((fanOutSwarmInput({ prompt: "x", items: ["a"], model: "   " }).input.target as { config: { model?: string } }).config.model, undefined);
     assert.equal(fanOutSwarmInput({ prompt: "x", items: Array.from({ length: 250 }, (_, i) => i) }).input.items.length, 250);
     assert.equal(renderItemPrompt("{{item}} and {{item}}", 7), "7 and 7");
+    // Items are literal: no $-replacement patterns (which would also grow a prompt past its checked length).
+    for (const item of ["$$", "$&", "$`", "$'", "costs $5 $$PID"]) assert.equal(renderItemPrompt("[{{item}}]", item), `[${item}]`);
+    const sneaky = "$`".repeat(50_000);
+    assert.equal(renderItemPrompt("a".repeat(1_000) + "{{item}}", sneaky).length, 1_000 + sneaky.length);
+    err(() => fanOutSwarmInput({ prompt: "a".repeat(90_000) + "{{item}}".repeat(100), items: ["$`".repeat(1_000)] }),
+      new RegExp(`at most ${FAN_OUT_MAX_ITEM_PROMPT_CHARS} per item`));
   });
 
   it("run notifications: one event id per input, the input's details, bounded output", () => {
@@ -107,6 +116,21 @@ describe("fan_out core mapping (lib/fan-out.ts)", () => {
     assert.equal(big.output, undefined);
     assert.equal(big.outputTruncated, true);
     assert.equal((big.text as string).length, 2_000);
+  });
+
+  it("runs workers from a credential-bearing definition only for a key with a credential scope", () => {
+    const withCreds = { credentials: [{ credential: "stripe" }] };
+    const key = (scopes: string[], extra: Partial<AuthContext> = {}): AuthContext => ({ kind: "tenant", tenantId: "t", scopes, ...extra });
+    const denied = (auth: AuthContext) => assert.throws(() => assertMayRunDefinitionWorkers(auth, "d", withCreds), (e: { status?: number }) => e.status === 403);
+    denied({ kind: "oauth", tenantId: "t", scopes: ["agents", "mcp"] });
+    denied(key(["agent:run", "mcp"]));
+    denied(key(["member"], { memberGrant: true }));
+    denied({ kind: "agent", tenantId: "t", agentId: "a", scopes: ["agent:run"] });
+    assertMayRunDefinitionWorkers(key(["*"]), "d", withCreds);
+    assertMayRunDefinitionWorkers(key(["agent:run", "credential:read"]), "d", withCreds);
+    // A definition without credentials: any caller that may run.
+    assertMayRunDefinitionWorkers({ kind: "oauth", tenantId: "t", scopes: ["agents"] }, "d", {});
+    assertMayRunDefinitionWorkers(key(["member"], { memberGrant: true }), "d", { credentials: [] });
   });
 
   it("explains 402 and 429 refusals", () => {
@@ -186,6 +210,10 @@ describe("swarms and task control over Hosted MCP", () => {
       req.on("data", (c) => (body += c));
       req.on("end", () => {
         received.push({ path: req.url ?? "", headers: req.headers, body });
+        if (req.url?.startsWith("/redirect")) {
+          res.writeHead(302, { location: `${hookBase}/redirected` }).end();
+          return;
+        }
         res.writeHead(req.url?.startsWith("/fail") ? 500 : req.url?.startsWith("/bad") ? 400 : 200).end("ok");
       });
     });
@@ -401,6 +429,13 @@ describe("swarms and task control over Hosted MCP", () => {
     await waitFor("the refused delivery", async () => received.some((r) => r.path === "/bad"));
     await sleep(6_000);
     assert.equal(received.filter((r) => r.path === "/bad").length, 1, "a 400 is not retried");
+    // A redirect is refused and not followed or retried.
+    const redirected = await api("POST", "/v2/agents/notify-bot/runs", { prompt: "redirect me", notify: { webhook: `${hookBase}/redirect` }, wait: true });
+    assert.equal(redirected.status, 200, redirected.text);
+    await waitFor("the redirected delivery", async () => received.some((r) => r.path === "/redirect"));
+    await sleep(6_000);
+    assert.equal(received.filter((r) => r.path === "/redirect").length, 1, "a redirect is not retried");
+    assert.equal(received.filter((r) => r.path === "/redirected").length, 0, "a redirect is not followed");
     // A stateless run has no task to notify about.
     const stateless = await api("POST", "/v2/runs", { model: "mock/echo", prompt: "x", notify: { webhook: `${hookBase}/x` } });
     assert.equal(stateless.status, 400, stateless.text);
@@ -411,10 +446,89 @@ describe("swarms and task control over Hosted MCP", () => {
     const scoped = String(minted.json.token ?? minted.json.apiKey ?? minted.json.key ?? "");
     assert.equal((await api("GET", "/v2/webhooks/notify-secret", undefined, scoped)).status, 403);
     assert.equal((await api("POST", "/v2/webhooks/notify-secret/rotate", undefined, scoped)).status, 403);
+    // Nor an agent's own token.
+    const holder = await api("PUT", "/v2/agents/token-holder", { model: "mock/echo", builtins: [] });
+    const agentToken = String(holder.json.agentToken ?? "");
+    assert.ok(agentToken, "the upsert returned an agent token");
+    assert.equal((await api("GET", "/v2/webhooks/notify-secret", undefined, agentToken)).status, 403);
+    assert.equal((await api("POST", "/v2/cancel-all", { confirm: true }, agentToken)).status, 403);
 
     // Rotation: a new secret, returned once to its owner.
     const rotated = (await api("POST", "/v2/webhooks/notify-secret/rotate")).json.secret;
     assert.ok(rotated && rotated !== secret);
+  });
+
+  it("a definition that attaches credentials runs as workers only for a key with a credential scope (MCP and REST)", async () => {
+    const cred = await api("PUT", "/v2/credentials/swarm-cred", { value: `canary-${crypto.randomUUID()}`, envName: "SWARM_KEY", allowedHosts: ["api.example.com"] });
+    assert.ok(cred.status === 200 || cred.status === 201, cred.text);
+    const def = await api("PUT", "/v2/definitions/cred-workers", { model: "mock/echo", builtins: [], credentials: [{ credential: "swarm-cred" }] });
+    assert.ok(def.status === 200 || def.status === 201, def.text);
+    const mint = async (scopes: string[]) => {
+      const res = await api("POST", "/v2/tokens", { name: scopes.join("+"), scopes });
+      assert.equal(res.status, 201, res.text);
+      return String(res.json.token ?? res.json.apiKey ?? res.json.key ?? "");
+    };
+    const runner = await mint(["agent:run", "agent:read", "mcp"]);
+    const before = await swarmCount();
+    const viaMcp = await call("fan_out", { prompt: "{{item}}", items: ["a"], definition: "cred-workers" }, runner);
+    assert.ok(viaMcp.isError);
+    assert.match(viaMcp.text, /403.*credential:read or credential:write/);
+    const viaRest = await api("POST", "/v2/swarms", { target: { definition: "cred-workers" }, items: ["a"] }, runner);
+    assert.equal(viaRest.status, 403, viaRest.text);
+    assert.equal(await swarmCount(), before, "a refused swarm was created");
+    const credRunner = await mint(["agent:run", "agent:read", "mcp", "credential:read"]);
+    const allowed = await call("fan_out", { prompt: "[DELAY:2000] {{item}}", items: ["a"], definition: "cred-workers" }, credRunner);
+    assert.ok(!allowed.isError, allowed.text);
+    await call("task_cancel", { taskId: allowed.json.taskId });
+  });
+
+  it("an agent:run-only key starts work but does not read tasks; the budget stops new workers", async () => {
+    const res = await api("POST", "/v2/tokens", { name: "run-only", scopes: ["agent:run", "mcp"] });
+    assert.equal(res.status, 201, res.text);
+    const runOnly = String(res.json.token ?? res.json.apiKey ?? res.json.key ?? "");
+    const started = await call("fan_out", { prompt: "[COST:0.005] {{item}}", items: Array.from({ length: 8 }, (_, i) => `b${i}`), preset: "plain", model: "mock/echo", concurrency: 1, budgetUsd: 0.015 }, runOnly);
+    assert.ok(!started.isError, started.text);
+    for (const name of ["task_status", "task_result", "task_item"]) {
+      const denied = await call(name, { taskId: started.json.taskId, ...(name === "task_item" ? { index: 0 } : {}), ...(name === "task_status" ? { waitSeconds: 0 } : {}) }, runOnly);
+      assert.ok(denied.isError, `${name} with an agent:run-only key`);
+    }
+    const done = await waitFor("the budgeted swarm", async () => {
+      const st = await call("task_status", { taskId: started.json.taskId, waitSeconds: 5 });
+      return st.json.status !== "running" ? st.json : undefined;
+    }, 60_000);
+    assert.equal(done.status, "completed");
+    assert.equal(done.budgetExceeded, true);
+    assert.equal(done.progress.completed, 3);
+    assert.equal(done.progress.skipped, 5);
+  });
+
+  it("task_result pages stay under the result cap: a long table is cut by size with an exact nextCursor", async () => {
+    const res = await call("fan_out", { prompt: `{{item}} ${"z".repeat(600)}`, items: Array.from({ length: 160 }, (_, i) => `row-${i}`), preset: "plain", model: "mock/echo", concurrency: 50 });
+    assert.ok(!res.isError, res.text);
+    await waitFor("160 items", async () => (await call("task_status", { taskId: res.json.taskId, waitSeconds: 10 })).json.status === "completed", 120_000);
+    const first = await call("task_result", { taskId: res.json.taskId, limit: 200 });
+    assert.ok(!first.isError, first.text);
+    assert.ok(first.text.length < 100_000, `page of ${first.text.length} chars`);
+    const n = first.json.items.length;
+    assert.ok(n > 0 && n < 160, `cut at ${n}`);
+    assert.equal(first.json.nextCursor, n);
+    const seen = first.json.items.map((r: { index: number }) => r.index);
+    let next: number | null = first.json.nextCursor;
+    while (next !== null) {
+      const page = await call("task_result", { taskId: res.json.taskId, cursor: next, limit: 200 });
+      assert.ok(page.text.length < 100_000);
+      seen.push(...page.json.items.map((r: { index: number }) => r.index));
+      next = page.json.nextCursor;
+    }
+    assert.deepEqual(seen, Array.from({ length: 160 }, (_, i) => i));
+  });
+
+  it("an account without credit gets a readable 402 and no swarm", async () => {
+    const broke = (await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "mcp-swarm-broke", initialCreditsUsd: 0 })).apiKey;
+    const res = await call("fan_out", { prompt: "{{item}}", items: ["a"], preset: "plain", model: "azure/gpt-6.2-sol" }, broke);
+    assert.ok(res.isError, res.text);
+    assert.match(res.text, /^402 \((insufficient_credits|monthly_cap_exceeded)\).*Nothing was started/s);
+    assert.equal(await swarmCount(broke), 0);
   });
 
   it("task_cancel stops one swarm or one run; a finished one is reported, not an error", async () => {
@@ -493,5 +607,24 @@ describe("swarms and task control over Hosted MCP", () => {
     assert.deepEqual(all.json.failures, []);
     assert.equal((await call("task_status", { taskId: swarm.json.taskId, waitSeconds: 0 })).json.status, "cancelled");
     assert.equal((await call("task_status", { taskId: run.json.taskId, waitSeconds: 0 })).json.status, "cancelled");
+
+    // The cursor continues after the agents a call reached; stateless runs (srun_* leases) are not agents to stop.
+    const again = await call("send_message", { agent: "busy-bot", message: "[DELAY:10000] busy again", wait: false });
+    await waitFor("run running", async () => (await call("task_status", { taskId: again.json.taskId, waitSeconds: 0 })).json.status === "running");
+    const stateless = fetch(`${base}/v2/runs`, {
+      method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "mock/echo", prompt: "[DELAY:4000] stateless" }),
+    }).then((r) => r.text()).catch(() => "");
+    await sleep(500);
+    const past = await api("POST", "/v2/cancel-all", { confirm: true, cursor: "~" });
+    assert.equal(past.status, 200, past.text);
+    assert.deepEqual(past.json.agentsStopped, []);
+    assert.equal((await call("task_status", { taskId: again.json.taskId, waitSeconds: 0 })).json.status, "running");
+    const now = await call("cancel_all", { confirm: true, cursor: null });
+    assert.ok(!now.isError, now.text);
+    assert.ok(now.json.agentsStopped.every((a: { id: string }) => !a.id.startsWith("srun_")), now.text);
+    assert.deepEqual(now.json.failures, []);
+    assert.equal((await call("task_status", { taskId: again.json.taskId, waitSeconds: 0 })).json.status, "cancelled");
+    await stateless;
   });
 });

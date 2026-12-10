@@ -35,7 +35,9 @@ fan_out {
 - **Concurrency 10 by default** (at most 100). The REST default stays 25: an unattended local agent can fan out by
   accident, and a small default keeps that mistake small and leaves the account's busy-agent slots to its person.
 - Prompts: at most 200,000 characters per item once rendered, 4 million in all (checked before any is built).
-- A connected app (OAuth) cannot run workers from a definition that attaches credentials (`403`; use an API key).
+- A definition that attaches credentials runs as workers only for an API key with `credential:read` or
+  `credential:write` (`403` for a connected app (OAuth), a team member's key or a narrower scoped key), since its
+  workers wield those credentials with your prompts.
 - `requestId` makes the call idempotent: the same `requestId` returns the same swarm (`retried: true`), even after the
   swarm has spent the account's credit.
 - `wait: true` or `waitSeconds` (at most 45) waits for the swarm before returning; it keeps running either way.

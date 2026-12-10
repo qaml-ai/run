@@ -33,7 +33,7 @@ export async function getTaskNotifySecret(t: Tenant): Promise<string> {
   return readSealed(t)!;
 }
 
-/** The secret in the clear, for its owner (`GET /v2/webhooks/notify-secret`, a full API key). */
+/** The secret in the clear, for its owner (`GET /v2/webhooks/notify-secret`: the account key or the `admin` scope). */
 export async function revealTaskNotifySecret(t: Tenant): Promise<{ secret: string }> {
   return { secret: await openSecret(await getTaskNotifySecret(t), vaultKeys(t.env)) };
 }

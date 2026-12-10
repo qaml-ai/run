@@ -90,10 +90,13 @@ export interface FanOutArgs {
 
 const itemText = (item: unknown): string => (typeof item === "string" ? item : JSON.stringify(item));
 
-/** One item's prompt: the template with every `{{item}}` replaced, or the item appended after a blank line. */
+/**
+ * One item's prompt: the template with every `{{item}}` replaced, or the item appended after a blank line. Replaced by a
+ * function, so `$&`, `$$`, `` $` `` and `$'` in an item stay literal (and cannot grow the prompt past `renderedLength`).
+ */
 export function renderItemPrompt(template: string, item: unknown): string {
   const text = itemText(item);
-  return template.includes(ITEM_PLACEHOLDER) ? template.replaceAll(ITEM_PLACEHOLDER, text) : `${template}\n\n${text}`;
+  return template.includes(ITEM_PLACEHOLDER) ? template.replaceAll(ITEM_PLACEHOLDER, () => text) : `${template}\n\n${text}`;
 }
 
 /** A rendered prompt's length, computed without building it. */
