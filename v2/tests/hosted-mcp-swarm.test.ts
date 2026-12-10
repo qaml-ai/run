@@ -25,7 +25,7 @@ import { CamelRun } from "../sdk/src/index.ts";
 import {
   FAN_OUT_MAX_ITEM_PROMPT_CHARS,
   FAN_OUT_DEFAULT_BUDGET_USD, FAN_OUT_DEFAULT_CONCURRENCY, FAN_OUT_DEFAULT_PRESET, FAN_OUT_MAX_ITEMS, FAN_OUT_PRESETS,
-  fanOutSwarmInput, fanOutWorkerNote, renderItemPrompt,
+  fanOutSwarmInput, renderItemPrompt,
 } from "../worker/src/lib/fan-out.ts";
 import { errorGuidance } from "../worker/src/lib/mcp-errors.ts";
 import { runNotifyEventId, runNotifyPayload, TASK_NOTIFY_JSON_MAX } from "../worker/src/lib/task-notify.ts";
@@ -69,7 +69,7 @@ describe("fan_out core mapping (lib/fan-out.ts)", () => {
     assert.deepEqual(input.items, [{ prompt: "Profile Acme: pricing" }, { prompt: "Profile {\"name\":\"Beta\"}: pricing" }]);
   });
 
-  it("presets: shell (default), research and plain; the limits apply to each; a no-shell swarm says so", () => {
+  it("presets: shell (default), research and plain; the limits apply to each", () => {
     assert.deepEqual(Object.keys(FAN_OUT_PRESETS).sort(), ["camelrun/plain", "camelrun/research", "camelrun/shell"]);
     const builtins = (preset: string) => (fanOutSwarmInput({ prompt: "x", items: ["a"], preset }).input.target as { config: { builtins: string[] } }).config.builtins;
     assert.deepEqual(builtins("research"), ["web_search", "web_fetch"], "research stays web-only (no sandbox)");
@@ -86,13 +86,6 @@ describe("fan_out core mapping (lib/fan-out.ts)", () => {
       assert.equal(concurrency, 10, preset);
       assert.throws(() => fanOutSwarmInput({ prompt: "x", items: ["a"], preset, budgetUsd: 51 }), /at most 50/);
     }
-    assert.match(fanOutWorkerNote({ source: "fan_out", preset: "camelrun/research" })!, /no shell.*preset "camelrun\/shell"/);
-    assert.match(fanOutWorkerNote({ source: "fan_out", preset: "camelrun/plain" })!, /camelrun\/shell/);
-    assert.equal(fanOutWorkerNote({ source: "fan_out", preset: "camelrun/shell" }), undefined);
-    assert.equal(fanOutWorkerNote({ source: "fan_out", definition: "mine" }), undefined);
-    assert.equal(fanOutWorkerNote({ preset: "camelrun/research" }), undefined, "only fan_out swarms");
-    assert.equal(fanOutWorkerNote(null), undefined);
-    assert.equal(fanOutWorkerNote({ source: "fan_out", preset: "toString" }), undefined, "a REST swarm's metadata cannot crash it");
   });
 
   it("maps requestId, itemBudgetUsd, outputSchema, notify, definition and model", () => {
@@ -389,7 +382,8 @@ describe("swarms and task control over Hosted MCP", () => {
       const page = await call("task_result", { taskId: out.taskId, cursor: next, limit: 5 });
       assert.ok(!page.isError, page.text);
       pages.push(page.json.items.map((r: { index: number }) => r.index));
-      assert.match(page.json.workerNote, /camelrun\/plain workers have no shell/);
+      assert.equal(page.json.workerNote, undefined);
+      assert.ok(page.text.indexOf('"nextCursor"') < page.text.indexOf('"items"'), "nextCursor comes before items");
       for (const row of page.json.items) {
         assert.equal(row.status, "completed");
         assert.ok(row.summary.length <= 400);
@@ -399,17 +393,38 @@ describe("swarms and task control over Hosted MCP", () => {
     }
     assert.deepEqual(pages, [[0, 1, 2, 3, 4], [5, 6, 7, 8, 9], [10, 11]]);
 
-    assert.match(out.workerNote, /camelrun\/plain workers have no shell/, "fan_out's own response says it too");
-    assert.match(done.json.workerNote, /camelrun\/plain workers have no shell.*camelrun\/shell/);
+    assert.equal(out.workerNote, undefined);
+    assert.equal(done.json.workerNote, undefined);
 
     const item = await call("task_item", { taskId: out.taskId, index: 3 });
     assert.ok(!item.isError, item.text);
+    assert.deepEqual(Object.keys(item.json).slice(0, 3), ["taskId", "index", "status"]);
     assert.equal(item.json.index, 3);
     assert.match(item.json.text, /item-3/);
     assert.ok(item.json.runId && item.json.usage);
     const missing = await call("task_item", { taskId: out.taskId, index: 99 });
     assert.ok(missing.isError);
     assert.match(missing.text, /swarm_item_not_found/);
+  });
+
+  it("task_item bounds oversized items under 40 KB with taskId/index/status first and truncated hints", async () => {
+    const bigRes = await call("fan_out", {
+      prompt: `{{item}} ${"q".repeat(55_000)}`, items: ["p0"], preset: "research", model: "mock/echo", waitSeconds: 30,
+    });
+    assert.ok(!bigRes.isError, bigRes.text);
+    assert.equal(bigRes.json.workerNote, undefined);
+    let bigSt = bigRes.json;
+    for (let i = 0; i < 20 && bigSt.status === "running"; i++) {
+      bigSt = (await call("task_status", { taskId: bigRes.json.taskId, waitSeconds: 5 })).json;
+    }
+    assert.equal(bigSt.status, "completed");
+    assert.equal(bigSt.workerNote, undefined);
+    const bounded = await call("task_item", { taskId: bigRes.json.taskId, index: 0 });
+    assert.ok(!bounded.isError, bounded.text);
+    assert.ok(Buffer.byteLength(bounded.text) <= 40_000, `task_item reply was ${Buffer.byteLength(bounded.text)} bytes`);
+    assert.deepEqual(Object.keys(bounded.json).slice(0, 3), ["taskId", "index", "status"]);
+    assert.equal(bounded.json.filesChangedCount, 0);
+    assert.match(bounded.json.truncated.text, new RegExp(`GET /v2/swarms/${bigRes.json.swarmId}/items/0`));
   });
 
   it("the default shell preset runs a worker that never uses its shell to completion, with no note and no repository", async () => {

@@ -151,15 +151,16 @@ older grants and unused codes that predate the change and have no account ID.
     (`https://app.example.com`, no path); `headers` are added to requests to that origin only (and removed from any
     other request, so a redirect off the origin loses them); `apiKey` holds cookies as a `Cookie` header value
     (`a=1; b=2`), set as host-only httpOnly cookies. Sealed like every record; the model never sees the values.
-- `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, busyAgents: { busy, limit, queued }, infraCreditUsd?, autoTopUp?, usage: [...], recent: [...], nextCursor?, monthlyCapControl? }`
+- `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, busyAgents: { busy, limit, queued }, infraCreditUsd?, autoTopUp?, usage?: [...], recent?: [...], nextCursor?, monthlyCapControl? }`
   - `recent` is one page of the credit ledger, newest first in the order entries were recorded (V2-L18): `{ id,
     refId, amountUsd, kind, note, createdAt, agentId?, agentKey? }`, `kind` one of `usage`, `topup`, `purchase`,
     `grant`, `refund`. `?limit=` sets the page size (1–200, default 50). `nextCursor` is opaque: pass it back as
     `?cursor=` for the next page; `null` means there is no more. An entry recorded while you page lands on a new first
-    page, so a cursor never repeats or skips one. A bad `limit` is `400 invalid_request`; an empty or altered
-    `cursor` is `400 invalid_cursor`. Hosted MCP `get_billing` takes the same `limit` and `cursor` and returns the
-    same ledger page (for API keys: an OAuth session, which consented to managing agents and not billing, does not
-    list it; its `whoami` shows the balance). Only REST includes the optional `monthlyCapControl` field.
+    page, so a cursor never repeats or skips one. `?detail=false` omits `usage` and `recent` (unless `limit`/`cursor`
+    asks for a ledger page). A bad `limit` or `detail` is `400 invalid_request`; an empty or altered `cursor` is
+    `400 invalid_cursor`. Hosted MCP `get_billing` returns the compact summary by default (`detail: false`) and takes
+    `detail: true`, `limit`, and `cursor` (for API keys: an OAuth session, which consented to managing agents and not
+    billing, does not list it; its `whoami` shows the balance). Only REST includes the optional `monthlyCapControl` field.
   - A `usage` entry charged to an agent has `agentId` and `agentKey`, the agent's key now (`null` once it is deleted):
     its model calls, workflow VMs, web searches, browser time, compaction, dreaming and voice calls, past entries
     included. When the response has `nextCursor` (a string or `null`), an entry without `agentId` has no agent on
@@ -997,11 +998,13 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     "error": null
   }
   ```
-  `filesChanged` is bounded on every read of a run (here, `GET`, cancel, answer, the run list and an agent's
-  `lastRun`): at most 50 paths in the order the run wrote them, leaving out paths in package-manager and tool caches
-  (a `node_modules`, `.git`, `.cache`, `.npm`, `.pnpm-store`, `__pycache__`, `.venv`, `site-packages`, `.mypy_cache`,
-  `.pytest_cache`, `.ruff_cache`, `.tox`, `.gradle`, `.m2` or `.rustup` directory, or `.local/share/pnpm`,
-  `.yarn/cache`, `.yarn/berry`, `.cargo/registry`, `.cargo/git`, `go/pkg/mod`, `.bun/install/cache`).
+  `filesChanged` is bounded on every read of a run (`GET`, cancel, answer, the run list and an agent's `lastRun`) and
+  swarm item (`GET /v2/swarms/:id`, `GET /v2/swarms/:id/items/:index`, `task_item`): at most 50 paths in the order
+  written, leaving out paths in package-manager and tool caches (a `node_modules`, `.git`, `.cache`, `.npm`, `.yarn`,
+  `.pnpm-store`, `.pnpm`, `__pycache__`, `.venv`, `site-packages`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`,
+  `.tox`, `.gradle`, `.m2`, `.rustup`, `.nuget`, or `.pub-cache` directory, or `.local/share/pnpm`,
+  `.local/state/pnpm`, `.local/share/uv`, `.cargo/registry`, `.cargo/git`, `go/pkg/mod`, `.bun/install/cache`,
+  `.bun/cache`).
   `filesChangedCount` counts every path the run changed, `filesChangedHidden` those left out as caches, and
   `filesChangedTruncated` is `true` when more paths outside caches changed than are listed. The run's changes
   themselves are all in the agent's workspace (repository files, `git status`). Why: one `pnpm install` writes
@@ -1009,9 +1012,9 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   381 KB. The stored record keeps every path.
   REST bounds only `filesChanged`: `text`, `output`, `toolCalls` and `inputs` come back whole, in the usual key order.
   REST has no client output limit, it is where Hosted MCP sends a caller for the full value of a field it shortened,
-  and cutting the reply or output there would silently break programmatic callers. Hosted MCP run replies
-  (`get_run`, `task_status`, `send_message`, `start_agent`, `answer_input`, `delegate_task`) are the ones capped at
-  40 KB with `taskId`, `status` and `cursor` first (see [limits](../../docs/reference/limits.md)).
+  and cutting the reply or output there would silently break programmatic callers. Hosted MCP run and item replies
+  (`get_run`, `task_status`, `send_message`, `start_agent`, `answer_input`, `delegate_task`, `task_item`) are the ones
+  capped at 40 KB with `taskId`, `index`/`status` and `cursor` first (see [limits](../../docs/reference/limits.md)).
   `usage.inputTokens` counts all input, cache reads and writes included (`cacheReadTokens`, `cacheWriteTokens`).
   A run whose commands waited before running has `environmentWaitMs` (for its sandbox environment's build to finish)
   and `vmBootMs` (for VMs to boot, from the environment's snapshot when it has one); neither is billed as VM time.
@@ -1104,8 +1107,8 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
 - **Swarms (Batch / Fan-out API)**: durable parallel fan-out hosted on an unconfigured `AgentDO` (`swarm:<tenantId>:<swarmId>`) sharing the core `executeSwarmChild` engine:
   - `POST /v2/swarms`: `{ target?, items (or inputs), concurrency?, outputSchema?, spendLimitUsd?, itemSpendLimitUsd?, timeoutSeconds?, branch?, fork?, keepAgents?, idempotencyKey?, metadata?, notify?, wait? }` -> `202` (`wait: false`) or `200` (`wait: true`) with `SwarmSummary` / `SwarmDetail`. Up to 2,000 items (chunked 250 items per `AlarmJobs` wave; `wait: true` capped at 250 items), concurrency `1–100` (default `25`), total request body <= 16 MiB. Runs upfront validation and funding (`402 insufficient_credits`) before indexing, seals tool/MCP auth headers in SQLite, and redacts them on reads.
   - `GET /v2/swarms`: list recent swarms (`?limit=50&status=...`; retains up to 500 newest terminal rows per tenant).
-  - `GET /v2/swarms/:swarmId`: progress counts, aggregate `usage` / `costUsd`, and paginated `items` (`?limit=50&cursor=...&status=...&includeItems=true`).
-  - `GET /v2/swarms/:swarmId/items/:index`: read a single item's full output, structured data, branch, and usage.
+  - `GET /v2/swarms/:swarmId`: progress counts, aggregate `usage` / `costUsd`, and paginated `items` (`?limit=50&cursor=...&status=...&includeItems=true`; `filesChanged` bounded per item with counts).
+  - `GET /v2/swarms/:swarmId/items/:index`: read a single item's full text/output, branch, usage, and bounded `filesChanged`.
   - `POST /v2/swarms/:swarmId/cancel`: cancel a running swarm and mark remaining items `cancelled`.
   - `DELETE /v2/swarms/:swarmId`: cancel (if running), wipe Swarm DO storage, and remove from `swarms_index` (terminal swarms also self-clean after 30 days).
   - Settling: every swarm that completes, fails (its 6-hour limit) or is cancelled raises the account webhook event
@@ -1116,11 +1119,11 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     one `task.<status>` event with the same `data` to that URL (see "Task notifications").
   - Hosted MCP's `fan_out` is this route with MCP defaults (concurrency 10, a $5 budget, at most 250 items, the
     `camelrun/shell` worker preset: `bash`, `files`, `web_search` and `web_fetch`, its VM booted only on a worker's first
-    command; `camelrun/research` is web-only and `camelrun/plain` has no tools; a swarm of no-shell workers reports a
-    `workerNote` naming `camelrun/shell`); `task_status`, `task_result`, `task_item` and `task_cancel` read and stop swarms
-    by `swarm:<id>` (`docs/guides/swarms-from-mcp.md`). Running workers from a definition that attaches
-    credentials (on `fan_out` or `POST /v2/swarms`) takes what attaching a credential takes: a tenant key with
-    `credential:read` or `credential:write` (`403` for an OAuth session, a team member's key or a narrower scoped key).
+    command; `camelrun/research` is web-only and `camelrun/plain` has no tools); `task_status`, `task_result`,
+    `task_item` (capped at 40 KB) and `task_cancel` read and stop swarms by `swarm:<id>`
+    (`docs/guides/swarms-from-mcp.md`). Running workers from a definition that attaches credentials (on `fan_out` or
+    `POST /v2/swarms`) takes what attaching a credential takes: a tenant key with `credential:read` or `credential:write`
+    (`403` for an OAuth session, a team member's key or a narrower scoped key).
 - `POST /v2/cancel-all` with `{ "confirm": true }` (scope `agent:run`): the account's kill switch. Cancels every
   running swarm, then aborts every agent that has a run holding a busy slot or waiting in the admission queue (its
   running and queued runs). Runs paused on `input_required`, schedules and voice calls are left alone. At most 100

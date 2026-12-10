@@ -83,18 +83,6 @@ export const FAN_OUT_DEFAULT_PRESET = "camelrun/shell";
 const ownPreset = (slug: string): FanOutPreset | undefined =>
   Object.hasOwn(FAN_OUT_PRESETS, slug) ? FAN_OUT_PRESETS[slug] : undefined;
 
-/**
- * For a fan_out swarm whose preset has no shell (`metadata.preset`, set by `fanOutSwarmInput`): one line saying so and
- * naming `camelrun/shell`, so an item that answers "I cannot run commands" is explained in the task's status instead
- * of reading as a success. Nothing is switched or rerun. Other swarms (a definition, REST): undefined.
- */
-export function fanOutWorkerNote(metadata: Record<string, unknown> | null | undefined): string | undefined {
-  if (metadata?.source !== "fan_out" || typeof metadata.preset !== "string") return undefined;
-  const preset = ownPreset(metadata.preset);
-  if (!preset || preset.builtins.includes("bash")) return undefined;
-  return `${preset.slug} workers have no shell and cannot run commands; if an item needs one, run it again with fan_out preset "camelrun/shell".`;
-}
-
 export function getFanOutPreset(raw: string): FanOutPreset {
   const slug = raw.trim();
   const preset = ownPreset(slug) ?? ownPreset(`camelrun/${slug}`);

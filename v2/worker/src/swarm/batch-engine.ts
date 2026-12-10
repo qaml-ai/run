@@ -16,6 +16,7 @@ import { getAgentStub } from "../agent/shared.ts";
 import { sha256Hex } from "../crypto.ts";
 import type { AlarmJobOutcome } from "../lib/alarm-jobs.ts";
 import { apiError } from "../lib/error-codes.ts";
+import { boundFilesChanged } from "../lib/files-changed.ts";
 import { redactSecretObject, redactVerifySpec } from "../lib/redact.ts";
 import { logEvent } from "../lib/reliable.ts";
 import { openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
@@ -285,7 +286,7 @@ function rowToItemRecord(row: SwarmItemRow): SwarmItemRecord {
     usage: row.usage_json ? (JSON.parse(row.usage_json) as RunUsage) : null,
     costUsd: Number((Number(row.cost_usd ?? 0)).toFixed(8)),
     branch: row.branch,
-    filesChanged: row.files_changed_json ? (JSON.parse(row.files_changed_json) as string[]) : [],
+    ...boundFilesChanged(row.files_changed_json ? (JSON.parse(row.files_changed_json) as string[]) : []),
     error: row.error_json ? (JSON.parse(row.error_json) as { code: string; message: string }) : null,
     startedAt: row.started_at,
     endedAt: row.ended_at,

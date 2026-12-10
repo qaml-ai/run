@@ -12,11 +12,12 @@ import type { AgentDO } from "./agent-do.ts";
 import { getAgentStub } from "./agent/shared.ts";
 import {
   FAN_OUT_DEFAULT_BUDGET_USD, FAN_OUT_DEFAULT_CONCURRENCY, FAN_OUT_DEFAULT_PRESET, FAN_OUT_MAX_BUDGET_USD, FAN_OUT_MAX_ITEMS,
-  FAN_OUT_PRESETS, fanOutSwarmInput, fanOutWorkerNote, ITEM_PLACEHOLDER,
+  FAN_OUT_PRESETS, fanOutSwarmInput, ITEM_PLACEHOLDER,
 } from "./lib/fan-out.ts";
+import { boundRunFilesChanged } from "./lib/files-changed.ts";
 import { normalizeTaskNotify } from "./lib/task-notify.ts";
 import { DeadlineError, withTimeout } from "./lib/reliable.ts";
-import { MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs, waitSecondsSchema } from "./run-poll.ts";
+import { boundRunReply, MAX_RUN_REPLY_BYTES, MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs, RUN_REPLY_REST, waitSecondsSchema } from "./run-poll.ts";
 import { cancelWorkflowTask, followWorkflowTask } from "./hosted-mcp-workflows.ts";
 import { callSwarmRpc, cancelSwarmFor, createSwarm, swarmStubFor } from "./swarm/service.ts";
 import {
@@ -89,7 +90,6 @@ function swarmProgress(summary: SwarmSummary) {
 }
 
 function swarmView(summary: SwarmSummary) {
-  const workerNote = fanOutWorkerNote(summary.metadata);
   return {
     taskId: `swarm:${summary.id}`,
     kind: "swarm" as const,
@@ -101,7 +101,6 @@ function swarmView(summary: SwarmSummary) {
     ...(summary.itemSpendLimitUsd !== null ? { itemBudgetUsd: summary.itemSpendLimitUsd } : {}),
     ...(summary.budgetExceeded ? { budgetExceeded: true } : {}),
     ...(summary.error ? { error: summary.error } : {}),
-    ...(workerNote ? { workerNote } : {}),
   };
 }
 
@@ -163,7 +162,7 @@ export async function followSwarmTask(
       : {
           hint: page.more
             ? "Finished. More newly settled items wait: call task_status with the new cursor, or task_result { taskId } for the whole table."
-            : "Finished. task_result { taskId } pages the table (index, status, summary, cost); task_item { taskId, index } gives one item in full.",
+            : "Finished. task_result { taskId } pages the table (index, status, summary, cost); task_item { taskId, index } reads one item (bounded to 40 KB).",
         }),
     ...(cursor !== undefined ? { newItems: page.items } : {}),
   };
@@ -221,7 +220,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
     { scope: "agent:run" });
 
   d.register("task_result", "Task result",
-    `A task's result by taskId. For swarm:<id> (fan_out), a page of its table: index, status, a summary of up to 400 characters and the cost of each item, with nextCursor (an item index) while more remain; task_item { taskId, index } gives one item in full. For run:<agentKey>:<runId>, the run's reply, structured output, usage and status (as get_run).`,
+    `A task's result by taskId. For swarm:<id> (fan_out), a page of its table: index, status, a summary of up to 400 characters and the cost of each item, with nextCursor (an item index) while more remain; task_item { taskId, index } reads one item (bounded to 40 KB). For run:<agentKey>:<runId>, the run's reply, structured output, usage and status (as get_run).`,
     {
       taskId: taskIdParam.describe("Task handle: swarm:, run: or workflow:"),
       cursor: z.number().int().min(0).optional().describe("Swarms: the item index to start at (nextCursor from the last page)"),
@@ -235,12 +234,12 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       const stub = await swarmStubFor(d.env, tenantId, handle.swarmId);
       const page = await callSwarmRpc("getSwarmTable", () =>
         stub.getSwarmTable({ tenantId, ...(cursor !== undefined ? { cursor } : {}), limit: limit ?? RESULT_DEFAULT_LIMIT, ...(status ? { status } : {}) }));
-      return { ...swarmView(page.summary), items: page.items, nextCursor: page.nextCursor };
+      return { ...swarmView(page.summary), nextCursor: page.nextCursor, items: page.items };
     },
     { scope: "agent:read" });
 
   d.register("task_item", "Task item",
-    "One item of a swarm (fan_out) in full: its text, structured output, files changed, branch, usage, cost, error and the worker's agent and run ids.",
+    "Read one item of a swarm (fan_out): its text, structured output, files changed (at most 50 paths, caches omitted and counted in filesChangedCount/filesChangedHidden), branch, usage, cost, error and worker ids. Replies stay under 40 KB of JSON with taskId, index and status first; truncated names any shortened fields and where to read the full item.",
     {
       taskId: taskIdParam.describe("Task handle: swarm:<id>"),
       index: z.number().int().min(0).describe("Item index (0-based, the order of fan_out's items)"),
@@ -250,7 +249,13 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       if (handle.kind !== "swarm") throw new ApiError(400, "invalid_task_id", "task_item takes a swarm:<id> handle; for a run use task_result or get_run");
       const stub = await swarmStubFor(d.env, tenantId, handle.swarmId);
       const item = await callSwarmRpc("getSwarmItem", () => stub.getSwarmItem(tenantId, index));
-      return { taskId: taskId.trim(), ...item };
+      const itemRest = `GET /v2/swarms/${handle.swarmId}/items/${index} returns the full item`;
+      return boundRunReply(
+        { taskId: taskId.trim(), ...boundRunFilesChanged(item) },
+        MAX_RUN_REPLY_BYTES,
+        undefined,
+        { ...RUN_REPLY_REST, text: itemRest, output: itemRest, metadata: itemRest, summary: itemRest, filesChanged: `${itemRest} (counts above include caches)` },
+      );
     },
     { scope: "agent:read" });
 

@@ -846,8 +846,15 @@ app.get("/v2/usage", tenantRoute("billing:read", { disallowOAuth: true }, async 
 }));
 
 app.get("/v2/billing", tenantRoute("billing:read", { disallowOAuth: true }, async (c, auth) => {
+  const detail = c.req.query("detail");
+  if (detail !== undefined && detail !== "true" && detail !== "false") {
+    throw new ApiError(400, "invalid_request", "detail must be true or false");
+  }
+  const rawLimit = c.req.query("limit");
   const page = await readBillingView(c.env, auth.tenantId, {
-    limit: parseBillingLimit(c.req.query("limit")), cursor: c.req.query("cursor"),
+    detail: detail !== "false",
+    limit: rawLimit === undefined ? undefined : parseBillingLimit(rawLimit),
+    cursor: c.req.query("cursor"),
   });
   const { monthlyCapControl } = await getTenantStub(c.env, auth.tenantId).getBillingControls();
   return c.json({ ...page, monthlyCapControl });

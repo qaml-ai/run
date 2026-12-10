@@ -260,6 +260,9 @@ export interface SwarmItemRecord {
   costUsd: number;
   branch: string | null;
   filesChanged: string[];
+  filesChangedCount?: number;
+  filesChangedHidden?: number;
+  filesChangedTruncated?: boolean;
   error: { code: string; message: string } | null;
   startedAt: number | null;
   endedAt: number | null;

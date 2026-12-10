@@ -13,6 +13,7 @@
  */
 import { ApiError, type RunRecord } from "../types.ts";
 import { coderOutput, isSafeRefName } from "./coding-task.ts";
+import { WORKSPACE_NOISE_DIRS } from "./files-changed.ts";
 
 export type ArtifactKind = "diff" | "patch";
 
@@ -45,7 +46,7 @@ export const ARTIFACT_MAX_FILES = 200;
  * (the pnpm store under .local/share/pnpm filled the dogfood status replies). Excluded from the file list and from
  * the diff or patch at any depth, and counted as `noiseFilesExcluded` so nothing disappears silently.
  */
-export const ARTIFACT_NOISE_DIRS: readonly string[] = ["node_modules", ".pnpm-store", ".local/share/pnpm", ".yarn/cache", ".npm", ".cache", ".venv", "__pycache__"];
+export const ARTIFACT_NOISE_DIRS: readonly string[] = WORKSPACE_NOISE_DIRS;
 /** Where the sandbox looks for a working copy when none is named: /workspace itself and its direct subdirectories. */
 export const ARTIFACT_DISCOVERY_ROOT = "/workspace";
 /** Highest offset accepted (bytes): far above any page sequence a client would fetch, well within a shell integer. */
