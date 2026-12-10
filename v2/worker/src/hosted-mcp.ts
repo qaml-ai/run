@@ -1,13 +1,21 @@
 import { tenantKeyAuth } from "./lib/scopes.ts";
-import { assertCredentialsConfirmed, attachesCredential, credentialsUnconfirmed, definitionAgentBindings, normalizeCredentialAttachments } from "./credentials/native.ts";
-import { isPreNativeBindingRejection, type EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getAgentStub } from "./agent/shared.ts";
-import { ensureSandboxEnvironment } from "./camelfs/environments.ts";
-import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
+import { readAgentView } from "./agent/view.ts";
+import {
+  agentUpsertFields,
+  configureAgentFields,
+  configureMcpAgent,
+  definitionUpsertFields,
+  listAgentsOrderField,
+  listMcpAgentsPage,
+  startAgentFields,
+  upsertMcpAgent,
+  upsertMcpDefinition,
+} from "./hosted-mcp-agent-config.ts";
 import { followSwarmTask, registerSwarmTools, SWARM_MCP_INSTRUCTIONS } from "./hosted-mcp-swarm.ts";
 import { registerAccountTools } from "./hosted-mcp-account.ts";
 import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
@@ -15,7 +23,7 @@ import { EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./host
 import { registerMemoryTools } from "./hosted-mcp-memory.ts";
 import { registerReposSwarmsAgentTools } from "./hosted-mcp-repos.ts";
 import { errorGuidance } from "./lib/mcp-errors.ts";
-import { assertMcpCodingFieldsSupported, CODING_MCP_INSTRUCTIONS, codingAgentFieldsSchema, prepareMcpCodingFields, registerCodingTools, type McpCodingFields } from "./hosted-mcp-coding.ts";
+import { CODING_MCP_INSTRUCTIONS, registerCodingTools } from "./hosted-mcp-coding.ts";
 import type { AgentDO } from "./agent-do.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
 import { startPreparedRun, type RunCredentials } from "./agent-run-start.ts";
@@ -23,10 +31,8 @@ import { assertTenantScope, hasScope, parseRequestCredentials } from "./auth.ts"
 import { DEFAULT_BILLING_LIMIT, MAX_BILLING_LIMIT, readBillingView } from "./billing-activity.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mcpCredentialOf, recordMcpAnswer, type McpCredential } from "./funnel-analytics.ts";
-import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultKeys } from "./crypto.ts";
-import { resolveAgentPolicy } from "./lib/agent-policy.ts";
-import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
-import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
+import { randomId, sha256Hex } from "./crypto.ts";
+import { redactDefinition } from "./lib/redact.ts";
 import { boundFilesChanged } from "./lib/files-changed.ts";
 import { DeadlineError, readStreamBounded, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
 import { listV2ModelsPage, MODELS_PAGE_DEFAULT, MODELS_PAGE_MAX } from "./models.ts";
@@ -43,17 +49,14 @@ import {
   DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS, TASK_STATUS_DEFAULT_WAIT_SECONDS, eventCursorSchema, isRunInFlight, parseTaskId,
   MAX_RUN_REPLY_BYTES, boundRunReply, readRunEvents, resolveWaitMs, runTaskId, stillRunningFields, waitSecondsSchema,
 } from "./run-poll.ts";
-import { getSkillStore, normalizeSkillSelectors } from "./skills.ts";
-import { requestsDefaultModel } from "./starter-credit.ts";
+import { getSkillStore } from "./skills.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
+import { readMeView } from "./tenant/me-view.ts";
 import type { RepoRecord } from "./tenant/shared.ts";
 import {
   ApiError,
   extractApiError,
-  normalizeCompactOnIdleConfig,
-  type AgentUpsertInput,
   type AuthContext,
-  type BuiltinSuite,
   type Env,
   type PendingInputView,
   type RpcStub,
@@ -82,77 +85,6 @@ const SOCKET_OPEN_MS = 5_000;
 const DEADLINE_READ_GRACE_MS = 2_000;
 const ELICIT_PREFIX = "input:";
 const TERMINAL_EVENT_TYPES = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
-
-const BUILTIN_SUITES = [
-  "files", "images", "browser", "bash", "codemode", "delegate", "swarm", "workflows",
-  "web_search", "web_fetch", "human", "skills", "tool_search", "history",
-] as const satisfies readonly BuiltinSuite[];
-
-const customToolSchema = z.object({
-  name: z.string().min(1),
-  description: z.string().optional(),
-  parameters: z.record(z.string(), z.unknown()).optional(),
-  url: z.string().url().optional(),
-  headers: z.record(z.string(), z.string()).optional(),
-  requiresApproval: z.boolean().optional(),
-  deferred: z.boolean().optional(),
-  async: z.boolean().optional(),
-  callbackTimeoutMs: z.number().int().min(1_000).max(86_400_000).optional(),
-});
-
-const mcpServerSchema = z.object({
-  name: z.string().min(1),
-  url: z.string().url(),
-  headers: z.record(z.string(), z.string()).optional(),
-  deferred: z.boolean().optional(),
-  auth: z.object({ type: z.literal("runtime") }).optional(),
-  audience: z.string().optional(),
-  allowTools: z.array(z.string()).optional(),
-  denyTools: z.array(z.string()).optional(),
-});
-
-const queueConfigSchema = z.object({
-  mode: z.enum(["each", "batch"]).optional(),
-  windowMs: z.number().int().min(0).optional(),
-});
-
-const dreamingConfigSchema = z.object({
-  enabled: z.boolean().optional(),
-  idleSeconds: z.number().int().min(0).optional(),
-});
-
-const compactOnIdleConfigSchema = z.object({
-  enabled: z.boolean().optional(),
-  idleSeconds: z.number().int().min(1).optional(),
-  minTokens: z.number().int().min(0).optional(),
-  keepRecentTokens: z.number().int().min(0).optional(),
-}).nullable();
-
-const agentConfigFieldsSchema = {
-  model: z.string().optional().describe(
-    "Optional model ID from list_models. Omit to use the account default model (covered by starter credit on new accounts).",
-  ),
-  instructions: z.string().optional().describe("System prompt / instructions"),
-  language: z.string().nullable().optional()
-    .describe("Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)"),
-  builtins: z.array(z.enum(BUILTIN_SUITES)).optional().describe("Enabled built-in tool suites"),
-  skills: z.array(z.string()).optional().describe("Attached tenant skill slugs or globs (e.g. ['camel-bots/*'])"),
-  tools: z.array(customToolSchema).optional().describe("Custom HTTP/webhook tools"),
-  mcpServers: z.array(mcpServerSchema).optional().describe("External MCP servers to attach"),
-  queue: queueConfigSchema.optional().describe("Queue mode configuration (each or batch)"),
-  dreaming: dreamingConfigSchema.optional().describe("Idle dreaming consolidation settings"),
-  history: z.object({ enabled: z.boolean().optional() }).nullable().optional()
-    .describe("History tools (on for every agent): { enabled: false } opts out"),
-  compactThresholdTokens: z.number().int().min(1).optional().describe("Context compaction threshold in tokens"),
-  compactOnIdle: compactOnIdleConfigSchema.optional()
-    .describe("Warm-cache idle alarm compaction settings (or null to disable)"),
-  spendLimitUsd: z.number().min(0).optional().describe("Spend limit in USD"),
-  idleTtlSeconds: z.number().int().min(0).optional()
-    .describe("Accepted for compatibility; has no effect. Idle agents are never expired"),
-  repoId: z.string().nullable().optional().describe("CamelFS repository ID to attach, or null to detach"),
-  branch: z.string().optional().describe("CamelFS branch ref"),
-  keyScope: z.string().nullable().optional().describe("Optional BYOK key scope"),
-};
 
 const agentParam = z.string().min(1).describe("Agent key or id (agt_...)");
 const definitionIdParam = z.string().min(1).describe("Definition slug");
@@ -262,7 +194,7 @@ Most tools accept either an agent's key or its ID (agt_...).`,
   Secret headers in mcpServers and custom tools are redacted on read.
 - First agent: start_agent({ key, message }) creates the agent (account default model) and sends its first message in one call.
 - Agents (upsert_agent, start_agent, configure_agent, list_agents, get_agent, fork_agent, delete_agent):
-  Created/updated by durable key. Use configure_agent to patch model, instructions, spendLimitUsd, compactThresholdTokens, skills, repoId, or branch without losing history.
+  Created/updated by durable key with full PUT /v2/agents/:key config parity and ifNoneMatch: '*'. Use configure_agent to patch config (or expectedModel/expectedSpendLimitUsd CAS) without losing history.
 - Runs & Human Inputs (send_message, get_run, task_status, get_history, list_inputs, answer_input, abort_agent):
   Waits (send_message, start_agent, answer_input, get_run, task_status) are capped at 45 s; a run still going returns
   status "running" with taskId and cursor: poll task_status. A run reply is at most 40 KB with taskId, status and
@@ -1070,35 +1002,6 @@ export async function serveHostedTenantMcp(
   return response;
 }
 
-function buildAgentInitFields(
-  input: AgentUpsertInput,
-  fallback: AgentUpsertInput | null | undefined,
-  opts: { created: boolean; inputLanguage: unknown },
-) {
-  const pick = <K extends keyof AgentUpsertInput>(k: K): AgentUpsertInput[K] => (input[k] !== undefined ? input[k] : fallback?.[k]);
-  const queue = pick("queue");
-  const dreaming = pick("dreaming");
-  const compactThresholdTokens = pick("compactThresholdTokens");
-  const compactOnIdle = pick("compactOnIdle");
-  const skills = pick("skills");
-  return pickDefined({
-    keyScope: input.keyScope !== undefined ? input.keyScope?.trim() || null : fallback?.keyScope,
-    instructions: pick("instructions"),
-    language: resolveUpsertLanguage({ inputLanguage: opts.inputLanguage, definitionLanguage: fallback?.language, created: opts.created }),
-    tools: pick("tools"),
-    mcpServers: pick("mcpServers"),
-    builtins: pick("builtins"),
-    skills: skills !== undefined ? normalizeSkillSelectors(skills) : undefined,
-    queue: queue ? { mode: queue.mode ?? "each", windowMs: queue.windowMs ?? 0 } : undefined,
-    dreaming: dreaming ? { enabled: dreaming.enabled ?? false, idleSeconds: dreaming.idleSeconds ?? 3600 } : undefined,
-    spendLimitUsd: pick("spendLimitUsd"),
-    idleTtlSeconds: pick("idleTtlSeconds"),
-    compactThresholdTokens: compactThresholdTokens !== undefined ? Math.floor(compactThresholdTokens) : undefined,
-    compactOnIdle: compactOnIdle !== undefined ? normalizeCompactOnIdleConfig(compactOnIdle) : undefined,
-    history: pick("history"),
-  });
-}
-
 export function createTenantMcpServer(
   env: Env,
   ctx: Pick<ExecutionContext, "waitUntil">,
@@ -1109,6 +1012,7 @@ export function createTenantMcpServer(
   const tenantStub = getTenantStub(env, tenantId);
   const cfs = new CamelFsClient(env, tenantId);
   const skillStore = getSkillStore(env);
+  const agentConfigDeps = { env, auth, runCreds, tenantStub, publicOrigin };
 
   const server = new McpServer(
     { name: "camelrun", title: "CamelRun", version: MCP_SERVER_VERSION },
@@ -1120,12 +1024,6 @@ export function createTenantMcpServer(
   const destructiveAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
   type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean; idempotentHint?: boolean };
   type AgentCtx = { entry: NonNullable<Awaited<ReturnType<typeof tenantStub.resolveAgent>>>; stub: RpcStub<AgentDO> };
-
-  const resolveModelChoice = async (rawModel?: string) => {
-    const followsDefault = requestsDefaultModel(rawModel);
-    const model = followsDefault ? (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID : rawModel!.trim();
-    return { followsDefault, model };
-  };
 
   const resolveDefinitionSlug = ({ idOrSlug, slug, definition }: { idOrSlug?: string; slug?: string; definition?: string }) => {
     const target = (idOrSlug ?? slug ?? definition)?.trim();
@@ -1160,21 +1058,6 @@ export function createTenantMcpServer(
       total: typeof page.total === "number" ? page.total : undefined,
     });
   }
-
-  const listAgentsPaginated = (opts: {
-    limit?: number;
-    cursor?: string;
-    prefix?: string;
-    definitionId?: string;
-  }) =>
-    paginateTenantList(opts.limit, opts.cursor, "agents", (limit, cursor) =>
-      tenantStub.listAgents({
-        limit,
-        cursor,
-        prefix: opts.prefix?.trim() || undefined,
-        definitionId: opts.definitionId?.trim() || undefined,
-      }),
-    );
 
   /** get_run and task_status: one run, optionally long-polled and resumed from an event cursor. */
   async function pollRun(
@@ -1235,9 +1118,9 @@ export function createTenantMcpServer(
   // ---- Account & Billing ----
 
   register("whoami", "Show account",
-    "Show the authenticated CamelRun v2 account (tenant), balance, tier, default model, active concurrency, and how many agents it has (with a next_step while it has none).",
+    "Show account, Anthropic IDs, team role (if Teams enabled), balance, defaultModel, and agentCount.",
     {}, readAnn, async () => {
-      const [me, page] = await Promise.all([tenantStub.getMe(), tenantStub.listAgents({ limit: 1 })]);
+      const [me, page] = await Promise.all([readMeView(env, auth), tenantStub.listAgents({ limit: 1 })]);
       const agentCount = page.total;
       return {
         ...me,
@@ -1305,14 +1188,9 @@ export function createTenantMcpServer(
     }, { scope: "definitions:read" });
 
   register("upsert_definition", "Upsert definition",
-    'Create or update a reusable agent definition by slug. Header values read back as "***"; sending "***" back keeps the saved value (same server or tool name and host).',
-    { slug: z.string().min(1).max(80).describe("Definition slug identifier"), ...agentConfigFieldsSchema },
-    { ...addAnn, idempotentHint: true }, async ({ slug, ...config }) => {
-      const cleaned = pickDefined(config) as AgentUpsertInput;
-      if (cleaned.skills !== undefined) cleaned.skills = normalizeSkillSelectors(cleaned.skills);
-      const target = slug.trim();
-      return redactDefinition(await tenantStub.upsertDefinition(target, await restoreDefinitionForWrite(tenantStub, target, cleaned)));
-    }, { scope: "definitions:write" });
+    'Create or update an agent definition (ifNoneMatch: "*", secretsFrom). Secrets redact as "***"; send "***" to keep.',
+    definitionUpsertFields,
+    { ...addAnn, idempotentHint: true }, (args) => upsertMcpDefinition(env, auth, args), { scope: "definitions:write" });
 
   register("delete_definition", "Delete definition",
     "Delete a reusable agent definition by slug. Existing agents keep running with their current config.",
@@ -1365,230 +1243,59 @@ export function createTenantMcpServer(
   // ---- Agents & Messaging ----
 
   register("definition_agents", "List a definition's agents",
-    "List agents associated with a given definition slug (paginated).",
+    "List agents associated with a given definition slug (paginated, bounded).",
     {
       definitionId: definitionIdParam.optional().describe("Definition slug to filter agents by"),
       definition: definitionIdParam.optional().describe("Alias for definitionId (v1 compatibility)"),
       ...paginationSchema,
-    }, readAnn, async ({ definitionId, definition, limit, cursor }) => {
+      order: listAgentsOrderField,
+    }, readAnn, async ({ definitionId, definition, limit, cursor, order }) => {
       const target = (definitionId ?? definition)?.trim();
       if (!target) throw new ApiError(400, "invalid_request", "Provide `definitionId` (definition slug)");
-      return { definitionId: target, ...(await listAgentsPaginated({ definitionId: target, limit, cursor })) };
-    }, { scope: "agent:read" });
+      return listMcpAgentsPage(tenantStub, { definitionId: target, limit, cursor, order, includeDefinitionId: true }, parseMcpCursor);
+    }, { scope: "agent:read", skipCap: true });
 
   register("list_agents", "List agents",
-    "List durable keyed agents in this account with optional pagination and prefix/definition filtering.",
+    "List durable keyed agents in this account with optional pagination, sort order, and prefix/definition filtering (bounded).",
     {
       ...paginationSchema,
+      order: listAgentsOrderField,
       prefix: z.string().optional().describe("Filter agents whose key starts with this prefix, ignoring case, or whose id does"),
       definitionId: z.string().optional().describe("Filter agents by definition slug"),
-    }, readAnn, listAgentsPaginated, { scope: "agent:read" });
+    }, readAnn, (args) => listMcpAgentsPage(tenantStub, args, parseMcpCursor), { scope: "agent:read", skipCap: true });
 
   registerAgent("get_agent", "Get agent",
-    "Get an agent's configuration, active run, last run, and pending inputs (credentials redacted).",
-    {}, readAnn, async (_args, { stub }) => {
-      const { followsDefault, ...state } = await stub.getState();
-      return redactAgentConfigFields({ ...state, model: followsDefault ? "camelrun/default" : state.model });
-    }, "agent:read");
+    "Get an agent's configuration, sandbox defaults/status, active/last run, and pending inputs (credentials redacted).",
+    {}, readAnn, async (_args, { entry, stub }) => readAgentView(env, stub, {
+      defaultModel: entry.model === "camelrun/default"
+        ? (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
+        : undefined,
+    }), "agent:read");
 
-  const prepareOAuthAgentUpsert = async (
-    trimmedKey: string,
-    input: AgentUpsertInput,
-    candidateAgentId: string,
-    mintedTokenHash: string,
-    candidateSealedToken: string,
-  ) => {
-    let defCfg: AgentUpsertInput | null = null;
-    if (input.definition) {
-      const def = await tenantStub.getDefinition(input.definition);
-      if (!def) throw new ApiError(404, "definition_not_found", `Definition '${input.definition}' not found`);
-      defCfg = def.config;
-      // A connected app never wields the account's native credentials (as it cannot manage them).
-      if (attachesCredential(normalizeCredentialAttachments(defCfg.credentials, "definition.credentials"))) {
-        throw new ApiError(403, "forbidden", `Definition '${input.definition}' attaches credentials: OAuth sessions cannot create agents from it (use an API key)`);
-      }
-    }
-    const existing = await tenantStub.resolveAgent(trimmedKey);
-    const agentId = existing?.id ?? candidateAgentId;
-    const { followsDefault, model } = await resolveModelChoice(input.model ?? defCfg?.model ?? existing?.model);
-    const repoId = input.repoId !== undefined ? input.repoId : (defCfg?.repoId ?? existing?.repoId ?? null);
-    const branch = input.branch ?? defCfg?.branch ?? existing?.branch ?? "refs/heads/main";
-    const lineage = repoId ? (await tenantStub.getRepo(repoId)).lineage : null;
-    await tenantStub.upsertAgentIndex({
-      id: agentId,
-      key: trimmedKey,
-      tokenHash: existing?.tokenHash ?? mintedTokenHash,
-      sealedToken: existing?.sealedToken ?? candidateSealedToken,
-      model: followsDefault ? "camelrun/default" : model,
-      keyScope: input.keyScope !== undefined ? input.keyScope : defCfg?.keyScope,
-      repoId,
-      branch,
-      definitionSlug: input.definition ?? existing?.definition ?? null,
-    });
-    return {
-      agentId,
-      tenantId,
-      model,
-      followsDefault,
-      defaultModel: followsDefault ? model : undefined,
-      repoId,
-      lineage,
-      branch,
-      created: !existing,
-      definitionConfig: defCfg,
-    };
-  };
+  const upsertAgent = (args: { key: string; ifNoneMatch?: string } & Record<string, unknown>) =>
+    upsertMcpAgent(agentConfigDeps, args);
 
   register("upsert_agent", "Create or update agent",
-    "Create a durable keyed agent or update an existing agent with the same key (keeping its history).",
-    {
-      key: z.string().min(1).max(80).describe("Durable key for the agent"),
-      definition: z.string().optional().describe("Definition slug to inherit configuration from"),
-      ...agentConfigFieldsSchema,
-      ...codingAgentFieldsSchema,
-    }, { ...addAnn, idempotentHint: true }, async (args) => upsertAgent(args), { scope: "agent:admin" });
+    "Create or update a keyed agent (keeps history; full PUT /v2/agents/:key config parity).",
+    agentUpsertFields, { ...addAnn, idempotentHint: true }, upsertAgent, { scope: "agent:admin" });
 
   register("start_agent", "Start an agent",
-    `The quickest first step: create (or reuse) the agent with this key and send it a first message, in one call. Omit model for the account default (covered by a new account's starter credit). Returns the agent and its run: the reply text when it settles. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a run still going then returns status running with taskId and cursor: poll with task_status or get_run until it settles.`,
-    {
-      key: z.string().min(1).max(80).describe("Durable key for the agent, e.g. 'my-first-agent'"),
-      message: z.string().min(1).describe("The first message / prompt for the agent"),
-      instructions: z.string().optional().describe("Optional system prompt / instructions"),
-      model: agentConfigFieldsSchema.model,
-      wait: z.boolean().optional().describe(`Wait for the reply (default true, at most ${MAX_WAIT_SECONDS} s)`),
-      waitSeconds: waitSecondsSchema.optional(),
-      ...codingAgentFieldsSchema,
-    }, { ...addAnn, openWorldHint: true }, async ({ key, message, instructions, model, wait, waitSeconds, githubRepos, sandbox, network }, extra) => {
+    `Create or update a keyed agent (omit model for account default) and send its first prompt. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); running returns taskId/cursor for task_status.`,
+    startAgentFields, { ...addAnn, openWorldHint: true }, async ({ key, message, wait, waitSeconds, ...config }, extra) => {
       // Creating needs agent:admin (checked by register) and the first message agent:run; OAuth sessions hold both.
       if (auth.kind !== "oauth") assertTenantScope(auth, "agent:run");
-      const agent = await upsertAgent({ key, ...pickDefined({ instructions, model, githubRepos, sandbox, network }) });
+      const agent = await upsertAgent({ key, ...config });
       const run = await startPreparedRun(env, ctx, runCreds, agent.id, { prompt: message, wait: false });
       const waitMs = resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS);
       const wrap = (r: Record<string, unknown>) => ({ agent, run: r });
       return wrap(await followAndSummarizeRun(getAgentStub(env, agent.id), { id: agent.id, key: agent.key }, run, waitMs, extra, undefined, { wrap }));
     }, { scope: "agent:admin" });
 
-  async function upsertAgent({ key, ...rest }: { key: string } & Record<string, unknown>) {
-    const trimmedKey = key.trim();
-    if (!trimmedKey) throw new ApiError(400, "invalid_request", "Agent key cannot be empty");
-    const input = pickDefined(rest) as AgentUpsertInput;
-    if (input.skills !== undefined) input.skills = normalizeSkillSelectors(input.skills);
-    const normalizedInputLanguage = input.language !== undefined ? languageInput(input.language) : undefined;
-    if (normalizedInputLanguage !== undefined) input.language = normalizedInputLanguage;
-    // Coding fields (hosted-mcp-coding.ts): validated and their credentials resolved before anything is claimed.
-    const coding: McpCodingFields = await prepareMcpCodingFields(env, tenantStub, auth, publicOrigin, input);
-
-    const candidateAgentId = randomId("agt", 8);
-    const minted = await mintAgentToken(tenantId, candidateAgentId);
-    const candidateSealedToken = await sealSecret(minted.token, vaultKeys(env));
-
-    const prep = runCreds.kind === "oauth"
-      ? await prepareOAuthAgentUpsert(trimmedKey, input, candidateAgentId, minted.tokenHash, candidateSealedToken)
-      : await tenantStub.authorizeAndPrepareAgent({
-          credKind: "tenant",
-          tokenHash: runCreds.tokenHash,
-          key: trimmedKey,
-          input,
-          defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
-          candidateAgentId,
-          candidateTokenHash: minted.tokenHash,
-          candidateSealedToken,
-        });
-
-    const defCfg = prep.definitionConfig;
-    const agentStub = getAgentStub(env, prep.agentId);
-    // A TenantDO on code from before the githubRepos credential check did not check the caller's credential scope.
-    if (coding.credentialRefs && runCreds.kind !== "oauth" && !("githubCredentialScopeChecked" in prep && prep.githubCredentialScopeChecked === true)) {
-      throw credentialsUnconfirmed("The account's object");
-    }
-    await assertMcpCodingFieldsSupported(agentStub, coding);
-    const policy = resolveAgentPolicy(env, defCfg, input);
-    // A definition's native credentials, resolved as `PUT /v2/agents/:key` does (credentials/native.ts); also when
-    // `network` or `sandbox` changes, so the agent's own and its definition's credentials are checked against them
-    // again (hosts reachable, no variable sandbox.env also sets).
-    let bindings: EgressSecretBinding[] | undefined;
-    if (defCfg || input.network !== undefined || input.sandbox !== undefined) {
-      const state = prep.created ? null : await agentStub.getState().catch((err: unknown) => {
-        if (extractApiError(err)?.code === "agent_not_initialized") return null;
-        throw err;
-      });
-      let definitionCredentials = defCfg?.credentials;
-      if (!defCfg && state?.definition) definitionCredentials = (await tenantStub.getDefinition(state.definition))?.config.credentials;
-      bindings = await definitionAgentBindings({ env, tenantId: prep.tenantId, tenant: tenantStub }, definitionCredentials, state, policy);
-    }
-    let initResult: Awaited<ReturnType<typeof agentStub.initAgent>>;
-    try {
-      initResult = await agentStub.initAgent({
-      id: prep.agentId, tenantId: prep.tenantId, key: trimmedKey,
-      initialModel: prep.model, followsDefault: prep.followsDefault,
-      repoId: prep.repoId, lineage: prep.lineage, branch: prep.branch,
-      ...pickDefined({
-        model: input.model !== undefined || defCfg?.model !== undefined ? prep.model : undefined,
-        defaultModel: prep.defaultModel,
-        definition: input.definition,
-      }),
-      // The definition's policy fields, as `PUT /v2/agents/:key` resolves them (lib/agent-policy.ts).
-      ...policy,
-      ...buildAgentInitFields(input, defCfg, { created: prep.created, inputLanguage: normalizedInputLanguage }),
-      ...(bindings !== undefined ? { egressSecrets: bindings.length ? bindings : null } : {}),
-      ...(coding.githubRepos !== undefined ? { githubRepos: coding.githubRepos } : {}),
-      });
-    } catch (err) {
-      if (bindings !== undefined && isPreNativeBindingRejection(err)) throw credentialsUnconfirmed();
-      throw err;
-    }
-    if (bindings !== undefined) assertCredentialsConfirmed(initResult.config, bindings, undefined);
-    // A sandbox environment that builds starts (or retries) its build now, as `PUT /v2/agents/:key` does.
-    const buildSpec = sandboxBuildSpec(initResult.config.sandbox);
-    if (buildSpec) await ensureSandboxEnvironment(env, initResult.config.tenantId, buildSpec, initResult.config.network, { retry: input.sandbox !== undefined });
-
-    return {
-      id: prep.agentId, key: trimmedKey, repoId: prep.repoId, branch: prep.branch,
-      model: initResult.config.model, language: initResult.config.language ?? null, created: prep.created,
-    };
-  }
-
   registerAgent("configure_agent", "Configure agent",
-    "Patch an existing agent's configuration (model, instructions, spendLimitUsd, compactThresholdTokens, skills, builtins, repoId, branch, etc.) while keeping its history.",
-    {
-      ...agentConfigFieldsSchema,
-      model: z.string().min(1).optional().describe("Model ID from list_models"),
-      branch: z.string().min(1).optional().describe("CamelFS branch ref"),
-    }, { ...addAnn, idempotentHint: true }, async (patch, { entry, stub }) => {
-      if (Object.values(patch).every((v) => v === undefined)) {
-        throw new ApiError(400, "invalid_request", "Provide at least one configuration field to update");
-      }
-      let nextRepoId: string | null | undefined;
-      let nextLineage: string | null | undefined;
-      let nextBranch = patch.branch?.trim() || undefined;
-      if (patch.repoId !== undefined) {
-        if (patch.repoId === null || patch.repoId === "") {
-          nextRepoId = null;
-          nextLineage = null;
-        } else {
-          const repo = await tenantStub.getRepo(patch.repoId.trim());
-          nextRepoId = repo.repoId;
-          nextLineage = repo.lineage;
-          if (!nextBranch) nextBranch = repo.defaultRef;
-        }
-      }
-      const modelPatch = patch.model !== undefined ? await resolveModelChoice(patch.model) : undefined;
-      const initResult = await stub.initAgent({
-        id: entry.id, tenantId, key: entry.key,
-        ...pickDefined({
-          model: modelPatch?.model,
-          followsDefault: modelPatch?.followsDefault,
-          repoId: nextRepoId,
-          lineage: nextRepoId !== undefined ? (nextLineage ?? null) : undefined,
-          branch: nextBranch,
-        }),
-        ...buildAgentInitFields(patch, undefined, { created: false, inputLanguage: patch.language }),
-      });
-      if (nextRepoId !== undefined || nextBranch !== undefined) {
-        await tenantStub.updateAgentRepo(entry.id, initResult.config.repoId, initResult.config.branch);
-      }
-      return redactAgentConfigFields(initResult.config as unknown as Record<string, unknown>);
-    }, "agent:admin");
+    "Patch an agent's config (or expectedModel/expectedSpendLimitUsd CAS) while keeping history.",
+    configureAgentFields, { ...addAnn, idempotentHint: true }, (patch, agentCtx) =>
+      configureMcpAgent(agentConfigDeps, agentCtx, patch),
+    "agent:admin");
 
   registerAgent("fork_agent", "Fork agent",
     "Fork an existing agent into a new agent with a copy of its configuration, conversation history (optionally up to atSeq), and optionally its CamelFS repository.",

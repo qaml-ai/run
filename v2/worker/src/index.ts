@@ -4,7 +4,7 @@ import { dismissV1Migration, getV1MigrationStatus, listTenantProviders, listTena
 import { readTenantUsage } from "./tenant-usage.ts";
 import { checkSpeedAlert } from "./speed.ts";
 import { SVG_RENDER_LIMITS } from "../../svg-renderer/limits.ts";
-import { redactAgentConfigFields, redactDefinition, publicRunRecord, restoreDefinitionForWrite, restoreVerifySpec, verifyHasRedactedValue } from "./lib/redact.ts";
+import { redactDefinition, publicRunRecord, restoreVerifySpec, verifyHasRedactedValue } from "./lib/redact.ts";
 import {
   handleMediaDeleteRequest,
   handleMediaUploadRequest,
@@ -57,8 +57,7 @@ import { API_ERROR_CODES, apiError, logEvent, readStreamBounded, StreamTooLargeE
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { readRunArtifact } from "./lib/run-artifacts.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
-import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, normalizeSandboxInput, resolveAgentPolicy } from "./lib/agent-policy.ts";
+import { resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerSwarmRoutes } from "./swarm/routes.ts";
 import { registerWorkflowRoutes, workflowStatusCode } from "./workflow-routes.ts";
@@ -66,25 +65,38 @@ import { workflowBudgetRequired } from "./lib/workflow-host.ts";
 import { workflowRunnerAuth } from "./swarm/workflow-step.ts";
 import { registerEvalRoutes } from "./evals/routes.ts";
 import { cancelAllTasks } from "./task-control.ts";
-import { AGENT_DEFAULT_STORE_PREFIX } from "./memory-stores.ts";
-import { assertHistoryStoresExist, attachAgentToHistoryStore, detachAgentFromHistoryStoreIfPresent, historyErrorToApiError } from "./history-stores.ts";
 import { registerHistoryStoreRoutes } from "./history-store-routes.ts";
 import { registerMemoryStoreRoutes } from "./memory-store-routes.ts";
-import { effectiveVmSize } from "./lib/vm-size.ts";
-import { normalizeVmPrewarm } from "./lib/vm-prewarm.ts";
-import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import { egressSecretsUnconfirmed, isPreNativeBindingRejection, type EgressSecretBinding } from "./lib/egress-secrets.ts";
-import { assertAgentSupportsGitHubRepos, normalizeGitHubReposInput, referencesGitHubCredential, referencesReadOnlyGitHubRepo, refuseGitHubRepos, resolveGitHubRepoCredentials } from "./lib/github-repos.ts";
-import { actorOf, assertCredentialsConfirmed, attachesCredential, attachmentChanges, combineBindings, credentialsUnconfirmed, findCredentials, normalizeCredentialAttachments, recordAudit, resolveNativeBindings } from "./credentials/native.ts";
+import { assertAgentSupportsGitHubRepos, resolveGitHubRepoCredentials } from "./lib/github-repos.ts";
+import { assertCredentialsConfirmed, attachesCredential, credentialsUnconfirmed } from "./credentials/native.ts";
 import { registerCredentialRoutes } from "./credential-routes.ts";
 import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
-import { normalizeRunVerify, type RunVerifySpec } from "./lib/run-verify.ts";
+import {
+  assertAgentHistoryStoresExist,
+  assertValidToolIdentity,
+  buildAgentDreamingConfig,
+  buildAgentInitConfigFields,
+  buildAgentQueueConfig,
+  formatAgentSandboxView,
+  normalizeAgentUpsertInput,
+  recordAgentCredentialAudit,
+  resolveAgentHistoryStores,
+  resolveAgentMemoryStores,
+  resolveAgentNativeCredentials,
+  resolveAgentVerifySpec,
+  syncAgentHistoryStores,
+  withoutGitHubRepos,
+} from "./agent/config-upsert.ts";
+import { readAgentView } from "./agent/view.ts";
+import { parseIfNoneMatch, upsertDefinitionFor } from "./definitions.ts";
+import { readMeView } from "./tenant/me-view.ts";
+import { normalizeRunVerify } from "./lib/run-verify.ts";
 import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
 import { codingTaskView, getPreset, PRESETS } from "./lib/coding-task.ts";
 import { codingTaskExtras, startCodingTask, waitForCodingRunCapped } from "./coding-tasks.ts";
 import { isRunInFlight, MAX_WAIT_SECONDS, resolveWaitMs } from "./run-poll.ts";
-import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
-import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
+import { ensureSandboxEnvironment } from "./camelfs/environments.ts";
 import { normalizeImportHistoryInput } from "./agent/import-history-input.ts";
 import {
   channelEmailDomain,
@@ -137,12 +149,8 @@ import { runNewCustomerAlerts } from "./new-customer-alerts.ts";
 import { deepHealth } from "./health-deep.ts";
 import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
 import { compactModelView, listV2Models, listV2ModelsPage } from "./models.ts";
-import { normalizeBrowserConfig } from "./browser.ts";
-import { assertRootUsersSupported, normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
-import { normalizeSearchConfig } from "./pi/web-search.ts";
 import { SCAN_LOGIN_PATH } from "../../shared/scan-login.ts";
 import { registerOAuthRoutes } from "./oauth.ts";
-import { CREDENTIAL_SCOPES } from "./lib/scopes.ts";
 import { recordOpsTenantRegistration, registerOpsRoutes } from "./ops-api.ts";
 import {
   SELF_SERVE_INFRA_CREDIT_USD,
@@ -161,12 +169,11 @@ import { emailConfigured, sendEmail } from "./email/index.ts";
 import { adminTestMessage } from "./email/admin-test.ts";
 import { memoryOutbox } from "./email/outbox.ts";
 import { validAddress } from "./email/validation.ts";
-import { anthropicIdentity } from "./compat/anthropic/identity.ts";
 import { releasePreacquiredSlot, startAgentRun } from "./agent-run-start.ts";
 import { registerCompatTimer } from "./lib/compat-timers.ts";
 import { registerAutomationInternalFetch } from "./compat/openai/automation-workflow.ts";
 import { concreteModelId, DEFAULT_MODEL_ID } from "./model-ids.ts";
-import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
+import { getSkillStore, type SkillUpsertInput } from "./skills.ts";
 import type { ConsoleAccountInput } from "./tenant/accounts.ts";
 import { inviteErrorPath, isTeamInviteError } from "../../shared/team-invites.ts";
 import { consoleKeyCurrent } from "./console-key.ts";
@@ -211,7 +218,6 @@ import {
   errorResponse,
   extractApiError,
   isConsoleSignInKeyName,
-  normalizeCompactOnIdleConfig,
   toApiErrorResponse,
   type AgentUpsertInput,
   type AuthContext,
@@ -523,18 +529,9 @@ app.delete("/v2/admin/email/outbox", adminRoute((c) => {
 
 registerTeamRoutes(app, tenantRoute);
 
-app.get("/v2/me", tenantRoute("tenant:read", { disallowOAuth: true }, async (c, auth) => {
-  const me = await getTenantStub(c.env, auth.tenantId).getMe();
-  // The account's Claude Managed Agents organization and workspace ids (compat/anthropic/identity.ts): the
-  // `organization_id` and `workspace_id` of Anthropic's Terraform provider.
-  const result = { ...me, ...(await anthropicIdentity(auth.tenantId)) };
-  if (!teamsEnabled(c.env) || !auth.accountId) return c.json(result);
-  const accountId = auth.accountId;
-  const memberships = await teamRpc(() => getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).listMemberships(accountId));
-  const active = memberships.find(row => row.tenantId === auth.tenantId);
-  if (!active) throw apiError("unauthorized", "Team membership is no longer active");
-  return c.json({ ...result, accountId, team: { id: me.tenantId, name: me.name, role: active.role }, teamCount: memberships.length });
-}));
+app.get("/v2/me", tenantRoute("tenant:read", { disallowOAuth: true }, async (c, auth) =>
+  c.json(await readMeView(c.env, auth)),
+));
 
 app.get("/v2/settings", tenantRoute("tenant:read", { disallowOAuth: true }, async (c, auth) =>
   c.json(await getAccountSettings(c.env, auth.tenantId)),
@@ -745,6 +742,8 @@ for (const base of ["/v2/providers", "/v2/key-scopes/:scope/providers"]) {
   app.delete(`${base}/:provider`, deleteProviderHandler);
 }
 
+const createOnlyRequested = (request: Request): boolean => parseIfNoneMatch(request.headers.get("If-None-Match"));
+
 // ---- Native proxied credentials (`/v2/credentials`, credentials/native.ts) ----
 registerCredentialRoutes(app, (scope, opts, fn) => tenantRoute(scope, opts, fn), createOnlyRequested);
 
@@ -913,73 +912,14 @@ app.post("/v2/billing/credits", async (c) => {
   return c.json(out);
 });
 
-function createOnlyRequested(request: Request): boolean {
-  const value = request.headers.get("If-None-Match");
-  if (value === null) return false;
-  if (value.trim() === "*") return true;
-  throw new ApiError(400, "invalid_request", "`If-None-Match` must be `*` (create only); this API has no ETags");
-}
-
 app.put("/v2/definitions/:slug", tenantRoute("*", { allowAdmin: true }, async (c, auth) => {
   const createOnly = createOnlyRequested(c.req.raw);
   const slug = c.req.param("slug")!;
   const config = (await c.req.json()) as AgentUpsertInput;
-  refuseGitHubRepos(config, "definitions");
-  const normalizeField = <K extends keyof AgentUpsertInput>(key: K, fn: (val: never) => AgentUpsertInput[K] | null | undefined) => {
-    if (config[key] === undefined) return;
-    const normalized = fn(config[key] as never);
-    if (normalized == null) delete config[key];
-    else config[key] = normalized;
-  };
-  normalizeField("language", languageInput);
-  normalizeField("browser", normalizeBrowserConfig);
-  normalizeField("search", normalizeSearchConfig);
-  // Validated here too: a delegated child applies its definition's lists as stored (combineWebTools).
-  normalizeField("webTools", normalizeWebTools);
-  normalizeField("compactOnIdle", normalizeCompactOnIdleConfig);
-  normalizeField("verify", normalizeRunVerify);
-  normalizeField("delegate", normalizeDelegateConfig);
-  normalizeField("credentials", normalizeCredentialAttachments);
-  if (config.workspace !== undefined && config.workspace !== null) {
-    const rawWorkspace = config.workspace;
-    config.workspace = normalizeWorkspaceAccess(rawWorkspace);
-    assertRootUsersSupported(rawWorkspace, useCloudflareCamelfsBackend(c.env));
-  }
-  const tenantForCredentials = getTenantStub(c.env, auth.tenantId);
-  const nctx = { env: c.env, tenantId: auth.tenantId, tenant: tenantForCredentials };
-  // For the audit's attach/detach events (keys only).
-  const previousDefinitionCredentials = normalizeCredentialAttachments((await tenantForCredentials.getDefinition(slug))?.config.credentials) ?? [];
-  // Record ids by key, for the audit's attach events.
-  const credentialIds = new Map<string, string>();
-  if (config.credentials?.length) {
-    // Attaching wields a credential: a tenant API key with a credential scope, as on an agent (a member's session key
-    // holds none; an OAuth token never manages credentials).
-    if (attachesCredential(config.credentials)) assertTenantScope(auth, CREDENTIAL_SCOPES, { disallowOAuth: true });
-    // Every key must exist now (an agent made from this definition resolves them at its upsert).
-    const keys = [...new Set(config.credentials.map((a) => a.credential).filter((k): k is string => k !== null))];
-    const found = await findCredentials(nctx, keys);
-    const missing = keys.find((_, i) => !found[i]);
-    if (missing) throw new ApiError(404, "credential_not_found", `Credential '${missing}' not found`);
-    keys.forEach((k, i) => credentialIds.set(k, found[i]!.id));
-  }
-  if (config.sandbox !== undefined && config.sandbox !== null && typeof config.sandbox === "object" && !Array.isArray(config.sandbox)) {
-    const rawPrewarm = (config.sandbox as Record<string, unknown>).prewarm;
-    if (rawPrewarm !== undefined) normalizeVmPrewarm(rawPrewarm);
-  }
-  const tenant = getTenantStub(c.env, auth.tenantId);
-  const restored = await restoreDefinitionForWrite(tenant, slug, config, c.req.query("secretsFrom"));
-  const saved = createOnly
-    ? await tenant.createDefinition(slug, restored)
-    : await tenant.upsertDefinition(slug, restored);
-  const nextKeys = new Set((config.credentials ?? []).map((a) => a.credential).filter((k): k is string => k !== null));
-  const prevKeys = new Set(previousDefinitionCredentials.map((a) => a.credential).filter((k): k is string => k !== null));
-  const actor = actorOf(auth);
-  const detached = [...prevKeys].filter((k) => !nextKeys.has(k));
-  // A detached key's record id as it is now (null when the credential is gone).
-  const detachedRecords = detached.length ? await findCredentials(nctx, detached).catch(() => detached.map(() => null)) : [];
-  for (const k of nextKeys) if (!prevKeys.has(k)) await recordAudit(nctx, { actor, action: "attach", credential: k, credentialId: credentialIds.get(k) ?? "", scope: `definition:${slug}` }).catch(() => {});
-  for (const [i, k] of detached.entries()) await recordAudit(nctx, { actor, action: "detach", credential: k, credentialId: detachedRecords[i]?.id ?? "", scope: `definition:${slug}` }).catch(() => {});
-  return c.json(redactDefinition(saved));
+  return c.json(await upsertDefinitionFor(c.env, auth, slug, config, {
+    createOnly,
+    secretsFrom: c.req.query("secretsFrom"),
+  }));
 }));
 
 app.get("/v2/definitions", tenantRoute(async (c, auth) =>
@@ -1384,25 +1324,6 @@ app.put("/v2/agents/:key", async (c) => {
   return c.json(out.body, out.status);
 });
 
-function assertValidToolIdentity(identity: AgentUpsertInput["toolIdentity"]) {
-  if (
-    identity !== undefined &&
-    (!identity ||
-      typeof identity.subject !== "string" ||
-      !identity.subject.trim() ||
-      (identity.context !== undefined &&
-        (!identity.context || typeof identity.context !== "object" || Array.isArray(identity.context))))
-  ) {
-    throw new ApiError(400, "invalid_tool_identity", "Tool identity needs a subject and optional context object");
-  }
-}
-
-function withoutGitHubRepos(input: AgentUpsertInput): AgentUpsertInput {
-  if (input.githubRepos === undefined) return input;
-  const { githubRepos: _repos, ...rest } = input;
-  return rest;
-}
-
 /** Options for `upsertKeyedAgent`: the route's create-only flag, and what the Managed Agents facade passes (see `compat/anthropic/routes.ts`). */
 export interface UpsertKeyedAgentOptions {
   /** `If-None-Match: *`: claim a new key, or fail with `412 agent_exists` and write nothing (V2-L22). */
@@ -1437,93 +1358,19 @@ export async function upsertKeyedAgent(
   if (creds.kind === "repo") {
     return await rejectRepoToken(env, creds, "Repository-scoped tokens cannot access agent endpoints");
   }
-  if (input.engine !== undefined && input.engine !== "pi") {
-    throw new ApiError(400, "invalid_request", "`engine` must be 'pi'");
-  }
-  const normalizedInputLanguage =
-    input.language !== undefined ? languageInput(input.language) : undefined;
-  if (normalizedInputLanguage !== undefined) {
-    input.language = normalizedInputLanguage;
-  }
-  if (input.skills !== undefined) {
-    input.skills = normalizeSkillSelectors(input.skills);
-  }
-  // GitHub repositories (lib/github-repos.ts): validated before anything is claimed; tokens are sealed by the agent.
-  let normalizedGitHubRepos = input.githubRepos !== undefined ? normalizeGitHubReposInput(input.githubRepos) : undefined;
-  const githubCredentialRefs = referencesGitHubCredential(input.githubRepos);
-  const githubReadOnlyRepos = referencesReadOnlyGitHubRepo(input.githubRepos);
-  const normalizedMemoryStores =
-    input.memoryStores !== undefined ? normalizeMemoryStoreBindings(input.memoryStores) : undefined;
-  if (normalizedMemoryStores !== undefined) {
-    input.memoryStores = normalizedMemoryStores;
-  }
-  const normalizedHistoryStores =
-    input.historyStores !== undefined ? normalizeHistoryStoreBindings(input.historyStores) : undefined;
-  if (normalizedHistoryStores !== undefined) {
-    input.historyStores = normalizedHistoryStores;
-  }
-  if (input.approvalRequired !== undefined) {
-    input.approvalRequired = normalizeApprovalRequired(input.approvalRequired);
-  }
-  if (input.builtinTools !== undefined) {
-    input.builtinTools = normalizeBuiltinTools(input.builtinTools);
-  }
-  if (input.network !== undefined) {
-    input.network = normalizeNetworkPolicy(input.network);
-  }
-  if (input.webTools !== undefined) {
-    input.webTools = normalizeWebTools(input.webTools);
-  }
   if (input.credentials !== undefined) {
     // Native proxied credentials: tenant API keys (and operators) only, never an agent-scoped token.
     if (creds.kind === "agent") throw new ApiError(403, "forbidden", "Agent-scoped tokens cannot attach credentials");
-    input.credentials = normalizeCredentialAttachments(input.credentials);
   }
-  if (input.workspace !== undefined && input.workspace !== null) {
-    const rawWorkspace = input.workspace;
-    input.workspace = normalizeWorkspaceAccess(rawWorkspace);
-    assertRootUsersSupported(rawWorkspace, useCloudflareCamelfsBackend(env));
-  }
-  if (input.sandbox !== undefined) {
-    input.sandbox = normalizeSandboxInput(env, input.sandbox);
-  }
-  if (input.delegateRoster !== undefined) {
-    input.delegateRoster = normalizeDelegateRoster(input.delegateRoster);
-  }
-  if (input.delegate !== undefined) {
-    input.delegate = normalizeDelegateConfig(input.delegate);
-  }
-  if (input.workflowRoster !== undefined) {
-    input.workflowRoster = normalizeDelegateRoster(input.workflowRoster);
-  }
-  if (input.verify !== undefined) {
-    input.verify = normalizeRunVerify(input.verify);
-  }
-  if (input.browser !== undefined) {
-    input.browser = normalizeBrowserConfig(input.browser);
-  }
-  if (input.search !== undefined) {
-    input.search = normalizeSearchConfig(input.search);
-  }
-  if (input.compactThresholdTokens !== undefined) {
-    if (
-      typeof input.compactThresholdTokens !== "number" ||
-      !Number.isFinite(input.compactThresholdTokens) ||
-      input.compactThresholdTokens <= 0
-    ) {
-      throw new ApiError(400, "invalid_request", "`compactThresholdTokens` must be a positive number");
-    }
-    input.compactThresholdTokens = Math.floor(input.compactThresholdTokens);
-  }
-  const normalizedInputCompactOnIdle =
-    input.compactOnIdle !== undefined
-      ? normalizeCompactOnIdleConfig(input.compactOnIdle)
-      : undefined;
-  if (normalizedInputCompactOnIdle !== undefined) {
-    input.compactOnIdle = normalizedInputCompactOnIdle;
-  }
-  const identity = input.toolIdentity;
-  assertValidToolIdentity(identity);
+  let {
+    normalizedInputLanguage,
+    normalizedGitHubRepos,
+    githubCredentialRefs,
+    githubReadOnlyRepos,
+    normalizedMemoryStores,
+    normalizedHistoryStores,
+    normalizedInputCompactOnIdle,
+  } = normalizeAgentUpsertInput(env, input);
   const candidateAgentId = opts.candidateAgentId ?? randomId("agt", 8);
   const minted = await mintAgentToken(creds.tenantId, candidateAgentId);
   const candidateSealedToken = await sealSecret(minted.token, vaultKeys(env));
@@ -1638,56 +1485,11 @@ export async function upsertKeyedAgent(
       definitionLanguage: defCfg?.language,
       created: prep.created,
     });
-    const queueCfg = input.queue
-      ? { mode: input.queue.mode ?? "each", windowMs: input.queue.windowMs ?? 0 }
-      : defCfg?.queue
-        ? { mode: defCfg.queue.mode ?? "each", windowMs: defCfg.queue.windowMs ?? 0 }
-        : undefined;
-    const dreamingCfg = input.dreaming
-      ? {
-          enabled: input.dreaming.enabled ?? false,
-          idleSeconds: input.dreaming.idleSeconds ?? 3600,
-          ...(input.dreaming.instructions !== undefined ? { instructions: input.dreaming.instructions } : {}),
-          ...(input.dreaming.budgetUsd !== undefined ? { budgetUsd: input.dreaming.budgetUsd } : {}),
-        }
-      : defCfg?.dreaming
-        ? {
-            enabled: defCfg.dreaming.enabled ?? false,
-            idleSeconds: defCfg.dreaming.idleSeconds ?? 3600,
-            ...(defCfg.dreaming.instructions !== undefined ? { instructions: defCfg.dreaming.instructions } : {}),
-            ...(defCfg.dreaming.budgetUsd !== undefined ? { budgetUsd: defCfg.dreaming.budgetUsd } : {}),
-          }
-        : undefined;
+    const queueCfg = buildAgentQueueConfig(input.queue, defCfg?.queue);
+    const dreamingCfg = buildAgentDreamingConfig(input.dreaming, defCfg?.dreaming);
 
     // Resolve any `agent:<idOrKey>` aliases in memoryStores to their concrete `memstore_...` ids (lazily creating if needed).
-    const rawBindings =
-      normalizedMemoryStores !== undefined
-        ? normalizedMemoryStores
-        : defCfg?.memoryStores !== undefined
-          ? normalizeMemoryStoreBindings(defCfg.memoryStores)
-          : undefined;
-    let resolvedMemoryStores = rawBindings;
-    if (rawBindings && rawBindings.some((b) => b.storeId.startsWith(AGENT_DEFAULT_STORE_PREFIX))) {
-      const seenResolved = new Set<string>();
-      resolvedMemoryStores = [];
-      for (const b of rawBindings) {
-        let storeId = b.storeId;
-        if (storeId.startsWith(AGENT_DEFAULT_STORE_PREFIX)) {
-          const ref = storeId.slice(AGENT_DEFAULT_STORE_PREFIX.length).trim();
-          const target = await tenantStub.resolveAgent(ref);
-          if (!target) {
-            throw new ApiError(404, "agent_not_found", `Agent '${ref}' not found for memory store alias '${storeId}'`);
-          }
-          const ensured = await getAgentStub(env, target.id).ensureDefaultMemoryStore();
-          storeId = ensured.store.id;
-        }
-        if (seenResolved.has(storeId)) {
-          throw new ApiError(400, "invalid_request", `Duplicate memory store id '${storeId}'`);
-        }
-        seenResolved.add(storeId);
-        resolvedMemoryStores.push({ ...b, storeId });
-      }
-    }
+    const resolvedMemoryStores = await resolveAgentMemoryStores(env, tenantStub, normalizedMemoryStores, defCfg);
 
     // The policy fields as the definition and the request resolve them (lib/agent-policy.ts): the policy check, the
     // stored config and the environment build all use these.
@@ -1697,66 +1499,33 @@ export async function upsertKeyedAgent(
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
 
-    const resolvedHistoryStores =
-      normalizedHistoryStores !== undefined
-        ? normalizedHistoryStores
-        : defCfg?.historyStores !== undefined
-          ? normalizeHistoryStoreBindings(defCfg.historyStores)
-          : undefined;
+    const resolvedHistoryStores = resolveAgentHistoryStores(normalizedHistoryStores, defCfg);
     if (resolvedHistoryStores?.length && !opts.compatPut) {
-      const hCtx = { env, tenantId: prep.tenantId, tenant: tenantStub };
       try {
-        await assertHistoryStoresExist(hCtx, resolvedHistoryStores.map((b) => b.storeId));
+        await assertAgentHistoryStoresExist(env, prep.tenantId, tenantStub, resolvedHistoryStores);
       } catch (err) {
         await cleanupClaim(true);
-        throw historyErrorToApiError(err);
+        throw err;
       }
     }
 
     // Native credentials (credentials/native.ts): the definition's attachments, then the agent's, resolved now into
     // bindings, as `network` and `sandbox` are; the facades' bindings (or this agent's existing ones) are kept beside
-    // them. Re-resolved whenever an input they depend on changes (the attachments, the definition, `network`,
-    // `sandbox`), so an update never leaves a binding its network cannot reach, a variable `sandbox.env` also sets,
-    // or a definition's credentials the definition no longer has. Without `definition` in the request, an agent
-    // made from one keeps that definition's current credentials.
-    const definitionCredentials = defCfg ? (normalizeCredentialAttachments(defCfg.credentials, "definition.credentials") ?? []) : undefined;
-    const touchesBindings = input.credentials !== undefined || input.definition !== undefined || input.network !== undefined || input.sandbox !== undefined;
-    const state = touchesBindings && !prep.created ? await existingState() : null;
-    const hadNative = Boolean(state?.credentials?.length) || Boolean(state?.egressSecrets?.some((b) => b.facade === "v2"));
-    if (input.credentials !== undefined || attachesCredential(definitionCredentials) || (touchesBindings && hadNative)) {
-      credentialStep = true;
-      // `definition: null` detaches the definition, its credentials with it.
-      let definitionList = input.definition === null ? [] : definitionCredentials;
-      if (definitionList === undefined && input.definition === undefined && state?.definition) {
-        const current = await tenantStub.getDefinition(state.definition);
-        definitionList = normalizeCredentialAttachments(current?.config.credentials, "definition.credentials") ?? [];
-      }
-      const native = await resolveNativeBindings(
-        { env, tenantId: prep.tenantId, tenant: tenantStub },
-        { definition: definitionList, agent: input.credentials !== undefined ? input.credentials : (state?.credentials as typeof input.credentials) },
-        {
-          network: policy.network !== undefined ? policy.network : state?.network,
-          sandboxEnv: (policy.sandbox !== undefined ? policy.sandbox : state?.sandbox)?.env ?? null,
-          previous: state?.egressSecrets,
-        },
-      );
-      // The agent's own repos' bindings are left to its AgentDO, which keeps or replaces them following `githubRepos`
-      // (agent/lifecycle.ts) and counts them there: counted here too, detaching repos while attaching credentials
-      // would be refused for bindings the agent is about to lose.
-      const ownRepos = new Set((state?.githubRepos ?? []).map((r) => r.id));
-      const base = opts.egressSecrets !== undefined
-        ? (opts.egressSecrets ?? [])
-        : (state?.egressSecrets ?? []).filter((b) => b.facade !== "v2" && !(b.kind === "github" && ownRepos.has(b.credentialId)));
-      nativeCredentials = { previous: state?.egressSecrets ?? [], next: combineBindings(base, native) };
-    }
+    // them.
+    nativeCredentials = await resolveAgentNativeCredentials(
+      { env, tenantId: prep.tenantId, tenant: tenantStub },
+      {
+        input,
+        defCfg,
+        policy,
+        created: prep.created,
+        existingState,
+        baseEgressSecrets: opts.egressSecrets,
+        markCredentialStep: () => { credentialStep = true; },
+      },
+    );
 
-    const defVerify = defCfg?.verify !== undefined ? normalizeRunVerify(defCfg.verify) : undefined;
-    let resolvedVerify: RunVerifySpec | null | undefined =
-      input.verify !== undefined ? (input.verify as RunVerifySpec | null) : defVerify;
-    if (verifyHasRedactedValue(resolvedVerify)) {
-      const existingVerify = (await existingState())?.verify;
-      resolvedVerify = restoreVerifySpec(resolvedVerify, [existingVerify, defVerify]);
-    }
+    const resolvedVerify = await resolveAgentVerifySpec(input.verify, defCfg?.verify, existingState);
 
     initResult = await agentStub.initAgent(
       {
@@ -1764,70 +1533,28 @@ export async function upsertKeyedAgent(
         tenantId: prep.tenantId,
         key,
         model: input.model !== undefined || defCfg?.model !== undefined ? model : undefined,
-        thinkingLevel: input.thinkingLevel !== undefined ? input.thinkingLevel : defCfg?.thinkingLevel,
         keyScope: input.keyScope !== undefined ? (input.keyScope?.trim() || null) : defCfg?.keyScope,
         initialModel: model,
         followsDefault,
         defaultModel: prep.defaultModel,
-        instructions: input.instructions ?? defCfg?.instructions,
-        ...(resolvedLanguage !== undefined ? { language: resolvedLanguage } : {}),
-        definition: input.definition,
-        tools: input.tools ?? defCfg?.tools,
-        mcpServers: input.mcpServers ?? defCfg?.mcpServers,
-        toolIdentity: identity,
-        builtins: input.builtins ?? defCfg?.builtins,
-        ...policy,
-        skills: input.skills !== undefined ? input.skills : defCfg?.skills,
-        ...(resolvedMemoryStores !== undefined ? { memoryStores: resolvedMemoryStores } : {}),
-        ...(resolvedHistoryStores !== undefined ? { historyStores: resolvedHistoryStores } : {}),
-        queue: queueCfg,
         repoId: prep.repoId,
         lineage: prep.lineage,
         branch: prep.branch,
-        spendLimitUsd: input.spendLimitUsd ?? defCfg?.spendLimitUsd,
-        idleTtlSeconds: input.idleTtlSeconds ?? defCfg?.idleTtlSeconds,
-        compactThresholdTokens:
-          input.compactThresholdTokens !== undefined
-            ? input.compactThresholdTokens
-            : defCfg?.compactThresholdTokens,
-        compactOnIdle:
-          normalizedInputCompactOnIdle !== undefined
-            ? normalizedInputCompactOnIdle
-            : defCfg?.compactOnIdle !== undefined
-              ? normalizeCompactOnIdleConfig(defCfg.compactOnIdle)
-              : undefined,
-        dreaming: dreamingCfg,
-        ...((input.history !== undefined ? input.history : defCfg?.history) !== undefined
-          ? { history: (input.history !== undefined ? input.history : defCfg?.history)! }
-          : {}),
-        browser:
-          input.browser !== undefined
-            ? input.browser
-            : defCfg?.browser !== undefined && defCfg.browser !== null
-              ? normalizeBrowserConfig(defCfg.browser)
-              : undefined,
-        search:
-          input.search !== undefined
-            ? input.search
-            : defCfg?.search !== undefined && defCfg.search !== null
-              ? normalizeSearchConfig(defCfg.search)
-              : undefined,
-        ...(input.delegateRoster !== undefined ? { delegateRoster: input.delegateRoster } : {}),
-        ...((input.delegate !== undefined ? input.delegate : defCfg?.delegate) !== undefined
-          ? {
-              delegate:
-                input.delegate !== undefined
-                  ? input.delegate
-                  : normalizeDelegateConfig(defCfg?.delegate),
-            }
-          : {}),
-        ...(input.workflowRoster !== undefined ? { workflowRoster: input.workflowRoster } : {}),
-        ...(resolvedVerify !== undefined ? { verify: resolvedVerify } : {}),
-        ...(nativeCredentials
-          ? { egressSecrets: nativeCredentials.next.length ? nativeCredentials.next : null }
-          : opts.egressSecrets !== undefined ? { egressSecrets: opts.egressSecrets } : {}),
-        ...(input.credentials !== undefined ? { credentials: input.credentials } : {}),
-        ...(normalizedGitHubRepos !== undefined ? { githubRepos: normalizedGitHubRepos } : {}),
+        ...buildAgentInitConfigFields({
+          input,
+          defCfg,
+          policy,
+          resolvedLanguage,
+          resolvedMemoryStores,
+          resolvedHistoryStores,
+          normalizedInputCompactOnIdle,
+          queueCfg,
+          dreamingCfg,
+          resolvedVerify,
+          nativeCredentials,
+          baseEgressSecrets: opts.egressSecrets,
+          normalizedGitHubRepos,
+        }),
       },
       hasInitialPrompt
         ? {
@@ -1867,11 +1594,13 @@ export async function upsertKeyedAgent(
   }
   if (nativeCredentials) {
     const actor = prep.keyId ? `key:${prep.keyId}` : creds.kind;
-    const nctx = { env, tenantId: prep.tenantId, tenant: tenantStub };
-    for (const { action, binding } of attachmentChanges(nativeCredentials.previous, nativeCredentials.next)) {
-      await recordAudit(nctx, { actor, action, credential: binding.key ?? binding.credentialId, credentialId: binding.credentialId, scope: `agent:${key}`, env: binding.name })
-        .catch((error) => console.error({ message: "credential audit write failed", error: error instanceof Error ? error.message : String(error) }));
-    }
+    await recordAgentCredentialAudit(
+      { env, tenantId: prep.tenantId, tenant: tenantStub },
+      actor,
+      key,
+      nativeCredentials.previous,
+      nativeCredentials.next,
+    );
   }
   opts.mark?.("init");
   // The agent's object must have stored the egress bindings it was given: an AgentDO on older code (a pre-warmed spare
@@ -1884,29 +1613,15 @@ export async function upsertKeyedAgent(
     throw unconfirmed;
   }
   if (!opts.compatPut && (normalizedHistoryStores !== undefined || (prep.created && defCfg?.historyStores !== undefined))) {
-    const hCtx = { env, tenantId: initResult.config.tenantId, tenant: tenantStub };
-    const prevWriteIds = new Set(
-      (initResult.previousHistoryStores ?? [])
-        .filter((b) => b.access === "read_write")
-        .map((b) => b.storeId),
+    await syncAgentHistoryStores(
+      env,
+      initResult.config.tenantId,
+      tenantStub,
+      initResult.config.id,
+      initResult.config.key,
+      initResult.previousHistoryStores,
+      initResult.config.historyStores,
     );
-    const nextWriteIds = new Set(
-      (initResult.config.historyStores ?? [])
-        .filter((b) => b.access === "read_write")
-        .map((b) => b.storeId),
-    );
-    for (const storeId of nextWriteIds) {
-      try {
-        await attachAgentToHistoryStore(hCtx, storeId, { agentId: initResult.config.id, agentKey: initResult.config.key });
-      } catch (err) {
-        throw historyErrorToApiError(err);
-      }
-    }
-    for (const storeId of prevWriteIds) {
-      if (!nextWriteIds.has(storeId)) {
-        await detachAgentFromHistoryStoreIfPresent(hCtx, storeId, initResult.config.id);
-      }
-    }
   }
   // The environment builds once per account and image; saving the agent starts it (and retries a failed build).
   const buildSpec = sandboxBuildSpec(initResult.config.sandbox);
@@ -1929,14 +1644,7 @@ export async function upsertKeyedAgent(
       engine: "pi",
       created: prep.created,
       // The environment and the instance type the agent's VMs start at (the default when it names none).
-      sandbox: {
-        ...(initResult.config.sandbox ?? {}),
-        instanceType: effectiveVmSize(initResult.config.instanceType, env),
-        // Only when the agent set it: the default depends on the account (lib/vm-idle.ts).
-        ...(initResult.config.vmIdleTimeoutS ? { idleTimeoutSeconds: initResult.config.vmIdleTimeoutS } : {}),
-        // Only when explicitly set: absent defaults to `"auto"` (lib/vm-prewarm.ts).
-        ...(initResult.config.vmPrewarm ? { prewarm: initResult.config.vmPrewarm } : {}),
-      },
+      sandbox: formatAgentSandboxView(initResult.config, env),
       ...(sandboxStatus ? { sandboxStatus } : {}),
       ...(initResult.run ? { run: publicRunRecord(initResult.run) } : {}),
     },
@@ -1973,33 +1681,9 @@ function agentRoute(
   };
 }
 
-app.get("/v2/agents/:idOrKey", agentRoute("read", async (c, { auth, stub, defaultModel }) => {
-  // MCP and webhook tool headers are write-only: agent tokens with agent:read are handed to browsers.
-  const { followsDefault, ...state } = await stub.getState(defaultModel);
-  // Bound credentials' placeholders (`egressSecrets`) are stripped from every read; an operator (admin key) sees them.
-  const operatorView = auth.kind === "admin" && state.egressSecrets?.length ? { egressSecrets: state.egressSecrets } : {};
-  const buildSpec = sandboxBuildSpec(state.sandbox);
-  const sandboxStatus = buildSpec
-    ? (await sandboxEnvironmentStatus(c.env, state.tenantId, buildSpec, state.network).catch(() => null)) ?? { state: "pending" }
-    : undefined;
-  const { instanceType, vmIdleTimeoutS, vmPrewarm, ...rest } = state;
-  return c.json({
-    ...redactAgentConfigFields({
-    ...rest,
-    model: followsDefault ? "camelrun/default" : state.model,
-    // The environment and the instance type the agent's VMs start at (the default when it names none), plus the idle
-    // window and prewarm mode when explicitly set (lib/vm-idle.ts, lib/vm-prewarm.ts).
-    sandbox: {
-      ...(state.sandbox ?? {}),
-      instanceType: effectiveVmSize(instanceType, c.env),
-      ...(vmIdleTimeoutS ? { idleTimeoutSeconds: vmIdleTimeoutS } : {}),
-      ...(vmPrewarm ? { prewarm: vmPrewarm } : {}),
-    },
-    ...(sandboxStatus ? { sandboxStatus } : {}),
-  }),
-    ...operatorView,
-  });
-}, { allowAdmin: true }));
+app.get("/v2/agents/:idOrKey", agentRoute("read", async (c, { auth, stub, defaultModel }) =>
+  c.json(await readAgentView(c.env, stub, { defaultModel, includeOperatorSecrets: auth.kind === "admin" })),
+{ allowAdmin: true }));
 
 app.patch("/v2/agents/:idOrKey/model", agentRoute("admin", async (c, { auth, stub, defaultModel }) => {
   const body = await c.req.json().catch(() => null) as { model?: unknown; expectedModel?: unknown; keyScope?: unknown } | null;

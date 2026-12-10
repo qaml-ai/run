@@ -134,3 +134,15 @@ The v2 Hosted Tenant MCP server (`/mcp`, `/v2/mcp`) provides two resource-groupe
   - `dismiss_v1_migration`: dismisses the v1 migration notice (`POST /v2/me/v1-migration/dismiss`).
 
 **Held back from Hosted MCP** (use the web console or direct authenticated REST API keys): minting or revoking API keys or repo tokens, writing/deleting provider keys or stored credentials, reading/rotating `webhooks/notify-secret`, billing checkout / monthly cap / auto-top-up card & charge mutations, and mutating team invites or member roles.
+
+## Tenant Hosted MCP: Agent, Definition, and Account Parity
+
+Connect to the tenant Hosted MCP server at `/mcp` or `/v2/mcp` with an API key (`cr_live_...`) or a tenant-scoped OAuth 2.1 grant:
+
+- **Account (`whoami`)**: returns the same tenant projection as `GET /v2/me` (including `anthropicIdentity` IDs and, when Teams is enabled on a console/OAuth session, `accountId`, `team`, and `teamCount`) plus `defaultModel`, `url`, `agentCount`, and `next_step`.
+- **Definitions (`upsert_definition`)**: supports full `PUT /v2/definitions/:slug` configuration fields (`thinkingLevel`, `toolIdentity`, `builtinTools`, `network`, `webTools`, `approvalRequired`, `memoryStores`, `historyStores`, `browser`, `search`, `workspace`, `sandbox`, `delegateRoster`, `delegate`, `workflowRoster`, `verify`, `dreaming.instructions`/`budgetUsd`, `tools[].client`), create-only `ifNoneMatch: "*"` (`412 definition_exists`), and `secretsFrom` to carry matching redacted secrets across slugs.
+- **Agents (`upsert_agent`, `start_agent`, `configure_agent`, `get_agent`)**:
+  - `upsert_agent` and `start_agent` accept the full configuration field set of `PUT /v2/agents/:key`, `definition` inheritance, `ifNoneMatch: "*"` (`412 agent_exists`), and `githubRepos[].credential` without exposing `agentToken`.
+  - `configure_agent` patches any configuration field (including `githubRepos`, `sandbox`, `network`, stores, and `verify`) or performs idle compare-and-swap updates via `expectedModel` / `expectedSpendLimitUsd`, returning the same redacted view as `GET /v2/agents/:idOrKey` (`get_agent`).
+- **Agent listings (`list_agents`, `definition_agents`)**: accept `order: "id" | "recent"`, keep `failures24h`, and return bounded valid JSON (<= 40 KB) with adjusted `nextCursor` pagination.
+- **Credentials & approvals over OAuth**: native `credentials` attachments are API-key-only (`credential:read`/`credential:write`) and rejected (`403`) on OAuth sessions and OAuth agents created from credential-bearing definitions; `githubRepos[].credential` follows tenant OAuth credential policy (`oauthGrantMayUseCredentials`). Tenant-wide OAuth grants and tenant API keys count as trusted responders on `answer_input` (matching per-agent MCP).

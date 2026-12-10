@@ -48,31 +48,36 @@ const TOKEN_REFUSED =
 const githubRepoSchema = z.strictObject({
   url: z.string().min(1).describe("https://github.com/<owner>/<repo> (no .git)"),
   credential: z.string().min(1).max(128).nullable().optional()
-    .describe("Key of a stored credential holding the repository's GitHub token (stored by a person with PUT /v2/credentials/<key>; never pass a token here). Omit to keep the stored one (none for a public repository, read-only); null clears it."),
+    .describe("Stored credential key (never a token). Omit keeps; null clears"),
   checkout: z.union([
     z.strictObject({ type: z.literal("branch"), name: z.string().min(1) }),
     z.strictObject({ type: z.literal("commit"), sha: z.string().min(7) }),
-  ]).optional().describe("Branch or commit to clone (default: the repository's default branch). Fixed once attached."),
-  branch: z.string().min(1).optional().describe("Shorthand for checkout { type: 'branch', name }"),
-  mountPath: z.string().min(1).optional().describe("Where to clone, under /workspace (default /workspace/<repo>)"),
-  readOnly: z.boolean().optional().describe("Read-only clone: disable remote pushurl, omit GH_TOKEN/GITHUB_TOKEN, and restrict any credential to clone/fetch only"),
+  ]).optional().describe("Branch or commit to clone (fixed once attached)"),
+  branch: z.string().min(1).optional().describe("Checkout branch name"),
+  mountPath: z.string().min(1).optional().describe("Path under /workspace"),
+  readOnly: z.boolean().optional().describe("Read-only clone; omit tokens"),
 }, { error: (iss) => (iss.code === "unrecognized_keys" ? TOKEN_REFUSED : undefined) });
 
 /**
- * The coding fields of `upsert_agent` and `start_agent` (the core's `githubRepos`, `sandbox` and `network`, as
- * `PUT /v2/agents/:key` takes them, without a token).
+ * The coding fields of `upsert_agent`, `start_agent` and `configure_agent` (`githubRepos`, `sandbox`, `network`
+ * as `PUT /v2/agents/:key` takes them, without a raw token).
  */
 export const codingAgentFieldsSchema = {
   githubRepos: z.array(githubRepoSchema).max(16).nullable().optional()
-    .describe("GitHub repositories cloned into the workspace before each run (git, gh and pushes authenticate through the stored credential; the token never enters the sandbox). null detaches them."),
+    .describe("GitHub repos via stored credentials; null clears"),
   sandbox: z.record(z.string(), z.unknown()).nullable().optional()
-    .describe("Sandbox environment as PUT /v2/agents takes it: { packages?, setup?, env? (non-secret), files?, services?, layout?, instanceType?, idleTimeoutSeconds?, prewarm? }; null for the bare image"),
+    .describe("Sandbox env config; null resets"),
   network: z.strictObject({
     allowedHosts: z.array(z.string()).optional(),
     blockedHosts: z.array(z.string()).optional(),
     packageManagers: z.boolean().optional(),
   }).nullable().optional()
-    .describe("Sandbox egress: { allowedHosts } (an allowlist; include github.com and api.github.com for repositories), or { blockedHosts }; null for unrestricted"),
+    .describe("Sandbox egress policy; null unrestricts"),
+};
+
+/** Subset for callers extending a shared schema that already includes `sandbox` and `network`. */
+export const githubReposFieldSchema = {
+  githubRepos: codingAgentFieldsSchema.githubRepos,
 };
 
 type McpGitHubRepoArg = z.infer<typeof githubRepoSchema>;
