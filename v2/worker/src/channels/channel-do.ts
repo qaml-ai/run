@@ -295,6 +295,16 @@ export class ChannelDO extends DurableObject<Env> {
     return { ok: true, owner: cfg.access.owner ?? null };
   }
 
+  /**
+   * Turned off (by its owner, an uninstall, a revoked token, a deleted agent), read now rather than from a config
+   * captured when a turn started. Such a channel makes no live platform calls: a run already in flight still finishes,
+   * but its progress (stream, edits, status line, reactions) stops, and its final reply waits in the outbox, which
+   * holds while off, until the channel is turned back on.
+   */
+  private turnedOff(): boolean {
+    return (this.cfg ?? this.readConfig())?.status === "disabled";
+  }
+
   private readConfig(): ChannelRuntimeConfig | null {
     const raw = this.kvGet("config");
     return raw ? (JSON.parse(raw) as ChannelRuntimeConfig) : null;
@@ -452,6 +462,13 @@ export class ChannelDO extends DurableObject<Env> {
     }
     const { events, respond } = await adapter.parse(ctx, input.request);
     if (respond && events.length === 0 && respond.status >= 200 && respond.status < 300) this.log("handshake", "answered");
+    if (cfg.status === "disabled") {
+      // A turned-off channel takes in no work: verified events (messages, button presses) are dropped and logged, but
+      // still acknowledged with a 2xx. A 410 here would make Slack turn off the app's event subscriptions and
+      // Telegram retry; the http kind keeps its 410 (ingestHttp).
+      for (const event of events) this.log("inbound", "dropped", { eventId: event.id, conversation: event.conversation.id, detail: "channel_disabled" });
+      return respond ?? { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify({ ok: true }) };
+    }
     const now = Date.now();
     const sql = this.sql();
     let recorded = 0;
@@ -630,6 +647,13 @@ export class ChannelDO extends DurableObject<Env> {
       const cfg = this.cfg ?? this.readConfig();
       if (!cfg) return;
       const event = JSON.parse(row.event_json) as InboundEvent;
+      if (cfg.status === "disabled") {
+        // Taken in before the channel was turned off: dropped, not kept for re-enable (no run, reaction, status or
+        // name lookup now, and no stale replies when it comes back on), and logged like one that arrives while off.
+        sql.exec("UPDATE inbox SET state = 'done' WHERE id = ?1", row.id);
+        this.log("inbound", "dropped", { eventId: row.event_id, conversation: event.conversation.id, detail: "channel_disabled" });
+        continue;
+      }
       const who = await this.whoFor(cfg, event);
       try {
         await this.processInbound(cfg, event, who);
@@ -1269,7 +1293,7 @@ export class ChannelDO extends DurableObject<Env> {
         this.enqueue(turn.target_key, message.runId, { op: "edit", stopOf: message.runId, part: { type: "text", markdown: stopped } });
       }
       const thread = this.readThread(turn.target_key);
-      if (thread && adapter.typing && !turn.stream_ref) {
+      if (thread && adapter.typing && !turn.stream_ref && !this.turnedOff()) {
         const ctx = await this.ctxFor(cfg);
         await adapter.typing(ctx, this.threadTarget(thread), "").catch(() => {});
       }
@@ -1304,7 +1328,7 @@ export class ChannelDO extends DurableObject<Env> {
 
   /** A turn that ends without a reply: take its status line down (`typing(…, "")`; a typing indicator ends by itself). */
   private async clearStatus(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, turn: TurnRow): Promise<void> {
-    if (!adapter.typing || !adapter.manifest.capabilities.typing || turn.stream_ref) return;
+    if (!adapter.typing || !adapter.manifest.capabilities.typing || turn.stream_ref || this.turnedOff()) return;
     const thread = this.readThread(turn.target_key);
     if (!thread) return;
     try {
@@ -1332,6 +1356,7 @@ export class ChannelDO extends DurableObject<Env> {
   }
 
   private async applyProgress(cfg: ChannelRuntimeConfig, message: { runId: string; text: string; status?: string }): Promise<void> {
+    if (this.turnedOff()) return;
     const turn = this.readTurn(message.runId);
     if (!turn || turn.status !== "running") return;
     const adapter = getAdapter(cfg.adapter!);
@@ -1428,7 +1453,7 @@ export class ChannelDO extends DurableObject<Env> {
   private reactLater(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, target: Target, messageRef: string, on: boolean): void {
     const before = this.reactions.get(messageRef) ?? Promise.resolve();
     const next = before.then(async () => {
-      if (this.kvGet("reactions_off")) return;
+      if (this.kvGet("reactions_off") || this.turnedOff()) return;
       await adapter.react!(await this.ctxFor(cfg), target, messageRef, ACK_EMOJI, on);
     }).catch(error => {
       if (isSendError(error) && error.code === "missing_scope") {
@@ -1484,6 +1509,7 @@ export class ChannelDO extends DurableObject<Env> {
   }
 
   private async typingInChain(cfg: ChannelRuntimeConfig, runId: string): Promise<void> {
+    if (this.turnedOff()) return;
     const adapter = getAdapter(cfg.adapter!);
     if (!adapter.typing || !adapter.manifest.capabilities.typing) return;
     const turn = this.readTurn(runId);
