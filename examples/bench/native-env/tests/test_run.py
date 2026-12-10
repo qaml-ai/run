@@ -146,6 +146,59 @@ class TestBaseImagePython(unittest.TestCase):
         self.assertEqual(B.playwright_python({"image": "mcr.microsoft.com/playwright/python", "tag": "v1.40.0-jammy"}), "3.10")
         self.assertIsNone(B.playwright_python({"image": "python", "tag": "3.12-slim"}))
 
+    def test_vllm_images_python_on_any_tag(self):
+        self.assertEqual(B.base_python({"image": "vllm/vllm-openai-cpu", "tag": "v0.21.0@sha256:fc78"}), "3.12")
+        self.assertEqual(B.base_python({"image": "docker.io/vllm/vllm-openai", "tag": "latest"}), "3.12")
+        self.assertEqual(B.base_python({"image": "ubuntu", "tag": "24.04"}), "3.12")
+        self.assertIsNone(B.base_python({"image": "ubuntu", "tag": "25.04"}))
+
+    def test_python_satisfies(self):
+        self.assertTrue(B.python_satisfies("3.12", ">=3.12,<3.13"))
+        self.assertFalse(B.python_satisfies("3.13", ">=3.12,<3.13"))
+        self.assertFalse(B.python_satisfies("3.10", ">=3.11, <3.12"))
+        self.assertTrue(B.python_satisfies("3.12", "==3.12.*"))
+        self.assertFalse(B.python_satisfies("3.11", "==3.12.*"))
+        self.assertTrue(B.python_satisfies("3.12", "~=3.11"))
+        self.assertFalse(B.python_satisfies("3.12", "~=3.11.2"))
+        self.assertTrue(B.python_satisfies("3.12", "!=3.11.*"))
+        self.assertIsNone(B.python_satisfies("3.12", ">=3.10; os_name == 'nt'"))
+
+
+class TestPinUvPython(unittest.TestCase):
+    """`uv sync`/`uv venv` making an env at a layout path get the base image's python (vllm-deepseek-streaming)."""
+    ROOTS = {"/opt/venv", "/opt/verifier-controller"}
+    FILES = {"/opt/verifier-deps/pyproject.toml": '[project]\nname = "v"\nrequires-python = ">=3.10"\n',
+             "/tmp/controller-deps/pyproject.toml": '[project]\nname = "c"\nrequires-python = ">=3.12,<3.13"\n',
+             "/tmp/new/pyproject.toml": '[project]\nname = "n"\nrequires-python = ">=3.13"\n'}
+
+    def pin(self, cmd, env=None, cwd=None, version="3.12"):
+        return B.pin_uv_python(cmd, version, self.ROOTS, env or {}, self.FILES.get, cwd)
+
+    def test_vllm_verifier_steps(self):
+        self.assertEqual(self.pin("cd /opt/verifier-deps && UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --locked --inexact"),
+                         "cd /opt/verifier-deps && UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --python 3.12 --locked --inexact")
+        cmd = ("uv venv --python /opt/venv/bin/python /opt/verifier-controller && UV_PROJECT_ENVIRONMENT=/opt/verifier-controller "
+               "uv sync --project /tmp/controller-deps --locked && rm -rf /tmp/controller-deps")
+        self.assertEqual(self.pin(cmd), cmd.replace("uv sync --project", "uv sync --python 3.12 --project"))
+
+    def test_uv_venv_at_a_layout_path(self):
+        self.assertEqual(self.pin("uv venv --seed /opt/venv && x"), "uv venv --python 3.12 --seed /opt/venv && x")
+        self.assertEqual(self.pin("uv venv /tmp/fetch-venv"), "uv venv /tmp/fetch-venv")   # not a layout path: rebuildable
+
+    def test_left_alone(self):
+        for cmd in ("UV_PROJECT_ENVIRONMENT=/opt/venv uv sync -p 3.11 --locked",           # names its interpreter
+                    "UV_PYTHON=3.11 UV_PROJECT_ENVIRONMENT=/opt/venv uv sync",
+                    "UV_PROJECT_ENVIRONMENT=/opt/other uv sync --project /opt/verifier-deps",   # not a layout path
+                    "cd /tmp/new && UV_PROJECT_ENVIRONMENT=/opt/venv uv sync",                 # requires-python excludes 3.12
+                    "uv pip install --python /opt/venv/bin/python x"):
+            self.assertEqual(self.pin(cmd), cmd)
+
+    def test_project_environment_from_env_and_step_cwd(self):
+        self.assertEqual(self.pin("uv sync --locked", env={"UV_PROJECT_ENVIRONMENT": "/opt/venv"}, cwd="/opt/verifier-deps"),
+                         "uv sync --python 3.12 --locked")
+        # the project's requires-python excludes the base image's python: uv chooses, as it would in Docker
+        self.assertEqual(self.pin("uv sync --locked", env={"UV_PROJECT_ENVIRONMENT": "/opt/venv"}, cwd="/tmp/new"), "uv sync --locked")
+
 
 class TestUbuntuFontconfig(unittest.TestCase):
     def test_subpixel_rgb_replaces_debians_none(self):
@@ -565,6 +618,32 @@ class TestPlanStandIns(TestPlanTaskWithFakeTranslator):
         self.assertFalse(any("7z x" in c["command"] for c in plan.bootstrap))
         plan = self._plan("FROM ubuntu:24.04\n", base, ["gcc -O2 -o /opt/legacy-score /tmp/l.c"])
         self.assertNotIn("/opt/legacy-score", plan.sandbox["layout"]["paths"])
+
+
+    def test_vllm_image_venvs_on_its_python(self):
+        """vllm-deepseek-streaming: the image's /opt/venv is 3.12; the sandbox's uv picked 3.13, then the controller's
+        `requires-python <3.13` made `uv sync` recreate /opt/verifier-controller, a layout path it cannot remove."""
+        base = {"image": "vllm/vllm-openai-cpu", "tag": "v0.21.0", "family": "gpu-ml"}
+        steps = ["mkdir -p '/opt/verifier-deps' && cp -a '.dockerfile-context/pyproject.toml' '/opt/verifier-deps/pyproject.toml'",
+                 "cd /opt/verifier-deps && UV_PROJECT_ENVIRONMENT=/opt/venv /tmp/uv sync --locked --inexact",
+                 "mkdir -p '/tmp/controller-deps' && cp -a '.dockerfile-context/controller/pyproject.toml' '/tmp/controller-deps/pyproject.toml'",
+                 "/tmp/uv venv --python /opt/venv/bin/python /opt/verifier-controller && UV_PROJECT_ENVIRONMENT=/opt/verifier-controller "
+                 "/tmp/uv sync --project /tmp/controller-deps --locked --inexact"]
+
+        def translate(df, context, layout=None):
+            return {"sandbox": {"packages": {}, "setup": [{"command": c} for c in steps], "env": {}}, "unmapped": [], "base": base,
+                    "suggestedLayout": {"paths": {"/app": {"source": "workspace"}}, "workdir": "/app"}}
+        with tempfile.TemporaryDirectory() as td:
+            t = self._task(Path(td), "FROM vllm/vllm-openai-cpu:v0.21.0\n",
+                           {"pyproject.toml": b'[project]\nname = "v"\nrequires-python = ">=3.10"\n',
+                            "controller/pyproject.toml": b'[project]\nname = "c"\nrequires-python = ">=3.12,<3.13"\n'})
+            with mock.patch.object(B, "translate", side_effect=translate):
+                plan = B.plan_task(t)
+        self.assertIn("/opt/venv", plan.sandbox["layout"]["paths"])
+        self.assertIn("/opt/verifier-controller", plan.sandbox["layout"]["paths"])
+        setup = " ".join(s["command"] for s in plan.sandbox["setup"])
+        self.assertIn("UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --python 3.12 --locked", setup)
+        self.assertIn("UV_PROJECT_ENVIRONMENT=/opt/verifier-controller uv sync --python 3.12 --project /tmp/controller-deps", setup)
 
 
 class TestRootHome(unittest.TestCase):

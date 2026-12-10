@@ -60,6 +60,9 @@ UV_INSTALL = re.compile(r"astral\.sh/uv/|^(cp|ln -s|install|mv) \S*/uvx?\b.*(/us
 EXPORTS = re.compile(r"^(?:export \w+='(?:[^']|'\\'')*'; )*")
 # python3 of the Debian/Ubuntu base images the tasks use (the sandbox's is Debian 13's 3.13)
 BASE_PYTHON = {"ubuntu:24.04": "3.12", "ubuntu:22.04": "3.10", "debian:bookworm": "3.11", "debian:bookworm-slim": "3.11", "debian:bullseye": "3.9"}
+# Images whose python is the same on every tag: vLLM's images have a venv at /opt/venv (their ENV VIRTUAL_ENV, first on
+# ENV PATH) made with `uv venv --python ${PYTHON_VERSION}`, PYTHON_VERSION=3.12 (vllm-openai-cpu:v0.21.0's history)
+BASE_IMAGE_PYTHON = {"vllm/vllm-openai": "3.12", "vllm/vllm-openai-cpu": "3.12"}
 # Ubuntu's fontconfig-config turns subpixel rendering on (conf.d/10-sub-pixel-rgb.conf), Debian's leaves it off
 # (10-sub-pixel-none.conf); Chromium renders text by it (layout-config-recreation: the oracle's render matches the target
 # at 99.91% with Ubuntu's /etc/fonts, 95.32% with Debian's, on the same CPU and Chromium build)
@@ -592,7 +595,71 @@ def playwright_python(base: dict) -> str | None:
 
 def base_python(base: dict) -> str | None:
     img = re.sub(r"^(?:docker\.io/)?(?:library/)?", "", base.get("image") or "")
-    return BASE_PYTHON.get(f"{img}:{base.get('tag')}")
+    return BASE_PYTHON.get(f"{img}:{base.get('tag')}") or BASE_IMAGE_PYTHON.get(img)
+
+
+def python_satisfies(version: str, requires: str) -> bool | None:
+    """Does Python `version` (3.12) satisfy a `requires-python` specifier (">=3.12,<3.13", "~=3.11", "==3.12.*")?
+    None: a clause it cannot read."""
+    def key(x: str) -> tuple[int, ...]:
+        t = tuple(int(n) for n in x.split("."))
+        return t + (0,) * (3 - len(t))
+    have = key(version)
+    for clause in filter(None, (c.strip() for c in requires.split(","))):
+        m = re.fullmatch(r"(~=|===?|!=|<=|>=|<|>)\s*(\d+(?:\.\d+){0,2})(\.\*)?", clause)
+        if not m:
+            return None
+        op, ver, star = m.groups()
+        want = key(ver)
+        if star or op == "~=":
+            n = len(ver.split(".")) - (op == "~=")
+            prefix = have[:n] == want[:n]
+            ok = (prefix and have >= want) if op == "~=" else prefix if op.startswith("=") else not prefix if op == "!=" else None
+            if ok is None:
+                return None
+        else:
+            ok = {"==": have == want, "===": have == want, "!=": have != want, "<=": have <= want, ">=": have >= want,
+                  "<": have < want, ">": have > want}[op]
+        if not ok:
+            return False
+    return True
+
+
+def pin_uv_python(cmd: str, version: str, roots: set[str], env: dict, project_file, cwd: str | None = None) -> str:
+    """`uv sync` / `uv venv` that make an environment at an env layout path (/opt/venv) with no interpreter named ->
+    `--python <the base image's python>`. In the image's build uv finds that python first; here it finds the sandbox's
+    3.13, and a venv on the wrong version is recreated by a later `uv sync` whose project excludes it, which a layout
+    path (a mount point) cannot be (vllm-deepseek-streaming: /opt/venv on 3.13, then the controller's
+    requires-python <3.13 made `uv sync` remove /opt/verifier-controller: "Permission denied"). A `uv sync` whose
+    project's requires-python excludes that version is left to choose (`project_file(path)`: a COPY'd file's text)."""
+    out, here = [], cwd
+    for seg in re.split(r"(&&|\|\||;|\n)", cmd):
+        m = re.search(r"(?<![\w/.-])uv\s+(sync|venv)(?=\s|$)", seg)
+        cd = re.match(r"\s*cd\s+(\S+)\s*$", seg)
+        if cd:
+            here = cd.group(1).strip("'\"")
+        if not m or re.search(r"(?:^|\s)(?:--python|-p)(?:[\s=]|$)|\bUV_PYTHON=", seg):
+            out.append(seg)
+            continue
+        if m.group(1) == "venv":
+            args = [w for w in _shell_words(seg[m.end():]) if not w.startswith("-")]
+            target = args[-1] if args else ".venv"
+            requires = None
+        else:
+            inline = re.search(r"""(?:^|\s)UV_PROJECT_ENVIRONMENT=(['"]?)([^\s'"]+)\1""", seg)
+            target = inline.group(2) if inline else env.get("UV_PROJECT_ENVIRONMENT", "")
+            proj = re.search(r"""--(?:project|directory)[ =](['"]?)([^\s'"]+)\1""", seg)
+            pdir = proj.group(2) if proj else here
+            text = project_file(f"{pdir.rstrip('/')}/pyproject.toml") if pdir else None
+            try:
+                requires = (tomllib.loads(text).get("project") or {}).get("requires-python") if text else None
+            except tomllib.TOMLDecodeError:
+                requires = None
+        if target.rstrip("/") not in roots or (requires and python_satisfies(version, requires) is False):
+            out.append(seg)
+            continue
+        out.append(seg[:m.end()] + f" --python {version}" + seg[m.end():])
+    return "".join(out)
 
 
 def dedupe_puts(puts: list[dict]) -> list[dict]:
@@ -974,7 +1041,13 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         top = "/".join(path.split("/")[:3])
         return any(path in c or re.search(rf"{re.escape(top)}(?=[/\s'\";&|]|$)", c) for c in build_cmds[v])
 
-    def redirect(cmd: str, venv: str, v: bool) -> str:
+    copied: dict[bool, dict[str, Path]] = {False: {}, True: {}}   # each image's COPY destinations -> source file
+
+    def project_file(path: str, v: bool) -> str | None:
+        f = copied[v].get(path)
+        return f.read_text(errors="replace") if f else None
+
+    def redirect(cmd: str, venv: str, v: bool, cwd: str | None = None) -> str:
         # `uv venv X --python python3`: the base image's python3, not the sandbox's 3.13 (glycan: ubuntu:24.04's 3.12; a
         # venv on the wrong version is recreated by `uv sync`, and a layout path cannot be removed)
         bp = base_python(first[v]["base"])
@@ -982,6 +1055,9 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             cmd = re.sub(r"--python[ =]python3(?=\s|$)", f"--python {bp}", cmd)
             cmd = venv_on(cmd, bp)
         cmd = uv_copies_to_uv(cmd, uv_dests[v])
+        if bp:
+            roots = {d for d in image_static[v] if d.startswith("/opt/")}
+            cmd = pin_uv_python(cmd, bp, roots, (second[v]["sandbox"] or {}).get("env", {}), lambda p: project_file(p, v), cwd)
         cmd = shallow_pinned_clone(cmd)  # `COPY --from=<uv image> /uv /tmp/uv`: the sandbox image has uv
         return re.sub(r"UV_PROJECT_ENVIRONMENT=/usr(/local)?(?=\s|$)", f"UV_PROJECT_ENVIRONMENT={venv}", cmd)
 
@@ -1016,6 +1092,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
                     else:
                         items = [((dest + base.name) if dest.endswith("/") else dest, base)]
                     for d, f in items:
+                        copied[v][d] = f
                         if v and under(d, ["/tests"]):
                             if plan.verifier_tests is not None:
                                 plan.verifier_tests.append(file_put(d, f))
@@ -1075,7 +1152,7 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             if UV_INSTALL.search(body):
                 plan.notes.append(f"{label}: uv installer skipped (the sandbox image has uv)")
                 continue
-            cmd = redirect(cmd, venv, v)
+            cmd = redirect(cmd, venv, v, cwd)
             body = cmd[EXPORTS.match(cmd).end():]
             touched = [d for d in task_dirs if re.search(rf"(^|\s|=|>){re.escape(d)}(/|\s|$)", body)]
             # an /opt/<name> output the image also uses as a directory is a layout path (Pass 1): the build writes it
