@@ -52,6 +52,9 @@ CLI="$OUT/ts/node_modules/.bin/camelrun"
 "$CLI" history cli-smoke --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const m=JSON.parse(s);if(m.length!==4)throw new Error("history "+m.length)})'
 "$CLI" models --json >/dev/null
 "$CLI" keys list --json >/dev/null
+"$CLI" install codex --json | grep -q 'tool_timeout_sec = 120'
+TASK=$("$CLI" task start cli-smoke "a task" --budget 1 --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).taskId))')
+[[ "$("$CLI" task wait "$TASK" --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).text))')" == "echo: a task" ]]
 "$CLI" agents delete cli-smoke --yes >/dev/null
 echo "cli ok"
 

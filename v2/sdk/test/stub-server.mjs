@@ -32,6 +32,7 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
   const definitions = new Map();
   const tokens = new Map();
   const webhooks = new Map();
+  const credentials = new Map(); // key -> { record, value } (the value only so tests can check what arrived)
   let counter = 0;
   const id = (prefix) => `${prefix}_${(++counter).toString(16).padStart(8, "0")}`;
   const requests = [];
@@ -50,7 +51,7 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
   };
   /** Finish a run: its events (start, two text deltas, completion) and its two history messages. */
   const settle = (agent, run) => {
-    if (run.status === "completed") return;
+    if (run.status === "completed" || run.status === "cancelled") return;
     const reply = `echo: ${run.prompt}`;
     pushEvent(agent, run.id, "run_started", { runId: run.id });
     const half = Math.ceil(reply.length / 2);
@@ -123,6 +124,21 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
           status: 200, error: null, attempt: 1, durationMs: 3,
         } });
       }
+    }
+    if (parts[0] === "credentials" && method === "PUT" && parts.length === 2) {
+      const key = parts[1];
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(key)) return error(res, 400, "invalid_request", "Invalid credential key");
+      const existing = credentials.get(key);
+      if (!existing && typeof body.value !== "string") return error(res, 400, "credential_value_required", "A new credential needs a value");
+      if (typeof body.value === "string" && (body.value.length < 8 || /[\r\n\0]/.test(body.value))) return error(res, 400, "invalid_request", "value: 8 to 8192 characters, no line break");
+      const now = Date.now();
+      const record = {
+        key, id: existing?.record.id ?? id("crd"), envName: body.envName ?? existing?.record.envName, allowedHosts: body.allowedHosts ?? existing?.record.allowedHosts,
+        inject: body.inject ?? existing?.record.inject ?? ["header"], description: body.description ?? existing?.record.description ?? null, metadata: {},
+        createdAt: existing?.record.createdAt ?? now, updatedAt: now, rotatedAt: body.value ? now : existing?.record.rotatedAt,
+      };
+      credentials.set(key, { record, value: body.value ?? existing?.value });
+      return json(res, existing ? 200 : 201, record);
     }
     if (method === "POST" && path === "/v2/runs") {
       if (typeof body.input !== "string" && !Array.isArray(body.input)) return error(res, 400, "invalid_request", "input is required");
@@ -197,9 +213,17 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
         run.polls++;
         if (run.drop) {
           if (run.status === "queued") run.status = "running";
-        } else if (run.status !== "completed") {
+        } else if (run.status !== "completed" && run.status !== "cancelled") {
           if (run.polls >= 2) settle(agent, run); else run.status = "running";
         }
+        return json(res, 200, run.record());
+      }
+      if (sub === "runs" && method === "POST" && parts.length === 5 && parts[4] === "cancel") {
+        const run = agent.runs.get(parts[3]);
+        if (!run) return error(res, 404, "run_not_found", `Run '${parts[3]}' not found`);
+        if (run.status === "completed" || run.status === "failed" || run.status === "cancelled") return error(res, 409, "run_changed", `Run '${run.id}' is already ${run.status}`);
+        run.status = "cancelled";
+        pushEvent(agent, run.id, "run_cancelled", { status: "cancelled" });
         return json(res, 200, run.record());
       }
       if (sub === "events" && method === "GET") {
@@ -250,6 +274,7 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
     url,
     key: STUB_KEY,
     requests,
+    credentials,
     close: () => new Promise((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); }),
   };
 }
