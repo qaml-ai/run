@@ -49,6 +49,7 @@ import { registerSwarmRoutes } from "./swarm/routes.ts";
 import { registerWorkflowRoutes } from "./workflow-routes.ts";
 import { workflowBudgetRequired } from "./lib/workflow-host.ts";
 import { workflowRunnerAuth } from "./swarm/workflow-step.ts";
+import { registerEvalRoutes } from "./evals/routes.ts";
 import { cancelAllTasks } from "./task-control.ts";
 import { AGENT_DEFAULT_STORE_PREFIX } from "./memory-stores.ts";
 import { assertHistoryStoresExist, attachAgentToHistoryStore, detachAgentFromHistoryStoreIfPresent, historyErrorToApiError } from "./history-stores.ts";
@@ -1035,6 +1036,7 @@ app.delete("/v2/skills/:slug{.+}", tenantRoute(async (c, auth) => {
 registerMemoryStoreRoutes(app, tenantRoute);
 registerDreamRoutes(app, tenantRoute);
 registerSwarmRoutes(app, tenantRoute);
+registerEvalRoutes(app, tenantRoute);
 
 // ---- 1d. Core History Stores (`/v2/history-stores`) ----
 registerHistoryStoreRoutes(app, tenantRoute);

@@ -23,6 +23,7 @@ import { provisionChildWorkspace } from "../lib/child-branch.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultKeys } from "../crypto.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { DeadlineError, logEvent, withTimeout } from "../lib/reliable.ts";
+import { normalizeRunVerify } from "../lib/run-verify.ts";
 import { normalizeSandboxEnvironment, sandboxBuildSpec } from "../lib/sandbox-env.ts";
 import { effectiveVmSize, normalizeInstanceType } from "../lib/vm-size.ts";
 import { normalizeVmIdleTimeout } from "../lib/vm-idle.ts";
@@ -248,6 +249,7 @@ export function validateSwarmWorkerConfig(env: Env, cfg: Partial<SwarmWorkerConf
   if (cfg.approvalRequired !== undefined) {
     normalizeApprovalRequired(cfg.approvalRequired);
   }
+  if (cfg.verify !== undefined && cfg.verify !== null) normalizeRunVerify(cfg.verify);
   resolveAgentPolicy(env, cfg as Partial<import("../types.ts").AgentUpsertInput>);
 }
 
@@ -574,6 +576,7 @@ async function resolveOrCreateWorkerAgent(
   });
 
   const childSpendLimit = options?.spendLimitUsd ?? overrides.spendLimitUsd ?? defCfg?.spendLimitUsd;
+  const childVerify = normalizeRunVerify(overrides.verify ?? defCfg?.verify ?? null);
 
   await getAgentStub(env, agentId).initAgent({
     id: agentId,
@@ -624,6 +627,7 @@ async function resolveOrCreateWorkerAgent(
       ? { history: { enabled: false as const } }
       : {}),
     ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
+    ...(childVerify ? { verify: childVerify } : {}),
     repoId: childRepoId,
     lineage: childLineage,
     branch: childBranch,

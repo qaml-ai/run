@@ -1,0 +1,23 @@
+{
+  "evalSet": "support-triage",
+  "variants": [
+    {
+      "name": "baseline",
+      "config": {
+        "model": "openrouter/meta/muse-ember-1.1:free",
+        "instructions": "Triage the support ticket. Follow the requested answer format. Use only the facts in the ticket.",
+        "builtins": []
+      }
+    },
+    {
+      "name": "candidate",
+      "config": {
+        "model": "openrouter/deepseek/deepseek-v4.1-flash",
+        "instructions": "Triage the support ticket. Follow the requested answer format. Use only the facts in the ticket.",
+        "builtins": []
+      }
+    }
+  ],
+  "trials": 2,
+  "budget": { "maxSpendUsd": 1 }
+}

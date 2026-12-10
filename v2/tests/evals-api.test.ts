@@ -1,0 +1,298 @@
+/**
+ * E2E tests for `/v2/evals` (evals/routes.ts, evals/store.ts) through the real Worker, TenantDO, AgentDO, the swarm
+ * core and mock models: eval set versions, validation, an A/B run of two variants to the end (deterministic graders
+ * and an LLM judge), its summary and comparison, run history, comparing runs, cancel, the budget cap and the refusal
+ * of an unpriced model.
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+import { CamelRun } from "../sdk/src/index.ts";
+
+const ADMIN_SECRET = "test-admin-secret-evals-api";
+const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
+const TERMINAL = new Set(["completed", "completed_with_errors", "budget_exhausted", "cancelled", "failed"]);
+/** The judge's verdict, which mock models answer verbatim (mock-provider.ts `[JSON:...]`). */
+const VERDICT = '[JSON:{"result":"satisfied","explanation":"The answer names the refund.","score":0.8}]';
+
+type Json = Record<string, any>;
+
+describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
+  let worker: Awaited<ReturnType<typeof unstable_startWorker>> | undefined;
+  let workerUrl = "";
+  let tempDir = "";
+  let tenantKey = "";
+  let abRunId = "";
+
+  const api = async (method: string, path: string, body?: unknown): Promise<{ status: number; body: Json }> => {
+    const res = await fetch(`${workerUrl}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${tenantKey}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await res.text();
+    return { status: res.status, body: (text ? JSON.parse(text) : {}) as Json };
+  };
+
+  const waitForRun = async (id: string, timeoutMs = 90_000): Promise<Json> => {
+    const deadline = Date.now() + timeoutMs;
+    let last: Json = {};
+    while (Date.now() < deadline) {
+      const res = await api("GET", `/v2/evals/runs/${id}`);
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      last = res.body;
+      if (TERMINAL.has(last.status) && last.endedAt) return last;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    throw new Error(`eval run ${id} did not finish: ${JSON.stringify(last).slice(0, 2000)}`);
+  };
+
+  before(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "camelrun-evals-api-"));
+    const configPath = join(tempDir, "wrangler.json");
+    writeFileSync(configPath, JSON.stringify({
+      name: "camelrun-evals-api-test",
+      main: fileURLToPath(new URL("./fixtures/worker-with-codemode.ts", import.meta.url)),
+      compatibility_date: "2026-11-05",
+      compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+      vars: { DURABLE_TASK_ENGINE: "cloudflare_workflows", ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", DEFAULT_MODEL: "mock/default" },
+      r2_buckets: [
+        { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
+        { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
+      ],
+      durable_objects: {
+        bindings: [
+          { name: "TENANT_DO", class_name: "TenantDO" },
+          { name: "AGENT_DO", class_name: "AgentDO" },
+          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+          { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
+          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
+        ],
+      },
+      workflows: [{ name: "evals-api-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
+      migrations: [
+        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
+        { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
+        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+      ],
+    }));
+    // Port 0: workerd binds a kernel-assigned port and worker.url reports it (see swarm-core.test.ts).
+    worker = await unstable_startWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1", port: 0 }, logLevel: "none" } });
+    workerUrl = (await worker.url).origin;
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const ok = await fetch(`${workerUrl}/healthz`).then((r) => r.ok).catch(() => false);
+      if (ok) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const tenant = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "evals-api-tenant", initialCreditsUsd: 25 });
+    tenantKey = tenant.apiKey;
+  });
+
+  after(async () => {
+    await worker?.dispose();
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const triageSet = {
+    name: "Triage",
+    description: "Three cases",
+    defaults: { graders: [{ type: "contains", value: "refund" }] },
+    cases: [
+      // Only the echo model answers exactly the prompt: the two variants disagree here.
+      { id: "echo-exact", input: { prompt: "refund please" }, graders: [{ type: "exact", value: "refund please" }] },
+      // Nobody passes this one.
+      { id: "never", input: { prompt: "hello" }, graders: [{ type: "contains", value: "zebra" }], tags: ["negative"] },
+      // Both answer the verdict JSON: a json_match plus an LLM judge (mock/echo answers the same JSON).
+      {
+        id: "judged",
+        input: { prompt: `Refund order 8812 ${VERDICT}` },
+        graders: [
+          { type: "json_match", path: "result", equals: "satisfied" },
+          { type: "llm", rubric: "The answer approves the refund.", judge: { model: "mock/echo" }, passThreshold: 0.5 },
+        ],
+      },
+    ],
+  };
+
+  it("versions eval sets: create, same content keeps the version, edits bump it, old versions stay readable", async () => {
+    const created = await api("PUT", "/v2/evals/sets/triage", triageSet);
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.equal(created.body.version, 1);
+    assert.equal(created.body.cases.length, 3);
+
+    const same = await api("PUT", "/v2/evals/sets/triage", triageSet);
+    assert.equal(same.status, 200);
+    assert.equal(same.body.version, 1);
+
+    const edited = await api("PUT", "/v2/evals/sets/triage", { ...triageSet, description: "Edited" });
+    assert.equal(edited.body.version, 2);
+    const v1 = await api("GET", "/v2/evals/sets/triage?version=1");
+    assert.equal(v1.status, 200);
+    assert.equal(v1.body.description, "Three cases");
+    const latest = await api("GET", "/v2/evals/sets/triage");
+    assert.equal(latest.body.version, 2);
+
+    const list = await api("GET", "/v2/evals/sets");
+    assert.deepEqual(list.body.sets.map((s: Json) => [s.slug, s.version, s.caseCount]), [["triage", 2, 3]]);
+
+    assert.equal((await api("PUT", "/v2/evals/sets/gone", triageSet)).status, 201);
+    assert.equal((await api("DELETE", "/v2/evals/sets/gone")).status, 200);
+    assert.equal((await api("GET", "/v2/evals/sets/gone")).status, 404);
+    assert.equal((await api("DELETE", "/v2/evals/sets/gone")).body.error.code, "eval_set_not_found");
+  });
+
+  it("refuses invalid sets and runs by name, before anything runs", async () => {
+    const noJudge = await api("PUT", "/v2/evals/sets/bad", {
+      cases: [{ id: "a", input: { prompt: "x" }, graders: [{ type: "llm", rubric: "r", judge: {} }] }],
+    });
+    assert.equal(noJudge.status, 400);
+    assert.match(noJudge.body.error.message, /judge/);
+
+    const noGrader = await api("PUT", "/v2/evals/sets/bad", { cases: [{ id: "a", input: { prompt: "x" } }] });
+    assert.equal(noGrader.status, 400);
+
+    const noBudget = await api("POST", "/v2/evals/runs", { evalSet: "triage", variants: [{ name: "a", config: { model: "mock/echo" } }] });
+    assert.equal(noBudget.status, 400);
+    assert.match(noBudget.body.error.message, /budget/);
+
+    const tooManyTrials = await api("POST", "/v2/evals/runs", {
+      evalSet: "triage", trials: 11, budget: { maxSpendUsd: 1 }, variants: [{ name: "a", config: { model: "mock/echo" } }],
+    });
+    assert.equal(tooManyTrials.status, 400);
+
+    const missingSet = await api("POST", "/v2/evals/runs", {
+      evalSet: "nope", budget: { maxSpendUsd: 1 }, variants: [{ name: "a", config: { model: "mock/echo" } }],
+    });
+    assert.equal(missingSet.status, 404);
+    assert.equal(missingSet.body.error.code, "eval_set_not_found");
+
+    const missingAgent = await api("POST", "/v2/evals/runs", {
+      evalSet: "triage", budget: { maxSpendUsd: 1 }, variants: [{ name: "a", agent: "no-such-agent" }],
+    });
+    assert.equal(missingAgent.status, 404);
+  });
+
+  it("refuses an unpriced variant or judge model with model_cost_unresolved, never as $0", async () => {
+    const res = await api("POST", "/v2/evals/runs", {
+      evalSet: "triage", budget: { maxSpendUsd: 1 }, variants: [{ name: "a", config: { model: "azure/not-a-real-model-evals" } }],
+    });
+    assert.equal(res.body.error?.code, "model_cost_unresolved", JSON.stringify(res.body));
+    const runs = await api("GET", "/v2/evals/runs?evalSet=triage");
+    assert.equal(runs.body.runs.length, 0, "nothing was registered");
+  });
+
+  it("runs an A/B test of two variants to the end, with per-variant summary and comparison", async () => {
+    // Variant b is a copy of a real agent with a model override; the agent itself is never changed.
+    const agentPut = await api("PUT", "/v2/agents/triage-bot", { model: "mock/echo", builtins: [], instructions: "Be brief." });
+    assert.ok(agentPut.status === 200 || agentPut.status === 201, JSON.stringify(agentPut.body));
+
+    const started = await api("POST", "/v2/evals/runs", {
+      evalSet: "triage",
+      variants: [
+        { name: "echo", config: { model: "mock/echo", builtins: [] } },
+        { name: "default", agent: "triage-bot", overrides: { model: "mock/default" } },
+      ],
+      trials: 2,
+      maxConcurrency: 4,
+      budget: { maxSpendUsd: 2 },
+      label: "first A/B",
+    });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    assert.match(started.body.id, /^evr_/);
+    assert.equal(started.body.evalSetVersion, 2);
+    assert.equal(started.body.variants.length, 2);
+    abRunId = started.body.id;
+
+    const run = await waitForRun(abRunId);
+    assert.equal(run.status, "completed", JSON.stringify(run).slice(0, 3000));
+    assert.equal(run.partial, false);
+    assert.equal(run.results.length, 12, "3 cases x 2 variants x 2 trials");
+
+    const [echo, def] = run.summary;
+    assert.equal(echo.name, "echo");
+    assert.equal(echo.planned, 6);
+    assert.equal(echo.n, 6);
+    assert.equal(echo.passed, 4);
+    assert.equal(echo.passRate, 0.6667);
+    assert.equal(def.name, "default");
+    assert.equal(def.model, "mock/default");
+    assert.equal(def.passed, 2);
+    assert.equal(echo.graderErrors + echo.runErrors + echo.skipped, 0);
+    assert.ok(echo.latencyMs.p50 !== null);
+    assert.ok(echo.inputTokens > 0);
+
+    const judged = run.results.find((r: Json) => r.variant === "echo" && r.caseId === "judged");
+    assert.equal(judged.status, "pass");
+    const judge = judged.graders.find((g: Json) => g.type === "llm");
+    assert.equal(judge.status, "pass");
+    assert.equal(judge.score, 0.8);
+    assert.ok(judged.runRef.runId);
+    const never = run.results.find((r: Json) => r.caseId === "never");
+    assert.equal(never.status, "fail");
+    assert.equal(never.score, 0);
+
+    const cmp = await api("GET", `/v2/evals/runs/${abRunId}/comparison`);
+    assert.equal(cmp.status, 200, JSON.stringify(cmp.body));
+    assert.equal(cmp.body.baseline, "echo");
+    assert.equal(cmp.body.deltas[0].variant, "default");
+    assert.ok(Math.abs(cmp.body.deltas[0].passRate + 0.3333) < 0.0002, String(cmp.body.deltas[0].passRate));
+    assert.deepEqual(cmp.body.disagreements.map((d: Json) => d.caseId), ["echo-exact"]);
+
+    // The real agent kept its config.
+    const agent = await api("GET", "/v2/agents/triage-bot");
+    assert.equal(agent.body.model, "mock/echo");
+  });
+
+  it("lists run history per set and compares two runs' variants", async () => {
+    const list = await api("GET", "/v2/evals/runs?evalSet=triage&limit=10");
+    assert.equal(list.status, 200);
+    assert.ok(list.body.runs.some((r: Json) => r.id === abRunId && r.label === "first A/B"));
+    assert.equal(list.body.runs[0].results, undefined, "lists leave per-trial results out");
+
+    const cmp = await api("POST", "/v2/evals/compare", { runs: [abRunId, abRunId], variants: ["echo", "default"] });
+    assert.equal(cmp.status, 200, JSON.stringify(cmp.body));
+    assert.equal(cmp.body.baseline, `${abRunId}:echo`);
+    assert.equal(cmp.body.deltas[0].variant, `${abRunId}:default`);
+  });
+
+  it("stops at the budget as budget_exhausted, labelled partial, with unrun trials skipped", async () => {
+    assert.equal((await api("PUT", "/v2/evals/sets/costly", {
+      cases: [{ id: "spend", input: { prompt: "[COST:0.4] spend" }, graders: [{ type: "contains", value: "spend" }] }],
+    })).status, 201);
+    const started = await api("POST", "/v2/evals/runs", {
+      evalSet: "costly", variants: [{ name: "only", config: { model: "mock/echo", builtins: [] } }],
+      trials: 6, maxConcurrency: 1, budget: { maxSpendUsd: 0.5 },
+    });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    const run = await waitForRun(started.body.id);
+    assert.equal(run.status, "budget_exhausted", JSON.stringify(run).slice(0, 2000));
+    assert.equal(run.partial, true);
+    assert.ok(run.summary[0].skipped > 0);
+    assert.ok(run.spend.totalUsd < 0.5 * 2 + 1e-9, "a runaway stops at 2x at most");
+  });
+
+  it("cancels a run; finished trials are kept", async () => {
+    // Each trial holds its model answer for 2 s, so the run is still going when the cancel arrives.
+    assert.equal((await api("PUT", "/v2/evals/sets/slow", {
+      cases: [{ id: "slow", input: { prompt: "[DELAY:2000] slow" }, graders: [{ type: "contains", value: "slow" }] }],
+    })).status, 201);
+    const started = await api("POST", "/v2/evals/runs", {
+      evalSet: "slow", variants: [{ name: "slow", config: { model: "mock/echo", builtins: [] } }],
+      trials: 10, maxConcurrency: 1, budget: { maxSpendUsd: 1 },
+    });
+    assert.equal(started.status, 202);
+    const cancelled = await api("POST", `/v2/evals/runs/${started.body.id}/cancel`);
+    assert.equal(cancelled.status, 200);
+    assert.equal(cancelled.body.status, "cancelled");
+    const run = await waitForRun(started.body.id);
+    assert.equal(run.status, "cancelled");
+    assert.equal(run.partial, true);
+    const one = await api("GET", `/v2/evals/runs/${started.body.id}/comparison`);
+    assert.equal(one.body.error.code, "eval_comparison_unavailable");
+  });
+});

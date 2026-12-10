@@ -25,6 +25,7 @@ import * as workflows from "./agent/workflows.ts";
 import * as workspace from "./agent/workspace.ts";
 import * as swarmBatch from "./swarm/batch-engine.ts";
 import type { GitArtifactInput } from "./lib/run-artifacts.ts";
+import * as evalStore from "./evals/store.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
 export { getAgentStub, type WorkspaceSetupStep, type WorkspaceSetupResult, type OpsHealthRun } from "./agent/shared.ts";
@@ -219,6 +220,18 @@ export class AgentDO extends DurableObject<Env> {
   /** A page of the swarm's compact item table (Hosted MCP task_result). */
   getSwarmTable(opts: Parameters<typeof swarmBatch.getSwarmTable>[1]): ReturnType<typeof swarmBatch.getSwarmTable> { return swarmBatch.getSwarmTable(agent(this), opts); }
   deleteSwarm(tenantId: string): ReturnType<typeof swarmBatch.deleteSwarm> { return swarmBatch.deleteSwarm(agent(this), tenantId); }
+  // Evals (evals/store.ts), on the tenant's `evals:<tenantId>` instance.
+  evalPutSet(slug: string, input: Parameters<typeof evalStore.putEvalSet>[2]): ReturnType<typeof evalStore.putEvalSet> { return evalStore.putEvalSet(agent(this), slug, input); }
+  evalGetSet(slug: string, version?: number): ReturnType<typeof evalStore.getEvalSet> { return evalStore.getEvalSet(agent(this), slug, version); }
+  evalListSets(): ReturnType<typeof evalStore.listEvalSets> { return evalStore.listEvalSets(agent(this)); }
+  evalDeleteSet(slug: string): ReturnType<typeof evalStore.deleteEvalSet> { return evalStore.deleteEvalSet(agent(this), slug); }
+  evalRegisterRun(input: Parameters<typeof evalStore.registerEvalRun>[1]): ReturnType<typeof evalStore.registerEvalRun> { return evalStore.registerEvalRun(agent(this), input); }
+  evalStartRun(runId: string, swarmIds: Record<string, string>): ReturnType<typeof evalStore.startEvalRun> { return evalStore.startEvalRun(agent(this), runId, swarmIds); }
+  evalFailRun(runId: string, error: { code: string; message: string }, swarmIds: string[]): ReturnType<typeof evalStore.failEvalRun> { return evalStore.failEvalRun(agent(this), runId, error, swarmIds); }
+  evalCancelRun(runId: string): ReturnType<typeof evalStore.cancelEvalRun> { return evalStore.cancelEvalRun(agent(this), runId); }
+  evalGetRun(runId: string, opts: { results: boolean }): ReturnType<typeof evalStore.getEvalRun> { return evalStore.getEvalRun(agent(this), runId, opts); }
+  evalListRuns(opts: Parameters<typeof evalStore.listEvalRuns>[1]): ReturnType<typeof evalStore.listEvalRuns> { return evalStore.listEvalRuns(agent(this), opts); }
+  evalRunResults(runId: string): ReturnType<typeof evalStore.getEvalRunResults> { return evalStore.getEvalRunResults(agent(this), runId); }
   triggerDream(): ReturnType<typeof maintenance.triggerDream> { return maintenance.triggerDream(agent(this)); }
   enqueueDreamJob(spec: Parameters<typeof dreams.enqueueDreamJob>[1]): ReturnType<typeof dreams.enqueueDreamJob> { return dreams.enqueueDreamJob(agent(this), spec); }
   cancelLocalDreamJob(jobId: string): ReturnType<typeof dreams.cancelLocalDreamJob> { return dreams.cancelLocalDreamJob(agent(this), jobId); }
