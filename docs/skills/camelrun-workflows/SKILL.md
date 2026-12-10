@@ -27,7 +27,7 @@ workers (JS workflow runner). All three return a `taskId` for `task_status`, `ta
 - `camelrun.map(items, (item, i, itemWf) => ..., { concurrency })`: in parallel. **After an `await` inside it, use `itemWf`**.
 - `camelrun.parallel([...])`, `camelrun.phase(name, fn)`, `camelrun.step(name, fn)`, `camelrun.sleep(ms)` (at most 10 s per call).
 - `camelrun.agent(prompt, { model? })` asks the host agent (or an ephemeral worker when `model` overrides the host default); `camelrun.bash(cmd)` and `camelrun.commit(msg)` need `repo: "owner/name"`.
-- Replays are deterministic: no `Date.now()` or `Math.random()` outside `camelrun.step`; changed code needs a new `idempotencyKey`.
+- Replays are deterministic (`Date.now()`, `new Date()`, and `Math.random()` use the workflow's virtual clock and seed; `Date.now()` only advances when a step settles, so use `camelrun.sleep()` instead of polling it); changed code needs a new `idempotencyKey`.
 
 **Budgets.** `budgetUsd` is required over MCP and at most $50. It counts every `camelrun.run` worker and `camelrun.agent`
 step (rolled up in `perModel`); the workflow pauses at it (`idle`) and stops at 2x.

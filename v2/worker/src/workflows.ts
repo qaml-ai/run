@@ -1,7 +1,9 @@
 import {
   RemoteCodemodeSandbox,
+  type CodemodeHostCall,
+  type CodemodeOutcome,
   type CodemodeRemote,
-  type CodemodeTool,
+  type CodemodeRun,
 } from "@earendil-works/pi-codemode/portable";
 import { sha256Hex } from "./crypto.ts";
 import {
@@ -9,8 +11,9 @@ import {
   WF_SLEEP_PARK_MAX_MS,
   type WorkflowWaitKind,
 } from "./lib/codemode-park-policy.ts";
+import { logEvent } from "./lib/reliable.ts";
 import { SWARM_DEFAULT_CONCURRENCY, SWARM_MAX_CONCURRENCY } from "./swarm/types.ts";
-import { extractApiError, type Env } from "./types.ts";
+import { ApiError, extractApiError, type Env } from "./types.ts";
 
 export interface WorkflowStepMeta {
   /** Durable replay scope for this workflow (`wf:<idempotencyKey>` or `wf:<workflowId>`). */
@@ -23,6 +26,8 @@ export interface WorkflowStepMeta {
   existingWaitId?: string;
   /** Kind of an un-waited `WorkflowInflightEnvelope` left in `step_cache` after a crash. */
   inflightKind?: string;
+  /** Deterministic VM call id (`1, 2, ...`) under `sandbox.start()`. */
+  callId?: number;
 }
 
 export interface WorkflowPhaseSpec {
@@ -48,13 +53,64 @@ export interface WorkflowWaitSummary {
   expiresAt: number;
 }
 
+export interface WorkflowPhaseInfo {
+  phaseId: string;
+  startedEventId: string;
+  name: string;
+  phaseScope?: string;
+}
+
+export interface WorkflowJournalEntry {
+  deliverySeq: number;
+  callId: number;
+  deliveredAt: number;
+  stepKey: string;
+  isControl: boolean;
+  ctrlOp?: string;
+  ctrlStepKey?: string;
+  ctrlFound?: boolean;
+  ctrlPhase?: WorkflowPhaseInfo;
+  outcome?: CodemodeOutcome;
+  loadOutcome?: () => CodemodeOutcome;
+  errorCode?: string;
+}
+
+export interface WorkflowDeliveryHandle {
+  bufferResult(
+    seq: number,
+    callId: number,
+    deliveredAt: number,
+    outcome: CodemodeOutcome,
+    errorCode?: string,
+  ): void;
+  resumeParkedTool(waitId: string, envelope: WorkflowResumeToolEnvelope): void;
+}
+
+export type WorkflowSettledWaitStep =
+  | { kind: "resume_tool"; envelope: WorkflowResumeToolEnvelope }
+  | {
+      kind: "outcome";
+      outcome: CodemodeOutcome;
+      deliverySeq: number | null;
+      deliveredAt: number | null;
+      errorCode?: string;
+    };
+
+/** Control-flow signal thrown by `runToolStep` / `runSleepStep` when a call parks on a durable `workflow_waits` entry. */
+export class WorkflowCallParkedSignal extends Error {
+  readonly waitId: string;
+  constructor(waitId: string) {
+    super(`Workflow call parked on wait '${waitId}'`);
+    this.name = "WorkflowCallParkedSignal";
+    this.waitId = waitId;
+  }
+}
+
 export interface WorkflowHostCallbacks {
   getCachedStep(scope: string, stepKey: string): unknown | undefined;
   putCachedStep(scope: string, stepKey: string, value: unknown): void;
   deleteCachedStep?(scope: string, stepKey: string): void;
   isEpochCurrent?(): boolean;
-  onStepStart?(): void;
-  onStepEnd?(): void;
   runAgentStep(prompt: string, opts?: Record<string, unknown>, meta?: WorkflowStepMeta): Promise<unknown>;
   runBashStep(command: string, opts?: Record<string, unknown>, meta?: WorkflowStepMeta): Promise<unknown>;
   runCommitStep(message: string, meta?: WorkflowStepMeta): Promise<unknown>;
@@ -83,6 +139,21 @@ export interface WorkflowHostCallbacks {
   afterRunStepCached?(stepKey: string): Promise<void>;
   beginPhase?(nameOrId: string, phaseScope?: string): { phaseId: string; startedEventId: string; name: string };
   endPhase?(phaseId: string, startedEventId: string): void;
+  restoreOpenPhase?(phase: WorkflowPhaseInfo): void;
+  restoreClosedPhase?(phaseId: string, startedEventId: string): void;
+  recordStepDelivery?(params: {
+    scope: string;
+    stepKey: string;
+    callId: number;
+    value: unknown;
+    isControl: boolean;
+    preserveResultJson?: boolean;
+  }): { deliverySeq: number; deliveredAt: number };
+  onParkBarrierReady?(waitIds: readonly string[]): {
+    parked: boolean;
+    alreadyResolvedWaitIds: string[];
+  };
+  readSettledWaitStep?(stepKey: string): WorkflowSettledWaitStep | null;
 }
 
 export interface WorkflowPerModelUsage {
@@ -136,6 +207,17 @@ export interface WorkflowSandboxConfig {
   signal?: AbortSignal;
   /** Park/idle teardown signal: closes the sandbox VM without cancelling host-held signals. */
   parkSignal?: AbortSignal;
+  /** Deterministic virtual start timestamp (`startedAt` passed to `sandbox.start()`). */
+  startedAt?: number;
+  /** Deterministic 32-bit unsigned PRNG seed passed to `sandbox.start()`. */
+  seed?: number;
+  /** Expected VM fingerprint from initial start; mismatch fails with `workflow_runtime_incompatible`. */
+  expectedFingerprint?: string | null;
+  onFingerprint?: (fingerprint: string) => void;
+  onFingerprintMismatch?: (expected: string, actual: string) => void;
+  /** Ordered delivery journal loaded from `step_cache` for deterministic replay. */
+  journal?: readonly WorkflowJournalEntry[];
+  onDeliveryHandle?: (handle: WorkflowDeliveryHandle) => void;
   interruptBudget?: number;
   memoryLimitBytes?: number;
   /** Tests only: a lower per-call `wf.sleep` maximum than WF_SLEEP_MAX_MS, so the clamp is tested without a 10 s wait. */
@@ -194,19 +276,18 @@ class ScriptClock {
     this.timer = setTimeout(() => this.onExpired(), Math.max(0, this.limitMs - this.usedMs));
   }
 
-  async step<T>(fn: () => Promise<T>): Promise<T> {
+  enter(): void {
     if (this.inFlight++ === 0) {
       clearTimeout(this.timer);
       this.timer = undefined;
       this.usedMs += Date.now() - this.since;
     }
-    try {
-      return await fn();
-    } finally {
-      if (--this.inFlight === 0) {
-        this.since = Date.now();
-        this.arm();
-      }
+  }
+
+  leave(): void {
+    if (this.inFlight > 0 && Number.isFinite(this.inFlight) && --this.inFlight === 0) {
+      this.since = Date.now();
+      this.arm();
     }
   }
 
@@ -218,18 +299,39 @@ class ScriptClock {
 }
 
 export const WF_STEP_ENVELOPE_KEY = "__camelrun_wf_step_v1__";
+export const WF_CTRL_ENVELOPE_KEY = "__camelrun_wf_ctrl_v1__";
 export const WF_INFLIGHT_ENVELOPE_KEY = "__camelrun_wf_inflight_v1__";
 export const WF_ERROR_ENVELOPE_KEY = "__camelrun_wf_error_v1__";
 export const WF_RESUME_TOOL_ENVELOPE_KEY = "__camelrun_wf_resume_tool_v1__";
 export const WF_COMMITTED_STEP_KEY: unique symbol = Symbol("camelrun.wf.committed");
+export const WF_CTRL_KEY_PREFIX = "__ctrl:";
 
 export interface WorkflowCommittedStepResult {
   [WF_COMMITTED_STEP_KEY]: true;
   value: unknown;
+  deliverySeq?: number;
+  deliveredAt?: number;
+  outcome?: CodemodeOutcome;
+  errorCode?: string;
 }
 
-export function wrapCommittedStepResult(value: unknown): WorkflowCommittedStepResult {
-  return { [WF_COMMITTED_STEP_KEY]: true, value };
+export function wrapCommittedStepResult(
+  value: unknown,
+  delivery?: {
+    deliverySeq?: number;
+    deliveredAt?: number;
+    outcome?: CodemodeOutcome;
+    errorCode?: string;
+  },
+): WorkflowCommittedStepResult {
+  return {
+    [WF_COMMITTED_STEP_KEY]: true,
+    value,
+    ...(delivery?.deliverySeq !== undefined ? { deliverySeq: delivery.deliverySeq } : {}),
+    ...(delivery?.deliveredAt !== undefined ? { deliveredAt: delivery.deliveredAt } : {}),
+    ...(delivery?.outcome !== undefined ? { outcome: delivery.outcome } : {}),
+    ...(delivery?.errorCode !== undefined ? { errorCode: delivery.errorCode } : {}),
+  };
 }
 
 export function isCommittedStepResult(value: unknown): value is WorkflowCommittedStepResult {
@@ -243,8 +345,15 @@ export function isCommittedStepResult(value: unknown): value is WorkflowCommitte
 export interface WorkflowStepEnvelope {
   [WF_STEP_ENVELOPE_KEY]: true;
   value: unknown;
-  /** Legacy pre-R7 field; no longer written or applied since scopes have independent counters. */
-  endSeq?: number;
+  stepSave?: true;
+}
+
+export interface WorkflowCtrlEnvelope {
+  [WF_CTRL_ENVELOPE_KEY]: true;
+  op: string;
+  stepKey?: string;
+  found?: boolean;
+  value: unknown;
 }
 
 export interface WorkflowInflightEnvelope {
@@ -259,6 +368,9 @@ export interface WorkflowErrorEnvelope {
   [WF_ERROR_ENVELOPE_KEY]: true;
   code: string;
   message: string;
+  properties?: Record<string, unknown>;
+  stepKey?: string;
+  isControl?: boolean;
 }
 
 export interface WorkflowResumeToolEnvelope {
@@ -292,6 +404,14 @@ export function wrapWorkflowStepValue(value: unknown): WorkflowStepEnvelope {
   };
 }
 
+export function isWorkflowCtrlEnvelope(value: unknown): value is WorkflowCtrlEnvelope {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<string, unknown>)[WF_CTRL_ENVELOPE_KEY] === true
+  );
+}
+
 export function isWorkflowInflightEnvelope(value: unknown): value is WorkflowInflightEnvelope {
   return (
     typeof value === "object" &&
@@ -314,6 +434,49 @@ export function isWorkflowResumeToolEnvelope(value: unknown): value is WorkflowR
     value !== null &&
     (value as Record<string, unknown>)[WF_RESUME_TOOL_ENVELOPE_KEY] === true
   );
+}
+
+export function extractJsonErrorProperties(err: unknown): Record<string, unknown> | undefined {
+  if (!err || typeof err !== "object") return undefined;
+  const out: Record<string, unknown> = {};
+  if (err instanceof ApiError) {
+    out.code = err.code;
+    out.status = err.status;
+  }
+  for (const key of Object.keys(err)) {
+    if (key === "name" || key === "message" || key === "stack") continue;
+    const raw = (err as Record<string, unknown>)[key];
+    if (raw === undefined || typeof raw === "function" || typeof raw === "symbol") continue;
+    try {
+      out[key] = JSON.parse(JSON.stringify(raw)) as unknown;
+    } catch {
+      // Skip non-JSON-serializable properties.
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function errorToCodemodeOutcome(
+  err: unknown,
+  fallbackCode = "workflow_failed",
+): { outcome: CodemodeOutcome; code: string; message: string; properties: Record<string, unknown> } {
+  const api = extractApiError(err);
+  const extractedProps = extractJsonErrorProperties(err);
+  const code =
+    api?.code ??
+    (typeof extractedProps?.code === "string" && extractedProps.code ? extractedProps.code : fallbackCode);
+  const message = err instanceof Error ? err.message : String(err);
+  const properties: Record<string, unknown> = {
+    ...(extractedProps ?? {}),
+    code,
+    ...(api ? { status: api.status } : {}),
+  };
+  return {
+    outcome: { ok: false, message, properties },
+    code,
+    message,
+    properties,
+  };
 }
 
 /** The methods of `wf` (the script's API); anything else on `wf` throws with a hint (see WF_METHOD_HINTS). */
@@ -381,13 +544,35 @@ const __singleDeepestParallelStep = () => {
   return deepest;
 };
 
-// How many items of each open wf.map / wf.parallel scope may run at once (its pool width).
+// How many items of each open wf.map / wf.parallel scope may run at once (its pool width),
+// and how many items are actively executing right now (M3 tightening).
 const __parallelWidths = new Map();
+const __parallelActiveItems = new Map();
+const __trackParallelItem = (scope, fn) => {
+  __parallelActiveItems.set(scope, (__parallelActiveItems.get(scope) || 0) + 1);
+  const finish = () => {
+    const next = (__parallelActiveItems.get(scope) || 1) - 1;
+    if (next <= 0) __parallelActiveItems.delete(scope);
+    else __parallelActiveItems.set(scope, next);
+  };
+  try {
+    const res = fn();
+    if (res && typeof res.then === "function") {
+      return Promise.resolve(res).finally(finish);
+    }
+    finish();
+    return res;
+  } catch (err) {
+    finish();
+    throw err;
+  }
+};
 // Parallel scopes end in any order (sibling items' inner maps finish when they finish): remove by value.
 const __removeParallelScope = (scope) => {
   const i = __parallelScopeStack.lastIndexOf(scope);
   if (i >= 0) __parallelScopeStack.splice(i, 1);
   __parallelWidths.delete(scope);
+  __parallelActiveItems.delete(scope);
 };
 
 const __resolveScope = (boundScope, method) => {
@@ -396,14 +581,18 @@ const __resolveScope = (boundScope, method) => {
   if (__parallelScopeStack.length === 0) {
     return __stepScopeStack.length > 0 ? __stepScopeStack[__stepScopeStack.length - 1] : "";
   }
-  const deepestStep = __singleDeepestParallelStep();
+  let maxActiveItems = 0;
+  for (const open of __parallelScopeStack) {
+    maxActiveItems = Math.max(maxActiveItems, __parallelActiveItems.get(open) || 0);
+  }
+  // M3: only allow resolving to an enclosing parallel wf.step/wf.phase when at most one branch item is active.
+  const deepestStep = maxActiveItems <= 1 ? __singleDeepestParallelStep() : null;
   if (deepestStep !== null) return deepestStep;
   const top = __parallelScopeStack[__parallelScopeStack.length - 1];
   // The outer wf, called after an await inside a wf.map / wf.parallel callback while more than one item can run (in any
   // open map or parallel, not only the newest: an item of a wide outer map may be inside a narrow inner one): which
   // item called is unknowable here, so the step would be keyed by completion order and a replay would miss or mix up
   // cached steps. Before the first await (the synchronous prefix) the item is known, and that keeps working.
-  // (An outer wf inside one item's wf.step / wf.phase resolves to that step above, as before.)
   let widest = 0;
   for (const open of __parallelScopeStack) widest = Math.max(widest, __parallelWidths.get(open) || 0);
   if (widest > 1) {
@@ -556,7 +745,7 @@ const __makeWfRaw = (boundScope) => ({
       return await __runPool(items.length, concurrency, (idx) => {
         const itemScope = mapScope + ".i" + idx;
         const itemWf = __makeWf(itemScope);
-        return Promise.resolve().then(() => __withSyncScope(itemScope, () => fn(items[idx], idx, itemWf)));
+        return __trackParallelItem(mapScope, () => __withSyncScope(itemScope, () => fn(items[idx], idx, itemWf)));
       }, settle);
     } finally {
       __removeParallelScope(mapScope);
@@ -569,21 +758,22 @@ const __makeWfRaw = (boundScope) => ({
     const parallelScope = began.parallelScope;
     __parallelScopeStack.push(parallelScope);
     try {
-      const runTask = (idx) => {
-        const item = tasks[idx];
-        const branchScope = parallelScope + ".b" + idx;
-        const branchWf = __makeWf(branchScope);
-        if (typeof item === "function") {
-          return Promise.resolve().then(() => __withSyncScope(branchScope, () => item(idx, branchWf)));
-        }
-        if (typeof item === "string") {
-          return branchWf.agent(item);
-        }
-        if (item && typeof item === "object" && "prompt" in item) {
-          return branchWf.agent(item.prompt, item);
-        }
-        return Promise.resolve(item);
-      };
+      const runTask = (idx) =>
+        __trackParallelItem(parallelScope, () => {
+          const item = tasks[idx];
+          const branchScope = parallelScope + ".b" + idx;
+          const branchWf = __makeWf(branchScope);
+          if (typeof item === "function") {
+            return __withSyncScope(branchScope, () => item(idx, branchWf));
+          }
+          if (typeof item === "string") {
+            return branchWf.agent(item);
+          }
+          if (item && typeof item === "object" && "prompt" in item) {
+            return branchWf.agent(item.prompt, item);
+          }
+          return item;
+        });
       const requested = opts && opts.concurrency !== undefined ? __normalizeConcurrency(opts.concurrency, __WF_DEFAULT_CONCURRENCY) : null;
       const limit = requested !== null ? requested : (tasks.length > __WF_MAX_CONCURRENCY ? __WF_MAX_CONCURRENCY : tasks.length);
       __parallelWidths.set(parallelScope, Math.min(limit, tasks.length));
@@ -642,6 +832,55 @@ export function buildWorkflowPrelude(code: string): string {
   return `${WORKFLOW_PRELUDE_PREFIX}${code}${WORKFLOW_PRELUDE_SUFFIX}`;
 }
 
+const CONTROL_OPS = new Set([
+  "wf:map_begin",
+  "wf:parallel_begin",
+  "wf:phase_begin",
+  "wf:phase_end",
+  "wf:step_check",
+]);
+
+const SEQ_ADVANCING_OPS = new Set([
+  "wf:map_begin",
+  "wf:parallel_begin",
+  "wf:phase_begin",
+  "wf:step_check",
+]);
+
+interface PreparedStep {
+  call: CodemodeHostCall;
+  op: string;
+  payload: Record<string, unknown>;
+  scopePrefix: string;
+  isControl: boolean;
+  stepKey: string;
+  targetStepKey?: string;
+  stepScope?: string;
+  idempotencyKey: string;
+  reservedIdx?: number;
+  retryOnResume?: boolean;
+  sleepMs?: number;
+  sleepMaxMs?: number;
+  sleepRequestedMs?: number;
+  sleepPark?: boolean;
+  prepError?: { outcome: CodemodeOutcome; code: string; message: string };
+}
+
+interface HeldReplayCall {
+  call: CodemodeHostCall;
+  op: string;
+  payload: Record<string, unknown>;
+  scopePrefix: string;
+  reservedIdx?: number;
+}
+
+interface ReadyDelivery {
+  callId: number;
+  now: number;
+  outcome: CodemodeOutcome;
+  errorCode?: string;
+}
+
 export async function executeAgentWorkflow(
   workflowId: string,
   scope: string,
@@ -649,10 +888,73 @@ export async function executeAgentWorkflow(
   callbacks: WorkflowHostCallbacks,
   sandboxConfig: WorkflowSandboxConfig = {},
 ): Promise<WorkflowExecutionSummary> {
-  const scopeSeqs = new Map<string, number>();
   let stepsExecuted = 0;
   let cachedSteps = 0;
-  let structuredHostError: { code: string; message: string } | null = null;
+  const makeSummary = (
+    status: WorkflowExecutionSummary["status"],
+    error: WorkflowExecutionSummary["error"],
+    extra?: { result?: unknown; logs?: string[] },
+  ): WorkflowExecutionSummary => ({
+    workflowId,
+    scope,
+    status,
+    result: extra?.result ?? null,
+    output: extra?.result ?? null,
+    logs: extra?.logs ?? [],
+    stepsExecuted,
+    cachedSteps,
+    error,
+  });
+
+  const journal = sandboxConfig.journal ?? [];
+  const journalByCallId = new Map<number, WorkflowJournalEntry>();
+  for (let i = 0; i < journal.length; i++) {
+    const entry = journal[i]!;
+    if (entry.deliverySeq !== i + 1 || journalByCallId.has(entry.callId)) {
+      return makeSummary("failed", {
+        code: "workflow_replay_divergence",
+        message: `Workflow journal is invalid at index ${i} (deliverySeq=${entry.deliverySeq}, callId=${entry.callId})`,
+      });
+    }
+    journalByCallId.set(entry.callId, entry);
+  }
+
+  const startedAt =
+    typeof sandboxConfig.startedAt === "number" &&
+    Number.isFinite(sandboxConfig.startedAt) &&
+    sandboxConfig.startedAt >= 0
+      ? sandboxConfig.startedAt
+      : Date.now();
+  const seed =
+    typeof sandboxConfig.seed === "number" &&
+    Number.isInteger(sandboxConfig.seed) &&
+    sandboxConfig.seed >= 0 &&
+    sandboxConfig.seed <= 0xffffffff
+      ? sandboxConfig.seed
+      : crypto.getRandomValues(new Uint32Array(1))[0]!;
+
+  const scopeSeqs = new Map<string, number>();
+  const explicitKeysUsed = new Set<string>();
+  let localSeq = journal.length;
+  let vmIssued = 0;
+  let nextDeliverSeq = 1;
+  let deliveredSeq = 0;
+  let lastIdleSeq = -1;
+  let lastIdleIssued = -1;
+  let pendingPreps = 0;
+  let pendingHostFinalizations = 0;
+  let replaying = journal.length > 0;
+  let stopped = false;
+  let parkedByBarrier = false;
+
+  const heldCalls: HeldReplayCall[] = [];
+  const ready = new Map<number, ReadyDelivery>();
+  const bufferedCallIds = new Set<number>();
+  const deliveredCallIds = new Set<number>();
+  const vmPendingCalls = new Set<number>();
+  const parkedCalls = new Map<number, { waitId: string; prepared: PreparedStep }>();
+  const parkedByWaitId = new Map<string, number>();
+  const hostErrorByMessage = new Map<string, { code: string; message: string }>();
 
   const normalizeScopePrefix = (raw: unknown): string => (typeof raw === "string" ? raw : "");
 
@@ -662,24 +964,20 @@ export async function executeAgentWorkflow(
     return seq;
   };
 
-  // Explicit `stepKey`s used in this attempt, per scope: a second use in one scope would replay the first's result.
-  const explicitKeysUsed = new Set<string>();
-
   const computeStepKey = async (
     scopePrefix: string,
     kind: string,
     payload: unknown,
-    explicitKey?: unknown,
+    explicitKey: unknown,
+    reservedIdx: number | undefined,
   ): Promise<{ stepKey: string; stepScope: string; idempotencyKey: string }> => {
     if (explicitKey !== undefined && explicitKey !== null) {
-      // An explicit key names the step on its own: it takes no position in the scope (so adding or removing it does
-      // not move the positional keys of the steps after it) and no hash of the arguments.
+      // An explicit key names the step on its own: it takes no position in the scope and no hash of the arguments.
       const key = normalizeExplicitStepKey(explicitKey);
       const scoped = `${scopePrefix}\u0000${key}`;
       if (explicitKeysUsed.has(scoped)) {
         const message = `Duplicate stepKey "${key}"${scopePrefix ? ` in scope ${scopePrefix}` : ""}: each stepKey must be unique within its scope (inside wf.map / wf.parallel, call the item's own itemWf so each item has its own scope, or make the key include the item)`;
-        structuredHostError = { code: "workflow_duplicate_step_key", message };
-        throw new Error(message);
+        throw Object.assign(new Error(message), { code: "workflow_duplicate_step_key" });
       }
       explicitKeysUsed.add(scoped);
       const localKey = `k:${key}:${kind}`;
@@ -690,7 +988,7 @@ export async function executeAgentWorkflow(
         idempotencyKey: await sha256Hex(`${scope}:${stepKey}`),
       };
     }
-    const idx = nextScopeSeq(scopePrefix);
+    const idx = reservedIdx ?? nextScopeSeq(scopePrefix);
     const digest = (await sha256Hex(JSON.stringify(payload ?? null))).slice(0, 16);
     const localKey = `s${idx}:${kind}:${digest}`;
     const stepKey = scopePrefix ? `${scopePrefix}/${localKey}` : localKey;
@@ -708,56 +1006,138 @@ export async function executeAgentWorkflow(
     }
   };
 
-  const trackStep = async <T>(fn: () => Promise<T>): Promise<T> => {
-    callbacks.onStepStart?.();
-    try {
-      return await fn();
-    } finally {
-      callbacks.onStepEnd?.();
-    }
-  };
+  const obj = (raw: unknown): Record<string, unknown> =>
+    raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
 
-  const runCached = async <T>(
+  const prepareCall = async (
+    call: CodemodeHostCall,
+    op: string,
+    payload: Record<string, unknown>,
     scopePrefix: string,
-    kind: string,
-    keyPayload: unknown,
-    compute: (meta: WorkflowStepMeta) => Promise<T>,
-    explicitKey?: unknown,
-    opts?: { captureApiError?: boolean; afterCache?: boolean },
-  ): Promise<T> => {
-    const { stepKey, idempotencyKey } = await computeStepKey(scopePrefix, kind, keyPayload, explicitKey);
-    const cached = callbacks.getCachedStep(scope, stepKey);
-    if (cached !== undefined) {
-      if (isWorkflowStepEnvelope(cached)) {
-        cachedSteps++;
-        return cached.value as T;
-      }
-      if (!isWorkflowInflightEnvelope(cached) && !isWorkflowResumeToolEnvelope(cached)) {
-        cachedSteps++;
-        if (isWorkflowErrorEnvelope(cached)) {
-          structuredHostError = { code: cached.code, message: cached.message };
-          throw new Error(cached.message);
-        }
-        return cached as T;
-      }
-    }
-    let fresh: T;
+    reservedIdx: number | undefined,
+  ): Promise<PreparedStep> => {
+    const ctrlKey = `${WF_CTRL_KEY_PREFIX}c${call.id}`;
+    const base = { call, op, payload, scopePrefix };
     try {
-      fresh = await compute({ scope, stepKey, idempotencyKey });
-    } catch (err) {
-      if (opts?.captureApiError) {
-        const api = extractApiError(err);
-        if (api) structuredHostError = { code: api.code, message: api.message };
+      switch (op) {
+        case "wf:map_begin":
+        case "wf:parallel_begin":
+        case "wf:phase_begin": {
+          const pfx = op === "wf:map_begin" ? "m" : op === "wf:parallel_begin" ? "p" : "ph";
+          const idx = reservedIdx ?? nextScopeSeq(scopePrefix);
+          return {
+            ...base,
+            isControl: true,
+            stepKey: ctrlKey,
+            stepScope: scopePrefix ? `${scopePrefix}/${pfx}${idx}` : `${pfx}${idx}`,
+            idempotencyKey: "",
+            reservedIdx: idx,
+          };
+        }
+        case "wf:phase_end":
+          return { ...base, isControl: true, stepKey: ctrlKey, idempotencyKey: "" };
+        case "wf:step_check": {
+          const computed = await computeStepKey(
+            scopePrefix,
+            "custom",
+            { name: String(payload.name ?? "step") },
+            undefined,
+            reservedIdx,
+          );
+          return {
+            ...base,
+            isControl: true,
+            stepKey: ctrlKey,
+            targetStepKey: computed.stepKey,
+            stepScope: computed.stepScope,
+            idempotencyKey: computed.idempotencyKey,
+          };
+        }
+        case "wf:step_save":
+          return { ...base, isControl: false, stepKey: String(payload.key ?? ""), idempotencyKey: "" };
+        case "wf:agent": {
+          const computed = await computeStepKey(
+            scopePrefix,
+            "agent",
+            { prompt: String(payload.prompt ?? ""), opts: obj(payload.opts) },
+            payload.stepKey,
+            reservedIdx,
+          );
+          return { ...base, isControl: false, ...computed };
+        }
+        case "wf:run": {
+          const computed = await computeStepKey(
+            scopePrefix,
+            "run",
+            { target: payload.target ?? null, prompt: payload.prompt ?? null, opts: obj(payload.opts) },
+            payload.stepKey,
+            reservedIdx,
+          );
+          return { ...base, isControl: false, ...computed };
+        }
+        case "wf:bash": {
+          const opts = obj(payload.opts);
+          const { retryOnResume: rawRetry, ...keyOpts } = opts;
+          const computed = await computeStepKey(
+            scopePrefix,
+            "bash",
+            { command: String(payload.command ?? ""), opts: keyOpts },
+            payload.stepKey,
+            reservedIdx,
+          );
+          return { ...base, isControl: false, retryOnResume: rawRetry === true, ...computed };
+        }
+        case "wf:commit": {
+          const computed = await computeStepKey(
+            scopePrefix,
+            "commit",
+            { message: String(payload.message ?? "workflow checkpoint") },
+            payload.stepKey,
+            reservedIdx,
+          );
+          return { ...base, isControl: false, ...computed };
+        }
+        case "wf:sleep": {
+          const requested = Math.max(0, Number(payload.ms ?? 0) || 0);
+          const parkMaxMs = sandboxConfig.sleepMaxMs ?? WF_SLEEP_PARK_MAX_MS;
+          const sleepPark = Boolean(callbacks.runSleepStep) && shouldParkSleep(Math.min(parkMaxMs, requested));
+          const maxMs = sleepPark ? parkMaxMs : (sandboxConfig.sleepMaxMs ?? WF_SLEEP_MAX_MS);
+          const ms = Math.min(maxMs, requested);
+          const computed = await computeStepKey(scopePrefix, "sleep", { ms }, payload.stepKey, reservedIdx);
+          return {
+            ...base,
+            isControl: false,
+            sleepMs: ms,
+            sleepMaxMs: maxMs,
+            sleepRequestedMs: requested,
+            sleepPark,
+            ...computed,
+          };
+        }
+        case "wf:tool": {
+          const name = String(payload.name ?? "");
+          const computed = await computeStepKey(
+            scopePrefix,
+            `tool:${name}`,
+            { name, args: obj(payload.args) },
+            payload.stepKey,
+            reservedIdx,
+          );
+          return { ...base, isControl: false, ...computed };
+        }
+        default:
+          throw new Error(`Unknown workflow host op: ${op}`);
       }
-      throw err;
+    } catch (err) {
+      const mapped = errorToCodemodeOutcome(err);
+      return {
+        ...base,
+        isControl: true,
+        stepKey: ctrlKey,
+        idempotencyKey: "",
+        prepError: { outcome: mapped.outcome, code: mapped.code, message: mapped.message },
+      };
     }
-    checkEpoch();
-    callbacks.putCachedStep(scope, stepKey, wrapWorkflowStepValue(fresh));
-    stepsExecuted++;
-    if (opts?.afterCache && callbacks.afterRunStepCached) {
-      await callbacks.afterRunStepCached(stepKey);
-    }
-    return fresh;
   };
 
   const resolveRemote = (): CodemodeRemote => {
@@ -775,339 +1155,15 @@ export async function executeAgentWorkflow(
     ) as unknown as CodemodeRemote;
   };
 
-  const wfHostGlobal: CodemodeTool = {
-    name: "__wfHostCall",
-    spread: true,
-    async execute(rawArgs: unknown): Promise<unknown> {
-      checkEpoch();
-      const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
-      const op = String(tuple[0] ?? "");
-      const payload =
-        tuple[1] && typeof tuple[1] === "object" && !Array.isArray(tuple[1])
-          ? (tuple[1] as Record<string, unknown>)
-          : {};
-      const scopePrefix = normalizeScopePrefix(payload.scopePrefix);
-
-      if (op === "wf:agent") {
-        const prompt = String(payload.prompt ?? "");
-        const opts =
-          payload.opts && typeof payload.opts === "object"
-            ? (payload.opts as Record<string, unknown>)
-            : {};
-        return runCached(
-          scopePrefix,
-          "agent",
-          { prompt, opts },
-          (meta) => trackStep(() => clock.step(() => callbacks.runAgentStep(prompt, opts, meta))),
-          payload.stepKey,
-          { captureApiError: true, afterCache: true },
-        );
-      }
-
-      if (op === "wf:run") {
-        if (!callbacks.runOtherAgentStep) {
-          throw new Error("wf.run() is not configured on this workflow host");
-        }
-        const target = payload.target;
-        const prompt = payload.prompt;
-        const opts =
-          payload.opts && typeof payload.opts === "object" && !Array.isArray(payload.opts)
-            ? (payload.opts as Record<string, unknown>)
-            : {};
-        return runCached(
-          scopePrefix,
-          "run",
-          { target: target ?? null, prompt: prompt ?? null, opts },
-          (meta) => trackStep(() => clock.step(() => callbacks.runOtherAgentStep!({ ...meta, target, prompt, opts }))),
-          payload.stepKey,
-          { captureApiError: true, afterCache: true },
-        );
-      }
-
-      if (op === "wf:map_begin") {
-        const idx = nextScopeSeq(scopePrefix);
-        const mapScope = scopePrefix ? `${scopePrefix}/m${idx}` : `m${idx}`;
-        return { mapScope };
-      }
-
-      if (op === "wf:phase_begin") {
-        const idx = nextScopeSeq(scopePrefix);
-        const phaseScope = scopePrefix ? `${scopePrefix}/ph${idx}` : `ph${idx}`;
-        const nameOrId = String(payload.name ?? `phase-${idx}`);
-        const started = callbacks.beginPhase
-          ? callbacks.beginPhase(nameOrId, phaseScope)
-          : { phaseId: `wrph_${idx}`, startedEventId: `ph_${idx}`, name: nameOrId };
-        return { ...started, phaseScope };
-      }
-
-      if (op === "wf:phase_end") {
-        const phaseId = String(payload.phaseId ?? "");
-        const startedEventId = String(payload.startedEventId ?? "");
-        callbacks.endPhase?.(phaseId, startedEventId);
-        return { ended: true };
-      }
-
-      if (op === "wf:bash") {
-        const command = String(payload.command ?? "");
-        const opts =
-          payload.opts && typeof payload.opts === "object"
-            ? (payload.opts as Record<string, unknown>)
-            : {};
-        const retryOnResume = opts.retryOnResume === true;
-        const { retryOnResume: _ignored, ...keyOpts } = opts;
-        const { stepKey, idempotencyKey } = await computeStepKey(scopePrefix, "bash", { command, opts: keyOpts }, payload.stepKey);
-        const cached = callbacks.getCachedStep(scope, stepKey);
-        if (cached !== undefined) {
-          if (isWorkflowStepEnvelope(cached)) {
-            cachedSteps++;
-            return cached.value;
-          }
-          if (isWorkflowInflightEnvelope(cached)) {
-            if (!retryOnResume) {
-              const message =
-                "wf.bash step was in flight when the agent restarted and may have partially executed; pass { retryOnResume: true } if the command is idempotent and safe to re-run";
-              structuredHostError = { code: "workflow_step_interrupted", message };
-              throw new Error(message);
-            }
-          } else {
-            cachedSteps++;
-            return cached;
-          }
-        }
-        // Mark in-flight in `step_cache` before running the command so a mid-flight DO restart
-        // detects that this bash step already started (at-most-once by default).
-        const inflight: WorkflowInflightEnvelope = {
-          [WF_INFLIGHT_ENVELOPE_KEY]: true,
-          kind: "bash",
-          startedAt: Date.now(),
-          workflowId,
-        };
-        checkEpoch();
-        callbacks.putCachedStep(scope, stepKey, inflight);
-        try {
-          const fresh = await trackStep(() =>
-            clock.step(() =>
-              callbacks.runBashStep(command, opts, { scope, stepKey, idempotencyKey }),
-            ),
-          );
-          checkEpoch();
-          callbacks.putCachedStep(scope, stepKey, wrapWorkflowStepValue(fresh));
-          stepsExecuted++;
-          return fresh;
-        } catch (err) {
-          // Only leave the in-flight sentinel behind if the DO died mid-command; an in-process
-          // error clears it so a later manual retry or caught handler does not misreport a crash.
-          if (!callbacks.isEpochCurrent || callbacks.isEpochCurrent()) {
-            callbacks.deleteCachedStep?.(scope, stepKey);
-          }
-          throw err;
-        }
-      }
-
-      if (op === "wf:commit") {
-        const message = String(payload.message ?? "workflow checkpoint");
-        return runCached(scopePrefix, "commit", { message }, (meta) =>
-          trackStep(() => clock.step(() => callbacks.runCommitStep(message, meta))),
-          payload.stepKey,
-        );
-      }
-
-      if (op === "wf:sleep") {
-        const requested = Math.max(0, Number(payload.ms ?? 0) || 0);
-        if (callbacks.runSleepStep) {
-          const parkMaxMs = sandboxConfig.sleepMaxMs ?? WF_SLEEP_PARK_MAX_MS;
-          const ms = Math.min(parkMaxMs, requested);
-          if (shouldParkSleep(ms)) {
-            const { stepKey, idempotencyKey } = await computeStepKey(
-              scopePrefix,
-              "sleep",
-              { ms },
-              payload.stepKey,
-            );
-            const cached = callbacks.getCachedStep(scope, stepKey);
-            let existingWaitId: string | undefined;
-            if (cached !== undefined) {
-              if (isWorkflowStepEnvelope(cached)) {
-                cachedSteps++;
-                return cached.value;
-              }
-              if (isWorkflowErrorEnvelope(cached)) {
-                cachedSteps++;
-                structuredHostError = { code: cached.code, message: cached.message };
-                throw new Error(cached.message);
-              }
-              if (isWorkflowInflightEnvelope(cached)) {
-                if (typeof cached.waitId === "string" && cached.waitId) {
-                  existingWaitId = cached.waitId;
-                }
-              } else {
-                cachedSteps++;
-                return cached;
-              }
-            }
-            let fresh: unknown;
-            try {
-              fresh = await clock.step(() =>
-                callbacks.runSleepStep!(
-                  requested,
-                  parkMaxMs,
-                  deadline.signal,
-                  { scope, stepKey, idempotencyKey, ...(existingWaitId ? { existingWaitId } : {}) },
-                ),
-              );
-            } catch (err) {
-              const api = extractApiError(err);
-              if (api) structuredHostError = { code: api.code, message: api.message };
-              throw err;
-            }
-            checkEpoch();
-            const unwrapped = isCommittedStepResult(fresh) ? fresh.value : fresh;
-            if (!isCommittedStepResult(fresh)) {
-              callbacks.putCachedStep(scope, stepKey, wrapWorkflowStepValue(unwrapped));
-            }
-            stepsExecuted++;
-            return unwrapped;
-          }
-        }
-        // Short sleeps (<= 2 s, or when durable sleep parking is unavailable) wait inline and count against ScriptClock.
-        const ms = Math.min(sandboxConfig.sleepMaxMs ?? WF_SLEEP_MAX_MS, requested);
-        return runCached(
-          scopePrefix,
-          "sleep",
-          { ms },
-          () =>
-            trackStep(async () => {
-              const started = Date.now();
-              if (ms > 0) {
-                await new Promise((r) => setTimeout(r, ms));
-              }
-              const sleptMs = Date.now() - started;
-              return requested > ms ? { sleptMs, requestedMs: requested } : { sleptMs };
-            }),
-          payload.stepKey,
-        );
-      }
-
-      if (op === "wf:tool") {
-        const name = String(payload.name ?? "");
-        const args =
-          payload.args && typeof payload.args === "object"
-            ? (payload.args as Record<string, unknown>)
-            : {};
-        const opts =
-          payload.opts && typeof payload.opts === "object" && !Array.isArray(payload.opts)
-            ? (payload.opts as Record<string, unknown>)
-            : undefined;
-        const { stepKey, idempotencyKey } = await computeStepKey(
-          scopePrefix,
-          `tool:${name}`,
-          { name, args },
-          payload.stepKey,
-        );
-        const cached = callbacks.getCachedStep(scope, stepKey);
-        let resumeTool: WorkflowResumeToolEnvelope | undefined;
-        let existingWaitId: string | undefined;
-        let inflightKind: string | undefined;
-        if (cached !== undefined) {
-          if (isWorkflowStepEnvelope(cached)) {
-            cachedSteps++;
-            return cached.value;
-          }
-          if (isWorkflowErrorEnvelope(cached)) {
-            cachedSteps++;
-            structuredHostError = { code: cached.code, message: cached.message };
-            throw new Error(cached.message);
-          }
-          if (isWorkflowResumeToolEnvelope(cached)) {
-            resumeTool = cached;
-          } else if (isWorkflowInflightEnvelope(cached)) {
-            if (typeof cached.waitId === "string" && cached.waitId) {
-              existingWaitId = cached.waitId;
-            }
-            if (typeof cached.kind === "string" && cached.kind) {
-              inflightKind = cached.kind;
-            }
-          } else {
-            cachedSteps++;
-            return cached;
-          }
-        }
-        let fresh: unknown;
-        try {
-          fresh = await clock.step(() =>
-            callbacks.runToolStep(
-              name,
-              args,
-              deadline.signal,
-              {
-                scope,
-                stepKey,
-                idempotencyKey,
-                ...(existingWaitId ? { existingWaitId } : {}),
-                ...(inflightKind ? { inflightKind } : {}),
-              },
-              resumeTool,
-              opts,
-            ),
-          );
-        } catch (err) {
-          const api = extractApiError(err);
-          if (api) structuredHostError = { code: api.code, message: api.message };
-          throw err;
-        }
-        checkEpoch();
-        const unwrapped = isCommittedStepResult(fresh) ? fresh.value : fresh;
-        if (!isCommittedStepResult(fresh)) {
-          callbacks.putCachedStep(scope, stepKey, wrapWorkflowStepValue(unwrapped));
-        }
-        stepsExecuted++;
-        return unwrapped;
-      }
-
-      if (op === "wf:parallel_begin") {
-        const idx = nextScopeSeq(scopePrefix);
-        const parallelScope = scopePrefix ? `${scopePrefix}/p${idx}` : `p${idx}`;
-        return { parallelScope };
-      }
-
-      if (op === "wf:step_check") {
-        const name = String(payload.name ?? "step");
-        const { stepKey, stepScope } = await computeStepKey(scopePrefix, "custom", { name });
-        const existing = callbacks.getCachedStep(scope, stepKey);
-        if (existing !== undefined) {
-          cachedSteps++;
-          return {
-            found: true,
-            stepKey,
-            stepScope,
-            value: isWorkflowStepEnvelope(existing) ? existing.value : existing,
-          };
-        }
-        return { found: false, stepKey, stepScope };
-      }
-
-      if (op === "wf:step_save") {
-        const stepKey = String(payload.key ?? "");
-        const envelope = wrapWorkflowStepValue(payload.value);
-        checkEpoch();
-        callbacks.putCachedStep(scope, stepKey, envelope);
-        stepsExecuted++;
-        return { saved: true };
-      }
-
-      throw new Error(`Unknown workflow host op: ${op}`);
-    },
-  };
-
   const wrappedCode = buildWorkflowPrelude(code);
-
   const scriptMaxMs = sandboxConfig.timeoutMs ?? WF_SCRIPT_MAX_MS;
   const maxWallMs = sandboxConfig.maxWallMs ?? WF_MAX_WALL_MS;
   const reportedMaxWallMs = sandboxConfig.reportedMaxWallMs ?? maxWallMs;
   const deadline = new AbortController();
   const sandboxAbort = new AbortController();
-  let abortReasonCode: "workflow_stopped" | "workflow_budget_exceeded" | "workflow_timeout" | null = null;
+  let abortReasonCode: string | null = null;
   let abortReasonMessage = "Workflow was stopped";
+
   const onExternalAbort = () => {
     const reason = sandboxConfig.signal?.reason;
     const reasonCode =
@@ -1158,154 +1214,917 @@ export async function executeAgentWorkflow(
   } else {
     sandboxConfig.parkSignal?.addEventListener("abort", onParkAbort, { once: true });
   }
+
+  let run: CodemodeRun | undefined;
+  let replayProgressCheck: (() => void) | undefined;
+  let parkBarrierCheck: (() => void) | undefined;
+
+  const failAttempt = (reasonCode: string, message: string) => {
+    if (stopped) return;
+    stopped = true;
+    abortReasonCode = reasonCode;
+    abortReasonMessage = message;
+    if (!sandboxAbort.signal.aborted) {
+      sandboxAbort.abort(new Error(message));
+    }
+  };
+
+  const isStaleEpochError = (err: unknown): boolean =>
+    (callbacks.isEpochCurrent !== undefined && !callbacks.isEpochCurrent()) ||
+    (err instanceof Error && err.message === "workflow_stale_epoch");
+
+  const stopStaleEpoch = () => {
+    if (stopped) return;
+    stopped = true;
+    if (!parkedByBarrier && !sandboxConfig.parkSignal?.aborted && !abortReasonCode) {
+      abortReasonCode = "workflow_stopped";
+      abortReasonMessage = "Workflow attempt superseded by newer epoch";
+    }
+    if (!sandboxAbort.signal.aborted) {
+      sandboxAbort.abort(new Error("workflow_stale_epoch"));
+    }
+  };
+
+  const handleCommitFailure = (err: unknown) => {
+    if (stopped || run?.finished) return;
+    if (isStaleEpochError(err)) {
+      stopStaleEpoch();
+      return;
+    }
+    failAttempt("workflow_failed", err instanceof Error ? err.message : String(err));
+  };
+
+  const drainReady = () => {
+    while (!stopped && run && !run.finished) {
+      const next = ready.get(nextDeliverSeq);
+      if (!next || !vmPendingCalls.has(next.callId)) return;
+      ready.delete(nextDeliverSeq);
+      bufferedCallIds.delete(next.callId);
+      deliveredCallIds.add(next.callId);
+      vmPendingCalls.delete(next.callId);
+      if (!next.outcome.ok && next.errorCode) {
+        hostErrorByMessage.set(next.outcome.message, { code: next.errorCode, message: next.outcome.message });
+      }
+      const seq = nextDeliverSeq++;
+      deliveredSeq = seq;
+      const now = Number.isFinite(next.now) ? next.now : Date.now();
+      try {
+        run.deliver(seq, now, next.callId, next.outcome);
+      } catch (err) {
+        failAttempt("workflow_replay_divergence", err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
+  };
+
+  const bufferResult = (
+    seq: number,
+    callId: number,
+    deliveredAt: number,
+    outcome: CodemodeOutcome,
+    errorCode?: string,
+  ) => {
+    if (stopped || run?.finished) return;
+    if (seq < nextDeliverSeq || ready.has(seq)) return;
+    const parked = parkedCalls.get(callId);
+    if (parked) {
+      parkedCalls.delete(callId);
+      parkedByWaitId.delete(parked.waitId);
+    }
+    ready.set(seq, { callId, now: deliveredAt, outcome, ...(errorCode ? { errorCode } : {}) });
+    bufferedCallIds.add(callId);
+    drainReady();
+  };
+
+  const commitAndBuffer = async (params: {
+    prepared: PreparedStep;
+    storedValue: unknown;
+    outcome: CodemodeOutcome;
+    isControl: boolean;
+    preserveResultJson?: boolean;
+    errorCode?: string;
+    countStep?: boolean;
+    afterStepCached?: boolean;
+  }): Promise<void> => {
+    const {
+      prepared,
+      storedValue,
+      outcome,
+      isControl,
+      preserveResultJson,
+      errorCode,
+      countStep,
+      afterStepCached,
+    } = params;
+    let seq: number;
+    let at: number;
+    try {
+      checkEpoch();
+      if (callbacks.recordStepDelivery) {
+        const recorded = callbacks.recordStepDelivery({
+          scope,
+          stepKey: prepared.stepKey,
+          callId: prepared.call.id,
+          value: storedValue,
+          isControl,
+          preserveResultJson,
+        });
+        seq = recorded.deliverySeq;
+        at = recorded.deliveredAt;
+      } else {
+        if (!isControl && !preserveResultJson) {
+          callbacks.putCachedStep(scope, prepared.stepKey, storedValue);
+        }
+        seq = ++localSeq;
+        at = Date.now();
+      }
+    } catch (err) {
+      handleCommitFailure(err);
+      return;
+    }
+    if (countStep) stepsExecuted++;
+    if (afterStepCached && callbacks.afterRunStepCached) {
+      pendingHostFinalizations++;
+      try {
+        await callbacks.afterRunStepCached(prepared.stepKey);
+      } catch (err) {
+        logEvent("workflow_after_step_cached_error", {
+          workflowId,
+          stepKey: prepared.stepKey,
+          callId: prepared.call.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        pendingHostFinalizations--;
+      }
+    }
+    bufferResult(seq, prepared.call.id, at, outcome, errorCode);
+  };
+
+  const fireCommit = (params: Parameters<typeof commitAndBuffer>[0]): void => {
+    void commitAndBuffer(params).catch(handleCommitFailure);
+  };
+
+  const commitCtrl = (
+    prepared: PreparedStep,
+    op: string,
+    value: unknown,
+    extra?: { stepKey?: string; found?: boolean },
+  ) => {
+    const ctrl: WorkflowCtrlEnvelope = {
+      [WF_CTRL_ENVELOPE_KEY]: true,
+      op,
+      ...(extra?.stepKey !== undefined ? { stepKey: extra.stepKey } : {}),
+      ...(extra?.found !== undefined ? { found: extra.found } : {}),
+      value,
+    };
+    fireCommit({ prepared, storedValue: ctrl, outcome: { ok: true, value }, isControl: true });
+  };
+
+  const executeLivePrepared = async (
+    prepared: PreparedStep,
+    overrideResumeTool?: WorkflowResumeToolEnvelope,
+  ): Promise<void> => {
+    if (stopped || run?.finished) return;
+    if (prepared.prepError) {
+      fireCommit({
+        prepared,
+        storedValue: {
+          [WF_ERROR_ENVELOPE_KEY]: true,
+          code: prepared.prepError.code,
+          message: prepared.prepError.message,
+          properties: { code: prepared.prepError.code },
+          stepKey: prepared.stepKey,
+          isControl: true,
+        } satisfies WorkflowErrorEnvelope,
+        outcome: prepared.prepError.outcome,
+        isControl: true,
+        errorCode: prepared.prepError.code,
+      });
+      return;
+    }
+
+    const { call, op, payload, stepKey, idempotencyKey } = prepared;
+    try {
+      checkEpoch();
+
+      if (op === "wf:map_begin") {
+        commitCtrl(prepared, op, { mapScope: prepared.stepScope! });
+        return;
+      }
+      if (op === "wf:parallel_begin") {
+        commitCtrl(prepared, op, { parallelScope: prepared.stepScope! });
+        return;
+      }
+      if (op === "wf:phase_begin") {
+        const idx = prepared.reservedIdx ?? 0;
+        const nameOrId = String(payload.name ?? `phase-${idx}`);
+        const phaseScope = prepared.stepScope!;
+        const started = callbacks.beginPhase
+          ? callbacks.beginPhase(nameOrId, phaseScope)
+          : { phaseId: `wrph_${idx}`, startedEventId: `ph_${idx}`, name: nameOrId };
+        commitCtrl(prepared, op, { ...started, phaseScope });
+        return;
+      }
+      if (op === "wf:phase_end") {
+        callbacks.endPhase?.(String(payload.phaseId ?? ""), String(payload.startedEventId ?? ""));
+        commitCtrl(prepared, op, { ended: true });
+        return;
+      }
+      if (op === "wf:step_check") {
+        const targetKey = prepared.targetStepKey!;
+        const existing = callbacks.getCachedStep(scope, targetKey);
+        const found = existing !== undefined;
+        if (found) cachedSteps++;
+        const value = found
+          ? {
+              found: true,
+              stepKey: targetKey,
+              stepScope: prepared.stepScope!,
+              value: isWorkflowStepEnvelope(existing) ? existing.value : existing,
+            }
+          : {
+              found: false,
+              stepKey: targetKey,
+              stepScope: prepared.stepScope!,
+            };
+        commitCtrl(prepared, op, value, { stepKey: targetKey, found });
+        return;
+      }
+      if (op === "wf:step_save") {
+        const envelope: WorkflowStepEnvelope = {
+          [WF_STEP_ENVELOPE_KEY]: true,
+          value: payload.value ?? null,
+          stepSave: true,
+        };
+        fireCommit({
+          prepared,
+          storedValue: envelope,
+          outcome: { ok: true, value: { saved: true } },
+          isControl: false,
+          countStep: true,
+        });
+        return;
+      }
+
+      const cached = callbacks.getCachedStep(scope, stepKey);
+      const serveCachedHit = (hit: unknown, unwrappedValue = false) => {
+        cachedSteps++;
+        if (!unwrappedValue && isWorkflowErrorEnvelope(hit)) {
+          const props = { ...(hit.properties ?? {}), code: hit.code };
+          fireCommit({
+            prepared,
+            storedValue: hit,
+            outcome: { ok: false, message: hit.message, properties: props },
+            isControl: false,
+            preserveResultJson: true,
+            errorCode: hit.code,
+          });
+          return;
+        }
+        fireCommit({
+          prepared,
+          storedValue: unwrappedValue ? wrapWorkflowStepValue(hit) : hit,
+          outcome: { ok: true, value: hit },
+          isControl: false,
+          preserveResultJson: true,
+        });
+      };
+
+      const tryServeCached = (hit: unknown): boolean => {
+        if (hit === undefined) return false;
+        if (isWorkflowStepEnvelope(hit)) {
+          serveCachedHit(hit.value, true);
+          return true;
+        }
+        if (isWorkflowInflightEnvelope(hit) || isWorkflowResumeToolEnvelope(hit)) {
+          return false;
+        }
+        serveCachedHit(hit);
+        return true;
+      };
+
+      const runWithClock = async <T>(fn: () => Promise<T>): Promise<T> => {
+        clock.enter();
+        try {
+          return await fn();
+        } finally {
+          clock.leave();
+        }
+      };
+
+      const finalizeCommittedOrFresh = (fresh: unknown) => {
+        if (bufferedCallIds.has(call.id) || deliveredCallIds.has(call.id)) {
+          return;
+        }
+        if (isCommittedStepResult(fresh)) {
+          if (fresh.deliverySeq !== undefined && fresh.deliveredAt !== undefined) {
+            if (!fresh.outcome || fresh.outcome.ok) stepsExecuted++;
+            bufferResult(
+              fresh.deliverySeq,
+              call.id,
+              fresh.deliveredAt,
+              fresh.outcome ?? { ok: true, value: fresh.value },
+              fresh.errorCode,
+            );
+            return;
+          }
+          if (fresh.outcome && !fresh.outcome.ok) {
+            fireCommit({
+              prepared,
+              storedValue: null,
+              outcome: fresh.outcome,
+              isControl: false,
+              preserveResultJson: true,
+              errorCode: fresh.errorCode,
+            });
+            return;
+          }
+          fireCommit({
+            prepared,
+            storedValue: wrapWorkflowStepValue(fresh.value),
+            outcome: { ok: true, value: fresh.value },
+            isControl: false,
+            preserveResultJson: true,
+            countStep: true,
+          });
+          return;
+        }
+        fireCommit({
+          prepared,
+          storedValue: wrapWorkflowStepValue(fresh),
+          outcome: { ok: true, value: fresh },
+          isControl: false,
+          countStep: true,
+        });
+      };
+
+      if (op === "wf:agent") {
+        if (tryServeCached(cached)) return;
+        const fresh = await runWithClock(() =>
+          callbacks.runAgentStep(String(payload.prompt ?? ""), obj(payload.opts), { scope, stepKey, idempotencyKey, callId: call.id }),
+        );
+        await commitAndBuffer({ prepared, storedValue: wrapWorkflowStepValue(fresh), outcome: { ok: true, value: fresh }, isControl: false, countStep: true, afterStepCached: true });
+        return;
+      }
+
+      if (op === "wf:run") {
+        if (!callbacks.runOtherAgentStep) {
+          throw new Error("wf.run() is not configured on this workflow host");
+        }
+        if (tryServeCached(cached)) return;
+        const fresh = await runWithClock(() =>
+          callbacks.runOtherAgentStep!({ scope, stepKey, idempotencyKey, target: payload.target, prompt: payload.prompt, opts: obj(payload.opts) }),
+        );
+        await commitAndBuffer({ prepared, storedValue: wrapWorkflowStepValue(fresh), outcome: { ok: true, value: fresh }, isControl: false, countStep: true, afterStepCached: true });
+        return;
+      }
+
+      if (op === "wf:bash") {
+        const command = String(payload.command ?? "");
+        const opts = obj(payload.opts);
+        if (tryServeCached(cached)) return;
+        if (isWorkflowInflightEnvelope(cached) && !prepared.retryOnResume) {
+          const message =
+            "wf.bash step was in flight when the agent restarted and may have partially executed; pass { retryOnResume: true } if the command is idempotent and safe to re-run";
+          throw Object.assign(new Error(message), {
+            code: "workflow_step_interrupted",
+            outcomeKnown: false,
+            stepKey,
+          });
+        }
+        const inflight: WorkflowInflightEnvelope = {
+          [WF_INFLIGHT_ENVELOPE_KEY]: true,
+          kind: "bash",
+          startedAt: Date.now(),
+          workflowId,
+        };
+        checkEpoch();
+        callbacks.putCachedStep(scope, stepKey, inflight);
+        let fresh: unknown;
+        try {
+          fresh = await runWithClock(() =>
+            callbacks.runBashStep(command, opts, { scope, stepKey, idempotencyKey, callId: call.id }),
+          );
+        } catch (err) {
+          // Only clear the in-flight sentinel on an in-process error (so DO kill leaves it for recovery).
+          if (!callbacks.isEpochCurrent || callbacks.isEpochCurrent()) {
+            callbacks.deleteCachedStep?.(scope, stepKey);
+          }
+          throw err;
+        }
+        await commitAndBuffer({ prepared, storedValue: wrapWorkflowStepValue(fresh), outcome: { ok: true, value: fresh }, isControl: false, countStep: true });
+        return;
+      }
+
+      if (op === "wf:commit") {
+        if (tryServeCached(cached)) return;
+        const fresh = await runWithClock(() =>
+          callbacks.runCommitStep(String(payload.message ?? "workflow checkpoint"), { scope, stepKey, idempotencyKey, callId: call.id }),
+        );
+        fireCommit({ prepared, storedValue: wrapWorkflowStepValue(fresh), outcome: { ok: true, value: fresh }, isControl: false, countStep: true });
+        return;
+      }
+
+      if (op === "wf:sleep") {
+        if (tryServeCached(cached)) return;
+        const requested = prepared.sleepRequestedMs ?? (prepared.sleepMs ?? 0);
+        if (prepared.sleepPark && callbacks.runSleepStep) {
+          const existingWaitId =
+            isWorkflowInflightEnvelope(cached) && typeof cached.waitId === "string" && cached.waitId
+              ? cached.waitId
+              : undefined;
+          let fresh: unknown;
+          try {
+            fresh = await runWithClock(() =>
+              callbacks.runSleepStep!(
+                requested,
+                prepared.sleepMaxMs ?? WF_SLEEP_PARK_MAX_MS,
+                deadline.signal,
+                {
+                  scope,
+                  stepKey,
+                  idempotencyKey,
+                  callId: call.id,
+                  ...(existingWaitId ? { existingWaitId } : {}),
+                },
+              ),
+            );
+          } catch (err) {
+            if (err instanceof WorkflowCallParkedSignal) {
+              if (bufferedCallIds.has(call.id) || deliveredCallIds.has(call.id)) {
+                return;
+              }
+              parkedCalls.set(call.id, { waitId: err.waitId, prepared });
+              parkedByWaitId.set(err.waitId, call.id);
+              parkBarrierCheck?.();
+              return;
+            }
+            throw err;
+          }
+          finalizeCommittedOrFresh(fresh);
+          return;
+        }
+        // Short sleeps (<= 2 s, or when durable sleep parking is unavailable) wait inline and count against ScriptClock.
+        const ms = prepared.sleepMs ?? 0;
+        const sleepStarted = Date.now();
+        if (ms > 0) {
+          await new Promise((r) => setTimeout(r, ms));
+        }
+        const sleptMs = Date.now() - sleepStarted;
+        const fresh = requested > ms ? { sleptMs, requestedMs: requested } : { sleptMs };
+        fireCommit({ prepared, storedValue: wrapWorkflowStepValue(fresh), outcome: { ok: true, value: fresh }, isControl: false, countStep: true });
+        return;
+      }
+
+      if (op === "wf:tool") {
+        const name = String(payload.name ?? "");
+        const args = obj(payload.args);
+        const opts =
+          payload.opts && typeof payload.opts === "object" && !Array.isArray(payload.opts)
+            ? (payload.opts as Record<string, unknown>)
+            : undefined;
+        let resumeTool: WorkflowResumeToolEnvelope | undefined = overrideResumeTool;
+        let existingWaitId: string | undefined;
+        let inflightKind: string | undefined;
+        if (!resumeTool) {
+          if (tryServeCached(cached)) return;
+          if (isWorkflowResumeToolEnvelope(cached)) {
+            resumeTool = cached;
+          } else if (isWorkflowInflightEnvelope(cached)) {
+            if (typeof cached.waitId === "string" && cached.waitId) {
+              existingWaitId = cached.waitId;
+            }
+            if (typeof cached.kind === "string" && cached.kind) {
+              inflightKind = cached.kind;
+            }
+          }
+        }
+        let fresh: unknown;
+        try {
+          fresh = await runWithClock(() =>
+            callbacks.runToolStep(
+              name,
+              args,
+              deadline.signal,
+              {
+                scope,
+                stepKey,
+                idempotencyKey,
+                callId: call.id,
+                ...(existingWaitId ? { existingWaitId } : {}),
+                ...(inflightKind ? { inflightKind } : {}),
+              },
+              resumeTool,
+              opts,
+            ),
+          );
+        } catch (err) {
+          if (err instanceof WorkflowCallParkedSignal) {
+            if (bufferedCallIds.has(call.id) || deliveredCallIds.has(call.id)) {
+              return;
+            }
+            parkedCalls.set(call.id, { waitId: err.waitId, prepared });
+            parkedByWaitId.set(err.waitId, call.id);
+            parkBarrierCheck?.();
+            return;
+          }
+          throw err;
+        }
+        finalizeCommittedOrFresh(fresh);
+        return;
+      }
+    } catch (err) {
+      if (
+        stopped ||
+        run?.finished ||
+        deadline.signal.aborted ||
+        sandboxConfig.parkSignal?.aborted ||
+        bufferedCallIds.has(call.id) ||
+        deliveredCallIds.has(call.id) ||
+        isStaleEpochError(err)
+      ) {
+        if (isStaleEpochError(err)) stopStaleEpoch();
+        return;
+      }
+      const mapped = errorToCodemodeOutcome(err);
+      const errEnvelope: WorkflowErrorEnvelope = {
+        [WF_ERROR_ENVELOPE_KEY]: true,
+        code: mapped.code,
+        message: mapped.message,
+        properties: mapped.properties,
+        stepKey: prepared.stepKey,
+        isControl: prepared.isControl,
+      };
+      const ctrlStep: PreparedStep = {
+        ...prepared,
+        stepKey: `${WF_CTRL_KEY_PREFIX}c${call.id}`,
+      };
+      fireCommit({
+        prepared: ctrlStep,
+        storedValue: errEnvelope,
+        outcome: mapped.outcome,
+        isControl: true,
+        errorCode: mapped.code,
+      });
+    }
+  };
+
+  parkBarrierCheck = () => {
+    if (
+      stopped ||
+      !run ||
+      run.finished ||
+      replaying ||
+      pendingPreps > 0 ||
+      pendingHostFinalizations > 0 ||
+      heldCalls.length > 0 ||
+      ready.size > 0 ||
+      lastIdleSeq !== deliveredSeq ||
+      lastIdleIssued !== vmIssued ||
+      vmPendingCalls.size === 0 ||
+      parkedCalls.size !== vmPendingCalls.size
+    ) {
+      return;
+    }
+    for (const id of vmPendingCalls) {
+      if (!parkedCalls.has(id)) return;
+    }
+    if (callbacks.isEpochCurrent && !callbacks.isEpochCurrent()) return;
+    if (!callbacks.onParkBarrierReady) return;
+
+    const waitIds = [...vmPendingCalls].map((id) => parkedCalls.get(id)!.waitId);
+    let res: { parked: boolean; alreadyResolvedWaitIds: string[] };
+    try {
+      res = callbacks.onParkBarrierReady(waitIds);
+    } catch (err) {
+      const mapped = errorToCodemodeOutcome(err, "workflow_park_limit_exceeded");
+      failAttempt(mapped.code, mapped.message);
+      return;
+    }
+    if (res.parked) {
+      parkedByBarrier = true;
+      stopped = true;
+      if (!sandboxAbort.signal.aborted) {
+        sandboxAbort.abort(new Error("Workflow parked"));
+      }
+      return;
+    }
+    if (res.alreadyResolvedWaitIds.length > 0 && callbacks.readSettledWaitStep) {
+      for (const waitId of res.alreadyResolvedWaitIds) {
+        const callId = parkedByWaitId.get(waitId);
+        if (callId === undefined) continue;
+        const entry = parkedCalls.get(callId);
+        parkedByWaitId.delete(waitId);
+        parkedCalls.delete(callId);
+        if (!entry || bufferedCallIds.has(callId) || deliveredCallIds.has(callId)) continue;
+        const settled = callbacks.readSettledWaitStep(entry.prepared.stepKey);
+        if (!settled) continue;
+        if (settled.kind === "resume_tool") {
+          void executeLivePrepared(entry.prepared, settled.envelope);
+        } else {
+          let seq = settled.deliverySeq;
+          let at = settled.deliveredAt;
+          if ((seq === null || at === null) && callbacks.recordStepDelivery) {
+            const rec = callbacks.recordStepDelivery({
+              scope,
+              stepKey: entry.prepared.stepKey,
+              callId,
+              value: null,
+              isControl: false,
+              preserveResultJson: true,
+            });
+            seq = rec.deliverySeq;
+            at = rec.deliveredAt;
+          }
+          if (seq !== null && at !== null) {
+            bufferResult(seq, callId, at, settled.outcome, settled.errorCode);
+          }
+        }
+      }
+    }
+  };
+
+  replayProgressCheck = () => {
+    if (!replaying || stopped || run?.finished || pendingPreps > 0) return;
+    if (lastIdleSeq !== deliveredSeq) return;
+    const nextEntry = journal[deliveredSeq];
+    if (nextEntry) {
+      if (nextEntry.callId > lastIdleIssued) {
+        failAttempt(
+          "workflow_replay_divergence",
+          `Workflow diverged on replay: halted after ${deliveredSeq} deliveries without making call #${nextEntry.callId}`,
+        );
+      }
+      return;
+    }
+    // Every journaled entry has been delivered and acknowledged by onIdle: switch to live execution.
+    replaying = false;
+    const released = heldCalls.splice(0);
+    for (const item of released) {
+      if (stopped || run?.finished) return;
+      if (bufferedCallIds.has(item.call.id) || deliveredCallIds.has(item.call.id)) {
+        if (!CONTROL_OPS.has(item.op)) cachedSteps++;
+        continue;
+      }
+      pendingPreps++;
+      void prepareCall(item.call, item.op, item.payload, item.scopePrefix, item.reservedIdx)
+        .then((prepared) => {
+          pendingPreps--;
+          if (stopped || run?.finished) return;
+          if (bufferedCallIds.has(item.call.id) || deliveredCallIds.has(item.call.id)) {
+            if (!CONTROL_OPS.has(item.op)) cachedSteps++;
+            drainReady();
+            return;
+          }
+          return executeLivePrepared(prepared);
+        })
+        .catch((err) => {
+          pendingPreps--;
+          failAttempt("workflow_failed", err instanceof Error ? err.message : String(err));
+        });
+    }
+    drainReady();
+    parkBarrierCheck?.();
+  };
+
   try {
     const sandbox = new RemoteCodemodeSandbox({
       remote: resolveRemote,
-      globals: [wfHostGlobal],
-      // No pi-codemode timeout: its timeout is wall clock, steps included. `deadline` carries both limits.
-      timeoutMs: Number.POSITIVE_INFINITY,
       interruptBudget: sandboxConfig.interruptBudget ?? 1_000_000,
       memoryLimitBytes: sandboxConfig.memoryLimitBytes ?? 32 * 1024 * 1024,
     });
 
-    const outcome = await sandbox.execute(wrappedCode, { signal: sandboxAbort.signal });
+    run = sandbox.start(wrappedCode, {
+      startedAt,
+      seed,
+      tools: [],
+      globals: [{ name: "__wfHostCall", spread: true }],
+      signal: sandboxAbort.signal,
+      onStarted: (fingerprint) => {
+        if (stopped) return;
+        const expected = sandboxConfig.expectedFingerprint;
+        if (expected && fingerprint !== expected) {
+          sandboxConfig.onFingerprintMismatch?.(expected, fingerprint);
+          failAttempt(
+            "workflow_runtime_incompatible",
+            `Workflow cannot resume: codemode sandbox runtime changed (${expected} -> ${fingerprint})`,
+          );
+          return;
+        }
+        sandboxConfig.onFingerprint?.(fingerprint);
+      },
+      onCall: (call) => {
+        if (stopped || run?.finished) return;
+        if (callbacks.isEpochCurrent && !callbacks.isEpochCurrent()) {
+          stopStaleEpoch();
+          return;
+        }
+        if (call.target !== "global" || call.name !== "__wfHostCall") {
+          failAttempt("workflow_replay_divergence", `Unexpected sandbox call: ${call.target}.${call.name}`);
+          return;
+        }
+        vmIssued = Math.max(vmIssued, call.id);
+        vmPendingCalls.add(call.id);
+
+        const tuple = Array.isArray(call.args) ? call.args : [call.args];
+        const op = String(tuple[0] ?? "");
+        const payload = obj(tuple[1]);
+        const scopePrefix = normalizeScopePrefix(payload.scopePrefix);
+        const needsSeq =
+          SEQ_ADVANCING_OPS.has(op) ||
+          (op !== "wf:phase_end" && op !== "wf:step_save" && (payload.stepKey === undefined || payload.stepKey === null));
+        const reservedIdx = needsSeq ? nextScopeSeq(scopePrefix) : undefined;
+
+        if (bufferedCallIds.has(call.id) || deliveredCallIds.has(call.id)) {
+          if (!CONTROL_OPS.has(op)) cachedSteps++;
+          drainReady();
+          return;
+        }
+
+        if (replaying) {
+          const entry = journalByCallId.get(call.id);
+          if (!entry) {
+            heldCalls.push({ call, op, payload, scopePrefix, reservedIdx });
+            return;
+          }
+          pendingPreps++;
+          void prepareCall(call, op, payload, scopePrefix, reservedIdx)
+            .then((prepared) => {
+              pendingPreps--;
+              if (stopped || run?.finished) return;
+              if (prepared.prepError) {
+                if (entry.errorCode && entry.errorCode === prepared.prepError.code) {
+                  const outcome = entry.outcome ?? entry.loadOutcome!();
+                  bufferResult(entry.deliverySeq, call.id, entry.deliveredAt, outcome, entry.errorCode);
+                  replayProgressCheck?.();
+                  return;
+                }
+                failAttempt("workflow_replay_divergence", prepared.prepError.message);
+                return;
+              }
+              if (entry.isControl !== prepared.isControl) {
+                failAttempt(
+                  "workflow_replay_divergence",
+                  `Workflow diverged on replay at call #${call.id} (${op}): control flag mismatch`,
+                );
+                return;
+              }
+              if (!entry.isControl && prepared.stepKey !== entry.stepKey) {
+                failAttempt(
+                  "workflow_replay_divergence",
+                  `Workflow diverged on replay at call #${call.id}: expected ${entry.stepKey}, got ${prepared.stepKey}`,
+                );
+                return;
+              }
+              if (entry.isControl) {
+                if (entry.ctrlOp && entry.ctrlOp !== op) {
+                  failAttempt(
+                    "workflow_replay_divergence",
+                    `Workflow diverged on replay at call #${call.id}: expected ${entry.ctrlOp}, got ${op}`,
+                  );
+                  return;
+                }
+                if (op === "wf:step_check" && entry.ctrlStepKey && entry.ctrlStepKey !== prepared.targetStepKey) {
+                  failAttempt(
+                    "workflow_replay_divergence",
+                    `Workflow diverged on replay at step check #${call.id}: expected ${entry.ctrlStepKey}, got ${prepared.targetStepKey}`,
+                  );
+                  return;
+                }
+              }
+              if (!entry.isControl || (op === "wf:step_check" && entry.ctrlFound)) {
+                cachedSteps++;
+              }
+              if (op === "wf:phase_begin" && entry.ctrlPhase) {
+                callbacks.restoreOpenPhase?.(entry.ctrlPhase);
+              } else if (op === "wf:phase_end") {
+                callbacks.restoreClosedPhase?.(String(payload.phaseId ?? ""), String(payload.startedEventId ?? ""));
+              }
+              const outcome = entry.outcome ?? entry.loadOutcome!();
+              bufferResult(entry.deliverySeq, call.id, entry.deliveredAt, outcome, entry.errorCode);
+              replayProgressCheck?.();
+            })
+            .catch((err) => {
+              pendingPreps--;
+              failAttempt("workflow_replay_divergence", err instanceof Error ? err.message : String(err));
+            });
+          return;
+        }
+
+        pendingPreps++;
+        void prepareCall(call, op, payload, scopePrefix, reservedIdx)
+          .then((prepared) => {
+            pendingPreps--;
+            if (stopped || run?.finished) return;
+            return executeLivePrepared(prepared);
+          })
+          .catch((err) => {
+            pendingPreps--;
+            failAttempt("workflow_failed", err instanceof Error ? err.message : String(err));
+          });
+      },
+      onIdle: (seq, issued) => {
+        if (stopped || run?.finished) return;
+        lastIdleSeq = seq;
+        lastIdleIssued = issued;
+        if (replaying) {
+          replayProgressCheck?.();
+        } else {
+          parkBarrierCheck?.();
+        }
+      },
+    });
+
+    sandboxConfig.onDeliveryHandle?.({
+      bufferResult,
+      resumeParkedTool(waitId, envelope) {
+        if (stopped || run?.finished) return;
+        const callId = parkedByWaitId.get(waitId);
+        if (callId === undefined) return;
+        const entry = parkedCalls.get(callId);
+        parkedByWaitId.delete(waitId);
+        parkedCalls.delete(callId);
+        if (!entry) return;
+        void executeLivePrepared(entry.prepared, envelope);
+      },
+    });
+
+    const outcome = await run.result;
     const logs = outcome.output
       .filter((item): item is { type: "text"; text: string; console?: true } => item.type === "text")
       .map((item) => item.text);
 
-    if (abortReasonCode === "workflow_budget_exceeded") {
-      return {
-        workflowId,
-        scope,
-        status: "failed",
-        result: null,
-        output: null,
-        logs,
-        stepsExecuted,
-        cachedSteps,
-        error: { code: "workflow_budget_exceeded", message: abortReasonMessage },
-      };
+    if (
+      abortReasonCode === "workflow_budget_exceeded" ||
+      abortReasonCode === "workflow_runtime_incompatible" ||
+      abortReasonCode === "workflow_replay_divergence" ||
+      abortReasonCode === "workflow_park_limit_exceeded" ||
+      abortReasonCode === "workflow_failed"
+    ) {
+      return makeSummary("failed", { code: abortReasonCode, message: abortReasonMessage }, { logs });
+    }
+    if (abortReasonCode === "workflow_stopped") {
+      return makeSummary("stopped", null, { logs });
+    }
+    if (parkedByBarrier || (sandboxConfig.parkSignal?.aborted && abortReasonCode !== "workflow_timeout")) {
+      return makeSummary("parked", null, { logs });
+    }
+
+    const completedSeq = outcome.during?.seq ?? deliveredSeq;
+    if (journal.length > 0 && completedSeq < journal.length) {
+      return makeSummary("failed", {
+        code: "workflow_replay_divergence",
+        message: `Workflow script diverged on replay: ended after ${completedSeq} of ${journal.length} journaled deliveries`,
+      }, { logs });
     }
 
     if (!outcome.ok) {
-      if (abortReasonCode === "workflow_stopped") {
-        return {
-          workflowId,
-          scope,
-          status: "stopped",
-          result: null,
-          output: null,
-          logs,
-          stepsExecuted,
-          cachedSteps,
-          error: null,
-        };
-      }
-      if (sandboxConfig.parkSignal?.aborted && abortReasonCode !== "workflow_timeout") {
-        return {
-          workflowId,
-          scope,
-          status: "parked",
-          result: null,
-          output: null,
-          logs,
-          stepsExecuted,
-          cachedSteps,
-          error: null,
-        };
-      }
-      const hostError = structuredHostError as { code: string; message: string } | null;
       const msg = outcome.error.message;
+      let hostError: { code: string; message: string } | undefined;
+      for (const [errMsg, info] of hostErrorByMessage) {
+        if (errMsg ? msg.includes(errMsg) : msg === "") {
+          hostError = info;
+          break;
+        }
+      }
       const error =
-        hostError && msg.includes(hostError.message)
-          ? hostError
-          : {
-              code:
-                abortReasonCode === "workflow_timeout"
-                  ? "workflow_timeout"
-                  : msg.includes("workflow_child_limit_exceeded")
-                    ? "workflow_child_limit_exceeded"
-                    : msg.includes("workflow_budget_exceeded")
-                      ? "workflow_budget_exceeded"
-                      : "workflow_failed",
-              message: msg,
-            };
-      return {
-        workflowId,
-        scope,
-        status: "failed",
-        result: null,
-        output: null,
-        logs,
-        stepsExecuted,
-        cachedSteps,
-        error,
-      };
+        hostError ?? {
+          code:
+            abortReasonCode === "workflow_timeout"
+              ? "workflow_timeout"
+              : msg.includes("workflow_child_limit_exceeded")
+                ? "workflow_child_limit_exceeded"
+                : msg.includes("workflow_budget_exceeded")
+                  ? "workflow_budget_exceeded"
+                  : "workflow_failed",
+          message: msg,
+        };
+      return makeSummary("failed", error, { logs });
     }
 
-    return {
-      workflowId,
-      scope,
-      status: "completed",
-      result: outcome.value ?? null,
-      output: outcome.value ?? null,
-      logs,
-      stepsExecuted,
-      cachedSteps,
-      error: null,
-    };
+    return makeSummary("completed", null, { result: outcome.value ?? null, logs });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (abortReasonCode === "workflow_stopped") {
-      return {
-        workflowId,
-        scope,
-        status: "stopped",
-        result: null,
-        output: null,
-        logs: [],
-        stepsExecuted,
-        cachedSteps,
-        error: null,
-      };
+      return makeSummary("stopped", null);
     }
-    if (abortReasonCode === "workflow_budget_exceeded") {
-      return {
-        workflowId,
-        scope,
-        status: "failed",
-        result: null,
-        output: null,
-        logs: [],
-        stepsExecuted,
-        cachedSteps,
-        error: { code: "workflow_budget_exceeded", message: abortReasonMessage },
-      };
+    if (
+      abortReasonCode === "workflow_budget_exceeded" ||
+      abortReasonCode === "workflow_runtime_incompatible" ||
+      abortReasonCode === "workflow_replay_divergence" ||
+      abortReasonCode === "workflow_park_limit_exceeded" ||
+      abortReasonCode === "workflow_failed"
+    ) {
+      return makeSummary("failed", { code: abortReasonCode, message: abortReasonMessage });
     }
-    if (sandboxConfig.parkSignal?.aborted && abortReasonCode !== "workflow_timeout") {
-      return {
-        workflowId,
-        scope,
-        status: "parked",
-        result: null,
-        output: null,
-        logs: [],
-        stepsExecuted,
-        cachedSteps,
-        error: null,
-      };
+    if (parkedByBarrier || (sandboxConfig.parkSignal?.aborted && abortReasonCode !== "workflow_timeout")) {
+      return makeSummary("parked", null);
     }
-    return {
-      workflowId,
-      scope,
-      status: "failed",
-      result: null,
-      output: null,
-      logs: [],
-      stepsExecuted,
-      cachedSteps,
-      error: { code: abortReasonCode === "workflow_timeout" ? "workflow_timeout" : "workflow_failed", message },
-    };
+    return makeSummary("failed", {
+      code: abortReasonCode === "workflow_timeout" ? "workflow_timeout" : "workflow_failed",
+      message,
+    });
   } finally {
     sandboxConfig.signal?.removeEventListener("abort", onExternalAbort);
     deadline.signal.removeEventListener("abort", onDeadlineAbort);

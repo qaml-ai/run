@@ -507,6 +507,7 @@ export const API_ERROR_CODES = {
   workflow_not_started: { status: 500 },
   workflow_park_limit_exceeded: { status: 429, retryable: true },
   workflow_reentrant_agent: { status: 409 },
+  workflow_replay_divergence: { status: 422 },
   workflow_runtime_incompatible: { status: 409 },
   workflow_step_interrupted: { status: 409 },
   workflow_stopped: { status: 409 },

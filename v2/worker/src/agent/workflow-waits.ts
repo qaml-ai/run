@@ -2,6 +2,7 @@
  * Workflow wait persistence, park/resolve/expiry transactions, B-H2 epoch-fenced live delivery,
  * and bounded step-cache preload (`workflow_waits` + `step_cache`).
  */
+import type { CodemodeOutcome } from "@earendil-works/pi-codemode/portable";
 import type { Agent } from "./context.ts";
 import { nextBoundary } from "../lib/alarm-jobs.ts";
 import {
@@ -17,18 +18,25 @@ import { inTransaction, queueWorkflowInputRequiredOutbox } from "../lib/workflow
 import { MAX_PARKED_RESULT_BYTES } from "../pi/custom-tool-parks.ts";
 import { ApiError } from "../types.ts";
 import {
+  isWorkflowCtrlEnvelope,
   isWorkflowErrorEnvelope,
   isWorkflowInflightEnvelope,
   isWorkflowResumeToolEnvelope,
   isWorkflowStepEnvelope,
+  WF_CTRL_ENVELOPE_KEY,
+  WF_CTRL_KEY_PREFIX,
   WF_ERROR_ENVELOPE_KEY,
   WF_INFLIGHT_ENVELOPE_KEY,
   WF_RESUME_TOOL_ENVELOPE_KEY,
   wrapWorkflowStepValue,
+  type WorkflowDeliveryHandle,
   type WorkflowErrorEnvelope,
   type WorkflowInflightEnvelope,
+  type WorkflowJournalEntry,
+  type WorkflowPhaseInfo,
   type WorkflowRecord,
   type WorkflowResumeToolEnvelope,
+  type WorkflowSettledWaitStep,
   type WorkflowWaitSummary,
 } from "../workflows.ts";
 import { armDeliveryAlarmAndDrain } from "./delivery.ts";
@@ -147,7 +155,7 @@ export interface ParkedWaitSpec {
 
 export type WaitOutcome =
   | { kind: "value"; value: unknown }
-  | { kind: "error"; code: string; message: string }
+  | { kind: "error"; code: string; message: string; properties?: Record<string, unknown> }
   | {
       kind: "resume_tool";
       resume: Omit<WorkflowResumeToolEnvelope, typeof WF_RESUME_TOOL_ENVELOPE_KEY | "waitId">;
@@ -155,14 +163,111 @@ export type WaitOutcome =
   | { kind: "parked" }
   | { kind: "cancelled"; message: string };
 
+export interface PutStepDeliveryParams {
+  scope: string;
+  stepKey: string;
+  callId: number;
+  value: unknown;
+  isControl: boolean;
+  preserveResultJson?: boolean;
+  /**
+   * Optional hook run inside the SAME SQLite transaction right before allocating `delivery_seq`
+   * and writing `step_cache` (e.g. `assertCurrentEpochTx`, B-L4 staged writes, or CAS check).
+   * Return `false` to skip allocating `delivery_seq` and writing `step_cache` cleanly.
+   */
+  beforeCommitTx?: (sql: SqlStorage, now: number) => boolean | void;
+  /** Optional hook run inside the SAME SQLite transaction right after writing `step_cache`. */
+  afterCommitTx?: (sql: SqlStorage, now: number) => void;
+}
+
 export interface BoundedStepCache {
   get(s: string, k: string): unknown | undefined;
   put(s: string, k: string, v: unknown): void;
+  putWithDelivery(params: PutStepDeliveryParams): { deliverySeq: number; deliveredAt: number };
+  loadJournal(): WorkflowJournalEntry[];
+  readSettledWaitStep(stepKey: string): WorkflowSettledWaitStep | null;
   del(s: string, k: string): void;
   noteExternalWrite(k: string, rawJson: string): void;
   noteExternalDelete?(k: string): void;
   preloadedInlineCount(): number;
   knownKeyCount(): number;
+}
+
+export function allocateWorkflowDeliverySeqTx(t: Agent, scope: string): number {
+  const row = t.ctx.storage.sql
+    .exec<{ next_seq?: number | null }>(
+      `SELECT COALESCE(MAX(delivery_seq), 0) + 1 AS next_seq FROM step_cache WHERE scope = ?1`,
+      scope,
+    )
+    .one();
+  return Number(row?.next_seq ?? 1);
+}
+
+/**
+ * Reset a scope's per-run delivery journal before starting a fresh execution on an existing
+ * `idempotencyKey` scope, preserving cached durable step values for cross-run reuse while
+ * removing within-run `__ctrl:*` envelopes and clearing `call_id`/`delivery_seq`.
+ */
+export function resetScopeDeliveryJournal(t: Agent, scope: string): void {
+  t.ctx.storage.sql.exec(
+    `DELETE FROM step_cache WHERE scope = ?1 AND step_key LIKE '${WF_CTRL_KEY_PREFIX}%'`,
+    scope,
+  );
+  t.ctx.storage.sql.exec(
+    `UPDATE step_cache
+        SET call_id = NULL,
+            delivery_seq = NULL,
+            delivered_at = NULL
+      WHERE scope = ?1 AND (call_id IS NOT NULL OR delivery_seq IS NOT NULL OR delivered_at IS NOT NULL)`,
+    scope,
+  );
+}
+
+export function cleanupControlStepCache(t: Agent, scope: string): void {
+  t.ctx.storage.sql.exec(
+    `DELETE FROM step_cache WHERE scope = ?1 AND step_key LIKE '${WF_CTRL_KEY_PREFIX}%'`,
+    scope,
+  );
+}
+
+export function parseJournalOutcome(rawJson: string): { outcome: CodemodeOutcome; errorCode?: string } {
+  const parsed = JSON.parse(rawJson) as unknown;
+  // Check step wrapper first so user/tool answers holding reserved keys replay verbatim.
+  if (isWorkflowStepEnvelope(parsed)) {
+    return { outcome: { ok: true, value: parsed.stepSave === true ? { saved: true } : parsed.value } };
+  }
+  if (isWorkflowCtrlEnvelope(parsed)) {
+    return { outcome: { ok: true, value: parsed.value } };
+  }
+  if (isWorkflowErrorEnvelope(parsed)) {
+    return {
+      outcome: {
+        ok: false,
+        message: parsed.message,
+        properties: { ...(parsed.properties ?? {}), code: parsed.code },
+      },
+      errorCode: parsed.code,
+    };
+  }
+  return { outcome: { ok: true, value: parsed } };
+}
+
+function waitOutcomeToCodemodeOutcome(
+  outcome: WaitOutcome,
+): { outcome: CodemodeOutcome; errorCode?: string } {
+  if (outcome.kind === "error") {
+    return {
+      outcome: {
+        ok: false,
+        message: outcome.message,
+        properties: { ...(outcome.properties ?? {}), code: outcome.code },
+      },
+      errorCode: outcome.code,
+    };
+  }
+  return {
+    outcome: { ok: true, value: outcome.kind === "value" ? outcome.value : null },
+  };
 }
 
 /**
@@ -180,7 +285,7 @@ export function createBoundedStepCache(t: Agent, scope: string): BoundedStepCach
               LENGTH(CAST(result_json AS BLOB)) AS len,
               CASE WHEN LENGTH(CAST(result_json AS BLOB)) <= ?2 THEN result_json ELSE NULL END AS inline_json
          FROM step_cache
-        WHERE scope = ?1
+        WHERE scope = ?1 AND step_key NOT LIKE '${WF_CTRL_KEY_PREFIX}%'
         ORDER BY rowid ASC`,
       scope,
       WF_PRELOAD_INLINE_MAX_BYTES,
@@ -254,6 +359,260 @@ export function createBoundedStepCache(t: Agent, scope: string): BoundedStepCach
       );
       if (s === scope) updateMemory(k, raw);
     },
+    putWithDelivery(params) {
+      const raw = params.preserveResultJson ? null : JSON.stringify(params.value ?? null);
+      const deliveredAt = Date.now();
+      let deliverySeq = 0;
+      let skipped = false;
+      inTransaction(t, () => {
+        if (params.beforeCommitTx?.(t.ctx.storage.sql, deliveredAt) === false) {
+          skipped = true;
+          return;
+        }
+        deliverySeq = allocateWorkflowDeliverySeqTx(t, params.scope);
+        if (params.preserveResultJson) {
+          const upd = t.ctx.storage.sql.exec(
+            `UPDATE step_cache
+                SET call_id = ?3,
+                    delivery_seq = ?4,
+                    delivered_at = ?5
+              WHERE scope = ?1 AND step_key = ?2`,
+            params.scope,
+            params.stepKey,
+            params.callId,
+            deliverySeq,
+            deliveredAt,
+          );
+          if (upd.rowsWritten > 0) {
+            params.afterCommitTx?.(t.ctx.storage.sql, deliveredAt);
+            return;
+          }
+        }
+        const insertRaw = raw ?? JSON.stringify(params.value ?? null);
+        t.ctx.storage.sql.exec(
+          `INSERT INTO step_cache (scope, step_key, result_json, created_at, call_id, delivery_seq, delivered_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(scope, step_key) DO UPDATE SET
+               result_json = excluded.result_json,
+               created_at = excluded.created_at,
+               call_id = excluded.call_id,
+               delivery_seq = excluded.delivery_seq,
+               delivered_at = excluded.delivered_at`,
+          params.scope,
+          params.stepKey,
+          insertRaw,
+          deliveredAt,
+          params.callId,
+          deliverySeq,
+          deliveredAt,
+        );
+        params.afterCommitTx?.(t.ctx.storage.sql, deliveredAt);
+      });
+      if (!skipped && params.scope === scope && !params.isControl && raw !== null) {
+        updateMemory(params.stepKey, raw);
+      }
+      return { deliverySeq, deliveredAt };
+    },
+    loadJournal() {
+      type JournalRow = {
+        step_key: string;
+        call_id: number;
+        delivery_seq: number;
+        delivered_at: number | null;
+        len: number;
+        inline_json: string | null;
+        is_ctrl: number | null;
+        is_step_env: number | null;
+        is_step_save: number | null;
+        is_err_env: number | null;
+        ctrl_op: string | null;
+        env_step_key: string | null;
+        env_is_ctrl: number | null;
+        ctrl_found: number | null;
+        err_code: string | null;
+      };
+      const jRows = t.ctx.storage.sql
+        .exec<JournalRow>(
+          `SELECT step_key,
+                  call_id,
+                  delivery_seq,
+                  delivered_at,
+                  LENGTH(CAST(result_json AS BLOB)) AS len,
+                  CASE WHEN LENGTH(CAST(result_json AS BLOB)) <= ?2 THEN result_json ELSE NULL END AS inline_json,
+                  json_extract(result_json, '$.__camelrun_wf_ctrl_v1__') AS is_ctrl,
+                  json_extract(result_json, '$.__camelrun_wf_step_v1__') AS is_step_env,
+                  json_extract(result_json, '$.stepSave') AS is_step_save,
+                  json_extract(result_json, '$.__camelrun_wf_error_v1__') AS is_err_env,
+                  json_extract(result_json, '$.op') AS ctrl_op,
+                  json_extract(result_json, '$.stepKey') AS env_step_key,
+                  json_extract(result_json, '$.isControl') AS env_is_ctrl,
+                  json_extract(result_json, '$.found') AS ctrl_found,
+                  json_extract(result_json, '$.code') AS err_code
+             FROM step_cache
+            WHERE scope = ?1 AND delivery_seq IS NOT NULL AND call_id IS NOT NULL
+            ORDER BY delivery_seq ASC`,
+          scope,
+          WF_PRELOAD_INLINE_MAX_BYTES,
+        )
+        .toArray();
+      let journalBytes = 0;
+      const out: WorkflowJournalEntry[] = [];
+      for (const r of jRows) {
+        const deliveredAt = typeof r.delivered_at === "number" ? r.delivered_at : Date.now();
+        let inlineRaw: string | null = null;
+        if (
+          r.inline_json !== null &&
+          r.len <= WF_PRELOAD_INLINE_MAX_BYTES &&
+          journalBytes + r.len <= WF_PRELOAD_TOTAL_MAX_BYTES
+        ) {
+          inlineRaw = r.inline_json;
+          journalBytes += r.len;
+        } else if (r.is_ctrl === 1 && r.ctrl_op === "wf:phase_begin") {
+          inlineRaw = readStepCacheRaw(t, scope, r.step_key) ?? null;
+        }
+        if (inlineRaw !== null) {
+          const parsed = JSON.parse(inlineRaw) as unknown;
+          if (isWorkflowStepEnvelope(parsed)) {
+            out.push({
+              deliverySeq: r.delivery_seq,
+              callId: r.call_id,
+              deliveredAt,
+              stepKey: r.step_key,
+              isControl: false,
+              outcome: { ok: true, value: parsed.stepSave === true ? { saved: true } : parsed.value },
+            });
+            continue;
+          }
+          if (isWorkflowCtrlEnvelope(parsed)) {
+            let ctrlPhase: WorkflowPhaseInfo | undefined;
+            if (parsed.op === "wf:phase_begin" && parsed.value && typeof parsed.value === "object") {
+              const pv = parsed.value as Record<string, unknown>;
+              if (
+                typeof pv.phaseId === "string" &&
+                typeof pv.startedEventId === "string" &&
+                typeof pv.name === "string"
+              ) {
+                ctrlPhase = {
+                  phaseId: pv.phaseId,
+                  startedEventId: pv.startedEventId,
+                  name: pv.name,
+                  ...(typeof pv.phaseScope === "string" ? { phaseScope: pv.phaseScope } : {}),
+                };
+              }
+            }
+            out.push({
+              deliverySeq: r.delivery_seq,
+              callId: r.call_id,
+              deliveredAt,
+              stepKey: r.step_key,
+              isControl: true,
+              ctrlOp: parsed.op,
+              ...(parsed.stepKey !== undefined ? { ctrlStepKey: parsed.stepKey } : {}),
+              ...(parsed.found !== undefined ? { ctrlFound: parsed.found } : {}),
+              ...(ctrlPhase ? { ctrlPhase } : {}),
+              outcome: { ok: true, value: parsed.value },
+            });
+            continue;
+          }
+          if (isWorkflowErrorEnvelope(parsed)) {
+            out.push({
+              deliverySeq: r.delivery_seq,
+              callId: r.call_id,
+              deliveredAt,
+              stepKey: typeof parsed.stepKey === "string" ? parsed.stepKey : r.step_key,
+              isControl:
+                typeof parsed.isControl === "boolean"
+                  ? parsed.isControl
+                  : r.step_key.startsWith(WF_CTRL_KEY_PREFIX),
+              errorCode: parsed.code,
+              outcome: {
+                ok: false,
+                message: parsed.message,
+                properties: { ...(parsed.properties ?? {}), code: parsed.code },
+              },
+            });
+            continue;
+          }
+          out.push({
+            deliverySeq: r.delivery_seq,
+            callId: r.call_id,
+            deliveredAt,
+            stepKey: r.step_key,
+            isControl: false,
+            outcome: { ok: true, value: parsed },
+          });
+          continue;
+        }
+        const isStepEnv = r.is_step_env === 1;
+        const isStepSave = isStepEnv && r.is_step_save === 1;
+        const isCtrlEnv = !isStepEnv && r.is_ctrl === 1;
+        const isErrEnv = !isStepEnv && !isCtrlEnv && r.is_err_env === 1;
+        const entryIsControl = isStepEnv
+          ? false
+          : isCtrlEnv
+            ? true
+            : isErrEnv && (r.env_is_ctrl === 1 || r.env_is_ctrl === 0)
+              ? r.env_is_ctrl === 1
+              : r.step_key.startsWith(WF_CTRL_KEY_PREFIX);
+        const entryStepKey = isErrEnv && typeof r.env_step_key === "string" ? r.env_step_key : r.step_key;
+        out.push({
+          deliverySeq: r.delivery_seq,
+          callId: r.call_id,
+          deliveredAt,
+          stepKey: entryStepKey,
+          isControl: entryIsControl,
+          ...(isCtrlEnv && typeof r.ctrl_op === "string" ? { ctrlOp: r.ctrl_op } : {}),
+          ...(isCtrlEnv && typeof r.env_step_key === "string" ? { ctrlStepKey: r.env_step_key } : {}),
+          ...(isCtrlEnv && (r.ctrl_found === 0 || r.ctrl_found === 1) ? { ctrlFound: r.ctrl_found === 1 } : {}),
+          ...(isErrEnv && typeof r.err_code === "string" ? { errorCode: r.err_code } : {}),
+          ...(isStepSave
+            ? { outcome: { ok: true, value: { saved: true } } }
+            : {
+                loadOutcome: () => {
+                  const raw = readStepCacheRaw(t, scope, r.step_key);
+                  if (raw === undefined) {
+                    throw new Error(`Missing step_cache row for journal entry ${r.step_key}`);
+                  }
+                  return parseJournalOutcome(raw).outcome;
+                },
+              }),
+        });
+      }
+      return out;
+    },
+    readSettledWaitStep(stepKey) {
+      const found = t.ctx.storage.sql
+        .exec<{ result_json: string; delivery_seq: number | null; delivered_at: number | null }>(
+          `SELECT result_json, delivery_seq, delivered_at FROM step_cache WHERE scope = ?1 AND step_key = ?2 LIMIT 1`,
+          scope,
+          stepKey,
+        )
+        .toArray()[0];
+      if (!found) return null;
+      const parsed = JSON.parse(found.result_json) as unknown;
+      const seq = typeof found.delivery_seq === "number" ? found.delivery_seq : null;
+      const at = typeof found.delivered_at === "number" ? found.delivered_at : null;
+      if (isWorkflowStepEnvelope(parsed)) {
+        return {
+          kind: "outcome",
+          outcome: { ok: true, value: parsed.stepSave === true ? { saved: true } : parsed.value },
+          deliverySeq: seq,
+          deliveredAt: at,
+        };
+      }
+      if (isWorkflowInflightEnvelope(parsed)) return null;
+      if (isWorkflowResumeToolEnvelope(parsed)) {
+        return { kind: "resume_tool", envelope: parsed };
+      }
+      const conv = parseJournalOutcome(found.result_json);
+      return {
+        kind: "outcome",
+        outcome: conv.outcome,
+        deliverySeq: seq,
+        deliveredAt: at,
+        ...(conv.errorCode ? { errorCode: conv.errorCode } : {}),
+      };
+    },
     del(s, k) {
       t.ctx.storage.sql.exec(`DELETE FROM step_cache WHERE scope = ?1 AND step_key = ?2`, s, k);
       if (s === scope) deleteMemory(k);
@@ -281,9 +640,8 @@ export interface LiveWorkflowAttempt {
   readonly priorActiveElapsedMs: number;
   readonly parkAbortController: AbortController;
   stepCache: BoundedStepCache | null;
-  activeHostSteps: number;
+  deliveryHandle?: WorkflowDeliveryHandle;
   readonly pendingParks: Map<string, ParkedWaitSpec>;
-  readonly liveWaitResolvers: Map<string, (outcome: WaitOutcome) => void>;
   parked: boolean;
   idled: boolean;
   finished: boolean;
@@ -295,7 +653,6 @@ export interface LiveWorkflowAttempt {
   }) => void;
   emitParkedEvent?: (waiting: WorkflowWaitSummary[]) => void;
   releaseControllerIfCurrent?: () => void;
-  scheduleParkBarrier?: () => void;
 }
 
 const liveAttempts = new WeakMap<Agent, Map<string, LiveWorkflowAttempt>>();
@@ -572,6 +929,7 @@ export function outcomeToStepCacheJson(waitId: string, outcome: WaitOutcome): st
       [WF_ERROR_ENVELOPE_KEY]: true,
       code: outcome.code,
       message: outcome.message,
+      ...(outcome.properties ? { properties: outcome.properties } : {}),
     } satisfies WorkflowErrorEnvelope);
   }
   if (outcome.kind === "resume_tool") {
@@ -594,7 +952,12 @@ export function stepCacheRawToOutcome(rawJson: string): WaitOutcome | null {
     return null;
   }
   if (isWorkflowErrorEnvelope(parsed)) {
-    return { kind: "error", code: parsed.code, message: parsed.message };
+    return {
+      kind: "error",
+      code: parsed.code,
+      message: parsed.message,
+      ...(parsed.properties ? { properties: parsed.properties } : {}),
+    };
   }
   if (isWorkflowResumeToolEnvelope(parsed)) {
     const { [WF_RESUME_TOOL_ENVELOPE_KEY]: _, waitId: _w, ...resume } = parsed;
@@ -737,6 +1100,12 @@ export function parkWorkflowTx(
           w.expiresAt,
         );
         insertedWait = ins.rowsWritten > 0;
+      } else if (existing.call_id === null && w.callId !== null) {
+        t.ctx.storage.sql.exec(
+          `UPDATE workflow_waits SET call_id = ?2 WHERE wait_id = ?1 AND call_id IS NULL`,
+          w.waitId,
+          w.callId,
+        );
       }
 
       const inflightJson = JSON.stringify({
@@ -749,34 +1118,42 @@ export function parkWorkflowTx(
 
       if (w.priorWaitId) {
         t.ctx.storage.sql.exec(
-          `INSERT INTO step_cache (scope, step_key, result_json, created_at)
-             VALUES (?1, ?2, ?3, ?4)
+          `INSERT INTO step_cache (scope, step_key, result_json, created_at, call_id, delivery_seq, delivered_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
              ON CONFLICT(scope, step_key) DO UPDATE SET
                result_json = excluded.result_json,
-               created_at = excluded.created_at
+               created_at = excluded.created_at,
+               call_id = excluded.call_id,
+               delivery_seq = NULL,
+               delivered_at = NULL
              WHERE (json_extract(step_cache.result_json, '$.__camelrun_wf_resume_tool_v1__') = 1
-                    AND json_extract(step_cache.result_json, '$.waitId') = ?5)
+                    AND json_extract(step_cache.result_json, '$.waitId') = ?6)
                 OR (json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1
                     AND json_extract(step_cache.result_json, '$.waitId') IS NULL)`,
           attempt.scope,
           w.stepKey,
           inflightJson,
           now,
+          w.callId,
           w.priorWaitId,
         );
       } else {
         t.ctx.storage.sql.exec(
-          `INSERT INTO step_cache (scope, step_key, result_json, created_at)
-             VALUES (?1, ?2, ?3, ?4)
+          `INSERT INTO step_cache (scope, step_key, result_json, created_at, call_id, delivery_seq, delivered_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
              ON CONFLICT(scope, step_key) DO UPDATE SET
                result_json = excluded.result_json,
-               created_at = excluded.created_at
+               created_at = excluded.created_at,
+               call_id = excluded.call_id,
+               delivery_seq = NULL,
+               delivered_at = NULL
              WHERE json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1
                AND json_extract(step_cache.result_json, '$.waitId') IS NULL`,
           attempt.scope,
           w.stepKey,
           inflightJson,
           now,
+          w.callId,
         );
       }
       attempt.stepCache?.noteExternalWrite(w.stepKey, inflightJson);
@@ -845,15 +1222,34 @@ interface LiveDeliveryTarget {
   stepKey: string;
   rawJson: string;
   outcome: WaitOutcome;
+  callId: number | null;
+  deliverySeq: number | null;
+  deliveredAt: number | null;
 }
 
 function deliverLiveWaitTarget(waitId: string, target: LiveDeliveryTarget): void {
   target.attempt.stepCache?.noteExternalWrite(target.stepKey, target.rawJson);
   target.attempt.pendingParks.delete(waitId);
-  const resolver = target.attempt.liveWaitResolvers.get(waitId);
-  if (resolver) {
-    target.attempt.liveWaitResolvers.delete(waitId);
-    resolver(target.outcome);
+  const handle = target.attempt.deliveryHandle;
+  if (!handle) return;
+  if (target.outcome.kind === "resume_tool") {
+    const envelope: WorkflowResumeToolEnvelope = {
+      [WF_RESUME_TOOL_ENVELOPE_KEY]: true,
+      waitId,
+      ...target.outcome.resume,
+    };
+    handle.resumeParkedTool(waitId, envelope);
+    return;
+  }
+  if (target.callId !== null && target.deliverySeq !== null && target.deliveredAt !== null) {
+    const converted = waitOutcomeToCodemodeOutcome(target.outcome);
+    handle.bufferResult(
+      target.deliverySeq,
+      target.callId,
+      target.deliveredAt,
+      converted.outcome,
+      converted.errorCode,
+    );
   }
 }
 
@@ -899,17 +1295,26 @@ function settleWorkflowWaitTx(
 
   const outcome = getOutcome(row);
   const rawJson = outcomeToStepCacheJson(waitId, outcome);
+  const assignSeq = outcome.kind !== "resume_tool" && row.call_id !== null;
+  const deliverySeq = assignSeq ? allocateWorkflowDeliverySeqTx(t, row.scope) : null;
+  const deliveredAt = assignSeq ? now : null;
   t.ctx.storage.sql.exec(
-    `INSERT INTO step_cache (scope, step_key, result_json, created_at)
-       VALUES (?1, ?2, ?3, ?4)
+    `INSERT INTO step_cache (scope, step_key, result_json, created_at, call_id, delivery_seq, delivered_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
        ON CONFLICT(scope, step_key) DO UPDATE SET
          result_json = excluded.result_json,
-         created_at = excluded.created_at
+         created_at = excluded.created_at,
+         call_id = COALESCE(excluded.call_id, step_cache.call_id),
+         delivery_seq = excluded.delivery_seq,
+         delivered_at = excluded.delivered_at
        WHERE json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1`,
     row.scope,
     row.step_key,
     rawJson,
     now,
+    row.call_id,
+    deliverySeq,
+    deliveredAt,
   );
 
   if (!options.deferExpiryAlarm) {
@@ -942,7 +1347,15 @@ function settleWorkflowWaitTx(
       status: "delivered",
       transitioned: true,
       workflowId: row.workflow_id,
-      liveTarget: { attempt: liveAttempt, stepKey: row.step_key, rawJson, outcome },
+      liveTarget: {
+        attempt: liveAttempt,
+        stepKey: row.step_key,
+        rawJson,
+        outcome,
+        callId: row.call_id,
+        deliverySeq,
+        deliveredAt,
+      },
     };
   }
 
@@ -1072,6 +1485,7 @@ export function buildExpiredWaitOutcome(row: WorkflowWaitRow): WaitOutcome {
       kind: "error",
       code: "tool_timeout",
       message: `Timed out waiting for the callback of webhook tool '${row.tool_name ?? "tool"}' (${row.wait_id})`,
+      properties: { code: "tool_timeout", status: 504 },
     };
   }
   if (row.kind === "client_tool") {
@@ -1080,12 +1494,14 @@ export function buildExpiredWaitOutcome(row: WorkflowWaitRow): WaitOutcome {
         kind: "error",
         code: "tool_timeout",
         message: `WebSocket client tool '${row.tool_name ?? "tool"}' (${row.wait_id}) timed out before returning a result`,
+        properties: { code: "tool_timeout", status: 504, outcomeKnown: false },
       };
     }
     return {
       kind: "error",
       code: "input_expired",
       message: `Client tool '${row.tool_name ?? "tool"}' (${row.wait_id}) expired before the client returned a result`,
+      properties: { code: "input_expired", status: 410 },
     };
   }
   return {
@@ -1095,6 +1511,7 @@ export function buildExpiredWaitOutcome(row: WorkflowWaitRow): WaitOutcome {
       row.kind === "approval"
         ? `Approval request '${row.wait_id}' for tool '${row.tool_name ?? "tool"}' expired before a response arrived`
         : `Interactive wait '${row.wait_id}' expired before a response arrived`,
+    properties: { code: "input_expired", status: 410 },
   };
 }
 
@@ -1367,6 +1784,7 @@ export async function respondToWorkflowWaitImpl(
         kind: "error",
         code: "tool_denied",
         message: reason ? `Tool '${toolLabel}' was denied by human: ${reason}` : `Tool '${toolLabel}' was denied by human`,
+        properties: { code: "tool_denied", status: 403 },
       };
     }
   } else if (source === "client_tool") {
@@ -1430,6 +1848,7 @@ export async function respondToWorkflowWaitImpl(
         kind: "error",
         code: "tool_denied",
         message: reason ? `MCP tool '${toolLabel}' was denied by human: ${reason}` : `MCP tool '${toolLabel}' was denied by human`,
+        properties: { code: "tool_denied", status: 403 },
       };
     }
   }

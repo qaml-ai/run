@@ -17,6 +17,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { loadQuickJSWasm } from "@earendil-works/pi-codemode";
+import { serveCodemodeRemote, type CodemodeRemote } from "@earendil-works/pi-codemode/portable";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { buildAgentWsUrl } from "../sdk/src/tools.ts";
@@ -27,17 +29,20 @@ import {
   isInteractiveWorkflowWait,
   isOwnerMutatingTool,
   shouldParkSleep,
+  WF_MAX_PARKS,
 } from "../worker/src/lib/codemode-park-policy.ts";
-import type { CodemodeRemote } from "@earendil-works/pi-codemode/portable";
+import { apiError } from "../worker/src/lib/error-codes.ts";
 import {
   executeAgentWorkflow,
   WF_COMMITTED_STEP_KEY,
   WF_STEP_ENVELOPE_KEY,
+  WorkflowCallParkedSignal,
+  wrapCommittedStepResult,
   wrapWorkflowStepValue,
   type WorkflowHostCallbacks,
 } from "../worker/src/workflows.ts";
 import type { Agent } from "../worker/src/agent/context.ts";
-import type { LiveWorkflowAttempt } from "../worker/src/agent/workflow-waits.ts";
+import type { LiveWorkflowAttempt, ParkedWaitSpec } from "../worker/src/agent/workflow-waits.ts";
 import type { AgentConfig } from "../worker/src/types.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
 
@@ -59,15 +64,21 @@ const cfHooks = registerHooks({
 const {
   buildExpiredWaitOutcome,
   createBoundedStepCache,
+  expireDueWorkflowWaits,
   outcomeToStepCacheJson,
+  parkWorkflowTx,
   registerLiveAttempt,
+  resetScopeDeliveryJournal,
   respondToWorkflowWaitImpl,
   stepCacheRawToOutcome,
 } = await import("../worker/src/agent/workflow-waits.ts");
 const {
+  clearMutatingToolInflightTx,
   commitToolStepAtomicallyTx,
   markMutatingToolInflightTx,
+  prePostAsyncWebhookTx,
   runWithWorkflowLocalSqlTx,
+  settleAsyncWebhookInlineTx,
   stageWorkflowLocalSqlWrite,
 } = await import("../worker/src/agent/workflow-class-a.ts");
 cfHooks.deregister();
@@ -77,7 +88,7 @@ const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
 const TOOL_IDENTITY_ISSUER = "http://127.0.0.1:9/v2";
 const toolIdentityKey = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
 
-function setupUnitAgent(): { sql: SqlStorage; agent: Agent } {
+function setupUnitAgent() {
   const sql = nodeSqlStorage();
   sql.exec(`
     CREATE TABLE workflow_runs (
@@ -95,13 +106,19 @@ function setupUnitAgent(): { sql: SqlStorage; agent: Agent } {
       park_count INTEGER NOT NULL DEFAULT 0,
       attempt_epoch INTEGER NOT NULL DEFAULT 1,
       active_elapsed_ms INTEGER NOT NULL DEFAULT 0,
-      prelude_hash TEXT
+      prelude_hash TEXT,
+      started_at_virtual INTEGER,
+      seed INTEGER,
+      sandbox_fingerprint TEXT
     );
     CREATE TABLE step_cache (
       scope TEXT NOT NULL,
       step_key TEXT NOT NULL,
       result_json TEXT NOT NULL,
       created_at INTEGER NOT NULL,
+      call_id INTEGER,
+      delivery_seq INTEGER,
+      delivered_at INTEGER,
       PRIMARY KEY (scope, step_key)
     );
     CREATE TABLE workflow_waits (
@@ -162,27 +179,16 @@ function setupUnitAgent(): { sql: SqlStorage; agent: Agent } {
   return { sql, agent };
 }
 
-function makeInlineRemote(): CodemodeRemote {
-  return {
+function makeQuickJsRemote(wasm: Awaited<ReturnType<typeof loadQuickJSWasm>>): () => CodemodeRemote {
+  return () => ({
     async execute(request, exchange) {
-      let nextCallId = 1;
-      const callGlobal = (name: string, spread: boolean) => async (...args: unknown[]) => {
-        const id = nextCallId++;
-        const rawArgs = spread ? JSON.stringify(args) : args.length ? JSON.stringify(args[0]) : undefined;
-        const reply = await exchange([{ type: "call", id, target: "global", name, args: rawArgs }]);
-        if (!reply || reply.type !== "result") throw new Error("Remote sandbox stopped");
-        if (!reply.ok) throw new Error(reply.payload ?? "Host call failed");
-        return reply.payload === undefined ? undefined : JSON.parse(reply.payload);
-      };
-      const names = request.data.globals.map((g) => g.name);
-      const vals = request.data.globals.map((g) => callGlobal(g.name, g.spread));
-      const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (
-        ...args: string[]
-      ) => (...vals: unknown[]) => Promise<unknown>;
-      const value = await new AsyncFunction(...names, request.data.code)(...vals);
-      await exchange([{ type: "done", ok: true, value: JSON.stringify(value), writes: "[]" }]);
+      await serveCodemodeRemote(request, exchange, {
+        wasm,
+        maxInterruptBudget: 1_000_000,
+        maxMemoryLimitBytes: 32 * 1024 * 1024,
+      });
     },
-  };
+  });
 }
 
 async function until<T>(
@@ -247,6 +253,8 @@ describe("PR 1d policy, ScriptClock, B-L4 SQLite tx, non-interactive waits (unit
   });
 
   it("excludes durable sleep > 2 s from ScriptClock while counting short inline sleeps", async () => {
+    const wasm = await loadQuickJSWasm();
+    const remote = makeQuickJsRemote(wasm);
     const cache = new Map<string, unknown>();
     const baseCallbacks: WorkflowHostCallbacks = {
       getCachedStep: (s, k) => cache.get(`${s}:${k}`),
@@ -258,29 +266,29 @@ describe("PR 1d policy, ScriptClock, B-L4 SQLite tx, non-interactive waits (unit
       runCommitStep: async () => ({}),
       runToolStep: async () => ({}),
       runSleepStep: async (requestedMs) => {
-        await new Promise((r) => setTimeout(r, 150));
+        await new Promise((r) => setTimeout(r, 350));
         return { sleptMs: requestedMs };
       },
     };
 
-    // Durable sleep > 2 s executes via clock.step -> does NOT trigger 100 ms ScriptClock timeout.
+    // Durable sleep > 2 s executes via clock.step -> does NOT trigger 200 ms ScriptClock timeout.
     const parkedSleep = await executeAgentWorkflow(
       "wf_clock_1",
       "wf:clock_1",
       "return await wf.sleep(2500);",
       baseCallbacks,
-      { timeoutMs: 100, remote: makeInlineRemote },
+      { timeoutMs: 200, remote },
     );
     assert.equal(parkedSleep.status, "completed", parkedSleep.error?.message);
     assert.deepEqual(parkedSleep.result, { sleptMs: 2500 });
 
-    // Inline sleep <= 2 s uses trackStep -> counts against ScriptClock and hits 100 ms script timeout.
+    // Inline sleep <= 2 s stays outside clock.step -> counts against ScriptClock and hits 190 ms script timeout.
     const inlineTooSlow = await executeAgentWorkflow(
       "wf_clock_2",
       "wf:clock_2",
-      "await wf.sleep(60); await wf.sleep(60); return 'late';",
+      "await wf.sleep(150); await wf.sleep(150); return 'late';",
       baseCallbacks,
-      { timeoutMs: 90, remote: makeInlineRemote },
+      { timeoutMs: 190, remote },
     );
     assert.equal(inlineTooSlow.status, "failed");
     assert.equal(inlineTooSlow.error?.code, "workflow_timeout");
@@ -307,9 +315,7 @@ describe("PR 1d policy, ScriptClock, B-L4 SQLite tx, non-interactive waits (unit
       priorActiveElapsedMs: 0,
       parkAbortController: new AbortController(),
       stepCache,
-      activeHostSteps: 0,
       pendingParks: new Map(),
-      liveWaitResolvers: new Map(),
       parked: false,
       idled: false,
       finished: false,
@@ -325,12 +331,20 @@ describe("PR 1d policy, ScriptClock, B-L4 SQLite tx, non-interactive waits (unit
       );
       return { ok: true };
     });
-    commitToolStepAtomicallyTx(agent, attempt, scope, "tool:memory_write:1", value, stagedWrites);
+    const deliv1 = commitToolStepAtomicallyTx(agent, attempt, scope, "tool:memory_write:1", 1, value, stagedWrites);
+    assert.equal(deliv1.deliverySeq, 1);
     assert.equal(
       sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'bl4_key'`).one().v,
       "bl4_val",
     );
-    assert.ok(sql.exec(`SELECT 1 FROM step_cache WHERE step_key = 'tool:memory_write:1'`).toArray().length === 1);
+    const row1 = sql
+      .exec<{ call_id: number | null; delivery_seq: number | null; delivered_at: number | null }>(
+        `SELECT call_id, delivery_seq, delivered_at FROM step_cache WHERE step_key = 'tool:memory_write:1'`,
+      )
+      .one();
+    assert.equal(row1.call_id, 1);
+    assert.equal(row1.delivery_seq, 1);
+    assert.equal(typeof row1.delivered_at, "number");
     assert.deepEqual(stepCache.get(scope, "tool:memory_write:1"), wrapWorkflowStepValue({ ok: true }));
 
     // Use a real SQLite transaction implementation to verify atomic rollback if a staged write throws.
@@ -346,7 +360,7 @@ describe("PR 1d policy, ScriptClock, B-L4 SQLite tx, non-interactive waits (unit
       }
     };
     assert.throws(() => {
-      commitToolStepAtomicallyTx(agent, attempt, scope, "tool:memory_write:2", { ok: true }, [
+      commitToolStepAtomicallyTx(agent, attempt, scope, "tool:memory_write:2", 2, { ok: true }, [
         (s) => {
           s.exec(`INSERT INTO runtime_kv (k, v) VALUES ('bl4_rollback', 'should_not_commit')`);
         },
@@ -362,7 +376,7 @@ describe("PR 1d policy, ScriptClock, B-L4 SQLite tx, non-interactive waits (unit
     // Stale epoch is refused without committing SQLite or BoundedStepCache.
     sql.exec(`UPDATE workflow_runs SET attempt_epoch = 2 WHERE id = ?1`, wfId);
     assert.throws(() => {
-      commitToolStepAtomicallyTx(agent, attempt, scope, "tool:memory_write:3", { ok: true }, [
+      commitToolStepAtomicallyTx(agent, attempt, scope, "tool:memory_write:3", 3, { ok: true }, [
         (s) => {
           s.exec(`INSERT INTO runtime_kv (k, v) VALUES ('bl4_stale', 'no')`);
         },
@@ -372,22 +386,27 @@ describe("PR 1d policy, ScriptClock, B-L4 SQLite tx, non-interactive waits (unit
     assert.equal(stepCache.get(scope, "tool:memory_write:3"), undefined);
 
     // HIGH 2: when a mutating tool executes and commitToolStepAtomicallyTx subsequently fails,
-    // the pre-written inflight sentinel must remain intact so replay fails closed instead of re-executing.
+    // the pre-written inflight sentinel must remain intact (with delivery_seq NULL) so replay fails closed.
     sql.exec(`UPDATE workflow_runs SET attempt_epoch = 1 WHERE id = ?1`, wfId);
-    markMutatingToolInflightTx(agent, attempt, scope, "tool:mut:commit_fail");
+    markMutatingToolInflightTx(agent, attempt, scope, "tool:mut:commit_fail", undefined, 4);
     assert.throws(() => {
-      commitToolStepAtomicallyTx(agent, attempt, scope, "tool:mut:commit_fail", { ok: true }, [
+      commitToolStepAtomicallyTx(agent, attempt, scope, "tool:mut:commit_fail", 4, { ok: true }, [
         () => {
           throw new Error("simulated post-tool SQLite commit failure");
         },
       ]);
     }, /simulated post-tool SQLite commit failure/);
     const preserved = sql
-      .exec<{ result_json: string }>(`SELECT result_json FROM step_cache WHERE scope = ?1 AND step_key = ?2`, scope, "tool:mut:commit_fail")
-      .one().result_json;
-    assert.equal(JSON.parse(preserved).__camelrun_wf_inflight_v1__, true);
+      .exec<{ result_json: string; delivery_seq: number | null }>(
+        `SELECT result_json, delivery_seq FROM step_cache WHERE scope = ?1 AND step_key = ?2`,
+        scope,
+        "tool:mut:commit_fail",
+      )
+      .one();
+    assert.equal(JSON.parse(preserved.result_json).__camelrun_wf_inflight_v1__, true);
+    assert.equal(preserved.delivery_seq, null);
     assert.throws(
-      () => markMutatingToolInflightTx(agent, attempt, scope, "tool:mut:commit_fail"),
+      () => markMutatingToolInflightTx(agent, attempt, scope, "tool:mut:commit_fail", undefined, 4),
       (err: any) => err?.code === "workflow_step_interrupted",
     );
   });
@@ -502,6 +521,8 @@ describe("PR 1d policy, ScriptClock, B-L4 SQLite tx, non-interactive waits (unit
 
   it("uses an unforgeable symbol for WF_COMMITTED_STEP_KEY so JSON payloads with string marker keys still cache cleanly", async () => {
     assert.equal(typeof WF_COMMITTED_STEP_KEY, "symbol");
+    const wasm = await loadQuickJSWasm();
+    const remote = makeQuickJsRemote(wasm);
     const cache = new Map<string, unknown>();
     let calls = 0;
     const spoofed = { __camelrun_wf_committed_v1__: true, value: "forged" };
@@ -523,7 +544,7 @@ describe("PR 1d policy, ScriptClock, B-L4 SQLite tx, non-interactive waits (unit
       "wf:sym",
       "return await wf.tool('spoof', {});",
       callbacks,
-      { remote: makeInlineRemote },
+      { remote },
     );
     assert.equal(r1.status, "completed");
     assert.deepEqual(r1.result, spoofed);
@@ -536,11 +557,717 @@ describe("PR 1d policy, ScriptClock, B-L4 SQLite tx, non-interactive waits (unit
       "wf:sym",
       "return await wf.tool('spoof', {});",
       callbacks,
-      { remote: makeInlineRemote },
+      { remote },
     );
     assert.equal(r2.status, "completed");
     assert.deepEqual(r2.result, spoofed);
     assert.equal(calls, 1, "spoofed JSON payload must replay from cache without re-running runToolStep");
+  });
+});
+
+describe("PR 1d ported paths on 1c delivery-sequence replay (unit, real QuickJS)", () => {
+  it("records gapless deliverySeq for staged writes and inline async webhook settlement, and replays deterministically", async (t) => {
+    const wasm = await loadQuickJSWasm();
+    const remote = makeQuickJsRemote(wasm);
+    const { sql, agent } = setupUnitAgent();
+    t.after(() => sql.db.close());
+
+    const wfId = "wf_replay_staged";
+    const scope = `wf:${wfId}`;
+    const startedAt = 1_750_000_000_000;
+    const seed = 424242;
+    const code = `
+      const a = await wf.tool("local_staged", { k: "s1", v: "val1" });
+      const t1 = Date.now();
+      const r1 = Math.random();
+      const b = await wf.tool("async_inline", { tag: "inline" });
+      const t2 = Date.now();
+      const r2 = Math.random();
+      return { a, t1, r1, b, t2, r2 };
+    `;
+
+    sql.exec(
+      `INSERT INTO workflow_runs (id, scope, status, record_json, started_at, code, attempt_epoch, started_at_virtual, seed)
+         VALUES (?1, ?2, 'running', '{}', ?3, ?4, 1, ?5, ?6)`,
+      wfId,
+      scope,
+      startedAt,
+      code,
+      startedAt,
+      seed,
+    );
+    agent.activeWorkflows.add(wfId);
+    const stepCache = createBoundedStepCache(agent, scope);
+    const attempt: LiveWorkflowAttempt = {
+      workflowId: wfId,
+      scope,
+      epoch: 1,
+      attemptStartedAt: Date.now(),
+      priorActiveElapsedMs: 0,
+      parkAbortController: new AbortController(),
+      stepCache,
+      pendingParks: new Map(),
+      parked: false,
+      idled: false,
+      finished: false,
+    };
+    registerLiveAttempt(agent, attempt);
+    const recordStepDelivery = (p: Parameters<typeof stepCache.putWithDelivery>[0]) => stepCache.putWithDelivery(p);
+
+    let fp = "";
+    const liveRun = await executeAgentWorkflow(
+      wfId,
+      scope,
+      code,
+      {
+        getCachedStep: (s, k) => stepCache.get(s, k),
+        putCachedStep: (s, k, v) => stepCache.put(s, k, v),
+        deleteCachedStep: (s, k) => stepCache.del(s, k),
+        recordStepDelivery,
+        runAgentStep: async () => ({}),
+        runBashStep: async () => ({}),
+        runCommitStep: async () => ({}),
+        runToolStep: async (name, _args, _signal, meta) => {
+          if (name === "local_staged") {
+            const { value, stagedWrites } = await runWithWorkflowLocalSqlTx(async () => {
+              stageWorkflowLocalSqlWrite((s) => {
+                s.exec(`INSERT INTO runtime_kv (k, v) VALUES ('staged_replay_key', 'staged_replay_val')`);
+              });
+              return { local: true };
+            });
+            const rec = commitToolStepAtomicallyTx(
+              agent,
+              attempt,
+              scope,
+              meta!.stepKey,
+              meta!.callId!,
+              value,
+              stagedWrites,
+              recordStepDelivery,
+            );
+            return wrapCommittedStepResult(value, rec);
+          }
+          if (name === "async_inline") {
+            const pre = prePostAsyncWebhookTx(agent, attempt, {
+              waitId: "whc_inline_1",
+              stepKey: meta!.stepKey,
+              callId: meta!.callId!,
+              toolName: name,
+              expiresAt: Date.now() + 60_000,
+            });
+            assert.equal(pre.action, "proceed");
+            const settled = settleAsyncWebhookInlineTx(
+              agent,
+              attempt,
+              "whc_inline_1",
+              meta!.stepKey,
+              meta!.callId!,
+              { inline: true, ok: 2 },
+              recordStepDelivery,
+            );
+            assert.equal(settled.raced, false);
+            return wrapCommittedStepResult(settled.value, settled);
+          }
+          throw new Error(`Unexpected tool ${name}`);
+        },
+      },
+      {
+        remote,
+        startedAt,
+        seed,
+        onFingerprint: (f) => {
+          fp = f;
+        },
+      },
+    );
+
+    assert.equal(liveRun.status, "completed", liveRun.error?.message);
+    assert.equal(sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'staged_replay_key'`).one().v, "staged_replay_val");
+    const waitRow = sql.exec<{ status: string; call_id: number | null }>(`SELECT status, call_id FROM workflow_waits WHERE wait_id = 'whc_inline_1'`).one();
+    assert.equal(waitRow.status, "resolved");
+    assert.equal(waitRow.call_id, 2);
+
+    const journal = stepCache.loadJournal();
+    assert.deepEqual(journal.map((e) => e.deliverySeq), [1, 2]);
+    assert.deepEqual(journal.map((e) => e.callId), [1, 2]);
+
+    const replayRun = await executeAgentWorkflow(
+      `${wfId}_replay`,
+      scope,
+      code,
+      {
+        getCachedStep: () => undefined,
+        putCachedStep: () => {},
+        runAgentStep: async () => ({}),
+        runBashStep: async () => ({}),
+        runCommitStep: async () => ({}),
+        runToolStep: async () => {
+          throw new Error("Replay must not call runToolStep");
+        },
+      },
+      {
+        remote,
+        startedAt,
+        seed,
+        expectedFingerprint: fp,
+        journal,
+      },
+    );
+    assert.equal(replayRun.status, "completed", replayRun.error?.message);
+    assert.deepEqual(replayRun.result, liveRun.result);
+  });
+
+  it("preserves mutating sentinel & outcomeKnown:false across caught-error replay and enforces toolReturned failed-commit guard", async (t) => {
+    const wasm = await loadQuickJSWasm();
+    const remote = makeQuickJsRemote(wasm);
+    const { sql, agent } = setupUnitAgent();
+    t.after(() => sql.db.close());
+
+    // (a) Caught-error replay preserves error properties (`outcomeKnown: false`) and leaves sentinel intact.
+    const wfIdA = "wf_replay_mut_a";
+    const scopeA = `wf:${wfIdA}`;
+    const startedAt = 1_750_000_000_000;
+    const seed = 777111;
+    const codeA = `
+      let caught = null;
+      try {
+        await wf.tool("mut_op", { n: 1 });
+      } catch (err) {
+        caught = { code: err && err.code || null, outcomeKnown: err ? err.outcomeKnown : undefined };
+      }
+      const after = await wf.tool("safe_after", { n: 2 });
+      return { caught, after, t: Date.now(), r: Math.random() };
+    `;
+
+    sql.exec(
+      `INSERT INTO workflow_runs (id, scope, status, record_json, started_at, code, attempt_epoch, started_at_virtual, seed)
+         VALUES (?1, ?2, 'running', '{}', ?3, ?4, 1, ?5, ?6)`,
+      wfIdA,
+      scopeA,
+      startedAt,
+      codeA,
+      startedAt,
+      seed,
+    );
+    agent.activeWorkflows.add(wfIdA);
+    const stepCacheA = createBoundedStepCache(agent, scopeA);
+    const attemptA: LiveWorkflowAttempt = {
+      workflowId: wfIdA,
+      scope: scopeA,
+      epoch: 1,
+      attemptStartedAt: Date.now(),
+      priorActiveElapsedMs: 0,
+      parkAbortController: new AbortController(),
+      stepCache: stepCacheA,
+      pendingParks: new Map(),
+      parked: false,
+      idled: false,
+      finished: false,
+    };
+    registerLiveAttempt(agent, attemptA);
+
+    // Simulate pre-crash sentinel left in step_cache before DO eviction.
+    // First obtain exact stepKey by running a short dry attempt or computing via first call:
+    let mutStepKey = "";
+    let attemptCountA = 0;
+    const crashRun = await executeAgentWorkflow(
+      wfIdA,
+      scopeA,
+      codeA,
+      {
+        getCachedStep: (s, k) => stepCacheA.get(s, k),
+        putCachedStep: (s, k, v) => stepCacheA.put(s, k, v),
+        recordStepDelivery: (p) => stepCacheA.putWithDelivery(p),
+        runAgentStep: async () => ({}),
+        runBashStep: async () => ({}),
+        runCommitStep: async () => ({}),
+        runToolStep: async (name, _args, _sig, meta) => {
+          attemptCountA++;
+          if (name === "mut_op") {
+            mutStepKey = meta!.stepKey;
+            markMutatingToolInflightTx(agent, attemptA, scopeA, meta!.stepKey, undefined, meta!.callId);
+            throw new Error("workflow_stale_epoch");
+          }
+          return "unreachable";
+        },
+      },
+      { remote, startedAt, seed },
+    );
+    assert.equal(attemptCountA, 1);
+    assert.ok(mutStepKey.length > 0);
+    assert.notEqual(crashRun.status, "completed");
+
+    // Wake after crash with journal (sentinel has delivery_seq NULL so journal is empty).
+    const wakeCacheA = createBoundedStepCache(agent, scopeA);
+    assert.equal(wakeCacheA.loadJournal().length, 0);
+    const attemptWakeA: LiveWorkflowAttempt = {
+      ...attemptA,
+      stepCache: wakeCacheA,
+      parkAbortController: new AbortController(),
+    };
+    registerLiveAttempt(agent, attemptWakeA);
+
+    let fpA = "";
+    const wakeRun = await executeAgentWorkflow(
+      wfIdA,
+      scopeA,
+      codeA,
+      {
+        getCachedStep: (s, k) => wakeCacheA.get(s, k),
+        putCachedStep: (s, k, v) => wakeCacheA.put(s, k, v),
+        recordStepDelivery: (p) => wakeCacheA.putWithDelivery(p),
+        runAgentStep: async () => ({}),
+        runBashStep: async () => ({}),
+        runCommitStep: async () => ({}),
+        runToolStep: async (name, _args, _sig, meta) => {
+          if (name === "mut_op") {
+            assert.equal(meta?.inflightKind, "tool");
+            markMutatingToolInflightTx(agent, attemptWakeA, scopeA, meta!.stepKey, undefined, meta!.callId);
+            throw new Error("expected workflow_step_interrupted");
+          }
+          if (name === "safe_after") {
+            const rec = commitToolStepAtomicallyTx(agent, attemptWakeA, scopeA, meta!.stepKey, meta!.callId!, "after-ok", [], (p) =>
+              wakeCacheA.putWithDelivery(p),
+            );
+            return wrapCommittedStepResult("after-ok", rec);
+          }
+          throw new Error(`Unexpected tool ${name}`);
+        },
+      },
+      {
+        remote,
+        startedAt,
+        seed,
+        journal: wakeCacheA.loadJournal(),
+        onFingerprint: (f) => {
+          fpA = f;
+        },
+      },
+    );
+    assert.equal(wakeRun.status, "completed", wakeRun.error?.message);
+    assert.deepEqual((wakeRun.result as any).caught, {
+      code: "workflow_step_interrupted",
+      outcomeKnown: false,
+    });
+    assert.equal((wakeRun.result as any).after, "after-ok");
+
+    // Original sentinel remains in step_cache with delivery_seq NULL; __ctrl:c1 + safe_after form gapless [1, 2].
+    const sentinelRow = sql
+      .exec<{ delivery_seq: number | null; result_json: string }>(
+        `SELECT delivery_seq, result_json FROM step_cache WHERE scope = ?1 AND step_key = ?2`,
+        scopeA,
+        mutStepKey,
+      )
+      .one();
+    assert.equal(sentinelRow.delivery_seq, null);
+    assert.equal(JSON.parse(sentinelRow.result_json).__camelrun_wf_inflight_v1__, true);
+
+    const journalA = wakeCacheA.loadJournal();
+    assert.deepEqual(journalA.map((e) => e.deliverySeq), [1, 2]);
+    assert.deepEqual(journalA.map((e) => e.callId), [1, 2]);
+
+    const replayRunA = await executeAgentWorkflow(
+      `${wfIdA}_replay`,
+      scopeA,
+      codeA,
+      {
+        getCachedStep: () => undefined,
+        putCachedStep: () => {},
+        runAgentStep: async () => ({}),
+        runBashStep: async () => ({}),
+        runCommitStep: async () => ({}),
+        runToolStep: async () => {
+          throw new Error("Replay must not call runToolStep");
+        },
+      },
+      {
+        remote,
+        startedAt,
+        seed,
+        expectedFingerprint: fpA,
+        journal: journalA,
+      },
+    );
+    assert.equal(replayRunA.status, "completed", replayRunA.error?.message);
+    assert.deepEqual(replayRunA.result, wakeRun.result);
+
+    // (b) toolReturned failed-commit guard through executeAgentWorkflow:
+    // if commitToolStepAtomicallyTx throws after the mutating tool ran, sentinel stays intact.
+    const wfIdB = "wf_replay_mut_b";
+    const scopeB = `wf:${wfIdB}`;
+    const codeB = `return await wf.tool("mut_commit_fail", { n: 1 });`;
+    sql.exec(
+      `INSERT INTO workflow_runs (id, scope, status, record_json, started_at, code, attempt_epoch, started_at_virtual, seed)
+         VALUES (?1, ?2, 'running', '{}', ?3, ?4, 1, ?5, ?6)`,
+      wfIdB,
+      scopeB,
+      startedAt,
+      codeB,
+      startedAt,
+      seed,
+    );
+    agent.activeWorkflows.add(wfIdB);
+    const stepCacheB = createBoundedStepCache(agent, scopeB);
+    const attemptB: LiveWorkflowAttempt = {
+      workflowId: wfIdB,
+      scope: scopeB,
+      epoch: 1,
+      attemptStartedAt: Date.now(),
+      priorActiveElapsedMs: 0,
+      parkAbortController: new AbortController(),
+      stepCache: stepCacheB,
+      pendingParks: new Map(),
+      parked: false,
+      idled: false,
+      finished: false,
+    };
+    registerLiveAttempt(agent, attemptB);
+
+    let mutExecCount = 0;
+    const runWithToolReturnedGuard = async (stepCacheInst: ReturnType<typeof createBoundedStepCache>, attemptInst: LiveWorkflowAttempt) =>
+      executeAgentWorkflow(
+        wfIdB,
+        scopeB,
+        codeB,
+        {
+          getCachedStep: (s, k) => stepCacheInst.get(s, k),
+          putCachedStep: (s, k, v) => stepCacheInst.put(s, k, v),
+          recordStepDelivery: (p) => stepCacheInst.putWithDelivery(p),
+          runAgentStep: async () => ({}),
+          runBashStep: async () => ({}),
+          runCommitStep: async () => ({}),
+          runToolStep: async (_name, _args, signal, meta) => {
+            if (meta?.inflightKind === "tool") {
+              throw Object.assign(apiError("workflow_step_interrupted", "interrupted"), { outcomeKnown: false });
+            }
+            markMutatingToolInflightTx(agent, attemptInst, scopeB, meta!.stepKey, undefined, meta!.callId);
+            let toolReturned = false;
+            try {
+              mutExecCount++;
+              const res = { ok: true, exec: mutExecCount };
+              toolReturned = true;
+              const rec = commitToolStepAtomicallyTx(
+                agent,
+                attemptInst,
+                scopeB,
+                meta!.stepKey,
+                meta!.callId!,
+                res,
+                [
+                  () => {
+                    throw new Error("simulated post-tool commit failure");
+                  },
+                ],
+                (p) => stepCacheInst.putWithDelivery(p),
+              );
+              return wrapCommittedStepResult(res, rec);
+            } catch (err) {
+              if (!toolReturned && !signal?.aborted) {
+                clearMutatingToolInflightTx(agent, attemptInst, scopeB, meta!.stepKey);
+              }
+              throw err;
+            }
+          },
+        },
+        { remote, startedAt, seed, journal: stepCacheInst.loadJournal() },
+      );
+
+    const failCommitRun = await runWithToolReturnedGuard(stepCacheB, attemptB);
+    assert.equal(failCommitRun.status, "failed");
+    assert.equal(mutExecCount, 1);
+
+    // Fresh run on the same scope after resetScopeDeliveryJournal still sees sentinel & fails closed without re-executing!
+    resetScopeDeliveryJournal(agent, scopeB);
+    const stepCacheB2 = createBoundedStepCache(agent, scopeB);
+    const attemptB2: LiveWorkflowAttempt = { ...attemptB, stepCache: stepCacheB2, parkAbortController: new AbortController() };
+    registerLiveAttempt(agent, attemptB2);
+    const retryRun = await runWithToolReturnedGuard(stepCacheB2, attemptB2);
+    assert.equal(retryRun.status, "failed");
+    assert.equal(retryRun.error?.code, "workflow_step_interrupted");
+    assert.equal(mutExecCount, 1);
+  });
+
+  it("parks wf.sleep(>2s) via WorkflowCallParkedSignal, enforces WF_MAX_PARKS, and replays gaplessly after timer expiry", async (t) => {
+    const wasm = await loadQuickJSWasm();
+    const remote = makeQuickJsRemote(wasm);
+    const { sql, agent } = setupUnitAgent();
+    t.after(() => sql.db.close());
+
+    const wfId = "wf_replay_sleep";
+    const scope = `wf:${wfId}`;
+    const startedAt = 1_750_000_000_000;
+    const seed = 314159;
+    const code = `
+      const pre = await wf.tool("pre_sleep", { n: 1 });
+      const slept = await wf.sleep(5_000);
+      const post = await wf.tool("post_sleep", { n: 2 });
+      return { pre, slept, post, t: Date.now(), r: Math.random() };
+    `;
+
+    sql.exec(
+      `INSERT INTO workflow_runs (id, scope, status, record_json, started_at, code, attempt_epoch, started_at_virtual, seed)
+         VALUES (?1, ?2, 'running', '{}', ?3, ?4, 1, ?5, ?6)`,
+      wfId,
+      scope,
+      startedAt,
+      code,
+      startedAt,
+      seed,
+    );
+    agent.activeWorkflows.add(wfId);
+    const stepCache1 = createBoundedStepCache(agent, scope);
+    const attempt1: LiveWorkflowAttempt = {
+      workflowId: wfId,
+      scope,
+      epoch: 1,
+      attemptStartedAt: Date.now(),
+      priorActiveElapsedMs: 0,
+      parkAbortController: new AbortController(),
+      stepCache: stepCache1,
+      pendingParks: new Map(),
+      parked: false,
+      idled: false,
+      finished: false,
+    };
+    registerLiveAttempt(agent, attempt1);
+
+    let preCalls = 0;
+    let sleepParkCalls = 0;
+    let postCalls = 0;
+
+    const parkRun = await executeAgentWorkflow(
+      wfId,
+      scope,
+      code,
+      {
+        getCachedStep: (s, k) => stepCache1.get(s, k),
+        putCachedStep: (s, k, v) => stepCache1.put(s, k, v),
+        recordStepDelivery: (p) => stepCache1.putWithDelivery(p),
+        readSettledWaitStep: (stepKey) => stepCache1.readSettledWaitStep(stepKey),
+        onParkBarrierReady: (waitIds) => {
+          const waits = waitIds
+            .map((id) => attempt1.pendingParks.get(id))
+            .filter((w): w is ParkedWaitSpec => w !== undefined);
+          const res = parkWorkflowTx(agent, attempt1, waits);
+          return { parked: res.parked, alreadyResolvedWaitIds: res.alreadyResolvedWaitIds };
+        },
+        runAgentStep: async () => ({}),
+        runBashStep: async () => ({}),
+        runCommitStep: async () => ({}),
+        runSleepStep: async (requestedMs, maxMs, _sig, meta) => {
+          sleepParkCalls++;
+          const ms = Math.min(maxMs, Math.max(0, requestedMs));
+          const now = Date.now();
+          const waitId = "tmr_unit_replay";
+          const spec: ParkedWaitSpec = {
+            waitId,
+            stepKey: meta.stepKey,
+            callId: meta.callId ?? null,
+            kind: "timer",
+            prompt: { durationMs: ms },
+            meta: { source: "timer", startedAt: now, durationMs: ms },
+            expiresAt: now + ms,
+            emitInputRequiredOutbox: false,
+          };
+          attempt1.pendingParks.set(waitId, spec);
+          throw new WorkflowCallParkedSignal(waitId);
+        },
+        runToolStep: async (name, _args, _sig, meta) => {
+          if (name === "pre_sleep") {
+            preCalls++;
+            const rec = commitToolStepAtomicallyTx(agent, attempt1, scope, meta!.stepKey, meta!.callId!, "pre-ok", [], (p) =>
+              stepCache1.putWithDelivery(p),
+            );
+            return wrapCommittedStepResult("pre-ok", rec);
+          }
+          throw new Error(`Unexpected tool ${name}`);
+        },
+      },
+      { remote, startedAt, seed, parkSignal: attempt1.parkAbortController.signal },
+    );
+
+    assert.equal(parkRun.status, "parked");
+    assert.equal(preCalls, 1);
+    assert.equal(sleepParkCalls, 1);
+
+    const wfParkedRow = sql.exec<{ status: string; park_count: number }>(`SELECT status, park_count FROM workflow_runs WHERE id = ?1`, wfId).one();
+    assert.equal(wfParkedRow.status, "parked");
+    assert.equal(wfParkedRow.park_count, 1);
+    const timerWait = sql.exec<{ kind: string; call_id: number | null; status: string }>(`SELECT kind, call_id, status FROM workflow_waits WHERE wait_id = 'tmr_unit_replay'`).one();
+    assert.equal(timerWait.kind, "timer");
+    assert.equal(timerWait.call_id, 2);
+    assert.equal(timerWait.status, "waiting");
+
+    // Expire durable timer via expireDueWorkflowWaits -> assigns deliverySeq=2 & sets workflow running.
+    sql.exec(`UPDATE workflow_waits SET expires_at = ?1 WHERE wait_id = 'tmr_unit_replay'`, Date.now() - 100);
+    const expiredCount = await expireDueWorkflowWaits(agent);
+    assert.equal(expiredCount, 1);
+    assert.equal(sql.exec<{ status: string }>(`SELECT status FROM workflow_waits WHERE wait_id = 'tmr_unit_replay'`).one().status, "resolved");
+    const wfWakeRow = sql
+      .exec<{ status: string; attempt_epoch: number }>(`SELECT status, attempt_epoch FROM workflow_runs WHERE id = ?1`, wfId)
+      .one();
+    assert.equal(wfWakeRow.status, "running");
+    assert.equal(wfWakeRow.attempt_epoch, 3);
+
+    // Wake attempt 2 with journal [seq=1 (pre), seq=2 (sleep)].
+    agent.activeWorkflows.add(wfId);
+    const stepCache2 = createBoundedStepCache(agent, scope);
+    const journal2 = stepCache2.loadJournal();
+    assert.deepEqual(journal2.map((e) => e.deliverySeq), [1, 2]);
+    assert.deepEqual(journal2.map((e) => e.callId), [1, 2]);
+
+    const attempt2: LiveWorkflowAttempt = {
+      workflowId: wfId,
+      scope,
+      epoch: wfWakeRow.attempt_epoch,
+      attemptStartedAt: Date.now(),
+      priorActiveElapsedMs: 0,
+      parkAbortController: new AbortController(),
+      stepCache: stepCache2,
+      pendingParks: new Map(),
+      parked: false,
+      idled: false,
+      finished: false,
+    };
+    registerLiveAttempt(agent, attempt2);
+
+    let fp = "";
+    const wakeRun = await executeAgentWorkflow(
+      wfId,
+      scope,
+      code,
+      {
+        getCachedStep: (s, k) => stepCache2.get(s, k),
+        putCachedStep: (s, k, v) => stepCache2.put(s, k, v),
+        recordStepDelivery: (p) => stepCache2.putWithDelivery(p),
+        runAgentStep: async () => ({}),
+        runBashStep: async () => ({}),
+        runCommitStep: async () => ({}),
+        runSleepStep: async () => {
+          throw new Error("Wake replay must not call runSleepStep");
+        },
+        runToolStep: async (name, _args, _sig, meta) => {
+          if (name === "post_sleep") {
+            postCalls++;
+            const rec = commitToolStepAtomicallyTx(agent, attempt2, scope, meta!.stepKey, meta!.callId!, "post-ok", [], (p) =>
+              stepCache2.putWithDelivery(p),
+            );
+            return wrapCommittedStepResult("post-ok", rec);
+          }
+          throw new Error(`Unexpected live tool ${name}`);
+        },
+      },
+      {
+        remote,
+        startedAt,
+        seed,
+        journal: journal2,
+        onFingerprint: (f) => {
+          fp = f;
+        },
+      },
+    );
+    assert.equal(wakeRun.status, "completed", wakeRun.error?.message);
+    assert.equal(preCalls, 1);
+    assert.equal(postCalls, 1);
+    assert.equal((wakeRun.result as any).slept.sleptMs >= 5_000, true);
+
+    // Attempt 3: full 3-step replay with ZERO host calls.
+    const journal3 = stepCache2.loadJournal();
+    assert.deepEqual(journal3.map((e) => e.deliverySeq), [1, 2, 3]);
+    assert.deepEqual(journal3.map((e) => e.callId), [1, 2, 3]);
+
+    const replayRun = await executeAgentWorkflow(
+      `${wfId}_replay`,
+      scope,
+      code,
+      {
+        getCachedStep: () => undefined,
+        putCachedStep: () => {},
+        runAgentStep: async () => ({}),
+        runBashStep: async () => ({}),
+        runCommitStep: async () => ({}),
+        runSleepStep: async () => {
+          throw new Error("Full replay must not call runSleepStep");
+        },
+        runToolStep: async () => {
+          throw new Error("Full replay must not call runToolStep");
+        },
+      },
+      {
+        remote,
+        startedAt,
+        seed,
+        expectedFingerprint: fp,
+        journal: journal3,
+      },
+    );
+    assert.equal(replayRun.status, "completed", replayRun.error?.message);
+    assert.deepEqual(replayRun.result, wakeRun.result);
+
+    // WF_MAX_PARKS limit enforced when wf.sleep(>2s) triggers onParkBarrierReady.
+    const maxWfId = "wf_sleep_max_parks";
+    const maxScope = `wf:${maxWfId}`;
+    sql.exec(
+      `INSERT INTO workflow_runs (id, scope, status, record_json, started_at, code, attempt_epoch, park_count)
+         VALUES (?1, ?2, 'running', '{}', ?3, 'await wf.sleep(5000);', 1, ?4)`,
+      maxWfId,
+      maxScope,
+      startedAt,
+      WF_MAX_PARKS,
+    );
+    agent.activeWorkflows.add(maxWfId);
+    const maxCache = createBoundedStepCache(agent, maxScope);
+    const maxAttempt: LiveWorkflowAttempt = {
+      workflowId: maxWfId,
+      scope: maxScope,
+      epoch: 1,
+      attemptStartedAt: Date.now(),
+      priorActiveElapsedMs: 0,
+      parkAbortController: new AbortController(),
+      stepCache: maxCache,
+      pendingParks: new Map(),
+      parked: false,
+      idled: false,
+      finished: false,
+    };
+    registerLiveAttempt(agent, maxAttempt);
+    const limitRes = await executeAgentWorkflow(
+      maxWfId,
+      maxScope,
+      "await wf.sleep(5_000);",
+      {
+        getCachedStep: (s, k) => maxCache.get(s, k),
+        putCachedStep: (s, k, v) => maxCache.put(s, k, v),
+        onParkBarrierReady: (waitIds) => {
+          const waits = waitIds
+            .map((id) => maxAttempt.pendingParks.get(id))
+            .filter((w): w is ParkedWaitSpec => w !== undefined);
+          const res = parkWorkflowTx(agent, maxAttempt, waits);
+          return { parked: res.parked, alreadyResolvedWaitIds: res.alreadyResolvedWaitIds };
+        },
+        runAgentStep: async () => ({}),
+        runBashStep: async () => ({}),
+        runCommitStep: async () => ({}),
+        runSleepStep: async (requestedMs, maxMs, _sig, meta) => {
+          const ms = Math.min(maxMs, Math.max(0, requestedMs));
+          const waitId = "tmr_max_parks";
+          maxAttempt.pendingParks.set(waitId, {
+            waitId,
+            stepKey: meta.stepKey,
+            callId: meta.callId ?? null,
+            kind: "timer",
+            expiresAt: Date.now() + ms,
+            emitInputRequiredOutbox: false,
+          });
+          throw new WorkflowCallParkedSignal(waitId);
+        },
+        runToolStep: async () => ({}),
+      },
+      { remote, startedAt, seed },
+    );
+    assert.equal(limitRes.status, "failed");
+    assert.equal(limitRes.error?.code, "workflow_park_limit_exceeded");
   });
 });
 
@@ -893,7 +1620,14 @@ test(
           expires_at: number;
           meta_json: string | null;
         }>;
-        stepCache: Array<{ scope: string; step_key: string; result_json: string }>;
+        stepCache: Array<{
+          scope: string;
+          step_key: string;
+          call_id: number | null;
+          delivery_seq: number | null;
+          delivered_at: number | null;
+          result_json: string;
+        }>;
         runtimeKv: Array<{ k: string; v: string }>;
       };
 
@@ -1484,9 +2218,17 @@ test(
       const pBefore = await peek(ag.id);
       assert.equal(pBefore.runtimeKv.find((r) => r.k === "memory_file_written")?.v, "1");
       assert.ok(pBefore.runtimeKv.some((r) => r.k === "memory_mounts"), "memory_mounts should be persisted");
-      assert.ok(pBefore.stepCache.some((s) => s.step_key.includes("memory_write")));
-      assert.ok(pBefore.stepCache.some((s) => s.step_key.includes("tool:write:")));
-      assert.ok(pBefore.stepCache.some((s) => s.step_key.includes("tool:edit:")));
+      const memRow = pBefore.stepCache.find((s) => s.step_key.includes("memory_write"));
+      const writeRow = pBefore.stepCache.find((s) => s.step_key.includes("tool:write:"));
+      const editRow = pBefore.stepCache.find((s) => s.step_key.includes("tool:edit:"));
+      assert.ok(memRow && writeRow && editRow);
+      assert.equal(typeof memRow.call_id, "number");
+      assert.equal(typeof writeRow.call_id, "number");
+      assert.equal(typeof editRow.call_id, "number");
+      assert.deepEqual(
+        [memRow.delivery_seq, writeRow.delivery_seq, editRow.delivery_seq],
+        [1, 2, 3],
+      );
 
       // Evict DO, resume, complete, and check memory store + /MEMORY.md mount + deleted workspace file.
       await api("GET", `/test-wf/${ag.id}/reset`);

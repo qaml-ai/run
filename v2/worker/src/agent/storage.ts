@@ -472,7 +472,18 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["attempt_epoch", "INTEGER NOT NULL DEFAULT 1"],
     ["active_elapsed_ms", "INTEGER NOT NULL DEFAULT 0"],
     ["prelude_hash", "TEXT"],
+    ["started_at_virtual", "INTEGER"],
+    ["seed", "INTEGER"],
+    ["sandbox_fingerprint", "TEXT"],
   ]);
+  ensureColumns(t.ctx.storage.sql, "step_cache", [
+    ["call_id", "INTEGER"],
+    ["delivery_seq", "INTEGER"],
+    ["delivered_at", "INTEGER"],
+  ]);
+  t.ctx.storage.sql.exec(
+    `CREATE INDEX IF NOT EXISTS idx_step_cache_delivery ON step_cache(scope, delivery_seq) WHERE delivery_seq IS NOT NULL`,
+  );
   t.sqlReady = true;
   startAlarmJobs(t);
 

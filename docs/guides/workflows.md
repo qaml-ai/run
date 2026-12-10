@@ -105,7 +105,7 @@ Takes the same body and spends nothing: the script is compiled in the codemode s
 {
   "valid": false,
   "errors": [{ "line": 3, "code": "unknown_wf_method", "message": "wf.askHuman is not a workflow method ...", "fixHint": "a workflow cannot wait for a person yet; ..." }],
-  "warnings": [{ "line": 1, "code": "nondeterministic_time", "message": "...", "fixHint": "const t = await wf.step(\"now\", () => Date.now())" }],
+  "warnings": [{ "line": 2, "code": "dynamic_model", "message": "Model is dynamic; runtime check still applies", "fixHint": "use a literal model id string from GET /v2/models" }],
   "plan": { "hostAgentKey": "workflow-host", "wfRunCallSites": 2, "methods": ["map", "run"], "definitions": [], "models": ["azure/gpt-6-luna"], "budget": { "budgetUsd": 5, "required": true, "pausesAtUsd": 5, "stopsAtUsd": 10, "rule": "..." } }
 }
 ```
@@ -118,10 +118,10 @@ Takes the same body and spends nothing: the script is compiled in the codemode s
   `definition_not_found` (a `{ definition: "..." }` target that does not exist), `forbidden` (a definition that attaches
   credentials, a stored credential, or creating the first host, that the key may not), `github_credential_not_found`
   and `workflow_host_conflict`.
-- **Warnings**: `Date.now()`, `new Date()`, `Math.random()` (`nondeterministic_time` / `nondeterministic_random`), and
-  `dynamic_model` (a non-literal model expression that cannot be checked until run time). A resumed workflow replays
-  its steps by position and arguments, so a value that changes on replay re-runs or misses steps: compute it inside
-  `camelrun.step` (`wf.step`).
+- **Warnings**: `dynamic_model` (a non-literal model expression that cannot be checked until run time). `Date.now()`,
+  `new Date()`, and `Math.random()` are deterministic across replays via the sandbox's virtual clock and per-run seed.
+  `Date.now()` only advances when a step result arrives, so use `camelrun.sleep()` (`wf.sleep()`) to wait rather than
+  polling `Date.now()`.
 - The checks after compiling are regular expressions over the source, not a parser: a convenience, not a guarantee.
   **The secret check is a footgun guard, not a security control**: it recognizes common token prefixes, and
   `"gh" + "p_..."` gets past it. Secrets belong in stored credentials.

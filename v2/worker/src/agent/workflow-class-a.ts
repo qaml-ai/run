@@ -27,13 +27,13 @@ import {
   expireWorkflowWait,
   isAttemptEpochCurrent,
   parseWaitMeta,
-  readStepCacheRaw,
   readWaitingRowByStep,
   readWorkflowWait,
   resolveWorkflowWait,
   scheduleWorkflowWaitExpiryAlarmSync,
   stepCacheRawToOutcome,
   type LiveWorkflowAttempt,
+  type PutStepDeliveryParams,
   type WaitOutcome,
   type WorkflowWaitMeta,
   type WorkflowWaitRow,
@@ -41,6 +41,10 @@ import {
 } from "./workflow-waits.ts";
 
 export type StagedLocalSqlWrite = (sql: SqlStorage) => void;
+export type RecordStepDeliveryFn = (params: PutStepDeliveryParams) => {
+  deliverySeq: number;
+  deliveredAt: number;
+};
 
 const workflowLocalTxWrites = new AsyncLocalStorage<StagedLocalSqlWrite[]>();
 const epochColumnCache = new WeakMap<SqlStorage, boolean>();
@@ -98,37 +102,40 @@ export {
 
 /**
  * Commit staged local builtin SQLite mutations and the `step_cache` result inside ONE SQLite
- * transaction (`B-L4`), updating the in-memory `BoundedStepCache` only after the commit succeeds.
+ * transaction (`B-L4`) via `recordStepDelivery` (`putWithDelivery`), updating `BoundedStepCache`
+ * only after the transaction commits.
  */
 export function commitToolStepAtomicallyTx(
   t: Agent,
   attempt: LiveWorkflowAttempt,
   scope: string,
   stepKey: string,
+  callId: number,
   value: unknown,
   stagedWrites: readonly StagedLocalSqlWrite[],
-): void {
-  const rawJson = JSON.stringify(wrapWorkflowStepValue(value));
-  const now = Date.now();
-  inTransaction(t, () => {
-    assertCurrentEpochTx(t, attempt);
-    for (const write of stagedWrites) {
-      write(t.ctx.storage.sql);
-    }
-    t.ctx.storage.sql.exec(
-      `INSERT INTO step_cache (scope, step_key, result_json, created_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(scope, step_key) DO UPDATE SET
-           result_json = excluded.result_json,
-           created_at = excluded.created_at`,
-      scope,
-      stepKey,
-      rawJson,
-      now,
-    );
+  recordStepDelivery?: RecordStepDeliveryFn,
+): { deliverySeq: number; deliveredAt: number } {
+  const record =
+    recordStepDelivery ??
+    ((params: PutStepDeliveryParams) => {
+      if (!attempt.stepCache) {
+        throw new Error("commitToolStepAtomicallyTx requires stepCache or recordStepDelivery");
+      }
+      return attempt.stepCache.putWithDelivery(params);
+    });
+  return record({
+    scope,
+    stepKey,
+    callId,
+    value: wrapWorkflowStepValue(value),
+    isControl: false,
+    beforeCommitTx: (sql) => {
+      assertCurrentEpochTx(t, attempt);
+      for (const write of stagedWrites) {
+        write(sql);
+      }
+    },
   });
-  // Only mirror to memory after the transaction commits so a rollback cannot poison replay.
-  attempt.stepCache?.noteExternalWrite(stepKey, rawJson);
 }
 
 /**
@@ -141,6 +148,7 @@ export function markMutatingToolInflightTx(
   scope: string,
   stepKey: string,
   priorWaitId?: string,
+  callId?: number,
 ): void {
   const now = Date.now();
   const inflightJson = JSON.stringify({
@@ -152,46 +160,63 @@ export function markMutatingToolInflightTx(
 
   inTransaction(t, () => {
     assertCurrentEpochTx(t, attempt);
-    const existingRaw = readStepCacheRaw(t, scope, stepKey);
+    const existingRaw = t.ctx.storage.sql
+      .exec<{ result_json: string }>(
+        `SELECT result_json FROM step_cache WHERE scope = ?1 AND step_key = ?2 LIMIT 1`,
+        scope,
+        stepKey,
+      )
+      .toArray()[0]?.result_json;
     if (existingRaw !== undefined) {
       const parsed = JSON.parse(existingRaw) as unknown;
       if (isWorkflowInflightEnvelope(parsed) && !parsed.waitId) {
-        throw apiError(
-          "workflow_step_interrupted",
-          `wf.tool step '${stepKey}' was in flight when the agent restarted and may have mutated external state`,
+        throw Object.assign(
+          apiError(
+            "workflow_step_interrupted",
+            `wf.tool step '${stepKey}' was in flight when the agent restarted and may have mutated external state`,
+          ),
+          { outcomeKnown: false, stepKey },
         );
       }
       if (priorWaitId && !(isWorkflowResumeToolEnvelope(parsed) && parsed.waitId === priorWaitId)) {
-        throw apiError(
-          "workflow_step_interrupted",
-          `wf.tool step '${stepKey}' cannot re-mark in-flight over settled state`,
+        throw Object.assign(
+          apiError(
+            "workflow_step_interrupted",
+            `wf.tool step '${stepKey}' cannot re-mark in-flight over settled state`,
+          ),
+          { outcomeKnown: false, stepKey },
         );
       }
     }
     if (priorWaitId) {
       t.ctx.storage.sql.exec(
-        `INSERT INTO step_cache (scope, step_key, result_json, created_at)
-           VALUES (?1, ?2, ?3, ?4)
+        `INSERT INTO step_cache (scope, step_key, result_json, created_at, call_id, delivery_seq, delivered_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
            ON CONFLICT(scope, step_key) DO UPDATE SET
              result_json = excluded.result_json,
-             created_at = excluded.created_at
+             created_at = excluded.created_at,
+             call_id = excluded.call_id,
+             delivery_seq = NULL,
+             delivered_at = NULL
            WHERE json_extract(step_cache.result_json, '$.__camelrun_wf_resume_tool_v1__') = 1
-             AND json_extract(step_cache.result_json, '$.waitId') = ?5`,
+             AND json_extract(step_cache.result_json, '$.waitId') = ?6`,
         scope,
         stepKey,
         inflightJson,
         now,
+        callId ?? null,
         priorWaitId,
       );
     } else {
       t.ctx.storage.sql.exec(
-        `INSERT INTO step_cache (scope, step_key, result_json, created_at)
-           VALUES (?1, ?2, ?3, ?4)
+        `INSERT INTO step_cache (scope, step_key, result_json, created_at, call_id, delivery_seq, delivered_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
            ON CONFLICT(scope, step_key) DO NOTHING`,
         scope,
         stepKey,
         inflightJson,
         now,
+        callId ?? null,
       );
     }
   });
@@ -230,7 +255,7 @@ export function clearMutatingToolInflightTx(
 }
 
 export type PrePersistWaitResult =
-  | { action: "settled"; outcome: WaitOutcome }
+  | { action: "settled"; outcome: WaitOutcome; deliverySeq: number | null; deliveredAt: number | null }
   | { action: "reattach"; row: WorkflowWaitRow }
   | { action: "proceed" };
 
@@ -240,6 +265,7 @@ function prePersistClassAWaitTx(
   params: {
     waitId: string;
     stepKey: string;
+    callId?: number | null;
     kind: "webhook_callback" | "client_tool";
     inflightKind: "webhook_callback" | "ws_tool";
     toolName: string;
@@ -251,33 +277,67 @@ function prePersistClassAWaitTx(
 ): PrePersistWaitResult {
   const now = Date.now();
   let inflightToCache: string | null = null;
+  const effectiveCallId = typeof params.callId === "number" ? params.callId : null;
 
   const outcome = inTransaction(t, (): PrePersistWaitResult => {
     assertCurrentEpochTx(t, attempt);
 
-    const cachedRaw = readStepCacheRaw(t, attempt.scope, params.stepKey);
-    if (cachedRaw !== undefined) {
-      const parsed = JSON.parse(cachedRaw) as unknown;
+    const backfillCallId = (row: WorkflowWaitRow): WorkflowWaitRow => {
+      if (row.call_id === null && effectiveCallId !== null) {
+        t.ctx.storage.sql.exec(
+          `UPDATE workflow_waits SET call_id = ?2 WHERE wait_id = ?1 AND call_id IS NULL`,
+          row.wait_id,
+          effectiveCallId,
+        );
+        return { ...row, call_id: effectiveCallId };
+      }
+      return row;
+    };
+
+    const cachedRow = t.ctx.storage.sql
+      .exec<{ result_json: string; delivery_seq: number | null; delivered_at: number | null }>(
+        `SELECT result_json, delivery_seq, delivered_at FROM step_cache WHERE scope = ?1 AND step_key = ?2 LIMIT 1`,
+        attempt.scope,
+        params.stepKey,
+      )
+      .toArray()[0];
+    if (cachedRow !== undefined) {
+      const parsed = JSON.parse(cachedRow.result_json) as unknown;
       const isExpectedResume =
         Boolean(params.priorWaitId) &&
         isWorkflowResumeToolEnvelope(parsed) &&
         parsed.waitId === params.priorWaitId;
       if (!isExpectedResume) {
-        const settled = stepCacheRawToOutcome(cachedRaw);
+        const settled = stepCacheRawToOutcome(cachedRow.result_json);
         if (settled) {
-          return { action: "settled", outcome: settled };
+          return {
+            action: "settled",
+            outcome: settled,
+            deliverySeq: typeof cachedRow.delivery_seq === "number" ? cachedRow.delivery_seq : null,
+            deliveredAt: typeof cachedRow.delivered_at === "number" ? cachedRow.delivered_at : null,
+          };
         }
         if (isWorkflowInflightEnvelope(parsed) && typeof parsed.waitId === "string" && parsed.waitId) {
           const existing = readWorkflowWait(t, parsed.waitId);
           if (existing) {
             if (existing.status === "waiting") {
-              return { action: "reattach", row: existing };
+              return { action: "reattach", row: backfillCallId(existing) };
             }
             if (existing.status === "cancelled") {
-              return { action: "settled", outcome: { kind: "cancelled", message: "Workflow wait was cancelled" } };
+              return {
+                action: "settled",
+                outcome: { kind: "cancelled", message: "Workflow wait was cancelled" },
+                deliverySeq: null,
+                deliveredAt: null,
+              };
             }
             if (existing.status === "expired") {
-              return { action: "settled", outcome: buildExpiredWaitOutcome(existing) };
+              return {
+                action: "settled",
+                outcome: buildExpiredWaitOutcome(existing),
+                deliverySeq: null,
+                deliveredAt: null,
+              };
             }
           }
         }
@@ -286,18 +346,19 @@ function prePersistClassAWaitTx(
 
     const existingWaiting = readWaitingRowByStep(t, attempt.scope, params.stepKey);
     if (existingWaiting) {
-      return { action: "reattach", row: existingWaiting };
+      return { action: "reattach", row: backfillCallId(existingWaiting) };
     }
 
     t.ctx.storage.sql.exec(
       `INSERT INTO workflow_waits (
          wait_id, workflow_id, scope, step_key, call_id, kind, tool_name, status, is_slow,
          prompt_json, meta_json, created_at, expires_at
-       ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, 'waiting', 0, ?7, ?8, ?9, ?10)`,
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'waiting', 0, ?8, ?9, ?10, ?11)`,
       params.waitId,
       attempt.workflowId,
       attempt.scope,
       params.stepKey,
+      effectiveCallId,
       params.kind,
       params.toolName,
       JSON.stringify(params.prompt),
@@ -317,34 +378,42 @@ function prePersistClassAWaitTx(
 
     if (params.priorWaitId) {
       t.ctx.storage.sql.exec(
-        `INSERT INTO step_cache (scope, step_key, result_json, created_at)
-           VALUES (?1, ?2, ?3, ?4)
+        `INSERT INTO step_cache (scope, step_key, result_json, created_at, call_id, delivery_seq, delivered_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
            ON CONFLICT(scope, step_key) DO UPDATE SET
              result_json = excluded.result_json,
-             created_at = excluded.created_at
+             created_at = excluded.created_at,
+             call_id = excluded.call_id,
+             delivery_seq = NULL,
+             delivered_at = NULL
            WHERE (json_extract(step_cache.result_json, '$.__camelrun_wf_resume_tool_v1__') = 1
-                  AND json_extract(step_cache.result_json, '$.waitId') = ?5)
+                  AND json_extract(step_cache.result_json, '$.waitId') = ?6)
               OR (json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1
                   AND json_extract(step_cache.result_json, '$.waitId') IS NULL)`,
         attempt.scope,
         params.stepKey,
         inflightJson,
         now,
+        effectiveCallId,
         params.priorWaitId,
       );
     } else {
       t.ctx.storage.sql.exec(
-        `INSERT INTO step_cache (scope, step_key, result_json, created_at)
-           VALUES (?1, ?2, ?3, ?4)
+        `INSERT INTO step_cache (scope, step_key, result_json, created_at, call_id, delivery_seq, delivered_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
            ON CONFLICT(scope, step_key) DO UPDATE SET
              result_json = excluded.result_json,
-             created_at = excluded.created_at
+             created_at = excluded.created_at,
+             call_id = excluded.call_id,
+             delivery_seq = NULL,
+             delivered_at = NULL
            WHERE json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1
              AND json_extract(step_cache.result_json, '$.waitId') IS NULL`,
         attempt.scope,
         params.stepKey,
         inflightJson,
         now,
+        effectiveCallId,
       );
     }
 
@@ -405,6 +474,7 @@ export function prePostAsyncWebhookTx(
   params: {
     waitId: string;
     stepKey: string;
+    callId?: number | null;
     toolName: string;
     expiresAt: number;
     priorWaitId?: string;
@@ -420,57 +490,88 @@ export function prePostAsyncWebhookTx(
 }
 
 /**
- * Settle an async webhook tool that replied synchronously with `2xx` instead of `202 Accepted`.
- * Checks if a callback raced and settled first; if so, returns the raced outcome instead of overwriting it.
+ * Settle an async webhook tool that replied synchronously with `2xx` instead of `202 Accepted`
+ * via `recordStepDelivery` (`putWithDelivery`). Checks inside the transaction whether a callback
+ * raced and settled first; if so, skips allocating a sequence and returns the raced outcome.
  */
 export function settleAsyncWebhookInlineTx(
   t: Agent,
   attempt: LiveWorkflowAttempt,
   waitId: string,
   stepKey: string,
+  callId: number,
   value: unknown,
-): { raced: true; outcome: WaitOutcome } | { raced: false; value: unknown } {
-  const now = Date.now();
-  const rawJson = JSON.stringify(wrapWorkflowStepValue(value));
-  let wrote = false;
-  let racedOutcome: WaitOutcome | null = null;
+  recordStepDelivery?: RecordStepDeliveryFn,
+):
+  | { raced: true; outcome: WaitOutcome; deliverySeq: number | null; deliveredAt: number | null }
+  | { raced: false; value: unknown; deliverySeq: number; deliveredAt: number } {
+  const record =
+    recordStepDelivery ??
+    ((params: PutStepDeliveryParams) => {
+      if (!attempt.stepCache) {
+        throw new Error("settleAsyncWebhookInlineTx requires stepCache or recordStepDelivery");
+      }
+      return attempt.stepCache.putWithDelivery(params);
+    });
 
-  inTransaction(t, () => {
-    assertCurrentEpochTx(t, attempt);
-    const upd = t.ctx.storage.sql.exec(
-      `UPDATE workflow_waits
-          SET status = 'resolved', resolved_at = ?2
-        WHERE wait_id = ?1 AND status = 'waiting'`,
-      waitId,
-      now,
-    );
-    if (upd.rowsWritten === 0) {
-      const existingRaw = readStepCacheRaw(t, attempt.scope, stepKey);
-      racedOutcome = existingRaw !== undefined ? stepCacheRawToOutcome(existingRaw) : null;
-      return;
-    }
-    t.ctx.storage.sql.exec(
-      `INSERT INTO step_cache (scope, step_key, result_json, created_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(scope, step_key) DO UPDATE SET
-           result_json = excluded.result_json,
-           created_at = excluded.created_at`,
-      attempt.scope,
-      stepKey,
-      rawJson,
-      now,
-    );
-    scheduleWorkflowWaitExpiryAlarmSync(t);
-    wrote = true;
+  let raced = false;
+  let racedOutcome: WaitOutcome | null = null;
+  let racedSeq: number | null = null;
+  let racedAt: number | null = null;
+
+  const rec = record({
+    scope: attempt.scope,
+    stepKey,
+    callId,
+    value: wrapWorkflowStepValue(value),
+    isControl: false,
+    beforeCommitTx: (sql, now) => {
+      assertCurrentEpochTx(t, attempt);
+      const upd = sql.exec(
+        `UPDATE workflow_waits
+            SET status = 'resolved', resolved_at = ?2
+          WHERE wait_id = ?1 AND status = 'waiting'`,
+        waitId,
+        now,
+      );
+      if (upd.rowsWritten === 0) {
+        raced = true;
+        const row = sql
+          .exec<{ result_json: string; delivery_seq: number | null; delivered_at: number | null }>(
+            `SELECT result_json, delivery_seq, delivered_at
+               FROM step_cache
+              WHERE scope = ?1 AND step_key = ?2
+              LIMIT 1`,
+            attempt.scope,
+            stepKey,
+          )
+          .toArray()[0];
+        if (row) {
+          racedOutcome = stepCacheRawToOutcome(row.result_json);
+          racedSeq = typeof row.delivery_seq === "number" ? row.delivery_seq : null;
+          racedAt = typeof row.delivered_at === "number" ? row.delivered_at : null;
+        }
+        return false;
+      }
+    },
+    afterCommitTx: () => {
+      scheduleWorkflowWaitExpiryAlarmSync(t);
+    },
   });
 
-  if (wrote) {
-    attempt.stepCache?.noteExternalWrite(stepKey, rawJson);
-    return { raced: false, value };
+  if (raced) {
+    return {
+      raced: true,
+      outcome: racedOutcome ?? { kind: "value", value },
+      deliverySeq: racedSeq,
+      deliveredAt: racedAt,
+    };
   }
   return {
-    raced: true,
-    outcome: racedOutcome ?? { kind: "value", value },
+    raced: false,
+    value,
+    deliverySeq: rec.deliverySeq,
+    deliveredAt: rec.deliveredAt,
   };
 }
 
@@ -491,6 +592,7 @@ export function preDispatchWsToolTx(
   params: {
     waitId: string;
     stepKey: string;
+    callId?: number | null;
     toolName: string;
     socketId?: string | null;
     expiresAt: number;
@@ -501,6 +603,7 @@ export function preDispatchWsToolTx(
   return prePersistClassAWaitTx(t, attempt, {
     waitId: params.waitId,
     stepKey: params.stepKey,
+    callId: params.callId,
     kind: "client_tool",
     inflightKind: "ws_tool",
     toolName: params.toolName,
@@ -539,6 +642,7 @@ async function resolveExternalWaitAnswer(
   answer: { ok: boolean; result?: JsonValue; error?: string; at: number },
   wakeWorkflow: WorkflowWakeLauncher,
   errorCode = "workflow_failed",
+  errorProperties?: Record<string, unknown>,
 ): Promise<"delivered" | "duplicate" | "closed"> {
   if (row.status === "resolved") return "duplicate";
   if (row.status !== "waiting") return "closed";
@@ -549,7 +653,12 @@ async function resolveExternalWaitAnswer(
   }
   const outcome: WaitOutcome = answer.ok
     ? { kind: "value", value: answer.result ?? null }
-    : { kind: "error", code: errorCode, message: answer.error ?? "The tool reported a failure" };
+    : {
+        kind: "error",
+        code: errorCode,
+        message: answer.error ?? "The tool reported a failure",
+        ...(errorProperties ? { properties: errorProperties } : {}),
+      };
   const res = await resolveWorkflowWait(t, row.wait_id, outcome, {
     answerJson: JSON.stringify(answer),
     wakeWorkflow,
@@ -643,7 +752,9 @@ export async function failWorkflowWsToolsOfSocket(
   });
   for (const row of matching) {
     const answer = boundedToolAnswer({ error: reason }, Date.now());
-    await resolveExternalWaitAnswer(t, row, answer, wakeWorkflow, "tool_timeout").catch((err) => {
+    await resolveExternalWaitAnswer(t, row, answer, wakeWorkflow, "tool_timeout", {
+      outcomeKnown: false,
+    }).catch((err) => {
       console.warn({
         message: "Workflow WebSocket tool failure delivery failed",
         waitId: row.wait_id,

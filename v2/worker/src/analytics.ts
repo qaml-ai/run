@@ -97,7 +97,9 @@ export type CamelRunAnalyticsEventName =
    * model the token mode (`read` or `write`) on mint, durationMs the requested TTL in ms on mint.
    */
   | "repo_token_minted"
-  | "repo_token_revoked";
+  | "repo_token_revoked"
+  /** Deterministic codemode workflow/tool replay refused after runtime or prelude skew (`A-H2`). */
+  | "codemode_resume_incompatible_total";
 
 export type CamelRunAnalyticsStatus =
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
@@ -221,6 +223,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   mcp_request: "200",
   repo_token_minted: "created",
   repo_token_revoked: "completed",
+  codemode_resume_incompatible_total: "error",
 };
 
 /** Clip complete Unicode characters to a UTF-8 byte budget, including the 96-byte index limit. */
