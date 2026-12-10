@@ -13,7 +13,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -21,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { githubBinding, newGitHubRepoId } from "../worker/src/lib/github-repos.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-proxied-credentials";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -33,18 +33,6 @@ const OTHER = "other.proxied-example.net";
 
 type Binding = { name: string; placeholder: string; facade: string; credentialId: string; key?: string; git?: { username: string; hosts: string[] } };
 type GatewayOut = { status: number; headers: Record<string, string>; body: string; sha256: string; webSocket?: boolean; message?: string };
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 describe("native proxied credentials (/v2/credentials) through the real Worker and egress gateway", () => {
   let tempDir: string;
@@ -111,13 +99,9 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
         { tag: "v3", new_sqlite_classes: ["DurableTaskDO"] },
       ],
     }));
-    const port = await getFreePort();
-    worker = await unstable_startWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none" } });
-    base = `http://127.0.0.1:${port}`;
-    for (let i = 0; i < 150; i++) {
-      if ((await fetch(`${base}/healthz`).catch(() => null))?.ok) break;
-      await new Promise((r) => setTimeout(r, 100));
-    }
+    worker = await startTestWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" } });
+    base = (await worker.url).origin;
+    await waitForWorkerHealth(base);
     const a = await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "pc-a", initialCreditsUsd: 5 });
     const b = await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "pc-b", initialCreditsUsd: 5 });
     tenantId = a.tenantId;

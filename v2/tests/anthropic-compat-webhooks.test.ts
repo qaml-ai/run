@@ -8,7 +8,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -16,21 +15,10 @@ import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
+import { startTestWorker } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-anthropic-webhooks";
 const VAULT_SECRET = "test-vault-secret-anthropic-webhooks-32b!";
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 async function waitFor<T>(what: string, probe: () => Promise<T | undefined> | T | undefined, ms = 20_000): Promise<T> {
   const until = Date.now() + ms;
@@ -113,12 +101,11 @@ describe("Managed Agents webhooks (/anthropic/v1/_camelrun/webhooks) with the of
         ],
       }),
     );
-    const workerPort = await getFreePort();
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1", port: workerPort }, logLevel: "none" },
+      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
-    workerUrl = `http://127.0.0.1:${workerPort}`;
+    workerUrl = (await worker.url).origin;
     await waitFor("the worker", async () => ((await fetch(`${workerUrl}/healthz`).catch(() => null))?.ok ? true : undefined), 15_000);
     const a = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "webhooks-a", initialCreditsUsd: 5 });
     const b = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "webhooks-b", initialCreditsUsd: 5 });

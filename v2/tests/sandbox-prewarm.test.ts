@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, type Server } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerHooks } from "node:module";
@@ -13,6 +12,7 @@ import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { normalizeVmPrewarm, VM_PREWARM_MODES } from "../worker/src/lib/vm-prewarm.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
+import { startTestWorker } from "./helpers/test-worker.ts";
 
 const cfHooks = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -55,18 +55,6 @@ const VAULT_SECRET = "test-sandbox-prewarm-vault-32b!!";
 const DAEMON_TOKEN = "test-sandbox-prewarm-daemon-32b!";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 async function waitForHealth(url: string, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -366,8 +354,6 @@ describe("sandbox.prewarm & zero-VM workers (E2E with local camelfsd)", () => {
       readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
     });
     proxy = await startCountingProxy(containers.controlUrl);
-    const workerPort = await getFreePort();
-    workerUrl = `http://127.0.0.1:${workerPort}`;
     const baseConfig = JSON.parse(readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""));
     const testConfigPath = join(tempDir, "wrangler.prewarm-test.json");
     writeFileSync(
@@ -411,10 +397,11 @@ describe("sandbox.prewarm & zero-VM workers (E2E with local camelfsd)", () => {
         2,
       ),
     );
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: testConfigPath,
-      dev: { persist: join(tempDir, "wrangler-state"), server: { hostname: "127.0.0.1", port: workerPort }, logLevel: "none" },
+      dev: { persist: join(tempDir, "wrangler-state"), server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
+    workerUrl = (await worker.url).origin;
     await waitForHealth(`${workerUrl}/healthz`);
   });
 

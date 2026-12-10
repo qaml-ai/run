@@ -5,7 +5,6 @@
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -14,21 +13,10 @@ import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-anthropic-list-filters";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 describe("Managed Agents list filters", () => {
   let tempDir: string;
@@ -74,16 +62,9 @@ describe("Managed Agents list filters", () => {
         ],
       }),
     );
-    const workerPort = await getFreePort();
-    worker = await unstable_startWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1", port: workerPort }, logLevel: "none" } });
-    workerUrl = `http://127.0.0.1:${workerPort}`;
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      try {
-        if ((await fetch(`${workerUrl}/healthz`)).ok) break;
-      } catch {}
-      await sleep(50);
-    }
+    worker = await startTestWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" } });
+    workerUrl = (await worker.url).origin;
+    await waitForWorkerHealth(workerUrl);
     const tenant = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "anthropic-list-filters", initialCreditsUsd: 5 });
     tenantKey = tenant.apiKey;
     client = new Anthropic({ baseURL: `${workerUrl}/anthropic`, apiKey: tenantKey, maxRetries: 0 });

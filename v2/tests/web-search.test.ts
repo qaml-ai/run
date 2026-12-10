@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type Server } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,22 +17,12 @@ import {
   webSearch,
   WebSearchError,
 } from "../worker/src/pi/web-search.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-web-search";
 /** The SDK's agent config, plus the server's `keyScope` (not in the SDK's types). */
 type AgentInput = Parameters<CamelRun["agents"]["upsert"]>[1];
 
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 const VAULT_SECRET = "test-vault-secret-web-search-32-bytes!";
 
 type Call = { url: string; method: string; headers: Record<string, string>; body: Record<string, unknown> | null };
@@ -362,19 +351,12 @@ describe("web_search in a run: billed per search at the provider's price", () =>
         ],
       }),
     );
-    const port = await getFreePort();
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none", inspector: false },
+      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none", inspector: false },
     });
-    workerUrl = `http://127.0.0.1:${port}`;
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      try {
-        if ((await fetch(`${workerUrl}/healthz`)).ok) break;
-      } catch {}
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    workerUrl = (await worker.url).origin;
+    await waitForWorkerHealth(workerUrl);
   });
 
   after(async () => {
@@ -383,7 +365,6 @@ describe("web_search in a run: billed per search at the provider's price", () =>
     await new Promise<void>((resolve) => fake?.close(() => resolve()));
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   });
-
 
   async function waitForLedger(apiKey: string, match: (e: { refId: string; amountUsd: number; note: string | null }) => boolean) {
     const deadline = Date.now() + 10_000;

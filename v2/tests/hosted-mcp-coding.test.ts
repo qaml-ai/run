@@ -7,29 +7,17 @@
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-mcp-coding";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
 const PAT = `github_pat_${crypto.randomUUID().replaceAll("-", "")}`;
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task)", () => {
   let tempDir: string;
@@ -101,13 +89,9 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
         { tag: "v3", new_sqlite_classes: ["DurableTaskDO"] },
       ],
     }));
-    const port = await getFreePort();
-    worker = await unstable_startWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none" } });
-    base = `http://127.0.0.1:${port}`;
-    for (let i = 0; i < 150; i++) {
-      if ((await fetch(`${base}/healthz`).catch(() => null))?.ok) break;
-      await new Promise((r) => setTimeout(r, 100));
-    }
+    worker = await startTestWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" } });
+    base = (await worker.url).origin;
+    await waitForWorkerHealth(base);
     const a = await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "mcp-coding", initialCreditsUsd: 5 });
     tenantId = a.tenantId;
     key = a.apiKey;

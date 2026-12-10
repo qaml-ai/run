@@ -5,7 +5,6 @@
  */
 import assert from "node:assert/strict";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +14,7 @@ import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { startFakeCdp, type FakeCdp } from "./helpers/fake-cdp.ts";
 import { FakeBrowser as FakeSessionBrowser, serveFakeBrowser } from "./helpers/fake-browser.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-usage-tool-events";
 const VAULT_SECRET = "test-vault-secret-usage-tool-events-32b";
@@ -22,18 +22,6 @@ const CONTEXT = { org: "org-1", workspace: "ws-1", thread: "thread-1" };
 
 type Delivery = { path: string; headers: IncomingHttpHeaders; body: string; event: { id: string; type: string; data: Record<string, unknown> } };
 const TOOL_EVENT = "usage.tool_recorded";
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 describe("usage.tool_recorded for web searches and browser calls", () => {
   let tempDir: string;
@@ -123,19 +111,12 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
         { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
       ],
     }));
-    const port = await getFreePort();
-    worker = await unstable_startWorker({
+    worker = await startTestWorker({
       config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none", inspector: false },
+      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none", inspector: false },
     });
-    workerUrl = `http://127.0.0.1:${port}`;
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      try {
-        if ((await fetch(`${workerUrl}/healthz`)).ok) break;
-      } catch {}
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    workerUrl = (await worker.url).origin;
+    await waitForWorkerHealth(workerUrl);
     ({ apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "usage-tool-events", initialCreditsUsd: 5 }));
     camel = new CamelRun({ baseUrl: workerUrl, apiKey });
     // Three endpoints: one names the new type, one only usage.recorded, one every event (`*`, the default).
