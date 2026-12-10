@@ -263,6 +263,8 @@ def event_counts(key: str, run_id: str) -> dict | None:
 def finish(result: dict, plan, code: int) -> int:
     if bridge.SEED_RETRIES:
         result["seed_retries"] = bridge.SEED_RETRIES
+    if bridge.WORKFLOW_RETRIES:
+        result["retries"] = bridge.WORKFLOW_RETRIES
     path = OUT / f"{result['task']}.{result['mode']}.json"
     path.write_text(json.dumps(result, indent=2))
     print(json.dumps({k: result.get(k) for k in ("task", "mode", "outcome", "timing_s")}), "->", path)
