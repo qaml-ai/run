@@ -7,6 +7,7 @@
  * - Leader agent builtin tools (`builtins: ["swarm"]`: `map_agents`, `run_agents`, `get_swarm_result`)
  */
 import { apiError } from "../lib/error-codes.ts";
+import type { RunVerifySpec } from "../lib/run-verify.ts";
 import type {
   AgentConfig,
   AgentUpsertInput,
@@ -146,6 +147,11 @@ export interface SwarmWorkerConfig {
   vmIdleTimeoutS?: AgentConfig["vmIdleTimeoutS"] | null;
   vmPrewarm?: AgentConfig["vmPrewarm"] | null;
   history?: { enabled?: boolean } | null;
+  /**
+   * The worker's runs' `verify` step (lib/run-verify.ts): a command run in its sandbox after the agent finishes, whose
+   * result is recorded on the run. Evals use it for `code` graders (evals/graders.ts).
+   */
+  verify?: RunVerifySpec | string | null;
 }
 
 export type SwarmTarget =

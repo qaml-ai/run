@@ -1,0 +1,464 @@
+# Evals and offline A/B tests
+
+An eval set is a named, versioned list of cases. Each case has a prompt and can include an expected answer,
+graders and tags. Edit the set with a PUT. Each content change creates a new version. An eval run records
+the exact version it used.
+
+A variant is the agent config to evaluate. Supply a config inline or copy an existing keyed agent's current
+config and apply overrides. The keyed agent stays unchanged. An eval with one variant reports that variant's
+results. An offline A/B test runs the same cases against two to five variants, with the first as the baseline.
+Each case, variant and trial combination runs in its own ephemeral agent. camelRun runs one swarm per variant
+and deletes the trial agents after grading. The eval results retain a text excerpt and metrics.
+
+## Authentication
+
+Use the base URL `https://run.camelai.com` and the header `Authorization: Bearer <API key>`. All routes are
+tenant-scoped. Use `Content-Type: application/json` for requests with a JSON body.
+
+Set and run reads, including comparisons, require `agent:read`. Creating or deleting a set, starting a run
+and cancelling a run require `agent:run`. A run with a variant copied from an existing agent (`agent`) also requires
+`agent:admin`: it runs that agent's tools and MCP servers, with their credentials, under the settings you give, which
+is the same power as editing or forking the agent. Errors use this shape.
+
+```json
+{
+  "error": {
+    "code": "model_cost_unresolved",
+    "message": "Could not resolve the price of a model."
+  }
+}
+```
+
+## Eval sets
+
+### `PUT /v2/evals/sets/:slug`
+
+Use a slug of 1–100 characters from `[A-Za-z0-9._-]`, starting with a letter or digit. Case IDs must be unique
+within the set and use 1–128 characters from `[A-Za-z0-9_.-]`.
+
+The request requires `cases`. The set can also have a `name`, `description` and `defaults.graders`. Each case
+requires `id` and `input.prompt`, and can include `expected.text`, `expected.output`, `graders` and `tags`.
+When a case supplies `graders`, that list replaces the set's defaults.
+
+```json
+{
+  "name": "Support routing",
+  "defaults": { "graders": [{ "type": "exact", "caseSensitive": false }] },
+  "cases": [
+    {
+      "id": "duplicate-charge",
+      "input": { "prompt": "I was charged twice. Reply with the routing label only." },
+      "expected": { "text": "billing" },
+      "tags": ["billing"]
+    }
+  ]
+}
+```
+
+Returns `201` on creation and `200` on update with an eval set. A PUT with identical content keeps the version.
+
+```json
+{
+  "slug": "support-routing",
+  "name": "Support routing",
+  "description": null,
+  "version": 1,
+  "contentHash": "3e746b36754ff8e43b2d5798ca66d5f2a75dc5b1f4fb933f85da8ecddc77cd80",
+  "defaults": { "graders": [{ "type": "exact", "caseSensitive": false }] },
+  "cases": [
+    {
+      "id": "duplicate-charge",
+      "input": { "prompt": "I was charged twice. Reply with the routing label only." },
+      "expected": { "text": "billing" },
+      "tags": ["billing"]
+    }
+  ],
+  "createdAt": 1796860800000,
+  "updatedAt": 1796860800000
+}
+```
+
+### `GET /v2/evals/sets`
+
+Lists sets with their current version and case count. The request has no body.
+
+```json
+{
+  "sets": [
+    {
+      "slug": "support-routing",
+      "name": "Support routing",
+      "description": null,
+      "version": 1,
+      "caseCount": 1,
+      "createdAt": 1796860800000,
+      "updatedAt": 1796860800000
+    }
+  ]
+}
+```
+
+### `GET /v2/evals/sets/:slug?version=N`
+
+Returns the same eval set JSON as PUT. The request has no body. Omit `version` for the latest version.
+The newest 20 versions stay readable, plus any version a kept run used, so you can run the same cases again.
+
+A `code` grader's `env` values are write-only, like a run's `verify.env`: every read returns `"***"`. A PUT that
+sends `"***"` back keeps the saved value of the same grader (same case, grader id, command and cwd); otherwise it
+fails with `400 redacted_value_unmatched`. So a set read with GET can be sent back with PUT as it is.
+
+### `DELETE /v2/evals/sets/:slug`
+
+Deletes the set. Past runs stay readable, with the set versions they used. The request has no body.
+
+```json
+{ "deleted": true }
+```
+
+## Graders
+
+Each grader requires a `type`. Optional `id` names it in results and uses 1–64 characters from
+`[A-Za-z0-9_.-]`. By default the ID is the type, or `<type>-<n>` when a type repeats.
+`weight` is 0–100 and defaults to 1. `required` defaults to `true`.
+
+| Type | Fields | Check |
+| --- | --- | --- |
+| `exact` | `value?`, `trim?`, `caseSensitive?` | The final text equals `value`. Omit `value` to use `expected.text`. Trims whitespace by default. |
+| `contains` | `value`, `caseSensitive?` | The final text contains `value`. |
+| `not_contains` | `value`, `caseSensitive?` | The final text omits `value`. |
+| `regex` | `pattern`, `flags?` | The final text matches a JavaScript regular expression. Flags can use `gimsuy`. |
+| `json_match` | `path?`, `equals?` | The JSON value at `path` deep-equals `equals`. Use a path like `order.items[0].id` or omit it to compare the whole value. Omit `equals` to use `expected.output` at the same path. |
+| `output_schema` | `schema` | The answer as JSON validates against this JSON Schema. |
+| `code` | `command`, `timeoutSeconds?`, `env?`, `cwd?` | Runs the command as the verify step in the trial's own sandbox after the agent finishes. Exit 0 passes. A final stdout line such as `{"score":0.7}` sets the score. Otherwise it is 1 for a pass and 0 for a fail. Use at most one code grader per case. |
+| `llm` | `rubric`, `judge: { model }`, `passThreshold?` | Uses the same prompt and verdict parser as the in-run outcome grader, plus a score from 0 to 1. Supply an explicit judge model. With `passThreshold` set (0–1), the score must meet or exceed it. Otherwise a `satisfied` verdict passes. |
+
+The JSON graders use the run's structured `output` when present. Otherwise they parse the final text as JSON.
+
+Each grader result has `id`, `type`, `status` (`pass`, `fail` or `error`), `score` (0–1, with 0 on error),
+`required` and `weight`. It can also include an `explanation` and the grader's own `costUsd`.
+A trial passes when every required grader passes. Its score is the weighted mean of all grader scores.
+Any grader error makes the trial `grader_error`, including an error from an optional grader.
+
+## Eval runs
+
+### `POST /v2/evals/runs`
+
+Choose `evalSet` and optionally `version`. The default is the latest version. Supply one to five `variants`.
+Each needs a `name` and either an agent key in `agent` with optional `overrides`, or an inline `config`.
+
+Both `overrides` and `config` accept `model`, `instructions`, `builtins`, `builtinTools`, `skills`,
+`tools`, `mcpServers`, `thinkingLevel`, `network`, `webTools`, `sandbox`, `instanceType`, `keyScope`,
+`language`, `browser` and `search`. These are a subset of the
+[keyed agent config fields](API_V2.md#durable-keyed-agents-v2agents).
+
+```json
+{
+  "evalSet": "support-routing",
+  "version": 1,
+  "variants": [
+    {
+      "name": "baseline",
+      "agent": "support",
+      "overrides": { "model": "openrouter/deepseek/deepseek-v4.1-flash" }
+    }
+  ],
+  "trials": 1,
+  "maxConcurrency": 4,
+  "budget": { "maxSpendUsd": 1 },
+  "trialSpendLimitUsd": 0.25,
+  "trialTimeoutSeconds": 600,
+  "label": "Routing check"
+}
+```
+
+An inline variant uses this shape.
+
+```json
+{
+  "name": "candidate",
+  "config": {
+    "model": "openrouter/deepseek/deepseek-v4.1-flash",
+    "instructions": "Reply with a single routing label.",
+    "builtins": []
+  }
+}
+```
+
+`budget.maxSpendUsd` is required. `trials` defaults to 1 per case and variant. `maxConcurrency` defaults to 4
+trials at once across the run. `trialSpendLimitUsd` defaults to the variant's share of the budget.
+`trialTimeoutSeconds` defaults to 600 seconds. `label` is optional.
+
+Returns `202` with the run view. Use its `id` to poll. This example shows the first fields in that response.
+
+```json
+{
+  "id": "evr_a",
+  "evalSet": "support-routing",
+  "evalSetVersion": 1,
+  "status": "queued",
+  "partial": false
+}
+```
+
+#### Spend limits
+
+Every agent and judge model must have a known price before the run starts. A model without one is refused
+with `model_cost_unresolved` (503) before anything runs; it is never counted as $0. A model whose catalog price
+is zero (an OpenRouter `:free` model) is valid.
+
+The run's budget covers agent runs and LLM judges. When the set has LLM judges, 20% of the budget is held back
+for them (they run after the trials) and the rest is split evenly between variants; without judges, all of it is
+split between variants. Each variant's trials run as one swarm with its share as the swarm's spend limit, and each
+trial's own spend limit defaults to that share (`trialSpendLimitUsd` lowers it). When a variant's spend reaches its
+share, no new trial starts; trials already running finish, so final spend can pass the cap. As for every swarm,
+trials still running are aborted if spend reaches twice the share. The judges get what is left of the whole
+budget after the trials. Once a share or the budget runs out, the run ends `budget_exhausted` with
+`partial: true`; trials that never started are `skipped`, and judges that could not run are grader errors.
+
+### `GET /v2/evals/runs/:id`
+
+Returns the run view, including a page of per-trial results by default (200, in variant, case and trial order;
+`?resultsLimit=` up to 1,000). `resultsNextCursor` is set while more remain: pass it as `?resultsCursor=`. The
+request has no body. Use `?results=false` to omit `results` when polling or reading only aggregate metrics.
+
+```json
+{
+  "id": "evr_a",
+  "evalSet": "support-routing",
+  "evalSetVersion": 1,
+  "status": "completed",
+  "partial": false,
+  "label": "Routing check",
+  "trials": 1,
+  "maxConcurrency": 4,
+  "budget": { "maxSpendUsd": 1 },
+  "spend": { "agentUsd": 0.001, "judgeUsd": 0, "totalUsd": 0.001 },
+  "variants": [
+    {
+      "name": "baseline",
+      "agent": "support",
+      "model": "openrouter/deepseek/deepseek-v4.1-flash",
+      "swarmId": "sw_a"
+    }
+  ],
+  "summary": [
+    {
+      "name": "baseline",
+      "model": "openrouter/deepseek/deepseek-v4.1-flash",
+      "planned": 1,
+      "n": 1,
+      "passed": 1,
+      "failed": 0,
+      "graderErrors": 0,
+      "runErrors": 0,
+      "skipped": 0,
+      "passRate": 1,
+      "meanScore": 1,
+      "costUsd": { "total": 0.001, "mean": 0.001 },
+      "judgeCostUsd": 0,
+      "inputTokens": 320,
+      "outputTokens": 8,
+      "latencyMs": { "p50": 980, "p90": 980 }
+    }
+  ],
+  "comparison": null,
+  "results": [
+    {
+      "variant": "baseline",
+      "caseId": "duplicate-charge",
+      "trial": 1,
+      "status": "pass",
+      "score": 1,
+      "graders": [
+        { "id": "exact", "type": "exact", "status": "pass", "score": 1, "required": true, "weight": 1 }
+      ],
+      "outputExcerpt": "billing",
+      "metrics": { "durationMs": 980, "costUsd": 0.001, "inputTokens": 320, "outputTokens": 8, "cacheReadTokens": 0 },
+      "runRef": { "agentId": "agt_a", "agentKey": "eval-a", "runId": "run_a" }
+    }
+  ],
+  "error": null,
+  "createdAt": 1796860801000,
+  "endedAt": 1796860801980
+}
+```
+
+`planned` counts cases times trials per variant. `n` counts trials graded `pass` or `fail`. Pass rate is
+`passed / n` and mean score is over those same trials. Both are `null` when `n` is zero. `costUsd` is
+agent spend, with the mean over trials that ran. `judgeCostUsd` reports LLM judge spend separately.
+`latencyMs` reports p50 and p90 of trial duration in milliseconds.
+
+Each trial result's `score` is `null` unless the trial passed or failed. `outputExcerpt` contains up to the
+first 2,000 characters of final text. `runRef` identifies the trial run when available. Trial transcripts
+are deleted with the ephemeral agents. A failed trial can include `error: { code, message }`.
+
+### `GET /v2/evals/runs?evalSet=<slug>&limit=&cursor=`
+
+Lists runs newest first. Use `evalSet` to filter history by set, `limit` to choose a page size, and the
+returned `nextCursor` as `cursor` to fetch the next page. The request has no body. Each entry is the run
+view with `results` omitted. An empty page looks like this.
+
+```json
+{ "runs": [], "nextCursor": null }
+```
+
+### `GET /v2/evals/runs/:id/comparison`
+
+Returns the comparison for the variants of one run, with the run's `runId`, `status` and `summary`. The request
+has no body. A one-variant run has `comparison: null` in the run view, and this route returns
+`409 eval_comparison_unavailable` for it and for a run that has not ended yet.
+
+```json
+{
+  "baseline": "baseline",
+  "deltas": [
+    {
+      "variant": "candidate",
+      "baseline": "baseline",
+      "passRate": 1,
+      "meanScore": 1,
+      "costUsdMean": 0.001,
+      "latencyP50Ms": -120,
+      "latencyP90Ms": -120
+    }
+  ],
+  "disagreements": [
+    {
+      "caseId": "duplicate-charge",
+      "variants": {
+        "baseline": { "passRate": 0, "meanScore": 0, "statuses": ["fail"] },
+        "candidate": { "passRate": 1, "meanScore": 1, "statuses": ["pass"] }
+      }
+    }
+  ],
+  "ungradedCases": []
+}
+```
+
+The deltas subtract the baseline metric from the variant's metric. A pass rate delta of `0.1` means 10
+percentage points. A disagreement is a case with different pass rates across variants that each have at
+least one graded trial of that case. `ungradedCases` lists cases where at least one variant has no graded trial.
+
+### `POST /v2/evals/runs/:id/cancel`
+
+Cancels the run and keeps finished trials. The request has no body. The response is the run view with
+`cancelling: true` while running swarms stop and finished trials are graded; the status becomes `cancelled`
+(with `endedAt`) once that is done. A run that has already ended is returned as it is.
+
+```json
+{ "id": "evr_a", "status": "running", "cancelling": true }
+```
+
+### `POST /v2/evals/compare`
+
+Compares one variant from each of two runs on the same eval set version. List the baseline run first.
+Omit `variants` to use the first variant of each run, or supply two names in the same order as `runs`.
+
+```json
+{ "runs": ["evr_a", "evr_b"], "variants": ["baseline", "candidate"] }
+```
+
+Returns the same comparison JSON as the within-run comparison. Variant labels use `<runId>:<variant>`.
+Runs on different versions return `409 eval_set_version_mismatch`.
+
+```json
+{
+  "baseline": "evr_a:baseline",
+  "deltas": [
+    {
+      "variant": "evr_b:candidate",
+      "baseline": "evr_a:baseline",
+      "passRate": 0,
+      "meanScore": 0,
+      "costUsdMean": -0.0002,
+      "latencyP50Ms": -120,
+      "latencyP90Ms": -120
+    }
+  ],
+  "disagreements": [],
+  "ungradedCases": []
+}
+```
+
+### Statuses
+
+| Run status | Meaning |
+| --- | --- |
+| `queued` | Waiting to start. |
+| `running` | The eval is in progress. |
+| `completed` | The eval finished. Individual trials can pass or fail their checks. |
+| `completed_with_errors` | The eval finished with trial or grader errors. |
+| `budget_exhausted` | The run reached its spend cap. The view has `partial: true`. |
+| `cancelled` | The run was cancelled. Finished trials stay readable. |
+| `failed` | The eval run itself failed. See the run's `error`. |
+
+All statuses except `queued` and `running` are terminal.
+
+| Trial status | Meaning |
+| --- | --- |
+| `pass` | Every required grader passed. |
+| `fail` | A required grader failed. |
+| `grader_error` | A grader could not grade the answer. |
+| `run_error` | The agent run failed or timed out. |
+| `skipped` | The trial never ran because the budget was reached or the run was cancelled. |
+
+## Limits
+
+| Limit | Reason |
+| --- | --- |
+| 200 cases per set | Each variant uses a swarm with one item per case and trial. A swarm holds up to 2,000 items. |
+| 10 trials per case and variant | Repeats measure variation in agent runs. Beyond 10, cost grows faster than the additional signal. |
+| 5 variants per run | Enough for an A/B/n comparison; more variants split the budget and concurrency too thin. |
+| 2,000 trials per run (cases × trials × variants) | A swarm holds at most 2,000 items, and a run's results are aggregated in one Durable Object. Split a bigger study into several runs. |
+| 2,000 LLM judgements per run (trials × `llm` graders) | Judges run in swarms of 100; the same bound keeps a run's grading in one object's memory. |
+| 200 eval sets per account, 200 finished runs kept | Older finished runs and their results are deleted when a new run finishes. |
+| `trialSpendLimitUsd` at most a variant's budget share | A trial cannot spend more than its variant may. |
+| 64 KiB per case as JSON | Larger fixtures belong in workspace files. |
+| 20 graders per case | Split cases that need more than 20 checks on one answer. |
+| 100 concurrent trials | Matches the swarm concurrency cap. |
+| 60,000 answer characters for the LLM judge | Bounds how much of the final answer goes into the judge prompt. |
+| 2,000 characters per output excerpt | Stores the start of the final text in the trial result. |
+
+## Run a two-model A/B test with curl
+
+From the repository root, run these commands in Bash with curl and jq. Set `CAMELRUN_API_KEY` to a tenant API
+key with both scopes. This uploads three support cases covering a duplicate charge, an order lookup and an
+account-access request. The run compares Muse Ember against DeepSeek V4.1 Flash, with two trials per case
+and variant. The account-access case also uses DeepSeek V4.1 Flash as its LLM judge.
+The request bodies are in [the example directory](../../examples/evals/README.md).
+
+```bash
+base="${CAMELRUN_URL:-https://run.camelai.com}"
+auth="Authorization: Bearer ${CAMELRUN_API_KEY:?Set CAMELRUN_API_KEY}"
+json="Content-Type: application/json"
+
+# Create the set or update it if it already exists.
+set_view=$(curl -fsS -X PUT -H "$auth" -H "$json" \
+  --data-binary @examples/evals/support-triage.set.json \
+  "${base%/}/v2/evals/sets/support-triage") || exit 1
+version=$(jq -er '.version' <<< "$set_view") || exit 1
+
+# Use that exact version and start a run with a $1 budget.
+run_body=$(jq --argjson version "$version" '. + {version: $version}' examples/evals/ab-run.json) || exit 1
+run=$(curl -fsS -X POST -H "$auth" -H "$json" --data-binary "$run_body" \
+  "${base%/}/v2/evals/runs") || exit 1
+run_id=$(jq -er '.id' <<< "$run") || exit 1
+
+# Poll the run without downloading per-trial results each time.
+while jq -e '.status == "queued" or .status == "running"' >/dev/null <<< "$run"; do
+  sleep 2
+  run=$(curl -fsS -H "$auth" "${base%/}/v2/evals/runs/$run_id?results=false") || exit 1
+done
+jq '{id, status, partial, spend, summary, error}' <<< "$run"
+
+# Read baseline deltas, case disagreements and cases left ungraded.
+comparison=$(curl -fsS -H "$auth" "${base%/}/v2/evals/runs/$run_id/comparison") || exit 1
+jq . <<< "$comparison"
+```
+
+## Follow-ups
+
+Config versions, online traffic splitting, the optimizer, the self-improving loop, confidence intervals and
+judge agreement are follow-ups. Promptfoo and JSONL import, creating cases from runs, trajectory, file and
+budget graders, human labels, per-case workspace seeds, Hosted MCP tools, CLI commands, console UI, SSE
+progress and eval-agent transcript retention are also follow-ups.
