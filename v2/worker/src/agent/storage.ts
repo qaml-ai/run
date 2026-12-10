@@ -392,6 +392,22 @@ export function ensureSql(t: Agent): void {
   t.ctx.storage.sql.exec(RUN_REPORT_SCHEMA);
   t.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
   t.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
+  // Close any orphaned open rows from the retired #1820 async_tool_calls path on pre-existing DOs.
+  if (
+    t.ctx.storage.sql
+      .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'async_tool_calls' LIMIT 1`)
+      .toArray().length > 0
+  ) {
+    t.ctx.storage.sql.exec(
+      `UPDATE async_tool_calls
+          SET status = 'delivered',
+              closed_by = 'interrupt',
+              result_json = '{"answer":{"is_error":true,"error":"This tool call was stopped before it finished. Its outcome is unknown."}}',
+              updated_at = ?1
+        WHERE status = 'open'`,
+      Date.now(),
+    );
+  }
   // Standalone workflow tool calls (`task_id = 0`) live in isolate memory: clear rows left by a prior isolate
   // and revert any pi-task slot promotions interrupted mid-delivery.
   t.ctx.storage.sql.exec(`DELETE FROM delegate_slots WHERE task_id = 0`);

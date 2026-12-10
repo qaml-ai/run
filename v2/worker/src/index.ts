@@ -46,7 +46,7 @@ import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
 import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, normalizeSandboxInput, resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerSwarmRoutes } from "./swarm/routes.ts";
-import { registerWorkflowRoutes } from "./workflow-routes.ts";
+import { newRpc, registerWorkflowRoutes } from "./workflow-routes.ts";
 import { workflowBudgetRequired } from "./lib/workflow-host.ts";
 import { workflowRunnerAuth } from "./swarm/workflow-step.ts";
 import { registerEvalRoutes } from "./evals/routes.ts";
@@ -287,17 +287,6 @@ app.onError((err) => {
 app.notFound((c) => {
   return errorResponse(404, "not_found", `Route not found: ${c.req.method} ${c.req.path}`);
 });
-
-async function newRpc<T>(method: string, call: () => T | Promise<T>): Promise<Awaited<T>> {
-  try {
-    return await call();
-  } catch (err) {
-    if (isMissingRpcMethod(err, method)) {
-      throw new ApiError(503, "do_update_pending", "This agent is still running the previous release; retry in a minute");
-    }
-    throw err;
-  }
-}
 
 function requireAdmin(c: Context<{ Bindings: Env }>) {
   if (!verifyAdminHeader(c.env, c.req.raw)) {
@@ -2545,13 +2534,11 @@ app.post("/v2/agents/:idOrKey/inputs/:inputId", agentRoute("input", async (c, { 
   } catch (err) {
     if (extractApiError(err)?.code !== "input_not_found") throw err;
     try {
-      return c.json(
-        await newRpc("respondToWorkflowWait", () =>
-          stub.respondToWorkflowWait(inputId, body, auth.kind === "tenant"),
-        ),
-      );
+      return c.json(await stub.respondToWorkflowWait(inputId, body, auth.kind === "tenant"));
     } catch (waitErr) {
-      if (extractApiError(waitErr)?.code === "workflow_wait_not_found") throw err;
+      if (isMissingRpcMethod(waitErr, "respondToWorkflowWait") || extractApiError(waitErr)?.code === "workflow_wait_not_found") {
+        throw err;
+      }
       throw waitErr;
     }
   }
@@ -2657,8 +2644,15 @@ app.post("/v2/agents/:idOrKey/workflows", agentRoute("run", async (c, { auth, st
       throw new ApiError(400, "invalid_request", "`actor` must be a non-empty string of at most 200 characters");
     }
   }
-  // `runnerAuth` is the caller's, never the body's (wf.run({ definition }) credential check, swarm/workflow-step.ts).
-  const out = await stub.runWorkflow({ ...body, runnerAuth: workflowRunnerAuth(auth) });
+  // Strip internal/host-only fields from client request bodies (`runnerAuth` is always minted server-side).
+  const {
+    allowInteractivePark: _stripAllow,
+    codeHash: _stripCodeHash,
+    preludeHash: _stripPreludeHash,
+    runnerAuth: _stripRunnerAuth,
+    ...safeBody
+  } = body as Record<string, unknown>;
+  const out = await stub.runWorkflow({ ...(safeBody as typeof body), runnerAuth: workflowRunnerAuth(auth) });
   // `wait: false` answers `202` with the `running` / `parked` / `idle` record; read it with GET .../workflows/:workflowId.
   const statusCode =
     out.status === "running" || out.status === "idle" || out.status === "parked"

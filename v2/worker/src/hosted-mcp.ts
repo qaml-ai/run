@@ -1763,24 +1763,19 @@ function createTenantMcpServer(
       }
       const followMs = resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS);
       const answerPayload = pickDefined({ approved: resolvedApproved, answer: resolvedAnswer, wait: false, message, actor });
+      const trustedResponder = actor !== undefined ? auth.kind === "tenant" : true;
       // Answer without waiting in the agent, then follow the resumed run or workflow here under the same 45 s cap as send_message.
       try {
-        const run = await stub.respondToInput(
-          resolvedInputId, answerPayload, actor !== undefined ? auth.kind === "tenant" : true,
-        );
+        const run = await stub.respondToInput(resolvedInputId, answerPayload, trustedResponder);
         return followAndSummarizeRun(stub, entry, run, followMs, extra);
       } catch (err) {
         if (extractApiError(err)?.code !== "input_not_found") throw err;
         let waitRes: Awaited<ReturnType<typeof stub.respondToWorkflowWait>>;
         try {
-          waitRes = await stub.respondToWorkflowWait(
-            resolvedInputId,
-            answerPayload,
-            auth.kind === "tenant",
-          );
+          waitRes = await stub.respondToWorkflowWait(resolvedInputId, answerPayload, trustedResponder);
         } catch (waitErr) {
           if (isMissingRpcMethod(waitErr, "respondToWorkflowWait")) {
-            throw new ApiError(503, "do_update_pending", "This agent is still running the previous release; retry in a minute");
+            throw err;
           }
           if (extractApiError(waitErr)?.code === "workflow_wait_not_found") throw err;
           throw waitErr;
