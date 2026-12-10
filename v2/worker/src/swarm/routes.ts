@@ -9,7 +9,7 @@ import { getAgentStub } from "../agent/shared.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import type { AuthContext, Env } from "../types.ts";
-import { callSwarmRpc, cancelSwarmFor, createSwarm } from "./service.ts";
+import { callSwarmRpc, cancelSwarmFor, createSwarm, deleteSwarmFor, listSwarmsFor } from "./service.ts";
 import {
   SWARM_MAX_REQUEST_BYTES,
   SWARM_PAGE_DEFAULT_LIMIT,
@@ -88,15 +88,8 @@ export function registerSwarmRoutes(
     "/v2/swarms",
     tenantRoute("agent:read", async (c, auth) => {
       const limit = parseIntQuery(c.req.query("limit"), "limit");
-      if (limit !== undefined && (limit < 1 || limit > 100)) {
-        throw apiError("invalid_request", "`limit` must be an integer between 1 and 100");
-      }
       const status = c.req.query("status")?.trim() || null;
-      if (status && !["running", "completed", "failed", "cancelled"].includes(status)) {
-        throw apiError("invalid_request", `Invalid swarm status filter '${status}'`);
-      }
-      const tenant = getTenantStub(c.env, auth.tenantId);
-      const swarms = await callSwarmRpc("listSwarms", () => tenant.listSwarms({ limit, status }));
+      const swarms = await listSwarmsFor(c.env, auth.tenantId, { limit, status });
       return c.json({ swarms });
     }),
   );
@@ -157,23 +150,8 @@ export function registerSwarmRoutes(
 
   app.delete(
     "/v2/swarms/:swarmId",
-    tenantRoute("agent:run", async (c, auth) => {
-      const swarmId = c.req.param("swarmId") ?? "";
-      const tenant = getTenantStub(c.env, auth.tenantId);
-      const idx = await callSwarmRpc("getSwarmIndex", () => tenant.getSwarmIndex(swarmId));
-      if (!idx) throw apiError("swarm_not_found", `Swarm '${swarmId}' not found`);
-
-      const swarmStub = getAgentStub(c.env, swarmDoName(auth.tenantId, swarmId));
-      const notFound = (err: unknown) => {
-        if (err && typeof err === "object" && "code" in err && (err as { code?: string }).code === "swarm_not_found") return;
-        throw err;
-      };
-      // Stop it, unindex it, then drop its tables: an idempotent retry in between finds no index row and creates a new
-      // swarm with every check, never a swarm under this id that the index no longer lists (and cancel_all cannot see).
-      await callSwarmRpc("cancelSwarm", () => swarmStub.cancelSwarm(auth.tenantId)).catch(notFound);
-      await callSwarmRpc("deleteSwarmIndex", () => tenant.deleteSwarmIndex(swarmId));
-      await callSwarmRpc("deleteSwarm", () => swarmStub.deleteSwarm(auth.tenantId)).catch(notFound);
-      return c.json({ deleted: true, id: swarmId });
-    }),
+    tenantRoute("agent:run", async (c, auth) =>
+      c.json(await deleteSwarmFor(c.env, auth.tenantId, c.req.param("swarmId") ?? "")),
+    ),
   );
 }

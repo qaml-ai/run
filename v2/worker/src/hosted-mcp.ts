@@ -12,6 +12,7 @@ import { followSwarmTask, registerSwarmTools, SWARM_MCP_INSTRUCTIONS } from "./h
 import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
 import { EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
 import { registerMemoryTools } from "./hosted-mcp-memory.ts";
+import { registerReposSwarmsAgentTools } from "./hosted-mcp-repos.ts";
 import { errorGuidance } from "./lib/mcp-errors.ts";
 import { assertMcpCodingFieldsSupported, CODING_MCP_INSTRUCTIONS, codingAgentFieldsSchema, prepareMcpCodingFields, registerCodingTools, type McpCodingFields } from "./hosted-mcp-coding.ts";
 import type { AgentDO } from "./agent-do.ts";
@@ -1605,8 +1606,10 @@ export function createTenantMcpServer(
 
   registerAgent("delete_agent", "Delete agent",
     'Permanently delete an agent, stopping any active run and purging its history. Confirm before deleting. The deletion finishes in the background: the result\'s status is "deleting" until then, and statusUrl reports it.',
-    {}, destructiveAnn, async (_args, { entry }) => ({
-      ...(await startAgentDeletion(env, { tenantId, agentId: entry.id })),
+    {
+      keepRepo: z.boolean().optional().describe("Keep the repository provisioned for this agent instead of deleting it (default false)"),
+    }, destructiveAnn, async ({ keepRepo }, { entry }) => ({
+      ...(await startAgentDeletion(env, { tenantId, agentId: entry.id, keepRepo })),
       id: entry.id, key: entry.key,
     }), "agent:admin");
 
@@ -1684,13 +1687,26 @@ export function createTenantMcpServer(
   // ---- Evals and A/B tests (hosted-mcp-evals.ts) ----
   registerEvalTools({ env, auth, register: register as never });
 
+  // ---- CamelFS repos, swarm list/delete, and agent maintenance (hosted-mcp-repos.ts) ----
+  registerReposSwarmsAgentTools({ env, auth, tenantStub, cfs, register: register as never });
+
   registerAgent("get_history", "Get agent history",
     "Read an agent's conversation messages (role, text, tool calls, tool results).",
     {
       limit: z.number().int().min(1).max(500).optional().describe("Maximum messages to return (default 50)"),
       after: z.number().int().min(0).optional().describe("Return messages after this sequence number"),
-    }, readAnn, async ({ limit, after }, { entry, stub }) => {
-      const page = await stub.getHistory({ after: after ?? 0, limit: limit ?? 50 });
+      before: z.union([z.literal("latest"), z.number().int().min(1)]).optional()
+        .describe("Return messages before this sequence number, or 'latest' for the most recent page (cannot be combined with after)"),
+    }, readAnn, async ({ limit, after, before }, { entry, stub }) => {
+      if (before !== undefined && after !== undefined) {
+        throw new ApiError(400, "invalid_request", "Use either after or before, where before is a positive sequence or latest");
+      }
+      const resolvedBefore = before === "latest" ? Number.MAX_SAFE_INTEGER : before;
+      const page = await stub.getHistory({
+        after: after ?? 0,
+        limit: limit ?? 50,
+        ...(resolvedBefore !== undefined ? { before: resolvedBefore } : {}),
+      });
       return pickDefined({
         agentId: entry.id, agentKey: entry.key, nextAfter: page.nextAfter, nextBefore: page.nextBefore,
         compaction: page.compaction || undefined, messages: page.messages.map(flattenHistoryMessage),
@@ -1779,9 +1795,12 @@ export function createTenantMcpServer(
 
   registerAgent("abort_agent", "Abort agent run",
     "Abort an agent's running turn (and optionally its queued runs). History is kept.",
-    { keepQueued: z.boolean().optional().describe("Keep queued runs instead of cancelling them") },
-    destructiveAnn, async ({ keepQueued }, { entry, stub }) => ({
-      agentId: entry.id, agentKey: entry.key, ...(await stub.abortRuns({ keepQueued })),
+    {
+      keepQueued: z.boolean().optional().describe("Keep queued runs instead of cancelling them"),
+      supersedeInputs: z.boolean().optional().describe("Also supersede pending human inputs waiting on this agent"),
+    },
+    destructiveAnn, async ({ keepQueued, supersedeInputs }, { entry, stub }) => ({
+      agentId: entry.id, agentKey: entry.key, ...(await stub.abortRuns(pickDefined({ keepQueued, supersedeInputs }))),
     }), "agent:run");
 
   // ---- Schedules ----

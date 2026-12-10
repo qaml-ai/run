@@ -1,6 +1,8 @@
 import { getAgentStub } from "./agent/shared.ts";
 import { randomId } from "./crypto.ts";
+import { restoreVerifySpec, verifyHasRedactedValue } from "./lib/redact.ts";
 import { logEvent, withTimeout } from "./lib/reliable.ts";
+import { normalizeRunVerify } from "./lib/run-verify.ts";
 import { DEFAULT_MODEL_ID } from "./model-ids.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type RunRecord, type StartRunHints, type StartRunInput } from "./types.ts";
@@ -149,4 +151,39 @@ export async function startPreparedRun(
     }
     throw err;
   }
+}
+
+/**
+ * Validates and starts a run on `idOrKey` using resolved `RunCredentials` (shared by `POST /v2/agents/:idOrKey/runs`
+ * and Hosted MCP). Restores any redacted `verify` env placeholders from the agent's saved default verify spec.
+ */
+export async function startAgentRun(
+  env: Env,
+  ctx: Pick<ExecutionContext, "waitUntil">,
+  creds: RunCredentials,
+  idOrKey: string,
+  body: StartRunInput,
+): Promise<RunRecord> {
+  if (body.admission !== undefined && body.admission !== "reject" && body.admission !== "queue") {
+    throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
+  }
+  if (body.actor !== undefined && creds.kind !== "tenant") {
+    throw new ApiError(403, "forbidden", "A tenant credential is required to set the run actor");
+  }
+  if (body.keyScope !== undefined && creds.kind !== "tenant") {
+    throw new ApiError(403, "forbidden", "A tenant credential is required to override keyScope");
+  }
+  const preacquireRunId = body.whileRunning !== "steer" ? randomId("run", 8) : undefined;
+  const prep = await prepareCredsRun(env, creds, idOrKey, body, preacquireRunId);
+  return startPreparedRun(env, ctx, creds.tenantId, prep, preacquireRunId, async (stub, hints) => {
+    let runBody = body;
+    if (body.verify !== undefined) {
+      const normalized = normalizeRunVerify(body.verify);
+      if (normalized && body.whileRunning !== "steer" && verifyHasRedactedValue(normalized)) {
+        const current = await stub.getState();
+        runBody = { ...body, verify: restoreVerifySpec(normalized, [current.verify], { requireSameCommandAndCwd: true }) };
+      }
+    }
+    return stub.startRun(runBody, hints);
+  });
 }
