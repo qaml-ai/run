@@ -257,3 +257,99 @@ export function stillRunningFields(agentKey: string, runId: string, waitedMs: nu
     hint: `Still running. Call get_run (agent, runId, cursor, waitSeconds up to ${MAX_WAIT_SECONDS}) or task_status (taskId, cursor) to keep waiting; each call returns within ${MAX_WAIT_SECONDS} s.`,
   };
 }
+
+/**
+ * Hard cap on one run reply (get_run, task_status, send_message, start_agent, answer_input, delegate_task), measured
+ * as pretty-printed JSON, the form Hosted MCP sends (compact JSON is smaller). Our reason: in our dogfood trial a
+ * task_status reply reached 100 KB (Claude Code) and 381 KB (Gemini), and Claude Code cut it at about 88-100 KB (its
+ * MCP output limit, about 25k tokens), losing the cursor. 40 KB is under half of that, so a client with a smaller
+ * limit still gets the whole reply, and it still carries a full page of events (MAX_POLL_EVENT_BYTES, 20 KB).
+ */
+export const MAX_RUN_REPLY_BYTES = 40_000;
+/** A run error's message is cut to this many characters (an error is kept, never dropped, so it must stay small). */
+const MAX_REPLY_ERROR_TEXT = 2_000;
+/** A string trimmed below this many characters is dropped instead: a stub of it says nothing. */
+const MIN_KEPT_TEXT = 200;
+
+/**
+ * Small, fixed-size fields, serialized first and never trimmed: what a client needs to keep polling, even if it
+ * truncates the reply itself.
+ */
+const RUN_REPLY_HEAD = [
+  "taskId", "status", "cursor", "moreEvents", "nextPollSeconds", "agentId", "agentKey", "runId", "usage", "error",
+  "filesChangedCount", "filesChangedHidden", "filesChangedTruncated", "truncated", "hint", "note",
+];
+/** Where a trimmed field can be read in full. */
+const RUN_REPLY_REST: Record<string, string> = {
+  filesChanged: "every change is in the agent's workspace (list_files, or git status in its repository)",
+  toolCalls: "get_history lists every tool call",
+  output: "GET /v2/agents/<agent>/runs/<runId> returns the full output",
+  text: "get_history, or GET /v2/agents/<agent>/runs/<runId>, returns the full reply",
+  inputs: "list_inputs lists every pending input",
+  newEvents: "poll again with the returned cursor for the rest",
+};
+
+const prettyBytes = (value: unknown) => utf8.encode(JSON.stringify(value, null, 2)).byteLength;
+
+/**
+ * Bounds a run reply to `maxBytes` of pretty-printed JSON. The fixed fields (RUN_REPLY_HEAD: task id, status, cursor,
+ * usage, counts) come first in key order, so a client that cuts a reply still has them; the variable fields (reply
+ * text, structured output, tool calls, file list, pending inputs, anything else) follow, and while the reply is too
+ * large the largest of them is halved (strings, lists) or dropped (anything else). Each shortened field gets a line in
+ * `truncated` saying what was kept and where to read the rest. newEvents is shortened only after every other variable
+ * field is gone, keeps at least one event, and moves the cursor back to the last event kept, so the next poll repeats
+ * nothing and skips nothing. A reply that already fits keeps every value as it was (only the key order changes).
+ */
+export function boundRunReply(reply: Record<string, unknown>, maxBytes = MAX_RUN_REPLY_BYTES): Record<string, unknown> {
+  const head: Record<string, unknown> = {};
+  const body: Record<string, unknown> = {};
+  for (const key of RUN_REPLY_HEAD) if (reply[key] !== undefined) head[key] = reply[key];
+  for (const [key, value] of Object.entries(reply)) if (!(key in head) && value !== undefined) body[key] = value;
+  const err = head.error as { message?: unknown } | null | undefined;
+  if (err && typeof err === "object" && typeof err.message === "string" && err.message.length > MAX_REPLY_ERROR_TEXT) {
+    head.error = { ...err, message: `${headOf(err.message, MAX_REPLY_ERROR_TEXT - 1)}…` };
+  }
+  const notes: Record<string, string> = { ...(head.truncated as Record<string, string> | undefined) };
+  const assemble = () => {
+    const out: Record<string, unknown> = {};
+    for (const key of RUN_REPLY_HEAD) {
+      if (key === "truncated") {
+        if (Object.keys(notes).length) out.truncated = notes;
+      } else if (head[key] !== undefined) {
+        out[key] = head[key];
+      }
+    }
+    return Object.assign(out, body);
+  };
+  const original: Record<string, number> = {};
+  while (prettyBytes(assemble()) > maxBytes) {
+    const others = Object.keys(body).filter((k) => k !== "newEvents");
+    const key = others.length
+      ? others.reduce((a, b) => (prettyBytes(body[b]) > prettyBytes(body[a]) ? b : a))
+      : "newEvents";
+    const value = body[key];
+    const rest = RUN_REPLY_REST[key] ?? "not shown here";
+    if (key === "newEvents") {
+      if (!Array.isArray(value) || value.length <= 1) break; // Head and one event: always well under any cap we set.
+      original[key] ??= value.length;
+      const kept = value.slice(0, Math.ceil(value.length / 2)) as CompactEvent[];
+      body[key] = kept;
+      head.cursor = kept[kept.length - 1].seq;
+      head.moreEvents = true;
+      notes[key] = `kept ${kept.length} of ${original[key]} events; ${rest}`;
+    } else if (typeof value === "string" && value.length >= MIN_KEPT_TEXT * 2) {
+      original[key] ??= value.length;
+      body[key] = `${headOf(value, Math.floor(value.length / 2))}…`;
+      notes[key] = `kept the first ${(body[key] as string).length - 1} of ${original[key]} characters; ${rest}`;
+    } else if (Array.isArray(value) && value.length > 1) {
+      original[key] ??= value.length;
+      body[key] = value.slice(0, Math.floor(value.length / 2));
+      notes[key] = `kept the first ${(body[key] as unknown[]).length} of ${original[key]}; ${rest}`;
+    } else {
+      delete body[key];
+      notes[key] = `left out (too large for one reply); ${rest}`;
+    }
+    if (key === "filesChanged") head.filesChangedTruncated = true;
+  }
+  return assemble();
+}

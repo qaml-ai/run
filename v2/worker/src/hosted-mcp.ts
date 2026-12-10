@@ -22,6 +22,7 @@ import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultKeys } from "./cr
 import { resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
+import { boundFilesChanged } from "./lib/files-changed.ts";
 import { DeadlineError, readStreamBounded, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
 import { listV2ModelsPage, MODELS_PAGE_DEFAULT, MODELS_PAGE_MAX } from "./models.ts";
 import {
@@ -35,7 +36,7 @@ import {
 import { DEFAULT_MODEL_ID } from "./model-ids.ts";
 import {
   DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS, TASK_STATUS_DEFAULT_WAIT_SECONDS, eventCursorSchema, isRunInFlight, parseTaskId, refuseWorkflowHandle,
-  readRunEvents, resolveWaitMs, runTaskId, stillRunningFields, waitSecondsSchema,
+  boundRunReply, readRunEvents, resolveWaitMs, runTaskId, stillRunningFields, waitSecondsSchema,
 } from "./run-poll.ts";
 import { getSkillStore, normalizeSkillSelectors } from "./skills.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
@@ -253,7 +254,9 @@ Most tools accept either an agent's key or its ID (agt_...).`,
   Created/updated by durable key. Use configure_agent to patch model, instructions, spendLimitUsd, compactThresholdTokens, skills, repoId, or branch without losing history.
 - Runs & Human Inputs (send_message, get_run, task_status, get_history, list_inputs, answer_input, abort_agent):
   Waits (send_message, start_agent, answer_input, get_run, task_status) are capped at 45 s; a run still going returns
-  status "running" with taskId and cursor: poll task_status.
+  status "running" with taskId and cursor: poll task_status. A run reply is at most 40 KB with taskId, status and
+  cursor first; filesChanged lists at most 50 paths (caches such as node_modules left out, filesChangedCount counts
+  all), and anything shortened is named in truncated with where to read the rest.
   If a run returns status "input_required", inspect pending inputs via list_inputs and resume with answer_input.`,
 
   schedules: `# Agent Schedules
@@ -878,12 +881,13 @@ export async function followAndSummarizeRun(
       throw err;
     });
   }
-  return {
+  // Bounded in one place (run-poll.ts boundRunReply): task id, status and cursor first, the reply at most 40 KB.
+  return boundRunReply({
     ...summarizeRun(agent, current),
     taskId: runTaskId(agent.key, current.id),
     ...pickDefined(events),
     ...(isRunInFlight(current.status) ? stillRunningFields(agent.key, current.id, waitMs) : {}),
-  };
+  });
 }
 
 /** Opens the agent event socket within `ms`, else follows by polling (a socket that opens late is closed). */
@@ -909,7 +913,7 @@ function summarizeRun(agent: { id: string; key: string }, run: RunRecord): Recor
     output: run.output ?? undefined,
     usage: run.usage,
     toolCalls: run.toolCalls?.length ? run.toolCalls : undefined,
-    filesChanged: run.filesChanged?.length ? run.filesChanged : undefined,
+    ...(run.filesChanged?.length ? boundFilesChanged(run.filesChanged) : {}),
     inputs: pendingInputs.length ? pendingInputs : undefined,
     error: run.error ?? undefined,
   });
@@ -1608,7 +1612,7 @@ function createTenantMcpServer(
     }, "agent:run");
 
   registerAgent("get_run", "Get agent run",
-    `Fetch a run's status, reply text, structured output, usage, pending inputs, or error. To follow a run in progress (after send_message with wait: false, or a status running result), long-poll: pass waitSeconds (max ${MAX_WAIT_SECONDS}) and the cursor from the last result; each call returns newEvents since the cursor (type, seq, tool name or short text) and the next cursor, and returns status running at the deadline. Repeat until status is completed, failed, cancelled or input_required.`,
+    `Fetch a run's status, reply text, structured output, usage, pending inputs, or error. To follow a run in progress (after send_message with wait: false, or a status running result), long-poll: pass waitSeconds (max ${MAX_WAIT_SECONDS}) and the cursor from the last result; each call returns newEvents since the cursor (type, seq, tool name or short text) and the next cursor, and returns status running at the deadline. Repeat until status is completed, failed, cancelled or input_required. The reply is at most 40 KB (taskId, status and cursor first; filesChanged at most 50 paths, caches left out; a shortened field is named in truncated).`,
     {
       runId: z.string().min(1).optional().describe("Run ID (run_...)"),
       requestId: z.string().min(1).optional().describe("Idempotency key / requestId (alternative to runId)"),
@@ -1625,7 +1629,7 @@ function createTenantMcpServer(
     }, "agent:read");
 
   register("task_status", "Task status",
-    `Status of a task by its taskId: run:<agentKey>:<runId> (send_message, start_agent, get_run, delegate_task) or swarm:<id> (fan_out). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}). A run returns status, the reply when settled, newEvents since cursor and the next cursor. A swarm returns state, progress { done, total, completed, failed, costUsd }, newItems (index, status, short summary, cost) settled since cursor and the next cursor. Status running is normal: call again with the returned cursor until the task is completed, failed, cancelled or input_required.`,
+    `Status of a task by its taskId: run:<agentKey>:<runId> (send_message, start_agent, get_run, delegate_task) or swarm:<id> (fan_out). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}). A run returns status, the reply when settled, newEvents since cursor and the next cursor. A swarm returns state, progress { done, total, completed, failed, costUsd }, newItems (index, status, short summary, cost) settled since cursor and the next cursor. Status running is normal: call again with the returned cursor until the task is completed, failed, cancelled or input_required. A run reply is at most 40 KB, taskId, status and cursor first; a shortened field is named in truncated.`,
     {
       taskId: z.string().min(1).max(300).describe("Task handle: run:<agentKey>:<runId> or swarm:<id>"),
       waitSeconds: waitSecondsSchema.optional(),
