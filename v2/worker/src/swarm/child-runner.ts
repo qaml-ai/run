@@ -280,9 +280,13 @@ function resolveChildEffectiveSpendLimit(
 async function resolveOrCreateWorkerAgent(
   params: ExecuteSwarmChildParams,
   normalized: NormalizedSwarmTarget,
-): Promise<{ agentId: string; agentKey: string; ephemeral: boolean; repoId: string | null; branch: string }> {
+): Promise<{ agentId: string; agentKey: string; ephemeral: boolean; repoId: string | null; branch: string; model: string }> {
   const { env, tenantId, options, parentContext } = params;
   const tenantStub = getTenantStub(env, tenantId);
+  const concreteModelFor = async (rawModel: string | undefined | null): Promise<string> =>
+    requestsDefaultModel(rawModel)
+      ? concreteModelId(params.cachedDefaultModel ?? (await tenantStub.getMe()).defaultModel, env)
+      : concreteModelId(rawModel ?? undefined, env);
 
   if (normalized.kind === "agent") {
     const entry = await tenantStub.resolveAgent(normalized.agentIdOrKey);
@@ -301,6 +305,7 @@ async function resolveOrCreateWorkerAgent(
       ephemeral: false,
       repoId: entry.repoId ?? null,
       branch: entry.branch ?? "refs/heads/main",
+      model: await concreteModelFor(entry.model),
     };
   }
 
@@ -334,6 +339,7 @@ async function resolveOrCreateWorkerAgent(
       ephemeral: true,
       repoId: existing.repoId ?? null,
       branch: existing.branch ?? "refs/heads/main",
+      model: await concreteModelFor(existing.model),
     };
   }
 
@@ -633,7 +639,7 @@ async function resolveOrCreateWorkerAgent(
     branch: childBranch,
   });
 
-  return { agentId, agentKey: workerKey, ephemeral: !isCallerKey, repoId: childRepoId, branch: childBranch };
+  return { agentId, agentKey: workerKey, ephemeral: !isCallerKey, repoId: childRepoId, branch: childBranch, model: concreteModel };
 }
 
 /**
@@ -793,6 +799,7 @@ export async function executeSwarmChild(params: ExecuteSwarmChildParams): Promis
     agentId: worker.agentId,
     agentKey: worker.agentKey,
     runId: run.id,
+    model: worker.model,
     status: run.status,
     text: run.text ?? "",
     output: run.output ?? null,

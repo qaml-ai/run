@@ -5,7 +5,7 @@ import {
 } from "@earendil-works/pi-codemode/portable";
 import { sha256Hex } from "./crypto.ts";
 import { SWARM_DEFAULT_CONCURRENCY, SWARM_MAX_CONCURRENCY } from "./swarm/types.ts";
-import type { Env } from "./types.ts";
+import { extractApiError, type Env } from "./types.ts";
 
 export interface WorkflowStepMeta {
   /** Durable replay scope for this workflow (`wf:<idempotencyKey>` or `wf:<workflowId>`). */
@@ -51,6 +51,11 @@ export interface WorkflowHostCallbacks {
   endPhase?(phaseId: string, startedEventId: string): void;
 }
 
+export interface WorkflowPerModelUsage {
+  steps: number;
+  costUsd: number;
+}
+
 export interface WorkflowExecutionSummary {
   workflowId: string;
   scope: string;
@@ -64,6 +69,7 @@ export interface WorkflowExecutionSummary {
   stepsExecuted: number;
   cachedSteps: number;
   costUsd?: number;
+  perModel?: Record<string, WorkflowPerModelUsage>;
   error: { code: string; message: string } | null;
 }
 
@@ -317,6 +323,7 @@ export async function executeAgentWorkflow(
     keyPayload: unknown,
     compute: (meta: WorkflowStepMeta) => Promise<T>,
     explicitKey?: unknown,
+    opts?: { captureApiError?: boolean; afterCache?: boolean },
   ): Promise<T> => {
     const { stepKey, idempotencyKey } = await computeStepKey(scopePrefix, kind, keyPayload, explicitKey);
     const cached = callbacks.getCachedStep(scope, stepKey);
@@ -324,9 +331,21 @@ export async function executeAgentWorkflow(
       cachedSteps++;
       return cached as T;
     }
-    const fresh = await compute({ scope, stepKey, idempotencyKey });
+    let fresh: T;
+    try {
+      fresh = await compute({ scope, stepKey, idempotencyKey });
+    } catch (err) {
+      if (opts?.captureApiError) {
+        const api = extractApiError(err);
+        if (api) structuredHostError = { code: api.code, message: api.message };
+      }
+      throw err;
+    }
     callbacks.putCachedStep(scope, stepKey, fresh);
     stepsExecuted++;
+    if (opts?.afterCache && callbacks.afterRunStepCached) {
+      await callbacks.afterRunStepCached(stepKey);
+    }
     return fresh;
   };
 
@@ -363,9 +382,13 @@ export async function executeAgentWorkflow(
           payload.opts && typeof payload.opts === "object"
             ? (payload.opts as Record<string, unknown>)
             : {};
-        return runCached(scopePrefix, "agent", { prompt, opts }, (meta) =>
-          clock.step(() => callbacks.runAgentStep(prompt, opts, meta)),
+        return runCached(
+          scopePrefix,
+          "agent",
+          { prompt, opts },
+          (meta) => clock.step(() => callbacks.runAgentStep(prompt, opts, meta)),
           payload.stepKey,
+          { captureApiError: true, afterCache: true },
         );
       }
 
@@ -379,25 +402,14 @@ export async function executeAgentWorkflow(
           payload.opts && typeof payload.opts === "object" && !Array.isArray(payload.opts)
             ? (payload.opts as Record<string, unknown>)
             : {};
-        const { stepKey, idempotencyKey } = await computeStepKey(scopePrefix, "run", {
-          target: target ?? null,
-          prompt: prompt ?? null,
-          opts,
-        }, payload.stepKey);
-        const cached = callbacks.getCachedStep(scope, stepKey);
-        if (cached !== undefined && !isWorkflowInflightEnvelope(cached)) {
-          cachedSteps++;
-          return cached;
-        }
-        const fresh = await clock.step(() =>
-          callbacks.runOtherAgentStep!({ scope, stepKey, idempotencyKey, target, prompt, opts }),
+        return runCached(
+          scopePrefix,
+          "run",
+          { target: target ?? null, prompt: prompt ?? null, opts },
+          (meta) => clock.step(() => callbacks.runOtherAgentStep!({ ...meta, target, prompt, opts })),
+          payload.stepKey,
+          { captureApiError: true, afterCache: true },
         );
-        callbacks.putCachedStep(scope, stepKey, fresh);
-        stepsExecuted++;
-        if (callbacks.afterRunStepCached) {
-          await callbacks.afterRunStepCached(stepKey);
-        }
-        return fresh;
       }
 
       if (op === "wf:map_begin") {
@@ -791,12 +803,13 @@ const __makeWf = (boundScope) =>
       }
       const hint = __WF_HINTS[prop];
       throw new TypeError(
-        "wf." + prop + " is not a workflow method" + (hint ? ": " + hint : "") + ". Methods: " + __WF_METHODS.map((m) => "wf." + m).join(", "),
+        "wf/camelrun." + prop + " is not a workflow method" + (hint ? ": " + hint : "") + ". Methods: " + __WF_METHODS.map((m) => "wf." + m).join(", ") + " (camelrun.* is also accepted)",
       );
     },
   });
 
 const wf = __makeWf(null);
+const camelrun = wf;
 return await (async () => {
 ${code}
 })();
