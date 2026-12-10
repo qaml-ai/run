@@ -425,6 +425,7 @@ export function ensureSql(t: Tenant): void {
       );
       CREATE INDEX IF NOT EXISTS idx_tenant_webhook_deliveries_due ON tenant_webhook_deliveries(next_attempt_at);
       CREATE TABLE IF NOT EXISTS repo_event_seen(event_id TEXT PRIMARY KEY,seen_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_repo_event_seen_at ON repo_event_seen(seen_at);
     `);
   ensureOpsAggregates(t);
   ensureAdmissionQueueSchema(sql);

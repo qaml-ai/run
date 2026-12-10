@@ -397,6 +397,28 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
  * queued webhook outbox rows.
  */
 export class TenantDO extends RuntimeTenantDO {
+  testFailFinishAbuseWrites(remaining: number): void {
+    if (remaining <= 0) this.ctx.storage.kv.delete("test:fail_finish_abuse_writes");
+    else this.ctx.storage.kv.put("test:fail_finish_abuse_writes", remaining);
+  }
+
+  override async beginAbuseStorageWrites(objects: Array<{ key: string; bytes: number }>): Promise<string[]> {
+    const tokens = await super.beginAbuseStorageWrites(objects);
+    const rem = Number(this.ctx.storage.kv.get<number>("test:fail_finish_abuse_writes") ?? 0);
+    if (rem > 0 && tokens.length === 0) return ["test_abuse_reservation"];
+    return tokens;
+  }
+
+  override async finishAbuseStorageWrites(tokens: string[]): Promise<void> {
+    const rem = Number(this.ctx.storage.kv.get<number>("test:fail_finish_abuse_writes") ?? 0);
+    if (rem > 0) {
+      if (rem <= 1) this.ctx.storage.kv.delete("test:fail_finish_abuse_writes");
+      else this.ctx.storage.kv.put("test:fail_finish_abuse_writes", rem - 1);
+      throw new Error("injected finishAbuseStorageWrites failure");
+    }
+    return super.finishAbuseStorageWrites(tokens);
+  }
+
   async testWakeWebhookOutbox(): Promise<void> {
     try {
       this.ctx.storage.sql.exec("UPDATE tenant_webhook_deliveries SET next_attempt_at = 0");
@@ -530,6 +552,11 @@ export default {
         if (action === "emit-repo-events" && request.method === "POST") {
           const body = (await request.json()) as { events: SealedRepoEvent[] };
           return Response.json(await stub.emitRepoEvents(body.events));
+        }
+        if (action === "fail-finish-abuse-writes" && request.method === "POST") {
+          const body = (await request.json()) as { remaining: number };
+          await stub.testFailFinishAbuseWrites(body.remaining);
+          return Response.json({ ok: true });
         }
       }
     } catch (error) {

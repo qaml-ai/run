@@ -728,7 +728,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     this.sql = ctx.storage.sql;
     this.initSchema();
     const nextPendingDestroy = this.nextPendingVmDestroyAt();
-    if (this.countOutbox() > 0 || nextPendingDestroy !== null) {
+    const pendingRepoEvents = hasPendingRepoEvents(ctx.storage.kv);
+    if (this.countOutbox() > 0 || nextPendingDestroy !== null || pendingRepoEvents) {
       this.ctx.waitUntil(
         (async () => {
           if (this.countOutbox() > 0) {
@@ -737,6 +738,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           const destroyAt = this.nextPendingVmDestroyAt();
           if (destroyAt !== null) {
             await this.armAlarmNoLaterThan(Math.max(destroyAt, Date.now() + 1_000));
+          }
+          if (hasPendingRepoEvents(ctx.storage.kv)) {
+            const repoEventAt = nextRepoEventAlarmTarget(ctx.storage.kv);
+            if (repoEventAt !== null) {
+              await this.armAlarmNoLaterThan(repoEventAt);
+            }
           }
         })().catch((err) => {
           console.error("camelfs: constructor recovery alarm arm failed", err instanceof Error ? err.message : String(err));
@@ -1201,8 +1208,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     );
   }
 
-  private async afterRepoEvent(dueAt: number | null, flushOutbox: boolean): Promise<void> {
-    if (dueAt !== null) await this.armAlarmNoLaterThan(dueAt).catch(() => {});
+  private async afterRepoEvent(dueAt: number | null, flushOutbox: boolean, arm = true): Promise<void> {
+    if (arm && dueAt !== null) await this.armAlarmNoLaterThan(dueAt).catch(() => {});
     if (flushOutbox) this.triggerAsyncOutboxFlush();
     if (dueAt !== null && dueAt <= Date.now()) {
       this.ctx.waitUntil(this.flushDueRepoEvents().catch(() => {}));
@@ -2977,9 +2984,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       });
 
       committed = true;
+      if (checkpointDueAt !== null) await this.armAlarmNoLaterThan(checkpointDueAt).catch(() => {});
       if(reservations.length) await tenant.finishAbuseStorageWrites(reservations);
 
-      await this.afterRepoEvent(checkpointDueAt, outboxToEnqueue.length > 0);
+      await this.afterRepoEvent(checkpointDueAt, outboxToEnqueue.length > 0, false);
 
       return {
         commit: newCommitHash,
@@ -3339,8 +3347,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         );
       });
       committed = true;
+      if (restoreDueAt !== null) await this.armAlarmNoLaterThan(restoreDueAt).catch(() => {});
       if (reservations.length) await tenant.finishAbuseStorageWrites(reservations);
-      await this.afterRepoEvent(restoreDueAt, true);
+      await this.afterRepoEvent(restoreDueAt, true, false);
       return { commit: newCommit, tree: targetObj.tree };
     } finally {
       if (!committed) {

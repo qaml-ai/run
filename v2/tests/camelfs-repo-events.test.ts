@@ -1348,4 +1348,72 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     const delFaultOk = await t.req<{ deleted: boolean }>(`/v2/repos/${repo3.repoId}`, "DELETE");
     assert.equal(delFaultOk.deleted, true);
   });
+
+  it("15. arms repo-event alarm before finishAbuseStorageWrites so a post-commit RPC failure still delivers (F1)", async () => {
+    const t = await newTenant("f1-alarm-prearm");
+    const hookPath = `/f1-${t.tenantId}`;
+    const hook = await t.req<{ id: string; secret: string }>(
+      "/v2/webhooks",
+      "POST",
+      { url: `${receiverUrl}${hookPath}`, events: ["repo.checkpoint", "repo.restored"] },
+      201,
+    );
+    const repo = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "f1-repo" }, 201);
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 50, maxWaitMs: 100 });
+    const w0 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [{ path: "seed.txt", content: "v0" }],
+    });
+    await waitFor(
+      () => deliveriesForPath(hookPath, t.tenantId).find((d) => d.parsed?.data.commit === w0.commit),
+      15_000,
+      "initial seed checkpoint before F1 fault",
+    );
+
+    // Hold coalescing window open 60 s so the armed alarm cannot fire before we inspect it.
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
+    await t.req(`/_test/tenant/${t.tenantId}/fail-finish-abuse-writes`, "POST", { remaining: 1 });
+
+    const writeRes = await t.raw(`/v2/repos/${repo.repoId}/write`, "POST", {
+      puts: [{ path: "f1-write.txt", content: "v1" }],
+    });
+    assert.ok(writeRes.status >= 500, `expected 5xx from finishAbuseStorageWrites fault, got ${writeRes.status}`);
+
+    const metaAfterWrite = await t.req<{ alarm: number | null }>(`/_test/lineage/${repo.lineage}/meta`);
+    assert.ok(metaAfterWrite.alarm !== null, "repo-event alarm must already be armed before finishAbuseStorageWrites throws");
+    const outboxAfterWrite = await t.req<{ rows: Array<{ kind: string }> }>(`/_test/lineage/${repo.lineage}/outbox`);
+    assert.ok(outboxAfterWrite.rows.length > 0, "committed coalescing event must be queued");
+
+    await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${repo.lineage}/wake`, "POST");
+    const dWrite = await waitFor(
+      () => deliveriesForPath(hookPath, t.tenantId).find((d) => d.parsed?.type === "repo.checkpoint" && d.parsed?.data.commit !== w0.commit),
+      15_000,
+      "checkpoint delivered after finishAbuseStorageWrites failure",
+    );
+    const vWrite = await verifySignedDelivery(dWrite, hook.secret);
+    assert.deepEqual(vWrite.data.changes, { added: 1, modified: 0, deleted: 0 });
+
+    // Also verify restore arms the repo-event alarm before finishAbuseStorageWrites can fail.
+    await t.req(`/_test/tenant/${t.tenantId}/fail-finish-abuse-writes`, "POST", { remaining: 1 });
+    const restoreRes = await t.raw(`/v2/repos/${repo.repoId}/restore`, "POST", { targetCommit: w0.commit });
+    assert.ok(restoreRes.status >= 500, `expected 5xx from finishAbuseStorageWrites fault on restore, got ${restoreRes.status}`);
+
+    const metaAfterRestore = await t.req<{ alarm: number | null }>(`/_test/lineage/${repo.lineage}/meta`);
+    const alreadyDelivered = deliveriesForPath(hookPath, t.tenantId).some(
+      (d) => d.parsed?.type === "repo.restored" && d.parsed?.data.targetCommit === w0.commit,
+    );
+    assert.ok(
+      metaAfterRestore.alarm !== null || alreadyDelivered,
+      "restore must arm the repo-event alarm before finishAbuseStorageWrites throws",
+    );
+    if (!alreadyDelivered) {
+      await t.req(`/_test/lineage/${repo.lineage}/wake`, "POST");
+    }
+    const dRestore = await waitFor(
+      () => deliveriesForPath(hookPath, t.tenantId).find((d) => d.parsed?.type === "repo.restored" && d.parsed?.data.targetCommit === w0.commit),
+      15_000,
+      "restore event delivered after finishAbuseStorageWrites failure",
+    );
+    await verifySignedDelivery(dRestore, hook.secret);
+  });
 });
