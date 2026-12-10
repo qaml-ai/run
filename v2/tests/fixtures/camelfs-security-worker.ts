@@ -1,4 +1,4 @@
-import app, { AgentDO, TenantDO, VoiceCallDO, CamelfsBlobGateway, CamelfsContainerDO as RuntimeContainerDO, CamelfsLineageDO as RuntimeLineageDO } from "../../worker/src/index.ts";
+import app, { CamelfsContainerDO as RuntimeContainerDO, CamelfsLineageDO as RuntimeLineageDO } from "../../worker/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
 export * from "../../worker/src/index.ts";
 

@@ -120,12 +120,6 @@ func mountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, s
 	})
 }
 
-// MountOverlay mounts Read-Only Lazy FUSE at stateDir/lower, the writable layer at stateDir/ovstate (holding upper/
-// and work/; a tmpfs, or the disk with MountOptions.DiskUpper), and native kernel overlayfs at mountDir.
-func MountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string) (*MountSession, error) {
-	return mountOverlay(ctx, manifest, fetcher, stateDir, mountDir, nil, MountOptions{})
-}
-
 // upperTmpfsSize is the writable layer's size when it cannot be on disk: a RAM tmpfs, counted in the container's memory.
 const upperTmpfsSize = "512m"
 

@@ -353,19 +353,4 @@ func (i fileInfo) Mode() fs.FileMode {
 	return m
 }
 
-// ReadFile is the single-file form used by delta exporters as well as repo reads.
-func ReadFile(root, name string) ([]byte, fs.FileInfo, error) {
-	return ReadFileLimit(root, name, DefaultMaxFileBytes)
-}
-
-// ReadFileLimit opens root and reads name with an explicit byte cap.
-func ReadFileLimit(root, name string, maxBytes int64) ([]byte, fs.FileInfo, error) {
-	r, err := OpenRoot(root)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer r.Close()
-	return r.ReadFileLimit(name, maxBytes)
-}
-
 var _ fs.ReadDirFS = (*Root)(nil)

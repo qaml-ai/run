@@ -27,8 +27,7 @@ import * as swarmBatch from "./swarm/batch-engine.ts";
 import type { GitArtifactInput } from "./lib/run-artifacts.ts";
 import * as evalStore from "./evals/store.ts";
 
-export { computeNextScheduleDue } from "./schedules.ts";
-export { getAgentStub, type WorkspaceSetupStep, type WorkspaceSetupResult, type OpsHealthRun } from "./agent/shared.ts";
+export { getAgentStub } from "./agent/shared.ts";
 
 function agent(self: AgentDO): Agent {
   return self as unknown as Agent;

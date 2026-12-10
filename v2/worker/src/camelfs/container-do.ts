@@ -10,7 +10,7 @@ import {
   CHUNK_INDEX_MIN_BYTES, chunkIndexingStream, chunkIndexKey, decodeVmLineage, getObject, objectKey, putChunkIndex, storeVerifiedBlob,
   PART_UPLOAD_IN_FLIGHT, VERIFIED_BLOB_PART_BYTES, VerifiedPartUpload,
 } from "./objects.ts";
-import { hostMatches, sandboxEgress, sandboxEgressKey, sandboxNetworkKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
+import { hostMatches, sandboxEgress, sandboxEgressKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import {
   egressSubstitutionFailed,
@@ -388,7 +388,6 @@ export function egressFetchFailed(host: string): Response {
 
 /** Where a limited-network container's interception CA is installed, world-readable, for the tenant's runtimes. */
 export const EGRESS_CA_PATH = "/usr/local/share/ca-certificates/cloudflare-containers-ca.crt";
-const PLATFORM_CA_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
 const SYSTEM_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt";
 
 interface EgressCaProbe { argv: string[]; code: string }

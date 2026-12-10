@@ -1,7 +1,7 @@
 import runtime, { AgentDO, TenantDO } from "../../worker/src/index.ts";
 import {
   addModelUsage,
-  calculateCostUsd,
+  calculatePiCostUsd,
   parsePiModelRef,
   streamPiModel,
 } from "../../worker/src/pi/models.ts";
@@ -20,7 +20,7 @@ export default {
         vmMs?: number;
         cacheReadTokens?: number;
       }>();
-      const costUsd = calculateCostUsd(
+      const costUsd = calculatePiCostUsd(
         body.model,
         body.inputTokens,
         body.outputTokens,

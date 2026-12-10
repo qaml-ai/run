@@ -1,4 +1,4 @@
-import app, { AgentDO, TenantDO as RuntimeTenantDO, VoiceCallDO, CamelfsContainerDO, CamelfsLineageDO as RuntimeLineageDO } from "../../worker/src/index.ts";
+import app, { TenantDO as RuntimeTenantDO, CamelfsLineageDO as RuntimeLineageDO } from "../../worker/src/index.ts";
 import { ApiError, type Env } from "../../worker/src/types.ts";
 import { DEFAULT_REF, encodeCommitBytes, encodeTreeBytes, type CommitObject, type TreeEntry } from "../../worker/src/camelfs/objects.ts";
 

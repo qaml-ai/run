@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { AlertCircle, AlertTriangle, ArrowDown, ArrowUp, ChevronDown, CircleCheck, Info, PlugZap, RefreshCw, Search, UserX, XCircle } from "lucide-react";
+import { AlertCircle, AlertTriangle, ArrowDown, ArrowUp, ChevronDown, CircleCheck, Info, PlugZap, Search, UserX, XCircle } from "lucide-react";
 import type { AdminAccountKind } from "../../../../shared/ops-types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -283,10 +283,6 @@ export function StatusMark({ status }: { status: "ok" | "warn" | "bad" | "info" 
   return <span className="inline-flex items-center gap-1.5 text-xs">{marks.icon}<span className={cn(status === "bad" && "text-destructive font-medium", status === "warn" && "font-medium")}>{marks.label}</span></span>;
 }
 
-export function Spinner() {
-  return <RefreshCw className="size-3.5 animate-spin" aria-hidden="true" />;
-}
-
 const KINDS: Record<AdminAccountKind | "staff", { label: string; variant: "outline" | "secondary" | "default"; hint: string }> = {
   self_serve: { label: "Self-serve", variant: "outline", hint: "Someone signed up for it themselves" },
   operator_made: { label: "Operator-made", variant: "secondary", hint: "An operator made it through the API" },
@@ -299,7 +295,6 @@ export function KindBadge({ kind, staff }: { kind: AdminAccountKind; staff?: boo
   const entry = KINDS[staff ? "staff" : kind];
   return <Badge variant={entry.variant} title={entry.hint} className="h-4 px-1.5 text-[0.5625rem] tracking-[0.14em]">{entry.label}</Badge>;
 }
-export const kindLabel = (kind: AdminAccountKind, staff?: boolean) => KINDS[staff ? "staff" : kind].label;
 
 /** A row of headline figures once they are read: a placeholder of the same height until then, or why they could not be. */
 export function Ready({ state, children, height = "h-[104px]" }: { state: { ready: boolean; error?: OpsError }; children: ReactNode; height?: string }) {

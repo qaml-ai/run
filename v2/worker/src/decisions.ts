@@ -2,7 +2,7 @@ import { assertPlatformFunds, isInternalBilling, requestsDefaultModel, type Plat
 import { withFundingReport } from "./funding-guard.ts";
 import { randomId } from "./crypto.ts";
 import {
-  calculateCostUsd,
+  calculatePiCostUsd,
   isReasoningModel,
   assertPlatformModelPriced,
   assertModelCostResolved,
@@ -11,7 +11,7 @@ import {
   streamPiModel,
 } from "./pi/models.ts";
 import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model-ids.ts";
-import { canonicalJevModel, classifyWithJev, decisionModelSpec, type JevResult } from "./decision-classifiers.ts";
+import { canonicalDecisionModel, classifyWithJev, decisionModelSpec, type JevResult } from "./decision-classifiers.ts";
 import { modelErrorFromProvider } from "./pi/provider-errors.ts";
 import { assertMockModelAllowed } from "./lib/runtime-env.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
@@ -237,7 +237,7 @@ export function resolveDecisionModel(env: Env, rawModel?: unknown): string {
     if (typeof rawModel !== "string" || !rawModel.trim()) {
       throw new ApiError(400, "invalid_request", "`model` must be a non-empty string");
     }
-    return canonicalJevModel(rawModel) ?? rawModel.trim();
+    return canonicalDecisionModel(rawModel) ?? rawModel.trim();
   }
   const envDefault = env.DEFAULT_MODEL?.trim();
   if (envDefault && (envDefault === "mock" || envDefault.startsWith("mock/"))) {
@@ -256,7 +256,7 @@ async function runJev(
   questions: Record<string, DecisionQuestion>,
   signal: AbortSignal | undefined,
 ): Promise<JevResult> {
-  const canonical = canonicalJevModel(model)!;
+  const canonical = canonicalDecisionModel(model)!;
   const isCloudflare = decisionModelSpec(canonical)?.host === "cloudflare";
   let authInput: Parameters<typeof classifyWithJev>[0];
   if (isCloudflare) {
@@ -736,13 +736,13 @@ async function runDecisionBackend<T>(params: {
     const usage: DecisionItemUsage = {
       ...est,
       cacheReadTokens: 0,
-      costUsd: calculateCostUsd(model, est.inputTokens, est.outputTokens, 0, 0),
+      costUsd: calculatePiCostUsd(model, est.inputTokens, est.outputTokens, 0, 0),
     };
     onUsage?.(usage);
     return { ...out, ...usage };
   }
 
-  if (canonicalJevModel(model)) {
+  if (canonicalDecisionModel(model)) {
     const { state, questions } = params.jevInput();
     const jev = await runJev(env, model, keyScope, prefetchedCredentials, state, questions, signal);
     const usage: DecisionItemUsage = {
@@ -789,7 +789,7 @@ async function runDecisionBackend<T>(params: {
         inputTokens: chunk.inputTokens,
         outputTokens: chunk.outputTokens,
         cacheReadTokens,
-        costUsd: chunk.costUsd ?? calculateCostUsd(model, chunk.inputTokens, chunk.outputTokens, 0, cacheReadTokens),
+        costUsd: chunk.costUsd ?? calculatePiCostUsd(model, chunk.inputTokens, chunk.outputTokens, 0, cacheReadTokens),
       };
       onUsage?.(usage);
       if (chunk.type === "done") doneUsage = usage;
@@ -799,7 +799,7 @@ async function runDecisionBackend<T>(params: {
   const fallbackUsage: DecisionItemUsage = {
     ...est,
     cacheReadTokens: 0,
-    costUsd: calculateCostUsd(model, est.inputTokens, est.outputTokens, 0, 0),
+    costUsd: calculatePiCostUsd(model, est.inputTokens, est.outputTokens, 0, 0),
   };
   return { ...params.onLlm(parseJsonObject(rawText)), ...(doneUsage ?? fallbackUsage) };
 }
@@ -935,7 +935,7 @@ async function prepareDecisionContext(
   const { isByok, prefetchedCredentials, budgetUsd } = await resolveProviderContext(env, tenantId, model, keyScope, billing, maxUsd);
   if (budgetUsd !== undefined) {
     const est = estimateTokensFn();
-    if (calculateCostUsd(model, est.inputTokens, est.outputTokens) > budgetUsd) {
+    if (calculatePiCostUsd(model, est.inputTokens, est.outputTokens) > budgetUsd) {
       throw new ApiError(402, "spend_limit", budgetMessage);
     }
   }

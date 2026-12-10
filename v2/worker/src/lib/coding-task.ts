@@ -28,7 +28,6 @@ import { githubCredentialHint } from "./github-repos.ts";
 // ---- Modes ----
 
 export type CodingTaskMode = "pr" | "patch";
-export const CODING_TASK_MODES: readonly CodingTaskMode[] = ["pr", "patch"];
 
 /** Validates `mode` (`"pr"` by default, or `"patch"`); anything else is `400 invalid_coding_mode`. */
 export function normalizeCodingMode(raw: unknown): CodingTaskMode {

@@ -24,7 +24,6 @@ export type JourneyReport = ReportBase & {
   events: Array<{ event_id: string; name: string; occurred_at: string; source_app: 'sales_site' | 'run'; page_host: string | null; page_path: string | null; properties: Record<string, string | number | boolean> }>;
   next_cursor: string | null;
 };
-export type DashboardReport = SignalsReport | JourneysReport | JourneyReport | PagesReport;
 
 export type RunPageRow = {
   page_path: string; page_url: string; page_type: "homepage" | "product" | "article"; title: string; published_on: string | null;

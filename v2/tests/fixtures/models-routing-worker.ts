@@ -2,7 +2,7 @@ import type { AssistantMessage, Message as PiAiMessage, TextContent, ToolCall } 
 import runtime, { AgentDO, TenantDO } from "../../worker/src/index.ts";
 import {
   buildPiModels,
-  calculateCostUsd,
+  calculatePiCostUsd,
   DEFAULT_MODEL_ID,
   getModelContextWindow,
   parsePiModelRef,
@@ -134,7 +134,7 @@ export default {
         }>();
         return Response.json({
           contextWindow: getModelContextWindow(body.model),
-          costUsd: calculateCostUsd(
+          costUsd: calculatePiCostUsd(
             body.model,
             body.inputTokens,
             body.outputTokens,

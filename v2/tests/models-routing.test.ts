@@ -383,7 +383,7 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
     assert.equal(calls1[3]!.call_id, shortId);
   });
 
-  await t.test("calculateCostUsd and getModelContextWindow cover restored v1 catalog models and long-context tiers", async () => {
+  await t.test("calculatePiCostUsd and getModelContextWindow cover restored v1 catalog models and long-context tiers", async () => {
     const check = async (model: string, inputTokens: number, outputTokens: number, cacheReadTokens = 0) => {
       const res = await worker.fetch(`${origin}/_test/pricing`, {
         method: "POST",

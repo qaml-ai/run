@@ -889,30 +889,3 @@ export async function cleanupEphemeralAgent(
     return false;
   }
 }
-
-/**
- * Runs `fn` over `items` with bounded concurrency (`1..SWARM_MAX_CONCURRENCY`), preserving output order.
- */
-export async function runBoundedPool<TItem, TOut>(
-  items: readonly TItem[],
-  concurrency: number,
-  fn: (item: TItem, index: number) => Promise<TOut>,
-  signal?: AbortSignal,
-): Promise<TOut[]> {
-  const results = new Array<TOut>(items.length);
-  if (items.length === 0) return results;
-  const width = Math.max(1, Math.min(concurrency, items.length));
-  let nextIdx = 0;
-
-  const worker = async (): Promise<void> => {
-    while (true) {
-      if (signal?.aborted) return;
-      const idx = nextIdx++;
-      if (idx >= items.length) return;
-      results[idx] = await fn(items[idx]!, idx);
-    }
-  };
-
-  await Promise.all(Array.from({ length: width }, () => worker()));
-  return results;
-}

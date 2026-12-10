@@ -23,9 +23,6 @@ export function formatUsd(value: number | null | undefined): string {
   return formatMoney(value, cents, 0.01);
 }
 
-/** Format the 2-decimal cost for tables and lists. */
-export const formatCostShort = formatUsd;
-
 /** Format a USD amount with up to four decimal places for tooltips. */
 export function formatUsdPrecise(value: number | null | undefined): string {
   if (value == null || Number.isNaN(value)) return MISSING;

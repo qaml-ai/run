@@ -6,7 +6,7 @@
  * camelRun:
  *
  *   <DitherLiquid variant="current|swell" />   sign-in art, first-agent moment
- *   <DitherAurora variant="silk|curtain" />    first-token moment, error pages
+ *   <DitherAurora variant="curtain" />         first-token moment, error pages
  *
  * camelCode's DitherStitch and the homepage's OrbitHero belong to other
  * products and are not shipped here.

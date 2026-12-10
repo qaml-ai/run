@@ -251,7 +251,7 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
     return (await res.json()) as { costUsd: number; usage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; costUsd: number } };
   };
 
-  await t.test("calculateCostUsd discounts cacheReadTokens accurately across models and tiers", async () => {
+  await t.test("calculatePiCostUsd discounts cacheReadTokens accurately across models and tiers", async () => {
     // azure/gpt-6-luna <= 272k: uncached $0.10/1M, cacheRead $0.01/1M, output $0.50/1M
     const lunaShort = await calcCost("azure/gpt-6-luna", 100_000, 1_000, 90_000);
     // 10k * 0.1 + 90k * 0.01 + 1k * 0.5 = 0.001 + 0.0009 + 0.0005 = 0.0024

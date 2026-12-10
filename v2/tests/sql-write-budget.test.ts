@@ -42,16 +42,6 @@ function sum(stats: Stat[]): Totals {
   return { read: stats.reduce((n, s) => n + s.rowsRead, 0), written: stats.reduce((n, s) => n + s.rowsWritten, 0), stats };
 }
 
-function merge(into: Map<string, Stat>, stats: Stat[]) {
-  for (const s of stats) {
-    const row = into.get(s.sql) ?? { sql: s.sql, calls: 0, rowsRead: 0, rowsWritten: 0 };
-    row.calls += s.calls;
-    row.rowsRead += s.rowsRead;
-    row.rowsWritten += s.rowsWritten;
-    into.set(s.sql, row);
-  }
-}
-
 test("DO SQLite rows written and read per run stay within budget", { timeout: 180_000 }, async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "camelrun-sql-budget-"));
   const config = join(directory, "wrangler.json");

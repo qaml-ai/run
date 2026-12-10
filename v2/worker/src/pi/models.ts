@@ -46,7 +46,6 @@ import {
   hook,
   type Extension,
   type GenerationHooks,
-  type ModelRef,
 } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics, type AnalyticsTarget } from "../analytics.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
@@ -458,8 +457,6 @@ export function assertPlatformModelPriced(rawModel: string, isByok: boolean, env
       "Choose a model from GET /v2/models, or add your own provider key (BYOK) to use it.",
   );
 }
-
-export const calculateCostUsd = calculatePiCostUsd;
 
 export function addModelUsage(
   usage: RunUsage,

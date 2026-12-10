@@ -16,7 +16,6 @@ const (
 	CodeRefLeased      Code = "ref_leased"
 	CodeInvalidRequest Code = "invalid_request"
 	CodeUnauthorized   Code = "unauthorized"
-	CodeTimeout        Code = "timeout"
 	CodeInternal       Code = "internal"
 )
 
@@ -87,10 +86,6 @@ func Unauthorized(msg string) *Error {
 
 func Forbidden(msg string) *Error {
 	return &Error{Code: CodeUnauthorized, Status: http.StatusForbidden, Message: msg}
-}
-
-func Timeout(msg string) *Error {
-	return &Error{Code: CodeTimeout, Status: http.StatusGatewayTimeout, Message: msg}
 }
 
 func Internal(msg string, err error) *Error {
