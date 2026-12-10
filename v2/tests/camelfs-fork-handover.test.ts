@@ -26,6 +26,41 @@ test("fork handover: fast, parent-only, hash-checked, and aborted when the sourc
 import app, { CamelfsLineageDO as Base } from ${JSON.stringify(indexEntry)};
 export * from ${JSON.stringify(indexEntry)};
 export class CamelfsLineageDO extends Base {
+  r2Puts = 0;
+  r2PutsAtFinish: number | null = null;
+  constructor(ctx: DurableObjectState, env: any) {
+    let onPut = () => {};
+    const orig = env.CAMELFS_BUCKET;
+    const counted = orig
+      ? new Proxy(orig, {
+          get(target, prop) {
+            if (prop === "put") {
+              return (...args: any[]) => {
+                onPut();
+                return target.put(...args);
+              };
+            }
+            const value = Reflect.get(target, prop, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        })
+      : orig;
+    const wrappedEnv = new Proxy(env, {
+      get(target, prop) {
+        if (prop === "CAMELFS_BUCKET") return counted;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    super(ctx, wrappedEnv);
+    onPut = () => {
+      this.r2Puts++;
+    };
+  }
+  async finishForkImport(from: string): Promise<void> {
+    this.r2PutsAtFinish = this.r2Puts;
+    return super.finishForkImport(from);
+  }
   /** Queues n blobs in the outbox (not in R2), as a large commit leaves them. */
   async queue(n: number, tag: string): Promise<void> {
     const rows: Array<[string, Uint8Array]> = [];
@@ -38,6 +73,12 @@ export class CamelfsLineageDO extends Base {
     for (const [hash, data] of rows) {
       this.ctx.storage.sql.exec("INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'blob', ?, ?)", hash, data, now);
     }
+  }
+  async outboxCount(): Promise<number> {
+    return Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM r2_outbox").one().n);
+  }
+  async getR2PutStats(): Promise<{ total: number; atFinish: number | null }> {
+    return { total: this.r2Puts, atFinish: this.r2PutsAtFinish };
   }
   async hasHot(hash: string): Promise<boolean> {
     return this.ctx.storage.sql.exec("SELECT 1 FROM hot_blobs WHERE hash = ?", hash).toArray().length > 0;
@@ -64,9 +105,20 @@ export default {
         return lin(env, q("lineage")).createLineage({ tenantId: q("tenant"), lineage: q("lineage") });
       });
       case "/_t/queue": return wrap(() => lin(env, q("lineage")).queue(Number(q("n")), q("tag")));
-      case "/_t/fork": return wrap(() => lin(env, q("lineage")).forkLineage({ tenantId: q("tenant"), targetLineage: q("target") }));
+      case "/_t/fork": return wrap(() => lin(env, q("lineage")).forkLineage({ tenantId: q("tenant"), targetLineage: q("target"), ...(q("shallow") === "1" ? { shallow: true } : {}) }));
       case "/_t/hold": return wrap(() => lin(env, q("lineage")).setTestHook("fork_import_page", Number(q("ms"))));
+      case "/_t/hold-at": return wrap(() => lin(env, q("lineage")).setTestHook(q("at"), Number(q("ms"))));
       case "/_t/delete": return wrap(() => lin(env, q("lineage")).deleteLineage());
+      case "/_t/outbox": return wrap(() => lin(env, q("lineage")).outboxCount());
+      case "/_t/r2-stats": return wrap(() => lin(env, q("lineage")).getR2PutStats());
+      case "/_t/r2-has": return wrap(async () => {
+        const h = q("hash");
+        return Boolean(await env.CAMELFS_BUCKET.head(\`objects/\${h.slice(0, 2)}/\${h}\`));
+      });
+      case "/_t/write": return wrap(() => lin(env, q("lineage")).write(body));
+      case "/_t/read": return wrap(() => lin(env, q("lineage")).read(body));
+      case "/_t/ls": return wrap(() => lin(env, q("lineage")).ls(body));
+      case "/_t/history": return wrap(() => lin(env, q("lineage")).history(body));
       case "/_t/has-hot": return wrap(() => lin(env, q("lineage")).hasHot(q("hash")));
       case "/_t/refs": return wrap(() => lin(env, q("lineage")).listRefs());
       case "/_t/import": return wrap(() => lin(env, q("lineage")).importPendingObjects(body));
@@ -112,8 +164,15 @@ export default {
   assert.equal((await call("/_t/queue?lineage=lin_src&n=5000&tag=a")).status, 200);
   const started = Date.now();
   const fork = await call<{ lineage: string } & Err>("/_t/fork?lineage=lin_src&tenant=tnt_a&target=lin_fork1");
+  const elapsed = Date.now() - started;
+  const forkOutbox = await call<number>("/_t/outbox?lineage=lin_fork1");
+  const forkR2Stats = await call<{ total: number; atFinish: number | null }>("/_t/r2-stats?lineage=lin_fork1");
   assert.equal(fork.status, 200, JSON.stringify(fork.body));
-  assert.ok(Date.now() - started < 60_000, `the fork does not wait for R2 (${Date.now() - started} ms)`);
+  // Baseline unloaded 5k-object fork handover is ~1-2 s (~2-5 s under CI load); before the fix it waited ~38-84 s
+  // for workerd to flush all 5k objects inline. 15 s gives generous CI load margin while still catching flush waits.
+  assert.ok(elapsed < 15_000, `the fork does not wait for R2 (${elapsed} ms)`);
+  assert.equal(forkR2Stats.body.atFinish, 0, "zero target R2 puts before finishForkImport");
+  assert.ok(forkOutbox.body >= 4_500 && forkOutbox.body <= 5_002, `target outbox ~5000 at fork return, got ${forkOutbox.body}`);
   for (const i of [0, 2500, 4999]) {
     assert.equal((await call<boolean>(`/_t/has-hot?lineage=lin_fork1&hash=${objectHash(`a-${i}`)}`)).body, true, `object ${i} handed over`);
   }
@@ -151,4 +210,76 @@ export default {
   assert.equal(res.status, 409, JSON.stringify(res.body));
   assert.equal(res.body.error?.code, "fork_source_deleted");
   assert.equal((await call("/_t/refs?lineage=lin_fork3")).status, 404, "the half-filled fork is deleted");
+  const abortedStats = await call<{ total: number; atFinish: number | null }>("/_t/r2-stats?lineage=lin_fork3");
+  assert.equal(abortedStats.body.total, 0, "aborted fork target never started R2 puts");
+
+  // 4. Plain & shallow fork of a 3-commit x 300-file repo with R2 held (regression check for 063179e01 history 404).
+  assert.equal((await call("/_t/hold-at?lineage=lin_hist_src&at=after_gc_register&ms=600000")).status, 200);
+  assert.equal((await call("/_t/hold-at?lineage=lin_hist_plain&at=after_gc_register&ms=600000")).status, 200);
+  assert.equal((await call("/_t/hold-at?lineage=lin_hist_shallow&at=after_gc_register&ms=600000")).status, 200);
+  const histInit = await call<{ commit: string }>("/_t/init?lineage=lin_hist_src&tenant=tnt_a");
+  assert.equal(histInit.status, 200, JSON.stringify(histInit.body));
+  const batchFiles = (tag: string) =>
+    Array.from({ length: 300 }, (_, i) => ({ path: `d/f-${i}.txt`, content: `${tag}-${i}` }));
+  const c1 = await call<{ commit: string; tree: string }>("/_t/write?lineage=lin_hist_src", {
+    ref: "refs/heads/main",
+    message: "c1-300",
+    puts: [{ path: "marker.txt", content: "c1" }, ...batchFiles("c1")],
+  });
+  assert.equal(c1.status, 200, JSON.stringify(c1.body));
+  const c2 = await call<{ commit: string; tree: string }>("/_t/write?lineage=lin_hist_src", {
+    ref: "refs/heads/main",
+    message: "c2-300",
+    puts: [{ path: "marker.txt", content: "c2" }, { path: "only-c2.txt", content: "from-c2" }, ...batchFiles("c2")],
+  });
+  assert.equal(c2.status, 200, JSON.stringify(c2.body));
+  const c3 = await call<{ commit: string; tree: string }>("/_t/write?lineage=lin_hist_src", {
+    ref: "refs/heads/main",
+    message: "c3-300",
+    puts: [{ path: "marker.txt", content: "c3" }, ...batchFiles("c3")],
+    deletes: ["only-c2.txt"],
+  });
+  assert.equal(c3.status, 200, JSON.stringify(c3.body));
+  for (const h of [c1.body.commit, c1.body.tree, c2.body.commit, c2.body.tree, c3.body.commit, c3.body.tree]) {
+    assert.equal((await call<boolean>(`/_t/r2-has?hash=${h}`)).body, false, `object ${h} must not be in R2 before fork`);
+  }
+
+  // Plain fork: history, historical ls?at=<old>, and bypassCache reads all succeed before R2 flush.
+  const plainHistFork = await call<{ lineage: string; commit: string }>("/_t/fork?lineage=lin_hist_src&tenant=tnt_a&target=lin_hist_plain");
+  assert.equal(plainHistFork.status, 200, JSON.stringify(plainHistFork.body));
+  assert.equal((await call<{ atFinish: number | null }>("/_t/r2-stats?lineage=lin_hist_plain")).body.atFinish, 0, "zero target R2 puts before finishForkImport");
+  for (const h of [c1.body.commit, c2.body.commit, c3.body.commit]) {
+    assert.equal((await call<boolean>(`/_t/r2-has?hash=${h}`)).body, false, `commit ${h} still not in R2`);
+  }
+
+  const plainHist = await call<{ commits: Array<{ commit: string }> }>("/_t/history?lineage=lin_hist_plain", { limit: 20 });
+  assert.equal(plainHist.status, 200, JSON.stringify(plainHist.body));
+  assert.deepEqual(
+    plainHist.body.commits.map((c) => c.commit),
+    [c3.body.commit, c2.body.commit, c1.body.commit, histInit.body.commit],
+  );
+  const plainLsC2 = await call<{ entries: Array<{ path: string }> }>("/_t/ls?lineage=lin_hist_plain", { at: c2.body.commit, recursive: true });
+  assert.equal(plainLsC2.status, 200, JSON.stringify(plainLsC2.body));
+  assert.equal(plainLsC2.body.entries.length, 302);
+  const plainLsC1 = await call<{ entries: Array<{ path: string }> }>("/_t/ls?lineage=lin_hist_plain", { at: c1.body.commit, recursive: true });
+  assert.equal(plainLsC1.status, 200, JSON.stringify(plainLsC1.body));
+  assert.equal(plainLsC1.body.entries.length, 301);
+  assert.equal((await call<{ content: string }>("/_t/read?lineage=lin_hist_plain", { at: c2.body.commit, path: "only-c2.txt", bypassCache: true })).body.content, "from-c2");
+  assert.equal((await call<{ content: string }>("/_t/read?lineage=lin_hist_plain", { at: c1.body.commit, path: "marker.txt", bypassCache: true })).body.content, "c1");
+  assert.equal((await call<{ content: string }>("/_t/read?lineage=lin_hist_plain", { path: "marker.txt", bypassCache: true })).body.content, "c3");
+
+  // Shallow fork: synthesized root history + ls at root commit + head bypassCache read succeed before R2 flush.
+  const shallowHistFork = await call<{ lineage: string; commit: string; tree: string }>("/_t/fork?lineage=lin_hist_src&tenant=tnt_a&target=lin_hist_shallow&shallow=1");
+  assert.equal(shallowHistFork.status, 200, JSON.stringify(shallowHistFork.body));
+  assert.equal((await call<{ atFinish: number | null }>("/_t/r2-stats?lineage=lin_hist_shallow")).body.atFinish, 0, "zero target R2 puts before finishForkImport");
+  const shallowHist = await call<{ commits: Array<{ commit: string; parents: string[]; tree: string }> }>("/_t/history?lineage=lin_hist_shallow", { limit: 20 });
+  assert.equal(shallowHist.status, 200, JSON.stringify(shallowHist.body));
+  assert.equal(shallowHist.body.commits.length, 1);
+  assert.deepEqual(shallowHist.body.commits[0]!.parents, []);
+  assert.equal(shallowHist.body.commits[0]!.tree, c3.body.tree);
+  const shallowLsRoot = await call<{ entries: Array<{ path: string }> }>("/_t/ls?lineage=lin_hist_shallow", { at: shallowHistFork.body.commit, recursive: true });
+  assert.equal(shallowLsRoot.status, 200, JSON.stringify(shallowLsRoot.body));
+  assert.equal(shallowLsRoot.body.entries.length, 301);
+  assert.equal((await call<{ content: string }>("/_t/read?lineage=lin_hist_shallow", { path: "marker.txt", bypassCache: true })).body.content, "c3");
+  assert.equal((await call("/_t/ls?lineage=lin_hist_shallow", { at: c2.body.commit, recursive: true })).status, 404, "shallow fork excludes source parent commits");
 });
