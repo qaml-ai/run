@@ -16,13 +16,21 @@ export function seg(value: unknown): string {
   return encodeURIComponent(String(value ?? '').trim());
 }
 
-const KEY_PATTERN = /\b(?:cr_live|cr_test|agt_tok|aro)_[A-Za-z0-9_-]+/g;
+/**
+ * camelRun credentials: tenant keys `cr_live_<tenant>.<id>_<secret>`, agent tokens `agt_tok_<tenant>.<agent>.<secret>`
+ * (v2/worker/src/crypto.ts), OAuth tokens (`aro_`, `arr_`, `arc_`) and webhook secrets (`whsec_`). Dotted segments are
+ * part of the match; a trailing dot (end of a sentence) is not.
+ */
+const KEY_PATTERN = /\b(?:cr_live|cr_test|agt_tok|aro|arr|arc|whsec)_[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/g;
 
-/** Removes anything that looks like a camelRun credential (and the connection's own key) from a message. */
+/**
+ * Removes the connection's own key (exact match, first, so a pattern match cannot cut it into pieces) and then anything
+ * else that looks like a camelRun credential from a message.
+ */
 export function redact(text: string, apiKey?: string): string {
-  let out = text.replace(KEY_PATTERN, '[redacted]');
-  if (apiKey && apiKey.length >= 8) out = out.split(apiKey).join('[redacted]');
-  return out;
+  const key = apiKey?.trim();
+  const withoutKey = key && key.length >= 8 ? text.split(key).join('[redacted]') : text;
+  return withoutKey.replace(KEY_PATTERN, '[redacted]');
 }
 
 /** Adds `Authorization: Bearer <key>` to every request. */
@@ -66,7 +74,7 @@ function readError(response: HttpResponse): { code: string; message: string } {
 export function handleErrors(response: HttpResponse, z: ZObject, bundle: Bundle): HttpResponse {
   if (response.status < 400) return response;
   if (response.status === 404 && response.request?.skipThrowForStatus) return response;
-  const apiKey = String(bundle.authData?.apiKey ?? '');
+  const apiKey = String(bundle.authData?.apiKey ?? '').trim();
   const { code, message } = readError(response);
   const safe = redact(message, apiKey);
   if (response.status === 401) {

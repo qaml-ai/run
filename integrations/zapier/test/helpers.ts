@@ -5,7 +5,8 @@ import App from '../src/index';
 export const BASE = 'https://camelrun.test';
 process.env.CAMELRUN_BASE_URL = BASE;
 
-export const API_KEY = 'cr_live_testkey_0123456789abcdef';
+/** The shape of a real tenant key: `cr_live_<tenant>.<shortId>_<secret>` (v2/worker/src/crypto.ts). */
+export const API_KEY = 'cr_live_ten0a1b2c3d.k7f2a9_Sx3vQ9mZp2LwT8rYc4Hn6JdE1uKb5GfA';
 export const appTester = createAppTester(App);
 export { App };
 
