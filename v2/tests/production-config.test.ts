@@ -89,7 +89,7 @@ test("checkWorkerConfig: a missing required name is an error, a pending one a wa
   assert.ok(required.includes("OPENROUTER_API_KEY") && required.includes("ADMIN_SECRET") && required.includes("VAULT_SECRET"));
   // Only what production already has is required, so the gate cannot block a deploy on a name nobody has set yet.
   const pending = api.filter((s) => s.production?.api?.pending).map((s) => s.name);
-  for (const name of ["CANARY_TENANT_KEY", "OPS_ABUSE_ALERT_TENANT_ID"]) assert.ok(pending.includes(name), `${name} is pending`);
+  for (const name of ["OPS_ABUSE_ALERT_TENANT_ID"]) assert.ok(pending.includes(name), `${name} is pending`);
   // cloudflare-ceramic is the default search provider: Brave's key is optional.
   assert.ok(!required.includes("BRAVE_SEARCH_API_KEY") && !pending.includes("BRAVE_SEARCH_API_KEY"));
 
@@ -119,7 +119,7 @@ test("missingWorkerConfig names the required and pending gaps in a Worker env, n
   const missing = missingWorkerConfig({ ADMIN_SECRET: "x", OPENROUTER_API_KEY: "  ", ANTHROPIC_API_KEY: "sk-ant-secret" });
   assert.ok(missing.required.includes("OPENROUTER_API_KEY"), "a blank value is missing");
   assert.ok(!missing.required.includes("ADMIN_SECRET") && !missing.required.includes("ANTHROPIC_API_KEY"));
-  assert.ok(missing.optional.includes("CANARY_TENANT_KEY"));
+  assert.ok(missing.optional.includes("OPS_ABUSE_ALERT_TENANT_ID"));
   assert.ok(!missing.optional.includes("SIGNUP_IP_LIMIT"), "a defaulted tunable is not a gap");
   assert.ok(!JSON.stringify(missing).includes("sk-ant"));
 });

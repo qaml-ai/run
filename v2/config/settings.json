@@ -2581,9 +2581,7 @@
       "note": "API key of the synthetic canary tenant; unset, the 15-minute canary does not run",
       "production": {
         "api": {
-          "pending": "missing until the canary tenant is created (v2/docs/MONITORING.md); then required",
-          "owner": "Vercantez",
-          "since": "2026-12-01",
+          "required": true,
           "source": "aws:camelrun/v2/production/canary"
         }
       }
