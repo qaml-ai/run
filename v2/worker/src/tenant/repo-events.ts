@@ -6,6 +6,7 @@ import {
   REPO_EVENT_CHECKPOINT,
   REPO_EVENT_FORKED,
   REPO_EVENT_RESTORED,
+  type EmitRepoEventsResult,
   type RepoForkedEventData,
   type RepoForkedFromInput,
   type RepoWebhookEventType,
@@ -112,31 +113,41 @@ export function queueRepoForkedEventInTx(
 /**
  * Receives sealed `repo.checkpoint` and `repo.restored` events from `CamelfsLineageDO`, deduplicates by `eventId`,
  * attaches `repoId` when registered, and durably enqueues subscribed deliveries onto `tenant_webhook_deliveries`.
+ * Also returns whether any enabled webhook currently subscribes to `repo.checkpoint` or `repo.restored` so
+ * `CamelfsLineageDO` can gate source-side recording when zero endpoints subscribe.
  */
 export async function emitRepoEvents(
   t: Tenant,
   events: SealedRepoEvent[],
-): Promise<{ accepted: number; enqueued: number }> {
-  if (!Array.isArray(events) || !events.length || neverInitialized(t)) {
-    return { accepted: 0, enqueued: 0 };
+): Promise<EmitRepoEventsResult> {
+  const unsubscribed: EmitRepoEventsResult = {
+    accepted: 0,
+    enqueued: 0,
+    subscribed: { checkpoint: false, restored: false },
+  };
+  if (neverInitialized(t)) {
+    return unsubscribed;
   }
   const profile = readProfileOrNull(t);
-  if (!profile) return { accepted: 0, enqueued: 0 };
+  if (!profile) return unsubscribed;
 
+  const list = Array.isArray(events) ? events : [];
   const now = Date.now();
   const sql = t.ctx.storage.sql;
-  const { accepted, enqueued } = runInTx(t, () => {
+  const { accepted, enqueued, subscribed } = runInTx(t, () => {
     const eventSets = listEnabledWebhookEventSets(sql);
-    const subscribed = new Set<RepoWebhookEventType>();
-    if (hasSubscriber(eventSets, REPO_EVENT_CHECKPOINT)) subscribed.add(REPO_EVENT_CHECKPOINT);
-    if (hasSubscriber(eventSets, REPO_EVENT_RESTORED)) subscribed.add(REPO_EVENT_RESTORED);
+    const hasCheckpoint = hasSubscriber(eventSets, REPO_EVENT_CHECKPOINT);
+    const hasRestored = hasSubscriber(eventSets, REPO_EVENT_RESTORED);
+    const subscribedTypes = new Set<RepoWebhookEventType>();
+    if (hasCheckpoint) subscribedTypes.add(REPO_EVENT_CHECKPOINT);
+    if (hasRestored) subscribedTypes.add(REPO_EVENT_RESTORED);
 
     const repoIdCache = new Map<string, string | null>();
     let prunedSeen = false;
     let acceptedCount = 0;
     let enqueuedCount = 0;
 
-    for (const ev of events) {
+    for (const ev of list) {
       if (
         !ev ||
         typeof ev !== "object" ||
@@ -150,7 +161,7 @@ export async function emitRepoEvents(
         continue;
       }
       acceptedCount++;
-      if (!subscribed.has(ev.eventType)) continue;
+      if (!subscribedTypes.has(ev.eventType)) continue;
       if (!prunedSeen) {
         sql.exec("DELETE FROM repo_event_seen WHERE seen_at < ?1", now - REPO_EVENT_SEEN_TTL_MS);
         prunedSeen = true;
@@ -179,11 +190,15 @@ export async function emitRepoEvents(
       enqueuedCount++;
     }
 
-    return { accepted: acceptedCount, enqueued: enqueuedCount };
+    return {
+      accepted: acceptedCount,
+      enqueued: enqueuedCount,
+      subscribed: { checkpoint: hasCheckpoint, restored: hasRestored },
+    };
   });
 
   if (enqueued > 0) {
     await kickTenantWebhookOutbox(t, now);
   }
-  return { accepted, enqueued };
+  return { accepted, enqueued, subscribed };
 }
