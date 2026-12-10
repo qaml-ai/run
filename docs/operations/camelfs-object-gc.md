@@ -36,7 +36,9 @@ is small, and its hot-path cost is a call made in parallel with one that is alre
 
 - **Owner** = the lineage's tenant (`lineage_meta.tenant_id`). A fork shares its parent's objects without registering
   them, which is safe because a fork stays in its tenant: `forkLineage` refuses a fork into another tenant
-  (`fork_cross_tenant_refused`), except from the shared `default` owner, which is never purged.
+  (`fork_cross_tenant_refused`), except from the shared `default` owner, which is never purged. A shallow fork
+  (`shallow: true`) keeps the same-tenant rule, skips unreachable source history, and registers its synthesized root
+  commit and any handed-over reachable pending objects under the tenant when its outbox flushes.
 - **Register before R2** (`CamelfsLineageDO.gcRegister`): outbox flush (before each put; the call's share is registered
   up front, one call per shard), `write()` large files (in parallel with `beginAbuseStorageWrites`), checkpoint large
   files and daemon-held blobs (in parallel with `admitObjects`, before the puts, `/delta_blob` copies and the gateway

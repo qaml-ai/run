@@ -429,6 +429,20 @@ const GC_BACKFILL_COMMITS_PER_STEP = 32;
 const GC_BACKFILL_TREE_BYTES = 16 * 1024 * 1024;
 const FORK_IMPORT_MAX_ROWS = 2000;
 const FORK_IMPORT_MAX_BYTES = 8 * 1024 * 1024;
+// Probe size for reachable-hash lookups against r2_outbox via json_each(?): keeps each probe's JSON
+// argument and SQLite result batch small, well under Cloudflare DO SQLite's limits.
+const FORK_IMPORT_HASH_CHUNK = 500;
+
+interface ForkParentMeta {
+  lineage: string;
+  tenantId: string;
+  open: boolean;
+  shallow?: boolean;
+  sourceCommit?: string;
+  initialCommit?: string;
+  initialTree?: string;
+  initialRef?: string;
+}
 // Checkpoint batches (each at most MAX_DIRECT_R2_PUTS_PER_COMMIT storage requests) one invocation commits. A larger
 // delta is committed in several commits; what is left after this many stays in the workspace for the next command or,
 // for a stop, the next alarm (the VM keeps running until it is all committed).
@@ -704,6 +718,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly activeExecs = new Map<string, number>();
   /** Coalesces concurrent retries of the same `(vmId, execId)` (e.g. a verify step resumed after an AgentDO restart). */
   private readonly inFlightExecs = singleFlight<string, CamelFsVmExecResult>();
+  /** Coalesces concurrent retries of the same shallow fork on this source lineage. */
+  private readonly inFlightShallowForks = singleFlight<
+    string,
+    { lineage: string; ref: string; commit: string; tree: string; sourceCommit?: string }
+  >();
   /** vmIds whose stop is in progress; a concurrent exec waits for it and then reports vm_stopped. */
   private readonly stopping = new Map<string, Promise<unknown>>();
   /** vmIds currently running `tryDestroyPendingVm` on this isolate, so an alarm does not overlap an eager destroy. */
@@ -2132,6 +2151,65 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   // ---- Repository / Lineage RPC methods ----
 
+  private resolveExistingLineage(
+    existing: LineageRow | null,
+    req: {
+      lineage: string;
+      failIfExists?: boolean;
+      forkedFrom?: string;
+      shallowFork?: { sourceCommit: string; enqueueCommit?: boolean };
+    },
+    tenantId: string,
+    defaultRef: string,
+  ): {
+    lineage: string;
+    defaultRef: string;
+    commit: string;
+    tree: string;
+    alreadyExisted?: boolean;
+    handoverOpen?: boolean;
+    shallow?: boolean;
+  } | null {
+    if (!existing) return null;
+    if (req.shallowFork && req.forkedFrom) {
+      const parent = this.ctx.storage.kv.get<ForkParentMeta>(FORK_PARENT_KEY);
+      if (
+        parent?.shallow === true &&
+        existing.tenant_id === tenantId &&
+        parent.tenantId === tenantId &&
+        parent.lineage === req.forkedFrom &&
+        parent.sourceCommit === req.shallowFork.sourceCommit &&
+        existing.default_ref === defaultRef
+      ) {
+        const defRef = this.getRefRow(existing.default_ref);
+        const commit = parent.initialCommit ?? defRef?.commit_hash;
+        const tree = parent.initialTree ?? defRef?.tree_hash;
+        if (!commit || !tree) throw new ApiError(500, "internal", "lineage missing default ref");
+        return {
+          lineage: existing.lineage,
+          defaultRef: parent.initialRef ?? existing.default_ref,
+          commit,
+          tree,
+          alreadyExisted: true,
+          handoverOpen: parent.open,
+          shallow: true,
+        };
+      }
+      throw new ApiError(409, "cas_conflict", `target lineage "${req.lineage}" already exists`);
+    }
+    if (req.failIfExists) {
+      throw new ApiError(409, "cas_conflict", `target lineage "${req.lineage}" already exists`);
+    }
+    const defRef = this.getRefRow(existing.default_ref);
+    if (!defRef) throw new ApiError(500, "internal", "lineage missing default ref");
+    return {
+      lineage: existing.lineage,
+      defaultRef: existing.default_ref,
+      commit: defRef.commit_hash,
+      tree: defRef.tree_hash,
+    };
+  }
+
   async createLineage(req: {
     lineage: string;
     tenantId?: string;
@@ -2148,26 +2226,31 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     forkedFrom?: string;
     /** True for internal non-workspace lineages (memory stores, dreams, staged files, swarm scratch forks). */
     internal?: boolean;
-  }): Promise<{ lineage: string; defaultRef: string; commit: string; tree: string; serverMs?: number }> {
+    /**
+     * Set by shallow forkLineage so repeated calls with the same targetLineage, source lineage, source commit, ref,
+     * and tenant are idempotent, and so a newly synthesized root commit is persisted to r2_outbox to flush to R2.
+     */
+    shallowFork?: {
+      sourceCommit: string;
+      enqueueCommit?: boolean;
+    };
+  }): Promise<{
+    lineage: string;
+    defaultRef: string;
+    commit: string;
+    tree: string;
+    serverMs?: number;
+    alreadyExisted?: boolean;
+    handoverOpen?: boolean;
+    shallow?: boolean;
+  }> {
     const calledAt = Date.now();
-    const existing = this.getLineageMeta();
-    if (existing) {
-      if (req.failIfExists) {
-        throw new ApiError(409, "cas_conflict", `target lineage "${req.lineage}" already exists`);
-      }
-      const defRef = this.getRefRow(existing.default_ref);
-      if (!defRef) throw new ApiError(500, "internal", "lineage missing default ref");
-      return {
-        lineage: existing.lineage,
-        defaultRef: existing.default_ref,
-        commit: defRef.commit_hash,
-        tree: defRef.tree_hash,
-      };
-    }
-
-    const now = Date.now();
     const defaultRef = (req.defaultRef ?? "").trim() || DEFAULT_REF;
     const tenantId = (req.tenantId ?? "").trim() || "default";
+    const existingResult = this.resolveExistingLineage(this.getLineageMeta(), req, tenantId, defaultRef);
+    if (existingResult) return existingResult;
+
+    const now = Date.now();
 
     let treeHash = req.initialTree ?? "";
     let commitHash = req.initialCommit ?? "";
@@ -2189,12 +2272,28 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       };
       initCommitBytes = encodeCommitBytes(initCommitObj);
       commitHash = await hashObject("commit", initCommitBytes);
+    } else if (req.shallowFork?.enqueueCommit) {
+      if (!initCommitObj) {
+        throw new ApiError(400, "invalid_request", "shallowFork.enqueueCommit requires initialCommitObj");
+      }
+      initCommitBytes = encodeCommitBytes(initCommitObj);
+      if ((await hashObject("commit", initCommitBytes)) !== commitHash) {
+        throw new ApiError(400, "invalid_request", `createLineage: initialCommit ${commitHash} does not match initialCommitObj`);
+      }
     }
 
-    if(initTreeBytes && initCommitBytes) await getTenantStub(this.env,tenantId).admitAbuseStorage([
-      {key:`objects/${treeHash.slice(0,2)}/${treeHash}`,bytes:initTreeBytes.byteLength},
-      {key:`objects/${commitHash.slice(0,2)}/${commitHash}`,bytes:initCommitBytes.byteLength},
-    ]);
+    const storageObjects: Array<{ key: string; bytes: number }> = [];
+    if (initTreeBytes) storageObjects.push({ key: `objects/${treeHash.slice(0, 2)}/${treeHash}`, bytes: initTreeBytes.byteLength });
+    if (initCommitBytes) storageObjects.push({ key: `objects/${commitHash.slice(0, 2)}/${commitHash}`, bytes: initCommitBytes.byteLength });
+    if (storageObjects.length > 0) {
+      await getTenantStub(this.env, tenantId).admitAbuseStorage(storageObjects);
+      // Re-check after awaiting admission so concurrent creates never race on INSERT INTO lineage_meta.
+      // Low 9: a losing concurrent create racer has already paid ~200 B of admission for its synthesized root commit,
+      // which is negligible compared to tracking/reversing per-attempt admission here.
+      const racedResult = this.resolveExistingLineage(this.getLineageMeta(), req, tenantId, defaultRef);
+      if (racedResult) return racedResult;
+    }
+
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(
         `INSERT INTO lineage_meta (id, lineage, tenant_id, default_ref, created_at)
@@ -2221,14 +2320,30 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
       this.indexCommits([commitHash]);
       if (req.internal) this.ctx.storage.kv.put(REPO_EVENTS_MODE_KEY, "off");
-      if (req.forkedFrom) this.ctx.storage.kv.put(FORK_PARENT_KEY, { lineage: req.forkedFrom, tenantId, open: true });
-      if (initTreeBytes && initCommitBytes) {
+      if (req.forkedFrom) {
+        const parentMeta: ForkParentMeta = req.shallowFork
+          ? {
+              lineage: req.forkedFrom,
+              tenantId,
+              open: true,
+              shallow: true,
+              sourceCommit: req.shallowFork.sourceCommit,
+              initialCommit: commitHash,
+              initialTree: treeHash,
+              initialRef: defaultRef,
+            }
+          : { lineage: req.forkedFrom, tenantId, open: true };
+        this.ctx.storage.kv.put(FORK_PARENT_KEY, parentMeta);
+      }
+      if (initTreeBytes) {
         this.sql.exec(
           `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'tree', ?, ?)`,
           treeHash,
           initTreeBytes,
           now,
         );
+      }
+      if (initCommitBytes) {
         this.sql.exec(
           `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'commit', ?, ?)`,
           commitHash,
@@ -2238,11 +2353,18 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
     });
 
-    if (initTreeBytes && initCommitBytes) {
+    if (initTreeBytes || initCommitBytes) {
       this.triggerAsyncOutboxFlush();
     }
 
-    return { lineage: req.lineage, defaultRef, commit: commitHash, tree: treeHash, serverMs: Date.now() - calledAt };
+    return {
+      lineage: req.lineage,
+      defaultRef,
+      commit: commitHash,
+      tree: treeHash,
+      serverMs: Date.now() - calledAt,
+      ...(req.shallowFork ? { shallow: true } : {}),
+    };
   }
 
   async deleteLineage(): Promise<{ deleted: boolean }> {
@@ -2464,6 +2586,21 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return out(false);
   }
 
+  /**
+   * Shallow-forks a lineage at one commit (no parent history, idempotent on explicit `targetLineage`, only reachable
+   * pending objects handed over). Separate method so deferred updates fail closed cleanly (`503 camelfs_updating`).
+   */
+  async forkLineageShallow(req: {
+    targetLineage?: string;
+    sourceRef?: string;
+    targetRef?: string;
+    atCommit?: string;
+    tenantId?: string;
+    internal?: boolean;
+  }): Promise<{ lineage: string; ref: string; commit: string; tree: string; sourceCommit?: string }> {
+    return this.forkLineage({ ...req, shallow: true });
+  }
+
   async forkLineage(req: {
     targetLineage?: string;
     sourceRef?: string;
@@ -2471,6 +2608,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     atCommit?: string;
     tenantId?: string;
     internal?: boolean;
+    shallow?: boolean;
   }): Promise<{ lineage: string; ref: string; commit: string; tree: string; sourceCommit?: string }> {
     if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "forkLineage");
     const meta = this.requireLineage();
@@ -2487,6 +2625,16 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     const targetRef = (req.targetRef ?? "").trim() || DEFAULT_REF;
     const resolved = await this.resolveCommit(req.atCommit?.trim() || req.sourceRef?.trim() || DEFAULT_REF);
+    if (req.shallow) {
+      const explicitTarget = Boolean((req.targetLineage ?? "").trim());
+      if (explicitTarget) {
+        const key = `${targetLineage}\0${targetTenant}\0${targetRef}\0${resolved.hash}`;
+        return this.inFlightShallowForks.run(key, () =>
+          this.forkLineageShallowInternal(meta, targetLineage, targetTenant, targetRef, resolved, Boolean(req.internal)),
+        );
+      }
+      return this.forkLineageShallowInternal(meta, targetLineage, targetTenant, targetRef, resolved, Boolean(req.internal));
+    }
     const treeEntries = await this.getTreeFast(resolved.commit.tree);
 
     // Objects still in this lineage's outbox (not yet in R2) are handed to the new lineage below, which serves them
@@ -2509,7 +2657,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       ...(req.internal ? { internal: true } : {}),
     });
     try {
-      await this.handPendingObjectsTo(targetStub);
+      await this.handPendingObjectsTo(targetStub, undefined, meta);
       await targetStub.finishForkImport(meta.lineage);
     } catch (err) {
       // A fork that did not get every pending object is not handed out: the new lineage goes.
@@ -2526,19 +2674,117 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     };
   }
 
+  private async forkLineageShallowInternal(
+    meta: LineageRow,
+    targetLineage: string,
+    targetTenant: string,
+    targetRef: string,
+    resolved: { hash: string; commit: CommitObject },
+    internal = false,
+  ): Promise<{ lineage: string; ref: string; commit: string; tree: string; sourceCommit?: string }> {
+    const treeEntries = await this.getTreeFast(resolved.commit.tree);
+
+    // Strip parent links so the shallow fork starts as a single root commit with no source history.
+    // Reuse resolved.hash if it is already a canonical root commit; otherwise synthesize a new deterministic root commit.
+    const shallowCommitObj: CommitObject = {
+      tree: resolved.commit.tree,
+      parents: [],
+      author: resolved.commit.author,
+      message: resolved.commit.message,
+      createdAt: resolved.commit.createdAt,
+    };
+    const shallowCommitBytes = encodeCommitBytes(shallowCommitObj);
+    const shallowCommitHash = await hashObject("commit", shallowCommitBytes);
+    const synthesizedNewCommit = shallowCommitHash !== resolved.hash;
+
+    const reachable = new Set<string>();
+    if (resolved.commit.tree) reachable.add(resolved.commit.tree);
+    if (!synthesizedNewCommit) reachable.add(resolved.hash);
+    for (const entry of treeEntries) {
+      if ((entry.type === "file" || entry.type === "symlink") && /^[0-9a-f]{64}$/.test(entry.hash)) {
+        reachable.add(entry.hash);
+      }
+    }
+
+    // Same-tenant shallow forks skip the source's inline flush so unreachable history objects in a small outbox
+    // never force synchronous R2 puts. Cross-tenant forks from "default" keep the inline flush because
+    // importPendingObjects requires same-tenant handover.
+    if (meta.tenant_id !== targetTenant && this.countOutbox() > 0 && this.countOutbox() <= FORK_FLUSH_INLINE_MAX) {
+      await this.flushOutboxToR2(FORK_FLUSH_INLINE_MAX);
+    }
+
+    const targetStub = getCamelfsLineageStub(this.env, targetLineage);
+    const created = await targetStub.createLineage({
+      lineage: targetLineage,
+      tenantId: targetTenant,
+      defaultRef: targetRef,
+      initialCommit: shallowCommitHash,
+      initialTree: resolved.commit.tree,
+      initialCommitObj: shallowCommitObj,
+      initialTreeEntries: treeEntries,
+      failIfExists: true,
+      forkedFrom: meta.lineage,
+      ...(internal ? { internal: true } : {}),
+      shallowFork: {
+        sourceCommit: resolved.hash,
+        enqueueCommit: synthesizedNewCommit,
+      },
+    });
+
+    if (synthesizedNewCommit && !created.shallow) {
+      await targetStub.deleteLineage().catch(() => {});
+      throw new ApiError(
+        503,
+        "camelfs_updating",
+        "This repository's target storage is still updating to support shallow forks; retry in a minute",
+      );
+    }
+
+    if (!created.alreadyExisted || created.handoverOpen) {
+      try {
+        await this.handPendingObjectsTo(targetStub, reachable, meta);
+        if (!this.getLineageMeta()) {
+          throw new ApiError(409, "fork_source_deleted", `lineage "${meta.lineage}" was deleted during the fork`);
+        }
+        await targetStub.finishForkImport(meta.lineage);
+      } catch (err) {
+        // A fork that did not finish its handover is not handed out: the new lineage goes.
+        await targetStub.deleteLineage().catch(() => {});
+        throw err;
+      }
+    }
+
+    return {
+      lineage: created.lineage,
+      ref: created.defaultRef,
+      commit: created.commit,
+      tree: created.tree,
+      sourceCommit: resolved.hash,
+    };
+  }
+
   /**
-   * Copies every object still in this lineage's outbox to `target` (importPendingObjects), in pages of at most
-   * FORK_IMPORT_MAX_BYTES, so a fork serves them without waiting for R2. Both lineages then write them to R2 (the
-   * same keys; a second put of an object is harmless).
+   * Copies objects still in this lineage's outbox to `target` (importPendingObjects), in pages of at most
+   * FORK_IMPORT_MAX_BYTES, so a fork serves them without waiting for R2. When `onlyHashes` is given (shallow fork),
+   * only those reachable objects are read and handed over. Both lineages then write them to R2 (the same keys; a
+   * second put of an object is harmless).
    */
-  private async handPendingObjectsTo(target: RpcStub<CamelfsLineageDO>): Promise<void> {
-    const meta = this.requireLineage();
+  private async handPendingObjectsTo(
+    target: RpcStub<CamelfsLineageDO>,
+    onlyHashes?: ReadonlySet<string>,
+    sourceMeta?: LineageRow,
+  ): Promise<void> {
+    const meta = sourceMeta ?? this.requireLineage();
     const from = { from: meta.lineage, tenantId: meta.tenant_id };
     // This lineage can be deleted while a page is in flight: its unflushed objects would then exist nowhere, so the
     // fork fails rather than answer with a workspace it cannot serve.
     const stillHere = () => {
       if (!this.getLineageMeta()) throw new ApiError(409, "fork_source_deleted", `lineage "${meta.lineage}" was deleted during the fork`);
     };
+    if (onlyHashes) {
+      await this.handFilteredPendingObjectsTo(target, from, stillHere, onlyHashes);
+      return;
+    }
     let after = "";
     for (;;) {
       stillHere();
@@ -2567,6 +2813,87 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
   }
 
+  private async handFilteredPendingObjectsTo(
+    target: RpcStub<CamelfsLineageDO>,
+    from: { from: string; tenantId: string },
+    stillHere: () => void,
+    onlyHashes: ReadonlySet<string>,
+  ): Promise<void> {
+    stillHere();
+    if (onlyHashes.size === 0) return;
+    const outboxTotal = this.countOutbox();
+    if (outboxTotal === 0) return;
+
+    // Pass 1: query only hashes and byte lengths so we do not pull >FORK_IMPORT_MAX_BYTES of BLOBs into memory at once.
+    const matches: Array<{ hash: string; size: number }> = [];
+    if (outboxTotal <= onlyHashes.size) {
+      let after = "";
+      for (;;) {
+        stillHere();
+        const rows = this.sql
+          .exec<{ hash: string; size: number }>(
+            `SELECT hash, LENGTH(data) AS size FROM r2_outbox WHERE hash > ? ORDER BY hash LIMIT ?`,
+            after,
+            FORK_IMPORT_MAX_ROWS,
+          )
+          .toArray();
+        if (rows.length === 0) break;
+        for (const r of rows) {
+          if (onlyHashes.has(r.hash)) matches.push({ hash: r.hash, size: Number(r.size) });
+        }
+        after = rows[rows.length - 1]!.hash;
+      }
+    } else {
+      const sorted = [...onlyHashes].sort();
+      for (let i = 0; i < sorted.length; i += FORK_IMPORT_HASH_CHUNK) {
+        stillHere();
+        const chunk = sorted.slice(i, i + FORK_IMPORT_HASH_CHUNK);
+        const rows = this.sql
+          .exec<{ hash: string; size: number }>(
+            `SELECT hash, LENGTH(data) AS size FROM r2_outbox WHERE hash IN (SELECT value FROM json_each(?)) ORDER BY hash`,
+            JSON.stringify(chunk),
+          )
+          .toArray();
+        for (const r of rows) {
+          matches.push({ hash: r.hash, size: Number(r.size) });
+        }
+      }
+    }
+    if (matches.length === 0) return;
+
+    // Pass 2: load BLOB data only for the current page, bounded by FORK_IMPORT_MAX_ROWS and FORK_IMPORT_MAX_BYTES.
+    let idx = 0;
+    while (idx < matches.length) {
+      const pageHashes: string[] = [];
+      let pageBytes = 0;
+      while (idx < matches.length && pageHashes.length < FORK_IMPORT_MAX_ROWS) {
+        const m = matches[idx]!;
+        if (pageHashes.length > 0 && pageBytes + m.size > FORK_IMPORT_MAX_BYTES) break;
+        pageHashes.push(m.hash);
+        pageBytes += m.size;
+        idx++;
+      }
+      const objects: Array<{ hash: string; kind: ObjectKind; data: Uint8Array }> = [];
+      for (let i = 0; i < pageHashes.length; i += FORK_IMPORT_HASH_CHUNK) {
+        stillHere();
+        const chunk = pageHashes.slice(i, i + FORK_IMPORT_HASH_CHUNK);
+        const rows = this.sql
+          .exec(
+            `SELECT hash, kind, data FROM r2_outbox WHERE hash IN (SELECT value FROM json_each(?)) ORDER BY hash`,
+            JSON.stringify(chunk),
+          )
+          .toArray() as unknown as Array<{ hash: string; kind: ObjectKind; data: unknown }>;
+        for (const r of rows) {
+          objects.push({ hash: r.hash, kind: r.kind, data: toBytes(r.data) });
+        }
+      }
+      if (objects.length === 0) continue;
+      await this.testHold("fork_import_page");
+      stillHere();
+      await target.importPendingObjects({ ...from, objects });
+    }
+  }
+
   /**
    * A fork's source hands over the objects it has not written to R2 yet (handPendingObjectsTo). Each must hash to its
    * name; it is kept like a fresh write (served from here, blobs also hot, and queued for R2). Called only by
@@ -2578,7 +2905,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     objects: Array<{ hash: string; kind: ObjectKind; data: Uint8Array }>;
   }): Promise<{ imported: number }> {
     const meta = this.requireLineage();
-    const parent = this.ctx.storage.kv.get<{ lineage: string; tenantId: string; open: boolean }>(FORK_PARENT_KEY);
+    const parent = this.ctx.storage.kv.get<ForkParentMeta>(FORK_PARENT_KEY);
     // Only this lineage's own fork parent, of the same tenant, while the handover is open: no other lineage, and no
     // later call, can add objects here.
     if (!parent || !parent.open || parent.lineage !== req.from || parent.tenantId !== meta.tenant_id || req.tenantId !== meta.tenant_id) {
