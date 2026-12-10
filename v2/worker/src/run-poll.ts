@@ -276,20 +276,38 @@ const MIN_KEPT_TEXT = 200;
  * truncates the reply itself.
  */
 const RUN_REPLY_HEAD = [
-  "taskId", "status", "cursor", "moreEvents", "nextPollSeconds", "agentId", "agentKey", "runId", "usage", "error",
-  "filesChangedCount", "filesChangedHidden", "filesChangedTruncated", "truncated", "hint", "note",
+  "taskId", "status", "cursor", "moreEvents", "nextPollSeconds", "agentId", "agentKey", "runId", "usage",
+  "filesChangedCount", "filesChangedHidden", "filesChangedTruncated", "truncated", "hint", "note", "error",
 ];
 /** Where a trimmed field can be read in full. */
 const RUN_REPLY_REST: Record<string, string> = {
   filesChanged: "every change is in the agent's workspace (list_files, or git status in its repository)",
   toolCalls: "get_history lists every tool call",
-  output: "GET /v2/agents/<agent>/runs/<runId> returns the full output",
+  output: "get_history, or GET /v2/agents/<agent>/runs/<runId>, returns the full output",
   text: "get_history, or GET /v2/agents/<agent>/runs/<runId>, returns the full reply",
   inputs: "list_inputs lists every pending input",
   newEvents: "poll again with the returned cursor for the rest",
 };
 
 const prettyBytes = (value: unknown) => utf8.encode(JSON.stringify(value, null, 2)).byteLength;
+
+/**
+ * A run error small enough to keep whole: a string, or `code`, `message` and `providerError`, each clipped (any other
+ * property of a stored error is left out).
+ */
+function boundedError(err: unknown): unknown {
+  const clipText = (v: unknown, max: number) =>
+    typeof v === "string" && v.length > max ? `${headOf(v, max - 1)}…` : v;
+  if (typeof err === "string") return clipText(err, MAX_REPLY_ERROR_TEXT);
+  if (!err || typeof err !== "object") return err;
+  const e = err as Record<string, unknown>;
+  if (prettyBytes(e) <= MAX_REPLY_ERROR_TEXT) return err;
+  const out: Record<string, unknown> = {};
+  for (const [key, max] of [["code", 100], ["message", MAX_REPLY_ERROR_TEXT], ["providerError", 100]] as const) {
+    if (e[key] !== undefined) out[key] = typeof e[key] === "string" ? clipText(e[key], max) : String(e[key]).slice(0, max);
+  }
+  return out;
+}
 
 /**
  * Bounds a run reply to `maxBytes` of pretty-printed JSON. The fixed fields (RUN_REPLY_HEAD: task id, status, cursor,
@@ -299,16 +317,18 @@ const prettyBytes = (value: unknown) => utf8.encode(JSON.stringify(value, null, 
  * `truncated` saying what was kept and where to read the rest. newEvents is shortened only after every other variable
  * field is gone, keeps at least one event, and moves the cursor back to the last event kept, so the next poll repeats
  * nothing and skips nothing. A reply that already fits keeps every value as it was (only the key order changes).
+ * `error` is the last fixed field and is cut to a string or `code`, `message` (2,000 characters) and `providerError`.
+ * `wrap` is what is actually sent when the reply is nested in a larger result (start_agent's `{ agent, run }`): the cap
+ * is measured on it, nesting indentation included.
  */
-export function boundRunReply(reply: Record<string, unknown>, maxBytes = MAX_RUN_REPLY_BYTES): Record<string, unknown> {
+export function boundRunReply(
+  reply: Record<string, unknown>, maxBytes = MAX_RUN_REPLY_BYTES, wrap: (reply: Record<string, unknown>) => unknown = (r) => r,
+): Record<string, unknown> {
   const head: Record<string, unknown> = {};
   const body: Record<string, unknown> = {};
   for (const key of RUN_REPLY_HEAD) if (reply[key] !== undefined) head[key] = reply[key];
   for (const [key, value] of Object.entries(reply)) if (!(key in head) && value !== undefined) body[key] = value;
-  const err = head.error as { message?: unknown } | null | undefined;
-  if (err && typeof err === "object" && typeof err.message === "string" && err.message.length > MAX_REPLY_ERROR_TEXT) {
-    head.error = { ...err, message: `${headOf(err.message, MAX_REPLY_ERROR_TEXT - 1)}…` };
-  }
+  if (head.error !== undefined) head.error = boundedError(head.error);
   const notes: Record<string, string> = { ...(head.truncated as Record<string, string> | undefined) };
   const assemble = () => {
     const out: Record<string, unknown> = {};
@@ -322,7 +342,7 @@ export function boundRunReply(reply: Record<string, unknown>, maxBytes = MAX_RUN
     return Object.assign(out, body);
   };
   const original: Record<string, number> = {};
-  while (prettyBytes(assemble()) > maxBytes) {
+  while (prettyBytes(wrap(assemble())) > maxBytes) {
     const others = Object.keys(body).filter((k) => k !== "newEvents");
     const key = others.length
       ? others.reduce((a, b) => (prettyBytes(body[b]) > prettyBytes(body[a]) ? b : a))
@@ -330,7 +350,18 @@ export function boundRunReply(reply: Record<string, unknown>, maxBytes = MAX_RUN
     const value = body[key];
     const rest = RUN_REPLY_REST[key] ?? "not shown here";
     if (key === "newEvents") {
-      if (!Array.isArray(value) || value.length <= 1) break; // Head and one event: always well under any cap we set.
+      if (!Array.isArray(value)) break; // Nothing left to trim: only the fixed fields (each bounded) remain.
+      if (value.length <= 1) {
+        // One event left and still too large (a caller's own events or cap): keep its seq and type, as
+        // compactRunEvents does, so the cursor still points just past it.
+        const only = value[0] as CompactEvent | undefined;
+        if (only && Object.keys(only).some((k) => k !== "seq" && k !== "type")) {
+          body[key] = [{ seq: only.seq, type: only.type }];
+          notes[key] = `kept the type of 1 event; ${rest}`;
+          continue;
+        }
+        break;
+      }
       original[key] ??= value.length;
       const kept = value.slice(0, Math.ceil(value.length / 2)) as CompactEvent[];
       body[key] = kept;
@@ -344,7 +375,11 @@ export function boundRunReply(reply: Record<string, unknown>, maxBytes = MAX_RUN
     } else if (Array.isArray(value) && value.length > 1) {
       original[key] ??= value.length;
       body[key] = value.slice(0, Math.floor(value.length / 2));
-      notes[key] = `kept the first ${(body[key] as unknown[]).length} of ${original[key]}; ${rest}`;
+      // The file list is already the first 50 of a longer list: name the total outside caches, not 50.
+      const of = key === "filesChanged" && typeof head.filesChangedCount === "number"
+        ? `${head.filesChangedCount - Number(head.filesChangedHidden ?? 0)} paths outside caches`
+        : `${original[key]}`;
+      notes[key] = `kept the first ${(body[key] as unknown[]).length} of ${of}; ${rest}`;
     } else {
       delete body[key];
       notes[key] = `left out (too large for one reply); ${rest}`;

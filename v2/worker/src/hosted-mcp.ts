@@ -36,7 +36,7 @@ import {
 import { DEFAULT_MODEL_ID } from "./model-ids.ts";
 import {
   DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS, TASK_STATUS_DEFAULT_WAIT_SECONDS, eventCursorSchema, isRunInFlight, parseTaskId, refuseWorkflowHandle,
-  boundRunReply, readRunEvents, resolveWaitMs, runTaskId, stillRunningFields, waitSecondsSchema,
+  MAX_RUN_REPLY_BYTES, boundRunReply, readRunEvents, resolveWaitMs, runTaskId, stillRunningFields, waitSecondsSchema,
 } from "./run-poll.ts";
 import { getSkillStore, normalizeSkillSelectors } from "./skills.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
@@ -228,6 +228,9 @@ Most tools accept either an agent's key or its ID (agt_...).`,
 - Long-poll to follow a run: task_status({ taskId, cursor, waitSeconds }) or get_run({ agent, runId, cursor, waitSeconds })
   returns newEvents since cursor (type, seq, tool name or short text; at most 50 events / 20 KB) and the next cursor.
   Call again with that cursor until status is completed, failed, cancelled or input_required.
+  A run reply is at most 40 KB with taskId, status and cursor first; filesChanged lists at most 50 paths (caches such
+  as node_modules and the pnpm store left out, filesChangedCount counts all); a shortened field is named in truncated
+  with where to read the rest.
 - For long work: send_message({ ..., wait: false }), then poll task_status with the returned taskId and cursor.
 - taskId format: run:<agentKey>:<runId> or swarm:<id>. Progress notifications (_meta.progressToken) keep working while a call waits.
 
@@ -854,11 +857,14 @@ async function readRunEventsWithin(stub: RpcStub<AgentDO>, runId: string, cursor
  * Waits up to `waitMs` (already capped by run-poll.ts resolveWaitMs) for the run, then summarizes it with its task
  * handle and event cursor. Given `cursor`, also returns the run's compact events newer than it. A run still going
  * at the deadline (or when not waiting) gets where-to-poll-next fields; that is a normal result, never an error.
+ * `shape.extend` adds a tool's own fields from the settled run, and `shape.wrap` nests the reply in the tool's result;
+ * both happen inside the one 40 KB bound (run-poll.ts boundRunReply), so what the tool returns fits it.
  */
 export async function followAndSummarizeRun(
   stub: RpcStub<AgentDO>, agent: { id: string; key: string }, run: RunRecord, waitMs: number, extra: McpExtra,
   cursor?: number,
-) {
+  shape: { extend?: (run: RunRecord) => Record<string, unknown>; wrap?: (reply: Record<string, unknown>) => unknown } = {},
+): Promise<Record<string, unknown>> {
   let current = run;
   if (waitMs > 0) {
     const outcome = await followAgentRun(stub, run, extra, { deadlineMs: waitMs });
@@ -887,7 +893,8 @@ export async function followAndSummarizeRun(
     taskId: runTaskId(agent.key, current.id),
     ...pickDefined(events),
     ...(isRunInFlight(current.status) ? stillRunningFields(agent.key, current.id, waitMs) : {}),
-  });
+    ...shape.extend?.(current),
+  }, MAX_RUN_REPLY_BYTES, shape.wrap);
 }
 
 /** Opens the agent event socket within `ms`, else follows by polling (a socket that opens late is closed). */
@@ -1443,7 +1450,8 @@ function createTenantMcpServer(
       const agent = await upsertAgent({ key, ...pickDefined({ instructions, model, githubRepos, sandbox, network }) });
       const run = await startPreparedRun(env, ctx, runCreds, agent.id, { prompt: message, wait: false });
       const waitMs = resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS);
-      return { agent, run: await followAndSummarizeRun(getAgentStub(env, agent.id), { id: agent.id, key: agent.key }, run, waitMs, extra) };
+      const wrap = (r: Record<string, unknown>) => ({ agent, run: r });
+      return wrap(await followAndSummarizeRun(getAgentStub(env, agent.id), { id: agent.id, key: agent.key }, run, waitMs, extra, undefined, { wrap }));
     }, { scope: "agent:admin" });
 
   async function upsertAgent({ key, ...rest }: { key: string } & Record<string, unknown>) {
