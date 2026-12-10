@@ -23,16 +23,22 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { normalizeTaskNotify } from "../lib/task-notify.ts";
 import { inTransaction, queueWorkflowOutbox } from "../lib/workflow-notify.ts";
 import { armDeliveryAlarmAndDrain } from "../agent/delivery.ts";
-import { ApiError, type AgentConfig, type AuthContext } from "../types.ts";
+import { ApiError, type AgentConfig, type AuthContext, type RunRecord } from "../types.ts";
+import { apiError } from "../lib/error-codes.ts";
+import { assertWorkflowModelAvailable, createWorkflowModelLookup } from "../lib/workflow-models.ts";
+import { concreteModelId } from "../model-ids.ts";
+import { requestsDefaultModel } from "../starter-credit.ts";
 import { assertMayRunDefinitionWorkers } from "./definition-access.ts";
 import {
   WF_MAX_WALL_MS,
   type WorkflowExecutionSummary,
   type WorkflowHostCallbacks,
+  type WorkflowPerModelUsage,
   type WorkflowPhase,
   type WorkflowPhaseSpec,
   type WorkflowRecord,
   type WorkflowStatus,
+  type WorkflowStepMeta,
 } from "../workflows.ts";
 import {
   cleanupEphemeralAgent,
@@ -138,6 +144,7 @@ export function workflowRunnerAuth(auth: AuthContext): WorkflowRunnerAuth {
 export interface WorkflowPersistedState {
   budgetUsd?: number | null;
   totalCostUsd?: number;
+  perModel?: Record<string, WorkflowPerModelUsage>;
   childrenStarted?: number;
   keptChildrenCount?: number;
   pauseOnBudget?: boolean;
@@ -428,7 +435,12 @@ function isNonRetryableChildError(err: unknown): boolean {
     err.code === "workflow_reentrant_agent" ||
     err.code === "agent_exists" ||
     err.code === "insufficient_credits" ||
-    err.code === "invalid_request"
+    err.code === "invalid_request" ||
+    err.code === "unknown_model" ||
+    err.code === "model_unavailable" ||
+    err.code === "model_retired" ||
+    err.code === "mock_model_disabled" ||
+    err.code === "model_provider_required"
   );
 }
 
@@ -519,15 +531,19 @@ export interface WorkflowExecutionController {
   >;
   emitStarted(): void;
   getTotalCostUsd(): number;
+  getPerModel(): Record<string, WorkflowPerModelUsage>;
   enrichSummary(summary: WorkflowExecutionSummary): WorkflowExecutionSummary;
   flushPendingCleanups(): Promise<void>;
   /**
-   * `wf.agent` steps (runs of the host agent) against the budget, as `wf.run` children are: wait while paused at it
-   * (or fail when the workflow does not pause), and the run's spend limit is what is left before the 2x stop.
+   * Executes `wf.agent(prompt, opts)`: runs on the host agent when `opts.model` is omitted or matches the host's
+   * model, or on an ephemeral worker configured from the host agent with `opts.model` when overriding per step.
    */
-  beforeAgentStep(): Promise<{ spendLimitUsd?: number }>;
-  /** Adds a finished `wf.agent` run's cost; at 2x the budget the workflow stops (not catchable by the script). */
-  afterAgentStep(costUsd: number): void;
+  runAgentStep(
+    prompt: string,
+    opts: Record<string, unknown> | undefined,
+    meta: WorkflowStepMeta | undefined,
+    runOnHost: (gate: { spendLimitUsd?: number }) => Promise<RunRecord>,
+  ): Promise<{ id: string; status: string; text: string; output: unknown; model: string }>;
   onSettled(record: WorkflowRecord): void;
   onFailed(err: unknown, record: WorkflowRecord): void;
 }
@@ -644,11 +660,33 @@ export function createWorkflowExecutionController(
   );
   const definitionCache = new Map<string, { slug: string; config: Partial<SwarmWorkerConfig> } | null>();
   const projectedParent = projectParentConfig(cfg);
+  const perModel: Record<string, WorkflowPerModelUsage> = {};
+  if (restored?.perModel && typeof restored.perModel === "object" && !Array.isArray(restored.perModel)) {
+    for (const [m, u] of Object.entries(restored.perModel)) {
+      if (m && u && typeof u === "object" && Number.isFinite(u.steps) && Number.isFinite(u.costUsd)) {
+        perModel[m] = { steps: Math.max(0, Math.trunc(u.steps)), costUsd: Math.max(0, Number(u.costUsd.toFixed(8))) };
+      }
+    }
+  }
+  const snapshotPerModel = (): Record<string, WorkflowPerModelUsage> => {
+    const out: Record<string, WorkflowPerModelUsage> = {};
+    for (const [m, u] of Object.entries(perModel)) out[m] = { steps: u.steps, costUsd: u.costUsd };
+    return out;
+  };
+  const recordModelSpend = (model: string, costUsd: number) => {
+    const prev = perModel[model] ?? { steps: 0, costUsd: 0 };
+    const add = Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0;
+    perModel[model] = {
+      steps: prev.steps + 1,
+      costUsd: Number((prev.costUsd + add).toFixed(8)),
+    };
+  };
 
   const persistDurableState = (statusOverride?: WorkflowStatus) => {
     if (t.destroying) return;
     const base = getBaseRecord();
     const status = statusOverride ?? (idle ? "idle" : "running");
+    const modelSummary = snapshotPerModel();
     const updated: WorkflowRecord = {
       ...base,
       status,
@@ -656,6 +694,7 @@ export function createWorkflowExecutionController(
       ...(description !== undefined ? { description } : {}),
       ...(phases.length > 0 ? { phases: [...phases] } : {}),
       costUsd: totalCostUsd,
+      perModel: modelSummary,
     };
     writeRecord(updated);
     try {
@@ -664,6 +703,7 @@ export function createWorkflowExecutionController(
         JSON.stringify({
           budgetUsd: budgetUsd ?? null,
           totalCostUsd,
+          perModel: modelSummary,
           childrenStarted,
           keptChildrenCount,
           pauseOnBudget,
@@ -764,31 +804,53 @@ export function createWorkflowExecutionController(
     { once: true },
   );
 
-  let defaultModelPromise: Promise<string | undefined> | null = null;
-  const getCachedDefaultModel = (): Promise<string | undefined> => {
-    if (!defaultModelPromise) {
-      defaultModelPromise = getTenantStub(t.env, cfg.tenantId)
-        .getMe()
-        .then((me) => me.defaultModel)
-        .catch(() => undefined);
-    }
-    return defaultModelPromise;
-  };
+  const modelLookup = createWorkflowModelLookup(t.env, cfg.tenantId);
 
   const pendingCleanups = new Map<string, { agentId: string; agentKey: string }>();
 
+  const throwRunaway = (): never => {
+    throw new ApiError(
+      402,
+      "workflow_budget_exceeded",
+      `Workflow runaway spend stopped ($${totalCostUsd.toFixed(6)}${budgetUsd ? ` >= ${SWARM_RUNAWAY_SPEND_FACTOR}x budget $${budgetUsd.toFixed(6)}` : ""})`,
+    );
+  };
+  const assertActive = () => {
+    if (runawayExceeded) throwRunaway();
+    if (abortController.signal.aborted) {
+      throw new ApiError(409, "workflow_stopped", "Workflow was stopped");
+    }
+  };
+  const dropEphemeral = async (key: string, agentId: string, agentKey: string) => {
+    pendingCleanups.delete(key);
+    await cleanupEphemeralAgent(t.env, cfg.tenantId, agentId, agentKey);
+  };
+  const bumpChildCount = () => {
+    if (++childrenStarted > maxChildren) {
+      throw new ApiError(429, "workflow_child_limit_exceeded", `Workflow exceeded maximum child runs (${maxChildren})`);
+    }
+  };
+  const launchChild = (
+    params: Omit<Parameters<typeof executeSwarmChild>[0], "env" | "tenantId" | "definitionCache" | "budget" | "parentContext" | "signal">,
+  ) =>
+    executeSwarmChild({
+      env: t.env,
+      tenantId: cfg.tenantId,
+      definitionCache,
+      budget: innerBudget,
+      parentContext: {
+        parentAgentId: cfg.id,
+        parentKey: cfg.key,
+        parentConfig: projectedParent,
+        forbidSelfTarget: insideActiveRun,
+      },
+      signal: abortController.signal,
+      ...params,
+    });
+
   const waitWhilePausedForBudget = async (): Promise<void> => {
     while (budgetUsd !== undefined && totalCostUsd >= budgetUsd) {
-      if (runawayExceeded) {
-        throw new ApiError(
-          402,
-          "workflow_budget_exceeded",
-          `Workflow runaway spend stopped ($${totalCostUsd.toFixed(6)} >= ${SWARM_RUNAWAY_SPEND_FACTOR}x budget $${budgetUsd.toFixed(6)})`,
-        );
-      }
-      if (abortController.signal.aborted) {
-        throw new ApiError(409, "workflow_stopped", "Workflow was stopped");
-      }
+      assertActive();
       if (!pauseOnBudget) {
         throw new ApiError(
           402,
@@ -814,16 +876,7 @@ export function createWorkflowExecutionController(
       await new Promise<void>((resolve) => {
         idleWaiters.push(resolve);
       });
-      if (runawayExceeded) {
-        throw new ApiError(
-          402,
-          "workflow_budget_exceeded",
-          `Workflow runaway spend stopped ($${totalCostUsd.toFixed(6)})`,
-        );
-      }
-      if (abortController.signal.aborted) {
-        throw new ApiError(409, "workflow_stopped", "Workflow was stopped");
-      }
+      assertActive();
     }
   };
 
@@ -900,6 +953,7 @@ export function createWorkflowExecutionController(
       status: record.status,
       resultType,
       costUsd: record.costUsd ?? totalCostUsd,
+      perModel: record.perModel ?? snapshotPerModel(),
       error: record.error ?? null,
     });
     pruneCompletedStepCache(t);
@@ -925,6 +979,9 @@ export function createWorkflowExecutionController(
     getTotalCostUsd() {
       return totalCostUsd;
     },
+    getPerModel() {
+      return snapshotPerModel();
+    },
     enrichSummary(summary: WorkflowExecutionSummary): WorkflowExecutionSummary {
       return {
         ...summary,
@@ -932,34 +989,175 @@ export function createWorkflowExecutionController(
         ...(description !== undefined ? { description } : {}),
         ...(phases.length > 0 ? { phases: [...phases] } : {}),
         costUsd: totalCostUsd,
+        perModel: snapshotPerModel(),
       };
     },
     flushPendingCleanups,
-    async beforeAgentStep() {
-      if (runawayExceeded) {
-        throw new ApiError(402, "workflow_budget_exceeded", `Workflow runaway spend stopped ($${totalCostUsd.toFixed(6)})`);
+    async runAgentStep(prompt, opts, meta, runOnHost) {
+      assertActive();
+      let requestedModel: string | undefined;
+      if (opts?.model !== undefined && opts.model !== null) {
+        if (typeof opts.model !== "string" || !opts.model.trim()) {
+          throw apiError("invalid_request", "wf.agent `model` must be a non-empty string");
+        }
+        if (cfg.workflowRoster) {
+          throw apiError("workflow_target_forbidden", "'model' override is not allowed when workflowRoster is configured");
+        }
+        requestedModel = opts.model.trim();
       }
-      if (abortController.signal.aborted) {
-        throw new ApiError(409, "workflow_stopped", "Workflow was stopped");
-      }
+      const cachedDefaultModel = await modelLookup.getDefaultModel();
+      const hostConcreteModel = requestsDefaultModel(cfg.model)
+        ? concreteModelId(cachedDefaultModel, t.env)
+        : concreteModelId(cfg.model, t.env);
+      const effectiveModel = requestedModel
+        ? await assertWorkflowModelAvailable(requestedModel, modelLookup, cfg.keyScope ?? null)
+        : hostConcreteModel;
+
       await waitWhilePausedForBudget();
-      if (budgetUsd === undefined || budgetUsd <= 0) return {};
-      const left = Number((budgetUsd * SWARM_RUNAWAY_SPEND_FACTOR - totalCostUsd).toFixed(8));
-      return left > 0 ? { spendLimitUsd: left } : {};
-    },
-    afterAgentStep(costUsd: number) {
-      if (!(costUsd > 0)) return;
-      totalCostUsd = Number((totalCostUsd + costUsd).toFixed(8));
-      // Concurrent wf.run siblings read the same budget: they stop launching once wf.agent spend exhausts it too.
-      innerBudget?.recordSpend(costUsd);
-      persistDurableState();
-      if (budgetUsd !== undefined && budgetUsd > 0 && totalCostUsd >= budgetUsd * SWARM_RUNAWAY_SPEND_FACTOR) {
-        triggerRunawayAbort(totalCostUsd, budgetUsd);
-        throw new ApiError(
-          402,
-          "workflow_budget_exceeded",
-          `Workflow runaway spend stopped ($${totalCostUsd.toFixed(6)} >= ${SWARM_RUNAWAY_SPEND_FACTOR}x budget $${budgetUsd.toFixed(6)})`,
-        );
+
+      const emitAgentEnded = (info: {
+        model: string;
+        costUsd: number;
+        id?: string;
+        agentId?: string;
+        agentKey: string;
+        status: string;
+        error?: { code?: string; message?: string } | null;
+        ephemeral: boolean;
+      }) =>
+        emitDurable("workflow_agent_ended", {
+          stepKey: meta?.stepKey ?? null,
+          model: info.model,
+          ...(info.agentId ? { agentId: info.agentId } : {}),
+          agentKey: info.agentKey,
+          ...(info.id ? { runId: info.id } : {}),
+          status: info.status,
+          costUsd: info.costUsd,
+          error: info.error ?? null,
+          ephemeral: info.ephemeral,
+        });
+
+      const settleAgentStep = (info: Parameters<typeof emitAgentEnded>[0]) => {
+        if (info.costUsd > 0) {
+          totalCostUsd = Number((totalCostUsd + info.costUsd).toFixed(8));
+          if (!info.ephemeral) innerBudget?.recordSpend(info.costUsd);
+        }
+        recordModelSpend(info.model, info.costUsd);
+        persistDurableState();
+        emitAgentEnded(info);
+      };
+
+      const baseKey = meta?.idempotencyKey || (await sha256Hex(`${scope}:${meta?.stepKey ?? prompt}`));
+      const ephemeralKey = `wfw_${baseKey.slice(0, 20)}`;
+      const useEphemeral = Boolean(requestedModel && effectiveModel !== hostConcreteModel);
+      emitDurable("workflow_agent_started", {
+        stepKey: meta?.stepKey ?? null,
+        model: effectiveModel,
+        agentKey: useEphemeral ? ephemeralKey : cfg.key,
+        ephemeral: useEphemeral,
+      });
+
+      if (!useEphemeral) {
+        const left =
+          budgetUsd !== undefined && budgetUsd > 0
+            ? Number((budgetUsd * SWARM_RUNAWAY_SPEND_FACTOR - totalCostUsd).toFixed(8))
+            : undefined;
+        const run = await runOnHost(left && left > 0 ? { spendLimitUsd: left } : {});
+        settleAgentStep({
+          model: effectiveModel,
+          costUsd: run.usage?.costUsd ?? 0,
+          id: run.id,
+          agentKey: cfg.key,
+          status: run.status,
+          error: run.error ?? null,
+          ephemeral: false,
+        });
+        if (budgetUsd !== undefined && budgetUsd > 0 && totalCostUsd >= budgetUsd * SWARM_RUNAWAY_SPEND_FACTOR) {
+          triggerRunawayAbort(totalCostUsd, budgetUsd);
+          throwRunaway();
+        }
+        return { id: run.id, status: run.status, text: run.text, output: run.output, model: effectiveModel };
+      }
+
+      bumpChildCount();
+      const idempotencyKey = `wfstep:${baseKey.slice(0, 32)}`;
+      const cleanupKey = meta?.stepKey ?? idempotencyKey;
+      const outputSchema =
+        opts?.outputSchema && typeof opts.outputSchema === "object" && !Array.isArray(opts.outputSchema)
+          ? (opts.outputSchema as Record<string, unknown>)
+          : null;
+
+      const workerConfig: SwarmWorkerConfig = {
+        model: effectiveModel,
+        instructions: cfg.instructions,
+        keyScope: cfg.keyScope ?? null,
+        builtins: cfg.builtins.filter((b) => b !== "delegate" && b !== "swarm" && b !== "workflows"),
+        ...(cfg.repoId !== null ? { repoId: cfg.repoId } : {}),
+      };
+      for (const k of [
+        "language", "builtinTools", "approvalRequired", "skills", "tools", "mcpServers",
+        "thinkingLevel", "browser", "search", "network", "webTools", "workspace", "sandbox", "history",
+      ] as const) {
+        if (cfg[k] !== undefined) (workerConfig as Record<string, unknown>)[k] = cfg[k];
+      }
+
+      let provisionedEphemeral: { agentId: string; agentKey: string } | null = null;
+      try {
+        const res = await launchChild({
+          target: { config: workerConfig },
+          prompt,
+          idempotencyKey,
+          ephemeralKey,
+          options: { ...(outputSchema ? { outputSchema } : {}), keepAgent: false },
+          cachedDefaultModel,
+          onWorkerProvisioned: (info) => {
+            if (info.ephemeral) {
+              provisionedEphemeral = { agentId: info.agentId, agentKey: info.agentKey };
+              pendingCleanups.set(cleanupKey, provisionedEphemeral);
+            }
+          },
+        });
+        const actualModel = res.model || effectiveModel;
+        settleAgentStep({
+          model: actualModel,
+          costUsd: res.costUsd ?? 0,
+          id: res.runId,
+          agentId: res.agentId,
+          agentKey: res.agentKey,
+          status: res.status,
+          error: res.error ?? null,
+          ephemeral: true,
+        });
+        const runaway = Boolean(budgetUsd && totalCostUsd >= budgetUsd * SWARM_RUNAWAY_SPEND_FACTOR);
+        if (runaway) triggerRunawayAbort(totalCostUsd, budgetUsd!);
+        if ((runaway || res.status !== "completed") && res.ephemeral) {
+          await dropEphemeral(cleanupKey, res.agentId, res.agentKey);
+        }
+        if (runaway) throwRunaway();
+        return {
+          id: res.runId,
+          status: res.status,
+          text: res.text,
+          output: res.output,
+          model: actualModel,
+        };
+      } catch (err) {
+        if (provisionedEphemeral) {
+          const ep = provisionedEphemeral as { agentId: string; agentKey: string };
+          await dropEphemeral(cleanupKey, ep.agentId, ep.agentKey);
+        }
+        emitAgentEnded({
+          model: effectiveModel,
+          agentKey: provisionedEphemeral ? (provisionedEphemeral as { agentKey: string }).agentKey : ephemeralKey,
+          status: "failed",
+          costUsd: 0,
+          error: {
+            code: err instanceof ApiError ? err.code : "workflow_failed",
+            message: err instanceof Error ? err.message : String(err),
+          },
+          ephemeral: true,
+        });
+        throw err;
       }
     },
     onSettled(record: WorkflowRecord) {
@@ -1008,16 +1206,7 @@ export function createWorkflowExecutionController(
       },
 
       async runOtherAgentStep(req: WorkflowRunStepRequest): Promise<unknown> {
-        if (runawayExceeded) {
-          throw new ApiError(
-            402,
-            "workflow_budget_exceeded",
-            `Workflow runaway spend stopped ($${totalCostUsd.toFixed(6)})`,
-          );
-        }
-        if (abortController.signal.aborted) {
-          throw new ApiError(409, "workflow_stopped", "Workflow was stopped");
-        }
+        assertActive();
         const prompt = normalizeSwarmPrompt(req.prompt);
         const rawOpts = parseWorkflowRunOptions(req.opts);
         const resolved = resolveWorkflowTarget(cfg, req.target, rawOpts);
@@ -1029,39 +1218,71 @@ export function createWorkflowExecutionController(
           explicitKeep === undefined && Boolean(cfg.workflowRoster) && keptChildrenCount < WF_ROSTER_KEEP_CHILDREN_CAP;
         const keepAgent = Boolean(explicitKeep ?? keepForRoster);
 
+        const loadDef = async (slug: string) => {
+          let cached = definitionCache.get(slug);
+          if (cached === undefined) {
+            const entry = await getTenantStub(t.env, cfg.tenantId).getDefinition(slug);
+            cached = entry ? { slug: entry.slug, config: entry.config as Partial<SwarmWorkerConfig> } : null;
+            definitionCache.set(slug, cached);
+          }
+          return cached;
+        };
+
         if (runnerAuth && resolved.definitionSlug && !checkedDefinitions.has(resolved.definitionSlug)) {
-          const def = await getTenantStub(t.env, cfg.tenantId).getDefinition(resolved.definitionSlug);
+          const def = await loadDef(resolved.definitionSlug);
           if (def) assertMayRunDefinitionWorkers(runnerAuth as AuthContext, resolved.definitionSlug, def.config as { credentials?: unknown });
           checkedDefinitions.add(resolved.definitionSlug);
         }
 
+        const normTarget = normalizeSwarmTarget(resolved.target);
+        let stepModel: string;
+        if (normTarget.kind === "config" || normTarget.kind === "definition") {
+          let rawModel: string | undefined = opts.model;
+          let stepScope: string | null | undefined = cfg.keyScope;
+          if (normTarget.kind === "config") {
+            rawModel ??= normTarget.config.model;
+            stepScope = normTarget.config.keyScope ?? cfg.keyScope;
+          } else {
+            const cachedDef = await loadDef(normTarget.definition);
+            const explicitModel = opts.model ?? normTarget.overrides.model;
+            stepScope = normTarget.overrides.keyScope ?? cachedDef?.config.keyScope ?? cfg.keyScope;
+            if (!cachedDef) {
+              if (explicitModel !== undefined) await assertWorkflowModelAvailable(explicitModel, modelLookup, stepScope ?? null);
+              throw apiError("definition_not_found", `Agent definition '${normTarget.definition}' not found`);
+            }
+            rawModel = explicitModel ?? cachedDef.config.model;
+          }
+          stepModel = await assertWorkflowModelAvailable(rawModel ?? cfg.model ?? "camelrun/default", modelLookup, stepScope ?? null);
+        } else {
+          const validatedOptModel =
+            opts.model !== undefined
+              ? await assertWorkflowModelAvailable(opts.model, modelLookup, cfg.keyScope ?? null)
+              : undefined;
+          const entry = await getTenantStub(t.env, cfg.tenantId).resolveAgent(normTarget.agentIdOrKey);
+          if (!entry) throw apiError("agent_not_found", `Target agent '${normTarget.agentIdOrKey}' not found`);
+          const entryModel = requestsDefaultModel(entry.model)
+            ? concreteModelId(await modelLookup.getDefaultModel(), t.env)
+            : await assertWorkflowModelAvailable(entry.model, modelLookup, entry.keyScope ?? cfg.keyScope ?? null);
+          if (validatedOptModel !== undefined && validatedOptModel !== entryModel) {
+            throw apiError(
+              "invalid_request",
+              `Cannot override model to '${validatedOptModel}' on existing agent '${entry.key}' ('${entryModel}'); use { config: { model } } or { definition, model }`,
+            );
+          }
+          stepModel = entryModel;
+        }
+        const cachedDefaultModel = await modelLookup.getDefaultModel();
+
         await waitWhilePausedForBudget();
 
         const baseKey = req.idempotencyKey || (await sha256Hex(`${req.scope}:${req.stepKey}`));
-        const cachedDefaultModel = await getCachedDefaultModel();
 
         let lastResult: Awaited<ReturnType<typeof executeSwarmChild>> | null = null;
         let lastError: unknown = null;
 
         for (let attempt = 0; attempt <= retries; attempt++) {
-          if (runawayExceeded) {
-            throw new ApiError(
-              402,
-              "workflow_budget_exceeded",
-              `Workflow runaway spend stopped ($${totalCostUsd.toFixed(6)})`,
-            );
-          }
-          if (abortController.signal.aborted) {
-            throw new ApiError(409, "workflow_stopped", "Workflow was stopped");
-          }
-          childrenStarted++;
-          if (childrenStarted > maxChildren) {
-            throw new ApiError(
-              429,
-              "workflow_child_limit_exceeded",
-              `Workflow exceeded maximum child runs (${maxChildren})`,
-            );
-          }
+          assertActive();
+          bumpChildCount();
 
           const attemptSuffix = attempt === 0 ? "" : `_r${attempt}`;
           const idempotencyKey = `wfstep:${baseKey.slice(0, 32)}${attemptSuffix}`;
@@ -1077,6 +1298,7 @@ export function createWorkflowExecutionController(
             childAgentKey: ephemeralKey,
             definition: resolved.definitionSlug ?? null,
             agentName: opts.name ?? resolved.definitionSlug ?? null,
+            model: stepModel,
             stepKey: req.stepKey,
             attempt,
             retained: keepAgent,
@@ -1084,9 +1306,7 @@ export function createWorkflowExecutionController(
 
           let provisionedEphemeral: { agentId: string; agentKey: string } | null = null;
           try {
-            const res = await executeSwarmChild({
-              env: t.env,
-              tenantId: cfg.tenantId,
+            const res = await launchChild({
               target: resolved.target,
               prompt,
               idempotencyKey,
@@ -1097,15 +1317,6 @@ export function createWorkflowExecutionController(
                 keepAgent,
               },
               cachedDefaultModel,
-              definitionCache,
-              budget: innerBudget,
-              parentContext: {
-                parentAgentId: cfg.id,
-                parentKey: cfg.key,
-                parentConfig: projectedParent,
-                forbidSelfTarget: insideActiveRun,
-              },
-              signal: abortController.signal,
               onWorkerProvisioned: (info) => {
                 if (info.ephemeral && !keepAgent) {
                   provisionedEphemeral = { agentId: info.agentId, agentKey: info.agentKey };
@@ -1114,7 +1325,9 @@ export function createWorkflowExecutionController(
               },
             });
 
+            const actualModel = res.model || stepModel;
             totalCostUsd = Number((totalCostUsd + (res.costUsd ?? 0)).toFixed(8));
+            recordModelSpend(actualModel, res.costUsd ?? 0);
             lastResult = res;
             persistDurableState();
 
@@ -1134,6 +1347,7 @@ export function createWorkflowExecutionController(
               childAgentId: res.agentId,
               childAgentKey: res.agentKey,
               runId: res.runId,
+              model: actualModel,
               status: res.status,
               costUsd: res.costUsd,
               branch: res.branch ?? null,
@@ -1146,70 +1360,47 @@ export function createWorkflowExecutionController(
             // clean up ephemeral worker before throwing, and make runaway uncatchable.
             if (budgetUsd !== undefined && budgetUsd > 0 && totalCostUsd >= budgetUsd * SWARM_RUNAWAY_SPEND_FACTOR) {
               triggerRunawayAbort(totalCostUsd, budgetUsd);
-              if (res.ephemeral && !keepAgent) {
-                pendingCleanups.delete(req.stepKey);
-                await cleanupEphemeralAgent(t.env, cfg.tenantId, res.agentId, res.agentKey);
-              }
-              throw new ApiError(
-                402,
-                "workflow_budget_exceeded",
-                `Workflow runaway spend stopped ($${totalCostUsd.toFixed(6)} >= ${SWARM_RUNAWAY_SPEND_FACTOR}x budget $${budgetUsd.toFixed(6)})`,
-              );
+              if (res.ephemeral && !keepAgent) await dropEphemeral(req.stepKey, res.agentId, res.agentKey);
+              throwRunaway();
             }
+
+            const runOut = {
+              id: res.runId,
+              runId: res.runId,
+              agentId: res.agentId,
+              agentKey: res.agentKey,
+              model: actualModel,
+              status: res.status,
+              text: res.text,
+              output: res.output,
+              usage: res.usage,
+              costUsd: res.costUsd,
+              branch: res.branch,
+              filesChanged: res.filesChanged,
+              error: res.error,
+            };
 
             if (res.status === "completed") {
               if (res.ephemeral && !keepAgent) {
                 pendingCleanups.set(req.stepKey, { agentId: res.agentId, agentKey: res.agentKey });
               }
-              return {
-                id: res.runId,
-                runId: res.runId,
-                agentId: res.agentId,
-                agentKey: res.agentKey,
-                status: res.status,
-                text: res.text,
-                output: res.output,
-                usage: res.usage,
-                costUsd: res.costUsd,
-                branch: res.branch,
-                filesChanged: res.filesChanged,
-                error: res.error,
-              };
+              return runOut;
             }
 
             // Failed child run: clean up failed ephemeral immediately and retry if attempts remain.
-            if (res.ephemeral && !keepAgent) {
-              pendingCleanups.delete(req.stepKey);
-              await cleanupEphemeralAgent(t.env, cfg.tenantId, res.agentId, res.agentKey);
-            }
+            if (res.ephemeral && !keepAgent) await dropEphemeral(req.stepKey, res.agentId, res.agentKey);
             if (attempt < retries && !isNonRetryableRunErrorCode(res.error?.code)) {
               continue;
             }
 
-            if (!throwOnFailure) {
-              return {
-                id: res.runId,
-                runId: res.runId,
-                agentId: res.agentId,
-                agentKey: res.agentKey,
-                status: res.status,
-                text: res.text,
-                output: res.output,
-                usage: res.usage,
-                costUsd: res.costUsd,
-                branch: res.branch,
-                filesChanged: res.filesChanged,
-                error: res.error,
-              };
-            }
+            if (!throwOnFailure) return runOut;
             throw new Error(
               `Child run failed (${res.error?.code ?? res.status}): ${res.error?.message ?? "unknown error"}`,
             );
           } catch (err) {
             if (provisionedEphemeral) {
               const ep = provisionedEphemeral as { agentId: string; agentKey: string };
-              pendingCleanups.delete(req.stepKey);
-              await cleanupEphemeralAgent(t.env, cfg.tenantId, ep.agentId, ep.agentKey);
+              await dropEphemeral(req.stepKey, ep.agentId, ep.agentKey);
             }
             lastError = err;
             if (runawayExceeded || abortController.signal.aborted || isNonRetryableChildError(err) || attempt >= retries) {
@@ -1224,9 +1415,7 @@ export function createWorkflowExecutionController(
 
       async afterRunStepCached(stepKey: string): Promise<void> {
         const cleanup = pendingCleanups.get(stepKey);
-        if (!cleanup) return;
-        pendingCleanups.delete(stepKey);
-        await cleanupEphemeralAgent(t.env, cfg.tenantId, cleanup.agentId, cleanup.agentKey);
+        if (cleanup) await dropEphemeral(stepKey, cleanup.agentId, cleanup.agentKey);
       },
     },
   };

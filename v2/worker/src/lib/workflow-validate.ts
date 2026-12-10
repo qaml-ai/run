@@ -21,6 +21,7 @@ import { RemoteCodemodeSandbox, type CodemodeRemote } from "@earendil-works/pi-c
 import { SWARM_RUNAWAY_SPEND_FACTOR } from "../swarm/types.ts";
 import type { Env } from "../types.ts";
 import { WF_METHOD_HINTS, WF_METHODS } from "../workflows.ts";
+import { editDistance } from "./workflow-models.ts";
 
 export interface WorkflowIssue {
   /** 1-based line in the script as sent, when known. */
@@ -30,12 +31,18 @@ export interface WorkflowIssue {
   fixHint: string;
 }
 
+export interface WorkflowLiteralModelRef {
+  model: string;
+  line: number;
+}
+
 export interface WorkflowLint {
   errors: WorkflowIssue[];
   warnings: WorkflowIssue[];
   wfRunCallSites: number;
   methods: string[];
   definitions: string[];
+  models: WorkflowLiteralModelRef[];
 }
 
 /** The validation's own time in the sandbox: compiling never needs more (the script is not run). */
@@ -47,27 +54,17 @@ const lineAt = (code: string, index: number): number => {
   return line;
 };
 
-/** Edit distance, for "did you mean" on a misspelled method (names are short, so the quadratic table is fine). */
-function editDistance(a: string, b: string): number {
-  const dp = Array.from({ length: a.length + 1 }, (_, i) => [i, ...new Array<number>(b.length).fill(0)]);
-  for (let j = 1; j <= b.length; j++) dp[0]![j] = j;
-  for (let i = 1; i <= a.length; i++) {
-    for (let j = 1; j <= b.length; j++) {
-      dp[i]![j] = Math.min(dp[i - 1]![j]! + 1, dp[i]![j - 1]! + 1, dp[i - 1]![j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
-    }
-  }
-  return dp[a.length]![b.length]!;
-}
+const isWorkflowReceiver = (receiver: string): boolean =>
+  receiver === "wf" || receiver === "camelrun" || /Wf$/.test(receiver);
 
-const METHOD_LIST = WF_METHODS.map((m) => `wf.${m}`).join(", ");
-
-/** What to use instead of `wf.<name>`: the named hint, else the nearest real method, else the list. */
-export function wfMethodFixHint(name: string): string {
+/** What to use instead of `wf.<name>` or `camelrun.<name>`: the named hint, else the nearest real method, else the list. */
+export function wfMethodFixHint(name: string, prefix: "wf" | "camelrun" = "wf"): string {
   const hint = WF_METHOD_HINTS[name];
-  if (hint) return hint;
+  if (hint) return prefix === "camelrun" ? hint.replace(/\bwf\./g, "camelrun.") : hint;
   const near = WF_METHODS.map((m) => ({ m, d: editDistance(name.toLowerCase(), m) })).sort((x, y) => x.d - y.d)[0];
-  if (near && near.d <= 2) return `did you mean wf.${near.m}?`;
-  return `use one of ${METHOD_LIST}`;
+  if (near && near.d <= 2) return `did you mean ${prefix}.${near.m}?`;
+  const list = WF_METHODS.map((m) => `${prefix}.${m}`).join(", ");
+  return `use one of ${list} (${prefix === "camelrun" ? "wf" : "camelrun"}.* is also accepted)`;
 }
 
 /** Token prefixes worth refusing in a script: GitHub, OpenAI-style, Anthropic, AWS, Slack, camelRun keys, PEM keys. */
@@ -83,30 +80,154 @@ const SECRET_PATTERNS: Array<{ re: RegExp; what: string }> = [
   { re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/g, what: "a private key" },
 ];
 
+const JS_MASK_RE =
+  /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`/g;
+
+/** Scans workflow options & targets (`{ config: { model } }`, `{ definition, model }`, `camelrun`/`wf.{run,agent,parallel}`). */
+function scanWorkflowModels(code: string): { models: WorkflowLiteralModelRef[]; dynamicWarnings: WorkflowIssue[] } {
+  const lits = new Map<number, { end: number; value: string }>();
+  const masked = code.replace(JS_MASK_RE, (tok, off: number) => {
+    const q = tok[0]!;
+    if (q === "/") return tok.replace(/[^\n]/g, " ");
+    let val: string | null = null;
+    if (q === '"') {
+      try { const p = JSON.parse(tok); if (typeof p === "string") val = p; } catch {}
+    } else if (q === "'" || !tok.includes("${")) {
+      val = tok.slice(1, -1).replace(/\\([nrt\\'"`])/g, (_, c: string) => c === "n" ? "\n" : c === "r" ? "\r" : c === "t" ? "\t" : c);
+    }
+    if (val !== null) lits.set(off, { end: off + tok.length, value: val });
+    if (q !== "`" && (val === "model" || val === "config" || val === "definition" || val === "prompt")) {
+      return q + val + q;
+    }
+    return q + tok.slice(1, -1).replace(/[^\n]/g, " ") + q;
+  });
+
+  const findClose = (open: number, o: string, c: string) => {
+    for (let d = 0, i = open; i < masked.length; i++) {
+      if (masked[i] === o) d++;
+      else if (masked[i] === c && --d === 0) return i;
+    }
+    return -1;
+  };
+  const topLevel = (open: number, close: number) => {
+    let out = "";
+    for (let d = 0, i = open + 1; i < close; i++) {
+      const ch = masked[i]!;
+      if (ch === "(" || ch === "{" || ch === "[") out += d++ === 0 ? ch : " ";
+      else if (ch === ")" || ch === "}" || ch === "]") out += d > 0 && --d === 0 ? ch : " ";
+      else out += d === 0 ? ch : " ";
+    }
+    return out;
+  };
+
+  const models: WorkflowLiteralModelRef[] = [];
+  const dynamicWarnings: WorkflowIssue[] = [];
+  const seenPos = new Set<number>();
+
+  const scanObj = (open: number, reqRe: RegExp | null, recurseConfig: boolean) => {
+    if (masked[open] !== "{") return;
+    const close = findClose(open, "{", "}");
+    if (close === -1) return;
+    const flat = topLevel(open, close);
+    if (recurseConfig) {
+      for (const cm of flat.matchAll(/(?:^|,)\s*(?:["']config["']|config)\s*:\s*\{/g)) {
+        scanObj(open + 1 + cm.index! + cm[0].length - 1, null, false);
+      }
+    }
+    if (reqRe && !reqRe.test(flat)) return;
+    const mm = /(?:^|,)\s*(?:(["'])model\1\s*:\s*([^,]+)|model(?:\s*:\s*([^,]+)|(?=\s*(?:,|$))))/.exec(flat);
+    if (!mm) return;
+    const pos = open + 1 + mm.index + mm[0].search(/["'m]/);
+    if (seenPos.has(pos)) return;
+    seenPos.add(pos);
+    const line = lineAt(code, pos);
+    const rhs = mm[2] ?? mm[3];
+    if (rhs !== undefined) {
+      let vs = open + 1 + mm.index + mm[0].length - rhs.length;
+      let ve = vs + rhs.length;
+      while (vs < ve && /\s/.test(masked[vs]!)) vs++;
+      while (ve > vs && /\s/.test(masked[ve - 1]!)) ve--;
+      const raw = masked.slice(vs, ve);
+      if (raw === "undefined" || raw === "null") return;
+      const lit = lits.get(vs);
+      if (lit && lit.end === ve) {
+        models.push({ model: lit.value, line });
+        return;
+      }
+    }
+    dynamicWarnings.push({
+      line,
+      code: "dynamic_model",
+      message: "Model is dynamic; runtime check still applies",
+      fixHint: "use a literal model id string from GET /v2/models",
+    });
+  };
+
+  const splitTopStarts = (open: number, close: number) => {
+    const out: number[] = [];
+    const flat = topLevel(open, close);
+    let idx = 0;
+    for (const part of flat.split(",")) {
+      const sp = part.search(/\S/);
+      out.push(sp === -1 ? -1 : open + 1 + idx + sp);
+      idx += part.length + 1;
+    }
+    return out;
+  };
+
+  for (let i = 0; i < masked.length; i++) {
+    if (masked[i] === "{") scanObj(i, /(?:^|,)\s*(?:["']definition["']|definition)\s*(?::|,|$)/, true);
+  }
+  for (const m of masked.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*(run|agent|parallel)\s*\(/g)) {
+    if (!isWorkflowReceiver(m[1]!)) continue;
+    const paren = (m.index ?? 0) + m[0]!.length - 1;
+    const closeParen = findClose(paren, "(", ")");
+    if (closeParen === -1) continue;
+    const args = splitTopStarts(paren, closeParen);
+    const method = m[2]!;
+    if (method === "run") {
+      if (args[0] !== undefined && args[0] >= 0) scanObj(args[0], null, true);
+      if (args[2] !== undefined && args[2] >= 0) scanObj(args[2], null, false);
+    } else if (method === "agent" && args[1] !== undefined && args[1] >= 0) {
+      scanObj(args[1], null, false);
+    } else if (method === "parallel" && args[0] !== undefined && masked[args[0]] === "[") {
+      const ac = findClose(args[0], "[", "]");
+      if (ac !== -1) {
+        for (const s of splitTopStarts(args[0], ac)) {
+          if (s >= 0) scanObj(s, /(?:^|,)\s*(?:["']prompt["']|prompt)\s*(?::|,|$)/, false);
+        }
+      }
+    }
+  }
+  return { models, dynamicWarnings };
+}
+
 /** The regex pass (see the module comment for what it can and cannot see). */
 export function lintWorkflowCode(code: string): WorkflowLint {
   const errors: WorkflowIssue[] = [];
   const warnings: WorkflowIssue[] = [];
   const methods = new Set<string>();
   const unknownSeen = new Set<string>();
-  // `wf.x`, `itemWf.x`, `branchWf.x`, `phaseWf.x`: any identifier that is or ends in wf / Wf.
+  // `wf.x`, `camelrun.x`, `itemWf.x`, `branchWf.x`, `phaseWf.x`: any identifier that is `wf`, `camelrun`, or ends in `Wf`.
   for (const m of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)/g)) {
     const receiver = m[1]!;
-    if (receiver !== "wf" && !/Wf$/.test(receiver)) continue;
+    if (!isWorkflowReceiver(receiver)) continue;
     const name = m[2]!;
     if ((WF_METHODS as readonly string[]).includes(name)) {
       methods.add(name);
       continue;
     }
-    if (unknownSeen.has(name)) continue;
-    unknownSeen.add(name);
+    const seenKey = `${receiver}.${name}`;
+    if (unknownSeen.has(seenKey)) continue;
+    unknownSeen.add(seenKey);
     errors.push({
       line: lineAt(code, m.index ?? 0),
       code: "unknown_wf_method",
       message: `${receiver}.${name} is not a workflow method (it would throw when the script reaches it)`,
-      fixHint: wfMethodFixHint(name),
+      fixHint: wfMethodFixHint(name, receiver === "camelrun" ? "camelrun" : "wf"),
     });
   }
+  const stepPrefix = /\bcamelrun\s*\./.test(code) && !/\bwf\s*\./.test(code) ? "camelrun" : "wf";
   const nondeterministic: Array<{ re: RegExp; code: string; what: string }> = [
     { re: /\bDate\s*\.\s*now\s*\(/g, code: "nondeterministic_time", what: "Date.now()" },
     { re: /\bnew\s+Date\s*\(\s*\)/g, code: "nondeterministic_time", what: "new Date()" },
@@ -119,7 +240,7 @@ export function lintWorkflowCode(code: string): WorkflowLint {
       line: lineAt(code, first.index),
       code: rule.code,
       message: `${rule.what} gives another value when the workflow resumes after a restart and replays its steps; a step whose arguments change misses the cache and runs again`,
-      fixHint: `compute it once inside a cached step, e.g. const t = await wf.step("now", () => ${rule.what})`,
+      fixHint: `compute it once inside a cached step, e.g. const t = await ${stepPrefix}.step("now", () => ${rule.what})`,
     });
   }
   for (const { re, what } of SECRET_PATTERNS) {
@@ -133,9 +254,11 @@ export function lintWorkflowCode(code: string): WorkflowLint {
       fixHint: "store the secret as a credential (PUT /v2/credentials/:key) and pass its key (for a repository: credential), then rotate the one that was pasted",
     });
   }
-  const wfRunCallSites = [...code.matchAll(/(?<![\w$.])(?:wf|[A-Za-z_$][\w$]*Wf)\s*\.\s*run\s*\(/g)].length;
+  const wfRunCallSites = [...code.matchAll(/(?<![\w$.])(?:wf|camelrun|[A-Za-z_$][\w$]*Wf)\s*\.\s*run\s*\(/g)].length;
   const definitions = [...new Set([...code.matchAll(/\bdefinition\s*:\s*(["'])([A-Za-z0-9._/-]{1,128})\1/g)].map((m) => m[2]!))];
-  return { errors, warnings, wfRunCallSites, methods: [...methods].sort(), definitions };
+  const { models, dynamicWarnings } = scanWorkflowModels(code);
+  warnings.push(...dynamicWarnings);
+  return { errors, warnings, wfRunCallSites, methods: [...methods].sort(), definitions, models };
 }
 
 /**
@@ -167,8 +290,8 @@ export async function compileWorkflowCode(
     `const AF = Object.getPrototypeOf(async function () {}).constructor;
 const where = (e) => String((e && e.stack) || "") + "\\n" + String((e && e.message) || "");
 let probe = "";
-try { new AF("wf", "\\n\\n)"); } catch (e) { probe = where(e); }
-try { new AF("wf", ${JSON.stringify(code)}); return { ok: true }; }
+try { new AF("wf", "camelrun", "\\n\\n)"); } catch (e) { probe = where(e); }
+try { new AF("wf", "camelrun", ${JSON.stringify(code)}); return { ok: true }; }
 catch (e) { return { ok: false, name: String((e && e.name) || "Error"), message: String((e && e.message) || ""), where: where(e), probe }; }`,
   );
   if (!outcome.ok) {
@@ -190,8 +313,8 @@ catch (e) { return { ok: false, name: String((e && e.name) || "Error"), message:
     code: isSyntax ? "syntax_error" : "compile_failed",
     message: `${res.name ?? "Error"}: ${res.message || "the script did not compile"}`,
     fixHint: isSyntax
-      ? "the script is the body of an async function with wf in scope: use await freely and return the result; check brackets and quotes near the line"
-      : "the script must compile as the body of an async function (async (wf) => { <script> })",
+      ? "the script is the body of an async function with camelrun (alias wf) in scope: use await freely and return the result; check brackets and quotes near the line"
+      : "the script must compile as the body of an async function (async (wf, camelrun) => { <script> })",
   };
 }
 

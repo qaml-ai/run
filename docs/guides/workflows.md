@@ -95,34 +95,42 @@ Takes the same body and spends nothing: the script is compiled in the codemode s
   "valid": false,
   "errors": [{ "line": 3, "code": "unknown_wf_method", "message": "wf.askHuman is not a workflow method ...", "fixHint": "a workflow cannot wait for a person yet; ..." }],
   "warnings": [{ "line": 1, "code": "nondeterministic_time", "message": "...", "fixHint": "const t = await wf.step(\"now\", () => Date.now())" }],
-  "plan": { "hostAgentKey": "workflow-host", "wfRunCallSites": 2, "methods": ["map", "run"], "definitions": [], "budget": { "budgetUsd": 5, "required": true, "pausesAtUsd": 5, "stopsAtUsd": 10, "rule": "..." } }
+  "plan": { "hostAgentKey": "workflow-host", "wfRunCallSites": 2, "methods": ["map", "run"], "definitions": [], "models": ["azure/gpt-6-luna"], "budget": { "budgetUsd": 5, "required": true, "pausesAtUsd": 5, "stopsAtUsd": 10, "rule": "..." } }
 }
 ```
 
-- **Errors**: `syntax_error` (with the line as written), `unknown_wf_method` (with what to use instead),
+- **Errors**: `syntax_error` (with the line as written), `unknown_wf_method` (for unknown `camelrun.*` or `wf.*` methods, with what to use instead),
+  `unknown_model` (a literal model id in `camelrun.run` / `camelrun.agent` / `wf.run` / `wf.agent` / `{ config: { model } }` /
+  `{ definition, model }` or `model` on the start request is unknown or unavailable to this account — with nearest valid
+  model ids in `fixHint`),
   `secret_literal`, `budget_required`, `invalid_webhook_url`, `invalid_request` (another start option),
   `definition_not_found` (a `{ definition: "..." }` target that does not exist), `forbidden` (a definition that attaches
   credentials, a stored credential, or creating the first host, that the key may not), `github_credential_not_found`
   and `workflow_host_conflict`.
-- **Warnings**: `Date.now()`, `new Date()` and `Math.random()`. A resumed workflow replays its steps by position and
-  arguments, so a value that changes on replay re-runs or misses steps: compute it inside `wf.step`.
+- **Warnings**: `Date.now()`, `new Date()`, `Math.random()` (`nondeterministic_time` / `nondeterministic_random`), and
+  `dynamic_model` (a non-literal model expression that cannot be checked until run time). A resumed workflow replays
+  its steps by position and arguments, so a value that changes on replay re-runs or misses steps: compute it inside
+  `camelrun.step` (`wf.step`).
 - The checks after compiling are regular expressions over the source, not a parser: a convenience, not a guarantee.
   **The secret check is a footgun guard, not a security control**: it recognizes common token prefixes, and
   `"gh" + "p_..."` gets past it. Secrets belong in stored credentials.
-- `plan.wfRunCallSites` counts `wf.run` calls in the source, not children (a `wf.map` multiplies them). There is no cost
-  estimate: the budget rules are what bounds spend.
+- `plan.wfRunCallSites` counts `camelrun.run` / `wf.run` calls in the source, not children (a `map` multiplies them).
+  There is no cost estimate: the budget rules are what bounds spend.
 
 ## The script
 
-The body of `code` is an async function with `wf` in scope; what it returns is the workflow `result`.
+The body of `code` is an async function with `camelrun` (preferred) and permanent alias `wf` (`camelrun === wf`) in scope;
+what it returns is the workflow `result`. Both namespaces produce identical `step_cache` keys, so cached steps replay
+transparently across aliases. Inside `map`, `parallel`, `phase`, and `step` callbacks, use the scoped handle passed to the
+callback (`itemWf`, `branchWf`, `phaseWf`).
 
 | Call | What it does |
 | --- | --- |
-| `wf.run(target, promptOrInput, opts?)` | Runs another agent or an ephemeral worker in parallel with other steps. `target` is an existing agent key/id string, `{ definition, ...overrides }`, or an inline `{ config }` object. Returns `{ id, runId, agentId, agentKey, status, text, output, usage, costUsd, branch, filesChanged, error }`. Automatically retries a failed child once on a fresh ephemeral worker (`retries`, default `1`, `0–3`); if all attempts fail it throws a catchable JS error (or returns the failed record when `throwOnFailure: false`). |
+| `wf.run(target, promptOrInput, opts?)` | Runs another agent or an ephemeral worker in parallel with other steps. `target` is an existing agent key/id string, `{ definition, ...overrides }`, or an inline `{ config }` object. Returns `{ id, runId, agentId, agentKey, model, status, text, output, usage, costUsd, branch, filesChanged, error }`. Automatically retries a failed child once on a fresh ephemeral worker (`retries`, default `1`, `0–3`); if all attempts fail it throws a catchable JS error (or returns the failed record when `throwOnFailure: false`). |
 | `wf.map(items, fn, { concurrency?, settle? })` | Runs `fn(item, index, itemWf)` across `items` with bounded concurrency (`default 25`, `max 100`), preserving input order. With `settle: true`, returns `{ ok: true, value } \| { ok: false, error }` per item instead of failing fast. **After an `await` inside `fn`, call `itemWf`**, not the outer `wf` (see below). |
 | `wf.phase(nameOrId, fn)` | Wraps a logical stage of the workflow, emitting `workflow_phase_started` and `workflow_phase_ended` events (even if the stage throws or the workflow is stopped). |
-| `wf.parallel(tasks, { concurrency?, settle? })` | Runs tasks together (`(index, wf) => ...`, prompt string, or `{ prompt, ... }` for `wf.agent`). Optional `concurrency` (`1–100`) bounds in-flight work. |
-| `wf.agent(prompt, { outputSchema? })` | Runs this same agent with that prompt; returns `{ id, status, text, output }`. Runs of one agent serialize, so use `wf.run` / `wf.map` for parallel agent work. |
+| `wf.parallel(tasks, { concurrency?, settle? })` | Runs tasks together (`(index, wf) => ...`, prompt string, or `{ prompt, model?, ... }` for `wf.agent`). Optional `concurrency` (`1–100`) bounds in-flight work. |
+| `wf.agent(prompt, { outputSchema?, model? })` | Runs the host agent with that prompt (or an ephemeral worker with the host agent's configuration and `model` when `model` overrides the host's model, cleaned up after caching); returns `{ id, status, text, output, model }`. Runs of the host agent itself serialize, so use `wf.run` / `wf.map` for parallel agent work. |
 | `wf.bash(command, { timeoutSeconds?, cwd?, retryOnResume? })` | Runs a command in the agent's workspace (needs the `bash` builtin); returns `{ exitCode, stdout, stderr, commit? }`. Default timeout 60 s, max 1,170 s. Set `retryOnResume: true` only when the command is idempotent and safe to re-run if the agent restarts mid-command. |
 | `wf.commit(message, { stepKey? })` | Points a checkpoint ref (`refs/checkpoints/<slug>`) at the branch head; returns `{ ref, commit, tree }`. |
 | `wf.tool(name, args, { stepKey? })` | Calls one of the agent's enabled tools directly. Delegation tools (`delegate`, `spawn_agent`, `wait_agent`, `send_message`) wait for the child result and cache it for replay like other steps. Tools requiring human input, approval, or client execution return `409 tool_requires_input`. |
@@ -153,6 +161,43 @@ own durable scope (`wf:<workflowId>`): separate calls do not replay each other, 
 restart replays its finished steps from that scope. Deterministic step keys also derive each `wf.run` child's
 `idempotencyKey` (`wfstep:<hash>`) and ephemeral worker key (`wfw_<hash>`), so reruns and restarts reattach to existing
 child runs instead of starting duplicate runs or re-forking repositories.
+
+### Per-step models (fan-out + synthesis)
+
+Each `camelrun.run` and `camelrun.agent` step (or permanent `wf.*` alias) can choose its own model. A common pattern
+is to fan out N workers on a fast, cheap model and run final synthesis on a stronger model:
+
+```js
+const notes = await camelrun.map(
+  docs,
+  (doc, i, itemWf) => itemWf.run({ config: { model: "azure/gpt-6-luna", builtins: [] } }, `Summarize:\n${doc}`),
+  { concurrency: 25 },
+);
+const synthesis = await camelrun.agent(
+  `Synthesize these notes:\n${notes.map((n) => n.text).join("\n---\n")}`,
+  { model: "openai/gpt-5" },
+);
+return synthesis.text;
+```
+
+- **Where `model` is read:** `camelrun.run(target, input, { model })`, `{ config: { model } }`, `{ definition, model }`, and
+  `camelrun.agent(prompt, { model })` (and their `wf.*` aliases). When `camelrun.agent` sets a model that differs from
+  the host agent's model, camelRun runs that step on a short-lived ephemeral worker copying the host agent's
+  configuration with that model and cleans it up after caching the step. Agents with `workflowRoster` refuse `model`
+  overrides (`403 workflow_target_forbidden`).
+- **Availability and `claude-*` policy:** Every model id (including `claude-*`) is checked against the account's
+  available models (`GET /v2/models`): platform defaults never use `claude-*`, and a workflow step may use a `claude-*`
+  id only when the account's available-models list includes it (e.g. via the account's own Anthropic or OpenRouter key,
+  or a configured platform key). Unknown, unavailable, or retired models fail `POST /v2/workflows/validate` with
+  `unknown_model` (and nearest valid model ids in `fixHint`) and fail at step start before spending (`unknown_model`,
+  `model_unavailable`, or `model_retired`). Dynamic non-literal model expressions emit a `dynamic_model` warning in
+  `validate` and are still checked at runtime before spending.
+- **Determinism (`step_cache`):** `model` is part of the step cache key for both `camelrun.run` and `camelrun.agent`
+  (and `wf.*` aliases produce identical cache keys). Replaying with the same model hits the cache; changing a step's
+  model runs it as a new step.
+- **Spend & events:** `perModel` on the workflow record breaks down executed `{ steps, costUsd }` per model and counts
+  against the single workflow `budgetUsd` (there are no per-model budgets). Step events (`workflow_child_started`,
+  `workflow_child_ended`, `workflow_agent_started`, `workflow_agent_ended`) carry `model`.
 
 ### Ephemeral workers, defaults, and branch isolation
 
@@ -194,6 +239,9 @@ The response is `200` for `completed` or `stopped`, `202` for `running` or `idle
   "stepsExecuted": 100,
   "cachedSteps": 0,
   "costUsd": 0.12,
+  "perModel": {
+    "azure/gpt-6-luna": { "steps": 100, "costUsd": 0.12 }
+  },
   "error": null,
   "startedAt": 1765240000000,
   "endedAt": 1765240012000,
@@ -226,7 +274,8 @@ during a restart, `"workflow_resume_limit"` when the workflow exhausted its 5 au
   in-flight children and stops immediately (not catchable by the script).
 - **Events:** Workflows emit `workflow_created`, `workflow_status_running`, `workflow_status_idle`,
   `workflow_phase_started`, `workflow_phase_ended`, `workflow_child_started`, `workflow_child_ended`,
-  `workflow_error`, and `workflow_status_ended` on the agent's event stream.
+  `workflow_agent_started`, `workflow_agent_ended`, `workflow_error`, and `workflow_status_ended` on the agent's event
+  stream. Step events (`workflow_child_*`, `workflow_agent_*`) include `model`.
 
 ### Limits
 

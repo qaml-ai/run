@@ -30,6 +30,7 @@ import {
   type WorkflowHostDeps,
 } from "./lib/workflow-host.ts";
 import { compileWorkflowCode, lintWorkflowCode, workflowBudgetPlan, type WorkflowIssue } from "./lib/workflow-validate.ts";
+import { checkWorkflowModel, createWorkflowModelLookup } from "./lib/workflow-models.ts";
 import { MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs } from "./run-poll.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RpcStub } from "./types.ts";
@@ -179,7 +180,14 @@ export function registerWorkflowRoutes(app: Hono<{ Bindings: Env }>, deps: Workf
     const errors: WorkflowIssue[] = [];
     const warnings: WorkflowIssue[] = [];
     const code = body.code;
-    let lint = { errors: [] as WorkflowIssue[], warnings: [] as WorkflowIssue[], wfRunCallSites: 0, methods: [] as string[], definitions: [] as string[] };
+    let lint = {
+      errors: [] as WorkflowIssue[],
+      warnings: [] as WorkflowIssue[],
+      wfRunCallSites: 0,
+      methods: [] as string[],
+      definitions: [] as string[],
+      models: [] as Array<{ model: string; line: number }>,
+    };
     if (typeof code !== "string" || !code.trim()) {
       errors.push({ code: "code_required", message: "`code` is required: the body of an async function with wf in scope", fixHint: "send the script as a string in `code`" });
     } else if (new TextEncoder().encode(code).byteLength > WORKFLOW_CODE_MAX_BYTES) {
@@ -209,11 +217,13 @@ export function registerWorkflowRoutes(app: Hono<{ Bindings: Env }>, deps: Workf
     // The host agent, as POST /v2/workflows would resolve it, creating nothing: credential use, an existing agent
     // camelRun would not change, and the agent:admin scope a first workflow needs.
     let hostKey: string | undefined;
+    let hostModel: string | undefined;
     try {
+      hostModel = optionalString(body.model, "model");
       const host = await resolveWorkflowHost(hostDeps(c, tenantStub), auth, {
         repo: optionalString(body.repo, "repo"),
         credential: optionalString(body.credential, "credential", 128),
-        model: optionalString(body.model, "model"),
+        model: hostModel,
       }, { dryRun: true });
       hostKey = host.agentKey;
     } catch (err) {
@@ -224,6 +234,28 @@ export function registerWorkflowRoutes(app: Hono<{ Bindings: Env }>, deps: Workf
         : e?.status === 403 ? "use an API key with the scope the message names, or ask an account admin"
         : "repo is owner/name or https://github.com/owner/name; credential is a stored credential's key";
       errors.push({ code: e?.code ?? "invalid_request", message: (err as Error).message, fixHint });
+    }
+    const modelsToCheck = new Map<string, number | undefined>();
+    for (const m of lint.models) {
+      if (!modelsToCheck.has(m.model)) modelsToCheck.set(m.model, m.line);
+      if (modelsToCheck.size >= 50) break;
+    }
+    if (hostModel && !modelsToCheck.has(hostModel)) {
+      modelsToCheck.set(hostModel, undefined);
+    }
+    if (modelsToCheck.size > 0) {
+      const modelLookup = createWorkflowModelLookup(c.env, auth.tenantId);
+      for (const [model, line] of modelsToCheck) {
+        const res = await checkWorkflowModel(model, modelLookup);
+        if (!res.ok) {
+          errors.push({
+            ...(line !== undefined ? { line } : {}),
+            code: "unknown_model",
+            message: res.message,
+            fixHint: res.fixHint,
+          });
+        }
+      }
     }
     for (const slug of lint.definitions.slice(0, 20)) {
       const def = await tenantStub.getDefinition(slug).catch(() => null);
@@ -246,6 +278,7 @@ export function registerWorkflowRoutes(app: Hono<{ Bindings: Env }>, deps: Workf
         wfRunCallSites: lint.wfRunCallSites,
         methods: lint.methods,
         definitions: lint.definitions,
+        models: [...new Set(lint.models.map((m) => m.model))],
         budget: workflowBudgetPlan(budgetUsd, workflowBudgetRequired(auth)),
       },
     });

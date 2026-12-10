@@ -794,9 +794,15 @@ export interface WebhookTestResult {
 
 export interface ScheduleCreateInput { prompt: string; cron?: string; cronExpr?: string; timeZone?: string; intervalSeconds?: number; enabled?: boolean; }
 export interface AgentSchedule { id: string; prompt: string; cron?: string | null; cronExpr?: string | null; timeZone?: string; intervalSeconds?: number | null; nextDueAt?: number | null; nextRunAt?: number | null; enabled?: boolean; }
+export interface WorkflowPerModelUsage {
+  steps: number;
+  costUsd: number;
+}
+
 export interface WorkflowRunResult<TResult = unknown> {
   workflowId?: string; scope?: string; status?: "running" | "completed" | "failed" | (string & {});
   result?: TResult; output?: TResult; logs?: string[]; stepsExecuted?: number; cachedSteps?: number;
+  costUsd?: number; perModel?: Record<string, WorkflowPerModelUsage>;
   error?: { code: string; message: string } | null; startedAt?: number; endedAt?: number | null;
   resumeCount?: number; resumedAt?: number | null;
   /** @deprecated never set by the runtime; read `workflowId`. */
