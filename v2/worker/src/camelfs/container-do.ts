@@ -21,7 +21,6 @@ import {
   type EgressSecretsProps,
 } from "../lib/egress-secrets.ts";
 import { recordCredentialUsage, resolveEgressCredentials } from "../credentials/resolver.ts";
-import { maskEgressResponse } from "../lib/egress-mask.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST, installsPackages, systemPackages, type SandboxEnvBuildPhase, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, vmSizesSupported, vmStartInstance, type VmSize } from "../lib/vm-size.ts";
@@ -355,8 +354,8 @@ export class CamelfsEgressGateway extends WorkerEntrypoint<Env, EgressProps> {
    * A request of a VM with bound credentials (`lib/egress-secrets.ts`): each placeholder is replaced by its
    * credential's secret, read from the tenant now, only where the credential allows (host, headers, query, Basic or
    * body). When a placeholder must be replaced and cannot be, the request is not sent: the sandbox gets a 502. The
-   * response to a substituted request is masked (`lib/egress-mask.ts`); each use is counted in Analytics Engine
-   * (never a value, never the URL's query).
+   * response is passed on unmodified (not masked, as in Claude Managed Agents); each use is counted in Analytics
+   * Engine (never a value, never the URL's query).
    */
   private async egressWithSecrets(request: Request, secrets: EgressSecretsProps): Promise<Response> {
     const tenant = getTenantStub(this.env, secrets.tenantId);
@@ -365,7 +364,7 @@ export class CamelfsEgressGateway extends WorkerEntrypoint<Env, EgressProps> {
     if (out instanceof Response) return out;
     if (out.usage.length) recordCredentialUsage(this.env, secrets.tenantId, request.method, new URL(request.url).hostname, out.usage);
     try {
-      return withoutHopByHop(await maskEgressResponse(await fetch(out.request, { redirect: "manual" }), out.masks));
+      return withoutHopByHop(await fetch(out.request, { redirect: "manual" }));
     } catch (err) {
       // A streamed body stops at a placeholder whose credential is gone (EgressSubstitutionError): not sent whole.
       if (err instanceof Error && err.name === "EgressSubstitutionError") return egressSubstitutionFailed(err.message);

@@ -90,23 +90,11 @@ $ curl -s https://api.stripe.com/v1/balance -H "Authorization: Bearer $STRIPE_AP
 
 ## What you get back
 
-The gateway masks the response to every substituted request:
-- **What is masked.** The value, its URL-encoded (either hex case, or form-encoded), JSON-escaped, base64 (standard
-  or URL-safe, also inside a longer base64 text) and hex (either case) forms, and the exact Basic credentials sent
-  (also URL-encoded) all become `[camelrun_masked]`. This covers headers (`Location` too) and every body, whatever
-  its content type. A value under 8 characters (possible only for vault credentials) is not masked in any form; the
-  Basic credentials carrying it still are.
-- **Header.** `X-Camelrun-Egress-Masked: 1` says it fired in the headers or in a body scanned before the headers
-  went: one with a known length up to 8 MiB, or one without (chunked or compressed) up to 256 KiB that arrives within
-  2 seconds. A longer body, an event stream or NDJSON is masked as it streams, without the header.
-- **Binary bodies.** Downloads and git packs are masked as they stream, with no buffering. They arrive byte for byte
-  unless they contain a masked form. A git pack that does (say, a repository that stores the value) then fails git's
-  checksum instead of handing the value over. Server-sent events keep streaming.
-- **WebSockets.** An upgrade on a substituted request is refused with `502` (`X-Camelrun-Egress: mask_failed`): its
-  frames cannot be scanned. Upgrades without a placeholder are not affected.
-
-Masking is defense in depth. The boundary is `allowedHosts`: a value you store upstream (in an issue body, say) and
-read back later with a request that carries no placeholder is not masked.
+The gateway does not mask or rewrite responses, as in Claude Managed Agents. Whatever the upstream sends reaches the
+sandbox unchanged: status, headers, and body. If a service echoes the value back (httpbin-style echo endpoints, an API
+that returns the key it was called with, a redirect that copies it into `Location`), the sandbox sees the value.
+Choose `allowedHosts` accordingly. The boundary is which hosts get the value and where in the request it goes, not
+what comes back.
 
 ## What is and is not covered
 
@@ -129,7 +117,7 @@ as `<disallowed>`).
 
 | Limit | Value | Why |
 |---|---|---|
-| Value | 8–8192 characters | Shorter values cannot be masked safely; it becomes a header value |
+| Value | 8–8192 characters | It becomes a header value |
 | `allowedHosts` | 1–100 | Matched on every request that carries the placeholder |
 | Credentials per agent | 64 | Each binding is part of the VM key and the shell environment |
 | git helper hosts | 16 | Two environment variables per host |

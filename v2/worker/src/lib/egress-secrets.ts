@@ -17,8 +17,9 @@
  *
  * Also: substitution in a query string (per parsed parameter value, re-encoded, `inject: query`), inside
  * `Authorization: Basic` (decoded, replaced, encoded again) only for credentials that opt in (`basic`: native
- * `inject: ["basic"]`, a native attachment's `git` helper, and GitHub repository tokens), and masking of the response
- * to a substituted request (`lib/egress-mask.ts`). The gateway never substitutes over plain HTTP, to an IP address, to
+ * `inject: ["basic"]`, a native attachment's `git` helper, and GitHub repository tokens). Responses are not masked:
+ * they reach the sandbox byte-for-byte as the upstream sent them, as in Claude Managed Agents; the boundary is the
+ * credential's allowed hosts and injection locations. The gateway never substitutes over plain HTTP, to an IP address, to
  * a port other than 443, or into a URL with userinfo, whatever the VM's network policy; never in a URL path; never
  * inside another encoding (a signature computed from the placeholder cannot work).
  *
@@ -44,7 +45,6 @@
  * `Authorization: token …`) and curl work against api.github.com; a vault or native credential named either keeps its name.
  */
 import { ApiError } from "../types.ts";
-import { SUBSTITUTED_ACCEPT_ENCODING, basicMaskForms, secretMaskForms } from "./egress-mask.ts";
 import { hostMatches, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
 
 /** What every placeholder starts with: grep logs, transcripts and workspaces for it. */
@@ -590,11 +590,9 @@ export interface EgressUsage {
   result: "injected" | "host_not_allowed" | "location_not_allowed";
 }
 
-/** What the gateway sends, the forms of each substituted secret to mask in the response, and what was used. */
+/** What the gateway sends, and what was used. */
 export interface EgressSubstitution {
   request: Request;
-  /** `lib/egress-mask.ts` patterns: empty when nothing was substituted. */
-  masks: string[];
   usage: EgressUsage[];
 }
 
@@ -646,7 +644,7 @@ export async function substituteEgressRequest(
   bindings: readonly EgressSecretBinding[],
   resolve: EgressResolver,
 ): Promise<EgressSubstitution | Response> {
-  const unchanged = (req: Request = request): EgressSubstitution => ({ request: req, masks: [], usage: [] });
+  const unchanged = (req: Request = request): EgressSubstitution => ({ request: req, usage: [] });
   if (bindings.length === 0) return unchanged();
   const url = new URL(request.url);
   if (unsubstitutableReason(url) !== null) return unchanged();
@@ -698,7 +696,6 @@ export async function substituteEgressRequest(
     return networking ? credentialAllowsHost(networking, host) : true;
   };
 
-  const masks = new Set<string>();
   const usage: EgressUsage[] = [];
   const used = (binding: EgressSecretBinding, location: EgressLocation, result: EgressUsage["result"]) => {
     if (!usage.some((u) => u.binding === binding && u.location === location)) usage.push({ binding, location, result });
@@ -713,7 +710,6 @@ export async function substituteEgressRequest(
         throw new EgressSubstitutionError(b, "its secret could not be decrypted");
       }
       opened.set(b.placeholder, v);
-      for (const form of secretMaskForms(v)) masks.add(form);
     }
     return v;
   };
@@ -750,8 +746,6 @@ export async function substituteEgressRequest(
         const secret = latin1(await secretFor(b, s));
         if (secret === null) throw new EgressSubstitutionError(b, "its value has characters Basic credentials cannot carry");
         const encoded = btoa(basic.decoded.replaceAll(b.placeholder, secret));
-        // An echo of the Authorization header returns exactly this (or URL-encoded, in a redirect or a form).
-        for (const form of basicMaskForms(encoded)) masks.add(form);
         value = `${basic.scheme}${basic.space}${encoded}`;
         used(b, "basic", "injected");
       }
@@ -781,9 +775,7 @@ export async function substituteEgressRequest(
     if (err instanceof EgressSubstitutionError) return egressSubstitutionFailed(err);
     throw err;
   }
-  // Ask only for encodings the gateway can decode (lib/egress-mask.ts): the response is scanned for the secret.
-  const finish = (req: Request): EgressSubstitution => ({ request: req, masks: [...masks], usage });
-  const substitutedSoFar = masks.size > 0;
+  const finish = (req: Request): EgressSubstitution => ({ request: req, usage });
 
   // The body is scanned when a credential may be substituted into it here, or one is gone (its placeholder fails it).
   const bodyBindings = inBody.filter((b) => {
@@ -799,10 +791,7 @@ export async function substituteEgressRequest(
     }
     return true;
   });
-  if (bodyBindings.length === 0) {
-    if (substitutedSoFar) headers.set("accept-encoding", SUBSTITUTED_ACCEPT_ENCODING);
-    return finish(rebuilt(headers, href));
-  }
+  if (bodyBindings.length === 0) return finish(rebuilt(headers, href));
   const replacements = new Map<string, Uint8Array | EgressSubstitutionError>();
   for (const b of bodyBindings) {
     const s = stateOf(b);
@@ -826,8 +815,6 @@ export async function substituteEgressRequest(
     }
     return r ?? null;
   };
-  // A secret opened for the body may be echoed: masked whether or not it ends up in this body.
-  if (masks.size > 0) headers.set("accept-encoding", SUBSTITUTED_ACCEPT_ENCODING);
   if (buffered) {
     try {
       const body = replaceBodyBytes(buffered, lookup);
@@ -851,7 +838,7 @@ export async function substituteEgressRequest(
   return finish(new Request(href, init));
 }
 
-/** `substituteEgressRequest` without the masks and usage: the request as it leaves, or the error response. */
+/** `substituteEgressRequest` without the usage: the request as it leaves, or the error response. */
 export async function substituteEgressSecrets(
   request: Request,
   bindings: readonly EgressSecretBinding[],

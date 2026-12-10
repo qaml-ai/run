@@ -4,8 +4,9 @@
  * outbound intercept calls it), with only the internet faked (tests/fixtures/proxied-credentials-worker.ts).
  *
  * What the sandbox can observe is asserted to never hold the value: its environment (the variables `/mount` gives the
- * shell, git's configuration included), every response the gateway hands back (bodies and headers, masked), and every
- * API response of the run (credential reads, the audit, agent and definition reads). The value reaches only the
+ * shell, git's configuration included) and every API response of the run (credential reads, the audit, agent and
+ * definition reads). Upstream responses are not masked: they reach the sandbox byte for byte, an echo of the value
+ * included, as in Claude Managed Agents. The value reaches only the
  * credential's allowed hosts; a rotation reaches the same VM's next request; a delete fails it on allowed hosts only;
  * a delete followed by a create of the same key never revives the old binding.
  */
@@ -29,7 +30,6 @@ const CANARY3 = `canary3-${crypto.randomUUID()}`;
 const GH_CANARY = `ghp_${crypto.randomUUID().replaceAll("-", "")}`;
 const ALLOWED = "echo.proxied-example.com";
 const OTHER = "other.proxied-example.net";
-const MARKER = "[camelrun_masked]";
 
 type Binding = { name: string; placeholder: string; facade: string; credentialId: string; key?: string; git?: { username: string; hosts: string[] } };
 type GatewayOut = { status: number; headers: Record<string, string>; body: string; sha256: string };
@@ -83,8 +83,8 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
     return (await res.json()) as GatewayOut;
   }
 
-  async function upstream(): Promise<Array<{ url: string; headers: Record<string, string>; body: string }>> {
-    return (await (await fetch(`${base}/__sandbox/upstream`)).json()) as Array<{ url: string; headers: Record<string, string>; body: string }>;
+  async function upstream(): Promise<Array<{ url: string; headers: Record<string, string>; body: string; responseSha256?: string }>> {
+    return (await (await fetch(`${base}/__sandbox/upstream`)).json()) as Array<{ url: string; headers: Record<string, string>; body: string; responseSha256?: string }>;
   }
 
   before(async () => {
@@ -238,34 +238,34 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
     assert.ok(!JSON.stringify(env).includes(CANARY));
   });
 
-  it("injects the value only on the allowed host and masks its echo; another host gets the placeholder", async () => {
+  it("injects the value only on the allowed host and passes its echo through unmodified; another host gets the placeholder", async () => {
     const ph = bindings[0]!.placeholder;
     await upstream();
-    const echoed = await gateway(bindings, { url: `https://${ALLOWED}/headers`, headers: { "x-key": ph } });
+    const echoed = await gateway(bindings, { url: `https://${ALLOWED}/headers`, headers: { "x-key": ph, "accept-encoding": "zstd" } });
     assert.equal(echoed.status, 200);
     const seen = await upstream();
     assert.equal(seen.length, 1);
     assert.equal(seen[0]!.headers["x-key"], CANARY, "upstream on the allowed host got the value");
-    assert.equal(seen[0]!.headers["accept-encoding"], "gzip, br");
-    assert.ok(echoed.body.includes(MARKER), echoed.body);
-    assert.ok(!echoed.body.includes(CANARY) && !echoed.body.includes(ph));
-    assert.equal(echoed.headers["x-camelrun-egress-masked"], "1");
-    assert.equal(echoed.headers.etag, undefined);
+    assert.equal(seen[0]!.headers["accept-encoding"], "zstd", "the sandbox's Accept-Encoding goes on as it is");
+    // The response is the upstream's, byte for byte (the echo of the value included), with its headers.
+    assert.equal(echoed.sha256, seen[0]!.responseSha256);
+    assert.ok(echoed.body.includes(CANARY), "an echo is not masked");
+    assert.equal(echoed.headers["x-camelrun-egress-masked"], undefined);
+    assert.equal(echoed.headers.etag, '"upstream"');
     const other = await gateway(bindings, { url: `https://${OTHER}/headers`, headers: { "x-key": ph } });
     const otherSeen = await upstream();
     assert.equal(otherSeen[0]!.headers["x-key"], ph, "another host got only the placeholder");
-    assert.ok(other.body.includes(ph) && !other.body.includes(MARKER) && !other.body.includes(CANARY));
-    assert.equal(other.headers["x-camelrun-egress-masked"], undefined);
+    assert.ok(other.body.includes(ph) && !other.body.includes(CANARY));
+    assert.equal(other.sha256, otherSeen[0]!.responseSha256);
     // Query and Basic are not on for this credential: the placeholder goes as it is, even to the allowed host.
     await gateway(bindings, { url: `https://${ALLOWED}/anything?key=${ph}`, headers: { authorization: `Basic ${btoa(`u:${ph}`)}` } });
     const notInjected = await upstream();
     assert.ok(notInjected[0]!.url.includes(ph));
     assert.equal(notInjected[0]!.headers.authorization, `Basic ${btoa(`u:${ph}`)}`);
-    // A redirect that reflects the value: its Location is masked.
+    // A redirect that reflects the value: its Location is handed back as the upstream sent it.
     const redirect = await gateway(bindings, { url: `https://${ALLOWED}/redirect`, headers: { "x-key": ph } });
     assert.equal(redirect.status, 302);
-    assert.ok(redirect.headers.location!.includes(encodeURIComponent(MARKER)) || redirect.headers.location!.includes(MARKER), redirect.headers.location);
-    assert.ok(!redirect.headers.location!.includes(encodeURIComponent(CANARY)));
+    assert.equal(redirect.headers.location, `https://elsewhere.proxied-example.net/?k=${encodeURIComponent(CANARY)}`);
     await upstream();
     // A body is not substituted (inject is header only) and the resolver is skipped without a placeholder.
     await gateway(bindings, { url: `https://${ALLOWED}/anything`, method: "POST", body: `token=${ph}` });
@@ -278,35 +278,35 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
     const ip = await gateway(bindings, { url: "https://127.0.0.1/headers", headers: { "x-key": ph } }, null);
     assert.ok(!ip.body.includes(CANARY), "an IP address never gets the value");
     assert.equal((await upstream()).length, 0);
-    // A body of unknown length (chunked) is masked whole: the masked header is exact.
+    // A body of unknown length (chunked, the echo split across chunks): byte for byte.
     const chunked = await gateway(bindings, { url: `https://${ALLOWED}/chunked`, headers: { "x-key": ph } });
     assert.equal(chunked.status, 200);
-    assert.ok(chunked.body.includes(MARKER) && !chunked.body.includes(CANARY), chunked.body);
-    assert.equal(chunked.headers["x-camelrun-egress-masked"], "1");
-    await upstream();
+    assert.equal(chunked.sha256, (await upstream())[0]!.responseSha256);
+    assert.ok(chunked.body.includes(CANARY), chunked.body);
+    assert.equal(chunked.headers["x-camelrun-egress-masked"], undefined);
   });
 
-  it("masks echoes labelled binary and base64/hex forms; a git pack passes byte for byte", async () => {
+  it("binary-typed echoes, base64/hex echoes and a git pack reach the sandbox byte for byte", async () => {
     const ph = bindings[0]!.placeholder;
     await upstream();
-    // An allowed host can label its echo with a binary type: masked all the same.
+    // An echo labelled with a binary type.
     const zip = await gateway(bindings, { url: `https://${ALLOWED}/as-zip`, headers: { "x-key": ph } });
     assert.equal(zip.status, 200);
-    assert.ok(zip.body.includes(MARKER) && !zip.body.includes(CANARY), zip.body);
-    // The echo encoded as base64 (the value at whatever alignment) and hex.
+    assert.equal(zip.headers["content-type"], "application/zip");
+    assert.equal(zip.sha256, (await upstream())[0]!.responseSha256);
+    assert.ok(zip.body.includes(CANARY));
+    // The echo encoded as base64 and hex.
     const b64 = await gateway(bindings, { url: `https://${ALLOWED}/as-base64`, headers: { "x-key": ph } });
+    assert.equal(b64.sha256, (await upstream())[0]!.responseSha256);
     const parsed = JSON.parse(b64.body) as { b64: string; hex: string };
-    const raw = atob(parsed.b64.replaceAll(MARKER, ""));
-    assert.ok(!raw.includes(CANARY), "the base64 no longer decodes to the value");
-    assert.ok(parsed.b64.includes(MARKER) && parsed.hex.includes(MARKER), b64.body);
-    assert.ok(!parsed.hex.includes(Buffer.from(CANARY).toString("hex")));
-    // A pack-like binary answer to a substituted request: unchanged (the masker streams it, nothing matches).
+    assert.ok(atob(parsed.b64).includes(CANARY));
+    assert.ok(parsed.hex.includes(Buffer.from(CANARY).toString("hex")));
+    // A pack-like binary answer to a substituted request.
     const pack = await gateway(bindings, { url: `https://${ALLOWED}/pack`, headers: { "x-key": ph } });
     const want = new Uint8Array(70_000);
     for (let i = 0; i < want.length; i++) want[i] = (i * 2654435761) >>> 24;
     assert.equal(pack.sha256, createHash("sha256").update(want).digest("hex"));
-    assert.equal(pack.headers["x-camelrun-egress-masked"], undefined);
-    await upstream();
+    assert.equal(pack.sha256, (await upstream())[0]!.responseSha256);
   });
 
   it("a renamed attachment resolves; a rotation reaches the same VM's next request", async () => {
@@ -360,14 +360,16 @@ describe("native proxied credentials (/v2/credentials) through the real Worker a
     const seenQ = (await upstream())[0]!;
     assert.equal(new URL(seenQ.url).searchParams.get("k"), CANARY2);
     assert.ok(seenQ.url.includes(`${ph}=1`), "a name is never substituted");
-    assert.ok(!q.body.includes(CANARY2) && q.body.includes(MARKER));
+    assert.equal(q.sha256, seenQ.responseSha256, "the echo of the query comes back unmodified");
+    assert.ok(q.body.includes(CANARY2));
     // Body.
     await gateway(multi, { url: `https://${ALLOWED}/anything`, method: "POST", body: `token=${ph}` });
     assert.equal((await upstream())[0]!.body, `token=${CANARY2}`);
-    // Basic: the echo of the Authorization header (base64, also URL-encoded in a redirect) is masked.
+    // Basic: substituted inside the decoded value; the echo comes back unmodified.
     const basic = await gateway(multi, { url: `https://${ALLOWED}/headers`, headers: { authorization: `Basic ${btoa(`u:${ph}`)}` } });
-    assert.equal((await upstream())[0]!.headers.authorization, `Basic ${btoa(`u:${CANARY2}`)}`);
-    assert.ok(!basic.body.includes(btoa(`u:${CANARY2}`)), basic.body);
+    const seenBasic = (await upstream())[0]!;
+    assert.equal(seenBasic.headers.authorization, `Basic ${btoa(`u:${CANARY2}`)}`);
+    assert.equal(basic.sha256, seenBasic.responseSha256);
     // An upstream that cannot be reached, with the secret in the query: a 502 naming the host only.
     const down = await gateway(multi, { url: `https://down.proxied-example.com/x?k=${ph}` }, [ALLOWED, OTHER, "down.proxied-example.com"]);
     assert.equal(down.status, 502);
