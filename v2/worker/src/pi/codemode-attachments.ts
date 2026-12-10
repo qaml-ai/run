@@ -14,6 +14,7 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { defineExtension, hook, ToolTask, type Extension, type ToolExecutionResult, type ToolHookCall } from "@earendil-works/pi-durable";
+import { parseCodemodeSource } from "@earendil-works/pi-codemode/source";
 import { fitImages } from "@earendil-works/pi-durable/images/fit";
 import { imageLimits, type ImageLimits, type ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { NestedToolCallRecord } from "../types.ts";
@@ -165,56 +166,6 @@ export function sqlNestedCallStore(sql: SqlStorage): CodemodeNestedCallStore {
   };
 }
 
-export function memoryNestedCallStore(): CodemodeNestedCallStore & { read(parentCallId: string): NestedToolCallRecord[] } {
-  const byParent = new Map<string, NestedToolCallRecord[]>();
-  const find = (parentCallId: string, callId: string) => byParent.get(parentCallId)?.find((r) => r.id === callId);
-  return {
-    start({ parentCallId, callId, name, args, at = Date.now() }) {
-      if (find(parentCallId, callId)) return;
-      const list = byParent.get(parentCallId) ?? [];
-      list.push({ id: callId, seq: list.length + 1, name, args, status: "running", createdAt: at, finishedAt: null });
-      byParent.set(parentCallId, list);
-    },
-    finish({ parentCallId, callId, name, args, text, toolImages, isError, at = Date.now() }) {
-      const imgs = toolImages && toolImages.length > 0 ? toolImages : undefined;
-      const existing = find(parentCallId, callId);
-      if (existing) {
-        existing.status = "done";
-        existing.text = text;
-        if (imgs) existing.toolImages = imgs;
-        existing.isError = isError;
-        existing.finishedAt = at;
-        return;
-      }
-      const list = byParent.get(parentCallId) ?? [];
-      list.push({
-        id: callId,
-        seq: list.length + 1,
-        name,
-        args,
-        status: "done",
-        text,
-        ...(imgs ? { toolImages: imgs } : {}),
-        isError,
-        createdAt: at,
-        finishedAt: at,
-      });
-      byParent.set(parentCallId, list);
-    },
-    closeRunning(parentCallId, at = Date.now()) {
-      for (const r of byParent.get(parentCallId) ?? []) {
-        if (r.status === "running") {
-          r.status = "done";
-          r.text = r.text ?? "Cancelled when codemode script ended";
-          r.isError = true;
-          r.finishedAt = at;
-        }
-      }
-    },
-    read: (parentCallId) => [...(byParent.get(parentCallId) ?? [])],
-  };
-}
-
 function safeParseArgsObject(raw: string): Record<string, unknown> {
   try {
     const parsed = JSON.parse(raw);
@@ -326,17 +277,14 @@ function extractNestedResultText(result: ToolExecutionResult): string {
 /** The codemode call's options line `timeout_ms`, when it sets one. */
 export function codemodeTimeoutOf(code: unknown): number | undefined {
   if (typeof code !== "string") return undefined;
-  const first = code.split("\n", 1)[0]!.trim();
-  if (!first.startsWith("// @options:")) return undefined;
   try {
-    const opts = JSON.parse(first.slice("// @options:".length).trim()) as { timeout_ms?: unknown };
-    return typeof opts.timeout_ms === "number" ? opts.timeout_ms : undefined;
+    return parseCodemodeSource(code).options.timeoutMs;
   } catch {
     return undefined;
   }
 }
 
-export function attachCodemodeImages(
+function attachCodemodeImages(
   callId: string,
   result: ToolExecutionResult,
   store: CodemodeAttachmentStore,

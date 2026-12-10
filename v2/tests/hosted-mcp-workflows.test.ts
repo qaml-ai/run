@@ -15,14 +15,36 @@ import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { CamelRun } from "../sdk/src/index.ts";
+import { nodeSqlStorage } from "./helpers/node-sql.ts";
 import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 import { API_ERROR_CODES } from "../worker/src/lib/error-codes.ts";
 import { parseTaskId } from "../worker/src/run-poll.ts";
+import type { Tenant } from "../worker/src/tenant/context.ts";
+import type { WorkflowRecord } from "../worker/src/workflows.ts";
+
+const cfHooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workflows") {
+      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
+    }
+    if (specifier === "cloudflare:workers") {
+      return {
+        shortCircuit: true,
+        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
+      };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+const { waitWorkflowSliced } = await import("../worker/src/hosted-mcp-workflows.ts");
+const { clearWorkflowAgents, markWorkflowAgent } = await import("../worker/src/tenant/task-control.ts");
+cfHooks.deregister();
 
 const ADMIN_SECRET = "test-admin-secret-mcp-workflows";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -34,6 +56,100 @@ describe("workflow handles and error codes", () => {
     for (const code of ["invalid_task_id", "workflow_not_found", "agent_not_found", "budget_required", "workflow_host_conflict",
       "idempotency_conflict", "do_update_pending", "github_credential_not_found", "invalid_webhook_url"]) {
       assert.ok(code in API_ERROR_CODES, `${code} is registered`);
+    }
+  });
+
+  const wfRec = (status: WorkflowRecord["status"], workflowId = "wf_slice"): WorkflowRecord => ({
+    workflowId, scope: `wf:${workflowId}`, status, result: null, output: null, logs: [],
+    stepsExecuted: 0, cachedSteps: 0, error: null, startedAt: 1, endedAt: null, resumeCount: 0, resumedAt: null,
+  });
+
+  it("waitWorkflowSliced emits progress heartbeats between slices and stops when settled", async () => {
+    const calls: number[] = [];
+    const statuses: WorkflowRecord["status"][] = ["running", "running", "completed"];
+    const stub = {
+      waitWorkflow: async (_id: string, ms: number) => {
+        calls.push(ms);
+        return wfRec(statuses[calls.length - 1] ?? "completed");
+      },
+    };
+    const sent: Array<Record<string, unknown>> = [];
+    const out = await waitWorkflowSliced(stub, "wf_slice", 500, {
+      signal: new AbortController().signal,
+      _meta: { progressToken: "tok" },
+      sendNotification: async (n) => { sent.push(n); },
+    }, wfRec("running"), 20);
+    assert.equal(out?.status, "completed");
+    assert.equal(calls.length, 3);
+    assert.deepEqual(sent, [
+      { method: "notifications/progress", params: { progressToken: "tok", progress: 1, message: "running" } },
+      { method: "notifications/progress", params: { progressToken: "tok", progress: 2, message: "running" } },
+    ]);
+  });
+
+  it("waitWorkflowSliced stops immediately when the client aborts mid-slice", async () => {
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    let calls = 0;
+    const stub = {
+      waitWorkflow: (_id: string, ms: number) => new Promise<WorkflowRecord>((resolve) => {
+        calls++;
+        const t = setTimeout(() => resolve(wfRec("running")), ms);
+        timers.push(t);
+      }),
+    };
+    const ac = new AbortController();
+    const sent: Array<Record<string, unknown>> = [];
+    const abortTimer = setTimeout(() => ac.abort(), 40);
+    try {
+      const t0 = Date.now();
+      const initial = wfRec("running");
+      const out = await waitWorkflowSliced(stub, "wf_slice", 30_000, {
+        signal: ac.signal,
+        _meta: { progressToken: "tok-abort" },
+        sendNotification: async (n) => { sent.push(n); },
+      }, initial, 5_000);
+      const elapsed = Date.now() - t0;
+      assert.ok(elapsed < 500, `expected early abort, took ${elapsed} ms`);
+      assert.equal(out, initial);
+      assert.equal(calls, 1);
+      assert.equal(sent.length, 0);
+    } finally {
+      clearTimeout(abortTimer);
+      for (const t of timers) clearTimeout(t);
+    }
+  });
+
+  it("waitWorkflowSliced makes zero RPC calls when already aborted", async () => {
+    let calls = 0;
+    const stub = { waitWorkflow: async () => { calls++; return wfRec("completed"); } };
+    const ac = new AbortController();
+    ac.abort();
+    const sent: Array<Record<string, unknown>> = [];
+    const initial = wfRec("running");
+    const out = await waitWorkflowSliced(stub, "wf_slice", 30_000, {
+      signal: ac.signal,
+      _meta: { progressToken: "tok-pre" },
+      sendNotification: async (n) => { sent.push(n); },
+    }, initial, 20);
+    assert.equal(out, initial);
+    assert.equal(calls, 0);
+    assert.equal(sent.length, 0);
+  });
+
+  it("clearWorkflowAgents keeps same-millisecond marks and clears strictly older ones", () => {
+    const sql = nodeSqlStorage();
+    try {
+      const tenant = { ctx: { storage: { sql } } } as unknown as Tenant;
+      markWorkflowAgent(tenant, "agt_1");
+      const markedAt = sql.exec<{ marked_at: number }>("SELECT marked_at FROM workflow_agents WHERE agent_id = ?1", "agt_1").one().marked_at;
+      clearWorkflowAgents(tenant, ["agt_1"], markedAt - 1);
+      assert.equal(sql.exec("SELECT agent_id FROM workflow_agents").toArray().length, 1);
+      clearWorkflowAgents(tenant, ["agt_1"], markedAt);
+      assert.equal(sql.exec("SELECT agent_id FROM workflow_agents").toArray().length, 1, "same-ms mark stays");
+      clearWorkflowAgents(tenant, ["agt_1"], markedAt + 1);
+      assert.equal(sql.exec("SELECT agent_id FROM workflow_agents").toArray().length, 0, "older mark cleared");
+    } finally {
+      sql.db.close();
     }
   });
 });
@@ -182,13 +298,20 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.ok(tool.inputSchema.required.includes("code"));
     assert.equal(tool.inputSchema.properties.budgetUsd.maximum, 50);
     assert.equal(tool.inputSchema.properties.waitSeconds.maximum, 45);
+    for (const field of ["model", "description", "timeoutSeconds", "maxChildren"]) {
+      assert.ok(field in tool.inputSchema.properties, `run_workflow schema includes ${field}`);
+    }
     assert.match(tool.description, /delegate_task/);
     assert.match(tool.description, /fan_out/);
     assert.match(tool.description, /asynchronously/);
     assert.match(tool.description, /validateOnly/);
+    assert.match(tool.description, /camelrun/);
+    assert.match(tool.description, /model/);
     const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
     assert.match(init.result.instructions, /run_workflow/);
     const docs = await call("read_docs", { topic: "workflows" });
+    assert.match(docs.text, /camelrun/);
+    assert.match(docs.text, /perModel/);
     assert.match(docs.text, /itemWf/);
     assert.match(docs.text, /validateOnly/);
 
@@ -207,13 +330,39 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.equal(bad.json.errors[0].line, 2);
     const hint = await call("run_workflow", { code: "await wf.askHuman('ok?'); return 1;", budgetUsd: 1, validateOnly: true });
     assert.equal(hint.json.errors[0].code, "unknown_wf_method", hint.text);
-    const ok = await call("run_workflow", { code: "return (await wf.run({ config: { model: 'mock/echo' } }, 'x')).text;", budgetUsd: 2, validateOnly: true });
+    const ok = await call("run_workflow", {
+      code: "return (await camelrun.run({ config: { model: 'mock/echo' } }, 'x')).text;",
+      model: "mock/echo",
+      budgetUsd: 2,
+      validateOnly: true,
+    });
     assert.equal(ok.json.valid, true, ok.text);
     assert.equal(ok.json.plan.hostAgentKey, "workflow-host");
+    assert.ok(ok.json.plan.models.includes("mock/echo"), ok.text);
     assert.equal(ok.json.plan.budget.stopsAtUsd, 4);
     // The account key may omit a budget on REST; over MCP it is required and capped, and the plan says so.
     assert.equal(ok.json.plan.budget.required, true);
     assert.equal(ok.json.plan.budget.maxUsd, 50);
+
+    const badStepModel = await call("run_workflow", {
+      code: "return (await camelrun.run({ config: { model: 'nonexistent/step-model' } }, 'x')).text;",
+      budgetUsd: 1,
+      validateOnly: true,
+    });
+    assert.equal(badStepModel.json.valid, false, badStepModel.text);
+    assert.equal(badStepModel.json.errors[0].code, "unknown_model", badStepModel.text);
+    assert.ok(badStepModel.json.errors[0].fixHint, badStepModel.text);
+
+    const badTopModel = await call("run_workflow", {
+      code: "return (await camelrun.agent('x')).text;",
+      model: "nonexistent/host-model",
+      budgetUsd: 1,
+      validateOnly: true,
+    });
+    assert.equal(badTopModel.json.valid, false, badTopModel.text);
+    assert.equal(badTopModel.json.errors[0].code, "unknown_model", badTopModel.text);
+    assert.ok(badTopModel.json.errors[0].fixHint, badTopModel.text);
+
     // Nothing was created: not even the host agent.
     assert.equal((await api("GET", "/v2/agents/workflow-host")).status, 404);
   });
@@ -313,6 +462,59 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     const res = await call("run_workflow", { code: "return 'waited';", budgetUsd: 1, wait: true });
     assert.equal(res.json.status, "completed", res.text);
     assert.equal(res.json.result, "waited");
+  });
+
+  it("run_workflow wait emits progress heartbeats and stops waiting on client abort", async () => {
+    const res = await fetch(`${base}/v2/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: rpcId++,
+        method: "tools/call",
+        params: { name: "run_workflow", arguments: { code: "await wf.sleep(7000); return 'rw-beat-ok';", budgetUsd: 1, wait: true }, _meta: { progressToken: "rw-beat" } },
+      }),
+    });
+    const raw = await res.text();
+    assert.match(raw, /notifications\/progress/, "a heartbeat while run_workflow waits");
+    assert.match(raw, /rw-beat/);
+    const line = raw.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)).find((l) => l.includes("\"result\"")) ?? "{}";
+    const reply = JSON.parse(JSON.parse(line).result.content[0].text);
+    assert.equal(reply.status, "completed");
+    assert.equal(reply.result, "rw-beat-ok");
+
+    const hostRes = await api("GET", "/v2/agents/workflow-host");
+    assert.equal(hostRes.status, 200, hostRes.text);
+    const hostId = String(hostRes.json.id);
+    const beforeIds = new Set((await peek(hostId)).workflows.map((w) => w.id));
+    const ac = new AbortController();
+    const abortRes = await fetch(`${base}/v2/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      signal: ac.signal,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: rpcId++,
+        method: "tools/call",
+        params: {
+          name: "run_workflow",
+          arguments: { code: "await wf.sleep(15000); return 'rw-abort-bg';", budgetUsd: 1, waitSeconds: 30, idempotencyKey: "mcp-rw-abort" },
+          _meta: { progressToken: "rw-abort" },
+        },
+      }),
+    });
+    assert.equal(abortRes.status, 200);
+    const wf = await waitFor("running workflow started", async () =>
+      (await peek(hostId)).workflows.find((w) => !beforeIds.has(w.id) && w.status === "running"));
+    const reading = abortRes.text();
+    const tAbort = Date.now();
+    ac.abort();
+    await assert.rejects(reading);
+    assert.ok(Date.now() - tAbort < 2_000, `expected early abort, took ${Date.now() - tAbort} ms`);
+    const taskId = `workflow:workflow-host:${wf.id}`;
+    const still = await call("task_status", { taskId, waitSeconds: 0 });
+    assert.equal(still.json.status, "running", still.text);
+    await call("task_cancel", { taskId });
   });
 
   describe("an agent's own background run_workflow wakes it once per outcome", () => {
@@ -425,8 +627,10 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.ok(all.json.workflowsCancelled.includes(paused.json.taskId), all.text);
     assert.ok(all.json.workflowsCancelled.includes(`workflow:plain-agent:${plain.json.workflowId}`), all.text);
     assert.equal(all.json.workflowsCancelled.includes(slow.json.taskId), false, "an already stopped workflow is not listed");
+    assert.ok(all.json.agentsStopped.every((a: { cancelledRunIds: string[] }) => a.cancelledRunIds.length > 0), all.text);
     const again = await call("cancel_all", { confirm: true });
     assert.deepEqual(again.json.workflowsCancelled, [], again.text);
+    assert.deepEqual(again.json.agentsStopped, [], again.text);
     const status = await call("task_status", { taskId: paused.json.taskId, waitSeconds: 0 });
     assert.equal(status.json.status, "stopped");
     // The idle workflow's webhook then hears it was cancelled: one event per outcome.
@@ -488,5 +692,31 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     const still = await call("task_status", { taskId, waitSeconds: 0 });
     assert.equal(still.json.status, "running", still.text);
     await call("task_cancel", { taskId });
+  });
+
+  it("runs camelrun.* workflow with top-level model and per-step model override and reports perModel", async () => {
+    const code = [
+      "const a = await camelrun.agent('host step');",
+      "const b = await camelrun.agent('echo step', { model: 'mock/echo' });",
+      "const c = await camelrun.run({ config: { model: 'mock/echo', builtins: [] } }, 'child step');",
+      "return { a: a.text, b: b.text, c: c.text };",
+    ].join(" ");
+    const res = await call("run_workflow", {
+      code,
+      model: "mock/default",
+      description: "model parity test",
+      timeoutSeconds: 60,
+      maxChildren: 5,
+      budgetUsd: 1,
+      waitSeconds: 20,
+    });
+    assert.equal(res.isError, false, res.text);
+    assert.equal(res.json.status, "completed", res.text);
+    assert.ok(res.json.perModel?.["mock/default"]?.steps >= 1, res.text);
+    assert.ok(res.json.perModel?.["mock/echo"]?.steps >= 2, res.text);
+    const result = await call("task_result", { taskId: res.json.taskId });
+    assert.equal(result.isError, false, result.text);
+    assert.ok(result.json.perModel?.["mock/default"], result.text);
+    assert.ok(result.json.perModel?.["mock/echo"], result.text);
   });
 });

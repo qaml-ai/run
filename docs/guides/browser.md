@@ -165,7 +165,8 @@ A screenshot is an image block in the tool result, so the model sees it. Inside 
 not reach the script; camelRun attaches them to the codemode result instead, after its text, each labelled with the
 tool that returned it (an image the script already showed with `image()` is not attached twice).
 
-A codemode script stops after 30 seconds unless its first line raises the limit:
+Codemode scripts have a 15-minute active execution limit (excluding parked wait time). An optional first line
+sets a lower active-time cap up to 15 minutes:
 
 ```js
 // @options: {"timeout_ms": 300000}
