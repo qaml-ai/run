@@ -5,7 +5,6 @@
 import type { Agent } from "./context.ts";
 import { nextBoundary } from "../lib/alarm-jobs.ts";
 import {
-  WF_HUMAN_DEFAULT_TTL_MS,
   WF_MAX_PARKS,
   WF_MAX_PARKED_PER_AGENT,
   WF_PRELOAD_INLINE_MAX_BYTES,
@@ -16,7 +15,19 @@ import { apiError } from "../lib/error-codes.ts";
 import { inTransaction, queueWorkflowInputRequiredOutbox } from "../lib/workflow-notify.ts";
 import { MAX_PARKED_RESULT_BYTES } from "../pi/custom-tool-parks.ts";
 import { ApiError } from "../types.ts";
-import type { WorkflowRecord, WorkflowWaitSummary } from "../workflows.ts";
+import {
+  isWorkflowErrorEnvelope,
+  isWorkflowInflightEnvelope,
+  isWorkflowResumeToolEnvelope,
+  WF_ERROR_ENVELOPE_KEY,
+  WF_INFLIGHT_ENVELOPE_KEY,
+  WF_RESUME_TOOL_ENVELOPE_KEY,
+  type WorkflowErrorEnvelope,
+  type WorkflowInflightEnvelope,
+  type WorkflowRecord,
+  type WorkflowResumeToolEnvelope,
+  type WorkflowWaitSummary,
+} from "../workflows.ts";
 import { armDeliveryAlarmAndDrain } from "./delivery.ts";
 
 /**
@@ -31,60 +42,19 @@ export const WORKFLOW_ACTIVE_INTERVAL_MS = 30_000;
 export const WORKFLOW_WAIT_EXPIRY_JOB = "camelrun:workflow_wait_expiry";
 export const WORKFLOW_WAIT_EXPIRY_FN = "camelrun_workflow_wait_expiry";
 
-export const WF_INFLIGHT_ENVELOPE_KEY = "__camelrun_wf_inflight_v1__";
-export const WF_ERROR_ENVELOPE_KEY = "__camelrun_wf_error_v1__";
-export const WF_RESUME_TOOL_ENVELOPE_KEY = "__camelrun_wf_resume_tool_v1__";
-
 const utf8Encoder = new TextEncoder();
 
-export interface WorkflowInflightEnvelope {
-  [WF_INFLIGHT_ENVELOPE_KEY]: true;
-  kind: string;
-  startedAt?: number;
-  waitId?: string;
-  workflowId: string;
-}
-
-export interface WorkflowErrorEnvelope {
-  [WF_ERROR_ENVELOPE_KEY]: true;
-  code: string;
-  message: string;
-}
-
-export interface WorkflowResumeToolEnvelope {
-  [WF_RESUME_TOOL_ENVELOPE_KEY]: true;
-  waitId: string;
-  source: "approval" | "signed_mcp";
-  approved: true;
-  actor?: string;
-  at?: number;
-  mcpCheckpoint?: Record<string, unknown>;
-  signal?: Record<string, unknown>;
-}
-
-export function isWorkflowInflightEnvelope(value: unknown): value is WorkflowInflightEnvelope {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    (value as Record<string, unknown>)[WF_INFLIGHT_ENVELOPE_KEY] === true
-  );
-}
-
-export function isWorkflowErrorEnvelope(value: unknown): value is WorkflowErrorEnvelope {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    (value as Record<string, unknown>)[WF_ERROR_ENVELOPE_KEY] === true
-  );
-}
-
-export function isWorkflowResumeToolEnvelope(value: unknown): value is WorkflowResumeToolEnvelope {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    (value as Record<string, unknown>)[WF_RESUME_TOOL_ENVELOPE_KEY] === true
-  );
-}
+export {
+  isWorkflowErrorEnvelope,
+  isWorkflowInflightEnvelope,
+  isWorkflowResumeToolEnvelope,
+  WF_ERROR_ENVELOPE_KEY,
+  WF_INFLIGHT_ENVELOPE_KEY,
+  WF_RESUME_TOOL_ENVELOPE_KEY,
+  type WorkflowErrorEnvelope,
+  type WorkflowInflightEnvelope,
+  type WorkflowResumeToolEnvelope,
+};
 
 export interface WorkflowWaitMeta {
   source: "ask_human" | "approval" | "signed_mcp";
@@ -776,6 +746,133 @@ export function parkWorkflowTx(
 
 export type WorkflowWakeLauncher = (t: Agent, workflowId: string) => Promise<void>;
 
+interface LiveDeliveryTarget {
+  attempt: LiveWorkflowAttempt;
+  stepKey: string;
+  rawJson: string;
+  outcome: WaitOutcome;
+}
+
+function deliverLiveWaitTarget(waitId: string, target: LiveDeliveryTarget): void {
+  target.attempt.stepCache?.noteExternalWrite(target.stepKey, target.rawJson);
+  target.attempt.pendingParks.delete(waitId);
+  const resolver = target.attempt.liveWaitResolvers.get(waitId);
+  if (resolver) {
+    target.attempt.liveWaitResolvers.delete(waitId);
+    resolver(target.outcome);
+  }
+}
+
+/**
+ * Shared SQLite CAS transition for `workflow_waits` -> `'resolved' | 'expired'`, commits the
+ * outcome to `step_cache`, updates `WORKFLOW_WAIT_EXPIRY_JOB`, and classifies live delivery (`B-H2`)
+ * vs parked workflow wake (`parked -> running`).
+ */
+function settleWorkflowWaitTx(
+  t: Agent,
+  waitId: string,
+  nextStatus: "resolved" | "expired",
+  getOutcome: (row: WorkflowWaitRow) => WaitOutcome,
+  now: number,
+  options: { answerJson?: string | null; deferExpiryAlarm?: boolean } = {},
+): {
+  status: "delivered" | "duplicate" | "closed";
+  transitioned: boolean;
+  workflowId?: string;
+  wakeWorkflowId?: string;
+  liveTarget?: LiveDeliveryTarget;
+} {
+  const row = readWorkflowWait(t, waitId);
+  if (!row) return { status: "closed", transitioned: false };
+  if (row.status !== "waiting") {
+    return {
+      status: row.status === "resolved" ? "duplicate" : "closed",
+      transitioned: false,
+      workflowId: row.workflow_id,
+    };
+  }
+
+  const upd = t.ctx.storage.sql.exec(
+    nextStatus === "resolved"
+      ? `UPDATE workflow_waits SET status = 'resolved', resolved_at = ?2, answer_json = ?3 WHERE wait_id = ?1 AND status = 'waiting'`
+      : `UPDATE workflow_waits SET status = 'expired', resolved_at = ?2 WHERE wait_id = ?1 AND status = 'waiting'`,
+    ...(nextStatus === "resolved" ? [waitId, now, options.answerJson ?? null] : [waitId, now]),
+  );
+  if (upd.rowsWritten === 0) {
+    return { status: "duplicate", transitioned: false, workflowId: row.workflow_id };
+  }
+
+  const outcome = getOutcome(row);
+  const rawJson = outcomeToStepCacheJson(waitId, outcome);
+  t.ctx.storage.sql.exec(
+    `INSERT INTO step_cache (scope, step_key, result_json, created_at)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(scope, step_key) DO UPDATE SET
+         result_json = excluded.result_json,
+         created_at = excluded.created_at
+       WHERE json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1`,
+    row.scope,
+    row.step_key,
+    rawJson,
+    now,
+  );
+
+  if (!options.deferExpiryAlarm) {
+    scheduleWorkflowWaitExpiryAlarmSync(t);
+  }
+
+  const wf = t.ctx.storage.sql
+    .exec<{
+      id: string;
+      status: string;
+      attempt_epoch: number | null;
+      code: string | null;
+    }>(`SELECT id, status, attempt_epoch, code FROM workflow_runs WHERE id = ?1 LIMIT 1`, row.workflow_id)
+    .toArray()[0];
+  if (!wf || wf.status === "stopped" || wf.status === "completed" || wf.status === "failed") {
+    return { status: "closed", transitioned: true, workflowId: row.workflow_id };
+  }
+
+  const liveAttempt = getLiveAttempt(t, wf.id);
+  // B-H2: deliver live ONLY if wf is actually running AND liveAttempt matches attempt_epoch!
+  if (
+    wf.status === "running" &&
+    liveAttempt &&
+    !liveAttempt.parked &&
+    !liveAttempt.idled &&
+    !liveAttempt.finished &&
+    liveAttempt.epoch === Number(wf.attempt_epoch ?? 1)
+  ) {
+    return {
+      status: "delivered",
+      transitioned: true,
+      workflowId: row.workflow_id,
+      liveTarget: { attempt: liveAttempt, stepKey: row.step_key, rawJson, outcome },
+    };
+  }
+
+  if (wf.status === "parked" && wf.code !== null) {
+    const claimed = t.ctx.storage.sql.exec(
+      `UPDATE workflow_runs
+          SET status = 'running',
+              attempt_epoch = COALESCE(attempt_epoch, 1) + 1
+        WHERE id = ?1 AND status = 'parked'`,
+      wf.id,
+    );
+    if (claimed.rowsWritten > 0) {
+      ensureWorkflowActiveJobSync(t, now);
+      return {
+        status: "delivered",
+        transitioned: true,
+        workflowId: row.workflow_id,
+        wakeWorkflowId: wf.id,
+      };
+    }
+  }
+
+  return { status: "delivered", transitioned: true, workflowId: row.workflow_id };
+}
+
 /**
  * Resolve a waiting `workflow_waits` row, commit the outcome to `step_cache`, and either
  * deliver into the matching live epoch attempt (`B-H2`) or wake a `parked` workflow.
@@ -789,112 +886,27 @@ export async function resolveWorkflowWait(
     wakeWorkflow?: WorkflowWakeLauncher;
   } = {},
 ): Promise<{ status: "delivered" | "duplicate" | "closed"; workflowId?: string }> {
-  const now = Date.now();
-  let shouldLaunchWorkflowId: string | null = null;
-  let liveTarget: {
-    attempt: LiveWorkflowAttempt;
-    stepKey: string;
-    rawJson: string;
-  } | null = null;
-  let workflowId: string | undefined;
-
-  const status = inTransaction(t, () => {
-    const row = readWorkflowWait(t, waitId);
-    if (!row) return "closed" as const;
-    workflowId = row.workflow_id;
-    if (row.status !== "waiting") {
-      return row.status === "resolved" ? ("duplicate" as const) : ("closed" as const);
-    }
-    const upd = t.ctx.storage.sql.exec(
-      `UPDATE workflow_waits
-          SET status = 'resolved', resolved_at = ?2, answer_json = ?3
-        WHERE wait_id = ?1 AND status = 'waiting'`,
-      waitId,
-      now,
-      options.answerJson ?? null,
-    );
-    if (upd.rowsWritten === 0) return "duplicate" as const;
-
-    const rawJson = outcomeToStepCacheJson(waitId, outcome);
-    t.ctx.storage.sql.exec(
-      `INSERT INTO step_cache (scope, step_key, result_json, created_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(scope, step_key) DO UPDATE SET
-           result_json = excluded.result_json,
-           created_at = excluded.created_at
-         WHERE json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1`,
-      row.scope,
-      row.step_key,
-      rawJson,
-      now,
-    );
-
-    scheduleWorkflowWaitExpiryAlarmSync(t);
-
-    const wf = t.ctx.storage.sql
-      .exec<{
-        id: string;
-        status: string;
-        attempt_epoch: number | null;
-        code: string | null;
-      }>(`SELECT id, status, attempt_epoch, code FROM workflow_runs WHERE id = ?1 LIMIT 1`, row.workflow_id)
-      .toArray()[0];
-    if (!wf || wf.status === "stopped" || wf.status === "completed" || wf.status === "failed") {
-      return "closed" as const;
-    }
-
-    const liveAttempt = getLiveAttempt(t, wf.id);
-    // B-H2: deliver live ONLY if wf is actually running AND liveAttempt matches attempt_epoch!
-    if (
-      wf.status === "running" &&
-      liveAttempt &&
-      !liveAttempt.parked &&
-      !liveAttempt.idled &&
-      !liveAttempt.finished &&
-      liveAttempt.epoch === Number(wf.attempt_epoch ?? 1)
-    ) {
-      liveTarget = { attempt: liveAttempt, stepKey: row.step_key, rawJson };
-      return "delivered" as const;
-    }
-
-    if (wf.status === "parked" && wf.code !== null) {
-      const claimed = t.ctx.storage.sql.exec(
-        `UPDATE workflow_runs
-            SET status = 'running',
-                attempt_epoch = COALESCE(attempt_epoch, 1) + 1
-          WHERE id = ?1 AND status = 'parked'`,
-        wf.id,
-      );
-      if (claimed.rowsWritten > 0) {
-        ensureWorkflowActiveJobSync(t, now);
-        shouldLaunchWorkflowId = wf.id;
-      }
-    }
-    return "delivered" as const;
-  });
+  const res = inTransaction(t, () =>
+    settleWorkflowWaitTx(t, waitId, "resolved", () => outcome, Date.now(), {
+      answerJson: options.answerJson,
+    }),
+  );
 
   // Start wake synchronously before awaiting alarmJobs.rearm so t.activeWorkflows / liveAttempt
   // is registered in the same JS turn without an eviction/race window.
   const wakePromise =
-    shouldLaunchWorkflowId && options.wakeWorkflow
-      ? options.wakeWorkflow(t, shouldLaunchWorkflowId)
+    res.wakeWorkflowId && options.wakeWorkflow
+      ? options.wakeWorkflow(t, res.wakeWorkflowId)
       : undefined;
 
-  if (liveTarget) {
-    const target = liveTarget as { attempt: LiveWorkflowAttempt; stepKey: string; rawJson: string };
-    target.attempt.stepCache?.noteExternalWrite(target.stepKey, target.rawJson);
-    target.attempt.pendingParks.delete(waitId);
-    const resolver = target.attempt.liveWaitResolvers.get(waitId);
-    if (resolver) {
-      target.attempt.liveWaitResolvers.delete(waitId);
-      resolver(outcome);
-    }
+  if (res.liveTarget) {
+    deliverLiveWaitTarget(waitId, res.liveTarget);
   }
 
   await t.alarmJobs.rearm().catch(() => {});
   if (wakePromise) await wakePromise;
 
-  return { status, workflowId };
+  return { status: res.status, workflowId: res.workflowId };
 }
 
 export function buildExpiredWaitOutcome(row: WorkflowWaitRow): WaitOutcome {
@@ -927,81 +939,20 @@ export function expireWorkflowWaitTx(
   t: Agent,
   waitId: string,
   now = Date.now(),
+  deferExpiryAlarm = false,
 ): {
   expired: boolean;
   workflowId?: string;
-  liveTarget?: { attempt: LiveWorkflowAttempt; stepKey: string; rawJson: string; outcome: WaitOutcome };
+  liveTarget?: LiveDeliveryTarget;
 } {
-  const row = readWorkflowWait(t, waitId);
-  if (!row || row.status !== "waiting") {
-    return { expired: false };
-  }
-  const upd = t.ctx.storage.sql.exec(
-    `UPDATE workflow_waits
-        SET status = 'expired', resolved_at = ?2
-      WHERE wait_id = ?1 AND status = 'waiting'`,
-    waitId,
-    now,
-  );
-  if (upd.rowsWritten === 0) return { expired: false };
-
-  const outcome = buildExpiredWaitOutcome(row);
-  const rawJson = outcomeToStepCacheJson(waitId, outcome);
-  t.ctx.storage.sql.exec(
-    `INSERT INTO step_cache (scope, step_key, result_json, created_at)
-       VALUES (?1, ?2, ?3, ?4)
-       ON CONFLICT(scope, step_key) DO UPDATE SET
-         result_json = excluded.result_json,
-         created_at = excluded.created_at
-       WHERE json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1`,
-    row.scope,
-    row.step_key,
-    rawJson,
-    now,
-  );
-
-  scheduleWorkflowWaitExpiryAlarmSync(t);
-
-  const wf = t.ctx.storage.sql
-    .exec<{ id: string; status: string; attempt_epoch: number | null; code: string | null }>(
-      `SELECT id, status, attempt_epoch, code FROM workflow_runs WHERE id = ?1 LIMIT 1`,
-      row.workflow_id,
-    )
-    .toArray()[0];
-  if (!wf || wf.status === "stopped" || wf.status === "completed" || wf.status === "failed") {
-    return { expired: true };
-  }
-
-  const liveAttempt = getLiveAttempt(t, wf.id);
-  if (
-    wf.status === "running" &&
-    liveAttempt &&
-    !liveAttempt.parked &&
-    !liveAttempt.idled &&
-    !liveAttempt.finished &&
-    liveAttempt.epoch === Number(wf.attempt_epoch ?? 1)
-  ) {
-    return {
-      expired: true,
-      liveTarget: { attempt: liveAttempt, stepKey: row.step_key, rawJson, outcome },
-    };
-  }
-
-  if (wf.status === "parked" && wf.code !== null) {
-    const claimed = t.ctx.storage.sql.exec(
-      `UPDATE workflow_runs
-          SET status = 'running',
-              attempt_epoch = COALESCE(attempt_epoch, 1) + 1
-        WHERE id = ?1 AND status = 'parked'`,
-      wf.id,
-    );
-    if (claimed.rowsWritten > 0) {
-      ensureWorkflowActiveJobSync(t, now);
-      return { expired: true, workflowId: wf.id };
-    }
-  }
-
-  return { expired: true };
+  const res = settleWorkflowWaitTx(t, waitId, "expired", buildExpiredWaitOutcome, now, {
+    deferExpiryAlarm,
+  });
+  return {
+    expired: res.transitioned,
+    ...(res.wakeWorkflowId ? { workflowId: res.wakeWorkflowId } : {}),
+    ...(res.liveTarget ? { liveTarget: res.liveTarget } : {}),
+  };
 }
 
 export async function expireWorkflowWait(
@@ -1013,14 +964,7 @@ export async function expireWorkflowWait(
   if (!res.expired) return false;
   const wakePromise = res.workflowId && wakeWorkflow ? wakeWorkflow(t, res.workflowId) : undefined;
   if (res.liveTarget) {
-    const { attempt, stepKey, rawJson, outcome } = res.liveTarget;
-    attempt.stepCache?.noteExternalWrite(stepKey, rawJson);
-    attempt.pendingParks.delete(waitId);
-    const resolver = attempt.liveWaitResolvers.get(waitId);
-    if (resolver) {
-      attempt.liveWaitResolvers.delete(waitId);
-      resolver(outcome);
-    }
+    deliverLiveWaitTarget(waitId, res.liveTarget);
   }
   await t.alarmJobs.rearm().catch(() => {});
   if (wakePromise) await wakePromise;
@@ -1046,22 +990,16 @@ export async function expireDueWorkflowWaits(
   }
 
   const wakeIds = new Set<string>();
-  const liveTargets: Array<{
-    waitId: string;
-    attempt: LiveWorkflowAttempt;
-    stepKey: string;
-    rawJson: string;
-    outcome: WaitOutcome;
-  }> = [];
+  const liveTargets: Array<{ waitId: string; target: LiveDeliveryTarget }> = [];
   let expiredCount = 0;
 
   inTransaction(t, () => {
     for (const row of due) {
-      const res = expireWorkflowWaitTx(t, row.wait_id, now);
+      const res = expireWorkflowWaitTx(t, row.wait_id, now, true);
       if (!res.expired) continue;
       expiredCount++;
       if (res.workflowId) wakeIds.add(res.workflowId);
-      if (res.liveTarget) liveTargets.push({ waitId: row.wait_id, ...res.liveTarget });
+      if (res.liveTarget) liveTargets.push({ waitId: row.wait_id, target: res.liveTarget });
     }
     scheduleWorkflowWaitExpiryAlarmSync(t);
   });
@@ -1082,14 +1020,8 @@ export async function expireDueWorkflowWaits(
     }
   }
 
-  for (const target of liveTargets) {
-    target.attempt.stepCache?.noteExternalWrite(target.stepKey, target.rawJson);
-    target.attempt.pendingParks.delete(target.waitId);
-    const resolver = target.attempt.liveWaitResolvers.get(target.waitId);
-    if (resolver) {
-      target.attempt.liveWaitResolvers.delete(target.waitId);
-      resolver(target.outcome);
-    }
+  for (const { waitId, target } of liveTargets) {
+    deliverLiveWaitTarget(waitId, target);
   }
 
   await t.alarmJobs.rearm().catch(() => {});
@@ -1307,5 +1239,3 @@ export async function respondToWorkflowWaitImpl(
     workflow,
   };
 }
-
-export { WF_HUMAN_DEFAULT_TTL_MS };

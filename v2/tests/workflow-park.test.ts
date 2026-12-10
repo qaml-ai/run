@@ -17,8 +17,8 @@ import { CamelRun } from "../sdk/src/index.ts";
 import { AlarmJobs } from "../worker/src/lib/alarm-jobs.ts";
 import {
   classifyToolParkPolicy,
+  isClassAParkedCall,
   normalizeHumanWaitTtlMs,
-  normalizeToolTimeoutError,
   WF_HUMAN_DEFAULT_TTL_MS,
   WF_HUMAN_MAX_TTL_MS,
   WF_PRELOAD_INLINE_MAX_BYTES,
@@ -203,7 +203,7 @@ describe("codemode-park-policy & park primitives (unit)", () => {
     });
   });
 
-  it("normalizes human wait TTLs (24h default, 30d cap, validation) and tool_timeout errors", () => {
+  it("normalizes human wait TTLs (24h default, 30d cap, validation) and foreground Class A barriers", () => {
     assert.equal(normalizeHumanWaitTtlMs(undefined), WF_HUMAN_DEFAULT_TTL_MS);
     assert.equal(normalizeHumanWaitTtlMs(10), 10_000);
     assert.equal(normalizeHumanWaitTtlMs(0.001), 50);
@@ -212,22 +212,27 @@ describe("codemode-park-policy & park primitives (unit)", () => {
     assert.throws(() => normalizeHumanWaitTtlMs(-5), /positive number/);
     assert.throws(() => normalizeHumanWaitTtlMs("abc"), /positive number/);
 
-    assert.deepEqual(
-      normalizeToolTimeoutError({ toolName: "slow_api", callId: 7, stepKey: "s1", elapsedMs: 310_000.4 }),
-      {
-        ok: false,
-        message: "Tool slow_api timed out after 310000ms",
-        properties: {
-          error: "tool_timeout",
-          code: "tool_timeout",
-          tool: "slow_api",
-          callId: 7,
-          stepKey: "s1",
-          elapsedMs: 310_000,
-          retryable: false,
-          outcomeKnown: false,
-        },
-      },
+    assert.equal(
+      isClassAParkedCall({
+        taskId: 1 as never,
+        toolName: "ask_human",
+        status: "waiting",
+        abortRequested: false,
+        startedAt: 0,
+        now: 1,
+      }),
+      true,
+    );
+    assert.equal(
+      isClassAParkedCall({
+        taskId: 1 as never,
+        toolName: "ask_human",
+        status: "waiting",
+        abortRequested: true,
+        startedAt: 0,
+        now: 1,
+      }),
+      false,
     );
   });
 

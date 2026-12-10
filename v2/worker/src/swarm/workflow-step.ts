@@ -13,7 +13,7 @@
  * - Strict `workflowRoster` allow-list (predefined definitions + inline agents; strips `key`/`model`/non-inline `instructions`)
  * - Real-spend budget enforcement: pause (`status: "idle"`) + resume when budget raised, uncatchable 2× runaway abort
  * - Background execution (`wait: false`) from inside an active run with completion wake turn
- * - Cancellation (`cancelWorkflow`, `stopAllWorkflows`) and listing (`listWorkflows`)
+ * - Cancellation (`abortWorkflowController`, `stopAllWorkflows`) and listing (`listWorkflows`)
  */
 import type { Agent } from "../agent/context.ts";
 import { broadcastEphemeralEvent } from "../agent/events.ts";
@@ -1563,37 +1563,16 @@ export function createWorkflowExecutionController(
   };
 }
 
-/** Cancel a running or idle workflow on this agent. */
-/**
- * Stops a running or idle workflow, synchronously (no await between the read and the write, so a caller can stop
- * several before cold-start recovery runs). `cancelled` is whether this call stopped it.
- */
-export function cancelWorkflow(
+/** Abort the live in-memory controller for `workflowId` without mutating SQLite rows. */
+export function abortWorkflowController(
   t: Agent,
   workflowId: string,
-  readRecord: (t: Agent, id: string) => WorkflowRecord | null,
-  writeRecord: (t: Agent, record: WorkflowRecord) => void,
-): { record: WorkflowRecord; cancelled: boolean } {
-  t.ensureSql();
-  const record = readRecord(t, workflowId);
-  if (!record) {
-    throw new ApiError(404, "workflow_not_found", "No workflow with that id on this agent");
-  }
-  if (record.status === "completed" || record.status === "stopped" || record.status === "failed") {
-    return { record, cancelled: false };
-  }
+  reason = "Workflow stopped by caller",
+): boolean {
   const entry = getControllerMap(t).get(workflowId);
-  if (entry) {
-    entry.abortController.abort(new Error("Workflow stopped by caller"));
-  }
-  const stopped: WorkflowRecord = {
-    ...record,
-    status: "stopped",
-    endedAt: Date.now(),
-    error: null,
-  };
-  writeRecord(t, stopped);
-  return { record: stopped, cancelled: true };
+  if (!entry) return false;
+  entry.abortController.abort(new Error(reason));
+  return true;
 }
 
 /** Stop every active/idle workflow on this agent (e.g. session archive or agent deletion). */

@@ -17,7 +17,7 @@ import {
   type WorkflowStatus,
 } from "../workflows.ts";
 import {
-  cancelWorkflow as cancelWorkflowCtrl,
+  abortWorkflowController,
   createWorkflowExecutionController,
   listWorkflows as listWorkflowsCtrl,
   parseWorkflowPersistedState,
@@ -38,7 +38,7 @@ import {
   ensureWorkflowActiveJobSync,
   expireDueWorkflowWaits as expireDueWorkflowWaitsImpl,
   getLiveAttempt,
-  getWorkflowWaits as getWorkflowWaitsImpl,
+  getWorkflowWaits,
   hasResumableRunningWorkflows,
   isAttemptEpochCurrent,
   parkWorkflowTx,
@@ -60,7 +60,6 @@ import {
   type WaitOutcome,
   type WorkflowResumeToolEnvelope,
   type WorkflowWaitAnswerBody,
-  type WorkflowWaitRecord,
   type WorkflowWaitResponse,
 } from "./workflow-waits.ts";
 import { isWorkflowToolParkRequest, type WorkflowToolInteractiveOptions } from "../pi/engine-steps.ts";
@@ -69,6 +68,7 @@ import { inTransaction, queueWorkflowOutbox } from "../lib/workflow-notify.ts";
 import { armDeliveryAlarmAndDrain, kickDeliveryAlarmAndDrain } from "./delivery.ts";
 
 export {
+  getWorkflowWaits,
   WORKFLOW_ACTIVE_FN,
   WORKFLOW_ACTIVE_INTERVAL_MS,
   WORKFLOW_ACTIVE_JOB,
@@ -320,6 +320,41 @@ export async function stopWorkflow(t: Agent, workflowId: string): Promise<{ reco
   return (await stopWorkflows(t, [workflowId]))[0]!;
 }
 
+function abortLiveWorkflowAttempt(t: Agent, live: LiveWorkflowAttempt, message: string): void {
+  live.finished = true;
+  deleteLiveAttemptIfMatch(t, live);
+  for (const resolve of live.liveWaitResolvers.values()) {
+    resolve({ kind: "cancelled", message });
+  }
+  live.liveWaitResolvers.clear();
+  live.pendingParks.clear();
+  live.parkAbortController.abort(new Error(message));
+  live.releaseControllerIfCurrent?.();
+}
+
+function failWorkflowTerminalSync(
+  t: Agent,
+  record: WorkflowRecord,
+  code: string,
+  message: string,
+  overrides: Partial<WorkflowRecord> = {},
+): WorkflowRecord {
+  const { waiting: _w, ...rest } = record;
+  const failed: WorkflowRecord = {
+    ...rest,
+    ...overrides,
+    status: "failed",
+    endedAt: overrides.endedAt ?? Date.now(),
+    error: { code, message },
+  };
+  if (!t.destroying) {
+    writeTerminalWorkflowRecordSync(t, failed);
+    notifyWorkflowWaiters(t, record.workflowId, failed);
+    cancelWorkflowActiveJobIfIdle(t);
+  }
+  return failed;
+}
+
 /**
  * Stops each workflow without resuming it first, all before the first await: on a fresh isolate `ensureSql` queues the
  * recovery of running workflows as a microtask, which then finds them stopped. Each is notified once (its outbox rows
@@ -335,7 +370,6 @@ async function stopWorkflows(t: Agent, ids: readonly string[]): Promise<Array<{ 
   for (const workflowId of ids) {
     let alreadyTerminal: WorkflowRecord | null = null;
     let storedRecord: WorkflowRecord | null = null;
-    let currentForCtrl: WorkflowRecord | null = null;
 
     inTransaction(t, () => {
       const row = t.ctx.storage.sql
@@ -345,7 +379,6 @@ async function stopWorkflows(t: Agent, ids: readonly string[]): Promise<Array<{ 
         throw new ApiError(404, "workflow_not_found", "No workflow with that id on this agent");
       }
       const current = normalizeWorkflowRecord(t, JSON.parse(row.record_json) as WorkflowRecord, row);
-      currentForCtrl = current;
       if (current.status === "completed" || current.status === "stopped" || current.status === "failed") {
         alreadyTerminal = current;
         return;
@@ -380,21 +413,9 @@ async function stopWorkflows(t: Agent, ids: readonly string[]): Promise<Array<{ 
 
     const live = getLiveAttempt(t, workflowId);
     if (live) {
-      live.finished = true;
-      deleteLiveAttemptIfMatch(t, live);
-      for (const resolve of live.liveWaitResolvers.values()) {
-        resolve({ kind: "cancelled", message: "Workflow stopped by caller" });
-      }
-      live.liveWaitResolvers.clear();
-      live.pendingParks.clear();
-      live.parkAbortController.abort(new Error("Workflow stopped by caller"));
-      live.releaseControllerIfCurrent?.();
+      abortLiveWorkflowAttempt(t, live, "Workflow stopped by caller");
     }
-    try {
-      cancelWorkflowCtrl(t, workflowId, () => currentForCtrl, () => {});
-    } catch {
-      // Ignore controller cleanup errors when no live controller is present.
-    }
+    abortWorkflowController(t, workflowId, "Workflow stopped by caller");
     notifyWorkflowWaiters(t, workflowId, storedRecord!);
     out.push({ record: storedRecord!, cancelled: true });
   }
@@ -492,15 +513,7 @@ export function stopAllWorkflows(t: Agent): number {
     for (const row of openRows) {
       const live = getLiveAttempt(t, row.id);
       if (live) {
-        live.finished = true;
-        deleteLiveAttemptIfMatch(t, live);
-        for (const resolve of live.liveWaitResolvers.values()) {
-          resolve({ kind: "cancelled", message: "Workflow stopped" });
-        }
-        live.liveWaitResolvers.clear();
-        live.pendingParks.clear();
-        live.parkAbortController.abort(new Error("Workflow stopped"));
-        live.releaseControllerIfCurrent?.();
+        abortLiveWorkflowAttempt(t, live, "Workflow stopped");
         count = Math.max(count, 1);
       }
       const rec = normalizeWorkflowRecord(t, JSON.parse(row.record_json) as WorkflowRecord, row);
@@ -537,13 +550,6 @@ export function hasOpenWorkflows(t: Agent): boolean {
   if (!row) return false;
   const rec = readWorkflowRecord(t, row.id);
   return rec?.status === "running" || rec?.status === "idle" || rec?.status === "parked";
-}
-
-export function getWorkflowWaits(
-  t: Agent,
-  opts?: { workflowId?: string; status?: "waiting" | "resolved" | "expired" | "cancelled" },
-): WorkflowWaitRecord[] {
-  return getWorkflowWaitsImpl(t, opts);
 }
 
 export async function respondToWorkflowWait(
@@ -800,19 +806,13 @@ async function launchWorkflowWakeFromWait(t: Agent, workflowId: string): Promise
       : WF_MAX_WALL_MS;
   const priorActiveElapsedMs = Number(row.active_elapsed_ms ?? 0);
   if (totalWallMs - priorActiveElapsedMs <= 0) {
-    const { waiting: _w, ...rest } = record;
-    const timedOut: WorkflowRecord = {
-      ...rest,
-      status: "failed",
-      endedAt: now,
-      error: {
-        code: "workflow_failed",
-        message: `Workflow time limit: the workflow ran ${totalWallMs / 1000} s, steps included`,
-      },
-    };
-    writeTerminalWorkflowRecordSync(t, timedOut);
-    notifyWorkflowWaiters(t, workflowId, timedOut);
-    cancelWorkflowActiveJobIfIdle(t);
+    failWorkflowTerminalSync(
+      t,
+      record,
+      "workflow_failed",
+      `Workflow time limit: the workflow ran ${totalWallMs / 1000} s, steps included`,
+      { endedAt: now },
+    );
     return;
   }
 
@@ -875,19 +875,7 @@ async function launchWorkflowWakeFromWait(t: Agent, workflowId: string): Promise
     preAttempt.finished = true;
     deleteLiveAttemptIfMatch(t, preAttempt);
     const freshRec = normalizeWorkflowRecord(t, JSON.parse(freshRow.record_json) as WorkflowRecord, freshRow);
-    const { waiting: _fw, ...freshRest } = freshRec;
-    const failedRec: WorkflowRecord = {
-      ...freshRest,
-      status: "failed",
-      endedAt: Date.now(),
-      error: {
-        code: preflight.error.code,
-        message: preflight.error.message,
-      },
-    };
-    writeTerminalWorkflowRecordSync(t, failedRec);
-    notifyWorkflowWaiters(t, workflowId, failedRec);
-    cancelWorkflowActiveJobIfIdle(t);
+    failWorkflowTerminalSync(t, freshRec, preflight.error.code, preflight.error.message);
     return;
   }
 
@@ -963,24 +951,13 @@ function resumeWorkflowRow(
 
   // Legacy pre-deploy rows and synchronous in-run `run_workflow` tool calls have no persisted script to resume independently.
   if (row.code === null || t.destroying) {
-    const { waiting: _w, ...rest } = record;
-    const interrupted: WorkflowRecord = {
-      ...rest,
-      status: "failed",
-      endedAt: Date.now(),
-      error: {
-        code: "workflow_interrupted",
-        message:
-          "The agent restarted while this workflow ran; run it again (with the same idempotencyKey, finished steps replay from the cache)",
-      },
-    };
     cleanupPreAttempt();
-    if (!t.destroying) {
-      writeTerminalWorkflowRecordSync(t, interrupted);
-      notifyWorkflowWaiters(t, row.id, interrupted);
-      cancelWorkflowActiveJobIfIdle(t);
-    }
-    return interrupted;
+    return failWorkflowTerminalSync(
+      t,
+      record,
+      "workflow_interrupted",
+      "The agent restarted while this workflow ran; run it again (with the same idempotencyKey, finished steps replay from the cache)",
+    );
   }
 
   const persisted = parseWorkflowPersistedState(row.state_json);
@@ -1004,41 +981,26 @@ function resumeWorkflowRow(
       : baseElapsedMs;
   const remainingWallMs = totalWallMs - priorActiveElapsedMs;
   if (remainingWallMs <= 0) {
-    const { waiting: _w, ...rest } = record;
-    const timedOut: WorkflowRecord = {
-      ...rest,
-      status: "failed",
-      endedAt: now,
-      error: {
-        code: "workflow_failed",
-        message: `Workflow time limit: the workflow ran ${totalWallMs / 1000} s, steps included`,
-      },
-    };
     cleanupPreAttempt();
-    writeTerminalWorkflowRecordSync(t, timedOut);
-    notifyWorkflowWaiters(t, row.id, timedOut);
-    cancelWorkflowActiveJobIfIdle(t);
-    return timedOut;
+    return failWorkflowTerminalSync(
+      t,
+      record,
+      "workflow_failed",
+      `Workflow time limit: the workflow ran ${totalWallMs / 1000} s, steps included`,
+      { endedAt: now },
+    );
   }
 
   const prevResumes = Math.max(record.resumeCount, Number(row.resume_count ?? 0));
   if (reason === "crash" && prevResumes >= WF_MAX_RESUME_ATTEMPTS) {
-    const { waiting: _w, ...rest } = record;
-    const capped: WorkflowRecord = {
-      ...rest,
-      status: "failed",
-      endedAt: now,
-      resumeCount: prevResumes,
-      error: {
-        code: "workflow_resume_limit",
-        message: `Workflow stopped after ${WF_MAX_RESUME_ATTEMPTS} automatic resumes: the agent kept restarting while it ran`,
-      },
-    };
     cleanupPreAttempt();
-    writeTerminalWorkflowRecordSync(t, capped);
-    notifyWorkflowWaiters(t, row.id, capped);
-    cancelWorkflowActiveJobIfIdle(t);
-    return capped;
+    return failWorkflowTerminalSync(
+      t,
+      record,
+      "workflow_resume_limit",
+      `Workflow stopped after ${WF_MAX_RESUME_ATTEMPTS} automatic resumes: the agent kept restarting while it ran`,
+      { endedAt: now, resumeCount: prevResumes },
+    );
   }
 
   const nextResumeCount = reason === "crash" ? prevResumes + 1 : prevResumes;
@@ -1919,28 +1881,43 @@ function launchWorkflowAttempt(
         runCommitStep: (msg) => engine.executeCommitStep(msg),
         runToolStep: async (name, args, signal, meta, resumeTool) => {
           const stepKey = meta?.stepKey ?? `tool:${name}:${meta?.idempotencyKey ?? ""}`;
-          let currentResume = resumeTool as WorkflowResumeToolEnvelope | undefined;
+          let currentResume = resumeTool;
           let currentExistingWaitId = meta?.existingWaitId;
+
+          const resolveOrThrowWaitOutcome = (
+            outcome: WaitOutcome,
+            waitId: string,
+          ): { kind: "value"; value: unknown } | { kind: "resume"; envelope: WorkflowResumeToolEnvelope } => {
+            if (outcome.kind === "value") return { kind: "value", value: outcome.value };
+            if (outcome.kind === "error") {
+              const st = outcome.code === "input_expired" ? 410 : outcome.code === "tool_denied" ? 403 : 409;
+              throw new ApiError(st, outcome.code, outcome.message);
+            }
+            if (outcome.kind === "cancelled") {
+              throw new ApiError(409, "workflow_stopped", outcome.message);
+            }
+            if (outcome.kind === "resume_tool") {
+              return {
+                kind: "resume",
+                envelope: {
+                  [WF_RESUME_TOOL_ENVELOPE_KEY]: true,
+                  waitId,
+                  ...outcome.resume,
+                },
+              };
+            }
+            throw new Error("Workflow parked while awaiting interactive input");
+          };
 
           for (;;) {
             if (currentExistingWaitId && !currentResume) {
               const rawAfterRead = readStepCacheRaw(t, scope, stepKey);
               if (rawAfterRead !== undefined) {
-                const outcome = stepCacheRawToOutcome(rawAfterRead);
-                if (outcome.kind === "value") return outcome.value;
-                if (outcome.kind === "error") {
-                  const st = outcome.code === "input_expired" ? 410 : outcome.code === "tool_denied" ? 403 : 409;
-                  throw new ApiError(st, outcome.code, outcome.message);
-                }
-                if (outcome.kind === "resume_tool") {
-                  currentResume = {
-                    [WF_RESUME_TOOL_ENVELOPE_KEY]: true,
-                    waitId: currentExistingWaitId,
-                    ...outcome.resume,
-                  };
-                  currentExistingWaitId = undefined;
-                  continue;
-                }
+                const resolved = resolveOrThrowWaitOutcome(stepCacheRawToOutcome(rawAfterRead), currentExistingWaitId);
+                if (resolved.kind === "value") return resolved.value;
+                currentResume = resolved.envelope;
+                currentExistingWaitId = undefined;
+                continue;
               }
 
               const existingRow = getSchemaCaps(t).hasWaitsTable ? readWorkflowWait(t, currentExistingWaitId) : null;
@@ -1957,24 +1934,11 @@ function launchWorkflowAttempt(
                   emitInputRequiredOutbox: false,
                 };
                 const outcome = await awaitPendingWait(reattachSpec, signal, true);
-                if (outcome.kind === "value") return outcome.value;
-                if (outcome.kind === "error") {
-                  const st = outcome.code === "input_expired" ? 410 : outcome.code === "tool_denied" ? 403 : 409;
-                  throw new ApiError(st, outcome.code, outcome.message);
-                }
-                if (outcome.kind === "cancelled") {
-                  throw new ApiError(409, "workflow_stopped", outcome.message);
-                }
-                if (outcome.kind === "resume_tool") {
-                  currentResume = {
-                    [WF_RESUME_TOOL_ENVELOPE_KEY]: true,
-                    waitId: existingRow.wait_id,
-                    ...outcome.resume,
-                  };
-                  currentExistingWaitId = undefined;
-                  continue;
-                }
-                throw new Error("Workflow parked while awaiting interactive input");
+                const resolved = resolveOrThrowWaitOutcome(outcome, existingRow.wait_id);
+                if (resolved.kind === "value") return resolved.value;
+                currentResume = resolved.envelope;
+                currentExistingWaitId = undefined;
+                continue;
               }
             }
 
@@ -2036,24 +2000,11 @@ function launchWorkflowAttempt(
                 ...(currentResume ? { priorWaitId: currentResume.waitId } : {}),
               };
               const outcome = await awaitPendingWait(spec, signal, true);
-              if (outcome.kind === "value") return outcome.value;
-              if (outcome.kind === "error") {
-                const st = outcome.code === "input_expired" ? 410 : outcome.code === "tool_denied" ? 403 : 409;
-                throw new ApiError(st, outcome.code, outcome.message);
-              }
-              if (outcome.kind === "cancelled") {
-                throw new ApiError(409, "workflow_stopped", outcome.message);
-              }
-              if (outcome.kind === "resume_tool") {
-                currentResume = {
-                  [WF_RESUME_TOOL_ENVELOPE_KEY]: true,
-                  waitId: req.waitId,
-                  ...outcome.resume,
-                };
-                currentExistingWaitId = undefined;
-                continue;
-              }
-              throw new Error("Workflow parked while awaiting interactive input");
+              const resolved = resolveOrThrowWaitOutcome(outcome, req.waitId);
+              if (resolved.kind === "value") return resolved.value;
+              currentResume = resolved.envelope;
+              currentExistingWaitId = undefined;
+              continue;
             }
           }
         },

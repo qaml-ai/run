@@ -57,7 +57,7 @@ export interface WorkflowHostCallbacks {
     args: Record<string, unknown>,
     signal?: AbortSignal,
     meta?: WorkflowStepMeta,
-    resumeTool?: Record<string, unknown>,
+    resumeTool?: WorkflowResumeToolEnvelope,
   ): Promise<unknown>;
   runOtherAgentStep?(req: {
     scope: string;
@@ -205,9 +205,9 @@ class ScriptClock {
 }
 
 const WF_STEP_ENVELOPE_KEY = "__camelrun_wf_step_v1__";
-const WF_INFLIGHT_ENVELOPE_KEY = "__camelrun_wf_inflight_v1__";
-const WF_ERROR_ENVELOPE_KEY = "__camelrun_wf_error_v1__";
-const WF_RESUME_TOOL_ENVELOPE_KEY = "__camelrun_wf_resume_tool_v1__";
+export const WF_INFLIGHT_ENVELOPE_KEY = "__camelrun_wf_inflight_v1__";
+export const WF_ERROR_ENVELOPE_KEY = "__camelrun_wf_error_v1__";
+export const WF_RESUME_TOOL_ENVELOPE_KEY = "__camelrun_wf_resume_tool_v1__";
 
 interface WorkflowStepEnvelope {
   [WF_STEP_ENVELOPE_KEY]: true;
@@ -216,7 +216,7 @@ interface WorkflowStepEnvelope {
   endSeq?: number;
 }
 
-interface WorkflowInflightEnvelope {
+export interface WorkflowInflightEnvelope {
   [WF_INFLIGHT_ENVELOPE_KEY]: true;
   kind: string;
   startedAt?: number;
@@ -224,10 +224,21 @@ interface WorkflowInflightEnvelope {
   workflowId: string;
 }
 
-interface WorkflowErrorEnvelope {
+export interface WorkflowErrorEnvelope {
   [WF_ERROR_ENVELOPE_KEY]: true;
   code: string;
   message: string;
+}
+
+export interface WorkflowResumeToolEnvelope {
+  [WF_RESUME_TOOL_ENVELOPE_KEY]: true;
+  waitId: string;
+  source: "approval" | "signed_mcp";
+  approved: true;
+  actor?: string;
+  at?: number;
+  mcpCheckpoint?: Record<string, unknown>;
+  signal?: Record<string, unknown>;
 }
 
 function isWorkflowStepEnvelope(value: unknown): value is WorkflowStepEnvelope {
@@ -238,7 +249,7 @@ function isWorkflowStepEnvelope(value: unknown): value is WorkflowStepEnvelope {
   );
 }
 
-function isWorkflowInflightEnvelope(value: unknown): value is WorkflowInflightEnvelope {
+export function isWorkflowInflightEnvelope(value: unknown): value is WorkflowInflightEnvelope {
   return (
     typeof value === "object" &&
     value !== null &&
@@ -246,7 +257,7 @@ function isWorkflowInflightEnvelope(value: unknown): value is WorkflowInflightEn
   );
 }
 
-function isWorkflowErrorEnvelope(value: unknown): value is WorkflowErrorEnvelope {
+export function isWorkflowErrorEnvelope(value: unknown): value is WorkflowErrorEnvelope {
   return (
     typeof value === "object" &&
     value !== null &&
@@ -254,7 +265,7 @@ function isWorkflowErrorEnvelope(value: unknown): value is WorkflowErrorEnvelope
   );
 }
 
-function isWorkflowResumeToolEnvelope(value: unknown): value is Record<string, unknown> {
+export function isWorkflowResumeToolEnvelope(value: unknown): value is WorkflowResumeToolEnvelope {
   return (
     typeof value === "object" &&
     value !== null &&
@@ -876,7 +887,7 @@ export async function executeAgentWorkflow(
           payload.stepKey,
         );
         const cached = callbacks.getCachedStep(scope, stepKey);
-        let resumeTool: Record<string, unknown> | undefined;
+        let resumeTool: WorkflowResumeToolEnvelope | undefined;
         let existingWaitId: string | undefined;
         if (cached !== undefined) {
           if (isWorkflowErrorEnvelope(cached)) {
