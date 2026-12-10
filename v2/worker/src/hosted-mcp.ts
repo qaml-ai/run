@@ -24,6 +24,8 @@ import { EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./host
 import { registerMemoryTools } from "./hosted-mcp-memory.ts";
 import { registerReposSwarmsAgentTools } from "./hosted-mcp-repos.ts";
 import { registerMediaTools } from "./hosted-mcp-media.ts";
+import { registerAdminTools } from "./hosted-mcp-admin.ts";
+import { collectSensitiveStrings, isSensitiveMcpTool, scrubSecretsFromText, SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
 import { errorGuidance } from "./lib/mcp-errors.ts";
 import { CODING_MCP_INSTRUCTIONS, registerCodingTools } from "./hosted-mcp-coding.ts";
 import type { AgentDO } from "./agent-do.ts";
@@ -346,6 +348,7 @@ function parseJsonRpcMessages(body: string): Array<Record<string, any>> {
 interface AuthenticatedMcpRequest {
   publicOrigin: string;
   auth: AuthContext;
+  rawBearer: string | null;
   runCreds: RunCredentials;
   agentId: string;
   trustedResponder: boolean;
@@ -459,7 +462,7 @@ async function authenticateMcpRequest(
         const verified = await getTenantStub(env, creds.tenantId).verifyApiKey(creds.tokenHash);
         if (!verified) return unauthorized();
         auth = tenantKeyAuth(verified);
-        if (!hasScope(auth, ["mcp", "agents"])) return forbidden("API key lacks required scope for tenant MCP access");
+        if (!hasScope(auth, ["mcp", "agents", "admin"])) return forbidden("API key lacks required scope for tenant MCP access");
         trustedResponder = true;
         runCreds = { kind: "tenant", tenantId: verified.tenantId, tokenHash: creds.tokenHash };
       }
@@ -484,7 +487,7 @@ async function authenticateMcpRequest(
   }
 
   return {
-    ok: true, publicOrigin, auth, runCreds, agentId, trustedResponder, body, messages: parseJsonRpcMessages(body), credential, clientKind,
+    ok: true, publicOrigin, auth, rawBearer, runCreds, agentId, trustedResponder, body, messages: parseJsonRpcMessages(body), credential, clientKind,
   };
 }
 
@@ -990,6 +993,7 @@ export async function serveHostedTenantMcp(
   request: Request,
   env: Env,
   ctx: Pick<ExecutionContext, "waitUntil">,
+  dispatch?: (request: Request) => Promise<Response>,
 ): Promise<Response> {
   const authed = await authenticateMcpRequest(request, env, ctx);
   if (!authed.ok) {
@@ -997,10 +1001,21 @@ export async function serveHostedTenantMcp(
     return authed.response;
   }
   const shouldStream = authed.messages.some((m) => m?.method === "tools/call" && m?.params?._meta?.progressToken !== undefined);
-  const response = await handleStatelessTransport(request, createTenantMcpServer(env, ctx, authed), authed.body, shouldStream, {});
+  const sensitiveTools = new Set<string>();
+  const server = createTenantMcpServer(env, ctx, authed, dispatch, sensitiveTools);
+  const hasSensitiveCall = authed.messages.some(
+    (m) => m?.method === "tools/call" && typeof m?.params?.name === "string" && isSensitiveMcpTool(m.params.name, sensitiveTools),
+  );
+  const response = await handleStatelessTransport(
+    request,
+    server,
+    authed.body,
+    shouldStream,
+    hasSensitiveCall ? { "Cache-Control": "no-store" } : {},
+  );
   recordMcpAnswer(env, ctx, request, response, {
     tenantId: authed.auth.tenantId, surface: "tenant", credential: authed.credential, clientKind: authed.clientKind,
-    messages: authed.messages,
+    messages: authed.messages, sensitiveTools,
   });
   return response;
 }
@@ -1008,7 +1023,9 @@ export async function serveHostedTenantMcp(
 export function createTenantMcpServer(
   env: Env,
   ctx: Pick<ExecutionContext, "waitUntil">,
-  session: Pick<AuthenticatedMcpRequest, "publicOrigin" | "auth" | "runCreds">,
+  session: Pick<AuthenticatedMcpRequest, "publicOrigin" | "auth" | "runCreds"> & { rawBearer?: string | null },
+  dispatch?: (request: Request) => Promise<Response>,
+  sensitiveTools: Set<string> = new Set(),
 ): McpServer {
   const { publicOrigin, auth, runCreds } = session;
   const tenantId = auth.tenantId;
@@ -1075,11 +1092,18 @@ export function createTenantMcpServer(
   function register<S extends z.ZodRawShape>(
     name: string, title: string, description: string, inputSchema: S, annotations: ToolAnn,
     handler: (args: z.infer<z.ZodObject<S>>, extra: McpExtra) => Promise<unknown>,
-    options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean },
+    options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean; sensitive?: boolean },
   ) {
+    if (options.sensitive) sensitiveTools.add(name);
     server.registerTool(
       name,
-      { title, description, inputSchema, annotations: { title, ...annotations } },
+      {
+        title,
+        description,
+        inputSchema,
+        annotations: { title, ...annotations },
+        ...(options.sensitive ? { _meta: { [SENSITIVE_MCP_META_KEY]: true } } : {}),
+      },
       (async (args: z.infer<z.ZodObject<S>>, extra: McpExtra) => {
         try {
           // OAuth grants only issue "agents" or "mcp" (consent: manage agents and MCP tools);
@@ -1089,7 +1113,9 @@ export function createTenantMcpServer(
           const result = await handler(args, extra);
           return toolTextResult(options.skipCap ? JSON.stringify(result) : cappedResultText(result));
         } catch (err) {
-          return toolTextResult(errorText(err), true);
+          const rawErr = errorText(err);
+          const safeErr = options.sensitive ? scrubSecretsFromText(rawErr, collectSensitiveStrings(args)) : rawErr;
+          return toolTextResult(safeErr, true);
         }
       }) as any,
     );
@@ -1144,6 +1170,8 @@ export function createTenantMcpServer(
       cursor: z.string().min(1).optional().describe("nextCursor from the previous call, for the next page"),
     }, readAnn, ({ detail, limit, cursor }) => readBillingView(env, tenantId, { detail: detail === true, limit, cursor }),
     { scope: "billing:read", disallowOAuth: true, skipCap: true });
+
+  if (auth.kind !== "oauth") registerAdminTools({ env, ctx, auth, tenantStub, publicOrigin, rawBearer: session.rawBearer ?? null, dispatch, register: register as never });
 
   register("list_models", "List models",
     `List LLM models available to this account, ${MODELS_PAGE_DEFAULT} per page by default, with the account's defaultModel and the total that match. Each model is compact (id, provider, modelId, reasoning, contextWindow, cost in USD per million input/output tokens, available); pass detail: true for maxTokens, input types, cache and tiered prices. The same model can be listed under several providers (e.g. azure/, openai/, openrouter/openai/): filter with provider or query. You rarely need this: omit model in upsert_agent or fan_out to use the account default (fan_out with a definition uses the definition's model; delegate_task defaults to its preset's model). Note: on platform keys, starter credit on new accounts covers only starterCreditModel from whoami (with the account's own provider key it covers agent time and VM for any model).`,

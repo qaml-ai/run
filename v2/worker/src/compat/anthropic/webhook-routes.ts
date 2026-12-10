@@ -119,6 +119,17 @@ function parseText(raw: unknown, field: string, max: number): string | undefined
   return raw;
 }
 
+export async function regenerateCmaWebhookSecret(
+  tenant: ReturnType<typeof getTenantStub>,
+  rawId: string,
+): Promise<{ signing_secret: string }> {
+  const id = rawId.trim();
+  if (!ID_RE.test(id)) throw notFound("Webhook endpoint", id);
+  const secret = await rpc("regenerateCmaWebhookSecret", () => tenant.regenerateCmaWebhookSecret(id));
+  if (secret === null) throw notFound("Webhook endpoint", id);
+  return { signing_secret: secret };
+}
+
 export function registerCmaWebhookRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): void {
   const { route, ADMIN } = h;
   const base = "/v1/_camelrun/webhooks";
@@ -202,12 +213,9 @@ export function registerCmaWebhookRoutes(app: Hono<{ Bindings: Env }>, h: Helper
     return c.json({ id, type: "webhook_endpoint_deleted" });
   }));
 
-  app.post(`${base}/:id/regenerate_signing_secret`, route(ADMIN, async (c, cma) => {
-    const id = eid(c);
-    const secret = await rpc("regenerateCmaWebhookSecret", () => cma.tenant.regenerateCmaWebhookSecret(id));
-    if (secret === null) throw notFound("Webhook endpoint", id);
-    return c.json({ signing_secret: secret });
-  }));
+  app.post(`${base}/:id/regenerate_signing_secret`, route(ADMIN, async (c, cma) =>
+    c.json(await regenerateCmaWebhookSecret(cma.tenant, c.req.param("id") ?? "")),
+  ));
 
   app.post(`${base}/:id/test`, route(ADMIN, async (c, cma) => {
     const id = eid(c);

@@ -15,7 +15,7 @@
 
 import { authenticateRequest, assertTenantScope } from "../../auth.ts";
 import { getTenantStub } from "../../tenant-rpc.ts";
-import { ApiError, type BuiltinSuite, type Env } from "../../types.ts";
+import { ApiError, type AuthContext, type BuiltinSuite, type Env } from "../../types.ts";
 import { AgentServerClient, isRecord as isObj, paginate } from "../import-core.ts";
 import {
   cronPrompt,
@@ -152,8 +152,14 @@ interface Report {
   notes: string[];
 }
 
-export async function handleLanggraphImport(req: Request, env: Env, dispatch: Dispatch): Promise<Response> {
-  const auth = await authenticateRequest(env, req);
+export async function runLanggraphImportForAuth(
+  env: Env,
+  auth: AuthContext,
+  raw: unknown,
+  requestUrl: string,
+  authorization: string,
+  dispatch: Dispatch,
+): Promise<{ report: Report; bodyText: string }> {
   if (auth.kind !== "tenant") {
     throw new ApiError(403, "forbidden", "The LangGraph importer needs a tenant API key (cr_live_...)");
   }
@@ -164,24 +170,12 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
   const saveLedger = async (ledger: ThreadLedger) => {
     await tenant.compatPut(THREAD_LEDGER_NS, ledger.agentKey, ledger as unknown as Record<string, unknown>);
   };
-  const authorization = req.headers.get("authorization") ?? "";
-
-  const length = Number(req.headers.get("content-length") ?? 0);
-  if (length > MAX_BODY_BYTES) throw new ApiError(413, "request_too_large", `The request body is limited to ${MAX_BODY_BYTES} bytes`);
-  const text = await req.text();
-  if (text.length > MAX_BODY_BYTES) throw new ApiError(413, "request_too_large", `The request body is limited to ${MAX_BODY_BYTES} bytes`);
-  let raw: unknown;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    throw new ApiError(400, "invalid_request", "Request body must be JSON");
-  }
   const opts = parseOptions(raw);
   const source = new AgentServerClient(opts.url, opts.apiKey, env, MAX_SOURCE_REQUESTS);
 
   const api = async (method: string, path: string, body?: unknown): Promise<{ status: number; json: Obj }> => {
     const res = await dispatch(
-      new Request(new URL(path, req.url), {
+      new Request(new URL(path, requestUrl), {
         method,
         headers: { authorization, "content-type": "application/json" },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -582,6 +576,27 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
   }
 
   // Belt and braces: nothing in the report may carry the source key.
-  const body = source.scrub(JSON.stringify(report));
-  return new Response(body, { status: 200, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
+  const bodyText = source.scrub(JSON.stringify(report));
+  return { report: JSON.parse(bodyText) as Report, bodyText };
+}
+
+export async function handleLanggraphImport(req: Request, env: Env, dispatch: Dispatch): Promise<Response> {
+  const auth = await authenticateRequest(env, req);
+  if (auth.kind !== "tenant") {
+    throw new ApiError(403, "forbidden", "The LangGraph importer needs a tenant API key (cr_live_...)");
+  }
+  assertTenantScope(auth);
+  const authorization = req.headers.get("authorization") ?? "";
+  const length = Number(req.headers.get("content-length") ?? 0);
+  if (length > MAX_BODY_BYTES) throw new ApiError(413, "request_too_large", `The request body is limited to ${MAX_BODY_BYTES} bytes`);
+  const text = await req.text();
+  if (text.length > MAX_BODY_BYTES) throw new ApiError(413, "request_too_large", `The request body is limited to ${MAX_BODY_BYTES} bytes`);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new ApiError(400, "invalid_request", "Request body must be JSON");
+  }
+  const { bodyText } = await runLanggraphImportForAuth(env, auth, raw, req.url, authorization, dispatch);
+  return new Response(bodyText, { status: 200, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 }

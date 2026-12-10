@@ -3,6 +3,7 @@
 // examples. Error codes live in `error-codes.ts`.
 
 import { redactSecretObject, redactUrl } from "./redact.ts";
+import { redactSecretPatterns } from "./secret-patterns.ts";
 
 export { API_ERROR_CODES, apiError, isRetryableApiCode, type ApiErrorCode } from "./error-codes.ts";
 
@@ -740,9 +741,11 @@ export function logEvent(name: string, fields: Record<string, unknown> = {}, opt
   let line: string;
   try {
     const { event: _ignored, ...rest } = redactSecretObject(toLoggable(fields)) as Record<string, unknown>;
-    line = JSON.stringify({ event: name, ...rest });
+    line = redactSecretPatterns(JSON.stringify({ event: name, ...rest }));
   } catch (err) {
-    line = JSON.stringify({ event: name, logError: `fields not serializable: ${err instanceof Error ? err.message : String(err)}` });
+    line = redactSecretPatterns(
+      JSON.stringify({ event: name, logError: `fields not serializable: ${err instanceof Error ? err.message : String(err)}` }),
+    );
   }
   console[opts.level ?? "log"](line);
 }

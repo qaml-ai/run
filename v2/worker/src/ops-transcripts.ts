@@ -11,6 +11,7 @@ import { maskSecrets } from "../../../shared/ops-types.ts";
 import { getAgentStub } from "./agent/shared.ts";
 import { redactSecretText } from "./analytics.ts";
 import { verifyAdminHeader } from "./auth.ts";
+import { isSensitiveMcpTool, redactSensitiveToolArgs, redactSensitiveToolResultText } from "./lib/sensitive-mcp.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type RunRecord } from "./types.ts";
@@ -136,11 +137,14 @@ export function toOpsMessage(message: HistoryMessage): OpsTranscriptMessage {
   const text = typeof content.text === "string" ? content.text : "";
   if (message.role === "tool") {
     const name = typeof content.toolName === "string" ? content.toolName : "unknown";
-    const capped = capTranscriptText(text, TRANSCRIPT_TOOL_OUTPUT_CHARS);
+    const safeText = isSensitiveMcpTool(name)
+      ? redactSensitiveToolResultText(text, content.isError === true)
+      : text;
+    const capped = capTranscriptText(safeText, TRANSCRIPT_TOOL_OUTPUT_CHARS);
     out.tool = {
       callId: typeof content.toolCallId === "string" ? content.toolCallId : "",
       name,
-      ...toolOutcome(name, text, content.isError === true),
+      ...toolOutcome(name, safeText, content.isError === true),
       output: capped.text,
       outputChars: capped.chars,
       outputTruncated: capped.truncated,
@@ -156,7 +160,10 @@ export function toOpsMessage(message: HistoryMessage): OpsTranscriptMessage {
   if (Array.isArray(content.files) && content.files.length) out.attachments = content.files.length;
   if (Array.isArray(content.toolCalls) && content.toolCalls.length) {
     out.toolCalls = content.toolCalls.map((call) => {
-      const args = redactArgs(call.args ?? {});
+      const rawArgs = call.args ?? {};
+      const args = redactArgs(
+        isSensitiveMcpTool(call.name) ? (redactSensitiveToolArgs(rawArgs) as Record<string, unknown>) : rawArgs,
+      );
       return { id: call.id, name: call.name, arguments: args.value, ...(args.truncated ? { argumentsTruncated: true as const } : {}) };
     });
   }

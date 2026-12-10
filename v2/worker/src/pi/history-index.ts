@@ -4,6 +4,7 @@
  * camelRun's own `pi_entry_meta` for run ids; it never reads or changes pi's tables.
  */
 import { CompactionEntry, type Cursor, type EntryRecord, type Page } from "@earendil-works/pi-durable";
+import { isSensitiveMcpTool, redactSensitiveToolArgs, redactSensitiveToolResultText } from "../lib/sensitive-mcp.ts";
 import {
   indexDocs,
   isHistoryToolName,
@@ -51,17 +52,29 @@ export function historyDocFromEntry(entry: EntryRecord, runId: string | null, cu
   if (!m) return null;
   const c = m.content as {
     text?: string;
-    toolCalls?: Array<{ name: string; argumentsJson: string }>;
+    toolCalls?: Array<{ name: string; argumentsJson: string; args?: Record<string, unknown> }>;
     toolName?: string;
     isError?: boolean;
   };
   let text = c.text ?? "";
   if (m.role === "assistant" && c.toolCalls?.length) {
-    const calls = c.toolCalls.filter((t) => !isHistoryToolName(t.name)).map((t) => `[tool call ${t.name}] ${t.argumentsJson.length > 2000 ? `${t.argumentsJson.slice(0, 2000)}…` : t.argumentsJson}`);
+    const calls = c.toolCalls
+      .filter((t) => !isHistoryToolName(t.name))
+      .map((t) => {
+        const argJson = isSensitiveMcpTool(t.name)
+          ? JSON.stringify(redactSensitiveToolArgs(t.args ?? {}))
+          : t.argumentsJson;
+        return `[tool call ${t.name}] ${argJson.length > 2000 ? `${argJson.slice(0, 2000)}…` : argJson}`;
+      });
     text = [text, ...calls].filter(Boolean).join("\n");
   }
   if (m.role === "tool" && isHistoryToolName(c.toolName)) text = "";
-  else if (m.role === "tool") text = `[${c.toolName ?? "tool"} result${c.isError ? ", error" : ""}] ${text}`;
+  else if (m.role === "tool") {
+    const safeText = isSensitiveMcpTool(c.toolName)
+      ? redactSensitiveToolResultText(text, Boolean(c.isError))
+      : text;
+    text = `[${c.toolName ?? "tool"} result${c.isError ? ", error" : ""}] ${safeText}`;
+  }
   if (m.role !== "user" && m.role !== "assistant" && m.role !== "tool") return null;
   return { entryId: id, runId: m.runId ?? null, role: m.role, createdAt: m.createdAt || at, text };
 }

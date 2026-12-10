@@ -9,7 +9,7 @@ import {
   bindSessionEnvCredentials, getCredential, getVault, listCredentials,
   resolveSessionVaults, vaultOAuthRefs, vaultWagRefs, type CredentialRecord, type TenantStub, type VaultErrors, type VaultRecord, type VaultScope,
 } from "../vaults.ts";
-import { checkVaultBindingChanged, checkVaultEnvChanged, createVaultScope, registerSharedVaultRoutes, renderCredentialAuth, vaultParamId } from "../vault-routes.ts";
+import { checkVaultBindingChanged, checkVaultEnvChanged, createSharedVaultOps, createVaultScope, registerSharedVaultRoutes, renderCredentialAuth, validateVaultId, type SharedVaultOpsConfig } from "../vault-routes.ts";
 import type { EgressSecretBinding, InjectionLocation } from "../../lib/egress-secrets.ts";
 import { CompatError, invalid, notFound } from "./errors.ts";
 import { emitCmaWebhooks, type CmaWebhookEvent } from "./webhook-events.ts";
@@ -96,58 +96,91 @@ interface Helpers {
   boolParam: (c: C, name: string) => boolean;
 }
 
+const CMA_VAULT_OPS_CONFIG: SharedVaultOpsConfig<VaultCtx> = {
+  scope: vaultScope,
+  newIds: { vault: () => newId("vlt"), credential: () => newId("vcrd") },
+  nameField: "display_name",
+  parseName: displayName,
+  normalizeMetadata,
+  renderVault,
+  renderCredential,
+  renderDeleted: (kind, id) => ({ id, type: kind === "vault" ? "vault_deleted" : "vault_credential_deleted" }),
+  authOpts: {
+    futureExpiry: true, wildcards: true, quotedErrors: false,
+    oauth: { futureExpiry: true, clearExpiryOnNewToken: false, emptyStringClearsScope: true, enforceAuthMethodMatch: false, quotedErrors: false },
+    parseInjection: parseInjectionLocation, refuseUrlChange: true, wag: true, vaultNameRequired: true, refuseArchivedVaultUpdate: true,
+    ignoreNullVaultNameUpdate: true, mergeMetadata: true, credentialNameRequired: false, allowCredentialNameUpdate: true,
+  },
+  hooks: {
+    onVaultCreated: (cma, vault) => vaultHook(cma, [{ type: "vault.created", id: vault.id }]),
+    onVaultDelete: async (cma, s, vault) => {
+      const creds = await vaultCredentials(s, vault.id, false);
+      return () => vaultHook(cma, [{ type: "vault.deleted", id: vault.id }, ...creds.map((cr) => credentialEvent("vault_credential.deleted", cr))]);
+    },
+    onCredentialCreated: (cma, cred) => vaultHook(cma, [credentialEvent("vault_credential.created", cred)]),
+    onCredentialDeleted: (cma, cred) => vaultHook(cma, [credentialEvent("vault_credential.deleted", cred)]),
+  },
+};
+
+export const cmaVaultOps = createSharedVaultOps(CMA_VAULT_OPS_CONFIG);
+
+export function cmaVaultListQuery(opts: { includeArchived?: boolean; limit?: number; cursor?: string } = {}) {
+  const limit = Math.min(100, Math.max(1, Math.floor(opts.limit ?? 20)));
+  const includeArchived = Boolean(opts.includeArchived);
+  return {
+    limit,
+    cursor: opts.cursor,
+    order: "desc" as const,
+    cursorStyle: "page" as const,
+    keep: (item: { archived_at: number | null; metadata: Record<string, string> }) => includeArchived || !item.archived_at,
+    formatPage: (data: Json[], nextCursor: string | null) => ({ data, next_page: nextCursor }),
+  };
+}
+
+export async function archiveCmaVault(cma: VaultCtx, rawVaultId: string): Promise<Json> {
+  const s = vaultScope(cma);
+  const vault = await getVault(s, validateVaultId(s, rawVaultId, "vault"));
+  if (vault.archived_at) return renderVault(vault);
+  const creds = await vaultCredentials(s, vault.id, true);
+  const archived = await archiveVault(s, vault);
+  await vaultHook(cma, [{ type: "vault.archived", id: vault.id }, ...creds.map((cr) => credentialEvent("vault_credential.archived", cr))]);
+  return renderVault(archived);
+}
+
+export async function archiveCmaCredential(cma: VaultCtx, rawVaultId: string, rawCredId: string): Promise<Json> {
+  const s = vaultScope(cma);
+  const cred = await getCredential(s, validateVaultId(s, rawVaultId, "vault"), validateVaultId(s, rawCredId, "credential"));
+  const archived = await archiveCredential(s, cred);
+  if (!cred.archived_at) await vaultHook(cma, [credentialEvent("vault_credential.archived", cred)]);
+  return renderCredential(archived);
+}
+
 export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): void {
   const { route, READ, WRITE } = h;
   registerSharedVaultRoutes<VaultCtx>({
-    app, basePath: "/v1/vaults", readRoute: (fn) => route(READ, fn), writeRoute: (fn) => route(WRITE, fn),
-    readBody: (c) => h.readJson(c), scope: vaultScope,
-    newIds: { vault: () => newId("vlt"), credential: () => newId("vcrd") },
-    nameField: "display_name", parseName: displayName, normalizeMetadata, renderVault, renderCredential,
-    renderDeleted: (kind, id) => ({ id, type: kind === "vault" ? "vault_deleted" : "vault_credential_deleted" }),
-    parseListQuery: (c) => {
-      const includeArchived = h.boolParam(c, "include_archived");
-      return {
-        limit: h.limitParam(c, 20, 100), cursor: h.pageParam(c), order: "desc", cursorStyle: "page",
-        keep: (item) => includeArchived || !item.archived_at,
-        formatPage: (data, nextCursor) => ({ data, next_page: nextCursor }),
-      };
-    },
-    authOpts: {
-      futureExpiry: true, wildcards: true, quotedErrors: false,
-      oauth: { futureExpiry: true, clearExpiryOnNewToken: false, emptyStringClearsScope: true, enforceAuthMethodMatch: false, quotedErrors: false },
-      parseInjection: parseInjectionLocation, refuseUrlChange: true, wag: true, vaultNameRequired: true, refuseArchivedVaultUpdate: true,
-      ignoreNullVaultNameUpdate: true, mergeMetadata: true, credentialNameRequired: false, allowCredentialNameUpdate: true,
-    },
-    hooks: {
-      onVaultCreated: (cma, vault) => vaultHook(cma, [{ type: "vault.created", id: vault.id }]),
-      onVaultDelete: async (cma, s, vault) => {
-        const creds = await vaultCredentials(s, vault.id, false);
-        return () => vaultHook(cma, [{ type: "vault.deleted", id: vault.id }, ...creds.map((cr) => credentialEvent("vault_credential.deleted", cr))]);
-      },
-      onCredentialCreated: (cma, cred) => vaultHook(cma, [credentialEvent("vault_credential.created", cred)]),
-      onCredentialDeleted: (cma, cred) => vaultHook(cma, [credentialEvent("vault_credential.deleted", cred)]),
-    },
+    ...CMA_VAULT_OPS_CONFIG,
+    app,
+    basePath: "/v1/vaults",
+    readRoute: (fn) => route(READ, fn),
+    writeRoute: (fn) => route(WRITE, fn),
+    readBody: (c) => h.readJson(c),
+    parseListQuery: (c) =>
+      cmaVaultListQuery({
+        includeArchived: h.boolParam(c, "include_archived"),
+        limit: h.limitParam(c, 20, 100),
+        cursor: h.pageParam(c),
+      }),
   });
 
-  app.post("/v1/vaults/:id/archive", route(WRITE, async (c, cma) => {
-    const s = vaultScope(cma);
-    const vault = await getVault(s, vaultParamId(c, s, "id", "vault"));
-    if (vault.archived_at) return c.json(renderVault(vault));
-    const creds = await vaultCredentials(s, vault.id, true);
-    const archived = await archiveVault(s, vault);
-    await vaultHook(cma, [{ type: "vault.archived", id: vault.id }, ...creds.map((cr) => credentialEvent("vault_credential.archived", cr))]);
-    return c.json(renderVault(archived));
-  }));
-  app.post("/v1/vaults/:id/credentials/:cid/archive", route(WRITE, async (c, cma) => {
-    const s = vaultScope(cma);
-    const cred = await getCredential(s, vaultParamId(c, s, "id", "vault"), vaultParamId(c, s, "cid", "credential"));
-    const archived = await archiveCredential(s, cred);
-    if (!cred.archived_at) await vaultHook(cma, [credentialEvent("vault_credential.archived", cred)]);
-    return c.json(renderCredential(archived));
-  }));
+  app.post("/v1/vaults/:id/archive", route(WRITE, async (c, cma) =>
+    c.json(await archiveCmaVault(cma, c.req.param("id") ?? "")),
+  ));
+  app.post("/v1/vaults/:id/credentials/:cid/archive", route(WRITE, async (c, cma) =>
+    c.json(await archiveCmaCredential(cma, c.req.param("id") ?? "", c.req.param("cid") ?? "")),
+  ));
   app.post("/v1/vaults/:id/credentials/:cid/mcp_oauth_validate", route(WRITE, async (c, cma) => {
     const s = vaultScope(cma);
-    return c.json(await validateOAuthCredential(s, await getCredential(s, vaultParamId(c, s, "id", "vault"), vaultParamId(c, s, "cid", "credential"))));
+    return c.json(await validateOAuthCredential(s, await getCredential(s, validateVaultId(s, c.req.param("id") ?? "", "vault"), validateVaultId(s, c.req.param("cid") ?? "", "credential"))));
   }));
   app.all("/v1/vaults/*", route(READ, async (c) => {
     throw new CompatError(404, "not_found_error", `Route not found: ${c.req.method} ${c.req.path.slice(0, 200)}`);

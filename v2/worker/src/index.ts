@@ -1,4 +1,17 @@
-import { CREDENTIAL_PROVIDER_PREFIX, validateCredentialRecordUpsert } from "./browser-session/origin-credentials.ts";
+import {
+  deleteKeyScope,
+  deleteProvider,
+  normalizeProviderScope,
+  upsertProvider,
+  type ProviderUpsertBody,
+} from "./providers.ts";
+import {
+  createRepoToken,
+  createTenantToken,
+  deleteTenantToken,
+  listRepoTokens,
+  revokeRepoToken,
+} from "./tokens.ts";
 import { registerTeamRoutes } from "./team-routes.ts";
 import { dismissV1Migration, getV1MigrationStatus, listTenantProviders, listTenantTokens, parseProviderKeyScope } from "./tenant/account-view.ts";
 import { readTenantUsage } from "./tenant-usage.ts";
@@ -18,7 +31,6 @@ import { cors } from "hono/cors";
 import { AgentDO, getAgentStub } from "./agent-do.ts";
 import {
   assertAgentAccess,
-  assertCanMintScopes,
   assertTenantScope,
   authenticateRequest,
   canReceiveAgentToken,
@@ -27,7 +39,6 @@ import {
   rejectRepoToken,
   verifyAdminHeader,
 } from "./auth.ts";
-import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
@@ -112,7 +123,6 @@ import {
 import {
   hashPassword,
   mintAgentToken,
-  mintRepoToken,
   mintTenantApiKey,
   openSecret,
   randomId,
@@ -174,11 +184,10 @@ import type { ConsoleAccountInput } from "./tenant/accounts.ts";
 import { inviteErrorPath, isTeamInviteError } from "../../shared/team-invites.ts";
 import { consoleKeyCurrent } from "./console-key.ts";
 import { acceptPendingInviteOnVerified, acceptTeamInvite, assertSessionCurrent, consoleInviteStatus, consoleTeamSession, invitedSignup, listConsoleTeams, memberSession, teamInviteToken } from "./console-teams.ts";
-import { storeIssuedKey, teamRpc, teamsEnabled } from "./teams.ts";
+import { teamRpc, teamsEnabled } from "./teams.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
 import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
-import { parseRepoTokenCreateBody } from "./lib/repo-token-input.ts";
 import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, normalizeConsoleEmail, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
 import {
@@ -218,7 +227,6 @@ import {
   type AgentUpsertInput,
   type AuthContext,
   type ChannelWebhookSettings,
-  type DeclaredModelSpec,
   type Env,
   type QueueMessagePayload,
   type StartRunInput,
@@ -430,8 +438,8 @@ app.use("/oauth/authorize", async (c, next) => {
 });
 registerOAuthRoutes(app);
 
-app.all("/v2/mcp", (c) => serveHostedTenantMcp(c.req.raw, c.env, c.executionCtx));
-app.all("/mcp", (c) => serveHostedTenantMcp(c.req.raw, c.env, c.executionCtx));
+app.all("/v2/mcp", (c) => serveHostedTenantMcp(c.req.raw, c.env, c.executionCtx, (request) => Promise.resolve(app.fetch(request, c.env, c.executionCtx))));
+app.all("/mcp", (c) => serveHostedTenantMcp(c.req.raw, c.env, c.executionCtx, (request) => Promise.resolve(app.fetch(request, c.env, c.executionCtx))));
 app.all("/v2/agents/:idOrKey/mcp", (c) =>
   servePerAgentMcp(c.req.raw, c.env, c.executionCtx, c.req.param("idOrKey")),
 );
@@ -538,198 +546,31 @@ app.patch("/v2/settings", tenantRoute("*", { disallowOAuth: true }, async (c, au
 
 app.post("/v2/tokens", tenantRoute(["tokens:write", "admin"], { disallowOAuth: true }, async (c, auth) => {
   const body = await readOptionalJson<{ name?: string; scopes?: unknown }>(c);
-  let scopes: string[];
-  if (body.scopes === undefined || (Array.isArray(body.scopes) && body.scopes.length === 0)) {
-    scopes = auth.memberGrant && auth.scopes.includes("member") && !auth.scopes.includes("*") ? ["member"] : ["*"];
-  } else if (
-    Array.isArray(body.scopes) &&
-    body.scopes.every((s): s is string => typeof s === "string" && s.trim().length > 0)
-  ) {
-    scopes = body.scopes.map((s) => s.trim());
-  } else {
-    throw new ApiError(400, "invalid_request", "`scopes` must be an array of non-empty strings");
-  }
-  assertCanMintScopes(auth, scopes);
-  const name = body.name?.trim() || "api-key";
-  // The TenantDO tells the console's own keys apart by these names (a console run is not a run from code, V2-L20).
-  if (name === "console-member" && teamsEnabled(c.env)) {
-    throw apiError("invalid_request", "The name 'console-member' is reserved for console sign-in keys");
-  }
-  if (name !== "console-member" && isConsoleSignInKeyName(name)) {
-    throw new ApiError(400, "invalid_request", "`name` can't be 'console-session' or 'scan-login-session': those name the console's own sign-in keys");
-  }
-  const minted = await mintTenantApiKey(auth.tenantId);
-  const created = await storeIssuedKey(c.env, getTenantStub(c.env, auth.tenantId), auth, {
-    id: minted.id,
-    name,
-    prefix: minted.prefix,
-    keyHash: minted.keyHash,
-    scopes,
-  });
-
-  return c.json(
-    { id: created.id, name: created.name, token: minted.token, prefix: created.prefix, scopes: created.scopes, createdAt: created.createdAt },
-    201,
-  );
+  return c.json(await createTenantToken(c.env, auth, body), 201);
 }));
 
 app.get("/v2/tokens", tenantRoute(["tokens:read", "tokens:write", "admin"], { disallowOAuth: true }, async (c, auth) =>
   c.json({ tokens: await listTenantTokens(c.env, auth) }),
 ));
 
-app.delete("/v2/tokens/:id", tenantRoute(["tokens:write", "admin"], { disallowOAuth: true }, async (c, auth) => {
-  const id = param(c, "id");
-  const tenant = getTenantStub(c.env, auth.tenantId);
-  if (teamsEnabled(c.env)) {
-    if (!await teamRpc(() => tenant.deleteVisibleToken(id, auth.keyId))) throw apiError("not_found", `Token '${id}' not found`);
-    return c.json({ deleted: true });
-  }
-  if (auth.kind === "tenant" && auth.keyId === id) {
-    throw new ApiError(409, "cannot_revoke_active_key", "Cannot revoke the API key authenticating this request.");
-  }
-  if (!(await tenant.deleteApiKey(id))) {
-    throw new ApiError(404, "not_found", `Token '${id}' not found`);
-  }
-  return c.json({ deleted: true });
-}));
-
-const ALLOWED_API_STYLES = new Set([
-  "openai-chat",
-  "openai-responses",
-  "openai-codex",
-  "anthropic",
-  "gemini",
-]);
-
-function parseProviderUpsertBody(provider: string, body: {
-  apiKey?: unknown;
-  baseUrl?: unknown;
-  modelAliases?: unknown;
-  headers?: unknown;
-  apiStyle?: unknown;
-  models?: unknown;
-}) {
-  const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-  const headersRaw = body.headers;
-  let headers: Record<string, string> | null | undefined = undefined;
-  if (headersRaw !== undefined) {
-    if (headersRaw === null) {
-      headers = null;
-    } else if (typeof headersRaw !== "object" || Array.isArray(headersRaw)) {
-      throw new ApiError(400, "invalid_request", "`headers` must be a map of header names to string values");
-    } else {
-      headers = {};
-      for (const [k, v] of Object.entries(headersRaw as Record<string, unknown>)) {
-        if (!k.trim() || typeof v !== "string" || !v.trim()) {
-          throw new ApiError(400, "invalid_request", "`headers` must map non-empty header names to non-empty strings");
-        }
-        headers[k.trim()] = v.trim();
-      }
-    }
-  }
-  const baseUrlText = typeof body.baseUrl === "string" ? body.baseUrl.trim() : "";
-  if (provider === "exa" || provider === "brave" || provider === "parallel") {
-    // A web_search provider: a key (or headers) and optionally an https endpoint of the tenant's own; nothing model-shaped.
-    if (body.modelAliases !== undefined || body.apiStyle !== undefined) {
-      throw new ApiError(400, "invalid_request", `${provider} is a web_search provider: \`modelAliases\` and \`apiStyle\` do not apply`);
-    }
-    if (baseUrlText && !/^https:\/\//i.test(baseUrlText) && !/^http:\/\/127\.0\.0\.1:\d+/.test(baseUrlText)) {
-      throw new ApiError(400, "invalid_request", `${provider}'s \`baseUrl\` must be an https URL`);
-    }
-  }
-  if (provider.startsWith(CREDENTIAL_PROVIDER_PREFIX)) {
-    // A per-origin browser credential (browser-session/credentials.ts): the exact origin, headers, cookies in apiKey.
-    validateCredentialRecordUpsert(provider, body);
-  }
-  if (provider === "cdp") {
-    // A tenant's own browser: the DevTools WebSocket URL is the record; a token goes in apiKey (as {apiKey} in the
-    // URL, or Bearer) or headers, both sealed. An unauthenticated endpoint (a private Chrome container) needs neither.
-    if (!baseUrlText) throw new ApiError(400, "invalid_request", "a cdp provider needs `baseUrl`: the browser's DevTools WebSocket URL");
-  } else if (!apiKey && (!headers || Object.keys(headers).length === 0)) {
-    throw new ApiError(400, "invalid_request", "`apiKey` or non-empty `headers` is required");
-  }
-  const aliases = body.modelAliases;
-  if (aliases !== undefined && (
-    aliases === null || typeof aliases !== "object" || Array.isArray(aliases) ||
-    Object.entries(aliases as Record<string, unknown>).some(([model, deployment]) =>
-      !model.trim() || model !== model.trim() || typeof deployment !== "string" ||
-      !deployment.trim() || deployment !== deployment.trim())
-  )) {
-    throw new ApiError(400, "invalid_request", "`modelAliases` must map model IDs to non-empty upstream model names");
-  }
-  let apiStyle: "openai-chat" | "openai-responses" | "openai-codex" | "anthropic" | "gemini" | null | undefined = undefined;
-  if (body.apiStyle !== undefined) {
-    if (body.apiStyle === null || body.apiStyle === "") {
-      apiStyle = null;
-    } else if (typeof body.apiStyle === "string" && ALLOWED_API_STYLES.has(body.apiStyle)) {
-      apiStyle = body.apiStyle as "openai-chat" | "openai-responses" | "openai-codex" | "anthropic" | "gemini";
-    } else {
-      throw new ApiError(400, "invalid_request", "`apiStyle` must be one of openai-chat, openai-responses, openai-codex, anthropic, gemini");
-    }
-  }
-  return {
-    apiKey,
-    baseUrl: typeof body.baseUrl === "string" ? body.baseUrl.trim() || null : null,
-    modelAliases: aliases as Record<string, string> | undefined,
-    headers,
-    apiStyle,
-    models: parseDeclaredModels(body.models),
-  };
-}
-
-/** `models`: `{ "<model id>": { contextWindow, maxTokens, input?, reasoning? } }` for models the catalog lacks. */
-function parseDeclaredModels(raw: unknown): Record<string, DeclaredModelSpec> | undefined {
-  if (raw === undefined) return undefined;
-  const bad = () => new ApiError(400, "invalid_request", "`models` must map model IDs to { contextWindow, maxTokens, input?, reasoning? } with positive integer contextWindow and maxTokens");
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw bad();
-  const out: Record<string, DeclaredModelSpec> = {};
-  for (const [id, spec] of Object.entries(raw as Record<string, unknown>)) {
-    if (!id.trim() || id !== id.trim() || !spec || typeof spec !== "object" || Array.isArray(spec)) throw bad();
-    const { contextWindow, maxTokens, input, reasoning } = spec as Record<string, unknown>;
-    const posInt = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
-    if (!posInt(contextWindow) || !posInt(maxTokens) || (maxTokens as number) > (contextWindow as number)) throw bad();
-    if (input !== undefined && (!Array.isArray(input) || input.length === 0 || input.some((m) => m !== "text" && m !== "image"))) throw bad();
-    if (reasoning !== undefined && typeof reasoning !== "boolean") throw bad();
-    out[id] = {
-      contextWindow: contextWindow as number,
-      maxTokens: maxTokens as number,
-      ...(input ? { input: input as Array<"text" | "image"> } : {}),
-      ...(reasoning !== undefined ? { reasoning: reasoning as boolean } : {}),
-    };
-  }
-  return out;
-}
-
-const parseProviderScope = (c: Context, maxLen?: number): string | undefined =>
-  parseProviderKeyScope(c.req.param("scope"), maxLen);
+app.delete("/v2/tokens/:id", tenantRoute(["tokens:write", "admin"], { disallowOAuth: true }, async (c, auth) =>
+  c.json(await deleteTenantToken(c.env, auth, param(c, "id"))),
+));
 
 const putProviderHandler = tenantRoute(async (c, auth) => {
-  const scope = parseProviderScope(c, 100);
-  const provider = c.req.param("provider")!.toLowerCase();
-  const parsed = parseProviderUpsertBody(provider, await c.req.json());
-  return c.json(await getTenantStub(c.env, auth.tenantId).setProviderSecret(
-    provider,
-    parsed.apiKey,
-    parsed.baseUrl,
-    parsed.modelAliases,
-    {
-      ...(scope !== undefined ? { scope } : {}),
-      ...(parsed.headers !== undefined ? { headers: parsed.headers } : {}),
-      ...(parsed.apiStyle !== undefined ? { apiStyle: parsed.apiStyle } : {}),
-      ...(parsed.models !== undefined ? { models: parsed.models } : {}),
-    },
-  ));
+  const scope = normalizeProviderScope(c.req.param("scope"), 100);
+  const provider = c.req.param("provider")!;
+  const body = (await c.req.json()) as ProviderUpsertBody;
+  return c.json(await upsertProvider(c.env, auth, provider, body, scope));
 });
 
 const listProvidersHandler = tenantRoute("*", { disallowOAuth: true }, async (c, auth) =>
   c.json(await listTenantProviders(c.env, auth.tenantId, c.req.param("scope"))),
 );
 
-const deleteProviderHandler = tenantRoute(async (c, auth) => {
-  const rawScope = c.req.param("scope");
-  await getTenantStub(c.env, auth.tenantId).deleteProvider(c.req.param("provider")!, rawScope?.trim());
-  return c.json({ deleted: true });
-});
+const deleteProviderHandler = tenantRoute(async (c, auth) =>
+  c.json(await deleteProvider(c.env, auth, c.req.param("provider")!, c.req.param("scope"))),
+);
 
 for (const base of ["/v2/providers", "/v2/key-scopes/:scope/providers"]) {
   app.put(`${base}/:provider`, putProviderHandler);
@@ -742,10 +583,9 @@ const createOnlyRequested = (request: Request): boolean => parseIfNoneMatch(requ
 // ---- Native proxied credentials (`/v2/credentials`, credentials/native.ts) ----
 registerCredentialRoutes(app, (scope, opts, fn) => tenantRoute(scope, opts, fn), createOnlyRequested);
 
-app.delete("/v2/key-scopes/:scope", tenantRoute(async (c, auth) => {
-  await getTenantStub(c.env, auth.tenantId).deleteKeyScope(param(c, "scope").trim());
-  return c.json({ deleted: true });
-}));
+app.delete("/v2/key-scopes/:scope", tenantRoute(async (c, auth) =>
+  c.json(await deleteKeyScope(c.env, auth, param(c, "scope"))),
+));
 
 app.get("/v2/models", tenantRoute(["models:read", "agent:read"], async (c, auth) => {
   // Usable models only by default; `?include=unavailable` (or `?available=false`) adds the rest, each with its
@@ -1059,91 +899,30 @@ app.delete("/v2/repos/:repoId", tenantRoute("repo:write", async (c, auth) =>
   c.json(await getTenantStub(c.env, auth.tenantId).deleteRepo(c.req.param("repoId")!)),
 ));
 
-app.post("/v2/repos/:repoId/tokens", tenantRoute("repo:write", { disallowOAuth: true }, async (c, auth) => {
-  if (auth.kind !== "tenant") {
-    throw new ApiError(403, "forbidden", "Only tenant API keys can manage repository tokens");
-  }
-  const repoId = param(c, "repoId");
-  const parsed = parseRepoTokenCreateBody(await readOptionalJson(c));
-  const minted = await mintRepoToken(auth.tenantId);
-  const created = await getTenantStub(c.env, auth.tenantId).createRepoToken({
-    id: minted.id,
-    repoId,
-    tokenHash: minted.tokenHash,
-    mode: parsed.mode,
-    label: parsed.label,
-    createdByKeyId: auth.keyId ?? null,
-    ttlSeconds: parsed.ttlSeconds,
-  });
-  logEvent("repo_token_minted", {
-    tenantId: auth.tenantId,
-    repoId,
-    tokenId: created.id,
-    mode: created.mode,
-    ttlSeconds: parsed.ttlSeconds,
-    createdBy: auth.keyId ?? null,
-  });
-  recordCamelRunAnalytics(c.env, {
-    event: "repo_token_minted",
-    tenantId: auth.tenantId,
-    agentId: `repo:${repoId}`,
-    runId: created.id,
-    model: created.mode,
-    durationMs: parsed.ttlSeconds * 1000,
-  });
-  return c.json(
-    {
-      id: created.id,
-      token: minted.token,
-      repoId: created.repoId,
-      mode: created.mode,
-      label: created.label,
-      createdAt: created.createdAt,
-      expiresAt: created.expiresAt,
-      createdBy: created.createdBy,
-    },
+app.post("/v2/repos/:repoId/tokens", tenantRoute("repo:write", { disallowOAuth: true }, async (c, auth) =>
+  c.json(
+    await createRepoToken(c.env, auth, param(c, "repoId"), await readOptionalJson(c)),
     201,
     { "Cache-Control": "no-store" },
-  );
-}));
+  ),
+));
 
 app.get("/v2/repos/:repoId/tokens", tenantRoute("repo:write", { disallowOAuth: true }, async (c, auth) => {
-  if (auth.kind !== "tenant") {
-    throw new ApiError(403, "forbidden", "Only tenant API keys can manage repository tokens");
-  }
-  const repoId = param(c, "repoId");
   const includeRevoked = c.req.query("includeRevoked") === "1" || c.req.query("includeRevoked") === "true";
-  const tokens = await getTenantStub(c.env, auth.tenantId).listRepoTokens(repoId, { includeRevoked });
-  return c.json({ tokens }, 200, { "Cache-Control": "no-store" });
-}));
-
-app.delete("/v2/repos/:repoId/tokens/:tokenId", tenantRoute("repo:write", { disallowOAuth: true }, async (c, auth) => {
-  if (auth.kind !== "tenant") {
-    throw new ApiError(403, "forbidden", "Only tenant API keys can manage repository tokens");
-  }
-  const repoId = param(c, "repoId");
-  const tokenId = param(c, "tokenId");
-  const result = await getTenantStub(c.env, auth.tenantId).revokeRepoToken(repoId, tokenId, auth.keyId ?? null);
-  if (!result.alreadyRevoked) {
-    logEvent("repo_token_revoked", {
-      tenantId: auth.tenantId,
-      repoId,
-      tokenId: result.id,
-      revokedBy: auth.keyId ?? null,
-    });
-    recordCamelRunAnalytics(c.env, {
-      event: "repo_token_revoked",
-      tenantId: auth.tenantId,
-      agentId: `repo:${repoId}`,
-      runId: result.id,
-    });
-  }
   return c.json(
-    { id: result.id, repoId: result.repoId, revoked: result.revoked, revokedAt: result.revokedAt },
+    await listRepoTokens(c.env, auth, param(c, "repoId"), { includeRevoked }),
     200,
     { "Cache-Control": "no-store" },
   );
 }));
+
+app.delete("/v2/repos/:repoId/tokens/:tokenId", tenantRoute("repo:write", { disallowOAuth: true }, async (c, auth) =>
+  c.json(
+    await revokeRepoToken(c.env, auth, param(c, "repoId"), param(c, "tokenId")),
+    200,
+    { "Cache-Control": "no-store" },
+  ),
+));
 
 app.get("/v2/repos/:repoId/files", repoRoute("repo:read", { allowRepoToken: true }, async (c, { repo, cfs }) => {
   const path = c.req.query("path") ?? "";

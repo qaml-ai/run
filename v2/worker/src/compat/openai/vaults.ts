@@ -10,7 +10,7 @@ import {
   type VaultErrors, type VaultRecord, type VaultScope,
 } from "../vaults.ts";
 import { egressBindingsFor, envBindingFingerprint } from "../../credentials/bindings.ts";
-import { checkVaultBindingChanged, checkVaultEnvChanged, createVaultScope, registerSharedVaultRoutes, renderCredentialAuth } from "../vault-routes.ts";
+import { checkVaultBindingChanged, checkVaultEnvChanged, createSharedVaultOps, createVaultScope, registerSharedVaultRoutes, renderCredentialAuth, type SharedVaultOpsConfig } from "../vault-routes.ts";
 import type { EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import { invalid, notFound, OpenAICompatError } from "./errors.ts";
 import { nowSec, normalizeMetadata, type AgentConfigShape, type Json, type McpSecrets } from "./mapping.ts";
@@ -73,29 +73,56 @@ function listOf(data: Json[], hasMore: boolean): Json {
   return { object: "list", data, first_id: (data[0]?.id as string | undefined) ?? null, last_id: (data.at(-1)?.id as string | undefined) ?? null, has_more: hasMore };
 }
 
+const OAI_VAULT_OPS_CONFIG: SharedVaultOpsConfig<Ctx> = {
+  scope: vaultScope,
+  newIds: { vault: () => randomId("vault", 12), credential: () => randomId("cred", 12) },
+  nameField: "name",
+  parseName: vaultName,
+  normalizeMetadata: (raw) => normalizeMetadata(raw),
+  renderVault,
+  renderCredential,
+  renderDeleted: (kind, id) => ({ id, deleted: true, object: kind === "vault" ? "vault.deleted" : "vault.credential.deleted" }),
+  authOpts: {
+    futureExpiry: false, wildcards: false, quotedErrors: true,
+    oauth: { futureExpiry: false, clearExpiryOnNewToken: true, emptyStringClearsScope: false, enforceAuthMethodMatch: true, quotedErrors: true },
+    strictEnvAuth: true, requireTokenOnUpdate: true, vaultNameRequired: false, credentialNameRequired: true,
+  },
+};
+
+export const oaiVaultOps = createSharedVaultOps(OAI_VAULT_OPS_CONFIG);
+
+export function oaiVaultListQuery(opts: { limit?: number; after?: string; order?: "asc" | "desc" } = {}) {
+  const limit = Math.min(100, Math.max(1, Math.floor(opts.limit ?? 20)));
+  const q = { after: opts.after ?? null, limit, order: opts.order ?? ("desc" as const), statuses: new Set<string>(), metadata: {} };
+  return {
+    limit: q.limit,
+    cursor: q.after,
+    order: q.order,
+    cursorStyle: "id" as const,
+    keep: (item: { archived_at: number | null; metadata: Record<string, string> }) => matches(item, q),
+    formatPage: (data: Json[], _nextCursor: string | null, hasMore: boolean) => listOf(data, hasMore),
+  };
+}
+
 export function registerVaultRoutes(
   app: Hono<{ Bindings: Env }>,
   h: (fn: (ctx: Ctx, c: C) => Promise<Response>) => (c: C) => Promise<Response>,
   readBody: (c: C) => Promise<Json>,
 ): void {
   registerSharedVaultRoutes<Ctx>({
-    app, basePath: "/vaults", readRoute: (fn) => h((ctx, c) => fn(c, ctx)), writeRoute: (fn) => h((ctx, c) => fn(c, ctx)),
-    readBody, scope: vaultScope, respond: (_c, data) => Response.json(data),
-    newIds: { vault: () => randomId("vault", 12), credential: () => randomId("cred", 12) },
-    nameField: "name", parseName: vaultName, normalizeMetadata: (raw) => normalizeMetadata(raw),
-    renderVault, renderCredential,
-    renderDeleted: (kind, id) => ({ id, deleted: true, object: kind === "vault" ? "vault.deleted" : "vault.credential.deleted" }),
+    ...OAI_VAULT_OPS_CONFIG,
+    app,
+    basePath: "/vaults",
+    readRoute: (fn) => h((ctx, c) => fn(c, ctx)),
+    writeRoute: (fn) => h((ctx, c) => fn(c, ctx)),
+    readBody,
+    respond: (_c, data) => Response.json(data),
     parseListQuery: (c) => {
       const q = listParams(c);
       return {
         limit: q.limit, cursor: q.after, order: q.order, cursorStyle: "id",
         keep: (item) => matches(item, q), formatPage: (data, _nextCursor, hasMore) => listOf(data, hasMore),
       };
-    },
-    authOpts: {
-      futureExpiry: false, wildcards: false, quotedErrors: true,
-      oauth: { futureExpiry: false, clearExpiryOnNewToken: true, emptyStringClearsScope: false, enforceAuthMethodMatch: true, quotedErrors: true },
-      strictEnvAuth: true, requireTokenOnUpdate: true, vaultNameRequired: false, credentialNameRequired: true,
     },
   });
 }

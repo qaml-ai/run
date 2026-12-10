@@ -17,6 +17,7 @@ import { defineExtension, hook, ToolTask, type Extension, type ToolExecutionResu
 import { parseCodemodeSource } from "@earendil-works/pi-codemode/source";
 import { fitImages } from "@earendil-works/pi-durable/images/fit";
 import { imageLimits, type ImageLimits, type ImageProcessor } from "@earendil-works/pi-durable/tools";
+import { isSensitiveMcpTool, redactSensitiveToolArgs, redactSensitiveToolResultText } from "../lib/sensitive-mcp.ts";
 import type { NestedToolCallRecord } from "../types.ts";
 import { persistPiImage } from "./image-storage.ts";
 
@@ -116,6 +117,7 @@ export function sqlNestedCallStore(sql: SqlStorage): CodemodeNestedCallStore {
   return {
     start({ parentCallId, callId, name, args, at = Date.now() }) {
       ensure();
+      const safeArgs = isSensitiveMcpTool(name) ? redactSensitiveToolArgs(args) : args;
       sql.exec(
         `INSERT OR IGNORE INTO codemode_nested_calls
            (parent_call_id, call_id, seq, name, args_json, status, created_at)
@@ -123,12 +125,15 @@ export function sqlNestedCallStore(sql: SqlStorage): CodemodeNestedCallStore {
         parentCallId,
         callId,
         name,
-        JSON.stringify(args),
+        JSON.stringify(safeArgs),
         at,
       );
     },
     finish({ parentCallId, callId, name, args, text, toolImages, isError, at = Date.now() }) {
       ensure();
+      const sensitive = isSensitiveMcpTool(name);
+      const safeArgs = sensitive ? redactSensitiveToolArgs(args) : args;
+      const safeText = sensitive && text !== undefined ? redactSensitiveToolResultText(text, isError) : text;
       const toolImagesJson = toolImages && toolImages.length > 0 ? JSON.stringify(toolImages) : null;
       sql.exec(
         `INSERT INTO codemode_nested_calls
@@ -143,8 +148,8 @@ export function sqlNestedCallStore(sql: SqlStorage): CodemodeNestedCallStore {
         parentCallId,
         callId,
         name,
-        JSON.stringify(args),
-        text,
+        JSON.stringify(safeArgs),
+        safeText,
         toolImagesJson,
         isError ? 1 : 0,
         at,
