@@ -13,6 +13,7 @@ import { assertRootUsersSupported, hasWorkspacePolicy, normalizeWorkspaceAccess 
 import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
 import { normalizeDelegateConfig, normalizeHistoryConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings } from "../lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
+import { rebindPlaceholders } from "../credentials/bindings.ts";
 import { GITHUB_TOKENS_WRITTEN_KV, NS_GITHUB_TOKEN, planAgentGitHubRepos, storeGitHubToken, withGitHubRepoBindings, type AgentGitHubRepoUpsert } from "../lib/github-repos.ts";
 import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { DeadlineError, withTimeout } from "../lib/reliable.ts";
@@ -25,7 +26,7 @@ import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 import { readDefaultMemoryStoreId } from "./workspace.ts";
 
-export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "workflowRoster" | "instanceType" | "vmIdleTimeoutS" | "vmPrewarm" | "parentAgentId" | "egressSecrets" | "githubRepos" | "history" | "memoryStores" | "historyStores" | "verify">> & {
+export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "workflowRoster" | "instanceType" | "vmIdleTimeoutS" | "vmPrewarm" | "parentAgentId" | "egressSecrets" | "credentials" | "githubRepos" | "history" | "memoryStores" | "historyStores" | "verify">> & {
   /** The runs' default verify step (normalized by the Worker, lib/run-verify.ts); `null` clears it. */
   verify?: AgentConfig["verify"] | null;
   /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
@@ -34,8 +35,15 @@ export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "too
   memoryStores?: AgentConfig["memoryStores"] | null;
   /** Attached core history stores; `null` or `[]` clears them. */
   historyStores?: AgentConfig["historyStores"] | null;
-  /** The facades' vault environment variables (`lib/egress-secrets.ts`); `null` removes them. */
+  /** The agent's bound credentials (`lib/egress-secrets.ts`); `null` removes them. */
   egressSecrets?: AgentConfig["egressSecrets"] | null;
+  /**
+   * `egressSecrets` come from another agent (a delegating parent): each keeps this agent's own placeholder for the
+   * same variable and credential, or gets a new one, so no two agents share a placeholder.
+   */
+  egressSecretsRebind?: boolean;
+  /** The agent's own native credential attachments as written (`credentials/native.ts`); `null` clears them. */
+  credentials?: AgentConfig["credentials"] | null;
   /** GitHub repositories, validated by the Worker (lib/github-repos.ts), tokens included; `null` detaches them all. */
   githubRepos?: AgentGitHubRepoUpsert[] | null;
   /** `null` returns to the bare image. */
@@ -310,14 +318,23 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     })(),
     ...(() => {
       let secrets = incoming.egressSecrets !== undefined ? normalizeEgressSecrets(incoming.egressSecrets) : existing?.egressSecrets;
-      // The repos' bindings follow `githubRepos`, whatever the facades set.
+      if (secrets && incoming.egressSecrets !== undefined && incoming.egressSecretsRebind) secrets = rebindPlaceholders(secrets, existing?.egressSecrets);
+      // The repos' bindings follow `githubRepos`, whatever the facades or native credentials set.
       const repoIds = (existing?.githubRepos ?? []).map((r) => r.id);
       if (repoPlan || repoIds.length) {
         const kept = repoPlan ? repoPlan.bindings : (existing?.egressSecrets ?? []).filter((b) => b.kind === "github" && repoIds.includes(b.credentialId));
+        // A github binding the agent does not own (inherited from a delegating parent) gives up `ghEnv` to the agent's
+        // own repos: one ghEnv binding per agent, and an inherited one must not refuse every later upsert.
+        const ownGh = kept.some((b) => b.ghEnv);
+        const others = ownGh ? secrets?.map((b) => (b.kind === "github" && b.ghEnv && !repoIds.includes(b.credentialId) ? (({ ghEnv: _gh, ...plain }) => plain)(b) : b)) : secrets;
         // Validated as merged: at most MAX_EGRESS_SECRETS, unique names and placeholders.
-        secrets = normalizeEgressSecrets(withGitHubRepoBindings(secrets, repoIds, kept)) ?? undefined;
+        secrets = normalizeEgressSecrets(withGitHubRepoBindings(others, repoIds, kept)) ?? undefined;
       }
       return secrets?.length ? { egressSecrets: secrets } : {};
+    })(),
+    ...(() => {
+      const credentials = incoming.credentials !== undefined ? incoming.credentials : existing?.credentials;
+      return credentials?.length ? { credentials } : {};
     })(),
     ...(() => {
       const repos = repoPlan ? repoPlan.repos : existing?.githubRepos;
@@ -337,6 +354,13 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       "invalid_request",
       "`network` cannot limit the `browser` builtin yet; remove `browser` from `builtins` or clear `network`",
     );
+  }
+  // A credential's git helper is set for the whole shell (GIT_CONFIG_*, lib/egress-secrets.ts gitHelperShellEnv), which
+  // git ranks above a clone's own `.git/config`: on github.com it would answer every fetch and push in place of the
+  // repos' tokens. Refused rather than one silently winning (the clone itself resets it: lib/github-repos.ts).
+  const gitOnGitHub = merged.githubRepos?.length ? merged.egressSecrets?.find((b) => b.git?.hosts.includes("github.com")) : undefined;
+  if (gitOnGitHub) {
+    throw new ApiError(400, "credential_git_hosts", `Credential variable '${gitOnGitHub.name}' has a git helper for github.com, which would override the githubRepos tokens: attach the repos with their own tokens, or drop github.com from the credential's git hosts (or detach githubRepos)`);
   }
   if (repoPlan) {
     await sealGitHubRepoTokens(t, merged, existing, repoPlan);
@@ -572,6 +596,7 @@ export function updateSpendLimitIfIdle(t: Agent, scope: { tenantId: string; agen
   return { spendLimitUsd, changed: true };
 }
 
+
 /**
  * One page of a fork's history. The source AgentDO streams its entries here oldest first
  * (`first` creates the conversation, `last` finishes the seed); a one-page fork is both.
@@ -585,7 +610,9 @@ export async function seedFork(t: Agent, payload: {
   }): Promise<{ seeded: true }> {
   assertNotDeleting(t);
   t.ensureSql();
-  const cfg: AgentConfig = { ...(await sealConfigHeaders(t.env, payload.config.tenantId, payload.config)), engine: "pi" };
+  const sealed: AgentConfig = { ...(await sealConfigHeaders(t.env, payload.config.tenantId, payload.config)), engine: "pi" };
+  // A fork is another agent: its bound credentials get their own placeholders (the source's stay the source's).
+  const cfg: AgentConfig = sealed.egressSecrets?.length ? { ...sealed, egressSecrets: rebindPlaceholders(sealed.egressSecrets, t.readConfigOrNull()?.egressSecrets) } : sealed;
   const page = payload.page ?? { first: true, last: true };
   if (page.first) {
     // Marked before anything is copied; cleared only once the last page and the id map committed.
@@ -647,8 +674,10 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     ...(cfg.builtinTools ? { builtinTools: cfg.builtinTools } : {}),
     ...(cfg.network ? { network: cfg.network } : {}),
     ...(cfg.webTools ? { webTools: cfg.webTools } : {}),
-    // Vault environment variables: names, placeholders and credential ids only (never a secret).
+    // Bound credentials: names, placeholders and record ids only (never a secret). For the Worker and operators: every
+    // API read strips them (lib/redact.ts).
     ...(cfg.egressSecrets?.length ? { egressSecrets: cfg.egressSecrets } : {}),
+    ...(cfg.credentials?.length ? { credentials: cfg.credentials } : {}),
     // GitHub repositories: never a token.
     ...(cfg.githubRepos?.length ? { githubRepos: cfg.githubRepos } : {}),
     skills: cfg.skills ?? [],

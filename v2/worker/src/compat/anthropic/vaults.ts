@@ -6,7 +6,7 @@ import type { Context, Hono } from "hono";
 import type { AuthContext, Env, McpServerSpec } from "../../types.ts";
 import {
   applyVaultHeaders, archiveCredential, archiveVault, bearerHeaders, bindingFingerprint, bindSessionCredentials,
-  bindSessionEnvCredentials, egressBindingsFor, envBindingFingerprint, getCredential, getVault, listCredentials,
+  bindSessionEnvCredentials, getCredential, getVault, listCredentials,
   resolveSessionVaults, vaultOAuthRefs, type CredentialRecord, type TenantStub, type VaultErrors, type VaultRecord, type VaultScope,
 } from "../vaults.ts";
 import { checkVaultBindingChanged, checkVaultEnvChanged, createVaultScope, registerSharedVaultRoutes, renderCredentialAuth, vaultParamId } from "../vault-routes.ts";
@@ -15,7 +15,8 @@ import { CompatError, invalid, notFound } from "./errors.ts";
 import { emitCmaWebhooks, type CmaWebhookEvent } from "./webhook-events.ts";
 import { newId, normalizeMetadata, type Json } from "./mapping.ts";
 import { askVaultOAuthToken, probeMcpServer } from "../vault-oauth.ts";
-import { openSecretBound, vaultKeys } from "../../crypto.ts";
+import { openCredentialValue } from "../../credentials/store.ts";
+import { egressBindingsFor, envBindingFingerprint } from "../../credentials/bindings.ts";
 
 type C = Context<{ Bindings: Env }>;
 
@@ -163,7 +164,7 @@ async function validateOAuthCredential(s: VaultScope, cred: CredentialRecord): P
   const done = (status: "valid" | "invalid" | "unknown", mcpProbe: Json | null, refresh: Json | null) =>
     ({ ...base, mcp_probe: mcpProbe, refresh, status, validated_at: new Date().toISOString() });
   if (cred.archived_at || !cred.sealed) return done("invalid", null, null);
-  const token = await openSecretBound(cred.sealed, vaultKeys(s.env), `vault-credential:${s.tenantId}:${s.prefix}:${cred.id}`);
+  const token = await openCredentialValue(s.env, s.tenantId, s.prefix, cred.id, cred.sealed);
   const probe = await probeMcpServer(s.env, cred.mcp_server_url, `Bearer ${token}`);
   if (probe.ok) return done("valid", null, null);
   const mcpProbe = { http_response: probe.http, method: "initialize" };

@@ -222,7 +222,8 @@ export function validPackageName(p: unknown): p is string {
 }
 
 export function validEnvName(name: string): boolean {
-  return ENV_NAME_RE.test(name) && !RESERVED_ENV_NAMES.has(name) && !name.startsWith("CAMELFS_");
+  // GIT_CONFIG_*: git configuration in the environment is how proxied credentials' git helpers are set (lib/egress-secrets.ts).
+  return ENV_NAME_RE.test(name) && !RESERVED_ENV_NAMES.has(name) && !name.startsWith("CAMELFS_") && !name.startsWith("GIT_CONFIG_") && name !== "GIT_CONFIG";
 }
 
 /**
@@ -371,7 +372,7 @@ function normalizePlainEnvironment(r: Record<string, unknown>, field: string): S
     const vars: Record<string, string> = {};
     for (const [k, v] of entries) {
       if (!validEnvName(k)) {
-        throw invalid(`\`${field}.env.${k.slice(0, 100)}\`: not an allowed variable name (letters, digits and '_'; not ${[...RESERVED_ENV_NAMES].slice(0, 6).join(", ")}…, nor CAMELFS_*)`);
+        throw invalid(`\`${field}.env.${k.slice(0, 100)}\`: not an allowed variable name (letters, digits and '_'; not ${[...RESERVED_ENV_NAMES].slice(0, 6).join(", ")}…, nor CAMELFS_* or GIT_CONFIG_*)`);
       }
       if (typeof v !== "string" || v.includes("\0") || v.length > 32 * 1024) throw invalid(`\`${field}.env.${k}\` must be a string of at most 32 KiB`);
       vars[k] = v;

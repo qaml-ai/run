@@ -126,13 +126,14 @@ describe("egress secrets: the gateway's substitution", () => {
     assert.equal(r.calls.length, before);
   });
 
-  it("matches wildcards on subdomains only, IPv4 entries exactly, and unrestricted anywhere", async () => {
+  it("matches wildcards on subdomains only, never substitutes to an IP address, and unrestricted anywhere", async () => {
     const b = binding("K");
     const at = async (url: string, state: EgressCredentialState) =>
       ((await substituteEgressSecrets(new Request(url, { headers: { "X-Key": b.placeholder } }), [b], resolver({ K: state }))) as Request).headers.get("x-key");
     assert.equal(await at("https://a.example.com/", ok(SECRET, { hosts: ["*.example.com"] })), SECRET);
     assert.equal(await at("https://example.com/", ok(SECRET, { hosts: ["*.example.com"] })), b.placeholder);
-    assert.equal(await at("https://192.0.2.1/", ok(SECRET, { hosts: ["192.0.2.1"] })), SECRET);
+    // IP literals are never substituted, whatever the credential or the VM's network policy says (lib/egress-secrets.ts).
+    assert.equal(await at("https://192.0.2.1/", ok(SECRET, { hosts: ["192.0.2.1"] })), b.placeholder);
     assert.equal(await at("https://anything.test/", ok(SECRET, { hosts: "unrestricted" })), SECRET);
     assert.equal(await at("https://API.EXAMPLE.COM/", ok(SECRET)), SECRET, "host case does not matter");
   });
@@ -230,8 +231,14 @@ describe("egress secrets: the gateway's substitution", () => {
     assert.ok(body instanceof Response);
     assert.equal(body.status, 502);
     assert.ok(!(await body.text()).includes(SECRET));
-    // Streamed (no length): the body errors at that placeholder, so the request cannot complete.
-    const streamed = await substituteEgressSecrets(new Request("https://api.example.com/", { method: "POST", body: payload }), [live, b], resolver(states)) as Request;
+    // No length but within the buffer limit: read whole first, so it fails before anything is sent too.
+    const unsized = await substituteEgressSecrets(new Request("https://api.example.com/", { method: "POST", body: payload }), [live, b], resolver(states)) as Response;
+    assert.ok(unsized instanceof Response);
+    assert.equal(unsized.status, 502);
+    // Streamed (above the buffer limit): the body errors at that placeholder, so the request cannot complete.
+    const big = enc.encode(`${"x".repeat(EGRESS_BODY_BUFFER_MAX)}${payload}`);
+    const stream = new ReadableStream<Uint8Array>({ start(c) { for (let i = 0; i < big.length; i += 1 << 20) c.enqueue(big.slice(i, i + (1 << 20))); c.close(); } });
+    const streamed = await substituteEgressSecrets(new Request("https://api.example.com/", { method: "POST", body: stream, duplex: "half" } as RequestInit), [live, b], resolver(states)) as Request;
     await assert.rejects(streamed.arrayBuffer(), /\$GONE/);
     // A request that does not carry a gone credential's placeholder is not affected.
     const fine = await substituteEgressSecrets(new Request("https://api.example.com/", { headers: { "X-Key": live.placeholder } }), [live, b], resolver({ LIVE: ok(SECRET), GONE: { ok: false, reason: "gone" } })) as Request;

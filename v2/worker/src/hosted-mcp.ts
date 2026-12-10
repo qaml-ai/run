@@ -1,4 +1,6 @@
 import { tenantKeyAuth } from "./lib/scopes.ts";
+import { assertCredentialsConfirmed, attachesCredential, credentialsUnconfirmed, definitionAgentBindings, normalizeCredentialAttachments } from "./credentials/native.ts";
+import { isPreNativeBindingRejection, type EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -1220,6 +1222,10 @@ function createTenantMcpServer(
       const def = await tenantStub.getDefinition(input.definition);
       if (!def) throw new ApiError(404, "definition_not_found", `Definition '${input.definition}' not found`);
       defCfg = def.config;
+      // A connected app never wields the account's native credentials (as it cannot manage them).
+      if (attachesCredential(normalizeCredentialAttachments(defCfg.credentials, "definition.credentials"))) {
+        throw new ApiError(403, "forbidden", `Definition '${input.definition}' attaches credentials: OAuth sessions cannot create agents from it (use an API key)`);
+      }
     }
     const existing = await tenantStub.resolveAgent(trimmedKey);
     const agentId = existing?.id ?? candidateAgentId;
@@ -1302,7 +1308,20 @@ function createTenantMcpServer(
         });
 
     const defCfg = prep.definitionConfig;
-    const initResult = await getAgentStub(env, prep.agentId).initAgent({
+    const agentStub = getAgentStub(env, prep.agentId);
+    const policy = resolveAgentPolicy(env, defCfg, input);
+    // A definition's native credentials, resolved as `PUT /v2/agents/:key` does (credentials/native.ts).
+    let bindings: EgressSecretBinding[] | undefined;
+    if (defCfg) {
+      const state = prep.created ? null : await agentStub.getState().catch((err: unknown) => {
+        if (extractApiError(err)?.code === "agent_not_initialized") return null;
+        throw err;
+      });
+      bindings = await definitionAgentBindings({ env, tenantId: prep.tenantId, tenant: tenantStub }, defCfg.credentials, state, policy);
+    }
+    let initResult: Awaited<ReturnType<typeof agentStub.initAgent>>;
+    try {
+      initResult = await agentStub.initAgent({
       id: prep.agentId, tenantId: prep.tenantId, key: trimmedKey,
       initialModel: prep.model, followsDefault: prep.followsDefault,
       repoId: prep.repoId, lineage: prep.lineage, branch: prep.branch,
@@ -1312,9 +1331,15 @@ function createTenantMcpServer(
         definition: input.definition,
       }),
       // The definition's policy fields, as `PUT /v2/agents/:key` resolves them (lib/agent-policy.ts).
-      ...resolveAgentPolicy(env, defCfg, input),
+      ...policy,
       ...buildAgentInitFields(input, defCfg, { created: prep.created, inputLanguage: normalizedInputLanguage }),
-    });
+      ...(bindings !== undefined ? { egressSecrets: bindings.length ? bindings : null } : {}),
+      });
+    } catch (err) {
+      if (bindings !== undefined && isPreNativeBindingRejection(err)) throw credentialsUnconfirmed();
+      throw err;
+    }
+    if (bindings !== undefined) assertCredentialsConfirmed(initResult.config, bindings, undefined);
 
     return {
       id: prep.agentId, key: trimmedKey, repoId: prep.repoId, branch: prep.branch,

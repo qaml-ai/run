@@ -118,6 +118,13 @@ export interface PreparedAgent {
   slotAcquired: boolean;
   activeBusyAgents?: number;
   prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
+  /** The caller's API key id (audit actor `key:<id>`); absent for the admin key. */
+  keyId?: string;
+  /**
+   * True: this object checked that a caller attaching native credentials (`input.credentials`) holds a credential
+   * scope. Absent from code before that check, so the Worker refuses the attachment (503) rather than skip it.
+   */
+  credentialScopeChecked?: true;
 }
 
 export interface AgentListEntry {

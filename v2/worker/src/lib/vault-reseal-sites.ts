@@ -99,6 +99,8 @@ export function fieldsOf(table: string, col: string, row: SiteRow, tenant: strin
         field(camel, ns === "oai.automation" ? "requestSealed" : "resourcesSealed", ["camel"]);
       }
       if (ns === "cma.github_token") field(object(doc.token), "sealed", ["token"], `github-token:${tenant}:${row.id}`);
+      // Native credentials (credentials/native.ts): the value only, bound to the record's internal id.
+      if (ns === "v2.credential") field(object(doc.credential), "sealed", ["credential"], `vault-credential:${tenant}:v2:${row.id}`);
       if (ns === "oai.vault_credential" || ns === "cma.vault_credential") {
         const credential = object(doc.credential);
         const aad = `vault-credential:${tenant}:${ns.split(".")[0]}:${row.id}`;

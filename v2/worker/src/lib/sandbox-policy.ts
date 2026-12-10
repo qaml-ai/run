@@ -67,6 +67,11 @@ export function sandboxPolicyKey(keys: SandboxPolicyKeys): string {
   return keys.networkKey || keys.accessKey ? `${keys.networkKey}|${keys.accessKey}` : "";
 }
 
+/** A policy key as an error may show it: bound credentials' placeholders (in the egress part) are never shown. */
+export function withoutPlaceholders(key: string): string {
+  return key.replace(/camelrun_ph_[A-Za-z0-9_-]*/g, "<placeholder>");
+}
+
 /**
  * Throws unless `applied` confirms `expected`. An unrestricted, writable expectation accepts a missing echo (code from
  * before policies applies exactly that); any restriction needs the same key echoed back.
@@ -93,7 +98,7 @@ export function assertSandboxPolicyConfirmed(
     throw new ApiError(
       503,
       "sandbox_policy_unconfirmed",
-      `${where} did not confirm the sandbox policy (network '${expected.networkKey || "unrestricted"}', workspace ` +
+      `${where} did not confirm the sandbox policy (network '${withoutPlaceholders(expected.networkKey) || "unrestricted"}', workspace ` +
         `'${expected.accessKey || "writable"}', environment '${envWant || "bare image"}', instance type '${sizeWant || "default"}'` +
         `${servicesWant ? `, services '${servicesWant}'` : ""}${expected.rootUsers ? ", rootUsers 'true'" : ""}); refused rather than run ` +
         "without it. Retry: a rollout may be in progress",

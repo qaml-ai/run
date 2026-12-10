@@ -6,7 +6,9 @@ import { languageInput } from "../lib/language.ts";
 import { concreteModelId } from "../model-ids.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import type { AgentUpsertInput, Env } from "../types.ts";
+import { extractApiError, type AgentUpsertInput, type Env } from "../types.ts";
+import { assertCredentialsConfirmed, credentialsUnconfirmed, definitionAgentBindings } from "../credentials/native.ts";
+import { isPreNativeBindingRejection } from "../lib/egress-secrets.ts";
 
 /** What agent provisioning needs to know about a channel. */
 export interface ChannelAgentSource {
@@ -109,7 +111,23 @@ export async function ensureChannelAgent(
     await tenantStub.updateAgentRepo(agentId, repoId, branch);
   }
 
-  const result = await agentStub.initAgent({
+  // The definition's native credentials, resolved as `PUT /v2/agents/:key` does (credentials/native.ts): re-applied
+  // on every delivery like the rest of the definition, so a credential the definition drops leaves its agents too, and
+  // so does every credential of a definition that was deleted or that the channel no longer names: the agent index
+  // keeps the agent's last definition slug, so an agent that had one has its state read and its stale bindings
+  // cleared. An agent that never had a definition, of a channel without one, has nothing to resolve and skips the
+  // state read, leaving its bindings as they are, as hosted MCP's `upsert_agent` does.
+  let bindings: Awaited<ReturnType<typeof definitionAgentBindings>>;
+  if (channel.definition || existing?.definition) {
+    const state = existing ? await agentStub.getState().catch((err: unknown) => {
+      if (extractApiError(err)?.code === "agent_not_initialized") return null;
+      throw err;
+    }) : null;
+    bindings = await definitionAgentBindings({ env, tenantId: channel.tenantId, tenant: tenantStub }, defCfg?.credentials, state, { network: policy.network, sandbox: policy.sandbox });
+  }
+  let result: Awaited<ReturnType<typeof agentStub.initAgent>>;
+  try {
+    result = await agentStub.initAgent({
     id: agentId,
     tenantId: channel.tenantId,
     key: agentKey,
@@ -138,7 +156,13 @@ export async function ensureChannelAgent(
     dreaming: { enabled: config.dreaming?.enabled ?? false, idleSeconds: config.dreaming?.idleSeconds ?? 3600 },
     ...(config.history !== undefined ? { history: config.history } : {}),
     ...(channel.bindChannel ? { channel: { id: channel.id, kind: channel.kind } } : {}),
-  });
+    ...(bindings !== undefined ? { egressSecrets: bindings.length ? bindings : null } : {}),
+    });
+  } catch (err) {
+    if (bindings !== undefined && isPreNativeBindingRejection(err)) throw credentialsUnconfirmed();
+    throw err;
+  }
+  if (bindings !== undefined) assertCredentialsConfirmed(result.config, bindings, undefined);
   // Nothing runs before this returns: the delivery starts its run only after.
   return { agentId, created: !existing };
 }

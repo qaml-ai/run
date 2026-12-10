@@ -73,6 +73,7 @@ import { openToolHeaders } from "../lib/tool-header-seal.ts";
 import { normalizeVmPrewarm } from "../lib/vm-prewarm.ts";
 import { splitAuthorization, vaultOAuthRefOf, VaultOAuthProvider } from "../compat/vault-oauth.ts";
 import { mcpUrlKey } from "../compat/vaults.ts";
+import { childEgressSecrets } from "../credentials/native.ts";
 import {
   discoverMcpTools,
   invokeMcpTool,
@@ -2529,7 +2530,20 @@ export function createCamelRunDelegateExtension(
       vmIdleTimeoutS: config.vmIdleTimeoutS ?? null,
       vmPrewarm: childVmPrewarm,
       parentAgentId: config.id,
-      egressSecrets: config.egressSecrets?.length ? config.egressSecrets : null,
+      // Inline children inherit the parent's credentials, definition children use their definition's (plus the
+      // session's vault bindings); either way with their own placeholders (credentials/native.ts).
+      egressSecrets: await childEgressSecrets(
+        { env, tenantId: config.tenantId, tenant: tenantStub },
+        config.egressSecrets,
+        // A child named for a definition that is gone is not an inline child: none of the parent's native credentials.
+        defSlug ? (defCfg ?? {}) : null,
+        config.network ?? defCfg?.network ?? null,
+        null,
+        (config.githubRepos ?? []).map((r) => r.id),
+        // Session GitHub bindings go to a definition child only from a CMA session (its roster).
+        Boolean(config.delegateRoster),
+      ),
+      egressSecretsRebind: true,
       skills: defCfg?.skills ?? config.skills,
       compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
       compactOnIdle:

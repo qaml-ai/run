@@ -4,7 +4,8 @@ import type { Tenant } from "./context.ts";
 import { isRunReport, type RunReport } from "../pi/run-report-outbox.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { languageInput } from "../lib/language.ts";
-import { tenantKeyAuth, assertScope, canReceiveAgentToken } from "../lib/scopes.ts";
+import { tenantKeyAuth, assertScope, canReceiveAgentToken, CREDENTIAL_SCOPES } from "../lib/scopes.ts";
+import { attachesCredential, type CredentialAttachment } from "../credentials/native.ts";
 import { requestsDefaultModel, type PlatformBilling } from "../starter-credit.ts";
 import { assertModelNotRetired, concreteModelId, getProviderLookupCandidates } from "../model-ids.ts";
 import { foldAgentKey, prefixRangeEnd } from "../lib/agent-key-prefix.ts";
@@ -494,6 +495,10 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     if (params.preacquireRunId || typeof params.input.prompt === "string") {
       assertScope(callerAuth, "agent:run");
     }
+    // Attaching a native credential wields it: a credential scope too (a member's session key holds none).
+    if (attachesCredential(params.input.credentials as CredentialAttachment[] | null | undefined)) {
+      assertScope(callerAuth, CREDENTIAL_SCOPES, "Attaching credentials needs the credential:read or credential:write scope");
+    }
     allowAgentToken = canReceiveAgentToken(callerAuth);
   }
 
@@ -686,6 +691,8 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
     slotAcquired: txResult.slotAcquired,
     ...(txResult.activeBusyAgents !== undefined ? { activeBusyAgents: txResult.activeBusyAgents } : {}),
     prefetchedProvider,
+    ...(verifiedKey ? { keyId: verifiedKey.auth.keyId } : {}),
+    credentialScopeChecked: true,
   };
 }
 

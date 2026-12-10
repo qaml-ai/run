@@ -507,6 +507,29 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   }, tokens.access_token));
   assert.equal(JSON.parse(listed?.result?.content[0].text).agents[0].keyScope, "oauth-keys");
 
+  // A connected app never wields the account's native credentials: upsert_agent from a definition that attaches one
+  // is refused (403) for an OAuth session, and no agent is made. The same definition without credentials is fine.
+  const authed = (method: string, path: string, body: unknown) =>
+    ingressFetch(path, { method, headers: { Authorization: `Bearer ${alice.apiKey}`, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const credRes = await authed("PUT", "/v2/credentials/oauth-def-cred", { value: "oauth-def-secret-value-123", envName: "OAUTH_DEF_KEY", allowedHosts: ["api.example.com"] });
+  assert.equal(credRes.status, 201, await credRes.text());
+  const defRes = await authed("PUT", "/v2/definitions/oauth-cred-def", { credentials: [{ credential: "oauth-def-cred" }], network: { allowedHosts: ["api.example.com"] } });
+  assert.equal(defRes.status, 200, await defRes.text());
+  const refused = await readMcpJson(await postMcp("/mcp", {
+    jsonrpc: "2.0", id: 34, method: "tools/call", params: { name: "upsert_agent", arguments: { key: "oauth-cred-agent", definition: "oauth-cred-def", model: "mock/echo" } },
+  }, tokens.access_token));
+  assert.equal(refused?.result?.isError, true, JSON.stringify(refused));
+  assert.match(String(refused?.result?.content?.[0]?.text ?? ""), /^403 \(forbidden\)/);
+  assert.match(String(refused?.result?.content?.[0]?.text ?? ""), /attaches credentials/);
+  assert.doesNotMatch(JSON.stringify(refused), /oauth-def-secret-value-123/);
+  const noAgent = await ingressFetch("/v2/agents/oauth-cred-agent", { headers: { Authorization: `Bearer ${alice.apiKey}` } });
+  assert.equal(noAgent.status, 404, "no agent made by the refused upsert");
+  assert.equal((await authed("PUT", "/v2/definitions/oauth-cred-def", { credentials: [], network: { allowedHosts: ["api.example.com"] } })).status, 200);
+  const allowed = await readMcpJson(await postMcp("/mcp", {
+    jsonrpc: "2.0", id: 35, method: "tools/call", params: { name: "upsert_agent", arguments: { key: "oauth-cred-agent", definition: "oauth-cred-def", model: "mock/echo" } },
+  }, tokens.access_token));
+  assert.equal(allowed?.result?.isError, undefined, JSON.stringify(allowed));
+
   // OAuth upsert_agent omitting model follows the account default (azure/gpt-6-luna)
   const defaultUpsertRes = await postMcp(
     "/mcp",

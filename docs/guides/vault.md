@@ -1,6 +1,6 @@
 # Vault and network access
 
-> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md); v2's credentials are [proxied credentials](proxied-credentials.md).
 
 Store API credentials once in the tenant vault. Values are write-only, sealed with
 `AGENT_SECRETS_KEY`, and opened only for an allowed destination. Lists return names.

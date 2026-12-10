@@ -4,9 +4,19 @@ export function tenantKeyAuth(verified: Omit<AuthContext, "kind">): AuthContext 
   return { ...verified, kind: "tenant" };
 }
 
+/**
+ * What a team member's session key (`member`, memberGrant) does not hold: account administration, and native
+ * credentials (`/v2/credentials`, attaching one), which only an admin's key or a key minted with them holds.
+ */
+const MEMBER_WITHHELD = new Set(["admin", "billing:write", "team:write", "credential:read", "credential:write", "credential:*"]);
+const MEMBER_UNMINTABLE = new Set(["*", "admin", "billing:write", "team:write", "billing:*", "team:*", "credential:read", "credential:write", "credential:*"]);
+
+/** The scopes that may manage or attach native credentials (either one). */
+export const CREDENTIAL_SCOPES = ["credential:read", "credential:write"] as const;
+
 export function scopeGrants(held: readonly string[], target: string, memberGrant = false): boolean {
   if (held.includes("*")) return true;
-  if (memberGrant && held.includes("member") && !["admin", "billing:write", "team:write"].includes(target)) return true;
+  if (memberGrant && held.includes("member") && !MEMBER_WITHHELD.has(target)) return true;
   if (target === "*") return false;
   if (held.includes(target)) return true;
   const colon = target.indexOf(":");
@@ -53,7 +63,7 @@ export function assertCanMintScopes(auth: AuthContext, requestedScopes: readonly
   if (held.includes("*")) return;
   for (const requested of requestedScopes) {
     if (auth.memberGrant && held.includes("member")) {
-      if (["*", "admin", "billing:write", "team:write", "billing:*", "team:*"].includes(requested)) {
+      if (MEMBER_UNMINTABLE.has(requested)) {
         throw new ApiError(403, "forbidden", `Members cannot mint scope '${requested}'`);
       }
       continue;

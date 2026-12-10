@@ -95,6 +95,7 @@ export function redactAgentConfigFields<T extends {
   tools?: unknown;
   verify?: unknown;
   lastRun?: unknown;
+  egressSecrets?: unknown;
   githubRepos?: unknown;
 }>(obj: T): T {
   const copy = { ...obj };
@@ -104,6 +105,9 @@ export function redactAgentConfigFields<T extends {
   }
   delete copy.agentToken;
   delete copy.sealedToken;
+  // Bound credentials' placeholders are the sandbox's alone: never in an API read (the attachments, keys and
+  // variable names only, stay as `credentials`).
+  delete copy.egressSecrets;
   if (Array.isArray(copy.mcpServers)) copy.mcpServers = copy.mcpServers.map((s) => redactSecretObject(s));
   if (Array.isArray(copy.tools)) copy.tools = copy.tools.map((t) => redactSecretObject(t));
   if (copy.verify !== undefined) copy.verify = redactVerifySpec(copy.verify);
