@@ -4,7 +4,7 @@
 #   scripts/sprite-test [options] -- <command...>
 #
 # The same interface as sprite-run (--ref, --dirty, --dir, --setup, --pull, --env; the exit code is the command's,
-# output streams back live), but the sprite is leased from a warm pool (rt-pool-1..SPRITE_POOL in the camelai org)
+# output streams back live), but the sprite is leased from a warm pool (existing rt-pool-N in the camelai org)
 # instead of created and destroyed, so a run is: lease, send the tree, restore cached dependencies, run.
 #
 #   scripts/sprite-test --dir v2 -- npm run typecheck
@@ -49,8 +49,9 @@
 #     over only when its job and command are gone (or the sprite rebooted), or, before a job started, when the
 #     client stopped renewing it (every minute) for SPRITE_LEASE_STALE seconds (300). On this machine a flock'd hint
 #     file per sprite keeps concurrent agents from racing for the same one, and sprites that are awake, and that
-#     already hold this tree's node_modules, are tried first. When every sprite is busy the pool grows by one (up to
-#     SPRITE_POOL, default 24); past that a run waits (SPRITE_WAIT_MINUTES, default 30).
+#     already hold this tree's node_modules, are tried first. By default every existing non-skipped rt-pool-N is a
+#     candidate, and when every sprite is busy the pool grows by one (up to SPRITE_POOL, default 72); setting
+#     SPRITE_POOL also caps candidate indices. Past that a run waits (SPRITE_WAIT_MINUTES, default 30).
 #   Sync: git archive of the exact commit, gzip'd through `sprite exec` into a fresh, empty directory
 #     (/tmp/pool/work/<run>, on the sprite's local disk). Nothing is mounted. The previous run's directory is deleted
 #     when the next run starts.
@@ -76,7 +77,8 @@
 # Exit status: the command's; 75 when no sprite came free in SPRITE_WAIT_MINUTES; 69 when contact was lost or the job
 # vanished (a sprite restart); 73 when the sprite's /tmp had too little free space (see Disk); 2 for a usage error.
 #
-# Settings: SPRITE_ORG (camelai), SPRITE_POOL (24), SPRITE_SKIP (rt-pool-2: sprites never used), SPRITE_LEASE_STALE
+# Settings: SPRITE_ORG (camelai), SPRITE_POOL (auto-grow cap, default 72; when set, also caps candidate indices),
+# SPRITE_SKIP (default: rt-pool-2 plus 22 retired dead sprites; set to override, "" to skip none), SPRITE_LEASE_STALE
 # (300: for a claimed lease whose job has not started), SPRITE_WAIT_MINUTES (30), SPRITE_TEST_HOURS (2: the command's
 # time limit), SPRITE_LOST_MINUTES (10), SPRITE_NM_KEEP (3: node_modules versions kept per directory on a sprite),
 # SPRITE_DISK_MIN_MB (4096: free space on /tmp a run starts with), SPRITE_DISK_STOP_MB (1024: free space under which
@@ -85,8 +87,15 @@ set -euo pipefail
 
 org=${SPRITE_ORG:-camelai}
 prefix=rt-pool-
-cap=${SPRITE_POOL:-24}
-skip=" ${SPRITE_SKIP-rt-pool-2} "
+# Explicit SPRITE_POOL caps both candidate indices and auto-grow; by default, runs consider
+# all existing non-skipped rt-pool-N sprites and auto-grow stops at index 72.
+cap_set=${SPRITE_POOL:+1}
+cap=${SPRITE_POOL:-72}
+[[ $cap =~ ^[0-9]+$ ]] || { echo "sprite-test: SPRITE_POOL must be a non-negative integer" >&2; exit 2; }
+# Retired sprites: rt-pool-2 (flaky parity runs) plus 22 dead sprites that consistently time out
+# on sprite exec (2026-12-10 probe: 1, 3-16, 18-19, 21-22, 24-25, 33).
+default_skip="rt-pool-1 rt-pool-2 rt-pool-3 rt-pool-4 rt-pool-5 rt-pool-6 rt-pool-7 rt-pool-8 rt-pool-9 rt-pool-10 rt-pool-11 rt-pool-12 rt-pool-13 rt-pool-14 rt-pool-15 rt-pool-16 rt-pool-18 rt-pool-19 rt-pool-21 rt-pool-22 rt-pool-24 rt-pool-25 rt-pool-33"
+skip=" ${SPRITE_SKIP-$default_skip} "
 stale_s=${SPRITE_LEASE_STALE:-300}
 wait_s=$(( ${SPRITE_WAIT_MINUTES:-30} * 60 ))
 lost_s=$(( ${SPRITE_LOST_MINUTES:-10} * 60 ))
@@ -495,41 +504,52 @@ pool_names() { # the pool's existing sprite names, one per line, in index order 
 index_of() { echo "${1#"$prefix"}"; }
 
 case ${1:-} in
--h|--help|"") sed -n '2,70p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+-h|--help|"") sed -n '2,/^set -euo pipefail$/{ /^set -euo pipefail$/d; s/^# \{0,1\}//; p; }' "$0"; exit 0 ;;
 --list) pool_names; exit 0 ;;
 --stats)
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
   pool_names status > "$tmp/list" || die "could not list sprites in $org (sprite login?)"
-  # Asleep sprites can hold no running job, so only awake ones are asked (asking wakes a sprite).
+  # Asleep and skipped sprites are not probed (asking wakes a sprite, and dead skipped ones time out).
   while IFS=$'\t' read -r name st; do
-    [[ $st == cold ]] || remote "$name" 40 info "$stale_s" > "$tmp/$name" 2>/dev/null &
+    [[ $st == cold || " $skip " == *" $name "* ]] || remote "$name" 40 info "$stale_s" > "$tmp/$name" 2>/dev/null &
   done < "$tmp/list"
   wait
-  now=$(date +%s); total=0 awake=0 leased=0
+  now=$(date +%s); total=0 usable=0 skipped=0 awake=0 leased=0
   printf '%-12s %-8s %-34s %-12s %s\n' SPRITE STATE LEASE LAST-USED CACHED-NODE_MODULES
   while IFS=$'\t' read -r name st; do
-    total=$(( total + 1 )); [[ $st == cold ]] || awake=$(( awake + 1 ))
+    total=$(( total + 1 ))
     lease=; used=; nm=
-    if [[ -s $tmp/$name ]]; then
-      read -r holder age lstate last rest < "$tmp/$name" || true
-      if [[ $holder != - ]]; then
-        [[ $lstate == gone ]] || leased=$(( leased + 1 )); lease="$holder (${age}s) $lstate"
-      else lease=free; fi
-      [[ -z ${last:-} ]] || used="$(( (now - last) / 3600 ))h ago"; nm=${rest:-}
-    else lease="(asleep: free)"; fi
+    if [[ " $skip " == *" $name "* ]]; then
+      skipped=$(( skipped + 1 ))
+      lease="skipped (SPRITE_SKIP)"
+    else
+      i=$(index_of "$name")
+      if [[ -z $cap_set ]] || (( 10#$i <= cap )); then usable=$(( usable + 1 )); fi
+      [[ $st == cold ]] || awake=$(( awake + 1 ))
+      if [[ -s $tmp/$name ]]; then
+        read -r holder age lstate last rest < "$tmp/$name" || true
+        if [[ $holder != - ]]; then
+          [[ $lstate == gone ]] || leased=$(( leased + 1 )); lease="$holder (${age}s) $lstate"
+        else lease=free; fi
+        [[ -z ${last:-} ]] || used="$(( (now - last) / 3600 ))h ago"; nm=${rest:-}
+      else lease="(asleep: free)"; fi
+    fi
     local_hint=$(cat "$state/hints/$name.nm" 2>/dev/null || true)
     [[ -n $nm ]] || nm=${local_hint:+$local_hint (as last seen)}
-    [[ " $skip " != *" $name "* ]] || lease="skipped (SPRITE_SKIP)"
     printf '%-12s %-8s %-34s %-12s %s\n' "$name" "$st" "${lease:0:34}" "${used:--}" "$nm"
   done < "$tmp/list"
-  echo "pool: $total sprites (${prefix}1..$cap in use by runs, SPRITE_POOL=$cap), $awake awake, $leased leased"
+  if [[ -n $cap_set ]]; then
+    echo "pool: $total sprites ($usable usable in ${prefix}1..$cap, $skipped skipped; SPRITE_POOL=$cap), $awake awake, $leased leased"
+  else
+    echo "pool: $total sprites ($usable usable, $skipped skipped; auto-grow cap ${prefix}$cap), $awake awake, $leased leased"
+  fi
   exit 0 ;;
 --reap)
   arg=${2:-14} dry=0; [[ ${3:-} != --dry-run && ${2:-} != --dry-run ]] || dry=1; [[ $arg != --dry-run ]] || arg=14
   [[ $arg == all || $arg =~ ^[0-9]+$ ]] || die "--reap takes a number of days or 'all': --reap 30"
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
   pool_names > "$tmp/list" || die "could not list sprites in $org"
-  while read -r name; do remote "$name" 60 info "$stale_s" > "$tmp/$name" 2>/dev/null & done < "$tmp/list"
+  while read -r name; do [[ " $skip " == *" $name "* ]] || remote "$name" 60 info "$stale_s" > "$tmp/$name" 2>/dev/null & done < "$tmp/list"
   wait
   now=$(date +%s); n=0
   while read -r name; do
@@ -554,7 +574,7 @@ case ${1:-} in
     sprite create -o "$org" --skip-console "$name" >/dev/null 2>&1 || pool_names | grep -qx "$name" || die "could not create $name"
     made+=("$name")
   done
-  (( i - 1 <= cap )) || warn "the pool now reaches past SPRITE_POOL=$cap: runs use ${prefix}1..$cap unless you raise it"
+  [[ -z $cap_set ]] || (( i - 1 <= cap )) || warn "the pool now reaches past SPRITE_POOL=$cap: runs use ${prefix}1..$cap unless you raise it"
   log "warming ${made[*]} at HEAD"
   pids=()
   for name in "${made[@]}"; do SPRITE_POOL=9999 "$0" --quiet --sprite "$name" -- true > "$state/grow-$name.log" 2>&1 & pids+=($!); done
@@ -653,10 +673,11 @@ while [[ -z $name ]]; do
     fi
     [[ $tried == *" $pin "* ]] || hint_live "$pin" || pick=$pin
   else
-    # Candidates: in the pool's range, not skipped, not tried, not held from here. Awake ones first, then those whose
-    # cache has this tree's node_modules, then by index.
+    # Candidates: existing non-skipped rt-pool-N (up to SPRITE_POOL when explicitly set), not tried, not held from here.
+    # Awake ones first, then those whose cache has this tree's node_modules, then by index.
     pick=$(while IFS=$'\t' read -r s st; do
-        i=$(index_of "$s"); (( i <= cap )) || continue
+        [[ -n $s ]] || continue
+        i=$(index_of "$s"); [[ -z $cap_set ]] || (( 10#$i <= cap )) || continue
         [[ " $skip " != *" $s "* && $tried != *" $s "* ]] || continue
         hint_live "$s" && continue
         hint_bad "$s" && continue
@@ -697,7 +718,9 @@ while [[ -z $name ]]; do
   # Nothing left to try: wait, then try them all again. A gated run does not wait: its caller retries the whole gang.
   if [[ -n $gate ]]; then echo "$pin" > "$gate.busy"; log "no pool sprite is free; leaving it to the gang to retry"; exit 75; fi
   (( waited < wait_s )) || { warn "no pool sprite came free in $(( wait_s / 60 )) minutes (SPRITE_POOL=$cap; raise it, or scripts/sprite-test --stats)"; exit 75; }
-  if [[ -n $pin ]]; then what_busy="$pin is busy"; else what_busy="all ${prefix}1..$cap are busy"; fi
+  if [[ -n $pin ]]; then what_busy="$pin is busy"
+  elif [[ -n $cap_set ]]; then what_busy="all ${prefix}1..$cap are busy"
+  else what_busy="all pool sprites (auto-grow cap ${prefix}$cap) are busy"; fi
   (( announced )) || { log "$what_busy; waiting (up to $(( wait_s / 60 )) min)"; announced=1; }
   sleep 15; waited=$(( waited + 15 )); tried=" "
 done
