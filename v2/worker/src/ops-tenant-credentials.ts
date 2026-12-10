@@ -2,19 +2,23 @@
  * Operator management of one tenant's stored credentials: its provider keys and its API keys.
  *
  * Operators never act AS the tenant (no `X-Tenant-Id`): these are explicit, narrow operations, each recorded in the
- * tenant's `ops_audit` with the operator identity and a required reason. No stored secret value is ever returned;
- * a newly minted API key is returned once, in the mint response only.
+ * tenant's `ops_audit` with the operator identity and a required reason. No stored secret value is ever returned,
+ * and there is deliberately no operator mint: a tenant rotates its own API keys through the tenant API (`/v2/tokens`).
  *
- * Reachable only through the ingress's Cloudflare Access door (`/ops/v2/<path>`, `v2/ingress/ops.ts`), which marks
- * its requests with `X-Internal-Ops-Door: access`. The console-cookie `/ops/api/*` proxy and the ops MCP never set
- * it, so a browser session cannot reach credential management.
+ * Reachable only through two operator doors, each of which marks its requests with `X-Internal-Ops-Door`:
+ * - `access`: the ingress's Cloudflare Access door (`/ops/v2/<path>`, `v2/ingress/ops.ts`);
+ * - `mcp`: the ops MCP Worker's credential tools (`v2/ops-mcp/ops-mcp.ts`), which run only for an operator the
+ *   ingress allowed to mutate (the same gate as `suspend_account`) and whose identity a sign-in verified (OAuth,
+ *   Access, or a same-origin console session with `X-Agent-Runtime-Console`; never a bare admin-key caller), with that
+ *   operator as `X-Ops-Viewer`.
+ * The console-cookie `/ops/api/*` proxy never sets it, and the ingress strips every client-sent `x-internal-*` header.
  */
 import type { Context, Hono } from "hono";
-import { mintTenantApiKey } from "./crypto.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
-import { ApiError, isConsoleSignInKeyName, type Env } from "./types.ts";
+import { ApiError, type Env } from "./types.ts";
 
-export const OPS_ACCESS_DOOR_HEADER = "X-Internal-Ops-Door";
+const OPS_DOOR_HEADER = "X-Internal-Ops-Door";
+const OPS_DOORS = new Set(["access", "mcp"]);
 
 const TENANT_ID = /^[A-Za-z0-9_.:@-]{1,200}$/;
 const PROVIDER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -24,9 +28,9 @@ const REASON_MAX = 500;
 
 type C = Context<{ Bindings: Env }>;
 
-function requireAccessDoor(c: C): string {
-  if (c.req.header(OPS_ACCESS_DOOR_HEADER) !== "access") {
-    throw new ApiError(403, "access_required", "Credential management is available only through the Cloudflare Access operator door (/ops/v2)");
+function requireOperatorDoor(c: C): string {
+  if (!OPS_DOORS.has(c.req.header(OPS_DOOR_HEADER) ?? "")) {
+    throw new ApiError(403, "access_required", "Credential management is available only through the Cloudflare Access operator door (/ops/v2) or the ops MCP");
   }
   const viewer = c.req.header("x-ops-viewer")?.trim();
   if (!viewer) throw new ApiError(403, "access_required", "The operator identity is missing");
@@ -74,7 +78,7 @@ export function registerOpsTenantCredentialRoutes(app: Hono<{ Bindings: Env }>):
 
   /** Stored provider keys: names, scope, base URL host and update time; never a value. `?reason=` is required. */
   app.get(`${base}/provider-keys`, async (c) => {
-    const viewer = requireAccessDoor(c);
+    const viewer = requireOperatorDoor(c);
     const reason = requireReason(c.req.query("reason"));
     const { tenantId, tenant } = await requireTenant(c);
     const keys = await tenant.opsListProviderKeys(viewer, reason);
@@ -83,7 +87,7 @@ export function registerOpsTenantCredentialRoutes(app: Hono<{ Bindings: Env }>):
 
   /** Removes one stored provider key (`?scope=` for a key scope's). Body: `{ "reason": "..." }`. */
   app.delete(`${base}/provider-keys/:provider`, async (c) => {
-    const viewer = requireAccessDoor(c);
+    const viewer = requireOperatorDoor(c);
     const body = await readJsonObject(c);
     const reason = requireReason(body.reason);
     const provider = c.req.param("provider");
@@ -99,40 +103,16 @@ export function registerOpsTenantCredentialRoutes(app: Hono<{ Bindings: Env }>):
 
   /** API keys: id, name, prefix, scopes, created and last-used time; never a value or hash. `?reason=` is required. */
   app.get(`${base}/api-keys`, async (c) => {
-    const viewer = requireAccessDoor(c);
+    const viewer = requireOperatorDoor(c);
     const reason = requireReason(c.req.query("reason"));
     const { tenantId, tenant } = await requireTenant(c);
     const keys = await tenant.opsListApiKeys(viewer, reason);
     return c.json({ tenantId, apiKeys: keys.map((k) => ({ ...k, createdAt: iso(k.createdAt), lastUsedAt: iso(k.lastUsedAt) })) });
   });
 
-  /**
-   * Mints a full-access API key for the tenant (for a first-party operator tenant's rotation). Body:
-   * `{ "name": "...", "reason": "..." }`; it is stored as `ops:<name>` so the tenant sees an operator issued it. The key
-   * is in this response only; it is not stored anywhere it can be read back.
-   */
-  app.post(`${base}/api-keys`, async (c) => {
-    const viewer = requireAccessDoor(c);
-    const body = await readJsonObject(c);
-    const reason = requireReason(body.reason);
-    const name = typeof body.name === "string" ? body.name.trim() : "";
-    if (!name || name.length > 100) throw new ApiError(400, "invalid_request", "`name` is required (at most 100 characters)");
-    if (isConsoleSignInKeyName(name)) throw new ApiError(400, "invalid_request", "That name is reserved for console sign-in keys");
-    const { tenantId, tenant } = await requireTenant(c);
-    const minted = await mintTenantApiKey(tenantId);
-    // The stored name says an operator issued the key, so the tenant's own token list shows it as one.
-    const created = await tenant.opsCreateApiKey({ id: minted.id, name: `ops:${name}`, prefix: minted.prefix, keyHash: minted.keyHash }, viewer, reason);
-    logWrite("ops_api_key_minted", { tenantId, keyId: created.id, operator: viewer });
-    return c.json({
-      ok: true, tenantId,
-      apiKey: { id: created.id, name: created.name, prefix: created.prefix, scopes: created.scopes, createdAt: iso(created.createdAt) },
-      token: minted.token,
-    }, 201);
-  });
-
   /** Revokes one plain API key (not a console sign-in or team-member key). Body: `{ "reason": "..." }`. */
   app.post(`${base}/api-keys/:id/revoke`, async (c) => {
-    const viewer = requireAccessDoor(c);
+    const viewer = requireOperatorDoor(c);
     const body = await readJsonObject(c);
     const reason = requireReason(body.reason);
     const id = c.req.param("id");

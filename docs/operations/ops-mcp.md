@@ -79,7 +79,7 @@ attribution and retention limits. The `account` report includes the backend's ma
 previews and provider names; it does not return provider-key credentials. These are operator reports, so their
 identity and configuration fields should be treated as private operational data.
 
-`me`, `register-tenant` and account-credit changes are not tools. `report` is also absent:
+`me` and `register-tenant` are not tools; credits are granted with `grant_credits` (below). `report` is also absent:
 the backend currently has only an unconfigured `POST /v2/admin/ops/report`, not a GET report.
 
 ## Reading a customer's agent transcripts
@@ -158,6 +158,36 @@ The account report includes live verification, quota usage, suspension reason an
 `account.abuse`. The dashboard exposes the same account controls and a **Signup invites** dialog.
 Storage inventory is an operator setup action available through MCP and the admin API. It updates usage and a
 durable cursor without changing stored data; interrupted calls can be retried safely.
+
+## Credits and stored keys
+
+These tools change (or, for the two lists, read) an account's money or credentials. They run only for an operator
+allowed to mutate, the same gate as the abuse-control actions above (a cookie or Access session without
+`X-Agent-Runtime-Console: 1` gets a tool error before anything reaches the backend, the list tools included), and
+only for an operator a sign-in verified: OAuth, Cloudflare Access or a console session. A direct `X-Admin-Key` caller
+names its own operator, so it cannot use them. Every call needs a `reason` (1–500 characters); each one that acts
+writes an `ops_audit` row in the tenant's TenantDO with the operator identity (`X-Ops-Viewer`) and that reason (a
+refused or 404 call, and a `grant_credits` retry with a used `refId`, write none). The rows show in the `account`
+report's `audit` field. The two lists write an audit row too, so they are not marked read-only. Stored key values,
+custom headers and API-key hashes are never returned: the tools pass on only the fields listed here, and a refusal
+only its error code and message.
+
+| Tool | HTTP | Inputs | Effect |
+|---|---|---|---|
+| `grant_credits` | `POST /v2/admin/ops/account/credits` | `tenantId`, positive `amountUsd` (USD, not micros), `kind` (`grant` for free or promotional credit, `topup` for credit paid outside Stripe), `reason`; optional `refId` | Adds to the balance; audit action `credit_grant` or `credit_topup` with the balance before and after. A repeated `refId` adds nothing, so pass one to make a retry safe. `stripe:` references answer 400 `invalid_credit_ref` |
+| `list_provider_keys` | `GET /v2/admin/ops/tenants/:tenant/provider-keys` | `tenantId`, `reason` | Provider, scope, base URL host, API style, whether a key and headers are set, alias count, update time; audit `provider_keys_listed` |
+| `delete_provider_key` | `DELETE /v2/admin/ops/tenants/:tenant/provider-keys/:provider` | `tenantId`, `provider`, optional `scope`, `reason` | Removes one stored key; the account falls back to the platform's key. Audit `provider_key_deleted`; 404 when there is none |
+| `list_api_keys` | `GET /v2/admin/ops/tenants/:tenant/api-keys` | `tenantId`, `reason` | Id, name, prefix, scopes, created and last-used time, owning account, `revocable`; audit `api_keys_listed` |
+| `revoke_api_key` | `POST /v2/admin/ops/tenants/:tenant/api-keys/:id/revoke` | `tenantId`, `keyId`, `reason` | Revokes a plain API key at once; audit `key_revoked`. Console sign-in and team-member keys answer 409 `not_revocable` |
+
+There is deliberately no operator API-key mint. A tenant rotates its own keys through the tenant API: create the new
+one with `POST /v2/tokens`, switch to it, then revoke the old one (`DELETE /v2/tokens/:id`, or `revoke_api_key` when
+an operator must cut a leaked key off).
+
+The credential routes (`v2/worker/src/ops-tenant-credentials.ts`) require an operator door mark,
+`X-Internal-Ops-Door`: `access` from the Cloudflare Access door (`/ops/v2/...`), or `mcp`, which the ops MCP Worker
+sets only on these tools. The ingress drops every client-sent `x-internal-*` header, and the console-cookie
+`/ops/api/*` proxy never sets one.
 
 ## Transport and implementation
 
