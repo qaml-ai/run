@@ -229,9 +229,9 @@ export class AgentDO extends DurableObject<Env> {
   evalStartRun(runId: string, swarmIds: Record<string, string>): ReturnType<typeof evalStore.startEvalRun> { return evalStore.startEvalRun(agent(this), runId, swarmIds); }
   evalFailRun(runId: string, error: { code: string; message: string }, swarmIds: string[]): ReturnType<typeof evalStore.failEvalRun> { return evalStore.failEvalRun(agent(this), runId, error, swarmIds); }
   evalCancelRun(runId: string): ReturnType<typeof evalStore.cancelEvalRun> { return evalStore.cancelEvalRun(agent(this), runId); }
-  evalGetRun(runId: string, opts: { results: boolean }): ReturnType<typeof evalStore.getEvalRun> { return evalStore.getEvalRun(agent(this), runId, opts); }
+  evalGetRun(runId: string, opts: Parameters<typeof evalStore.getEvalRun>[2]): ReturnType<typeof evalStore.getEvalRun> { return evalStore.getEvalRun(agent(this), runId, opts); }
   evalListRuns(opts: Parameters<typeof evalStore.listEvalRuns>[1]): ReturnType<typeof evalStore.listEvalRuns> { return evalStore.listEvalRuns(agent(this), opts); }
-  evalRunResults(runId: string): ReturnType<typeof evalStore.getEvalRunResults> { return evalStore.getEvalRunResults(agent(this), runId); }
+  evalRunVariantResults(runId: string, variant: string): ReturnType<typeof evalStore.getEvalRunVariantResults> { return evalStore.getEvalRunVariantResults(agent(this), runId, variant); }
   triggerDream(): ReturnType<typeof maintenance.triggerDream> { return maintenance.triggerDream(agent(this)); }
   enqueueDreamJob(spec: Parameters<typeof dreams.enqueueDreamJob>[1]): ReturnType<typeof dreams.enqueueDreamJob> { return dreams.enqueueDreamJob(agent(this), spec); }
   cancelLocalDreamJob(jobId: string): ReturnType<typeof dreams.cancelLocalDreamJob> { return dreams.cancelLocalDreamJob(agent(this), jobId); }

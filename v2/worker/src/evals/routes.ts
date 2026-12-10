@@ -6,7 +6,10 @@
 import type { Context, Hono } from "hono";
 import { getAgentStub } from "../agent/shared.ts";
 import { randomId } from "../crypto.ts";
+import { assertTenantScope } from "../auth.ts";
 import { apiError } from "../lib/error-codes.ts";
+import { redactVerifySpec, restoreVerifySpec } from "../lib/redact.ts";
+import { requestsDefaultModel } from "../starter-credit.ts";
 import { expandModelAlias } from "../model-ids.ts";
 import { modelPriceStatus, warmOpenRouterPrice } from "../pi/models.ts";
 import { createSwarm } from "../swarm/service.ts";
@@ -20,11 +23,16 @@ import {
   EVAL_DEFAULT_CONCURRENCY,
   EVAL_DEFAULT_TRIAL_TIMEOUT_S,
   EVAL_MAX_CONCURRENCY,
+  EVAL_MAX_JUDGEMENTS,
+  EVAL_MAX_TOTAL_TRIALS,
   EVAL_MAX_TRIALS,
+  EVAL_RESULTS_PAGE_MAX,
   EVAL_MAX_VARIANTS,
   type EvalRunInput,
   type EvalSet,
+  type EvalSetInput,
   type EvalVariantConfig,
+  type GraderSpec,
 } from "./types.ts";
 
 type C = Context<{ Bindings: Env }>;
@@ -42,7 +50,7 @@ const JUDGE_BUDGET_SHARE = 0.2;
 
 const VARIANT_CONFIG_KEYS: ReadonlySet<string> = new Set([
   "model", "instructions", "builtins", "builtinTools", "skills", "tools", "mcpServers", "thinkingLevel", "network",
-  "webTools", "sandbox", "instanceType", "keyScope", "language", "browser", "search", "maxSteps",
+  "webTools", "sandbox", "instanceType", "keyScope", "language", "browser", "search",
 ]);
 
 export function evalsStub(env: Env, tenantId: string) {
@@ -113,7 +121,6 @@ function variantConfig(raw: unknown, field: string): EvalVariantConfig {
   if (cfg.instructions !== undefined && typeof cfg.instructions !== "string") {
     throw apiError("invalid_request", `\`${field}.instructions\` must be a string`);
   }
-  if (cfg.maxSteps !== undefined) intField(cfg.maxSteps, `${field}.maxSteps`, 1, 10_000, 1);
   return cfg;
 }
 
@@ -205,6 +212,7 @@ async function resolveVariant(env: Env, tenantId: string, v: NormalizedRunInput[
     tools: state.tools ?? [],
     mcpServers: state.mcpServers ?? [],
     ...(state.network ? { network: state.network } : {}),
+    ...(state.workspace ? { workspace: state.workspace } : {}),
     ...(state.webTools ? { webTools: state.webTools } : {}),
     ...(state.browser ? { browser: state.browser } : {}),
     ...(state.search ? { search: state.search } : {}),
@@ -215,8 +223,9 @@ async function resolveVariant(env: Env, tenantId: string, v: NormalizedRunInput[
 }
 
 /** Every model the run calls must have a price: an unpriced one is refused up front, never counted as $0. */
-async function assertPriced(env: Env, model: string, what: string): Promise<void> {
-  const concrete = expandModelAlias(model, env);
+async function assertPriced(env: Env, model: string, tenantDefault: string, what: string): Promise<void> {
+  // `camelrun/default` runs the account's default model (swarm/child-runner.ts), so that is the one priced here.
+  const concrete = expandModelAlias(requestsDefaultModel(model) ? tenantDefault : model, env);
   await warmOpenRouterPrice(concrete);
   if (modelPriceStatus(concrete) === "unknown") {
     throw apiError(
@@ -236,6 +245,9 @@ function judgeModels(set: EvalSet): string[] {
 
 async function createEvalRun(env: Env, auth: AuthContext, raw: Record<string, unknown>): Promise<Response> {
   const input = normalizeEvalRunInput(raw);
+  // An `agent` variant runs a copy of that agent with its credentials (MCP and tool headers) under new settings: the
+  // same power as editing or forking it, so it needs the scope those need.
+  if (input.variants.some((v) => v.agent)) assertTenantScope(auth, "agent:admin");
   const tenantId = auth.tenantId;
   const evals = evalsStub(env, tenantId);
   const set = await evals.evalGetSet(input.evalSet, input.version);
@@ -250,15 +262,30 @@ async function createEvalRun(env: Env, auth: AuthContext, raw: Record<string, un
   for (const v of input.variants) {
     const cfg = await resolveVariant(env, tenantId, v, defaultModel);
     if (!cfg.model) cfg.model = defaultModel;
-    await assertPriced(env, cfg.model, `Variant '${v.name}'`);
+    await assertPriced(env, cfg.model, defaultModel, `Variant '${v.name}'`);
     configs.push(cfg);
   }
+  const totalTrials = set.cases.length * input.trials * input.variants.length;
+  if (totalTrials > EVAL_MAX_TOTAL_TRIALS) {
+    throw apiError("invalid_request",
+      `This run would be ${totalTrials} trials (cases x trials x variants); one run holds at most ${EVAL_MAX_TOTAL_TRIALS}. Use fewer trials or variants, or split the set.`);
+  }
+  const judgements = set.cases.reduce((n, c) => n + effectiveGraders(set.defaults, c).filter((g) => g.type === "llm").length, 0)
+    * input.trials * input.variants.length;
+  if (judgements > EVAL_MAX_JUDGEMENTS) {
+    throw apiError("invalid_request",
+      `This run would need ${judgements} LLM judgements; one run holds at most ${EVAL_MAX_JUDGEMENTS}. Use fewer trials, variants or llm graders.`);
+  }
   const judges = judgeModels(set);
-  for (const m of judges) await assertPriced(env, m, "Judge");
+  for (const m of judges) await assertPriced(env, m, defaultModel, "Judge");
 
   const nVariants = input.variants.length;
   const trialBudget = judges.length > 0 ? input.maxSpendUsd * (1 - JUDGE_BUDGET_SHARE) : input.maxSpendUsd;
   const variantBudget = trialBudget / nVariants;
+  if (input.trialSpendLimitUsd !== undefined && input.trialSpendLimitUsd > variantBudget) {
+    throw apiError("invalid_request",
+      `\`trialSpendLimitUsd\` ($${input.trialSpendLimitUsd}) is more than a variant's share of the budget ($${round6(variantBudget)}); lower it or raise budget.maxSpendUsd`);
+  }
   const perSwarmConcurrency = Math.max(1, Math.floor(input.maxConcurrency / nVariants));
   const runId = randomId("evr", 10);
   const stored: StoredVariant[] = input.variants.map((v, i) => ({
@@ -266,14 +293,15 @@ async function createEvalRun(env: Env, auth: AuthContext, raw: Record<string, un
   }));
   await evals.evalRegisterRun({
     id: runId, tenantId, evalSet: set.slug, evalSetVersion: set.version, trials: input.trials,
-    maxConcurrency: input.maxConcurrency, maxSpendUsd: input.maxSpendUsd, label: input.label, variants: stored,
+    maxConcurrency: input.maxConcurrency, maxSpendUsd: input.maxSpendUsd, trialTimeoutSeconds: input.trialTimeoutSeconds,
+    label: input.label, variants: stored,
   });
 
   const swarmIds: Record<string, string> = {};
   try {
     for (const [i, v] of input.variants.entries()) {
       const cfg = configs[i]!;
-      const { maxSteps, ...workerCfg } = cfg as SwarmWorkerConfig & { maxSteps?: number };
+      const workerCfg = cfg;
       const items: SwarmItemInput[] = [];
       for (const c of set.cases) {
         const verify = codeVerifySpec(effectiveGraders(set.defaults, c));
@@ -281,7 +309,6 @@ async function createEvalRun(env: Env, auth: AuthContext, raw: Record<string, un
           items.push({
             prompt: c.input.prompt,
             metadata: { evalRunId: runId, variant: v.name, caseId: c.id, trial },
-            ...(maxSteps !== undefined ? { maxSteps } : {}),
             // A `code` grader runs as the trial's verify step; its worker is kept until graded, then deleted.
             ...(verify ? { target: { config: { ...workerCfg, verify } }, keepAgent: true } : {}),
           });
@@ -299,22 +326,57 @@ async function createEvalRun(env: Env, auth: AuthContext, raw: Record<string, un
       });
       swarmIds[v.name] = swarm.id;
     }
+    return Response.json(await evals.evalStartRun(runId, swarmIds), { status: 202 });
   } catch (err) {
     const api = extractApiError(err);
     await evals.evalFailRun(runId, { code: api?.code ?? "eval_run_start_failed", message: api?.message ?? String(err).slice(0, 500) }, Object.values(swarmIds))
       .catch(() => {});
     throw err;
   }
-  const view = await evals.evalStartRun(runId, swarmIds);
-  return Response.json(view, { status: 202 });
+}
+
+function round6(n: number): number {
+  return Math.round(n * 1e6) / 1e6;
+}
+
+/** `code` graders' `env` values are write-only, as a run's `verify.env` is: `"***"` on every read. */
+function redactGraders(graders: GraderSpec[]): GraderSpec[] {
+  return graders.map((g) => (g.type === "code" && g.env ? redactVerifySpec(g) : g));
+}
+
+export function redactEvalSet<T extends Pick<EvalSet, "defaults" | "cases">>(set: T): T {
+  return {
+    ...set,
+    defaults: { ...set.defaults, graders: redactGraders(set.defaults.graders) },
+    cases: set.cases.map((c) => (c.graders ? { ...c, graders: redactGraders(c.graders) } : c)),
+  };
+}
+
+/**
+ * A PUT may send back a set as it was read: `"***"` in a code grader's env keeps the saved value of the same grader
+ * (same case and grader id, same command and cwd), else the PUT fails with `400 redacted_value_unmatched`.
+ */
+export function restoreEvalSetSecrets(input: EvalSetInput, previous: Pick<EvalSet, "defaults" | "cases"> | null): EvalSetInput {
+  const restore = (graders: GraderSpec[], saved: GraderSpec[] | undefined) => graders.map((g) => {
+    if (g.type !== "code" || !g.env) return g;
+    const source = saved?.find((s) => s.type === "code" && s.id === g.id);
+    return restoreVerifySpec(g, source ? [source] : [], { requireSameCommandAndCwd: true });
+  });
+  const savedCases = new Map((previous?.cases ?? []).map((c) => [c.id, c]));
+  return {
+    ...input,
+    defaults: { graders: restore(input.defaults?.graders ?? [], previous?.defaults.graders) },
+    cases: input.cases.map((c) => (c.graders ? { ...c, graders: restore(c.graders, savedCases.get(c.id)?.graders) } : c)),
+  };
 }
 
 export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: TenantRouteFn): void {
   app.put("/v2/evals/sets/:slug", tenantRoute("agent:run", async (c, auth) => {
     const slug = slugParam(c);
-    const input = normalizeEvalSetInput(await readBody(c));
-    const { set, created } = await evalsStub(c.env, auth.tenantId).evalPutSet(slug, input);
-    return c.json(set, created ? 201 : 200);
+    const evals = evalsStub(c.env, auth.tenantId);
+    const input = restoreEvalSetSecrets(normalizeEvalSetInput(await readBody(c)), await evals.evalGetSet(slug));
+    const { set, created } = await evals.evalPutSet(slug, input);
+    return c.json(redactEvalSet(set), created ? 201 : 200);
   }));
 
   app.get("/v2/evals/sets", tenantRoute("agent:read", async (c, auth) =>
@@ -325,7 +387,7 @@ export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: Te
     const version = intQuery(c.req.query("version"), "version", 1, Number.MAX_SAFE_INTEGER);
     const set = await evalsStub(c.env, auth.tenantId).evalGetSet(slug, version);
     if (!set) throw apiError("eval_set_not_found", `Eval set '${slug}'${version !== undefined ? ` version ${version}` : ""} not found`);
-    return c.json(set);
+    return c.json(redactEvalSet(set));
   }));
 
   app.delete("/v2/evals/sets/:slug", tenantRoute("agent:run", async (c, auth) => {
@@ -347,7 +409,11 @@ export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: Te
 
   app.get("/v2/evals/runs/:id", tenantRoute("agent:read", async (c, auth) => {
     const id = c.req.param("id") ?? "";
-    const run = await evalsStub(c.env, auth.tenantId).evalGetRun(id, { results: boolQuery(c.req.query("results"), true) });
+    const limit = intQuery(c.req.query("resultsLimit"), "resultsLimit", 1, EVAL_RESULTS_PAGE_MAX);
+    const cursor = c.req.query("resultsCursor") || undefined;
+    const run = await evalsStub(c.env, auth.tenantId).evalGetRun(id, {
+      results: boolQuery(c.req.query("results"), true), ...(limit ? { limit } : {}), ...(cursor ? { cursor } : {}),
+    });
     if (!run) throw apiError("eval_run_not_found", `Eval run '${id.slice(0, 80)}' not found`);
     return c.json(run);
   }));
@@ -375,17 +441,27 @@ export function registerEvalRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: Te
       throw apiError("invalid_request", "`variants` must list one variant name per run");
     }
     const evals = evalsStub(c.env, auth.tenantId);
-    const [a, b] = await Promise.all((runs as string[]).map((id) => evals.evalGetRun(id, { results: true })));
+    const [a, b] = await Promise.all((runs as string[]).map((id) => evals.evalGetRun(id, { results: false })));
     if (!a) throw apiError("eval_run_not_found", `Eval run '${String(runs[0]).slice(0, 80)}' not found`);
     if (!b) throw apiError("eval_run_not_found", `Eval run '${String(runs[1]).slice(0, 80)}' not found`);
+    for (const r of [a, b]) {
+      if (r.summary.length === 0) throw apiError("eval_comparison_unavailable", `Eval run '${r.id}' is ${r.status}; compare it once it has ended`);
+    }
     if (a.evalSet !== b.evalSet || a.evalSetVersion !== b.evalSetVersion) {
       throw apiError("eval_set_version_mismatch",
         `The runs used different eval sets (${a.evalSet} v${a.evalSetVersion}, ${b.evalSet} v${b.evalSetVersion}); compare runs on the same set version`);
     }
+    const names = (variants as string[] | undefined) ?? [a.summary[0]!.name, b.summary[0]!.name];
+    for (const [i, r] of [a, b].entries()) {
+      if (!r.summary.some((s) => s.name === names[i])) throw apiError("invalid_request", `Eval run '${r.id}' has no variant '${String(names[i]).slice(0, 64)}'`);
+    }
+    if (a.id === b.id && names[0] === names[1]) throw apiError("invalid_request", "Compare two different variants or two different runs");
+    // Only the two compared variants' results, without output excerpts, cross the RPC boundary.
+    const [ra, rb] = await Promise.all([evals.evalRunVariantResults(a.id, names[0]!), evals.evalRunVariantResults(b.id, names[1]!)]);
     const comparison = compareRuns(
-      { id: a.id, summary: a.summary, results: a.results ?? [] },
-      { id: b.id, summary: b.summary, results: b.results ?? [] },
-      variants ? { variantA: (variants as string[])[0], variantB: (variants as string[])[1] } : undefined,
+      { id: a.id, summary: a.summary, results: ra },
+      { id: b.id, summary: b.summary, results: rb },
+      { variantA: names[0]!, variantB: names[1]! },
     );
     return c.json(comparison);
   }));

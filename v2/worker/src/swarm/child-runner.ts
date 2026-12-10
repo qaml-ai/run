@@ -576,7 +576,7 @@ async function resolveOrCreateWorkerAgent(
   });
 
   const childSpendLimit = options?.spendLimitUsd ?? overrides.spendLimitUsd ?? defCfg?.spendLimitUsd;
-  const childVerify = normalizeRunVerify(overrides.verify ?? defCfg?.verify ?? null);
+  const childVerify = normalizeRunVerify(overrides.verify !== undefined ? overrides.verify : (defCfg?.verify ?? null));
 
   await getAgentStub(env, agentId).initAgent({
     id: agentId,

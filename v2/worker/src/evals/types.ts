@@ -161,7 +161,6 @@ export interface EvalVariantConfig {
   language?: string | null;
   browser?: unknown;
   search?: unknown;
-  maxSteps?: number;
 }
 
 export type EvalVariantInput =
@@ -280,6 +279,8 @@ export interface EvalRunView {
   evalSet: string;
   evalSetVersion: number;
   status: EvalRunStatus;
+  /** Set while a cancel is being applied (swarms stopping, finished trials being graded); status follows when done. */
+  cancelling?: boolean;
   partial: boolean;
   label: string | null;
   trials: number;
@@ -289,7 +290,9 @@ export interface EvalRunView {
   variants: Array<{ name: string; agent?: string; model: string | null; swarmId: string | null }>;
   summary: VariantSummary[];
   comparison: EvalComparison | null;
+  /** A page of per-trial results (`?results=false` leaves them out); more with `resultsCursor`. */
   results?: CaseResult[];
+  resultsNextCursor?: string | null;
   error: { code: string; message: string } | null;
   createdAt: number;
   endedAt: number | null;
@@ -314,3 +317,23 @@ export const EVAL_DEFAULT_TRIAL_TIMEOUT_S = 600;
 /** The judge prompt carries at most this much of the agent's answer. */
 export const EVAL_JUDGE_MAX_ANSWER_CHARS = 60_000;
 export const EVAL_OUTPUT_EXCERPT_CHARS = 2_000;
+/**
+ * Trials per run (cases × trials × variants). One swarm holds at most 2,000 items (`SWARM_MAX_ITEMS`), and the whole
+ * run's results are aggregated in one Durable Object: 2,000 rows of a few KiB stay well inside its memory and the
+ * 32 MiB RPC limit. A bigger study is several runs.
+ */
+export const EVAL_MAX_TOTAL_TRIALS = 2_000;
+/** LLM judgements per run (trials × LLM graders), for the same reasons. */
+export const EVAL_MAX_JUDGEMENTS = 2_000;
+/** Judge items per judge swarm: 100 prompts of at most ~60 KiB stay far under the swarm's 16 MiB request cap. */
+export const EVAL_JUDGE_CHUNK_ITEMS = 100;
+/** Per-trial results per page of `GET /v2/evals/runs/:id` (default and max). */
+export const EVAL_RESULTS_PAGE_DEFAULT = 200;
+export const EVAL_RESULTS_PAGE_MAX = 1_000;
+/** Finished runs kept per account; older ones (and their results) are deleted when a run finishes. */
+export const EVAL_MAX_RETAINED_RUNS = 200;
+/** Eval sets per account, and versions kept per set beyond those a retained run uses. */
+export const EVAL_MAX_SETS = 200;
+export const EVAL_MAX_KEPT_VERSIONS = 20;
+/** Consecutive failed ticks before a run is failed (a permanent error fails it at once). */
+export const EVAL_MAX_TICK_FAILURES = 10;

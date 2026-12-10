@@ -242,8 +242,9 @@ function normalizeCase(item: unknown, field: string): EvalCase {
 export function normalizeEvalSetInput(raw: unknown): EvalSetInput {
   const body = object(raw, "body");
   checkKeys(body, "", ["name", "description", "defaults", "cases"]);
-  const name = optionalString(body.name, "name", 200);
-  const description = optionalString(body.description, "description", 2000);
+  // null reads as absent, so a set read back from GET can be PUT as it is.
+  const name = optionalString(body.name ?? undefined, "name", 200);
+  const description = optionalString(body.description ?? undefined, "description", 2000);
   const rawDefaults = body.defaults === undefined ? {} : object(body.defaults, "defaults");
   checkKeys(rawDefaults, "defaults", ["graders"]);
   const defaults = { graders: rawDefaults.graders === undefined ? [] : normalizeGraders(rawDefaults.graders, "defaults.graders") };

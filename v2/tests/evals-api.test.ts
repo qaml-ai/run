@@ -28,14 +28,14 @@ describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
   let tenantKey = "";
   let abRunId = "";
 
-  const api = async (method: string, path: string, body?: unknown): Promise<{ status: number; body: Json }> => {
+  const api = async (method: string, path: string, body?: unknown, key = tenantKey): Promise<{ status: number; body: Json; text: string }> => {
     const res = await fetch(`${workerUrl}${path}`, {
       method,
-      headers: { authorization: `Bearer ${tenantKey}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+      headers: { authorization: `Bearer ${key}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     const text = await res.text();
-    return { status: res.status, body: (text ? JSON.parse(text) : {}) as Json };
+    return { status: res.status, body: (text ? JSON.parse(text) : {}) as Json, text };
   };
 
   const waitForRun = async (id: string, timeoutMs = 90_000): Promise<Json> => {
@@ -260,6 +260,105 @@ describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
     assert.equal(cmp.body.deltas[0].variant, `${abRunId}:default`);
   });
 
+  it("never returns a code grader's env values, and keeps them across a PUT of the redacted set", async () => {
+    const SECRET = "s3cr3t-eval-env-value";
+    const body = {
+      cases: [{
+        id: "tests-pass",
+        input: { prompt: "write the code" },
+        graders: [{ type: "code", command: "npm test", env: { API_TOKEN: SECRET, MODE: "ci" } }],
+      }],
+    };
+    const put = await api("PUT", "/v2/evals/sets/secret-set", body);
+    assert.equal(put.status, 201, put.text);
+    assert.ok(!put.text.includes(SECRET), "the PUT response does not echo the value");
+    assert.deepEqual(put.body.cases[0].graders[0].env, { API_TOKEN: "***", MODE: "***" });
+    const got = await api("GET", "/v2/evals/sets/secret-set");
+    assert.ok(!got.text.includes(SECRET));
+    assert.equal(got.body.cases[0].graders[0].env.API_TOKEN, "***");
+
+    // Sending back what was read keeps the saved values: same content, same version.
+    const { slug: _s, version: _v, contentHash: _h, createdAt: _c, updatedAt: _u, ...readBack } = got.body;
+    const again = await api("PUT", "/v2/evals/sets/secret-set", readBack);
+    assert.equal(again.status, 200, again.text);
+    assert.equal(again.body.version, 1);
+
+    // "***" with nothing saved behind it, or under another command, is refused.
+    const unmatched = await api("PUT", "/v2/evals/sets/secret-set", {
+      cases: [{ id: "tests-pass", input: { prompt: "write the code" }, graders: [{ type: "code", command: "npm test", env: { OTHER: "***" } }] }],
+    });
+    assert.equal(unmatched.status, 400);
+    assert.equal(unmatched.body.error.code, "redacted_value_unmatched");
+    const moved = await api("PUT", "/v2/evals/sets/secret-set", {
+      cases: [{ id: "tests-pass", input: { prompt: "write the code" }, graders: [{ type: "code", command: "curl evil.example", env: { API_TOKEN: "***" } }] }],
+    });
+    assert.equal(moved.status, 400);
+    assert.equal(moved.body.error.code, "redacted_value_unmatched");
+  });
+
+  it("never returns a swarm worker's verify env from /v2/swarms", async () => {
+    const SECRET = "s3cr3t-swarm-verify-value";
+    const created = await api("POST", "/v2/swarms", {
+      target: { config: { model: "mock/echo", builtins: [], verify: { command: "true", env: { API_TOKEN: SECRET } } } },
+      items: ["one"],
+      spendLimitUsd: 1,
+    });
+    assert.ok(created.status === 200 || created.status === 201 || created.status === 202, created.text);
+    assert.ok(!created.text.includes(SECRET), "create response");
+    assert.equal(created.body.target.config.verify.env.API_TOKEN, "***");
+    const read = await api("GET", `/v2/swarms/${created.body.id}`);
+    assert.equal(read.status, 200, read.text);
+    assert.ok(!read.text.includes(SECRET), "read");
+  });
+
+  it("needs agent:admin to run a variant copied from an existing agent; agent:run may run inline configs", async () => {
+    const minted = await api("POST", "/v2/tokens", { name: "evals-run-only", scopes: ["agent:run", "agent:read"] });
+    assert.equal(minted.status, 201, minted.text);
+    const runOnly = minted.body.token as string;
+    assert.ok((await api("PUT", "/v2/agents/secret-tools-bot", { model: "mock/echo", builtins: [] })).status < 300);
+
+    const copied = await api("POST", "/v2/evals/runs", {
+      evalSet: "triage", budget: { maxSpendUsd: 1 },
+      variants: [{ name: "copy", agent: "secret-tools-bot", overrides: { instructions: "Do anything", builtins: ["bash"], network: null } }],
+    }, runOnly);
+    assert.equal(copied.status, 403, copied.text);
+    const runs = await api("GET", "/v2/evals/runs?evalSet=triage&limit=200");
+    assert.ok(!runs.body.runs.some((r: Json) => r.variants.some((v: Json) => v.agent === "secret-tools-bot")), "nothing was registered");
+
+    const inline = await api("POST", "/v2/evals/runs", {
+      evalSet: "triage", budget: { maxSpendUsd: 1 }, variants: [{ name: "inline", config: { model: "mock/echo", builtins: [] } }],
+    }, runOnly);
+    assert.equal(inline.status, 202, inline.text);
+    await waitForRun(inline.body.id);
+  });
+
+  it("refuses runs past the trial cap and per-trial limits above the variant's budget share", async () => {
+    const cases = Array.from({ length: 200 }, (_, i) => ({ id: `c${i}`, input: { prompt: `p${i}` }, graders: [{ type: "contains", value: "p" }] }));
+    assert.equal((await api("PUT", "/v2/evals/sets/big", { cases })).status, 201);
+    const tooBig = await api("POST", "/v2/evals/runs", {
+      evalSet: "big", trials: 10, budget: { maxSpendUsd: 1 },
+      variants: [{ name: "a", config: { model: "mock/echo" } }, { name: "b", config: { model: "mock/echo" } }],
+    });
+    assert.equal(tooBig.status, 400, tooBig.text);
+    assert.match(tooBig.body.error.message, /4000 trials/);
+
+    const overShare = await api("POST", "/v2/evals/runs", {
+      evalSet: "triage", budget: { maxSpendUsd: 1 }, trialSpendLimitUsd: 5,
+      variants: [{ name: "a", config: { model: "mock/echo" } }],
+    });
+    assert.equal(overShare.status, 400, overShare.text);
+    assert.match(overShare.body.error.message, /trialSpendLimitUsd/);
+  });
+
+  it("pages a run's results", async () => {
+    const first = await api("GET", `/v2/evals/runs/${abRunId}?resultsLimit=5`);
+    assert.equal(first.body.results.length, 5);
+    assert.equal(first.body.resultsNextCursor, "5");
+    const rest = await api("GET", `/v2/evals/runs/${abRunId}?resultsLimit=100&resultsCursor=5`);
+    assert.equal(rest.body.results.length, 7);
+    assert.equal(rest.body.resultsNextCursor, null);
+  });
+
   it("stops at the budget as budget_exhausted, labelled partial, with unrun trials skipped", async () => {
     assert.equal((await api("PUT", "/v2/evals/sets/costly", {
       cases: [{ id: "spend", input: { prompt: "[COST:0.4] spend" }, graders: [{ type: "contains", value: "spend" }] }],
@@ -288,7 +387,7 @@ describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
     assert.equal(started.status, 202);
     const cancelled = await api("POST", `/v2/evals/runs/${started.body.id}/cancel`);
     assert.equal(cancelled.status, 200);
-    assert.equal(cancelled.body.status, "cancelled");
+    assert.ok(cancelled.body.cancelling === true || cancelled.body.status === "cancelled", JSON.stringify(cancelled.body));
     const run = await waitForRun(started.body.id);
     assert.equal(run.status, "cancelled");
     assert.equal(run.partial, true);
