@@ -24,14 +24,12 @@ import {
   DELEGATE_DEFAULT_BUDGET_USD,
   DELEGATE_MAX_BUDGET_USD,
   DIFF_MAX_BYTES,
-  formatRunTaskId,
   getPreset,
   gitDiffCommand,
   githubCredentialCandidates,
   isSafeRefName,
   parseGitDiffOutput,
   parseRepoRef,
-  parseTaskId,
   PRESETS,
   readTaskDiff,
   taskBranch,
@@ -164,14 +162,6 @@ describe("repository, agent key, credential lookup, budget, branch, task id", ()
     assert.equal(run.wait, false);
     assert.match(run.prompt, /cloned at \/workspace\/app\)\.\nBranch to create for this task: camelrun\/fix-it-abcd/);
     assert.equal(coderRunInput({ task: "x", repo, branch: "b", budgetUsd: 2.5, preset: CODER_PRESET }).idempotencyKey, undefined);
-  });
-
-  it("round-trips run:<agentKey>:<runId> (keys may hold ':') and refuses other forms", () => {
-    const id = formatRunTaskId("coder-acme--app", "run_abc123");
-    assert.equal(id, "run:coder-acme--app:run_abc123");
-    assert.deepEqual(parseTaskId(id), { kind: "run", agentKey: "coder-acme--app", runId: "run_abc123" });
-    assert.deepEqual(parseTaskId("run:a:b:run_x"), { kind: "run", agentKey: "a:b", runId: "run_x" });
-    for (const bad of ["swarm:sw_1", "run:run_x", "run:a:notarun", "a:run_x"]) assert.throws(() => parseTaskId(bad), errorWith(400, "invalid_request", /taskId/), bad);
   });
 
   it("shows a finished task's PR, branch, summary and cost, ignoring output fields of the wrong shape", () => {

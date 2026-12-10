@@ -12,11 +12,12 @@
  *   requests to github.com and api.github.com, so it never enters the sandbox.
  * - **Agent per repository.** Tasks on one repository reuse one durable agent (`coder-<owner>--<name>`), so its clone
  *   persists in the workspace and later tasks skip the clone. Its tasks run one after another (a second one queues).
- * - **Task handle** `run:<agentKey>:<runId>`: what it points at, nothing stored for it (`parseTaskId`).
+ * - **Task handle** `run:<agentKey>:<runId>` (run-poll.ts `runTaskId`/`parseTaskId`, shared with `task_status`).
  * - **Diff** of a finished task: `git diff <base>...<branch>` in the agent's clone, run in its sandbox as a platform
  *   command (not part of the conversation), capped at `DIFF_MAX_BYTES` with `truncated` and the list of files.
  */
 import { ApiError, type RunRecord } from "../types.ts";
+import { runTaskId } from "../run-poll.ts";
 
 // ---- Presets ----
 
@@ -216,26 +217,6 @@ export function coderRunInput(input: { task: string; repo: RepoRef; branch: stri
   };
 }
 
-// ---- Task handles ----
-
-export interface RunTaskId {
-  kind: "run";
-  agentKey: string;
-  runId: string;
-}
-
-export function formatRunTaskId(agentKey: string, runId: string): string {
-  return `run:${agentKey}:${runId}`;
-}
-
-/** `run:<agentKey>:<runId>` (the agent key may hold `:`; the run id never does). Other forms are a 400. */
-export function parseTaskId(raw: string): RunTaskId {
-  const text = raw.trim();
-  const m = /^run:(.+):(run_[A-Za-z0-9_-]+)$/.exec(text);
-  if (!m) throw new ApiError(400, "invalid_request", `taskId: expected run:<agentKey>:<runId>, as delegate_task returns (got '${text.slice(0, 120)}')`);
-  return { kind: "run", agentKey: m[1]!, runId: m[2]! };
-}
-
 // ---- Diff ----
 
 export const DIFF_MAX_BYTES = 200_000;
@@ -377,7 +358,7 @@ export function codingTaskView(agentKey: string, run: RunLike, extra: { branch?:
   const out = coderOutput(run.output);
   const done = !ACTIVE.has(run.status) && run.status !== "input_required";
   return {
-    taskId: formatRunTaskId(agentKey, run.id),
+    taskId: runTaskId(agentKey, run.id),
     agentKey,
     runId: run.id,
     status: run.status,

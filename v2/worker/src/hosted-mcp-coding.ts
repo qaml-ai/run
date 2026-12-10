@@ -11,6 +11,7 @@ import type { AgentDO } from "./agent-do.ts";
 import { getAgentStub } from "./agent/shared.ts";
 import { startPreparedRun, type RunCredentials } from "./agent-run-start.ts";
 import { assertTenantScope } from "./auth.ts";
+import { MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs, waitSecondsSchema } from "./run-poll.ts";
 import { findCredentials } from "./credentials/native.ts";
 import { normalizeSandboxInput } from "./lib/agent-policy.ts";
 import {
@@ -26,7 +27,6 @@ import {
   getPreset,
   githubCredentialCandidates,
   parseRepoRef,
-  parseTaskId,
   readTaskDiff,
   taskBranch,
 } from "./lib/coding-task.ts";
@@ -47,15 +47,13 @@ import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, typ
 
 type TenantStub = ReturnType<typeof getTenantStub>;
 
-/** A wait inside one tool call: Codex's default tool timeout is 60 s, so no call blocks longer than this. */
-export const MCP_MAX_WAIT_SECONDS = 45;
 /** A diff's default size over MCP: about 15,000 tokens, under clients' default output limits; up to `DIFF_MAX_BYTES`. */
 export const MCP_DIFF_DEFAULT_BYTES = 60_000;
 const POLL_MS = 2_000;
 
 /** The server instructions' line about coding handoff (appended to hosted-mcp.ts's). */
 export const CODING_MCP_INSTRUCTIONS =
-  "- Coding handoff: delegate_task({ repo: \"owner/name\", task, budgetUsd }) has a cloud agent fix it on a branch and open a pull request (the repository's GitHub token must be stored by a person as a credential first; never pass a token to a tool). Poll get_run with the returned agentKey and runId; task_artifacts({ taskId }) returns the diff.";
+  "- Coding handoff: delegate_task({ repo: \"owner/name\", task, budgetUsd }) has a cloud agent fix it on a branch and open a pull request (the repository's GitHub token must be stored by a person as a credential first; never pass a token to a tool). Poll task_status({ taskId, cursor }) until it is done (prUrl, summary, testsPassed in output); task_artifacts({ taskId }) returns the diff.";
 
 const TOKEN_REFUSED =
   "githubRepos entries take url, credential, checkout, branch and mountPath. A GitHub token is never accepted over MCP " +
@@ -138,17 +136,6 @@ interface McpExtraLike {
   signal: AbortSignal;
 }
 
-/** Polls a run until it settles, `seconds` pass, or the call is cancelled; never throws for "still running". */
-export async function waitForRunSettled(stub: Pick<RpcStub<AgentDO>, "getRun">, run: RunRecord, seconds: number, signal: AbortSignal): Promise<RunRecord> {
-  const deadline = Date.now() + Math.min(Math.max(0, seconds), MCP_MAX_WAIT_SECONDS) * 1000;
-  let current = run;
-  while (["queued", "running"].includes(current.status) && Date.now() < deadline && !signal.aborted) {
-    await new Promise((r) => setTimeout(r, Math.min(POLL_MS, Math.max(0, deadline - Date.now()))));
-    current = await stub.getRun(run.id);
-  }
-  return current;
-}
-
 /** The first of `keys` with a stored credential, or null. */
 async function firstStoredCredential(env: Env, tenantId: string, tenantStub: TenantStub, keys: string[]): Promise<string | null> {
   const found = await findCredentials({ env, tenantId, tenant: tenantStub }, keys);
@@ -171,6 +158,8 @@ export interface CodingToolDeps {
   tenantStub: TenantStub;
   publicOrigin: string;
   register: RegisterFn;
+  /** hosted-mcp.ts's capped wait and summary (the same as get_run's: task handle, cursor, where to poll next). */
+  followRun: (stub: RpcStub<AgentDO>, agent: { id: string; key: string }, run: RunRecord, waitMs: number, extra: McpExtraLike) => Promise<Record<string, any>>;
   /** hosted-mcp.ts's upsert (the same as `upsert_agent`). */
   upsertAgent: (args: { key: string } & Record<string, unknown>) => Promise<{ id: string; key: string; model: string }>;
 }
@@ -179,7 +168,7 @@ export function registerCodingTools(d: CodingToolDeps): void {
   const tenantId = d.auth.tenantId;
 
   d.register("delegate_task", "Delegate a coding task",
-    `Hand a coding task on a GitHub repository to a cloud agent, which works on a new branch camelrun/<task>, follows the repository's AGENTS.md/CLAUDE.md, runs its tests, commits, pushes and opens a pull request. Returns at once (or after waitSeconds, at most ${MCP_MAX_WAIT_SECONDS}) with taskId run:<agentKey>:<runId>; poll get_run { agent: agentKey, runId } until done, then read prUrl, summary and testsPassed; task_artifacts { taskId } gives the diff. ` +
+    `Hand a coding task on a GitHub repository to a cloud agent, which works on a new branch camelrun/<task>, follows the repository's AGENTS.md/CLAUDE.md, runs its tests, commits, pushes and opens a pull request. Returns at once (or after waitSeconds, at most ${MAX_WAIT_SECONDS}) with taskId run:<agentKey>:<runId>; poll task_status { taskId, cursor } (or get_run) until done, then read prUrl, summary and testsPassed; task_artifacts { taskId } gives the diff. ` +
     "The repository's GitHub token must already be stored by a person as a credential (PUT /v2/credentials/github-<owner>-<repo>, or github-<owner>, or github; never pass a token here). " +
     `Each repository has one agent (coder-<owner>--<repo>), so its clone is reused and its tasks run one after another. budgetUsd caps this task's spend (default ${DELEGATE_DEFAULT_BUDGET_USD}, at most ${DELEGATE_MAX_BUDGET_USD}).`,
     {
@@ -196,9 +185,9 @@ export function registerCodingTools(d: CodingToolDeps): void {
         .describe("Completion notification: not supported yet (refused); poll get_run, or use account webhooks"),
       requestId: z.string().min(1).max(120).optional()
         .describe("Idempotency key: retrying with the same requestId returns the same task"),
-      wait: z.boolean().optional().describe(`Wait up to ${MCP_MAX_WAIT_SECONDS} s for the task to finish (same as waitSeconds: ${MCP_MAX_WAIT_SECONDS})`),
-      waitSeconds: z.number().int().min(0).max(MCP_MAX_WAIT_SECONDS).optional()
-        .describe(`Seconds to wait for the task to finish before returning (0-${MCP_MAX_WAIT_SECONDS}, default 0); it keeps running either way`),
+      wait: z.boolean().optional().describe(`Wait up to ${MAX_WAIT_SECONDS} s for the task to finish (same as waitSeconds: ${MAX_WAIT_SECONDS})`),
+      waitSeconds: waitSecondsSchema.optional()
+        .describe(`Seconds to wait for the task to finish before returning (0-${MAX_WAIT_SECONDS}, default 0); it keeps running either way`),
     },
     { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     async (args, extra) => {
@@ -219,14 +208,18 @@ export function registerCodingTools(d: CodingToolDeps): void {
       // The same requestId and task name the same branch, so a retry reports the branch the task was given.
       const branch = taskBranch(task, args.requestId);
       const extras = { repo: repo.url, preset: preset.slug, budgetUsd };
-      const finish = async (stub: RpcStub<AgentDO>, first: RunRecord, more: Record<string, unknown>) => {
-        const waitSeconds = args.waitSeconds ?? (args.wait ? MCP_MAX_WAIT_SECONDS : 0);
-        const run = waitSeconds > 0 ? await waitForRunSettled(stub, first, waitSeconds, extra.signal) : first;
-        const view = codingTaskView(key, run, { branch });
-        return {
-          ...view, ...extras, ...more,
-          ...(view.done ? {} : { next: `Poll get_run { agent: "${key}", runId: "${run.id}" } until status is completed, then read output.prUrl; task_artifacts { taskId } gives the diff.` }),
-        };
+      // The wait is Hosted MCP's (run-poll.ts): at most MAX_WAIT_SECONDS, and a run still going is a normal result
+      // with where to poll next (task_status { taskId, cursor }).
+      const finish = async (agentId: string, first: RunRecord, more: Record<string, unknown>) => {
+        const summary = await d.followRun(getAgentStub(d.env, agentId), { id: agentId, key }, first,
+          resolveWaitMs({ wait: args.wait, waitSeconds: args.waitSeconds }, 0), extra);
+        if (summary.status === "cancelled_wait") return { ...summary, ...extras, ...more };
+        const view = codingTaskView(key, {
+          id: String(summary.runId), status: summary.status as RunRecord["status"], text: String(summary.text ?? ""),
+          output: summary.output ?? null, usage: summary.usage as RunRecord["usage"], error: (summary.error ?? null) as RunRecord["error"],
+          filesChanged: (summary.filesChanged ?? []) as string[],
+        }, { branch });
+        return { ...summary, ...view, ...extras, ...more };
       };
 
       const existing = await d.tenantStub.resolveAgent(key);
@@ -237,7 +230,7 @@ export function registerCodingTools(d: CodingToolDeps): void {
           if (extractApiError(err)?.status === 404) return null;
           throw err;
         });
-        if (prior) return finish(existingStub, prior, { retried: true });
+        if (prior) return finish(existing!.id, prior, { retried: true });
       }
 
       const candidates = args.credential ? [args.credential] : githubCredentialCandidates(repo);
@@ -264,9 +257,8 @@ export function registerCodingTools(d: CodingToolDeps): void {
         agentId = agent.id;
         model = agent.model;
       }
-      const stub = getAgentStub(d.env, agentId!);
       const run = await startPreparedRun(d.env, d.ctx, d.runCreds, agentId!, coderRunInput({ task, repo, branch, budgetUsd, preset, ...(args.requestId ? { requestId: args.requestId } : {}) }));
-      return finish(stub, run, { model, credential });
+      return finish(agentId!, run, { model, credential });
     },
     { scope: "agent:admin" });
 
@@ -284,6 +276,7 @@ export function registerCodingTools(d: CodingToolDeps): void {
     { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     async ({ taskId, branch, base, mountPath, maxBytes }) => {
       const id = parseTaskId(taskId);
+      if (id.kind !== "run") throw new ApiError(400, "invalid_task_id", "task_artifacts takes a coding task's run:<agentKey>:<runId>");
       const entry = await d.tenantStub.resolveAgent(id.agentKey);
       if (!entry) throw new ApiError(404, "agent_not_found", `Agent '${id.agentKey}' not found`);
       const diff = await readTaskDiff(getAgentStub(d.env, entry.id), id.runId, {

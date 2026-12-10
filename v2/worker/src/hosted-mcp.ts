@@ -1616,7 +1616,7 @@ function createTenantMcpServer(
     }, { scope: "agent:read" });
 
   // ---- Coding handoff (hosted-mcp-coding.ts) ----
-  registerCodingTools({ env, ctx, auth, runCreds, tenantStub, publicOrigin, register: register as never, upsertAgent });
+  registerCodingTools({ env, ctx, auth, runCreds, tenantStub, publicOrigin, register: register as never, upsertAgent, followRun: followAndSummarizeRun as never });
 
   registerAgent("get_history", "Get agent history",
     "Read an agent's conversation messages (role, text, tool calls, tool results).",

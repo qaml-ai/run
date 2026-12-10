@@ -132,7 +132,7 @@ repository task to the cloud and get a pull request back. Nothing runs on your l
         status: "running", branch: "camelrun/fix-issue-42-…", credential: "github-acme-app", budgetUsd: 1 }
    ```
 
-3. **Check later**: `get_run { agent: "coder-acme--app", runId }` until it is `completed`; its `output` is
+3. **Check later**: `task_status { taskId, cursor }` (or `get_run`) until it is `completed`; its `output` is
    `{ prUrl, branch, summary, testsPassed }`. `task_artifacts { taskId }` returns the diff
    (`git diff <default branch>...<branch>` from the agent's clone): `filesChanged`, the diff capped at 60 KB by
    default (`maxBytes` up to 200 KB) with `truncated`, and the base and head commits. Locally:
