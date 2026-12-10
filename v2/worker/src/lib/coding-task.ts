@@ -258,9 +258,9 @@ export interface TaskDiff {
 /** Reads `gitDiffCommand`'s output; its exit codes become readable errors. */
 export function parseGitDiffOutput(out: { exitCode: number | null; stdout: string; stderr: string }, maxBytes = DIFF_MAX_BYTES): TaskDiff {
   const detail = out.stderr.trim().split("\n").filter(Boolean).slice(-3).join("; ").slice(0, 500);
-  if (out.exitCode === EXIT_NO_CLONE) throw new ApiError(409, "diff_unavailable", `The agent's workspace has no clone of the repository (${detail})`);
-  if (out.exitCode === EXIT_NO_BRANCH) throw new ApiError(404, "diff_unavailable", `The task's branch is not in the agent's clone (${detail}); pass branch if the run reported another one`);
-  if (out.exitCode === EXIT_NO_BASE) throw new ApiError(404, "diff_unavailable", `The diff's base is not in the agent's clone (${detail}); pass base`);
+  if (out.exitCode === EXIT_NO_CLONE) throw new ApiError(409, "diff_no_clone", `The agent's workspace has no clone of the repository (${detail})`);
+  if (out.exitCode === EXIT_NO_BRANCH) throw new ApiError(404, "diff_ref_not_found", `The task's branch is not in the agent's clone (${detail}); pass branch if the run reported another one`);
+  if (out.exitCode === EXIT_NO_BASE) throw new ApiError(404, "diff_ref_not_found", `The diff's base is not in the agent's clone (${detail}); pass base`);
   if (out.exitCode !== 0) throw new ApiError(502, "diff_failed", `git diff failed (exit ${out.exitCode ?? "none"})${detail ? `: ${detail}` : ""}`);
   const at = out.stdout.indexOf(`\n${DIFF_MARKER}\n`);
   if (at < 0) throw new ApiError(502, "diff_failed", "git diff printed no result");
@@ -340,7 +340,7 @@ export async function readTaskDiff(
     throw new ApiError(409, "task_running", `The task is ${run.status}; its diff is available once it settles`);
   }
   const branch = opts.branch ?? coderOutput(run.output).branch;
-  if (!branch) throw new ApiError(404, "diff_unavailable", "The run reported no branch (its output has none); pass branch");
+  if (!branch) throw new ApiError(404, "diff_ref_not_found", "The run reported no branch (its output has none); pass branch");
   const repos = (await stub.getState()).githubRepos ?? [];
   const repo = opts.mountPath !== undefined ? repos.find((r) => r.mountPath === opts.mountPath) : repos.length === 1 ? repos[0] : undefined;
   if (!repo) {

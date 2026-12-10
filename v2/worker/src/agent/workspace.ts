@@ -236,7 +236,7 @@ export async function workspaceGitDiff(t: Agent, input: { mountPath: string; bra
   if (t.destroying) throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
   const cfg = t.requireConfig();
   if (!(cfg.githubRepos ?? []).some((r) => r.mountPath === input.mountPath)) {
-    throw new ApiError(404, "diff_unavailable", `The agent has no GitHub repository at ${String(input.mountPath).slice(0, 200)}`);
+    throw new ApiError(404, "diff_no_repository", `The agent has no GitHub repository at ${String(input.mountPath).slice(0, 200)}`);
   }
   const command = gitDiffCommand(input);
   const out = await trackAuxiliaryWork(t, () => t.ensurePiEngine().executeSetupCommand(command, 120));

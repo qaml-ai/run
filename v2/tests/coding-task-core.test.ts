@@ -217,15 +217,15 @@ describe("diff", () => {
       git(clone, "checkout", "-q", "main");
       git(clone, "branch", "-qD", "camelrun/fix-1234");
       assert.equal(parseGitDiffOutput(run(DIFF_MAX_BYTES)).files.length, 3);
-      assert.throws(() => parseGitDiffOutput(run(DIFF_MAX_BYTES, "camelrun/missing")), errorWith(404, "diff_unavailable", /not found/));
+      assert.throws(() => parseGitDiffOutput(run(DIFF_MAX_BYTES, "camelrun/missing")), errorWith(404, "diff_ref_not_found", /not found/));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it("turns exit codes into readable errors", () => {
-    assert.throws(() => parseGitDiffOutput({ exitCode: 20, stdout: "", stderr: "no git clone at /workspace/app" }), errorWith(409, "diff_unavailable", /no clone/));
-    assert.throws(() => parseGitDiffOutput({ exitCode: 22, stdout: "", stderr: "base x not found" }), errorWith(404, "diff_unavailable", /pass base/));
+    assert.throws(() => parseGitDiffOutput({ exitCode: 20, stdout: "", stderr: "no git clone at /workspace/app" }), errorWith(409, "diff_no_clone", /no clone/));
+    assert.throws(() => parseGitDiffOutput({ exitCode: 22, stdout: "", stderr: "base x not found" }), errorWith(404, "diff_ref_not_found", /pass base/));
     assert.throws(() => parseGitDiffOutput({ exitCode: 128, stdout: "", stderr: "fatal" }), errorWith(502, "diff_failed", /fatal/));
   });
 
@@ -245,7 +245,7 @@ describe("diff", () => {
     assert.equal(out.diff, "+x\n");
     assert.equal(out.repo, "https://github.com/acme/app");
     await assert.rejects(readTaskDiff(stub({ status: "running" }), "run_1"), errorWith(409, "task_running"));
-    await assert.rejects(readTaskDiff(stub({ output: { summary: "no branch" } }), "run_1"), errorWith(404, "diff_unavailable", /pass branch/));
+    await assert.rejects(readTaskDiff(stub({ output: { summary: "no branch" } }), "run_1"), errorWith(404, "diff_ref_not_found", /pass branch/));
     await assert.rejects(readTaskDiff(stub({}, [{ mountPath: "/workspace/a", url: "u" }, { mountPath: "/workspace/b", url: "v" }]), "run_1", { branch: "main" }), /mountPath/);
     const old = { ...stub({}), workspaceGitDiff: async () => { throw new Error("The RPC receiver does not implement the method \"workspaceGitDiff\"."); } };
     await assert.rejects(readTaskDiff(old, "run_1", { branch: "main" }), errorWith(503, "diff_unavailable"));
