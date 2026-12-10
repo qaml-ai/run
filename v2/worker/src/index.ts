@@ -43,7 +43,7 @@ import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { readRunArtifact } from "./lib/run-artifacts.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
-import { normalizeApprovalRequired, normalizeAsyncToolsConfig, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, normalizeSandboxInput, resolveAgentPolicy } from "./lib/agent-policy.ts";
+import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, normalizeSandboxInput, resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerSwarmRoutes } from "./swarm/routes.ts";
 import { registerWorkflowRoutes } from "./workflow-routes.ts";
@@ -1772,8 +1772,6 @@ export async function upsertKeyedAgent(
   if (normalizedInputCompactOnIdle !== undefined) {
     input.compactOnIdle = normalizedInputCompactOnIdle;
   }
-  // Strict before anything is written: an unknown key or a non-boolean `enabled` is a 400 (lib/agent-policy.ts).
-  if (input.asyncTools !== undefined) normalizeAsyncToolsConfig(input.asyncTools);
   const identity = input.toolIdentity;
   assertValidToolIdentity(identity);
   const candidateAgentId = opts.candidateAgentId ?? randomId("agt", 8);
@@ -2052,7 +2050,6 @@ export async function upsertKeyedAgent(
         ...((input.history !== undefined ? input.history : defCfg?.history) !== undefined
           ? { history: (input.history !== undefined ? input.history : defCfg?.history)! }
           : {}),
-        ...(input.asyncTools !== undefined ? { asyncTools: input.asyncTools } : {}),
         browser:
           input.browser !== undefined
             ? input.browser
@@ -2191,8 +2188,6 @@ export async function upsertKeyedAgent(
         ...(initResult.config.vmPrewarm ? { prewarm: initResult.config.vmPrewarm } : {}),
       },
       ...(sandboxStatus ? { sandboxStatus } : {}),
-      // Only when on (an agent with it off answers as before).
-      ...(initResult.config.asyncTools?.enabled ? { asyncTools: { enabled: true } } : {}),
       ...(initResult.run ? { run: publicRunRecord(initResult.run) } : {}),
     },
     status: initResult.run?.status === "queued" && initResult.run.queuedAt !== undefined

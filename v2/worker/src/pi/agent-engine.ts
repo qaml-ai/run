@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createRegistry, Harness, ROOT_CONVERSATION_ID, type Conversation, type EntryId, type EntryRecord, type Registry } from "@earendil-works/pi-durable";
+import { createRegistry, Harness, type Conversation, type EntryId, type EntryRecord, type Registry } from "@earendil-works/pi-durable";
 import type { BrowserSessionManager } from "../browser-session/engine.ts";
 import { randomId } from "../crypto.ts";
 import type { SkillRecord } from "../skills.ts";
@@ -174,47 +174,6 @@ export class PiAgentEngine {
   hasActiveRunningTurn(): boolean { return runTracker.hasActiveRunningTurn(engine(this)); }
   getActiveRunOverlay(runId: string): ReturnType<typeof runTracker.getActiveRunOverlay> { return runTracker.getActiveRunOverlay(engine(this), runId); }
   steerActiveRun(prompt: string, steerRunId: string, actor?: string): Promise<void> { return runTracker.steerActiveRun(engine(this), prompt, steerRunId, actor); }
-  /**
-   * Where pi has the submission with this operation id: `placed` once its input is in the transcript (placed, answered,
-   * or ended after it was placed), `withdrawn` when it ended without ever being placed. Null: pi has no such submission.
-   */
-  async piSubmission(operationId: string): Promise<{ placed: boolean; withdrawn: boolean } | null> {
-    await this.ensureStarted();
-    const storage = await this.harness.storage();
-    const sub = await storage.submissionByRequest(ROOT_CONVERSATION_ID, operationId, BG);
-    if (!sub) return null;
-    const placed = (sub as { entry?: unknown }).entry !== undefined;
-    return { placed, withdrawn: !placed && sub.status === "unanswered" };
-  }
-  /**
-   * The tool call `callId` of the run that is open now (running or waiting on an input), when the model made it in
-   * that run: its run id and tool name. Reads the run's own entries, newest first, and stops at the first match.
-   */
-  async findOpenRunToolCall(callId: string): Promise<{ runId: string; toolName: string } | null> {
-    const tracker = runTracker.getOrRehydrateActiveTracker(engine(this));
-    if (!tracker || tracker.settled || tracker.baselineEntryId === null) return null;
-    await this.ensureStarted();
-    const conv = await history.getRootConversation(engine(this));
-    if (!conv) return null;
-    let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
-    do {
-      // A page, not a cap: the scan goes on to the run's first entry. 32 keeps one page's entries (with their model
-      // messages) small in the object's memory; the call is nearly always in the newest page.
-      const page = await conv.entries({ order: "descending", minEntryId: (tracker.baselineEntryId + 1) as EntryId }, 32, cursor, BG);
-      for (const entry of page.items) {
-        const msg = entry.model?.[0];
-        // Newest first: a call's result comes after it, so a call seen with a result has finished (denied, failed,
-        // answered or run): it takes no early answer.
-        if (msg?.role === "toolResult" && (msg as { toolCallId?: unknown }).toolCallId === callId) return null;
-        if (!msg || msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
-        for (const block of msg.content) {
-          if (block.type === "toolCall" && block.id === callId) return { runId: tracker.runId, toolName: block.name };
-        }
-      }
-      cursor = page.next;
-    } while (cursor);
-    return null;
-  }
   hasActiveSettlementWork(): boolean { return runTracker.hasActiveSettlementWork(engine(this)); }
   waitForActiveSettlement(): Promise<void> { return runTracker.waitForActiveSettlement(engine(this)); }
   dispose(): Promise<void> { return models.dispose(engine(this)); }

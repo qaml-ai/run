@@ -1,7 +1,5 @@
 // AgentDO history: import, reads, compaction, reset and fork.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
-import { asyncCallsExist } from "./async-tools.ts";
-import { closeForReset } from "../pi/async-tool-calls.ts";
 import type { Agent } from "./context.ts";
 import { CamelFsClient } from "../camelfs.ts";
 import { mintAgentToken, randomId, sealSecret, vaultKeys } from "../crypto.ts";
@@ -268,10 +266,7 @@ export async function resetContext(t: Agent, body?: {
     keepLast?: number;
   }): Promise<{ ok: true; upToSeq: number; summary: string }> {
   t.ensureSql();
-  const res = await t.ensurePiEngine().resetContext(body);
-  // The async tool calls leave the model's context with it: nothing about them is delivered afterwards.
-  if (asyncCallsExist(t)) closeForReset(t.ctx.storage.sql);
-  return res;
+  return t.ensurePiEngine().resetContext(body);
 }
 
 export async function forkAgent(t: Agent, body?: {

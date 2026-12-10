@@ -560,12 +560,6 @@ export interface AgentConfig {
   dreaming: DreamingConfig;
   /** Absent: the history tools are on. `{ enabled: false }` turns them (and the index) off. */
   history?: HistoryConfig;
-  /**
-   * `{ enabled: true }`: client custom tools (`client: true`) run asynchronously (pi/async-tool-calls.ts). The call
-   * answers at once that it is running, and the client's result reaches the model later as a message. Absent: off.
-   * Only stored when on.
-   */
-  asyncTools?: { enabled: boolean };
   /** Where the browser tools run: Cloudflare Browser Run (default; `engine` picks the default engine) or the account's own `cdp` browser. */
   browser?: BrowserConfig;
   /** Which provider web_search uses (default: WEB_SEARCH_DEFAULT_PROVIDER, else cloudflare-ceramic), and an opt-in fallback list. */
@@ -676,8 +670,6 @@ export interface AgentUpsertInput {
   dreaming?: Partial<DreamingConfig>;
   /** `{ enabled: false }` opts the agent out of the history tools; `{ enabled: true }` or `null` is the default (on). */
   history?: { enabled?: boolean } | null;
-  /** `{ enabled: true }` makes client custom tools async (see `AgentConfig.asyncTools`); `{ enabled: false }` or `null` turns it off. */
-  asyncTools?: { enabled: boolean } | null;
   /** `{ provider: "cloudflare", engine?: "kitesurf" | "chromium" }` or `{ provider: "cdp" }`; `null` clears it. */
   browser?: BrowserConfig | null;
   /** `{ provider?, fallback? }` for web_search; `null` clears it. */
