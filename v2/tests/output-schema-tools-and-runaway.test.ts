@@ -102,6 +102,47 @@ function errorCodeOf(error: unknown): string | undefined {
   return error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : undefined;
 }
 
+/**
+ * Streams SSE chunks to a client that is expected to abort mid-stream (the runaway-output guard), coupled to the
+ * client instead of a wall clock: it writes until `gateChars` content chars have gone out, then writes nothing more
+ * until the client closes the connection. A guard that trips before `gateChars` were consumed therefore always closes
+ * the stream with the stub parked at the gate, however far the consumer lags behind the socket on a loaded runner.
+ * Only if no close arrives within `holdMs` (the guard did not abort upstream) does it send the rest and end the
+ * stream, so a broken guard fails the test's assertions instead of hanging it.
+ */
+async function streamUntilClientAborts(
+  res: ServerResponse,
+  chunks: Iterable<{ sse: string; chars: number }>,
+  final: string,
+  { gateChars, holdMs = 30_000 }: { gateChars: number; holdMs?: number },
+): Promise<{ streamedChars: number; clientAborted: boolean }> {
+  res.writeHead(200, { "Content-Type": "text/event-stream" });
+  let isClosed = false;
+  const closed = new Promise<void>((resolve) =>
+    res.once("close", () => {
+      isClosed = true;
+      resolve();
+    }),
+  );
+  let streamedChars = 0;
+  let gated = false;
+  for (const chunk of chunks) {
+    if (isClosed) break;
+    if (!gated && streamedChars >= gateChars) {
+      gated = true;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([closed, new Promise<void>((r) => (timer = setTimeout(r, holdMs)))]);
+      clearTimeout(timer);
+      if (isClosed) break;
+    }
+    streamedChars += chunk.chars;
+    res.write(chunk.sse);
+  }
+  const clientAborted = isClosed && !res.writableEnded;
+  if (!isClosed) res.end(final);
+  return { streamedChars, clientAborted };
+}
+
 describe("unit: provider-agnostic outputSchema withholding & runaway-output guard", () => {
   const schema = {
     type: "object",
@@ -569,36 +610,34 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
 
   it("runaway-output guard aborts a repeated-output loop mid-stream without burning 99k tokens or retrying", async () => {
     capturedRequests.length = 0;
-    let streamedChars = 0;
+    let upstreamDone: ReturnType<typeof streamUntilClientAborts> | undefined;
     const camel = await newClient("runaway-repeat");
     try {
       activeHandler = async (_body, res) => {
-        res.writeHead(200, { "Content-Type": "text/event-stream" });
         const phrase = "Wait, let me double check the JSON schema format again. ";
-        let closed = false;
-        res.on("close", () => {
-          closed = true;
-        });
-        for (let i = 0; i < 4000; i++) {
-          if (closed || res.writableEnded || res.destroyed) break;
-          streamedChars += phrase.length;
-          res.write(
-            sseChunk({
-              id: "chatcmpl-loop",
-              choices: [{ index: 0, delta: { role: i === 0 ? "assistant" : undefined, reasoning_content: phrase }, finish_reason: null }],
-            }),
-          );
-          if (i % 8 === 7) await sleep(2);
+        function* loop() {
+          for (let i = 0; i < 4000; i++) {
+            yield {
+              chars: phrase.length,
+              sse: sseChunk({
+                id: "chatcmpl-loop",
+                choices: [{ index: 0, delta: { role: i === 0 ? "assistant" : undefined, reasoning_content: phrase }, finish_reason: null }],
+              }),
+            };
+          }
         }
-        if (!closed && !res.writableEnded && !res.destroyed) {
-          res.end(
-            sseChunk({
-              id: "chatcmpl-loop",
-              choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }],
-              usage: { prompt_tokens: 100, completion_tokens: 99_000 },
-            }) + "data: [DONE]\n\n",
-          );
-        }
+        // The guard trips by ~3.6k chars (6 repeats spanning >= 3,072 chars, checked every 512); stop at 3x that.
+        upstreamDone = streamUntilClientAborts(
+          res,
+          loop(),
+          sseChunk({
+            id: "chatcmpl-loop",
+            choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 100, completion_tokens: 99_000 },
+          }) + "data: [DONE]\n\n",
+          { gateChars: 12_000 },
+        );
+        await upstreamDone;
       };
 
       const agent = await camel.agents.upsert("runaway-repeat-agent", {
@@ -606,13 +645,15 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
         builtins: [],
       });
       const run = await agent.run("Trigger repeated output loop", { throwOnError: false });
+      // The stub resolves once the client closes the stream (or, if the guard never aborts upstream, after its hold).
+      const upstream = await upstreamDone;
 
       assert.equal(run.status, "failed", `expected failed runaway run, got: ${JSON.stringify(run)}`);
       assert.equal(errorCodeOf(run.error), "runaway_output", JSON.stringify(run.error));
       assert.equal(capturedRequests.length, 1, "runaway_output must not trigger transient provider retries");
       assert.ok(
-        streamedChars < 30_000,
-        `expected upstream stream abort well before full loop (streamedChars=${streamedChars})`,
+        upstream?.clientAborted,
+        `expected the guard to abort the upstream stream mid-loop (upstream=${JSON.stringify(upstream)})`,
       );
       assert.ok(
         (run.usage.outputTokens ?? 0) < 10_000,
@@ -706,7 +747,7 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
 
   it("runaway-output guard allows large non-repeating output within model maxTokens and enforces explicit/catalog maxTokens cap", async () => {
     capturedRequests.length = 0;
-    let streamedChars = 0;
+    let upstreamDone: ReturnType<typeof streamUntilClientAborts> | undefined;
     const camel = await newClient("runaway-cap");
     try {
       // Configure a BYOK model with an explicit small maxTokens (2048) to verify the guard enforces catalog/explicit
@@ -720,33 +761,31 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
       } as Parameters<typeof camel.providers.set>[1]);
 
       activeHandler = async (_body, res) => {
-        res.writeHead(200, { "Content-Type": "text/event-stream" });
-        let closed = false;
-        res.on("close", () => {
-          closed = true;
-        });
-        // Stream ~40k chars (~10k tokens) of distinct non-repeating lines — well past the model's 2048 maxTokens.
-        for (let i = 0; i < 1000; i++) {
-          if (closed || res.writableEnded || res.destroyed) break;
-          const line = `unique-item-${String(i).padStart(6, "0")}-val-${(i * 2654435761) >>> 0}\n`;
-          streamedChars += line.length;
-          res.write(
-            sseChunk({
-              id: "chatcmpl-huge",
-              choices: [{ index: 0, delta: { role: i === 0 ? "assistant" : undefined, content: line }, finish_reason: null }],
-            }),
-          );
-          if (i % 10 === 9) await sleep(2);
+        // Up to ~40k chars (~10k tokens) of distinct non-repeating lines — well past the model's 2048 maxTokens.
+        function* lines() {
+          for (let i = 0; i < 1000; i++) {
+            const line = `unique-item-${String(i).padStart(6, "0")}-val-${(i * 2654435761) >>> 0}\n`;
+            yield {
+              chars: line.length,
+              sse: sseChunk({
+                id: "chatcmpl-huge",
+                choices: [{ index: 0, delta: { role: i === 0 ? "assistant" : undefined, content: line }, finish_reason: null }],
+              }),
+            };
+          }
         }
-        if (!closed && !res.writableEnded && !res.destroyed) {
-          res.end(
-            sseChunk({
-              id: "chatcmpl-huge",
-              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-              usage: { prompt_tokens: 100, completion_tokens: 10_000 },
-            }) + "data: [DONE]\n\n",
-          );
-        }
+        // The guard trips past 2048 tokens (~8.2k chars at 4 chars/token); stop at 2x that and wait for the abort.
+        upstreamDone = streamUntilClientAborts(
+          res,
+          lines(),
+          sseChunk({
+            id: "chatcmpl-huge",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+            usage: { prompt_tokens: 100, completion_tokens: 10_000 },
+          }) + "data: [DONE]\n\n",
+          { gateChars: 16_384 },
+        );
+        await upstreamDone;
       };
 
       const agent = await camel.agents.upsert("runaway-cap-agent", {
@@ -754,13 +793,21 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
         builtins: [],
       });
       const run = await agent.run("Trigger output past model maxTokens", { throwOnError: false });
+      const upstream = await upstreamDone;
 
       assert.equal(run.status, "failed", `expected failed runaway run, got: ${JSON.stringify(run)}`);
       assert.equal(errorCodeOf(run.error), "runaway_output", JSON.stringify(run.error));
       assert.equal(capturedRequests.length, 1, "runaway_output must not trigger transient provider retries");
       assert.ok(
-        streamedChars < 25_000,
-        `expected upstream stream abort near model maxTokens=2048 (streamedChars=${streamedChars})`,
+        upstream?.clientAborted,
+        `expected the guard to abort the upstream stream near model maxTokens=2048 (upstream=${JSON.stringify(upstream)})`,
+      );
+      // The guard counts what it consumed, not what the stub wrote: it trips on the first ~40-char line that takes the
+      // estimate past 2048 tokens, so the billed estimate lands within one line of the cap whatever the timing.
+      const outputTokens = run.usage.outputTokens ?? 0;
+      assert.ok(
+        outputTokens > 2048 && outputTokens <= 2048 + 16,
+        `expected the guard to stop within one line of maxTokens=2048, got outputTokens=${outputTokens}`,
       );
     } finally {
       await camel.close();
