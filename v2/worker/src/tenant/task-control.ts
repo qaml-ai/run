@@ -53,24 +53,28 @@ export interface ActiveWork {
   agents: Array<{ id: string; key: string | null }>;
   /** Swarms still running. */
   swarmIds: string[];
-  /** More agents or swarms than one call stops: call again. */
+  /** More agents or swarms than one call stops: call again (with `agentCursor` for the agents). */
   more: boolean;
+  /** The last agent listed: pass it back so the next call starts after it, whether or not its leases are gone yet. */
+  agentCursor: string | null;
 }
 
 /** This tenant's running and queued work, for `cancelAllTasks`. Reads only this tenant's tables. */
-export async function listActiveWork(t: Tenant): Promise<ActiveWork> {
+export async function listActiveWork(t: Tenant, opts: { afterAgentId?: string } = {}): Promise<ActiveWork> {
   requireProfile(t);
   const sql = t.ctx.storage.sql;
   const now = Date.now();
   pruneExpiredLeases(t, now);
   ensureAdmissionQueueSchema(sql);
   const agentRows = sql.exec<{ id: string; key: string | null }>(
+    // Stateless runs (POST /v2/runs) lease as srun_*: no agent to stop, and they end on their own.
     `SELECT w.agent_id AS id, a.agent_key AS key FROM (
-       SELECT agent_id FROM active_leases WHERE expires_at > ?1
+       SELECT agent_id FROM active_leases WHERE expires_at > ?1 AND substr(agent_id, 1, 5) != 'srun_'
        UNION SELECT agent_id FROM admission_queue WHERE state = 'queued'
      ) w LEFT JOIN agents_index a ON a.id = w.agent_id
+     WHERE w.agent_id > ?3
      ORDER BY w.agent_id LIMIT ?2`,
-    now, CANCEL_ALL_MAX_AGENTS + 1,
+    now, CANCEL_ALL_MAX_AGENTS + 1, opts.afterAgentId ?? "",
   ).toArray();
   const hasSwarms = sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'swarms_index'").toArray().length > 0;
   const swarmRows = hasSwarms
@@ -78,8 +82,10 @@ export async function listActiveWork(t: Tenant): Promise<ActiveWork> {
         "SELECT id FROM swarms_index WHERE status = 'running' ORDER BY created_at LIMIT ?1", CANCEL_ALL_MAX_SWARMS + 1,
       ).toArray()
     : [];
+  const agents = agentRows.slice(0, CANCEL_ALL_MAX_AGENTS).map((r) => ({ id: r.id, key: r.key ?? null }));
   return {
-    agents: agentRows.slice(0, CANCEL_ALL_MAX_AGENTS).map((r) => ({ id: r.id, key: r.key ?? null })),
+    agents,
+    agentCursor: agentRows.length > CANCEL_ALL_MAX_AGENTS ? agents[agents.length - 1]!.id : null,
     swarmIds: swarmRows.slice(0, CANCEL_ALL_MAX_SWARMS).map((r) => r.id),
     more: agentRows.length > CANCEL_ALL_MAX_AGENTS || swarmRows.length > CANCEL_ALL_MAX_SWARMS,
   };

@@ -8,7 +8,7 @@ import type { ChannelRunEvent } from "../channels/types.ts";
 import type { CmaWebhookEvent } from "../compat/anthropic/webhook-events.ts";
 import { ApiError, extractApiError, type AgentConfig, type QueueMessagePayload } from "../types.ts";
 import { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverTaskNotifyMessage, deliverWebhookMessage, WebhookRetryableError } from "../webhooks.ts";
-import { runNotifyEventType, runNotifyPayload, taskNotifyMessage } from "../lib/task-notify.ts";
+import { runNotifyEventId, runNotifyEventType, runNotifyPayload, taskNotifyMessage } from "../lib/task-notify.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { retry } from "../lib/reliable.ts";
 import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
@@ -437,7 +437,7 @@ export function queueRunTaskNotify(t: Agent, runId: string, type: string, data: 
   if (!cfg) return false;
   for (const row of rows) {
     const payload = runNotifyPayload({ agentId: cfg.id, agentKey: cfg.key, runId: row.run_id, eventType, data });
-    const message = taskNotifyMessage(cfg.tenantId, row.url, eventType, `evt_task_${row.run_id}_${eventType.slice(5)}`, payload);
+    const message = taskNotifyMessage(cfg.tenantId, row.url, eventType, runNotifyEventId(row.run_id, eventType, data), payload);
     sql.exec(
       "INSERT OR IGNORE INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
       message.eventId, JSON.stringify(message), message.createdAt,
@@ -554,15 +554,23 @@ export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () 
         await deliverWebhookMessage(t.env, message, required === 1, attempt);
       }
     },
-    onFailure: ({ id, attempts, required }, attempt, error) => {
+    onFailure: ({ id, attempts, required, message_json }, attempt, error) => {
       const delivery = { id, attempt, code: extractApiError(error)?.code };
       // required: 1 retries any non-2xx without a cap; 2 (server_errors) retries 5xx/429/transport without a cap
       // (its other 4xx were final in deliverWebhookMessage); 0 retries 5xx/429/transport up to the cap.
       if (required === 0 && attempt >= APP_WEBHOOK_MAX_ATTEMPTS) {
         console.error({ message: "Outbound delivery dropped after retries", ...delivery });
         const cfg = t.readConfigOrNull();
+        // A Swarm DO has no agent config: the message names its tenant.
+        const messageTenant = (() => {
+          try {
+            return (JSON.parse(message_json) as { tenantId?: unknown }).tenantId;
+          } catch {
+            return undefined;
+          }
+        })();
         recordCriticalSignal(t.env.ANALYTICS, "outbound_delivery_dropped", {
-          tenantId: cfg?.tenantId ?? "",
+          tenantId: cfg?.tenantId ?? (typeof messageTenant === "string" ? messageTenant : ""),
           agentId: cfg?.id ?? "",
           detail: `app delivery ${id} after ${delivery.attempt} attempts${delivery.code ? `: ${delivery.code}` : ""}`,
         });

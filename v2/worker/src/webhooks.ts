@@ -411,9 +411,12 @@ export async function deliverTaskNotifyMessage(env: Env, item: TaskNotifyMessage
       console.warn({ message: "Task notification refused; not retried", ...log, reason: sent.delivery.error });
       return;
     }
-    throw sent.error;
+    // Not the fetch error itself: a runtime error message can embed the URL, and a notify URL can hold a token.
+    throw new WebhookRetryableError(`Task notification ${item.eventId} failed: ${sent.delivery.error ?? "network"}`, 0);
   }
   const res = sent.response;
+  // The body is never read: release the connection.
+  await res.body?.cancel().catch(() => {});
   if (res.ok) return;
   if (res.status < 500 && res.status !== 429) {
     console.warn({ message: "Task notification refused by its receiver; not retried", ...log, status: res.status });

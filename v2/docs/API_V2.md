@@ -1034,12 +1034,15 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     one `task.<status>` event with the same `data` to that URL (see "Task notifications").
   - Hosted MCP's `fan_out` is this route with MCP defaults (concurrency 10, a $5 budget, at most 250 items, the
     `camelrun/research` worker preset); `task_status`, `task_result`, `task_item` and `task_cancel` read and stop swarms
-    by `swarm:<id>` (`docs/guides/mcp-server.md`).
+    by `swarm:<id>` (`docs/guides/swarms-from-mcp.md`). A connected app (OAuth) cannot run workers from a definition
+    that attaches credentials (`403`), as with `upsert_agent`.
 - `POST /v2/cancel-all` with `{ "confirm": true }` (scope `agent:run`): the account's kill switch. Cancels every
   running swarm, then aborts every agent that has a run holding a busy slot or waiting in the admission queue (its
   running and queued runs). Runs paused on `input_required`, schedules and voice calls are left alone. At most 100
-  swarms and 400 agents per call. Returns `{ swarmsCancelled: [ids], agentsStopped: [{ id, key, cancelledRunIds }],
-  runsCancelled, failures: [{ kind, id, code }], more }`; `more: true` means call again. Without `confirm: true`:
+  swarms and 400 agents per call (stateless runs are not agents and end on their own). Returns `{ swarmsCancelled:
+  [ids], agentsStopped: [{ id, key, cancelledRunIds }], runsCancelled, failures: [{ kind, id, code }], more, cursor }`;
+  `more: true` means call again with `{ "confirm": true, "cursor": <cursor> }`, which continues after the agents
+  already reached. Without `confirm: true`:
   `400 confirmation_required`, nothing stopped. Hosted MCP's `cancel_all` is the same.
   - Agents with `builtins: ["swarm"]` get `map_agents`, `run_agents`, and `get_swarm_result` (up to 250 items synchronously, capped at 24,000 chars per tool response, self-targeting refused).
 - `POST /v2/agents/:idOrKey/dream`: triggers an immediate or scheduled memory-consolidation pass writing `/workspace/MEMORY.md`.
@@ -1160,15 +1163,18 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   as account webhooks, signed with the account's **task notification secret**. Types: `task.completed`,
   `task.failed`, `task.cancelled` (a run or swarm settled) and `task.input_required` (a run paused for an answer; not
   terminal, it can come again). `data.taskId` is the handle (`run:<agentKey>:<runId>` or `swarm:<id>`); a run's `data`
-  adds `agentKey`, `runId`, `text` (at most 2,000 characters), `output` and `error`; a swarm's is the `swarm.*` data
-  above. The envelope `id` is stable per task and type (`evt_task_<runId or swarmId>_<status>`): count it once. Sent
+  adds `agentKey`, `runId`, `text` (at most 2,000 characters), `output` (left out above 8,000 JSON characters, with
+  `outputTruncated: true`), `error`, and for `task.input_required` `input: { inputId, kind, prompt }`; a swarm's is
+  the `swarm.*` data above. The envelope `id` is stable per task and type (`evt_task_<runId or swarmId>_<status>`, and
+  `evt_task_<runId>_input_required_<inputId>` per input): count it once. Sent
   from the task's Durable Object outbox in the transaction that settles it, with the account webhooks' SSRF check
   (again at send time), 10-second limit and no redirects; 5xx, 429 and network errors are retried with backoff (about
   25 minutes in all), any other 4xx is final. Slack and email targets are not supported yet (`400`).
   - `GET /v2/webhooks/notify-secret` returns `{ secret }` (created on first use); `POST
-    /v2/webhooks/notify-secret/rotate` replaces it and returns the new one, and later deliveries use it. Both need a
-    full API key: never an OAuth session or a scoped key, so a local agent's MCP session never sees the secret (it
-    would land in the model's transcript). One secret per account keeps every receiver's check the same.
+    /v2/webhooks/notify-secret/rotate` replaces it and returns the new one, and later deliveries use it. Both need the
+    account's own key or the `admin` scope: never an OAuth session, a team member's key or a narrower scoped key, so a
+    local agent's MCP session never sees the secret (it would land in the model's transcript). One secret per account
+    keeps every receiver's check the same. `notify` on `POST /v2/runs` (stateless) is `400`.
 
 ## Channels
 

@@ -15,7 +15,7 @@
  * - **preset `camelrun/research`** when neither `preset`, `definition` nor `model` names the worker: `web_search` and
  *   `web_fetch`, no bash, so a worker boots no VM.
  */
-import { ApiError } from "../types.ts";
+import { apiError } from "./error-codes.ts";
 import { SWARM_MAX_CONCURRENCY, SWARM_SYNC_MAX_ITEMS, type SwarmCreateInput, type SwarmTarget, type SwarmWorkerConfig } from "../swarm/types.ts";
 
 export const FAN_OUT_DEFAULT_CONCURRENCY = 10;
@@ -23,6 +23,14 @@ export const FAN_OUT_MAX_ITEMS = SWARM_SYNC_MAX_ITEMS;
 export const FAN_OUT_DEFAULT_BUDGET_USD = 5;
 /** 250 items at about $0.20, the high end of a coding worker; a runaway stop for an unattended client, not a price. */
 export const FAN_OUT_MAX_BUDGET_USD = 50;
+/**
+ * Rendered prompt bounds: one item's prompt at most `FAN_OUT_MAX_ITEM_PROMPT_CHARS` (a template of 100,000 characters
+ * and an item of the same), all of them at most `FAN_OUT_MAX_TOTAL_PROMPT_CHARS` (4 M characters, at most 16 MiB of
+ * UTF-8: `POST /v2/swarms`'s `SWARM_MAX_REQUEST_BYTES`, half the Durable Object RPC argument limit). Checked before
+ * any prompt is built, so a template that repeats `{{item}}` cannot blow up memory.
+ */
+export const FAN_OUT_MAX_ITEM_PROMPT_CHARS = 200_000;
+export const FAN_OUT_MAX_TOTAL_PROMPT_CHARS = 4_000_000;
 /** The placeholder a prompt template uses for each item. */
 export const ITEM_PLACEHOLDER = "{{item}}";
 
@@ -58,9 +66,9 @@ export function getFanOutPreset(raw: string): FanOutPreset {
   const preset = FAN_OUT_PRESETS[slug] ?? FAN_OUT_PRESETS[`camelrun/${slug}`];
   if (preset) return preset;
   if (slug === "camelrun/coder" || slug === "coder") {
-    throw new ApiError(400, "preset_unsupported", "fan_out does not run the coder preset yet (each worker would need its own clone and branch); use delegate_task for one coding task, or a definition of your own");
+    throw apiError("preset_unsupported", "fan_out does not run the coder preset yet (each worker would need its own clone and branch); use delegate_task for one coding task, or a definition of your own");
   }
-  throw new ApiError(404, "preset_not_found", `Unknown fan_out preset '${slug.slice(0, 80)}'. Presets: ${Object.keys(FAN_OUT_PRESETS).join(", ")}; or pass definition`);
+  throw apiError("preset_not_found", `Unknown fan_out preset '${slug.slice(0, 80)}'. Presets: ${Object.keys(FAN_OUT_PRESETS).join(", ")}; or pass definition`);
 }
 
 export interface FanOutArgs {
@@ -88,47 +96,65 @@ export function renderItemPrompt(template: string, item: unknown): string {
   return template.includes(ITEM_PLACEHOLDER) ? template.replaceAll(ITEM_PLACEHOLDER, text) : `${template}\n\n${text}`;
 }
 
+/** A rendered prompt's length, computed without building it. */
+function renderedLength(template: string, placeholders: number, text: string): number {
+  return placeholders > 0
+    ? template.length - placeholders * ITEM_PLACEHOLDER.length + placeholders * text.length
+    : template.length + 2 + text.length;
+}
+
 /**
  * The `POST /v2/swarms` body for a `fan_out` call (the core validates the rest: budgets, schemas, targets, notify).
  * Returns the effective budget too, for the result.
  */
 export function fanOutSwarmInput(args: FanOutArgs): { input: SwarmCreateInput; budgetUsd: number; concurrency: number; preset: string | null } {
   if (args.items !== undefined && args.inputs !== undefined) {
-    throw new ApiError(400, "invalid_request", "Give items or inputs (an alias), not both");
+    throw apiError("invalid_request", "Give items or inputs (an alias), not both");
   }
   const items = args.items ?? args.inputs;
-  if (!Array.isArray(items) || items.length === 0) throw new ApiError(400, "invalid_request", "items must be a non-empty array");
+  if (!Array.isArray(items) || items.length === 0) throw apiError("invalid_request", "items must be a non-empty array");
   if (items.length > FAN_OUT_MAX_ITEMS) {
-    throw new ApiError(400, "too_many_items",
+    throw apiError("swarm_too_many_items",
       `fan_out takes at most ${FAN_OUT_MAX_ITEMS} items per call (got ${items.length}); split the list over several fan_out calls (each is its own swarm and taskId), or use POST /v2/swarms (up to 2,000)`);
   }
   const template = args.prompt.trim();
-  if (!template) throw new ApiError(400, "invalid_request", "prompt must be a non-empty template (use {{item}} where each item goes)");
+  if (!template) throw apiError("invalid_request", "prompt must be a non-empty template (use {{item}} where each item goes)");
+  const placeholders = template.split(ITEM_PLACEHOLDER).length - 1;
+  let total = 0;
   items.forEach((item, i) => {
     if (item === null || item === undefined || (typeof item === "string" && !item.trim())) {
-      throw new ApiError(400, "invalid_request", `items[${i}] is empty`);
+      throw apiError("invalid_request", `items[${i}] is empty`);
     }
+    const length = renderedLength(template, placeholders, itemText(item));
+    if (length > FAN_OUT_MAX_ITEM_PROMPT_CHARS) {
+      throw apiError("payload_too_large", `items[${i}]'s prompt would be ${length} characters; at most ${FAN_OUT_MAX_ITEM_PROMPT_CHARS} per item (shorten the template or the item, or use {{item}} fewer times)`);
+    }
+    total += length;
   });
+  if (total > FAN_OUT_MAX_TOTAL_PROMPT_CHARS) {
+    throw apiError("payload_too_large", `The items' prompts would total ${total} characters; at most ${FAN_OUT_MAX_TOTAL_PROMPT_CHARS} per fan_out (split the list over several calls)`);
+  }
   if (args.repo !== undefined) {
-    throw new ApiError(400, "repo_unsupported",
+    throw apiError("repo_unsupported",
       "fan_out does not take a repository yet (each worker would need its own clone, credential and branch); use delegate_task for coding work on a repository. Nothing was started.");
   }
   if (args.definition !== undefined && args.preset !== undefined) {
-    throw new ApiError(400, "invalid_request", "Give preset or definition, not both");
+    throw apiError("invalid_request", "Give preset or definition, not both");
   }
 
+  const model = args.model?.trim() || undefined;
   let target: SwarmTarget;
   let presetSlug: string | null = null;
   let presetBudget: number | undefined;
   if (args.definition !== undefined) {
-    target = { definition: args.definition.trim(), ...(args.model ? { model: args.model.trim() } : {}) };
+    target = { definition: args.definition.trim(), ...(model ? { model } : {}) };
   } else {
     const preset = getFanOutPreset(args.preset ?? FAN_OUT_DEFAULT_PRESET);
     presetSlug = preset.slug;
     presetBudget = preset.budgetUsd;
     target = {
       config: {
-        ...(args.model ? { model: args.model.trim() } : {}),
+        ...(model ? { model } : {}),
         builtins: [...preset.builtins],
         instructions: preset.instructions,
       },
@@ -137,14 +163,14 @@ export function fanOutSwarmInput(args: FanOutArgs): { input: SwarmCreateInput; b
 
   const budgetUsd = args.budgetUsd ?? presetBudget ?? FAN_OUT_DEFAULT_BUDGET_USD;
   if (!Number.isFinite(budgetUsd) || budgetUsd <= 0 || budgetUsd > FAN_OUT_MAX_BUDGET_USD) {
-    throw new ApiError(400, "invalid_request", `budgetUsd must be more than 0 and at most ${FAN_OUT_MAX_BUDGET_USD} (default ${FAN_OUT_DEFAULT_BUDGET_USD})`);
+    throw apiError("invalid_request", `budgetUsd must be more than 0 and at most ${FAN_OUT_MAX_BUDGET_USD} (default ${FAN_OUT_DEFAULT_BUDGET_USD})`);
   }
   if (args.itemBudgetUsd !== undefined && (!Number.isFinite(args.itemBudgetUsd) || args.itemBudgetUsd <= 0 || args.itemBudgetUsd > budgetUsd)) {
-    throw new ApiError(400, "invalid_request", "itemBudgetUsd must be more than 0 and at most budgetUsd");
+    throw apiError("invalid_request", "itemBudgetUsd must be more than 0 and at most budgetUsd");
   }
   const concurrency = args.concurrency ?? FAN_OUT_DEFAULT_CONCURRENCY;
   if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > SWARM_MAX_CONCURRENCY) {
-    throw new ApiError(400, "invalid_request", `concurrency must be an integer from 1 to ${SWARM_MAX_CONCURRENCY} (default ${FAN_OUT_DEFAULT_CONCURRENCY})`);
+    throw apiError("invalid_request", `concurrency must be an integer from 1 to ${SWARM_MAX_CONCURRENCY} (default ${FAN_OUT_DEFAULT_CONCURRENCY})`);
   }
 
   const input: SwarmCreateInput = {

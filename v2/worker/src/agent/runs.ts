@@ -721,6 +721,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
             t.ctx.storage.transactionSync(() => {
               t.ctx.storage.sql.exec(`DELETE FROM run_files WHERE run_id = ?1`, runId);
               t.ctx.storage.sql.exec(`DELETE FROM channel_run_watches WHERE run_id = ?1`, runId);
+              t.ctx.storage.sql.exec(`DELETE FROM run_task_notifies WHERE run_id = ?1`, runId);
               t.ctx.storage.sql.exec(`DELETE FROM runs WHERE id = ?1 AND status = 'queued'`, runId);
             });
             throw abuseErr;
@@ -763,6 +764,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       t.ctx.storage.transactionSync(() => {
         t.ctx.storage.sql.exec(`DELETE FROM run_files WHERE run_id = ?1`, runId);
         t.ctx.storage.sql.exec(`DELETE FROM channel_run_watches WHERE run_id = ?1`, runId);
+        t.ctx.storage.sql.exec(`DELETE FROM run_task_notifies WHERE run_id = ?1`, runId);
         t.ctx.storage.sql.exec(`DELETE FROM runs WHERE id = ?1 AND status = 'queued' AND admission_state = 'enqueuing'`, runId);
       });
       throw err;

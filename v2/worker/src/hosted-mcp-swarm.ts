@@ -15,6 +15,7 @@ import {
   FAN_OUT_PRESETS, fanOutSwarmInput, ITEM_PLACEHOLDER,
 } from "./lib/fan-out.ts";
 import { normalizeTaskNotify } from "./lib/task-notify.ts";
+import { DeadlineError, withTimeout } from "./lib/reliable.ts";
 import { MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs, waitSecondsSchema } from "./run-poll.ts";
 import { callSwarmRpc, cancelSwarmFor, createSwarm, swarmStubFor } from "./swarm/service.ts";
 import { SWARM_MAX_CONCURRENCY, type SwarmSummary } from "./swarm/types.ts";
@@ -26,6 +27,8 @@ type TenantStub = ReturnType<typeof getTenantStub>;
 
 /** Between reads of a swarm while waiting (each read is one Durable Object call). */
 const SWARM_POLL_MS = 2_000;
+/** A read during a wait may take this much past the deadline (45 + 2 s, well under Codex's 60 s). */
+const READ_GRACE_MS = 2_000;
 /** A swarm still going after a poll that did not wait: come back in this long. */
 const SWARM_IDLE_POLL_SECONDS = 10;
 /** Settled items per task_status poll, and per task_result page by default (max 200). */
@@ -116,7 +119,8 @@ export async function followSwarmTask(
   const token = extra._meta?.progressToken;
   let notified = 0;
   let page = await read();
-  while (!isTerminal(page.summary.status) && Date.now() < deadline && !extra.signal.aborted) {
+  // Waits end when the swarm settles, at the deadline, on cancel, or as soon as a full page of new items is ready.
+  while (!isTerminal(page.summary.status) && !(cursor !== undefined && page.more) && Date.now() < deadline && !extra.signal.aborted) {
     if (token !== undefined && extra.sendNotification) {
       const p = swarmProgress(page.summary);
       void extra.sendNotification({
@@ -125,7 +129,13 @@ export async function followSwarmTask(
       }).catch(() => {});
     }
     await sleep(Math.min(SWARM_POLL_MS, Math.max(0, deadline - Date.now())), extra.signal);
-    page = await read();
+    if (extra.signal.aborted) break;
+    // A slow read near the deadline keeps the last page rather than overshooting the wait cap.
+    const last = page;
+    page = await withTimeout(read, Math.max(1_000, deadline - Date.now() + READ_GRACE_MS), "swarm poll").catch((err: unknown) => {
+      if (err instanceof DeadlineError) return last;
+      throw err;
+    });
   }
   const running = !isTerminal(page.summary.status);
   return {
@@ -181,12 +191,12 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       // Validated here as well as in the core, so a bad URL is refused before anything else is looked at.
       if (args.notify) normalizeTaskNotify(d.env, args.notify);
       const { input, budgetUsd, concurrency, preset } = fanOutSwarmInput(args);
-      const { swarm, created } = await createSwarm(d.env, tenantId, input);
+      const { swarm, created } = await createSwarm(d.env, d.auth, input);
       const followed = await followSwarmTask(d.env, tenantId, swarm.id,
         resolveWaitMs({ wait: args.wait, waitSeconds: args.waitSeconds }, 0), 0, extra);
       return {
         ...followed,
-        concurrency,
+        concurrency: swarm.concurrency ?? concurrency,
         budgetUsd: swarm.spendLimitUsd ?? budgetUsd,
         ...(preset ? { preset } : { definition: args.definition }),
         ...(args.notify ? { notify: "webhook" } : {}),
@@ -253,12 +263,15 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
     { scope: "agent:run" });
 
   d.register("cancel_all", "Cancel all tasks",
-    "Kill switch: cancel every running swarm and abort every running or queued run on this account (all agents, not only tasks started here). Runs paused for input, schedules and voice calls are left alone. Requires confirm: true. Returns what was stopped; more: true means call again.",
-    { confirm: z.boolean().describe("Must be true: this stops all running work on the account") },
+    "Kill switch: cancel every running swarm and abort every running or queued run on this account (all agents, not only tasks started here). Runs paused for input, schedules and voice calls are left alone. Requires confirm: true. Returns what was stopped; more: true means call again with the returned cursor.",
+    {
+      confirm: z.boolean().describe("Must be true: this stops all running work on the account"),
+      cursor: z.string().min(1).max(200).optional().describe("From a previous result with more: true, to continue after the agents it reached"),
+    },
     { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
-    async ({ confirm }) => {
+    async ({ confirm, cursor }) => {
       if (confirm !== true) throw new ApiError(400, "confirmation_required", "cancel_all stops every running task on the account; call it again with confirm: true if that is what your person wants. Nothing was stopped.");
-      return cancelAllTasks(d.env, tenantId);
+      return cancelAllTasks(d.env, tenantId, cursor ? { cursor } : {});
     },
     { scope: "agent:run" });
 }

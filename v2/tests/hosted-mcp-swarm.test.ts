@@ -25,6 +25,7 @@ import {
   FAN_OUT_DEFAULT_BUDGET_USD, FAN_OUT_DEFAULT_CONCURRENCY, FAN_OUT_MAX_ITEMS, fanOutSwarmInput, renderItemPrompt,
 } from "../worker/src/lib/fan-out.ts";
 import { errorGuidance } from "../worker/src/lib/mcp-errors.ts";
+import { runNotifyEventId, runNotifyPayload, TASK_NOTIFY_JSON_MAX } from "../worker/src/lib/task-notify.ts";
 
 const ADMIN_SECRET = "test-admin-secret-mcp-swarm";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -85,8 +86,27 @@ describe("fan_out core mapping (lib/fan-out.ts)", () => {
     err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], budgetUsd: 51 }), /at most 50/);
     err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], budgetUsd: 1, itemBudgetUsd: 2 }), /at most budgetUsd/);
     err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], concurrency: 101 }), /1 to 100/);
+    // A template repeating {{item}} cannot blow up memory: lengths are checked before any prompt is built.
+    err(() => fanOutSwarmInput({ prompt: "{{item}}".repeat(10_000), items: ["x".repeat(1_000)] }), /at most 200000 per item/);
+    err(() => fanOutSwarmInput({ prompt: "{{item}}", items: Array.from({ length: 250 }, () => "y".repeat(20_000)) }), /at most 4000000 per fan_out/);
+    assert.equal((fanOutSwarmInput({ prompt: "x", items: ["a"], model: "   " }).input.target as { config: { model?: string } }).config.model, undefined);
     assert.equal(fanOutSwarmInput({ prompt: "x", items: Array.from({ length: 250 }, (_, i) => i) }).input.items.length, 250);
     assert.equal(renderItemPrompt("{{item}} and {{item}}", 7), "7 and 7");
+  });
+
+  it("run notifications: one event id per input, the input's details, bounded output", () => {
+    const data = { inputId: "inp_1", kind: "question", prompt: { question: "Which branch?" } };
+    assert.equal(runNotifyEventId("run_a", "task.input_required", data), "evt_task_run_a_input_required_inp_1");
+    assert.equal(runNotifyEventId("run_a", "task.input_required", { ...data, inputId: "inp_2" }), "evt_task_run_a_input_required_inp_2");
+    assert.equal(runNotifyEventId("run_a", "task.completed", data), "evt_task_run_a_completed");
+    const paused = runNotifyPayload({ agentId: "agt_1", agentKey: "k", runId: "run_a", eventType: "task.input_required", data });
+    assert.deepEqual(paused.input, { inputId: "inp_1", kind: "question", prompt: { question: "Which branch?" } });
+    assert.equal(paused.taskId, "run:k:run_a");
+    const big = runNotifyPayload({ agentId: "agt_1", agentKey: "k", runId: "run_a", eventType: "task.completed",
+      data: { text: "t".repeat(5_000), output: { blob: "o".repeat(TASK_NOTIFY_JSON_MAX) } } });
+    assert.equal(big.output, undefined);
+    assert.equal(big.outputTruncated, true);
+    assert.equal((big.text as string).length, 2_000);
   });
 
   it("explains 402 and 429 refusals", () => {
@@ -166,7 +186,7 @@ describe("swarms and task control over Hosted MCP", () => {
       req.on("data", (c) => (body += c));
       req.on("end", () => {
         received.push({ path: req.url ?? "", headers: req.headers, body });
-        res.writeHead(req.url?.startsWith("/fail") ? 500 : 200).end("ok");
+        res.writeHead(req.url?.startsWith("/fail") ? 500 : req.url?.startsWith("/bad") ? 400 : 200).end("ok");
       });
     });
     await new Promise<void>((r) => hookServer.listen(0, "127.0.0.1", () => r()));
@@ -368,13 +388,37 @@ describe("swarms and task control over Hosted MCP", () => {
     assert.equal(bad.status, 400);
     assert.equal(bad.json.error?.code ?? bad.json.code, "invalid_webhook_url");
 
+    // A receiver's 5xx is retried (the same delivery id); any other 4xx is final.
+    const failing = await api("POST", "/v2/agents/notify-bot/runs", { prompt: "retry me", notify: { webhook: `${hookBase}/fail` }, wait: true });
+    assert.equal(failing.status, 200, failing.text);
+    const retried = await waitFor("a retried delivery", async () => {
+      const hits = received.filter((r) => r.path === "/fail");
+      return hits.length >= 2 ? hits : undefined;
+    }, 20_000);
+    assert.equal(new Set(retried.map((r) => r.headers["x-camelrun-delivery"])).size, 1, "a retry is the same event");
+    const refused = await api("POST", "/v2/agents/notify-bot/runs", { prompt: "refuse me", notify: { webhook: `${hookBase}/bad` }, wait: true });
+    assert.equal(refused.status, 200, refused.text);
+    await waitFor("the refused delivery", async () => received.some((r) => r.path === "/bad"));
+    await sleep(6_000);
+    assert.equal(received.filter((r) => r.path === "/bad").length, 1, "a 400 is not retried");
+    // A stateless run has no task to notify about.
+    const stateless = await api("POST", "/v2/runs", { model: "mock/echo", prompt: "x", notify: { webhook: `${hookBase}/x` } });
+    assert.equal(stateless.status, 400, stateless.text);
+
+    // Only the account's own key (or an admin's) reads the secret: not a narrower scoped key.
+    const minted = await api("POST", "/v2/tokens", { name: "runner", scopes: ["agent:run", "agent:read", "mcp"] });
+    assert.equal(minted.status, 201, minted.text);
+    const scoped = String(minted.json.token ?? minted.json.apiKey ?? minted.json.key ?? "");
+    assert.equal((await api("GET", "/v2/webhooks/notify-secret", undefined, scoped)).status, 403);
+    assert.equal((await api("POST", "/v2/webhooks/notify-secret/rotate", undefined, scoped)).status, 403);
+
     // Rotation: a new secret, returned once to its owner.
     const rotated = (await api("POST", "/v2/webhooks/notify-secret/rotate")).json.secret;
     assert.ok(rotated && rotated !== secret);
   });
 
   it("task_cancel stops one swarm or one run; a finished one is reported, not an error", async () => {
-    const slow = await call("fan_out", { prompt: "[DELAY:3000] {{item}}", items: ["a", "b", "c", "d"], preset: "plain", model: "mock/echo", concurrency: 1 });
+    const slow = await call("fan_out", { prompt: "[DELAY:3000] {{item}}", items: ["a", "b", "c", "d"], preset: "plain", model: "mock/echo", concurrency: 1, notify: { webhook: `${hookBase}/swarm-cancelled` } });
     assert.ok(!slow.isError, slow.text);
     const cancelled = await call("task_cancel", { taskId: slow.json.taskId });
     assert.ok(!cancelled.isError, cancelled.text);
@@ -382,6 +426,9 @@ describe("swarms and task control over Hosted MCP", () => {
     assert.equal(cancelled.json.status, "cancelled");
     const st = await call("task_status", { taskId: slow.json.taskId, waitSeconds: 0 });
     assert.equal(st.json.state, "cancelled");
+    const cancelHook = await waitFor("task.cancelled", async () => received.find((r) => r.path === "/swarm-cancelled"));
+    assert.equal(JSON.parse(cancelHook.body).type, "task.cancelled");
+    assert.equal(JSON.parse(cancelHook.body).data.taskId, slow.json.taskId);
 
     assert.ok([200, 201].includes((await api("PUT", "/v2/agents/cancel-bot", { model: "mock/echo", builtins: [] })).status));
     const started = await call("send_message", { agent: "cancel-bot", message: "[DELAY:8000] long", wait: false });
@@ -403,8 +450,8 @@ describe("swarms and task control over Hosted MCP", () => {
     await waitFor("run running", async () => (await call("task_status", { taskId: run.json.taskId, waitSeconds: 0 })).json.status === "running");
 
     // Another account sees none of it.
-    for (const name of ["task_status", "task_result", "task_cancel"]) {
-      const res = await call(name, { taskId: swarm.json.taskId, ...(name === "task_status" ? { waitSeconds: 0 } : {}) }, otherKey);
+    for (const name of ["task_status", "task_result", "task_cancel", "task_item"]) {
+      const res = await call(name, { taskId: swarm.json.taskId, ...(name === "task_status" ? { waitSeconds: 0 } : name === "task_item" ? { index: 0 } : {}) }, otherKey);
       assert.ok(res.isError, `${name} from another account`);
       assert.match(res.text, /swarm_not_found/);
     }
@@ -416,6 +463,21 @@ describe("swarms and task control over Hosted MCP", () => {
     assert.match(noConfirm.text, /confirmation_required.*Nothing was stopped/);
     const restNoConfirm = await api("POST", "/v2/cancel-all", {});
     assert.equal(restNoConfirm.status, 400);
+    // A read-only key may follow tasks but neither start nor stop them.
+    const reader = await api("POST", "/v2/tokens", { name: "reader", scopes: ["agent:read", "mcp"] });
+    assert.equal(reader.status, 201, reader.text);
+    const readKey = String(reader.json.token ?? reader.json.apiKey ?? reader.json.key ?? "");
+    assert.equal((await call("task_status", { taskId: swarm.json.taskId, waitSeconds: 0 }, readKey)).json.status, "running");
+    for (const [name, args] of [
+      ["fan_out", { prompt: "x", items: ["a"], preset: "plain", model: "mock/echo" }],
+      ["task_cancel", { taskId: swarm.json.taskId }],
+      ["cancel_all", { confirm: true }],
+    ] as const) {
+      const res = await call(name, args, readKey);
+      assert.ok(res.isError, `${name} with a read-only key`);
+      assert.match(res.text, /403|forbidden|scope/i);
+    }
+    assert.equal((await api("POST", "/v2/cancel-all", { confirm: true }, readKey)).status, 403);
     const otherAll = await call("cancel_all", { confirm: true }, otherKey);
     assert.ok(!otherAll.isError, otherAll.text);
     assert.deepEqual(otherAll.json.swarmsCancelled, []);

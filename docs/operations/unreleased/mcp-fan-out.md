@@ -18,7 +18,7 @@ by its handle:
   `POST /v2/swarms`: one signed `task.completed`, `task.failed`, `task.cancelled` (or, for a run, `task.input_required`)
   POST to that URL, from the task's Durable Object outbox, with the account webhooks' envelope, HMAC headers, SSRF
   check and retries. Signed with the account's task notification secret: `GET /v2/webhooks/notify-secret`,
-  `POST /v2/webhooks/notify-secret/rotate` (full API key only; never over MCP).
+  `POST /v2/webhooks/notify-secret/rotate` (account key or `admin` scope only; never over MCP).
 - Account webhooks get `swarm.completed`, `swarm.failed` and `swarm.cancelled` for every swarm.
 - Hosted MCP errors for `402` (out of credit, monthly cap) and `429` (busy agents, rate limits) now say what to do.
 

@@ -344,6 +344,8 @@ export const API_ERROR_CODES = {
   payload_too_large: { status: 413 },
   pending_cost_not_found: { status: 404 },
   preset_not_found: { status: 404 },
+  /** fan_out with a preset it cannot run yet (the coder preset: lib/fan-out.ts). */
+  preset_unsupported: { status: 400 },
   proactive_limit: { status: 429 },
   proactive_unsupported: { status: 400 },
   provider_key_lookup_failed: { status: 503, retryable: true },
@@ -366,6 +368,8 @@ export const API_ERROR_CODES = {
   reset_link_expired: { status: 410 },
   reset_link_invalid: { status: 404 },
   reset_link_replaced: { status: 410 },
+  /** fan_out with a repository (coding swarms are not supported yet: lib/fan-out.ts). */
+  repo_unsupported: { status: 400 },
   reset_link_used: { status: 410 },
   repo_not_found: { status: 404 },
   repo_too_large: { status: 413 },

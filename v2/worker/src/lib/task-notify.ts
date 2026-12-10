@@ -23,6 +23,18 @@ export interface TaskNotify { webhook: string }
 
 /** A notification's reply text is cut to this (the full result stays on the task: task_status, GET the run/swarm). */
 export const TASK_NOTIFY_TEXT_MAX = 2_000;
+/** Structured output, an input's prompt or a swarm's metadata above this many JSON characters is left out (`…Truncated: true`). */
+export const TASK_NOTIFY_JSON_MAX = 8_000;
+
+/** `value` when its JSON fits in `max` characters, else undefined (the caller marks it truncated). */
+export function boundedJson(value: unknown, max = TASK_NOTIFY_JSON_MAX): unknown {
+  if (value === undefined || value === null) return undefined;
+  try {
+    return JSON.stringify(value).length <= max ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 const NOTIFY_SHAPE = "notify must be an object { webhook: \"https://...\" } (or null for none)";
 
@@ -66,6 +78,8 @@ export function runNotifyPayload(input: {
   const { data } = input;
   const err = (data.error ?? (data.code ? { code: data.code, message: data.message } : undefined)) as
     | { code?: unknown; message?: unknown } | undefined;
+  const output = boundedJson(data.output);
+  const inputDetails = input.eventType === "task.input_required" ? runNotifyInput(data) : undefined;
   return {
     taskId: `run:${input.agentKey}:${input.runId}`,
     kind: "run",
@@ -74,9 +88,30 @@ export function runNotifyPayload(input: {
     agentKey: input.agentKey,
     runId: input.runId,
     ...(cut(data.text) !== undefined ? { text: cut(data.text) } : {}),
-    ...(data.output !== undefined && data.output !== null ? { output: data.output } : {}),
+    ...(output !== undefined ? { output } : data.output !== undefined && data.output !== null ? { outputTruncated: true } : {}),
     ...(err && (err.code || err.message) ? { error: { code: String(err.code ?? "error"), message: cut(err.message, 500) ?? "" } } : {}),
+    ...(inputDetails ? { input: inputDetails } : {}),
   };
+}
+
+/** What a paused run waits on (`input_required` event data): the input id, its kind and a bounded prompt. */
+function runNotifyInput(data: Record<string, unknown>): Record<string, unknown> | undefined {
+  const inputId = typeof data.inputId === "string" ? data.inputId : (data.input as { id?: unknown } | undefined)?.id;
+  if (typeof inputId !== "string") return undefined;
+  const prompt = boundedJson(data.prompt, 4_000);
+  return {
+    inputId,
+    ...(typeof data.kind === "string" ? { kind: data.kind } : {}),
+    ...(prompt !== undefined ? { prompt } : data.prompt !== undefined ? { promptTruncated: true } : {}),
+  };
+}
+
+/** The outbox and envelope id of a run notification: per run and status, and per input for `task.input_required`. */
+export function runNotifyEventId(runId: string, eventType: string, data: Record<string, unknown>): string {
+  const base = `evt_task_${runId}_${eventType.slice("task.".length)}`;
+  if (eventType !== "task.input_required") return base;
+  const inputId = runNotifyInput(data)?.inputId;
+  return inputId ? `${base}_${inputId}` : base;
 }
 
 /** A message for the outbox; `eventId` is stable per task and status, so a repeated settle adds nothing. */

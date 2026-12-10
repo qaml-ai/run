@@ -34,7 +34,10 @@ fan_out {
   starting once it is spent, and running ones are stopped at twice it. `itemBudgetUsd` caps each worker.
 - **Concurrency 10 by default** (at most 100). The REST default stays 25: an unattended local agent can fan out by
   accident, and a small default keeps that mistake small and leaves the account's busy-agent slots to its person.
-- `requestId` makes the call idempotent: the same `requestId` returns the same swarm (`retried: true`).
+- Prompts: at most 200,000 characters per item once rendered, 4 million in all (checked before any is built).
+- A connected app (OAuth) cannot run workers from a definition that attaches credentials (`403`; use an API key).
+- `requestId` makes the call idempotent: the same `requestId` returns the same swarm (`retried: true`), even after the
+  swarm has spent the account's credit.
 - `wait: true` or `waitSeconds` (at most 45) waits for the swarm before returning; it keeps running either way.
 - Results are kept 30 days.
 
@@ -46,8 +49,8 @@ fails because a task is still running: it answers `status: "running"` with `next
 For a swarm it returns `state` (`running`, `done`, `failed`, `cancelled`), `progress { done, total, completed,
 failed, cancelled, skipped, running, pending, costUsd }` (`done` counts every settled item) and, given a `cursor`,
 `newItems`: the items settled since that cursor, in the order they settled (`index`, `status`, a 200-character
-`summary`, `costUsd`, `error`), at most 50 per poll (`moreItems: true` when more wait). Pass the returned `cursor`
-back: each item comes exactly once. `fan_out` starts the cursor at 0. For a run it returns the run's status, reply,
+`summary`, `costUsd`, `error`), at most 50 per poll (`moreItems: true` when more wait; the call then returns at once
+instead of waiting). Pass the returned `cursor` back: each item comes exactly once. `fan_out` starts the cursor at 0. For a run it returns the run's status, reply,
 `newEvents` and event cursor, as before.
 
 When a swarm is done:
@@ -64,7 +67,8 @@ When a swarm is done:
   a run is aborted, or dropped if queued. A task that already finished is reported (`cancelled: false`), not an error.
 - `cancel_all { confirm: true }` (REST: `POST /v2/cancel-all`): cancels every running swarm and aborts every running or
   queued run **on the account** (not only tasks started from this client). Runs paused for input, schedules and voice
-  calls are left alone. Without `confirm: true` nothing is stopped.
+  calls are left alone. Without `confirm: true` nothing is stopped. `more: true` means call again with the returned
+  `cursor`.
 
 Both only ever touch the calling account: another account's `taskId` is `swarm_not_found` or `agent_not_found`.
 
@@ -73,12 +77,13 @@ Both only ever touch the calling account: another account's `taskId` is `swarm_n
 `notify: { webhook: "https://…" }` on `delegate_task` or `fan_out` (REST: on `POST /v2/agents/:key/runs` and
 `POST /v2/swarms`) POSTs one signed event to that URL when the task settles: `task.completed`, `task.failed` or
 `task.cancelled`, and for a run `task.input_required` each time it waits for an answer. `data.taskId` is the handle;
-`data` carries the status and a short result (`text` cut to 2,000 characters for a run; progress and cost for a
-swarm). The full result stays on the task.
+`data` carries the status and a short result (`text` cut to 2,000 characters for a run, its `output` up to 8,000 JSON
+characters, and for `task.input_required` the `inputId`, `kind` and `prompt` to answer with `answer_input`; progress
+and cost for a swarm). The full result stays on the task.
 
 Deliveries use the account webhooks' envelope and headers and are signed with the account's **task notification
-secret**. A person reads it with a full API key; it never passes through MCP, because it would land in the model's
-transcript:
+secret**. A person reads it with the account's key or an admin's (not a team member's or an OAuth session); it never
+passes through MCP, because it would land in the model's transcript:
 
 ```sh
 curl -s https://run.camelai.com/v2/webhooks/notify-secret -H "Authorization: Bearer $CAMELRUN_API_KEY"

@@ -8,7 +8,8 @@ import { randomId } from "../crypto.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { assertSetupFunding } from "../setup-funding.ts";
 import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
-import type { Env } from "../types.ts";
+import { ApiError, type AuthContext, type Env } from "../types.ts";
+import { attachesCredential, normalizeCredentialAttachments } from "../credentials/native.ts";
 import { validateSwarmCreateInput } from "./batch-engine.ts";
 import { normalizeSwarmTarget, swarmDoName, type SwarmCreateInput, type SwarmDetail, type SwarmSummary, type SwarmTarget } from "./types.ts";
 
@@ -25,7 +26,7 @@ export async function callSwarmRpc<T>(method: string, fn: () => Promise<T>): Pro
   }
 }
 
-async function preflightTarget(tenant: TenantStub, target: SwarmTarget): Promise<{ model?: string; keyScope?: string | null }> {
+async function preflightTarget(tenant: TenantStub, target: SwarmTarget, auth: Pick<AuthContext, "kind">): Promise<{ model?: string; keyScope?: string | null }> {
   const norm = normalizeSwarmTarget(target);
   if (norm.kind === "agent") {
     const existing = await tenant.resolveAgent(norm.agentIdOrKey);
@@ -35,6 +36,11 @@ async function preflightTarget(tenant: TenantStub, target: SwarmTarget): Promise
   if (norm.kind === "definition") {
     const def = await tenant.getDefinition(norm.definition);
     if (!def) throw apiError("definition_not_found", `Agent definition '${norm.definition}' not found`);
+    // Workers made from a definition wield its native credentials (child-runner.ts `childEgressSecrets`). A connected
+    // app (OAuth) never does, as on Hosted MCP's upsert_agent: refused before anything is written.
+    if (auth.kind === "oauth" && attachesCredential(normalizeCredentialAttachments(def.config.credentials, "definition.credentials"))) {
+      throw new ApiError(403, "forbidden", `Definition '${norm.definition}' attaches credentials: OAuth sessions cannot run workers from it (use an API key)`);
+    }
     const defCfg = def.config as { model?: string; keyScope?: string | null };
     return {
       model: norm.overrides.model ?? defCfg.model,
@@ -50,10 +56,24 @@ async function preflightTarget(tenant: TenantStub, target: SwarmTarget): Promise
  * every distinct target and its funding (402 before anything is written), the idempotency key, and the start.
  */
 export async function createSwarm(
-  env: Env, tenantId: string, body: SwarmCreateInput, opts: { idempotencyKey?: string } = {},
+  env: Env, auth: Pick<AuthContext, "kind" | "tenantId">, body: SwarmCreateInput, opts: { idempotencyKey?: string } = {},
 ): Promise<{ swarm: SwarmSummary | SwarmDetail; created: boolean }> {
+  const tenantId = auth.tenantId;
   const validated = validateSwarmCreateInput(env, body);
   const tenant = getTenantStub(env, tenantId);
+  const idempotencyKey = body.idempotencyKey?.trim() || opts.idempotencyKey;
+  if (idempotencyKey) {
+    // A retry of a swarm already started returns it, even once the swarm has spent the account's credit.
+    const existing = await tenant.findSwarmByIdempotencyKey(idempotencyKey).catch((err: unknown) => {
+      if (isMissingRpcMethod(err, "findSwarmByIdempotencyKey")) return null;
+      throw err;
+    });
+    if (existing) {
+      const swarm = await callSwarmRpc("startSwarm", () =>
+        getAgentStub(env, swarmDoName(tenantId, existing.id)).startSwarm({ swarmId: existing.id, tenantId, input: { ...body, idempotencyKey } }));
+      return { swarm, created: false };
+    }
+  }
   await tenant.assertAbuseAdmission();
 
   const fundingTargets = new Map<string, { model?: string; keyScope?: string | null }>();
@@ -61,14 +81,14 @@ export async function createSwarm(
     const key = `${info.model ?? ""}\0${info.keyScope ?? ""}`;
     if (!fundingTargets.has(key)) fundingTargets.set(key, info);
   };
-  if (validated.defaultTarget !== null) recordFundingTarget(await preflightTarget(tenant, validated.defaultTarget));
+  if (validated.defaultTarget !== null) recordFundingTarget(await preflightTarget(tenant, validated.defaultTarget, auth));
   const checkedTargets = new Set<string>();
   for (const item of validated.normalizedItems) {
     if (item.target === null) continue;
     const key = JSON.stringify(item.target);
     if (checkedTargets.has(key)) continue;
     checkedTargets.add(key);
-    recordFundingTarget(await preflightTarget(tenant, item.target));
+    recordFundingTarget(await preflightTarget(tenant, item.target, auth));
   }
 
   let cachedDefaultModel: string | undefined;
@@ -81,7 +101,6 @@ export async function createSwarm(
     await assertSetupFunding(env, tenantId, model, { surface: "swarm_create", keyScope: ft.keyScope ?? null });
   }
 
-  const idempotencyKey = body.idempotencyKey?.trim() || opts.idempotencyKey;
   const { entry, created } = await callSwarmRpc("registerSwarm", () =>
     tenant.registerSwarm({ id: randomId("swm", 8), idempotencyKey: idempotencyKey ?? null, totalItems: validated.normalizedItems.length }),
   );

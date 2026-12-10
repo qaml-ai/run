@@ -21,7 +21,7 @@ import { logEvent } from "../lib/reliable.ts";
 import { openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type Env, type QueueMessagePayload, type RunUsage } from "../types.ts";
-import { normalizeTaskNotify, taskNotifyMessage, type TaskNotify } from "../lib/task-notify.ts";
+import { boundedJson, normalizeTaskNotify, taskNotifyMessage, type TaskNotify } from "../lib/task-notify.ts";
 import { deliverDueAppWebhooks } from "../agent/delivery.ts";
 import {
   cleanupEphemeralAgent,
@@ -196,7 +196,8 @@ function ensureSwarmSql(t: Agent): void {
       error_json TEXT,
       started_at INTEGER,
       ended_at INTEGER,
-      attempts INTEGER NOT NULL DEFAULT 0
+      attempts INTEGER NOT NULL DEFAULT 0,
+      done_seq INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_swarm_items_status ON swarm_items(status, idx ASC);
   `);
@@ -873,7 +874,7 @@ export function swarmSettledPayload(summary: SwarmSummary): Record<string, unkno
     spendLimitUsd: summary.spendLimitUsd,
     budgetExceeded: summary.budgetExceeded,
     ...(summary.error ? { error: summary.error } : {}),
-    ...(summary.metadata ? { metadata: summary.metadata } : {}),
+    ...(summary.metadata ? (boundedJson(summary.metadata) !== undefined ? { metadata: summary.metadata } : { metadataTruncated: true }) : {}),
   };
 }
 
@@ -894,11 +895,12 @@ function queueSwarmSettledInTx(t: Agent): void {
     id, JSON.stringify(message), now, required,
   );
   const accountEventId = `evt_swarm_${meta.swarm_id}_${meta.status}`;
-  // required 2 ("server_errors"): retried on 5xx, 429 and network errors, a receiver's other 4xx is final.
+  // required 0, as run.completed: retried on 5xx, 429 and network errors up to APP_WEBHOOK_MAX_ATTEMPTS (about
+  // 25 minutes), a receiver's other 4xx is final. Never uncapped: a dead endpoint must not keep this object waking.
   insert(accountEventId, {
     kind: "webhook", tenantId: meta.tenant_id, eventType: swarmEventType(meta.status), eventId: accountEventId,
     createdAt: now, payload,
-  } satisfies QueueMessagePayload, 2);
+  } satisfies QueueMessagePayload, 0);
   const cfg = JSON.parse(meta.config_json) as SwarmStoredConfig;
   if (cfg.notify?.webhook) {
     const message = taskNotifyMessage(meta.tenant_id, cfg.notify.webhook, `task.${meta.status}`, `evt_task_${meta.swarm_id}_${meta.status}`, payload);
@@ -943,7 +945,27 @@ function compactItem(row: Pick<SwarmItemRow, "idx" | "status" | "summary" | "tex
   };
 }
 
-const COMPACT_COLUMNS = "idx, status, summary, text, output_json, cost_usd, error_json";
+// Only the head of a long reply or output is read: a compact row shows at most a few hundred characters of it.
+const COMPACT_COLUMNS = "idx, status, summary, CASE WHEN summary IS NULL OR summary = '' THEN substr(text, 1, 1000) END AS text, "
+  + "CASE WHEN (summary IS NULL OR summary = '') AND (text IS NULL OR text = '') THEN substr(output_json, 1, 1000) END AS output_json, cost_usd, error_json";
+/**
+ * A page of compact items stays under this many JSON characters, so Hosted MCP's pretty-printed result (indentation
+ * adds about a fifth) never reaches its 100,000-character cap and loses `nextCursor`.
+ */
+const COMPACT_PAGE_MAX_CHARS = 60_000;
+
+/** How many of `items` fit in the page budget (always at least one, so a cursor moves). */
+function fitPage(items: SwarmCompactItem[]): number {
+  let chars = 2;
+  for (let i = 0; i < items.length; i++) {
+    chars += JSON.stringify(items[i]).length + 1;
+    if (chars > COMPACT_PAGE_MAX_CHARS && i > 0) return i;
+  }
+  return items.length;
+}
+
+/** Swarm DOs whose `swarm_items` already has `done_seq` (checked once per isolate, not on every poll). */
+const doneSeqReady = new WeakSet<Agent>();
 
 /**
  * Settled items get a completion sequence (`done_seq`) the first time a reader asks: every item settled since the last
@@ -953,8 +975,13 @@ const COMPACT_COLUMNS = "idx, status, summary, text, output_json, cost_usd, erro
  */
 function assignDoneSeqs(t: Agent): void {
   const sql = t.ctx.storage.sql;
-  const hasColumn = sql.exec<{ name: string }>("PRAGMA table_info(swarm_items)").toArray().some((c) => c.name === "done_seq");
-  if (!hasColumn) sql.exec("ALTER TABLE swarm_items ADD COLUMN done_seq INTEGER");
+  if (!doneSeqReady.has(t)) {
+    // Swarms created before the column: add it (and its index) once.
+    const hasColumn = sql.exec<{ name: string }>("PRAGMA table_info(swarm_items)").toArray().some((c) => c.name === "done_seq");
+    if (!hasColumn) sql.exec("ALTER TABLE swarm_items ADD COLUMN done_seq INTEGER");
+    sql.exec("CREATE INDEX IF NOT EXISTS idx_swarm_items_done_seq ON swarm_items(done_seq)");
+    doneSeqReady.add(t);
+  }
   t.ctx.storage.transactionSync(() => {
     const pending = sql.exec<{ idx: number }>(
       "SELECT idx FROM swarm_items WHERE done_seq IS NULL AND status NOT IN ('pending', 'running') ORDER BY ended_at, idx",
@@ -994,12 +1021,13 @@ export async function getSwarmCompletions(
   const rows = t.ctx.storage.sql.exec<Parameters<typeof compactItem>[0] & { done_seq: number }>(
     `SELECT ${COMPACT_COLUMNS}, done_seq FROM swarm_items WHERE done_seq > ?1 ORDER BY done_seq LIMIT ?2`, after, limit + 1,
   ).toArray();
-  const page = rows.slice(0, limit);
+  const compact = rows.slice(0, limit).map((r) => compactItem(r, opts.summaryChars ?? 200));
+  const fit = fitPage(compact);
   return {
     summary: buildSummary(t, meta),
-    items: page.map((r) => compactItem(r, opts.summaryChars ?? 200)),
-    cursor: page.length ? page[page.length - 1]!.done_seq : after,
-    more: rows.length > limit,
+    items: compact.slice(0, fit),
+    cursor: fit ? rows[fit - 1]!.done_seq : after,
+    more: rows.length > fit,
   };
 }
 
@@ -1016,10 +1044,12 @@ export async function getSwarmTable(
     : t.ctx.storage.sql.exec<Parameters<typeof compactItem>[0]>(
         `SELECT ${COMPACT_COLUMNS} FROM swarm_items WHERE idx >= ?1 ORDER BY idx LIMIT ?2`, start, limit + 1)
   ).toArray();
+  const compact = rows.slice(0, limit).map((r) => compactItem(r, SWARM_TOOL_SUMMARY_MAX_CHARS));
+  const fit = fitPage(compact);
   return {
     summary: buildSummary(t, meta),
-    items: rows.slice(0, limit).map((r) => compactItem(r, SWARM_TOOL_SUMMARY_MAX_CHARS)),
-    nextCursor: rows.length > limit ? rows[limit]!.idx : null,
+    items: compact.slice(0, fit),
+    nextCursor: rows.length > fit ? rows[fit]!.idx : null,
   };
 }
 

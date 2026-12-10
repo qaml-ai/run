@@ -5,7 +5,8 @@
  *
  * Not stopped: runs paused on input_required (they spend nothing until answered; abort_agent or task_cancel stops
  * one), schedules (they start new runs later; delete_schedule), and voice calls. One call stops at most
- * `CANCEL_ALL_MAX_AGENTS` agents and `CANCEL_ALL_MAX_SWARMS` swarms; `more: true` says call again.
+ * `CANCEL_ALL_MAX_AGENTS` agents and `CANCEL_ALL_MAX_SWARMS` swarms; `more: true` says call again, with `cursor` (stateless
+ * runs, `srun_*` leases, are not agents and end on their own).
  */
 import { getAgentStub } from "./agent/shared.ts";
 import { swarmDoName } from "./swarm/types.ts";
@@ -21,6 +22,8 @@ export interface CancelAllResult {
   runsCancelled: number;
   failures: Array<{ kind: "swarm" | "agent"; id: string; code: string }>;
   more: boolean;
+  /** With `more`: pass back as `cursor` so the next call continues after the agents this one reached. */
+  cursor: string | null;
 }
 
 async function inBatches<T>(items: readonly T[], fn: (item: T) => Promise<void>): Promise<void> {
@@ -29,15 +32,17 @@ async function inBatches<T>(items: readonly T[], fn: (item: T) => Promise<void>)
   }
 }
 
-export async function cancelAllTasks(env: Env, tenantId: string): Promise<CancelAllResult> {
+export async function cancelAllTasks(env: Env, tenantId: string, opts: { cursor?: string } = {}): Promise<CancelAllResult> {
   const tenant = getTenantStub(env, tenantId);
-  const work = await tenant.listActiveWork().catch((err: unknown) => {
+  const work = await tenant.listActiveWork(opts.cursor ? { afterAgentId: opts.cursor } : {}).catch((err: unknown) => {
     if (isMissingRpcMethod(err, "listActiveWork")) {
       throw new ApiError(503, "do_update_pending", "cancel_all is rolling out on this account; retry shortly", { retryAfterSeconds: 5 });
     }
     throw err;
   });
-  const result: CancelAllResult = { swarmsCancelled: [], agentsStopped: [], runsCancelled: 0, failures: [], more: work.more };
+  const result: CancelAllResult = {
+    swarmsCancelled: [], agentsStopped: [], runsCancelled: 0, failures: [], more: work.more, cursor: work.agentCursor,
+  };
   // Swarms first: a cancelled swarm launches no new children while its agents are stopped below.
   await inBatches(work.swarmIds, async (swarmId) => {
     try {

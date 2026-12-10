@@ -79,7 +79,7 @@ export function registerSwarmRoutes(
     tenantRoute("agent:run", async (c, auth) => {
       const body = await readSwarmBody(c);
       const headerIdem = c.req.header("idempotency-key")?.trim() || undefined;
-      const { swarm: result } = await createSwarm(c.env, auth.tenantId, body, headerIdem ? { idempotencyKey: headerIdem } : {});
+      const { swarm: result } = await createSwarm(c.env, auth, body, headerIdem ? { idempotencyKey: headerIdem } : {});
       return c.json(result, result.status === "running" ? 202 : 200);
     }),
   );
