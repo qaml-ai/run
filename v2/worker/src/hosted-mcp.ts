@@ -29,7 +29,7 @@ import type { AgentDO } from "./agent-do.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
 import { startPreparedRun, type RunCredentials } from "./agent-run-start.ts";
 import { assertTenantScope, hasScope, parseRequestCredentials } from "./auth.ts";
-import { DEFAULT_BILLING_LIMIT, MAX_BILLING_LIMIT, readBillingView } from "./billing-activity.ts";
+import { MAX_BILLING_LIMIT, readBillingView } from "./billing-activity.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mcpCredentialOf, recordMcpAnswer, type McpCredential } from "./funnel-analytics.ts";
 import { randomId, sha256Hex } from "./crypto.ts";
@@ -179,10 +179,11 @@ Most tools accept either an agent's key or its ID (agt_...).`,
   notify?: { webhook }, requestId? }) runs one worker per item (at most 250; concurrency 10 and a $5 budget by
   default) and returns taskId swarm:<id>.
 - Presets: camelrun/shell (default: bash and files in an empty sandbox plus web tools, for items that run commands; the
-  VM boots only on a command), camelrun/research (web only, cheapest for lookups), camelrun/plain (no tools). A swarm
-  of no-shell workers carries workerNote naming camelrun/shell.
+  VM boots only on a command), camelrun/research (web only, cheapest for lookups), camelrun/plain (no tools).
 - task_status({ taskId: "swarm:...", cursor }) returns progress and newItems settled since cursor (each item once);
-  task_result({ taskId, cursor?, limit? }) pages the table; task_item({ taskId, index }) gives one item in full.
+  task_result({ taskId, cursor?, limit? }) pages the table; task_item({ taskId, index }) reads one item (capped at 40 KB,
+  with filesChanged capped at 50 non-cache paths).
+- get_billing returns a compact summary by default; pass detail: true for daily usage rows and ledger entries, or limit/cursor for ledger entries.
 - task_cancel({ taskId }) stops one run or swarm; cancel_all({ confirm: true }) stops every running swarm and run.
 - delegate_task({ repo: "owner/name", task, mode?, budgetUsd? }): mode "pr" (default) opens a PR (stored token required); mode "patch" clones read-only (public repos need no token), commits locally, and serves changes via task_artifacts.
 - notify: { webhook } on delegate_task and fan_out POSTs one signed task.* event when the task settles (signed with
@@ -1135,11 +1136,12 @@ export function createTenantMcpServer(
   // OAuth grants consent to "manage agents and MCP tools", not billing: an OAuth session does not list get_billing
   // (it could only answer 403). whoami still shows its balance and starter credit; the console shows the ledger.
   if (auth.kind !== "oauth") register("get_billing", "Get billing summary",
-    "Get the account's credit balance, monthly cap, active agent concurrency, recent daily usage, and a page of ledger entries. Pass nextCursor to read the next page.",
+    "Get a compact billing summary (credit balance, starter/infra credit, monthly cap, month spend, tier, rate limit, default model, active agent concurrency). Pass detail: true for 30-day daily usage rows and ledger entries, or limit/cursor to page ledger entries.",
     {
-      limit: z.number().int().min(1).max(MAX_BILLING_LIMIT).optional().describe("Ledger entries per page, 1-200 (default 50)"),
+      detail: z.boolean().optional().describe("Include 30-day daily usage rows and ledger entries (default false: compact summary only)"),
+      limit: z.number().int().min(1).max(MAX_BILLING_LIMIT).optional().describe("Ledger entries per page, 1-200 (omits daily usage unless detail: true)"),
       cursor: z.string().min(1).optional().describe("nextCursor from the previous call, for the next page"),
-    }, readAnn, ({ limit, cursor }) => readBillingView(env, tenantId, { limit: limit ?? DEFAULT_BILLING_LIMIT, cursor }),
+    }, readAnn, ({ detail, limit, cursor }) => readBillingView(env, tenantId, { detail: detail === true, limit, cursor }),
     { scope: "billing:read", disallowOAuth: true, skipCap: true });
 
   register("list_models", "List models",

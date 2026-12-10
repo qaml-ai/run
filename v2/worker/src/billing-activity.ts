@@ -128,10 +128,25 @@ export function readBillingActivity(
 }
 
 /** GET /v2/billing and Hosted MCP get_billing. */
-export async function readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string }) {
-  validateBillingLimit(input.limit);
+export async function readBillingView(
+  env: Env,
+  tenantId: string,
+  input: { detail?: boolean; limit?: number; cursor?: string } = {},
+) {
+  const detail = input.detail !== false;
+  const includeRecent = detail || input.limit !== undefined || input.cursor !== undefined;
+  const limit = includeRecent ? validateBillingLimit(input.limit ?? DEFAULT_BILLING_LIMIT) : 1;
   decodeBillingCursor(input.cursor);
   const tenant = getTenantStub(env, tenantId);
-  const [summary, infra] = await Promise.all([tenant.getBillingPage(input), tenant.getInfraCredit()]);
-  return { ...summary, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}) };
+  const [summary, infra] = await Promise.all([
+    tenant.getBillingPage({ limit, ...(input.cursor !== undefined ? { cursor: input.cursor } : {}) }),
+    tenant.getInfraCredit(),
+  ]);
+  const { usage, recent, nextCursor, ...compact } = summary;
+  return {
+    ...compact,
+    ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}),
+    ...(detail ? { usage } : {}),
+    ...(includeRecent ? { recent, ...(nextCursor !== undefined ? { nextCursor } : {}) } : {}),
+  };
 }

@@ -35,7 +35,7 @@ fan_out {
     on the worker's first command, and its workspace repository is created then too, so a worker that only searches
     the web boots no VM, creates no repository and pays no VM time.
   - `camelrun/research`: `web_search` and `web_fetch` only, no shell and no sandbox. The cheapest worker for web
-    lookups; an item that has to run commands cannot, and the task's `workerNote` says so.
+    lookups.
   - `camelrun/plain`: no tools, the model only (classification, extraction, rewriting).
 
   A `camelrun/shell` worker has what any agent with `bash` on your account has and no more: the account's default
@@ -43,9 +43,6 @@ fan_out {
   and a throwaway workspace deleted with the worker, so it has nothing to push to a remote with. `repo` and the
   `coder` preset are refused for now: a coding worker needs its own clone, credential and branch; use
   `delegate_task`.
-- **`workerNote`**: `fan_out`, `task_status`, `task_result` and `task_cancel` on a swarm of `camelrun/research` or `camelrun/plain`
-  workers carry one line saying its workers have no shell and naming `camelrun/shell`, so an item that answers "I
-  cannot run commands" reads as what it is. Nothing is switched or rerun for you.
 - **Budget, always.** `budgetUsd` caps the whole swarm (default **$5**, at most $50 over MCP): new workers stop
   starting once it is spent, and running ones are stopped at twice it. `itemBudgetUsd` caps each worker.
 - **Concurrency 10 by default** (at most 100). The REST default stays 25: an unattended local agent can fan out by
@@ -76,8 +73,9 @@ When a swarm is done:
 - `task_result { taskId, cursor?, limit?, status? }`: a page of the table (`index`, `status`, a 400-character
   `summary`, `costUsd`), `limit` 50 by default (at most 200), `nextCursor` (an item index) while more remain. For a
   run handle it returns the run's result.
-- `task_item { taskId, index }`: one item in full: `text`, structured `output`, `filesChanged`, `branch`, `usage`,
-  `costUsd`, `error`, and the worker's `agentKey` and `runId`.
+- `task_item { taskId, index }`: one item, bounded to 40 KB of JSON (`taskId`, `index`, and `status` first; `text`,
+  structured `output`, bounded `filesChanged` + counts, `branch`, `usage`, `costUsd`, `error`, and the worker's
+  `agentKey` and `runId`). Shortened fields are named in `truncated` (the REST endpoint returns `text` and `output` whole; `filesChanged` is bounded to 50 non-cache paths there too).
 
 ## Stopping work
 

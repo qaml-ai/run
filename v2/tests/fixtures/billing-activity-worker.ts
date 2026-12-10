@@ -36,6 +36,16 @@ export class BillingTestTenant extends TenantDO {
     }
   }
 
+  async seedUsage(rows: { day: string; model: string; costUsd: number }[]) {
+    const sql = this.ctx.storage.sql;
+    for (const r of rows) {
+      sql.exec(
+        "INSERT OR REPLACE INTO usage_daily (day, model, runs_count, input_tokens, output_tokens, cache_read_tokens, vm_ms, agent_ms, cost_usd) VALUES (?1, ?2, 1, 100, 50, 0, 0, 100, ?3)",
+        r.day, r.model, r.costUsd,
+      );
+    }
+  }
+
   async hasVoiceTables() {
     return this.ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'voice_calls'").toArray().length > 0;
   }
@@ -91,6 +101,7 @@ export default {
     const input = await request.json<{
       limit: number; cursor?: string; count: number; before: number; rows: SeedRow[]; agents?: string[];
       calls?: { id: string; agentId: string }[]; refId: string;
+      usageRows?: { day: string; model: string; costUsd: number }[];
     }>();
     try {
       switch (action) {
@@ -102,6 +113,9 @@ export default {
         case "ledger": return Response.json(await tenant.seedLedger(input.count));
         case "rows":
           await tenant.seedRows(input.rows, input.agents ?? [], input.calls ?? []);
+          return Response.json(null);
+        case "usage":
+          await tenant.seedUsage(input.usageRows ?? []);
           return Response.json(null);
         case "voice-tables": return Response.json(await tenant.hasVoiceTables());
         case "page": return Response.json(await tenant.getBillingPage({ limit: input.limit, cursor: input.cursor }));

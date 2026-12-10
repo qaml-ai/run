@@ -568,6 +568,12 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   const billing = await callTenantTool("get_billing", {});
   assert.equal(billing.isError, false);
   assert.equal(billing.json().balanceUsd, 10);
+  assert.equal(billing.json().usage, undefined);
+  assert.equal(billing.json().recent, undefined);
+  const billingDetail = await callTenantTool("get_billing", { detail: true });
+  assert.equal(billingDetail.isError, false);
+  assert.ok(Array.isArray(billingDetail.json().usage));
+  assert.ok(Array.isArray(billingDetail.json().recent));
 
   const models = await callTenantTool("list_models", { available: true, provider: "openai", limit: 100 });
   assert.equal(models.isError, false);

@@ -900,12 +900,21 @@ test("Hosted MCP and REST agree on billing and resolve the configured default fo
     assert.ok(!reply.result.isError, reply.result.content[0].text);
     return JSON.parse(reply.result.content[0].text);
   };
-  const billing = await callTool("get_billing", {});
-  assert.equal(billing.infraCreditUsd, 5);
-  assert.equal(billing.starterCreditUsd, 0.75);
-  assert.equal(billing.starterCreditModel, STARTER_CREDIT_MODEL);
-  assert.equal(billing.monthSpendUsd, 0.25);
-  assert.equal(billing.defaultModel, STARTER_CREDIT_MODEL);
+  const compact = await callTool("get_billing", {});
+  assert.equal(compact.infraCreditUsd, 5);
+  assert.equal(compact.starterCreditUsd, 0.75);
+  assert.equal(compact.starterCreditModel, STARTER_CREDIT_MODEL);
+  assert.equal(compact.monthSpendUsd, 0.25);
+  assert.equal(compact.defaultModel, STARTER_CREDIT_MODEL);
+  assert.equal(compact.usage, undefined);
+  assert.equal(compact.recent, undefined);
+
+  const restCompact = await app.fetch(new Request("https://test/v2/billing?detail=false", { headers }), env, ctx);
+  assert.equal(restCompact.status, 200);
+  const { monthlyCapControl: _mc, ...compactSummary } = await restCompact.json() as Record<string, unknown>;
+  assert.deepEqual(compact, compactSummary);
+
+  const billing = await callTool("get_billing", { detail: true });
   assert.deepEqual(billing, summary);
 
   env.ALLOW_DEV_VAULT_SECRET = "1";

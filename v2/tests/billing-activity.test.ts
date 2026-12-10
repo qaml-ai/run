@@ -27,6 +27,7 @@ async function start(t: TestContext) {
 }
 
 type Page = { monthlyCapControl?: unknown; recent: BillingActivityEntry[]; nextCursor: string | null; infraCreditUsd?: number };
+type CompactPage = { balanceUsd: number; monthlyCapControl?: unknown; usage?: unknown[]; recent?: BillingActivityEntry[]; nextCursor?: string | null };
 const origin = "https://billing.test";
 const cursorError = { code: "invalid_cursor", message: "cursor must be the nextCursor of a previous billing page" };
 const limitError = { code: "invalid_request", message: "limit must be an integer from 1 to 200" };
@@ -158,7 +159,7 @@ test("TenantDO pages billing activity and the real billing routes agree", { time
       assert.equal(rest.status, 200);
       const page = await rest.json() as Page;
       const mcp = await worker.fetch(`${origin}/v2/mcp`, { headers, method: "POST", body: JSON.stringify({
-        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_billing", arguments: { limit, cursor } },
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_billing", arguments: { detail: true, limit, cursor } },
       }) });
       assert.equal(mcp.status, 200);
       const raw = await mcp.text();
@@ -186,5 +187,43 @@ test("TenantDO pages billing activity and the real billing routes agree", { time
     const large = await readBoth(200);
     assert.equal(large.recent.length, 200);
     assert.equal(typeof large.nextCursor, "string");
+
+    // Seed 90 daily usage rows: default MCP get_billing stays compact (< 1.5 KB, omitting usage and recent)
+    // and matches GET /v2/billing?detail=false.
+    const day = new Date().toISOString().slice(0, 10);
+    await fixture(tenant, "usage", {
+      usageRows: Array.from({ length: 90 }, (_, i) => ({ day, model: `provider/model-${String(i).padStart(2, "0")}`, costUsd: 0.01 })),
+    });
+    const callMcp = async (args: Record<string, unknown>) => {
+      const res = await worker.fetch(`${origin}/v2/mcp`, {
+        headers,
+        method: "POST",
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "get_billing", arguments: args } }),
+      });
+      assert.equal(res.status, 200);
+      const raw = await res.text();
+      return JSON.parse(res.headers.get("content-type")?.includes("text/event-stream")
+        ? raw.split("\n").find(line => line.startsWith("data: "))!.slice(6) : raw).result;
+    };
+    const compactMcp = await callMcp({});
+    assert.ok(!compactMcp.isError, compactMcp.content[0].text);
+    const compactText = compactMcp.content[0].text as string;
+    assert.ok(compactText.length < 1_500, `default get_billing was ${compactText.length} chars`);
+    const compactJson = JSON.parse(compactText) as CompactPage;
+    assert.equal(compactJson.usage, undefined);
+    assert.equal(compactJson.recent, undefined);
+    assert.equal(compactJson.nextCursor, undefined);
+    const restCompact = await worker.fetch(`${origin}/v2/billing?detail=false`, { headers });
+    assert.equal(restCompact.status, 200);
+    const { monthlyCapControl: _mc, ...restCompactSummary } = await restCompact.json() as CompactPage;
+    assert.deepEqual(compactJson, restCompactSummary);
+
+    const limitedJson = JSON.parse((await callMcp({ limit: 2 })).content[0].text) as CompactPage;
+    assert.equal(limitedJson.usage, undefined);
+    assert.equal(limitedJson.recent?.length, 2);
+    assert.equal(typeof limitedJson.nextCursor, "string");
+    const { monthlyCapControl: _mc2, ...restLimitedSummary } = await (await worker.fetch(`${origin}/v2/billing?detail=false&limit=2`, { headers })).json() as CompactPage;
+    assert.deepEqual(limitedJson, restLimitedSummary);
+    assert.equal((await worker.fetch(`${origin}/v2/billing?detail=maybe`, { headers })).status, 400);
   });
 });

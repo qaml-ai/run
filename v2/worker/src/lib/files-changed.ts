@@ -21,21 +21,32 @@ export const MAX_FILES_CHANGED_LISTED = 50;
  * Directory names whose files are package-manager or tool caches, never the work itself: a path with any of these
  * as a segment is not listed (it is still counted). Written by installs, builds and git, never by hand.
  */
-const NOISE_SEGMENTS = new Set([
-  "node_modules", ".git", ".cache", ".npm", ".pnpm-store", "__pycache__", ".venv", "site-packages",
-  ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".gradle", ".m2", ".rustup",
-]);
+export const NOISE_SEGMENTS: readonly string[] = [
+  "node_modules", ".git", ".cache", ".npm", ".pnpm-store", ".pnpm", "__pycache__", ".venv",
+  "site-packages", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".gradle", ".m2", ".rustup",
+  ".nuget", ".pub-cache",
+];
+const NOISE_SEGMENT_SET = new Set(NOISE_SEGMENTS);
 /** Multi-segment cache directories (a lone `pnpm`, `cache` or `mod` directory may be real work). */
-const NOISE_SEQUENCES = [
-  ".local/share/pnpm", ".yarn/cache", ".yarn/berry", ".cargo/registry", ".cargo/git", "go/pkg/mod", ".bun/install/cache",
-].map((s) => `/${s}/`);
+export const NOISE_SEQUENCES: readonly string[] = [
+  ".local/share/pnpm", ".local/state/pnpm", ".local/share/uv",
+  ".yarn/cache", ".yarn/berry", ".yarn/unplugged",
+  ".cargo/registry", ".cargo/git", "go/pkg/mod",
+  ".bun/install/cache", ".bun/cache",
+];
+const NOISE_SEQUENCE_SLUGS = NOISE_SEQUENCES.map((s) => `/${s}/`);
+/** Single source of truth shared with `lib/run-artifacts.ts` (`ARTIFACT_NOISE_DIRS`, where `.git` is already excluded by git). */
+export const WORKSPACE_NOISE_DIRS: readonly string[] = [
+  ...NOISE_SEGMENTS.filter((s) => s !== ".git"),
+  ...NOISE_SEQUENCES,
+];
 
 /** True for a path inside a package-manager or tool cache (see NOISE_SEGMENTS and NOISE_SEQUENCES). */
 export function isNoisePath(path: string): boolean {
   const segments = path.split("/").filter((s) => s && s !== ".");
-  if (segments.some((s) => NOISE_SEGMENTS.has(s))) return true;
+  if (segments.some((s) => NOISE_SEGMENT_SET.has(s))) return true;
   const joined = `/${segments.join("/")}/`;
-  return NOISE_SEQUENCES.some((seq) => joined.includes(seq));
+  return NOISE_SEQUENCE_SLUGS.some((seq) => joined.includes(seq));
 }
 
 export interface BoundedFilesChanged {

@@ -28,10 +28,12 @@ const hooks = registerHooks({
 after(() => hooks.deregister());
 
 const {
-  MAX_RUN_REPLY_BYTES, MAX_WAIT_SECONDS, boundRunReply, compactRunEvents, parseTaskId, readRunEvents, resolveWaitMs,
-  runTaskId, stillRunningFields, waitSecondsSchema,
+  MAX_RUN_REPLY_BYTES, MAX_WAIT_SECONDS, RUN_REPLY_REST, boundRunReply, compactRunEvents, parseTaskId, readRunEvents,
+  resolveWaitMs, runTaskId, stillRunningFields, waitSecondsSchema,
 } = await import("../worker/src/run-poll.ts");
-const { MAX_FILES_CHANGED_LISTED, boundFilesChanged, isNoisePath } = await import("../worker/src/lib/files-changed.ts");
+const {
+  MAX_FILES_CHANGED_LISTED, boundFilesChanged, isNoisePath,
+} = await import("../worker/src/lib/files-changed.ts");
 const { publicRunRecord } = await import("../worker/src/lib/redact.ts");
 const { followAgentRun, followAndSummarizeRun } = await import("../worker/src/hosted-mcp.ts");
 
@@ -391,10 +393,15 @@ describe("bounded run replies (task_status, get_run, REST run reads)", () => {
   it("noise directories are left out of the list but counted", () => {
     for (const p of [
       "app/node_modules/x/index.js", "repo/.git/HEAD", ".cache/pip/x", ".npm/_cacache/x", ".pnpm-store/v3/x",
-      ".local/share/pnpm/store/v10/files/00/x", "pkg/__pycache__/a.pyc", ".venv/lib/python3.12/site-packages/x.py",
-      "/home/user/.yarn/cache/x.zip", ".cargo/registry/x", "go/pkg/mod/x", "./app/node_modules/y",
+      ".pnpm/pkg@1.0/x", ".local/share/pnpm/store/v10/files/00/x", ".local/state/pnpm/x", ".local/share/uv/python/x",
+      "pkg/__pycache__/a.pyc", ".venv/lib/python3.12/site-packages/x.py", "/home/user/.yarn/cache/x.zip",
+      ".yarn/berry/x", ".yarn/unplugged/pkg/index.js", ".cargo/registry/x", "go/pkg/mod/x", ".bun/install/cache/x", ".bun/cache/x",
+      ".nuget/packages/x", ".pub-cache/hosted/x", "./app/node_modules/y",
     ]) assert.equal(isNoisePath(p), true, p);
-    for (const p of ["src/index.ts", "pnpm/notes.md", "src/cache/lru.ts", "docs/.gitignore", "share/pnpm/x", "mod/go.mod"]) {
+    for (const p of [
+      "src/index.ts", "pnpm/notes.md", "src/cache/lru.ts", "docs/.gitignore", "share/pnpm/x", "mod/go.mod",
+      ".yarnrc.yml", ".yarn/releases/yarn-4.cjs", ".yarn/patches/x.patch", ".npmrc", ".bunfig.toml",
+    ]) {
       assert.equal(isNoisePath(p), false, p);
     }
     const bounded = boundFilesChanged(pnpmRunFiles());
@@ -559,5 +566,28 @@ describe("bounded run replies (task_status, get_run, REST run reads)", () => {
     assert.ok(bytes(sent(reply)) <= MAX_RUN_REPLY_BYTES);
     assert.ok((reply.error as { message: string }).message.length <= 2_000);
     assert.match((reply.truncated as Record<string, string>).inputs, /list_inputs/);
+  });
+
+  it("boundRunReply bounds a task_item reply under 40 KB with taskId/index/status first and pnpm noise hidden", () => {
+    const itemRest = "GET /v2/swarms/swm_1/items/3 returns the full item";
+    const reply = boundRunReply(
+      {
+        taskId: "swarm:swm_1",
+        index: 3, status: "completed", metadata: null, agentId: "agt_3", agentKey: "w-3", runId: "run_3",
+        text: "x".repeat(80_000), output: { huge: "y".repeat(60_000) }, summary: "ok",
+        usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.01, vmMs: 0, agentMs: 5 },
+        costUsd: 0.01, branch: null, ...boundFilesChanged(pnpmRunFiles()), error: null, startedAt: 1, endedAt: 2,
+      },
+      MAX_RUN_REPLY_BYTES,
+      undefined,
+      { ...RUN_REPLY_REST, text: itemRest, output: itemRest },
+    );
+    assert.ok(bytes(sent(reply)) <= MAX_RUN_REPLY_BYTES);
+    assert.deepEqual(Object.keys(reply).slice(0, 3), ["taskId", "index", "status"]);
+    assert.equal(reply.filesChangedCount, 5_000);
+    assert.equal(reply.filesChangedHidden, 4_940);
+    assert.equal(reply.filesChangedTruncated, true);
+    assert.ok((reply.filesChanged as string[]).every((p) => !isNoisePath(p)));
+    assert.match((reply.truncated as Record<string, string>).text, /GET \/v2\/swarms\/swm_1\/items\/3/);
   });
 });
