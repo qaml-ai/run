@@ -223,7 +223,8 @@ The default, `"thread"`, keeps one agent per thread.
   1700000000.000100 · from …]`), never in the sender's words, and its turn's reply goes to that thread.
 - Messages from different threads are separate runs of the one agent, queued in order; each keeps its thread. While
   one thread's run waits (a tool, or a question or approval nobody has answered yet), the others wait behind it, and a
-  person's new message in one thread supersedes their own open question in another.
+  person's new mention in one thread supersedes their own open question in another. Messages that don't address the
+  agent are dropped while any of its threads waits on a question (they neither answer nor supersede it).
 - `send_channel_message` takes `thread` alone: a thread the agent has seen, or `"new"` for a top-level message (a
   daily summary), whose thread is then the agent's too: replies under it reach it as the trigger mode says. Left out,
   it writes in the thread being answered; with no turn to answer (a schedule), at the channel's top level.
@@ -231,8 +232,9 @@ The default, `"thread"`, keeps one agent per thread.
   marked `(quoted)` as the sender's.
 - DMs stay conversations of their own, each with its own agent.
 
-The same applies to scopes wider than a thread (`chat`, `user`, `shared`, a `keyTemplate` without `{thread}`) and to a
-channel that answers as an existing agent: their messages name their thread too. `conversation: "channel"` is refused with those scopes, which already pick the agent.
+Messages also name their thread for scopes wider than a thread (`chat`, `user`, `shared`, a `keyTemplate` without
+`{thread}`) and on a channel that answers as an existing agent. `conversation: "channel"` is refused with a scope
+other than `thread`, which already picks the agent; on a channel that answers as an existing agent it changes nothing.
 
 ## Answer as an agent you already have
 

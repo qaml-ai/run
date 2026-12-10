@@ -79,7 +79,7 @@ export function createChannelToolExtension(options: ChannelToolOptions): Extensi
           files.push({ r2Key, name, contentType: guessType(path), size: bytes.byteLength });
         }
       }
-      const to = args.conversation ? { conversation: args.conversation, ...(args.thread ? { thread: args.thread } : {}) }
+      const to = args.conversation ? { conversation: args.conversation, ...(args.thread ? { thread: args.thread } : args.to === "new" ? { thread: "new" } : {}) }
         : args.to === "new" || args.thread === "new" ? "new" as const
         : args.thread ? { thread: args.thread }
         : "this" as const;

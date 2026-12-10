@@ -821,8 +821,12 @@ export class ChannelDO extends DurableObject<Env> {
       const thread = this.readThread(key);
       // While the agent waits on a question or approval here, unaddressed chatter must neither answer it by text ("ok,
       // checking with finance") nor supersede it with a new turn. Nor can it be a context note: the note is written into
-      // the agent's conversation, which waits behind the parked turn, and would hold this inbox until the answer.
-      const waiting = this.sql().exec("SELECT 1 FROM pending_inputs WHERE target_key = ?1 AND state = 'pending' LIMIT 1", key).toArray().length > 0;
+      // the agent's conversation, which waits behind the parked turn, and would hold this inbox until the answer. The
+      // agent may answer other threads too (`conversation: "channel"`), so a question in any of its threads counts.
+      const waiting = this.sql().exec(
+        "SELECT 1 FROM pending_inputs WHERE (target_key = ?1 OR (?2 IS NOT NULL AND agent_id = ?2)) AND state = 'pending' LIMIT 1",
+        key, thread?.agent_id ?? null,
+      ).toArray().length > 0;
       if (waiting) {
         this.log("inbound", "dropped", { eventId: event.id, detail: "awaiting_input", who });
         return;
@@ -902,6 +906,13 @@ export class ChannelDO extends DurableObject<Env> {
         return;
       }
       const { key: agentKey, id: agentId } = answering;
+      // Unaddressed chatter in a thread new to the agent (`all` mode) while it waits on a question elsewhere: the same
+      // rule as above, known only once the agent is.
+      if (!event.mentionsBot && this.sql().exec("SELECT 1 FROM pending_inputs WHERE agent_id = ?1 AND state = 'pending' LIMIT 1", agentId).toArray().length > 0) {
+        if (ackRef) this.reactLater(cfg, adapter, target, ackRef, false);
+        this.log("inbound", "dropped", { eventId: event.id, detail: "awaiting_input", who });
+        return;
+      }
       this.upsertThread(tkey, target, event.meta, { key: agentKey, id: agentId });
       const agentStub = getAgentStub(this.env, agentId);
 
@@ -930,7 +941,8 @@ export class ChannelDO extends DurableObject<Env> {
         origin,
         channelWatch: { channelId: cfg.id, tenantId: cfg.tenantId, stream: adapter.manifest.capabilities.streaming !== "none" },
         ...(files.length ? { files } : {}),
-        ...(waitsOnOthers ? { supersedeInputs: false } : {}),
+        // Nor may an unaddressed turn, queued before a run asks something, supersede that question.
+        ...(waitsOnOthers || !event.mentionsBot ? { supersedeInputs: false } : {}),
       });
       const now = Date.now();
       const inserted = this.sql().exec(
@@ -1804,7 +1816,8 @@ export class ChannelDO extends DurableObject<Env> {
     let thread: ThreadRow | undefined;
     let topLevel = input.to === "new";
     // The turn being answered decides the conversation; without one (a schedule), the agent's latest.
-    const active = input.runId ? this.readTurn(input.runId) : null;
+    const turn = input.runId ? this.readTurn(input.runId) : null;
+    const active = turn?.agent_id === input.agentId ? turn : null;
     const current = active ? this.readThread(active.target_key) ?? own : own;
     // A thread is only ever one this agent was spoken to in: never a stranger's, another conversation's or another agent's.
     const seenThread = (conversation: string, id: string) => {
