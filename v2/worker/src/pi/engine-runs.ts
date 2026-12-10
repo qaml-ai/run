@@ -1,6 +1,6 @@
 // PiAgentEngine run execution, pending inputs, resume after input, abort.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
-import { asyncResultsData, closeOpenCalls, markDelivered, rowsForRun } from "./async-tool-calls.ts";
+import { asyncResultsData, closeOpenCalls, markDelivered, releaseRunKeys, rowsForRun } from "./async-tool-calls.ts";
 import type { Engine } from "./engine-context.ts";
 import { assertPlatformFunds } from "../starter-credit.ts";
 import { reportFundingBlocked } from "../funding-guard.ts";
@@ -186,6 +186,8 @@ export async function executeRun(t: Engine, params: {
   const { runId, prompt, actor, outputSchema, maxSteps, hints } = params;
   let { spendLimitUsd } = params;
   let slotAcquired = params.slotAcquired;
+  // Set once the prompt is handed to pi: a run that fails before then releases the async results it carried.
+  let submitAttempted = false;
 
   const failImmediately = (code: string, message: string): { record: RunRecord; parked: boolean } => {
     if (slotAcquired) {
@@ -207,6 +209,9 @@ export async function executeRun(t: Engine, params: {
       );
       if (updated.rowsWritten > 0) {
         didFinish = true;
+        // The async results it carried wait for the next run's prompt (a run that may have reached pi is left to
+        // the sweep, which asks pi).
+        if (!submitAttempted && t.host.asyncToolCallsExist?.()) releaseRunKeys(t.host.ctx.storage.sql, runId);
         t.host.recordAndBroadcastEvent(runId, "run_failed", { runId, error: { code, message } });
       }
     });
@@ -432,6 +437,7 @@ export async function executeRun(t: Engine, params: {
       ...(asyncRows.length > 0 ? { asyncResults: asyncResultsData(asyncRows, formatCustomToolOutput) } : {}),
     };
     tracker.submitting = true;
+    submitAttempted = true;
     try {
       await t.harness.submit(userInput, {
         operationId: runId,

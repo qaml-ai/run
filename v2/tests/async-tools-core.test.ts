@@ -553,6 +553,75 @@ test("async client tools: core primitive", { timeout: 420_000 }, async (t) => {
     assert.doesNotMatch((await runRows(reset)).find((r) => r.id === next.id)!.prompt, /Result of tool call/);
   });
 
+  await t.test("owners: closed calls start no run, an answer gets its own run, a refused scope strands no other", async () => {
+    const agentId = await asyncAgent("async-owners", { tools: [lookup] });
+    const alice = { actor: "alice", keyScope: "scope-a" };
+    const bob = { actor: "bob", keyScope: "scope-b" };
+    // Alice: two calls in one run; one result her scope refuses (released, unclaimed), then an interrupt closes the
+    // other. Neither starts a run.
+    const aliceRun = await runOnce(agentId, 'Two [PARALLEL_CALL:lookup {"id":"a1"}] [PARALLEL_CALL:lookup {"id":"a2"}]', alice);
+    const [closed, refused] = aliceRun.toolCalls.filter((c) => c.name === "lookup").map((c) => c.id) as [string, string];
+    await call(agentId, "testRefuseScope", "scope-a");
+    const refusedRes = await answer(agentId, refused, "alice order", { actor: "alice" });
+    assert.equal(refusedRes.id, aliceRun.id, "no delivery run: the answer gets the call's own run");
+    await v2("POST", `/v2/agents/${agentId}/abort`, {});
+    assert.equal((await rows(agentId)).find((r) => r.call_id === closed)!.closed_by, "interrupt");
+    assert.equal((await deliveryRuns(agentId)).length, 0);
+    // Bob answers his own call: his run, with his actor, and nothing of alice's.
+    const { callId: bobCall } = await openCall(agentId, "b1", bob);
+    const bobRes = await answer(agentId, bobCall, "bob order", { actor: "bob" });
+    const delivered = await deliveryRuns(agentId);
+    assert.equal(delivered.length, 1, "one delivery run, bob's");
+    assert.equal(bobRes.id, delivered[0]!.id, "bob gets the run carrying his call");
+    assert.equal(delivered[0]!.actor, "bob");
+    assert.equal(delivered[0]!.billing_key_scope, "scope-b");
+    assert.doesNotMatch(delivered[0]!.prompt, /alice order|stopped before it finished/);
+    assert.match((await waitRun(agentId, bobRes.id)).text, /bob order/);
+    const byId = new Map((await rows(agentId)).map((r) => [r.call_id, r]));
+    assert.equal(byId.get(closed)!.delivery_key, null, "the interrupted call waits for alice's next run");
+    assert.equal(byId.get(refused)!.delivery_key, null, "the refused result waits for alice's next run");
+    // Alice's next run carries both, ahead of her text.
+    await call(agentId, "testRefuseScope", null);
+    const next = await runOnce(agentId, "Hi", alice);
+    const prompt = (await runRows(agentId)).find((r) => r.id === next.id)!.prompt;
+    assert.ok(prompt.includes(`Result of tool call ${refused} (lookup):\nalice order`), prompt);
+    assert.ok(prompt.includes(`Result of tool call ${closed} (lookup): it failed.\nThis tool call was stopped before it finished.`), prompt);
+    assert.ok(prompt.startsWith("Result of tool call ") && prompt.endsWith("\n\nHi"), "both results come before the user's text");
+  });
+
+  await t.test("a queued delivery run that is cancelled, or fails on its budget before its submit, releases its results at once", async () => {
+    const agentId = await asyncAgent("async-cancel-queued", { tools: [lookup, slow] });
+    const { callId } = await openCall(agentId);
+    const turn = await holdTurn(agentId);
+    const res = await answer(agentId, callId, "order c shipped");
+    assert.equal((await getRun(agentId, res.id)).status, "queued");
+    const cancelled = await v2<Run>("POST", `/v2/agents/${agentId}/runs/${res.id}/cancel`, {});
+    assert.equal(cancelled.body.status, "cancelled", JSON.stringify(cancelled.body));
+    assert.equal((await rows(agentId))[0]!.delivery_key, null, "released in the cancel itself");
+    releaseHook();
+    await waitRun(agentId, turn);
+    const next = await runOnce(agentId, "Next");
+    assert.match((await runRows(agentId)).find((r) => r.id === next.id)!.prompt, /order c shipped\n\nNext$/);
+
+    // A session run with a $0.50 budget spends $0.60 while a delivery waits behind it: the delivery fails on the
+    // budget before it reaches pi, and its result is released for the next run at once.
+    const budgeted = await asyncAgent("async-budget-queued", { tools: [lookup, slow] });
+    const { callId: c2 } = await openCall(budgeted);
+    const before = held.length;
+    const session = await call<Run>(budgeted, "startSessionRun", { prompt: "Wait [DELAY:1500] [COST:0.6] [CALL:slow {}]", wait: false }, undefined, 0.5);
+    await eventually(async () => (await getRun(budgeted, session.id)).status === "running", "the session run never started");
+    const res2 = await answer(budgeted, c2, "order d shipped");
+    assert.equal((await getRun(budgeted, res2.id)).status, "queued", "queued behind the session run, under its budget");
+    await eventually(() => held.length > before, "the slow tool never started");
+    releaseHook();
+    await waitEnded(budgeted, session.id);
+    const failed = await waitEnded(budgeted, res2.id);
+    assert.equal(failed.status, "failed", JSON.stringify(failed));
+    assert.equal((failed as Run & { error?: { code: string } }).error?.code, "spend_limit_exceeded");
+    assert.equal((await rows(budgeted))[0]!.delivery_key, null, "released when the run failed");
+    assert.equal((await rows(budgeted))[0]!.status, "answered");
+  });
+
   await t.test("10: with the flag off a client tool parks on an input, as before, and writes no async row", async () => {
     const created = await v2<{ id: string }>("PUT", "/v2/agents/async-off", { model: "mock/default", builtins: [], tools: [lookup] });
     const agentId = created.body.id;

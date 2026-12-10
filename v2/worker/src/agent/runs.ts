@@ -36,7 +36,7 @@ import { normalizeTaskNotify } from "../lib/task-notify.ts";
 import { assertNotForkSeeding, sealStoredHeaders } from "./storage.ts";
 import { readMemoryMounts } from "./workspace.ts";
 import { asyncCallsExist, respondEarlyToAsyncToolCall, respondToAsyncToolCall, settleAsyncDeliveries } from "./async-tools.ts";
-import { DELIVERY_KEY_PREFIX, formatLateResults, releaseKey, RUN_KEY_PREFIX, takeForRun, withLateResults } from "../pi/async-tool-calls.ts";
+import { DELIVERY_KEY_PREFIX, formatLateResults, releaseKey, releaseRunKeys, RUN_KEY_PREFIX, takeForRun, withLateResults } from "../pi/async-tool-calls.ts";
 import { formatCustomToolOutput } from "../pi/engine-extensions.ts";
 
 export const EXPECTED_RUN_FAILURES = new Set([
@@ -801,6 +801,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     }
 
     if (adm.status === "cancelled") {
+      if (asyncCallsExist(t)) releaseRunKeys(t.ctx.storage.sql, runId);
       return materializeRunRecord(t, runId);
     }
 
@@ -815,6 +816,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         const current = readRunRowOrNull(t, runId);
         if (!current || current.status === "cancelled" || current.status === "completed" || current.status === "failed") {
           releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId, preacquiredSlot: true });
+          if (asyncCallsExist(t)) releaseRunKeys(t.ctx.storage.sql, runId);
         } else if (wait && hints?.waitForQueued) {
           return waitForRunSettlement(t, runId);
         }
@@ -826,6 +828,9 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         queuedAt: adm.queuedAt,
         queuePosition: adm.queuePosition,
       });
+      // A run waiting for a tenant slot may hold async results (its own prompt's or a delivery's): the sweep stays
+      // armed while it waits.
+      if (asyncCallsExist(t)) await t.scheduleNextAlarm().catch(() => {});
       if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live" });
       if (wait && hints?.waitForQueued) {
         return waitForRunSettlement(t, runId);
@@ -850,6 +855,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       const current = readRunRowOrNull(t, runId);
       if (!current || current.status === "cancelled" || current.status === "completed" || current.status === "failed") {
         releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId, preacquiredSlot: true });
+        if (asyncCallsExist(t)) releaseRunKeys(t.ctx.storage.sql, runId);
       }
       return current ? materializeRunRecordFromRow(t, current, cfg) : materializeRunRecord(t, runId);
     }
@@ -1244,6 +1250,9 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
       );
       if (updated.rowsWritten > 0) {
         didFinish = true;
+        // executeRun handles its own errors (and releases only before its submit): this one ended the run before
+        // pi had its prompt.
+        if (asyncCallsExist(t)) releaseRunKeys(t.ctx.storage.sql, runId);
         t.recordAndBroadcastEvent(runId, "run_failed", { runId, error: { code, message } });
       }
     });
@@ -1780,9 +1789,9 @@ export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; superse
   if (body?.keepQueued && !t.destroying) {
     t.ctx.waitUntil(t.drainRunQueue());
   }
-  // Async results steered into the aborted turn and withdrawn by pi go back to waiting for the next run's prompt.
-  // After the alarm work above (a batch left claimed is swept by that alarm), and not even awaited on an agent that
-  // never had an async call.
+  // Async results whose queued run the abort cancelled go back to waiting for the next run's prompt. After the alarm
+  // work above (a batch left claimed is swept by that alarm), and not even awaited on an agent that never had an
+  // async call.
   if (!t.destroying && asyncCallsExist(t)) await settleAsyncDeliveries(t, { sweep: false }).catch(() => {});
   return res;
 }
@@ -1960,6 +1969,7 @@ export async function failQueuedRun(
     );
     if (updated.rowsWritten > 0) {
       didFinish = true;
+      if (asyncCallsExist(t)) releaseRunKeys(t.ctx.storage.sql, runId, now);
       t.recordAndBroadcastEvent(runId, "run_failed", { runId, error: { code, message } });
     }
   });
@@ -2015,6 +2025,7 @@ export async function cancelRun(t: Agent, runId: string): Promise<RunRecord> {
     );
     if (res.rowsWritten > 0) {
       didCancel = true;
+      if (asyncCallsExist(t)) releaseRunKeys(t.ctx.storage.sql, runId, now);
       t.alarmJobs.pushSync({
         id: `${SLOT_RELEASE_JOB_FN}:${runId}`,
         fn: SLOT_RELEASE_JOB_FN,

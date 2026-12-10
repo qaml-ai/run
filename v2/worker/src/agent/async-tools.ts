@@ -123,7 +123,8 @@ export async function respondToAsyncToolCall(t: Agent, toolCallId: string, body:
     return { ok: true, run: runRecordFor(t, row.run_id) };
   }
   if (outcome === "duplicate") return { ok: true, run: runRecordFor(t, row.run_id) };
-  const started = await deliverLateResults(t);
+  // Only this call's owner's results are delivered here, and the answer gets the run that carries its own call.
+  const started = await deliverLateResults(t, { owner: ownerOfRun(t, row.run_id), callId: toolCallId });
   return { ok: true, run: started ?? runRecordFor(t, row.run_id) };
 }
 
@@ -165,17 +166,28 @@ function sessionBudgetUsd(t: Agent): number | null {
   return row && Number.isFinite(row.b) ? row.b : null;
 }
 
+/** The actor and key scope of the run that made a call. */
+function ownerOfRun(t: Agent, runId: string): AsyncOwner {
+  const row = t.ctx.storage.sql
+    .exec<{ actor: string | null; key_scope: string | null }>(`SELECT actor, billing_key_scope AS key_scope FROM runs WHERE id = ?1`, runId)
+    .toArray()[0];
+  return { actor: row?.actor ?? null, keyScope: row?.key_scope ?? null };
+}
+
 /**
- * Deliver the answered async results no delivery holds yet, one batch (one owner) at a time, each in a queued run of
- * its own, in answer order. With `retryKey`, deliver that claimed batch again under the same key. Returns the first
- * run it started, or null. A refusal releases the batch for the next run's prompt; any other error
- * leaves it claimed for the sweep.
+ * Deliver one owner's posted results that no delivery holds yet, a batch at a time, each in a queued run of its own,
+ * in answer order. Other owners' results are never touched here (each answer delivers its own owner's), and calls the
+ * server closed wait for the owner's next run. Returns the run carrying `callId` when it was delivered, else the
+ * first run started, else null. With `retryKey`, deliver that claimed batch again under the same key. A refusal
+ * releases the batch for the next run's prompt; any other error leaves it claimed for the sweep.
  */
-export async function deliverLateResults(t: Agent, retryKey?: string): Promise<RunRecord | null> {
+export async function deliverLateResults(t: Agent, opts: { owner: AsyncOwner; callId?: string } | { retryKey: string }): Promise<RunRecord | null> {
   let first: RunRecord | null = null;
+  let forCall: RunRecord | null = null;
   for (;;) {
-    if (t.destroying) return first;
+    if (t.destroying) break;
     const sql = t.ctx.storage.sql;
+    const retryKey = "retryKey" in opts ? opts.retryKey : null;
     const key = retryKey ?? `${DELIVERY_KEY_PREFIX}${randomId("d", 12)}`;
     let rows: AsyncToolCallRow[];
     let owner: AsyncOwner;
@@ -184,17 +196,19 @@ export async function deliverLateResults(t: Agent, retryKey?: string): Promise<R
       owner = ownerOfKey(sql, key);
       touchKey(sql, key);
     } else {
-      const claimed = claimForDelivery(sql, key);
-      if (!claimed) return first;
-      ({ rows, owner } = claimed);
+      owner = (opts as { owner: AsyncOwner }).owner;
+      rows = claimForDelivery(sql, key, owner) ?? [];
     }
-    if (rows.length === 0) return first;
+    if (rows.length === 0) break;
     // The batch is claimed: arm the sweep before awaiting anything, so an eviction cannot strand it.
     await t.scheduleNextAlarm().catch(() => {});
     const rec = await deliverBatch(t, key, rows, owner);
     first ??= rec;
-    if (retryKey || !rec) return first;
+    const callId = "callId" in opts ? opts.callId : undefined;
+    if (rec && callId && rows.some((r) => r.call_id === callId)) forCall = rec;
+    if (retryKey || !rec) break;
   }
+  return forCall ?? first;
 }
 
 async function deliverBatch(t: Agent, key: string, rows: AsyncToolCallRow[], owner: AsyncOwner): Promise<RunRecord | null> {
@@ -276,7 +290,7 @@ export async function settleAsyncDeliveries(t: Agent, opts: { sweep: boolean; no
         logEvent("async_tool_delivery_released", { runId: run?.id ?? submissionId, status: run?.status ?? "withdrawn" }, { level: "warn" });
       } else if (!sub && !run && opts.sweep && key.startsWith(DELIVERY_KEY_PREFIX)) {
         // No run was made for the batch (cut off after its claim): deliver it again, same key.
-        await deliverLateResults(t, key);
+        await deliverLateResults(t, { retryKey: key });
       } else if (!sub && !run) {
         if (!key.startsWith(DELIVERY_KEY_PREFIX)) releaseKey(sql, key); // its run's insert was rolled back
       } else if (opts.sweep) {

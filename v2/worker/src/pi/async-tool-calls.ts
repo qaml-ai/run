@@ -1,8 +1,9 @@
 // Async client tool calls (`AgentConfig.asyncTools.enabled`): a client custom tool (`spec.client`) answers its pi
 // round at once with a "still running" result, and the client's real result reaches the model later, as a user-role
-// input (a steer into the active run, or a new run). One `async_tool_calls` row per call is the call's state, the
-// idempotency record for answers and the delivery outbox: answering writes the row, delivery stamps a `delivery_key`
-// on the rows it carries and marks them `delivered` only once pi holds the input that carries them.
+// input: the prompt of a queued run of its own, or in front of the caller's next run. One `async_tool_calls` row per
+// call is the call's state, the idempotency record for answers and the delivery outbox: answering writes the row,
+// delivery stamps a `delivery_key` on the rows it carries and marks them `delivered` only once pi placed the input
+// that carries them.
 //
 // Rows are never garbage-collected: they are bounded by the model's tool calls and go with the agent's storage.
 // Everything here is plain SQL on the object's own SQLite, so it works in any isolate and code version that created
@@ -184,12 +185,13 @@ export type AsyncOwner = { actor: string | null; keyScope: string | null };
 
 type ClaimRow = { call_id: string; result_json: string | null; actor: string | null; key_scope: string | null };
 
-function claim(sql: SqlStorage, key: string, owner: AsyncOwner | null, now: number): { rows: AsyncToolCallRow[]; owner: AsyncOwner } | null {
+/** `clientOnly`: only results the client posted (a delivery); otherwise also calls the server closed (a run's prompt). */
+function claim(sql: SqlStorage, key: string, owner: AsyncOwner | null, now: number, clientOnly = false): { rows: AsyncToolCallRow[]; owner: AsyncOwner } | null {
   const candidates = sql
     .exec<ClaimRow>(
       `SELECT c.call_id, c.result_json, r.actor AS actor, r.billing_key_scope AS key_scope
          FROM async_tool_calls c LEFT JOIN runs r ON r.id = c.run_id
-         WHERE c.status = 'answered' AND c.delivery_key IS NULL
+         WHERE c.status = 'answered' AND c.delivery_key IS NULL${clientOnly ? " AND c.closed_by = 'client'" : ""}
          ORDER BY c.updated_at, c.rowid`,
     )
     .toArray();
@@ -216,11 +218,12 @@ function claim(sql: SqlStorage, key: string, owner: AsyncOwner | null, now: numb
 }
 
 /**
- * Stamp the oldest answered rows no delivery holds, of one owner and within ASYNC_BATCH_MAX_BYTES, with a new key,
- * and return the batch and its owner (null: nothing to deliver).
+ * Stamp the oldest results the client posted for `owner` that no delivery holds, within ASYNC_BATCH_MAX_BYTES, with
+ * a new key, and return the batch (null: nothing to deliver). Calls the server closed (an interrupt, a removed tool)
+ * never start a run of their own: they wait for that owner's next run's prompt.
  */
-export function claimForDelivery(sql: SqlStorage, key: string, now = Date.now()): { rows: AsyncToolCallRow[]; owner: AsyncOwner } | null {
-  return claim(sql, key, null, now);
+export function claimForDelivery(sql: SqlStorage, key: string, owner: AsyncOwner, now = Date.now()): AsyncToolCallRow[] | null {
+  return claim(sql, key, owner, now, true)?.rows ?? null;
 }
 
 /** In a new run's insert transaction: the answered rows of the run's own actor and key scope go into its prompt. */
@@ -274,6 +277,20 @@ export function releaseKey(sql: SqlStorage, key: string, now = Date.now()): void
   );
 }
 
+/**
+ * A run that ended before pi took its prompt (cancelled, failed in admission or before its submit): the batches it
+ * carried, its own prompt's (`run:<id>`) and the delivery batch it was started for (its `async:` idempotency key), go
+ * back to waiting for the next run's prompt, in the same transaction as the run's end.
+ */
+export function releaseRunKeys(sql: SqlStorage, runId: string, now = Date.now()): void {
+  sql.exec(
+    `UPDATE async_tool_calls SET delivery_key = NULL, updated_at = ?2
+       WHERE status = 'answered' AND (delivery_key = ?3 || ?1
+         OR delivery_key = (SELECT idempotency_key FROM runs WHERE id = ?1 AND idempotency_key LIKE ?4 || '%'))`,
+    runId, now, RUN_KEY_PREFIX, DELIVERY_KEY_PREFIX,
+  );
+}
+
 /** Keys of batches a delivery claimed and has not delivered, oldest first, with when they were last touched. */
 export function pendingDeliveryKeys(sql: SqlStorage): Array<{ key: string; updatedAt: number }> {
   return sql
@@ -287,10 +304,6 @@ export function pendingDeliveryKeys(sql: SqlStorage): Array<{ key: string; updat
     .map((r) => ({ key: r.key, updatedAt: r.updated_at }));
 }
 
-/** True when some answered row waits for a delivery (none claimed it yet). */
-export function hasUnclaimedAnswers(sql: SqlStorage): boolean {
-  return sql.exec(`SELECT 1 FROM async_tool_calls WHERE status = 'answered' AND delivery_key IS NULL LIMIT 1`).toArray().length > 0;
-}
 
 // ---- What the model reads ----
 

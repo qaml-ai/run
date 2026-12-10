@@ -1,7 +1,7 @@
 import base, { AgentDO as BaseAgentDO } from "./alarm-jobs-worker.ts";
 import { deliverLateResults, settleAsyncDeliveries } from "../../worker/src/agent/async-tools.ts";
 import { CamelRunUserEntry } from "../../worker/src/pi/migrate.ts";
-import { type Env, type StartRunHints, type StartRunInput } from "../../worker/src/types.ts";
+import { ApiError, type Env, type StartRunHints, type StartRunInput } from "../../worker/src/types.ts";
 export * from "./alarm-jobs-worker.ts";
 
 type FailMode = "off" | "once" | "always";
@@ -10,6 +10,12 @@ type FailMode = "off" | "once" | "always";
 export class AgentDO extends BaseAgentDO {
   private failDelivery: FailMode = "off";
   private periodicAtDelivery: number | null = null;
+  private refusedScope: string | null = null;
+
+  /** An async delivery for this key scope is refused for good (402), as an unfunded scope's would be. */
+  testRefuseScope(scope: string | null): void {
+    this.refusedScope = scope;
+  }
 
   testAsyncRows() {
     return this.ctx.storage.sql.exec(`SELECT * FROM async_tool_calls ORDER BY rowid`).toArray();
@@ -36,6 +42,9 @@ export class AgentDO extends BaseAgentDO {
   override async startRun(body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number) {
     if (body.idempotencyKey?.startsWith("async:")) {
       this.periodicAtDelivery = this.testPeriodicAt();
+      if (this.refusedScope !== null && body.keyScope === this.refusedScope) {
+        throw new ApiError(402, "insufficient_credits", "test: this key scope cannot pay");
+      }
       if (this.failDelivery !== "off") {
         if (this.failDelivery === "once") this.failDelivery = "off";
         throw new Error("test: delivery interrupted");
@@ -78,7 +87,7 @@ export class AgentDO extends BaseAgentDO {
 
   /** `deliverLateResults` now, as an answer calls it. */
   async testDeliver(): Promise<string | null> {
-    return (await deliverLateResults(this as never))?.id ?? null;
+    return (await deliverLateResults(this as never, { owner: { actor: null, keyScope: null } }))?.id ?? null;
   }
 
   /** `CamelRunUserEntry.data` of every input in pi's transcript, oldest first. */
