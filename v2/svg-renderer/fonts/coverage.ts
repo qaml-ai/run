@@ -99,8 +99,8 @@ const bundledExtraRanges: ReadonlyArray<readonly [BundledExtraScriptId, RangeLis
 // Devanagari is deliberately NOT served: rustybuzz 0.7.0 (bundled by every published @resvg/resvg-wasm, including
 // 2.7.0-alpha.2) places pre-base vowel signs on top of the next letter and can swallow spaces (किरण, निशा, दिव्या), with
 // any Devanagari font. Until a resvg-wasm build with a newer rustybuzz ships, Devanagari text is substituted with "?"
-// like any other uncovered script instead of drawing overlapping letters. fonts/NotoSansDevanagari-Regular.ttf stays
-// in the repo so re-enabling is a matter of restoring the "devanagari" entry above and its import in index.ts.
+// like any other uncovered script instead of drawing overlapping letters. Re-enabling requires fetching
+// NotoSansDevanagari-Regular.ttf (OFL-1.1), restoring the "devanagari" entry above, and importing it in index.ts.
 export const devanagariRanges: RangeList = [
   [0x900, 0x97f], [0x1cd0, 0x1cf6], [0x1cf8, 0x1cf9], [0xa830, 0xa839], [0xa8e0, 0xa8ff], [0x11b00, 0x11b09],
 ];
