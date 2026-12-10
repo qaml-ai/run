@@ -15,7 +15,7 @@ This document covers five things:
 - the build order relative to option C's C1–C4 and the ledger rows it touches (§5).
 
 It builds on [camel-fs.md](camel-fs.md) §1.4–§1.5 (Firecracker on nested KVM; jobs and computers on one substrate)
-and on the job-hosts plan, whose image, netns pool, egress proxy and isolation suite stay.
+and on the job-hosts plan (removed 2026-12-10), whose image, netns pool, egress proxy and isolation suite stay.
 
 ## 1. One host process: the TypeScript host agent folds into `camelfsd host`
 
