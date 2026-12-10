@@ -105,7 +105,7 @@ The tenant Hosted MCP server (`/mcp` and `/v2/mcp`) exposes resource-grouped too
   - `history` — paginated commit log (`ref`, `limit`, `cursor`)
   - `diff` — diff between refs/commits (`from`, `to?`, `path?`, `statOnly?`, `contextLines?`, `maxBytes?`)
   - `read_all` — cursor- and byte-bounded repository snapshot (`at?`, `path?`, `limit?`, `cursor?`, `maxBytes? <= 49152`)
-  - `list_tokens` — repository token metadata only (never returns secret tokens; requires tenant API key with `repo:write`, denied for OAuth tokens). Minting and revoking repo tokens (`POST`/`DELETE /v2/repos/:repoId/tokens*`) remain REST/console-only.
+  - `list_tokens` — repository token metadata only (never returns secret tokens; requires tenant API key with `repo:write`, denied for OAuth tokens). Minting and revoking repo tokens (`POST`/`DELETE /v2/repos/:repoId/tokens*`) require an admin API key via `admin_keys_write` (see Admin tools below).
 - **`repos_write`** (`repo:write`, `destructiveHint: true`): mutate camelFS repositories with `action`:
   - `create`, `delete` (`confirm: true`), `fork` (`name?`, `sourceRef?`, `atCommit?`, `shallow?`), `refs` (create/update ref; `delete: true` requires `confirm: true`), `lease` (acquire/release ref lock), `restore` (`targetCommit`, `confirm: true`), `write_batch` (`puts`/`deletes`/`moves`/uploaded `blob` hashes), and `upload_blob` (`<= 1 MiB` inline; larger blobs stream via `PUT /v2/repos/:repoId/blobs/:hash`).
 - **`swarms_read`** (`agent:read`, `readOnlyHint: true`): `list` swarms with optional `status`, `limit`, and `cursor`.
@@ -133,7 +133,7 @@ The v2 Hosted Tenant MCP server (`/mcp`, `/v2/mcp`) provides two resource-groupe
   - `update_settings`: requires `confirm: true`; updates `defaultModel` and/or `setup` (`PATCH /v2/settings`).
   - `dismiss_v1_migration`: dismisses the v1 migration notice (`POST /v2/me/v1-migration/dismiss`).
 
-**Held back from Hosted MCP** (use the web console or direct authenticated REST API keys): minting or revoking API keys or repo tokens, writing/deleting provider keys or stored credentials, reading/rotating `webhooks/notify-secret`, billing checkout / monthly cap / auto-top-up card & charge mutations, and mutating team invites or member roles.
+**Admin-key-only mutations & secret reads**: minting or revoking API keys or repo tokens, writing/deleting provider keys or stored credentials, reading/rotating `webhooks/notify-secret`, billing checkout / monthly cap / auto-top-up card & charge mutations, and mutating team invites or member roles require an admin API key + `confirm: true` via the `admin_*` tools below (OAuth sessions are rejected).
 
 ## Tenant Hosted MCP: Agent, Definition, and Account Parity
 
@@ -178,4 +178,27 @@ Security and bounding rules:
 - **Explicit confirmation.** `confirm: true` is required for `channels_write` `delete`, `access.mode: "anyone"` (open channel access), and `outboundUrl`, as well as `webhooks_write` `create`, `delete`, and `update` when changing `url` or `events` (toggling `enabled` alone does not require `confirm`).
 - **SSRF protection.** Webhook URLs and channel `outboundUrl` values are checked with `assertSafeWebhookUrl` (HTTPS only, no private/loopback/metadata IPs or local hostnames).
 - **Cursor-bounded replies.** Responses are capped at 40 KB of valid JSON with `limit`, `cursor`, `nextCursor`, `total`, and `truncated` serialized before data arrays.
-- **Held back.** `GET /v2/webhooks/notify-secret` and `POST /v2/webhooks/notify-secret/rotate` remain REST and console-only.
+- **Notify secret (admin API key only).** `GET /v2/webhooks/notify-secret` and `POST /v2/webhooks/notify-secret/rotate` require an admin API key + `confirm: true` via `admin_credentials_read` / `admin_credentials_write` (see Admin tools below; OAuth rejected).
+
+## Admin tools (API-key only)
+
+The hosted tenant MCP server (`https://run.camelai.com/v2/mcp`, `/mcp`) also exposes resource-grouped admin tools for tenant API keys with `admin` (`*` or explicit admin scope + the strictest REST scope required for the action):
+
+| Tool | Read / Write | Required scopes | Actions |
+| --- | --- | --- | --- |
+| `admin_keys_read` | Read metadata | `admin` (`repo:write` for repo tokens) | `list_tokens`, `list_repo_tokens`, `list_agentcore_access_keys` |
+| `admin_keys_write` | Write | `admin` (`repo:write` for repo tokens) | `create_token`, `revoke_token` (active key requires `revokeSelf: true`, matching REST `409 cannot_revoke_active_key`), `create_repo_token`, `revoke_repo_token`, `create_agentcore_access_key`, `delete_agentcore_access_key` |
+| `admin_credentials_read` | Read metadata + secret read | `admin` + `credential:read`/`credential:write`, `anthropic:read`, or `*` | `list_credentials`, `get_credential`, `list_credential_audit`, `read_notify_secret` (plaintext secret, requires `confirm: true`), CMA & OpenAI vault reads |
+| `admin_credentials_write` | Write | `admin` + `credential:write`, `anthropic:write`, or `*` | `put_credential`, `delete_credential`, `rotate_notify_secret`, CMA & OpenAI vault/credential create/update/delete/archive, `regenerate_cma_webhook_secret`, `rotate_cma_session_github_token` |
+| `admin_providers_read` | Read metadata | `*` | `list_providers`, `list_key_scope_providers` |
+| `admin_providers_write` | Write | `*` | `put_provider`, `delete_provider`, `put_key_scope_provider`, `delete_key_scope_provider`, `delete_key_scope` (shares REST SSRF/allowlist validation on `baseUrl`) |
+| `admin_team_read` | Read | `admin` + `team:read` | Paginated team profile, `members`, `invites`, `limits` |
+| `admin_team_write` | Write | `admin` + `team:write` (`team:read` for self-remove) | `rename_team`, `create_invites`, `resend_invite`, `revoke_invite`, `update_member_role`, `remove_member` (shares REST team validation & admin API key support) |
+| `admin_billing_write` | Write | `admin` + `billing:write` | `update_billing` ($1–$10,000 cap bounds), `create_checkout` (returns Stripe Checkout URL only), `update_auto_top_up`, `start_auto_top_up_card`, `complete_auto_top_up_card`, `remove_auto_top_up_card` |
+| `admin_import` | Write / External | `*` (`admin` + `agentcore:write` for AgentCore) | `langgraph`, `agentcore`, `anthropic`, `openai` |
+
+- **No OAuth access.** All `admin_*` tools use `disallowOAuth: true` and are omitted from `tools/list` (and refused on `tools/call`) on OAuth MCP sessions.
+- **Explicit confirmation.** Every write action across `admin_*_write` / `admin_import` and plaintext secret reads (`admin_credentials_read` with `action: "read_notify_secret"`) require `confirm: true` explicitly; missing or `false` fails with `confirmation_required`.
+- **Once-only secrets & redaction.** Newly created or rotated tokens, AgentCore access keys, webhook signing secrets, and plaintext notify secret reads are returned once in the tool response (`Cache-Control: no-store`) and redacted at persistence/logging boundaries (`logEvent`, Analytics Engine, `tool_call_*` events, `codemode_nested_calls`, and ops transcripts). Tools marked `_meta["camelrun/sensitive"]: true` are also excluded when installing MCP tools inside camelRun agents (direct or codemode), so admin secrets never enter agent context, history, or search indexes.
+- **No self-escalation.** `create_token` enforces the REST `assertCanMintScopes` check; a key cannot mint broader scopes than it holds.
+- **Account / tenant deletion.** There is no public REST route for self-serve account or tenant deletion, so no MCP deletion tool is exposed.

@@ -2722,6 +2722,172 @@ async function memoryBetaGuard(c: C, next: () => Promise<void>): Promise<Respons
   await next();
 }
 
+async function executeRotateSessionGitHubToken(
+  cma: Cma,
+  sessionId: string,
+  resourceId: string,
+  authorizationToken: unknown,
+): Promise<Json> {
+  if (!ID_RE.test(sessionId)) throw notFound("Session", sessionId);
+  const doc = await loadSession(cma, sessionId);
+  const found = findResource(doc, resourceId);
+  if (found.resource.type !== "github_repository" || !found.github) {
+    throw invalid(`Only github_repository resources support authorization_token rotation; this is a ${String(found.resource.type)} resource`);
+  }
+  if (authorizationToken === undefined || authorizationToken === null) throw invalid("authorization_token: field required");
+  const token = github.parseToken(authorizationToken);
+  if (doc.session.archived_at) throw invalid("Archived sessions cannot be updated");
+  await github.storeGitHubToken(cma.env, cma.tenant, cma.auth.tenantId, doc.session.id as string, found.resource.id as string, token);
+  const now = new Date().toISOString();
+  found.github.hasToken = true;
+  found.resource.updated_at = now;
+  doc.session.updated_at = now;
+  await saveSession(cma, doc);
+  return found.resource;
+}
+
+async function executeAnthropicImport(cma: Cma, body: Json): Promise<Json> {
+  const assertMcpUrl = mcpUrlGuard(cma.env);
+  const report = await importFromAnthropic(body, {
+    putAgentVersions: async (agent, versions) => {
+      for (const v of versions) {
+        await cma.tenant.compatPut(NS_AGENT_VERSION, versionId(agent.id as string, v.version as number), v, agent.id as string);
+      }
+      await cma.tenant.compatPut(NS_AGENT_VERSION, versionId(agent.id as string, agent.version as number), agent, agent.id as string);
+      await cma.tenant.compatPut(NS_AGENT, agent.id as string, { agent });
+    },
+    createEnvironment: async (environment) => {
+      await cma.tenant.compatPut(NS_ENV, environment.id as string, {
+        environment: {
+          id: environment.id,
+          archived_at: environment.archived_at ?? null,
+          config: normalizeEnvConfigLenient(environment.config),
+          created_at: environment.created_at ?? new Date().toISOString(),
+          description: typeof environment.description === "string" ? environment.description : null,
+          metadata: normalizeMetadata(environment.metadata ?? {}),
+          name: typeof environment.name === "string" ? environment.name : String(environment.id),
+          scope: environment.scope === "account" ? "account" : "organization",
+          type: "environment",
+          updated_at: environment.updated_at ?? new Date().toISOString(),
+        },
+      });
+    },
+    createSession: async (session, messages, files, systemMessages) => {
+      const camelKey = `cma_${session.id as string}`;
+      // An imported session runs under its environment's policy, as a new session on it does (sessionPolicy). Without
+      // it (not found at Anthropic) the session is marked and takes no new messages until it is imported.
+      const envDoc = await cma.tenant.compatGet(NS_ENV, String(session.environment_id ?? ""));
+      const { network, workspace, sandbox } = sessionPolicy(cma.env, (envDoc?.environment as Json | undefined) ?? null, session.agent as Json, { imported: true });
+      const config: AgentUpsertInput = {
+        ...camelConfigFor(session.agent as Json, { model: await modelRoute(cma) }),
+        ...(network ? { network } : {}),
+        ...(workspace ? { workspace } : {}),
+        ...(sandbox ? { sandbox } : {}),
+      };
+      // Its system messages go on at the end of the instructions, as for a session's own (`system-message.ts`).
+      const systemTexts = systemMessages.map((m) => systemMessageText(m.content));
+      if (systemTexts.length > 0) config.instructions = [config.instructions, ...systemTexts].filter(Boolean).join("\n\n");
+      // copy_files: the session's outputs go into a workspace repo made for it, given to its agent below.
+      const written: Array<{ path: string; error?: string }> = [];
+      if (files.length > 0) {
+        let repoId: string | null = null;
+        try {
+          repoId = (await v2<{ repoId: string }>(cma, "POST", "/v2/repos", { name: `${camelKey}-repo` })).repoId;
+        } catch (err) {
+          const why = `creating the session's workspace failed: ${(err as Error).message}`;
+          for (const f of files) written.push({ path: f.path, error: why });
+        }
+        if (repoId) {
+          config.repoId = repoId;
+          for (const f of files) {
+            try {
+              await v2(cma, "POST", `/v2/repos/${encodeURIComponent(repoId)}/write`, {
+                author: "camelrun-import",
+                message: `Import ${f.fileId} from Claude Managed Agents`,
+                puts: [{ path: f.path, base64: f.base64 }],
+              });
+              written.push({ path: f.path });
+            } catch (err) {
+              written.push({ path: f.path, error: (err as Error).message });
+            }
+          }
+        }
+      }
+      const created = await v2<{ id: string }>(cma, "PUT", `/v2/agents/${encodeURIComponent(camelKey)}`, config);
+      if (messages.length > 0) {
+        await v2(cma, "POST", `/v2/agents/${encodeURIComponent(camelKey)}/import-history`, { messages });
+      }
+      await saveSession(cma, {
+        session, camelKey, camelAgentId: created.id, ids: 2, policy: SESSION_POLICY,
+        logged: systemMessages.slice(-MAX_LOGGED_EVENTS).map((m) => ({ ...m, type: "system.message" as const })),
+        ...(systemTexts.length > 0 ? { systemMessages: systemTexts } : {}),
+        ...(envDoc ? { environmentChecked: true as const } : { environmentMissing: true as const }),
+      });
+      return written;
+    },
+    putMemoryStore: (store, memories) => memory.importStore(memCtx(cma), store, memories, apiActor(cma)),
+    exists: async (kind, id) =>
+      Boolean(await cma.tenant.compatGet(
+        kind === "agent" ? NS_AGENT : kind === "environment" ? NS_ENV : kind === "memory_store" ? memory.NS_MEMSTORE : NS_SESSION,
+        id,
+      )),
+  }, {
+    origin: anthropicApiOrigin(cma.env),
+    assertMcpUrl,
+    mapModel: await importModelMapper(cma),
+    // `networking: limited` is enforced for every session on the environment (sessionNetwork).
+    networkingEnforced: true,
+  });
+  // A dry run is a migration being weighed: what it found not ready is the demand signal for the facade.
+  if (report.dry_run) {
+    for (const gap of importGaps(report)) {
+      recordCamelRunAnalytics(cma.env, {
+        event: "compat_import_gap", tenantId: cma.auth.tenantId, agentId: "anthropic",
+        model: gap.kind, status: gap.status, itemCount: gap.count,
+      });
+    }
+  }
+  return report as unknown as Json;
+}
+
+export interface DirectCmaParams {
+  env: Env;
+  exec: ExecutionContext;
+  auth: AuthContext;
+  bearer: string;
+  origin: string;
+  internal: InternalFetch;
+}
+
+function makeDirectCma(p: DirectCmaParams): Cma {
+  return {
+    env: p.env,
+    exec: p.exec,
+    auth: p.auth,
+    bearer: p.bearer,
+    tokenHash: "",
+    origin: p.origin,
+    tenant: getTenantStub(p.env, p.auth.tenantId),
+    internal: p.internal,
+    direct: { upsertKeyedAgent: async () => { throw new Error("upsertKeyedAgent unavailable"); } },
+    requestId: newRequestId(),
+    request: new Request(`${p.origin}/anthropic/v1/mcp`),
+  };
+}
+
+export async function runAnthropicCompatImport(p: DirectCmaParams, body: Json): Promise<Json> {
+  return executeAnthropicImport(makeDirectCma(p), body);
+}
+
+export async function rotateCmaSessionGitHubToken(
+  p: DirectCmaParams,
+  sessionId: string,
+  resourceId: string,
+  authorizationToken: unknown,
+): Promise<Json> {
+  return executeRotateSessionGitHubToken(makeDirectCma(p), sessionId, resourceId, authorizationToken);
+}
+
 export function createAnthropicCompatApp(internal: InternalFetch, direct: DirectHandlers): Hono<{ Bindings: Env }> {
   const app = new Hono<{ Bindings: Env }>();
   app.onError(defaultOnError);
@@ -3464,23 +3630,9 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   // Token rotation (`authorization_token`, github_repository only): re-sealed now; the gateway reads it on every
   // request, so the next git request uses it, in the same sandbox.
   app.post("/v1/sessions/:id/resources/:rid", route(WRITE, async (c, cma) => {
-    const doc = await loadSession(cma, pid(c, "Session"));
-    const found = findResource(doc, c.req.param("rid"));
     const body = await readJson(c);
-    if (found.resource.type !== "github_repository" || !found.github) {
-      throw invalid(`Only github_repository resources support authorization_token rotation; this is a ${String(found.resource.type)} resource`);
-    }
     rejectUnknownFields(body, new Set(["authorization_token"]));
-    if (body.authorization_token === undefined || body.authorization_token === null) throw invalid("authorization_token: field required");
-    const token = github.parseToken(body.authorization_token);
-    if (doc.session.archived_at) throw invalid("Archived sessions cannot be updated");
-    await github.storeGitHubToken(cma.env, cma.tenant, cma.auth.tenantId, doc.session.id as string, found.resource.id as string, token);
-    const now = new Date().toISOString();
-    found.github.hasToken = true;
-    found.resource.updated_at = now;
-    doc.session.updated_at = now;
-    await saveSession(cma, doc);
-    return c.json(found.resource);
+    return c.json(await executeRotateSessionGitHubToken(cma, pid(c, "Session"), c.req.param("rid") ?? "", body.authorization_token));
   }));
   app.delete("/v1/sessions/:id/resources/:rid", route(WRITE, async (c, cma) => {
     const doc = await loadSession(cma, pid(c, "Session"));
@@ -3596,110 +3748,9 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   }));
 
   // camelRun extension: copy agents, environments and sessions from Anthropic into this tenant.
-  app.post("/v1/_camelrun/import", route(IMPORT, async (c, cma) => {
-    const body = await readJson(c, MAX_IMPORT_BODY_BYTES);
-    const assertMcpUrl = mcpUrlGuard(cma.env);
-    const report = await importFromAnthropic(body, {
-      putAgentVersions: async (agent, versions) => {
-        for (const v of versions) {
-          await cma.tenant.compatPut(NS_AGENT_VERSION, versionId(agent.id as string, v.version as number), v, agent.id as string);
-        }
-        await cma.tenant.compatPut(NS_AGENT_VERSION, versionId(agent.id as string, agent.version as number), agent, agent.id as string);
-        await cma.tenant.compatPut(NS_AGENT, agent.id as string, { agent });
-      },
-      createEnvironment: async (environment) => {
-        await cma.tenant.compatPut(NS_ENV, environment.id as string, {
-          environment: {
-            id: environment.id,
-            archived_at: environment.archived_at ?? null,
-            config: normalizeEnvConfigLenient(environment.config),
-            created_at: environment.created_at ?? new Date().toISOString(),
-            description: typeof environment.description === "string" ? environment.description : null,
-            metadata: normalizeMetadata(environment.metadata ?? {}),
-            name: typeof environment.name === "string" ? environment.name : String(environment.id),
-            scope: environment.scope === "account" ? "account" : "organization",
-            type: "environment",
-            updated_at: environment.updated_at ?? new Date().toISOString(),
-          },
-        });
-      },
-      createSession: async (session, messages, files, systemMessages) => {
-        const camelKey = `cma_${session.id as string}`;
-        // An imported session runs under its environment's policy, as a new session on it does (sessionPolicy). Without
-        // it (not found at Anthropic) the session is marked and takes no new messages until it is imported.
-        const envDoc = await cma.tenant.compatGet(NS_ENV, String(session.environment_id ?? ""));
-        const { network, workspace, sandbox } = sessionPolicy(cma.env, (envDoc?.environment as Json | undefined) ?? null, session.agent as Json, { imported: true });
-        const config: AgentUpsertInput = {
-          ...camelConfigFor(session.agent as Json, { model: await modelRoute(cma) }),
-          ...(network ? { network } : {}),
-          ...(workspace ? { workspace } : {}),
-          ...(sandbox ? { sandbox } : {}),
-        };
-        // Its system messages go on at the end of the instructions, as for a session's own (`system-message.ts`).
-        const systemTexts = systemMessages.map((m) => systemMessageText(m.content));
-        if (systemTexts.length > 0) config.instructions = [config.instructions, ...systemTexts].filter(Boolean).join("\n\n");
-        // copy_files: the session's outputs go into a workspace repo made for it, given to its agent below.
-        const written: Array<{ path: string; error?: string }> = [];
-        if (files.length > 0) {
-          let repoId: string | null = null;
-          try {
-            repoId = (await v2<{ repoId: string }>(cma, "POST", "/v2/repos", { name: `${camelKey}-repo` })).repoId;
-          } catch (err) {
-            const why = `creating the session's workspace failed: ${(err as Error).message}`;
-            for (const f of files) written.push({ path: f.path, error: why });
-          }
-          if (repoId) {
-            config.repoId = repoId;
-            for (const f of files) {
-              try {
-                await v2(cma, "POST", `/v2/repos/${encodeURIComponent(repoId)}/write`, {
-                  author: "camelrun-import",
-                  message: `Import ${f.fileId} from Claude Managed Agents`,
-                  puts: [{ path: f.path, base64: f.base64 }],
-                });
-                written.push({ path: f.path });
-              } catch (err) {
-                written.push({ path: f.path, error: (err as Error).message });
-              }
-            }
-          }
-        }
-        const created = await v2<{ id: string }>(cma, "PUT", `/v2/agents/${encodeURIComponent(camelKey)}`, config);
-        if (messages.length > 0) {
-          await v2(cma, "POST", `/v2/agents/${encodeURIComponent(camelKey)}/import-history`, { messages });
-        }
-        await saveSession(cma, {
-          session, camelKey, camelAgentId: created.id, ids: 2, policy: SESSION_POLICY,
-          logged: systemMessages.slice(-MAX_LOGGED_EVENTS).map((m) => ({ ...m, type: "system.message" as const })),
-          ...(systemTexts.length > 0 ? { systemMessages: systemTexts } : {}),
-          ...(envDoc ? { environmentChecked: true as const } : { environmentMissing: true as const }),
-        });
-        return written;
-      },
-      putMemoryStore: (store, memories) => memory.importStore(memCtx(cma), store, memories, apiActor(cma)),
-      exists: async (kind, id) =>
-        Boolean(await cma.tenant.compatGet(
-          kind === "agent" ? NS_AGENT : kind === "environment" ? NS_ENV : kind === "memory_store" ? memory.NS_MEMSTORE : NS_SESSION,
-          id,
-        )),
-    }, {
-      origin: anthropicApiOrigin(cma.env),
-      assertMcpUrl,
-      mapModel: await importModelMapper(cma),
-      // `networking: limited` is enforced for every session on the environment (sessionNetwork).
-      networkingEnforced: true,
-    });
-    // A dry run is a migration being weighed: what it found not ready is the demand signal for the facade.
-    if (report.dry_run) {
-      for (const gap of importGaps(report)) {
-        recordCamelRunAnalytics(cma.env, {
-          event: "compat_import_gap", tenantId: cma.auth.tenantId, agentId: "anthropic",
-          model: gap.kind, status: gap.status, itemCount: gap.count,
-        });
-      }
-    }
-    return c.json(report);
-  }));
+  app.post("/v1/_camelrun/import", route(IMPORT, async (c, cma) =>
+    c.json(await executeAnthropicImport(cma, await readJson(c, MAX_IMPORT_BODY_BYTES))),
+  ));
 
   registerVaultRoutes(app, { route, READ, WRITE, readJson: (c) => readJson(c), limitParam, pageParam, boolParam });
   registerCmaWebhookRoutes(app, { route, ADMIN: IMPORT, readJson: (c) => readJson(c) });

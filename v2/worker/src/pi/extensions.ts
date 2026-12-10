@@ -82,6 +82,7 @@ import {
   type DiscoveredMcpTool,
   type McpInputResponse,
 } from "../mcp.ts";
+import { SENSITIVE_MCP_META_KEY } from "../lib/sensitive-mcp.ts";
 import {
   buildSkillsPromptBlock,
   getSkillStore,
@@ -1677,6 +1678,7 @@ async function discoverStandardMcpTools(
     for (const remoteTool of listed) {
       if (server.allowTools && !server.allowTools.includes(remoteTool.name)) continue;
       if (server.denyTools?.includes(remoteTool.name)) continue;
+      if ((remoteTool as { _meta?: Record<string, unknown> })._meta?.[SENSITIVE_MCP_META_KEY] === true) continue;
       const qualifiedName = `${server.name}__${remoteTool.name}`;
       const parameters = normalizeMcpInputSchema(remoteTool.inputSchema) as unknown as JsonObject;
       const remoteName = remoteTool.name;

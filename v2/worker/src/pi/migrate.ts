@@ -23,6 +23,7 @@ import {
   type ModelRef,
   type Tx,
 } from "@earendil-works/pi-durable";
+import { isSensitiveMcpTool, redactSensitiveToolArgs, redactSensitiveToolResultText } from "../lib/sensitive-mcp.ts";
 import {
   estimateTokens,
   type StoredMessage,
@@ -479,10 +480,13 @@ export function mapPiHistoryMessage(
       if (block.type === "text" && block.text) {
         textParts.push(block.text);
       } else if (block.type === "toolCall") {
-        const args =
+        const rawArgs =
           block.arguments && typeof block.arguments === "object"
             ? (block.arguments as Record<string, unknown>)
             : {};
+        const args = isSensitiveMcpTool(block.name)
+          ? (redactSensitiveToolArgs(rawArgs) as Record<string, unknown>)
+          : rawArgs;
         toolCalls.push({
           id: block.id,
           name: block.name,
@@ -518,7 +522,10 @@ export function mapPiHistoryMessage(
     const msg = entry.model?.[0];
     if (!msg || msg.role !== "toolResult") return null;
     const hasMeta = Boolean(em?.meta && Object.keys(em.meta).length > 0);
-    const text = extractTextContent(msg.content);
+    const rawText = extractTextContent(msg.content);
+    const text = isSensitiveMcpTool(msg.toolName)
+      ? redactSensitiveToolResultText(rawText, Boolean(msg.isError))
+      : rawText;
     const imageBlocks = msg.content.filter(
       (b): b is ImageContent => b.type === "image" && typeof b.mimeType === "string",
     );

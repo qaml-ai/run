@@ -24,10 +24,13 @@ export const createVaultScope = (
   ctx: { env: Env; auth: { tenantId: string }; tenant: TenantStub }, prefix: "cma" | "oai", errors: VaultErrors,
 ): VaultScope => ({ env: ctx.env, tenantId: ctx.auth.tenantId, tenant: ctx.tenant, prefix, errors });
 
+export function validateVaultId(s: VaultScope, rawId: string, kind: "vault" | "credential"): string {
+  if (!ID_RE.test(rawId)) throw s.errors.notFound(kind, rawId);
+  return rawId;
+}
+
 export function vaultParamId(c: C, s: VaultScope, key: "id" | "cid", kind: "vault" | "credential"): string {
-  const id = c.req.param(key) ?? "";
-  if (!ID_RE.test(id)) throw s.errors.notFound(kind, id);
-  return id;
+  return validateVaultId(s, c.req.param(key) ?? "", kind);
 }
 
 export interface OAuthPatchOpts {
@@ -127,21 +130,24 @@ export async function paginatedVaultList<T extends { id: string; archived_at: nu
   return { items, nextCursor: null, hasMore: false };
 }
 
-export interface SharedVaultRoutesOpts<T> {
-  app: Hono<{ Bindings: Env }>; basePath: "/v1/vaults" | "/vaults";
-  readRoute: (fn: (c: C, ctx: T) => Promise<Response>) => (c: C) => Promise<Response>;
-  writeRoute: (fn: (c: C, ctx: T) => Promise<Response>) => (c: C) => Promise<Response>;
-  readBody: (c: C) => Promise<Json>; scope: (ctx: T) => VaultScope; respond?: (c: C, data: unknown) => Response;
-  newIds: { vault: () => string; credential: () => string }; nameField: "display_name" | "name";
+export interface VaultListQuerySpec {
+  limit: number;
+  cursor: string | null | undefined;
+  order: "asc" | "desc";
+  cursorStyle: "page" | "id";
+  keep: (item: { archived_at: number | null; metadata: Record<string, string> }) => boolean;
+  formatPage: (data: Json[], nextCursor: string | null, hasMore: boolean) => Json;
+}
+
+export interface SharedVaultOpsConfig<T> {
+  scope: (ctx: T) => VaultScope;
+  newIds: { vault: () => string; credential: () => string };
+  nameField: "display_name" | "name";
   parseName: (raw: unknown, field: string, required: boolean) => string | null | undefined;
   normalizeMetadata: (raw: unknown, base?: Record<string, string>) => Record<string, string>;
-  renderVault: (v: VaultRecord) => Json; renderCredential: (c: CredentialRecord) => Json;
+  renderVault: (v: VaultRecord) => Json;
+  renderCredential: (c: CredentialRecord) => Json;
   renderDeleted: (kind: "vault" | "credential", id: string) => Json;
-  parseListQuery: (c: C) => {
-    limit: number; cursor: string | null | undefined; order: "asc" | "desc"; cursorStyle: "page" | "id";
-    keep: (item: { archived_at: number | null; metadata: Record<string, string> }) => boolean;
-    formatPage: (data: Json[], nextCursor: string | null, hasMore: boolean) => Json;
-  };
   authOpts: {
     futureExpiry: boolean; wildcards: boolean; quotedErrors: boolean; oauth: OAuthPatchOpts;
     parseInjection?: (raw: unknown, current: InjectionLocation | null) => InjectionLocation;
@@ -159,7 +165,15 @@ export interface SharedVaultRoutesOpts<T> {
   };
 }
 
-function parseCreateCredentialInput<T>(s: VaultScope, body: Json, opts: SharedVaultRoutesOpts<T>): Parameters<typeof createCredential>[2] {
+export interface SharedVaultRoutesOpts<T> extends SharedVaultOpsConfig<T> {
+  app: Hono<{ Bindings: Env }>; basePath: "/v1/vaults" | "/vaults";
+  readRoute: (fn: (c: C, ctx: T) => Promise<Response>) => (c: C) => Promise<Response>;
+  writeRoute: (fn: (c: C, ctx: T) => Promise<Response>) => (c: C) => Promise<Response>;
+  readBody: (c: C) => Promise<Json>; respond?: (c: C, data: unknown) => Response;
+  parseListQuery: (c: C) => VaultListQuerySpec;
+}
+
+function parseCreateCredentialInput<T>(s: VaultScope, body: Json, opts: SharedVaultOpsConfig<T>): Parameters<typeof createCredential>[2] {
   const auth = body.auth as Json | undefined;
   const a = opts.authOpts;
   if (!auth || typeof auth !== "object" || Array.isArray(auth)) throw s.errors.invalid(msg(a.quotedErrors, "auth", "is required"), "auth");
@@ -197,7 +211,7 @@ function parseCreateCredentialInput<T>(s: VaultScope, body: Json, opts: SharedVa
   return auth.type === "mcp_oauth" ? { ...common, oauth: parseOAuthCreate(s, auth, { futureExpiry: a.futureExpiry }) } : { ...common, token: parseBearerToken(s, auth.token, "auth.token") };
 }
 
-function parseUpdateCredentialPatch<T>(s: VaultScope, cred: CredentialRecord, body: Json, opts: SharedVaultRoutesOpts<T>): Parameters<typeof updateCredential>[2] {
+function parseUpdateCredentialPatch<T>(s: VaultScope, cred: CredentialRecord, body: Json, opts: SharedVaultOpsConfig<T>): Parameters<typeof updateCredential>[2] {
   const patch: Parameters<typeof updateCredential>[2] = {};
   const a = opts.authOpts;
   const locked = (field: string): never => {
@@ -243,82 +257,118 @@ function parseUpdateCredentialPatch<T>(s: VaultScope, cred: CredentialRecord, bo
   return patch;
 }
 
+export function createSharedVaultOps<T>(opts: SharedVaultOpsConfig<T>) {
+  const { authOpts: a } = opts;
+  return {
+    async createVault(ctx: T, body: Json): Promise<Json> {
+      const s = opts.scope(ctx);
+      const name = opts.parseName(body[opts.nameField], opts.nameField, a.vaultNameRequired) ?? null;
+      const now = Date.now();
+      const vault: VaultRecord = {
+        id: opts.newIds.vault(),
+        name,
+        metadata: opts.normalizeMetadata(body.metadata),
+        created_at: now,
+        updated_at: now,
+        archived_at: null,
+      };
+      await putVault(s, vault);
+      await opts.hooks?.onVaultCreated?.(ctx, vault);
+      return opts.renderVault(vault);
+    },
+    async listVaults(ctx: T, q: VaultListQuerySpec): Promise<Json> {
+      const s = opts.scope(ctx);
+      const page = await paginatedVaultList<VaultRecord>({
+        ...q,
+        read: (o) => listVaults(s, o).then((r) => ({ items: r.vaults, next: r.next })),
+      });
+      return q.formatPage(page.items.map(opts.renderVault), page.nextCursor, page.hasMore);
+    },
+    async getVault(ctx: T, rawVaultId: string): Promise<Json> {
+      const s = opts.scope(ctx);
+      return opts.renderVault(await getVault(s, validateVaultId(s, rawVaultId, "vault")));
+    },
+    async updateVault(ctx: T, rawVaultId: string, body: Json): Promise<Json> {
+      const s = opts.scope(ctx);
+      const vault = await getVault(s, validateVaultId(s, rawVaultId, "vault"));
+      if (a.refuseArchivedVaultUpdate && vault.archived_at) throw s.errors.invalid("Archived vaults cannot be updated");
+      const next: VaultRecord = { ...vault, updated_at: Date.now() };
+      const name = opts.parseName(body[opts.nameField], opts.nameField, false);
+      if (a.ignoreNullVaultNameUpdate ? typeof name === "string" : name !== undefined) next.name = name as string | null;
+      if (body.metadata !== undefined) next.metadata = opts.normalizeMetadata(body.metadata, a.mergeMetadata ? vault.metadata : undefined);
+      await putVault(s, next);
+      return opts.renderVault(next);
+    },
+    async deleteVault(ctx: T, rawVaultId: string): Promise<Json> {
+      const s = opts.scope(ctx);
+      const vault = await getVault(s, validateVaultId(s, rawVaultId, "vault"));
+      const afterDelete = await opts.hooks?.onVaultDelete?.(ctx, s, vault);
+      await deleteVault(s, vault);
+      await afterDelete?.();
+      return opts.renderDeleted("vault", vault.id);
+    },
+    async createCredential(ctx: T, rawVaultId: string, body: Json): Promise<Json> {
+      const s = opts.scope(ctx);
+      const vault = await getVault(s, validateVaultId(s, rawVaultId, "vault"));
+      const cred = await createCredential(s, vault, parseCreateCredentialInput(s, body, opts));
+      await opts.hooks?.onCredentialCreated?.(ctx, cred);
+      return opts.renderCredential(cred);
+    },
+    async listCredentials(ctx: T, rawVaultId: string, q: VaultListQuerySpec): Promise<Json> {
+      const s = opts.scope(ctx);
+      const vault = await getVault(s, validateVaultId(s, rawVaultId, "vault"));
+      const page = await paginatedVaultList<CredentialRecord>({
+        ...q,
+        read: (o) => listCredentials(s, vault.id, o).then((r) => ({ items: r.credentials, next: r.next })),
+      });
+      return q.formatPage(page.items.map(opts.renderCredential), page.nextCursor, page.hasMore);
+    },
+    async getCredential(ctx: T, rawVaultId: string, rawCredId: string): Promise<Json> {
+      const s = opts.scope(ctx);
+      return opts.renderCredential(
+        await getCredential(s, validateVaultId(s, rawVaultId, "vault"), validateVaultId(s, rawCredId, "credential")),
+      );
+    },
+    async updateCredential(ctx: T, rawVaultId: string, rawCredId: string, body: Json): Promise<Json> {
+      const s = opts.scope(ctx);
+      const cred = await getCredential(
+        s,
+        validateVaultId(s, rawVaultId, "vault"),
+        validateVaultId(s, rawCredId, "credential"),
+      );
+      return opts.renderCredential(await updateCredential(s, cred, parseUpdateCredentialPatch(s, cred, body, opts)));
+    },
+    async deleteCredential(ctx: T, rawVaultId: string, rawCredId: string): Promise<Json> {
+      const s = opts.scope(ctx);
+      const cred = await getCredential(
+        s,
+        validateVaultId(s, rawVaultId, "vault"),
+        validateVaultId(s, rawCredId, "credential"),
+      );
+      await deleteCredential(s, cred);
+      await opts.hooks?.onCredentialDeleted?.(ctx, cred);
+      return opts.renderDeleted("credential", cred.id);
+    },
+  };
+}
+
 /** Registers the shared vault and credential CRUD endpoints on `opts.app` under `opts.basePath`. */
 export function registerSharedVaultRoutes<T>(opts: SharedVaultRoutesOpts<T>): void {
-  const { app, basePath, readRoute, writeRoute, authOpts: a } = opts;
+  const { app, basePath, readRoute, writeRoute } = opts;
+  const ops = createSharedVaultOps(opts);
   const reply = opts.respond ?? ((c: C, data: unknown) => c.json(data));
   const p = (suffix = "") => `${basePath}${suffix}`;
 
-  app.post(p(), writeRoute(async (c, ctx) => {
-    const s = opts.scope(ctx);
-    const body = await opts.readBody(c);
-    const name = opts.parseName(body[opts.nameField], opts.nameField, a.vaultNameRequired) ?? null;
-    const now = Date.now();
-    const vault: VaultRecord = { id: opts.newIds.vault(), name, metadata: opts.normalizeMetadata(body.metadata), created_at: now, updated_at: now, archived_at: null };
-    await putVault(s, vault);
-    await opts.hooks?.onVaultCreated?.(ctx, vault);
-    return reply(c, opts.renderVault(vault));
-  }));
-  app.get(p(), readRoute(async (c, ctx) => {
-    const s = opts.scope(ctx);
-    const q = opts.parseListQuery(c);
-    const page = await paginatedVaultList<VaultRecord>({ ...q, read: (o) => listVaults(s, o).then((r) => ({ items: r.vaults, next: r.next })) });
-    return reply(c, q.formatPage(page.items.map(opts.renderVault), page.nextCursor, page.hasMore));
-  }));
-  app.get(p("/:id"), readRoute(async (c, ctx) => {
-    const s = opts.scope(ctx);
-    return reply(c, opts.renderVault(await getVault(s, vaultParamId(c, s, "id", "vault"))));
-  }));
-  app.post(p("/:id"), writeRoute(async (c, ctx) => {
-    const s = opts.scope(ctx);
-    const vault = await getVault(s, vaultParamId(c, s, "id", "vault"));
-    const body = await opts.readBody(c);
-    if (a.refuseArchivedVaultUpdate && vault.archived_at) throw s.errors.invalid("Archived vaults cannot be updated");
-    const next: VaultRecord = { ...vault, updated_at: Date.now() };
-    const name = opts.parseName(body[opts.nameField], opts.nameField, false);
-    if (a.ignoreNullVaultNameUpdate ? typeof name === "string" : name !== undefined) next.name = name as string | null;
-    if (body.metadata !== undefined) next.metadata = opts.normalizeMetadata(body.metadata, a.mergeMetadata ? vault.metadata : undefined);
-    await putVault(s, next);
-    return reply(c, opts.renderVault(next));
-  }));
-  app.delete(p("/:id"), writeRoute(async (c, ctx) => {
-    const s = opts.scope(ctx);
-    const vault = await getVault(s, vaultParamId(c, s, "id", "vault"));
-    const afterDelete = await opts.hooks?.onVaultDelete?.(ctx, s, vault);
-    await deleteVault(s, vault);
-    await afterDelete?.();
-    return reply(c, opts.renderDeleted("vault", vault.id));
-  }));
-  app.post(p("/:id/credentials"), writeRoute(async (c, ctx) => {
-    const s = opts.scope(ctx);
-    const vault = await getVault(s, vaultParamId(c, s, "id", "vault"));
-    const cred = await createCredential(s, vault, parseCreateCredentialInput(s, await opts.readBody(c), opts));
-    await opts.hooks?.onCredentialCreated?.(ctx, cred);
-    return reply(c, opts.renderCredential(cred));
-  }));
-  app.get(p("/:id/credentials"), readRoute(async (c, ctx) => {
-    const s = opts.scope(ctx);
-    const vault = await getVault(s, vaultParamId(c, s, "id", "vault"));
-    const q = opts.parseListQuery(c);
-    const page = await paginatedVaultList<CredentialRecord>({ ...q, read: (o) => listCredentials(s, vault.id, o).then((r) => ({ items: r.credentials, next: r.next })) });
-    return reply(c, q.formatPage(page.items.map(opts.renderCredential), page.nextCursor, page.hasMore));
-  }));
-  app.get(p("/:id/credentials/:cid"), readRoute(async (c, ctx) => {
-    const s = opts.scope(ctx);
-    return reply(c, opts.renderCredential(await getCredential(s, vaultParamId(c, s, "id", "vault"), vaultParamId(c, s, "cid", "credential"))));
-  }));
-  app.post(p("/:id/credentials/:cid"), writeRoute(async (c, ctx) => {
-    const s = opts.scope(ctx);
-    const cred = await getCredential(s, vaultParamId(c, s, "id", "vault"), vaultParamId(c, s, "cid", "credential"));
-    return reply(c, opts.renderCredential(await updateCredential(s, cred, parseUpdateCredentialPatch(s, cred, await opts.readBody(c), opts))));
-  }));
-  app.delete(p("/:id/credentials/:cid"), writeRoute(async (c, ctx) => {
-    const s = opts.scope(ctx);
-    const cred = await getCredential(s, vaultParamId(c, s, "id", "vault"), vaultParamId(c, s, "cid", "credential"));
-    await deleteCredential(s, cred);
-    await opts.hooks?.onCredentialDeleted?.(ctx, cred);
-    return reply(c, opts.renderDeleted("credential", cred.id));
-  }));
+  app.post(p(), writeRoute(async (c, ctx) => reply(c, await ops.createVault(ctx, await opts.readBody(c)))));
+  app.get(p(), readRoute(async (c, ctx) => reply(c, await ops.listVaults(ctx, opts.parseListQuery(c)))));
+  app.get(p("/:id"), readRoute(async (c, ctx) => reply(c, await ops.getVault(ctx, c.req.param("id") ?? ""))));
+  app.post(p("/:id"), writeRoute(async (c, ctx) => reply(c, await ops.updateVault(ctx, c.req.param("id") ?? "", await opts.readBody(c)))));
+  app.delete(p("/:id"), writeRoute(async (c, ctx) => reply(c, await ops.deleteVault(ctx, c.req.param("id") ?? ""))));
+  app.post(p("/:id/credentials"), writeRoute(async (c, ctx) => reply(c, await ops.createCredential(ctx, c.req.param("id") ?? "", await opts.readBody(c)))));
+  app.get(p("/:id/credentials"), readRoute(async (c, ctx) => reply(c, await ops.listCredentials(ctx, c.req.param("id") ?? "", opts.parseListQuery(c)))));
+  app.get(p("/:id/credentials/:cid"), readRoute(async (c, ctx) => reply(c, await ops.getCredential(ctx, c.req.param("id") ?? "", c.req.param("cid") ?? ""))));
+  app.post(p("/:id/credentials/:cid"), writeRoute(async (c, ctx) => reply(c, await ops.updateCredential(ctx, c.req.param("id") ?? "", c.req.param("cid") ?? "", await opts.readBody(c)))));
+  app.delete(p("/:id/credentials/:cid"), writeRoute(async (c, ctx) => reply(c, await ops.deleteCredential(ctx, c.req.param("id") ?? "", c.req.param("cid") ?? ""))));
 }
 
 /** Whether a session's MCP server credential binding changed since `recorded`. */

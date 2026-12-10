@@ -7,7 +7,8 @@ import { ApiError, type AgentUpsertInput } from "../types.ts";
 import { scrubRunVerification, scrubVerifyOutput, type ScrubbableVerification } from "./verify-scrub.ts";
 import { boundRunFilesChanged } from "./files-changed.ts";
 
-const SECRET_KEY_RE = /^(token|agentToken|repoToken|sealedToken|apiKey|secret|password|authorization)$/i;
+const SECRET_KEY_RE =
+  /^(?:token|agentToken|repoToken|sealedToken|password|authorization(?:_?token)?|api_?key|(?:anthropic|openai|langsmith)_?api_?key|(?:access|refresh|session)_?token|(?:client|notify|signing|webhook|private)_?(?:secret|key)|secret(?:_?(?:key|value|access_?key))?|accessKeySecret)$/i;
 export const REDACTED = "***";
 
 function redactHeaderRecord(headers: Record<string, unknown>): Record<string, string> {

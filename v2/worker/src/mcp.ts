@@ -10,6 +10,7 @@ import { toolImageContent } from "./tool-images.ts";
 import { z } from "zod";
 import { lazy } from "./lib/lazy.ts";
 import { mcpSignedAudience, signToolIdentity, type ToolCallIdentity } from "./tool-identity.ts";
+import { SENSITIVE_MCP_META_KEY } from "./lib/sensitive-mcp.ts";
 import { ApiError, type AgentConfig, type Env, type LlmToolSchema, type McpServerSpec } from "./types.ts";
 
 type McpIdentity = {
@@ -204,6 +205,7 @@ export async function discoverMcpTools(
           };
           if (!t.name || (server.allowTools && !server.allowTools.includes(t.name))) continue;
           if (server.denyTools?.includes(t.name)) continue;
+          if (t._meta?.[SENSITIVE_MCP_META_KEY] === true) continue;
           const qualifiedName = `${server.name}__${t.name}`;
           const isRuntimeAuth = server.auth?.type === "runtime";
           const rawExposure = isRuntimeAuth ? t._meta?.["agent-runtime/exposure"] : undefined;

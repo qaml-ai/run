@@ -1,6 +1,7 @@
 // New-account funnel points (camelrun_runs_prod): signup, signup refusal, OAuth token issuance and hosted MCP
 // messages. Counts, IDs, codes and our own method and tool names only: never an email, a token, a prompt or arguments.
 import { recordCamelRunAnalytics, type AnalyticsTarget } from "./analytics.ts";
+import { isSensitiveMcpTool, SENSITIVE_MCP_TOOLS } from "./lib/sensitive-mcp.ts";
 import { ApiError } from "./types.ts";
 
 export type SignupProvider = "google" | "github" | "email";
@@ -95,13 +96,17 @@ export interface McpAnswerDetails {
 
 const TOOL_ERROR_CODE = /^\d{3} \(([a-z0-9_]{1,48})\):/;
 
-function detailOf(answer: Record<string, any>): string {
+function detailOf(answer: Record<string, any>, isSensitiveCall = false): string {
   const err = answer?.error;
   if (err && typeof err === "object" && (typeof err.code === "number" || typeof err.code === "string")) {
-    return `${err.code} ${typeof err.message === "string" ? err.message : ""}`.trim();
+    return isSensitiveCall
+      ? `rpc:${err.code}`
+      : `${err.code} ${typeof err.message === "string" ? err.message : ""}`.trim();
   }
   if (typeof err === "string") {
-    return `${err} ${typeof answer.error_description === "string" ? answer.error_description : ""}`.trim();
+    return isSensitiveCall
+      ? `${err}`
+      : `${err} ${typeof answer.error_description === "string" ? answer.error_description : ""}`.trim();
   }
   if (answer?.result?.isError === true) {
     const text = Array.isArray(answer.result.content)
@@ -115,7 +120,12 @@ function detailOf(answer: Record<string, any>): string {
 }
 
 /** The details of a JSON answer body (`null` when it was a stream or empty). */
-export function mcpAnswerDetails(status: number, body: string | null): McpAnswerDetails {
+export function mcpAnswerDetails(
+  status: number,
+  body: string | null,
+  sensitiveIds?: ReadonlySet<string>,
+  hasAnySensitiveCall = false,
+): McpAnswerDetails {
   const details: McpAnswerDetails = { all: "", byId: new Map() };
   let parsed: unknown = undefined;
   if (body) {
@@ -127,9 +137,13 @@ export function mcpAnswerDetails(status: number, body: string | null): McpAnswer
   }
   const answers = (Array.isArray(parsed) ? parsed : parsed !== undefined ? [parsed] : []) as Array<Record<string, any>>;
   for (const answer of answers) {
-    const detail = detailOf(answer);
-    if (!detail) continue;
     const id = answer?.id;
+    const isSensitive =
+      id !== null && id !== undefined
+        ? Boolean(sensitiveIds?.has(String(id)))
+        : hasAnySensitiveCall;
+    const detail = detailOf(answer, isSensitive);
+    if (!detail) continue;
     if (id === null || id === undefined) details.all ||= detail;
     else details.byId.set(String(id), detail);
   }
@@ -199,22 +213,42 @@ export function recordMcpAnswer(
   ctx: Pick<ExecutionContext, "waitUntil"> | undefined,
   request: Request,
   response: Response,
-  input: Omit<Parameters<typeof recordMcpRequest>[1], "status" | "details" | "protocolVersion">,
+  input: Omit<Parameters<typeof recordMcpRequest>[1], "status" | "details" | "protocolVersion"> & {
+    sensitiveTools?: ReadonlySet<string>;
+  },
 ): void {
   try {
-    const base = { ...input, status: response.status, protocolVersion: mcpProtocolVersionOf(request, input.messages) };
+    const { sensitiveTools: customSensitive, ...restInput } = input;
+    const sensitiveSet = customSensitive ?? SENSITIVE_MCP_TOOLS;
+    const sensitiveIds = new Set<string>();
+    let hasAnySensitiveCall = false;
+    for (const message of input.messages) {
+      if (
+        message?.method === "tools/call" &&
+        typeof message?.params?.name === "string" &&
+        isSensitiveMcpTool(message.params.name, sensitiveSet)
+      ) {
+        hasAnySensitiveCall = true;
+        if (message.id !== undefined && message.id !== null) sensitiveIds.add(String(message.id));
+      }
+    }
+    const base = { ...restInput, status: response.status, protocolVersion: mcpProtocolVersionOf(request, input.messages) };
     const json = response.body !== null && (response.headers.get("content-type") ?? "").includes("application/json");
     if (json && ctx) {
       const copy = response.clone();
       ctx.waitUntil(
         copy.text().then(
-          (body) => recordMcpRequest(env, { ...base, details: mcpAnswerDetails(response.status, body) }),
-          () => recordMcpRequest(env, { ...base, details: mcpAnswerDetails(response.status, null) }),
+          (body) =>
+            recordMcpRequest(env, {
+              ...base,
+              details: mcpAnswerDetails(response.status, body, sensitiveIds, hasAnySensitiveCall),
+            }),
+          () => recordMcpRequest(env, { ...base, details: mcpAnswerDetails(response.status, null, sensitiveIds, hasAnySensitiveCall) }),
         ),
       );
       return;
     }
-    recordMcpRequest(env, { ...base, details: mcpAnswerDetails(response.status, null) });
+    recordMcpRequest(env, { ...base, details: mcpAnswerDetails(response.status, null, sensitiveIds, hasAnySensitiveCall) });
   } catch {
     // Analytics never affects the response.
   }

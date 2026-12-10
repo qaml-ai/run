@@ -2302,6 +2302,24 @@ function noteOpenAIError(c: C, err: unknown): void {
   noteCompatError(c.req.raw, extractApiError(err)?.code ?? null);
 }
 
+export async function runOpenAICompatImport(
+  params: { env: Env; exec: ExecutionContext; auth: AuthContext; bearer: string; origin: string; internal: InternalFetch },
+  body: Json,
+): Promise<Json> {
+  return importFromOpenAI(
+    {
+      env: params.env,
+      exec: params.exec,
+      auth: params.auth,
+      bearer: params.bearer,
+      origin: params.origin,
+      tenant: getTenantStub(params.env, params.auth.tenantId),
+      internal: params.internal,
+    },
+    body,
+  );
+}
+
 export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHandlers): Hono<{ Bindings: Env }> {
   const app = new Hono<{ Bindings: Env }>();
   app.onError(defaultOnError);

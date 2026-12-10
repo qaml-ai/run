@@ -91,6 +91,38 @@ export function readAutoTopUp(
   );
 }
 
+export async function changeAutoTopUpForAuth(
+  env: Env,
+  auth: { kind: string; tenantId: string; keyId?: string; scopes?: readonly string[] },
+  action: AutoTopUpAction,
+  body: unknown,
+  requestUrl: string,
+) {
+  const on = env.STRIPE_AUTO_TOP_UP === "on";
+  if (action !== "read" && teamsEnabled(env)) {
+    assertTenantScope(auth as Parameters<typeof assertTenantScope>[0], "billing:write", { disallowOAuth: true });
+  }
+  if (!on && !isAutoTopUpReadOrOff(action, body)) return null;
+  if (!on && auth.kind !== "tenant") return null;
+  if (auth.kind !== "tenant") {
+    throw new ApiError(
+      403,
+      "forbidden",
+      auth.kind === "oauth"
+        ? "OAuth tokens cannot access this endpoint"
+        : auth.kind === "repo"
+          ? "Repository-scoped tokens cannot access this endpoint"
+          : "Agent-scoped tokens cannot access tenant management routes",
+    );
+  }
+  return getTenantStub(env, auth.tenantId).changeAutoTopUp(
+    { kind: auth.kind, keyId: auth.keyId, scopes: auth.scopes ? [...auth.scopes] : [] },
+    action,
+    body,
+    requestUrl,
+  );
+}
+
 export async function changeAutoTopUp(env: Env, request: Request, action: AutoTopUpAction) {
   const on = env.STRIPE_AUTO_TOP_UP === "on";
   const checksWrite = action !== "read" && teamsEnabled(env);
@@ -112,29 +144,24 @@ export async function changeAutoTopUp(env: Env, request: Request, action: AutoTo
       ? "Repository-scoped tokens cannot access this endpoint"
       : "Agent-scoped tokens cannot access tenant management routes");
   if (action === "read") return readAutoTopUp(env, auth, request.url);
-  const { kind, keyId, scopes } = auth;
   if (on && (action === "settings" || action === "complete")) body = await readBody();
-  return getTenantStub(env, auth.tenantId).changeAutoTopUp({ kind, keyId, scopes }, action, body, request.url);
+  return changeAutoTopUpForAuth(env, auth, action, body, request.url);
 }
 
-export async function createStripeCheckout(env: Env, request: Request): Promise<StripeObject> {
-  const auth = await authenticateRequest(env, request);
-  assertTenantScope(auth, "billing:write", { disallowOAuth: true });
+export async function createStripeCheckoutForAuth(
+  env: Env,
+  auth: { kind: string; tenantId: string },
+  body: { amountUsd?: unknown; requestId?: unknown },
+  requestUrl: string,
+): Promise<StripeObject> {
+  assertTenantScope(auth as Parameters<typeof assertTenantScope>[0], "billing:write", { disallowOAuth: true });
   const { live } = configured(env);
-  let body: { amountUsd?: unknown; requestId?: unknown };
-  try {
-    const value: unknown = await request.json();
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid shape");
-    body = value;
-  } catch {
-    throw new ApiError(400, "invalid_request", "Expected a JSON object");
-  }
   const { creditMicros, totalCents, feeCents } = creditPrice(body.amountUsd);
   const requestId = body.requestId ?? crypto.randomUUID();
   if (typeof requestId !== "string" || !UUID.test(requestId)) {
     throw new ApiError(400, "invalid_request", "requestId must be a UUID");
   }
-  const page = billingPage(env, request.url);
+  const page = billingPage(env, requestUrl);
   // MONEY: persist the request identity before external I/O. Retries reuse Stripe's key and exact parameters.
   const order = await getTenantStub(env, auth.tenantId).prepareStripeCheckout({
     requestId, creditMicros, live, billingUrl: page.toString(),
@@ -173,6 +200,20 @@ export async function createStripeCheckout(env: Env, request: Request): Promise<
     throw new ApiError(502, "stripe_unavailable", "Unexpected Stripe Checkout response");
   }
   return { url: session.url, amountUsd: creditMicros / 1e6, feeUsd: feeCents / 100, totalUsd: totalCents / 100 };
+}
+
+export async function createStripeCheckout(env: Env, request: Request): Promise<StripeObject> {
+  const auth = await authenticateRequest(env, request);
+  assertTenantScope(auth, "billing:write", { disallowOAuth: true });
+  let body: { amountUsd?: unknown; requestId?: unknown };
+  try {
+    const value: unknown = await request.json();
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid shape");
+    body = value;
+  } catch {
+    throw new ApiError(400, "invalid_request", "Expected a JSON object");
+  }
+  return createStripeCheckoutForAuth(env, auth, body, request.url);
 }
 
 function stripeObjectId(value: unknown): string | undefined {

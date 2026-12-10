@@ -8,6 +8,11 @@ import { recordCamelRunAnalytics } from "../analytics.ts";
 import { logSettlementFailure } from "../settlement.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type RunErrorShape, type RunUsage, type ToolCallSummary } from "../types.ts";
+import {
+  isSensitiveMcpTool,
+  redactSecretPatterns,
+  redactSensitiveToolArgs,
+} from "../lib/sensitive-mcp.ts";
 import { maxOutputTokensError } from "./length-guard.ts";
 import { isRunawayOutputError, runawayOutputError } from "./runaway-guard.ts";
 import { buildOutputGrade, normalizeOutputSchemaRetries, countCorrections, parseStructuredAnswer, type OutputGrade } from "./output-grader.ts";
@@ -520,7 +525,11 @@ export function addToolStart(t: Engine, tracker: ActiveRunTracker, events: RunPr
   if (tracker.openToolCalls.has(data.callId) || tracker.seenToolEnds.has(data.callId)) return;
   markRunSpeed(tracker, "firstToolMs");
   tracker.openToolCalls.add(data.callId);
-  events.push({ type: "tool_call_start", data });
+  const sensitive = isSensitiveMcpTool(data.name);
+  const safeData = sensitive && data.args !== undefined
+    ? { ...data, args: redactSensitiveToolArgs(data.args) }
+    : data;
+  events.push({ type: "tool_call_start", data: safeData });
 }
 
 export function addToolEnd(t: Engine, tracker: ActiveRunTracker, events: RunProgressEvent[], data: {
@@ -535,7 +544,14 @@ export function addToolEnd(t: Engine, tracker: ActiveRunTracker, events: RunProg
   tracker.seenToolEnds.add(data.callId);
   tracker.openToolCalls.delete(data.callId);
   tracker.toolCalls.push({ id: data.callId, name: data.name, ok: data.ok });
-  events.push({ type: "tool_call_end", data });
+  const sensitive = isSensitiveMcpTool(data.name);
+  const safeData = sensitive && data.error !== undefined
+    ? {
+        ...data,
+        error: typeof data.error === "string" ? redactSecretPatterns(data.error) : redactSensitiveToolArgs(data.error),
+      }
+    : data;
+  events.push({ type: "tool_call_end", data: safeData });
 }
 
 /**
