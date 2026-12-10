@@ -1,0 +1,435 @@
+/**
+ * Swarms over Hosted MCP (hosted-mcp-swarm.ts, lib/fan-out.ts, swarm/service.ts) and task control (task-control.ts),
+ * through the real Worker, TenantDO, AgentDO and Swarm DOs with mock models:
+ * - fan_out's MCP defaults (concurrency 10, a $5 budget, the research preset), its 250-item cap and schema errors,
+ *   with nothing created on a refusal;
+ * - task_status on swarm: handles (progress, a completion cursor that yields every item exactly once), task_result
+ *   pagination and task_item;
+ * - per-task notify on runs and swarms (signed with the account's notify secret, the account webhooks' HMAC format)
+ *   and the swarm.completed account event;
+ * - task_cancel and cancel_all, each touching only the calling account;
+ * - readable 402/429 guidance.
+ */
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingHttpHeaders } from "node:http";
+import { createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+import { CamelRun } from "../sdk/src/index.ts";
+import {
+  FAN_OUT_DEFAULT_BUDGET_USD, FAN_OUT_DEFAULT_CONCURRENCY, FAN_OUT_MAX_ITEMS, fanOutSwarmInput, renderItemPrompt,
+} from "../worker/src/lib/fan-out.ts";
+import { errorGuidance } from "../worker/src/lib/mcp-errors.ts";
+
+const ADMIN_SECRET = "test-admin-secret-mcp-swarm";
+const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createNetServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+describe("fan_out core mapping (lib/fan-out.ts)", () => {
+  it("applies the MCP defaults: concurrency 10, a $5 budget, the research preset, no wait", () => {
+    const { input, budgetUsd, concurrency, preset } = fanOutSwarmInput({ prompt: "Profile {{item}}: pricing", items: ["Acme", { name: "Beta" }] });
+    assert.equal(concurrency, FAN_OUT_DEFAULT_CONCURRENCY);
+    assert.equal(concurrency, 10);
+    assert.equal(budgetUsd, FAN_OUT_DEFAULT_BUDGET_USD);
+    assert.equal(input.spendLimitUsd, 5);
+    assert.equal(input.concurrency, 10);
+    assert.equal(input.wait, false);
+    assert.equal(preset, "camelrun/research");
+    const target = input.target as { config: { builtins: string[]; model?: string } };
+    assert.deepEqual(target.config.builtins, ["web_search", "web_fetch"]);
+    assert.equal(target.config.model, undefined, "no model: the account default");
+    assert.deepEqual(input.items, [{ prompt: "Profile Acme: pricing" }, { prompt: "Profile {\"name\":\"Beta\"}: pricing" }]);
+  });
+
+  it("maps requestId, itemBudgetUsd, outputSchema, notify, definition and model", () => {
+    const { input } = fanOutSwarmInput({
+      prompt: "x", inputs: ["a"], definition: "my-worker", model: "mock/echo", budgetUsd: 2, itemBudgetUsd: 0.5, concurrency: 3,
+      outputSchema: { type: "object" }, notify: { webhook: "https://hooks.example.com/a" }, requestId: "req-1",
+    });
+    assert.deepEqual(input.target, { definition: "my-worker", model: "mock/echo" });
+    assert.equal(input.idempotencyKey, "req-1");
+    assert.equal(input.itemSpendLimitUsd, 0.5);
+    assert.equal(input.concurrency, 3);
+    assert.deepEqual(input.outputSchema, { type: "object" });
+    assert.deepEqual(input.notify, { webhook: "https://hooks.example.com/a" });
+    assert.deepEqual(input.items, [{ prompt: "x\n\na" }], "no {{item}}: the item is appended");
+  });
+
+  it("refuses what it cannot do, by name", () => {
+    const err = (fn: () => unknown, re: RegExp) => assert.throws(fn, (e: Error) => re.test(e.message));
+    err(() => fanOutSwarmInput({ prompt: "x", items: Array.from({ length: FAN_OUT_MAX_ITEMS + 1 }, (_, i) => i) }), /at most 250 items/);
+    err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], inputs: ["b"] }), /not both/);
+    err(() => fanOutSwarmInput({ prompt: "x", items: [] }), /non-empty/);
+    err(() => fanOutSwarmInput({ prompt: "x", items: ["ok", ""] }), /items\[1\] is empty/);
+    err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], repo: "acme/app" }), /does not take a repository/);
+    err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], preset: "coder" }), /delegate_task/);
+    err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], preset: "nope" }), /Unknown fan_out preset/);
+    err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], budgetUsd: 51 }), /at most 50/);
+    err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], budgetUsd: 1, itemBudgetUsd: 2 }), /at most budgetUsd/);
+    err(() => fanOutSwarmInput({ prompt: "x", items: ["a"], concurrency: 101 }), /1 to 100/);
+    assert.equal(fanOutSwarmInput({ prompt: "x", items: Array.from({ length: 250 }, (_, i) => i) }).input.items.length, 250);
+    assert.equal(renderItemPrompt("{{item}} and {{item}}", 7), "7 and 7");
+  });
+
+  it("explains 402 and 429 refusals", () => {
+    assert.match(errorGuidance({ status: 402, code: "insufficient_credits" }), /out of credit.*add credit/);
+    assert.match(errorGuidance({ status: 402, code: "monthly_cap_exceeded" }), /monthly spending cap/);
+    assert.match(errorGuidance({ status: 429, code: "concurrency_limit_exceeded", retryAfterSeconds: 4.2 }), /Retry in about 5 s.*lower concurrency/);
+    assert.match(errorGuidance({ status: 429, code: "rate_limited" }), /Retry later/);
+    assert.equal(errorGuidance({ status: 404, code: "agent_not_found" }), "");
+  });
+});
+
+interface Received { path: string; headers: IncomingHttpHeaders; body: string }
+
+describe("swarms and task control over Hosted MCP", () => {
+  let tempDir: string;
+  let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
+  let base: string;
+  let key: string;
+  let otherKey: string;
+  let hookServer: ReturnType<typeof createServer>;
+  let hookBase: string;
+  const received: Received[] = [];
+  let rpcId = 1;
+
+  async function api(method: string, path: string, body?: unknown, auth: string = key): Promise<{ status: number; json: Record<string, any>; text: string }> {
+    const res = await fetch(`${base}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${auth}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await res.text();
+    let json: Record<string, any> = {};
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { status: res.status, json, text };
+  }
+
+  async function rpc(method: string, params: Record<string, unknown>, auth: string = key): Promise<Record<string, any>> {
+    const res = await fetch(`${base}/v2/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${auth}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: rpcId++, method, params }),
+    });
+    const raw = await res.text();
+    const line = raw.includes("data:") ? raw.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)).find((l) => l.includes("\"result\"") || l.includes("\"error\"")) ?? "{}" : raw;
+    return JSON.parse(line);
+  }
+
+  async function call(name: string, args: Record<string, unknown>, auth: string = key): Promise<{ isError: boolean; text: string; json: Record<string, any> }> {
+    const msg = await rpc("tools/call", { name, arguments: args }, auth);
+    const text = msg.result?.content?.[0]?.text ?? JSON.stringify(msg.error ?? msg);
+    let json: Record<string, any> = {};
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { isError: Boolean(msg.result?.isError) || Boolean(msg.error), text, json };
+  }
+
+  async function waitFor<T>(what: string, fn: () => Promise<T | undefined | null | false>, timeoutMs = 30_000): Promise<T> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const v = await fn();
+      if (v) return v;
+      await sleep(200);
+    }
+    throw new Error(`timed out waiting for ${what}`);
+  }
+
+  async function swarmCount(auth: string = key): Promise<number> {
+    return ((await api("GET", "/v2/swarms?limit=100", undefined, auth)).json.swarms ?? []).length;
+  }
+
+  before(async () => {
+    hookServer = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        received.push({ path: req.url ?? "", headers: req.headers, body });
+        res.writeHead(req.url?.startsWith("/fail") ? 500 : 200).end("ok");
+      });
+    });
+    await new Promise<void>((r) => hookServer.listen(0, "127.0.0.1", () => r()));
+    const addr = hookServer.address();
+    hookBase = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+
+    tempDir = mkdtempSync(join(tmpdir(), "camelrun-mcp-swarm-"));
+    const configPath = join(tempDir, "wrangler.json");
+    writeFileSync(configPath, JSON.stringify({
+      name: "camelrun-mcp-swarm-test",
+      main: fileURLToPath(new URL("./fixtures/worker-with-codemode.ts", import.meta.url)),
+      compatibility_date: "2026-11-05",
+      compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+      vars: { DURABLE_TASK_ENGINE: "cloudflare_workflows", ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", DEFAULT_MODEL: "mock/default" },
+      r2_buckets: [
+        { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
+        { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
+      ],
+      durable_objects: {
+        bindings: [
+          { name: "TENANT_DO", class_name: "TenantDO" },
+          { name: "AGENT_DO", class_name: "AgentDO" },
+          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+          { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
+          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
+        ],
+      },
+      workflows: [{ name: "mcp-swarm-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
+      migrations: [
+        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
+        { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
+        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+      ],
+    }));
+    const port = await getFreePort();
+    worker = await unstable_startWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none" } });
+    base = `http://127.0.0.1:${port}`;
+    for (let i = 0; i < 150; i++) {
+      if ((await fetch(`${base}/healthz`).catch(() => null))?.ok) break;
+      await sleep(100);
+    }
+    key = (await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "mcp-swarm", initialCreditsUsd: 10 })).apiKey;
+    otherKey = (await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "mcp-swarm-b", initialCreditsUsd: 10 })).apiKey;
+  });
+
+  after(async () => {
+    await worker?.dispose();
+    await new Promise<void>((r) => hookServer?.close(() => r()));
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("lists the swarm and task tools with their caps", async () => {
+    const list = await rpc("tools/list", {});
+    const byName = new Map((list.result.tools as Array<{ name: string; inputSchema: Record<string, any>; description: string }>).map((t) => [t.name, t]));
+    for (const name of ["fan_out", "task_status", "task_result", "task_item", "task_cancel", "cancel_all"]) assert.ok(byName.has(name), name);
+    const fanOut = byName.get("fan_out")!;
+    assert.equal(fanOut.inputSchema.properties.items.maxItems, 250);
+    assert.equal(fanOut.inputSchema.properties.concurrency.maximum, 100);
+    assert.deepEqual(fanOut.inputSchema.required, ["prompt"]);
+    assert.match(fanOut.description, /default \$5/);
+    assert.deepEqual(byName.get("cancel_all")!.inputSchema.required, ["confirm"]);
+    assert.match(byName.get("task_status")!.description, /swarm:<id>/);
+  });
+
+  it("refuses bad fan_out input with readable errors and creates nothing", async () => {
+    const before = await swarmCount();
+    const cases: Array<[Record<string, unknown>, RegExp]> = [
+      [{ prompt: "x", items: Array.from({ length: 251 }, (_, i) => `i${i}`) }, /250|too_big|Too big/i],
+      [{ prompt: "x" }, /items must be a non-empty array/],
+      [{ prompt: "x", items: ["a"], inputs: ["b"] }, /not both/],
+      [{ prompt: "x", items: ["a"], budgetUsd: 0 }, /budgetUsd|too_small|Too small/i],
+      [{ prompt: "x", items: ["a"], concurrency: 101 }, /concurrency|too_big|Too big/i],
+      [{ prompt: "x", items: ["a"], repo: "acme/app" }, /repo_unsupported/],
+      [{ prompt: "x", items: ["a"], notify: { webhook: "https://169.254.169.254/x" } }, /invalid_webhook_url/],
+      [{ prompt: "x", items: ["a"], definition: "missing-def" }, /definition_not_found/],
+    ];
+    for (const [args, re] of cases) {
+      const res = await call("fan_out", args);
+      assert.ok(res.isError, `${JSON.stringify(args).slice(0, 80)} was accepted`);
+      assert.match(res.text, re);
+    }
+    assert.equal(await swarmCount(), before, "a refused fan_out created a swarm");
+  });
+
+  it("fan_out runs with the MCP defaults; task_status's cursor yields every item once; task_result pages; task_item is full", async () => {
+    const items = Array.from({ length: 12 }, (_, i) => `item-${i}`);
+    const res = await call("fan_out", { prompt: "Echo {{item}} please", items, preset: "plain", model: "mock/echo", requestId: "fan-1" });
+    assert.ok(!res.isError, res.text);
+    const out = res.json;
+    assert.match(out.taskId, /^swarm:swm_/);
+    assert.equal(out.concurrency, 10);
+    assert.equal(out.budgetUsd, 5);
+    assert.equal(out.progress.total, 12);
+    assert.equal(out.preset, "camelrun/plain");
+    const swarmId = out.taskId.slice("swarm:".length);
+    const rest = await api("GET", `/v2/swarms/${swarmId}?includeItems=false`);
+    assert.equal(rest.json.concurrency, 10);
+    assert.equal(rest.json.spendLimitUsd, 5);
+
+    // The same requestId returns the same swarm.
+    const again = await call("fan_out", { prompt: "Echo {{item}} please", items, preset: "plain", model: "mock/echo", requestId: "fan-1" });
+    assert.equal(again.json.taskId, out.taskId);
+    assert.equal(again.json.retried, true);
+
+    const seen = new Map<number, number>();
+    for (const it of out.newItems ?? []) seen.set(it.index, (seen.get(it.index) ?? 0) + 1);
+    let cursor: number = out.cursor;
+    let status = out.status;
+    for (let i = 0; i < 40 && (status === "running" || (seen.size < 12)); i++) {
+      const st = await call("task_status", { taskId: out.taskId, cursor, waitSeconds: 3 });
+      assert.ok(!st.isError, st.text);
+      for (const it of st.json.newItems) seen.set(it.index, (seen.get(it.index) ?? 0) + 1);
+      assert.ok(st.json.cursor >= cursor, "the cursor never goes back");
+      cursor = st.json.cursor;
+      status = st.json.status;
+      assert.ok(st.json.progress.total === 12 && typeof st.json.progress.costUsd === "number");
+      if (status === "running") assert.equal(typeof st.json.nextPollSeconds, "number");
+    }
+    assert.equal(status, "completed");
+    assert.deepEqual([...seen.keys()].sort((a, b) => a - b), Array.from({ length: 12 }, (_, i) => i));
+    assert.ok([...seen.values()].every((n) => n === 1), "an item came twice");
+    const done = await call("task_status", { taskId: out.taskId, cursor, waitSeconds: 0 });
+    assert.equal(done.json.state, "done");
+    assert.deepEqual(done.json.newItems, []);
+    assert.equal(done.json.progress.done, 12);
+    assert.match(done.json.hint, /task_result/);
+
+    const pages: number[][] = [];
+    let next: number | null = 0;
+    while (next !== null) {
+      const page = await call("task_result", { taskId: out.taskId, cursor: next, limit: 5 });
+      assert.ok(!page.isError, page.text);
+      pages.push(page.json.items.map((r: { index: number }) => r.index));
+      for (const row of page.json.items) {
+        assert.equal(row.status, "completed");
+        assert.ok(row.summary.length <= 400);
+        assert.equal(typeof row.costUsd, "number");
+      }
+      next = page.json.nextCursor;
+    }
+    assert.deepEqual(pages, [[0, 1, 2, 3, 4], [5, 6, 7, 8, 9], [10, 11]]);
+
+    const item = await call("task_item", { taskId: out.taskId, index: 3 });
+    assert.ok(!item.isError, item.text);
+    assert.equal(item.json.index, 3);
+    assert.match(item.json.text, /item-3/);
+    assert.ok(item.json.runId && item.json.usage);
+    const missing = await call("task_item", { taskId: out.taskId, index: 99 });
+    assert.ok(missing.isError);
+    assert.match(missing.text, /swarm_item_not_found/);
+  });
+
+  it("notify: a swarm and a run each POST one signed task event; account webhooks get swarm.completed", async () => {
+    const secret = (await api("GET", "/v2/webhooks/notify-secret")).json.secret as string;
+    assert.match(secret, /^whsec_/);
+    assert.equal((await api("GET", "/v2/webhooks/notify-secret")).json.secret, secret, "stable until rotated");
+    // A full API key only: another account's key reads its own secret, never this one.
+    assert.notEqual((await api("GET", "/v2/webhooks/notify-secret", undefined, otherKey)).json.secret, secret);
+    const hook = await api("POST", "/v2/webhooks", { url: `${hookBase}/account`, events: ["swarm.completed"] });
+    assert.ok(hook.status === 201 || hook.status === 200, hook.text);
+
+    const verify = (r: Received) => {
+      const sig = String(r.headers["x-camelrun-signature"]);
+      const m = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(sig);
+      assert.ok(m, sig);
+      const expected = createHmac("sha256", secret).update(`${m![1]}.${r.body}`).digest("hex");
+      assert.equal(m![2], expected, "signed with the notify secret");
+    };
+
+    const res = await call("fan_out", {
+      prompt: "{{item}}", items: ["a", "b", "c"], preset: "plain", model: "mock/echo", notify: { webhook: `${hookBase}/swarm-done` }, waitSeconds: 20,
+    });
+    assert.ok(!res.isError, res.text);
+    assert.equal(res.json.notify, "webhook");
+    assert.ok(!res.text.includes(`${hookBase}/swarm-done`), "the notify URL is not echoed");
+    const swarmHook = await waitFor("swarm notify", async () => received.find((r) => r.path === "/swarm-done"));
+    verify(swarmHook);
+    assert.equal(swarmHook.headers["x-camelrun-event"], "task.completed");
+    const env = JSON.parse(swarmHook.body);
+    assert.equal(env.type, "task.completed");
+    assert.equal(env.data.taskId, res.json.taskId);
+    assert.equal(env.data.progress.completed, 3);
+    const account = await waitFor("swarm.completed", async () => received.find((r) => r.path === "/account" && JSON.parse(r.body).data?.taskId === res.json.taskId));
+    assert.equal(account.headers["x-camelrun-event"], "swarm.completed");
+
+    // A run (REST, the same core delegate_task uses): one task.completed with its handle.
+    assert.ok([200, 201].includes((await api("PUT", "/v2/agents/notify-bot", { model: "mock/echo", builtins: [] })).status));
+    const run = await api("POST", "/v2/agents/notify-bot/runs", { prompt: "hello notify", notify: { webhook: `${hookBase}/run-done` }, wait: true });
+    assert.equal(run.status, 200, run.text);
+    const runHook = await waitFor("run notify", async () => received.find((r) => r.path === "/run-done"));
+    verify(runHook);
+    const runEnv = JSON.parse(runHook.body);
+    assert.equal(runEnv.type, "task.completed");
+    assert.equal(runEnv.data.taskId, `run:notify-bot:${run.json.id}`);
+    assert.match(runEnv.data.text, /hello notify/);
+    await sleep(500);
+    assert.equal(received.filter((r) => r.path === "/run-done").length, 1, "one delivery per event");
+    const bad = await api("POST", "/v2/agents/notify-bot/runs", { prompt: "x", notify: { webhook: "http://10.0.0.1/x" } });
+    assert.equal(bad.status, 400);
+    assert.equal(bad.json.error?.code ?? bad.json.code, "invalid_webhook_url");
+
+    // Rotation: a new secret, returned once to its owner.
+    const rotated = (await api("POST", "/v2/webhooks/notify-secret/rotate")).json.secret;
+    assert.ok(rotated && rotated !== secret);
+  });
+
+  it("task_cancel stops one swarm or one run; a finished one is reported, not an error", async () => {
+    const slow = await call("fan_out", { prompt: "[DELAY:3000] {{item}}", items: ["a", "b", "c", "d"], preset: "plain", model: "mock/echo", concurrency: 1 });
+    assert.ok(!slow.isError, slow.text);
+    const cancelled = await call("task_cancel", { taskId: slow.json.taskId });
+    assert.ok(!cancelled.isError, cancelled.text);
+    assert.equal(cancelled.json.cancelled, true);
+    assert.equal(cancelled.json.status, "cancelled");
+    const st = await call("task_status", { taskId: slow.json.taskId, waitSeconds: 0 });
+    assert.equal(st.json.state, "cancelled");
+
+    assert.ok([200, 201].includes((await api("PUT", "/v2/agents/cancel-bot", { model: "mock/echo", builtins: [] })).status));
+    const started = await call("send_message", { agent: "cancel-bot", message: "[DELAY:8000] long", wait: false });
+    assert.ok(!started.isError, started.text);
+    const runCancel = await call("task_cancel", { taskId: started.json.taskId });
+    assert.ok(!runCancel.isError, runCancel.text);
+    assert.equal(runCancel.json.status, "cancelled");
+    const again = await call("task_cancel", { taskId: started.json.taskId });
+    assert.ok(!again.isError, again.text);
+    assert.equal(again.json.status, "cancelled");
+  });
+
+  it("cancel_all needs confirm: true and stops only the calling account's work; other accounts cannot see or cancel its tasks", async () => {
+    assert.ok([200, 201].includes((await api("PUT", "/v2/agents/busy-bot", { model: "mock/echo", builtins: [] })).status));
+    const swarm = await call("fan_out", { prompt: "[DELAY:4000] {{item}}", items: ["a", "b", "c"], preset: "plain", model: "mock/echo", concurrency: 1 });
+    assert.ok(!swarm.isError, swarm.text);
+    const run = await call("send_message", { agent: "busy-bot", message: "[DELAY:10000] busy", wait: false });
+    assert.ok(!run.isError, run.text);
+    await waitFor("run running", async () => (await call("task_status", { taskId: run.json.taskId, waitSeconds: 0 })).json.status === "running");
+
+    // Another account sees none of it.
+    for (const name of ["task_status", "task_result", "task_cancel"]) {
+      const res = await call(name, { taskId: swarm.json.taskId, ...(name === "task_status" ? { waitSeconds: 0 } : {}) }, otherKey);
+      assert.ok(res.isError, `${name} from another account`);
+      assert.match(res.text, /swarm_not_found/);
+    }
+    const otherRun = await call("task_cancel", { taskId: run.json.taskId }, otherKey);
+    assert.ok(otherRun.isError);
+    assert.match(otherRun.text, /agent_not_found/);
+    const noConfirm = await call("cancel_all", { confirm: false });
+    assert.ok(noConfirm.isError);
+    assert.match(noConfirm.text, /confirmation_required.*Nothing was stopped/);
+    const restNoConfirm = await api("POST", "/v2/cancel-all", {});
+    assert.equal(restNoConfirm.status, 400);
+    const otherAll = await call("cancel_all", { confirm: true }, otherKey);
+    assert.ok(!otherAll.isError, otherAll.text);
+    assert.deepEqual(otherAll.json.swarmsCancelled, []);
+    assert.equal(otherAll.json.runsCancelled, 0);
+    assert.equal((await call("task_status", { taskId: swarm.json.taskId, waitSeconds: 0 })).json.status, "running");
+    assert.equal((await call("task_status", { taskId: run.json.taskId, waitSeconds: 0 })).json.status, "running");
+
+    const all = await call("cancel_all", { confirm: true });
+    assert.ok(!all.isError, all.text);
+    assert.ok(all.json.swarmsCancelled.includes(swarm.json.taskId.slice("swarm:".length)), all.text);
+    assert.ok(all.json.agentsStopped.some((a: { key: string }) => a.key === "busy-bot"), all.text);
+    assert.ok(all.json.runsCancelled >= 1);
+    assert.deepEqual(all.json.failures, []);
+    assert.equal((await call("task_status", { taskId: swarm.json.taskId, waitSeconds: 0 })).json.status, "cancelled");
+    assert.equal((await call("task_status", { taskId: run.json.taskId, waitSeconds: 0 })).json.status, "cancelled");
+  });
+});

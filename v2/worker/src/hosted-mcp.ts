@@ -8,6 +8,8 @@ import { z } from "zod";
 import { getAgentStub } from "./agent/shared.ts";
 import { ensureSandboxEnvironment } from "./camelfs/environments.ts";
 import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
+import { followSwarmTask, registerSwarmTools, SWARM_MCP_INSTRUCTIONS } from "./hosted-mcp-swarm.ts";
+import { errorGuidance } from "./lib/mcp-errors.ts";
 import { assertMcpCodingFieldsSupported, CODING_MCP_INSTRUCTIONS, codingAgentFieldsSchema, prepareMcpCodingFields, registerCodingTools, type McpCodingFields } from "./hosted-mcp-coding.ts";
 import type { AgentDO } from "./agent-do.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
@@ -226,7 +228,17 @@ Most tools accept either an agent's key or its ID (agt_...).`,
   returns newEvents since cursor (type, seq, tool name or short text; at most 50 events / 20 KB) and the next cursor.
   Call again with that cursor until status is completed, failed, cancelled or input_required.
 - For long work: send_message({ ..., wait: false }), then poll task_status with the returned taskId and cursor.
-- taskId format: run:<agentKey>:<runId>. Progress notifications (_meta.progressToken) keep working while a call waits.`,
+- taskId format: run:<agentKey>:<runId> or swarm:<id>. Progress notifications (_meta.progressToken) keep working while a call waits.
+
+## Parallel work (fan_out) and task control
+- fan_out({ prompt: "... {{item}} ...", items, budgetUsd?, concurrency?, preset?|definition?, model?, outputSchema?,
+  notify?: { webhook }, requestId? }) runs one worker per item (at most 250; concurrency 10 and a $5 budget by
+  default) and returns taskId swarm:<id>.
+- task_status({ taskId: "swarm:...", cursor }) returns progress and newItems settled since cursor (each item once);
+  task_result({ taskId, cursor?, limit? }) pages the table; task_item({ taskId, index }) gives one item in full.
+- task_cancel({ taskId }) stops one run or swarm; cancel_all({ confirm: true }) stops every running swarm and run.
+- notify: { webhook } on delegate_task and fan_out POSTs one signed task.* event when the task settles (signed with
+  the account's notify secret, which a person reads from GET /v2/webhooks/notify-secret).`,
 
   agents: `# Agents & Definitions
 
@@ -581,9 +593,10 @@ function cappedResultText(value: unknown, skipCap = false): string {
 
 function errorText(err: unknown): string {
   const apiErr = extractApiError(err);
-  if (apiErr) return `${apiErr.status} (${apiErr.code}): ${apiErr.message}`;
+  if (apiErr) return `${apiErr.status} (${apiErr.code}): ${apiErr.message}${errorGuidance(apiErr)}`;
   return err instanceof Error ? err.message : String(err);
 }
+
 
 const toolTextResult = (value: string, isError = false, structuredContent?: Record<string, unknown>): CallToolResult =>
   pickDefined({
@@ -1026,7 +1039,7 @@ function createTenantMcpServer(
 
   const server = new McpServer(
     { name: "camelrun", title: "CamelRun", version: MCP_SERVER_VERSION },
-    { instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}`, publicOrigin) },
+    { instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}`, publicOrigin) },
   );
 
   const readAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
@@ -1598,9 +1611,9 @@ function createTenantMcpServer(
     }, "agent:read");
 
   register("task_status", "Task status",
-    `Status of a task started from here, by its taskId (run:<agentKey>:<runId>, returned by send_message, start_agent and get_run). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}) and returns status, the reply when settled, newEvents since cursor and the next cursor. Status running is normal: call again with the returned cursor until status is completed, failed, cancelled or input_required.`,
+    `Status of a task by its taskId: run:<agentKey>:<runId> (send_message, start_agent, get_run, delegate_task) or swarm:<id> (fan_out). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}). A run returns status, the reply when settled, newEvents since cursor and the next cursor. A swarm returns state, progress { done, total, completed, failed, costUsd }, newItems (index, status, short summary, cost) settled since cursor and the next cursor. Status running is normal: call again with the returned cursor until the task is completed, failed, cancelled or input_required.`,
     {
-      taskId: z.string().min(1).max(300).describe("Task handle: run:<agentKey>:<runId>"),
+      taskId: z.string().min(1).max(300).describe("Task handle: run:<agentKey>:<runId> or swarm:<id>"),
       waitSeconds: waitSecondsSchema.optional(),
       cursor: eventCursorSchema.optional(),
     }, readAnn, async ({ taskId, waitSeconds, cursor }, extra) => {
@@ -1610,13 +1623,20 @@ function createTenantMcpServer(
           return withAgent(handle.agentKey, (agentCtx) => pollRun(agentCtx, { id: handle.runId, byIdempotencyKey: false },
             resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra));
         case "swarm":
-          // Swarm tasks (fan_out) dispatch here once Hosted MCP exposes swarms.
-          throw new ApiError(400, "unsupported_task", "swarm: task handles are not available on Hosted MCP yet");
+          return followSwarmTask(env, tenantId, handle.swarmId,
+            resolveWaitMs({ waitSeconds }, TASK_STATUS_DEFAULT_WAIT_SECONDS), cursor, extra);
       }
     }, { scope: "agent:read" });
 
   // ---- Coding handoff (hosted-mcp-coding.ts) ----
   registerCodingTools({ env, ctx, auth, runCreds, tenantStub, publicOrigin, register: register as never, upsertAgent, followRun: followAndSummarizeRun as never });
+
+  // ---- Swarms and task control (hosted-mcp-swarm.ts) ----
+  registerSwarmTools({
+    env, auth, tenantStub, register: register as never,
+    pollRunTask: (handle, waitMs, cursor, extra) =>
+      withAgent(handle.agentKey, (agentCtx) => pollRun(agentCtx, { id: handle.runId, byIdempotencyKey: false }, waitMs, cursor, extra as McpExtra)),
+  });
 
   registerAgent("get_history", "Get agent history",
     "Read an agent's conversation messages (role, text, tool calls, tool results).",

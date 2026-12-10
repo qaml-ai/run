@@ -2,7 +2,7 @@
  * Coding handoff over Hosted MCP (hosted-mcp-coding.ts) through the real Worker, TenantDO and AgentDO (the proxied
  * credentials fixture, with the internet faked): `githubRepos` on upsert_agent/start_agent names a stored credential
  * and never takes a token; a key without a credential scope cannot use one; delegate_task applies the coder preset,
- * a $1 default budget and a per-repo agent, and refuses what it cannot do yet (notify) before starting anything.
+ * a $1 default budget and a per-repo agent, and refuses an unsafe notify URL before starting anything.
  * No response ever holds the token.
  */
 import assert from "node:assert/strict";
@@ -222,10 +222,10 @@ describe("coding handoff over Hosted MCP (githubRepos credentials, delegate_task
     assert.deepEqual(presets.json.builtins, ["files", "bash"]);
   });
 
-  it("delegate_task: refuses notify and a repository without a stored token before starting anything", async () => {
-    const notify = await call("delegate_task", { repo: "acme/app", task: "Fix it", notify: { webhook: "https://hooks.example.com/x" } });
+  it("delegate_task: refuses an unsafe notify URL and a repository without a stored token before starting anything", async () => {
+    const notify = await call("delegate_task", { repo: "acme/app", task: "Fix it", notify: { webhook: "https://169.254.169.254/latest" } });
     assert.ok(notify.isError);
-    assert.match(notify.text, /notify is not supported yet/);
+    assert.match(notify.text, /invalid_webhook_url/);
     const none = await call("delegate_task", { repo: "other/thing", task: "Fix it" });
     assert.ok(none.isError);
     assert.match(none.text, /github-other-thing, github-other, github/);

@@ -7,7 +7,8 @@ A local coding agent connected to Hosted MCP can now hand a coding task to camel
 `AGENTS.md`/`CLAUDE.md`, runs its tests, pushes, opens the PR with `gh`, and answers
 `{ prUrl, branch, summary, testsPassed }`. Its default model is `azure/gpt-6.2-sol`; `model` overrides it.
 `task_artifacts { taskId }` returns a finished task's diff against the default branch (the changed files, and the diff
-capped at 60 KB by default, 200 KB at most, with `truncated`). `notify: { webhook }` is refused for now.
+capped at 60 KB by default, 200 KB at most, with `truncated`). `notify: { webhook }` sends a signed completion event
+(see `mcp-fan-out.md`).
 
 A GitHub token is never an MCP input. `githubRepos` entries (on `PUT /v2/agents/:key`, and now on Hosted MCP's
 `upsert_agent` and `start_agent`, with `sandbox` and `network`) take `credential`: the key of a credential stored with

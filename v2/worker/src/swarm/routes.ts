@@ -6,20 +6,16 @@
  */
 import type { Context, Hono } from "hono";
 import { getAgentStub } from "../agent/shared.ts";
-import { randomId } from "../crypto.ts";
 import { apiError } from "../lib/error-codes.ts";
-import { assertSetupFunding } from "../setup-funding.ts";
-import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import type { AuthContext, Env } from "../types.ts";
-import { validateSwarmCreateInput } from "./batch-engine.ts";
+import { callSwarmRpc, cancelSwarmFor, createSwarm } from "./service.ts";
 import {
-  normalizeSwarmTarget,
   SWARM_MAX_REQUEST_BYTES,
   SWARM_PAGE_DEFAULT_LIMIT,
   SWARM_PAGE_MAX_LIMIT,
   swarmDoName,
   type SwarmCreateInput,
-  type SwarmTarget,
 } from "./types.ts";
 
 type C = Context<{ Bindings: Env }>;
@@ -74,45 +70,6 @@ async function readSwarmBody(c: C): Promise<SwarmCreateInput> {
   return obj as unknown as SwarmCreateInput;
 }
 
-async function callSwarmRpc<T>(method: string, fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (err) {
-    if (isMissingRpcMethod(err, method)) {
-      throw apiError(
-        "do_update_pending",
-        "Swarm service is rolling out on this Durable Object; retry shortly",
-      );
-    }
-    throw err;
-  }
-}
-
-async function preflightTarget(
-  tenant: ReturnType<typeof getTenantStub>,
-  target: SwarmTarget,
-): Promise<{ model?: string; keyScope?: string | null }> {
-  const norm = normalizeSwarmTarget(target);
-  if (norm.kind === "agent") {
-    const existing = await tenant.resolveAgent(norm.agentIdOrKey);
-    if (!existing) throw apiError("agent_not_found", `Target agent '${norm.agentIdOrKey}' not found`);
-    return { model: existing.model || undefined, keyScope: existing.keyScope ?? null };
-  }
-  if (norm.kind === "definition") {
-    const def = await tenant.getDefinition(norm.definition);
-    if (!def) throw apiError("definition_not_found", `Agent definition '${norm.definition}' not found`);
-    const defCfg = def.config as { model?: string; keyScope?: string | null };
-    return {
-      model: norm.overrides.model ?? defCfg.model,
-      keyScope: norm.overrides.keyScope !== undefined ? norm.overrides.keyScope : (defCfg.keyScope ?? null),
-    };
-  }
-  return {
-    model: norm.config.model,
-    keyScope: norm.config.keyScope ?? null,
-  };
-}
-
 export function registerSwarmRoutes(
   app: Hono<{ Bindings: Env }>,
   tenantRoute: TenantRouteFn,
@@ -121,69 +78,8 @@ export function registerSwarmRoutes(
     "/v2/swarms",
     tenantRoute("agent:run", async (c, auth) => {
       const body = await readSwarmBody(c);
-      // Validate ALL fields (items, concurrency, budgets, timeouts, wait:true cap, worker configs/SSRF)
-      // BEFORE registering in TenantDO so invalid 400 requests never leave phantom `swarms_index` rows.
-      const validated = validateSwarmCreateInput(c.env, body);
-
-      const tenant = getTenantStub(c.env, auth.tenantId);
-      await tenant.assertAbuseAdmission();
-
-      // Validate targets up front and collect distinct (model, keyScope) pairs for upfront funding check.
-      const fundingTargets = new Map<string, { model?: string; keyScope?: string | null }>();
-      const recordFundingTarget = (info: { model?: string; keyScope?: string | null }) => {
-        const key = `${info.model ?? ""}\0${info.keyScope ?? ""}`;
-        if (!fundingTargets.has(key)) fundingTargets.set(key, info);
-      };
-      if (validated.defaultTarget !== null) {
-        recordFundingTarget(await preflightTarget(tenant, validated.defaultTarget));
-      }
-      const checkedTargets = new Set<string>();
-      for (const item of validated.normalizedItems) {
-        if (item.target !== null) {
-          const key = JSON.stringify(item.target);
-          if (!checkedTargets.has(key)) {
-            checkedTargets.add(key);
-            recordFundingTarget(await preflightTarget(tenant, item.target));
-          }
-        }
-      }
-
-      // Upfront funding check (402 insufficient_credits before writing swarms_index or spinning up workers).
-      let cachedDefaultModel: string | undefined;
-      for (const ft of fundingTargets.values()) {
-        let model = ft.model;
-        if (!model || model === "default") {
-          if (cachedDefaultModel === undefined) {
-            cachedDefaultModel = (await tenant.getMe()).defaultModel;
-          }
-          model = cachedDefaultModel;
-        }
-        await assertSetupFunding(c.env, auth.tenantId, model, {
-          surface: "swarm_create",
-          keyScope: ft.keyScope ?? null,
-        });
-      }
-
       const headerIdem = c.req.header("idempotency-key")?.trim() || undefined;
-      const idempotencyKey = body.idempotencyKey?.trim() || headerIdem;
-      const candidateId = randomId("swm", 8);
-      const { entry } = await callSwarmRpc("registerSwarm", () =>
-        tenant.registerSwarm({
-          id: candidateId,
-          idempotencyKey: idempotencyKey ?? null,
-          totalItems: validated.normalizedItems.length,
-        }),
-      );
-
-      const swarmStub = getAgentStub(c.env, swarmDoName(auth.tenantId, entry.id));
-      const result = await callSwarmRpc("startSwarm", () =>
-        swarmStub.startSwarm({
-          swarmId: entry.id,
-          tenantId: auth.tenantId,
-          input: { ...body, ...(idempotencyKey ? { idempotencyKey } : {}) },
-        }),
-      );
-
+      const { swarm: result } = await createSwarm(c.env, auth.tenantId, body, headerIdem ? { idempotencyKey: headerIdem } : {});
       return c.json(result, result.status === "running" ? 202 : 200);
     }),
   );
@@ -256,16 +152,7 @@ export function registerSwarmRoutes(
 
   app.post(
     "/v2/swarms/:swarmId/cancel",
-    tenantRoute("agent:run", async (c, auth) => {
-      const swarmId = c.req.param("swarmId") ?? "";
-      const tenant = getTenantStub(c.env, auth.tenantId);
-      const idx = await callSwarmRpc("getSwarmIndex", () => tenant.getSwarmIndex(swarmId));
-      if (!idx) throw apiError("swarm_not_found", `Swarm '${swarmId}' not found`);
-
-      const swarmStub = getAgentStub(c.env, swarmDoName(auth.tenantId, swarmId));
-      const cancelled = await callSwarmRpc("cancelSwarm", () => swarmStub.cancelSwarm(auth.tenantId));
-      return c.json(cancelled);
-    }),
+    tenantRoute("agent:run", async (c, auth) => c.json(await cancelSwarmFor(c.env, auth.tenantId, c.req.param("swarmId") ?? ""))),
   );
 
   app.delete(

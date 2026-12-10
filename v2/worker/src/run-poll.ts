@@ -8,8 +8,8 @@
  * - The cursor is the agent's event `seq` (`AgentDO.getEvents({ after })`), so a poll resumes exactly where the last
  *   one stopped and costs one Durable Object read. {@link compactRunEvents} turns a page of raw events into a short,
  *   size-capped list a model can read.
- * - A task handle is a string naming what it points at: `run:<agentKey>:<runId>` today; `swarm:<swarmId>` is parsed
- *   but not served yet (a later change adds swarm tasks).
+ * - A task handle is a string naming what it points at: `run:<agentKey>:<runId>` or `swarm:<swarmId>` (hosted-mcp-swarm.ts
+ *   serves swarm handles; their cursor is the swarm's completion sequence, not an event seq).
  */
 import { z } from "zod";
 import { ApiError, type AgentEventRecord, type RunRecord } from "./types.ts";

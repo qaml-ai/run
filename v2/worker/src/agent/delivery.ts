@@ -7,7 +7,8 @@ import { getChannelStub } from "../channels/stub.ts";
 import type { ChannelRunEvent } from "../channels/types.ts";
 import type { CmaWebhookEvent } from "../compat/anthropic/webhook-events.ts";
 import { ApiError, extractApiError, type AgentConfig, type QueueMessagePayload } from "../types.ts";
-import { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverWebhookMessage, WebhookRetryableError } from "../webhooks.ts";
+import { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverTaskNotifyMessage, deliverWebhookMessage, WebhookRetryableError } from "../webhooks.ts";
+import { runNotifyEventType, runNotifyPayload, taskNotifyMessage } from "../lib/task-notify.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { retry } from "../lib/reliable.ts";
 import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
@@ -407,6 +408,46 @@ export function channelWatchesFor(t: Agent, runId: string): Array<{ run_id: stri
   return rows;
 }
 
+/** A run's own completion notification target (`notify: { webhook }`), written with the run in its insert transaction. */
+export function registerRunTaskNotify(t: Agent, runId: string, url: string, now: number): void {
+  t.ctx.storage.sql.exec(
+    "INSERT INTO run_task_notifies (run_id, url, created_at) VALUES (?1, ?2, ?3) ON CONFLICT(run_id) DO NOTHING",
+    runId, url, now,
+  );
+}
+
+/**
+ * A run with `notify` paused for input or ended: one `task_notify` message on the outbox, in the event's own write
+ * (lib/task-notify.ts). The event id is the run's and the status's, so a repeated event adds nothing; a terminal event
+ * removes the target. Called for every lifecycle event, so it reads one indexed row only for those.
+ */
+export function queueRunTaskNotify(t: Agent, runId: string, type: string, data: Record<string, unknown>): boolean {
+  if (t.destroying || !t.sqlReady) return false;
+  const eventType = runNotifyEventType(type);
+  if (!eventType) return false;
+  const sql = t.ctx.storage.sql;
+  // The run itself, and runs batched into it (their result is this run's).
+  const rows = sql.exec<{ run_id: string; url: string }>(
+    `SELECT n.run_id, n.url FROM run_task_notifies n LEFT JOIN runs r ON r.id = n.run_id
+       WHERE n.run_id = ?1 OR r.batched_into = ?1`,
+    runId,
+  ).toArray();
+  if (!rows.length) return false;
+  const cfg = t.readConfigOrNull();
+  if (!cfg) return false;
+  for (const row of rows) {
+    const payload = runNotifyPayload({ agentId: cfg.id, agentKey: cfg.key, runId: row.run_id, eventType, data });
+    const message = taskNotifyMessage(cfg.tenantId, row.url, eventType, `evt_task_${row.run_id}_${eventType.slice(5)}`, payload);
+    sql.exec(
+      "INSERT OR IGNORE INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
+      message.eventId, JSON.stringify(message), message.createdAt,
+    );
+    if (eventType !== "task.input_required") sql.exec("DELETE FROM run_task_notifies WHERE run_id = ?1", row.run_id);
+  }
+  kickDeliveryAlarmAndDrain(t);
+  return true;
+}
+
 /** A watched run paused or ended: one durable `channel_event` per watcher. */
 export function queueChannelRunEvent(t: Agent, runId: string, type: string, data: Record<string, unknown>, scheduleAlarm = true): boolean {
   if (t.destroying) return false;
@@ -507,6 +548,8 @@ export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () 
         }
       } else if (message.kind === "cma_webhook") {
         await deliverCmaWebhookMessage(t.env, message, attempt);
+      } else if (message.kind === "task_notify") {
+        await deliverTaskNotifyMessage(t.env, message, attempt);
       } else {
         await deliverWebhookMessage(t.env, message, required === 1, attempt);
       }

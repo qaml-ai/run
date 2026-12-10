@@ -43,6 +43,7 @@ import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
 import { normalizeApprovalRequired, normalizeBuiltinTools, normalizeDelegateConfig, normalizeHistoryStoreBindings, normalizeMemoryStoreBindings, normalizeSandboxInput, resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { registerDreamRoutes } from "./dream-routes.ts";
 import { registerSwarmRoutes } from "./swarm/routes.ts";
+import { cancelAllTasks } from "./task-control.ts";
 import { AGENT_DEFAULT_STORE_PREFIX } from "./memory-stores.ts";
 import { assertHistoryStoresExist, attachAgentToHistoryStore, detachAgentFromHistoryStoreIfPresent, historyErrorToApiError } from "./history-stores.ts";
 import { registerHistoryStoreRoutes } from "./history-store-routes.ts";
@@ -2746,6 +2747,24 @@ const getImageHandler = async (c: {
 
 app.get("/v2/images/:id", getImageHandler);
 app.get("/v2/media/:id", getImageHandler);
+
+// The task notification secret (lib/task-notify.ts): signs every `notify: { webhook }` delivery of this account. A full
+// API key only (never an OAuth session or a scoped key, so never a local agent's MCP session).
+app.get("/v2/webhooks/notify-secret", tenantRoute(async (c, auth) =>
+  c.json(await getTenantStub(c.env, auth.tenantId).revealTaskNotifySecret()),
+));
+app.post("/v2/webhooks/notify-secret/rotate", tenantRoute(async (c, auth) =>
+  c.json(await getTenantStub(c.env, auth.tenantId).rotateTaskNotifySecret()),
+));
+
+// Kill switch (task-control.ts): cancel every running swarm and abort every running or queued run of this account.
+app.post("/v2/cancel-all", tenantRoute("agent:run", async (c, auth) => {
+  const body = await c.req.json().catch(() => null) as { confirm?: unknown } | null;
+  if (body?.confirm !== true) {
+    throw new ApiError(400, "confirmation_required", "Send {\"confirm\": true} to cancel every running swarm and abort every running or queued run of this account");
+  }
+  return c.json(await cancelAllTasks(c.env, auth.tenantId));
+}));
 
 app.post("/v2/webhooks", tenantRoute(async (c, auth) => {
   const body = (await c.req.json()) as {

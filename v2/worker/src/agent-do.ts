@@ -207,6 +207,10 @@ export class AgentDO extends DurableObject<Env> {
   getSwarm(opts: Parameters<typeof swarmBatch.getSwarm>[1]): ReturnType<typeof swarmBatch.getSwarm> { return swarmBatch.getSwarm(agent(this), opts); }
   getSwarmItem(tenantId: string, index: number): ReturnType<typeof swarmBatch.getSwarmItem> { return swarmBatch.getSwarmItem(agent(this), tenantId, index); }
   cancelSwarm(tenantId: string): ReturnType<typeof swarmBatch.cancelSwarm> { return swarmBatch.cancelSwarm(agent(this), tenantId); }
+  /** Compact items settled after a completion cursor (Hosted MCP task_status on swarm: handles). */
+  getSwarmCompletions(opts: Parameters<typeof swarmBatch.getSwarmCompletions>[1]): ReturnType<typeof swarmBatch.getSwarmCompletions> { return swarmBatch.getSwarmCompletions(agent(this), opts); }
+  /** A page of the swarm's compact item table (Hosted MCP task_result). */
+  getSwarmTable(opts: Parameters<typeof swarmBatch.getSwarmTable>[1]): ReturnType<typeof swarmBatch.getSwarmTable> { return swarmBatch.getSwarmTable(agent(this), opts); }
   deleteSwarm(tenantId: string): ReturnType<typeof swarmBatch.deleteSwarm> { return swarmBatch.deleteSwarm(agent(this), tenantId); }
   triggerDream(): ReturnType<typeof maintenance.triggerDream> { return maintenance.triggerDream(agent(this)); }
   enqueueDreamJob(spec: Parameters<typeof dreams.enqueueDreamJob>[1]): ReturnType<typeof dreams.enqueueDreamJob> { return dreams.enqueueDreamJob(agent(this), spec); }

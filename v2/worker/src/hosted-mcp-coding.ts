@@ -41,6 +41,7 @@ import {
   type AgentGitHubRepoUpsert,
 } from "./lib/github-repos.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
+import { normalizeTaskNotify } from "./lib/task-notify.ts";
 import { assertMayUseStoredCredentials } from "./credentials/github-use.ts";
 import type { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RpcStub, type RunRecord } from "./types.ts";
@@ -182,7 +183,7 @@ export function registerCodingTools(d: CodingToolDeps): void {
       credential: z.string().min(1).max(128).optional()
         .describe("Key of the stored credential with the GitHub token (default: the first of github-<owner>-<repo>, github-<owner>, github that exists)"),
       notify: z.strictObject({ webhook: z.string().url() }).optional()
-        .describe("Completion notification: not supported yet (refused); poll get_run, or use account webhooks"),
+        .describe("Completion notification: one signed POST (task.completed, task.failed, task.cancelled, or task.input_required when it needs an answer) to this https URL; the receiver verifies X-CamelRun-Signature with the account's notify secret (a person reads it from GET /v2/webhooks/notify-secret)"),
       requestId: z.string().min(1).max(120).optional()
         .describe("Idempotency key: retrying with the same requestId returns the same task"),
       wait: z.boolean().optional().describe(`Wait up to ${MAX_WAIT_SECONDS} s for the task to finish (same as waitSeconds: ${MAX_WAIT_SECONDS})`),
@@ -193,9 +194,8 @@ export function registerCodingTools(d: CodingToolDeps): void {
     async (args, extra) => {
       // Creating the agent needs agent:admin (checked by register) and the run agent:run; OAuth sessions hold both.
       if (d.auth.kind !== "oauth") assertTenantScope(d.auth, "agent:run");
-      if (args.notify) {
-        throw new ApiError(400, "notify_unsupported", "notify is not supported yet (per-task webhooks are planned); nothing was started. Leave it out and poll get_run, or configure account webhooks (run.completed).");
-      }
+      // Checked before anything is looked up or started (the agent checks it again when the run is written).
+      const notify = normalizeTaskNotify(d.env, args.notify);
       const task = (args.task ?? args.prompt)?.trim();
       if (!task) throw new ApiError(400, "invalid_request", "Provide task (what to do)");
       if (args.credential !== undefined && looksLikeGitHubToken(args.credential)) throw new ApiError(400, "invalid_request", GITHUB_TOKEN_AS_KEY);
@@ -257,7 +257,10 @@ export function registerCodingTools(d: CodingToolDeps): void {
         agentId = agent.id;
         model = agent.model;
       }
-      const run = await startPreparedRun(d.env, d.ctx, d.runCreds, agentId!, coderRunInput({ task, repo, branch, budgetUsd, preset, ...(args.requestId ? { requestId: args.requestId } : {}) }));
+      const run = await startPreparedRun(d.env, d.ctx, d.runCreds, agentId!, {
+        ...coderRunInput({ task, repo, branch, budgetUsd, preset, ...(args.requestId ? { requestId: args.requestId } : {}) }),
+        ...(notify ? { notify } : {}),
+      });
       return finish(agentId!, run, { model, credential });
     },
     { scope: "agent:admin" });

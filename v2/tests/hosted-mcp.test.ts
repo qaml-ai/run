@@ -778,7 +778,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.match(badTask.rawText, /invalid_task_id/);
   const swarmTask = await callTenantTool("task_status", { taskId: "swarm:swm_123" });
   assert.equal(swarmTask.isError, true);
-  assert.match(swarmTask.rawText, /unsupported_task/);
+  assert.match(swarmTask.rawText, /swarm_not_found/);
 
   // get_history
   const hist = await callTenantTool("get_history", { agent: "mcp-agent-1", limit: 10 });

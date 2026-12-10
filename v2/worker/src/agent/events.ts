@@ -9,7 +9,7 @@ import { ApiError, toApiErrorResponse, type AgentEventRecord } from "../types.ts
 import { createVerifyScrubber, scrubRunVerificationWith, type VerifyScrubber } from "../lib/verify-scrub.ts";
 import { cmaSessionIdOfKey, cmaSessionRunEvents } from "../compat/anthropic/webhook-events.ts";
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist } from "./delegation.ts";
-import { enqueueAppWebhook, enqueueCmaWebhooksInTx, kickDeliveryAlarmAndDrain, noteChannelProgress, queueChannelRunEvent } from "./delivery.ts";
+import { enqueueAppWebhook, enqueueCmaWebhooksInTx, kickDeliveryAlarmAndDrain, noteChannelProgress, queueChannelRunEvent, queueRunTaskNotify } from "./delivery.ts";
 import { ensureWatchingActiveRun, logRunLifecycle, runActor } from "./runs.ts";
 
 /** The hibernatable-socket tag of compatibility-API streams that take `notice` frames (`notifyCompatWatchers`). */
@@ -233,6 +233,7 @@ export function recordAndBroadcastEvent(t: Agent, runId: string | null, type: st
 
   dispatchLiveEvent(t, record);
   if (runId && CHANNEL_NOTIFY_EVENTS.has(type)) queueChannelRunEvent(t, runId, type, data);
+  if (runId && CHANNEL_NOTIFY_EVENTS.has(type)) queueRunTaskNotify(t, runId, type, data);
 
   if (runId && PARENT_NOTIFY_EVENTS.has(type) && parentNotificationsExist(t)) {
     // A parent may be parked on this run. The status row is written around this event, so look a tick later.
