@@ -18,11 +18,14 @@ import type { CodemodeRemote } from "@earendil-works/pi-codemode/portable";
 import { CamelRun } from "../sdk/src/index.ts";
 import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 import { executeAgentWorkflow, type WorkflowHostCallbacks } from "../worker/src/workflows.ts";
-import { lintWorkflowCode, wfMethodFixHint } from "../worker/src/lib/workflow-validate.ts";
-import { nearestValidModelIds } from "../worker/src/lib/workflow-models.ts";
+import { lintWorkflowCode, compileWorkflowCode, wfMethodFixHint } from "../worker/src/lib/workflow-validate.ts";
+import { checkWorkflowModel, nearestValidModelIds, type WorkflowModelLookupContext } from "../worker/src/lib/workflow-models.ts";
+import { WORKFLOW_HOST_INSTRUCTIONS } from "../worker/src/lib/workflow-host.ts";
+import { resetOpenRouterPriceCache, seedOpenRouterPrices } from "../worker/src/pi/openrouter-prices.ts";
+import type { V2ModelView } from "../worker/src/models.ts";
 import { EGRESS_DEADLINES } from "../worker/src/lib/egress.ts";
 import { createCamelRunMcpExtension } from "../worker/src/pi/extensions.ts";
-import type { AgentConfig, Env } from "../worker/src/types.ts";
+import type { AgentConfig, DeclaredModelSpec, Env } from "../worker/src/types.ts";
 
 // ---------------------------------------------------------------------------
 // 1. Unit tests (in-process)
@@ -250,6 +253,7 @@ describe("workflow step models: unit", () => {
 
     const badMethod = await executeAgentWorkflow("wf_bad", "wf:bad", `return await camelrun.askHuman("?");`, h2.callbacks, { remote: inProcessRemote, timeoutMs: 20_000 });
     assert.equal(badMethod.status, "failed");
+    assert.match(badMethod.error!.message, /wf\/camelrun\.askHuman is not a workflow method/);
     assert.match(badMethod.error!.message, /camelrun\.\* is also accepted/);
 
     const ambig = await executeAgentWorkflow(
@@ -351,6 +355,130 @@ describe("workflow step models: unit", () => {
     const out = await tool.execute({}, {} as never, { abortSignal: new AbortController().signal } as never);
     assert.deepEqual(seenTimeouts, [300_000]);
     assert.match(JSON.stringify(out), /ok/);
+  });
+
+  it("checkWorkflowModel matches run-path resolution (:nitro/:floor/:online/:exacto, openai-codex/*, openai-responses/*, case, live OpenRouter, custom declared)", async (t) => {
+    t.after(() => resetOpenRouterPriceCache());
+    seedOpenRouterPrices(
+      {
+        "openai/gpt-5": { input: 1.25, output: 10, cacheRead: 0.125, cacheWrite: 1.25, contextWindow: 400_000, maxTokens: 128_000, reasoning: true, inputModalities: ["text", "image"] },
+        "acme/live-fast": { input: 0.2, output: 0.8, cacheRead: 0.2, cacheWrite: 0.2, contextWindow: 128_000, maxTokens: 16_384, reasoning: false, inputModalities: ["text"] },
+      },
+      Date.now(),
+      {
+        "openai/gpt-5": "priced",
+        "acme/live-fast": "priced",
+      },
+    );
+
+    const baseModels: V2ModelView[] = [
+      { id: "azure/gpt-6-luna", provider: "azure", modelId: "gpt-6-luna", reasoning: true, contextWindow: 272_000, maxTokens: 128_000, input: ["text", "image"], cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 }, available: true },
+      { id: "openai/gpt-5", provider: "openai", modelId: "gpt-5", reasoning: true, contextWindow: 400_000, maxTokens: 128_000, input: ["text", "image"], cost: { input: 1.25, output: 10, cacheRead: 0.125, cacheWrite: 1.25 }, available: true },
+      { id: "openrouter/openai/gpt-5", provider: "openrouter", modelId: "openai/gpt-5", reasoning: true, contextWindow: 400_000, maxTokens: 128_000, input: ["text", "image"], cost: { input: 1.25, output: 10, cacheRead: 0.125, cacheWrite: 1.25 }, available: true },
+      { id: "openai-codex/gpt-6-luna", provider: "openai-codex", modelId: "gpt-6-luna", reasoning: true, contextWindow: 272_000, maxTokens: 128_000, input: ["text", "image"], cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 }, available: false, unavailableReason: "no_tenant_key" },
+    ];
+
+    const mkCtx = (providersByScope: Record<string, Array<{ provider: string; models?: Record<string, DeclaredModelSpec> }>>): WorkflowModelLookupContext => {
+      const env = {
+        DEFAULT_MODEL: "azure/gpt-6-luna",
+        OPENAI_API_KEY: "test-openai",
+        AZURE_OPENAI_LUNA_API_KEY: "test-luna",
+        AZURE_OPENAI_LUNA_ENDPOINT: "https://luna.example.invalid",
+        OPENROUTER_API_KEY: "test-openrouter",
+      } as unknown as Env;
+      return {
+        env,
+        getDefaultModel: async () => "azure/gpt-6-luna",
+        isMockAllowed: async () => true,
+        getTenantProviders: async (scope) => providersByScope[scope?.trim() || ""] ?? [],
+        getModels: async (scope) => {
+          const k = scope?.trim() || "";
+          const providers = providersByScope[k] ?? [];
+          const hasCodex = providers.some((p) => p.provider.toLowerCase() === "openai-codex");
+          const hasOr = providers.some((p) => p.provider.toLowerCase() === "openrouter");
+          const hasOpenAi = providers.some((p) => p.provider.toLowerCase() === "openai");
+          return baseModels.map((m) => {
+            if (k && m.provider !== "openai-codex") {
+              const okScoped = (m.provider === "openrouter" && hasOr) || (m.provider === "openai" && hasOpenAi);
+              return okScoped ? { ...m, available: true, unavailableReason: undefined } : { ...m, available: false, unavailableReason: "scope_excludes_platform" as const };
+            }
+            if (m.provider === "openai-codex") {
+              return hasCodex ? { ...m, available: true, unavailableReason: undefined } : m;
+            }
+            return m;
+          });
+        },
+      };
+    };
+
+    const platformCtx = mkCtx({});
+    for (const suffix of ["nitro", "floor", "online", "exacto"] as const) {
+      assert.deepEqual(await checkWorkflowModel(`openrouter/openai/gpt-5:${suffix}`, platformCtx), {
+        ok: true,
+        model: `openrouter/openai/gpt-5:${suffix}`,
+      });
+    }
+    assert.deepEqual(await checkWorkflowModel("OpenRouter/OpenAI/GPT-5:NITRO", platformCtx), {
+      ok: true,
+      model: "openrouter/openai/gpt-5:nitro",
+    });
+    assert.deepEqual(await checkWorkflowModel("openai-responses/gpt-5", platformCtx), { ok: true, model: "openai/gpt-5" });
+    assert.deepEqual(await checkWorkflowModel("OpenAI/GPT-5", platformCtx), { ok: true, model: "openai/gpt-5" });
+    assert.deepEqual(await checkWorkflowModel("Azure/GPT-6-Luna", platformCtx), { ok: true, model: "azure/gpt-6-luna" });
+    assert.deepEqual(await checkWorkflowModel("CamelRun/Default", platformCtx), { ok: true, model: "azure/gpt-6-luna" });
+
+    // Uncatalogued OpenRouter live-priced ids + :batch rejection
+    assert.deepEqual(await checkWorkflowModel("openrouter/acme/live-fast", platformCtx), {
+      ok: true,
+      model: "openrouter/acme/live-fast",
+    });
+    assert.deepEqual(await checkWorkflowModel("openrouter/Acme/Live-Fast:NITRO", platformCtx), {
+      ok: true,
+      model: "openrouter/acme/live-fast:nitro",
+    });
+    const batchRes = await checkWorkflowModel("openrouter/acme/live-fast:batch", platformCtx);
+    assert.equal(batchRes.ok, false);
+    if (!batchRes.ok) assert.equal(batchRes.code, "model_unavailable");
+    const unseededRes = await checkWorkflowModel("openrouter/acme/missing", platformCtx);
+    assert.equal(unseededRes.ok, false);
+    if (!unseededRes.ok) assert.equal(unseededRes.code, "unknown_model");
+
+    // openai-codex/* must NEVER inherit platform OPENAI_API_KEY; requires openai-codex key, and still rejects retired models
+    const noCodex = await checkWorkflowModel("openai-codex/gpt-5", platformCtx);
+    assert.equal(noCodex.ok, false);
+    if (!noCodex.ok) {
+      assert.equal(noCodex.code, "model_unavailable");
+      assert.match(noCodex.message, /openai-codex/);
+    }
+    const codexCtx = mkCtx({
+      "": [{ provider: "openai-codex", models: { "my-custom-v1": { contextWindow: 64_000, maxTokens: 16_384 } } }],
+    });
+    assert.deepEqual(await checkWorkflowModel("OpenAI-Codex/GPT-5", codexCtx), { ok: true, model: "openai-codex/gpt-5" });
+    const retiredCodex = await checkWorkflowModel("openai-codex/gpt-4", codexCtx);
+    assert.equal(retiredCodex.ok, false);
+    if (!retiredCodex.ok) assert.equal(retiredCodex.code, "model_unavailable");
+    // Tenant-declared custom model id
+    assert.deepEqual(await checkWorkflowModel("openai-codex/my-custom-v1", codexCtx), {
+      ok: true,
+      model: "openai-codex/my-custom-v1",
+    });
+    // Scoped check: live OpenRouter fails without scoped key
+    const scopedUnpriced = await checkWorkflowModel("openrouter/acme/live-fast", platformCtx, "s1");
+    assert.equal(scopedUnpriced.ok, false);
+    if (!scopedUnpriced.ok) assert.equal(scopedUnpriced.code, "model_unavailable");
+  });
+
+  it("compileWorkflowCode allows top-level camelrun/wf shadowing while preserving line offsets and breakout rejection", async () => {
+    const env = { CODEMODE_SANDBOX: undefined } as unknown as Pick<Env, "CODEMODE_SANDBOX">;
+    assert.equal(await compileWorkflowCode(env, `const camelrun = 1;\nreturn camelrun;`, "unit-shadow-1", inProcessRemote), null);
+    assert.equal(await compileWorkflowCode(env, `let wf = 2;\nreturn wf;`, "unit-shadow-2", inProcessRemote), null);
+
+    const err = await compileWorkflowCode(env, `const a = 1;\nconst b = ;\nreturn a;`, "unit-line", inProcessRemote);
+    assert.equal(err?.code, "syntax_error");
+    assert.match(err?.message ?? "", /SyntaxError/);
+
+    const breakout = await compileWorkflowCode(env, `return 1; }; return true; async () => {`, "unit-breakout", inProcessRemote);
+    assert.equal(breakout?.code, "syntax_error");
   });
 });
 
@@ -764,5 +892,183 @@ describe("workflow step models (workerd)", { timeout: 240_000 }, () => {
     assert.deepEqual(mixedRun.json.result.models, ["mock/fast", "mock/strong"]);
     assert.equal(mixedRun.json.perModel["mock/fast"].steps, 2);
     assert.equal(mixedRun.json.perModel["mock/strong"].steps, 1);
+  });
+
+  it("validates run-path model variants (:nitro, openai-codex/*, openai-responses/*, case) and top-level camelrun/wf shadowing", async () => {
+    const tnt = (await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "wf-variants", initialCreditsUsd: 10 })).apiKey;
+    // Top-level shadowing compiles in validate just like runtime, and keeps syntax error line numbers accurate
+    const shadow = await api("POST", "/v2/workflows/validate", {
+      code: `const camelrun = 1;\nlet wf = 2;\nreturn camelrun + wf;`,
+    }, tnt);
+    assert.equal(shadow.status, 200, shadow.text);
+    assert.equal(shadow.json.valid, true, shadow.text);
+
+    const shadowSyntax = await api("POST", "/v2/workflows/validate", {
+      code: `const camelrun = 1;\nlet wf = 2;\nconst broken = ;\nreturn camelrun;`,
+    }, tnt);
+    assert.equal(shadowSyntax.json.valid, false, shadowSyntax.text);
+    assert.equal(shadowSyntax.json.errors[0].code, "syntax_error");
+    assert.equal(shadowSyntax.json.errors[0].line, 3, shadowSyntax.text);
+
+    // openai-codex/gpt-5 fails until tenant adds openai-codex key (even with OPENAI_API_KEY set)
+    const noCodex = await api("POST", "/v2/workflows/validate", {
+      code: `return await camelrun.agent("hi", { model: "openai-codex/gpt-5" });`,
+    }, tnt);
+    assert.equal(noCodex.json.valid, false, noCodex.text);
+    assert.equal(noCodex.json.errors[0].code, "unknown_model");
+    assert.match(noCodex.json.errors[0].message, /openai-codex/);
+
+    await api("PUT", "/v2/providers/openai-codex", { apiKey: "sk-codex-test-0000" }, tnt);
+    await api("PUT", "/v2/providers/openrouter", { apiKey: "sk-or-test-0000" }, tnt);
+
+    const validVariants = await api("POST", "/v2/workflows/validate", {
+      code: [
+        `await camelrun.run({ config: { model: "openrouter/openai/gpt-5:nitro" } }, "n");`,
+        `await camelrun.run({ config: { model: "openrouter/openai/gpt-5:floor" } }, "f");`,
+        `await camelrun.run({ config: { model: "openrouter/openai/gpt-5:online" } }, "o");`,
+        `await camelrun.run({ config: { model: "openrouter/openai/gpt-5:exacto" } }, "e");`,
+        `await camelrun.run({ config: { model: "openai-codex/gpt-5" } }, "c");`,
+        `await camelrun.run({ config: { model: "openai-responses/gpt-5" } }, "r");`,
+        `return await camelrun.agent("s", { model: "OpenAI/GPT-5" });`,
+      ].join("\n"),
+    }, tnt);
+    assert.equal(validVariants.status, 200, validVariants.text);
+    assert.equal(validVariants.json.valid, true, validVariants.text);
+  });
+
+  it("skips catalog pre-check when step omits model (outside-catalog host/target/def) and enforces existing-agent model mismatch", async () => {
+    await api("PUT", "/v2/agents/outside-host", { model: "custom/outside-catalog-1", builtins: ["workflows"] });
+    await api("PUT", "/v2/agents/outside-target", { model: "custom/outside-catalog-2", builtins: [] });
+    await api("PUT", "/v2/definitions/outside-def", { model: "custom/outside-catalog-3", builtins: [] });
+
+    // Host on uncatalogued model can run wf.run({ config: { model } }) with no unknown_model failure
+    const okStep = await api("POST", "/v2/agents/outside-host/workflows", {
+      code: `return await camelrun.run({ config: { model: "mock/fast", builtins: [] } }, "ok");`,
+      wait: true,
+    });
+    assert.equal(okStep.status, 200, okStep.text);
+    assert.equal(okStep.json.status, "completed");
+    assert.equal(okStep.json.result.model, "mock/fast");
+
+    // Implicit host model / existing target model / definition model must NOT trigger pre-check unknown_model
+    for (const [label, script] of [
+      ["implicit-config", `return await camelrun.run({ config: { builtins: [] } }, "hi", { retries: 0 });`],
+      ["implicit-existing", `return await camelrun.run("outside-target", "hi", { retries: 0 });`],
+      ["implicit-definition", `return await camelrun.run({ definition: "outside-def" }, "hi", { retries: 0 });`],
+    ] as const) {
+      const out = await api("POST", "/v2/agents/outside-host/workflows", { code: script, wait: true });
+      assert.notEqual(out.json.error?.code, "unknown_model", `${label}: ${out.text}`);
+      assert.notEqual(out.json.error?.code, "model_unavailable", `${label}: ${out.text}`);
+      const evs = await api("GET", `/v2/agents/outside-host/events?limit=200`);
+      const started = (evs.json.events as Array<{ type: string; data: { workflowId?: string } }>).some(
+        (e) => e.type === "workflow_child_started" && e.data.workflowId === out.json.workflowId,
+      );
+      assert.equal(started, true, `${label} should proceed past pre-check and emit workflow_child_started`);
+    }
+
+    // Existing-agent explicit model mismatch -> invalid_request before spending; matching model succeeds
+    await api("PUT", "/v2/agents/wf-existing-target", { model: "mock/fast", builtins: [] });
+    const mismatch = await api("POST", "/v2/agents/outside-host/workflows", {
+      code: `return await camelrun.run("wf-existing-target", "[COST:0.02] mismatch", { model: "mock/strong", retries: 0 });`,
+      wait: true,
+    });
+    assert.equal(mismatch.status, 422, mismatch.text);
+    assert.equal(mismatch.json.error.code, "invalid_request");
+    assert.equal(mismatch.json.costUsd, 0);
+
+    const matched = await api("POST", "/v2/agents/outside-host/workflows", {
+      code: `return await camelrun.run("wf-existing-target", "matched", { model: "mock/fast" });`,
+      wait: true,
+    });
+    assert.equal(matched.status, 200, matched.text);
+    assert.equal(matched.json.status, "completed");
+    assert.equal(matched.json.result.model, "mock/fast");
+  });
+
+  it("carries host spendLimitUsd into ephemeral wf.agent({ model }) worker even with no workflow budgetUsd", async () => {
+    await api("PUT", "/v2/agents/wf-host-spend-cap", {
+      model: "mock/default",
+      builtins: ["workflows"],
+      spendLimitUsd: 0.002,
+    });
+
+    const overCap = await api("POST", "/v2/agents/wf-host-spend-cap/workflows", {
+      code: `return await camelrun.agent("[COST:0.005] over host cap", { model: "mock/strong" });`,
+      wait: true,
+    });
+    assert.equal(overCap.status, 200, overCap.text);
+    assert.equal(overCap.json.result.status, "failed", overCap.text);
+
+    const evs = await api("GET", `/v2/agents/wf-host-spend-cap/events?limit=200`);
+    const agentEnd = (evs.json.events as Array<{ type: string; data: { workflowId?: string; status?: string; error?: { code?: string } } }>).find(
+      (e) => e.type === "workflow_agent_ended" && e.data.workflowId === overCap.json.workflowId,
+    );
+    assert.equal(agentEnd?.data.status, "failed");
+    assert.equal(agentEnd?.data.error?.code, "spend_limit_exceeded");
+
+    const agentsAfter = (await api("GET", "/v2/agents?limit=200")).json.agents as Array<{ key: string }>;
+    assert.equal(agentsAfter.some((a) => a.key.startsWith("wfw_")), false, "ephemeral worker should be deleted");
+
+    const underCap = await api("POST", "/v2/agents/wf-host-spend-cap/workflows", {
+      code: `return await camelrun.agent("[COST:0.001] under host cap", { model: "mock/strong" });`,
+      wait: true,
+    });
+    assert.equal(underCap.status, 200, underCap.text);
+    assert.equal(underCap.json.result.status, "completed");
+  });
+
+  it("validate uses resolved host keyScope, and runtime preserves explicit keyScope: null on definitions and configs", async () => {
+    const tnt = (await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "wf-keyscope-val", initialCreditsUsd: 10 })).apiKey;
+    await api("PUT", "/v2/agents/workflow-host", {
+      model: "mock/default",
+      instructions: WORKFLOW_HOST_INSTRUCTIONS,
+      builtins: [],
+      keyScope: "wf-val-scope",
+    }, tnt);
+
+    const noScopedKey = await api("POST", "/v2/workflows/validate", {
+      code: `return await camelrun.agent("hi", { model: "openai/gpt-5" });`,
+    }, tnt);
+    assert.equal(noScopedKey.json.valid, false, noScopedKey.text);
+    assert.equal(noScopedKey.json.errors[0].code, "unknown_model");
+    assert.match(noScopedKey.json.errors[0].message, /wf-val-scope/);
+
+    await api("PUT", "/v2/key-scopes/wf-val-scope/providers/openai", { apiKey: "sk-scoped-openai-0000" }, tnt);
+    const withScopedKey = await api("POST", "/v2/workflows/validate", {
+      code: `return await camelrun.agent("hi", { model: "openai/gpt-5" });`,
+    }, tnt);
+    assert.equal(withScopedKey.status, 200, withScopedKey.text);
+    assert.equal(withScopedKey.json.valid, true, withScopedKey.text);
+
+    // Explicit keyScope: null on a definition must stay null (`!== undefined`) instead of inheriting host's keyScope
+    await api("PUT", "/v2/agents/wf-scoped-null-host", {
+      model: "mock/default",
+      builtins: ["workflows"],
+      keyScope: "wf-null-scope",
+    });
+    await api("PUT", "/v2/definitions/wf-def-inherited", { model: "azure/gpt-6-luna", builtins: [] });
+    await api("PUT", "/v2/definitions/wf-def-null-scope", { model: "azure/gpt-6-luna", builtins: [], keyScope: null });
+
+    const inheritedFail = await api("POST", "/v2/agents/wf-scoped-null-host/workflows", {
+      code: `return await camelrun.run({ definition: "wf-def-inherited" }, "hi", { model: "azure/gpt-6-luna", retries: 0 });`,
+      wait: true,
+    });
+    assert.equal(inheritedFail.status, 422, inheritedFail.text);
+    assert.equal(inheritedFail.json.error.code, "model_unavailable");
+    assert.match(inheritedFail.json.error.message, /wf-null-scope/);
+
+    const nullOverride = await api("POST", "/v2/agents/wf-scoped-null-host/workflows", {
+      code: `return await camelrun.run({ definition: "wf-def-null-scope" }, "hi", { model: "azure/gpt-6-luna", retries: 0 });`,
+      wait: true,
+    });
+    assert.notEqual(nullOverride.json.error?.code, "model_unavailable", nullOverride.text);
+    const evs = await api("GET", `/v2/agents/wf-scoped-null-host/events?limit=200`);
+    const startedIds = new Set(
+      (evs.json.events as Array<{ type: string; data: { workflowId?: string } }>)
+        .filter((e) => e.type === "workflow_child_started")
+        .map((e) => e.data.workflowId),
+    );
+    assert.equal(startedIds.has(inheritedFail.json.workflowId), false);
+    assert.equal(startedIds.has(nullOverride.json.workflowId), true);
   });
 });

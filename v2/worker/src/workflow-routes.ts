@@ -218,6 +218,7 @@ export function registerWorkflowRoutes(app: Hono<{ Bindings: Env }>, deps: Workf
     // camelRun would not change, and the agent:admin scope a first workflow needs.
     let hostKey: string | undefined;
     let hostModel: string | undefined;
+    let hostKeyScope: string | null = null;
     try {
       hostModel = optionalString(body.model, "model");
       const host = await resolveWorkflowHost(hostDeps(c, tenantStub), auth, {
@@ -226,6 +227,7 @@ export function registerWorkflowRoutes(app: Hono<{ Bindings: Env }>, deps: Workf
         model: hostModel,
       }, { dryRun: true });
       hostKey = host.agentKey;
+      hostKeyScope = host.keyScope ?? null;
     } catch (err) {
       const e = extractApiError(err);
       const fixHint =
@@ -246,7 +248,7 @@ export function registerWorkflowRoutes(app: Hono<{ Bindings: Env }>, deps: Workf
     if (modelsToCheck.size > 0) {
       const modelLookup = createWorkflowModelLookup(c.env, auth.tenantId);
       for (const [model, line] of modelsToCheck) {
-        const res = await checkWorkflowModel(model, modelLookup);
+        const res = await checkWorkflowModel(model, modelLookup, hostKeyScope);
         if (!res.ok) {
           errors.push({
             ...(line !== undefined ? { line } : {}),

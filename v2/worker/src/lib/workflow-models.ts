@@ -3,9 +3,12 @@
  * `POST /v2/workflows/validate`). Uses `listV2Models` (`models.ts`), the same source as `GET /v2/models`.
  */
 import { listV2Models, type V2ModelView } from "../models.ts";
-import { concreteModelId, expandModelAlias, inferBareProvider, parsePiModelRef, retirementOf } from "../model-ids.ts";
+import { modelUnavailableReason, RETIRED_MODEL_IDS, type ModelUnavailableReason } from "../model-availability.ts";
+import { lookupCatalogModel } from "../model-catalog-data.ts";
+import { concreteModelId, expandModelAlias, inferBareProvider, modelRetirement, parsePiModelRef, retirementOf, VIRTUAL_MODEL_ALIASES } from "../model-ids.ts";
+import { getDynamicOpenRouterPrice } from "../pi/openrouter-prices.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import type { Env } from "../types.ts";
+import type { DeclaredModelSpec, Env } from "../types.ts";
 import { apiError } from "./error-codes.ts";
 import { isMockModel, isProductionRuntime } from "./runtime-env.ts";
 
@@ -39,10 +42,16 @@ export type WorkflowModelCheck =
       replacement?: string;
     };
 
+export interface WorkflowTenantProvider {
+  provider: string;
+  models?: Record<string, DeclaredModelSpec>;
+}
+
 export interface WorkflowModelLookupContext {
   readonly env: Env;
   getDefaultModel(): Promise<string | undefined>;
   getModels(keyScope?: string | null): Promise<V2ModelView[]>;
+  getTenantProviders(keyScope?: string | null): Promise<WorkflowTenantProvider[]>;
   isMockAllowed(): Promise<boolean>;
 }
 
@@ -51,6 +60,7 @@ export function createWorkflowModelLookup(env: Env, tenantId: string): WorkflowM
   let defaultModelPromise: Promise<string | undefined> | null = null;
   let mockAllowedPromise: Promise<boolean> | null = null;
   const modelsByScope = new Map<string, Promise<V2ModelView[]>>();
+  const providersByScope = new Map<string, Promise<WorkflowTenantProvider[]>>();
 
   return {
     env,
@@ -60,6 +70,17 @@ export function createWorkflowModelLookup(env: Env, tenantId: string): WorkflowM
       const k = keyScope?.trim() || "";
       let p = modelsByScope.get(k);
       if (!p) modelsByScope.set(k, (p = listV2Models(env, tenantId, { keyScope: k || null })));
+      return p;
+    },
+    getTenantProviders: (keyScope) => {
+      const k = keyScope?.trim() || "";
+      let p = providersByScope.get(k);
+      if (!p) {
+        p = getTenantStub(env, tenantId)
+          .listProviders(k || null)
+          .catch(() => []);
+        providersByScope.set(k, p);
+      }
       return p;
     },
     isMockAllowed: () =>
@@ -139,10 +160,11 @@ export async function checkWorkflowModel(
 
   if (!trimmed) return fail("unknown_model", "Model id must be a non-empty string");
 
+  const trimmedLower = trimmed.toLowerCase();
   const expanded =
-    trimmed === "camelrun/default"
+    trimmedLower === "camelrun/default"
       ? concreteModelId(await ctx.getDefaultModel(), ctx.env)
-      : expandModelAlias(trimmed, ctx.env);
+      : expandModelAlias(VIRTUAL_MODEL_ALIASES[trimmedLower] ? trimmedLower : trimmed, ctx.env);
 
   if (isMockModel(expanded)) {
     if (await ctx.isMockAllowed()) {
@@ -160,25 +182,117 @@ export async function checkWorkflowModel(
     );
   }
 
-  let canonical: string | null = null;
+  let ref: ReturnType<typeof parsePiModelRef> | null = null;
   try {
-    const ref = parsePiModelRef(expanded, ctx.env);
-    canonical = `${ref.provider}/${ref.modelId}`;
+    ref = parsePiModelRef(expanded, ctx.env);
   } catch {}
+  const canonical = ref ? `${ref.provider}/${ref.modelId}` : null;
 
   const models = await ctx.getModels(scope);
-  const row = models.find((m) => m.id === expanded || (canonical !== null && m.id === canonical));
+  const failReason = (
+    id: string,
+    provider: string,
+    reason: ModelUnavailableReason | undefined,
+    replacement?: string,
+  ) => {
+    const msg =
+      reason === "no_tenant_key" || reason === "platform_key_missing" ? `Model '${id}' requires your '${provider}' API key`
+      : reason === "scope_excludes_platform" ? `Model '${id}' requires a tenant API key under keyScope '${scope ?? ""}'`
+      : reason === "unpriced" ? `Model '${id}' has no platform price; add a '${provider}' API key`
+      : reason === "batch_only" ? `Model '${id}' is a batch-only variant and cannot be used in interactive steps`
+      : reason === "model_retired" || reason === "retired" ? `Model '${id}' is retired${replacement ? `; use '${replacement}'` : ""}`
+      : `Model '${id}' is unavailable (${reason ?? "not enabled"})`;
+    return fail(reason === "model_retired" ? "model_retired" : "model_unavailable", msg, replacement, models);
+  };
+
+  const expLower = expanded.toLowerCase();
+  const canLower = canonical ? canonical.toLowerCase() : null;
+  const row = models.find((m) => {
+    const idLower = m.id.toLowerCase();
+    return idLower === expLower || (canLower !== null && idLower === canLower);
+  });
 
   if (row) {
     if (row.available) return { ok: true, model: row.id };
-    const r = row.unavailableReason;
-    const msg =
-      r === "no_tenant_key" || r === "platform_key_missing" ? `Model '${row.id}' requires your '${row.provider}' API key`
-      : r === "scope_excludes_platform" ? `Model '${row.id}' requires a tenant API key under keyScope '${scope ?? ""}'`
-      : r === "unpriced" ? `Model '${row.id}' has no platform price; add a '${row.provider}' API key`
-      : r === "model_retired" || r === "retired" ? `Model '${row.id}' is retired${row.replacement ? `; use '${row.replacement}'` : ""}`
-      : `Model '${row.id}' is unavailable (${r ?? "not enabled"})`;
-    return fail(r === "model_retired" ? "model_retired" : "model_unavailable", msg, row.replacement, models);
+    return failReason(row.id, row.provider, row.unavailableReason, row.replacement);
+  }
+
+  if (ref && canonical) {
+    const tenantProviders = await ctx.getTenantProviders(scope);
+    const configured = new Set(tenantProviders.map((p) => p.provider.toLowerCase()));
+    const cat = lookupCatalogModel(canonical);
+    if (cat) {
+      const catRetirement = modelRetirement(cat.id);
+      if (catRetirement) {
+        return fail(
+          "model_retired",
+          `${catRetirement.name} ('${catRetirement.id}') was retired by ${catRetirement.retiredBy}; use '${catRetirement.replacement}'`,
+          catRetirement.replacement,
+          models,
+        );
+      }
+      if (RETIRED_MODEL_IDS.has(cat.id)) {
+        return failReason(canonical, ref.provider, "retired");
+      }
+      if (ref.provider === "openai-codex") {
+        const resolvedId = `openai-codex/${cat.modelId}`;
+        const reason = modelUnavailableReason(
+          { id: resolvedId, provider: "openai-codex", modelId: cat.modelId },
+          ctx.env,
+          configured,
+          scope,
+        );
+        return reason ? failReason(resolvedId, "openai-codex", reason) : { ok: true, model: resolvedId };
+      }
+      if (ref.provider === "openrouter") {
+        const variantMatch = /^(openrouter\/.+):(nitro|floor|online|exacto)$/i.exec(canonical);
+        const resolvedModelId = variantMatch ? `${cat.modelId}:${variantMatch[2]!.toLowerCase()}` : cat.modelId;
+        const resolvedId = `openrouter/${resolvedModelId}`;
+        const reason = modelUnavailableReason(
+          { id: cat.id, provider: "openrouter", modelId: resolvedModelId },
+          ctx.env,
+          configured,
+          scope,
+        );
+        return reason ? failReason(resolvedId, "openrouter", reason) : { ok: true, model: resolvedId };
+      }
+      const reason = modelUnavailableReason(cat, ctx.env, configured, scope);
+      return reason ? failReason(cat.id, cat.provider, reason) : { ok: true, model: cat.id };
+    }
+
+    if (ref.provider === "openrouter") {
+      if (ref.modelId.toLowerCase().endsWith(":batch")) {
+        return failReason(canonical, "openrouter", "batch_only");
+      }
+      const orModelId = ref.modelId.replace(/:(nitro|floor|online|exacto)$/i, (s) => s.toLowerCase());
+      const dynExact = getDynamicOpenRouterPrice(orModelId);
+      const dynLower = dynExact ? undefined : getDynamicOpenRouterPrice(orModelId.toLowerCase());
+      if (dynExact ?? dynLower) {
+        const matchedModelId = dynExact ? orModelId : orModelId.toLowerCase();
+        const orId = `openrouter/${matchedModelId}`;
+        const reason = modelUnavailableReason(
+          { id: orId, provider: "openrouter", modelId: matchedModelId },
+          ctx.env,
+          configured,
+          scope,
+        );
+        return reason ? failReason(orId, "openrouter", reason) : { ok: true, model: orId };
+      }
+    }
+
+    const wantedLower = ref.modelId.toLowerCase();
+    for (const tp of tenantProviders) {
+      const pLower = tp.provider.toLowerCase();
+      const matchesProvider =
+        pLower === ref.provider ||
+        (ref.provider === "openai" && pLower === "openai-responses") ||
+        (ref.provider === "gemini" && pLower === "google");
+      if (!matchesProvider || !tp.models) continue;
+      const declaredKey = Object.keys(tp.models).find((k) => k === ref.modelId || k.toLowerCase() === wantedLower);
+      if (declaredKey) {
+        return { ok: true, model: `${ref.provider}/${declaredKey}` };
+      }
+    }
   }
 
   return fail("unknown_model", `Unknown model '${trimmed}'`, undefined, models);

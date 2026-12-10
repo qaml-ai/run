@@ -26,7 +26,7 @@ import { armDeliveryAlarmAndDrain } from "../agent/delivery.ts";
 import { ApiError, type AgentConfig, type AuthContext, type RunRecord } from "../types.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { assertWorkflowModelAvailable, createWorkflowModelLookup } from "../lib/workflow-models.ts";
-import { concreteModelId } from "../model-ids.ts";
+import { concreteModelId, parsePiModelRef } from "../model-ids.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { assertMayRunDefinitionWorkers } from "./definition-access.ts";
 import {
@@ -960,6 +960,17 @@ export function createWorkflowExecutionController(
     // The wake turn (notifyOnComplete) is an outbox row written with the terminal status (agent/workflows.ts).
   };
 
+  const sameStepModel = (a: string, b: string): boolean => {
+    if (a.toLowerCase() === b.toLowerCase()) return true;
+    try {
+      const ra = parsePiModelRef(a, t.env);
+      const rb = parsePiModelRef(b, t.env);
+      return ra.provider === rb.provider && ra.modelId.toLowerCase() === rb.modelId.toLowerCase();
+    } catch {
+      return false;
+    }
+  };
+
   return {
     name,
     description,
@@ -1049,7 +1060,7 @@ export function createWorkflowExecutionController(
 
       const baseKey = meta?.idempotencyKey || (await sha256Hex(`${scope}:${meta?.stepKey ?? prompt}`));
       const ephemeralKey = `wfw_${baseKey.slice(0, 20)}`;
-      const useEphemeral = Boolean(requestedModel && effectiveModel !== hostConcreteModel);
+      const useEphemeral = Boolean(requestedModel && !sameStepModel(effectiveModel, hostConcreteModel));
       emitDurable("workflow_agent_started", {
         stepKey: meta?.stepKey ?? null,
         model: effectiveModel,
@@ -1087,10 +1098,21 @@ export function createWorkflowExecutionController(
           ? (opts.outputSchema as Record<string, unknown>)
           : null;
 
+      const hostSpendCap = Number.isFinite(cfg.spendLimitUsd) && cfg.spendLimitUsd >= 0 ? cfg.spendLimitUsd : undefined;
+      const workflowSpendCap =
+        budgetUsd !== undefined && budgetUsd > 0
+          ? Number(Math.max(0, budgetUsd * SWARM_RUNAWAY_SPEND_FACTOR - totalCostUsd).toFixed(8))
+          : undefined;
+      const stepSpendLimit =
+        hostSpendCap !== undefined && workflowSpendCap !== undefined
+          ? Math.min(hostSpendCap, workflowSpendCap)
+          : hostSpendCap ?? (workflowSpendCap !== undefined && workflowSpendCap > 0 ? workflowSpendCap : undefined);
+
       const workerConfig: SwarmWorkerConfig = {
         model: effectiveModel,
         instructions: cfg.instructions,
         keyScope: cfg.keyScope ?? null,
+        spendLimitUsd: cfg.spendLimitUsd,
         builtins: cfg.builtins.filter((b) => b !== "delegate" && b !== "swarm" && b !== "workflows"),
         ...(cfg.repoId !== null ? { repoId: cfg.repoId } : {}),
       };
@@ -1108,7 +1130,11 @@ export function createWorkflowExecutionController(
           prompt,
           idempotencyKey,
           ephemeralKey,
-          options: { ...(outputSchema ? { outputSchema } : {}), keepAgent: false },
+          options: {
+            ...(outputSchema ? { outputSchema } : {}),
+            ...(stepSpendLimit !== undefined ? { spendLimitUsd: stepSpendLimit } : {}),
+            keepAgent: false,
+          },
           cachedDefaultModel,
           onWorkerProvisioned: (info) => {
             if (info.ephemeral) {
@@ -1235,43 +1261,55 @@ export function createWorkflowExecutionController(
         }
 
         const normTarget = normalizeSwarmTarget(resolved.target);
+        const cachedDefaultModel = await modelLookup.getDefaultModel();
+        const concreteModelFor = (rawModel: string | undefined | null): string =>
+          requestsDefaultModel(rawModel)
+            ? concreteModelId(cachedDefaultModel, t.env)
+            : concreteModelId(rawModel ?? undefined, t.env);
         let stepModel: string;
-        if (normTarget.kind === "config" || normTarget.kind === "definition") {
-          let rawModel: string | undefined = opts.model;
-          let stepScope: string | null | undefined = cfg.keyScope;
-          if (normTarget.kind === "config") {
-            rawModel ??= normTarget.config.model;
-            stepScope = normTarget.config.keyScope ?? cfg.keyScope;
-          } else {
-            const cachedDef = await loadDef(normTarget.definition);
-            const explicitModel = opts.model ?? normTarget.overrides.model;
-            stepScope = normTarget.overrides.keyScope ?? cachedDef?.config.keyScope ?? cfg.keyScope;
-            if (!cachedDef) {
-              if (explicitModel !== undefined) await assertWorkflowModelAvailable(explicitModel, modelLookup, stepScope ?? null);
-              throw apiError("definition_not_found", `Agent definition '${normTarget.definition}' not found`);
-            }
-            rawModel = explicitModel ?? cachedDef.config.model;
+        if (normTarget.kind === "config") {
+          const explicitModel = opts.model ?? normTarget.config.model;
+          const stepScope = normTarget.config.keyScope !== undefined ? normTarget.config.keyScope : (cfg.keyScope ?? null);
+          stepModel =
+            explicitModel !== undefined
+              ? await assertWorkflowModelAvailable(explicitModel, modelLookup, stepScope)
+              : concreteModelFor(cfg.model);
+        } else if (normTarget.kind === "definition") {
+          const cachedDef = await loadDef(normTarget.definition);
+          const explicitModel = opts.model ?? normTarget.overrides.model;
+          const stepScope =
+            normTarget.overrides.keyScope !== undefined
+              ? normTarget.overrides.keyScope
+              : cachedDef?.config.keyScope !== undefined
+                ? cachedDef.config.keyScope
+                : (cfg.keyScope ?? null);
+          if (!cachedDef) {
+            if (explicitModel !== undefined) await assertWorkflowModelAvailable(explicitModel, modelLookup, stepScope);
+            throw apiError("definition_not_found", `Agent definition '${normTarget.definition}' not found`);
           }
-          stepModel = await assertWorkflowModelAvailable(rawModel ?? cfg.model ?? "camelrun/default", modelLookup, stepScope ?? null);
+          stepModel =
+            explicitModel !== undefined
+              ? await assertWorkflowModelAvailable(explicitModel, modelLookup, stepScope)
+              : concreteModelFor(cachedDef.config.model ?? cfg.model);
         } else {
-          const validatedOptModel =
-            opts.model !== undefined
-              ? await assertWorkflowModelAvailable(opts.model, modelLookup, cfg.keyScope ?? null)
-              : undefined;
           const entry = await getTenantStub(t.env, cfg.tenantId).resolveAgent(normTarget.agentIdOrKey);
-          if (!entry) throw apiError("agent_not_found", `Target agent '${normTarget.agentIdOrKey}' not found`);
-          const entryModel = requestsDefaultModel(entry.model)
-            ? concreteModelId(await modelLookup.getDefaultModel(), t.env)
-            : await assertWorkflowModelAvailable(entry.model, modelLookup, entry.keyScope ?? cfg.keyScope ?? null);
-          if (validatedOptModel !== undefined && validatedOptModel !== entryModel) {
-            throw apiError(
-              "invalid_request",
-              `Cannot override model to '${validatedOptModel}' on existing agent '${entry.key}' ('${entryModel}'); use { config: { model } } or { definition, model }`,
-            );
+          if (!entry) {
+            if (opts.model !== undefined) await assertWorkflowModelAvailable(opts.model, modelLookup, cfg.keyScope ?? null);
+            throw apiError("agent_not_found", `Target agent '${normTarget.agentIdOrKey}' not found`);
+          }
+          const entryModel = concreteModelFor(entry.model);
+          if (opts.model !== undefined) {
+            const agentScope = entry.keyScope !== undefined ? entry.keyScope : (cfg.keyScope ?? null);
+            const validatedOptModel = await assertWorkflowModelAvailable(opts.model, modelLookup, agentScope);
+            if (!sameStepModel(validatedOptModel, entryModel)) {
+              throw apiError(
+                "invalid_request",
+                `Cannot override model to '${validatedOptModel}' on existing agent '${entry.key}' ('${entryModel}'); use { config: { model } } or { definition, model }`,
+              );
+            }
           }
           stepModel = entryModel;
         }
-        const cachedDefaultModel = await modelLookup.getDefaultModel();
 
         await waitWhilePausedForBudget();
 

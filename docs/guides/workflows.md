@@ -183,18 +183,23 @@ return synthesis.text;
 - **Where `model` is read:** `camelrun.run(target, input, { model })`, `{ config: { model } }`, `{ definition, model }`, and
   `camelrun.agent(prompt, { model })` (and their `wf.*` aliases). When `camelrun.agent` sets a model that differs from
   the host agent's model, camelRun runs that step on a short-lived ephemeral worker copying the host agent's
-  configuration with that model and cleans it up after caching the step. Agents with `workflowRoster` refuse `model`
-  overrides (`403 workflow_target_forbidden`).
-- **Availability and `claude-*` policy:** Every model id (including `claude-*`) is checked against the account's
-  available models (`GET /v2/models`): platform defaults never use `claude-*`, and a workflow step may use a `claude-*`
-  id only when the account's available-models list includes it (e.g. via the account's own Anthropic or OpenRouter key,
-  or a configured platform key). Unknown, unavailable, or retired models fail `POST /v2/workflows/validate` with
-  `unknown_model` (and nearest valid model ids in `fixHint`) and fail at step start before spending (`unknown_model`,
-  `model_unavailable`, or `model_retired`). Dynamic non-literal model expressions emit a `dynamic_model` warning in
-  `validate` and are still checked at runtime before spending.
-- **Determinism (`step_cache`):** `model` is part of the step cache key for both `camelrun.run` and `camelrun.agent`
-  (and `wf.*` aliases produce identical cache keys). Replaying with the same model hits the cache; changing a step's
-  model runs it as a new step.
+  configuration (including `spendLimitUsd`) with that model and cleans it up after caching the step. Passing a
+  different `{ model }` when targeting an existing agent by key/id fails with `400 invalid_request` (use
+  `{ config: { model } }` or `{ definition, model }` instead). Agents with `workflowRoster` refuse `model` overrides
+  (`403 workflow_target_forbidden`).
+- **Availability and `claude-*` policy:** Every explicit step `model` (including `claude-*`) is checked against the
+  account's available models (`GET /v2/models`, plus run-path catalog aliases such as `openai-codex/*`,
+  `openai-responses/*`, OpenRouter `:nitro`/`:floor`/`:online`/`:exacto`, and live-priced OpenRouter ids): platform
+  defaults never use `claude-*`, and a workflow step may use a `claude-*` id only when the account's available-models
+  list includes it (e.g. via the account's own Anthropic or OpenRouter key, or a configured platform key). Unknown,
+  unavailable, or retired models fail `POST /v2/workflows/validate` with `unknown_model` (and nearest valid model ids in
+  `fixHint`) and fail at step start before spending (`unknown_model`, `model_unavailable`, or `model_retired`). Dynamic
+  non-literal model expressions emit a `dynamic_model` warning in `validate` and are still checked at runtime before
+  spending.
+- **Determinism (`step_cache`):** Explicit `model` is part of the `step_cache` key for both `camelrun.run` and
+  `camelrun.agent` (and `wf.*` aliases produce identical cache keys); implicit/default models (the host model,
+  definition default, `camelrun/default`, or alias target changes) are not. Replaying with the same explicit model hits
+  the cache; changing an explicit step model runs it as a new step.
 - **Spend & events:** `perModel` on the workflow record breaks down executed `{ steps, costUsd }` per model and counts
   against the single workflow `budgetUsd` (there are no per-model budgets). Step events (`workflow_child_started`,
   `workflow_child_ended`, `workflow_agent_started`, `workflow_agent_ended`) carry `model`.

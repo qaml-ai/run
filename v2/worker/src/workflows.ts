@@ -803,7 +803,7 @@ const __makeWf = (boundScope) =>
       }
       const hint = __WF_HINTS[prop];
       throw new TypeError(
-        "wf." + prop + " is not a workflow method" + (hint ? ": " + hint : "") + ". Methods: " + __WF_METHODS.map((m) => "wf." + m).join(", ") + " (camelrun.* is also accepted)",
+        "wf/camelrun." + prop + " is not a workflow method" + (hint ? ": " + hint : "") + ". Methods: " + __WF_METHODS.map((m) => "wf." + m).join(", ") + " (camelrun.* is also accepted)",
       );
     },
   });

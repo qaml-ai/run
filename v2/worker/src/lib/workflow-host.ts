@@ -76,6 +76,8 @@ export interface ResolvedWorkflowHost {
   agentId: string;
   /** True when this request created the host agent (or, on a dry run, would). */
   created: boolean;
+  /** The host agent's key scope when resolved from an existing host. */
+  keyScope?: string | null;
   /** The stored credential key the repository's host uses. */
   credential?: string;
 }
@@ -131,7 +133,7 @@ export async function resolveWorkflowHost(
       const managed = state.instructions === WORKFLOW_HOST_INSTRUCTIONS && (state.builtins ?? []).length === 0;
       if (!managed) throw hostConflict(key, "its own configuration (not camelRun's workflow host)");
       if (!sameModel(state, input.model)) throw hostConflict(key, `model ${state.model}`);
-      return { agentKey: key, agentId: existing!.id, created: false };
+      return { agentKey: key, agentId: existing!.id, created: false, keyScope: state.keyScope ?? null };
     }
     assertMayCreateHost(auth, key);
     if (opts.dryRun) return { agentKey: key, agentId: "", created: true };
@@ -162,7 +164,7 @@ export async function resolveWorkflowHost(
     const current = repos[0]!.credential;
     if (input.credential !== undefined && current !== input.credential) throw hostConflict(key, `credential ${current ?? "(none)"}`);
     if (!sameModel(state, input.model)) throw hostConflict(key, `model ${state.model}`);
-    return { agentKey: key, agentId: existing!.id, created: false, ...(current ? { credential: current } : {}) };
+    return { agentKey: key, agentId: existing!.id, created: false, keyScope: state.keyScope ?? null, ...(current ? { credential: current } : {}) };
   }
   const candidates = input.credential ? [input.credential] : githubCredentialCandidates(repo);
   const credential = await firstStoredCredential(deps.env, auth.tenantId, deps.tenantStub, candidates);

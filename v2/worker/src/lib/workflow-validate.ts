@@ -289,9 +289,10 @@ export async function compileWorkflowCode(
   const outcome = await sandbox.execute(
     `const AF = Object.getPrototypeOf(async function () {}).constructor;
 const where = (e) => String((e && e.stack) || "") + "\\n" + String((e && e.message) || "");
+const wrap = (src) => "return (async () => {\\n" + src + "\\n})()";
 let probe = "";
-try { new AF("wf", "camelrun", "\\n\\n)"); } catch (e) { probe = where(e); }
-try { new AF("wf", "camelrun", ${JSON.stringify(code)}); return { ok: true }; }
+try { new AF("wf", "camelrun", wrap("\\n\\n)")); } catch (e) { probe = where(e); }
+try { new AF("wf", "camelrun", wrap(${JSON.stringify(code)})); return { ok: true }; }
 catch (e) { return { ok: false, name: String((e && e.name) || "Error"), message: String((e && e.message) || ""), where: where(e), probe }; }`,
   );
   if (!outcome.ok) {
