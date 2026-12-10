@@ -244,6 +244,7 @@ Most tools accept either an agent's key or its ID (agt_...).`,
 - task_status({ taskId: "swarm:...", cursor }) returns progress and newItems settled since cursor (each item once);
   task_result({ taskId, cursor?, limit? }) pages the table; task_item({ taskId, index }) gives one item in full.
 - task_cancel({ taskId }) stops one run or swarm; cancel_all({ confirm: true }) stops every running swarm and run.
+- delegate_task({ repo: "owner/name", task, mode?, budgetUsd? }) hands one coding task to a cloud agent: default mode "pr" opens a PR (needs a stored GitHub token); mode "patch" clones read-only (no token needed for public repos), commits locally with push disabled, and returns { branch, head, base, summary, testsPassed } (no prUrl) for retrieval via task_artifacts({ taskId, kind: "patch" | "diff" }).
 - notify: { webhook } on delegate_task and fan_out POSTs one signed task.* event when the task settles (signed with
   the account's notify secret, which a person reads from GET /v2/webhooks/notify-secret).`,
 

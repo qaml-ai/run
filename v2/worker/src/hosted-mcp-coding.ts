@@ -9,40 +9,29 @@
 import { z } from "zod";
 import type { AgentDO } from "./agent-do.ts";
 import { getAgentStub } from "./agent/shared.ts";
-import { startPreparedRun, type RunCredentials } from "./agent-run-start.ts";
+import { type RunCredentials } from "./agent-run-start.ts";
 import { assertTenantScope } from "./auth.ts";
+import { startCodingTask } from "./coding-tasks.ts";
 import { MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs, waitSecondsSchema } from "./run-poll.ts";
 import { normalizeSandboxInput } from "./lib/agent-policy.ts";
 import {
-  coderAgentInput,
-  coderAgentKey,
-  coderAgentMatches,
-  coderRunInput,
   codingTaskView,
-  delegateBudget,
   DELEGATE_DEFAULT_BUDGET_USD,
   DELEGATE_MAX_BUDGET_USD,
-  getPreset,
-  githubCredentialCandidates,
-  parseRepoRef,
-  taskBranch,
 } from "./lib/coding-task.ts";
 import { ARTIFACT_MAX_PAGE_BYTES, ARTIFACT_MIN_PAGE_BYTES, ARTIFACT_PAGE_BYTES, readRunArtifact } from "./lib/run-artifacts.ts";
 import {
   assertAgentSupportsGitHubRepos,
-  githubCredentialHint,
-  GITHUB_TOKEN_AS_KEY,
-  looksLikeGitHubToken,
   normalizeGitHubReposInput,
   referencesGitHubCredential,
+  referencesReadOnlyGitHubRepo,
   resolveGitHubRepoCredentials,
   type AgentGitHubRepoUpsert,
 } from "./lib/github-repos.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
-import { normalizeTaskNotify } from "./lib/task-notify.ts";
-import { assertMayUseStoredCredentials, firstStoredCredential } from "./credentials/github-use.ts";
+import { assertMayUseStoredCredentials } from "./credentials/github-use.ts";
 import type { getTenantStub } from "./tenant-rpc.ts";
-import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RpcStub, type RunRecord } from "./types.ts";
+import { ApiError, type AgentUpsertInput, type AuthContext, type Env, type RpcStub, type RunRecord } from "./types.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;
 
@@ -50,11 +39,11 @@ const POLL_MS = 2_000;
 
 /** The server instructions' line about coding handoff (appended to hosted-mcp.ts's). */
 export const CODING_MCP_INSTRUCTIONS =
-  "- Coding handoff: delegate_task({ repo: \"owner/name\", task, budgetUsd }) has a cloud agent fix it on a branch and open a pull request (the repository's GitHub token must be stored by a person as a credential first; never pass a token to a tool). Poll task_status({ taskId, cursor }) until it is done (prUrl, summary, testsPassed in output); task_artifacts({ taskId }) returns the diff.\n" +
+  "- Coding handoff: delegate_task({ repo: \"owner/name\", task, mode?, budgetUsd? }) has a cloud agent work on a branch and run tests: default mode \"pr\" pushes and opens a pull request (requires a stored GitHub token; never pass a token to a tool); mode \"patch\" clones read-only (no token needed for public repos), commits locally with push disabled, and returns { branch, head, base, summary, testsPassed } (no prUrl) for retrieval with task_artifacts. Poll task_status({ taskId, cursor }) until done; task_artifacts({ taskId, kind: \"patch\" | \"diff\" }) returns the changes.\n" +
   "- Getting changes back from any cloud run (no push needed): give the agent a repository (upsert_agent githubRepos, or let it clone under /workspace), send_message the work, then task_artifacts({ taskId: \"run:<agentKey>:<runId>\", kind: \"diff\" | \"patch\" }). kind patch is a git format-patch mbox of its commits for git am; diff also covers uncommitted files for git apply. Fetch every page: while truncated, call again with offset: nextOffset and append.";
 
 const TOKEN_REFUSED =
-  "githubRepos entries take url, credential, checkout, branch and mountPath. A GitHub token is never accepted over MCP " +
+  "githubRepos entries take url, credential, checkout, branch, mountPath and readOnly. A GitHub token is never accepted over MCP " +
   "(it would land in the model's transcript): the person stores it with PUT /v2/credentials/<key> (allowedHosts " +
   "github.com and api.github.com), and the entry names it as credential.";
 
@@ -68,6 +57,7 @@ const githubRepoSchema = z.strictObject({
   ]).optional().describe("Branch or commit to clone (default: the repository's default branch). Fixed once attached."),
   branch: z.string().min(1).optional().describe("Shorthand for checkout { type: 'branch', name }"),
   mountPath: z.string().min(1).optional().describe("Where to clone, under /workspace (default /workspace/<repo>)"),
+  readOnly: z.boolean().optional().describe("Read-only clone: disable remote push URL, omit GH_TOKEN, and restrict any credential to clone/fetch only"),
 }, { error: (iss) => (iss.code === "unrecognized_keys" ? TOKEN_REFUSED : undefined) });
 
 /**
@@ -94,6 +84,8 @@ export interface McpCodingFields {
   githubRepos?: AgentGitHubRepoUpsert[] | null;
   /** Some repo names a stored credential: needs the credential scope, and the agent's code to take references. */
   credentialRefs: boolean;
+  /** Some repo sets `readOnly: true`: needs an AgentDO supporting read-only GitHub repositories. */
+  readOnlyRepos: boolean;
 }
 
 /**
@@ -107,7 +99,7 @@ export async function prepareMcpCodingFields(
 ): Promise<McpCodingFields> {
   if (input.network !== undefined) input.network = normalizeNetworkPolicy(input.network);
   if (input.sandbox !== undefined) input.sandbox = normalizeSandboxInput(env, input.sandbox);
-  if (input.githubRepos === undefined) return { credentialRefs: false };
+  if (input.githubRepos === undefined) return { credentialRefs: false, readOnlyRepos: false };
   const args = input.githubRepos as McpGitHubRepoArg[] | null;
   if (args?.some((r) => r.branch !== undefined && r.checkout !== undefined)) {
     throw new ApiError(400, "invalid_request", "githubRepos: give either branch or checkout, not both");
@@ -119,21 +111,21 @@ export async function prepareMcpCodingFields(
   // The core input is what the TenantDO's scope check reads.
   input.githubRepos = raw as AgentUpsertInput["githubRepos"];
   const credentialRefs = referencesGitHubCredential(raw);
+  const readOnlyRepos = referencesReadOnlyGitHubRepo(raw);
   // Authorized before any credential is read: a caller who may not use them learns nothing about which exist.
   if (credentialRefs) await assertMayUseStoredCredentials(tenantStub, auth);
   const repos = await resolveGitHubRepoCredentials(tenantStub, normalizeGitHubReposInput(raw), publicOrigin);
-  return { githubRepos: repos, credentialRefs };
+  return { githubRepos: repos, credentialRefs, readOnlyRepos };
 }
 
 /** What the agent must confirm before `initAgent` gets the coding fields (rollouts: older objects drop them). */
 export async function assertMcpCodingFieldsSupported(stub: RpcStub<AgentDO>, fields: McpCodingFields): Promise<void> {
-  if (fields.githubRepos !== undefined) await assertAgentSupportsGitHubRepos(stub, fields.credentialRefs);
+  if (fields.githubRepos !== undefined) await assertAgentSupportsGitHubRepos(stub, fields.credentialRefs, fields.readOnlyRepos);
 }
 
 interface McpExtraLike {
   signal: AbortSignal;
 }
-
 
 type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean; idempotentHint?: boolean };
 type RegisterFn = <S extends z.ZodRawShape>(
@@ -160,22 +152,23 @@ export interface CodingToolDeps {
 }
 
 export function registerCodingTools(d: CodingToolDeps): void {
-  const tenantId = d.auth.tenantId;
-
   d.register("delegate_task", "Delegate a coding task",
-    `Hand a coding task on a GitHub repository to a cloud agent, which works on a new branch camelrun/<task>, follows the repository's AGENTS.md/CLAUDE.md, runs its tests, commits, pushes and opens a pull request. Returns at once (or after waitSeconds, at most ${MAX_WAIT_SECONDS}) with taskId run:<agentKey>:<runId>; poll task_status { taskId, cursor } (or get_run) until done, then read prUrl, summary and testsPassed; task_artifacts { taskId } gives the diff. ` +
-    "The repository's GitHub token must already be stored by a person as a credential (PUT /v2/credentials/github-<owner>-<repo>, or github-<owner>, or github; never pass a token here). " +
-    `Each repository has one agent (coder-<owner>--<repo>), so its clone is reused and its tasks run one after another. budgetUsd caps this task's spend (default ${DELEGATE_DEFAULT_BUDGET_USD}, at most ${DELEGATE_MAX_BUDGET_USD}).`,
+    "Hand a coding task on a GitHub repository to a cloud agent: by default (mode \"pr\"), it works on a new branch camelrun/<task>, runs tests, commits, pushes and opens a pull request, and requires the repository's GitHub token to be stored by a person as a credential first (PUT /v2/credentials/github-<owner>-<repo>, or github-<owner>, or github; never pass a token here). " +
+    "With mode \"patch\", the agent clones read-only (no token needed for public repos; private repos may use a stored credential read-only to clone), runs tests and commits locally with pushing and PR creation disabled, answering { branch, head, base, summary, testsPassed } with no prUrl so you can retrieve changes via task_artifacts (kind \"patch\" or \"diff\"). " +
+    `Returns at once (or after waitSeconds, at most ${MAX_WAIT_SECONDS}) with taskId run:<agentKey>:<runId>; poll task_status { taskId, cursor } (or get_run) until done. ` +
+    `Each repository reuses one agent per mode (coder-<owner>--<repo> for pr, patch-<owner>--<repo> for patch), so clones persist and tasks within a mode serialize; budgetUsd caps this task's spend (default ${DELEGATE_DEFAULT_BUDGET_USD}, at most ${DELEGATE_MAX_BUDGET_USD}).`,
     {
       repo: z.string().min(1).describe("GitHub repository: owner/name or https://github.com/owner/name"),
       task: z.string().min(1).max(100_000).optional().describe("What to do, as you would tell an engineer (the issue, the bug, the acceptance criteria)"),
       prompt: z.string().min(1).max(100_000).optional().describe("Alias for task"),
+      mode: z.enum(["pr", "patch"]).optional()
+        .describe("pr (default: pushes branch and opens a pull request; requires stored GitHub token) or patch (read-only clone, no token needed for public repos, commits locally without pushing; retrieve via task_artifacts)"),
       budgetUsd: z.number().positive().max(DELEGATE_MAX_BUDGET_USD).optional()
         .describe(`Spend limit of this task in USD (default ${DELEGATE_DEFAULT_BUDGET_USD})`),
       model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's, azure/gpt-6.2-sol)"),
-      preset: z.string().min(1).optional().describe("Agent preset (default camelrun/coder)"),
+      preset: z.string().min(1).optional().describe("Agent preset (default camelrun/coder for pr, camelrun/coder-patch for patch)"),
       credential: z.string().min(1).max(128).optional()
-        .describe("Key of the stored credential with the GitHub token (default: the first of github-<owner>-<repo>, github-<owner>, github that exists)"),
+        .describe("Key of the stored credential with the GitHub token (default in pr mode or for private repos in patch mode: first of github-<owner>-<repo>, github-<owner>, github that exists; omitted for public repos in patch mode)"),
       notify: z.strictObject({ webhook: z.string().url() }).optional()
         .describe("Completion notification: one signed POST (task.completed, task.failed, task.cancelled, or task.input_required when it needs an answer) to this https URL; the receiver verifies X-CamelRun-Signature with the account's notify secret (a person reads it from GET /v2/webhooks/notify-secret)"),
       requestId: z.string().min(1).max(120).optional()
@@ -188,77 +181,48 @@ export function registerCodingTools(d: CodingToolDeps): void {
     async (args, extra) => {
       // Creating the agent needs agent:admin (checked by register) and the run agent:run; OAuth sessions hold both.
       if (d.auth.kind !== "oauth") assertTenantScope(d.auth, "agent:run");
-      // Checked before anything is looked up or started (the agent checks it again when the run is written).
-      const notify = normalizeTaskNotify(d.env, args.notify);
-      const task = (args.task ?? args.prompt)?.trim();
-      if (!task) throw new ApiError(400, "invalid_request", "Provide task (what to do)");
-      if (args.credential !== undefined && looksLikeGitHubToken(args.credential)) throw new ApiError(400, "invalid_request", GITHUB_TOKEN_AS_KEY);
-      const repo = parseRepoRef(args.repo);
-      const preset = getPreset(args.preset);
-      const budgetUsd = delegateBudget(args.budgetUsd);
-      // Before any credential is looked up: a caller who may not use them learns nothing about which exist.
-      await assertMayUseStoredCredentials(d.tenantStub, d.auth);
-      const key = await coderAgentKey(repo);
-      // The same requestId and task name the same branch, so a retry reports the branch the task was given.
-      const branch = taskBranch(task, args.requestId);
-      const extras = { repo: repo.url, preset: preset.slug, budgetUsd };
+      const started = await startCodingTask({
+        env: d.env,
+        ctx: d.ctx,
+        auth: d.auth,
+        runCreds: d.runCreds,
+        tenantStub: d.tenantStub,
+        publicOrigin: d.publicOrigin,
+        upsertAgent: d.upsertAgent,
+      }, args);
+      const extras = {
+        repo: started.repo,
+        mode: started.mode,
+        preset: started.preset,
+        budgetUsd: started.budgetUsd,
+        ...(started.model ? { model: started.model } : {}),
+        ...(started.credential ? { credential: started.credential } : {}),
+        ...(started.retried ? { retried: true } : {}),
+      };
       // The wait is Hosted MCP's (run-poll.ts): at most MAX_WAIT_SECONDS, and a run still going is a normal result
       // with where to poll next (task_status { taskId, cursor }).
-      // The task view is built from the settled run itself (prUrl, summary and testsPassed come from its full output)
-      // and added inside the reply's 40 KB bound (run-poll.ts boundRunReply). Its text and filesChanged are left to the
-      // run summary, which already carries them bounded.
-      const finish = async (agentId: string, first: RunRecord, more: Record<string, unknown>) => {
-        const summary = await d.followRun(getAgentStub(d.env, agentId), { id: agentId, key }, first,
-          resolveWaitMs({ wait: args.wait, waitSeconds: args.waitSeconds }, 0), extra, undefined, {
-            extend: (run) => {
-              const { text: _text, filesChanged: _files, ...view } = codingTaskView(key, run, { branch });
-              return { ...view, ...extras, ...more };
-            },
-          });
-        if (summary.status === "cancelled_wait") return { ...summary, ...extras, ...more };
-        return summary;
-      };
-
-      const existing = await d.tenantStub.resolveAgent(key);
-      const existingStub = existing ? getAgentStub(d.env, existing.id) : null;
-      // A retry of a task already started returns it, and changes nothing (not the agent, not its model).
-      if (existingStub && args.requestId) {
-        const prior = await existingStub.getRun(args.requestId, true).catch((err: unknown) => {
-          if (extractApiError(err)?.status === 404) return null;
-          throw err;
-        });
-        if (prior) return finish(existing!.id, prior, { retried: true });
-      }
-
-      const candidates = args.credential ? [args.credential] : githubCredentialCandidates(repo);
-      const credential = await firstStoredCredential(d.env, tenantId, d.tenantStub, candidates);
-      if (!credential) {
-        throw new ApiError(404, "github_credential_not_found",
-          `No stored credential holds a GitHub token for ${repo.url} (looked for ${candidates.join(", ")}). ${githubCredentialHint(candidates[0]!, repo.url).replaceAll("{{BASE_URL}}", d.publicOrigin)}. Then call delegate_task again.`);
-      }
-      const want = coderAgentInput({ preset, repo, credential, ...(args.model ? { model: args.model } : {}) });
-      // The repository's agent is shared by its tasks: its configuration changes only when it differs, and never
-      // while another task runs on it (that task would continue on another model or token).
-      let agentId = existing?.id;
-      let model = want.model;
-      const state = existingStub ? await existingStub.getState().catch((err: unknown) => {
-        if (extractApiError(err)?.code === "agent_not_initialized") return null;
-        throw err;
-      }) : null;
-      if (!state || !coderAgentMatches(state, want)) {
-        if (state && (state.status === "running" || state.activeRunId)) {
-          throw new ApiError(409, "agent_busy",
-            `Another task is running on ${key}, and this one needs a different model or credential (${state.model} -> ${want.model}). Retry once it finishes (get_run { agent: "${key}", runId: "${state.activeRunId ?? ""}" }), or leave model and credential as they are to queue behind it.`);
-        }
-        const agent = await d.upsertAgent({ key, ...want });
-        agentId = agent.id;
-        model = agent.model;
-      }
-      const run = await startPreparedRun(d.env, d.ctx, d.runCreds, agentId!, {
-        ...coderRunInput({ task, repo, branch, budgetUsd, preset, ...(args.requestId ? { requestId: args.requestId } : {}) }),
-        ...(notify ? { notify } : {}),
-      });
-      return finish(agentId!, run, { model, credential });
+      // The task view is built from the settled run itself (prUrl/head/base, summary and testsPassed come from its
+      // full output) and added inside the reply's 40 KB bound (run-poll.ts boundRunReply). Its text and filesChanged
+      // are left to the run summary, which already carries them bounded.
+      const summary = await d.followRun(
+        getAgentStub(d.env, started.agentId),
+        { id: started.agentId, key: started.agentKey },
+        started.run,
+        resolveWaitMs({ wait: args.wait, waitSeconds: args.waitSeconds }, 0),
+        extra,
+        undefined,
+        {
+          extend: (run) => {
+            const { text: _text, filesChanged: _files, ...view } = codingTaskView(started.agentKey, run, {
+              branch: started.branch,
+              mode: started.mode,
+            });
+            return { ...view, ...extras };
+          },
+        },
+      );
+      if (summary.status === "cancelled_wait") return { ...summary, ...extras };
+      return summary;
     },
     { scope: "agent:admin" });
 

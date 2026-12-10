@@ -3,7 +3,8 @@
 A local coding agent (Claude Code, Codex, OpenCode) connected to camelRun's Hosted MCP (`https://run.camelai.com/mcp`)
 can hand work to the cloud and keep going, or close the laptop:
 
-- `delegate_task` hands one coding task on a GitHub repository to a cloud agent that opens a pull request
+- `delegate_task` hands one coding task on a GitHub repository to a cloud agent that either opens a pull request
+  (`mode: "pr"`, default) or commits locally with push disabled (`mode: "patch"`, no token needed for public repos)
   ([coding-agent-github.md](coding-agent-github.md), "From a local coding agent").
 - `fan_out` runs one prompt over a list of items with parallel cloud workers (a swarm, `POST /v2/swarms`).
 - `task_status`, `task_result`, `task_item`, `task_cancel` and `cancel_all` follow and stop both kinds by their
