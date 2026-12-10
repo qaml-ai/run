@@ -6,13 +6,15 @@ import type { CamelFsWriteRequest } from "../../worker/src/camelfs.ts";
 import { bytesToBase64, DEFAULT_FILE_MODE, DEFAULT_REF, hashObject } from "../../worker/src/camelfs/objects.ts";
 import type { ContainerDeltaResponse } from "../../worker/src/camelfs/delta-wire.ts";
 import type { EmitRepoEventsResult, SealedRepoEvent } from "../../worker/src/camelfs/repo-events.ts";
+import { TENANT_WEBHOOK_OUTBOX_JOB } from "../../worker/src/tenant/shared.ts";
 import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
 
 export * from "../../worker/src/index.ts";
 
 interface TestRpcFault {
-  mode: "missing_method" | "throw";
+  mode: "missing_method" | "throw" | "hang";
   remaining?: number;
+  delayMs?: number;
 }
 
 /**
@@ -26,6 +28,8 @@ const TEST_TIMING_KEYS = [
   "test:no_sub_ttl_ms",
   "test:missing_retry_ms",
   "test:missing_max_age_ms",
+  "test:handoff_timeout_ms",
+  "test:delete_flush_timeout_ms",
 ];
 
 export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
@@ -44,6 +48,10 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
       if (fault.remaining !== undefined) {
         if (fault.remaining <= 1) this.ctx.storage.kv.delete("test:tenant_rpc_fault");
         else this.ctx.storage.kv.put("test:tenant_rpc_fault", { ...fault, remaining: fault.remaining - 1 });
+      }
+      if (fault.mode === "hang") {
+        await new Promise((r) => setTimeout(r, fault.delayMs ?? 5_000));
+        throw new Error("injected hung TenantDO RPC");
       }
       if (fault.mode === "missing_method") {
         throw new Error('The RPC receiver does not implement the method "emitRepoEvents".');
@@ -77,12 +85,23 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
 
   testSetTenantRpcFault(
     fault: TestRpcFault | null,
-    timings?: { retryMs?: number; maxAgeMs?: number },
+    timings?: { retryMs?: number; maxAgeMs?: number; handoffTimeoutMs?: number; deleteFlushTimeoutMs?: number },
   ): void {
     if (fault === null) this.ctx.storage.kv.delete("test:tenant_rpc_fault");
     else this.ctx.storage.kv.put("test:tenant_rpc_fault", fault);
     if (timings?.retryMs !== undefined) this.ctx.storage.kv.put("test:missing_retry_ms", timings.retryMs);
     if (timings?.maxAgeMs !== undefined) this.ctx.storage.kv.put("test:missing_max_age_ms", timings.maxAgeMs);
+    if (timings?.handoffTimeoutMs !== undefined) this.ctx.storage.kv.put("test:handoff_timeout_ms", timings.handoffTimeoutMs);
+    if (timings?.deleteFlushTimeoutMs !== undefined) this.ctx.storage.kv.put("test:delete_flush_timeout_ms", timings.deleteFlushTimeoutMs);
+  }
+
+  async testClearAlarm(): Promise<void> {
+    await this.ctx.storage.deleteAlarm();
+  }
+
+  testSetCheckpointMute(ttlMs: number | null): void {
+    if (ttlMs === null) this.ctx.storage.kv.delete("repo_events_off_until:checkpoint");
+    else this.ctx.storage.kv.put("repo_events_off_until:checkpoint", Date.now() + ttlMs);
   }
 
   async testGetRepoEventsMeta(): Promise<{
@@ -397,6 +416,41 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
  * queued webhook outbox rows.
  */
 export class TenantDO extends RuntimeTenantDO {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    const origPush = this.alarmJobs.push.bind(this.alarmJobs);
+    this.alarmJobs.push = async (job) => {
+      if (job.id === TENANT_WEBHOOK_OUTBOX_JOB) {
+        const rem = Number(this.ctx.storage.kv.get<number>("test:fail_webhook_kick") ?? 0);
+        if (rem > 0) {
+          if (rem <= 1) this.ctx.storage.kv.delete("test:fail_webhook_kick");
+          else this.ctx.storage.kv.put("test:fail_webhook_kick", rem - 1);
+          throw new Error("injected webhook alarmJobs.push failure");
+        }
+      }
+      return origPush(job);
+    };
+  }
+
+  testFailNextWebhookKick(remaining: number): void {
+    if (remaining <= 0) this.ctx.storage.kv.delete("test:fail_webhook_kick");
+    else this.ctx.storage.kv.put("test:fail_webhook_kick", remaining);
+  }
+
+  testDelayAdmitStorageMs(ms: number): void {
+    if (ms <= 0) this.ctx.storage.kv.delete("test:delay_admit_storage_ms");
+    else this.ctx.storage.kv.put("test:delay_admit_storage_ms", ms);
+  }
+
+  override async admitAbuseStorage(objects: Array<{ key: string; bytes: number }>): Promise<void> {
+    const delay = Number(this.ctx.storage.kv.get<number>("test:delay_admit_storage_ms") ?? 0);
+    if (delay > 0) {
+      this.ctx.storage.kv.delete("test:delay_admit_storage_ms");
+      await new Promise((r) => setTimeout(r, delay));
+    }
+    return super.admitAbuseStorage(objects);
+  }
+
   testFailFinishAbuseWrites(remaining: number): void {
     if (remaining <= 0) this.ctx.storage.kv.delete("test:fail_finish_abuse_writes");
     else this.ctx.storage.kv.put("test:fail_finish_abuse_writes", remaining);
@@ -469,8 +523,28 @@ export default {
           return Response.json({ ok: true });
         }
         if (action === "rpc-fault" && request.method === "POST") {
-          const body = (await request.json()) as { fault: TestRpcFault | null; retryMs?: number; maxAgeMs?: number };
-          await stub.testSetTenantRpcFault(body.fault, { retryMs: body.retryMs, maxAgeMs: body.maxAgeMs });
+          const body = (await request.json()) as {
+            fault: TestRpcFault | null;
+            retryMs?: number;
+            maxAgeMs?: number;
+            handoffTimeoutMs?: number;
+            deleteFlushTimeoutMs?: number;
+          };
+          await stub.testSetTenantRpcFault(body.fault, {
+            retryMs: body.retryMs,
+            maxAgeMs: body.maxAgeMs,
+            handoffTimeoutMs: body.handoffTimeoutMs,
+            deleteFlushTimeoutMs: body.deleteFlushTimeoutMs,
+          });
+          return Response.json({ ok: true });
+        }
+        if (action === "clear-alarm" && request.method === "POST") {
+          await stub.testClearAlarm();
+          return Response.json({ ok: true });
+        }
+        if (action === "set-checkpoint-mute" && request.method === "POST") {
+          const body = (await request.json()) as { ttlMs: number | null };
+          await stub.testSetCheckpointMute(body.ttlMs ?? null);
           return Response.json({ ok: true });
         }
         if (action === "meta" && request.method === "GET") {
@@ -556,6 +630,16 @@ export default {
         if (action === "fail-finish-abuse-writes" && request.method === "POST") {
           const body = (await request.json()) as { remaining: number };
           await stub.testFailFinishAbuseWrites(body.remaining);
+          return Response.json({ ok: true });
+        }
+        if (action === "fail-webhook-kick" && request.method === "POST") {
+          const body = (await request.json()) as { remaining: number };
+          await stub.testFailNextWebhookKick(body.remaining);
+          return Response.json({ ok: true });
+        }
+        if (action === "delay-admit-storage" && request.method === "POST") {
+          const body = (await request.json()) as { ms: number };
+          await stub.testDelayAdmitStorageMs(body.ms);
           return Response.json({ ok: true });
         }
       }

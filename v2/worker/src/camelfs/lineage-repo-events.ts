@@ -5,9 +5,10 @@ import { isMissingRpcMethod } from "../tenant-rpc.ts";
 import {
   REPO_EVENT_ALARM_MIN_RETRY_MS,
   REPO_EVENT_CHECKPOINT,
-  REPO_EVENT_DELETE_FLUSH_TIMEOUT_MS,
   REPO_EVENT_HANDOFF_MAX_ATTEMPTS,
   REPO_EVENT_RESTORED,
+  REPO_TIMING_DELETE_FLUSH_TIMEOUT,
+  REPO_TIMING_HANDOFF_TIMEOUT,
   REPO_TIMING_MISSING_MAX_AGE,
   REPO_TIMING_MISSING_RETRY,
   REPO_TIMING_NO_SUB_TTL,
@@ -48,7 +49,7 @@ interface CoalescingDraft {
   commitCount: number;
   source: RepoEventSource;
   actor?: string;
-  changes: RepoFileChangeCounts;
+  changes?: RepoFileChangeCounts;
 }
 
 interface CoalescingEntry {
@@ -65,7 +66,7 @@ interface ReadyEntry {
   e: SealedRepoEvent;
 }
 
-export const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 const list = <T = unknown>(kv: KV, prefix: string, limit?: number): Array<[string, T]> => {
   if (typeof kv?.list !== "function") return [];
@@ -95,10 +96,13 @@ const boundActor = (s?: string | null): string | undefined => {
 const inferSource = (ex: RepoEventSource | undefined, h: string, a: string): RepoEventSource =>
   ex || (h || a.startsWith("agent:") ? "agent" : a.startsWith("channel:") ? "channel" : a.startsWith("mcp") ? "mcp" : "api");
 
+const validChanges = (ch: unknown): ch is RepoFileChangeCounts | undefined =>
+  ch === undefined || (typeof ch === "object" && ch !== null && Number.isFinite((ch as RepoFileChangeCounts).added) && Number.isFinite((ch as RepoFileChangeCounts).modified) && Number.isFinite((ch as RepoFileChangeCounts).deleted));
+
 const validDraft = (e: unknown): e is CoalescingEntry => {
   const c = e as CoalescingEntry | null;
   const d = c?.d;
-  return !!(c && Number.isFinite(c.o) && Number.isFinite(c.c) && d?.commit && Number.isFinite(d.commitCount) && d.changes && d.tenantId && d.ref);
+  return !!(c && Number.isFinite(c.o) && Number.isFinite(c.c) && d?.commit && Number.isFinite(d.commitCount) && validChanges(d.changes) && d.tenantId && d.ref);
 };
 
 export function repoEventsMutedAt(kv: KV, kind: "checkpoint" | "restored", now: number): boolean {
@@ -117,7 +121,19 @@ const blockedUntil = (kv: KV, now: number): number | null => {
   return until !== null && until > now ? until : null;
 };
 
-export function clearRepoEventsStorage(kv: KV): void {
+/** Counts and signals any still-pending events (when `meta`/`signal` provided), then clears repo-event storage. */
+export function clearRepoEventsStorage(
+  kv: KV,
+  meta?: LineageMetaRef,
+  signal?: (tenantId: string, detail: string) => void,
+): void {
+  if (meta && (typeof kv?.get !== "function" || kv.get<string>(REPO_EVENTS_MODE_KEY) !== "off")) {
+    const pending = list(kv, OUTBOX_PREFIX).length;
+    if (pending > 0) {
+      logEvent("repo_event_delete_flush_dropped", { tenantId: meta.tenant_id, lineage: meta.lineage, pendingCount: pending }, { level: "error" });
+      signal?.(meta.tenant_id, `repo event delete flush dropped ${pending} pending event${pending === 1 ? "" : "s"}`);
+    }
+  }
   for (const p of [OUTBOX_PREFIX, "repo_event"]) for (const [k] of list(kv, p)) kv.delete(k);
 }
 
@@ -125,12 +141,13 @@ export function clearRepoEventsStorage(kv: KV): void {
 export function changeTracker(kv: KV, now: number, treeMap: Map<string, unknown>, on: boolean) {
   const had = on && !repoEventsMutedAt(kv, "checkpoint", now) ? new Map<string, boolean>() : null;
   return {
+    tracked: had !== null,
     mark(path: string) {
       if (had && !had.has(path)) had.set(path, treeMap.has(path));
     },
-    done(changed: Iterable<string>): RepoFileChangeCounts {
+    done(changed: Iterable<string>): RepoFileChangeCounts | undefined {
+      if (!had) return undefined;
       const c: RepoFileChangeCounts = { added: 0, modified: 0, deleted: 0 };
-      if (!had) return c;
       for (const p of changed) {
         const b = had.get(p) ?? false;
         const a = treeMap.has(p);
@@ -203,20 +220,27 @@ export function recordCheckpointEvent(
   explicit: RepoEventSource | undefined,
   holder: string,
   author: string,
-  changes: RepoFileChangeCounts,
+  changes: RepoFileChangeCounts | undefined,
   now: number,
   coalesceMs: number,
   maxWaitMs: number,
+  tracked = changes !== undefined,
 ): number | null {
   if (repoEventsMutedAt(kv, "checkpoint", now)) return null;
   const key = `${COALESCE_PREFIX}${ref}`;
   const raw = kv.get(key);
-  const ok = validDraft(raw);
-  if (raw !== undefined && !ok) kv.delete(key);
-  const prev = ok ? raw.d : null;
+  const draft = validDraft(raw) ? raw : null;
+  if (raw !== undefined && !draft) kv.delete(key);
+  const prev = draft?.d ?? null;
   const actor = boundActor(author) ?? prev?.actor;
-  const o = ok ? raw.o : now;
+  const o = draft ? draft.o : now;
   const dueAt = prev ? Math.min(o + Math.max(coalesceMs, maxWaitMs), now + coalesceMs) : now + coalesceMs;
+  const incoming = tracked ? changes : undefined;
+  const mergedChanges = prev
+    ? prev.changes && incoming
+      ? { added: prev.changes.added + incoming.added, modified: prev.changes.modified + incoming.modified, deleted: prev.changes.deleted + incoming.deleted }
+      : undefined
+    : incoming;
   kv.put(key, {
     o,
     at: dueAt,
@@ -230,9 +254,7 @@ export function recordCheckpointEvent(
       commitCount: prev ? prev.commitCount + 1 : 1,
       source: inferSource(explicit, holder, author),
       ...(actor ? { actor } : {}),
-      changes: prev
-        ? { added: prev.changes.added + changes.added, modified: prev.changes.modified + changes.modified, deleted: prev.changes.deleted + changes.deleted }
-        : changes,
+      ...(mergedChanges ? { changes: mergedChanges } : {}),
     },
   } satisfies CoalescingEntry);
   const blk = blockedUntil(kv, now);
@@ -289,6 +311,7 @@ async function runFlush(
   host: RepoEventsHost,
   flushAll: boolean,
 ): Promise<{ hadError: boolean }> {
+  const beforeDelete = flushAll;
   const { kv } = ctx.storage;
   const tx = <R>(fn: () => R) => ctx.storage.transactionSync(fn);
   const drop = (meta: LineageMetaRef, key: string, event: string, fields: Record<string, unknown>, err: unknown, detail: string) => {
@@ -321,6 +344,7 @@ async function runFlush(
         for (const [k, raw] of list<ReadyEntry>(kv, READY_PREFIX)) {
           if (raw && typeof raw === "object") kv.put(k, { ...raw, at: flushNow });
         }
+        kv.delete(BLOCKED_KEY);
       });
       flushAll = false;
     }
@@ -349,7 +373,12 @@ async function runFlush(
     if (!batch.length) break;
 
     try {
-      const res = await host.deliver(meta.tenant_id, batch.map((b) => b.entry.e));
+      const res = await withTimeout(
+        () => host.deliver(meta.tenant_id, batch.map((b) => b.entry.e)),
+        host.ms(REPO_TIMING_HANDOFF_TIMEOUT),
+        "repo event handoff",
+      );
+      if (!getMeta()) return { hadError };
       tx(() => {
         for (const item of batch) kv.delete(item.key);
         kv.delete(BLOCKED_KEY);
@@ -362,6 +391,7 @@ async function runFlush(
         }
       });
     } catch (err) {
+      if (!getMeta()) return { hadError: true };
       hadError = true;
       const errNow = Date.now();
       const missing = isMissingRpcMethod(err, "emitRepoEvents");
@@ -369,6 +399,7 @@ async function runFlush(
       const retryAt = errNow + host.ms(REPO_TIMING_MISSING_RETRY);
       tx(() => {
         let deferred = false;
+        let genericBlockAt = 0;
         for (const { key, entry } of batch) {
           const ageMs = errNow - entry.o;
           const attempts = entry.n + 1;
@@ -386,7 +417,9 @@ async function runFlush(
             deferred = true;
             kv.put(key, { ...entry, at: retryAt });
           } else {
-            kv.put(key, { ...entry, at: errNow + outboxBackoffMs(attempts - 1, 300_000), n: attempts });
+            const itemRetryAt = errNow + outboxBackoffMs(attempts - 1, 300_000);
+            if (itemRetryAt > genericBlockAt) genericBlockAt = itemRetryAt;
+            kv.put(key, { ...entry, at: itemRetryAt, n: attempts });
           }
         }
         if (deferred) {
@@ -397,14 +430,20 @@ async function runFlush(
           }
           kv.put(BLOCKED_KEY, retryAt);
           logEvent("repo_event_handoff_deferred", { reason: "missing_rpc_method", tenantId: meta.tenant_id, lineage: meta.lineage, batchSize: batch.length, retryAt }, { level: "warn" });
+        } else if (genericBlockAt > 0) {
+          kv.put(BLOCKED_KEY, genericBlockAt);
+        } else {
+          kv.delete(BLOCKED_KEY);
         }
       });
       break;
     }
     if (batch.length < 20) break;
   }
-  const nextAt = nextRepoEventAlarmTarget(kv, hadError);
-  if (nextAt !== null) await host.arm(nextAt);
+  if (!beforeDelete) {
+    const nextAt = nextRepoEventAlarmTarget(kv, hadError);
+    if (nextAt !== null) await host.arm(nextAt);
+  }
   return { hadError };
 }
 
@@ -420,11 +459,7 @@ export function flushRepoEventsOutbox(
   if (!beforeDelete) return runFlush(ctx, getMeta, now, host, false);
   const meta = getMeta();
   if (!meta) return Promise.resolve({ hadError: false });
-  return withTimeout(
-    () => runFlush(ctx, getMeta, now, host, true),
-    REPO_EVENT_DELETE_FLUSH_TIMEOUT_MS,
-    "repo flush",
-  ).catch((err) => {
+  return withTimeout(() => runFlush(ctx, getMeta, now, host, true), host.ms(REPO_TIMING_DELETE_FLUSH_TIMEOUT), "repo flush").catch((err) => {
     console.warn("camelfs: repo delete flush", meta.lineage, errMsg(err));
     return { hadError: true };
   });

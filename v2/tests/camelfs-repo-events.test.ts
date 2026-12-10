@@ -1371,6 +1371,9 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
 
     // Hold coalescing window open 60 s so the armed alarm cannot fire before we inspect it.
     await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
+    await t.req(`/_test/lineage/${repo.lineage}/clear-alarm`, "POST");
+    const metaBeforeWrite = await t.req<{ alarm: number | null }>(`/_test/lineage/${repo.lineage}/meta`);
+    assert.equal(metaBeforeWrite.alarm, null);
     await t.req(`/_test/tenant/${t.tenantId}/fail-finish-abuse-writes`, "POST", { remaining: 1 });
 
     const writeRes = await t.raw(`/v2/repos/${repo.repoId}/write`, "POST", {
@@ -1379,9 +1382,11 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     assert.ok(writeRes.status >= 500, `expected 5xx from finishAbuseStorageWrites fault, got ${writeRes.status}`);
 
     const metaAfterWrite = await t.req<{ alarm: number | null }>(`/_test/lineage/${repo.lineage}/meta`);
-    assert.ok(metaAfterWrite.alarm !== null, "repo-event alarm must already be armed before finishAbuseStorageWrites throws");
-    const outboxAfterWrite = await t.req<{ rows: Array<{ kind: string }> }>(`/_test/lineage/${repo.lineage}/outbox`);
-    assert.ok(outboxAfterWrite.rows.length > 0, "committed coalescing event must be queued");
+    const outboxAfterWrite = await t.req<{ rows: Array<{ status: string; due_at: number }> }>(`/_test/lineage/${repo.lineage}/outbox`);
+    assert.equal(outboxAfterWrite.rows.length, 1, "committed coalescing event must be queued");
+    assert.equal(outboxAfterWrite.rows[0]!.status, "coalescing");
+    assert.equal(metaAfterWrite.alarm, outboxAfterWrite.rows[0]!.due_at, "repo-event alarm must equal checkpoint dueAt");
+    assert.ok(metaAfterWrite.alarm! <= Date.now() + 60_000 + 5_000);
 
     await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
     await t.req(`/_test/lineage/${repo.lineage}/wake`, "POST");
@@ -1394,19 +1399,25 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     assert.deepEqual(vWrite.data.changes, { added: 1, modified: 0, deleted: 0 });
 
     // Also verify restore arms the repo-event alarm before finishAbuseStorageWrites can fail.
+    await t.req(`/_test/lineage/${repo.lineage}/clear-alarm`, "POST");
+    const metaBeforeRestore = await t.req<{ alarm: number | null }>(`/_test/lineage/${repo.lineage}/meta`);
+    assert.equal(metaBeforeRestore.alarm, null);
     await t.req(`/_test/tenant/${t.tenantId}/fail-finish-abuse-writes`, "POST", { remaining: 1 });
     const restoreRes = await t.raw(`/v2/repos/${repo.repoId}/restore`, "POST", { targetCommit: w0.commit });
     assert.ok(restoreRes.status >= 500, `expected 5xx from finishAbuseStorageWrites fault on restore, got ${restoreRes.status}`);
 
     const metaAfterRestore = await t.req<{ alarm: number | null }>(`/_test/lineage/${repo.lineage}/meta`);
+    const outboxAfterRestore = await t.req<{ rows: Array<{ event_type: string; due_at: number }> }>(
+      `/_test/lineage/${repo.lineage}/outbox`,
+    );
     const alreadyDelivered = deliveriesForPath(hookPath, t.tenantId).some(
       (d) => d.parsed?.type === "repo.restored" && d.parsed?.data.targetCommit === w0.commit,
     );
-    assert.ok(
-      metaAfterRestore.alarm !== null || alreadyDelivered,
-      "restore must arm the repo-event alarm before finishAbuseStorageWrites throws",
-    );
     if (!alreadyDelivered) {
+      const restoreRow = outboxAfterRestore.rows.find((r) => r.event_type === "repo.restored");
+      assert.ok(restoreRow, "restore event must be queued");
+      assert.equal(metaAfterRestore.alarm, restoreRow.due_at, "restore must arm alarm at exact event dueAt");
+      assert.ok(metaAfterRestore.alarm! <= Date.now() + 5_000);
       await t.req(`/_test/lineage/${repo.lineage}/wake`, "POST");
     }
     const dRestore = await waitFor(
@@ -1415,5 +1426,120 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
       "restore event delivered after finishAbuseStorageWrites failure",
     );
     await verifySignedDelivery(dRestore, hook.secret);
+  });
+
+  it("16. re-kicks TenantDO webhook outbox on deduped retry after a post-commit kick failure (F2)", async () => {
+    const t = await newTenant("f2-lost-kick");
+    const hookPath = `/f2-${t.tenantId}`;
+    const hook = await t.req<{ secret: string }>("/v2/webhooks", "POST", { url: `${receiverUrl}${hookPath}`, events: ["repo.checkpoint"] }, 201);
+    const repo = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "f2-repo" }, 201);
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
+    const w1 = await t.req<{ commit: string }>(`/v2/repos/${repo.repoId}/write`, "POST", { puts: [{ path: "f2.txt", content: "kick-retry" }] });
+
+    await t.req(`/_test/tenant/${t.tenantId}/fail-webhook-kick`, "POST", { remaining: 1 });
+    await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${repo.lineage}/flush`, "POST");
+
+    const linRows = (await t.req<{ rows: Array<{ event_id: string | null; attempts: number }> }>(`/_test/lineage/${repo.lineage}/outbox`)).rows;
+    assert.equal(linRows.length, 1);
+    assert.equal(Number(linRows[0]!.attempts), 1);
+    const eventId = linRows[0]!.event_id!;
+    assert.equal((await t.req<{ rows: Array<{ id: string }> }>(`/_test/tenant/${t.tenantId}/outbox`)).rows[0]?.id, eventId);
+    assert.equal(deliveriesForPath(hookPath, t.tenantId).length, 0);
+
+    await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${repo.lineage}/wake`, "POST");
+    const delivered = await waitFor(() => deliveriesForPath(hookPath, t.tenantId)[0], 15_000, "F2 recovered delivery");
+    const verified = await verifySignedDelivery(delivered, hook.secret);
+    assert.equal(verified.id, eventId);
+    assert.equal(verified.data.commit, w1.commit);
+  });
+
+  it("17. backs off lineage-wide on generic TenantDO errors (F3) and times out hung handoffs (F4)", async () => {
+    const t = await newTenant("f3f4-backoff-timeout");
+    const hookPath = `/f3f4-${t.tenantId}`;
+    const hook = await t.req<{ secret: string }>("/v2/webhooks", "POST", { url: `${receiverUrl}${hookPath}`, events: ["repo.checkpoint"] }, 201);
+
+    // F3: 25+ ready rows under generic error set lineage-wide BLOCKED_KEY (1 RPC per backoff interval).
+    const repo = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "f3-repo" }, 201);
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
+    await t.req(`/_test/lineage/${repo.lineage}/rpc-fault`, "POST", { fault: { mode: "throw" } });
+    await t.req(`/v2/repos/${repo.repoId}/write`, "POST", { puts: [{ path: "seed.txt", content: "0" }] });
+    await t.req(`/_test/lineage/${repo.lineage}/inject-ready`, "POST", { count: 25 });
+    await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+
+    const t1 = Date.now();
+    await t.req(`/_test/lineage/${repo.lineage}/wake`, "POST");
+    const m1 = await t.req<{ handoffBlockedUntil: number | null; rpcCalls: number; alarm: number | null }>(`/_test/lineage/${repo.lineage}/meta`);
+    assert.equal(m1.rpcCalls, 1);
+    assert.ok(m1.handoffBlockedUntil !== null && m1.handoffBlockedUntil >= t1 + 900);
+    assert.ok(m1.alarm !== null && m1.alarm >= t1 + 900);
+
+    // Immediate wake while blocked fires zero RPCs (remaining 6 ready rows stay deferred together).
+    await t.req(`/_test/lineage/${repo.lineage}/wake`, "POST");
+    assert.equal((await t.req<{ rpcCalls: number }>(`/_test/lineage/${repo.lineage}/meta`)).rpcCalls, 1);
+
+    await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+    const t2 = Date.now();
+    await t.req(`/_test/lineage/${repo.lineage}/wake`, "POST");
+    const m2 = await t.req<{ rpcCalls: number; handoffBlockedUntil: number | null }>(`/_test/lineage/${repo.lineage}/meta`);
+    assert.equal(m2.rpcCalls, 2);
+    assert.ok(m2.handoffBlockedUntil !== null && m2.handoffBlockedUntil >= t2 + 1_800);
+
+    await t.req(`/_test/lineage/${repo.lineage}/rpc-fault`, "POST", { fault: null });
+    await t.req(`/_test/lineage/${repo.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${repo.lineage}/wake`, "POST");
+    assert.equal((await t.req<{ rows: unknown[] }>(`/_test/lineage/${repo.lineage}/outbox`)).rows.length, 0);
+
+    // F4: hung TenantDO RPC hits handoff timeout without pinning flush, then retries and delivers.
+    const r4 = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "f4-repo" }, 201);
+    await t.req(`/_test/lineage/${r4.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
+    await t.req(`/_test/lineage/${r4.lineage}/rpc-fault`, "POST", { fault: { mode: "hang", delayMs: 600, remaining: 1 }, handoffTimeoutMs: 60 });
+    const w4 = await t.req<{ commit: string }>(`/v2/repos/${r4.repoId}/write`, "POST", { puts: [{ path: "hang.txt", content: "timeout" }] });
+    await t.req(`/_test/lineage/${r4.lineage}/make-due`, "POST");
+
+    const hangStart = Date.now();
+    await t.req(`/_test/lineage/${r4.lineage}/wake`, "POST");
+    assert.ok(Date.now() - hangStart < 450, "wake must abort hung RPC near 60ms timeout");
+    const f4Rows = (await t.req<{ rows: Array<{ event_id: string | null; attempts: number }> }>(`/_test/lineage/${r4.lineage}/outbox`)).rows;
+    assert.equal(Number(f4Rows[0]?.attempts), 1);
+    const f4EventId = f4Rows[0]!.event_id!;
+
+    await t.req(`/_test/lineage/${r4.lineage}/make-due`, "POST");
+    await t.req(`/_test/lineage/${r4.lineage}/wake`, "POST");
+    const d4 = await waitFor(() => deliveriesForPath(hookPath, t.tenantId).find((d) => d.parsed?.data.commit === w4.commit), 15_000, "F4 recovered delivery");
+    assert.equal((await verifySignedDelivery(d4, hook.secret)).id, f4EventId);
+  });
+
+  it("18. emits a critical signal with dropped count when delete-flush times out (F5)", async () => {
+    const t = await newTenant("f5-delete-signal");
+    await t.req("/v2/webhooks", "POST", { url: `${receiverUrl}/f5-${t.tenantId}`, events: ["repo.checkpoint"] }, 201);
+    const repo = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "f5-repo" }, 201);
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
+    await t.req(`/_test/lineage/${repo.lineage}/rpc-fault`, "POST", { fault: { mode: "hang", delayMs: 600, remaining: 1 }, deleteFlushTimeoutMs: 60 });
+    await t.req(`/v2/repos/${repo.repoId}/write`, "POST", { puts: [{ path: "last.txt", content: "drop" }] });
+
+    const delT0 = Date.now();
+    assert.equal((await t.req<{ deleted: boolean }>(`/v2/repos/${repo.repoId}`, "DELETE")).deleted, true);
+    assert.ok(Date.now() - delT0 < 450, "delete must not block on 600ms hang");
+
+    assert.equal((await t.req<{ rows: unknown[] }>(`/_test/lineage/${repo.lineage}/outbox`)).rows.length, 0);
+    const meta = await t.req<{ criticalSignals: Array<{ detail: string }> }>(`/_test/lineage/${repo.lineage}/meta`);
+    assert.ok(meta.criticalSignals.some((s) => s.detail.includes("dropped 1 pending event")));
+    await t.req(`/_test/lineage/${repo.lineage}/wake`, "POST");
+    assert.equal((await t.req<{ alarm: number | null }>(`/_test/lineage/${repo.lineage}/meta`)).alarm, null);
+  });
+
+  it("19. omits changes when checkpoint mute TTL expires mid-commit (F6)", async () => {
+    const t = await newTenant("f6-mute-expiry");
+    const hookPath = `/f6-${t.tenantId}`;
+    const hook = await t.req<{ secret: string }>("/v2/webhooks", "POST", { url: `${receiverUrl}${hookPath}`, events: ["repo.checkpoint"] }, 201);
+    const repo = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "f6-repo" }, 201);
+    await t.req(`/_test/lineage/${repo.lineage}/coalesce`, "POST", { coalesceMs: 10, maxWaitMs: 20 });
+    await t.req(`/_test/lineage/${repo.lineage}/set-checkpoint-mute`, "POST", { ttlMs: 60 });
+    await t.req(`/_test/tenant/${t.tenantId}/delay-admit-storage`, "POST", { ms: 120 });
+    const vmRes = await t.req<{ commit: string }>(`/_test/lineage/${repo.lineage}/commit-vm-delta`, "POST", { holder: "agt_f6", path: "f6.txt", content: "expired", eventSource: "agent" });
+    const dF6 = await waitFor(() => deliveriesForPath(hookPath, t.tenantId).find((d) => d.parsed?.data.commit === vmRes.commit), 15_000, "F6 checkpoint");
+    assert.equal("changes" in (await verifySignedDelivery(dF6, hook.secret)).data, false);
   });
 });

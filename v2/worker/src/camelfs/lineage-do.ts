@@ -44,6 +44,8 @@ import { logEvent, singleFlight } from "../lib/reliable.ts";
 import {
   REPO_CHECKPOINT_COALESCE_MAX_WAIT_MS,
   REPO_CHECKPOINT_COALESCE_MS,
+  REPO_EVENT_DELETE_FLUSH_TIMEOUT_MS,
+  REPO_EVENT_HANDOFF_TIMEOUT_MS,
   REPO_EVENT_MISSING_METHOD_MAX_AGE_MS,
   REPO_EVENT_MISSING_METHOD_RETRY_MS,
   REPO_EVENTS_NO_SUBSCRIBER_TTL_MS,
@@ -55,7 +57,6 @@ import {
 import {
   changeTracker,
   clearRepoEventsStorage,
-  errMsg,
   flushRepoEventsOutbox,
   hasPendingRepoEvents,
   nextRepoEventAlarmTarget,
@@ -1201,6 +1202,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       REPO_EVENTS_NO_SUBSCRIBER_TTL_MS,
       REPO_EVENT_MISSING_METHOD_RETRY_MS,
       REPO_EVENT_MISSING_METHOD_MAX_AGE_MS,
+      REPO_EVENT_HANDOFF_TIMEOUT_MS,
+      REPO_EVENT_DELETE_FLUSH_TIMEOUT_MS,
     ][index];
   }
 
@@ -1219,8 +1222,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     explicit: RepoEventSource | undefined,
     holder: string,
     author: string,
-    changes: RepoFileChangeCounts,
+    changes: RepoFileChangeCounts | undefined,
     now: number,
+    tracked = changes !== undefined,
   ): number | null {
     return recordCheckpointEvent(
       this.ctx.storage.kv,
@@ -1235,6 +1239,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       now,
       this.repoEventMs(0),
       this.repoEventMs(1),
+      tracked,
     );
   }
 
@@ -1980,13 +1985,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   async deleteLineage(): Promise<{ deleted: boolean }> {
     if (lineageBindingPending(this.env)) refuseBindingPending(this.ctx, "lineage", this.bindingPending, "deleteLineage");
-    this.requireLineage();
+    const meta = this.requireLineage();
     const runningVms = this.sql
       .exec(`SELECT vm_id FROM vms WHERE state = 'running'`)
       .toArray() as unknown as Array<{ vm_id: string }>;
     for (const vm of runningVms) {
       await this.retireVm(vm.vm_id, {
-        tenantId: this.requireLineage().tenant_id,
+        tenantId: meta.tenant_id,
         containerMode: "unmount_and_destroy",
         logLabel: "destroy container on lineage delete",
       });
@@ -2011,7 +2016,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       this.sql.exec(`DROP TABLE IF EXISTS gc_backfill_hashes`);
       this.ctx.storage.kv.delete(GC_LINEAGE_NOTED_KEY);
       this.ctx.storage.kv.delete(GC_BACKFILL_KEY);
-      clearRepoEventsStorage(this.ctx.storage.kv);
+      clearRepoEventsStorage(this.ctx.storage.kv, meta, (t, d) => this.recordRepoEventCriticalSignal(t, d));
     });
     this.treeCache.clear();
     this.treeCacheBytes = 0;
@@ -3104,7 +3109,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             );
           }
           if (!req.suppressEvent) {
-            checkpointDueAt = this.onCheckpoint(refName, newCommitHash, latestRef.commit_hash, req.eventSource, holder, author, changes, now);
+            checkpointDueAt = this.onCheckpoint(refName, newCommitHash, latestRef.commit_hash, req.eventSource, holder, author, changes, now, tracker.tracked);
           }
         });
       });
@@ -4757,7 +4762,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     commit: string;
     tree: string;
     filesChanged: string[];
-    changes: RepoFileChangeCounts;
+    changes: RepoFileChangeCounts | undefined;
+    changesTracked: boolean;
     treeEntries: TreeEntry[];
     treeBytes: Uint8Array;
     commitObj: CommitObject;
@@ -4788,7 +4794,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const commitObj: CommitObject = { tree, parents: [baseCommit], author, message, createdAt: now };
     const commitBytes = encodeCommitBytes(commitObj);
     const commit = await hashObject("commit", commitBytes);
-    return { changed: true, commit, tree, filesChanged: [...changed].sort(), changes, treeEntries, treeBytes, commitObj, commitBytes };
+    return { changed: true, commit, tree, filesChanged: [...changed].sort(), changes, changesTracked: tracker.tracked, treeEntries, treeBytes, commitObj, commitBytes };
   }
 
   /**
@@ -4915,7 +4921,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
               this.sql.exec(`INSERT OR IGNORE INTO pending_acks (vm_id, delta_id, created_at) VALUES (?, ?, ?)`, vmId, id, now);
             }
           }
-          checkpointDueAt = this.onCheckpoint(freshVm.ref, built.commit, base, eventSource, "", author, built.changes, now);
+          checkpointDueAt = this.onCheckpoint(freshVm.ref, built.commit, base, eventSource, "", author, built.changes, now, built.changesTracked);
           onCommitted?.({ changed: true, commit: built.commit, tree: built.tree, filesChanged: built.filesChanged });
         });
       } catch (err) {
