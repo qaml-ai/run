@@ -300,11 +300,12 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
       assert.equal(deliveriesForPath(silent, t.tenantId).length, 0, `expected 0 repo.* deliveries on ${silent}`);
     }
 
-    // PATCH to opt into repo.forked and repo.restored as well.
+    // PATCH to opt into repo.forked and repo.restored as well (expire N3's per-type mute on repo.restored first).
     const patched = await t.req<{ events: string[] }>(`/v2/webhooks/${chkHook.id}`, "PATCH", {
       events: ["repo.checkpoint", "repo.forked", "repo.restored"],
     });
     assert.deepEqual(patched.events, ["repo.checkpoint", "repo.forked", "repo.restored"]);
+    await t.req(`/_test/lineage/${repo.lineage}/expire-ttl`, "POST");
 
     await t.req(`/v2/repos/${repo.repoId}/fork`, "POST", { name: "fork2" }, 201);
     await t.req(`/v2/repos/${repo.repoId}/restore`, "POST", { targetCommit: repo.commit });
@@ -1018,15 +1019,15 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     // N1: 25+ ready rows under missing_method defer the entire lineage (1 RPC per retry interval, not ceil(N/20)/sec),
     // and open coalescing rows stay unsealed until handoff is unblocked.
     const bRepo = await t.req<{ repoId: string; lineage: string }>("/v2/repos", "POST", { name: "backlog-repo" }, 201);
-    await t.req(`/_test/lineage/${bRepo.lineage}/coalesce`, "POST", { coalesceMs: 1, maxWaitMs: 1 });
+    await t.req(`/_test/lineage/${bRepo.lineage}/coalesce`, "POST", { coalesceMs: 60_000, maxWaitMs: 60_000 });
     await t.req(`/_test/lineage/${bRepo.lineage}/rpc-fault`, "POST", {
       fault: { mode: "missing_method" },
       retryMs: 60_000,
       maxAgeMs: 24 * 60 * 60_000,
     });
     await t.req(`/v2/repos/${bRepo.repoId}/write`, "POST", { puts: [{ path: "c0.txt", content: "c0" }] });
-    await new Promise((r) => setTimeout(r, 15));
     await t.req(`/_test/lineage/${bRepo.lineage}/inject-ready`, "POST", { count: 25 });
+    await t.req(`/_test/lineage/${bRepo.lineage}/make-due`, "POST");
 
     const beforeWake1 = Date.now();
     await t.req(`/_test/lineage/${bRepo.lineage}/wake`, "POST");
@@ -1048,6 +1049,7 @@ describe("camelFS repo webhook events (repo.checkpoint, repo.forked, repo.restor
     }
 
     // Commits arriving while blocked fold into ONE open coalescing row that stays unsealed while blocked.
+    await t.req(`/_test/lineage/${bRepo.lineage}/coalesce`, "POST", { coalesceMs: 1, maxWaitMs: 1 });
     await t.req(`/v2/repos/${bRepo.repoId}/write`, "POST", { puts: [{ path: "b1.txt", content: "1" }] });
     const bFoldedLast = await t.req<{ commit: string }>(`/v2/repos/${bRepo.repoId}/write`, "POST", {
       puts: [{ path: "b2.txt", content: "2" }],

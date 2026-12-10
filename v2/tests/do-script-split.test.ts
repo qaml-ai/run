@@ -12,9 +12,9 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { CAMELFS_SCRIPT_ENV, TENANT_SCRIPT_ENV } from "../scripts/check-worker-config.ts";
 
-/** Static closure budgets in KiB (264 camelfs on 2026-12-05; 324 tenant on 2026-12-06). Raise only with a measurement. */
+/** Static closure budgets in KiB (264 camelfs on 2026-12-05; 324 tenant on 2026-12-06, 448 after #1822, 451 with repo events). Raise only with a measurement. */
 const CAMELFS_BUDGET_KIB = 400;
-const TENANT_BUDGET_KIB = 450;
+const TENANT_BUDGET_KIB = 475;
 
 const out = mkdtempSync(join(tmpdir(), "camelrun-do-split-"));
 after(() => rmSync(out, { recursive: true, force: true }));

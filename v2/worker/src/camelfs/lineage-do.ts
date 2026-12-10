@@ -1507,6 +1507,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       createdAt: input.now,
       data,
     };
+    const blockedUntil = this.repoEventsHandoffBlockedUntil(input.now);
+    const nextAttemptAt = blockedUntil ?? input.now;
     this.sql.exec(
       `INSERT OR IGNORE INTO repo_event_outbox (row_key, event_id, event_type, ref, status, seq, payload_json, opened_at, due_at, attempts, next_attempt_at)
        VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, 0, ?)`,
@@ -1518,7 +1520,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       JSON.stringify(sealed),
       input.now,
       input.now,
-      input.now,
+      nextAttemptAt,
     );
     return true;
   }

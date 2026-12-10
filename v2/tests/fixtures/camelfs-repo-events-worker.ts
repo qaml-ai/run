@@ -181,6 +181,7 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
       deltaId: `delta_exec_${now}_${Math.random().toString(36).slice(2, 8)}`,
     });
     const execResult = await this.execVm(vmId, {
+      execId: `exec_${now}_${Math.random().toString(36).slice(2, 8)}`,
       command: input.command ?? `printf ok > ${input.path}`,
     });
     return { vmId, execResult };
@@ -219,7 +220,6 @@ export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
         lineage: meta.lineage,
         createdAt: now,
         data: {
-          repoId: null,
           lineage: meta.lineage,
           tenantId: meta.tenant_id,
           ref: DEFAULT_REF,
