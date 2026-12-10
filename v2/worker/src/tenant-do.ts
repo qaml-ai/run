@@ -35,7 +35,6 @@ import type { MemberRevision, MembershipChange, OAuthAccess, OAuthCutoffs } from
 import * as keys from "./tenant/keys.ts";
 import * as ledger from "./tenant/ledger.ts";
 import * as ops from "./tenant/ops.ts";
-import * as repoEvents from "./tenant/repo-events.ts";
 import * as repos from "./tenant/repos.ts";
 import * as runtime from "./tenant/runtime.ts";
 import * as swarms from "./tenant/swarms.ts";
@@ -386,7 +385,7 @@ export class TenantDO extends DurableObject<Env> {
   getCmaWebhookTarget(id: string): Promise<cmaWebhooks.CmaWebhookTarget | null> { return cmaEndpoints.getCmaWebhookTarget(tenant(this), id); }
   recordCmaWebhookDelivery(result: WebhookDeliveryResult, disableReason?: string): Promise<void> { return cmaEndpoints.recordCmaWebhookDelivery(tenant(this), result, disableReason); }
   emitCmaWebhooks(events: CmaWebhookEvent[]): Promise<number> { return cmaEndpoints.emitCmaWebhooks(tenant(this), events); }
-  emitRepoEvents(events: import("./camelfs/repo-events.ts").SealedRepoEvent[]): Promise<import("./camelfs/repo-events.ts").EmitRepoEventsResult> { return repoEvents.emitRepoEvents(tenant(this), events); }
+  async emitRepoEvents(events: import("./camelfs/repo-events.ts").SealedRepoEvent[]): Promise<import("./camelfs/repo-events.ts").EmitRepoEventsResult> { return (await import("./tenant/repo-events.ts")).emitRepoEvents(tenant(this), events); }
   enqueueWebhookDelivery(message: Extract<QueueMessagePayload, { kind: "webhook" }>, required: boolean | "server_errors" = "server_errors"): Promise<{ id: string }> { return cmaEndpoints.enqueueWebhookDelivery(tenant(this), message, required); }
   createRoutedChannel(input: ChannelCreateInput): Promise<ChannelView> { return channels.createRoutedChannel(tenant(this), input); }
   deleteRoutedChannel(channelId: string): Promise<boolean> { return channels.deleteRoutedChannel(tenant(this), channelId); }

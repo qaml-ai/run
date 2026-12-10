@@ -10,7 +10,6 @@ import { readProfileOrNull, requireProfile } from "./accounts.ts";
 import type { RepoForkedFromInput } from "../camelfs/repo-events.ts";
 import { kickTenantWebhookOutbox, runTenantTx } from "./cma-webhooks.ts";
 import { recordOpsAuditSync } from "./ops.ts";
-import { queueRepoForkedEventInTx } from "./repo-events.ts";
 
 // ---- 4b. Tenant-Scoped Skills ----
 
@@ -264,6 +263,7 @@ export async function createRepo(t: Tenant, body?: {
     commit = created.commit;
   }
 
+  const queueFork = body?.forkedFrom ? (await import("./repo-events.ts")).queueRepoForkedEventInTx : null;
   const forkEventEnqueued = runTenantTx(t, () => {
     t.ctx.storage.sql.exec(
       `INSERT INTO repos (id, name, lineage, default_ref, commit_hash, created_at, owner_agent_id)
@@ -285,8 +285,8 @@ export async function createRepo(t: Tenant, body?: {
         body.forAgent.agentId,
       );
     }
-    return body?.forkedFrom
-      ? queueRepoForkedEventInTx(t.ctx.storage.sql, profile.id, repoId, lineage, defaultRef, commit, createdAt, body.forkedFrom)
+    return queueFork
+      ? queueFork(t.ctx.storage.sql, profile.id, repoId, lineage, defaultRef, commit, createdAt, body!.forkedFrom!)
       : false;
   });
   if (forkEventEnqueued) await kickTenantWebhookOutbox(t, createdAt);
