@@ -57,6 +57,20 @@ describe('Create or Update Agent', () => {
     expect(out).toMatchObject({ id: 'agt_1', created: false });
   });
 
+  it.each([null, '', '   '])('omits a blank spend limit (%j) instead of sending 0', async (blank) => {
+    let body: any;
+    api().put('/v2/agents/a', (b) => ((body = b), true)).reply(200, { id: 'agt_1', key: 'a', created: false });
+    await appTester(upsert, bundle({ key: 'a', spend_limit_usd: blank }));
+    expect(body).toEqual({});
+  });
+
+  it('keeps an explicit 0 spend limit', async () => {
+    let body: any;
+    api().put('/v2/agents/a', (b) => ((body = b), true)).reply(200, { id: 'agt_1', key: 'a', created: false });
+    await appTester(upsert, bundle({ key: 'a', spend_limit_usd: '0' }));
+    expect(body).toEqual({ spendLimitUsd: 0 });
+  });
+
   it('refuses a negative spend limit before calling the API', async () => {
     const err: any = await appTester(upsert, bundle({ key: 'a', spend_limit_usd: '-1' })).catch((e) => e);
     expect(err.message).toContain('Spend Limit (USD) must be a number of 0 or more.');
@@ -121,6 +135,18 @@ describe('Send Message to Agent', () => {
     const out: any = await appTester(send, bundle({ agent: 'a', prompt: 'p', spend_limit_usd: 0.5 }));
     expect(body).toMatchObject({ spendLimitUsd: 0.5, whileRunning: 'queue', wait: false });
     expect(out).toMatchObject({ status: 'queued', queue_position: 3 });
+  });
+
+  it.each([null, '', ' \t '])('a blank spend limit (%j) is omitted, not 0', async (blank) => {
+    let body: any;
+    api().post('/v2/agents/a/runs', (b) => ((body = b), true)).reply(200, accepted);
+    await appTester(send, bundle({ agent: 'a', prompt: 'p', spend_limit_usd: blank }));
+    expect(body).toEqual({ prompt: 'p', wait: false, admission: 'queue' });
+  });
+
+  it('refuses a spend limit that is not a number', async () => {
+    const err: any = await appTester(send, bundle({ agent: 'a', prompt: 'p', spend_limit_usd: 'lots' })).catch((e) => e);
+    expect(err.message).toContain('Spend Limit (USD) must be a number of 0 or more.');
   });
 
   it('requires a message', async () => {

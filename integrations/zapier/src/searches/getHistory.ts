@@ -1,19 +1,20 @@
 import { defineSearch, type Bundle, type ZObject } from 'zapier-platform-core';
-import { apiUrl, seg } from '../api';
+import { apiUrl, optionalNumber, seg } from '../api';
 import { historySample } from '../samples';
 import { flattenMessage } from '../shape';
 
 const MAX_LIMIT = 100;
+const DEFAULT_LIMIT = 20;
 
 /**
  * `GET /v2/agents/:idOrKey/history?before=latest&limit=N`: the agent's latest messages, oldest first, as one result with
  * a plain-text transcript, the last replies, and the messages as line items.
  */
-export async function getHistory(z: ZObject, bundle: Bundle<{ agent: string; limit?: number | string }>) {
+export async function getHistory(z: ZObject, bundle: Bundle<{ agent: string; limit?: number | string | null }>) {
   const agent = String(bundle.inputData.agent ?? '').trim();
   if (!agent) throw new z.errors.Error('Agent is required.', 'invalid_request', 400);
-  const raw = Number(bundle.inputData.limit ?? 20);
-  const limit = Number.isFinite(raw) ? Math.min(MAX_LIMIT, Math.max(1, Math.floor(raw))) : 20;
+  const raw = optionalNumber(bundle.inputData.limit) ?? DEFAULT_LIMIT;
+  const limit = Number.isFinite(raw) ? Math.min(MAX_LIMIT, Math.max(1, Math.floor(raw))) : DEFAULT_LIMIT;
   const response = await z.request({
     url: apiUrl(`/v2/agents/${seg(agent, 'Agent')}/history`),
     method: 'GET',

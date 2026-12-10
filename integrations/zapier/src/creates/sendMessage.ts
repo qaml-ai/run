@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { defineCreate, type Bundle, type ZObject } from 'zapier-platform-core';
-import { apiUrl, seg } from '../api';
+import { apiUrl, optionalSpendLimit, seg } from '../api';
 import { sendMessageSample } from '../samples';
 import { iso } from '../shape';
 
@@ -8,7 +8,7 @@ type Input = {
   agent: string;
   prompt: string;
   idempotency_key?: string;
-  spend_limit_usd?: number | string;
+  spend_limit_usd?: number | string | null;
 };
 
 /**
@@ -32,13 +32,9 @@ export async function sendMessage(z: ZObject, bundle: Bundle<Input>) {
   const body: Record<string, unknown> = { prompt, wait: false, admission: 'queue' };
   const key = idempotencyKeyFor(bundle);
   if (key) body.idempotencyKey = key;
-  const limit = bundle.inputData.spend_limit_usd;
-  if (limit !== undefined && limit !== '') {
-    const value = Number(limit);
-    if (!Number.isFinite(value) || value < 0) {
-      throw new z.errors.Error('Spend Limit (USD) must be a number of 0 or more.', 'invalid_request', 400);
-    }
-    body.spendLimitUsd = value;
+  const limit = optionalSpendLimit(bundle.inputData.spend_limit_usd);
+  if (limit !== undefined) {
+    body.spendLimitUsd = limit;
     body.whileRunning = 'queue';
   }
   const response = await z.request({

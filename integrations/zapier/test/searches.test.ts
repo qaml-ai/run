@@ -157,6 +157,12 @@ describe('Get Agent History', () => {
     expect(out.messages[1]).toEqual({ seq: 12, run_id: 'run_5b7a90de', role: 'assistant', text: null, tool_name: 'web_search', created_at: '2025-12-09T18:04:59.000Z' });
   });
 
+  it.each([undefined, null, '', '  '])('defaults an empty limit (%j) to 20', async (blank) => {
+    api().get('/v2/agents/a/history').query({ before: 'latest', limit: '20' }).reply(200, { messages: [], compaction: null, nextAfter: 0 });
+    const [out]: any = await appTester(perform, bundle({ agent: 'a', limit: blank }));
+    expect(out.message_count).toBe(0);
+  });
+
   it('clamps the limit to 100', async () => {
     api().get('/v2/agents/a/history').query({ before: 'latest', limit: '100' }).reply(200, { messages: [], compaction: null, nextAfter: 0 });
     const [out]: any = await appTester(perform, bundle({ agent: 'a', limit: '5000' }));

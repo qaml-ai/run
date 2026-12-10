@@ -40,6 +40,27 @@ export function redact(text: string, apiKey?: string): string {
   return withoutKey.replace(KEY_PATTERN, '[redacted]');
 }
 
+/**
+ * A number from an optional mapped field: `undefined` when the field is missing, null or only whitespace (never 0,
+ * which as a spend limit would stop the run before the model is called).
+ */
+export function optionalNumber(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'number') return value;
+  const text = String(value).trim();
+  return text === '' ? undefined : Number(text);
+}
+
+/** A spend limit from an optional field, refused unless it is a finite number of 0 or more. */
+export function optionalSpendLimit(value: unknown): number | undefined {
+  const limit = optionalNumber(value);
+  if (limit === undefined) return undefined;
+  if (!Number.isFinite(limit) || limit < 0) {
+    throw new errors.Error('Spend Limit (USD) must be a number of 0 or more.', 'invalid_request', 400);
+  }
+  return limit;
+}
+
 /** Adds `Authorization: Bearer <key>` to every request. */
 export function includeApiKey<T extends HttpRequestOptions>(request: T, z: ZObject, bundle: Bundle): T {
   const key = String(bundle.authData?.apiKey ?? '').trim();

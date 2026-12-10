@@ -1,5 +1,5 @@
 import { defineCreate, type Bundle, type ZObject } from 'zapier-platform-core';
-import { apiUrl, seg } from '../api';
+import { apiUrl, optionalSpendLimit, seg } from '../api';
 import { upsertedAgentSample } from '../samples';
 import { flattenUpsertedAgent, type FlatUpsertedAgent } from '../shape';
 
@@ -20,7 +20,7 @@ type Input = {
   model?: string;
   definition?: string;
   builtins?: string[];
-  spend_limit_usd?: number | string;
+  spend_limit_usd?: number | string | null;
 };
 
 /** `PUT /v2/agents/:key`: creates the agent, or updates the fields given on the one with that key. */
@@ -34,13 +34,8 @@ export async function upsertAgent(z: ZObject, bundle: Bundle<Input>): Promise<Fl
   if (input.definition?.trim()) body.definition = input.definition.trim();
   const builtins = (input.builtins ?? []).map((b) => String(b).trim()).filter(Boolean);
   if (builtins.length) body.builtins = builtins;
-  if (input.spend_limit_usd !== undefined && input.spend_limit_usd !== '') {
-    const limit = Number(input.spend_limit_usd);
-    if (!Number.isFinite(limit) || limit < 0) {
-      throw new z.errors.Error('Spend Limit (USD) must be a number of 0 or more.', 'invalid_request', 400);
-    }
-    body.spendLimitUsd = limit;
-  }
+  const limit = optionalSpendLimit(input.spend_limit_usd);
+  if (limit !== undefined) body.spendLimitUsd = limit;
   const response = await z.request({ url: apiUrl(`/v2/agents/${seg(key, 'Agent Key')}`), method: 'PUT', body });
   const out = response.data as Record<string, unknown>;
   return flattenUpsertedAgent({ key, ...out });
