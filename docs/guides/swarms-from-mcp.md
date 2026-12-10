@@ -75,7 +75,7 @@ When a swarm is done:
   run handle it returns the run's result.
 - `task_item { taskId, index }`: one item, bounded to 40 KB of JSON (`taskId`, `index`, and `status` first; `text`,
   structured `output`, bounded `filesChanged` + counts, `branch`, `usage`, `costUsd`, `error`, and the worker's
-  `agentKey` and `runId`). Shortened fields are named in `truncated` with the REST endpoint for the full item.
+  `agentKey` and `runId`). Shortened fields are named in `truncated` (the REST endpoint returns `text` and `output` whole; `filesChanged` is bounded to 50 non-cache paths there too).
 
 ## Stopping work
 

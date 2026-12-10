@@ -32,9 +32,8 @@ const {
   resolveWaitMs, runTaskId, stillRunningFields, waitSecondsSchema,
 } = await import("../worker/src/run-poll.ts");
 const {
-  MAX_FILES_CHANGED_LISTED, WORKSPACE_NOISE_DIRS, boundFilesChanged, boundRunFilesChanged, isNoisePath,
+  MAX_FILES_CHANGED_LISTED, boundFilesChanged, isNoisePath,
 } = await import("../worker/src/lib/files-changed.ts");
-const { ARTIFACT_NOISE_DIRS } = await import("../worker/src/lib/run-artifacts.ts");
 const { publicRunRecord } = await import("../worker/src/lib/redact.ts");
 const { followAgentRun, followAndSummarizeRun } = await import("../worker/src/hosted-mcp.ts");
 
@@ -392,17 +391,16 @@ describe("bounded run replies (task_status, get_run, REST run reads)", () => {
   const bytes = (text: string) => new TextEncoder().encode(text).byteLength;
 
   it("noise directories are left out of the list but counted", () => {
-    assert.deepEqual(ARTIFACT_NOISE_DIRS, WORKSPACE_NOISE_DIRS);
     for (const p of [
       "app/node_modules/x/index.js", "repo/.git/HEAD", ".cache/pip/x", ".npm/_cacache/x", ".pnpm-store/v3/x",
       ".pnpm/pkg@1.0/x", ".local/share/pnpm/store/v10/files/00/x", ".local/state/pnpm/x", ".local/share/uv/python/x",
       "pkg/__pycache__/a.pyc", ".venv/lib/python3.12/site-packages/x.py", "/home/user/.yarn/cache/x.zip",
-      ".yarn/unplugged/pkg/index.js", ".cargo/registry/x", "go/pkg/mod/x", ".bun/install/cache/x", ".bun/cache/x",
+      ".yarn/berry/x", ".yarn/unplugged/pkg/index.js", ".cargo/registry/x", "go/pkg/mod/x", ".bun/install/cache/x", ".bun/cache/x",
       ".nuget/packages/x", ".pub-cache/hosted/x", "./app/node_modules/y",
     ]) assert.equal(isNoisePath(p), true, p);
     for (const p of [
       "src/index.ts", "pnpm/notes.md", "src/cache/lru.ts", "docs/.gitignore", "share/pnpm/x", "mod/go.mod",
-      ".yarnrc.yml", ".npmrc", ".bunfig.toml",
+      ".yarnrc.yml", ".yarn/releases/yarn-4.cjs", ".yarn/patches/x.patch", ".npmrc", ".bunfig.toml",
     ]) {
       assert.equal(isNoisePath(p), false, p);
     }
@@ -575,12 +573,10 @@ describe("bounded run replies (task_status, get_run, REST run reads)", () => {
     const reply = boundRunReply(
       {
         taskId: "swarm:swm_1",
-        ...boundRunFilesChanged({
-          index: 3, status: "completed", metadata: null, agentId: "agt_3", agentKey: "w-3", runId: "run_3",
-          text: "x".repeat(80_000), output: { huge: "y".repeat(60_000) }, summary: "ok",
-          usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.01, vmMs: 0, agentMs: 5 },
-          costUsd: 0.01, branch: null, filesChanged: pnpmRunFiles(), error: null, startedAt: 1, endedAt: 2,
-        }),
+        index: 3, status: "completed", metadata: null, agentId: "agt_3", agentKey: "w-3", runId: "run_3",
+        text: "x".repeat(80_000), output: { huge: "y".repeat(60_000) }, summary: "ok",
+        usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.01, vmMs: 0, agentMs: 5 },
+        costUsd: 0.01, branch: null, ...boundFilesChanged(pnpmRunFiles()), error: null, startedAt: 1, endedAt: 2,
       },
       MAX_RUN_REPLY_BYTES,
       undefined,

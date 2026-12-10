@@ -1000,11 +1000,11 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   ```
   `filesChanged` is bounded on every read of a run (`GET`, cancel, answer, the run list and an agent's `lastRun`) and
   swarm item (`GET /v2/swarms/:id`, `GET /v2/swarms/:id/items/:index`, `task_item`): at most 50 paths in the order
-  written, leaving out paths in package-manager and tool caches (a `node_modules`, `.git`, `.cache`, `.npm`, `.yarn`,
+  written, leaving out paths in package-manager and tool caches (a `node_modules`, `.git`, `.cache`, `.npm`,
   `.pnpm-store`, `.pnpm`, `__pycache__`, `.venv`, `site-packages`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`,
   `.tox`, `.gradle`, `.m2`, `.rustup`, `.nuget`, or `.pub-cache` directory, or `.local/share/pnpm`,
-  `.local/state/pnpm`, `.local/share/uv`, `.cargo/registry`, `.cargo/git`, `go/pkg/mod`, `.bun/install/cache`,
-  `.bun/cache`).
+  `.local/state/pnpm`, `.local/share/uv`, `.yarn/cache`, `.yarn/berry`, `.yarn/unplugged`, `.cargo/registry`,
+  `.cargo/git`, `go/pkg/mod`, `.bun/install/cache`, `.bun/cache`).
   `filesChangedCount` counts every path the run changed, `filesChangedHidden` those left out as caches, and
   `filesChangedTruncated` is `true` when more paths outside caches changed than are listed. The run's changes
   themselves are all in the agent's workspace (repository files, `git status`). Why: one `pnpm install` writes
@@ -1043,8 +1043,7 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   baseCommit, head, commits, uncommitted?, filesChanged?, filesCount?, filesTruncated?, noiseFilesExcluded?, diff | patch,
   offset, bytes, truncated, nextOffset? }`; the file fields come with the first page only (`offset` 0), and later
   pages skip the file walk. `filesChanged` is `{ status, path, from? }` (git's status letter, or `?` for an untracked
-  file), at most 200; `node_modules`, `.pnpm-store`, `.local/share/pnpm`,
-  `.yarn/cache`, `.npm`, `.cache`, `.venv` and `__pycache__` at any depth are left out of the list and the content and
+  file), at most 200; the same package-manager and tool caches as a run's `filesChanged` (see above) at any depth are left out of the list and the content and
   counted in `noiseFilesExcluded`. The content is paged by UTF-8 bytes: `limit` defaults to 48,000 (4 to 200,000);
   while `truncated`, request `offset=<nextOffset>` and append, and the pages join to exactly the whole artifact (pages
   end on a character boundary). This is the working copy as it is now: a later run on the agent changes it (compare

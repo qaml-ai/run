@@ -22,7 +22,7 @@ export const MAX_FILES_CHANGED_LISTED = 50;
  * as a segment is not listed (it is still counted). Written by installs, builds and git, never by hand.
  */
 export const NOISE_SEGMENTS: readonly string[] = [
-  "node_modules", ".git", ".cache", ".npm", ".yarn", ".pnpm-store", ".pnpm", "__pycache__", ".venv",
+  "node_modules", ".git", ".cache", ".npm", ".pnpm-store", ".pnpm", "__pycache__", ".venv",
   "site-packages", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".gradle", ".m2", ".rustup",
   ".nuget", ".pub-cache",
 ];
@@ -30,6 +30,7 @@ const NOISE_SEGMENT_SET = new Set(NOISE_SEGMENTS);
 /** Multi-segment cache directories (a lone `pnpm`, `cache` or `mod` directory may be real work). */
 export const NOISE_SEQUENCES: readonly string[] = [
   ".local/share/pnpm", ".local/state/pnpm", ".local/share/uv",
+  ".yarn/cache", ".yarn/berry", ".yarn/unplugged",
   ".cargo/registry", ".cargo/git", "go/pkg/mod",
   ".bun/install/cache", ".bun/cache",
 ];

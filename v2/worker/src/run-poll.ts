@@ -265,7 +265,7 @@ const MIN_KEPT_TEXT = 200;
  */
 const RUN_REPLY_HEAD = [
   "taskId", "index", "status", "cursor", "moreEvents", "nextPollSeconds", "agentId", "agentKey", "runId", "usage",
-  "costUsd", "branch", "filesChangedCount", "filesChangedHidden", "filesChangedTruncated", "truncated", "hint", "note", "error",
+  "filesChangedCount", "filesChangedHidden", "filesChangedTruncated", "truncated", "hint", "note", "error",
 ];
 /** Where a trimmed field can be read in full. */
 export const RUN_REPLY_REST: Record<string, string> = {

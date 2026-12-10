@@ -14,7 +14,6 @@ import {
   FAN_OUT_DEFAULT_BUDGET_USD, FAN_OUT_DEFAULT_CONCURRENCY, FAN_OUT_DEFAULT_PRESET, FAN_OUT_MAX_BUDGET_USD, FAN_OUT_MAX_ITEMS,
   FAN_OUT_PRESETS, fanOutSwarmInput, ITEM_PLACEHOLDER,
 } from "./lib/fan-out.ts";
-import { boundRunFilesChanged } from "./lib/files-changed.ts";
 import { normalizeTaskNotify } from "./lib/task-notify.ts";
 import { DeadlineError, withTimeout } from "./lib/reliable.ts";
 import { boundRunReply, MAX_RUN_REPLY_BYTES, MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs, RUN_REPLY_REST, waitSecondsSchema } from "./run-poll.ts";
@@ -251,10 +250,17 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       const item = await callSwarmRpc("getSwarmItem", () => stub.getSwarmItem(tenantId, index));
       const itemRest = `GET /v2/swarms/${handle.swarmId}/items/${index} returns the full item`;
       return boundRunReply(
-        { taskId: taskId.trim(), ...boundRunFilesChanged(item) },
+        { taskId: taskId.trim(), ...item },
         MAX_RUN_REPLY_BYTES,
         undefined,
-        { ...RUN_REPLY_REST, text: itemRest, output: itemRest, metadata: itemRest, summary: itemRest, filesChanged: `${itemRest} (counts above include caches)` },
+        {
+          ...RUN_REPLY_REST,
+          text: itemRest,
+          output: itemRest,
+          metadata: itemRest,
+          summary: itemRest,
+          filesChanged: "at most 50 paths are listed anywhere; filesChangedCount and filesChangedHidden count the rest",
+        },
       );
     },
     { scope: "agent:read" });
