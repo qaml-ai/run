@@ -37,19 +37,31 @@ const OTHER_EVENTS: Record<string, string> = {
   "run.resumed": "Run resumed",
 };
 
+/** Opt-in repository events: not included in `*`, so endpoints must list them explicitly. */
+const OPT_IN_EVENTS = [
+  { type: "repo.checkpoint", label: "Repo checkpoint" },
+  { type: "repo.forked", label: "Repo forked" },
+  { type: "repo.restored", label: "Repo restored" },
+] as const;
+
 /** "run.completed" and "run_completed" are the same event to the API. */
 const normalize = (type: string) => type.replace(/^agent\./, "").replaceAll(".", "_");
 
 function eventLabel(type: string) {
   if (type === "*") return "All events";
-  const known = [...EVENTS, ...Object.entries(OTHER_EVENTS).map(([t, label]) => ({ type: t, label }))]
-    .find(event => normalize(event.type) === normalize(type));
+  const known = [
+    ...EVENTS,
+    ...OPT_IN_EVENTS,
+    ...Object.entries(OTHER_EVENTS).map(([t, label]) => ({ type: t, label })),
+  ].find(event => normalize(event.type) === normalize(type));
   return known?.label ?? type;
 }
 
 const eventsText = (events: string[] | undefined) => {
   const list = events?.length ? events : ["*"];
-  return list.includes("*") ? "All events" : list.map(eventLabel).join(", ");
+  if (!list.includes("*")) return list.map(eventLabel).join(", ");
+  const extras = list.filter(type => type !== "*").map(eventLabel);
+  return extras.length ? ["All events", ...extras].join(", ") : "All events";
 };
 
 /**
@@ -144,6 +156,7 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
   const [url, setUrl] = useState("");
   const [all, setAll] = useState(true);
   const [events, setEvents] = useState<string[]>([]);
+  const [optInEvents, setOptInEvents] = useState<string[]>([]);
   const [ownSecret, setOwnSecret] = useState("");
   const [checked, setChecked] = useState(false);
   // `secret` is missing when POST /v2/webhooks returned a webhook that already existed (200): same URL and events.
@@ -152,8 +165,10 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
   const [error, setError] = useState<string>();
 
   const urlError = !/^https?:\/\/\S+$/i.test(url.trim()) ? "Use a URL that starts with https://." : undefined;
-  const eventsError = !all && events.length === 0 ? "Pick at least one event." : undefined;
-  const chosen = all ? ["*"] : EVENTS.map(e => e.type).filter(type => events.includes(type));
+  const selectedRun = EVENTS.map(e => e.type).filter(type => events.includes(type));
+  const selectedOptIn = OPT_IN_EVENTS.map(e => e.type).filter(type => optInEvents.includes(type));
+  const eventsError = !all && selectedRun.length === 0 && selectedOptIn.length === 0 ? "Pick at least one event." : undefined;
+  const chosen = all ? ["*", ...selectedOptIn] : [...selectedRun, ...selectedOptIn];
   const sameUrl = url.trim() ? (existing ?? []).filter(hook => hook.url === url.trim()) : [];
   // The API returns an enabled webhook with the same URL and events instead of adding one (POST /v2/webhooks is idempotent).
   const sameWebhook = sameUrl.some(hook => hook.enabled && sameEvents(hook.events, chosen));
@@ -261,10 +276,25 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
                     </span>
                   </label>
                 ))}
+                {OPT_IN_EVENTS.map(entry => (
+                  <label
+                    key={entry.type}
+                    className="hover:bg-muted/60 flex cursor-pointer items-center gap-3 px-3 py-2.5 text-[13px]/5 transition-colors"
+                  >
+                    <Checkbox
+                      checked={optInEvents.includes(entry.type)}
+                      onCheckedChange={on => setOptInEvents(current => (on ? [...current, entry.type] : current.filter(type => type !== entry.type)))}
+                    />
+                    <span className="flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-3">
+                      <span>{entry.label}</span>
+                      <code className="text-muted-foreground font-mono text-xs">{entry.type}</code>
+                    </span>
+                  </label>
+                ))}
               </div>
               {checked && eventsError
                 ? <p role="alert" className="text-destructive text-xs/4">{eventsError}</p>
-                : <p className="text-muted-foreground text-xs/4">All events also covers runs that start or are stopped.</p>}
+                : <p className="text-muted-foreground text-xs/4">All events also covers runs that start or are stopped. Repository events are opt-in and not included in All events.</p>}
             </div>
             <Advanced contents="signing secret">
               <div className="grid gap-2">

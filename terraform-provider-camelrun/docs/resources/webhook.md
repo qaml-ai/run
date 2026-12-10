@@ -45,7 +45,7 @@ variable "webhook_secret" {
 > **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
 
 - `enabled` (Boolean) `false` pauses deliveries (default true).
-- `events` (List of String) Event types it gets; left out, every type except opt-in ones (`*`). `usage.tool_recorded` is opt-in.
+- `events` (List of String) Event types it gets; left out, every type except opt-in ones (`*`). `usage.tool_recorded`, `repo.checkpoint`, `repo.forked` and `repo.restored` are opt-in.
 - `secret_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only. The signing secret (a `whsec_` secret's base64 is decoded as the key). Never stored in state. Left out, camelRun generates one and returns it once, in `signing_secret`.
 - `secret_wo_version` (Number) Change it to replace the webhook with one signed by the current `secret_wo`.
 

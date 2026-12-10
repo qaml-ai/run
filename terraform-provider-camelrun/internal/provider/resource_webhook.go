@@ -42,7 +42,7 @@ func webhookSchema() schema.Schema {
 			},
 			"url": schema.StringAttribute{MarkdownDescription: "The https URL events are POSTed to.", Required: true},
 			"events": schema.ListAttribute{
-				MarkdownDescription: "Event types it gets; left out, every type except opt-in ones (`*`). `usage.tool_recorded` is opt-in.",
+				MarkdownDescription: "Event types it gets; left out, every type except opt-in ones (`*`). `usage.tool_recorded`, `repo.checkpoint`, `repo.forked` and `repo.restored` are opt-in.",
 				ElementType:         types.StringType, Optional: true, Computed: true,
 				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
