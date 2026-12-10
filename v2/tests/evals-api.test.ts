@@ -375,6 +375,38 @@ describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
     assert.ok(run.spend.totalUsd < 0.5 * 2 + 1e-9, "a runaway stops at 2x at most");
   });
 
+  it("keeps finished judgements and judge spend when a run is cancelled while its judges run", async () => {
+    // Every model call (trial and judge) costs $0.01 and takes 2 s; one judge runs at a time.
+    assert.equal((await api("PUT", "/v2/evals/sets/judged-slow", {
+      cases: [{
+        id: "j",
+        input: { prompt: `[DELAY:2000] [COST:0.01] ${VERDICT}` },
+        graders: [{ type: "llm", rubric: "Approves the refund.", judge: { model: "mock/echo" } }],
+      }],
+    })).status, 201);
+    const started = await api("POST", "/v2/evals/runs", {
+      evalSet: "judged-slow", trials: 3, maxConcurrency: 1, budget: { maxSpendUsd: 1 },
+      variants: [{ name: "only", config: { model: "mock/echo", builtins: [] } }],
+    });
+    assert.equal(started.status, 202, started.text);
+    const id = started.body.id;
+    // Trials are graded (rows appear) right before the judges start; give the first judge time to finish.
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      const r = await api("GET", `/v2/evals/runs/${id}`);
+      if (r.body.results?.length === 3) break;
+      await new Promise((res) => setTimeout(res, 200));
+    }
+    await new Promise((res) => setTimeout(res, 3_000));
+    assert.equal((await api("POST", `/v2/evals/runs/${id}/cancel`)).status, 200);
+    const run = await waitForRun(id);
+    assert.equal(run.status, "cancelled", JSON.stringify(run).slice(0, 2000));
+    const judged = run.results.flatMap((r: Json) => r.graders.filter((g: Json) => g.type === "llm"));
+    assert.equal(judged.length, 3, "every trial reports its judge");
+    assert.ok(judged.some((g: Json) => g.status === "pass" && g.score === 0.8), `a judge that finished before the cancel keeps its verdict: ${JSON.stringify(judged)}`);
+    assert.ok(run.spend.judgeUsd > 0, `judge spend is counted: ${JSON.stringify(run.spend)}`);
+  });
+
   it("cancels a run; finished trials are kept", async () => {
     // Each trial holds its model answer for 2 s, so the run is still going when the cancel arrives.
     assert.equal((await api("PUT", "/v2/evals/sets/slow", {

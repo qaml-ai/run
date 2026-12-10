@@ -27,9 +27,10 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type RunRecord } from "../types.ts";
 import { compareVariants, summarizeVariant } from "./aggregate.ts";
 import { combineCase, effectiveGraders, gradeDeterministic, graderError, judgeResult } from "./graders.ts";
-import { buildJudgeItems, chunkJudgeItems, judgeKey, judgeMetadataOf, type PendingJudgeRow } from "./judging.ts";
+import { buildJudgeItems, chunkJudgeItems, judgeKey, judgeMetadataOf, planJudges, type PendingJudgeRow } from "./judging.ts";
 import {
   EVAL_DEFAULT_TRIAL_TIMEOUT_S,
+  EVAL_JUDGE_MAX_ANSWER_CHARS,
   EVAL_MAX_KEPT_VERSIONS,
   EVAL_MAX_RETAINED_RUNS,
   EVAL_MAX_SETS,
@@ -100,6 +101,7 @@ type RunRow = {
   trial_timeout_s: number;
   variants_json: string;
   judge_swarms_json: string | null;
+  judge_chunks: number | null;
   agent_spend_usd: number;
   judge_spend_usd: number;
   budget_hit: number;
@@ -172,6 +174,7 @@ function ensureEvalSql(t: Agent): void {
       trial_timeout_s INTEGER NOT NULL DEFAULT ${EVAL_DEFAULT_TRIAL_TIMEOUT_S},
       variants_json TEXT NOT NULL,
       judge_swarms_json TEXT,
+      judge_chunks INTEGER,
       agent_spend_usd REAL NOT NULL DEFAULT 0,
       judge_spend_usd REAL NOT NULL DEFAULT 0,
       budget_hit INTEGER NOT NULL DEFAULT 0,
@@ -502,6 +505,7 @@ function failRun(t: Agent, runId: string, error: { code: string; message: string
   t.ctx.storage.sql.exec(
     `UPDATE eval_runs SET status = 'failed', phase = 'done', error_json = ?2, ended_at = ?3 WHERE id = ?1 AND phase != 'done'`,
     runId, JSON.stringify(error), Date.now());
+  t.ctx.storage.sql.exec(`UPDATE eval_results SET answer_text = NULL WHERE run_id = ?1 AND answer_text IS NOT NULL`, runId);
 }
 
 export async function runEvalTickAlarm(t: Agent): Promise<AlarmJobOutcome> {
@@ -576,6 +580,7 @@ async function advanceRun(t: Agent, row: RunRow): Promise<void> {
     const fresh = readRun(t, row.id)!;
     if (fresh.phase !== "judging") return;
     const ids = parse<string[]>(fresh.judge_swarms_json) ?? [];
+    if (fresh.cancelled_at === null && fresh.judge_chunks !== null && ids.length < fresh.judge_chunks) return;
     const summaries: SwarmSummary[] = [];
     for (const id of ids) summaries.push(await swarmSummary(t, row.tenant_id, id));
     t.ctx.storage.sql.exec(`UPDATE eval_runs SET judge_spend_usd = ?2 WHERE id = ?1`, row.id, summaries.reduce((s, x) => s + (x.costUsd || 0), 0));
@@ -630,7 +635,7 @@ async function gradeTrials(t: Agent, row: RunRow, variants: StoredVariant[]): Pr
              run_ref_json, error_json, pending_json, answer_text) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
           row.id, v.name, caseId, trial, status, score, JSON.stringify(graders), excerpt, JSON.stringify(metrics),
           runRef ? JSON.stringify(runRef) : null, error ? JSON.stringify(error) : null,
-          pending ? JSON.stringify(pending) : null, pending ? (item.text ?? "") : null);
+          pending ? JSON.stringify(pending) : null, pending ? (item.text ?? "").slice(0, EVAL_JUDGE_MAX_ANSWER_CHARS) : null);
 
       if (item.status !== "completed") {
         const skipped = item.status === "skipped" || item.status === "cancelled" || item.status === "pending";
@@ -664,12 +669,27 @@ async function gradeTrials(t: Agent, row: RunRow, variants: StoredVariant[]): Pr
   sql.exec(`UPDATE eval_runs SET phase = 'judging' WHERE id = ?1 AND phase = 'trials'`, row.id);
 }
 
-function pendingRows(t: Agent, runId: string): PendingJudgeRow[] {
-  return t.ctx.storage.sql.exec<{ variant: string; case_id: string; trial: number; pending_json: string; answer_text: string | null }>(
-    `SELECT variant, case_id, trial, pending_json, answer_text FROM eval_results WHERE run_id = ?1 AND pending_json IS NOT NULL`, runId,
-  ).toArray().map((r) => ({
-    variant: r.variant, caseId: r.case_id, trial: r.trial, graderIds: JSON.parse(r.pending_json) as string[], answer: r.answer_text ?? "",
-  }));
+/** The pending judges' trials and grader ids, without their answers. */
+function pendingKeys(t: Agent, runId: string): Array<Omit<PendingJudgeRow, "answer">> {
+  return t.ctx.storage.sql.exec<{ variant: string; case_id: string; trial: number; pending_json: string }>(
+    `SELECT variant, case_id, trial, pending_json FROM eval_results WHERE run_id = ?1 AND pending_json IS NOT NULL`, runId,
+  ).toArray().map((r) => ({ variant: r.variant, caseId: r.case_id, trial: r.trial, graderIds: JSON.parse(r.pending_json) as string[] }));
+}
+
+/** The pending rows (with answers) of just the trials one judge chunk covers. */
+function pendingRowsFor(t: Agent, runId: string, trials: Array<{ variant: string; caseId: string; trial: number }>): PendingJudgeRow[] {
+  const seen = new Set<string>();
+  const out: PendingJudgeRow[] = [];
+  for (const k of trials) {
+    const id = JSON.stringify([k.variant, k.caseId, k.trial]);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const r = t.ctx.storage.sql.exec<{ pending_json: string | null; answer_text: string | null }>(
+      `SELECT pending_json, answer_text FROM eval_results WHERE run_id = ?1 AND variant = ?2 AND case_id = ?3 AND trial = ?4`,
+      runId, k.variant, k.caseId, k.trial).toArray()[0];
+    if (r?.pending_json) out.push({ ...k, graderIds: JSON.parse(r.pending_json) as string[], answer: r.answer_text ?? "" });
+  }
+  return out;
 }
 
 /**
@@ -679,28 +699,35 @@ function pendingRows(t: Agent, runId: string): PendingJudgeRow[] {
 async function startJudges(t: Agent, row: RunRow): Promise<void> {
   const fresh = readRun(t, row.id)!;
   if (fresh.phase !== "judging") return;
+  const existing = parse<string[]>(fresh.judge_swarms_json) ?? [];
+  // Judges already started: the tick polls them, keeping their verdicts and spend (also after a cancel).
+  if (existing.length > 0 && fresh.cancelled_at !== null) return;
+  if (fresh.judge_chunks !== null && existing.length >= fresh.judge_chunks) return;
   const set = getEvalSet(t, row.set_slug, row.set_version, { includeDeleted: true });
   if (!set) throw apiError("eval_set_not_found", `Eval set '${row.set_slug}' version ${row.set_version} is gone`);
-  const items = buildJudgeItems(set, pendingRows(t, row.id));
+  const plan = planJudges(set, pendingKeys(t, row.id));
   const budget = fresh.max_spend_usd - fresh.agent_spend_usd;
-  if (items.length === 0 || fresh.cancelled_at !== null || budget <= 0) {
+  if (existing.length === 0 && (plan.length === 0 || fresh.cancelled_at !== null || budget <= 0)) {
     const reason = fresh.cancelled_at !== null ? "The run was cancelled before the judge ran" : "The run's budget was spent before the judge ran";
-    if (items.length > 0 && fresh.cancelled_at === null) t.ctx.storage.sql.exec(`UPDATE eval_runs SET budget_hit = 1 WHERE id = ?1`, row.id);
+    if (plan.length > 0 && fresh.cancelled_at === null) t.ctx.storage.sql.exec(`UPDATE eval_runs SET budget_hit = 1 WHERE id = ?1`, row.id);
     applyJudgements(t, row, [], reason);
     finalizeRun(t, row.id);
     return;
   }
-  const chunks = chunkJudgeItems(items);
-  const existing = parse<string[]>(fresh.judge_swarms_json) ?? [];
-  if (existing.length === chunks.length) return;
+  const chunks = chunkJudgeItems(plan);
+  t.ctx.storage.sql.exec(`UPDATE eval_runs SET judge_chunks = ?2 WHERE id = ?1`, row.id, chunks.length);
   const tenant = getTenantStub(t.env, row.tenant_id);
   const perChunk = budget / chunks.length;
   const concurrency = Math.max(1, Math.floor(fresh.max_concurrency / chunks.length));
   const ids = [...existing];
   for (let i = existing.length; i < chunks.length; i++) {
+    if (readRun(t, row.id)?.cancelled_at != null) break;
+    // Only this chunk's answers are read: at most `EVAL_JUDGE_CHUNK_ITEMS` prompts are in memory at once.
+    const keys = new Set(chunks[i]!.map(judgeKey));
+    const items = buildJudgeItems(set, pendingRowsFor(t, row.id, chunks[i]!)).filter((it) => keys.has(judgeKey(it.metadata)));
     const idempotencyKey = `eval:${row.id}:judges:${i}`;
     const input: SwarmCreateInput = {
-      items: chunks[i]!,
+      items,
       concurrency,
       spendLimitUsd: perChunk,
       itemSpendLimitUsd: perChunk,
@@ -710,7 +737,7 @@ async function startJudges(t: Agent, row: RunRow): Promise<void> {
     };
     // Validated before the index row is written, so a refusal never leaves a phantom swarm behind.
     validateSwarmCreateInput(t.env, input);
-    const { entry } = await tenant.registerSwarm({ id: `swm_${(await sha256Hex(idempotencyKey)).slice(0, 16)}`, idempotencyKey, totalItems: chunks[i]!.length });
+    const { entry } = await tenant.registerSwarm({ id: `swm_${(await sha256Hex(idempotencyKey)).slice(0, 16)}`, idempotencyKey, totalItems: items.length });
     await swarmStub(t, row.tenant_id, entry.id).startSwarm({ swarmId: entry.id, tenantId: row.tenant_id, input });
     ids.push(entry.id);
     t.ctx.storage.sql.exec(`UPDATE eval_runs SET judge_swarms_json = ?2 WHERE id = ?1`, row.id, JSON.stringify(ids));
@@ -727,7 +754,7 @@ function applyJudgements(t: Agent, row: RunRow, judgeItems: SwarmItemRecord[], m
   const set = getEvalSet(t, row.set_slug, row.set_version, { includeDeleted: true });
   const cases = new Map<string, EvalCase>((set?.cases ?? []).map((c) => [c.id, c]));
   const sql = t.ctx.storage.sql;
-  for (const p of pendingRows(t, row.id)) {
+  for (const p of pendingKeys(t, row.id)) {
     const c = cases.get(p.caseId);
     const specs = c && set ? effectiveGraders(set.defaults, c) : [];
     const r = sql.exec<{ graders_json: string }>(

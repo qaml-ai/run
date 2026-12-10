@@ -68,6 +68,30 @@ export function buildJudgeItems(set: Pick<EvalSet, "defaults" | "cases">, rows: 
   });
 }
 
+/**
+ * The pending judges' keys in the order `buildJudgeItems` gives them, without building prompts or reading answers:
+ * what a tick needs to plan and chunk the judges.
+ */
+export function planJudges(set: Pick<EvalSet, "defaults" | "cases">, rows: Array<Omit<PendingJudgeRow, "answer">>): JudgeMetadata[] {
+  const cases = new Map(set.cases.map((c) => [c.id, c]));
+  const out: JudgeMetadata[] = [];
+  for (const row of rows) {
+    const c = cases.get(row.caseId);
+    if (!c) continue;
+    const graders = effectiveGraders(set.defaults, c);
+    for (const graderId of row.graderIds) {
+      if (graders.some((g) => g.id === graderId && g.type === "llm")) {
+        out.push({ variant: row.variant, caseId: row.caseId, trial: row.trial, graderId });
+      }
+    }
+  }
+  return out.sort((a, b) => {
+    const x = judgeKey(a);
+    const y = judgeKey(b);
+    return x < y ? -1 : x > y ? 1 : 0;
+  });
+}
+
 /** Splits judge items into swarms of at most `size` items (each swarm's request stays far under the RPC limit). */
 export function chunkJudgeItems<T>(items: T[], size = EVAL_JUDGE_CHUNK_ITEMS): T[][] {
   const out: T[][] = [];
