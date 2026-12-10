@@ -57,8 +57,8 @@ fresh from the committed head. Details are in `v2/README.md` and
   `PR_SET_DUMPABLE=0`, so tenant code can't read its memory or `/proc` entries.
 - Its control API on `:8080` requires a daemon token.
 - Tenant commands run as root of their own user namespace with uids and gids
-  0-65535 (root inside maps to kernel uid/gid 1000 outside; 1-65535 map to
-  100001-165535, ids that own nothing outside), with no supplementary groups
+  0-4294867294 (root inside maps to kernel uid/gid 1000 outside; 1-4294867294
+  map to 100001-4294967294, ids that own nothing outside), with no supplementary groups
   and `no_new_privs` set before the command's first exec, so setuid binaries
   and file capabilities can't raise real privileges. The daemon's real uid 0 is
   not mapped.
@@ -78,8 +78,8 @@ nothing bounds its memory but the instance type (a runaway service can get the c
 VM: the next command boots a fresh one).
 
 **Root users (root-in-userns, always-on for Cloudflare sandboxes).** Every Cloudflare sandbox VM runs its commands as
-root of its own user namespace, with uids and gids 0-65535 (root inside is uid 1000 outside, matching workspace file
-ownership; 1-65535 are 100001-165535, ids that own nothing). The VM gets a root filesystem of its own: each top-level
+root of its own user namespace, with uids and gids 0-4294867294 (root inside is uid 1000 outside, matching workspace
+file ownership; 1-4294867294 are 100001-4294967294, ids that own nothing). The VM gets a root filesystem of its own: each top-level
 directory is an overlay over an idmapped, read-only clone of an allowlisted image directory (`/run` is new; `/tmp`
 overlays a non-idmapped read-only clone of the image's `/tmp`), so `useradd`, `apt-get install` and `chown` work and
 the image never changes. The daemon's uid 0 is not mapped, so the tenant's root cannot signal, trace or read the daemon,

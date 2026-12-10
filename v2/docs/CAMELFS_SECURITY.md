@@ -198,7 +198,7 @@ purpose; scope it, e.g. a fine-grained token on one repository).
 
 ## Root users (always-on for Cloudflare sandboxes)
 
-Every Cloudflare sandbox VM runs its commands as root of its own user namespace with uids and gids 0-65535:
+Every Cloudflare sandbox VM runs its commands as root of its own user namespace with uids and gids 0-4294867294:
 Terminal-Bench verifiers (rewardkit's `Worker` picks a random uid from 10000 up), `useradd`/`su`, `apt-get install`,
 Postgres and nginx dropping privileges all work out of the box. Code: `camelfsd/cmd/camelfs-cf-containerd/rootns.go`.
 Root-in-userns is the only sandbox mode in dedicated Cloudflare containers (`--container-process-scope`): there is no
@@ -216,7 +216,8 @@ supported); `max_user_namespaces` 24964; no `newuidmap` (not needed: the daemon 
 
 - **Identity.** The shell is the daemon binary re-executed (`__sandbox-init`, a static binary from the trusted image
   layer) with `CLONE_NEWUSER|CLONE_NEWNS`. The daemon writes the maps: inside 0 -> 1000 (the tenant's uid today, so the
-  workspace belongs to root inside), inside 1-65535 -> 100001-165535 (ids that own nothing in the container). The
+  workspace belongs to root inside), inside 1-4294867294 -> 100001-4294967294 (ids that own nothing in the
+  container; programs pick ids anywhere in Docker's 32-bit range, and an unmapped one is EINVAL). The
   daemon's uid and gid 0 are **not mapped**: inside they are the overflow id 65534. Supplementary groups are cleared
   before the first exec (the daemon's group 0 never reaches the tenant). `no_new_privs` stays set, so setuid binaries
   and file capabilities never raise privileges; root inside has every capability, but only in its own user namespace.
@@ -287,7 +288,7 @@ supported); `max_user_namespaces` 24964; no `newuidmap` (not needed: the daemon 
   apply to the container's network namespace (owned by the initial one), so the egress policy and the egress byte
   count are unchanged; `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_MKNOD` for devices, `CAP_SYS_TIME` have no effect.
 - **Kernel attack surface.** Unchanged: every tenant can already create user namespaces (`unshare -Urm` works for
-  uid 1000), and with them get the same namespaced capabilities. What is new is only that the daemon maps 65535 more
+  uid 1000), and with them get the same namespaced capabilities. What is new is only that the daemon maps the other
   ids, owning nothing, and builds overlays over the image for the VM.
 - **The platform's runtime state.** `/run` (crun's state, `cloudchamber.pid`, `/run/cloudchamber/{proc,sys}`) is not
   in the tenant's root at all. An image directory with another filesystem mounted over it is never cloned.
@@ -316,8 +317,10 @@ supported); `max_user_namespaces` 24964; no `newuidmap` (not needed: the daemon 
   (`identity.go`); both describe the tenant's own VM. Anything secret must stay out of the allowlisted directories.
 - A privileged service the tenant starts runs under the same rules.
 - **Resources (review I3).** Per-uid kernel limits (signal queues, mqueue, keys, inotify) now apply per uid across
-  65,536 uids, and the VM's layer shares the container's disk with the daemon's state. Both hit only the tenant's own
-  VM (one VM per container), as filling `/tmp` already could for uid 1000. A pids/memory cgroup for the tenant scope
+  the ~4.29 billion mapped uids (0-4294867294); since Linux 5.14 those counts are also charged up the user-namespace
+  hierarchy (`ucounts`), so they stay bounded by the tenant's own namespace, and what remains per uid (`user_struct`,
+  key quotas) is bounded by the VM's memory and pids. The VM's layer shares the container's disk with the daemon's
+  state. Both hit only the tenant's own VM (one VM per container), as filling `/tmp` already could for uid 1000. A pids/memory cgroup for the tenant scope
   and a quota for `sbx/upper` are follow-ups, not blockers. Not done: per-VM seccomp, a PID
 namespace (tenant processes see the daemon's PID, as today), environment builds as root (setup steps still run as
 uid 1000).
@@ -341,7 +344,7 @@ reading stored keys and emits no `ru;` prefix on new keys.
 
 **Tests.** `rootns_test.go` (as root; skipped elsewhere, required with `CAMELFS_REQUIRE_ROOT_USERS=1`): `useradd` and
 `su` to 10001, `chown` seen from both users and from the daemon (kernel uid 110001), a privilege-dropping child at uid
-43210 and a refused setuid outside the range, writes that never reach the image, the daemon's process, memory,
+43210, `chown` and setuid to 1000010000 and 4294867294 (kernel 1000110000 and 4294967294), EINVAL for 4294867295, writes that never reach the image, the daemon's process, memory,
 environment, root and data directory refused, sysrq, uevent_helper, `mknod`, unmounting or rebinding to uncover the
 masked paths, the process scope covering uid 10001, a locked read-only workspace, only allowlisted top-level
 directories and a fresh `/run` (root-only canaries in the container's `/run` and the data directory unreadable;

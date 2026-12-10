@@ -739,7 +739,7 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     policy 5 and daemon protocol 7, and is confirmed by the daemon; only the Cloudflare Containers backend links it (an
     external `CAMELFS_URL` backend answers `501 workspace_memory_dir_unsupported`).
   - `workspace: { rootUsers?: boolean }` (**deprecated, always-on** for Cloudflare sandboxes): every Cloudflare
-    sandbox VM runs its commands as root of its own user namespace with uids and gids 0-65535 (`useradd`, `su`,
+    sandbox VM runs its commands as root of its own user namespace with uids and gids 0-4294867294 (`useradd`, `su`,
     `chown` to any of those ids, `apt-get install`, and services that drop privileges such as Postgres and nginx all
     work). Changes outside `/workspace` (`/etc`, `/usr`, new top-level directories) last for the VM's life only;
     checkpoints keep content and the executable bit, never owners (a restored file belongs to root inside). The
