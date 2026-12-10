@@ -1,7 +1,7 @@
 // Tests for scripts/ci/lkgr.mjs against local git fixtures: a bare "origin" and a clone, as in CI.
 //   node --test scripts/ci/lkgr.test.mjs
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -250,22 +250,71 @@ describe("sampling and stalls", () => {
 });
 
 describe("failed-files reporter", () => {
-  test("names each test file with a failure, relative to the working directory", () => {
+  const reporter = fileURLToPath(new URL("./failed-files-reporter.mjs", import.meta.url));
+  // Runs node --test with the reporter in a fresh directory holding `files`; returns the run and LKGR_FAILED_FILES.
+  const runReporter = (files, args, env = {}) => {
     const dir = mkdtempSync(join(tmpdir(), "lkgr-reporter-"));
     roots.push(dir);
-    writeFileSync(join(dir, "pass.test.mjs"), 'import { test } from "node:test"; test("p", () => {});\n');
-    writeFileSync(join(dir, "fail.test.mjs"), 'import { test } from "node:test"; test("f", () => { throw new Error("x"); }); test("g", () => { throw new Error("y"); });\n');
-    const reporter = fileURLToPath(new URL("./failed-files-reporter.mjs", import.meta.url));
+    for (const [name, body] of Object.entries(files)) writeFileSync(join(dir, name), body);
     const out = join(dir, "failed.txt");
     writeFileSync(out, "");
-    try {
-      execFileSync(process.execPath, ["--test", "--test-reporter", reporter, "--test-reporter-destination", "stdout", "pass.test.mjs", "fail.test.mjs"], {
-        cwd: dir,
-        // Without NODE_TEST_CONTEXT (set for this file's own run) the child runs its reporters itself.
-        env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT")), LKGR_FAILED_FILES: out },
-        stdio: "ignore",
-      });
-    } catch {}
-    assert.equal(readFileSync(out, "utf8"), "fail.test.mjs\n");
+    const started = Date.now();
+    const run = spawnSync(process.execPath, ["--test", "--test-reporter", reporter, "--test-reporter-destination", "stdout", ...args], {
+      cwd: dir,
+      // Without NODE_TEST_CONTEXT (set for this file's own run) the child runs its reporters itself.
+      env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT")), LKGR_FAILED_FILES: out, ...env },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    return { run, failed: readFileSync(out, "utf8"), ms: Date.now() - started };
+  };
+  const pass = 'import { test } from "node:test"; test("p", () => {});\n';
+  // A blocked event loop (as a stuck synchronous call): no timer in the test's own process can fire.
+  const stuck = 'import { test } from "node:test"; test("s", () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6_000); });\n';
+  const helper = (body) => `import { test } from "node:test";\nexport function suite() { test("in helper", () => { ${body} }); }\n`;
+  const wrapper = 'import { suite } from "./suite-helper.mjs"; suite();\n';
+
+  test("names each test file with a failure, relative to the working directory; bad watchdog settings fall back", () => {
+    const { run, failed } = runReporter(
+      { "pass.test.mjs": pass, "fail.test.mjs": 'import { test } from "node:test"; test("f", () => { throw new Error("x"); }); test("g", () => { throw new Error("y"); });\n' },
+      ["pass.test.mjs", "fail.test.mjs"],
+      { TEST_FILE_WATCHDOG_S: "", TEST_FILE_WATCHDOG_WARN_S: "0" },
+    );
+    assert.equal(failed, "fail.test.mjs\n");
+    assert.doesNotMatch(run.stderr, /watchdog/);
+  });
+
+  test("a failure in a helper-backed suite names the .test file that ran it, not the helper", () => {
+    const { run, failed } = runReporter(
+      { "wrapper.test.mjs": wrapper, "suite-helper.mjs": helper('throw new Error("x");') },
+      ["--test-concurrency=1", "wrapper.test.mjs"],
+    );
+    assert.equal(run.status, 1, run.stderr);
+    assert.equal(failed, "wrapper.test.mjs\n");
+    assert.match(run.stdout, /▷ wrapper\.test\.mjs\n/);
+    assert.doesNotMatch(run.stdout, /▷ suite-helper/);
+  });
+
+  test("names a file that stops making progress, marks it failed and ends the run", () => {
+    const { run, failed, ms } = runReporter({ "pass.test.mjs": pass, "stuck.test.mjs": stuck }, ["--test-concurrency=1", "pass.test.mjs", "stuck.test.mjs"], {
+      TEST_FILE_WATCHDOG_S: "1",
+    });
+    assert.equal(run.status, 1, run.stderr);
+    assert.ok(ms < 5_000, `the watchdog ends the run before the stuck test would (${ms} ms)`);
+    assert.match(run.stdout, /▷ pass\.test\.mjs\n[\s\S]*▷ stuck\.test\.mjs\n/);
+    assert.match(run.stderr, /✖ watchdog: no test event for \d+ s while running stuck\.test\.mjs\n/);
+    assert.equal(failed, "stuck.test.mjs\n");
+  });
+
+  test("a file stuck inside a helper-backed suite is named by its .test file", () => {
+    const { run, failed } = runReporter(
+      { "wrapper.test.mjs": wrapper, "suite-helper.mjs": helper("Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6_000);") },
+      ["--test-concurrency=1", "wrapper.test.mjs"],
+      { TEST_FILE_WATCHDOG_S: "1" },
+    );
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stderr, /✖ watchdog: no test event for \d+ s while running wrapper\.test\.mjs\n/);
+    assert.doesNotMatch(run.stdout, /▷ suite-helper/);
+    assert.equal(failed, "wrapper.test.mjs\n");
   });
 });
