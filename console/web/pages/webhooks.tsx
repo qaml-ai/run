@@ -133,19 +133,30 @@ const PAYLOAD = `{
   "data": { "agentKey": "support-triage", "runId": "run_4b7e0a91", "text": "Refund issued for order 1042." }
 }`;
 
+/** Whether two event lists are the same set, as POST /v2/webhooks compares them ([] is every event, `*`). */
+function sameEvents(a: readonly string[] | null, b: readonly string[]): boolean {
+  if (!a) return false;
+  const key = (list: readonly string[]) => [...new Set(list.length ? list : ["*"])].sort().join("\n");
+  return key(a) === key(b);
+}
+
 function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webhook[]; onClose: () => void; onCreated: () => void }) {
   const [url, setUrl] = useState("");
   const [all, setAll] = useState(true);
   const [events, setEvents] = useState<string[]>([]);
   const [ownSecret, setOwnSecret] = useState("");
   const [checked, setChecked] = useState(false);
-  const [created, setCreated] = useState<Webhook & { secret: string }>();
+  // `secret` is missing when POST /v2/webhooks returned a webhook that already existed (200): same URL and events.
+  const [created, setCreated] = useState<Webhook & { secret?: string; existed: boolean }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
   const urlError = !/^https?:\/\/\S+$/i.test(url.trim()) ? "Use a URL that starts with https://." : undefined;
   const eventsError = !all && events.length === 0 ? "Pick at least one event." : undefined;
-  const duplicate = !!url.trim() && existing?.some(hook => hook.url === url.trim());
+  const chosen = all ? ["*"] : EVENTS.map(e => e.type).filter(type => events.includes(type));
+  const sameUrl = url.trim() ? (existing ?? []).filter(hook => hook.url === url.trim()) : [];
+  // The API returns an enabled webhook with the same URL and events instead of adding one (POST /v2/webhooks is idempotent).
+  const sameWebhook = sameUrl.some(hook => hook.enabled && sameEvents(hook.events, chosen));
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -157,15 +168,16 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
     setBusy(true);
     setError(undefined);
     try {
-      const hook = await api<Webhook & { secret: string }>("/v2/webhooks", {
+      const hook = await api<Webhook & { secret?: string }>("/v2/webhooks", {
         method: "POST",
         body: {
           url: url.trim(),
-          events: all ? ["*"] : EVENTS.map(e => e.type).filter(type => events.includes(type)),
+          events: chosen,
           ...(ownSecret.trim() ? { secret: ownSecret.trim() } : {}),
         },
       });
-      setCreated(hook);
+      // Decided now: onCreated reloads `existing`, which then lists a new webhook too.
+      setCreated({ ...hook, existed: !hook.secret || !!existing?.some(other => other.id === hook.id) });
       onCreated();
     } catch (caught) {
       setError((caught as Error).message);
@@ -177,7 +189,18 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
   return (
     <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
       <DialogContent mobile="sheet">
-        {created ? (
+        {created?.existed ? (
+          <>
+            <DialogHeader>
+              <DialogTitle>This webhook already exists</DialogTitle>
+              <DialogDescription>
+                It already sends these events to this URL, so nothing was added. Its signing secret was shown when it was added.
+                If you lost it, delete the webhook and add it again.
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter><Button variant="outline" onClick={onClose}>Done</Button></DialogFooter>
+          </>
+        ) : created?.secret ? (
           <>
             <DialogHeader>
               <DialogTitle>Copy your signing secret now</DialogTitle>
@@ -211,7 +234,9 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
               />
               {checked && urlError
                 ? <p role="alert" className="text-destructive text-xs/4">{urlError}</p>
-                : duplicate && <p className="text-muted-foreground text-xs/4">You already send events to this URL. A second webhook means each event arrives twice.</p>}
+                : sameWebhook
+                  ? <p className="text-muted-foreground text-xs/4">This URL already gets these events. Adding it again keeps the one you have.</p>
+                  : sameUrl.length > 0 && <p className="text-muted-foreground text-xs/4">You already send events to this URL. An event both webhooks take arrives twice.</p>}
             </div>
             <div className="grid gap-2" role="group" aria-labelledby="webhook-events-label">
               <span id="webhook-events-label" className="text-[13px]/5 font-medium">Events</span>

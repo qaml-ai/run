@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
-import { MAX_WEBHOOKS_PER_TENANT, WEBHOOK_CREATE_REPLAY_MS } from "../worker/src/webhooks.ts";
+import { MAX_WEBHOOKS_PER_TENANT } from "../worker/src/webhooks.ts";
 
 test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoints are capped", { timeout: 60_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "camelrun-webhook-create-"));
@@ -54,8 +54,8 @@ test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoi
     return { request, fixture, create, list };
   };
 
-  await t.test("a retried create returns the same endpoint and secret; a different URL or event set is new", async () => {
-    const { request, fixture, create, list } = await newTenant("Webhook retries");
+  await t.test("a retried create returns the same endpoint without its secret; a different URL or event set is new", async () => {
+    const { create, list } = await newTenant("Webhook retries");
     const url = "https://hooks.example.com/zap/1";
     const first = await create({ url, events: ["run.completed"] });
     assert.equal(first.status, 201);
@@ -64,7 +64,9 @@ test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoi
 
     const retry = await create({ url, events: ["run.completed"] });
     assert.equal(retry.status, 200);
-    assert.deepEqual(retry.body, first.body, "the same endpoint, its secret not rotated");
+    const { secret: _secret, ...withoutSecret } = first.body;
+    assert.deepEqual(retry.body, withoutSecret, "the same endpoint; the secret is never shown again");
+    assert.equal("secret" in retry.body, false);
     assert.equal((await list()).length, 1);
 
     // The same set spelled differently, and the same URL spelled differently, are the same endpoint.
@@ -73,7 +75,7 @@ test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoi
     const twoAgain = await create({ url: "https://HOOKS.example.com:443/zap/1", events: ["run.completed", "run.failed", "run.completed"] });
     assert.equal(twoAgain.status, 200);
     assert.equal(twoAgain.body.id, two.body.id);
-    assert.equal(twoAgain.body.secret, two.body.secret);
+    assert.equal("secret" in twoAgain.body, false);
 
     // Every event: omitted, null, [] and ["*"] are one set.
     const all = await create({ url });
@@ -93,13 +95,17 @@ test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoi
     assert.equal(new Set([first, two, all, otherUrl, otherEvents].map((r) => r.body.secret)).size, 5);
     assert.equal((await list()).length, 5);
 
-    // The secret comes back only within the replay window; later the retry still finds the endpoint, without it.
-    await fixture("age", { id: first.body.id, ms: WEBHOOK_CREATE_REPLAY_MS + 60_000 });
-    const late = await create({ url, events: ["run.completed"] });
-    assert.equal(late.status, 200);
-    assert.equal(late.body.id, first.body.id);
-    assert.equal("secret" in late.body, false);
-    assert.equal((await list()).length, 5);
+    // URL spellings: a fragment (never sent), a trailing dot on the host and an empty path are the same endpoint; a
+    // query is not.
+    const base = await create({ url: "https://edge.example.com", events: ["run.completed"] });
+    assert.equal(base.status, 201);
+    for (const same of ["https://edge.example.com/", "https://edge.example.com/#frag", "https://edge.example.com./", "https://edge.example.com/a/../"]) {
+      const again = await create({ url: same, events: ["run.completed"] });
+      assert.equal(again.status, 200, same);
+      assert.equal(again.body.id, base.body.id, same);
+    }
+    assert.equal((await create({ url: "https://edge.example.com/?v=2", events: ["run.completed"] })).status, 201);
+    assert.equal((await list()).length, 7);
   });
 
   await t.test("a sent secret must match the stored one, and is never rotated", async () => {
@@ -117,10 +123,41 @@ test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoi
     assert.equal(other.body.error.code, "webhook_exists");
     assert.match(other.body.error.message, new RegExp(first.body.id));
     assert.doesNotMatch(JSON.stringify(other.body), /my-secret/);
+    // Without a secret, the same endpoint and no secret: the stored one goes only to a caller that knows it.
     const none = await create({ url, events: ["run.completed"] });
     assert.equal(none.status, 200);
-    assert.equal(none.body.secret, "my-secret-1", "the stored secret, not a new one");
+    assert.equal(none.body.id, first.body.id);
+    assert.equal("secret" in none.body, false);
+    const blank = await create({ url, events: ["run.completed"], secret: "  " });
+    assert.equal(blank.status, 200);
+    assert.equal("secret" in blank.body, false);
+    for (const secret of [123, true, { value: "x" }]) {
+      const bad = await create({ url, events: ["run.completed"], secret });
+      assert.equal(bad.status, 400, JSON.stringify(secret));
+      assert.equal(bad.body.error.code, "invalid_request");
+    }
     assert.equal((await list()).length, 1);
+
+    // Concurrent creates of a new endpoint with different secrets: one wins, the others are refused, one row.
+    const raced = await Promise.all(["s-a", "s-b", "s-c"].map((secret) => create({ url: `${url}/race`, events: ["run.completed"], secret })));
+    assert.deepEqual(raced.map((r) => r.status).sort(), [201, 409, 409]);
+    for (const r of raced.filter((r) => r.status === 409)) assert.equal(r.body.error.code, "webhook_exists");
+    assert.equal((await list()).length, 2);
+  });
+
+  await t.test("tenants are isolated: the same URL and events in two accounts are two endpoints", async () => {
+    const a = await newTenant("Webhook tenant A");
+    const b = await newTenant("Webhook tenant B");
+    const body = { url: "https://hooks.example.com/shared", events: ["run.completed"] };
+    const inA = await a.create(body);
+    const inB = await b.create(body);
+    assert.equal(inA.status, 201);
+    assert.equal(inB.status, 201);
+    assert.notEqual(inA.body.id, inB.body.id);
+    assert.notEqual(inA.body.secret, inB.body.secret);
+    // A wrong secret in B does not learn anything about A, and a right one is B's own.
+    assert.equal((await b.create({ ...body, secret: inA.body.secret })).body.error.code, "webhook_exists");
+    assert.equal((await b.create({ ...body, secret: inB.body.secret })).status, 200);
   });
 
   await t.test("deleted and paused endpoints do not block creating the same URL again", async () => {
@@ -184,6 +221,10 @@ test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoi
     const retry = await create({ url: "https://hooks.example.com/cap/1", events: ["run.completed"] });
     assert.equal(retry.status, 200);
     assert.equal(retry.body.id, ids[1]);
+    // A conflicting secret at the cap is about that endpoint (webhook_exists), not the cap.
+    const wrong = await create({ url: "https://hooks.example.com/cap/1", events: ["run.completed"], secret: "not-it" });
+    assert.equal(wrong.status, 409);
+    assert.equal(wrong.body.error.code, "webhook_exists");
 
     // Deleting one makes room for one.
     await request(`/v2/webhooks/${ids[0]}`, "DELETE");
@@ -201,7 +242,8 @@ test("POST /v2/webhooks: retries return the same endpoint, and a tenant's endpoi
     const oldRetry = await over.create(dup);
     assert.equal(oldRetry.status, 200);
     assert.equal(oldRetry.body.id, newest.id, "with old duplicates, the newest one");
-    assert.equal(oldRetry.body.secret, "whsec_raw");
+    assert.equal("secret" in oldRetry.body, false);
+    assert.equal((await over.create({ ...dup, secret: "whsec_raw" })).body.secret, "whsec_raw");
     const patched = await over.request(`/v2/webhooks/${old[5].id}`, "PATCH", { events: ["run.failed"] });
     assert.deepEqual(patched.events, ["run.failed"]);
     assert.equal((await over.list()).length, 16);

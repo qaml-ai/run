@@ -5,11 +5,6 @@ import { sealSecret, vaultKeys } from "../../worker/src/crypto.ts";
 export { AgentDO, ChannelDO, SignupGuardDO, VoiceCallDO } from "../../worker/src/index.ts";
 
 export class TenantDO extends RuntimeTenantDO {
-  /** Moves a webhook's creation back, as if it were made `ms` ago. */
-  ageWebhook(id: string, ms: number) {
-    this.ctx.storage.sql.exec("UPDATE webhooks SET created_at = created_at - ?1 WHERE id = ?2", ms, id);
-  }
-
   /** Rows as an older release could leave them: past today's cap, and duplicates of one URL and event set. */
   async insertRawWebhooks(rows: { url: string; events: string[] }[]) {
     const sealed = await sealSecret("whsec_raw", vaultKeys(this.env));
@@ -34,11 +29,10 @@ export default {
     if (!match) return app.fetch(request, env, ctx);
     const [, tenantId, action] = match;
     const tenant = env.TENANT_DO.getByName(tenantId) as DurableObjectStub<TenantDO>;
-    const body = await request.json<{ id: string; ms: number; rows: { url: string; events: string[] }[];
+    const body = await request.json<{ rows: { url: string; events: string[] }[];
       creates: { url: string; events?: string[]; secret?: string }[] }>();
     try {
       switch (action) {
-        case "age": await tenant.ageWebhook(body.id, body.ms); break;
         case "insert-raw": await tenant.insertRawWebhooks(body.rows); break;
         case "count": return Response.json(await tenant.webhookRowCount());
         // Several creates sent to the object at once, each settled on its own (RPC straight to the Durable Object).

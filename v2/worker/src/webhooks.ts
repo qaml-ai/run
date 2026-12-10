@@ -16,20 +16,15 @@ export const MAX_WEBHOOK_RETRY_AFTER_MS = 300_000;
 
 /**
  * Webhook endpoints per tenant, enabled or paused; `POST /v2/webhooks` past it is `409 webhook_limit_reached`, and a
- * tenant already above it keeps its endpoints. Chosen from how delivery works, not copied from v1's 16: every event goes
- * to every matching endpoint in ONE invocation (a queue consumer handling up to 25 messages one after another, or an
- * outbox drain), each POST may take its full 10 s deadline, and an invocation has 6 connections open at once. 12 is two
- * waves of 6, so an event whose every endpoint hangs takes 20 s and a full queue batch 500 s, inside the 15-minute
- * consumer limit with room for the Durable Object calls; 16 would be three waves (750 s). A failure retries the whole
- * message to every endpoint, so the cap also bounds that re-send. See docs/operations/unreleased/webhook-create-idempotent.md.
+ * tenant already above it keeps its endpoints. Chosen from our delivery costs, not copied from v1's 16: every event is
+ * POSTed to every matching endpoint, all started at once in one invocation (`deliverWebhookMessage`), and a failure
+ * retries the whole message to all of them, so each endpoint adds a POST to every event and every retry. Past 6 the
+ * sends also queue behind Workers' 6 open connections while their 10 s deadlines run, so slow receivers can time out
+ * healthy ones (a delivery-code issue no cap fully fixes: the outboxes drain 10 events at once). One endpoint takes any
+ * number of event types, so 12 covers one per receiver (production, staging, a few Zaps or workflows); raising it later
+ * breaks no one, lowering it would. See docs/operations/unreleased/webhook-create-idempotent.md.
  */
 export const MAX_WEBHOOKS_PER_TENANT = 12;
-
-/**
- * How long after its creation an identical `POST /v2/webhooks` without a `secret` gets the endpoint's secret again: the
- * client that lost the first answer never saw it. Later the answer leaves it out (delete and add for a new one).
- */
-export const WEBHOOK_CREATE_REPLAY_MS = 24 * 60 * 60 * 1000;
 
 export class WebhookRetryableError extends Error {
   readonly status: number;
@@ -59,7 +54,7 @@ export function parseRetryAfterMs(headerValue: string | null, now = Date.now()):
 export async function createWebhookRecord(
   env: Env,
   tenantId: string,
-  input: { url: string; events?: unknown; secret?: string },
+  input: { url: string; events?: unknown; secret?: unknown },
 ): Promise<WebhookCreateResult> {
   assertSafeWebhookUrl(input.url, env);
   return getTenantStub(env, tenantId).createWebhook(input);

@@ -3,7 +3,7 @@
 import type { Tenant } from "./context.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "../channels/types.ts";
-import { MAX_WEBHOOKS_PER_TENANT, WEBHOOK_CREATE_REPLAY_MS, parseWebhookEvents, storedWebhookEvents } from "../webhooks.ts";
+import { MAX_WEBHOOKS_PER_TENANT, parseWebhookEvents, storedWebhookEvents } from "../webhooks.ts";
 import { constantTimeEqual, mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret, vaultKeys } from "../crypto.ts";
 import { configJsonNeedsSealing, configJsonSealState, sealConfigJson } from "../lib/tool-header-seal.ts";
 import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings } from "../types.ts";
@@ -88,13 +88,14 @@ export function channelRuntimeOf(row: ChannelRow, tenantId: string): ChannelRunt
 /**
  * `POST /v2/webhooks`: a create, or the endpoint an identical earlier create made.
  *
- * A create is a retry when the tenant already has an enabled endpoint with the same URL (as `new URL().href` spells
- * it) and the same event set (order and repeats aside). Then nothing is added and the existing endpoint comes back with
+ * A create is a retry when the tenant already has an enabled endpoint with the same URL (see `webhookUrlKey`) and the
+ * same event set (order and repeats aside). Then nothing is added and the existing endpoint comes back with
  * `created: false` (the route answers 200, not 201), so a client whose first 201 was lost does not end up with two
- * endpoints and every event twice. Its secret is never rotated:
+ * endpoints and every event twice. The stored secret is never rotated and never disclosed to a caller that does not
+ * already know it:
  * - a request that sends a `secret` must send the stored one (`409 webhook_exists` otherwise), and gets it back;
- * - one that sends none gets the stored secret back only within `WEBHOOK_CREATE_REPLAY_MS` of the endpoint's creation
- *   (the client that lost the first answer never saw it); later the answer has no `secret`.
+ * - one that sends none gets the endpoint without `secret`. A client that lost the first answer and needs the
+ *   generated secret deletes the endpoint and adds it again.
  * A deleted endpoint is gone and a paused one (`enabled: false`) delivers nothing, so neither blocks a new create.
  *
  * A new endpoint is refused with `409 webhook_limit_reached` once the tenant has `MAX_WEBHOOKS_PER_TENANT`, enabled or
@@ -104,10 +105,14 @@ export function channelRuntimeOf(row: ChannelRow, tenantId: string): ChannelRunt
 export async function createWebhook(t: Tenant, input: {
     url: string;
     events?: unknown;
-    secret?: string;
+    secret?: unknown;
   }): Promise<WebhookCreateResult> {
   requireProfile(t);
   const events = parseWebhookEvents(input.events);
+  if (input.secret != null && typeof input.secret !== "string") {
+    throw new ApiError(400, "invalid_request", "secret must be a string. Leave it out to have one generated.");
+  }
+  // A blank secret is no secret, as before: one is generated.
   const suppliedSecret = typeof input.secret === "string" ? input.secret.trim() || undefined : undefined;
   const secret = suppliedSecret ?? randomId("whsec", 16);
   // Sealed before the critical section: an await inside it would let another create interleave.
@@ -157,18 +162,17 @@ export async function createWebhook(t: Tenant, input: {
     createdAt: row.created_at,
     created: false,
   };
+  // Without a secret in the request the answer has none: the stored one goes only to a caller that proves it knows it.
+  if (suppliedSecret === undefined) return base;
   const stored = await openSecret(row.sealed_secret, vaultKeys(t.env));
-  if (suppliedSecret !== undefined) {
-    if (!constantTimeEqual(suppliedSecret, stored)) {
-      throw new ApiError(
-        409,
-        "webhook_exists",
-        `Webhook ${row.id} already sends these events to this URL with another secret. Delete it first to use a new secret.`,
-      );
-    }
-    return { ...base, secret: stored };
+  if (!constantTimeEqual(suppliedSecret, stored)) {
+    throw new ApiError(
+      409,
+      "webhook_exists",
+      `Webhook ${row.id} already sends these events to this URL with another secret. Delete it first to use a new secret.`,
+    );
   }
-  return Date.now() - row.created_at < WEBHOOK_CREATE_REPLAY_MS ? { ...base, secret: stored } : base;
+  return { ...base, secret: stored };
 }
 
 type WebhookExistingRow = {
@@ -180,10 +184,18 @@ type WebhookExistingRow = {
   created_at: number;
 };
 
-/** A webhook URL as create compares it: `new URL().href` (host case, default port, empty path); as sent if it does not parse. */
+/**
+ * A webhook URL as create compares it: `new URL().href` (host case, default port, empty path, dot segments), without a
+ * fragment (never sent) and without a trailing dot on the host (as `assertSafeWebhookUrl` reads it); as sent if it does
+ * not parse.
+ */
 export function webhookUrlKey(url: string): string {
   try {
-    return new URL(url).href;
+    const parsed = new URL(url);
+    parsed.hash = "";
+    const host = parsed.hostname.replace(/\.+$/, "");
+    if (host && host !== parsed.hostname) parsed.hostname = host;
+    return parsed.href;
   } catch {
     return url;
   }
