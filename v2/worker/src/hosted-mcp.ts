@@ -825,6 +825,45 @@ async function readRunEventsWithin(stub: RpcStub<AgentDO>, runId: string, cursor
   }
 }
 
+/**
+ * Waits up to `waitMs` (already capped by run-poll.ts resolveWaitMs) for the run, then summarizes it with its task
+ * handle and event cursor. Given `cursor`, also returns the run's compact events newer than it. A run still going
+ * at the deadline (or when not waiting) gets where-to-poll-next fields; that is a normal result, never an error.
+ */
+export async function followAndSummarizeRun(
+  stub: RpcStub<AgentDO>, agent: { id: string; key: string }, run: RunRecord, waitMs: number, extra: McpExtra,
+  cursor?: number,
+) {
+  let current = run;
+  if (waitMs > 0) {
+    const outcome = await followAgentRun(stub, run, extra, { deadlineMs: waitMs });
+    if (outcome.kind === "aborted") {
+      return {
+        agentId: agent.id, agentKey: agent.key, runId: run.id, status: "cancelled_wait",
+        note: "The MCP call was cancelled; the agent's run continues in the background.",
+      };
+    }
+    current = outcome.run;
+  } else if (run.batchedInto) {
+    // A steered message folded into another run: its events and result are that run's.
+    current = await stub.getRun(run.batchedInto);
+  }
+  const events = await readRunEventsWithin(stub, current.id, cursor);
+  if (isRunInFlight(current.status) && events.newEvents?.some((e) => TERMINAL_EVENT_TYPES.has(e.type))) {
+    // Settled between the run read and the event read: report the settled run, not "running".
+    current = await withTimeout(() => stub.getRun(current.id), DEADLINE_READ_GRACE_MS, "poll run: getRun").catch((err: unknown) => {
+      if (err instanceof DeadlineError) return current;
+      throw err;
+    });
+  }
+  return {
+    ...summarizeRun(agent, current),
+    taskId: runTaskId(agent.key, current.id),
+    ...pickDefined(events),
+    ...(isRunInFlight(current.status) ? stillRunningFields(agent.key, current.id, waitMs) : {}),
+  };
+}
+
 /** Opens the agent event socket within `ms`, else follows by polling (a socket that opens late is closed). */
 async function openAgentEventSocketWithin(stub: RpcStub<AgentDO>, inbox: AsyncInbox<FollowItem>, ms: number): Promise<WebSocket | null> {
   const opening = openAgentEventSocket(stub, inbox);
@@ -1089,45 +1128,6 @@ function createTenantMcpServer(
         definitionId: opts.definitionId?.trim() || undefined,
       }),
     );
-
-  /**
-   * Waits up to `waitMs` (already capped by run-poll.ts resolveWaitMs) for the run, then summarizes it with its task
-   * handle and event cursor. Given `cursor`, also returns the run's compact events newer than it. A run still going
-   * at the deadline (or when not waiting) gets where-to-poll-next fields; that is a normal result, never an error.
-   */
-  async function followAndSummarizeRun(
-    stub: RpcStub<AgentDO>, agent: { id: string; key: string }, run: RunRecord, waitMs: number, extra: McpExtra,
-    cursor?: number,
-  ) {
-    let current = run;
-    if (waitMs > 0) {
-      const outcome = await followAgentRun(stub, run, extra, { deadlineMs: waitMs });
-      if (outcome.kind === "aborted") {
-        return {
-          agentId: agent.id, agentKey: agent.key, runId: run.id, status: "cancelled_wait",
-          note: "The MCP call was cancelled; the agent's run continues in the background.",
-        };
-      }
-      current = outcome.run;
-    } else if (run.batchedInto) {
-      // A steered message folded into another run: its events and result are that run's.
-      current = await stub.getRun(run.batchedInto);
-    }
-    const events = await readRunEventsWithin(stub, current.id, cursor);
-    if (isRunInFlight(current.status) && events.newEvents?.some((e) => TERMINAL_EVENT_TYPES.has(e.type))) {
-      // Settled between the run read and the event read: report the settled run, not "running".
-      current = await withTimeout(() => stub.getRun(current.id), DEADLINE_READ_GRACE_MS, "poll run: getRun").catch((err: unknown) => {
-        if (err instanceof DeadlineError) return current;
-        throw err;
-      });
-    }
-    return {
-      ...summarizeRun(agent, current),
-      taskId: runTaskId(agent.key, current.id),
-      ...pickDefined(events),
-      ...(isRunInFlight(current.status) ? stillRunningFields(agent.key, current.id, waitMs) : {}),
-    };
-  }
 
   /** get_run and task_status: one run, optionally long-polled and resumed from an event cursor. */
   async function pollRun(

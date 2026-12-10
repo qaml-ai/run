@@ -31,7 +31,7 @@ const {
   MAX_WAIT_SECONDS, compactRunEvents, parseTaskId, readRunEvents, resolveWaitMs, runTaskId, stillRunningFields,
   waitSecondsSchema,
 } = await import("../worker/src/run-poll.ts");
-const { followAgentRun } = await import("../worker/src/hosted-mcp.ts");
+const { followAgentRun, followAndSummarizeRun } = await import("../worker/src/hosted-mcp.ts");
 
 const ev = (seq: number, type: string, data: Record<string, unknown> = {}): AgentEventRecord =>
   ({ seq, runId: "run_1", type, data, createdAt: seq });
@@ -278,5 +278,70 @@ describe("event cursor", () => {
     assert.deepEqual(page.newEvents, [{ seq: 9, type: "run_completed" }]);
     assert.equal(page.cursor, 9);
     assert.deepEqual(calls, [{ after: "latest", runId: "run_1" }, { after: 8, runId: "run_1" }]);
+  });
+});
+
+describe("batched follower runs (steered into another run)", () => {
+  // A follower's own events never carry the turn: get_run/task_status must report the primary's run, events and cursor.
+  const agent = { id: "agt_1", key: "steer-agent" };
+  const follower = { id: "run_follower", status: "completed", inputs: [], batchedInto: "run_primary" } as unknown as RunRecord;
+  const evFor = (runId: string, seq: number, type: string, data: Record<string, unknown> = {}): AgentEventRecord =>
+    ({ seq, runId, type, data, createdAt: seq });
+  function fakeStub(primaryStatus: string) {
+    const primary = { id: "run_primary", status: primaryStatus, text: "primary reply", inputs: [], batchedInto: null };
+    const eventsByRun: Record<string, AgentEventRecord[]> = {
+      run_primary: [evFor("run_primary", 11, "tool_call_start", { name: "read" }), evFor("run_primary", 12, "tool_call_end", { name: "read", ok: true })],
+      run_follower: [evFor("run_follower", 3, "tool_call_start", { name: "wrong" })],
+    };
+    const getRunIds: string[] = [];
+    const getEventsRunIds: Array<string | null | undefined> = [];
+    const stub = {
+      async getRun(id: string) {
+        getRunIds.push(id);
+        if (id === "run_primary") return primary;
+        if (id === "run_follower") return follower;
+        throw new Error(`unexpected getRun ${id}`);
+      },
+      async getEvents(opts?: { after?: number | "latest"; runId?: string | null }) {
+        getEventsRunIds.push(opts?.runId);
+        const events = eventsByRun[opts?.runId ?? ""] ?? [];
+        const nextAfter = events.at(-1)?.seq ?? 0;
+        if (opts?.after === "latest") return { events: [], nextAfter };
+        return { events: events.filter((e) => e.seq > Number(opts?.after)), nextAfter };
+      },
+      async fetch() { return new Response(null, { status: 404 }); },
+    };
+    return { stub, getRunIds, getEventsRunIds };
+  }
+  const extra = () => ({ requestId: 1, signal: new AbortController().signal, async sendNotification() {} });
+
+  for (const waitMs of [0, 5_000]) {
+    it(`waitMs ${waitMs}: returns the primary run's events, cursor and taskId`, async () => {
+      const { stub, getRunIds, getEventsRunIds } = fakeStub("completed");
+      const res = await followAndSummarizeRun(stub as never, agent, follower, waitMs, extra() as never, 10) as Record<string, any>;
+      assert.equal(res.runId, "run_primary");
+      assert.equal(res.status, "completed");
+      assert.equal(res.text, "primary reply");
+      assert.equal(res.taskId, runTaskId("steer-agent", "run_primary"));
+      assert.deepEqual(res.newEvents, [{ seq: 11, type: "tool_call_start", tool: "read" }, { seq: 12, type: "tool_call_end", tool: "read", ok: true }]);
+      assert.equal(res.cursor, 12);
+      assert.ok(getRunIds.includes("run_primary"));
+      assert.deepEqual(getEventsRunIds, ["run_primary"], "events are read from the primary only");
+
+      const head = await followAndSummarizeRun(stub as never, agent, follower, waitMs, extra() as never) as Record<string, any>;
+      assert.equal(head.cursor, 12, "without a cursor: the primary's head cursor");
+      assert.equal(head.newEvents, undefined);
+    });
+  }
+
+  it("waitMs 0 on a still-running primary points the next poll at the primary", async () => {
+    const { stub, getEventsRunIds } = fakeStub("running");
+    const res = await followAndSummarizeRun(stub as never, agent, follower, 0, extra() as never, 10) as Record<string, any>;
+    assert.equal(res.runId, "run_primary");
+    assert.equal(res.status, "running");
+    assert.equal(res.taskId, runTaskId("steer-agent", "run_primary"));
+    assert.equal(res.cursor, 12);
+    assert.equal(res.nextPollSeconds, 5);
+    assert.deepEqual(getEventsRunIds, ["run_primary"]);
   });
 });
