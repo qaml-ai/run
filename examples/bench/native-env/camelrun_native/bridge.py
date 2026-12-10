@@ -63,6 +63,8 @@ BASE_PYTHON = {"ubuntu:24.04": "3.12", "ubuntu:22.04": "3.10", "debian:bookworm"
 # Images whose python is the same on every tag: vLLM's images have a venv at /opt/venv (their ENV VIRTUAL_ENV, first on
 # ENV PATH) made with `uv venv --python ${PYTHON_VERSION}`, PYTHON_VERSION=3.12 (vllm-openai-cpu:v0.21.0's history)
 BASE_IMAGE_PYTHON = {"vllm/vllm-openai": "3.12", "vllm/vllm-openai-cpu": "3.12"}
+VLLM_VENV = "/opt/venv"   # vllm/vllm-openai-cpu's ENV VIRTUAL_ENV, first on its ENV PATH
+TORCH_CPU_INDEX = "https://download.pytorch.org/whl/cpu"   # the image's PIP_EXTRA_INDEX_URL / UV_EXTRA_INDEX_URL
 # Ubuntu's fontconfig-config turns subpixel rendering on (conf.d/10-sub-pixel-rgb.conf), Debian's leaves it off
 # (10-sub-pixel-none.conf); Chromium renders text by it (layout-config-recreation: the oracle's render matches the target
 # at 99.91% with Ubuntu's /etc/fonts, 95.32% with Debian's, on the same CPU and Chromium build)
@@ -598,6 +600,38 @@ def base_python(base: dict) -> str | None:
     return BASE_PYTHON.get(f"{img}:{base.get('tag')}") or BASE_IMAGE_PYTHON.get(img)
 
 
+def vllm_cpu_version(base: dict) -> str | None:
+    """vllm/vllm-openai-cpu:v0.21.0 -> "0.21.0" (None: another image, or a tag without a release version)."""
+    if re.sub(r"^(?:docker\.io/)?", "", base.get("image") or "") != "vllm/vllm-openai-cpu":
+        return None
+    m = re.fullmatch(r"v?(\d+\.\d+\.\d+)", re.sub(r"@.*$", "", base.get("tag") or ""))
+    return m.group(1) if m else None
+
+
+def vllm_cpu_wheel(version: str) -> str:
+    """The x86_64 CPU wheel vLLM publishes with release v<version> (vllm-0.21.0+cpu-cp38-abi3-manylinux_2_34_x86_64.whl).
+    The manylinux tag changes between releases, so the name comes from the release's assets."""
+    import urllib.request
+    url = f"https://api.github.com/repos/vllm-project/vllm/releases/tags/v{version}"
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "camelrun-native-env"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            assets = json.load(r).get("assets", [])
+    except OSError as e:
+        raise RuntimeError(f"vllm/vllm-openai-cpu:v{version}: cannot list the release's wheels ({url}): {e}") from None
+    hits = [a["browser_download_url"] for a in assets if re.fullmatch(rf"vllm-{re.escape(version)}\+cpu-[\w.-]+_x86_64\.whl", a.get("name", ""))]
+    if len(hits) != 1:
+        raise RuntimeError(f"vllm/vllm-openai-cpu:v{version}: expected one x86_64 CPU wheel in {url}, found {len(hits)}")
+    return hits[0]
+
+
+def vllm_cpu_install(wheel: str) -> str:
+    """The image's /opt/venv: `uv venv --python 3.12 --seed /opt/venv`, then vLLM's CPU build with torch from the
+    PyTorch CPU index (the image builds the same vLLM from source against requirements/cpu.txt)."""
+    return (f"uv venv --seed --python 3.12 {VLLM_VENV} && uv pip install -q --python {VLLM_VENV}/bin/python "
+            f"--extra-index-url {TORCH_CPU_INDEX} --index-strategy unsafe-best-match {shlex.quote('vllm @ ' + wheel)}")
+
+
 def python_satisfies(version: str, requires: str) -> bool | None:
     """Does Python `version` (3.12) satisfy a `requires-python` specifier (">=3.12,<3.13", "~=3.11", "==3.12.*")?
     None: a clause it cannot read."""
@@ -938,6 +972,14 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         add_static(MAMBA_PREFIX, False)
         if True in mamba:
             add_static(MAMBA_PREFIX, True)
+    # vllm/vllm-openai-cpu:v<X> (vllm-deepseek-streaming): the image is its /opt/venv, Python 3.12 with vLLM X. The
+    # bridge makes that venv from vLLM's CPU wheel of the release; both images' venvs (shadowed for the verifier).
+    vllm = {v: vllm_cpu_version(first[v]["base"]) for v in sides}
+    vllm = {v: x for v, x in vllm.items() if x}
+    vllm_wheels = {x: vllm_cpu_wheel(x) for x in set(vllm.values())}
+    for v in vllm:
+        add_static(VLLM_VENV, v)
+        add_static(UV_PYTHONS, v)
     for v in sides:
         if pyv[v]:
             for d in (VERIFIER_VENV_ROOT if v else AGENT_VENV_ROOT, UV_PYTHONS):
@@ -976,7 +1018,8 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
             if r["base"].get("family") == "fedora" and (u["instruction"] == "FROM" or "runs dnf" in u["reason"]):
                 continue   # the dnf install maps to Debian packages below
             if not (u["instruction"] == "ENV" and re.match(r"ENV \w+: the sandbox sets", u["reason"])) and not re.match(r"(COPY|ADD) to /tmp/", u["reason"]) \
-                    and not HANDLED_UNMAPPED.match(u["reason"]) and not (v in mamba and u["reason"].startswith("base image mambaorg/micromamba")):
+                    and not HANDLED_UNMAPPED.match(u["reason"]) and not (v in mamba and u["reason"].startswith("base image mambaorg/micromamba")) \
+                    and not (v in vllm and u["reason"].startswith("base image vllm/vllm-openai-cpu")):
                 plan.unsupported.append(f"{label} L{u['line']} {u['instruction']}: {u['reason']}")
         pk = (r["sandbox"] or {}).get("packages", {})
         system += [p for p in pk.get("system", []) if p not in system]
@@ -1015,8 +1058,14 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
         # The base image's global python comes after the image's own ENV PATH entries, as /usr/local/bin in Docker
         # (roy-polymorph-cn: `ENV PATH=/opt/venv/bin:$PATH` must win over the python:3.12 base's python).
         plan.verifier_path = vpath + ([f"{VERIFIER_VENV}/bin"] if pyv[True] else [])
+        if True in vllm:
+            plan.verifier_path.append(f"{VLLM_VENV}/bin")
+            plan.verifier_env.setdefault("VIRTUAL_ENV", VLLM_VENV)
     if pyv[False]:
         agent_path.append(f"{AGENT_VENV}/bin")
+    if False in vllm:
+        agent_path.append(f"{VLLM_VENV}/bin")
+        agent_exports.setdefault("VIRTUAL_ENV", VLLM_VENV)
 
     files: list[dict] = []
     setup: list[dict] = []
@@ -1064,6 +1113,9 @@ def plan_task(task_dir: Path, hoist_oracle_apt: bool = False, root_users: bool =
     for v in sides:
         venv = VERIFIER_VENV if v else AGENT_VENV
         label = "tests" if v else "env"
+        if v in vllm:
+            setup.append({"command": vllm_cpu_install(vllm_wheels[vllm[v]]), "_v": v})
+            plan.notes.append(f"{label} base image vllm/vllm-openai-cpu:v{vllm[v]}: {VLLM_VENV} on Python 3.12 with vLLM's CPU wheel {vllm_wheels[vllm[v]].rsplit('/', 1)[-1]}")
         if pyv[v]:
             cmd = f"uv venv --seed --python {pyv[v]} {venv}"
             if tuple(map(int, pyv[v].split("."))) < (3, 12):

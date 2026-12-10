@@ -620,6 +620,54 @@ class TestPlanStandIns(TestPlanTaskWithFakeTranslator):
         self.assertNotIn("/opt/legacy-score", plan.sandbox["layout"]["paths"])
 
 
+    def test_vllm_cpu_image_is_its_venv_with_vllm(self):
+        """vllm/vllm-openai-cpu:v<X>: /opt/venv (3.12) with vLLM X's CPU wheel, first on PATH, in both images; the
+        verifier's is its own (the agent image's bootstrap moves the vllm package out of its /opt/venv)."""
+        base = {"image": "vllm/vllm-openai-cpu", "tag": "v0.21.0@sha256:fc78", "family": "gpu-ml"}
+        wheel = "https://github.com/vllm-project/vllm/releases/download/v0.21.0/vllm-0.21.0%2Bcpu-cp38-abi3-manylinux_2_34_x86_64.whl"
+
+        def translate(df, context, layout=None):
+            return {"sandbox": {"packages": {}, "setup": [{"command": "mkdir -p /app/x"}], "env": {}}, "base": base,
+                    "unmapped": [{"instruction": "FROM", "line": 1, "reason": "base image vllm/vllm-openai-cpu:v0.21.0 (gpu-ml): the sandbox is one Debian 13 image"}],
+                    "suggestedLayout": {"paths": {"/app": {"source": "workspace"}}, "workdir": "/app"}}
+        with tempfile.TemporaryDirectory() as td:
+            t = self._task(Path(td), "FROM vllm/vllm-openai-cpu:v0.21.0\n", {})
+            (t / "tests/Dockerfile").write_text("FROM vllm/vllm-openai-cpu:v0.21.0\n")
+            (t / "task.toml").write_text('[verifier]\ntimeout_sec = 60\nenvironment_mode = "separate"\n')
+            with mock.patch.object(B, "translate", side_effect=translate), mock.patch.object(B, "vllm_cpu_wheel", return_value=wheel) as w:
+                plan = B.plan_task(t)
+        w.assert_called_once_with("0.21.0")
+        self.assertEqual(plan.unsupported, [])
+        self.assertIn("/opt/venv", plan.sandbox["layout"]["paths"])
+        self.assertEqual(plan.shadowed, ["/opt/venv"])
+        install = B.vllm_cpu_install(wheel)
+        self.assertIn("uv venv --seed --python 3.12 /opt/venv && uv pip install", install)
+        self.assertIn(f"--extra-index-url {B.TORCH_CPU_INDEX}", install)
+        setup = [s["command"] for s in plan.sandbox["setup"]]
+        self.assertIn(install, setup)                                                        # the agent image's
+        self.assertTrue(any(c.startswith("unshare") and "uv venv --seed --python 3.12 /opt/venv" in c for c in setup))   # the verifier's, shadowed
+        self.assertIn("/opt/venv/bin", plan.verifier_path)
+        self.assertEqual(plan.verifier_env.get("VIRTUAL_ENV"), "/opt/venv")
+        env_sh = next(f for f in plan.sandbox["files"] if f["path"] == "cr/env.sh")
+        import base64
+        text = base64.b64decode(env_sh["data"]).decode()
+        self.assertIn("/opt/venv/bin", text)
+        self.assertIn("export VIRTUAL_ENV=/opt/venv", text)
+
+    def test_vllm_cpu_versions_and_wheel(self):
+        self.assertEqual(B.vllm_cpu_version({"image": "docker.io/vllm/vllm-openai-cpu", "tag": "v0.21.0"}), "0.21.0")
+        self.assertIsNone(B.vllm_cpu_version({"image": "vllm/vllm-openai-cpu", "tag": "latest"}))
+        self.assertIsNone(B.vllm_cpu_version({"image": "vllm/vllm-openai", "tag": "v0.21.0"}))   # the CUDA image: not stood in
+        assets = {"assets": [{"name": n, "browser_download_url": "https://x/" + n} for n in (
+            "vllm-0.21.0+cpu-cp38-abi3-manylinux_2_34_aarch64.whl", "vllm-0.21.0+cpu-cp38-abi3-manylinux_2_34_x86_64.whl",
+            "vllm-0.21.0+cu129-cp38-abi3-manylinux_2_34_x86_64.whl", "vllm-0.21.0.tar.gz")]}
+        import io
+        with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(assets).encode())):
+            self.assertEqual(B.vllm_cpu_wheel("0.21.0"), "https://x/vllm-0.21.0+cpu-cp38-abi3-manylinux_2_34_x86_64.whl")
+        with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"assets": []}')):
+            with self.assertRaisesRegex(RuntimeError, "expected one x86_64 CPU wheel"):
+                B.vllm_cpu_wheel("0.21.0")
+
     def test_vllm_image_venvs_on_its_python(self):
         """vllm-deepseek-streaming: the image's /opt/venv is 3.12; the sandbox's uv picked 3.13, then the controller's
         `requires-python <3.13` made `uv sync` recreate /opt/verifier-controller, a layout path it cannot remove."""
@@ -637,7 +685,7 @@ class TestPlanStandIns(TestPlanTaskWithFakeTranslator):
             t = self._task(Path(td), "FROM vllm/vllm-openai-cpu:v0.21.0\n",
                            {"pyproject.toml": b'[project]\nname = "v"\nrequires-python = ">=3.10"\n',
                             "controller/pyproject.toml": b'[project]\nname = "c"\nrequires-python = ">=3.12,<3.13"\n'})
-            with mock.patch.object(B, "translate", side_effect=translate):
+            with mock.patch.object(B, "translate", side_effect=translate), mock.patch.object(B, "vllm_cpu_wheel", return_value="https://x/v.whl"):
                 plan = B.plan_task(t)
         self.assertIn("/opt/venv", plan.sandbox["layout"]["paths"])
         self.assertIn("/opt/verifier-controller", plan.sandbox["layout"]["paths"])
