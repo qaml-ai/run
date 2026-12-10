@@ -305,7 +305,9 @@ export const telegramAdapter: ChannelAdapter = {
     await call(ctx, "deleteMessage", { chat_id: to.conversation, message_id: Number(ref.slice(ref.lastIndexOf(":") + 1)) });
   },
 
-  async typing(ctx, to) {
+  async typing(ctx, to, status) {
+    // No status line to clear: the typing indicator ends by itself.
+    if (status === "") return;
     await call(ctx, "sendChatAction", { ...chatTarget(to), action: "typing" });
   },
 

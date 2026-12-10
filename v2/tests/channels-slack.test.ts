@@ -101,6 +101,42 @@ describe("slack adapter", () => {
     assert.equal(await file.text(), "bytes");
   });
 
+  it("reacts with reactions.add/remove, treats already-there as done, and surfaces missing_scope by code", async () => {
+    let answer: Record<string, unknown> = { ok: true };
+    const { calls, fetcher } = stubFetch(() => json(answer));
+    const ctx = ctxFor(slackAdapter, { botToken: SLACK_TOKEN }, fetcher);
+    const to = { conversation: "C1", thread: "1700.0001" };
+    const mention = slackInternals.parseEventCallback({ type: "event_callback", event: { type: "app_mention", channel: "C1", user: "U1", ts: "1700.0001", text: "<@UBOT> hi" } }, { id: "UBOT" })!;
+    assert.equal(mention.messageRef, "C1:1700.0001");
+    await slackAdapter.react!(ctx, to, mention.messageRef!, "eyes", true);
+    assert.ok(calls.at(-1)!.url.endsWith("/reactions.add"));
+    assert.deepEqual(JSON.parse(calls.at(-1)!.body), { channel: "C1", timestamp: "1700.0001", name: "eyes" });
+    answer = { ok: false, error: "already_reacted" };
+    await slackAdapter.react!(ctx, to, mention.messageRef!, "eyes", true);
+    answer = { ok: false, error: "no_reaction" };
+    await slackAdapter.react!(ctx, to, mention.messageRef!, "eyes", false);
+    assert.ok(calls.at(-1)!.url.endsWith("/reactions.remove"));
+    answer = { ok: false, error: "missing_scope" };
+    await assert.rejects(slackAdapter.react!(ctx, to, mention.messageRef!, "eyes", true), (err: Error & { code?: string }) => err.code === "missing_scope");
+    // An edit replaces a card's buttons, and an empty status clears it.
+    answer = { ok: true };
+    await slackAdapter.edit!(ctx, to, "C1:1700.0009", { type: "text", markdown: "Stopped." });
+    assert.deepEqual(JSON.parse(calls.at(-1)!.body), { channel: "C1", ts: "1700.0009", text: "Stopped.", blocks: [] });
+    const long = `${"a".repeat(2990)} \`\`\`\ncode block\n\`\`\` [link](https://x.example)`;
+    await slackAdapter.edit!(ctx, to, "C1:1700.0009", { type: "text", markdown: long });
+    const edited = JSON.parse(calls.at(-1)!.body);
+    assert.deepEqual(edited.blocks, [], "long text stays one text message, never sliced into sections");
+    assert.ok(edited.text.length > 3000 && edited.text.includes("code block"), "the whole text, unsliced");
+    // A delete of a message that is already gone is done; other errors still surface.
+    answer = { ok: false, error: "message_not_found" };
+    await slackAdapter.delete!(ctx, to, "C1:1700.0009");
+    answer = { ok: false, error: "cant_delete_message" };
+    await assert.rejects(slackAdapter.delete!(ctx, to, "C1:1700.0009"), (err: Error & { code?: string }) => err.code === "cant_delete_message");
+    answer = { ok: true };
+    await slackAdapter.typing!(ctx, to, "");
+    assert.equal(JSON.parse(calls.at(-1)!.body).status, "");
+  });
+
   it("a failed file upload names Slack's reason, read small and briefly, and releases the body", async () => {
     let cancelled = false;
     const { fetcher } = stubFetch(call => {
