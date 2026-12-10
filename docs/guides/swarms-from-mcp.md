@@ -7,8 +7,9 @@ can hand work to the cloud and keep going, or close the laptop:
   (`mode: "pr"`, default) or commits locally with push disabled (`mode: "patch"`, no token needed for public repos)
   ([coding-agent-github.md](coding-agent-github.md), "From a local coding agent").
 - `fan_out` runs one prompt over a list of items with parallel cloud workers (a swarm, `POST /v2/swarms`).
-- `task_status`, `task_result`, `task_item`, `task_cancel` and `cancel_all` follow and stop both kinds by their
-  `taskId`: `run:<agentKey>:<runId>` or `swarm:<id>`.
+- `run_workflow` runs a JS workflow (steps, loops, mixed workers); see [workflows.md](workflows.md#from-hosted-mcp-run_workflow).
+- `task_status`, `task_result`, `task_item`, `task_cancel` and `cancel_all` follow and stop them by their
+  `taskId`: `run:<agentKey>:<runId>`, `swarm:<id>` or `workflow:<agentKey>:<id>`.
 
 ## fan_out
 
@@ -82,8 +83,8 @@ When a swarm is done:
 
 - `task_cancel { taskId }`: a swarm stops launching workers and its running workers are aborted (finished items stay);
   a run is aborted, or dropped if queued. A task that already finished is reported (`cancelled: false`), not an error.
-- `cancel_all { confirm: true }` (REST: `POST /v2/cancel-all`): cancels every running swarm and aborts every running or
-  queued run **on the account** (not only tasks started from this client). Runs paused for input, schedules and voice
+- `cancel_all { confirm: true }` (REST: `POST /v2/cancel-all`): cancels every running swarm, stops every open (running
+  or budget-paused) workflow on any agent (`workflowsCancelled`), and aborts every running or queued run **on the account** (not only tasks started from this client). Runs paused for input, schedules and voice
   calls are left alone. Without `confirm: true` nothing is stopped. `more: true` means call again with the returned
   `cursor`.
 

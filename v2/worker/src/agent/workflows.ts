@@ -25,6 +25,7 @@ import {
 } from "../swarm/workflow-step.ts";
 import { normalizeOptionalSpendLimit } from "../swarm/types.ts";
 import { trackAuxiliaryWork } from "./maintenance.ts";
+import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { inTransaction, queueWorkflowOutbox } from "../lib/workflow-notify.ts";
 import { armDeliveryAlarmAndDrain, kickDeliveryAlarmAndDrain } from "./delivery.ts";
 
@@ -192,6 +193,15 @@ export async function runWorkflow(t: Agent, body: RunWorkflowBody, insideActiveR
       }
     }
   }
+  if (!insideActiveRun || body.wait === false) {
+    // A durable workflow can outlive every run of this agent: the kill switch (task-control.ts) finds it by this mark,
+    // written before it starts. An object still on the previous release has no such RPC: the workflow starts unmarked
+    // during the rollout.
+    const cfg = t.requireConfig();
+    await getTenantStub(t.env, cfg.tenantId).markWorkflowAgent(cfg.id).catch((err: unknown) => {
+      if (!isMissingRpcMethod(err, "markWorkflowAgent")) throw err;
+    });
+  }
   if (body.wait !== false) {
     const done = t.executeWorkflowInternal(body, insideActiveRun);
     // Detach execution from the inbound HTTP connection so a client disconnect does not abort the workflow.
@@ -221,15 +231,38 @@ export async function listWorkflows(t: Agent, opts?: { limit?: number; status?: 
 }
 
 export async function cancelWorkflow(t: Agent, workflowId: string): Promise<WorkflowRecord> {
+  return (await stopWorkflows(t, [workflowId]))[0]!.record;
+}
+
+/**
+ * `POST /v2/workflows/:handle/cancel` and Hosted MCP's task_cancel: the record, and whether this call stopped it.
+ */
+export async function stopWorkflow(t: Agent, workflowId: string): Promise<{ record: WorkflowRecord; cancelled: boolean }> {
+  return (await stopWorkflows(t, [workflowId]))[0]!;
+}
+
+const readStoredWorkflowRecord = (t: Agent, workflowId: string) => readWorkflowRecord(t, workflowId, false);
+
+/**
+ * Stops each workflow without resuming it first, all before the first await: on a fresh isolate `ensureSql` queues the
+ * recovery of running workflows as a microtask, which then finds them stopped. Each is notified once (its outbox rows
+ * are written with the status), and the delivery alarm is armed before this returns.
+ */
+async function stopWorkflows(t: Agent, ids: readonly string[]): Promise<Array<{ record: WorkflowRecord; cancelled: boolean }>> {
   let queued = false;
-  const rec = await cancelWorkflowCtrl(t, workflowId, readWorkflowRecord, (tt, record) => {
-    queued = writeTerminalWorkflowRecord(tt, record).queued;
+  const out = ids.map((id) => {
+    const res = cancelWorkflowCtrl(t, id, readStoredWorkflowRecord, (tt, record) => {
+      queued = writeTerminalWorkflowRecord(tt, record).queued || queued;
+    });
+    if (!res.cancelled) return res;
+    // What was stored (a record too large to keep is stored as failed).
+    const record = readStoredWorkflowRecord(t, id) ?? res.record;
+    notifyWorkflowWaiters(t, id, record);
+    return { record, cancelled: true };
   });
-  notifyWorkflowWaiters(t, workflowId, rec);
   cancelWorkflowActiveJobIfIdle(t);
-  // The notification's delivery alarm is armed before the caller hears the workflow stopped.
   if (queued) await armDeliveryAlarmAndDrain(t);
-  return rec;
+  return out;
 }
 
 export function resumeWorkflow(t: Agent, workflowId: string, opts?: { budgetUsd?: number | null }): WorkflowRecord {
@@ -291,6 +324,16 @@ export function resumeIdleWorkflows(t: Agent, newBudgetUsd?: number | null): { r
     }
   }
   return { resumed: liveResumed + persistedResumed };
+}
+
+/** cancel_all: stops this agent's running and idle workflows (each notified once, as a cancel); their ids. */
+export async function cancelOpenWorkflows(t: Agent): Promise<string[]> {
+  if (t.destroying) return [];
+  t.ensureSql();
+  const ids = t.ctx.storage.sql
+    .exec<{ id: string }>(`SELECT id FROM workflow_runs WHERE status IN ('running', 'idle')`)
+    .toArray().map((r) => r.id);
+  return (await stopWorkflows(t, ids)).filter((r) => r.cancelled).map((r) => r.record.workflowId);
 }
 
 export function stopAllWorkflows(t: Agent): number {
@@ -390,12 +433,14 @@ export async function waitWorkflow(t: Agent, workflowId: string, timeoutMs: numb
   return readWorkflowRecord(t, workflowId) ?? first;
 }
 
-export function readWorkflowRecord(t: Agent, workflowId: string): WorkflowRecord | null {
+/** With `resume` false, the stored record as is (a cancel must not resume an evicted running workflow first). */
+export function readWorkflowRecord(t: Agent, workflowId: string, resume = true): WorkflowRecord | null {
   const row = t.ctx.storage.sql
     .exec<WorkflowRow>(`SELECT * FROM workflow_runs WHERE id = ?1`, workflowId)
     .toArray()[0];
   if (!row) return null;
   const record = normalizeWorkflowRecord(JSON.parse(row.record_json) as WorkflowRecord, row);
+  if (!resume) return record;
   if (row.status === "running" && !t.activeWorkflows.has(workflowId)) {
     return resumeWorkflowRow(t, row, record);
   }

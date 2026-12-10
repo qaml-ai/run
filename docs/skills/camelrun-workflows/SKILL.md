@@ -1,0 +1,36 @@
+---
+name: camelrun-workflows
+description: Run long or multi-step work in camelRun's cloud from a local coding agent over Hosted MCP (run_workflow, delegate_task, fan_out), validate it, get notified when it ends, and poll it. Use when work outlives this session, needs parallel workers, or loops until tests pass.
+---
+
+# camelRun workflows from Hosted MCP
+
+**Pick the tool.** `delegate_task`: one coding task on a repository (branch and pull request). `fan_out`: one prompt over
+a list of items. `run_workflow`: anything with steps, loops, fix-until-green or mixed workers. All three run on the same
+engine and return a `taskId`; `run_workflow` is the general way to run work asynchronously.
+
+1. **Validate first**: `run_workflow({ code, budgetUsd, validateOnly: true })` compiles and preflights the script and
+   spends nothing. Fix each error by its `fixHint`.
+2. **Start it**: `run_workflow({ code, budgetUsd, notify: { webhook }, idempotencyKey })`. It returns at once with
+   `taskId` (`workflow:<agentKey>:<id>`) and `cursor`, and keeps running after you disconnect.
+3. **Get the outcome**: the webhook receives one signed `task.completed`, `task.failed`, `task.cancelled` (and
+   `task.idle` at the budget). Or poll `task_status({ taskId, cursor, waitSeconds: 45 })` with each returned `cursor`
+   until the status is `completed`, `failed`, `stopped` or `idle` (paused at its budget: cancel it, or a person raises
+   the budget). Then `task_result({ taskId })`. `task_cancel({ taskId })` stops one; `cancel_all({ confirm: true })`
+   stops every running swarm, open workflow and run on the account.
+
+**`code`** is the body of an async function with `wf` in scope; return the result.
+
+- `wf.run(target, prompt)`: a worker. `target` is an agent key, `{ definition }` or `{ config: { model, instructions } }`.
+- `wf.map(items, (item, i, itemWf) => ..., { concurrency })`: in parallel. **After an `await` inside it, use `itemWf`**.
+- `wf.parallel([...])`, `wf.phase(name, fn)`, `wf.step(name, fn)`, `wf.sleep(ms)` (at most 10 s per call).
+- `wf.agent(prompt)` asks the host agent; `wf.bash(cmd)` and `wf.commit(msg)` need `repo: "owner/name"`.
+- Replays are deterministic: no `Date.now()` or `Math.random()` outside `wf.step`; changed code needs a new `idempotencyKey`.
+
+**Budgets.** `budgetUsd` is required over MCP and at most $50. It counts every `wf.run` worker and `wf.agent` step; the
+workflow pauses at it (`idle`) and stops at 2x.
+
+**Never paste tokens** into `code`, prompts or tool arguments. `repo` uses a GitHub token that a person stored as a
+credential (`PUT /v2/credentials/github-<owner>-<repo>`).
+
+Reference: [guides/workflows.md](../../guides/workflows.md).

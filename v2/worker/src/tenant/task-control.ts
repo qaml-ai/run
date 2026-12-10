@@ -48,8 +48,30 @@ export async function rotateTaskNotifySecret(t: Tenant): Promise<{ secret: strin
   return { secret };
 }
 
+/**
+ * Agents that started a durable workflow (`workflow_agents`): a workflow waiting on a step or paused at its budget holds
+ * no busy slot, so the kill switch finds it here. Marked before the workflow starts (agent/workflows.ts); cleared by
+ * `cancel_all` once it has stopped an agent's open workflows (rows marked after the listing stay).
+ */
+function ensureWorkflowAgentsTable(t: Tenant): void {
+  t.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS workflow_agents (agent_id TEXT PRIMARY KEY, marked_at INTEGER NOT NULL)`);
+}
+
+export function markWorkflowAgent(t: Tenant, agentId: string): void {
+  ensureWorkflowAgentsTable(t);
+  t.ctx.storage.sql.exec(`INSERT OR REPLACE INTO workflow_agents (agent_id, marked_at) VALUES (?1, ?2)`, agentId, Date.now());
+}
+
+export function clearWorkflowAgents(t: Tenant, agentIds: readonly string[], listedAt: number): void {
+  ensureWorkflowAgentsTable(t);
+  for (const id of agentIds) t.ctx.storage.sql.exec(`DELETE FROM workflow_agents WHERE agent_id = ?1 AND marked_at <= ?2`, id, listedAt);
+}
+
 export interface ActiveWork {
-  /** Agents with a run holding a busy slot or waiting in the admission queue (their own queued runs go with them). */
+  /**
+   * Agents with a run holding a busy slot or waiting in the admission queue (their own queued runs go with them), or
+   * with a durable workflow that may still be open.
+   */
   agents: Array<{ id: string; key: string | null }>;
   /** Swarms still running. */
   swarmIds: string[];
@@ -57,6 +79,8 @@ export interface ActiveWork {
   more: boolean;
   /** The last agent listed: pass it back so the next call starts after it, whether or not its leases are gone yet. */
   agentCursor: string | null;
+  /** When this was listed (`clearWorkflowAgents` keeps marks newer than it). */
+  listedAt: number;
 }
 
 /** This tenant's running and queued work, for `cancelAllTasks`. Reads only this tenant's tables. */
@@ -66,11 +90,13 @@ export async function listActiveWork(t: Tenant, opts: { afterAgentId?: string } 
   const now = Date.now();
   pruneExpiredLeases(t, now);
   ensureAdmissionQueueSchema(sql);
+  ensureWorkflowAgentsTable(t);
   const agentRows = sql.exec<{ id: string; key: string | null }>(
     // Stateless runs (POST /v2/runs) lease as srun_*: no agent to stop, and they end on their own.
     `SELECT w.agent_id AS id, a.agent_key AS key FROM (
        SELECT agent_id FROM active_leases WHERE expires_at > ?1 AND substr(agent_id, 1, 5) != 'srun_'
        UNION SELECT agent_id FROM admission_queue WHERE state = 'queued'
+       UNION SELECT agent_id FROM workflow_agents
      ) w LEFT JOIN agents_index a ON a.id = w.agent_id
      WHERE w.agent_id > ?3
      ORDER BY w.agent_id LIMIT ?2`,
@@ -88,5 +114,6 @@ export async function listActiveWork(t: Tenant, opts: { afterAgentId?: string } 
     agentCursor: agentRows.length > CANCEL_ALL_MAX_AGENTS ? agents[agents.length - 1]!.id : null,
     swarmIds: swarmRows.slice(0, CANCEL_ALL_MAX_SWARMS).map((r) => r.id),
     more: agentRows.length > CANCEL_ALL_MAX_AGENTS || swarmRows.length > CANCEL_ALL_MAX_SWARMS,
+    listedAt: now,
   };
 }

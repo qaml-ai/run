@@ -27,6 +27,7 @@ import {
   workflowBudgetRequired,
   workflowEntryView,
   workflowEventsPage,
+  type WorkflowBudgetPolicy,
   type WorkflowHostDeps,
 } from "./lib/workflow-host.ts";
 import { compileWorkflowCode, lintWorkflowCode, workflowBudgetPlan, type WorkflowIssue } from "./lib/workflow-validate.ts";
@@ -51,7 +52,7 @@ export interface WorkflowRouteDeps {
   upsertAgent: (c: C, key: string, input: AgentUpsertInput) => Promise<{ id: string }>;
 }
 
-interface WorkflowEntryBody {
+export interface WorkflowEntryBody {
   code?: unknown;
   repo?: unknown;
   credential?: unknown;
@@ -123,7 +124,7 @@ const statusCode = (status: WorkflowRecord["status"]): 200 | 202 | 422 =>
   status === "running" || status === "idle" ? 202 : status === "failed" ? 422 : 200;
 
 /** A call to an RPC this change adds: an object still on older code (deferred rollout) is `503 do_update_pending`. */
-async function newRpc<T>(method: string, call: () => T | Promise<T>): Promise<Awaited<T>> {
+export async function newRpc<T>(method: string, call: () => T | Promise<T>): Promise<Awaited<T>> {
   try {
     return await call();
   } catch (err) {
@@ -163,193 +164,229 @@ function startOptionProblems(body: WorkflowEntryBody): string[] {
   return out;
 }
 
+/** What the workflow entry core needs from its caller (the REST routes here, Hosted MCP's run_workflow). */
+export interface WorkflowEntryDeps {
+  env: Env;
+  tenantStub: WorkflowHostDeps["tenantStub"];
+  publicOrigin: string;
+  /** `PUT /v2/agents/:key` with the caller's credentials. */
+  upsertAgent: (key: string, input: AgentUpsertInput) => Promise<{ id: string }>;
+  /** The host agent's stub, after checking the caller may `operation` it. */
+  agentStub: (agentKey: string, operation: "read" | "run") => Promise<RpcStub<AgentDO>>;
+}
+
+/** `POST /v2/workflows/validate`: compile, lint and preflight what a start would refuse. Creates and spends nothing. */
+export async function validateWorkflowEntry(
+  d: WorkflowEntryDeps, auth: AuthContext, body: WorkflowEntryBody, policy: WorkflowBudgetPolicy = {},
+): Promise<Record<string, unknown>> {
+  const tenantStub = d.tenantStub;
+  const errors: WorkflowIssue[] = [];
+  const warnings: WorkflowIssue[] = [];
+  const code = body.code;
+  let lint = {
+    errors: [] as WorkflowIssue[],
+    warnings: [] as WorkflowIssue[],
+    wfRunCallSites: 0,
+    methods: [] as string[],
+    definitions: [] as string[],
+    models: [] as Array<{ model: string; line: number }>,
+  };
+  if (typeof code !== "string" || !code.trim()) {
+    errors.push({ code: "code_required", message: "`code` is required: the body of an async function with wf in scope", fixHint: "send the script as a string in `code`" });
+  } else if (new TextEncoder().encode(code).byteLength > WORKFLOW_CODE_MAX_BYTES) {
+    errors.push({ code: "code_too_large", message: `The script is over ${WORKFLOW_CODE_MAX_BYTES} bytes`, fixHint: "move data out of the script: pass it to workers as prompts or read it in a step" });
+  } else {
+    lint = lintWorkflowCode(code);
+    errors.push(...lint.errors);
+    warnings.push(...lint.warnings);
+    const syntax = await compileWorkflowCode(d.env, code, `validate:${auth.tenantId}`);
+    if (syntax) errors.unshift(syntax);
+  }
+  // Preflight: what POST /v2/workflows would refuse.
+  let budgetUsd: number | undefined;
+  try {
+    budgetUsd = normalizeWorkflowEntryBudget(body.budgetUsd, auth, policy);
+  } catch (err) {
+    errors.push({ code: extractApiError(err)?.code ?? "invalid_budget", message: (err as Error).message, fixHint: "set budgetUsd to the most this workflow may spend, in USD (> 0)" });
+  }
+  try {
+    normalizeTaskNotify(d.env, body.notify);
+  } catch (err) {
+    errors.push({ code: extractApiError(err)?.code ?? "invalid_webhook_url", message: (err as Error).message, fixHint: "notify takes { webhook: \"https://...\" } with a public https URL" });
+  }
+  for (const message of startOptionProblems(body)) {
+    errors.push({ code: "invalid_request", message, fixHint: "fix or leave out the option" });
+  }
+  // The host agent, as POST /v2/workflows would resolve it, creating nothing: credential use, an existing agent
+  // camelRun would not change, and the agent:admin scope a first workflow needs.
+  let hostKey: string | undefined;
+  let hostModel: string | undefined;
+  let hostKeyScope: string | null = null;
+  try {
+    hostModel = optionalString(body.model, "model");
+    const host = await resolveWorkflowHost(d, auth, {
+      repo: optionalString(body.repo, "repo"),
+      credential: optionalString(body.credential, "credential", 128),
+      model: hostModel,
+    }, { dryRun: true });
+    hostKey = host.agentKey;
+    hostKeyScope = host.keyScope ?? null;
+  } catch (err) {
+    const e = extractApiError(err);
+    const fixHint =
+      e?.code === "github_credential_not_found" ? "a person stores the token with PUT /v2/credentials/<key> (never in the script or the request)"
+      : e?.code === "workflow_host_conflict" ? "leave out the option, or run on that agent with POST /v2/agents/:key/workflows"
+      : e?.status === 403 ? "use an API key with the scope the message names, or ask an account admin"
+      : "repo is owner/name or https://github.com/owner/name; credential is a stored credential's key";
+    errors.push({ code: e?.code ?? "invalid_request", message: (err as Error).message, fixHint });
+  }
+  const modelsToCheck = new Map<string, number | undefined>();
+  for (const m of lint.models) {
+    if (!modelsToCheck.has(m.model)) modelsToCheck.set(m.model, m.line);
+    if (modelsToCheck.size >= 50) break;
+  }
+  if (hostModel && !modelsToCheck.has(hostModel)) {
+    modelsToCheck.set(hostModel, undefined);
+  }
+  if (modelsToCheck.size > 0) {
+    const modelLookup = createWorkflowModelLookup(d.env, auth.tenantId);
+    for (const [model, line] of modelsToCheck) {
+      const res = await checkWorkflowModel(model, modelLookup, hostKeyScope);
+      if (!res.ok) {
+        errors.push({
+          ...(line !== undefined ? { line } : {}),
+          code: "unknown_model",
+          message: res.message,
+          fixHint: res.fixHint,
+        });
+      }
+    }
+  }
+  for (const slug of lint.definitions.slice(0, 20)) {
+    const def = await tenantStub.getDefinition(slug).catch(() => null);
+    if (!def) {
+      errors.push({ code: "definition_not_found", message: `wf.run target { definition: "${slug}" } does not exist on this account`, fixHint: `create it with PUT /v2/definitions/${slug}, or use { config: { model, instructions } }` });
+      continue;
+    }
+    try {
+      assertMayRunDefinitionWorkers(auth, slug, def.config as { credentials?: unknown });
+    } catch (err) {
+      errors.push({ code: extractApiError(err)?.code ?? "forbidden", message: (err as Error).message, fixHint: "use an API key with the credential:read scope, or a definition without credentials" });
+    }
+  }
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    plan: {
+      hostAgentKey: hostKey ?? null,
+      wfRunCallSites: lint.wfRunCallSites,
+      methods: lint.methods,
+      definitions: lint.definitions,
+      models: [...new Set(lint.models.map((m) => m.model))],
+      budget: workflowBudgetPlan(budgetUsd, Boolean(policy.requireBudget) || workflowBudgetRequired(auth), policy.maxBudgetUsd),
+    },
+  };
+}
+
+/** `POST /v2/workflows`: resolve (or create) the host agent, start the workflow, wait up to `waitSeconds`. */
+export async function startWorkflowEntry(
+  d: WorkflowEntryDeps, auth: AuthContext, body: WorkflowEntryBody, policy: WorkflowBudgetPolicy = {},
+): Promise<{ record: WorkflowRecord; view: Record<string, unknown> }> {
+  if (typeof body.code !== "string" || !body.code.trim()) throw new ApiError(400, "invalid_request", "`code` is required");
+  const budgetUsd = normalizeWorkflowEntryBudget(body.budgetUsd, auth, policy);
+  // Checked before a host agent is created or anything starts.
+  const notify = normalizeTaskNotify(d.env, body.notify);
+  const waitMs = waitMsOf(body);
+  const problems = startOptionProblems(body);
+  if (problems.length) throw new ApiError(400, "invalid_request", problems.join("; "));
+  const idempotencyKey = optionalString(body.idempotencyKey, "idempotencyKey", 200);
+  const host = await resolveWorkflowHost(d, auth, {
+    repo: optionalString(body.repo, "repo"),
+    credential: optionalString(body.credential, "credential", 128),
+    model: optionalString(body.model, "model"),
+  });
+  const stub = await d.agentStub(host.agentKey, "run");
+  // An object still on the previous release would start the workflow without its notify and code hash: probe first.
+  await newRpc("getWorkflowEventPage", () => stub.getWorkflowEventPage("wf_probe", 0)).catch((err: unknown) => {
+    if (extractApiError(err)?.code !== "workflow_not_found") throw err;
+  });
+  let record = await stub.runWorkflow({
+    code: body.code,
+    wait: false,
+    runnerAuth: workflowRunnerAuth(auth),
+    ...(idempotencyKey ? { idempotencyKey } : {}),
+    ...(body.name !== undefined ? { name: body.name } : {}),
+    ...(body.description !== undefined ? { description: body.description } : {}),
+    ...(body.phases !== undefined ? { phases: body.phases } : {}),
+    ...(budgetUsd !== undefined ? { budgetUsd } : {}),
+    ...(body.timeoutSeconds !== undefined ? { timeoutSeconds: body.timeoutSeconds } : {}),
+    ...(body.maxChildren !== undefined ? { maxChildren: body.maxChildren } : {}),
+    ...(notify ? { notify } : {}),
+  });
+  if (waitMs > 0 && record.status === "running") {
+    const id = record.workflowId;
+    record = await newRpc("waitWorkflow", () => stub.waitWorkflow(id, waitMs));
+  }
+  const id = record.workflowId;
+  const page = workflowEventsPage(await newRpc("getWorkflowEventPage", () => stub.getWorkflowEventPage(id, 0)), 0);
+  const view = workflowEntryView(host.agentKey, record, page, waitMs, { hostCreated: host.created, ...(host.credential ? { credential: host.credential } : {}) });
+  return { record, view };
+}
+
+/** `GET /v2/workflows/:handle`: the record after an optional wait, and the events after `cursor` (or the latest cursor). */
+export async function readWorkflowEntry(
+  d: Pick<WorkflowEntryDeps, "agentStub">, handle: { agentKey: string; workflowId: string }, cursor: number | undefined, waitMs: number,
+): Promise<{ record: WorkflowRecord; view: Record<string, unknown> }> {
+  const { agentKey, workflowId } = handle;
+  const stub = await d.agentStub(agentKey, "read");
+  const record = waitMs > 0
+    ? await newRpc("waitWorkflow", () => stub.waitWorkflow(workflowId, waitMs))
+    : await stub.getWorkflow(workflowId);
+  const events = await newRpc("getWorkflowEventPage", () => stub.getWorkflowEventPage(workflowId, cursor));
+  const page = cursor === undefined ? { cursor: events.latestSeq } : workflowEventsPage(events, cursor);
+  return { record, view: workflowEntryView(agentKey, record, page, waitMs) };
+}
+
+/**
+ * `POST /v2/workflows/:handle/cancel`: stops it (notified once) without resuming an evicted one first; a workflow
+ * already ended is answered as it is, with `cancelled: false`.
+ */
+export async function cancelWorkflowEntry(
+  d: Pick<WorkflowEntryDeps, "agentStub">, handle: { agentKey: string; workflowId: string },
+): Promise<{ record: WorkflowRecord; view: Record<string, unknown> }> {
+  const stub = await d.agentStub(handle.agentKey, "run");
+  const { record, cancelled } = await newRpc("stopWorkflow", () => stub.stopWorkflow(handle.workflowId));
+  return { record, view: { ...workflowEntryView(handle.agentKey, record, undefined, 0), cancelled } };
+}
+
 export function registerWorkflowRoutes(app: Hono<{ Bindings: Env }>, deps: WorkflowRouteDeps): void {
-  const hostDeps = (c: C, tenantStub: WorkflowHostDeps["tenantStub"]): WorkflowHostDeps => ({
+  const entryDeps = (c: C, auth: AuthContext): WorkflowEntryDeps => ({
     env: c.env,
-    tenantStub,
+    tenantStub: getTenantStub(c.env, auth.tenantId),
     publicOrigin: new URL(c.req.url).origin,
     upsertAgent: (key, input) => deps.upsertAgent(c, key, input),
+    agentStub: (agentKey, operation) => deps.agentStub(c, agentKey, operation),
   });
   // API keys only: a connected app (OAuth) reaches workflows through Hosted MCP, which resolves its own grant.
   const route = (scope: string, fn: (c: C, auth: AuthContext) => Promise<Response>) =>
     deps.tenantRoute(scope, { disallowOAuth: true }, fn);
 
-  app.post("/v2/workflows/validate", route("agent:run", async (c, auth) => {
-    const body = await readBody(c);
-    const tenantStub = getTenantStub(c.env, auth.tenantId);
-    const errors: WorkflowIssue[] = [];
-    const warnings: WorkflowIssue[] = [];
-    const code = body.code;
-    let lint = {
-      errors: [] as WorkflowIssue[],
-      warnings: [] as WorkflowIssue[],
-      wfRunCallSites: 0,
-      methods: [] as string[],
-      definitions: [] as string[],
-      models: [] as Array<{ model: string; line: number }>,
-    };
-    if (typeof code !== "string" || !code.trim()) {
-      errors.push({ code: "code_required", message: "`code` is required: the body of an async function with wf in scope", fixHint: "send the script as a string in `code`" });
-    } else if (new TextEncoder().encode(code).byteLength > WORKFLOW_CODE_MAX_BYTES) {
-      errors.push({ code: "code_too_large", message: `The script is over ${WORKFLOW_CODE_MAX_BYTES} bytes`, fixHint: "move data out of the script: pass it to workers as prompts or read it in a step" });
-    } else {
-      lint = lintWorkflowCode(code);
-      errors.push(...lint.errors);
-      warnings.push(...lint.warnings);
-      const syntax = await compileWorkflowCode(c.env, code, `validate:${auth.tenantId}`);
-      if (syntax) errors.unshift(syntax);
-    }
-    // Preflight: what POST /v2/workflows would refuse.
-    let budgetUsd: number | undefined;
-    try {
-      budgetUsd = normalizeWorkflowEntryBudget(body.budgetUsd, auth);
-    } catch (err) {
-      errors.push({ code: extractApiError(err)?.code ?? "invalid_budget", message: (err as Error).message, fixHint: "set budgetUsd to the most this workflow may spend, in USD (> 0)" });
-    }
-    try {
-      normalizeTaskNotify(c.env, body.notify);
-    } catch (err) {
-      errors.push({ code: extractApiError(err)?.code ?? "invalid_webhook_url", message: (err as Error).message, fixHint: "notify takes { webhook: \"https://...\" } with a public https URL" });
-    }
-    for (const message of startOptionProblems(body)) {
-      errors.push({ code: "invalid_request", message, fixHint: "fix or leave out the option" });
-    }
-    // The host agent, as POST /v2/workflows would resolve it, creating nothing: credential use, an existing agent
-    // camelRun would not change, and the agent:admin scope a first workflow needs.
-    let hostKey: string | undefined;
-    let hostModel: string | undefined;
-    let hostKeyScope: string | null = null;
-    try {
-      hostModel = optionalString(body.model, "model");
-      const host = await resolveWorkflowHost(hostDeps(c, tenantStub), auth, {
-        repo: optionalString(body.repo, "repo"),
-        credential: optionalString(body.credential, "credential", 128),
-        model: hostModel,
-      }, { dryRun: true });
-      hostKey = host.agentKey;
-      hostKeyScope = host.keyScope ?? null;
-    } catch (err) {
-      const e = extractApiError(err);
-      const fixHint =
-        e?.code === "github_credential_not_found" ? "a person stores the token with PUT /v2/credentials/<key> (never in the script or the request)"
-        : e?.code === "workflow_host_conflict" ? "leave out the option, or run on that agent with POST /v2/agents/:key/workflows"
-        : e?.status === 403 ? "use an API key with the scope the message names, or ask an account admin"
-        : "repo is owner/name or https://github.com/owner/name; credential is a stored credential's key";
-      errors.push({ code: e?.code ?? "invalid_request", message: (err as Error).message, fixHint });
-    }
-    const modelsToCheck = new Map<string, number | undefined>();
-    for (const m of lint.models) {
-      if (!modelsToCheck.has(m.model)) modelsToCheck.set(m.model, m.line);
-      if (modelsToCheck.size >= 50) break;
-    }
-    if (hostModel && !modelsToCheck.has(hostModel)) {
-      modelsToCheck.set(hostModel, undefined);
-    }
-    if (modelsToCheck.size > 0) {
-      const modelLookup = createWorkflowModelLookup(c.env, auth.tenantId);
-      for (const [model, line] of modelsToCheck) {
-        const res = await checkWorkflowModel(model, modelLookup, hostKeyScope);
-        if (!res.ok) {
-          errors.push({
-            ...(line !== undefined ? { line } : {}),
-            code: "unknown_model",
-            message: res.message,
-            fixHint: res.fixHint,
-          });
-        }
-      }
-    }
-    for (const slug of lint.definitions.slice(0, 20)) {
-      const def = await tenantStub.getDefinition(slug).catch(() => null);
-      if (!def) {
-        errors.push({ code: "definition_not_found", message: `wf.run target { definition: "${slug}" } does not exist on this account`, fixHint: `create it with PUT /v2/definitions/${slug}, or use { config: { model, instructions } }` });
-        continue;
-      }
-      try {
-        assertMayRunDefinitionWorkers(auth, slug, def.config as { credentials?: unknown });
-      } catch (err) {
-        errors.push({ code: extractApiError(err)?.code ?? "forbidden", message: (err as Error).message, fixHint: "use an API key with the credential:read scope, or a definition without credentials" });
-      }
-    }
-    return c.json({
-      valid: errors.length === 0,
-      errors,
-      warnings,
-      plan: {
-        hostAgentKey: hostKey ?? null,
-        wfRunCallSites: lint.wfRunCallSites,
-        methods: lint.methods,
-        definitions: lint.definitions,
-        models: [...new Set(lint.models.map((m) => m.model))],
-        budget: workflowBudgetPlan(budgetUsd, workflowBudgetRequired(auth)),
-      },
-    });
-  }));
+  app.post("/v2/workflows/validate", route("agent:run", async (c, auth) =>
+    c.json(await validateWorkflowEntry(entryDeps(c, auth), auth, await readBody(c)))));
 
   app.post("/v2/workflows", route("agent:run", async (c, auth) => {
-    const body = await readBody(c);
-    if (typeof body.code !== "string" || !body.code.trim()) throw new ApiError(400, "invalid_request", "`code` is required");
-    const budgetUsd = normalizeWorkflowEntryBudget(body.budgetUsd, auth);
-    // Checked before a host agent is created or anything starts.
-    const notify = normalizeTaskNotify(c.env, body.notify);
-    const waitMs = waitMsOf(body);
-    const problems = startOptionProblems(body);
-    if (problems.length) throw new ApiError(400, "invalid_request", problems.join("; "));
-    const idempotencyKey = optionalString(body.idempotencyKey, "idempotencyKey", 200);
-    const tenantStub = getTenantStub(c.env, auth.tenantId);
-    const host = await resolveWorkflowHost(hostDeps(c, tenantStub), auth, {
-      repo: optionalString(body.repo, "repo"),
-      credential: optionalString(body.credential, "credential", 128),
-      model: optionalString(body.model, "model"),
-    });
-    const stub = await deps.agentStub(c, host.agentKey, "run");
-    // An object still on the previous release would start the workflow without its notify and code hash: probe first.
-    await newRpc("getWorkflowEventPage", () => stub.getWorkflowEventPage("wf_probe", 0)).catch((err: unknown) => {
-      if (extractApiError(err)?.code !== "workflow_not_found") throw err;
-    });
-    let record = await stub.runWorkflow({
-      code: body.code,
-      wait: false,
-      runnerAuth: workflowRunnerAuth(auth),
-      ...(idempotencyKey ? { idempotencyKey } : {}),
-      ...(body.name !== undefined ? { name: body.name } : {}),
-      ...(body.description !== undefined ? { description: body.description } : {}),
-      ...(body.phases !== undefined ? { phases: body.phases } : {}),
-      ...(budgetUsd !== undefined ? { budgetUsd } : {}),
-      ...(body.timeoutSeconds !== undefined ? { timeoutSeconds: body.timeoutSeconds } : {}),
-      ...(body.maxChildren !== undefined ? { maxChildren: body.maxChildren } : {}),
-      ...(notify ? { notify } : {}),
-    });
-    if (waitMs > 0 && record.status === "running") {
-      const id = record.workflowId;
-      record = await newRpc("waitWorkflow", () => stub.waitWorkflow(id, waitMs));
-    }
-    const id = record.workflowId;
-    const page = workflowEventsPage(await newRpc("getWorkflowEventPage", () => stub.getWorkflowEventPage(id, 0)), 0);
-    return c.json(
-      workflowEntryView(host.agentKey, record, page, waitMs, { hostCreated: host.created, ...(host.credential ? { credential: host.credential } : {}) }),
-      statusCode(record.status),
-    );
+    const { record, view } = await startWorkflowEntry(entryDeps(c, auth), auth, await readBody(c));
+    return c.json(view, statusCode(record.status));
   }));
 
-  app.get("/v2/workflows/:handle", route("agent:read", async (c) => {
-    const { agentKey, workflowId } = workflowHandle(c);
+  app.get("/v2/workflows/:handle", route("agent:read", async (c, auth) => {
+    const handle = workflowHandle(c);
     const cursor = queryInt(c, "cursor", 0, Number.MAX_SAFE_INTEGER);
     const waitSeconds = queryInt(c, "waitSeconds", 0, MAX_WAIT_SECONDS);
-    const stub = await deps.agentStub(c, agentKey, "read");
-    const waitMs = (waitSeconds ?? 0) * 1000;
-    const record = waitMs > 0
-      ? await newRpc("waitWorkflow", () => stub.waitWorkflow(workflowId, waitMs))
-      : await stub.getWorkflow(workflowId);
-    const events = await newRpc("getWorkflowEventPage", () => stub.getWorkflowEventPage(workflowId, cursor));
-    const page = cursor === undefined ? { cursor: events.latestSeq } : workflowEventsPage(events, cursor);
-    return c.json(workflowEntryView(agentKey, record, page, waitMs));
+    return c.json((await readWorkflowEntry(entryDeps(c, auth), handle, cursor, (waitSeconds ?? 0) * 1000)).view);
   }));
 
-  app.post("/v2/workflows/:handle/cancel", route("agent:run", async (c) => {
-    const { agentKey, workflowId } = workflowHandle(c);
-    const stub = await deps.agentStub(c, agentKey, "run");
-    const record = await stub.cancelWorkflow(workflowId);
-    return c.json(workflowEntryView(agentKey, record, undefined, 0));
-  }));
+  app.post("/v2/workflows/:handle/cancel", route("agent:run", async (c, auth) =>
+    c.json((await cancelWorkflowEntry(entryDeps(c, auth), workflowHandle(c))).view)));
 }
