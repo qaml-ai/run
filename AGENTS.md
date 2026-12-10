@@ -196,6 +196,12 @@ Start here when you pick this repo up on a fresh machine.
   covered by tests that must stay green. A change in auth, OAuth, MCP, signup, billing or spend limits adds a test for
   the case it changes. A bug in these paths is an incident: fix it on `main` through break-glass
   ([docs/operations/ci-next-branch.md](docs/operations/ci-next-branch.md)).
+- **REST / Console / MCP parity.** Every new public `/v2` REST route ships with a hosted MCP tool (mapped in
+  `v2/worker/src/mcp-parity.ts`) unless explicitly held back for security (secret minting, billing charges, team admin,
+  external importers) or N/A. Every new user-facing web console action calls a public `/v2` REST route rather than a
+  console-only endpoint. `v2/tests/mcp-parity.test.ts` enforces both rules as a one-way ratchet: missing routes,
+  missing MCP tools/actions, console-only calls, and stale allowlist entries or caps fail CI. `mcp-parity.ts` is never
+  imported by runtime Worker modules (0 bytes in the bundle).
 - **Issues are read.** An open issue that matches a production failure is worked before new features. A daily
   triage labels such issues `prod-impact`.
 - Code and docs here are written plainly: short sentences, the facts and the numbers. Match the file you are in.

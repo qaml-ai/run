@@ -1090,7 +1090,7 @@ function buildAgentInitFields(
   });
 }
 
-function createTenantMcpServer(
+export function createTenantMcpServer(
   env: Env,
   ctx: Pick<ExecutionContext, "waitUntil">,
   session: Pick<AuthenticatedMcpRequest, "publicOrigin" | "auth" | "runCreds">,

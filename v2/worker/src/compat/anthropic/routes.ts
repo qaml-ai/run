@@ -3918,3 +3918,19 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   });
   return app;
 }
+
+/** Registered Anthropic Managed Agents compat routes (used by mcp-parity tests). */
+export function registeredAnthropicRoutes(): Array<{ method: string; path: string }> {
+  const noop = (() => Promise.reject(new Error("unused"))) as unknown;
+  const seen = new Set<string>();
+  const out: Array<{ method: string; path: string }> = [];
+  for (const r of createAnthropicCompatApp(noop as InternalFetch, { upsertKeyedAgent: noop } as DirectHandlers).routes) {
+    if (r.handler === memoryBetaGuard) continue;
+    const path = `/anthropic${r.path}`;
+    const key = `${r.method} ${path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ method: r.method, path });
+  }
+  return out;
+}

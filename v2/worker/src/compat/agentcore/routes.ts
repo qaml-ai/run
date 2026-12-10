@@ -307,3 +307,20 @@ export function handleAgentCore(request: Request, env: Env, ctx: ExecutionContex
   if (pathname === DATA_PREFIX || pathname.startsWith(`${DATA_PREFIX}/`)) return handleAws(request, env, "data", DATA_PREFIX);
   return null;
 }
+
+/** Implemented AgentCore compat routes (excludes 501 NotImplementedException stubs; used by mcp-parity tests). */
+export function registeredAgentCoreRoutes(): Array<{ method: string; path: string }> {
+  const routes: Array<{ method: string; path: string }> = [
+    { method: "POST", path: "/v2/import/agentcore" },
+    { method: "GET", path: "/v2/agentcore/access-keys" },
+    { method: "POST", path: "/v2/agentcore/access-keys" },
+    { method: "DELETE", path: "/v2/agentcore/access-keys/:id" },
+  ];
+  for (const [name, method, uri] of DATA_PLANE_OPERATIONS) {
+    if (Object.hasOwn(DATA_PLANE_HANDLERS, name)) routes.push({ method, path: `${DATA_PREFIX}${uri}` });
+  }
+  for (const [name, method, uri] of CONTROL_PLANE_OPERATIONS) {
+    if (Object.hasOwn(CONTROL_PLANE_HANDLERS, name)) routes.push({ method, path: `${CONTROL_PREFIX}${uri}` });
+  }
+  return routes;
+}
