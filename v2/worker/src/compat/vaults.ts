@@ -2,8 +2,9 @@
  * Vaults for the compatibility facades (`/anthropic/v1/vaults`, `/openai/v1/vaults`): a vault holds credentials for MCP
  * servers, and a session that names the vault (`vault_ids`) sends each credential to the MCP server it is bound to.
  *
- * camelRun supports three credential types: two bound to one MCP server URL, a static bearer token (`static_bearer`)
- * and an OAuth access token that camelRun refreshes (`mcp_oauth`, `compat/vault-oauth.ts`); and `environment_variable`,
+ * camelRun supports four credential types: three bound to one MCP server URL, a static bearer token (`static_bearer`),
+ * an OAuth access token that camelRun refreshes (`mcp_oauth`, `compat/vault-oauth.ts`) and a workload authorization
+ * grant (`wag`, `credentials/wag.ts`: no stored secret; camelRun signs a grant per connection); and `environment_variable`,
  * a secret the sandbox sees only as a placeholder in an environment variable, which the egress gateway replaces with
  * the secret on requests to the credential's allowed hosts (`lib/egress-secrets.ts`).
  *
@@ -34,7 +35,9 @@
  */
 import { sealSecretBound, vaultKeys } from "../crypto.ts";
 import { MAX_EGRESS_SECRETS, type CredentialNetworking, type InjectionLocation } from "../lib/egress-secrets.ts";
-import { credentialAad, isEnvCredential, openCredentialValue, parseBearerToken, sealCredentialValue, type CredentialRecord } from "../credentials/store.ts";
+import { credentialAad, isEnvCredential, isWagCredential, openCredentialValue, parseBearerToken, sealCredentialValue, type CredentialRecord } from "../credentials/store.ts";
+import { issuerFor, wagIssuerConfig, WagNotConfiguredError, type WagState } from "../credentials/wag.ts";
+import { logEvent } from "../lib/reliable.ts";
 
 // The shared credentials core (credentials/): re-exported for the facades' existing importers.
 export { MAX_CREDENTIAL_HOSTS, parseBearerToken, parseCredentialNetworking, parseSecretName, type CredentialRecord } from "../credentials/store.ts";
@@ -42,7 +45,7 @@ export { egressBindingsFor, envBindingFingerprint } from "../credentials/binding
 export { resolveEgressCredentials } from "../credentials/resolver.ts";
 import { assertSafeWebhookUrl } from "../lib/webhook-url.ts";
 import type { getTenantStub } from "../tenant-do.ts";
-import type { Env, McpServerSpec } from "../types.ts";
+import { ApiError, type Env, type McpServerSpec } from "../types.ts";
 import {
   askVaultOAuthToken,
   clientSecretAad,
@@ -312,7 +315,9 @@ export async function createCredential(
       token: string;
       /** `environment_variable`: keyed by `secret_name` (unique per vault), no URL. */
       env: { secretName: string; networking: CredentialNetworking; injection: InjectionLocation };
-    },
+    } |
+    /** `wag`: bound to its URL like a bearer; no secret. The issuer is the tenant's (`credentials/wag.ts`). */
+    { id: string; name: string | null; metadata: Record<string, string>; url: { url: string; key: string }; wag: Omit<WagState, "issuer"> },
 ): Promise<CredentialRecord> {
   if (vault.archived_at) throw s.errors.invalid(`Vault '${vault.id}' is archived`);
   const active = (await allCredentials(s, vault.id)).filter((c) => !c.archived_at);
@@ -320,47 +325,82 @@ export async function createCredential(
     throw s.errors.invalid(`A vault holds at most ${MAX_CREDENTIALS_PER_VAULT} active credentials`);
   }
   const key = "env" in input ? envKeyOf(input.env.secretName) : input.url.key;
+  // A `wag` credential on a deployment without (or with broken) issuer settings is refused before anything is written.
+  if ("wag" in input) checkWagConfig(s);
   const claimed = await s.tenant.compatPut(nsKey(s), keyId(vault.id, key), { credential_id: input.id }, vault.id, { ifAbsent: true });
   if (!claimed.written) {
     throw "env" in input
       ? s.errors.conflict(`The vault already has an active credential with secret_name '${input.env.secretName}'; archive it to replace it`, "secret_name")
       : s.errors.conflict(`The vault already has an active credential for ${input.url.url}; archive it to replace it`, "mcp_server_url");
   }
-  const now = Date.now();
-  const secret = vaultKeys(s.env);
-  const bound = aad(s, input.id);
-  const cred: CredentialRecord = {
-    id: input.id,
-    vault_id: vault.id,
-    name: input.name,
-    metadata: input.metadata,
-    auth_type: "oauth" in input ? "mcp_oauth" : "env" in input ? "environment_variable" : "static_bearer",
-    mcp_server_url: "env" in input ? "" : input.url.url,
-    url_key: key,
-    ...("env" in input ? { secret_name: input.env.secretName, networking: input.env.networking, injection_location: input.env.injection } : {}),
-    created_at: now,
-    updated_at: now,
-    archived_at: null,
-    sealed: await sealCredentialValue(s.env, s.tenantId, s.prefix, input.id, "oauth" in input ? input.oauth.accessToken : input.token),
-  };
-  if ("oauth" in input) {
-    const r = input.oauth.refresh;
-    cred.oauth = {
-      expires_at: input.oauth.expiresAt,
-      refresh: r ? r.config : null,
-      sealed_refresh: r ? await sealSecretBound(r.refreshToken, secret, refreshAad(bound)) : null,
-      sealed_client_secret: r?.clientSecret ? await sealSecretBound(r.clientSecret, secret, clientSecretAad(bound)) : null,
-      reauth_required_at: null,
-      last_refresh: null,
-    };
-  }
+  // From here on the URL is claimed: any failure releases the claim, so a retry is not refused as a duplicate.
   try {
+    // The tenant's issuer is named (minted once) only now that this request holds the URL: every `wag` credential
+    // written has one, whatever another request archived or created meanwhile.
+    const wag: WagState | null = "wag" in input ? { ...input.wag, issuer: await wagIssuer(s) } : null;
+    const now = Date.now();
+    const cred: CredentialRecord = {
+      id: input.id,
+      vault_id: vault.id,
+      name: input.name,
+      metadata: input.metadata,
+      auth_type: "oauth" in input ? "mcp_oauth" : "env" in input ? "environment_variable" : "wag" in input ? "wag" : "static_bearer",
+      mcp_server_url: "env" in input ? "" : input.url.url,
+      url_key: key,
+      ...("env" in input ? { secret_name: input.env.secretName, networking: input.env.networking, injection_location: input.env.injection } : {}),
+      created_at: now,
+      updated_at: now,
+      archived_at: null,
+      // A `wag` credential seals nothing, so it never needs VAULT_SECRET.
+      sealed: "wag" in input ? null : await sealCredentialValue(s.env, s.tenantId, s.prefix, input.id, "oauth" in input ? input.oauth.accessToken : input.token),
+      ...(wag ? { wag } : {}),
+    };
+    if ("oauth" in input) {
+      const secret = vaultKeys(s.env);
+      const bound = aad(s, input.id);
+      const r = input.oauth.refresh;
+      cred.oauth = {
+        expires_at: input.oauth.expiresAt,
+        refresh: r ? r.config : null,
+        sealed_refresh: r ? await sealSecretBound(r.refreshToken, secret, refreshAad(bound)) : null,
+        sealed_client_secret: r?.clientSecret ? await sealSecretBound(r.clientSecret, secret, clientSecretAad(bound)) : null,
+        reauth_required_at: null,
+        last_refresh: null,
+      };
+    }
     await putCredential(s, cred);
+    return cred;
   } catch (err) {
     await s.tenant.compatDelete(nsKey(s), keyId(vault.id, key)).catch(() => false);
     throw err;
   }
-  return cred;
+}
+
+/** A `WagNotConfiguredError` as the facade's error: unset is the caller's 400; malformed is the operator's 503. */
+function wagConfigError(s: VaultScope, err: WagNotConfiguredError): Error {
+  if (err.reason === "unset") return s.errors.invalid(err.message, "auth.type");
+  // The reason is logged (a static message), never a setting's value.
+  logEvent("wag_issuer_misconfigured", { detail: err.message }, { level: "error" });
+  return new ApiError(503, "wag_unavailable", "wag credentials are misconfigured on this deployment (WAG_ISSUER_BASE_URL or WAG_ISSUER_MODE); an operator must fix them");
+}
+
+/** Read-only: whether this deployment can name `wag` issuers (no write to the tenant's object). */
+function checkWagConfig(s: VaultScope): void {
+  try {
+    wagIssuerConfig(s.env);
+  } catch (err) {
+    throw err instanceof WagNotConfiguredError ? wagConfigError(s, err) : err;
+  }
+}
+
+/** The issuer a new `wag` credential names: the tenant's, minted once (credentials/wag.ts). */
+async function wagIssuer(s: VaultScope): Promise<string> {
+  try {
+    return await issuerFor(s.env, s.tenant);
+  } catch (err) {
+    if (!(err instanceof WagNotConfiguredError)) throw err;
+    throw wagConfigError(s, err);
+  }
 }
 
 /** The OAuth fields of `cred` with `patch` applied (secrets sealed). New secrets clear the re-authorization mark. */
@@ -404,6 +444,9 @@ export async function updateCredential(
   },
 ): Promise<CredentialRecord> {
   if (cred.archived_at) throw s.errors.invalid(`Credential '${cred.id}' is archived`);
+  if (cred.auth_type === "wag" && (patch.token !== undefined || patch.oauth || patch.networking || patch.injection)) {
+    throw s.errors.invalid(`Credential '${cred.id}' is a wag credential: its auth cannot be changed (archive it and create a new one)`, "auth");
+  }
   if (cred.auth_type !== "mcp_oauth") {
     const next: CredentialRecord = { ...cred, updated_at: Date.now() };
     if (patch.name !== undefined) next.name = patch.name;
@@ -442,6 +485,8 @@ export async function archiveCredential(s: VaultScope, cred: CredentialRecord): 
     ...cred,
     sealed: null,
     ...(cred.oauth ? { oauth: { ...cred.oauth, sealed_refresh: null, sealed_client_secret: null } } : {}),
+    // Anthropic's archived `wag` credential has no scope, aud_tenant or issuer.
+    ...(cred.wag ? { wag: { scope: null, aud_tenant: null, issuer: null } } : {}),
     archived_at: now,
     updated_at: now,
   };
@@ -506,7 +551,8 @@ export async function bindSessionCredentials(
   const pools: CredentialRecord[][] = [];
   for (const id of vaultIds) {
     const vault = await findVault(s, id);
-    pools.push(vault && !vault.archived_at ? (await allCredentials(s, id)).filter((c) => !c.archived_at && c.sealed && !isEnvCredential(c)) : []);
+    // A `wag` credential has nothing sealed but is bound all the same: it wins its URL like any other credential.
+    pools.push(vault && !vault.archived_at ? (await allCredentials(s, id)).filter((c) => !c.archived_at && (c.sealed || isWagCredential(c)) && !isEnvCredential(c)) : []);
   }
   const all = pools.flat();
   for (const sv of servers) {

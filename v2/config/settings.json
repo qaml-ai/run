@@ -596,6 +596,30 @@
       }
     },
     {
+      "name": "WAG_ISSUER_BASE_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "wag",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "https://<host>/v2: the base of workload authorization grant issuers (<base>/issuers/<id>); unset, wag credentials are refused"
+    },
+    {
+      "name": "WAG_ISSUER_MODE",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "wag",
+      "default": "tenant",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "tenant: one grant issuer per tenant (hosted); deployment: one issuer for the deployment (self-host)"
+    },
+    {
       "name": "VOICE_PUBLIC_URL",
       "kind": "var",
       "workers": [

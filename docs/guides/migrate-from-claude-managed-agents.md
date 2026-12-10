@@ -205,7 +205,13 @@ await client.beta.vaults.credentials.create(vault.id, {
 const session = await client.beta.sessions.create({ agent: agent.id, environment_id: env.id, vault_ids: [vault.id] });
 ```
 
-camelRun stores `static_bearer`, `mcp_oauth` (refreshed by camelRun) and `environment_variable` credentials. An
+camelRun stores `static_bearer`, `mcp_oauth` (refreshed by camelRun), `environment_variable` and `wag` (workload
+authorization grant) credentials. A `wag` credential holds no secret: it names the MCP server (`mcp_server_url`, plus
+optional `scope` and `aud_tenant`), and its `issuer` is camelRun's, not Anthropic's: one per account on hosted camelRun
+(`https://<host>/v2/issuers/iss_…`, once the deployment sets `WAG_ISSUER_BASE_URL`; until then creating one is a 400
+naming it), one per deployment on self-host. Register that issuer with
+the MCP server's authorization server in place of Anthropic's. Its auth fields cannot change (archive it and create a
+new one), and an archived `wag` credential has no `scope`, `aud_tenant` or `issuer`. An
 `environment_variable` credential works as at Anthropic: the sandbox sees only a placeholder in `secret_name`, and
 camelRun's egress gateway puts the secret in its place on HTTPS requests to the credential's `allowed_hosts`, in the
 parts `injection_location` enables. For an imported session, you can instead put each token on the server it belongs to:
@@ -304,7 +310,10 @@ configuration.
 - **`packages` are not installed.** An environment with any is refused with `400`; install them from bash in the
   session. `networking: limited` is enforced, as on Anthropic: the sandbox, `web_fetch` and `web_search` reach only
   `allowed_hosts` (plus the package registries with `allow_package_managers`), and everything else is blocked.
-- **Vaults hold `static_bearer`, `mcp_oauth` and `environment_variable` credentials.**
+- **Vaults hold `static_bearer`, `mcp_oauth`, `environment_variable` and `wag` credentials.** A `wag` credential names
+  camelRun's issuer, so the MCP server's authorization server must trust that issuer instead of Anthropic's.
+  Until grant signing and the token exchange land, a session's MCP server bound to a `wag` credential connects
+  without a token (the `wag` credential still wins the server's URL over later vaults).
 - **No prebuilt skills or self-hosted
   environments.** These answer with a clear `400`. Use camelRun repos, skills and `delegate` instead.
 - **Multiagent: the subagents roster only.** `multiagent` runs its roster on camelRun's `delegate` builtin, with

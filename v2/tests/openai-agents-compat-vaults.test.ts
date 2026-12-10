@@ -213,8 +213,10 @@ test("OpenAI Agents API vaults with the official SDK", { timeout: 600_000 }, asy
 
   await t.test("unknown credential types, duplicates and bad URLs are refused", async () => {
     // mcp_oauth (openai-agents-compat-vault-oauth.test.ts) and environment_variable credentials (below) are supported.
+    // `wag` is a Claude Managed Agents credential type: the OpenAI facade refuses it as unknown.
     for (const auth of [
       { type: "api_key", token: "x" },
+      { type: "wag", mcp_server_url: `${mcpBase}/crm-wag` },
     ] as const) {
       await assert.rejects(agents.vaults.credentials.create(vaultId, { name: "x", auth: auth as never }), (err: unknown) => {
         assert.ok(err instanceof OpenAI.BadRequestError, String(err));

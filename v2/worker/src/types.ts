@@ -220,6 +220,13 @@ export interface Env {
   TOOL_IDENTITY_NEXT_PUBLIC_JWK?: string;
   /** Rotation: the public JWK that signed until the switch, published while its tokens live. Never a leaked key. */
   TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK?: string;
+  /**
+   * Workload authorization grants (credentials/wag.ts): the base of this deployment's grant issuers, e.g.
+   * `https://run.camelai.com/v2` (https, no query or fragment). Unset: `wag` credentials are refused.
+   */
+  WAG_ISSUER_BASE_URL?: string;
+  /** `tenant` (default, hosted): one issuer per tenant; `deployment` (self-host, BYO): one issuer for the deployment. */
+  WAG_ISSUER_MODE?: string;
   /** Rollout only: `observe` signs MCP audiences the old way and logs what the new rule would change (tool-identity.ts). */
   MCP_AUDIENCE_POLICY?: string;
   DEFAULT_MODEL?: string;
