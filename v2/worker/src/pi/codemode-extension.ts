@@ -15,6 +15,7 @@ import {
   type CodemodeRunOptions,
   type CodemodeSandboxBase,
 } from "@earendil-works/pi-codemode/portable";
+import { parseCodemodeSource } from "@earendil-works/pi-codemode/source";
 import {
   CODEMODE_TOOL_NAME,
   createCodemodeExtension,
@@ -47,6 +48,10 @@ import type { Env } from "../types.ts";
 
 export const DEFAULT_CODEMODE_INTERRUPT_BUDGET = 500_000;
 export const DEFAULT_CODEMODE_MEMORY_LIMIT_BYTES = 32 * 1024 * 1024;
+/** Default active-execution cap (excluding parked waits): 15 min, matching `CODEMODE_MAX_TIMEOUT_MS`. */
+export const DEFAULT_CODEMODE_MAX_ACTIVE_MS = 15 * 60_000;
+/** Fallback poll interval while the VM sits idle with outstanding nested calls. */
+export const DEFAULT_CODEMODE_BARRIER_POLL_MS = 5_000;
 
 export interface CamelRunCodemodeOptions {
   /** Worker env carrying the `CODEMODE_SANDBOX` cross-worker Durable Object binding. */
@@ -73,12 +78,15 @@ export interface CamelRunCodemodeOptions {
    * to park and tear down its sandbox (default: Class A `isClassAParkedCall`).
    */
   shouldParkNestedCall?: CodemodeParkBarrierPredicate;
-  /** Optional active-execution budget in ms, excluding parked wait time. */
+  /** Active-execution budget in ms, excluding parked wait time (default 15 min). */
   maxActiveMs?: number;
+  /** Fallback barrier re-check interval in ms when idle with outstanding calls (default 5 s). */
+  barrierPollMs?: number;
 }
 
 type CodemodeParkCheckpoint = { activeMs: number };
 
+// Mirrors private CodemodeRunDoc in @earendil-works/pi-durable (dist/codemode/codemode.js, kind "pi.codemode.run", v1); re-check on pi bumps.
 const CodemodeRunReadDoc = defineDoc<{ result?: JsonObject }>({
   kind: "pi.codemode.run",
   version: 1,
@@ -125,6 +133,14 @@ export function createCamelRunCodemodeExtension(
   };
   const extension = createCodemodeExtension({ sandbox, ...baseToolOptions });
   const shouldPark = options.shouldParkNestedCall ?? isClassAParkedCall;
+  const maxActiveMs =
+    typeof options.maxActiveMs === "number" && Number.isFinite(options.maxActiveMs) && options.maxActiveMs > 0
+      ? options.maxActiveMs
+      : DEFAULT_CODEMODE_MAX_ACTIVE_MS;
+  const barrierPollMs =
+    typeof options.barrierPollMs === "number" && Number.isFinite(options.barrierPollMs) && options.barrierPollMs > 0
+      ? options.barrierPollMs
+      : DEFAULT_CODEMODE_BARRIER_POLL_MS;
 
   // Replace `extension.tools[0]` directly (never `wrapTool`, whose `composites` check forbids outer parks).
   const tools = extension.tools?.map((tool) =>
@@ -136,7 +152,8 @@ export function createCamelRunCodemodeExtension(
               sandbox,
               baseToolOptions,
               shouldPark,
-              ...(options.maxActiveMs !== undefined ? { maxActiveMs: options.maxActiveMs } : {}),
+              maxActiveMs,
+              barrierPollMs,
             }),
         } as ToolRegistration)
       : tool,
@@ -154,11 +171,32 @@ function parseVmCallId(key: string | undefined): number | undefined {
   return Number.isInteger(id) && id > 0 ? id : undefined;
 }
 
+function stripTimeoutOption(source: string): { code: string; timeoutMs?: number } {
+  try {
+    const parsed = parseCodemodeSource(source);
+    if (parsed.options.timeoutMs === undefined) return { code: source };
+    const header =
+      parsed.options.maxOutputTokens !== undefined
+        ? `// @options: ${JSON.stringify({ max_output_tokens: parsed.options.maxOutputTokens })}`
+        : "//";
+    return { code: `${header}${parsed.code}`, timeoutMs: parsed.options.timeoutMs };
+  } catch {
+    return { code: source };
+  }
+}
+
+function activeTimeoutResult(limitMs: number): ToolExecutionResult {
+  return {
+    output: [{ type: "text", text: `Script exceeded active execution time limit (${limitMs}ms).` }],
+    isError: true,
+  };
+}
+
 function logIfResumeIncompatible(result: ToolExecutionResult | ToolPark, api: ToolExecutionApi): void {
   if (result.kind !== undefined || result.isError !== true) return;
   const first = result.output?.[0];
   if (first?.type === "text" && first.text.startsWith("The script cannot resume:")) {
-    logEvent("codemode_resume_incompatible", { taskId: api.taskId, callId: api.callId });
+    logEvent("codemode_resume_incompatible", { taskId: api.taskId, callId: api.callId, detail: first.text.slice(0, 300) });
   }
 }
 
@@ -170,26 +208,29 @@ async function executeParkableCodemode(
     sandbox: RemoteCodemodeSandbox;
     baseToolOptions: Omit<CodemodeToolOptions, "sandbox">;
     shouldPark: CodemodeParkBarrierPredicate;
-    maxActiveMs?: number;
+    maxActiveMs: number;
+    barrierPollMs: number;
   },
 ): Promise<ToolExecutionResult | ToolPark> {
+  const stripped = typeof args.code === "string" ? stripTimeoutOption(args.code) : { code: args.code };
+  const sanitizedArgs = stripped.code === args.code ? args : { ...args, code: stripped.code };
+  const effectiveMaxActiveMs =
+    stripped.timeoutMs !== undefined ? Math.min(opts.maxActiveMs, stripped.timeoutMs) : opts.maxActiveMs;
   const checkpointActiveMs = (api.checkpoint as CodemodeParkCheckpoint | undefined)?.activeMs;
   const priorActiveMs =
     typeof checkpointActiveMs === "number" && Number.isFinite(checkpointActiveMs) && checkpointActiveMs >= 0
       ? checkpointActiveMs
       : 0;
+  const remainingActiveMs = effectiveMaxActiveMs - priorActiveMs;
   const attemptStartedAt = api.now();
-  if (opts.maxActiveMs !== undefined && priorActiveMs >= opts.maxActiveMs) {
+  if (remainingActiveMs <= 0) {
     const existing = await api.snapshot(CodemodeRunReadDoc, api.taskId, context);
     if (existing?.result !== undefined) {
       const existingResult = existing.result as unknown as ToolExecutionResult;
       logIfResumeIncompatible(existingResult, api);
       return existingResult;
     }
-    return {
-      output: [{ type: "text", text: `Script exceeded active execution time limit (${opts.maxActiveMs}ms).` }],
-      isError: true,
-    };
+    return activeTimeoutResult(effectiveMaxActiveMs);
   }
 
   const innerController = new AbortController();
@@ -209,16 +250,26 @@ async function executeParkableCodemode(
   let stateVersion = 0;
   let finished = false;
   let parked = false;
+  let timedOut = false;
   let parkedTaskIds: TaskId[] = [];
   let barrierInFlight: Promise<void> | undefined;
   let recheckNeeded = false;
+  let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
   let liveWatch: DocumentWatch<Readonly<LiveState>> | undefined;
   let liveWatchAttached = false;
   let liveWatchPromise: Promise<void> | undefined;
 
+  const clearFallbackTimer = (): void => {
+    if (fallbackTimer !== undefined) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = undefined;
+    }
+  };
+
   const isBarrierReadySync = (): boolean =>
     !finished &&
     !parked &&
+    !timedOut &&
     !innerController.signal.aborted &&
     !context.abortSignal?.aborted &&
     inFlightCommits === 0 &&
@@ -229,15 +280,40 @@ async function executeParkableCodemode(
     unansweredCalls.size === activeNested.size &&
     [...unansweredCalls].every((id) => activeNested.has(id));
 
+  const armFallbackTimer = (): void => {
+    if (fallbackTimer !== undefined || !isBarrierReadySync()) return;
+    fallbackTimer = setTimeout(() => {
+      fallbackTimer = undefined;
+      scheduleBarrierCheck();
+    }, opts.barrierPollMs);
+  };
+
+  const activeTimer = setTimeout(() => {
+    if (finished || parked || timedOut || context.abortSignal?.aborted) return;
+    timedOut = true;
+    clearFallbackTimer();
+    innerController.abort(new Error("codemode_active_timeout"));
+  }, remainingActiveMs);
+
   const runBarrierCheck = async (): Promise<void> => {
     while (isBarrierReadySync()) {
+      clearFallbackTimer();
       recheckNeeded = false;
       const epoch = stateVersion;
       const entries = [...activeNested.values()];
       let records: Awaited<ReturnType<ToolExecutionApi["getTask"]>>[];
       try {
         records = await Promise.all(entries.map((entry) => api.getTask(entry.taskId, watchContext)));
-      } catch {
+      } catch (err) {
+        if (!finished && !parked && !timedOut && !watchController.signal.aborted) {
+          logEvent("codemode_barrier_check_failed", {
+            taskId: api.taskId,
+            callId: api.callId,
+            phase: "getTask",
+            error: err instanceof Error ? err.message : String(err),
+          });
+          armFallbackTimer();
+        }
         return;
       }
       if (epoch !== stateVersion || !isBarrierReadySync()) {
@@ -256,17 +332,21 @@ async function executeParkableCodemode(
         }),
       );
       if (allParked) {
+        clearFallbackTimer();
         parkedTaskIds = entries.map((entry) => entry.taskId);
         parked = true;
         innerController.abort(new Error("codemode_park"));
         return;
       }
-      if (!recheckNeeded) break;
+      if (!recheckNeeded) {
+        armFallbackTimer();
+        break;
+      }
     }
   };
 
   const scheduleBarrierCheck = (): void => {
-    if (finished || parked) return;
+    if (finished || parked || timedOut) return;
     if (barrierInFlight) {
       recheckNeeded = true;
       return;
@@ -274,7 +354,7 @@ async function executeParkableCodemode(
     if (!isBarrierReadySync()) return;
     barrierInFlight = runBarrierCheck().finally(() => {
       barrierInFlight = undefined;
-      if (recheckNeeded && !finished && !parked) {
+      if (recheckNeeded && !finished && !parked && !timedOut) {
         recheckNeeded = false;
         scheduleBarrierCheck();
       }
@@ -282,19 +362,19 @@ async function executeParkableCodemode(
   };
 
   const attachLiveWatch = (): void => {
-    if (liveWatchAttached || liveWatchPromise || finished || parked) return;
+    if (liveWatchAttached || liveWatchPromise || finished || parked || timedOut) return;
     liveWatchPromise = api
       .watchDoc(LiveDoc, api.conversationId, watchContext)
       .then(async (watch) => {
         if (!watch) return;
-        if (finished || parked || watchController.signal.aborted) {
+        if (finished || parked || timedOut || watchController.signal.aborted) {
           await watch.stop().catch(() => {});
           return;
         }
         liveWatch = watch;
         liveWatchAttached = true;
         watch.start(async (call) => {
-          if (call.kind !== "value" || activeNested.size === 0 || finished || parked) return;
+          if (call.kind !== "value" || activeNested.size === 0 || finished || parked || timedOut) return;
           const slots = call.value.nestedTools;
           if (!slots?.length) return;
           const tracked = new Set([...activeNested.values()].map((entry) => entry.taskId));
@@ -304,7 +384,17 @@ async function executeParkableCodemode(
         });
         scheduleBarrierCheck();
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (!finished && !parked && !timedOut && !watchController.signal.aborted) {
+          logEvent("codemode_barrier_check_failed", {
+            taskId: api.taskId,
+            callId: api.callId,
+            phase: "watchDoc",
+            error: err instanceof Error ? err.message : String(err),
+          });
+          armFallbackTimer();
+        }
+      })
       .finally(() => {
         liveWatchPromise = undefined;
       });
@@ -315,6 +405,7 @@ async function executeParkableCodemode(
       const innerRun = opts.sandbox.start(code, {
         ...runOptions,
         onCall(call) {
+          clearFallbackTimer();
           unansweredCalls.add(call.id);
           vmIssued = Math.max(vmIssued, call.id);
           stateVersion++;
@@ -336,6 +427,7 @@ async function executeParkableCodemode(
           return innerRun.finished;
         },
         deliver(seq, now, id, outcome) {
+          clearFallbackTimer();
           unansweredCalls.delete(id);
           deliveredSeq = Math.max(deliveredSeq, seq);
           stateVersion++;
@@ -398,12 +490,12 @@ async function executeParkableCodemode(
 
   const baseTool = createCodemodeTool({ sandbox: instrumentedSandbox, ...opts.baseToolOptions });
   try {
-    const result = await baseTool.execute(args, wrappedApi, innerContext);
+    const result = await baseTool.execute(sanitizedArgs, wrappedApi, innerContext);
     logIfResumeIncompatible(result, api);
     return result;
   } catch (error) {
     // Test signal.aborted (not error instanceof) because in-flight call rejection can throw first.
-    if (!parked || !innerController.signal.aborted || context.abortSignal?.aborted || parkedTaskIds.length === 0) {
+    if (context.abortSignal?.aborted || !innerController.signal.aborted || (!parked && !timedOut)) {
       throw error;
     }
     if (pendingCommits.size > 0) {
@@ -416,7 +508,16 @@ async function executeParkableCodemode(
       logIfResumeIncompatible(decidedResult, api);
       return decidedResult;
     }
+    if (timedOut) {
+      return activeTimeoutResult(effectiveMaxActiveMs);
+    }
+    if (parkedTaskIds.length === 0) {
+      throw error;
+    }
     const activeMs = priorActiveMs + Math.max(0, api.now() - attemptStartedAt);
+    if (activeMs >= effectiveMaxActiveMs) {
+      return activeTimeoutResult(effectiveMaxActiveMs);
+    }
     return {
       kind: "wait",
       on: parkedTaskIds,
@@ -425,6 +526,8 @@ async function executeParkableCodemode(
     };
   } finally {
     finished = true;
+    clearTimeout(activeTimer);
+    clearFallbackTimer();
     watchController.abort();
     await liveWatchPromise;
     await liveWatch?.stop().catch(() => {});

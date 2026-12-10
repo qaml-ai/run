@@ -7,8 +7,8 @@
  * the codemode call that made it) and attaches them to that codemode call's result, after its text, each labelled with
  * the tool that produced it. Images the script already showed are not attached twice.
  *
- * It also bounds codemode's explicit per-call timeout: there is no default wall-clock timeout (so parked scripts can
- * wait past 15 minutes), while a first line `// @options: {"timeout_ms": 300000}` sets one up to
+ * It also bounds codemode's explicit per-call timeout: scripts have a 15-minute active execution time limit
+ * (excluding parked waits), and a first line `// @options: {"timeout_ms": 300000}` sets a lower active-time cap up to
  * `CODEMODE_MAX_TIMEOUT_MS`; a larger value is refused, not cut.
  */
 import { Buffer } from "node:buffer";
@@ -20,8 +20,8 @@ import type { NestedToolCallRecord } from "../types.ts";
 import { persistPiImage } from "./image-storage.ts";
 
 export const CODEMODE_MAX_TIMEOUT_MS = 15 * 60_000;
-/** How long nested tool image attachments stay in SQLite (matches parked human/client tool 14-day TTL). */
-export const CODEMODE_ATTACHMENT_TTL_MS = 14 * 24 * 60 * 60_000;
+/** How long nested tool image attachments stay in SQLite (30 days, covering chained 14-day parked waits). */
+export const CODEMODE_ATTACHMENT_TTL_MS = 30 * 24 * 60 * 60_000;
 export const CODEMODE_MAX_ATTACHED_IMAGES = 10;
 export const MAX_NESTED_OUTPUT_CHARS = 256 * 1024;
 
@@ -56,7 +56,7 @@ export function sqlAttachmentStore(sql: SqlStorage): CodemodeAttachmentStore {
   const ensure = () => {
     if (ready) return;
     sql.exec(`CREATE TABLE IF NOT EXISTS codemode_attachments (parent_call_id TEXT NOT NULL, seq INTEGER PRIMARY KEY AUTOINCREMENT, tool TEXT NOT NULL, block_json TEXT NOT NULL, created_at INTEGER NOT NULL)`);
-    // Rows of a codemode call that never finished (aborted run) go after 14 days (matching parked human/client TTL).
+    // Rows of a codemode call that never finished (aborted run) go after 30 days (covering chained 14-day parks).
     sql.exec(`DELETE FROM codemode_attachments WHERE created_at < ?1`, Date.now() - CODEMODE_ATTACHMENT_TTL_MS);
     ready = true;
   };

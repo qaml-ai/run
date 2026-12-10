@@ -1,13 +1,8 @@
-import type { TaskId } from "@earendil-works/pi-durable";
+import type { TaskId, TaskRecord } from "@earendil-works/pi-durable";
 
 /** Task statuses reported by `pi-durable` `TaskRecord.state.status`. */
 export type CodemodeNestedTaskStatus =
-  | "pending"
-  | "running"
-  | "sleeping"
-  | "waiting"
-  | "completing"
-  | "terminal"
+  | TaskRecord<unknown, unknown, unknown>["state"]["status"]
   | undefined;
 
 /** Snapshot of an in-flight nested tool call evaluated by a codemode park barrier predicate. */
