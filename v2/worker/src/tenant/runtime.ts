@@ -479,7 +479,11 @@ export async function scheduleJob(t: Tenant, id:TenantAlarmJobId, at:number): Pr
     return;
   }
   const due=t.alarmJobs.dueAt(id);
-  if(due!==undefined && due<=at) return;
+  if(due!==undefined && due<=at) {
+    // Repair a lost platform alarm if an earlier pushSync succeeded before setAlarm threw.
+    await t.alarmJobs.rearm();
+    return;
+  }
   await t.alarmJobs.push({id,fn:id,time:at,retry:"retry"});
 }
 

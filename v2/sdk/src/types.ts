@@ -780,7 +780,7 @@ export interface RepoCheckpointEventData {
   seq: number;
   source: RepoEventSource;
   actor?: string;
-  changes: RepoFileChangeCounts;
+  changes?: RepoFileChangeCounts;
   coalesced: boolean;
   windowMs?: number;
 }

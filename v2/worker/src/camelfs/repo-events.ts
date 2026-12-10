@@ -24,6 +24,8 @@ export const REPO_EVENTS_NO_SUBSCRIBER_TTL_MS = 2 * 60_000;
 export const REPO_EVENT_MISSING_METHOD_RETRY_MS = 60_000;
 /** Maximum age an unhanded event waits across missing-method retries before being dropped with a critical signal. */
 export const REPO_EVENT_MISSING_METHOD_MAX_AGE_MS = 24 * 60 * 60_000;
+/** Bound on a single `TenantDO.emitRepoEvents` handoff RPC so a hung call cannot pin flush/alarm handlers. */
+export const REPO_EVENT_HANDOFF_TIMEOUT_MS = 30_000;
 /** Bound on the best-effort final handoff attempted before deleting a lineage. */
 export const REPO_EVENT_DELETE_FLUSH_TIMEOUT_MS = 2_000;
 /** Floor delay before re-arming a LineageDO alarm after a failed flush or overdue row (prevents tight loops). */
@@ -37,6 +39,8 @@ export const REPO_TIMING_MAX_WAIT = 1 as const;
 export const REPO_TIMING_NO_SUB_TTL = 2 as const;
 export const REPO_TIMING_MISSING_RETRY = 3 as const;
 export const REPO_TIMING_MISSING_MAX_AGE = 4 as const;
+export const REPO_TIMING_HANDOFF_TIMEOUT = 5 as const;
+export const REPO_TIMING_DELETE_FLUSH_TIMEOUT = 6 as const;
 
 export interface EmitRepoEventsResult {
   accepted: number;
@@ -65,7 +69,8 @@ export interface RepoCheckpointEventData {
   seq: number;
   source: RepoEventSource;
   actor?: string;
-  changes: RepoFileChangeCounts;
+  /** File change counts; omitted when tracking was skipped because the mute TTL expired mid-commit. */
+  changes?: RepoFileChangeCounts;
   coalesced: boolean;
   windowMs?: number;
 }

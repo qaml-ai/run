@@ -1,8 +1,8 @@
 // TenantDO durable repository webhook ingestion and fork emission.
-// Leaf module with zero runtime imports so dynamic `import()` never splits a shared TenantDO chunk.
+// Lazy leaf importing only `./webhook-delivery-sql.ts` (zero runtime imports) so TenantDO stays under its split budget.
 import type { EmitRepoEventsResult, RepoForkedFromInput, SealedRepoEvent } from "../camelfs/repo-events.ts";
-import type { QueueMessagePayload } from "../types.ts";
 import type { Tenant } from "./context.ts";
+import { insertTenantWebhookDelivery, minTenantWebhookDueAt } from "./webhook-delivery-sql.ts";
 
 const seenReady = new WeakSet<SqlStorage>();
 
@@ -47,16 +47,6 @@ const hasSub = (rows: Array<{ events_json: string }>, ev: string) =>
 const repoIdOf = (sql: SqlStorage, lineage: string): string | null =>
   sql.exec<{ id: string }>("SELECT id FROM repos WHERE lineage=? LIMIT 1", lineage).toArray()[0]?.id ?? null;
 
-function insertDelivery(sql: SqlStorage, id: string, message: QueueMessagePayload, nextAttemptAt: number): void {
-  sql.exec(
-    "INSERT OR IGNORE INTO tenant_webhook_deliveries(id,message_json,next_attempt_at,required,created_at)VALUES(?,?,?,0,?)",
-    id,
-    JSON.stringify(message),
-    nextAttemptAt,
-    nextAttemptAt,
-  );
-}
-
 function deliverUnseen(
   sql: SqlStorage,
   eventId: string,
@@ -69,7 +59,13 @@ function deliverUnseen(
 ): boolean {
   if (prune) sql.exec("DELETE FROM repo_event_seen WHERE seen_at<?", now - 86_400_000);
   if (sql.exec("INSERT OR IGNORE INTO repo_event_seen VALUES(?,?)", eventId, now).rowsWritten <= 0) return false;
-  insertDelivery(sql, eventId, { kind: "webhook", tenantId, eventType, eventId, createdAt, payload: buildPayload() }, now);
+  insertTenantWebhookDelivery(
+    sql,
+    eventId,
+    { kind: "webhook", tenantId, eventType, eventId, createdAt, payload: buildPayload() },
+    now,
+    0,
+  );
   return true;
 }
 
@@ -142,7 +138,7 @@ export async function emitRepoEvents(
   const now = Date.now();
   const sql = t.ctx.storage.sql;
   ensureSeen(sql);
-  const res = runTx(t, (): EmitRepoEventsResult => {
+  const { res, due } = runTx(t, () => {
     const rows = qHooks(sql);
     const chk = hasSub(rows, "repo.checkpoint");
     const rst = hasSub(rows, "repo.restored");
@@ -175,8 +171,10 @@ export async function emitRepoEvents(
       pruned = true;
       if (ok) enqueued++;
     }
-    return { accepted, enqueued, subscribed: { checkpoint: chk, restored: rst } };
+    const res: EmitRepoEventsResult = { accepted, enqueued, subscribed: { checkpoint: chk, restored: rst } };
+    // Re-check outbox when accepted > 0 so a deduped retry re-arms after a prior kick failure.
+    return { res, due: enqueued > 0 ? now : accepted > 0 ? minTenantWebhookDueAt(sql) : null };
   });
-  if (res.enqueued > 0) await kick(t, now);
+  if (res.enqueued > 0 || (due !== null && due <= now)) await kick(t, now);
   return res;
 }

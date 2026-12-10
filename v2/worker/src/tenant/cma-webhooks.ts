@@ -11,14 +11,13 @@ import { extractApiError, type QueueMessagePayload } from "../types.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
 import { neverInitialized, scheduleJob } from "./runtime.ts";
 import { TENANT_WEBHOOK_OUTBOX_JOB, type WebhookDeliveryResult } from "./shared.ts";
+import { insertTenantWebhookDelivery, minTenantWebhookDueAt } from "./webhook-delivery-sql.ts";
 
 /** Non-required TenantDO outbox deliveries (CMA webhooks, non-required webhooks) are dropped after this many attempts. */
 export const TENANT_WEBHOOK_MAX_ATTEMPTS = 12;
 
 export function nextTenantWebhookDueAt(t: Tenant): number | null {
-  const next = t.ctx.storage.sql
-    .exec<{ due: number | null }>("SELECT MIN(next_attempt_at) AS due FROM tenant_webhook_deliveries")
-    .one().due;
+  const next = minTenantWebhookDueAt(t.ctx.storage.sql);
   return next === null ? null : Math.max(next, Date.now() + 250);
 }
 
@@ -38,13 +37,7 @@ async function enqueueTenantWebhookDeliveries(
   const sql = t.ctx.storage.sql;
   const write = () => {
     for (const entry of entries) {
-      sql.exec(
-        "INSERT OR IGNORE INTO tenant_webhook_deliveries(id,message_json,next_attempt_at,required,created_at)VALUES(?1,?2,?3,?4,?3)",
-        entry.id,
-        JSON.stringify(entry.message),
-        now,
-        entry.required,
-      );
+      insertTenantWebhookDelivery(sql, entry.id, entry.message, now, entry.required);
     }
   };
   if (typeof t.ctx.storage.transactionSync === "function") t.ctx.storage.transactionSync(write);

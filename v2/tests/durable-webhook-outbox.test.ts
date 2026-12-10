@@ -46,6 +46,8 @@ const delegation = await import("../worker/src/agent/delegation.ts");
 const engineRuns = await import("../worker/src/pi/engine-runs.ts");
 const cmaStore = await import("../worker/src/compat/anthropic/webhook-store.ts");
 const tenantCma = await import("../worker/src/tenant/cma-webhooks.ts");
+const tenantRepoEvents = await import("../worker/src/tenant/repo-events.ts");
+const tenantWebhookSql = await import("../worker/src/tenant/webhook-delivery-sql.ts");
 const tenantRuntime = await import("../worker/src/tenant/runtime.ts");
 const { TENANT_WEBHOOK_OUTBOX_JOB } = await import("../worker/src/tenant/shared.ts");
 const { refreshVaultCredential } = await import("../worker/src/compat/vault-oauth.ts");
@@ -620,6 +622,7 @@ describe("Durable CMA webhooks (AgentDO + TenantDO outbox)", () => {
     t.mock.method(console, "warn", () => {});
 
     const fx = makeTenant();
+    await fx.flushWaitUntil();
     const created = await cmaStore.createCmaWebhookEndpoint(fx.sql, VAULT_SECRET, {
       url: "https://hooks.example.com/cma",
       enabledEvents: ["agent.created", "vault_credential.refresh_failed"],
@@ -668,6 +671,7 @@ describe("Durable CMA webhooks (AgentDO + TenantDO outbox)", () => {
 
   it("awaits durable persistence for vault_credential.refresh_failed before refreshVaultCredential returns", async () => {
     const fx = makeTenant();
+    await fx.flushWaitUntil();
     await cmaStore.createCmaWebhookEndpoint(fx.sql, VAULT_SECRET, {
       url: "https://hooks.example.com/cma-oauth",
       enabledEvents: ["vault_credential.refresh_failed"],
@@ -726,5 +730,63 @@ describe("Durable CMA webhooks (AgentDO + TenantDO outbox)", () => {
     const rows = fx.sql.exec<{ id: string }>("SELECT id FROM tenant_webhook_deliveries").toArray();
     assert.equal(rows.length, 1, "vault_credential.refresh_failed must be persisted before refreshVaultCredential returns");
     assert.notEqual(fx.getAlarm(), null, "TenantDO alarm must be armed before returning");
+  });
+
+  it("shares tenant_webhook_deliveries SQL across outboxes (N2) and repairs lost setAlarm on deduped retry (F2)", async (t) => {
+    const deliveredIds: string[] = [];
+    t.mock.method(globalThis, "fetch", async (input: RequestInfo, init?: RequestInit) => {
+      if (String(input).includes("/repo")) deliveredIds.push(new Headers(init?.headers).get("x-camelrun-delivery") ?? "");
+      return new Response(null, { status: 204 });
+    });
+
+    const fx = makeTenant();
+    await fx.flushWaitUntil();
+    const { createWebhook, listEnabledWebhookTargets } = await import("../worker/src/tenant/channels.ts");
+    await createWebhook(fx.tenant, { url: "https://hooks.example.com/repo", events: ["repo.checkpoint"] });
+    (fx.tenant as unknown as Record<string, unknown>).listEnabledWebhookTargets = () => listEnabledWebhookTargets(fx.tenant);
+    (fx.tenant as unknown as Record<string, unknown>).recordWebhookDeliveries = async () => {};
+
+    // N2 parity against real tenant_webhook_deliveries DDL.
+    const msg: Extract<QueueMessagePayload, { kind: "webhook" }> = {
+      kind: "webhook", tenantId: TENANT_ID, eventType: "repo.checkpoint", eventId: "evt_parity", createdAt: 1_000, payload: {},
+    };
+    tenantWebhookSql.insertTenantWebhookDelivery(fx.sql, "evt_parity", msg, 1_234, 0);
+    assert.equal(tenantWebhookSql.minTenantWebhookDueAt(fx.sql), 1_234);
+    fx.sql.exec("DELETE FROM tenant_webhook_deliveries WHERE id = 'evt_parity'");
+
+    // F2: inject setAlarm failure after pushSync writes the job row, then verify deduped retry repairs the alarm.
+    const origSetAlarm = fx.storage.setAlarm.bind(fx.storage);
+    let failSetAlarm = true;
+    fx.storage.setAlarm = async (at: number | Date) => {
+      if (failSetAlarm) { failSetAlarm = false; throw new Error("injected setAlarm failure"); }
+      return origSetAlarm(at);
+    };
+
+    const evt = {
+      eventId: "evt_repo_chk_lin1_1_aaaaaaaaaaaa",
+      eventType: "repo.checkpoint" as const,
+      tenantId: TENANT_ID,
+      lineage: "lin_1",
+      createdAt: Date.now(),
+      data: { lineage: "lin_1", tenantId: TENANT_ID, ref: "refs/heads/main", commit: "a".repeat(64), parentCommit: null, commitCount: 1, seq: 1, source: "api" as const, coalesced: false },
+    };
+
+    await assert.rejects(
+      tenantRepoEvents.emitRepoEvents(fx.tenant, [evt], () => false, () => ({ id: TENANT_ID }), tenantCma.kickTenantWebhookOutbox),
+      /injected setAlarm failure/,
+    );
+    assert.equal(fx.getAlarm(), null);
+    assert.ok(fx.tenant.alarmJobs.get(TENANT_WEBHOOK_OUTBOX_JOB));
+
+    const retryRes = await tenantRepoEvents.emitRepoEvents(
+      fx.tenant, [evt], () => false, () => ({ id: TENANT_ID }), tenantCma.kickTenantWebhookOutbox,
+    );
+    assert.equal(retryRes.accepted, 1);
+    assert.equal(retryRes.enqueued, 0);
+    assert.notEqual(fx.getAlarm(), null);
+
+    await fx.flushWaitUntil();
+    assert.deepEqual(deliveredIds, [evt.eventId]);
+    assert.equal(fx.sql.exec<{ n: number }>("SELECT count(*) AS n FROM tenant_webhook_deliveries").one().n, 0);
   });
 });
