@@ -36,6 +36,59 @@ export function hasScope(auth: AuthContext, required: string | readonly string[]
   return needed.some((req) => scopeGrants(held, req, auth.memberGrant));
 }
 
+/**
+ * Intersect start-time scopes with current scopes on workflow resume so a downgraded key or
+ * grant loses revoked privileges immediately while an upgraded key never gains more than it
+ * started with.
+ */
+export function intersectScopes(
+  startScopes: readonly string[],
+  startMemberGrant: boolean,
+  currentScopes: readonly string[],
+  currentMemberGrant: boolean,
+): { scopes: string[]; memberGrant?: true } {
+  if (startScopes.includes("*")) {
+    return {
+      scopes: [...currentScopes],
+      ...(currentMemberGrant ? { memberGrant: true as const } : {}),
+    };
+  }
+  if (currentScopes.includes("*")) {
+    return {
+      scopes: [...startScopes],
+      ...(startMemberGrant ? { memberGrant: true as const } : {}),
+    };
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (scope: string) => {
+    if (!seen.has(scope)) {
+      seen.add(scope);
+      out.push(scope);
+    }
+  };
+  for (const s of startScopes) {
+    if (s !== "*" && s !== "member" && scopeGrants(currentScopes, s, currentMemberGrant)) {
+      add(s);
+    }
+  }
+  for (const s of currentScopes) {
+    if (s !== "*" && s !== "member" && scopeGrants(startScopes, s, startMemberGrant)) {
+      add(s);
+    }
+  }
+  const bothMember =
+    startMemberGrant &&
+    startScopes.includes("member") &&
+    currentMemberGrant &&
+    currentScopes.includes("member");
+  if (bothMember) {
+    add("member");
+    return { scopes: out, memberGrant: true as const };
+  }
+  return { scopes: out };
+}
+
 export const AGENT_TOKEN_SCOPES = ["agent:run", "agent:read", "agent:input"] as const;
 
 export function canReceiveAgentToken(auth: AuthContext): boolean {

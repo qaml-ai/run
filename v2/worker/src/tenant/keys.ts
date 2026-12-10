@@ -6,7 +6,7 @@ import { assertNotManuallySuspended } from "../abuse-controls.ts";
 import { mintTenantApiKey, openSecret, sealSecret, vaultKeys } from "../crypto.ts";
 import { STARTER_CREDIT_MODEL } from "../starter-credit.ts";
 import type { OAuthCutoffs, MemberRevision } from "../teams.ts";
-import { ApiError, CONSOLE_MEMBER_KEY_NAME, CONSOLE_SESSION_KEY_NAME, isConsoleSignInKeyName, type DeclaredModelSpec, type ProviderApiStyle, type ProviderCredentials } from "../types.ts";
+import { ApiError, CONSOLE_MEMBER_KEY_NAME, CONSOLE_SESSION_KEY_NAME, extractApiError, isConsoleSignInKeyName, type DeclaredModelSpec, type ProviderApiStyle, type ProviderCredentials } from "../types.ts";
 import type { ApiKeyView, SealedProviderRow, TenantProfile, VerifiedApiKey } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
 import { apiError } from "../lib/error-codes.ts";
@@ -77,6 +77,37 @@ export async function verifyApiKey(t: Tenant, keyHash: string): Promise<Verified
   const profile = readProfileOrNull(t);
   if (!profile) return null;
   return verifyApiKeySync(t, profile, keyHash)?.auth ?? null;
+}
+
+/**
+ * Inspect an API key by its public `keyId` for workflow wake re-authorization.
+ * Returns `{ active: false }` if the key was deleted or the tenant is suspended.
+ */
+export async function inspectApiKeyById(
+  t: Tenant,
+  keyId: string,
+): Promise<{ active: boolean; scopes?: string[]; memberGrant?: true; accountId?: string }> {
+  if (neverInitialized(t)) return { active: false };
+  const profile = readProfileOrNull(t);
+  if (!profile) return { active: false };
+  let row: ReturnType<typeof activeApiKeySync>;
+  try {
+    row = activeApiKeySync(t, "id", keyId);
+  } catch (err) {
+    if (extractApiError(err)?.code === "tenant_suspended") return { active: false };
+    throw err;
+  }
+  if (!row) return { active: false };
+  const memberGrant =
+    row.scopes.includes("member") &&
+    (Boolean(row.accountId) ||
+      t.ctx.storage.sql.exec("SELECT 1 FROM tenant_kv WHERE k=?", `member_scope:${row.id}`).toArray().length > 0);
+  return {
+    active: true,
+    scopes: row.scopes,
+    ...(memberGrant ? { memberGrant: true as const } : {}),
+    ...(row.accountId ? { accountId: row.accountId } : {}),
+  };
 }
 
 export function verifyAgentTokenSync(t: Tenant, profile: TenantProfile, agentId: string, tokenHash: string): { tenantId: string; agentId: string } | null {

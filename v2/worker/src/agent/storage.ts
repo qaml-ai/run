@@ -362,6 +362,30 @@ export function ensureSql(t: Agent): void {
         created_at INTEGER NOT NULL,
         PRIMARY KEY (scope, step_key)
       );
+      CREATE TABLE IF NOT EXISTS workflow_waits (
+        wait_id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        call_id INTEGER,
+        kind TEXT NOT NULL,
+        tool_name TEXT,
+        status TEXT NOT NULL DEFAULT 'waiting',
+        is_slow INTEGER NOT NULL DEFAULT 0,
+        actor TEXT,
+        key_id TEXT,
+        prompt_json TEXT,
+        meta_json TEXT,
+        answer_json TEXT,
+        created_at INTEGER NOT NULL,
+        slow_at INTEGER,
+        next_poll_at INTEGER,
+        expires_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_wf_waits_wf ON workflow_waits(workflow_id, status);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_wf_waits_step ON workflow_waits(scope, step_key) WHERE status = 'waiting';
+      CREATE INDEX IF NOT EXISTS idx_wf_waits_due ON workflow_waits(status, expires_at);
       CREATE TABLE IF NOT EXISTS vm_session (
         branch TEXT PRIMARY KEY,
         vm_id TEXT NOT NULL,
@@ -439,6 +463,10 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["resumed_at", "INTEGER"],
     // SHA-256 of the script; a reused idempotencyKey with other code is `409 idempotency_conflict` (agent/workflows.ts).
     ["code_hash", "TEXT"],
+    ["park_count", "INTEGER NOT NULL DEFAULT 0"],
+    ["attempt_epoch", "INTEGER NOT NULL DEFAULT 1"],
+    ["active_elapsed_ms", "INTEGER NOT NULL DEFAULT 0"],
+    ["prelude_hash", "TEXT"],
   ]);
   t.sqlReady = true;
   startAlarmJobs(t);
