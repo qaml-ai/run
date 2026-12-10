@@ -209,6 +209,7 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
           author: `agent:${cfg.id}`,
           message: `codemode write ${filePath}`,
           puts: [{ path: filePath, content, mode: 0o644 }],
+          eventSource: "agent",
         });
         opts.onFilesChanged(out.changed);
         await opts.onRepoCommit(cfg.tenantId, repoId, out.commit);

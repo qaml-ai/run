@@ -1095,7 +1095,7 @@ export class ChannelDO extends DurableObject<Env> {
         const path = `channel-files/${event.id.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 60)}/${safeName}`;
         const out = await new CamelFsClient(this.env, cfg.tenantId).write(repo.lineage, {
           ref: repo.branch, author: `channel:${cfg.id}`, message: `channel file ${safeName}`,
-          puts: [{ path, base64: bytesToBase64(bytes) }],
+          puts: [{ path, base64: bytesToBase64(bytes) }], eventSource: "channel",
         });
         await getTenantStub(this.env, cfg.tenantId).updateRepoCommit(repo.repoId, out.commit);
         files.push({ path, commit: out.commit, contentType: (file.contentType ?? response.headers.get("content-type") ?? "application/octet-stream").split(";")[0]!.trim().toLowerCase() });

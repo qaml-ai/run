@@ -22,6 +22,13 @@ export function nextTenantWebhookDueAt(t: Tenant): number | null {
   return next === null ? null : Math.max(next, Date.now() + 250);
 }
 
+/** Arms `TENANT_WEBHOOK_OUTBOX_JOB` durably before returning and kicks an optional fast-path drain via `waitUntil`. */
+export async function kickTenantWebhookOutbox(t: Tenant, now = Date.now()): Promise<void> {
+  await scheduleJob(t, TENANT_WEBHOOK_OUTBOX_JOB, now + 250);
+  // Start now; the armed alarm is the durable backstop if this isolate goes away.
+  t.ctx.waitUntil(drainTenantWebhookOutboxNow(t));
+}
+
 /**
  * Persists outbound webhook messages synchronously to TenantDO SQLite, durably arms the
  * `TENANT_WEBHOOK_OUTBOX_JOB` alarm before returning, and kicks an optional fast-path drain via `waitUntil`.
@@ -50,9 +57,7 @@ async function enqueueTenantWebhookDeliveries(
   } else {
     write();
   }
-  await scheduleJob(t, TENANT_WEBHOOK_OUTBOX_JOB, now + 250);
-  // Start now; the armed alarm is the durable backstop if this isolate goes away.
-  t.ctx.waitUntil(drainTenantWebhookOutboxNow(t));
+  await kickTenantWebhookOutbox(t, now);
 }
 
 function drainTenantWebhookOutboxNow(t: Tenant): Promise<void> {

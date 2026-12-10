@@ -99,7 +99,7 @@ export function createBrowserSessionManager(d: BrowserSessionEngineDeps): Browse
       const cfg = d.getConfig();
       const { repoId, lineage, branch } = await d.ensureRepo();
       const cfs = new CamelFsClient(d.env, cfg.tenantId);
-      const out = await cfs.write(lineage, { ref: branch, holder: cfg.id, author: `agent:${cfg.id}`, message, puts: [{ path, base64, mode: 0o644 }] });
+      const out = await cfs.write(lineage, { ref: branch, holder: cfg.id, author: `agent:${cfg.id}`, message, puts: [{ path, base64, mode: 0o644 }], eventSource: "agent" });
       d.onFilesChanged(out.changed);
       await d.onRepoCommit(cfg.tenantId, repoId, out.commit);
       return path;

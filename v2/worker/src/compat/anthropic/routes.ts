@@ -3505,6 +3505,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         author: "anthropic-compat",
         message: `remove session resource ${found.resource.id as string}`,
         deletes: [found.repoPath],
+        eventSource: "api",
       });
       await cma.tenant.updateRepoCommit(repo.repoId, out.commit).catch(() => {});
     } catch (err) {

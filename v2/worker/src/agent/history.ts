@@ -336,6 +336,14 @@ export async function forkAgent(t: Agent, body?: {
       existingLineage: forkedLin.lineage,
       defaultRef: forkedLin.ref,
       commit: forkedLin.commit,
+      forkedFrom: {
+        repoId: sourceCfg.repoId ?? null,
+        lineage: sourceLineage,
+        sourceRef: sourceCfg.branch,
+        atCommit: forkedLin.commit,
+        source: "agent",
+        actor: `agent:${sourceCfg.id}`,
+      },
     });
     forkedRepoId = repoRec.repoId;
     forkedLineage = repoRec.lineage;

@@ -806,6 +806,7 @@ async function applyChanges(
     message,
     ...(puts.length > 0 ? { puts } : {}),
     ...(deletes.length > 0 ? { deletes } : {}),
+    suppressEvent: true,
   });
   await ctx.tenant.updateRepoCommit(doc.repoId, out.commit).catch(() => {});
   const now = new Date().toISOString();
@@ -1528,6 +1529,7 @@ async function writeRepoBatched(
       message: opts.message,
       ...(puts.length > 0 ? { puts } : {}),
       ...(dels.length > 0 ? { deletes: dels } : {}),
+      suppressEvent: true,
     });
     head = out.commit;
     opts.onCommit?.(start, end, out.commit);

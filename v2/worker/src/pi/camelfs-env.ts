@@ -708,6 +708,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         author: `agent:${opts.agentId}`,
         message: message ?? `write ${repoPath}`,
         puts: [put],
+        eventSource: "agent",
       });
       opts.onFilesChanged?.(out.changed);
       await opts.onRepoCommit?.(repoId, out.commit);
@@ -899,6 +900,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           author: `agent:${opts.agentId}`,
           message: `rename ${fromRel} -> ${toRel}`,
           moves: [{ from: fromRel, to: toRel }],
+          eventSource: "agent",
         });
         opts.onFilesChanged?.(out.changed);
         await opts.onRepoCommit?.(repoId, out.commit);
@@ -1037,6 +1039,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           author: `agent:${opts.agentId}`,
           message: `delete ${repoPath}`,
           deletes: [repoPath],
+          eventSource: "agent",
         });
         opts.onFilesChanged?.(out.changed);
         await opts.onRepoCommit?.(repoId, out.commit);

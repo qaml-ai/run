@@ -1188,6 +1188,7 @@ app.post("/v2/repos/:repoId/write", repoRoute("repo:write", async (c, { auth, te
     puts: body.puts,
     deletes: body.deletes,
     moves: body.moves,
+    eventSource: "api",
   });
   await tenantStub.updateRepoCommit(repo.repoId, out.commit);
   return c.json(out);
@@ -1219,14 +1220,23 @@ app.get("/v2/repos/:repoId/history", repoRoute("repo:read", async (c, { repo, cf
   })),
 ));
 
-app.post("/v2/repos/:repoId/fork", repoRoute("repo:write", async (c, { tenantStub, repo, cfs }) => {
+app.post("/v2/repos/:repoId/fork", repoRoute("repo:write", async (c, { auth, tenantStub, repo, cfs }) => {
   const body = await readOptionalJson<{ name?: string; sourceRef?: string; atCommit?: string }>(c);
-  const forked = await cfs.forkLineage(repo.lineage, { sourceRef: body.sourceRef || repo.defaultRef, atCommit: body.atCommit });
+  const sourceRef = body.sourceRef || repo.defaultRef;
+  const forked = await cfs.forkLineage(repo.lineage, { sourceRef, atCommit: body.atCommit });
   return c.json(await tenantStub.createRepo({
     name: body.name || `${repo.name}-fork`,
     existingLineage: forked.lineage,
     defaultRef: forked.ref,
     commit: forked.commit,
+    forkedFrom: {
+      repoId: repo.repoId,
+      lineage: repo.lineage,
+      sourceRef,
+      atCommit: forked.commit,
+      source: "api",
+      actor: `tenant:${auth.tenantId}`,
+    },
   }), 201);
 }));
 
@@ -1363,6 +1373,7 @@ app.post("/v2/repos/:repoId/restore", repoRoute("repo:write", async (c, { auth, 
       ...(holder ? { holder } : {}),
       author: `tenant:${auth.tenantId}`,
       message: body.message || "restore",
+      eventSource: "api",
     });
   } catch (err) {
     const apiErr = extractApiError(err);

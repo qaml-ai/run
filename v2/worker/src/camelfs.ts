@@ -10,6 +10,7 @@ import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./lib/wo
 import { vmSizesSupported, type VmSize } from "./lib/vm-size.ts";
 import { FetchError, fetchChecked } from "./lib/reliable.ts";
 import { retryWhileBindingPending } from "./camelfs/transfer-window.ts";
+import type { RepoEventSource } from "./camelfs/repo-events.ts";
 
 export interface CamelFsRefInfo {
   name: string;
@@ -42,6 +43,10 @@ export interface CamelFsWriteRequest {
   }>;
   deletes?: string[];
   moves?: Array<{ from: string; to: string }>;
+  /** Explicit webhook event source override (`"api"`, `"mcp"`, `"agent"`, `"channel"`). */
+  eventSource?: RepoEventSource;
+  /** Suppresses `repo.checkpoint` emission (for internal non-workspace lineages). */
+  suppressEvent?: boolean;
 }
 
 /** A lineage object still on code from before blob uploads (a deferred update): it updates when it next idles. */
@@ -556,10 +561,11 @@ export class CamelFsClient {
     if (req.puts?.some((p) => p.blob != null)) {
       throw new ApiError(501, "blob_upload_unsupported", "Blob puts need the Cloudflare camelFS backend");
     }
+    const { eventSource: _eventSource, suppressEvent: _suppressEvent, ...httpReq } = req;
     return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/write`, {
       lineage,
       scopes: ["repo:write"],
-      body: req,
+      body: httpReq,
     });
   }
 
@@ -704,15 +710,17 @@ export class CamelFsClient {
       holder?: string;
       author?: string;
       message?: string;
+      eventSource?: RepoEventSource;
     },
   ): Promise<{ commit: string; tree: string }> {
     if (this.nativeCloudflare) {
       return this.lineageStub(lineage).restore(req);
     }
+    const { eventSource: _eventSource, ...httpReq } = req;
     return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/restore`, {
       lineage,
       scopes: ["repo:write"],
-      body: req,
+      body: httpReq,
     });
   }
 

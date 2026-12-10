@@ -53,6 +53,7 @@ export async function stageFileToRepo(
     author: opts.author,
     message: opts.message,
     puts: [{ path: opts.path, base64: opts.base64 }],
+    suppressEvent: true,
   });
   await ctx.tenant.updateRepoCommit(repo.repoId, out.commit).catch(() => {});
   return { repo, commit: out.commit, created };
@@ -113,6 +114,7 @@ export async function materializeStagedFiles(
       author: opts.author,
       message: `${opts.messagePrefix} (${batch.length})`,
       puts: batch,
+      eventSource: "api",
     });
     commit = out.commit;
     batch = [];

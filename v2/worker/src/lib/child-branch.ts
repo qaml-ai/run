@@ -167,6 +167,14 @@ export async function provisionChildWorkspace(
       existingLineage: forked.lineage,
       defaultRef: forked.ref,
       commit: forked.commit,
+      forkedFrom: {
+        repoId: parentRepoId ?? null,
+        lineage: parentLineage,
+        sourceRef: parent.branch,
+        atCommit: forked.commit,
+        source: "agent",
+        ...(parent.agentId ? { actor: `agent:${parent.agentId}` } : {}),
+      },
     });
     return { repoId: repoRec.repoId, lineage: repoRec.lineage, branch: repoRec.defaultRef };
   }
