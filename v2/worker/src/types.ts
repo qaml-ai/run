@@ -725,12 +725,15 @@ export type RunStatus =
   | "failed"
   | "cancelled";
 
+export type CostSource = "openrouter" | "estimate";
+
 export interface RunUsage {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   costUsd: number;
+  costSource?: CostSource;
   vmMs: number;
   /**
    * What `vmMs` cost (included in `costUsd`): each command's VM time at its instance type's price, Cloudflare's cost

@@ -60,7 +60,7 @@ const UNAVAILABLE_WHY: Partial<Record<NonNullable<Model["unavailableReason"]>, s
 /** Included (your credit), your key, or why not. Matches the model picker's words. */
 function accessOf(model: Model, own: Set<string>): Access {
   if (model.available) {
-    const mine = keyProviders(model.provider).some(provider => own.has(provider)) || model.cost === null;
+    const mine = keyProviders(model.provider).some(provider => own.has(provider)) || (model.cost === null && !model.pricingNote);
     return { kind: mine ? "own" : "included" };
   }
   switch (model.unavailableReason) {
@@ -552,8 +552,22 @@ function OwnKeys({ providers, keySet, onAdd, onReplace, onRemove, onKeySet }: {
   );
 }
 
-/** "$3 / $15" in mono, or a muted dash (with why) when the account's own provider bills the model. */
+function OpenRouterPriceLink({ model, compact }: { model: Model; compact?: boolean }) {
+  return (
+    <a
+      href={model.pricingUrl ?? "https://openrouter.ai/models"}
+      target="_blank"
+      rel="noopener noreferrer"
+      className={`text-muted-foreground hover:text-foreground focus-visible:ring-ring underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background${compact ? "" : " font-sans text-xs whitespace-nowrap"}`}
+    >
+      {model.pricingNote}
+    </a>
+  );
+}
+
+/** "$3 / $15", an OpenRouter pass-through link, or a muted dash when your provider bills it. */
 function PriceCell({ model }: { model: Model }) {
+  if (model.pricingNote) return <OpenRouterPriceLink model={model} />;
   if (model.cost) return <>{price(model.cost)}</>;
   return (
     <Tooltip>
@@ -598,7 +612,7 @@ function ModelList({ models, own, keySet, onAddKey }: {
   return (
     <SettingsSection
       title="Prices and access"
-      description={`${keySet ? `As agents in model key set ${keySet} see them. ` : ""}Included models bill your credit at these prices per million tokens, input / output. On your own key, your provider bills you instead.`}
+      description={`${keySet ? `As agents in model key set ${keySet} see them. ` : ""}Included models bill your credit at these prices per million tokens, input / output (OpenRouter models bill at cost via OpenRouter). On your own key, your provider bills you instead.`}
     >
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative w-full sm:w-64">
@@ -626,7 +640,7 @@ function ModelList({ models, own, keySet, onAddKey }: {
               <TableRow className="hover:bg-transparent">
                 <TableHead>Model</TableHead>
                 <TableHead numeric className="hidden w-24 lg:table-cell">Max output</TableHead>
-                <TableHead numeric className="w-36">Per 1M tokens</TableHead>
+                <TableHead numeric className="w-44">Per 1M tokens</TableHead>
                 <TableHead className="w-44">
                   <span className="inline-flex items-center gap-1">
                     Access
@@ -660,11 +674,13 @@ function ModelList({ models, own, keySet, onAddKey }: {
                         {model.maxTokens ? <span className="lg:hidden"> · {formatTokens(model.maxTokens)} max output</span> : null}
                       </TableMeta>
                       <div className="text-[13px]/[18px] sm:hidden">
-                        {model.cost && (
+                        {model.pricingNote ? (
+                          <span className="text-muted-foreground"><OpenRouterPriceLink model={model} compact /> · </span>
+                        ) : model.cost ? (
                           <span className="text-muted-foreground">
                             <span className="font-mono text-xs">{price(model.cost)}</span>{price(model.cost) === "Free" ? "" : " per 1M"} ·{" "}
                           </span>
-                        )}
+                        ) : null}
                         <AccessCell access={access} onAddKey={() => onAddKey(model.provider)} />
                       </div>
                     </TableCell>

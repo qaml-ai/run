@@ -80,6 +80,7 @@ export {
 import type { TenantDO } from "../tenant-do.ts";
 import {
   ApiError,
+  type CostSource,
   type Env,
   type LlmToolSchema,
   type ModelStreamChunk,
@@ -123,12 +124,9 @@ function lookupPiAiModel(resolved: string): Model<Api> | undefined {
   return PI_AI_CATALOGS[ref.provider]?.[ref.modelId];
 }
 
-/**
- * Fetched OpenRouter price for an `openrouter/<id>` model that is NOT in pi-ai or the static catalog (static always
- * wins). Needs `ensureOpenRouterPrices()` to have run in this isolate; `resolveTenantByokProvider` does that.
- */
+/** Fetched OpenRouter price for `openrouter/<id>` (overrides static catalog when warmed via `ensureOpenRouterPrices`). */
 function lookupDynamicOpenRouter(resolved: string): DynamicOpenRouterPrice | undefined {
-  if (!resolved.startsWith("openrouter/") || lookupCatalogModel(resolved)) return undefined;
+  if (!resolved.startsWith("openrouter/")) return undefined;
   return getDynamicOpenRouterPrice(resolved.slice("openrouter/".length));
 }
 
@@ -294,7 +292,8 @@ export function calculatePiCostUsd(
     return Number((usage.cost.total + vmCost).toFixed(8));
   }
 
-  const catalogEntry = lookupCatalogModel(resolved);
+  const dynamicEntry = lookupDynamicOpenRouter(resolved);
+  const catalogEntry = dynamicEntry ? undefined : lookupCatalogModel(resolved);
   const pickTier = (cost: ModelCostSpec) => {
     if (cost.tiers && cost.tiers.length > 0) {
       let active: { input: number; output: number; cacheRead?: number; cacheWrite?: number } = cost;
@@ -305,19 +304,17 @@ export function calculatePiCostUsd(
     }
     return cost;
   };
-  const jevEntry = catalogEntry ? undefined : lookupJevCost(resolved);
-  const dynamicEntry = catalogEntry || jevEntry ? undefined : lookupDynamicOpenRouter(resolved);
+  const jevEntry = dynamicEntry || catalogEntry?.cost ? undefined : lookupJevCost(resolved);
   const pricing =
     resolved === "azure/gpt-6.2-sol" && inputTokens > 272_000
       ? { input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }
-      : catalogEntry
-        ? pickTier(catalogEntry.cost)
-        : jevEntry
-          ? jevEntry
-          : dynamicEntry
-            ? pickTier(dynamicEntry)
-            : null;
+      : dynamicEntry
+        ? pickTier(dynamicEntry)
+        : catalogEntry?.cost
+          ? pickTier(catalogEntry.cost)
+          : jevEntry ?? null;
   if (!pricing) {
+    if (modelPriceStatus(resolved) === "free") return Number(vmCost.toFixed(8));
     // No price is never a default price: only a call with no tokens (VM time alone) can be costed.
     if (inputTokens > 0 || outputTokens > 0) {
       throw new ApiError(400, "model_price_unknown", `Model '${model}' has no known price`);
@@ -338,15 +335,9 @@ export function calculatePiCostUsd(
 }
 
 /**
- * True when the model has a real price: pi-ai's bundled metadata or `v2ModelCatalog()`. `mock` is free by design.
- * `calculatePiCostUsd` still falls back to $0.50/$2 per Mtok for anything else, which is fine for BYOK (billed $0)
- * but a billing hole on the platform key, so platform-billed admission uses `assertPlatformModelPriced`.
- */
-/**
  * How a platform-billed call to the model is priced:
- * - `priced`: a positive token price (pi-ai, the static catalog or OpenRouter's table);
- * - `free`: genuinely free, only an `openrouter/...:free` id whose price is 0 in the catalog and in OpenRouter's live
- *   list when one is cached;
+ * - `priced`: a positive token price (pi-ai, OpenRouter's live table or the static catalog);
+ * - `free`: genuinely free, only an `openrouter/...:free` id whose price is 0 in the catalog and live list;
  * - `cost_reported`: any other OpenRouter model priced 0 or variable (`openrouter/auto`, `typesafe/jev-router`,
  *   `openrouter/free`; OpenRouter lists -1): billed what OpenRouter reports charging (`usage.cost`), never $0 at the
  *   catalog price;
@@ -360,12 +351,10 @@ export function modelPriceStatus(rawModel: string): ModelPriceStatus {
   const ref = parsePiModelRef(resolved);
   const isOpenRouter = ref.provider === "openrouter";
   const live = isOpenRouter ? getOpenRouterListing(ref.modelId) : undefined;
-  const cost =
-    lookupPiAiModel(resolved)?.cost ??
-    lookupCatalogModel(resolved)?.cost ??
-    lookupJevCost(resolved) ??
-    lookupDynamicOpenRouter(resolved);
-  if (!cost) return isOpenRouter && live === "variable" ? "cost_reported" : "unknown";
+  if (isOpenRouter && live === "variable") return "cost_reported";
+  const cat = lookupCatalogModel(resolved);
+  const cost = lookupPiAiModel(resolved)?.cost ?? lookupDynamicOpenRouter(resolved) ?? cat?.cost ?? lookupJevCost(resolved);
+  if (!cost) return isOpenRouter && cat ? (ref.modelId.endsWith(":free") && (live === undefined || live === "free") ? "free" : "cost_reported") : "unknown";
   if (cost.input > 0 || cost.output > 0) return "priced";
   if (!isOpenRouter) return "unknown";
   if (ref.modelId.endsWith(":free") && (live === undefined || live === "free")) return "free";
@@ -377,10 +366,12 @@ export function hasKnownModelPrice(rawModel: string, env?: Pick<Env, "DEFAULT_MO
   return modelPriceStatus(env ? expandModelAlias(rawModel, env) : rawModel) !== "unknown";
 }
 
+export const mergeCostSource = (a?: CostSource, b?: CostSource): CostSource | undefined => (!b ? a : !a || a === b ? b : "estimate");
+
 /**
  * The cost of one provider response on platform credits: agent turns and compaction (buildBillingUsageEvent),
- * `/v2/runs`, `/v2/decisions` and memory consolidation. Catalogued models bill tokens x price; OpenRouter's own
- * reported cost wins for uncatalogued and `cost_reported` models. Nothing is guessed:
+ * `/v2/runs`, `/v2/decisions` and memory consolidation. OpenRouter's reported `usage.cost` wins when present; otherwise
+ * `cost_reported` models queue `pending` (`/api/v1/generation`) and priced models fall back to tokens x table:
  * - a `cost_reported` response without `usage.cost` is `pending` on its generation id: its exact cost is read from
  *   OpenRouter afterwards and settled then (TenantDO.owePendingCost);
  * - a model with no price at all is `unknown` (admission refuses those on platform credits, so on a BYOK call this
@@ -388,6 +379,7 @@ export function hasKnownModelPrice(rawModel: string, env?: Pick<Env, "DEFAULT_MO
  */
 export interface ResponseCost {
   costUsd: number;
+  costSource?: CostSource;
   /** Set when the cost must be looked up afterwards: OpenRouter's generation id (null when the response had none). */
   pending?: { generationId: string | null };
   unknown?: true;
@@ -399,18 +391,15 @@ export function responseCost(rawModel: string, message: AssistantMessage): Respo
   const cacheReadTokens = message.usage?.cacheRead ?? 0;
   const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
   const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
-  const reportedCost = message.usage?.cost?.total ?? 0;
-  const providerBilled = message.provider === "openrouter" && message.usage?.cost?.totalFromProvider === true;
-  // A mock model's cost is the one it reports (mockCostPerCallUsd in tests).
-  if (message.provider === "mock") return { costUsd: Math.max(0, reportedCost) };
-  const status = modelPriceStatus(rawModel);
-  if (status === "cost_reported") {
-    if (providerBilled) return { costUsd: reportedCost };
-    return { costUsd: 0, pending: { generationId: message.responseId || null } };
+  const reported = message.usage?.cost;
+  if (message.provider === "mock") return { costUsd: Math.max(0, reported?.total ?? 0), costSource: "estimate" };
+  if (message.provider === "openrouter" && reported?.totalFromProvider === true && Number.isFinite(reported.total) && reported.total >= 0) {
+    return { costUsd: Number(reported.total.toFixed(8)), costSource: "openrouter" };
   }
-  if (providerBilled && !lookupCatalogModel(VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel)) return { costUsd: reportedCost };
+  const status = modelPriceStatus(rawModel);
+  if (status === "cost_reported") return { costUsd: 0, pending: { generationId: message.responseId || null } };
   if (status === "unknown") return { costUsd: 0, unknown: true };
-  return { costUsd: calculatePiCostUsd(rawModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens) };
+  return { costUsd: calculatePiCostUsd(rawModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens), costSource: "estimate" };
 }
 
 /** `responseCost(...).costUsd`: the amount known now (0 while a cost is pending or unknown). */
@@ -545,8 +534,8 @@ export function prefetchedCredentialsFor(
 }
 
 /**
- * Resolves BYOK and, for platform-billed `openrouter/<id>` models outside the static catalog, warms the OpenRouter
- * price table so the sync price helpers (`hasKnownModelPrice`, `calculatePiCostUsd`, `getModelContextWindow`) work.
+ * Resolves BYOK and, for platform-billed `openrouter/<id>` models, warms the live OpenRouter price table so the sync
+ * price helpers (`hasKnownModelPrice`, `calculatePiCostUsd`, `getModelContextWindow`) reflect live pricing.
  */
 export async function resolveTenantByokProvider(
   env: Env,
@@ -559,14 +548,14 @@ export async function resolveTenantByokProvider(
   prefetchedProvider: PrefetchedProvider;
 }> {
   const resolved = await resolveTenantByokProviderInner(env, tenantId, rawModel, prefetchedProvider, keyScope);
-  if (!resolved.isByok) await warmOpenRouterPrice(rawModel);
+  if (!resolved.isByok) await warmOpenRouterPrice(concreteModelId(rawModel, env));
   return resolved;
 }
 
-/** Warm the OpenRouter price table when `rawModel` is an uncatalogued `openrouter/<id>`. Never throws. */
+/** Warm the OpenRouter price table when `rawModel` resolves to `openrouter/<id>`. Never throws. */
 export async function warmOpenRouterPrice(rawModel: string): Promise<void> {
   const resolved = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
-  if (resolved.startsWith("openrouter/") && !lookupCatalogModel(resolved)) await ensureOpenRouterPrices();
+  if (resolved.startsWith("openrouter/")) await ensureOpenRouterPrices();
 }
 
 async function resolveTenantByokProviderInner(
@@ -802,6 +791,7 @@ function buildFallbackModel(
   if (cat) {
     const inputModalities = cat.input.filter((m): m is "text" | "image" => m === "text" || m === "image");
     const thinkingLevelMap = catalogThinkingLevelMap(cat.id);
+    const c = (provider === "openrouter" ? getDynamicOpenRouterPrice(modelId) : undefined) ?? cat.cost ?? { input: 0, output: 0 };
     return {
       id: modelId,
       name: modelId,
@@ -812,13 +802,13 @@ function buildFallbackModel(
       ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
       input: inputModalities.length > 0 ? inputModalities : ["text"],
       cost: {
-        input: cat.cost.input,
-        output: cat.cost.output,
-        cacheRead: cat.cost.cacheRead ?? 0,
-        cacheWrite: cat.cost.cacheWrite ?? 0,
-        ...(cat.cost.tiers
+        input: c.input,
+        output: c.output,
+        cacheRead: c.cacheRead ?? 0,
+        cacheWrite: c.cacheWrite ?? 0,
+        ...(c.tiers
           ? {
-              tiers: cat.cost.tiers.map((t) => ({
+              tiers: c.tiers.map((t) => ({
                 inputTokensAbove: t.inputTokensAbove,
                 input: t.input,
                 output: t.output,
@@ -2108,6 +2098,7 @@ export interface MeteredResponse {
   cacheReadTokens?: number;
   /** Platform-credit USD for this response known now (responseCost); the caller bills 0 for BYOK. */
   costUsd: number;
+  costSource?: CostSource;
   /** Read from OpenRouter afterwards: the caller owes it with owePendingModelCost (platform credits only). */
   costPending?: { generationId: string | null };
   costUnknown?: true;
@@ -2126,6 +2117,7 @@ export type PiModelStreamChunk =
 /** `a` plus `b`, tokens and cost; `a` may be missing. */
 function addUsage(a: Usage | undefined, b: Usage): Usage {
   if (!a) return JSON.parse(JSON.stringify(b)) as Usage;
+  const totalFromProvider = a.cost.totalFromProvider === true && b.cost.totalFromProvider === true;
   return {
     ...a,
     input: a.input + b.input,
@@ -2139,6 +2131,7 @@ function addUsage(a: Usage | undefined, b: Usage): Usage {
       cacheRead: a.cost.cacheRead + b.cost.cacheRead,
       cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite,
       total: a.cost.total + b.cost.total,
+      ...(totalFromProvider ? { totalFromProvider: true } : {}),
     },
   };
 }
@@ -2153,6 +2146,7 @@ function meteredResponse(ref: { provider: string; modelId: string }, message: As
     outputTokens: message.usage?.output ?? 0,
     cacheReadTokens,
     costUsd: cost.costUsd,
+    ...(cost.costSource ? { costSource: cost.costSource } : {}),
     ...(cost.pending ? { costPending: cost.pending } : {}),
     ...(cost.unknown ? { costUnknown: true as const } : {}),
     message,
@@ -2304,6 +2298,7 @@ export async function completePiModel(
   outputTokens: number;
   cacheReadTokens: number;
   costUsd: number;
+  costSource?: CostSource;
   costPending?: { generationId: string | null };
   costUnknown?: true;
   message: AssistantMessage;
@@ -2326,6 +2321,7 @@ export async function completePiModel(
     outputTokens: doneChunk.outputTokens,
     cacheReadTokens: doneChunk.cacheReadTokens ?? 0,
     costUsd: doneChunk.costUsd,
+    ...(doneChunk.costSource ? { costSource: doneChunk.costSource } : {}),
     ...(doneChunk.costPending ? { costPending: doneChunk.costPending } : {}),
     ...(doneChunk.costUnknown ? { costUnknown: true as const } : {}),
     message: doneChunk.message,

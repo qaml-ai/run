@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiToken, Model, ProviderEntry } from "../web/lib/api";
 import type { Role } from "../web/lib/team";
 import { PROVIDERS, providerName, secretLabel } from "../web/lib/providers";
+import { ModelCombobox } from "../web/components/model-combobox";
 import { ModelsPage } from "../web/pages/models";
 import { tagsThatFit, TokensPage } from "../web/pages/tokens";
 import { samKey } from "./team-fixtures";
@@ -318,5 +319,33 @@ describe("provider keys", () => {
     expect(name.className).toContain("font-mono");
     expect(name.className).toContain("text-[13px]/5");
     expect(row.getByRole("button", { name: "Copy openai/gpt-5" }).className).toContain("sm:size-5");
+  });
+
+  it("displays 'At cost via OpenRouter' linking to openrouter.ai/models for OpenRouter models", async () => {
+    const deepseek: Model = {
+      id: "openrouter/deepseek/deepseek-v4.1-flash",
+      provider: "openrouter",
+      modelId: "deepseek/deepseek-v4.1-flash",
+      input: ["text"],
+      cost: null,
+      pricingNote: "At cost via OpenRouter",
+      pricingUrl: "https://openrouter.ai/models",
+      available: true,
+    };
+    renderModels([deepseek]);
+    const row = within(await screen.findByRole("row", { name: /openrouter\/deepseek\/deepseek-v4\.1-flash/ }));
+    const links = row.getAllByRole("link", { name: "At cost via OpenRouter" });
+    expect(links.length).toBeGreaterThanOrEqual(1);
+    for (const link of links) {
+      expect(link.getAttribute("href")).toBe("https://openrouter.ai/models");
+    }
+    expect(await row.findByRole("cell", { name: "Included" })).toBeTruthy();
+
+    cleanup();
+    render(<ModelCombobox value="" onChange={() => {}} models={[deepseek]} aria-label="Pick model" />);
+    fireEvent.click(screen.getByRole("combobox", { name: "Pick model" }));
+    expect(await screen.findByText("At cost via OpenRouter")).toBeTruthy();
+    const dirLink = screen.getByRole("link", { name: "openrouter.ai/models" });
+    expect(dirLink.getAttribute("href")).toBe("https://openrouter.ai/models");
   });
 });

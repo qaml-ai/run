@@ -204,8 +204,10 @@ export interface Model {
   reasoning?: boolean;
   maxTokens?: number | null;
   input: string[];
-  /** Null for a tenant's own model alias, which camelRun does not bill. */
+  /** Null for a tenant's own model alias or an OpenRouter model (which carries `pricingNote`). */
   cost: { input: number; output: number } | null;
+  pricingNote?: string;
+  pricingUrl?: string;
   available: boolean;
   /** Set when `available` is false; see GET /v2/models?include=unavailable. */
   unavailableReason?:
@@ -710,6 +712,7 @@ export interface LedgerEntry {
   amountUsd: number;
   kind: string;
   note: string | null;
+  costSource?: "openrouter" | "estimate";
   createdAt: number;
 }
 

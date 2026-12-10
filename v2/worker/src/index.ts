@@ -155,6 +155,7 @@ import { runNewCustomerAlerts } from "./new-customer-alerts.ts";
 import { deepHealth } from "./health-deep.ts";
 import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
 import { compactModelView, listV2Models, listV2ModelsPage } from "./models.ts";
+import { ensureOpenRouterPrices } from "./pi/openrouter-prices.ts";
 import { SCAN_LOGIN_PATH } from "../../shared/scan-login.ts";
 import { registerOAuthRoutes } from "./oauth.ts";
 import { recordOpsTenantRegistration, registerOpsRoutes } from "./ops-api.ts";
@@ -3038,6 +3039,7 @@ export default {
     const hourly = minute < 15;
     const attentionHourly = minute >= 15 && minute < 30;
     await Promise.all([
+      ensureOpenRouterPrices(),
       runScheduledMonitoring(env, async (request) => app.fetch(request, env, ctx), controller.scheduledTime),
       attentionHourly
         ? runCustomerAttentionMonitor(env, controller.scheduledTime).catch((error: unknown) => {

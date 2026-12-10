@@ -42,13 +42,14 @@ test("camelrun/default is admitted and billed as the model it runs on", async ()
 
   const bodies: Array<Record<string, unknown>> = [];
   globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+    if (String(_input).includes("/api/v1/models")) return Response.json({ data: [{ id: "meta/muse-ember", pricing: { prompt: "0.00000012", completion: "0.00000048" } }] });
     bodies.push(JSON.parse(String(init?.body ?? "{}")));
     const chunks = [
       { id: "c", choices: [{ index: 0, delta: { role: "assistant", content: "ok" } }] },
       {
         id: "c",
         choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-        usage: { prompt_tokens: 1_000_000, completion_tokens: 1_000_000, total_tokens: 2_000_000 },
+        usage: { prompt_tokens: 1_000_000, completion_tokens: 1_000_000, total_tokens: 2_000_000, cost: 0.6, is_byok: false },
       },
     ];
     return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", {
@@ -56,6 +57,7 @@ test("camelrun/default is admitted and billed as the model it runs on", async ()
     });
   }) as typeof fetch;
   let cost: number | undefined;
+  let costSource: string | undefined;
   for await (const chunk of streamPiModel({
     env: env as never,
     tenantId: "t1",
@@ -63,9 +65,13 @@ test("camelrun/default is admitted and billed as the model it runs on", async ()
     messages: [{ role: "user", content: "hi", timestamp: 1 }],
     prefetchedCredentials: { openrouter: null },
   })) {
-    if (chunk.type === "done") cost = chunk.costUsd;
+    if (chunk.type === "done") {
+      cost = chunk.costUsd;
+      costSource = chunk.costSource;
+    }
   }
   assert.equal(bodies[0]?.model, "meta/muse-ember");
-  assert.equal(cost, calculatePiCostUsd("openrouter/meta/muse-ember", 1_000_000, 1_000_000));
+  assert.equal(cost, 0.6);
+  assert.equal(costSource, "openrouter");
   assert.notEqual(cost, calculatePiCostUsd(DEFAULT_MODEL_ID, 1_000_000, 1_000_000));
 });

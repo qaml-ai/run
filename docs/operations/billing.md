@@ -268,23 +268,22 @@ A provider with the tenant's own key never uses the platform's, whatever the ten
 
 **Only the platform's keys charge.** A call is the platform's to fund only when it runs on
 a key from the top-level `platformKeys` (or the platform's Azure deployments or Anthropic
-federation): then a prepaid tenant pays for it from credit, OpenRouter's funding multiplier
-applies, and `/v1/usage` counts it in `platformResponses` and `platformCost`. A key from the
+federation): then a prepaid tenant pays for it from credit, OpenRouter calls bill at cost
+via OpenRouter (`usage.cost`, no markup), and `/v1/usage` counts it in `platformResponses` and `platformCost`. A key from the
 tenant's entry (`apiKeys`, set by the operator) is the tenant's key, exactly like one the
-tenant stored itself or a key scope's: a call on it never charges credit, never takes the
-funding multiplier and is not platform usage, even for a `"billing": "prepaid"` entry; the
+tenant stored itself or a key scope's: a call on it never charges credit and
+is not platform usage, even for a `"billing": "prepaid"` entry; the
 provider bills whoever owns that key. The rule is the same for model calls (turns,
 compaction, tool ranking), decisions, transcription, images, speech, realtime voice, web
 search and page rendering, on both backends (`chargesPlatform` in `src/core/key-source.ts`).
 
 A **prepaid tenant** pays for:
 
-- **Model usage** on the platform's keys, at the provider's reported cost, or the
+- **Model usage** on the platform's keys, at the provider's reported cost (for OpenRouter,
+  **at cost via OpenRouter** — see [openrouter.ai/models](https://openrouter.ai/models)), or the
   model catalog's estimate when no cost is reported, turns and compaction alike.
-  Provider credit funding costs are passed through too, with no runtime markup.
   Responses on the tenant's own key cost no credit. For model calls, `/v1/usage`
-  reports raw usage `cost` and `platformCost` including provider credit funding
-  costs. Tool-ranking costs already include their funding in both totals.
+  reports raw usage `cost` and `platformCost`.
   Canceling or deleting an agent does not make its in-flight model request free.
   Deletion lets cancellation settle before stopping the host, so its final usage
   can be recorded. If a canceled stream lacks provider usage, billing estimates
@@ -350,20 +349,11 @@ A **prepaid tenant** pays for:
   (transcripts, journals, volume trees and snapshots, file chunks, each chunk once
   however many files share it), charged once a UTC day, on one node, for that day.
 
-**OpenRouter funding.** OpenRouter reports usage in provider credits; buying those
-credits is a separate expense. `AGENT_OPENROUTER_CREDIT_MULTIPLIER` is the dollars
-we pay per dollar of provider credit. Its default, `1.055`, matches the published
-Standard card funding fee of 5.5%. Set it to the platform account's actual effective
-cost: `1` when funding fees are waived, `1.05` for standard crypto funding, or the
-actual amount paid divided by credits received when minimum fees, discounts, or
-non-recoverable taxes change that ratio. Do not apply the $0.80 minimum to each
-model call: it applies to our credit purchases. The multiplier applies only to
-platform OpenRouter model usage and tool ranking through OpenRouter. On OpenRouter
-BYOK calls, funding applies only to OpenRouter credits, not to the separately paid
-upstream inference. Other model providers and customer-owned keys get no OpenRouter
-funding adjustment. The multiplier is independent of our checkout processing fee.
-See [OpenRouter's fees](https://openrouter.ai/docs/faq#what-are-the-fees-for-using-openrouter)
-and [usage accounting](https://openrouter.ai/docs/cookbook/administration/usage-accounting).
+**OpenRouter billing in v2 (no multiplier).** OpenRouter calls on platform keys bill
+**at cost via OpenRouter** from OpenRouter's `usage.cost` (or `/api/v1/generation?id=`,
+else `/api/v1/models` estimates; `costSource: "openrouter" | "estimate"`). The retired v1
+`AGENT_OPENROUTER_CREDIT_MULTIPLIER` setting has no effect in v2; only the 5.5% Stripe
+processing fee applies when purchasing account credit. See [openrouter.ai/models](https://openrouter.ai/models).
 
 Every movement is an entry in `credit_ledger` (grant, purchase, usage, storage,
 adjustment, refund), in integer micro-USD, under an idempotency key naming its

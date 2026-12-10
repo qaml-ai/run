@@ -6,6 +6,7 @@ import {
   isReasoningModel,
   assertPlatformModelPriced,
   assertModelCostResolved,
+  mergeCostSource,
   owePendingModelCost,
   resolveTenantByokProvider,
   streamPiModel,
@@ -18,7 +19,7 @@ import { mapWithConcurrency } from "./lib/reliable.ts";
 import { logSettlementFailure, settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
-import { ApiError, estimateTokens, extractApiError, type Env, type ProviderCredentials } from "./types.ts";
+import { ApiError, estimateTokens, extractApiError, type CostSource, type Env, type ProviderCredentials } from "./types.ts";
 
 /** TypeSafe Jev 1.14 on OpenRouter's System One API: the fixed default (see decision-classifiers.ts). */
 export const DEFAULT_DECISION_MODEL_ID = "openrouter/typesafe/jev-1.14";
@@ -703,6 +704,7 @@ interface DecisionItemUsage {
   outputTokens: number;
   cacheReadTokens: number;
   costUsd: number;
+  costSource?: CostSource;
 }
 
 interface DecisionContext {
@@ -733,11 +735,7 @@ async function runDecisionBackend<T>(params: {
 
   if (model === "mock" || model.startsWith("mock/")) {
     const out = params.onMock();
-    const usage: DecisionItemUsage = {
-      ...est,
-      cacheReadTokens: 0,
-      costUsd: calculatePiCostUsd(model, est.inputTokens, est.outputTokens, 0, 0),
-    };
+    const usage: DecisionItemUsage = { ...est, cacheReadTokens: 0, costUsd: calculatePiCostUsd(model, est.inputTokens, est.outputTokens, 0, 0), costSource: "estimate" };
     onUsage?.(usage);
     return { ...out, ...usage };
   }
@@ -750,6 +748,7 @@ async function runDecisionBackend<T>(params: {
       outputTokens: jev.outputTokens,
       cacheReadTokens: 0,
       costUsd: jev.costUsd,
+      costSource: jev.costSource,
     };
     onUsage?.(usage);
     return { ...params.onJev(jev), ...usage };
@@ -789,7 +788,8 @@ async function runDecisionBackend<T>(params: {
         inputTokens: chunk.inputTokens,
         outputTokens: chunk.outputTokens,
         cacheReadTokens,
-        costUsd: chunk.costUsd ?? calculatePiCostUsd(model, chunk.inputTokens, chunk.outputTokens, 0, cacheReadTokens),
+        costUsd: chunk.costUsd,
+        ...(chunk.costSource ? { costSource: chunk.costSource } : {}),
       };
       onUsage?.(usage);
       if (chunk.type === "done") doneUsage = usage;
@@ -800,6 +800,7 @@ async function runDecisionBackend<T>(params: {
     ...est,
     cacheReadTokens: 0,
     costUsd: calculatePiCostUsd(model, est.inputTokens, est.outputTokens, 0, 0),
+    costSource: "estimate",
   };
   return { ...params.onLlm(parseJsonObject(rawText)), ...(doneUsage ?? fallbackUsage) };
 }
@@ -893,6 +894,7 @@ async function settleDecisionUsage(params: {
   outputTokens: number;
   cacheReadTokens: number;
   costUsd: number;
+  costSource?: CostSource;
   actor?: string;
   isByok: boolean;
   /** The decision's id (`decisionId()`), also its model calls' correlation id in analytics. */
@@ -900,7 +902,7 @@ async function settleDecisionUsage(params: {
   /** Metered provider responses the charge covers (a batch's items); one when omitted. */
   responseCount?: number;
 }): Promise<void> {
-  const { env, tenantId, model, inputTokens, outputTokens, cacheReadTokens, costUsd, actor, isByok } =
+  const { env, tenantId, model, inputTokens, outputTokens, cacheReadTokens, costUsd, costSource, actor, isByok } =
     params;
   if (costUsd <= 0 && inputTokens <= 0 && outputTokens <= 0) return;
   // MONEY: the decision response is the terminal state; it is not sent until TenantDO acknowledged the charge.
@@ -916,6 +918,7 @@ async function settleDecisionUsage(params: {
     cacheReadTokens,
     vmMs: 0,
     costUsd: isByok ? 0 : costUsd,
+    ...(costSource ? { costSource } : {}),
     note: "POST /v2/decisions",
     ...(actor ? { actor } : {}),
     ...(isByok ? { byok: true } : {}),
@@ -952,6 +955,7 @@ async function withDecisionSettlement<T>(
   let outputTokens = 0;
   let cacheReadTokens = 0;
   let costUsd = 0;
+  let costSource: CostSource | undefined;
   let responses: number | undefined;
   let succeeded = false;
   try {
@@ -961,6 +965,7 @@ async function withDecisionSettlement<T>(
       outputTokens += u.outputTokens;
       cacheReadTokens += u.cacheReadTokens;
       costUsd += u.costUsd;
+      costSource = mergeCostSource(costSource, u.costSource);
       if (responseCount !== undefined) responses = (responses ?? 0) + responseCount;
     });
     succeeded = true;
@@ -976,6 +981,7 @@ async function withDecisionSettlement<T>(
         outputTokens,
         cacheReadTokens,
         costUsd: settledCostUsd,
+        ...(costSource ? { costSource } : {}),
         actor: ctx.actor,
         isByok: ctx.isByok,
         decisionId: ctx.decisionId,

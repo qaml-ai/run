@@ -46,6 +46,7 @@ function stubOpenRouter(responses: Array<() => Response>): Array<Record<string, 
   const bodies: Array<Record<string, any>> = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = input instanceof Request ? input.url : String(input);
+    if (url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [] });
     assert.match(url, /^https:\/\/openrouter\.ai\/api\/v1\/chat\/completions/);
     const raw = init?.body ?? (input instanceof Request ? await input.text() : "{}");
     bodies.push(JSON.parse(String(raw)));

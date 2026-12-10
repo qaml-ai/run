@@ -70,7 +70,7 @@ test("key reasons: tenant key, platform key missing, key scope, providers the pl
 });
 
 test("a 0-priced model only the platform key could serve, with no reported cost to bill from, is unpriced", () => {
-  const zero = v2ModelCatalog().find((m) => m.provider === "gemini" && m.cost.input === 0 && m.cost.output === 0);
+  const zero = v2ModelCatalog().find((m) => m.provider === "gemini" && m.cost && m.cost.input === 0 && m.cost.output === 0);
   assert.ok(zero, "the catalog has a 0-priced Gemini model (gemma)");
   assert.equal(modelUnavailableReason(zero, PLATFORM_ENV, none, null), "unpriced");
   assert.equal(modelUnavailableReason(zero, PLATFORM_ENV, new Set(["gemini"]), null), undefined, "BYOK is not billed");
@@ -95,7 +95,7 @@ test("guard: every model offered on platform keys has a price to bill", () => {
   for (const m of v2ModelCatalog()) {
     if (modelUnavailableReason(m, PLATFORM_ENV, none, null)) continue;
     assert.notEqual(modelPriceStatus(m.id), "unknown", m.id);
-    if (m.cost.input <= 0 && m.cost.output <= 0) {
+    if (!m.cost || (m.cost.input <= 0 && m.cost.output <= 0)) {
       assert.ok(["free", "cost_reported"].includes(modelPriceStatus(m.id)), m.id);
     }
   }

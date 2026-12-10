@@ -7,7 +7,7 @@ import { composeInstructionsWithLanguage, languageInput } from "./lib/language.t
 import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model-ids.ts";
-import { addModelUsage, assertPlatformModelPriced, resolveTenantByokProvider, streamPiModel, wasReasoningRetried, owePendingModelCost, assertModelCostResolved } from "./pi/models.ts";
+import { addModelUsage, assertPlatformModelPriced, mergeCostSource, resolveTenantByokProvider, streamPiModel, wasReasoningRetried, owePendingModelCost, assertModelCostResolved } from "./pi/models.ts";
 import { gradeAnswer } from "./pi/output-grader.ts";
 import { flattenMessagesForStructuredOutput, structuredOutputFinalizationMessage } from "./pi/structured-output.ts";
 import { logSettlementFailure, settleUsageNow } from "./settlement.ts";
@@ -212,6 +212,7 @@ export async function executeStatelessRun(
       cacheReadTokens: usage.cacheReadTokens ?? 0,
       vmMs: 0,
       costUsd: isByok ? 0 : usage.costUsd,
+      ...(usage.costSource ? { costSource: usage.costSource } : {}),
       note: "POST /v2/runs",
       ...(isByok ? { byok: true } : {}),
     }, "POST /v2/runs");
@@ -250,6 +251,7 @@ export async function executeStatelessRun(
           responseCount += 1;
           const cacheRead = chunk.cacheReadTokens ?? 0;
           addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead, 0, chunk.costUsd);
+          usage.costSource = mergeCostSource(usage.costSource, chunk.costSource);
           if ((chunk.costPending || chunk.costUnknown) && !isByok) {
             pendingCosts.push({ model: `${chunk.message.provider}/${chunk.message.model}`, generationId: chunk.costPending?.generationId ?? null });
           }
@@ -311,6 +313,7 @@ export async function executeStatelessRun(
                 responseCount += 1;
                 const cacheRead = chunk.cacheReadTokens ?? 0;
                 addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead, 0, chunk.costUsd);
+                usage.costSource = mergeCostSource(usage.costSource, chunk.costSource);
                 if ((chunk.costPending || chunk.costUnknown) && !isByok) {
                   pendingCosts.push({ model: `${chunk.message.provider}/${chunk.message.model}`, generationId: chunk.costPending?.generationId ?? null });
                 }

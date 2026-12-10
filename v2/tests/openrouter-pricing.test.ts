@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
+import { lookupCatalogModel } from "../worker/src/model-catalog-data.ts";
+import { compactModelView, listV2Models, OPENROUTER_PRICING_NOTE, OPENROUTER_PRICING_URL } from "../worker/src/models.ts";
 import { buildBillingUsageEvent } from "../worker/src/pi/extensions.ts";
 import {
   assertPlatformModelPriced,
@@ -8,8 +10,9 @@ import {
   hasKnownModelPrice,
   modelPriceStatus,
   resolveTenantByokProvider,
+  responseCost,
 } from "../worker/src/pi/models.ts";
-import { resetOpenRouterPriceCache } from "../worker/src/pi/openrouter-prices.ts";
+import { ensureOpenRouterPrices, resetOpenRouterPriceCache } from "../worker/src/pi/openrouter-prices.ts";
 
 const realFetch = globalThis.fetch;
 let fetchCalls = 0;
@@ -26,6 +29,18 @@ const MODELS_BODY = {
     },
     { id: "acme/router-x", pricing: { prompt: "-1", completion: "-1" } },
     { id: "acme/free-model:free", context_length: 32_000, pricing: { prompt: "0", completion: "0" } },
+    {
+      id: "meta/muse-ember",
+      context_length: 1_000_000,
+      pricing: { prompt: "0.00000012", completion: "0.00000048" },
+      top_provider: { max_completion_tokens: 64_000 },
+    },
+    {
+      id: "deepseek/deepseek-v4.1-flash",
+      context_length: 131_072,
+      pricing: { prompt: "0.00000012", completion: "0.00000048", input_cache_read: "0.000000012" },
+      top_provider: { max_completion_tokens: 65_536 },
+    },
   ],
 };
 
@@ -75,24 +90,37 @@ test("free and router (-1) rows: free is priced at $0, a variable price is bille
   assert.equal(hasKnownModelPrice("openrouter/acme/gone-model"), false);
 });
 
-test("provider-reported OpenRouter cost wins over the table; without it the table prices the tokens", async () => {
+test("provider-reported OpenRouter cost wins over the table for both catalogued and uncatalogued models", async () => {
   await admit("openrouter/acme/new-model-1");
-  const usage = (cost: Record<string, unknown>) =>
+  const usage = (cost: Record<string, unknown>, inTokens = 1000, outTokens = 1000) =>
     ({
       provider: "openrouter",
       model: "acme/new-model-1",
       stopReason: "stop",
-      usage: { input: 1000, output: 1000, cacheRead: 0, cacheWrite: 0, cost: { total: 0, ...cost } },
+      usage: { input: inTokens, output: outTokens, cacheRead: 0, cacheWrite: 0, cost: { total: 0, ...cost } },
     }) as never;
   const api = { conversationId: 1, taskId: 1 } as never;
-  assert.equal(buildBillingUsageEvent(usage({ total: 0.0123, totalFromProvider: true }), api, "response").costUsd, 0.0123);
-  // A provider-reported zero (free model) stays zero.
-  assert.equal(buildBillingUsageEvent(usage({ total: 0, totalFromProvider: true }), api, "response").costUsd, 0);
-  // pi-ai computed total from fallback metadata is NOT trusted as "reported".
-  assert.equal(buildBillingUsageEvent(usage({ total: 99 }), api, "response").costUsd, calculatePiCostUsd("openrouter/acme/new-model-1", 1000, 1000));
-  // Catalogued ids ignore the reported cost, unchanged.
-  const cat = { ...(usage({ total: 5, totalFromProvider: true }) as object), model: "meta/muse-ember" } as never;
-  assert.equal(buildBillingUsageEvent(cat, api, "response").costUsd, calculatePiCostUsd("openrouter/meta/muse-ember", 1000, 1000));
+  const reported = buildBillingUsageEvent(usage({ total: 0.0123, totalFromProvider: true }), api, "response");
+  assert.equal(reported.costUsd, 0.0123);
+  assert.equal(reported.costSource, "openrouter");
+  // A provider-reported zero (free model) stays zero with costSource "openrouter".
+  const freeReported = buildBillingUsageEvent(usage({ total: 0, totalFromProvider: true }), api, "response");
+  assert.equal(freeReported.costUsd, 0);
+  assert.equal(freeReported.costSource, "openrouter");
+  // pi-ai computed total from fallback metadata is NOT trusted as "reported": falls back to live table estimate.
+  const est = buildBillingUsageEvent(usage({ total: 99 }), api, "response");
+  assert.equal(est.costUsd, calculatePiCostUsd("openrouter/acme/new-model-1", 1000, 1000));
+  assert.equal(est.costSource, "estimate");
+  // Catalogued OpenRouter models ALSO honor OpenRouter's reported cost first, and fall back to synced live prices ($0.12/$0.48 -> $0.60).
+  const catReported = buildBillingUsageEvent({ ...(usage({ total: 0.59, totalFromProvider: true }, 1_000_000, 1_000_000) as object), model: "deepseek/deepseek-v4.1-flash" } as never, api, "response");
+  assert.equal(catReported.costUsd, 0.59);
+  assert.equal(catReported.costSource, "openrouter");
+  const catFallback = responseCost("openrouter/deepseek/deepseek-v4.1-flash", { ...(usage({}, 1_000_000, 1_000_000) as object), model: "deepseek/deepseek-v4.1-flash" } as never);
+  assert.equal(catFallback.costUsd, 0.6);
+  assert.equal(catFallback.costSource, "estimate");
+  const emberReported = responseCost("openrouter/meta/muse-ember", { ...(usage({ total: 0.42, totalFromProvider: true }) as object), model: "meta/muse-ember" } as never);
+  assert.equal(emberReported.costUsd, 0.42);
+  assert.equal(emberReported.costSource, "openrouter");
 });
 
 test("a failed refresh serves the stale table", async () => {
@@ -128,10 +156,44 @@ test("a failed fetch with nothing cached fails closed with model_price_unknown",
   assert.doesNotThrow(() => assertPlatformModelPriced(model, true), "BYOK is unaffected");
 });
 
-test("catalogued ids never touch the network", async () => {
-  await admit("openrouter/meta/muse-ember");
+test("non-OpenRouter catalogued ids never touch the network; OpenRouter catalogued ids warm once and reuse cache", async () => {
   await admit("azure/gpt-6.1-terra");
   assert.equal(fetchCalls, 0);
+  await admit("openrouter/meta/muse-ember");
+  assert.equal(fetchCalls, 1);
+  await admit("openrouter/deepseek/deepseek-v4.1-flash");
+  assert.equal(fetchCalls, 1);
+});
+
+test("catalog metadata, fail-safe responseCost without live table, and listV2Models 'At cost via OpenRouter'", async () => {
+  const deepseek = lookupCatalogModel("openrouter/deepseek/deepseek-v4.1-flash");
+  assert.equal(deepseek?.cost, null);
+  assert.equal(deepseek?.contextWindow, 1048576);
+  assert.equal(deepseek?.maxTokens, 131072);
+  fetchMode = "fail";
+  await admit("openrouter/deepseek/deepseek-v4.1-flash");
+  assert.equal(modelPriceStatus("openrouter/deepseek/deepseek-v4.1-flash"), "cost_reported");
+  assert.deepEqual(
+    responseCost("openrouter/deepseek/deepseek-v4.1-flash", { provider: "openrouter", model: "deepseek/deepseek-v4.1-flash", stopReason: "stop", usage: { input: 1000, output: 1000, cacheRead: 0, cacheWrite: 0, cost: { total: 0.002, totalFromProvider: true } } } as never),
+    { costUsd: 0.002, costSource: "openrouter" },
+  );
+  assert.deepEqual(
+    responseCost("openrouter/deepseek/deepseek-v4.1-flash", { provider: "openrouter", model: "deepseek/deepseek-v4.1-flash", stopReason: "stop", responseId: "gen-uncached", usage: { input: 1000, output: 1000, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } } as never),
+    { costUsd: 0, pending: { generationId: "gen-uncached" } },
+  );
+  assert.throws(() => calculatePiCostUsd("openrouter/deepseek/deepseek-v4.1-flash", 1000, 1000), (e: unknown) => (e as { code?: string }).code === "model_price_unknown");
+  assert.equal(calculatePiCostUsd("openrouter/meta/muse-ember-1.1:free", 1000, 1000), 0);
+
+  resetOpenRouterPriceCache();
+  fetchMode = "ok";
+  await ensureOpenRouterPrices();
+  const fakeEnv = { OPENROUTER_API_KEY: "k", OPENAI_API_KEY: "k", TENANT_DO: { idFromName: () => "t1", get: () => ({ listProviders: async () => [] }) } } as never;
+  const full = await listV2Models(fakeEnv, "t1", { availableOnly: false });
+  const listed = full.find((m) => m.id === "openrouter/deepseek/deepseek-v4.1-flash");
+  const compact = compactModelView(listed!);
+  assert.deepEqual([listed?.cost, listed?.pricingNote, listed?.pricingUrl], [null, OPENROUTER_PRICING_NOTE, OPENROUTER_PRICING_URL]);
+  assert.deepEqual([compact.cost, compact.pricingNote, compact.pricingUrl], [null, OPENROUTER_PRICING_NOTE, OPENROUTER_PRICING_URL]);
+  assert.ok(full.find((m) => m.id === "openai/gpt-5")?.cost?.input);
 });
 
 test("a models response that never ends is capped, not buffered without bound; an error body is cancelled", async (t) => {

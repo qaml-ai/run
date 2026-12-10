@@ -16,7 +16,8 @@ interface ModelGroup {
 /** An id typed or pasted by hand ("openrouter/meta/muse-ember"): the API takes any `provider/model` it can route. */
 function typedModel(id: string): Model {
   const [provider, ...rest] = id.split("/");
-  return { id, provider, modelId: rest.join("/"), input: [], cost: { input: 0, output: 0 }, available: true };
+  const or = provider === "openrouter";
+  return { id, provider, modelId: rest.join("/"), input: [], cost: or ? null : { input: 0, output: 0 }, ...(or ? { pricingNote: "At cost via OpenRouter", pricingUrl: "https://openrouter.ai/models" } : {}), available: true };
 }
 
 const TYPED = "__typed__";
@@ -173,12 +174,26 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
                 </Combobox.Group>
               ) : (
                 <Combobox.Group key={group.value} items={group.items} className="pb-1 last:pb-0">
-                  <Combobox.GroupLabel
-                    className="text-muted-foreground px-2 pt-2 pb-1 text-[10px] leading-none tracking-[0.18em] uppercase select-none"
-                    style={PIXEL_STYLE}
-                  >
-                    {group.value === TYPED ? "Your id" : group.value}
-                  </Combobox.GroupLabel>
+                  <div className="flex items-center justify-between gap-2 px-2 pt-2 pb-1">
+                    <Combobox.GroupLabel
+                      className="text-muted-foreground text-[10px] leading-none tracking-[0.18em] uppercase select-none"
+                      style={PIXEL_STYLE}
+                    >
+                      {group.value === TYPED ? "Your id" : group.value}
+                    </Combobox.GroupLabel>
+                    {group.items[0]?.pricingUrl && (
+                      <a
+                        href={group.items[0].pricingUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onMouseDown={event => event.stopPropagation()}
+                        onClick={event => event.stopPropagation()}
+                        className="text-muted-foreground hover:text-foreground font-sans text-[10px] leading-none underline underline-offset-4"
+                      >
+                        openrouter.ai/models
+                      </a>
+                    )}
+                  </div>
                   <Combobox.Collection>
                     {(model: Model) => <ModelRow key={model.id} model={model} typed={group.value === TYPED} />}
                   </Combobox.Collection>
@@ -214,8 +229,8 @@ function DefaultRow({ option }: { option: DefaultOption }) {
 }
 
 function ModelRow({ model, typed }: { model: Model; typed: boolean }) {
-  // A null cost is the account's own model alias, which camelRun doesn't bill.
-  const price = model.cost ? formatPricePerMillion(model.cost) : "Your key";
+  // A null cost is either an OpenRouter pass-through model (which has pricingNote) or the account's own alias.
+  const price = model.pricingNote ?? (model.cost ? formatPricePerMillion(model.cost) : "Your key");
   const prefix = model.modelId && model.id.endsWith(model.modelId) ? model.id.slice(0, model.id.length - model.modelId.length) : "";
   return (
     <Combobox.Item

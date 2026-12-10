@@ -18,7 +18,7 @@ import { deliverDueSettlements, enqueueSettlement, readRunBilling, type OwedSett
 import type { VmSize } from "../lib/vm-size.ts";
 import { platformSearchCredentials, WebSearchError, type SearchCredentialResolver, type SearchOutcome } from "./web-search.ts";
 import type { BillingUsageEvent } from "./extensions.ts";
-import { assertPlatformModelPriced, calculateVmCostUsd, assertModelCostResolved, resolveTenantByokProvider } from "./models.ts";
+import { assertPlatformModelPriced, calculateVmCostUsd, assertModelCostResolved, mergeCostSource, resolveTenantByokProvider } from "./models.ts";
 import { type ActiveRunTracker, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
 import { updateRepoCommit } from "./engine-extensions.ts";
 import { pinLegacyModel } from "./engine-models.ts";
@@ -579,6 +579,7 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
         cacheReadTokens: ev.cacheReadTokens,
         vmMs: 0,
         costUsd,
+        ...(ev.costSource ? { costSource: ev.costSource } : {}),
         note: `Compaction ${cfg.key} (${cfg.id})`,
         agentId: cfg.id,
         ...(isByok ? { byok: true } : {}),
@@ -595,6 +596,7 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
     tracker.usage.cacheWriteTokens = (tracker.usage.cacheWriteTokens ?? 0) + ev.cacheWriteTokens;
   }
   tracker.usage.costUsd = Number((tracker.usage.costUsd + ev.costUsd).toFixed(8));
+  tracker.usage.costSource = mergeCostSource(tracker.usage.costSource, ev.costSource);
   if (ev.reasoningRetried) tracker.usage.reasoningRetries = (tracker.usage.reasoningRetries ?? 0) + 1;
   if ((ev.costPending || ev.costUnknown) && !tracker.usage.byok) {
     await owePendingCost(t, cfg, ev, `${tracker.runId}:${ev.taskId}${response}`, tracker.actor);
@@ -613,7 +615,7 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
         input: ev.inputTokens,
         output: ev.outputTokens,
         cacheRead: ev.cacheReadTokens,
-        cost: { usd: ev.costUsd, source: "catalog" },
+        cost: { usd: ev.costUsd, source: ev.costSource === "openrouter" ? "openrouter" : ev.provider === "openrouter" ? "estimate" : "catalog" },
       });
     });
     void t.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));

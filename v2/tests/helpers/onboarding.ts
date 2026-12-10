@@ -503,6 +503,16 @@ export default {
           const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
           return fetch(request.url, { method: request.method, headers: [...request.headers.entries()], body });
         }
+        if (request.method === "GET" && url.origin === "https://openrouter.ai" && url.pathname === "/api/v1/models") {
+          return Response.json({
+            data: [
+              { id: "google/gemma-4-31b-it:free", pricing: { prompt: "0", completion: "0" } },
+              { id: "anthropic/claude-haiku-5.5", pricing: { prompt: "0.0000001", completion: "0.0000005" } },
+              { id: "deepseek/deepseek-v4.1-flash", pricing: { prompt: "0.00000012", completion: "0.00000048" } },
+              { id: "meta/muse-ember", pricing: { prompt: "0.00000012", completion: "0.00000048" } },
+            ],
+          });
+        }
         unexpectedOutbound.push(`${request.method} ${url.origin}${url.pathname}`);
         return new Response("onboarding stack: outbound host not faked", { status: 502 });
       },

@@ -31,7 +31,7 @@ export interface V2ModelCatalogEntry {
   contextWindow: number;
   maxTokens: number;
   input: string[];
-  cost: ModelCostSpec;
+  cost: ModelCostSpec | null;
 }
 
 type CompactTier = readonly [above: number, input: number, output: number, cacheRead: number, cacheWrite: number];
@@ -476,10 +476,10 @@ export function catalogThinkingLevelMap(id: string): Model<Api>["thinkingLevelMa
 
 function expandRow(row: CompactModelRow): V2ModelCatalogEntry {
   const [provider, modelId, reasoning, contextWindow, maxTokens, hasImage, input, output, cacheRead, cacheWrite, rawTiers] = row;
-  const cost: ModelCostSpec = { input, output };
-  if (cacheRead !== undefined && cacheRead > 0) cost.cacheRead = cacheRead;
-  if (cacheWrite !== undefined && cacheWrite > 0) cost.cacheWrite = cacheWrite;
-  if (rawTiers && rawTiers.length > 0) {
+  const cost: ModelCostSpec | null = provider === "openrouter" ? null : { input, output };
+  if (cost && cacheRead !== undefined && cacheRead > 0) cost.cacheRead = cacheRead;
+  if (cost && cacheWrite !== undefined && cacheWrite > 0) cost.cacheWrite = cacheWrite;
+  if (cost && rawTiers && rawTiers.length > 0) {
     cost.tiers = rawTiers.map(([inputTokensAbove, tIn, tOut, tCr, tCw]) => ({
       inputTokensAbove,
       input: tIn,

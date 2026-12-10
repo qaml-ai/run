@@ -67,8 +67,8 @@ The CLI accepts `camelrun run <agent> <message> --end-user collaborator`.
 All amounts are integer **micro-USD**: 1 USD = 1,000,000.
 
 A call costs a person what it cost you: on camelRun's keys, what you are charged for it
-(the provider's price, and the cost of funding OpenRouter credit on OpenRouter calls, about
-5.5%); on your own keys, the provider's reported cost, else the catalog's price for its
+(the provider's price; OpenRouter calls are billed **at cost via OpenRouter** with no
+markup — see [openrouter.ai/models](https://openrouter.ai/models)); on your own keys, the provider's reported cost, else the catalog's price for its
 tokens (cache reads and writes included), as `usage.recorded` says. The markup is on top
 of that. A call
 on a model with no price (one of your [own models](custom-models.md) declared without
