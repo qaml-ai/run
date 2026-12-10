@@ -128,6 +128,10 @@ export interface PiAgentHost {
   onRunTerminalInTx?(runId: string, replyText: string): void;
   onRunInputRequired?(runId: string): void;
   onRunSettled?(runId: string): void;
+  /** This object may hold async tool call rows (pi/async-tool-calls.ts): false skips every read of the table. */
+  asyncToolCallsExist?(): boolean;
+  /** An async tool call row was written. */
+  noteAsyncToolCall?(): void;
   /** pi's recovery crashed repeatedly and its wake was stopped: fail the runs it was working on. */
   failRunsForCrashLoop(strikes: number): void | Promise<void>;
   /** A tool call parked on a signal until `untilAt`: the run watch leaves the run alone meanwhile. */

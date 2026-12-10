@@ -35,6 +35,9 @@ import { registerRunTaskNotify } from "./delivery.ts";
 import { normalizeTaskNotify } from "../lib/task-notify.ts";
 import { assertNotForkSeeding, sealStoredHeaders } from "./storage.ts";
 import { readMemoryMounts } from "./workspace.ts";
+import { asyncCallsExist, respondEarlyToAsyncToolCall, respondToAsyncToolCall, settleAsyncDeliveries } from "./async-tools.ts";
+import { DELIVERY_KEY_PREFIX, formatLateResults, releaseKey, releaseRunKeys, RUN_KEY_PREFIX, takeForRun, withLateResults } from "../pi/async-tool-calls.ts";
+import { formatCustomToolOutput } from "../pi/engine-extensions.ts";
 
 export const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
@@ -466,6 +469,29 @@ function storePreRunHints(
   }
 }
 
+/** `respondToInput` for an async call id: null when it is no async call (still waiting or early). */
+async function respondToAsyncInput(t: Agent, callId: string, body: Parameters<typeof respondToInput>[2], trusted: boolean, onBehalfOf?: string): Promise<RunRecord | null> {
+  const responder = { trusted, ...(onBehalfOf !== undefined ? { onBehalfOf } : {}) };
+  const res = (await respondToAsyncToolCall(t, callId, body, responder)) ?? (await respondEarlyToAsyncToolCall(t, callId, body, responder));
+  if (!res) return null;
+  if (res.ok) return res.run;
+  if (res.reason === "refused") throw new ApiError(400, "invalid_request", "The result of a tool call needs a body like { \"answer\": ... }");
+  throw new ApiError(409, "input_already_resolved", `Tool call '${callId}' already has a different result`);
+}
+
+/**
+ * In a new run's insert transaction: answered async tool results that no delivery holds (an interrupt closed their
+ * calls, or a spent budget refused their delivery) go in front of the run's prompt, results before the user's text.
+ * They are marked delivered once pi takes the prompt (`executeRun`). Writes nothing when there are none.
+ */
+function promptWithLateResults(t: Agent, runId: string, prompt: string, owner: { actor: string | null; keyScope: string | null }, idempotencyKey: string | null): string {
+  // A delivery run carries its own batch, bounded and in answer order (agent/async-tools.ts): it takes no more.
+  if (idempotencyKey?.startsWith(DELIVERY_KEY_PREFIX) || !asyncCallsExist(t)) return prompt;
+  // Only results of the run's own actor and key scope (agent/async-tools.ts delivers the others in runs of theirs).
+  const taken = takeForRun(t.ctx.storage.sql, runId, owner);
+  return taken.length > 0 ? withLateResults(prompt, formatLateResults(taken, formatCustomToolOutput)) : prompt;
+}
+
 export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> {
   assertNotForkSeeding(t);
   if (t.destroying) {
@@ -657,7 +683,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         runId,
         idempotencyKey,
         whileRunning,
-        prompt,
+        promptWithLateResults(t, runId, prompt, { actor: actor ?? null, keyScope }, idempotencyKey),
         body.outputSchema ? JSON.stringify(body.outputSchema) : null,
         JSON.stringify(emptyUsage()),
         maxSteps,
@@ -723,6 +749,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
               t.ctx.storage.sql.exec(`DELETE FROM channel_run_watches WHERE run_id = ?1`, runId);
               t.ctx.storage.sql.exec(`DELETE FROM run_task_notifies WHERE run_id = ?1`, runId);
               t.ctx.storage.sql.exec(`DELETE FROM runs WHERE id = ?1 AND status = 'queued'`, runId);
+              releaseKey(t.ctx.storage.sql, RUN_KEY_PREFIX + runId);
             });
             throw abuseErr;
           }
@@ -766,6 +793,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         t.ctx.storage.sql.exec(`DELETE FROM channel_run_watches WHERE run_id = ?1`, runId);
         t.ctx.storage.sql.exec(`DELETE FROM run_task_notifies WHERE run_id = ?1`, runId);
         t.ctx.storage.sql.exec(`DELETE FROM runs WHERE id = ?1 AND status = 'queued' AND admission_state = 'enqueuing'`, runId);
+        releaseKey(t.ctx.storage.sql, RUN_KEY_PREFIX + runId);
       });
       throw err;
     } finally {
@@ -773,6 +801,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     }
 
     if (adm.status === "cancelled") {
+      if (asyncCallsExist(t)) releaseRunKeys(t.ctx.storage.sql, runId);
       return materializeRunRecord(t, runId);
     }
 
@@ -787,6 +816,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         const current = readRunRowOrNull(t, runId);
         if (!current || current.status === "cancelled" || current.status === "completed" || current.status === "failed") {
           releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId, preacquiredSlot: true });
+          if (asyncCallsExist(t)) releaseRunKeys(t.ctx.storage.sql, runId);
         } else if (wait && hints?.waitForQueued) {
           return waitForRunSettlement(t, runId);
         }
@@ -798,6 +828,9 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         queuedAt: adm.queuedAt,
         queuePosition: adm.queuePosition,
       });
+      // A run waiting for a tenant slot may hold async results (its own prompt's or a delivery's): the sweep stays
+      // armed while it waits.
+      if (asyncCallsExist(t)) await t.scheduleNextAlarm().catch(() => {});
       if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live" });
       if (wait && hints?.waitForQueued) {
         return waitForRunSettlement(t, runId);
@@ -822,6 +855,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       const current = readRunRowOrNull(t, runId);
       if (!current || current.status === "cancelled" || current.status === "completed" || current.status === "failed") {
         releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId, preacquiredSlot: true });
+        if (asyncCallsExist(t)) releaseRunKeys(t.ctx.storage.sql, runId);
       }
       return current ? materializeRunRecordFromRow(t, current, cfg) : materializeRunRecord(t, runId);
     }
@@ -903,7 +937,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       runId,
       idempotencyKey,
       whileRunning,
-      prompt,
+      promptWithLateResults(t, runId, prompt, { actor: actor ?? null, keyScope }, idempotencyKey),
       body.outputSchema ? JSON.stringify(body.outputSchema) : null,
       JSON.stringify(emptyUsage()),
       maxSteps,
@@ -1024,6 +1058,10 @@ export async function drainRunQueue(t: Agent): Promise<void> {
       const cfg = t.readConfigOrNull();
       if (!cfg) break;
 
+      // Read only on an agent that holds async tool call rows: otherwise the column is a constant.
+      const asyncRunsSql = asyncCallsExist(t)
+        ? `(idempotency_key LIKE '${DELIVERY_KEY_PREFIX}%' OR EXISTS (SELECT 1 FROM async_tool_calls a WHERE a.delivery_key = '${RUN_KEY_PREFIX}' || runs.id))`
+        : "0";
       const readQueued = () =>
         t.ctx.storage.sql
           .exec<{
@@ -1037,15 +1075,18 @@ export async function drainRunQueue(t: Agent): Promise<void> {
             has_outcome: number;
             has_verify: number;
             admission_state: string | null;
+            has_async: number;
           }>(
-            `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome, verify_json IS NOT NULL AS has_verify, admission_state FROM runs WHERE status = 'queued' AND (admission_state IS NULL OR admission_state = 'admitted') ORDER BY started_at ASC`,
+            `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome, verify_json IS NOT NULL AS has_verify, admission_state, ${asyncRunsSql} AS has_async FROM runs WHERE status = 'queued' AND (admission_state IS NULL OR admission_state = 'admitted') ORDER BY started_at ASC`,
           )
           .toArray();
       let queued = readQueued();
       if (queued.length === 0) break;
 
+      // A run that carries async tool results (agent/async-tools.ts) is never batched: its results come before any
+      // user text, and its own submission marks them delivered.
       const canBatch = (run: (typeof queued)[number]) =>
-        run.spend_limit_usd === null && run.actor === null && !run.has_outcome && !run.has_verify;
+        run.spend_limit_usd === null && run.actor === null && !run.has_outcome && !run.has_verify && !run.has_async;
       if (canBatch(queued[0]!) && cfg.queue.mode === "batch" && cfg.queue.windowMs > 0) {
         await new Promise((r) => setTimeout(r, Math.min(cfg.queue.windowMs, 5_000)));
         if (t.destroying || !t.sqlReady) break;
@@ -1209,6 +1250,9 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
       );
       if (updated.rowsWritten > 0) {
         didFinish = true;
+        // executeRun handles its own errors (and releases only before its submit): this one ended the run before
+        // pi had its prompt.
+        if (asyncCallsExist(t)) releaseRunKeys(t.ctx.storage.sql, runId);
         t.recordAndBroadcastEvent(runId, "run_failed", { runId, error: { code, message } });
       }
     });
@@ -1481,10 +1525,21 @@ export async function startSessionRun(t: Agent, body: StartRunInput, hints: Star
  */
 export async function respondToToolCall(t: Agent, toolCallId: string, expect: "client_result" | "approval", body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> {
   t.ensureSql();
+  // An async client tool call (pi/async-tool-calls.ts) has a row, and never an input: answered there, whatever the
+  // agent's flag says now.
+  const responder = { trusted: true };
+  const asyncAnswer = expect === "client_result" ? await respondToAsyncToolCall(t, toolCallId, body, responder) : null;
+  if (asyncAnswer) return asyncAnswer;
   const pending = (await t.getRunsWithPendingInputs()).flatMap((r) => r.inputs ?? []);
   const input = pending.find((i) => i.toolCallId === toolCallId && i.status === "pending");
+  if (!input && expect === "client_result") {
+    // A result for an async call whose `execute` has not run yet. Never while the call waits on an input (its
+    // approval): a result comes after its confirmation.
+    const early = await respondEarlyToAsyncToolCall(t, toolCallId, body, responder);
+    if (early) return early;
+  }
+  const isClient = (input?.prompt as { clientTool?: unknown } | undefined)?.clientTool === true;
   if (!input) return { ok: false, reason: "not_waiting" };
-  const isClient = (input.prompt as { clientTool?: unknown } | undefined)?.clientTool === true;
   if (expect === "client_result" && !isClient) return { ok: false, reason: "not_client" };
   if (!body) return { ok: false, reason: "refused" };
   if (expect === "approval" && (isClient || input.kind !== "approval")) return { ok: false, reason: "no_confirmation" };
@@ -1734,6 +1789,10 @@ export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; superse
   if (body?.keepQueued && !t.destroying) {
     t.ctx.waitUntil(t.drainRunQueue());
   }
+  // Async results whose queued run the abort cancelled go back to waiting for the next run's prompt. After the alarm
+  // work above (a batch left claimed is swept by that alarm), and not even awaited on an agent that never had an
+  // async call.
+  if (!t.destroying && asyncCallsExist(t)) await settleAsyncDeliveries(t, { sweep: false }).catch(() => {});
   return res;
 }
 
@@ -1782,6 +1841,10 @@ export async function respondToInput(t: Agent, inputId: string, body?: { approve
 
   const inp = rows[0];
   if (!inp) {
+    // `POST /v2/agents/:idOrKey/inputs/:toolCallId`: the result of an async client tool call (agent/async-tools.ts)
+    // has no input; its tool call id stands in for one.
+    const asyncRun = await respondToAsyncInput(t, inputId, body, trustedResponder, onBehalfOf);
+    if (asyncRun) return asyncRun;
     throw new ApiError(404, "input_not_found", `Input '${inputId}' not found`);
   }
   const actor = runActor(t, inp.run_id);
@@ -1906,6 +1969,7 @@ export async function failQueuedRun(
     );
     if (updated.rowsWritten > 0) {
       didFinish = true;
+      if (asyncCallsExist(t)) releaseRunKeys(t.ctx.storage.sql, runId, now);
       t.recordAndBroadcastEvent(runId, "run_failed", { runId, error: { code, message } });
     }
   });
@@ -1961,6 +2025,7 @@ export async function cancelRun(t: Agent, runId: string): Promise<RunRecord> {
     );
     if (res.rowsWritten > 0) {
       didCancel = true;
+      if (asyncCallsExist(t)) releaseRunKeys(t.ctx.storage.sql, runId, now);
       t.alarmJobs.pushSync({
         id: `${SLOT_RELEASE_JOB_FN}:${runId}`,
         fn: SLOT_RELEASE_JOB_FN,
