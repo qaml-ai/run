@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { teamObject } from "./helpers/team-directory.ts";
-import { changeTeamMembership, teamRpc } from "../worker/src/teams.ts";
+import { changeTeamMembership, storeIssuedKey, teamRpc } from "../worker/src/teams.ts";
 import { sha256Hex } from "../worker/src/crypto.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../worker/src/tenant/shared.ts";
 import type { Env } from "../worker/src/types.ts";
@@ -145,4 +145,68 @@ test("OAuth cutoffs survive a founder demotion, pending removal, rejoin and flag
   assert.equal(await checkOAuthAccess(env, tenantId, { issuedAt }), false);
   assert.equal(await checkOAuthAccess(env, tenantId, { accountId: "founder", issuedAt }), false);
   assert.equal(await checkOAuthAccess(env, tenantId, { accountId: "founder", issuedAt: rejoin.removedGrantCutoff! + 1 }), true);
+});
+
+test("demotion alarm revokes elevated creator-bound keys while keeping narrow keys, and B1 blocks stale keys before sync", async t => {
+  const { env, tenant, directory, save, offline } = await setup(t);
+  (env as unknown as Record<string, unknown>).PUBLIC_HOSTNAMES = "primary.example";
+  await save("co_admin", "");
+  await changeTeamMembership(env, { tenantId, accountId: "co_admin", action: "add", role: "admin", invitedBy: "founder", inviteId: "tinv_co" });
+  const mint = async (id: string, scopes: string[]) => tenant.createTeamApiKey({
+    id, name: id, prefix: "test", keyHash: await sha256Hex(id), scopes, createdByAccountId: "co_admin",
+  }, false);
+  await mint("co_star", ["*"]);
+  await mint("co_team_write", ["team:write"]);
+  await mint("co_billing", ["billing:read"]);
+  await mint("co_narrow", ["agent:read"]);
+  const staleKeyAuth = { kind: "tenant" as const, tenantId, keyId: "co_star", createdByAccountId: "co_admin", scopes: ["*"] };
+  // B2: a child key minted by a creator-bound key inherits createdByAccountId.
+  await storeIssuedKey(env, tenant as unknown as Parameters<typeof storeIssuedKey>[1], staleKeyAuth, {
+    id: "co_child",
+    name: "co_child",
+    prefix: "test",
+    keyHash: await sha256Hex("co_child"),
+    scopes: ["*"],
+  });
+  const childVerified = await tenant.verifyApiKey(await sha256Hex("co_child"));
+  assert.equal(childVerified?.createdByAccountId, "co_admin");
+
+  // Simulate directory-first demotion while TenantDO is unreachable.
+  offline(true);
+  await assert.rejects(
+    changeTeamMembership(env, { tenantId, accountId: "co_admin", action: "role", role: "member", actorId: "founder" }),
+    { code: "team_change_pending", status: 503 },
+  );
+  offline(false);
+
+  // Before TenantDO catches up, B1+B2 reject team mutations via directory (invites, role changes, self-leave)
+  // for both the parent creator-bound key and its child key (renameTeam checks the tenant mirror once synced).
+  const { renameTeamFor, createTeamInvitesFor, teamActorId } = await import("../worker/src/team-service.ts");
+  const childKeyAuth = { kind: "tenant" as const, tenantId, keyId: "co_child", createdByAccountId: "co_admin", scopes: ["*"] };
+  assert.equal(teamActorId(childKeyAuth), "co_admin");
+  for (const staleAuth of [staleKeyAuth, childKeyAuth]) {
+    await assert.rejects(
+      createTeamInvitesFor(env, staleAuth, { emails: ["evil@example.org"], role: "admin" }),
+      { status: 403, code: "forbidden" },
+    );
+  }
+  await assert.rejects(
+    changeTeamMembership(env, { tenantId, accountId: "co_admin", action: "role", role: "admin", actorId: "co_admin" }),
+    { status: 403, code: "forbidden" },
+  );
+  await assert.rejects(
+    changeTeamMembership(env, { tenantId, accountId: "co_admin", action: "remove", actorId: "co_admin", selfLeave: false }),
+    { status: 403, code: "forbidden" },
+  );
+
+  // Directory alarm delivers the demotion to TenantDO: elevated keys (including B2 child) are revoked, narrow key survives,
+  // and renameTeam rejects 403.
+  await directory.alarm();
+  assert.equal(await tenant.verifyApiKey(await sha256Hex("co_star")), null);
+  assert.equal(await tenant.verifyApiKey(await sha256Hex("co_child")), null);
+  assert.equal(await tenant.verifyApiKey(await sha256Hex("co_team_write")), null);
+  assert.equal(await tenant.verifyApiKey(await sha256Hex("co_billing")), null);
+  assert.ok(await tenant.verifyApiKey(await sha256Hex("co_narrow")));
+  await assert.rejects(renameTeamFor(env, staleKeyAuth, "Hijacked"), { status: 403, code: "forbidden" });
+  await assert.rejects(renameTeamFor(env, childKeyAuth, "Hijacked Child"), { status: 403, code: "forbidden" });
 });

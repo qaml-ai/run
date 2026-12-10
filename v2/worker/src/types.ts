@@ -286,6 +286,7 @@ export type AuthKind = "admin" | "tenant" | "oauth" | "agent" | "repo";
 
 export interface AuthContext {
   accountId?: string;
+  createdByAccountId?: string;
   /** The tenant attested that the key's "member" scope grants Teams permissions. */
   memberGrant?: true;
   kind: AuthKind;

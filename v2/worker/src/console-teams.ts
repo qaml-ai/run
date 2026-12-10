@@ -4,6 +4,7 @@ import { emailConfigured } from "./email/index.ts";
 import { recordTeamMemberJoined } from "./funnel-analytics.ts";
 import { apiError } from "./lib/error-codes.ts";
 import { enforceAuthRateLimit, normalizeConsoleEmail } from "./signup-guard.ts";
+import { listAccountTeamsWithNames } from "./team-service.ts";
 import { applyTeamRevision, teamRpc, teamsEnabled } from "./teams.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "./tenant/shared.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
@@ -110,10 +111,7 @@ export async function listConsoleTeams(env: Env, body: Record<string, unknown>) 
   if (typeof body.accountId !== "string" || !body.accountId) throw unauthorized();
   const accountId = body.accountId;
   await assertSessionCurrent(env, accountId, body.issuedAt);
-  const rows = await teamRpc(() => directory(env).listAccountTeams(accountId));
-  return { teams: await Promise.all(rows.map(async row => ({
-    ...row, name: await teamName(env, row.id), active: row.id === body.tenantId,
-  }))) };
+  return listAccountTeamsWithNames(env, accountId, typeof body.tenantId === "string" ? body.tenantId : undefined);
 }
 
 export async function consoleInviteStatus(env: Env, body: Record<string, unknown>) {

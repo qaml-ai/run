@@ -18,7 +18,7 @@ export const MCP_ALLOWLIST_RATCHET = {
   repos_swarms_agents: 2,
   channels_webhooks: 13,
   voice_media_utils: 22,
-  account_team: 14,
+  account_team: 1,
   evals_in_flight: 10,
   compat_v2_backed_memory_dreams: 0,
   compat_v2_backed_runs: 0,
@@ -54,31 +54,31 @@ export type ConsoleParityEntry =
 export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   // ---- Account & Settings (5) ----
   "GET /v2/me": "whoami",
-  "GET /v2/settings": { allow: "planned: feat/mcp-account-team-parity", category: "planned", ratchet: "account_team" },
-  "PATCH /v2/settings": { allow: "planned: feat/mcp-account-team-parity", category: "planned", ratchet: "account_team" },
-  "GET /v2/me/v1-migration": { allow: "planned: feat/mcp-account-team-parity", category: "planned", ratchet: "account_team" },
-  "POST /v2/me/v1-migration/dismiss": { allow: "planned: feat/mcp-account-team-parity", category: "planned", ratchet: "account_team" },
+  "GET /v2/settings": "account_read/get_settings",
+  "PATCH /v2/settings": "account_settings_write/update_settings",
+  "GET /v2/me/v1-migration": "account_read/v1_migration",
+  "POST /v2/me/v1-migration/dismiss": "account_settings_write/dismiss_v1_migration",
 
   // ---- API Keys (3) ----
   "POST /v2/tokens": { allow: "held back: mints raw cr_live_* API key secret into transcript", category: "held_back", ratchet: "held_back_native" },
-  "GET /v2/tokens": { allow: "planned: feat/mcp-account-team-parity", category: "planned", ratchet: "account_team" },
+  "GET /v2/tokens": "account_read/list_tokens",
   "DELETE /v2/tokens/:id": { allow: "held back: revokes tenant/team API keys (auth lockout risk)", category: "held_back", ratchet: "held_back_native" },
 
   // ---- Models & Providers (8) ----
   "PUT /v2/providers/:provider": { allow: "held back: writes raw provider API key / BYOK baseUrl", category: "held_back", ratchet: "held_back_native" },
-  "GET /v2/providers": { allow: "planned: feat/mcp-account-team-parity", category: "planned", ratchet: "account_team" },
+  "GET /v2/providers": "account_read/list_providers",
   "DELETE /v2/providers/:provider": { allow: "held back: deletes tenant-wide provider credentials", category: "held_back", ratchet: "held_back_native" },
   "PUT /v2/key-scopes/:scope/providers/:provider": { allow: "held back: writes raw scoped provider API key", category: "held_back", ratchet: "held_back_native" },
-  "GET /v2/key-scopes/:scope/providers": { allow: "planned: feat/mcp-account-team-parity", category: "planned", ratchet: "account_team" },
+  "GET /v2/key-scopes/:scope/providers": "account_read/list_providers",
   "DELETE /v2/key-scopes/:scope/providers/:provider": { allow: "held back: deletes scoped provider credentials", category: "held_back", ratchet: "held_back_native" },
   "DELETE /v2/key-scopes/:scope": { allow: "held back: deletes key scope and its provider secrets", category: "held_back", ratchet: "held_back_native" },
   "GET /v2/models": "list_models",
 
   // ---- Usage & Billing (9) ----
-  "GET /v2/usage": { allow: "planned: feat/mcp-account-team-parity", category: "planned", ratchet: "account_team" },
+  "GET /v2/usage": "account_read/get_usage",
   "GET /v2/billing": "get_billing",
   "PATCH /v2/billing": { allow: "held back: raises account monthly spend cap", category: "held_back", ratchet: "held_back_native" },
-  "GET /v2/billing/auto-top-up": { allow: "planned: feat/mcp-account-team-parity", category: "planned", ratchet: "account_team" },
+  "GET /v2/billing/auto-top-up": "account_read/get_auto_top_up",
   "PATCH /v2/billing/auto-top-up": { allow: "held back: enables/modifies recurring Stripe auto-charges", category: "held_back", ratchet: "held_back_native" },
   "POST /v2/billing/auto-top-up/card": { allow: "held back: initiates Stripe card SetupIntent flow", category: "held_back", ratchet: "held_back_native" },
   "POST /v2/billing/auto-top-up/card/complete": { allow: "held back: finalizes Stripe payment card attachment", category: "held_back", ratchet: "held_back_native" },
@@ -97,10 +97,10 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
 
   // ---- Secrets & Credentials (5) ----
   "PUT /v2/credentials/:key": { allow: "held back: writes raw secret material in args", category: "held_back", ratchet: "held_back_native" },
-  "GET /v2/credentials": { allow: "planned: feat/mcp-account-team-parity", category: "planned", ratchet: "account_team" },
-  "GET /v2/credentials/:key": { allow: "planned: feat/mcp-account-team-parity", category: "planned", ratchet: "account_team" },
+  "GET /v2/credentials": "account_read/list_credentials",
+  "GET /v2/credentials/:key": "account_read/get_credential",
   "DELETE /v2/credentials/:key": { allow: "held back: deletes stored secret credentials", category: "held_back", ratchet: "held_back_native" },
-  "GET /v2/credentials/:key/audit": { allow: "planned: feat/mcp-account-team-parity", category: "planned", ratchet: "account_team" },
+  "GET /v2/credentials/:key/audit": "account_read/credential_audit",
 
   // ---- Memory & History Stores (23) ----
   "POST /v2/memory-stores": "memory_stores_write/create_store",
@@ -231,9 +231,10 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "POST /v2/runs": { allow: "planned: feat/mcp-voice-media-utils", category: "planned", ratchet: "voice_media_utils" },
   "POST /v2/decisions": { allow: "planned: feat/mcp-voice-media-utils", category: "planned", ratchet: "voice_media_utils" },
 
-  // ---- Teams (7) ----
-  "GET /v2/team": { allow: "planned: feat/mcp-account-team-parity", category: "planned", ratchet: "account_team" },
-  "PATCH /v2/team": { allow: "planned: feat/mcp-account-team-parity", category: "planned", ratchet: "account_team" },
+  // ---- Teams (8) ----
+  "GET /v2/me/teams": "account_read/list_my_teams",
+  "GET /v2/team": "account_read/get_team",
+  "PATCH /v2/team": { allow: "planned (held back pending decision): team rename stays off MCP; public REST accepts admin API keys", category: "planned", ratchet: "account_team" },
   "POST /v2/team/invites": { allow: "held back: human team invite & role privilege boundary", category: "held_back", ratchet: "held_back_native" },
   "POST /v2/team/invites/:id/resend": { allow: "held back: human team invite management", category: "held_back", ratchet: "held_back_native" },
   "DELETE /v2/team/invites/:id": { allow: "held back: human team invite revocation", category: "held_back", ratchet: "held_back_native" },
@@ -607,7 +608,7 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
 
 /** Maximum currently allowlisted console-only endpoints; PRs lower these as gaps close. */
 export const CONSOLE_ALLOWLIST_RATCHET = {
-  console_only_bug: 6,
+  console_only_bug: 0,
   policy_human_auth: 17,
 } as const;
 
@@ -685,13 +686,13 @@ export const CONSOLE_ACTION_PARITY: Record<string, ConsoleParityEntry> = {
   "POST /v2/webhooks": "POST /v2/webhooks",
   "DELETE /v2/webhooks/:id": "DELETE /v2/webhooks/:id",
 
-  // ---- Console-only /v2/team/* bug (person(auth) blocks tenant API keys) ----
-  "PATCH /v2/team": { allow: "planned: feat/mcp-account-team-parity (team-routes.ts person(auth) rejects API keys)", category: "console_only_bug" },
-  "POST /v2/team/invites": { allow: "planned: feat/mcp-account-team-parity (team-routes.ts person(auth) rejects API keys)", category: "console_only_bug" },
-  "POST /v2/team/invites/:id/resend": { allow: "planned: feat/mcp-account-team-parity (team-routes.ts person(auth) rejects API keys)", category: "console_only_bug" },
-  "DELETE /v2/team/invites/:id": { allow: "planned: feat/mcp-account-team-parity (team-routes.ts person(auth) rejects API keys)", category: "console_only_bug" },
-  "PATCH /v2/team/members/:accountId": { allow: "planned: feat/mcp-account-team-parity (team-routes.ts person(auth) rejects API keys)", category: "console_only_bug" },
-  "DELETE /v2/team/members/:accountId": { allow: "planned: feat/mcp-account-team-parity (team-routes.ts person(auth) rejects API keys)", category: "console_only_bug" },
+  // ---- Public REST /v2/team/* mutations (fixed in team-service.ts / team-routes.ts) ----
+  "PATCH /v2/team": "PATCH /v2/team",
+  "POST /v2/team/invites": "POST /v2/team/invites",
+  "POST /v2/team/invites/:id/resend": "POST /v2/team/invites/:id/resend",
+  "DELETE /v2/team/invites/:id": "DELETE /v2/team/invites/:id",
+  "PATCH /v2/team/members/:accountId": "PATCH /v2/team/members/:accountId",
+  "DELETE /v2/team/members/:accountId": "DELETE /v2/team/members/:accountId",
 
   // ---- Human browser auth & cookie-session endpoints (console-only by policy) ----
   "GET /console/auth/methods": { allow: "console-only by policy: human auth method & Turnstile discovery", category: "policy_human_auth" },

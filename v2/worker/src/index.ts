@@ -1,5 +1,7 @@
 import { CREDENTIAL_PROVIDER_PREFIX, validateCredentialRecordUpsert } from "./browser-session/origin-credentials.ts";
 import { registerTeamRoutes } from "./team-routes.ts";
+import { dismissV1Migration, getV1MigrationStatus, listTenantProviders, listTenantTokens, parseProviderKeyScope } from "./tenant/account-view.ts";
+import { readTenantUsage } from "./tenant-usage.ts";
 import { checkSpeedAlert } from "./speed.ts";
 import { SVG_RENDER_LIMITS } from "../../svg-renderer/limits.ts";
 import { redactAgentConfigFields, redactDefinition, publicRunRecord, restoreDefinitionForWrite, restoreVerifySpec, verifyHasRedactedValue } from "./lib/redact.ts";
@@ -579,23 +581,9 @@ app.post("/v2/tokens", tenantRoute(["tokens:write", "admin"], { disallowOAuth: t
   );
 }));
 
-app.get("/v2/tokens", tenantRoute(["tokens:read", "tokens:write", "admin"], { disallowOAuth: true }, async (c, auth) => {
-  const tenant = getTenantStub(c.env, auth.tenantId);
-  const enabled = teamsEnabled(c.env);
-  const tokens = enabled ? await teamRpc(() => tenant.listVisibleTokens()) : await tenant.listApiKeys();
-  const ids = [...new Set(tokens.flatMap(t => t.createdBy ? [t.createdBy.accountId] : []))];
-  const names = enabled && ids.length
-    ? await teamRpc(() => getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).getAccountNames(ids)).catch(() => {
-      logEvent("team_token_creator_lookup_failed", { tenantId: auth.tenantId, accounts: ids.length });
-      return [];
-    })
-    : [];
-  const byId = new Map(names.map(row => [row.accountId, row.name]));
-  return c.json({ tokens: tokens.map(t => ({
-    ...t, createdBy: t.createdBy ? { accountId: t.createdBy.accountId, name: byId.get(t.createdBy.accountId) ?? null } : null,
-    current: auth.kind === "tenant" && t.id === auth.keyId,
-  })) });
-}));
+app.get("/v2/tokens", tenantRoute(["tokens:read", "tokens:write", "admin"], { disallowOAuth: true }, async (c, auth) =>
+  c.json({ tokens: await listTenantTokens(c.env, auth) }),
+));
 
 app.delete("/v2/tokens/:id", tenantRoute(["tokens:write", "admin"], { disallowOAuth: true }, async (c, auth) => {
   const id = param(c, "id");
@@ -720,15 +708,8 @@ function parseDeclaredModels(raw: unknown): Record<string, DeclaredModelSpec> | 
   return out;
 }
 
-const parseProviderScope = (c: Context, maxLen?: number): string | undefined => {
-  const raw = c.req.param("scope");
-  if (raw === undefined) return undefined;
-  const scope = raw.trim();
-  if (!scope || (maxLen !== undefined && scope.length > maxLen)) {
-    throw new ApiError(400, "invalid_request", maxLen ? `Key scope must be 1-${maxLen} characters` : "Key scope is required");
-  }
-  return scope;
-};
+const parseProviderScope = (c: Context, maxLen?: number): string | undefined =>
+  parseProviderKeyScope(c.req.param("scope"), maxLen);
 
 const putProviderHandler = tenantRoute(async (c, auth) => {
   const scope = parseProviderScope(c, 100);
@@ -748,11 +729,9 @@ const putProviderHandler = tenantRoute(async (c, auth) => {
   ));
 });
 
-const listProvidersHandler = tenantRoute(async (c, auth) => {
-  const scope = parseProviderScope(c);
-  const providers = await getTenantStub(c.env, auth.tenantId).listProviders(scope);
-  return c.json(scope !== undefined ? { scope, providers } : { providers });
-});
+const listProvidersHandler = tenantRoute("*", { disallowOAuth: true }, async (c, auth) =>
+  c.json(await listTenantProviders(c.env, auth.tenantId, c.req.param("scope"))),
+);
 
 const deleteProviderHandler = tenantRoute(async (c, auth) => {
   const rawScope = c.req.param("scope");
@@ -852,24 +831,18 @@ app.post("/v2/sandbox/dockerfile", tenantRoute(["agent:read", "agent:write"], as
 
 app.get("/v2/usage", tenantRoute("billing:read", { disallowOAuth: true }, async (c, auth) => {
   const rawDays = Number(c.req.query("days") ?? 30);
-  const days = Number.isFinite(rawDays) ? Math.min(365, Math.max(1, Math.floor(rawDays))) : 30;
   const by = c.req.query("by");
   const agent = c.req.query("agent");
-  const tenant = getTenantStub(c.env, auth.tenantId);
-  if (by !== undefined) {
-    if (by !== "agent") throw new ApiError(400, "invalid_request", "by must be agent");
-    if (agent !== undefined) throw new ApiError(400, "invalid_request", "Supply only one of by and agent");
-    // Only read with by=agent: a request without the opt-ins answers exactly as before, whatever else it carries.
-    const rawLimit = c.req.query("limit");
-    const limit = Number(rawLimit ?? 100);
-    if (rawLimit !== undefined && (!/^\d+$/.test(rawLimit) || limit < 1 || limit > 1000)) {
-      throw new ApiError(400, "invalid_request", "limit must be an integer from 1 to 1000");
-    }
-    // One call reads the days and the split together, so the parts add up to the days.
-    return c.json(await tenant.getUsageByAgent(days, limit));
+  const rawLimit = c.req.query("limit");
+  if (by === "agent" && agent === undefined && rawLimit !== undefined && !/^\d+$/.test(rawLimit)) {
+    throw new ApiError(400, "invalid_request", "limit must be an integer from 1 to 1000");
   }
-  const rows = agent === undefined ? await tenant.getUsageDays(days) : await tenant.getAgentUsageDays(agent, days);
-  return c.json({ days: rows });
+  return c.json(await readTenantUsage(c.env, auth.tenantId, {
+    days: rawDays,
+    by,
+    agent,
+    limit: rawLimit === undefined ? undefined : Number(rawLimit),
+  }));
 }));
 
 app.get("/v2/billing", tenantRoute("billing:read", { disallowOAuth: true }, async (c, auth) => {
@@ -3499,13 +3472,12 @@ app.post("/v2/admin/console/v1-link", adminRoute(async (c) => {
   return c.json({ matched: visible.length, results: visible.map(outcome => outcome.result) });
 }));
 
-app.get("/v2/me/v1-migration", tenantRoute(async (c, auth) => {
-  const notice = await getTenantStub(c.env, auth.tenantId).getV1MigrationNotice();
-  return c.json({ notice: notice && !notice.dismissedAt && notice.entries.length ? notice : null }, 200, { "Cache-Control": "no-store" });
-}));
+app.get("/v2/me/v1-migration", tenantRoute("*", { disallowOAuth: true }, async (c, auth) =>
+  c.json(await getV1MigrationStatus(c.env, auth.tenantId), 200, { "Cache-Control": "no-store" }),
+));
 
-app.post("/v2/me/v1-migration/dismiss", tenantRoute(async (c, auth) =>
-  c.json({ dismissed: await getTenantStub(c.env, auth.tenantId).dismissV1MigrationNotice() }),
+app.post("/v2/me/v1-migration/dismiss", tenantRoute("*", { disallowOAuth: true }, async (c, auth) =>
+  c.json(await dismissV1Migration(c.env, auth.tenantId)),
 ));
 
 async function v1MigrationTarget(env: Env, keys: string[]): Promise<string | null> {

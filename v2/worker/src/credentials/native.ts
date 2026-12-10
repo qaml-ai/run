@@ -105,6 +105,23 @@ export interface CredentialAuditEvent {
 
 const invalid = (message: string) => new ApiError(400, "invalid_request", message);
 
+export function parseCredentialPageParams(opts: { limit?: number | string; cursor?: string }): { limit: number; after?: string } {
+  let limit: number;
+  if (opts.limit === undefined) {
+    limit = 50;
+  } else if (typeof opts.limit === "string") {
+    if (!/^\d{1,4}$/.test(opts.limit)) throw invalid("limit must be a positive integer");
+    limit = Math.min(100, Math.max(1, Number(opts.limit)));
+  } else {
+    if (!Number.isSafeInteger(opts.limit) || opts.limit < 1) throw invalid("limit must be a positive integer");
+    limit = Math.min(100, opts.limit);
+  }
+  if (opts.cursor !== undefined && !/^\d{1,16}:[A-Za-z0-9_-]{1,140}$/.test(opts.cursor)) {
+    throw invalid("cursor is malformed");
+  }
+  return { limit, ...(opts.cursor ? { after: opts.cursor } : {}) };
+}
+
 function randomAlnum(n: number): string {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
   const bytes = crypto.getRandomValues(new Uint8Array(n));

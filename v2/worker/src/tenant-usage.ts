@@ -1,4 +1,6 @@
 import type { SettleUsageInput } from "./settlement.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
+import { ApiError, type Env } from "./types.ts";
 
 const usageColumns = "day, model, runs_count, own_key_runs, input_tokens, output_tokens, cache_read_tokens, vm_ms, agent_ms, cost_usd";
 const addUsage = `DO UPDATE SET
@@ -142,4 +144,26 @@ export function readUsageByAgent(sql: SqlStorage, days: number, limit: number) {
     unattributed: remainder(total, attributed),
     attributedSince: stamp ? new Date(Number(stamp.v)).toISOString().slice(0, 10) : null,
   };
+}
+
+export async function readTenantUsage(
+  env: Env,
+  tenantId: string,
+  input: { days?: number; by?: string; agent?: string; limit?: number },
+) {
+  const days = Number.isFinite(input.days) ? Math.min(365, Math.max(1, Math.floor(input.days!))) : 30;
+  const tenant = getTenantStub(env, tenantId);
+  if (input.by !== undefined) {
+    if (input.by !== "agent") throw new ApiError(400, "invalid_request", "by must be agent");
+    if (input.agent !== undefined) throw new ApiError(400, "invalid_request", "Supply only one of by and agent");
+    // Only read with by=agent: a request without the opt-ins answers exactly as before, whatever else it carries.
+    const limit = input.limit ?? 100;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      throw new ApiError(400, "invalid_request", "limit must be an integer from 1 to 1000");
+    }
+    // One call reads the days and the split together, so the parts add up to the days.
+    return tenant.getUsageByAgent(days, limit);
+  }
+  const rows = input.agent === undefined ? await tenant.getUsageDays(days) : await tenant.getAgentUsageDays(input.agent, days);
+  return { days: rows };
 }

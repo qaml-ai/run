@@ -29,7 +29,7 @@ import * as channels from "./tenant/channels.ts";
 import * as cmaEndpoints from "./tenant/cma-webhooks.ts";
 import * as compat from "./tenant/compat.ts";
 import * as invites from "./tenant/team-invites.ts";
-import type { TeamRole } from "./teams.ts";
+import { formatTeamAuditActor, type TeamRole } from "./teams.ts";
 import * as members from "./tenant/team-members.ts";
 import type { MemberRevision, MembershipChange, OAuthAccess, OAuthCutoffs } from "./teams.ts";
 import * as keys from "./tenant/keys.ts";
@@ -170,12 +170,12 @@ export class TenantDO extends DurableObject<Env> {
   listPendingCosts(): ReturnType<typeof ledger.listPendingCosts> { return ledger.listPendingCosts(tenant(this)); }
   operatorResolvePendingCost(input: Parameters<typeof ledger.operatorResolvePendingCost>[1]): ReturnType<typeof ledger.operatorResolvePendingCost> { return ledger.operatorResolvePendingCost(tenant(this), input); }
   getTeamRoster(tenantId: string, viewer: string | null, canWrite: boolean) { return invites.teamRoster(tenant(this), tenantId, viewer, canWrite); }
-  async getTeamMember(tenantId: string, accountId: string, viewer: string) {
+  async getTeamMember(tenantId: string, accountId: string, viewer: string | null) {
     return invites.memberViews(tenant(this), tenantId, viewer, accountId)[0] ?? null;
   }
-  createTeamInvites(tenantId: string, actorId: string, emails: string[], role: TeamRole) { return invites.createTeamInvites(tenant(this), tenantId, actorId, emails, role); }
-  resendTeamInvite(tenantId: string, actorId: string, id: string) { return invites.resendTeamInvite(tenant(this), tenantId, actorId, id); }
-  revokeTeamInvite(tenantId: string, actorId: string, id: string) { return invites.revokeTeamInvite(tenant(this), tenantId, actorId, id); }
+  createTeamInvites(tenantId: string, actorId: string, emails: string[], role: TeamRole, opts?: { trustedAdmin?: boolean }) { return invites.createTeamInvites(tenant(this), tenantId, actorId, emails, role, opts); }
+  resendTeamInvite(tenantId: string, actorId: string, id: string, opts?: { trustedAdmin?: boolean }) { return invites.resendTeamInvite(tenant(this), tenantId, actorId, id, opts); }
+  revokeTeamInvite(tenantId: string, actorId: string, id: string, opts?: { trustedAdmin?: boolean }) { return invites.revokeTeamInvite(tenant(this), tenantId, actorId, id, opts); }
   lookupInvite(token: string, accountId?: string) { return invites.lookupInvite(tenant(this), token, accountId); }
   saveTeamSignIn(input: accounts.ConsoleAccountInput) { return accounts.saveTeamSignIn(tenant(this), input); }
   async resolveLegacySessionAccount(provider: "google" | "github" | "password", email: string | null, providerId?: string) {
@@ -203,10 +203,10 @@ export class TenantDO extends DurableObject<Env> {
     return keys.applyMember(tenant(this), input, input.revokeKeysRev ?? 0, input);
   }
   applyMemberWithKeyRevocation(input: MemberRevision, revokeKeysRev: number) { return keys.applyMember(tenant(this), input, revokeKeysRev); }
-  async renameTeam(actorId: string, name: string) { return members.renameTeam(tenant(this), actorId, name); }
+  async renameTeam(actorId: string, name: string, opts?: { trustedAdmin?: boolean; auditActor?: string }) { return members.renameTeam(tenant(this), actorId, name, opts); }
   async recordTeamAudit(actorId: string, action: string, ids: string[], value: string | null) {
     accounts.requireProfile(tenant(this));
-    ops.recordOpsAuditSync(tenant(this), ids.map(field => ({ action, field, oldValue: null, newValue: value })), `account:${actorId}`, null);
+    ops.recordOpsAuditSync(tenant(this), ids.map(field => ({ action, field, oldValue: null, newValue: value })), formatTeamAuditActor(actorId), null);
   }
   async listMemberships(accountId: string) { return members.listMemberships(tenant(this), accountId); }
   async listTeamMembers(tenantId: string) { return members.listTeamMembers(tenant(this), tenantId); }

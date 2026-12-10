@@ -3,7 +3,7 @@ import { authenticateRequest, assertTenantScope } from "./auth.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import type { AutoTopUpAction } from "./auto-top-up.ts";
 import { teamsEnabled } from "./teams.ts";
-import { ApiError, extractApiError, type Env } from "./types.ts";
+import { ApiError, extractApiError, type AuthContext, type Env } from "./types.ts";
 import { verifyStripeSignature } from "./stripe-signature.ts";
 
 export const PURPOSE = "agent-runtime-credit";
@@ -78,6 +78,19 @@ export function isAutoTopUpReadOrOff(action: AutoTopUpAction, body: unknown) {
     "enabled" in body && body.enabled === false && Object.keys(body).length === 1);
 }
 
+export function readAutoTopUp(
+  env: Env,
+  auth: Pick<AuthContext, "tenantId" | "kind" | "keyId" | "scopes">,
+  requestUrl: string,
+) {
+  return getTenantStub(env, auth.tenantId).changeAutoTopUp(
+    { kind: auth.kind, keyId: auth.keyId, scopes: auth.scopes },
+    "read",
+    {},
+    requestUrl,
+  );
+}
+
 export async function changeAutoTopUp(env: Env, request: Request, action: AutoTopUpAction) {
   const on = env.STRIPE_AUTO_TOP_UP === "on";
   const checksWrite = action !== "read" && teamsEnabled(env);
@@ -98,6 +111,7 @@ export async function changeAutoTopUp(env: Env, request: Request, action: AutoTo
     : auth.kind === "repo"
       ? "Repository-scoped tokens cannot access this endpoint"
       : "Agent-scoped tokens cannot access tenant management routes");
+  if (action === "read") return readAutoTopUp(env, auth, request.url);
   const { kind, keyId, scopes } = auth;
   if (on && (action === "settings" || action === "complete")) body = await readBody();
   return getTenantStub(env, auth.tenantId).changeAutoTopUp({ kind, keyId, scopes }, action, body, request.url);
