@@ -1,5 +1,6 @@
 // PiAgentEngine run execution, pending inputs, resume after input, abort.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
+import { asyncResultsData, closeOpenCalls, markDelivered, rowsForRun } from "./async-tool-calls.ts";
 import type { Engine } from "./engine-context.ts";
 import { assertPlatformFunds } from "../starter-credit.ts";
 import { reportFundingBlocked } from "../funding-guard.ts";
@@ -16,7 +17,7 @@ import { hasKnownModelPrice, assertModelCostResolved, resolveTenantByokProvider 
 import { modelRetiredError, parsePiModelRef, retirementOf } from "../model-ids.ts";
 import { cmaSessionIdOfKey, cmaThreadIdOfHandle } from "../compat/anthropic/webhook-events.ts";
 import { type ActiveRunRow, type ActiveRunTracker, type PiPendingInputMetadata, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
-import { ensureMcpExtensionReady, provisionRepoEarly } from "./engine-extensions.ts";
+import { ensureMcpExtensionReady, formatCustomToolOutput, provisionRepoEarly } from "./engine-extensions.ts";
 import { buildUserInputWithFiles, pinLegacyModel, refreshModels, syncConversationConfig } from "./engine-models.ts";
 import { accrueTrackerAgentTime, getOrRehydrateActiveTracker, latestRootEntryId, persistTrackerProgress, reattachActiveTracker, rehydrateTracker, runHasParkedWaits, startWatchForTracker } from "./engine-run-tracker.ts";
 
@@ -419,12 +420,16 @@ export async function executeRun(t: Engine, params: {
       await startWatchForTracker(t, tracker);
     }
 
+    // Late async tool results this run's prompt carries (pi/async-tool-calls.ts): named in the entry, and marked
+    // delivered once pi holds the prompt.
+    const asyncRows = rowsForRun(t.host.ctx.storage.sql, runId, runRow?.idempotency_key ?? null);
     const entryData: JsonObject = {
       runId,
       ...(actor ? { actor, requestId: runRow?.idempotency_key ?? null } : {}),
       ...(verifiedFiles.length > 0
         ? { files: JSON.parse(JSON.stringify(verifiedFiles)) }
         : {}),
+      ...(asyncRows.length > 0 ? { asyncResults: asyncResultsData(asyncRows, formatCustomToolOutput) } : {}),
     };
     tracker.submitting = true;
     try {
@@ -436,6 +441,7 @@ export async function executeRun(t: Engine, params: {
     } finally {
       tracker.submitting = false;
     }
+    if (asyncRows.length > 0) markDelivered(t.host.ctx.storage.sql, [...new Set(asyncRows.map((r) => r.delivery_key!))]);
 
     const waitPromise = t.host.waitForRunSettlement(runId);
     const trackPromise = t.trackSubmissionSettlement(tracker);
@@ -784,6 +790,11 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
     string,
     Array<{ id: string; tool_call_id: string; prompt_json: string | null }>
   >();
+
+  // An interrupt closes the open async client tool calls (pi/async-tool-calls.ts): the model reads "stopped before it
+  // finished" for each in its next run's prompt. A new message superseding inputs, or the stalled-run backstop, keeps
+  // them open: they are not inputs and outlive the run.
+  if (!body?.supersedeInputs && !body?.failWith) closeOpenCalls(t.host.ctx.storage.sql, "interrupt");
 
   // Update pending inputs BEFORE harness.abort() so handleInputCancelled never clobbers 'superseded'
   for (const row of activeOrPaused) {

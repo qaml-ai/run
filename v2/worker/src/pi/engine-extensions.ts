@@ -39,6 +39,7 @@ import { accrueTrackerAgentTime, getOrRehydrateActiveTracker, persistTrackerProg
 import { handleInputCancelled, handleInputRequired, raiseCmaThreadCreated } from "./engine-runs.ts";
 import { readySandboxEnvironment } from "../camelfs/environments.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
+import { ASYNC_TOOLS_PROMPT_SECTION, clientAnswerResult, EARLY_KEY, markEarlyDelivered, openCall, parseStoredAnswer, readCall, runningText } from "./async-tool-calls.ts";
 import { executeAsyncWebhookTool, executeClientTool, executeWebSocketTool, type ClientToolInputs, type ParkMarker } from "./custom-tool-parks.ts";
 import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { applyCodemodeCallers, filterEnabledToolEntries, isParkingCustomTool } from "./workflow-guards.ts";
@@ -610,6 +611,27 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
             });
           }
           if (spec.client) {
+            // Async client tools (pi/async-tool-calls.ts): the mode is fixed at the call's first execute (a memo, and
+            // then the call's row), so a config change while the client runs it cannot switch it. A call that parked
+            // (sync mode) wakes with `api.wake`; an async call never parks. With the flag off and no row, the call
+            // takes the synchronous path below and nothing is read from or written to pi here.
+            const sql = host.ctx.storage.sql;
+            let asyncMode = readCall(sql, api.callId) !== null;
+            if (!asyncMode && !api.wake && curCfg.asyncTools?.enabled === true) {
+              asyncMode = (await api.memo<boolean>(`client_tool.async:${api.callId}`, true, context)) === true;
+            }
+            if (asyncMode) {
+              const row = openCall(sql, { callId: api.callId, runId, toolName: spec.name });
+              if (row.delivery_key === EARLY_KEY && row.result_json) {
+                // The client answered before this ran: its answer is the call's result, with no "running" step.
+                markEarlyDelivered(sql, api.callId);
+                return clientAnswerResult(spec.name, parseStoredAnswer(row.result_json), formatCustomToolOutput);
+              }
+              return {
+                output: [{ type: "text", text: runningText(spec.name, api.callId) }],
+                details: { camelrunAsync: { callId: api.callId } },
+              };
+            }
             return executeClientTool({
               name: spec.name,
               args: (args ?? {}) as Record<string, unknown>,
@@ -1072,6 +1094,25 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           ...(t.host.onMemoryToolMutation ? { onMemoryMutation: (m) => t.host.onMemoryToolMutation!(m) } : {}),
         }),
       ),
+    );
+  }
+
+  if (!snap.extension("camelrun-async-tools")) {
+    // One constant section while async client tools are on and the agent has a client tool; nothing otherwise.
+    t.registry.install(
+      defineExtension({
+        name: "camelrun-async-tools",
+        sections: [
+          section(
+            "async_tools",
+            async () => {
+              const cur = t.host.readConfigOrNull();
+              return cur?.asyncTools?.enabled && (cur.tools ?? []).some((tool) => tool.client) ? ASYNC_TOOLS_PROMPT_SECTION : undefined;
+            },
+            { tag: false },
+          ),
+        ],
+      }),
     );
   }
 

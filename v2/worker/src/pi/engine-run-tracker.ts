@@ -16,6 +16,8 @@ import { ackRunReport, peekRunReport } from "./run-report-outbox.ts";
 import { enqueueSettlement, reconcileUnsettledRuns, SETTLEMENT_CLAIM_MS } from "./settlement-outbox.ts";
 import { PI_ACTIVE_JOB } from "./harness-host.ts";
 import { CamelRunUserEntry } from "./migrate.ts";
+import { logEvent } from "../lib/reliable.ts";
+import type { JsonValue } from "@earendil-works/chord/json";
 import { accrueAgentTime } from "./models.ts";
 import { concreteModelId } from "../model-ids.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
@@ -106,15 +108,54 @@ export function getActiveRunOverlay(t: Engine, runId: string): {
   };
 }
 
-export async function steerActiveRun(t: Engine, prompt: string, steerRunId: string, actor?: string): Promise<void> {
+export async function steerActiveRun(t: Engine, prompt: string, steerRunId: string, actor?: string, asyncResults?: JsonValue): Promise<void> {
   await t.ensureStarted();
   await t.harness.steer(prompt, {
     operationId: steerRunId,
     entry: {
       kind: CamelRunUserEntry.kind,
-      data: { runId: steerRunId, ...(actor ? { actor } : {}) },
+      data: { runId: steerRunId, ...(actor ? { actor } : {}), ...(asyncResults !== undefined ? { asyncResults } : {}) },
     },
   });
+}
+
+/**
+ * A steer that carries async tool results (pi/async-tool-calls.ts) and reached pi while the run was giving its final
+ * answer: pi placed it at the `final` boundary and started the next pi run from it in the same commit. The run that
+ * was steered has settled, so this makes the steer's own `runs` row the run that tracks (and bills) that pi run.
+ * Only for async deliveries: a user steer in the same race is left as it is today.
+ */
+export async function adoptAsyncFollowOnRun(t: Engine, settled: ActiveRunTracker): Promise<void> {
+  if (settled.nextRunEntryId === null || t.host.isDestroying() || !t.harness.isOpen()) return;
+  const conv = await t.getRootConversation();
+  if (!conv) return;
+  const first = (await conv.entries(
+    { order: "ascending", minEntryId: settled.nextRunEntryId, maxEntryId: settled.nextRunEntryId },
+    1,
+    undefined,
+    BG,
+  )).items[0];
+  if (!first || !CamelRunUserEntry.is(first)) return;
+  const data = first.data as { runId?: unknown; asyncResults?: unknown };
+  if (typeof data.runId !== "string" || !Array.isArray(data.asyncResults)) return;
+  const now = Date.now();
+  const adopted = t.host.ctx.storage.transactionSync(() => {
+    const res = t.host.ctx.storage.sql.exec(
+      `UPDATE runs SET status = 'running', batched_into = NULL, ended_at = NULL, text = '', started_at = ?2,
+             baseline_entry_id = ?3, agent_seg_started_at = ?2
+         WHERE id = ?1 AND while_running = 'steer' AND status = 'completed' AND batched_into = ?4`,
+      data.runId,
+      now,
+      Number(settled.nextRunEntryId) - 1,
+      settled.runId,
+    );
+    if (res.rowsWritten === 0) return false;
+    t.host.recordAndBroadcastEvent(data.runId as string, "run_started", { runId: data.runId, prompt: "" });
+    return true;
+  });
+  if (!adopted) return;
+  logEvent("async_follow_on_run_adopted", { runId: data.runId, after: settled.runId });
+  await reattachActiveTracker(t);
 }
 
 function canAttachTracker(t: Engine, tracker: ActiveRunTracker | null | undefined): tracker is ActiveRunTracker {
@@ -967,6 +1008,10 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
       if (t.host.getActiveRunId() === tracker.runId) {
         t.host.setActiveRunId(null);
       }
+      // Before onRunSettled, whose queue drain must see the adopted run as active.
+      await adoptAsyncFollowOnRun(t, tracker).catch((err: unknown) => {
+        logEvent("async_follow_on_adopt_failed", { runId: tracker.runId, error: err instanceof Error ? err.message : String(err) }, { level: "warn" });
+      });
       t.host.onRunSettled?.(tracker.runId);
       if (!t.host.isDestroying()) {
         await t.host.scheduleNextAlarm().catch((error: unknown) => {

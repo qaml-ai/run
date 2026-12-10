@@ -35,6 +35,9 @@ import { registerRunTaskNotify } from "./delivery.ts";
 import { normalizeTaskNotify } from "../lib/task-notify.ts";
 import { assertNotForkSeeding, sealStoredHeaders } from "./storage.ts";
 import { readMemoryMounts } from "./workspace.ts";
+import { respondEarlyToAsyncToolCall, respondToAsyncToolCall } from "./async-tools.ts";
+import { asyncResultsData, DELIVERY_KEY_PREFIX, formatLateResults, markDelivered, rowsForKey, takeForRun, withLateResults } from "../pi/async-tool-calls.ts";
+import { formatCustomToolOutput } from "../pi/engine-extensions.ts";
 
 export const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
@@ -466,6 +469,16 @@ function storePreRunHints(
   }
 }
 
+/**
+ * In a new run's insert transaction: answered async tool results that no delivery holds (an interrupt closed their
+ * calls, or a spent budget refused their delivery) go in front of the run's prompt, results before the user's text.
+ * They are marked delivered once pi takes the prompt (`executeRun`). Writes nothing when there are none.
+ */
+function promptWithLateResults(t: Agent, runId: string, prompt: string): string {
+  const taken = takeForRun(t.ctx.storage.sql, runId);
+  return taken.length > 0 ? withLateResults(prompt, formatLateResults(taken, formatCustomToolOutput)) : prompt;
+}
+
 export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> {
   assertNotForkSeeding(t);
   if (t.destroying) {
@@ -616,7 +629,10 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     );
     logRunLifecycle(t, steerRunId, "run_queued");
 
-    await engine.steerActiveRun(prompt, steerRunId, actor);
+    // An async delivery (agent/async-tools.ts): its results are marked delivered once pi holds the steer.
+    const asyncRows = idempotencyKey?.startsWith(DELIVERY_KEY_PREFIX) ? rowsForKey(t.ctx.storage.sql, idempotencyKey) : [];
+    await engine.steerActiveRun(prompt, steerRunId, actor, asyncRows.length > 0 ? asyncResultsData(asyncRows, formatCustomToolOutput) : undefined);
+    if (asyncRows.length > 0) markDelivered(t.ctx.storage.sql, [idempotencyKey!]);
 
     if (!wait) {
       logRunLifecycle(t, steerRunId, "run_completed");
@@ -657,7 +673,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         runId,
         idempotencyKey,
         whileRunning,
-        prompt,
+        promptWithLateResults(t, runId, prompt),
         body.outputSchema ? JSON.stringify(body.outputSchema) : null,
         JSON.stringify(emptyUsage()),
         maxSteps,
@@ -903,7 +919,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       runId,
       idempotencyKey,
       whileRunning,
-      prompt,
+      promptWithLateResults(t, runId, prompt),
       body.outputSchema ? JSON.stringify(body.outputSchema) : null,
       JSON.stringify(emptyUsage()),
       maxSteps,
@@ -1481,10 +1497,19 @@ export async function startSessionRun(t: Agent, body: StartRunInput, hints: Star
  */
 export async function respondToToolCall(t: Agent, toolCallId: string, expect: "client_result" | "approval", body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> {
   t.ensureSql();
+  // An async client tool call (pi/async-tool-calls.ts) has a row, and never an input: answered there, whatever the
+  // agent's flag says now.
+  const asyncAnswer = await respondToAsyncToolCall(t, toolCallId, expect, body);
+  if (asyncAnswer) return asyncAnswer;
   const pending = (await t.getRunsWithPendingInputs()).flatMap((r) => r.inputs ?? []);
   const input = pending.find((i) => i.toolCallId === toolCallId && i.status === "pending");
+  const isClient = (input?.prompt as { clientTool?: unknown } | undefined)?.clientTool === true;
+  if (expect === "client_result" && !isClient) {
+    // A result for an async call whose `execute` has not run yet (or that waits on its approval first).
+    const early = await respondEarlyToAsyncToolCall(t, toolCallId, body);
+    if (early) return early;
+  }
   if (!input) return { ok: false, reason: "not_waiting" };
-  const isClient = (input.prompt as { clientTool?: unknown } | undefined)?.clientTool === true;
   if (expect === "client_result" && !isClient) return { ok: false, reason: "not_client" };
   if (!body) return { ok: false, reason: "refused" };
   if (expect === "approval" && (isClient || input.kind !== "approval")) return { ok: false, reason: "no_confirmation" };
