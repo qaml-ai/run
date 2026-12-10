@@ -22,14 +22,18 @@ from __future__ import annotations
 import base64
 import fnmatch
 import hashlib
+import http.client
 import json
 import os
+import random
 import re
 import shlex
 import subprocess
+import sys
 import tarfile
 import time
 import tomllib
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -1632,8 +1636,45 @@ def wait_env(key: str, timeout: int = 1500, not_env: str | None = None) -> dict:
     raise TimeoutError("environment build did not finish")
 
 
-def workflow(key: str, code: str, timeout: int = 1500) -> dict:
-    r = call("POST", f"/v2/agents/{key}/workflows", {"code": code, "wait": False})
+WF_ATTEMPTS = 3              # tries per logical workflow call when the failure is transient (below)
+WF_BACKOFF_S = 10.0          # first backoff; doubles per retry, capped at WF_BACKOFF_MAX_S, with jitter
+WF_BACKOFF_MAX_S = 60.0
+WORKFLOW_RETRIES: list[dict] = []   # each transient retry, reported in the job result ("retries")
+TRANSIENT_NET = (OSError, http.client.HTTPException)   # URLError, socket timeouts, resets, RemoteDisconnected
+
+
+class WorkflowTimeout(TimeoutError):
+    """The client stopped waiting while the workflow was still `running` (it may still finish on the server)."""
+
+    def __init__(self, workflow_id: str | None, waited_s: float):
+        super().__init__(f"workflow did not finish (workflowId={workflow_id}, waited {waited_s:.0f}s)")
+        self.workflow_id = workflow_id
+
+
+def transient(e: BaseException) -> bool:
+    """A failure worth retrying: the workflow was still running when we stopped waiting, a 5xx, or a dropped
+    connection. Never a 4xx, and never a workflow that finished `failed` (that is returned, not raised)."""
+    if isinstance(e, WorkflowTimeout):
+        return True
+    if isinstance(e, ApiError):
+        return e.status >= 500
+    return isinstance(e, TRANSIENT_NET)
+
+
+def backoff_s(retry: int) -> float:
+    """Exponential backoff with jitter for retry 1, 2, ...: 10 s, 20 s, 40 s (capped), each scaled by 0.5-1.0."""
+    return min(WF_BACKOFF_MAX_S, WF_BACKOFF_S * 2 ** (retry - 1)) * random.uniform(0.5, 1.0)
+
+
+def workflow(key: str, code: str, timeout: int = 1500, idempotency_key: str | None = None) -> dict:
+    """Starts a workflow and polls it until it leaves `running`. GET errors that are transient are polled through
+    (a GET is read-only); a POST error is raised (the caller retries it under the same `idempotency_key`, so a POST
+    whose answer was lost is never a second run). Raises WorkflowTimeout when `timeout` passes with the workflow
+    still running."""
+    body: dict = {"code": code, "wait": False}
+    if idempotency_key:
+        body["idempotencyKey"] = idempotency_key
+    r = call("POST", f"/v2/agents/{key}/workflows", body)
     wid = r["workflowId"]
     t0 = time.time()
     while time.time() - t0 < timeout:
@@ -1642,15 +1683,39 @@ def workflow(key: str, code: str, timeout: int = 1500) -> dict:
         time.sleep(2)
         try:
             r = call("GET", f"/v2/agents/{key}/workflows/{wid}")
-        except ApiError as e:
-            if e.status >= 500:
+        except Exception as e:  # noqa: BLE001
+            if transient(e):
                 continue
             raise
-    raise TimeoutError("workflow did not finish")
+    raise WorkflowTimeout(wid, time.time() - t0)
 
 
-def _bash_short(key: str, command: str, timeout_s: int) -> dict:
-    r = workflow(key, f"const r = await wf.bash({json.dumps(command)}, {json.dumps({'timeoutSeconds': timeout_s})}); return r;", timeout_s + 60)
+def note_retry(what: str, attempt: int, e: BaseException, wid: str | None, of: int | str = WF_ATTEMPTS) -> None:
+    """Logs a transient failure (stderr and WORKFLOW_RETRIES) and sleeps the backoff before the next attempt."""
+    wait = backoff_s(attempt)
+    rec = {"what": what[:120], "attempt": attempt, "of": of, "error": f"{type(e).__name__}: {e}"[:300],
+           "workflowId": getattr(e, "workflow_id", None) or wid, "backoff_s": round(wait, 1), "at": round(time.time(), 1)}
+    WORKFLOW_RETRIES.append(rec)
+    print(f"[bridge] transient {rec['error']} on {rec['what']!r}: retry {attempt + 1}/{of} in {wait:.0f}s",
+          file=sys.stderr, flush=True)
+    time.sleep(wait)
+
+
+def _bash_short(key: str, command: str, timeout_s: int, attempts: int = WF_ATTEMPTS, idem: str | None = None) -> dict:
+    """One wf.bash call. Every call gets its own idempotency key, kept across its retries: while the first workflow
+    still runs, a retry attaches to it (the same workflow, polled again); after it finished, the retry's wf.bash
+    returns the step's cached result from that key's scope instead of running the command again. So a retry never
+    runs a command twice, and only transient failures (transient()) are retried, at most WF_ATTEMPTS times."""
+    idem = idem or f"cr-bash-{uuid.uuid4().hex}"
+    code = f"const r = await wf.bash({json.dumps(command)}, {json.dumps({'timeoutSeconds': timeout_s})}); return r;"
+    for attempt in range(1, attempts + 1):
+        try:
+            r = workflow(key, code, timeout_s + 60, idempotency_key=idem)
+            break
+        except Exception as e:  # noqa: BLE001
+            if not transient(e) or attempt == attempts:
+                raise
+            note_retry(command.split("\n", 1)[0], attempt, e, None)
     res = r.get("result") or {}
     return {"status": r.get("status"), "error": r.get("error"), "exitCode": res.get("exitCode"), "stdout": res.get("stdout", ""), "stderr": res.get("stderr", "")}
 
@@ -1668,20 +1733,42 @@ def bash(key: str, command: str, timeout_s: int = 1170) -> dict:
     from idling out)."""
     if timeout_s <= 90:
         return _bash_short(key, command, timeout_s)
-    job = f"/tmp/cr-job-{int(time.time() * 1000) % 10**9}"
-    start = (f"mkdir -p {job} && echo {b64(command.encode())} | base64 -d > {job}/cmd.sh && "
-             f"(setsid nohup bash -c 'bash {job}/cmd.sh > {job}/out 2>&1; echo $? > {job}/exit' > /dev/null 2>&1 < /dev/null &) ; echo started")
+    job = f"/tmp/cr-job-{int(time.time() * 1000) % 10**9}-{uuid.uuid4().hex[:6]}"
+    # `mkdir {job}/launched` is atomic: the job starts at most once for this directory, whatever happens to the call
+    # that starts it (the start and each poll are retried by _bash_short only on transient failures).
+    start = (f"mkdir -p {job} && if mkdir {job}/launched 2>/dev/null; then echo {b64(command.encode())} | base64 -d > {job}/cmd.sh && "
+             f"(setsid nohup bash -c 'bash {job}/cmd.sh > {job}/out 2>&1; echo $? > {job}/exit' > /dev/null 2>&1 < /dev/null &) ; fi; echo started")
     r = _bash_short(key, start, 60)
     if r["exitCode"] != 0:
         return r
+    # A poll only reads the job's files, so a poll that failed transiently (still running when we stopped waiting, a
+    # 5xx, a dropped connection) is simply polled again, with backoff, until the command's own timeout: a slow poll
+    # never fails the command, and the command never runs twice. The next poll keeps the failed poll's idempotency
+    # key, so it attaches to that poll's workflow if it still runs (one poll at a time, never a queue of them) or gets
+    # its result if it finished. A poll's wf.bash can be slow when the job writes much to the workspace: each wf.bash
+    # checkpoints the workspace after its command, the job's files included.
     t0 = time.time()
+    poll_key, fails = None, 0
+    poll = f"cat {job}/exit 2>/dev/null && echo @@ && cat {job}/out"
     while time.time() - t0 < timeout_s:
         time.sleep(8)
-        p = _bash_short(key, f"cat {job}/exit 2>/dev/null && echo @@ && cat {job}/out", 60)
+        poll_key = poll_key or f"cr-poll-{uuid.uuid4().hex}"
+        try:
+            p = _bash_short(key, poll, 60, attempts=1, idem=poll_key)
+        except Exception as e:  # noqa: BLE001
+            if not transient(e):
+                raise
+            fails += 1
+            note_retry(f"poll {job}", fails, e, None, of="command timeout")
+            continue
+        poll_key, fails = None, 0
         if p["exitCode"] == 0 and p["stdout"].strip():
             code, _, out = p["stdout"].partition("@@\n")
             return {"status": "completed", "error": None, "exitCode": int(code.strip() or 1), "stdout": out, "stderr": ""}
-    _bash_short(key, f"pkill -f {job}/cmd.sh || true", 30)
+    try:
+        _bash_short(key, f"pkill -f {job}/cmd.sh || true", 30)
+    except Exception as e:  # noqa: BLE001  -- the timeout below is the answer either way
+        print(f"[bridge] could not stop {job}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
     return {"status": "failed", "error": {"code": "timeout", "message": f"command exceeded {timeout_s}s"}, "exitCode": None, "stdout": "", "stderr": ""}
 
 
