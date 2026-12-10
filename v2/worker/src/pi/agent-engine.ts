@@ -8,7 +8,7 @@ import type { TmpScratchEntry } from "./camelfs-env.ts";
 import type { OutputGrade } from "./output-grader.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
 import type { VmSize } from "../lib/vm-size.ts";
-import type { BillingUsageEvent } from "./extensions.ts";
+import type { BillingUsageEvent, HumanInputRequiredEvent } from "./extensions.ts";
 import { PiHarnessHost } from "./harness-host.ts";
 import { historyIndexStats } from "./history-core.ts";
 import type { LegacyCompactionRow, MappedHistoryResult } from "./migrate.ts";
@@ -45,6 +45,7 @@ export class PiAgentEngine {
   // Workflow tool steps may run while this agent also has a parked or running model turn.
   private readonly standaloneTool = new AsyncLocalStorage<boolean>();
   private readonly standaloneSignals = new Map<string, import("./engine-context.ts").StandaloneSignalSlot>();
+  private readonly standaloneInputCaptures = new Map<string, (ev: HumanInputRequiredEvent) => void>();
   private activeTracker: ActiveRunTracker | null = null;
   /** Compaction tasks whose bounded summary failed and declined (`onCompactionFailed`), read by idle and manual compaction. */
   private readonly failedCompactions = new Map<number, { reason: string; message: string }>();
@@ -302,7 +303,7 @@ export class PiAgentEngine {
   executeBashStep(command: string, opts?: Record<string, unknown>): ReturnType<typeof steps.executeBashStep> { return steps.executeBashStep(engine(this), command, opts); }
   executeSetupCommand(command: string, timeoutSeconds: number): ReturnType<typeof steps.executeSetupCommand> { return steps.executeSetupCommand(engine(this), command, timeoutSeconds); }
   executeCommitStep(message: string): Promise<{ ref: string; commit: string }> { return steps.executeCommitStep(engine(this), message); }
-  executeRegisteredTool(toolName: string, args: Record<string, unknown>, callId = randomId("tool", 6), insideActiveRun = false, signal?: AbortSignal): Promise<unknown> { return steps.executeRegisteredTool(engine(this), toolName, args, callId, insideActiveRun, signal); }
+  executeRegisteredTool(toolName: string, args: Record<string, unknown>, callId = randomId("tool", 6), insideActiveRun = false, signal?: AbortSignal, workflowInteractive?: steps.WorkflowToolInteractiveOptions): Promise<unknown> { return steps.executeRegisteredTool(engine(this), toolName, args, callId, insideActiveRun, signal, workflowInteractive); }
   consolidateDream(): ReturnType<typeof compaction.consolidateDream> { return compaction.consolidateDream(engine(this)); }
   memoryFileWritten(): boolean { return compaction.memoryFileWritten(engine(this)); }
 }

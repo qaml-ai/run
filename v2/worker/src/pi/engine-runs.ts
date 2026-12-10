@@ -39,6 +39,10 @@ export function isPiPendingInputMetadata(value: unknown): value is PiPendingInpu
 export const SLOT_RELEASE_JOB_FN = "camelrun_release_slot";
 
 export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent): Promise<void> {
+  if (ev.taskId === 0) {
+    t.standaloneInputCaptures.get(ev.toolCallId)?.(ev);
+    return;
+  }
   const tracker = t.activeTracker;
   const runId = tracker?.runId ?? findMostRecentActiveRunId(t);
   if (!runId) return;
