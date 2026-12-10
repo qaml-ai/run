@@ -28,9 +28,11 @@ const hooks = registerHooks({
 after(() => hooks.deregister());
 
 const {
-  MAX_WAIT_SECONDS, compactRunEvents, parseTaskId, readRunEvents, resolveWaitMs, runTaskId, stillRunningFields,
-  waitSecondsSchema,
+  MAX_RUN_REPLY_BYTES, MAX_WAIT_SECONDS, boundRunReply, compactRunEvents, parseTaskId, readRunEvents, resolveWaitMs,
+  runTaskId, stillRunningFields, waitSecondsSchema,
 } = await import("../worker/src/run-poll.ts");
+const { MAX_FILES_CHANGED_LISTED, boundFilesChanged, isNoisePath } = await import("../worker/src/lib/files-changed.ts");
+const { publicRunRecord } = await import("../worker/src/lib/redact.ts");
 const { followAgentRun, followAndSummarizeRun } = await import("../worker/src/hosted-mcp.ts");
 
 const ev = (seq: number, type: string, data: Record<string, unknown> = {}): AgentEventRecord =>
@@ -351,5 +353,148 @@ describe("batched follower runs (steered into another run)", () => {
     assert.equal(res.cursor, 12);
     assert.equal(res.nextPollSeconds, 5);
     assert.deepEqual(getEventsRunIds, ["run_primary"]);
+  });
+});
+
+describe("bounded run replies (task_status, get_run, REST run reads)", () => {
+  // The dogfood case: a worker ran pnpm install in a fresh clone; filesChanged held every store file.
+  const pnpmRunFiles = (): string[] => {
+    const files: string[] = [];
+    for (let i = 0; i < 60; i++) files.push(`nanoid-work/src/file-${i}.js`);
+    for (let i = 0; i < 300; i++) files.push(`nanoid-work/.git/objects/${String(i).padStart(2, "0")}/abcdef${i}`);
+    for (let i = 0; i < 400; i++) files.push(`nanoid-work/node_modules/pkg-${i}/index.js`);
+    while (files.length < 5_000) {
+      files.push(`.local/share/pnpm/store/v10/files/${(files.length % 256).toString(16)}/${"f".repeat(120)}${files.length}-index.json`);
+    }
+    return files;
+  };
+  const agent = { id: "agt_1", key: "pnpm-worker" };
+  const settled = (over: Partial<RunRecord> = {}) => ({
+    id: "run_1", agentId: "agt_1", status: "completed", text: "done", output: null, inputs: [], toolCalls: [],
+    filesChanged: [], usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.01 }, error: null, batchedInto: null,
+    ...over,
+  }) as unknown as RunRecord;
+  const stubFor = (run: RunRecord, events: AgentEventRecord[] = []) => ({
+    async getRun() { return run; },
+    async getEvents(opts?: { after?: number | "latest" }) {
+      const nextAfter = events.at(-1)?.seq ?? 0;
+      if (opts?.after === "latest") return { events: [], nextAfter };
+      return { events: events.filter((e) => e.seq > Number(opts?.after)), nextAfter };
+    },
+    async fetch() { return new Response(null, { status: 404 }); },
+  });
+  const extra = () => ({ requestId: 1, signal: new AbortController().signal, async sendNotification() {} });
+  // What Hosted MCP sends (hosted-mcp.ts cappedResultText).
+  const sent = (reply: unknown) => JSON.stringify(reply, null, 2);
+  const bytes = (text: string) => new TextEncoder().encode(text).byteLength;
+
+  it("noise directories are left out of the list but counted", () => {
+    for (const p of [
+      "app/node_modules/x/index.js", "repo/.git/HEAD", ".cache/pip/x", ".npm/_cacache/x", ".pnpm-store/v3/x",
+      ".local/share/pnpm/store/v10/files/00/x", "pkg/__pycache__/a.pyc", ".venv/lib/python3.12/site-packages/x.py",
+      "/home/user/.yarn/cache/x.zip", ".cargo/registry/x", "go/pkg/mod/x", "./app/node_modules/y",
+    ]) assert.equal(isNoisePath(p), true, p);
+    for (const p of ["src/index.ts", "pnpm/notes.md", "src/cache/lru.ts", "docs/.gitignore", "share/pnpm/x", "mod/go.mod"]) {
+      assert.equal(isNoisePath(p), false, p);
+    }
+    const bounded = boundFilesChanged(pnpmRunFiles());
+    assert.equal(bounded.filesChangedCount, 5_000);
+    assert.equal(bounded.filesChangedHidden, 5_000 - 60);
+    assert.equal(bounded.filesChanged.length, MAX_FILES_CHANGED_LISTED);
+    assert.deepEqual(bounded.filesChanged, pnpmRunFiles().slice(0, 50), "the run's own files, in write order");
+    assert.equal(bounded.filesChangedTruncated, true);
+  });
+
+  for (const waitMs of [0, 5_000]) {
+    it(`a run with 5,000 changed files, a long reply and many tool calls stays under the cap (waitMs ${waitMs})`, async () => {
+      const run = settled({
+        text: "x".repeat(150_000),
+        output: { rows: Array.from({ length: 2_000 }, (_, i) => ({ i, note: "y".repeat(20) })) },
+        toolCalls: Array.from({ length: 1_000 }, (_, i) => ({ id: `call_${i}`, name: "bash", ok: true })),
+        filesChanged: pnpmRunFiles(),
+      });
+      const events = Array.from({ length: 40 }, (_, i) => ev(i + 1, "tool_call_end", { name: "bash", ok: true }));
+      const reply = await followAndSummarizeRun(stubFor(run, events) as never, agent, run, waitMs, extra() as never, 0) as Record<string, any>;
+      const text = sent(reply);
+      assert.ok(bytes(text) <= MAX_RUN_REPLY_BYTES, `reply is ${bytes(text)} bytes`);
+      assert.deepEqual(Object.keys(reply).slice(0, 3), ["taskId", "status", "cursor"], "task id, status and cursor first");
+      assert.ok(text.indexOf('"cursor"') < text.indexOf('"text"') && text.indexOf('"cursor"') < text.indexOf('"filesChanged"'));
+      assert.equal(reply.taskId, runTaskId("pnpm-worker", "run_1"));
+      assert.equal(reply.status, "completed");
+      assert.equal(reply.cursor, 40);
+      assert.equal(reply.newEvents.length, 40, "events fit and are kept");
+      assert.equal(reply.filesChangedCount, 5_000);
+      assert.equal(reply.filesChangedHidden, 4_940);
+      assert.equal(reply.filesChangedTruncated, true);
+      assert.ok(reply.filesChanged.every((p: string) => !isNoisePath(p)));
+      assert.deepEqual(reply.usage, run.usage);
+      assert.match(reply.truncated.text, /^kept the first \d+ of 150000 characters; get_history/);
+      assert.ok(reply.text.length < 150_000 && reply.text.endsWith("…"));
+      assert.ok(Object.keys(reply.truncated).length > 0);
+      // Even a client that cuts the reply at 1 KB still has the cursor and status.
+      assert.match(text.slice(0, 1_000), /"cursor": 40/);
+    });
+  }
+
+  it("the pnpm run alone (no long text) only loses cache paths, and nothing is marked truncated", async () => {
+    const run = settled({ filesChanged: pnpmRunFiles() });
+    const reply = await followAndSummarizeRun(stubFor(run) as never, agent, run, 0, extra() as never) as Record<string, any>;
+    assert.ok(bytes(sent(reply)) < 10_000);
+    assert.equal(reply.truncated, undefined);
+    assert.equal(reply.filesChanged.length, 50);
+  });
+
+  it("a normal small run is unchanged", async () => {
+    const run = settled({
+      text: "Fixed the bug.", output: { ok: true }, toolCalls: [{ id: "c1", name: "bash", ok: true }],
+      filesChanged: ["src/a.ts", "src/b.ts"],
+    });
+    const reply = await followAndSummarizeRun(stubFor(run, [ev(1, "tool_call_end", { name: "bash", ok: true })]) as never,
+      agent, run, 0, extra() as never, 0) as Record<string, any>;
+    assert.equal(reply.text, "Fixed the bug.");
+    assert.deepEqual(reply.output, { ok: true });
+    assert.deepEqual(reply.toolCalls, [{ id: "c1", name: "bash", ok: true }]);
+    assert.deepEqual(reply.filesChanged, ["src/a.ts", "src/b.ts"]);
+    assert.equal(reply.filesChangedCount, 2);
+    assert.equal(reply.filesChangedHidden, 0);
+    assert.equal(reply.filesChangedTruncated, false);
+    assert.equal(reply.truncated, undefined);
+    assert.equal(reply.cursor, 1);
+
+    const rest = publicRunRecord(run) as RunRecord & Record<string, unknown>;
+    assert.deepEqual(rest.filesChanged, ["src/a.ts", "src/b.ts"]);
+    assert.equal(rest.text, "Fixed the bug.");
+    assert.equal(rest.filesChangedCount, 2);
+  });
+
+  it("REST run reads keep filesChanged an array of strings, bounded, with the count fields", () => {
+    const rest = publicRunRecord(settled({ filesChanged: pnpmRunFiles() })) as RunRecord & Record<string, unknown>;
+    assert.ok(Array.isArray(rest.filesChanged) && rest.filesChanged.every((p) => typeof p === "string"));
+    assert.equal(rest.filesChanged.length, 50);
+    assert.equal(rest.filesChangedCount, 5_000);
+    assert.equal(rest.filesChangedHidden, 4_940);
+    assert.equal(rest.filesChangedTruncated, true);
+  });
+
+  it("shortening newEvents moves the cursor back to the last event kept, so the next poll skips nothing", () => {
+    const newEvents = Array.from({ length: 50 }, (_, i) => ({ seq: 100 + i * 2, type: "text", text: "z".repeat(290) }));
+    const reply = boundRunReply({ status: "running", taskId: "run:a:run_1", cursor: 199, newEvents, text: "t" }, 4_000);
+    assert.ok(bytes(sent(reply)) <= 4_000);
+    const kept = reply.newEvents as Array<{ seq: number }>;
+    assert.ok(kept.length >= 1 && kept.length < 50);
+    assert.equal(reply.cursor, kept.at(-1)!.seq);
+    assert.equal(reply.moreEvents, true);
+    assert.match((reply.truncated as Record<string, string>).newEvents, /poll again with the returned cursor/);
+  });
+
+  it("a long error message and pending inputs are bounded too", () => {
+    const reply = boundRunReply({
+      taskId: "run:a:run_1", status: "input_required", cursor: 3,
+      error: { code: "x", message: "e".repeat(50_000) },
+      inputs: Array.from({ length: 20 }, (_, i) => ({ id: `inp_${i}`, prompt: { args: "a".repeat(10_000) } })),
+    });
+    assert.ok(bytes(sent(reply)) <= MAX_RUN_REPLY_BYTES);
+    assert.ok((reply.error as { message: string }).message.length <= 2_000);
+    assert.match((reply.truncated as Record<string, string>).inputs, /list_inputs/);
   });
 });
