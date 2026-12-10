@@ -2,8 +2,6 @@ v2/tests/abuse-admission.test.ts	4541
 v2/tests/abuse-controls-durable-object.test.ts	2138
 v2/tests/abuse-controls.test.ts	1673
 v2/tests/abuse-rollout-config.test.ts	774
-v2/tests/abuse-rpc.test.ts	904
-v2/tests/abuse-skew.test.ts	2162
 v2/tests/abuse-storage.test.ts	2846
 v2/tests/account-setup-state.test.ts	1789
 v2/tests/agent-config-sources.test.ts	3767
@@ -71,13 +69,11 @@ v2/tests/browser-sessions.test.ts	11401
 v2/tests/browser.test.ts	884
 v2/tests/byok-credits-and-ops.test.ts	4727
 v2/tests/byok-key-scopes.test.ts	4484
-v2/tests/byok-prefetch-skew-e2e.test.ts	14695
 v2/tests/byok-prefetch-skew.test.ts	1236
 v2/tests/camelfs-abuse-stop-durable-object.test.ts	1975
 v2/tests/camelfs-abuse-stop.test.ts	1709
 v2/tests/camelfs-active-idle.test.ts	1131
 v2/tests/camelfs-base64.test.ts	836
-v2/tests/camelfs-boot-hedge.test.ts	1526
 v2/tests/camelfs-boot-stall-retry.test.ts	1698
 v2/tests/camelfs-cf.test.ts	8410
 v2/tests/camelfs-checkpoint-consistency.test.ts	16024
@@ -129,7 +125,6 @@ v2/tests/dream-full-history.test.ts	4495
 v2/tests/durable-task-engine.test.ts	13228
 v2/tests/durable-task-selection.test.ts	1087
 v2/tests/e2e.test.ts	30411
-v2/tests/effect-single-copy-config.test.ts	2746
 v2/tests/egress-gateway-streaming.test.ts	1996
 v2/tests/egress-secrets.test.ts	977
 v2/tests/egress.test.ts	974
@@ -141,8 +136,6 @@ v2/tests/funding-guard.test.ts	1275
 v2/tests/health-deep.test.ts	1260
 v2/tests/history-builtin.test.ts	5280
 v2/tests/history-core.test.ts	868
-v2/tests/history-fts5-probe.test.ts	2454
-v2/tests/holder-policy-version.test.ts	10305
 v2/tests/hosted-mcp.test.ts	8330
 v2/tests/human-input-lifecycle.test.ts	8266
 v2/tests/import-history-source.test.ts	4968
@@ -214,11 +207,9 @@ v2/tests/retired-models-e2e.test.ts	4059
 v2/tests/retired-models.test.ts	1334
 v2/tests/retry-schedules.test.ts	900
 v2/tests/run-report-outbox.test.ts	4927
-v2/tests/run-report-skew.test.ts	6829
 v2/tests/run-report-unit.test.ts	1561
 v2/tests/sandbox-env.test.ts	1391
 v2/tests/sandbox-instance-type.test.ts	7496
-v2/tests/sandbox-policy-rollout.test.ts	3334
 v2/tests/sandbox-policy.test.ts	1294
 v2/tests/sandbox.test.ts	2239
 v2/tests/scan-login-admin-worker.test.ts	4982
@@ -232,7 +223,6 @@ v2/tests/self-host-chrome.test.ts	1295
 v2/tests/self-host-workerd.test.ts	6891
 v2/tests/self-host.test.ts	7105
 v2/tests/settlement-outbox.test.ts	24647
-v2/tests/signup-auth-skew.test.ts	3869
 v2/tests/signup-guard.test.ts	2198
 v2/tests/signup-policy.test.ts	7800
 v2/tests/skills.test.ts	3981
@@ -255,7 +245,6 @@ v2/tests/text-runs.test.ts	4517
 v2/tests/tool-header-sealing.test.ts	10865
 v2/tests/tool-images.test.ts	1694
 v2/tests/usage-agent-index.test.ts	3058
-v2/tests/usage-by-agent-skew.test.ts	3520
 v2/tests/usage-tool-events.test.ts	59848
 v2/tests/v1-migration-plan.test.ts	938
 v2/tests/v1-migration.test.ts	5020
