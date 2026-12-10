@@ -38,6 +38,12 @@ platform's. `?include=unavailable` (or `?available=false`) adds the rest, each w
 On production's keys that is 344 usable models of 794 catalogued (OpenAI 40, Anthropic 16, Gemini 19, Azure 3,
 OpenRouter 266). The console's model pickers offer the usable ones.
 
+`q` (text the id must contain, e.g. `?q=luna`) and `reasoning=true|false` narrow the list, as `provider` does. The same
+model can be listed under several providers (`azure/gpt-6-luna`, `openai/gpt-6-luna`, `openrouter/openai/gpt-6-luna`):
+each is its own route and price, so nothing is merged. `?limit=` (1–100) and `?cursor=` return a page `{ defaultModel,
+total, nextCursor?, models }`; `detail=false` gives compact entries, paged or not; Hosted MCP `list_models` always pages (30
+compact models by default). Without them the reply is the whole array, as before.
+
 **Retired models.** When a provider retires a model, camelRun keeps its catalog row, so usage already recorded on it
 keeps its price, and refuses anything new on it with `400 model_retired`, whose `message` names the model to use and
 whose `replacement` field is its id: an agent create or update, a run (`POST /v2/runs`, decisions and their

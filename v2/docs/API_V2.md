@@ -275,6 +275,20 @@ older grants and unused codes that predate the change and have no account ID.
     `If-None-Match` value is `400 invalid_request` (there are no ETags). Without the header the `PUT` upserts, as
     before. For up to a day after a deploy, an account whose data still runs older code answers a create-only `PUT`
     with `503 create_only_unavailable` and saves nothing.
+- `GET /v2/models` (scope `models:read` or `agent:read`): the models the account can use now, as one array of full
+  objects `{ id, provider, modelId, reasoning, contextWindow, maxTokens, input, cost, available, unavailableReason? }`
+  (`cost` in USD per million tokens). Filters, all optional: `provider`, `q` (case-insensitive text the id must
+  contain), `reasoning=true|false`, `keyScope`, and `include=unavailable` (or `available=false`) to add the models the
+  account cannot use, each with its `unavailableReason` (see docs/guides/models-and-keys.md). `?limit=` or `?cursor=`
+  opts into a page instead of the array: `{ defaultModel, total, nextCursor?, models }`, `limit` 1–100 (larger is
+  capped at 100, default 30), `nextCursor` passed back as `cursor` (absent on the last page), `total` the count that
+  match the filters, `defaultModel` the model an agent that names none runs on. `detail=false` (paged or not) gives compact
+  entries `{ id, provider, modelId, reasoning, contextWindow, cost: { input, output }, available, unavailableReason?,
+  replacement? }`. A page is an offset in catalog order, so it can shift if your provider keys change while you page.
+  A bad `limit`, `reasoning` or `detail` is `400 invalid_request`; a bad `cursor` is `400 invalid_cursor`. Hosted MCP
+  `list_models` takes `provider`, `query`, `reasoning`, `available`, `keyScope`, `limit`, `cursor` and `detail` and always returns
+  a page, compact unless `detail: true`. The whole unpaged list was 331 models and 88,742 characters (Dec 2026), more
+  than an agent's tool output can take.
 - `GET /v2/presets` -> `{ presets: [...] }`; `GET /v2/presets/camelrun/coder` -> one preset (`404 preset_not_found`
   otherwise). Built-in agent configurations, the same on every account and not editable (unlike definitions):
   `{ slug, title, description, model, builtins, instructions, outputSchema }`. `camelrun/coder` (default model

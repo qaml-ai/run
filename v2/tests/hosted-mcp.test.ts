@@ -568,9 +568,41 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.equal(billing.isError, false);
   assert.equal(billing.json().balanceUsd, 10);
 
-  const models = await callTenantTool("list_models", { available: true, provider: "openai" });
+  const models = await callTenantTool("list_models", { available: true, provider: "openai", limit: 100 });
   assert.equal(models.isError, false);
-  assert.ok((models.json() as Array<{ id: string }>).some((m) => m.id === "openai/gpt-4o-mini"));
+  assert.ok((models.json().models as Array<{ id: string }>).some((m) => m.id === "openai/gpt-4o-mini"));
+
+  // list_models: a compact first page with the total and the default model, small enough for any agent's tool output
+  // (dogfood-1: the unpaged list was 88,742 characters, over Claude Code's limit).
+  const firstPage = await callTenantTool("list_models", { available: false });
+  assert.equal(firstPage.isError, false);
+  assert.ok(firstPage.rawText.length < 8_000, `default list_models reply is ${firstPage.rawText.length} chars`);
+  const page1 = firstPage.json();
+  assert.equal(page1.models.length, 30);
+  assert.ok(page1.total > 30 && page1.nextCursor);
+  assert.equal(page1.defaultModel, whoami.json().defaultModel);
+  assert.equal(page1.models[0].maxTokens, undefined, "compact by default");
+  assert.ok("contextWindow" in page1.models[0] && "reasoning" in page1.models[0]);
+  const page2 = (await callTenantTool("list_models", { available: false, cursor: page1.nextCursor })).json();
+  assert.equal(page2.total, page1.total);
+  const ids = [...page1.models, ...page2.models].map((m: { id: string }) => m.id);
+  assert.equal(new Set(ids).size, ids.length, "pages do not overlap");
+  const luna = (await callTenantTool("list_models", { available: false, query: "gpt-6-luna", provider: "azure" })).json();
+  assert.deepEqual(luna.models.map((m: { id: string }) => m.id), ["azure/gpt-6-luna"]);
+  assert.equal(luna.total, 1);
+  assert.equal(luna.nextCursor, undefined);
+  const byDefault = await callTenantTool("list_models", {});
+  assert.ok(byDefault.rawText.length < 8_000, `list_models({}) reply is ${byDefault.rawText.length} chars`);
+  assert.ok(byDefault.rawText.startsWith('{"defaultModel"'), "metadata comes before the models");
+  assert.ok(byDefault.json().models.every((m: { available: boolean }) => m.available));
+  assert.ok((await callTenantTool("list_models", { reasoning: false, limit: 100 })).json().models
+    .every((m: { reasoning: boolean }) => !m.reasoning));
+  const badCursor = await callTenantTool("list_models", { cursor: "nope" });
+  assert.equal(badCursor.isError, true);
+  assert.match(badCursor.rawText, /invalid_cursor|Invalid pagination cursor/);
+  const detailed = (await callTenantTool("list_models", { available: false, query: "gpt-6-luna", provider: "azure", detail: true })).json();
+  assert.equal(typeof detailed.models[0].maxTokens, "number", "detail: true returns the full object");
+  assert.ok(Array.isArray(detailed.models[0].input));
 
   // read_docs
   const docsIndex = await callTenantTool("read_docs", {});
