@@ -9,10 +9,13 @@ import { describe, it } from "node:test";
 import {
   CODER_DEFAULT_MODEL,
   CODER_OUTPUT_SCHEMA,
+  CODER_PATCH_OUTPUT_SCHEMA,
+  CODER_PATCH_PRESET,
   CODER_PRESET,
   coderAgentInput,
   coderAgentKey,
   coderAgentMatches,
+  coderOutput,
   coderRunInput,
   coderTaskPrompt,
   codingTaskView,
@@ -22,10 +25,14 @@ import {
   getPreset,
   githubCredentialCandidates,
   isSafeRefName,
+  missingGitHubCredentialMessage,
+  normalizeCodingMode,
   parseRepoRef,
   PRESETS,
+  resolveCodingPreset,
   taskBranch,
 } from "../worker/src/lib/coding-task.ts";
+import { startCodingTask } from "../worker/src/coding-tasks.ts";
 import {
   assertAgentSupportsGitHubRepos,
   normalizeGitHubReposInput,
@@ -83,7 +90,185 @@ describe("coder preset", () => {
     assert.equal(getPreset(undefined), CODER_PRESET);
     assert.equal(getPreset("coder"), CODER_PRESET);
     assert.equal(getPreset("camelrun/coder"), CODER_PRESET);
+    assert.equal(getPreset("coder-patch"), CODER_PATCH_PRESET);
+    assert.equal(getPreset("camelrun/coder-patch"), CODER_PATCH_PRESET);
     assert.throws(() => getPreset("camelrun/nope"), errorWith(404, "preset_not_found", /camelrun\/coder/));
+  });
+
+  it("defines camelrun/coder-patch with no prUrl, local-only instructions, and non-claude default model", () => {
+    assert.deepEqual(CODER_PATCH_PRESET.builtins, ["files", "bash"]);
+    assert.equal(CODER_PATCH_PRESET.slug, "camelrun/coder-patch");
+    assert.equal(CODER_PATCH_PRESET.model, CODER_DEFAULT_MODEL);
+    assert.deepEqual([...CODER_PATCH_OUTPUT_SCHEMA.required].sort(), ["base", "branch", "head", "summary", "testsPassed"]);
+    assert.equal("prUrl" in CODER_PATCH_OUTPUT_SCHEMA.properties, false);
+    assert.match(CODER_PATCH_PRESET.instructions, /NEVER run `git push`/);
+    assert.match(CODER_PATCH_PRESET.instructions, /task_artifacts/);
+    assert.equal(resolveCodingPreset(undefined, "pr"), CODER_PRESET);
+    assert.equal(resolveCodingPreset(undefined, "patch"), CODER_PATCH_PRESET);
+    assert.equal(resolveCodingPreset("camelrun/coder", "patch"), CODER_PATCH_PRESET);
+    assert.throws(() => resolveCodingPreset("camelrun/coder-patch", "pr"), errorWith(400, "invalid_request", /mode: "patch"/));
+  });
+});
+
+describe("coding task mode, keys, error message, and patch result shape", () => {
+  it("defaults mode to pr, accepts patch, and rejects unknown modes with 400 invalid_coding_mode", () => {
+    assert.equal(normalizeCodingMode(undefined), "pr");
+    assert.equal(normalizeCodingMode("pr"), "pr");
+    assert.equal(normalizeCodingMode("patch"), "patch");
+    for (const bad of ["push", "", null, 123, true]) {
+      assert.throws(() => normalizeCodingMode(bad), errorWith(400, "invalid_coding_mode", /"pr" or "patch"/));
+    }
+  });
+
+  it("isolates pr and patch agent keys per repo, even for tricky names and long keys", async () => {
+    assert.equal(await coderAgentKey(parseRepoRef("Acme/App"), "pr"), "coder-acme--app");
+    assert.equal(await coderAgentKey(parseRepoRef("Acme/App"), "patch"), "patch-acme--app");
+    assert.notEqual(await coderAgentKey(parseRepoRef("owner/app-patch"), "pr"), await coderAgentKey(parseRepoRef("owner/app"), "patch"));
+    assert.notEqual(await coderAgentKey(parseRepoRef("patch-owner/app"), "pr"), await coderAgentKey(parseRepoRef("owner/app"), "patch"));
+    const longPr = await coderAgentKey(parseRepoRef(`acme/${"x".repeat(100)}`), "pr");
+    const longPatch = await coderAgentKey(parseRepoRef(`acme/${"x".repeat(100)}`), "patch");
+    assert.ok(longPatch.length <= 80 && /-[0-9a-f]{12}$/.test(longPatch), longPatch);
+    assert.notEqual(longPr, longPatch);
+  });
+
+  it("builds read-only agent config for patch mode and checks readOnly when matching existing agents", () => {
+    const repo = parseRepoRef("acme/app");
+    const wantPublic = coderAgentInput({ preset: CODER_PATCH_PRESET, repo, credential: null, mode: "patch" });
+    assert.deepEqual(wantPublic, {
+      model: CODER_DEFAULT_MODEL,
+      instructions: CODER_PATCH_PRESET.instructions,
+      builtins: ["files", "bash"],
+      githubRepos: [{ url: "https://github.com/acme/app", readOnly: true, credential: null }],
+    });
+    const publicState = {
+      model: wantPublic.model,
+      instructions: wantPublic.instructions,
+      builtins: ["files", "bash"],
+      githubRepos: [{ url: repo.url, readOnly: true, mountPath: "/workspace/app" }],
+    };
+    assert.equal(coderAgentMatches(publicState, wantPublic), true);
+    assert.equal(coderAgentMatches({ ...publicState, githubRepos: [{ url: repo.url, mountPath: "/workspace/app" }] }, wantPublic), false);
+    assert.equal(coderAgentMatches({ ...publicState, githubRepos: [{ url: repo.url, readOnly: true, credential: "gh", mountPath: "/workspace/app" }] }, wantPublic), false);
+
+    const run = coderRunInput({ task: "Fix it", repo, branch: "camelrun/fix-it-abcd", budgetUsd: 1, preset: CODER_PATCH_PRESET, mode: "patch" });
+    assert.match(run.prompt, /Mode: patch-only \(read-only clone, pushing disabled\)/);
+    assert.equal(run.outputSchema, CODER_PATCH_PRESET.outputSchema);
+  });
+
+  it("extracts head and base commits in patch mode and omits prUrl even if output carried one", () => {
+    const run = {
+      id: "run_2",
+      status: "completed",
+      text: "done",
+      usage: { costUsd: 0.02 },
+      error: null,
+      filesChanged: ["/workspace/app/src.ts"],
+      output: {
+        prUrl: "https://github.com/acme/app/pull/99",
+        branch: "camelrun/fix-1234",
+        head: "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+        base: "0123456789abcdef0123456789abcdef01234567",
+        summary: "Committed locally.",
+        testsPassed: true,
+      },
+    } as unknown as RunRecord;
+    const view = codingTaskView("patch-acme--app", run, { mode: "patch" });
+    assert.deepEqual(view, {
+      taskId: "run:patch-acme--app:run_2",
+      agentKey: "patch-acme--app",
+      runId: "run_2",
+      status: "completed",
+      done: true,
+      mode: "patch",
+      branch: "camelrun/fix-1234",
+      head: "abcdef0123456789abcdef0123456789abcdef01",
+      base: "0123456789abcdef0123456789abcdef01234567",
+      summary: "Committed locally.",
+      testsPassed: true,
+      filesChanged: ["/workspace/app/src.ts"],
+      costUsd: 0.02,
+    });
+    assert.equal("prUrl" in view, false);
+    assert.deepEqual(coderOutput({ head: "not-a-sha", base: "abc" }, "patch"), {});
+  });
+
+  it("missingGitHubCredentialMessage explains an agent cannot store credentials, how a person stores one, and patch mode", () => {
+    const prMsg = missingGitHubCredentialMessage({
+      repoUrl: "https://github.com/acme/app",
+      candidates: ["github-acme-app", "github-acme", "github"],
+      publicOrigin: "https://run.example",
+      mode: "pr",
+    });
+    assert.match(prMsg, /An agent cannot store credentials/);
+    assert.match(prMsg, /A person must store/);
+    assert.match(prMsg, /curl -X PUT https:\/\/run\.example\/v2\/credentials\/github-acme-app/);
+    assert.match(prMsg, /mode: "patch"/);
+    assert.match(prMsg, /public repository/i);
+
+    const patchMsg = missingGitHubCredentialMessage({
+      repoUrl: "https://github.com/acme/private",
+      candidates: ["github-acme-private", "github-acme", "github"],
+      publicOrigin: "https://run.example",
+      mode: "patch",
+    });
+    assert.match(patchMsg, /An agent cannot store credentials/);
+    assert.match(patchMsg, /Read-only/);
+    assert.match(patchMsg, /mode: "patch"/);
+  });
+
+  it("preserves an existing private-repo credential in patch mode when visibility probe returns unknown", async () => {
+    let upserts = 0;
+    let startedRunInput: Record<string, unknown> | null = null;
+    const agentState = {
+      model: CODER_DEFAULT_MODEL,
+      instructions: CODER_PATCH_PRESET.instructions,
+      builtins: ["files", "bash"],
+      githubRepos: [{ url: "https://github.com/acme/private", readOnly: true, credential: "github-acme-private", mountPath: "/workspace/private" }],
+    };
+    const fakeAgentStub = {
+      getState: async () => agentState,
+      startRun: async (body: Record<string, unknown>) => {
+        startedRunInput = body;
+        return { id: "run_1", status: "running", text: "", output: null, usage: { costUsd: 0 }, error: null } as unknown as RunRecord;
+      },
+    };
+    const fakeTenantStub = {
+      resolveAgent: async () => ({ id: "agt_patch_priv", key: "patch-acme--private" }),
+      authorizeAndPrepareRun: async () => ({ agentId: "agt_patch_priv", slotAcquired: false }),
+      oauthGrantMayUseCredentials: async () => true,
+    };
+    const fakeEnv = {
+      ...env,
+      AGENT_DO: { idFromName: (id: string) => id, get: () => fakeAgentStub },
+      TENANT_DO: { idFromName: (id: string) => id, get: () => fakeTenantStub },
+    } as unknown as Env;
+
+    const res = await startCodingTask({
+      env: fakeEnv,
+      ctx: { waitUntil: () => {} },
+      auth: { kind: "tenant", tenantId: "tenant-1", scopes: ["agent:admin", "agent:run", "credential:read"] },
+      runCreds: { kind: "tenant", tenantId: "tenant-1", tokenHash: "h" },
+      tenantStub: fakeTenantStub as never,
+      publicOrigin: "https://run.example",
+      upsertAgent: async () => { upserts++; return { id: "agt_patch_priv", key: "patch-acme--private", model: CODER_DEFAULT_MODEL }; },
+      probePublicRepo: async () => "unknown",
+    }, { repo: "acme/private", task: "Fix it", mode: "patch" });
+
+    assert.equal(upserts, 0, "existing credentialed agent is preserved without re-upsert");
+    assert.equal(res.credential, "github-acme-private");
+    assert.ok(startedRunInput);
+
+    // Caller without credential scope is still refused before touching the existing credentialed agent.
+    await assert.rejects(startCodingTask({
+      env: fakeEnv,
+      ctx: { waitUntil: () => {} },
+      auth: { kind: "tenant", tenantId: "tenant-1", scopes: ["agent:admin", "agent:run"] },
+      runCreds: { kind: "tenant", tenantId: "tenant-1", tokenHash: "h" },
+      tenantStub: fakeTenantStub as never,
+      publicOrigin: "https://run.example",
+      upsertAgent: async () => { upserts++; return { id: "agt_patch_priv", key: "patch-acme--private", model: CODER_DEFAULT_MODEL }; },
+      probePublicRepo: async () => "unknown",
+    }, { repo: "acme/private", task: "Fix it", mode: "patch" }), errorWith(403, "forbidden", /credential:read/));
   });
 });
 

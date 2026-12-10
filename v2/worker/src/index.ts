@@ -59,13 +59,14 @@ import { effectiveVmSize } from "./lib/vm-size.ts";
 import { normalizeVmPrewarm } from "./lib/vm-prewarm.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import { egressSecretsUnconfirmed, isPreNativeBindingRejection, type EgressSecretBinding } from "./lib/egress-secrets.ts";
-import { assertAgentSupportsGitHubRepos, normalizeGitHubReposInput, referencesGitHubCredential, refuseGitHubRepos, resolveGitHubRepoCredentials } from "./lib/github-repos.ts";
+import { assertAgentSupportsGitHubRepos, normalizeGitHubReposInput, referencesGitHubCredential, referencesReadOnlyGitHubRepo, refuseGitHubRepos, resolveGitHubRepoCredentials } from "./lib/github-repos.ts";
 import { actorOf, assertCredentialsConfirmed, attachesCredential, attachmentChanges, combineBindings, credentialsUnconfirmed, findCredentials, normalizeCredentialAttachments, recordAudit, resolveNativeBindings } from "./credentials/native.ts";
 import { registerCredentialRoutes } from "./credential-routes.ts";
 import { translateDockerfileRequest } from "./lib/sandbox-dockerfile-api.ts";
 import { normalizeRunVerify, type RunVerifySpec } from "./lib/run-verify.ts";
 import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
-import { getPreset, PRESETS } from "./lib/coding-task.ts";
+import { codingTaskView, getPreset, PRESETS } from "./lib/coding-task.ts";
+import { startCodingTask } from "./coding-tasks.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
 import {
@@ -804,6 +805,43 @@ app.get("/v2/models", tenantRoute(["models:read", "agent:read"], async (c, auth)
 // and the CLI can make the same agent with PUT /v2/agents/:key.
 app.get("/v2/presets", tenantRoute(["agent:read"], async (c) => c.json({ presets: Object.values(PRESETS) })));
 app.get("/v2/presets/:scope/:name", tenantRoute(["agent:read"], async (c) => c.json(getPreset(`${param(c, "scope")}/${param(c, "name")}`))));
+
+// Coding handoff (coding-tasks.ts): REST counterpart to Hosted MCP's delegate_task (pr or patch mode).
+app.post("/v2/coding-tasks", tenantRoute("agent:admin", { disallowOAuth: true }, async (c, auth) => {
+  assertTenantScope(auth, "agent:run");
+  const creds = await parseRequestCredentials(c.env, c.req.raw);
+  if (creds.kind !== "tenant") throw new ApiError(403, "forbidden", "A tenant API key is required");
+  const rawBody = await c.req.json().catch(() => null);
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
+  }
+  const body = rawBody as Record<string, unknown>;
+  const publicOrigin = c.env.VOICE_PUBLIC_URL?.trim().replace(/\/+$/, "") || new URL(c.req.url).origin;
+  const started = await startCodingTask({
+    env: c.env,
+    ctx: c.executionCtx,
+    auth,
+    runCreds: { kind: "tenant", tenantId: creds.tenantId, tokenHash: creds.tokenHash },
+    tenantStub: getTenantStub(c.env, auth.tenantId),
+    publicOrigin,
+    upsertAgent: async ({ key, ...rest }) => {
+      const { body: agent } = await upsertKeyedAgent(c.env, c.executionCtx, creds, key, rest as AgentUpsertInput);
+      return { id: agent.id, key: String(agent.key), model: String(agent.model) };
+    },
+  }, body);
+  const view = codingTaskView(started.agentKey, started.run, { branch: started.branch, mode: started.mode });
+  const settled = started.run.status !== "queued" && started.run.status !== "running";
+  return c.json({
+    ...view,
+    repo: started.repo,
+    mode: started.mode,
+    preset: started.preset,
+    budgetUsd: started.budgetUsd,
+    ...(started.model ? { model: started.model } : {}),
+    ...(started.credential ? { credential: started.credential } : {}),
+    ...(started.retried ? { retried: true } : {}),
+  }, started.retried || settled ? 200 : 202);
+}));
 
 // Dockerfile to sandbox environment, without side effects: what `sandbox.dockerfile` would store, and the lines it
 // does not reproduce (lib/sandbox-dockerfile-api.ts).
@@ -1662,6 +1700,7 @@ export async function upsertKeyedAgent(
   // GitHub repositories (lib/github-repos.ts): validated before anything is claimed; tokens are sealed by the agent.
   let normalizedGitHubRepos = input.githubRepos !== undefined ? normalizeGitHubReposInput(input.githubRepos) : undefined;
   const githubCredentialRefs = referencesGitHubCredential(input.githubRepos);
+  const githubReadOnlyRepos = referencesReadOnlyGitHubRepo(input.githubRepos);
   const normalizedMemoryStores =
     input.memoryStores !== undefined ? normalizeMemoryStoreBindings(input.memoryStores) : undefined;
   if (normalizedMemoryStores !== undefined) {
@@ -1833,7 +1872,7 @@ export async function upsertKeyedAgent(
   try {
     // An agent object on code from before `githubRepos` (deferred updates during a rollout) would drop the field:
     // refused first, before any side effect (a default memory store), config write or run.
-    if (normalizedGitHubRepos !== undefined) await assertAgentSupportsGitHubRepos(agentStub, githubCredentialRefs);
+    if (normalizedGitHubRepos !== undefined) await assertAgentSupportsGitHubRepos(agentStub, githubCredentialRefs, githubReadOnlyRepos);
     // An attachment needs a credential scope, which the TenantDO checks before it writes anything: one on code from
     // before that check does not confirm it, and the attachment is refused (503, retry) rather than unchecked.
     if (creds.kind === "tenant" && ((attachesCredential(input.credentials) && prep.credentialScopeChecked !== true) || (githubCredentialRefs && prep.githubCredentialScopeChecked !== true))) {

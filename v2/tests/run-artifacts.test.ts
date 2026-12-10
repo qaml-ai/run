@@ -294,6 +294,30 @@ describe("run artifacts against real git clones", { skip: !hasGit && "git or bas
     }
   });
 
+  it("a patch-mode delegate_task run: kind patch uses its output branch and git am applies it", async () => {
+    const baseSha = git(origin, "rev-parse", "HEAD").trim();
+    const headSha = git(clone, "rev-parse", "HEAD~1").trim();
+    git(clone, "branch", "camelrun/patch-1234", headSha);
+    try {
+      const patch = await readRunArtifact(
+        stub({ run: { output: { branch: "camelrun/patch-1234", head: headSha, base: baseSha, summary: "ok", testsPassed: true } } }),
+        "run_1",
+        { kind: "patch" },
+      );
+      assert.equal(patch.kind, "patch");
+      assert.equal(patch.branch, "camelrun/patch-1234");
+      assert.equal(patch.baseCommit, baseSha);
+      assert.equal(patch.head, headSha);
+      assert.match(patch.patch!, /^From [0-9a-f]{40} /);
+      const target = join(dir, "apply-delegate-patch");
+      git(dir, "clone", "-q", origin, target);
+      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "am", "-q"], { cwd: target, input: patch.patch! });
+      assert.equal(git(target, "rev-parse", "HEAD^{tree}"), git(clone, "rev-parse", `${headSha}^{tree}`));
+    } finally {
+      git(clone, "branch", "-qD", "camelrun/patch-1234");
+    }
+  });
+
   it("is read-only and leaves the agent's shell alone, whatever the shell or the repository configures", () => {
     const input: GitArtifactInput = { kind: "diff", mountPath: "/workspace/app", offset: 0, limit: 1000 };
     // An mtime change with the same content would make a plain `git diff` refresh the index.
