@@ -91,7 +91,7 @@ that isn't active.
 | Slack's request URL check | `409 channel_pending_credentials` (event log: `inbound` `rejected`, `pending_credentials`) | an event other than the URL challenge arrived before the keys were pasted | Paste the keys; Slack retries events |
 | Slack's request URL check | `404 channel_not_found` | the request URL points at a deleted channel, or the wrong id | Make a new channel and a new app from its link, or fix the URL in **Event Subscriptions** and **Interactivity** |
 | Every request | `401 invalid_signature` (event log: `inbound` `rejected`, `invalid_signature`) | the signing secret pasted doesn't match the app's, or the request is over 5 minutes old | Paste the keys again with the app's **Signing Secret**; the console warns "their signature doesn't match" |
-| Every request | (none: `200`) | the channel is `disabled` (uninstalled, token revoked, or by you) | Its request URL still verifies and acknowledges requests, and the messages are still taken in, but replies are held, not sent. See [Troubleshooting](#troubleshooting) |
+| Every request | (none: `200`) | the channel is `disabled` | Its request URL is not refused: requests are still verified and acknowledged. What happens next depends on why it is off: see [Security](#security) |
 
 ## The manifest: scopes and events
 
@@ -175,7 +175,8 @@ couldn't be read" (`setup.permissionsUnknown`).
   `send_channel_message`: up to 5 per message and 50 MB each (`413 file_too_large` above that).
 - **Questions and approvals.** Tools that need approval (MCP tool approvals included) show **Approve** / **Deny**
   Block Kit buttons. `ask_human` with options shows one button per option (up to 10); a question without options, and
-  an MCP elicitation, is posted as text with no buttons. A reply in the thread that mentions the bot (`yes`, `no`, or
+  an MCP elicitation, is posted as text with no buttons (a URL elicitation's link shows only if the server put it in
+  its message). A reply in the thread that mentions the bot (`yes`, `no`, or
   the answer) works too, except for an MCP form elicitation, which needs an object: answer it in the console or with
   `POST /v2/agents/:id/inputs/:inputId` (a text reply gets "That request could not be answered (invalid_approval)").
   The message is edited to say who answered. Who may answer: [Approvals and
@@ -254,9 +255,19 @@ Which threads and channels share an agent is the channel's `scope`: see [Channel
   asked, the owner or an approver.
 - **`workspace` access** lets in people whose Slack team is the one the app is installed in (from `auth.test`).
   People Slack reports as from another workspace (Slack Connect) are not let in.
-- **Uninstalling** the app, or Slack revoking its token, turns the channel off (`status: "disabled"`). A turned-off
-  channel's request URL is not refused: requests are still verified and acknowledged and their messages taken in, but
-  every reply waits in its queue, unsent, until the channel is turned back on; then they go out in order.
+- **Turning off.** Uninstalling the app, or Slack revoking its token, turns the channel off (`status: "disabled"`,
+  `statusReason` `app_uninstalled` or `credential_revoked`); so does `PATCH /v2/channels/:id` with
+  `{"status":"disabled"}` (`disabled_by_owner`). A turned-off channel's request URL is not refused: requests are still
+  verified and acknowledged. Queued deliveries (posted replies, the end of a streamed reply, question and approval
+  cards, failure notices) wait, unsent, until the channel is turned back on, then go out in order;
+  `send_channel_message`, the Stop control and the 90-second status refresh are off.
+  - **Uninstalled or token revoked:** Slack refuses the token, so nothing reaches Slack until you reinstall and turn
+    the channel back on.
+  - **Turned off by you (`disabled_by_owner`):** the token still works, and turning the channel off does not stop it
+    today. Messages Slack still sends start runs (and spend credit), and the live parts of a turn still reach Slack:
+    the :eyes: reaction, status lines, and a streamed reply as it grows (in a top-level DM, the posted and
+    edited reply). To stop the bot answering, remove it from the channels (or uninstall the app), or delete the
+    channel.
 
 ## Troubleshooting
 
@@ -271,7 +282,7 @@ Which threads and channels share an agent is the channel's `scope`: see [Channel
 | Group DMs get nothing | an app from before manifest version 2: no `mpim:history` or `message.mpim` | Paste the current manifest under **App Manifest**, reinstall |
 | The reinstall banner stays after reinstalling | **Reinstall to Workspace** wasn't clicked, or a new token wasn't pasted | Reinstall, paste a new token if Slack showed one, **Check connection** |
 | Files reach the agent as errors ("Slack answered with a sign-in page") | the app lacks `files:read` | Add the scope and reinstall |
-| Channel is `disabled`, `statusReason` `app_uninstalled` | the app was uninstalled from the workspace | Reinstall the app, then `PATCH` the channel with `{"status":"active"}` (or paste the keys again) |
+| Channel is `disabled`, `statusReason` `app_uninstalled` | the app was uninstalled from the workspace (or Slack sent `tokens_revoked`) | Reinstall the app, then `PATCH` the channel with `{"status":"active"}` (or paste the keys again) |
 | Channel is `disabled`, `statusReason` `credential_revoked` | Slack refused the token while sending (`invalid_auth`, `token_revoked`, …) | Reinstall, then paste the new bot token and the signing secret (both are required) |
 | "Slack couldn't check the bot token just now" | Slack was unreachable or busy during `auth.test` | Try again |
 | A thread's agent replies "Sorry, the agent couldn't finish this (<code>)" | the run failed (for example out of credit) | See the run in the console; the code is the run's error |
