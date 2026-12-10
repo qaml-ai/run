@@ -92,7 +92,7 @@ export interface WorkflowWaitMeta {
   mcpInput?: Record<string, unknown>;
 }
 
-export interface WorkflowWaitRow {
+export type WorkflowWaitRow = {
   wait_id: string;
   workflow_id: string;
   scope: string;
@@ -112,7 +112,7 @@ export interface WorkflowWaitRow {
   next_poll_at: number | null;
   expires_at: number;
   resolved_at: number | null;
-}
+};
 
 export interface WorkflowWaitRecord {
   waitId: string;

@@ -1601,17 +1601,17 @@ function launchWorkflowAttempt(
 
   const awaitPendingWait = (
     spec: ParkedWaitSpec,
-    signal: AbortSignal,
+    signal: AbortSignal | undefined,
     registerPending: boolean,
   ): Promise<WaitOutcome> => {
     return new Promise<WaitOutcome>((resolve) => {
-      if (signal.aborted || attempt.parkAbortController.signal.aborted || !isAttemptEpochCurrent(t, attempt)) {
+      if (signal?.aborted || attempt.parkAbortController.signal.aborted || !isAttemptEpochCurrent(t, attempt)) {
         resolve({ kind: "parked" });
         return;
       }
       let settled = false;
       const cleanupListeners = () => {
-        signal.removeEventListener("abort", onCancelAbort);
+        signal?.removeEventListener("abort", onCancelAbort);
         attempt.parkAbortController.signal.removeEventListener("abort", onParkAbort);
       };
       const finish = (outcome: WaitOutcome) => {
@@ -1624,7 +1624,7 @@ function launchWorkflowAttempt(
       };
       const onCancelAbort = () => finish({ kind: "cancelled", message: "Workflow aborted" });
       const onParkAbort = () => finish({ kind: "parked" });
-      signal.addEventListener("abort", onCancelAbort, { once: true });
+      signal?.addEventListener("abort", onCancelAbort, { once: true });
       attempt.parkAbortController.signal.addEventListener("abort", onParkAbort, { once: true });
       attempt.liveWaitResolvers.set(spec.waitId, finish);
       if (registerPending) {

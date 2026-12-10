@@ -361,9 +361,14 @@ export async function executeRegisteredTool(
       });
     }
   }
-  let capturedInput: HumanInputRequiredEvent | undefined;
+  const captured: { ev?: HumanInputRequiredEvent } = {};
+  const takeCaptured = () => {
+    const ev = captured.ev;
+    captured.ev = undefined;
+    return ev;
+  };
   t.standaloneInputCaptures.set(callId, (ev) => {
-    capturedInput = ev;
+    captured.ev = ev;
   });
   const fakeApi = {
     callId,
@@ -391,13 +396,14 @@ export async function executeRegisteredTool(
   try {
     let out: unknown;
     for (let parkCount = 0; ; parkCount++) {
-      capturedInput = undefined;
+      captured.ev = undefined;
       out = await t.standaloneTool.run(!insideActiveRun, () => entry.tool.execute(args as never, fakeApi as never, BG));
       if (!out || typeof out !== "object" || !("kind" in out) || (out.kind !== "sleep" && out.kind !== "wait")) {
         break;
       }
-      if (capturedInput && workflowInteractive?.allowInteractivePark) {
-        const ev = capturedInput;
+      const ev = takeCaptured();
+      if (ev && workflowInteractive?.allowInteractivePark) {
+        const rawCp = (out as { checkpoint?: unknown }).checkpoint;
         throw new WorkflowToolParkRequest({
           waitId: ev.inputId,
           kind: ev.kind === "approval" ? "approval" : "human",
@@ -407,10 +413,7 @@ export async function executeRegisteredTool(
           expiresAt: ev.expiresAt ?? Date.now() + normalizeHumanWaitTtlMs(undefined),
           meta: {
             source: "signed_mcp",
-            ...(typeof (out as { checkpoint?: unknown }).checkpoint === "object" &&
-            (out as { checkpoint?: unknown }).checkpoint !== null
-              ? { mcpCheckpoint: (out as { checkpoint: Record<string, unknown> }).checkpoint }
-              : {}),
+            ...(rawCp && typeof rawCp === "object" ? { mcpCheckpoint: rawCp as Record<string, unknown> } : {}),
             ...(ev.mcpInput ? { mcpInput: ev.mcpInput } : {}),
           },
         });
