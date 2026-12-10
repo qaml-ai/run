@@ -143,6 +143,36 @@ export function parseAgentTokenIds(
   return { tenantId, agentId };
 }
 
+export const REPO_TOKEN_PREFIX = "cr_repo_";
+
+export async function mintRepoToken(tenantId: string): Promise<{
+  id: string;
+  token: string;
+  tokenHash: string;
+}> {
+  const idBytes = new Uint8Array(8);
+  const secBytes = new Uint8Array(24);
+  crypto.getRandomValues(idBytes);
+  crypto.getRandomValues(secBytes);
+  const shortId = bytesToHex(idBytes);
+  const id = `rtok_${shortId}`;
+  const secret = toBase64Url(secBytes);
+  const token = `${REPO_TOKEN_PREFIX}${tenantId}.${shortId}_${secret}`;
+  const tokenHash = await sha256Hex(token);
+  return { id, token, tokenHash };
+}
+
+export function parseRepoTokenTenant(token: string): string | null {
+  if (!token.startsWith(REPO_TOKEN_PREFIX)) return null;
+  const rest = token.slice(REPO_TOKEN_PREFIX.length);
+  const dotIdx = rest.indexOf(".");
+  if (dotIdx <= 0) return null;
+  const after = rest.slice(dotIdx + 1);
+  const underscoreIdx = after.indexOf("_");
+  if (underscoreIdx <= 0 || underscoreIdx >= after.length - 1) return null;
+  return rest.slice(0, dotIdx);
+}
+
 export function mintChannelId(tenantId: string): string {
   const rand = new Uint8Array(6);
   crypto.getRandomValues(rand);

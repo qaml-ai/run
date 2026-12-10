@@ -702,6 +702,30 @@ export interface RepoDiffResult {
   files: RepoDiffFile[];
   truncated: boolean;
 }
+export type RepoTokenMode = "read" | "write";
+export interface RepoTokenCreateInput { mode: RepoTokenMode; ttlSeconds?: number; label?: string; }
+export interface RepoTokenSummary {
+  id: string;
+  repoId: string;
+  mode: RepoTokenMode;
+  label: string | null;
+  createdAt: number;
+  expiresAt: number;
+  createdBy: string | null;
+  revokedAt: number | null;
+  lastUsedAt: number | null;
+}
+export interface RepoTokenCreated {
+  id: string;
+  token: string;
+  repoId: string;
+  mode: RepoTokenMode;
+  label: string | null;
+  createdAt: number;
+  expiresAt: number;
+  createdBy: string | null;
+}
+export interface RepoTokenRevokeResult { id: string; repoId: string; revoked: true; revokedAt: number; }
 
 export interface DecisionRequest<TChoice extends string = string> { input: string; choices: readonly TChoice[]; instructions?: string; model?: string; }
 export interface DecisionResult<TChoice extends string = string> { choice: TChoice; confidence: number; scores: Record<TChoice, number>; costUsd: number; }

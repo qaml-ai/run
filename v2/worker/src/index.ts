@@ -26,8 +26,10 @@ import {
   canReceiveAgentToken,
   hasScope,
   parseRequestCredentials,
+  rejectRepoToken,
   verifyAdminHeader,
 } from "./auth.ts";
+import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient, useCloudflareCamelfsBackend } from "./camelfs.ts";
 import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
@@ -89,6 +91,7 @@ import {
 import {
   hashPassword,
   mintAgentToken,
+  mintRepoToken,
   mintTenantApiKey,
   openSecret,
   randomId,
@@ -158,6 +161,7 @@ import { storeIssuedKey, teamRpc, teamsEnabled } from "./teams.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
 import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
+import { parseRepoTokenCreateBody } from "./lib/repo-token-input.ts";
 import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, normalizeConsoleEmail, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
 import {
@@ -875,7 +879,7 @@ app.post("/v2/billing/credits", async (c) => {
   let targetTenantId = body.tenantId?.trim();
   if (!targetTenantId) {
     const caller = await authenticateRequest(c.env, c.req.raw).catch(() => null);
-    if (!caller) throw new ApiError(400, "invalid_request", "`tenantId` is required with X-Admin-Key");
+    if (!caller || caller.kind === "repo") throw new ApiError(400, "invalid_request", "`tenantId` is required with X-Admin-Key");
     targetTenantId = caller.tenantId;
   }
 
@@ -1043,12 +1047,50 @@ type RepoTarget = {
   cfs: CamelFsClient;
 };
 
-function repoRoute(scope: string, fn: (c: Context<{ Bindings: Env }>, target: RepoTarget) => Response | Promise<Response>) {
-  return tenantRoute(scope, async (c, auth) => {
+type RepoRouteOpts = { allowRepoToken?: boolean };
+type RepoHandler = (c: Context<{ Bindings: Env }>, target: RepoTarget) => Response | Promise<Response>;
+
+const repoTokenAllowedHandlers = new WeakSet<Function>();
+
+function scopedRepoHolder(auth: AuthContext, holder: string | undefined): string | undefined {
+  if (!holder) return undefined;
+  return auth.kind === "repo" ? `repo-token:${auth.keyId}:${holder}` : holder;
+}
+
+function repoRoute(scope: string, fn: RepoHandler): (c: Context<{ Bindings: Env }>) => Promise<Response>;
+function repoRoute(scope: string, opts: RepoRouteOpts, fn: RepoHandler): (c: Context<{ Bindings: Env }>) => Promise<Response>;
+function repoRoute(
+  scope: string,
+  optsOrFn: RepoRouteOpts | RepoHandler,
+  maybeFn?: RepoHandler,
+) {
+  const fn = typeof optsOrFn === "function" ? optsOrFn : maybeFn!;
+  const opts = typeof optsOrFn === "function" ? undefined : optsOrFn;
+  const handler = async (c: Context<{ Bindings: Env }>) => {
+    const auth = await authenticateRequest(c.env, c.req.raw);
+    const requestedRepoId = c.req.param("repoId") ?? "";
+    if (auth.kind === "repo") {
+      if (!opts?.allowRepoToken) {
+        throw new ApiError(403, "forbidden", "Repository-scoped tokens cannot access this endpoint");
+      }
+      const rawRepoSeg = new URL(c.req.url).pathname.slice("/v2/repos/".length).split("/")[0] ?? "";
+      if (!requestedRepoId || auth.repoId !== requestedRepoId || rawRepoSeg !== auth.repoId) {
+        throw new ApiError(403, "forbidden", "Repository token is not authorized for this repository");
+      }
+      if (scope === "repo:write" && auth.repoMode !== "write") {
+        throw new ApiError(403, "forbidden", "Read-only repository token cannot perform write operations");
+      }
+    } else {
+      assertTenantScope(auth, scope);
+    }
     const tenantStub = getTenantStub(c.env, auth.tenantId);
-    const repo = await tenantStub.getRepo(c.req.param("repoId")!);
+    const repo = await tenantStub.getRepo(requestedRepoId);
     return fn(c, { auth, tenantStub, repo, cfs: new CamelFsClient(c.env, auth.tenantId) });
-  });
+  };
+  if (opts?.allowRepoToken) {
+    repoTokenAllowedHandlers.add(handler);
+  }
+  return handler;
 }
 
 app.post("/v2/repos", tenantRoute("repo:write", async (c, auth) => {
@@ -1060,12 +1102,16 @@ app.get("/v2/repos", tenantRoute("repo:read", async (c, auth) =>
   c.json({ repos: await getTenantStub(c.env, auth.tenantId).listRepos() }),
 ));
 
-app.get("/v2/repos/:repoId", repoRoute("repo:read", async (c, { repo, cfs }) => {
+app.get("/v2/repos/:repoId", repoRoute("repo:read", { allowRepoToken: true }, async (c, { auth, repo, cfs }) => {
   let refs: unknown[] = [];
   try {
     refs = (await cfs.listRefs(repo.lineage)).refs;
   } catch {
     refs = [];
+  }
+  if (auth.kind === "repo") {
+    const { lineage: _lineage, ownerAgentId: _ownerAgentId, ...publicRepo } = repo;
+    return c.json({ ...publicRepo, refs });
   }
   return c.json({ ...repo, refs });
 }));
@@ -1074,7 +1120,93 @@ app.delete("/v2/repos/:repoId", tenantRoute("repo:write", async (c, auth) =>
   c.json(await getTenantStub(c.env, auth.tenantId).deleteRepo(c.req.param("repoId")!)),
 ));
 
-app.get("/v2/repos/:repoId/files", repoRoute("repo:read", async (c, { repo, cfs }) => {
+app.post("/v2/repos/:repoId/tokens", tenantRoute("repo:write", { disallowOAuth: true }, async (c, auth) => {
+  if (auth.kind !== "tenant") {
+    throw new ApiError(403, "forbidden", "Only tenant API keys can manage repository tokens");
+  }
+  const repoId = param(c, "repoId");
+  const parsed = parseRepoTokenCreateBody(await readOptionalJson(c));
+  const minted = await mintRepoToken(auth.tenantId);
+  const created = await getTenantStub(c.env, auth.tenantId).createRepoToken({
+    id: minted.id,
+    repoId,
+    tokenHash: minted.tokenHash,
+    mode: parsed.mode,
+    label: parsed.label,
+    createdByKeyId: auth.keyId ?? null,
+    ttlSeconds: parsed.ttlSeconds,
+  });
+  logEvent("repo_token_minted", {
+    tenantId: auth.tenantId,
+    repoId,
+    tokenId: created.id,
+    mode: created.mode,
+    ttlSeconds: parsed.ttlSeconds,
+    createdBy: auth.keyId ?? null,
+  });
+  recordCamelRunAnalytics(c.env, {
+    event: "repo_token_minted",
+    tenantId: auth.tenantId,
+    agentId: `repo:${repoId}`,
+    runId: created.id,
+    model: created.mode,
+    durationMs: parsed.ttlSeconds * 1000,
+  });
+  return c.json(
+    {
+      id: created.id,
+      token: minted.token,
+      repoId: created.repoId,
+      mode: created.mode,
+      label: created.label,
+      createdAt: created.createdAt,
+      expiresAt: created.expiresAt,
+      createdBy: created.createdBy,
+    },
+    201,
+    { "Cache-Control": "no-store" },
+  );
+}));
+
+app.get("/v2/repos/:repoId/tokens", tenantRoute("repo:write", { disallowOAuth: true }, async (c, auth) => {
+  if (auth.kind !== "tenant") {
+    throw new ApiError(403, "forbidden", "Only tenant API keys can manage repository tokens");
+  }
+  const repoId = param(c, "repoId");
+  const includeRevoked = c.req.query("includeRevoked") === "1" || c.req.query("includeRevoked") === "true";
+  const tokens = await getTenantStub(c.env, auth.tenantId).listRepoTokens(repoId, { includeRevoked });
+  return c.json({ tokens }, 200, { "Cache-Control": "no-store" });
+}));
+
+app.delete("/v2/repos/:repoId/tokens/:tokenId", tenantRoute("repo:write", { disallowOAuth: true }, async (c, auth) => {
+  if (auth.kind !== "tenant") {
+    throw new ApiError(403, "forbidden", "Only tenant API keys can manage repository tokens");
+  }
+  const repoId = param(c, "repoId");
+  const tokenId = param(c, "tokenId");
+  const result = await getTenantStub(c.env, auth.tenantId).revokeRepoToken(repoId, tokenId, auth.keyId ?? null);
+  if (!result.alreadyRevoked) {
+    logEvent("repo_token_revoked", {
+      tenantId: auth.tenantId,
+      repoId,
+      tokenId: result.id,
+      revokedBy: auth.keyId ?? null,
+    });
+    recordCamelRunAnalytics(c.env, {
+      event: "repo_token_revoked",
+      tenantId: auth.tenantId,
+      agentId: `repo:${repoId}`,
+      runId: result.id,
+    });
+  }
+  return c.json(
+    { id: result.id, repoId: result.repoId, revoked: result.revoked, revokedAt: result.revokedAt },
+    200,
+    { "Cache-Control": "no-store" },
+  );
+}));
+
+app.get("/v2/repos/:repoId/files", repoRoute("repo:read", { allowRepoToken: true }, async (c, { repo, cfs }) => {
   const path = c.req.query("path") ?? "";
   if (!path) throw new ApiError(400, "invalid_request", "`path` query parameter is required");
   return c.json(await cfs.read(repo.lineage, {
@@ -1088,7 +1220,7 @@ app.get("/v2/repos/:repoId/files", repoRoute("repo:read", async (c, { repo, cfs 
 const READ_ALL_MAX_FILES = 1_000;
 const READ_ALL_MAX_BYTES = 16 * 1024 * 1024;
 
-app.get("/v2/repos/:repoId/read-all", repoRoute("repo:read", async (c, { repo, cfs }) => {
+app.get("/v2/repos/:repoId/read-all", repoRoute("repo:read", { allowRepoToken: true }, async (c, { repo, cfs }) => {
   const listed = await cfs.ls(repo.lineage, { at: c.req.query("at") || repo.defaultRef, path: c.req.query("path") || "", recursive: true });
   const fileEntries = listed.entries.filter((e) => e.type === "file");
   if (fileEntries.length > READ_ALL_MAX_FILES) {
@@ -1136,7 +1268,7 @@ async function discardRequestBody(c: Context): Promise<void> {
   }
 }
 
-app.put("/v2/repos/:repoId/blobs/:hash", repoRoute("repo:write", async (c, { auth, tenantStub, repo, cfs }) => {
+app.put("/v2/repos/:repoId/blobs/:hash", repoRoute("repo:write", { allowRepoToken: true }, async (c, { auth, tenantStub, repo, cfs }) => {
   const hash = c.req.param("hash") ?? "";
   if (!/^[0-9a-f]{64}$/.test(hash)) {
     throw new ApiError(400, "invalid_request", "The blob is named by its object hash: lowercase hex sha256 of \"blob <size>\\0\" followed by the bytes");
@@ -1187,7 +1319,7 @@ app.put("/v2/repos/:repoId/blobs/:hash", repoRoute("repo:write", async (c, { aut
   return c.json({ hash, size, stored: stored === "stored" }, stored === "stored" ? 201 : 200);
 }));
 
-app.post("/v2/repos/:repoId/write", repoRoute("repo:write", async (c, { auth, tenantStub, repo, cfs }) => {
+app.post("/v2/repos/:repoId/write", repoRoute("repo:write", { allowRepoToken: true }, async (c, { auth, tenantStub, repo, cfs }) => {
   const declared = Number(c.req.header("content-length") ?? "0");
   if (declared > REPO_WRITE_JSON_MAX_BYTES) {
     await discardRequestBody(c);
@@ -1207,11 +1339,12 @@ app.post("/v2/repos/:repoId/write", repoRoute("repo:write", async (c, { auth, te
     deletes?: string[];
     moves?: Array<{ from: string; to: string }>;
   };
+  const rawHolder = typeof body.holder === "string" && body.holder.trim() ? body.holder.trim() : undefined;
   const out = await cfs.write(repo.lineage, {
     ref: body.ref || repo.defaultRef,
     expectedCommit: body.expectedCommit,
-    holder: body.holder,
-    author: body.author || `tenant:${auth.tenantId}`,
+    holder: scopedRepoHolder(auth, rawHolder),
+    author: auth.kind === "repo" ? `repo-token:${auth.keyId}` : (body.author || `tenant:${auth.tenantId}`),
     message: body.message || "api write",
     puts: body.puts,
     deletes: body.deletes,
@@ -1221,7 +1354,7 @@ app.post("/v2/repos/:repoId/write", repoRoute("repo:write", async (c, { auth, te
   return c.json(out);
 }));
 
-app.get("/v2/repos/:repoId/ls", repoRoute("repo:read", async (c, { repo, cfs }) =>
+app.get("/v2/repos/:repoId/ls", repoRoute("repo:read", { allowRepoToken: true }, async (c, { repo, cfs }) =>
   c.json(await cfs.ls(repo.lineage, {
     at: c.req.query("at") || repo.defaultRef,
     path: c.req.query("path") || "",
@@ -1230,7 +1363,7 @@ app.get("/v2/repos/:repoId/ls", repoRoute("repo:read", async (c, { repo, cfs }) 
   })),
 ));
 
-app.post("/v2/repos/:repoId/grep", repoRoute("repo:read", async (c, { repo, cfs }) => {
+app.post("/v2/repos/:repoId/grep", repoRoute("repo:read", { allowRepoToken: true }, async (c, { repo, cfs }) => {
   const body = (await c.req.json()) as { at?: string; pattern: string; pathPrefix?: string; maxMatches?: number };
   return c.json(await cfs.grep(repo.lineage, {
     at: body.at || repo.defaultRef,
@@ -1240,7 +1373,7 @@ app.post("/v2/repos/:repoId/grep", repoRoute("repo:read", async (c, { repo, cfs 
   }));
 }));
 
-app.get("/v2/repos/:repoId/history", repoRoute("repo:read", async (c, { repo, cfs }) =>
+app.get("/v2/repos/:repoId/history", repoRoute("repo:read", { allowRepoToken: true }, async (c, { repo, cfs }) =>
   c.json(await cfs.history(repo.lineage, {
     ref: c.req.query("ref") || repo.defaultRef,
     limit: c.req.query("limit") ? Number(c.req.query("limit")) : 20,
@@ -1280,7 +1413,7 @@ function rethrowConflictAs409(err: unknown): never {
   throw err;
 }
 
-app.post("/v2/repos/:repoId/refs", repoRoute("repo:write", async (c, { tenantStub, repo, cfs }) => {
+app.post("/v2/repos/:repoId/refs", repoRoute("repo:write", { allowRepoToken: true }, async (c, { auth, tenantStub, repo, cfs }) => {
   const body = await readOptionalJson<{
     ref?: unknown;
     commit?: unknown;
@@ -1295,7 +1428,8 @@ app.post("/v2/repos/:repoId/refs", repoRoute("repo:write", async (c, { tenantStu
     throw new ApiError(400, "invalid_request", "`commit` is required unless `delete` is true");
   }
   const expectedCommit = typeof body.expectedCommit === "string" && body.expectedCommit.trim() ? body.expectedCommit.trim() : undefined;
-  const holder = typeof body.holder === "string" && body.holder.trim() ? body.holder.trim() : undefined;
+  const rawHolder = typeof body.holder === "string" && body.holder.trim() ? body.holder.trim() : undefined;
+  const holder = scopedRepoHolder(auth, rawHolder);
 
   try {
     const out = await cfs.updateRef(repo.lineage, {
@@ -1314,11 +1448,12 @@ app.post("/v2/repos/:repoId/refs", repoRoute("repo:write", async (c, { tenantStu
   }
 }));
 
-app.post("/v2/repos/:repoId/lease", repoRoute("repo:write", async (c, { repo, cfs }) => {
+app.post("/v2/repos/:repoId/lease", repoRoute("repo:write", { allowRepoToken: true }, async (c, { auth, repo, cfs }) => {
   const body = await readOptionalJson<{ ref?: unknown; holder?: unknown; ttlMs?: unknown; release?: unknown }>(c);
   const ref = body.ref !== undefined ? validateRefName(body.ref) : repo.defaultRef;
-  const holder = typeof body.holder === "string" ? body.holder.trim() : "";
-  if (!holder) throw new ApiError(400, "invalid_request", "`holder` is required");
+  const rawHolder = typeof body.holder === "string" ? body.holder.trim() : "";
+  if (!rawHolder) throw new ApiError(400, "invalid_request", "`holder` is required");
+  const holder = scopedRepoHolder(auth, rawHolder)!;
   let ttlMs: number | undefined;
   if (body.ttlMs !== undefined) {
     const parsedTtl = Number(body.ttlMs);
@@ -1339,7 +1474,7 @@ app.post("/v2/repos/:repoId/lease", repoRoute("repo:write", async (c, { repo, cf
   }
 }));
 
-app.get("/v2/repos/:repoId/diff", repoRoute("repo:read", async (c, { repo, cfs }) => {
+app.get("/v2/repos/:repoId/diff", repoRoute("repo:read", { allowRepoToken: true }, async (c, { repo, cfs }) => {
   const from = c.req.query("from")?.trim() ?? "";
   if (!from) throw new ApiError(400, "invalid_request", "`from` query parameter is required");
   const statRaw = (c.req.query("statOnly") ?? "").trim().toLowerCase();
@@ -1370,14 +1505,15 @@ app.get("/v2/repos/:repoId/diff", repoRoute("repo:read", async (c, { repo, cfs }
   }));
 }));
 
-app.post("/v2/repos/:repoId/restore", repoRoute("repo:write", async (c, { auth, tenantStub, repo, cfs }) => {
+app.post("/v2/repos/:repoId/restore", repoRoute("repo:write", { allowRepoToken: true }, async (c, { auth, tenantStub, repo, cfs }) => {
   const body = (await c.req.json()) as { ref?: string; targetCommit: string; expectedCommit?: string; holder?: string; message?: string };
   if (!body.targetCommit || typeof body.targetCommit !== "string" || !body.targetCommit.trim()) {
     throw new ApiError(400, "invalid_request", "`targetCommit` is required");
   }
   const targetRef = body.ref?.trim() || repo.defaultRef;
   const expectedCommit = typeof body.expectedCommit === "string" && body.expectedCommit.trim() ? body.expectedCommit.trim() : undefined;
-  const holder = typeof body.holder === "string" && body.holder.trim() ? body.holder.trim() : undefined;
+  const rawHolder = typeof body.holder === "string" && body.holder.trim() ? body.holder.trim() : undefined;
+  const holder = scopedRepoHolder(auth, rawHolder);
   if (expectedCommit) {
     const current = (await cfs.listRefs(repo.lineage, targetRef)).refs.find((r) => r.name === targetRef);
     if (!current || current.commit !== expectedCommit) {
@@ -1396,7 +1532,7 @@ app.post("/v2/repos/:repoId/restore", repoRoute("repo:write", async (c, { auth, 
       targetCommit: body.targetCommit.trim(),
       ...(expectedCommit ? { expectedCommit } : {}),
       ...(holder ? { holder } : {}),
-      author: `tenant:${auth.tenantId}`,
+      author: auth.kind === "repo" ? `repo-token:${auth.keyId}` : `tenant:${auth.tenantId}`,
       message: body.message || "restore",
     });
   } catch (err) {
@@ -1421,6 +1557,9 @@ async function getAgentTarget(
   allowAdmin = false,
 ) {
   const creds = await parseRequestCredentials(env, req, { allowQueryToken, allowAdmin });
+  if (creds.kind === "repo") {
+    return await rejectRepoToken(env, creds, "Repository-scoped tokens cannot access agent endpoints");
+  }
   if (!creds.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
   const prep = await getTenantStub(env, creds.tenantId).authorizeAndPrepareRun({
     credKind: creds.kind,
@@ -1503,6 +1642,9 @@ export async function upsertKeyedAgent(
   input: AgentUpsertInput,
   opts: UpsertKeyedAgentOptions = {},
 ): Promise<{ body: Record<string, unknown> & { id: string }; status: 200 | 201 | 202 }> {
+  if (creds.kind === "repo") {
+    return await rejectRepoToken(env, creds, "Repository-scoped tokens cannot access agent endpoints");
+  }
   if (input.engine !== undefined && input.engine !== "pi") {
     throw new ApiError(400, "invalid_request", "`engine` must be 'pi'");
   }
@@ -2164,6 +2306,9 @@ app.put("/v2/agents/:idOrKey/repo", agentRoute("admin", async (c, { stub }) => c
 
 async function startAgentRun(request: Request, env: Env, ctx: Pick<ExecutionContext, "waitUntil">, idOrKey: string) {
   const creds = await parseRequestCredentials(env, request);
+  if (creds.kind === "repo") {
+    return await rejectRepoToken(env, creds, "Repository-scoped tokens cannot access agent endpoints");
+  }
   if (creds.kind === "admin") {
     throw new ApiError(401, "unauthorized", "Missing Bearer token");
   }
@@ -2783,14 +2928,16 @@ const getImageHandler = async (c: {
     }
     if (auth) {
       tenantId = auth.tenantId;
-      if (auth.kind === "agent" || !hasScope(auth, MEDIA_READ_SCOPES)) {
+      if (auth.kind === "agent" || auth.kind === "repo" || !hasScope(auth, MEDIA_READ_SCOPES)) {
         if (!hasSignedParams) {
           throw new ApiError(
             403,
             "forbidden",
             auth.kind === "agent"
               ? "Agent-scoped tokens require a signed URL to read media"
-              : "Missing required scope: media:read",
+              : auth.kind === "repo"
+                ? "Repository-scoped tokens cannot access media endpoints"
+                : "Missing required scope: media:read",
           );
         }
         requireSignedUrl = true;
@@ -3648,6 +3795,15 @@ registerDeploymentInternalFetch((request, env, ctx) => app.fetch(request, env, c
 onDeploymentEvent((env, e) => e.data.type === "deployment_run"
   ? cmaDeploymentRunWebhook(env, e.tenantId, e.type as DeploymentRunEventType, e.data.id, e.id)
   : cmaDeploymentWebhook(env, e.tenantId, e.type as DeploymentLifecycleType, e.data.id, e.id));
+
+/** Registered Hono routes and whether each explicitly opted into repo-scoped tokens (for default-deny tests). */
+export function registeredAppRoutes(): Array<{ method: string; path: string; allowRepoToken: boolean }> {
+  return app.routes.map((r) => ({
+    method: r.method,
+    path: r.path,
+    allowRepoToken: repoTokenAllowedHandlers.has(r.handler),
+  }));
+}
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {

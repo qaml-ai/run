@@ -374,6 +374,7 @@ export const API_ERROR_CODES = {
   repo_unsupported: { status: 400 },
   reset_link_used: { status: 410 },
   repo_not_found: { status: 404 },
+  repo_token_limit: { status: 409 },
   repo_too_large: { status: 413 },
   repo_too_many_files: { status: 413 },
   request_too_large: { status: 413 },

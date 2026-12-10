@@ -13,6 +13,7 @@ and how: [docs/guides/terraform.md](../../docs/guides/terraform.md).
 
 - **Tenant API Key**: `Authorization: Bearer cr_live_<tenantId>.<id>_<secret>` (routed directly to `TenantDO(tenantId)`, hashed with SHA-256 in DO SQLite `api_keys`). Grants full tenant management + agent execution.
 - **Agent Scoped Token**: `Authorization: Bearer agt_tok_<tenantId>.<agentId>.<secret>` (routed directly to `TenantDO` / `AgentDO`, hashed in `agents_index`). Grants running/streaming/answering inputs on that single agent only (`DELETE` and config escalations return `403`).
+- **Repository Scoped Token**: `Authorization: Bearer cr_repo_<tenantId>.<shortId>_<secret>` (routed to `TenantDO(tenantId)`, SHA-256 hashed in DO SQLite `repo_tokens`). Short-lived (`60`–`86400` seconds, default `3600`), revocable, and scoped to one camelFS repository in `read` or `write` mode (`403` everywhere else).
 - **Bootstrap / Admin (`X-Admin-Key: <ADMIN_SECRET>`)**: `POST /v2/tenants` initializes a new `TenantDO`, initial credit grant, and first API key.
 
 Standard error envelope:
@@ -361,6 +362,18 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
     512 MiB each; a larger file stays in the sandbox and is listed in the checkpoint's skipped files. Committed files
     are read lazily from R2 and take no room in the layer until they change, so seed large data without `holder`
     (or before the sandbox starts).
+- **Repository-scoped tokens (`/v2/repos/:repoId/tokens`)**: short-lived, revocable bearer tokens (`cr_repo_<tenantId>.<shortId>_<secret>`) scoped to one repository in `read` or `write` mode so a CI job, sandbox, or local tool can reach that repository without a tenant API key.
+  - **Management (tenant API key with `repo:write`, OAuth/agent/repo tokens refused with `403`)**:
+    - `POST /v2/repos/:repoId/tokens` `{ mode: "read" | "write", ttlSeconds?: number, label?: string }` -> `201 { id, token, repoId, mode, label, createdAt, expiresAt, createdBy }` (`Cache-Control: no-store`). The raw `token` is returned once at mint and only its SHA-256 hash is stored in `TenantDO` SQLite.
+    - `GET /v2/repos/:repoId/tokens` (`?includeRevoked=1`) -> `200 { tokens: [{ id, repoId, mode, label, createdAt, expiresAt, createdBy, revokedAt, lastUsedAt }] }` (`Cache-Control: no-store`; metadata only, never the token or hash).
+    - `DELETE /v2/repos/:repoId/tokens/:tokenId` -> `200 { id, repoId, revoked: true, revokedAt }`. Deleting a repository (`DELETE /v2/repos/:repoId` or agent-owned repo cleanup) also deletes all tokens for that repository.
+    - **Revocation with minting key**: revoking, deleting, or rotating the tenant API key that minted a repository token (including via `DELETE /v2/tokens/:id`, operator key revocation, or team-member removal) immediately invalidates all repository tokens minted by that key (`401`).
+  - **TTL policy & limits**: `ttlSeconds` defaults to `3600` (1 hour), minimum `60` seconds (1 minute), maximum `86400` seconds (24 hours). Out-of-range or non-integer values return `400 invalid_request` (never silently clamped). Reasoning: 60 s avoids clock-skew/RTT failures on short one-shot jobs; 1 hour covers most local tool runs, sandbox syncs, and CI builds without requiring an explicit TTL while bounding leak exposure; 24 hours covers multi-hour CI/eval runs across retries while remaining revocable and single-repo scoped (renewal is a cheap `POST` with a tenant key). Each repository holds at most `100` active (unrevoked, unexpired) tokens (`409 repo_token_limit`); expired tokens are rejected at verification and cleaned up lazily plus via a scheduled `TenantDO` sweep.
+  - **Authorization & default deny**:
+    - `read` tokens allow only single-repo reads on their own `:repoId`: `GET /v2/repos/:repoId` (omitting internal `lineage` and `ownerAgentId`), `/files`, `/read-all`, `/ls`, `POST /grep`, `GET /history`, and `GET /diff`.
+    - `write` tokens additionally allow single-repo writes on their own `:repoId`: `PUT /v2/repos/:repoId/blobs/:hash`, `POST /write`, `POST /refs`, `POST /lease`, and `POST /restore`.
+    - Everything else returns `403 forbidden`, including `POST /v2/repos`, `GET /v2/repos`, `DELETE /v2/repos/:repoId`, `POST /v2/repos/:repoId/fork`, `/v2/repos/:repoId/tokens*`, Hosted MCP, and all non-repo routes. Presenting a token on a different, differently cased, percent-encoded, or nonexistent `repoId` returns `403 forbidden` without checking whether that repository exists. Query `?token=` auth is never accepted for `cr_repo_` tokens on any route (`401`, rejected before any DO lookup).
+    - Logs, `ops_audit`, and Analytics Engine events (`repo_token_minted`, `repo_token_revoked`) record only the token ID (`rtok_...`), never the secret. Writes and restores authenticated by a repository token always force commit `author` to `repo-token:<tokenId>` (ignoring any caller-supplied `author`; put caller details in `message`), and prefix any supplied lease `holder` with `repo-token:<tokenId>:` so a repository token cannot release or write through another principal's lease.
 
 ### Proxied credentials (`/v2/credentials`)
 

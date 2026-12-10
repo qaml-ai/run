@@ -15,7 +15,7 @@ function message(err: unknown): string {
 }
 
 export function assertFacadeCaller(auth: AuthContext, write: boolean): void {
-  if (auth.kind !== "tenant") throw new AwsError(403, "AccessDeniedException", `The AgentCore facade needs a tenant API key, not ${auth.kind === "oauth" ? "an OAuth" : auth.kind === "agent" ? "an agent" : "an admin"} credential`);
+  if (auth.kind !== "tenant") throw new AwsError(403, "AccessDeniedException", `The AgentCore facade needs a tenant API key, not ${auth.kind === "oauth" ? "an OAuth" : auth.kind === "agent" ? "an agent" : auth.kind === "repo" ? "a repository" : "an admin"} credential`);
   try {
     assertScope(auth, write ? ["agentcore:write"] : ["agentcore:read", "agentcore:write"]);
   } catch (err) {
