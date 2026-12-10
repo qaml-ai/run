@@ -12,6 +12,7 @@ import type { ChannelAdapter, Ctx, RawRequest } from "../worker/src/channels/con
 const TG_TOKEN = "123456:AAbbCCddEEffGGhhIIjjKKllMMnnOOppQQ";
 const SLACK_TOKEN = "xoxb-1111-2222-abcdefghijkl";
 const SLACK_SECRET = "0123456789abcdef0123456789abcdef";
+const OAUTH_URL = "https://auth.example/authorize?state=st_1&client_id=acme&redirect_uri=https%3A%2F%2Fa.example%2Fcb";
 
 type Call = { url: string; method: string; headers: Headers; body: string };
 
@@ -445,12 +446,13 @@ describe("slack adapter", () => {
     const ctx = ctxFor(telegramAdapter, { botToken: TG_TOKEN }, fetcher);
     assert.equal(telegramAdapter.manifest.capabilities.privateSend, "dm");
     const sent = await telegramAdapter.sendPrivate!(ctx, { conversation: "-100", meta: { chatType: "group" } }, "42", {
-      type: "card", card: { text: "Connect", link: { label: "Open", url: "https://auth.example/x" }, actions: [{ id: "d", label: "Done", value: "inp:i:y" }] },
+      type: "card", card: { text: "Connect", link: { label: "Open", url: OAUTH_URL }, actions: [{ id: "d", label: "Done", value: "inp:i:y" }] },
     });
     assert.equal(sent.ref, "42:77");
     const body = JSON.parse(calls[0]!.body);
     assert.equal(String(body.chat_id), "42");
-    assert.ok(body.text.includes("https://auth.example/x"));
+    assert.deepEqual(body.reply_markup.inline_keyboard, [[{ text: "Open", url: OAUTH_URL }], [{ text: "Done", callback_data: "inp:i:y" }]], "the link verbatim, as a URL button");
+    assert.ok(!body.text.includes("auth.example"), "not in the HTML text, where underscores become italics");
     await assert.rejects(telegramAdapter.sendPrivate!(ctx, { conversation: "-100" }, "bob@example", { type: "text", markdown: "x" }), /Not a Telegram user id/);
     const press = { id: "tg:1", kind: "action" as const, conversation: { id: "42", type: "dm" as const }, sender: { id: "42", isBot: false, verified: true }, mentionsBot: true, text: "", files: [], at: 0, action: { id: "cb1", value: "inp:i:y", messageRef: "42:77" } };
     await telegramAdapter.ackAction!(ctx, press, "Got it.");
@@ -459,5 +461,11 @@ describe("slack adapter", () => {
     const edit = JSON.parse(calls.at(-1)!.body);
     assert.equal(calls.at(-1)!.url.split("/").pop(), "editMessageText");
     assert.deepEqual([String(edit.chat_id), edit.message_id, edit.reply_markup], ["42", 77, undefined]);
+    // A callback query too old to answer still gets its card replaced.
+    const old = stubFetch(call => call.url.endsWith("/answerCallbackQuery")
+      ? json({ ok: false, error_code: 400, description: "Bad Request: query is too old" }, { status: 400 })
+      : json({ ok: true, result: true }));
+    await telegramAdapter.ackAction!(ctxFor(telegramAdapter, { botToken: TG_TOKEN }, old.fetcher), press, "Sign-in cancelled.", { replace: true });
+    assert.deepEqual(old.calls.map(call => call.url.split("/").pop()), ["answerCallbackQuery", "editMessageText"]);
   });
 });

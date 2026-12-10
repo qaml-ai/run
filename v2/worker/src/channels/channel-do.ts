@@ -300,6 +300,7 @@ export class ChannelDO extends DurableObject<Env> {
     this.cfg = cfg;
     this.secretsCache = null;
     this.kvSet("config", JSON.stringify(cfg));
+    if (cfg.status === "disabled") this.privatesOff();
     // New credentials or scopes may allow reactions again.
     this.kvDelete("reactions_off");
     const changes = previous ? configChanges(previous, cfg) : undefined;
@@ -1022,8 +1023,8 @@ export class ChannelDO extends DurableObject<Env> {
          WHERE p.agent_id = ?1 AND p.asker = ?2 AND p.kind = 'approval' AND p.state = 'pending' AND t.status = 'input'`,
         agentId, event.sender.id,
       ).toArray().some(input => !mayAnswer(cfg.access, input, event.sender));
-      // Nor does it end their own open sign-in ("@bot done" after signing in): the agent reads it once the sign-in is
-      // finished (Done) or cancelled, in the same run.
+      // Nor does it end their own open sign-in ("@bot done" after signing in): it waits behind the parked run, and the
+      // agent reads it once the sign-in is finished (Done) or cancelled.
       const signInOpen = this.sql().exec(
         "SELECT 1 FROM pending_inputs WHERE (agent_id = ?1 OR target_key = ?4) AND asker = ?2 AND kind = ?3 AND state = 'pending' LIMIT 1",
         agentId, event.sender.id, URL_INPUT, tkey,
@@ -1178,8 +1179,8 @@ export class ChannelDO extends DurableObject<Env> {
       return;
     }
     const [, inputId, choice] = match;
-    const row = this.sql().exec<{ asker: string; kind: string; options_json: string; state: string; target_key: string }>(
-      "SELECT asker, kind, options_json, state, target_key FROM pending_inputs WHERE input_id = ?1", inputId!,
+    const row = this.sql().exec<{ asker: string; kind: string; options_json: string; state: string; target_key: string; message_ref: string | null }>(
+      "SELECT asker, kind, options_json, state, target_key, message_ref FROM pending_inputs WHERE input_id = ?1", inputId!,
     ).toArray()[0];
     if (!row || row.state !== "pending") {
       this.log("action", "ignored", { eventId: event.id, detail: "input_not_pending", who });
@@ -1211,7 +1212,9 @@ export class ChannelDO extends DurableObject<Env> {
       const outcome = await this.answerInput(cfg, inputId!, body, event, row.target_key, who, false);
       await this.ack(cfg, adapter, event, outcome === "closed" ? "This request is no longer open."
         : outcome === "failed" ? "That request could not be answered. Finish it in the camelRun console."
-        : choice === "y" ? "Thanks, continuing." : "Sign-in cancelled.", ctx, true);
+        : choice === "y" ? "Thanks, continuing." : "Sign-in cancelled.", ctx,
+        // The public card the core records (a link-free notice) is edited by answerInput; only a private one is replaced.
+        !(row.message_ref && event.action?.messageRef === row.message_ref));
       return;
     }
     await this.ack(cfg, adapter, event, "Got it.", ctx);
@@ -1272,6 +1275,7 @@ export class ChannelDO extends DurableObject<Env> {
     } catch (error) {
       const code = extractApiError(error)?.code ?? "error";
       this.sql().exec("UPDATE pending_inputs SET state = 'closed' WHERE input_id = ?1", inputId);
+      this.dropClosedPrivates();
       if (code === "input_already_resolved" || code === "input_expired" || code === "input_not_found") {
         this.log("input", "closed", { eventId: event.id, detail: code, who });
         return "closed";
@@ -1281,6 +1285,7 @@ export class ChannelDO extends DurableObject<Env> {
       return "failed";
     }
     this.sql().exec("UPDATE pending_inputs SET state = 'answered' WHERE input_id = ?1", inputId);
+    this.dropClosedPrivates();
     // A resumed turn starts its Stop clock again unless it already has a control: no card right behind the answer.
     this.sql().exec(
       "UPDATE turns SET status = 'running', typing_at = 0, started_at = CASE WHEN stop_ref IS NULL THEN ?2 ELSE started_at END WHERE run_id = ?1",
@@ -1375,6 +1380,7 @@ export class ChannelDO extends DurableObject<Env> {
     }
     // Close any inputs answered elsewhere, expired or superseded that a channel reply hasn't already closed.
     this.sql().exec("UPDATE pending_inputs SET state = 'closed' WHERE run_id = ?1 AND state = 'pending'", message.runId);
+    this.dropClosedPrivates();
     if (message.type === "completed") {
       await this.finishTurn(cfg, adapter, turn, message.text ?? "");
       // Behind the reply, in the same queue: the Stop control goes once the answer is there.
@@ -1441,7 +1447,9 @@ export class ChannelDO extends DurableObject<Env> {
     const inDm = meta.chatType === "dm";
     const buttons = adapter.manifest.capabilities.buttons;
     const name = this.freshName(`u:${turn.asker}`)?.name ?? turn.asker_handle ?? "Someone";
-    const privately = Boolean(signIn.url) && (adapter.manifest.capabilities.privateSend ?? "none") !== "none" && Boolean(adapter.sendPrivate);
+    // A turned-off channel queues no page either (see privatesOff).
+    const privately = Boolean(signIn.url) && cfg.status !== "disabled"
+      && (adapter.manifest.capabilities.privateSend ?? "none") !== "none" && Boolean(adapter.sendPrivate);
     if (privately) {
       const card: Card = {
         title: "Sign-in needed",
@@ -1461,7 +1469,10 @@ export class ChannelDO extends DurableObject<Env> {
         });
       }
     } else {
-      this.enqueue(turn.target_key, message.runId, { op: "send", part: this.signInNotice(adapter, input.id, `${name} needs to connect an account to continue. The sign-in page can't be shown here`), recordFor: { inputId: input.id } });
+      this.enqueue(turn.target_key, message.runId, {
+        op: "send", part: this.signInNotice(adapter, input.id, `${name} needs to connect an account to continue. The sign-in page can't be shown here`),
+        recordFor: { inputId: input.id }, forInput: input.id,
+      });
     }
     this.log("turn", "input_required", { detail: `${message.runId}:url:${privately ? "private" : signIn.url ? "no_private" : "invalid_url"}` });
   }
@@ -2012,6 +2023,32 @@ export class ChannelDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * The channel is off: a queued sign-in page waits for nobody (it might never go out, and would sit in storage), so
+   * each becomes the link-free notice, which goes out with the rest if the channel comes back on.
+   */
+  private privatesOff(): void {
+    const rows = this.sql().exec<{ id: number; target_key: string; run_id: string | null; body_json: string }>(
+      "SELECT id, target_key, run_id, body_json FROM outbox WHERE state = 'pending' AND json_extract(body_json, '$.op') = 'send_private'",
+    ).toArray();
+    for (const row of rows) {
+      this.sql().exec("UPDATE outbox SET state = 'failed', error = 'channel turned off' WHERE id = ?1", row.id);
+      this.privateUndelivered(row, JSON.parse(row.body_json) as OutboxPartJson, true);
+    }
+  }
+
+  /**
+   * Private parts still queued for sign-ins that are no longer pending: never sent, and their page not kept (a channel
+   * turned off and never back on would otherwise hold it).
+   */
+  private dropClosedPrivates(): void {
+    this.sql().exec(
+      `UPDATE outbox SET state = 'sent', body_json = ?1 WHERE state = 'pending' AND json_extract(body_json, '$.op') = 'send_private'
+       AND json_extract(body_json, '$.forInput') IN (SELECT input_id FROM pending_inputs WHERE state != 'pending')`,
+      JSON.stringify({ op: "send_private" }),
+    );
+  }
+
   private blankPrivate(id: number): void {
     this.sql().exec("UPDATE outbox SET body_json = ?2 WHERE id = ?1", id, JSON.stringify({ op: "send_private" }));
   }
@@ -2027,6 +2064,7 @@ export class ChannelDO extends DurableObject<Env> {
     const updated: ChannelRuntimeConfig = { ...cfg, status: "disabled", statusReason: reason };
     this.cfg = updated;
     this.kvSet("config", JSON.stringify(updated));
+    this.privatesOff();
     this.log("channel", "disabled", { detail: reason });
     this.dropPendingInbox();
     await getTenantStub(this.env, cfg.tenantId).setChannelStatus(cfg.id, "disabled", reason).catch(error => {

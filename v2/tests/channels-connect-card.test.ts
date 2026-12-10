@@ -29,6 +29,7 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
   const calls: Call[] = [];
   let ts = 1700000100;
   let unreachable = false;
+  let ephemeralRateLimited = false;
   const send = (res: ServerResponse, body: unknown, headers: Record<string, string> = {}) => {
     res.writeHead(200, { "content-type": "application/json", ...headers });
     res.end(JSON.stringify(body));
@@ -56,7 +57,10 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
       switch (slack[1]) {
         case "auth.test": return send(res, { ok: true, user_id: "UBOT", user: "camel", team_id: "T1", team: "Acme", bot_id: "B1" }, { "x-oauth-scopes": SLACK_BOT_SCOPES.join(",") });
         case "chat.postMessage": return send(res, { ok: true, ts: `${++ts}.000100`, channel: body.channel });
-        case "chat.postEphemeral": return send(res, unreachable ? { ok: false, error: "user_not_in_channel" } : { ok: true, message_ts: `${++ts}.000200` });
+        case "chat.postEphemeral":
+          // A transient error (no retry-after, so no bucket is blocked for the other cases): the part waits to retry.
+          if (ephemeralRateLimited) return send(res, { ok: false, error: "internal_error" });
+          return send(res, unreachable ? { ok: false, error: "user_not_in_channel" } : { ok: true, message_ts: `${++ts}.000200` });
         case "conversations.open": return send(res, unreachable ? { ok: false, error: "cannot_dm_bot" } : { ok: true, channel: { id: "D7" } });
         default: return send(res, { ok: true });
       }
@@ -149,11 +153,11 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
     worker.fetch(`https://run.example/v2/channels/${channelId}/inbound`, { method: "POST", body, headers: slackSign(body, contentType) });
   let trigger = 0;
   // Each input is asked in a channel of its own (C1…C5), so Slack's one-a-second channel bucket doesn't skew the timing.
-  const press = (user: string, value: string, hook: string, channel: string, thread: string | undefined, ephemeral = true) => {
+  const press = (user: string, value: string, hook: string, channel: string, thread: string | undefined, ephemeral = true, messageTs = "1700009999.000200") => {
     const payload = {
       type: "block_actions", trigger_id: `trig_${++trigger}`, user: { id: user, team_id: "T1" }, team: { id: "T1" },
       channel: { id: channel, name: "general" },
-      container: { type: "message", message_ts: "1700009999.000200", channel_id: channel, ...(ephemeral ? { is_ephemeral: true } : {}), ...(thread ? { thread_ts: thread } : {}) },
+      container: { type: "message", message_ts: messageTs, channel_id: channel, ...(ephemeral ? { is_ephemeral: true } : {}), ...(thread ? { thread_ts: thread } : {}) },
       response_url: `http://127.0.0.1:${port}/hooks/${hook}`,
       actions: [{ action_id: "camelrun_0", value, action_ts: String(Date.now() / 1000) }],
     };
@@ -306,6 +310,8 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
     await fixture("seed", { id: sl.id, seed: { runId: "run_s", agentId: "agent_slack", conversation: "C10", thread: "1700000030.000100", chatType: "channel", asker: "U1" } });
     await json(await request(`/v2/channels/${sl.id}`, "PATCH", { status: "disabled" }));
     await fixture("event", { id: sl.id, event: urlInput("inp_s", "run_s", "agent_slack", sl.id) });
+    const off = await fixture("state", { id: sl.id });
+    assert.ok(!URL_MARKERS.some(marker => JSON.stringify(off.outbox).includes(marker)), "a turned-off channel queues no page");
     await fixture("event", { id: sl.id, event: { channelId: sl.id, tenantId, agentId: "agent_slack", runId: "run_s", type: "cancelled" } });
     const before = calls.length;
     await json(await request(`/v2/channels/${sl.id}`, "PATCH", { status: "active" }));
@@ -315,6 +321,40 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
     assert.equal(calls.slice(before).filter(call => call.body?.channel === "C10" && /postEphemeral|postMessage/.test(call.path)).length, 0, "no stale card or line");
     const state = await fixture("state", { id: sl.id });
     assert.ok(!URL_MARKERS.some(marker => JSON.stringify(state.outbox).includes(marker)));
+  });
+
+  await t.test("slack: a page still queued when the channel is turned off is dropped; the queued line becomes the notice", async () => {
+    ephemeralRateLimited = true;
+    try {
+      await fixture("seed", { id: sl.id, seed: { runId: "run_q", agentId: "agent_slack", conversation: "C11", thread: "1700000031.000100", chatType: "channel", asker: "U1" } });
+      await fixture("event", { id: sl.id, event: urlInput("inp_q", "run_q", "agent_slack", sl.id) });
+      await waitFor("first try failed", () => calls.find(call => call.path === "/slack/api/chat.postEphemeral" && call.body.channel === "C11"));
+      const queued = await fixture("state", { id: sl.id });
+      assert.ok(URL_MARKERS.some(marker => JSON.stringify(queued.outbox).includes(marker)), "waiting to retry");
+      await json(await request(`/v2/channels/${sl.id}`, "PATCH", { status: "disabled" }));
+      const off = await fixture("state", { id: sl.id });
+      assert.ok(!URL_MARKERS.some(marker => JSON.stringify(off.outbox).includes(marker)), "dropped once the channel is off");
+      assert.match(JSON.stringify(off.outbox), /couldn't be sent privately/);
+      assert.ok(!/check your private message/.test(JSON.stringify(off.outbox.filter((row: any) => row.state === "pending"))), "no line pointing at a page that won't come");
+    } finally {
+      ephemeralRateLimited = false;
+      await json(await request(`/v2/channels/${sl.id}`, "PATCH", { status: "active" }));
+    }
+  });
+
+  await t.test("slack: Cancel on the link-free notice (invalid URL) edits it once, nothing replaces it too", async () => {
+    await fixture("seed", { id: sl.id, seed: { runId: "run_v", agentId: "agent_slack", conversation: "C12", thread: "1700000032.000100", chatType: "channel", asker: "U1" } });
+    const bad = urlInput("inp_v", "run_v", "agent_slack", sl.id);
+    (bad.input.prompt.elicitation as { url: string }).url = "http://auth.acme.example/plain";
+    await fixture("event", { id: sl.id, event: bad });
+    const notice = await waitFor("notice", () => calls.find(call => call.path === "/slack/api/chat.postMessage" && call.body.channel === "C12"));
+    assert.ok(!URL_MARKERS.some(marker => notice.raw.includes(marker)));
+    const tsOf = (await waitForAsync("ref", async () => (await fixture("state", { id: sl.id })).inputs.find((row: any) => row.input_id === "inp_v")?.message_ref)).split(":")[1];
+    const before = calls.length;
+    assert.equal((await press("U1", "inp:inp_v:n", "notice", "C12", "1700000032.000100", false, tsOf)).status, 200);
+    await waitFor("edited", () => calls.slice(before).find(call => call.path === "/slack/api/chat.update" && /Sign-in cancelled by Ada/.test(call.body.text)));
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(calls.slice(before).filter(call => call.path === "/hooks/notice").length, 0, "not replaced as well");
   });
 
   await t.test("slack: in a DM the card is the private part alone, no neutral line", async () => {
@@ -338,7 +378,10 @@ test("channels: a URL-mode input becomes a private connect card", { timeout: 180
     await waitFor("both", () => sends().length >= 2 && sends());
     const [card, line] = sends();
     assert.equal(String(card!.body.chat_id), "42", "the asker's own chat");
-    assert.ok(card!.raw.includes("auth.acme.example"));
+    // A URL button, verbatim (the HTML text would turn `st_…&client_id` into italics), and not in the text.
+    assert.equal(card!.body.reply_markup.inline_keyboard[0][0].url, SECRET_URL);
+    assert.ok(!URL_MARKERS.some(marker => String(card!.body.text).includes(marker)), "not in the message text (push previews)");
+    assert.deepEqual(card!.body.reply_markup.inline_keyboard.slice(1).flat().map((b: any) => b.callback_data), ["inp:inp_g:y", "inp:inp_g:n"]);
     assert.equal(String(line!.body.chat_id), "-100");
     assert.match(line!.body.text, /check your private message/);
     assert.deepEqual(leaks(calls.slice(before).filter(call => String(call.body.chat_id) === "-100")), [], "no URL in the group");

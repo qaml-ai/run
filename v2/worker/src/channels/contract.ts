@@ -184,8 +184,8 @@ export interface AdapterManifest {
     /**
      * How the adapter delivers a part only one person may see (`sendPrivate`): `ephemeral` shows it in place, to them
      * alone (Slack chat.postEphemeral); `dm` sends it in a direct conversation with them. Absent or `none`: it can't,
-     * and the core never puts private content (a sign-in link) in a group conversation there. A conversation of type
-     * `dm` is private already: a normal send is used.
+     * and the core never sends private content (a sign-in link) there, not even in a DM: an ordinary send goes to
+     * whoever the conversation names, which can be someone else (an email thread's latest sender).
      */
     privateSend?: "ephemeral" | "dm" | "none";
   };
