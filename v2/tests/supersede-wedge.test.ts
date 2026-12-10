@@ -146,7 +146,7 @@ test("a superseded parked run never wedges the runs after it", { timeout: 300_00
     await allEnd(agent, paused.id, await supersedeAndFollow(agent));
   });
 
-  await t.test("a codemode script cannot call ask_human (model-only until codemode can park)", async () => {
+  await t.test("a codemode script cannot call ask_human (model-only until UI/chat flow handles codemode-nested ask_human)", async () => {
     const agent = await camel.agents.upsert("codemode-ask", { model: "mock/default", builtins: ["codemode", "human"] });
     const code = 'try { await tools.ask_human({ question: "Proceed?" }); return "asked"; } catch (e) { return "refused"; }';
     const run = await agent.run(`Ask [CALL:codemode ${JSON.stringify({ code })}]`, OPTS);

@@ -54,11 +54,11 @@ test("facade agents get the history tools beside their vendor toolset, with no o
     entry("camelrun-history", "history_search"), entry("camelrun-history", "history_read"), entry("camelrun-history", "history_list"),
     entry("coding", "bash"), entry("camelrun-browser", "browser_open"),
   ];
-  const on = filterEnabledToolEntries(registered, { builtins: cfg.builtins ?? [], tools: [], skills: [], mcpServers: [] } as never, { hasCodemodeSandbox: false });
+  const on = filterEnabledToolEntries(registered, { builtins: cfg.builtins ?? [], tools: [], skills: [], mcpServers: [] } as never);
   assert.deepEqual(on.map((e) => e.tool.name).filter((n) => n.startsWith("history_")), ["history_search", "history_read", "history_list"]);
-  const off = filterEnabledToolEntries(registered, { builtins: ["bash"], tools: [], skills: [], mcpServers: [], history: { enabled: false } } as never, { hasCodemodeSandbox: false });
+  const off = filterEnabledToolEntries(registered, { builtins: ["bash"], tools: [], skills: [], mcpServers: [], history: { enabled: false } } as never);
   assert.equal(off.some((e) => e.tool.name.startsWith("history_")), false);
-  const narrowed = filterEnabledToolEntries(registered, { builtins: ["bash"], builtinTools: ["bash"], tools: [], skills: [], mcpServers: [] } as never, { hasCodemodeSandbox: false });
+  const narrowed = filterEnabledToolEntries(registered, { builtins: ["bash"], builtinTools: ["bash"], tools: [], skills: [], mcpServers: [] } as never);
   assert.equal(narrowed.filter((e) => e.tool.name.startsWith("history_")).length, 3, "builtinTools narrows suites, not the history tools");
 });
 

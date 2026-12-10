@@ -182,13 +182,20 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.ok(tool.inputSchema.required.includes("code"));
     assert.equal(tool.inputSchema.properties.budgetUsd.maximum, 50);
     assert.equal(tool.inputSchema.properties.waitSeconds.maximum, 45);
+    for (const field of ["model", "description", "timeoutSeconds", "maxChildren"]) {
+      assert.ok(field in tool.inputSchema.properties, `run_workflow schema includes ${field}`);
+    }
     assert.match(tool.description, /delegate_task/);
     assert.match(tool.description, /fan_out/);
     assert.match(tool.description, /asynchronously/);
     assert.match(tool.description, /validateOnly/);
+    assert.match(tool.description, /camelrun/);
+    assert.match(tool.description, /model/);
     const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
     assert.match(init.result.instructions, /run_workflow/);
     const docs = await call("read_docs", { topic: "workflows" });
+    assert.match(docs.text, /camelrun/);
+    assert.match(docs.text, /perModel/);
     assert.match(docs.text, /itemWf/);
     assert.match(docs.text, /validateOnly/);
 
@@ -207,13 +214,39 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.equal(bad.json.errors[0].line, 2);
     const hint = await call("run_workflow", { code: "await wf.askHuman('ok?'); return 1;", budgetUsd: 1, validateOnly: true });
     assert.equal(hint.json.errors[0].code, "unknown_wf_method", hint.text);
-    const ok = await call("run_workflow", { code: "return (await wf.run({ config: { model: 'mock/echo' } }, 'x')).text;", budgetUsd: 2, validateOnly: true });
+    const ok = await call("run_workflow", {
+      code: "return (await camelrun.run({ config: { model: 'mock/echo' } }, 'x')).text;",
+      model: "mock/echo",
+      budgetUsd: 2,
+      validateOnly: true,
+    });
     assert.equal(ok.json.valid, true, ok.text);
     assert.equal(ok.json.plan.hostAgentKey, "workflow-host");
+    assert.ok(ok.json.plan.models.includes("mock/echo"), ok.text);
     assert.equal(ok.json.plan.budget.stopsAtUsd, 4);
     // The account key may omit a budget on REST; over MCP it is required and capped, and the plan says so.
     assert.equal(ok.json.plan.budget.required, true);
     assert.equal(ok.json.plan.budget.maxUsd, 50);
+
+    const badStepModel = await call("run_workflow", {
+      code: "return (await camelrun.run({ config: { model: 'nonexistent/step-model' } }, 'x')).text;",
+      budgetUsd: 1,
+      validateOnly: true,
+    });
+    assert.equal(badStepModel.json.valid, false, badStepModel.text);
+    assert.equal(badStepModel.json.errors[0].code, "unknown_model", badStepModel.text);
+    assert.ok(badStepModel.json.errors[0].fixHint, badStepModel.text);
+
+    const badTopModel = await call("run_workflow", {
+      code: "return (await camelrun.agent('x')).text;",
+      model: "nonexistent/host-model",
+      budgetUsd: 1,
+      validateOnly: true,
+    });
+    assert.equal(badTopModel.json.valid, false, badTopModel.text);
+    assert.equal(badTopModel.json.errors[0].code, "unknown_model", badTopModel.text);
+    assert.ok(badTopModel.json.errors[0].fixHint, badTopModel.text);
+
     // Nothing was created: not even the host agent.
     assert.equal((await api("GET", "/v2/agents/workflow-host")).status, 404);
   });
@@ -488,5 +521,31 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     const still = await call("task_status", { taskId, waitSeconds: 0 });
     assert.equal(still.json.status, "running", still.text);
     await call("task_cancel", { taskId });
+  });
+
+  it("runs camelrun.* workflow with top-level model and per-step model override and reports perModel", async () => {
+    const code = [
+      "const a = await camelrun.agent('host step');",
+      "const b = await camelrun.agent('echo step', { model: 'mock/echo' });",
+      "const c = await camelrun.run({ config: { model: 'mock/echo', builtins: [] } }, 'child step');",
+      "return { a: a.text, b: b.text, c: c.text };",
+    ].join(" ");
+    const res = await call("run_workflow", {
+      code,
+      model: "mock/default",
+      description: "model parity test",
+      timeoutSeconds: 60,
+      maxChildren: 5,
+      budgetUsd: 1,
+      waitSeconds: 20,
+    });
+    assert.equal(res.isError, false, res.text);
+    assert.equal(res.json.status, "completed", res.text);
+    assert.ok(res.json.perModel?.["mock/default"]?.steps >= 1, res.text);
+    assert.ok(res.json.perModel?.["mock/echo"]?.steps >= 2, res.text);
+    const result = await call("task_result", { taskId: res.json.taskId });
+    assert.equal(result.isError, false, result.text);
+    assert.ok(result.json.perModel?.["mock/default"], result.text);
+    assert.ok(result.json.perModel?.["mock/echo"], result.text);
   });
 });

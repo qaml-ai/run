@@ -5,7 +5,8 @@ import { ApiError, type AgentConfig, type CustomToolSpec } from "../types.ts";
 /**
  * Tools directly callable by the model (`callers: ["model", "tools"]`).
  * Note: `{ kind: "sleep" }` parking tools (`delegate`, `wait_agent`, and parking custom tools) stay directly callable;
- * `ask_human` is model-only (`MODEL_ONLY_PARKING_TOOL_NAMES`) until codemode can park and resume; `spawn_agent` and
+ * `ask_human` is model-only (`MODEL_ONLY_PARKING_TOOL_NAMES`) until UI/chat clients handle codemode-nested
+ * `ask_human` inputs (foreground codemode itself already parks via `codemode-extension.ts`); `spawn_agent` and
  * `send_message` remain codemode-only. Workflow lifecycle tools (`run_workflow`, `get_workflow`, `stop_workflow`) and
  * swarm leader tools (`map_agents`, `run_agents`, `get_swarm_result`) are opt-in via `builtins: ["workflows"]` /
  * `builtins: ["swarm"]` and directly model-callable so models can orchestrate fan-outs in one turn without
@@ -41,11 +42,11 @@ export function isParkingCustomTool(spec: Pick<CustomToolSpec, "url" | "async" |
  * or inside `codemode` scripts.
  */
 /**
- * `ask_human` is the model's only, never a codemode script's. TEMPORARY until codemode can park and resume: a question
- * asked from a script parks inside the script's execute, where the person's client does not show it as a question,
- * and since codemode became the default (Dec 7 2026) runs asked from scripts and never ended. camelAI's own ask tool
- * is already model-only (`agent-runtime/exposure: direct`). `delegate`, `wait_agent` and parking custom tools keep
- * their nested-call flows (`codemode-first-tools.test.ts`), whose results arrive without a person in the loop.
+ * `ask_human` is model-only (`callers: ["model"]`), never callable from foreground codemode scripts. Foreground
+ * `codemode` already parks at `$0` (`codemode-extension.ts`), but keeping `ask_human` model-only stays until UI/chat
+ * clients handle codemode-nested `ask_human` inputs (`toolCallId` `<call>/c<n>`). `camelAI`'s own ask tool is already
+ * model-only (`agent-runtime/exposure: direct`). `delegate`, `wait_agent` and parking custom tools keep their
+ * nested-call flows (`codemode-first-tools.test.ts` and `codemode-park.test.ts`).
  */
 export const MODEL_ONLY_PARKING_TOOL_NAMES: ReadonlySet<string> = new Set(["ask_human"]);
 
@@ -95,7 +96,6 @@ export function filterEnabledToolEntries<
 >(
   registeredTools: readonly T[],
   cfg: Pick<AgentConfig, "builtins" | "tools" | "skills" | "mcpServers" | "builtinTools"> & Partial<Pick<AgentConfig, "channel" | "history" | "memoryStores" | "historyStores">>,
-  _opts?: { hasCodemodeSandbox?: boolean },
 ): T[] {
   const builtins = new Set(cfg.builtins ?? []);
   const customNames = new Set((cfg.tools ?? []).map((t) => t.name));
