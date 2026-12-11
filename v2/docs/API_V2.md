@@ -1007,7 +1007,9 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   `.tox`, `.gradle`, `.m2`, `.rustup`, `.nuget`, or `.pub-cache` directory, or `.local/share/pnpm`,
   `.local/state/pnpm`, `.local/share/uv`, `.yarn/cache`, `.yarn/berry`, `.yarn/unplugged`, `.cargo/registry`,
   `.cargo/git`, `go/pkg/mod`, `.bun/install/cache`, `.bun/cache`).
-  `filesChangedCount` counts every path the run changed, `filesChangedHidden` those left out as caches, and
+  `filesChangedCount` counts distinct sandbox paths written, including Git metadata and files later reverted.
+  Use `task_artifacts` (first page, `filesCount`) for the Git diff against the selected base.
+  On run reads, `filesChangedHidden` counts those left out as caches, and
   `filesChangedTruncated` is `true` when more paths outside caches changed than are listed. The run's changes
   themselves are all in the agent's workspace (repository files, `git status`). Why: one `pnpm install` writes
   thousands of store files (about 1,800 paths, 300 KB of names, in our trial), which made a single run read 100 to

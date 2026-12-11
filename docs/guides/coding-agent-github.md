@@ -166,6 +166,10 @@ delegate_task { repo: "acme/public-app", task: "Fix issue #42 ...", mode: "patch
    commits; `kind: "patch"` gives the branch's commits as a `git format-patch` mbox. Locally:
    `git fetch origin && git checkout <branch>`.
 
+The run's `filesChangedCount` counts distinct paths written in the sandbox (`filesChangedSource: "sandbox_writes"`).
+It includes Git metadata, caches and edits later reverted. For the number of files in the Git diff, use
+`filesCount` on the first page of `task_artifacts`.
+
 ### Getting changes back from any run, without a push
 
 `task_artifacts` (and `GET /v2/agents/:key/runs/:runId/artifacts`) work for any run of an agent with a git working copy,

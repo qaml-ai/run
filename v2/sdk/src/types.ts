@@ -650,7 +650,8 @@ export interface RunRecord<TOutput = unknown> {
    * .cache, the pnpm store and similar). The full set of changes is in the agent's workspace.
    */
   filesChanged: string[];
-  /** Every path the run changed, cache directories included. */
+  filesChangedSource?: "sandbox_writes";
+  /** Distinct sandbox paths written, including .git. Use the artifact's filesCount for Git changes. */
   filesChangedCount?: number;
   /** How many changed paths are in cache directories and so not listed in `filesChanged`. */
   filesChangedHidden?: number;
@@ -1026,6 +1027,7 @@ export interface SwarmItemRecord<TOutput = unknown> {
   diffStat?: SwarmItemDiffStat | null;
   skipped?: SwarmItemSkippedFile[];
   filesChanged: string[];
+  filesChangedSource?: "sandbox_writes";
   filesChangedCount?: number;
   filesChangedTruncated?: boolean;
   diff?: RepoDiffResult;

@@ -284,6 +284,7 @@ export interface SwarmItemRecord extends Partial<BoundedFilesChanged> {
   skipped?: SwarmItemSkippedFile[];
   diff?: RepoDiffResult | null;
   filesChanged: string[];
+  filesChangedSource?: "sandbox_writes";
   filesChangedCount?: number;
   filesChangedHidden?: number;
   filesChangedTruncated?: boolean;

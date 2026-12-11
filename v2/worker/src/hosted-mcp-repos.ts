@@ -479,6 +479,7 @@ export function registerReposSwarmsAgentTools(d: ReposSwarmsAgentToolDeps): void
               error: r.error ?? undefined,
               pendingInputsCount: (r.inputs ?? []).filter((i) => i.status === "pending").length,
               toolCallsCount: r.toolCalls?.length ?? 0,
+              filesChangedSource: "sandbox_writes",
               filesChangedCount: (r as { filesChangedCount?: number }).filesChangedCount ?? r.filesChanged?.length ?? 0,
             }),
           );

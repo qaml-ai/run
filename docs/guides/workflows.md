@@ -41,6 +41,8 @@ a host agent it manages:
 - **Without `repo`**: the account's `workflow-host` agent, with `builtins: []`: no bash and no VM, so a workflow of
   `wf.run` / `wf.map` workers boots no sandbox. A workflow that needs `wf.bash` names a `repo`, or runs on an agent of
   your own with `POST /v2/agents/:idOrKey/workflows`.
+- Without repo, camelrun.agent has no tools (no web or shell), even with a model override. For lookups use camelrun.run({ config: { builtins: ["web_fetch", "web_search"] } }, prompt).
+  Check `plan.warnings` in the validation response before starting the workflow.
 - The first workflow creates its host agent, which needs the `agent:admin` scope; later ones need only `agent:run`.
   camelRun never changes a host afterwards (not while another workflow runs on it, and never an agent you created under
   the same key): a request that would need another model, another credential, or an agent not set up as the host is

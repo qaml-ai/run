@@ -195,7 +195,7 @@ export function registerCodingTools(d: CodingToolDeps): void {
   const schemas = codingToolSchemas();
   d.register("delegate_task", "Delegate a coding task",
     `Hand a coding task on a GitHub repository to a cloud agent: default mode "pr" works on a new branch camelrun/<task>, follows repository conventions, runs its tests, commits, pushes and opens a pull request, and requires the repository's GitHub token stored by a person as a credential (PUT /v2/credentials/github-<owner>-<repo>, or github-<owner>, or github; never pass a token here). ` +
-    `Mode "patch" clones read-only (no token for public repos; optional read-only stored credential for private), commits locally with push/PR disabled, and returns { branch, head, base, summary, testsPassed } (no prUrl) for task_artifacts. ` +
+    `Mode "patch" clones read-only (no token for public repos; optional read-only stored credential for private), commits locally with push/PR disabled, and returns { branch, head, base, summary, testsPassed } (no prUrl) for task_artifacts. filesChangedCount counts distinct sandbox paths written, including .git. Use task_artifacts filesCount for the Git diff. ` +
     `Returns at once (or after waitSeconds, at most ${MAX_WAIT_SECONDS}) with taskId run:<agentKey>:<runId>; poll task_status { taskId, cursor } (or get_run) until done. Reuses one agent per repo+mode (coder-<owner>--<repo> or patch-<owner>--<repo>); budgetUsd caps spend (default ${DELEGATE_DEFAULT_BUDGET_USD}, at most ${DELEGATE_MAX_BUDGET_USD}). For steps or loops see run_workflow.`,
     schemas.delegateTask,
     WRITE_OPEN_ANN,
@@ -232,7 +232,7 @@ export function registerCodingTools(d: CodingToolDeps): void {
   d.register("task_artifacts", "Get a run's diff or patch",
     "The changes a finished run made in its agent's git working copy (the agent's githubRepos repository, or the one git clone under /workspace), for any run:<agentKey>:<runId> (send_message, start_agent or delegate_task). " +
     "kind \"diff\" (default): the unified diff of the commits since base plus uncommitted and untracked files (git apply). kind \"patch\": a git format-patch mbox of the commits since base (git am); with only uncommitted changes it says so, use diff. " +
-    `Returns filesChanged (status and path, at most 200, node_modules and package stores excluded and counted), base, baseCommit, head, and one page of at most maxBytes (default ${ARTIFACT_PAGE_BYTES}, at most ${ARTIFACT_MAX_PAGE_BYTES}); while truncated is true, call again with offset: nextOffset and append the pages in order. ` +
+    `Returns filesCount (Git diff paths) and filesChanged (status and path, at most 200, node_modules and package stores excluded and counted), base, baseCommit, head, and one page of at most maxBytes (default ${ARTIFACT_PAGE_BYTES}, at most ${ARTIFACT_MAX_PAGE_BYTES}); while truncated is true, call again with offset: nextOffset and append the pages in order. ` +
     "A delegate_task run defaults to its branch. An agent with no git working copy gets no_git_workspace: give it githubRepos. Runs one read-only git command in the agent's sandbox.",
     schemas.taskArtifacts,
     READ_ANN,
