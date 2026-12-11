@@ -1,10 +1,13 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -370,22 +373,130 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow()
 
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	outboxCh := make(chan []byte, 64)
+	sendFrame := func(frame []byte) error {
+		select {
+		case outboxCh <- frame:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	var sockID string
+	if s.WSHub != nil {
+		var unregister func()
+		sockID, unregister = s.WSHub.RegisterConnection(ag.ID, sendFrame)
+		defer func() {
+			unregister()
+			_, _ = s.Store.FailParkedWaitsBySocket(context.Background(), ag.ID, sockID, "Tool WebSocket closed before client answered", time.Now().UnixMilli())
+			if s.Runner != nil {
+				s.Runner.Wake()
+			}
+		}()
+	}
+
 	ch, unsub := s.Broker.Subscribe(ag.ID)
 	defer unsub()
 
-	ctx := conn.CloseRead(r.Context())
-	for {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close(websocket.StatusNormalClosure, "closed")
-			return
-		case ev := <-ch:
-			frame := events.FormatWSFrame(ev)
-			if err := conn.Write(ctx, websocket.MessageText, frame); err != nil {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
 				return
+			case frame := <-outboxCh:
+				if err := conn.Write(ctx, websocket.MessageText, frame); err != nil {
+					cancel()
+					return
+				}
+			case ev := <-ch:
+				frame := events.FormatWSFrame(ev)
+				if err := conn.Write(ctx, websocket.MessageText, frame); err != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	for {
+		_, data, rErr := conn.Read(ctx)
+		if rErr != nil {
+			cancel()
+			break
+		}
+		var msg struct {
+			Type   string          `json:"type"`
+			Tools  []string        `json:"tools"`
+			CallID string          `json:"callId"`
+			Result json.RawMessage `json:"result"`
+			Error  any             `json:"error"`
+		}
+		if json.Unmarshal(data, &msg) != nil {
+			continue
+		}
+		switch msg.Type {
+		case "register_tools":
+			if s.WSHub != nil && sockID != "" {
+				s.WSHub.RegisterTools(ag.ID, sockID, msg.Tools)
+			}
+			ack, _ := json.Marshal(map[string]any{
+				"type":  "tools_registered",
+				"tools": msg.Tools,
+			})
+			_ = sendFrame(ack)
+		case "tool_result":
+			if msg.CallID == "" {
+				continue
+			}
+			wait, gErr := s.Store.GetParkedWait(ctx, ag.ID, msg.CallID)
+			if gErr != nil || wait.Kind != "ws_tool" {
+				continue
+			}
+			if s.WSHub != nil && !s.WSHub.SocketOwnsTool(ag.ID, sockID, wait.ToolName) {
+				continue
+			}
+			now := time.Now().UnixMilli()
+			var sig model.ParkedSignalPayload
+			sig.At = now
+			if msg.Error != nil && msg.Error != false {
+				errStr, ok := msg.Error.(string)
+				if !ok {
+					b, _ := json.Marshal(msg.Error)
+					errStr = string(b)
+				}
+				if len(errStr) > 16000 {
+					errStr = errStr[:16000]
+				}
+				sig.OK = false
+				sig.Error = errStr
+			} else {
+				resRaw := msg.Result
+				if len(resRaw) == 0 {
+					resRaw = json.RawMessage("null")
+				}
+				if len(resRaw) > maxParkedResultBytes {
+					sig.OK = false
+					sig.Error = "Tool result is too large"
+				} else {
+					sig.OK = true
+					sig.Result = resRaw
+				}
+			}
+			outcome, _, _ := s.Store.DeliverParkedSignal(ctx, ag.ID, msg.CallID, wait.TenantID, wait.RunID, sig, now)
+			if outcome == "delivered" && s.Runner != nil {
+				s.Runner.Wake()
 			}
 		}
 	}
+	wg.Wait()
+	_ = conn.Close(websocket.StatusNormalClosure, "closed")
 }
 
 func (s *Server) handleListInputs(w http.ResponseWriter, r *http.Request) {
@@ -442,6 +553,17 @@ func (s *Server) handleRespondInput(w http.ResponseWriter, r *http.Request) {
 		Now:      now,
 	})
 	if err != nil {
+		var ae *apierr.Error
+		if errors.As(err, &ae) && ae.Code == "input_not_found" {
+			if handled, hStatus, hBody, hErr := s.respondParkedInput(r.Context(), ag, inputID, actor, body.Approved, body.Answer, body.Message, now); handled {
+				if hErr != nil {
+					writeStoreErr(w, hErr, "", "")
+					return
+				}
+				writeJSON(w, hStatus, hBody)
+				return
+			}
+		}
 		writeStoreErr(w, err, "", "")
 		return
 	}
@@ -582,4 +704,151 @@ func (s *Server) handleStatelessRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, rec)
+}
+
+func (s *Server) respondParkedInput(
+	ctx context.Context,
+	ag *model.AgentConfig,
+	inputID, actor string,
+	approved *bool,
+	answer any,
+	message string,
+	now int64,
+) (handled bool, status int, respBody any, err error) {
+	wait, gErr := s.Store.GetParkedWaitByInputID(ctx, ag.ID, inputID)
+	if gErr != nil || wait == nil {
+		return false, 0, nil, nil
+	}
+	if wait.State != "parked" && wait.State != "pending" {
+		return true, 0, nil, apierr.New("input_already_resolved", "Input is already resolved")
+	}
+	if wait.ExpiresAt > 0 && now > wait.ExpiresAt {
+		return true, 0, nil, apierr.New("input_expired", "Input has expired")
+	}
+
+	if wait.Kind == "human_input" {
+		isDenied := approved != nil && !*approved
+		var sig model.ParkedSignalPayload
+		sig.At = now
+		if isDenied {
+			sig.OK = false
+			sig.Error = "Human input declined"
+		} else {
+			payload := map[string]any{
+				"approved": approved,
+				"answer":   answer,
+				"message":  message,
+				"actor":    actor,
+				"at":       now,
+			}
+			b, _ := json.Marshal(payload)
+			sig.OK = true
+			sig.Result = b
+		}
+		_, _, dErr := s.Store.DeliverParkedSignal(ctx, ag.ID, wait.ID, ag.TenantID, "", sig, now)
+		if dErr != nil {
+			return true, 0, nil, dErr
+		}
+		if s.Runner != nil {
+			s.Runner.Wake()
+		}
+		return true, http.StatusOK, map[string]any{"ok": true, "inputId": inputID, "workflowId": wait.WorkflowID}, nil
+	}
+
+	if wait.Kind == "mcp_task" && s.MCP != nil {
+		var detail struct {
+			McpTask struct {
+				ServerName      string `json:"serverName"`
+				ServerURL       string `json:"serverUrl"`
+				RemoteName      string `json:"remoteName"`
+				TaskID          string `json:"taskId"`
+				SessionID       string `json:"sessionId"`
+				PollIntervalMs  int64  `json:"pollIntervalMs"`
+				PendingInputKey string `json:"pendingInputKey"`
+			} `json:"mcpTask"`
+		}
+		_ = json.Unmarshal(wait.Detail, &detail)
+		var spec model.McpServerSpec
+		for _, srv := range ag.MCPServers {
+			if srv.Name == detail.McpTask.ServerName {
+				spec = srv
+				break
+			}
+		}
+		if spec.URL == "" {
+			spec = model.McpServerSpec{Name: detail.McpTask.ServerName, URL: detail.McpTask.ServerURL}
+		}
+
+		action := "accept"
+		if approved != nil && !*approved {
+			action = "decline"
+		}
+		var content any
+		if answer != nil {
+			content = answer
+		} else if message != "" {
+			content = map[string]any{"message": message}
+		}
+		tr, uErr := s.MCP.UpdateTask(ctx, ag, spec, detail.McpTask.SessionID, detail.McpTask.TaskID, detail.McpTask.PendingInputKey, action, content)
+		if uErr != nil {
+			return true, 0, nil, uErr
+		}
+
+		if tr.Status == "completed" {
+			resJSON, _ := json.Marshal(tr.ResultText)
+			_, _, _ = s.Store.DeliverParkedSignal(ctx, ag.ID, wait.ID, ag.TenantID, wait.RunID, model.ParkedSignalPayload{
+				OK:     !tr.IsError,
+				Result: resJSON,
+				Error:  tr.ErrorMessage,
+				At:     now,
+			}, now)
+			if s.Runner != nil {
+				s.Runner.Wake()
+			}
+			return true, http.StatusOK, map[string]any{"ok": true, "inputId": inputID, "status": "completed"}, nil
+		}
+
+		// Update wait back to working and schedule immediate poll!
+		updatedDetail, _ := json.Marshal(map[string]any{
+			"source": "mcp_task",
+			"mcpTask": map[string]any{
+				"serverName":     spec.Name,
+				"serverUrl":      spec.URL,
+				"remoteName":     detail.McpTask.RemoteName,
+				"taskId":         tr.TaskID,
+				"sessionId":      tr.SessionID,
+				"status":         "working",
+				"pollIntervalMs": detail.McpTask.PollIntervalMs,
+			},
+		})
+		_, _ = s.Store.UpdateParkedWait(ctx, ag.ID, wait.ID, func(w *model.ParkedWait) error {
+			w.InputID = ""
+			w.Detail = updatedDetail
+			w.UpdatedAt = now
+			return nil
+		})
+		pollPayload, _ := json.Marshal(map[string]any{"agentId": ag.ID, "waitId": wait.ID})
+		_ = s.Store.CompleteJob(ctx, "park_"+wait.ID, now)
+		_ = s.Store.EnqueueJob(ctx, model.DurableJob{
+			ID:          "park_" + wait.ID,
+			Kind:        "mcp_task_poll",
+			JobKey:      "mcp_task_poll:" + wait.ID,
+			PayloadJSON: pollPayload,
+			State:       "pending",
+			RunAt:       now + 10,
+			MaxAttempts: 10,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		})
+		if s.Runner != nil {
+			s.Runner.Wake()
+		}
+		if wait.RunID != "" {
+			if runRec, gErr := s.Store.GetRun(ctx, ag.ID, wait.RunID); gErr == nil {
+				return true, http.StatusOK, runRec, nil
+			}
+		}
+		return true, http.StatusOK, map[string]any{"ok": true, "inputId": inputID, "status": tr.Status}, nil
+	}
+	return false, 0, nil, nil
 }

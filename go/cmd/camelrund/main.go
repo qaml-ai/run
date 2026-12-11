@@ -81,11 +81,10 @@ func main() {
 		Cfg:    cfg,
 	}
 	runner := engine.NewRunner(eng, cfg.WorkerID, cfg.WorkerPollInterval)
+	srv := api.NewServer(cfg, st, blobs, vault, llmClient, tools, broker, eng, runner)
 	if cfg.WorkerEnabled {
 		runner.Start(ctx)
 	}
-
-	srv := api.NewServer(cfg, st, blobs, vault, llmClient, tools, broker, eng, runner)
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
