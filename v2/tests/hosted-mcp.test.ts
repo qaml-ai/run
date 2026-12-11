@@ -9,48 +9,7 @@ import { unstable_startWorker } from "wrangler";
 import ingressWorker from "../ingress/index.ts";
 import { CamelRun } from "../sdk/src/index.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
-
-const MCP_ACCEPT = "application/json, text/event-stream";
-
-function parseSseJsonMessages(raw: string): Array<Record<string, any>> {
-  const out: Array<Record<string, any>> = [];
-  for (const block of raw.split(/\r?\n\r?\n/)) {
-    const dataLines = block
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trim());
-    if (!dataLines.length) continue;
-    const payload = dataLines.join("\n");
-    if (!payload) continue;
-    try {
-      out.push(JSON.parse(payload));
-    } catch {
-      // Ignore non-JSON SSE comments/data
-    }
-  }
-  return out;
-}
-
-async function readMcpResponse(res: {
-  headers: { get(name: string): string | null };
-  text(): Promise<string>;
-}): Promise<{
-  contentType: string;
-  messages: Array<Record<string, any>>;
-  resultMsg?: Record<string, any>;
-}> {
-  const contentType = res.headers.get("content-type") ?? "";
-  const raw = await res.text();
-  if (contentType.includes("text/event-stream")) {
-    const messages = parseSseJsonMessages(raw);
-    const resultMsg = messages.find((m) => "result" in m || "error" in m);
-    return { contentType, messages, resultMsg };
-  }
-  const parsed = raw ? JSON.parse(raw) : undefined;
-  const messages = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
-  const resultMsg = messages.find((m) => "result" in m || "error" in m);
-  return { contentType, messages, resultMsg };
-}
+import { MCP_ACCEPT, parseSseJsonMessages, readMcpResponse } from "./helpers/mcp-client.ts";
 
 test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp) end-to-end", async (t) => {
   // 1. Mock OpenAI-compatible LLM server (supports BOTH OpenAI Responses API `/v1/responses` AND Chat Completions `/v1/chat/completions`, plus normal replies, SLOW_TURN, and ask_human tool calls)

@@ -22,6 +22,7 @@ import { fanOutSwarmInput } from "../worker/src/lib/fan-out.ts";
 import { boundJsonReply, MCP_REPOS_DEFAULT_MAX_BYTES } from "../worker/src/lib/mcp-repos-bound.ts";
 import { ApiError } from "../worker/src/types.ts";
 import { withOpsMcp } from "./helpers/ops-mcp.ts";
+import { createMcpClient, MCP_ACCEPT, pkceS256 } from "./helpers/mcp-client.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
@@ -29,47 +30,9 @@ const ADMIN_SECRET = "test-admin-secret-mcp-repos";
 const VAULT_SECRET = "test-vault-secret-mcp-repos-32bytes!";
 const CONSOLE_SESSION_SECRET = "test-console-secret-mcp-repos";
 const ORIGIN = "https://run.camelai.com";
-const MCP_ACCEPT = "application/json, text/event-stream";
-
-function pkceS256(verifier: string): string {
-  return createHash("sha256").update(verifier).digest("base64url");
-}
 
 function blobHashHex(bytes: Uint8Array): string {
   return createHash("sha256").update(`blob ${bytes.byteLength}\0`).update(bytes).digest("hex");
-}
-
-function parseSseJsonMessages(raw: string): Array<Record<string, any>> {
-  const out: Array<Record<string, any>> = [];
-  for (const block of raw.split(/\r?\n\r?\n/)) {
-    const dataLines = block
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trim());
-    if (!dataLines.length) continue;
-    const payload = dataLines.join("\n");
-    if (!payload) continue;
-    try {
-      out.push(JSON.parse(payload));
-    } catch {
-      // Ignore non-JSON SSE lines
-    }
-  }
-  return out;
-}
-
-async function readMcpJson(res: {
-  headers: { get(name: string): string | null };
-  text(): Promise<string>;
-}): Promise<Record<string, any> | undefined> {
-  const ct = res.headers.get("content-type") ?? "";
-  const raw = await res.text();
-  if (ct.includes("text/event-stream")) {
-    return parseSseJsonMessages(raw).find((m) => "result" in m || "error" in m);
-  }
-  const parsed = raw ? JSON.parse(raw) : undefined;
-  const arr = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
-  return arr.find((m) => "result" in m || "error" in m);
 }
 
 describe("mcp-repos pure unit helpers", () => {
@@ -293,31 +256,21 @@ test("Hosted MCP repos, swarms, agent maintenance, param fixes, and answer_input
   const oauthToken = ((await tokenRes.json()) as { access_token: string }).access_token;
   assert.match(oauthToken, /^aro_/);
 
-  let rpcId = 1;
-  async function rpc(method: string, params: Record<string, unknown>, bearer = tenant.apiKey) {
-    const res = await worker.fetch(`${ORIGIN}/v2/mcp`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${bearer}`,
-        "Content-Type": "application/json",
-        Accept: MCP_ACCEPT,
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: rpcId++, method, params }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    assert.equal(res.status, 200, `${method} returned HTTP ${res.status}`);
-    return (await readMcpJson(res))!;
-  }
-
-  async function callTool(name: string, args: Record<string, unknown>, bearer = tenant.apiKey) {
-    const msg = await rpc("tools/call", { name, arguments: args }, bearer);
-    const text = msg.result?.content?.[0]?.text ?? JSON.stringify(msg.error ?? msg);
-    let json: Record<string, any> = {};
-    try {
-      json = JSON.parse(text);
-    } catch {}
-    return { isError: Boolean(msg.result?.isError || msg.error), text, json };
-  }
+  const { rpc, call: callTool } = createMcpClient({
+    send: (init) =>
+      worker.fetch(`${ORIGIN}/v2/mcp`, {
+        method: "POST",
+        headers: {
+          Authorization: init.headers.authorization,
+          "Content-Type": "application/json",
+          Accept: MCP_ACCEPT,
+        },
+        body: init.body,
+        signal: AbortSignal.timeout(20_000),
+      }),
+    defaultBearer: tenant.apiKey,
+    assertOkStatus: true,
+  });
 
   async function api(method: string, path: string, body?: unknown, bearer = tenant.apiKey) {
     const res = await worker.fetch(`${ORIGIN}${path}`, {

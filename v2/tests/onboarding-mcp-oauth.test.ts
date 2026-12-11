@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  AGENTS_ORIGIN, approveConsent, browse, callTool, cookieJar, MCP_CLIENTS, mcpPost, ORIGIN, pkce, readMcp,
+  AGENTS_ORIGIN, approveConsent, callTool, cookieJar, MCP_CLIENTS, mcpPost, ORIGIN, pkce, readMcp,
   signUpWithProvider, startOnboardingStack, tokenRequest, type IdpIdentity, type Stack,
 } from "./helpers/onboarding.ts";
 

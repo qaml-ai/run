@@ -20,6 +20,7 @@ import { SLACK_BOT_SCOPES } from "../worker/src/channels/adapters/slack.ts";
 import { boundJsonReply, MAX_INTEGRATIONS_REPLY_BYTES } from "../worker/src/hosted-mcp-integrations.ts";
 import { CamelRun } from "../sdk/src/index.ts";
 import { waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { createMcpClient } from "./helpers/mcp-client.ts";
 
 const ADMIN = "test-admin-secret-mcp-integrations";
 const VAULT = "test-vault-secret-32-bytes-minimum!!";
@@ -117,7 +118,6 @@ describe("Hosted MCP channels & webhooks (hosted-mcp-integrations.ts)", { timeou
   let oauthAdminToken: string;
   let oauthMemberToken: string;
   let scopedNoAdminKey: string;
-  let rpcId = 1;
 
   const allTexts: string[] = [];
   const mcpTexts: string[] = [];
@@ -141,32 +141,14 @@ describe("Hosted MCP channels & webhooks (hosted-mcp-integrations.ts)", { timeou
     return { status: res.status, json, text };
   }
 
-  async function rpc(method: string, params: Record<string, unknown>, auth = tenantA.apiKey) {
-    const res = await fetch(`${base}/v2/mcp`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${auth}`,
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: rpcId++, method, params }),
-    });
-    const raw = await res.text();
-    allTexts.push(raw);
-    mcpTexts.push(raw);
-    const line = raw.includes("data:")
-      ? raw.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)).find((l) => l.includes('"result"') || l.includes('"error"')) ?? "{}"
-      : raw;
-    return JSON.parse(line) as Record<string, any>;
-  }
-
-  async function call(name: string, args: Record<string, unknown>, auth = tenantA.apiKey) {
-    const msg = await rpc("tools/call", { name, arguments: args }, auth);
-    const text = msg.result?.content?.[0]?.text ?? JSON.stringify(msg.error ?? msg);
-    let json: Record<string, any> = {};
-    try { json = JSON.parse(text); } catch {}
-    return { isError: Boolean(msg.result?.isError) || Boolean(msg.error), text, json };
-  }
+  const { rpc, call } = createMcpClient({
+    send: (init) => fetch(`${base}/v2/mcp`, { method: "POST", ...init }),
+    defaultBearer: () => tenantA.apiKey,
+    onRawText: (raw) => {
+      allTexts.push(raw);
+      mcpTexts.push(raw);
+    },
+  });
 
   before(async () => {
     const readBody = async (req: IncomingMessage) => {

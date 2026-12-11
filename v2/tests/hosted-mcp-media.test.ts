@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { boundMediaJsonReply, MAX_MEDIA_REPLY_BYTES } from "../worker/src/lib/media-mcp-reply.ts";
+import { MCP_ACCEPT, parseMcpToolResult, parseSseOrJson } from "./helpers/mcp-client.ts";
 
 const PNG_1X1_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -240,23 +241,18 @@ describe("Hosted MCP voice calls, media, presets, and stateless utilities", () =
         headers: {
           authorization: `Bearer ${authToken}`,
           "content-type": "application/json",
-          accept: "application/json, text/event-stream",
+          accept: MCP_ACCEPT,
         },
         body: JSON.stringify({ jsonrpc: "2.0", id: rpcId++, method, params }),
       });
       const text = await res.text();
-      return { status: res.status, json: text ? JSON.parse(text) as Record<string, any> : {} };
+      return { status: res.status, json: parseSseOrJson(text) };
     }
 
     async function call(name: string, args: Record<string, unknown>, authToken = funded.apiKey) {
       const res = await rpc("tools/call", { name, arguments: args }, authToken);
       assert.equal(res.status, 200, `${name} HTTP ${res.status}: ${JSON.stringify(res.json)}`);
-      const text = res.json.result?.content?.[0]?.text ?? JSON.stringify(res.json.error ?? res.json);
-      let json: Record<string, any> = {};
-      try {
-        json = JSON.parse(text) as Record<string, any>;
-      } catch {}
-      return { isError: Boolean(res.json.result?.isError) || Boolean(res.json.error), text, json };
+      return parseMcpToolResult(res.json);
     }
 
     async function mintKey(name: string, scopes: string[], ownerKey = funded.apiKey): Promise<string> {
