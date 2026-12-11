@@ -164,6 +164,7 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
     return mine[0]!.event;
   }
 
+  describe("concurrent tool usage cases", { concurrency: 5 }, () => {
   it("sends one search event per answered search: platform, fallback and the tenant's own key (BYOK)", async () => {
     await camel.settings.update({ defaultModel: "mock/account" });
     const agent = await camel.agents.upsert("searcher", {
@@ -206,7 +207,7 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
     }
     // `*` gets the model events as before; neither it nor the usage.recorded endpoint gets the tool event.
     await eventsOf(run.id, "response", 1, "/hook-all");
-    assert.deepEqual(deliveries.filter((d) => d.path !== "/hook-tool" && d.event.type === TOOL_EVENT), []);
+    assert.deepEqual(deliveries.filter((d) => (d.path === "/hook-usage" || d.path === "/hook-all") && d.event.type === TOOL_EVENT), []);
     assert.ok(deliveries.filter((d) => d.path === "/hook-tool").every((d) => d.event.type === TOOL_EVENT), "the opt-in endpoint gets only its type");
 
     // A fallback answered: the event names it and what failed first.
@@ -481,6 +482,7 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
       await other.close();
       await served.close();
     }
+  });
   });
 
   it("sends no tool usage event for a run without an actor, as for model responses", async () => {

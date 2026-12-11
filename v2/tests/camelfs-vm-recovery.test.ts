@@ -186,6 +186,16 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
       }],
   ]));
 
+
+  async function testPost<T>(path: string, body: unknown): Promise<T> {
+    const res = await fetch(`${workerUrl}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const json = (await res.json()) as T & { error?: { code?: string; message?: string } };
+    assert.equal(res.status, 200, `${path}: ${JSON.stringify(json.error ?? json).slice(0, 400)}`);
+    return json;
+  }
+
+
+  describe("independent lineage recovery cases", { concurrency: 4 }, () => {
   it("keeps a running command alive past the idle timeout, reaps the idle VM with its late changes, and boots a fresh shell next", async () => {
     const { apiKey } = await CamelRun.createTenant({
       baseUrl: workerUrl,
@@ -257,62 +267,6 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     vms = await adminVms(repo.lineage);
     assert.equal(vms.filter((v) => v.state === "running").length, 1);
     assert.notEqual(vms.find((v) => v.state === "running")?.vmId, firstVmId);
-
-    await camel.close();
-  });
-
-  it("marks the VM lost after a container restart: reads fall back to the committed tree and bash boots fresh instead of staying dead", async () => {
-    const { apiKey } = await CamelRun.createTenant({
-      baseUrl: workerUrl,
-      adminKey: ADMIN_SECRET,
-      name: "cf-vm-lost-tenant",
-      initialCreditsUsd: 50,
-    });
-    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
-    const repo = await camel.repos.create({ name: "lost-repo" });
-    const coder = await camel.agents.upsert("cf-lost", {
-      model: "mock/default",
-      repoId: repo.repoId,
-      builtins: ["files", "bash"],
-    });
-
-    const r1 = await coder.run(
-      `Before [CALL:bash {"command":"mkdir -p src && cd src && export MARK=before && echo x > before.txt && echo ok"}]`,
-    );
-    assert.equal(r1.status, "completed");
-    assert.match(r1.text, /ok/);
-    let vms = await adminVms(repo.lineage);
-    const deadVmId = vms.find((v) => v.state === "running")?.vmId;
-    assert.ok(deadVmId, `expected a running vm: ${JSON.stringify(vms)}`);
-
-    // The container restarts: the new daemon has no sessions, so this vmId now answers 410 vm_lost.
-    await containers.restartAll();
-
-    // A repo read while the row still says "running" takes the live path, gets vm_lost, marks the
-    // VM lost and serves the committed tree. Before the fix this threw 410.
-    assert.equal((await camel.repos.read(repo.repoId, { path: "src/before.txt" })).content, "x\n");
-    vms = await adminVms(repo.lineage);
-    assert.equal(vms.find((v) => v.vmId === deadVmId)?.state, "lost");
-
-    // bash: the agent still holds the dead vmId in its session; exec gets 410 vm_lost, the lineage
-    // boots a fresh VM from the committed head, and the command runs there. Before the fix
-    // bootOrReuseVm handed the dead vmId back forever and every bash call failed.
-    const r2 = await coder.run(`After [CALL:bash {"command":"pwd && echo MARK=[$MARK] && cat src/before.txt"}]`);
-    assert.equal(r2.status, "completed");
-    assert.doesNotMatch(r2.text, /vm session not found|spawn_error/);
-    assert.match(r2.text, /\/workspace\n/);
-    assert.match(r2.text, /MARK=\[\]/);
-    assert.match(r2.text, /x\n/);
-
-    vms = await adminVms(repo.lineage);
-    const running = vms.filter((v) => v.state === "running");
-    assert.equal(running.length, 1);
-    assert.notEqual(running[0].vmId, deadVmId);
-    assert.equal(vms.filter((v) => v.state === "lost").length, 1);
-
-    // And the new VM keeps working as a warm shell.
-    const r3 = await coder.run(`Warm [CALL:bash {"command":"cd src && export Z=1 && echo z=$Z"}]`);
-    assert.match(r3.text, /z=1/);
 
     await camel.close();
   });
@@ -438,13 +392,6 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
 
     await camel.close();
   });
-
-  async function testPost<T>(path: string, body: unknown): Promise<T> {
-    const res = await fetch(`${workerUrl}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    const json = (await res.json()) as T & { error?: { code?: string; message?: string } };
-    assert.equal(res.status, 200, `${path}: ${JSON.stringify(json.error ?? json).slice(0, 400)}`);
-    return json;
-  }
 
   it("checkpoints a 7 MiB artifact with full output on both streams: one charge, a receipt that replays, and the bytes survive the reaper", async () => {
     const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "cf-vm-artifact-tenant", initialCreditsUsd: 50 });
@@ -585,6 +532,63 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     const vms2 = await adminVms(repo2.lineage);
     assert.equal(vms2.filter((v) => v.state === "running").length, 1);
     assert.equal((await camel.repos.read(repo2.repoId, { path: "marker2.txt" })).content, "repo2\n");
+
+    await camel.close();
+  });
+  });
+
+  it("marks the VM lost after a container restart: reads fall back to the committed tree and bash boots fresh instead of staying dead", async () => {
+    const { apiKey } = await CamelRun.createTenant({
+      baseUrl: workerUrl,
+      adminKey: ADMIN_SECRET,
+      name: "cf-vm-lost-tenant",
+      initialCreditsUsd: 50,
+    });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    const repo = await camel.repos.create({ name: "lost-repo" });
+    const coder = await camel.agents.upsert("cf-lost", {
+      model: "mock/default",
+      repoId: repo.repoId,
+      builtins: ["files", "bash"],
+    });
+
+    const r1 = await coder.run(
+      `Before [CALL:bash {"command":"mkdir -p src && cd src && export MARK=before && echo x > before.txt && echo ok"}]`,
+    );
+    assert.equal(r1.status, "completed");
+    assert.match(r1.text, /ok/);
+    let vms = await adminVms(repo.lineage);
+    const deadVmId = vms.find((v) => v.state === "running")?.vmId;
+    assert.ok(deadVmId, `expected a running vm: ${JSON.stringify(vms)}`);
+
+    // The container restarts: the new daemon has no sessions, so this vmId now answers 410 vm_lost.
+    await containers.restartAll();
+
+    // A repo read while the row still says "running" takes the live path, gets vm_lost, marks the
+    // VM lost and serves the committed tree. Before the fix this threw 410.
+    assert.equal((await camel.repos.read(repo.repoId, { path: "src/before.txt" })).content, "x\n");
+    vms = await adminVms(repo.lineage);
+    assert.equal(vms.find((v) => v.vmId === deadVmId)?.state, "lost");
+
+    // bash: the agent still holds the dead vmId in its session; exec gets 410 vm_lost, the lineage
+    // boots a fresh VM from the committed head, and the command runs there. Before the fix
+    // bootOrReuseVm handed the dead vmId back forever and every bash call failed.
+    const r2 = await coder.run(`After [CALL:bash {"command":"pwd && echo MARK=[$MARK] && cat src/before.txt"}]`);
+    assert.equal(r2.status, "completed");
+    assert.doesNotMatch(r2.text, /vm session not found|spawn_error/);
+    assert.match(r2.text, /\/workspace\n/);
+    assert.match(r2.text, /MARK=\[\]/);
+    assert.match(r2.text, /x\n/);
+
+    vms = await adminVms(repo.lineage);
+    const running = vms.filter((v) => v.state === "running");
+    assert.equal(running.length, 1);
+    assert.notEqual(running[0].vmId, deadVmId);
+    assert.equal(vms.filter((v) => v.state === "lost").length, 1);
+
+    // And the new VM keeps working as a warm shell.
+    const r3 = await coder.run(`Warm [CALL:bash {"command":"cd src && export Z=1 && echo z=$Z"}]`);
+    assert.match(r3.text, /z=1/);
 
     await camel.close();
   });
