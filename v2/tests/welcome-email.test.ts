@@ -12,7 +12,7 @@ import {
 import { deliverAccountEmail, queueWelcomeEmail, sendWelcomeEmail, welcomeEmailEnabled } from "../worker/src/account-email/send.ts";
 import { memoryOutbox } from "../worker/src/email/outbox.ts";
 import {
-  renderWelcomeEmail, WELCOME_EMAIL_LINKS, WELCOME_EMAIL_REPLY_TO,
+  renderWelcomeEmail, WELCOME_EMAIL_FROM, WELCOME_EMAIL_LINKS, WELCOME_EMAIL_REPLY_TO,
   WELCOME_EMAIL_SUBJECT, WELCOME_EMAIL_TAG, welcomeEmailMessage,
 } from "../worker/src/email/templates/welcome.ts";
 import { DeadlineError } from "../worker/src/lib/reliable.ts";
@@ -33,6 +33,7 @@ const EXPECTED_TEXT = [
 test("welcome email constants and rendering match Miguel's approved copy", () => {
   assert.equal(WELCOME_EMAIL_TAG, "welcome");
   assert.equal(WELCOME_EMAIL_SUBJECT, "Welcome to camelRun");
+  assert.deepEqual(WELCOME_EMAIL_FROM, { name: "Miguel Salinas", email: "miguel@mail.camelai.com" });
   assert.equal(WELCOME_EMAIL_REPLY_TO, "miguel@camelai.com");
   assert.deepEqual(WELCOME_EMAIL_LINKS, {
     docs: "https://run.camelai.com/docs",
@@ -54,6 +55,7 @@ test("welcome email constants and rendering match Miguel's approved copy", () =>
   const msg = welcomeEmailMessage("new.user@example.com");
   assert.equal(msg.to, "new.user@example.com");
   assert.equal(msg.tag, "welcome");
+  assert.deepEqual(msg.from, WELCOME_EMAIL_FROM);
   assert.equal(msg.replyTo, "miguel@camelai.com");
   assert.equal(msg.subject, "Welcome to camelRun");
   assert.equal(msg.text, EXPECTED_TEXT);
@@ -143,8 +145,14 @@ test("welcome email helper gates on WELCOME_EMAIL_ENABLED, configuration, daily 
   assert.equal(logs.some(line => line.includes("secret-person@example.com")), false, "must never log email addresses");
 });
 
-type OutboxMail = { to: string; subject: string; text: string; html: string; replyTo?: string; fromName?: string; tag: string };
-type Session = { email: string; apiKey: string; tenantId: string; accountId?: string; created?: boolean; v1Migrated?: boolean };
+type OutboxMail = {
+  from?: { name?: string; email: string } | string;
+  to: string; subject: string; text: string; html: string; replyTo?: string; fromName?: string; tag: string;
+};
+type Session = {
+  email: string; apiKey: string; tenantId: string; accountId?: string;
+  created?: boolean; v1Migrated?: boolean; joinedTeamId?: string;
+};
 
 test("welcome email makes a single provider attempt when EMAIL.send records acceptance then times out", async t => {
   const logs: string[] = [];
@@ -294,6 +302,7 @@ test("welcome email lifecycle in workerd (OAuth, password verify/reset, invites,
   };
   const me = (apiKey: string) => worker.fetch(origin + "/v2/me", { headers: { Authorization: "Bearer " + apiKey } });
   const assertWelcomeShape = (msg: OutboxMail, to: string) => {
+    assert.deepEqual(msg.from, WELCOME_EMAIL_FROM);
     assert.equal(msg.to, to);
     assert.equal(msg.tag, "welcome");
     assert.equal(msg.subject, "Welcome to camelRun");
@@ -342,6 +351,8 @@ test("welcome email lifecycle in workerd (OAuth, password verify/reset, invites,
       triggers: 0,
       providerKeys: [],
     };
+    const v1InvitedTenant = "v1-invited-returning";
+    const v1InvitedEmail = "v1-invited@example.com";
     const index: V1ExportIndex = {
       version: 1,
       exportedAt: 1,
@@ -349,9 +360,12 @@ test("welcome email lifecycle in workerd (OAuth, password verify/reset, invites,
       keys: {
         "google:g-v1-returning": [v1Tenant],
         [`email:${returningEmail}`]: [v1Tenant],
+        "google:g-v1-invited": [v1InvitedTenant],
+        [`email:${v1InvitedEmail}`]: [v1InvitedTenant],
       },
       tenants: {
         [v1Tenant]: { status: "eligible", paidUsd: 5, freeUsd: 0 },
+        [v1InvitedTenant]: { status: "eligible", paidUsd: 5, freeUsd: 0 },
       },
     };
     await putR2(`ops/v1-export/${v1Tenant}.json`, record);
@@ -372,6 +386,43 @@ test("welcome email lifecycle in workerd (OAuth, password verify/reset, invites,
     assert.equal(fresh.created, true);
     assert.equal(fresh.v1Migrated, undefined);
     assert.equal((await welcomesFor(unmatchedEmail)).length, 1);
+
+    // Returning v1 identity joining via team invite skips welcome; unmatched invited signup still gets one; index lookup failure skips welcome without failing signup.
+    const v1TeamInviter = await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-v1-team-inviter", email: "v1-team-inviter@example.com", emailVerified: true,
+    }, teams));
+    const freshInvitedEmail = "fresh-invited-v1-on@example.com";
+    const indexFailInvitedEmail = "index-fail-invited@example.com";
+    const v1Invites = await ok<{ invites: { url: string }[] }>(worker.fetch(origin + "/v2/team/invites", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + v1TeamInviter.apiKey, "Content-Type": "application/json", ...teams },
+      body: JSON.stringify({ emails: [v1InvitedEmail, freshInvitedEmail, indexFailInvitedEmail], role: "member" }),
+    }));
+    const tokenOf = (i: number) => new URL(v1Invites.invites[i]!.url).pathname.split("/").pop()!;
+
+    const invitedV1 = await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-v1-invited", email: v1InvitedEmail, emailVerified: true, teamInvite: tokenOf(0),
+    }, { ...teams, "x-test-v1-migration": "claim" }));
+    assert.equal(invitedV1.created, true);
+    assert.equal(invitedV1.joinedTeamId, v1TeamInviter.tenantId);
+    assert.equal((await me(invitedV1.apiKey)).status, 200);
+    assert.equal((await welcomesFor(v1InvitedEmail)).length, 0);
+
+    const invitedFresh = await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-v1-invited-new", email: freshInvitedEmail, emailVerified: true, teamInvite: tokenOf(1),
+    }, { ...teams, "x-test-v1-migration": "claim" }));
+    assert.equal(invitedFresh.created, true);
+    assert.equal(invitedFresh.joinedTeamId, v1TeamInviter.tenantId);
+    assert.equal((await welcomesFor(freshInvitedEmail)).length, 1);
+    assertWelcomeShape((await welcomesFor(freshInvitedEmail))[0]!, freshInvitedEmail);
+
+    const invitedIndexFail = await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-v1-index-fail", email: indexFailInvitedEmail, emailVerified: true, teamInvite: tokenOf(2),
+    }, { ...teams, "x-test-v1-migration": "claim", "x-test-v1-index-fail": "1" }));
+    assert.equal(invitedIndexFail.created, true);
+    assert.equal(invitedIndexFail.joinedTeamId, v1TeamInviter.tenantId);
+    assert.equal((await me(invitedIndexFail.apiKey)).status, 200);
+    assert.equal((await welcomesFor(indexFailInvitedEmail)).length, 0);
   });
 
   await t.test("(a)+(b) OAuth first-time signup sends once and repeat logins do not send again", async () => {
@@ -486,9 +537,12 @@ test("welcome email lifecycle in workerd (OAuth, password verify/reset, invites,
     assert.equal(unbound.status, "sign_in_required");
     assert.equal((await welcomesFor(pwEmail)).length, 0);
 
-    // Bound verify sends welcome once.
+    // Bound verify sends welcome once; verification email in the same run keeps EMAIL_FROM while welcome uses Miguel's From.
     const verified = await ok<{ status: string }>(route("verify", { token: verifyToken, signupAccountId: signed.signupAccountId }));
     assert.equal(verified.status, "verified");
+    const pwVerifyOutbox = (await outbox()).filter(m => m.to === pwEmail && m.tag === "account_verify");
+    assert.equal(pwVerifyOutbox.length, 1);
+    assert.deepEqual(pwVerifyOutbox[0]!.from, { name: "camelRun", email: "no-reply@mail.camelai.com" });
     assert.equal((await welcomesFor(pwEmail)).length, 1);
     assertWelcomeShape((await welcomesFor(pwEmail))[0]!, pwEmail);
 
@@ -629,7 +683,7 @@ test("onboarding: full ingress stack sends one welcome email for new Google and 
   const box1 = await waitForMailbox(stack, m => m.pending === 0 && m.messages.some(msg => msg.to === googleEmail));
   const googleMsgs = box1.messages.filter(m => m.to === googleEmail);
   assert.equal(googleMsgs.length, 1);
-  assert.deepEqual(googleMsgs[0]!.from, { name: "camelRun", email: "no-reply@mail.camelai.com" });
+  assert.deepEqual(googleMsgs[0]!.from, WELCOME_EMAIL_FROM);
   assert.equal(googleMsgs[0]!.subject, "Welcome to camelRun");
   assert.equal(googleMsgs[0]!.replyTo, "miguel@camelai.com");
   assert.equal(googleMsgs[0]!.text, EXPECTED_TEXT);
@@ -650,6 +704,7 @@ test("onboarding: full ingress stack sends one welcome email for new Google and 
   const box3 = await waitForMailbox(stack, m => m.pending === 0 && m.messages.some(msg => msg.to === pwEmail));
   const beforeVerify = box3.messages.filter(m => m.to === pwEmail);
   assert.equal(beforeVerify.length, 1);
+  assert.deepEqual(beforeVerify[0]!.from, { name: "camelRun", email: "no-reply@mail.camelai.com" });
   assert.equal(beforeVerify[0]!.subject, "Verify your email for camelRun");
   const verifyHref = beforeVerify[0]!.text.match(/https:\/\/[^\s]+\/console\/verify-email\/[^\s]+/)?.[0];
   assert.ok(verifyHref);
@@ -661,6 +716,7 @@ test("onboarding: full ingress stack sends one welcome email for new Google and 
     m.pending === 0 && m.messages.filter(msg => msg.to === pwEmail && msg.subject === "Welcome to camelRun").length === 1);
   const afterVerify = box4.messages.filter(m => m.to === pwEmail);
   assert.equal(afterVerify.length, 2);
+  assert.deepEqual(afterVerify[1]!.from, WELCOME_EMAIL_FROM);
   assert.equal(afterVerify[1]!.replyTo, "miguel@camelai.com");
   assert.equal(afterVerify[1]!.text, EXPECTED_TEXT);
   assert.equal(stack.unexpectedOutbound.length, 0);

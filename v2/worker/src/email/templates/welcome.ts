@@ -6,6 +6,7 @@ import { escapeHtml, type RenderedEmail } from "./layout.ts";
 
 export const WELCOME_EMAIL_TAG = "welcome";
 export const WELCOME_EMAIL_SUBJECT = "Welcome to camelRun";
+export const WELCOME_EMAIL_FROM = { name: "Miguel Salinas", email: "miguel@mail.camelai.com" } as const;
 export const WELCOME_EMAIL_REPLY_TO = "miguel@camelai.com";
 export const WELCOME_EMAIL_LINKS = {
   docs: "https://run.camelai.com/docs",
@@ -44,6 +45,7 @@ export function welcomeEmailMessage(to: string): EmailMessage {
   return {
     to,
     tag: WELCOME_EMAIL_TAG,
+    from: WELCOME_EMAIL_FROM,
     replyTo: WELCOME_EMAIL_REPLY_TO,
     ...renderWelcomeEmail(),
   };

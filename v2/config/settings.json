@@ -2605,7 +2605,7 @@
       "feature": "product email",
       "default": "false",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#product-email",
-      "note": "true sends camelAI's hosted welcome email once per newly verified user; leave unset when self-hosting",
+      "note": "true sends camelAI's hosted welcome email once per newly verified user (from miguel@mail.camelai.com, allowed on EMAIL); leave unset when self-hosting",
       "production": {
         "api": {
           "source": "config"

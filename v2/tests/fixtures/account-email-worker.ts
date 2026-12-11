@@ -155,6 +155,9 @@ export default {
     if (request.headers.get("x-test-welcome") === "1") vars.WELCOME_EMAIL_ENABLED = "true";
     else if (request.headers.get("x-test-welcome") === "0") delete vars.WELCOME_EMAIL_ENABLED;
     if (request.headers.get("x-test-v1-migration") === "claim") vars.V1_MIGRATION = "claim";
+    if (request.headers.get("x-test-v1-index-fail") === "1") {
+      vars.MEDIA_BUCKET = { get: async () => { throw new Error("v1_index_boom"); } } as unknown as Env["MEDIA_BUCKET"];
+    }
     if (path === "/_test/fail-join" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
       await directory.failNextJoin(await request.json<JoinFailure>());
       return new Response(null, { status: 204 });

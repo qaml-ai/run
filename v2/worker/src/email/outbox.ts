@@ -1,8 +1,10 @@
 import { isProductionRuntime } from "../lib/runtime-env.ts";
 import type { Env } from "../types.ts";
 import type { EmailMessage } from "./index.ts";
+import type { Sender } from "./validation.ts";
 
-type Entry = EmailMessage & { messageId: string };
+type OutboxMessage = Omit<EmailMessage, "from"> & { from: Sender };
+type Entry = OutboxMessage & { messageId: string };
 const messages: Entry[] = [];
 
 export function emailConfigured(env: Env): boolean {
@@ -13,7 +15,7 @@ export function memoryOutbox(env: Env): Entry[] | undefined {
   return env.EMAIL_OUTBOX === "memory" && !isProductionRuntime(env) ? messages : undefined;
 }
 
-export function recordMessage(outbox: Entry[], message: EmailMessage): string {
+export function recordMessage(outbox: Entry[], message: OutboxMessage): string {
   const messageId = `memory-${crypto.randomUUID()}`;
   outbox.push({ ...structuredClone(message), messageId });
   if (outbox.length > 100) outbox.shift();

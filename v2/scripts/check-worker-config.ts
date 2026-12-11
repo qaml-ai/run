@@ -21,6 +21,7 @@ import { basename } from "node:path";
 import { checkEndState } from "./do-split-configs.mjs";
 import { checkManifest, PRODUCTION_WORKERS } from "../worker/src/production-config.ts";
 import { isProductionRuntime } from "../worker/src/lib/runtime-env.ts";
+import { WELCOME_EMAIL_FROM } from "../worker/src/email/templates/welcome.ts";
 import { DEFAULT_SEARCH_PROVIDER, isDirectSearchProvider, isSearchProviderId, SEARCH_KEY_ENV, SEARCH_PROVIDERS } from "../worker/src/pi/web-search.ts";
 
 export interface ConfigReport {
@@ -103,6 +104,8 @@ function checkProductEmail(name: string, config: Record<string, unknown>): Confi
       const senders = binding.allowed_sender_addresses;
       if (production && !(Array.isArray(senders) && senders.length && senders.every(s => typeof s === "string" && s.trim()))) {
         report.errors.push("EMAIL needs nonempty allowed_sender_addresses in production");
+      } else if (production && vars.WELCOME_EMAIL_ENABLED === "true" && Array.isArray(senders) && !senders.includes(WELCOME_EMAIL_FROM.email)) {
+        report.errors.push(`EMAIL allowed_sender_addresses must include ${WELCOME_EMAIL_FROM.email} when WELCOME_EMAIL_ENABLED=true`);
       }
     }
   };

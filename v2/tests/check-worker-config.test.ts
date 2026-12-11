@@ -2,18 +2,31 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { checkWorkerConfig, parseJsonc } from "../scripts/check-worker-config.ts";
+import { WELCOME_EMAIL_FROM } from "../worker/src/email/templates/welcome.ts";
 
 const read = (name: string) => parseJsonc(readFileSync(new URL(`../worker/${name}`, import.meta.url), "utf8"));
 
 describe("check-worker-config", () => {
   it("requires a sender allowlist for a production EMAIL binding", () => {
     const prod = read("wrangler.production.jsonc");
+    const tenant = read("wrangler.production-tenant.jsonc");
     const report = checkWorkerConfig("worker/wrangler.production.jsonc", prod);
     assert.ok(report.notes.includes("Product email: EMAIL bound"));
+    for (const cfg of [prod, tenant]) {
+      const senders = (cfg.send_email as Array<{ name: string; allowed_sender_addresses: string[] }>)
+        .find(b => b.name === "EMAIL")!.allowed_sender_addresses;
+      assert.ok(senders.includes("no-reply@mail.camelai.com"));
+      assert.ok(senders.includes(WELCOME_EMAIL_FROM.email));
+    }
     for (const senders of [undefined, [], [""], "no-reply@mail.camelai.com"]) {
       const config = { ...prod, send_email: [{ name: "EMAIL", allowed_sender_addresses: senders }] };
       assert.match(checkWorkerConfig("worker/wrangler.production.jsonc", config).errors.join(), /EMAIL.*allowed_sender_addresses/);
     }
+    const missingWelcomeSender = { ...prod, send_email: [{ name: "EMAIL", allowed_sender_addresses: ["no-reply@mail.camelai.com"] }] };
+    assert.match(
+      checkWorkerConfig("worker/wrangler.production.jsonc", missingWelcomeSender).errors.join(),
+      new RegExp(WELCOME_EMAIL_FROM.email),
+    );
   });
 
   it("allows EMAIL_OUTBOX only in the local Worker and test configs", () => {

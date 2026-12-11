@@ -60,7 +60,7 @@ import {
   writeRepoBatch,
 } from "./camelfs/repo-ops.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
-import { API_ERROR_CODES, apiError, logEvent, readStreamBounded, StreamTooLargeError } from "./lib/reliable.ts";
+import { API_ERROR_CODES, apiError, logEvent, readStreamBounded, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { readRunArtifact } from "./lib/run-artifacts.ts";
 import { resolveAgentPolicy } from "./lib/agent-policy.ts";
@@ -2487,17 +2487,28 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
   }
   const saveIdentityKeys = [providerIdentity, ...(email ? [`oauth_email:${email}`, `email:${email}`] : [])];
   if (existing && !byProvider && existing.email) saveIdentityKeys.push(`email:${normalizeConsoleEmail(existing.email)!}`);
+  const oauthMigrationKeys = () => v1IdentityKeys({ provider, externalId, verifiedEmails });
   if (teamInvite && !existing) {
     const invited = await invitedSignup(c.env, teamInvite, { tenantId: "", identityKeys: saveIdentityKeys,
       email, login, name, verifiedEmails, unclaimedGithubLogin, rejectPasswordLink: true }, provider);
-    // Known follow-up: invitedSignup returns before the v1 export lookup, so a returning v1 user joining via team invite still queues welcome mail.
-    if ("accountId" in invited && invited.accountId) queueWelcomeEmail(c.executionCtx, c.env, invited.accountId);
+    if ("accountId" in invited && invited.accountId) {
+      const env = c.env;
+      queueWelcomeEmail(c.executionCtx, env, invited.accountId, async () => {
+        if (!v1MigrationEnabled(env)) return true;
+        try {
+          const index = await withTimeout(() => loadV1ExportIndex(env), 5_000, "v1_export_index");
+          return !index || matchV1Tenants(index, await oauthMigrationKeys()).length === 0;
+        } catch (error) {
+          logEvent("v1_migration_index_unavailable", { reason: "welcome_check", error: error instanceof Error ? error.name : "unknown" }, { level: "warn" });
+          return false;
+        }
+      });
+    }
     return c.json(invited);
   }
   // v1 accounts this verified sign-in proves (docs/V1_MIGRATION.md). Read before creating a tenant: a sign-in that
   // matches an excluded v1 account gets no starter grant. A new tenant is not created without that answer.
   let v1Matches: V1Match[] = [];
-  const oauthMigrationKeys = () => v1IdentityKeys({ provider, externalId, verifiedEmails });
   if (v1MigrationEnabled(c.env) && (!enabled || !existing || existing.tenantId)) {
     try {
       const index = await loadV1ExportIndex(c.env);
