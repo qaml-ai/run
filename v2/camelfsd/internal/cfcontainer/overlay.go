@@ -51,17 +51,6 @@ func isTransientUpperErr(err error) bool {
 		errors.Is(err, fs.ErrInvalid)
 }
 
-// MountBest mounts the optimal lazy FUSE workspace for the current environment:
-//   - On root + CAP_SYS_ADMIN microVMs (e.g. Cloudflare Containers Linux 6.18 or EC2 Firecracker):
-//     mounts Read-Only Lazy FUSE as lowerdir + an upperdir on the container's disk (a 512 MiB tmpfs where the disk
-//     cannot hold it) + native kernel overlayfs at mountDir: native write speed, with no FUSE write syscalls
-//     (~45ms vs ~415ms for writable FUSE).
-//   - On unprivileged hosts (e.g. local Linux dev UID 1000 without CAP_SYS_ADMIN):
-//     falls back to single-layer unprivileged CowFuse via fusermount3.
-func MountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string) (*MountSession, error) {
-	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, nil, MountOptions{})
-}
-
 // MountOptions are the overlay mode's choices beyond the owner.
 type MountOptions struct {
 	Access WorkspaceAccess
@@ -71,23 +60,7 @@ type MountOptions struct {
 	DiskUpper bool
 }
 
-// MountBestOwned gives workspace files to the tenant without granting daemon privileges.
-func MountBestOwned(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner FileOwner) (*MountSession, error) {
-	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, &owner, MountOptions{})
-}
-
-// MountBestOwnedAccess is MountBestOwned with a read-only workspace or read-only subtrees.
-//
-// In the kernel overlay mode a read-only workspace is an overlay mounted MS_RDONLY, and each
-// read-only path is a bind mount of that path remounted MS_RDONLY: the kernel refuses every write
-// with EROFS whatever process makes it, and the tenant (no CAP_SYS_ADMIN, no_new_privs) cannot
-// remount or unmount them. In the CowFuse fallback the FUSE server refuses the writes itself.
-// There is no silent downgrade: a policy a mode cannot enforce fails the mount.
-func MountBestOwnedAccess(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner FileOwner, access WorkspaceAccess) (*MountSession, error) {
-	return MountBestOwnedWith(ctx, manifest, fetcher, stateDir, mountDir, owner, MountOptions{Access: access})
-}
-
-// MountBestOwnedWith is MountBestOwnedAccess with every MountOptions.
+// MountBestOwnedWith is mountBest with Access normalization and every MountOptions.
 func MountBestOwnedWith(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner FileOwner, opts MountOptions) (*MountSession, error) {
 	access, err := NormalizeAccess(opts.Access)
 	if err != nil {
@@ -348,6 +321,10 @@ type ovItem struct {
 // ovScanLocked walks the upper layer and works out, against the baseline, every path a collect has to consider, in
 // path order. scanStart is when it started (statcache.go).
 func (s *MountSession) ovScanLocked() (items []ovItem, scanStart time.Time, err error) {
+	return s.ovScanRootLocked(nil)
+}
+
+func (s *MountSession) ovScanRootLocked(root *safepath.Root) (items []ovItem, scanStart time.Time, err error) {
 	upperFiles := make(map[string]fs.FileInfo)
 	upperDirs := make(map[string]struct{})
 	whiteouts := make(map[string]struct{})
@@ -355,12 +332,16 @@ func (s *MountSession) ovScanLocked() (items []ovItem, scanStart time.Time, err 
 
 	// Taken before any stat: a change after a file's stat stamps a ctime at or after this (statcache.go).
 	scanStart = s.ovNowLocked()
-	root, err := safepath.OpenRoot(s.UpperDir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, time.Time{}, err
+	if root == nil {
+		root, err = safepath.OpenRoot(s.UpperDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, time.Time{}, err
+		}
+		if root != nil {
+			defer root.Close()
+		}
 	}
 	if root != nil {
-		defer root.Close()
 		err = fs.WalkDir(root, ".", func(rel string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				if isTransientUpperErr(walkErr) {
@@ -417,16 +398,28 @@ func (s *MountSession) ovScanLocked() (items []ovItem, scanStart time.Time, err 
 	//  2. Ancestor opaque directory (e.g. `rm -rf d && mkdir d`) when not recreated in upper,
 	//  3. File/dir type replacement (directory replacing baseline file, or file replacing dir),
 	//  4. Upper-only file deleted without a whiteout (created after mount, committed, then unlinked).
+	hasWh := len(whiteouts) > 0
+	hasDirs := len(upperDirs) > 0
+	hasOpq := len(opaqueDirs) > 0
+	hasFiles := len(upperFiles) > 0
+	hasAncTriggers := hasWh || hasOpq || hasFiles
 	deletePaths := make(map[string]struct{})
 	for k := range s.ovBaseline {
-		_, existsInUpper := upperFiles[k]
-		if _, isWh := whiteouts[k]; isWh {
-			deletePaths[k] = struct{}{}
-			continue
+		var existsInUpper bool
+		if hasFiles {
+			_, existsInUpper = upperFiles[k]
 		}
-		if _, isDir := upperDirs[k]; isDir {
-			deletePaths[k] = struct{}{}
-			continue
+		if hasWh {
+			if _, isWh := whiteouts[k]; isWh {
+				deletePaths[k] = struct{}{}
+				continue
+			}
+		}
+		if hasDirs {
+			if _, isDir := upperDirs[k]; isDir {
+				deletePaths[k] = struct{}{}
+				continue
+			}
 		}
 		if !existsInUpper {
 			if _, inLower := s.ovLowerPaths[k]; !inLower {
@@ -434,18 +427,28 @@ func (s *MountSession) ovScanLocked() (items []ovItem, scanStart time.Time, err 
 				continue
 			}
 		}
-		for anc := path.Dir(k); anc != "." && anc != "/"; anc = path.Dir(anc) {
-			if _, isWh := whiteouts[anc]; isWh {
-				deletePaths[k] = struct{}{}
-				break
+		if !hasAncTriggers {
+			continue
+		}
+		for idx := strings.LastIndexByte(k, '/'); idx > 0; idx = strings.LastIndexByte(k[:idx], '/') {
+			anc := k[:idx]
+			if hasWh {
+				if _, isWh := whiteouts[anc]; isWh {
+					deletePaths[k] = struct{}{}
+					break
+				}
 			}
-			if _, isOpq := opaqueDirs[anc]; isOpq && !existsInUpper {
-				deletePaths[k] = struct{}{}
-				break
+			if hasOpq && !existsInUpper {
+				if _, isOpq := opaqueDirs[anc]; isOpq {
+					deletePaths[k] = struct{}{}
+					break
+				}
 			}
-			if _, isFile := upperFiles[anc]; isFile {
-				deletePaths[k] = struct{}{}
-				break
+			if hasFiles {
+				if _, isFile := upperFiles[anc]; isFile {
+					deletePaths[k] = struct{}{}
+					break
+				}
 			}
 		}
 	}
@@ -484,6 +487,15 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 	s.ovMu.Lock()
 	defer s.ovMu.Unlock()
 
+	root, err := safepath.OpenRoot(s.UpperDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.ovWalkCache = nil
+		return nil, err
+	}
+	if root != nil {
+		defer root.Close()
+	}
+
 	now := s.ovNowLocked()
 	var (
 		items     []ovItem
@@ -494,29 +506,22 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 		s.ovWalkReuses++
 	} else {
 		var err error
-		if items, scanStart, err = s.ovScanLocked(); err != nil {
+		if items, scanStart, err = s.ovScanRootLocked(root); err != nil {
 			s.ovWalkCache = nil
 			return nil, err
 		}
 	}
 	s.ovWalkCache = nil
 
-	root, err := safepath.OpenRoot(s.UpperDir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	if root != nil {
-		defer root.Close()
-	}
-
 	res := &CollectResult{Delta: &WorkspaceDelta{}, DeltaID: newDeltaID()}
 	pend := &pendingDelta{id: res.DeltaID}
 	budget := chunkBudget{opts: opts}
 
-	for _, it := range items {
-		if budget.skip(it.rel) {
-			continue
-		}
+	start := 0
+	if opts.AfterPath != "" {
+		start = sort.Search(len(items), func(i int) bool { return items[i].rel > opts.AfterPath })
+	}
+	for _, it := range items[start:] {
 		if budget.full() {
 			res.HasMore = true
 			break

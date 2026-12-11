@@ -407,13 +407,21 @@ func (rb *rangedBlob) fail(err error) {
 
 // complete checks the whole file against the blob's object hash and moves it into the blob cache.
 func (rb *rangedBlob) complete() {
+	var hdr [48]byte
+	buf := append(hdr[:0], "blob "...)
+	buf = strconv.AppendInt(buf, rb.idx.Size, 10)
+	buf = append(buf, 0)
 	h := sha256.New()
-	h.Write([]byte("blob " + strconv.FormatInt(rb.idx.Size, 10) + "\x00"))
-	if _, err := io.Copy(h, io.NewSectionReader(rb.f, 0, rb.idx.Size)); err != nil {
-		rb.fail(fmt.Errorf("hash the complete blob: %w", err))
-		return
+	h.Write(buf)
+	if rb.idx.Size > 0 {
+		copyBuf := make([]byte, min(rb.idx.Size, 1<<20))
+		if _, err := io.CopyBuffer(h, io.NewSectionReader(rb.f, 0, rb.idx.Size), copyBuf); err != nil {
+			rb.fail(fmt.Errorf("hash the complete blob: %w", err))
+			return
+		}
 	}
-	if hex.EncodeToString(h.Sum(nil)) != rb.hash {
+	var sum [sha256.Size]byte
+	if hex.EncodeToString(h.Sum(sum[:0])) != rb.hash {
 		log.Printf(`{"event":"camelfs_ranged_blob_mismatch","hash":%q,"bytes":%d}`, rb.hash, rb.idx.Size)
 		rb.fail(errors.New("the complete blob does not match its hash"))
 		return

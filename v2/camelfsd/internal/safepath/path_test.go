@@ -3,6 +3,7 @@ package safepath_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -148,11 +149,8 @@ func TestReadlinkAndDirXattrRefuseSymlinkAncestors(t *testing.T) {
 	if _, err := root.Readlink("escape/link"); !errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR) {
 		t.Fatalf("Readlink through symlink ancestor err = %v, want ELOOP or ENOTDIR", err)
 	}
-	if _, err := root.GetDirXattr("escape", "user.overlay.opaque"); !errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR) {
-		t.Fatalf("GetDirXattr on symlink err = %v, want ELOOP or ENOTDIR", err)
-	}
 
-	// Exercise trusted.overlay.opaque and trusted.overlay.redirect where they can be set (root; user.* never counts,
+	// Exercise trusted.overlay.opaque where it can be set (root; user.* never counts,
 	// TestIsOpaqueDirIgnoresUserXattr).
 	subPath := filepath.Join(workspace, "sub")
 	if err := unix.Setxattr(subPath, "trusted.overlay.opaque", []byte("y"), 0); err == nil {
@@ -161,15 +159,6 @@ func TestReadlinkAndDirXattrRefuseSymlinkAncestors(t *testing.T) {
 		}
 		if root.IsOpaqueDir("escape") {
 			t.Fatal("IsOpaqueDir(escape) must be false for symlink")
-		}
-	}
-	if err := unix.Setxattr(subPath, "trusted.overlay.redirect", []byte("/old/sub"), 0); err == nil {
-		redir, ok := root.OverlayRedirect("sub")
-		if !ok || redir != "/old/sub" {
-			t.Fatalf("OverlayRedirect(sub) = (%q, %v), want (%q, true)", redir, ok, "/old/sub")
-		}
-		if _, ok := root.OverlayRedirect("escape"); ok {
-			t.Fatal("OverlayRedirect(escape) must be false for symlink")
 		}
 	}
 }
@@ -225,5 +214,61 @@ func TestIsOpaqueDirIgnoresUserXattr(t *testing.T) {
 	defer root.Close()
 	if root.IsOpaqueDir("d") {
 		t.Fatal("user.overlay.opaque read as opaque")
+	}
+}
+
+func BenchmarkSafepathWalkDirAndOpaque(b *testing.B) {
+	dir := b.TempDir()
+	for i := range 20 {
+		sub := filepath.Join(dir, fmt.Sprintf("pkg%02d", i), "sub")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			b.Fatal(err)
+		}
+		for j := range 10 {
+			if err := os.WriteFile(filepath.Join(sub, fmt.Sprintf("f%02d.txt", j)), []byte("hello\n"), 0o644); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	root, err := safepath.OpenRoot(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer root.Close()
+	b.ReportAllocs()
+	for b.Loop() {
+		err := fs.WalkDir(root, ".", func(rel string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if rel != "." && d.IsDir() {
+				_ = root.IsOpaqueDir(rel)
+			}
+			return nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkSafepathReadFileRange2MiB(b *testing.B) {
+	dir := b.TempDir()
+	data := bytes.Repeat([]byte("a"), 2<<20)
+	if err := os.WriteFile(filepath.Join(dir, "big.bin"), data, 0o644); err != nil {
+		b.Fatal(err)
+	}
+	root, err := safepath.OpenRoot(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer root.Close()
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		got, _, _, err := root.ReadFileRange("big.bin", 0, 0, 4<<20)
+		if err != nil || len(got) != len(data) {
+			b.Fatalf("ReadFileRange: len=%d err=%v", len(got), err)
+		}
 	}
 }

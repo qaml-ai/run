@@ -6,12 +6,16 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+var openat2Unavailable atomic.Bool
 
 // DefaultMaxFileBytes caps full-file reads so a tenant-created sparse or huge file
 // cannot exhaust daemon memory.
@@ -35,82 +39,103 @@ func OpenRoot(name string) (*Root, error) {
 
 func (r *Root) Close() error { return r.dir.Close() }
 
+func (r *Root) openFd(name, origPath string, extraFlags int) (int, error) {
+	if !fs.ValidPath(name) {
+		return -1, &fs.PathError{Op: "open", Path: origPath, Err: fs.ErrInvalid}
+	}
+	baseFlags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
+	flags := baseFlags | extraFlags
+	dirFd := int(r.dir.Fd())
+	if !openat2Unavailable.Load() {
+		how := unix.OpenHow{
+			Flags:   uint64(flags),
+			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+		}
+		fd, err := unix.Openat2(dirFd, name, &how)
+		runtime.KeepAlive(r.dir)
+		if err == nil {
+			return fd, nil
+		}
+		if err == unix.ENOSYS {
+			openat2Unavailable.Store(true)
+		} else if err != unix.EPERM {
+			return -1, &fs.PathError{Op: "open", Path: origPath, Err: err}
+		}
+	}
+	curFd := dirFd
+	rest := name
+	for {
+		slash := strings.IndexByte(rest, '/')
+		var part string
+		partFlags := baseFlags
+		if slash >= 0 {
+			part = rest[:slash]
+			rest = rest[slash+1:]
+			partFlags |= unix.O_DIRECTORY
+		} else {
+			part = rest
+			partFlags |= extraFlags
+		}
+		nextFd, err := unix.Openat(curFd, part, partFlags, 0)
+		if curFd != dirFd {
+			_ = unix.Close(curFd)
+		} else {
+			runtime.KeepAlive(r.dir)
+		}
+		if err != nil {
+			return -1, &fs.PathError{Op: "open", Path: origPath, Err: err}
+		}
+		if slash < 0 {
+			return nextFd, nil
+		}
+		curFd = nextFd
+	}
+}
+
 func (r *Root) Open(name string) (fs.File, error) {
-	if !fs.ValidPath(name) {
-		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+	fd, err := r.openFd(name, name, 0)
+	if err != nil {
+		return nil, err
 	}
-	parent := r.dir
-	parts := strings.Split(name, "/")
-	for i, part := range parts {
-		flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
-		if i < len(parts)-1 {
-			flags |= unix.O_DIRECTORY
-		}
-		fd, err := unix.Openat(int(parent.Fd()), part, flags, 0)
-		if parent != r.dir {
-			_ = parent.Close()
-		}
-		if err != nil {
-			return nil, &fs.PathError{Op: "open", Path: name, Err: err}
-		}
-		parent = os.NewFile(uintptr(fd), part)
-	}
-	return parent, nil
+	return os.NewFile(uintptr(fd), name), nil
 }
 
-func (r *Root) openParent(name string) (*os.File, string, bool, error) {
+func (r *Root) openParent(name string) (int, string, bool, error) {
 	if !fs.ValidPath(name) || name == "." {
-		return nil, "", false, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+		return -1, "", false, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
 	}
-	parent := r.dir
-	parts := strings.Split(name, "/")
-	for i := 0; i < len(parts)-1; i++ {
-		flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_DIRECTORY | unix.O_NONBLOCK
-		fd, err := unix.Openat(int(parent.Fd()), parts[i], flags, 0)
-		if parent != r.dir {
-			_ = parent.Close()
-		}
-		if err != nil {
-			return nil, "", false, &fs.PathError{Op: "open", Path: name, Err: err}
-		}
-		parent = os.NewFile(uintptr(fd), parts[i])
+	slash := strings.LastIndexByte(name, '/')
+	if slash < 0 {
+		return int(r.dir.Fd()), name, false, nil
 	}
-	return parent, parts[len(parts)-1], parent != r.dir, nil
-}
-
-func (r *Root) openDir(name string) (*os.File, error) {
-	if !fs.ValidPath(name) {
-		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+	fd, err := r.openFd(name[:slash], name, unix.O_DIRECTORY)
+	if err != nil {
+		return -1, "", false, err
 	}
-	parent := r.dir
-	parts := strings.Split(name, "/")
-	for _, part := range parts {
-		flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_DIRECTORY | unix.O_NONBLOCK
-		fd, err := unix.Openat(int(parent.Fd()), part, flags, 0)
-		if parent != r.dir {
-			_ = parent.Close()
-		}
-		if err != nil {
-			return nil, &fs.PathError{Op: "open", Path: name, Err: err}
-		}
-		parent = os.NewFile(uintptr(fd), part)
-	}
-	return parent, nil
+	return fd, name[slash+1:], true, nil
 }
 
 // Readlink reads a symlink target relative to the pinned root without following
 // symlinks in any ancestor directory component.
 func (r *Root) Readlink(name string) (string, error) {
-	parent, base, ownParent, err := r.openParent(name)
+	parentFd, base, ownParent, err := r.openParent(name)
 	if err != nil {
 		return "", err
 	}
 	if ownParent {
-		defer parent.Close()
+		defer unix.Close(parentFd)
+	} else {
+		defer runtime.KeepAlive(r.dir)
 	}
-	for size := 256; size <= 64*1024; size *= 2 {
+	var stackBuf [256]byte
+	if n, err := unix.Readlinkat(parentFd, base, stackBuf[:]); err != nil {
+		return "", &fs.PathError{Op: "readlink", Path: name, Err: err}
+	} else if n < len(stackBuf) {
+		return string(stackBuf[:n]), nil
+	}
+	for size := 512; size <= 64*1024; size *= 2 {
 		buf := make([]byte, size)
-		n, err := unix.Readlinkat(int(parent.Fd()), base, buf)
+		n, err := unix.Readlinkat(parentFd, base, buf)
 		if err != nil {
 			return "", &fs.PathError{Op: "readlink", Path: name, Err: err}
 		}
@@ -121,59 +146,18 @@ func (r *Root) Readlink(name string) (string, error) {
 	return "", &fs.PathError{Op: "readlink", Path: name, Err: unix.ENAMETOOLONG}
 }
 
-// GetDirXattr reads an extended attribute from a directory via a descriptor pinned
-// with O_NOFOLLOW|O_DIRECTORY, eliminating path-based symlink races.
-func (r *Root) GetDirXattr(name, attr string) ([]byte, error) {
-	dir, err := r.openDir(name)
-	if err != nil {
-		return nil, err
-	}
-	defer dir.Close()
-	for size := 64; size <= 64*1024; size *= 2 {
-		buf := make([]byte, size)
-		n, err := unix.Fgetxattr(int(dir.Fd()), attr, buf)
-		if err == unix.ERANGE {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		return buf[:n], nil
-	}
-	return nil, unix.ERANGE
-}
-
 // IsOpaqueDir reports whether the directory at name carries OverlayFS's opaque xattr. Only trusted.overlay.*: the
 // daemon mounts its overlays as root without userxattr, where the kernel ignores user.overlay.* and lets the tenant
 // set it on its own directories.
 func (r *Root) IsOpaqueDir(name string) bool {
-	dir, err := r.openDir(name)
+	fd, err := r.openFd(name, name, unix.O_DIRECTORY)
 	if err != nil {
 		return false
 	}
-	defer dir.Close()
+	defer unix.Close(fd)
 	var buf [8]byte
-	for _, attr := range []string{"trusted.overlay.opaque"} {
-		n, err := unix.Fgetxattr(int(dir.Fd()), attr, buf[:])
-		if err == nil && n > 0 && buf[0] == 'y' {
-			return true
-		}
-	}
-	return false
-}
-
-// OverlayRedirect returns OverlayFS's redirect xattr value on the directory at name, if present.
-func (r *Root) OverlayRedirect(name string) (string, bool) {
-	for _, attr := range []string{"trusted.overlay.redirect"} { // not user.*: see IsOpaqueDir
-		val, err := r.GetDirXattr(name, attr)
-		if err == nil {
-			s := strings.TrimRight(string(val), "\x00")
-			if s != "" {
-				return s, true
-			}
-		}
-	}
-	return "", false
+	n, err := unix.Fgetxattr(fd, "trusted.overlay.opaque", buf[:])
+	return err == nil && n > 0 && buf[0] == 'y'
 }
 
 func (r *Root) ReadFile(name string) ([]byte, fs.FileInfo, error) {
@@ -267,11 +251,19 @@ func (r *Root) ReadFileRange(name string, offset, limit, maxBytes int64) (slice 
 	}
 	osFile := f.(*os.File)
 	if toRead > 0 {
-		sr := io.NewSectionReader(osFile, start, toRead)
-		slice, err = io.ReadAll(sr)
-		if err != nil {
-			return nil, nil, info, err
+		slice = make([]byte, toRead)
+		var off int64
+		for off < toRead {
+			n, rErr := osFile.ReadAt(slice[off:], start+off)
+			off += int64(n)
+			if errors.Is(rErr, io.EOF) {
+				break
+			}
+			if rErr != nil {
+				return nil, nil, info, rErr
+			}
 		}
+		slice = slice[:off]
 	} else {
 		slice = []byte{}
 	}
@@ -299,28 +291,34 @@ func (r *Root) ReadFileRange(name string, offset, limit, maxBytes int64) (slice 
 // ReadDir snapshots metadata through the pinned directory fd, so neither a
 // symlink nor a directory replacement can redirect a walker outside this root.
 func (r *Root) ReadDir(name string) ([]fs.DirEntry, error) {
-	f, err := r.Open(name)
+	fd, err := r.openFd(name, name, unix.O_DIRECTORY)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	dir := f.(*os.File)
-	entries, err := dir.ReadDir(-1)
+	dir := os.NewFile(uintptr(fd), name)
+	defer dir.Close()
+	names, err := dir.Readdirnames(-1)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]fs.DirEntry, 0, len(entries))
-	for _, ent := range entries {
+	infos := make([]fileInfo, 0, len(names))
+	dirFd := int(dir.Fd())
+	for _, entName := range names {
 		var st unix.Stat_t
-		if err := unix.Fstatat(int(dir.Fd()), ent.Name(), &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if err := unix.Fstatat(dirFd, entName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
 			return nil, err
 		}
-		out = append(out, fs.FileInfoToDirEntry(fileInfo{name: ent.Name(), st: st}))
+		infos = append(infos, fileInfo{name: entName, st: st})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name() < out[j].Name() })
+	runtime.KeepAlive(dir)
+	sort.Slice(infos, func(i, j int) bool { return infos[i].name < infos[j].name })
+	out := make([]fs.DirEntry, len(infos))
+	for i := range infos {
+		out[i] = &infos[i]
+	}
 	return out, nil
 }
 
@@ -329,12 +327,14 @@ type fileInfo struct {
 	st   unix.Stat_t
 }
 
-func (i fileInfo) Name() string       { return i.name }
-func (i fileInfo) Size() int64        { return i.st.Size }
-func (i fileInfo) ModTime() time.Time { return time.Time{} }
-func (i fileInfo) IsDir() bool        { return i.Mode().IsDir() }
-func (i fileInfo) Sys() any           { return &i.st }
-func (i fileInfo) Mode() fs.FileMode {
+func (i *fileInfo) Name() string               { return i.name }
+func (i *fileInfo) Size() int64                { return i.st.Size }
+func (i *fileInfo) ModTime() time.Time         { return time.Time{} }
+func (i *fileInfo) IsDir() bool                { return i.Mode().IsDir() }
+func (i *fileInfo) Sys() any                   { return &i.st }
+func (i *fileInfo) Type() fs.FileMode          { return i.Mode().Type() }
+func (i *fileInfo) Info() (fs.FileInfo, error) { return i, nil }
+func (i *fileInfo) Mode() fs.FileMode {
 	m := fs.FileMode(i.st.Mode & 0o777)
 	switch i.st.Mode & unix.S_IFMT {
 	case unix.S_IFDIR:

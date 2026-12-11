@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -210,5 +211,77 @@ func TestUnprivilegedCowFuseMountLazyHydrationAndDelta(t *testing.T) {
 	}
 	if len(delta3.Puts) != 0 || len(delta3.Deletes) != 0 {
 		t.Fatalf("ApplyOps should not be re-emitted in CollectDelta: puts=%d dels=%d", len(delta3.Puts), len(delta3.Deletes))
+	}
+}
+
+func BenchmarkCowFuseHandleReadSmallCached(b *testing.B) {
+	st := newFakeBlobStore()
+	payload := bytes.Repeat([]byte("x"), 2048)
+	hash := st.put(payload)
+	s, err := NewCowFuseServer([]TreeEntry{{
+		Path:     "small.py",
+		Type:     "file",
+		Mode:     0o644,
+		Size:     uint64(len(payload)),
+		BlobHash: hash,
+	}}, st, filepath.Join(b.TempDir(), "upper"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	s.blobs.put(hash, payload)
+	s.mu.RLock()
+	node := s.lookupPathLocked("small.py")
+	s.mu.RUnlock()
+	if node == nil {
+		b.Fatal("node not found")
+	}
+	var req [24]byte
+	binary.LittleEndian.PutUint64(req[8:16], 0)
+	binary.LittleEndian.PutUint32(req[16:20], 128*1024)
+	ctx := context.Background()
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	for b.Loop() {
+		reply := s.handleRead(ctx, 1, node.ino, req[:])
+		if len(reply) != fuseOutHeaderSize+len(payload) {
+			b.Fatalf("reply len=%d", len(reply))
+		}
+	}
+}
+
+func BenchmarkCowFuseHandleReaddirPaginated(b *testing.B) {
+	st := newFakeBlobStore()
+	h := st.put([]byte("x"))
+	manifest := make([]TreeEntry, 0, 500)
+	for i := range 500 {
+		manifest = append(manifest, TreeEntry{
+			Path:     fmt.Sprintf("pkg/mod_%04d.py", i),
+			Type:     "file",
+			Mode:     0o644,
+			Size:     1,
+			BlobHash: h,
+		})
+	}
+	s, err := NewCowFuseServer(manifest, st, filepath.Join(b.TempDir(), "upper"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	s.mu.RLock()
+	dirNode := s.lookupPathLocked("pkg")
+	s.mu.RUnlock()
+	if dirNode == nil {
+		b.Fatal("dir not found")
+	}
+	var req [24]byte
+	binary.LittleEndian.PutUint32(req[16:20], 4096)
+	b.ReportAllocs()
+	for b.Loop() {
+		for off := uint64(0); off <= 510; off += 60 {
+			binary.LittleEndian.PutUint64(req[8:16], off)
+			reply := s.handleReaddir(1, dirNode.ino, req[:], false)
+			if len(reply) < fuseOutHeaderSize {
+				b.Fatalf("bad reply len=%d", len(reply))
+			}
+		}
 	}
 }

@@ -378,7 +378,7 @@ func mountOverlayAccess(t *testing.T, access WorkspaceAccess) (*MountSession, st
 	store := newFakeBlobStore()
 	base := t.TempDir()
 	ws := filepath.Join(base, "ws")
-	sess, err := MountBestOwnedAccess(context.Background(), refManifest(store), store, filepath.Join(base, "state"), ws, FileOwner{UID: 1000, GID: 1000}, access)
+	sess, err := MountBestOwnedWith(context.Background(), refManifest(store), store, filepath.Join(base, "state"), ws, FileOwner{UID: 1000, GID: 1000}, MountOptions{Access: access})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,8 +424,8 @@ func TestOverlayReadOnlyPathRefusesSymlink(t *testing.T) {
 	store := newFakeBlobStore()
 	manifest := append(refManifest(store), TreeEntry{Path: "link", Type: "symlink", Mode: 0o777, LinkTarget: "/etc"})
 	base := t.TempDir()
-	_, err := MountBestOwnedAccess(context.Background(), manifest, store, filepath.Join(base, "state"), filepath.Join(base, "ws"),
-		FileOwner{UID: 1000, GID: 1000}, WorkspaceAccess{ReadOnlyPaths: []string{"link/sub"}})
+	_, err := MountBestOwnedWith(context.Background(), manifest, store, filepath.Join(base, "state"), filepath.Join(base, "ws"),
+		FileOwner{UID: 1000, GID: 1000}, MountOptions{Access: WorkspaceAccess{ReadOnlyPaths: []string{"link/sub"}}})
 	if !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("mount with a symlinked read-only path: %v, want ErrReadOnly", err)
 	}
