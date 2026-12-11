@@ -1,4 +1,4 @@
-import { AgentHandle, waitForAgentDeletion, type AgentTransport } from "./agent.ts";
+import { AgentHandle, buildQuery, sleep, unwrapArray, waitForAgentDeletion, type AgentTransport } from "./agent.ts";
 import { isLocalTool, toWireToolDefinition } from "./tools.ts";
 import { createChannelsApi } from "./channels.ts";
 import { verifyWebhook } from "./webhooks.ts";
@@ -22,28 +22,11 @@ function readEnv(): Record<string, string | undefined> {
   return proc?.env ?? {};
 }
 
-function buildQuery(params: Record<string, string | number | boolean | undefined>): string {
-  const qs = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) if (v !== undefined) qs.set(k, String(v));
-  const s = qs.toString();
-  return s ? `?${s}` : "";
-}
-
 function encodeSkillSlug(slug: string): string {
   return slug
     .split("/")
     .map((segment) => encodeURIComponent(segment))
     .join("/");
-}
-
-function unwrapList<T>(res: unknown, key: string): T[] {
-  if (Array.isArray(res)) return res as T[];
-  if (res && typeof res === "object") {
-    const obj = res as Record<string, unknown>;
-    if (Array.isArray(obj[key])) return obj[key] as T[];
-    if (Array.isArray(obj.items)) return obj.items as T[];
-  }
-  return [];
 }
 
 const sdkTextEncoder = new TextEncoder();
@@ -200,7 +183,7 @@ export class CamelRun {
 
   readonly tokens = {
     create: (input?: CreateTokenInput): Promise<ApiToken> => this.requestJson("POST", "/v2/tokens", input ?? {}),
-    list: async (): Promise<ApiToken[]> => unwrapList<ApiToken>(await this.requestJson("GET", "/v2/tokens"), "tokens"),
+    list: async (): Promise<ApiToken[]> => unwrapArray<ApiToken>(await this.requestJson("GET", "/v2/tokens"), "tokens"),
     delete: (id: string): Promise<{ deleted: boolean }> => this.requestJson("DELETE", `/v2/tokens/${encodeURIComponent(id)}`),
   };
 
@@ -211,7 +194,7 @@ export class CamelRun {
 
   readonly models = {
     list: async (options?: ListModelsOptions): Promise<ModelInfo[]> =>
-      unwrapList<ModelInfo>(await this.requestJson("GET", `/v2/models${buildQuery({ provider: options?.provider, include: options?.includeUnavailable ? "unavailable" : undefined, keyScope: options?.keyScope })}`), "models"),
+      unwrapArray<ModelInfo>(await this.requestJson("GET", `/v2/models${buildQuery({ provider: options?.provider, include: options?.includeUnavailable ? "unavailable" : undefined, keyScope: options?.keyScope })}`), "models"),
   };
 
   readonly providers = {
@@ -230,7 +213,7 @@ export class CamelRun {
     upsert: (slug: string, config: DefinitionConfig, options?: UpsertOptions): Promise<AgentDefinition> =>
       this.requestJson("PUT", `/v2/definitions/${encodeURIComponent(slug)}`, config,
         options?.createOnly ? { headers: { "If-None-Match": "*" } } : undefined),
-    list: async (): Promise<AgentDefinition[]> => unwrapList<AgentDefinition>(await this.requestJson("GET", "/v2/definitions"), "definitions"),
+    list: async (): Promise<AgentDefinition[]> => unwrapArray<AgentDefinition>(await this.requestJson("GET", "/v2/definitions"), "definitions"),
     delete: (slug: string): Promise<{ deleted: boolean }> => this.requestJson("DELETE", `/v2/definitions/${encodeURIComponent(slug)}`),
   };
 
@@ -238,7 +221,7 @@ export class CamelRun {
     upsert: (slug: string, input: SkillUpsertInput): Promise<SkillSummary> =>
       this.requestJson("PUT", `/v2/skills/${encodeSkillSlug(slug)}`, input),
     list: async (options?: ListSkillsOptions): Promise<SkillSummary[]> =>
-      unwrapList<SkillSummary>(await this.requestJson("GET", `/v2/skills${buildQuery({ prefix: options?.prefix, tag: options?.tag })}`), "skills"),
+      unwrapArray<SkillSummary>(await this.requestJson("GET", `/v2/skills${buildQuery({ prefix: options?.prefix, tag: options?.tag })}`), "skills"),
     get: (slug: string): Promise<SkillRecord> =>
       this.requestJson("GET", `/v2/skills/${encodeSkillSlug(slug)}`),
     delete: (slug: string): Promise<{ ok: boolean; deleted: boolean }> =>
@@ -253,7 +236,7 @@ export class CamelRun {
 
   readonly repos = {
     create: (options?: { name?: string }): Promise<RepoInfo> => this.requestJson("POST", "/v2/repos", options ?? {}),
-    list: async (): Promise<RepoInfo[]> => unwrapList<RepoInfo>(await this.requestJson("GET", "/v2/repos"), "repos"),
+    list: async (): Promise<RepoInfo[]> => unwrapArray<RepoInfo>(await this.requestJson("GET", "/v2/repos"), "repos"),
     get: (repoId: string): Promise<RepoInfo> => this.requestJson("GET", `/v2/repos/${encodeURIComponent(repoId)}`),
     delete: (repoId: string): Promise<{ deleted: boolean }> => this.requestJson("DELETE", `/v2/repos/${encodeURIComponent(repoId)}`),
     read: (repoId: string, options: { path: string; at?: string; offset?: number; limit?: number }): Promise<RepoReadResult> =>
@@ -446,7 +429,7 @@ export class CamelRun {
       create: (repoId: string, input: RepoTokenCreateInput): Promise<RepoTokenCreated> =>
         this.requestJson("POST", `/v2/repos/${encodeURIComponent(repoId)}/tokens`, input),
       list: async (repoId: string, options?: { includeRevoked?: boolean }): Promise<RepoTokenSummary[]> =>
-        unwrapList<RepoTokenSummary>(
+        unwrapArray<RepoTokenSummary>(
           await this.requestJson(
             "GET",
             `/v2/repos/${encodeURIComponent(repoId)}/tokens${buildQuery({
@@ -467,7 +450,7 @@ export class CamelRun {
       const query = buildQuery({ ...options, limit: options.limit ?? 50 });
       return this.requestJson("GET", `/v2/agents${query}`);
     }
-    return unwrapList<AgentSummary>(await this.requestJson("GET", "/v2/agents"), "agents");
+    return unwrapArray<AgentSummary>(await this.requestJson("GET", "/v2/agents"), "agents");
   }
 
   readonly agents = {
@@ -532,7 +515,7 @@ export class CamelRun {
         })}`,
       ),
     list: async (options?: SwarmListOptions): Promise<SwarmIndexEntry[]> =>
-      unwrapList<SwarmIndexEntry>(
+      unwrapArray<SwarmIndexEntry>(
         await this.requestJson("GET", `/v2/swarms${buildQuery({ limit: options?.limit, status: options?.status })}`),
         "swarms",
       ),
@@ -555,11 +538,7 @@ export class CamelRun {
         if (Date.now() >= deadline) {
           throw new CamelRunError(`Timed out waiting for swarm '${swarmId}'`, { code: "timeout" });
         }
-        await new Promise<void>((resolve) => {
-          const onAbort = () => { clearTimeout(timer); resolve(); };
-          const timer = setTimeout(() => { options?.signal?.removeEventListener("abort", onAbort); resolve(); }, pollMs);
-          options?.signal?.addEventListener("abort", onAbort, { once: true });
-        });
+        await sleep(pollMs, options?.signal);
       }
     },
   };
@@ -576,7 +555,7 @@ export class CamelRun {
 
   readonly webhooks = {
     create: (input: { url: string; events?: string[]; secret?: string }): Promise<WebhookEndpoint> => this.requestJson("POST", "/v2/webhooks", input),
-    list: async (): Promise<WebhookEndpoint[]> => unwrapList<WebhookEndpoint>(await this.requestJson("GET", "/v2/webhooks"), "webhooks"),
+    list: async (): Promise<WebhookEndpoint[]> => unwrapArray<WebhookEndpoint>(await this.requestJson("GET", "/v2/webhooks"), "webhooks"),
     update: (id: string, input: WebhookUpdateInput): Promise<WebhookEndpoint> => this.requestJson("PATCH", `/v2/webhooks/${encodeURIComponent(id)}`, input),
     delete: (id: string): Promise<{ deleted: boolean }> => this.requestJson("DELETE", `/v2/webhooks/${encodeURIComponent(id)}`),
     test: (id: string): Promise<WebhookTestResult> => this.requestJson("POST", `/v2/webhooks/${encodeURIComponent(id)}/test`),
