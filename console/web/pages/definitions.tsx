@@ -30,10 +30,11 @@ import {
   type AgentDetail, type AgentSummary, type BuiltinSuite, type Channel, type Definition, type DefinitionConfig, type McpServerSpec,
 } from "@/lib/api";
 import { revealSoon } from "@/lib/focus";
+import { plural } from "@/lib/format";
 import { useSearch } from "@/lib/router";
 import { useAccountDefault } from "@/lib/default-model";
 import { DEFAULT_TOOLS } from "@/lib/tools";
-import { cn, sameItems } from "@/lib/utils";
+import { cn, isHttpUrl, sameItems } from "@/lib/utils";
 
 /** The config fields this form shows. Saving replaces them; every other field of the saved definition is kept. */
 const EDITED_FIELDS = ["model", "keyScope", "instructions", "builtins", "mcpServers", "spendLimitUsd"] as const;
@@ -100,8 +101,6 @@ function rowsToServers(rows: ServerRow[], fresh?: McpServerSpec[]): McpServerSpe
     };
   });
 }
-
-const isHttpUrl = (value: string) => /^https?:\/\/\S+$/i.test(value.trim());
 
 /** A header left as its hidden saved value. */
 const keepsSaved = (header: HeaderRow) => header.saved !== undefined && header.value === "";
@@ -676,8 +675,6 @@ function McpServersField({ rows, checked, onChange }: {
 }
 
 // ---- the page
-
-const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
 
 const count = (using: { agents: unknown[]; channels: unknown[] } | undefined) =>
   using && { agents: using.agents.length, channels: using.channels.length };

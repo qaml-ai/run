@@ -1,14 +1,13 @@
 import { Fragment } from "react";
 import { EmptyCell, RefLink } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { plural } from "@/lib/format";
 
 /** An agent that uses something: its id for the link, its name to show. */
 export interface UsedByAgent {
   id: string;
   key: string;
 }
-
-const plural = (count: number, one: string) => `${count} ${one}${count === 1 ? "" : "s"}`;
 
 /** "3 agents", with the names in a tooltip. */
 function Counted({ names, noun, mono }: { names: string[]; noun: string; mono?: boolean }) {

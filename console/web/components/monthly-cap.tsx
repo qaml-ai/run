@@ -16,14 +16,12 @@ import { StatusBadge } from "@/components/status";
 import { api, type Billing } from "@/lib/api";
 import { capReached, nextMonthStart, wholeDollars } from "@/lib/billing";
 import { revealFirstInvalid } from "@/lib/focus";
-import { formatDay, formatUsd } from "@/lib/format";
+import { formatDay, formatUsd, plural } from "@/lib/format";
 
 const SUPPORT = "support@camelai.com";
 const SELF_SERVE_MAX = 10_000;
 const LINK = "text-foreground decoration-foreground/30 hover:decoration-foreground underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
 const Support = () => <a href={`mailto:${SUPPORT}`} className={LINK}>{SUPPORT}</a>;
-
-const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
 
 /** A length of time in words, hours under a day: "about 6 hours", "about a day", "about 5 days". */
 function spanWords(days: number) {

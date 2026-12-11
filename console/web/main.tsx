@@ -21,7 +21,7 @@ import { documentTitle, inviteToken, PageNameContext, redirectFor, routeFor, typ
 import { finishSetup, homePage, setSetupAccount, startFrom, useOnboarding, useSetupClosed } from "@/lib/onboarding";
 import { navigate, usePath, useSearch } from "@/lib/router";
 import { isAdmin, roleOf, teamLabel, teamsOn } from "@/lib/team";
-import { cn } from "@/lib/utils";
+import { cn, syncSystemTheme } from "@/lib/utils";
 import { AccountEmailNotices } from "@/components/verify-email";
 import { accountEmailPage } from "@/lib/account-email";
 import { AccountPage } from "@/pages/account";
@@ -45,10 +45,7 @@ import "@fontsource-variable/figtree";
 import "@fontsource-variable/geist-mono";
 import "./style.css";
 
-const dark = matchMedia("(prefers-color-scheme: dark)");
-const applyTheme = () => document.documentElement.classList.toggle("dark", dark.matches);
-applyTheme();
-dark.addEventListener("change", applyTheme);
+syncSystemTheme();
 
 /** While setup is open, unfinished steps refresh this often. Get started also polls every 3s while step 3 waits. */
 const SETUP_POLL_MS = 30_000;

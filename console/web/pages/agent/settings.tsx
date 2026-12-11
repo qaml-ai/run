@@ -16,8 +16,7 @@ import { formatDate } from "@/lib/format";
 import { providerName } from "@/lib/providers";
 import { Link } from "@/lib/router";
 import { unlistedTools } from "@/lib/tools";
-import { cn } from "@/lib/utils";
-import { branchName } from "./files";
+import { branchName, cn } from "@/lib/utils";
 import { changedEdits, saveAgentSettings, type AgentEdits, type SettingsField } from "./settings-save";
 
 /** What the form holds that differs from the agent, as typed. The agent page keeps it, so it survives a tab switch. */

@@ -4,6 +4,7 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/h
 import { RefLink } from "@/components/ui/table";
 import type { Channel } from "@/lib/api";
 import type { ChannelConversation } from "@/lib/agents";
+import { plural } from "@/lib/format";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { kindLabel } from "@/pages/channels/shared";
@@ -48,8 +49,6 @@ export function ChannelOrigin({ found }: { found: ChannelConversation }) {
     </span>
   );
 }
-
-const plural = (count: number, one: string) => `${count} ${one}${count === 1 ? "" : "s"}`;
 
 /**
  * "4 channels": the channels that answer with this definition, with their names in a card on hover, each a link to

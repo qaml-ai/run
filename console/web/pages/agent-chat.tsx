@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, ty
 import { AlertTriangle, ArrowUp, Check, ChevronRight, Loader2, Paperclip, X } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
 import { InfoTip } from "@/components/info-tip";
+import { PreciseMoney } from "@/components/money";
 import { RelativeTime } from "@/components/relative-time";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { StatusBadge, Tag } from "@/components/status";
@@ -10,7 +11,6 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   api,
   v2Path,
@@ -19,10 +19,10 @@ import {
   type RunRecord,
   type StoredMessage,
 } from "@/lib/api";
-import { formatDateTime, formatUsd, formatUsdPrecise } from "@/lib/format";
+import { formatDateTime } from "@/lib/format";
 import { STATUS } from "@/lib/status";
 import { Link } from "@/lib/router";
-import { cn } from "@/lib/utils";
+import { cn, fileToBase64 } from "@/lib/utils";
 import { errorLabel } from "./agent/errors";
 
 interface LiveToolCall {
@@ -73,25 +73,12 @@ export const CHAT_STARTERS = [
   "Walk me through a typical task",
 ];
 
-/** Two decimals, with the exact figure in a tooltip when rounding hides it (as the Runs tab shows a cost). */
-function Money({ value }: { value: number }) {
-  const short = formatUsd(value);
-  const exact = formatUsdPrecise(value);
-  if (short === exact) return <span className="font-mono text-xs tabular-nums">{short}</span>;
-  return (
-    <Tooltip>
-      <TooltipTrigger delay={300} render={<span />} className="cursor-default font-mono text-xs tabular-nums">{short}</TooltipTrigger>
-      <TooltipContent side="top">{exact}</TooltipContent>
-    </Tooltip>
-  );
-}
-
 /** Under a finished run's last reply: what the run cost, when it ended, and a link to it in Runs. */
 function RunLine({ agentId, run }: { agentId: string; run: RunRecord }) {
   return (
     <p data-run-line={run.id} className="text-muted-foreground -mt-4 flex flex-wrap items-center gap-x-1.5 text-[13px]/5">
       <span className="sr-only">Cost</span>
-      <Money value={run.usage?.costUsd ?? 0} />
+      <PreciseMoney usd={run.usage?.costUsd ?? 0} className="font-mono text-xs tabular-nums" />
       <span aria-hidden="true">·</span>
       <RelativeTime value={run.endedAt ?? run.startedAt} />
       <span aria-hidden="true">·</span>
@@ -106,19 +93,6 @@ function RunLine({ agentId, run }: { agentId: string; run: RunRecord }) {
 }
 
 const FINISHED = new Set<RunRecord["status"]>(["completed", "failed", "cancelled"]);
-
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result ?? "");
-      const comma = result.indexOf(",");
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
-    reader.readAsDataURL(file);
-  });
-}
 
 /** Parses an SSE ReadableStream into individual event records. */
 async function consumeSse(

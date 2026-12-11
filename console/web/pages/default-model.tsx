@@ -14,6 +14,7 @@ import { ModelCombobox } from "@/components/model-combobox";
 import { SettingsSection } from "@/components/settings-section";
 import { api, ApiError, useApi, type AccountSettings, type AgentPage, type AgentSummary, type Me } from "@/lib/api";
 import { FOLLOW_DEFAULT, followsDefault } from "@/lib/default-model";
+import { formatCount } from "@/lib/format";
 import { Link } from "@/lib/router";
 import { providerName } from "@/lib/providers";
 import { cn } from "@/lib/utils";
@@ -23,8 +24,7 @@ const PARALLEL = 4;
 /** Agents per page when the switch walks every agent. */
 const PAGE = 200;
 
-const count = new Intl.NumberFormat("en-US");
-const agents = (n: number) => (n === 1 ? "1 agent" : `${count.format(n)} agents`);
+const agents = (n: number) => (n === 1 ? "1 agent" : `${formatCount(n)} agents`);
 const providerOf = (model: string) => model.split("/")[0] ?? "";
 /**
  * A model id in running text: mono, never broken inside from 640px up. On phones a long one (OpenRouter's run past 40
@@ -192,7 +192,7 @@ export function DefaultModelSection({ onAddKey }: { onAddKey: (provider: string)
                 </div>
                 {switchable > 0 && (
                   <Button variant="outline" size="sm" className="shrink-0" onClick={() => { setResult(undefined); setConfirming(true); }}>
-                    {switchable === 1 && counts.ownModel === 1 ? "Switch it to the default" : `Switch ${count.format(switchable)} to the default`}
+                    {switchable === 1 && counts.ownModel === 1 ? "Switch it to the default" : `Switch ${formatCount(switchable)} to the default`}
                   </Button>
                 )}
               </div>
@@ -273,10 +273,10 @@ function OwnModelLine({ own, inKeySet }: { own: number; inKeySet: number }) {
   const keySet = inKeySet === 0 ? ""
     : inKeySet === own ? (own === 1 ? " It uses a model key set, so it keeps its model." : " They use model key sets, so they keep theirs.")
       : inKeySet === 1 ? " 1 uses a model key set, so it keeps its model."
-        : ` ${count.format(inKeySet)} use model key sets, so they keep theirs.`;
+        : ` ${formatCount(inKeySet)} use model key sets, so they keep theirs.`;
   return (
     <p className="text-muted-foreground text-[13px]/5">
-      {own === 1 ? "1 agent has a model of its own." : `${count.format(own)} agents have a model of their own.`}{keySet}
+      {own === 1 ? "1 agent has a model of its own." : `${formatCount(own)} agents have a model of their own.`}{keySet}
     </p>
   );
 }
@@ -296,7 +296,7 @@ function Names({ list }: { list: AgentSummary[] }) {
           {link(agent)}
         </span>
       ))}
-      {list.length > 3 && <> and {count.format(list.length - 3)} more</>}
+      {list.length > 3 && <> and {formatCount(list.length - 3)} more</>}
     </>
   );
 }
@@ -420,7 +420,7 @@ function SwitchDialog({ expected, target, onClose, onDone }: {
     <AlertDialog open onOpenChange={open => { if (!open && !running) onClose(); }}>
       <AlertDialogContent>
         <AlertDialogHeader className="place-items-start text-left">
-          <AlertDialogTitle>{one ? `Switch ${pinned[0].key} to the account default?` : `Switch ${count.format(n)} agents to the account default?`}</AlertDialogTitle>
+          <AlertDialogTitle>{one ? `Switch ${pinned[0].key} to the account default?` : `Switch ${formatCount(n)} agents to the account default?`}</AlertDialogTitle>
           <AlertDialogDescription>
             {one ? "From its next run it uses " : "From their next run they use "}
             <span className="text-foreground"><Id>{target}</Id></span>
@@ -432,7 +432,7 @@ function SwitchDialog({ expected, target, onClose, onDone }: {
         ) : !list ? (
           <p className="text-muted-foreground flex items-center gap-2 text-[13px]/5">
             <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-            Finding the agents{loaded.total > 0 && `… ${count.format(loaded.done)} of ${count.format(loaded.total)}`}
+            Finding the agents{loaded.total > 0 && `… ${formatCount(loaded.done)} of ${formatCount(loaded.total)}`}
           </p>
         ) : (
           <>
@@ -441,12 +441,12 @@ function SwitchDialog({ expected, target, onClose, onDone }: {
                 <p className="text-muted-foreground min-w-0 text-[13px]/5">
                   {scoped.length === 1
                     ? <><RefLink to={`agents/${scoped[0].id}/settings`}>{scoped[0].key}</RefLink> keeps its model: it uses a model key set, whose keys may not cover the default. Switch it from its settings.</>
-                    : `${count.format(scoped.length)} agents in model key sets keep their model: those keys may not cover the default. Switch them from their settings.`}
+                    : `${formatCount(scoped.length)} agents in model key sets keep their model: those keys may not cover the default. Switch them from their settings.`}
                 </p>
-                {scoped.length > 1 && <Fold label={`Show the ${count.format(scoped.length)} in model key sets`} list={scoped} detail={agent => agent.keyScope ?? ""} />}
+                {scoped.length > 1 && <Fold label={`Show the ${formatCount(scoped.length)} in model key sets`} list={scoped} detail={agent => agent.keyScope ?? ""} />}
               </div>
             )}
-            {n > 1 && <Fold label={`Show the ${count.format(n)} agents`} list={pinned} detail={agent => agent.model} />}
+            {n > 1 && <Fold label={`Show the ${formatCount(n)} agents`} list={pinned} detail={agent => agent.model} />}
             {n === 0 && <p className="text-muted-foreground text-[13px]/5">No agent left to switch: the rest use model key sets.</p>}
           </>
         )}
@@ -455,7 +455,7 @@ function SwitchDialog({ expected, target, onClose, onDone }: {
           {!(list && n === 0) && (
             <Button disabled={running || !list} onClick={() => void run()}>
               {running && <Loader2 className="animate-spin" data-icon="inline-start" />}
-              {running ? `Switching ${count.format(done)} of ${count.format(n)}…` : one ? "Switch agent" : `Switch ${count.format(n)} agents`}
+              {running ? `Switching ${formatCount(done)} of ${formatCount(n)}…` : one ? "Switch agent" : `Switch ${formatCount(n)} agents`}
             </Button>
           )}
         </AlertDialogFooter>

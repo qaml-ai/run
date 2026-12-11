@@ -1,12 +1,11 @@
 import { ShoppingCart } from "lucide-react";
 import type { AdminFreeCreditAccount, AdminFreeCreditBucket, AdminRevenue } from "../../../../shared/ops-types";
-import { ago, compact, count, micros, month, percent, plural, usd, useOps, type OpsRange } from "@/lib/ops";
+import { ago, count, dollarTick, micros, month, percent, plural, usd, useOps, type OpsRange } from "@/lib/ops";
 import { ColumnChart, dayColumn, FOCUS, Meter, ORDINAL, SplitBar } from "./charts";
 import { cn } from "@/lib/utils";
 import { DataTable, Empty, Hint, Panel, Ready, Section, Stat, Stats, type Column } from "./parts";
 
 const MICRO = 1_000_000;
-const dollarTick = (value: number) => `$${compact(value)}`;
 /** As tall as a chart with its table view, so an empty card sits level with a drawn one. */
 const CHART_EMPTY = "min-h-[236px]";
 

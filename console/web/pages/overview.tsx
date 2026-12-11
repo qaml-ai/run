@@ -13,7 +13,7 @@ import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHea
 import { useApi, type AgentList, type AgentSummary, type Billing, type Channel, type UsageResponse } from "@/lib/api";
 import { useAgentIndex } from "@/lib/agent-index";
 import { listedAgents } from "@/lib/agents";
-import { formatUsd } from "@/lib/format";
+import { formatCount, formatUsd } from "@/lib/format";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate } from "@/lib/router";
 import { STATUS, agentStatus, byAttention, needsYou } from "@/lib/status";
@@ -28,8 +28,6 @@ const TOP_ROWS = 6;
 const AGENT_ROWS = 8;
 /** Rows in Needs you before "All N" takes over. */
 const NEEDS_ROWS = 5;
-
-const count = new Intl.NumberFormat("en-US");
 
 /**
  * Home once setup is done: is everything OK, and what is it costing. First what needs you (only while something
@@ -108,7 +106,7 @@ function Figures({ summary, agents, total, failures, billing }: {
         },
         {
           label: "Model calls today",
-          value: summary ? count.format(summary.callsToday) : loading,
+          value: summary ? formatCount(summary.callsToday) : loading,
           extra: <Meta>Since 00:00 UTC</Meta>,
         },
         {
@@ -116,12 +114,12 @@ function Figures({ summary, agents, total, failures, billing }: {
           label: "Running now",
           value: running === undefined ? loading : (
             <>
-              {count.format(running)}
-              {limit != null && <span className="text-muted-foreground text-base font-normal"> of {count.format(limit)}</span>}
+              {formatCount(running)}
+              {limit != null && <span className="text-muted-foreground text-base font-normal"> of {formatCount(limit)}</span>}
             </>
           ),
           // What "of 10" means, in the line itself: no (i) to open for it.
-          extra: limit != null && <Meta>Your plan runs up to {count.format(limit)} at once</Meta>,
+          extra: limit != null && <Meta>Your plan runs up to {formatCount(limit)} at once</Meta>,
         },
         // Agents with a failed run in the last day, in alert red above 0 and linking to them. A server from before run
         // status reports no failures: the slot shows the agent count, as it did.
@@ -130,13 +128,13 @@ function Figures({ summary, agents, total, failures, billing }: {
           // "2 agents" in the figure (agents with a failed run), the runs and the way to them on the line under it.
           value: (
             <>
-              <span className={cn(failures.agents > 0 && "text-destructive")}>{count.format(failures.agents)}</span>
+              <span className={cn(failures.agents > 0 && "text-destructive")}>{formatCount(failures.agents)}</span>
               <span className="text-muted-foreground text-base font-normal"> {failures.agents === 1 ? "agent" : "agents"}</span>
             </>
           ),
           extra: failures.agents > 0 ? (
             <Meta className="flex flex-wrap items-center gap-x-1.5">
-              <span>{count.format(failures.runs)} {failures.runs === 1 ? "run" : "runs"} failed ·</span>
+              <span>{formatCount(failures.runs)} {failures.runs === 1 ? "run" : "runs"} failed ·</span>
               <MoreLink to="agents?show=failed">Show them</MoreLink>
             </Meta>
           ) : <Meta>No failed runs</Meta>,
@@ -144,10 +142,10 @@ function Figures({ summary, agents, total, failures, billing }: {
           label: "Agents",
           value: agents ? (
             <Link to="agents" className="decoration-foreground/30 underline-offset-4 hover:underline">
-              {count.format(total ?? agents.length)}
+              {formatCount(total ?? agents.length)}
             </Link>
           ) : loading,
-          extra: active !== undefined && agents?.length ? <Meta>{active ? `${count.format(active)} active this week` : "None active this week"}</Meta> : undefined,
+          extra: active !== undefined && agents?.length ? <Meta>{active ? `${formatCount(active)} active this week` : "None active this week"}</Meta> : undefined,
         },
       ]}
     />
@@ -268,8 +266,8 @@ function NeedsYouPanel({ agents, channels, loaded }: { agents: AgentSummary[]; c
   const waiting = agents.filter(agent => agentStatus(agent).label === STATUS.needsInput.label).length;
   const failing = agents.length - waiting;
   const summary = [
-    waiting ? `${count.format(waiting)} waiting for an answer` : "",
-    failing ? `${count.format(failing)} whose latest run failed` : "",
+    waiting ? `${formatCount(waiting)} waiting for an answer` : "",
+    failing ? `${formatCount(failing)} whose latest run failed` : "",
   ].filter(Boolean).join(", ");
   return (
     <TableFrame className="mb-4">
@@ -279,9 +277,9 @@ function NeedsYouPanel({ agents, channels, loaded }: { agents: AgentSummary[]; c
             <span aria-hidden="true" className="bg-foreground size-1.5 shrink-0" />
             Needs you
           </h2>
-          <p className="text-muted-foreground text-[13px]/[18px]">{summary}.{loaded !== undefined && ` Among your ${count.format(loaded)} most recently active agents.`}</p>
+          <p className="text-muted-foreground text-[13px]/[18px]">{summary}.{loaded !== undefined && ` Among your ${formatCount(loaded)} most recently active agents.`}</p>
         </div>
-        {agents.length > NEEDS_ROWS && <MoreLink to="agents?show=needs-you">All {count.format(agents.length)}</MoreLink>}
+        {agents.length > NEEDS_ROWS && <MoreLink to="agents?show=needs-you">All {formatCount(agents.length)}</MoreLink>}
       </div>
       <Table>
         <TableBody>

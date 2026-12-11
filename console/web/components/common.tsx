@@ -1,4 +1,4 @@
-import { Component, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Component, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { AlertCircle, Check, ChevronDown, Copy } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -57,15 +57,25 @@ export function ErrorAlert({ error, title = "Something went wrong", className }:
   );
 }
 
+/** Copies text to the clipboard and manages transient "Copied" feedback state. */
+export function useCopyFeedback(resetMs = 1500) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const copy = useCallback(async (value: string) => {
+    await navigator.clipboard.writeText(value);
+    setCopied(true);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(false), resetMs);
+  }, [resetMs]);
+  return { copied, copy };
+}
+
 /** Copies `value`; the icon turns into a check for 1.5s and screen readers hear "Copied". */
 export function CopyButton({ value, label = "Copy", className }: { value: string; label?: string; className?: string }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback();
   return (
-    <Button variant="ghost" size="icon-sm" aria-label={label} className={cn("text-muted-foreground hover:text-foreground", className)} onClick={async () => {
-      await navigator.clipboard.writeText(value);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    }}>
+    <Button variant="ghost" size="icon-sm" aria-label={label} className={cn("text-muted-foreground hover:text-foreground", className)} onClick={() => void copy(value)}>
       {copied ? <Check /> : <Copy />}
       <span className="sr-only" aria-live="polite">{copied ? "Copied" : ""}</span>
     </Button>

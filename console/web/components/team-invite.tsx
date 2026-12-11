@@ -5,7 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupCard } from "@/components/ui/radio-group";
-import { ErrorAlert } from "@/components/common";
+import { ErrorAlert, useCopyFeedback } from "@/components/common";
 import { revealFirstInvalid } from "@/lib/focus";
 import {
   inviteExpired, inviteTeam, isEmail, namedAfter, plural, renameTeam, resendInvite, ROLE_DESCRIPTIONS, ROLE_LABELS, splitEmails,
@@ -25,7 +25,7 @@ export function CopyLinkButton({ url, label, variant = "ghost", compact = false,
   compact?: boolean;
   className?: string;
 }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback();
   return (
     <Button
       type="button"
@@ -33,11 +33,9 @@ export function CopyLinkButton({ url, label, variant = "ghost", compact = false,
       variant={variant}
       aria-label={label}
       className={cn(variant === "ghost" && "text-muted-foreground hover:text-foreground", className)}
-      onClick={async event => {
+      onClick={event => {
         event.stopPropagation();
-        await navigator.clipboard.writeText(url);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
+        void copy(url);
       }}
     >
       {copied ? <Check data-icon="inline-start" /> : <Link2 data-icon="inline-start" />}

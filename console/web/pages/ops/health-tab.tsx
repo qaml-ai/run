@@ -1,11 +1,10 @@
 import type { AdminCheck, AdminHealth, AdminNode, AdminPayer, AdminSpendAccount } from "../../../../shared/ops-types";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { compact, count, month, percent, plural, usd, useOps, type OpsRange } from "@/lib/ops";
+import { compact, count, dollarTick, month, percent, plural, usd, useOps, type OpsRange } from "@/lib/ops";
 import { ColumnChart, dayColumn, FOCUS, HBars, INK, MID, type BarItem } from "./charts";
 import { DataTable, Empty, KindBadge, Panel, Ready, Section, Stat, Stats, StatusMark, type Column } from "./parts";
 
 const COST_EXPLORER = "https://us-east-1.console.aws.amazon.com/cost-management/home";
-const dollarTick = (value: number) => `$${compact(value)}`;
 
 const PAYERS: Record<AdminPayer, { label: string; hint: string }> = {
   paying: { label: "Paying accounts", hint: "Accounts that bought credit" },

@@ -5,9 +5,7 @@ import { RepoBrowser, uploadFiles, uploadLabel } from "@/components/repo-browser
 import { Button } from "@/components/ui/button";
 import { api, type AgentDetail } from "@/lib/api";
 import { Link } from "@/lib/router";
-
-/** "refs/heads/main" → "main". */
-export const branchName = (ref: string) => ref.replace(/^refs\/heads\//, "");
+import { branchName } from "@/lib/utils";
 
 const INTRO = "Files this agent keeps between runs. Each upload or delete saves a new version.";
 

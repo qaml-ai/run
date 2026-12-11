@@ -1,4 +1,5 @@
 import { accountLabel, api, type ApiError, type Me } from "@/lib/api";
+import { joinWords, plural } from "@/lib/format";
 
 // ---- The Teams API (GET /v2/team and friends; session-level routes under /console/auth) ----
 
@@ -228,10 +229,7 @@ export function splitEmails(text: string): string[] {
 }
 
 /** "a", "a and b", "a, b and c"; or "a or b" to ask any one of them. */
-export const joinWords = (items: string[], last: "and" | "or" = "and") =>
-  items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} ${last} ${items.at(-1)}`;
-
-export const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+export { joinWords, plural };
 
 // ---- Invites ----
 

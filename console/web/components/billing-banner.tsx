@@ -4,6 +4,7 @@ import { buttonVariants } from "@/components/ui/button";
 import { type Billing } from "@/lib/api";
 import { formatUsd } from "@/lib/format";
 import { Link } from "@/lib/router";
+import { utcDay } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 
 /** Under $2 credit is low whatever the spend; at $0 agents on included models stop. */
@@ -44,8 +45,6 @@ export type SpendRate =
   | { kind: "early" }
   | { kind: "quiet"; days: number }
   | { kind: "rate"; days: number; perDayUsd: number };
-
-const utcDay = (at: number) => new Date(at).toISOString().slice(0, 10);
 
 export function spendRate(usage: Billing["usage"] | undefined, now = Date.now()): SpendRate {
   const spent = (usage ?? []).filter(row => row.costUsd > 0);
