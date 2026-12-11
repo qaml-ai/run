@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -10,6 +11,16 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		"ALLOW_DEV_VAULT_SECRET",
 		"CAMELRUN_SANDBOX_DRIVER",
 		"CAMELRUN_ALLOW_DEV_FAKE_SANDBOX",
+		"CAMELRUN_STORE_FS_ROOT",
+		"CAMELRUN_CONTAINER_HOST",
+		"CAMELRUN_CONTAINER_RUNTIME",
+		"CAMELRUN_CONTAINER_IMAGE",
+		"CAMELRUN_CONTAINER_MEMORY_MB",
+		"CAMELRUN_CONTAINER_CPUS",
+		"CAMELRUN_CONTAINER_PIDS_LIMIT",
+		"CAMELRUN_CONTAINER_NETWORK",
+		"CAMELRUN_CONTAINER_WORKSPACE_ROOT",
+		"CAMELRUN_CONTAINER_PULL_POLICY",
 		"ALLOW_LOOPBACK_URLS",
 		"CAMELRUN_STORE_BACKEND",
 		"CAMELRUN_BLOB_BACKEND",
@@ -45,8 +56,15 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	if cfg.AllowDevFakeSandbox {
 		t.Fatal("expected AllowDevFakeSandbox to default to false")
 	}
-	if cfg.SandboxDriver != "sprites" {
-		t.Fatalf("expected SandboxDriver default 'sprites', got %q", cfg.SandboxDriver)
+	if cfg.SandboxDriver != "container" {
+		t.Fatalf("expected SandboxDriver default 'container', got %q", cfg.SandboxDriver)
+	}
+	if cfg.ContainerHost != "unix:///var/run/docker.sock" || cfg.ContainerRuntime != "" ||
+		cfg.ContainerImage != "debian:bookworm-slim" || cfg.ContainerMemoryMB != 512 ||
+		cfg.ContainerCPUs != 1.0 || cfg.ContainerPidsLimit != 256 ||
+		cfg.ContainerNetwork != "none" || cfg.ContainerPullPolicy != "if-not-present" ||
+		cfg.ContainerWorkspaceRoot != filepath.Join("./camelrun-data", "workspaces") {
+		t.Fatalf("unexpected container defaults: %+v", cfg)
 	}
 	if cfg.AllowLoopbackURLs {
 		t.Fatal("expected AllowLoopbackURLs to default to false")
@@ -77,13 +95,15 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	}
 	t.Setenv("CAMELRUN_STORE_BACKEND", "")
 
-	badDrv := cfg
-	badDrv.SandboxDriver = "docker"
-	if err := badDrv.Validate(); err == nil {
-		t.Fatal("expected unknown SandboxDriver to fail validation")
+	for _, badSandbox := range []string{"sprites", "docker", "unknown"} {
+		badDrv := cfg
+		badDrv.SandboxDriver = badSandbox
+		if err := badDrv.Validate(); err == nil {
+			t.Fatalf("expected unknown SandboxDriver %q to fail validation", badSandbox)
+		}
 	}
 
-	for _, drv := range []string{"sprites", "fake"} {
+	for _, drv := range []string{"container", "fake"} {
 		for _, sb := range []string{"mem", "fs", "s3", "s3-express", "azure"} {
 			c := cfg
 			c.StoreBackend = sb
@@ -108,7 +128,27 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 			c.PeerAdvertiseURL = "http://127.0.0.1:8080"
 			c.FleetSecret = "too-short"
 		},
-		"poll_max_lt_base": func(c *Config) { c.WorkerPollInterval = time.Second; c.WorkerPollMaxInterval = 100 * time.Millisecond },
+		"poll_max_lt_base":      func(c *Config) { c.WorkerPollInterval = time.Second; c.WorkerPollMaxInterval = 100 * time.Millisecond },
+		"bad_host_scheme":       func(c *Config) { c.ContainerHost = "ssh://example.com" },
+		"bad_host_unix_rel":     func(c *Config) { c.ContainerHost = "unix://var/run/docker.sock" },
+		"bad_host_tcp_no_port":  func(c *Config) { c.ContainerHost = "tcp://127.0.0.1" },
+		"bad_host_space":        func(c *Config) { c.ContainerHost = "http://127.0.0.1:2375/bad path" },
+		"bad_runtime_chars":     func(c *Config) { c.ContainerRuntime = "runsc;rm -rf /" },
+		"bad_runtime_lead_dot":  func(c *Config) { c.ContainerRuntime = ".runsc" },
+		"bad_image_flag":        func(c *Config) { c.ContainerImage = "--privileged" },
+		"bad_image_space":       func(c *Config) { c.ContainerImage = "debian bookworm" },
+		"bad_network_host":      func(c *Config) { c.ContainerNetwork = "host" },
+		"bad_network_HOST_case": func(c *Config) { c.ContainerNetwork = "HOST" },
+		"bad_network_container": func(c *Config) { c.ContainerNetwork = "container:other" },
+		"bad_network_ns":        func(c *Config) { c.ContainerNetwork = "ns:/proc/1/ns/net" },
+		"bad_network_chars":     func(c *Config) { c.ContainerNetwork = "bridge;evil" },
+		"bad_pull_policy":       func(c *Config) { c.ContainerPullPolicy = "sometimes" },
+		"bad_memory_low":        func(c *Config) { c.ContainerMemoryMB = 8 },
+		"bad_memory_neg":        func(c *Config) { c.ContainerMemoryMB = -1 },
+		"bad_cpus_low":          func(c *Config) { c.ContainerCPUs = 0.001 },
+		"bad_cpus_high":         func(c *Config) { c.ContainerCPUs = 512 },
+		"bad_pids_low":          func(c *Config) { c.ContainerPidsLimit = 4 },
+		"bad_ws_nul":            func(c *Config) { c.ContainerWorkspaceRoot = "/tmp/ws\x00bad" },
 	} {
 		bad := cfg
 		mutate(&bad)
@@ -129,6 +169,13 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		"CAMELRUN_AUTO_COMPACT_RATIO":       "1.5",
 		"CAMELRUN_AUTO_COMPACT_ENABLED":     "notabool",
 		"CAMELRUN_HEAD_MAX_STEPS":           "-1",
+		"CAMELRUN_CONTAINER_MEMORY_MB":      "0",
+		"CAMELRUN_CONTAINER_CPUS":           "-2",
+		"CAMELRUN_CONTAINER_PIDS_LIMIT":     "abc",
+		"CAMELRUN_CONTAINER_NETWORK":        "host",
+		"CAMELRUN_CONTAINER_RUNTIME":        "bad runtime!",
+		"CAMELRUN_CONTAINER_HOST":           "ftp://bad",
+		"CAMELRUN_CONTAINER_PULL_POLICY":    "invalid",
 	} {
 		t.Setenv(envKey, badVal)
 		c := LoadFromEnv()
@@ -154,5 +201,20 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		cValid.BlobSpillBytes != 64_000 || cValid.ToolOutputMaxBytes != 2<<20 ||
 		cValid.AutoCompactRatio != 0.75 || cValid.AutoCompactMaxTokens != 50000 || cValid.HeadMaxRunSummaries != 150 {
 		t.Fatalf("unexpected parsed memory config: %+v", cValid)
+	}
+
+	// Valid container runtime/host/network/limit overrides validate cleanly.
+	for _, rt := range []string{"", "runc", "runsc", "kata", "kata-runtime", "io.containerd.kata.v2"} {
+		t.Setenv("CAMELRUN_CONTAINER_RUNTIME", rt)
+		t.Setenv("CAMELRUN_CONTAINER_HOST", "tcp://127.0.0.1:2375")
+		t.Setenv("CAMELRUN_CONTAINER_NETWORK", "bridge")
+		t.Setenv("CAMELRUN_CONTAINER_MEMORY_MB", "1024")
+		t.Setenv("CAMELRUN_CONTAINER_CPUS", "1.5")
+		t.Setenv("CAMELRUN_CONTAINER_PIDS_LIMIT", "512")
+		t.Setenv("CAMELRUN_CONTAINER_PULL_POLICY", "always")
+		cCont := LoadFromEnv()
+		if err := cCont.Validate(); err != nil {
+			t.Fatalf("valid container config (runtime=%q) failed Validate(): %v", rt, err)
+		}
 	}
 }

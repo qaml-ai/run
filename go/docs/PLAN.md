@@ -126,7 +126,7 @@ Observed baseline (`facts.md`): `1×` = `~210,000 runs/mo` (`~6,600–7,000/day`
 | `VoiceCallDO` (`voice-call-do.ts`) | `voice/<callId>.json` CAS + `timers/` (M6) | Single-writer call lease, persistent charge retry via idempotent `ledger/refs/` keys |
 | `ChannelDO` (`channels/channel-do.ts`) | `channels/<id>/head.json` CAS + `inbox/` / `outbox/` (M6) | Per-target FIFO outbox, dedupe keys, disabled channel outbox hold |
 | `CamelfsLineageDO` (`camelfs/lineage-do.ts`) | `v2/camelfsd` `repo.Engine` + S3 `ObjectStore` CAS refs (M4) | Content-addressed SHA-256 trees/commits/blobs, CAS refs + fencing `leaseEpoch`, fork handover durability |
-| `CamelfsContainerDO` (`camelfs/container-do.ts`) | `SandboxDriver` (Fly Sprites/Machines + `camelfs-cf-containerd` / local driver) (M2/M4) | Policy-isolated VMs, idempotent `exec_id` receipts, idle reaping without reaping active commands |
+| `CamelfsContainerDO` (`camelfs/container-do.ts`) | `SandboxDriver` (`ContainerDriver` OCI Engine API + `camelfs-cf-containerd` / local driver) (M2/M4) | Hardened OCI containers (`runc`/`runsc`/`kata`), idempotent `exec_id` receipts, idle reaping without reaping active commands |
 | `CamelfsObjectIndexDO` (`camelfs/object-index.ts`) | Sharded owner manifests + CAS condemned tombstones in S3 (M4) | Race-free register vs GC sweep |
 | `SignupGuardDO` (`signup-guard-do.ts`) | `signup/limits/<hash>.json`, `signup/invites/<codeSafe>.json` CAS (M6) | Sliding-window rate limits, `If-None-Match: *` single-use invite claim |
 | `AgentCoreDO` (`compat/agentcore/store.ts`) | `agentcore/<tid>/...` S3 objects + token dedupe (M5/M6) | `client_token` idempotency, TTL reaping |
@@ -163,7 +163,7 @@ go/
     ├── events/                   # In-process pub/sub broker + SSEBridge + WS local-tool hub
     ├── engine/                   # Durable Go agent loop, journal/compaction, tools, adaptive worker, SIGKILL tests
     ├── api/                      # net/http v2 REST & WebSocket handlers + E2E + scale-out tests
-    ├── sandbox/                  # [M2] Fly Sprites/Machines SandboxDriver + deterministic JS codemode/workflows
+    ├── sandbox/                  # [M2] Self-managed OCI ContainerDriver + deterministic JS codemode/workflows
     ├── billing/                  # [M3] OpenRouter at-cost & generation polling, Stripe, sharded/abuse controls
     ├── camelfs/                  # [M4] Reused v2/camelfsd engine, blobs, lineage, swarms
     ├── compat/                   # [M5] CMA (/anthropic/v1), OpenAI Agents (/openai/v1), AgentCore
@@ -175,7 +175,7 @@ go/
 ## 7. Milestones
 
 - **M1 (Done)**: Skeleton, config, `apierr`, `crypto`, `auth`, `ObjectStore` (Mem + cross-process `flock` FS + pure-Go SigV4 S3 with `ListObjectsV2` & `429` retry), pure-S3 `s3store` (zero SQL/Postgres/SQLite, lease epoch fencing, batched journals & events, minute-bucketed timers, CAS billing ledger & outbox), `llm`, `events` (SSE bridge), durable `engine`, core `/v2` REST + WS API, `camelrund`, `SIGKILL` subprocess & HTTP-S3 durability + zombie-writer tests, Cost-Per-Run model, draft PR.
-- **M2 (Done)**: Builtin tools (`files`, `bash`, `web`, `human`, `delegate`, `skills`, `history`, `tool_search`), Fly Sprites/Machines + fake `SandboxDriver`, deterministic JS `codemode`/workflow runtime (Sobek VM, journaled clock/PRNG, `wf.*`, `step_cache`, `attempt_epoch`, `parkWorkflowTx`), durable `wf.sleep` timers on `timers/`, async 202 webhook tools + Ed25519 JWKS callbacks, WS local tools, MCP `2026-07-28` Tasks & elicitation, auto-park/resume + real `SIGKILL` tests + Stage 1 E.17 multi-worker scale-out test.
+- **M2 (Done)**: Builtin tools (`files`, `bash`, `web`, `human`, `delegate`, `skills`, `history`, `tool_search`), self-managed OCI `ContainerDriver` + fake `SandboxDriver`, deterministic JS `codemode`/workflow runtime (Sobek VM, journaled clock/PRNG, `wf.*`, `step_cache`, `attempt_epoch`, `parkWorkflowTx`), durable `wf.sleep` timers on `timers/`, async 202 webhook tools + Ed25519 JWKS callbacks, WS local tools, MCP `2026-07-28` Tasks & elicitation, auto-park/resume + real `SIGKILL` tests + Stage 1 E.17 multi-worker scale-out test.
 - **M2.5 + Cleanup Round (Done)**: Added `AzureBlobObjectStore` (SharedKey 0-byte signing fixed, `NextMarker` pagination, ZRS/LRS), thin `S3ExpressObjectStore` folded into `S3ObjectStore` (`CreateSession`, unsorted/no-`start-after` Express listing handled client-side), signed 1-hop HMAC peer owner routing (target-node-bound HMAC, 32B secret floor, fail-closed `503 owner_unavailable` on ambiguous mutating forwards, 4 MiB body limit, complete-frame `lastSeq` SSE proxy fallback), adaptive idle polling backoff + due-timer sleep, lease-renewal per-call deadlines + expiry watchdog, shared `netguard` SSRF defense (incl. `mcpclient`), and billing gap fixes (`RecordPendingCost` retry/fail + compaction outbox CAS).
   > Fleet durability and tiered Express->Standard were prototyped in 39afc4cfa and removed after real-cloud measurements (Azure Premium ZRS ~= S3 Express latency with 3-zone sync durability); see git history.
 

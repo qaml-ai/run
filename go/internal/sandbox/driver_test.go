@@ -2,10 +2,6 @@ package sandbox
 
 import (
 	"context"
-	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -85,62 +81,6 @@ func TestFakeDriverAndPathSafety(t *testing.T) {
 	}
 }
 
-func TestFlySpritesDriverHTTP(t *testing.T) {
-	ctx := context.Background()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer tok_1" {
-			w.WriteHeader(401)
-			return
-		}
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/sprites":
-			w.WriteHeader(201)
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/exec"):
-			var req map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			_ = json.NewEncoder(w).Encode(ExecResult{ExitCode: 0, Stdout: "ok:" + req["command"].(string), DurationMs: 7})
-		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/fs"):
-			_, _ = io.ReadAll(r.Body)
-			w.WriteHeader(200)
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/fs"):
-			if r.URL.Query().Get("list") == "1" {
-				_ = json.NewEncoder(w).Encode(map[string]any{"entries": []FileEntry{{Path: "a.txt", Size: 3}}})
-			} else {
-				_, _ = w.Write([]byte("abc"))
-			}
-		case r.Method == http.MethodDelete:
-			w.WriteHeader(204)
-		default:
-			w.WriteHeader(404)
-		}
-	}))
-	defer srv.Close()
-
-	drv := NewFlySpritesDriver(srv.URL, "tok_1", "org_1")
-	ag := &model.AgentConfig{ID: "ag_fly1"}
-	if err := drv.EnsureWorkspace(ctx, ag); err != nil {
-		t.Fatalf("EnsureWorkspace: %v", err)
-	}
-	if err := drv.WriteFile(ctx, ag, "a.txt", []byte("abc")); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-	b, err := drv.ReadFile(ctx, ag, "a.txt")
-	if err != nil || string(b) != "abc" {
-		t.Fatalf("ReadFile: (%q, %v)", b, err)
-	}
-	ents, err := drv.ListDir(ctx, ag, "")
-	if err != nil || len(ents) != 1 || ents[0].Path != "a.txt" {
-		t.Fatalf("ListDir: (%+v, %v)", ents, err)
-	}
-	er, err := drv.Exec(ctx, ag, ExecRequest{Command: "pwd"})
-	if err != nil || er.Stdout != "ok:pwd" || er.DurationMs != 7 {
-		t.Fatalf("Exec: (%+v, %v)", er, err)
-	}
-	if err := drv.Destroy(ctx, ag.ID); err != nil {
-		t.Fatalf("Destroy: %v", err)
-	}
-}
-
 func TestFakeDriverStripsServerEnvironmentSecrets(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -176,6 +116,10 @@ func TestNewDriverRejectsUnknown(t *testing.T) {
 	if _, err := NewDriver(config.Config{SandboxDriver: "unknown-driver"}); err == nil {
 		t.Fatal("expected unknown sandbox driver to fail instead of falling back")
 	}
+	errDrv, err := NewDriver(config.Config{SandboxDriver: "sprites"})
+	if err == nil || !strings.Contains(err.Error(), "supported: container, fake") {
+		t.Fatalf("expected sprites driver to be rejected with supported list, got (%v, %v)", errDrv, err)
+	}
 	if _, err := NewDriver(config.Config{SandboxDriver: "fake"}); err == nil {
 		t.Fatal("expected fake sandbox driver to fail unless AllowDevFakeSandbox is explicitly set")
 	}
@@ -192,11 +136,11 @@ func TestNewDriverRejectsUnknown(t *testing.T) {
 	if _, ok := fakeDrv.(*FakeDriver); !ok {
 		t.Fatalf("expected *FakeDriver, got %T", fakeDrv)
 	}
-	drv, err := NewDriver(config.Config{SandboxDriver: ""})
+	drv, err := NewDriver(config.Config{SandboxDriver: "", ContainerWorkspaceRoot: t.TempDir()})
 	if err != nil {
 		t.Fatalf("default NewDriver: %v", err)
 	}
-	if _, ok := drv.(*FlySpritesDriver); !ok {
-		t.Fatalf("default NewDriver returned %T, want *FlySpritesDriver", drv)
+	if _, ok := drv.(*ContainerDriver); !ok {
+		t.Fatalf("default NewDriver returned %T, want *ContainerDriver", drv)
 	}
 }

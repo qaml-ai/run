@@ -1,5 +1,6 @@
 // Package sandbox defines a portable workspace and shell execution driver
-// supporting local directory fakes for tests/dev and Fly Sprites/Machines HTTP APIs.
+// supporting self-managed OCI containers (Docker/Moby Engine API with runc, runsc, or kata)
+// and a dev/test-only local directory fake.
 package sandbox
 
 import (
@@ -38,7 +39,7 @@ type FileEntry struct {
 	Size  int64  `json:"size"`
 }
 
-// Driver abstracts stateful per-agent sandboxes (Fake local workspace or Fly Sprites).
+// Driver abstracts stateful per-agent sandboxes (OCI container or dev/test FakeDriver).
 type Driver interface {
 	EnsureWorkspace(ctx context.Context, ag *model.AgentConfig) error
 	Exec(ctx context.Context, ag *model.AgentConfig, req ExecRequest) (ExecResult, error)
@@ -52,15 +53,29 @@ type Driver interface {
 func NewDriver(cfg config.Config) (Driver, error) {
 	drv := strings.ToLower(strings.TrimSpace(cfg.SandboxDriver))
 	if drv == "" {
-		drv = "sprites"
+		drv = "container"
 	}
 	switch drv {
-	case "sprites":
-		drv := NewFlySpritesDriver(cfg.FlySpritesAPIURL, cfg.FlySpritesToken, cfg.FlySpritesOrg)
-		if cfg.ToolOutputMaxBytes > 0 {
-			drv.MaxOutputBytes = cfg.ToolOutputMaxBytes
+	case "container":
+		wsRoot := strings.TrimSpace(cfg.ContainerWorkspaceRoot)
+		if wsRoot == "" {
+			wsRoot = strings.TrimSpace(cfg.SandboxDir)
 		}
-		return drv, nil
+		if wsRoot == "" && strings.TrimSpace(cfg.StoreFSRoot) != "" {
+			wsRoot = filepath.Join(cfg.StoreFSRoot, "workspaces")
+		}
+		return NewContainerDriver(ContainerOptions{
+			Host:           cfg.ContainerHost,
+			Runtime:        cfg.ContainerRuntime,
+			Image:          cfg.ContainerImage,
+			MemoryMB:       cfg.ContainerMemoryMB,
+			CPUs:           cfg.ContainerCPUs,
+			PidsLimit:      cfg.ContainerPidsLimit,
+			Network:        cfg.ContainerNetwork,
+			WorkspaceRoot:  wsRoot,
+			PullPolicy:     cfg.ContainerPullPolicy,
+			MaxOutputBytes: cfg.ToolOutputMaxBytes,
+		})
 	case "fake":
 		if !cfg.AllowDevFakeSandbox {
 			return nil, fmt.Errorf("fake sandbox driver is disabled unless CAMELRUN_ALLOW_DEV_FAKE_SANDBOX=true is explicitly set (dev/test only)")
@@ -78,19 +93,49 @@ func NewDriver(cfg config.Config) (Driver, error) {
 		}
 		return fdrv, nil
 	default:
-		return nil, fmt.Errorf("unknown sandbox driver %q (supported: sprites, fake)", cfg.SandboxDriver)
+		return nil, fmt.Errorf("unknown sandbox driver %q (supported: container, fake)", cfg.SandboxDriver)
 	}
+}
+
+// SafeRelPath validates and cleans a relative workspace path, rejecting NUL bytes, absolute paths, and '..' segments.
+func SafeRelPath(rel string) (string, error) {
+	if strings.ContainsRune(rel, 0) {
+		return "", fmt.Errorf("invalid_path: NUL byte is not allowed")
+	}
+	trimmed := strings.TrimSpace(rel)
+	if trimmed == "" || trimmed == "." {
+		return ".", nil
+	}
+	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "\\") || filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("invalid_path: absolute paths are not allowed (%q)", rel)
+	}
+	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	parts := strings.Split(normalized, "/")
+	clean := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return "", fmt.Errorf("invalid_path: '..' traversal is not allowed (%q)", rel)
+		}
+		clean = append(clean, seg)
+	}
+	if len(clean) == 0 {
+		return ".", nil
+	}
+	return strings.Join(clean, "/"), nil
 }
 
 // SafeJoin resolves rel inside root, rejecting path traversal or absolute escapes.
 func SafeJoin(root, rel string) (string, error) {
 	cleanedRoot := filepath.Clean(root)
-	cleanRel := filepath.ToSlash(strings.TrimSpace(rel))
-	if cleanRel == "" || cleanRel == "." {
-		return cleanedRoot, nil
+	cleanRel, err := SafeRelPath(rel)
+	if err != nil {
+		return "", err
 	}
-	if strings.HasPrefix(cleanRel, "/") {
-		return "", fmt.Errorf("invalid_path: absolute paths are not allowed (%q)", rel)
+	if cleanRel == "." {
+		return cleanedRoot, nil
 	}
 	joined := filepath.Clean(filepath.Join(cleanedRoot, filepath.FromSlash(cleanRel)))
 	if joined != cleanedRoot && !strings.HasPrefix(joined, cleanedRoot+string(filepath.Separator)) {

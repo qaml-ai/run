@@ -5,7 +5,10 @@ package config
 import (
 	"fmt"
 	"math"
+	"net"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -63,12 +66,18 @@ type Config struct {
 	ToolIdentityPrivateJWK       string
 	ToolIdentityNextPublicJWK    string
 	ToolIdentityPrevPublicJWK    string
-	SandboxDriver                string // "sprites" (default) | "fake"
+	SandboxDriver                string // "container" (default) | "fake"
 	AllowDevFakeSandbox          bool
 	SandboxDir                   string
-	FlySpritesAPIURL             string
-	FlySpritesToken              string
-	FlySpritesOrg                string
+	ContainerHost                string // "unix:///var/run/docker.sock" (default) | "tcp://..." | "http(s)://..."
+	ContainerRuntime             string // "" | "runc" | "runsc" | "kata" | ...
+	ContainerImage               string // default "debian:bookworm-slim"
+	ContainerMemoryMB            int
+	ContainerCPUs                float64
+	ContainerPidsLimit           int64
+	ContainerNetwork             string // "none" (default) | "bridge" | named network
+	ContainerWorkspaceRoot       string
+	ContainerPullPolicy          string // "if-not-present" (default) | "always" | "never"
 	WorkflowSleepParkThresholdMs int64
 	BuilderCutoverTenantID       string
 	WorkerEnabled                bool
@@ -120,12 +129,13 @@ func LoadFromEnv() Config {
 		ownerRouting = parseEnvBool("CAMELRUN_OWNER_ROUTING", ownerRouting, &parseErrs)
 	}
 
+	storeFSRoot := envStr("CAMELRUN_STORE_FS_ROOT", "./camelrun-data")
 	allowMockModels := parseEnvBool("ALLOW_MOCK_MODELS", true, &parseErrs)
 	autoCompactEnabled := parseEnvBool("CAMELRUN_AUTO_COMPACT_ENABLED", true, &parseErrs)
 	return Config{
 		ListenAddr:                   envStr("CAMELRUN_LISTEN_ADDR", ":8080"),
 		StoreBackend:                 storeBackend,
-		StoreFSRoot:                  envStr("CAMELRUN_STORE_FS_ROOT", "./camelrun-data"),
+		StoreFSRoot:                  storeFSRoot,
 		BlobBackend:                  blobBackend,
 		BlobFSRoot:                   envStr("CAMELRUN_BLOB_FS_ROOT", "./camelrun-blobs"),
 		S3Endpoint:                   os.Getenv("CAMELRUN_S3_ENDPOINT"),
@@ -170,12 +180,18 @@ func LoadFromEnv() Config {
 		ToolIdentityPrivateJWK:       os.Getenv("TOOL_IDENTITY_PRIVATE_JWK"),
 		ToolIdentityNextPublicJWK:    os.Getenv("TOOL_IDENTITY_NEXT_PUBLIC_JWK"),
 		ToolIdentityPrevPublicJWK:    os.Getenv("TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK"),
-		SandboxDriver:                strings.ToLower(envStr("CAMELRUN_SANDBOX_DRIVER", "sprites")),
+		SandboxDriver:                strings.ToLower(envStr("CAMELRUN_SANDBOX_DRIVER", "container")),
 		AllowDevFakeSandbox:          parseEnvBool("CAMELRUN_ALLOW_DEV_FAKE_SANDBOX", false, &parseErrs),
 		SandboxDir:                   envStr("CAMELRUN_SANDBOX_DIR", ""),
-		FlySpritesAPIURL:             envStr("FLY_SPRITES_API_URL", "https://api.sprites.dev"),
-		FlySpritesToken:              os.Getenv("FLY_SPRITES_TOKEN"),
-		FlySpritesOrg:                os.Getenv("FLY_SPRITES_ORG"),
+		ContainerHost:                envStr("CAMELRUN_CONTAINER_HOST", "unix:///var/run/docker.sock"),
+		ContainerRuntime:             envStr("CAMELRUN_CONTAINER_RUNTIME", ""),
+		ContainerImage:               envStr("CAMELRUN_CONTAINER_IMAGE", "debian:bookworm-slim"),
+		ContainerMemoryMB:            parseEnvInt("CAMELRUN_CONTAINER_MEMORY_MB", 512, &parseErrs),
+		ContainerCPUs:                parseEnvFloat("CAMELRUN_CONTAINER_CPUS", 1.0, &parseErrs),
+		ContainerPidsLimit:           int64(parseEnvInt("CAMELRUN_CONTAINER_PIDS_LIMIT", 256, &parseErrs)),
+		ContainerNetwork:             envStr("CAMELRUN_CONTAINER_NETWORK", "none"),
+		ContainerWorkspaceRoot:       envStr("CAMELRUN_CONTAINER_WORKSPACE_ROOT", filepath.Join(storeFSRoot, "workspaces")),
+		ContainerPullPolicy:          strings.ToLower(envStr("CAMELRUN_CONTAINER_PULL_POLICY", "if-not-present")),
 		WorkflowSleepParkThresholdMs: int64(parseEnvInt("CAMELRUN_WF_SLEEP_PARK_MS", 2000, &parseErrs)),
 		BuilderCutoverTenantID:       os.Getenv("BUILDER_CUTOVER_CREDIT_TENANT_ID"),
 		WorkerEnabled:                parseEnvBool("CAMELRUN_WORKER_ENABLED", true, &parseErrs),
@@ -239,13 +255,50 @@ func (c Config) Validate() error {
 	}
 	drv := strings.ToLower(strings.TrimSpace(c.SandboxDriver))
 	switch drv {
-	case "", "sprites":
+	case "", "container":
 	case "fake":
 		if !c.AllowDevFakeSandbox {
 			return fmt.Errorf("fake sandbox driver executes host commands as the server uid and requires CAMELRUN_ALLOW_DEV_FAKE_SANDBOX=true (dev/test only)")
 		}
 	default:
-		return fmt.Errorf("unknown sandbox driver %q (supported: sprites, fake)", c.SandboxDriver)
+		return fmt.Errorf("unknown sandbox driver %q (supported: container, fake)", c.SandboxDriver)
+	}
+	if c.ContainerHost != "" {
+		if err := ValidateContainerHost(c.ContainerHost); err != nil {
+			return err
+		}
+	}
+	if c.ContainerRuntime != "" {
+		if err := ValidateContainerRuntime(c.ContainerRuntime); err != nil {
+			return err
+		}
+	}
+	if c.ContainerImage != "" {
+		if err := ValidateContainerImage(c.ContainerImage); err != nil {
+			return err
+		}
+	}
+	if c.ContainerNetwork != "" {
+		if err := ValidateContainerNetwork(c.ContainerNetwork); err != nil {
+			return err
+		}
+	}
+	if c.ContainerPullPolicy != "" {
+		if err := ValidateContainerPullPolicy(c.ContainerPullPolicy); err != nil {
+			return err
+		}
+	}
+	if c.ContainerMemoryMB < 0 || (c.ContainerMemoryMB > 0 && (c.ContainerMemoryMB < 16 || c.ContainerMemoryMB > 1048576)) {
+		return fmt.Errorf("CAMELRUN_CONTAINER_MEMORY_MB (%d) must be in [16, 1048576]", c.ContainerMemoryMB)
+	}
+	if math.IsNaN(c.ContainerCPUs) || math.IsInf(c.ContainerCPUs, 0) || c.ContainerCPUs < 0 || (c.ContainerCPUs > 0 && (c.ContainerCPUs < 0.01 || c.ContainerCPUs > 256)) {
+		return fmt.Errorf("CAMELRUN_CONTAINER_CPUS (%v) must be in [0.01, 256]", c.ContainerCPUs)
+	}
+	if c.ContainerPidsLimit < 0 || (c.ContainerPidsLimit > 0 && c.ContainerPidsLimit < 16) {
+		return fmt.Errorf("CAMELRUN_CONTAINER_PIDS_LIMIT (%d) must be >= 16", c.ContainerPidsLimit)
+	}
+	if strings.ContainsRune(c.ContainerWorkspaceRoot, 0) {
+		return fmt.Errorf("CAMELRUN_CONTAINER_WORKSPACE_ROOT contains NUL byte")
 	}
 	if c.MemoryLimitBytes < 0 || c.MaxRequestBodyBytes < 0 || c.BlobSpillBytes < 0 || c.ToolOutputMaxBytes < 0 ||
 		c.ActiveImageWindow < 0 || c.MaxRehydrateBytes < 0 || c.AutoCompactMaxTokens < 0 || c.AutoCompactMaxBytes < 0 ||
@@ -390,4 +443,120 @@ func parseEnvFloat(key string, fallback float64, errs *[]string) float64 {
 		return fallback
 	}
 	return f
+}
+
+// ValidateContainerHost validates CAMELRUN_CONTAINER_HOST (unix://, tcp://, http://, or https://).
+func ValidateContainerHost(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("CAMELRUN_CONTAINER_HOST must not be empty")
+	}
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("CAMELRUN_CONTAINER_HOST %q contains whitespace or control characters", raw)
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid CAMELRUN_CONTAINER_HOST %q: %w", raw, err)
+	}
+	if u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return fmt.Errorf("invalid CAMELRUN_CONTAINER_HOST %q: query, fragment, and userinfo are not allowed", raw)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "unix":
+		if u.Host != "" || !strings.HasPrefix(u.Path, "/") || u.Path == "/" {
+			return fmt.Errorf("invalid unix CAMELRUN_CONTAINER_HOST %q (expected unix:///abs/path/to/docker.sock)", raw)
+		}
+	case "tcp":
+		host, portStr, err := net.SplitHostPort(u.Host)
+		if err != nil || host == "" {
+			return fmt.Errorf("invalid tcp CAMELRUN_CONTAINER_HOST %q (expected tcp://host:port)", raw)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("invalid port in CAMELRUN_CONTAINER_HOST %q", raw)
+		}
+	case "http", "https":
+		if u.Host == "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+			return fmt.Errorf("invalid %s CAMELRUN_CONTAINER_HOST %q (expected %s://host[:port])", u.Scheme, raw, u.Scheme)
+		}
+		if portStr := u.Port(); portStr != "" {
+			port, err := strconv.Atoi(portStr)
+			if err != nil || port < 1 || port > 65535 {
+				return fmt.Errorf("invalid port in CAMELRUN_CONTAINER_HOST %q", raw)
+			}
+		}
+	default:
+		return fmt.Errorf("unsupported CAMELRUN_CONTAINER_HOST scheme in %q (supported: unix://, tcp://, http://, https://)", raw)
+	}
+	return nil
+}
+
+// ValidateContainerRuntime validates CAMELRUN_CONTAINER_RUNTIME against a safe identifier charset.
+func ValidateContainerRuntime(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if !isSafeContainerIdent(raw) {
+		return fmt.Errorf("invalid CAMELRUN_CONTAINER_RUNTIME %q (must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$)", raw)
+	}
+	return nil
+}
+
+// ValidateContainerImage validates CAMELRUN_CONTAINER_IMAGE reference syntax cleanly.
+func ValidateContainerImage(raw string) error {
+	if raw == "" || len(raw) > 256 || strings.HasPrefix(raw, "-") {
+		return fmt.Errorf("invalid CAMELRUN_CONTAINER_IMAGE %q", raw)
+	}
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f || r == '?' || r == '#' {
+			return fmt.Errorf("invalid CAMELRUN_CONTAINER_IMAGE %q", raw)
+		}
+	}
+	return nil
+}
+
+// ValidateContainerNetwork validates CAMELRUN_CONTAINER_NETWORK, forbidding host and container/ns sharing modes.
+func ValidateContainerNetwork(raw string) error {
+	if raw == "" || strings.EqualFold(raw, "none") {
+		return nil
+	}
+	lower := strings.ToLower(raw)
+	if lower == "host" || strings.HasPrefix(lower, "container:") || strings.HasPrefix(lower, "ns:") {
+		return fmt.Errorf("unsafe CAMELRUN_CONTAINER_NETWORK %q (host and shared container/ns networks are forbidden)", raw)
+	}
+	if !isSafeContainerIdent(raw) {
+		return fmt.Errorf("invalid CAMELRUN_CONTAINER_NETWORK %q (expected none, bridge, or safe network name)", raw)
+	}
+	return nil
+}
+
+// ValidateContainerPullPolicy validates CAMELRUN_CONTAINER_PULL_POLICY.
+func ValidateContainerPullPolicy(raw string) error {
+	switch strings.ToLower(raw) {
+	case "", "if-not-present", "always", "never":
+		return nil
+	default:
+		return fmt.Errorf("invalid CAMELRUN_CONTAINER_PULL_POLICY %q (supported: if-not-present, always, never)", raw)
+	}
+}
+
+func isSafeContainerIdent(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
 }
