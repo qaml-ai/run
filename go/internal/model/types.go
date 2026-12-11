@@ -111,11 +111,17 @@ type CustomToolSpec struct {
 	ReadOnly          bool              `json:"readOnly,omitempty"`
 }
 
+type McpServerAuth struct {
+	Type string `json:"type"`
+}
+
 // McpServerSpec configures an external MCP server attached to an agent.
 type McpServerSpec struct {
 	Name            string            `json:"name"`
 	URL             string            `json:"url"`
 	Headers         map[string]string `json:"headers,omitempty"`
+	Auth            *McpServerAuth    `json:"auth,omitempty"`
+	Audience        string            `json:"audience,omitempty"`
 	AllowTools      []string          `json:"allowTools,omitempty"`
 	DenyTools       []string          `json:"denyTools,omitempty"`
 	MutatingTools   []string          `json:"mutatingTools,omitempty"`
@@ -350,10 +356,12 @@ type RunRecord struct {
 	KeyScope            *string            `json:"-"`
 	BillingModel        *string            `json:"-"`
 	AgentSegStartedAt   *int64             `json:"-"`
-	SupersedesInputs    bool               `json:"-"`
-	AdmissionState      string             `json:"-"`
-	SettlementEnqueuedAt *int64            `json:"-"`
-	Text                string             `json:"text"`
+	SupersedesInputs     bool               `json:"-"`
+	AdmissionState       string             `json:"-"`
+	SettlementEnqueuedAt *int64             `json:"-"`
+	ActiveParkID         *string            `json:"-"`
+	ParkKind             string             `json:"-"`
+	Text                 string             `json:"text"`
 	Output              any                `json:"output"`
 	BatchedInto         *string            `json:"batchedInto"`
 	Inputs              []PendingInputView `json:"inputs"`
@@ -545,6 +553,178 @@ type DurableJob struct {
 	LastError   string          `json:"lastError"`
 	CreatedAt   int64           `json:"createdAt"`
 	UpdatedAt   int64           `json:"updatedAt"`
+}
+
+// SkillRecord represents a tenant-scoped skill with optional reference files.
+type SkillRecord struct {
+	Slug        string            `json:"slug"`
+	TenantID    string            `json:"-"`
+	Name        string            `json:"name"`
+	Description string            `json:"description"`
+	Tags        []string          `json:"tags"`
+	Version     int               `json:"version"`
+	ContentHash string            `json:"contentHash"`
+	Markdown    string            `json:"markdown"`
+	Files       map[string]string `json:"files"`
+	CreatedAt   int64             `json:"createdAt"`
+	UpdatedAt   int64             `json:"updatedAt"`
+}
+
+// SkillSummary is the list view returned by GET /v2/skills.
+type SkillSummary struct {
+	Slug        string   `json:"slug"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Tags        []string `json:"tags"`
+	Version     int      `json:"version"`
+	ContentHash string   `json:"contentHash"`
+	Files       []string `json:"files"`
+	CreatedAt   int64    `json:"createdAt"`
+	UpdatedAt   int64    `json:"updatedAt"`
+}
+
+// ScheduleRecord represents a recurring cron/interval or one-shot scheduled run trigger on an agent.
+type ScheduleRecord struct {
+	ID              string  `json:"id"`
+	AgentID         string  `json:"-"`
+	TenantID        string  `json:"-"`
+	IntervalSeconds *int    `json:"intervalSeconds"`
+	CronExpr        *string `json:"cronExpr"`
+	TimeZone        string  `json:"timeZone,omitempty"`
+	RunAt           *int64  `json:"runAt,omitempty"`
+	Prompt          string  `json:"prompt"`
+	NextDueAt       int64   `json:"nextDueAt"`
+	Enabled         bool    `json:"enabled"`
+}
+
+// ParkedSignalPayload is the delivered result/error for an async wait (webhook, WS tool, MCP task, child run, human input).
+type ParkedSignalPayload struct {
+	OK     bool            `json:"ok"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  string          `json:"error,omitempty"`
+	At     int64           `json:"at"`
+}
+
+// ParkedWait represents a durable unpinned park record stored in S3 CAS.
+type ParkedWait struct {
+	ID         string               `json:"id"`
+	Kind       string               `json:"kind"`  // "webhook_tool" | "ws_tool" | "mcp_task" | "child_run" | "timer" | "human_input"
+	State      string               `json:"state"` // "pending" | "parked" | "answered" | "expired" | "cancelled"
+	TenantID   string               `json:"tenantId"`
+	AgentID    string               `json:"agentId"`
+	RunID      string               `json:"runId,omitempty"`
+	WorkflowID string               `json:"workflowId,omitempty"`
+	StepID     string               `json:"stepId,omitempty"`
+	StepKey    string               `json:"stepKey,omitempty"`
+	ToolCallID string               `json:"toolCallId,omitempty"`
+	ToolName   string               `json:"toolName,omitempty"`
+	SocketID   string               `json:"socketId,omitempty"`
+	InputID    string               `json:"inputId,omitempty"`
+	Actor      string               `json:"actor,omitempty"`
+	ExpiresAt  int64                `json:"expiresAt"`
+	NextPollAt int64                `json:"nextPollAt,omitempty"`
+	Detail     json.RawMessage      `json:"detail,omitempty"`
+	Signal     *ParkedSignalPayload `json:"signal,omitempty"`
+	CreatedAt  int64                `json:"createdAt"`
+	UpdatedAt  int64                `json:"updatedAt"`
+}
+
+// WorkflowStatus is the durable lifecycle status of a workflow execution.
+type WorkflowStatus string
+
+const (
+	WorkflowStatusRunning   WorkflowStatus = "running"
+	WorkflowStatusParked    WorkflowStatus = "parked"
+	WorkflowStatusIdle      WorkflowStatus = "idle"
+	WorkflowStatusCompleted WorkflowStatus = "completed"
+	WorkflowStatusStopped   WorkflowStatus = "stopped"
+	WorkflowStatusFailed    WorkflowStatus = "failed"
+)
+
+// IsTerminal reports whether s is a finished workflow status.
+func (s WorkflowStatus) IsTerminal() bool {
+	return s == WorkflowStatusCompleted || s == WorkflowStatusStopped || s == WorkflowStatusFailed
+}
+
+// WorkflowPhase tracks progress of a declared or runtime workflow phase.
+type WorkflowPhase struct {
+	ID          string  `json:"id"`
+	Name        string  `json:"name"`
+	Description *string `json:"description"`
+	Status      string  `json:"status"` // "pending" | "running" | "completed"
+	StartedAt   *int64  `json:"startedAt"`
+	EndedAt     *int64  `json:"endedAt"`
+}
+
+// WorkflowError describes a failed workflow's error payload.
+type WorkflowError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// WorkflowWaitSummary exposes open durable waits while a workflow is parked.
+type WorkflowWaitSummary struct {
+	ID        string         `json:"id"`
+	Kind      string         `json:"kind"`
+	StepKey   string         `json:"stepKey"`
+	ToolName  string         `json:"toolName,omitempty"`
+	ExpiresAt int64          `json:"expiresAt"`
+	Prompt    map[string]any `json:"prompt,omitempty"`
+	McpTask   map[string]any `json:"mcpTask,omitempty"`
+}
+
+// WorkflowJournalEntry records the deterministic delivery order and timestamps of workflow steps.
+type WorkflowJournalEntry struct {
+	DeliverySeq  int64           `json:"deliverySeq"`
+	CallID       int64           `json:"callId"`
+	DeliveredAt  int64           `json:"deliveredAt"`
+	StepKey      string          `json:"stepKey"`
+	Kind         string          `json:"kind"` // "sleep" | "tool" | "bash" | "agent" | "run" | "commit" | "step" | "human"
+	Outcome      json.RawMessage `json:"outcome,omitempty"`
+	IsError      bool            `json:"isError,omitempty"`
+	ErrorMessage string          `json:"errorMessage,omitempty"`
+}
+
+// WorkflowRecord is the canonical v2 workflow resource representation.
+type WorkflowRecord struct {
+	WorkflowID    string                `json:"workflowId"`
+	Scope         string                `json:"scope"`
+	Name          string                `json:"name,omitempty"`
+	Description   *string               `json:"description,omitempty"`
+	Phases        []WorkflowPhase       `json:"phases,omitempty"`
+	Status        WorkflowStatus        `json:"status"`
+	Result        any                   `json:"result"`
+	Output        any                   `json:"output"`
+	Logs          []string              `json:"logs"`
+	StepsExecuted int                   `json:"stepsExecuted"`
+	CachedSteps   int                   `json:"cachedSteps"`
+	CostUSD       float64               `json:"costUsd,omitempty"`
+	Error         *WorkflowError        `json:"error"`
+	StartedAt     int64                 `json:"startedAt"`
+	EndedAt       *int64                `json:"endedAt"`
+	ParkCount     int                   `json:"parkCount,omitempty"`
+	Waiting       []WorkflowWaitSummary `json:"waiting,omitempty"`
+	ResumeCount   int                   `json:"resumeCount"`
+	ResumedAt     *int64                `json:"resumedAt"`
+
+	// Internal durable state (serialized in s3store wrapper structs only, never on public wire responses).
+	TenantID         string                          `json:"-"`
+	AgentID          string                          `json:"-"`
+	IdempotencyKey   *string                         `json:"-"`
+	Code             string                          `json:"-"`
+	CodeHash         string                          `json:"-"`
+	PreludeHash      string                          `json:"-"`
+	StartedAtVirtual int64                           `json:"-"`
+	Seed             uint32                          `json:"-"`
+	AttemptEpoch     int64                           `json:"-"`
+	BudgetUSD        *float64                        `json:"-"`
+	PauseOnBudget    bool                            `json:"-"`
+	TimeoutSeconds   int                             `json:"-"`
+	MaxChildren      int                             `json:"-"`
+	Actor            string                          `json:"-"`
+	NotifyWebhook    string                          `json:"-"`
+	StepCache        map[string]WorkflowJournalEntry `json:"-"`
+	Journal          []WorkflowJournalEntry          `json:"-"`
 }
 
 // EstimateTokens matches estimateTokens in v2/worker/src/types.ts.

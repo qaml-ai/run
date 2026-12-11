@@ -34,7 +34,18 @@ type Config struct {
 	OpenAIAPIKey       string
 	OpenAIBaseURL      string
 	AnthropicAPIKey    string
-	WorkerEnabled      bool
+	ToolIdentityIssuer           string
+	ToolIdentityPrivateJWK       string
+	ToolIdentityNextPublicJWK    string
+	ToolIdentityPrevPublicJWK    string
+	SandboxDriver                string // "fake" (default) | "sprites"
+	SandboxDir                   string
+	FlySpritesAPIURL             string
+	FlySpritesToken              string
+	FlySpritesOrg                string
+	WorkflowSleepParkThresholdMs int64
+	BuilderCutoverTenantID       string
+	WorkerEnabled                bool
 	WorkerID           string
 	LeaseTTL           time.Duration
 	LeaseRenewInterval time.Duration
@@ -79,7 +90,18 @@ func LoadFromEnv() Config {
 		OpenAIAPIKey:       os.Getenv("OPENAI_API_KEY"),
 		OpenAIBaseURL:      envStr("OPENAI_BASE_URL", "https://api.openai.com/v1"),
 		AnthropicAPIKey:    os.Getenv("ANTHROPIC_API_KEY"),
-		WorkerEnabled:      envBool("CAMELRUN_WORKER_ENABLED", true),
+		ToolIdentityIssuer:           envStr("TOOL_IDENTITY_ISSUER", "http://127.0.0.1:8080/v2"),
+		ToolIdentityPrivateJWK:       os.Getenv("TOOL_IDENTITY_PRIVATE_JWK"),
+		ToolIdentityNextPublicJWK:    os.Getenv("TOOL_IDENTITY_NEXT_PUBLIC_JWK"),
+		ToolIdentityPrevPublicJWK:    os.Getenv("TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK"),
+		SandboxDriver:                strings.ToLower(envStr("CAMELRUN_SANDBOX_DRIVER", "fake")),
+		SandboxDir:                   envStr("CAMELRUN_SANDBOX_DIR", ""),
+		FlySpritesAPIURL:             envStr("FLY_SPRITES_API_URL", "https://api.sprites.dev"),
+		FlySpritesToken:              os.Getenv("FLY_SPRITES_TOKEN"),
+		FlySpritesOrg:                os.Getenv("FLY_SPRITES_ORG"),
+		WorkflowSleepParkThresholdMs: int64(envInt("CAMELRUN_WF_SLEEP_PARK_MS", 2000)),
+		BuilderCutoverTenantID:       os.Getenv("BUILDER_CUTOVER_CREDIT_TENANT_ID"),
+		WorkerEnabled:                envBool("CAMELRUN_WORKER_ENABLED", true),
 		WorkerID:           os.Getenv("CAMELRUN_WORKER_ID"),
 		LeaseTTL:           envDuration("CAMELRUN_LEASE_TTL", 15*time.Second),
 		LeaseRenewInterval: envDuration("CAMELRUN_LEASE_RENEW_INTERVAL", 5*time.Second),
