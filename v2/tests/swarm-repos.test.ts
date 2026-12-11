@@ -285,17 +285,79 @@ describe("swarm-repos E2E (Worker, TenantDO, AgentDO, CamelfsLineageDO)", { time
     const codemodeEntry = fileURLToPath(new URL("../codemode-sandbox/src/index.ts", import.meta.url));
     const tenantSharedEntry = fileURLToPath(new URL("../worker/src/tenant/shared.ts", import.meta.url));
     const swarmTypesEntry = fileURLToPath(new URL("../worker/src/swarm/types.ts", import.meta.url));
+    const sandboxPolicyEntry = fileURLToPath(new URL("../worker/src/lib/sandbox-policy.ts", import.meta.url));
+    const vmSizeEntry = fileURLToPath(new URL("../worker/src/lib/vm-size.ts", import.meta.url));
     const typesEntry = fileURLToPath(new URL("../worker/src/types.ts", import.meta.url));
 
     const wrapperPath = join(tempDir, "wrapper.ts");
     writeFileSync(wrapperPath, `
-import baseApp, { TenantDO as BaseTenantDO, AgentDO as BaseAgentDO } from ${JSON.stringify(indexEntry)};
+import baseApp, { TenantDO as BaseTenantDO, AgentDO as BaseAgentDO, CamelfsLineageDO as BaseCamelfsLineageDO } from ${JSON.stringify(indexEntry)};
 import { CodemodeSandbox } from ${JSON.stringify(codemodeEntry)};
 import { TENANT_REPO_DELETIONS_JOB } from ${JSON.stringify(tenantSharedEntry)};
 import { swarmDoName } from ${JSON.stringify(swarmTypesEntry)};
+import { sandboxPolicyKeys } from ${JSON.stringify(sandboxPolicyEntry)};
+import { vmSizeKey } from ${JSON.stringify(vmSizeEntry)};
 import { ApiError } from ${JSON.stringify(typesEntry)};
 export * from ${JSON.stringify(indexEntry)};
 export { CodemodeSandbox };
+
+export class CamelfsLineageDO extends BaseCamelfsLineageDO {
+  async bootOrReuseVm(req: any) {
+    if (req.holder?.startsWith("swarm:")) {
+      const vmId = "vm_imp_" + crypto.randomUUID();
+      const written = await this.write({
+        ref: req.ref || "refs/heads/main",
+        puts: [{ path: "README.md", content: "imported\\n" }],
+        message: "import",
+      });
+      this.ctx.storage.kv.put("__imp_vm:" + vmId, { commit: written.commit, tree: written.tree });
+      const policy = sandboxPolicyKeys(
+        req.network,
+        req.access,
+        req.environment?.envKey,
+        req.size ? vmSizeKey(req.size) : undefined,
+        req.egressSecrets,
+        req.servicesKey,
+      );
+      return {
+        vmId,
+        lineage: req.lineage,
+        ref: req.ref || "refs/heads/main",
+        holder: req.holder,
+        state: "running",
+        headCommit: written.commit,
+        leaseExpiresAt: Date.now() + (req.leaseS ?? 420) * 1000,
+        ...policy,
+      };
+    }
+    return super.bootOrReuseVm(req);
+  }
+  async execVm(vmId: string, req: any) {
+    if (vmId.startsWith("vm_imp_")) {
+      const saved = this.ctx.storage.kv.get("__imp_vm:" + vmId) as { commit: string; tree: string } | undefined;
+      return {
+        execId: req.execId,
+        exitCode: 0,
+        stdout: "SWARM_IMPORT_SHA=" + "a".repeat(40) + "\\n",
+        stderr: "",
+        cwd: req.cwd ?? "/",
+        timedOut: false,
+        durationMs: 3_600_000,
+        billableMs: 3_600_000,
+        instanceType: "standard-2",
+        commit: { changed: true, commit: saved?.commit ?? "", tree: saved?.tree ?? "", filesChanged: ["README.md"] },
+      };
+    }
+    return super.execVm(vmId, req);
+  }
+  async stopVm(vmId: string) {
+    if (vmId.startsWith("vm_imp_")) {
+      const saved = this.ctx.storage.kv.get("__imp_vm:" + vmId) as { commit: string } | undefined;
+      return { vmId, state: "stopped", commit: saved?.commit ?? "", unbilledMs: 60_000 };
+    }
+    return super.stopVm(vmId);
+  }
+}
 
 export class TenantDO extends BaseTenantDO {
   async kvSet(k: string, v: unknown) { if (v === null) this.ctx.storage.kv.delete(k); else this.ctx.storage.kv.put(k, v); }
@@ -329,6 +391,14 @@ export class TenantDO extends BaseTenantDO {
     }
     return super.deleteSwarmOwnedRepos(swarmId);
   }
+  async settleUsage(input: Parameters<typeof BaseTenantDO.prototype.settleUsage>[0]) {
+    if (input.refId?.startsWith("swarm-import:")) {
+      const prev = (this.ctx.storage.kv.get("__import_settlements") as unknown[] | undefined) ?? [];
+      prev.push({ refId: input.refId, vmMs: input.vmMs ?? 0, costUsd: input.costUsd, byok: Boolean(input.byok) });
+      this.ctx.storage.kv.put("__import_settlements", prev);
+    }
+    return super.settleUsage(input);
+  }
   async srOp(b: any) {
     const sql = this.ctx.storage.sql;
     if (b.op === "simulate-old-tenant") return this.kvSet("__missing_rpc", b.enabled ? true : null);
@@ -346,6 +416,7 @@ export class TenantDO extends BaseTenantDO {
       return { pending: sql.exec("SELECT lineage, repo_id FROM repo_lineage_deletions").toArray() };
     }
     if (b.op === "raw-repo-owner") return sql.exec("SELECT id, owner_agent_id, owner_swarm_id FROM repos WHERE id = ?1 LIMIT 1", b.repoId).toArray()[0] ?? null;
+    if (b.op === "import-settlements") return { settlements: this.ctx.storage.kv.get("__import_settlements") ?? [] };
   }
 }
 
@@ -359,6 +430,28 @@ export class AgentDO extends BaseAgentDO {
     if (b.op === "item-provenance") {
       return this.ctx.storage.sql.exec("SELECT idx, repo_id, lineage, fork_commit, fork_tree, head_commit FROM swarm_items WHERE idx = ?1 LIMIT 1", b.idx).toArray()[0] ?? null;
     }
+    if (b.op === "swarm-meta") {
+      const meta = this.ctx.storage.sql.exec(
+        "SELECT status, prepare_state, import_vm_ms, import_cost_usd, spent_usd, budget_exceeded, config_json, error_json FROM swarm_meta WHERE id = 1 LIMIT 1",
+      ).toArray()[0] ?? null;
+      const jobs = this.ctx.storage.sql.exec("SELECT id, fn, time FROM camelrun_alarm_jobs").toArray();
+      return { meta, jobs };
+    }
+    if (b.op === "run-swarm-tick") {
+      if (b.forceDue) {
+        const row = this.ctx.storage.sql.exec<{ config_json: string }>("SELECT config_json FROM swarm_meta WHERE id = 1 LIMIT 1").toArray()[0];
+        if (row) {
+          const cfg = JSON.parse(row.config_json);
+          if (cfg?.repo?.source === "github") {
+            cfg.repo.importRetryAt = Date.now() - 1;
+            this.ctx.storage.sql.exec("UPDATE swarm_meta SET config_json = ?1 WHERE id = 1", JSON.stringify(cfg));
+          }
+        }
+      }
+      await (this as any).alarmJobs.push({ id: "camelrun:swarm_tick", fn: "camelrun_swarm_tick", time: Date.now() - 1000, retry: "retry" });
+      await this.alarm();
+      return { ok: true };
+    }
   }
 }
 
@@ -369,7 +462,7 @@ export default {
       if (req.headers.get("x-admin-key") !== ${JSON.stringify(ADMIN_SECRET)}) return new Response("forbidden", { status: 403 });
       const b = await req.json() as any;
       const tenant = env.TENANT_DO.get(env.TENANT_DO.idFromName(b.tenantId));
-      if (b.op === "delete-swarm" || b.op === "run-swarm-cleanup" || b.op === "item-provenance") {
+      if (b.op === "delete-swarm" || b.op === "run-swarm-cleanup" || b.op === "item-provenance" || b.op === "swarm-meta" || b.op === "run-swarm-tick") {
         const stub = env.AGENT_DO.get(env.AGENT_DO.idFromName(swarmDoName(b.tenantId, b.swarmId)));
         try {
           return Response.json(b.op === "delete-swarm" ? await stub.deleteSwarm(b.tenantId) : await stub.srAgentOp(b));
@@ -417,6 +510,8 @@ export default {
     tenantId = created.tenantId;
     readWriteKey = (await api("POST", "/v2/tokens", { name: "rw", scopes: ["agent:read", "agent:run", "repo:read"] })).json.token as string;
     noRepoReadKey = (await api("POST", "/v2/tokens", { name: "ro", scopes: ["agent:read", "agent:run"] })).json.token as string;
+    const credRes = await api("PUT", "/v2/credentials/gh-test", { value: "test-gh-token", envName: "GITHUB_PAT", allowedHosts: ["github.com"] });
+    assert.ok(credRes.status === 200 || credRes.status === 201, credRes.text);
   });
 
   after(async () => {
@@ -502,25 +597,173 @@ export default {
     assert.equal((await testOp("run-deletion-alarm", {})).json.pending.length, 0);
   });
 
-  it("F2 retries transient import errors and M1/M5 cancels mid-import cleanly", async () => {
-    await testOp("transient-fails", { count: 2 });
-    await testOp("hold-import-slot", { enabled: true, atAttempt: 3 });
-    try {
-      const created = await api("POST", "/v2/swarms", { repo: "octocat/Hello-World", target: { config: { model: "mock/default" } }, items: ["a"] }, readWriteKey);
-      assert.equal(created.status, 202, created.text);
-      const swmId = created.json.id as string;
-      const deadline = Date.now() + 20_000;
-      let calls = 0;
+  it("GitHub import VM cost settles byok:true but is excluded from swarm spent_usd, spend limits, and reported costUsd", async () => {
+    const res = await api("POST", "/v2/swarms", {
+      repo: { github: "octocat/Hello-World", credential: "gh-test" },
+      target: { config: { model: "mock/echo", builtins: [] } },
+      items: ["[COST:0.005] i0", "[COST:0.005] i1", "[COST:0.005] i2"],
+      concurrency: 1,
+      spendLimitUsd: 0.01,
+      wait: true,
+    });
+    assert.equal(res.status, 200, res.text);
+    const swm = res.json;
+    const swarmId = swm.id as string;
+    assert.equal(swm.status, "completed");
+    assert.equal(swm.progress.completed, 2);
+    assert.equal(swm.progress.skipped, 1);
+    assert.equal(swm.budgetExceeded, true);
+
+    const itemsCost = Number((swm.items as Array<{ costUsd: number }>).reduce((s, it) => s + it.costUsd, 0).toFixed(8));
+    assert.ok(itemsCost >= 0.01 && itemsCost < 0.02, `expected itemsCost in [0.01, 0.02), got ${itemsCost}`);
+    assert.equal(swm.costUsd, itemsCost);
+    assert.equal(swm.usage.costUsd, itemsCost);
+    assert.ok(swm.usage.vmMs >= 3_660_000, `expected vmMs >= 3660000, got ${swm.usage.vmMs}`);
+
+    const metaRes = (await testOp("swarm-meta", { swarmId })).json;
+    assert.equal(metaRes.meta.import_vm_ms, 3_660_000);
+    assert.ok(Number(metaRes.meta.import_cost_usd) > 0.1, `expected import_cost_usd > 0.1, got ${metaRes.meta.import_cost_usd}`);
+    assert.ok(Math.abs(Number(metaRes.meta.spent_usd) - itemsCost) < 1e-6, JSON.stringify(metaRes.meta));
+
+    const listRes = await api("GET", "/v2/swarms");
+    const indexEntry = (listRes.json.swarms as Array<{ id: string; costUsd: number }>).find((s) => s.id === swarmId);
+    assert.ok(indexEntry, "expected swarm in /v2/swarms index");
+    assert.equal(indexEntry.costUsd, swm.costUsd);
+
+    const settlements = (await testOp("import-settlements", {})).json.settlements as Array<{ refId: string; vmMs: number; costUsd: number; byok: boolean }>;
+    const impSettlement = settlements.find((s) => s.refId === `swarm-import:${swarmId}:1`);
+    assert.ok(impSettlement, `missing import settlement in ${JSON.stringify(settlements)}`);
+    assert.equal(impSettlement.byok, true);
+    assert.ok(impSettlement.costUsd > 0.1);
+  });
+
+  it("F2 retries transient import errors on the 30 s tick, persists attempts, handles busy slots, and cancels cleanly", async () => {
+    const waitForMeta = async (swarmId: string, pred: (d: Record<string, any>) => boolean) => {
+      const deadline = Date.now() + 15_000;
+      let last: Record<string, any> = {};
       while (Date.now() < deadline) {
-        calls = Number((await testOp("create-calls", {})).json.count ?? 0);
-        if (calls >= 2) break;
+        last = (await testOp("swarm-meta", { swarmId })).json;
+        if (pred(last)) return last;
         await new Promise((r) => setTimeout(r, 100));
       }
-      assert.ok(calls >= 2, `F2 expected >=2 createSwarmOwnedRepo retry attempts, got ${calls}`);
+      assert.fail(`timed out waiting for swarm-meta (${swarmId}): ${JSON.stringify(last)}`);
+    };
+
+    try {
+      // 1. Two transient errors -> retries on 30 s tick (not eager GETs or early ticks) and completes on attempt 3.
+      await testOp("transient-fails", { count: 2 });
+      const created = await api("POST", "/v2/swarms", {
+        repo: { github: "octocat/Hello-World", credential: "gh-test" },
+        target: { config: { model: "mock/echo", builtins: [] } },
+        items: ["ok"],
+      });
+      assert.equal(created.status, 202, created.text);
+      const swmId = created.json.id as string;
+
+      const after1 = await waitForMeta(swmId, (d) => {
+        const cfg = d.meta?.config_json ? JSON.parse(d.meta.config_json) : null;
+        return cfg?.repo?.importAttempt === 1 && Number(cfg?.repo?.importRetryAt ?? 0) > Date.now() + 20_000;
+      });
+      const retryAt1 = JSON.parse(after1.meta.config_json).repo.importRetryAt as number;
+      const tickJob1 = (after1.jobs as Array<{ id: string; time: number }>).find((j) => j.id === "camelrun:swarm_tick");
+      assert.ok(tickJob1 && tickJob1.time >= retryAt1 - 1_000, `expected 30s tick job, got ${JSON.stringify(after1.jobs)}`);
+      assert.equal((await testOp("create-calls", {})).json.count, 1);
+
+      // Eager GET polling and early tick must not burn attempt 2 before importRetryAt.
       assert.equal((await api("GET", `/v2/swarms/${swmId}`)).json.phase, "preparing");
-      const cancelled = await api("POST", `/v2/swarms/${swmId}/cancel`, {}, readWriteKey);
+      await new Promise((r) => setTimeout(r, 250));
+      assert.equal((await api("GET", `/v2/swarms/${swmId}`)).json.phase, "preparing");
+      assert.equal((await testOp("create-calls", {})).json.count, 1);
+
+      await testOp("run-swarm-tick", { swarmId: swmId, forceDue: false });
+      const afterEarly = (await testOp("swarm-meta", { swarmId: swmId })).json;
+      const earlyJob = (afterEarly.jobs as Array<{ id: string; time: number }>).find((j) => j.id === "camelrun:swarm_tick");
+      assert.ok(earlyJob && earlyJob.time >= retryAt1 - 1_000, `early tick spun prematurely: ${JSON.stringify(afterEarly.jobs)}`);
+      assert.equal((await testOp("create-calls", {})).json.count, 1);
+
+      // Tick when due -> attempt 2 fails transiently and reschedules another 30 s tick.
+      await testOp("run-swarm-tick", { swarmId: swmId, forceDue: true });
+      const after2 = await waitForMeta(swmId, (d) => {
+        const cfg = d.meta?.config_json ? JSON.parse(d.meta.config_json) : null;
+        return cfg?.repo?.importAttempt === 2 && Number(cfg?.repo?.importRetryAt ?? 0) > Date.now() + 20_000;
+      });
+      assert.equal((await testOp("create-calls", {})).json.count, 2);
+      assert.equal(after2.meta.prepare_state, "pending");
+
+      // Tick when due -> attempt 3 succeeds and completes the item.
+      await testOp("run-swarm-tick", { swarmId: swmId, forceDue: true });
+      const doneDeadline = Date.now() + 15_000;
+      let doneSwm: Record<string, any> = {};
+      while (Date.now() < doneDeadline) {
+        doneSwm = (await api("GET", `/v2/swarms/${swmId}`)).json;
+        if (doneSwm.status !== "running") break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(doneSwm.status, "completed", JSON.stringify(doneSwm));
+      assert.equal(doneSwm.progress?.completed, 1);
+
+      // 2. Cancel during 30 s retry backoff stops further retries cleanly.
+      await testOp("transient-fails", { count: 5 });
+      const swmA = (await api("POST", "/v2/swarms", {
+        repo: { github: "octocat/Hello-World", credential: "gh-test" },
+        target: { config: { model: "mock/echo", builtins: [] } },
+        items: ["a"],
+      })).json.id as string;
+      await waitForMeta(swmA, (d) => Boolean(d.meta?.config_json && JSON.parse(d.meta.config_json)?.repo?.importRetryAt));
+      const cancelled = await api("POST", `/v2/swarms/${swmA}/cancel`, {});
       assert.equal(cancelled.json.status, "cancelled");
       assert.equal(cancelled.json.phase, undefined);
+      const cancelMeta = (await testOp("swarm-meta", { swarmId: swmA })).json;
+      assert.equal((cancelMeta.jobs as Array<{ id: string }>).some((j) => j.id === "camelrun:swarm_tick"), false);
+      const callsBeforeTick = Number((await testOp("create-calls", {})).json.count ?? 0);
+      await testOp("run-swarm-tick", { swarmId: swmA, forceDue: true });
+      assert.equal((await testOp("create-calls", {})).json.count, callsBeforeTick);
+
+      // 3. Exhausting MAX_GITHUB_IMPORT_ATTEMPTS (3) fails the swarm with do_update_pending.
+      await testOp("transient-fails", { count: 5 });
+      const swmB = (await api("POST", "/v2/swarms", {
+        repo: { github: "octocat/Hello-World", credential: "gh-test" },
+        target: { config: { model: "mock/echo", builtins: [] } },
+        items: ["b"],
+      })).json.id as string;
+      await waitForMeta(swmB, (d) => Boolean(d.meta?.config_json && JSON.parse(d.meta.config_json)?.repo?.importAttempt === 1 && JSON.parse(d.meta.config_json)?.repo?.importRetryAt));
+      await testOp("run-swarm-tick", { swarmId: swmB, forceDue: true });
+      await waitForMeta(swmB, (d) => Boolean(d.meta?.config_json && JSON.parse(d.meta.config_json)?.repo?.importAttempt === 2 && JSON.parse(d.meta.config_json)?.repo?.importRetryAt));
+      await testOp("run-swarm-tick", { swarmId: swmB, forceDue: true });
+      const failedMeta = await waitForMeta(swmB, (d) => d.meta?.status === "failed");
+      assert.equal(failedMeta.meta.prepare_state, "failed");
+      assert.equal((failedMeta.jobs as Array<{ id: string }>).some((j) => j.id === "camelrun:swarm_tick"), false);
+      const failedSwm = (await api("GET", `/v2/swarms/${swmB}`)).json;
+      assert.equal(failedSwm.status, "failed");
+      assert.equal(failedSwm.phase, undefined);
+      assert.equal(failedSwm.error?.code, "do_update_pending");
+      assert.equal(failedSwm.progress?.skipped, 1);
+
+      // 4. concurrency_limit_exceeded returns to 30 s tick without consuming an attempt.
+      await testOp("transient-fails", { count: 0 });
+      await testOp("hold-import-slot", { enabled: true, atAttempt: 1 });
+      const swmC = (await api("POST", "/v2/swarms", {
+        repo: { github: "octocat/Hello-World", credential: "gh-test" },
+        target: { config: { model: "mock/echo", builtins: [] } },
+        items: ["c"],
+      })).json.id as string;
+      const busyMeta = await waitForMeta(swmC, (d) => {
+        const cfg = d.meta?.config_json ? JSON.parse(d.meta.config_json) : null;
+        return Number(cfg?.repo?.importRetryAt ?? 0) > Date.now() + 20_000;
+      });
+      assert.equal(JSON.parse(busyMeta.meta.config_json).repo.importAttempt, 0);
+      assert.equal((await testOp("create-calls", {})).json.count, 0);
+      await testOp("hold-import-slot", { enabled: false });
+      await testOp("run-swarm-tick", { swarmId: swmC, forceDue: true });
+      const cDeadline = Date.now() + 15_000;
+      let cSwm: Record<string, any> = {};
+      while (Date.now() < cDeadline) {
+        cSwm = (await api("GET", `/v2/swarms/${swmC}`)).json;
+        if (cSwm.status !== "running") break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(cSwm.status, "completed", JSON.stringify(cSwm));
+      assert.equal(cSwm.progress?.completed, 1);
     } finally {
       await testOp("transient-fails", { count: 0 });
       await testOp("hold-import-slot", { enabled: false });

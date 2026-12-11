@@ -33,6 +33,7 @@ export type SwarmRepoConfig =
       credentialKey?: string;
       credentialId?: string;
       importAttempt?: number;
+      importRetryAt?: number;
       baseRepoId?: string;
       baseLineage?: string;
       baseRef?: string;

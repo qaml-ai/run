@@ -25,7 +25,7 @@ import type { AlarmJobOutcome } from "../lib/alarm-jobs.ts";
 import { API_ERROR_CODES, apiError } from "../lib/error-codes.ts";
 import { boundFilesChanged } from "../lib/files-changed.ts";
 import { redactSecretObject, redactVerifySpec } from "../lib/redact.ts";
-import { logEvent, sleep } from "../lib/reliable.ts";
+import { logEvent } from "../lib/reliable.ts";
 import { computeRepoDiff } from "../lib/repo-diff.ts";
 import {
   assertNoSwarmRepoConflicts,
@@ -279,7 +279,7 @@ function readMetaOrNull(t: Agent): SwarmMetaRow | null {
   );
 }
 
-function readProgressAndUsage(t: Agent, totalItems: number, meta?: Pick<SwarmMetaRow, "import_vm_ms" | "import_cost_usd">): { progress: SwarmProgress; usage: SwarmAggregateUsage } {
+function readProgressAndUsage(t: Agent, totalItems: number, meta?: Pick<SwarmMetaRow, "import_vm_ms">): { progress: SwarmProgress; usage: SwarmAggregateUsage } {
   const progress: SwarmProgress = {
     total: totalItems,
     pending: 0,
@@ -321,8 +321,8 @@ function readProgressAndUsage(t: Agent, totalItems: number, meta?: Pick<SwarmMet
     .toArray()[0];
 
   const importVmMs = Number(meta?.import_vm_ms ?? 0);
-  const importCostUsd = Number(meta?.import_cost_usd ?? 0);
-  const costUsd = Number((Number(agg?.cost_usd ?? 0) + importCostUsd).toFixed(8));
+  // GitHub import VM time is unbilled for swarm spend limits and excluded from reported swarm costUsd.
+  const costUsd = Number(Number(agg?.cost_usd ?? 0).toFixed(8));
   return {
     progress,
     usage: {
@@ -533,6 +533,13 @@ export function validateSwarmCreateInput(env: Env, input: SwarmCreateInput): {
     repo,
     normalizedItems: normalizedItems.map(({ forkExplicitFalse: _f, ...rest }) => rest),
   };
+}
+
+function pendingImportRetryAt(meta: SwarmMetaRow): number | null {
+  if (meta.prepare_state !== "pending") return null;
+  const cfg = JSON.parse(meta.config_json) as SwarmStoredConfig;
+  const retryAt = cfg.repo?.source === "github" ? cfg.repo.importRetryAt : undefined;
+  return typeof retryAt === "number" && Number.isFinite(retryAt) ? retryAt : null;
 }
 
 function buildSummary(t: Agent, meta: SwarmMetaRow): SwarmSummary {
@@ -749,7 +756,7 @@ export async function getSwarm(
 
   // If the swarm was interrupted by an eviction/deploy and hasn't been ticked yet, resume eagerly on read.
   const rt = getRuntime(t);
-  if (meta.status === "running" && !rt.drivePromise) {
+  if (meta.status === "running" && !rt.drivePromise && (pendingImportRetryAt(meta) ?? 0) <= Date.now()) {
     t.ctx.waitUntil(driveSwarm(t).catch(() => {}));
   }
 
@@ -976,6 +983,10 @@ export async function runSwarmTickAlarm(t: Agent): Promise<AlarmJobOutcome> {
   await driveSwarm(t);
   const after = readMetaOrNull(t);
   if (after && after.status === "running") {
+    if (after.prepare_state === "pending") {
+      const retryAt = pendingImportRetryAt(after);
+      return { rescheduleAt: retryAt && retryAt > Date.now() ? retryAt : Date.now() + SWARM_TICK_INTERVAL_MS };
+    }
     const remaining =
       t.ctx.storage.sql
         .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM swarm_items WHERE status IN ('pending', 'running')`)
@@ -1127,7 +1138,9 @@ function readTenantMeta(t: Agent, tenantId: string): SwarmMetaRow {
   const meta = readMetaOrNull(t);
   if (!meta || meta.tenant_id !== tenantId) throw apiError("swarm_not_found", "Swarm not found");
   // Resume a swarm an eviction interrupted (as getSwarm does).
-  if (meta.status === "running" && !getRuntime(t).drivePromise) t.ctx.waitUntil(driveSwarm(t).catch(() => {}));
+  if (meta.status === "running" && !getRuntime(t).drivePromise && (pendingImportRetryAt(meta) ?? 0) <= Date.now()) {
+    t.ctx.waitUntil(driveSwarm(t).catch(() => {}));
+  }
   return meta;
 }
 
@@ -1208,52 +1221,24 @@ export function driveSwarm(t: Agent): Promise<void> {
   const rt = getRuntime(t);
   if (rt.drivePromise) return rt.drivePromise;
 
+  let done = false;
   const work = trackAuxiliaryWork(t, async () => {
-    let meta = readMetaOrNull(t);
-    if (!meta || meta.status !== "running") return;
+    try {
+      let meta = readMetaOrNull(t);
+      if (!meta || meta.status !== "running") return;
 
-    let cfg = JSON.parse(meta.config_json) as SwarmStoredConfig;
-    const tenantStub = getTenantStub(t.env, meta.tenant_id);
-    const abortController = new AbortController();
-    rt.abortController = abortController;
+      let cfg = JSON.parse(meta.config_json) as SwarmStoredConfig;
+      const tenantStub = getTenantStub(t.env, meta.tenant_id);
+      const abortController = new AbortController();
+      rt.abortController = abortController;
 
-    // Async GitHub import phase (M1, M4, M5): keeps status='running' while prepare_state='pending'.
-    if (meta.prepare_state === "pending" && cfg.repo?.source === "github") {
-      const githubCfg = cfg.repo;
-      let imported: Awaited<ReturnType<typeof importGitHubRepoToCamelFs>> | null = null;
-      for (let attempt = (githubCfg.importAttempt ?? 0) + 1; ; attempt++) {
-        const nextCfg: SwarmStoredConfig = { ...cfg, repo: { ...githubCfg, importAttempt: attempt } };
-        t.ctx.storage.sql.exec(`UPDATE swarm_meta SET config_json = ?1 WHERE id = 1`, JSON.stringify(nextCfg));
-        cfg = nextCfg;
-        try {
-          imported = await importGitHubRepoToCamelFs({
-            env: t.env, tenantId: meta.tenant_id, swarmId: meta.swarm_id, repo: githubCfg.github, ref: githubCfg.ref, attempt, signal: abortController.signal,
-            credential: githubCfg.credentialId && githubCfg.credentialKey ? { id: githubCfg.credentialId, key: githubCfg.credentialKey } : null,
-            onVmStarted: (vmInfo) => { rt.importVm = vmInfo; },
-          });
-          rt.importVm = null;
-          await cleanupSwarmImportToken(tenantStub, meta.swarm_id);
-          break;
-        } catch (err) {
-          rt.importVm = null;
-          await cleanupSwarmImportToken(tenantStub, meta.swarm_id);
-          const cur = readMetaOrNull(t);
-          if (!cur || cur.status !== "running" || abortController.signal.aborted) return;
-          const api = extractApiError(err);
-          if (api?.code === "concurrency_limit_exceeded") {
-            const restored: SwarmStoredConfig = { ...cfg, repo: { ...githubCfg, importAttempt: attempt - 1 } };
-            t.ctx.storage.sql.exec(`UPDATE swarm_meta SET config_json = ?1 WHERE id = 1`, JSON.stringify(restored));
-            return;
-          }
-          // F2: retry transient import errors up to MAX_GITHUB_IMPORT_ATTEMPTS before failing the swarm.
-          if ((!api || Boolean((API_ERROR_CODES as Record<string, { retryable?: boolean }>)[api.code]?.retryable)) && attempt < MAX_GITHUB_IMPORT_ATTEMPTS) {
-            logEvent("swarm_github_import_retry", { swarmId: meta.swarm_id, attempt, code: api?.code ?? "network_error", error: err instanceof Error ? err.message : String(err) });
-            await sleep(Math.min(1_000, 250 * attempt), abortController.signal).catch(() => {});
-            const afterWait = readMetaOrNull(t);
-            if (!afterWait || afterWait.status !== "running" || abortController.signal.aborted) return;
-            continue;
-          }
-          const now = Date.now(), errJson = JSON.stringify({ code: api?.code ?? "repository_clone_error", message: api?.message ?? (err instanceof Error ? err.message : String(err)) });
+      // Async GitHub import phase (M1, M4, M5): keeps status='running' while prepare_state='pending'.
+      if (meta.prepare_state === "pending" && cfg.repo?.source === "github") {
+        const githubCfg = cfg.repo;
+        if (githubCfg.importRetryAt && Date.now() < githubCfg.importRetryAt) return;
+
+        const failImport = async (code: string, message: string): Promise<void> => {
+          const now = Date.now(), errJson = JSON.stringify({ code, message });
           t.ctx.storage.transactionSync(() => {
             t.ctx.storage.sql.exec(`UPDATE swarm_meta SET status = 'failed', prepare_state = 'failed', ended_at = ?1, error_json = ?2 WHERE id = 1 AND status = 'running'`, now, errJson);
             t.ctx.storage.sql.exec(`UPDATE swarm_items SET status = 'skipped', ended_at = ?1, error_json = ?2 WHERE status IN ('pending', 'running')`, now, errJson);
@@ -1264,30 +1249,82 @@ export function driveSwarm(t: Agent): Promise<void> {
           await scheduleSwarmRetentionCleanup(t);
           const failedMeta = readMetaOrNull(t);
           if (failedMeta) await syncSwarmIndex(t, buildSummary(t, failedMeta));
+        };
+
+        const scheduleImportRetry = async (persistedAttempt: number): Promise<void> => {
+          const retryAt = Date.now() + SWARM_TICK_INTERVAL_MS;
+          const { importRetryAt: _r, ...baseCfg } = githubCfg;
+          const retryCfg: SwarmStoredConfig = { ...cfg, repo: { ...baseCfg, importAttempt: persistedAttempt, importRetryAt: retryAt } };
+          const updated = t.ctx.storage.sql.exec(
+            `UPDATE swarm_meta SET config_json = ?1 WHERE id = 1 AND status = 'running'`,
+            JSON.stringify(retryCfg),
+          ).rowsWritten > 0;
+          if (!updated) return;
+          t.alarmJobs.pushSync({ id: SWARM_TICK_JOB, fn: SWARM_TICK_JOB_FN, time: retryAt, retry: "retry" });
+          await t.alarmJobs.rearm().catch(() => {});
+        };
+
+        const attempt = (githubCfg.importAttempt ?? 0) + 1;
+        if (attempt > MAX_GITHUB_IMPORT_ATTEMPTS) {
+          await failImport("repository_clone_error", "GitHub repository import exceeded maximum attempts");
           return;
         }
+
+        const { importRetryAt: _r, ...baseGithubCfg } = githubCfg;
+        const nextCfg: SwarmStoredConfig = { ...cfg, repo: { ...baseGithubCfg, importAttempt: attempt } };
+        t.ctx.storage.sql.exec(`UPDATE swarm_meta SET config_json = ?1 WHERE id = 1 AND status = 'running'`, JSON.stringify(nextCfg));
+        cfg = nextCfg;
+
+        let imported: Awaited<ReturnType<typeof importGitHubRepoToCamelFs>> | null = null;
+        try {
+          imported = await importGitHubRepoToCamelFs({
+            env: t.env, tenantId: meta.tenant_id, swarmId: meta.swarm_id, repo: baseGithubCfg.github, ref: baseGithubCfg.ref, attempt, signal: abortController.signal,
+            credential: baseGithubCfg.credentialId && baseGithubCfg.credentialKey ? { id: baseGithubCfg.credentialId, key: baseGithubCfg.credentialKey } : null,
+            onVmStarted: (vmInfo) => { rt.importVm = vmInfo; },
+          });
+          rt.importVm = null;
+          await cleanupSwarmImportToken(tenantStub, meta.swarm_id);
+        } catch (err) {
+          rt.importVm = null;
+          await cleanupSwarmImportToken(tenantStub, meta.swarm_id);
+          const cur = readMetaOrNull(t);
+          if (!cur || cur.status !== "running" || abortController.signal.aborted) return;
+          const api = extractApiError(err);
+          if (api?.code === "concurrency_limit_exceeded") {
+            await scheduleImportRetry(attempt - 1);
+            return;
+          }
+          // F2: retry transient import errors on the 30 s tick up to MAX_GITHUB_IMPORT_ATTEMPTS so retries outlast DO rollouts.
+          if ((!api || Boolean((API_ERROR_CODES as Record<string, { retryable?: boolean }>)[api.code]?.retryable)) && attempt < MAX_GITHUB_IMPORT_ATTEMPTS) {
+            logEvent("swarm_github_import_retry", { swarmId: meta.swarm_id, attempt, code: api?.code ?? "network_error", error: err instanceof Error ? err.message : String(err) });
+            await scheduleImportRetry(attempt);
+            return;
+          }
+          await failImport(api?.code ?? "repository_clone_error", api?.message ?? (err instanceof Error ? err.message : String(err)));
+          return;
+        }
+
+        const afterImportMeta = readMetaOrNull(t);
+        if (!imported || !afterImportMeta || afterImportMeta.status !== "running" || abortController.signal.aborted) return;
+        const finalizedCfg: SwarmStoredConfig = {
+          ...cfg,
+          repo: {
+            ...baseGithubCfg,
+            importAttempt: attempt,
+            baseRepoId: imported.baseRepoId, baseLineage: imported.baseLineage, baseRef: imported.baseRef, baseCommit: imported.baseCommit, sourceSha: imported.sourceSha,
+          },
+        };
+        t.ctx.storage.transactionSync(() => {
+          t.ctx.storage.sql.exec(
+            `UPDATE swarm_meta SET prepare_state = 'done', import_vm_ms = import_vm_ms + ?1, import_cost_usd = ROUND(import_cost_usd + ?2, 8), config_json = ?3 WHERE id = 1 AND status = 'running'`,
+            imported.vmMs, imported.costUsd, JSON.stringify(finalizedCfg),
+          );
+        });
+        meta = readMetaOrNull(t)!;
+        if (!meta || meta.status !== "running") return;
+        cfg = JSON.parse(meta.config_json) as SwarmStoredConfig;
+        await syncSwarmIndex(t, buildSummary(t, meta));
       }
-      const afterImportMeta = readMetaOrNull(t);
-      if (!imported || !afterImportMeta || afterImportMeta.status !== "running" || abortController.signal.aborted) return;
-      const finalizedCfg: SwarmStoredConfig = {
-        ...cfg,
-        repo: {
-          ...githubCfg,
-          importAttempt: cfg.repo?.source === "github" ? cfg.repo.importAttempt : undefined,
-          baseRepoId: imported.baseRepoId, baseLineage: imported.baseLineage, baseRef: imported.baseRef, baseCommit: imported.baseCommit, sourceSha: imported.sourceSha,
-        },
-      };
-      t.ctx.storage.transactionSync(() => {
-        t.ctx.storage.sql.exec(
-          `UPDATE swarm_meta SET prepare_state = 'done', import_vm_ms = import_vm_ms + ?1, import_cost_usd = ROUND(import_cost_usd + ?2, 8), spent_usd = ROUND(spent_usd + ?2, 8), config_json = ?3 WHERE id = 1 AND status = 'running'`,
-          imported.vmMs, imported.costUsd, JSON.stringify(finalizedCfg),
-        );
-      });
-      meta = readMetaOrNull(t)!;
-      if (!meta || meta.status !== "running") return;
-      cfg = JSON.parse(meta.config_json) as SwarmStoredConfig;
-      await syncSwarmIndex(t, buildSummary(t, meta));
-    }
 
     // Fetch tenant's default model once per drive pass to avoid N redundant `getMe()` calls.
     let cachedDefaultModel: string | undefined;
@@ -1589,7 +1626,6 @@ export function driveSwarm(t: Agent): Promise<void> {
       }
     };
 
-    try {
       // Pull previously `running` items first (reattach after eviction), then `pending` items in order,
       // capped at SWARM_WAVE_MAX_ITEMS (250) per invocation so large swarms never overrun Cloudflare's
       // 10,000 paid subrequest limit in a single invocation.
@@ -1680,11 +1716,13 @@ export function driveSwarm(t: Agent): Promise<void> {
         await syncSwarmIndex(t, buildSummary(t, settledMeta));
       }
     } finally {
+      done = true;
+      rt.importVm = null;
       rt.abortController = null;
       rt.drivePromise = null;
     }
   });
 
-  rt.drivePromise = work;
+  if (!done) rt.drivePromise = work;
   return work;
 }
