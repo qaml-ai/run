@@ -2,6 +2,7 @@ package config
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -20,6 +21,7 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		"CAMELRUN_CONTAINER_PIDS_LIMIT",
 		"CAMELRUN_CONTAINER_NETWORK",
 		"CAMELRUN_CONTAINER_WORKSPACE_ROOT",
+		"CAMELRUN_CONTAINER_SHARED_WORKSPACE",
 		"CAMELRUN_CONTAINER_PULL_POLICY",
 		"ALLOW_LOOPBACK_URLS",
 		"CAMELRUN_STORE_BACKEND",
@@ -63,6 +65,7 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		cfg.ContainerImage != "debian:bookworm-slim" || cfg.ContainerMemoryMB != 512 ||
 		cfg.ContainerCPUs != 1.0 || cfg.ContainerPidsLimit != 256 ||
 		cfg.ContainerNetwork != "none" || cfg.ContainerPullPolicy != "if-not-present" ||
+		cfg.ContainerSharedWorkspace ||
 		cfg.ContainerWorkspaceRoot != filepath.Join("./camelrun-data", "workspaces") {
 		t.Fatalf("unexpected container defaults: %+v", cfg)
 	}
@@ -131,8 +134,14 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		"poll_max_lt_base":      func(c *Config) { c.WorkerPollInterval = time.Second; c.WorkerPollMaxInterval = 100 * time.Millisecond },
 		"bad_host_scheme":       func(c *Config) { c.ContainerHost = "ssh://example.com" },
 		"bad_host_unix_rel":     func(c *Config) { c.ContainerHost = "unix://var/run/docker.sock" },
-		"bad_host_tcp_no_port":  func(c *Config) { c.ContainerHost = "tcp://127.0.0.1" },
-		"bad_host_space":        func(c *Config) { c.ContainerHost = "http://127.0.0.1:2375/bad path" },
+		"bad_host_tcp_no_port":  func(c *Config) { c.ContainerHost = "tcp://127.0.0.1"; c.ContainerSharedWorkspace = true },
+		"bad_host_space":        func(c *Config) { c.ContainerHost = "http://127.0.0.1:2375/bad path"; c.ContainerSharedWorkspace = true },
+		"remote_tcp_no_shared":  func(c *Config) { c.ContainerHost = "tcp://127.0.0.1:2375"; c.ContainerSharedWorkspace = false },
+		"remote_http_no_shared": func(c *Config) { c.ContainerHost = "http://127.0.0.1:2375"; c.ContainerSharedWorkspace = false },
+		"remote_https_no_shared": func(c *Config) {
+			c.ContainerHost = "https://docker.example.com:2376"
+			c.ContainerSharedWorkspace = false
+		},
 		"bad_runtime_chars":     func(c *Config) { c.ContainerRuntime = "runsc;rm -rf /" },
 		"bad_runtime_lead_dot":  func(c *Config) { c.ContainerRuntime = ".runsc" },
 		"bad_image_flag":        func(c *Config) { c.ContainerImage = "--privileged" },
@@ -159,23 +168,24 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 
 	// Malformed env bool/int/duration values MUST fail Validate() rather than silently falling back.
 	for envKey, badVal := range map[string]string{
-		"CAMELRUN_WORKER_ENABLED":           "flase",
-		"CAMELRUN_ALLOW_DEV_FAKE_SANDBOX":   "maybe",
-		"CAMELRUN_WORKER_POLL_MAX_INTERVAL": "not-a-duration",
-		"CAMELRUN_WORKER_POLL_INTERVAL":     "-5s",
-		"CAMELRUN_JOURNAL_BATCH_EVENTS":     "xyz",
-		"CAMELRUN_MEMORY_LIMIT":             "bad-size",
-		"CAMELRUN_MAX_REQUEST_BODY_BYTES":   "0",
-		"CAMELRUN_AUTO_COMPACT_RATIO":       "1.5",
-		"CAMELRUN_AUTO_COMPACT_ENABLED":     "notabool",
-		"CAMELRUN_HEAD_MAX_STEPS":           "-1",
-		"CAMELRUN_CONTAINER_MEMORY_MB":      "0",
-		"CAMELRUN_CONTAINER_CPUS":           "-2",
-		"CAMELRUN_CONTAINER_PIDS_LIMIT":     "abc",
-		"CAMELRUN_CONTAINER_NETWORK":        "host",
-		"CAMELRUN_CONTAINER_RUNTIME":        "bad runtime!",
-		"CAMELRUN_CONTAINER_HOST":           "ftp://bad",
-		"CAMELRUN_CONTAINER_PULL_POLICY":    "invalid",
+		"CAMELRUN_WORKER_ENABLED":             "flase",
+		"CAMELRUN_ALLOW_DEV_FAKE_SANDBOX":     "maybe",
+		"CAMELRUN_WORKER_POLL_MAX_INTERVAL":   "not-a-duration",
+		"CAMELRUN_WORKER_POLL_INTERVAL":       "-5s",
+		"CAMELRUN_JOURNAL_BATCH_EVENTS":       "xyz",
+		"CAMELRUN_MEMORY_LIMIT":               "bad-size",
+		"CAMELRUN_MAX_REQUEST_BODY_BYTES":     "0",
+		"CAMELRUN_AUTO_COMPACT_RATIO":         "1.5",
+		"CAMELRUN_AUTO_COMPACT_ENABLED":       "notabool",
+		"CAMELRUN_HEAD_MAX_STEPS":             "-1",
+		"CAMELRUN_CONTAINER_MEMORY_MB":        "0",
+		"CAMELRUN_CONTAINER_CPUS":             "-2",
+		"CAMELRUN_CONTAINER_PIDS_LIMIT":       "abc",
+		"CAMELRUN_CONTAINER_NETWORK":          "host",
+		"CAMELRUN_CONTAINER_RUNTIME":          "bad runtime!",
+		"CAMELRUN_CONTAINER_HOST":             "ftp://bad",
+		"CAMELRUN_CONTAINER_SHARED_WORKSPACE": "notabool",
+		"CAMELRUN_CONTAINER_PULL_POLICY":      "invalid",
 	} {
 		t.Setenv(envKey, badVal)
 		c := LoadFromEnv()
@@ -207,6 +217,7 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	for _, rt := range []string{"", "runc", "runsc", "kata", "kata-runtime", "io.containerd.kata.v2"} {
 		t.Setenv("CAMELRUN_CONTAINER_RUNTIME", rt)
 		t.Setenv("CAMELRUN_CONTAINER_HOST", "tcp://127.0.0.1:2375")
+		t.Setenv("CAMELRUN_CONTAINER_SHARED_WORKSPACE", "true")
 		t.Setenv("CAMELRUN_CONTAINER_NETWORK", "bridge")
 		t.Setenv("CAMELRUN_CONTAINER_MEMORY_MB", "1024")
 		t.Setenv("CAMELRUN_CONTAINER_CPUS", "1.5")
@@ -216,5 +227,42 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		if err := cCont.Validate(); err != nil {
 			t.Fatalf("valid container config (runtime=%q) failed Validate(): %v", rt, err)
 		}
+	}
+}
+
+func TestValidateContainerHostRedactsSecrets(t *testing.T) {
+	secret := "secret-pw-999"
+	hostName := "private-docker.internal"
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"userinfo_https", "https://user:" + secret + "@" + hostName + ":2376"},
+		{"userinfo_tcp", "tcp://user:" + secret + "@" + hostName + ":2375"},
+		{"malformed_url", "http://user:" + secret + "@[::1"},
+		{"whitespace_with_secret", "https://user:" + secret + "@" + hostName + "/bad path"},
+		{"invalid_port_with_secret", "http://" + hostName + ":99999?token=" + secret},
+		{"unknown_scheme_with_secret", "secret-pw-999://" + hostName + ":2375"},
+		{"query_with_secret", "https://" + hostName + ":2376?apiKey=" + secret},
+	}
+	for _, tc := range cases {
+		err := ValidateContainerHost(tc.raw)
+		if err == nil {
+			t.Fatalf("case %s: expected validation error", tc.name)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, secret) || strings.Contains(msg, hostName) || strings.Contains(msg, tc.raw) {
+			t.Fatalf("case %s: error leaked sensitive endpoint details: %q", tc.name, msg)
+		}
+	}
+
+	cfg := Config{
+		ContainerHost:            "https://" + hostName + ":2376",
+		ContainerSharedWorkspace: false,
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected remote host without shared workspace to fail validation")
+	} else if strings.Contains(err.Error(), hostName) {
+		t.Fatalf("remote host validation error leaked endpoint hostname: %q", err.Error())
 	}
 }

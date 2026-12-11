@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -22,6 +23,8 @@ import (
 )
 
 type mockContainerState struct {
+	id           string
+	name         string
 	exists       bool
 	running      bool
 	paused       bool
@@ -31,6 +34,7 @@ type mockContainerState struct {
 	startCount   int
 	inspectCount int
 	deleteCount  int
+	restartCount int
 }
 
 type mockExecRecord struct {
@@ -45,18 +49,23 @@ type mockExecRecord struct {
 }
 
 type mockDockerEngine struct {
-	mu            sync.Mutex
-	containers    map[string]*mockContainerState
-	execs         map[string]*mockExecRecord
-	execSeq       atomic.Int64
-	images        map[string]bool
-	pullCount     int
-	pullError     string
-	conflictRace  bool // simulate 409 on create after 404 inspect
-	conflictRun   bool // whether racing container is already running
-	execHandler   func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request)
-	oversizedResp bool
-	requests      []string
+	mu             sync.Mutex
+	containers     map[string]*mockContainerState
+	containerSeq   atomic.Int64
+	execs          map[string]*mockExecRecord
+	execSeq        atomic.Int64
+	images         map[string]bool
+	pullCount      int
+	pullError      string
+	conflictRace   bool                    // simulate 409 on create after 404 inspect
+	conflictRun    bool                    // whether racing container is already running
+	conflictSpec   *containerCreateRequest // optional spec override for 409 racing container
+	mountCheckFail bool
+	execHandler    func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request)
+	killHandler    func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request)
+	destroyHook    func(idOrName string)
+	oversizedResp  bool
+	requests       []string
 }
 
 func newMockDockerEngine() *mockDockerEngine {
@@ -65,6 +74,36 @@ func newMockDockerEngine() *mockDockerEngine {
 		execs:      make(map[string]*mockExecRecord),
 		images:     map[string]bool{defaultContainerImage: true},
 	}
+}
+
+func (m *mockDockerEngine) findContainerLocked(idOrName string) (string, *mockContainerState) {
+	if st, ok := m.containers[idOrName]; ok {
+		return idOrName, st
+	}
+	for name, st := range m.containers {
+		if st.id == idOrName {
+			return name, st
+		}
+	}
+	return "", nil
+}
+
+func buildMockMounts(binds []string) []containerMountInfo {
+	var mounts []containerMountInfo
+	for _, b := range binds {
+		src, dst, mode, ok := parseBindSpec(b)
+		if !ok {
+			continue
+		}
+		mounts = append(mounts, containerMountInfo{
+			Type:        "bind",
+			Source:      src,
+			Destination: dst,
+			Mode:        mode,
+			RW:          mode != "ro",
+		})
+	}
+	return mounts
 }
 
 func encodeStdcopyFrame(streamType byte, payload []byte) []byte {
@@ -95,6 +134,10 @@ func (m *mockDockerEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/"+dockerAPIVersion)
 
 	switch {
+	case r.Method == http.MethodGet && path == "/info":
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"DefaultRuntime":"runc"}`))
+
 	case r.Method == http.MethodPost && path == "/images/create":
 		fromImg := r.URL.Query().Get("fromImage")
 		tag := r.URL.Query().Get("tag")
@@ -128,10 +171,18 @@ func (m *mockDockerEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer m.mu.Unlock()
 		if m.conflictRace {
 			m.conflictRace = false
+			raceSpec := spec
+			if m.conflictSpec != nil {
+				raceSpec = *m.conflictSpec
+				m.conflictSpec = nil
+			}
+			cid := fmt.Sprintf("cid-%d-%s", m.containerSeq.Add(1), name)
 			m.containers[name] = &mockContainerState{
+				id:         cid,
+				name:       name,
 				exists:     true,
 				running:    m.conflictRun,
-				createSpec: spec,
+				createSpec: raceSpec,
 			}
 			w.WriteHeader(http.StatusConflict)
 			_, _ = w.Write([]byte(`{"message":"Conflict. The container name is already in use"}`))
@@ -147,24 +198,27 @@ func (m *mockDockerEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"message":"Conflict. The container name is already in use"}`))
 			return
 		}
+		cid := fmt.Sprintf("cid-%d-%s", m.containerSeq.Add(1), name)
 		m.containers[name] = &mockContainerState{
+			id:          cid,
+			name:        name,
 			exists:      true,
 			running:     false,
 			createSpec:  spec,
 			createCount: 1,
 		}
 		w.WriteHeader(http.StatusCreated)
-		_, _ = fmt.Fprintf(w, `{"Id":"cid-%s"}`, name)
+		_, _ = fmt.Fprintf(w, `{"Id":%q}`, cid)
 
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/json"):
-		name := strings.TrimSuffix(strings.TrimPrefix(path, "/containers/"), "/json")
+		idOrName := strings.TrimSuffix(strings.TrimPrefix(path, "/containers/"), "/json")
 		m.mu.Lock()
-		st, ok := m.containers[name]
-		if ok {
+		_, st := m.findContainerLocked(idOrName)
+		if st != nil {
 			st.inspectCount++
 		}
 		m.mu.Unlock()
-		if !ok || !st.exists {
+		if st == nil || !st.exists {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"message":"No such container"}`))
 			return
@@ -180,56 +234,87 @@ func (m *mockDockerEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			statusStr = "dead"
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"Id": "cid-" + name,
+			"Id": st.id,
 			"State": map[string]any{
 				"Status":  statusStr,
 				"Running": st.running,
 				"Paused":  st.paused,
 				"Dead":    st.dead,
 			},
+			"Config": map[string]any{
+				"Image":           st.createSpec.Image,
+				"User":            st.createSpec.User,
+				"Labels":          st.createSpec.Labels,
+				"NetworkDisabled": st.createSpec.NetworkDisabled,
+			},
+			"HostConfig": st.createSpec.HostConfig,
+			"Mounts":     buildMockMounts(st.createSpec.HostConfig.Binds),
 		})
 
 	case r.Method == http.MethodPost && strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/start"):
-		name := strings.TrimSuffix(strings.TrimPrefix(path, "/containers/"), "/start")
+		idOrName := strings.TrimSuffix(strings.TrimPrefix(path, "/containers/"), "/start")
 		m.mu.Lock()
-		st, ok := m.containers[name]
-		if ok && st.exists {
+		_, st := m.findContainerLocked(idOrName)
+		if st != nil && st.exists {
 			st.running = true
 			st.startCount++
 		}
 		m.mu.Unlock()
-		if !ok || !st.exists {
+		if st == nil || !st.exists {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 
 	case r.Method == http.MethodPost && strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/unpause"):
-		name := strings.TrimSuffix(strings.TrimPrefix(path, "/containers/"), "/unpause")
+		idOrName := strings.TrimSuffix(strings.TrimPrefix(path, "/containers/"), "/unpause")
 		m.mu.Lock()
-		st, ok := m.containers[name]
-		if ok && st.exists {
+		_, st := m.findContainerLocked(idOrName)
+		if st != nil && st.exists {
 			st.paused = false
 			st.running = true
 		}
 		m.mu.Unlock()
-		if !ok || !st.exists {
+		if st == nil || !st.exists {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+
+	case r.Method == http.MethodPost && strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/restart"):
+		idOrName := strings.TrimSuffix(strings.TrimPrefix(path, "/containers/"), "/restart")
+		m.mu.Lock()
+		_, st := m.findContainerLocked(idOrName)
+		if st != nil && st.exists {
+			st.restartCount++
+			st.running = true
+			st.paused = false
+			st.dead = false
+		}
+		m.mu.Unlock()
+		if st == nil || !st.exists {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 
 	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/containers/"):
-		name := strings.TrimPrefix(path, "/containers/")
+		idOrName := strings.TrimPrefix(path, "/containers/")
 		m.mu.Lock()
-		st, ok := m.containers[name]
-		if ok && st.exists {
+		hook := m.destroyHook
+		m.mu.Unlock()
+		if hook != nil {
+			hook(idOrName)
+		}
+		m.mu.Lock()
+		_, st := m.findContainerLocked(idOrName)
+		if st != nil && st.exists {
 			st.exists = false
 			st.running = false
 			st.deleteCount++
 		}
 		m.mu.Unlock()
-		if !ok {
+		if st == nil {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"message":"No such container"}`))
 			return
@@ -237,7 +322,7 @@ func (m *mockDockerEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 
 	case r.Method == http.MethodPost && strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/exec"):
-		name := strings.TrimSuffix(strings.TrimPrefix(path, "/containers/"), "/exec")
+		idOrName := strings.TrimSuffix(strings.TrimPrefix(path, "/containers/"), "/exec")
 		var body struct {
 			Cmd        []string `json:"Cmd"`
 			Env        []string `json:"Env"`
@@ -251,7 +336,7 @@ func (m *mockDockerEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		id := fmt.Sprintf("exec-%d", m.execSeq.Add(1))
 		m.mu.Lock()
 		m.execs[id] = &mockExecRecord{
-			container: name,
+			container: idOrName,
 			cmd:       body.Cmd,
 			env:       body.Env,
 			workdir:   body.WorkingDir,
@@ -266,9 +351,53 @@ func (m *mockDockerEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.mu.Lock()
 		rec := m.execs[id]
 		fn := m.execHandler
+		killFn := m.killHandler
+		mountFail := m.mountCheckFail
+		var wsSrc string
+		if rec != nil {
+			if _, st := m.findContainerLocked(rec.container); st != nil {
+				for _, b := range st.createSpec.HostConfig.Binds {
+					if src, dst, _, ok := parseBindSpec(b); ok && dst == "/workspace" {
+						wsSrc = src
+						break
+					}
+				}
+			}
+		}
 		m.mu.Unlock()
 		if rec == nil {
 			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		// Internal mount verification check reads the random marker written to wsDir.
+		if len(rec.cmd) >= 5 && rec.cmd[0] == "/bin/sh" && rec.cmd[1] == "-c" && rec.cmd[2] == markerReadScript {
+			w.Header().Set("Content-Type", "application/vnd.docker.multiplexed-stream")
+			w.WriteHeader(http.StatusOK)
+			if mountFail || wsSrc == "" {
+				rec.exitCode = 1
+				_, _ = w.Write(encodeStdcopyFrame(2, []byte("marker missing\n")))
+				return
+			}
+			markerRel := strings.TrimPrefix(rec.cmd[4], "/workspace/")
+			raw, readErr := os.ReadFile(filepath.Join(wsSrc, markerRel))
+			if readErr != nil {
+				rec.exitCode = 1
+				_, _ = w.Write(encodeStdcopyFrame(2, []byte(readErr.Error())))
+				return
+			}
+			rec.exitCode = 0
+			_, _ = w.Write(encodeStdcopyFrame(1, raw))
+			return
+		}
+		// Internal PGID kill exec.
+		if len(rec.cmd) >= 5 && rec.cmd[0] == "/bin/sh" && rec.cmd[1] == "-c" && rec.cmd[2] == killPGIDScript {
+			if killFn != nil {
+				killFn(rec, w, r)
+				return
+			}
+			rec.exitCode = 0
+			w.Header().Set("Content-Type", "application/vnd.docker.multiplexed-stream")
+			w.WriteHeader(http.StatusOK)
 			return
 		}
 		if fn != nil {
@@ -288,7 +417,7 @@ func (m *mockDockerEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		running := false
+		running := rec.running
 		if rec.pollsLeft > 0 {
 			rec.pollsLeft--
 			running = true
@@ -470,11 +599,12 @@ func TestContainerDriverTCPConflictRacePullAndRuntimes(t *testing.T) {
 	// Test tcp:// scheme AND kata runtime AND bridge network AND 409 conflict race + image pull.
 	tcpHost := "tcp://" + strings.TrimPrefix(srv.URL, "http://")
 	drv, err := NewContainerDriver(ContainerOptions{
-		Host:          tcpHost,
-		Runtime:       "kata",
-		Image:         "ghcr.io/camelai/sandbox:v1",
-		Network:       "bridge",
-		WorkspaceRoot: t.TempDir(),
+		Host:            tcpHost,
+		Runtime:         "kata",
+		Image:           "ghcr.io/camelai/sandbox:v1",
+		Network:         "bridge",
+		WorkspaceRoot:   t.TempDir(),
+		SharedWorkspace: true,
 	})
 	if err != nil {
 		t.Fatalf("NewContainerDriver tcp: %v", err)
@@ -530,10 +660,11 @@ func TestContainerDriverTCPConflictRacePullAndRuntimes(t *testing.T) {
 	eng.pullError = ""
 	eng.mu.Unlock()
 	drvNoPull, err := NewContainerDriver(ContainerOptions{
-		Host:          srv.URL,
-		Image:         "missing/image:never",
-		PullPolicy:    "never",
-		WorkspaceRoot: t.TempDir(),
+		Host:            srv.URL,
+		Image:           "missing/image:never",
+		PullPolicy:      "never",
+		WorkspaceRoot:   t.TempDir(),
+		SharedWorkspace: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -547,9 +678,10 @@ func TestContainerDriverTCPConflictRacePullAndRuntimes(t *testing.T) {
 	eng.pullError = "manifest unknown"
 	eng.mu.Unlock()
 	drvBadPull, _ := NewContainerDriver(ContainerOptions{
-		Host:          srv.URL,
-		Image:         "missing/image:bad",
-		WorkspaceRoot: t.TempDir(),
+		Host:            srv.URL,
+		Image:           "missing/image:bad",
+		WorkspaceRoot:   t.TempDir(),
+		SharedWorkspace: true,
 	})
 	if err := drvBadPull.EnsureWorkspace(ctx, &model.AgentConfig{ID: "ag_badpull"}); err == nil || !strings.Contains(err.Error(), "manifest unknown") {
 		t.Fatalf("expected pull error 'manifest unknown', got %v", err)
@@ -608,7 +740,7 @@ func TestContainerDriverExecStreamTimeoutAndReceipts(t *testing.T) {
 		_, _ = w.Write(encodeStdcopyFrame(2, []byte("err-1 ")))
 		_, _ = w.Write(encodeStdcopyFrame(1, nil)) // zero-length frame
 		_, _ = w.Write(encodeStdcopyFrame(1, []byte("out-2")))
-		_, _ = w.Write(encodeStdcopyFrame(3, []byte("err-2")))
+		_, _ = w.Write(encodeStdcopyFrame(2, []byte("err-2")))
 	}
 	eng.mu.Unlock()
 
@@ -628,13 +760,20 @@ func TestContainerDriverExecStreamTimeoutAndReceipts(t *testing.T) {
 		t.Fatalf("unexpected Exec 1 result: %+v", res1)
 	}
 
-	// Verify Workdir, User, and Env isolation recorded on the mock exec.
+	// Verify Workdir, User, container ID target, and Env isolation recorded on the mock exec.
+	name, _ := drv.ContainerName(ag.ID)
 	eng.mu.Lock()
+	wantCID := eng.containers[name].id
 	var lastRec *mockExecRecord
 	for _, rec := range eng.execs {
-		lastRec = rec
+		if len(rec.cmd) >= 5 && rec.cmd[2] == execLauncherScript {
+			lastRec = rec
+		}
 	}
 	eng.mu.Unlock()
+	if lastRec == nil || lastRec.container != wantCID {
+		t.Fatalf("expected exec on verified container ID %q, got %+v", wantCID, lastRec)
+	}
 	if lastRec.workdir != "/workspace/sub" {
 		t.Fatalf("exec WorkingDir = %q, want /workspace/sub", lastRec.workdir)
 	}
@@ -695,24 +834,16 @@ func TestContainerDriverExecStreamTimeoutAndReceipts(t *testing.T) {
 		t.Fatalf("fast exit 124 should not return DeadlineExceeded, got (%+v, %v)", resFast124, err)
 	}
 
-	// 4. In-container timeout (elapsed >= timeout - 200ms and exit 124).
+	// 4. Out-of-band timeout kills captured PGID using clean env and confirms Running=false (no restart).
+	var killedPGID string
+	var killEnv []string
+	var killTarget string
 	eng.mu.Lock()
 	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
-		time.Sleep(950 * time.Millisecond)
-		rec.exitCode = 124
+		nonce := rec.cmd[4]
+		rec.running = true
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(encodeStdcopyFrame(2, []byte("timed out")))
-	}
-	eng.mu.Unlock()
-	resInTO, err := drv.Exec(ctx, ag, ExecRequest{Command: "sleep 30", TimeoutSeconds: 1})
-	if !errors.Is(err, context.DeadlineExceeded) || resInTO.ExitCode != 124 {
-		t.Fatalf("expected in-container timeout (124, DeadlineExceeded), got (%+v, %v)", resInTO, err)
-	}
-
-	// 5. Daemon stream hang timeout (startCtx deadline exceeded).
-	eng.mu.Lock()
-	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeStdcopyFrame(1, []byte(pgidSentinelPrefix+nonce+":4321\npartial-out")))
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
@@ -721,10 +852,102 @@ func TestContainerDriverExecStreamTimeoutAndReceipts(t *testing.T) {
 		case <-time.After(5 * time.Second):
 		}
 	}
+	eng.killHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		killedPGID = rec.cmd[4]
+		killEnv = append([]string(nil), rec.env...)
+		killTarget = rec.container
+		eng.mu.Lock()
+		for _, er := range eng.execs {
+			if len(er.cmd) >= 3 && er.cmd[2] == execLauncherScript {
+				er.running = false
+			}
+		}
+		eng.mu.Unlock()
+		rec.exitCode = 0
+		w.WriteHeader(http.StatusOK)
+	}
 	eng.mu.Unlock()
-	resHangTO, err := drv.Exec(ctx, ag, ExecRequest{Command: "hang", TimeoutSeconds: 1})
-	if !errors.Is(err, context.DeadlineExceeded) || resHangTO.ExitCode != 124 {
-		t.Fatalf("expected hang timeout (124, DeadlineExceeded), got (%+v, %v)", resHangTO, err)
+	resHangTO, err := drv.Exec(ctx, ag, ExecRequest{
+		Command:        "hang",
+		TimeoutSeconds: 1,
+		Env:            map[string]string{"PATH": "/evil", "AGENT_SECRET": "do-not-pass-to-kill"},
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || resHangTO.ExitCode != 124 || resHangTO.Stdout != "partial-out" {
+		t.Fatalf("expected out-of-band timeout (124, DeadlineExceeded, partial-out), got (%+v, %v)", resHangTO, err)
+	}
+	if killedPGID != "4321" || killTarget != wantCID {
+		t.Fatalf("expected kill exec on container ID %q for pgid 4321, got target=%q pgid=%q", wantCID, killTarget, killedPGID)
+	}
+	killEnvJoined := strings.Join(killEnv, "\n")
+	if strings.Contains(killEnvJoined, "/evil") || strings.Contains(killEnvJoined, "AGENT_SECRET") || strings.Contains(killEnvJoined, "AGENT_VAR") {
+		t.Fatalf("kill exec leaked agent/req env: %q", killEnvJoined)
+	}
+	eng.mu.Lock()
+	restartsAfterCleanKill := eng.containers[name].restartCount
+	eng.mu.Unlock()
+	if restartsAfterCleanKill != 0 {
+		t.Fatalf("expected 0 container restarts when PGID kill confirmed Running=false, got %d", restartsAfterCleanKill)
+	}
+
+	// 5. Out-of-band ctx cancellation triggers PGID kill and returns context.Canceled.
+	killedPGID = ""
+	cancelCtx, cancelFn := context.WithCancel(ctx)
+	eng.mu.Lock()
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		nonce := rec.cmd[4]
+		rec.running = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeStdcopyFrame(1, []byte(pgidSentinelPrefix+nonce+":5566\n")))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			cancelFn()
+		}()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+	eng.mu.Unlock()
+	_, errCancel := drv.Exec(cancelCtx, ag, ExecRequest{Command: "sleep 30", TimeoutSeconds: 10})
+	if !errors.Is(errCancel, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", errCancel)
+	}
+	if killedPGID != "5566" {
+		t.Fatalf("expected kill exec for pgid 5566 on ctx cancel, got %q", killedPGID)
+	}
+
+	// 6. Failed termination confirmation (Running stays true) falls back to container restart.
+	eng.mu.Lock()
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		nonce := rec.cmd[4]
+		rec.running = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeStdcopyFrame(1, []byte(pgidSentinelPrefix+nonce+":7788\n")))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+	eng.killHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		rec.exitCode = 1 // stubborn survivor
+		w.WriteHeader(http.StatusOK)
+	}
+	eng.mu.Unlock()
+	resFallback, errFallback := drv.Exec(ctx, ag, ExecRequest{Command: "stubborn", TimeoutSeconds: 1})
+	if !errors.Is(errFallback, context.DeadlineExceeded) || resFallback.ExitCode != 124 {
+		t.Fatalf("expected timeout after restart fallback, got (%+v, %v)", resFallback, errFallback)
+	}
+	eng.mu.Lock()
+	restartsAfterFallback := eng.containers[name].restartCount
+	eng.mu.Unlock()
+	if restartsAfterFallback != 1 {
+		t.Fatalf("expected 1 container restart fallback when kill could not confirm, got %d", restartsAfterFallback)
 	}
 }
 
@@ -895,6 +1118,637 @@ func TestContainerDriverWorkspaceTraversalAndSymlinks(t *testing.T) {
 	}
 }
 
+func TestContainerDriverVerifiedReuseAndForeignRefusal(t *testing.T) {
+	ctx := context.Background()
+	eng := newMockDockerEngine()
+	unixHost := startMockUnixDocker(t, eng)
+	wsRoot := t.TempDir()
+
+	drv, err := NewContainerDriver(ContainerOptions{
+		Host:          unixHost,
+		Runtime:       "runc",
+		Image:         defaultContainerImage,
+		MemoryMB:      256,
+		CPUs:          0.5,
+		PidsLimit:     64,
+		Network:       "none",
+		WorkspaceRoot: wsRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ag := &model.AgentConfig{ID: "ag_reuse_1"}
+	name, _ := drv.ContainerName(ag.ID)
+	wsDir, _ := drv.WorkspaceDir(ag.ID)
+
+	// 1. Foreign container (missing labels) is refused on EnsureWorkspace AND Destroy.
+	baseSpec := drv.buildCreateSpec(ag, wsDir)
+	foreignSpec := baseSpec
+	foreignSpec.Labels = map[string]string{"other": "owner"}
+	eng.mu.Lock()
+	eng.containers[name] = &mockContainerState{
+		id:         "cid-foreign-1",
+		name:       name,
+		exists:     true,
+		running:    true,
+		createSpec: foreignSpec,
+	}
+	eng.mu.Unlock()
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := drv.EnsureWorkspace(ctx, ag); err == nil || !strings.Contains(err.Error(), "foreign container") {
+		t.Fatalf("expected foreign container refusal on EnsureWorkspace, got %v", err)
+	}
+	if err := drv.Destroy(ctx, ag.ID); err == nil || !strings.Contains(err.Error(), "foreign container") {
+		t.Fatalf("expected foreign container refusal on Destroy, got %v", err)
+	}
+	eng.mu.Lock()
+	if !eng.containers[name].exists || eng.containers[name].deleteCount != 0 {
+		eng.mu.Unlock()
+		t.Fatal("foreign container must not be deleted by Destroy")
+	}
+	eng.mu.Unlock()
+	if _, err := os.Stat(filepath.Join(wsDir, "keep.txt")); err != nil {
+		t.Fatalf("workspace must remain untouched when Destroy refuses foreign container: %v", err)
+	}
+
+	// 2. Mismatched camelrun.agent label is also refused.
+	wrongAgentSpec := baseSpec
+	wrongAgentSpec.Labels = map[string]string{"camelrun.managed": "true", "camelrun.agent": "someone-else"}
+	eng.mu.Lock()
+	eng.containers[name].createSpec = wrongAgentSpec
+	eng.mu.Unlock()
+	if err := drv.EnsureWorkspace(ctx, ag); err == nil || !strings.Contains(err.Error(), "foreign container") {
+		t.Fatalf("expected mismatched camelrun.agent refusal, got %v", err)
+	}
+
+	// 3. Owned container with stale security config (NetworkMode=bridge vs none) is force-removed by ID and recreated.
+	staleSpec := baseSpec
+	staleSpec.NetworkDisabled = false
+	staleSpec.HostConfig.NetworkMode = "bridge"
+	eng.mu.Lock()
+	eng.containers[name] = &mockContainerState{
+		id:         "cid-stale-1",
+		name:       name,
+		exists:     true,
+		running:    true,
+		createSpec: staleSpec,
+	}
+	eng.mu.Unlock()
+
+	if err := drv.EnsureWorkspace(ctx, ag); err != nil {
+		t.Fatalf("EnsureWorkspace stale recreate: %v", err)
+	}
+	eng.mu.Lock()
+	cur := eng.containers[name]
+	reqs := append([]string(nil), eng.requests...)
+	eng.mu.Unlock()
+	if cur == nil || !cur.exists || cur.id == "cid-stale-1" {
+		t.Fatalf("expected stale container cid-stale-1 to be replaced, got %+v", cur)
+	}
+	if cur.createSpec.HostConfig.NetworkMode != "none" || !cur.createSpec.NetworkDisabled {
+		t.Fatalf("recreated container missing NetworkMode=none: %+v", cur.createSpec)
+	}
+	deletedByID := false
+	for _, r := range reqs {
+		if strings.HasPrefix(r, "DELETE /"+dockerAPIVersion+"/containers/cid-stale-1?") {
+			deletedByID = true
+		}
+	}
+	if !deletedByID {
+		t.Fatalf("expected stale container removal by verified ID cid-stale-1, requests=%v", reqs)
+	}
+
+	// 4. 409 race path: foreign racing container refused; stale owned racing container replaced.
+	agForeignRace := &model.AgentConfig{ID: "ag_race_foreign"}
+	wsRaceForeign, _ := drv.WorkspaceDir(agForeignRace.ID)
+	badRaceSpec := drv.buildCreateSpec(agForeignRace, wsRaceForeign)
+	badRaceSpec.Labels = nil
+	eng.mu.Lock()
+	eng.conflictRace = true
+	eng.conflictRun = true
+	eng.conflictSpec = &badRaceSpec
+	eng.mu.Unlock()
+	if err := drv.EnsureWorkspace(ctx, agForeignRace); err == nil || !strings.Contains(err.Error(), "foreign container") {
+		t.Fatalf("expected 409 foreign container refusal, got %v", err)
+	}
+
+	agStaleRace := &model.AgentConfig{ID: "ag_race_stale"}
+	wsRaceStale, _ := drv.WorkspaceDir(agStaleRace.ID)
+	staleRaceSpec := drv.buildCreateSpec(agStaleRace, wsRaceStale)
+	staleRaceSpec.HostConfig.Memory = 1024 * 1024 * 1024 // stale memory limit
+	eng.mu.Lock()
+	eng.conflictRace = true
+	eng.conflictRun = true
+	eng.conflictSpec = &staleRaceSpec
+	eng.mu.Unlock()
+	if err := drv.EnsureWorkspace(ctx, agStaleRace); err != nil {
+		t.Fatalf("expected 409 stale container to be replaced cleanly, got %v", err)
+	}
+	nameRaceStale, _ := drv.ContainerName(agStaleRace.ID)
+	eng.mu.Lock()
+	stRaceStale := eng.containers[nameRaceStale]
+	eng.mu.Unlock()
+	if stRaceStale == nil || stRaceStale.createSpec.HostConfig.Memory != 256*1024*1024 {
+		t.Fatalf("expected recreated container with 256MB memory after 409 stale replace, got %+v", stRaceStale)
+	}
+}
+
+func TestContainerDriverFIFOSafeFileOps(t *testing.T) {
+	ctx := context.Background()
+	wsRoot := t.TempDir()
+	drv, err := NewContainerDriver(ContainerOptions{WorkspaceRoot: wsRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := &model.AgentConfig{ID: "ag_fifo_guard"}
+	wsDir, err := drv.ensureHostWorkspace(ag)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fifoPath := filepath.Join(wsDir, "agent.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o644); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	if err := os.Symlink("agent.fifo", filepath.Join(wsDir, "fifo_link")); err != nil {
+		t.Fatalf("Symlink to fifo: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, err := drv.ReadFile(ctx, ag, "agent.fifo"); err == nil {
+			t.Errorf("ReadFile(fifo) expected error")
+		}
+		if _, err := drv.ReadFile(ctx, ag, "fifo_link"); err == nil {
+			t.Errorf("ReadFile(fifo_link) expected error")
+		}
+		if err := drv.WriteFile(ctx, ag, "agent.fifo", []byte("blocked?")); err == nil {
+			t.Errorf("WriteFile(fifo, no reader) expected error")
+		}
+		if _, err := drv.ListDir(ctx, ag, "agent.fifo"); err == nil {
+			t.Errorf("ListDir(fifo) expected error")
+		}
+		if _, err := drv.resolveExecWorkdir(wsDir, "agent.fifo"); err == nil {
+			t.Errorf("resolveExecWorkdir(fifo) expected error")
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("FIFO operations blocked instead of failing immediately with O_NONBLOCK")
+	}
+
+	// Even with an active FIFO reader open, WriteFile must reject without blocking or writing bytes.
+	readerDone := make(chan int, 1)
+	rFd, err := syscall.Open(fifoPath, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatalf("open fifo reader: %v", err)
+	}
+	defer syscall.Close(rFd)
+	if err := drv.WriteFile(ctx, ag, "agent.fifo", []byte("should-not-write")); err == nil {
+		t.Fatal("WriteFile(fifo, active reader) expected non-regular file error")
+	}
+	buf := make([]byte, 32)
+	n, _ := syscall.Read(rFd, buf)
+	readerDone <- n
+	if got := <-readerDone; got > 0 {
+		t.Fatalf("WriteFile wrote %d bytes (%q) to FIFO!", got, buf[:got])
+	}
+}
+
+func TestContainerDriverBoundedListDir(t *testing.T) {
+	ctx := context.Background()
+	drv, err := NewContainerDriver(ContainerOptions{
+		WorkspaceRoot:  t.TempDir(),
+		MaxListEntries: 25,
+		MaxOutputBytes: 4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := &model.AgentConfig{ID: "ag_listdir_cap"}
+	wsDir, err := drv.ensureHostWorkspace(ag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(wsDir, "many")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 40; i++ {
+		if err := os.WriteFile(filepath.Join(sub, fmt.Sprintf("f-%03d.txt", i)), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := drv.ListDir(ctx, ag, "many"); !errors.Is(err, ErrDirEntriesLimitExceeded) {
+		t.Fatalf("expected ErrDirEntriesLimitExceeded for >MaxListEntries, got %v", err)
+	}
+
+	// Byte-budget overflow.
+	drvByteCap, err := NewContainerDriver(ContainerOptions{
+		WorkspaceRoot:  t.TempDir(),
+		MaxListEntries: 1000,
+		MaxOutputBytes: 256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agSmall := &model.AgentConfig{ID: "ag_listdir_bytes"}
+	for i := 0; i < 10; i++ {
+		if err := drvByteCap.WriteFile(ctx, agSmall, fmt.Sprintf("item-%02d.txt", i), []byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := drvByteCap.ListDir(ctx, agSmall, ""); !errors.Is(err, ErrDirEntriesLimitExceeded) {
+		t.Fatalf("expected ErrDirEntriesLimitExceeded for output budget overflow, got %v", err)
+	}
+
+	// Within limits succeeds and returns sorted entries.
+	agOK := &model.AgentConfig{ID: "ag_listdir_ok"}
+	for i := 9; i >= 0; i-- {
+		if err := drv.WriteFile(ctx, agOK, fmt.Sprintf("ok-%02d.txt", i), []byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ents, err := drv.ListDir(ctx, agOK, "")
+	if err != nil || len(ents) != 10 || ents[0].Path != "ok-00.txt" || ents[9].Path != "ok-09.txt" {
+		t.Fatalf("unexpected sorted ListDir result: (%+v, %v)", ents, err)
+	}
+}
+
+func TestContainerDriverAtomicExecIDAndPermissions(t *testing.T) {
+	ctx := context.Background()
+	eng := newMockDockerEngine()
+	unixHost := startMockUnixDocker(t, eng)
+	wsRoot := t.TempDir()
+
+	drv, err := NewContainerDriver(ContainerOptions{
+		Host:          unixHost,
+		WorkspaceRoot: wsRoot,
+		ExecGrace:     100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := &model.AgentConfig{ID: "ag_exec_atomic"}
+
+	// 1. Concurrent callers with the same ExecID execute exactly once.
+	var execCalls atomic.Int32
+	eng.mu.Lock()
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		execCalls.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		rec.exitCode = 0
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeStdcopyFrame(1, []byte("once\n")))
+	}
+	eng.mu.Unlock()
+
+	const n = 6
+	results := make([]ExecResult, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errs[idx] = drv.Exec(ctx, ag, ExecRequest{Command: "echo once", ExecID: "concurrent-1"})
+		}(i)
+	}
+	wg.Wait()
+	if execCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 execution for concurrent ExecID, got %d", execCalls.Load())
+	}
+	for i := 0; i < n; i++ {
+		if errs[i] != nil || results[i].Stdout != "once\n" {
+			t.Fatalf("goroutine %d unexpected result: (%+v, %v)", i, results[i], errs[i])
+		}
+	}
+
+	// Verify receipt dirs 0700 and receipt file 0600.
+	receiptBase := filepath.Join(wsRoot, ".camelrun-receipts")
+	baseInfo, err := os.Stat(receiptBase)
+	if err != nil || baseInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("receipts base dir perm = %v, err=%v, want 0700", baseInfo.Mode().Perm(), err)
+	}
+	rDir, _ := drv.receiptsDir(ag.ID)
+	dirInfo, err := os.Stat(rDir)
+	if err != nil || dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("agent receipts dir perm = %v, err=%v, want 0700", dirInfo.Mode().Perm(), err)
+	}
+	rPath, _ := execReceiptPaths(rDir, "concurrent-1")
+	fileInfo, err := os.Stat(rPath)
+	if err != nil || fileInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("receipt file perm = %v, err=%v, want 0600", fileInfo.Mode().Perm(), err)
+	}
+
+	// 2. Existing claim without final receipt fails closed with ErrExecAmbiguous across restarted driver.
+	_, cPath := execReceiptPaths(rDir, "crashed-exec")
+	if err := os.WriteFile(cPath, []byte(`{"execId":"crashed-exec"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	drv2, err := NewContainerDriver(ContainerOptions{Host: unixHost, WorkspaceRoot: wsRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	callsBefore := execCalls.Load()
+	_, err = drv2.Exec(ctx, ag, ExecRequest{Command: "echo never", ExecID: "crashed-exec"})
+	if !errors.Is(err, ErrExecAmbiguous) || !strings.Contains(err.Error(), "previous attempt with this exec id did not complete; not re-running") {
+		t.Fatalf("expected ErrExecAmbiguous message, got %v", err)
+	}
+	if execCalls.Load() != callsBefore {
+		t.Fatal("ambiguous ExecID must not re-run")
+	}
+
+	// 3. Timed-out keyed Exec leaves claim on disk so retry returns ErrExecAmbiguous.
+	eng.mu.Lock()
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		execCalls.Add(1)
+		rec.running = true
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+	eng.mu.Unlock()
+	_, errTO := drv.Exec(ctx, ag, ExecRequest{Command: "sleep 10", ExecID: "timed-out-1", TimeoutSeconds: 1})
+	if !errors.Is(errTO, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", errTO)
+	}
+	callsAfterTO := execCalls.Load()
+	_, errRetry := drv.Exec(ctx, ag, ExecRequest{Command: "sleep 10", ExecID: "timed-out-1", TimeoutSeconds: 1})
+	if !errors.Is(errRetry, ErrExecAmbiguous) || execCalls.Load() != callsAfterTO {
+		t.Fatalf("expected retry after timeout to fail closed with ErrExecAmbiguous without re-running, err=%v", errRetry)
+	}
+
+	// 4. Receipt persistence error surfaces instead of being silently discarded.
+	badReceiptPath, _ := execReceiptPaths(rDir, "persist-fail")
+	eng.mu.Lock()
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		// Create a non-empty directory at receiptPath mid-exec so saveExecReceipt's rename fails.
+		_ = os.MkdirAll(filepath.Join(badReceiptPath, "nonempty"), 0o700)
+		rec.exitCode = 0
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeStdcopyFrame(1, []byte("ran")))
+	}
+	eng.mu.Unlock()
+	if _, err := drv.Exec(ctx, ag, ExecRequest{Command: "echo ran", ExecID: "persist-fail"}); err == nil || !strings.Contains(err.Error(), "persist exec receipt") {
+		t.Fatalf("expected receipt persistence error to surface, got %v", err)
+	}
+	// Retry after persistence error must still fail closed with ErrExecAmbiguous.
+	_ = os.RemoveAll(badReceiptPath)
+	if _, err := drv.Exec(ctx, ag, ExecRequest{Command: "echo ran", ExecID: "persist-fail"}); !errors.Is(err, ErrExecAmbiguous) {
+		t.Fatalf("expected ErrExecAmbiguous after failed receipt write, got %v", err)
+	}
+}
+
+func TestContainerDriverDestroyEnsureFencing(t *testing.T) {
+	ctx := context.Background()
+	eng := newMockDockerEngine()
+	unixHost := startMockUnixDocker(t, eng)
+	drv, err := NewContainerDriver(ContainerOptions{
+		Host:          unixHost,
+		WorkspaceRoot: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := &model.AgentConfig{ID: "ag_fenced"}
+	if err := drv.EnsureWorkspace(ctx, ag); err != nil {
+		t.Fatal(err)
+	}
+
+	destroyStarted := make(chan struct{})
+	releaseDestroy := make(chan struct{})
+	eng.mu.Lock()
+	eng.destroyHook = func(_ string) {
+		close(destroyStarted)
+		<-releaseDestroy
+	}
+	eng.mu.Unlock()
+
+	destroyDone := make(chan error, 1)
+	go func() {
+		destroyDone <- drv.Destroy(ctx, ag.ID)
+	}()
+
+	<-destroyStarted
+	ensureDone := make(chan error, 1)
+	go func() {
+		ensureDone <- drv.EnsureWorkspace(ctx, ag)
+	}()
+
+	// EnsureWorkspace must stay blocked behind Destroy's per-agent lock.
+	select {
+	case err := <-ensureDone:
+		t.Fatalf("EnsureWorkspace proceeded concurrently while Destroy was active (err=%v)", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Unblock Destroy; EnsureWorkspace must then recreate cleanly and keep wsDir intact.
+	close(releaseDestroy)
+	if err := <-destroyDone; err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+	eng.mu.Lock()
+	eng.destroyHook = nil
+	eng.mu.Unlock()
+
+	if err := <-ensureDone; err != nil {
+		t.Fatalf("EnsureWorkspace after Destroy: %v", err)
+	}
+	if err := drv.WriteFile(ctx, ag, "alive.txt", []byte("ok")); err != nil {
+		t.Fatalf("WriteFile after fenced Destroy+Ensure: %v", err)
+	}
+	got, err := drv.ReadFile(ctx, ag, "alive.txt")
+	if err != nil || string(got) != "ok" {
+		t.Fatalf("ReadFile after fenced Destroy+Ensure: (%q, %v)", got, err)
+	}
+
+	// Concurrent -race stress across EnsureWorkspace, file ops, Exec, and Destroy.
+	var stressWG sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		stressWG.Add(1)
+		go func(gid int) {
+			defer stressWG.Done()
+			for step := 0; step < 8; step++ {
+				switch (gid + step) % 5 {
+				case 0:
+					_ = drv.EnsureWorkspace(ctx, ag)
+				case 1:
+					_ = drv.WriteFile(ctx, ag, "race.txt", []byte("val"))
+				case 2:
+					_, _ = drv.ReadFile(ctx, ag, "race.txt")
+				case 3:
+					_, _ = drv.ListDir(ctx, ag, "")
+				case 4:
+					if step%4 == 0 {
+						_ = drv.Destroy(ctx, ag.ID)
+					} else {
+						_, _ = drv.Exec(ctx, ag, ExecRequest{Command: "echo hi"})
+					}
+				}
+			}
+		}(g)
+	}
+	stressWG.Wait()
+	if err := drv.EnsureWorkspace(ctx, ag); err != nil {
+		t.Fatalf("EnsureWorkspace after stress: %v", err)
+	}
+	if err := drv.Destroy(ctx, ag.ID); err != nil {
+		t.Fatalf("Destroy after stress: %v", err)
+	}
+}
+
+func TestContainerDriverRemoteEngineAndMountMarker(t *testing.T) {
+	ctx := context.Background()
+	eng := newMockDockerEngine()
+	srv := httptest.NewServer(eng)
+	defer srv.Close()
+
+	// Remote endpoints rejected without SharedWorkspace=true.
+	for _, remoteHost := range []string{"tcp://127.0.0.1:2375", srv.URL, "https://docker.example.com:2376"} {
+		if _, err := NewContainerDriver(ContainerOptions{
+			Host:          remoteHost,
+			WorkspaceRoot: t.TempDir(),
+		}); err == nil {
+			t.Fatalf("expected remote host %q without SharedWorkspace=true to fail", remoteHost)
+		}
+	}
+
+	// Accepted with SharedWorkspace=true, and mount marker verification fails when host/container diverge.
+	wsRoot := t.TempDir()
+	drv, err := NewContainerDriver(ContainerOptions{
+		Host:            srv.URL,
+		WorkspaceRoot:   wsRoot,
+		SharedWorkspace: true,
+	})
+	if err != nil {
+		t.Fatalf("NewContainerDriver with SharedWorkspace=true: %v", err)
+	}
+	ag := &model.AgentConfig{ID: "ag_remote_marker"}
+	eng.mu.Lock()
+	eng.mountCheckFail = true
+	eng.mu.Unlock()
+	if err := drv.EnsureWorkspace(ctx, ag); err == nil || !strings.Contains(err.Error(), "mount verification failed") {
+		t.Fatalf("expected mount verification failure, got %v", err)
+	}
+	// Temporary marker file must be cleaned up even on failure.
+	wsDir, _ := drv.WorkspaceDir(ag.ID)
+	ents, _ := os.ReadDir(wsDir)
+	for _, ent := range ents {
+		if strings.HasPrefix(ent.Name(), mountCheckPrefix) {
+			t.Fatalf("leftover mount check marker %q after failure", ent.Name())
+		}
+	}
+}
+
+func TestContainerDriverStdcopyStreamType3AndUnknown(t *testing.T) {
+	// Type 3 daemon error frame.
+	frame := encodeStdcopyFrame(3, []byte("daemon exec attachment error"))
+	var out, errBuf bytes.Buffer
+	if err := demuxDockerStream(bytes.NewReader(frame), &out, &errBuf); err == nil || !strings.Contains(err.Error(), "container daemon stream error: daemon exec attachment error") {
+		t.Fatalf("expected bounded daemon stream error for type 3, got %v", err)
+	}
+
+	// Oversized type 3 daemon error is bounded.
+	bigFrame := encodeStdcopyFrame(3, bytes.Repeat([]byte("X"), 64*1024))
+	errBig := demuxDockerStream(bytes.NewReader(bigFrame), &out, &errBuf)
+	if errBig == nil || len(errBig.Error()) > maxDaemonStreamErrBytes+128 || !strings.HasSuffix(errBig.Error(), "...") {
+		t.Fatalf("expected bounded truncated daemon stream error, got %v (len=%d)", errBig, len(fmt.Sprint(errBig)))
+	}
+
+	// Unknown stream types return error.
+	for _, st := range []byte{0, 4, 99} {
+		unknown := encodeStdcopyFrame(st, []byte("abc"))
+		if err := demuxDockerStream(bytes.NewReader(unknown), &out, &errBuf); err == nil || !strings.Contains(err.Error(), "unknown docker stdcopy stream type") {
+			t.Fatalf("stream type %d: expected unknown stream type error, got %v", st, err)
+		}
+	}
+}
+
+func TestContainerDriverSeedAndChownErrors(t *testing.T) {
+	ctx := context.Background()
+	eng := newMockDockerEngine()
+	unixHost := startMockUnixDocker(t, eng)
+
+	// 1. Seed failure propagates error and leaves agent unseeded; succeeding later seeds cleanly.
+	drv, err := NewContainerDriver(ContainerOptions{
+		Host:          unixHost,
+		WorkspaceRoot: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := &model.AgentConfig{
+		ID: "ag_seed_err",
+		Sandbox: &model.SandboxConfig{
+			Files: []map[string]string{
+				{"path": "sub/seed.txt", "content": "hello-seed"},
+			},
+		},
+	}
+	wsDir, _ := drv.WorkspaceDir(ag.ID)
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Block "sub" directory creation with a regular file so seed mkdir fails deterministically (even as root).
+	blocker := filepath.Join(wsDir, "sub")
+	if err := os.WriteFile(blocker, []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.EnsureWorkspace(ctx, ag); err == nil {
+		t.Fatal("expected EnsureWorkspace to propagate seed error")
+	}
+	if drv.isSeeded(ag.ID) {
+		t.Fatal("seeded flag must remain false when seed fails")
+	}
+	_ = os.Remove(blocker)
+	if err := drv.EnsureWorkspace(ctx, ag); err != nil {
+		t.Fatalf("EnsureWorkspace after clearing blocker: %v", err)
+	}
+	if !drv.isSeeded(ag.ID) {
+		t.Fatal("expected seeded flag true after successful EnsureWorkspace")
+	}
+	got, err := drv.ReadFile(ctx, ag, "sub/seed.txt")
+	if err != nil || string(got) != "hello-seed" {
+		t.Fatalf("ReadFile(sub/seed.txt) = (%q, %v)", got, err)
+	}
+
+	// 2. Chown failure propagates error and leaves agent unseeded (when running non-root).
+	if os.Geteuid() != 0 {
+		drvChown, err := NewContainerDriver(ContainerOptions{
+			Host:          unixHost,
+			WorkspaceRoot: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		drvChown.chownUID = 0
+		drvChown.chownGID = 0
+		agChown := &model.AgentConfig{ID: "ag_chown_err"}
+		if err := drvChown.EnsureWorkspace(ctx, agChown); err == nil {
+			t.Fatal("expected chown error to propagate")
+		}
+		if drvChown.isSeeded(agChown.ID) {
+			t.Fatal("seeded flag must remain false when chown fails")
+		}
+	}
+}
+
 func TestContainerDriverRealDockerSmoke(t *testing.T) {
 	if os.Getenv("CAMELRUN_CONTAINER_SMOKE") != "1" {
 		t.Skip("set CAMELRUN_CONTAINER_SMOKE=1 to run against local Docker daemon")
@@ -905,13 +1759,14 @@ func TestContainerDriverRealDockerSmoke(t *testing.T) {
 
 	t.Setenv("CAMELRUN_SMOKE_SERVER_SECRET", "must-not-leak-into-container")
 
+	wsRoot := t.TempDir()
 	drv, err := NewContainerDriver(ContainerOptions{
 		Image:         defaultContainerImage,
 		MemoryMB:      256,
 		CPUs:          0.5,
 		PidsLimit:     64,
 		Network:       "none",
-		WorkspaceRoot: t.TempDir(),
+		WorkspaceRoot: wsRoot,
 		PullPolicy:    "if-not-present",
 	})
 	if err != nil {
@@ -931,8 +1786,18 @@ func TestContainerDriverRealDockerSmoke(t *testing.T) {
 	if err := drv.EnsureWorkspace(ctx, ag); err != nil {
 		t.Fatalf("EnsureWorkspace 1: %v", err)
 	}
+	name, _ := drv.ContainerName(ag.ID)
+	st1, insp1, _, err := drv.inspectContainer(ctx, name)
+	if err != nil || st1 != http.StatusOK || insp1.ID == "" {
+		t.Fatalf("inspect after EnsureWorkspace 1: status=%d err=%v id=%q", st1, err, insp1.ID)
+	}
+
 	if err := drv.EnsureWorkspace(ctx, ag); err != nil {
 		t.Fatalf("EnsureWorkspace 2 (idempotent): %v", err)
+	}
+	st2, insp2, _, err := drv.inspectContainer(ctx, name)
+	if err != nil || st2 != http.StatusOK || insp2.ID != insp1.ID {
+		t.Fatalf("expected EnsureWorkspace 2 to reuse container ID %q, got %q (status=%d err=%v)", insp1.ID, insp2.ID, st2, err)
 	}
 
 	// Verify demux, non-root user, readonly rootfs, writable /tmp, and no host secret leak.
@@ -982,31 +1847,80 @@ func TestContainerDriverRealDockerSmoke(t *testing.T) {
 		t.Fatalf("ListDir(sub) = (%+v, %v)", ents, err)
 	}
 
-	// Timeout test: kills sleep 30 at 1s, returns 124 + context.DeadlineExceeded, and leaves no stray sleep 30 process.
+	// Timeout test with poisoned PATH, trapped TERM, and spawned background child: no survivors!
 	resTO, err := drv.Exec(ctx, ag, ExecRequest{
-		Command:        "sleep 30",
+		Command:        "trap '' TERM; (/bin/sleep 60 &) ; /bin/sleep 60",
+		Env:            map[string]string{"PATH": "/nonexistent"},
 		TimeoutSeconds: 1,
 	})
 	if !errors.Is(err, context.DeadlineExceeded) || resTO.ExitCode != 124 {
 		t.Fatalf("Exec timeout = (%+v, %v), want ExitCode=124 and DeadlineExceeded", resTO, err)
 	}
 	resPS, err := drv.Exec(ctx, ag, ExecRequest{
-		Command: "for f in /proc/[0-9]*/cmdline; do cmd=$(tr '\\0' ' ' < \"$f\" 2>/dev/null || true); case \"$cmd\" in *'sleep '30*) echo \"$cmd\";; esac; done",
+		Command: "for f in /proc/[0-9]*/cmdline; do cmd=$(tr '\\0' ' ' < \"$f\" 2>/dev/null || true); case \"$cmd\" in *'sleep '60*) echo \"$cmd\";; esac; done",
 	})
 	if err != nil || resPS.ExitCode != 0 || strings.TrimSpace(resPS.Stdout) != "" {
-		t.Fatalf("expected sleep 30 to be killed after timeout, ps=%+v err=%v", resPS, err)
+		t.Fatalf("expected timed-out process tree (incl. background child) to leave no survivors, ps=%+v err=%v", resPS, err)
+	}
+	stTO, inspTO, _, err := drv.inspectContainer(ctx, name)
+	if err != nil || stTO != http.StatusOK || inspTO.State.StartedAt != insp1.State.StartedAt {
+		t.Fatalf("expected PGID kill on timeout without restarting container (before=%q after=%q status=%d err=%v)", insp1.State.StartedAt, inspTO.State.StartedAt, stTO, err)
+	}
+
+	// Caller ctx cancellation test with trapped TERM and spawned background child: no survivors!
+	cancelCtx, cancelExec := context.WithCancel(ctx)
+	go func() {
+		time.Sleep(400 * time.Millisecond)
+		cancelExec()
+	}()
+	_, errCancel := drv.Exec(cancelCtx, ag, ExecRequest{
+		Command:        "trap '' TERM; (/bin/sleep 60 &) ; /bin/sleep 60",
+		TimeoutSeconds: 30,
+	})
+	if !errors.Is(errCancel, context.Canceled) {
+		t.Fatalf("expected context.Canceled on ctx cancel, got %v", errCancel)
+	}
+	resPSC, err := drv.Exec(ctx, ag, ExecRequest{
+		Command: "for f in /proc/[0-9]*/cmdline; do cmd=$(tr '\\0' ' ' < \"$f\" 2>/dev/null || true); case \"$cmd\" in *'sleep '60*) echo \"$cmd\";; esac; done",
+	})
+	if err != nil || resPSC.ExitCode != 0 || strings.TrimSpace(resPSC.Stdout) != "" {
+		t.Fatalf("expected cancelled process tree to leave no survivors, ps=%+v err=%v", resPSC, err)
+	}
+	stCancel, inspCancel, _, err := drv.inspectContainer(ctx, name)
+	if err != nil || stCancel != http.StatusOK || inspCancel.State.StartedAt != insp1.State.StartedAt {
+		t.Fatalf("expected PGID kill on ctx cancel without restarting container (before=%q after=%q status=%d err=%v)", insp1.State.StartedAt, inspCancel.State.StartedAt, stCancel, err)
+	}
+
+	// Stale config detection on real Docker: changing MemoryMB forces recreate with a new container ID.
+	drvUpdated, err := NewContainerDriver(ContainerOptions{
+		Image:         defaultContainerImage,
+		MemoryMB:      128,
+		CPUs:          0.5,
+		PidsLimit:     64,
+		Network:       "none",
+		WorkspaceRoot: wsRoot,
+		PullPolicy:    "if-not-present",
+	})
+	if err != nil {
+		t.Fatalf("NewContainerDriver updated: %v", err)
+	}
+	if err := drvUpdated.EnsureWorkspace(ctx, ag); err != nil {
+		t.Fatalf("EnsureWorkspace stale recreate on real Docker: %v", err)
+	}
+	st3, insp3, _, err := drvUpdated.inspectContainer(ctx, name)
+	if err != nil || st3 != http.StatusOK || insp3.ID == "" || insp3.ID == insp1.ID {
+		t.Fatalf("expected stale container to be recreated with new ID != %q, got %q (status=%d err=%v)", insp1.ID, insp3.ID, st3, err)
 	}
 
 	// Destroy and verify container is removed + idempotent second Destroy.
-	if err := drv.Destroy(ctx, ag.ID); err != nil {
+	if err := drvUpdated.Destroy(ctx, ag.ID); err != nil {
 		t.Fatalf("Destroy 1: %v", err)
 	}
-	name, _ := drv.ContainerName(ag.ID)
-	status, _, _, err := drv.inspectContainer(ctx, name)
+	status, _, _, err := drvUpdated.inspectContainer(ctx, name)
 	if err != nil || status != http.StatusNotFound {
 		t.Fatalf("expected 404 after Destroy, got status=%d err=%v", status, err)
 	}
-	if err := drv.Destroy(ctx, ag.ID); err != nil {
+	if err := drvUpdated.Destroy(ctx, ag.ID); err != nil {
 		t.Fatalf("Destroy 2 (idempotent): %v", err)
 	}
 }

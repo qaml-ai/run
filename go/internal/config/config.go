@@ -77,6 +77,7 @@ type Config struct {
 	ContainerPidsLimit           int64
 	ContainerNetwork             string // "none" (default) | "bridge" | named network
 	ContainerWorkspaceRoot       string
+	ContainerSharedWorkspace     bool   // required true when CAMELRUN_CONTAINER_HOST is non-unix
 	ContainerPullPolicy          string // "if-not-present" (default) | "always" | "never"
 	WorkflowSleepParkThresholdMs int64
 	BuilderCutoverTenantID       string
@@ -191,6 +192,7 @@ func LoadFromEnv() Config {
 		ContainerPidsLimit:           int64(parseEnvInt("CAMELRUN_CONTAINER_PIDS_LIMIT", 256, &parseErrs)),
 		ContainerNetwork:             envStr("CAMELRUN_CONTAINER_NETWORK", "none"),
 		ContainerWorkspaceRoot:       envStr("CAMELRUN_CONTAINER_WORKSPACE_ROOT", filepath.Join(storeFSRoot, "workspaces")),
+		ContainerSharedWorkspace:     parseEnvBool("CAMELRUN_CONTAINER_SHARED_WORKSPACE", false, &parseErrs),
 		ContainerPullPolicy:          strings.ToLower(envStr("CAMELRUN_CONTAINER_PULL_POLICY", "if-not-present")),
 		WorkflowSleepParkThresholdMs: int64(parseEnvInt("CAMELRUN_WF_SLEEP_PARK_MS", 2000, &parseErrs)),
 		BuilderCutoverTenantID:       os.Getenv("BUILDER_CUTOVER_CREDIT_TENANT_ID"),
@@ -266,6 +268,9 @@ func (c Config) Validate() error {
 	if c.ContainerHost != "" {
 		if err := ValidateContainerHost(c.ContainerHost); err != nil {
 			return err
+		}
+		if IsRemoteContainerHost(c.ContainerHost) && !c.ContainerSharedWorkspace {
+			return fmt.Errorf("remote CAMELRUN_CONTAINER_HOST requires CAMELRUN_CONTAINER_SHARED_WORKSPACE=true to confirm the workspace root is mounted identically on the daemon host")
 		}
 	}
 	if c.ContainerRuntime != "" {
@@ -445,49 +450,64 @@ func parseEnvFloat(key string, fallback float64, errs *[]string) float64 {
 	return f
 }
 
+// IsRemoteContainerHost reports whether raw specifies a non-unix container engine endpoint.
+func IsRemoteContainerHost(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	return !strings.EqualFold(u.Scheme, "unix")
+}
+
 // ValidateContainerHost validates CAMELRUN_CONTAINER_HOST (unix://, tcp://, http://, or https://).
+// Errors intentionally omit the raw URL, parser errors containing it, and invalid schemes so credentials cannot leak into logs.
 func ValidateContainerHost(raw string) error {
 	if raw == "" {
 		return fmt.Errorf("CAMELRUN_CONTAINER_HOST must not be empty")
 	}
 	for _, r := range raw {
 		if r <= 0x20 || r == 0x7f {
-			return fmt.Errorf("CAMELRUN_CONTAINER_HOST %q contains whitespace or control characters", raw)
+			return fmt.Errorf("CAMELRUN_CONTAINER_HOST contains whitespace or control characters")
 		}
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("invalid CAMELRUN_CONTAINER_HOST %q: %w", raw, err)
+		return fmt.Errorf("invalid CAMELRUN_CONTAINER_HOST: malformed endpoint URL")
 	}
 	if u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-		return fmt.Errorf("invalid CAMELRUN_CONTAINER_HOST %q: query, fragment, and userinfo are not allowed", raw)
+		return fmt.Errorf("invalid CAMELRUN_CONTAINER_HOST: query, fragment, and userinfo are not allowed")
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "unix":
 		if u.Host != "" || !strings.HasPrefix(u.Path, "/") || u.Path == "/" {
-			return fmt.Errorf("invalid unix CAMELRUN_CONTAINER_HOST %q (expected unix:///abs/path/to/docker.sock)", raw)
+			return fmt.Errorf("invalid unix CAMELRUN_CONTAINER_HOST: expected unix:///abs/path/to/docker.sock")
 		}
 	case "tcp":
 		host, portStr, err := net.SplitHostPort(u.Host)
 		if err != nil || host == "" {
-			return fmt.Errorf("invalid tcp CAMELRUN_CONTAINER_HOST %q (expected tcp://host:port)", raw)
+			return fmt.Errorf("invalid tcp CAMELRUN_CONTAINER_HOST: expected tcp://host:port")
 		}
 		port, err := strconv.Atoi(portStr)
 		if err != nil || port < 1 || port > 65535 {
-			return fmt.Errorf("invalid port in CAMELRUN_CONTAINER_HOST %q", raw)
+			return fmt.Errorf("invalid port in tcp CAMELRUN_CONTAINER_HOST (must be in 1..65535)")
 		}
 	case "http", "https":
+		scheme := strings.ToLower(u.Scheme)
 		if u.Host == "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
-			return fmt.Errorf("invalid %s CAMELRUN_CONTAINER_HOST %q (expected %s://host[:port])", u.Scheme, raw, u.Scheme)
+			return fmt.Errorf("invalid %s CAMELRUN_CONTAINER_HOST: expected %s://host[:port]", scheme, scheme)
 		}
 		if portStr := u.Port(); portStr != "" {
 			port, err := strconv.Atoi(portStr)
 			if err != nil || port < 1 || port > 65535 {
-				return fmt.Errorf("invalid port in CAMELRUN_CONTAINER_HOST %q", raw)
+				return fmt.Errorf("invalid port in %s CAMELRUN_CONTAINER_HOST (must be in 1..65535)", scheme)
 			}
 		}
 	default:
-		return fmt.Errorf("unsupported CAMELRUN_CONTAINER_HOST scheme in %q (supported: unix://, tcp://, http://, https://)", raw)
+		return fmt.Errorf("unsupported CAMELRUN_CONTAINER_HOST scheme (supported: unix://, tcp://, http://, https://)")
 	}
 	return nil
 }

@@ -65,16 +65,17 @@ func NewDriver(cfg config.Config) (Driver, error) {
 			wsRoot = filepath.Join(cfg.StoreFSRoot, "workspaces")
 		}
 		return NewContainerDriver(ContainerOptions{
-			Host:           cfg.ContainerHost,
-			Runtime:        cfg.ContainerRuntime,
-			Image:          cfg.ContainerImage,
-			MemoryMB:       cfg.ContainerMemoryMB,
-			CPUs:           cfg.ContainerCPUs,
-			PidsLimit:      cfg.ContainerPidsLimit,
-			Network:        cfg.ContainerNetwork,
-			WorkspaceRoot:  wsRoot,
-			PullPolicy:     cfg.ContainerPullPolicy,
-			MaxOutputBytes: cfg.ToolOutputMaxBytes,
+			Host:            cfg.ContainerHost,
+			Runtime:         cfg.ContainerRuntime,
+			Image:           cfg.ContainerImage,
+			MemoryMB:        cfg.ContainerMemoryMB,
+			CPUs:            cfg.ContainerCPUs,
+			PidsLimit:       cfg.ContainerPidsLimit,
+			Network:         cfg.ContainerNetwork,
+			WorkspaceRoot:   wsRoot,
+			SharedWorkspace: cfg.ContainerSharedWorkspace,
+			PullPolicy:      cfg.ContainerPullPolicy,
+			MaxOutputBytes:  cfg.ToolOutputMaxBytes,
 		})
 	case "fake":
 		if !cfg.AllowDevFakeSandbox {
