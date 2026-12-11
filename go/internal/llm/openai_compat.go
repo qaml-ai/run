@@ -271,22 +271,28 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 	if c.IsOpenRouter {
 		provider = "openrouter"
 	}
-	const defaultMaxStreamBytes int64 = 16 << 20
+	const defaultMaxStreamBytes int64 = 512 << 20
 	const defaultMaxOutputBytes = 4 << 20
 	const maxSSELineBytes = 1 << 20
 
-	maxStreamBytes := c.MaxStreamBytes
-	if maxStreamBytes <= 0 {
-		maxStreamBytes = defaultMaxStreamBytes
-	}
 	maxOutputBytes := c.MaxOutputBytes
 	if maxOutputBytes <= 0 {
 		maxOutputBytes = defaultMaxOutputBytes
+	}
+	maxStreamBytes := c.MaxStreamBytes
+	if maxStreamBytes <= 0 {
+		maxStreamBytes = max(defaultMaxStreamBytes, int64(maxOutputBytes)*128)
 	}
 
 	var textBuf strings.Builder
 	accumulatedOutputBytes := 0
 	out := Response{Model: req.Model, Provider: provider, StopReason: "stop", BYOK: c.BYOK}
+	partialErrResp := func(err error) (Response, error) {
+		out.Text = textBuf.String()
+		out.StopReason = "error"
+		out.ErrorMessage = err.Error()
+		return out, err
+	}
 
 	lr := &io.LimitedReader{R: resp.Body, N: maxStreamBytes + 1}
 	scanner := bufio.NewScanner(lr)
@@ -335,13 +341,24 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 		if chunk.Model != "" {
 			out.Model = chunk.Model
 		}
+		if chunk.Usage != nil {
+			out.Usage.InputTokens = chunk.Usage.PromptTokens
+			out.Usage.OutputTokens = chunk.Usage.CompletionTokens
+			if chunk.Usage.PromptTokensDetails != nil {
+				out.Usage.CacheReadTokens = chunk.Usage.PromptTokensDetails.CachedTokens
+			}
+			if chunk.Usage.Cost != nil {
+				v := *chunk.Usage.Cost
+				out.Usage.BilledCostUSD = &v
+				out.Usage.CostSource = "openrouter"
+			}
+		}
 		if len(chunk.Choices) > 0 {
 			ch := chunk.Choices[0]
 			if ch.Delta.Content != "" {
 				accumulatedOutputBytes += len(ch.Delta.Content)
 				if accumulatedOutputBytes > maxOutputBytes {
-					err := apierr.New("runaway_output", fmt.Sprintf("Model output exceeded %d byte limit", maxOutputBytes))
-					return Response{StopReason: "error", ErrorMessage: err.Error()}, err
+					return partialErrResp(apierr.New("runaway_output", fmt.Sprintf("Model output exceeded %d byte limit", maxOutputBytes)))
 				}
 				textBuf.WriteString(ch.Delta.Content)
 				if onEvent != nil {
@@ -351,8 +368,7 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 			for _, tcd := range ch.Delta.ToolCalls {
 				accumulatedOutputBytes += len(tcd.Function.Name) + len(tcd.Function.Arguments)
 				if accumulatedOutputBytes > maxOutputBytes {
-					err := apierr.New("runaway_output", fmt.Sprintf("Model output exceeded %d byte limit", maxOutputBytes))
-					return Response{StopReason: "error", ErrorMessage: err.Error()}, err
+					return partialErrResp(apierr.New("runaway_output", fmt.Sprintf("Model output exceeded %d byte limit", maxOutputBytes)))
 				}
 				acc, exists := accMap[tcd.Index]
 				if !exists {
@@ -392,29 +408,15 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 				out.StopReason = "stop"
 			}
 		}
-		if chunk.Usage != nil {
-			out.Usage.InputTokens = chunk.Usage.PromptTokens
-			out.Usage.OutputTokens = chunk.Usage.CompletionTokens
-			if chunk.Usage.PromptTokensDetails != nil {
-				out.Usage.CacheReadTokens = chunk.Usage.PromptTokensDetails.CachedTokens
-			}
-			if chunk.Usage.Cost != nil {
-				v := *chunk.Usage.Cost
-				out.Usage.BilledCostUSD = &v
-				out.Usage.CostSource = "openrouter"
-			}
-		}
 	}
 	if err := scanner.Err(); err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
-			roErr := apierr.New("runaway_output", fmt.Sprintf("Model SSE line exceeded %d byte limit", maxSSELineBytes))
-			return Response{StopReason: "error", ErrorMessage: roErr.Error()}, roErr
+			return partialErrResp(apierr.New("runaway_output", fmt.Sprintf("Model SSE line exceeded %d byte limit", maxSSELineBytes)))
 		}
-		return Response{StopReason: "error", ErrorMessage: err.Error()}, err
+		return partialErrResp(err)
 	}
 	if lr.N <= 0 {
-		roErr := apierr.New("runaway_output", fmt.Sprintf("Model SSE stream exceeded %d byte limit", maxStreamBytes))
-		return Response{StopReason: "error", ErrorMessage: roErr.Error()}, roErr
+		return partialErrResp(apierr.New("runaway_output", fmt.Sprintf("Model SSE stream exceeded %d byte limit", maxStreamBytes)))
 	}
 
 	out.Text = textBuf.String()

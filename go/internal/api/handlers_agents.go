@@ -800,6 +800,12 @@ func (s *Server) handleImportHistory(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteJSON(w, err)
 		return
 	}
+	for _, m := range body.Messages {
+		if m.Content.TextRef != nil || len(m.Content.Attachments) > 0 {
+			apierr.WriteJSON(w, apierr.New("invalid_request", "Imported messages cannot include client-supplied blob references"))
+			return
+		}
+	}
 	imp, already, cnt, err := s.Store.ImportHistory(r.Context(), ag.ID, body.Messages, body.Append, body.Compaction)
 	if err != nil {
 		writeStoreErr(w, err, "", "")

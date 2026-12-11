@@ -326,11 +326,16 @@ func (s *Store) putRunArchiveMonotonic(ctx context.Context, agentID string, doc 
 		if cur.Status.IsTerminal() && !doc.Status.IsTerminal() {
 			return nil
 		}
+		if cur.RunRev == doc.RunRev && !cur.Slimmed && doc.Slimmed {
+			return nil
+		}
 		*cur = doc
 		return nil
 	})
 	return err
 }
+
+const listRunsFullSummaryWindow = 100
 
 func slimTerminalSummary(d runStorageDoc) runStorageDoc {
 	if !d.Status.IsTerminal() || d.Slimmed {
@@ -364,7 +369,7 @@ func (s *Store) upsertRunSummaryDoc(h *agentHead, doc runStorageDoc) {
 	maxSummaries := s.maxHeadRunSummaries()
 	nonTermCount := 0
 	for i := range h.RunSummaries {
-		if i > 0 && h.RunSummaries[i].Status.IsTerminal() {
+		if i >= listRunsFullSummaryWindow && h.RunSummaries[i].Status.IsTerminal() {
 			h.RunSummaries[i] = slimTerminalSummary(h.RunSummaries[i])
 		}
 		if !h.RunSummaries[i].Status.IsTerminal() {
@@ -384,7 +389,7 @@ func (s *Store) upsertRunSummaryDoc(h *agentHead, doc runStorageDoc) {
 			continue
 		}
 		if termKept < termBudget {
-			if i > 0 {
+			if i >= listRunsFullSummaryWindow {
 				rs = slimTerminalSummary(rs)
 			}
 			trimmed = append(trimmed, rs)
@@ -478,35 +483,53 @@ func (s *Store) recordHeadIdempKey(h *agentHead, idempHash, runID string) {
 	}
 }
 
-func (s *Store) findRunInHeadDetailed(h *agentHead, runID string) (*model.RunRecord, bool, bool) {
+func (s *Store) findRunDocInHead(h *agentHead, runID string) (runStorageDoc, bool) {
 	if h.ActiveRun != nil && h.ActiveRun.ID == runID {
-		m := h.ActiveRun.toModel()
-		return &m, false, true
+		return *h.ActiveRun, true
 	}
 	for i := range h.QueuedRuns {
 		if h.QueuedRuns[i].ID == runID {
-			m := h.QueuedRuns[i].toModel()
-			return &m, false, true
+			return h.QueuedRuns[i], true
 		}
 	}
 	for i := range h.InputRuns {
 		if h.InputRuns[i].ID == runID {
-			m := h.InputRuns[i].toModel()
-			return &m, false, true
+			return h.InputRuns[i], true
 		}
 	}
 	for i := range h.RunSummaries {
 		if h.RunSummaries[i].ID == runID {
-			m := h.RunSummaries[i].toModel()
-			return &m, h.RunSummaries[i].Slimmed, true
+			return h.RunSummaries[i], true
 		}
 	}
-	return nil, false, false
+	return runStorageDoc{}, false
 }
 
 func (s *Store) findRunInHead(h *agentHead, runID string) (*model.RunRecord, bool) {
-	r, _, ok := s.findRunInHeadDetailed(h, runID)
-	return r, ok
+	doc, ok := s.findRunDocInHead(h, runID)
+	if !ok {
+		return nil, false
+	}
+	m := doc.toModel()
+	return &m, true
+}
+
+func isArchiveAtLeastAsFresh(archive, head runStorageDoc) bool {
+	if head.Status.IsTerminal() && !archive.Status.IsTerminal() {
+		return false
+	}
+	if archive.RunRev < head.RunRev {
+		return false
+	}
+	if archive.RunRev == head.RunRev {
+		if head.EndedAt != nil && archive.EndedAt == nil {
+			return false
+		}
+		if head.Status != archive.Status {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Store) CheckRateLimit(ctx context.Context, tenantID, bucketKey string, cost float64, now int64) error {
@@ -646,24 +669,32 @@ func (s *Store) CreateRun(ctx context.Context, run model.RunRecord) (*model.RunR
 }
 
 func (s *Store) GetRun(ctx context.Context, agentID, runID string) (*model.RunRecord, error) {
-	var slimFallback *model.RunRecord
+	var slimHead *runStorageDoc
 	if h, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID)); err == nil {
-		if r, slimmed, ok := s.findRunInHeadDetailed(&h, runID); ok {
-			if !slimmed {
-				return r, nil
+		if doc, ok := s.findRunDocInHead(&h, runID); ok {
+			if !doc.Slimmed {
+				m := doc.toModel()
+				return &m, nil
 			}
-			slimFallback = r
+			slimHead = &doc
 		}
 	}
 	doc, _, err := getJSON[runStorageDoc](ctx, s.blobs, agentRunObjKey(agentID, runID))
-	if errors.Is(err, store.ErrObjectNotFound) {
-		if slimFallback != nil {
-			return slimFallback, nil
-		}
-		return nil, store.ErrNotFound
-	}
 	if err != nil {
+		if slimHead != nil && errors.Is(err, store.ErrObjectNotFound) {
+			_ = s.putRunArchiveMonotonic(ctx, agentID, *slimHead)
+			m := slimHead.toModel()
+			return &m, nil
+		}
+		if errors.Is(err, store.ErrObjectNotFound) {
+			return nil, store.ErrNotFound
+		}
 		return nil, err
+	}
+	if slimHead != nil && !isArchiveAtLeastAsFresh(doc, *slimHead) {
+		_ = s.putRunArchiveMonotonic(ctx, agentID, *slimHead)
+		m := slimHead.toModel()
+		return &m, nil
 	}
 	m := doc.toModel()
 	return &m, nil

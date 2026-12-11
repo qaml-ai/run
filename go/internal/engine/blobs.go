@@ -5,8 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -25,14 +25,17 @@ const (
 	blobPreviewBytes          = 512
 )
 
-var inlineDataURLRe = regexp.MustCompile(`data:((?:image|application)/[a-zA-Z0-9.+_-]+);base64,([A-Za-z0-9+/=]{16,})`)
+// ErrInvalidBlobRef indicates a malformed, cross-tenant, or integrity-mismatched BlobRef.
+var ErrInvalidBlobRef = errors.New("invalid blob reference")
 
 // RehydrateOptions bounds lazy blob loading when building an active LLM request.
 type RehydrateOptions struct {
+	TenantID          string
 	ActiveImageWindow int
 	HasImageWindow    bool
 	MaxRehydrateBytes int64
 	RecentTextWindow  int
+	UserTextOnly      bool
 }
 
 func safeKeySeg(v string) string {
@@ -70,6 +73,53 @@ func isTextLikeMediaType(mt string) bool {
 	return strings.HasPrefix(l, "text/") || l == "application/json" || strings.HasSuffix(l, "+json")
 }
 
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateBlobRef(tenantID string, ref model.BlobRef) error {
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		return fmt.Errorf("%w: tenantID is required", ErrInvalidBlobRef)
+	}
+	wantTenant := safeKeySeg(tid)
+	if wantTenant == "." || wantTenant == ".." {
+		return fmt.Errorf("%w: invalid tenant segment", ErrInvalidBlobRef)
+	}
+	if ref.SizeBytes <= 0 {
+		return fmt.Errorf("%w: sizeBytes must be > 0 (got %d)", ErrInvalidBlobRef, ref.SizeBytes)
+	}
+	if !isLowerHex64(ref.SHA256) {
+		return fmt.Errorf("%w: invalid sha256 %q", ErrInvalidBlobRef, ref.SHA256)
+	}
+	prefix := "tenants/" + wantTenant + "/agents/"
+	if !strings.HasPrefix(ref.Key, prefix) {
+		return fmt.Errorf("%w: key %q outside tenant namespace", ErrInvalidBlobRef, ref.Key)
+	}
+	rest := strings.TrimPrefix(ref.Key, prefix)
+	parts := strings.Split(rest, "/")
+	if len(parts) != 3 {
+		return fmt.Errorf("%w: malformed blob key %q", ErrInvalidBlobRef, ref.Key)
+	}
+	agentSeg, dirSeg, hashSeg := parts[0], parts[1], parts[2]
+	if agentSeg == "" || agentSeg == "." || agentSeg == ".." || strings.TrimSpace(agentSeg) != agentSeg || strings.Contains(agentSeg, "\\") {
+		return fmt.Errorf("%w: invalid agent segment in %q", ErrInvalidBlobRef, ref.Key)
+	}
+	if dirSeg != "blobs" || !isLowerHex64(hashSeg) || hashSeg != ref.SHA256 {
+		return fmt.Errorf("%w: key %q does not match sha256 %q", ErrInvalidBlobRef, ref.Key, ref.SHA256)
+	}
+	return nil
+}
+
 // BlobKey returns the immutable content-addressed ObjectStore key for an offloaded payload.
 func BlobKey(tenantID, agentID, shaHex string) string {
 	return fmt.Sprintf("tenants/%s/agents/%s/blobs/%s", safeKeySeg(tenantID), safeKeySeg(agentID), shaHex)
@@ -92,7 +142,7 @@ func PutBlob(ctx context.Context, blobs store.ObjectStore, tenantID, agentID, me
 	if isTextLikeMediaType(mt) && len(data) > 0 {
 		preview = utf8Prefix(string(data), blobPreviewBytes)
 	}
-	if _, err := blobs.PutIfNotExists(ctx, key, data, mt); err != nil && err != store.ErrPreconditionFailed {
+	if _, err := blobs.PutIfNotExists(ctx, key, data, mt); err != nil && !errors.Is(err, store.ErrPreconditionFailed) {
 		return model.BlobRef{}, fmt.Errorf("write blob %s: %w", key, err)
 	}
 	return model.BlobRef{
@@ -173,48 +223,6 @@ func SpillAttachment(ctx context.Context, blobs store.ObjectStore, tenantID, age
 		return model.BlobRef{}, apierr.New("payload_too_large", fmt.Sprintf("Decoded attachment exceeds %d byte limit", maxBytes))
 	}
 	return PutBlob(ctx, blobs, tenantID, agentID, mt, att.Filename, decoded, false)
-}
-
-// SpillInlineDataURLs extracts inline data:(image|application)/...;base64,... URLs into immutable blobs.
-func SpillInlineDataURLs(ctx context.Context, blobs store.ObjectStore, tenantID, agentID, text string, maxBytes int64) (string, []model.BlobRef, error) {
-	if blobs == nil || !strings.Contains(text, "data:") {
-		return text, nil, nil
-	}
-	matches := inlineDataURLRe.FindAllStringSubmatchIndex(text, -1)
-	if len(matches) == 0 {
-		return text, nil, nil
-	}
-	var out strings.Builder
-	var refs []model.BlobRef
-	last := 0
-	for _, m := range matches {
-		fullStart, fullEnd := m[0], m[1]
-		mt := text[m[2]:m[3]]
-		b64 := text[m[4]:m[5]]
-		decoded, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			decoded, err = base64.RawStdEncoding.DecodeString(b64)
-		}
-		if err != nil || len(decoded) == 0 {
-			continue
-		}
-		if maxBytes > 0 && int64(len(decoded)) > maxBytes {
-			continue
-		}
-		ref, pErr := PutBlob(ctx, blobs, tenantID, agentID, mt, "", decoded, false)
-		if pErr != nil {
-			return "", nil, pErr
-		}
-		out.WriteString(text[last:fullStart])
-		out.WriteString(fmt.Sprintf("[attachment:%s %s %dB]", shortSHA(ref.SHA256), ref.MediaType, ref.SizeBytes))
-		last = fullEnd
-		refs = append(refs, ref)
-	}
-	if last == 0 {
-		return text, nil, nil
-	}
-	out.WriteString(text[last:])
-	return out.String(), refs, nil
 }
 
 // CapToolOutput bounds raw tool/sandbox output in RAM before spilling to ObjectStore.
@@ -361,48 +369,106 @@ func BuildContextWithRehydration(ctx context.Context, blobs store.ObjectStore, i
 	}
 
 	startAfterSeq, _ := activeEntryWindow(entries)
-	fetchKey := make(map[string]bool)
+	fetchRefs := make(map[string]model.BlobRef)
 	var bytesUsed int64
 	imagesSelected := 0
 	textsSelected := 0
 
+	recordFetch := func(ref model.BlobRef) (bool, error) {
+		if existing, ok := fetchRefs[ref.Key]; ok {
+			if existing.SHA256 != ref.SHA256 || existing.SizeBytes != ref.SizeBytes {
+				return false, fmt.Errorf("%w: conflicting blob ref metadata for %s", ErrInvalidBlobRef, ref.Key)
+			}
+			return false, nil
+		}
+		fetchRefs[ref.Key] = ref
+		return true, nil
+	}
+
 	if blobs != nil {
-		for i := len(entries) - 1; i >= 0; i-- {
-			e := entries[i]
-			if e.Seq <= startAfterSeq {
+		// Always rehydrate active Role=="user" TextRefs first so large prompts are protected
+		// against tool outputs filling the rehydration budget.
+		for _, e := range entries {
+			if e.Seq <= startAfterSeq || e.Kind == model.EntryCompaction || e.Kind == model.EntryReset {
 				continue
 			}
-			if e.Kind == model.EntryCompaction || e.Kind == model.EntryReset {
+			if e.Role != "user" || e.Content.TextRef == nil {
 				continue
 			}
-			for j := len(e.Content.Attachments) - 1; j >= 0; j-- {
-				att := e.Content.Attachments[j]
-				if !isImageMediaType(att.MediaType) || imagesSelected >= imgWin {
-					continue
-				}
-				if att.SizeBytes > 0 && bytesUsed+att.SizeBytes > maxBytes {
-					continue
-				}
-				fetchKey[att.Key] = true
-				imagesSelected++
-				bytesUsed += max(0, att.SizeBytes)
+			if err := validateBlobRef(opts.TenantID, *e.Content.TextRef); err != nil {
+				return "", nil, err
 			}
-			if e.Content.TextRef != nil && textsSelected < recentTextWin {
-				sz := e.Content.TextRef.SizeBytes
-				if sz <= 0 || bytesUsed+sz <= maxBytes {
-					fetchKey[e.Content.TextRef.Key] = true
+			added, err := recordFetch(*e.Content.TextRef)
+			if err != nil {
+				return "", nil, err
+			}
+			if added {
+				bytesUsed += e.Content.TextRef.SizeBytes
+			}
+		}
+
+		if !opts.UserTextOnly {
+			for i := len(entries) - 1; i >= 0; i-- {
+				e := entries[i]
+				if e.Seq <= startAfterSeq || e.Kind == model.EntryCompaction || e.Kind == model.EntryReset {
+					continue
+				}
+				for j := len(e.Content.Attachments) - 1; j >= 0; j-- {
+					att := e.Content.Attachments[j]
+					if err := validateBlobRef(opts.TenantID, att); err != nil {
+						return "", nil, err
+					}
+					if !isImageMediaType(att.MediaType) || imagesSelected >= imgWin {
+						continue
+					}
+					if bytesUsed+att.SizeBytes > maxBytes {
+						continue
+					}
+					added, err := recordFetch(att)
+					if err != nil {
+						return "", nil, err
+					}
+					imagesSelected++
+					if added {
+						bytesUsed += att.SizeBytes
+					}
+				}
+				if e.Content.TextRef != nil && e.Role != "user" {
+					if err := validateBlobRef(opts.TenantID, *e.Content.TextRef); err != nil {
+						return "", nil, err
+					}
+					if textsSelected >= recentTextWin {
+						continue
+					}
+					if bytesUsed+e.Content.TextRef.SizeBytes > maxBytes {
+						continue
+					}
+					added, err := recordFetch(*e.Content.TextRef)
+					if err != nil {
+						return "", nil, err
+					}
 					textsSelected++
-					bytesUsed += max(0, sz)
+					if added {
+						bytesUsed += e.Content.TextRef.SizeBytes
+					}
 				}
 			}
 		}
 	}
 
-	fetched := make(map[string][]byte, len(fetchKey))
-	for key := range fetchKey {
+	fetched := make(map[string][]byte, len(fetchRefs))
+	for key, ref := range fetchRefs {
 		raw, _, err := blobs.Get(ctx, key)
 		if err != nil {
 			return "", nil, fmt.Errorf("rehydrate blob %s: %w", key, err)
+		}
+		actualSize := int64(len(raw))
+		if actualSize <= 0 || actualSize != ref.SizeBytes {
+			return "", nil, fmt.Errorf("%w: blob %s size mismatch: got %d want %d", ErrInvalidBlobRef, key, actualSize, ref.SizeBytes)
+		}
+		sum := sha256.Sum256(raw)
+		if got := hex.EncodeToString(sum[:]); got != ref.SHA256 {
+			return "", nil, fmt.Errorf("%w: blob %s sha256 mismatch: got %s want %s", ErrInvalidBlobRef, key, got, ref.SHA256)
 		}
 		fetched[key] = raw
 	}

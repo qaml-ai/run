@@ -971,12 +971,7 @@ func (s *Server) spillRunInput(ctx context.Context, tenantID, agentID, prompt st
 		return prompt, nil, nil, nil
 	}
 	maxAtt := s.maxRequestBodyBytes()
-	rewritten, inlineRefs, err := engine.SpillInlineDataURLs(ctx, blobs, tenantID, agentID, prompt, maxAtt)
-	if err != nil {
-		return "", nil, nil, err
-	}
 	var attRefs []model.BlobRef
-	attRefs = append(attRefs, inlineRefs...)
 	for _, a := range atts {
 		ref, aErr := engine.SpillAttachment(ctx, blobs, tenantID, agentID, a, maxAtt)
 		if aErr != nil {
@@ -984,7 +979,7 @@ func (s *Server) spillRunInput(ctx context.Context, tenantID, agentID, prompt st
 		}
 		attRefs = append(attRefs, ref)
 	}
-	storedPrompt, textRef, err := engine.SpillTextIfLarge(ctx, blobs, tenantID, agentID, rewritten, s.blobSpillBytes(), false)
+	storedPrompt, textRef, err := engine.SpillTextIfLarge(ctx, blobs, tenantID, agentID, prompt, s.blobSpillBytes(), false)
 	if err != nil {
 		return "", nil, nil, err
 	}

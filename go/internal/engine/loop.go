@@ -89,11 +89,12 @@ func (e *Engine) toolOutputMaxBytes() int {
 	return defaultToolOutputMaxBytes
 }
 
-func (e *Engine) rehydrateOpts() RehydrateOptions {
+func (e *Engine) rehydrateOpts(tenantID string) RehydrateOptions {
 	if e == nil {
-		return RehydrateOptions{}
+		return RehydrateOptions{TenantID: tenantID}
 	}
 	return RehydrateOptions{
+		TenantID:          tenantID,
 		ActiveImageWindow: e.Cfg.ActiveImageWindow,
 		HasImageWindow:    e.Cfg.ActiveImageWindow > 0,
 		MaxRehydrateBytes: e.Cfg.MaxRehydrateBytes,
@@ -117,12 +118,7 @@ func (e *Engine) prepareToolResultForCommit(ctx context.Context, ag *model.Agent
 	if maxInline <= 0 {
 		maxInline = 8 * 1024 * 1024
 	}
-	rewritten, inlineRefs, err := SpillInlineDataURLs(ctx, blobs, tenantID, agentID, cappedText, maxInline)
-	if err != nil {
-		return "", nil, nil, err
-	}
 	var attRefs []model.BlobRef
-	attRefs = append(attRefs, inlineRefs...)
 	for _, a := range atts {
 		ref, sErr := SpillAttachment(ctx, blobs, tenantID, agentID, a, maxInline)
 		if sErr != nil {
@@ -130,7 +126,7 @@ func (e *Engine) prepareToolResultForCommit(ctx context.Context, ag *model.Agent
 		}
 		attRefs = append(attRefs, ref)
 	}
-	storedText, textRef, err := SpillTextIfLarge(ctx, blobs, tenantID, agentID, rewritten, e.blobSpillBytes(), truncated)
+	storedText, textRef, err := SpillTextIfLarge(ctx, blobs, tenantID, agentID, cappedText, e.blobSpillBytes(), truncated)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -546,9 +542,9 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 		if err != nil {
 			return err
 		}
-		sysPrompt, llmMsgs, rErr := BuildContextWithRehydration(runCtx, e.blobStore(), ag.Instructions, entries, e.rehydrateOpts())
+		sysPrompt, llmMsgs, rErr := BuildContextWithRehydration(runCtx, e.blobStore(), ag.Instructions, entries, e.rehydrateOpts(ag.TenantID))
 		if rErr != nil {
-			if errors.Is(rErr, store.ErrObjectNotFound) {
+			if errors.Is(rErr, store.ErrObjectNotFound) || errors.Is(rErr, ErrInvalidBlobRef) {
 				return e.failRunTerminal(runCtx, lease, ag, latestRun, &accUsage, segStartedAt,
 					"internal_error", rErr.Error(), "", false, releaseLease)
 			}
@@ -589,6 +585,10 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 					return e.failRunTerminal(runCtx, lease, ag, latestRun, &accUsage, segStartedAt,
 						ae.Code, ae.Message, ae.ProviderError, false, releaseLease)
 				}
+				if errors.Is(cErr, store.ErrObjectNotFound) || errors.Is(cErr, ErrInvalidBlobRef) {
+					return e.failRunTerminal(runCtx, lease, ag, latestRun, &accUsage, segStartedAt,
+						"internal_error", cErr.Error(), "", false, releaseLease)
+				}
 				return cErr
 			}
 			if compEv != nil {
@@ -598,9 +598,9 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 			if err != nil {
 				return err
 			}
-			sysPrompt, llmMsgs, rErr = BuildContextWithRehydration(runCtx, e.blobStore(), ag.Instructions, entries, e.rehydrateOpts())
+			sysPrompt, llmMsgs, rErr = BuildContextWithRehydration(runCtx, e.blobStore(), ag.Instructions, entries, e.rehydrateOpts(ag.TenantID))
 			if rErr != nil {
-				if errors.Is(rErr, store.ErrObjectNotFound) {
+				if errors.Is(rErr, store.ErrObjectNotFound) || errors.Is(rErr, ErrInvalidBlobRef) {
 					return e.failRunTerminal(runCtx, lease, ag, latestRun, &accUsage, segStartedAt,
 						"internal_error", rErr.Error(), "", false, releaseLease)
 				}
@@ -678,6 +678,50 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 			if errors.As(lErr, &ae) {
 				code = ae.Code
 				provErr = ae.ProviderError
+			}
+			hasPartialUsage := strings.TrimSpace(resp.Usage.GenerationID) != "" ||
+				resp.Usage.InputTokens > 0 ||
+				resp.Usage.OutputTokens > 0 ||
+				(resp.Usage.BilledCostUSD != nil && *resp.Usage.BilledCostUSD > 0)
+			if hasPartialUsage {
+				rc := llm.ResolveResponseCost(concreteModel, e.Cfg.DefaultModel, resp, e.priceTable())
+				accUsage.InputTokens += resp.Usage.InputTokens
+				accUsage.OutputTokens += resp.Usage.OutputTokens
+				accUsage.CacheReadTokens += resp.Usage.CacheReadTokens
+				accUsage.CacheWriteTokens += resp.Usage.CacheWriteTokens
+				accUsage.BYOK = resp.BYOK
+				if rc.Pending {
+					nowPend := nowMs()
+					var unresPtr *int64
+					if rc.GenerationID == nil || *rc.GenerationID == "" {
+						unresPtr = &nowPend
+					}
+					failedTurn := modelTurnsDone + 1
+					if pErr := recordPendingCostWithRetry(runCtx, e.Store, model.PendingCostRecord{
+						RefID:           fmt.Sprintf("run:%s:turn:%d", runID, failedTurn),
+						TenantID:        ag.TenantID,
+						AgentID:         ag.ID,
+						AgentKey:        ag.Key,
+						RunID:           runID,
+						Model:           billingModel,
+						GenerationID:    rc.GenerationID,
+						Actor:           latestRun.Actor,
+						InputTokens:     resp.Usage.InputTokens,
+						OutputTokens:    resp.Usage.OutputTokens,
+						CacheReadTokens: resp.Usage.CacheReadTokens,
+						Note:            fmt.Sprintf("Run %s turn %d pending OpenRouter cost (%s)", runID, failedTurn, code),
+						CreatedAt:       nowPend,
+						UpdatedAt:       nowPend,
+						UnresolvedAt:    unresPtr,
+					}, e.Cfg.PendingCostBaseDelayMs); pErr != nil {
+						return e.failRunTerminal(runCtx, lease, ag, latestRun, &accUsage, segStartedAt,
+							"settlement_failed", fmt.Sprintf("Failed to record pending model cost after %s: %v", code, pErr), provErr, false, releaseLease)
+					}
+					e.notifyJobEnqueued()
+				} else if rc.CostUSD > 0 {
+					accUsage.CostUSD = model.RoundUSD(accUsage.CostUSD + rc.CostUSD)
+					accUsage.CostSource = llm.MergeCostSource(accUsage.CostSource, rc.CostSource)
+				}
 			}
 			return e.failRunTerminal(runCtx, lease, ag, latestRun, &accUsage, segStartedAt, code, lErr.Error(), provErr, false, releaseLease)
 		}

@@ -123,23 +123,34 @@ func autoCompactThresholdTokens(cfg config.Config, ag *model.AgentConfig, contex
 	return threshold
 }
 
+func storeBlobStore(st store.Store) store.ObjectStore {
+	type objectStorer interface {
+		ObjectStore() store.ObjectStore
+	}
+	if os, ok := st.(objectStorer); ok {
+		return os.ObjectStore()
+	}
+	return nil
+}
+
 // CompactHistory summarizes an agent's history and records an EntryCompaction marker.
 func CompactHistory(ctx context.Context, st store.Store, llmClient llm.Client, ag *model.AgentConfig, ownerID, customPrompt string, now int64) (*CompactResult, error) {
-	return compactHistory(ctx, st, llmClient, ag, ownerID, customPrompt, 15*time.Second, 5*time.Second, "", nil, 2000, now, nil, nil)
+	return compactHistory(ctx, st, storeBlobStore(st), llmClient, ag, ownerID, customPrompt, 15*time.Second, 5*time.Second, "", nil, 2000, now, nil, nil)
 }
 
 // CompactHistory summarizes an agent's history using the Engine's lease timing and pricing config.
 func (e *Engine) CompactHistory(ctx context.Context, ag *model.AgentConfig, ownerID, customPrompt string, now int64) (*CompactResult, error) {
-	return compactHistory(ctx, e.Store, e.LLM, ag, ownerID, customPrompt, e.Cfg.LeaseTTL, e.Cfg.LeaseRenewInterval, e.Cfg.DefaultModel, e.priceTable(), e.Cfg.PendingCostBaseDelayMs, now, e.notifySettlementEnqueued, e.notifyJobEnqueued)
+	return compactHistory(ctx, e.Store, e.blobStore(), e.LLM, ag, ownerID, customPrompt, e.Cfg.LeaseTTL, e.Cfg.LeaseRenewInterval, e.Cfg.DefaultModel, e.priceTable(), e.Cfg.PendingCostBaseDelayMs, now, e.notifySettlementEnqueued, e.notifyJobEnqueued)
 }
 
 func (e *Engine) compactHistoryWithLease(ctx context.Context, ag *model.AgentConfig, lease model.AgentLease, modelOverride, keyScopeOverride, customPrompt string, now int64, runID *string) (*CompactResult, *model.AgentEventRecord, error) {
-	return compactHistoryWithLease(ctx, e.Store, e.LLM, ag, lease, modelOverride, keyScopeOverride, customPrompt, e.Cfg.DefaultModel, e.priceTable(), e.Cfg.PendingCostBaseDelayMs, now, e.notifySettlementEnqueued, e.notifyJobEnqueued, runID)
+	return compactHistoryWithLease(ctx, e.Store, e.blobStore(), e.LLM, ag, lease, modelOverride, keyScopeOverride, customPrompt, e.Cfg.DefaultModel, e.priceTable(), e.Cfg.PendingCostBaseDelayMs, now, e.notifySettlementEnqueued, e.notifyJobEnqueued, runID)
 }
 
 func compactHistory(
 	ctx context.Context,
 	st store.Store,
+	blobs store.ObjectStore,
 	llmClient llm.Client,
 	ag *model.AgentConfig,
 	ownerID, customPrompt string,
@@ -184,13 +195,14 @@ func compactHistory(
 		<-renewDone
 	}()
 
-	res, _, err := compactHistoryWithLease(compactCtx, st, llmClient, ag, lease, "", "", customPrompt, defaultModel, prices, pendingBaseDelayMs, now, onSettlementEnqueued, onJobEnqueued, nil)
+	res, _, err := compactHistoryWithLease(compactCtx, st, blobs, llmClient, ag, lease, "", "", customPrompt, defaultModel, prices, pendingBaseDelayMs, now, onSettlementEnqueued, onJobEnqueued, nil)
 	return res, err
 }
 
 func compactHistoryWithLease(
 	ctx context.Context,
 	st store.Store,
+	blobs store.ObjectStore,
 	llmClient llm.Client,
 	ag *model.AgentConfig,
 	lease model.AgentLease,
@@ -210,7 +222,19 @@ func compactHistoryWithLease(
 	if len(entries) == 0 {
 		return &CompactResult{CompactedMessages: 0, UpToSeq: 0, Summary: ""}, nil, nil
 	}
-	_, msgs := BuildContext("", entries)
+	var msgs []llm.Message
+	if blobs != nil {
+		var rErr error
+		_, msgs, rErr = BuildContextWithRehydration(ctx, blobs, "", entries, RehydrateOptions{
+			TenantID:     ag.TenantID,
+			UserTextOnly: true,
+		})
+		if rErr != nil {
+			return nil, nil, rErr
+		}
+	} else {
+		_, msgs = BuildContext("", entries)
+	}
 	lastSeq := entries[len(entries)-1].Seq
 
 	var transcript strings.Builder

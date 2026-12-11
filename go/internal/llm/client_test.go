@@ -176,3 +176,191 @@ func TestOpenAICompatSSETextAndToolCalls(t *testing.T) {
 		t.Fatalf("unexpected Usage: %+v", resp.Usage)
 	}
 }
+
+func TestOpenAICompatRunawayOutputReturnsPartialUsageAndGenerationID(t *testing.T) {
+	t.Run("content_cap", func(t *testing.T) {
+		srv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, fl http.Flusher) {
+			llm.WriteSSEChunk(w, fl, map[string]any{
+				"id":    "gen_cap_content",
+				"model": "openai/gpt-6-luna",
+				"choices": []map[string]any{{
+					"delta": map[string]any{"content": "hello "},
+				}},
+				"usage": map[string]any{
+					"prompt_tokens":     120,
+					"completion_tokens": 45,
+				},
+			})
+			llm.WriteSSEChunk(w, fl, map[string]any{
+				"id": "gen_cap_content",
+				"choices": []map[string]any{{
+					"delta": map[string]any{"content": strings.Repeat("X", 64)},
+				}},
+			})
+			llm.WriteSSEDone(w, fl)
+		})
+		defer srv.Close()
+
+		client := &llm.OpenAICompatClient{
+			BaseURL:        srv.Server.URL,
+			APIKey:         "sk-test",
+			IsOpenRouter:   true,
+			BYOK:           true,
+			MaxOutputBytes: 32,
+		}
+		resp, err := client.Stream(context.Background(), llm.Request{
+			Model:    "openrouter/openai/gpt-6-luna",
+			Messages: []llm.Message{{Role: "user", Text: "go"}},
+		}, nil)
+		var ae *apierr.Error
+		if !errors.As(err, &ae) || ae.Code != "runaway_output" {
+			t.Fatalf("expected runaway_output error, got %v", err)
+		}
+		if resp.Usage.GenerationID != "gen_cap_content" || resp.Usage.InputTokens != 120 || resp.Usage.OutputTokens != 45 {
+			t.Fatalf("expected preserved generationId & usage on partial resp, got %+v", resp.Usage)
+		}
+		if resp.Model != "openai/gpt-6-luna" || resp.Provider != "openrouter" || !resp.BYOK {
+			t.Fatalf("expected Model/Provider/BYOK preserved, got %+v", resp)
+		}
+	})
+
+	t.Run("tool_args_cap", func(t *testing.T) {
+		srv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, fl http.Flusher) {
+			llm.WriteSSEChunk(w, fl, map[string]any{
+				"id":    "gen_cap_tool",
+				"model": "openai/gpt-6-luna",
+				"choices": []map[string]any{{
+					"delta": map[string]any{
+						"tool_calls": []map[string]any{{
+							"index": 0,
+							"id":    "call_1",
+							"function": map[string]any{
+								"name":      "write_file",
+								"arguments": strings.Repeat("a", 64),
+							},
+						}},
+					},
+				}},
+				"usage": map[string]any{
+					"prompt_tokens":     80,
+					"completion_tokens": 30,
+				},
+			})
+			llm.WriteSSEDone(w, fl)
+		})
+		defer srv.Close()
+
+		client := &llm.OpenAICompatClient{
+			BaseURL:        srv.Server.URL,
+			APIKey:         "sk-test",
+			IsOpenRouter:   true,
+			MaxOutputBytes: 32,
+		}
+		resp, err := client.Stream(context.Background(), llm.Request{
+			Model:    "openrouter/openai/gpt-6-luna",
+			Messages: []llm.Message{{Role: "user", Text: "go"}},
+		}, nil)
+		var ae *apierr.Error
+		if !errors.As(err, &ae) || ae.Code != "runaway_output" {
+			t.Fatalf("expected runaway_output error, got %v", err)
+		}
+		if resp.Usage.GenerationID != "gen_cap_tool" || resp.Usage.InputTokens != 80 || resp.Usage.OutputTokens != 30 {
+			t.Fatalf("expected preserved generationId & usage on tool cap, got %+v", resp.Usage)
+		}
+	})
+
+	t.Run("raw_stream_cap", func(t *testing.T) {
+		srv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, fl http.Flusher) {
+			llm.WriteSSEChunk(w, fl, map[string]any{
+				"id":    "gen_cap_stream",
+				"model": "openai/gpt-6-luna",
+				"choices": []map[string]any{{
+					"delta": map[string]any{"content": "ok"},
+				}},
+				"usage": map[string]any{
+					"prompt_tokens":     15,
+					"completion_tokens": 5,
+				},
+			})
+			for i := 0; i < 20; i++ {
+				llm.WriteSSEChunk(w, fl, map[string]any{
+					"id": "gen_cap_stream",
+					"choices": []map[string]any{{
+						"delta": map[string]any{"content": "x"},
+					}},
+				})
+			}
+			llm.WriteSSEDone(w, fl)
+		})
+		defer srv.Close()
+
+		client := &llm.OpenAICompatClient{
+			BaseURL:        srv.Server.URL,
+			APIKey:         "sk-test",
+			IsOpenRouter:   true,
+			MaxStreamBytes: 512,
+			MaxOutputBytes: 1 << 20,
+		}
+		resp, err := client.Stream(context.Background(), llm.Request{
+			Model:    "openrouter/openai/gpt-6-luna",
+			Messages: []llm.Message{{Role: "user", Text: "go"}},
+		}, nil)
+		var ae *apierr.Error
+		if !errors.As(err, &ae) || ae.Code != "runaway_output" {
+			t.Fatalf("expected runaway_output error on stream cap, got %v", err)
+		}
+		if resp.Usage.GenerationID != "gen_cap_stream" || resp.Usage.InputTokens != 15 || resp.Usage.OutputTokens != 5 {
+			t.Fatalf("expected preserved generationId & usage on stream cap, got %+v", resp.Usage)
+		}
+	})
+}
+
+func TestOpenAICompatLongOutputManyTinyDeltasDoesNotTripStreamCap(t *testing.T) {
+	const (
+		chunks   = 65000 // ~200B framing each -> >16 MiB raw SSE wire bytes, only 260 KiB content (<< 4 MiB MaxOutputBytes)
+		chunkStr = "abcd"
+	)
+	srv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, _ http.Flusher) {
+		linePrefix := `data: {"id":"gen_long","model":"openai/gpt-6-luna","choices":[{"index":0,"delta":{"content":"`
+		lineSuffix := `"},"object":"chat.completion.chunk","system_fingerprint":"fp_long_stream_overhead_padding_0123456789abcdef"}]}` + "\n\n"
+		frame := linePrefix + chunkStr + lineSuffix
+		var buf strings.Builder
+		buf.Grow(len(frame) * 512)
+		for i := 0; i < chunks; i++ {
+			buf.WriteString(frame)
+			if i%512 == 511 {
+				_, _ = w.Write([]byte(buf.String()))
+				buf.Reset()
+			}
+		}
+		if buf.Len() > 0 {
+			_, _ = w.Write([]byte(buf.String()))
+		}
+		llm.WriteSSEChunk(w, nil, map[string]any{
+			"id": "gen_long",
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"delta":         map[string]any{},
+			}},
+			"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": chunks},
+		})
+		llm.WriteSSEDone(w, nil)
+	})
+	defer srv.Close()
+
+	client := &llm.OpenAICompatClient{
+		BaseURL:      srv.Server.URL,
+		APIKey:       "sk-test",
+		IsOpenRouter: true,
+	}
+	resp, err := client.Stream(context.Background(), llm.Request{
+		Model:    "openrouter/openai/gpt-6-luna",
+		Messages: []llm.Message{{Role: "user", Text: "long"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected long small-delta stream under 4 MiB content to succeed, got: %v", err)
+	}
+	if len(resp.Text) != chunks*len(chunkStr) {
+		t.Fatalf("expected %d output bytes, got %d", chunks*len(chunkStr), len(resp.Text))
+	}
+}

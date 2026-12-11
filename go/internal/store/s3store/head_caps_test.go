@@ -3,8 +3,10 @@ package s3store_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/qaml-ai/run/go/internal/model"
@@ -277,4 +279,228 @@ func TestAgentHeadRollingCapsThousandsOfRuns(t *testing.T) {
 		t.Fatalf("expected active multi-step run to cap head Steps at %d, got %d", maxSteps, len(rawDoc2.Steps))
 	}
 	_ = st.ReleaseAgentLease(ctx, stepLease)
+}
+
+type failKeyPutObjectStore struct {
+	store.ObjectStore
+	targetKey string
+	fail      atomic.Bool
+}
+
+func (f *failKeyPutObjectStore) shouldFail(key string) bool {
+	return f.fail.Load() && key == f.targetKey
+}
+
+func (f *failKeyPutObjectStore) Put(ctx context.Context, key string, data []byte, contentType string) (store.ObjectMeta, error) {
+	if f.shouldFail(key) {
+		return store.ObjectMeta{}, errors.New("injected archive put failure")
+	}
+	return f.ObjectStore.Put(ctx, key, data, contentType)
+}
+
+func (f *failKeyPutObjectStore) PutIfNotExists(ctx context.Context, key string, data []byte, contentType string) (store.ObjectMeta, error) {
+	if f.shouldFail(key) {
+		return store.ObjectMeta{}, errors.New("injected archive put failure")
+	}
+	return f.ObjectStore.PutIfNotExists(ctx, key, data, contentType)
+}
+
+func (f *failKeyPutObjectStore) PutIfMatch(ctx context.Context, key, ifMatch string, data []byte, contentType string) (store.ObjectMeta, error) {
+	if f.shouldFail(key) {
+		return store.ObjectMeta{}, errors.New("injected archive put failure")
+	}
+	return f.ObjectStore.PutIfMatch(ctx, key, ifMatch, data, contentType)
+}
+
+func TestGetRunDoesNotReturnStaleArchiveWhenArchiveWriteFails(t *testing.T) {
+	ctx := context.Background()
+	mem := store.NewMemObjectStore()
+	const (
+		agentID = "ag_n1"
+		r1ID    = "run_n1_first"
+		r2ID    = "run_n1_queued"
+	)
+	r1ArchiveKey := "agents/" + agentID + "/runs/" + r1ID + ".json"
+	fault := &failKeyPutObjectStore{ObjectStore: mem, targetKey: r1ArchiveKey}
+	st := s3store.New(fault)
+
+	now := int64(1_700_000_000_000)
+	if _, err := st.CreateTenant(ctx, store.CreateTenantParams{
+		TenantID: "ten_n1", Name: "N1 Tenant", Tier: "free", BillingMode: "internal",
+		KeyID: "key_n1", KeyName: "n1", KeyPrefix: "cr_test", KeyHash: "n1_hash_0", Now: now,
+	}); err != nil {
+		t.Fatalf("CreateTenant: %v", err)
+	}
+	ag, _, err := st.UpsertAgent(ctx, store.UpsertAgentParams{
+		CreateOnly: true,
+		Config: model.AgentConfig{
+			ID: agentID, TenantID: "ten_n1", Key: "n1-agent",
+			Engine: "go-loop", Model: "azure/gpt-6-luna", CreatedAt: now, UpdatedAt: now,
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpsertAgent: %v", err)
+	}
+
+	fullPrompt := strings.Repeat("P", 700)
+	fullReply := strings.Repeat("R", 700)
+	fullOutJSON, _ := json.Marshal(map[string]any{"answer": fullReply})
+
+	// 1. Create and begin R1 so its archive object records Status=running.
+	if _, err := st.CreateRun(ctx, model.RunRecord{
+		ID: r1ID, AgentID: ag.ID, TenantID: ag.TenantID, Actor: "api",
+		Status: model.RunStatusQueued, WhileRunning: "queue", Prompt: fullPrompt,
+		AdmissionState: "admitted", Usage: model.EmptyUsage(), StartedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateRun R1: %v", err)
+	}
+	lease, err := st.AcquireAgentLease(ctx, ag.ID, "wrk-n1", 60_000_000_000, now)
+	if err != nil {
+		t.Fatalf("AcquireAgentLease: %v", err)
+	}
+	if _, _, err := st.BeginRunFenced(ctx, lease, r1ID, fullPrompt, "azure/gpt-6-luna", now+1); err != nil {
+		t.Fatalf("BeginRunFenced R1: %v", err)
+	}
+
+	// 2. Queue R2 behind active R1, then fail archive writes for R1 and complete R1.
+	if _, err := st.CreateRun(ctx, model.RunRecord{
+		ID: r2ID, AgentID: ag.ID, TenantID: ag.TenantID, Actor: "api",
+		Status: model.RunStatusQueued, WhileRunning: "queue", Prompt: "second queued",
+		AdmissionState: "admitted", Usage: model.EmptyUsage(), StartedAt: now + 2,
+	}); err != nil {
+		t.Fatalf("CreateRun R2: %v", err)
+	}
+	fault.fail.Store(true)
+	if _, err := st.CommitRunTerminalFenced(ctx, lease, store.CommitRunTerminalParams{
+		RunID: r1ID, Status: model.RunStatusCompleted, Text: fullReply, OutputJSON: fullOutJSON,
+		Usage: model.EmptyUsage(), EventType: "run_completed", EventData: map[string]any{"runId": r1ID},
+		Now: now + 3,
+	}); err != nil {
+		t.Fatalf("CommitRunTerminalFenced R1: %v", err)
+	}
+
+	// Archive still has Status=running, yet GetRun & ListRuns MUST return completed with full fields (N1 + N8).
+	got1, err := st.GetRun(ctx, ag.ID, r1ID)
+	if err != nil {
+		t.Fatalf("GetRun(R1) after failed archive put: %v", err)
+	}
+	if got1.Status != model.RunStatusCompleted || got1.Text != fullReply || got1.Output == nil {
+		t.Fatalf("GetRun(R1) returned stale/incomplete record: status=%s textLen=%d output=%v", got1.Status, len(got1.Text), got1.Output)
+	}
+	_, listed, err := st.ListRuns(ctx, ag.ID, 10)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("ListRuns: len=%d err=%v", len(listed), err)
+	}
+	var listedR1 *model.RunRecord
+	for i := range listed {
+		if listed[i].ID == r1ID {
+			listedR1 = &listed[i]
+			break
+		}
+	}
+	if listedR1 == nil || listedR1.Status != model.RunStatusCompleted || listedR1.Text != fullReply || listedR1.Output == nil {
+		t.Fatalf("ListRuns(R1) should stay full and completed within 100-run window: %+v", listedR1)
+	}
+
+	// 3. Push R1 beyond the 100-run ListRuns window so R1 is slimmed in head.json while archive STILL says running.
+	for i := 0; i < 105; i++ {
+		rid := fmt.Sprintf("run_filler_%03d", i)
+		ts := now + 100 + int64(i*10)
+		if _, err := st.CreateRun(ctx, model.RunRecord{
+			ID: rid, AgentID: ag.ID, TenantID: ag.TenantID, Actor: "api",
+			Status: model.RunStatusQueued, WhileRunning: "queue", Prompt: "filler",
+			AdmissionState: "admitted", Usage: model.EmptyUsage(), StartedAt: ts,
+		}); err != nil {
+			t.Fatalf("filler CreateRun %d: %v", i, err)
+		}
+		if _, _, err := st.BeginRunFenced(ctx, lease, rid, "filler", "azure/gpt-6-luna", ts+1); err != nil {
+			t.Fatalf("filler BeginRunFenced %d: %v", i, err)
+		}
+		if _, err := st.CommitRunTerminalFenced(ctx, lease, store.CommitRunTerminalParams{
+			RunID: rid, Status: model.RunStatusCompleted, Text: "ok",
+			Usage: model.EmptyUsage(), EventType: "run_completed", EventData: map[string]any{"runId": rid},
+			Now: ts + 2,
+		}); err != nil {
+			t.Fatalf("filler CommitRunTerminalFenced %d: %v", i, err)
+		}
+	}
+	_ = st.ReleaseAgentLease(ctx, lease)
+
+	// Confirm raw head.json holds R1 as slimmed:true, while archive STILL holds Status=running.
+	rawHead, _, err := mem.Get(ctx, "agents/"+ag.ID+"/head.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var headCheck struct {
+		RunSummaries []struct {
+			ID      string `json:"id"`
+			Slimmed bool   `json:"slimmed"`
+		} `json:"runSummaries"`
+	}
+	if err := json.Unmarshal(rawHead, &headCheck); err != nil {
+		t.Fatal(err)
+	}
+	r1Slimmed := false
+	for _, rs := range headCheck.RunSummaries {
+		if rs.ID == r1ID && rs.Slimmed {
+			r1Slimmed = true
+		}
+	}
+	if !r1Slimmed {
+		t.Fatalf("expected R1 to be slimmed beyond first 100 summaries")
+	}
+
+	gotSlim, err := st.GetRun(ctx, ag.ID, r1ID)
+	if err != nil {
+		t.Fatalf("GetRun(R1) with slimmed head and stale running archive: %v", err)
+	}
+	if gotSlim.Status != model.RunStatusCompleted {
+		t.Fatalf("GetRun(R1) returned stale archive status %q, want completed", gotSlim.Status)
+	}
+
+	// 4. Delete R1's archive object entirely while writes still fail -> GetRun still returns completed from slimmed head.
+	if err := mem.Delete(ctx, r1ArchiveKey); err != nil {
+		t.Fatal(err)
+	}
+	gotMissing, err := st.GetRun(ctx, ag.ID, r1ID)
+	if err != nil {
+		t.Fatalf("GetRun(R1) with missing archive: %v", err)
+	}
+	if gotMissing.Status != model.RunStatusCompleted {
+		t.Fatalf("GetRun(R1) with missing archive returned %q, want completed", gotMissing.Status)
+	}
+
+	// 5. Re-enable archive writes: GetRun repairs missing archive, and later full archive update at same RunRev upgrades it.
+	fault.fail.Store(false)
+	if _, err := st.GetRun(ctx, ag.ID, r1ID); err != nil {
+		t.Fatalf("GetRun(R1) repair: %v", err)
+	}
+	repairedRaw, _, err := mem.Get(ctx, r1ArchiveKey)
+	if err != nil {
+		t.Fatalf("expected GetRun to best-effort repair missing archive: %v", err)
+	}
+	var repairedDoc map[string]any
+	if err := json.Unmarshal(repairedRaw, &repairedDoc); err != nil {
+		t.Fatal(err)
+	}
+	if repairedDoc["status"] != string(model.RunStatusCompleted) {
+		t.Fatalf("expected repaired archive status=completed, got %v", repairedDoc["status"])
+	}
+	// Simulate late unslimmed archive write at same runRev -> GetRun reads full unslimmed archive.
+	repairedDoc["slimmed"] = false
+	repairedDoc["text"] = fullReply
+	var outParsed any
+	_ = json.Unmarshal(fullOutJSON, &outParsed)
+	repairedDoc["output"] = outParsed
+	upgradedBytes, _ := json.Marshal(repairedDoc)
+	if _, err := mem.Put(ctx, r1ArchiveKey, upgradedBytes, "application/json"); err != nil {
+		t.Fatal(err)
+	}
+	gotFull, err := st.GetRun(ctx, ag.ID, r1ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotFull.Status != model.RunStatusCompleted || gotFull.Text != fullReply || gotFull.Output == nil {
+		t.Fatalf("expected upgraded full archive after late put, got status=%s textLen=%d output=%v", gotFull.Status, len(gotFull.Text), gotFull.Output)
+	}
 }

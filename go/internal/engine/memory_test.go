@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/qaml-ai/run/go/internal/apierr"
 
 	"github.com/qaml-ai/run/go/internal/config"
 	"github.com/qaml-ai/run/go/internal/engine"
@@ -480,6 +484,7 @@ func TestBlobOffloadingLazyRehydrationImageWindowAndRawCap(t *testing.T) {
 
 	spy.ResetGets()
 	_, msgs, err := engine.BuildContextWithRehydration(ctx, spy, ag.Instructions, allEntries, engine.RehydrateOptions{
+		TenantID:          ag.TenantID,
 		ActiveImageWindow: 4,
 		HasImageWindow:    true,
 		MaxRehydrateBytes: 2 << 20,
@@ -521,6 +526,7 @@ func TestBlobOffloadingLazyRehydrationImageWindowAndRawCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, _, err := engine.BuildContextWithRehydration(ctx, spy, ag.Instructions, allEntries, engine.RehydrateOptions{
+		TenantID:          ag.TenantID,
 		ActiveImageWindow: 4,
 		HasImageWindow:    true,
 	}); !errors.Is(err, store.ErrObjectNotFound) {
@@ -720,5 +726,464 @@ func TestAutoCompactionTriggersBilledDurablyAndDoesNotLoop(t *testing.T) {
 	}
 	if compKeyScope != scope {
 		t.Fatalf("expected compaction to inherit BYOK KeyScope %q, got %q", scope, compKeyScope)
+	}
+}
+
+type failRunArchiveStore struct {
+	store.ObjectStore
+	targetKey string
+	fail      atomic.Bool
+}
+
+func (f *failRunArchiveStore) shouldFail(key string) bool {
+	return f.fail.Load() && key == f.targetKey
+}
+
+func (f *failRunArchiveStore) Put(ctx context.Context, key string, data []byte, contentType string) (store.ObjectMeta, error) {
+	if f.shouldFail(key) {
+		return store.ObjectMeta{}, errors.New("injected archive put failure")
+	}
+	return f.ObjectStore.Put(ctx, key, data, contentType)
+}
+
+func (f *failRunArchiveStore) PutIfNotExists(ctx context.Context, key string, data []byte, contentType string) (store.ObjectMeta, error) {
+	if f.shouldFail(key) {
+		return store.ObjectMeta{}, errors.New("injected archive put failure")
+	}
+	return f.ObjectStore.PutIfNotExists(ctx, key, data, contentType)
+}
+
+func (f *failRunArchiveStore) PutIfMatch(ctx context.Context, key, ifMatch string, data []byte, contentType string) (store.ObjectMeta, error) {
+	if f.shouldFail(key) {
+		return store.ObjectMeta{}, errors.New("injected archive put failure")
+	}
+	return f.ObjectStore.PutIfMatch(ctx, key, ifMatch, data, contentType)
+}
+
+func TestWaitForRunReturnsWhenArchiveWriteFailsWithQueuedRun(t *testing.T) {
+	ctx := context.Background()
+	mem := store.NewMemObjectStore()
+	const (
+		agID = "ag_wait_n1"
+		r1ID = "run_wait_n1_r1"
+		r2ID = "run_wait_n1_r2"
+	)
+	fault := &failRunArchiveStore{
+		ObjectStore: mem,
+		targetKey:   "agents/" + agID + "/runs/" + r1ID + ".json",
+	}
+	st := s3store.New(fault)
+	now := time.Now().UnixMilli()
+	if _, err := st.CreateTenant(ctx, store.CreateTenantParams{
+		TenantID: "ten_wait_n1", Name: "Wait N1", Tier: "free", BillingMode: "internal",
+		KeyID: "key_wn1", KeyName: "wn1", KeyPrefix: "cr_test", KeyHash: "hash_wn1", Now: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ag, _, err := st.UpsertAgent(ctx, store.UpsertAgentParams{
+		CreateOnly: true,
+		Config: model.AgentConfig{
+			ID: agID, TenantID: "ten_wait_n1", Key: "wait-n1",
+			Engine: "go-loop", Model: "mock/echo", CreatedAt: now, UpdatedAt: now,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.CreateRun(ctx, model.RunRecord{
+		ID: r1ID, AgentID: ag.ID, TenantID: ag.TenantID, Actor: "api",
+		Status: model.RunStatusQueued, WhileRunning: "queue", Prompt: "r1",
+		AdmissionState: "admitted", Usage: model.EmptyUsage(), StartedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := st.AcquireAgentLease(ctx, ag.ID, "wrk-wn1", 30*time.Second, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.BeginRunFenced(ctx, lease, r1ID, "r1", "mock/echo", now+1); err != nil {
+		t.Fatal(err)
+	}
+	// R2 queued behind R1, then R1 archive writes fail while R1 completes.
+	if _, err := st.CreateRun(ctx, model.RunRecord{
+		ID: r2ID, AgentID: ag.ID, TenantID: ag.TenantID, Actor: "api",
+		Status: model.RunStatusQueued, WhileRunning: "queue", Prompt: "r2",
+		AdmissionState: "admitted", Usage: model.EmptyUsage(), StartedAt: now + 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fault.fail.Store(true)
+	if _, err := st.CommitRunTerminalFenced(ctx, lease, store.CommitRunTerminalParams{
+		RunID: r1ID, Status: model.RunStatusCompleted, Text: "done r1",
+		Usage: model.EmptyUsage(), EventType: "run_completed", EventData: map[string]any{"runId": r1ID},
+		Now: now + 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.ReleaseAgentLease(ctx, lease)
+
+	eng := &engine.Engine{Store: st, Blobs: fault, Broker: events.NewBroker()}
+	runner := engine.NewRunner(eng, "wrk-wait-n1", 20*time.Millisecond)
+	rec, err := runner.WaitForRun(ctx, ag.ID, r1ID, 1500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("WaitForRun: %v", err)
+	}
+	if rec.Status != model.RunStatusCompleted || rec.Text != "done r1" {
+		t.Fatalf("expected WaitForRun to return completed R1 immediately, got %+v", rec)
+	}
+}
+
+func TestRehydrateRejectsForeignTenantArbitraryKeySizeZeroAndTamperedSHA(t *testing.T) {
+	ctx := context.Background()
+	spy := newSpyObjectStore(store.NewMemObjectStore())
+	st := s3store.New(spy)
+	agVictim := setupMemoryTestTenantAndAgent(t, st, "n2_victim", 5.0, "mock/echo", nil)
+	agAttacker := setupMemoryTestTenantAndAgent(t, st, "n2_attacker", 5.0, "mock/echo", nil)
+
+	// Direct store ImportHistory rejects BlobRefs.
+	_, _, _, impErr := st.ImportHistory(ctx, agAttacker.ID, []model.StoredMessage{{
+		Seq:  1,
+		Role: "user",
+		Content: model.StoredMessageContent{
+			Text:    "p",
+			TextRef: &model.BlobRef{Key: "agents/" + agVictim.ID + "/head.json", SHA256: strings.Repeat("a", 64), SizeBytes: 10},
+		},
+	}}, false, nil)
+	var ae *apierr.Error
+	if !errors.As(impErr, &ae) || ae.Code != "invalid_request" {
+		t.Fatalf("expected s3store.ImportHistory invalid_request, got %v", impErr)
+	}
+
+	// Put a real victim blob, a head.json key, and an attacker blob.
+	victimData := []byte("victim secret payload")
+	vRef, err := engine.PutBlob(ctx, spy.ObjectStore, agVictim.TenantID, agVictim.ID, "text/plain", "", victimData, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodData := []byte("attacker legitimate payload")
+	gRef, err := engine.PutBlob(ctx, spy.ObjectStore, agAttacker.TenantID, agAttacker.ID, "text/plain", "", goodData, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Same tenant, different agent (fork scenario) MUST work.
+	forkData := []byte("same tenant fork parent payload")
+	forkRef, err := engine.PutBlob(ctx, spy.ObjectStore, agAttacker.TenantID, "ag_fork_parent", "text/plain", "", forkData, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	badEntries := []struct {
+		name string
+		ref  model.BlobRef
+	}{
+		{"foreign_tenant", vRef},
+		{"head_json", model.BlobRef{Key: "agents/" + agVictim.ID + "/head.json", SHA256: strings.Repeat("b", 64), SizeBytes: 50}},
+		{"path_traversal", model.BlobRef{Key: "tenants/" + agAttacker.TenantID + "/agents/../blobs/" + gRef.SHA256, SHA256: gRef.SHA256, SizeBytes: gRef.SizeBytes}},
+		{"size_zero", model.BlobRef{Key: gRef.Key, SHA256: gRef.SHA256, SizeBytes: 0}},
+		{"size_negative", model.BlobRef{Key: gRef.Key, SHA256: gRef.SHA256, SizeBytes: -10}},
+		{"key_sha_mismatch", model.BlobRef{Key: gRef.Key, SHA256: strings.Repeat("c", 64), SizeBytes: gRef.SizeBytes}},
+	}
+	for _, tc := range badEntries {
+		spy.ResetGets()
+		entries := []model.AgentEntry{{
+			Seq: 1, Kind: model.EntryUser, Role: "user",
+			Content: model.StoredMessageContent{Text: "preview", TextRef: &tc.ref},
+		}}
+		_, _, err := engine.BuildContextWithRehydration(ctx, spy, "", entries, engine.RehydrateOptions{TenantID: agAttacker.TenantID})
+		if !errors.Is(err, engine.ErrInvalidBlobRef) {
+			t.Fatalf("%s: expected ErrInvalidBlobRef, got %v", tc.name, err)
+		}
+		for _, k := range spy.GetKeys() {
+			if k == tc.ref.Key {
+				t.Fatalf("%s: invalid ref %q must NEVER be fetched via blobs.Get", tc.name, tc.ref.Key)
+			}
+		}
+	}
+
+	// Same-tenant fork ref succeeds.
+	_, forkMsgs, err := engine.BuildContextWithRehydration(ctx, spy, "", []model.AgentEntry{{
+		Seq: 1, Kind: model.EntryUser, Role: "user",
+		Content: model.StoredMessageContent{Text: forkRef.Preview, TextRef: &forkRef},
+	}}, engine.RehydrateOptions{TenantID: agAttacker.TenantID})
+	if err != nil || len(forkMsgs) != 1 || forkMsgs[0].Text != string(forkData) {
+		t.Fatalf("expected same-tenant fork ref to rehydrate cleanly, got msgs=%+v err=%v", forkMsgs, err)
+	}
+
+	// Tampered stored bytes (SHA mismatch with same size) -> rejected!
+	tampered := make([]byte, len(goodData))
+	copy(tampered, goodData)
+	tampered[0] ^= 0xff
+	if _, err := spy.ObjectStore.Put(ctx, gRef.Key, tampered, "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := engine.BuildContextWithRehydration(ctx, spy, "", []model.AgentEntry{{
+		Seq: 1, Kind: model.EntryUser, Role: "user",
+		Content: model.StoredMessageContent{Text: gRef.Preview, TextRef: &gRef},
+	}}, engine.RehydrateOptions{TenantID: agAttacker.TenantID}); !errors.Is(err, engine.ErrInvalidBlobRef) {
+		t.Fatalf("expected ErrInvalidBlobRef on tampered blob bytes, got %v", err)
+	}
+
+	// Stored size mismatch -> rejected!
+	if _, err := spy.ObjectStore.Put(ctx, gRef.Key, []byte("short"), "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := engine.BuildContextWithRehydration(ctx, spy, "", []model.AgentEntry{{
+		Seq: 1, Kind: model.EntryUser, Role: "user",
+		Content: model.StoredMessageContent{Text: gRef.Preview, TextRef: &gRef},
+	}}, engine.RehydrateOptions{TenantID: agAttacker.TenantID}); !errors.Is(err, engine.ErrInvalidBlobRef) {
+		t.Fatalf("expected ErrInvalidBlobRef on blob size mismatch, got %v", err)
+	}
+}
+
+func TestRunawayOutputRecordsPendingCostBeforeFailingRun(t *testing.T) {
+	ctx := context.Background()
+	mem := store.NewMemObjectStore()
+	st := s3store.New(mem)
+	ag := setupMemoryTestTenantAndAgent(t, st, "runaway_bill", 10.0, "openrouter/openai/gpt-6-luna", nil)
+
+	chatSrv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, fl http.Flusher) {
+		llm.WriteSSEChunk(w, fl, map[string]any{
+			"id":    "gen_runaway_bill_1",
+			"model": "openai/gpt-6-luna",
+			"choices": []map[string]any{{
+				"delta": map[string]any{"content": strings.Repeat("Z", 128)},
+			}},
+			"usage": map[string]any{
+				"prompt_tokens":     250,
+				"completion_tokens": 90,
+			},
+		})
+		llm.WriteSSEDone(w, fl)
+	})
+	defer chatSrv.Close()
+
+	genSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("id") != "gen_runaway_bill_1" {
+			http.Error(w, "unexpected generation id", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"total_cost":0.0175}}`))
+	}))
+	defer genSrv.Close()
+
+	client := &llm.OpenAICompatClient{
+		BaseURL:        chatSrv.Server.URL,
+		APIKey:         "sk-or-test",
+		IsOpenRouter:   true,
+		MaxOutputBytes: 64,
+	}
+	eng := &engine.Engine{
+		Store:  st,
+		Blobs:  mem,
+		LLM:    client,
+		Tools:  engine.NewRegistry(true),
+		Broker: events.NewBroker(),
+		Cfg: config.Config{
+			DefaultModel:            "openrouter/openai/gpt-6-luna",
+			OpenRouterAPIKey:        "sk-or-test",
+			OpenRouterGenerationURL: genSrv.URL,
+			PendingCostBaseDelayMs:  1,
+			LeaseTTL:                10 * time.Second,
+			LeaseRenewInterval:      2 * time.Second,
+		},
+	}
+
+	now := time.Now().UnixMilli()
+	run, err := st.CreateRun(ctx, model.RunRecord{
+		ID: "run_runaway_bill_1", AgentID: ag.ID, TenantID: ag.TenantID, Actor: "api",
+		Status: model.RunStatusQueued, WhileRunning: "queue", Prompt: "spam output",
+		AdmissionState: "admitted", Usage: model.EmptyUsage(), StartedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.ExecuteRun(ctx, ag.ID, run.ID, "wrk-rb"); err != nil {
+		t.Fatalf("ExecuteRun: %v", err)
+	}
+
+	gotRun, err := st.GetRun(ctx, ag.ID, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRun.Status != model.RunStatusFailed || gotRun.Error == nil || gotRun.Error.Code != "runaway_output" {
+		t.Fatalf("expected failed run with runaway_output, got status=%s err=%+v", gotRun.Status, gotRun.Error)
+	}
+	if gotRun.Usage.InputTokens != 250 || gotRun.Usage.OutputTokens != 90 {
+		t.Fatalf("expected partial usage recorded on failed run, got %+v", gotRun.Usage)
+	}
+
+	pc, err := st.GetPendingCost(ctx, ag.TenantID, fmt.Sprintf("run:%s:turn:1", run.ID))
+	if err != nil || pc == nil {
+		t.Fatalf("expected pending cost recorded before failRunTerminal, got pc=%+v err=%v", pc, err)
+	}
+	if pc.GenerationID == nil || *pc.GenerationID != "gen_runaway_bill_1" || pc.UnresolvedAt != nil {
+		t.Fatalf("unexpected pending cost record: %+v", pc)
+	}
+
+	// Verify OpenRouter pending cost poll settles the exact generation cost ($0.0175).
+	time.Sleep(10 * time.Millisecond)
+	runner := engine.NewRunner(eng, "wrk-rb-poll", 10*time.Millisecond)
+	if n := runner.ProcessJobsOnce(ctx); n == 0 {
+		t.Fatal("expected pending_cost_poll job to be claimed")
+	}
+	tenAfter, err := st.GetTenant(ctx, ag.TenantID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotSpend := model.RoundUSD(10.0 - tenAfter.BalanceUSD); gotSpend != 0.0175 {
+		t.Fatalf("expected settled OpenRouter cost 0.0175 after runaway_output, got %v", gotSpend)
+	}
+}
+
+func TestToolResultDoesNotRewriteInlineDataURLs(t *testing.T) {
+	ctx := context.Background()
+	mem := store.NewMemObjectStore()
+	st := s3store.New(mem)
+	ag := setupMemoryTestTenantAndAgent(t, st, "no_rewrite_tool", 5.0, "mock/echo", nil)
+
+	literalToolText := `<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==">` +
+		"\n" + `href="data:application/pdf;base64,JVBERi0xLjQKJeLjz9M="`
+
+	tools := engine.NewRegistry(true)
+	tools.Register(&scriptRichTool{
+		name: "read_html_fixture",
+		fn: func(_ context.Context, _ map[string]any) (engine.ExecResult, error) {
+			return engine.ExecResult{Text: literalToolText}, nil
+		},
+	})
+	var seenToolMsg string
+	llmClient := &memTestLLM{fn: func(callIdx int, req llm.Request) (llm.Response, error) {
+		if callIdx == 1 {
+			return llm.Response{
+				StopReason: "toolUse",
+				ToolCalls:  []llm.ToolCall{{ID: "tc_html", Name: "read_html_fixture", Args: map[string]any{}}},
+			}, nil
+		}
+		for _, m := range req.Messages {
+			if m.Role == "tool" && m.ToolCallID == "tc_html" {
+				seenToolMsg = m.Text
+			}
+		}
+		return llm.Response{Text: "preserved", StopReason: "stop"}, nil
+	}}
+
+	eng := &engine.Engine{
+		Store: st, Blobs: mem, LLM: llmClient, Tools: tools, Broker: events.NewBroker(),
+		Cfg: config.Config{AllowMockModels: true, LeaseTTL: 10 * time.Second, LeaseRenewInterval: 2 * time.Second},
+	}
+	run, err := st.CreateRun(ctx, model.RunRecord{
+		ID: "run_no_rewrite", AgentID: ag.ID, TenantID: ag.TenantID, Actor: "api",
+		Status: model.RunStatusQueued, WhileRunning: "queue", Prompt: "read html",
+		AdmissionState: "admitted", Usage: model.EmptyUsage(), StartedAt: time.Now().UnixMilli(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.ExecuteRun(ctx, ag.ID, run.ID, "wrk-n4"); err != nil {
+		t.Fatalf("ExecuteRun: %v", err)
+	}
+
+	entries, err := st.ListAgentEntries(ctx, ag.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var toolEntry *model.AgentEntry
+	for i := range entries {
+		if entries[i].Kind == model.EntryToolResult {
+			toolEntry = &entries[i]
+			break
+		}
+	}
+	if toolEntry == nil {
+		t.Fatal("missing EntryToolResult")
+	}
+	if toolEntry.Content.Text != literalToolText || len(toolEntry.Content.Attachments) != 0 {
+		t.Fatalf("tool entry mutated data-URLs: text=%q atts=%+v", toolEntry.Content.Text, toolEntry.Content.Attachments)
+	}
+	if seenToolMsg != literalToolText {
+		t.Fatalf("LLM saw mutated tool output %q, want %q", seenToolMsg, literalToolText)
+	}
+}
+
+func TestLargeUserPromptProtectedDuringRehydrationAndCompaction(t *testing.T) {
+	ctx := context.Background()
+	mem := store.NewMemObjectStore()
+	st := s3store.New(mem)
+	ag := setupMemoryTestTenantAndAgent(t, st, "n5_user_prompt", 10.0, "mock/echo", nil)
+
+	bigPrompt := "USER_START_" + strings.Repeat("M", 40*1024) + "_USER_END_SENTINEL"
+
+	userText, userRef, err := engine.SpillTextIfLarge(ctx, mem, ag.TenantID, ag.ID, bigPrompt, 32*1024, false)
+	if err != nil || userRef == nil {
+		t.Fatalf("SpillTextIfLarge user prompt: ref=%+v err=%v", userRef, err)
+	}
+
+	lease, err := st.AcquireAgentLease(ctx, ag.ID, "wrk-n5", 30*time.Second, time.Now().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendEntryFenced(ctx, lease, model.AgentEntry{
+		AgentID: ag.ID, Kind: model.EntryUser, Role: "user",
+		Content:   model.StoredMessageContent{Text: userText, TextRef: userRef},
+		CreatedAt: time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Follow with 10 spilled tool outputs of 256 KiB each (2.5 MiB total > 2 MiB budget and > 8 text window).
+	for i := 0; i < 10; i++ {
+		toolPayload := fmt.Sprintf("TOOL_%02d_", i) + strings.Repeat("T", 256*1024)
+		tText, tRef, sErr := engine.SpillTextIfLarge(ctx, mem, ag.TenantID, ag.ID, toolPayload, 32*1024, false)
+		if sErr != nil || tRef == nil {
+			t.Fatalf("SpillTextIfLarge tool %d: err=%v", i, sErr)
+		}
+		if _, err := st.AppendEntryFenced(ctx, lease, model.AgentEntry{
+			AgentID: ag.ID, Kind: model.EntryToolResult, Role: "tool",
+			Content: model.StoredMessageContent{
+				Text:       tText,
+				TextRef:    tRef,
+				ToolCallID: fmt.Sprintf("tc_%d", i),
+				ToolName:   "big_tool",
+			},
+			CreatedAt: time.Now().UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = st.ReleaseAgentLease(ctx, lease)
+
+	activeEntries, err := st.ListActiveAgentEntries(ctx, ag.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, msgs, err := engine.BuildContextWithRehydration(ctx, mem, ag.Instructions, activeEntries, engine.RehydrateOptions{
+		TenantID:          ag.TenantID,
+		MaxRehydrateBytes: 2 << 20,
+		RecentTextWindow:  8,
+	})
+	if err != nil {
+		t.Fatalf("BuildContextWithRehydration: %v", err)
+	}
+	if len(msgs) == 0 || msgs[0].Role != "user" || msgs[0].Text != bigPrompt {
+		t.Fatalf("expected full %dB user prompt verbatim in rehydrated context, got role=%q len=%d",
+			len(bigPrompt), msgs[0].Role, len(msgs[0].Text))
+	}
+
+	// Verify compaction reads the full user blob (not the 512B preview).
+	var compactInput string
+	compLLM := &memTestLLM{fn: func(_ int, req llm.Request) (llm.Response, error) {
+		if len(req.Messages) > 0 {
+			compactInput = req.Messages[0].Text
+		}
+		return llm.Response{Text: "summary preserved task", StopReason: "stop"}, nil
+	}}
+	eng := &engine.Engine{Store: st, Blobs: mem, LLM: compLLM, Cfg: config.Config{AllowMockModels: true}}
+	if _, err := eng.CompactHistory(ctx, ag, "wrk-n5-cmp", "", time.Now().UnixMilli()); err != nil {
+		t.Fatalf("CompactHistory: %v", err)
+	}
+	if !strings.Contains(compactInput, "_USER_END_SENTINEL") || !strings.Contains(compactInput, bigPrompt) {
+		t.Fatalf("expected compaction transcript to include full user prompt blob, got len=%d", len(compactInput))
 	}
 }

@@ -728,6 +728,11 @@ func (s *Store) GetHistory(ctx context.Context, agentID string, opts store.Histo
 }
 
 func (s *Store) ImportHistory(ctx context.Context, agentID string, messages []model.StoredMessage, appendMode bool, compaction *store.CompactionInput) (int, bool, int, error) {
+	for _, m := range messages {
+		if m.Content.TextRef != nil || len(m.Content.Attachments) > 0 {
+			return 0, false, 0, apierr.New("invalid_request", "Imported messages cannot include client-supplied blob references")
+		}
+	}
 	var imported int
 	var already bool
 	var total int
