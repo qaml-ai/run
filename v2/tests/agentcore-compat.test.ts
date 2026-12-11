@@ -10,13 +10,12 @@
  * The fake answers by region: us-east-1 is the main account; us-west-2, eu-west-1, ap-south-1 and ca-central-1 are
  * the colliding, same-id, hostile and oversized-STS sources.
  */
+import { bundleWorkers, loadDirModules } from "./helpers/miniflare-bundle.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { createHash, createHmac } from "node:crypto";
 import { Miniflare } from "miniflare";
 import {
@@ -60,23 +59,6 @@ class Sha256 {
   update(data: string | ArrayBuffer | ArrayBufferView) { this.h.update(toBuffer(data)); }
   async digest() { return new Uint8Array(this.h.digest()); }
   reset() {}
-}
-
-const ROOT = fileURLToPath(new URL("..", import.meta.url));
-
-function loadDirModules(dir: string) {
-  const modules: Record<string, { type: "esm" | "wasm"; contents: string | Uint8Array<ArrayBuffer> }> = {};
-  for (const entry of readdirSync(dir)) {
-    if (entry.endsWith(".map") || entry === "README.md") continue;
-    const full = join(dir, entry);
-    if (entry.endsWith(".wasm")) {
-      const buf = readFileSync(full);
-      modules[entry] = { type: "wasm", contents: new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)) };
-    } else if (entry.endsWith(".js") || entry.endsWith(".mjs")) {
-      modules[entry] = { type: "esm", contents: readFileSync(full, "utf8") };
-    }
-  }
-  return modules;
 }
 
 /** A file's bytes, or "" when it is gone: SQLite removes a `-wal`/`-shm` file between the listing and the read. */
@@ -318,9 +300,7 @@ function harness(): Promise<Harness> {
     const tmpDir = mkdtempSync(join(tmpdir(), "camelrun-agentcore-"));
     const workerOut = join(tmpDir, "worker");
     const persistDir = join(tmpDir, "do");
-    execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "worker/wrangler.jsonc", "--outdir", workerOut], {
-      cwd: ROOT, env: { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: join(ROOT, ".wrangler/logs") }, stdio: "pipe",
-    });
+    bundleWorkers(workerOut);
     const adminSecret = "agentcore-admin-secret";
     const logs: string[] = [];
     const mf = new Miniflare({

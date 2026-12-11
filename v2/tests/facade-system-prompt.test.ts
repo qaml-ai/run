@@ -10,23 +10,21 @@
  * gets exactly that, and the tools the agent was configured with, plus camelRun's history tools, which every agent has
  * (`docs/guides/tools.md#history`). Nothing else of camelRun's: no history line in the system prompt either.
  */
+import { bundleWorkers, freePort, loadDirModules } from "./helpers/miniflare-bundle.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
-import { createServer as createNetServer, type AddressInfo } from "node:net";
+import { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import { Miniflare } from "miniflare";
 import OpenAI from "openai";
 import { HISTORY_PROMPT_LINE, HISTORY_TOOL_NAMES } from "../worker/src/pi/history-core.ts";
 import { outputLimitNote } from "../worker/src/pi/output-headroom.ts";
 
-const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ADMIN = "facade-prompt-admin";
 
 /** The benchmark's agent system prompt (hosted-agents real-workflows retest, 2026-12-01). */
@@ -48,32 +46,6 @@ const GET_REFERENCE = {
   description: "Fetch a public reference from the fixed source catalog by its ID. The result may name another available reference.",
   schema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false },
 };
-
-function loadDirModules(dir: string) {
-  const modules: Record<string, { type: "esm" | "wasm"; contents: string | Uint8Array<ArrayBuffer> }> = {};
-  for (const entry of readdirSync(dir)) {
-    if (entry.endsWith(".map") || entry === "README.md") continue;
-    const full = join(dir, entry);
-    if (entry.endsWith(".wasm")) {
-      const buf = readFileSync(full);
-      modules[entry] = { type: "wasm", contents: new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)) };
-    } else if (entry.endsWith(".js") || entry.endsWith(".mjs")) {
-      modules[entry] = { type: "esm", contents: readFileSync(full, "utf8") };
-    }
-  }
-  return modules;
-}
-
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.once("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const { port } = srv.address() as AddressInfo;
-      srv.close(() => resolve(port));
-    });
-  });
-}
 
 type MessagesBody = {
   system?: Array<{ type: string; text: string }> | string;
@@ -106,9 +78,7 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
   const workerOut = join(tmpDir, "worker");
   const sandboxOut = join(tmpDir, "sandbox");
-  const wranglerEnv = { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: join(ROOT, ".wrangler/logs") };
-  execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "worker/wrangler.jsonc", "--outdir", workerOut], { cwd: ROOT, env: wranglerEnv, stdio: "pipe" });
-  execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "codemode-sandbox/wrangler.jsonc", "--outdir", sandboxOut], { cwd: ROOT, env: wranglerEnv, stdio: "pipe" });
+  bundleWorkers(workerOut, sandboxOut);
 
   // A fake Messages API: records each request body and answers with one short text message.
   const calls: MessagesBody[] = [];

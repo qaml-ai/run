@@ -5,51 +5,23 @@
  * matching credential), rotation reaching the next turn, `vault_ids` replaced on update, refusals, tenant isolation,
  * and no token in logs.
  */
+import { bundleWorkers, freePort, loadDirModules } from "./helpers/miniflare-bundle.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
-import { createServer as createNetServer, type AddressInfo } from "node:net";
+import { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import OpenAI from "openai";
 
-const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TOKEN_1 = "oai-vault-token-ONE-91c2";
 const TOKEN_2 = "oai-vault-token-TWO-4f7a";
 const TOKEN_B = "oai-vault-token-BBB-1d0e";
 const TOKEN_ENV = "oai-vault-token-ENV-77b3";
 const ENV_SECRET_1 = "gh-oai-ENV-secret-ONE-3c8e";
 const ENV_SECRET_2 = "gh-oai-ENV-secret-TWO-d02a";
-
-function loadDirModules(dir: string) {
-  const modules: Record<string, { type: "esm" | "wasm"; contents: string | Uint8Array<ArrayBuffer> }> = {};
-  for (const entry of readdirSync(dir)) {
-    if (entry.endsWith(".map") || entry === "README.md") continue;
-    const full = join(dir, entry);
-    if (entry.endsWith(".wasm")) {
-      const buf = readFileSync(full);
-      modules[entry] = { type: "wasm", contents: new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)) };
-    } else if (entry.endsWith(".js") || entry.endsWith(".mjs")) {
-      modules[entry] = { type: "esm", contents: readFileSync(full, "utf8") };
-    }
-  }
-  return modules;
-}
-
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.once("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const { port } = srv.address() as AddressInfo;
-      srv.close(() => resolve(port));
-    });
-  });
-}
 
 async function waitFor<T>(read: () => Promise<T> | T, done: (v: T) => boolean, ms = 30_000): Promise<T> {
   const until = Date.now() + ms;
@@ -65,11 +37,7 @@ test("OpenAI Agents API vaults with the official SDK", { timeout: 600_000 }, asy
   const tmpDir = mkdtempSync(join(tmpdir(), "camelrun-openai-vaults-"));
   const workerOut = join(tmpDir, "worker");
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
-  execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "worker/wrangler.jsonc", "--outdir", workerOut], {
-    cwd: ROOT,
-    env: { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: join(ROOT, ".wrangler/logs") },
-    stdio: "pipe",
-  });
+  bundleWorkers(workerOut);
 
   // A streamable-HTTP MCP server that records each request's path, method and Authorization header.
   const mcpRequests: Array<{ path: string; method: string; authorization: string | null }> = [];

@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 
 // Keep the iterator and changes() semantics used by AgentDO, including numbered parameters.
-export function agentStorage(db: DatabaseSync, kv: Map<string, unknown>) {
-  const sql = {
+export function sqliteCursorStorage(db: DatabaseSync) {
+  return {
     exec(query: string, ...params: SQLInputValue[]) {
       const trimmed = query.trim();
       if (!params.length && (/^(CREATE|ALTER)/i.test(trimmed) || trimmed.includes(";"))) {
@@ -28,8 +28,26 @@ export function agentStorage(db: DatabaseSync, kv: Map<string, unknown>) {
       };
     },
   };
+}
+
+export function syncTransaction(db: DatabaseSync) {
+  return function transactionSync<T>(callback: () => T) {
+    db.exec("SAVEPOINT sync_transaction");
+    try {
+      const value = callback();
+      db.exec("RELEASE sync_transaction");
+      return value;
+    } catch (error) {
+      db.exec("ROLLBACK TO sync_transaction");
+      db.exec("RELEASE sync_transaction");
+      throw error;
+    }
+  };
+}
+
+export function agentStorage(db: DatabaseSync, kv: Map<string, unknown>) {
   return {
-    sql,
+    sql: sqliteCursorStorage(db),
     get: async (k: string) => kv.get(k),
     put: async (k: string, v: unknown) => kv.set(k, v),
     list: async (opts?: { prefix?: string }) =>
@@ -41,18 +59,7 @@ export function agentStorage(db: DatabaseSync, kv: Map<string, unknown>) {
       list: (opts?: { prefix?: string }) =>
         [...kv.entries()].filter(([k]) => !opts?.prefix || k.startsWith(opts.prefix)),
     },
-    transactionSync<T>(callback: () => T) {
-      db.exec("SAVEPOINT sync_transaction");
-      try {
-        const value = callback();
-        db.exec("RELEASE sync_transaction");
-        return value;
-      } catch (error) {
-        db.exec("ROLLBACK TO sync_transaction");
-        db.exec("RELEASE sync_transaction");
-        throw error;
-      }
-    },
+    transactionSync: syncTransaction(db),
   };
 }
 

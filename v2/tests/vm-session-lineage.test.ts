@@ -1,3 +1,4 @@
+import { syncTransaction } from "./helpers/agent-storage.ts";
 import assert from "node:assert/strict";
 import { workerHooks } from "./helpers/worker-hooks.ts";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -49,18 +50,7 @@ function makeSqliteState(t: TestContext) {
     getAlarm: async () => null,
     setAlarm: async () => {},
     deleteAlarm: async () => {},
-    transactionSync<T>(callback: () => T) {
-      db.exec("SAVEPOINT sync_transaction");
-      try {
-        const value = callback();
-        db.exec("RELEASE sync_transaction");
-        return value;
-      } catch (error) {
-        db.exec("ROLLBACK TO sync_transaction");
-        db.exec("RELEASE sync_transaction");
-        throw error;
-      }
-    },
+    transactionSync: syncTransaction(db),
   };
   const pending = new Set<Promise<unknown>>();
   const ctx = {

@@ -5,36 +5,19 @@
  * model for the tenant (503 model_cost_unresolved) until an operator settles or clears it. OpenRouter is a stub behind
  * Miniflare's outbound service.
  */
+import { bundleWorkers, loadDirModules } from "./helpers/miniflare-bundle.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { CamelRun } from "../sdk/src/index.ts";
 import { calculateAgentTimeCostUsd } from "../worker/src/pi/models.ts";
 
-const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ADMIN = "pending-cost-admin-secret";
 const ROUTER = "openrouter/openrouter/auto";
 const PRICED = "openrouter/meta/muse-ember";
-
-function loadDirModules(dir: string) {
-  const modules: Record<string, { type: "esm" | "wasm"; contents: string | Uint8Array<ArrayBuffer> }> = {};
-  for (const entry of readdirSync(dir)) {
-    if (entry.endsWith(".map") || entry === "README.md") continue;
-    const full = join(dir, entry);
-    if (entry.endsWith(".wasm")) {
-      const buf = readFileSync(full);
-      modules[entry] = { type: "wasm", contents: new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)) };
-    } else if (entry.endsWith(".js") || entry.endsWith(".mjs")) {
-      modules[entry] = { type: "esm", contents: readFileSync(full, "utf8") };
-    }
-  }
-  return modules;
-}
 
 /** Generation lookups and /api/v1/models calls seen; `gen-ok` lags once then answers, `gen-never` never does. */
 const lookups: Record<string, number> = {};
@@ -172,9 +155,7 @@ function start() {
 async function startOnce() {
   dir = mkdtempSync(join(tmpdir(), "camelrun-pending-cost-"));
   const out = join(dir, "worker");
-  execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "worker/wrangler.jsonc", "--outdir", out], {
-    cwd: ROOT, env: { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: join(ROOT, ".wrangler/logs") }, stdio: "pipe",
-  });
+  bundleWorkers(out);
   mf = new Miniflare({
     resourcePersistencePath: join(dir, "do"),
     workers: [{
