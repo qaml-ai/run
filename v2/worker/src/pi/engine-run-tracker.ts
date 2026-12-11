@@ -13,7 +13,7 @@ import {
   redactSecretPatterns,
   redactSensitiveToolArgs,
 } from "../lib/sensitive-mcp.ts";
-import { maxOutputTokensError } from "./length-guard.ts";
+import { extractAssistantText, maxOutputTokensError } from "./length-guard.ts";
 import { isRunawayOutputError, runawayOutputError } from "./runaway-guard.ts";
 import { buildOutputGrade, normalizeOutputSchemaRetries, countCorrections, parseStructuredAnswer, type OutputGrade } from "./output-grader.ts";
 import { readRunOutcome } from "./run-outcome.ts";
@@ -47,14 +47,6 @@ interface PiRunProgress {
 }
 
 const RUN_ENTRY_PAGE_SIZE = 8;
-
-function extractAssistantText(msg: AssistantMessage): string {
-  let out = "";
-  for (const b of msg.content) {
-    if (b.type === "text" && typeof b.text === "string") out += b.text;
-  }
-  return out;
-}
 
 function extractAssistantToolCalls(msg: AssistantMessage): ToolCall[] {
   return msg.content.filter((b): b is ToolCall => b.type === "toolCall");
@@ -942,7 +934,7 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
       } else if (graderError) {
         t.finishTrackedRun(tracker, { status: "failed", error: { code: "outcome_grader_failed", message: graderError } });
       } else if (result.status === "done" && !postRunSpendError) {
-        const text = result.text || tracker.accumulatedText;
+        const text = result.text ?? tracker.accumulatedText;
         const output = tracker.outputSchema ? tryParseStructuredOutput(text) : null;
         const outputGrade = tracker.outputSchema ? await gradeFinalAnswer(t, tracker, tracker.outputSchema, text) : undefined;
         t.finishTrackedRun(tracker, { status: "completed", text, output, outputGrade });

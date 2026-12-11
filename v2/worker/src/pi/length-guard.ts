@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message, TranscriptContext } from "@earendil-works/pi-ai";
-import { defineExtension, GenerationTask, hook, type EntryRecord, type Extension } from "@earendil-works/pi-durable";
+import { defineExtension, GenerationTask, hook, type Extension } from "@earendil-works/pi-durable";
 import { countCorrections, yieldContinue, type DescendingEntryReader } from "./output-grader.ts";
 import { CORRECTION_MARKER, LENGTH_CONTINUATION_MARKER, OUTCOME_MARKER, STRUCTURED_OUTPUT_MARKER, userMessagePrefix } from "./run-input-markers.ts";
 
@@ -36,20 +36,30 @@ export const MAX_OUTPUT_TOKENS_ERROR_CODE = "max_output_tokens";
 /** The thinking level a continuation request is capped at: room left under `max_tokens` for the answer. */
 export const CONTINUATION_REASONING_CAP = "medium";
 
-/** True when the response stopped at its output token limit with no visible text and no tool call. */
-export function isEmptyAtOutputLimit(message: Pick<AssistantMessage, "stopReason" | "content"> | undefined | null): boolean {
-  if (!message || message.stopReason !== "length") return false;
-  for (const part of message.content) {
-    if (part.type === "toolCall") return false;
-    if (part.type === "text" && part.text.trim()) return false;
-  }
-  return true;
+type Turn = Pick<AssistantMessage, "stopReason" | "content">;
+
+export function extractAssistantText(message: Turn): string {
+  return message.content.map((part) => part.type === "text" ? part.text : "").join("");
 }
 
-/** Same check over a committed transcript entry. */
-export function isEmptyAtOutputLimitEntry(entry: EntryRecord | undefined): boolean {
-  const message = entry?.model?.[0];
-  return message?.role === "assistant" && isEmptyAtOutputLimit(message);
+function hasText(message: Turn): boolean {
+  return message.content.some((part) => part.type === "text" && part.text.trim());
+}
+
+/** V2-L29. pi-durable runs tools only on toolUse with calls. Every other successful stop becomes an answer.
+ * Never execute a possibly truncated call or mistake progress text alongside it for the final answer. */
+export function invalidTurn(message: Turn): string | undefined {
+  const calls = message.content.some((part) => part.type === "toolCall");
+  if (message.stopReason === "toolUse") return calls ? undefined : "The model requested tool use without a tool call.";
+  if (message.stopReason === "length" && calls) return "The model reached its output token limit during a tool call. The call was not executed.";
+  if (message.stopReason !== "stop") return undefined;
+  if (calls) return "The model stopped with a tool call but no tool-use finish reason. The call was not executed.";
+  if (!hasText(message)) return "The model stopped without producing an answer or a tool call.";
+}
+
+/** Only a length stop without calls or visible text can safely be discarded and continued. */
+export function isEmptyAtOutputLimit(message: Turn | undefined | null): boolean {
+  return message?.stopReason === "length" && !hasText(message) && !message.content.some((part) => part.type === "toolCall");
 }
 
 /**
@@ -151,7 +161,8 @@ export function createCamelRunLengthGuardExtension(options: LengthGuardOptions =
           if (!isEmptyAtOutputLimit(answer)) return undefined;
           const spent = await countLengthContinuations((query, limit, cursor) => api.entries(query, limit, cursor, context));
           // Spent: the empty answer stands and settlement fails the run with `max_output_tokens`.
-          if (spent >= MAX_LENGTH_CONTINUATIONS) return undefined;
+          // Claim the yield without scheduling work, so later graders cannot continue past the cap.
+          if (spent >= MAX_LENGTH_CONTINUATIONS) return { kind: "tasks", tasks: [] };
           const continuation = spent + 1;
           await Promise.resolve(
             options.onContinue?.({ continuation, maxContinuations: MAX_LENGTH_CONTINUATIONS, outputTokens: answer.usage?.output ?? 0 }),

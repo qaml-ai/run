@@ -278,6 +278,17 @@ test("length guard: an empty answer at the output limit continues the run, and f
     assert.ok(next.text?.trim());
   });
 
+  await t.test("the output grader cannot extend the length cap", async () => {
+    const agent = await camel.agents.upsert("length-graded", { model: "mock/default" });
+    const run = await agent.run("[LENGTH:9]", {
+      outputSchema: { type: "object", properties: { x: { type: "number" } } }, outputSchemaRetries: 2, throwOnError: false,
+    });
+    assert.ok(run.error && typeof run.error === "object");
+    assert.equal(run.error.code, MAX_OUTPUT_TOKENS_ERROR_CODE);
+    assert.equal((await continuations(agent.id)).length, MAX_LENGTH_CONTINUATIONS);
+    assert.equal((await history(agent.id)).filter((m) => m.role === "assistant").length, MAX_LENGTH_CONTINUATIONS + 1);
+  });
+
   await t.test("an ordinary run is untouched: no continuation, no event", async () => {
     const agent = await camel.agents.upsert("length-none", { model: "mock/default" });
     const run = await agent.run("[CALL:history_list({})] Just answer");

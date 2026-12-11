@@ -5,7 +5,6 @@ import {
   type ConversationInit,
   type ConversationWatch,
   type ConversationWindow,
-  type EntryRecord,
   type Harness,
   type HarnessOptions,
   type InputEntry,
@@ -18,7 +17,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { nextBoundary, type AlarmJobs } from "../lib/alarm-jobs.ts";
-import { isEmptyAtOutputLimitEntry } from "./length-guard.ts";
+import { extractAssistantText, invalidTurn, isEmptyAtOutputLimit } from "./length-guard.ts";
 
 const BG = BACKGROUND_CONTEXT;
 
@@ -112,13 +111,6 @@ export interface PiHarnessHostOptions {
 interface Opened {
   readonly pi: Harness;
   readonly storage: SqliteStorage;
-}
-
-/** The text of an assistant entry, for an operation's result. */
-function assistantText(entry: EntryRecord | undefined): string {
-  const message = entry?.model?.[0];
-  if (message?.role !== "assistant") return "";
-  return message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
 }
 
 /**
@@ -499,12 +491,16 @@ export class PiHarnessHost {
     }
     if (settled.type === "write" || settled.answer === undefined) return { operationId, status: "done" };
     const page = await conversation.entries({ minEntryId: settled.answer, maxEntryId: settled.answer }, 1, undefined, BG);
-    const answer = page.items[0];
+    const answer = page.items[0]?.model?.[0];
+    // Check the committed turn too, including submissions settled before a restart.
+    if (answer?.role !== "assistant") return { operationId, status: "unanswered", reason: "missing_answer" };
+    const detail = invalidTurn(answer);
+    if (detail) return { operationId, status: "unanswered", reason: "model_error", detail };
     return {
       operationId,
       status: "done",
-      text: assistantText(answer),
-      ...(isEmptyAtOutputLimitEntry(answer) ? { emptyAtOutputLimit: true as const } : {}),
+      text: extractAssistantText(answer),
+      ...(isEmptyAtOutputLimit(answer) ? { emptyAtOutputLimit: true as const } : {}),
     };
   }
 

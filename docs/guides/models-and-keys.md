@@ -155,8 +155,8 @@ Any model OpenRouter serves can be named as `openrouter/<its id>`, including one
 released today and not in `GET /v2/models` (OpenRouter models show as **At cost via
 OpenRouter**, [openrouter.ai/models](https://openrouter.ai/models)).
 On platform credits every `openrouter/*` call bills what OpenRouter reports (`usage.cost`,
-or `/api/v1/generation` if omitted), falling back to OpenRouter's live table (`GET https://openrouter.ai/api/v1/models`,
-synced via cron / 6h cache, stale fallback if unreachable; `costSource: "openrouter" | "estimate"`).
+or `/api/v1/generation` if omitted). A missing charge is settled separately when the
+generation record arrives. Live prices are used for admission estimates.
 With no known price at all (not listed, no reported cost, or unreachable before caching) a
 platform-credit run fails with `400 model_price_unknown`. BYOK runs need no price.
 If OpenRouter has no such model, or lists no tool support for it, making the agent fails

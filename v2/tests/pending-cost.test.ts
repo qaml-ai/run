@@ -57,9 +57,16 @@ function chatStream(prompt: string): Response {
     : prompt.includes("case:no-cost-estimate")
       ? { prompt_tokens: 1_000_000, completion_tokens: 1_000_000, total_tokens: 2_000_000 }
       : { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 };
+  const empty = prompt.includes("case:empty-after-tool");
+  const tool = empty && !prompt.includes('"role":"tool"');
+  const delta = tool
+    ? { role: "assistant", content: "Checking history", tool_calls: [
+        { index: 0, id: "call_1", type: "function", function: { name: "history_list", arguments: "{}" } },
+      ] }
+    : { role: "assistant", content: empty ? "  " : "answer" };
   const chunks = [
-    { ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: "answer" } }] },
-    { ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage },
+    { ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta }] },
+    { ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: tool ? "tool_calls" : "stop" }], usage },
   ];
   return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", {
     headers: { "content-type": "text/event-stream" },
@@ -76,6 +83,7 @@ async function fakeOpenRouter(request: Request): Promise<Response> {
   if (url.pathname === "/api/v1/generation") {
     const id = url.searchParams.get("id") ?? "";
     lookups[id] = (lookups[id] ?? 0) + 1;
+    if (id === "gen-priced") return Response.json({ data: { id, total_cost: 0.37 } });
     if (id === "gen-ok" && lookups[id] >= 2) return Response.json({ data: { id, total_cost: 0.0123 } });
     return new Response(JSON.stringify({ error: { message: "Generation not found" } }), { status: 404 });
   }
@@ -165,7 +173,7 @@ async function waitFor<T>(what: string, probe: () => Promise<T | undefined>, tim
   }
 }
 
-test("OpenRouter calls bill reported cost with costSource recorded and cron-warmed live fallback", async () => {
+test("OpenRouter calls bill reported cost with costSource recorded and generation lookup even with warm prices", async () => {
   const { call, tenant, origin, mf } = await start();
   const ledger = async (apiKey: string) =>
     ((await (await call("/v2/billing", { bearer: apiKey })).json()) as {
@@ -188,17 +196,19 @@ test("OpenRouter calls bill reported cost with costSource recorded and cron-warm
   }
   assert.equal(modelsCalls, 1, "subsequent /v2/models calls reuse warmed table");
 
-  // Stateless run: reported usage.cost wins ($0.59, "openrouter"); missing usage.cost falls back ($0.60, "estimate").
+  // Stateless run: reported usage.cost wins ($0.59, "openrouter"); missing cost settles from generation ($0.37) even though the table predicts $0.60.
   const reportedRun = await (await run(orTenant.apiKey, "openrouter/deepseek/deepseek-v4.1-flash", "case:reported-cost")).json() as { id: string; usage: { costUsd: number; costSource?: string } };
   assert.equal(reportedRun.usage.costUsd, 0.59);
   assert.equal(reportedRun.usage.costSource, "openrouter");
   const estRun = await (await run(orTenant.apiKey, "openrouter/deepseek/deepseek-v4.1-flash", "case:no-cost-estimate")).json() as { id: string; usage: { costUsd: number; costSource?: string } };
-  assert.equal(estRun.usage.costUsd, 0.6);
-  assert.equal(estRun.usage.costSource, "estimate");
+  assert.equal(estRun.usage.costUsd, 0);
+  const charge = await waitFor("priced generation", async () => (await ledger(orTenant.apiKey)).find((r) => r.refId === `cost:${estRun.id}:0`));
+  assert.equal(Math.abs(charge.amountUsd), 0.37);
+  assert.equal(charge.costSource, "openrouter");
   const rows = await ledger(orTenant.apiKey);
   assert.equal(rows.find((r) => r.refId === `srun:${reportedRun.id}`)?.costSource, "openrouter");
   assert.equal(Math.abs(rows.find((r) => r.refId === `srun:${reportedRun.id}`)!.amountUsd), 0.59);
-  assert.equal(rows.find((r) => r.refId === `srun:${estRun.id}`)?.costSource, "estimate");
+  assert.equal(Math.abs(rows.find((r) => r.refId === `srun:${estRun.id}`)?.amountUsd ?? 0), 0);
 
   // Durable AgentDO run with OpenRouter reported cost records costSource: "openrouter".
   const camel = new CamelRun({ baseUrl: origin, apiKey: orTenant.apiKey });
@@ -211,6 +221,17 @@ test("OpenRouter calls bill reported cost with costSource recorded and cron-warm
   const agentRow = await waitFor("durable agent ledger", async () => (await ledger(orTenant.apiKey)).find((r) => r.refId === `run:${agentRun.id}`));
   assert.equal(agentRow.costSource, "openrouter");
   assert.equal(Number((Math.abs(agentRow.amountUsd) - agentTimeUsd).toFixed(8)), 0.59, "ledger row equals reported model cost + agent time");
+
+  // The first turn's text is progress. An empty answer after the tool must fail and both turns must be billed.
+  const failed = await agent.run("case:empty-after-tool case:reported-cost", { throwOnError: false });
+  assert.equal(failed.status, "failed");
+  assert.ok(failed.error && typeof failed.error === "object");
+  assert.equal(failed.error.code, "model_error");
+  assert.match(failed.error.message, /without producing an answer/);
+  assert.equal(failed.toolCalls?.length, 1);
+  const failedRow = await waitFor("failed run ledger", async () => (await ledger(orTenant.apiKey)).find((r) => r.refId === `run:${failed.id}`));
+  assert.equal(failedRow.costSource, "openrouter");
+  assert.equal(Number((Math.abs(failedRow.amountUsd) - calculateAgentTimeCostUsd(failed.usage?.agentMs ?? 0)).toFixed(8)), 1.18);
 });
 
 test("pending costs: read from OpenRouter afterwards, settled once, or unresolved and paused until an operator acts", async () => {
@@ -274,7 +295,7 @@ test("pending costs: read from OpenRouter afterwards, settled once, or unresolve
   });
   assert.equal(settle.status, 200, await settle.clone().text());
   assert.equal(Math.abs((await ledger(b.apiKey)).find((r) => r.refId === stuck.refId)!.amountUsd), 0.05);
-  assert.deepEqual(await pending(b.tenantId), []);
+  await waitFor("the separate priced model to settle", async () => (await pending(b.tenantId)).length === 0 || undefined);
   assert.equal((await run(b.apiKey, ROUTER, "case:ok")).status, 200, "unpaused");
 
   const unauthorized = await call("/v2/admin/ops/account/pending-cost", {

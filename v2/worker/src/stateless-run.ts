@@ -8,6 +8,7 @@ import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model-ids.ts";
 import { addModelUsage, assertPlatformModelPriced, mergeCostSource, resolveTenantByokProvider, streamPiModel, wasReasoningRetried, owePendingModelCost, assertModelCostResolved } from "./pi/models.ts";
+import { extractAssistantText } from "./pi/length-guard.ts";
 import { gradeAnswer } from "./pi/output-grader.ts";
 import { flattenMessagesForStructuredOutput, structuredOutputFinalizationMessage } from "./pi/structured-output.ts";
 import { logSettlementFailure, settleUsageNow } from "./settlement.ts";
@@ -238,7 +239,6 @@ export async function executeStatelessRun(
   };
   try {
     for (let step = 0; step < maxSteps; step++) {
-      let stepText = "";
       const stepCalls: ToolCallInvocation[] = [];
       let assistantMessage: PiAiMessage | null = null;
 
@@ -255,9 +255,7 @@ export async function executeStatelessRun(
         runId,
         billingMode: isByok ? "byok" : "platform",
       })) {
-        if (chunk.type === "text_delta") {
-          stepText += chunk.delta;
-        } else if (chunk.type === "tool_call") {
+        if (chunk.type === "tool_call") {
           stepCalls.push({
             id: chunk.id,
             name: chunk.name,
@@ -269,8 +267,8 @@ export async function executeStatelessRun(
         }
       }
 
-      if (stepText) finalText = stepText;
-      if (assistantMessage) {
+      if (assistantMessage?.role === "assistant") {
+        finalText = extractAssistantText(assistantMessage);
         messages.push(assistantMessage);
       }
 
@@ -300,7 +298,6 @@ export async function executeStatelessRun(
                   timestamp: Date.now(),
                 },
               ];
-              let finalizedText = "";
               for await (const chunk of streamPiModel({
                 env,
                 tenantId,
@@ -313,13 +310,11 @@ export async function executeStatelessRun(
                 runId,
                 billingMode: isByok ? "byok" : "platform",
               })) {
-                if (chunk.type === "text_delta") {
-                  finalizedText += chunk.delta;
-                } else if (chunk.type === "done" || chunk.type === "metered") {
+                if (chunk.type === "done" || chunk.type === "metered") {
                   recordStreamUsage(chunk);
+                  finalText = extractAssistantText(chunk.message);
                 }
               }
-              if (finalizedText) finalText = finalizedText;
             }
           }
           try {

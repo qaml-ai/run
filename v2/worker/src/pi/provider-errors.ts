@@ -56,7 +56,7 @@ export function classifyProviderError(message: string | undefined): ProviderErro
   if (/context[ _-]?(length|window)|maximum context|too many tokens|prompt is too long|input is too long|exceeds the (maximum|context)|max_tokens.{0,40}(exceed|too large)/i.test(message)) {
     return "context_length";
   }
-  if (/content[ _-]?(filter|policy|management)|responsibleaipolicy|safety|moderation|flagged|prohibited_content/i.test(message)) {
+  if (/content[ _-]?(filter|policy|management)|responsibleaipolicy|safety|moderation|flagged|prohibited_content|recitation|prompt blocked|provider stopped with: (?:blocklist|spii|sensitive)/i.test(message)) {
     return "content_filter";
   }
   if (/\b404\b|model[^.]{0,60}(not found|does not exist|not available|no longer available|is not supported|unknown)|no endpoints found|not a valid model|invalid model|no longer available|is not found for api version/i.test(message)) {

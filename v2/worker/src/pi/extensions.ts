@@ -1195,7 +1195,7 @@ export function buildBillingUsageEvent(
   const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
   const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
   // For ANY OpenRouter model (catalogued or not), OpenRouter's per-request reported cost (`totalFromProvider`)
-  // wins; otherwise fall back to tokens x table or pending generation lookup. See responseCost().
+  // wins. Missing cost goes to generation lookup. See responseCost().
   const cost = responseCost(`${message.provider}/${message.model}`, message);
   const costUsd = cost.costUsd;
 
