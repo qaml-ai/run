@@ -128,6 +128,43 @@ type Store interface {
 	ClaimJobs(ctx context.Context, ownerID string, limit int, lockDuration time.Duration, now int64) ([]model.DurableJob, error)
 	CompleteJob(ctx context.Context, jobID string, now int64) error
 	FailJob(ctx context.Context, jobID string, errMsg string, nextRunAt int64, dead bool, now int64) error
+
+	// Skills
+	UpsertSkill(ctx context.Context, tenantID, slug string, p UpsertSkillParams) (*model.SkillRecord, error)
+	GetSkill(ctx context.Context, tenantID, slug string) (*model.SkillRecord, error)
+	ListSkills(ctx context.Context, tenantID, prefix, tag string) ([]model.SkillSummary, error)
+	DeleteSkill(ctx context.Context, tenantID, slug string) (bool, error)
+
+	// Schedules
+	UpsertSchedule(ctx context.Context, sched model.ScheduleRecord, now int64) (*model.ScheduleRecord, error)
+	ListSchedules(ctx context.Context, agentID string) ([]model.ScheduleRecord, error)
+	GetSchedule(ctx context.Context, agentID, schedID string) (*model.ScheduleRecord, error)
+	DeleteSchedule(ctx context.Context, agentID, schedID string) (bool, error)
+	AdvanceSchedule(ctx context.Context, agentID, schedID string, nextDueAt *int64, disable bool, now int64) error
+
+	// Unpinned Parked Waits & Signals
+	MarkParkedWait(ctx context.Context, wait model.ParkedWait) error
+	GetParkedWait(ctx context.Context, agentID, waitID string) (*model.ParkedWait, error)
+	GetParkedWaitByInputID(ctx context.Context, agentID, inputID string) (*model.ParkedWait, error)
+	ListParkedWaits(ctx context.Context, agentID string) ([]model.ParkedWait, error)
+	ClearParkedWait(ctx context.Context, agentID, waitID string, keepTombstone bool) error
+	UpdateParkedWait(ctx context.Context, agentID, waitID string, mutate func(*model.ParkedWait) error) (*model.ParkedWait, error)
+	ParkRunForWaitFenced(ctx context.Context, lease model.AgentLease, p ParkRunForWaitParams) (*model.ParkedSignalPayload, *model.AgentEventRecord, error)
+	ClearRunParkFenced(ctx context.Context, lease model.AgentLease, runID string) error
+	DeliverParkedSignal(ctx context.Context, agentID, waitID, tenantID, runID string, sig model.ParkedSignalPayload, now int64) (string, *model.ParkedWait, error)
+	ExpireParkedWait(ctx context.Context, agentID, waitID string, now int64) (bool, *model.ParkedWait, error)
+	FailParkedWaitsBySocket(ctx context.Context, agentID, socketID, errMsg string, now int64) (int, error)
+	RegisterChildRunWaiter(ctx context.Context, childRunID string, ref ChildWaiterRef) error
+	PopChildRunWaiter(ctx context.Context, childRunID string) (*ChildWaiterRef, error)
+
+	// Workflows
+	CreateWorkflow(ctx context.Context, wf model.WorkflowRecord) (*model.WorkflowRecord, bool, error)
+	GetWorkflow(ctx context.Context, agentID, workflowID string) (*model.WorkflowRecord, error)
+	ListWorkflows(ctx context.Context, agentID, status string, limit int) ([]model.WorkflowRecord, error)
+	UpdateWorkflowCAS(ctx context.Context, agentID, workflowID string, expectedEpoch int64, mutate func(*model.WorkflowRecord) error) (*model.WorkflowRecord, error)
+
+	// Text runs dedupe
+	ClaimTextRunKey(ctx context.Context, tenantID, key string, now int64) error
 }
 
 // CreateTenantParams initializes a new tenant and its initial API key.
@@ -328,4 +365,38 @@ type CommitRunTerminalParams struct {
 	EventData        map[string]any
 	ClearCrashStrike bool
 	Now              int64
+}
+
+// UpsertSkillParams creates or updates a tenant skill.
+type UpsertSkillParams struct {
+	Name        string
+	Description string
+	Tags        []string
+	Markdown    string
+	Files       map[string]string
+	Now         int64
+}
+
+// ParkRunForWaitParams atomically parks a running agent turn on an external wait (releasing the concurrency slot).
+type ParkRunForWaitParams struct {
+	RunID         string
+	WaitID        string
+	Kind          string
+	StepID        string
+	ToolCallID    string
+	ToolName      string
+	ExpiresAt     int64
+	NextPollAt    int64
+	PollJobKind   string // optional: e.g. "mcp_task_poll"; empty defaults to "park_timeout" at ExpiresAt
+	Usage         model.RunUsage
+	Now           int64
+}
+
+// ChildWaiterRef links a child run ID back to its parked parent run or workflow wait.
+type ChildWaiterRef struct {
+	ParentAgentID    string `json:"parentAgentId"`
+	ParentTenantID   string `json:"parentTenantId"`
+	ParentRunID      string `json:"parentRunId,omitempty"`
+	ParentWorkflowID string `json:"parentWorkflowId,omitempty"`
+	WaitID           string `json:"waitId"`
 }

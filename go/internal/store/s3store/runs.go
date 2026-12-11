@@ -47,6 +47,8 @@ type runStorageDoc struct {
 	SupersedesInputs     bool              `json:"supersedesInputs,omitempty"`
 	AdmissionState       string            `json:"admissionState,omitempty"`
 	SettlementEnqueuedAt *int64            `json:"settlementEnqueuedAt,omitempty"`
+	ActiveParkID         *string           `json:"activeParkId,omitempty"`
+	ParkKind             string            `json:"parkKind,omitempty"`
 	InputDocs            []inputStorageDoc `json:"inputDocs,omitempty"`
 }
 
@@ -73,6 +75,8 @@ func toRunStorageDoc(r model.RunRecord) runStorageDoc {
 		SupersedesInputs:     r.SupersedesInputs,
 		AdmissionState:       r.AdmissionState,
 		SettlementEnqueuedAt: r.SettlementEnqueuedAt,
+		ActiveParkID:         r.ActiveParkID,
+		ParkKind:             r.ParkKind,
 		InputDocs:            inDocs,
 	}
 }
@@ -91,6 +95,8 @@ func (d runStorageDoc) toModel() model.RunRecord {
 	r.SupersedesInputs = d.SupersedesInputs
 	r.AdmissionState = d.AdmissionState
 	r.SettlementEnqueuedAt = d.SettlementEnqueuedAt
+	r.ActiveParkID = d.ActiveParkID
+	r.ParkKind = d.ParkKind
 	if len(d.InputDocs) > 0 {
 		r.Inputs = make([]model.PendingInputView, 0, len(d.InputDocs))
 		for _, id := range d.InputDocs {
@@ -506,6 +512,7 @@ func (s *Store) CancelRun(ctx context.Context, agentID, runID string, now int64)
 	var casErr error
 	var cancelledRuns []runStorageDoc
 	var removedRunnableKeys []string
+	var clearParkIDs []string
 	var targetRun *model.RunRecord
 
 	_, err := casJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID), nil, func(h *agentHead) error {
@@ -521,6 +528,11 @@ func (s *Store) CancelRun(ctx context.Context, agentID, runID string, now int64)
 		errShape := &model.RunErrorShape{Code: "cancelled", Message: "Run was cancelled"}
 
 		markCancel := func(r *model.RunRecord) {
+			if r.ActiveParkID != nil && *r.ActiveParkID != "" {
+				clearParkIDs = append(clearParkIDs, *r.ActiveParkID)
+				r.ActiveParkID = nil
+				r.ParkKind = ""
+			}
 			r.Status = model.RunStatusCancelled
 			r.EndedAt = &now
 			r.Error = errShape
@@ -596,6 +608,9 @@ func (s *Store) CancelRun(ctx context.Context, agentID, runID string, now int64)
 	for _, rk := range removedRunnableKeys {
 		_ = s.blobs.Delete(ctx, rk)
 	}
+	for _, pid := range clearParkIDs {
+		_ = s.ClearParkedWait(ctx, agentID, pid, false)
+	}
 	if targetRun != nil {
 		return targetRun, nil
 	}
@@ -606,11 +621,17 @@ func (s *Store) AbortRuns(ctx context.Context, agentID string, keepQueued, super
 	var cancelled []string
 	var cancelledDocs []runStorageDoc
 	var removeRunnables []string
+	var clearParkIDs []string
 
 	_, err := casJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID), nil, func(h *agentHead) error {
 		errShape := &model.RunErrorShape{Code: "aborted", Message: "Run was aborted"}
 		abortOne := func(d runStorageDoc) {
 			r := d.toModel()
+			if r.ActiveParkID != nil && *r.ActiveParkID != "" {
+				clearParkIDs = append(clearParkIDs, *r.ActiveParkID)
+				r.ActiveParkID = nil
+				r.ParkKind = ""
+			}
 			r.Status = model.RunStatusCancelled
 			r.EndedAt = &now
 			r.Error = errShape
@@ -660,6 +681,9 @@ func (s *Store) AbortRuns(ctx context.Context, agentID string, keepQueued, super
 	}
 	for _, rk := range removeRunnables {
 		_ = s.blobs.Delete(ctx, rk)
+	}
+	for _, pid := range clearParkIDs {
+		_ = s.ClearParkedWait(ctx, agentID, pid, false)
 	}
 	return cancelled, nil
 }
@@ -901,6 +925,11 @@ func (s *Store) ClaimRunnableRuns(ctx context.Context, limit int, now int64) ([]
 			continue
 		}
 		if run.Status == model.RunStatusRunning {
+			if run.ActiveParkID != nil && *run.ActiveParkID != "" {
+				if w, wErr := s.GetParkedWait(ctx, q.AgentID, *run.ActiveParkID); wErr == nil && (w.State == "parked" || w.State == "pending") {
+					continue
+				}
+			}
 			lease, _, lErr := getJSON[model.AgentLease](ctx, s.blobs, agentLeaseKey(q.AgentID))
 			if errors.Is(lErr, store.ErrObjectNotFound) || (lErr == nil && lease.ExpiresAt <= now) {
 				out = append(out, store.RunnableRun{RunID: run.ID, AgentID: q.AgentID, Status: run.Status})
