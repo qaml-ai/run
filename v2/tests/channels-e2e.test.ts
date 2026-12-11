@@ -28,6 +28,11 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
   /** While set, Slack's users.info waits for it (the name lookup an inbound turn makes first); `seen` fires on arrival. */
   let usersInfoGate: { release: Promise<void>; seen: () => void } | undefined;
   let draftCalls = 0;
+  const groupStreamChat = "-300";
+  const groupStreamCalls = (method: "sendMessage" | "editMessageText") =>
+    calls.filter(call => call.path === `tg:${method}` && String(call.body.chat_id) === groupStreamChat);
+  const groupHasPartialEdit = () =>
+    groupStreamCalls("editMessageText").some(call => !String(call.body.text).includes("Part five."));
   let messageId = 100;
   let slackTs = 1700000100;
   let slackAuthScopes: string = SLACK_BOT_SCOPES.join(",");
@@ -60,20 +65,38 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     // ---- the model provider (Responses API), slow when asked to stream ----
     if (path.startsWith("/azure")) {
       const text = JSON.stringify(body.input ?? "");
+      const groupStream = text.includes("GROUP_STREAM");
       const slow = text.includes("SLOW_STREAM");
       // The agent choosing silence, slowly enough that its first half ("[qu") reaches the channel as progress.
       const quiet = text.includes("QUIET_PLEASE");
       // A reply that starts like "[quiet]" and turns into a normal one: what was held back must still all show.
       const fakeout = text.includes("QUIET_FAKEOUT");
-      const deltas = slow ? ["Part one. ", "Part two. ", "Part three. ", "Part four. ", "Part five."]
+      const deltas = groupStream ? [] : slow ? ["Part one. ", "Part two. ", "Part three. ", "Part four. ", "Part five."]
         : quiet ? ["[qu", "iet]"] : fakeout ? ["[qu", "ite a reply]"] : text.includes("QUIET_FAST") ? ["[quiet]"] : ["reply ok"];
       res.writeHead(200, { "content-type": "text/event-stream" });
       const write = (event: Record<string, unknown>) => res.write(`event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`);
       write({ type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] } });
-      for (const delta of deltas) {
+      const pushDelta = (delta: string) =>
         write({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta });
-        if (slow) await new Promise(resolve => setTimeout(resolve, 900));
-        if (quiet || fakeout) await new Promise(resolve => setTimeout(resolve, 1_500));
+      if (groupStream) {
+        // Progress is coalesced and then throttled again by ChannelDO. Keep the fixture genuinely streaming until
+        // Telegram observes an edit instead of racing finalization against a fixed number of progress windows.
+        // The finite loop means broken progress still fails the assertion, and doesn't leave an open response.
+        for (let part = 1; part <= 12 && !res.destroyed && !groupHasPartialEdit(); part++) {
+          const delta = `Streaming part ${part}. `;
+          deltas.push(delta);
+          pushDelta(delta);
+          await new Promise(resolve => setTimeout(resolve, 1_250));
+        }
+        if (res.destroyed) return;
+        deltas.push("Part five.");
+        pushDelta("Part five.");
+      } else {
+        for (const delta of deltas) {
+          pushDelta(delta);
+          if (slow) await new Promise(resolve => setTimeout(resolve, 900));
+          if (quiet || fakeout) await new Promise(resolve => setTimeout(resolve, 1_500));
+        }
       }
       const full = deltas.join("");
       write({ type: "response.output_item.done", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: full }] } });
@@ -401,12 +424,12 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
         kind: "telegram", credentials: { botToken: TG_TOKEN }, definition: "streamer", access: { mode: "anyone", confirm: true },
       }, auth), 201);
       const secret = tgSecretOf(streamer);
-      await tgUpdate(streamer.id, secret, tgText(-300, 7007, "@camel_test_bot SLOW_STREAM please"));
-      await waitFor("final edit", () => callsOf("tg:editMessageText").some(call => String(call.body.chat_id) === "-300" && String(call.body.text).includes("Part five.")), 30_000);
-      const first = callsOf("tg:sendMessage").filter(call => String(call.body.chat_id) === "-300");
+      await tgUpdate(streamer.id, secret, tgText(Number(groupStreamChat), 7007, "@camel_test_bot GROUP_STREAM please"));
+      await waitFor("final edit", () => groupStreamCalls("editMessageText").some(call => String(call.body.text).includes("Part five.")), 30_000);
+      const first = groupStreamCalls("sendMessage");
       assert.equal(first.length, 1, "one message, then edits");
       assert.ok(!String(first[0]!.body.text).includes("Part five."), "the first post is partial");
-      assert.ok(callsOf("tg:editMessageText").filter(call => String(call.body.chat_id) === "-300").length >= 2);
+      assert.ok(groupHasPartialEdit(), "at least one intermediate edit before the final reply");
       const drafts = draftCalls;
       await tgUpdate(streamer.id, secret, tgText(8008, 8008, "SLOW_STREAM in a DM"));
       await waitFor("final DM reply", () => sentTexts(8008).some(text => text.includes("Part five.")), 30_000);
