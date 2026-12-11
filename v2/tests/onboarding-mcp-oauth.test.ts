@@ -19,7 +19,7 @@ import {
 /** The tools a first session needs. A client that cannot see these cannot onboard. */
 const FIRST_SESSION_TOOLS = [
   "whoami", "list_models", "read_docs", "list_agents", "upsert_agent", "start_agent", "get_agent", "configure_agent",
-  "send_message", "get_run", "get_history", "abort_agent", "list_skills", "list_definitions",
+  "send_message", "create_agent", "run_agent", "get_run", "get_history", "abort_agent", "list_skills", "list_definitions",
 ];
 
 async function register(stack: Stack, client: { client_name: string; redirect_uris: readonly string[] }, origin = ORIGIN) {
@@ -180,7 +180,7 @@ async function firstSession(stack: Stack, token: string, label: string, mcpOrigi
   assert.ok(initMsg.result?.capabilities?.tools, "the server offers tools");
   assert.ok(initMsg.result?.capabilities?.resources, "the server offers resources");
   // The instructions open with the first-time path, so an assistant knows what to do after connecting.
-  assert.match(String(initMsg.result?.instructions ?? ""), /^First time\? Create an agent .*start_agent.*upsert_agent.*send_message/s);
+  assert.match(String(initMsg.result?.instructions ?? ""), /^First time\? Create an agent .*create_agent.*run_agent.*get_run/s);
   const initialized = await mcpPost(stack, token, { jsonrpc: "2.0", method: "notifications/initialized" }, { origin: mcpOrigin, sessionId });
   assert.ok(initialized.status === 202 || initialized.status === 200, `notifications/initialized: ${initialized.status}`);
   await initialized.body?.cancel();
@@ -201,32 +201,53 @@ async function firstSession(stack: Stack, token: string, label: string, mcpOrigi
   for (const tool of tools) assert.equal(tool.inputSchema?.type, "object", `${tool.name} has an object input schema`);
   // OAuth consent covers agents and MCP tools, not billing: get_billing is not offered (it could only answer 403).
   assert.ok(!names.has("get_billing"), `tools/list for ${label} offers get_billing to an OAuth session`);
-  // Creating or updating an agent is not destructive (ChatGPT asks for confirmation on destructive tools).
+  // A create-only call must not overwrite a key. Upsert and config patches can replace settings.
   const annotations = (name: string) => (tools.find((tool) => tool.name === name) as { annotations?: Record<string, unknown> } | undefined)?.annotations;
-  for (const name of ["upsert_agent", "start_agent", "configure_agent", "send_message"]) {
-    assert.equal(annotations(name)?.destructiveHint, false, `${name} is not destructive: ${JSON.stringify(annotations(name))}`);
+  for (const name of ["create_agent", "run_agent", "send_message"]) {
+    assert.equal(annotations(name)?.destructiveHint, false, `${name} does not replace agent settings`);
   }
-  assert.equal(annotations("delete_agent")?.destructiveHint, true, "delete_agent stays destructive");
+  for (const name of ["upsert_agent", "start_agent", "configure_agent", "delete_agent"]) {
+    assert.equal(annotations(name)?.destructiveHint, true, `${name} can replace or delete settings`);
+  }
+  assert.equal(annotations("run_agent")?.openWorldHint, true, "the configured agent can use external tools");
 
   const me = await callTool(stack, token, "whoami", {}, { origin: mcpOrigin });
   assert.match(me.tenantId, /^tnt_/);
   assert.equal(me.defaultModel, "azure/gpt-6-luna");
   assert.equal(me.agentCount, 0, "whoami counts the agents");
-  assert.match(String(me.next_step), /start_agent/, "with no agents, whoami says what to do next");
+  assert.match(String(me.next_step), /create_agent.*run_agent/, "with no agents, whoami says what to do next");
   const before = await callTool(stack, token, "list_agents", {}, { origin: mcpOrigin });
   assert.deepEqual(before.agents, [], "a brand-new account has no agents");
 
   // The first agent: what an assistant does when told "make me an agent". No model: the account default.
   const key = `${label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-first`;
-  const created = await callTool(stack, token, "upsert_agent", { key, instructions: "You are a helpful first agent." }, { origin: mcpOrigin });
+  const opts = { origin: mcpOrigin };
+  const isStore = /chatgpt/i.test(label);
+  const instructions = "You are a helpful first agent.";
+  const created = isStore
+    ? await callTool(stack, token, "create_agent", { key, systemPrompt: instructions }, opts)
+    : await callTool(stack, token, "upsert_agent", { key, instructions }, opts);
   assert.ok(created.id || created.agentId || created.key, JSON.stringify(created));
+  if (isStore) {
+    await assert.rejects(callTool(stack, token, "create_agent", { key, systemPrompt: "Unexpected overwrite" }, opts), /412.*agent_exists/);
+    const unchanged = await callTool(stack, token, "get_agent", { agent: key }, opts);
+    assert.equal(unchanged.instructions, instructions);
+    await assert.rejects(callTool(stack, token, "run_agent", { agent: key, message: "Do not run", allowDisconnected: true }, opts), /400.*allowDisconnected/);
+  }
   const lunaBefore = stack.luna.calls;
-  const ran = await callTool(stack, token, "send_message", { agent: key, message: `hello from ${label}`, wait: true }, { origin: mcpOrigin });
+  const requestId = `onboarding-${key}`;
+  const ran = isStore
+    ? await callTool(stack, token, "run_agent", { agent: key, message: `hello from ${label}`, requestId, wait: 50 }, opts)
+    : await callTool(stack, token, "send_message", { agent: key, message: `hello from ${label}`, wait: true }, opts);
   assert.equal(ran.status, "completed", JSON.stringify(ran));
   assert.match(ran.text, new RegExp(`luna ok: .*hello from ${label}`));
   assert.ok(stack.luna.calls > lunaBefore, "the run called the default model");
   const run = await callTool(stack, token, "get_run", { agent: key, runId: ran.runId }, { origin: mcpOrigin });
   assert.equal(run.status, "completed", JSON.stringify(run));
+  if (isStore) {
+    const legacyLookup = await callTool(stack, token, "get_run", { agent: key, requestId, wait: 50 }, opts);
+    assert.equal(legacyLookup.runId, ran.runId);
+  }
   const after = await callTool(stack, token, "list_agents", {}, { origin: mcpOrigin });
   assert.deepEqual(after.agents.map((a: { key: string }) => a.key), [key]);
   const meAfter = await callTool(stack, token, "whoami", {}, { origin: mcpOrigin });
