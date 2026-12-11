@@ -68,19 +68,19 @@ export function unsupported(what: string, param: string | null = null): OpenAICo
   return new OpenAICompatError(400, "invalid_request_error", `${what}${UNSUPPORTED_SUFFIX}`, UNSUPPORTED_CODE, param);
 }
 
-export function errorBody(status: number, type: OpenAIErrorType, message: string, code: string | null, param: string | null) {
+function errorBody(type: OpenAIErrorType, message: string, code: string | null, param: string | null) {
   return { error: { message, type, code, param } };
 }
 
 export function errorResponse(err: unknown): Response {
   if (err instanceof OpenAICompatError) {
-    return Response.json(errorBody(err.status, err.type, err.message, err.nullCode ? null : (err.code ?? err.type), err.param), { status: err.status });
+    return Response.json(errorBody(err.type, err.message, err.nullCode ? null : (err.code ?? err.type), err.param), { status: err.status });
   }
   // camelRun's own ApiError (status + code), also when it comes back from a TenantDO/AgentDO RPC.
   const api = extractApiError(err);
   if (api && api.status >= 400 && api.status < 600) {
-    return Response.json(errorBody(api.status, typeForStatus(api.status), api.message, api.code, null), { status: api.status });
+    return Response.json(errorBody(typeForStatus(api.status), api.message, api.code, null), { status: api.status });
   }
   console.error({ message: "openai compat: unhandled error", error: err instanceof Error ? err.message : String(err) });
-  return Response.json(errorBody(500, "server_error", "The server had an error while processing your request.", "server_error", null), { status: 500 });
+  return Response.json(errorBody("server_error", "The server had an error while processing your request.", "server_error", null), { status: 500 });
 }

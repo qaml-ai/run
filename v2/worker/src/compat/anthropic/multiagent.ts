@@ -15,20 +15,14 @@
  */
 import { DELEGATE_TOOL_NAMES, delegateHandleId, definitionOfChildKey, type DelegateRoster } from "../../lib/delegate-roster.ts";
 import { invalid, notSupported } from "./errors.ts";
-import { effectiveToolsetConfigs, sessionAgentSnapshot, TOOLSET_TYPE, type Json } from "./mapping.ts";
+import { effectiveToolsetConfigs, isObj, sessionAgentSnapshot, TOOLSET_TYPE, type Json } from "./mapping.ts";
 
 export const MULTIAGENT_TYPE = "multiagent_20261001";
 export const COORDINATOR_TYPE = "coordinator";
 /** Up to 20 roster entries, at most one `self`. */
 export const MAX_ROSTER = 20;
-/** At most 25 child threads per session (Managed Agents' limit; idle ones count until archived). */
-export const MAX_CHILD_THREADS = 25;
 
 const AGENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-
-function isObj(v: unknown): v is Json {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
 
 /** A roster entry as stored before resolution: `{type: "agent", id, version?}` or `{type: "self"}`. */
 function parseEntry(raw: unknown, where: string, allowAdvisor: boolean): Json {
@@ -259,29 +253,43 @@ export interface SessionRosterEntry {
   description: string | null;
 }
 
-/** The session's roster: definitions to create, the camelRun `delegateRoster`, and the note added to the instructions. */
-export function sessionRoster(camelKey: string, coordinator: Json, rostered: Json[]): { entries: SessionRosterEntry[]; roster: DelegateRoster } {
-  const { entries, inline } = rosterOf(coordinator.multiagent as Json | null);
+function buildSessionRoster(
+  camelKey: string,
+  coordinator: Json,
+  rostered: Json[],
+  parsed: { entries: Json[]; inline: boolean },
+  labels: { selfSuffix: string; agentPrefix: string; inlineSuffix: string; where: string },
+): { entries: SessionRosterEntry[]; roster: DelegateRoster } {
   const self = { ...sessionAgentSnapshot({ ...coordinator, multiagent: null }) };
   const out: SessionRosterEntry[] = [];
-  let a = 0;
-  for (const e of entries) {
+  let idx = 0;
+  for (const e of parsed.entries) {
     if (e.type === "self") {
-      out.push({ slug: `${camelKey}_self`, kind: "self", name: String(coordinator.name), agent: self, description: (coordinator.description as string | null) ?? null });
+      out.push({ slug: `${camelKey}${labels.selfSuffix}`, kind: "self", name: String(coordinator.name), agent: self, description: (coordinator.description as string | null) ?? null });
     } else {
       const found = rostered.find((r) => r.id === e.id && r.version === e.version);
-      if (!found) throw invalid(`multiagent: agent '${String(e.id)}' version ${String(e.version)} not found`);
-      out.push({ slug: `${camelKey}_a${a++}`, kind: "agent", name: String(found.name), agent: sessionAgentSnapshot(found), description: (found.description as string | null) ?? null });
+      if (!found) throw invalid(`${labels.where}: agent '${String(e.id)}' version ${String(e.version)} not found`);
+      out.push({ slug: `${camelKey}${labels.agentPrefix}${idx++}`, kind: "agent", name: String(found.name), agent: sessionAgentSnapshot(found), description: (found.description as string | null) ?? null });
     }
   }
-  const inlineEntry: SessionRosterEntry | null = inline
-    ? { slug: `${camelKey}_inline`, kind: "inline", name: String(coordinator.name), agent: { ...self, type: "inline" }, description: null }
+  const inlineEntry: SessionRosterEntry | null = parsed.inline
+    ? { slug: `${camelKey}${labels.inlineSuffix}`, kind: "inline", name: String(coordinator.name), agent: { ...self, type: "inline" }, description: null }
     : null;
   if (inlineEntry) out.push(inlineEntry);
   return {
     entries: out,
     roster: { definitions: out.filter((e) => e.kind !== "inline").map((e) => e.slug), inline: inlineEntry?.slug ?? null },
   };
+}
+
+/** The session's roster: definitions to create, the camelRun `delegateRoster`, and the note added to the instructions. */
+export function sessionRoster(camelKey: string, coordinator: Json, rostered: Json[]): { entries: SessionRosterEntry[]; roster: DelegateRoster } {
+  return buildSessionRoster(camelKey, coordinator, rostered, rosterOf(coordinator.multiagent as Json | null), {
+    selfSuffix: "_self",
+    agentPrefix: "_a",
+    inlineSuffix: "_inline",
+    where: "multiagent",
+  });
 }
 
 /** Appended to the coordinator's instructions: whom it can delegate to, and how. */
@@ -302,27 +310,12 @@ export function rosterNote(entries: SessionRosterEntry[]): string {
 
 /** The session's workflow roster: definitions to create and the camelRun `workflowRoster`. */
 export function sessionWorkflowRoster(camelKey: string, coordinator: Json, rostered: Json[]): { entries: SessionRosterEntry[]; roster: DelegateRoster } {
-  const { entries, inline } = workflowRosterOf(coordinator.multiagent as Json | null);
-  const self = { ...sessionAgentSnapshot({ ...coordinator, multiagent: null }) };
-  const out: SessionRosterEntry[] = [];
-  let w = 0;
-  for (const e of entries) {
-    if (e.type === "self") {
-      out.push({ slug: `${camelKey}_wself`, kind: "self", name: String(coordinator.name), agent: self, description: (coordinator.description as string | null) ?? null });
-    } else {
-      const found = rostered.find((r) => r.id === e.id && r.version === e.version);
-      if (!found) throw invalid(`multiagent.workflows: agent '${String(e.id)}' version ${String(e.version)} not found`);
-      out.push({ slug: `${camelKey}_w${w++}`, kind: "agent", name: String(found.name), agent: sessionAgentSnapshot(found), description: (found.description as string | null) ?? null });
-    }
-  }
-  const inlineEntry: SessionRosterEntry | null = inline
-    ? { slug: `${camelKey}_winline`, kind: "inline", name: String(coordinator.name), agent: { ...self, type: "inline" }, description: null }
-    : null;
-  if (inlineEntry) out.push(inlineEntry);
-  return {
-    entries: out,
-    roster: { definitions: out.filter((e) => e.kind !== "inline").map((e) => e.slug), inline: inlineEntry?.slug ?? null },
-  };
+  return buildSessionRoster(camelKey, coordinator, rostered, workflowRosterOf(coordinator.multiagent as Json | null), {
+    selfSuffix: "_wself",
+    agentPrefix: "_w",
+    inlineSuffix: "_winline",
+    where: "multiagent.workflows",
+  });
 }
 
 /** Appended to the coordinator's instructions when dynamic workflows are enabled. */

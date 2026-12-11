@@ -41,7 +41,7 @@ import { ApiError, type AuthContext, type Env } from "../../types.ts";
 import { emitDeploymentEvent, type DeploymentLifecycleType, type DeploymentRunEventType } from "./deployment-events.ts";
 import { CompatError, invalid, notFound } from "./errors.ts";
 import { NS_FILE } from "./files.ts";
-import { assertManagedModelNotRetired, normalizeMetadata, type Json } from "./mapping.ts";
+import { assertManagedModelNotRetired, isObj, normalizeMetadata, type Json } from "./mapping.ts";
 import { NS_MEMSTORE } from "./memory.ts";
 import { rosterOf } from "./multiagent.ts";
 import { checkInitialOutcomes } from "./outcomes.ts";
@@ -195,7 +195,6 @@ function rejectUnknown(body: Json, allowed: ReadonlySet<string>, where = ""): vo
   for (const k of Object.keys(body)) if (!allowed.has(k)) throw invalid(`Failed to parse request body: unknown field "${where}${k}"`);
 }
 
-const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
 const versionDocId = (agentId: string, version: number) => `${agentId}@${String(version).padStart(8, "0")}`;
 
 /** `agent`: an id (its latest version) or `{ type: "agent", id, version? }`, resolved to a version that exists. */
