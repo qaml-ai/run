@@ -16,28 +16,48 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-const azureAPIVersion = "2023-11-03"
+const (
+	azureAPIVersion = "2023-11-03"
+	azureMarkerCap  = 256
+	azureMarkerTTL  = 5 * time.Minute
+)
 
-// AzureBlobConfig configures an Azure Blob Storage Premium Block Blob ObjectStore (ZRS or LRS).
+// ErrAzureLeaseConflict indicates an Azure Blob native lease conflict/mismatch (409/412 Lease* error code),
+// kept distinct from ETag CAS ErrPreconditionFailed.
+var ErrAzureLeaseConflict = errors.New("azure blob lease conflict")
+
+// AzureBlobConfig configures an Azure Blob Storage Block Blob ObjectStore.
 type AzureBlobConfig struct {
-	Endpoint   string // Optional Azurite/mock or https://<account>.blob.core.windows.net
-	Account    string
-	Key        string // Base64 SharedKey
-	Container  string
-	Redundancy string // "zrs" (default) or "lrs"
-	UseLeases  bool
-	Client     *http.Client
+	Endpoint  string // Optional Azurite/mock or https://<account>.blob.core.windows.net
+	Account   string
+	Key       string // Base64 SharedKey
+	Container string
+	Client    *http.Client
+}
+
+type azureMarkerKey struct {
+	prefix  string
+	lastKey string
+}
+
+type azureMarkerEntry struct {
+	nextMarker string
+	storedAt   time.Time
 }
 
 // AzureBlobObjectStore implements ObjectStore using Azure Blob Storage REST SharedKey auth,
-// conditional ETag writes (`If-None-Match: *` and `If-Match`), and optional native blob leases.
+// conditional ETag writes (`If-None-Match: *` and `If-Match`), and server-side NextMarker continuation.
 type AzureBlobObjectStore struct {
 	cfg      AzureBlobConfig
 	keyBytes []byte
 	client   *http.Client
+
+	markerMu sync.Mutex
+	markers  map[azureMarkerKey]azureMarkerEntry
 }
 
 // NewAzureBlobObjectStore constructs an AzureBlobObjectStore.
@@ -52,9 +72,6 @@ func NewAzureBlobObjectStore(cfg AzureBlobConfig) (*AzureBlobObjectStore, error)
 		cfg.Endpoint = fmt.Sprintf("https://%s.blob.core.windows.net", cfg.Account)
 	}
 	cfg.Endpoint = strings.TrimRight(cfg.Endpoint, "/")
-	if cfg.Redundancy == "" {
-		cfg.Redundancy = "zrs"
-	}
 	rawKey, err := base64.StdEncoding.DecodeString(cfg.Key)
 	if err != nil {
 		return nil, fmt.Errorf("decode azure shared key: %w", err)
@@ -67,12 +84,8 @@ func NewAzureBlobObjectStore(cfg AzureBlobConfig) (*AzureBlobObjectStore, error)
 		cfg:      cfg,
 		keyBytes: rawKey,
 		client:   cli,
+		markers:  make(map[azureMarkerKey]azureMarkerEntry),
 	}, nil
-}
-
-// Redundancy returns the configured storage redundancy ("zrs" or "lrs").
-func (s *AzureBlobObjectStore) Redundancy() string {
-	return s.cfg.Redundancy
 }
 
 func (s *AzureBlobObjectStore) buildBlobURL(key string, query url.Values) (string, error) {
@@ -97,27 +110,14 @@ func (s *AzureBlobObjectStore) buildBlobURL(key string, query url.Values) (strin
 	return base.String(), nil
 }
 
-func (s *AzureBlobObjectStore) signSharedKey(req *http.Request, contentLen int64, contentType, ifMatch, ifNoneMatch string, query url.Values) {
-	dateHeader := time.Now().UTC().Format(http.TimeFormat)
-	req.Header.Set("x-ms-date", dateHeader)
-	req.Header.Set("x-ms-version", azureAPIVersion)
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	if ifMatch != "" {
-		req.Header.Set("If-Match", ifMatch)
-	}
-	if ifNoneMatch != "" {
-		req.Header.Set("If-None-Match", ifNoneMatch)
+func buildAzureStringToSign(req *http.Request, account string, contentLen int64, contentType, ifMatch, ifNoneMatch string, query url.Values) string {
+	// Per Azure Storage SharedKey spec (x-ms-version >= 2015-02-21):
+	// when Content-Length is 0, the Content-Length slot in StringToSign MUST be empty string "".
+	clSign := ""
+	if contentLen > 0 {
+		clSign = strconv.FormatInt(contentLen, 10)
 	}
 
-	var clStr string
-	if contentLen > 0 || req.Method == http.MethodPut || req.Method == http.MethodPost {
-		clStr = strconv.FormatInt(contentLen, 10)
-		req.Header.Set("Content-Length", clStr)
-	}
-
-	// CanonicalizedHeaders (x-ms-* sorted lowercase)
 	var msKeys []string
 	msVals := make(map[string]string)
 	for k, vals := range req.Header {
@@ -136,32 +136,30 @@ func (s *AzureBlobObjectStore) signSharedKey(req *http.Request, contentLen int64
 		ch.WriteByte('\n')
 	}
 
-	// CanonicalizedResource: /account/container[/blob] + sorted query params
-	ep, _ := url.Parse(s.cfg.Endpoint)
-	epPath := strings.TrimRight(ep.Path, "/")
-	resPath := req.URL.EscapedPath()
-	if epPath != "" && strings.HasPrefix(resPath, epPath+"/") {
-		resPath = "/" + s.cfg.Account + strings.TrimPrefix(resPath, epPath)
-	} else if !strings.HasPrefix(resPath, "/"+s.cfg.Account+"/") {
-		resPath = "/" + s.cfg.Account + resPath
+	// CanonicalizedResource: "/" + account + EscapedPath() + sorted lowercased query params.
+	// Works uniformly for virtual-hosted URLs (/account/container/blob) AND Azurite path-style
+	// URLs (/devstoreaccount1/devstoreaccount1/container/blob).
+	escapedPath := req.URL.EscapedPath()
+	if escapedPath == "" {
+		escapedPath = "/"
 	}
-
 	var cr strings.Builder
-	cr.WriteString(resPath)
+	cr.WriteByte('/')
+	cr.WriteString(account)
+	cr.WriteString(escapedPath)
 	if len(query) > 0 {
-		qKeys := make([]string, 0, len(query))
-		for k := range query {
-			qKeys = append(qKeys, strings.ToLower(k))
+		byLower := make(map[string][]string, len(query))
+		for k, vals := range query {
+			lk := strings.ToLower(k)
+			byLower[lk] = append(byLower[lk], vals...)
+		}
+		qKeys := make([]string, 0, len(byLower))
+		for lk := range byLower {
+			qKeys = append(qKeys, lk)
 		}
 		sort.Strings(qKeys)
 		for _, lk := range qKeys {
-			vals := append([]string(nil), query[lk]...)
-			for origK, origVals := range query {
-				if strings.ToLower(origK) == lk {
-					vals = origVals
-					break
-				}
-			}
+			vals := append([]string(nil), byLower[lk]...)
 			sort.Strings(vals)
 			cr.WriteByte('\n')
 			cr.WriteString(lk)
@@ -170,14 +168,14 @@ func (s *AzureBlobObjectStore) signSharedKey(req *http.Request, contentLen int64
 		}
 	}
 
-	stringToSign := strings.Join([]string{
+	return strings.Join([]string{
 		req.Method,
 		"", // Content-Encoding
 		"", // Content-Language
-		clStr,
+		clSign,
 		"", // Content-MD5
 		contentType,
-		"", // Date
+		"", // Date (x-ms-date used)
 		"", // If-Modified-Since
 		ifMatch,
 		ifNoneMatch,
@@ -186,7 +184,27 @@ func (s *AzureBlobObjectStore) signSharedKey(req *http.Request, contentLen int64
 		strings.TrimSuffix(ch.String(), "\n"),
 		cr.String(),
 	}, "\n")
+}
 
+func (s *AzureBlobObjectStore) signSharedKey(req *http.Request, contentLen int64, contentType, ifMatch, ifNoneMatch string, query url.Values) {
+	dateHeader := time.Now().UTC().Format(http.TimeFormat)
+	req.Header.Set("x-ms-date", dateHeader)
+	req.Header.Set("x-ms-version", azureAPIVersion)
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if ifMatch != "" {
+		req.Header.Set("If-Match", ifMatch)
+	}
+	if ifNoneMatch != "" {
+		req.Header.Set("If-None-Match", ifNoneMatch)
+	}
+	if contentLen > 0 || req.Method == http.MethodPut || req.Method == http.MethodPost {
+		req.ContentLength = contentLen
+		req.Header.Set("Content-Length", strconv.FormatInt(contentLen, 10))
+	}
+
+	stringToSign := buildAzureStringToSign(req, s.cfg.Account, contentLen, contentType, ifMatch, ifNoneMatch, query)
 	mac := hmac.New(sha256.New, s.keyBytes)
 	_, _ = mac.Write([]byte(stringToSign))
 	sig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
@@ -195,6 +213,9 @@ func (s *AzureBlobObjectStore) signSharedKey(req *http.Request, contentLen int64
 
 func (s *AzureBlobObjectStore) doRequest(ctx context.Context, method, key string, query url.Values, body []byte, contentType, ifMatch, ifNoneMatch string, extra map[string]string) (*http.Response, error) {
 	for attempt := 0; attempt < 5; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		rawURL, err := s.buildBlobURL(key, query)
 		if err != nil {
 			return nil, err
@@ -219,17 +240,40 @@ func (s *AzureBlobObjectStore) doRequest(ctx context.Context, method, key string
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			_ = resp.Body.Close()
+			if attempt == 4 {
+				return nil, fmt.Errorf("azure blob %s %s: status %d after retries", method, key, resp.StatusCode)
+			}
 			backoff := time.Duration(10*(1<<attempt)+rand.Intn(15)) * time.Millisecond
+			timer := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return nil, ctx.Err()
-			case <-time.After(backoff):
+			case <-timer.C:
 			}
 			continue
 		}
 		return resp, nil
 	}
 	return nil, errors.New("azure blob request exceeded retry budget")
+}
+
+type azureErrorXML struct {
+	Code    string `xml:"Code"`
+	Message string `xml:"Message"`
+}
+
+func parseAzureErrorCode(resp *http.Response, body []byte) string {
+	if code := strings.TrimSpace(resp.Header.Get("x-ms-error-code")); code != "" {
+		return code
+	}
+	if len(body) > 0 {
+		var parsed azureErrorXML
+		if xml.Unmarshal(body, &parsed) == nil && parsed.Code != "" {
+			return strings.TrimSpace(parsed.Code)
+		}
+	}
+	return ""
 }
 
 func (s *AzureBlobObjectStore) Put(ctx context.Context, key string, data []byte, contentType string) (ObjectMeta, error) {
@@ -252,19 +296,38 @@ func (s *AzureBlobObjectStore) putCond(ctx context.Context, key string, data []b
 		return ObjectMeta{}, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusConflict ||
-		(ifMatch != "" && resp.StatusCode == http.StatusNotFound) {
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return ObjectMeta{
+			Key:         key,
+			Size:        int64(len(data)),
+			ETag:        resp.Header.Get("ETag"),
+			ContentType: contentType,
+		}, nil
+	}
+
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	code := parseAzureErrorCode(resp, errBody)
+
+	switch resp.StatusCode {
+	case http.StatusPreconditionFailed:
+		if strings.HasPrefix(code, "Lease") {
+			return ObjectMeta{}, fmt.Errorf("%w: %s", ErrAzureLeaseConflict, code)
+		}
 		return ObjectMeta{}, ErrPreconditionFailed
+	case http.StatusConflict:
+		if strings.HasPrefix(code, "Lease") {
+			return ObjectMeta{}, fmt.Errorf("%w: %s", ErrAzureLeaseConflict, code)
+		}
+		if ifNoneMatch == "*" && code == "BlobAlreadyExists" {
+			return ObjectMeta{}, ErrPreconditionFailed
+		}
+		return ObjectMeta{}, fmt.Errorf("azure PUT %s: status 409 (%s)", key, code)
+	case http.StatusNotFound:
+		if ifMatch != "" {
+			return ObjectMeta{}, ErrPreconditionFailed
+		}
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ObjectMeta{}, fmt.Errorf("azure PUT %s: status %d", key, resp.StatusCode)
-	}
-	return ObjectMeta{
-		Key:         key,
-		Size:        int64(len(data)),
-		ETag:        resp.Header.Get("ETag"),
-		ContentType: contentType,
-	}, nil
+	return ObjectMeta{}, fmt.Errorf("azure PUT %s: status %d (%s)", key, resp.StatusCode, code)
 }
 
 func (s *AzureBlobObjectStore) Get(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
@@ -368,9 +431,63 @@ type azureEnumerationResults struct {
 	NextMarker string `xml:"NextMarker"`
 }
 
+func (s *AzureBlobObjectStore) lookupListMarker(prefix, startAfter string) (string, bool) {
+	if startAfter == "" {
+		return "", false
+	}
+	s.markerMu.Lock()
+	defer s.markerMu.Unlock()
+	ent, ok := s.markers[azureMarkerKey{prefix: prefix, lastKey: startAfter}]
+	if !ok {
+		return "", false
+	}
+	if time.Since(ent.storedAt) > azureMarkerTTL {
+		delete(s.markers, azureMarkerKey{prefix: prefix, lastKey: startAfter})
+		return "", false
+	}
+	return ent.nextMarker, true
+}
+
+func (s *AzureBlobObjectStore) evictListMarker(prefix, startAfter string) {
+	if startAfter == "" {
+		return
+	}
+	s.markerMu.Lock()
+	delete(s.markers, azureMarkerKey{prefix: prefix, lastKey: startAfter})
+	s.markerMu.Unlock()
+}
+
+func (s *AzureBlobObjectStore) saveListMarker(prefix, lastKey, nextMarker string) {
+	if lastKey == "" || nextMarker == "" {
+		return
+	}
+	s.markerMu.Lock()
+	defer s.markerMu.Unlock()
+	if len(s.markers) >= azureMarkerCap {
+		now := time.Now()
+		for k, v := range s.markers {
+			if now.Sub(v.storedAt) > azureMarkerTTL {
+				delete(s.markers, k)
+			}
+		}
+		if len(s.markers) >= azureMarkerCap {
+			for k := range s.markers {
+				delete(s.markers, k)
+				break
+			}
+		}
+	}
+	s.markers[azureMarkerKey{prefix: prefix, lastKey: lastKey}] = azureMarkerEntry{
+		nextMarker: nextMarker,
+		storedAt:   time.Now(),
+	}
+}
+
 func (s *AzureBlobObjectStore) List(ctx context.Context, prefix, startAfter string, limit int) ([]ObjectMeta, error) {
 	var out []ObjectMeta
-	marker := ""
+	marker, usingCachedMarker := s.lookupListMarker(prefix, startAfter)
+	passedStartAfter := startAfter == "" || usingCachedMarker
+
 	for {
 		q := url.Values{}
 		q.Set("restype", "container")
@@ -381,7 +498,7 @@ func (s *AzureBlobObjectStore) List(ctx context.Context, prefix, startAfter stri
 		if marker != "" {
 			q.Set("marker", marker)
 		}
-		if limit > 0 && startAfter == "" {
+		if limit > 0 && passedStartAfter {
 			rem := limit - len(out)
 			if rem <= 0 {
 				break
@@ -390,6 +507,8 @@ func (s *AzureBlobObjectStore) List(ctx context.Context, prefix, startAfter stri
 				rem = 5000
 			}
 			q.Set("maxresults", strconv.Itoa(rem))
+		} else {
+			q.Set("maxresults", "5000")
 		}
 
 		resp, err := s.doRequest(ctx, http.MethodGet, "", q, nil, "", "", "", nil)
@@ -401,17 +520,31 @@ func (s *AzureBlobObjectStore) List(ctx context.Context, prefix, startAfter stri
 		if rErr != nil {
 			return nil, rErr
 		}
+		if resp.StatusCode == http.StatusBadRequest && usingCachedMarker {
+			s.evictListMarker(prefix, startAfter)
+			marker = ""
+			usingCachedMarker = false
+			passedStartAfter = startAfter == ""
+			out = nil
+			continue
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return nil, fmt.Errorf("azure LIST prefix=%q: status %d", prefix, resp.StatusCode)
 		}
+		usingCachedMarker = false
 		var parsed azureEnumerationResults
 		if err := xml.Unmarshal(raw, &parsed); err != nil {
 			return nil, fmt.Errorf("azure LIST decode XML: %w", err)
 		}
-		for _, b := range parsed.Blobs.Blob {
+		blobs := parsed.Blobs.Blob
+		if !passedStartAfter && len(blobs) > 0 && blobs[len(blobs)-1].Name >= startAfter {
+			passedStartAfter = true
+		}
+		for i, b := range blobs {
 			if startAfter != "" && b.Name <= startAfter {
 				continue
 			}
+			passedStartAfter = true
 			out = append(out, ObjectMeta{
 				Key:         b.Name,
 				Size:        b.Properties.ContentLength,
@@ -419,6 +552,9 @@ func (s *AzureBlobObjectStore) List(ctx context.Context, prefix, startAfter stri
 				ContentType: b.Properties.ContentType,
 			})
 			if limit > 0 && len(out) >= limit {
+				if i == len(blobs)-1 && parsed.NextMarker != "" {
+					s.saveListMarker(prefix, out[len(out)-1].Key, parsed.NextMarker)
+				}
 				return out, nil
 			}
 		}
@@ -447,13 +583,15 @@ func (s *AzureBlobObjectStore) AcquireBlobLease(ctx context.Context, key, propos
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return resp.Header.Get("x-ms-lease-id"), nil
+	}
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	code := parseAzureErrorCode(resp, errBody)
 	if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusPreconditionFailed {
-		return "", ErrPreconditionFailed
+		return "", fmt.Errorf("%w: %s", ErrAzureLeaseConflict, code)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("azure acquire lease %s: status %d", key, resp.StatusCode)
-	}
-	return resp.Header.Get("x-ms-lease-id"), nil
+	return "", fmt.Errorf("azure acquire lease %s: status %d (%s)", key, resp.StatusCode, code)
 }
 
 // RenewBlobLease renews an active Azure native blob lease.
@@ -468,13 +606,15 @@ func (s *AzureBlobObjectStore) RenewBlobLease(ctx context.Context, key, leaseID 
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	code := parseAzureErrorCode(resp, errBody)
 	if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusPreconditionFailed {
-		return ErrPreconditionFailed
+		return fmt.Errorf("%w: %s", ErrAzureLeaseConflict, code)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("azure renew lease %s: status %d", key, resp.StatusCode)
-	}
-	return nil
+	return fmt.Errorf("azure renew lease %s: status %d (%s)", key, resp.StatusCode, code)
 }
 
 // ReleaseBlobLease releases an active Azure native blob lease.
@@ -492,8 +632,13 @@ func (s *AzureBlobObjectStore) ReleaseBlobLease(ctx context.Context, key, leaseI
 	if resp.StatusCode == http.StatusNotFound {
 		return nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("azure release lease %s: status %d", key, resp.StatusCode)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
 	}
-	return nil
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	code := parseAzureErrorCode(resp, errBody)
+	if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusPreconditionFailed {
+		return fmt.Errorf("%w: %s", ErrAzureLeaseConflict, code)
+	}
+	return fmt.Errorf("azure release lease %s: status %d (%s)", key, resp.StatusCode, code)
 }

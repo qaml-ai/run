@@ -1,6 +1,5 @@
-// Package fleet implements celld-inspired pure-Go fleet durability (local fsync peer WAL,
-// LTX-style epoch recovery) and HMAC-signed peer owner routing with S3 replay fallback,
-// using zero external services beyond the S3-compatible ObjectStore and HTTP between nodes.
+// Package fleet implements HMAC-signed peer owner routing with S3 SSE replay fallback,
+// using zero external coordination beyond the bucket ObjectStore and HTTP between nodes.
 package fleet
 
 import (
@@ -19,7 +18,10 @@ import (
 )
 
 const (
+	MinFleetSecretLen = 32
+
 	HeaderPeerNode      = "X-CamelRun-Peer-Node"
+	HeaderPeerTarget    = "X-CamelRun-Peer-Target"
 	HeaderPeerTimestamp = "X-CamelRun-Peer-Timestamp"
 	HeaderPeerNonce     = "X-CamelRun-Peer-Nonce"
 	HeaderPeerBodyHash  = "X-CamelRun-Peer-Body-Sha256"
@@ -29,11 +31,13 @@ const (
 )
 
 var (
-	ErrMissingPeerAuth  = errors.New("missing peer HMAC authentication headers")
-	ErrBadPeerSignature = errors.New("invalid peer HMAC signature")
-	ErrPeerBodyMismatch = errors.New("peer request body SHA-256 mismatch")
-	ErrPeerClockSkew    = errors.New("peer request timestamp outside allowed clock skew")
-	ErrPeerReplay       = errors.New("peer request nonce replay detected")
+	ErrMissingPeerAuth    = errors.New("missing peer HMAC authentication headers")
+	ErrWeakPeerSecret     = errors.New("peer HMAC secret must be at least 32 bytes")
+	ErrPeerTargetMismatch = errors.New("peer request target node mismatch")
+	ErrBadPeerSignature   = errors.New("invalid peer HMAC signature")
+	ErrPeerBodyMismatch   = errors.New("peer request body SHA-256 mismatch")
+	ErrPeerClockSkew      = errors.New("peer request timestamp outside allowed clock skew")
+	ErrPeerReplay         = errors.New("peer request nonce replay detected")
 )
 
 // ReplayGuard prevents reuse of (nodeID, nonce) pairs within the configured clock skew window.
@@ -85,7 +89,7 @@ func randomNonce() string {
 	return hex.EncodeToString(b[:])
 }
 
-func canonicalPeerString(method, requestURI, bodySHA, tsStr, nonce, nodeID string) string {
+func canonicalPeerString(method, requestURI, bodySHA, tsStr, nonce, nodeID, targetNodeID string) string {
 	return strings.Join([]string{
 		strings.ToUpper(method),
 		requestURI,
@@ -93,6 +97,7 @@ func canonicalPeerString(method, requestURI, bodySHA, tsStr, nonce, nodeID strin
 		tsStr,
 		nonce,
 		nodeID,
+		targetNodeID,
 	}, "\n")
 }
 
@@ -108,36 +113,45 @@ func BodySHA256(body []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// SignRequest attaches HMAC peer authentication headers binding method, path+query, body SHA-256, timestamp, and nonce.
-// Secrets and signatures are never logged.
-func SignRequest(req *http.Request, body []byte, nodeID, secret string, now time.Time) {
+// SignRequest attaches HMAC peer authentication headers binding method, path+query, body SHA-256,
+// timestamp, nonce, sender nodeID, and targetNodeID. Secrets and signatures are never logged.
+func SignRequest(req *http.Request, body []byte, nodeID, targetNodeID, secret string, now time.Time) {
 	tsStr := strconv.FormatInt(now.UnixMilli(), 10)
 	nonce := randomNonce()
 	bodyHash := BodySHA256(body)
 	uri := req.URL.RequestURI()
-	canon := canonicalPeerString(req.Method, uri, bodyHash, tsStr, nonce, nodeID)
+	canon := canonicalPeerString(req.Method, uri, bodyHash, tsStr, nonce, nodeID, targetNodeID)
 	sig := computeHMAC(secret, canon)
 
 	req.Header.Set(HeaderPeerNode, nodeID)
+	req.Header.Set(HeaderPeerTarget, targetNodeID)
 	req.Header.Set(HeaderPeerTimestamp, tsStr)
 	req.Header.Set(HeaderPeerNonce, nonce)
 	req.Header.Set(HeaderPeerBodyHash, bodyHash)
 	req.Header.Set(HeaderPeerSignature, sig)
 }
 
-// VerifyRequest authenticates an inbound signed peer request against secret, clock skew, and ReplayGuard.
-func VerifyRequest(r *http.Request, body []byte, secret string, skew time.Duration, guard *ReplayGuard, now time.Time) (string, error) {
+// VerifyRequest authenticates an inbound signed peer request against expectedTargetNodeID, secret (>=32 bytes),
+// clock skew, and ReplayGuard.
+func VerifyRequest(r *http.Request, body []byte, expectedTargetNodeID, secret string, skew time.Duration, guard *ReplayGuard, now time.Time) (string, error) {
 	if secret == "" {
 		return "", ErrMissingPeerAuth
 	}
+	if len(secret) < MinFleetSecretLen {
+		return "", ErrWeakPeerSecret
+	}
 	nodeID := strings.TrimSpace(r.Header.Get(HeaderPeerNode))
+	targetID := strings.TrimSpace(r.Header.Get(HeaderPeerTarget))
 	tsStr := strings.TrimSpace(r.Header.Get(HeaderPeerTimestamp))
 	nonce := strings.TrimSpace(r.Header.Get(HeaderPeerNonce))
 	bodyHash := strings.TrimSpace(r.Header.Get(HeaderPeerBodyHash))
 	gotSig := strings.TrimSpace(r.Header.Get(HeaderPeerSignature))
 
-	if nodeID == "" || tsStr == "" || nonce == "" || bodyHash == "" || gotSig == "" {
+	if nodeID == "" || targetID == "" || tsStr == "" || nonce == "" || bodyHash == "" || gotSig == "" {
 		return "", ErrMissingPeerAuth
+	}
+	if expectedTargetNodeID != "" && targetID != expectedTargetNodeID {
+		return "", ErrPeerTargetMismatch
 	}
 	tsMs, err := strconv.ParseInt(tsStr, 10, 64)
 	if err != nil {
@@ -149,7 +163,7 @@ func VerifyRequest(r *http.Request, body []byte, secret string, skew time.Durati
 	}
 
 	uri := r.URL.RequestURI()
-	canon := canonicalPeerString(r.Method, uri, actualBodyHash, tsStr, nonce, nodeID)
+	canon := canonicalPeerString(r.Method, uri, actualBodyHash, tsStr, nonce, nodeID, targetID)
 	wantSig := computeHMAC(secret, canon)
 	if !hmac.Equal([]byte(strings.ToLower(gotSig)), []byte(wantSig)) {
 		return "", ErrBadPeerSignature

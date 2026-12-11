@@ -31,14 +31,14 @@ type Issue struct {
 
 // ValidateOptions carries optional start parameters validated alongside code.
 type ValidateOptions struct {
-	Code           string          `json:"code"`
-	Name           string          `json:"name,omitempty"`
-	Description    *string         `json:"description,omitempty"`
-	Phases         []PhaseSpec     `json:"phases,omitempty"`
-	TimeoutSeconds *int            `json:"timeoutSeconds,omitempty"`
-	MaxChildren    *int            `json:"maxChildren,omitempty"`
-	IdempotencyKey string          `json:"idempotencyKey,omitempty"`
-	BudgetUSD      *float64        `json:"budgetUsd,omitempty"`
+	Code           string      `json:"code"`
+	Name           string      `json:"name,omitempty"`
+	Description    *string     `json:"description,omitempty"`
+	Phases         []PhaseSpec `json:"phases,omitempty"`
+	TimeoutSeconds *int        `json:"timeoutSeconds,omitempty"`
+	MaxChildren    *int        `json:"maxChildren,omitempty"`
+	IdempotencyKey string      `json:"idempotencyKey,omitempty"`
+	BudgetUSD      *float64    `json:"budgetUsd,omitempty"`
 }
 
 // PhaseSpec declares an optional workflow phase on start/validate.

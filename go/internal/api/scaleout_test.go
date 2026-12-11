@@ -69,6 +69,7 @@ func TestScaleOutWorkerProcess(t *testing.T) {
 		OpenRouterPricesURL:     modelURL + "/models",
 		OpenRouterGenerationURL: modelURL + "/generation",
 		SandboxDriver:           "fake",
+		AllowDevFakeSandbox:     true,
 		SandboxDir:              t.TempDir(),
 		AllowMockModels:         true,
 		AllowLoopbackURLs:       true,

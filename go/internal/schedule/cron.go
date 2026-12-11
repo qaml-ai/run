@@ -258,7 +258,7 @@ func NextCronDue(expr string, afterMs int64, timeZone string) (int64, error) {
 		}
 		if !parsed.hours.values[cur.Hour()] {
 			// Step 1 hour forward aligned to top of hour.
-			cur = time.UnixMilli((cur.UnixMilli()/3_600_000+1)*3_600_000).In(loc)
+			cur = time.UnixMilli((cur.UnixMilli()/3_600_000 + 1) * 3_600_000).In(loc)
 			continue
 		}
 		if parsed.minutes.values[cur.Minute()] && cur.UnixMilli() > afterMs {

@@ -53,22 +53,23 @@ func makeEngineStack(t *testing.T, dir string, issuer string, llmCli llm.Client)
 		issuer = "http://127.0.0.1:8080/v2"
 	}
 	cfg := config.Config{
-		StoreBackend:       "fs",
-		StoreFSRoot:        dir,
-		ToolIdentityIssuer: issuer,
-		AllowDevVault:      true,
-		AllowLoopbackURLs:  true,
-		AllowMockModels:    true,
-		DefaultModel:       "openrouter/openai/gpt-6-luna",
-		LeaseTTL:           500 * time.Millisecond,
-		LeaseRenewInterval: 150 * time.Millisecond,
-		WorkerPollInterval: 20 * time.Millisecond,
+		StoreBackend:        "fs",
+		StoreFSRoot:         dir,
+		ToolIdentityIssuer:  issuer,
+		AllowDevVault:       true,
+		AllowLoopbackURLs:   true,
+		AllowMockModels:     true,
+		AllowDevFakeSandbox: true,
+		DefaultModel:        "openrouter/openai/gpt-6-luna",
+		LeaseTTL:            500 * time.Millisecond,
+		LeaseRenewInterval:  150 * time.Millisecond,
+		WorkerPollInterval:  20 * time.Millisecond,
 	}
 	signer, err := crypto.NewToolSigner(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sb, _ := sandbox.NewFakeDriver(dir + "/ws")
+	sb, _ := sandbox.NewFakeDriver(dir+"/ws", true)
 	mcpCli := mcpclient.New(true, signer)
 	mcpCli.MinPollIntervalMs = 20
 

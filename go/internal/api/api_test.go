@@ -42,20 +42,21 @@ func setupTestServer(t *testing.T, modelURL string) *testEnv {
 	st := s3store.New(fsObj)
 
 	cfg := config.Config{
-		StoreBackend:       "fs",
-		StoreFSRoot:        storeDir,
-		AdminSecret:        "adm_test_secret",
-		AllowDevVault:      true,
-		DefaultModel:       "azure/gpt-6-luna",
-		OpenRouterAPIKey:   "or-platform-test",
-		OpenRouterBaseURL:  modelURL,
-		SandboxDriver:      "fake",
-		AllowMockModels:    true,
-		AllowLoopbackURLs:  true,
-		LeaseTTL:           5 * time.Second,
-		LeaseRenewInterval: time.Second,
-		WorkerPollInterval: 20 * time.Millisecond,
-		CommitSHA:          "abc123test",
+		StoreBackend:        "fs",
+		StoreFSRoot:         storeDir,
+		AdminSecret:         "adm_test_secret",
+		AllowDevVault:       true,
+		DefaultModel:        "azure/gpt-6-luna",
+		OpenRouterAPIKey:    "or-platform-test",
+		OpenRouterBaseURL:   modelURL,
+		SandboxDriver:       "fake",
+		AllowDevFakeSandbox: true,
+		AllowMockModels:     true,
+		AllowLoopbackURLs:   true,
+		LeaseTTL:            5 * time.Second,
+		LeaseRenewInterval:  time.Second,
+		WorkerPollInterval:  20 * time.Millisecond,
+		CommitSHA:           "abc123test",
 	}
 	vault, _ := crypto.NewVaultKeys("", "", "current", true)
 	blobs := store.NewMemObjectStore()

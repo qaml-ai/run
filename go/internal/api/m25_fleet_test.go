@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,14 +29,13 @@ import (
 	"github.com/qaml-ai/run/go/internal/events"
 	"github.com/qaml-ai/run/go/internal/fleet"
 	"github.com/qaml-ai/run/go/internal/llm"
-	"github.com/qaml-ai/run/go/internal/model"
 	"github.com/qaml-ai/run/go/internal/store"
 	"github.com/qaml-ai/run/go/internal/store/s3store"
 )
 
-const testFleetSecret = "m25-fleet-secret-never-logged"
+const testFleetSecret = "m25-fleet-secret-at-least-32-bytes!"
 
-// TestM25WorkerProcess is the subprocess entry point for M2.5 real multi-process fleet & routing tests.
+// TestM25WorkerProcess is the subprocess entry point for real multi-process owner routing tests.
 func TestM25WorkerProcess(t *testing.T) {
 	if os.Getenv("CAMELRUN_M25_HELPER") != "1" {
 		return
@@ -44,8 +44,6 @@ func TestM25WorkerProcess(t *testing.T) {
 	modelURL := os.Getenv("CAMELRUN_M25_MODEL_URL")
 	addrFile := os.Getenv("CAMELRUN_M25_ADDR_FILE")
 	workerID := os.Getenv("CAMELRUN_M25_WORKER_ID")
-	walDir := os.Getenv("CAMELRUN_M25_WAL_DIR")
-	durMode := os.Getenv("CAMELRUN_M25_DURABILITY")
 	workerEn := os.Getenv("CAMELRUN_M25_WORKER_ENABLED") != "0"
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -67,6 +65,7 @@ func TestM25WorkerProcess(t *testing.T) {
 		ToolIdentityIssuer:           "http://camelrun-m25.local/v2",
 		DefaultModel:                 "azure/gpt-6-luna",
 		SandboxDriver:                "fake",
+		AllowDevFakeSandbox:          true,
 		AllowLoopbackURLs:            true,
 		AllowMockModels:              true,
 		OpenRouterAPIKey:             "sk-or-test",
@@ -78,12 +77,8 @@ func TestM25WorkerProcess(t *testing.T) {
 		LeaseRenewInterval:           150 * time.Millisecond,
 		WorkerPollInterval:           25 * time.Millisecond,
 		WorkflowSleepParkThresholdMs: 5000,
-		DurabilityMode:               durMode,
 		FleetSecret:                  testFleetSecret,
 		PeerAdvertiseURL:             baseURL,
-		FleetZone:                    os.Getenv("CAMELRUN_M25_ZONE"),
-		FleetDataDir:                 walDir,
-		FleetReplicationFactor:       1,
 		FleetNodeTTL:                 8 * time.Second,
 		FleetHeartbeatInterval:       100 * time.Millisecond,
 		FleetClockSkew:               30 * time.Second,
@@ -95,23 +90,10 @@ func TestM25WorkerProcess(t *testing.T) {
 		t.Fatalf("vault: %v", err)
 	}
 	s3Client := store.NewS3ObjectStore(cfg.S3Endpoint, cfg.S3Bucket, cfg.S3Region, cfg.S3AccessKey, cfg.S3SecretKey)
-	if os.Getenv("CAMELRUN_M25_NODE_TAG") != "" {
-		s3Client.Client = &http.Client{
-			Timeout: 30 * time.Second,
-			Transport: &tagHeaderTransport{
-				base: http.DefaultTransport,
-				key:  "X-CamelRun-Test-Node",
-				val:  workerID,
-			},
-		}
-	}
 	st := s3store.New(s3Client)
 	fleetMgr, err := fleet.NewManager(cfg, s3Client, workerID)
 	if err != nil {
 		t.Fatalf("fleet manager: %v", err)
-	}
-	if fleetMgr.Replicator.Enabled() {
-		st.SetFleetHooks(fleetMgr.Replicator)
 	}
 
 	broker := events.NewBroker()
@@ -146,19 +128,7 @@ func TestM25WorkerProcess(t *testing.T) {
 	fleetMgr.Close()
 }
 
-type tagHeaderTransport struct {
-	base http.RoundTripper
-	key  string
-	val  string
-}
-
-func (t *tagHeaderTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	clone := r.Clone(r.Context())
-	clone.Header.Set(t.key, t.val)
-	return t.base.RoundTrip(clone)
-}
-
-func spawnM25Worker(t *testing.T, s3URL, modelURL, walDir, workerID, zone, durMode string, workerEnabled bool) (*exec.Cmd, string) {
+func spawnM25Worker(t *testing.T, s3URL, modelURL, workerID string, workerEnabled bool) (*exec.Cmd, string) {
 	t.Helper()
 	addrFile := filepath.Join(t.TempDir(), workerID+".addr")
 	enabledStr := "1"
@@ -171,12 +141,8 @@ func spawnM25Worker(t *testing.T, s3URL, modelURL, walDir, workerID, zone, durMo
 		"CAMELRUN_M25_S3_URL="+s3URL,
 		"CAMELRUN_M25_MODEL_URL="+modelURL,
 		"CAMELRUN_M25_ADDR_FILE="+addrFile,
-		"CAMELRUN_M25_WAL_DIR="+walDir,
 		"CAMELRUN_M25_WORKER_ID="+workerID,
-		"CAMELRUN_M25_ZONE="+zone,
-		"CAMELRUN_M25_DURABILITY="+durMode,
 		"CAMELRUN_M25_WORKER_ENABLED="+enabledStr,
-		"CAMELRUN_M25_NODE_TAG=1",
 	)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -201,39 +167,17 @@ func spawnM25Worker(t *testing.T, s3URL, modelURL, walDir, workerID, zone, durMo
 	return nil, ""
 }
 
-// controlledS3Server wraps MemObjectStore over S3 HTTP with optional per-node upload blocking for M2.5 crash tests.
+// controlledS3Server wraps MemObjectStore over S3 HTTP for multi-process routing tests.
 type controlledS3Server struct {
 	mem *store.MemObjectStore
 	srv *httptest.Server
-
-	mu            sync.Mutex
-	holdNode      string
-	holdJournal   bool
-	heldCh        chan struct{}
-	blockedNodes  map[string]bool
-	seenSegKeys   []string
-	heldUploadHit chan string
 }
 
 func newControlledS3Server() *controlledS3Server {
 	s := &controlledS3Server{
-		mem:           store.NewMemObjectStore(),
-		blockedNodes:  map[string]bool{},
-		heldUploadHit: make(chan string, 32),
+		mem: store.NewMemObjectStore(),
 	}
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		node := r.Header.Get("X-CamelRun-Test-Node")
-		s.mu.Lock()
-		isBlocked := s.blockedNodes[node]
-		holdNode := s.holdNode
-		holdJournal := s.holdJournal
-		heldCh := s.heldCh
-		s.mu.Unlock()
-		if isBlocked {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-
 		if r.URL.Query().Get("list-type") == "2" {
 			prefix := r.URL.Query().Get("prefix")
 			startAfter := r.URL.Query().Get("start-after")
@@ -254,32 +198,11 @@ func newControlledS3Server() *controlledS3Server {
 		key := strings.TrimPrefix(r.URL.Path, "/camelrun-m25/")
 		if r.Method == http.MethodPut {
 			body, _ := io.ReadAll(r.Body)
-			if holdJournal && (holdNode == "" || node == holdNode) &&
-				(strings.Contains(key, "/journal/e") || (strings.HasSuffix(key, "/head.json") && strings.Contains(string(body), `"entrySeq":2`))) {
-				select {
-				case s.heldUploadHit <- key:
-				default:
-				}
-				if heldCh != nil {
-					select {
-					case <-heldCh:
-					case <-r.Context().Done():
-						w.WriteHeader(http.StatusServiceUnavailable)
-						return
-					}
-				}
-			}
-
 			if r.Header.Get("If-None-Match") == "*" {
 				meta, err := s.mem.PutIfNotExists(r.Context(), key, body, r.Header.Get("Content-Type"))
 				if errors.Is(err, store.ErrPreconditionFailed) {
 					w.WriteHeader(http.StatusPreconditionFailed)
 					return
-				}
-				if strings.Contains(key, "/journal/") {
-					s.mu.Lock()
-					s.seenSegKeys = append(s.seenSegKeys, key)
-					s.mu.Unlock()
 				}
 				w.Header().Set("ETag", meta.ETag)
 				w.WriteHeader(http.StatusOK)
@@ -328,451 +251,6 @@ func newControlledS3Server() *controlledS3Server {
 	return s
 }
 
-func (s *controlledS3Server) setHold(hold bool, node string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if hold {
-		s.holdJournal = true
-		s.holdNode = node
-		s.heldCh = make(chan struct{})
-	} else {
-		s.holdJournal = false
-		if s.heldCh != nil {
-			close(s.heldCh)
-			s.heldCh = nil
-		}
-	}
-}
-
-func TestM25FleetKillOwnerAfterPeerAckBeforeBucketUpload(t *testing.T) {
-	s3Mock := newControlledS3Server()
-	defer s3Mock.srv.Close()
-	defer s3Mock.setHold(false, "")
-
-	var toolCalls atomic.Int64
-	toolStartedCh := make(chan struct{}, 2)
-	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		toolCalls.Add(1)
-		select {
-		case toolStartedCh <- struct{}{}:
-		default:
-		}
-		// Pause briefly while running so parent process reliably SIGKILLs owner before Turn 2!
-		time.Sleep(250 * time.Millisecond)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
-	}))
-	defer hookSrv.Close()
-
-	modelSrv := llm.NewFakeHTTPModelServer(func(_ int, body map[string]any, w http.ResponseWriter, fl http.Flusher) {
-		rawMsgs, _ := body["messages"].([]any)
-		last := rawMsgs[len(rawMsgs)-1].(map[string]any)
-		role, _ := last["role"].(string)
-		if role == "tool" {
-			llm.WriteSSEChunk(w, fl, map[string]any{
-				"id":      crypto.RandomID("gen_m25_2", 6),
-				"choices": []map[string]any{{"finish_reason": "stop", "delta": map[string]any{"content": "recovered-after-peer-ack"}}},
-				"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.01},
-			})
-			llm.WriteSSEDone(w, fl)
-			return
-		}
-		llm.WriteSSEChunk(w, fl, map[string]any{
-			"id": crypto.RandomID("gen_m25_1", 6),
-			"choices": []map[string]any{{
-				"finish_reason": "tool_calls",
-				"delta": map[string]any{
-					"tool_calls": []map[string]any{{
-						"index": 0,
-						"id":    "tc_m25_safe",
-						"type":  "function",
-						"function": map[string]any{
-							"name":      "safe_tool",
-							"arguments": `{"step":1}`,
-						},
-					}},
-				},
-			}},
-			"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.01},
-		})
-		llm.WriteSSEDone(w, fl)
-	})
-	defer modelSrv.Close()
-
-	walBase := t.TempDir()
-	// Start Peer 2 & Peer 3 first with WorkerEnabled=false so Owner 1 deterministically holds epoch 1,
-	// peers fsync its journal writes, and then Peer 2/3 can take over when Owner 1 is SIGKILLed!
-	_, _ = spawnM25Worker(t, s3Mock.srv.URL, modelSrv.Server.URL, filepath.Join(walBase, "peer2"), "m25-p2", "az-2", "fleet", false)
-	_, urlP3 := spawnM25Worker(t, s3Mock.srv.URL, modelSrv.Server.URL, filepath.Join(walBase, "peer3"), "m25-p3", "az-3", "fleet", false)
-
-	// Wait until peer registrations are visible in bucket before starting Owner 1.
-	stInspect := s3store.New(s3Mock.mem)
-	deadlineReg := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadlineReg) {
-		items, _ := s3Mock.mem.List(context.Background(), "fleet/nodes/", "", 10)
-		if len(items) >= 2 {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-
-	cmd1, url1 := spawnM25Worker(t, s3Mock.srv.URL, modelSrv.Server.URL, filepath.Join(walBase, "owner1"), "m25-w1", "az-1", "fleet", true)
-
-	_, tenRes := httpJSON(t, http.MethodPost, url1+"/v2/admin/tenants", "adm_m25", nil, map[string]any{
-		"name": "M25 Fleet Tenant", "initialCreditsUsd": 10.0, "concurrencyLimit": 4,
-	})
-	tenID := tenRes["tenantId"].(string)
-	apiKey := tenRes["apiKey"].(string)
-
-	_, agRes := httpJSON(t, http.MethodPut, url1+"/v2/agents/m25-peer-ack", apiKey, nil, map[string]any{
-		"model": "openrouter/openai/gpt-6-luna",
-		"tools": []map[string]any{{"name": "safe_tool", "url": hookSrv.URL, "async": false, "mutating": false}},
-	})
-	agentID := agRes["id"].(string)
-
-	// Hold bucket uploads for EntrySeq==2 / journal/e from owner1 so ONLY peer fsync ack makes Turn 1 durable!
-	s3Mock.setHold(true, "m25-w1")
-
-	_, runRes := httpJSON(t, http.MethodPost, url1+"/v2/agents/m25-peer-ack/runs", apiKey, nil, map[string]any{
-		"prompt": "do peer acked write", "wait": false,
-	})
-	runID := runRes["id"].(string)
-
-	// Wait until Turn 1 was peer-acked & safe_tool began executing (proving CommitModelTurnFenced succeeded WITHOUT bucket!).
-	select {
-	case <-toolStartedCh:
-	case <-time.After(6 * time.Second):
-		t.Fatal("timed out waiting for Turn 1 peer-acked write to start tool")
-	}
-
-	// Verify bucket DOES NOT yet have EntrySeq >= 2 (async upload held at gate!),
-	// AND verify owner1 (forwarded by Peer 3!) DOES report EntrySeq=2 in history!
-	_, histViaPeer3 := httpJSON(t, http.MethodGet, urlP3+"/v2/agents/m25-peer-ack/history", apiKey, nil, nil)
-	_ = histViaPeer3
-	entriesBucketBefore, _ := stInspect.ListAgentEntries(context.Background(), agentID)
-	if len(entriesBucketBefore) >= 2 {
-		t.Fatalf("expected bucket NOT to have Turn 1 entry yet while gate held, got %d", len(entriesBucketBefore))
-	}
-
-	// SIGKILL Owner 1 RIGHT NOW while bucket still lacks Turn 1!
-	if err := cmd1.Process.Signal(syscall.SIGKILL); err != nil {
-		t.Fatalf("sigkill owner1: %v", err)
-	}
-	_, _ = cmd1.Process.Wait()
-
-	// Release bucket hold so replacement worker m25-r4 can take over & upload recovered peer WAL!
-	s3Mock.setHold(false, "")
-	_, url4 := spawnM25Worker(t, s3Mock.srv.URL, modelSrv.Server.URL, filepath.Join(walBase, "rec4"), "m25-r4", "az-4", "fleet", true)
-
-	// Wait for run completion on replacement worker
-	finDeadline := time.Now().Add(12 * time.Second)
-	for time.Now().Before(finDeadline) {
-		_, rr := httpJSON(t, http.MethodGet, url4+"/v2/agents/m25-peer-ack/runs/"+runID, apiKey, nil, nil)
-		if rr["status"] == "completed" {
-			break
-		}
-		if rr["status"] == "failed" {
-			t.Fatalf("run failed after fleet takeover: %+v", rr)
-		}
-		time.Sleep(40 * time.Millisecond)
-	}
-	_, rr := httpJSON(t, http.MethodGet, url4+"/v2/agents/m25-peer-ack/runs/"+runID, apiKey, nil, nil)
-	if rr["status"] != "completed" || rr["text"] != "recovered-after-peer-ack" {
-		t.Fatalf("unexpected run state after takeover: %+v", rr)
-	}
-
-	// Assert Turn 1 EntryUser+EntryAssistant (`e0000000001/`) survived via peer WAL takeover and m25-r4 flushed async bucket upload!
-	var entriesAfter []model.AgentEntry
-	var err error
-	entDeadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(entDeadline) {
-		entriesAfter, err = stInspect.ListAgentEntries(context.Background(), agentID)
-		if err == nil && len(entriesAfter) >= 4 {
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	if err != nil || len(entriesAfter) < 4 {
-		s3Mock.mu.Lock()
-		segsCopy := append([]string(nil), s3Mock.seenSegKeys...)
-		s3Mock.mu.Unlock()
-		t.Fatalf("expected full journal recovered (user+assistant+tool+assistant), got (%d, %v): entries=%+v segs=%v toolCalls=%d",
-			len(entriesAfter), err, entriesAfter, segsCopy, toolCalls.Load())
-	}
-	if toolCalls.Load() != 1 {
-		t.Fatalf("expected zero duplicate tool calls after crash (toolCalls=1), got %d", toolCalls.Load())
-	}
-	s3Mock.mu.Lock()
-	var sawEpoch1, sawEpoch2 bool
-	for _, k := range s3Mock.seenSegKeys {
-		if strings.Contains(k, "/journal/e0000000001/") {
-			sawEpoch1 = true
-		}
-		if strings.Contains(k, "/journal/e0000000002/") {
-			sawEpoch2 = true
-		}
-	}
-	s3Mock.mu.Unlock()
-	if !sawEpoch1 || !sawEpoch2 {
-		t.Fatalf("expected LTX epoch-prefixed segments across takeover (e1=%v e2=%v)", sawEpoch1, sawEpoch2)
-	}
-
-	// Exact once billing despite crash!
-	billDeadline := time.Now().Add(6 * time.Second)
-	for time.Now().Before(billDeadline) {
-		ten, tErr := stInspect.GetTenant(context.Background(), tenID)
-		outs, _ := s3Mock.mem.List(context.Background(), "outbox/settlements/", "", 10)
-		if tErr == nil && len(outs) == 0 && model.RoundUSD(10.0-ten.BalanceUSD) == 0.02 {
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	ten, _ := stInspect.GetTenant(context.Background(), tenID)
-	if model.RoundUSD(10.0-ten.BalanceUSD) != 0.02 {
-		t.Fatalf("expected exact $0.02 billed after takeover, got balance=%v", ten.BalanceUSD)
-	}
-}
-
-func TestM25FleetNetworkPartition(t *testing.T) {
-	ctx := context.Background()
-	mem := store.NewMemObjectStore()
-
-	// Controllable bucket wrapper (simulate Owner<->Bucket partition)
-	var blockBucketOwner atomic.Bool
-	bucketSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Block") == "1" && blockBucketOwner.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		key := strings.TrimPrefix(r.URL.Path, "/bkt/")
-		if r.URL.Query().Get("list-type") == "2" {
-			items, _ := mem.List(r.Context(), r.URL.Query().Get("prefix"), r.URL.Query().Get("start-after"), 100)
-			w.Header().Set("Content-Type", "application/xml")
-			_, _ = fmt.Fprint(w, `<ListBucketResult><IsTruncated>false</IsTruncated>`)
-			for _, it := range items {
-				_, _ = fmt.Fprintf(w, `<Contents><Key>%s</Key><Size>%d</Size><ETag>%s</ETag></Contents>`, it.Key, it.Size, it.ETag)
-			}
-			_, _ = fmt.Fprint(w, `</ListBucketResult>`)
-			return
-		}
-		switch r.Method {
-		case http.MethodPut:
-			b, _ := io.ReadAll(r.Body)
-			var meta store.ObjectMeta
-			var err error
-			if r.Header.Get("If-None-Match") == "*" {
-				meta, err = mem.PutIfNotExists(r.Context(), key, b, "application/json")
-			} else if et := r.Header.Get("If-Match"); et != "" {
-				meta, err = mem.PutIfMatch(r.Context(), key, et, b, "application/json")
-			} else {
-				meta, err = mem.Put(r.Context(), key, b, "application/json")
-			}
-			if errors.Is(err, store.ErrPreconditionFailed) {
-				w.WriteHeader(http.StatusPreconditionFailed)
-				return
-			}
-			w.Header().Set("ETag", meta.ETag)
-			w.WriteHeader(http.StatusOK)
-		case http.MethodGet:
-			b, meta, err := mem.Get(r.Context(), key)
-			if errors.Is(err, store.ErrObjectNotFound) {
-				w.WriteHeader(http.StatusNotFound)
-				return
-			}
-			w.Header().Set("ETag", meta.ETag)
-			_, _ = w.Write(b)
-		case http.MethodHead:
-			meta, err := mem.Head(r.Context(), key)
-			if errors.Is(err, store.ErrObjectNotFound) {
-				w.WriteHeader(http.StatusNotFound)
-				return
-			}
-			w.Header().Set("ETag", meta.ETag)
-			w.WriteHeader(http.StatusOK)
-		case http.MethodDelete:
-			_ = mem.Delete(r.Context(), key)
-			w.WriteHeader(http.StatusNoContent)
-		}
-	}))
-	defer bucketSrv.Close()
-
-	// Controllable peer HTTP server B
-	var blockPeer atomic.Bool
-	walB, _ := fleet.NewWALStore(filepath.Join(t.TempDir(), "walB"))
-	peerCfgB := config.Config{
-		DurabilityMode:   "fleet",
-		FleetSecret:      testFleetSecret,
-		FleetClockSkew:   30 * time.Second,
-		FleetDataDir:     filepath.Join(t.TempDir(), "walB"),
-	}
-	repB := fleet.NewReplicator(peerCfgB, mem, walB, fleet.NewRegistry(mem, "node-b", "", "az2", 5*time.Second, time.Second))
-	peerSrvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if blockPeer.Load() {
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		switch r.URL.Path {
-		case "/internal/fleet/replicate":
-			repB.HandleReplicate(w, r)
-		case "/internal/fleet/wal":
-			repB.HandleGetWAL(w, r)
-		case "/internal/fleet/ack-uploaded":
-			repB.HandleAckUploaded(w, r)
-		}
-	}))
-	defer peerSrvB.Close()
-
-	// Owner A uses S3ObjectStore pointing at bucketSrv (with controllable X-Block)
-	s3A := store.NewS3ObjectStore(bucketSrv.URL, "bkt", "us-east-1", "ak", "sk")
-	s3A.Client = &http.Client{Timeout: 2 * time.Second, Transport: &tagHeaderTransport{base: http.DefaultTransport, key: "X-Block", val: "1"}}
-	cfgA := config.Config{
-		DurabilityMode:         "fleet",
-		FleetSecret:            testFleetSecret,
-		PeerAdvertiseURL:       "http://127.0.0.1:19991",
-		FleetZone:              "az1",
-		FleetDataDir:           filepath.Join(t.TempDir(), "walA"),
-		FleetReplicationFactor: 1,
-		FleetNodeTTL:           10 * time.Second,
-		FleetHeartbeatInterval: 2 * time.Second,
-		FleetClockSkew:         30 * time.Second,
-	}
-	mgrA, err := fleet.NewManager(cfgA, s3A, "node-a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	regB := fleet.NewRegistry(mem, "node-b", peerSrvB.URL, "az2", 30*time.Second, time.Second)
-	_ = regB.RegisterOnce(ctx)
-	mgrA.Start(ctx)
-	defer mgrA.Close()
-
-	stA := s3store.New(s3A, s3store.Options{Fleet: mgrA.Replicator})
-	now := time.Now().UnixMilli()
-	_, _, _ = stA.UpsertAgent(ctx, store.UpsertAgentParams{
-		Config: model.AgentConfig{ID: "ag_part", TenantID: "t_part", Key: "part-ag", Model: "mock/fast", TokenHash: "h1", CreatedAt: now, UpdatedAt: now},
-	})
-	leaseA, err := stA.AcquireAgentLease(ctx, "ag_part", "node-a", 10*time.Second, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Subcase (a): Owner <-> Peer partitioned, Bucket open -> fallback to bucket CAS succeeds!
-	blockPeer.Store(true)
-	if _, err := stA.AppendEntryFenced(ctx, leaseA, model.AgentEntry{Kind: model.EntryUser, Role: "user", Content: model.StoredMessageContent{Text: "subcase-a"}, CreatedAt: now + 1}); err != nil {
-		t.Fatalf("subcase (a) bucket fallback failed: %v", err)
-	}
-	if mgrA.Replicator.Stats().BucketFallbacks == 0 {
-		t.Fatal("expected BucketFallbacks > 0 in subcase (a)")
-	}
-
-	// Subcase (b): Owner <-> Bucket partitioned, Peer open -> commit succeeds via peer ack & takeover recovers it!
-	blockPeer.Store(false)
-	blockBucketOwner.Store(true)
-	if _, err := stA.AppendEntryFenced(ctx, leaseA, model.AgentEntry{Kind: model.EntryUser, Role: "user", Content: model.StoredMessageContent{Text: "subcase-b-peer-only"}, CreatedAt: now + 2}); err != nil {
-		t.Fatalf("subcase (b) peer ack failed: %v", err)
-	}
-
-	// Subcase (c): Owner isolated from BOTH Peers & Bucket -> commit MUST FAIL (never acks un-durable write)!
-	blockPeer.Store(true)
-	if _, err := stA.AppendEntryFenced(ctx, leaseA, model.AgentEntry{Kind: model.EntryUser, Role: "user", Content: model.StoredMessageContent{Text: "subcase-c-isolated"}, CreatedAt: now + 3}); err == nil {
-		t.Fatal("expected commit failure when partitioned from BOTH peers and bucket")
-	}
-
-	// Heal Peer B & takeover from Node B directly against mem bucket -> verifies "subcase-b-peer-only" recovered and "subcase-c-isolated" absent!
-	blockPeer.Store(false)
-	blockBucketOwner.Store(false)
-	mgrB, _ := fleet.NewManager(peerCfgB, mem, "node-b")
-	mgrB.Start(ctx)
-	defer mgrB.Close()
-	stB := s3store.New(mem, s3store.Options{Fleet: mgrB.Replicator})
-	if _, err := stB.AcquireAgentLease(ctx, "ag_part", "node-b", 10*time.Second, now+20_000); err != nil {
-		t.Fatalf("node-b takeover: %v", err)
-	}
-	entries, err := stB.ListAgentEntries(ctx, "ag_part")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var sawA, sawB, sawC bool
-	for _, e := range entries {
-		switch e.Content.Text {
-		case "subcase-a":
-			sawA = true
-		case "subcase-b-peer-only":
-			sawB = true
-		case "subcase-c-isolated":
-			sawC = true
-		}
-	}
-	if !sawA || !sawB || sawC {
-		t.Fatalf("partition recovery mismatch: sawA=%v sawB=%v sawC=%v", sawA, sawB, sawC)
-	}
-}
-
-func TestM25FleetStaleOwnerCannotAckOrOverwrite(t *testing.T) {
-	ctx := context.Background()
-	mem := store.NewMemObjectStore()
-	walPeer, _ := fleet.NewWALStore(filepath.Join(t.TempDir(), "walPeer"))
-	cfgPeer := config.Config{DurabilityMode: "fleet", FleetSecret: testFleetSecret, FleetClockSkew: 30 * time.Second}
-	repPeer := fleet.NewReplicator(cfgPeer, mem, walPeer, fleet.NewRegistry(mem, "peer", "", "az3", 10*time.Second, time.Second))
-	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/internal/fleet/replicate":
-			repPeer.HandleReplicate(w, r)
-		case "/internal/fleet/wal":
-			repPeer.HandleGetWAL(w, r)
-		case "/internal/fleet/ack-uploaded":
-			repPeer.HandleAckUploaded(w, r)
-		}
-	}))
-	defer peerSrv.Close()
-	_ = fleet.NewRegistry(mem, "peer", peerSrv.URL, "az3", 30*time.Second, time.Second).RegisterOnce(ctx)
-
-	mgrA, _ := fleet.NewManager(config.Config{DurabilityMode: "fleet", FleetSecret: testFleetSecret, FleetDataDir: filepath.Join(t.TempDir(), "walA"), FleetReplicationFactor: 1, FleetClockSkew: 30 * time.Second}, mem, "node-a")
-	mgrB, _ := fleet.NewManager(config.Config{DurabilityMode: "fleet", FleetSecret: testFleetSecret, FleetDataDir: filepath.Join(t.TempDir(), "walB"), FleetReplicationFactor: 1, FleetClockSkew: 30 * time.Second}, mem, "node-b")
-	mgrA.Start(ctx)
-	mgrB.Start(ctx)
-	defer mgrA.Close()
-	defer mgrB.Close()
-
-	stA := s3store.New(mem, s3store.Options{Fleet: mgrA.Replicator})
-	stB := s3store.New(mem, s3store.Options{Fleet: mgrB.Replicator})
-	now := time.Now().UnixMilli()
-	_, _, _ = stA.UpsertAgent(ctx, store.UpsertAgentParams{
-		Config: model.AgentConfig{ID: "ag_stale", TenantID: "t_s", Key: "stale-ag", Model: "mock/fast", TokenHash: "h1", CreatedAt: now, UpdatedAt: now},
-	})
-
-	leaseA, err := stA.AcquireAgentLease(ctx, "ag_stale", "node-a", 1*time.Second, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := stA.AppendEntryFenced(ctx, leaseA, model.AgentEntry{Kind: model.EntryUser, Role: "user", Content: model.StoredMessageContent{Text: "valid-a"}, CreatedAt: now + 1}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Node B takes over (epoch 2 -> fences peer at epoch 2 AND stamps head.json FenceEpoch=2).
-	leaseB, err := stB.AcquireAgentLease(ctx, "ag_stale", "node-b", 5*time.Second, now+2000)
-	if err != nil || leaseB.Epoch != 2 {
-		t.Fatalf("Node B AcquireAgentLease = (%+v, %v)", leaseB, err)
-	}
-	if _, err := stB.AppendEntryFenced(ctx, leaseB, model.AgentEntry{Kind: model.EntryAssistant, Role: "assistant", Content: model.StoredMessageContent{Text: "owner-b-committed"}, CreatedAt: now + 2001}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Stale Owner A tries to write with epoch 1 -> MUST fail with ErrLeaseLost and NOT corrupt Node B's state!
-	if _, err := stA.AppendEntryFenced(ctx, leaseA, model.AgentEntry{Kind: model.EntryUser, Role: "user", Content: model.StoredMessageContent{Text: "stale-a-overwrite"}, CreatedAt: now + 2002}); !errors.Is(err, store.ErrLeaseLost) {
-		t.Fatalf("expected ErrLeaseLost on stale Owner A commit, got %v", err)
-	}
-
-	entries, _ := stB.ListAgentEntries(ctx, "ag_stale")
-	for _, e := range entries {
-		if e.Content.Text == "stale-a-overwrite" {
-			t.Fatal("stale Owner A overwrite leaked into committed history")
-		}
-	}
-	if len(entries) != 2 || entries[1].Content.Text != "owner-b-committed" {
-		t.Fatalf("unexpected history after stale attempt: %+v", entries)
-	}
-}
-
 func TestM25OwnerRoutingAndSSEProxyFallback(t *testing.T) {
 	s3Mock := newControlledS3Server()
 	defer s3Mock.srv.Close()
@@ -809,10 +287,9 @@ func TestM25OwnerRoutingAndSSEProxyFallback(t *testing.T) {
 	})
 	defer modelSrv.Close()
 
-	walBase := t.TempDir()
 	// W1 runs the agent; W2 is ingress/routing-only (WorkerEnabled=false) so W1 owns epoch 1!
-	cmd1, url1 := spawnM25Worker(t, s3Mock.srv.URL, modelSrv.Server.URL, filepath.Join(walBase, "w1"), "rt-w1", "az-1", "bucket", true)
-	_, url2 := spawnM25Worker(t, s3Mock.srv.URL, modelSrv.Server.URL, filepath.Join(walBase, "w2"), "rt-w2", "az-2", "bucket", false)
+	cmd1, url1 := spawnM25Worker(t, s3Mock.srv.URL, modelSrv.Server.URL, "rt-w1", true)
+	_, url2 := spawnM25Worker(t, s3Mock.srv.URL, modelSrv.Server.URL, "rt-w2", false)
 
 	// Wait for both node registrations
 	deadline := time.Now().Add(4 * time.Second)
@@ -847,11 +324,7 @@ func TestM25OwnerRoutingAndSSEProxyFallback(t *testing.T) {
 	apiKey := tenRes["apiKey"].(string)
 	httpJSON(t, http.MethodPut, url1+"/v2/agents/route-ag", apiKey, nil, map[string]any{"model": "openrouter/openai/gpt-6-luna"})
 
-	// Connect SSE directly to non-owner W2 while sending run start to W2 -> should forward cleanly AND stream live!
-	sseReq, _ := http.NewRequest(http.MethodGet, url2+"/v2/agents/route-ag/events?follow=true", nil)
-	sseReq.Header.Set("Authorization", "Bearer "+apiKey)
-	sseReq.Header.Set("Accept", "text/event-stream")
-
+	// Send run start to non-owner W2 -> should forward cleanly to owner W1!
 	_, runRes := httpJSON(t, http.MethodPost, url2+"/v2/agents/route-ag/runs", apiKey, nil, map[string]any{
 		"prompt": "stream routed", "wait": false,
 	})
@@ -868,7 +341,6 @@ func TestM25OwnerRoutingAndSSEProxyFallback(t *testing.T) {
 	sseRunReq, _ := http.NewRequest(http.MethodGet, url2+"/v2/agents/route-ag/events?runId="+url.QueryEscape(runID), nil)
 	sseRunReq.Header.Set("Authorization", "Bearer "+apiKey)
 	sseRunReq.Header.Set("Accept", "text/event-stream")
-	_ = sseReq
 	sseResp, err := (&http.Client{Timeout: 0}).Do(sseRunReq)
 	if err != nil {
 		t.Fatalf("GET SSE via W2: %v", err)
@@ -908,7 +380,7 @@ func TestM25OwnerRoutingAndSSEProxyFallback(t *testing.T) {
 	closeHold.Do(func() { close(holdStream) })
 	_ = cmd1.Process.Signal(syscall.SIGKILL)
 	_, _ = cmd1.Process.Wait()
-	_, _ = spawnM25Worker(t, s3Mock.srv.URL, modelSrv.Server.URL, filepath.Join(walBase, "w3"), "rt-w3", "az-3", "bucket", true)
+	_, _ = spawnM25Worker(t, s3Mock.srv.URL, modelSrv.Server.URL, "rt-w3", true)
 
 	sawCompleted := false
 	finDeadline := time.After(12 * time.Second)
@@ -927,127 +399,383 @@ func TestM25OwnerRoutingAndSSEProxyFallback(t *testing.T) {
 	}
 }
 
-func TestM25TieredAsyncZoneLossBillingReconciles(t *testing.T) {
-	hot := store.NewCountingObjectStore(store.NewMemObjectStore())
-	cold := store.NewCountingObjectStore(store.NewMemObjectStore())
-	tiered := store.NewTieredObjectStore(store.TieredConfig{
-		Hot:             hot,
-		Cold:            cold,
-		Mode:            store.PromoteAsync,
-		PromoteInterval: 500 * time.Millisecond,
-		BillingSync:     true,
+type routingTestNode struct {
+	srv      *api.Server
+	st       *s3store.Store
+	fleetMgr *fleet.Manager
+	url      string
+}
+
+func newRoutingTestNode(t *testing.T, mem *store.MemObjectStore, modelURL, nodeID string, workerEnabled bool) *routingTestNode {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	baseURL := "http://" + ln.Addr().String()
+	cfg := config.Config{
+		StoreBackend:                 "s3",
+		BlobBackend:                  "mem",
+		AdminSecret:                  "adm_m25",
+		AllowDevVault:                true,
+		ToolIdentityIssuer:           "http://camelrun-m25.local/v2",
+		DefaultModel:                 "azure/gpt-6-luna",
+		SandboxDriver:                "fake",
+		AllowDevFakeSandbox:          true,
+		AllowLoopbackURLs:            true,
+		AllowMockModels:              true,
+		OpenRouterAPIKey:             "sk-or-test",
+		OpenRouterBaseURL:            modelURL,
+		OpenRouterPricesURL:          modelURL + "/models",
+		WorkerEnabled:                workerEnabled,
+		WorkerID:                     nodeID,
+		LeaseTTL:                     2 * time.Second,
+		LeaseRenewInterval:           500 * time.Millisecond,
+		WorkerPollInterval:           25 * time.Millisecond,
+		WorkflowSleepParkThresholdMs: 5000,
+		FleetSecret:                  testFleetSecret,
+		PeerAdvertiseURL:             baseURL,
+		FleetNodeTTL:                 10 * time.Second,
+		FleetHeartbeatInterval:       200 * time.Millisecond,
+		FleetClockSkew:               30 * time.Second,
+		OwnerRoutingEnabled:          true,
+	}
+	vault, err := crypto.NewVaultKeys("", "", "", true)
+	if err != nil {
+		t.Fatalf("vault: %v", err)
+	}
+	st := s3store.New(mem)
+	fleetMgr, err := fleet.NewManager(cfg, mem, nodeID)
+	if err != nil {
+		t.Fatalf("fleetMgr %s: %v", nodeID, err)
+	}
+	broker := events.NewBroker()
+	tools := engine.NewRegistry(true)
+	llmCli := &llm.RouterClient{Cfg: cfg, Store: st, Vault: vault}
+	eng := &engine.Engine{Store: st, LLM: llmCli, Tools: tools, Broker: broker, Cfg: cfg}
+	runner := engine.NewRunner(eng, cfg.WorkerID, cfg.WorkerPollInterval)
+	srv, err := api.NewServer(cfg, st, mem, vault, llmCli, tools, broker, eng, runner)
+	if err != nil {
+		t.Fatalf("NewServer %s: %v", nodeID, err)
+	}
+	srv.Fleet = fleetMgr
+
+	ctx, cancel := context.WithCancel(context.Background())
+	fleetMgr.Start(ctx)
+	if cfg.WorkerEnabled {
+		runner.Start(ctx)
+	}
+	httpSrv := &http.Server{Handler: srv.Handler()}
+	go func() { _ = httpSrv.Serve(ln) }()
+
+	t.Cleanup(func() {
+		cancel()
+		srv.Shutdown()
+		_ = httpSrv.Close()
+		runner.WaitShutdown()
+		fleetMgr.Close()
 	})
-	// Flush initial setup then pause async promotion so journal tail stays ONLY in Hot Express before zone loss!
-	st1 := s3store.New(tiered)
-	ctx := context.Background()
-	vault, _ := crypto.NewVaultKeys("", "", "", true)
+	return &routingTestNode{srv: srv, st: st, fleetMgr: fleetMgr, url: baseURL}
+}
+
+func registerPeerNodeInStore(t *testing.T, mem *store.MemObjectStore, nodeID, peerURL string) {
+	t.Helper()
+	now := time.Now().UnixMilli()
+	b, _ := json.Marshal(fleet.NodeRecord{
+		NodeID:    nodeID,
+		URL:       peerURL,
+		UpdatedAt: now,
+		ExpiresAt: now + 30_000,
+	})
+	if _, err := mem.Put(context.Background(), "fleet/nodes/"+nodeID+".json", b, "application/json"); err != nil {
+		t.Fatalf("put peer node %s: %v", nodeID, err)
+	}
+}
+
+func assertAPIErrorResponse(t *testing.T, stCode int, body map[string]any, wantStatus int, wantCode string) {
+	t.Helper()
+	if stCode != wantStatus {
+		t.Fatalf("expected status %d, got %d body=%+v", wantStatus, stCode, body)
+	}
+	errObj, _ := body["error"].(map[string]any)
+	if gotCode, _ := errObj["code"].(string); gotCode != wantCode {
+		t.Fatalf("expected error.code=%q, got %q body=%+v", wantCode, gotCode, body)
+	}
+}
+
+func TestOwnerRoutingForwardTimeoutDoesNotDuplicateRun(t *testing.T) {
+	mem := store.NewMemObjectStore()
 	modelSrv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, fl http.Flusher) {
 		llm.WriteSSEChunk(w, fl, map[string]any{
-			"id":      crypto.RandomID("gen_tier", 6),
-			"choices": []map[string]any{{"finish_reason": "stop", "delta": map[string]any{"content": "ok-tiered"}}},
-			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.03},
+			"id":      "gen_ok",
+			"choices": []map[string]any{{"finish_reason": "stop", "delta": map[string]any{"content": "ok"}}},
+			"usage":   map[string]any{"prompt_tokens": 5, "completion_tokens": 5, "cost": 0.01},
 		})
 		llm.WriteSSEDone(w, fl)
 	})
 	defer modelSrv.Close()
 
-	cfg := config.Config{
-		AdminSecret:   "adm_t",
-		AllowDevVault: true,
-		DefaultModel:  "azure/gpt-6-luna",
-		SandboxDriver: "fake",
-		AllowLoopbackURLs: true,
-		AllowMockModels:   true,
-		OpenRouterAPIKey:  "sk-or-test",
-		OpenRouterBaseURL: modelSrv.Server.URL,
-		OpenRouterPricesURL: modelSrv.Server.URL + "/models",
-		WorkerID:          "tier-w1",
-		LeaseTTL:          2 * time.Second,
-		WorkerPollInterval: 20 * time.Millisecond,
-	}
-	broker := events.NewBroker()
-	tools := engine.NewRegistry(true)
-	llmCli := &llm.RouterClient{Cfg: cfg, Store: st1, Vault: vault}
-	eng := &engine.Engine{Store: st1, LLM: llmCli, Tools: tools, Broker: broker, Cfg: cfg}
-	runner1 := engine.NewRunner(eng, cfg.WorkerID, cfg.WorkerPollInterval)
-	srv1, _ := api.NewServer(cfg, st1, tiered, vault, llmCli, tools, broker, eng, runner1)
-	http1 := httptest.NewServer(srv1.Handler())
-	defer http1.Close()
+	// Even with WorkerEnabled=true, nodeA must NOT execute locally after forwarding may have reached remote owner!
+	nodeA := newRoutingTestNode(t, mem, modelSrv.Server.URL, "node-a", true)
+	nodeA.fleetMgr.Router.Client.Timeout = 120 * time.Millisecond
 
-	runCtx, cancelRun := context.WithCancel(ctx)
-	runner1.Start(runCtx)
+	var slowHits atomic.Int64
+	releaseSlow := make(chan struct{})
+	defer close(releaseSlow)
+	slowOwner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slowHits.Add(1)
+		select {
+		case <-releaseSlow:
+		case <-time.After(350 * time.Millisecond):
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slowOwner.Close()
+	registerPeerNodeInStore(t, mem, "owner-slow", slowOwner.URL)
 
-	_, tenRes := httpJSON(t, http.MethodPost, http1.URL+"/v2/admin/tenants", "adm_t", nil, map[string]any{
-		"name": "Tiered ZoneLoss", "initialCreditsUsd": 10.0,
+	_, tenRes := httpJSON(t, http.MethodPost, nodeA.url+"/v2/admin/tenants", "adm_m25", nil, map[string]any{
+		"name": "Timeout Tenant", "initialCreditsUsd": 5.0,
 	})
-	tenID := tenRes["tenantId"].(string)
 	apiKey := tenRes["apiKey"].(string)
-	httpJSON(t, http.MethodPut, http1.URL+"/v2/agents/tier-ag", apiKey, nil, map[string]any{"model": "openrouter/openai/gpt-6-luna"})
-
-	// Flush tenant + agent config cleanly into Cold (representing steady-state agent setup), then pause async promoter!
-	if err := tiered.Flush(ctx); err != nil {
-		t.Fatal(err)
-	}
-	tiered.PauseAsyncPromotion(true)
-
-	// Run 1 completes + settles billing while async promotion of run journal tail is PAUSED!
-	stR, rr := httpJSON(t, http.MethodPost, http1.URL+"/v2/agents/tier-ag/runs", apiKey, nil, map[string]any{
-		"prompt": "charge $0.03 before express loss", "wait": true, "timeoutMs": 5000,
+	_, agRes := httpJSON(t, http.MethodPut, nodeA.url+"/v2/agents/ag-timeout", apiKey, nil, map[string]any{
+		"model": "openrouter/openai/gpt-6-luna",
 	})
-	if stR != 200 || rr["status"] != "completed" {
-		t.Fatalf("run 1 = (%d, %+v)", stR, rr)
-	}
-	// Drain outbox inline/wait so settlement ledger update occurs cleanly before wiping Hot
-	runner1.DrainSettlementsOnce(ctx)
-	cancelRun()
-	runner1.WaitShutdown()
-	// Abort closing tiered without flushing so paused un-promoted journal tail is truly LOST when Hot is wiped!
-	if tiered.Stats().SyncBillingWrites == 0 {
-		t.Fatal("expected synchronous billing writes to Cold even while async promoter paused")
+	agID := agRes["id"].(string)
+	if _, err := nodeA.st.AcquireAgentLease(context.Background(), agID, "owner-slow", 10*time.Second, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("acquire lease: %v", err)
 	}
 
-	// Simulate CATASTROPHIC Express Zone Loss: drop Hot Express completely and boot replacement on wiped Hot + surviving Cold!
-	coldInner := cold.Inner
-	hotFresh := store.NewMemObjectStore()
-	tieredRecovery := store.NewTieredObjectStore(store.TieredConfig{
-		Hot:         hotFresh,
-		Cold:        coldInner,
-		Mode:        store.PromoteAsync,
-		BillingSync: true,
+	reqBody, _ := json.Marshal(map[string]any{
+		"prompt": "do not duplicate", "idempotencyKey": "idem-timeout-1",
 	})
-	defer tieredRecovery.Close()
-
-	st2 := s3store.New(tieredRecovery)
-	tenAfter, err := st2.GetTenant(ctx, tenID)
+	req, _ := http.NewRequest(http.MethodPost, nodeA.url+"/v2/agents/ag-timeout/runs", bytes.NewReader(reqBody))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("GetTenant from surviving Cold: %v", err)
+		t.Fatalf("post runs: %v", err)
 	}
-	if model.RoundUSD(10.0-tenAfter.BalanceUSD) != 0.03 {
-		t.Fatalf("expected exact $0.03 billed and survived zone loss in Cold, got balance=%v", tenAfter.BalanceUSD)
+	defer resp.Body.Close()
+	var parsed map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&parsed)
+	assertAPIErrorResponse(t, resp.StatusCode, parsed, http.StatusServiceUnavailable, "owner_unavailable")
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on owner_unavailable 503")
 	}
-
-	// Re-draining any replayed settlement item is still strictly idempotent (zero double debit!)
-	broker2 := events.NewBroker()
-	eng2 := &engine.Engine{Store: st2, LLM: &llm.RouterClient{Cfg: cfg, Store: st2, Vault: vault}, Tools: engine.NewRegistry(true), Broker: broker2, Cfg: cfg}
-	runner2 := engine.NewRunner(eng2, "tier-w2", 20*time.Millisecond)
-	srv2, _ := api.NewServer(cfg, st2, tieredRecovery, vault, eng2.LLM, eng2.Tools, broker2, eng2, runner2)
-	http2 := httptest.NewServer(srv2.Handler())
-	defer http2.Close()
-	ctx2, cancel2 := context.WithCancel(ctx)
-	defer cancel2()
-	runner2.Start(ctx2)
-
-	runner2.DrainSettlementsOnce(ctx2)
-	tenCheck, _ := st2.GetTenant(ctx2, tenID)
-	if model.RoundUSD(10.0-tenCheck.BalanceUSD) != 0.03 {
-		t.Fatalf("double settlement occurred after zone loss reconciliation! balance=%v", tenCheck.BalanceUSD)
+	if slowHits.Load() != 1 {
+		t.Fatalf("expected 1 forward attempt to slow owner, got %d", slowHits.Load())
 	}
 
-	// Submit a subsequent run on the surviving Cold state -> zero stuck runs!
-	stR2, rr2 := httpJSON(t, http.MethodPost, http2.URL+"/v2/agents/tier-ag/runs", apiKey, nil, map[string]any{
-		"prompt": "after zone loss", "wait": true, "timeoutMs": 5000,
+	_, runs, err := nodeA.st.ListRuns(context.Background(), agID, 20)
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if len(runs) != 0 {
+		t.Fatalf("expected 0 runs created locally after ambiguous forward timeout, got %d: %+v", len(runs), runs)
+	}
+
+	// Safe client retry with same Idempotency-Key once node-b owns the agent routes to node-b and produces 1 run.
+	nodeB := newRoutingTestNode(t, mem, modelSrv.Server.URL, "node-b", true)
+	nodeB.fleetMgr.Nodes.RegisterOnce(context.Background())
+	_ = mem.Delete(context.Background(), "agents/"+agID+"/lease.json")
+	if _, err := nodeB.st.AcquireAgentLease(context.Background(), agID, "node-b", 10*time.Second, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("acquire lease node-b: %v", err)
+	}
+	stRetry1, run1 := httpJSON(t, http.MethodPost, nodeA.url+"/v2/agents/ag-timeout/runs", apiKey, map[string]string{"Idempotency-Key": "idem-timeout-1"}, map[string]any{
+		"prompt": "do not duplicate",
 	})
-	if stR2 != 200 || rr2["status"] != "completed" {
-		t.Fatalf("post-zone-loss run stuck or failed: (%d, %+v)", stR2, rr2)
+	stRetry2, run2 := httpJSON(t, http.MethodPost, nodeA.url+"/v2/agents/ag-timeout/runs", apiKey, map[string]string{"Idempotency-Key": "idem-timeout-1"}, map[string]any{
+		"prompt": "do not duplicate",
+	})
+	if (stRetry1 != http.StatusOK && stRetry1 != http.StatusAccepted) || stRetry2 != http.StatusOK || run1["id"] != run2["id"] {
+		t.Fatalf("expected idempotent retry to return same single run: (%d,%+v) (%d,%+v)", stRetry1, run1, stRetry2, run2)
 	}
+	_, runs, _ = nodeA.st.ListRuns(context.Background(), agID, 20)
+	if len(runs) != 1 {
+		t.Fatalf("expected exactly 1 run after retries, got %d", len(runs))
+	}
+}
+
+func TestOwnerRouting502ReturnsRetryableNoDuplicate(t *testing.T) {
+	mem := store.NewMemObjectStore()
+	modelSrv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, fl http.Flusher) {
+		llm.WriteSSEChunk(w, fl, map[string]any{
+			"id":      "gen_502",
+			"choices": []map[string]any{{"finish_reason": "stop", "delta": map[string]any{"content": "ok"}}},
+		})
+		llm.WriteSSEDone(w, fl)
+	})
+	defer modelSrv.Close()
+
+	nodeA := newRoutingTestNode(t, mem, modelSrv.Server.URL, "node-a-502", true)
+	badOwner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer badOwner.Close()
+	registerPeerNodeInStore(t, mem, "owner-502", badOwner.URL)
+
+	_, tenRes := httpJSON(t, http.MethodPost, nodeA.url+"/v2/admin/tenants", "adm_m25", nil, map[string]any{
+		"name": "502 Tenant", "initialCreditsUsd": 5.0,
+	})
+	apiKey := tenRes["apiKey"].(string)
+	_, agRes := httpJSON(t, http.MethodPut, nodeA.url+"/v2/agents/ag-502", apiKey, nil, map[string]any{
+		"model": "openrouter/openai/gpt-6-luna",
+	})
+	agID := agRes["id"].(string)
+	if _, err := nodeA.st.AcquireAgentLease(context.Background(), agID, "owner-502", 10*time.Second, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("acquire lease: %v", err)
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, nodeA.url+"/v2/agents/ag-502/runs", strings.NewReader(`{"prompt":"no dup on 502"}`))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST runs: %v", err)
+	}
+	defer resp.Body.Close()
+	var parsed map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&parsed)
+	assertAPIErrorResponse(t, resp.StatusCode, parsed, http.StatusServiceUnavailable, "owner_unavailable")
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After on 503")
+	}
+	_, runs, _ := nodeA.st.ListRuns(context.Background(), agID, 10)
+	if len(runs) != 0 {
+		t.Fatalf("expected 0 runs after 502 forward failure, got %d", len(runs))
+	}
+
+	// Idempotent read GET falls back locally and succeeds.
+	stGet, _ := httpJSON(t, http.MethodGet, nodeA.url+"/v2/agents/ag-502/runs", apiKey, nil, nil)
+	if stGet != 200 {
+		t.Fatalf("expected GET runs local fallback 200, got %d", stGet)
+	}
+}
+
+func TestOwnerRoutingStaleHeaderFallsBackOnlyWhenUnownedOrLocal(t *testing.T) {
+	mem := store.NewMemObjectStore()
+	modelSrv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, fl http.Flusher) {
+		llm.WriteSSEChunk(w, fl, map[string]any{
+			"id":      "gen_stale",
+			"choices": []map[string]any{{"finish_reason": "stop", "delta": map[string]any{"content": "ok-local"}}},
+			"usage":   map[string]any{"prompt_tokens": 5, "completion_tokens": 5, "cost": 0.01},
+		})
+		llm.WriteSSEDone(w, fl)
+	})
+	defer modelSrv.Close()
+
+	nodeA := newRoutingTestNode(t, mem, modelSrv.Server.URL, "node-a-stale", true)
+	var returnStaleOwner atomic.Bool
+	returnStaleOwner.Store(true)
+	staleOwner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if returnStaleOwner.Load() {
+			// Also flip S3 lease to a DIFFERENT remote owner ("owner-c") before replying stale -> nodeA must NOT execute locally!
+			w.Header().Set(fleet.HeaderOwnerStale, "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer staleOwner.Close()
+	registerPeerNodeInStore(t, mem, "owner-stale", staleOwner.URL)
+	registerPeerNodeInStore(t, mem, "owner-c", staleOwner.URL)
+
+	_, tenRes := httpJSON(t, http.MethodPost, nodeA.url+"/v2/admin/tenants", "adm_m25", nil, map[string]any{
+		"name": "Stale Tenant", "initialCreditsUsd": 5.0,
+	})
+	apiKey := tenRes["apiKey"].(string)
+	_, agRes := httpJSON(t, http.MethodPut, nodeA.url+"/v2/agents/ag-stale-route", apiKey, nil, map[string]any{
+		"model": "openrouter/openai/gpt-6-luna",
+	})
+	agID := agRes["id"].(string)
+
+	// Step 1: nodeA caches owner-stale, then lease moves to another remote node (owner-c).
+	lease, err := nodeA.st.AcquireAgentLease(context.Background(), agID, "owner-stale", 10*time.Second, time.Now().UnixMilli())
+	if err != nil {
+		t.Fatalf("acquire lease: %v", err)
+	}
+	// Warm nodeA's owner cache via idempotent GET, then switch lease in S3 to owner-c behind nodeA's back.
+	_, _ = httpJSON(t, http.MethodGet, nodeA.url+"/v2/agents/ag-stale-route/runs", apiKey, nil, nil)
+	_ = nodeA.st.ReleaseAgentLease(context.Background(), lease)
+	if _, err := nodeA.st.AcquireAgentLease(context.Background(), agID, "owner-c", 10*time.Second, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("acquire lease owner-c: %v", err)
+	}
+
+	stCode, body := httpJSON(t, http.MethodPost, nodeA.url+"/v2/agents/ag-stale-route/runs", apiKey, nil, map[string]any{
+		"prompt": "still remotely owned",
+	})
+	assertAPIErrorResponse(t, stCode, body, http.StatusServiceUnavailable, "owner_unavailable")
+	_, runs, _ := nodeA.st.ListRuns(context.Background(), agID, 10)
+	if len(runs) != 0 {
+		t.Fatalf("expected 0 runs while still remotely owned by owner-c, got %d", len(runs))
+	}
+
+	// Step 2: Once lease is released (unowned), stale response allows safe local fallback.
+	_ = mem.Delete(context.Background(), "agents/"+agID+"/lease.json")
+	stOK, runOK := httpJSON(t, http.MethodPost, nodeA.url+"/v2/agents/ag-stale-route/runs", apiKey, nil, map[string]any{
+		"prompt": "now unowned fallback ok", "wait": true, "timeoutMs": 5000,
+	})
+	if stOK != 200 || runOK["status"] != "completed" {
+		t.Fatalf("expected local fallback success when unowned after stale owner, got (%d, %+v)", stOK, runOK)
+	}
+}
+
+func TestOwnerRoutingRejectsOver4MiBWith413(t *testing.T) {
+	mem := store.NewMemObjectStore()
+	modelSrv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, fl http.Flusher) {
+		llm.WriteSSEDone(w, fl)
+	})
+	defer modelSrv.Close()
+
+	nodeA := newRoutingTestNode(t, mem, modelSrv.Server.URL, "node-a-413", false)
+	var ownerHits atomic.Int64
+	remoteOwner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		ownerHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer remoteOwner.Close()
+	registerPeerNodeInStore(t, mem, "owner-big", remoteOwner.URL)
+
+	_, tenRes := httpJSON(t, http.MethodPost, nodeA.url+"/v2/admin/tenants", "adm_m25", nil, map[string]any{
+		"name": "BigBody Tenant", "initialCreditsUsd": 5.0,
+	})
+	apiKey := tenRes["apiKey"].(string)
+	_, agRes := httpJSON(t, http.MethodPut, nodeA.url+"/v2/agents/ag-big", apiKey, nil, map[string]any{
+		"model": "openrouter/openai/gpt-6-luna",
+	})
+	agID := agRes["id"].(string)
+	if _, err := nodeA.st.AcquireAgentLease(context.Background(), agID, "owner-big", 10*time.Second, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("acquire lease: %v", err)
+	}
+
+	oversized := append([]byte(`{"prompt":"`), bytes.Repeat([]byte("a"), 4*1024*1024+64)...)
+	oversized = append(oversized, []byte(`"}`)...)
+
+	// 1. Forwarder path must return 413 without truncating or forwarding.
+	req, _ := http.NewRequest(http.MethodPost, nodeA.url+"/v2/agents/ag-big/runs", bytes.NewReader(oversized))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("oversized request: %v", err)
+	}
+	defer resp.Body.Close()
+	var body map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	assertAPIErrorResponse(t, resp.StatusCode, body, http.StatusRequestEntityTooLarge, "payload_too_large")
+	if ownerHits.Load() != 0 {
+		t.Fatalf("expected remote owner not to be called for >4MiB payload, got %d hits", ownerHits.Load())
+	}
+
+	// 2. Peer-hop guard must also return 413 on >4MiB peer requests.
+	peerReq, _ := http.NewRequest(http.MethodPost, nodeA.url+"/v2/agents/ag-big/runs", bytes.NewReader(oversized))
+	peerReq.Header.Set(fleet.HeaderPeerHop, "1")
+	peerResp, err := http.DefaultClient.Do(peerReq)
+	if err != nil {
+		t.Fatalf("oversized peer request: %v", err)
+	}
+	defer peerResp.Body.Close()
+	var peerBody map[string]any
+	_ = json.NewDecoder(peerResp.Body).Decode(&peerBody)
+	assertAPIErrorResponse(t, peerResp.StatusCode, peerBody, http.StatusRequestEntityTooLarge, "payload_too_large")
 }

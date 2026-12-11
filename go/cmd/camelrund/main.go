@@ -1,5 +1,5 @@
 // Command camelrund starts the Go camelRun API server and durable background worker
-// backed purely by S3-compatible ObjectStore CAS (S3, R2, MinIO, FS, or Mem).
+// backed purely by S3/Azure-compatible ObjectStore CAS (Azure Blob, S3, R2, MinIO, FS, or Mem).
 package main
 
 import (
@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -28,8 +27,14 @@ func openObjectStore(backend, fsRoot string, cfg config.Config) (store.ObjectSto
 	noop := func() {}
 	switch backend {
 	case "s3":
+		if cfg.S3Bucket == "" {
+			return nil, noop, fmt.Errorf("CAMELRUN_S3_BUCKET is required when backend is s3")
+		}
 		return store.NewS3ObjectStore(cfg.S3Endpoint, cfg.S3Bucket, cfg.S3Region, cfg.S3AccessKey, cfg.S3SecretKey), noop, nil
 	case "s3-express":
+		if cfg.S3ExpressBucket == "" {
+			return nil, noop, fmt.Errorf("CAMELRUN_S3_EXPRESS_BUCKET is required when backend is s3-express")
+		}
 		return store.NewS3ExpressObjectStore(store.S3ExpressConfig{
 			Endpoint:    cfg.S3ExpressEndpoint,
 			Bucket:      cfg.S3ExpressBucket,
@@ -41,51 +46,12 @@ func openObjectStore(backend, fsRoot string, cfg config.Config) (store.ObjectSto
 		}), noop, nil
 	case "azure":
 		az, err := store.NewAzureBlobObjectStore(store.AzureBlobConfig{
-			Endpoint:   cfg.AzureBlobEndpoint,
-			Account:    cfg.AzureBlobAccount,
-			Key:        cfg.AzureBlobKey,
-			Container:  cfg.AzureBlobContainer,
-			Redundancy: cfg.AzureBlobRedundancy,
-			UseLeases:  cfg.AzureBlobUseLeases,
+			Endpoint:  cfg.AzureBlobEndpoint,
+			Account:   cfg.AzureBlobAccount,
+			Key:       cfg.AzureBlobKey,
+			Container: cfg.AzureBlobContainer,
 		})
 		return az, noop, err
-	case "tiered":
-		var hot store.ObjectStore
-		if cfg.S3ExpressEndpoint != "" || cfg.S3ExpressBucket != "" {
-			hot = store.NewS3ExpressObjectStore(store.S3ExpressConfig{
-				Endpoint:    cfg.S3ExpressEndpoint,
-				Bucket:      cfg.S3ExpressBucket,
-				Region:      cfg.S3ExpressRegion,
-				AZID:        cfg.S3ExpressAZID,
-				AccessKey:   cfg.S3ExpressAccessKey,
-				SecretKey:   cfg.S3ExpressSecretKey,
-				SessionMode: cfg.S3ExpressSessionMode,
-			})
-		} else {
-			fsHot, err := store.NewFSObjectStore(filepath.Join(fsRoot, "hot"))
-			if err != nil {
-				return nil, noop, err
-			}
-			hot = fsHot
-		}
-		var cold store.ObjectStore
-		if cfg.S3Endpoint != "" || cfg.S3Bucket != "" {
-			cold = store.NewS3ObjectStore(cfg.S3Endpoint, cfg.S3Bucket, cfg.S3Region, cfg.S3AccessKey, cfg.S3SecretKey)
-		} else {
-			fsCold, err := store.NewFSObjectStore(filepath.Join(fsRoot, "cold"))
-			if err != nil {
-				return nil, noop, err
-			}
-			cold = fsCold
-		}
-		tStore := store.NewTieredObjectStore(store.TieredConfig{
-			Hot:             hot,
-			Cold:            cold,
-			Mode:            store.TieredPromoteMode(cfg.TieredPromoteMode),
-			PromoteInterval: cfg.TieredPromoteInterval,
-			BillingSync:     cfg.TieredBillingSync,
-		})
-		return tStore, tStore.Close, nil
 	case "fs":
 		fs, err := store.NewFSObjectStore(fsRoot)
 		return fs, noop, err
@@ -125,13 +91,10 @@ func main() {
 	defer st.Close()
 
 	var fleetMgr *fleet.Manager
-	if cfg.DurabilityMode == "fleet" || (cfg.OwnerRoutingEnabled && cfg.PeerAdvertiseURL != "") {
+	if cfg.OwnerRoutingEnabled && cfg.PeerAdvertiseURL != "" {
 		fleetMgr, err = fleet.NewManager(cfg, stateObjStore, cfg.WorkerID)
 		if err != nil {
-			log.Fatalf("fleet init: %v", err)
-		}
-		if fleetMgr.Replicator.Enabled() {
-			st.SetFleetHooks(fleetMgr.Replicator)
+			log.Fatalf("owner router init: %v", err)
 		}
 	}
 
@@ -184,7 +147,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("camelrund listening on %s (storage=%s durability=%s worker=%v)", cfg.ListenAddr, cfg.StoreBackend, cfg.DurabilityMode, cfg.WorkerEnabled)
+		log.Printf("camelrund listening on %s (storage=%s routing=%v worker=%v)", cfg.ListenAddr, cfg.StoreBackend, fleetMgr != nil, cfg.WorkerEnabled)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server: %v", err)
 		}

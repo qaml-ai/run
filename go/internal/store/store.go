@@ -93,7 +93,6 @@ type Store interface {
 	ListAgentEntries(ctx context.Context, agentID string) ([]model.AgentEntry, error)
 	GetEvents(ctx context.Context, agentID string, after int64, latest bool, runID string, limit int) (events []model.AgentEventRecord, nextAfter int64, err error)
 	AppendEvent(ctx context.Context, agentID string, runID *string, typ string, data map[string]any, now int64) (model.AgentEventRecord, error)
-	ReserveEventSeq(ctx context.Context, agentID string) (int64, error)
 
 	// Lease fencing & durable worker claims
 	ClaimRunnableRuns(ctx context.Context, limit int, now int64) ([]RunnableRun, error)
@@ -113,6 +112,7 @@ type Store interface {
 	ParkRunForInputFenced(ctx context.Context, lease model.AgentLease, p ParkRunForInputParams) (*model.AgentEventRecord, error)
 	AppendEntryFenced(ctx context.Context, lease model.AgentLease, entry model.AgentEntry) (model.AgentEntry, error)
 	AppendEventFenced(ctx context.Context, lease model.AgentLease, runID *string, typ string, data map[string]any, now int64) (model.AgentEventRecord, error)
+	CommitCompactionFenced(ctx context.Context, lease model.AgentLease, entry model.AgentEntry, settlement *model.SettlementOutboxItem) (model.AgentEntry, error)
 	CommitRunTerminalFenced(ctx context.Context, lease model.AgentLease, p CommitRunTerminalParams) (*model.AgentEventRecord, error)
 
 	// Billing, ledger & durable outbox/jobs
@@ -253,14 +253,14 @@ type ListAgentsOptions struct {
 
 // ListAgentsResult returns agent list items and counts.
 type ListAgentsResult struct {
-	Agents           []model.AgentListEntry
-	NextCursor       *string
-	Total            int
-	Failures24hRuns  int
+	Agents            []model.AgentListEntry
+	NextCursor        *string
+	Total             int
+	Failures24hRuns   int
 	Failures24hAgents int
-	CountsTotal      int
-	CountsNeedsInput int
-	CountsFailed     int
+	CountsTotal       int
+	CountsNeedsInput  int
+	CountsFailed      int
 }
 
 // BeginAgentDeletionParams records an async agent deletion request.
@@ -392,17 +392,17 @@ type UpsertSkillParams struct {
 
 // ParkRunForWaitParams atomically parks a running agent turn on an external wait (releasing the concurrency slot).
 type ParkRunForWaitParams struct {
-	RunID         string
-	WaitID        string
-	Kind          string
-	StepID        string
-	ToolCallID    string
-	ToolName      string
-	ExpiresAt     int64
-	NextPollAt    int64
-	PollJobKind   string // optional: e.g. "mcp_task_poll"; empty defaults to "park_timeout" at ExpiresAt
-	Usage         model.RunUsage
-	Now           int64
+	RunID       string
+	WaitID      string
+	Kind        string
+	StepID      string
+	ToolCallID  string
+	ToolName    string
+	ExpiresAt   int64
+	NextPollAt  int64
+	PollJobKind string // optional: e.g. "mcp_task_poll"; empty defaults to "park_timeout" at ExpiresAt
+	Usage       model.RunUsage
+	Now         int64
 }
 
 // ChildWaiterRef links a child run ID back to its parked parent run or workflow wait.

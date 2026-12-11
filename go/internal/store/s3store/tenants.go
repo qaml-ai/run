@@ -32,7 +32,7 @@ type agentTokenLookupDoc struct {
 	Deleting  bool   `json:"deleting"`
 }
 
-func tenantProfileKey(tid string) string   { return "tenants/" + tid + "/profile.json" }
+func tenantProfileKey(tid string) string      { return "tenants/" + tid + "/profile.json" }
 func tenantKeyByHashKey(tid, h string) string { return "tenants/" + tid + "/keys/" + h + ".json" }
 func tenantKeyIDIndexKey(tid, id string) string {
 	return "tenants/" + tid + "/key_ids/" + urlSafe(id) + ".json"

@@ -55,6 +55,7 @@ func TestM2RealWSSIGKILLHelperProcess(t *testing.T) {
 		OpenRouterPricesURL:     modelURL + "/models",
 		OpenRouterGenerationURL: modelURL + "/generation",
 		SandboxDriver:           "fake",
+		AllowDevFakeSandbox:     true,
 		AllowMockModels:         true,
 		AllowLoopbackURLs:       true,
 		LeaseTTL:                400 * time.Millisecond,

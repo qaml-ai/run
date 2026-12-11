@@ -1,5 +1,5 @@
 // Package config loads runtime configuration from environment variables with
-// safe development defaults for pure S3-compatible object storage.
+// safe development defaults for pure S3/Azure-compatible object storage.
 package config
 
 import (
@@ -10,52 +10,46 @@ import (
 	"time"
 )
 
+// MinFleetSecretLen is the minimum length required for CAMELRUN_FLEET_SECRET (32 bytes).
+const MinFleetSecretLen = 32
+
 // Config holds the runtime configuration for camelrund.
 type Config struct {
-	ListenAddr         string
-	StoreBackend       string // "mem", "fs", "s3", "s3-express", "tiered", "azure"
-	StoreFSRoot        string
-	BlobBackend        string // "mem", "fs", "s3", "s3-express", "tiered", "azure"
-	BlobFSRoot         string
-	S3Endpoint         string
-	S3Bucket           string
-	S3Region           string
-	S3AccessKey        string
-	S3SecretKey        string
-	S3ExpressEndpoint  string
-	S3ExpressBucket    string
-	S3ExpressRegion    string
-	S3ExpressAZID      string
-	S3ExpressAccessKey string
-	S3ExpressSecretKey string
-	S3ExpressSessionMode string
-	TieredPromoteMode     string // "async" (default) | "sync"
-	TieredPromoteInterval time.Duration
-	TieredBillingSync     bool
-	AzureBlobEndpoint   string
-	AzureBlobAccount    string
-	AzureBlobKey        string
-	AzureBlobContainer  string
-	AzureBlobRedundancy string // "zrs" (default) | "lrs"
-	AzureBlobUseLeases  bool
-	DurabilityMode         string // "bucket" (default per relaxed SLA) | "fleet"
-	FleetSecret            string
-	PeerAdvertiseURL       string
-	FleetZone              string
-	FleetDataDir           string
-	FleetReplicationFactor int
-	FleetNodeTTL           time.Duration
-	FleetHeartbeatInterval time.Duration
-	FleetClockSkew         time.Duration
-	OwnerRoutingEnabled    bool
-	JournalBatchEvents int
-	JournalBatchMs     int
-	AdminSecret        string
-	VaultSecret        string
-	VaultSecretNext    string
-	VaultSealKey       string // "current" (default) or "next"
-	AllowDevVault      bool
-	DefaultModel       string
+	ListenAddr                   string
+	StoreBackend                 string // "mem", "fs", "s3", "s3-express", "azure"
+	StoreFSRoot                  string
+	BlobBackend                  string // "mem", "fs", "s3", "s3-express", "azure"
+	BlobFSRoot                   string
+	S3Endpoint                   string
+	S3Bucket                     string
+	S3Region                     string
+	S3AccessKey                  string
+	S3SecretKey                  string
+	S3ExpressEndpoint            string
+	S3ExpressBucket              string
+	S3ExpressRegion              string
+	S3ExpressAZID                string
+	S3ExpressAccessKey           string
+	S3ExpressSecretKey           string
+	S3ExpressSessionMode         string
+	AzureBlobEndpoint            string
+	AzureBlobAccount             string
+	AzureBlobKey                 string
+	AzureBlobContainer           string
+	FleetSecret                  string
+	PeerAdvertiseURL             string
+	FleetNodeTTL                 time.Duration
+	FleetHeartbeatInterval       time.Duration
+	FleetClockSkew               time.Duration
+	OwnerRoutingEnabled          bool
+	JournalBatchEvents           int
+	JournalBatchMs               int
+	AdminSecret                  string
+	VaultSecret                  string
+	VaultSecretNext              string
+	VaultSealKey                 string // "current" (default) or "next"
+	AllowDevVault                bool
+	DefaultModel                 string
 	OpenRouterAPIKey             string
 	OpenRouterBaseURL            string
 	OpenRouterPricesURL          string
@@ -69,6 +63,7 @@ type Config struct {
 	ToolIdentityNextPublicJWK    string
 	ToolIdentityPrevPublicJWK    string
 	SandboxDriver                string // "sprites" (default) | "fake"
+	AllowDevFakeSandbox          bool
 	SandboxDir                   string
 	FlySpritesAPIURL             string
 	FlySpritesToken              string
@@ -76,18 +71,23 @@ type Config struct {
 	WorkflowSleepParkThresholdMs int64
 	BuilderCutoverTenantID       string
 	WorkerEnabled                bool
-	WorkerID           string
-	LeaseTTL           time.Duration
-	LeaseRenewInterval time.Duration
-	WorkerPollInterval time.Duration
-	AllowMockModels    bool
-	AllowLoopbackURLs  bool
-	CommitSHA          string
+	WorkerID                     string
+	LeaseTTL                     time.Duration
+	LeaseRenewInterval           time.Duration
+	WorkerPollInterval           time.Duration
+	WorkerPollMaxInterval        time.Duration
+	AllowMockModels              bool
+	AllowLoopbackURLs            bool
+	CommitSHA                    string
+
+	parseErrors []string
 }
 
 // LoadFromEnv loads configuration from process environment variables.
 func LoadFromEnv() Config {
-	allowDevVault := envBool("ALLOW_DEV_VAULT_SECRET", false)
+	var parseErrs []string
+
+	allowDevVault := parseEnvBool("ALLOW_DEV_VAULT_SECRET", false, &parseErrs)
 	storeBackend := strings.ToLower(envStr("CAMELRUN_STORE_BACKEND", envStr("CAMELRUN_BLOB_BACKEND", "fs")))
 	blobBackend := strings.ToLower(envStr("CAMELRUN_BLOB_BACKEND", storeBackend))
 	openRouterBase := envStr("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
@@ -101,16 +101,7 @@ func LoadFromEnv() Config {
 	peerAdvertiseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("CAMELRUN_PEER_ADVERTISE_URL")), "/")
 	ownerRouting := peerAdvertiseURL != "" && fleetSecret != ""
 	if v := strings.TrimSpace(os.Getenv("CAMELRUN_OWNER_ROUTING")); v != "" {
-		ownerRouting = envBool("CAMELRUN_OWNER_ROUTING", ownerRouting)
-	}
-	durability := strings.ToLower(envStr("CAMELRUN_DURABILITY", envStr("DURABILITY", "bucket")))
-	fleetRep := 1
-	if v := strings.TrimSpace(os.Getenv("CAMELRUN_FLEET_REPLICATION_FACTOR")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			fleetRep = n
-		} else {
-			fleetRep = -1
-		}
+		ownerRouting = parseEnvBool("CAMELRUN_OWNER_ROUTING", ownerRouting, &parseErrs)
 	}
 
 	return Config{
@@ -131,27 +122,18 @@ func LoadFromEnv() Config {
 		S3ExpressAccessKey:           expressAccessKey,
 		S3ExpressSecretKey:           expressSecretKey,
 		S3ExpressSessionMode:         envStr("CAMELRUN_S3_EXPRESS_SESSION_MODE", "ReadWrite"),
-		TieredPromoteMode:            strings.ToLower(envStr("CAMELRUN_TIERED_PROMOTE_MODE", "async")),
-		TieredPromoteInterval:        envDuration("CAMELRUN_TIERED_PROMOTE_INTERVAL", 500*time.Millisecond),
-		TieredBillingSync:            envBool("CAMELRUN_TIERED_BILLING_SYNC", true),
 		AzureBlobEndpoint:            os.Getenv("CAMELRUN_AZURE_BLOB_ENDPOINT"),
 		AzureBlobAccount:             os.Getenv("CAMELRUN_AZURE_BLOB_ACCOUNT"),
 		AzureBlobKey:                 os.Getenv("CAMELRUN_AZURE_BLOB_KEY"),
 		AzureBlobContainer:           os.Getenv("CAMELRUN_AZURE_BLOB_CONTAINER"),
-		AzureBlobRedundancy:          strings.ToLower(envStr("CAMELRUN_AZURE_BLOB_REDUNDANCY", "zrs")),
-		AzureBlobUseLeases:           envBool("CAMELRUN_AZURE_BLOB_USE_LEASES", false),
-		DurabilityMode:               durability,
 		FleetSecret:                  fleetSecret,
 		PeerAdvertiseURL:             peerAdvertiseURL,
-		FleetZone:                    os.Getenv("CAMELRUN_FLEET_ZONE"),
-		FleetDataDir:                 envStr("CAMELRUN_FLEET_DATA_DIR", "./camelrun-fleet-wal"),
-		FleetReplicationFactor:       fleetRep,
-		FleetNodeTTL:                 envDuration("CAMELRUN_FLEET_NODE_TTL", 10*time.Second),
-		FleetHeartbeatInterval:       envDuration("CAMELRUN_FLEET_HEARTBEAT_INTERVAL", 2*time.Second),
-		FleetClockSkew:               envDuration("CAMELRUN_FLEET_CLOCK_SKEW", 30*time.Second),
+		FleetNodeTTL:                 parseEnvDuration("CAMELRUN_FLEET_NODE_TTL", 10*time.Second, &parseErrs),
+		FleetHeartbeatInterval:       parseEnvDuration("CAMELRUN_FLEET_HEARTBEAT_INTERVAL", 2*time.Second, &parseErrs),
+		FleetClockSkew:               parseEnvDuration("CAMELRUN_FLEET_CLOCK_SKEW", 30*time.Second, &parseErrs),
 		OwnerRoutingEnabled:          ownerRouting,
-		JournalBatchEvents:           envInt("CAMELRUN_JOURNAL_BATCH_EVENTS", 32),
-		JournalBatchMs:               envInt("CAMELRUN_JOURNAL_BATCH_MS", 250),
+		JournalBatchEvents:           parseEnvInt("CAMELRUN_JOURNAL_BATCH_EVENTS", 32, &parseErrs),
+		JournalBatchMs:               parseEnvInt("CAMELRUN_JOURNAL_BATCH_MS", 250, &parseErrs),
 		AdminSecret:                  os.Getenv("ADMIN_SECRET"),
 		VaultSecret:                  os.Getenv("VAULT_SECRET"),
 		VaultSecretNext:              os.Getenv("VAULT_SECRET_NEXT"),
@@ -162,7 +144,7 @@ func LoadFromEnv() Config {
 		OpenRouterBaseURL:            openRouterBase,
 		OpenRouterPricesURL:          envStr("OPENROUTER_PRICES_URL", openRouterBaseTrim+"/models"),
 		OpenRouterGenerationURL:      envStr("OPENROUTER_GENERATION_URL", openRouterBaseTrim+"/generation"),
-		PendingCostBaseDelayMs:       int64(envInt("CAMELRUN_PENDING_COST_BASE_MS", 2000)),
+		PendingCostBaseDelayMs:       int64(parseEnvInt("CAMELRUN_PENDING_COST_BASE_MS", 2000, &parseErrs)),
 		OpenAIAPIKey:                 os.Getenv("OPENAI_API_KEY"),
 		OpenAIBaseURL:                envStr("OPENAI_BASE_URL", "https://api.openai.com/v1"),
 		AnthropicAPIKey:              os.Getenv("ANTHROPIC_API_KEY"),
@@ -171,64 +153,64 @@ func LoadFromEnv() Config {
 		ToolIdentityNextPublicJWK:    os.Getenv("TOOL_IDENTITY_NEXT_PUBLIC_JWK"),
 		ToolIdentityPrevPublicJWK:    os.Getenv("TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK"),
 		SandboxDriver:                strings.ToLower(envStr("CAMELRUN_SANDBOX_DRIVER", "sprites")),
+		AllowDevFakeSandbox:          parseEnvBool("CAMELRUN_ALLOW_DEV_FAKE_SANDBOX", false, &parseErrs),
 		SandboxDir:                   envStr("CAMELRUN_SANDBOX_DIR", ""),
 		FlySpritesAPIURL:             envStr("FLY_SPRITES_API_URL", "https://api.sprites.dev"),
 		FlySpritesToken:              os.Getenv("FLY_SPRITES_TOKEN"),
 		FlySpritesOrg:                os.Getenv("FLY_SPRITES_ORG"),
-		WorkflowSleepParkThresholdMs: int64(envInt("CAMELRUN_WF_SLEEP_PARK_MS", 2000)),
+		WorkflowSleepParkThresholdMs: int64(parseEnvInt("CAMELRUN_WF_SLEEP_PARK_MS", 2000, &parseErrs)),
 		BuilderCutoverTenantID:       os.Getenv("BUILDER_CUTOVER_CREDIT_TENANT_ID"),
-		WorkerEnabled:                envBool("CAMELRUN_WORKER_ENABLED", true),
+		WorkerEnabled:                parseEnvBool("CAMELRUN_WORKER_ENABLED", true, &parseErrs),
 		WorkerID:                     os.Getenv("CAMELRUN_WORKER_ID"),
-		LeaseTTL:                     envDuration("CAMELRUN_LEASE_TTL", 15*time.Second),
-		LeaseRenewInterval:           envDuration("CAMELRUN_LEASE_RENEW_INTERVAL", 5*time.Second),
-		WorkerPollInterval:           envDuration("CAMELRUN_WORKER_POLL_INTERVAL", 100*time.Millisecond),
-		AllowMockModels:              envBool("ALLOW_MOCK_MODELS", true),
-		AllowLoopbackURLs:            envBool("ALLOW_LOOPBACK_URLS", false),
+		LeaseTTL:                     parseEnvDuration("CAMELRUN_LEASE_TTL", 15*time.Second, &parseErrs),
+		LeaseRenewInterval:           parseEnvDuration("CAMELRUN_LEASE_RENEW_INTERVAL", 5*time.Second, &parseErrs),
+		WorkerPollInterval:           parseEnvDuration("CAMELRUN_WORKER_POLL_INTERVAL", 100*time.Millisecond, &parseErrs),
+		WorkerPollMaxInterval:        parseEnvDuration("CAMELRUN_WORKER_POLL_MAX_INTERVAL", 3*time.Second, &parseErrs),
+		AllowMockModels:              parseEnvBool("ALLOW_MOCK_MODELS", true, &parseErrs),
+		AllowLoopbackURLs:            parseEnvBool("ALLOW_LOOPBACK_URLS", false, &parseErrs),
 		CommitSHA:                    envStr("CAMELRUN_COMMIT_SHA", "dev"),
+		parseErrors:                  parseErrs,
 	}
 }
 
-// Validate checks backend, durability, and driver configuration values without falling back silently.
+// Validate checks backend, routing, poll/lease intervals, and driver configuration without falling back silently.
 func (c Config) Validate() error {
+	if len(c.parseErrors) > 0 {
+		return fmt.Errorf("invalid environment configuration: %s", strings.Join(c.parseErrors, "; "))
+	}
 	switch strings.ToLower(strings.TrimSpace(c.StoreBackend)) {
-	case "", "mem", "fs", "s3", "s3-express", "tiered", "azure":
+	case "", "mem", "fs", "s3", "s3-express", "azure":
 	default:
-		return fmt.Errorf("unknown store backend %q (supported: mem, fs, s3, s3-express, tiered, azure)", c.StoreBackend)
+		return fmt.Errorf("unknown store backend %q (supported: mem, fs, s3, s3-express, azure)", c.StoreBackend)
 	}
 	switch strings.ToLower(strings.TrimSpace(c.BlobBackend)) {
-	case "", "mem", "fs", "s3", "s3-express", "tiered", "azure":
+	case "", "mem", "fs", "s3", "s3-express", "azure":
 	default:
-		return fmt.Errorf("unknown blob backend %q (supported: mem, fs, s3, s3-express, tiered, azure)", c.BlobBackend)
+		return fmt.Errorf("unknown blob backend %q (supported: mem, fs, s3, s3-express, azure)", c.BlobBackend)
 	}
-	switch strings.ToLower(strings.TrimSpace(c.TieredPromoteMode)) {
-	case "", "async", "sync":
-	default:
-		return fmt.Errorf("unknown tiered promote mode %q (supported: async, sync)", c.TieredPromoteMode)
-	}
-	switch strings.ToLower(strings.TrimSpace(c.AzureBlobRedundancy)) {
-	case "", "zrs", "lrs":
-	default:
-		return fmt.Errorf("unknown azure blob redundancy %q (supported: zrs, lrs)", c.AzureBlobRedundancy)
-	}
-	dur := strings.ToLower(strings.TrimSpace(c.DurabilityMode))
-	switch dur {
-	case "", "bucket", "fleet":
-	default:
-		return fmt.Errorf("unknown durability mode %q (supported: bucket, fleet)", c.DurabilityMode)
-	}
-	if dur == "fleet" {
+	if c.OwnerRoutingEnabled {
 		if strings.TrimSpace(c.FleetSecret) == "" {
-			return fmt.Errorf("CAMELRUN_FLEET_SECRET is required when durability mode is fleet")
+			return fmt.Errorf("CAMELRUN_FLEET_SECRET is required when owner routing is enabled")
 		}
-		if c.FleetReplicationFactor < 1 || c.FleetReplicationFactor > 2 {
-			return fmt.Errorf("CAMELRUN_FLEET_REPLICATION_FACTOR must be 1 or 2, got %d", c.FleetReplicationFactor)
+		if len(c.FleetSecret) < MinFleetSecretLen {
+			return fmt.Errorf("CAMELRUN_FLEET_SECRET must be at least %d bytes", MinFleetSecretLen)
 		}
+	} else if c.FleetSecret != "" && len(c.FleetSecret) < MinFleetSecretLen {
+		return fmt.Errorf("CAMELRUN_FLEET_SECRET must be at least %d bytes", MinFleetSecretLen)
 	}
-	if c.OwnerRoutingEnabled && strings.TrimSpace(c.PeerAdvertiseURL) != "" && strings.TrimSpace(c.FleetSecret) == "" {
-		return fmt.Errorf("CAMELRUN_FLEET_SECRET is required when owner routing is enabled")
+	if c.WorkerPollInterval < 0 || c.WorkerPollMaxInterval < 0 || c.LeaseTTL < 0 || c.LeaseRenewInterval < 0 {
+		return fmt.Errorf("poll and lease durations must be non-negative")
 	}
-	switch strings.ToLower(strings.TrimSpace(c.SandboxDriver)) {
-	case "", "sprites", "fake":
+	if c.WorkerPollMaxInterval > 0 && c.WorkerPollInterval > 0 && c.WorkerPollMaxInterval < c.WorkerPollInterval {
+		return fmt.Errorf("CAMELRUN_WORKER_POLL_MAX_INTERVAL (%v) must be >= CAMELRUN_WORKER_POLL_INTERVAL (%v)", c.WorkerPollMaxInterval, c.WorkerPollInterval)
+	}
+	drv := strings.ToLower(strings.TrimSpace(c.SandboxDriver))
+	switch drv {
+	case "", "sprites":
+	case "fake":
+		if !c.AllowDevFakeSandbox {
+			return fmt.Errorf("fake sandbox driver executes host commands as the server uid and requires CAMELRUN_ALLOW_DEV_FAKE_SANDBOX=true (dev/test only)")
+		}
 	default:
 		return fmt.Errorf("unknown sandbox driver %q (supported: sprites, fake)", c.SandboxDriver)
 	}
@@ -242,42 +224,54 @@ func envStr(key, fallback string) string {
 	return fallback
 }
 
-func envInt(key string, fallback int) int {
+func parseEnvInt(key string, fallback int, errs *[]string) int {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
 		return fallback
 	}
-	if n, err := strconv.Atoi(v); err == nil && n > 0 {
-		return n
-	}
-	return fallback
-}
-
-func envBool(key string, fallback bool) bool {
-	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
-	if v == "" {
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		*errs = append(*errs, fmt.Sprintf("%s=%q (expected positive integer)", key, v))
 		return fallback
 	}
-	switch v {
+	return n
+}
+
+func parseEnvBool(key string, fallback bool, errs *[]string) bool {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	switch strings.ToLower(raw) {
 	case "1", "true", "yes", "on":
 		return true
 	case "0", "false", "no", "off":
 		return false
 	default:
+		*errs = append(*errs, fmt.Sprintf("%s=%q (expected boolean true/false)", key, raw))
 		return fallback
 	}
 }
 
-func envDuration(key string, fallback time.Duration) time.Duration {
+func parseEnvDuration(key string, fallback time.Duration, errs *[]string) time.Duration {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
 		return fallback
 	}
-	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+	if d, err := time.ParseDuration(v); err == nil {
+		if d <= 0 {
+			*errs = append(*errs, fmt.Sprintf("%s=%q (expected positive duration)", key, v))
+			return fallback
+		}
 		return d
 	}
-	if ms, err := strconv.Atoi(v); err == nil && ms > 0 {
+	if ms, err := strconv.Atoi(v); err == nil {
+		if ms <= 0 {
+			*errs = append(*errs, fmt.Sprintf("%s=%q (expected positive duration or ms)", key, v))
+			return fallback
+		}
 		return time.Duration(ms) * time.Millisecond
 	}
+	*errs = append(*errs, fmt.Sprintf("%s=%q (invalid duration)", key, v))
 	return fallback
 }

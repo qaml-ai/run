@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/qaml-ai/run/go/internal/crypto"
 	"github.com/qaml-ai/run/go/internal/model"
+	"github.com/qaml-ai/run/go/internal/netguard"
 )
 
 const (
@@ -45,12 +45,12 @@ type DiscoveredTool struct {
 
 // InputRequest describes an MCP task elicitation or approval pause (`input_required`).
 type InputRequest struct {
-	Method        string         `json:"method"` // "agent-runtime/approval" | "elicitation/create"
-	Mode          string         `json:"mode,omitempty"`
-	Message       string         `json:"message,omitempty"`
+	Method          string         `json:"method"` // "agent-runtime/approval" | "elicitation/create"
+	Mode            string         `json:"mode,omitempty"`
+	Message         string         `json:"message,omitempty"`
 	RequestedSchema map[string]any `json:"requestedSchema,omitempty"`
-	URL           string         `json:"url,omitempty"`
-	ElicitationID string         `json:"elicitationId,omitempty"`
+	URL             string         `json:"url,omitempty"`
+	ElicitationID   string         `json:"elicitationId,omitempty"`
 }
 
 // TaskResult represents a live or terminal MCP Task state returned by `tools/call` or `tasks/get`.
@@ -81,17 +81,39 @@ type Client struct {
 	MinPollIntervalMs int64
 	Signer            *crypto.ToolSigner
 	HTTP              *http.Client
+	netOpts           netguard.Options
 	reqSeq            atomic.Int64
 }
 
-// New creates an MCP Client.
+// New creates an MCP Client with SSRF-protected HTTP transport (dial-time IP pinning and redirect checks).
 func New(allowLoopback bool, signer *crypto.ToolSigner) *Client {
+	return NewWithOptions(netguard.Options{
+		AllowLoopback: allowLoopback,
+		Timeout:       30 * time.Second,
+	}, signer)
+}
+
+// NewWithOptions creates an MCP Client using custom netguard SSRF options (useful for testing DNS/dial interception).
+func NewWithOptions(opts netguard.Options, signer *crypto.ToolSigner) *Client {
+	if opts.Timeout <= 0 {
+		opts.Timeout = 30 * time.Second
+	}
 	return &Client{
-		AllowLoopbackURLs: allowLoopback,
+		AllowLoopbackURLs: opts.AllowLoopback,
 		MinPollIntervalMs: DefaultMinPollMs,
 		Signer:            signer,
-		HTTP:              &http.Client{Timeout: 30 * time.Second},
+		HTTP:              netguard.NewSafeHTTPClient(opts),
+		netOpts:           opts,
 	}
+}
+
+func (c *Client) effectiveNetOpts() netguard.Options {
+	opts := c.netOpts
+	opts.AllowLoopback = c.AllowLoopbackURLs
+	if opts.Timeout <= 0 {
+		opts.Timeout = 30 * time.Second
+	}
+	return opts
 }
 
 func (c *Client) clampPollMs(raw int64) int64 {
@@ -124,28 +146,16 @@ func normalizeTTLMs(raw int64) int64 {
 	return raw
 }
 
-// ValidateURL checks that serverURL is http/https and not pointing at private/loopback IPs unless AllowLoopbackURLs is set.
+// ValidateURL checks that serverURL is http/https and not pointing at private/loopback/reserved targets unless AllowLoopbackURLs is set.
 func (c *Client) ValidateURL(rawURL string) error {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return fmt.Errorf("url_not_allowed: invalid MCP URL: %w", err)
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("url_not_allowed: unsupported MCP URL scheme %q", u.Scheme)
-	}
-	if c.AllowLoopbackURLs {
-		return nil
-	}
-	host := u.Hostname()
-	if strings.EqualFold(host, "localhost") {
-		return fmt.Errorf("url_not_allowed: loopback host forbidden")
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-			return fmt.Errorf("url_not_allowed: private/loopback IP %s forbidden", host)
-		}
-	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return c.ValidateURLWithCtx(ctx, rawURL)
+}
+
+// ValidateURLWithCtx validates rawURL using ctx for DNS resolution.
+func (c *Client) ValidateURLWithCtx(ctx context.Context, rawURL string) error {
+	return netguard.ValidateURL(ctx, rawURL, c.effectiveNetOpts())
 }
 
 // IsOwnerMutating reports whether owner config marks this MCP tool mutating.
@@ -180,7 +190,7 @@ func IsOwnerSafe(spec model.McpServerSpec, remoteName string) bool {
 }
 
 func (c *Client) rpc(ctx context.Context, ag *model.AgentConfig, spec model.McpServerSpec, sessionID, runID, callID, method string, params any) (map[string]any, string, error) {
-	if err := c.ValidateURL(spec.URL); err != nil {
+	if err := c.ValidateURLWithCtx(ctx, spec.URL); err != nil {
 		return nil, sessionID, err
 	}
 	id := c.reqSeq.Add(1)

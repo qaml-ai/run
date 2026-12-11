@@ -19,54 +19,6 @@ func leaseMatchesHead(h *agentHead, lease model.AgentLease) bool {
 }
 
 func (s *Store) casHeadFenced(ctx context.Context, lease model.AgentLease, mutate func(*agentHead) error) (agentHead, error) {
-	if s.fleet != nil && s.fleet.Enabled() {
-		for attempt := 0; attempt < 16; attempt++ {
-			h, etag, err := s.readAgentHead(ctx, lease.AgentID)
-			if errors.Is(err, store.ErrObjectNotFound) {
-				s.fleet.InvalidateAgent(lease.AgentID)
-				return agentHead{}, store.ErrLeaseLost
-			}
-			if err != nil {
-				return agentHead{}, err
-			}
-			if !leaseMatchesHead(&h, lease) {
-				s.fleet.InvalidateAgent(lease.AgentID)
-				return agentHead{}, store.ErrLeaseLost
-			}
-			if err := mutate(&h); err != nil {
-				return agentHead{}, err
-			}
-			b, err := json.Marshal(h)
-			if err != nil {
-				return agentHead{}, err
-			}
-			_, cErr := s.fleet.CommitFenced(ctx, FleetCommitBatch{
-				AgentID:      lease.AgentID,
-				OwnerID:      lease.OwnerID,
-				Epoch:        lease.Epoch,
-				ExpectedETag: etag,
-				HeadKey:      agentHeadKey(lease.AgentID),
-				HeadBody:     b,
-				EntrySeq:     h.EntrySeq,
-				EventSeq:     h.EventSeq,
-				UpdatedAt:    h.UpdatedAt,
-			})
-			if cErr == nil {
-				return h, nil
-			}
-			if errors.Is(cErr, store.ErrLeaseLost) {
-				s.fleet.InvalidateAgent(lease.AgentID)
-				return agentHead{}, store.ErrLeaseLost
-			}
-			if errors.Is(cErr, store.ErrPreconditionFailed) || errors.Is(cErr, store.ErrConflict) {
-				backoffCAS(ctx, attempt)
-				continue
-			}
-			return agentHead{}, cErr
-		}
-		return agentHead{}, store.ErrConflict
-	}
-
 	var fenceErr error
 	h, err := casJSON[agentHead](ctx, s.blobs, agentHeadKey(lease.AgentID), nil, func(doc *agentHead) error {
 		if !leaseMatchesHead(doc, lease) {
@@ -88,26 +40,18 @@ func (s *Store) casHeadFenced(ctx context.Context, lease model.AgentLease, mutat
 }
 
 func (s *Store) appendEntriesFenced(ctx context.Context, lease model.AgentLease, entriesToAdd []model.AgentEntry, extraMutate func(*agentHead) error) ([]model.AgentEntry, error) {
-	fleetEnabled := s.fleet != nil && s.fleet.Enabled()
 	for attempt := 0; attempt < 8; attempt++ {
-		h, etag, err := s.readAgentHead(ctx, lease.AgentID)
+		h, etag, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(lease.AgentID))
 		if errors.Is(err, store.ErrObjectNotFound) {
-			if fleetEnabled {
-				s.fleet.InvalidateAgent(lease.AgentID)
-			}
 			return nil, store.ErrLeaseLost
 		}
 		if err != nil {
 			return nil, err
 		}
 		if !leaseMatchesHead(&h, lease) {
-			if fleetEnabled {
-				s.fleet.InvalidateAgent(lease.AgentID)
-			}
 			return nil, store.ErrLeaseLost
 		}
 
-		var fleetSegs []FleetSegmentBlob
 		committed := make([]model.AgentEntry, 0, len(entriesToAdd))
 		if len(entriesToAdd) > 0 {
 			firstSeq := h.EntrySeq + 1
@@ -125,12 +69,8 @@ func (s *Store) appendEntriesFenced(ctx context.Context, lease model.AgentLease,
 			if mErr != nil {
 				return nil, mErr
 			}
-			if fleetEnabled {
-				fleetSegs = append(fleetSegs, FleetSegmentBlob{Key: segKey, Body: segBytes})
-			} else {
-				if _, pErr := s.blobs.PutIfNotExists(ctx, segKey, segBytes, "application/json"); pErr != nil && !errors.Is(pErr, store.ErrPreconditionFailed) {
-					return nil, pErr
-				}
+			if _, pErr := s.blobs.PutIfNotExists(ctx, segKey, segBytes, "application/json"); pErr != nil && !errors.Is(pErr, store.ErrPreconditionFailed) {
+				return nil, pErr
 			}
 			h.Segments = append(h.Segments, journalSegmentRef{
 				Key:      segKey,
@@ -157,12 +97,8 @@ func (s *Store) appendEntriesFenced(ctx context.Context, lease model.AgentLease,
 			if mErr != nil {
 				return nil, mErr
 			}
-			if fleetEnabled {
-				fleetSegs = append(fleetSegs, FleetSegmentBlob{Key: manKey, Body: manBytes})
-			} else {
-				if _, pErr := s.blobs.PutIfNotExists(ctx, manKey, manBytes, "application/json"); pErr != nil && !errors.Is(pErr, store.ErrPreconditionFailed) {
-					return nil, pErr
-				}
+			if _, pErr := s.blobs.PutIfNotExists(ctx, manKey, manBytes, "application/json"); pErr != nil && !errors.Is(pErr, store.ErrPreconditionFailed) {
+				return nil, pErr
 			}
 			h.JournalArchiveKey = manKey
 			h.Segments = append([]journalSegmentRef(nil), h.Segments[rollN:]...)
@@ -178,32 +114,6 @@ func (s *Store) appendEntriesFenced(ctx context.Context, lease model.AgentLease,
 		if err != nil {
 			return nil, err
 		}
-		if fleetEnabled {
-			_, cErr := s.fleet.CommitFenced(ctx, FleetCommitBatch{
-				AgentID:      lease.AgentID,
-				OwnerID:      lease.OwnerID,
-				Epoch:        lease.Epoch,
-				ExpectedETag: etag,
-				Segments:     fleetSegs,
-				HeadKey:      agentHeadKey(lease.AgentID),
-				HeadBody:     b,
-				EntrySeq:     h.EntrySeq,
-				EventSeq:     h.EventSeq,
-				UpdatedAt:    h.UpdatedAt,
-			})
-			if cErr == nil {
-				return committed, nil
-			}
-			if errors.Is(cErr, store.ErrLeaseLost) {
-				s.fleet.InvalidateAgent(lease.AgentID)
-				return nil, store.ErrLeaseLost
-			}
-			if errors.Is(cErr, store.ErrPreconditionFailed) || errors.Is(cErr, store.ErrConflict) {
-				backoffCAS(ctx, attempt)
-				continue
-			}
-			return nil, cErr
-		}
 		if _, pErr := s.blobs.PutIfMatch(ctx, agentHeadKey(lease.AgentID), etag, b, "application/json"); pErr != nil {
 			if errors.Is(pErr, store.ErrPreconditionFailed) {
 				backoffCAS(ctx, attempt)
@@ -213,10 +123,7 @@ func (s *Store) appendEntriesFenced(ctx context.Context, lease model.AgentLease,
 		}
 		return committed, nil
 	}
-	if cur, _, err := s.readAgentHead(ctx, lease.AgentID); err == nil && !leaseMatchesHead(&cur, lease) {
-		if fleetEnabled {
-			s.fleet.InvalidateAgent(lease.AgentID)
-		}
+	if cur, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(lease.AgentID)); err == nil && !leaseMatchesHead(&cur, lease) {
 		return nil, store.ErrLeaseLost
 	}
 	return nil, store.ErrConflict
@@ -248,7 +155,7 @@ func (s *Store) ClearAgentCrashStrikesFenced(ctx context.Context, lease model.Ag
 }
 
 func (s *Store) BeginRunFenced(ctx context.Context, lease model.AgentLease, runID, prompt, billingModel string, now int64) (*model.AgentEntry, *model.AgentEventRecord, error) {
-	h, _, err := s.readAgentHead(ctx, lease.AgentID)
+	h, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(lease.AgentID))
 	if errors.Is(err, store.ErrObjectNotFound) {
 		return nil, nil, store.ErrLeaseLost
 	}
@@ -470,7 +377,7 @@ func (s *Store) CommitToolResultFenced(ctx context.Context, lease model.AgentLea
 }
 
 func (s *Store) DrainSteersFenced(ctx context.Context, lease model.AgentLease, runID string, now int64) ([]model.AgentEntry, error) {
-	h, _, err := s.readAgentHead(ctx, lease.AgentID)
+	h, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(lease.AgentID))
 	if errors.Is(err, store.ErrObjectNotFound) {
 		return nil, store.ErrLeaseLost
 	}
@@ -599,6 +506,45 @@ func (s *Store) AppendEntryFenced(ctx context.Context, lease model.AgentLease, e
 	entries, err := s.appendEntriesFenced(ctx, lease, []model.AgentEntry{entry}, nil)
 	if err != nil {
 		return model.AgentEntry{}, err
+	}
+	return entries[0], nil
+}
+
+// CommitCompactionFenced atomically records the compaction entry and any settlement item
+// inside the fenced agent head CAS before materializing the durable settlement outbox item.
+func (s *Store) CommitCompactionFenced(ctx context.Context, lease model.AgentLease, entry model.AgentEntry, settlement *model.SettlementOutboxItem) (model.AgentEntry, error) {
+	if settlement != nil && settlement.RefID != "" {
+		if _, err := putJSON(ctx, s.blobs, activeAgentKey(lease.AgentID), agentKeyPtrDoc{AgentID: lease.AgentID}); err != nil {
+			return model.AgentEntry{}, err
+		}
+	}
+	entries, err := s.appendEntriesFenced(ctx, lease, []model.AgentEntry{entry}, func(h *agentHead) error {
+		if settlement != nil && settlement.RefID != "" {
+			already := false
+			for _, ps := range h.PendingSettlements {
+				if ps.RefID == settlement.RefID {
+					already = true
+					break
+				}
+			}
+			if !already {
+				h.PendingSettlements = append(h.PendingSettlements, *settlement)
+			}
+		}
+		if entry.CreatedAt > h.UpdatedAt {
+			h.UpdatedAt = entry.CreatedAt
+		}
+		return nil
+	})
+	if err != nil {
+		return model.AgentEntry{}, err
+	}
+	if settlement != nil && settlement.RefID != "" {
+		if _, oErr := putJSONIfNotExists(ctx, s.blobs, settlementOutboxKey(settlement.RefID), settlementOutboxDoc{
+			Item: *settlement,
+		}); oErr != nil && !errors.Is(oErr, store.ErrPreconditionFailed) {
+			return model.AgentEntry{}, oErr
+		}
 	}
 	return entries[0], nil
 }

@@ -269,11 +269,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v2/workflows/{handle}", s.handleGetWorkflowByHandle)
 	mux.HandleFunc("POST /v2/workflows/{handle}/cancel", s.handleCancelWorkflowByHandle)
 
-	// Internal peer-to-peer fleet endpoints (HMAC-authenticated)
-	mux.HandleFunc("POST /internal/fleet/replicate", s.handleFleetReplicate)
-	mux.HandleFunc("GET /internal/fleet/wal", s.handleFleetGetWAL)
-	mux.HandleFunc("POST /internal/fleet/ack-uploaded", s.handleFleetAckUploaded)
-
 	return s.withCORS(s.withPeerHopGuard(mux))
 }
 
@@ -336,9 +331,12 @@ func readOptionalJSON(r *http.Request, dst any) error {
 		return nil
 	}
 	defer r.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxForwardBodyBytes+1))
 	if err != nil {
 		return err
+	}
+	if len(raw) > maxForwardBodyBytes {
+		return apierr.New("payload_too_large", "Request body exceeds 4 MiB limit")
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return nil

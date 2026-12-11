@@ -484,14 +484,3 @@ func ResolveResponseCost(rawModel, defaultModel string, resp Response, live *Ope
 	}
 	return ResponseCost{CostUSD: 0, CostSource: "estimate"}
 }
-
-// ComputeCostUSD resolves reported OpenRouter cost or known catalog estimate (returns 0 without hardcoded fallback if unknown).
-func ComputeCostUSD(modelID string, usage Usage) (costUSD float64, source string) {
-	if usage.BilledCostUSD != nil {
-		return model.RoundUSD(*usage.BilledCostUSD), "openrouter"
-	}
-	if est, ok := ComputeCatalogEstimateUSD(modelID, "", usage, nil); ok {
-		return est, "estimate"
-	}
-	return 0, "unknown"
-}

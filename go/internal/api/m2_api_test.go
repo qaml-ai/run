@@ -40,6 +40,7 @@ func setupM2Server(t *testing.T, storeDir, modelURL string) (*httptest.Server, *
 		OpenRouterAPIKey:             "or-platform-test",
 		OpenRouterBaseURL:            modelURL,
 		SandboxDriver:                "fake",
+		AllowDevFakeSandbox:          true,
 		AllowMockModels:              true,
 		AllowLoopbackURLs:            true,
 		WorkflowSleepParkThresholdMs: 40,

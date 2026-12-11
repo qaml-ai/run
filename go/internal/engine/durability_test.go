@@ -254,7 +254,7 @@ func runKillRestartMidTurnTest(t *testing.T, st store.Store, spawn func(modelURL
 			llm.WriteSSEDone(w, fl)
 		case 1:
 			llm.WriteSSEChunk(w, fl, map[string]any{
-				"id": "gen_t2_killed",
+				"id":      "gen_t2_killed",
 				"choices": []map[string]any{{"delta": map[string]any{"content": "partial..."}}},
 			})
 			select {

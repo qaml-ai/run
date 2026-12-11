@@ -58,11 +58,14 @@ func NewDriver(cfg config.Config) (Driver, error) {
 	case "sprites":
 		return NewFlySpritesDriver(cfg.FlySpritesAPIURL, cfg.FlySpritesToken, cfg.FlySpritesOrg), nil
 	case "fake":
+		if !cfg.AllowDevFakeSandbox {
+			return nil, fmt.Errorf("fake sandbox driver is disabled unless CAMELRUN_ALLOW_DEV_FAKE_SANDBOX=true is explicitly set (dev/test only)")
+		}
 		dir := cfg.SandboxDir
 		if dir == "" && cfg.StoreFSRoot != "" {
 			dir = filepath.Join(cfg.StoreFSRoot, "workspaces")
 		}
-		return NewFakeDriver(dir)
+		return NewFakeDriver(dir, cfg.AllowDevFakeSandbox)
 	default:
 		return nil, fmt.Errorf("unknown sandbox driver %q (supported: sprites, fake)", cfg.SandboxDriver)
 	}

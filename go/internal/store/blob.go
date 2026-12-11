@@ -21,7 +21,7 @@ type ObjectMeta struct {
 	ContentType string
 }
 
-// ObjectStore abstracts portable blob storage (in-memory, filesystem w/ flock CAS, or S3/R2/MinIO).
+// ObjectStore abstracts portable blob storage (in-memory, filesystem w/ flock CAS, S3/R2/MinIO, S3 Express, or Azure Blob).
 type ObjectStore interface {
 	Put(ctx context.Context, key string, data []byte, contentType string) (ObjectMeta, error)
 	PutIfNotExists(ctx context.Context, key string, data []byte, contentType string) (ObjectMeta, error)
@@ -30,5 +30,8 @@ type ObjectStore interface {
 	GetRange(ctx context.Context, key string, offset, limit int64) (io.ReadCloser, ObjectMeta, error)
 	Head(ctx context.Context, key string) (ObjectMeta, error)
 	Delete(ctx context.Context, key string) error
+	// List returns objects whose Key starts with prefix and satisfies Key > startAfter (UTF-8 byte order),
+	// sorted strictly ascending lexicographically by Key, and truncated to at most limit items when limit > 0
+	// (or all matching items when limit <= 0). Every backend MUST uphold this contract.
 	List(ctx context.Context, prefix, startAfter string, limit int) ([]ObjectMeta, error)
 }

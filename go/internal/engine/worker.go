@@ -25,13 +25,17 @@ type Runner struct {
 	Engine            *Engine
 	WorkerID          string
 	PollInterval      time.Duration
+	PollMaxInterval   time.Duration
 	MaxConcurrentRuns int
 
 	// OnWakeWorkflow resumes a parked or interrupted workflow when its wake job fires.
 	OnWakeWorkflow func(ctx context.Context, agentID, workflowID string)
 
-	wakeCh        chan struct{}
-	lastReconcile atomic.Int64
+	runWakeCh        chan struct{}
+	jobWakeCh        chan struct{}
+	settleWakeCh     chan struct{}
+	lastReconcile    atomic.Int64
+	nextLocalTimerMs atomic.Int64
 
 	mu       sync.Mutex
 	inflight map[string]struct{}
@@ -39,7 +43,7 @@ type Runner struct {
 	wg       sync.WaitGroup
 }
 
-// NewRunner creates a Runner for e.
+// NewRunner creates a Runner for e with adaptive idle polling backoff bounded by e.Cfg.WorkerPollMaxInterval.
 func NewRunner(e *Engine, workerID string, pollInterval time.Duration) *Runner {
 	if workerID == "" {
 		workerID = crypto.RandomID("wrk", 6)
@@ -47,22 +51,92 @@ func NewRunner(e *Engine, workerID string, pollInterval time.Duration) *Runner {
 	if pollInterval <= 0 {
 		pollInterval = 100 * time.Millisecond
 	}
-	return &Runner{
+	var pollMax time.Duration
+	if e != nil && e.Cfg.WorkerPollMaxInterval > 0 {
+		pollMax = e.Cfg.WorkerPollMaxInterval
+	} else {
+		pollMax = min(3*time.Second, max(pollInterval*20, 200*time.Millisecond))
+	}
+	pollMax = max(pollMax, pollInterval)
+	r := &Runner{
 		Engine:            e,
 		WorkerID:          workerID,
 		PollInterval:      pollInterval,
+		PollMaxInterval:   pollMax,
 		MaxConcurrentRuns: 16,
-		wakeCh:            make(chan struct{}, 1),
+		runWakeCh:         make(chan struct{}, 1),
+		jobWakeCh:         make(chan struct{}, 1),
+		settleWakeCh:      make(chan struct{}, 1),
 		inflight:          make(map[string]struct{}),
+	}
+	if e != nil {
+		if e.OnSettlementEnqueued == nil {
+			e.OnSettlementEnqueued = r.WakeSettlements
+		}
+		if e.OnJobEnqueued == nil {
+			e.OnJobEnqueued = r.Wake
+		}
+	}
+	return r
+}
+
+func (r *Runner) effectivePollMax() time.Duration {
+	if r.PollMaxInterval > 0 {
+		return max(r.PollMaxInterval, r.PollInterval)
+	}
+	return max(min(3*time.Second, max(r.PollInterval*20, 200*time.Millisecond)), r.PollInterval)
+}
+
+func signalWake(ch chan struct{}) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
 	}
 }
 
-// Wake hints the background loop to poll immediately without waiting for PollInterval.
-func (r *Runner) Wake() {
+func sleepOrWake(ctx context.Context, wake <-chan struct{}, d time.Duration) (woken bool, cancelled bool) {
+	timer := time.NewTimer(max(time.Millisecond, d))
+	defer timer.Stop()
 	select {
-	case r.wakeCh <- struct{}{}:
-	default:
+	case <-ctx.Done():
+		return false, true
+	case <-wake:
+		return true, false
+	case <-timer.C:
+		return false, false
 	}
+}
+
+// Wake hints the run and job polling loops to poll immediately and reset idle backoff.
+func (r *Runner) Wake() {
+	signalWake(r.runWakeCh)
+	signalWake(r.jobWakeCh)
+}
+
+// WakeSettlements hints the settlement outbox loop to drain immediately.
+func (r *Runner) WakeSettlements() {
+	signalWake(r.settleWakeCh)
+}
+
+// NotifyTimerAt records a locally scheduled future timer due timestamp (Unix ms)
+// and wakes the job loop so it can sleep precisely until the earliest due timer.
+func (r *Runner) NotifyTimerAt(runAtMs int64) {
+	if runAtMs > 0 {
+		now := nowMs()
+		for {
+			cur := r.nextLocalTimerMs.Load()
+			if cur > now && cur <= runAtMs {
+				break
+			}
+			if r.nextLocalTimerMs.CompareAndSwap(cur, runAtMs) {
+				break
+			}
+		}
+	}
+	signalWake(r.jobWakeCh)
 }
 
 // Start runs the background polling loops until ctx is cancelled, waiting for all loops and in-flight runs when WaitShutdown is called.
@@ -96,30 +170,37 @@ func (r *Runner) ReconcileOnce(ctx context.Context) int {
 
 func (r *Runner) runLoop(ctx context.Context) {
 	r.ReconcileOnce(ctx)
-	ticker := time.NewTicker(r.PollInterval)
-	defer ticker.Stop()
+	maxBackoff := r.effectivePollMax()
+	backoff := r.PollInterval
 	for {
-		r.DispatchOnce(ctx)
-		select {
-		case <-ctx.Done():
+		found := r.DispatchOnce(ctx) > 0
+		if found {
+			backoff = r.PollInterval
+		}
+		woken, cancelled := sleepOrWake(ctx, r.runWakeCh, backoff)
+		if cancelled {
 			return
-		case <-r.wakeCh:
-		case <-ticker.C:
+		}
+		if woken || found {
+			backoff = r.PollInterval
+		} else {
+			backoff = min(maxBackoff, max(r.PollInterval, backoff)*2)
 		}
 	}
 }
 
-// DispatchOnce claims runnable runs and launches non-duplicate goroutines for each.
-func (r *Runner) DispatchOnce(ctx context.Context) {
+// DispatchOnce claims runnable runs and launches non-duplicate goroutines for each,
+// returning the number of claimed runs.
+func (r *Runner) DispatchOnce(ctx context.Context) int {
 	r.mu.Lock()
 	active := len(r.inflight)
 	r.mu.Unlock()
 	if active >= r.MaxConcurrentRuns {
-		return
+		return 0
 	}
 	claims, err := r.Engine.Store.ClaimRunnableRuns(ctx, r.MaxConcurrentRuns-active, nowMs())
 	if err != nil {
-		return
+		return 0
 	}
 	for _, cl := range claims {
 		r.mu.Lock()
@@ -142,17 +223,26 @@ func (r *Runner) DispatchOnce(ctx context.Context) {
 			_ = r.Engine.ExecuteRun(ctx, agentID, runID, r.WorkerID)
 		}(cl.AgentID, cl.RunID)
 	}
+	return len(claims)
 }
 
 func (r *Runner) settlementLoop(ctx context.Context) {
-	ticker := time.NewTicker(max(200*time.Millisecond, r.PollInterval*5))
-	defer ticker.Stop()
+	base := max(250*time.Millisecond, r.PollInterval*5)
+	maxBackoff := max(5*time.Second, r.effectivePollMax()*2)
+	backoff := base
 	for {
-		r.DrainSettlementsOnce(ctx)
-		select {
-		case <-ctx.Done():
+		found := r.DrainSettlementsOnce(ctx) > 0
+		if found {
+			backoff = base
+		}
+		woken, cancelled := sleepOrWake(ctx, r.settleWakeCh, backoff)
+		if cancelled {
 			return
-		case <-ticker.C:
+		}
+		if woken || found {
+			backoff = base
+		} else {
+			backoff = min(maxBackoff, backoff*2)
 		}
 	}
 }
@@ -165,11 +255,11 @@ func (r *Runner) jobLockTTL() time.Duration {
 	return d
 }
 
-// DrainSettlementsOnce processes due items in settlement_outbox idempotently.
-func (r *Runner) DrainSettlementsOnce(ctx context.Context) {
+// DrainSettlementsOnce processes due items in settlement_outbox idempotently, returning the claimed count.
+func (r *Runner) DrainSettlementsOnce(ctx context.Context) int {
 	due, err := r.Engine.Store.ClaimDueSettlements(ctx, 20, r.jobLockTTL(), nowMs())
 	if err != nil {
-		return
+		return 0
 	}
 	for _, item := range due {
 		if _, err := r.Engine.Store.SettleUsage(ctx, item, nowMs()); err != nil {
@@ -180,31 +270,69 @@ func (r *Runner) DrainSettlementsOnce(ctx context.Context) {
 		}
 		_ = r.Engine.Store.MarkSettlementDone(ctx, item.RefID, nowMs())
 	}
+	return len(due)
+}
+
+type nextTimerDueProvider interface {
+	NextKnownTimerDueMs() int64
+}
+
+func (r *Runner) nextTimerSleep(backoff, maxBackoff time.Duration) time.Duration {
+	now := nowMs()
+	var earliest int64
+	if local := r.nextLocalTimerMs.Load(); local > 0 {
+		if local <= now {
+			r.nextLocalTimerMs.CompareAndSwap(local, 0)
+		} else {
+			earliest = local
+		}
+	}
+	if r.Engine != nil {
+		if prov, ok := r.Engine.Store.(nextTimerDueProvider); ok {
+			if storeDue := prov.NextKnownTimerDueMs(); storeDue > now && (earliest == 0 || storeDue < earliest) {
+				earliest = storeDue
+			}
+		}
+	}
+	if earliest > now {
+		untilDue := time.Until(time.UnixMilli(earliest)) + 5*time.Millisecond
+		return min(maxBackoff, max(5*time.Millisecond, untilDue))
+	}
+	return min(maxBackoff, max(r.PollInterval, backoff))
 }
 
 func (r *Runner) jobLoop(ctx context.Context) {
-	ticker := time.NewTicker(max(50*time.Millisecond, r.PollInterval))
-	defer ticker.Stop()
+	maxBackoff := r.effectivePollMax()
+	backoff := r.PollInterval
 	for {
-		if nowMs()-r.lastReconcile.Load() >= defaultReconcileIntervalMs {
+		reconcileThreshold := max(int64(defaultReconcileIntervalMs), maxBackoff.Milliseconds())
+		if nowMs()-r.lastReconcile.Load() >= reconcileThreshold {
 			r.ReconcileOnce(ctx)
 		}
-		r.ProcessJobsOnce(ctx)
-		select {
-		case <-ctx.Done():
+		found := r.ProcessJobsOnce(ctx) > 0
+		if found {
+			backoff = r.PollInterval
+		}
+		waitDur := r.nextTimerSleep(backoff, maxBackoff)
+		woken, cancelled := sleepOrWake(ctx, r.jobWakeCh, waitDur)
+		if cancelled {
 			return
-		case <-r.wakeCh:
-		case <-ticker.C:
+		}
+		if woken || found {
+			backoff = r.PollInterval
+		} else {
+			backoff = min(maxBackoff, max(r.PollInterval, backoff)*2)
 		}
 	}
 }
 
 // ProcessJobsOnce claims and runs due background durable jobs (agent deletion, park timeouts,
-// MCP task polling, cron/interval schedules, pending OpenRouter cost polling, and workflow wakeups).
-func (r *Runner) ProcessJobsOnce(ctx context.Context) {
+// MCP task polling, cron/interval schedules, pending OpenRouter cost polling, and workflow wakeups),
+// returning the number of jobs claimed.
+func (r *Runner) ProcessJobsOnce(ctx context.Context) int {
 	jobs, err := r.Engine.Store.ClaimJobs(ctx, r.WorkerID, 10, r.jobLockTTL(), nowMs())
 	if err != nil {
-		return
+		return 0
 	}
 	for _, j := range jobs {
 		switch j.Kind {
@@ -271,6 +399,7 @@ func (r *Runner) ProcessJobsOnce(ctx context.Context) {
 			_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, nowMs())
 		}
 	}
+	return len(jobs)
 }
 
 func (r *Runner) handlePendingCostPollJob(ctx context.Context, j model.DurableJob) {
@@ -461,12 +590,12 @@ func (r *Runner) handleMcpTaskPollJob(ctx context.Context, j model.DurableJob) {
 
 	var detail struct {
 		McpTask struct {
-			ServerName     string `json:"serverName"`
-			ServerURL      string `json:"serverUrl"`
-			RemoteName     string `json:"remoteName"`
-			TaskID         string `json:"taskId"`
-			SessionID      string `json:"sessionId"`
-			PollIntervalMs int64  `json:"pollIntervalMs"`
+			ServerName      string `json:"serverName"`
+			ServerURL       string `json:"serverUrl"`
+			RemoteName      string `json:"remoteName"`
+			TaskID          string `json:"taskId"`
+			SessionID       string `json:"sessionId"`
+			PollIntervalMs  int64  `json:"pollIntervalMs"`
 			PendingInputKey string `json:"pendingInputKey"`
 		} `json:"mcpTask"`
 	}
@@ -530,13 +659,13 @@ func (r *Runner) handleMcpTaskPollJob(ctx context.Context, j model.DurableJob) {
 		var prompt map[string]any
 		if tr.InputRequest != nil {
 			prompt = map[string]any{
-				"mcpTask":       true,
-				"tool":          wait.ToolName,
-				"taskId":        tr.TaskID,
-				"key":           tr.InputKey,
-				"question":      tr.InputRequest.Message,
-				"mode":          tr.InputRequest.Mode,
-				"elicitation":   tr.InputRequest,
+				"mcpTask":     true,
+				"tool":        wait.ToolName,
+				"taskId":      tr.TaskID,
+				"key":         tr.InputKey,
+				"question":    tr.InputRequest.Message,
+				"mode":        tr.InputRequest.Mode,
+				"elicitation": tr.InputRequest,
 			}
 		} else {
 			prompt = map[string]any{

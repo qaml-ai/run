@@ -9,6 +9,24 @@ import (
 	"github.com/qaml-ai/run/go/internal/fleet"
 )
 
+const maxForwardBodyBytes = 4 * 1024 * 1024
+
+func readBoundedBody(r *http.Request, maxBytes int64) ([]byte, error) {
+	if r.Body == nil {
+		return nil, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	_ = r.Body.Close()
+	if err != nil {
+		return nil, apierr.New("invalid_request", "Failed to read request body")
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, apierr.New("payload_too_large", "Request body exceeds 4 MiB limit")
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	return raw, nil
+}
+
 func (s *Server) withPeerHopGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(fleet.HeaderPeerHop) != "" {
@@ -16,16 +34,10 @@ func (s *Server) withPeerHopGuard(next http.Handler) http.Handler {
 				apierr.WriteJSON(w, apierr.New("unauthorized", "Peer routing is not enabled on this node"))
 				return
 			}
-			var body []byte
-			if r.Body != nil {
-				raw, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
-				_ = r.Body.Close()
-				if err != nil {
-					apierr.WriteJSON(w, apierr.New("invalid_request", "Failed to read peer request body"))
-					return
-				}
-				body = raw
-				r.Body = io.NopCloser(bytes.NewReader(body))
+			body, err := readBoundedBody(r, maxForwardBodyBytes)
+			if err != nil {
+				apierr.WriteJSON(w, err)
+				return
 			}
 			if err := s.Fleet.Router.VerifyIncomingPeerHop(r, body); err != nil {
 				apierr.WriteJSON(w, apierr.New("forbidden", "Invalid or replayed peer signature"))
@@ -36,36 +48,13 @@ func (s *Server) withPeerHopGuard(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) handleFleetReplicate(w http.ResponseWriter, r *http.Request) {
-	if s.Fleet == nil || s.Fleet.Replicator == nil {
-		apierr.WriteJSON(w, apierr.New("not_found", "Fleet replication is not enabled"))
-		return
-	}
-	s.Fleet.Replicator.HandleReplicate(w, r)
-}
-
-func (s *Server) handleFleetGetWAL(w http.ResponseWriter, r *http.Request) {
-	if s.Fleet == nil || s.Fleet.Replicator == nil {
-		apierr.WriteJSON(w, apierr.New("not_found", "Fleet replication is not enabled"))
-		return
-	}
-	s.Fleet.Replicator.HandleGetWAL(w, r)
-}
-
-func (s *Server) handleFleetAckUploaded(w http.ResponseWriter, r *http.Request) {
-	if s.Fleet == nil || s.Fleet.Replicator == nil {
-		apierr.WriteJSON(w, apierr.New("not_found", "Fleet replication is not enabled"))
-		return
-	}
-	s.Fleet.Replicator.HandleAckUploaded(w, r)
-}
-
 func (s *Server) forwardToOwnerIfRemote(w http.ResponseWriter, r *http.Request, agentID string) bool {
 	if s.Fleet == nil || s.Fleet.Router == nil || !s.Fleet.Router.Enabled() {
 		return false
 	}
 	if r.Header.Get(fleet.HeaderPeerHop) != "" {
-		if _, _, _, remote := s.Fleet.Nodes.ResolveAgentOwner(r.Context(), agentID); remote {
+		ownerID, _, _, _ := s.Fleet.Nodes.ResolveAgentOwner(r.Context(), agentID)
+		if ownerID != s.Fleet.Nodes.SelfID() {
 			w.Header().Set(fleet.HeaderOwnerStale, "1")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return true
@@ -74,14 +63,12 @@ func (s *Server) forwardToOwnerIfRemote(w http.ResponseWriter, r *http.Request, 
 	}
 	var body []byte
 	if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
-		raw, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
-		_ = r.Body.Close()
+		var err error
+		body, err = readBoundedBody(r, maxForwardBodyBytes)
 		if err != nil {
-			apierr.WriteJSON(w, apierr.New("invalid_request", "Failed to read request body"))
+			apierr.WriteJSON(w, err)
 			return true
 		}
-		body = raw
-		r.Body = io.NopCloser(bytes.NewReader(body))
 	}
 	return s.Fleet.Router.TryForwardHTTP(w, r, agentID, body)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -444,7 +445,20 @@ func (s *Store) EnqueueJob(ctx context.Context, job model.DurableJob) error {
 	if oldTimer != "" && oldTimer != doc.TimerKey {
 		_ = s.blobs.Delete(ctx, oldTimer)
 	}
+	s.recordNextTimerDue(job.RunAt)
 	return nil
+}
+
+func parseTimerKeyRunAt(rest string) int64 {
+	slash := strings.IndexByte(rest, '/')
+	if slash < 0 || len(rest) < slash+14 {
+		return 0
+	}
+	ts, err := strconv.ParseInt(rest[slash+1:slash+14], 10, 64)
+	if err != nil || ts <= 0 {
+		return 0
+	}
+	return ts
 }
 
 func (s *Store) ClaimJobs(ctx context.Context, ownerID string, limit int, lockDuration time.Duration, now int64) ([]model.DurableJob, error) {
@@ -457,6 +471,12 @@ func (s *Store) ClaimJobs(ctx context.Context, ownerID string, limit int, lockDu
 
 	startShard := int((s.timerShard.Add(1) - 1) % QueueShardCount)
 	var claimed []model.DurableJob
+	var earliestFuture int64
+	noteFuture := func(ts int64) {
+		if ts > now && (earliestFuture == 0 || ts < earliestFuture) {
+			earliestFuture = ts
+		}
+	}
 
 	for off := 0; off < QueueShardCount && len(claimed) < limit; off++ {
 		sh := (startShard + off) % QueueShardCount
@@ -494,6 +514,7 @@ func (s *Store) ClaimJobs(ctx context.Context, ownerID string, limit int, lockDu
 				}
 				rest := strings.TrimPrefix(m.Key, prefix)
 				if len(rest) >= 12 && rest[:12] > nowBucket {
+					noteFuture(parseTimerKeyRunAt(rest))
 					hitFuture = true
 					break
 				}
@@ -507,13 +528,20 @@ func (s *Store) ClaimJobs(ctx context.Context, ownerID string, limit int, lockDu
 
 				var outJob *model.DurableJob
 				stale := false
+				var notDueAt int64
 				_, cErr := casJSON[jobDoc](ctx, s.blobs, jobObjKey(idx.JobID), nil, func(d *jobDoc) error {
+					notDueAt = 0
 					if d.TimerKey != m.Key || d.Job.State == "completed" || d.Job.State == "dead" {
 						stale = true
 						return store.ErrConflict
 					}
 					due := (d.Job.State == "pending" && d.Job.RunAt <= now) || (d.Job.State == "running" && d.Job.LockedUntil <= now)
 					if !due {
+						if d.Job.State == "pending" && d.Job.RunAt > now {
+							notDueAt = d.Job.RunAt
+						} else if d.Job.State == "running" && d.Job.LockedUntil > now {
+							notDueAt = d.Job.LockedUntil
+						}
 						return store.ErrConflict
 					}
 					d.Job.State = "running"
@@ -530,6 +558,7 @@ func (s *Store) ClaimJobs(ctx context.Context, ownerID string, limit int, lockDu
 					_ = s.blobs.Delete(ctx, m.Key)
 					continue
 				}
+				noteFuture(notDueAt)
 				if cErr == nil && outJob != nil {
 					claimed = append(claimed, *outJob)
 					if len(claimed) >= limit {
@@ -558,6 +587,18 @@ func (s *Store) ClaimJobs(ctx context.Context, ownerID string, limit int, lockDu
 		s.cursorMu.Lock()
 		s.timerCursors[sh] = nextCursor
 		s.cursorMu.Unlock()
+	}
+
+	if len(claimed) == 0 {
+		s.nextDueMu.Lock()
+		if earliestFuture > 0 {
+			if s.nextTimerDueMs <= now || earliestFuture < s.nextTimerDueMs {
+				s.nextTimerDueMs = earliestFuture
+			}
+		} else if s.nextTimerDueMs <= now {
+			s.nextTimerDueMs = 0
+		}
+		s.nextDueMu.Unlock()
 	}
 
 	return claimed, nil
@@ -680,6 +721,9 @@ func (s *Store) failJobCAS(ctx context.Context, jobID string, fenced bool, owner
 	}
 	if oldTimer != "" && oldTimer != doc.TimerKey {
 		_ = s.blobs.Delete(ctx, oldTimer)
+	}
+	if nextRunAt > 0 {
+		s.recordNextTimerDue(nextRunAt)
 	}
 	return nil
 }

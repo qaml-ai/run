@@ -3,6 +3,7 @@ package mcpclient
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/qaml-ai/run/go/internal/model"
+	"github.com/qaml-ai/run/go/internal/netguard"
 )
 
 func TestMCPClientDiscoverSyncAndTasksLifecycle(t *testing.T) {
@@ -164,5 +166,64 @@ func TestMCPClientDiscoverSyncAndTasksLifecycle(t *testing.T) {
 	tr2, err := client.GetTask(ctx, ag, spec, tr1.SessionID, "tsk_1")
 	if err != nil || tr2.Status != "completed" || !strings.Contains(tr2.ResultText, "task-finished:accept") {
 		t.Fatalf("GetTask completed = (%+v, %v)", tr2, err)
+	}
+}
+
+func TestMCPClientSSRFBlocksResolvedPrivateIPsAndRedirects(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redir-metadata":
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+		case "/redir-rfc1918":
+			http.Redirect(w, r, "http://10.0.0.5/internal", http.StatusFound)
+		case "/redir-dns-private":
+			http.Redirect(w, r, "http://rebind-ten.example/mcp", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	srvAddr := strings.TrimPrefix(srv.URL, "http://")
+	opts := netguard.Options{
+		AllowLoopback: false,
+		LookupIPAddr: func(_ context.Context, host string) ([]net.IPAddr, error) {
+			switch host {
+			case "meta-dns.example":
+				return []net.IPAddr{{IP: net.ParseIP("169.254.169.254")}}, nil
+			case "ten-dns.example", "rebind-ten.example":
+				return []net.IPAddr{{IP: net.ParseIP("10.1.2.3")}}, nil
+			case "public-redir.example":
+				return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+			default:
+				return nil, &net.DNSError{Err: "nxdomain", Name: host}
+			}
+		},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, srvAddr)
+		},
+	}
+
+	client := NewWithOptions(opts, nil)
+	ctx := context.Background()
+	ag := &model.AgentConfig{ID: "ag_mcp_ssrf", TenantID: "tnt_1"}
+
+	// 1. Hostnames resolving to metadata 169.254.169.254 or RFC1918 10.1.2.3 must be refused.
+	for _, rawURL := range []string{"http://meta-dns.example/mcp", "http://ten-dns.example/mcp"} {
+		_, err := client.DiscoverTools(ctx, ag, model.McpServerSpec{Name: "evil", URL: rawURL})
+		if err == nil || !strings.Contains(err.Error(), "url_not_allowed") {
+			t.Fatalf("expected url_not_allowed for %s, got %v", rawURL, err)
+		}
+	}
+
+	// 2. Redirects from a public-resolving host to 169.254.169.254, 10.x, or private-resolving DNS must be refused.
+	for _, path := range []string{"/redir-metadata", "/redir-rfc1918", "/redir-dns-private"} {
+		_, err := client.DiscoverTools(ctx, ag, model.McpServerSpec{
+			Name: "redir",
+			URL:  "http://public-redir.example" + path,
+		})
+		if err == nil || !strings.Contains(err.Error(), "url_not_allowed") {
+			t.Fatalf("expected redirect %s to be blocked with url_not_allowed, got %v", path, err)
+		}
 	}
 }

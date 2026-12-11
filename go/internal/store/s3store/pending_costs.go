@@ -70,8 +70,14 @@ func (s *Store) RecordPendingCost(ctx context.Context, rec model.PendingCostReco
 	key := pendingCostObjKey(rec.TenantID, rec.RefID)
 	if _, err := putJSONIfNotExists(ctx, s.blobs, key, rec); err != nil {
 		if errors.Is(err, store.ErrPreconditionFailed) {
-			if existing, _, gErr := getJSON[model.PendingCostRecord](ctx, s.blobs, key); gErr == nil && existing.Attempts == 0 {
-				_ = s.enqueuePendingCostPoll(ctx, existing, baseDelayMs)
+			existing, _, gErr := getJSON[model.PendingCostRecord](ctx, s.blobs, key)
+			if gErr != nil {
+				return false, gErr
+			}
+			if existing.Attempts == 0 {
+				if eErr := s.enqueuePendingCostPoll(ctx, existing, baseDelayMs); eErr != nil {
+					return false, eErr
+				}
 			}
 			return false, nil
 		}

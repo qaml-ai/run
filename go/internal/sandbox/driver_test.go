@@ -18,7 +18,7 @@ import (
 func TestFakeDriverAndPathSafety(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	drv, err := NewFakeDriver(tmp)
+	drv, err := NewFakeDriver(tmp, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestFakeDriverAndPathSafety(t *testing.T) {
 	}
 
 	// Restart driver against same dir; ExecID replay should NOT re-run shell command!
-	drv2, _ := NewFakeDriver(tmp)
+	drv2, _ := NewFakeDriver(tmp, true)
 	res2, err := drv2.Exec(ctx, ag, ExecRequest{
 		AgentID: ag.ID,
 		Command: "echo $FOO && echo x >> '" + counterFile + "'",
@@ -146,7 +146,7 @@ func TestFakeDriverStripsServerEnvironmentSecrets(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("CAMELRUN_TEST_SECRET_LEAK", "top-secret-value")
 
-	drv, err := NewFakeDriver(tmp)
+	drv, err := NewFakeDriver(tmp, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,6 +175,22 @@ func TestFakeDriverStripsServerEnvironmentSecrets(t *testing.T) {
 func TestNewDriverRejectsUnknown(t *testing.T) {
 	if _, err := NewDriver(config.Config{SandboxDriver: "unknown-driver"}); err == nil {
 		t.Fatal("expected unknown sandbox driver to fail instead of falling back")
+	}
+	if _, err := NewDriver(config.Config{SandboxDriver: "fake"}); err == nil {
+		t.Fatal("expected fake sandbox driver to fail unless AllowDevFakeSandbox is explicitly set")
+	}
+	if _, err := NewFakeDriver(t.TempDir(), false); err == nil {
+		t.Fatal("expected NewFakeDriver(..., false) to refuse initialization")
+	}
+	if _, err := (&FakeDriver{BaseDir: t.TempDir()}).Exec(context.Background(), &model.AgentConfig{ID: "ag"}, ExecRequest{Command: "echo hi"}); err == nil {
+		t.Fatal("expected zero-value FakeDriver.Exec to refuse execution")
+	}
+	fakeDrv, err := NewDriver(config.Config{SandboxDriver: "fake", AllowDevFakeSandbox: true, SandboxDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("expected fake driver with AllowDevFakeSandbox=true to succeed, got %v", err)
+	}
+	if _, ok := fakeDrv.(*FakeDriver); !ok {
+		t.Fatalf("expected *FakeDriver, got %T", fakeDrv)
 	}
 	drv, err := NewDriver(config.Config{SandboxDriver: ""})
 	if err != nil {

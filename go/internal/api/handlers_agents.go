@@ -723,7 +723,10 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	})
-	s.Runner.ProcessJobsOnce(r.Context())
+	if s.Runner != nil {
+		s.Runner.Wake()
+		s.Runner.ProcessJobsOnce(r.Context())
+	}
 	if latest, gErr := s.Store.GetAgentDeletion(r.Context(), ag.TenantID, ag.ID); gErr == nil {
 		delRec = latest
 	}

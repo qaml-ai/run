@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -18,8 +19,9 @@ import (
 	"time"
 )
 
-// S3ObjectStore implements ObjectStore over any S3-compatible endpoint (Cloudflare R2, AWS S3, MinIO)
-// using pure Go AWS SigV4 signing with zero external SDK dependencies.
+// S3ObjectStore implements ObjectStore over any S3-compatible endpoint (Cloudflare R2, AWS S3,
+// MinIO, and AWS S3 Express One Zone via NewS3ExpressObjectStore) using pure Go AWS SigV4
+// signing with zero external SDK dependencies.
 type S3ObjectStore struct {
 	Endpoint  string
 	Bucket    string
@@ -27,6 +29,8 @@ type S3ObjectStore struct {
 	AccessKey string
 	SecretKey string
 	Client    *http.Client
+
+	express *s3ExpressState
 }
 
 // NewS3ObjectStore constructs an S3ObjectStore client.
@@ -42,6 +46,14 @@ func NewS3ObjectStore(endpoint, bucket, region, accessKey, secretKey string) *S3
 		SecretKey: secretKey,
 		Client:    &http.Client{Timeout: 30 * time.Second},
 	}
+}
+
+// CreateSessionCount returns how many CreateSession calls have been performed when backed by S3 Express.
+func (s *S3ObjectStore) CreateSessionCount() int64 {
+	if s.express == nil {
+		return 0
+	}
+	return s.express.createSessionCount()
 }
 
 func buildS3URL(endpoint, bucket, key, rawQuery string) (string, error) {
@@ -65,6 +77,9 @@ func buildS3URL(endpoint, bucket, key, rawQuery string) (string, error) {
 }
 
 func (s *S3ObjectStore) buildURL(key string, rawQuery string) (string, error) {
+	if s.express != nil {
+		return s.express.buildURL(s.Endpoint, s.Bucket, key, rawQuery)
+	}
 	return buildS3URL(s.Endpoint, s.Bucket, key, rawQuery)
 }
 
@@ -193,25 +208,35 @@ func (s *S3ObjectStore) signAndDoOnce(ctx context.Context, method, key string, q
 }
 
 func (s *S3ObjectStore) signAndDo(ctx context.Context, method, key string, query url.Values, body []byte, headers map[string]string) (*http.Response, error) {
-	var resp *http.Response
-	var err error
-	for attempt := 0; attempt < 5; attempt++ {
-		resp, err = s.signAndDoOnce(ctx, method, key, query, body, headers)
+	if s.express != nil {
+		return s.express.signAndDo(ctx, s, method, key, query, body, headers)
+	}
+	const maxAttempts = 6
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		resp, err := s.signAndDoOnce(ctx, method, key, query, body, headers)
 		if err != nil {
 			return nil, err
 		}
 		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
 			return resp, nil
 		}
+		if attempt == maxAttempts-1 {
+			return resp, nil
+		}
 		_ = resp.Body.Close()
 		backoff := time.Duration(10*(1<<attempt)+rand.Intn(15)) * time.Millisecond
+		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil, ctx.Err()
-		case <-time.After(backoff):
+		case <-timer.C:
 		}
 	}
-	return s.signAndDoOnce(ctx, method, key, query, body, headers)
+	return nil, errors.New("s3 request exceeded retry budget")
 }
 
 func hmacSHA256(key []byte, data string) []byte {
@@ -355,6 +380,10 @@ type listBucketResultXML struct {
 }
 
 func (s *S3ObjectStore) List(ctx context.Context, prefix, startAfter string, limit int) ([]ObjectMeta, error) {
+	if s.express != nil {
+		return s.listExpress(ctx, prefix, startAfter, limit)
+	}
+
 	var out []ObjectMeta
 	contToken := ""
 

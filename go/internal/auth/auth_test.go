@@ -12,9 +12,9 @@ import (
 )
 
 type stubVerifier struct {
-	apiKey   *VerifiedAPIKey
-	agentTok *VerifiedAgentToken
-	repoTok  *VerifiedRepoToken
+	apiKey    *VerifiedAPIKey
+	agentTok  *VerifiedAgentToken
+	repoTok   *VerifiedRepoToken
 	repoCalls int
 }
 

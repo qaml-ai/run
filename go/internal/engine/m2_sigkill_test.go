@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -62,6 +63,7 @@ func TestM2WorkerHelperProcess(t *testing.T) {
 		OpenRouterPricesURL:     modelURL + "/models",
 		OpenRouterGenerationURL: modelURL + "/generation",
 		SandboxDriver:           "fake",
+		AllowDevFakeSandbox:     true,
 		AllowMockModels:         true,
 		AllowLoopbackURLs:       true,
 		LeaseTTL:                time.Duration(leaseMs) * time.Millisecond,
@@ -74,7 +76,7 @@ func TestM2WorkerHelperProcess(t *testing.T) {
 		fmt.Fprintf(os.Stderr, "signer: %v\n", err)
 		os.Exit(2)
 	}
-	sb, _ := sandbox.NewFakeDriver(storeDir + "/ws")
+	sb, _ := sandbox.NewFakeDriver(storeDir+"/ws", true)
 	mcpCli := mcpclient.New(true, signer)
 	mcpCli.MinPollIntervalMs = 20
 
@@ -627,9 +629,24 @@ func (b *blockingTool) Execute(ctx context.Context, _ engine.ExecutionMeta, _ ma
 	return "", ctx.Err()
 }
 
+func requireBlockingToolCancelled(t *testing.T, bt *blockingTool) time.Duration {
+	t.Helper()
+	select {
+	case <-bt.started:
+	default:
+		t.Fatal("blockingTool.Execute never started before run cancellation")
+	}
+	select {
+	case d := <-bt.cancelledAt:
+		return d
+	default:
+		t.Fatal("blockingTool.Execute did not observe ctx cancellation before ExecuteRun returned")
+		return 0
+	}
+}
+
 func TestLeaseRenewalTransientFailureCancelsBeforeTTL(t *testing.T) {
-	dir := t.TempDir()
-	rawSt := openTestFSStore(t, dir)
+	rawSt := s3store.New(store.NewMemObjectStore())
 	seedM2Tenant(t, rawSt, "tnt_rf", 2)
 	now := time.Now().UnixMilli()
 	_, tokHash := crypto.MintAgentToken("tnt_rf", "ag_rf")
@@ -682,11 +699,236 @@ func TestLeaseRenewalTransientFailureCancelsBeforeTTL(t *testing.T) {
 		t.Fatalf("expected ExecuteRun to cancel on repeated lease renewal error, got err=%v", err)
 	}
 	elapsed := time.Since(tStart)
-	<-bt.started
-	<-bt.cancelledAt
+	requireBlockingToolCancelled(t, bt)
 	if elapsed >= leaseTTL {
 		t.Fatalf("run cancellation took %v (>= leaseTTL %v); must cancel BEFORE TTL expires", elapsed, leaseTTL)
 	}
+}
+
+type hangingRenewStore struct {
+	store.Store
+	mu        sync.Mutex
+	deadlines []time.Duration
+}
+
+func (h *hangingRenewStore) RenewAgentLease(ctx context.Context, _ model.AgentLease, _ time.Duration, _ int64) (model.AgentLease, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		h.mu.Lock()
+		h.deadlines = append(h.deadlines, time.Until(dl))
+		h.mu.Unlock()
+	} else {
+		h.mu.Lock()
+		h.deadlines = append(h.deadlines, -1)
+		h.mu.Unlock()
+	}
+	<-ctx.Done()
+	return model.AgentLease{}, ctx.Err()
+}
+
+func TestLeaseRenewalHangingStoreCancelsBeforeExpiry(t *testing.T) {
+	rawSt := s3store.New(store.NewMemObjectStore())
+	seedM2Tenant(t, rawSt, "tnt_rh", 2)
+	now := time.Now().UnixMilli()
+	_, tokHash := crypto.MintAgentToken("tnt_rh", "ag_rh")
+	_, _, _ = rawSt.UpsertAgent(context.Background(), store.UpsertAgentParams{
+		Config: model.AgentConfig{
+			ID: "ag_rh", TenantID: "tnt_rh", Key: "rh-ag", Engine: "go-loop",
+			Model: "mock/default", Queue: model.QueueModeConfig{Mode: "each"},
+			Branch: "main", TokenHash: tokHash, CreatedAt: now, UpdatedAt: now,
+		},
+	})
+	_, _ = rawSt.CreateRun(context.Background(), model.RunRecord{
+		ID: "run_rh", AgentID: "ag_rh", TenantID: "tnt_rh", Status: model.RunStatusQueued,
+		Prompt: "hang renew", MaxSteps: 5, Usage: model.EmptyUsage(), StartedAt: now,
+	})
+
+	wrapped := &hangingRenewStore{Store: rawSt}
+	bt := &blockingTool{
+		started:     make(chan struct{}),
+		cancelledAt: make(chan time.Duration, 1),
+	}
+	reg := engine.NewRegistry(true)
+	reg.Register(bt)
+
+	llmCli := &scriptedLLM{
+		handler: func(req llm.Request) llm.Response {
+			return llm.Response{
+				Provider:   "mock",
+				ToolCalls:  []llm.ToolCall{{ID: "tc_rh1", Name: "slow_ctx_tool", ArgumentsJSON: `{}`}},
+				StopReason: "toolUse",
+			}
+		},
+	}
+
+	leaseTTL := 400 * time.Millisecond
+	eng := &engine.Engine{
+		Store: wrapped,
+		LLM:   llmCli,
+		Tools: reg,
+		Cfg: config.Config{
+			DefaultModel:       "mock/default",
+			AllowMockModels:    true,
+			LeaseTTL:           leaseTTL,
+			LeaseRenewInterval: 100 * time.Millisecond,
+		},
+	}
+
+	tStart := time.Now()
+	err := eng.ExecuteRun(context.Background(), "ag_rh", "run_rh", "wrk-rh")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected ExecuteRun to cancel when RenewAgentLease hangs, got err=%v", err)
+	}
+	elapsed := time.Since(tStart)
+	toolElapsed := requireBlockingToolCancelled(t, bt)
+	if elapsed >= leaseTTL {
+		t.Fatalf("hanging renew cancellation took %v (>= leaseTTL %v); must cancel before expiry", elapsed, leaseTTL)
+	}
+	wrapped.mu.Lock()
+	deadlines := append([]time.Duration(nil), wrapped.deadlines...)
+	wrapped.mu.Unlock()
+	if len(deadlines) == 0 {
+		t.Fatalf("expected at least 1 RenewAgentLease call")
+	}
+	if deadlines[0] <= 0 || deadlines[0] > (leaseTTL/3)+30*time.Millisecond {
+		t.Fatalf("expected per-call RenewAgentLease deadline <= ~leaseTTL/3 (%v), got %v", leaseTTL/3, deadlines)
+	}
+	t.Logf("hanging renew canceled run in %v (tool %v), call deadlines=%v", elapsed, toolElapsed, deadlines)
+}
+
+func TestLeaseRenewalHangingS3503RetriesRespectsDeadline(t *testing.T) {
+	mem := store.NewMemObjectStore()
+	var leasePuts atomic.Int64
+	s3Mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("list-type") == "2" {
+			prefix := r.URL.Query().Get("prefix")
+			startAfter := r.URL.Query().Get("start-after")
+			items, _ := mem.List(r.Context(), prefix, startAfter, 1000)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprint(w, `<ListBucketResult><IsTruncated>false</IsTruncated>`)
+			for _, it := range items {
+				_, _ = fmt.Fprintf(w, `<Contents><Key>%s</Key><Size>%d</Size><ETag>%s</ETag></Contents>`, it.Key, it.Size, it.ETag)
+			}
+			_, _ = fmt.Fprint(w, `</ListBucketResult>`)
+			return
+		}
+		key := strings.TrimPrefix(r.URL.Path, "/bkt/")
+		switch r.Method {
+		case http.MethodPut:
+			body, _ := io.ReadAll(r.Body)
+			if strings.HasSuffix(key, "/lease.json") && !strings.Contains(string(body), `"ExpiresAt":0`) && leasePuts.Add(1) >= 2 {
+				// Return slow 503s on renewal to exercise S3ObjectStore retries under renew deadline.
+				select {
+				case <-r.Context().Done():
+				case <-time.After(75 * time.Millisecond):
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+				return
+			}
+			if r.Header.Get("If-None-Match") == "*" {
+				meta, err := mem.PutIfNotExists(r.Context(), key, body, r.Header.Get("Content-Type"))
+				if errors.Is(err, store.ErrPreconditionFailed) {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+				w.Header().Set("ETag", meta.ETag)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if etag := r.Header.Get("If-Match"); etag != "" {
+				meta, err := mem.PutIfMatch(r.Context(), key, etag, body, r.Header.Get("Content-Type"))
+				if errors.Is(err, store.ErrPreconditionFailed) {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+				w.Header().Set("ETag", meta.ETag)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			meta, _ := mem.Put(r.Context(), key, body, r.Header.Get("Content-Type"))
+			w.Header().Set("ETag", meta.ETag)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			data, meta, err := mem.Get(r.Context(), key)
+			if errors.Is(err, store.ErrObjectNotFound) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("ETag", meta.ETag)
+			w.Header().Set("Content-Type", meta.ContentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		case http.MethodHead:
+			meta, err := mem.Head(r.Context(), key)
+			if errors.Is(err, store.ErrObjectNotFound) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("ETag", meta.ETag)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodDelete:
+			_ = mem.Delete(r.Context(), key)
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer s3Mock.Close()
+
+	s3Cli := store.NewS3ObjectStore(s3Mock.URL, "bkt", "us-east-1", "ak", "sk")
+	st := s3store.New(s3Cli)
+	seedM2Tenant(t, st, "tnt_rs3", 2)
+	now := time.Now().UnixMilli()
+	_, tokHash := crypto.MintAgentToken("tnt_rs3", "ag_rs3")
+	_, _, _ = st.UpsertAgent(context.Background(), store.UpsertAgentParams{
+		Config: model.AgentConfig{
+			ID: "ag_rs3", TenantID: "tnt_rs3", Key: "rs3-ag", Engine: "go-loop",
+			Model: "mock/default", Queue: model.QueueModeConfig{Mode: "each"},
+			Branch: "main", TokenHash: tokHash, CreatedAt: now, UpdatedAt: now,
+		},
+	})
+	_, _ = st.CreateRun(context.Background(), model.RunRecord{
+		ID: "run_rs3", AgentID: "ag_rs3", TenantID: "tnt_rs3", Status: model.RunStatusQueued,
+		Prompt: "s3 503 renew", MaxSteps: 5, Usage: model.EmptyUsage(), StartedAt: now,
+	})
+
+	bt := &blockingTool{
+		started:     make(chan struct{}),
+		cancelledAt: make(chan time.Duration, 1),
+	}
+	reg := engine.NewRegistry(true)
+	reg.Register(bt)
+	eng := &engine.Engine{
+		Store: st,
+		LLM: &scriptedLLM{
+			handler: func(req llm.Request) llm.Response {
+				return llm.Response{
+					Provider:   "mock",
+					ToolCalls:  []llm.ToolCall{{ID: "tc_rs3", Name: "slow_ctx_tool", ArgumentsJSON: `{}`}},
+					StopReason: "toolUse",
+				}
+			},
+		},
+		Tools: reg,
+		Cfg: config.Config{
+			DefaultModel:       "mock/default",
+			AllowMockModels:    true,
+			LeaseTTL:           360 * time.Millisecond,
+			LeaseRenewInterval: 90 * time.Millisecond,
+		},
+	}
+
+	tStart := time.Now()
+	err := eng.ExecuteRun(context.Background(), "ag_rs3", "run_rs3", "wrk-rs3")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected ExecuteRun to cancel on repeated S3 503 lease renewal retries, got err=%v", err)
+	}
+	elapsed := time.Since(tStart)
+	requireBlockingToolCancelled(t, bt)
+	if elapsed >= 360*time.Millisecond {
+		t.Fatalf("S3 503 renew retries took %v (>= leaseTTL 360ms); must cancel before expiry", elapsed)
+	}
+	if leasePuts.Load() < 2 {
+		t.Fatalf("expected at least 1 lease renewal PUT hitting S3 mock, got %d", leasePuts.Load())
+	}
+	t.Logf("S3 503 renew retries canceled cleanly in %v after %d lease PUTs", elapsed, leasePuts.Load())
 }
 
 func TestOpenRouterPendingCostLifecycleAndModelPriceUnknown(t *testing.T) {
@@ -767,6 +1009,7 @@ func TestOpenRouterPendingCostLifecycleAndModelPriceUnknown(t *testing.T) {
 		OpenRouterGenerationURL: orSrv.URL + "/generation",
 		PendingCostBaseDelayMs:  5,
 		SandboxDriver:           "fake",
+		AllowDevFakeSandbox:     true,
 		AllowMockModels:         true,
 		AllowLoopbackURLs:       true,
 		LeaseTTL:                500 * time.Millisecond,

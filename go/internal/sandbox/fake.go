@@ -21,13 +21,18 @@ const maxOutputBytes = 256 * 1024
 // FakeDriver implements Driver using local workspace directories and OS subprocesses.
 // Workspace files and idempotent exec receipts persist on disk across process restarts.
 type FakeDriver struct {
-	BaseDir string
-	mu      sync.Mutex
-	inited  map[string]bool
+	BaseDir  string
+	allowDev bool
+	mu       sync.Mutex
+	inited   map[string]bool
 }
 
 // NewFakeDriver creates a FakeDriver rooted at baseDir (or os.TempDir if empty).
-func NewFakeDriver(baseDir string) (*FakeDriver, error) {
+// Refuses to initialize unless allowDev is explicitly true (host shell exec runs as server uid).
+func NewFakeDriver(baseDir string, allowDev bool) (*FakeDriver, error) {
+	if !allowDev {
+		return nil, errors.New("fake sandbox driver requires explicit dev/test opt-in (allowDev=true)")
+	}
 	if strings.TrimSpace(baseDir) == "" {
 		baseDir = filepath.Join(os.TempDir(), "camelrun-workspaces")
 	}
@@ -35,8 +40,9 @@ func NewFakeDriver(baseDir string) (*FakeDriver, error) {
 		return nil, err
 	}
 	return &FakeDriver{
-		BaseDir: baseDir,
-		inited:  make(map[string]bool),
+		BaseDir:  baseDir,
+		allowDev: true,
+		inited:   make(map[string]bool),
 	}, nil
 }
 
@@ -80,6 +86,9 @@ func (f *FakeDriver) EnsureWorkspace(_ context.Context, ag *model.AgentConfig) e
 }
 
 func (f *FakeDriver) Exec(ctx context.Context, ag *model.AgentConfig, req ExecRequest) (ExecResult, error) {
+	if !f.allowDev {
+		return ExecResult{}, errors.New("fake sandbox driver refuses to execute without explicit dev opt-in")
+	}
 	if err := f.EnsureWorkspace(ctx, ag); err != nil {
 		return ExecResult{}, err
 	}

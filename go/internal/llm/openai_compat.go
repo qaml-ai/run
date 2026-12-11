@@ -19,23 +19,23 @@ import (
 
 // OpenAICompatClient streams chat completions from any OpenAI/OpenRouter-compatible endpoint.
 type OpenAICompatClient struct {
-	BaseURL    string
-	APIKey     string
-	Headers    map[string]string
-	HTTPClient *http.Client
+	BaseURL      string
+	APIKey       string
+	Headers      map[string]string
+	HTTPClient   *http.Client
 	IsOpenRouter bool
-	BYOK       bool
+	BYOK         bool
 }
 
 type openAIChatReq struct {
-	Model         string           `json:"model"`
-	Messages      []map[string]any `json:"messages"`
-	Tools         []map[string]any `json:"tools,omitempty"`
-	Stream        bool             `json:"stream"`
-	StreamOptions map[string]any   `json:"stream_options,omitempty"`
-	MaxTokens     int              `json:"max_tokens,omitempty"`
-	Temperature   *float64         `json:"temperature,omitempty"`
-	ResponseFormat map[string]any  `json:"response_format,omitempty"`
+	Model          string           `json:"model"`
+	Messages       []map[string]any `json:"messages"`
+	Tools          []map[string]any `json:"tools,omitempty"`
+	Stream         bool             `json:"stream"`
+	StreamOptions  map[string]any   `json:"stream_options,omitempty"`
+	MaxTokens      int              `json:"max_tokens,omitempty"`
+	Temperature    *float64         `json:"temperature,omitempty"`
+	ResponseFormat map[string]any   `json:"response_format,omitempty"`
 }
 
 // Stream sends a streaming chat-completions request and converts chunks into StreamEvents.

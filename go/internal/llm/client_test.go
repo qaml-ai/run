@@ -43,19 +43,27 @@ func TestModelAliasRetirementAndCost(t *testing.T) {
 	}
 
 	billed := 0.0042
-	cost, src := llm.ComputeCostUSD("openrouter/meta/muse-ember", llm.Usage{InputTokens: 1000, OutputTokens: 500, BilledCostUSD: &billed})
-	if cost != 0.0042 || src != "openrouter" {
-		t.Fatalf("ComputeCostUSD billed = (%v, %q)", cost, src)
+	rcBilled := llm.ResolveResponseCost("openrouter/meta/muse-ember", "azure/gpt-6-luna", llm.Response{
+		Provider: "openrouter",
+		Model:    "meta/muse-ember",
+		Usage:    llm.Usage{InputTokens: 1000, OutputTokens: 500, BilledCostUSD: &billed},
+	}, nil)
+	if rcBilled.Pending || rcBilled.Unknown || rcBilled.CostUSD != 0.0042 || rcBilled.CostSource != "openrouter" {
+		t.Fatalf("ResolveResponseCost billed = %+v", rcBilled)
 	}
-	est, estSrc := llm.ComputeCostUSD("azure/gpt-6-luna", llm.Usage{InputTokens: 1_000_000, OutputTokens: 1_000_000})
-	if est != 0.60 || estSrc != "estimate" {
-		t.Fatalf("ComputeCostUSD estimate = (%v, %q), want (0.6, estimate)", est, estSrc)
+	est, estOK := llm.ComputeCatalogEstimateUSD("azure/gpt-6-luna", "", llm.Usage{InputTokens: 1_000_000, OutputTokens: 1_000_000}, nil)
+	if !estOK || est != 0.60 {
+		t.Fatalf("ComputeCatalogEstimateUSD estimate = (%v, %v), want (0.6, true)", est, estOK)
 	}
 
 	// Unknown model never falls back to a hardcoded default price.
-	unkCost, unkSrc := llm.ComputeCostUSD("openai/unknown-future-model", llm.Usage{InputTokens: 1000, OutputTokens: 500})
-	if unkCost != 0 || unkSrc != "unknown" {
-		t.Fatalf("ComputeCostUSD unknown = (%v, %q), want (0, unknown)", unkCost, unkSrc)
+	rcUnk := llm.ResolveResponseCost("openai/unknown-future-model", "azure/gpt-6-luna", llm.Response{
+		Provider: "openai",
+		Model:    "unknown-future-model",
+		Usage:    llm.Usage{InputTokens: 1000, OutputTokens: 500},
+	}, nil)
+	if !rcUnk.Unknown || rcUnk.CostUSD != 0 {
+		t.Fatalf("ResolveResponseCost unknown = %+v, want Unknown=true CostUSD=0", rcUnk)
 	}
 	if st := llm.ModelPriceStatus("openrouter/openai/gpt-6-luna", "azure/gpt-6-luna", nil); st != "priced" {
 		t.Fatalf("ModelPriceStatus priced = %q", st)

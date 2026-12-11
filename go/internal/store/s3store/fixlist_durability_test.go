@@ -3,9 +3,14 @@ package s3store
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -660,5 +665,191 @@ func TestFaultInjectionKillPointsBetweenWrites(t *testing.T) {
 	entriesAfter, _ := st.ListAgentEntries(ctx, aid3)
 	if len(entriesAfter) != len(entriesBefore) {
 		t.Fatalf("UserEntryRecorded lost across input park/resume! before=%d after=%d", len(entriesBefore), len(entriesAfter))
+	}
+}
+
+func TestS3ExpressMockWithS3StoreTimersAndScans(t *testing.T) {
+	mem := store.NewMemObjectStore()
+	rng := rand.New(rand.NewSource(42))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("session") {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprintf(w, `<CreateSessionResult><Credentials><SessionToken>exp-tok</SessionToken><AccessKeyId>ak</AccessKeyId><SecretAccessKey>sk</SecretAccessKey><Expiration>%s</Expiration></Credentials></CreateSessionResult>`,
+				time.Now().UTC().Add(15*time.Minute).Format(time.RFC3339))
+			return
+		}
+		if r.Header.Get("x-amz-s3session-token") != "exp-tok" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.URL.Query().Get("list-type") == "2" {
+			if r.URL.Query().Has("start-after") {
+				w.WriteHeader(http.StatusNotImplemented)
+				_, _ = w.Write([]byte(`<Error><Code>NotImplemented</Code></Error>`))
+				return
+			}
+			pfx := r.URL.Query().Get("prefix")
+			if pfx != "" && !strings.HasSuffix(pfx, "/") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`<Error><Code>InvalidArgument</Code></Error>`))
+				return
+			}
+			all, _ := mem.List(r.Context(), pfx, "", 0)
+			// Deliberately scramble key order to simulate live S3 Express directory bucket listing.
+			scrambled := append([]store.ObjectMeta(nil), all...)
+			rng.Shuffle(len(scrambled), func(i, j int) { scrambled[i], scrambled[j] = scrambled[j], scrambled[i] })
+
+			const pageLimit = 4
+			offset := 0
+			if ct := r.URL.Query().Get("continuation-token"); ct != "" {
+				offset, _ = strconv.Atoi(ct)
+			}
+			end := min(offset+pageLimit, len(scrambled))
+			page := scrambled[offset:end]
+			type xmlItem struct {
+				Key  string `xml:"Key"`
+				Size int64  `xml:"Size"`
+				ETag string `xml:"ETag"`
+			}
+			var out struct {
+				XMLName               xml.Name  `xml:"ListBucketResult"`
+				Contents              []xmlItem `xml:"Contents"`
+				IsTruncated           bool      `xml:"IsTruncated"`
+				NextContinuationToken string    `xml:"NextContinuationToken,omitempty"`
+			}
+			for _, it := range page {
+				out.Contents = append(out.Contents, xmlItem{Key: it.Key, Size: it.Size, ETag: it.ETag})
+			}
+			if end < len(scrambled) {
+				out.IsTruncated = true
+				out.NextContinuationToken = strconv.Itoa(end)
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			_ = xml.NewEncoder(w).Encode(out)
+			return
+		}
+
+		key := strings.TrimPrefix(r.URL.Path, "/exp--use1-az4--x-s3/")
+		switch r.Method {
+		case http.MethodPut:
+			body, _ := io.ReadAll(r.Body)
+			if r.Header.Get("If-None-Match") == "*" {
+				m, err := mem.PutIfNotExists(r.Context(), key, body, r.Header.Get("Content-Type"))
+				if errors.Is(err, store.ErrPreconditionFailed) {
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				w.Header().Set("ETag", m.ETag)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if etag := r.Header.Get("If-Match"); etag != "" {
+				m, err := mem.PutIfMatch(r.Context(), key, etag, body, r.Header.Get("Content-Type"))
+				if errors.Is(err, store.ErrPreconditionFailed) {
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				w.Header().Set("ETag", m.ETag)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			m, _ := mem.Put(r.Context(), key, body, r.Header.Get("Content-Type"))
+			w.Header().Set("ETag", m.ETag)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			data, m, err := mem.Get(r.Context(), key)
+			if errors.Is(err, store.ErrObjectNotFound) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("ETag", m.ETag)
+			w.Header().Set("Content-Type", m.ContentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		case http.MethodHead:
+			m, err := mem.Head(r.Context(), key)
+			if errors.Is(err, store.ErrObjectNotFound) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("ETag", m.ETag)
+			w.Header().Set("Content-Length", strconv.FormatInt(m.Size, 10))
+			w.WriteHeader(http.StatusOK)
+		case http.MethodDelete:
+			_ = mem.Delete(r.Context(), key)
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	es := store.NewS3ExpressObjectStore(store.S3ExpressConfig{
+		Endpoint:  srv.URL,
+		Bucket:    "exp--use1-az4--x-s3",
+		Region:    "us-east-1",
+		AccessKey: "ak",
+		SecretKey: "sk",
+	})
+	st := New(es)
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	tid, aid := seedTestTenantAndAgent(t, st, "exp_scans", 16, now)
+
+	// 1. Due + future timers across shards: hitFuture MUST NOT cause due timers to be skipped!
+	for i := 0; i < 8; i++ {
+		runAt := now - int64((i+1)*1000)
+		if err := st.EnqueueJob(ctx, model.DurableJob{
+			ID: fmt.Sprintf("due_%02d", i), Kind: "park_timeout", JobKey: fmt.Sprintf("due_%02d", i),
+			PayloadJSON: json.RawMessage(`{}`), State: "pending", RunAt: runAt, MaxAttempts: 3, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 6; i++ {
+		futureAt := now + int64((i+5)*60_000)
+		if err := st.EnqueueJob(ctx, model.DurableJob{
+			ID: fmt.Sprintf("fut_%02d", i), Kind: "park_timeout", JobKey: fmt.Sprintf("fut_%02d", i),
+			PayloadJSON: json.RawMessage(`{}`), State: "pending", RunAt: futureAt, MaxAttempts: 3, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claimedJobs, err := st.ClaimJobs(ctx, "exp-wrk", 20, time.Minute, now)
+	if err != nil {
+		t.Fatalf("Express ClaimJobs: %v", err)
+	}
+	if len(claimedJobs) != 8 {
+		t.Fatalf("expected all 8 due jobs claimed despite unordered future timers on Express, got %d", len(claimedJobs))
+	}
+
+	// 2. Runnable run + active_agents reconcile + pending_costs scans (all use startAfter paging in s3store)
+	if _, err := st.CreateRun(ctx, model.RunRecord{
+		ID: "run_exp1", AgentID: aid, TenantID: tid, Status: model.RunStatusQueued,
+		Prompt: "hi", MaxSteps: 3, Usage: model.EmptyUsage(), StartedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Delete(ctx, runnableKey(now, aid, "run_exp1")); err != nil {
+		t.Fatal(err)
+	}
+	repaired, err := st.ReconcileActiveAgents(ctx, now+10)
+	if err != nil || repaired == 0 {
+		t.Fatalf("Express ReconcileActiveAgents = (%d, %v)", repaired, err)
+	}
+	claims, err := st.ClaimRunnableRuns(ctx, 10, now+11)
+	if err != nil || len(claims) != 1 || claims[0].RunID != "run_exp1" {
+		t.Fatalf("Express ClaimRunnableRuns = (%+v, %v)", claims, err)
+	}
+	for i := 0; i < 6; i++ {
+		if _, err := st.RecordPendingCost(ctx, model.PendingCostRecord{
+			RefID: fmt.Sprintf("exp_pc_%d", i), TenantID: tid, AgentID: aid, Model: "openrouter/openai/gpt-6-luna",
+			CreatedAt: now + int64(i), UpdatedAt: now + int64(i),
+		}, 1000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pcs, err := st.ListPendingCosts(ctx, tid)
+	if err != nil || len(pcs) != 6 {
+		t.Fatalf("Express ListPendingCosts = (%d, %v)", len(pcs), err)
 	}
 }

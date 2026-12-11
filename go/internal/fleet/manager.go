@@ -2,60 +2,78 @@ package fleet
 
 import (
 	"context"
+	"sync"
+	"time"
 
 	"github.com/qaml-ai/run/go/internal/config"
 	"github.com/qaml-ai/run/go/internal/store"
 )
 
-// Manager bundles the bucket-backed node registry, local fsync WAL, fleet replicator,
-// and signed peer owner router under a single lifecycle owner.
+// Manager bundles the bucket-backed node registry, replay guard, and signed peer owner router
+// under a single lifecycle owner.
 type Manager struct {
-	Cfg        config.Config
-	Nodes      *Registry
-	WAL        *WALStore
-	Replicator *Replicator
-	Router     *Router
+	Cfg    config.Config
+	Nodes  *Registry
+	Replay *ReplayGuard
+	Router *Router
+
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	done   <-chan struct{}
 }
 
-// NewManager initializes a fleet Manager. When DURABILITY=fleet is set, WAL storage under
-// cfg.FleetDataDir is opened; when only owner routing is enabled on bucket mode, no local WAL is required.
+// NewManager initializes an owner routing Manager backed by the shared ObjectStore.
 func NewManager(cfg config.Config, blobs store.ObjectStore, workerID string) (*Manager, error) {
-	var wal *WALStore
-	if cfg.DurabilityMode == "fleet" {
-		dataDir := cfg.FleetDataDir
-		if dataDir == "" {
-			dataDir = "./camelrun-fleet-wal"
-		}
-		var err error
-		wal, err = NewWALStore(dataDir)
-		if err != nil {
-			return nil, err
-		}
+	if cfg.OwnerRoutingEnabled && len(cfg.FleetSecret) < MinFleetSecretLen {
+		return nil, ErrWeakPeerSecret
 	}
-	nodes := NewRegistry(blobs, workerID, cfg.PeerAdvertiseURL, cfg.FleetZone, cfg.FleetNodeTTL, cfg.FleetHeartbeatInterval)
-	rep := NewReplicator(cfg, blobs, wal, nodes)
-	router := NewRouter(cfg, nodes, rep.replay)
+	nodes := NewRegistry(blobs, workerID, cfg.PeerAdvertiseURL, cfg.FleetNodeTTL, cfg.FleetHeartbeatInterval)
+	replay := NewReplayGuard()
+	router := NewRouter(cfg, nodes, replay)
 	return &Manager{
-		Cfg:        cfg,
-		Nodes:      nodes,
-		WAL:        wal,
-		Replicator: rep,
-		Router:     router,
+		Cfg:    cfg,
+		Nodes:  nodes,
+		Replay: replay,
+		Router: router,
 	}, nil
 }
 
-// Start begins node heartbeat registration and (when DURABILITY=fleet) the async bucket uploader.
+// Start begins periodic node heartbeat registration in the shared bucket.
 func (m *Manager) Start(ctx context.Context) {
-	if m == nil {
+	if m == nil || m.Nodes == nil {
 		return
 	}
-	m.Replicator.Start(ctx)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cancel != nil {
+		return
+	}
+	hbCtx, cancel := context.WithCancel(ctx)
+	m.cancel = cancel
+	m.done = m.Nodes.StartHeartbeat(hbCtx)
 }
 
-// Close flushes lifecycle cleanup and deregisters this node cleanly.
+// Close stops heartbeat registration and waits briefly for bucket deregistration to complete.
 func (m *Manager) Close() {
 	if m == nil {
 		return
 	}
-	m.Replicator.Close()
+	m.mu.Lock()
+	cancel := m.cancel
+	done := m.done
+	m.cancel = nil
+	m.done = nil
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
 }

@@ -342,7 +342,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		headersSent := false
 		if r.Header.Get(fleet.HeaderPeerHop) != "" {
 			if s.Fleet != nil && s.Fleet.Nodes != nil {
-				if _, _, _, remote := s.Fleet.Nodes.ResolveAgentOwner(r.Context(), ag.ID); remote {
+				ownerID, _, _, _ := s.Fleet.Nodes.ResolveAgentOwner(r.Context(), ag.ID)
+				if ownerID != s.Fleet.Nodes.SelfID() {
 					w.Header().Set(fleet.HeaderOwnerStale, "1")
 					w.WriteHeader(http.StatusServiceUnavailable)
 					return
@@ -584,12 +585,12 @@ func (s *Server) handleRespondInput(w http.ResponseWriter, r *http.Request) {
 	}
 	inputID := strings.TrimSpace(r.PathValue("inputId"))
 	var body struct {
-		Approved *bool  `json:"approved"`
-		Answer   any    `json:"answer"`
-		Message  string `json:"message"`
-		Actor    string `json:"actor"`
-		Wait     bool   `json:"wait"`
-		TimeoutMs int64 `json:"timeoutMs"`
+		Approved  *bool  `json:"approved"`
+		Answer    any    `json:"answer"`
+		Message   string `json:"message"`
+		Actor     string `json:"actor"`
+		Wait      bool   `json:"wait"`
+		TimeoutMs int64  `json:"timeoutMs"`
 	}
 	if err := readOptionalJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)

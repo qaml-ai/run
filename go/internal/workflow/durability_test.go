@@ -78,11 +78,12 @@ func TestHelperWorkflowWorker(t *testing.T) {
 		AllowMockModels:              true,
 		DefaultModel:                 "openrouter/openai/gpt-6-luna",
 		WorkflowSleepParkThresholdMs: threshMs,
+		AllowDevFakeSandbox:          true,
 		LeaseTTL:                     500 * time.Millisecond,
 		LeaseRenewInterval:           150 * time.Millisecond,
 		WorkerPollInterval:           25 * time.Millisecond,
 	}
-	sb, _ := sandbox.NewFakeDriver(dir + "/ws")
+	sb, _ := sandbox.NewFakeDriver(dir+"/ws", true)
 	tools := engine.NewRegistry(true)
 	tools.Store = st
 	tools.Sandbox = sb
@@ -116,11 +117,12 @@ func makeWorkflowStack(t *testing.T, dir string, threshMs int64, llmCli llm.Clie
 		AllowMockModels:              true,
 		DefaultModel:                 "openrouter/openai/gpt-6-luna",
 		WorkflowSleepParkThresholdMs: threshMs,
+		AllowDevFakeSandbox:          true,
 		LeaseTTL:                     500 * time.Millisecond,
 		LeaseRenewInterval:           150 * time.Millisecond,
 		WorkerPollInterval:           25 * time.Millisecond,
 	}
-	sb, _ := sandbox.NewFakeDriver(dir + "/ws")
+	sb, _ := sandbox.NewFakeDriver(dir+"/ws", true)
 	tools := engine.NewRegistry(true)
 	tools.Store = st
 	tools.Sandbox = sb

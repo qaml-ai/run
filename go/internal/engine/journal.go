@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -136,12 +137,12 @@ type CompactResult struct {
 
 // CompactHistory summarizes an agent's history and records an EntryCompaction marker.
 func CompactHistory(ctx context.Context, st store.Store, llmClient llm.Client, ag *model.AgentConfig, ownerID, customPrompt string, now int64) (*CompactResult, error) {
-	return compactHistory(ctx, st, llmClient, ag, ownerID, customPrompt, 15*time.Second, 5*time.Second, "", nil, 2000, now)
+	return compactHistory(ctx, st, llmClient, ag, ownerID, customPrompt, 15*time.Second, 5*time.Second, "", nil, 2000, now, nil, nil)
 }
 
 // CompactHistory summarizes an agent's history using the Engine's lease timing and pricing config.
 func (e *Engine) CompactHistory(ctx context.Context, ag *model.AgentConfig, ownerID, customPrompt string, now int64) (*CompactResult, error) {
-	return compactHistory(ctx, e.Store, e.LLM, ag, ownerID, customPrompt, e.Cfg.LeaseTTL, e.Cfg.LeaseRenewInterval, e.Cfg.DefaultModel, e.priceTable(), e.Cfg.PendingCostBaseDelayMs, now)
+	return compactHistory(ctx, e.Store, e.LLM, ag, ownerID, customPrompt, e.Cfg.LeaseTTL, e.Cfg.LeaseRenewInterval, e.Cfg.DefaultModel, e.priceTable(), e.Cfg.PendingCostBaseDelayMs, now, e.notifySettlementEnqueued, e.notifyJobEnqueued)
 }
 
 func compactHistory(
@@ -155,11 +156,31 @@ func compactHistory(
 	prices *llm.OpenRouterPriceTable,
 	pendingBaseDelayMs int64,
 	now int64,
+	onSettlementEnqueued func(),
+	onJobEnqueued func(),
 ) (*CompactResult, error) {
 	if leaseTTL <= 0 {
 		leaseTTL = 15 * time.Second
 	}
-	lease, err := st.AcquireAgentLease(ctx, ag.ID, ownerID, leaseTTL, now)
+	var lease model.AgentLease
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		lease, err = st.AcquireAgentLease(ctx, ag.ID, ownerID, leaseTTL, nowMs())
+		if !errors.Is(err, store.ErrLeaseHeld) || attempt == 4 {
+			break
+		}
+		activeRunID, _, lErr := st.ListRuns(ctx, ag.ID, 1)
+		if lErr != nil || activeRunID != nil {
+			break
+		}
+		t := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +236,7 @@ func compactHistory(
 		return nil, apierr.New("compaction_failed", "Compaction failed: model returned empty summary")
 	}
 
-	_, err = st.AppendEntryFenced(compactCtx, lease, model.AgentEntry{
+	compEntry := model.AgentEntry{
 		AgentID:   ag.ID,
 		Kind:      model.EntryCompaction,
 		Role:      "system",
@@ -223,9 +244,6 @@ func compactHistory(
 		Content:   model.StoredMessageContent{Text: summary},
 		TokensEst: model.EstimateTokens(summary),
 		CreatedAt: now,
-	})
-	if err != nil {
-		return nil, err
 	}
 
 	concrete := llm.ConcreteModelID(ag.Model, defaultModel)
@@ -236,7 +254,7 @@ func compactHistory(
 			tNow := nowMs()
 			unresPtr = &tNow
 		}
-		_, _ = st.RecordPendingCost(context.Background(), model.PendingCostRecord{
+		if pErr := recordPendingCostWithRetry(compactCtx, st, model.PendingCostRecord{
 			RefID:           fmt.Sprintf("compact:%s:%d", ag.ID, lastSeq),
 			TenantID:        ag.TenantID,
 			AgentID:         ag.ID,
@@ -251,9 +269,17 @@ func compactHistory(
 			CreatedAt:       now,
 			UpdatedAt:       now,
 			UnresolvedAt:    unresPtr,
-		}, pendingBaseDelayMs)
+		}, pendingBaseDelayMs); pErr != nil {
+			return nil, apierr.New("settlement_failed", fmt.Sprintf("Failed to record pending compaction cost: %v", pErr))
+		}
+		if onJobEnqueued != nil {
+			onJobEnqueued()
+		}
+		if _, err = st.CommitCompactionFenced(compactCtx, lease, compEntry, nil); err != nil {
+			return nil, err
+		}
 	} else if rc.CostUSD > 0 {
-		_, _ = st.SettleUsage(context.Background(), model.SettlementOutboxItem{
+		settle := model.SettlementOutboxItem{
 			RefID:        fmt.Sprintf("compact:%s:%d", ag.ID, lastSeq),
 			TenantID:     ag.TenantID,
 			AgentID:      ag.ID,
@@ -268,7 +294,21 @@ func compactHistory(
 			BYOK:         resp.BYOK,
 			Note:         fmt.Sprintf("Compaction for %s", ag.Key),
 			CreatedAt:    now,
-		}, now)
+		}
+		if _, err = st.CommitCompactionFenced(compactCtx, lease, compEntry, &settle); err != nil {
+			return nil, err
+		}
+		// Settle inline best-effort AFTER durable outbox commit; if inline fails,
+		// Runner.DrainSettlementsOnce retries idempotently from the committed outbox.
+		if _, sErr := st.SettleUsage(context.Background(), settle, nowMs()); sErr == nil {
+			_ = st.MarkSettlementDone(context.Background(), settle.RefID, nowMs())
+		} else if onSettlementEnqueued != nil {
+			onSettlementEnqueued()
+		}
+	} else {
+		if _, err = st.CommitCompactionFenced(compactCtx, lease, compEntry, nil); err != nil {
+			return nil, err
+		}
 	}
 
 	return &CompactResult{

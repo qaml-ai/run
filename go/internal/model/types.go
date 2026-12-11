@@ -27,22 +27,22 @@ func (s RunStatus) IsTerminal() bool {
 
 // Tenant represents an account/tenant record.
 type Tenant struct {
-	ID                string  `json:"tenantId"`
-	Name              string  `json:"name"`
-	Tier              string  `json:"tier"`
-	BillingMode       string  `json:"billingMode"` // "prepaid" | "internal"
-	BalanceUSD        float64 `json:"balanceUsd"`
-	StarterCreditUSD  float64 `json:"starterCreditUsd"`
-	StarterModel      string  `json:"starterCreditModel"`
-	InfraCreditUSD    float64 `json:"infraCreditUsd"`
-	MonthlyCapUSD     float64 `json:"monthlyCapUsd"`
-	HardMonthlyCap    bool    `json:"hardMonthlyCap"`
-	ConcurrencyLimit  int     `json:"concurrencyLimit"`
-	RateLimitRPM      int     `json:"rateLimitRpm"`
-	DefaultModel      *string `json:"defaultModel"`
-	SetupState        *string `json:"setup"`
-	FirstAPIKeyRunAt  *int64  `json:"firstApiKeyRunAt"`
-	CreatedAt         int64   `json:"createdAt"`
+	ID               string  `json:"tenantId"`
+	Name             string  `json:"name"`
+	Tier             string  `json:"tier"`
+	BillingMode      string  `json:"billingMode"` // "prepaid" | "internal"
+	BalanceUSD       float64 `json:"balanceUsd"`
+	StarterCreditUSD float64 `json:"starterCreditUsd"`
+	StarterModel     string  `json:"starterCreditModel"`
+	InfraCreditUSD   float64 `json:"infraCreditUsd"`
+	MonthlyCapUSD    float64 `json:"monthlyCapUsd"`
+	HardMonthlyCap   bool    `json:"hardMonthlyCap"`
+	ConcurrencyLimit int     `json:"concurrencyLimit"`
+	RateLimitRPM     int     `json:"rateLimitRpm"`
+	DefaultModel     *string `json:"defaultModel"`
+	SetupState       *string `json:"setup"`
+	FirstAPIKeyRunAt *int64  `json:"firstApiKeyRunAt"`
+	CreatedAt        int64   `json:"createdAt"`
 }
 
 // APIKeyRecord stores tenant API key metadata and SHA-256 hash.
@@ -338,37 +338,37 @@ type RunErrorShape struct {
 
 // RunRecord is the canonical v2 run resource representation.
 type RunRecord struct {
-	ID                  string             `json:"id"`
-	AgentID             string             `json:"agentId"`
-	TenantID            string             `json:"-"`
-	Actor               string             `json:"actor,omitempty"`
-	IdempotencyKey      *string            `json:"idempotencyKey"`
-	StartedAt           int64              `json:"startedAt"`
-	EndedAt             *int64             `json:"endedAt,omitempty"`
-	QueuedAt            *int64             `json:"queuedAt,omitempty"`
-	QueuePosition       *int               `json:"queuePosition,omitempty"`
-	Status              RunStatus          `json:"status"`
-	WhileRunning        string             `json:"-"`
-	Prompt              string             `json:"-"`
-	OutputSchema        json.RawMessage    `json:"-"`
-	MaxSteps            int                `json:"-"`
-	SpendLimitUSD       *float64           `json:"-"`
-	KeyScope            *string            `json:"-"`
-	BillingModel        *string            `json:"-"`
-	AgentSegStartedAt   *int64             `json:"-"`
+	ID                   string             `json:"id"`
+	AgentID              string             `json:"agentId"`
+	TenantID             string             `json:"-"`
+	Actor                string             `json:"actor,omitempty"`
+	IdempotencyKey       *string            `json:"idempotencyKey"`
+	StartedAt            int64              `json:"startedAt"`
+	EndedAt              *int64             `json:"endedAt,omitempty"`
+	QueuedAt             *int64             `json:"queuedAt,omitempty"`
+	QueuePosition        *int               `json:"queuePosition,omitempty"`
+	Status               RunStatus          `json:"status"`
+	WhileRunning         string             `json:"-"`
+	Prompt               string             `json:"-"`
+	OutputSchema         json.RawMessage    `json:"-"`
+	MaxSteps             int                `json:"-"`
+	SpendLimitUSD        *float64           `json:"-"`
+	KeyScope             *string            `json:"-"`
+	BillingModel         *string            `json:"-"`
+	AgentSegStartedAt    *int64             `json:"-"`
 	SupersedesInputs     bool               `json:"-"`
 	AdmissionState       string             `json:"-"`
 	SettlementEnqueuedAt *int64             `json:"-"`
 	ActiveParkID         *string            `json:"-"`
 	ParkKind             string             `json:"-"`
 	Text                 string             `json:"text"`
-	Output              any                `json:"output"`
-	BatchedInto         *string            `json:"batchedInto"`
-	Inputs              []PendingInputView `json:"inputs"`
-	ToolCalls           []ToolCallSummary  `json:"toolCalls"`
-	FilesChanged        []string           `json:"filesChanged"`
-	Usage               RunUsage           `json:"usage"`
-	Error               *RunErrorShape     `json:"error"`
+	Output               any                `json:"output"`
+	BatchedInto          *string            `json:"batchedInto"`
+	Inputs               []PendingInputView `json:"inputs"`
+	ToolCalls            []ToolCallSummary  `json:"toolCalls"`
+	FilesChanged         []string           `json:"filesChanged"`
+	Usage                RunUsage           `json:"usage"`
+	Error                *RunErrorShape     `json:"error"`
 }
 
 // NormalizeSlices guarantees non-nil JSON arrays on RunRecord.
@@ -459,7 +459,7 @@ type RunStep struct {
 	ToolCallID   string          `json:"toolCallId"`
 	ToolName     string          `json:"toolName"`
 	ArgsJSON     json.RawMessage `json:"argsJson"`
-	Status       string          `json:"status"` // "pending" | "running" | "completed" | "interrupted" | "failed"
+	Status       string          `json:"status"`       // "pending" | "running" | "completed" | "interrupted" | "failed"
 	ReplayPolicy string          `json:"replayPolicy"` // "safe" | "unsafe"
 	Attempts     int             `json:"attempts"`
 	ResultJSON   json.RawMessage `json:"resultJson,omitempty"`

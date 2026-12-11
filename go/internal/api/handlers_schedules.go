@@ -33,14 +33,14 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ID              string  `json:"id"`
-		IntervalSeconds *int    `json:"intervalSeconds"`
-		Cron            string  `json:"cron"`
-		CronExpr        string  `json:"cronExpr"`
-		TimeZone        string  `json:"timeZone"`
-		RunAt           any     `json:"runAt"`
-		Enabled         *bool   `json:"enabled"`
-		Prompt          string  `json:"prompt"`
+		ID              string `json:"id"`
+		IntervalSeconds *int   `json:"intervalSeconds"`
+		Cron            string `json:"cron"`
+		CronExpr        string `json:"cronExpr"`
+		TimeZone        string `json:"timeZone"`
+		RunAt           any    `json:"runAt"`
+		Enabled         *bool  `json:"enabled"`
+		Prompt          string `json:"prompt"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
@@ -139,7 +139,11 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.Runner != nil {
-		s.Runner.Wake()
+		if rec.NextDueAt > 0 {
+			s.Runner.NotifyTimerAt(rec.NextDueAt)
+		} else {
+			s.Runner.Wake()
+		}
 	}
 	writeJSON(w, http.StatusOK, rec)
 }

@@ -26,32 +26,32 @@ import (
 // so independent worker pods can claim disjoint key ranges instead of contending on one prefix.
 const QueueShardCount = 16
 
-// Options tunes s3store journal segment batching, compaction thresholds, and optional fleet replication.
+// Options tunes s3store journal segment batching and compaction thresholds.
 type Options struct {
 	JournalBatchEvents int
 	JournalBatchMs     int
-	Fleet              FleetHooks
 }
 
-// Store implements store.Store on any S3-compatible ObjectStore (S3, R2, MinIO, FS, Mem, Express, Tiered, Azure).
+// Store implements store.Store on any S3-compatible ObjectStore (S3, R2, MinIO, FS, Mem, Express, Azure).
 type Store struct {
 	blobs              store.ObjectStore
 	journalBatchEvents int
 	journalBatchMs     int
-	fleet              FleetHooks
 
 	cursorMu        sync.Mutex
 	runnableCursors [QueueShardCount]string
 	timerCursors    [QueueShardCount]string
 	runnableShard   atomic.Uint64
 	timerShard      atomic.Uint64
+
+	nextDueMu      sync.Mutex
+	nextTimerDueMs int64
 }
 
 // New constructs a Store backed by blobs.
 func New(blobs store.ObjectStore, opts ...Options) *Store {
 	batchEvents := 32
 	batchMs := 250
-	var fleetHooks FleetHooks
 	if len(opts) > 0 {
 		if opts[0].JournalBatchEvents > 0 {
 			batchEvents = opts[0].JournalBatchEvents
@@ -59,13 +59,11 @@ func New(blobs store.ObjectStore, opts ...Options) *Store {
 		if opts[0].JournalBatchMs > 0 {
 			batchMs = opts[0].JournalBatchMs
 		}
-		fleetHooks = opts[0].Fleet
 	}
 	st := &Store{
 		blobs:              blobs,
 		journalBatchEvents: batchEvents,
 		journalBatchMs:     batchMs,
-		fleet:              fleetHooks,
 	}
 	var seed [16]byte
 	if _, err := rand.Read(seed[:]); err == nil {
@@ -75,14 +73,22 @@ func New(blobs store.ObjectStore, opts ...Options) *Store {
 	return st
 }
 
-// SetFleetHooks attaches or replaces the FleetHooks instance (typically before starting HTTP/worker loops).
-func (s *Store) SetFleetHooks(f FleetHooks) {
-	s.fleet = f
+// NextKnownTimerDueMs returns the earliest known future timer runAt (Unix ms), or 0 if none is cached.
+func (s *Store) NextKnownTimerDueMs() int64 {
+	s.nextDueMu.Lock()
+	defer s.nextDueMu.Unlock()
+	return s.nextTimerDueMs
 }
 
-// Blobs returns the underlying ObjectStore for fleet/admin helpers.
-func (s *Store) Blobs() store.ObjectStore {
-	return s.blobs
+func (s *Store) recordNextTimerDue(runAt int64) {
+	if runAt <= 0 {
+		return
+	}
+	s.nextDueMu.Lock()
+	if s.nextTimerDueMs == 0 || runAt < s.nextTimerDueMs {
+		s.nextTimerDueMs = runAt
+	}
+	s.nextDueMu.Unlock()
 }
 
 // Migrate is a no-op for schema-less object storage.
@@ -93,7 +99,7 @@ func (s *Store) Close() error { return nil }
 
 // Ping verifies ObjectStore connectivity with a lightweight bounded List call.
 func (s *Store) Ping(ctx context.Context) error {
-	_, err := s.blobs.List(ctx, "__ping_probe__", "", 1)
+	_, err := s.blobs.List(ctx, "__ping_probe__/", "", 1)
 	return err
 }
 
