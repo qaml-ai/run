@@ -24,7 +24,7 @@ function extractRawToken(
   req: Request,
   allowQueryToken = false,
 ): { token: string; source: "header" | "query" } | null {
-  const authHeader = req.headers.get("authorization") ?? req.headers.get("Authorization");
+  const authHeader = req.headers.get("authorization");
   if (authHeader) {
     const match = authHeader.match(/^Bearer\s+(.+)$/i);
     if (match?.[1]) {
@@ -40,7 +40,7 @@ function extractRawToken(
 }
 
 export function verifyAdminHeader(env: Env, req: Request): boolean {
-  const provided = req.headers.get("x-admin-key") ?? req.headers.get("X-Admin-Key");
+  const provided = req.headers.get("x-admin-key");
   if (!provided || !env.ADMIN_SECRET) return false;
   return constantTimeEqual(provided, env.ADMIN_SECRET);
 }
@@ -51,22 +51,9 @@ export type ParsedRequestCredentials =
   | { kind: "agent"; tenantId: string; agentId: string; tokenHash: string }
   | { kind: "repo"; tenantId: string; tokenHash: string };
 
-export async function parseRequestCredentials(
-  env: Env,
-  req: Request,
-  options?: { allowQueryToken?: boolean; allowAdmin?: boolean; adminTenantId?: string },
-): Promise<ParsedRequestCredentials> {
-  if (options?.allowAdmin && verifyAdminHeader(env, req)) {
-    return {
-      kind: "admin",
-      tenantId: options.adminTenantId ?? req.headers.get("x-tenant-id") ?? "",
-    };
-  }
-
-  const extracted = extractRawToken(req, options?.allowQueryToken ?? false);
-  if (!extracted) {
-    throw new ApiError(401, "unauthorized", "Missing Bearer token");
-  }
+async function parseExtractedCredentials(
+  extracted: { token: string; source: "header" | "query" },
+): Promise<Exclude<ParsedRequestCredentials, { kind: "admin" }>> {
   const { token, source } = extracted;
 
   if (source === "query" && token.startsWith(REPO_TOKEN_PREFIX)) {
@@ -102,6 +89,25 @@ export async function parseRequestCredentials(
   throw new ApiError(401, "unauthorized", "Unrecognized token format");
 }
 
+export async function parseRequestCredentials(
+  env: Env,
+  req: Request,
+  options?: { allowQueryToken?: boolean; allowAdmin?: boolean; adminTenantId?: string },
+): Promise<ParsedRequestCredentials> {
+  if (options?.allowAdmin && verifyAdminHeader(env, req)) {
+    return {
+      kind: "admin",
+      tenantId: options.adminTenantId ?? req.headers.get("x-tenant-id") ?? "",
+    };
+  }
+
+  const extracted = extractRawToken(req, options?.allowQueryToken ?? false);
+  if (!extracted) {
+    throw new ApiError(401, "unauthorized", "Missing Bearer token");
+  }
+  return parseExtractedCredentials(extracted);
+}
+
 export async function rejectRepoToken(
   env: Env,
   creds: Extract<ParsedRequestCredentials, { kind: "repo" }>,
@@ -119,32 +125,35 @@ export async function authenticateRequest(
   req: Request,
   options?: { allowQueryToken?: boolean; allowAdmin?: boolean; adminTenantId?: string },
 ): Promise<AuthContext> {
-  if (!(options?.allowAdmin && verifyAdminHeader(env, req))) {
-    const raw = extractRawToken(req, options?.allowQueryToken ?? false)?.token ?? null;
-    if (raw?.startsWith(OAUTH_ACCESS_PREFIX)) {
-      const oauth = await resolveOAuthAccessToken(env, raw);
-      if (!oauth) {
-        throw new ApiError(401, "unauthorized", "Invalid or expired OAuth token");
-      }
-      return {
-        kind: "oauth",
-        tenantId: oauth.tenantId,
-        // The grant's account: assertMayUseStoredCredentials checks a team member's grant against it.
-        ...(oauth.accountId ? { accountId: oauth.accountId } : {}),
-        keyId: oauth.grantId,
-        scopes: oauth.scopes,
-      };
-    }
-  }
-
-  const creds = await parseRequestCredentials(env, req, options);
-  if (creds.kind === "admin") {
+  if (options?.allowAdmin && verifyAdminHeader(env, req)) {
     return {
       kind: "admin",
-      tenantId: creds.tenantId,
+      tenantId: options.adminTenantId ?? req.headers.get("x-tenant-id") ?? "",
       scopes: ["*"],
     };
   }
+
+  const extracted = extractRawToken(req, options?.allowQueryToken ?? false);
+  if (!extracted) {
+    throw new ApiError(401, "unauthorized", "Missing Bearer token");
+  }
+
+  if (extracted.token.startsWith(OAUTH_ACCESS_PREFIX)) {
+    const oauth = await resolveOAuthAccessToken(env, extracted.token);
+    if (!oauth) {
+      throw new ApiError(401, "unauthorized", "Invalid or expired OAuth token");
+    }
+    return {
+      kind: "oauth",
+      tenantId: oauth.tenantId,
+      // The grant's account: assertMayUseStoredCredentials checks a team member's grant against it.
+      ...(oauth.accountId ? { accountId: oauth.accountId } : {}),
+      keyId: oauth.grantId,
+      scopes: oauth.scopes,
+    };
+  }
+
+  const creds = await parseExtractedCredentials(extracted);
 
   if (creds.kind === "tenant") {
     const verified = await getTenantStub(env, creds.tenantId).verifyApiKey(creds.tokenHash);
