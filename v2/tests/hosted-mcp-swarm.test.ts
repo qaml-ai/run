@@ -229,7 +229,7 @@ describe("swarms and task control over Hosted MCP", () => {
     while (Date.now() < deadline) {
       const v = await fn();
       if (v) return v;
-      await sleep(200);
+      await sleep(50);
     }
     throw new Error(`timed out waiting for ${what}`);
   }
@@ -509,13 +509,13 @@ describe("swarms and task control over Hosted MCP", () => {
     const refused = await api("POST", "/v2/agents/notify-bot/runs", { prompt: "refuse me", notify: { webhook: `${hookBase}/bad` }, wait: true });
     assert.equal(refused.status, 200, refused.text);
     await waitFor("the refused delivery", async () => received.some((r) => r.path === "/bad"));
-    await sleep(6_000);
-    assert.equal(received.filter((r) => r.path === "/bad").length, 1, "a 400 is not retried");
     // A redirect is refused and not followed or retried.
     const redirected = await api("POST", "/v2/agents/notify-bot/runs", { prompt: "redirect me", notify: { webhook: `${hookBase}/redirect` }, wait: true });
     assert.equal(redirected.status, 200, redirected.text);
     await waitFor("the redirected delivery", async () => received.some((r) => r.path === "/redirect"));
+    // Both paths have now received a request. Observe both for the full retry window.
     await sleep(6_000);
+    assert.equal(received.filter((r) => r.path === "/bad").length, 1, "a 400 is not retried");
     assert.equal(received.filter((r) => r.path === "/redirect").length, 1, "a redirect is not retried");
     assert.equal(received.filter((r) => r.path === "/redirected").length, 0, "a redirect is not followed");
     // A stateless run has no task to notify about.
