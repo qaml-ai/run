@@ -19,11 +19,11 @@ import { readAlarmSources } from "./alarm-sources.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { withTimeout } from "../lib/reliable.ts";
 import { ApiError, DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS, extractApiError, type AgentConfig } from "../types.ts";
-import { INDEX_MODEL_SYNC_FN, MEMORY_SYNC_JOB, PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, RUN_WATCH_INTERVAL_MS } from "./shared.ts";
+import { INDEX_MODEL_SYNC_FN, MEMORY_SYNC_JOB, PARK_WATCH_GRACE_MS, parkWatchCutoff, RUN_STALL_AFTER_MS, RUN_WATCH_INTERVAL_MS } from "./shared.ts";
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist } from "./delegation.ts";
 import { deliverDueAppWebhooks } from "./delivery.ts";
 import { syncIndexedModel } from "./lifecycle.ts";
-import { finalizeFollowers, followerIdsFor, materializeRunRecord, nextEnqueuingRecoveryAt, notifyRunWaiters, queuedRunSupersedingInput, recoverEnqueuingRuns, reportStalledRuns, unstickRunQueue, watchableRuns } from "./runs.ts";
+import { finalizeFollowers, followerIdsFor, materializeRunRecord, nextEnqueuingRecoveryAt, notifyRunWaiters, queuedRunSupersedingInput, recoverEnqueuingRuns, reportStalledRuns, supersedeTickAt, unstickRunQueue, watchableRuns } from "./runs.ts";
 import { reportAlarmJobFailure } from "./storage.ts";
 import { expireDueWorkflowWaits, pollDueMcpTasks, processDueWorkflowCallTimers, resumeInterruptedWorkflows, WF_CALL_TIMER_FN, WORKFLOW_ACTIVE_FN, WORKFLOW_MCP_TASK_POLL_FN, WORKFLOW_WAIT_EXPIRY_FN } from "./workflows.ts";
 
@@ -108,8 +108,32 @@ function hasCurrentMaintenanceJob(t: Agent, id: string, latestSeq: number, now: 
   return existingSeq !== null ? existingSeq >= latestSeq : existing.time > now;
 }
 
-/** When this isolate last ticked for a queued message superseding a question (`nextPeriodicWorkAt`). */
-const supersedeTickAt = new WeakMap<Agent, number>();
+async function idleDreamCandidate(t: Agent, now: number, cfg: AgentConfig) {
+  const dream = cfg.dreaming;
+  if (!dream?.enabled || dream.idleSeconds <= 0 || t.activeRunId || hasActiveDreamJob(t.ctx.storage.sql)) return null;
+  const latest = await t.ensurePiEngine().getLatestMessageMeta();
+  if (!latest || latest.seq <= t.lastDreamedSeq || hasCurrentMaintenanceJob(t, "camelrun:dream", latest.seq, now)) return null;
+  return {
+    latestSeq: latest.seq,
+    dueAt: Math.max(latest.createdAt + dream.idleSeconds * 1000, readDreamIdleCooldownUntil(t)),
+  };
+}
+
+async function idleCompactionCandidate(t: Agent, now: number, cfg: AgentConfig) {
+  const compact = cfg.compactOnIdle;
+  if (!compact?.enabled || compact.idleSeconds <= 0 || t.activeRunId) return null;
+  // After eviction only SQL knows pi's root conversation is busy. Settlement schedules the next check.
+  if (hasQueuedRun(t) || hasRunningRun(t) || hasInputRequiredRun(t)) return null;
+  const state = await t.ensurePiEngine().getIdleCompactionState(cfg);
+  if (!state || state.latestSeq <= t.lastIdleCompactedSeq) return null;
+  if (hasCurrentMaintenanceJob(t, "camelrun:idle-compact", state.latestSeq, now)) return null;
+  return {
+    latestAt: state.latestAt,
+    latestSeq: state.latestSeq,
+    dueAt: state.latestAt + compact.idleSeconds * 1000,
+    meetsThreshold: state.activeTokens >= (compact.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS),
+  };
+}
 
 export async function nextPeriodicWorkAt(
   t: Agent,
@@ -143,13 +167,11 @@ export async function nextPeriodicWorkAt(
   // A parked run's watch resumes after its deadline, so a wake that never comes is still reported.
   const parkedDue = parkedWaitsExist(t)
     ? sql
-        .exec<{ until_at: number }>(`SELECT until_at FROM parked_waits WHERE until_at > 0 ORDER BY until_at LIMIT 1`)
+        .exec<{ until_at: number }>(`SELECT until_at FROM parked_waits WHERE until_at > ?1 ORDER BY until_at LIMIT 1`, parkWatchCutoff(now))
         .toArray()[0]?.until_at
     : undefined;
   if (parkedDue !== undefined) candidates.push(parkedDue + PARK_WATCH_GRACE_MS);
 
-  let queued: boolean | undefined;
-  const isQueued = () => (queued ??= hasQueuedRun(t));
   let drainableQueued: boolean | undefined;
   const isDrainableQueued = () => (drainableQueued ??= hasDrainableQueuedRun(t));
   const enqueuingDue = nextEnqueuingRecoveryAt(t, now);
@@ -164,22 +186,13 @@ export async function nextPeriodicWorkAt(
   // minute, so a supersede that keeps failing does not spin the alarm.
   if (isDrainableQueued() && queuedRunSupersedingInput(t)) {
     const at = Math.max(now, (supersedeTickAt.get(t) ?? 0) + MAINTENANCE_BUSY_RETRY_MS);
-    if (forDueCheck && at <= now) {
-      supersedeTickAt.set(t, now);
-      return now;
-    }
+    if (forDueCheck && at <= now) return now;
     candidates.push(at);
   }
 
   if (forDueCheck) {
     if (watchableRuns(t, now).some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) return now;
-    if (
-      !t.activeRunId &&
-      isDrainableQueued() &&
-      sql.exec(`SELECT 1 FROM runs WHERE status = 'input_required' AND batched_into IS NULL LIMIT 1`).toArray().length === 0
-    ) {
-      return now;
-    }
+    if (!t.activeRunId && isDrainableQueued() && !hasInputRequiredRun(t)) return now;
   } else if (!t.alarmJobs.get(PI_ACTIVE_JOB) && watchableRuns(t, now).length > 0) {
     // While pi has work, its recovery alarm ticks on boundaries that divide the run watch's minute, so it checks
     // at least as often, and the alarm handler checks for due periodic work on each tick, so the run watch needs
@@ -187,26 +200,10 @@ export async function nextPeriodicWorkAt(
     candidates.push((Math.floor(now / RUN_WATCH_INTERVAL_MS) + 1) * RUN_WATCH_INTERVAL_MS);
   }
 
-  if (cfg.dreaming?.enabled && cfg.dreaming.idleSeconds > 0 && !t.activeRunId && !hasActiveDreamJob(sql)) {
-    const latest = await t.ensurePiEngine().getLatestMessageMeta();
-    if (latest && latest.seq > t.lastDreamedSeq && !hasCurrentMaintenanceJob(t, "camelrun:dream", latest.seq, now)) {
-      const cooldownUntil = readDreamIdleCooldownUntil(t);
-      candidates.push(Math.max(latest.createdAt + cfg.dreaming.idleSeconds * 1000, cooldownUntil));
-    }
-  }
-
-  if (cfg.compactOnIdle?.enabled && cfg.compactOnIdle.idleSeconds > 0 && !t.activeRunId && !isQueued()) {
-    const state = await t.ensurePiEngine().getIdleCompactionState(cfg);
-    const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
-    if (
-      state &&
-      state.latestSeq > t.lastIdleCompactedSeq &&
-      state.activeTokens >= minTokens &&
-      !hasCurrentMaintenanceJob(t, "camelrun:idle-compact", state.latestSeq, now)
-    ) {
-      candidates.push(state.latestAt + cfg.compactOnIdle.idleSeconds * 1000);
-    }
-  }
+  const dream = await idleDreamCandidate(t, now, cfg);
+  if (dream) candidates.push(dream.dueAt);
+  const compact = await idleCompactionCandidate(t, now, cfg);
+  if (compact?.meetsThreshold) candidates.push(compact.dueAt);
 
   return candidates.length > 0 ? Math.min(...candidates) : null;
 }
@@ -775,51 +772,23 @@ export async function runPeriodicTasks(t: Agent): Promise<void> {
     }
 
     // 4. Idle dreaming consolidation
-    if (cfg.dreaming?.enabled && !t.activeRunId && !hasActiveDreamJob(t.ctx.storage.sql)) {
-      const latestMsg = await t.ensurePiEngine().getLatestMessageMeta();
-      const cooldownUntil = readDreamIdleCooldownUntil(t);
-      const dreamDueAt = latestMsg
-        ? Math.max(latestMsg.createdAt + cfg.dreaming.idleSeconds * 1000, cooldownUntil)
-        : Number.POSITIVE_INFINITY;
-      if (
-        latestMsg &&
-        latestMsg.seq > t.lastDreamedSeq &&
-        now >= dreamDueAt &&
-        !hasCurrentMaintenanceJob(t, "camelrun:dream", latestMsg.seq, now)
-      ) {
-        // The marker advances inside the job, only on success and only through actually merged chunks.
-        await pushMaintenanceJob(t, "camelrun:dream", "camelrun_dream", { latestSeq: latestMsg.seq });
-        if (stopping()) return;
-      }
+    const dream = await idleDreamCandidate(t, now, cfg);
+    if (dream && now >= dream.dueAt) {
+      // The marker advances inside the job, only on success and only through actually merged chunks.
+      await pushMaintenanceJob(t, "camelrun:dream", "camelrun_dream", { latestSeq: dream.latestSeq });
+      if (stopping()) return;
     }
 
     // 5. Warm-cache idle compaction (threshold-gated)
-    if (
-      cfg.compactOnIdle?.enabled &&
-      cfg.compactOnIdle.idleSeconds > 0 &&
-      !t.activeRunId &&
-      !hasQueuedRun(t) &&
-      !hasRunningRun(t) &&
-      !hasInputRequiredRun(t)
-    ) {
-      const state = await t.ensurePiEngine().getIdleCompactionState(cfg);
-      if (
-        state &&
-        state.latestSeq > t.lastIdleCompactedSeq &&
-        now - state.latestAt >= cfg.compactOnIdle.idleSeconds * 1000 &&
-        !hasCurrentMaintenanceJob(t, "camelrun:idle-compact", state.latestSeq, now)
-      ) {
-        const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
-        if (state.activeTokens >= minTokens) {
-          await pushMaintenanceJob(t, "camelrun:idle-compact", "camelrun_idle_compact", {
-            latestAt: state.latestAt,
-            latestSeq: state.latestSeq,
-          });
-          if (stopping()) return;
-        } else {
-          // Below the threshold there is nothing to run; remember we looked at this seq.
-          setMaintenanceMarker(t, "last_idle_compacted_seq", state.latestSeq);
-        }
+    const compact = await idleCompactionCandidate(t, now, cfg);
+    if (compact && now >= compact.dueAt) {
+      const { latestAt, latestSeq } = compact;
+      if (compact.meetsThreshold) {
+        await pushMaintenanceJob(t, "camelrun:idle-compact", "camelrun_idle_compact", { latestAt, latestSeq });
+        if (stopping()) return;
+      } else {
+        // Below the threshold there is nothing to run; remember we looked at this seq.
+        setMaintenanceMarker(t, "last_idle_compacted_seq", latestSeq);
       }
     }
 
