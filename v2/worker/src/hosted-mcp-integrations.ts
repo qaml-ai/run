@@ -34,6 +34,7 @@ import {
 } from "./credentials/native.ts";
 import { openCredentialValue } from "./credentials/store.ts";
 import { CREDENTIAL_KEY_RE } from "./lib/egress-secrets.ts";
+import { lazy } from "./lib/lazy.ts";
 import { hostMatches } from "./lib/network-policy.ts";
 import { assertSafeWebhookUrl, parseIpBytes } from "./lib/webhook-url.ts";
 import type { getTenantStub } from "./tenant-rpc.ts";
@@ -96,7 +97,7 @@ type RegisterFn = <S extends z.ZodRawShape>(
   name: string,
   title: string,
   description: string,
-  inputSchema: S,
+  inputSchema: z.ZodObject<S>,
   annotations: ToolAnn,
   handler: (args: z.infer<z.ZodObject<S>>) => Promise<unknown>,
   options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean },
@@ -165,10 +166,20 @@ export function boundJsonReply(
     return Object.assign(out, body);
   };
 
-  while (jsonBytes(assemble()) > maxBytes) {
+  let out = assemble();
+  while (jsonBytes(out) > maxBytes) {
     const bodyKeys = Object.keys(body);
     if (bodyKeys.length === 0) break;
-    const key = bodyKeys.reduce((a, b) => (jsonBytes(body[b]) > jsonBytes(body[a]) ? b : a));
+    let key = bodyKeys[0]!;
+    let maxSize = jsonBytes(body[key]);
+    for (let i = 1; i < bodyKeys.length; i++) {
+      const candidate = bodyKeys[i]!;
+      const sz = jsonBytes(body[candidate]);
+      if (sz > maxSize) {
+        maxSize = sz;
+        key = candidate;
+      }
+    }
     const value = body[key];
 
     if (Array.isArray(value) && value.length > 1) {
@@ -185,6 +196,7 @@ export function boundJsonReply(
         if (last && typeof last.id === "number") head.nextCursor = String(last.id);
       }
       notes[key] = `kept ${kept.length} of ${original[key]} items; ${restHint}`;
+      out = assemble();
       continue;
     }
 
@@ -193,6 +205,7 @@ export function boundJsonReply(
       const trimmed = clipUtf16Safe(value, Math.floor(value.length / 2));
       body[key] = trimmed;
       notes[key] = `kept ${trimmed.length - 1} of ${original[key]} chars; ${restHint}`;
+      out = assemble();
       continue;
     }
 
@@ -202,6 +215,7 @@ export function boundJsonReply(
       if (compacted !== undefined) {
         body[key] = [compacted];
         notes[key] = `compacted 1 of ${original[key]} items; ${restHint}`;
+        out = assemble();
         continue;
       }
     }
@@ -212,15 +226,17 @@ export function boundJsonReply(
         const { manifestJson: _manifest, ...rest } = obj;
         body[key] = rest;
         notes[key] = `omitted manifestJson; ${restHint}`;
+        out = assemble();
         continue;
       }
     }
 
     delete body[key];
     notes[key] = `omitted (too large); ${restHint}`;
+    out = assemble();
   }
 
-  return assemble();
+  return out;
 }
 
 function parseOffsetCursor(cursor?: string): number {
@@ -276,6 +292,7 @@ async function resolveChannelCredentialRefs(
   publicOrigin: string,
   adapter: string,
   refs: Record<string, string>,
+  alreadyAuthorized = false,
 ): Promise<Record<string, string>> {
   if (adapter !== "telegram" && adapter !== "slack") {
     throw new ApiError(400, "invalid_request", `Channel kind '${adapter}' does not accept credentialRefs`);
@@ -285,7 +302,7 @@ async function resolveChannelCredentialRefs(
     throw new ApiError(400, "invalid_request", "credentialRefs must map at least one secret name to a stored credential key");
   }
   // Check permission before reading any credential so unauthorized callers cannot probe credential keys.
-  await assertMayUseStoredCredentials(tenantStub, auth);
+  if (!alreadyAuthorized) await assertMayUseStoredCredentials(tenantStub, auth);
 
   const manifest = getAdapter(adapter).manifest;
   const parsed: Record<string, string> = {};
@@ -343,9 +360,10 @@ async function resolveSecretCredential(
   publicOrigin: string,
   rawKey: string,
   targetUrl?: string,
+  alreadyAuthorized = false,
 ): Promise<string> {
   // Check permission before reading any credential so unauthorized callers cannot probe credential keys.
-  await assertMayUseStoredCredentials(tenantStub, auth);
+  if (!alreadyAuthorized) await assertMayUseStoredCredentials(tenantStub, auth);
   const credKey = parseCredentialKeyArg(rawKey, "secretCredential");
   const rec = await findCredential({ env, tenantId, tenant: tenantStub }, credKey);
 
@@ -402,44 +420,40 @@ async function assertOAuthChannelConfigAllowed(
   }
 }
 
-const channelAccessSchema = z.strictObject({
-  mode: z.enum(["owner", "allowlist", "workspace", "anyone"]).optional(),
-  allow: z.array(z.string()).optional(),
-  approvers: z.array(z.string()).optional(),
-  owner: z.string().nullable().optional(),
-  confirm: z.boolean().optional(),
-  sharedAgent: z.boolean().optional(),
-});
+const READ_ANN: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+const WRITE_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
+const INTEGRATIONS_SCOPE = ["*", "admin"] as const;
 
-const channelLimitsSchema = z.strictObject({
-  perSenderPerMinute: z.number().int().min(1).max(1_000_000).optional(),
-  perSenderPerDay: z.number().int().min(1).max(1_000_000).optional(),
-  perChannelPerDay: z.number().int().min(1).max(1_000_000).optional(),
-  proactivePerDay: z.number().int().min(1).max(1_000_000).optional(),
-});
+const integrationToolSchemas = lazy(() => {
+  const channelAccessSchema = z.strictObject({
+    mode: z.enum(["owner", "allowlist", "workspace", "anyone"]).optional(),
+    allow: z.array(z.string()).optional(),
+    approvers: z.array(z.string()).optional(),
+    owner: z.string().nullable().optional(),
+    confirm: z.boolean().optional(),
+    sharedAgent: z.boolean().optional(),
+  });
 
-const channelWebhookSettingsSchema = z.strictObject({
-  signatureType: z.enum(["hmac-sha256", "token"]).optional(),
-  signatureHeader: z.string().optional(),
-  signaturePrefix: z.string().optional(),
-  signatureEncoding: z.enum(["hex", "base64"]).optional(),
-  promptPrefix: z.string().optional(),
-  sender: z.string().optional(),
-  idHeader: z.string().optional(),
-  conversationKey: z.string().optional(),
-});
+  const channelLimitsSchema = z.strictObject({
+    perSenderPerMinute: z.number().int().min(1).max(1_000_000).optional(),
+    perSenderPerDay: z.number().int().min(1).max(1_000_000).optional(),
+    perChannelPerDay: z.number().int().min(1).max(1_000_000).optional(),
+    proactivePerDay: z.number().int().min(1).max(1_000_000).optional(),
+  });
 
-export function registerIntegrationTools(d: IntegrationsToolDeps): void {
-  const tenantId = d.auth.tenantId;
-  const readAnn: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
-  const writeAnn: ToolAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
-  const scope = ["*", "admin"] as const;
+  const channelWebhookSettingsSchema = z.strictObject({
+    signatureType: z.enum(["hmac-sha256", "token"]).optional(),
+    signatureHeader: z.string().optional(),
+    signaturePrefix: z.string().optional(),
+    signatureEncoding: z.enum(["hex", "base64"]).optional(),
+    promptPrefix: z.string().optional(),
+    sender: z.string().optional(),
+    idHeader: z.string().optional(),
+    conversationKey: z.string().optional(),
+  });
 
-  d.register(
-    "channels_read",
-    "Read channels",
-    "List channels, inspect one channel (summary, masked credentials, setup), or page channel activity events.",
-    {
+  return {
+    channelsRead: z.object({
       action: z.enum(["list", "get", "events"]).describe("Read operation: list, get, or events"),
       channelId: z.string().min(1).optional().describe("Channel ID (ch_...); required for get and events"),
       limit: z.number().int().min(1).max(EVENTS_MAX_LIMIT).optional()
@@ -447,16 +461,94 @@ export function registerIntegrationTools(d: IntegrationsToolDeps): void {
       cursor: z.string().min(1).optional().describe("Pagination cursor (offset for list; event id for events)"),
       before: z.number().int().min(1).optional().describe("Events only: return events with id < before"),
       detail: z.boolean().optional().describe("List only: include full setup.manifestJson (default false)"),
-    },
-    readAnn,
+    }),
+    channelsWrite: z.object({
+      action: z.enum(["create", "update", "delete", "pair", "test"]).describe("Write operation"),
+      channelId: z.string().min(1).optional().describe("Channel ID (required for update, delete, pair, test)"),
+      kind: z.enum(["telegram", "slack", "email", "http", "slack-webhook", "email-webhook"]).optional()
+        .describe("Channel kind (create; default 'http')"),
+      name: z.string().optional().describe("Display name"),
+      definition: z.string().nullable().optional().describe("Agent definition slug (null on update clears)"),
+      agent: z.string().nullable().optional().describe("Existing agent id or key to answer as (null on update reverts)"),
+      agentConfig: z.record(z.string(), z.unknown()).optional().describe("Inline agent config overrides (no githubRepos)"),
+      scope: z.enum(["user", "chat", "thread", "shared", "key"]).optional().describe("Conversation isolation scope"),
+      keyTemplate: z.string().optional().describe("Agent key template when scope is 'key'"),
+      access: channelAccessSchema.optional()
+        .describe("Access policy; mode 'anyone' (open) requires confirm: true; sharedAgent: true required when sharing an existing agent"),
+      limits: channelLimitsSchema.optional().describe("Rate limits"),
+      settings: z.record(z.string(), z.unknown()).optional().describe("Adapter settings (e.g. email address/fromName, slack trigger/conversation)"),
+      outboundUrl: z.string().optional().describe("HTTPS reply URL for HTTP/legacy channels (requires confirm: true)"),
+      webhookSettings: channelWebhookSettingsSchema.optional().describe("Inbound HTTP verification and mapping settings"),
+      credentialRefs: z.record(z.string(), z.string()).optional()
+        .describe("Map of adapter secret names (e.g. { botToken: 'tg-bot' } or { botToken, signingSecret }) to stored credential keys"),
+      secretCredential: z.string().min(1).max(128).optional()
+        .describe("Stored credential key for an HTTP or legacy webhook channel's signing secret"),
+      status: z.enum(["active", "disabled"]).optional().describe("Update only: enable or disable adapter channel"),
+      check: z.boolean().optional().describe("Update only: re-verify adapter credentials and refresh metadata"),
+      text: z.string().optional().describe("Test only: message text (1-8,000 chars)"),
+      confirm: z.boolean().optional().describe("Required true for delete, access.mode 'anyone', or outboundUrl"),
+      credentials: z.record(z.string(), z.unknown()).optional()
+        .describe("Not accepted over MCP (plaintext secret); use credentialRefs instead"),
+      secret: z.string().optional()
+        .describe("Not accepted over MCP (plaintext secret); use secretCredential instead"),
+    }),
+    webhooksRead: z.object({
+      action: z.enum(["list"]).optional().describe("Read operation (default 'list')"),
+      limit: z.number().int().min(1).max(LIST_MAX_LIMIT).optional().describe("Webhooks per page, 1-100 (default 50)"),
+      cursor: z.string().min(1).optional().describe("nextCursor from a previous call"),
+    }),
+    webhooksWrite: z.object({
+      action: z.enum(["create", "update", "delete", "test"]).describe("Write operation"),
+      webhookId: z.string().min(1).optional().describe("Webhook ID (wh_...); required for update, delete, and test"),
+      url: z.string().min(1).optional().describe("HTTPS webhook destination URL (SSRF-checked)"),
+      events: z.array(z.string()).nullable().optional()
+        .describe("Subscribed event types, e.g. ['run.completed', 'run.failed'] (omit/null/[] for all default events)"),
+      enabled: z.boolean().optional().describe("Update only: pause (false) or resume (true) without confirm"),
+      secretCredential: z.string().min(1).max(128).optional()
+        .describe("Create only: stored credential key (PUT /v2/credentials/<key>) to use as the HMAC signing secret instead of auto-generating"),
+      confirm: z.boolean().optional().describe("Required true for create, delete, or updating url/events"),
+      secret: z.string().optional()
+        .describe("Not accepted over MCP (plaintext secret); omit to auto-generate or pass secretCredential"),
+    }),
+  };
+});
+
+function assertOpenAccessConfirmed(
+  access: { mode?: string; confirm?: boolean } | undefined,
+  confirm: boolean | undefined,
+): void {
+  if (access?.mode === "anyone" && confirm !== true && access.confirm !== true) {
+    throw new ApiError(
+      400,
+      "confirmation_required",
+      'access.mode "anyone" lets anyone who finds the bot use the agent: pass confirm: true to confirm',
+    );
+  }
+}
+
+function withConfirmedOpenAccess<T extends { mode?: string; confirm?: boolean }>(
+  access: T | undefined,
+  confirm: boolean | undefined,
+): T | undefined {
+  return access ? { ...access, ...(confirm === true && access.mode === "anyone" ? { confirm: true } : {}) } : undefined;
+}
+
+export function registerIntegrationTools(d: IntegrationsToolDeps): void {
+  const tenantId = d.auth.tenantId;
+  const schemas = integrationToolSchemas();
+
+  d.register(
+    "channels_read",
+    "Read channels",
+    "List channels, inspect one channel (summary, masked credentials, setup), or page channel activity events.",
+    schemas.channelsRead,
+    READ_ANN,
     async ({ action, channelId, limit, cursor, before, detail }) => {
       if (action === "list") {
         const pageLimit = Math.min(LIST_MAX_LIMIT, Math.max(1, limit ?? LIST_DEFAULT_LIMIT));
         const offset = parseOffsetCursor(cursor);
-        const [all, emailDomain] = await Promise.all([
-          listChannelRecords(d.env, tenantId, d.publicOrigin),
-          Promise.resolve(channelEmailDomain(d.env)),
-        ]);
+        const all = await listChannelRecords(d.env, tenantId, d.publicOrigin);
+        const emailDomain = channelEmailDomain(d.env);
         const sliced = all.slice(offset, offset + pageLimit);
         const channels = detail ? sliced : sliced.map(compactChannelView);
         const nextCursor = offset + sliced.length < all.length ? String(offset + sliced.length) : undefined;
@@ -526,44 +618,15 @@ export function registerIntegrationTools(d: IntegrationsToolDeps): void {
         { restHint: "call channels_read with action: 'events' and cursor: nextCursor" },
       );
     },
-    { scope, skipCap: true },
+    { scope: INTEGRATIONS_SCOPE, skipCap: true },
   );
 
   d.register(
     "channels_write",
     "Configure or test channels",
     "Create, update, delete, pair, or test Telegram, Slack, Email, or HTTP channels. Plaintext secrets are refused (use credentialRefs or secretCredential referencing PUT /v2/credentials/<key>); delete, access.mode 'anyone', and outboundUrl require confirm: true.",
-    {
-      action: z.enum(["create", "update", "delete", "pair", "test"]).describe("Write operation"),
-      channelId: z.string().min(1).optional().describe("Channel ID (required for update, delete, pair, test)"),
-      kind: z.enum(["telegram", "slack", "email", "http", "slack-webhook", "email-webhook"]).optional()
-        .describe("Channel kind (create; default 'http')"),
-      name: z.string().optional().describe("Display name"),
-      definition: z.string().nullable().optional().describe("Agent definition slug (null on update clears)"),
-      agent: z.string().nullable().optional().describe("Existing agent id or key to answer as (null on update reverts)"),
-      agentConfig: z.record(z.string(), z.unknown()).optional().describe("Inline agent config overrides (no githubRepos)"),
-      scope: z.enum(["user", "chat", "thread", "shared", "key"]).optional().describe("Conversation isolation scope"),
-      keyTemplate: z.string().optional().describe("Agent key template when scope is 'key'"),
-      access: channelAccessSchema.optional()
-        .describe("Access policy; mode 'anyone' (open) requires confirm: true; sharedAgent: true required when sharing an existing agent"),
-      limits: channelLimitsSchema.optional().describe("Rate limits"),
-      settings: z.record(z.string(), z.unknown()).optional().describe("Adapter settings (e.g. email address/fromName, slack trigger/conversation)"),
-      outboundUrl: z.string().optional().describe("HTTPS reply URL for HTTP/legacy channels (requires confirm: true)"),
-      webhookSettings: channelWebhookSettingsSchema.optional().describe("Inbound HTTP verification and mapping settings"),
-      credentialRefs: z.record(z.string(), z.string()).optional()
-        .describe("Map of adapter secret names (e.g. { botToken: 'tg-bot' } or { botToken, signingSecret }) to stored credential keys"),
-      secretCredential: z.string().min(1).max(128).optional()
-        .describe("Stored credential key for an HTTP or legacy webhook channel's signing secret"),
-      status: z.enum(["active", "disabled"]).optional().describe("Update only: enable or disable adapter channel"),
-      check: z.boolean().optional().describe("Update only: re-verify adapter credentials and refresh metadata"),
-      text: z.string().optional().describe("Test only: message text (1-8,000 chars)"),
-      confirm: z.boolean().optional().describe("Required true for delete, access.mode 'anyone', or outboundUrl"),
-      credentials: z.record(z.string(), z.unknown()).optional()
-        .describe("Not accepted over MCP (plaintext secret); use credentialRefs instead"),
-      secret: z.string().optional()
-        .describe("Not accepted over MCP (plaintext secret); use secretCredential instead"),
-    },
-    writeAnn,
+    schemas.channelsWrite,
+    WRITE_ANN,
     async (args) => {
       if (args.credentials !== undefined || args.secret !== undefined) {
         throw new ApiError(
@@ -578,13 +641,7 @@ export function registerIntegrationTools(d: IntegrationsToolDeps): void {
           throw new ApiError(400, "invalid_request", "definition cannot be null when creating a channel");
         }
         const kind = args.kind ?? "http";
-        if (args.access?.mode === "anyone" && args.confirm !== true && args.access.confirm !== true) {
-          throw new ApiError(
-            400,
-            "confirmation_required",
-            'access.mode "anyone" lets anyone who finds the bot use the agent: pass confirm: true to confirm',
-          );
-        }
+        assertOpenAccessConfirmed(args.access, args.confirm);
         if (args.outboundUrl !== undefined && args.outboundUrl !== "") {
           assertSafeWebhookUrl(args.outboundUrl, d.env);
           if (args.confirm !== true) {
@@ -630,9 +687,7 @@ export function registerIntegrationTools(d: IntegrationsToolDeps): void {
           );
         }
 
-        const access = args.access
-          ? { ...args.access, ...(args.confirm === true && args.access.mode === "anyone" ? { confirm: true } : {}) }
-          : undefined;
+        const access = withConfirmedOpenAccess(args.access, args.confirm);
         const body: ChannelCreateBody = {
           kind,
           ...(args.name !== undefined ? { name: args.name } : {}),
@@ -686,17 +741,12 @@ export function registerIntegrationTools(d: IntegrationsToolDeps): void {
       }
 
       // action === "update"
-      if (args.access?.mode === "anyone" && args.confirm !== true && args.access.confirm !== true) {
-        throw new ApiError(
-          400,
-          "confirmation_required",
-          'access.mode "anyone" lets anyone who finds the bot use the agent: pass confirm: true to confirm',
-        );
-      }
+      assertOpenAccessConfirmed(args.access, args.confirm);
       if (args.outboundUrl !== undefined) {
         throw new ApiError(400, "invalid_request", "outboundUrl can't be changed; create a new channel");
       }
-      if (args.credentialRefs !== undefined || args.secretCredential !== undefined) {
+      const needsCredAuth = args.credentialRefs !== undefined || args.secretCredential !== undefined;
+      if (needsCredAuth) {
         // Authorize credential use before checking whether the target channel exists.
         await assertMayUseStoredCredentials(d.tenantStub, d.auth);
       }
@@ -718,6 +768,7 @@ export function registerIntegrationTools(d: IntegrationsToolDeps): void {
           d.publicOrigin,
           runtime.adapter,
           args.credentialRefs,
+          needsCredAuth,
         );
       }
 
@@ -734,12 +785,11 @@ export function registerIntegrationTools(d: IntegrationsToolDeps): void {
           d.publicOrigin,
           args.secretCredential,
           runtime.outboundUrl ?? undefined,
+          needsCredAuth,
         );
       }
 
-      const access = args.access
-        ? { ...args.access, ...(args.confirm === true && args.access.mode === "anyone" ? { confirm: true } : {}) }
-        : undefined;
+      const access = withConfirmedOpenAccess(args.access, args.confirm);
       const body: ChannelCreateBody & { status?: "active" | "disabled" } = {
         ...(args.kind !== undefined ? { kind: args.kind } : {}),
         ...(args.name !== undefined ? { name: args.name } : {}),
@@ -768,19 +818,15 @@ export function registerIntegrationTools(d: IntegrationsToolDeps): void {
         { restHint: "call channels_read with action: 'get'" },
       );
     },
-    { scope, skipCap: true },
+    { scope: INTEGRATIONS_SCOPE, skipCap: true },
   );
 
   d.register(
     "webhooks_read",
     "List webhooks",
     "List account webhooks (URL, subscribed events, enabled state, delivery health; never returns signing secrets).",
-    {
-      action: z.enum(["list"]).optional().describe("Read operation (default 'list')"),
-      limit: z.number().int().min(1).max(LIST_MAX_LIMIT).optional().describe("Webhooks per page, 1-100 (default 50)"),
-      cursor: z.string().min(1).optional().describe("nextCursor from a previous call"),
-    },
-    readAnn,
+    schemas.webhooksRead,
+    READ_ANN,
     async ({ limit, cursor }) => {
       const pageLimit = Math.min(LIST_MAX_LIMIT, Math.max(1, limit ?? LIST_DEFAULT_LIMIT));
       const offset = parseOffsetCursor(cursor);
@@ -800,27 +846,15 @@ export function registerIntegrationTools(d: IntegrationsToolDeps): void {
         { offset, restHint: "call webhooks_read with cursor: nextCursor" },
       );
     },
-    { scope, skipCap: true },
+    { scope: INTEGRATIONS_SCOPE, skipCap: true },
   );
 
   d.register(
     "webhooks_write",
     "Configure or test webhooks",
     "Create, update, delete, or test account webhooks. Plaintext secrets are never accepted or returned; creating, deleting, or changing URL/events requires confirm: true.",
-    {
-      action: z.enum(["create", "update", "delete", "test"]).describe("Write operation"),
-      webhookId: z.string().min(1).optional().describe("Webhook ID (wh_...); required for update, delete, and test"),
-      url: z.string().min(1).optional().describe("HTTPS webhook destination URL (SSRF-checked)"),
-      events: z.array(z.string()).nullable().optional()
-        .describe("Subscribed event types, e.g. ['run.completed', 'run.failed'] (omit/null/[] for all default events)"),
-      enabled: z.boolean().optional().describe("Update only: pause (false) or resume (true) without confirm"),
-      secretCredential: z.string().min(1).max(128).optional()
-        .describe("Create only: stored credential key (PUT /v2/credentials/<key>) to use as the HMAC signing secret instead of auto-generating"),
-      confirm: z.boolean().optional().describe("Required true for create, delete, or updating url/events"),
-      secret: z.string().optional()
-        .describe("Not accepted over MCP (plaintext secret); omit to auto-generate or pass secretCredential"),
-    },
-    writeAnn,
+    schemas.webhooksWrite,
+    WRITE_ANN,
     async (args) => {
       if (args.secret !== undefined) {
         throw new ApiError(
@@ -911,6 +945,6 @@ export function registerIntegrationTools(d: IntegrationsToolDeps): void {
       });
       return boundJsonReply({ action: "update", webhookId: updated.id, ...updated });
     },
-    { scope, skipCap: true },
+    { scope: INTEGRATIONS_SCOPE, skipCap: true },
   );
 }

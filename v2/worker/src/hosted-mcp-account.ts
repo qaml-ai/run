@@ -19,6 +19,7 @@ import {
 } from "./credentials/native.ts";
 import { assertTenantScope } from "./auth.ts";
 import { apiError } from "./lib/error-codes.ts";
+import { lazy } from "./lib/lazy.ts";
 import { CREDENTIAL_SCOPES } from "./lib/scopes.ts";
 import { getTeamView, listMyTeams } from "./team-service.ts";
 import { readTenantUsage } from "./tenant-usage.ts";
@@ -37,11 +38,45 @@ type RegisterFn = <S extends z.ZodRawShape>(
   name: string,
   title: string,
   description: string,
-  inputSchema: S,
+  inputSchema: z.ZodObject<S>,
   annotations: ToolAnn,
   handler: (args: z.infer<z.ZodObject<S>>) => Promise<unknown>,
   options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean },
 ) => void;
+
+const READ_ANN: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+const WRITE_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
+
+const accountToolSchemas = lazy(() => ({
+  accountRead: z.object({
+    action: z.enum([
+      "get_settings",
+      "get_usage",
+      "get_auto_top_up",
+      "list_providers",
+      "list_credentials",
+      "get_credential",
+      "credential_audit",
+      "get_team",
+      "list_my_teams",
+      "list_tokens",
+      "v1_migration",
+    ]),
+    days: z.number().int().min(1).max(365).optional().describe("get_usage: lookback days (1-365, default 30)"),
+    by: z.enum(["agent"]).optional().describe("get_usage: pass 'agent' for per-agent breakdown"),
+    agent: z.string().min(1).optional().describe("get_usage: filter to one agent id or key (not with by)"),
+    keyScope: z.string().min(1).max(100).optional().describe("list_providers: optional BYOK key scope"),
+    key: z.string().min(1).max(128).optional().describe("get_credential / credential_audit: credential key"),
+    limit: z.number().int().min(1).max(PAGE_MAX).optional().describe("Page size (default 50, max 200; max 100 for credentials)"),
+    cursor: z.string().min(1).optional().describe("Pagination cursor from previous nextCursor"),
+  }),
+  accountSettingsWrite: z.object({
+    action: z.enum(["update_settings", "dismiss_v1_migration"]),
+    defaultModel: z.string().min(1).nullable().optional().describe("update_settings: account default model ID or null"),
+    setup: z.enum(["skipped", "done"]).nullable().optional().describe("update_settings: onboarding setup state or null"),
+    confirm: z.boolean().optional().describe("Required true for update_settings"),
+  }),
+}));
 
 export interface AccountToolDeps {
   env: Env;
@@ -66,6 +101,7 @@ const ACCOUNT_REPLY_HEAD = [
   "truncated",
 ] as const;
 
+const ACCOUNT_REPLY_HEAD_SET = new Set<string>(ACCOUNT_REPLY_HEAD);
 const utf8 = new TextEncoder();
 const jsonBytes = (value: unknown) => utf8.encode(JSON.stringify(value)).byteLength;
 const PAGE_DEFAULT = 50;
@@ -115,11 +151,10 @@ export function boundAccountReply(
   const head: Record<string, unknown> = {};
   const scalars: Record<string, unknown> = {};
   const arrays: Record<string, unknown[]> = {};
-  const headSet = new Set<string>(ACCOUNT_REPLY_HEAD);
 
   for (const k of ACCOUNT_REPLY_HEAD) if (reply[k] !== undefined) head[k] = reply[k];
   for (const [k, v] of Object.entries(reply)) {
-    if (headSet.has(k) || v === undefined) continue;
+    if (ACCOUNT_REPLY_HEAD_SET.has(k) || v === undefined) continue;
     if (Array.isArray(v)) arrays[k] = v;
     else scalars[k] = v;
   }
@@ -138,7 +173,8 @@ export function boundAccountReply(
   };
 
   const originalLen: Record<string, number> = {};
-  while (jsonBytes(assemble()) > maxBytes) {
+  let out = assemble();
+  while (jsonBytes(out) > maxBytes) {
     const arrayKeys = Object.keys(arrays).filter((k) => arrays[k].length > 0);
     const scalarKeys = Object.keys(scalars);
     if (!arrayKeys.length && !scalarKeys.length) break;
@@ -186,6 +222,7 @@ export function boundAccountReply(
         }
         notes[targetKey] = `left out (too large for one reply); read ${restHint}`;
       }
+      out = assemble();
       continue;
     }
 
@@ -198,45 +235,46 @@ export function boundAccountReply(
       delete scalars[targetKey];
       notes[targetKey] = `left out (too large for one reply); read ${restHint}`;
     }
+    out = assemble();
   }
 
-  return assemble();
+  return out;
 }
 
 export function registerAccountTools(d: AccountToolDeps): void {
   if (d.auth.kind === "oauth") return;
   const tenantId = d.auth.tenantId;
-  const readAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
-  const writeAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
+  const schemas = accountToolSchemas();
   const nativeCtx = (): NativeCtx => ({ env: d.env, tenantId, tenant: d.tenantStub });
+
+  const pagedReply = (
+    action: string,
+    itemKey: string,
+    page: { limit: number; offset: number; total: number; items: readonly unknown[]; nextCursor?: string },
+    cursor: string | undefined,
+    restHint: string,
+    extraHead?: Record<string, unknown>,
+  ) =>
+    boundAccountReply(
+      {
+        action,
+        ...extraHead,
+        total: page.total,
+        limit: page.limit,
+        ...(cursor ? { cursor } : {}),
+        ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+        [itemKey]: page.items,
+      },
+      restHint,
+      { offsetArrayKey: itemKey, offset: page.offset },
+    );
 
   d.register(
     "account_read",
     "Read account configuration and metadata",
     "Read account configuration, usage, providers, credentials metadata, team roster/memberships, tokens metadata, and v1 migration status (tenant API keys only; never returns secrets or invite links).",
-    {
-      action: z.enum([
-        "get_settings",
-        "get_usage",
-        "get_auto_top_up",
-        "list_providers",
-        "list_credentials",
-        "get_credential",
-        "credential_audit",
-        "get_team",
-        "list_my_teams",
-        "list_tokens",
-        "v1_migration",
-      ]),
-      days: z.number().int().min(1).max(365).optional().describe("get_usage: lookback days (1-365, default 30)"),
-      by: z.enum(["agent"]).optional().describe("get_usage: pass 'agent' for per-agent breakdown"),
-      agent: z.string().min(1).optional().describe("get_usage: filter to one agent id or key (not with by)"),
-      keyScope: z.string().min(1).max(100).optional().describe("list_providers: optional BYOK key scope"),
-      key: z.string().min(1).max(128).optional().describe("get_credential / credential_audit: credential key"),
-      limit: z.number().int().min(1).max(PAGE_MAX).optional().describe("Page size (default 50, max 200; max 100 for credentials)"),
-      cursor: z.string().min(1).optional().describe("Pagination cursor from previous nextCursor"),
-    },
-    readAnn,
+    schemas.accountRead,
+    READ_ANN,
     async (args) => {
       switch (args.action) {
         case "get_settings": {
@@ -283,19 +321,7 @@ export function registerAccountTools(d: AccountToolDeps): void {
             );
           }
           const usage = (await readTenantUsage(d.env, tenantId, { days: args.days, agent: args.agent })) as { days: unknown[] };
-          const page = pageSlice(usage.days, args.limit, args.cursor);
-          return boundAccountReply(
-            {
-              action: "get_usage",
-              total: page.total,
-              limit: page.limit,
-              ...(args.cursor ? { cursor: args.cursor } : {}),
-              ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
-              days: page.items,
-            },
-            "GET /v2/usage",
-            { offsetArrayKey: "days", offset: page.offset },
-          );
+          return pagedReply("get_usage", "days", pageSlice(usage.days, args.limit, args.cursor), args.cursor, "GET /v2/usage");
         }
         case "get_auto_top_up": {
           assertAccountActionScope(d.auth, "billing:read");
@@ -308,18 +334,13 @@ export function registerAccountTools(d: AccountToolDeps): void {
           const res = await listTenantProviders(d.env, tenantId, args.keyScope);
           const page = pageSlice(res.providers, args.limit, args.cursor);
           const restHint = res.scope !== undefined ? `GET /v2/key-scopes/${res.scope}/providers` : "GET /v2/providers";
-          return boundAccountReply(
-            {
-              action: "list_providers",
-              ...(res.scope !== undefined ? { scope: res.scope } : {}),
-              total: page.total,
-              limit: page.limit,
-              ...(args.cursor ? { cursor: args.cursor } : {}),
-              ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
-              providers: page.items,
-            },
+          return pagedReply(
+            "list_providers",
+            "providers",
+            page,
+            args.cursor,
             restHint,
-            { offsetArrayKey: "providers", offset: page.offset },
+            res.scope !== undefined ? { scope: res.scope } : undefined,
           );
         }
         case "list_credentials": {
@@ -387,36 +408,12 @@ export function registerAccountTools(d: AccountToolDeps): void {
         }
         case "list_my_teams": {
           const res = await listMyTeams(d.env, d.auth);
-          const page = pageSlice(res.teams, args.limit, args.cursor);
-          return boundAccountReply(
-            {
-              action: "list_my_teams",
-              total: page.total,
-              limit: page.limit,
-              ...(args.cursor ? { cursor: args.cursor } : {}),
-              ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
-              teams: page.items,
-            },
-            "GET /v2/me/teams",
-            { offsetArrayKey: "teams", offset: page.offset },
-          );
+          return pagedReply("list_my_teams", "teams", pageSlice(res.teams, args.limit, args.cursor), args.cursor, "GET /v2/me/teams");
         }
         case "list_tokens": {
           assertAccountActionScope(d.auth, ["tokens:read", "tokens:write", "admin"]);
           const tokens = await listTenantTokens(d.env, d.auth);
-          const page = pageSlice(tokens, args.limit, args.cursor);
-          return boundAccountReply(
-            {
-              action: "list_tokens",
-              total: page.total,
-              limit: page.limit,
-              ...(args.cursor ? { cursor: args.cursor } : {}),
-              ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
-              tokens: page.items,
-            },
-            "GET /v2/tokens",
-            { offsetArrayKey: "tokens", offset: page.offset },
-          );
+          return pagedReply("list_tokens", "tokens", pageSlice(tokens, args.limit, args.cursor), args.cursor, "GET /v2/tokens");
         }
         case "v1_migration": {
           assertAccountActionScope(d.auth, "*");
@@ -436,13 +433,8 @@ export function registerAccountTools(d: AccountToolDeps): void {
     "account_settings_write",
     "Update account settings",
     "Update account settings (update_settings: requires confirm: true, sets defaultModel or setup) or dismiss the v1 migration notice (dismiss_v1_migration). Tenant API keys only.",
-    {
-      action: z.enum(["update_settings", "dismiss_v1_migration"]),
-      defaultModel: z.string().min(1).nullable().optional().describe("update_settings: account default model ID or null"),
-      setup: z.enum(["skipped", "done"]).nullable().optional().describe("update_settings: onboarding setup state or null"),
-      confirm: z.boolean().optional().describe("Required true for update_settings"),
-    },
-    writeAnn,
+    schemas.accountSettingsWrite,
+    WRITE_ANN,
     async (args) => {
       switch (args.action) {
         case "update_settings": {

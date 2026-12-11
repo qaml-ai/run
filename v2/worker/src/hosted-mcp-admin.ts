@@ -20,6 +20,7 @@ import {
   renderCredential,
   type NativeCtx,
 } from "./credentials/native.ts";
+import { lazy } from "./lib/lazy.ts";
 import { apiError } from "./lib/reliable.ts";
 import { CREDENTIAL_SCOPES } from "./lib/scopes.ts";
 import {
@@ -63,7 +64,7 @@ export type AdminRegisterFn = <S extends z.ZodRawShape>(
   name: string,
   title: string,
   description: string,
-  inputSchema: S,
+  inputSchema: z.ZodObject<S>,
   annotations: AdminToolAnn,
   handler: (args: z.infer<z.ZodObject<S>>) => Promise<unknown>,
   options: {
@@ -103,6 +104,8 @@ const ARRAY_TRIM_KEYS = [
   "warnings",
   "notes",
 ] as const;
+
+const ARRAY_TRIM_KEY_SET = new Set<string>(ARRAY_TRIM_KEYS);
 
 export function assertConfirmed(confirm: unknown, action: string): void {
   if (confirm !== true) {
@@ -152,28 +155,29 @@ export function boundAdminJsonReply<T>(payload: T, maxBytes = ADMIN_REPLY_MAX_BY
     if (Array.isArray(clone[k])) clone[k] = [...(clone[k] as unknown[])];
   }
 
-  const candidateArrays = (): Array<{ key: string; arr: unknown[] }> => {
-    const out: Array<{ key: string; arr: unknown[] }> = [];
-    for (const k of ARRAY_TRIM_KEYS) {
-      const val = clone[k];
-      if (Array.isArray(val) && val.length > 0) out.push({ key: k, arr: val });
+  const arrays: Array<{ key: string; arr: unknown[] }> = [];
+  for (const k of ARRAY_TRIM_KEYS) {
+    const val = clone[k];
+    if (Array.isArray(val) && val.length > 0) arrays.push({ key: k, arr: val });
+  }
+  for (const [k, val] of Object.entries(clone)) {
+    if (!ARRAY_TRIM_KEY_SET.has(k) && Array.isArray(val) && val.length > 0) {
+      arrays.push({ key: k, arr: val });
     }
-    for (const [k, val] of Object.entries(clone)) {
-      if (Array.isArray(val) && val.length > 0 && !out.some((o) => o.key === k)) {
-        out.push({ key: k, arr: val });
-      }
-    }
-    return out;
-  };
+  }
 
   for (let i = 0; i < 64; i++) {
     const serialized = JSON.stringify({ ...clone, truncated: true });
     if (utf8Encoder.encode(serialized).byteLength <= maxBytes) {
       return { ...clone, truncated: true } as T;
     }
-    const arrays = candidateArrays().sort((a, b) => b.arr.length - a.arr.length);
-    if (arrays.length === 0) break;
-    const longest = arrays[0]!;
+    let longest: { key: string; arr: unknown[] } | undefined;
+    for (const entry of arrays) {
+      if (entry.arr.length > 0 && (!longest || entry.arr.length > longest.arr.length)) {
+        longest = entry;
+      }
+    }
+    if (!longest) break;
     const drop = Math.max(1, Math.ceil(longest.arr.length / 4));
     longest.arr.length = Math.max(0, longest.arr.length - drop);
   }
@@ -231,10 +235,178 @@ function nativeCtx(env: Env, auth: AuthContext, tenantStub: TenantStub): NativeC
   };
 }
 
-const paginationFields = {
-  limit: z.number().int().min(1).max(200).optional(),
-  cursor: z.string().min(1).optional(),
-};
+const READ_ANN: AdminToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+const WRITE_ANN: AdminToolAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
+const WRITE_OPEN_ANN: AdminToolAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
+
+const adminToolSchemas = lazy(() => {
+  const paginationFields = {
+    limit: z.number().int().min(1).max(200).optional(),
+    cursor: z.string().min(1).optional(),
+  };
+
+  return {
+    adminKeysRead: z.object({
+      action: z.enum(["list_tokens", "list_repo_tokens", "list_agentcore_access_keys"]),
+      repoId: z.string().min(1).optional(),
+      includeRevoked: z.boolean().optional(),
+      ...paginationFields,
+    }),
+    adminKeysWrite: z.object({
+      action: z.enum([
+        "create_token",
+        "revoke_token",
+        "create_repo_token",
+        "revoke_repo_token",
+        "create_agentcore_access_key",
+        "delete_agentcore_access_key",
+      ]),
+      confirm: z.boolean().optional(),
+      id: z.string().min(1).optional(),
+      revokeSelf: z.boolean().optional(),
+      name: z.string().optional(),
+      scopes: z.array(z.string()).optional(),
+      repoId: z.string().min(1).optional(),
+      tokenId: z.string().min(1).optional(),
+      mode: z.enum(["read", "read_write"]).optional(),
+      label: z.string().optional(),
+      ttlSeconds: z.number().int().positive().optional(),
+      accessKeyId: z.string().min(1).optional(),
+    }),
+    adminCredentialsRead: z.object({
+      action: z.enum([
+        "list_credentials",
+        "get_credential",
+        "list_credential_audit",
+        "read_notify_secret",
+        "list_cma_vaults",
+        "get_cma_vault",
+        "list_cma_vault_credentials",
+        "get_cma_vault_credential",
+        "list_openai_vaults",
+        "get_openai_vault",
+        "list_openai_vault_credentials",
+        "get_openai_vault_credential",
+      ]),
+      confirm: z.boolean().optional(),
+      key: z.string().min(1).optional(),
+      vaultId: z.string().min(1).optional(),
+      credentialId: z.string().min(1).optional(),
+      includeArchived: z.boolean().optional(),
+      order: z.enum(["asc", "desc"]).optional(),
+      ...paginationFields,
+    }),
+    adminCredentialsWrite: z.object({
+      action: z.enum([
+        "put_credential",
+        "delete_credential",
+        "rotate_notify_secret",
+        "create_cma_vault",
+        "update_cma_vault",
+        "delete_cma_vault",
+        "archive_cma_vault",
+        "create_cma_vault_credential",
+        "update_cma_vault_credential",
+        "delete_cma_vault_credential",
+        "archive_cma_vault_credential",
+        "create_openai_vault",
+        "update_openai_vault",
+        "delete_openai_vault",
+        "create_openai_vault_credential",
+        "update_openai_vault_credential",
+        "delete_openai_vault_credential",
+        "regenerate_cma_webhook_secret",
+        "rotate_cma_session_github_token",
+      ]),
+      confirm: z.boolean().optional(),
+      key: z.string().min(1).optional(),
+      createOnly: z.boolean().optional(),
+      value: z.string().optional(),
+      envName: z.string().optional(),
+      allowedHosts: z.array(z.string()).optional(),
+      inject: z.array(z.enum(["header", "query", "body", "basic"])).optional(),
+      description: z.string().nullable().optional(),
+      metadata: z.record(z.string(), z.unknown()).nullable().optional(),
+      vaultId: z.string().min(1).optional(),
+      credentialId: z.string().min(1).optional(),
+      name: z.string().nullable().optional(),
+      display_name: z.string().nullable().optional(),
+      auth: z.record(z.string(), z.unknown()).optional(),
+      webhookId: z.string().min(1).optional(),
+      sessionId: z.string().min(1).optional(),
+      resourceId: z.string().min(1).optional(),
+      authorizationToken: z.string().optional(),
+    }),
+    adminProvidersRead: z.object({
+      action: z.enum(["list_providers", "list_key_scope_providers"]),
+      scope: z.string().min(1).optional(),
+      ...paginationFields,
+    }),
+    adminProvidersWrite: z.object({
+      action: z.enum([
+        "put_provider",
+        "delete_provider",
+        "put_key_scope_provider",
+        "delete_key_scope_provider",
+        "delete_key_scope",
+      ]),
+      confirm: z.boolean().optional(),
+      provider: z.string().min(1).optional(),
+      scope: z.string().min(1).optional(),
+      apiKey: z.string().optional(),
+      baseUrl: z.string().nullable().optional(),
+      modelAliases: z.record(z.string(), z.string()).optional(),
+      headers: z.record(z.string(), z.string()).nullable().optional(),
+      apiStyle: z.enum(["openai-chat", "openai-responses", "openai-codex", "anthropic", "gemini"]).nullable().optional(),
+      models: z.record(z.string(), z.unknown()).optional(),
+    }),
+    adminTeamRead: z.object({
+      ...paginationFields,
+    }),
+    adminTeamWrite: z.object({
+      action: z.enum([
+        "rename_team",
+        "create_invites",
+        "resend_invite",
+        "revoke_invite",
+        "update_member_role",
+        "remove_member",
+      ]),
+      confirm: z.boolean().optional(),
+      name: z.string().optional(),
+      emails: z.array(z.string()).optional(),
+      role: z.enum(["admin", "member"]).optional(),
+      inviteId: z.string().min(1).optional(),
+      accountId: z.string().min(1).optional(),
+      revokeKeys: z.boolean().optional(),
+    }),
+    adminBillingWrite: z.object({
+      action: z.enum([
+        "update_billing",
+        "create_checkout",
+        "update_auto_top_up",
+        "start_auto_top_up_card",
+        "complete_auto_top_up_card",
+        "remove_auto_top_up_card",
+      ]),
+      confirm: z.boolean().optional(),
+      monthlyCapUsd: z.number().optional(),
+      confirmCapEffect: z.boolean().optional(),
+      amountUsd: z.number().optional(),
+      requestId: z.string().optional(),
+      settings: z.record(z.string(), z.unknown()).optional(),
+      enabled: z.boolean().optional(),
+      thresholdUsd: z.number().optional(),
+      revision: z.number().int().optional(),
+      sessionId: z.string().optional(),
+    }),
+    adminImport: z.object({
+      action: z.enum(["langgraph", "agentcore", "anthropic", "openai"]),
+      confirm: z.boolean().optional(),
+      payload: z.record(z.string(), z.unknown()),
+    }),
+  };
+});
 
 function pickDefined(obj: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined));
@@ -242,14 +414,13 @@ function pickDefined(obj: Record<string, unknown>): Record<string, unknown> {
 
 export function registerAdminTools(m: AdminMcpContext): void {
   const { env, auth, tenantStub, publicOrigin } = m;
-  const readAnn: AdminToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
-  const writeAnn: AdminToolAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
+  const schemas = adminToolSchemas();
 
   const reg = <S extends z.ZodRawShape>(
     name: string,
     title: string,
     description: string,
-    inputSchema: S,
+    inputSchema: z.ZodObject<S>,
     annotations: AdminToolAnn,
     fn: (args: z.infer<z.ZodObject<S>>) => Promise<unknown>,
     opts: { scope: string | readonly string[]; sensitive?: boolean },
@@ -271,18 +442,33 @@ export function registerAdminTools(m: AdminMcpContext): void {
     );
   };
 
+  const cmaVaultCtx = () => ({
+    env,
+    auth,
+    tenant: tenantStub as unknown as Parameters<typeof import("./compat/anthropic/vaults.ts").cmaVaultOps.listVaults>[0]["tenant"],
+    exec: m.ctx,
+  });
+
+  const oaiVaultCtx = () => {
+    const { dispatch, bearer, exec } = requireDispatch(m);
+    return {
+      env,
+      exec,
+      auth,
+      bearer,
+      origin: publicOrigin,
+      tenant: tenantStub as unknown as Parameters<typeof import("./compat/openai/vaults.ts").oaiVaultOps.listVaults>[0]["tenant"],
+      internal: (req: Request) => dispatch(req),
+    };
+  };
+
   // 1. admin_keys_read
   reg(
     "admin_keys_read",
     "Read admin keys",
     "List tenant API keys, repository tokens (repoId required), or AgentCore SigV4 access keys.",
-    {
-      action: z.enum(["list_tokens", "list_repo_tokens", "list_agentcore_access_keys"]),
-      repoId: z.string().min(1).optional(),
-      includeRevoked: z.boolean().optional(),
-      ...paginationFields,
-    },
-    readAnn,
+    schemas.adminKeysRead,
+    READ_ANN,
     async ({ action, repoId, includeRevoked, limit, cursor }) => {
       switch (action) {
         case "list_tokens": {
@@ -315,28 +501,8 @@ export function registerAdminTools(m: AdminMcpContext): void {
     "admin_keys_write",
     "Write admin keys",
     "Create/revoke tenant API keys, repo tokens, or AgentCore access keys (confirm: true required; secrets returned once).",
-    {
-      action: z.enum([
-        "create_token",
-        "revoke_token",
-        "create_repo_token",
-        "revoke_repo_token",
-        "create_agentcore_access_key",
-        "delete_agentcore_access_key",
-      ]),
-      confirm: z.boolean().optional(),
-      id: z.string().min(1).optional(),
-      revokeSelf: z.boolean().optional(),
-      name: z.string().optional(),
-      scopes: z.array(z.string()).optional(),
-      repoId: z.string().min(1).optional(),
-      tokenId: z.string().min(1).optional(),
-      mode: z.enum(["read", "read_write"]).optional(),
-      label: z.string().optional(),
-      ttlSeconds: z.number().int().positive().optional(),
-      accessKeyId: z.string().min(1).optional(),
-    },
-    writeAnn,
+    schemas.adminKeysWrite,
+    WRITE_ANN,
     async (args) => {
       assertConfirmed(args.confirm, args.action);
       switch (args.action) {
@@ -396,30 +562,8 @@ export function registerAdminTools(m: AdminMcpContext): void {
     "admin_credentials_read",
     "Read credentials and vaults",
     "Read native credentials/audit, Anthropic/OpenAI vaults, or webhook notify secret (read_notify_secret requires confirm: true).",
-    {
-      action: z.enum([
-        "list_credentials",
-        "get_credential",
-        "list_credential_audit",
-        "read_notify_secret",
-        "list_cma_vaults",
-        "get_cma_vault",
-        "list_cma_vault_credentials",
-        "get_cma_vault_credential",
-        "list_openai_vaults",
-        "get_openai_vault",
-        "list_openai_vault_credentials",
-        "get_openai_vault_credential",
-      ]),
-      confirm: z.boolean().optional(),
-      key: z.string().min(1).optional(),
-      vaultId: z.string().min(1).optional(),
-      credentialId: z.string().min(1).optional(),
-      includeArchived: z.boolean().optional(),
-      order: z.enum(["asc", "desc"]).optional(),
-      ...paginationFields,
-    },
-    readAnn,
+    schemas.adminCredentialsRead,
+    READ_ANN,
     async (args) => {
       const nctx = nativeCtx(env, auth, tenantStub);
       const limit = Math.min(100, Math.max(1, Math.floor(args.limit ?? 50)));
@@ -454,13 +598,7 @@ export function registerAdminTools(m: AdminMcpContext): void {
         case "get_cma_vault_credential": {
           requireAdminScope(auth, "anthropic:read");
           const { cmaVaultListQuery, cmaVaultOps } = await import("./compat/anthropic/vaults.ts");
-          const { exec } = { exec: m.ctx };
-          const cmaCtx = {
-            env,
-            auth,
-            tenant: tenantStub as unknown as Parameters<typeof cmaVaultOps.listVaults>[0]["tenant"],
-            exec,
-          };
+          const cmaCtx = cmaVaultCtx();
           if (args.action === "list_cma_vaults") {
             return cmaVaultOps.listVaults(cmaCtx, cmaVaultListQuery({ limit, cursor: args.cursor, includeArchived: args.includeArchived }));
           }
@@ -480,17 +618,8 @@ export function registerAdminTools(m: AdminMcpContext): void {
         case "list_openai_vault_credentials":
         case "get_openai_vault_credential": {
           requireAdminScope(auth, "*");
-          const { dispatch, bearer, exec } = requireDispatch(m);
+          const oaiCtx = oaiVaultCtx();
           const { oaiVaultListQuery, oaiVaultOps } = await import("./compat/openai/vaults.ts");
-          const oaiCtx = {
-            env,
-            exec,
-            auth,
-            bearer,
-            origin: publicOrigin,
-            tenant: tenantStub as unknown as Parameters<typeof oaiVaultOps.listVaults>[0]["tenant"],
-            internal: (req: Request) => dispatch(req),
-          };
           if (args.action === "list_openai_vaults") {
             return oaiVaultOps.listVaults(oaiCtx, oaiVaultListQuery({ limit, after: args.cursor, order: args.order }));
           }
@@ -511,48 +640,8 @@ export function registerAdminTools(m: AdminMcpContext): void {
     "admin_credentials_write",
     "Write credentials and vaults",
     "Mutate native credentials, vaults/credentials, notify secret, CMA webhook secret, or session GitHub token (confirm: true).",
-    {
-      action: z.enum([
-        "put_credential",
-        "delete_credential",
-        "rotate_notify_secret",
-        "create_cma_vault",
-        "update_cma_vault",
-        "delete_cma_vault",
-        "archive_cma_vault",
-        "create_cma_vault_credential",
-        "update_cma_vault_credential",
-        "delete_cma_vault_credential",
-        "archive_cma_vault_credential",
-        "create_openai_vault",
-        "update_openai_vault",
-        "delete_openai_vault",
-        "create_openai_vault_credential",
-        "update_openai_vault_credential",
-        "delete_openai_vault_credential",
-        "regenerate_cma_webhook_secret",
-        "rotate_cma_session_github_token",
-      ]),
-      confirm: z.boolean().optional(),
-      key: z.string().min(1).optional(),
-      createOnly: z.boolean().optional(),
-      value: z.string().optional(),
-      envName: z.string().optional(),
-      allowedHosts: z.array(z.string()).optional(),
-      inject: z.array(z.enum(["header", "query", "body", "basic"])).optional(),
-      description: z.string().nullable().optional(),
-      metadata: z.record(z.string(), z.unknown()).nullable().optional(),
-      vaultId: z.string().min(1).optional(),
-      credentialId: z.string().min(1).optional(),
-      name: z.string().nullable().optional(),
-      display_name: z.string().nullable().optional(),
-      auth: z.record(z.string(), z.unknown()).optional(),
-      webhookId: z.string().min(1).optional(),
-      sessionId: z.string().min(1).optional(),
-      resourceId: z.string().min(1).optional(),
-      authorizationToken: z.string().optional(),
-    },
-    writeAnn,
+    schemas.adminCredentialsWrite,
+    WRITE_ANN,
     async (args) => {
       assertConfirmed(args.confirm, args.action);
       const nctx = nativeCtx(env, auth, tenantStub);
@@ -595,12 +684,7 @@ export function registerAdminTools(m: AdminMcpContext): void {
         case "archive_cma_vault_credential": {
           requireAdminScope(auth, "anthropic:write");
           const { archiveCmaCredential, archiveCmaVault, cmaVaultOps } = await import("./compat/anthropic/vaults.ts");
-          const cmaCtx = {
-            env,
-            auth,
-            tenant: tenantStub as unknown as Parameters<typeof cmaVaultOps.createVault>[0]["tenant"],
-            exec: m.ctx,
-          };
+          const cmaCtx = cmaVaultCtx();
           const body = pickDefined({
             display_name: args.display_name ?? args.name,
             metadata: args.metadata,
@@ -624,17 +708,8 @@ export function registerAdminTools(m: AdminMcpContext): void {
         case "update_openai_vault_credential":
         case "delete_openai_vault_credential": {
           requireAdminScope(auth, "*");
-          const { dispatch, bearer, exec } = requireDispatch(m);
+          const oaiCtx = oaiVaultCtx();
           const { oaiVaultOps } = await import("./compat/openai/vaults.ts");
-          const oaiCtx = {
-            env,
-            exec,
-            auth,
-            bearer,
-            origin: publicOrigin,
-            tenant: tenantStub as unknown as Parameters<typeof oaiVaultOps.createVault>[0]["tenant"],
-            internal: (req: Request) => dispatch(req),
-          };
           const body = pickDefined({
             name: args.name ?? args.display_name,
             metadata: args.metadata,
@@ -678,12 +753,8 @@ export function registerAdminTools(m: AdminMcpContext): void {
     "admin_providers_read",
     "Read BYOK providers",
     "List configured tenant or key-scoped provider metadata (no plaintext keys).",
-    {
-      action: z.enum(["list_providers", "list_key_scope_providers"]),
-      scope: z.string().min(1).optional(),
-      ...paginationFields,
-    },
-    readAnn,
+    schemas.adminProvidersRead,
+    READ_ANN,
     async ({ action, scope, limit, cursor }) => {
       requireAdminScope(auth, "*");
       const cleanScope = action === "list_key_scope_providers" ? requireField(scope, "scope") : undefined;
@@ -704,43 +775,23 @@ export function registerAdminTools(m: AdminMcpContext): void {
     "admin_providers_write",
     "Write BYOK providers",
     "Set/delete BYOK provider keys/URLs or key-scope providers (SSRF-checked, confirm: true required).",
-    {
-      action: z.enum([
-        "put_provider",
-        "delete_provider",
-        "put_key_scope_provider",
-        "delete_key_scope_provider",
-        "delete_key_scope",
-      ]),
-      confirm: z.boolean().optional(),
-      provider: z.string().min(1).optional(),
-      scope: z.string().min(1).optional(),
-      apiKey: z.string().optional(),
-      baseUrl: z.string().nullable().optional(),
-      modelAliases: z.record(z.string(), z.string()).optional(),
-      headers: z.record(z.string(), z.string()).nullable().optional(),
-      apiStyle: z.enum(["openai-chat", "openai-responses", "openai-codex", "anthropic", "gemini"]).nullable().optional(),
-      models: z.record(z.string(), z.unknown()).optional(),
-    },
-    writeAnn,
+    schemas.adminProvidersWrite,
+    WRITE_ANN,
     async (args) => {
       requireAdminScope(auth, "*");
       assertConfirmed(args.confirm, args.action);
+      const providerUpsertBody = () =>
+        pickDefined({
+          apiKey: args.apiKey,
+          baseUrl: args.baseUrl,
+          modelAliases: args.modelAliases,
+          headers: args.headers,
+          apiStyle: args.apiStyle,
+          models: args.models,
+        });
       switch (args.action) {
         case "put_provider":
-          return upsertProvider(
-            env,
-            auth,
-            requireField(args.provider, "provider"),
-            pickDefined({
-              apiKey: args.apiKey,
-              baseUrl: args.baseUrl,
-              modelAliases: args.modelAliases,
-              headers: args.headers,
-              apiStyle: args.apiStyle,
-              models: args.models,
-            }),
-          );
+          return upsertProvider(env, auth, requireField(args.provider, "provider"), providerUpsertBody());
         case "delete_provider":
           return deleteProvider(env, auth, requireField(args.provider, "provider"));
         case "put_key_scope_provider":
@@ -748,14 +799,7 @@ export function registerAdminTools(m: AdminMcpContext): void {
             env,
             auth,
             requireField(args.provider, "provider"),
-            pickDefined({
-              apiKey: args.apiKey,
-              baseUrl: args.baseUrl,
-              modelAliases: args.modelAliases,
-              headers: args.headers,
-              apiStyle: args.apiStyle,
-              models: args.models,
-            }),
+            providerUpsertBody(),
             requireField(args.scope, "scope"),
           );
         case "delete_key_scope_provider":
@@ -772,10 +816,8 @@ export function registerAdminTools(m: AdminMcpContext): void {
     "admin_team_read",
     "Read team roster",
     "Read team profile, members, pending invites, and limits (paginated).",
-    {
-      ...paginationFields,
-    },
-    readAnn,
+    schemas.adminTeamRead,
+    READ_ANN,
     async ({ limit, cursor }) => {
       requireAdminScope(auth, "team:read");
       const view = await getTeamView(env, auth);
@@ -802,24 +844,8 @@ export function registerAdminTools(m: AdminMcpContext): void {
     "admin_team_write",
     "Write team settings & members",
     "Rename team, create/resend/revoke invites, or change/remove team members (confirm: true required).",
-    {
-      action: z.enum([
-        "rename_team",
-        "create_invites",
-        "resend_invite",
-        "revoke_invite",
-        "update_member_role",
-        "remove_member",
-      ]),
-      confirm: z.boolean().optional(),
-      name: z.string().optional(),
-      emails: z.array(z.string()).optional(),
-      role: z.enum(["admin", "member"]).optional(),
-      inviteId: z.string().min(1).optional(),
-      accountId: z.string().min(1).optional(),
-      revokeKeys: z.boolean().optional(),
-    },
-    writeAnn,
+    schemas.adminTeamWrite,
+    WRITE_ANN,
     async (args) => {
       assertConfirmed(args.confirm, args.action);
       if (args.action === "remove_member") {
@@ -858,27 +884,8 @@ export function registerAdminTools(m: AdminMcpContext): void {
     "admin_billing_write",
     "Write billing & top-up",
     "Update monthly cap, create Stripe checkout URL, or configure auto top-up settings/card (confirm: true required).",
-    {
-      action: z.enum([
-        "update_billing",
-        "create_checkout",
-        "update_auto_top_up",
-        "start_auto_top_up_card",
-        "complete_auto_top_up_card",
-        "remove_auto_top_up_card",
-      ]),
-      confirm: z.boolean().optional(),
-      monthlyCapUsd: z.number().optional(),
-      confirmCapEffect: z.boolean().optional(),
-      amountUsd: z.number().optional(),
-      requestId: z.string().optional(),
-      settings: z.record(z.string(), z.unknown()).optional(),
-      enabled: z.boolean().optional(),
-      thresholdUsd: z.number().optional(),
-      revision: z.number().int().optional(),
-      sessionId: z.string().optional(),
-    },
-    writeAnn,
+    schemas.adminBillingWrite,
+    WRITE_ANN,
     async (args) => {
       requireAdminScope(auth, "billing:write");
       assertConfirmed(args.confirm, args.action);
@@ -949,12 +956,8 @@ export function registerAdminTools(m: AdminMcpContext): void {
     "admin_import",
     "Import from external platform",
     "Run tenant import from LangGraph, AgentCore, Anthropic Managed Agents, or OpenAI Agents (confirm: true required).",
-    {
-      action: z.enum(["langgraph", "agentcore", "anthropic", "openai"]),
-      confirm: z.boolean().optional(),
-      payload: z.record(z.string(), z.unknown()),
-    },
-    { ...writeAnn, openWorldHint: true },
+    schemas.adminImport,
+    WRITE_OPEN_ANN,
     async ({ action, confirm, payload }) => {
       assertConfirmed(confirm, action);
       const { dispatch, bearer, exec } = requireDispatch(m);
