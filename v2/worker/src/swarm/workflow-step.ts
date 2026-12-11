@@ -15,6 +15,7 @@
  * - Background execution (`wait: false`) from inside an active run with completion wake turn
  * - Cancellation (`abortWorkflowController`, `stopAllWorkflows`) and listing (`listWorkflows`)
  */
+import { runCodemodeDecision } from "../decisions.ts";
 import type { Agent } from "../agent/context.ts";
 import { broadcastEphemeralEvent } from "../agent/events.ts";
 import { randomId, sha256Hex } from "../crypto.ts";
@@ -564,7 +565,7 @@ export interface WorkflowExecutionController {
   readonly signal: AbortSignal;
   readonly callbacks: Pick<
     WorkflowHostCallbacks,
-    "runOtherAgentStep" | "afterRunStepCached" | "beginPhase" | "endPhase" | "restoreOpenPhase" | "restoreClosedPhase"
+    "runDecisionStep" | "runOtherAgentStep" | "afterRunStepCached" | "beginPhase" | "endPhase" | "restoreOpenPhase" | "restoreClosedPhase"
   >;
   emitStarted(): void;
   getTotalCostUsd(): number;
@@ -1316,6 +1317,20 @@ export function createWorkflowExecutionController(
       finalize(record, err);
     },
     callbacks: {
+      async runDecisionStep(request, signal) {
+        assertActive();
+        if (cfg.workflowRoster) throw apiError("workflow_target_forbidden", "Decisions are unavailable under a workflow roster");
+        await waitWhilePausedForBudget();
+        const result = await runCodemodeDecision(t.env, cfg.tenantId, request, cfg.keyScope, actor,
+          AbortSignal.any([signal, abortController.signal]), (model, cost) => {
+            totalCostUsd = Number((totalCostUsd + cost).toFixed(8));
+            innerBudget?.recordSpend(cost);
+            recordModelSpend(model, cost);
+            if (budgetUsd && totalCostUsd >= budgetUsd * SWARM_RUNAWAY_SPEND_FACTOR) triggerRunawayAbort(totalCostUsd, budgetUsd);
+          });
+        assertActive();
+        return result;
+      },
       beginPhase(nameOrId: string, phaseScope?: string) {
         const trimmed = nameOrId.trim() || "phase";
         let phase = phases.find((p) => p.id === trimmed || p.name === trimmed);

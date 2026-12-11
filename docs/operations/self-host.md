@@ -22,7 +22,7 @@ that implements that part can be bound in their place:
 | Binding | Method | Called from | Used for |
 | --- | --- | --- | --- |
 | `AI` | `websearch({gatewayId, query, provider, limit})` | `v2/worker/src/bindings/ai-search.ts` | `web_search` on `cloudflare-ceramic`, `cloudflare-exa`, `cloudflare-linkup` |
-| `AI` | `run(model, input)` | `runWorkersAi` in `v2/worker/src/decision-classifiers.ts` | `/v2/decisions` on `cloudflare/clef`, `cloudflare/clef-omni`, `cloudflare/clef-flash`, `cloudflare/typesafe/jev-1.14.0` |
+| `AI` | `run(model, input)` | `runWorkersAi` in `v2/worker/src/decision-classifiers.ts` | `/v2/decisions` on `cloudflare/clef`, `cloudflare/clef-2`, `cloudflare/clef-omni`, `cloudflare/clef-flash`, `cloudflare/typesafe/jev-1.14.0` |
 | `BROWSER` | `quickAction(action, payload)` | `v2/worker/src/bindings/browser.ts` | One-shot browser tools (`browser_markdown`, `browser_screenshot`, ...) |
 | `BROWSER` | `acquire`, `connectSession`, `closeSession`, `getSession` (and `history` when present) | `v2/worker/src/bindings/browser.ts`, `browser-session/drivers.ts` | Interactive Chromium sessions (`browser_open` and the rest) |
 
@@ -33,7 +33,7 @@ providers directly, so an OpenAI-compatible endpoint is a custom model
 | Feature | On Cloudflare | Without it |
 | --- | --- | --- |
 | `web_search` on `cloudflare-ceramic` (the default), `cloudflare-exa`, `cloudflare-linkup` | Workers AI (`"ai": {"binding": "AI"}`), through the account's `default` AI Gateway (or the one `CF_AI_GATEWAY_ID` names), paid with AI Gateway credits | Set `WEB_SEARCH_DEFAULT_PROVIDER` to `exa`, `brave` or `parallel` with its key, or bind the AI shim |
-| Decisions on `cloudflare/*` models | Workers AI (`env.AI.run`) | Bind the AI shim with the Workers AI REST API, or use the default `openrouter/typesafe/jev-1.14` |
+| Decisions on `cloudflare/*` models | Workers AI (`env.AI.run`) | Bind the AI shim with the Workers AI REST API, or select `openrouter/typesafe/jev-1.14` |
 | `web_search` on `exa`, `brave`, `parallel` | Nothing: a direct API call with `EXA_API_KEY`, `BRAVE_SEARCH_API_KEY` or `PARALLEL_API_KEY` (or a tenant's own key) | Works the same |
 | Browser tools, engines `kitesurf` (default) and `chromium` | Browser Run (`"browser": {"binding": "BROWSER"}`) | Bind the browser shim, with a Kitesurf or Chrome DevTools endpoint |
 | Browser sessions (`browser_open` and the rest), Chromium | Browser Run sessions through `BROWSER` | The browser shim with a Chrome DevTools endpoint and `BrowserShimSessionDO` |
@@ -153,7 +153,8 @@ serve fails with a named error, and nothing else answers in its place.
   serves the same models; the model is never mapped to another one. Without
   either setting, `cloudflare/*` decisions fail with `ai_run_not_configured`; a
   failed call fails with `ai_run_failed` and the API's message. The default
-  decision model, `openrouter/typesafe/jev-1.14`, needs none of this.
+  decision model `cloudflare/clef-2` requires this shim. To use OpenRouter instead, set
+  `model` to `openrouter/typesafe/jev-1.14` and configure an OpenRouter key.
 
 **`BrowserShim`**
 
@@ -347,7 +348,7 @@ repositories live in camelfsd's data directory rather than R2.
 
 - `v2/tests/self-host.test.ts` runs the Worker with both shims bound (wrangler,
   Miniflare): `web_search` through `websearch`, `/v2/decisions` on
-  `cloudflare/clef-flash` through `run` against a stub Workers AI REST API (the
+  the default `cloudflare/clef-2` through `run` against a stub Workers AI REST API (the
   exact request body), browser tools through `quickAction`, and a Chromium
   session through `acquire`/`connectSession`/`closeSession` on a stub browser,
   plus every unconfigured case's error.

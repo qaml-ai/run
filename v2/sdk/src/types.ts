@@ -756,8 +756,10 @@ export interface RepoTokenCreated {
 }
 export interface RepoTokenRevokeResult { id: string; repoId: string; revoked: true; revokedAt: number; }
 
+/** Defaults to cloudflare/clef-2. Alternatives include cloudflare/clef, cloudflare/clef-omni, cloudflare/clef-flash,
+ * cloudflare/typesafe/jev-1.14.0, openrouter/typesafe/jev-1.14 and openrouter/typesafe/jev-1.13. */
 export interface DecisionRequest<TChoice extends string = string> { input: string; choices: readonly TChoice[]; instructions?: string; model?: string; }
-export interface DecisionResult<TChoice extends string = string> { choice: TChoice; confidence: number; scores: Record<TChoice, number>; costUsd: number; }
+export interface DecisionResult<TChoice extends string = string> { model?: string; choice: TChoice; confidence: number; scores: Record<TChoice, number>; costUsd: number; }
 
 export interface ChannelConfig {
   id?: string;

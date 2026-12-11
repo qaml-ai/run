@@ -2,12 +2,12 @@
  * Decision (System One) models and the host each one runs on. The model id names the host, so a decision always runs
  * exactly where it says, at that host's price:
  *
- * - `openrouter/typesafe/jev-1.14` (the default) and `openrouter/typesafe/jev-1.13`: TypeSafe Jev on OpenRouter's
+ * - `openrouter/typesafe/jev-1.14` and `openrouter/typesafe/jev-1.13`: TypeSafe Jev on OpenRouter's
  *   System One API (`POST /api/v1/systemone`), with the tenant's (or key scope's) OpenRouter key, else the platform's.
  *   $0.042 per million input tokens, $0 output (OpenRouter's list, 2026-12-01). `typesafe/jev-1.x` is short for these.
  * - `cloudflare/typesafe/jev-1.14.0`: Jev on Cloudflare Workers AI (zero data retention; same price), and
- *   `cloudflare/clef`, `cloudflare/clef-omni`, `cloudflare/clef-flash`: Cloudflare's own Clef family ($0.24, $0.15 and
- *   $0.038 per million input tokens, pi-ai's catalog). These go through the Worker's `AI` binding (`env.AI.run`); a
+ *   the default `cloudflare/clef-2` and `cloudflare/clef` ($0.24 per million input tokens), `cloudflare/clef-omni`
+ *   ($0.15) and `cloudflare/clef-flash` ($0.038). These go through the Worker's `AI` binding (`env.AI.run`); a
  *   deployment without it (plain workerd) answers `decision_model_unavailable`. Workers AI reports no cost, so they bill
  *   their input tokens at the list price. The unpinned `typesafe/jev` is not offered (it moves under thresholds): the
  *   pinned id is checked against the `model` the binding reports and a mismatch fails (`decision_model_mismatch`).
@@ -46,6 +46,7 @@ export const DECISION_MODELS: Readonly<Record<string, DecisionModelSpec>> = Obje
   "openrouter/typesafe/jev-1.13": { host: "openrouter", api: "typesafe-system-one", wireId: "typesafe/jev-1.13", cost: JEV_PRICE, contextWindow: 262_144, imageInput: "state-image-urls" },
   "cloudflare/typesafe/jev-1.14.0": { host: "cloudflare", api: "cloudflare-workers-ai-system-one", wireId: "typesafe/jev-1.14.0", cost: JEV_PRICE, contextWindow: 32_000, imageInput: "assets", reportedModel: "jev-1.14.0" },
   "cloudflare/clef": { host: "cloudflare", api: "cloudflare-workers-ai-system-one", wireId: "@cf/cloudflare/clef", cost: { input: 0.24, output: 0 }, contextWindow: 65_536, imageInput: "images" },
+  "cloudflare/clef-2": { host: "cloudflare", api: "cloudflare-workers-ai-system-one", wireId: "@cf/cloudflare/clef-2", cost: { input: 0.24, output: 0 }, contextWindow: 65_536, imageInput: "images" },
   "cloudflare/clef-omni": { host: "cloudflare", api: "cloudflare-workers-ai-system-one", wireId: "@cf/cloudflare/clef-omni", cost: { input: 0.15, output: 0 }, contextWindow: 64_000, imageInput: "images" },
   "cloudflare/clef-flash": { host: "cloudflare", api: "cloudflare-workers-ai-system-one", wireId: "@cf/cloudflare/clef-flash", cost: { input: 0.038, output: 0 }, contextWindow: 24_576, imageInput: "images" },
 });

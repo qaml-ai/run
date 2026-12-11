@@ -86,6 +86,11 @@ asyncio.run(main())
 
 ## Stateless runs and decisions
 
+The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `cloudflare/clef-omni`,
+`cloudflare/clef-flash`, `cloudflare/typesafe/jev-1.14.0`, `openrouter/typesafe/jev-1.14` and `openrouter/typesafe/jev-1.13`.
+Pass `model="openrouter/typesafe/jev-1.14"` for Jev. Inside agent codemode or workflow JavaScript use
+`await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
+
 ```python
 run = client.runs.create("Summarize: ...", output_schema={"type": "object", "properties": {"summary": {"type": "string"}}})
 print(run["output"])

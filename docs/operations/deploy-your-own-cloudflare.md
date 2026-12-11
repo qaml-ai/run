@@ -497,7 +497,7 @@ a model with no key fails with `missing_provider_key` (`model_key_missing` for c
 
 | Name | Kind | What it serves |
 | --- | --- | --- |
-| `OPENROUTER_API_KEY` | secret | `openrouter/*` models, and the default decision model, `openrouter/typesafe/jev-1.14` (TypeSafe Jev on OpenRouter) |
+| `OPENROUTER_API_KEY` | secret | `openrouter/*` models, including the decision alternative `openrouter/typesafe/jev-1.14` (TypeSafe Jev on OpenRouter) |
 | `ANTHROPIC_API_KEY` | secret | `anthropic/*`, and Managed Agents `claude-*` models (without it they go through OpenRouter) |
 | `OPENAI_API_KEY` | secret | `openai/*`, and transcription, speech, image generation and moderation |
 | `GEMINI_API_KEY` | secret | `gemini/*` |
@@ -505,7 +505,7 @@ a model with no key fails with `missing_provider_key` (`model_key_missing` for c
 | `AZURE_OPENAI_LUNA_ENDPOINT`, `AZURE_OPENAI_LUNA_API_KEY` | var or secret, secret | `azure/gpt-6-luna` |
 | `ELEVENLABS_API_KEY` | secret | ElevenLabs voice agents and voice search (`missing_provider_key` without it) |
 
-The `cloudflare/*` decision models (`cloudflare/typesafe/jev-1.14.0`, `cloudflare/clef*`) run on the `AI` binding and
+The default decision model `cloudflare/clef-2` and other Workers AI models (`cloudflare/typesafe/jev-1.14.0`, `cloudflare/clef*`) run on the `AI` binding and
 need no key.
 
 ### Voice

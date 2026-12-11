@@ -28,6 +28,7 @@ import {
   errorToCodemodeOutcome,
   executeAgentWorkflow,
   getWorkflowPreludeHash,
+  getPreDecisionPreludeHash,
   isCommittedStepResult,
   isWorkflowInflightEnvelope,
   isWorkflowResumeToolEnvelope,
@@ -898,7 +899,7 @@ async function runWakePreflight(
   }
   if (getSchemaCaps(t).hasParkCols && params.preludeHash && !params.isLegacyExecuteRun) {
     const currentPreludeHash = await getWorkflowPreludeHash();
-    if (currentPreludeHash !== params.preludeHash) {
+    if (currentPreludeHash !== params.preludeHash && params.preludeHash !== await getPreDecisionPreludeHash()) {
       emitResumeIncompatible(
         t,
         params.workflowId,
@@ -3503,6 +3504,7 @@ function launchWorkflowAttempt(
       },
       {
         env: t.env,
+        preludeHash,
         instanceName: resumeCount > 0 ? `${cfg.id}:wf:${workflowId}:r${resumeCount}` : `${cfg.id}:wf:${workflowId}`,
         maxWallMs,
         reportedMaxWallMs: reportedMaxWallMs ?? ctrl.maxWallMs,

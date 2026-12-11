@@ -298,6 +298,11 @@ A script calls the agent's enabled tools as `await tools.<name>(args)` (custom, 
 deferred ones with `searchTools()`. With `files` enabled it also has `fs.readFile`, `fs.writeFile` and `fs.readdir`
 on the repository.
 
+For classification, call `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
+Read `choice`, `confidence` and `scores` from the result. The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `cloudflare/clef-omni`,
+`cloudflare/clef-flash`, `cloudflare/typesafe/jev-1.14.0`, `openrouter/typesafe/jev-1.14` and `openrouter/typesafe/jev-1.13`.
+See [Decisions](decisions.md#in-v2-post-v2decisions) for structured questions and billing.
+
 The model learns these from a `<codemode>` section of the system prompt, which lists the callable tools grouped by
 namespace (`coding`, `repo`, `browser`, `delegate`, `skills`, `mcp`, `channel`). The section appears only when the
 request offers the `codemode` tool, and names only the namespaces that have at least one tool a script can call. An

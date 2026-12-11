@@ -550,6 +550,8 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       "ws_ping",
     ]);
     const sys = systemTextOf(fullReq);
+    assert.match(sys, /camelrun\.decide/);
+    assert.match(sys, /Default cloudflare\/clef-2/);
     assert.match(sys, /<codemode>/);
     for (const ns of ["coding", "delegate", "history", "mcp", "repo"]) {
       assert.match(sys, new RegExp(`^## ${ns}$`, "m"), `missing ## ${ns} in <codemode>`);

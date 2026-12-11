@@ -9,6 +9,7 @@
  */
 import { z } from "zod";
 import { assertTenantScope } from "./auth.ts";
+import { DECISION_MODELS_DOC } from "./decision-docs.ts";
 import { runDecisionClassifier, type DecisionEndpointRequest } from "./decisions.ts";
 import { getPreset, PRESETS } from "./lib/coding-task.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
@@ -193,7 +194,7 @@ const mediaToolSchemas = lazy(() => {
     utilitiesRun: z.object({
       action: z.enum(["run_stateless", "classify_decision"]).describe("Operation"),
       input: z.string().optional().describe("Prompt/input string (run_stateless or legacy classify_decision)"),
-      model: z.string().optional().describe("Model ID from list_models"),
+      model: z.string().optional().describe("Model ID. For classify_decision: " + DECISION_MODELS_DOC),
       instructions: z.string().optional().describe("System prompt (run_stateless) or classification instructions (legacy classify_decision)"),
       language: z.string().nullable().optional().describe("BCP-47 reply language for run_stateless"),
       images: z.array(z.strictObject({
@@ -557,7 +558,7 @@ export function registerMediaTools(d: MediaToolDeps): void {
   d.register(
     "utilities_run",
     "Run stateless model or decision classifier",
-    "Execute a one-off stateless LLM run (run_stateless) or classify inputs/decisions (classify_decision).",
+    "Execute a one-off stateless LLM run (run_stateless) or classify inputs (classify_decision). " + DECISION_MODELS_DOC,
     schemas.utilitiesRun,
     WRITE_OPEN_ANN,
     async (args, extra) => {

@@ -181,7 +181,7 @@ describe("self-host: the Worker with the AI and BROWSER shims bound (self-host/i
         ADMIN_SECRET: admin,
         VAULT_SECRET: "self-host-vault-secret-32-bytes-xxxx",
         CAMELFS_URL: "http://127.0.0.1:9",
-        DEFAULT_MODEL: "mock/default",
+        DEFAULT_MODEL: "azure/gpt-6-luna",
         SELF_HOST_WORKERS_AI_URL: ai.base,
         SELF_HOST_WORKERS_AI_API_TOKEN: "operator-workers-ai-token",
         BROWSER_CDP_URL: served.jsonVersionUrl,
@@ -212,16 +212,29 @@ describe("self-host: the Worker with the AI and BROWSER shims bound (self-host/i
     const camel = new CamelRun({ baseUrl, fetch: fetcher, apiKey });
     t.after(() => camel.close());
 
-    // POST /v2/decisions on a Cloudflare-hosted model: the exact id and System One input, on the REST API.
-    const decision = await camel.decisions.decide({ input: "I was charged twice", choices: ["billing", "technical"], model: "cloudflare/clef-flash" });
+    // POST /v2/decisions with no model: the exact id and System One input, on the REST API.
+    const decision = await camel.decisions.decide({ input: "I was charged twice", choices: ["billing", "technical"] });
     assert.equal(decision.choice, "billing");
     assert.equal(ai.requests.length, 1);
     assert.equal(ai.requests[0]!.path, "/client/v4/accounts/acct-test/ai/run");
     assert.equal(ai.requests[0]!.auth, "Bearer operator-workers-ai-token");
-    assert.equal(ai.requests[0]!.body.model, "@cf/cloudflare/clef-flash", "the exact Workers AI id, never rewritten");
+    assert.equal(ai.requests[0]!.body.model, "@cf/cloudflare/clef-2", "the exact Workers AI id, never rewritten");
     const [question] = Object.values(ai.requests[0]!.body.input.questions);
     assert.equal(question!.type, "choice");
     assert.deepEqual(Object.keys(question!.criteria ?? {}).sort(), ["billing", "technical"]);
+
+    const classifier = await camel.agents.upsert("classifier", { model: "mock/default", builtins: ["codemode", "workflows"] });
+    const code = 'return (await camelrun.decide({ input: "refund", choices: ["billing", "technical"] })).choice';
+    const classified = await classifier.run(`[CALL:codemode(${JSON.stringify({ code })})]`);
+    assert.match(classified.text, /billing/);
+    assert.equal(ai.requests[1]?.body.model, "@cf/cloudflare/clef-2");
+    const workflow = await classifier.runWorkflow(code, { idempotencyKey: "decision" });
+    assert.equal(workflow.result, "billing", JSON.stringify(workflow));
+    assert.equal(workflow.costUsd, 0.0000288);
+    assert.equal(workflow.perModel?.["cloudflare/clef-2"]?.steps, 1);
+    assert.equal(ai.requests[2]?.body.model, "@cf/cloudflare/clef-2");
+    await classifier.runWorkflow(code, { idempotencyKey: "decision" });
+    assert.equal(ai.requests.length, 3, "replay does not pay for another decision");
 
     const agent = await camel.agents.upsert("self-hosted-sessions", { model: "mock/default", builtins: ["browser"] });
     const run = await agent.run(

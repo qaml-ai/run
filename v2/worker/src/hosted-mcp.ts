@@ -19,6 +19,7 @@ import {
 import { followSwarmTask, registerSwarmTools, SWARM_MCP_INSTRUCTIONS } from "./hosted-mcp-swarm.ts";
 import { registerAccountTools } from "./hosted-mcp-account.ts";
 import { registerIntegrationTools } from "./hosted-mcp-integrations.ts";
+import { DECIDE_DOC } from "./decision-docs.ts";
 import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
 import { EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
 import { registerMemoryTools } from "./hosted-mcp-memory.ts";
@@ -141,6 +142,7 @@ Available topics (call read_docs with topic, or read MCP resource camelrun://doc
 - skills: Tenant-scoped reusable markdown skills
 - evals: User-defined eval sets, A/B eval runs, and comparisons
 - auth: API keys, agent tokens, and RFC 9728 discovery metadata
+- decisions: Classify inputs in codemode, workflows or utilities_run
 - workflows: run_workflow
 
 Full docs: https://run.camelai.com/llms.txt · https://run.camelai.com/SKILL.md · https://camelai.com/docs/camelrun/overview`,
@@ -220,6 +222,9 @@ Most tools accept either an agent's key or its ID (agt_...).
   Parked background workflows waiting on ask_human, approval, signed-MCP, or MCP task input_required waits also appear
   in list_inputs (under workflowWaits[]), and resume via answer_input (using inputId or waitId, and actor if required).
 
+## Classify inputs in agent codemode
+${DECIDE_DOC}
+
 ## Extract values in agent codemode
 Use Clairic to read typed values from text, images or PDFs. Use Clef/Jev decisions for classification or scoring.
 In a codemode script, call \`const r = await camelrun.extract({state: "Invoice INV-2291", fields: {invoice: {type: "text"}}})\`
@@ -251,6 +256,12 @@ Tools: list_repos, list_files, read_file, write_file, grep_files.
 Tools: list_skills, get_skill, upsert_skill, delete_skill.
 - Skills are tenant-scoped markdown bundles (slug like "team/deploy-guide", optional tags and reference files).
 - Attach skills to agents or definitions via skills: ["team/*"] and include "skills" in builtins so agents can discover and read them on demand.`,
+
+  decisions: `# Decisions
+Agent codemode and workflows: ${DECIDE_DOC}
+Hosted MCP: utilities_run({ action: "classify_decision", input: "refund", choices: ["billing", "support"] }).
+REST: POST /v2/decisions with the same fields except action. Clef 2 costs $0.24 per million input tokens.
+Use an explicit OpenRouter Jev model for your OpenRouter key. Starter-only accounts without a key scope use the starter model by default.`,
 
   workflows: `# Workflows
 ${RUN_WORKFLOW_DOC}
@@ -288,6 +299,7 @@ const CAMELRUN_DOC_META: Record<CamelRunDocTopic, { title: string; description: 
   schedules: { title: "Agent Schedules", description: "Cron, interval, and one-shot agent schedules." },
   camelfs: { title: "CamelFS Versioned Repositories", description: "Versioned CamelFS repositories and file tools." },
   skills: { title: "Tenant Skills", description: "Tenant-scoped reusable markdown skills and attachment." },
+  decisions: { title: "Decisions", description: "Classify inputs in codemode, workflows, hosted MCP and REST." },
   workflows: { title: "CamelRun Workflows", description: "Asynchronous durable cloud workflows (run_workflow)." },
   evals: { title: "Evals and Offline A/B Tests", description: "Versioned eval sets, A/B eval runs, and comparisons." },
   auth: { title: "Authentication & Discovery", description: "API keys, agent tokens, OAuth 2.1, and RFC 9728 metadata." },
@@ -307,7 +319,7 @@ const DOC_ALIASES: Partial<Record<CamelRunDocTopic, string[]>> = {
   ],
   mcp: ["mcp-server", "cli", "swarms-from-mcp", "coding-agent-github"],
   agents: [
-    "definitions", "tools", "browser", "channels", "custom-models", "codemode", "decisions", "extraction", "dreaming", "human-input", "images",
+    "definitions", "tools", "browser", "channels", "custom-models", "codemode", "extraction", "dreaming", "human-input", "images",
     "multi-agent", "multi-user", "projects", "session-transcripts", "slack", "stateless-runs", "structured-output",
     "voice-calls", "voice", "webhooks",
   ],
@@ -1453,7 +1465,7 @@ export function createTenantMcpServer(
   register("read_docs", "Read CamelRun docs",
     "Read concise CamelRun v2 API and Hosted MCP documentation. Omit topic for the documentation index.",
     {
-      topic: z.string().optional().describe("Topic name: overview, quickstart, mcp, agents, codemode, workflows, schedules, camelfs, skills, evals, auth (default: index)"),
+      topic: z.string().optional().describe("Topic name: overview, quickstart, mcp, agents, codemode, decisions, workflows, schedules, camelfs, skills, evals, auth (default: index)"),
       path: z.string().optional().describe("Alias for topic (v1 compatibility, e.g. 'llms.txt' or 'guides/definitions.md')"),
     }, readAnn, async ({ topic, path }) => {
       const raw = (topic ?? path ?? "index").trim().toLowerCase();

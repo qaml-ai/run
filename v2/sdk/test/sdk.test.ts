@@ -96,6 +96,7 @@ describe("@camelai/run against the v2 API stub", () => {
     assert.equal(run.text, "echo: once");
     const decision = await client.decisions.decide({ input: "refund please", choices: ["billing", "technical"] });
     assert.equal(decision.choice, "billing");
+    assert.equal(decision.model, "cloudflare/clef-2");
   });
 
   it("lists models, available only unless asked", async () => {

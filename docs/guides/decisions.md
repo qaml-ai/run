@@ -4,13 +4,16 @@
 
 ## In v2 (`POST /v2/decisions`)
 
-These facts hold for v2 (2026-12-01); the rest of this page is v1's.
+In agent codemode and workflows, call `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
+Read `choice`, `confidence`, `scores`, `model`, `host` and `costUsd` from the result. Workflows also accept `wf.decide`.
+Scripts inherit the host key scope and can select the Clef and Jev models below. Decision spend counts toward the
+run or workflow budget. Hosted MCP exposes `utilities_run` with `action: "classify_decision"` and the same input fields.
+Call `read_docs({ topic: "decisions" })` for a short reference.
 
-- **The model** is the one you name, exactly, or TypeSafe Jev 1.14 (`typesafe/jev-1.14`, canonical
-  `openrouter/typesafe/jev-1.14`) when you name none, whatever keys the runtime has. Jev runs on OpenRouter's System
-  One API with your OpenRouter key (or your key scope's), else the platform's; with none the request fails with
-  `missing_provider_key`. It never moves to another model.
-- **Jev.** `typesafe/jev-1.14` and `typesafe/jev-1.13` are accepted (the answer's `model` says the canonical id).
+- **Default.** Omit `model` for `cloudflare/clef-2` on Workers AI. It uses platform funds even if you have an
+  OpenRouter key. With only starter credit and no key scope, omitting `model` uses the starter model.
+- **Jev.** To use your OpenRouter key, specify `openrouter/typesafe/jev-1.14` or `openrouter/typesafe/jev-1.13`.
+  The short ids `typesafe/jev-1.14` and `typesafe/jev-1.13` also work. A missing key gives `missing_provider_key`.
   A call is billed what OpenRouter reports for it; only if a response reports no cost, its input tokens at Jev's list
   price, $0.042 per million (output is free). The structured shape (`state`, `questions`, `items`) and the `input` +
   `choices` shape both work; a `score` answer from Jev has `score` and `confidence` but no `probabilities`. Calls
@@ -19,13 +22,17 @@ These facts hold for v2 (2026-12-01); the rest of this page is v1's.
 
   | Model | Host | Price per million input tokens (output free) |
   | --- | --- | --- |
-  | `openrouter/typesafe/jev-1.14` (default; `typesafe/jev-1.14`), `openrouter/typesafe/jev-1.13` | OpenRouter's System One API, your OpenRouter key else the platform's | $0.042, billed as OpenRouter reports |
+  | `openrouter/typesafe/jev-1.14`, `openrouter/typesafe/jev-1.13` | OpenRouter's System One API, your OpenRouter key else the platform's | $0.042, billed as OpenRouter reports |
   | `cloudflare/typesafe/jev-1.14.0` | Cloudflare Workers AI (zero data retention), the platform's binding | $0.042 |
   | `cloudflare/clef`, `cloudflare/clef-omni`, `cloudflare/clef-flash` | Cloudflare Workers AI | $0.24, $0.15, $0.038 |
+  | `cloudflare/clef-2` (default) | Cloudflare Workers AI | $0.24 |
+
+  Clef 2 has a 65,536-token context. Workers AI accepts up to 32 images, including PDF pages rendered as images.
+  `/v2/decisions` sends text or JSON state only.
 
   Workers AI reports no cost, so those bill their input tokens at the list price. The pinned Jev id must be answered by
   that version (`502 decision_model_mismatch` otherwise); a deployment without the Workers AI binding answers `503
-  decision_model_unavailable`. The OpenRouter default does not use Workers AI.
+  decision_model_unavailable`.
 - **Fallback, only when asked.** `fallbackModels` (or `fallback_models`): up to 3 model ids to try in order when the
   model fails on its host (`model_error`, `decision_model_unavailable`, `decision_model_mismatch`,
   `missing_provider_key`, `model_cost_unresolved`). Without it nothing falls back. Every answer says `model`, `host`
@@ -38,7 +45,7 @@ These facts hold for v2 (2026-12-01); the rest of this page is v1's.
   `502 decision_failed`, and a question it left without a usable answer (no probability, no scores) is
   `502 decision_answer_missing` (in a batch, that item's `error.code`); its tokens are still billed. No answer is
   ever filled in with a default or uniform probabilities.
-- **Cost.** A 3-question decision about a short message is about 450 tokens: about $0.00002 on Jev, about $0.0003 on
+- **Cost.** A 3-question decision about a short message is about 450 tokens: about $0.00011 on Clef 2, $0.00002 on Jev and $0.0003 on
   `openai/gpt-4.1-mini` ($0.40/$1.60 per million tokens, plus its prompt and JSON output).
 
 ## Extract values in v2 agent codemode

@@ -28,9 +28,12 @@ workers (JS workflow runner). All three return a `taskId` for `task_status`, `ta
 - `camelrun.parallel([...])`, `camelrun.phase(name, fn)`, `camelrun.step(name, fn)`, `camelrun.sleep(ms)` (at most 10 s per call).
 - Without repo, camelrun.agent has no tools (no web or shell), even with a model override. For lookups use camelrun.run({ config: { builtins: ["web_fetch", "web_search"] } }, prompt).
 - `camelrun.agent(prompt, { model? })` asks the host agent (or an ephemeral worker when `model` overrides the host default); `camelrun.bash(cmd)` and `camelrun.commit(msg)` need `repo: "owner/name"`.
+- `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })` returns `choice`, `confidence` and `scores`.
+  The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `cloudflare/clef-omni`,
+  `cloudflare/clef-flash`, `cloudflare/typesafe/jev-1.14.0`, `openrouter/typesafe/jev-1.14` and `openrouter/typesafe/jev-1.13`.
 - Replays are deterministic (`Date.now()`, `new Date()`, and `Math.random()` use the workflow's virtual clock and seed; `Date.now()` only advances when a step settles, so use `camelrun.sleep()` instead of polling it); changed code needs a new `idempotencyKey`.
 
-**Budgets.** `budgetUsd` is required over MCP and at most $50. It counts every `camelrun.run` worker and `camelrun.agent`
+**Budgets.** `budgetUsd` is required over MCP and at most $50. It counts each `camelrun.run`, `camelrun.decide` and `camelrun.agent`
 step (rolled up in `perModel`); the workflow pauses at it (`idle`) and stops at 2x.
 
 **Never paste tokens** into `code`, prompts or tool arguments. `repo` uses a GitHub token that a person stored as a

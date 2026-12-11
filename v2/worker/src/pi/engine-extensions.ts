@@ -1,5 +1,7 @@
 // PiAgentEngine tools and extensions: execution env, skills, custom/web/codemode/MCP extensions, enabled tools.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
+import { runCodemodeDecision } from "../decisions.ts";
+import { DECIDE_DOC } from "../decision-docs.ts";
 import { readReusedGitHubRepos } from "../lib/github-repos.ts";
 import type { Engine } from "./engine-context.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
@@ -645,7 +647,7 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
     defineTool({
       name: "run_workflow",
       description:
-        "Execute a deterministic replay-cached workflow script with `wf.run`, `wf.map`, `wf.phase`, `wf.parallel`, `wf.agent`, `wf.bash`, `wf.commit`, `wf.sleep`, `wf.tool`, `wf.step`. Set `wait: false` to run in the background and receive a follow-up turn when it finishes.",
+        "Execute a deterministic replay-cached workflow script with `wf.run`, `wf.map`, `wf.phase`, `wf.parallel`, `wf.agent`, `wf.decide`, `wf.bash`, `wf.commit`, `wf.sleep`, `wf.tool`, `wf.step`. Set `wait: false` to run in the background and receive a follow-up turn when it finishes. " + DECIDE_DOC,
       parameters: obj(
         {
           code: str({ description: "JavaScript workflow body" }),
@@ -1007,9 +1009,37 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         env: t.host.env,
         instanceName: () => `${t.host.getConfig().id}:root`,
         models: false,
-        globals: [...buildCodemodeFsGlobals(t), buildCodemodeExtraction(t)],
+        globals: [
+          ...buildCodemodeFsGlobals(t),
+          buildCodemodeExtraction(t),
+          {
+            name: "camelrun.decide",
+            async execute(request, _api, context) {
+              const cfg = t.host.getConfig();
+              const tracker = getOrRehydrateActiveTracker(t);
+              if (!tracker) throw new Error("A decision requires an active run");
+              if (tracker.spendLimitUsd !== null && runSpendUsd(tracker) >= tracker.spendLimitUsd) {
+                throw new ApiError(402, "spend_limit_exceeded", "Run spend limit reached");
+              }
+              const result = await runCodemodeDecision(t.host.env, cfg.tenantId, request, tracker.billingKeyScope,
+                tracker.actor, context.abortSignal, (_model, cost) => {
+                  // Already settled by decisions. Count toward the run limit without charging twice.
+                  tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + cost).toFixed(8));
+                  persistTrackerProgress(t, tracker);
+                });
+              return JSON.parse(JSON.stringify(result));
+            },
+          },
+        ],
       }),
     );
+  }
+  if (!snap.extension("camelrun-decisions")) {
+    t.registry.install(defineExtension({
+      name: "camelrun-decisions",
+      sections: [section("decisions", (input) =>
+        input.agent.tools.some((tool) => tool.name === "codemode") ? DECIDE_DOC : undefined)],
+    }));
   }
   if (!snap.extension("camelrun-codemode-attachments")) {
     t.registry.install(
