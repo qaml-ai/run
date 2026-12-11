@@ -42,6 +42,7 @@ var Codes = map[string]CodeInfo{
 	"cas_conflict":               {Status: http.StatusConflict, Retryable: true},
 	"idempotency_conflict":       {Status: http.StatusConflict},
 	"duplicate_request":          {Status: http.StatusConflict},
+	"cannot_revoke_active_key":   {Status: http.StatusConflict},
 	"payload_too_large":          {Status: http.StatusRequestEntityTooLarge},
 	"request_too_large":          {Status: http.StatusRequestEntityTooLarge},
 	"rate_limited":               {Status: http.StatusTooManyRequests, Retryable: true},
