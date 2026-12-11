@@ -2,7 +2,7 @@
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import type { AssistantMessage, TextContent, ToolCall } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
 import { AssistantEntry, CompactionEntry, LiveDoc, ROOT_CONVERSATION_ID, ToolResultEntry, type EntryId, type EntryRecord, type LiveState } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { logSettlementFailure } from "../settlement.ts";
@@ -30,7 +30,7 @@ import { flushSettlement } from "./engine-billing.ts";
 import { recordEntryMeta } from "./engine-history.ts";
 import { runVerification } from "./engine-verify.ts";
 
-export interface PiRunProgress {
+interface PiRunProgress {
   lastEntryId: number;
   lastMessageEntryId: number | null;
   generationTaskId: number | null;
@@ -46,27 +46,28 @@ export interface PiRunProgress {
   accountedChildRuns?: string[];
 }
 
-export const RUN_ENTRY_PAGE_SIZE = 8;
+const RUN_ENTRY_PAGE_SIZE = 8;
 
-export function extractAssistantText(msg: AssistantMessage): string {
-  return msg.content
-    .filter((b): b is TextContent => b.type === "text" && typeof b.text === "string")
-    .map((b) => b.text)
-    .join("");
+function extractAssistantText(msg: AssistantMessage): string {
+  let out = "";
+  for (const b of msg.content) {
+    if (b.type === "text" && typeof b.text === "string") out += b.text;
+  }
+  return out;
 }
 
-export function extractAssistantToolCalls(msg: AssistantMessage): ToolCall[] {
+function extractAssistantToolCalls(msg: AssistantMessage): ToolCall[] {
   return msg.content.filter((b): b is ToolCall => b.type === "toolCall");
 }
 
-export function commonPrefixLength(left: string, right: string): number {
+function commonPrefixLength(left: string, right: string): number {
   const limit = Math.min(left.length, right.length);
   let length = 0;
   while (length < limit && left[length] === right[length]) length += 1;
   return length;
 }
 
-export function tryParseStructuredOutput(text: string): unknown {
+function tryParseStructuredOutput(text: string): unknown {
   const parsed = parseStructuredAnswer(text);
   return parsed.ok ? parsed.value : null;
 }
@@ -201,7 +202,7 @@ export async function reattachActiveTracker(t: Engine): Promise<void> {
  * After `resumeRunAfterInput` resumes a multi-input run, if pi parks again while another `inputs` row is still
  * pending, flip the run back to `input_required` and release the re-acquired concurrency slot.
  */
-export async function pauseTrackerForPendingInputIfParked(
+async function pauseTrackerForPendingInputIfParked(
   t: Engine,
   tracker: ActiveRunTracker,
 ): Promise<boolean> {
@@ -361,7 +362,7 @@ export async function waitForActiveSettlement(t: Engine): Promise<void> {
   }
 }
 
-export function serializeStreamProgress(t: Engine, tracker: ActiveRunTracker): string | null {
+function serializeStreamProgress(tracker: ActiveRunTracker): string | null {
   if (tracker.lastEntryId === null) return null;
   const hasDelegatedRunCosts = Object.keys(tracker.delegatedRunCosts).length > 0;
   const hasReservedDelegatedCosts = Object.keys(tracker.reservedDelegatedCosts).length > 0;
@@ -441,14 +442,14 @@ export function persistTrackerProgress(t: Engine, tracker: ActiveRunTracker): vo
     JSON.stringify([...tracker.filesChanged]),
     JSON.stringify(tracker.usage),
     tracker.baselineEntryId,
-    serializeStreamProgress(t, tracker),
+    serializeStreamProgress(tracker),
     tracker.runId,
     tracker.agentSegStartedAt,
     serializeCommitMeta(tracker),
   );
 }
 
-export function persistStreamProgress(t: Engine, tracker: ActiveRunTracker, events: RunProgressEvent[]): boolean {
+function persistStreamProgress(t: Engine, tracker: ActiveRunTracker, events: RunProgressEvent[]): boolean {
   const text = events.find((event) => event.type === "text_delta")?.data.delta ?? "";
   const toolsChanged = events.some((event) => event.type === "tool_call_end");
   const speedUnsaved = tracker.speedUnsaved === true;
@@ -459,7 +460,7 @@ export function persistStreamProgress(t: Engine, tracker: ActiveRunTracker, even
            tool_calls_json = COALESCE(?3, tool_calls_json),
            usage_json = COALESCE(?5, usage_json)
        WHERE id = ?4 AND status IN ('running', 'input_required')`,
-    serializeStreamProgress(t, tracker),
+    serializeStreamProgress(tracker),
     text,
     toolsChanged ? JSON.stringify(tracker.toolCalls) : null,
     tracker.runId,
@@ -494,7 +495,7 @@ export function latestRootEntryId(t: Engine): number {
   return latest?.id ?? 0;
 }
 
-export async function refreshRunSubmission(t: Engine, tracker: ActiveRunTracker): Promise<void> {
+async function refreshRunSubmission(t: Engine, tracker: ActiveRunTracker): Promise<void> {
   if (tracker.submissionFinished || tracker.settled) return;
   // Pi indexes the original operation ID and stores the entry where it placed the prompt.
   // An unplaced or absent submission proves nothing about ownership of the transcript.
@@ -511,7 +512,7 @@ export async function refreshRunSubmission(t: Engine, tracker: ActiveRunTracker)
   }
 }
 
-export function observeFollowingRun(t: Engine, tracker: ActiveRunTracker, live: LiveState | undefined): void {
+function observeFollowingRun(tracker: ActiveRunTracker, live: LiveState | undefined): void {
   const run = live?.run;
   if (tracker.submissionFinished && tracker.submissionId !== null && tracker.baselineEntryId !== null &&
       tracker.nextRunEntryId === null && run?.first && run.first > tracker.baselineEntryId &&
@@ -520,7 +521,7 @@ export function observeFollowingRun(t: Engine, tracker: ActiveRunTracker, live: 
   }
 }
 
-export function isBeforeFollowingRun(t: Engine, tracker: ActiveRunTracker, entry: EntryRecord): boolean {
+function isBeforeFollowingRun(tracker: ActiveRunTracker, entry: EntryRecord): boolean {
   if (tracker.nextRunEntryId !== null) return entry.id < tracker.nextRunEntryId;
   // A late steer can start and finish in Pi before we observe its live run. The next
   // prompt belongs to that run. Results of a tool-terminating answer can precede it.
@@ -571,26 +572,27 @@ export function addToolEnd(t: Engine, tracker: ActiveRunTracker, events: RunProg
  * carries no thinking text. The Managed Agents facade turns it into `event_start` for `agent.thinking`. Sent before
  * the partial's text deltas, so it never follows the answer it precedes; nothing is stored.
  */
-export function signalThinking(t: Engine, tracker: ActiveRunTracker, taskId: number, attempt: number, message: AssistantMessage): void {
-  const content = Array.isArray(message?.content) ? message.content : [];
-  content.forEach((block, contentIndex) => {
-    if (block?.type !== "thinking") return;
+function signalThinking(t: Engine, tracker: ActiveRunTracker, taskId: number, attempt: number, message: AssistantMessage): void {
+  const content = message?.content;
+  if (!Array.isArray(content)) return;
+  for (let contentIndex = 0; contentIndex < content.length; contentIndex += 1) {
+    if (content[contentIndex]?.type !== "thinking") continue;
     const key = `${taskId}:${attempt}:${contentIndex}`;
     const seen = (tracker.thinkingSignaled ??= new Set<string>());
-    if (seen.has(key)) return;
+    if (seen.has(key)) continue;
     seen.add(key);
     if (seen.size > 256) seen.delete(seen.values().next().value as string);
     t.host.broadcastEphemeralEvent(tracker.runId, "thinking_start", { contentIndex });
-  });
+  }
 }
 
-export function broadcastRunProgress(t: Engine, tracker: ActiveRunTracker, events: RunProgressEvent[]): void {
+function broadcastRunProgress(t: Engine, tracker: ActiveRunTracker, events: RunProgressEvent[]): void {
   for (const { type, data } of events) {
     t.host.broadcastEphemeralEvent(tracker.runId, type, data);
   }
 }
 
-export function startGenerationAttempt(t: Engine, tracker: ActiveRunTracker, taskId: number, attempt: number): void {
+function startGenerationAttempt(tracker: ActiveRunTracker, taskId: number, attempt: number): void {
   if (taskId === tracker.generationTaskId && attempt === tracker.generationAttempt) return;
   if (taskId !== tracker.generationTaskId) tracker.generationTextStart = tracker.accumulatedText.length;
   tracker.generationTaskId = taskId;
@@ -599,7 +601,7 @@ export function startGenerationAttempt(t: Engine, tracker: ActiveRunTracker, tas
   tracker.partialTextLen = 0;
 }
 
-export function appendGenerationText(t: Engine, tracker: ActiveRunTracker, text: string, events: RunProgressEvent[], committed: boolean): void {
+function appendGenerationText(tracker: ActiveRunTracker, text: string, events: RunProgressEvent[], committed: boolean): void {
   const earlier = tracker.accumulatedText.slice(tracker.generationTextStart, tracker.attemptTextStart);
   let published = tracker.partialTextLen;
   if (committed && published > 0) {
@@ -617,7 +619,7 @@ export function appendGenerationText(t: Engine, tracker: ActiveRunTracker, text:
   }
 }
 
-export function processCommittedEntry(t: Engine, tracker: ActiveRunTracker, entry: EntryRecord): void {
+function processCommittedEntry(t: Engine, tracker: ActiveRunTracker, entry: EntryRecord): void {
   const entryNum = Number(entry.id);
   if (tracker.lastEntryId === null || entryNum <= tracker.lastEntryId || tracker.settled) return;
   tracker.lastEntryId = entryNum;
@@ -629,8 +631,8 @@ export function processCommittedEntry(t: Engine, tracker: ActiveRunTracker, entr
     if (msg?.role === "assistant") {
       if (hasModelOutput(msg)) markRunSpeed(tracker, "firstTokenMs");
       const taskId = Number(entry.byTaskId ?? entry.id);
-      if (taskId !== tracker.generationTaskId) startGenerationAttempt(t, tracker, taskId, -1);
-      appendGenerationText(t, tracker, extractAssistantText(msg), events, true);
+      if (taskId !== tracker.generationTaskId) startGenerationAttempt(tracker, taskId, -1);
+      appendGenerationText(tracker, extractAssistantText(msg), events, true);
       // Pi can persist the interrupted attempt as an aborted assistant entry and then
       // retry in the same task. Its streamed prefix still belongs to this generation.
       if (msg.stopReason !== "aborted" && msg.stopReason !== "error") {
@@ -690,24 +692,24 @@ export async function syncRunEntriesFromPi(t: Engine, tracker: ActiveRunTracker,
       BG,
     );
     for (const entry of page.items) {
-      if (!isBeforeFollowingRun(t, tracker, entry)) return;
+      if (!isBeforeFollowingRun(tracker, entry)) return;
       processCommittedEntry(t, tracker, entry);
     }
     cursor = page.next;
   } while (cursor && !tracker.settled);
 }
 
-export function processLiveProgress(t: Engine, tracker: ActiveRunTracker, live: LiveState | undefined): void {
+function processLiveProgress(t: Engine, tracker: ActiveRunTracker, live: LiveState | undefined): void {
   if (tracker.submissionId === null || !live?.run?.inputs.includes(tracker.submissionId)) return;
   const events: RunProgressEvent[] = [];
 
   if (live.generation?.message) {
     const taskId = Number(live.run.taskId);
     const { attempt, message } = live.generation;
-    startGenerationAttempt(t, tracker, taskId, attempt);
+    startGenerationAttempt(tracker, taskId, attempt);
     if (hasModelOutput(message as unknown as AssistantMessage)) markRunSpeed(tracker, "firstTokenMs");
     signalThinking(t, tracker, taskId, attempt, message as unknown as AssistantMessage);
-    appendGenerationText(t, tracker, extractAssistantText(message as unknown as AssistantMessage), events, false);
+    appendGenerationText(tracker, extractAssistantText(message as unknown as AssistantMessage), events, false);
   }
 
   for (const slot of live.tools ?? []) {
@@ -764,13 +766,13 @@ export async function startWatchForTracker(t: Engine, tracker: ActiveRunTracker)
       if (tracker.submissionId === null || !live?.run?.inputs.includes(tracker.submissionId)) {
         await refreshRunSubmission(t, tracker);
         if (!canProcess()) return;
-        observeFollowingRun(t, tracker, live);
+        observeFollowingRun(tracker, live);
       }
       // A slow subscriber can fall behind the watch's bounded window.
       if (view.before !== undefined) await t.syncRunEntriesFromPi(tracker, view.before);
       if (!canProcess()) return;
       for (const entry of view.entries) {
-        if (!isBeforeFollowingRun(t, tracker, entry)) break;
+        if (!isBeforeFollowingRun(tracker, entry)) break;
         processCommittedEntry(t, tracker, entry);
       }
       processLiveProgress(t, tracker, live);
@@ -801,7 +803,7 @@ export async function startWatchForTracker(t: Engine, tracker: ActiveRunTracker)
   }
 }
 
-export function countRunModelResponses(t: Engine, tracker: ActiveRunTracker): number | undefined {
+function countRunModelResponses(t: Engine, tracker: ActiveRunTracker): number | undefined {
   // V2-OPS-3: settlement is once per run; the chart counts each provider response.
   // The committed transcript survives retries and isolate restarts. A missing legacy
   // boundary cannot safely be replaced by the whole conversation's response count.
@@ -866,7 +868,7 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
         await flushWatch(true);
         if (tracker.baselineEntryId !== null && t.harness.isOpen()) {
           const pi = await t.harness.pi();
-          observeFollowingRun(t, tracker, await pi.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BG));
+          observeFollowingRun(tracker, await pi.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BG));
           await t.syncRunEntriesFromPi(tracker);
         }
         if (await pauseTrackerForPendingInputIfParked(t, tracker)) {
@@ -894,7 +896,7 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
       if (tracker.baselineEntryId !== null && (result.status === "done" || result.reason !== "not_found")) {
         // A persisted baseline can exist even if the isolate stopped before Pi accepted the prompt.
         const pi = await t.harness.pi();
-        observeFollowingRun(t, tracker, await pi.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BG));
+        observeFollowingRun(tracker, await pi.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BG));
         await t.syncRunEntriesFromPi(tracker);
       }
 
@@ -1108,7 +1110,7 @@ export async function reconcileTerminalRuns(t: Engine): Promise<void> {
 }
 
 /** Final grade of a run's answer: a pure re-check of the answer that stood, plus the durable retry count. */
-export async function gradeFinalAnswer(t: Engine, tracker: ActiveRunTracker, schema: Record<string, unknown>, text: string): Promise<OutputGrade> {
+async function gradeFinalAnswer(t: Engine, tracker: ActiveRunTracker, schema: Record<string, unknown>, text: string): Promise<OutputGrade> {
   const maxRetries = normalizeOutputSchemaRetries(tracker.outputSchemaRetries);
   let retries = 0;
   try {
@@ -1231,18 +1233,17 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
   });
   if (didFinish && t.host.env.ANALYTICS) {
     try {
-      const cfg = t.host.readConfigOrNull();
-      if (!cfg) return;
+      if (!billingCfg) return;
       recordCamelRunAnalytics(t.host.env, {
         event: completed ? "run_completed" : terminal.status === "cancelled" ? "run_cancelled" : "run_failed",
-        tenantId: cfg.tenantId,
-        agentId: cfg.id,
+        tenantId: billingCfg.tenantId,
+        agentId: billingCfg.id,
         runId: tracker.runId,
         status: terminal.status,
         model: tracker.billingModel,
         errorCode: completed ? "" : terminal.error.code,
         errorSummary: completed ? "" : terminal.error.message,
-        definitionSlug: cfg.definition ?? "",
+        definitionSlug: billingCfg.definition ?? "",
         billingMode: tracker.usage.byok ? "byok" : "platform",
         durationMs: Math.max(0, endedAt - tracker.startedAt),
         ...tracker.usage,
