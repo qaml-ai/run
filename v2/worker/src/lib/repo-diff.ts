@@ -511,7 +511,15 @@ export async function computeRepoDiff(
   }
   const toMap = new Map<string, CamelFsLsEntry>();
   for (const ent of toLs.entries) {
-    if (ent.type === "file" && (!excludeNoise || fromMap.has(ent.path) || !isNoisePath(ent.path))) toMap.set(ent.path, ent);
+    if (ent.type === "file") toMap.set(ent.path, ent);
+  }
+  if (excludeNoise) {
+    // A tracked rename into a cache directory must show both sides in the item diff.
+    const deleted = new Set<string>();
+    for (const [path, entry] of fromMap) if (!toMap.has(path) && entry.hash) deleted.add(entry.hash);
+    for (const [path, entry] of toMap) {
+      if (!fromMap.has(path) && !deleted.has(entry.hash) && isNoisePath(path)) toMap.delete(path);
+    }
   }
 
   const allPaths = Array.from(new Set([...fromMap.keys(), ...toMap.keys()])).sort((a, b) =>

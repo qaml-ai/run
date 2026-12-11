@@ -1,6 +1,7 @@
 import ignore, { type Ignore } from "ignore";
 import { WORKSPACE_NOISE_DIRS } from "../lib/files-changed.ts";
-import type { TreeEntry } from "./objects.ts";
+import type { ContainerDeltaResponse } from "./delta-wire.ts";
+import { base64ToBytes, exactWorkspacePath, hashObject, type TreeEntry } from "./objects.ts";
 
 // Only child-runner's item forks. A user branch named swarm/... alone must never change checkpoint policy.
 export function isSwarmItemRef(lineage: string, ref: string): boolean {
@@ -10,38 +11,89 @@ export function isSwarmItemRef(lineage: string, ref: string): boolean {
 
 const cacheDirs = WORKSPACE_NOISE_DIRS.map((dir) => `/${dir}/`);
 
-/**
- * GitHub import removes .git. The camelFS tree is the index for an automatic checkpoint.
- * Read only .gitignore files on a new path's ancestors, once per batch. An explicit file-tool
- * write is already tracked. It and any edits or deletions of tracked files always survive.
- */
+type Put = ContainerDeltaResponse["puts"][number];
+
+function bytes(put: Put): Uint8Array {
+  return put.data ?? (put.base64 ? base64ToBytes(put.base64) : new Uint8Array());
+}
+
+function parseRules(data: Uint8Array): Ignore {
+  return ignore({ ignorecase: false }).add(new TextDecoder().decode(data));
+}
+
+/** GitHub import removes .git. Use the pre-command camelFS tree as the index across delta chunks. */
 export function swarmCheckpointFilter(entries: TreeEntry[], read: (hash: string) => Promise<Uint8Array>) {
   const tracked = new Map(entries.map((entry) => [entry.path, entry]));
-  const rules = new Map<string, Ignore>();
-  return async (path: string): Promise<boolean> => {
+  const deleted = new Set<string>();
+  let allHashes: Set<string> | undefined;
+  // null means removed, false means the changed rules aren't available inline. Keep files in doubt.
+  const rules = new Map<string, Ignore | null | false>();
+  const isRules = (path: string) => path === ".gitignore" || path.endsWith("/.gitignore");
+
+  async function include(path: string, chunk: ContainerDeltaResponse): Promise<boolean> {
     if (tracked.has(path)) return true;
-    const absolute = "/" + path;
-    if (cacheDirs.some((dir) => absolute.includes(dir))) return false;
     let ignored = false;
+    let allowed = false;
     for (let start = 0; ; ) {
-      const file = tracked.get(path.slice(0, start) + ".gitignore");
-      if (file?.type === "file") {
-        let matcher = rules.get(file.hash);
-        if (!matcher) {
-          matcher = ignore({ ignorecase: false }).add(new TextDecoder().decode(await read(file.hash)));
-          rules.set(file.hash, matcher);
-        }
+      const name = path.slice(0, start) + ".gitignore";
+      // The daemon walks in path order. A dotfile can sort before its directory's rules in a later chunk.
+      if (chunk.hasMore && (!chunk.nextAfterPath || name > chunk.nextAfterPath)) return true;
+      let matcher = rules.get(name);
+      if (matcher === undefined) {
+        const file = tracked.get(name);
+        matcher = file?.type === "file" ? parseRules(await read(file.hash)) : null;
+        rules.set(name, matcher);
+      }
+      if (matcher === false) return true;
+      if (matcher) {
         const relative = path.slice(start);
-        // A nested rule cannot restore a path inside an excluded parent directory.
-        const parent = relative.lastIndexOf("/");
-        if (parent >= 0 && matcher.ignores(relative.slice(0, parent + 1))) return false;
+        for (let i = relative.indexOf("/"); i >= 0; i = relative.indexOf("/", i + 1)) {
+          const parent = matcher.test(relative.slice(0, i + 1));
+          if (parent.ignored) return false;
+          if (parent.unignored) allowed = true;
+        }
         const match = matcher.test(relative);
         if (match.ignored) ignored = true;
-        if (match.unignored) ignored = false;
+        if (match.unignored) {
+          ignored = false;
+          allowed = true;
+        }
       }
       const slash = path.indexOf("/", start);
-      if (slash === -1) return !ignored;
+      if (slash === -1) break;
       start = slash + 1;
     }
+    const absolute = "/" + path;
+    return !ignored && (allowed || !cacheDirs.some((dir) => absolute.includes(dir)));
+  }
+
+  return async (chunk: ContainerDeltaResponse): Promise<Put[]> => {
+    // Install the whole chunk's rule changes before examining any of its paths, regardless of wire order.
+    for (const path of chunk.deletes ?? []) {
+      const source = tracked.get(path);
+      if (source) deleted.add(source.hash);
+      if (isRules(path)) rules.set(path, null);
+    }
+    for (const put of chunk.puts ?? []) {
+      if (isRules(put.path)) rules.set(put.path, put.linkTarget ? null : put.blob ? false : parseRules(bytes(put)));
+    }
+    for (const file of chunk.skipped ?? []) if (isRules(file.path)) rules.set(file.path, false);
+
+    const kept: Put[] = [];
+    for (const put of chunk.puts ?? []) {
+      if (await include(exactWorkspacePath(put.path), chunk)) {
+        kept.push(put);
+        continue;
+      }
+      // A rename is a delete and a put, in either order and possibly in separate chunks.
+      // Only consider all tracked hashes when a later chunk could still contain the deletion.
+      if (!chunk.hasMore && !deleted.size) continue;
+      const candidates = chunk.hasMore ? (allHashes ??= new Set(entries.map((entry) => entry.hash))) : deleted;
+      const hash = put.blob?.objectHash ?? await hashObject(
+        "blob", put.linkTarget ? new TextEncoder().encode(put.linkTarget) : bytes(put),
+      );
+      if (candidates.has(hash)) kept.push(put);
+    }
+    return kept;
   };
 }

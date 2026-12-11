@@ -4423,15 +4423,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
    * only one chunk of file data is ever in memory and the subrequest count stays bounded.
    */
   /** `first`: the first chunk, when the exec already returned it (`/exec` with `collect`); later chunks are fetched. */
-  private async collectWorkspaceDelta(vmId: string, preserve=false, first?: ContainerDeltaResponse): Promise<StagedWorkspaceDelta> {
+  private async collectWorkspaceDelta(
+    vmId: string, preserve=false, first?: ContainerDeltaResponse, filter?: ReturnType<typeof swarmCheckpointFilter>,
+  ): Promise<StagedWorkspaceDelta> {
     const staged: StagedWorkspaceDelta = { updates: [], deltaIds: [], chunks: 0, twoPhase: true, timing: newCommitTiming(), skipped: [] };
     // A read-only workspace is mounted read-only: it never has changes and never produces a commit.
     // (Its daemon would refuse the collect with 409 workspace_read_only.)
     const vm = this.getVmRow(vmId);
     if (accessFromKey(vm?.access_key).readOnly) return staged;
-    const include = vm?.ref.startsWith("refs/heads/swarm/") && isSwarmItemRef(this.requireLineage().lineage, vm.ref)
-      ? swarmCheckpointFilter(await this.getTreeFast((await this.getCommitFast(vm.head_commit)).tree), (hash) => this.getBlobFast(hash))
-      : undefined;
     if (!first) await this.flushPendingAcks(vmId);
     const seen = new Set<string>();
     let directR2Puts = 0;
@@ -4448,12 +4447,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         ahead = null;
         staged.timing.collectWaitMs += Date.now() - waitStart;
         // Filter before blob admission and upload. Keep the daemon's original cursor and ack the whole chunk.
-        if (include) {
-          const kept: typeof chunk.puts = [];
-          for (const put of chunk.puts ?? []) {
-            if (await include(exactWorkspacePath(put.path))) kept.push(put);
-            else staged.filtered = true;
-          }
+        if (filter) {
+          const kept = await filter(chunk);
+          if (kept.length !== (chunk.puts?.length ?? 0)) staged.filtered = true;
           chunk.puts = kept;
         }
         // One batch stays within MAX_DIRECT_R2_PUTS_PER_COMMIT storage requests: a chunk that would pass it waits for
@@ -4984,6 +4980,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     let publishMs = 0;
     const skipped: SkippedFile[] = [];
     const done = (r: { commit: CamelFsVmExecResult["commit"] | null; more: boolean; error?: unknown }) => ({ ...r, timing, chunks, stageMs, publishMs, skipped });
+    const vm = this.getVmRow(vmId);
+    const filter = vm?.ref.startsWith("refs/heads/swarm/") && isSwarmItemRef(this.requireLineage().lineage, vm.ref)
+      ? swarmCheckpointFilter(await this.getTreeFast((await this.getCommitFast(vm.head_commit)).tree), (hash) => this.getBlobFast(hash))
+      : undefined;
     let first = opts.first;
     let last: CamelFsVmExecResult["commit"] | null = null;
     const files: string[] = [];
@@ -4992,7 +4992,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     for (let batch = 0; batch < maxBatches; batch++) {
       try {
         const stageStart = Date.now();
-        const staged = await this.collectWorkspaceDelta(vmId, opts.preserve?.() ?? false, first);
+        const staged = await this.collectWorkspaceDelta(vmId, opts.preserve?.() ?? false, first, filter);
         stageMs += Date.now() - stageStart;
         first = undefined;
         chunks += staged.chunks;

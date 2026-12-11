@@ -182,14 +182,19 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
       method: "POST", headers: { Authorization: `Bearer ${t.apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({
         repo: t.repo.repoId, target: { config: { model: "mock/default", builtins: ["bash"] } }, wait: true,
-        items: [bash(install), bash(install) + bash("test -f node_modules/new && echo changed > node_modules/tracked && rm dist/tracked && touch src/keep.log")],
+        items: [
+          bash(install),
+          bash(install) + bash("test -f node_modules/new && echo changed > node_modules/tracked && rm dist/tracked && touch src/keep.log"),
+          bash("mv node_modules/tracked node_modules/renamed"),
+          bash("echo '*.tmp' > .gitignore && touch debug.log generated.tmp"),
+        ],
       }),
     });
     const result = await response.json() as { items: Array<{
-      status: string; headCommit: string; forkCommit: string; filesChangedCount: number; diffStat: { totalFiles: number };
+      status: string; headCommit: string; forkCommit: string; filesChanged: string[]; filesChangedCount: number; diffStat: { totalFiles: number };
     }> };
     assert.equal(response.status, 200, JSON.stringify(result));
-    const [empty, mixed] = result.items;
+    const [empty, mixed, moved, updated] = result.items;
     assert.equal(empty!.status, "completed", JSON.stringify(empty));
     assert.ok(empty!.forkCommit);
     assert.equal(empty!.headCommit, empty!.forkCommit);
@@ -197,6 +202,11 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
     assert.equal(mixed!.status, "completed", JSON.stringify(mixed));
     assert.equal(mixed!.filesChangedCount, 3, JSON.stringify(mixed));
     assert.equal(mixed!.diffStat.totalFiles, 3);
+    assert.equal(moved!.status, "completed", JSON.stringify(moved));
+    assert.equal(moved!.filesChangedCount, 2);
+    assert.equal(moved!.diffStat.totalFiles, 2, "the item diff contains both sides of the rename");
+    assert.equal(updated!.status, "completed", JSON.stringify(updated));
+    assert.deepEqual(updated!.filesChanged.sort(), [".gitignore", "debug.log"]);
     const { vmId } = await t.boot();
     const normal = await t.exec(vmId, "touch node_modules/new");
     assert.deepEqual(normal.commit.filesChanged, ["node_modules/new"]);
