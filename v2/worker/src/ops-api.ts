@@ -6,7 +6,7 @@ import { deepHealth, type DeepHealthReport } from "./health-deep.ts";
 // Types only: production-config.ts loads settings.json, which health-deep.ts imports lazily.
 import type { PendingConfigItem } from "./production-config.ts";
 import { buildSpeedReport, speedCheck, speedReportOrThrow } from "./speed.ts";
-import { capChangeEffect, CAP_WARN_FRACTION, isConfiguredFirstPartyTenant, type FundingHeadroom } from "./funding-guard.ts";
+import { capChangeEffect, CAP_WARN_FRACTION, configuredFirstPartyTenantIds, isConfiguredFirstPartyTenant, type FundingHeadroom } from "./funding-guard.ts";
 import { browserLimitEffect } from "./browser.ts";
 import {
   ADMIN_ACCOUNT_AGENTS,
@@ -70,7 +70,7 @@ import {
   type StoredSignupSource,
 } from "./ops-metadata.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
-import type { OpsRegisteredTenant, TenantOpsSnapshot } from "./tenant/shared.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, type OpsRegisteredTenant, type TenantOpsSnapshot } from "./tenant/shared.ts";
 import {
   createV1OpsTenantMatcher,
   findLiveV1OpsTenant,
@@ -96,15 +96,13 @@ import {
 import { durableTask, durableTaskId, isDurableTaskEngine, type DurableTaskStatus } from "./lib/durable-task.ts";
 import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe-ledger.ts";
 import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signup-guard.ts";
-import { registerOpsTranscriptRoutes } from "./ops-transcripts.ts";
+import { OPS_ID_RE, registerOpsTranscriptRoutes } from "./ops-transcripts.ts";
 import { registerCustomerHealthRoutes } from "./customer-health.ts";
 import { registerRunFollowupRoutes } from "./run-followup-ops.ts";
 import { registerOpsTenantCredentialRoutes } from "./ops-tenant-credentials.ts";
 import { OPS_ALERT_NOT_CONFIGURED, opsAlertDestination } from "./canary.ts";
 import { OPS_ALERT_EVENT_TYPES } from "./ops-alert-events.ts";
 import { webhookSubscribes } from "./webhooks.ts";
-
-export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 
 const FANOUT_CONCURRENCY = 20;
 
@@ -185,21 +183,21 @@ function featureLabel(key: string): string {
   return FEATURE_LABELS[key] ?? key.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
 }
 
-function dateInTimeZone(ms: number, timeZone: string): string {
+function dateFormatterForTimeZone(timeZone: string): Intl.DateTimeFormat {
   try {
     return new Intl.DateTimeFormat("en-CA", {
       timeZone,
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
-    }).format(new Date(ms));
+    });
   } catch {
     return new Intl.DateTimeFormat("en-CA", {
       timeZone: ADMIN_TIME_ZONE,
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
-    }).format(new Date(ms));
+    });
   }
 }
 
@@ -446,7 +444,10 @@ export function buildGrowth(tenants: HydratedTenant[], rawDays: string, now = Da
   }));
   const cohortIndexByWeek = new Map(cohorts.map((c, idx) => [c.week, idx]));
 
+  let accountsBeforeWindow = 0;
+
   for (const t of counted) {
+    if (t.createdAt < win.from) accountsBeforeWindow++;
     const signupDay = utcDate(t.createdAt);
     const activeDays = tenantActiveDays(t);
     const sortedActive = [...activeDays].sort();
@@ -527,10 +528,11 @@ export function buildGrowth(tenants: HydratedTenant[], rawDays: string, now = Da
   }
 
   // Cumulative accounts per day in the window
+  let cumulativeAccounts = accountsBeforeWindow;
   const daily: AdminGrowthDay[] = dates.map((date) => {
     const row = dailyMap.get(date)!;
-    const endOfDayMs = Date.parse(`${date}T00:00:00Z`) + DAY_MS;
-    row.accounts = counted.filter((t) => t.createdAt < endOfDayMs).length;
+    cumulativeAccounts += row.signups;
+    row.accounts = cumulativeAccounts;
     return row;
   });
 
@@ -944,6 +946,7 @@ export function buildUsage(
 
     // Include accounts with responses or live agents so operators can open any active/registered tenant
     if (tResponsesCur > 0 || t.snapshot.totalAgents > 0 || t.snapshot.profile.balanceUsd !== 0) {
+      const ledgerTotals = effectiveLedgerTotals(t.snapshot);
       accounts.push({
         ...accountNameOf(t),
         staff: t.staff,
@@ -956,7 +959,7 @@ export function buildUsage(
         last_active: lastActive,
         models: topModels,
         balance: toMicros(t.snapshot.profile.balanceUsd),
-        purchased: toMicros(Math.max(0, effectiveLedgerTotals(t.snapshot).purchasedUsd - effectiveLedgerTotals(t.snapshot).refundedUsd)),
+        purchased: toMicros(Math.max(0, ledgerTotals.purchasedUsd - ledgerTotals.refundedUsd)),
       });
     }
   }
@@ -1840,21 +1843,14 @@ export async function buildAccountDetail(
   // Looking up a retired ID in TenantDO can initialize its schema. Resolve archive-only
   // accounts first so opening their details never creates or modifies a Durable Object.
   const retired = registryResult.available && historical && !reg;
+  const tenantStub = getTenantStub(env, tenantId);
   const [live, tenantGrants, infraCredit] = retired
     ? [null, [] as OAuthGrantRecord[], null] as const
     : await Promise.all([
-        getTenantStub(env, tenantId).getOpsSnapshot(lookbackDays, snapshotOpts),
+        tenantStub.getOpsSnapshot(lookbackDays, snapshotOpts),
         loadOAuthGrantsOrEmpty(env, tenantId),
-        getTenantStub(env, tenantId).getInfraCredit(),
+        tenantStub.getInfraCredit(),
       ]);
-  const abuse = live ? await getTenantStub(env, tenantId).getAbuseStatus() : null;
-  const [funding, audit, browserSessions] = live
-    ? await Promise.all([
-        getTenantStub(env, tenantId).getFundingHeadroom({}),
-        getTenantStub(env, tenantId).listOpsAudit(100),
-        getTenantStub(env, tenantId).openBrowserSessions(),
-      ])
-    : [null, [], null];
   let accountTenant: OpsHistoryTenant | undefined;
   if (live) {
     reg ??= historical?.reg ?? {
@@ -1928,7 +1924,15 @@ export async function buildAccountDetail(
     orderedTargetAgents.push(agent);
   }
 
-  const agents = await mapWithConcurrency(orderedTargetAgents, 10, async (entry): Promise<AdminAccountAgent> => {
+  const [[abuse, funding, audit, browserSessions], agents] = await Promise.all([
+    live
+      ? tenantStub.getAbuseStatus().then(async (abuse) => [abuse, ...await Promise.all([
+          tenantStub.getFundingHeadroom({}),
+          tenantStub.listOpsAudit(100),
+          tenantStub.openBrowserSessions(),
+        ])] as const)
+      : Promise.resolve([null, null, [], null] as const),
+    mapWithConcurrency(orderedTargetAgents, 10, async (entry): Promise<AdminAccountAgent> => {
     const ledgerUsage = topUsageById.get(entry.id);
     try {
       const stub = getAgentStub(env, entry.id);
@@ -1997,7 +2001,8 @@ export async function buildAccountDetail(
         system_prompt_length: 0,
       };
     }
-  });
+  }),
+  ]);
   agents.sort((a, b) => b.responses - a.responses || (b.last_at ? Date.parse(b.last_at) : 0) - (a.last_at ? Date.parse(a.last_at) : 0));
 
   const ledgerTotals = effectiveLedgerTotals(snapshot);
@@ -2079,10 +2084,11 @@ function buildSignals(
   const dates = windowDates(startMs, dayCount);
   const dailyMap = new Map(dates.map((date) => [date, { date, signups: 0, activations: 0 as number | null, payments: 0, amount_minor: 0 }]));
   const payingTenants = new Set<string>();
+  const dateFmt = dateFormatterForTimeZone(timeZone);
 
   for (const t of tenants) {
     if (!t.counted) continue;
-    const signupDay = dateInTimeZone(t.createdAt, timeZone);
+    const signupDay = dateFmt.format(new Date(t.createdAt));
     const sRow = dailyMap.get(signupDay);
     if (sRow) sRow.signups++;
 
@@ -2094,7 +2100,7 @@ function buildSignals(
 
     for (const l of t.snapshot.ledger) {
       if (isStripePurchase(l)) {
-        const lDay = dateInTimeZone(l.createdAt, timeZone);
+        const lDay = dateFmt.format(new Date(l.createdAt));
         const lRow = dailyMap.get(lDay);
         if (lRow) {
           lRow.payments++;
@@ -2192,7 +2198,7 @@ async function requireOpsTenant(env: Env, rawTenantId: unknown) {
 }
 
 function operatorTenantId(raw: unknown): string {
-  if (typeof raw !== "string" || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(raw)) {
+  if (typeof raw !== "string" || !OPS_ID_RE.test(raw)) {
     throw new ApiError(400, "invalid_request", "`tenantId` must be an account id");
   }
   return raw;
@@ -2497,26 +2503,21 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       registered = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants();
     }
     const seen = new Set(registered.map((t) => t.tenantId));
-    const extraIds = [
-      ...(c.env.BUILDER_CUTOVER_CREDIT_TENANT_ID ? [c.env.BUILDER_CUTOVER_CREDIT_TENANT_ID.trim()] : []),
-      ...(c.env.APP_RUNTIME_CREDIT_TENANT_IDS ?? "").split(",").map((s) => s.trim()).filter(Boolean),
-    ];
-    const tenants = [...registered];
-    for (const id of extraIds) {
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      const profile = await safeGetProfile(c.env, id);
-      tenants.push({
+    const extraIds = configuredFirstPartyTenantIds(c.env).filter((id) => !seen.has(id));
+    const profiles = await Promise.all(extraIds.map((id) => safeGetProfile(c.env, id)));
+    const tenants = [
+      ...registered,
+      ...extraIds.map((id, i): OpsRegisteredTenant => ({
         tenantId: id,
-        name: profile?.name ?? null,
+        name: profiles[i]?.name ?? null,
         kind: "operator",
         signIn: null,
         email: null,
         login: null,
-        createdAt: profile?.createdAt ?? 0,
-        updatedAt: profile?.createdAt ?? 0,
-      });
-    }
+        createdAt: profiles[i]?.createdAt ?? 0,
+        updatedAt: profiles[i]?.createdAt ?? 0,
+      })),
+    ];
     snapshot ??= {
       source: "live", as_of: new Date().toISOString(), slot: null, age_seconds: 0,
       tenants: tenants.length, stale_tenants: 0, failed_tenants: 0,
@@ -2536,7 +2537,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const registered: OpsRegisteredTenant[] = [];
     for (const item of items) {
       const tenantId = typeof item.tenantId === "string" ? item.tenantId.trim() : "";
-      if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
+      if (!tenantId || !OPS_ID_RE.test(tenantId)) {
         throw new ApiError(400, "invalid_request", "Each entry requires a valid `tenantId`");
       }
       const profile = await safeGetProfile(c.env, tenantId);
@@ -2621,7 +2622,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   app.get("/v2/admin/ops/account", async (c) => {
     const days = parseDaysOrThrow(c.req.query("days"));
     const tenant = c.req.query("tenant") ?? "";
-    if (!/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenant)) {
+    if (!OPS_ID_RE.test(tenant)) {
       return c.json({ error: "tenant must be an account id" }, 400);
     }
     const detail = await buildAccountDetail(c.env, tenant, days);
@@ -2638,7 +2639,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       creditType?: unknown;
     }>(c);
     const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-    if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
+    if (!tenantId || !OPS_ID_RE.test(tenantId)) {
       throw new ApiError(400, "invalid_request", "`tenantId` is required");
     }
     const amountUsd = Number(body.amountUsd);
@@ -2689,7 +2690,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       reason?: unknown;
     }>(c);
     const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-    if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
+    if (!tenantId || !OPS_ID_RE.test(tenantId)) {
       throw new ApiError(400, "invalid_request", "`tenantId` is required");
     }
     const monthlyCapUsd = body.monthlyCapUsd !== undefined ? Number(body.monthlyCapUsd) : undefined;
@@ -2727,15 +2728,19 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const fundingChange = monthlyCapUsd !== undefined || hardMonthlyCap !== undefined || billingMode !== undefined;
     let effect: ReturnType<typeof capChangeEffect> | null = null;
     let headroom: FundingHeadroom | null = null;
+    const [fetchedHeadroom, openBrowsers] = await Promise.all([
+      fundingChange ? tenant.getFundingHeadroom({}) : Promise.resolve(null),
+      browserSessionLimit !== undefined ? tenant.openBrowserSessions() : Promise.resolve(null),
+    ]);
     if (fundingChange) {
-      headroom = await tenant.getFundingHeadroom({});
-      if (!headroom) throw new ApiError(404, "account_not_found", "Account not found");
+      if (!fetchedHeadroom) throw new ApiError(404, "account_not_found", "Account not found");
+      headroom = fetchedHeadroom;
       effect = capChangeEffect(headroom, { monthlyCapUsd, hardMonthlyCap, billingMode },
         isOperatorReserveTenant(c.env, tenantId), profile.hardMonthlyCap === true, Date.now());
     }
     // A browser session cap of 0, or under the sessions open now, refuses browser work: confirmed like a funding change.
     const browserEffect = browserSessionLimit !== undefined
-      ? browserLimitEffect(await tenant.openBrowserSessions(), browserSessionLimit)
+      ? browserLimitEffect(openBrowsers!, browserSessionLimit)
       : null;
     if (body.dryRun === true) {
       return c.json({ ok: true, dryRun: true, effect, browserEffect, ...(headroom ? { headroom } : {}) });
@@ -2763,7 +2768,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   app.get("/v2/admin/ops/product-signals", async (c) => {
     const timeZone = c.req.query("time_zone") ?? ADMIN_TIME_ZONE;
     const { tenants, snapshot, now } = await collectReportTenants(c.env, 370, undefined, c.req.query("source"));
-    const today = dateInTimeZone(now, timeZone);
+    const today = dateFormatterForTimeZone(timeZone).format(new Date(now));
     return opsReportJson(c, buildSignals(tenants, c.req.query("start_date") ?? today, c.req.query("end_date") ?? today, timeZone, now), snapshot);
   });
 

@@ -309,9 +309,9 @@ function mergeUsage(
   historical: TenantOpsSnapshot["usageDaily"],
   cutoffDay: string,
 ): TenantOpsSnapshot["usageDaily"] {
-  const rows = new Map(live.map((row) => [JSON.stringify([row.day, row.model]), { ...row }]));
+  const rows = new Map(live.map((row) => [`${row.day}\0${row.model}`, { ...row }]));
   for (const row of historical) {
-    const key = JSON.stringify([row.day, row.model]);
+    const key = `${row.day}\0${row.model}`;
     const existing = rows.get(key);
     if (!existing) rows.set(key, { ...row });
     else if (row.day <= cutoffDay) {
