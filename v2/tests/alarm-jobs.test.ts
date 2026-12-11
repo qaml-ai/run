@@ -376,7 +376,7 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
     const agent = await camel.agents.upsert("parked-compact", {
       model: "mock/default",
       builtins: ["human"],
-      compactOnIdle: { enabled: true, idleSeconds: 1, minTokens: 0 },
+      compactOnIdle: { enabled: true, idleSeconds: 1, minTokens: 0, keepRecentTokens: 1 },
     });
     const w = wake(agent.id);
     const paused = await agent.run(`Ask first [CALL:ask_human {"question":"Proceed?"}]`);
@@ -419,6 +419,11 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
     assert.equal(done.status, "completed", JSON.stringify(done.error));
     // No manual tick: settlement must re-arm maintenance on its own.
     await eventually(async () => (await w.state()).lastIdleCompactedSeq > 0, "idle compaction did not resume");
+    const compacted = (await agent.events()).find((event) => event.type === "context_compacted");
+    const data = compacted?.data as { reason: string; compactedCount: number } | undefined;
+    assert.ok(data, "expected a context_compacted event");
+    assert.equal(data.reason, "idle");
+    assert.ok(data.compactedCount > 0);
   });
 
   await t.test("a direct periodic wake backs off a supersede that cannot drain", async () => {
@@ -433,6 +438,19 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
     await w.control("fire");
     const periodic = (await w.state()).jobs.find((j) => j.id === "camelrun:periodic");
     assert.ok(periodic && periodic.time >= before + MINUTE && periodic.time <= Date.now() + MINUTE);
+  });
+
+  await t.test("an invalid dreaming interval leaves a valid schedule armed", async () => {
+    const agent = await camel.agents.upsert("invalid-dream-interval", {
+      model: "mock/default",
+      // REST accepts malformed intervals even though the SDK types them as numbers.
+      dreaming: { enabled: true, idleSeconds: "invalid" as unknown as number },
+    });
+    assert.equal((await agent.run("undreamed message")).status, "completed");
+    const w = wake(agent.id);
+    const schedule = await agent.schedules.create({ prompt: "heartbeat", intervalSeconds: 600 });
+    await eventually(async () => (await w.alarmAt()) === schedule.nextDueAt, "schedule alarm was not armed");
+    assert.equal((await w.state()).jobs.find((j) => j.id === "camelrun:periodic")?.time, schedule.nextDueAt);
   });
 
   await t.test("a stale park deadline yields to the next wait and a zero idle interval skips dreaming", async () => {

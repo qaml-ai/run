@@ -110,7 +110,8 @@ function hasCurrentMaintenanceJob(t: Agent, id: string, latestSeq: number, now: 
 
 async function idleDreamCandidate(t: Agent, now: number, cfg: AgentConfig) {
   const dream = cfg.dreaming;
-  if (!dream?.enabled || dream.idleSeconds <= 0 || t.activeRunId || hasActiveDreamJob(t.ctx.storage.sql)) return null;
+  if (!dream?.enabled || !Number.isFinite(dream.idleSeconds) || dream.idleSeconds <= 0) return null;
+  if (t.activeRunId || hasActiveDreamJob(t.ctx.storage.sql)) return null;
   const latest = await t.ensurePiEngine().getLatestMessageMeta();
   if (!latest || latest.seq <= t.lastDreamedSeq || hasCurrentMaintenanceJob(t, "camelrun:dream", latest.seq, now)) return null;
   return {
@@ -205,7 +206,9 @@ export async function nextPeriodicWorkAt(
   const compact = await idleCompactionCandidate(t, now, cfg);
   if (compact?.meetsThreshold) candidates.push(compact.dueAt);
 
-  return candidates.length > 0 ? Math.min(...candidates) : null;
+  // One malformed deadline must not prevent unrelated work from waking the agent.
+  const deadlines = candidates.filter(Number.isFinite);
+  return deadlines.length > 0 ? Math.min(...deadlines) : null;
 }
 
 export async function scheduleNextAlarm(t: Agent): Promise<void> {
