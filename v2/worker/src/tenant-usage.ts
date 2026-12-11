@@ -43,18 +43,22 @@ type UsageTotals = {
   agentMs: number;
 };
 
-export function readUsageDays(sql: SqlStorage, days: number, agentId?: string) {
+function readUsageDaysSince(sql: SqlStorage, since: string, agentId?: string) {
   const source = agentId === undefined ? "usage_daily WHERE day >= ?" : "usage_agent_daily WHERE agent_id = ? AND day >= ?";
   const rows = sql.exec<UsageTotals & { day: string; model: string }>(
     `SELECT day, model, cost_usd AS cost, runs_count AS responses, input_tokens AS input, output_tokens AS output,
        vm_ms AS vmMs, agent_ms AS agentMs FROM ${source} ORDER BY day DESC, model ASC`,
-    ...(agentId === undefined ? [] : [agentId]), firstUsageDay(days),
+    ...(agentId === undefined ? [] : [agentId]), since,
   );
   // Preserve the original /v2/usage field order for both daily views.
   return rows.toArray().map(({ day, model, cost, responses, input, output, vmMs, agentMs }) => ({
     day, model, kind: usageKind(model), cost: Number(cost), platformCost: Number(cost),
     responses: Number(responses), input: Number(input), output: Number(output), vmMs: Number(vmMs), agentMs: Number(agentMs ?? 0),
   }));
+}
+
+export function readUsageDays(sql: SqlStorage, days: number, agentId?: string) {
+  return readUsageDaysSince(sql, firstUsageDay(days), agentId);
 }
 
 const sumUsage = `COALESCE(SUM(cost_usd), 0) AS cost, COALESCE(SUM(runs_count), 0) AS responses,
@@ -135,10 +139,12 @@ export function readUsageByAgent(sql: SqlStorage, days: number, limit: number) {
   const shownTotals = { ...zeroUsage };
   for (const agent of agents) addTotals(shownTotals, agent);
   const others = Number(count) - agents.length;
-  const total = sql.exec<UsageTotals>(`SELECT ${sumUsage} FROM usage_daily WHERE day >= ?1`, since).one();
+  const dailyRows = readUsageDaysSince(sql, since);
+  const total = { ...zeroUsage };
+  for (const row of dailyRows) addTotals(total, row);
   const stamp = sql.exec<{ v: string }>("SELECT v FROM tenant_kv WHERE k = 'usage_by_agent_since'").toArray()[0];
   return {
-    days: readUsageDays(sql, days),
+    days: dailyRows,
     agents,
     otherAgents: others > 0 ? { count: others, ...remainder(attributed, shownTotals) } : null,
     unattributed: remainder(total, attributed),
