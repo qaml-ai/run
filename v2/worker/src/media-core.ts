@@ -142,17 +142,61 @@ function decodeBase64(input: string, fieldName = "base64"): Uint8Array {
     throw new ApiError(400, "invalid_request", `Invalid ${fieldName} length`);
   }
   const pad = unpadded.length % 4 === 0 ? "" : "=".repeat(4 - (unpadded.length % 4));
-  let binary: string;
-  try {
-    binary = atob(unpadded + pad);
-  } catch {
-    throw new ApiError(400, "invalid_request", `Invalid ${fieldName} encoding`);
+  const buf = Buffer.from(unpadded + pad, "base64");
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+async function fetchTenantMediaObject(
+  env: Env,
+  tenantId: string,
+  mediaId: string,
+  opts: {
+    prefix: "images" | "speech";
+    maxBytes: number;
+    tooLargeMessage: string;
+    validateContentType?: (contentType: string) => void;
+  },
+): Promise<{ bytes: Uint8Array; contentType: string | undefined }> {
+  if (!env.MEDIA_BUCKET) {
+    throw new ApiError(501, "media_bucket_unconfigured", "MEDIA_BUCKET R2 binding is not configured");
   }
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    out[i] = binary.charCodeAt(i);
+  const obj = await env.MEDIA_BUCKET.get(`${opts.prefix}/${mediaId}`);
+  if (!obj || obj.customMetadata?.tenantId !== tenantId) {
+    await obj?.body.cancel();
+    throw new ApiError(404, "media_not_found", `Media '${mediaId}' not found`);
   }
-  return out;
+  if (obj.size > opts.maxBytes) {
+    await obj.body.cancel();
+    throw new ApiError(413, "payload_too_large", opts.tooLargeMessage);
+  }
+  const contentType = obj.httpMetadata?.contentType;
+  if (opts.validateContentType) {
+    try {
+      opts.validateContentType(contentType ?? "");
+    } catch (err) {
+      await obj.body.cancel();
+      throw err;
+    }
+  }
+  return { bytes: new Uint8Array(await obj.arrayBuffer()), contentType };
+}
+
+async function assertAllowedMediaContentType(
+  contentType: string | undefined,
+  isSpeech: boolean,
+  id: string,
+  body?: { cancel(): Promise<void> },
+): Promise<string> {
+  if (isSpeech) {
+    if (!isAllowedSpeechMime(contentType)) {
+      await body?.cancel();
+      throw new ApiError(404, "media_not_found", `Media '${id}' not found`);
+    }
+  } else if (!contentType || !RASTER_IMAGE_MIME_TYPES.has(contentType)) {
+    await body?.cancel();
+    throw new ApiError(404, "image_not_found", `Image '${id}' not found`);
+  }
+  return contentType!;
 }
 
 function resolveAudioFileMeta(
@@ -222,19 +266,11 @@ async function resolveReferenceImages(
       if (typeof rawMediaId !== "string" || !MEDIA_IMAGE_ID_RE.test(rawMediaId)) {
         throw new ApiError(400, "invalid_request", "Invalid reference `mediaId`");
       }
-      if (!env.MEDIA_BUCKET) {
-        throw new ApiError(501, "media_bucket_unconfigured", "MEDIA_BUCKET R2 binding is not configured");
-      }
-      const obj = await env.MEDIA_BUCKET.get(`images/${rawMediaId}`);
-      if (!obj || obj.customMetadata?.tenantId !== tenantId) {
-        await obj?.body.cancel();
-        throw new ApiError(404, "media_not_found", `Media '${rawMediaId}' not found`);
-      }
-      if (obj.size > MAX_EDIT_IMAGES_BYTES || totalDecodedBytes + obj.size > MAX_EDIT_IMAGES_BYTES) {
-        await obj.body.cancel();
-        throw new ApiError(413, "payload_too_large", "Reference images exceed 20 MiB total limit");
-      }
-      const bytes = new Uint8Array(await obj.arrayBuffer());
+      const { bytes, contentType } = await fetchTenantMediaObject(env, tenantId, rawMediaId, {
+        prefix: "images",
+        maxBytes: MAX_EDIT_IMAGES_BYTES - totalDecodedBytes,
+        tooLargeMessage: "Reference images exceed 20 MiB total limit",
+      });
       if (bytes.byteLength === 0) {
         throw new ApiError(400, "invalid_request", `Referenced media '${rawMediaId}' is empty`);
       }
@@ -242,7 +278,7 @@ async function resolveReferenceImages(
       if (totalDecodedBytes > MAX_EDIT_IMAGES_BYTES) {
         throw new ApiError(413, "payload_too_large", "Reference images exceed 20 MiB total limit");
       }
-      const mediaType = (obj.httpMetadata?.contentType ?? "image/png").split(";")[0]!.trim().toLowerCase();
+      const mediaType = (contentType ?? "image/png").split(";")[0]!.trim().toLowerCase();
       const ext = IMAGE_EXT_BY_MIME[mediaType] || "png";
       parsed.push({ bytes, mediaType, filename: `image-${i}.${ext}` });
       continue;
@@ -503,19 +539,13 @@ export async function transcribeAudio(
     if (!MEDIA_SPEECH_ID_RE.test(cleanId)) {
       throw new ApiError(400, "invalid_request", "Invalid speech media ID (expected tts_...)");
     }
-    if (!env.MEDIA_BUCKET) {
-      throw new ApiError(501, "media_bucket_unconfigured", "MEDIA_BUCKET R2 binding is not configured");
-    }
-    const obj = await env.MEDIA_BUCKET.get(`speech/${cleanId}`);
-    if (!obj || obj.customMetadata?.tenantId !== tenantId) {
-      throw new ApiError(404, "media_not_found", `Media '${cleanId}' not found`);
-    }
-    if (obj.size > MAX_TRANSCRIPTION_BYTES) {
-      await obj.body.cancel();
-      throw new ApiError(413, "payload_too_large", "Audio file exceeds 25 MiB limit");
-    }
-    audioBytes = new Uint8Array(await obj.arrayBuffer());
-    explicitContentType = explicitContentType ?? obj.httpMetadata?.contentType;
+    const fetched = await fetchTenantMediaObject(env, tenantId, cleanId, {
+      prefix: "speech",
+      maxBytes: MAX_TRANSCRIPTION_BYTES,
+      tooLargeMessage: "Audio file exceeds 25 MiB limit",
+    });
+    audioBytes = fetched.bytes;
+    explicitContentType = explicitContentType ?? fetched.contentType;
   } else if (audioBytes.byteLength === 0 && input.audioBase64) {
     const rawB64 = str(input.audioBase64);
     if (rawB64) audioBytes = decodeBase64(rawB64, "audioBase64");
@@ -926,17 +956,8 @@ export async function getMediaObjectResponse(
     headers.set("Cache-Control", "public, max-age=31536000, immutable");
   }
 
-  const contentType = obj.httpMetadata?.contentType;
-  if (isSpeech) {
-    if (!isAllowedSpeechMime(contentType)) {
-      await obj.body.cancel();
-      throw new ApiError(404, "media_not_found", `Media '${imageId}' not found`);
-    }
-  } else if (!contentType || !RASTER_IMAGE_MIME_TYPES.has(contentType)) {
-    await obj.body.cancel();
-    throw new ApiError(404, "image_not_found", `Image '${imageId}' not found`);
-  }
-  headers.set("Content-Type", contentType!);
+  const contentType = await assertAllowedMediaContentType(obj.httpMetadata?.contentType, isSpeech, imageId, obj.body);
+  headers.set("Content-Type", contentType);
   return new Response(obj.body, { headers });
 }
 
@@ -994,14 +1015,7 @@ export async function getMediaMetadata(
     path = `/v2/images/${id}`;
   }
 
-  const contentType = obj.httpMetadata?.contentType;
-  if (isSpeech) {
-    if (!isAllowedSpeechMime(contentType)) {
-      throw new ApiError(404, "media_not_found", `Media '${id}' not found`);
-    }
-  } else if (!contentType || !RASTER_IMAGE_MIME_TYPES.has(contentType)) {
-    throw new ApiError(404, "image_not_found", `Image '${id}' not found`);
-  }
+  const contentType = await assertAllowedMediaContentType(obj.httpMetadata?.contentType, isSpeech, id);
 
   const width = obj.customMetadata?.width ? Number(obj.customMetadata.width) : undefined;
   const height = obj.customMetadata?.height ? Number(obj.customMetadata.height) : undefined;
@@ -1011,7 +1025,7 @@ export async function getMediaMetadata(
     url: `${publicOrigin}${path}`,
     path,
     ...(expiresAt ? { expiresAt } : {}),
-    contentType: contentType!,
+    contentType,
     sizeBytes: obj.size,
     ...(width !== undefined && Number.isFinite(width) ? { width } : {}),
     ...(height !== undefined && Number.isFinite(height) ? { height } : {}),
@@ -1022,12 +1036,7 @@ export async function getMediaMetadata(
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
 }
 
 export interface ModerateImageInput {
@@ -1071,25 +1080,21 @@ export async function moderateImage(
     if (!MEDIA_IMAGE_ID_RE.test(cleanId)) {
       throw new ApiError(400, "invalid_request", "Invalid media ID (expected img_...)");
     }
-    if (!env.MEDIA_BUCKET) {
-      throw new ApiError(501, "media_bucket_unconfigured", "MEDIA_BUCKET R2 binding is not configured");
-    }
-    const obj = await env.MEDIA_BUCKET.get(`images/${cleanId}`);
-    if (!obj || obj.customMetadata?.tenantId !== tenantId) {
-      await obj?.body.cancel();
-      throw new ApiError(404, "media_not_found", `Media '${cleanId}' not found`);
-    }
-    if (obj.size > MAX_MODERATION_IMAGE_BYTES) {
-      await obj.body.cancel();
-      throw new ApiError(413, "payload_too_large", "Image exceeds 5 MiB moderation limit");
-    }
-    const ct = (obj.httpMetadata?.contentType ?? "").split(";")[0]!.trim().toLowerCase();
-    if (ct !== "image/jpeg" && ct !== "image/png") {
-      await obj.body.cancel();
-      throw new ApiError(400, "invalid_request", "Content-Type must be image/jpeg or image/png");
-    }
-    bytes = new Uint8Array(await obj.arrayBuffer());
-    mimeType = ct;
+    let resolvedMime = "image/png";
+    const fetched = await fetchTenantMediaObject(env, tenantId, cleanId, {
+      prefix: "images",
+      maxBytes: MAX_MODERATION_IMAGE_BYTES,
+      tooLargeMessage: "Image exceeds 5 MiB moderation limit",
+      validateContentType: (rawCt) => {
+        const ct = rawCt.split(";")[0]!.trim().toLowerCase();
+        if (ct !== "image/jpeg" && ct !== "image/png") {
+          throw new ApiError(400, "invalid_request", "Content-Type must be image/jpeg or image/png");
+        }
+        resolvedMime = ct;
+      },
+    });
+    bytes = fetched.bytes;
+    mimeType = resolvedMime;
   } else if (typeof input.dataBase64 === "string" && input.dataBase64.trim()) {
     const compactLen = input.dataBase64.replace(/\s+/g, "").length;
     const maxB64 = Math.ceil((MAX_MODERATION_IMAGE_BYTES * 4) / 3) + 16;
