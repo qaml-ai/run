@@ -144,7 +144,7 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   the primary style. `PixelButton` only for sign-in, the first-key moment and checkout.
 - **Disclosure.** `Collapsible`, `Accordion` and `Advanced` animate height and opacity in 150ms ease-out, both ways,
   and snap under reduced motion. Progressive disclosure first: what it is, why, one action; the rest nested.
-- **Data.** `CodeBlock` (header bar, copy, folds past 320px; the only thing besides tab rows that scrolls sideways),
+- **Data.** `CodeBlock` (header bar, copy, folds past 320px; with tab rows and a tool approval's long argument values, the only things that scroll sideways),
   `Tag` (data in a box, mono, its own case), `RelativeTime` (relative, with the absolute time in a tooltip), and
   `web/lib/format.ts` (money to 2 decimals and "<$0.01", 4 decimals only in tooltips; tokens compact, "56.6K"; history
   dates "Nov 30, 10:16 PM"). Charts are plain SVG bars on Overview and Usage only, one per UTC day, with a tooltip per

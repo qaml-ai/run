@@ -1,7 +1,6 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AlertTriangle, ArrowUp, Check, ChevronRight, Loader2, Paperclip, X } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
-import { CodeBlock } from "@/components/common";
 import { DocsLink, InfoTip } from "@/components/info-tip";
 import { PreciseMoney } from "@/components/money";
 import { RelativeTime } from "@/components/relative-time";
@@ -174,36 +173,44 @@ function whoReplies(from: ReplyFrom, { approval, channel, tool, form }: { approv
   }
 }
 
-/** Whitespace can change a command, and a comma can be part of an array item. Keep each argument intact. */
-const argumentText = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value, null, 2);
-
-/** Past this, a one-line string is laid out as code rather than in the line. */
+/** Past this, a value is laid out as code under its name rather than in the line. */
 const INLINE_CHARS = 80;
-/** A short one-line string, a number, true/false or null reads in the line; anything else is code. */
-const inlineArgument = (value: unknown) =>
-  typeof value === "string" ? !value.includes("\n") && value.length <= INLINE_CHARS : value === null || typeof value !== "object";
+/**
+ * A value as it reads in the line: a string as sent, anything else as compact JSON (a short array stays on one line).
+ * Undefined when it has to be laid out as code: a multi-line or long string, or JSON too long for the line.
+ */
+function inlineArgument(value: unknown): string | undefined {
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return text !== undefined && !text.includes("\n") && text.length <= INLINE_CHARS ? text : undefined;
+}
+/** Whitespace can change a command, and a comma can be part of an array item: code keeps each argument intact. */
+const codeArgument = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value, null, 2);
 
 /**
- * A tool's arguments, name by name. A long or multi-line string, an object or an array is a `CodeBlock`: laid out
- * exactly as sent, scrolling sideways rather than wrapping, so a long command never seems to have a line break it
- * doesn't have. A short value stays inline; only values break anywhere, names break between words.
+ * A tool's arguments, name by name, in one muted frame. A short value reads in the line. A long or multi-line one is
+ * laid out exactly as sent, scrolling sideways rather than wrapping, so a long command never seems to have a line
+ * break it doesn't have; it sits bare in the frame (no second box, no header bar). Names break between words.
  */
 function ToolArgs({ args }: { args: unknown }) {
   if (!args || typeof args !== "object" || Array.isArray(args)) {
-    return inlineArgument(args)
-      ? <p className="bg-muted border px-3 py-2 font-mono text-xs/5 wrap-anywhere whitespace-pre-wrap">{argumentText(args)}</p>
-      : <CodeBlock code={argumentText(args)} />;
+    const inline = inlineArgument(args);
+    return inline !== undefined
+      ? <p className="bg-muted border px-3 py-2 font-mono text-xs/5 wrap-anywhere whitespace-pre-wrap">{inline}</p>
+      : <pre className="bg-muted overflow-x-auto border px-3 py-2 font-mono text-xs/5 whitespace-pre">{codeArgument(args)}</pre>;
   }
   return (
-    <dl className="bg-muted grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border px-3 py-2 text-[13px]/5">
-      {Object.entries(args).map(([name, value]) => (
-        <Fragment key={name}>
-          <dt className="text-muted-foreground font-mono text-xs/5 break-words">{name}</dt>
-          {inlineArgument(value)
-            ? <dd className="min-w-0 font-mono wrap-anywhere whitespace-pre-wrap">{argumentText(value)}</dd>
-            : <dd className="min-w-0"><CodeBlock code={argumentText(value)} /></dd>}
-        </Fragment>
-      ))}
+    <dl className="bg-muted grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 border px-3 py-2 text-[13px]/5">
+      {Object.entries(args).map(([name, value]) => {
+        const inline = inlineArgument(value);
+        return (
+          <Fragment key={name}>
+            <dt className="text-muted-foreground font-mono text-xs/5 break-words">{name}</dt>
+            {inline !== undefined
+              ? <dd className="min-w-0 font-mono wrap-anywhere whitespace-pre-wrap">{inline}</dd>
+              : <dd className="min-w-0"><pre className="overflow-x-auto font-mono text-[13px]/5 whitespace-pre">{codeArgument(value)}</pre></dd>}
+          </Fragment>
+        );
+      })}
     </dl>
   );
 }

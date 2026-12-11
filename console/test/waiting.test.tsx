@@ -371,10 +371,11 @@ describe("pending inputs in Chat", () => {
     expect(screen.queryByRole("button", { name: "Reply here instead" })).toBeNull();
   });
 
-  it("lays out a multi-line or long string, an object and an array as code, and keeps short values inline", async () => {
+  it("lays out a multi-line or long value as code, and keeps short values, short arrays included, in the line", async () => {
     const command = "  echo  first\npwd\n";
     const long = `curl -sS https://api.example.com/v1/reports/export?format=csv&from=2026-11-01&to=2026-11-30 -o report.csv`;
-    const args = { command, long, list: ["a, b", 1, "1", null], short: "  echo  hi", count: 0, flag: false, empty: null };
+    const big = Array.from({ length: 8 }, (_, at) => `REPORT_SECTION_${at}=enabled`);
+    const args = { command, long, big, list: ["a, b", 1, "1", null], short: "  echo  hi", count: 0, flag: false, empty: null };
     renderChat([pendingRun("run_1", { tool: "bash", args }, { kind: "approval" })]);
     const values = await screen.findAllByRole("definition");
     const names = screen.getAllByRole("term");
@@ -385,16 +386,18 @@ describe("pending inputs in Chat", () => {
       expect(name.classList.contains("wrap-anywhere")).toBe(false);
     }
     expect(values.map(value => value.textContent)).toEqual([
-      command, long, JSON.stringify(args.list, null, 2), "  echo  hi", "0", "false", "null",
+      command, long, JSON.stringify(big, null, 2), JSON.stringify(args.list), "  echo  hi", "0", "false", "null",
     ]);
-    // Code keeps its exact lines and scrolls sideways: no soft wrap that reads as a line break.
+    // Code keeps its exact lines and scrolls sideways: no soft wrap that reads as a line break, and no second box.
     for (const value of values.slice(0, 3)) {
-      const code = value.querySelector("[data-slot=code-block] pre");
+      const code = value.querySelector("pre");
       expect(code).not.toBeNull();
-      expect(code!.className).not.toMatch(/whitespace-pre-wrap|break-/);
+      expect(code!.className).toMatch(/whitespace-pre(\s|$)/);
+      expect(code!.className).toMatch(/overflow-x-auto/);
+      expect(value.querySelector("[data-slot=code-block]")).toBeNull();
     }
     for (const value of values.slice(3)) {
-      expect(value.querySelector("[data-slot=code-block]")).toBeNull();
+      expect(value.querySelector("pre")).toBeNull();
       expect([...value.classList]).toEqual(expect.arrayContaining(["font-mono", "whitespace-pre-wrap", "wrap-anywhere"]));
     }
   });
@@ -405,7 +408,7 @@ describe("pending inputs in Chat", () => {
     expect(await screen.findByText("Waiting for an approval")).toBeTruthy();
     expect(screen.getByText(/reviewer wants to run/).textContent).toBe("reviewer wants to run merge");
     expect(screen.getAllByRole("term").map(term => term.textContent)).toEqual(["branch", "checks"]);
-    expect(screen.getAllByRole("definition").map(value => value.textContent)).toEqual(["next", JSON.stringify(approval.args.checks, null, 2)]);
+    expect(screen.getAllByRole("definition").map(value => value.textContent)).toEqual(["next", JSON.stringify(approval.args.checks)]);
     expect(screen.getByText(/Anyone on your account/).textContent).toBe(
       `Anyone on your account can approve or deny it here. With no reply by ${formatDateTime(run.inputs[0].expiresAt)}, it goes on without running merge.`,
     );
@@ -415,7 +418,7 @@ describe("pending inputs in Chat", () => {
 
   it.each([
     ["slack", "Slack"], ["telegram", "Telegram"], ["email", "Email"],
-  ])("names an approver in %s and shows nested arguments as JSON", async (adapter, platform) => {
+  ])("names an approver in %s and shows a short nested argument as JSON in the line", async (adapter, platform) => {
     const args = { source: { branch: "next" } };
     const channel = `support-${adapter}`;
     renderChat([pendingRun("run_1", { tool: "merge", args }, { actor: `channel:${adapter}:U123`, kind: "approval" })], channel);
@@ -424,8 +427,8 @@ describe("pending inputs in Chat", () => {
     expect(screen.getByText(/An approver in/).textContent).toContain(`An approver in ${channel} replies in ${platform}.`);
     expect(screen.getByText(channel).classList.contains("font-mono")).toBe(true);
     expect(screen.getByRole("term").textContent).toBe("source");
-    expect(screen.getByRole("definition").textContent).toBe(JSON.stringify(args.source, null, 2));
-    expect(screen.getByRole("definition").querySelector("[data-slot=code-block]")).not.toBeNull();
+    expect(screen.getByRole("definition").textContent).toBe(JSON.stringify(args.source));
+    expect(screen.getByRole("definition").querySelector("pre")).toBeNull();
     expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
     fireEvent.click(toggle);
     expect(await screen.findByRole("button", { name: "Approve" })).toBeTruthy();
