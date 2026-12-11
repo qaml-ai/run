@@ -17,6 +17,7 @@ import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import type { CaseResult, EvalComparison, EvalRunView, EvalSet, EvalSetSummary } from "../worker/src/evals/types.ts";
 import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { createMcpClient } from "./helpers/mcp-client.ts";
 
 const cfHooks = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -356,7 +357,6 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
   let base = "";
   let key = "";
   let otherKey = "";
-  let rpcId = 1;
   let abRunId = "";
   let v1RunId = "";
 
@@ -370,28 +370,10 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     return { status: res.status, json: (text ? JSON.parse(text) : {}) as Record<string, any>, text };
   }
 
-  async function rpc(method: string, params: Record<string, unknown>, auth = key): Promise<Record<string, any>> {
-    const res = await fetch(`${base}/v2/mcp`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${auth}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: rpcId++, method, params }),
-    });
-    const raw = await res.text();
-    const line = raw.includes("data:")
-      ? raw.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)).find((l) => l.includes("\"result\"") || l.includes("\"error\"")) ?? "{}"
-      : raw;
-    return JSON.parse(line);
-  }
-
-  async function call(name: string, args: Record<string, unknown>, auth = key): Promise<{ isError: boolean; text: string; json: Record<string, any> }> {
-    const msg = await rpc("tools/call", { name, arguments: args }, auth);
-    const text = msg.result?.content?.[0]?.text ?? JSON.stringify(msg.error ?? msg);
-    let json: Record<string, any> = {};
-    try {
-      json = JSON.parse(text);
-    } catch {}
-    return { isError: Boolean(msg.result?.isError) || Boolean(msg.error), text, json };
-  }
+  const { rpc, call } = createMcpClient({
+    send: (init) => fetch(`${base}/v2/mcp`, { method: "POST", ...init }),
+    defaultBearer: () => key,
+  });
 
   async function waitForRun(id: string, timeoutMs = 90_000): Promise<Record<string, any>> {
     const deadline = Date.now() + timeoutMs;

@@ -16,10 +16,10 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { CamelRun } from "../sdk/src/index.ts";
 import { ADMIN_SECRET, VAULT_SECRET } from "./helpers/agentcore-harness.ts";
 import { founder } from "./helpers/team-directory.ts";
+import { MCP_ACCEPT, parseSseOrJson } from "./helpers/mcp-client.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../worker/src/tenant/shared.ts";
 import type { TenantDO } from "../worker/src/tenant-do.ts";
 
-const MCP_ACCEPT = "application/json, text/event-stream";
 const V2_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 function loadBundledModules(dir: string) {
@@ -103,23 +103,6 @@ let rpcCounter = 1;
 
 async function sha256Hex(value: string): Promise<string> {
   return createHash("sha256").update(value).digest("hex");
-}
-
-function parseSseOrJson(raw: string): Record<string, any> {
-  if (raw.includes("data:")) {
-    const msgs = raw
-      .split(/\r?\n/)
-      .filter((l) => l.startsWith("data:"))
-      .map((l) => l.slice(5).trim())
-      .filter(Boolean);
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      try {
-        const parsed = JSON.parse(msgs[i]!);
-        if ("result" in parsed || "error" in parsed) return parsed;
-      } catch {}
-    }
-  }
-  return raw ? JSON.parse(raw) : {};
 }
 
 async function mcpRpc(origin: string, bearer: string, method: string, params: Record<string, unknown>, path = "/mcp") {

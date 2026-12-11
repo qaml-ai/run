@@ -8,7 +8,7 @@
  *   real OAuth `aro_*` flow, 40 KB bounded replies on oversized payloads, and cross-tenant isolation.
  */
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -26,15 +26,12 @@ import {
   normalizeMemoryPrefixFilter,
 } from "../worker/src/memory-stores.ts";
 import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { createMcpClient, pkceS256 } from "./helpers/mcp-client.ts";
 
 const ADMIN_SECRET = "test-admin-secret-mcp-memory";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
 
 const utf8Bytes = (v: unknown): number => new TextEncoder().encode(JSON.stringify(v)).byteLength;
-
-function pkceS256(verifier: string): string {
-  return createHash("sha256").update(verifier).digest("base64url");
-}
 
 describe("hosted-mcp-memory unit helpers", () => {
   it("normalizes memory prefix filters like REST GET /memories", () => {
@@ -243,7 +240,6 @@ describe("Hosted MCP memory stores, history stores, and dreams E2E", { timeout: 
   let llmServer: Server;
   let tenantA: { tenantId: string; apiKey: string };
   let tenantB: { tenantId: string; apiKey: string };
-  let rpcId = 1;
 
   async function api(method: string, path: string, body?: unknown, auth = tenantA.apiKey) {
     const res = await fetch(`${base}${path}`, {
@@ -262,36 +258,10 @@ describe("Hosted MCP memory stores, history stores, and dreams E2E", { timeout: 
     return { status: res.status, json, text };
   }
 
-  async function rpc(method: string, params: Record<string, unknown>, auth = tenantA.apiKey): Promise<Record<string, any>> {
-    const res = await fetch(`${base}/v2/mcp`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${auth}`,
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: rpcId++, method, params }),
-    });
-    const raw = await res.text();
-    const line = raw.includes("data:")
-      ? raw
-          .split("\n")
-          .filter((l) => l.startsWith("data:"))
-          .map((l) => l.slice(5))
-          .find((l) => l.includes('"result"') || l.includes('"error"')) ?? "{}"
-      : raw;
-    return JSON.parse(line);
-  }
-
-  async function call(name: string, args: Record<string, unknown>, auth = tenantA.apiKey) {
-    const msg = await rpc("tools/call", { name, arguments: args }, auth);
-    const text = msg.result?.content?.[0]?.text ?? JSON.stringify(msg.error ?? msg);
-    let json: Record<string, any> = {};
-    try {
-      json = JSON.parse(text);
-    } catch {}
-    return { isError: Boolean(msg.result?.isError) || Boolean(msg.error), text, json };
-  }
+  const { rpc, call } = createMcpClient({
+    send: (init) => fetch(`${base}/v2/mcp`, { method: "POST", ...init }),
+    defaultBearer: () => tenantA.apiKey,
+  });
 
   async function mintScopedKey(name: string, scopes: string[]): Promise<string> {
     const res = await api("POST", "/v2/tokens", { name, scopes });

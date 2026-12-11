@@ -16,6 +16,7 @@ import { teamActorId, teamAuditActor } from "../worker/src/team-service.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../worker/src/tenant/shared.ts";
 import type { TenantDO } from "../worker/src/tenant-do.ts";
 import { ADMIN_SECRET, AgentCoreWorld, createTenant } from "./helpers/agentcore-harness.ts";
+import { MCP_ACCEPT, parseMcpToolResult, readMcpResponse } from "./helpers/mcp-client.ts";
 
 describe("hosted-mcp-account helpers", () => {
   it("boundAccountReply puts metadata/pagination keys first and stays valid JSON under maxBytes", () => {
@@ -141,28 +142,18 @@ test("account_read and account_settings_write cover every action, scope, OAuth r
     const res = await h.fetch("/v2/mcp", {
       method: "POST",
       bearer,
-      headers: { accept: "application/json, text/event-stream" },
+      headers: { accept: MCP_ACCEPT },
       body: JSON.stringify({ jsonrpc: "2.0", id: rpcId++, method, params }),
     });
-    const text = await res.text();
-    const line = res.headers.get("content-type")?.includes("text/event-stream")
-      ? text.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).find((l) => l.includes('"result"') || l.includes('"error"')) ?? "{}"
-      : text;
-    return { status: res.status, body: text ? JSON.parse(line) : {} };
+    const parsed = await readMcpResponse(res);
+    return { status: res.status, body: parsed.resultMsg ?? {} };
   };
 
   const callTool = async (bearer: string, name: string, args: Record<string, unknown>) => {
     const { status, body } = await postMcp(bearer, "tools/call", { name, arguments: args });
     assert.equal(status, 200, `${name} HTTP ${status}: ${JSON.stringify(body)}`);
-    const result = body.result as { isError?: boolean; content?: Array<{ text?: string }> } | undefined;
-    const raw = result?.content?.[0]?.text ?? JSON.stringify(body.error ?? body);
-    let parsed: Record<string, any> = {};
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      // error responses are plain text
-    }
-    return { isError: Boolean(result?.isError || body.error), raw, json: parsed };
+    const { isError, text: raw, json } = parseMcpToolResult(body);
+    return { isError, raw, json };
   };
 
   // 1. tools/list checks

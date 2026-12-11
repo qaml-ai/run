@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -20,46 +19,12 @@ import { withOpsMcp } from "./helpers/ops-mcp.ts";
 import { mcpClientKind } from "../worker/src/mcp-client-kind.ts";
 import { isLegacyV1ClientId, resolveOAuthAuthorizeIssuer } from "../worker/src/oauth-issuer.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
+import { MCP_ACCEPT, pkceS256, readMcpJson } from "./helpers/mcp-client.ts";
 
 const ADMIN_KEY = "test-admin-secret-oauth-mcp";
 const VAULT_SECRET = "test-vault-secret-oauth-mcp-32bytes";
 const CONSOLE_SESSION_SECRET = "test-console-session-secret-oauth-mcp";
 const ORIGIN = "https://run.camelai.com";
-const MCP_ACCEPT = "application/json, text/event-stream";
-
-function pkceS256(verifier: string): string {
-  return createHash("sha256").update(verifier).digest("base64url");
-}
-
-function parseSseJsonMessages(raw: string): Array<Record<string, any>> {
-  const out: Array<Record<string, any>> = [];
-  for (const block of raw.split(/\r?\n\r?\n/)) {
-    const dataLines = block
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trim());
-    if (!dataLines.length) continue;
-    const payload = dataLines.join("\n");
-    if (!payload) continue;
-    try {
-      out.push(JSON.parse(payload));
-    } catch {
-      // Ignore non-JSON comments
-    }
-  }
-  return out;
-}
-
-async function readMcpJson(res: Response): Promise<Record<string, any> | undefined> {
-  const ct = res.headers.get("content-type") ?? "";
-  const raw = await res.text();
-  if (ct.includes("text/event-stream")) {
-    return parseSseJsonMessages(raw).find((m) => "result" in m || "error" in m);
-  }
-  const parsed = raw ? JSON.parse(raw) : undefined;
-  const arr = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
-  return arr.find((m) => "result" in m || "error" in m);
-}
 
 test("mcpClientKind classifies ChatGPT, Claude, Codex, and other clients from OAuth metadata", () => {
   assert.equal(mcpClientKind("Some App", ["https://chatgpt.com/connector_platform_oauth_redirect"]), "chatgpt");
