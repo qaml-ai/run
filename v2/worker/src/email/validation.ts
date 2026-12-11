@@ -3,6 +3,8 @@ import type { EmailMessage } from "./index.ts";
 const control = /[\x00-\x1f\x7f]/;
 const mailbox = /^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)+$/i;
 
+export type Sender = string | { email: string; name: string };
+
 export function validAddress(value: unknown): value is string {
   return typeof value === "string" && mailbox.test(value) && !value.startsWith(".") && !value.includes("..") && !value.includes(".@");
 }
@@ -13,7 +15,7 @@ export function cleanFromName(value: unknown, limit = 64) {
   return [...name].slice(0, limit).join("").trimEnd();
 }
 
-export function parseSender(value: unknown) {
+export function parseSender(value: unknown): Sender | undefined {
   if (typeof value !== "string" || control.test(value)) return undefined;
   const sender = value.trim();
   if (validAddress(sender)) return sender;
@@ -22,8 +24,19 @@ export function parseSender(value: unknown) {
   return undefined;
 }
 
+export function parseFrom(value: unknown): Sender | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const { email, name } = value as { email?: unknown; name?: unknown };
+  if (!validAddress(email)) return undefined;
+  if (name === undefined) return email;
+  if (typeof name !== "string" || /[\p{Cc}<>]/u.test(name)) return undefined;
+  const cleaned = cleanFromName(name);
+  return cleaned ? { email, name: cleaned } : undefined;
+}
+
 export function validMessage(message: EmailMessage): boolean {
   if (!validAddress(message.to) || (message.replyTo !== undefined && !validAddress(message.replyTo))) return false;
+  if (message.from !== undefined && !parseFrom(message.from)) return false;
   if (typeof message.subject !== "string" || control.test(message.subject)) return false;
   if (typeof message.text !== "string" || typeof message.html !== "string" || !(message.text || message.html)) return false;
   const { headers } = message;

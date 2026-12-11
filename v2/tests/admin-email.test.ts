@@ -52,6 +52,7 @@ test("admin email requires an admin key, validates to, records one message and c
   const outbox = await request("GET", "outbox");
   assert.equal(outbox.status, 200);
   assert.deepEqual(await outbox.json(), { messages: [{
+    from: { name: "camelRun", email: "no-reply@mail.camelai.com" },
     to, tag: "admin_test", subject: ADMIN_TEST_SUBJECT, text: ADMIN_TEST_TEXT,
     html: `<p>${ADMIN_TEST_TEXT.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")}</p>`, messageId,
   }] });

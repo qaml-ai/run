@@ -45,6 +45,49 @@ test("fromName is sanitized for the binding and memory outbox and always uses th
   }
 });
 
+test("per-message from override uses its address for binding and outbox, preserves EMAIL_FROM for other mail, and rejects invalid from", async t => {
+  const calls: unknown[] = [];
+  const binding = { send: async (mail: unknown) => { calls.push(mail); return { messageId: "receipt" }; } };
+  const outboxEnv = env({ EMAIL_OUTBOX: "memory" });
+  const outbox = memoryOutbox(outboxEnv)!;
+  outbox.length = 0;
+  t.after(() => { outbox.length = 0; });
+
+  const custom = { ...message, from: { name: "Miguel Salinas", email: "miguel@mail.camelai.com" } };
+  assert.equal((await sendEmail(env({ EMAIL: binding }), custom)).status, "sent");
+  assert.deepEqual((calls.pop() as { from: unknown }).from, { name: "Miguel Salinas", email: "miguel@mail.camelai.com" });
+
+  const bare = { ...message, from: { email: "bare@mail.camelai.com" } };
+  assert.equal((await sendEmail(env({ EMAIL: binding }), bare)).status, "sent");
+  assert.equal((calls.pop() as { from: unknown }).from, "bare@mail.camelai.com");
+
+  assert.equal((await sendEmail(outboxEnv, custom)).status, "sent");
+  assert.equal((await sendEmail(outboxEnv, message)).status, "sent");
+  assert.deepEqual(outbox.map(m => m.from), [
+    { name: "Miguel Salinas", email: "miguel@mail.camelai.com" },
+    { name: "camelRun", email: "no-reply@mail.camelai.com" },
+  ]);
+
+  const beforeOutbox = outbox.length;
+  for (const badFrom of [
+    null,
+    "miguel@mail.camelai.com",
+    { email: "bad" },
+    { email: "a@b.com,c@d.com" },
+    { email: "miguel@mail.camelai.com", name: "   " },
+    { email: "miguel@mail.camelai.com", name: "Miguel\r\nSalinas" },
+    { email: "miguel@mail.camelai.com", name: "Miguel <bad>" },
+  ]) {
+    const invalidMail = { ...message, from: badFrom as EmailMessage["from"] };
+    assert.deepEqual(await sendEmail(env({ EMAIL: binding }), invalidMail),
+      { status: "failed", error: "invalid_sender", retryable: false });
+    assert.deepEqual(await sendEmail(outboxEnv, invalidMail),
+      { status: "failed", error: "invalid_sender", retryable: false });
+  }
+  assert.equal(calls.length, 0);
+  assert.equal(outbox.length, beforeOutbox);
+});
+
 test("configuration and sending ignore the memory outbox on production runtimes", async () => {
   for (const values of [{}, { EMAIL_OUTBOX: "off" }, { EMAIL_OUTBOX: "memory", STRIPE_MODE: "live" },
     { EMAIL_OUTBOX: "memory", CAMELFS_BACKEND: "cloudflare" }] as const) {

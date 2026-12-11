@@ -45,7 +45,7 @@
     "VOICE_PUBLIC_URL": "https://run.camelai.com",
     "BROWSER_DEFAULT_ENGINE": "kitesurf"
   },
-  "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["no-reply@mail.camelai.com"] }],
+  "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["no-reply@mail.camelai.com", "miguel@mail.camelai.com"] }],
   "analytics_engine_datasets": [{ "binding": "ANALYTICS", "dataset": "camelrun_runs_prod" }],
   "workflows": [
     // Facade timers and abuse workflows started by TenantDO; their Workflow classes live on camelrun-v2-prod.

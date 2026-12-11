@@ -106,9 +106,17 @@ export async function sendWelcomeEmail(env: Env, accountId: string) {
   await deliverAccountEmail(env, "welcome", welcomeEmailMessage(claim.email));
 }
 
-export function queueWelcomeEmail(ctx: Pick<ExecutionContext, "waitUntil">, env: Env, accountId: string) {
+export function queueWelcomeEmail(
+  ctx: Pick<ExecutionContext, "waitUntil">,
+  env: Env,
+  accountId: string,
+  shouldSend?: () => Promise<boolean>,
+) {
   if (!welcomeEmailEnabled(env) || !emailConfigured(env)) return;
-  queueAccountEmail(ctx, "welcome", () => sendWelcomeEmail(env, accountId));
+  queueAccountEmail(ctx, "welcome", async () => {
+    if (shouldSend && !await shouldSend()) return;
+    await sendWelcomeEmail(env, accountId);
+  });
 }
 
 export async function sendForgotEmail(env: Env, hostname: string, email: string, next?: string) {
