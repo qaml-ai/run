@@ -1,5 +1,5 @@
 import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
-export { VoiceCallDO } from "../../worker/src/index.ts";
+export { CamelfsLineageDO, VoiceCallDO } from "../../worker/src/index.ts";
 export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
 
@@ -72,6 +72,12 @@ export class AgentDO extends RuntimeAgentDO {
       stepCacheCount: hasTable("step_cache")
         ? Number(sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM step_cache`).one().n)
         : 0,
+      stepCache: hasTable("step_cache")
+        ? rows<{ scope: string; step_key: string; result_json: string }>(`SELECT scope, step_key, result_json FROM step_cache`)
+        : [],
+      runtimeKv: hasTable("runtime_kv")
+        ? rows<{ k: string; v: string }>(`SELECT k, v FROM runtime_kv`)
+        : [],
       jobs: hasTable("camelrun_alarm_jobs")
         ? rows<{ id: string }>(`SELECT id FROM camelrun_alarm_jobs`).map((r) => String(r.id))
         : [],

@@ -1697,7 +1697,7 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
     for (let i = 0; i < 16; i++) {
       const f = await api("POST", "/v2/agents/wf-resume-cap/workflows", {
         wait: false,
-        code: `await wf.sleep(8_000); return ${i};`,
+        code: `for (let k = 0; k < 6; k++) await wf.sleep(1_500); return ${i};`,
       });
       assert.equal(f.status, 202, `filler ${i}: ${f.text}`);
       fillerIds.push(f.json.workflowId as string);

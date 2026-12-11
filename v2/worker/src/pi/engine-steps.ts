@@ -1,6 +1,7 @@
 // PiAgentEngine workflow steps: bash, setup and commit commands, registered tools.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
+import type { WaitOutcome } from "../agent/workflow-waits.ts";
 import { renewConcurrencySlotForCommand } from "./engine-billing.ts";
 import type { TextContent } from "@earendil-works/pi-ai";
 import { ROOT_CONVERSATION_ID, type TaskId, type ToolExecutionResult } from "@earendil-works/pi-durable";
@@ -9,29 +10,75 @@ import { randomId } from "../crypto.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
 import { normalizeCheckpointRef } from "./workflow-guards.ts";
 import { approvalListMatches } from "../lib/approval.ts";
+import { API_ERROR_CODES, apiError, type ApiErrorCode } from "../lib/error-codes.ts";
 import { normalizeHumanWaitTtlMs, type WorkflowWaitKind } from "../lib/codemode-park-policy.ts";
+import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
+import { wrapCommittedStepResult } from "../workflows.ts";
+import { asyncWebhookTimeoutMs, CALLBACK_TOKEN_GRACE_MS, CLIENT_TOOL_TIMEOUT_MS, WS_TOOL_CALL_TIMEOUT_MS } from "./custom-tool-parks.ts";
 import { BG } from "./engine-shared.ts";
 import { buildExecutionEnv, ensureExtensionsInstalled, ensureMcpExtensionReady, resolveEnabledTools } from "./engine-extensions.ts";
 import { HumanInputSignal, type HumanInputRequiredEvent } from "./extensions.ts";
 import { ChildRunSettled, DelegateSlotAvailable } from "./park-signals.ts";
+import { callWebhookTool } from "./tool-guards.ts";
+
+export type WorkflowPreWaitResult =
+  | {
+      action: "settled";
+      outcome: WaitOutcome;
+    }
+  | {
+      action: "reattach";
+      waitId: string;
+      expiresAt: number;
+      prompt?: Record<string, unknown>;
+      meta?: WorkflowToolParkPayload["meta"];
+    }
+  | {
+      action: "proceed";
+      socketId?: string | null;
+    };
 
 export interface WorkflowToolInteractiveOptions {
+  workflowId?: string;
   allowInteractivePark?: boolean;
   approvedBypass?: boolean;
   mcpResume?: { checkpoint: Record<string, unknown>; signal: Record<string, unknown> };
+  beforeMutatingToolExec?: () => void;
+  asyncWebhook?: {
+    prePost(params: { waitId: string; toolName: string; expiresAt: number }): Promise<WorkflowPreWaitResult>;
+    settleInline(params: {
+      waitId: string;
+      value: unknown;
+    }):
+      | { raced: true; outcome: WaitOutcome }
+      | { raced: false; value: unknown };
+    abortPrePost(waitId: string): void;
+  };
+  wsTool?: {
+    preDispatch(params: {
+      waitId: string;
+      toolName: string;
+      args: Record<string, unknown>;
+      expiresAt: number;
+    }): WorkflowPreWaitResult;
+    abortPreDispatch(waitId: string): void;
+  };
 }
 
 export interface WorkflowToolParkPayload {
   waitId: string;
   kind: WorkflowWaitKind;
-  source: "ask_human" | "approval" | "signed_mcp";
+  source: "ask_human" | "approval" | "signed_mcp" | "client_tool" | "ws_tool" | "webhook_callback";
   toolName: string;
   prompt: Record<string, unknown>;
   expiresAt: number;
+  emitInputRequiredOutbox?: boolean;
   meta: {
-    source: "ask_human" | "approval" | "signed_mcp";
+    source: "ask_human" | "approval" | "signed_mcp" | "client_tool" | "ws_tool" | "webhook_callback";
     mcpCheckpoint?: Record<string, unknown>;
     mcpInput?: Record<string, unknown>;
+    socket?: string;
+    tool?: string;
   };
 }
 
@@ -289,9 +336,16 @@ export async function executeRegisteredTool(
     throw new ApiError(404, "unknown_tool", `Tool '${toolName}' is not registered on this agent`);
   }
   const customSpec = cfg.tools?.find((t) => t.name === toolName);
-  if (customSpec?.client && !customSpec.url) {
-    throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' is executed by the client and cannot be invoked directly`);
-  }
+  const unwrapSettledOutcome = (outcome: WaitOutcome): unknown => {
+    if (outcome.kind === "value") return wrapCommittedStepResult(outcome.value);
+    if (outcome.kind === "cancelled") throw apiError("workflow_stopped", outcome.message);
+    if (outcome.kind === "error") {
+      const info = (API_ERROR_CODES as Record<string, { status: number }>)[outcome.code as ApiErrorCode];
+      throw new ApiError(info?.status ?? 409, outcome.code, outcome.message);
+    }
+    throw new Error(`Unexpected settled wait outcome kind '${outcome.kind}'`);
+  };
+
   if (toolName === "ask_human") {
     if (!workflowInteractive?.allowInteractivePark) {
       throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive input`);
@@ -315,10 +369,11 @@ export async function executeRegisteredTool(
       meta: { source: "ask_human" },
     });
   }
-  if (
-    !workflowInteractive?.approvedBypass &&
-    (customSpec?.requiresApproval || approvalListMatches(cfg.approvalRequired, toolName))
-  ) {
+  const requiresApproval =
+    customSpec?.client && !customSpec.url
+      ? Boolean(customSpec.requiresApproval)
+      : Boolean(customSpec?.requiresApproval) || approvalListMatches(cfg.approvalRequired, toolName);
+  if (!workflowInteractive?.approvedBypass && requiresApproval) {
     if (!workflowInteractive?.allowInteractivePark) {
       throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive approval`);
     }
@@ -335,6 +390,141 @@ export async function executeRegisteredTool(
       expiresAt: Date.now() + normalizeHumanWaitTtlMs(undefined),
       meta: { source: "approval" },
     });
+  }
+  if (customSpec && !customSpec.url) {
+    if (!workflowInteractive?.allowInteractivePark) {
+      throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' is executed by the client and cannot be invoked directly`);
+    }
+    if (t.host.hasWebSocketTool(toolName) && workflowInteractive.wsTool) {
+      const waitId = `wst_${randomId("w", 8)}`;
+      const expiresAt = Date.now() + WS_TOOL_CALL_TIMEOUT_MS;
+      const pre = workflowInteractive.wsTool.preDispatch({
+        waitId,
+        toolName,
+        args,
+        expiresAt,
+      });
+      if (pre.action === "settled") {
+        return unwrapSettledOutcome(pre.outcome);
+      }
+      if (pre.action === "reattach") {
+        throw new WorkflowToolParkRequest({
+          waitId: pre.waitId,
+          kind: "client_tool",
+          source: "ws_tool",
+          toolName,
+          prompt: pre.prompt ?? { clientTool: true, wsTool: true, tool: toolName, args },
+          expiresAt: pre.expiresAt,
+          emitInputRequiredOutbox: false,
+          meta: pre.meta ?? { source: "ws_tool", tool: toolName },
+        });
+      }
+      try {
+        t.host.dispatchWebSocketTool(toolName, args, waitId, () => {});
+      } catch (err) {
+        workflowInteractive.wsTool.abortPreDispatch(waitId);
+        throw err;
+      }
+      throw new WorkflowToolParkRequest({
+        waitId,
+        kind: "client_tool",
+        source: "ws_tool",
+        toolName,
+        prompt: { clientTool: true, wsTool: true, tool: toolName, args },
+        expiresAt,
+        emitInputRequiredOutbox: false,
+        meta: {
+          source: "ws_tool",
+          tool: toolName,
+          ...(pre.socketId ? { socket: pre.socketId } : {}),
+        },
+      });
+    }
+    if (customSpec.client) {
+      throw new WorkflowToolParkRequest({
+        waitId: `inp_${randomId("c", 8)}`,
+        kind: "client_tool",
+        source: "client_tool",
+        toolName,
+        prompt: { clientTool: true, tool: toolName, args },
+        expiresAt: Date.now() + CLIENT_TOOL_TIMEOUT_MS,
+        emitInputRequiredOutbox: true,
+        meta: { source: "client_tool" },
+      });
+    }
+    throw new Error(
+      `Tool '${toolName}' has no webhook url and no connected WebSocket client registered it`,
+    );
+  }
+  if (customSpec?.url && customSpec.async && workflowInteractive?.allowInteractivePark && workflowInteractive.asyncWebhook) {
+    const until = Date.now() + asyncWebhookTimeoutMs(customSpec);
+    const waitId = `whc_${randomId("w", 8)}`;
+    const runId = workflowInteractive.workflowId || callId;
+    const callback = {
+      url: toolCallbackUrl(t.host.env, waitId),
+      token: await signToolCallbackToken(t.host.env, cfg, { runId, callId: waitId }, until + CALLBACK_TOKEN_GRACE_MS),
+      expiresAt: until,
+      method: "POST",
+    };
+    const pre = await workflowInteractive.asyncWebhook.prePost({ waitId, toolName, expiresAt: until });
+    if (pre.action === "settled") {
+      return unwrapSettledOutcome(pre.outcome);
+    }
+    if (pre.action === "reattach") {
+      throw new WorkflowToolParkRequest({
+        waitId: pre.waitId,
+        kind: "webhook_callback",
+        source: "webhook_callback",
+        toolName,
+        prompt: pre.prompt ?? { webhook: true, tool: toolName },
+        expiresAt: pre.expiresAt,
+        emitInputRequiredOutbox: false,
+        meta: pre.meta ?? { source: "webhook_callback" },
+      });
+    }
+    const webhookPayload = {
+      callId: waitId,
+      agentId: cfg.id,
+      runId,
+      name: customSpec.name,
+      args: args ?? {},
+      callback,
+    };
+    const webhookCtx = { env: t.host.env, tenantId: cfg.tenantId, agentId: cfg.id, runId, signal: abortSignal };
+    let response: { status: number; ok: boolean; text: string };
+    try {
+      response = await callWebhookTool(customSpec, webhookPayload, webhookCtx);
+    } catch (err) {
+      workflowInteractive.asyncWebhook.abortPrePost(waitId);
+      throw err;
+    }
+    if (response.status === 202) {
+      throw new WorkflowToolParkRequest({
+        waitId,
+        kind: "webhook_callback",
+        source: "webhook_callback",
+        toolName,
+        prompt: { webhook: true, tool: toolName },
+        expiresAt: until,
+        emitInputRequiredOutbox: false,
+        meta: { source: "webhook_callback" },
+      });
+    }
+    if (!response.ok) {
+      workflowInteractive.asyncWebhook.abortPrePost(waitId);
+      throw new Error(`Webhook tool '${toolName}' returned HTTP ${response.status}: ${response.text}`);
+    }
+    let value: unknown = response.text;
+    try {
+      value = JSON.parse(response.text);
+    } catch {
+      // plain text is a result too
+    }
+    const settled = workflowInteractive.asyncWebhook.settleInline({ waitId, value });
+    if (settled.raced) {
+      return unwrapSettledOutcome(settled.outcome);
+    }
+    return wrapCommittedStepResult(settled.value);
   }
   const vmBilling = toolName === "bash" ? await t.assertVmComputeCredits(cfg) : undefined;
   const pendingSettlements: Promise<void>[] = [];
@@ -397,6 +587,9 @@ export async function executeRegisteredTool(
     let out: unknown;
     for (let parkCount = 0; ; parkCount++) {
       captured.ev = undefined;
+      if (parkCount === 0) {
+        workflowInteractive?.beforeMutatingToolExec?.();
+      }
       out = await t.standaloneTool.run(!insideActiveRun, () => entry.tool.execute(args as never, fakeApi as never, BG));
       if (!out || typeof out !== "object" || !("kind" in out) || (out.kind !== "sleep" && out.kind !== "wait")) {
         break;

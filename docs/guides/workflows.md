@@ -144,8 +144,8 @@ callback (`itemWf`, `branchWf`, `phaseWf`).
 | `wf.agent(prompt, { outputSchema?, model? })` | Runs the host agent with that prompt (or an ephemeral worker with the host agent's configuration and `model` when `model` overrides the host's model, cleaned up after caching); returns `{ id, status, text, output, model }`. Runs of the host agent itself serialize, so use `wf.run` / `wf.map` for parallel agent work. |
 | `wf.bash(command, { timeoutSeconds?, cwd?, retryOnResume? })` | Runs a command in the agent's workspace (needs the `bash` builtin); returns `{ exitCode, stdout, stderr, commit? }`. Default timeout 60 s, max 1,170 s. Set `retryOnResume: true` only when the command is idempotent and safe to re-run if the agent restarts mid-command. |
 | `wf.commit(message, { stepKey? })` | Points a checkpoint ref (`refs/checkpoints/<slug>`) at the branch head; returns `{ ref, commit, tree }`. |
-| `wf.tool(name, args, { stepKey? })` | Calls one of the agent's enabled tools directly. Delegation tools (`delegate`, `spawn_agent`, `wait_agent`, `send_message`) wait for the child result and cache it for replay like other steps. Tools requiring human input, approval, or client execution return `409 tool_requires_input`. |
-| `wf.sleep(ms)` | Waits up to 10,000 ms per call; returns `{ sleptMs, requestedMs? }`. Replays return the cached result without waiting. |
+| `wf.tool(name, args, { stepKey?, mutating? })` | Calls one of the agent's enabled tools directly. Delegation tools (`delegate`, `spawn_agent`, `wait_agent`, `send_message`) wait for the child result and cache it for replay like other steps. In background workflows (`wait: false`), `ask_human`, approvals, signed-runtime MCP prompts, `client: true` / WebSocket tools, and `async: true` webhooks park without holding the VM; in synchronous runs, interactive tools fail with `409 tool_requires_input`. |
+| `wf.sleep(ms)` | In background workflows (`wait: false`), calls `> 2,000 ms` (up to `30 d`) park on a durable `"timer"` wait instead of holding a VM; calls `<= 2,000 ms` (and synchronous runs, up to `10,000 ms`) sleep inline. Replays return `{ sleptMs, requestedMs? }` without waiting. |
 | `wf.step(name, fn)` | Caches what `fn(wf)` returns under `name`; nested steps are scoped to it. |
 
 Any other name on `wf` throws with what to use instead (`wf.askHuman is not a workflow method: a workflow cannot wait
@@ -326,34 +326,44 @@ Mid-flight step semantics on an agent restart:
 | `wf.tool("wait_agent")` | **Idempotent (reattach)** | Reattaches to the same child run. |
 | `wf.bash` | **At-most-once by default; at-least-once with `{ retryOnResume: true }`** | Writes an in-flight marker in `step_cache` before running. If the agent dies mid-command, resuming fails with `error.code: "workflow_step_interrupted"` instead of blindly re-running a potentially non-idempotent shell command. Pass `{ retryOnResume: true }` when the command is safe to re-run. Finished `wf.bash` steps always replay from cache. |
 | `wf.commit` | **Idempotent (at-least-once)** | Re-applies the checkpoint ref to the branch head. |
-| `wf.sleep` | **At-least-once** | Re-runs the wait if interrupted mid-sleep; finished sleeps replay without waiting. |
-| `wf.tool` (other tools) | **At-least-once** | Re-runs if interrupted before returning; finished calls replay from cache. |
+| `wf.sleep` | **Durable timer (`> 2 s`) / At-least-once (`<= 2 s`)** | In background workflows (`wait: false`), sleeps above `2,000 ms` (up to `30 d`) park as a durable `"timer"` wait and exclude parked time from `active_elapsed_ms` and script compute limits; sleeps `<= 2,000 ms` run inline. Finished sleeps replay from cache. |
+| `wf.tool` (local mutating builtins: `write`, `edit`, `delete_file`, `repo_checkpoint`, `repo_restore`, `memory_write`, `memory_delete`) | **At-least-once (side effect outside SQLite)** | Completed calls replay from `step_cache`. Because the memory-store, workspace/camelFS, and repo mutations happen outside AgentDO SQLite, a crash after the side effect and before `step_cache` commits re-runs the call (`edit` may fail, `delete_file` may 404); local AgentDO `runtime_kv` bookkeeping (`memory_file_written`) commits atomically with `step_cache`. Pass `{ mutating: true }` to fail closed (`workflow_step_interrupted`) instead. |
+| `wf.tool` (`async: true` webhook & `client` / WebSocket tools) | **At-most-once pre-POST / pre-dispatch reattach** | `202` async webhooks persist `webhook_callback` waits before issuing the HTTP POST so mid-POST restarts reattach without re-POSTing (expiry rejects with `tool_timeout`). `client: true` and WebSocket client tools park on `client_tool` waits without holding the VM (`client_tool_declined` on decline, `tool_timeout` on socket loss or expiry). |
+| `wf.tool` (`mutating: true` / `mutatingTools`) | **At-most-once (fail-closed guard)** | Custom tools with `mutating: true`, MCP tools listed in `mcpServers[].mutatingTools` (overriding untrusted MCP annotations), or calls passing `{ mutating: true }` write an inflight sentinel before execution and fail closed with `error.code: "workflow_step_interrupted"` if restarted mid-call; in-process errors clear the sentinel cleanly. Script `{ mutating: false }` cannot override owner or MCP config. |
+| `wf.tool` (other unannotated tools) | **At-least-once** | Re-runs if interrupted before returning; finished calls replay from cache. |
 | `wf.step` / `wf.phase` / `wf.map` / `wf.parallel` | **Per-step / per-branch resume** | Finished inner steps and branches replay from cache; unfinished ones resume under their own semantics above. |
 
 A record over 1,000,000 characters as JSON is stored without its `result`, `output`, and `logs`, as `failed` with
 `error.code: "workflow_result_too_large"`; a waited call still returns them in its response.
 
-### Interactive waits and parking (`ask_human`, approvals, signed MCP)
+### Durable and interactive waits (`ask_human`, approvals, signed MCP, client tools, timers, `202` webhooks)
 
 Background workflows (`wait: false` on `POST /v2/agents/:idOrKey/workflows`, `POST /v2/workflows`, or `run_workflow`)
-can pause for human input on Class A interactive tool calls—`wf.tool("ask_human", { question, options?, timeoutSeconds? })`,
-custom or built-in tools marked `requiresApproval: true` or matching `approvalRequired`, and signed-runtime MCP tools
-(`auth: { type: "runtime" }`) returning `input_required` or `elicitation/create`—without billing active VM compute while
-waiting (`status: "parked"`). Synchronous (`wait: true`) calls still fail with `409 tool_requires_input`.
+pause without billing active VM compute (`status: "parked"`) on both interactive and background Class A waits:
+- **Interactive**: `wf.tool("ask_human", ...)`, tools requiring approval (`requiresApproval` or `approvalRequired`),
+  signed-runtime MCP tools (`auth: { type: "runtime" }`) returning `input_required` or `elicitation/create`, and custom
+  `client: true` tools (`workflow_waits` kind `"client_tool"`). Synchronous (`wait: true`) calls still fail with
+  `409 tool_requires_input`.
+- **Non-interactive background waits**: `wf.sleep(ms)` above `2,000 ms` (`"timer"`), `async: true` webhook calls that
+  return `202 Accepted` (`"webhook_callback"`), and connected WebSocket client tools. These keep polling callers
+  (`waitSeconds`, Hosted MCP `task_status`) waiting instead of emitting `task.input_required`, are omitted from
+  `GET /inputs` and `list_inputs`, and reject manual `POST /inputs/:inputId` with `409 workflow_wait_not_interactive`.
 
 - **Timeouts and budgets**: Parked wait time and budget-paused `idle` time are excluded from `timeoutSeconds` via
   `active_elapsed_ms`. Prior spend is preserved across parks without double-counting replayed steps from `step_cache`,
   and pausing `idle` on `pauseOnBudget` tears down the workflow VM until resumed.
-- **Wait TTL**: Human and approval waits default to `24 h` and can be configured up to `30 d` via `timeoutSeconds`.
-- **`ask_human` return shape**: `wf.tool("ask_human", ...)` always resolves with a structured object:
-  `{ inputId, answered, answer?, approved?, declined?, expired?, message? }`. Tool approvals and signed-runtime MCP
-  waits reject with `tool_denied` or `input_expired` on decline or expiry.
-- **Answering and notifications**: Pending waits appear on `record.waiting[]`, `workflowWaits[]` on
-  `GET /v2/agents/:idOrKey/inputs`, and Hosted MCP `list_inputs`. Respond via
+- **Wait TTL**: Human, approval, `client: true` tool, and durable timer waits support up to `30 d` (`24 h` default for
+  human, approval, and client waits).
+- **Return and error shapes**: `wf.tool("ask_human", ...)` always resolves with a structured object:
+  `{ inputId, answered, answer?, approved?, declined?, expired?, message? }`. Tool approvals reject with `tool_denied`
+  on decline; `client: true` tools reject with `client_tool_declined`; timed-out async webhooks and dropped WebSocket
+  tools reject with `tool_timeout`; expired interactive waits reject with `input_expired`.
+- **Answering and notifications**: All waits appear on `record.waiting[]`; interactive waits also appear on
+  `workflowWaits[]` in `GET /v2/agents/:idOrKey/inputs` and Hosted MCP `list_inputs`. Respond to interactive waits via
   `POST /v2/agents/:idOrKey/inputs/:inputId` or Hosted MCP `answer_input` (`inputId` or `waitId`, plus `actor` when
-  started with one). Webhooks configured with `notify.webhook` receive `task.input_required` once per parked wait, and
-  resume checks re-validate caller scopes and runtime prelude compatibility (`workflow_runtime_incompatible`,
-  `workflow_auth_revoked`).
+  started with one). Webhooks configured with `notify.webhook` receive `task.input_required` once per interactive
+  parked wait, and resume checks re-validate caller scopes and runtime prelude compatibility
+  (`workflow_runtime_incompatible`, `workflow_auth_revoked`).
 
 ## From the agent: `run_workflow`, `get_workflow`, `stop_workflow`
 

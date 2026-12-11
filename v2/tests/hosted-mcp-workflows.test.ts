@@ -505,7 +505,7 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     });
     assert.equal(abortRes.status, 200);
     const wf = await waitFor("running workflow started", async () =>
-      (await peek(hostId)).workflows.find((w) => !beforeIds.has(w.id) && w.status === "running"));
+      (await peek(hostId)).workflows.find((w) => !beforeIds.has(w.id) && (w.status === "running" || w.status === "parked")));
     const reading = abortRes.text();
     const tAbort = Date.now();
     ac.abort();
@@ -513,7 +513,7 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.ok(Date.now() - tAbort < 2_000, `expected early abort, took ${Date.now() - tAbort} ms`);
     const taskId = `workflow:workflow-host:${wf.id}`;
     const still = await call("task_status", { taskId, waitSeconds: 0 });
-    assert.equal(still.json.status, "running", still.text);
+    assert.ok(still.json.status === "running" || still.json.status === "parked", still.text);
     await call("task_cancel", { taskId });
   });
 

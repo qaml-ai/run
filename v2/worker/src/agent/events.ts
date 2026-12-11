@@ -11,6 +11,8 @@ import { cmaSessionIdOfKey, cmaSessionRunEvents } from "../compat/anthropic/webh
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist } from "./delegation.ts";
 import { enqueueAppWebhook, enqueueCmaWebhooksInTx, kickDeliveryAlarmAndDrain, noteChannelProgress, queueChannelRunEvent, queueRunTaskNotify } from "./delivery.ts";
 import { ensureWatchingActiveRun, logRunLifecycle, runActor } from "./runs.ts";
+import { deliverWorkflowWebhookCallback, deliverWorkflowWsToolResult, failWorkflowWsToolsOfSocket } from "./workflow-class-a.ts";
+import { launchWorkflowWakeFromWait } from "./workflows.ts";
 
 /** The hibernatable-socket tag of compatibility-API streams that take `notice` frames (`notifyCompatWatchers`). */
 export const COMPAT_WATCH_TAG = "compat-watch";
@@ -333,6 +335,16 @@ export function findSocketForTool(t: Agent, toolName: string): WebSocket | null 
   return null;
 }
 
+export function findSocketIdForTool(t: Agent, toolName: string): string | null {
+  const ws = findSocketForTool(t, toolName);
+  if (!ws) return null;
+  try {
+    return (ws.deserializeAttachment() as WsAttachment | null)?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Sends a tool call to the client socket that registered the tool. `onSocket` runs before the frame goes out, so
  * the park that waits for the answer is already on record when a fast client replies. Nothing waits in memory:
@@ -374,7 +386,10 @@ export async function deliverToolCallback(t: Agent, msg: {
         )
         .toArray()[0]
     : undefined;
-  if (!row) return "closed";
+  if (!row) {
+    const wfOutcome = await deliverWorkflowWebhookCallback(t, msg, launchWorkflowWakeFromWait);
+    return wfOutcome ?? "closed";
+  }
   if (row.until_at < 0) return "duplicate"; // the call already took its result
   if (row.run_id !== msg.runId) return "rejected";
   const answer = boundedToolAnswer(msg.ok ? { result: msg.result } : { error: msg.error ?? "The tool reported a failure" }, Date.now());
@@ -398,28 +413,30 @@ export async function deliverClientToolAnswers(t: Agent, rows: Array<{ task_id: 
   }
 }
 
-export function failParkedToolCallsOfSocket(t: Agent, ws: WebSocket, reason: string): Promise<void> {
-  if (!parkedWaitsExist(t)) return Promise.resolve();
+export async function failParkedToolCallsOfSocket(t: Agent, ws: WebSocket, reason: string): Promise<void> {
   let id: string | undefined;
   try {
     id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
   } catch {
     // the attachment of a closed socket is not always readable
   }
-  if (!id) return Promise.resolve();
-  const rows = t.ctx.storage.sql
-    .exec<{ task_id: number; call_id: string; detail: string | null }>(
-      `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id IS NOT NULL AND until_at > 0`,
-    )
-    .toArray()
-    .filter((row) => {
-      try {
-        return (JSON.parse(row.detail ?? "{}") as { socket?: string }).socket === id;
-      } catch {
-        return false;
-      }
-    });
-  return deliverClientToolAnswers(t, rows, () => ({ ok: false, error: reason, at: Date.now() }));
+  if (!id) return;
+  if (parkedWaitsExist(t)) {
+    const rows = t.ctx.storage.sql
+      .exec<{ task_id: number; call_id: string; detail: string | null }>(
+        `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id IS NOT NULL AND until_at > 0`,
+      )
+      .toArray()
+      .filter((row) => {
+        try {
+          return (JSON.parse(row.detail ?? "{}") as { socket?: string }).socket === id;
+        } catch {
+          return false;
+        }
+      });
+    await deliverClientToolAnswers(t, rows, () => ({ ok: false, error: reason, at: Date.now() }));
+  }
+  await failWorkflowWsToolsOfSocket(t, id, reason, launchWorkflowWakeFromWait);
 }
 
 export async function webSocketMessage(t: Agent, ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -466,6 +483,13 @@ export async function webSocketMessage(t: Agent, ws: WebSocket, message: string 
           .toArray()[0]
       : undefined;
     if (!row) {
+      const answer = boundedToolAnswer(
+        { result: parsed.result, error: parsed.error },
+        Date.now(),
+      );
+      if (await deliverWorkflowWsToolResult(t, ws, callId, answer, launchWorkflowWakeFromWait)) {
+        return;
+      }
       // The call timed out or was cancelled (or never existed): there is nothing parked to answer.
       console.warn({ message: "WebSocket tool result without a parked call", callId });
       return;

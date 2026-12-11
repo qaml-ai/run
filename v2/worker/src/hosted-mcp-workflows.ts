@@ -27,6 +27,7 @@ import {
 } from "./workflow-routes.ts";
 import { WF_MAX_CHILDREN_HARD } from "./swarm/workflow-step.ts";
 import type { WorkflowRecord } from "./workflows.ts";
+import { hasInteractiveWait } from "./lib/codemode-park-policy.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;
 
@@ -57,7 +58,12 @@ function boundWorkflowReply(view: Record<string, unknown>): Record<string, unkno
 
 /** The core's answer, bounded, with MCP's next step while it runs (REST's idle hint, plus task_cancel). */
 function mcpView(record: WorkflowRecord, view: Record<string, unknown>, waitedMs = 0): Record<string, unknown> {
-  if (record.status === "running") return boundWorkflowReply({ ...view, nextPollSeconds: waitedMs > 0 ? 0 : 5, hint: RUNNING_HINT });
+  if (record.status === "running" || (record.status === "parked" && !hasInteractiveWait(record.waiting))) {
+    return boundWorkflowReply({ ...view, nextPollSeconds: waitedMs > 0 ? 0 : 5, hint: RUNNING_HINT });
+  }
+  if (record.status === "parked") {
+    return boundWorkflowReply({ ...view, hint: "Waiting for input; call list_inputs and answer_input (or task_cancel)." });
+  }
   return boundWorkflowReply(record.status === "idle" ? { ...view, hint: `${view.hint} Or task_cancel.` } : view);
 }
 
@@ -95,7 +101,7 @@ export async function waitWorkflowSliced(
       if (err instanceof DeadlineError) continue;
       throw err;
     }
-    if (last.status !== "running") break;
+    if (last.status !== "running" && !(last.status === "parked" && !hasInteractiveWait(last.waiting))) break;
     if (extra && !extra.signal.aborted) sendProgress(extra, ++beats, "running");
   }
   return last;

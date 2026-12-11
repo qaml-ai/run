@@ -38,6 +38,7 @@ import { mcpCredentialOf, recordMcpAnswer, type McpCredential } from "./funnel-a
 import { randomId, sha256Hex } from "./crypto.ts";
 import { redactDefinition } from "./lib/redact.ts";
 import { boundFilesChanged } from "./lib/files-changed.ts";
+import { hasInteractiveWait, isInteractiveWorkflowWait } from "./lib/codemode-park-policy.ts";
 import { DeadlineError, readStreamBounded, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
 import { listV2ModelsPage, MODELS_PAGE_DEFAULT, MODELS_PAGE_MAX } from "./models.ts";
 import {
@@ -1463,13 +1464,14 @@ export function createTenantMcpServer(
   registerAgent("list_inputs", "List pending inputs",
     "List pending approvals and human questions waiting for an answer on an agent (both paused runs and parked background workflows via workflowWaits[]).",
     {}, readAnn, async (_args, { entry, stub }) => {
-      const [runs, workflowWaits] = await Promise.all([
+      const [runs, rawWorkflowWaits] = await Promise.all([
         stub.getRunsWithPendingInputs(),
-        stub.getWorkflowWaits({ status: "waiting" }).catch((err) => {
+        stub.getWorkflowWaits({ status: "waiting", interactiveOnly: true }).catch((err) => {
           if (isMissingRpcMethod(err, "getWorkflowWaits")) return [];
           throw err;
         }),
       ]);
+      const workflowWaits = rawWorkflowWaits.filter(isInteractiveWorkflowWait);
       const inputs = runs.flatMap((r) => (r.inputs ?? []).filter((inp) => inp.status === "pending").map((inp) => ({ ...inp, runId: r.id })));
       return { agentId: entry.id, agentKey: entry.key, inputs, workflowWaits, runs: runs.map((r) => summarizeRun(entry, r)) };
     }, "agent:read");
@@ -1525,7 +1527,7 @@ export function createTenantMcpServer(
           throw waitErr;
         }
         let workflow = waitRes.workflow;
-        if (followMs > 0 && workflow.status === "running") {
+        if (followMs > 0 && (workflow.status === "running" || (workflow.status === "parked" && !hasInteractiveWait(workflow.waiting)))) {
           workflow = await stub.waitWorkflow(waitRes.workflowId, Math.min(followMs, MAX_WAIT_SECONDS * 1000)).catch(() => workflow);
         }
         return {
@@ -1533,9 +1535,11 @@ export function createTenantMcpServer(
           agentKey: entry.key,
           ...waitRes,
           workflow,
-          ...(workflow.status === "parked"
+          ...(workflow.status === "parked" && hasInteractiveWait(workflow.waiting)
             ? { hint: "The workflow parked on another wait; call list_inputs and answer_input with the next waitId." }
-            : {}),
+            : workflow.status === "parked"
+              ? { hint: "The workflow is waiting on a timer, webhook callback, or connected tool call." }
+              : {}),
         };
       }
     }, "agent:input");

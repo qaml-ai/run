@@ -147,6 +147,7 @@ export interface McpServerConfig {
   auth?: { type: "runtime" };
   audience?: string;
   allowTools?: string[];
+  mutatingTools?: string[];
   deferred?: boolean;
 }
 
@@ -162,6 +163,10 @@ export interface ToolDefinition {
   async?: boolean;
   /** How long to wait for the callback, in milliseconds (default one hour, 1 second to 24 hours). */
   callbackTimeoutMs?: number;
+  /** The caller runs the tool via `inputs` (or a connected WebSocket client). */
+  client?: boolean;
+  /** Owner-asserted mutating marker for `wf.tool` so mid-call crashes fail closed rather than retrying. */
+  mutating?: boolean;
 }
 export interface LocalTool<TArgs = Record<string, unknown>, TResult = unknown> extends Omit<ToolDefinition, "url"> {
   execute: (args: TArgs) => TResult | Promise<TResult>;

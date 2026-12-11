@@ -4,7 +4,11 @@ import {
   type CodemodeTool,
 } from "@earendil-works/pi-codemode/portable";
 import { sha256Hex } from "./crypto.ts";
-import type { WorkflowWaitKind } from "./lib/codemode-park-policy.ts";
+import {
+  shouldParkSleep,
+  WF_SLEEP_PARK_MAX_MS,
+  type WorkflowWaitKind,
+} from "./lib/codemode-park-policy.ts";
 import { SWARM_DEFAULT_CONCURRENCY, SWARM_MAX_CONCURRENCY } from "./swarm/types.ts";
 import { extractApiError, type Env } from "./types.ts";
 
@@ -17,6 +21,8 @@ export interface WorkflowStepMeta {
   idempotencyKey: string;
   /** Existing waiting row id in `workflow_waits` when reattaching an in-flight interactive step. */
   existingWaitId?: string;
+  /** Kind of an un-waited `WorkflowInflightEnvelope` left in `step_cache` after a crash. */
+  inflightKind?: string;
 }
 
 export interface WorkflowPhaseSpec {
@@ -58,6 +64,13 @@ export interface WorkflowHostCallbacks {
     signal?: AbortSignal,
     meta?: WorkflowStepMeta,
     resumeTool?: WorkflowResumeToolEnvelope,
+    opts?: Record<string, unknown>,
+  ): Promise<unknown>;
+  runSleepStep?(
+    requestedMs: number,
+    maxMs: number,
+    signal: AbortSignal | undefined,
+    meta: WorkflowStepMeta,
   ): Promise<unknown>;
   runOtherAgentStep?(req: {
     scope: string;
@@ -208,6 +221,24 @@ export const WF_STEP_ENVELOPE_KEY = "__camelrun_wf_step_v1__";
 export const WF_INFLIGHT_ENVELOPE_KEY = "__camelrun_wf_inflight_v1__";
 export const WF_ERROR_ENVELOPE_KEY = "__camelrun_wf_error_v1__";
 export const WF_RESUME_TOOL_ENVELOPE_KEY = "__camelrun_wf_resume_tool_v1__";
+export const WF_COMMITTED_STEP_KEY: unique symbol = Symbol("camelrun.wf.committed");
+
+export interface WorkflowCommittedStepResult {
+  [WF_COMMITTED_STEP_KEY]: true;
+  value: unknown;
+}
+
+export function wrapCommittedStepResult(value: unknown): WorkflowCommittedStepResult {
+  return { [WF_COMMITTED_STEP_KEY]: true, value };
+}
+
+export function isCommittedStepResult(value: unknown): value is WorkflowCommittedStepResult {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<PropertyKey, unknown>)[WF_COMMITTED_STEP_KEY] === true
+  );
+}
 
 export interface WorkflowStepEnvelope {
   [WF_STEP_ENVELOPE_KEY]: true;
@@ -456,11 +487,13 @@ const __makeWfRaw = (boundScope) => ({
     const [stepKey] = __splitStepKey(opts);
     return __wfHostCall("wf:commit", { scopePrefix: __resolveScope(boundScope, "commit"), message: String(message), stepKey });
   },
-  sleep: (ms = 0) =>
-    __wfHostCall("wf:sleep", { scopePrefix: __resolveScope(boundScope, "sleep"), ms: Number(ms) || 0 }),
-  tool: (name, args = {}, opts = {}) => {
+  sleep: (ms = 0, opts = {}) => {
     const [stepKey] = __splitStepKey(opts);
-    return __wfHostCall("wf:tool", { scopePrefix: __resolveScope(boundScope, "tool"), name: String(name), args, stepKey });
+    return __wfHostCall("wf:sleep", { scopePrefix: __resolveScope(boundScope, "sleep"), ms: Number(ms) || 0, stepKey });
+  },
+  tool: (name, args = {}, opts = {}) => {
+    const [stepKey, rest] = __splitStepKey(opts);
+    return __wfHostCall("wf:tool", { scopePrefix: __resolveScope(boundScope, "tool"), name: String(name), args, opts: rest, stepKey });
   },
   step: async (name, fn) => {
     const ownerScope = __resolveScope(boundScope, "step");
@@ -880,19 +913,78 @@ export async function executeAgentWorkflow(
       }
 
       if (op === "wf:sleep") {
-        // One call waits at most WF_SLEEP_MAX_MS; the script's own time (WF_SCRIPT_MAX_MS) bounds the total. The result
-        // says how long it really waited, and `requestedMs` when that was more than the maximum.
         const requested = Math.max(0, Number(payload.ms ?? 0) || 0);
-        const ms = Math.min(sandboxConfig.sleepMaxMs ?? WF_SLEEP_MAX_MS, requested);
-        return runCached(scopePrefix, "sleep", { ms }, () =>
-          trackStep(async () => {
-            const started = Date.now();
-            if (ms > 0) {
-              await new Promise((r) => setTimeout(r, ms));
+        if (callbacks.runSleepStep) {
+          const parkMaxMs = sandboxConfig.sleepMaxMs ?? WF_SLEEP_PARK_MAX_MS;
+          const ms = Math.min(parkMaxMs, requested);
+          if (shouldParkSleep(ms)) {
+            const { stepKey, idempotencyKey } = await computeStepKey(
+              scopePrefix,
+              "sleep",
+              { ms },
+              payload.stepKey,
+            );
+            const cached = callbacks.getCachedStep(scope, stepKey);
+            let existingWaitId: string | undefined;
+            if (cached !== undefined) {
+              if (isWorkflowStepEnvelope(cached)) {
+                cachedSteps++;
+                return cached.value;
+              }
+              if (isWorkflowErrorEnvelope(cached)) {
+                cachedSteps++;
+                structuredHostError = { code: cached.code, message: cached.message };
+                throw new Error(cached.message);
+              }
+              if (isWorkflowInflightEnvelope(cached)) {
+                if (typeof cached.waitId === "string" && cached.waitId) {
+                  existingWaitId = cached.waitId;
+                }
+              } else {
+                cachedSteps++;
+                return cached;
+              }
             }
-            const sleptMs = Date.now() - started;
-            return requested > ms ? { sleptMs, requestedMs: requested } : { sleptMs };
-          }),
+            let fresh: unknown;
+            try {
+              fresh = await clock.step(() =>
+                callbacks.runSleepStep!(
+                  requested,
+                  parkMaxMs,
+                  deadline.signal,
+                  { scope, stepKey, idempotencyKey, ...(existingWaitId ? { existingWaitId } : {}) },
+                ),
+              );
+            } catch (err) {
+              const api = extractApiError(err);
+              if (api) structuredHostError = { code: api.code, message: api.message };
+              throw err;
+            }
+            checkEpoch();
+            const unwrapped = isCommittedStepResult(fresh) ? fresh.value : fresh;
+            if (!isCommittedStepResult(fresh)) {
+              callbacks.putCachedStep(scope, stepKey, wrapWorkflowStepValue(unwrapped));
+            }
+            stepsExecuted++;
+            return unwrapped;
+          }
+        }
+        // Short sleeps (<= 2 s, or when durable sleep parking is unavailable) wait inline and count against ScriptClock.
+        const ms = Math.min(sandboxConfig.sleepMaxMs ?? WF_SLEEP_MAX_MS, requested);
+        return runCached(
+          scopePrefix,
+          "sleep",
+          { ms },
+          () =>
+            trackStep(async () => {
+              const started = Date.now();
+              if (ms > 0) {
+                await new Promise((r) => setTimeout(r, ms));
+              }
+              const sleptMs = Date.now() - started;
+              return requested > ms ? { sleptMs, requestedMs: requested } : { sleptMs };
+            }),
+          payload.stepKey,
         );
       }
 
@@ -902,6 +994,10 @@ export async function executeAgentWorkflow(
           payload.args && typeof payload.args === "object"
             ? (payload.args as Record<string, unknown>)
             : {};
+        const opts =
+          payload.opts && typeof payload.opts === "object" && !Array.isArray(payload.opts)
+            ? (payload.opts as Record<string, unknown>)
+            : undefined;
         const { stepKey, idempotencyKey } = await computeStepKey(
           scopePrefix,
           `tool:${name}`,
@@ -911,6 +1007,7 @@ export async function executeAgentWorkflow(
         const cached = callbacks.getCachedStep(scope, stepKey);
         let resumeTool: WorkflowResumeToolEnvelope | undefined;
         let existingWaitId: string | undefined;
+        let inflightKind: string | undefined;
         if (cached !== undefined) {
           if (isWorkflowStepEnvelope(cached)) {
             cachedSteps++;
@@ -927,6 +1024,9 @@ export async function executeAgentWorkflow(
             if (typeof cached.waitId === "string" && cached.waitId) {
               existingWaitId = cached.waitId;
             }
+            if (typeof cached.kind === "string" && cached.kind) {
+              inflightKind = cached.kind;
+            }
           } else {
             cachedSteps++;
             return cached;
@@ -939,8 +1039,15 @@ export async function executeAgentWorkflow(
               name,
               args,
               deadline.signal,
-              { scope, stepKey, idempotencyKey, ...(existingWaitId ? { existingWaitId } : {}) },
+              {
+                scope,
+                stepKey,
+                idempotencyKey,
+                ...(existingWaitId ? { existingWaitId } : {}),
+                ...(inflightKind ? { inflightKind } : {}),
+              },
               resumeTool,
+              opts,
             ),
           );
         } catch (err) {
@@ -949,9 +1056,12 @@ export async function executeAgentWorkflow(
           throw err;
         }
         checkEpoch();
-        callbacks.putCachedStep(scope, stepKey, wrapWorkflowStepValue(fresh));
+        const unwrapped = isCommittedStepResult(fresh) ? fresh.value : fresh;
+        if (!isCommittedStepResult(fresh)) {
+          callbacks.putCachedStep(scope, stepKey, wrapWorkflowStepValue(unwrapped));
+        }
         stepsExecuted++;
-        return fresh;
+        return unwrapped;
       }
 
       if (op === "wf:parallel_begin") {

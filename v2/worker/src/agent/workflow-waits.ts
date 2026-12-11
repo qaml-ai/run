@@ -5,6 +5,7 @@
 import type { Agent } from "./context.ts";
 import { nextBoundary } from "../lib/alarm-jobs.ts";
 import {
+  isInteractiveWaitKind,
   WF_MAX_PARKS,
   WF_MAX_PARKED_PER_AGENT,
   WF_PRELOAD_INLINE_MAX_BYTES,
@@ -59,9 +60,21 @@ export {
 };
 
 export interface WorkflowWaitMeta {
-  source: "ask_human" | "approval" | "signed_mcp";
+  source:
+    | "ask_human"
+    | "approval"
+    | "signed_mcp"
+    | "client_tool"
+    | "ws_tool"
+    | "webhook_callback"
+    | "timer";
   mcpCheckpoint?: Record<string, unknown>;
   mcpInput?: Record<string, unknown>;
+  socket?: string;
+  tool?: string;
+  startedAt?: number;
+  durationMs?: number;
+  requestedMs?: number;
 }
 
 export type WorkflowWaitRow = {
@@ -147,6 +160,7 @@ export interface BoundedStepCache {
   put(s: string, k: string, v: unknown): void;
   del(s: string, k: string): void;
   noteExternalWrite(k: string, rawJson: string): void;
+  noteExternalDelete?(k: string): void;
   preloadedInlineCount(): number;
   knownKeyCount(): number;
 }
@@ -199,6 +213,15 @@ export function createBoundedStepCache(t: Agent, scope: string): BoundedStepCach
     }
   };
 
+  const deleteMemory = (k: string) => {
+    knownKeys.delete(k);
+    const old = inlineValues.get(k);
+    if (old !== undefined) {
+      preloadedBytes -= utf8Encoder.encode(old).byteLength;
+      inlineValues.delete(k);
+    }
+  };
+
   return {
     get(s, k) {
       if (s === scope) {
@@ -233,17 +256,13 @@ export function createBoundedStepCache(t: Agent, scope: string): BoundedStepCach
     },
     del(s, k) {
       t.ctx.storage.sql.exec(`DELETE FROM step_cache WHERE scope = ?1 AND step_key = ?2`, s, k);
-      if (s === scope) {
-        knownKeys.delete(k);
-        const old = inlineValues.get(k);
-        if (old !== undefined) {
-          preloadedBytes -= utf8Encoder.encode(old).byteLength;
-          inlineValues.delete(k);
-        }
-      }
+      if (s === scope) deleteMemory(k);
     },
     noteExternalWrite(k, rawJson) {
       updateMemory(k, rawJson);
+    },
+    noteExternalDelete(k) {
+      deleteMemory(k);
     },
     preloadedInlineCount() {
       return inlineValues.size;
@@ -383,13 +402,20 @@ function parseJsonObject(raw: string | null | undefined): Record<string, unknown
   }
 }
 
-function parseWaitMeta(raw: string | null | undefined): WorkflowWaitMeta | undefined {
+const WAIT_META_SOURCES = new Set<string>([
+  "ask_human",
+  "approval",
+  "signed_mcp",
+  "client_tool",
+  "ws_tool",
+  "webhook_callback",
+  "timer",
+]);
+
+export function parseWaitMeta(raw: string | null | undefined): WorkflowWaitMeta | undefined {
   const obj = parseJsonObject(raw);
-  if (!obj) return undefined;
-  if (obj.source === "ask_human" || obj.source === "approval" || obj.source === "signed_mcp") {
-    return obj as unknown as WorkflowWaitMeta;
-  }
-  return undefined;
+  if (!obj || typeof obj.source !== "string" || !WAIT_META_SOURCES.has(obj.source)) return undefined;
+  return obj as unknown as WorkflowWaitMeta;
 }
 
 export function readWorkflowWait(t: Agent, waitId: string): WorkflowWaitRow | null {
@@ -461,9 +487,45 @@ export function listWaitingSummariesTx(t: Agent, workflowId: string): WorkflowWa
   return rows.map(toWaitSummary);
 }
 
+export function hasInteractiveWaitingRowTx(t: Agent, workflowId: string): boolean {
+  return (
+    t.ctx.storage.sql
+      .exec(
+        `SELECT 1 FROM workflow_waits
+          WHERE workflow_id = ?1
+            AND status = 'waiting'
+            AND kind IN ('human', 'approval', 'client_tool')
+            AND COALESCE(json_extract(meta_json, '$.source'), '') != 'ws_tool'
+          LIMIT 1`,
+        workflowId,
+      )
+      .toArray().length > 0
+  );
+}
+
+export function hasDueWaitingRowTx(t: Agent, workflowId: string, now = Date.now()): boolean {
+  return (
+    t.ctx.storage.sql
+      .exec(
+        `SELECT 1 FROM workflow_waits
+          WHERE workflow_id = ?1
+            AND status = 'waiting'
+            AND expires_at <= ?2
+          LIMIT 1`,
+        workflowId,
+        now,
+      )
+      .toArray().length > 0
+  );
+}
+
 export function getWorkflowWaits(
   t: Agent,
-  opts?: { workflowId?: string; status?: "waiting" | "resolved" | "expired" | "cancelled" },
+  opts?: {
+    workflowId?: string;
+    status?: "waiting" | "resolved" | "expired" | "cancelled";
+    interactiveOnly?: boolean;
+  },
 ): WorkflowWaitRecord[] {
   t.ensureSql();
   const status = opts?.status ?? "waiting";
@@ -481,7 +543,10 @@ export function getWorkflowWaits(
           status,
         )
         .toArray();
-  return rows.map(toWaitRecord);
+  const filtered = opts?.interactiveOnly
+    ? rows.filter((row) => isInteractiveWaitKind(row.kind) && parseWaitMeta(row.meta_json)?.source !== "ws_tool")
+    : rows;
+  return filtered.map(toWaitRecord);
 }
 
 export function cancelOpenWorkflowWaitsTx(t: Agent, workflowId: string, now = Date.now()): number {
@@ -689,8 +754,10 @@ export function parkWorkflowTx(
              ON CONFLICT(scope, step_key) DO UPDATE SET
                result_json = excluded.result_json,
                created_at = excluded.created_at
-             WHERE json_extract(step_cache.result_json, '$.__camelrun_wf_resume_tool_v1__') = 1
-               AND json_extract(step_cache.result_json, '$.waitId') = ?5`,
+             WHERE (json_extract(step_cache.result_json, '$.__camelrun_wf_resume_tool_v1__') = 1
+                    AND json_extract(step_cache.result_json, '$.waitId') = ?5)
+                OR (json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1
+                    AND json_extract(step_cache.result_json, '$.waitId') IS NULL)`,
           attempt.scope,
           w.stepKey,
           inflightJson,
@@ -701,7 +768,11 @@ export function parkWorkflowTx(
         t.ctx.storage.sql.exec(
           `INSERT INTO step_cache (scope, step_key, result_json, created_at)
              VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(scope, step_key) DO NOTHING`,
+             ON CONFLICT(scope, step_key) DO UPDATE SET
+               result_json = excluded.result_json,
+               created_at = excluded.created_at
+             WHERE json_extract(step_cache.result_json, '$.__camelrun_wf_inflight_v1__') = 1
+               AND json_extract(step_cache.result_json, '$.waitId') IS NULL`,
           attempt.scope,
           w.stepKey,
           inflightJson,
@@ -875,6 +946,30 @@ function settleWorkflowWaitTx(
     };
   }
 
+  if (
+    wf.status === "running" &&
+    !liveAttempt &&
+    !t.activeWorkflows.has(wf.id) &&
+    wf.code !== null &&
+    shouldWakeWorkflowWaveTx(t, wf.id)
+  ) {
+    const claimed = t.ctx.storage.sql.exec(
+      `UPDATE workflow_runs
+          SET attempt_epoch = COALESCE(attempt_epoch, 1) + 1
+        WHERE id = ?1 AND status = 'running'`,
+      wf.id,
+    );
+    if (claimed.rowsWritten > 0) {
+      ensureWorkflowActiveJobSync(t, now);
+      return {
+        status: "delivered",
+        transitioned: true,
+        workflowId: row.workflow_id,
+        wakeWorkflowId: wf.id,
+      };
+    }
+  }
+
   if (wf.status === "parked" && wf.code !== null) {
     if (!shouldWakeWorkflowWaveTx(t, wf.id)) {
       return {
@@ -945,6 +1040,21 @@ export async function resolveWorkflowWait(
   };
 }
 
+export function buildTimerResolvedOutcome(row: WorkflowWaitRow, now = Date.now()): WaitOutcome {
+  const meta = parseWaitMeta(row.meta_json);
+  const startedAt = typeof meta?.startedAt === "number" ? meta.startedAt : row.created_at;
+  const durationMs =
+    typeof meta?.durationMs === "number" ? meta.durationMs : Math.max(0, row.expires_at - startedAt);
+  const sleptMs = Math.max(durationMs, Math.max(0, now - startedAt));
+  return {
+    kind: "value",
+    value:
+      typeof meta?.requestedMs === "number" && meta.requestedMs > durationMs
+        ? { sleptMs, requestedMs: meta.requestedMs }
+        : { sleptMs },
+  };
+}
+
 export function buildExpiredWaitOutcome(row: WorkflowWaitRow): WaitOutcome {
   const meta = parseWaitMeta(row.meta_json);
   if (meta?.source === "ask_human" || (!meta && row.kind === "human")) {
@@ -955,6 +1065,27 @@ export function buildExpiredWaitOutcome(row: WorkflowWaitRow): WaitOutcome {
         answered: false,
         expired: true,
       },
+    };
+  }
+  if (row.kind === "webhook_callback") {
+    return {
+      kind: "error",
+      code: "tool_timeout",
+      message: `Timed out waiting for the callback of webhook tool '${row.tool_name ?? "tool"}' (${row.wait_id})`,
+    };
+  }
+  if (row.kind === "client_tool") {
+    if (meta?.source === "ws_tool") {
+      return {
+        kind: "error",
+        code: "tool_timeout",
+        message: `WebSocket client tool '${row.tool_name ?? "tool"}' (${row.wait_id}) timed out before returning a result`,
+      };
+    }
+    return {
+      kind: "error",
+      code: "input_expired",
+      message: `Client tool '${row.tool_name ?? "tool"}' (${row.wait_id}) expired before the client returned a result`,
     };
   }
   return {
@@ -1014,8 +1145,8 @@ export async function expireDueWorkflowWaits(
   if (t.destroying || !t.sqlReady) return 0;
   const now = Date.now();
   const due = t.ctx.storage.sql
-    .exec<{ wait_id: string }>(
-      `SELECT wait_id FROM workflow_waits WHERE status = 'waiting' AND expires_at <= ?1 ORDER BY expires_at ASC, rowid ASC`,
+    .exec<{ wait_id: string; kind: WorkflowWaitKind }>(
+      `SELECT wait_id, kind FROM workflow_waits WHERE status = 'waiting' AND expires_at <= ?1 ORDER BY expires_at ASC, rowid ASC`,
       now,
     )
     .toArray();
@@ -1031,6 +1162,21 @@ export async function expireDueWorkflowWaits(
 
   inTransaction(t, () => {
     for (const row of due) {
+      if (row.kind === "timer") {
+        const res = settleWorkflowWaitTx(
+          t,
+          row.wait_id,
+          "resolved",
+          (waitRow) => buildTimerResolvedOutcome(waitRow, now),
+          now,
+          { deferExpiryAlarm: true },
+        );
+        if (!res.transitioned) continue;
+        expiredCount++;
+        if (res.wakeWorkflowId) wakeIds.add(res.wakeWorkflowId);
+        if (res.liveTarget) liveTargets.push({ waitId: row.wait_id, target: res.liveTarget });
+        continue;
+      }
       const res = expireWorkflowWaitTx(t, row.wait_id, now, true);
       if (!res.expired) continue;
       expiredCount++;
@@ -1104,6 +1250,14 @@ export async function respondToWorkflowWaitImpl(
 
   checkWaitActor(row, body, trustedResponder, onBehalfOf);
 
+  const meta = parseWaitMeta(row.meta_json);
+  if (row.kind === "timer" || row.kind === "webhook_callback" || meta?.source === "ws_tool") {
+    throw apiError(
+      "workflow_wait_not_interactive",
+      `Workflow wait '${waitId}' (${row.kind}) cannot be answered manually`,
+    );
+  }
+
   if (body?.approved !== undefined && typeof body.approved !== "boolean") {
     throw new ApiError(400, "invalid_approval", "The approval decision must be a boolean");
   }
@@ -1144,8 +1298,9 @@ export async function respondToWorkflowWaitImpl(
     throw new ApiError(410, "input_expired", `Workflow wait '${waitId}' has expired`);
   }
 
-  const meta = parseWaitMeta(row.meta_json);
-  const source = meta?.source ?? (row.kind === "approval" ? "approval" : "ask_human");
+  const source =
+    meta?.source ??
+    (row.kind === "approval" ? "approval" : row.kind === "client_tool" ? "client_tool" : "ask_human");
 
   if (row.kind === "approval" && body?.approved === undefined) {
     throw new ApiError(400, "invalid_approval", "Approve or decline the tool explicitly");
@@ -1213,6 +1368,43 @@ export async function respondToWorkflowWaitImpl(
         code: "tool_denied",
         message: reason ? `Tool '${toolLabel}' was denied by human: ${reason}` : `Tool '${toolLabel}' was denied by human`,
       };
+    }
+  } else if (source === "client_tool") {
+    const toolLabel = row.tool_name ?? "tool";
+    if (!approved) {
+      outcome = {
+        kind: "error",
+        code: "client_tool_declined",
+        message: reason
+          ? `Client tool '${toolLabel}' was declined by the client: ${reason}`
+          : `Client tool '${toolLabel}' was declined by the client`,
+      };
+    } else {
+      const answer = body?.answer;
+      const isError = Boolean(
+        answer && typeof answer === "object" && (answer as { is_error?: unknown }).is_error === true,
+      );
+      if (isError) {
+        const errObj = answer as { error?: unknown; content?: unknown };
+        const errText =
+          errObj.content === undefined && typeof errObj.error === "string"
+            ? errObj.error || `Client tool '${toolLabel}' failed.`
+            : typeof errObj.error === "string"
+              ? errObj.error
+              : typeof errObj.content === "string"
+                ? errObj.content
+                : JSON.stringify(answer);
+        outcome = {
+          kind: "error",
+          code: "workflow_failed",
+          message: errText,
+        };
+      } else {
+        outcome = {
+          kind: "value",
+          value: answer ?? null,
+        };
+      }
     }
   } else {
     // signed_mcp elicitation or approval

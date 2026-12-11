@@ -20,6 +20,8 @@ export function toWireToolDefinition(tool: ToolDefinition | LocalTool<any, any>)
   if (tool.deferred !== undefined) def.deferred = tool.deferred;
   if ("async" in tool && tool.async !== undefined) def.async = tool.async;
   if ("callbackTimeoutMs" in tool && tool.callbackTimeoutMs !== undefined) def.callbackTimeoutMs = tool.callbackTimeoutMs;
+  if ("client" in tool && tool.client !== undefined) def.client = tool.client;
+  if ("mutating" in tool && tool.mutating !== undefined) def.mutating = tool.mutating;
   return def;
 }
 
