@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
-import { startTestWorker } from "./helpers/test-worker.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 /**
  * `sandbox.idleTimeoutSeconds` on the native API (Cloudflare backend, local daemon): validated against the bounds for
@@ -21,21 +21,6 @@ const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-sandbox-idle-timeout-admin";
 const VAULT_SECRET = "test-sandbox-idle-timeout-vault-32b!!";
 const DAEMON_TOKEN = "test-idle-timeout-daemon-token-32-bytes!";
-
-async function waitForHealth(url: string, timeoutMs = 10_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  let lastErr: unknown;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return;
-    } catch (err) {
-      lastErr = err;
-    }
-    await new Promise((r) => setTimeout(r, 60));
-  }
-  throw new Error(`Timed out waiting for ${url}: ${String(lastErr)}`);
-}
 
 interface VmRowView {
   vmId: string;
@@ -99,7 +84,7 @@ describe("sandbox.idleTimeoutSeconds: native API and the VM's idle window", () =
       dev: { persist: join(tempDir, "wrangler-state"), server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
     workerUrl = (await worker.url).origin;
-    await waitForHealth(`${workerUrl}/healthz`);
+    await waitForWorkerHealth(workerUrl);
   });
 
   // Every step runs, each bounded, even when one fails or stalls (helpers/local-camelfs.ts).

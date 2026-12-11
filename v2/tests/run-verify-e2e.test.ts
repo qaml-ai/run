@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
-import { startTestWorker } from "./helpers/test-worker.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 /**
  * A run's `verify` step (lib/run-verify.ts, pi/engine-verify.ts) against the real Worker and a local camelfsd: after
@@ -22,21 +22,6 @@ const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-run-verify-admin";
 const VAULT_SECRET = "test-run-verify-vault-secret-32b!!";
 const DAEMON_TOKEN = "test-run-verify-daemon-token-32-bytes!";
-
-async function waitForHealth(url: string, timeoutMs = 10_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  let lastErr: unknown;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return;
-    } catch (err) {
-      lastErr = err;
-    }
-    await new Promise((r) => setTimeout(r, 60));
-  }
-  throw new Error(`Timed out waiting for ${url}: ${String(lastErr)}`);
-}
 
 describe("run verify step and Dockerfile translation (native API, local camelfsd)", () => {
   let tempDir: string;
@@ -90,7 +75,7 @@ describe("run verify step and Dockerfile translation (native API, local camelfsd
       dev: { persist: join(tempDir, "wrangler-state"), server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
     workerUrl = (await worker.url).origin;
-    await waitForHealth(`${workerUrl}/healthz`);
+    await waitForWorkerHealth(workerUrl);
   });
 
   // Every step runs, each bounded, even when one fails or stalls (helpers/local-camelfs.ts).

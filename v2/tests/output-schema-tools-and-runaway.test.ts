@@ -29,29 +29,12 @@ import {
 } from "../worker/src/pi/runaway-guard.ts";
 import { payloadHasTools } from "../worker/src/pi/structured-output.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
-import { startTestWorker } from "./helpers/test-worker.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-output-schema-runaway-admin";
 const VAULT_SECRET = "test-output-schema-runaway-vault-32b!";
 const DAEMON_TOKEN = "test-output-schema-runaway-daemon-32!";
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-async function waitForHealth(url: string, timeoutMs = 15_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  let lastErr: unknown;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return;
-    } catch (err) {
-      lastErr = err;
-    }
-    await sleep(60);
-  }
-  throw new Error(`Timed out waiting for ${url}: ${String(lastErr)}`);
-}
 
 interface CapturedRequest {
   model?: string;
@@ -318,7 +301,7 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
       },
     });
     workerUrl = (await worker.url).origin;
-    await waitForHealth(`${workerUrl}/healthz`);
+    await waitForWorkerHealth(workerUrl);
   });
 
   after(() =>

@@ -8,26 +8,15 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { unstable_startWorker } from "wrangler";
+import type { unstable_startWorker } from "wrangler";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-blob-upload";
 const MiB = 1024 * 1024;
-
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      srv.close((err) => (err ? reject(err) : resolve(typeof addr === "object" && addr ? addr.port : 0)));
-    });
-  });
-}
 
 const objectHash = (data: Uint8Array) => createHash("sha256").update(`blob ${data.byteLength}\0`).update(data).digest("hex");
 
@@ -79,13 +68,9 @@ describe("repo blob uploads on the Cloudflare camelFS backend", () => {
       workflows: [{ name: "blob-upload-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
       migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO"] }],
     }));
-    const port = await freePort();
-    worker = await unstable_startWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none" } });
-    base = `http://127.0.0.1:${port}`;
-    for (const deadline = Date.now() + 15_000; Date.now() < deadline;) {
-      try { if ((await fetch(`${base}/healthz`)).ok) break; } catch {}
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    worker = await startTestWorker({ config: configPath, dev: { persist: false, logLevel: "none", inspector: false } });
+    base = (await worker.url).origin;
+    await waitForWorkerHealth(base);
     const res = await fetch(`${base}/v2/tenants`, {
       method: "POST",
       headers: { "x-admin-key": ADMIN_SECRET, "content-type": "application/json" },

@@ -7,15 +7,15 @@
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { unstable_startWorker } from "wrangler";
+import type { unstable_startWorker } from "wrangler";
 import { runStateReader, type RunStateSource } from "../worker/src/compat/run-state-reader.ts";
 import type { RunStateRead } from "../worker/src/agent/runs.ts";
 import type { RunRecord } from "../worker/src/types.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-run-state-since";
 const run = (id: string, status = "completed", text = id) => ({ id, status, text }) as unknown as RunRecord;
@@ -59,17 +59,6 @@ test("a delta naming a run the reader does not hold is read again in full", asyn
   assert.deepEqual(calls, [undefined, "g:1", undefined]);
 });
 
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      srv.close((err) => (err ? reject(err) : resolve(typeof addr === "object" && addr ? addr.port : 0)));
-    });
-  });
-}
-
 describe("getRunState({ since }) in workerd", () => {
   let tempDir: string;
   let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
@@ -103,13 +92,9 @@ describe("getRunState({ since }) in workerd", () => {
       workflows: [{ name: "run-state-since-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
       migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }, { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] }],
     }));
-    const port = await freePort();
-    worker = await unstable_startWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none" } });
-    base = `http://127.0.0.1:${port}`;
-    for (const deadline = Date.now() + 15_000; Date.now() < deadline;) {
-      try { if ((await fetch(`${base}/healthz`)).ok) break; } catch {}
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    worker = await startTestWorker({ config: configPath, dev: { persist: false, logLevel: "none", inspector: false } });
+    base = (await worker.url).origin;
+    await waitForWorkerHealth(base);
     const res = await fetch(`${base}/v2/tenants`, {
       method: "POST",
       headers: { "x-admin-key": ADMIN_SECRET, "content-type": "application/json" },

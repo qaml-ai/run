@@ -8,27 +8,12 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
-import { startTestWorker } from "./helpers/test-worker.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-cf-camelfs-admin";
 const VAULT_SECRET = "test-cf-camelfs-vault-secret-32b!!";
 const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
-
-async function waitForHealth(url: string, timeoutMs = 10_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  let lastErr: unknown;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url, { headers: { "X-Camelfs-Daemon-Token": DAEMON_TOKEN } });
-      if (res.ok) return;
-    } catch (err) {
-      lastErr = err;
-    }
-    await new Promise((r) => setTimeout(r, 60));
-  }
-  throw new Error(`Timed out waiting for ${url}: ${String(lastErr)}`);
-}
 
 describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO <-> live FUSE containerd)", () => {
   let tempDir: string;
@@ -117,7 +102,7 @@ describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO
       },
     });
     workerUrl = (await worker.url).origin;
-    await waitForHealth(`${workerUrl}/healthz`);
+    await waitForWorkerHealth(workerUrl);
   });
 
   // Every step runs, each bounded, even when one fails or stalls (helpers/local-camelfs.ts).

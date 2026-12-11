@@ -12,7 +12,7 @@ import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { normalizeVmPrewarm, VM_PREWARM_MODES } from "../worker/src/lib/vm-prewarm.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
-import { startTestWorker } from "./helpers/test-worker.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const cfHooks = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -55,21 +55,6 @@ const VAULT_SECRET = "test-sandbox-prewarm-vault-32b!!";
 const DAEMON_TOKEN = "test-sandbox-prewarm-daemon-32b!";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-async function waitForHealth(url: string, timeoutMs = 15_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  let lastErr: unknown;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return;
-    } catch (err) {
-      lastErr = err;
-    }
-    await sleep(60);
-  }
-  throw new Error(`Timed out waiting for ${url}: ${String(lastErr)}`);
-}
 
 /**
  * A fake OpenAI-compatible provider that answers no model request until `parties` have arrived, so every run of a burst
@@ -402,7 +387,7 @@ describe("sandbox.prewarm & zero-VM workers (E2E with local camelfsd)", () => {
       dev: { persist: join(tempDir, "wrangler-state"), server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
     workerUrl = (await worker.url).origin;
-    await waitForHealth(`${workerUrl}/healthz`);
+    await waitForWorkerHealth(workerUrl);
   });
 
   after(() =>
