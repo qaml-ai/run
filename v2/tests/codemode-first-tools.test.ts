@@ -596,6 +596,35 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     }
   });
 
+  it("keeps codemode globals and prompt in sync across builtinTools updates", async () => {
+    for (const builtinTools of [undefined, ["camelrun.decide"], ["camelrun.extract"], [], null]) {
+      const agent = await putAgent("global-policy", {
+        model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "workflows"],
+        builtinTools: builtinTools && [...builtinTools, "run_workflow"], history: { enabled: false },
+      });
+      const before = modelBodies.length;
+      scriptedReplies.push(
+        [{ type: "tool_use", name: "codemode", input: { code: `
+          const host = typeof camelrun === "undefined" ? {} : camelrun;
+          const check = name => name in host ? typeof host[name] : "absent";
+          return "bridge=" + check("decide") + "|" + check("extract");
+        ` } }],
+        [{ type: "text", text: "Done" }],
+      );
+      assert.equal((await agent.run("Inspect the bridge")).status, "completed");
+      const request = modelBodies[before]!;
+      const prompt = systemTextOf(request);
+      const decide = !builtinTools || builtinTools.includes("camelrun.decide");
+      const extract = !builtinTools || builtinTools.includes("camelrun.extract");
+      assert.equal(prompt.includes("camelrun.decide"), decide, prompt);
+      assert.equal(prompt.includes("camelrun.extract"), extract, prompt);
+      assert.equal(prompt.includes("wf.decide"), decide);
+      const expected = [decide, extract].map(enabled => enabled ? "function" : "absent").join("|");
+      const messages = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+      assert.ok(messages.includes("bridge=" + expected), messages);
+    }
+  });
+
   it("advertises Clairic and returns its typed answer through the codemode sandbox", async () => {
     const agent = await putAgent("clairic", { model: "anthropic/claude-haiku-5-5", builtins: ["codemode"] });
     const before = modelBodies.length;

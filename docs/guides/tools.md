@@ -266,6 +266,11 @@ hours), the agent simply has no history tools yet; setting `history` explicitly 
 in the list is not registered: the model does not see it, and scripts and workflows cannot call it. Custom, MCP and
 skill tools, and `tool_search`, are not affected.
 
+Codemode exposes `camelrun.decide` and `camelrun.extract` by default. An agent or definition with a
+`builtinTools` allowlist gets only the helpers it lists. For example, `{"builtins":["codemode"],"builtinTools":["camelrun.extract"]}`
+keeps extraction and hides decisions, including `wf.decide`. Include any other built-in tools you need in the same list.
+Use `[]` to exclude both helpers and all other tools governed by the list, or `null` to clear it. Runs inherit this setting.
+
 ```json
 { "builtins": ["files", "bash"], "builtinTools": ["read", "list_files", "grep_files", "bash"] }
 ```

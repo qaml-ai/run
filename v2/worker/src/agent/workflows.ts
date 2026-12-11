@@ -1,5 +1,6 @@
 // AgentDO workflows.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import { builtinAllowed } from "../lib/agent-policy.ts";
 import type { Agent } from "./context.ts";
 import { randomId, sha256Hex } from "../crypto.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
@@ -366,7 +367,8 @@ export async function runWorkflow(t: Agent, body: RunWorkflowBody, insideActiveR
   // position, so other code under the same key would replay the wrong results (or attach to a workflow running
   // other code). Refused unless the code is the same.
   const codeHash = typeof body.code === "string" ? await sha256Hex(body.code) : undefined;
-  const preludeHash = await getWorkflowPreludeHash();
+  const preludeHash = builtinAllowed(t.requireConfig(), "camelrun.decide")
+    ? await getWorkflowPreludeHash() : await getPreDecisionPreludeHash();
   body = { ...body, ...(codeHash ? { codeHash } : {}), preludeHash };
   if (key) {
     const previous = t.ctx.storage.sql

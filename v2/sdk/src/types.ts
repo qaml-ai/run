@@ -226,6 +226,8 @@ export interface AgentConfig {
   mcpServers?: McpServerConfig[];
   toolIdentity?: { subject: string; context?: Record<string, unknown> };
   builtins?: BuiltinCategory[];
+  /** Allowlist including camelrun.decide and camelrun.extract. Null restores all enabled builtins. */
+  builtinTools?: string[] | null;
   skills?: string[];
   queue?: QueueConfig;
   repoId?: string | null;

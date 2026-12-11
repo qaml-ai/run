@@ -324,6 +324,10 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
       .reduce((sum, tool) => sum + JSON.stringify(tool).length, 0);
     assert.ok(modifiedChars <= 21_407, `modified tools/list entries grew beyond baseline 21407: ${modifiedChars}`);
 
+    for (const name of ["upsert_definition", "upsert_agent", "configure_agent", "start_agent"]) {
+      const field = tools.find(tool => tool.name === name)!.inputSchema.properties.builtinTools;
+      assert.match(field.description, /camelrun\.decide and camelrun\.extract/, name);
+    }
     const cfgProps = tools.find((tool) => tool.name === "configure_agent")!.inputSchema.properties;
     assert.ok(cfgProps.githubRepos && cfgProps.sandbox && cfgProps.network, "configure_agent has coding fields");
     assert.ok(cfgProps.expectedModel && cfgProps.expectedSpendLimitUsd, "configure_agent has CAS fields");
@@ -371,7 +375,7 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
       ifNoneMatch: "*",
       thinkingLevel: "high",
       toolIdentity: { subject: "mcp-def-subject", context: { org: "acme" } },
-      builtinTools: ["bash", "files"],
+      builtinTools: ["bash", "files", "camelrun.decide"],
       builtins: ["bash", "files", "web_search", "web_fetch"],
       network: { allowedHosts: ["api.example.com", "hooks.example.com"], packageManagers: false },
       webTools: { search: { allowedDomains: ["docs.example.com"] }, fetch: { blockedDomains: ["evil.example"] } },
@@ -407,7 +411,7 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
     assert.equal(created.isError, false, created.text);
     assert.equal(created.json.config.thinkingLevel, "high");
     assert.deepEqual(created.json.config.toolIdentity, { subject: "mcp-def-subject", context: { org: "acme" } });
-    assert.deepEqual(created.json.config.builtinTools, ["bash", "files"]);
+    assert.deepEqual(created.json.config.builtinTools, ["bash", "files", "camelrun.decide"]);
     assert.deepEqual(created.json.config.dreaming, { enabled: true, idleSeconds: 120, instructions: "Keep crisp notes", budgetUsd: 0.25 });
     assert.equal(created.json.config.tools.find((tool: any) => tool.name === "client_ping")?.client, true);
     assert.equal(created.json.config.verify.env.VERIFY_TOK, "***");

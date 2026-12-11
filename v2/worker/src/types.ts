@@ -559,7 +559,8 @@ export interface AgentConfig {
   builtins: BuiltinSuite[];
   /**
    * When set, a builtin tool (one a `builtins` suite adds) is registered only if its name is listed: the others do not
-   * exist for the model or for direct and workflow tool calls. Custom, MCP and skill tools are not affected.
+   * exist for the model or for direct and workflow tool calls. Includes camelrun.decide and camelrun.extract.
+   * Custom, MCP and skill tools are not affected.
    */
   builtinTools?: string[];
   /** Egress limits for the sandbox, web_fetch and web_search (`lib/network-policy.ts`). Absent: unrestricted. */

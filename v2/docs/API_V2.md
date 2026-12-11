@@ -815,6 +815,8 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   - `builtinTools: string[] | null` (up to 256) narrows the tools the `builtins` suites add: a builtin tool not in the
     list is not registered (the model does not see it; direct and workflow calls cannot reach it). Custom, MCP and
     skill tools are not affected. `null` clears it. It selects tools; it is not a sandbox (`bash` can still write).
+    When codemode is active, this list also governs `camelrun.decide` (including `wf.decide`) and `camelrun.extract`.
+    Include each full helper name you want. Both are enabled by default. There is no per-run override.
   - MCP tools are deferred by default: a server's tools are not in the model request up front, and the model finds
     them with `tool_search` (each found tool then joins the request). Any deferred tool turns `tool_search` on, with
     or without `builtins: ["tool_search"]`, so **every agent with an `mcpServers` entry gets the `tool_search` tool**.
@@ -1190,6 +1192,10 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
   Also `{ state, questions }` and `{ items }` (structured; a batch settles as one charge whose `/v2/usage` `responses` is the number of items the model answered, an answer that then fails validation included).
   In agent codemode or a workflow, use `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
   Workflows also accept `wf.decide`. Hosted MCP uses `utilities_run` with `action: "classify_decision"`.
+  Codemode exposes `camelrun.decide` and `camelrun.extract` by default. An agent or definition with a
+  `builtinTools` allowlist gets only the helpers it lists. For example, `{"builtins":["codemode"],"builtinTools":["camelrun.extract"]}`
+  keeps extraction and hides decisions, including `wf.decide`. Include any other built-in tools you need in the same list.
+  Use `[]` to exclude both helpers and all other tools governed by the list, or `null` to clear it. Runs inherit this setting.
   The default is `cloudflare/clef-2` on Workers AI ($0.24 per million input tokens, free output, 65,536-token context).
   Clef 2 supports up to 32 images or rendered PDF pages on Workers AI. This endpoint sends text or JSON only.
   Other Workers AI models are `cloudflare/typesafe/jev-1.14.0`, `cloudflare/clef`, `cloudflare/clef-omni` and

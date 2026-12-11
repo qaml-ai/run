@@ -236,6 +236,12 @@ describe("self-host: the Worker with the AI and BROWSER shims bound (self-host/i
     await classifier.runWorkflow(code, { idempotencyKey: "decision" });
     assert.equal(ai.requests.length, 3, "replay does not pay for another decision");
 
+    const restricted = await camel.agents.upsert("restricted", {
+      model: "mock/default", builtins: ["codemode", "workflows"], builtinTools: [],
+    });
+    await assert.rejects(restricted.runWorkflow(code), /decide is not a workflow method/);
+    assert.equal(ai.requests.length, 3);
+
     const agent = await camel.agents.upsert("self-hosted-sessions", { model: "mock/default", builtins: ["browser"] });
     const run = await agent.run(
       [

@@ -222,6 +222,9 @@ Most tools accept either an agent's key or its ID (agt_...).
   Parked background workflows waiting on ask_human, approval, signed-MCP, or MCP task input_required waits also appear
   in list_inputs (under workflowWaits[]), and resume via answer_input (using inputId or waitId, and actor if required).
 
+Both camelrun.decide and camelrun.extract are on whenever codemode is active. If you set builtinTools,
+include each helper you want by its full name alongside other allowed tools. Set null to clear the list.
+
 ## Classify inputs in agent codemode
 ${DECIDE_DOC}
 
@@ -259,6 +262,7 @@ Tools: list_skills, get_skill, upsert_skill, delete_skill.
 
   decisions: `# Decisions
 Agent codemode and workflows: ${DECIDE_DOC}
+If builtinTools is set, include camelrun.decide to enable this helper and its wf.decide alias.
 Hosted MCP: utilities_run({ action: "classify_decision", input: "refund", choices: ["billing", "support"] }).
 REST: POST /v2/decisions with the same fields except action. Clef 2 costs $0.24 per million input tokens.
 Use an explicit OpenRouter Jev model for your OpenRouter key. Starter-only accounts without a key scope use the starter model by default.`,
@@ -1591,13 +1595,14 @@ export function createTenantMcpServer(
       systemPrompt: z.string().optional().describe("Instructions for an agent without a definition"),
       systemPromptAppend: z.string().optional().describe("Extra instructions for an agent without a definition"),
       builtins: z.array(z.string()).optional().describe("Built-in tools for an agent without a definition"),
-    }, addAnn, async ({ key, definition, model, systemPrompt, systemPromptAppend, builtins }) => {
-      if (definition && (systemPrompt !== undefined || systemPromptAppend !== undefined || builtins !== undefined)) {
+      builtinTools: agentUpsertFields.builtinTools,
+    }, addAnn, async ({ key, definition, model, systemPrompt, systemPromptAppend, builtins, builtinTools }) => {
+      if (definition && (systemPrompt !== undefined || systemPromptAppend !== undefined || builtins !== undefined || builtinTools !== undefined)) {
         throw new ApiError(400, "invalid_request", "Use the definition's instructions and built-ins, or omit definition to supply your own.");
       }
       const instructions = [systemPrompt, systemPromptAppend].filter((part) => part !== undefined).join("\n\n");
       return upsertAgent({ key, ifNoneMatch: "*", ...pickDefined({
-        definition, model, builtins,
+        definition, model, builtins, builtinTools,
         instructions: systemPrompt !== undefined || systemPromptAppend !== undefined ? instructions : undefined,
       }) });
     }, { scope: "agent:admin" });

@@ -106,6 +106,11 @@ export function normalizeApprovalRequired(raw: unknown): string[] {
   return [...out];
 }
 
+/** The agent's builtin allowlist also covers the metered codemode globals. */
+export function builtinAllowed(cfg: Pick<AgentConfig, "builtinTools">, name: string): boolean {
+  return !cfg.builtinTools || cfg.builtinTools.includes(name);
+}
+
 /** `builtinTools`: up to 256 builtin tool names; `null` clears the list. */
 export function normalizeBuiltinTools(raw: unknown): string[] | null {
   if (raw === null) return null;

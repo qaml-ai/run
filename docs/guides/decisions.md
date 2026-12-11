@@ -10,6 +10,11 @@ Scripts inherit the host key scope and can select the Clef and Jev models below.
 run or workflow budget. Hosted MCP exposes `utilities_run` with `action: "classify_decision"` and the same input fields.
 Call `read_docs({ topic: "decisions" })` for a short reference.
 
+Codemode exposes `camelrun.decide` and `camelrun.extract` by default. An agent or definition with a
+`builtinTools` allowlist gets only the helpers it lists. For example, `{"builtins":["codemode"],"builtinTools":["camelrun.extract"]}`
+keeps extraction and hides decisions, including `wf.decide`. Include any other built-in tools you need in the same list.
+Use `[]` to exclude both helpers and all other tools governed by the list, or `null` to clear it. Runs inherit this setting.
+
 - **Default.** Omit `model` for `cloudflare/clef-2` on Workers AI. It uses platform funds even if you have an
   OpenRouter key. With only starter credit and no key scope, omitting `model` uses the starter model.
 - **Jev.** To use your OpenRouter key, specify `openrouter/typesafe/jev-1.14` or `openrouter/typesafe/jev-1.13`.

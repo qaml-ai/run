@@ -15,6 +15,7 @@
  * - Background execution (`wait: false`) from inside an active run with completion wake turn
  * - Cancellation (`abortWorkflowController`, `stopAllWorkflows`) and listing (`listWorkflows`)
  */
+import { builtinAllowed } from "../lib/agent-policy.ts";
 import { runCodemodeDecision } from "../decisions.ts";
 import type { Agent } from "../agent/context.ts";
 import { broadcastEphemeralEvent } from "../agent/events.ts";
@@ -1327,6 +1328,7 @@ export function createWorkflowExecutionController(
       persistDecisionTx: () => persistDurableState(undefined, true),
       async runDecisionStep(request, signal) {
         assertActive();
+        if (!builtinAllowed(cfg, "camelrun.decide")) throw apiError("workflow_target_forbidden", "camelrun.decide is disabled by builtinTools");
         if (cfg.workflowRoster) throw apiError("workflow_target_forbidden", "Decisions are unavailable under a workflow roster");
         await waitWhilePausedForBudget();
         const result = await runCodemodeDecision(t.env, cfg.tenantId, request, decisionKeyScope, actor,

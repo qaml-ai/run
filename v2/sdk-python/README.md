@@ -91,6 +91,12 @@ The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `clo
 Pass `model="openrouter/typesafe/jev-1.14"` for Jev. Inside agent codemode or workflow JavaScript use
 `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
 
+Codemode exposes `camelrun.decide` and `camelrun.extract` by default. An agent or definition with a
+`builtinTools` allowlist gets only the helpers it lists. For example, `{"builtins":["codemode"],"builtinTools":["camelrun.extract"]}`
+keeps extraction and hides decisions, including `wf.decide`. Include any other built-in tools you need in the same list.
+Use `[]` to exclude both helpers and all other tools governed by the list, or `null` to clear it. Runs inherit this setting.
+The Python SDK also accepts the keyword `builtin_tools`.
+
 ```python
 run = client.runs.create("Summarize: ...", output_schema={"type": "object", "properties": {"summary": {"type": "string"}}})
 print(run["output"])

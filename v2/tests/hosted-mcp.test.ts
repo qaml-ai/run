@@ -587,6 +587,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.equal(docsQuickstart.isError, false);
   assert.equal(docsQuickstart.rawText, docsOverview.rawText);
   const docsCodemode = await callTenantTool("read_docs", { topic: "codemode" });
+  assert.match(docsCodemode.rawText, /builtinTools/);
   assert.match(docsCodemode.rawText, /camelrun\.extract/);
   assert.match(docsCodemode.rawText, /camelrun\.decide/);
   const docsDecisions = await callTenantTool("read_docs", { path: "guides/decisions.md" });
