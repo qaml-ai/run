@@ -398,6 +398,11 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 	segStartedAt := nowMs()
 
 	if run.Status == model.RunStatusRunning {
+		// The final turn and terminal state are separate fenced writes. Never
+		// ask the model for another turn after it has already finished.
+		if run.FinalTurnCommitted {
+			return e.completeRun(runCtx, lease, ag, run, billingModel, releaseLease)
+		}
 		if run.ActiveParkID != nil && *run.ActiveParkID != "" {
 			resumed, pErr := e.resumeFromParkedWait(runCtx, lease, ag, run, &accUsage, releaseLease)
 			if pErr != nil {
@@ -834,59 +839,66 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 			continue
 		}
 
-		// Final assistant turn (no pending tools) -> atomically complete + enqueue settlement.
-		var outJSON json.RawMessage
-		if len(latestRun.OutputSchema) > 0 && strings.TrimSpace(resp.Text) != "" && json.Valid([]byte(resp.Text)) {
-			outJSON = json.RawMessage(resp.Text)
-		}
-		var settle *model.SettlementOutboxItem
-		if accUsage.CostUSD > 0 {
-			settle = &model.SettlementOutboxItem{
-				RefID:        "run:" + runID,
-				TenantID:     ag.TenantID,
-				AgentID:      ag.ID,
-				AgentKey:     ag.Key,
-				Kind:         "run",
-				Model:        billingModel,
-				InputTokens:  accUsage.InputTokens,
-				OutputTokens: accUsage.OutputTokens,
-				CacheRead:    accUsage.CacheReadTokens,
-				VmMs:         accUsage.VmMs,
-				AgentMs:      accUsage.AgentMs,
-				CostUSD:      accUsage.CostUSD,
-				CostSource:   accUsage.CostSource,
-				BYOK:         accUsage.BYOK,
-				Note:         fmt.Sprintf("Run %s (%s)", runID, billingModel),
-				Actor:        latestRun.Actor,
-				CreatedAt:    nowMs(),
-			}
-		}
-
-		termEv, err := e.Store.CommitRunTerminalFenced(runCtx, lease, store.CommitRunTerminalParams{
-			RunID:            runID,
-			Status:           model.RunStatusCompleted,
-			Text:             resp.Text,
-			OutputJSON:       outJSON,
-			Usage:            accUsage,
-			Settlement:       settle,
-			EventType:        "run_completed",
-			EventData:        map[string]any{"runId": runID, "text": resp.Text, "usage": accUsage},
-			ClearCrashStrike: true,
-			Now:              nowMs(),
-		})
-		if err != nil {
-			return err
-		}
-		releaseLease()
-		if termEv != nil {
-			e.publishEvent(ag.ID, *termEv)
-		}
-		if settle != nil {
-			e.settleInlineBestEffort(settle)
-		}
-		e.notifyChildWaiter(ag, runID, string(model.RunStatusCompleted), resp.Text, "")
-		return nil
+		final := *latestRun
+		final.Text, final.Usage = resp.Text, accUsage
+		return e.completeRun(runCtx, lease, ag, &final, billingModel, releaseLease)
 	}
+}
+
+// completeRun uses only the committed turn's data for both normal and recovered completion.
+func (e *Engine) completeRun(ctx context.Context, lease model.AgentLease, ag *model.AgentConfig, run *model.RunRecord, billingModel string, releaseLease func()) error {
+	runID, accUsage := run.ID, run.Usage
+	var outJSON json.RawMessage
+	if len(run.OutputSchema) > 0 && strings.TrimSpace(run.Text) != "" && json.Valid([]byte(run.Text)) {
+		outJSON = json.RawMessage(run.Text)
+	}
+	var settle *model.SettlementOutboxItem
+	if accUsage.CostUSD > 0 {
+		settle = &model.SettlementOutboxItem{
+			RefID:        "run:" + runID,
+			TenantID:     ag.TenantID,
+			AgentID:      ag.ID,
+			AgentKey:     ag.Key,
+			Kind:         "run",
+			Model:        billingModel,
+			InputTokens:  accUsage.InputTokens,
+			OutputTokens: accUsage.OutputTokens,
+			CacheRead:    accUsage.CacheReadTokens,
+			VmMs:         accUsage.VmMs,
+			AgentMs:      accUsage.AgentMs,
+			CostUSD:      accUsage.CostUSD,
+			CostSource:   accUsage.CostSource,
+			BYOK:         accUsage.BYOK,
+			Note:         fmt.Sprintf("Run %s (%s)", runID, billingModel),
+			Actor:        run.Actor,
+			CreatedAt:    nowMs(),
+		}
+	}
+
+	termEv, err := e.Store.CommitRunTerminalFenced(ctx, lease, store.CommitRunTerminalParams{
+		RunID:            runID,
+		Status:           model.RunStatusCompleted,
+		Text:             run.Text,
+		OutputJSON:       outJSON,
+		Usage:            accUsage,
+		Settlement:       settle,
+		EventType:        "run_completed",
+		EventData:        map[string]any{"runId": runID, "text": run.Text, "usage": accUsage},
+		ClearCrashStrike: true,
+		Now:              nowMs(),
+	})
+	if err != nil {
+		return err
+	}
+	releaseLease()
+	if termEv != nil {
+		e.publishEvent(ag.ID, *termEv)
+	}
+	if settle != nil {
+		e.settleInlineBestEffort(settle)
+	}
+	e.notifyChildWaiter(ag, runID, string(model.RunStatusCompleted), run.Text, "")
+	return nil
 }
 
 func (e *Engine) recoverInflightSteps(ctx context.Context, lease model.AgentLease, ag *model.AgentConfig, runID string) error {

@@ -55,6 +55,7 @@ type runStorageDoc struct {
 	SupersedesInputs     bool              `json:"supersedesInputs,omitempty"`
 	AdmissionState       string            `json:"admissionState,omitempty"`
 	SettlementEnqueuedAt *int64            `json:"settlementEnqueuedAt,omitempty"`
+	FinalTurnCommitted   bool              `json:"finalTurnCommitted,omitempty"`
 	ActiveParkID         *string           `json:"activeParkId,omitempty"`
 	ParkKind             string            `json:"parkKind,omitempty"`
 	TextRef              *model.BlobRef    `json:"textRef,omitempty"`
@@ -90,6 +91,7 @@ func toRunStorageDoc(r model.RunRecord) runStorageDoc {
 		SupersedesInputs:     r.SupersedesInputs,
 		AdmissionState:       r.AdmissionState,
 		SettlementEnqueuedAt: r.SettlementEnqueuedAt,
+		FinalTurnCommitted:   r.FinalTurnCommitted,
 		ActiveParkID:         r.ActiveParkID,
 		ParkKind:             r.ParkKind,
 		TextRef:              r.TextRef,
@@ -124,6 +126,7 @@ func (d runStorageDoc) toModel() model.RunRecord {
 	r.SupersedesInputs = d.SupersedesInputs
 	r.AdmissionState = d.AdmissionState
 	r.SettlementEnqueuedAt = d.SettlementEnqueuedAt
+	r.FinalTurnCommitted = d.FinalTurnCommitted
 	r.ActiveParkID = d.ActiveParkID
 	r.ParkKind = d.ParkKind
 	r.TextRef = d.TextRef

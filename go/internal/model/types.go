@@ -359,6 +359,7 @@ type RunRecord struct {
 	SupersedesInputs     bool               `json:"-"`
 	AdmissionState       string             `json:"-"`
 	SettlementEnqueuedAt *int64             `json:"-"`
+	FinalTurnCommitted   bool               `json:"-"` // Final assistant response is durable, terminal CAS still pending.
 	ActiveParkID         *string            `json:"-"`
 	ParkKind             string             `json:"-"`
 	TextRef              *BlobRef           `json:"-"`

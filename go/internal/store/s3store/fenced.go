@@ -320,6 +320,9 @@ func (s *Store) CommitModelTurnFenced(ctx context.Context, lease model.AgentLeas
 		s.trimHeadSteps(h)
 		if h.ActiveRun != nil && h.ActiveRun.ID == p.RunID {
 			r := h.ActiveRun.toModel()
+			// Persist the decision with the assistant entry, text and usage. A
+			// worker may lose its lease before CommitRunTerminalFenced.
+			r.FinalTurnCommitted = len(p.PendingTools) == 0 && len(p.ToolCalls) == 0
 			r.Text = p.AssistantText
 			r.Usage = p.Usage
 			stored := toRunStorageDocPreservingMeta(r, *h.ActiveRun, true)
@@ -613,6 +616,7 @@ func (s *Store) CommitRunTerminalFenced(ctx context.Context, lease model.AgentLe
 		oldRunnableKey = prevDoc.RunnableKey
 		oldSlotToken = prevDoc.SlotToken
 
+		cur.FinalTurnCommitted = false
 		cur.Status = p.Status
 		cur.Text = p.Text
 		if len(p.OutputJSON) > 0 && string(p.OutputJSON) != "null" {
