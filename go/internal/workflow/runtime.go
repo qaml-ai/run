@@ -23,6 +23,9 @@ import (
 	"github.com/qaml-ai/run/go/internal/store"
 )
 
+// CurrentPreludeHash identifies the workflow JS prelude and runtime semantics version.
+const CurrentPreludeHash = "v2-quickjs"
+
 // StartOptions configures starting a durable JS workflow on an agent.
 type StartOptions struct {
 	Code           string      `json:"code"`
@@ -226,7 +229,7 @@ func (e *Engine) StartWorkflow(ctx context.Context, ag *model.AgentConfig, opts 
 		IdempotencyKey:   idempPtr,
 		Code:             opts.Code,
 		CodeHash:         crypto.SHA256Hex(opts.Code),
-		PreludeHash:      "v2-quickjs",
+		PreludeHash:      CurrentPreludeHash,
 		StartedAtVirtual: now,
 		Seed:             randomUint32(),
 		AttemptEpoch:     1,
@@ -310,14 +313,27 @@ func (e *Engine) ResumeWorkflow(ctx context.Context, agentID, workflowID string,
 		}
 	}
 
-	if !opts.Manual && wf.Status == model.WorkflowStatusParked && len(newlyResolved) == 0 && stillParked > 0 {
+	if !opts.Manual && wf.Status == model.WorkflowStatusParked && len(newlyResolved) == 0 && stillParked > 0 && wf.PreludeHash == CurrentPreludeHash {
 		return wf, nil
 	}
 
 	var bumped *model.WorkflowRecord
 	var limitExceeded bool
+	var preludeMismatch bool
 	bumped, err = e.Store.UpdateWorkflowCAS(ctx, agentID, workflowID, wf.AttemptEpoch, func(cur *model.WorkflowRecord) error {
 		if cur.Status.IsTerminal() {
+			return nil
+		}
+		if cur.PreludeHash != CurrentPreludeHash {
+			preludeMismatch = true
+			cur.Status = model.WorkflowStatusFailed
+			ended := now
+			cur.EndedAt = &ended
+			cur.Waiting = nil
+			cur.Error = &model.WorkflowError{
+				Code:    "workflow_prelude_mismatch",
+				Message: fmt.Sprintf("Workflow prelude %q is incompatible with runtime prelude %q; cannot safely replay", cur.PreludeHash, CurrentPreludeHash),
+			}
 			return nil
 		}
 		// Only auto-crash recovery (previous status == running) increments crash ResumeCount.
@@ -393,6 +409,14 @@ func (e *Engine) ResumeWorkflow(ctx context.Context, agentID, workflowID string,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if preludeMismatch {
+		for _, w := range waits {
+			if w.WorkflowID == workflowID {
+				_ = e.Store.ClearParkedWait(ctx, agentID, w.ID, false)
+			}
+		}
+		return bumped, nil
 	}
 	for _, rw := range newlyResolved {
 		_ = e.Store.ClearParkedWait(ctx, agentID, rw.ID, true)
@@ -520,6 +544,13 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 		virtualClockMs = wf.StartedAt
 	}
 
+	if wf.PreludeHash != CurrentPreludeHash {
+		e.failAttempt(ctx, ag.ID, wf.WorkflowID, epoch, "workflow_prelude_mismatch",
+			fmt.Sprintf("Workflow prelude %q is incompatible with runtime prelude %q; cannot safely replay", wf.PreludeHash, CurrentPreludeHash),
+			nil, 0, 0, wf.CostUSD, wf.Phases)
+		return
+	}
+
 	var (
 		logs             []string
 		stepsExecuted    = 0
@@ -596,11 +627,21 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 		switch normKind {
 		case "stepCheck":
 			stepKey, _ := payload["stepKey"].(string)
-			if ent, ok := stepCache[stepKey]; ok && ent.Kind == "step" {
-				cachedSteps++
-				if ent.DeliveredAt > virtualClockMs {
-					virtualClockMs = ent.DeliveredAt
+			if ent, ok := stepCache[stepKey]; ok {
+				if ent.Kind != "step" {
+					cachedPending = append(cachedPending, wfStepCompletion{
+						callID:   call.ID,
+						stepKey:  stepKey,
+						kind:     "step",
+						isErr:    true,
+						errMsg:   fmt.Sprintf("workflow_replay_divergence: step %q expected kind %q, got %q", stepKey, ent.Kind, "step"),
+						diverged: true,
+						isCached: true,
+						seq:      ent.DeliverySeq,
+					})
+					return
 				}
+				cachedSteps++
 				valRaw := json.RawMessage("null")
 				if len(ent.Outcome) > 0 && json.Valid(ent.Outcome) {
 					valRaw = ent.Outcome
@@ -609,12 +650,14 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 					Found bool            `json:"found"`
 					Value json.RawMessage `json:"value"`
 				}{Found: true, Value: valRaw})
-				immediatePending = append(immediatePending, wfStepCompletion{
+				cachedPending = append(cachedPending, wfStepCompletion{
 					callID:      call.ID,
 					stepKey:     stepKey,
 					kind:        "step",
 					outcomeJSON: outB,
 					deliveredAt: ent.DeliveredAt,
+					seq:         ent.DeliverySeq,
+					isCached:    true,
 				})
 				return
 			}

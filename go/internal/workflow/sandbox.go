@@ -17,7 +17,7 @@ Why go-quickjs-wasi-reactor + wazero directly (instead of fastschema/qjs):
     wazero WithMemoryLimitPages; and ignores its MaxExecutionTime field.
   - Running the official QuickJS-NG WASI reactor directly on wazero lets us:
       1. Compile the WASM module once per memory-limit tier (with a shared
-         wazero.CompilationCache) and instantiate a fresh isolated WASM
+         in-memory wazero.CompilationCache) and instantiate a fresh isolated WASM
          module + QuickJS runtime per workflow execution attempt (zero shared
          state across runs or tenants).
       2. Enforce hard per-execution memory caps at BOTH the WASM linear memory
@@ -44,8 +44,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -89,13 +87,6 @@ var (
 
 func getWasmCache() wazero.CompilationCache {
 	sharedWasmCacheOnce.Do(func() {
-		dir := filepath.Join(os.TempDir(), "camelrun-quickjs-wasm-cache")
-		if err := os.MkdirAll(dir, 0o700); err == nil {
-			if c, cErr := wazero.NewCompilationCacheWithDir(dir); cErr == nil {
-				sharedWasmCache = c
-				return
-			}
-		}
 		sharedWasmCache = wazero.NewCompilationCache()
 	})
 	return sharedWasmCache

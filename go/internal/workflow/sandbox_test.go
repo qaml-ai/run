@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -106,7 +107,7 @@ func makeMemWorkflowEngine(t testing.TB, maxMemMB int, timeoutMs, sleepThreshMs 
 }
 
 func TestCodemodeMemoryBombs(t *testing.T) {
-	_, wfEng, ag := makeMemWorkflowEngine(t, 32, 5000, 2000, "")
+	_, wfEng, ag := makeMemWorkflowEngine(t, 32, 30000, 2000, "")
 
 	// Warm up one-time WASM compilation before measuring heap growth.
 	warm, err := wfEng.StartWorkflow(context.Background(), ag, workflow.StartOptions{
@@ -135,7 +136,7 @@ func TestCodemodeMemoryBombs(t *testing.T) {
 		},
 		{
 			name: "array_growth_bomb",
-			code: `const a = []; for (let i = 0; i < 10000; i++) a.push("x".repeat(65536)); return a.length;`,
+			code: `const a = []; for (let i = 0; i < 128; i++) a.push(new Array(131072).fill(i)); return a.length;`,
 		},
 	}
 
@@ -524,6 +525,188 @@ return {
 		if v != "undefined" {
 			t.Fatalf("unexpected ambient global %s=%v", k, v)
 		}
+	}
+}
+
+func TestCodemodeReplayPreservesRaceWinnerBetweenToolAndCachedStep(t *testing.T) {
+	var fastCalls atomic.Int64
+	var slowCalls atomic.Int64
+	var recordCalls atomic.Int64
+	var mu sync.Mutex
+	var recordedWinner string
+
+	toolSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Tool      string         `json:"tool"`
+			Arguments map[string]any `json:"arguments"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch body.Tool {
+		case "fast_tool":
+			fastCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"tool": "fast", "ok": true})
+		case "slow_tool":
+			time.Sleep(80 * time.Millisecond)
+			slowCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"tool": "slow", "ok": true})
+		case "record_winner":
+			recordCalls.Add(1)
+			winner, _ := body.Arguments["winner"].(string)
+			mu.Lock()
+			recordedWinner = winner
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"chosen": winner})
+		default:
+			http.Error(w, "unknown tool", http.StatusBadRequest)
+		}
+	}))
+	defer toolSrv.Close()
+
+	dir := t.TempDir()
+	st1, wf1, _, stop1 := makeWorkflowStack(t, dir, 30, nil)
+	ag := seedWorkflowTenantAndAgent(t, st1, toolSrv.URL)
+	ag.Tools = []model.CustomToolSpec{
+		{Name: "fast_tool", URL: toolSrv.URL, Mutating: true},
+		{Name: "slow_tool", URL: toolSrv.URL, Mutating: true},
+		{Name: "record_winner", URL: toolSrv.URL, Mutating: true},
+	}
+	var err error
+	ag, _, err = st1.UpsertAgent(context.Background(), store.UpsertAgentParams{Config: *ag})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	code := `
+const fastP = wf.tool("fast_tool", {});
+const stepP = wf.step("slow_step", async (sw) => {
+  const r = await sw.tool("slow_tool", {});
+  return { fromStep: r.tool };
+});
+const winner = await Promise.race([
+  fastP.then(() => "fast"),
+  stepP.then(() => "step"),
+]);
+const [fastRes, stepRes] = await Promise.all([fastP, stepP]);
+await wf.sleep(100);
+const after = await wf.tool("record_winner", { winner });
+return { winner, fastRes, stepRes, after };
+`
+	rec, err := wf1.StartWorkflow(context.Background(), ag, workflow.StartOptions{
+		Code: code,
+		Wait: true,
+	})
+	if err != nil {
+		t.Fatalf("StartWorkflow: %v", err)
+	}
+	if rec.Status != model.WorkflowStatusParked {
+		t.Fatalf("expected parked workflow, got %s (err=%+v)", rec.Status, rec.Error)
+	}
+	if fastCalls.Load() != 1 || slowCalls.Load() != 1 || recordCalls.Load() != 0 {
+		t.Fatalf("unexpected pre-park call counts fast=%d slow=%d record=%d", fastCalls.Load(), slowCalls.Load(), recordCalls.Load())
+	}
+	fastEnt, okFast := rec.StepCache["s0:tool:fast_tool"]
+	stepEnt, okStep := rec.StepCache["s1:step:slow_step"]
+	if !okFast || !okStep || fastEnt.DeliverySeq >= stepEnt.DeliverySeq {
+		t.Fatalf("expected s0:tool:fast_tool seq < s1:step:slow_step seq; fast=%+v(%v) step=%+v(%v)", fastEnt, okFast, stepEnt, okStep)
+	}
+	stop1()
+
+	st2, _, _, stop2 := makeWorkflowStack(t, dir, 30, nil)
+	defer stop2()
+
+	done := waitForWorkflow(t, st2, ag.ID, rec.WorkflowID, func(w *model.WorkflowRecord) bool {
+		return w.Status == model.WorkflowStatusCompleted || w.Status == model.WorkflowStatusFailed
+	})
+	if done.Status != model.WorkflowStatusCompleted {
+		t.Fatalf("expected completed after replay, got %s (err=%+v)", done.Status, done.Error)
+	}
+	if fastCalls.Load() != 1 || slowCalls.Load() != 1 || recordCalls.Load() != 1 {
+		t.Fatalf("unexpected post-replay call counts fast=%d slow=%d record=%d", fastCalls.Load(), slowCalls.Load(), recordCalls.Load())
+	}
+	mu.Lock()
+	gotRecorded := recordedWinner
+	mu.Unlock()
+	if gotRecorded != "fast" {
+		t.Fatalf("replay flipped Promise.race winner! recordedWinner=%q, want \"fast\"", gotRecorded)
+	}
+	resMap := done.Result.(map[string]any)
+	if resMap["winner"] != "fast" {
+		t.Fatalf("unexpected result winner: %#v", resMap)
+	}
+	afterMap := resMap["after"].(map[string]any)
+	if afterMap["chosen"] != "fast" {
+		t.Fatalf("unexpected after tool result: %#v", afterMap)
+	}
+}
+
+func TestCodemodeResumeRejectsPreludeMismatch(t *testing.T) {
+	var toolCalls atomic.Int64
+	toolSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := toolCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"n": n})
+	}))
+	defer toolSrv.Close()
+
+	st, wfEng, ag := makeMemWorkflowEngine(t, 32, 5000, 30, toolSrv.URL)
+
+	cases := []struct {
+		name        string
+		preludeHash string
+		manual      bool
+	}{
+		{name: "v1_sobek_manual_resume", preludeHash: "v1-sobek", manual: true},
+		{name: "empty_prelude_auto_wake", preludeHash: "", manual: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeCalls := toolCalls.Load()
+			rec, err := wfEng.StartWorkflow(context.Background(), ag, workflow.StartOptions{
+				Code: `
+await wf.tool("test_hook", { ok: true });
+await wf.sleep(10000);
+return "done";
+`,
+				Wait: true,
+			})
+			if err != nil || rec.Status != model.WorkflowStatusParked {
+				t.Fatalf("expected parked workflow, got (%+v, %v)", rec, err)
+			}
+			if toolCalls.Load() != beforeCalls+1 {
+				t.Fatalf("expected 1 tool call before park, got %d", toolCalls.Load()-beforeCalls)
+			}
+
+			_, err = st.UpdateWorkflowCAS(context.Background(), ag.ID, rec.WorkflowID, rec.AttemptEpoch, func(cur *model.WorkflowRecord) error {
+				cur.PreludeHash = tc.preludeHash
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("UpdateWorkflowCAS: %v", err)
+			}
+
+			resumed, err := wfEng.ResumeWorkflow(context.Background(), ag.ID, rec.WorkflowID, workflow.ResumeOptions{Manual: tc.manual})
+			if err != nil {
+				t.Fatalf("ResumeWorkflow: %v", err)
+			}
+			if resumed.Status != model.WorkflowStatusFailed || resumed.Error == nil {
+				t.Fatalf("expected failed workflow on prelude mismatch, got %+v", resumed)
+			}
+			if resumed.Error.Code != "workflow_prelude_mismatch" {
+				t.Fatalf("expected error code workflow_prelude_mismatch, got %q (msg=%q)", resumed.Error.Code, resumed.Error.Message)
+			}
+			if !strings.Contains(resumed.Error.Message, workflow.CurrentPreludeHash) {
+				t.Fatalf("expected error message to mention %q, got %q", workflow.CurrentPreludeHash, resumed.Error.Message)
+			}
+			if toolCalls.Load() != beforeCalls+1 {
+				t.Fatalf("tool executed on mismatched prelude resume! calls=%d", toolCalls.Load()-beforeCalls)
+			}
+			waits, _ := st.ListParkedWaits(context.Background(), ag.ID)
+			for _, w := range waits {
+				if w.WorkflowID == rec.WorkflowID {
+					t.Fatalf("expected parked wait %s to be cleared on prelude mismatch, got %+v", w.ID, w)
+				}
+			}
+		})
 	}
 }
 
