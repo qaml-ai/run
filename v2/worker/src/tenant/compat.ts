@@ -11,7 +11,7 @@ import { TENANT_COMPAT_TIMERS_JOB } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
 import type { AuthorizeAndPrepareRunResult } from "./agents.ts";
 import { scheduleJob } from "./runtime.ts";
-import { refuseTenantBindingPending, tenantBindingPending } from "./transfer-window.ts";
+import { refuseBindingPending, tenantBindingPending } from "../lib/transfer-window.ts";
 
 /** One facade document (an agent version, an environment, a session) and how many one namespace may hold. */
 const COMPAT_DOC_MAX_BYTES = 512 * 1024;
@@ -91,7 +91,7 @@ export async function fireCompatTimers(t: Tenant): Promise<number | null> {
     )
     .toArray();
   if (due.length === 0) return nextCompatTimerAt(t);
-  if (tenantBindingPending(t.env)) refuseTenantBindingPending(t.ctx, t.bindingPending, "fireCompatTimers");
+  if (tenantBindingPending(t.env)) refuseBindingPending(t.ctx, "tenant", t.bindingPending, "fireCompatTimers");
   const tenantId = requireProfile(t).id;
   const exec = { waitUntil: (p: Promise<unknown>) => t.ctx.waitUntil(p), passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
   for (const row of due) {

@@ -18,7 +18,7 @@ import { ensureOpsAggregates } from "./ops.ts";
 import { ensureAdmissionQueueSchema, runAdmissionQueueAlarm } from "./admission-queue.ts";
 import { FREEBUFF_CONVERSION_JOB, TENANT_ABUSE_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, TENANT_REPO_DELETIONS_JOB, TENANT_REPO_TOKENS_SWEEP_JOB, TENANT_WEBHOOK_OUTBOX_JOB, type TenantAlarmJobId } from "./shared.ts";
 import { drainPendingRepoLineageDeletions } from "./repos.ts";
-import { isTenantBindingPending } from "./transfer-window.ts";
+import { isTenantBindingPending } from "../lib/transfer-window.ts";
 
 /** Adds any missing columns to `table` in one `PRAGMA table_info`, returning the column names that were added. */
 export function ensureColumns(

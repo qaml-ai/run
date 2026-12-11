@@ -6,7 +6,7 @@ import { randomId } from "../crypto.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { activationOf, newActivation, type Activation } from "../lib/isolate-first.ts";
-import { BINDING_PENDING_CODE, isBindingPending, lineageBindingPending, refuseBindingPending } from "./transfer-window.ts";
+import { BINDING_PENDING_CODE, isBindingPending, lineageBindingPending, refuseBindingPending } from "../lib/transfer-window.ts";
 import { ApiError, extractApiError, type Env, type RpcStub } from "../types.ts";
 import type {
   CamelFsCommitInfo,

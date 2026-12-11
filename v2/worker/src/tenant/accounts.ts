@@ -15,7 +15,7 @@ import { countBusyAgents } from "./agents.ts";
 import { countQueuedRuns } from "./admission-queue.ts";
 import { findSealedProviderRow, insertApiKey } from "./keys.ts";
 import { ensureColumns, ensureMemberMirror, ensureSql, neverInitialized } from "./runtime.ts";
-import { refuseTenantBindingPending, tenantBindingPending } from "./transfer-window.ts";
+import { refuseBindingPending, tenantBindingPending } from "../lib/transfer-window.ts";
 import { type BillingMode, type FirstApiRun, type TenantProfile, type V1MigrationClaim, type V1MigrationNotice, type V1MigrationNoticeEntry, type VerifiedApiKey, isScanLoginTenantId, roundUsd } from "./shared.ts";
 
 export type V1MigrationRow = {
@@ -387,7 +387,7 @@ export async function listScanLoginAccounts(t: Tenant) {
 export async function createScanLoginAccount(t: Tenant, tenantId: string) {
   ensureSql(t);
   if (!isScanLoginTenantId(tenantId)) return null;
-  if (tenantBindingPending(t.env)) refuseTenantBindingPending(t.ctx, t.bindingPending, "createScanLoginAccount");
+  if (tenantBindingPending(t.env)) refuseBindingPending(t.ctx, "tenant", t.bindingPending, "createScanLoginAccount");
   if (t.ctx.id.toString() !== t.env.TENANT_DO.idFromName(tenantId).toString()) {
     return null;
   }

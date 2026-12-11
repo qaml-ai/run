@@ -1,6 +1,6 @@
 import type { TenantDO } from "./tenant-do.ts";
 import { apiError } from "./lib/error-codes.ts";
-import { retryWhileTenantBindingPending, tenantBindingPendingError } from "./tenant/transfer-window.ts";
+import { retryWhileTenantBindingPending, tenantBindingPendingError } from "./lib/transfer-window.ts";
 import { ApiError, extractApiError, type Env, type RpcStub } from "./types.ts";
 
 /** Runs a TenantDO RPC and converts a missing-method error during deferred rollout into `do_update_pending`. */
@@ -37,7 +37,7 @@ export function getRawTenantStub(env: Pick<Env, "TENANT_DO">, tenantId: string):
 }
 
 /**
- * TenantDO RPC stub with transfer-window resilience (`tenant/transfer-window.ts`): if a TenantDO wakes during a
+ * TenantDO RPC stub with transfer-window resilience (`lib/transfer-window.ts`): if a TenantDO wakes during a
  * script transfer on a version missing its TENANT_DO binding (or aborts itself via `ctx.abort` to pick up the newest
  * version), each RPC method call retries with a fresh stub and bounded backoff (up to 30 s).
  *

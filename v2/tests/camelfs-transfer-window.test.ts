@@ -7,7 +7,7 @@ import { after, describe, it } from "node:test";
  * steps 3 and 4"): a Lineage or Container object that wakes on the receiving script's step-2 version has no
  * CAMELFS_LINEAGE_DO / CAMELFS_CONTAINER_DO. In the 2026-12-05 rehearsal a new VM boot there failed with invalid_vm or
  * compute_not_configured for ~21 s. Now the object answers 503 camelfs_binding_pending and resets (ctx.abort), and the
- * API retries the boot for about a minute (worker/src/camelfs/transfer-window.ts).
+ * API retries the boot for about a minute (worker/src/lib/transfer-window.ts).
  */
 
 const hooks = registerHooks({
@@ -34,7 +34,7 @@ const { CamelfsContainerDO, callContainerDaemon, destroyContainerInstance, prest
 const { CamelfsLineageDO } = await import("../worker/src/camelfs/lineage-do.ts");
 const { encodeVmId } = await import("../worker/src/camelfs/objects.ts");
 const { CamelFsClient } = await import("../worker/src/camelfs.ts");
-const tw = await import("../worker/src/camelfs/transfer-window.ts");
+const tw = await import("../worker/src/lib/transfer-window.ts");
 const { API_ERROR_CODES } = await import("../worker/src/lib/error-codes.ts");
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -119,7 +119,7 @@ describe("camelFS transfer window: the receiving objects", () => {
     await assert.rejects(dobj.prestart(vmId, null, null), isPending);
     assert.equal(data.size, 0, "nothing is bound to a VM");
     assert.equal(aborts.length, 0, "the reset waits for the answer to go out");
-    await sleep(tw.ABORT_DELAY_MS + 50);
+    await sleep(tw.TRANSFER_ABORT_DELAY_MS + 50);
     assert.equal(aborts.length, 1, "one reset per object");
     assert.match(aborts[0]!, /camelfs_binding_pending/);
   });
@@ -134,7 +134,7 @@ describe("camelFS transfer window: the receiving objects", () => {
       isPending,
     );
     assert.equal(reached, false, "no lease, admission or VM row is touched");
-    await sleep(tw.ABORT_DELAY_MS + 50);
+    await sleep(tw.TRANSFER_ABORT_DELAY_MS + 50);
     assert.equal(aborts.length, 1);
   });
 
@@ -161,7 +161,7 @@ describe("camelFS transfer window: other RPC entry points and waitUntil", () => 
     await assert.rejects(dobj.readBlob("a".repeat(64)), isPending);
     await assert.rejects(dobj.readBlobs(["a".repeat(64)]), isPending);
     await assert.rejects(dobj.environmentStatus("ten_1", "env-" + "a".repeat(32)), isPending);
-    await sleep(tw.ABORT_DELAY_MS + 50);
+    await sleep(tw.TRANSFER_ABORT_DELAY_MS + 50);
     assert.equal(aborts.length, 1, "one reset per object even when several methods refuse");
   });
 
@@ -194,7 +194,7 @@ describe("camelFS transfer window: other RPC entry points and waitUntil", () => 
     await assert.rejects(() => Promise.resolve(call("resumeVmAfterAbuse", "vm_1")), isPending);
     await assert.rejects(() => Promise.resolve(call("readVmAbuseStats", "vm_1", true)), isPending);
     await assert.rejects(() => Promise.resolve(call("alarm")), isPending);
-    await sleep(tw.ABORT_DELAY_MS + 50);
+    await sleep(tw.TRANSFER_ABORT_DELAY_MS + 50);
     assert.equal(aborts.length, 1);
     assert.equal(waited.length, 1);
   });
@@ -204,7 +204,7 @@ describe("camelFS transfer window: unchanged outside it", () => {
   it("bindings present: a boot goes ahead and nothing resets", async () => {
     const { aborts, boot } = lineageThis({ CAMELFS_LINEAGE_DO: {}, CAMELFS_CONTAINER_DO: {} });
     assert.equal((await boot()).vmId, "vm_booted");
-    await sleep(tw.ABORT_DELAY_MS + 50);
+    await sleep(tw.TRANSFER_ABORT_DELAY_MS + 50);
     assert.equal(aborts.length, 0);
   });
 
@@ -217,7 +217,7 @@ describe("camelFS transfer window: unchanged outside it", () => {
       prestartContainer({ CAMELFS_CONTAINER_URL: "http://127.0.0.1:1" } as never, encodeVmId("lin_a"), { allowedHosts: ["example.com"] }, null, null, null),
       (err: { status?: number; code?: string }) => err.status === 501 && err.code === "network_policy_unsupported",
     );
-    await sleep(tw.ABORT_DELAY_MS + 50);
+    await sleep(tw.TRANSFER_ABORT_DELAY_MS + 50);
     assert.equal(lineage.aborts.length + container.aborts.length, 0);
   });
 
