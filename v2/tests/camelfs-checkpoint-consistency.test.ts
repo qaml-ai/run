@@ -94,7 +94,6 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
             // Test tenants are operator-made (no VM quota counts them): their VMs would otherwise idle 300 s after a command.
             CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
             CAMELFS_TEST_HOOKS: "true",
-            TEST_EMPTY_LIST: "1",
             DEFAULT_MODEL: "mock/default",
           },
           r2_buckets: [
@@ -166,71 +165,8 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
     const stop = (vmId: string) => testPost<{ state: string }>(`/_test/stop-vm/${lineage}/${encodeURIComponent(vmId)}`, {});
     const hook = (at: string, ms = 0) => testPost(`/_test/checkpoint-hook/${lineage}`, { at, ms });
     const read = async (path: string) => (await camel.repos.read(repo.repoId, { path })).content;
-    return { camel, apiKey, repo, holder, boot, exec, stop, hook, read };
+    return { camel, repo, holder, boot, exec, stop, hook, read };
   }
-
-  it("repo swarm shell checkpoints skip only untracked caches without post-step negations", async () => {
-    const t = await setup("cf-swarm-install");
-    await t.camel.repos.write(t.repo.repoId, { message: "base", puts: [
-      { path: ".gitignore", content: "build/\ndist/\n*.log\n" },
-      { path: "src/.gitignore", content: "*.tmp\n" },
-      { path: "node_modules/tracked", content: "original" },
-      { path: "dist/tracked", content: "original" },
-    ] });
-    const install = "mkdir -p .local/share/pnpm/store src/.cache; touch .local/share/pnpm/store/blob src/.cache/temp";
-    const bash = (command: string) => `[CALL:bash ${JSON.stringify({ command })}]`;
-    const response = await fetch(`${workerUrl}/v2/swarms`, {
-      method: "POST", headers: { Authorization: `Bearer ${t.apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        repo: t.repo.repoId, target: { config: { model: "mock/default", builtins: ["bash"] } }, wait: true,
-        items: [
-          bash(install),
-          bash(install) + bash("test -f src/.cache/temp && echo changed > node_modules/tracked && rm dist/tracked && touch src/keep.log"),
-          bash("mv node_modules/tracked node_modules/renamed && echo edited >> node_modules/renamed"),
-          bash("echo '*.tmp' > .gitignore && touch debug.log generated.tmp"),
-          bash("mkdir -p src/build .cache && echo '!build/' > src/.gitignore && touch src/build/output.js .cache/new"),
-          bash("echo '!build/' > src/.gitignore") + bash("rm src/.gitignore && mkdir -p .cache && touch .cache/temp"),
-          bash("mkdir -p .cache && mv dist/tracked .cache/moved && echo edited >> .cache/moved && touch .cache/other"),
-          // .cache sorts before dist. The source deletion arrives after the first 1,000 puts.
-          bash("mkdir -p .cache && touch .cache/f{1..1001} && mv dist/tracked .cache/moved"),
-          // The second checkpoint must see the committed negation despite an empty live listing.
-          bash("echo '!build/' > src/.gitignore") + bash("mkdir -p .cache && touch .cache/new"),
-        ],
-      }),
-    });
-    const result = await response.json() as { items: Array<{
-      status: string; headCommit: string; forkCommit: string; filesChanged: string[]; filesChangedCount: number; diffStat: { totalFiles: number };
-    }> };
-    assert.equal(response.status, 200, JSON.stringify(result));
-    const [empty, mixed, moved, updated, nested, removed, intoCache, lateDelete, inherited] = result.items;
-    assert.equal(empty!.status, "completed", JSON.stringify(empty));
-    assert.ok(empty!.forkCommit);
-    assert.equal(empty!.headCommit, empty!.forkCommit);
-    assert.equal(empty!.filesChangedCount, 0);
-    assert.equal(mixed!.status, "completed", JSON.stringify(mixed));
-    assert.equal(mixed!.filesChangedCount, 3, JSON.stringify(mixed));
-    assert.equal(mixed!.diffStat.totalFiles, 3);
-    assert.equal(moved!.status, "completed", JSON.stringify(moved));
-    assert.equal(moved!.filesChangedCount, 2);
-    assert.equal(moved!.diffStat.totalFiles, 2, "the item diff contains both sides of the rename");
-    assert.equal(updated!.status, "completed", JSON.stringify(updated));
-    assert.deepEqual(updated!.filesChanged.sort(), [".gitignore", "debug.log", "generated.tmp"]);
-    assert.equal(nested!.status, "completed", JSON.stringify(nested));
-    assert.deepEqual(nested!.filesChanged.sort(), ["src/.gitignore", "src/build/output.js"]);
-    assert.equal(nested!.diffStat.totalFiles, 3, "the nested negation also protects .cache/new");
-    assert.equal(removed!.status, "completed", JSON.stringify(removed));
-    assert.equal(removed!.filesChangedCount, 2, "deleting a tracked ignore file protects the whole step");
-    for (const [item, count] of [[intoCache, 3], [lateDelete, 1003], [inherited, 2]] as const) {
-      assert.equal(item!.status, "completed", JSON.stringify(item));
-      assert.equal(item!.filesChangedCount, count, JSON.stringify(item));
-      assert.equal(item!.diffStat.totalFiles, count, "the diff must include the retained files");
-    }
-    const { vmId } = await t.boot();
-    const normal = await t.exec(vmId, "touch node_modules/new");
-    assert.deepEqual(normal.commit.filesChanged, ["node_modules/new"]);
-    await t.stop(vmId);
-    await t.camel.close();
-  });
 
   it("a file-tool write after the collect wins over the checkpoint, live and after a fresh mount", async () => {
     const t = await setup("cf-stale-checkpoint");

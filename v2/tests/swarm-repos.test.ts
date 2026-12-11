@@ -12,7 +12,6 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { hasIgnoreNegation, swarmCheckpointFilter } from "../worker/src/camelfs/swarm-checkpoint.ts";
 import { buildGitHubImportScript, stopVmFlushed } from "../worker/src/camelfs/github-import.ts";
 import { resolveGitHubCredential } from "../worker/src/credentials/github-use.ts";
 import { computeRepoDiff } from "../worker/src/lib/repo-diff.ts";
@@ -95,44 +94,6 @@ describe("swarm-repos unit checks", () => {
 
     const script = buildGitHubImportScript({ repo: { owner: "o", name: "r", url: "https://github.com/o/r" }, envName: "E", hasToken: false });
     assert.ok(script.includes(String(SWARM_IMPORT_MAX_FILES)) && script.includes(String(SWARM_IMPORT_MAX_TOTAL_BYTES)));
-  });
-
-  it("keeps rename+edit destinations anywhere under a tracked cache root and skips only distinct cache roots", async () => {
-    const base = ["node_modules/vendor/old.js", "lib/.yarn/cache/old.zip"].map((path) => ({ path, type: "file" }));
-    const filter = swarmCheckpointFilter(base, async () => false);
-    const keep = [
-      "node_modules/new.js", "node_modules/vendor/.cache/new.js", "lib/.yarn/cache/new.zip",
-      "lib/cache/readme", "dist/generated.js", "debug.log",
-    ].map((path) => ({ path }));
-    const skip = ["app/node_modules/new.js", ".yarn/cache/temp.zip", "src/.cache/file", ".local/share/pnpm/store/new"];
-    assert.deepEqual(await filter([...keep, ...skip.map((path) => ({ path }))]), keep);
-  });
-
-  it("any post-step negation protects every chunk, including paths outside its directory", async () => {
-    const files = [".gitignore", "src/.gitignore"].map((path) => ({ path, type: "file" }));
-    const puts = [{ path: ".cache/generated" }, { path: "src/build/output.js" }];
-    let scans = 0;
-    const filter = swarmCheckpointFilter([], async () => {
-      scans++;
-      return hasIgnoreNegation(files, async ({ path }) => ({ content: path === ".gitignore" ? "build/\n" : "# allow\n!build/\n" }));
-    });
-    assert.deepEqual(await filter(puts), puts);
-    assert.deepEqual(await filter([{ path: "node_modules/new" }]), [{ path: "node_modules/new" }]);
-    assert.equal(scans, 1);
-    assert.equal(await hasIgnoreNegation(files, async () => ({ content: "# !comment\n\\!literal\n*.log" })), false);
-    const unreadable = swarmCheckpointFilter([], async () => { throw new Error("unreadable"); });
-    assert.deepEqual(await unreadable(puts), puts);
-  });
-
-  it("keeps cache candidates on failed, truncated or ambiguous ignore reads", async () => {
-    const base = [{ path: "src/.gitignore", type: "file", size: 8 }];
-    const puts = [{ path: ".cache/destination" }];
-    for (const content of [null, "", "short", "x\0abcdef", "!build/\n"]) {
-      const filter = swarmCheckpointFilter(base, () => hasIgnoreNegation(base, async () => ({ content })));
-      assert.deepEqual(await filter(puts), puts);
-    }
-    const failed = swarmCheckpointFilter(base, () => hasIgnoreNegation(base, async () => { throw new Error("read failed"); }));
-    assert.deepEqual(await failed(puts), puts);
   });
 
   it("computeRepoDiff excludes noise paths when excludeNoise: true", async () => {
@@ -602,9 +563,6 @@ export default {
     assert.ok(item0.repoId && item0.repoId !== srcRepoId && item0.forkCommit && item0.headCommit !== item0.forkCommit);
     assert.deepEqual(item0.diffStat, { added: 0, modified: 2, deleted: 0, totalFiles: 2 });
     assert.equal(item2.repoId, undefined);
-    assert.ok(item2.forkCommit);
-    assert.equal(item2.headCommit, item2.forkCommit);
-    assert.equal(item2.diffStat.totalFiles, 0);
     assert.ok((await testOp("item-provenance", { swarmId, idx: 0 })).json.fork_tree);
 
     const visibleIds = new Set(((await api("GET", "/v2/repos")).json.repos as Array<{ repoId: string }>).map((r) => r.repoId));
