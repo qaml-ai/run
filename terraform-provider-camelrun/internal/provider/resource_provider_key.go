@@ -7,14 +7,13 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/qaml-ai/terraform-provider-camelrun/internal/client"
 )
@@ -102,38 +101,23 @@ func providerRecordPath(scope, provider string) string {
 }
 
 func (r *providerKeyResource) find(ctx context.Context, scope, provider string, diags *diag.Diagnostics) map[string]any {
-	var list struct {
-		Providers []map[string]any `json:"providers"`
-	}
 	p := "/v2/providers"
 	if scope != "" {
 		p = "/v2/key-scopes/" + client.Seg(scope) + "/providers"
 	}
-	if err := r.client.Get(ctx, p, url.Values{}, &list); err != nil {
-		apiError(diags, "Reading provider keys", err)
-		return nil
-	}
-	for _, rec := range list.Providers {
-		if name, _ := rec["provider"].(string); strings.EqualFold(name, provider) {
-			return rec
-		}
-	}
-	return nil
+	return r.findInList(ctx, p, url.Values{}, "providers", "Reading provider keys", false, func(rec map[string]any) bool {
+		name, _ := rec["provider"].(string)
+		return strings.EqualFold(name, provider)
+	}, diags)
 }
 
 func providerKeyState(s schema.Schema, scope string, api map[string]any, prior values) values {
-	attrTypes := s.Type().(basetypes.ObjectType).AttrTypes
-	p := func(n string) attr.Value {
-		if prior == nil {
-			return nil
-		}
-		return prior[n]
-	}
+	attrTypes := attrTypesOf(s)
 	out := values{}
 	for _, n := range []string{"base_url", "api_style", "model_aliases", "models", "updated_at"} {
-		out[n] = fromAPI(api[camel(n)], attrTypes[n], p(n))
+		out[n] = fromAPI(api[camel(n)], attrTypes[n], prior[n])
 	}
-	out["provider_name"] = fromAPI(api["provider"], types.StringType, p("provider_name"))
+	out["provider_name"] = fromAPI(api["provider"], types.StringType, prior["provider_name"])
 	provider := strOf(out["provider_name"])
 	out["id"] = types.StringValue(provider)
 	out["key_scope"] = types.StringNull()
@@ -142,7 +126,7 @@ func providerKeyState(s schema.Schema, scope string, api map[string]any, prior v
 		out["key_scope"] = types.StringValue(scope)
 	}
 	out["credentials_wo_version"] = types.Int64Null()
-	if v := p("credentials_wo_version"); v != nil && !v.IsUnknown() {
+	if v := prior["credentials_wo_version"]; v != nil && !v.IsUnknown() {
 		out["credentials_wo_version"] = v
 	}
 	clearWriteOnly(s, out)
@@ -170,7 +154,7 @@ func (r *providerKeyResource) put(ctx context.Context, s schema.Schema, plan, co
 	return true
 }
 
-func (r *providerKeyResource) finish(ctx context.Context, s schema.Schema, plan values, into *tftypesValue, diags *diag.Diagnostics) {
+func (r *providerKeyResource) finish(ctx context.Context, s schema.Schema, plan values, into *tftypes.Value, diags *diag.Diagnostics) {
 	scope := strOf(plan["key_scope"])
 	api := r.find(ctx, scope, strOf(plan["provider_name"]), diags)
 	if diags.HasError() {
@@ -185,10 +169,7 @@ func (r *providerKeyResource) finish(ctx context.Context, s schema.Schema, plan 
 	if strings.EqualFold(strOf(plan["provider_name"]), strOf(st["provider_name"])) {
 		st["provider_name"] = plan["provider_name"]
 	}
-	raw, d := encode(ctx, s, st)
-	if !addDiags(diags, d) {
-		*into = raw
-	}
+	storeState(ctx, s, st, into, diags)
 }
 
 func (r *providerKeyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -223,10 +204,7 @@ func (r *providerKeyResource) Read(ctx context.Context, req resource.ReadRequest
 	if strings.EqualFold(strOf(state["provider_name"]), strOf(st["provider_name"])) {
 		st["provider_name"] = state["provider_name"]
 	}
-	raw, d := encode(ctx, s, st)
-	if !addDiags(&resp.Diagnostics, d) {
-		resp.State.Raw = raw
-	}
+	storeState(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *providerKeyResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -249,9 +227,7 @@ func (r *providerKeyResource) Delete(ctx context.Context, req resource.DeleteReq
 		return
 	}
 	provider := strings.ToLower(strOf(state["provider_name"]))
-	if _, err := r.client.Do(ctx, client.Request{Method: http.MethodDelete, Path: providerRecordPath(strOf(state["key_scope"]), provider)}, nil); err != nil && !client.IsNotFound(err) {
-		apiError(&resp.Diagnostics, "Deleting provider key "+provider, err)
-	}
+	r.deletePath(ctx, providerRecordPath(strOf(state["key_scope"]), provider), "Deleting provider key "+provider, &resp.Diagnostics)
 }
 
 func (r *providerKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -268,8 +244,5 @@ func (r *providerKeyResource) ImportState(ctx context.Context, req resource.Impo
 		resp.Diagnostics.AddError("Importing provider key", "no provider key "+req.ID)
 		return
 	}
-	raw, d := encode(ctx, s, providerKeyState(s, scope, api, nil))
-	if !addDiags(&resp.Diagnostics, d) {
-		resp.State.Raw = raw
-	}
+	storeState(ctx, s, providerKeyState(s, scope, api, nil), &resp.State.Raw, &resp.Diagnostics)
 }

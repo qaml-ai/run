@@ -12,7 +12,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	"github.com/qaml-ai/terraform-provider-camelrun/internal/client"
 )
@@ -67,23 +66,13 @@ func (r *tokenResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 }
 
 func (r *tokenResource) find(ctx context.Context, id string, diags *diag.Diagnostics) map[string]any {
-	var list struct {
-		Tokens []map[string]any `json:"tokens"`
-	}
-	if err := r.client.Get(ctx, "/v2/tokens", nil, &list); err != nil {
-		apiError(diags, "Reading API keys", err)
-		return nil
-	}
-	for _, t := range list.Tokens {
-		if t["id"] == id {
-			return t
-		}
-	}
-	return nil
+	return r.findInList(ctx, "/v2/tokens", nil, "tokens", "Reading API keys", false, func(t map[string]any) bool {
+		return t["id"] == id
+	}, diags)
 }
 
 func tokenState(s schema.Schema, api map[string]any, prior values) values {
-	attrTypes := s.Type().(basetypes.ObjectType).AttrTypes
+	attrTypes := attrTypesOf(s)
 	out := values{}
 	for _, name := range []string{"id", "name", "scopes", "prefix", "created_at"} {
 		out[name] = fromAPI(api[camel(name)], attrTypes[name], prior[name])
@@ -93,13 +82,6 @@ func tokenState(s schema.Schema, api map[string]any, prior values) values {
 		out["token"] = prior["token"]
 	}
 	return out
-}
-
-func (r *tokenResource) store(ctx context.Context, s schema.Schema, st values, into *tftypesValue, diags *diag.Diagnostics) {
-	raw, d := encode(ctx, s, st)
-	if !addDiags(diags, d) {
-		*into = raw
-	}
 }
 
 func (r *tokenResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -120,7 +102,7 @@ func (r *tokenResource) Create(ctx context.Context, req resource.CreateRequest, 
 	if tok, ok := out["token"].(string); ok {
 		plan["token"] = types.StringValue(tok)
 	}
-	r.store(ctx, s, tokenState(s, out, plan), &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, tokenState(s, out, plan), &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *tokenResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -137,7 +119,7 @@ func (r *tokenResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		resp.State.RemoveResource(ctx)
 		return
 	}
-	r.store(ctx, s, tokenState(s, api, state), &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, tokenState(s, api, state), &resp.State.Raw, &resp.Diagnostics)
 }
 
 // Update has nothing to send: every configurable attribute replaces the key.
@@ -152,9 +134,7 @@ func (r *tokenResource) Delete(ctx context.Context, req resource.DeleteRequest, 
 		return
 	}
 	id := strOf(state["id"])
-	if _, err := r.client.Do(ctx, client.Request{Method: http.MethodDelete, Path: "/v2/tokens/" + client.Seg(id)}, nil); err != nil && !client.IsNotFound(err) {
-		apiError(&resp.Diagnostics, "Revoking API key "+strOf(state["name"]), err)
-	}
+	r.deletePath(ctx, "/v2/tokens/"+client.Seg(id), "Revoking API key "+strOf(state["name"]), &resp.Diagnostics)
 }
 
 func (r *tokenResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -167,5 +147,5 @@ func (r *tokenResource) ImportState(ctx context.Context, req resource.ImportStat
 		resp.Diagnostics.AddError("Importing API key", "no API key has the id "+req.ID)
 		return
 	}
-	r.store(ctx, s, tokenState(s, api, nil), &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, tokenState(s, api, nil), &resp.State.Raw, &resp.Diagnostics)
 }

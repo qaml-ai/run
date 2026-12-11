@@ -8,8 +8,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
 	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
-	"github.com/hashicorp/terraform-plugin-framework/attr"
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -19,7 +17,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	"github.com/qaml-ai/terraform-provider-camelrun/internal/client"
 )
@@ -210,26 +207,20 @@ func channelAccess(plan values) (map[string]any, bool) {
 }
 
 func channelState(s schema.Schema, api map[string]any, prior values) values {
-	attrTypes := s.Type().(basetypes.ObjectType).AttrTypes
-	p := func(n string) attr.Value {
-		if prior == nil {
-			return nil
-		}
-		return prior[n]
-	}
+	attrTypes := attrTypesOf(s)
 	out := values{}
 	for _, name := range channelReadable {
-		out[name] = fromAPI(api[camel(name)], attrTypes[name], p(name))
+		out[name] = fromAPI(api[camel(name)], attrTypes[name], prior[name])
 	}
 	// The API reports the agent's id; keep a key the configuration gave for it.
-	if pa := p("agent"); known(pa) && known(out["agent"]) && strOf(pa) != strOf(out["agent"]) {
+	if pa := prior["agent"]; known(pa) && known(out["agent"]) && strOf(pa) != strOf(out["agent"]) {
 		out["agent"] = pa
 	}
-	if pa := p("agent"); known(pa) && !known(out["agent"]) {
+	if pa := prior["agent"]; known(pa) && !known(out["agent"]) {
 		out["agent"] = types.StringNull()
 	}
 	for _, name := range []string{"agent_config", "credentials_wo_version", "secret_wo_version", "confirm_anyone", "shared_agent", "pair_url", "pairing_code"} {
-		if v := p(name); v != nil && !v.IsUnknown() {
+		if v := prior[name]; v != nil && !v.IsUnknown() {
 			out[name] = v
 		} else {
 			out[name] = nullOf(attrTypes[name])
@@ -243,13 +234,6 @@ func channelState(s schema.Schema, api map[string]any, prior values) values {
 	}
 	clearWriteOnly(s, out)
 	return out
-}
-
-func (r *channelResource) store(ctx context.Context, st values, into *tftypesValue, diags *diag.Diagnostics) {
-	raw, d := encode(ctx, channelSchema(), st)
-	if !addDiags(diags, d) {
-		*into = raw
-	}
 }
 
 func (r *channelResource) get(ctx context.Context, id string) (map[string]any, error) {
@@ -306,7 +290,7 @@ func (r *channelResource) Create(ctx context.Context, req resource.CreateRequest
 			api[k] = v
 		}
 	}
-	r.store(ctx, channelState(s, api, plan), &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, channelState(s, api, plan), &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *channelResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -324,7 +308,7 @@ func (r *channelResource) Read(ctx context.Context, req resource.ReadRequest, re
 		apiError(&resp.Diagnostics, "Reading channel "+strOf(state["id"]), err)
 		return
 	}
-	r.store(ctx, channelState(s, api, state), &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, channelState(s, api, state), &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *channelResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -400,7 +384,7 @@ func (r *channelResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 	plan["pair_url"], plan["pairing_code"] = state["pair_url"], state["pairing_code"]
-	r.store(ctx, channelState(s, api, plan), &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, channelState(s, api, plan), &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *channelResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -410,9 +394,7 @@ func (r *channelResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	id := strOf(state["id"])
-	if _, err := r.client.Do(ctx, client.Request{Method: http.MethodDelete, Path: "/v2/channels/" + client.Seg(id)}, nil); err != nil && !client.IsNotFound(err) {
-		apiError(&resp.Diagnostics, "Deleting channel "+id, err)
-	}
+	r.deletePath(ctx, "/v2/channels/"+client.Seg(id), "Deleting channel "+id, &resp.Diagnostics)
 }
 
 func (r *channelResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -421,5 +403,6 @@ func (r *channelResource) ImportState(ctx context.Context, req resource.ImportSt
 		apiError(&resp.Diagnostics, "Importing channel "+req.ID, err)
 		return
 	}
-	r.store(ctx, channelState(channelSchema(), api, nil), &resp.State.Raw, &resp.Diagnostics)
+	s := channelSchema()
+	storeState(ctx, s, channelState(s, api, nil), &resp.State.Raw, &resp.Diagnostics)
 }

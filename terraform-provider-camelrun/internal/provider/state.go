@@ -11,14 +11,16 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-type tftypesValue = tftypes.Value
+type typedSchema interface {
+	Type() attr.Type
+}
 
 // values is a resource's attributes by name: the generic form every resource here reads its plan, config and state
 // in, so the API conversion in convert.go applies to all of them.
 type values map[string]attr.Value
 
 // readValues decodes raw (a plan, config or state) with the schema's type. It returns nil for a null raw value.
-func readValues(ctx context.Context, s schema.Schema, raw tftypes.Value) (values, diag.Diagnostics) {
+func readValues(ctx context.Context, s typedSchema, raw tftypes.Value) (values, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	if raw.IsNull() {
 		return nil, diags
@@ -41,18 +43,18 @@ func readValues(ctx context.Context, s schema.Schema, raw tftypes.Value) (values
 }
 
 // encode is vals as the schema's raw value. An attribute vals leaves out is null.
-func encode(ctx context.Context, s schema.Schema, vals values) (tftypes.Value, diag.Diagnostics) {
+func encode(ctx context.Context, s typedSchema, vals values) (tftypes.Value, diag.Diagnostics) {
 	var diags diag.Diagnostics
-	objType := s.Type().(basetypes.ObjectType)
+	attrTypes := attrTypesOf(s)
 	attrs := map[string]attr.Value{}
-	for name, t := range objType.AttrTypes {
+	for name, t := range attrTypes {
 		if v, ok := vals[name]; ok && v != nil {
 			attrs[name] = v
 		} else {
 			attrs[name] = nullOf(t)
 		}
 	}
-	obj, d := types.ObjectValue(objType.AttrTypes, attrs)
+	obj, d := types.ObjectValue(attrTypes, attrs)
 	diags.Append(d...)
 	if diags.HasError() {
 		return tftypes.Value{}, diags
@@ -64,9 +66,20 @@ func encode(ctx context.Context, s schema.Schema, vals values) (tftypes.Value, d
 	return raw, diags
 }
 
+func storeState(ctx context.Context, s typedSchema, vals values, into *tftypes.Value, diags *diag.Diagnostics) {
+	raw, d := encode(ctx, s, vals)
+	if !addDiags(diags, d) {
+		*into = raw
+	}
+}
+
+func attrTypesOf(s typedSchema) map[string]attr.Type {
+	return s.Type().(basetypes.ObjectType).AttrTypes
+}
+
 // attrType is the type of the schema's top-level attribute name.
-func attrType(s schema.Schema, name string) attr.Type {
-	return s.Type().(basetypes.ObjectType).AttrTypes[name]
+func attrType(s typedSchema, name string) attr.Type {
+	return attrTypesOf(s)[name]
 }
 
 // writeOnlyNames lists the schema's top-level write-only attributes: they are never kept in state.

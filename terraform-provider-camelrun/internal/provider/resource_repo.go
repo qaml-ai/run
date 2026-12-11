@@ -11,7 +11,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	"github.com/qaml-ai/terraform-provider-camelrun/internal/client"
 )
@@ -66,20 +65,13 @@ func (r *repoResource) read(ctx context.Context, s schema.Schema, id string, dia
 		apiError(diags, "Reading repo "+id, err)
 		return nil
 	}
-	attrTypes := s.Type().(basetypes.ObjectType).AttrTypes
+	attrTypes := attrTypesOf(s)
 	out := values{}
 	for name, t := range attrTypes {
 		out[name] = fromAPI(api[camel(name)], t, nil)
 	}
 	out["id"] = fromAPI(api["repoId"], types.StringType, nil)
 	return out
-}
-
-func (r *repoResource) store(ctx context.Context, s schema.Schema, st values, into *tftypesValue, diags *diag.Diagnostics) {
-	raw, d := encode(ctx, s, st)
-	if !addDiags(diags, d) {
-		*into = raw
-	}
 }
 
 func (r *repoResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -105,7 +97,7 @@ func (r *repoResource) Create(ctx context.Context, req resource.CreateRequest, r
 		}
 		return
 	}
-	r.store(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *repoResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -122,7 +114,7 @@ func (r *repoResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 		resp.State.RemoveResource(ctx)
 		return
 	}
-	r.store(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
 }
 
 // Update has nothing to send: every configurable attribute replaces the repo.
@@ -137,9 +129,7 @@ func (r *repoResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 		return
 	}
 	id := strOf(state["id"])
-	if _, err := r.client.Do(ctx, client.Request{Method: http.MethodDelete, Path: "/v2/repos/" + client.Seg(id)}, nil); err != nil && !client.IsNotFound(err) {
-		apiError(&resp.Diagnostics, "Deleting repo "+id, err)
-	}
+	r.deletePath(ctx, "/v2/repos/"+client.Seg(id), "Deleting repo "+id, &resp.Diagnostics)
 }
 
 func (r *repoResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -152,5 +142,5 @@ func (r *repoResource) ImportState(ctx context.Context, req resource.ImportState
 		resp.Diagnostics.AddError("Importing repo", "no repo has the id "+req.ID)
 		return
 	}
-	r.store(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
 }

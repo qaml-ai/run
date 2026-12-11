@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -15,7 +14,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	"github.com/qaml-ai/terraform-provider-camelrun/internal/client"
 )
@@ -88,48 +86,28 @@ func (r *scheduleResource) ConfigValidators(context.Context) []resource.ConfigVa
 
 func schedulesPath(agent string) string { return "/v2/agents/" + client.Seg(agent) + "/schedules" }
 
-func (r *scheduleResource) find(ctx context.Context, agent, id string, diags *diag.Diagnostics) (map[string]any, bool) {
-	var list struct {
-		Schedules []map[string]any `json:"schedules"`
-	}
-	err := r.client.Get(ctx, schedulesPath(agent), nil, &list)
-	if client.IsNotFound(err) {
-		return nil, false
-	}
-	if err != nil {
-		apiError(diags, "Reading the schedules of agent "+agent, err)
-		return nil, false
-	}
-	for _, s := range list.Schedules {
-		if s["id"] == id {
-			return s, true
-		}
-	}
-	return nil, false
+func (r *scheduleResource) find(ctx context.Context, agent, id string, diags *diag.Diagnostics) map[string]any {
+	return r.findInList(ctx, schedulesPath(agent), nil, "schedules", "Reading the schedules of agent "+agent, true, func(s map[string]any) bool {
+		return s["id"] == id
+	}, diags)
 }
 
 func scheduleState(s schema.Schema, agent string, api map[string]any, prior values) values {
-	attrTypes := s.Type().(basetypes.ObjectType).AttrTypes
-	p := func(n string) attr.Value {
-		if prior == nil {
-			return nil
-		}
-		return prior[n]
-	}
+	attrTypes := attrTypesOf(s)
 	id, _ := api["id"].(string)
 	out := values{
 		"id":               types.StringValue(agent + "/" + id),
 		"agent":            types.StringValue(agent),
 		"schedule_id":      types.StringValue(id),
-		"prompt":           fromAPI(api["prompt"], types.StringType, p("prompt")),
-		"interval_seconds": fromAPI(api["intervalSeconds"], types.Int64Type, p("interval_seconds")),
-		"cron":             fromAPI(api["cronExpr"], types.StringType, p("cron")),
-		"time_zone":        fromAPI(api["timeZone"], types.StringType, p("time_zone")),
-		"enabled":          fromAPI(api["enabled"], types.BoolType, p("enabled")),
+		"prompt":           fromAPI(api["prompt"], types.StringType, prior["prompt"]),
+		"interval_seconds": fromAPI(api["intervalSeconds"], types.Int64Type, prior["interval_seconds"]),
+		"cron":             fromAPI(api["cronExpr"], types.StringType, prior["cron"]),
+		"time_zone":        fromAPI(api["timeZone"], types.StringType, prior["time_zone"]),
+		"enabled":          fromAPI(api["enabled"], types.BoolType, prior["enabled"]),
 		"next_due_at":      fromAPI(api["nextDueAt"], attrTypes["next_due_at"], nil),
 		"run_at":           types.StringNull(),
 	}
-	if v := p("run_at"); v != nil && !v.IsUnknown() {
+	if v := prior["run_at"]; v != nil && !v.IsUnknown() {
 		out["run_at"] = v
 	}
 	return out
@@ -157,13 +135,6 @@ func (r *scheduleResource) save(ctx context.Context, plan values, diags *diag.Di
 	return out
 }
 
-func (r *scheduleResource) store(ctx context.Context, st values, into *tftypesValue, diags *diag.Diagnostics) {
-	raw, d := encode(ctx, scheduleSchema(), st)
-	if !addDiags(diags, d) {
-		*into = raw
-	}
-}
-
 func (r *scheduleResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	s := scheduleSchema()
 	plan, d := readValues(ctx, s, req.Plan.Raw)
@@ -174,7 +145,7 @@ func (r *scheduleResource) Create(ctx context.Context, req resource.CreateReques
 	if out == nil {
 		return
 	}
-	r.store(ctx, scheduleState(s, strOf(plan["agent"]), out, plan), &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, scheduleState(s, strOf(plan["agent"]), out, plan), &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *scheduleResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -184,15 +155,15 @@ func (r *scheduleResource) Read(ctx context.Context, req resource.ReadRequest, r
 		return
 	}
 	agent := strOf(state["agent"])
-	api, ok := r.find(ctx, agent, strOf(state["schedule_id"]), &resp.Diagnostics)
+	api := r.find(ctx, agent, strOf(state["schedule_id"]), &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !ok {
+	if api == nil {
 		resp.State.RemoveResource(ctx)
 		return
 	}
-	r.store(ctx, scheduleState(s, agent, api, state), &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, scheduleState(s, agent, api, state), &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *scheduleResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -210,7 +181,7 @@ func (r *scheduleResource) Update(ctx context.Context, req resource.UpdateReques
 	if out == nil {
 		return
 	}
-	r.store(ctx, scheduleState(s, strOf(plan["agent"]), out, plan), &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, scheduleState(s, strOf(plan["agent"]), out, plan), &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *scheduleResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -221,9 +192,7 @@ func (r *scheduleResource) Delete(ctx context.Context, req resource.DeleteReques
 	}
 	agent := strOf(state["agent"])
 	path := schedulesPath(agent) + "/" + client.Seg(strOf(state["schedule_id"]))
-	if _, err := r.client.Do(ctx, client.Request{Method: http.MethodDelete, Path: path}, nil); err != nil && !client.IsNotFound(err) {
-		apiError(&resp.Diagnostics, "Deleting a schedule of agent "+agent, err)
-	}
+	r.deletePath(ctx, path, "Deleting a schedule of agent "+agent, &resp.Diagnostics)
 }
 
 func (r *scheduleResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -233,13 +202,14 @@ func (r *scheduleResource) ImportState(ctx context.Context, req resource.ImportS
 		return
 	}
 	agent, id := req.ID[:i], req.ID[i+1:]
-	api, ok := r.find(ctx, agent, id, &resp.Diagnostics)
+	api := r.find(ctx, agent, id, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !ok {
+	if api == nil {
 		resp.Diagnostics.AddError("Importing schedule", "agent "+agent+" has no schedule "+id)
 		return
 	}
-	r.store(ctx, scheduleState(scheduleSchema(), agent, api, nil), &resp.State.Raw, &resp.Diagnostics)
+	s := scheduleSchema()
+	storeState(ctx, s, scheduleState(s, agent, api, nil), &resp.State.Raw, &resp.Diagnostics)
 }

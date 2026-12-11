@@ -13,7 +13,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	"github.com/qaml-ai/terraform-provider-camelrun/internal/client"
 )
@@ -79,23 +78,13 @@ func (r *webhookResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 
 // find reads the webhook from `GET /v2/webhooks` (the API has no single-webhook read).
 func (r *webhookResource) find(ctx context.Context, id string, diags *diag.Diagnostics) map[string]any {
-	var list struct {
-		Webhooks []map[string]any `json:"webhooks"`
-	}
-	if err := r.client.Get(ctx, "/v2/webhooks", nil, &list); err != nil {
-		apiError(diags, "Reading webhooks", err)
-		return nil
-	}
-	for _, w := range list.Webhooks {
-		if w["id"] == id {
-			return w
-		}
-	}
-	return nil
+	return r.findInList(ctx, "/v2/webhooks", nil, "webhooks", "Reading webhooks", false, func(w map[string]any) bool {
+		return w["id"] == id
+	}, diags)
 }
 
 func webhookState(s schema.Schema, api map[string]any, prior values) values {
-	attrTypes := s.Type().(basetypes.ObjectType).AttrTypes
+	attrTypes := attrTypesOf(s)
 	out := values{}
 	for _, name := range []string{"id", "url", "events", "enabled", "created_at"} {
 		out[name] = fromAPI(api[camel(name)], attrTypes[name], prior[name])
@@ -112,13 +101,6 @@ func webhookState(s schema.Schema, api map[string]any, prior values) values {
 	}
 	clearWriteOnly(s, out)
 	return out
-}
-
-func (r *webhookResource) store(ctx context.Context, s schema.Schema, st values, into *tftypesValue, diags *diag.Diagnostics) {
-	raw, d := encode(ctx, s, st)
-	if !addDiags(diags, d) {
-		*into = raw
-	}
 }
 
 func (r *webhookResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -169,7 +151,7 @@ func (r *webhookResource) Create(ctx context.Context, req resource.CreateRequest
 		}
 		return
 	}
-	r.store(ctx, s, webhookState(s, api, plan), &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, webhookState(s, api, plan), &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *webhookResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -186,7 +168,7 @@ func (r *webhookResource) Read(ctx context.Context, req resource.ReadRequest, re
 		resp.State.RemoveResource(ctx)
 		return
 	}
-	r.store(ctx, s, webhookState(s, api, state), &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, webhookState(s, api, state), &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *webhookResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -210,7 +192,7 @@ func (r *webhookResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 	plan["signing_secret"] = state["signing_secret"]
-	r.store(ctx, s, webhookState(s, out, plan), &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, webhookState(s, out, plan), &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *webhookResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -220,9 +202,7 @@ func (r *webhookResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	id := strOf(state["id"])
-	if _, err := r.client.Do(ctx, client.Request{Method: http.MethodDelete, Path: "/v2/webhooks/" + client.Seg(id)}, nil); err != nil && !client.IsNotFound(err) {
-		apiError(&resp.Diagnostics, "Deleting webhook "+id, err)
-	}
+	r.deletePath(ctx, "/v2/webhooks/"+client.Seg(id), "Deleting webhook "+id, &resp.Diagnostics)
 }
 
 func (r *webhookResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -235,7 +215,7 @@ func (r *webhookResource) ImportState(ctx context.Context, req resource.ImportSt
 		resp.Diagnostics.AddError("Importing webhook", "no webhook has the id "+req.ID)
 		return
 	}
-	r.store(ctx, s, webhookState(s, api, nil), &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, webhookState(s, api, nil), &resp.State.Raw, &resp.Diagnostics)
 }
 
 func webhookExistsMessage(id string) string {

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -259,15 +260,6 @@ func agentBody(s schema.Schema, plan, config values) map[string]any {
 	return body
 }
 
-func contains(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *agentResource) upsert(ctx context.Context, s schema.Schema, plan, config, state values, diags *diag.Diagnostics) (map[string]any, bool) {
 	body := agentBody(s, plan, config)
 	serverHeaders := headersByName(config["mcp_server_headers_wo"])
@@ -310,8 +302,11 @@ func (r *agentResource) upsert(ctx context.Context, s schema.Schema, plan, confi
 // agentState is the resource's state from an API agent (`GET /v2/agents/:idOrKey`), with prior the plan or state it
 // replaces (nil after an import).
 func agentState(s schema.Schema, api map[string]any, prior values) values {
-	attrTypes := s.Type().(basetypes.ObjectType).AttrTypes
-	api = copyMap(api)
+	attrTypes := attrTypesOf(s)
+	api = maps.Clone(api)
+	if api == nil {
+		api = map[string]any{}
+	}
 	effectiveInstance := ""
 	if sb, ok := api["sandbox"].(map[string]any); ok {
 		effectiveInstance, _ = sb["instanceType"].(string)
@@ -323,7 +318,7 @@ func agentState(s schema.Schema, api map[string]any, prior values) values {
 			delete(api, "sandbox")
 		} else if known(priorSandbox) {
 			if po, ok := priorSandbox.(basetypes.ObjectValue); ok && po.Attributes()["instance_type"].IsNull() {
-				c := copyMap(sb)
+				c := maps.Clone(sb)
 				delete(c, "instanceType")
 				api["sandbox"] = c
 			}
@@ -363,14 +358,6 @@ func agentState(s schema.Schema, api map[string]any, prior values) values {
 	return out
 }
 
-func copyMap(m map[string]any) map[string]any {
-	c := make(map[string]any, len(m))
-	for k, v := range m {
-		c[k] = v
-	}
-	return c
-}
-
 func (r *agentResource) get(ctx context.Context, idOrKey string) (map[string]any, error) {
 	var api map[string]any
 	err := r.client.Get(ctx, "/v2/agents/"+client.Seg(idOrKey), nil, &api)
@@ -405,16 +392,7 @@ func (r *agentResource) Create(ctx context.Context, req resource.CreateRequest, 
 	} else {
 		plan["agent_token"] = types.StringNull()
 	}
-	r.setState(ctx, s, api, plan, &resp.State.Raw, &resp.Diagnostics)
-}
-
-func (r *agentResource) setState(ctx context.Context, s schema.Schema, api map[string]any, prior values, into *tftypesValue, diags *diag.Diagnostics) {
-	st := agentState(s, api, prior)
-	raw, d := encode(ctx, s, st)
-	if addDiags(diags, d) {
-		return
-	}
-	*into = raw
+	storeState(ctx, s, agentState(s, api, plan), &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *agentResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -432,7 +410,7 @@ func (r *agentResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		apiError(&resp.Diagnostics, "Reading agent "+strOf(state["key"]), err)
 		return
 	}
-	r.setState(ctx, s, api, state, &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, agentState(s, api, state), &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *agentResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -465,7 +443,7 @@ func (r *agentResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	if tok, ok := out["agentToken"].(string); ok && tok != "" {
 		plan["agent_token"] = types.StringValue(tok)
 	}
-	r.setState(ctx, s, api, plan, &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, agentState(s, api, plan), &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *agentResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -528,6 +506,6 @@ func (r *agentResource) ImportState(ctx context.Context, req resource.ImportStat
 		apiError(&resp.Diagnostics, "Importing agent "+req.ID, err)
 		return
 	}
-	r.setState(ctx, s, api, nil, &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, agentState(s, api, nil), &resp.State.Raw, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("keep_repo_on_destroy"), false)...)
 }
