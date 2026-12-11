@@ -150,11 +150,15 @@ interface ConflictState {
   paths: string[];
 }
 
+const ensuredDreamTablesGen = new WeakMap<Agent, number>();
+
 /**
  * Lazily creates `dream_jobs` and `dream_chunks` in this AgentDO's SQLite database so agents that never
  * run dream jobs pay zero extra schema writes on boot.
  */
-export function ensureDreamTables(sql: SqlStorage): void {
+function ensureDreamTables(t: Agent): SqlStorage {
+  const sql = t.ctx.storage.sql;
+  if (ensuredDreamTablesGen.get(t) === t.storageGeneration) return sql;
   sql.exec(`
     CREATE TABLE IF NOT EXISTS dream_jobs (
       id TEXT PRIMARY KEY,
@@ -213,6 +217,8 @@ export function ensureDreamTables(sql: SqlStorage): void {
   if (!chunkCols.has("watermarks_json")) sql.exec("ALTER TABLE dream_chunks ADD COLUMN watermarks_json TEXT");
   if (!chunkCols.has("meta_json")) sql.exec("ALTER TABLE dream_chunks ADD COLUMN meta_json TEXT");
   if (!chunkCols.has("response_text")) sql.exec("ALTER TABLE dream_chunks ADD COLUMN response_text TEXT");
+  ensuredDreamTablesGen.set(t, t.storageGeneration);
+  return sql;
 }
 
 /** True when this AgentDO has a pending or running dream job (reads nothing if tables were never created). */
@@ -274,6 +280,18 @@ function parsePlanOverflow(raw: string | null, fallbackMore: boolean): DreamPlan
     }
   }
   return { more: fallbackMore, overflowChunks: fallbackMore ? 1 : 0, overflowAgents: [], overflowNotes: 0 };
+}
+
+function effectiveOverflowChunks(overflow: DreamPlanOverflow): number {
+  return overflow.more ? Math.max(overflow.overflowChunks, 1) : overflow.overflowChunks;
+}
+
+function setRuntimeKv(sql: SqlStorage, key: string, value: string): void {
+  sql.exec(
+    `INSERT INTO runtime_kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+    key,
+    value,
+  );
 }
 
 function parseChunkMeta(raw: string | null): DreamChunkMeta {
@@ -366,8 +384,7 @@ export async function drainDreamRunnerSettlements(t: Agent): Promise<AlarmJobOut
  */
 export async function enqueueDreamJob(t: Agent, spec: DreamJobSpec): Promise<{ id: string; queued: true }> {
   t.ensureSql();
-  const sql = t.ctx.storage.sql;
-  ensureDreamTables(sql);
+  const sql = ensureDreamTables(t);
   const now = Date.now();
   sql.exec(
     `INSERT OR IGNORE INTO dream_jobs
@@ -392,8 +409,7 @@ export async function enqueueDreamJob(t: Agent, spec: DreamJobSpec): Promise<{ i
 /** Cancels a local checkpointed dream job and removes its pending alarm step. */
 export async function cancelLocalDreamJob(t: Agent, jobId: string): Promise<{ cancelled: boolean }> {
   t.ensureSql();
-  const sql = t.ctx.storage.sql;
-  ensureDreamTables(sql);
+  const sql = ensureDreamTables(t);
   const row = readLocalDreamRow(sql, jobId);
   await t.alarmJobs.cancel(dreamStepJobId(jobId));
   if (!row) return { cancelled: false };
@@ -415,8 +431,7 @@ export async function inspectLocalDreamJob(t: Agent, jobId: string): Promise<{
   chunks: DreamChunkRow[];
 }> {
   t.ensureSql();
-  const sql = t.ctx.storage.sql;
-  ensureDreamTables(sql);
+  const sql = ensureDreamTables(t);
   const job = readLocalDreamRow(sql, jobId);
   const chunks = sql
     .exec<DreamChunkRow>(
@@ -448,7 +463,9 @@ async function syncJobToTenant(
 }
 
 async function isJobCancelled(t: Agent, tenantId: string, jobId: string): Promise<boolean> {
-  const row = readLocalDreamRow(t.ctx.storage.sql, jobId);
+  const row = t.ctx.storage.sql
+    .exec<{ status: string }>(`SELECT status FROM dream_jobs WHERE id = ?1`, jobId)
+    .toArray()[0];
   if (!row || row.status === "cancelled") return true;
   const tenant = getTenantStub(t.env, tenantId);
   const doc = (await tenant.compatGet(NS_DREAM, jobId)) as CoreDreamJob | null;
@@ -703,7 +720,6 @@ async function collectDreamLines(
 async function settleDreamCallDurably(
   t: Agent,
   opts: {
-    jobId: string;
     tenantId: string;
     model: string;
     agentId: string | null;
@@ -783,6 +799,82 @@ async function settleDreamCallDurably(
   }
 }
 
+function accumulateDreamUsage(
+  cur: DreamUsage,
+  completion: Awaited<ReturnType<typeof completePiModel>>,
+  isByok: boolean,
+): { nextUsage: DreamUsage; chunkUsageJson: string } {
+  const cost = isByok ? 0 : completion.costUsd;
+  const cacheReadTokens = completion.cacheReadTokens ?? 0;
+  return {
+    nextUsage: {
+      inputTokens: cur.inputTokens + completion.inputTokens,
+      outputTokens: cur.outputTokens + completion.outputTokens,
+      cacheReadTokens: cur.cacheReadTokens + cacheReadTokens,
+      cacheCreationTokens: cur.cacheCreationTokens,
+      costUsd: Number((cur.costUsd + cost).toFixed(8)),
+    },
+    chunkUsageJson: JSON.stringify({
+      inputTokens: completion.inputTokens,
+      outputTokens: completion.outputTokens,
+      cacheReadTokens,
+      costUsd: cost,
+    }),
+  };
+}
+
+async function runAndSettleDreamModelCall(
+  t: Agent,
+  params: {
+    dreamCtx: { env: Agent["env"]; tenantId: string; tenant: ReturnType<typeof getTenantStub> };
+    spec: DreamJobSpec;
+    jobId: string;
+    refId: string;
+    note: string;
+    curUsage: DreamUsage;
+    instructions: string;
+    buildUserContent: () => Promise<string>;
+    onBilledInTx: (text: string, chunkUsageJson: string, nextUsage: DreamUsage) => void;
+  },
+): Promise<{ text: string; usage: DreamUsage } | null> {
+  const { dreamCtx, spec, jobId } = params;
+  const funding = await checkDreamFunding(dreamCtx, spec.model, spec.keyScope);
+  if (await isJobCancelled(t, spec.tenantId, jobId)) return null;
+
+  const userContent = await params.buildUserContent();
+  const completion = await completePiModel({
+    env: t.env,
+    tenantId: spec.tenantId,
+    agentId: spec.agentId ?? `dream:${jobId}`,
+    definitionSlug: "",
+    billingMode: funding.isByok ? "byok" : "platform",
+    model: spec.model,
+    keyScope: spec.keyScope,
+    prefetchedCredentials: funding.prefetchedCredentials,
+    instructions: params.instructions,
+    messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
+  });
+
+  const { nextUsage, chunkUsageJson } = accumulateDreamUsage(params.curUsage, completion, funding.isByok);
+  // MONEY: settle durably before committing or completing the step so crashes never double-bill.
+  await settleDreamCallDurably(t, {
+    tenantId: spec.tenantId,
+    model: spec.model,
+    agentId: spec.agentId,
+    refId: params.refId,
+    completion,
+    isByok: funding.isByok,
+    note: params.note,
+    onInTx: () => params.onBilledInTx(completion.text, chunkUsageJson, nextUsage),
+  });
+
+  if (await isJobCancelled(t, spec.tenantId, jobId)) {
+    await syncJobToTenant(t, spec.tenantId, jobId, { usage: nextUsage });
+    return null;
+  }
+  return { text: completion.text, usage: nextUsage };
+}
+
 async function failDreamJob(t: Agent, row: DreamJobRow, err: unknown): Promise<void> {
   const sql = t.ctx.storage.sql;
   const now = Date.now();
@@ -792,7 +884,7 @@ async function failDreamJob(t: Agent, row: DreamJobRow, err: unknown): Promise<v
     message: err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500),
   };
   const overflow = parsePlanOverflow(row.plan_overflow_json, row.remaining === 1);
-  const overflowCount = overflow.more ? Math.max(overflow.overflowChunks, 1) : overflow.overflowChunks;
+  const overflowCount = effectiveOverflowChunks(overflow);
   // Nothing merged on a failed job: every planned chunk remains unprocessed and no watermark advances.
   const unprocessedChunks = row.total_chunks + overflowCount;
   const remaining = unprocessedChunks > 0 || overflow.more;
@@ -818,10 +910,7 @@ async function failDreamJob(t: Agent, row: DreamJobRow, err: unknown): Promise<v
   const localCfg = t.readConfigOrNull();
   if (spec.trigger === "agent_idle" && localCfg && !t.destroying) {
     const idleMs = Math.max(1_000, (localCfg.dreaming?.idleSeconds ?? 3600) * 1000);
-    sql.exec(
-      `INSERT INTO runtime_kv (k, v) VALUES ('dream_idle_cooldown_until', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
-      String(now + idleMs),
-    );
+    setRuntimeKv(sql, "dream_idle_cooldown_until", String(now + idleMs));
   }
   await syncJobToTenant(t, row.tenant_id, row.id, {
     status: "failed",
@@ -847,10 +936,7 @@ async function advanceWatermarks(t: Agent, spec: DreamJobSpec, wm: PendingWaterm
     ) {
       const prev = readLocalConsolidatedThrough(t);
       const nextSeq = Math.max(prev, seq);
-      t.ctx.storage.sql.exec(
-        `INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('dream_consolidated_through', ?1)`,
-        String(nextSeq),
-      );
+      setRuntimeKv(t.ctx.storage.sql, "dream_consolidated_through", String(nextSeq));
     }
     const existing = await readDreamWatermark(dreamCtx, spec.targetStoreId, `agent:${aid}`);
     const nextSeq = Math.max(Number(existing?.seq ?? 0), seq);
@@ -871,8 +957,7 @@ async function advanceWatermarks(t: Agent, spec: DreamJobSpec, wm: PendingWaterm
  */
 export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boolean }> {
   t.ensureSql();
-  const sql = t.ctx.storage.sql;
-  ensureDreamTables(sql);
+  const sql = ensureDreamTables(t);
 
   if (activeDreamSteps.has(jobId)) {
     return { done: false };
@@ -935,7 +1020,7 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
         }
         const budget = dreamChunkBudgetChars({ contextWindow, maxTokens: 16_000 }, existingMemory.length);
         const { chunks, chunkWatermarks, chunkMeta, overflow, watermarks } = await collectDreamLines(t, spec, budget);
-        const plannedOverflowChunks = overflow.more ? Math.max(overflow.overflowChunks, 1) : overflow.overflowChunks;
+        const plannedOverflowChunks = effectiveOverflowChunks(overflow);
 
         const now = Date.now();
         t.ctx.storage.transactionSync(() => {
@@ -1033,72 +1118,34 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
           if (await isJobCancelled(t, spec.tenantId, jobId)) return { done: true };
           completionText = chunkRow.response_text;
         } else {
-          const funding = await checkDreamFunding(dreamCtx, spec.model, spec.keyScope);
-          if (await isJobCancelled(t, spec.tenantId, jobId)) return { done: true };
-
-          const existingMemory = (await readStoreFileAt(cfs, doc.lineage, dreamHead, WORKSPACE_MEMORY_FILE_PATH)) ?? "";
-          const existingPaths = [...branchTree.keys()].sort().map((p) => `/${p}`);
-          const lines = JSON.parse(chunkRow.lines_json) as string[];
-
-          const completion = await completePiModel({
-            env: t.env,
-            tenantId: spec.tenantId,
-            agentId: spec.agentId ?? `dream:${jobId}`,
-            definitionSlug: "",
-            billingMode: funding.isByok ? "byok" : "platform",
-            model: spec.model,
-            keyScope: spec.keyScope,
-            prefetchedCredentials: funding.prefetchedCredentials,
-            instructions: dreamStoreSystemPrompt(spec.instructions),
-            messages: [
-              {
-                role: "user",
-                content: dreamStoreUserPrompt({
-                  existingMemory,
-                  existingPaths,
-                  chunk: lines,
-                  part: chunkIdx + 1,
-                  parts: row.total_chunks,
-                  more: row.remaining === 1,
-                }),
-                timestamp: Date.now(),
-              },
-            ],
-          });
-
-          const curUsage = parseUsage(row.usage_json);
-          const chunkCost = funding.isByok ? 0 : completion.costUsd;
-          nextUsage = {
-            inputTokens: curUsage.inputTokens + completion.inputTokens,
-            outputTokens: curUsage.outputTokens + completion.outputTokens,
-            cacheReadTokens: curUsage.cacheReadTokens + (completion.cacheReadTokens ?? 0),
-            cacheCreationTokens: curUsage.cacheCreationTokens,
-            costUsd: Number((curUsage.costUsd + chunkCost).toFixed(8)),
-          };
-
-          // MONEY: settle this chunk durably with deterministic `dream:${job.id}:${i}` before any branch commit.
-          // Persist `status = 'billed'` + `response_text` (NOT `'completed'`) so a crash before `cfs.write` resumes
-          // and writes the chunk without double-billing or skipping it.
-          const chunkUsageJson = JSON.stringify({
-            inputTokens: completion.inputTokens,
-            outputTokens: completion.outputTokens,
-            cacheReadTokens: completion.cacheReadTokens ?? 0,
-            costUsd: chunkCost,
-          });
-          await settleDreamCallDurably(t, {
+          const modelCall = await runAndSettleDreamModelCall(t, {
+            dreamCtx,
+            spec,
             jobId,
-            tenantId: spec.tenantId,
-            model: spec.model,
-            agentId: spec.agentId,
             refId: chunkRow.ref_id,
-            completion,
-            isByok: funding.isByok,
             note: `Dream ${jobId} chunk ${chunkIdx}`,
-            onInTx: () => {
+            curUsage: nextUsage,
+            instructions: dreamStoreSystemPrompt(spec.instructions),
+            buildUserContent: async () => {
+              const existingMemory = branchTree.has(WORKSPACE_MEMORY_FILE_PATH)
+                ? (await readStoreFileAt(cfs, doc.lineage, dreamHead, WORKSPACE_MEMORY_FILE_PATH)) ?? ""
+                : "";
+              const existingPaths = [...branchTree.keys()].sort().map((p) => `/${p}`);
+              const lines = JSON.parse(chunkRow.lines_json) as string[];
+              return dreamStoreUserPrompt({
+                existingMemory,
+                existingPaths,
+                chunk: lines,
+                part: chunkIdx + 1,
+                parts: row.total_chunks,
+                more: row.remaining === 1,
+              });
+            },
+            onBilledInTx: (text, chunkUsageJson, updatedUsage) => {
               const now = Date.now();
               sql.exec(
                 `UPDATE dream_chunks SET status = 'billed', response_text = ?1, usage_json = ?2, completed_at = ?3 WHERE job_id = ?4 AND chunk_index = ?5`,
-                completion.text,
+                text,
                 chunkUsageJson,
                 now,
                 jobId,
@@ -1106,18 +1153,15 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
               );
               sql.exec(
                 `UPDATE dream_jobs SET usage_json = ?1, updated_at = ?2 WHERE id = ?3`,
-                JSON.stringify(nextUsage),
+                JSON.stringify(updatedUsage),
                 now,
                 jobId,
               );
             },
           });
-
-          if (await isJobCancelled(t, spec.tenantId, jobId)) {
-            await syncJobToTenant(t, spec.tenantId, jobId, { usage: nextUsage });
-            return { done: true };
-          }
-          completionText = completion.text;
+          if (!modelCall) return { done: true };
+          nextUsage = modelCall.usage;
+          completionText = modelCall.text;
         }
 
         const edits = parseDreamBranchEdits(completionText);
@@ -1150,7 +1194,7 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
         const stoppedByBudget = budgetReached && nextIdx < row.total_chunks;
         const nextPhase: DreamPhase = nextIdx >= row.total_chunks || budgetReached ? "merge" : "chunk";
         const overflow = parsePlanOverflow(row.plan_overflow_json, row.remaining === 1);
-        const overflowCount = overflow.more ? Math.max(overflow.overflowChunks, 1) : overflow.overflowChunks;
+        const overflowCount = effectiveOverflowChunks(overflow);
         const remainingInPass = Math.max(0, row.total_chunks - nextIdx);
         const nextUnprocessed = remainingInPass + overflowCount;
         const nextRemaining = nextUnprocessed > 0 || overflow.more;
@@ -1197,11 +1241,6 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
       }
 
       if (phase === "merge") {
-        // Re-check cancellation before merging to the target store so cancelled jobs never merge or advance watermarks.
-        if (await isJobCancelled(t, spec.tenantId, jobId)) {
-          return { done: true };
-        }
-
         const branchRef = row.branch_ref!;
         const baseCommit = row.base_commit!;
         const dreamHead = row.dream_head ?? baseCommit;
@@ -1209,8 +1248,8 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
         let writtenVersions: Record<string, string> = {};
 
         const allChunkRows = sql
-          .exec<DreamChunkRow>(
-            `SELECT job_id, chunk_index, kind, status, lines_json, watermarks_json, meta_json, response_text, ref_id, commit_hash, usage_json, error_text
+          .exec<{ status: string; commit_hash: string | null; watermarks_json: string | null; meta_json: string | null }>(
+            `SELECT status, commit_hash, watermarks_json, meta_json
                FROM dream_chunks WHERE job_id = ?1 AND kind = 'consolidate' ORDER BY chunk_index ASC`,
             jobId,
           )
@@ -1283,7 +1322,7 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
 
         // Compute honest unread-work counts from unexecuted chunks + overflow beyond DREAM_MAX_CHUNKS.
         const overflow = parsePlanOverflow(row.plan_overflow_json, row.remaining === 1);
-        const overflowCount = overflow.more ? Math.max(overflow.overflowChunks, 1) : overflow.overflowChunks;
+        const overflowCount = effectiveOverflowChunks(overflow);
         const unprocessedChunks = skippedRows.length + overflowCount;
         const finalRemaining = unprocessedChunks > 0 || overflow.more;
         const unreadAgentSet = new Set<string>(overflow.overflowAgents);
@@ -1326,10 +1365,12 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
         const localCfg = t.readConfigOrNull();
         let shouldRescheduleIdle = false;
         if (localCfg && !t.destroying) {
-          const hasMemoryFile = Boolean(await getMemoryByPath(memCtx, spec.targetStoreId, DEFAULT_MEMORY_FILE_PATH, false));
           const defaultStoreId = readDefaultMemoryStoreId(t);
-          if (hasMemoryFile && (spec.targetStoreId === defaultStoreId || spec.agentId === localCfg.id)) {
-            sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('memory_file_written', '1')`);
+          if (spec.targetStoreId === defaultStoreId || spec.agentId === localCfg.id) {
+            const hasMemoryFile =
+              DEFAULT_MEMORY_FILE_PATH in writtenVersions ||
+              Boolean(await getMemoryByPath(memCtx, spec.targetStoreId, DEFAULT_MEMORY_FILE_PATH, false));
+            if (hasMemoryFile) setRuntimeKv(sql, "memory_file_written", "1");
           }
           const mounts = readMemoryMounts(t);
           if (mounts?.mounts.some((m) => m.storeId === spec.targetStoreId && !m.gone)) {
@@ -1342,26 +1383,17 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
               // and arm a sensible idle cooldown so the follow-up pass picks up unread chunks without a tight loop.
               if (mergedAgentSeq !== undefined) {
                 t.lastDreamedSeq = Math.max(t.lastDreamedSeq, mergedAgentSeq);
-                sql.exec(
-                  `INSERT INTO runtime_kv (k, v) VALUES ('last_dreamed_seq', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
-                  String(t.lastDreamedSeq),
-                );
+                setRuntimeKv(sql, "last_dreamed_seq", String(t.lastDreamedSeq));
               }
               const idleMs = Math.max(1_000, (localCfg.dreaming?.idleSeconds ?? 3600) * 1000);
-              sql.exec(
-                `INSERT INTO runtime_kv (k, v) VALUES ('dream_idle_cooldown_until', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
-                String(Date.now() + idleMs),
-              );
+              setRuntimeKv(sql, "dream_idle_cooldown_until", String(Date.now() + idleMs));
               shouldRescheduleIdle = Boolean(localCfg.dreaming?.enabled);
             } else {
               sql.exec(`DELETE FROM runtime_kv WHERE k = 'dream_idle_cooldown_until'`);
               const nextDreamedSeq = Math.max(t.lastDreamedSeq, mergedAgentSeq ?? 0, spec.idleTargetSeq ?? 0);
               if (nextDreamedSeq > t.lastDreamedSeq) {
                 t.lastDreamedSeq = nextDreamedSeq;
-                sql.exec(
-                  `INSERT INTO runtime_kv (k, v) VALUES ('last_dreamed_seq', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
-                  String(t.lastDreamedSeq),
-                );
+                setRuntimeKv(sql, "last_dreamed_seq", String(t.lastDreamedSeq));
               }
             }
           }
@@ -1449,8 +1481,8 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
         const conflictChunkIndex = 100_000 + attempt;
 
         const existingConflictChunk = sql
-          .exec<DreamChunkRow>(
-            `SELECT job_id, chunk_index, kind, status, lines_json, watermarks_json, meta_json, response_text, ref_id, commit_hash, usage_json, error_text
+          .exec<{ status: string; response_text: string | null; commit_hash: string | null }>(
+            `SELECT status, response_text, commit_hash
                FROM dream_chunks WHERE job_id = ?1 AND chunk_index = ?2`,
             jobId,
             conflictChunkIndex,
@@ -1464,64 +1496,28 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
           if (await isJobCancelled(t, spec.tenantId, jobId)) return { done: true };
           resolutionText = existingConflictChunk.response_text;
         } else {
-          const funding = await checkDreamFunding(dreamCtx, spec.model, spec.keyScope);
-          if (await isJobCancelled(t, spec.tenantId, jobId)) return { done: true };
-
-          const conflicts = await Promise.all(
-            conflictState.paths.map(async (rel) => ({
-              path: `/${rel}`,
-              base: await readStoreFileAt(cfs, doc.lineage, baseCommit, rel),
-              main: await readStoreFileAt(cfs, doc.lineage, mainHead, rel),
-              dream: await readStoreFileAt(cfs, doc.lineage, dreamHead, rel),
-            })),
-          );
-
-          const completion = await completePiModel({
-            env: t.env,
-            tenantId: spec.tenantId,
-            agentId: spec.agentId ?? `dream:${jobId}`,
-            definitionSlug: "",
-            billingMode: funding.isByok ? "byok" : "platform",
-            model: spec.model,
-            keyScope: spec.keyScope,
-            prefetchedCredentials: funding.prefetchedCredentials,
-            instructions: dreamConflictSystemPrompt(),
-            messages: [
-              {
-                role: "user",
-                content: dreamConflictUserPrompt(conflicts),
-                timestamp: Date.now(),
-              },
-            ],
-          });
-
-          const curUsage = parseUsage(row.usage_json);
-          const resolveCost = funding.isByok ? 0 : completion.costUsd;
-          nextUsage = {
-            inputTokens: curUsage.inputTokens + completion.inputTokens,
-            outputTokens: curUsage.outputTokens + completion.outputTokens,
-            cacheReadTokens: curUsage.cacheReadTokens + (completion.cacheReadTokens ?? 0),
-            cacheCreationTokens: curUsage.cacheCreationTokens,
-            costUsd: Number((curUsage.costUsd + resolveCost).toFixed(8)),
-          };
-
-          const chunkUsageJson = JSON.stringify({
-            inputTokens: completion.inputTokens,
-            outputTokens: completion.outputTokens,
-            cacheReadTokens: completion.cacheReadTokens ?? 0,
-            costUsd: resolveCost,
-          });
-
-          await settleDreamCallDurably(t, {
+          const modelCall = await runAndSettleDreamModelCall(t, {
+            dreamCtx,
+            spec,
             jobId,
-            tenantId: spec.tenantId,
-            model: spec.model,
-            agentId: spec.agentId,
             refId,
-            completion,
-            isByok: funding.isByok,
             note: `Dream ${jobId} conflict resolution ${attempt}`,
-            onInTx: () => {
+            curUsage: nextUsage,
+            instructions: dreamConflictSystemPrompt(),
+            buildUserContent: async () => {
+              const conflicts = await Promise.all(
+                conflictState.paths.map(async (rel) => {
+                  const [base, main, dream] = await Promise.all([
+                    readStoreFileAt(cfs, doc.lineage, baseCommit, rel),
+                    readStoreFileAt(cfs, doc.lineage, mainHead, rel),
+                    readStoreFileAt(cfs, doc.lineage, dreamHead, rel),
+                  ]);
+                  return { path: `/${rel}`, base, main, dream };
+                }),
+              );
+              return dreamConflictUserPrompt(conflicts);
+            },
+            onBilledInTx: (text, chunkUsageJson, updatedUsage) => {
               const now = Date.now();
               sql.exec(
                 `INSERT OR REPLACE INTO dream_chunks
@@ -1530,25 +1526,22 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
                 jobId,
                 conflictChunkIndex,
                 JSON.stringify(conflictState.paths),
-                completion.text,
+                text,
                 refId,
                 chunkUsageJson,
                 now,
               );
               sql.exec(
                 `UPDATE dream_jobs SET usage_json = ?1, updated_at = ?2 WHERE id = ?3`,
-                JSON.stringify(nextUsage),
+                JSON.stringify(updatedUsage),
                 now,
                 jobId,
               );
             },
           });
-
-          if (await isJobCancelled(t, spec.tenantId, jobId)) {
-            await syncJobToTenant(t, spec.tenantId, jobId, { usage: nextUsage });
-            return { done: true };
-          }
-          resolutionText = completion.text;
+          if (!modelCall) return { done: true };
+          nextUsage = modelCall.usage;
+          resolutionText = modelCall.text;
         }
 
         const resolved = parseDreamConflictResolutions(resolutionText, conflictState.paths);
@@ -1558,15 +1551,18 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
 
         // Rebase: carry main-only concurrent edits onto the dream branch along with the resolved conflicts,
         // and advance base_commit = mainHead so the next merge sees a clean diff against mainHead.
-        const baseTree = await readStoreTreeAt(cfs, doc.lineage, baseCommit);
-        const mainTree = await readStoreTreeAt(cfs, doc.lineage, mainHead);
-        const dreamTree = await readStoreTreeAt(cfs, doc.lineage, dreamHead);
+        const [baseTree, mainTree, dreamTree] = await Promise.all([
+          readStoreTreeAt(cfs, doc.lineage, baseCommit),
+          readStoreTreeAt(cfs, doc.lineage, mainHead),
+          readStoreTreeAt(cfs, doc.lineage, dreamHead),
+        ]);
         const conflictSet = new Set(conflictState.paths);
 
         const branchPuts = new Map<string, string>();
         const branchDeletes = new Set<string>();
 
         // 1. Copy concurrent main-only changes (paths dream didn't touch) onto the dream branch.
+        const mainPutPaths: string[] = [];
         for (const rel of new Set([...baseTree.keys(), ...mainTree.keys()])) {
           if (conflictSet.has(rel)) continue;
           const bHash = baseTree.get(rel)?.hash;
@@ -1574,10 +1570,18 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
           const dHash = dreamTree.get(rel)?.hash;
           if (mHash === bHash || dHash !== bHash) continue;
           if (mHash !== undefined) {
-            const content = await readStoreFileAt(cfs, doc.lineage, mainHead, rel);
-            if (content !== null) branchPuts.set(rel, content);
+            mainPutPaths.push(rel);
           } else if (dreamTree.has(rel)) {
             branchDeletes.add(rel);
+          }
+        }
+        if (mainPutPaths.length > 0) {
+          const contents = await Promise.all(
+            mainPutPaths.map((rel) => readStoreFileAt(cfs, doc.lineage, mainHead, rel)),
+          );
+          for (let i = 0; i < mainPutPaths.length; i++) {
+            const content = contents[i];
+            if (content !== null) branchPuts.set(mainPutPaths[i]!, content);
           }
         }
 
@@ -1658,6 +1662,28 @@ export async function runDreamStepJob(t: Agent, payload: unknown): Promise<Alarm
   return { rescheduleAt: Date.now() };
 }
 
+function createAgentDream(
+  dreamCtx: { env: Agent["env"]; tenantId: string; tenant: ReturnType<typeof getTenantStub> },
+  cfg: ReturnType<Agent["requireConfig"]>,
+  targetStoreId: string,
+  extra: { trigger: "agent_idle" | "agent_manual"; idleTargetSeq?: number; deferEnqueue?: boolean },
+) {
+  return createDream(
+    dreamCtx,
+    {
+      inputs: [{ type: "sessions", agentIds: [cfg.id] }],
+      targetStoreId,
+      agentId: cfg.id,
+      model: cfg.model,
+      keyScope: cfg.keyScope ?? null,
+      instructions: cfg.dreaming?.instructions ?? null,
+      budgetUsd: cfg.dreaming?.budgetUsd ?? null,
+      ...extra,
+    },
+    { type: "session_actor", session_id: cfg.id },
+  );
+}
+
 /**
  * Idle dreaming entry point (`camelrun:dream` alarm): enqueues a checkpointed dream job targeting this
  * agent's implicit default memory store.
@@ -1670,28 +1696,13 @@ export async function startIdleAgentDream(t: Agent, latestSeq?: number): Promise
   const dreamCtx = { env: t.env, tenantId: cfg.tenantId, tenant };
 
   // Avoid queuing duplicate idle dreams while one is already pending/running on this agent.
-  ensureDreamTables(t.ctx.storage.sql);
-  const active = t.ctx.storage.sql
-    .exec<{ id: string }>(`SELECT id FROM dream_jobs WHERE status IN ('pending', 'running') LIMIT 1`)
-    .toArray()[0];
-  if (active) return null;
+  if (hasActiveDreamJob(t.ctx.storage.sql)) return null;
 
   const ensured = await ensureDefaultMemoryStore(t, { mountWorkspace: Boolean(cfg.repoId) });
-  const job = await createDream(
-    dreamCtx,
-    {
-      inputs: [{ type: "sessions", agentIds: [cfg.id] }],
-      targetStoreId: ensured.store.id,
-      agentId: cfg.id,
-      model: cfg.model,
-      keyScope: cfg.keyScope ?? null,
-      instructions: cfg.dreaming?.instructions ?? null,
-      budgetUsd: cfg.dreaming?.budgetUsd ?? null,
-      trigger: "agent_idle",
-      ...(latestSeq !== undefined ? { idleTargetSeq: latestSeq } : {}),
-    },
-    { type: "session_actor", session_id: cfg.id },
-  );
+  const job = await createAgentDream(dreamCtx, cfg, ensured.store.id, {
+    trigger: "agent_idle",
+    ...(latestSeq !== undefined ? { idleTargetSeq: latestSeq } : {}),
+  });
   return { dreamId: job.id, storeId: ensured.store.id };
 }
 
@@ -1727,21 +1738,10 @@ export async function runAgentDreamNow(t: Agent): Promise<{
   await checkDreamFunding(dreamCtx, cfg.model, cfg.keyScope ?? null);
 
   const ensured = await ensureDefaultMemoryStore(t, { mountWorkspace: true });
-  const job = await createDream(
-    dreamCtx,
-    {
-      inputs: [{ type: "sessions", agentIds: [cfg.id] }],
-      targetStoreId: ensured.store.id,
-      agentId: cfg.id,
-      model: cfg.model,
-      keyScope: cfg.keyScope ?? null,
-      instructions: cfg.dreaming?.instructions ?? null,
-      budgetUsd: cfg.dreaming?.budgetUsd ?? null,
-      trigger: "agent_manual",
-      deferEnqueue: true,
-    },
-    { type: "session_actor", session_id: cfg.id },
-  );
+  const job = await createAgentDream(dreamCtx, cfg, ensured.store.id, {
+    trigger: "agent_manual",
+    deferEnqueue: true,
+  });
 
   await enqueueDreamJob(t, {
     id: job.id,
@@ -1780,12 +1780,15 @@ export async function runAgentDreamNow(t: Agent): Promise<{
   }
 
   const memCtx: MemoryCtx = { env: t.env, tenantId: cfg.tenantId, tenant };
-  const mem = await getMemoryByPath(memCtx, ensured.store.id, DEFAULT_MEMORY_FILE_PATH, true);
-  const summary = (mem?.content ?? "# Consolidated Agent Memory").trim();
-  const repo = await t.ensureAgentRepository();
   const cfs = new CamelFsClient(t.env, cfg.tenantId);
-  const refs = await cfs.listRefs(repo.lineage, repo.branch);
-  const wsCommit = refs.refs.find((r) => r.name === repo.branch)?.commit ?? finalRow.merge_commit ?? "";
+  const [mem, wsCommit] = await Promise.all([
+    getMemoryByPath(memCtx, ensured.store.id, DEFAULT_MEMORY_FILE_PATH, true),
+    t.ensureAgentRepository().then(async (repo) => {
+      const refs = await cfs.listRefs(repo.lineage, repo.branch);
+      return refs.refs.find((r) => r.name === repo.branch)?.commit ?? finalRow.merge_commit ?? "";
+    }),
+  ]);
+  const summary = (mem?.content ?? "# Consolidated Agent Memory").trim();
 
   return {
     ok: true,
