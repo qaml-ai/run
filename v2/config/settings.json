@@ -270,7 +270,7 @@
       "feature": "web-search",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
-      "note": "Workers AI: Cloudflare Web Search (web_search default) and the cloudflare/* decision models"
+      "note": "Workers AI: Cloudflare Web Search (web_search default) and cloudflare/* decision models (default cloudflare/clef-2)"
     },
     {
       "name": "BROWSER",
@@ -904,7 +904,7 @@
       "feature": "models",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
-      "note": "Platform OpenRouter key (openrouter/* models and the default decision model)",
+      "note": "Platform OpenRouter key (openrouter/* models, including explicit Jev decisions)",
       "production": {
         "api": {
           "required": true,

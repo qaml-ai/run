@@ -815,6 +815,8 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   - `builtinTools: string[] | null` (up to 256) narrows the tools the `builtins` suites add: a builtin tool not in the
     list is not registered (the model does not see it; direct and workflow calls cannot reach it). Custom, MCP and
     skill tools are not affected. `null` clears it. It selects tools; it is not a sandbox (`bash` can still write).
+    When codemode is active, this list also governs `camelrun.decide` (including `wf.decide`) and `camelrun.extract`.
+    Include each full helper name you want. Both are enabled by default. There is no per-run override.
   - MCP tools are deferred by default: a server's tools are not in the model request up front, and the model finds
     them with `tool_search` (each found tool then joins the request). Any deferred tool turns `tool_search` on, with
     or without `builtins: ["tool_search"]`, so **every agent with an `mcpServers` entry gets the `tool_search` tool**.
@@ -1115,7 +1117,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   JSON is stored without `result`, `output`, and `logs`, `failed` with `workflow_result_too_large`.
 - `POST /v2/agents/:idOrKey/workflows/:workflowId/cancel` -> stops a `running` or `idle` workflow (`status: "stopped"`).
 - `POST /v2/agents/:idOrKey/workflows/:workflowId/resume` -> `{ budgetUsd?: number | null }` resumes an `idle` workflow.
-- `POST /v2/workflows`: `{ code, budgetUsd, repo?, credential?, model?, idempotencyKey?, name?, description?, phases?, timeoutSeconds?, maxChildren?, notify?: { webhook }, wait?, waitSeconds? }` -> runs the workflow on an auto-managed host agent (`coder-<owner>--<repo>` with `repo`, else the account's `workflow-host` with `builtins: []`) and answers its record with `taskId: "workflow:<agentKey>:<workflowId>"`, `agentKey`, `cursor` and `newEvents` (`202` running or idle, `200` completed or stopped, `422` failed). API keys only (OAuth apps use Hosted MCP). The first workflow creates the host (`agent:admin`); an existing host is never changed (`409 workflow_host_conflict`). `budgetUsd` (> 0, counting `wf.run` and `wf.agent` spend) is required for scoped keys (`400 budget_required`); the same `idempotencyKey` with other code is `409 idempotency_conflict` (on the agent route too); a stored credential key only (a raw token is `400`), `404 github_credential_not_found` when none exists. `waitSeconds` 0-45. See [Workflows](../../docs/guides/workflows.md#without-an-agent-post-v2workflows).
+- `POST /v2/workflows`: `{ code, budgetUsd, repo?, credential?, model?, idempotencyKey?, name?, description?, phases?, timeoutSeconds?, maxChildren?, notify?: { webhook }, wait?, waitSeconds? }` -> runs the workflow on an auto-managed host agent (`coder-<owner>--<repo>` with `repo`, else the account's `workflow-host` with `builtins: []`) and answers its record with `taskId: "workflow:<agentKey>:<workflowId>"`, `agentKey`, `cursor` and `newEvents` (`202` running or idle, `200` completed or stopped, `422` failed). API keys only (OAuth apps use Hosted MCP). The first workflow creates the host (`agent:admin`); an existing host is never changed (`409 workflow_host_conflict`). `budgetUsd` (> 0, counting `wf.run`, `wf.agent` and `wf.decide` spend) is required for scoped keys (`400 budget_required`); the same `idempotencyKey` with other code is `409 idempotency_conflict` (on the agent route too); a stored credential key only (a raw token is `400`), `404 github_credential_not_found` when none exists. `waitSeconds` 0-45. See [Workflows](../../docs/guides/workflows.md#without-an-agent-post-v2workflows).
 - `GET /v2/workflows/:taskId?cursor=&waitSeconds=` -> the record after waiting up to `waitSeconds` (0-45) for it to leave `running`; with `cursor`, `newEvents` from `workflow_events` after it (at most 50 / 20 KB), the next `cursor` and `moreEvents`. `POST /v2/workflows/:taskId/cancel` stops it.
 - `POST /v2/workflows/validate` -> `{ valid, errors[{ line?, code, message, fixHint }], warnings[], plan: { hostAgentKey, wfRunCallSites, methods, definitions, budget } }`: compiles the script in the codemode sandbox without running it, lints `wf.*` method names, `Date.now`/`Math.random` and secret-looking literals (a footgun guard, not a security control), and preflights the budget, `notify` URL, `{ definition }` targets and repository credential. No spend.
 - **Swarms (Batch / Fan-out API)**: durable parallel fan-out hosted on an unconfigured `AgentDO` (`swarm:<tenantId>:<swarmId>`) sharing the core `executeSwarmChild` engine:
@@ -1187,12 +1189,22 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks
 - `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools? }` -> one-shot stateless run without persisting an agent. Stateless runs remain on the reject (`429 concurrency_limit_exceeded`) path when over the busy-agents limit (`admission: "queue"` returns `400 invalid_request`; use agent runs for queued fan-out).
 - `POST /v2/decisions`: `{ input, choices: ["billing", "technical", "spam"], instructions?, model? }` -> `{ choice, confidence, scores, costUsd }`.
-  Also `{ state, questions }` and `{ items }` (structured; a batch settles as one charge whose `/v2/usage` `responses` is the number of items the model answered, an answer that then fails validation included). `model` is used exactly; without one it is
-  `typesafe/jev-1.14` (canonical `openrouter/typesafe/jev-1.14`), on OpenRouter's System One API, billed OpenRouter's
-  reported cost (list price $0.042 per million input tokens). No OpenRouter key: `missing_provider_key`. A question left
-  without a usable answer: `502 decision_answer_missing`. Other hosts are named by the id: `cloudflare/typesafe/jev-1.14.0`,
-  `cloudflare/clef`, `cloudflare/clef-omni`, `cloudflare/clef-flash` (Workers AI binding; `503 decision_model_unavailable`
-  without it). `fallbackModels` (opt-in, up to 3) is tried in order on a host failure; answers carry `model`, `host`,
+  Also `{ state, questions }` and `{ items }` (structured; a batch settles as one charge whose `/v2/usage` `responses` is the number of items the model answered, an answer that then fails validation included).
+  In agent codemode or a workflow, use `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
+  Workflows also accept `wf.decide`. Hosted MCP uses `utilities_run` with `action: "classify_decision"`.
+  Codemode exposes `camelrun.decide` and `camelrun.extract` by default. An agent or definition with a
+  `builtinTools` allowlist gets only the helpers it lists. For example, `{"builtins":["codemode"],"builtinTools":["camelrun.extract"]}`
+  keeps extraction and hides decisions, including `wf.decide`. Include any other built-in tools you need in the same list.
+  Use `[]` to exclude both helpers and all other tools governed by the list, or `null` to clear it. Runs inherit this setting.
+  The default is `cloudflare/clef-2` on Workers AI ($0.24 per million input tokens, free output, 65,536-token context).
+  Clef 2 supports up to 32 images or rendered PDF pages on Workers AI. This endpoint sends text or JSON only.
+  Other Workers AI models are `cloudflare/typesafe/jev-1.14.0`, `cloudflare/clef`, `cloudflare/clef-omni` and
+  `cloudflare/clef-flash`. All require the AI binding (`503 decision_model_unavailable` without it).
+  For OpenRouter, specify `openrouter/typesafe/jev-1.14` or `openrouter/typesafe/jev-1.13` (`typesafe/jev-1.x` for short).
+  Jev uses the OpenRouter key (`missing_provider_key` without one) and reported cost ($0.042 per million input tokens).
+  Starter-only accounts without a key scope use their starter model when `model` is omitted.
+  A question without a usable answer fails with `502 decision_answer_missing`.
+  `fallbackModels` (opt-in, up to 3) is tried in order on a host failure; answers carry `model`, `host`,
   `costUsd` and, after a fallback, `fallbackFrom`. See `docs/guides/decisions.md` ("In v2").
 - `POST /v2/voice/sessions`: `{ agentIdOrKey, provider: "openai | elevenlabs", voice?: string }` -> `{ sessionId, provider, clientSecret, wsUrl }` (backed by `VoiceDO`, plus `POST /v2/voice/sessions/:id/tool` bridge to `AgentDO`).
 - Channels: see [Channels](#channels) below.

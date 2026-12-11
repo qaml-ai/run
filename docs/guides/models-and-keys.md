@@ -102,7 +102,7 @@ removed, at most 500 characters) and, when it is recognisable, `providerError`: 
   the account default existed: each stored the default of its day. To have one follow the default, set its model to
   `camelrun/default` (`PATCH /v2/agents/:id/model`, or "Use account default" in the console; Settings › Models
   switches every agent with a model of its own at once).
-- `POST /v2/runs` and `POST /v2/runs/text` without a `model` use the account default. `/v2/decisions` keeps its own.
+- `POST /v2/runs` and `POST /v2/runs/text` without a `model` use the account default. `/v2/decisions` defaults to [Clef 2](decisions.md#in-v2-post-v2decisions).
 - An agent with a model key set calls providers with that set's keys only, so the default it follows needs a key in
   the set for its provider.
 - If the default stops working (its key removed, the model retired), runs on it fail with their usual code and

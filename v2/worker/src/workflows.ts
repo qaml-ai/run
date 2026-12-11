@@ -117,6 +117,8 @@ export interface WorkflowHostCallbacks {
   putCachedStep(scope: string, stepKey: string, value: unknown): void;
   deleteCachedStep?(scope: string, stepKey: string): void;
   isEpochCurrent?(): boolean;
+  persistDecisionTx?(): void;
+  runDecisionStep?(request: unknown, signal: AbortSignal): Promise<unknown>;
   runAgentStep(prompt: string, opts?: Record<string, unknown>, meta?: WorkflowStepMeta): Promise<unknown>;
   runBashStep(command: string, opts?: Record<string, unknown>, meta?: WorkflowStepMeta): Promise<unknown>;
   runCommitStep(message: string, meta?: WorkflowStepMeta): Promise<unknown>;
@@ -156,6 +158,7 @@ export interface WorkflowHostCallbacks {
     value: unknown;
     isControl: boolean;
     preserveResultJson?: boolean;
+    afterCommitTx?: () => void;
   }): { deliverySeq: number; deliveredAt: number };
   onParkBarrierReady?(waitIds: readonly string[]): {
     parked: boolean;
@@ -202,6 +205,7 @@ export interface WorkflowRecord extends Omit<WorkflowExecutionSummary, "status">
 }
 
 export interface WorkflowSandboxConfig {
+  preludeHash?: string | null;
   env?: Pick<Env, "CODEMODE_SANDBOX">;
   instanceName?: string;
   remote?: () => CodemodeRemote;
@@ -496,7 +500,7 @@ export function errorToCodemodeOutcome(
 
 /** The methods of `wf` (the script's API); anything else on `wf` throws with a hint (see WF_METHOD_HINTS). */
 export const WF_METHODS = [
-  "run", "map", "parallel", "phase", "step", "agent", "bash", "commit", "tool", "sleep",
+  "run", "map", "parallel", "phase", "step", "agent", "decide", "bash", "commit", "tool", "sleep",
 ] as const;
 
 /**
@@ -541,7 +545,13 @@ function normalizeExplicitStepKey(raw: unknown): string {
   return key;
 }
 
-const WORKFLOW_PRELUDE_PREFIX = `
+// Retain the exact pre-decisions script for workflows already parked at rollout.
+const DECIDE_METHOD = `  decide: (request, opts = {}) => {
+    const [stepKey] = __splitStepKey(opts);
+    return __wfHostCall("wf:decide", { scopePrefix: __resolveScope(boundScope, "decide"), request, stepKey });
+  },
+`;
+const workflowPreludePrefix = (decisions: boolean) => `
 let __syncScope = null;
 const __stepScopeStack = [];
 const __parallelScopeStack = [];
@@ -675,7 +685,7 @@ const __runPool = async (count, concurrency, runAt, settle) => {
 };
 
 const __makeWfRaw = (boundScope) => ({
-  agent: (prompt, opts = {}) => {
+${decisions ? DECIDE_METHOD : ""}  agent: (prompt, opts = {}) => {
     const [stepKey, rest] = __splitStepKey(opts);
     return __wfHostCall("wf:agent", { scopePrefix: __resolveScope(boundScope, "agent"), prompt: String(prompt), opts: rest, stepKey });
   },
@@ -803,7 +813,7 @@ const __makeWfRaw = (boundScope) => ({
   },
 });
 
-const __WF_METHODS = ${JSON.stringify(WF_METHODS)};
+const __WF_METHODS = ${JSON.stringify(decisions ? WF_METHODS : WF_METHODS.filter((name) => name !== "decide"))};
 const __WF_HINTS = ${JSON.stringify(WF_METHOD_HINTS)};
 const __splitStepKey = (opts) => {
   if (!opts || typeof opts !== "object" || !("stepKey" in opts)) return [undefined, opts];
@@ -833,7 +843,13 @@ const WORKFLOW_PRELUDE_SUFFIX = `
 })();
 `;
 
+const WORKFLOW_PRELUDE_PREFIX = workflowPreludePrefix(true);
 let cachedPreludeHashPromise: Promise<string> | null = null;
+let previousPreludeHash: Promise<string> | undefined;
+
+export function getPreDecisionPreludeHash(): Promise<string> {
+  return previousPreludeHash ??= sha256Hex(`${workflowPreludePrefix(false)}\0${WORKFLOW_PRELUDE_SUFFIX}`);
+}
 
 /** Build-stable SHA-256 digest of the generated workflow sandbox prelude. */
 export function getWorkflowPreludeHash(): Promise<string> {
@@ -1076,6 +1092,10 @@ export async function executeAgentWorkflow(
         }
         case "wf:step_save":
           return { ...base, isControl: false, stepKey: String(payload.key ?? ""), idempotencyKey: "" };
+        case "wf:decide": {
+          const computed = await computeStepKey(scopePrefix, "decide", obj(payload.request), payload.stepKey, reservedIdx);
+          return { ...base, isControl: false, ...computed };
+        }
         case "wf:agent": {
           const computed = await computeStepKey(
             scopePrefix,
@@ -1176,7 +1196,9 @@ export async function executeAgentWorkflow(
     ) as unknown as CodemodeRemote;
   };
 
-  const wrappedCode = buildWorkflowPrelude(code);
+  const wrappedCode = sandboxConfig.preludeHash && sandboxConfig.preludeHash === await getPreDecisionPreludeHash()
+    ? workflowPreludePrefix(false) + code + WORKFLOW_PRELUDE_SUFFIX
+    : buildWorkflowPrelude(code);
   const scriptMaxMs = sandboxConfig.timeoutMs ?? WF_SCRIPT_MAX_MS;
   const maxWallMs = sandboxConfig.maxWallMs ?? WF_MAX_WALL_MS;
   const reportedMaxWallMs = sandboxConfig.reportedMaxWallMs ?? maxWallMs;
@@ -1359,6 +1381,7 @@ export async function executeAgentWorkflow(
           value: storedValue,
           isControl,
           preserveResultJson,
+          ...(prepared.op === "wf:decide" ? { afterCommitTx: callbacks.persistDecisionTx } : {}),
         });
         seq = recorded.deliverySeq;
         at = recorded.deliveredAt;
@@ -1633,6 +1656,14 @@ export async function executeAgentWorkflow(
         isWorkflowInflightEnvelope(cached) && typeof cached.waitId === "string" && cached.waitId
           ? cached.waitId
           : undefined;
+
+      if (op === "wf:decide") {
+        if (tryServeCached(cached)) return;
+        const decide = callbacks.runDecisionStep;
+        if (!decide) throw new Error("wf.decide() is not configured on this workflow host");
+        await finalizeCommittedOrFresh(await runWithClock(() => decide(payload.request, deadline.signal)));
+        return;
+      }
 
       if (op === "wf:agent") {
         const resumeTool =

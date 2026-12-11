@@ -157,6 +157,9 @@ The tenant Hosted MCP server (`/mcp` and `/v2/mcp`) also exposes resource-groupe
 - `media_write` (`*` or OAuth; `destructiveHint: true`): `transcribe` (base64 audio or `tts_*` `mediaId`), `speech` (returns `mediaId` and signed `/v2/media/tts_*` URL), `generate_image` (supports `{ mediaId }` reference edits), `upload_media`, `render_svg` (stores PNG in `MEDIA_BUCKET` and returns signed URL), and `delete_media` (requires `confirm: true`).
 - `utilities_read` (`agent:read` for `list_presets` and `get_preset`; `agent:read` or `agent:write` for `translate_dockerfile`; `readOnlyHint: true`): `list_presets`, `get_preset`, and `translate_dockerfile`.
 - `utilities_run` (`agent:run`): `run_stateless` (inline custom webhook tools disallow plaintext `headers` over MCP) and `classify_decision` (legacy, structured, and batch modes).
+  The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `cloudflare/clef-omni`,
+  `cloudflare/clef-flash`, `cloudflare/typesafe/jev-1.14.0`, `openrouter/typesafe/jev-1.14` and `openrouter/typesafe/jev-1.13`.
+  See `read_docs({ topic: "decisions" })` for the `camelrun.decide` equivalent in agent codemode and workflows.
 
 All money-costing operations (`voice_calls_write.create`, `media_write.speech`, `media_write.transcribe`, `media_write.generate_image`, `utilities_run.run_stateless`, `utilities_run.classify_decision`) share the exact REST balance, monthly cap, and settlement guards (`402 insufficient_credits` / `monthly_cap_exceeded`).
 

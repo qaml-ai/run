@@ -266,6 +266,11 @@ hours), the agent simply has no history tools yet; setting `history` explicitly 
 in the list is not registered: the model does not see it, and scripts and workflows cannot call it. Custom, MCP and
 skill tools, and `tool_search`, are not affected.
 
+Codemode exposes `camelrun.decide` and `camelrun.extract` by default. An agent or definition with a
+`builtinTools` allowlist gets only the helpers it lists. For example, `{"builtins":["codemode"],"builtinTools":["camelrun.extract"]}`
+keeps extraction and hides decisions, including `wf.decide`. Include any other built-in tools you need in the same list.
+Use `[]` to exclude both helpers and all other tools governed by the list, or `null` to clear it. Runs inherit this setting.
+
 ```json
 { "builtins": ["files", "bash"], "builtinTools": ["read", "list_files", "grep_files", "bash"] }
 ```
@@ -297,6 +302,11 @@ the `codemode` result, so the model sees them.
 A script calls the agent's enabled tools as `await tools.<name>(args)` (custom, MCP and builtin alike) and finds
 deferred ones with `searchTools()`. With `files` enabled it also has `fs.readFile`, `fs.writeFile` and `fs.readdir`
 on the repository.
+
+For classification, call `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
+Read `choice`, `confidence` and `scores` from the result. The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `cloudflare/clef-omni`,
+`cloudflare/clef-flash`, `cloudflare/typesafe/jev-1.14.0`, `openrouter/typesafe/jev-1.14` and `openrouter/typesafe/jev-1.13`.
+See [Decisions](decisions.md#in-v2-post-v2decisions) for structured questions and billing.
 
 The model learns these from a `<codemode>` section of the system prompt, which lists the callable tools grouped by
 namespace (`coding`, `repo`, `browser`, `delegate`, `skills`, `mcp`, `channel`). The section appears only when the

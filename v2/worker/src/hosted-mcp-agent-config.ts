@@ -83,7 +83,7 @@ export const sharedAgentConfigFields = {
   instructions: z.string().optional().describe("Instructions"),
   language: z.string().nullable().optional().describe("BCP 47 tag or null"),
   builtins: z.array(z.string()).optional().describe("Built-ins"),
-  builtinTools: z.array(z.string()).nullable().optional().describe("Tool allowlist"),
+  builtinTools: z.array(z.string()).nullable().optional().describe("Builtin allowlist including camelrun.decide and camelrun.extract. Null clears."),
   skills: z.array(z.string()).optional().describe("Skills"),
   tools: z.array(z.unknown()).optional().describe("Custom tools"),
   mcpServers: z.array(z.unknown()).optional().describe("MCP servers"),

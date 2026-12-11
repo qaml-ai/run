@@ -60,6 +60,16 @@ An agent that names no `model` uses the account's default (`azure/gpt-6-luna` un
 | `client.webhooks` | `create`, `list`, `update` (`url`, `events`, `enabled: false` to pause), `delete`, `test` (one signed `webhook.test` event), and `verify` (also exported as `verifyWebhook`) |
 | also | `definitions`, `skills`, `repos`, `providers`, `billing`, `channels`, `media`, `images`, `me()` |
 
+For classification use `await client.decisions.decide({ input: "refund", choices: ["billing", "support"] })`.
+In agent codemode or workflow scripts use `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
+The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `cloudflare/clef-omni`,
+`cloudflare/clef-flash`, `cloudflare/typesafe/jev-1.14.0`, `openrouter/typesafe/jev-1.14` and `openrouter/typesafe/jev-1.13`.
+
+Codemode exposes `camelrun.decide` and `camelrun.extract` by default. An agent or definition with a
+`builtinTools` allowlist gets only the helpers it lists. For example, `{"builtins":["codemode"],"builtinTools":["camelrun.extract"]}`
+keeps extraction and hides decisions, including `wf.decide`. Include any other built-in tools you need in the same list.
+Use `[]` to exclude both helpers and all other tools governed by the list, or `null` to clear it. Runs inherit this setting.
+
 Errors are `CamelRunError` with the API's `code` and the HTTP `status`.
 
 ## Verifying webhooks

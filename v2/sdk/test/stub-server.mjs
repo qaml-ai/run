@@ -165,7 +165,7 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
     if (method === "POST" && path === "/v2/decisions") {
       if (!Array.isArray(body.choices) || body.choices.length === 0) return error(res, 400, "invalid_request", "choices is required");
       const scores = Object.fromEntries(body.choices.map((c, i) => [c, i === 0 ? 0.9 : 0.1 / (body.choices.length - 1)]));
-      return json(res, 200, { choice: body.choices[0], confidence: 0.9, scores, costUsd: 0, model: body.model ?? "openrouter/typesafe/jev-1.14" });
+      return json(res, 200, { choice: body.choices[0], confidence: 0.9, scores, costUsd: 0, model: body.model ?? "cloudflare/clef-2" });
     }
 
     if (parts[0] === "definitions" && method === "PUT" && parts.length === 2) {

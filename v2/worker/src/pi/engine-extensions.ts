@@ -1,5 +1,7 @@
 // PiAgentEngine tools and extensions: execution env, skills, custom/web/codemode/MCP extensions, enabled tools.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
+import { builtinAllowed } from "../lib/agent-policy.ts";
+import { runCodemodeDecision } from "../decisions.ts";
 import { readReusedGitHubRepos } from "../lib/github-repos.ts";
 import type { Engine } from "./engine-context.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
@@ -288,7 +290,7 @@ export function vmPrewarmEnabled(env: { CAMELFS_PREWARM?: string }): boolean {
 /** Whether the agent actually exposes the `bash` tool (not filtered out by `builtinTools`). */
 export function bashToolEnabled(cfg: Pick<AgentConfig, "builtins" | "builtinTools">): boolean {
   if (!(cfg.builtins ?? []).includes("bash")) return false;
-  if (cfg.builtinTools && !cfg.builtinTools.includes("bash")) return false;
+  if (!builtinAllowed(cfg, "bash")) return false;
   return true;
 }
 
@@ -865,6 +867,27 @@ export function buildCodemodeFsGlobals(t: Engine): CodemodeGlobal[] {
   });
 }
 
+function buildCodemodeDecision(t: Engine): CodemodeGlobal {
+  return {
+    name: "camelrun.decide",
+    async execute(request, _api, context) {
+      const cfg = t.host.getConfig();
+      const tracker = getOrRehydrateActiveTracker(t);
+      if (!tracker) throw new Error("A decision requires an active run");
+      if (tracker.spendLimitUsd !== null && runSpendUsd(tracker) >= 2 * tracker.spendLimitUsd) {
+        throw new ApiError(402, "spend_limit_exceeded", "Run spend limit exceeded");
+      }
+      const result = await runCodemodeDecision(t.host.env, cfg.tenantId, request, tracker.billingKeyScope,
+        tracker.actor, context.abortSignal, (_model, cost) => {
+          // Already settled by decisions. Count toward the run limit without charging twice.
+          tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + cost).toFixed(8));
+          persistTrackerProgress(t, tracker);
+        });
+      return JSON.parse(JSON.stringify(result));
+    },
+  };
+}
+
 function buildCodemodeExtraction(t: Engine): CodemodeGlobal {
   return {
     name: "camelrun.extract",
@@ -1002,12 +1025,17 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   // Install before camelrun-human so nested calls inside codemode are persisted before approval hooks can park them.
   // INVARIANT: never register wrapTool / wraps targeting "codemode" — pi-durable rejects outer parks on wrapped tools (invalid_park).
   if (!snap.extension("pi.codemode") && !snap.extension("codemode")) {
+    const files = buildCodemodeFsGlobals(t);
+    const helpers = [buildCodemodeDecision(t), buildCodemodeExtraction(t)];
     t.registry.install(
       createCamelRunCodemodeExtension({
         env: t.host.env,
         instanceName: () => `${t.host.getConfig().id}:root`,
         models: false,
-        globals: [...buildCodemodeFsGlobals(t), buildCodemodeExtraction(t)],
+        globals: () => {
+          const current = t.host.getConfig();
+          return [...files, ...helpers.filter(helper => builtinAllowed(current, helper.name))];
+        },
       }),
     );
   }

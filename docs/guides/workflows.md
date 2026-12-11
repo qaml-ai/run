@@ -65,7 +65,7 @@ curl -X POST "$CAMELRUN_URL/v2/workflows" \
 | Field | |
 | --- | --- |
 | `code` | The script (below). Required. |
-| `budgetUsd` | Most the workflow may spend, in USD (> 0), counting its `wf.run` children and its `wf.agent` runs. **Required** for scoped API keys (`400 budget_required`); the account key may omit it. At the budget the workflow pauses (`idle`); at 2x it stops. A key that had to give a budget may raise it on resume, not remove it. |
+| `budgetUsd` | Most the workflow may spend, in USD (> 0), counting `wf.run` children, `wf.agent` runs and `wf.decide` calls. **Required** for scoped API keys (`400 budget_required`); the account key may omit it. At the budget the workflow pauses (`idle`); at 2x it stops. A key that had to give a budget may raise it on resume, not remove it. |
 | `repo`, `credential`, `model` | The host agent (above); `model` is the model the host agent is created with, for `wf.agent` steps. |
 | `idempotencyKey` | Replays finished steps under this key. The same key with **other code** is `409 idempotency_conflict` (replaying it would hand cached results to the wrong steps): use a new key for changed code. |
 | `name`, `description`, `phases`, `timeoutSeconds`, `maxChildren` | As on the agent route. |
@@ -143,6 +143,7 @@ callback (`itemWf`, `branchWf`, `phaseWf`).
 | `wf.map(items, fn, { concurrency?, settle? })` | Runs `fn(item, index, itemWf)` across `items` with bounded concurrency (`default 25`, `max 100`), preserving input order. With `settle: true`, returns `{ ok: true, value } \| { ok: false, error }` per item instead of failing fast. **After an `await` inside `fn`, call `itemWf`**, not the outer `wf` (see below). |
 | `wf.phase(nameOrId, fn)` | Wraps a logical stage of the workflow, emitting `workflow_phase_started` and `workflow_phase_ended` events (even if the stage throws or the workflow is stopped). |
 | `wf.parallel(tasks, { concurrency?, settle? })` | Runs tasks together (`(index, wf) => ...`, prompt string, or `{ prompt, model?, ... }` for `wf.agent`). Optional `concurrency` (`1–100`) bounds in-flight work. |
+| `wf.decide(request, { stepKey? })` | Classifies `{ input, choices, model? }`, `{ state, questions, model? }` or `{ items, model? }`. Completed steps replay from cache. Unavailable with a workflow roster. The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `cloudflare/clef-omni`, `cloudflare/clef-flash`, `cloudflare/typesafe/jev-1.14.0`, `openrouter/typesafe/jev-1.14` and `openrouter/typesafe/jev-1.13`. |
 | `wf.agent(prompt, { outputSchema?, model? })` | Runs the host agent with that prompt (or an ephemeral worker with the host agent's configuration and `model` when `model` overrides the host's model, cleaned up after caching); returns `{ id, status, text, output, model }`. Runs of the host agent itself serialize, so use `wf.run` / `wf.map` for parallel agent work. |
 | `wf.bash(command, { timeoutSeconds?, cwd?, retryOnResume? })` | Runs a command in the agent's workspace (needs the `bash` builtin); returns `{ exitCode, stdout, stderr, commit? }`. Default timeout 60 s, max 1,170 s. Set `retryOnResume: true` only when the command is idempotent and safe to re-run if the agent restarts mid-command. |
 | `wf.commit(message, { stepKey? })` | Points a checkpoint ref (`refs/checkpoints/<slug>`) at the branch head; returns `{ ref, commit, tree }`. |

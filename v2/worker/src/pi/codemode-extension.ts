@@ -7,6 +7,7 @@
  * `quickjs.wasm` (623 KiB) stays exclusively inside the dedicated
  * `camelrun-v2-codemode-sandbox` Worker.
  */
+import { DECIDE_DOC } from "../decision-docs.ts";
 import { withAbortSignal, type Context } from "@earendil-works/chord/context";
 import {
   RemoteCodemodeSandbox,
@@ -26,6 +27,8 @@ import {
 } from "@earendil-works/pi-durable/codemode";
 import {
   defineDoc,
+  GenerationTask,
+  hook,
   LiveDoc,
   type DocumentWatch,
   type Extension,
@@ -73,7 +76,7 @@ export interface CamelRunCodemodeOptions {
   /** Whether to expose `models.*` inside codemode scripts (default `false`). */
   models?: boolean;
   /** Optional host globals exposed to scripts. */
-  globals?: readonly CodemodeGlobal[];
+  globals?: readonly CodemodeGlobal[] | (() => readonly CodemodeGlobal[]);
   /**
    * Barrier predicate deciding when an outstanding nested call allows the outer `codemode` tool
    * to park and tear down its sandbox (default: Class A `isClassAParkedCall`).
@@ -123,14 +126,19 @@ export function createCamelRunCodemodeSandbox(
   });
 }
 
+const EXTRACT_DOC = 'Clairic extracts typed values from text, images or PDFs (platform credits): await camelrun.extract({state, fields: {id: {type: "text"}}}).';
+const WORKFLOW_ALIAS = " In workflows, wf.decide is an alias.";
+
 export function createCamelRunCodemodeExtension(
   options: CamelRunCodemodeOptions,
 ): Extension {
   const sandbox = createCamelRunCodemodeSandbox(options);
+  // A warm conversation can outlive an agent config update. Resolve the same globals for each prompt and execution.
+  const globals = options.globals;
+  const getGlobals = typeof globals === "function" ? globals : () => globals ?? [];
   const baseToolOptions: Omit<CodemodeToolOptions, "sandbox"> = {
     models: options.models ?? false,
     ...(options.inlineBudget !== undefined ? { inlineBudget: options.inlineBudget } : {}),
-    ...(options.globals ? { globals: options.globals } : {}),
   };
   const extension = createCodemodeExtension({ sandbox, ...baseToolOptions });
   const shouldPark = options.shouldParkNestedCall ?? isClassAParkedCall;
@@ -151,7 +159,7 @@ export function createCamelRunCodemodeExtension(
           execute: (args, api, context) =>
             executeParkableCodemode(args as CodemodeToolInput, api, context, {
               sandbox,
-              baseToolOptions,
+              baseToolOptions: { ...baseToolOptions, globals: getGlobals() },
               shouldPark,
               maxActiveMs,
               barrierPollMs,
@@ -162,7 +170,29 @@ export function createCamelRunCodemodeExtension(
   return {
     ...extension,
     ...(tools ? { tools } : {}),
-    sections: extension.sections?.map((s) => (s.key === CODEMODE_TOOL_NAME ? gateCodemodeSection(s, options.globals?.some(g => g.name === "camelrun.extract")) : s)),
+    // Pi retains the original system sections and appends updates to the transcript. Remove revoked
+    // helper hints from earlier codemode sections in the outgoing request, leaving stored history alone.
+    hooks: [...(extension.hooks ?? []), hook(GenerationTask, {
+      beforeRequest({ messages }) {
+        const names = new Set(getGlobals().map(g => g.name));
+        if (names.has("camelrun.decide") && names.has("camelrun.extract")) return;
+        return { messages: messages.map(message => {
+          if (message.role !== "system" || !message.sections?.codemode) return message;
+          let text = message.sections.codemode;
+          if (!names.has("camelrun.decide")) {
+            text = text.replace(DECIDE_DOC + WORKFLOW_ALIAS, "").replace(DECIDE_DOC, "");
+          }
+          // Older Clairic prompts included a classification hint after the example.
+          text = text.replace(EXTRACT_DOC + " Use Clef/Jev for classification or scoring.", EXTRACT_DOC);
+          if (!names.has("camelrun.extract")) text = text.replace(EXTRACT_DOC, "");
+          if (text === message.sections.codemode) return message;
+          return { ...message, sections: { ...message.sections, codemode: text.replace(/\n+<\/codemode>$/, "\n</codemode>") } };
+        }) };
+      },
+    })],
+    sections: extension.sections?.map((s) => s.key === CODEMODE_TOOL_NAME
+      ? gateCodemodeSection(s, getGlobals)
+      : s),
   };
 }
 
@@ -546,7 +576,10 @@ async function executeParkableCodemode(
  * Gated: the section renders only when the request offers the codemode tool, and then names only the namespaces with
  * at least one tool a script can call (deferred ones included: `searchTools()` finds those).
  */
-export function gateCodemodeSection<T extends PromptSection>(section: T, extraction = false): T {
+export function gateCodemodeSection<T extends PromptSection>(
+  section: T,
+  getGlobals: () => readonly CodemodeGlobal[] = () => [],
+): T {
   return {
     ...section,
     async render(input: PromptInput, context: Parameters<PromptSection["render"]>[1]) {
@@ -558,9 +591,13 @@ export function gateCodemodeSection<T extends PromptSection>(section: T, extract
           : ext,
       );
       const rendered = await section.render({ ...input, agent: { ...input.agent, extensions } }, context);
-      if (!extraction) return rendered;
-      const hint = 'Clairic extracts typed values from text, images or PDFs (platform credits): await camelrun.extract({state, fields: {id: {type: "text"}}}). Use Clef/Jev for classification or scoring.';
-      return [rendered, hint].filter(Boolean).join("\n\n");
+      const globals = getGlobals();
+      const reference = globals.some(g => g.name === "camelrun.decide")
+        ? DECIDE_DOC + (callable.has("run_workflow") ? WORKFLOW_ALIAS : "")
+        : undefined;
+      const extraction = globals.some(g => g.name === "camelrun.extract");
+      if (!extraction && !reference) return rendered;
+      return [rendered, extraction && EXTRACT_DOC, reference].filter(Boolean).join("\n\n");
     },
   };
 }

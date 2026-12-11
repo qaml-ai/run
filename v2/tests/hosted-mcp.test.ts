@@ -587,7 +587,12 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.equal(docsQuickstart.isError, false);
   assert.equal(docsQuickstart.rawText, docsOverview.rawText);
   const docsCodemode = await callTenantTool("read_docs", { topic: "codemode" });
+  assert.match(docsCodemode.rawText, /builtinTools/);
   assert.match(docsCodemode.rawText, /camelrun\.extract/);
+  assert.match(docsCodemode.rawText, /camelrun\.decide/);
+  const docsDecisions = await callTenantTool("read_docs", { path: "guides/decisions.md" });
+  assert.match(docsDecisions.rawText, /camelrun\.decide/);
+  assert.match(docsDecisions.rawText, /Default cloudflare\/clef-2/);
   const docsWorkflows = await callTenantTool("read_docs", { topic: "workflows" });
   assert.equal(docsWorkflows.isError, false);
   const docsEvals = await callTenantTool("read_docs", { topic: "evals" });
@@ -651,6 +656,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
     ["camelrun://docs/index", docsIndex.rawText],
     ["camelrun://docs/overview", docsOverview.rawText],
     ["camelrun://docs/quickstart", docsQuickstart.rawText],
+    ["camelrun://docs/decisions", docsDecisions.rawText],
     ["camelrun://docs/workflows", docsWorkflows.rawText],
     ["camelrun://docs/evals", docsEvals.rawText],
   ] as const) {

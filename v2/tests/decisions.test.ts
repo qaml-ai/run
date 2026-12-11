@@ -202,7 +202,7 @@ test("POST /v2/decisions supports legacy, structured single, structured batch, n
         Authorization: `Bearer ${created.apiKey}`,
         "Content-Type": "application/json",
       },
-      // The default decision model is TypeSafe Jev (tests/decisions-jev.test.ts); these cases run on gpt-4.1-mini.
+      // The default decision model is Cloudflare Clef 2 (tests/decisions-jev.test.ts); these cases run on gpt-4.1-mini.
       body: JSON.stringify({ model: "openai/gpt-4.1-mini", ...(payload as object) }),
     });
     const json = (await res.json()) as Record<string, any>;

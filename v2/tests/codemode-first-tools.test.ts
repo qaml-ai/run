@@ -498,6 +498,14 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.deepEqual(toolNamesOf(modelBodies.at(-1)!), []);
     assert.doesNotMatch(systemTextOf(modelBodies.at(-1)!), /<codemode>/);
 
+    const scripts = await putAgent("explicit-codemode", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"], history: { enabled: false },
+    });
+    assert.equal((await scripts.run("classify")).status, "completed");
+    const scriptPrompt = systemTextOf(modelBodies.at(-1)!);
+    assert.match(scriptPrompt, /<codemode>[\s\S]*camelrun\.decide[\s\S]*Default cloudflare\/clef-2[\s\S]*<\/codemode>/);
+    assert.doesNotMatch(scriptPrompt, /<decisions>/);
+
     // Agent with builtin suites, all 4 custom tool shapes, and MCP server:
     // model sees ONLY DIRECT_MODEL_TOOL_NAMES + parking custom tools (no grep_files/list_files/spawn_agent/send_message/sync_crm/web_fetch/history_*/MCP/tool_search).
     const full = await putAgent("policy-check", {
@@ -550,6 +558,8 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       "ws_ping",
     ]);
     const sys = systemTextOf(fullReq);
+    assert.match(sys, /camelrun\.decide/);
+    assert.match(sys, /Default cloudflare\/clef-2/);
     assert.match(sys, /<codemode>/);
     for (const ns of ["coding", "delegate", "history", "mcp", "repo"]) {
       assert.match(sys, new RegExp(`^## ${ns}$`, "m"), `missing ## ${ns} in <codemode>`);
@@ -583,6 +593,35 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.match(filesSys, /<codemode>/);
     for (const callable of ["grep_files", "list_files", "delete_file"]) {
       assert.match(filesSys, new RegExp(`### \`${callable}\``), `missing ${callable} in <codemode>`);
+    }
+  });
+
+  it("keeps codemode globals and prompt in sync across builtinTools updates", async () => {
+    for (const builtinTools of [undefined, ["camelrun.decide"], ["camelrun.extract"], [], null]) {
+      const agent = await putAgent("global-policy", {
+        model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "workflows"],
+        builtinTools: builtinTools && [...builtinTools, "run_workflow"], history: { enabled: false },
+      });
+      const before = modelBodies.length;
+      scriptedReplies.push(
+        [{ type: "tool_use", name: "codemode", input: { code: `
+          const host = typeof camelrun === "undefined" ? {} : camelrun;
+          const check = name => name in host ? typeof host[name] : "absent";
+          return "bridge=" + check("decide") + "|" + check("extract");
+        ` } }],
+        [{ type: "text", text: "Done" }],
+      );
+      assert.equal((await agent.run("Inspect the bridge")).status, "completed");
+      const request = modelBodies[before]!;
+      const prompt = systemTextOf(request);
+      const decide = !builtinTools || builtinTools.includes("camelrun.decide");
+      const extract = !builtinTools || builtinTools.includes("camelrun.extract");
+      assert.equal(prompt.includes("camelrun.decide"), decide, prompt);
+      assert.equal(prompt.includes("camelrun.extract"), extract, prompt);
+      assert.equal(prompt.includes("wf.decide"), decide);
+      const expected = [decide, extract].map(enabled => enabled ? "function" : "absent").join("|");
+      const messages = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+      assert.ok(messages.includes("bridge=" + expected), messages);
     }
   });
 

@@ -18,7 +18,7 @@ const hooks = registerHooks({
   },
 });
 const { runExtraction } = await import("../worker/src/extractions.ts");
-const { DEFAULT_DECISION_MODEL_ID, resolveDecisionModel, runDecisionClassifier } = await import("../worker/src/decisions.ts");
+const { DEFAULT_DECISION_MODEL_ID, resolveDecisionModel, runCodemodeDecision, runDecisionClassifier } = await import("../worker/src/decisions.ts");
 const { hasKnownModelPrice, calculatePiCostUsd, estimatePiCostUsd } = await import("../worker/src/pi/models.ts");
 const { resetOpenRouterPriceCache } = await import("../worker/src/pi/openrouter-prices.ts");
 hooks.deregister();
@@ -73,8 +73,8 @@ function stubSystemOne(reply: (body: Record<string, any>) => Response): Captured
 
 test("the decision model is exactly the one named, else one fixed default", () => {
   const { env } = mockEnv({ extraEnv: { AZURE_OPENAI_LUNA_ENDPOINT: "https://x", AZURE_OPENAI_LUNA_API_KEY: "k" } });
-  // No key-dependent chain: the default is always TypeSafe Jev 1.14 (no OpenRouter key fails with a clear error).
-  assert.equal(DEFAULT_DECISION_MODEL_ID, "openrouter/typesafe/jev-1.14");
+  assert.equal(DEFAULT_DECISION_MODEL_ID, "cloudflare/clef-2");
+  assert.equal(resolveDecisionModel({ DEFAULT_MODEL: "mock/default" } as Env), "mock/default");
   assert.equal(resolveDecisionModel(env), DEFAULT_DECISION_MODEL_ID);
   assert.equal(resolveDecisionModel({ DEFAULT_MODEL: "azure/gpt-6.1-terra" } as never), DEFAULT_DECISION_MODEL_ID);
   assert.equal(resolveDecisionModel(env, "azure/gpt-6-luna"), "azure/gpt-6-luna");
@@ -129,12 +129,13 @@ test("a structured decision on typesafe/jev-1.14 calls OpenRouter's System One A
   assert.equal(settlements[0]!.model, "openrouter/typesafe/jev-1.14");
 });
 
-test("a decision that names no model runs on Jev 1.14, and without an OpenRouter key fails with missing_provider_key", async () => {
+test("explicit Jev 1.14 runs on OpenRouter, and without an OpenRouter key fails with missing_provider_key", async () => {
   const { env } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "platform-or-key" } });
   const calls = stubSystemOne(() =>
     Response.json({ answers: { spam: { type: "noul", noul: 0.2 } }, usage: { input_tokens: 10, output_tokens: 0, cost: 0.00000042, is_byok: false } }),
   );
   const out = (await runDecisionClassifier(env, "t_test", {
+    model: "typesafe/jev-1.14",
     state: "hello",
     questions: { spam: { type: "noul", instructions: "Spam?" } },
   })) as { model: string; costUsd: number };
@@ -143,7 +144,7 @@ test("a decision that names no model runs on Jev 1.14, and without an OpenRouter
   assert.equal(out.costUsd, 0.00000042);
   const { env: noKey } = mockEnv({ extraEnv: { OPENAI_API_KEY: "sk-platform" } });
   await assert.rejects(
-    () => runDecisionClassifier(noKey, "t_test", { state: "hello", questions: { spam: { type: "noul", instructions: "Spam?" } } }),
+    () => runDecisionClassifier(noKey, "t_test", { model: "typesafe/jev-1.14", state: "hello", questions: { spam: { type: "noul", instructions: "Spam?" } } }),
     (err: unknown) => err instanceof ApiError && err.code === "missing_provider_key",
     "never another model",
   );
@@ -210,11 +211,14 @@ test("decision hosts: cloudflare/* runs on the AI binding with its own price, pi
       };
     },
   };
-  const { env, settlements } = mockEnv({ extraEnv: { AI } });
+  const { env, settlements } = mockEnv({
+    extraEnv: { AI },
+    providers: { openrouter: { provider: "openrouter", apiKey: "tenant-or-key" } as ProviderCredentials },
+  });
   globalThis.fetch = (async () => {
     throw new Error("no HTTP: Workers AI goes through the binding");
   }) as typeof fetch;
-  const ask = (model: string) =>
+  const ask = (model?: string) =>
     runDecisionClassifier(env, "t_test", { model, state: "x", questions: { spam: { type: "noul", instructions: "Spam?" } } }) as Promise<{
       model: string; host: string; costUsd: number; answers: Record<string, unknown>;
     }>;
@@ -228,22 +232,31 @@ test("decision hosts: cloudflare/* runs on the AI binding with its own price, pi
   assert.equal(calls[1]!.model, "@cf/cloudflare/clef-flash");
   assert.equal(clef.costUsd, Number((1000 * 0.038 / 1e6).toFixed(8)));
   assert.equal(settlements.at(-1)!.model, "cloudflare/clef-flash");
+  const clef2 = await ask();
+  assert.equal(calls[2]!.model, "@cf/cloudflare/clef-2");
+  assert.equal(calls[2]!.input.state, "x");
+  assert.equal(clef2.model, "cloudflare/clef-2");
+  assert.equal(clef2.host, "cloudflare");
+  assert.equal(clef2.costUsd, 0.00024);
+  assert.equal(settlements.at(-1)!.model, "cloudflare/clef-2");
+  assert.equal(settlements.at(-1)!.costUsd, 0.00024);
+  assert.equal((await ask("cloudflare/clef-2")).model, clef2.model);
   // The pin is checked: Workers AI answering 1.13 for the 1.14 id fails, never passes as 1.14.
   reported = "jev-1.13.0";
   await assert.rejects(() => ask("cloudflare/typesafe/jev-1.14.0"), (e: unknown) => e instanceof ApiError && e.code === "decision_model_mismatch");
   // No binding at all: unavailable, never another host.
-  const { env: noAi } = mockEnv();
+  const { env: noAi } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "platform-or-key" } });
   await assert.rejects(
-    () => runDecisionClassifier(noAi, "t_test", { model: "cloudflare/clef", state: "x", questions: { spam: { type: "noul", instructions: "Spam?" } } }),
+    () => runDecisionClassifier(noAi, "t_test", { state: "x", questions: { spam: { type: "noul", instructions: "Spam?" } } }),
     (e: unknown) => e instanceof ApiError && e.code === "decision_model_unavailable",
   );
 });
 
-test("fallbackModels: only when asked, reported in fallbackFrom; the OpenRouter default never needs AI", async () => {
+test("fallbackModels: only when asked, reported in fallbackFrom; explicit OpenRouter Jev never needs AI", async () => {
   const AI = { async run(model: string) { return { model, answers: { spam: { type: "noul", noul: 0.4 } }, usage: { input_tokens: 10, output_tokens: 0 } }; } };
-  // No OpenRouter key: the default (Jev on OpenRouter) fails with missing_provider_key...
+  // No OpenRouter key: explicit Jev fails with missing_provider_key...
   const { env } = mockEnv({ extraEnv: { AI } });
-  const q = { state: "x", questions: { spam: { type: "noul" as const, instructions: "Spam?" } } };
+  const q = { model: "typesafe/jev-1.14", state: "x", questions: { spam: { type: "noul" as const, instructions: "Spam?" } } };
   await assert.rejects(() => runDecisionClassifier(env, "t_test", q), (e: unknown) => e instanceof ApiError && e.code === "missing_provider_key");
   // ...and runs on a fallback only when the caller lists one.
   const out = (await runDecisionClassifier(env, "t_test", { ...q, fallbackModels: ["cloudflare/clef-flash"] })) as {
@@ -255,6 +268,12 @@ test("fallbackModels: only when asked, reported in fallbackFrom; the OpenRouter 
   // A served request without a fallback says so by omission.
   const direct = (await runDecisionClassifier(env, "t_test", { ...q, model: "cloudflare/clef-flash" })) as { fallbackFrom?: unknown; host: string };
   assert.equal(direct.fallbackFrom, undefined);
+  // An unbound default can use OpenRouter only by explicit fallback.
+  const { env: noAi } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "platform-or-key" } });
+  stubSystemOne(() => Response.json({ answers: { spam: { type: "noul", noul: 0.2 } }, usage: { input_tokens: 10, output_tokens: 0 } }));
+  const fallback = await runDecisionClassifier(noAi, "t_test", { state: q.state, questions: q.questions, fallbackModels: [q.model] });
+  assert.equal(fallback.model, "openrouter/typesafe/jev-1.14");
+  assert.equal(fallback.fallbackFrom?.[0]?.code, "decision_model_unavailable");
   // Validation errors never fall back.
   await assert.rejects(
     () => runDecisionClassifier(env, "t_test", { state: "x", questions: {}, fallbackModels: ["cloudflare/clef-flash"] }),
@@ -262,16 +281,54 @@ test("fallbackModels: only when asked, reported in fallbackFrom; the OpenRouter 
   );
 });
 
-test("omitted decision models preserve scoped and tenant-wide Jev keys on starter accounts", async () => {
+test("a default batch without Workers AI falls back once for the whole request", async () => {
+  const { env, settlements } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "platform-or-key" } });
+  const calls = stubSystemOne(() => Response.json({
+    answers: { spam: { type: "noul", noul: 0.2 } }, usage: { input_tokens: 100, output_tokens: 0 },
+  }));
+  const items = ["one", "two"].map(state => ({ state, questions: { spam: { type: "noul" as const, instructions: "Spam?" } } }));
+  await assert.rejects(() => runDecisionClassifier(env, "t_test", { items }),
+    (e: unknown) => e instanceof ApiError && e.code === "decision_model_unavailable");
+  const out = await runDecisionClassifier(env, "t_test", { items, fallbackModels: ["typesafe/jev-1.14"] });
+  assert.equal(out.model, "openrouter/typesafe/jev-1.14");
+  assert.deepEqual(out.fallbackFrom?.map(f => [f.model, f.code]), [["cloudflare/clef-2", "decision_model_unavailable"]]);
+  assert.ok("results" in out);
+  assert.equal(out.results.length, 2);
+  assert.ok(out.results.every(item => "answers" in item));
+  assert.equal(calls.length, 2);
+  assert.equal(settlements.length, 1);
+  assert.equal(settlements[0]?.responseCount, 2);
+});
+
+test("explicit Jev decisions preserve scoped and tenant-wide Jev keys on starter accounts", async () => {
   for (const keyScope of [undefined, "team"]) {
     const { env } = mockEnv({ starterOnly: true, providers: { openrouter: { provider: "openrouter", apiKey: "own-key" } as ProviderCredentials } });
     const calls = stubSystemOne(() => Response.json({
       answers: { spam: { type: "noul", noul: 0.5 } }, usage: { input_tokens: 100, output_tokens: 0 },
     }));
-    const response = await runDecisionClassifier(env, "t_test", { keyScope, state: "hi", questions: { spam: { type: "noul", instructions: "Spam?" } } });
-    assert.equal(response.model, DEFAULT_DECISION_MODEL_ID);
+    const response = await runDecisionClassifier(env, "t_test", { model: "typesafe/jev-1.14", keyScope, state: "hi", questions: { spam: { type: "noul", instructions: "Spam?" } } });
+    assert.equal(response.model, "openrouter/typesafe/jev-1.14");
     assert.equal(calls[0]?.auth, "Bearer own-key");
   }
+});
+
+test("codemode decisions inherit the run's key scope and actor and report actual spend", async () => {
+  const { env, settlements } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "platform-or-key" } });
+  const request = {
+    model: "openrouter/typesafe/jev-1.14", keyScope: "other", actor: "other", subject: "other",
+    state: "hi", questions: { spam: { type: "noul", instructions: "Spam?" } },
+  };
+  const calls = stubSystemOne(() => Response.json({
+    answers: { spam: { type: "noul", noul: 0.5 } }, usage: { input_tokens: 1000, output_tokens: 0 },
+  }));
+  const costs: number[] = [];
+  const decide = (scope?: string) => runCodemodeDecision(env, "t_test", request, scope, "owner", undefined,
+    (_model, cost) => costs.push(cost));
+  await assert.rejects(() => decide("team"), (e: unknown) => e instanceof ApiError && e.code === "missing_provider_key");
+  assert.equal(calls.length, 0);
+  await decide();
+  assert.equal(settlements[0]?.actor, "owner");
+  assert.deepEqual(costs, [0.000042]);
 });
 
 test("decisions warm cold OpenRouter prices on demand and enforce conservative estimates on routers/cold tables", async () => {

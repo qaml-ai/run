@@ -1,3 +1,4 @@
+import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { assertPlatformFunds, isInternalBilling, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
 import { withFundingReport } from "./funding-guard.ts";
 import { randomId } from "./crypto.ts";
@@ -14,7 +15,7 @@ import {
   warmOpenRouterPrice,
 } from "./pi/models.ts";
 import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model-ids.ts";
-import { canonicalDecisionModel, classifyWithJev, decisionModelSpec, type JevResult } from "./decision-classifiers.ts";
+import { canonicalDecisionModel, classifyWithJev, decisionModelSpec, requireWorkersAi, type JevResult } from "./decision-classifiers.ts";
 import { modelErrorFromProvider } from "./pi/provider-errors.ts";
 import { assertMockModelAllowed } from "./lib/runtime-env.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
@@ -23,8 +24,8 @@ import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts"
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, estimateTokens, extractApiError, type CostSource, type Env, type ProviderCredentials } from "./types.ts";
 
-/** TypeSafe Jev 1.14 on OpenRouter's System One API: the fixed default (see decision-classifiers.ts). */
-export const DEFAULT_DECISION_MODEL_ID = "openrouter/typesafe/jev-1.14";
+/** Cloudflare Clef 2 on Workers AI is the default (see decision-classifiers.ts). */
+export const DEFAULT_DECISION_MODEL_ID = "cloudflare/clef-2";
 export const MAX_STATE_CHARS = 64_000;
 export const MAX_QUESTIONS = 32;
 export const MAX_BATCH_ITEMS = 100;
@@ -79,7 +80,11 @@ export type DecisionAnswer =
   /** `probabilities` is absent on a Jev answer: System One reports the score and its confidence only. */
   | { type: "score"; score: number; confidence: number; probabilities?: number[] };
 
+const onDecisionSpend = Symbol("onDecisionSpend");
+type DecisionSpend = (model: string, costUsd: number) => void;
+
 export interface DecisionCommonOptions {
+  [onDecisionSpend]?: DecisionSpend;
   model?: string;
   /**
    * Opt-in: models to try, in order, when `model` (or the default) fails on its host (model_error,
@@ -230,8 +235,8 @@ function normalizeScoreMap(
 }
 
 /**
- * The model a decision runs on: exactly the one named, else DEFAULT_DECISION_MODEL_ID (TypeSafe Jev 1.14), whatever
- * keys this runtime has (no OpenRouter key is a clear missing_provider_key error, never another model). A Jev short id
+ * The model a decision runs on: exactly the one named, else DEFAULT_DECISION_MODEL_ID (Cloudflare Clef 2).
+ * A missing Workers AI binding fails with decision_model_unavailable. A Jev short id
  * (`typesafe/jev-1.14`) is its canonical `openrouter/typesafe/jev-1.14`. The one exception is a test runtime whose
  * DEFAULT_MODEL is a `mock/*` model (mock models are refused in production): decisions use it there too.
  */
@@ -249,7 +254,7 @@ export function resolveDecisionModel(env: Env, rawModel?: unknown): string {
   return DEFAULT_DECISION_MODEL_ID;
 }
 
-/** One Jev classification with the tenant's (or scope's) OpenRouter key, else the platform's. */
+/** One System One classification via Workers AI or an OpenRouter key. */
 async function runJev(
   env: Env,
   model: string,
@@ -710,6 +715,7 @@ interface DecisionItemUsage {
 }
 
 interface SettlementContext {
+  onSpend?: DecisionSpend;
   env: Env;
   tenantId: string;
   model: string;
@@ -947,7 +953,7 @@ async function prepareDecisionContext(
     const est = estimateTokensFn();
     checkEstimatedCost(estimatePiCostUsd(concrete, est.inputTokens, est.outputTokens), budgetUsd, budgetMessage);
   }
-  return { env, tenantId, model, keyScope, actor, isByok, prefetchedCredentials, decisionId: decisionId() };
+  return { env, tenantId, model, keyScope, actor, isByok, prefetchedCredentials, decisionId: decisionId(), onSpend: req[onDecisionSpend] };
 }
 
 /** Runs a decision body and settles any recorded usage once in `finally` (rethrowing settlement errors on success, logging `settlement_dropped` on failure). */
@@ -995,6 +1001,7 @@ export async function withDecisionSettlement<T>(
         source,
         ...(responses !== undefined ? { responseCount: responses } : {}),
       });
+      // MONEY: decisions settle separately. Include even a metered invalid answer in the enclosing budget.
       if (succeeded) {
         await settle;
       } else {
@@ -1010,6 +1017,7 @@ export async function withDecisionSettlement<T>(
           });
         });
       }
+      ctx.onSpend?.(ctx.model, settledCostUsd);
     }
   }
 }
@@ -1153,6 +1161,9 @@ async function runStructuredBatchDecision(
     },
     "Estimated decision batch cost exceeds available budget",
   );
+  // A missing binding affects the whole batch. Let the request's fallback loop choose another host.
+  const spec = decisionModelSpec(ctx.model);
+  if (spec?.host === "cloudflare") requireWorkersAi(env, spec.wireId);
 
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
@@ -1194,6 +1205,23 @@ async function runStructuredBatchDecision(
     costUsd: Number(totalCostUsd.toFixed(8)),
     ms: Date.now() - startedAt,
   };
+}
+
+/** The script supplies the decision payload. Only its host supplies the account, actor and key scope. */
+export function runCodemodeDecision(
+  env: Env, tenantId: string, input: unknown, keyScope: string | null | undefined, actor: string | null | undefined,
+  signal: AbortSignal | undefined, onSpend: DecisionSpend,
+): Promise<DecisionEndpointResponse> {
+  if (!isPlainObject(input)) throw new ApiError(400, "invalid_request", "Expected a decision request object");
+  const req = {
+    ...input, keyScope: keyScope ?? undefined, actor: actor ?? undefined, subject: undefined, [onDecisionSpend]: onSpend,
+  };
+  for (const model of [input.model, ...parseFallbackModels(input)]) {
+    if (model !== undefined && (typeof model !== "string" || !canonicalDecisionModel(model))) {
+      throw new ApiError(400, "invalid_request", "Use a Clef or Jev decision model");
+    }
+  }
+  return runDecisionClassifier(env, tenantId, req as DecisionEndpointRequest, withDeadline(EGRESS_DEADLINES.decisionsMs, signal));
 }
 
 export async function runDecisionClassifier(

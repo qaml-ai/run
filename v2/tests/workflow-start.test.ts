@@ -43,9 +43,13 @@ const cfHooks = registerHooks({
 });
 
 const { createBoundedStepCache } = await import("../worker/src/agent/workflow-waits.ts");
-const { executeAgentWorkflow, WorkflowCallParkedSignal } = await import("../worker/src/workflows.ts");
+const { executeAgentWorkflow, getPreDecisionPreludeHash, WorkflowCallParkedSignal } = await import("../worker/src/workflows.ts");
 const { ApiError } = await import("../worker/src/types.ts");
 cfHooks.deregister();
+
+test("workflows parked before camelrun.decide retain their exact prelude", async () => {
+  assert.equal(await getPreDecisionPreludeHash(), "f4ed17b8e5c05a4f4f9e8132cdb08555c32053b62a65c20f24ec59855f3f6c99");
+});
 
 const ADMIN_SECRET = "test-admin-secret-wf-start";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";

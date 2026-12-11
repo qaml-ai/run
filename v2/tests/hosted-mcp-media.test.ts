@@ -339,6 +339,7 @@ describe("Hosted MCP voice calls, media, presets, and stateless utilities", () =
       assert.equal(byName.get("utilities_run")?.annotations?.readOnlyHint, false);
       assert.equal(byName.get("utilities_run")?.annotations?.destructiveHint, false);
       // Verify utilities_run tool schema does not accept secret headers
+      assert.match(byName.get("utilities_run")!.inputSchema.properties.model.description, /Default cloudflare\/clef-2/);
       const toolSchema = byName.get("utilities_run")!.inputSchema.properties.tools.items;
       assert.equal(toolSchema.properties.headers, undefined);
     }
