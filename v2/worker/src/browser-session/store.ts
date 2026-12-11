@@ -243,6 +243,16 @@ export class BrowserSessionStore {
     return this.sql.exec<Row>(`SELECT * FROM browser_sessions WHERE status = 'open' ORDER BY created_at`).toArray().map((r) => this.fromRow(r));
   }
 
+  hasOpen(): boolean {
+    this.ensure();
+    return this.sql.exec<{ present: number }>(`SELECT EXISTS(SELECT 1 FROM browser_sessions WHERE status = 'open') AS present`).one().present === 1;
+  }
+
+  listOpenIds(): string[] {
+    this.ensure();
+    return this.sql.exec<{ id: string }>(`SELECT id FROM browser_sessions WHERE status = 'open' ORDER BY created_at`).toArray().map((r) => r.id);
+  }
+
   listRecent(limit = 20): SessionRow[] {
     this.ensure();
     return this.sql
@@ -321,22 +331,21 @@ export class BrowserSessionStore {
    */
   nextDueAt(maxLifetimeMs = Number.MAX_SAFE_INTEGER): number | null {
     this.ensure();
-    const idle = this.sql
-      .exec<{ due: number | null }>(
-        `SELECT MIN(
-           CASE
-             WHEN run_settled_at IS NOT NULL THEN MIN(run_settled_at, last_used_at + idle_ms, created_at + ?1)
-             ELSE MIN(last_used_at + idle_ms, created_at + ?1)
-           END
-         ) AS due FROM browser_sessions WHERE status = 'open'`,
+    const row = this.sql
+      .exec<{ idle: number | null; bill: number | null; expire: number | null }>(
+        `SELECT
+           (SELECT MIN(
+              CASE
+                WHEN run_settled_at IS NOT NULL THEN MIN(run_settled_at, last_used_at + idle_ms, created_at + ?1)
+                ELSE MIN(last_used_at + idle_ms, created_at + ?1)
+              END
+            ) FROM browser_sessions WHERE status = 'open') AS idle,
+           (SELECT MIN(due_at) FROM browser_pending_bills) AS bill,
+           (SELECT MIN(closed_at) FROM browser_sessions WHERE status = 'closed') AS expire`,
         maxLifetimeMs,
       )
-      .one().due;
-    const bill = this.sql.exec<{ due: number | null }>(`SELECT MIN(due_at) AS due FROM browser_pending_bills`).one().due;
-    const expire = this.sql
-      .exec<{ due: number | null }>(`SELECT MIN(closed_at) AS due FROM browser_sessions WHERE status = 'closed'`)
-      .one().due;
-    const all = [idle, bill, expire === null ? null : expire + CLOSED_SESSION_RETENTION_MS].filter((v): v is number => typeof v === "number");
+      .one();
+    const all = [row.idle, row.bill, row.expire === null ? null : row.expire + CLOSED_SESSION_RETENTION_MS].filter((v): v is number => typeof v === "number");
     return all.length ? Math.min(...all) : null;
   }
 
@@ -398,15 +407,6 @@ export class BrowserSessionStore {
   deleteRunCredentials(runId: string): void {
     this.ensure();
     this.sql.exec(`DELETE FROM browser_run_credentials WHERE run_id = ?1`, runId);
-  }
-
-  /** Credentials of runs that ended without being cleaned (an eviction between run end and cleanup). */
-  staleRunCredentials(olderThan: number): string[] {
-    this.ensure();
-    return this.sql
-      .exec<{ run_id: string }>(`SELECT run_id FROM browser_run_credentials WHERE created_at < ?1`, olderThan)
-      .toArray()
-      .map((r) => r.run_id);
   }
 
   // ---- pending bills ----

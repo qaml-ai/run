@@ -244,7 +244,7 @@ export function isSessionCall(manager: BrowserSessionManager, args: Record<strin
   }
   if (args.session !== undefined) return true;
   if (args.url !== undefined) return false;
-  return manager.store.listOpen().length > 0;
+  return manager.store.hasOpen();
 }
 
 const str = (v: unknown) => (typeof v === "string" ? v : undefined);
