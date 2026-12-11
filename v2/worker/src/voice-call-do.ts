@@ -228,6 +228,19 @@ function snapshotAskRun(run: { id?: string; status?: string; text?: string; usag
   };
 }
 
+interface AskDriverInput {
+  v2AgentId: string;
+  callId: string;
+  n: number;
+  started: number;
+  prompt?: string;
+  agentRunId?: string;
+  actor?: string;
+  keyScope?: string;
+  spendLimitUsd?: number;
+  initialAccountedCostUsd?: number;
+}
+
 export class VoiceCallDO extends DurableObject<Env> {
   private readonly serial = createSerializer().run;
   private sideband?: Sideband;
@@ -290,19 +303,24 @@ export class VoiceCallDO extends DurableObject<Env> {
   }
 
   private async syncIndex(row: Row): Promise<void> {
-    await getTenantStub(this.env, row.tenant).updateVoiceCallIndex({
-      id: row.call.id,
-      state: row.call.state,
-      providerCall: row.providerCall ?? null,
-    });
-    if (row.call.provider === "elevenlabs" && row.providerCall) {
-      await getTenantStub(this.env, VOICE_ELEVENLABS_INDEX_DO_NAME).upsertElevenLabsConversation({
-        providerCall: row.providerCall,
-        callId: row.call.id,
-        tenantId: row.tenant,
+    const updates: Array<Promise<unknown>> = [
+      getTenantStub(this.env, row.tenant).updateVoiceCallIndex({
+        id: row.call.id,
         state: row.call.state,
-      });
+        providerCall: row.providerCall ?? null,
+      }),
+    ];
+    if (row.call.provider === "elevenlabs" && row.providerCall) {
+      updates.push(
+        getTenantStub(this.env, VOICE_ELEVENLABS_INDEX_DO_NAME).upsertElevenLabsConversation({
+          providerCall: row.providerCall,
+          callId: row.call.id,
+          tenantId: row.tenant,
+          state: row.call.state,
+        }),
+      );
     }
+    await Promise.all(updates);
   }
 
   private async resolveProviderKey(
@@ -1212,21 +1230,7 @@ export class VoiceCallDO extends DurableObject<Env> {
     );
   }
 
-  private launchAskDriver(
-    input: {
-      v2AgentId: string;
-      callId: string;
-      n: number;
-      started: number;
-      prompt?: string;
-      agentRunId?: string;
-      actor?: string;
-      keyScope?: string;
-      spendLimitUsd?: number;
-      initialAccountedCostUsd?: number;
-    },
-    controller: AbortController,
-  ): void {
+  private launchAskDriver(input: AskDriverInput, controller: AbortController): void {
     this.ctx.waitUntil(
       this.runAgentAsk(input, controller.signal)
         .then((result) => {
@@ -1354,19 +1358,17 @@ export class VoiceCallDO extends DurableObject<Env> {
     );
   }
 
+  private reportAskProgress(n: number, agentRunId: string, costUsd: number): Promise<void> {
+    return this.serial(async () => {
+      const row = await this.ctx.storage.get<Row>("call");
+      if (!row) return;
+      await this.applyAskProgress(row, n, { agentRunId, costUsd });
+      await this.endIfBudgetReached(row);
+    });
+  }
+
   private async runAgentAsk(
-    input: {
-      v2AgentId: string;
-      callId: string;
-      n: number;
-      started: number;
-      prompt?: string;
-      agentRunId?: string;
-      actor?: string;
-      keyScope?: string;
-      spendLimitUsd?: number;
-      initialAccountedCostUsd?: number;
-    },
+    input: AskDriverInput,
     signal: AbortSignal,
   ): Promise<{ outcome: "ok" | "error" | "timeout"; reply: string; costUsd: number; agentRunId?: string } | null> {
     const stub = getAgentStub(this.env, input.v2AgentId);
@@ -1400,12 +1402,7 @@ export class VoiceCallDO extends DurableObject<Env> {
 
     if (!input.agentRunId || snap.costUsd > lastReportedCost) {
       lastReportedCost = Math.max(lastReportedCost, snap.costUsd);
-      await this.serial(async () => {
-        const row = await this.ctx.storage.get<Row>("call");
-        if (!row) return;
-        await this.applyAskProgress(row, input.n, { agentRunId: runId, costUsd: snap.costUsd });
-        await this.endIfBudgetReached(row);
-      });
+      await this.reportAskProgress(input.n, runId, snap.costUsd);
     }
 
     const deadline = input.started + LATE_MS;
@@ -1426,12 +1423,7 @@ export class VoiceCallDO extends DurableObject<Env> {
       }
       if (snap.costUsd > lastReportedCost) {
         lastReportedCost = snap.costUsd;
-        await this.serial(async () => {
-          const row = await this.ctx.storage.get<Row>("call");
-          if (!row) return;
-          await this.applyAskProgress(row, input.n, { agentRunId: runId, costUsd: snap.costUsd });
-          await this.endIfBudgetReached(row);
-        });
+        await this.reportAskProgress(input.n, runId, snap.costUsd);
       }
     }
     return { outcome: "timeout", reply: "", costUsd: snap.costUsd, agentRunId: runId };
@@ -1485,7 +1477,12 @@ export class VoiceCallDO extends DurableObject<Env> {
     const { state, expiresAt } = row.call;
     const now = Date.now();
     const chargeSeqBefore = this.chargeWriteSeq;
-    const current = await this.ctx.storage.getAlarm();
+    const [current, asks, chargePage, ...elevenValues] = await Promise.all([
+      this.ctx.storage.getAlarm(),
+      this.ctx.storage.list<Ask>({ prefix: "ask:" }),
+      this.ctx.storage.list({ prefix: "charge:", limit: 1 }),
+      ...ELEVEN_SETTLEMENT_KEYS.map((k) => this.ctx.storage.get(k)),
+    ]);
     const next = [row.noteAt ?? Infinity];
     if (state === "live" || state === "connecting") next.push(expiresAt);
     if (state === "live" && row.call.provider === "openai") {
@@ -1499,7 +1496,7 @@ export class VoiceCallDO extends DurableObject<Env> {
     if (state === "ending") {
       next.push(row.call.provider === "elevenlabs" ? this.elevenDeadlineAt(row) : now + ENDING_RETRY_MS);
     }
-    for (const ask of (await this.ctx.storage.list<Ask>({ prefix: "ask:" })).values()) {
+    for (const ask of asks.values()) {
       next.push(ask.started + (ask.pending ? LATE_MS : PENDING_MS));
       const pollMs = this.running.has(ask.n) ? ASK_WATCHDOG_MS : ASK_RECOVERY_MS;
       const askPollAt =
@@ -1508,9 +1505,7 @@ export class VoiceCallDO extends DurableObject<Env> {
           : now + pollMs;
       next.push(askPollAt);
     }
-    const hasStoredCharges =
-      (await this.ctx.storage.list({ prefix: "charge:", limit: 1 })).size > 0 ||
-      (await Promise.all(ELEVEN_SETTLEMENT_KEYS.map((k) => this.ctx.storage.get(k)))).some((v) => v !== undefined);
+    const hasStoredCharges = chargePage.size > 0 || elevenValues.some((v) => v !== undefined);
     if (hasStoredCharges || this.pendingChargeWrites > 0 || this.chargeWriteSeq !== chargeSeqBefore) {
       next.push(now + CHARGE_RETRY_MS);
     }
@@ -1550,8 +1545,8 @@ export class VoiceCallDO extends DurableObject<Env> {
   }
 
   private async sweepSettlements(row: Row): Promise<boolean> {
-    const charges = await this.ctx.storage.list<VoiceCharge>({ prefix: "charge:" });
-    const [reconciled, ...elevenValues] = await Promise.all([
+    const [charges, reconciled, ...elevenValues] = await Promise.all([
+      this.ctx.storage.list<VoiceCharge>({ prefix: "charge:" }),
       this.ctx.storage.get("eleven-reconciled"),
       ...ELEVEN_SETTLEMENT_KEYS.map((k) => this.ctx.storage.get(k)),
     ]);
@@ -1626,17 +1621,8 @@ export class VoiceCallDO extends DurableObject<Env> {
           continue;
         }
         if (lookup.kind === "not_found") {
-          if (expired || callEnded) {
-            await this.reply(row, ask.n, "timeout", "");
-            continue;
-          }
-          if (now >= ask.started + ASK_RECOVERY_MS) {
-            await this.reply(row, ask.n, "error", "");
-            continue;
-          }
-          if (!ask.pending && now >= ask.started + PENDING_MS) {
-            await this.markAskPending(key, ask);
-          }
+          if (expired || callEnded) await this.reply(row, ask.n, "timeout", "");
+          else if (now >= ask.started + ASK_RECOVERY_MS) await this.reply(row, ask.n, "error", "");
           continue;
         }
       }

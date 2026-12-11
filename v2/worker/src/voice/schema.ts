@@ -53,35 +53,6 @@ export const voiceSchemas = lazy(() => {
       message: "sdp is required for OpenAI calls",
     });
 
-  const VoiceCall = z.object({
-    id: z.string(),
-    state: z.enum(["connecting", "live", "ending", "ended"]),
-    provider: z.enum(["openai", "elevenlabs"]),
-    model: z.string(),
-    voice: z.string(),
-    agent: z.string(),
-    subject: z.string(),
-    startedAt: z.number().nullable(),
-    endedAt: z.number().nullable(),
-    expiresAt: z.number(),
-    maxMinutes: z.number(),
-    spendLimitUsd: z.number().nullable().optional(),
-    reason: z.string().nullable(),
-    turns: z.number(),
-    asks: z.number(),
-    audioSeconds: z.number(),
-    costUsd: z.number(),
-    metadata: z.record(z.string(), z.unknown()),
-    speakers: z.record(z.string(), z.string()),
-  });
-
-  const VoiceCallCreated = VoiceCall.extend({
-    connect: z.union([
-      z.object({ sdpAnswer: z.string() }),
-      z.object({ signedUrl: z.string(), conversationId: z.string() }),
-    ]),
-  });
-
   const VoiceCallUpdate = z.strictObject({
     speakers: callSpeakers.optional(),
     metadata: callMetadata.optional(),
@@ -98,12 +69,34 @@ export const voiceSchemas = lazy(() => {
   const VoiceCallEndInput = z.strictObject({
     reason: z.string().max(100).optional(),
   });
-  return { VoiceCallInput, VoiceCall, VoiceCallCreated, VoiceCallUpdate, VoiceTranscriptInput, VoiceCallEndInput };
+  return { VoiceCallInput, VoiceCallUpdate, VoiceTranscriptInput, VoiceCallEndInput };
 });
 type VoiceSchemas = ReturnType<typeof voiceSchemas>;
 export type VoiceCallInput = z.output<VoiceSchemas["VoiceCallInput"]>;
-export type VoiceCall = z.output<VoiceSchemas["VoiceCall"]>;
-export type VoiceCallCreated = z.output<VoiceSchemas["VoiceCallCreated"]>;
+export interface VoiceCall {
+  id: string;
+  state: "connecting" | "live" | "ending" | "ended";
+  provider: "openai" | "elevenlabs";
+  model: string;
+  voice: string;
+  agent: string;
+  subject: string;
+  startedAt: number | null;
+  endedAt: number | null;
+  expiresAt: number;
+  maxMinutes: number;
+  spendLimitUsd?: number | null;
+  reason: string | null;
+  turns: number;
+  asks: number;
+  audioSeconds: number;
+  costUsd: number;
+  metadata: Record<string, unknown>;
+  speakers: Record<string, string>;
+}
+export interface VoiceCallCreated extends VoiceCall {
+  connect: { sdpAnswer: string } | { signedUrl: string; conversationId: string };
+}
 export type VoiceCallUpdate = z.output<VoiceSchemas["VoiceCallUpdate"]>;
 export type VoiceTranscriptInput = z.output<VoiceSchemas["VoiceTranscriptInput"]>;
 export type VoiceCallEndInput = z.output<VoiceSchemas["VoiceCallEndInput"]>;
