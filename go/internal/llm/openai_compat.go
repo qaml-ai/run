@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -261,11 +263,10 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 
 	type tcAcc struct {
 		id   string
-		name string
+		name strings.Builder
 		args strings.Builder
 	}
 	accMap := make(map[int]*tcAcc)
-	maxIdx := -1
 
 	provider := "openai"
 	if c.IsOpenRouter {
@@ -303,7 +304,10 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 			continue
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" || data == "[DONE]" {
+		if data == "[DONE]" {
+			break
+		}
+		if data == "" {
 			continue
 		}
 		var chunk struct {
@@ -366,7 +370,14 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 				}
 			}
 			for _, tcd := range ch.Delta.ToolCalls {
-				accumulatedOutputBytes += len(tcd.Function.Name) + len(tcd.Function.Arguments)
+				if tcd.Index < 0 {
+					return partialErrResp(apierr.New("model_error", "Negative tool call index"))
+				}
+				// Empty deltas must not allocate a new accumulator.
+				if _, seen := accMap[tcd.Index]; !seen && tcd.ID == "" && tcd.Function.Name == "" && tcd.Function.Arguments == "" {
+					continue
+				}
+				accumulatedOutputBytes += len(tcd.ID) + len(tcd.Function.Name) + len(tcd.Function.Arguments)
 				if accumulatedOutputBytes > maxOutputBytes {
 					return partialErrResp(apierr.New("runaway_output", fmt.Sprintf("Model output exceeded %d byte limit", maxOutputBytes)))
 				}
@@ -375,14 +386,11 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 					acc = &tcAcc{}
 					accMap[tcd.Index] = acc
 				}
-				if tcd.Index > maxIdx {
-					maxIdx = tcd.Index
-				}
 				if tcd.ID != "" {
 					acc.id = tcd.ID
 				}
 				if tcd.Function.Name != "" {
-					acc.name += tcd.Function.Name
+					acc.name.WriteString(tcd.Function.Name)
 				}
 				if tcd.Function.Arguments != "" {
 					acc.args.WriteString(tcd.Function.Arguments)
@@ -420,14 +428,12 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 	}
 
 	out.Text = textBuf.String()
-	for i := 0; i <= maxIdx; i++ {
-		acc, ok := accMap[i]
-		if !ok {
-			continue
-		}
+	// Provider indices can be sparse. Iterate only the calls received.
+	for _, i := range slices.Sorted(maps.Keys(accMap)) {
+		acc := accMap[i]
 		id := acc.id
 		if id == "" {
-			id = fmt.Sprintf("call_%d", i+1)
+			id = fmt.Sprintf("call_%d", uint64(i)+1)
 		}
 		rawArgs := strings.TrimSpace(acc.args.String())
 		if rawArgs == "" {
@@ -437,7 +443,7 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 		_ = json.Unmarshal([]byte(rawArgs), &parsed)
 		out.ToolCalls = append(out.ToolCalls, ToolCall{
 			ID:            id,
-			Name:          acc.name,
+			Name:          acc.name.String(),
 			ArgumentsJSON: rawArgs,
 			Args:          parsed,
 		})

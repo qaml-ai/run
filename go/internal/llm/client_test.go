@@ -364,3 +364,26 @@ func TestOpenAICompatLongOutputManyTinyDeltasDoesNotTripStreamCap(t *testing.T) 
 		t.Fatalf("expected %d output bytes, got %d", chunks*len(chunkStr), len(resp.Text))
 	}
 }
+
+func TestStreamSparseToolCallsAndDone(t *testing.T) {
+	srv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, fl http.Flusher) {
+		for _, idx := range []int{1 << 40, 2} {
+			llm.WriteSSEChunk(w, fl, map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{map[string]any{"index": idx, "id": "long-id", "function": map[string]any{"name": "fn"}}}}}}})
+		}
+		llm.WriteSSEDone(w, fl)
+		llm.WriteSSEChunk(w, fl, map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": "ignored"}}}})
+	})
+	defer srv.Close()
+	c := &llm.OpenAICompatClient{BaseURL: srv.Server.URL, APIKey: "test"}
+	req := llm.Request{Model: "openai/gpt-6-luna", Messages: []llm.Message{{Role: "user", Text: "go"}}}
+	out, err := c.Stream(context.Background(), req, nil)
+	if err != nil || len(out.ToolCalls) != 2 || out.Text != "" {
+		t.Fatal(out, err)
+	}
+	c.MaxOutputBytes = 6
+	_, err = c.Stream(context.Background(), req, nil)
+	var ae *apierr.Error
+	if !errors.As(err, &ae) || ae.Code != "runaway_output" {
+		t.Fatal(err)
+	}
+}
