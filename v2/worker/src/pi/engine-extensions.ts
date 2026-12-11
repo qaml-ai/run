@@ -41,7 +41,8 @@ import { readySandboxEnvironment } from "../camelfs/environments.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
 import { executeAsyncWebhookTool, executeClientTool, executeWebSocketTool, type ClientToolInputs, type ParkMarker } from "./custom-tool-parks.ts";
 import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
-import { applyCodemodeCallers, filterEnabledToolEntries, isParkingCustomTool } from "./workflow-guards.ts";
+import { isParkingCustomTool } from "../lib/codemode-park-policy.ts";
+import { applyCodemodeCallers, filterEnabledToolEntries } from "./workflow-guards.ts";
 import { resolveSearchPlan, webSearch } from "./web-search.ts";
 import { createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
 import { compactionHistoryHint } from "./history-core.ts";
@@ -789,17 +790,38 @@ export async function promoteWaitingDelegateSlots(t: Engine): Promise<void> {
     if (toWake.length === 0) break;
 
     const piWakes: Array<{ slotId: string; taskId: number }> = [];
+    let freedAny = false;
     for (const wake of toWake) {
       if (wake.taskId === 0) {
-        sql.exec(`UPDATE delegate_slots SET state = 'running' WHERE slot_id = ?1 AND state = 'promoting'`, wake.slotId);
-        t.deliverStandaloneSignal(DelegateSlotAvailable.name, wake.slotId, { slotId: wake.slotId, at: Date.now() });
+        try {
+          const res = await t.host.deliverWorkflowDelegateSlot?.(wake.slotId);
+          if (res === "closed" || res === "not_found") {
+            sql.exec(`DELETE FROM delegate_slots WHERE slot_id = ?1`, wake.slotId);
+            freedAny = true;
+          } else if (res === "delivered") {
+            sql.exec(
+              `UPDATE delegate_slots SET state = 'running' WHERE slot_id = ?1 AND state = 'promoting'`,
+              wake.slotId,
+            );
+          } else {
+            sql.exec(`DELETE FROM delegate_slots WHERE slot_id = ?1`, wake.slotId);
+            freedAny = true;
+          }
+        } catch {
+          sql.exec(
+            `UPDATE delegate_slots SET state = 'waiting' WHERE slot_id = ?1 AND state = 'promoting'`,
+            wake.slotId,
+          );
+          needAlarm = true;
+        }
       } else {
         piWakes.push(wake);
       }
     }
-    if (piWakes.length === 0) break;
-
-    let freedAny = false;
+    if (piWakes.length === 0) {
+      if (!freedAny) break;
+      continue;
+    }
     for (const wake of piWakes) {
       try {
         const res = await t.deliverSignal(wake.taskId, DelegateSlotAvailable, wake.slotId, {

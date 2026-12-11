@@ -26,7 +26,6 @@ after(() => hooks.deregister());
 
 const { createCamelRunDelegateExtension } = await import("../worker/src/pi/extensions.ts");
 const { ChildRunSettled } = await import("../worker/src/pi/park-signals.ts");
-const { deliverStandaloneSignal } = await import("../worker/src/pi/engine-steps.ts");
 const { promoteWaitingDelegateSlots } = await import("../worker/src/pi/engine-extensions.ts");
 
 const VAULT_SECRET = "test-vault-secret-delegate-parks-32bytes!";
@@ -259,20 +258,61 @@ describe("wait_agent parks instead of polling", () => {
   });
 });
 
-describe("delegate_slots durability & standaloneSignals consumption", () => {
-  it("deliverStandaloneSignal deletes map entries once delivered to active waiters (Finding 5)", () => {
-    const map = new Map<string, { value?: unknown; waiters: Set<(v: unknown) => void> }>();
-    const fakeEngine = { standaloneSignals: map } as unknown as Parameters<typeof deliverStandaloneSignal>[0];
-    const received: unknown[] = [];
-    const key = `${ChildRunSettled.name}\0run_reuse`;
-    map.set(key, { waiters: new Set([(v) => received.push(v)]) });
+describe("delegate_slots durability & workflow slot delivery", () => {
+  it("promoteWaitingDelegateSlots delivers taskId=0 slots via host.deliverWorkflowDelegateSlot and cleans closed slots", async () => {
+    const rows = [
+      { slot_id: "sub_wf_closed", task_id: 0, state: "waiting", created_at: 1, expires_at: Date.now() + 60_000 },
+      { slot_id: "sub_wf_live", task_id: 0, state: "waiting", created_at: 2, expires_at: Date.now() + 60_000 },
+    ];
+    const fakeSql = {
+      exec(query: string, ...args: unknown[]) {
+        if (query.startsWith("DELETE FROM delegate_slots WHERE expires_at")) {
+          return { toArray: () => [], one: () => ({}) };
+        }
+        if (query.startsWith("DELETE FROM delegate_slots WHERE slot_id = ?1")) {
+          const idx = rows.findIndex((r) => r.slot_id === args[0]);
+          if (idx >= 0) rows.splice(idx, 1);
+          return { toArray: () => [], one: () => ({}) };
+        }
+        if (query.includes("COUNT(*) AS n FROM delegate_slots")) {
+          const n = rows.filter((r) => r.state === "running" || r.state === "promoting").length;
+          return { toArray: () => [{ n }], one: () => ({ n }) };
+        }
+        if (query.includes("SELECT slot_id, task_id FROM delegate_slots WHERE state = 'waiting'")) {
+          const waiting = rows.filter((r) => r.state === "waiting");
+          return { toArray: () => waiting, one: () => waiting[0] };
+        }
+        if (query.startsWith("UPDATE delegate_slots SET state = 'promoting'")) {
+          const r = rows.find((x) => x.slot_id === args[0]);
+          if (r) r.state = "promoting";
+          return { toArray: () => [], one: () => ({}) };
+        }
+        if (query.startsWith("UPDATE delegate_slots SET state = 'running'")) {
+          const r = rows.find((x) => x.slot_id === args[0] && x.state === "promoting");
+          if (r) r.state = "running";
+          return { toArray: () => [], one: () => ({}) };
+        }
+        return { toArray: () => [], one: () => ({}) };
+      },
+    };
+    const delivered: string[] = [];
+    const fakeEngine = {
+      host: {
+        ctx: { storage: { sql: fakeSql, transactionSync: <T>(fn: () => T) => fn() } },
+        readConfigOrNull: () => ({ delegate: { maxParallel: 1 } }),
+        scheduleNextAlarm: async () => {},
+        deliverWorkflowDelegateSlot: async (slotId: string) => {
+          delivered.push(slotId);
+          return slotId === "sub_wf_closed" ? ("closed" as const) : ("delivered" as const);
+        },
+      },
+    } as unknown as Parameters<typeof promoteWaitingDelegateSlots>[0];
 
-    assert.equal(deliverStandaloneSignal(fakeEngine, ChildRunSettled.name, "run_reuse", { status: "completed" }), "delivered");
-    assert.equal(received.length, 1);
-    assert.equal(map.has(key), false, "signal entry must be removed after waking active waiters");
-
-    assert.equal(deliverStandaloneSignal(fakeEngine, ChildRunSettled.name, "run_reuse", { status: "completed" }), "delivered");
-    assert.equal(map.has(key), true);
+    await promoteWaitingDelegateSlots(fakeEngine);
+    assert.deepEqual(delivered, ["sub_wf_closed", "sub_wf_live"]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.slot_id, "sub_wf_live");
+    assert.equal(rows[0]!.state, "running");
   });
 
   it("promoteWaitingDelegateSlots reverts to waiting and arms alarm if deliverSignal throws (Finding 3)", async () => {
@@ -324,7 +364,6 @@ describe("delegate_slots durability & standaloneSignals consumption", () => {
         if (shouldFail) throw new Error("transient harness open failure");
         return "delivered" as const;
       },
-      deliverStandaloneSignal: () => "delivered" as const,
     } as unknown as Parameters<typeof promoteWaitingDelegateSlots>[0];
 
     await promoteWaitingDelegateSlots(fakeEngine);

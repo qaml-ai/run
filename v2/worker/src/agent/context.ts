@@ -11,6 +11,7 @@ import type * as runs from "./runs.ts";
 import type * as storage from "./storage.ts";
 import type * as workflows from "./workflows.ts";
 import type * as workspace from "./workspace.ts";
+import type { HeldWorkflowCall, LiveChildWaiter } from "./workflow-waits.ts";
 
 /**
  * The AgentDO instance as the functions in `agent/*` see it: its public methods, plus the protected and private
@@ -44,6 +45,12 @@ export interface AgentInternals {
   readonly outlivingWebhookWork: Set<Promise<void>>;
   /** Workflows executing in this isolate. A `running` row not in here was cut off by a restart. */
   readonly activeWorkflows: Set<string>;
+  /** Host-held external workflow calls (HTTP/MCP/bash/commit) that may outlive sandbox teardown (`slow_call`). */
+  readonly heldCalls: Map<string, HeldWorkflowCall>;
+  /** In-memory `child_run` inline waiters awaiting signal delivery before child threshold expiry. */
+  readonly liveChildWaiters: Map<string, LiveChildWaiter>;
+  /** Bounded buffer of early ChildRunSettled payloads for races where child settles before parent awaits. */
+  readonly recentChildSettlements: Map<string, { payload: Record<string, unknown>; at: number }>;
   /** Callers awaiting settlement of an active workflow (e.g. `wait: true` attaching to an idempotent run). */
   readonly workflowWaiters: Map<
     string,

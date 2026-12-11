@@ -25,7 +25,7 @@ import { deliverDueAppWebhooks } from "./delivery.ts";
 import { syncIndexedModel } from "./lifecycle.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, nextEnqueuingRecoveryAt, notifyRunWaiters, queuedRunSupersedingInput, recoverEnqueuingRuns, reportStalledRuns, unstickRunQueue, watchableRuns } from "./runs.ts";
 import { reportAlarmJobFailure } from "./storage.ts";
-import { expireDueWorkflowWaits, pollDueMcpTasks, resumeInterruptedWorkflows, WORKFLOW_ACTIVE_FN, WORKFLOW_MCP_TASK_POLL_FN, WORKFLOW_WAIT_EXPIRY_FN } from "./workflows.ts";
+import { expireDueWorkflowWaits, pollDueMcpTasks, processDueWorkflowCallTimers, resumeInterruptedWorkflows, WF_CALL_TIMER_FN, WORKFLOW_ACTIVE_FN, WORKFLOW_MCP_TASK_POLL_FN, WORKFLOW_WAIT_EXPIRY_FN } from "./workflows.ts";
 
 /**
  * A local tool over the hibernatable WebSocket may run as long as an MCP call. The pending call is
@@ -517,6 +517,9 @@ export async function runAlarmJob(t: Agent, job: AlarmJob, generation: number): 
       return;
     case WORKFLOW_WAIT_EXPIRY_FN:
       await expireDueWorkflowWaits(t);
+      return;
+    case WF_CALL_TIMER_FN:
+      await processDueWorkflowCallTimers(t);
       return;
     case WORKFLOW_MCP_TASK_POLL_FN:
       await pollDueMcpTasks(t);

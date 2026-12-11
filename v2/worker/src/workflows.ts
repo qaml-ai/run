@@ -31,6 +31,8 @@ export interface WorkflowStepMeta {
   callId?: number;
   /** True when an in-flight `mcp_task_create` envelope exists with no recorded `waitId` (ambiguous create). */
   ambiguousMcpCreate?: boolean;
+  /** Resume envelope when waking a parked step. */
+  resumeTool?: WorkflowResumeToolEnvelope;
 }
 
 export interface WorkflowPhaseSpec {
@@ -139,7 +141,9 @@ export interface WorkflowHostCallbacks {
     target: unknown;
     prompt: unknown;
     opts?: Record<string, unknown>;
+    meta?: WorkflowStepMeta;
   }): Promise<unknown>;
+  onMapPoolDrained?(callIds: readonly number[]): void;
   afterRunStepCached?(stepKey: string): Promise<void>;
   beginPhase?(nameOrId: string, phaseScope?: string): { phaseId: string; startedEventId: string; name: string };
   endPhase?(phaseId: string, startedEventId: string): void;
@@ -380,12 +384,19 @@ export interface WorkflowErrorEnvelope {
 export interface WorkflowResumeToolEnvelope {
   [WF_RESUME_TOOL_ENVELOPE_KEY]: true;
   waitId: string;
-  source: "approval" | "signed_mcp";
-  approved: true;
+  source: "approval" | "signed_mcp" | "child_signal";
+  approved?: true;
   actor?: string;
   at?: number;
   mcpCheckpoint?: Record<string, unknown>;
   signal?: Record<string, unknown>;
+  childSignal?: {
+    signalName: string;
+    signalKey: string;
+    state: { kind: "value"; value: unknown } | { kind: "expired" };
+    checkpoint?: unknown;
+    memos?: Record<string, unknown>;
+  };
 }
 
 export function isWorkflowStepEnvelope(value: unknown): value is WorkflowStepEnvelope {
@@ -955,10 +966,16 @@ export async function executeAgentWorkflow(
   const ready = new Map<number, ReadyDelivery>();
   const bufferedCallIds = new Set<number>();
   const deliveredCallIds = new Set<number>();
+  /** Journaled call IDs whose script call arrived and matched (or awaits async validation) during replay. */
+  const matchedReplayCallIds = new Set<number>();
   const vmPendingCalls = new Set<number>();
   const parkedCalls = new Map<number, { waitId: string; prepared: PreparedStep }>();
   const parkedByWaitId = new Map<string, number>();
   const hostErrorByMessage = new Map<string, { code: string; message: string }>();
+  const MAP_ITEM_SCOPE_RE = /^(.*?)\.i(\d+)(?:\/|$)/;
+  const mapItemCalls = new Map<string, Map<number, Set<number>>>();
+  const mapCallMeta = new Map<number, { mapScope: string; itemIdx: number }>();
+  const mapPeakItems = new Map<string, number>();
 
   const normalizeScopePrefix = (raw: unknown): string => (typeof raw === "string" ? raw : "");
 
@@ -1266,6 +1283,16 @@ export async function executeAgentWorkflow(
       bufferedCallIds.delete(next.callId);
       deliveredCallIds.add(next.callId);
       vmPendingCalls.delete(next.callId);
+      const mapMeta = mapCallMeta.get(next.callId);
+      if (mapMeta) {
+        mapCallMeta.delete(next.callId);
+        const itemMap = mapItemCalls.get(mapMeta.mapScope);
+        const callSet = itemMap?.get(mapMeta.itemIdx);
+        if (callSet) {
+          callSet.delete(next.callId);
+          if (callSet.size === 0) itemMap!.delete(mapMeta.itemIdx);
+        }
+      }
       if (!next.outcome.ok && next.errorCode) {
         hostErrorByMessage.set(next.outcome.message, { code: next.errorCode, message: next.outcome.message });
       }
@@ -1517,13 +1544,30 @@ export async function executeAgentWorkflow(
         }
       };
 
-      const finalizeCommittedOrFresh = (fresh: unknown) => {
+      const finalizeCommittedOrFresh = async (fresh: unknown, runAfterStepCached = false): Promise<void> => {
         if (bufferedCallIds.has(call.id) || deliveredCallIds.has(call.id)) {
           return;
         }
+        const runAfterHook = async () => {
+          if (!runAfterStepCached || !callbacks.afterRunStepCached) return;
+          pendingHostFinalizations++;
+          try {
+            await callbacks.afterRunStepCached(prepared.stepKey);
+          } catch (err) {
+            logEvent("workflow_after_step_cached_error", {
+              workflowId,
+              stepKey: prepared.stepKey,
+              callId: prepared.call.id,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          } finally {
+            pendingHostFinalizations--;
+          }
+        };
         if (isCommittedStepResult(fresh)) {
           if (fresh.deliverySeq !== undefined && fresh.deliveredAt !== undefined) {
             if (!fresh.outcome || fresh.outcome.ok) stepsExecuted++;
+            await runAfterHook();
             bufferResult(
               fresh.deliverySeq,
               call.id,
@@ -1534,41 +1578,86 @@ export async function executeAgentWorkflow(
             return;
           }
           if (fresh.outcome && !fresh.outcome.ok) {
-            fireCommit({
+            await commitAndBuffer({
               prepared,
               storedValue: null,
               outcome: fresh.outcome,
               isControl: false,
               preserveResultJson: true,
               errorCode: fresh.errorCode,
+              afterStepCached: runAfterStepCached,
             });
             return;
           }
-          fireCommit({
+          const commitParams = {
             prepared,
             storedValue: wrapWorkflowStepValue(fresh.value),
-            outcome: { ok: true, value: fresh.value },
+            outcome: { ok: true as const, value: fresh.value },
             isControl: false,
             preserveResultJson: true,
             countStep: true,
-          });
+            afterStepCached: runAfterStepCached,
+          };
+          if (runAfterStepCached) {
+            await commitAndBuffer(commitParams);
+          } else {
+            fireCommit(commitParams);
+          }
           return;
         }
-        fireCommit({
+        const commitParams = {
           prepared,
           storedValue: wrapWorkflowStepValue(fresh),
-          outcome: { ok: true, value: fresh },
+          outcome: { ok: true as const, value: fresh },
           isControl: false,
           countStep: true,
-        });
+          ...(runAfterStepCached ? { afterStepCached: true } : {}),
+        };
+        if (runAfterStepCached) {
+          await commitAndBuffer(commitParams);
+        } else {
+          fireCommit(commitParams);
+        }
       };
 
+      const recordParkedCall = (err: WorkflowCallParkedSignal): void => {
+        if (bufferedCallIds.has(call.id) || deliveredCallIds.has(call.id)) {
+          return;
+        }
+        parkedCalls.set(call.id, { waitId: err.waitId, prepared });
+        parkedByWaitId.set(err.waitId, call.id);
+        parkBarrierCheck?.();
+      };
+
+      const existingWaitId =
+        isWorkflowInflightEnvelope(cached) && typeof cached.waitId === "string" && cached.waitId
+          ? cached.waitId
+          : undefined;
+
       if (op === "wf:agent") {
-        if (tryServeCached(cached)) return;
-        const fresh = await runWithClock(() =>
-          callbacks.runAgentStep(String(payload.prompt ?? ""), obj(payload.opts), { scope, stepKey, idempotencyKey, callId: call.id }),
-        );
-        await commitAndBuffer({ prepared, storedValue: wrapWorkflowStepValue(fresh), outcome: { ok: true, value: fresh }, isControl: false, countStep: true, afterStepCached: true });
+        const resumeTool =
+          overrideResumeTool ?? (isWorkflowResumeToolEnvelope(cached) ? cached : undefined);
+        if (!resumeTool && tryServeCached(cached)) return;
+        let fresh: unknown;
+        try {
+          fresh = await runWithClock(() =>
+            callbacks.runAgentStep(String(payload.prompt ?? ""), obj(payload.opts), {
+              scope,
+              stepKey,
+              idempotencyKey,
+              callId: call.id,
+              ...(existingWaitId ? { existingWaitId } : {}),
+              ...(resumeTool ? { resumeTool } : {}),
+            }),
+          );
+        } catch (err) {
+          if (err instanceof WorkflowCallParkedSignal) {
+            recordParkedCall(err);
+            return;
+          }
+          throw err;
+        }
+        await finalizeCommittedOrFresh(fresh, true);
         return;
       }
 
@@ -1576,11 +1665,37 @@ export async function executeAgentWorkflow(
         if (!callbacks.runOtherAgentStep) {
           throw new Error("wf.run() is not configured on this workflow host");
         }
-        if (tryServeCached(cached)) return;
-        const fresh = await runWithClock(() =>
-          callbacks.runOtherAgentStep!({ scope, stepKey, idempotencyKey, target: payload.target, prompt: payload.prompt, opts: obj(payload.opts) }),
-        );
-        await commitAndBuffer({ prepared, storedValue: wrapWorkflowStepValue(fresh), outcome: { ok: true, value: fresh }, isControl: false, countStep: true, afterStepCached: true });
+        const resumeTool =
+          overrideResumeTool ?? (isWorkflowResumeToolEnvelope(cached) ? cached : undefined);
+        if (!resumeTool && tryServeCached(cached)) return;
+        let fresh: unknown;
+        try {
+          fresh = await runWithClock(() =>
+            callbacks.runOtherAgentStep!({
+              scope,
+              stepKey,
+              idempotencyKey,
+              target: payload.target,
+              prompt: payload.prompt,
+              opts: obj(payload.opts),
+              meta: {
+                scope,
+                stepKey,
+                idempotencyKey,
+                callId: call.id,
+                ...(existingWaitId ? { existingWaitId } : {}),
+                ...(resumeTool ? { resumeTool } : {}),
+              },
+            }),
+          );
+        } catch (err) {
+          if (err instanceof WorkflowCallParkedSignal) {
+            recordParkedCall(err);
+            return;
+          }
+          throw err;
+        }
+        await finalizeCommittedOrFresh(fresh, true);
         return;
       }
 
@@ -1588,7 +1703,7 @@ export async function executeAgentWorkflow(
         const command = String(payload.command ?? "");
         const opts = obj(payload.opts);
         if (tryServeCached(cached)) return;
-        if (isWorkflowInflightEnvelope(cached) && !prepared.retryOnResume) {
+        if (isWorkflowInflightEnvelope(cached) && !prepared.retryOnResume && !existingWaitId) {
           const message =
             "wf.bash step was in flight when the agent restarted and may have partially executed; pass { retryOnResume: true } if the command is idempotent and safe to re-run";
           throw Object.assign(new Error(message), {
@@ -1604,29 +1719,56 @@ export async function executeAgentWorkflow(
           workflowId,
         };
         checkEpoch();
-        callbacks.putCachedStep(scope, stepKey, inflight);
+        if (!isWorkflowInflightEnvelope(cached)) {
+          callbacks.putCachedStep(scope, stepKey, inflight);
+        }
         let fresh: unknown;
         try {
           fresh = await runWithClock(() =>
-            callbacks.runBashStep(command, opts, { scope, stepKey, idempotencyKey, callId: call.id }),
+            callbacks.runBashStep(command, opts, {
+              scope,
+              stepKey,
+              idempotencyKey,
+              callId: call.id,
+              ...(existingWaitId ? { existingWaitId } : {}),
+            }),
           );
         } catch (err) {
+          if (err instanceof WorkflowCallParkedSignal) {
+            recordParkedCall(err);
+            return;
+          }
           // Only clear the in-flight sentinel on an in-process error (so DO kill leaves it for recovery).
           if (!callbacks.isEpochCurrent || callbacks.isEpochCurrent()) {
             callbacks.deleteCachedStep?.(scope, stepKey);
           }
           throw err;
         }
-        await commitAndBuffer({ prepared, storedValue: wrapWorkflowStepValue(fresh), outcome: { ok: true, value: fresh }, isControl: false, countStep: true });
+        await finalizeCommittedOrFresh(fresh);
         return;
       }
 
       if (op === "wf:commit") {
         if (tryServeCached(cached)) return;
-        const fresh = await runWithClock(() =>
-          callbacks.runCommitStep(String(payload.message ?? "workflow checkpoint"), { scope, stepKey, idempotencyKey, callId: call.id }),
-        );
-        fireCommit({ prepared, storedValue: wrapWorkflowStepValue(fresh), outcome: { ok: true, value: fresh }, isControl: false, countStep: true });
+        let fresh: unknown;
+        try {
+          fresh = await runWithClock(() =>
+            callbacks.runCommitStep(String(payload.message ?? "workflow checkpoint"), {
+              scope,
+              stepKey,
+              idempotencyKey,
+              callId: call.id,
+              ...(existingWaitId ? { existingWaitId } : {}),
+            }),
+          );
+        } catch (err) {
+          if (err instanceof WorkflowCallParkedSignal) {
+            recordParkedCall(err);
+            return;
+          }
+          throw err;
+        }
+        await finalizeCommittedOrFresh(fresh);
         return;
       }
 
@@ -1634,7 +1776,7 @@ export async function executeAgentWorkflow(
         if (tryServeCached(cached)) return;
         const requested = prepared.sleepRequestedMs ?? (prepared.sleepMs ?? 0);
         if (prepared.sleepPark && callbacks.runSleepStep) {
-          const existingWaitId =
+          const existingSleepWaitId =
             isWorkflowInflightEnvelope(cached) && typeof cached.waitId === "string" && cached.waitId
               ? cached.waitId
               : undefined;
@@ -1650,23 +1792,18 @@ export async function executeAgentWorkflow(
                   stepKey,
                   idempotencyKey,
                   callId: call.id,
-                  ...(existingWaitId ? { existingWaitId } : {}),
+                  ...(existingSleepWaitId ? { existingWaitId: existingSleepWaitId } : {}),
                 },
               ),
             );
           } catch (err) {
             if (err instanceof WorkflowCallParkedSignal) {
-              if (bufferedCallIds.has(call.id) || deliveredCallIds.has(call.id)) {
-                return;
-              }
-              parkedCalls.set(call.id, { waitId: err.waitId, prepared });
-              parkedByWaitId.set(err.waitId, call.id);
-              parkBarrierCheck?.();
+              recordParkedCall(err);
               return;
             }
             throw err;
           }
-          finalizeCommittedOrFresh(fresh);
+          await finalizeCommittedOrFresh(fresh);
           return;
         }
         // Short sleeps (<= 2 s, or when durable sleep parking is unavailable) wait inline and count against ScriptClock.
@@ -1689,7 +1826,7 @@ export async function executeAgentWorkflow(
             ? (payload.opts as Record<string, unknown>)
             : undefined;
         let resumeTool: WorkflowResumeToolEnvelope | undefined = overrideResumeTool;
-        let existingWaitId: string | undefined;
+        let existingToolWaitId: string | undefined;
         let inflightKind: string | undefined;
         let ambiguousMcpCreate = false;
         if (!resumeTool) {
@@ -1698,7 +1835,7 @@ export async function executeAgentWorkflow(
             resumeTool = cached;
           } else if (isWorkflowInflightEnvelope(cached)) {
             if (typeof cached.waitId === "string" && cached.waitId) {
-              existingWaitId = cached.waitId;
+              existingToolWaitId = cached.waitId;
             } else if (cached.kind === "mcp_task_create") {
               ambiguousMcpCreate = true;
             }
@@ -1719,7 +1856,7 @@ export async function executeAgentWorkflow(
                 stepKey,
                 idempotencyKey,
                 callId: call.id,
-                ...(existingWaitId ? { existingWaitId } : {}),
+                ...(existingToolWaitId ? { existingWaitId: existingToolWaitId } : {}),
                 ...(inflightKind ? { inflightKind } : {}),
                 ...(ambiguousMcpCreate ? { ambiguousMcpCreate: true } : {}),
               },
@@ -1729,17 +1866,12 @@ export async function executeAgentWorkflow(
           );
         } catch (err) {
           if (err instanceof WorkflowCallParkedSignal) {
-            if (bufferedCallIds.has(call.id) || deliveredCallIds.has(call.id)) {
-              return;
-            }
-            parkedCalls.set(call.id, { waitId: err.waitId, prepared });
-            parkedByWaitId.set(err.waitId, call.id);
-            parkBarrierCheck?.();
+            recordParkedCall(err);
             return;
           }
           throw err;
         }
-        finalizeCommittedOrFresh(fresh);
+        await finalizeCommittedOrFresh(fresh);
         return;
       }
     } catch (err) {
@@ -1834,14 +1966,20 @@ export async function executeAgentWorkflow(
           let seq = settled.deliverySeq;
           let at = settled.deliveredAt;
           if ((seq === null || at === null) && callbacks.recordStepDelivery) {
-            const rec = callbacks.recordStepDelivery({
-              scope,
-              stepKey: entry.prepared.stepKey,
-              callId,
-              value: null,
-              isControl: false,
-              preserveResultJson: true,
-            });
+            let rec: { deliverySeq: number; deliveredAt: number };
+            try {
+              rec = callbacks.recordStepDelivery({
+                scope,
+                stepKey: entry.prepared.stepKey,
+                callId,
+                value: null,
+                isControl: false,
+                preserveResultJson: true,
+              });
+            } catch (err) {
+              handleCommitFailure(err);
+              return;
+            }
             seq = rec.deliverySeq;
             at = rec.deliveredAt;
           }
@@ -1939,6 +2077,27 @@ export async function executeAgentWorkflow(
         const op = String(tuple[0] ?? "");
         const payload = obj(tuple[1]);
         const scopePrefix = normalizeScopePrefix(payload.scopePrefix);
+        if (!CONTROL_OPS.has(op)) {
+          const mapMatch = MAP_ITEM_SCOPE_RE.exec(scopePrefix);
+          if (mapMatch) {
+            const mapScope = mapMatch[1]!;
+            const itemIdx = Number(mapMatch[2]!);
+            let itemMap = mapItemCalls.get(mapScope);
+            if (!itemMap) {
+              itemMap = new Map();
+              mapItemCalls.set(mapScope, itemMap);
+            }
+            let callSet = itemMap.get(itemIdx);
+            if (!callSet) {
+              callSet = new Set();
+              itemMap.set(itemIdx, callSet);
+            }
+            callSet.add(call.id);
+            mapCallMeta.set(call.id, { mapScope, itemIdx });
+            const prevPeak = mapPeakItems.get(mapScope) ?? 0;
+            if (itemMap.size > prevPeak) mapPeakItems.set(mapScope, itemMap.size);
+          }
+        }
         const needsSeq =
           SEQ_ADVANCING_OPS.has(op) ||
           (op !== "wf:phase_end" && op !== "wf:step_save" && (payload.stepKey === undefined || payload.stepKey === null));
@@ -1956,6 +2115,7 @@ export async function executeAgentWorkflow(
             heldCalls.push({ call, op, payload, scopePrefix, reservedIdx });
             return;
           }
+          matchedReplayCallIds.add(call.id);
           pendingPreps++;
           void prepareCall(call, op, payload, scopePrefix, reservedIdx)
             .then((prepared) => {
@@ -1968,10 +2128,12 @@ export async function executeAgentWorkflow(
                   replayProgressCheck?.();
                   return;
                 }
+                matchedReplayCallIds.delete(call.id);
                 failAttempt("workflow_replay_divergence", prepared.prepError.message);
                 return;
               }
               if (entry.isControl !== prepared.isControl) {
+                matchedReplayCallIds.delete(call.id);
                 failAttempt(
                   "workflow_replay_divergence",
                   `Workflow diverged on replay at call #${call.id} (${op}): control flag mismatch`,
@@ -1979,6 +2141,7 @@ export async function executeAgentWorkflow(
                 return;
               }
               if (!entry.isControl && prepared.stepKey !== entry.stepKey) {
+                matchedReplayCallIds.delete(call.id);
                 failAttempt(
                   "workflow_replay_divergence",
                   `Workflow diverged on replay at call #${call.id}: expected ${entry.stepKey}, got ${prepared.stepKey}`,
@@ -1987,6 +2150,7 @@ export async function executeAgentWorkflow(
               }
               if (entry.isControl) {
                 if (entry.ctrlOp && entry.ctrlOp !== op) {
+                  matchedReplayCallIds.delete(call.id);
                   failAttempt(
                     "workflow_replay_divergence",
                     `Workflow diverged on replay at call #${call.id}: expected ${entry.ctrlOp}, got ${op}`,
@@ -1994,6 +2158,7 @@ export async function executeAgentWorkflow(
                   return;
                 }
                 if (op === "wf:step_check" && entry.ctrlStepKey && entry.ctrlStepKey !== prepared.targetStepKey) {
+                  matchedReplayCallIds.delete(call.id);
                   failAttempt(
                     "workflow_replay_divergence",
                     `Workflow diverged on replay at step check #${call.id}: expected ${entry.ctrlStepKey}, got ${prepared.targetStepKey}`,
@@ -2039,6 +2204,28 @@ export async function executeAgentWorkflow(
         if (replaying) {
           replayProgressCheck?.();
         } else {
+          if (
+            pendingPreps === 0 &&
+            pendingHostFinalizations === 0 &&
+            heldCalls.length === 0 &&
+            ready.size === 0 &&
+            lastIdleSeq === deliveredSeq &&
+            lastIdleIssued === vmIssued &&
+            callbacks.onMapPoolDrained
+          ) {
+            const drainedCallIds: number[] = [];
+            for (const [mapScope, itemMap] of mapItemCalls) {
+              const peak = mapPeakItems.get(mapScope) ?? 0;
+              if (peak >= 2 && itemMap.size > 0 && itemMap.size < peak) {
+                for (const callSet of itemMap.values()) {
+                  for (const id of callSet) drainedCallIds.push(id);
+                }
+              }
+            }
+            if (drainedCallIds.length > 0) {
+              callbacks.onMapPoolDrained(drainedCallIds);
+            }
+          }
           parkBarrierCheck?.();
         }
       },
@@ -2081,7 +2268,13 @@ export async function executeAgentWorkflow(
     }
 
     const completedSeq = outcome.during?.seq ?? deliveredSeq;
-    if (journal.length > 0 && completedSeq < journal.length) {
+    // Concurrent combinators (wf.parallel / Promise.all / Promise.race) can end the script
+    // inside `run.deliver(completedSeq)` while sibling journaled calls are already issued.
+    const skippedOnlyIssuedInFlight =
+      outcome.during?.seq !== undefined &&
+      completedSeq > 0 &&
+      journal.slice(completedSeq).every((entry) => matchedReplayCallIds.has(entry.callId));
+    if (journal.length > 0 && completedSeq < journal.length && !skippedOnlyIssuedInFlight) {
       return makeSummary("failed", {
         code: "workflow_replay_divergence",
         message: `Workflow script diverged on replay: ended after ${completedSeq} of ${journal.length} journaled deliveries`,

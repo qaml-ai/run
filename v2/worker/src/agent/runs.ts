@@ -35,6 +35,7 @@ import { registerRunTaskNotify } from "./delivery.ts";
 import { normalizeTaskNotify } from "../lib/task-notify.ts";
 import { assertNotForkSeeding, sealStoredHeaders } from "./storage.ts";
 import { readMemoryMounts } from "./workspace.ts";
+import { deliverWorkflowHostRunSettled } from "./workflows.ts";
 
 const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
@@ -288,6 +289,19 @@ export function waitForRunSettlement(t: Agent, runId: string): Promise<RunRecord
 }
 
 export function notifyRunWaiters(t: Agent, runId: string, record?: RunRecord): void {
+  if (!t.destroying && t.sqlReady) {
+    const mayHaveWorkflowWaiter =
+      (t.liveChildWaiters?.size ?? 0) > 0 ||
+      t.ctx.storage.sql
+        .exec(`SELECT 1 FROM workflow_waits WHERE status = 'waiting' AND kind = 'child_run' LIMIT 1`)
+        .toArray().length > 0;
+    if (mayHaveWorkflowWaiter) {
+      const status = record?.status ?? readRunRowOrNull(t, runId)?.status;
+      if (status && (isTerminalRunStatus(status) || status === "input_required")) {
+        t.ctx.waitUntil(deliverWorkflowHostRunSettled(t, runId, status).catch(() => {}));
+      }
+    }
+  }
   const waiters = t.runWaiters.get(runId);
   if (!waiters || waiters.length === 0) return;
   t.runWaiters.delete(runId);

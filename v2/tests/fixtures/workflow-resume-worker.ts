@@ -26,6 +26,7 @@ export class TenantDO extends RuntimeTenantDO {
 
 type DataPoint = NonNullable<Parameters<AnalyticsEngineDataset["writeDataPoint"]>[0]>;
 const capturedAnalyticsPoints: DataPoint[] = [];
+const bootCounts = new Map<string, number>();
 
 /**
  * AgentDO subclass for `tests/workflow-resume.test.ts`, `tests/workflow-park.test.ts`, and
@@ -43,6 +44,8 @@ export class AgentDO extends RuntimeAgentDO {
         },
       },
     });
+    const doKey = ctx.id.toString();
+    bootCounts.set(doKey, (bootCounts.get(doKey) ?? 0) + 1);
   }
 
   getAnalyticsPointsForTest(): DataPoint[] {
@@ -109,6 +112,10 @@ export class AgentDO extends RuntimeAgentDO {
         ? rows<{ id: string }>(`SELECT id FROM camelrun_alarm_jobs`).map((r) => String(r.id))
         : [],
       alarm: await this.ctx.storage.getAlarm(),
+      bootCount: bootCounts.get(this.ctx.id.toString()) ?? 1,
+      heldCallsCount: (this as unknown as { heldCalls?: Map<string, unknown> }).heldCalls?.size ?? 0,
+      heldCallIds: [...((this as unknown as { heldCalls?: Map<string, unknown> }).heldCalls?.keys() ?? [])],
+      liveChildWaiterIds: [...((this as unknown as { liveChildWaiters?: Map<string, unknown> }).liveChildWaiters?.keys() ?? [])],
     };
   }
 

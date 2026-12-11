@@ -8,7 +8,7 @@ import { runAgentDreamNow } from "./dreams.ts";
 import { failRunsForCrashLoop, scheduleKeepResident, startAlarmJobs } from "./maintenance.ts";
 import { finalizeFollowers, followerIdsFor, materializeRunRecord, materializeRunRecordOrNull, notifyRunWaiters, waitForRunSettlement } from "./runs.ts";
 import { applyMemoryMountMutation, prepareGitHubRepos, readMemoryMounts } from "./workspace.ts";
-import { resumeInterruptedWorkflows } from "./workflows.ts";
+import { deliverWorkflowDelegateSlot, resumeInterruptedWorkflows } from "./workflows.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
@@ -209,6 +209,7 @@ export function ensurePiEngine(t: Agent): PiAgentEngine {
         // MONEY: the last park of the run waking reopens its agent-time segment.
         if (parkedRunId) t.piEngine?.syncAgentTimeToParks(parkedRunId);
       },
+      deliverWorkflowDelegateSlot: (slotId) => deliverWorkflowDelegateSlot(t, slotId),
       runWorkflow: (body) => t.runWorkflow(body, true),
       getWorkflow: (workflowId) => t.getWorkflow(workflowId),
       cancelWorkflow: (workflowId) => t.stopWorkflow(workflowId).then((r) => r.record),
@@ -379,6 +380,7 @@ export function ensureSql(t: Agent): void {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_wf_waits_step ON workflow_waits(scope, step_key) WHERE status = 'waiting';
       CREATE INDEX IF NOT EXISTS idx_wf_waits_due ON workflow_waits(status, expires_at);
       CREATE INDEX IF NOT EXISTS idx_wf_waits_poll ON workflow_waits(status, kind, next_poll_at) WHERE kind = 'mcp_task';
+      CREATE INDEX IF NOT EXISTS idx_wf_waits_slow ON workflow_waits(status, is_slow, slow_at) WHERE slow_at IS NOT NULL;
       CREATE TABLE IF NOT EXISTS vm_session (
         branch TEXT PRIMARY KEY,
         vm_id TEXT NOT NULL,
@@ -409,9 +411,20 @@ export function ensureSql(t: Agent): void {
       Date.now(),
     );
   }
-  // Standalone workflow tool calls (`task_id = 0`) live in isolate memory: clear rows left by a prior isolate
-  // and revert any pi-task slot promotions interrupted mid-delivery.
-  t.ctx.storage.sql.exec(`DELETE FROM delegate_slots WHERE task_id = 0`);
+  // Standalone workflow tool calls (`task_id = 0`) live in isolate memory unless parked via `child_run`:
+  // clear orphan un-parked rows left by a prior isolate and revert any slot promotions interrupted mid-delivery.
+  t.ctx.storage.sql.exec(
+    `DELETE FROM delegate_slots
+      WHERE task_id = 0
+        AND slot_id NOT IN (
+          SELECT json_extract(meta_json, '$.slotId')
+            FROM workflow_waits
+           WHERE status = 'waiting'
+             AND kind = 'child_run'
+             AND is_slow = 1
+             AND json_extract(meta_json, '$.slotId') IS NOT NULL
+        )`,
+  );
   t.ctx.storage.sql.exec(`UPDATE delegate_slots SET state = 'waiting' WHERE state = 'promoting'`);
 function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<readonly [name: string, definition: string]>): Set<string> {
   const existing = new Set(sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map((c) => c.name));
@@ -521,7 +534,12 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
       t.ctx.waitUntil(t.ensurePiEngine().promoteWaitingDelegateSlots().catch(() => {}));
     }
     const hasRunningWorkflow = t.ctx.storage.sql
-      .exec<{ id: string }>(`SELECT id FROM workflow_runs WHERE status = 'running' AND code IS NOT NULL LIMIT 1`)
+      .exec<{ hit: number }>(
+        `SELECT 1 AS hit FROM workflow_runs WHERE status = 'running' AND code IS NOT NULL
+         UNION ALL
+         SELECT 1 AS hit FROM workflow_waits WHERE status = 'waiting' AND (kind = 'slow_call' OR (kind = 'child_run' AND is_slow = 0))
+         LIMIT 1`,
+      )
       .toArray();
     if (hasRunningWorkflow.length > 0) {
       // Defer to a microtask so callers like beginDeletion that set `destroying = true` right after ensureSql win.

@@ -485,6 +485,8 @@ All in the example configs; you only change resource names.
 | `AGENTCORE_COMPAT_ENABLED` | on | `false`, `0`, `off` or `no` answers 404 on the AgentCore routes |
 | `V1_MIGRATION` | `off` | camelAI's own v1 account claims (`claim`). Leave it `off` |
 | `DEPLOYMENT_KIND` | unset (the example sets `self_host`) | `self_host`: this deployment is not camelAI production, so `GET /v2/health/deep` reports only settings every deployment needs (`ADMIN_SECRET`, `VAULT_SECRET`, `CAMELFS_BACKEND`, `DURABLE_TASK_ENGINE`) as missing, not camelAI's Azure, ElevenLabs, Turnstile and other keys, and no camelAI pending config. The example config and the `byo:deploy` installer set it |
+| `WF_AUTO_PARK_THRESHOLD_MS` | `15000` | Milliseconds a single external workflow tool/bash/commit call waits inline before transitioning to a parked `slow_call` wait (`0` or `off` disables Class B auto-park) |
+| `WF_CHILD_PARK_THRESHOLD_MS` | `120000` | Milliseconds a workflow child run or delegate waits inline before transitioning to a hibernated `child_run` wait (`0` or `off` disables child auto-park) |
 
 ### Model provider keys
 

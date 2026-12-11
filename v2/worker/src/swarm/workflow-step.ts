@@ -31,6 +31,7 @@ import { requestsDefaultModel } from "../starter-credit.ts";
 import { assertMayRunDefinitionWorkers } from "./definition-access.ts";
 import {
   WF_MAX_WALL_MS,
+  WorkflowCallParkedSignal,
   type WorkflowExecutionSummary,
   type WorkflowHostCallbacks,
   type WorkflowPerModelUsage,
@@ -202,6 +203,7 @@ export interface WorkflowRunStepRequest {
   target: unknown;
   prompt: unknown;
   opts?: Record<string, unknown>;
+  meta?: WorkflowStepMeta;
 }
 
 interface ActiveWorkflowEntry {
@@ -600,6 +602,10 @@ export function createWorkflowExecutionController(
     restoredState?: WorkflowPersistedState | null;
     resumeCount?: number;
     onIdleTeardown?: (persistTx: () => boolean, emitIdle: () => void) => Promise<void>;
+    waitForChild?: (
+      child: Parameters<NonNullable<Parameters<typeof executeSwarmChild>[0]["waitForChild"]>>[0],
+      meta: WorkflowStepMeta | undefined,
+    ) => Promise<RunRecord>;
   },
 ): WorkflowExecutionController {
   const controllers = getControllerMap(t);
@@ -1170,12 +1176,14 @@ export function createWorkflowExecutionController(
       const baseKey = meta?.idempotencyKey || (await sha256Hex(`${scope}:${meta?.stepKey ?? prompt}`));
       const ephemeralKey = `wfw_${baseKey.slice(0, 20)}`;
       const useEphemeral = Boolean(requestedModel && !sameStepModel(effectiveModel, hostConcreteModel));
-      emitDurable("workflow_agent_started", {
-        stepKey: meta?.stepKey ?? null,
-        model: effectiveModel,
-        agentKey: useEphemeral ? ephemeralKey : cfg.key,
-        ephemeral: useEphemeral,
-      });
+      if (!meta?.resumeTool) {
+        emitDurable("workflow_agent_started", {
+          stepKey: meta?.stepKey ?? null,
+          model: effectiveModel,
+          agentKey: useEphemeral ? ephemeralKey : cfg.key,
+          ephemeral: useEphemeral,
+        });
+      }
 
       if (!useEphemeral) {
         const left =
@@ -1199,7 +1207,7 @@ export function createWorkflowExecutionController(
         return { id: run.id, status: run.status, text: run.text, output: run.output, model: effectiveModel };
       }
 
-      bumpChildCount();
+      if (!meta?.resumeTool) bumpChildCount();
       const idempotencyKey = `wfstep:${baseKey.slice(0, 32)}`;
       const cleanupKey = meta?.stepKey ?? idempotencyKey;
       const outputSchema =
@@ -1245,6 +1253,9 @@ export function createWorkflowExecutionController(
             keepAgent: false,
           },
           cachedDefaultModel,
+          ...(restore?.waitForChild
+            ? { waitForChild: (child: Parameters<NonNullable<typeof restore.waitForChild>>[0]) => restore.waitForChild!(child, meta) }
+            : {}),
           onWorkerProvisioned: (info) => {
             if (info.ephemeral) {
               provisionedEphemeral = { agentId: info.agentId, agentKey: info.agentKey };
@@ -1277,6 +1288,9 @@ export function createWorkflowExecutionController(
           model: actualModel,
         };
       } catch (err) {
+        if (err instanceof WorkflowCallParkedSignal) {
+          throw err;
+        }
         if (provisionedEphemeral) {
           const ep = provisionedEphemeral as { agentId: string; agentKey: string };
           await dropEphemeral(cleanupKey, ep.agentId, ep.agentKey);
@@ -1441,7 +1455,7 @@ export function createWorkflowExecutionController(
 
         for (let attempt = 0; attempt <= retries; attempt++) {
           assertActive();
-          bumpChildCount();
+          if (attempt > 0 || !req.meta?.resumeTool) bumpChildCount();
 
           const attemptSuffix = attempt === 0 ? "" : `_r${attempt}`;
           const idempotencyKey = `wfstep:${baseKey.slice(0, 32)}${attemptSuffix}`;
@@ -1452,16 +1466,18 @@ export function createWorkflowExecutionController(
             : `wfw_${baseKey.slice(0, 20)}${attemptSuffix}`;
 
           const emitChild = keepAgent ? emitDurable : emitEphemeral;
-          emitChild("workflow_child_started", {
-            childHandleId,
-            childAgentKey: ephemeralKey,
-            definition: resolved.definitionSlug ?? null,
-            agentName: opts.name ?? resolved.definitionSlug ?? null,
-            model: stepModel,
-            stepKey: req.stepKey,
-            attempt,
-            retained: keepAgent,
-          });
+          if (attempt > 0 || !req.meta?.resumeTool) {
+            emitChild("workflow_child_started", {
+              childHandleId,
+              childAgentKey: ephemeralKey,
+              definition: resolved.definitionSlug ?? null,
+              agentName: opts.name ?? resolved.definitionSlug ?? null,
+              model: stepModel,
+              stepKey: req.stepKey,
+              attempt,
+              retained: keepAgent,
+            });
+          }
 
           let provisionedEphemeral: { agentId: string; agentKey: string } | null = null;
           try {
@@ -1476,6 +1492,9 @@ export function createWorkflowExecutionController(
                 keepAgent,
               },
               cachedDefaultModel,
+              ...(restore?.waitForChild
+                ? { waitForChild: (child: Parameters<NonNullable<typeof restore.waitForChild>>[0]) => restore.waitForChild!(child, req.meta) }
+                : {}),
               onWorkerProvisioned: (info) => {
                 if (info.ephemeral && !keepAgent) {
                   provisionedEphemeral = { agentId: info.agentId, agentKey: info.agentKey };
@@ -1557,6 +1576,9 @@ export function createWorkflowExecutionController(
               `Child run failed (${res.error?.code ?? res.status}): ${res.error?.message ?? "unknown error"}`,
             );
           } catch (err) {
+            if (err instanceof WorkflowCallParkedSignal) {
+              throw err;
+            }
             if (provisionedEphemeral) {
               const ep = provisionedEphemeral as { agentId: string; agentKey: string };
               await dropEphemeral(req.stepKey, ep.agentId, ep.agentKey);

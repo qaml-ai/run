@@ -1,6 +1,7 @@
 import type { Extension, ToolRegistration } from "@earendil-works/pi-durable";
 import { TOOL_SEARCH_TOOL_NAME } from "@earendil-works/pi-durable/tool-search";
-import { ApiError, type AgentConfig, type CustomToolSpec } from "../types.ts";
+import { isParkingCustomTool } from "../lib/codemode-park-policy.ts";
+import { ApiError, type AgentConfig } from "../types.ts";
 
 /**
  * Tools directly callable by the model (`callers: ["model", "tools"]`).
@@ -31,10 +32,7 @@ export const DIRECT_MODEL_TOOL_NAMES: ReadonlySet<string> = new Set([
   "stop_workflow",
 ]);
 
-/** True when a custom tool may park (`{ kind: "sleep" }`): async webhooks, `client: true` tools, and WS tools (no `url`). */
-export function isParkingCustomTool(spec: Pick<CustomToolSpec, "url" | "async" | "client">): boolean {
-  return Boolean(spec.async || spec.client || !spec.url);
-}
+export { isParkingCustomTool };
 
 /**
  * Marks every tool outside `DIRECT_MODEL_TOOL_NAMES` (and optional `extraDirectToolNames`) as codemode-only

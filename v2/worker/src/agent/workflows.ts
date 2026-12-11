@@ -7,8 +7,22 @@ import { logEvent } from "../lib/reliable.ts";
 import { inspectOAuthGrant } from "../oauth.ts";
 import { hasScope, intersectScopes } from "../lib/scopes.ts";
 import { API_ERROR_CODES, apiError, type ApiErrorCode } from "../lib/error-codes.ts";
-import { hasInteractiveWait, isOwnerMutatingTool } from "../lib/codemode-park-policy.ts";
+import {
+  buildToolTimeoutError,
+  buildToolTimeoutProperties,
+  classifyToolParkPolicy,
+  hasInteractiveWait,
+  isOwnerIdempotentTool,
+  isOwnerMutatingTool,
+  isTransportTimeoutError,
+  resolveWfAutoParkThresholdMs,
+  resolveWfChildParkThresholdMs,
+  WF_COMMIT_CEILING_MS,
+  WF_MAX_HELD_CALLS_PER_AGENT,
+} from "../lib/codemode-park-policy.ts";
 import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
+import { getAgentStub, isParentWaitSettled } from "./shared.ts";
+import { materializeRunRecord } from "./runs.ts";
 import { ApiError, extractApiError, type AuthContext } from "../types.ts";
 import {
   errorToCodemodeOutcome,
@@ -45,41 +59,56 @@ import {
 } from "../swarm/workflow-step.ts";
 import { normalizeOptionalSpendLimit } from "../swarm/types.ts";
 import {
+  abortHeldCallsForWorkflow,
   buildExpiredWaitOutcome,
   buildTimerResolvedOutcome,
   cancelOpenWorkflowWaitsTx,
+  cancelProvisionalWaitTx,
   cancelWorkflowActiveJobIfIdle,
   cancelWorkflowWaitsByIdsTx,
   cleanupControlStepCache,
+  consumeRecentChildSettlement,
   countPendingMcpTaskParks,
   createBoundedStepCache,
   deleteLiveAttemptIfMatch,
+  deliverWorkflowChildSignal as deliverWorkflowChildSignalImpl,
+  deliverWorkflowDelegateSlot as deliverWorkflowDelegateSlotImpl,
+  deliverWorkflowHostRunSettled as deliverWorkflowHostRunSettledImpl,
   ensureWorkflowActiveJobSync,
   expireDueWorkflowWaits as expireDueWorkflowWaitsImpl,
+  expireWorkflowWait,
   getLiveAttempt,
   getWorkflowWaits,
   hasDueWaitingRowTx,
   hasInteractiveWaitingRowTx,
   hasResumableRunningWorkflows,
   isAttemptEpochCurrent,
+  listWaitingChildAgentsTx,
   listWaitingMcpTasksTx,
   parkWorkflowTx,
   parseWaitMeta,
   persistMcpTaskWaitTx,
+  processDueWorkflowCallTimers as processDueWorkflowCallTimersImpl,
   readWaitingRowByStep,
   readWorkflowWait,
+  reconcileEvictedSlowCallsTx,
   registerLiveAttempt,
+  replaceSlowCallWithWaitTx,
   resetScopeDeliveryJournal,
   resolveWorkflowWait,
   respondToWorkflowWaitImpl,
   scheduleWorkflowWaitExpiryAlarmSync,
+  shortenChildWaitSlowAtTx,
+  startProvisionalWaitTx,
   listWaitingSummariesTx,
+  WF_CALL_TIMER_FN,
   WF_RESUME_TOOL_ENVELOPE_KEY,
   WORKFLOW_ACTIVE_FN,
   WORKFLOW_ACTIVE_INTERVAL_MS,
   WORKFLOW_ACTIVE_JOB,
   WORKFLOW_WAIT_EXPIRY_FN,
   WORKFLOW_WAIT_EXPIRY_JOB,
+  type LiveChildWaiter,
   type LiveWorkflowAttempt,
   type ParkedWaitSpec,
   type PutStepDeliveryParams,
@@ -110,6 +139,7 @@ import {
   type McpTaskCancelTarget,
 } from "./workflow-mcp-tasks.ts";
 import { isWorkflowToolParkRequest, type WorkflowToolInteractiveOptions, type WorkflowToolParkPayload } from "../pi/engine-steps.ts";
+import { ChildRunSettled, DelegateSlotAvailable } from "../pi/park-signals.ts";
 import { trackAuxiliaryWork } from "./maintenance.ts";
 import { inTransaction, queueWorkflowOutbox } from "../lib/workflow-notify.ts";
 import { armDeliveryAlarmAndDrain, kickDeliveryAlarmAndDrain } from "./delivery.ts";
@@ -133,6 +163,26 @@ function parseJsonRecordLocal(raw: string | null | undefined): Record<string, un
       : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** Require a numeric codemode `callId` before committing or failing a workflow wait step. */
+export function requireNumericStepCallId(callId: number | undefined, caller: string): number {
+  if (typeof callId !== "number" || !Number.isFinite(callId)) {
+    throw new Error(`${caller} requires a numeric callId`);
+  }
+  return callId;
+}
+
+/** Fail closed if local SQLite writes were staged after a workflow step already delivered its result. */
+export function assertNoPostDeliveryStagedWrites(
+  stepKey: string,
+  stagedWrites: readonly unknown[],
+): void {
+  if (stagedWrites.length > 0) {
+    throw new Error(
+      `Workflow step '${stepKey}' produced staged SQLite writes after result delivery`,
+    );
   }
 }
 
@@ -461,11 +511,13 @@ async function stopWorkflows(t: Agent, ids: readonly string[]): Promise<Array<{ 
   const out: Array<{ record: WorkflowRecord; cancelled: boolean }> = [];
 
   const allMcpCancelTargets: McpTaskCancelTarget[] = [];
+  const allChildAgentIds = new Set<string>();
 
   for (const workflowId of ids) {
     let alreadyTerminal: WorkflowRecord | null = null;
     let storedRecord: WorkflowRecord | null = null;
     let dbCancelTargets: McpTaskCancelTarget[] = [];
+    let dbChildAgentIds: string[] = [];
 
     inTransaction(t, () => {
       const row = t.ctx.storage.sql
@@ -495,6 +547,7 @@ async function stopWorkflows(t: Agent, ids: readonly string[]): Promise<Array<{ 
       }
       if (getSchemaCaps(t).hasWaitsTable) {
         dbCancelTargets = listWaitingMcpTasksTx(t, workflowId);
+        dbChildAgentIds = listWaitingChildAgentsTx(t, workflowId);
         cancelOpenWorkflowWaitsTx(t, workflowId, now);
       }
       if (queueWorkflowOutbox(t, storedRecord, { notify: true, wake: true })) {
@@ -508,16 +561,23 @@ async function stopWorkflows(t: Agent, ids: readonly string[]): Promise<Array<{ 
       continue;
     }
 
+    abortHeldCallsForWorkflow(t, workflowId, "Workflow stopped by caller");
     abortWorkflowController(t, workflowId, "Workflow stopped by caller");
     const live = getLiveAttempt(t, workflowId);
     const liveCancelTargets = live ? abortLiveWorkflowAttempt(t, live, "Workflow stopped by caller") : [];
     allMcpCancelTargets.push(...dbCancelTargets, ...liveCancelTargets);
+    for (const cid of dbChildAgentIds) allChildAgentIds.add(cid);
     notifyWorkflowWaiters(t, workflowId, storedRecord!);
     out.push({ record: storedRecord!, cancelled: true });
   }
 
   if (allMcpCancelTargets.length > 0 && !t.destroying) {
     t.ctx.waitUntil(cancelMcpTasksBestEffort(t, allMcpCancelTargets).catch(() => {}));
+  }
+  if (!t.destroying) {
+    for (const childAgentId of allChildAgentIds) {
+      t.ctx.waitUntil(getAgentStub(t.env, childAgentId).abortRuns().catch(() => {}));
+    }
   }
 
   cancelWorkflowActiveJobIfIdle(t);
@@ -603,9 +663,11 @@ export async function cancelOpenWorkflows(t: Agent): Promise<string[]> {
 
 export function stopAllWorkflows(t: Agent): number {
   let count = stopAllWorkflowsCtrl(t);
+  abortHeldCallsForWorkflow(t, "*", "Workflow stopped");
   if (t.sqlReady) {
     const now = Date.now();
     const cancelTargets: McpTaskCancelTarget[] = [];
+    const childAgentIds = new Set<string>();
     const openRows = t.ctx.storage.sql
       .exec<WorkflowRow>(
         `SELECT * FROM workflow_runs WHERE status IN ('running', 'idle', 'parked')`,
@@ -634,6 +696,7 @@ export function stopAllWorkflows(t: Agent): number {
       }
       if (getSchemaCaps(t).hasWaitsTable) {
         cancelTargets.push(...listWaitingMcpTasksTx(t, row.id));
+        for (const cid of listWaitingChildAgentsTx(t, row.id)) childAgentIds.add(cid);
         cancelOpenWorkflowWaitsTx(t, row.id, now);
       }
       if (!live) count++;
@@ -641,6 +704,11 @@ export function stopAllWorkflows(t: Agent): number {
     cancelWorkflowActiveJobIfIdle(t);
     if (cancelTargets.length > 0 && !t.destroying) {
       t.ctx.waitUntil(cancelMcpTasksBestEffort(t, cancelTargets).catch(() => {}));
+    }
+    if (!t.destroying) {
+      for (const childAgentId of childAgentIds) {
+        t.ctx.waitUntil(getAgentStub(t.env, childAgentId).abortRuns().catch(() => {}));
+      }
     }
   }
   return count;
@@ -673,6 +741,36 @@ export async function respondToWorkflowWait(
 
 export async function expireDueWorkflowWaits(t: Agent): Promise<number> {
   return expireDueWorkflowWaitsImpl(t, launchWorkflowWakeFromWait);
+}
+
+export { WF_CALL_TIMER_FN };
+
+export async function processDueWorkflowCallTimers(t: Agent): Promise<number> {
+  return processDueWorkflowCallTimersImpl(t, launchWorkflowWakeFromWait);
+}
+
+export async function deliverWorkflowChildSignal(
+  t: Agent,
+  signalName: string,
+  signalKey: string,
+  payload: Record<string, unknown>,
+): Promise<"delivered" | "duplicate" | "not_found"> {
+  return deliverWorkflowChildSignalImpl(t, signalName, signalKey, payload, launchWorkflowWakeFromWait);
+}
+
+export async function deliverWorkflowDelegateSlot(
+  t: Agent,
+  slotId: string,
+): Promise<"delivered" | "closed" | "not_found"> {
+  return deliverWorkflowDelegateSlotImpl(t, slotId, launchWorkflowWakeFromWait);
+}
+
+export async function deliverWorkflowHostRunSettled(
+  t: Agent,
+  runId: string,
+  status: string,
+): Promise<"delivered" | "not_found"> {
+  return deliverWorkflowHostRunSettledImpl(t, runId, status, launchWorkflowWakeFromWait);
 }
 
 export async function pollDueMcpTasks(t: Agent): Promise<number> {
@@ -1077,6 +1175,18 @@ export function readWorkflowRecord(t: Agent, workflowId: string, resume = true):
  */
 export function resumeInterruptedWorkflows(t: Agent): number {
   if (t.destroying || !t.sqlReady || !t.readConfigOrNull()) return 0;
+  const reconciledWakeIds = getSchemaCaps(t).hasWaitsTable ? reconcileEvictedSlowCallsTx(t) : new Set<string>();
+  for (const wfId of reconciledWakeIds) {
+    t.ctx.waitUntil(
+      launchWorkflowWakeFromWait(t, wfId).catch((err) => {
+        console.error(
+          "workflow wake after slow_call reconcile failed",
+          wfId,
+          err instanceof Error ? err.message : String(err),
+        );
+      }),
+    );
+  }
   const rows = t.ctx.storage.sql
     .exec<WorkflowRow>(
       `SELECT * FROM workflow_runs WHERE status = 'running' AND code IS NOT NULL ORDER BY started_at ASC`,
@@ -1084,13 +1194,16 @@ export function resumeInterruptedWorkflows(t: Agent): number {
     .toArray();
   let resumed = 0;
   for (const row of rows) {
-    if (t.activeWorkflows.has(row.id)) continue;
+    if (t.activeWorkflows.has(row.id) || reconciledWakeIds.has(row.id)) continue;
     const record = normalizeWorkflowRecord(t, JSON.parse(row.record_json) as WorkflowRecord, row);
     const next = resumeWorkflowRow(t, row, record, undefined, "crash");
     if (next.status === "running") resumed++;
   }
   cancelWorkflowActiveJobIfIdle(t);
-  return resumed;
+  if (reconciledWakeIds.size > 0) {
+    t.ctx.waitUntil(t.alarmJobs.rearm().catch(() => {}));
+  }
+  return resumed + reconciledWakeIds.size;
 }
 
 function resumeWorkflowRow(
@@ -1447,6 +1560,8 @@ export async function executeWorkflowInternal(
   };
   const persistResumable = !insideActiveRun || body.wait === false;
   const idleTeardownRef: { fn?: IdleTeardownCallback } = {};
+  type WaitForChildCallback = NonNullable<Parameters<typeof createWorkflowExecutionController>[8]>["waitForChild"];
+  const waitForChildRef: { fn?: WaitForChildCallback } = {};
   const ctrl = createWorkflowExecutionController(
     t,
     cfg,
@@ -1456,14 +1571,18 @@ export async function executeWorkflowInternal(
     insideActiveRun,
     (rec) => writeWorkflowRecord(t, rec),
     () => runningRecord,
-    persistResumable
-      ? {
-          onIdleTeardown: (commitIdleTx, emitIdleEvent) =>
-            idleTeardownRef.fn
-              ? idleTeardownRef.fn(commitIdleTx, emitIdleEvent)
-              : Promise.resolve(),
-        }
-      : undefined,
+    {
+      waitForChild: (child, meta) =>
+        waitForChildRef.fn ? waitForChildRef.fn(child, meta) : Promise.reject(new Error("waitForChild not initialized")),
+      ...(persistResumable
+        ? {
+            onIdleTeardown: (commitIdleTx, emitIdleEvent) =>
+              idleTeardownRef.fn
+                ? idleTeardownRef.fn(commitIdleTx, emitIdleEvent)
+                : Promise.resolve(),
+          }
+        : {}),
+    },
   );
   runningRecord = {
     ...runningRecord,
@@ -1560,12 +1679,15 @@ export async function executeWorkflowInternal(
       engine,
       ctrl,
       idleTeardownRef,
+      waitForChildRef,
     });
   } catch (err) {
     t.activeWorkflows.delete(workflowId);
     throw err;
   }
 }
+
+type WaitForChildCallback = NonNullable<Parameters<typeof createWorkflowExecutionController>[8]>["waitForChild"];
 
 function launchWorkflowAttempt(
   t: Agent,
@@ -1597,6 +1719,7 @@ function launchWorkflowAttempt(
     engine: ReturnType<Agent["ensurePiEngine"]>;
     ctrl?: ReturnType<typeof createWorkflowExecutionController>;
     idleTeardownRef?: { fn?: IdleTeardownCallback };
+    waitForChildRef?: { fn?: WaitForChildCallback };
   },
 ): Promise<WorkflowRecord> {
   const {
@@ -1807,6 +1930,8 @@ function launchWorkflowAttempt(
       }
     }
 
+    const waitForChildRef: { fn?: WaitForChildCallback } = {};
+    const effectiveWaitForChildRef = params.waitForChildRef ?? waitForChildRef;
     let ctrl: ReturnType<typeof createWorkflowExecutionController>;
     let stepCache: ReturnType<typeof createBoundedStepCache>;
     try {
@@ -1830,6 +1955,10 @@ function launchWorkflowAttempt(
             isResume: true,
             restoredState: effectiveRestoredState,
             resumeCount,
+            waitForChild: (child, meta) =>
+              effectiveWaitForChildRef.fn
+                ? effectiveWaitForChildRef.fn(child, meta)
+                : Promise.reject(new Error("waitForChild not initialized")),
             ...(persistResumable ? { onIdleTeardown } : {}),
           },
         );
@@ -1879,6 +2008,7 @@ function launchWorkflowAttempt(
         return readWorkflowRecordRaw(t, workflowId) ?? runningRecord;
       }
       attempt.finished = true;
+      abortHeldCallsForWorkflow(t, workflowId, "Workflow completed");
       const danglingMcpTargets = extractMcpCancelTargetsFromSpecs(attempt.pendingParks.values());
       attempt.pendingParks.clear();
       if (danglingMcpTargets.length > 0 && !t.destroying) {
@@ -1941,6 +2071,7 @@ function launchWorkflowAttempt(
         return readWorkflowRecordRaw(t, workflowId) ?? runningRecord;
       }
       attempt.finished = true;
+      abortHeldCallsForWorkflow(t, workflowId, "Workflow completed");
       const danglingMcpTargets = extractMcpCancelTargetsFromSpecs(attempt.pendingParks.values());
       attempt.pendingParks.clear();
       if (danglingMcpTargets.length > 0 && !t.destroying) {
@@ -2091,6 +2222,596 @@ function launchWorkflowAttempt(
       };
     };
 
+    const autoParkThresholdMs = resolveWfAutoParkThresholdMs(t.env);
+    const childParkThresholdMs = resolveWfChildParkThresholdMs(t.env);
+    const hasWaitsTable = getSchemaCaps(t).hasWaitsTable;
+
+    const awaitWorkflowChildWait = async (childWaitParams: {
+      source: "child_signal" | "wf_run" | "wf_agent";
+      stepKey: string;
+      callId: number | null;
+      toolName: string;
+      signals: Array<{ signal: string; key: string }>;
+      expiresAt: number;
+      thresholdMs: number | null;
+      checkpoint?: unknown;
+      memos?: Record<string, unknown>;
+      childAgentId?: string;
+      childAgentKey?: string;
+      runId?: string;
+      ephemeral?: boolean;
+      onRegistered?: () => Promise<Record<string, unknown> | null>;
+      onCancel?: () => Promise<unknown> | void;
+    }): Promise<{
+      signalName: string;
+      signalKey: string;
+      state: { kind: "value"; value: unknown } | { kind: "expired" };
+    }> => {
+      const early = consumeRecentChildSettlement(t, childWaitParams.signals);
+      if (early) {
+        return {
+          signalName: early.signalName,
+          signalKey: early.signalKey,
+          state: { kind: "value", value: early.payload },
+        };
+      }
+      if (ctrl.signal.aborted) {
+        const r = ctrl.signal.reason;
+        throw r instanceof Error ? r : apiError("workflow_stopped", String(r ?? "Workflow stopped"));
+      }
+      if (!hasWaitsTable) {
+        throw apiError("tool_requires_input", `Tool '${childWaitParams.toolName}' requires workflow_waits table`);
+      }
+
+      const startedAt = Date.now();
+      const waitId = `chld_${randomId("ch", 8)}`;
+      const slotSig = childWaitParams.signals.find((s) => s.signal === DelegateSlotAvailable.name);
+      const slowAt =
+        allowInteractivePark && childWaitParams.thresholdMs !== null
+          ? startedAt + childWaitParams.thresholdMs
+          : null;
+
+      let settled = false;
+      let finishResolve!: (ev: {
+        signalName: string;
+        signalKey: string;
+        state: { kind: "value"; value: unknown } | { kind: "expired" };
+      }) => void;
+      let finishReject!: (err: unknown) => void;
+      const waitPromise = new Promise<{
+        signalName: string;
+        signalKey: string;
+        state: { kind: "value"; value: unknown } | { kind: "expired" };
+      }>((resolve, reject) => {
+        finishResolve = resolve;
+        finishReject = reject;
+      });
+
+      const expiryMs = childWaitParams.expiresAt - startedAt;
+      let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        if (expiryTimer !== undefined) {
+          clearTimeout(expiryTimer);
+          expiryTimer = undefined;
+        }
+        ctrl.signal.removeEventListener("abort", onCtrlAbort);
+        t.liveChildWaiters.delete(waitId);
+      };
+      const onCtrlAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        cancelProvisionalWaitTx(t, waitId, scope, childWaitParams.stepKey, Date.now(), {
+          deleteWaitInflight: true,
+        });
+        void t.alarmJobs.rearm().catch(() => {});
+        if (childWaitParams.onCancel) {
+          t.ctx.waitUntil(Promise.resolve(childWaitParams.onCancel()).catch(() => {}));
+        }
+        const reason = ctrl.signal.reason;
+        finishReject(reason instanceof Error ? reason : apiError("workflow_stopped", String(reason ?? "Workflow stopped")));
+      };
+
+      const waiter: LiveChildWaiter = {
+        waitId,
+        workflowId,
+        scope,
+        stepKey: childWaitParams.stepKey,
+        callId: childWaitParams.callId,
+        startedAt,
+        signals: childWaitParams.signals,
+        resolve: (ev) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          finishResolve(ev);
+        },
+        park: (parkWaitId) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          finishReject(new WorkflowCallParkedSignal(parkWaitId));
+        },
+        abort: (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          finishReject(err);
+        },
+      };
+
+      t.liveChildWaiters.set(waitId, waiter);
+      ctrl.signal.addEventListener("abort", onCtrlAbort, { once: true });
+
+      try {
+        startProvisionalWaitTx(
+          t,
+          attempt,
+          {
+            waitId,
+            stepKey: childWaitParams.stepKey,
+            callId: childWaitParams.callId,
+            kind: "child_run",
+            toolName: childWaitParams.toolName,
+            actor: ctrl.actor,
+            keyId: ctrl.runnerAuth?.keyId ?? ctrl.runnerAuth?.oauthGrantId ?? null,
+            meta: {
+              source: childWaitParams.source,
+              startedAt,
+              signals: childWaitParams.signals,
+              ...(slotSig ? { slotId: slotSig.key } : {}),
+              ...(childWaitParams.checkpoint !== undefined ? { checkpoint: childWaitParams.checkpoint } : {}),
+              ...(childWaitParams.memos !== undefined ? { memos: childWaitParams.memos } : {}),
+              ...(childWaitParams.childAgentId ? { childAgentId: childWaitParams.childAgentId } : {}),
+              ...(childWaitParams.childAgentKey ? { childAgentKey: childWaitParams.childAgentKey } : {}),
+              ...(childWaitParams.runId ? { runId: childWaitParams.runId } : {}),
+              ...(childWaitParams.ephemeral !== undefined ? { ephemeral: childWaitParams.ephemeral } : {}),
+              stepKey: childWaitParams.stepKey,
+              callId: childWaitParams.callId,
+            },
+            slowAt,
+            expiresAt: childWaitParams.expiresAt,
+            emitInputRequiredOutbox: false,
+          },
+          startedAt,
+          { writeInflight: false },
+        );
+      } catch (err) {
+        settled = true;
+        cleanup();
+        throw err;
+      }
+
+      if (slowAt !== null || expiryMs <= 60_000) {
+        void t.alarmJobs.rearm().catch(() => {});
+      }
+
+      if (expiryMs <= 0) {
+        const expiredEarly = await expireWorkflowWait(t, waitId, launchWorkflowWakeFromWait);
+        if (!settled && !expiredEarly) {
+          settled = true;
+          cleanup();
+          finishResolve({
+            signalName: childWaitParams.signals[0]!.signal,
+            signalKey: childWaitParams.signals[0]!.key,
+            state: { kind: "expired" },
+          });
+        }
+        return waitPromise;
+      }
+
+      if (expiryMs <= 2_147_483_647) {
+        expiryTimer = setTimeout(() => {
+          if (settled) return;
+          void expireWorkflowWait(t, waitId, launchWorkflowWakeFromWait).catch(() => {});
+        }, expiryMs);
+      }
+
+      if (childWaitParams.onRegistered) {
+        const immediate = await childWaitParams.onRegistered();
+        if (immediate && !settled) {
+          settled = true;
+          cleanup();
+          cancelProvisionalWaitTx(t, waitId, scope, childWaitParams.stepKey, Date.now(), {
+            deleteWaitInflight: true,
+          });
+          void t.alarmJobs.rearm().catch(() => {});
+          return {
+            signalName: childWaitParams.signals[0]!.signal,
+            signalKey: childWaitParams.signals[0]!.key,
+            state: { kind: "value", value: immediate },
+          };
+        }
+      }
+
+      return waitPromise;
+    };
+
+    effectiveWaitForChildRef.fn = async (child, meta) => {
+      const childStub = getAgentStub(t.env, child.agentId);
+      if (meta?.resumeTool?.source === "child_signal") {
+        if (meta.resumeTool.childSignal?.state.kind === "expired") {
+          await childStub.abortRuns().catch(() => {});
+          throw apiError("swarm_timeout", "Child agent run exceeded timeoutSeconds");
+        }
+        const cur = await childStub.getRun(child.runId);
+        if (isParentWaitSettled(cur.status)) return cur;
+      }
+      const stepKey = meta?.stepKey ?? `run:${child.runId}`;
+      const waited = await awaitWorkflowChildWait({
+        source: "wf_run",
+        stepKey,
+        callId: meta?.callId ?? null,
+        toolName: "wf.run",
+        signals: [{ signal: ChildRunSettled.name, key: child.runId }],
+        expiresAt: child.deadlineMs,
+        thresholdMs: allowInteractivePark ? childParkThresholdMs : null,
+        childAgentId: child.agentId,
+        childAgentKey: child.agentKey,
+        runId: child.runId,
+        ephemeral: child.ephemeral,
+        onRegistered: async () => {
+          const watched = await childStub.watchChildRun(child.runId, {
+            agentId: cfg.id,
+            taskId: 0,
+            tenantId: cfg.tenantId,
+          });
+          return isParentWaitSettled(watched.status) ? (watched as unknown as Record<string, unknown>) : null;
+        },
+        onCancel: () => childStub.abortRuns().catch(() => {}),
+      });
+      if (waited.state.kind === "expired") {
+        await childStub.abortRuns().catch(() => {});
+        throw apiError("swarm_timeout", "Child agent run exceeded timeoutSeconds");
+      }
+      return childStub.getRun(child.runId);
+    };
+
+    const runClassBSlowCall = async <T>(slowParams: {
+      toolName: string;
+      callKind: "tool" | "bash" | "commit";
+      stepKey: string;
+      effectiveCallId: number | undefined;
+      ceilingMs: number;
+      ownerIdempotent: boolean;
+      existingWaitId?: string;
+      deleteInflightOnCancel?: boolean;
+      runner: (callSignal: AbortSignal | undefined) => Promise<{
+        value: T;
+        stagedWrites: ReadonlyArray<(sql: SqlStorage) => void>;
+      }>;
+    }): Promise<unknown> => {
+      if (slowParams.existingWaitId) {
+        const reattached = reattachExistingWait(slowParams.stepKey, slowParams.existingWaitId, slowParams.effectiveCallId);
+        if (reattached?.kind === "committed") return reattached.result;
+      }
+
+      const callId = slowParams.effectiveCallId;
+      const normalizeTimeoutOrThrow = (err: unknown, startedAtMs: number): never => {
+        if (!isWorkflowToolParkRequest(err) && isTransportTimeoutError(err)) {
+          throw buildToolTimeoutError({
+            tool: slowParams.toolName,
+            callId: callId ?? 0,
+            stepKey: slowParams.stepKey,
+            elapsedMs: Date.now() - startedAtMs,
+          });
+        }
+        throw err;
+      };
+
+      const canSlowPark =
+        allowInteractivePark &&
+        autoParkThresholdMs !== null &&
+        typeof callId === "number" &&
+        hasWaitsTable &&
+        t.heldCalls.size < WF_MAX_HELD_CALLS_PER_AGENT;
+
+      if (!canSlowPark) {
+        const startedAt = Date.now();
+        const ac = new AbortController();
+        const onCtrlAbort = () => ac.abort(ctrl.signal.reason);
+        ctrl.signal.addEventListener("abort", onCtrlAbort, { once: true });
+        const timer = setTimeout(() => {
+          ac.abort(
+            buildToolTimeoutError({
+              tool: slowParams.toolName,
+              callId: callId ?? 0,
+              stepKey: slowParams.stepKey,
+              elapsedMs: Date.now() - startedAt,
+            }),
+          );
+        }, Math.min(slowParams.ceilingMs, 2_147_483_647));
+        try {
+          const { value, stagedWrites } = await slowParams.runner(ac.signal);
+          if (stagedWrites.length > 0 && !isCommittedStepResult(value) && typeof callId === "number") {
+            const rec = commitToolStepAtomicallyTx(
+              t,
+              attempt,
+              scope,
+              slowParams.stepKey,
+              callId,
+              value,
+              stagedWrites,
+              recordStepDelivery,
+            );
+            return wrapCommittedStepResult(value, rec);
+          }
+          return value;
+        } catch (err) {
+          return normalizeTimeoutOrThrow(err, startedAt);
+        } finally {
+          clearTimeout(timer);
+          ctrl.signal.removeEventListener("abort", onCtrlAbort);
+        }
+      }
+
+      if (!isEpochCurrent()) {
+        throw new Error("workflow_stale_epoch");
+      }
+
+      const startedAt = Date.now();
+      const waitId = `slow_${randomId("sc", 8)}`;
+      const slowAt = startedAt + autoParkThresholdMs;
+      const expiresAt = startedAt + slowParams.ceilingMs;
+      const heldAbort = new AbortController();
+
+      let foregroundSettled = false;
+      let promoted = false;
+      let resolveFg!: (val: unknown) => void;
+      let rejectFg!: (err: unknown) => void;
+      const fgPromise = new Promise<unknown>((resolve, reject) => {
+        resolveFg = resolve;
+        rejectFg = reject;
+      });
+
+      const onCtrlAbort = () => {
+        const reason = ctrl.signal.reason;
+        heldAbort.abort(reason instanceof Error ? reason : apiError("workflow_stopped", String(reason ?? "Workflow stopped")));
+      };
+      ctrl.signal.addEventListener("abort", onCtrlAbort, { once: true });
+
+      const ceilingTimer = setTimeout(() => {
+        heldAbort.abort(
+          buildToolTimeoutError({
+            tool: slowParams.toolName,
+            callId,
+            stepKey: slowParams.stepKey,
+            elapsedMs: Date.now() - startedAt,
+          }),
+        );
+      }, Math.min(slowParams.ceilingMs, 2_147_483_647));
+
+      t.heldCalls.set(waitId, {
+        waitId,
+        workflowId,
+        scope,
+        stepKey: slowParams.stepKey,
+        callId,
+        toolName: slowParams.toolName,
+        startedAt,
+        ceilingMs: slowParams.ceilingMs,
+        idempotent: slowParams.ownerIdempotent,
+        abortController: heldAbort,
+        onPromotedSlow: () => {
+          promoted = true;
+          if (!foregroundSettled) {
+            foregroundSettled = true;
+            rejectFg(new WorkflowCallParkedSignal(waitId));
+          }
+        },
+      });
+
+      try {
+        startProvisionalWaitTx(
+          t,
+          attempt,
+          {
+            waitId,
+            stepKey: slowParams.stepKey,
+            callId,
+            kind: "slow_call",
+            toolName: slowParams.toolName,
+            actor: ctrl.actor,
+            keyId: ctrl.runnerAuth?.keyId ?? ctrl.runnerAuth?.oauthGrantId ?? null,
+            meta: {
+              source: "slow_call",
+              tool: slowParams.toolName,
+              stepKey: slowParams.stepKey,
+              callId,
+              startedAt,
+              ceilingMs: slowParams.ceilingMs,
+              idempotent: slowParams.ownerIdempotent,
+              callKind: slowParams.callKind,
+            },
+            slowAt,
+            expiresAt,
+            emitInputRequiredOutbox: false,
+          },
+          startedAt,
+          { writeInflight: false },
+        );
+      } catch (err) {
+        t.heldCalls.delete(waitId);
+        clearTimeout(ceilingTimer);
+        ctrl.signal.removeEventListener("abort", onCtrlAbort);
+        throw err;
+      }
+      void t.alarmJobs.rearm().catch(() => {});
+
+      const heldWork = (async () => {
+        try {
+          const { value, stagedWrites } = await slowParams.runner(heldAbort.signal);
+          clearTimeout(ceilingTimer);
+          ctrl.signal.removeEventListener("abort", onCtrlAbort);
+          t.heldCalls.delete(waitId);
+
+          if (!promoted && !foregroundSettled) {
+            foregroundSettled = true;
+            cancelProvisionalWaitTx(t, waitId, scope, slowParams.stepKey, Date.now(), {
+              deleteWaitInflight: slowParams.deleteInflightOnCancel,
+            });
+            void t.alarmJobs.rearm().catch(() => {});
+            if (stagedWrites.length > 0 && !isCommittedStepResult(value)) {
+              const rec = commitToolStepAtomicallyTx(
+                t,
+                attempt,
+                scope,
+                slowParams.stepKey,
+                callId,
+                value,
+                stagedWrites,
+                recordStepDelivery,
+              );
+              resolveFg(wrapCommittedStepResult(value, rec));
+            } else {
+              resolveFg(value);
+            }
+            return;
+          }
+
+          if (isCommittedStepResult(value) && value.deliverySeq !== undefined) {
+            assertNoPostDeliveryStagedWrites(slowParams.stepKey, stagedWrites);
+          }
+          const resolvedVal = isCommittedStepResult(value) ? value.value : value;
+          await resolveWorkflowWait(
+            t,
+            waitId,
+            { kind: "value", value: resolvedVal },
+            {
+              wakeWorkflow: launchWorkflowWakeFromWait,
+              ...(stagedWrites.length > 0
+                ? {
+                    onBeforeCommitTx: (sql) => {
+                      for (const w of stagedWrites) w(sql);
+                    },
+                  }
+                : {}),
+            },
+          );
+          cancelWorkflowActiveJobIfIdle(t);
+        } catch (err) {
+          clearTimeout(ceilingTimer);
+          ctrl.signal.removeEventListener("abort", onCtrlAbort);
+          t.heldCalls.delete(waitId);
+
+          if (!promoted && !foregroundSettled) {
+            foregroundSettled = true;
+            cancelProvisionalWaitTx(t, waitId, scope, slowParams.stepKey, Date.now(), {
+              deleteWaitInflight:
+                !isWorkflowToolParkRequest(err) ||
+                (slowParams.deleteInflightOnCancel && err.request.kind !== "mcp_task"),
+            });
+            void t.alarmJobs.rearm().catch(() => {});
+            if (!isWorkflowToolParkRequest(err) && isTransportTimeoutError(err)) {
+              rejectFg(
+                buildToolTimeoutError({
+                  tool: slowParams.toolName,
+                  callId,
+                  stepKey: slowParams.stepKey,
+                  elapsedMs: Date.now() - startedAt,
+                }),
+              );
+            } else {
+              rejectFg(err);
+            }
+            return;
+          }
+
+          if (isWorkflowToolParkRequest(err)) {
+            const req = err.request;
+            req.releaseSlot?.();
+            if (readWorkflowWait(t, req.waitId)?.status === "waiting") {
+              void t.alarmJobs.rearm().catch(() => {});
+              return;
+            }
+            const parkSpec: ParkedWaitSpec = {
+              waitId: req.waitId,
+              stepKey: slowParams.stepKey,
+              callId,
+              kind: req.kind,
+              toolName: req.toolName,
+              actor: ctrl.actor,
+              keyId: ctrl.runnerAuth?.keyId ?? ctrl.runnerAuth?.oauthGrantId ?? null,
+              prompt: req.prompt,
+              meta: req.meta,
+              nextPollAt: req.nextPollAt ?? null,
+              expiresAt: req.expiresAt,
+              emitInputRequiredOutbox: req.emitInputRequiredOutbox ?? true,
+            };
+            const rep = replaceSlowCallWithWaitTx(t, waitId, parkSpec);
+            if (rep.replaced) {
+              void t.alarmJobs.rearm().catch(() => {});
+              if (rep.queuedOutbox) {
+                t.ctx.waitUntil(armDeliveryAlarmAndDrain(t).catch(() => {}));
+              }
+              return;
+            }
+            if (parkSpec.kind === "mcp_task" && !t.destroying) {
+              const targets = extractMcpCancelTargetsFromSpecs([parkSpec]);
+              if (targets.length > 0) {
+                t.ctx.waitUntil(cancelMcpTasksBestEffort(t, targets).catch(() => {}));
+              }
+            }
+            if (rep.limitError) {
+              await resolveWorkflowWait(
+                t,
+                waitId,
+                {
+                  kind: "error",
+                  code: rep.limitError.code,
+                  message: rep.limitError.message,
+                  properties: { code: rep.limitError.code },
+                },
+                { wakeWorkflow: launchWorkflowWakeFromWait },
+              );
+            } else {
+              cancelProvisionalWaitTx(t, waitId, scope, slowParams.stepKey, Date.now(), {
+                deleteWaitInflight: slowParams.deleteInflightOnCancel,
+              });
+            }
+            cancelWorkflowActiveJobIfIdle(t);
+            void t.alarmJobs.rearm().catch(() => {});
+            return;
+          }
+
+          const elapsedMs = Date.now() - startedAt;
+          let outcome: WaitOutcome;
+          if (isTransportTimeoutError(err)) {
+            const timeoutErr = buildToolTimeoutError({
+              tool: slowParams.toolName,
+              callId,
+              stepKey: slowParams.stepKey,
+              elapsedMs,
+            });
+            outcome = {
+              kind: "error",
+              code: "tool_timeout",
+              message: timeoutErr.message,
+              properties: buildToolTimeoutProperties({
+                tool: slowParams.toolName,
+                callId,
+                stepKey: slowParams.stepKey,
+                elapsedMs,
+              }),
+            };
+          } else {
+            const mapped = errorToCodemodeOutcome(err);
+            outcome = {
+              kind: "error",
+              code: mapped.code,
+              message: mapped.message,
+              properties: mapped.properties,
+            };
+          }
+          await resolveWorkflowWait(t, waitId, outcome, { wakeWorkflow: launchWorkflowWakeFromWait });
+          cancelWorkflowActiveJobIfIdle(t);
+        }
+      })();
+
+      t.ctx.waitUntil(heldWork);
+      return fgPromise;
+    };
+
     const reattachExistingWait = (
       stepKey: string,
       waitId: string,
@@ -2209,6 +2930,14 @@ function launchWorkflowAttempt(
             alreadyResolvedWaitIds: res.alreadyResolvedWaitIds,
           };
         },
+        onMapPoolDrained: (callIds) => {
+          if (!allowInteractivePark || autoParkThresholdMs === null || !hasWaitsTable) return;
+          const { dueWaitIds } = shortenChildWaitSlowAtTx(t, workflowId, callIds, autoParkThresholdMs);
+          void t.alarmJobs.rearm().catch(() => {});
+          if (dueWaitIds.length > 0) {
+            void processDueWorkflowCallTimers(t).catch(() => {});
+          }
+        },
         runAgentStep: async (prompt, opts, meta) => {
           if (insideActiveRun) {
             throw new ApiError(
@@ -2221,22 +2950,101 @@ function launchWorkflowAttempt(
             opts?.outputSchema && typeof opts.outputSchema === "object" && !Array.isArray(opts.outputSchema)
               ? (opts.outputSchema as Record<string, unknown>)
               : null;
-          return ctrl.runAgentStep(prompt, opts, meta, ({ spendLimitUsd }) =>
-            t.enqueueOrRunPi(
+          if (meta?.existingWaitId) {
+            const reattached = reattachExistingWait(meta.stepKey, meta.existingWaitId, meta.callId);
+            if (reattached?.kind === "committed") {
+              return reattached.result;
+            }
+          }
+          return ctrl.runAgentStep(prompt, opts, meta, async ({ spendLimitUsd }) => {
+            const idempotencyKey = meta ? `wfstep:${meta.idempotencyKey.slice(0, 32)}` : undefined;
+            if (meta?.resumeTool?.source === "child_signal" && meta.resumeTool.childSignal?.state.kind === "expired") {
+              const runId = meta.resumeTool.childSignal.signalKey;
+              if (runId) await t.cancelRun(runId).catch(() => {});
+              throw apiError("swarm_timeout", "Agent step exceeded maximum wait duration");
+            }
+            if (allowInteractivePark && childParkThresholdMs !== null && meta && hasWaitsTable) {
+              const startedRec = await t.enqueueOrRunPi(
+                {
+                  prompt,
+                  wait: false,
+                  admission: "queue",
+                  ...(spendLimitUsd !== undefined ? { spendLimitUsd } : {}),
+                  ...(idempotencyKey ? { idempotencyKey } : {}),
+                  outputSchema,
+                },
+                { waitForQueued: true },
+              );
+              if (isParentWaitSettled(startedRec.status)) {
+                return startedRec;
+              }
+              const waited = await awaitWorkflowChildWait({
+                source: "wf_agent",
+                stepKey: meta.stepKey,
+                callId: meta.callId ?? null,
+                toolName: "wf.agent",
+                signals: [{ signal: ChildRunSettled.name, key: startedRec.id }],
+                runId: startedRec.id,
+                expiresAt: Date.now() + 6 * 3_600_000,
+                thresholdMs: childParkThresholdMs,
+                onRegistered: async () => {
+                  const cur = materializeRunRecord(t, startedRec.id);
+                  return isParentWaitSettled(cur.status) ? (cur as unknown as Record<string, unknown>) : null;
+                },
+                onCancel: () => t.cancelRun(startedRec.id).catch(() => {}),
+              });
+              if (waited.state.kind === "expired") {
+                await t.cancelRun(startedRec.id).catch(() => {});
+                throw apiError("swarm_timeout", "Agent step exceeded maximum wait duration");
+              }
+              return materializeRunRecord(t, startedRec.id);
+            }
+            return t.enqueueOrRunPi(
               {
                 prompt,
                 wait: true,
                 admission: "queue",
                 ...(spendLimitUsd !== undefined ? { spendLimitUsd } : {}),
-                ...(meta ? { idempotencyKey: `wfstep:${meta.idempotencyKey.slice(0, 32)}` } : {}),
+                ...(idempotencyKey ? { idempotencyKey } : {}),
                 outputSchema,
               },
               { waitForQueued: true },
-            ),
-          );
+            );
+          });
         },
-        runBashStep: (cmd, opts) => engine.executeBashStep(cmd, opts),
-        runCommitStep: (msg) => engine.executeCommitStep(msg),
+        runBashStep: (cmd, opts, meta) => {
+          const bashPolicy = classifyToolParkPolicy({ toolName: "bash", args: opts });
+          const retryOnResume = opts?.retryOnResume === true;
+          return runClassBSlowCall({
+            toolName: "bash",
+            callKind: "bash",
+            stepKey: meta?.stepKey ?? `bash:${meta?.idempotencyKey ?? ""}`,
+            effectiveCallId: meta?.callId,
+            ceilingMs: bashPolicy.ceilingMs ?? 70_000,
+            ownerIdempotent: retryOnResume,
+            existingWaitId: meta?.existingWaitId,
+            deleteInflightOnCancel: retryOnResume,
+            runner: async (callSignal) => ({
+              value: await engine.executeBashStep(cmd, opts, callSignal),
+              stagedWrites: [],
+            }),
+          });
+        },
+        runCommitStep: (msg, meta) =>
+          runClassBSlowCall({
+            toolName: "commit",
+            callKind: "commit",
+            stepKey: meta?.stepKey ?? `commit:${meta?.idempotencyKey ?? ""}`,
+            effectiveCallId: meta?.callId,
+            ceilingMs: WF_COMMIT_CEILING_MS,
+            ownerIdempotent: true,
+            existingWaitId: meta?.existingWaitId,
+            deleteInflightOnCancel: true,
+            runner: async () => ({
+              value: await engine.executeCommitStep(msg),
+              stagedWrites: [],
+            }),
+          }),
         ...(allowInteractivePark
           ? {
               runSleepStep: async (requestedMs, maxMs, _signal, meta) => {
@@ -2344,6 +3152,7 @@ function launchWorkflowAttempt(
               if (!isWorkflowInflightEnvelope(cur) || cur.kind !== "mcp_task_create" || cur.waitId) {
                 return undefined;
               }
+              const callId = requireNumericStepCallId(effectiveCallId, "failMcpTaskCreate");
               const mapped = errorToCodemodeOutcome(err);
               const errEnvelope: WorkflowErrorEnvelope = {
                 [WF_ERROR_ENVELOPE_KEY]: true,
@@ -2351,25 +3160,24 @@ function launchWorkflowAttempt(
                 message: mapped.message,
                 properties: mapped.properties,
               };
-              if (typeof effectiveCallId === "number") {
-                const rec = recordStepDelivery({
-                  scope,
-                  stepKey,
-                  callId: effectiveCallId,
-                  value: errEnvelope,
-                  isControl: false,
-                });
-                return wrapCommittedStepResult(null, {
-                  deliverySeq: rec.deliverySeq,
-                  deliveredAt: rec.deliveredAt,
-                  outcome: mapped.outcome,
-                  errorCode: mapped.code,
-                });
-              }
-              stepCache.put(scope, stepKey, errEnvelope);
-              return undefined;
+              const rec = recordStepDelivery({
+                scope,
+                stepKey,
+                callId,
+                value: errEnvelope,
+                isControl: false,
+              });
+              return wrapCommittedStepResult(null, {
+                deliverySeq: rec.deliverySeq,
+                deliveredAt: rec.deliveredAt,
+                outcome: mapped.outcome,
+                errorCode: mapped.code,
+              });
             },
             persistMcpTaskWait: (req) => {
+              if (signal?.aborted || ctrl.signal.aborted) {
+                return { persisted: false, queuedOutbox: false };
+              }
               const spec: ParkedWaitSpec = {
                 waitId: req.waitId,
                 stepKey,
@@ -2441,12 +3249,13 @@ function launchWorkflowAttempt(
                       };
                     },
                     settleInline: ({ waitId, value }) => {
+                      const callId = requireNumericStepCallId(effectiveCallId, "asyncWebhook.settleInline");
                       const settled = settleAsyncWebhookInlineTx(
                         t,
                         attempt,
                         waitId,
                         stepKey,
-                        effectiveCallId ?? 0,
+                        callId,
                         value,
                         recordStepDelivery,
                       );
@@ -2487,10 +3296,71 @@ function launchWorkflowAttempt(
                   },
                 }
               : {}),
+            childSignal: {
+              awaitSignal: (req) => {
+                const remainingMs = req.until - Date.now();
+                const useChildThreshold =
+                  allowInteractivePark &&
+                  childParkThresholdMs !== null &&
+                  remainingMs > childParkThresholdMs
+                    ? childParkThresholdMs
+                    : null;
+                return awaitWorkflowChildWait({
+                  source: "child_signal",
+                  stepKey,
+                  callId: effectiveCallId ?? null,
+                  toolName: req.toolName,
+                  signals: req.signals,
+                  expiresAt: req.until,
+                  thresholdMs: useChildThreshold,
+                  checkpoint: req.checkpoint,
+                  memos: req.memos,
+                });
+              },
+              ...(currentResume?.source === "child_signal" && currentResume.childSignal
+                ? { resume: currentResume.childSignal }
+                : {}),
+            },
           };
+
+          const registeredExt =
+            engine.getWorkflowToolExtension(name) ??
+            (liveCfg.mcpServers?.some((s) => name.startsWith(`${s.name}__`)) ? "camelrun-mcp" : undefined);
+          const customSpec = liveCfg.tools?.find((ct) => ct.name === name);
+          const policy = classifyToolParkPolicy({
+            toolName: name,
+            extensionName: registeredExt,
+            customTool: customSpec,
+            args,
+          });
+          const ownerIdempotent = isOwnerIdempotentTool(name, liveCfg);
 
           let toolReturned = false;
           try {
+            if (policy.parkClass === "slow_call" && (!currentResume || currentResume.source === "approval")) {
+              const slowRes = await runClassBSlowCall({
+                toolName: name,
+                callKind: "tool",
+                stepKey,
+                effectiveCallId,
+                ceilingMs: policy.ceilingMs ?? 70_000,
+                ownerIdempotent,
+                deleteInflightOnCancel: !effectiveMutating,
+                runner: (callSignal) =>
+                  runWithWorkflowLocalSqlTx(() =>
+                    engine.executeRegisteredTool(
+                      name,
+                      args,
+                      meta ? `wftool_${meta.idempotencyKey.slice(0, 24)}` : randomId("wftool", 6),
+                      insideActiveRun,
+                      callSignal,
+                      interactiveOpts,
+                    ),
+                  ),
+              });
+              toolReturned = true;
+              return slowRes;
+            }
             const { value: res, stagedWrites } = await runWithWorkflowLocalSqlTx(() =>
               engine.executeRegisteredTool(
                 name,
@@ -2517,11 +3387,7 @@ function launchWorkflowAttempt(
                   );
                   return wrapCommittedStepResult(res.value, rec);
                 }
-                inTransaction(t, () => {
-                  for (const write of stagedWrites) {
-                    write(t.ctx.storage.sql);
-                  }
-                });
+                assertNoPostDeliveryStagedWrites(stepKey, stagedWrites);
               }
               return res;
             }
@@ -2543,7 +3409,7 @@ function launchWorkflowAttempt(
             if (!toolReturned && !isWorkflowToolParkRequest(err)) {
               if (mutatingInflightWritten && isEpochCurrent() && !signal?.aborted) {
                 clearMutatingToolInflightTx(t, attempt, scope, stepKey);
-              } else if (currentResume && meta && isEpochCurrent()) {
+              } else if (currentResume && meta && isEpochCurrent() && !(err instanceof WorkflowCallParkedSignal)) {
                 if (isWorkflowResumeToolEnvelope(stepCache.get(scope, meta.stepKey))) {
                   stepCache.del(scope, meta.stepKey);
                 }
@@ -2602,7 +3468,20 @@ function launchWorkflowAttempt(
               !isEpochCurrent()
             ) {
               req.releaseSlot?.();
-              if (spec.kind === "mcp_task" && !t.destroying) {
+              const terminalRow =
+                !signal?.aborted && !t.destroying && spec.kind === "mcp_task"
+                  ? t.ctx.storage.sql
+                      .exec<{ status: string }>(`SELECT status FROM workflow_runs WHERE id = ?1 LIMIT 1`, workflowId)
+                      .toArray()[0]
+                  : undefined;
+              const shouldCancelMcpTask =
+                spec.kind === "mcp_task" &&
+                !t.destroying &&
+                (Boolean(signal?.aborted) ||
+                  terminalRow?.status === "stopped" ||
+                  terminalRow?.status === "completed" ||
+                  terminalRow?.status === "failed");
+              if (shouldCancelMcpTask) {
                 cancelWorkflowWaitsByIdsTx(t, [spec.waitId], scope, [stepKey]);
                 const cancelTargets = extractMcpCancelTargetsFromSpecs([spec]);
                 if (cancelTargets.length > 0) {

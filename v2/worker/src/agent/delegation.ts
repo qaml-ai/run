@@ -8,6 +8,7 @@ import { cmaSessionIdOfKey, cmaThreadIdOfHandle } from "../compat/anthropic/webh
 import { armDeliveryAlarmAndDrain, enqueueCmaWebhooksInTx } from "./delivery.ts";
 import { getAgentStub, isParentWaitSettled } from "./shared.ts";
 import { materializeRunRecord } from "./runs.ts";
+import { deliverWorkflowChildSignal } from "./workflows.ts";
 
 /** Register `parent` for a run this agent already has (`wait_agent`): returns the run's current record. */
 export async function watchChildRun(t: Agent, runId: string, parent: { agentId: string; taskId: number; tenantId: string }): Promise<RunRecord> {
@@ -145,7 +146,20 @@ export async function deliverChildRunSettled(t: Agent, msg: {
   const handle = t.ctx.storage.sql
     .exec<{ id: string }>(`SELECT id FROM children WHERE child_agent_id = ?1 ORDER BY rowid DESC LIMIT 1`, msg.childAgentId)
     .toArray()[0]?.id;
-  if (!handle) return "rejected";
+  const wfWaitAuth =
+    !handle && msg.parentTaskId === 0
+      ? t.ctx.storage.sql
+          .exec<{ wait_id: string }>(
+            `SELECT wait_id FROM workflow_waits
+              WHERE status = 'waiting'
+                AND kind = 'child_run'
+                AND json_extract(meta_json, '$.childAgentId') = ?1
+              LIMIT 1`,
+            msg.childAgentId,
+          )
+          .toArray()[0]?.wait_id
+      : undefined;
+  if (!handle && !wfWaitAuth) return "rejected";
   const payload = {
     runId: msg.runId,
     childAgentId: msg.childAgentId,
@@ -154,11 +168,10 @@ export async function deliverChildRunSettled(t: Agent, msg: {
   };
   const result =
     msg.parentTaskId === 0
-      // Standalone workflow tool call (`executeRegisteredTool`, taskId = 0): no pi task exists, so wake the in-DO waiter.
-      ? t.ensurePiEngine().deliverStandaloneSignal(ChildRunSettled.name, msg.runId, payload)
+      ? await deliverWorkflowChildSignal(t, ChildRunSettled.name, msg.runId, payload)
       : await t.ensurePiEngine().deliverSignal(msg.parentTaskId, ChildRunSettled, msg.runId, payload);
   const sessionId = cmaSessionIdOfKey(cfg.key);
-  if (sessionId && result === "delivered" && isParentWaitSettled(msg.status)) {
+  if (sessionId && handle && result === "delivered" && isParentWaitSettled(msg.status)) {
     // A coordinator told its child's run settled: the child thread is idle (Managed Agents `session.thread_idled`).
     if (enqueueCmaWebhooksInTx(t, cfg.tenantId, [
       { type: "session.thread_idled", id: sessionId, extra: { session_thread_id: cmaThreadIdOfHandle(handle) } },

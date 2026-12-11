@@ -3,6 +3,7 @@
 import type { Engine } from "./engine-context.ts";
 import type { WaitOutcome } from "../agent/workflow-waits.ts";
 import { renewConcurrencySlotForCommand } from "./engine-billing.ts";
+import { withAbortSignal } from "@earendil-works/chord/context";
 import type { TextContent } from "@earendil-works/pi-ai";
 import { ROOT_CONVERSATION_ID, type TaskId, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { CamelFsClient } from "../camelfs.ts";
@@ -14,6 +15,7 @@ import { API_ERROR_CODES, apiError, type ApiErrorCode } from "../lib/error-codes
 import {
   clampMcpTaskPollIntervalMs,
   decideMcpTaskAugmentation,
+  isOwnerIdempotentTool,
   normalizeHumanWaitTtlMs,
   normalizeMcpTaskTtlMs,
   type WorkflowWaitKind,
@@ -92,6 +94,26 @@ export interface WorkflowToolInteractiveOptions {
   clearMcpTaskCreate?: () => void;
   failMcpTaskCreate?: (err: unknown) => unknown;
   persistMcpTaskWait?: (req: WorkflowToolParkPayload) => { persisted: boolean; queuedOutbox: boolean };
+  childSignal?: {
+    awaitSignal(req: {
+      signals: Array<{ signal: string; key: string }>;
+      until: number;
+      checkpoint: unknown;
+      memos: Record<string, unknown>;
+      toolName: string;
+    }): Promise<{
+      signalName: string;
+      signalKey: string;
+      state: { kind: "value"; value: unknown } | { kind: "expired" };
+    }>;
+    resume?: {
+      signalName: string;
+      signalKey: string;
+      state: { kind: "value"; value: unknown } | { kind: "expired" };
+      checkpoint?: unknown;
+      memos?: Record<string, unknown>;
+    };
+  };
 }
 
 export interface WorkflowToolParkPayload {
@@ -128,22 +150,16 @@ export function isWorkflowToolParkRequest(err: unknown): err is WorkflowToolPark
   return err instanceof WorkflowToolParkRequest;
 }
 
-/** Signal types a workflow tool step (`executeRegisteredTool`) can wait on without human or client interaction. */
-const WORKFLOW_WAITABLE_SIGNALS = new Set<string>([ChildRunSettled.name, DelegateSlotAvailable.name]);
-const MAX_STANDALONE_PARKS = 4;
-const MAX_STANDALONE_SIGNAL_BUFFER = 1024;
-const MAX_TIMER_MS = 2_147_483_647;
+const MAX_CHILD_SIGNAL_PARKS = 8;
 
-type StandaloneSignalState = { kind: "value"; value: unknown } | { kind: "expired" };
+type ChildSignalState = { kind: "value"; value: unknown } | { kind: "expired" };
 
-interface StandalonePark {
+function isWorkflowWaitablePark(out: unknown): out is {
   kind: "sleep";
   checkpoint?: unknown;
   until?: number;
   signals?: Array<{ signal: string; key: string }>;
-}
-
-function isWorkflowWaitablePark(out: unknown): out is StandalonePark {
+} {
   if (!out || typeof out !== "object" || (out as { kind?: unknown }).kind !== "sleep") return false;
   const signals = (out as { signals?: unknown }).signals;
   if (!Array.isArray(signals) || signals.length === 0) return false;
@@ -153,119 +169,22 @@ function isWorkflowWaitablePark(out: unknown): out is StandalonePark {
       typeof s === "object" &&
       typeof (s as { signal?: unknown }).signal === "string" &&
       typeof (s as { key?: unknown }).key === "string" &&
-      WORKFLOW_WAITABLE_SIGNALS.has((s as { signal: string }).signal),
+      ((s as { signal: string }).signal === ChildRunSettled.name ||
+        (s as { signal: string }).signal === DelegateSlotAvailable.name),
   );
 }
 
-/**
- * Delivers a signal to a standalone workflow tool call (`executeRegisteredTool`, taskId = 0). Buffers the value when
- * it arrives before the tool returns its `{ kind: "sleep" }` park (e.g. a fast child run finishing mid-call).
- */
-export function deliverStandaloneSignal(
+export async function executeBashStep(
   t: Engine,
-  signalName: string,
-  key: string,
-  value: unknown,
-): "delivered" | "duplicate" {
-  const mapKey = `${signalName}\0${key}`;
-  let slot = t.standaloneSignals.get(mapKey);
-  if (slot && slot.value !== undefined) return "duplicate";
-  if (slot && slot.waiters.size > 0) {
-    const waiters = [...slot.waiters];
-    slot.waiters.clear();
-    // All active waiters receive the value now; remove the entry so an in-isolate retry never reads a stale signal.
-    t.standaloneSignals.delete(mapKey);
-    for (const wake of waiters) wake(value);
-    return "delivered";
-  }
-  if (!slot) {
-    slot = { waiters: new Set() };
-    t.standaloneSignals.set(mapKey, slot);
-  }
-  slot.value = value;
-  if (t.standaloneSignals.size > MAX_STANDALONE_SIGNAL_BUFFER) {
-    for (const [k, entry] of t.standaloneSignals) {
-      if (entry.waiters.size === 0) {
-        t.standaloneSignals.delete(k);
-        if (t.standaloneSignals.size <= MAX_STANDALONE_SIGNAL_BUFFER) break;
-      }
-    }
-  }
-  return "delivered";
-}
-
-function waitForStandaloneSignals(
-  t: Engine,
-  signals: ReadonlyArray<{ signal: string; key: string }>,
-  timeoutMs: number,
+  command: string,
+  opts?: Record<string, unknown>,
   abortSignal?: AbortSignal,
-): Promise<{ mapKey: string; state: StandaloneSignalState; aborted?: boolean }> {
-  if (abortSignal?.aborted) {
-    return Promise.resolve({
-      mapKey: `${signals[0]!.signal}\0${signals[0]!.key}`,
-      state: { kind: "expired" },
-      aborted: true,
-    });
-  }
-  for (const s of signals) {
-    const mapKey = `${s.signal}\0${s.key}`;
-    const existing = t.standaloneSignals.get(mapKey);
-    if (existing && existing.value !== undefined) {
-      const value = existing.value;
-      // Consume buffered early delivery so a later retry with the same key never sees stale state.
-      if (existing.waiters.size === 0) {
-        t.standaloneSignals.delete(mapKey);
-      } else {
-        existing.value = undefined;
-      }
-      return Promise.resolve({ mapKey, state: { kind: "value", value } });
-    }
-  }
-  const firstKey = `${signals[0]!.signal}\0${signals[0]!.key}`;
-  if (timeoutMs <= 0) {
-    return Promise.resolve({ mapKey: firstKey, state: { kind: "expired" } });
-  }
-  return new Promise((resolve) => {
-    const cleanups: Array<() => void> = [];
-    let settled = false;
-    const finish = (mapKey: string, state: StandaloneSignalState, aborted?: boolean) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (abortSignal && onAbort) abortSignal.removeEventListener("abort", onAbort);
-      for (const cleanup of cleanups) cleanup();
-      resolve({ mapKey, state, ...(aborted ? { aborted: true } : {}) });
-    };
-    const onAbort = abortSignal
-      ? () => finish(firstKey, { kind: "expired" }, true)
-      : undefined;
-    if (abortSignal && onAbort) abortSignal.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => finish(firstKey, { kind: "expired" }), Math.min(timeoutMs, MAX_TIMER_MS));
-    for (const s of signals) {
-      const mapKey = `${s.signal}\0${s.key}`;
-      let slot = t.standaloneSignals.get(mapKey);
-      if (!slot) {
-        slot = { waiters: new Set() };
-        t.standaloneSignals.set(mapKey, slot);
-      }
-      const onValue = (value: unknown) => finish(mapKey, { kind: "value", value });
-      slot.waiters.add(onValue);
-      cleanups.push(() => {
-        slot!.waiters.delete(onValue);
-        if (slot!.waiters.size === 0 && slot!.value === undefined) {
-          t.standaloneSignals.delete(mapKey);
-        }
-      });
-    }
-  });
-}
-
-export async function executeBashStep(t: Engine, command: string, opts?: Record<string, unknown>): Promise<{ exitCode: number; stdout: string; stderr: string; commit?: string; billableMs?: number }> {
+): Promise<{ exitCode: number; stdout: string; stderr: string; commit?: string; billableMs?: number }> {
   const cfg = t.host.getConfig();
   if (!(cfg.builtins ?? []).includes("bash")) {
     throw new ApiError(403, "tool_not_enabled", "Tool 'bash' is not enabled on this agent");
   }
-  return runSandboxCommand(t, cfg, command, opts);
+  return runSandboxCommand(t, cfg, command, opts, abortSignal);
 }
 
 /**
@@ -279,7 +198,13 @@ export async function executeSetupCommand(t: Engine, command: string, timeoutSec
   return runSandboxCommand(t, t.host.getConfig(), command, { timeoutSeconds });
 }
 
-export async function runSandboxCommand(t: Engine, cfg: AgentConfig, command: string, opts?: Record<string, unknown>): Promise<{ exitCode: number; stdout: string; stderr: string; commit?: string; billableMs?: number }> {
+export async function runSandboxCommand(
+  t: Engine,
+  cfg: AgentConfig,
+  command: string,
+  opts?: Record<string, unknown>,
+  abortSignal?: AbortSignal,
+): Promise<{ exitCode: number; stdout: string; stderr: string; commit?: string; billableMs?: number }> {
   const { isByok, model } = await t.assertVmComputeCredits(cfg);
   const pendingSettlements: Promise<void>[] = [];
   let recordedBillableMs = 0;
@@ -297,6 +222,7 @@ export async function runSandboxCommand(t: Engine, cfg: AgentConfig, command: st
       : 60;
   let stdout = "";
   let stderr = "";
+  const execCtx = abortSignal ? withAbortSignal(abortSignal, BG) : BG;
   try {
     const res = await execEnv.exec(
       command,
@@ -308,7 +234,7 @@ export async function runSandboxCommand(t: Engine, cfg: AgentConfig, command: st
           else stdout += chunk;
         },
       },
-      BG,
+      execCtx,
     );
     if (!res.ok) {
       throw new Error(res.error.message || "Bash command failed");
@@ -637,8 +563,7 @@ export async function executeRegisteredTool(
       if (workflowInteractive?.ambiguousMcpCreate) {
         const ownerMarkedSafe =
           !workflowInteractive.effectiveMutating &&
-          (Boolean(mcpMeta.server.idempotentTools?.includes(mcpMeta.remoteName)) ||
-            Boolean(mcpMeta.server.readOnlyTools?.includes(mcpMeta.remoteName)));
+          isOwnerIdempotentTool(toolName, cfg, { serverName: mcpMeta.server.name, remoteName: mcpMeta.remoteName });
         if (!ownerMarkedSafe) {
           throw makeMcpStructuredError(
             "workflow_step_interrupted",
@@ -929,7 +854,7 @@ export async function executeRegisteredTool(
     onStandaloneSettlement: (p) => pendingSettlements.push(p),
   });
   const memos = new Map<string, unknown>();
-  const signals = new Map<string, StandaloneSignalState>();
+  const signals = new Map<string, ChildSignalState>();
   let wake: { reason: "woken" | "expired" } | undefined;
   let checkpoint: unknown;
   if (workflowInteractive?.mcpResume) {
@@ -945,6 +870,14 @@ export async function executeRegisteredTool(
         value: workflowInteractive.mcpResume.signal,
       });
     }
+  } else if (workflowInteractive?.childSignal?.resume) {
+    const cs = workflowInteractive.childSignal.resume;
+    checkpoint = cs.checkpoint;
+    if (cs.memos) {
+      for (const [k, v] of Object.entries(cs.memos)) memos.set(k, v);
+    }
+    signals.set(`${cs.signalName}\0${cs.signalKey}`, cs.state);
+    wake = { reason: cs.state.kind === "value" ? "woken" : "expired" };
   }
   const captured: { ev?: HumanInputRequiredEvent } = {};
   const takeCaptured = () => {
@@ -978,6 +911,7 @@ export async function executeRegisteredTool(
     readSignal: async (token: { name: string }, key: string) => signals.get(`${token.name}\0${key}`),
     snapshot: async () => undefined,
   };
+  const toolCtx = abortSignal ? withAbortSignal(abortSignal, BG) : BG;
   try {
     let out: unknown;
     for (let parkCount = 0; ; parkCount++) {
@@ -985,7 +919,7 @@ export async function executeRegisteredTool(
       if (parkCount === 0) {
         workflowInteractive?.beforeMutatingToolExec?.();
       }
-      out = await t.standaloneTool.run(!insideActiveRun, () => entry.tool.execute(args as never, fakeApi as never, BG));
+      out = await t.standaloneTool.run(!insideActiveRun, () => entry.tool.execute(args as never, fakeApi as never, toolCtx));
       if (!out || typeof out !== "object" || !("kind" in out) || (out.kind !== "sleep" && out.kind !== "wait")) {
         break;
       }
@@ -1006,23 +940,30 @@ export async function executeRegisteredTool(
           },
         });
       }
-      if (!isWorkflowWaitablePark(out)) {
+      if (!isWorkflowWaitablePark(out) || !workflowInteractive?.childSignal) {
         throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive input`);
       }
-      if (parkCount >= MAX_STANDALONE_PARKS) {
+      if (parkCount >= MAX_CHILD_SIGNAL_PARKS) {
         throw new Error(`Tool '${toolName}' parked too many times`);
       }
       const until = typeof out.until === "number" && Number.isFinite(out.until) ? out.until : Date.now();
-      const waited = await waitForStandaloneSignals(t, out.signals!, Math.max(0, until - Date.now()), abortSignal);
-      if (waited.aborted) {
-        checkpoint = out.checkpoint;
-        if (typeof entry.tool.cancel === "function") {
-          await entry.tool.cancel(args as never, fakeApi as never, BG).catch(() => undefined);
+      let waited: { signalName: string; signalKey: string; state: ChildSignalState };
+      try {
+        waited = await workflowInteractive.childSignal.awaitSignal({
+          signals: out.signals!,
+          until,
+          checkpoint: out.checkpoint,
+          memos: Object.fromEntries(memos.entries()),
+          toolName,
+        });
+      } catch (waitErr) {
+        if (abortSignal?.aborted && typeof entry.tool.cancel === "function") {
+          checkpoint = out.checkpoint;
+          await entry.tool.cancel(args as never, fakeApi as never, toolCtx).catch(() => undefined);
         }
-        const reason = abortSignal?.reason;
-        throw reason instanceof Error ? reason : new Error(String(reason ?? `Tool '${toolName}' aborted`));
+        throw waitErr;
       }
-      signals.set(waited.mapKey, waited.state);
+      signals.set(`${waited.signalName}\0${waited.signalKey}`, waited.state);
       checkpoint = out.checkpoint;
       wake = { reason: waited.state.kind === "value" ? "woken" : "expired" };
     }

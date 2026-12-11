@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { createServer, type Server, type ServerResponse } from "node:http";
+import { createServer, request as httpRequest, type Server, type ServerResponse } from "node:http";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanup, withTimeout } from "../../worker/src/lib/reliable.ts";
@@ -279,25 +279,51 @@ export async function startLocalCamelfsHarness(options: HarnessOptions): Promise
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const bytes = Buffer.concat(chunks);
-      const headers = new Headers();
+      const forwardHeaders: Record<string, string | string[]> = {};
       for (const [name, value] of Object.entries(req.headers)) {
         if (value !== undefined && !["host", "connection", "content-length"].includes(name)) {
-          headers.set(name, Array.isArray(value) ? value.join(", ") : value);
+          forwardHeaders[name] = value;
         }
       }
-      const response = await fetch(`http://127.0.0.1:${daemon.port}${req.url ?? "/"}`, {
-        method: req.method,
-        headers,
-        body: bytes.length ? new Uint8Array(bytes) : undefined,
-        signal: upstream.signal,
+      if (bytes.length > 0) forwardHeaders["content-length"] = String(bytes.length);
+      await new Promise<void>((resolve, reject) => {
+        const upReq = httpRequest(
+          {
+            hostname: "127.0.0.1",
+            port: daemon.port,
+            path: req.url ?? "/",
+            method: req.method,
+            headers: forwardHeaders,
+            signal: upstream.signal,
+            timeout: 0,
+          },
+          (upRes) => {
+            let ended = false;
+            upRes.on("end", () => {
+              ended = true;
+            });
+            upRes.on("error", reject);
+            upRes.on("close", () => {
+              if (!ended) reject(new Error("upstream daemon response closed early"));
+            });
+            res.on("finish", resolve);
+            res.on("error", reject);
+            res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+            upRes.pipe(res);
+          },
+        );
+        upReq.setTimeout(0);
+        upReq.on("error", reject);
+        if (bytes.length > 0) upReq.write(bytes);
+        upReq.end();
       });
-      await sendResponse(res, response);
     } catch {
       if (!res.headersSent && !res.destroyed) { res.writeHead(502); res.end("test control proxy failed"); }
     } finally {
       inflight.delete(upstream);
     }
   });
+  control.requestTimeout = 0;
   const controlPort = await listen(control);
   return {
     controlUrl: `http://127.0.0.1:${controlPort}`,
