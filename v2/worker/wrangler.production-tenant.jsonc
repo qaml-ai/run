@@ -28,6 +28,8 @@
   // when they differ (scripts/check-worker-config.ts, checkTenantPair).
   "vars": {
     "EMAIL_FROM": "camelRun <no-reply@mail.camelai.com>",
+    // Team invitation links (worker/src/tenant/team-invites.ts) use the primary hostname.
+    "PUBLIC_HOSTNAMES": "run.camelai.com,agents.camelai.dev",
     "TEAMS_ENABLED": "true",
     "DURABLE_TASK_ENGINE": "cloudflare_workflows",
     "OPS_INTERNAL_DOMAINS": "camelai.com,qaml.ai",

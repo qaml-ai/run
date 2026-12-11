@@ -31,7 +31,7 @@ namespace ids unchanged, and no `tenant_binding_pending` observed. PR #1699 merg
     `ABUSE_UNSUSPEND_WORKFLOW`) back to `camelrun-v2-prod`, binds `CAMELFS_LINEAGE_DO` and `CAMELFS_CONTAINER_DO` to
     `camelrun-v2-prod-camelfs`, binds `CODEMODE_SANDBOX` to `camelrun-v2-codemode-sandbox`, and shares `MEDIA_BUCKET`,
     `CAMELFS_BUCKET`, `EVENTS_QUEUE` (producer only) and `ANALYTICS`. The directory object sends team invitations
-    using the same `EMAIL` binding, sender allowlist and `EMAIL_FROM` as the API Worker. Set `TEAMS_ENABLED=true`
+    using the same `EMAIL` binding, sender allowlist, `EMAIL_FROM` and `PUBLIC_HOSTNAMES` (invite links) as the API Worker. Set `TEAMS_ENABLED=true`
     on both scripts when enabling Teams.
   - `camelrun-v2-prod-camelfs` binds `TENANT_DO` with `script_name: "camelrun-v2-prod-tenant"` (updated from
     `camelrun-v2-prod` right after the transfer commits).

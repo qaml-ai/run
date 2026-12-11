@@ -45,6 +45,7 @@ Writes require `team:write` on either a team admin's console key, a creator-boun
 | `GET /v2/team` | Returns `team`, `you`, `members`, pending and expired `invites`, `limits` and `emailEnabled`. `you` is null for a regular API key. A member has `invitedEmail` when the invitation used a different verified address from their account email. Invite URLs are visible only to signed-in admins. |
 | `PATCH /v2/team` | Send `{ name }` (1–60 characters, excluding `://`, `<` and `>`). Returns `{ team }`. |
 | `POST /v2/team/invites` | Send `{ emails, role? }` with up to 50 addresses. The default role is `member`. Returns `{ invites, skipped }` with a reason for each skipped address. |
+| `POST /v2/admin/tenants/:tenantId/team/invites` | Operator only (`X-Admin-Key`). Same body, limits, email and result as `POST /v2/team/invites`, for any tenant, including one with no members; audited as `admin`. 404 `tenant_not_found` for an unknown tenant, 403 for scan-login tenants. |
 | `POST /v2/team/invites/:id/resend` | Returns `{ invite }` with a new link and seven-day expiry. The old link reports `revoked`. |
 | `DELETE /v2/team/invites/:id` | Revokes a pending or expired invite. Returns 204. |
 | `PATCH /v2/team/members/:accountId` | Send `{ role }`, either `admin` or `member`. Returns `{ member }` with the same fields as the roster. |

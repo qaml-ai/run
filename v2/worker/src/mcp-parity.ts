@@ -329,6 +329,7 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "POST /v2/admin/console/session": { allow: "N/A: Ingress-to-Worker console cookie/team bridge.", category: "na" },
   "POST /v2/admin/console/teams": { allow: "N/A: Ingress-to-Worker console team list bridge.", category: "na" },
   "POST /v2/admin/console/invite-status": { allow: "N/A: Ingress-to-Worker invite lookup bridge.", category: "na" },
+  "POST /v2/admin/tenants/:tenantId/team/invites": { allow: "N/A: Operator (X-Admin-Key) team invites for any tenant; tenants use admin_team_write/create_invites.", category: "na" },
   "POST /v2/admin/console/invite-accept": { allow: "N/A: Ingress-to-Worker invite acceptance bridge.", category: "na" },
   "POST /v2/admin/console/oauth-login": { allow: "N/A: Ingress-to-Worker OAuth sign-in bridge.", category: "na" },
   "POST /v2/admin/console/password-signup": { allow: "N/A: Ingress-to-Worker password signup bridge.", category: "na" },
