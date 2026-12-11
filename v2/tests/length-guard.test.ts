@@ -31,8 +31,8 @@ import {
   withoutContinuedLengthStops,
 } from "../worker/src/pi/length-guard.ts";
 import { wrapStreamsWithOverrides } from "../worker/src/pi/models.ts";
-import { countCorrections, CORRECTION_MARKER } from "../worker/src/pi/output-grader.ts";
-import { LENGTH_CONTINUATION_MARKER } from "../worker/src/pi/run-input-markers.ts";
+import { countCorrections } from "../worker/src/pi/output-grader.ts";
+import { CORRECTION_MARKER, LENGTH_CONTINUATION_MARKER } from "../worker/src/pi/run-input-markers.ts";
 import type { RunRecord } from "../worker/src/types.ts";
 
 const ADMIN_SECRET = "test-admin-secret-length-guard";

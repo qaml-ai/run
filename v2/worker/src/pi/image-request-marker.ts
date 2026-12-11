@@ -47,6 +47,10 @@ const PNG_HEADER = concat(
   // Deflated filter byte followed by one transparent RGBA pixel.
   chunk("IDAT", Uint8Array.of(0x78, 0x9c, 0x63, 0x60, 0, 2, 0, 0, 5, 0, 1)),
 );
+// 48 bytes = 64 canonical base64 chars with no padding, rejecting real non-marker PNGs in O(1).
+const PNG_HEADER_B64_PREFIX = btoa(String.fromCharCode(...PNG_HEADER.subarray(0, 48)));
+export const IMAGE_MIME = /^image\/[a-zA-Z0-9.+-]+$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const PNG_END = chunk("IEND", new Uint8Array(0));
 const TEXT_TYPE = encoder.encode("iTXt");
 // keyword, uncompressed flag/method, empty language tag and translated keyword.
@@ -61,8 +65,8 @@ function isReference(value: unknown): value is ImageReference {
   const ref = value as Record<string, unknown>;
   return typeof ref.key === "string" && ref.key.length > 0 && ref.key.length <= 1024 &&
     typeof ref.size === "number" && Number.isSafeInteger(ref.size) && ref.size > 0 &&
-    typeof ref.mimeType === "string" && /^image\/[a-zA-Z0-9.+-]+$/.test(ref.mimeType) &&
-    typeof ref.nonce === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(ref.nonce);
+    typeof ref.mimeType === "string" && IMAGE_MIME.test(ref.mimeType) &&
+    typeof ref.nonce === "string" && UUID_RE.test(ref.nonce);
 }
 
 export function makeMarker(ref: ImageReference): string {
@@ -76,7 +80,7 @@ export function makeMarker(ref: ImageReference): string {
 }
 
 export function parseMarker(data: string): ImageReference | null {
-  if (typeof data !== "string" || !data.startsWith("iVBORw0KGgo") || data.length > MAX_MARKER_LENGTH || data.length % 4 !== 0) {
+  if (typeof data !== "string" || !data.startsWith(PNG_HEADER_B64_PREFIX) || data.length > MAX_MARKER_LENGTH || data.length % 4 !== 0) {
     return null;
   }
   try {

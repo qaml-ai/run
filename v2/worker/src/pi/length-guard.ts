@@ -1,8 +1,8 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message, TranscriptContext } from "@earendil-works/pi-ai";
-import { defineExtension, GenerationTask, hook, type EntryRecord, type Extension, type UserInput } from "@earendil-works/pi-durable";
-import { CORRECTION_MARKER, countCorrections, type DescendingEntryReader } from "./output-grader.ts";
-import { LENGTH_CONTINUATION_MARKER, OUTCOME_MARKER, STRUCTURED_OUTPUT_MARKER } from "./run-input-markers.ts";
+import { defineExtension, GenerationTask, hook, type EntryRecord, type Extension } from "@earendil-works/pi-durable";
+import { countCorrections, yieldContinue, type DescendingEntryReader } from "./output-grader.ts";
+import { CORRECTION_MARKER, LENGTH_CONTINUATION_MARKER, OUTCOME_MARKER, STRUCTURED_OUTPUT_MARKER, userMessagePrefix } from "./run-input-markers.ts";
 
 /**
  * Output limit guard: a model response that stopped at its output token limit (`max_tokens`, pi-ai's `length`) with no
@@ -84,18 +84,10 @@ export function countLengthContinuations(read: DescendingEntryReader): Promise<n
 
 const REASONING_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
-/**
- * The thinking level for a request: capped at `CONTINUATION_REASONING_CAP` when it answers an output limit
- * continuation (its last message is the guard's input), the requested level otherwise. Levels at or below the cap,
- * "off" and unknown levels pass unchanged.
- */
 /** Whether a message is the guard's continuation input (a user message starting with `LENGTH_CONTINUATION_MARKER`). */
 export function isLengthContinuationInput(message: Message | undefined): boolean {
-  if (message?.role !== "user") return false;
-  const text = typeof message.content === "string"
-    ? message.content
-    : message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
-  return text.startsWith(LENGTH_CONTINUATION_MARKER);
+  const text = userMessagePrefix(message, LENGTH_CONTINUATION_MARKER.length);
+  return text !== null && text.startsWith(LENGTH_CONTINUATION_MARKER);
 }
 
 /**
@@ -123,6 +115,11 @@ export function withoutContinuedLengthStops<M extends Message>(messages: readonl
   return drop ? messages.filter((_, i) => !drop.has(i)) : messages;
 }
 
+/**
+ * The thinking level for a request: capped at `CONTINUATION_REASONING_CAP` when it answers an output limit
+ * continuation (its last message is the guard's input), the requested level otherwise. Levels at or below the cap,
+ * "off" and unknown levels pass unchanged.
+ */
 export function continuationReasoning<T extends string | undefined>(
   messages: readonly Message[] | TranscriptContext["messages"],
   reasoning: T,
@@ -143,10 +140,6 @@ export interface LengthGuardEvent {
 export interface LengthGuardOptions {
   /** Called when an empty answer at the output limit is continued (best effort). */
   onContinue?: (event: LengthGuardEvent) => void | Promise<void>;
-}
-
-function yieldContinue(input: UserInput): { readonly kind: "continue"; readonly continue: UserInput } {
-  return { kind: "continue", continue: input };
 }
 
 export function createCamelRunLengthGuardExtension(options: LengthGuardOptions = {}): Extension {

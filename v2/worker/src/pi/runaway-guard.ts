@@ -138,9 +138,7 @@ export class RunawayOutputGuard {
   private totalChars = 0;
 
   constructor(options?: { maxOutputTokens?: number }) {
-    const cap = options?.maxOutputTokens;
-    this.maxOutputTokens =
-      typeof cap === "number" && Number.isFinite(cap) && cap > 0 ? Math.ceil(cap) : undefined;
+    this.maxOutputTokens = maxTurnOutputTokens(options?.maxOutputTokens);
   }
 
   get estimatedOutputTokens(): number {
@@ -169,15 +167,14 @@ export class RunawayOutputGuard {
     // large repeated fixtures (CSVs, repeated lines, test padding).
     if (channel === "text" || channel === "thinking") {
       const state = this.channels[channel];
-      const combined = state.tail.length + delta.length;
-      state.tail =
-        combined > REPEAT_WINDOW_CHARS
-          ? (state.tail + delta).slice(combined - REPEAT_WINDOW_CHARS)
-          : state.tail + delta;
+      state.tail += delta;
       state.charsSinceCheck += delta.length;
 
       if (state.charsSinceCheck >= REPEAT_CHECK_INTERVAL_CHARS && state.tail.length >= REPEAT_MIN_SPAN_CHARS) {
         state.charsSinceCheck = 0;
+        if (state.tail.length > REPEAT_WINDOW_CHARS) {
+          state.tail = state.tail.slice(state.tail.length - REPEAT_WINDOW_CHARS);
+        }
         const match = detectRepetitionLoop(state.tail);
         if (match) {
           return {
