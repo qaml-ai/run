@@ -352,3 +352,34 @@ it("reads nothing while the tab is hidden, and catches up when it's shown", asyn
   expect(fetch).toHaveBeenCalledTimes(2);
   hidden.mockRestore();
 });
+
+it("skips redundant notifications on unchanged head polls and still clears head errors on recovery", async () => {
+  const stable = [agent(0), agent(1)];
+  const fetch = stubFetch(() => json({ agents: stable }));
+  let renders = 0;
+  const { result } = renderHook(() => {
+    renders++;
+    return useAgentIndex({ pollMs: 10_000 });
+  });
+  await settle();
+  const settledRenders = renders;
+  const firstAgentsRef = result.current.agents;
+
+  await advance(30_000);
+  expect(fetch).toHaveBeenCalledTimes(4);
+  expect(renders).toBe(settledRenders);
+  expect(result.current.agents).toBe(firstAgentsRef);
+
+  fetch.mockImplementationOnce(() => json({ agents: [agent(2), ...stable] }));
+  await advance(10_000);
+  expect(renders).toBe(settledRenders + 1);
+  expect(result.current.agents?.map(row => row.id)).toEqual(["agt_0000", "agt_0001", "agt_0002"]);
+
+  fetch.mockImplementationOnce(unavailable);
+  await advance(10_000);
+  expect(result.current.error).toBeDefined();
+
+  fetch.mockImplementationOnce(() => json({ agents: [agent(2), ...stable] }));
+  await advance(10_000);
+  expect(result.current.error).toBeUndefined();
+});

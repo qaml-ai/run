@@ -205,4 +205,53 @@ describe("each finished reply's cost and run (O11)", () => {
     expect(container.querySelector("[data-run-line]")).toBeNull();
     expect(screen.queryByRole("link", { name: "Open run" })).toBeNull();
   });
+
+  it("does not re-evaluate past tool call arguments while typing or streaming SSE deltas", async () => {
+    let push: (event: object) => void = () => {};
+    const encoder = new TextEncoder();
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path === `${agentApi}/runs`) return json({ cursor: 1, activeRunId: null, runs: [run("run_1")] });
+      if (path === `${agentApi}/history?before=latest&limit=200`) {
+        return json({
+          messages: [
+            message(1, "run_1", "user", { text: "Check rules" }),
+            message(2, "run_1", "assistant", { text: "", toolCalls: [{ id: "tc_1", name: "read_file", args: { path: "rules.json" } }] }),
+            message(3, "run_1", "tool", { toolCallId: "tc_1", text: "{}" }),
+            message(4, "run_1", "assistant", { text: "Checked." }),
+          ],
+          compaction: null,
+        });
+      }
+      if (path === `${agentApi}/inputs`) return json({ runs: [] });
+      if (path.startsWith(`${agentApi}/events?`)) {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(": connected\n\n"));
+            push = event => controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+          },
+        }), { headers: { "Content-Type": "text/event-stream" } });
+      }
+      return json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<ConsoleAgentChat agentId="agt_1" repoId={null} branch="refs/heads/main" />);
+    await screen.findByText("read_file");
+    await waitFor(() => expect(fetchMock.mock.calls.some(([p]) => String(p).startsWith(`${agentApi}/events?`))).toBe(true));
+
+    const textbox = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+    const stringify = vi.spyOn(JSON, "stringify");
+    for (const draft of ["h", "he", "hel", "hell", "hello"]) {
+      fireEvent.change(textbox, { target: { value: draft } });
+    }
+    push({ seq: 2, runId: "run_live", type: "run_started", data: {}, createdAt: 1 });
+    for (const delta of ["w", "o", "r", "l", "d"]) {
+      push({ seq: 3, runId: "run_live", type: "text_delta", data: { delta }, createdAt: 2 });
+    }
+
+    expect(await screen.findByText("world")).toBeTruthy();
+    expect(textbox.value).toBe("hello");
+    expect(stringify.mock.calls.filter(([arg]) => (arg as { path?: string } | undefined)?.path === "rules.json")).toHaveLength(0);
+    stringify.mockRestore();
+  });
 });
