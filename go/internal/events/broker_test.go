@@ -13,19 +13,13 @@ import (
 	"github.com/qaml-ai/run/go/internal/events"
 	"github.com/qaml-ai/run/go/internal/model"
 	"github.com/qaml-ai/run/go/internal/store"
-	"github.com/qaml-ai/run/go/internal/store/sqlite"
+	"github.com/qaml-ai/run/go/internal/store/s3store"
 )
 
 func TestSSEReplayLiveMergeDedupeAndTerminalClose(t *testing.T) {
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := s3store.New(store.NewMemObjectStore())
 	defer st.Close()
 	ctx := context.Background()
-	if err := st.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
 
 	now := time.Now().UnixMilli()
 	minted := crypto.MintTenantAPIKey("ten_sse")
