@@ -15,6 +15,7 @@
  * Alerts go where the canary's go (`sendOpsAlert`, `OPS_ABUSE_ALERT_TENANT_ID`). Setup: `v2/docs/MONITORING.md`.
  */
 import { getTenantStub } from "./tenant-rpc.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME } from "./tenant/shared.ts";
 import { extractApiError, type Env } from "./types.ts";
 
 export const FUNDING_BLOCK_CODES = new Set(["monthly_cap_exceeded", "insufficient_credits"]);
@@ -308,7 +309,7 @@ export async function withFundingReport<T>(env: Env, report: FundingBlockedRepor
 /** The tenants the monitor watches: configured first-party tenants and registered operator tenants. */
 export async function operatorTenantIds(env: Env): Promise<string[]> {
   const ids = new Set(configuredFirstPartyTenantIds(env));
-  const registered = await getTenantStub(env, "__console_accounts__").listOpsTenants().catch((error: unknown) => {
+  const registered = await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants().catch((error: unknown) => {
     console.error(JSON.stringify({ event: "funding_monitor_registry_failed", error: error instanceof Error ? error.message : String(error) }));
     return [];
   });
@@ -320,16 +321,15 @@ export async function operatorTenantIds(env: Env): Promise<string[]> {
 export async function runFundingMonitor(env: Env, now = Date.now()): Promise<FundingHeadroom[]> {
   if (!env.TENANT_DO) return [];
   const ids = await operatorTenantIds(env);
-  const out: FundingHeadroom[] = [];
-  for (const id of ids) {
+  const rows = await Promise.all(ids.map(async (id) => {
     try {
-      const h = await getTenantStub(env, id).checkFundingAlerts({ operator: true, now });
-      if (h) out.push(h);
+      return await getTenantStub(env, id).checkFundingAlerts({ operator: true, now });
     } catch (error) {
       console.error(JSON.stringify({ event: "funding_monitor_failed", tenantId: id, error: error instanceof Error ? error.message : String(error) }));
+      return null;
     }
-  }
-  return out;
+  }));
+  return rows.filter((r): r is FundingHeadroom => r !== null);
 }
 
 /** Headroom of every operator tenant without sending anything (deep health). */

@@ -479,25 +479,43 @@ export function analyticsSpikes(rows: Array<{ event?: unknown; code?: unknown; s
     }));
 }
 
-export async function checkAnalyticsAlerts(env: Env, scheduledTime: number, fetchImpl: typeof fetch = fetch): Promise<AlertSpike[]> {
+export type AnalyticsEngineQueryResult<T extends Record<string, unknown>> =
+  | { ok: true; rows: T[] }
+  | { ok: false; reason: "not_configured" | "http" | "failed"; status?: number; error?: unknown };
+
+export async function queryAnalyticsEngineSql<T extends Record<string, unknown>>(
+  env: Pick<Env, "CF_ANALYTICS_API_TOKEN" | "CF_ANALYTICS_ACCOUNT_ID">,
+  sql: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<AnalyticsEngineQueryResult<T>> {
   const token = env.CF_ANALYTICS_API_TOKEN?.trim();
-  if (!token) return [];
+  if (!token) return { ok: false, reason: "not_configured" };
   const account = env.CF_ANALYTICS_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID;
-  let rows: Array<Record<string, unknown>>;
   try {
     const res = await fetchImpl(`https://api.cloudflare.com/client/v4/accounts/${account}/analytics_engine/sql`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}` },
-      body: analyticsAlertSql(canaryTenantId(env.CANARY_TENANT_KEY)),
+      body: sql,
       signal: AbortSignal.timeout(20_000),
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    rows = ((await res.json()) as { data?: Array<Record<string, unknown>> }).data ?? [];
+    if (!res.ok) return { ok: false, reason: "http", status: res.status };
+    const rows = ((await res.json()) as { data?: T[] }).data ?? [];
+    return { ok: true, rows };
   } catch (error) {
-    console.error(JSON.stringify({ event: "analytics_alert_query_failed", error: error instanceof Error ? error.message : String(error) }));
+    return { ok: false, reason: "failed", error };
+  }
+}
+
+export async function checkAnalyticsAlerts(env: Env, scheduledTime: number, fetchImpl: typeof fetch = fetch): Promise<AlertSpike[]> {
+  const res = await queryAnalyticsEngineSql(env, analyticsAlertSql(canaryTenantId(env.CANARY_TENANT_KEY)), fetchImpl);
+  if (!res.ok) {
+    if (res.reason !== "not_configured") {
+      const err = res.reason === "http" ? new Error(`HTTP ${res.status}`) : res.error;
+      console.error(JSON.stringify({ event: "analytics_alert_query_failed", error: err instanceof Error ? err.message : String(err) }));
+    }
     return [];
   }
-  const spikes = analyticsSpikes(rows);
+  const spikes = analyticsSpikes(res.rows);
   if (spikes.length) {
     const tick = new Date(scheduledTime).toISOString().slice(0, 16);
     await sendOpsAlert(env, "ops.analytics_alert", `analytics:${tick}`, { tick, window: "15m", dataset: ANALYTICS_DATASET, spikes });
