@@ -253,13 +253,9 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err, "run_not_found", "Run not found")
 		return
 	}
-	s.Broker.Publish(ag.ID, model.AgentEventRecord{
-		Seq:       now, // Live wake notification; durable sequence already appended in CancelRun.
-		RunID:     &runID,
-		Type:      "run_cancelled",
-		Data:      map[string]any{"runId": runID},
-		CreatedAt: now,
-	})
+	if evs, _, gErr := s.Store.GetEvents(r.Context(), ag.ID, 0, false, runID, 200); gErr == nil && len(evs) > 0 {
+		s.Broker.Publish(ag.ID, evs[len(evs)-1])
+	}
 	s.Runner.Wake()
 	writeJSON(w, http.StatusOK, rec)
 }
@@ -288,14 +284,9 @@ func (s *Server) handleAbortRuns(w http.ResponseWriter, r *http.Request) {
 		cancelled = []string{}
 	}
 	for _, rid := range cancelled {
-		ridCopy := rid
-		s.Broker.Publish(ag.ID, model.AgentEventRecord{
-			Seq:       now,
-			RunID:     &ridCopy,
-			Type:      "run_cancelled",
-			Data:      map[string]any{"runId": ridCopy},
-			CreatedAt: now,
-		})
+		if evs, _, gErr := s.Store.GetEvents(r.Context(), ag.ID, 0, false, rid, 200); gErr == nil && len(evs) > 0 {
+			s.Broker.Publish(ag.ID, evs[len(evs)-1])
+		}
 	}
 	s.Runner.Wake()
 	writeJSON(w, http.StatusOK, map[string]any{"cancelled": cancelled})
@@ -454,13 +445,9 @@ func (s *Server) handleRespondInput(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err, "", "")
 		return
 	}
-	s.Broker.Publish(ag.ID, model.AgentEventRecord{
-		Seq:       now,
-		RunID:     &run.ID,
-		Type:      "input_resolved",
-		Data:      map[string]any{"id": inputID, "runId": run.ID},
-		CreatedAt: now,
-	})
+	if evs, _, gErr := s.Store.GetEvents(r.Context(), ag.ID, 0, false, run.ID, 200); gErr == nil && len(evs) > 0 {
+		s.Broker.Publish(ag.ID, evs[len(evs)-1])
+	}
 	s.Runner.Wake()
 
 	if body.Wait {

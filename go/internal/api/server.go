@@ -247,7 +247,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"service": "camelrun-go",
-		"driver":  s.Cfg.DBDriver,
+		"storage": s.Cfg.StoreBackend,
 	})
 }
 

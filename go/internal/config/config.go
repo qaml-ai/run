@@ -1,5 +1,5 @@
 // Package config loads runtime configuration from environment variables with
-// safe development defaults.
+// safe development defaults for pure S3-compatible object storage.
 package config
 
 import (
@@ -12,8 +12,17 @@ import (
 // Config holds the runtime configuration for camelrund.
 type Config struct {
 	ListenAddr         string
-	DBDriver           string // "sqlite" or "postgres"
-	DBDSN              string
+	StoreBackend       string // "mem", "fs", or "s3"
+	StoreFSRoot        string
+	BlobBackend        string // "mem", "fs", or "s3" (shares S3 credentials if s3)
+	BlobFSRoot         string
+	S3Endpoint         string
+	S3Bucket           string
+	S3Region           string
+	S3AccessKey        string
+	S3SecretKey        string
+	JournalBatchEvents int
+	JournalBatchMs     int
 	AdminSecret        string
 	VaultSecret        string
 	VaultSecretNext    string
@@ -25,13 +34,6 @@ type Config struct {
 	OpenAIAPIKey       string
 	OpenAIBaseURL      string
 	AnthropicAPIKey    string
-	BlobBackend        string // "mem", "fs", or "s3"
-	BlobFSRoot         string
-	S3Endpoint         string
-	S3Bucket           string
-	S3Region           string
-	S3AccessKey        string
-	S3SecretKey        string
 	WorkerEnabled      bool
 	WorkerID           string
 	LeaseTTL           time.Duration
@@ -45,20 +47,27 @@ type Config struct {
 // LoadFromEnv loads configuration from process environment variables.
 func LoadFromEnv() Config {
 	allowDevVault := envBool("ALLOW_DEV_VAULT_SECRET", true)
-	driver := strings.ToLower(strings.TrimSpace(envStr("CAMELRUN_DB_DRIVER", "sqlite")))
-	if driver == "" {
-		driver = "sqlite"
+	storeBackend := strings.ToLower(envStr("CAMELRUN_STORE_BACKEND", envStr("CAMELRUN_BLOB_BACKEND", "fs")))
+	switch storeBackend {
+	case "mem", "fs", "s3":
+	default:
+		storeBackend = "fs"
 	}
-	defaultDSN := "file:camelrun.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(ON)"
-	if driver == "postgres" {
-		defaultDSN = "postgres://postgres:postgres@127.0.0.1:5432/camelrun?sslmode=disable"
-	}
-	dsn := envStr("CAMELRUN_DB_DSN", envStr("DATABASE_URL", defaultDSN))
+	blobBackend := strings.ToLower(envStr("CAMELRUN_BLOB_BACKEND", storeBackend))
 
 	return Config{
 		ListenAddr:         envStr("CAMELRUN_LISTEN_ADDR", ":8080"),
-		DBDriver:           driver,
-		DBDSN:              dsn,
+		StoreBackend:       storeBackend,
+		StoreFSRoot:        envStr("CAMELRUN_STORE_FS_ROOT", "./camelrun-data"),
+		BlobBackend:        blobBackend,
+		BlobFSRoot:         envStr("CAMELRUN_BLOB_FS_ROOT", "./camelrun-blobs"),
+		S3Endpoint:         os.Getenv("CAMELRUN_S3_ENDPOINT"),
+		S3Bucket:           os.Getenv("CAMELRUN_S3_BUCKET"),
+		S3Region:           envStr("CAMELRUN_S3_REGION", "auto"),
+		S3AccessKey:        os.Getenv("CAMELRUN_S3_ACCESS_KEY"),
+		S3SecretKey:        os.Getenv("CAMELRUN_S3_SECRET_KEY"),
+		JournalBatchEvents: envInt("CAMELRUN_JOURNAL_BATCH_EVENTS", 32),
+		JournalBatchMs:     envInt("CAMELRUN_JOURNAL_BATCH_MS", 250),
 		AdminSecret:        os.Getenv("ADMIN_SECRET"),
 		VaultSecret:        os.Getenv("VAULT_SECRET"),
 		VaultSecretNext:    os.Getenv("VAULT_SECRET_NEXT"),
@@ -70,13 +79,6 @@ func LoadFromEnv() Config {
 		OpenAIAPIKey:       os.Getenv("OPENAI_API_KEY"),
 		OpenAIBaseURL:      envStr("OPENAI_BASE_URL", "https://api.openai.com/v1"),
 		AnthropicAPIKey:    os.Getenv("ANTHROPIC_API_KEY"),
-		BlobBackend:        strings.ToLower(envStr("CAMELRUN_BLOB_BACKEND", "mem")),
-		BlobFSRoot:         envStr("CAMELRUN_BLOB_FS_ROOT", "./camelrun-blobs"),
-		S3Endpoint:         os.Getenv("CAMELRUN_S3_ENDPOINT"),
-		S3Bucket:           os.Getenv("CAMELRUN_S3_BUCKET"),
-		S3Region:           envStr("CAMELRUN_S3_REGION", "auto"),
-		S3AccessKey:        os.Getenv("CAMELRUN_S3_ACCESS_KEY"),
-		S3SecretKey:        os.Getenv("CAMELRUN_S3_SECRET_KEY"),
 		WorkerEnabled:      envBool("CAMELRUN_WORKER_ENABLED", true),
 		WorkerID:           os.Getenv("CAMELRUN_WORKER_ID"),
 		LeaseTTL:           envDuration("CAMELRUN_LEASE_TTL", 15*time.Second),
@@ -91,6 +93,17 @@ func LoadFromEnv() Config {
 func envStr(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return n
 	}
 	return fallback
 }

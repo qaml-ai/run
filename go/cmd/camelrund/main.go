@@ -1,4 +1,5 @@
-// Command camelrund starts the Go camelRun API server and durable background worker.
+// Command camelrund starts the Go camelRun API server and durable background worker
+// backed purely by S3-compatible ObjectStore CAS (S3, R2, MinIO, FS, or Mem).
 package main
 
 import (
@@ -17,9 +18,19 @@ import (
 	"github.com/qaml-ai/run/go/internal/events"
 	"github.com/qaml-ai/run/go/internal/llm"
 	"github.com/qaml-ai/run/go/internal/store"
-	"github.com/qaml-ai/run/go/internal/store/postgres"
-	"github.com/qaml-ai/run/go/internal/store/sqlite"
+	"github.com/qaml-ai/run/go/internal/store/s3store"
 )
+
+func openObjectStore(backend, fsRoot string, cfg config.Config) (store.ObjectStore, error) {
+	switch backend {
+	case "s3":
+		return store.NewS3ObjectStore(cfg.S3Endpoint, cfg.S3Bucket, cfg.S3Region, cfg.S3AccessKey, cfg.S3SecretKey), nil
+	case "fs":
+		return store.NewFSObjectStore(fsRoot)
+	default:
+		return store.NewMemObjectStore(), nil
+	}
+}
 
 func main() {
 	cfg := config.LoadFromEnv()
@@ -31,39 +42,28 @@ func main() {
 		log.Fatalf("vault init: %v", err)
 	}
 
-	var st store.Store
-	switch cfg.DBDriver {
-	case "postgres", "postgresql":
-		pg, err := postgres.Open(ctx, cfg.DBDSN)
-		if err != nil {
-			log.Fatalf("open postgres: %v", err)
-		}
-		st = pg
-	default:
-		sq, err := sqlite.Open(cfg.DBDSN)
-		if err != nil {
-			log.Fatalf("open sqlite: %v", err)
-		}
-		st = sq
+	stateObjStore, err := openObjectStore(cfg.StoreBackend, cfg.StoreFSRoot, cfg)
+	if err != nil {
+		log.Fatalf("open state object store (%s): %v", cfg.StoreBackend, err)
 	}
+	st := s3store.New(stateObjStore, s3store.Options{
+		JournalBatchEvents: cfg.JournalBatchEvents,
+		JournalBatchMs:     cfg.JournalBatchMs,
+	})
 	defer st.Close()
 
 	if err := st.Migrate(ctx); err != nil {
-		log.Fatalf("migrate db: %v", err)
+		log.Fatalf("store init: %v", err)
 	}
 
 	var blobs store.ObjectStore
-	switch cfg.BlobBackend {
-	case "fs":
-		fs, err := store.NewFSObjectStore(cfg.BlobFSRoot)
+	if cfg.BlobBackend == cfg.StoreBackend && cfg.BlobFSRoot == cfg.StoreFSRoot {
+		blobs = stateObjStore
+	} else {
+		blobs, err = openObjectStore(cfg.BlobBackend, cfg.BlobFSRoot, cfg)
 		if err != nil {
-			log.Fatalf("open fs blob store: %v", err)
+			log.Fatalf("open blob store (%s): %v", cfg.BlobBackend, err)
 		}
-		blobs = fs
-	case "s3":
-		blobs = store.NewS3ObjectStore(cfg.S3Endpoint, cfg.S3Bucket, cfg.S3Region, cfg.S3AccessKey, cfg.S3SecretKey)
-	default:
-		blobs = store.NewMemObjectStore()
 	}
 
 	broker := events.NewBroker()
@@ -93,7 +93,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("camelrund listening on %s (driver=%s worker=%v)", cfg.ListenAddr, cfg.DBDriver, cfg.WorkerEnabled)
+		log.Printf("camelrund listening on %s (storage=%s worker=%v)", cfg.ListenAddr, cfg.StoreBackend, cfg.WorkerEnabled)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server: %v", err)
 		}
