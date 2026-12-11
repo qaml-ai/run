@@ -138,10 +138,6 @@ function renderVersion(v: core.CoreMemoryVersion): Json {
   };
 }
 
-export function memoryPath(raw: unknown, field = "path"): string {
-  return wrapSync(() => core.normalizeMemoryPath(raw, { field, requireLeadingSlash: true }).rel);
-}
-
 // ---- stores ----
 
 export async function getStore(ctx: MemCtx, id: string): Promise<Json> {
