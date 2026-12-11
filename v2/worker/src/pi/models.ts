@@ -105,7 +105,7 @@ import { assertMockModelAllowed, isProductionRuntime } from "../lib/runtime-env.
 import { readStoredPiImage } from "./image-storage.ts";
 import { createMockProvider } from "./mock-provider.ts";
 import { answerRoom } from "./output-headroom.ts";
-import { continuationReasoning, extractAssistantText, invalidTurn, isEmptyAtOutputLimit, withoutContinuedLengthStops } from "./length-guard.ts";
+import { answerAfterTools, continuationReasoning, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit, withoutContinuedLengthStops } from "./length-guard.ts";
 import { isRunawayOutputError, maxTurnOutputTokens, RunawayOutputGuard, runawayOutputError } from "./runaway-guard.ts";
 import { payloadHasTools, stripToolsForStructuredOutput } from "./structured-output.ts";
 
@@ -387,6 +387,12 @@ export function hasKnownModelPrice(rawModel: string, env?: Pick<Env, "DEFAULT_MO
 
 export const mergeCostSource = (a?: CostSource, b?: CostSource): CostSource | undefined => (!b ? a : !a || a === b ? b : "estimate");
 
+export interface PendingCost {
+  generationId: string | null;
+  /** A second lookup only when both the image attempt and its retry omitted cost. */
+  retryGenerationId?: string | null;
+}
+
 /**
  * The cost of one provider response on platform credits: agent turns and compaction (buildBillingUsageEvent),
  * `/v2/runs`, `/v2/decisions` and memory consolidation. OpenRouter's reported `usage.cost` wins when present; otherwise
@@ -398,8 +404,24 @@ export interface ResponseCost {
   costUsd: number;
   costSource?: CostSource;
   /** Set when the cost must be looked up afterwards: OpenRouter's generation id (null when the response had none). */
-  pending?: { generationId: string | null };
+  pending?: PendingCost;
   unknown?: true;
+}
+
+// MONEY: V2-L31. Capture the two receipts before merging token counts. The engine
+// receives one terminal message, even when both generations need a lookup.
+type RetriedUsage = Usage & { imageRetryCost?: ResponseCost };
+
+function combinedCost(first: ResponseCost, retry: ResponseCost): ResponseCost {
+  const pending = first.pending && retry.pending
+    ? { ...first.pending, retryGenerationId: retry.pending.generationId }
+    : first.pending ?? retry.pending;
+  const costSource = mergeCostSource(first.costSource, retry.costSource);
+  return {
+    costUsd: Number((first.costUsd + retry.costUsd).toFixed(8)),
+    ...(costSource ? { costSource } : {}),
+    ...(pending ? { pending } : {}),
+  };
 }
 
 export function responseCost(rawModel: string, message: AssistantMessage): ResponseCost {
@@ -408,6 +430,8 @@ export function responseCost(rawModel: string, message: AssistantMessage): Respo
   const cacheReadTokens = message.usage?.cacheRead ?? 0;
   const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
   const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
+  const retryCost = (message.usage as RetriedUsage | undefined)?.imageRetryCost;
+  if (retryCost) return retryCost;
   const reported = message.usage?.cost;
   if (message.provider === "mock") return { costUsd: Math.max(0, reported?.total ?? 0) };
   if (message.provider === "openrouter" && reported?.totalFromProvider === true && Number.isFinite(reported.total) && reported.total >= 0) {
@@ -1316,10 +1340,19 @@ export function wrapStreamsWithOverrides(
       let originRetries = 0;
       // MONEY: usage a refused attempt reported (an image the provider's filter rejected after reading the request)
       // rides on the response that ends the call, so the billing hook meters both attempts, once (#1441).
-      let carried: Usage | undefined;
+      let carried: AssistantMessage | undefined;
       const withCarried = (...messages: Array<AssistantMessage | undefined>) => {
         if (!carried) return;
-        for (const msg of new Set(messages)) if (msg) msg.usage = addUsage(msg.usage, carried);
+        for (const msg of new Set(messages)) {
+          if (!msg) continue;
+          const usage: RetriedUsage = addUsage(msg.usage, carried.usage);
+          if (model.provider === "openrouter") {
+            const id = `${model.provider}/${model.id}`;
+            usage.imageRetryCost = combinedCost(responseCost(id, carried), responseCost(id, msg));
+            usage.cost.total = usage.imageRetryCost.costUsd;
+          }
+          msg.usage = usage;
+        }
         carried = undefined;
       };
       let attemptModel = model;
@@ -1457,7 +1490,8 @@ export function wrapStreamsWithOverrides(
             }
             if (!failure) {
               finalMsg ??= await inner.result();
-              const detail = chatRefusal ? "Provider content_filter: the model refused the request." : invalidTurn(finalMsg);
+              const prior = isBlankStop(finalMsg) ? answerAfterTools(context.messages) : undefined;
+              const detail = chatRefusal ? "Provider content_filter: the model refused the request." : invalidTurn(finalMsg, prior);
               if (detail) {
                 // Fail before pi commits the answer or a successful retry quarantines images. Keep usage.
                 const content = finalMsg.content.filter((part) => part.type !== "toolCall");
@@ -1531,7 +1565,9 @@ export function wrapStreamsWithOverrides(
             if (willRetry) {
               retryReason = errMsg;
               held.length = 0;
-              if (hasReportedUsage(failure.error)) carried = addUsage(carried, failure.error.usage);
+              if (hasReportedUsage(failure.error) || (model.provider === "openrouter" && failure.error.responseId)) {
+                carried = failure.error;
+              }
               attempt++;
               continue;
             }
@@ -2181,7 +2217,7 @@ export interface MeteredResponse {
   costUsd: number;
   costSource?: CostSource;
   /** Read from OpenRouter afterwards: the caller owes it with owePendingModelCost (platform credits only). */
-  costPending?: { generationId: string | null };
+  costPending?: PendingCost;
   costUnknown?: true;
   message: AssistantMessage;
 }
@@ -2195,9 +2231,7 @@ export type PiModelStreamChunk =
    */
   | ({ type: "metered" } & MeteredResponse);
 
-/** `a` plus `b`, tokens and cost; `a` may be missing. */
-function addUsage(a: Usage | undefined, b: Usage): Usage {
-  if (!a) return JSON.parse(JSON.stringify(b)) as Usage;
+function addUsage(a: Usage, b: Usage): Usage {
   const totalFromProvider = a.cost.totalFromProvider === true && b.cost.totalFromProvider === true;
   return {
     ...a,
@@ -2367,39 +2401,4 @@ export async function* streamPiModel(
     yield { type: "tool_call", id: part.id, name: part.name, argumentsJson: JSON.stringify(args), args };
   }
   yield { type: "done", stopReason: finalMessage.stopReason, ...meteredResponse(ref, finalMessage) };
-}
-
-export async function completePiModel(
-  req: StreamPiModelRequest,
-): Promise<{
-  text: string;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  costUsd: number;
-  costSource?: CostSource;
-  costPending?: { generationId: string | null };
-  costUnknown?: true;
-  message: AssistantMessage;
-}> {
-  let doneChunk: Extract<PiModelStreamChunk, { type: "done" }> | null = null;
-  for await (const chunk of streamPiModel(req)) {
-    if (chunk.type === "done") {
-      doneChunk = chunk;
-    }
-  }
-  if (!doneChunk) {
-    throw new ApiError(502, "model_error", "Model stream ended without a terminal message");
-  }
-  return {
-    text: extractAssistantText(doneChunk.message),
-    inputTokens: doneChunk.inputTokens,
-    outputTokens: doneChunk.outputTokens,
-    cacheReadTokens: doneChunk.cacheReadTokens ?? 0,
-    costUsd: doneChunk.costUsd,
-    ...(doneChunk.costSource ? { costSource: doneChunk.costSource } : {}),
-    ...(doneChunk.costPending ? { costPending: doneChunk.costPending } : {}),
-    ...(doneChunk.costUnknown ? { costUnknown: true as const } : {}),
-    message: doneChunk.message,
-  };
 }

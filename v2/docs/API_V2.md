@@ -478,7 +478,9 @@ restart finishes on platform credentials if it started on them, even when the te
 next run uses that key). Usage the provider reports on a response it then fails (Azure's `content_filter`) is billed,
 in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's key the platform model charge is $0.
 
-An assistant turn that stops without visible text or a tool call fails with `model_error`. At the output limit,
+An assistant turn that stops without visible text or a tool call fails with `model_error` unless it follows
+a successful tool round. In that case the run keeps the answer given alongside the calls or completes with
+the tool actions alone. A progress update like “Checking history” cannot serve as the answer. At the output limit,
 an agent can continue twice before failing with `max_output_tokens`. A tool call cut off at that limit fails
 with `model_error` and is never executed. Stateless runs fail on the first empty limit stop.
 

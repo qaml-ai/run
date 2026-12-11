@@ -567,8 +567,11 @@ export async function assertVmComputeCredits(t: Engine, cfg: AgentConfig) {
  * outbox; TenantDO reads the exact cost afterwards, or alerts and pauses the model. Never billed at a guess.
  */
 export async function owePendingCost(t: Engine, cfg: AgentConfig, ev: BillingUsageEvent, key: string, actor?: string): Promise<void> {
-  await owe(t, {
-    refId: `cost:${cfg.id}:${key}`,
+  const ids = [ev.costPending?.generationId ?? null];
+  if (ev.costPending?.retryGenerationId !== undefined) ids.push(ev.costPending.retryGenerationId);
+  // Enqueue both debts before awaiting either delivery. The first keeps its existing idempotency key.
+  await Promise.all(ids.map((generationId, i) => owe(t, {
+    refId: `cost:${cfg.id}:${key}${i ? ":retry" : ""}`,
     tenantId: cfg.tenantId,
     kind: "pending_cost",
     input: {
@@ -578,12 +581,12 @@ export async function owePendingCost(t: Engine, cfg: AgentConfig, ev: BillingUsa
       outputTokens: 0,
       vmMs: 0,
       costUsd: 0,
-      generationId: ev.costPending?.generationId ?? null,
-      note: `Agent ${cfg.key} (${cfg.id}) ${ev.costPending?.generationId ? `generation ${ev.costPending.generationId}` : "unpriced response"}`,
+      generationId,
+      note: `Agent ${cfg.key} (${cfg.id}) ${generationId ? `generation ${generationId}` : "unpriced response"}`,
       agentId: cfg.id,
       ...(actor ? { actor } : {}),
     },
-  });
+  })));
 }
 
 export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Promise<void> {
@@ -593,7 +596,7 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
   const response = ev.responseIndex ? `:${ev.responseIndex}` : "";
   if (!tracker) {
     if (!ev.standaloneCompaction) return;
-    if (ev.inputTokens <= 0 && ev.outputTokens <= 0 && ev.costUsd <= 0) return;
+    if (ev.inputTokens <= 0 && ev.outputTokens <= 0 && ev.costUsd <= 0 && !ev.costPending) return;
     const cfg = t.host.getConfig();
     const { isByok } = ev.standaloneCompaction;
     const costUsd = isByok ? 0 : ev.costUsd;

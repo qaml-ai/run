@@ -22,6 +22,7 @@ import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { buildSessionEvents, type HistoryMessage, type Json } from "../worker/src/compat/anthropic/mapping.ts";
 import {
+  answerAfterTools,
   continuationReasoning,
   isEmptyAtOutputLimit,
   isLengthContinuationInput,
@@ -107,6 +108,26 @@ const answered = (): AssistantMessage => ({
   timestamp: 1,
 });
 const toolResult = (): Message => ({ role: "toolResult", toolCallId: "toolu_1", toolName: "bash", content: [{ type: "text", text: "a.txt" }], isError: false, timestamp: 2 });
+
+test("a quiet end_turn can only reuse an answer from a fully successful tool round", () => {
+  const call = answered();
+  const result = toolResult();
+  assert.equal(answerAfterTools([call, result]), "");
+  const part = { type: "text" as const, text: "The file is a.txt." };
+  call.content.unshift(part);
+  assert.equal(answerAfterTools([call, result]), part.text);
+  assert.equal(answerAfterTools([call, result, userText("new request")]), undefined);
+  assert.equal(answerAfterTools([call]), undefined);
+  assert.ok(result.role === "toolResult");
+  assert.equal(answerAfterTools([call, { ...result, isError: true }]), undefined);
+  assert.equal(answerAfterTools([call, { ...result, toolCallId: "other" }]), undefined);
+  call.content[0] = { ...part, text: "Checking history" };
+  assert.equal(answerAfterTools([call, result]), undefined);
+  call.content[0] = { ...part, textSignature: '{"v":1,"id":"msg","phase":"commentary"}' };
+  assert.equal(answerAfterTools([call, result]), undefined);
+  call.content.push({ ...part, text: "Running water", textSignature: '{"v":1,"id":"final","phase":"final_answer"}' });
+  assert.equal(answerAfterTools([call, result]), "Running water");
+});
 
 test("withoutContinuedLengthStops: a continued length stop is left out of the request, nothing else", () => {
   const cont = userText(lengthContinuationMessage(1, MAX_LENGTH_CONTINUATIONS), 4);

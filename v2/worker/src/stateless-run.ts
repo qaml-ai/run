@@ -8,7 +8,7 @@ import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model-ids.ts";
 import { addModelUsage, assertPlatformModelPriced, mergeCostSource, resolveTenantByokProvider, streamPiModel, wasReasoningRetried, owePendingModelCost, assertModelCostResolved } from "./pi/models.ts";
-import { extractAssistantText } from "./pi/length-guard.ts";
+import { answerAfterTools, extractAssistantText, isBlankStop } from "./pi/length-guard.ts";
 import { gradeAnswer } from "./pi/output-grader.ts";
 import { flattenMessagesForStructuredOutput, structuredOutputFinalizationMessage } from "./pi/structured-output.ts";
 import { logSettlementFailure, settleUsageNow } from "./settlement.ts";
@@ -268,7 +268,7 @@ export async function executeStatelessRun(
       }
 
       if (assistantMessage?.role === "assistant") {
-        finalText = extractAssistantText(assistantMessage);
+        finalText = isBlankStop(assistantMessage) ? answerAfterTools(messages) ?? "" : extractAssistantText(assistantMessage);
         messages.push(assistantMessage);
       }
 

@@ -46,15 +46,50 @@ function hasText(message: Turn): boolean {
   return message.content.some((part) => part.type === "text" && part.text.trim());
 }
 
+export const EMPTY_STOP_ERROR = "The model stopped without producing an answer or a tool call.";
+
 /** V2-L29. pi-durable runs tools only on toolUse with calls. Every other successful stop becomes an answer.
  * Never execute a possibly truncated call or mistake progress text alongside it for the final answer. */
-export function invalidTurn(message: Turn): string | undefined {
+export function invalidTurn(message: Turn, toolAnswer?: string): string | undefined {
   const calls = message.content.some((part) => part.type === "toolCall");
   if (message.stopReason === "toolUse") return calls ? undefined : "The model requested tool use without a tool call.";
   if (message.stopReason === "length" && calls) return "The model reached its output token limit during a tool call. The call was not executed.";
   if (message.stopReason !== "stop") return undefined;
   if (calls) return "The model stopped with a tool call but no tool-use finish reason. The call was not executed.";
-  if (!hasText(message)) return "The model stopped without producing an answer or a tool call.";
+  if (!hasText(message) && toolAnswer === undefined) return EMPTY_STOP_ERROR;
+}
+
+/** V2-L31. A provider may end quietly after a successful tool round. Only use that round's
+ * answer, never accumulated progress, another user input or a failed tool. An empty string
+ * means the tools themselves completed the work. Undefined means there is no usable result. */
+export function answerAfterTools(history: readonly Message[]): string | undefined {
+  const results = new Set<string>();
+  for (let i = history.length - 1; i >= 0; i--) {
+    const msg = history[i]!;
+    if (msg.role === "system") continue;
+    if (msg.role === "toolResult") {
+      if (msg.isError) return undefined;
+      results.add(msg.toolCallId);
+      continue;
+    }
+    if (msg.role !== "assistant" || msg.stopReason !== "toolUse") return undefined;
+    const calls = msg.content.filter((part) => part.type === "toolCall");
+    if (!calls.length || calls.some((call) => !results.has(call.id))) return undefined;
+    const blocks = msg.content.filter((part) => part.type === "text").filter((part) => part.text.trim());
+    if (!blocks.length) return "";
+    // Responses tags progress explicitly. Untagged providers can also send a short
+    // present-tense status before the call, e.g. "Checking history".
+    const final = blocks.filter((part) => part.textSignature?.includes('"phase":"final_answer"'));
+    if (final.length) return final.map((part) => part.text).join("");
+    if (blocks.some((part) => part.textSignature?.includes('"phase":"commentary"'))) return undefined;
+    const text = extractAssistantText(msg).trim();
+    if (/^(?:I(?:'|’)m |I am )?(?:checking|looking up|searching|fetching|reading|running|reviewing)\b[^.!?\n]*[.…]*$/i.test(text)) return undefined;
+    return text;
+  }
+}
+
+export function isBlankStop(message: Turn): boolean {
+  return message.stopReason === "stop" && !hasText(message) && !message.content.some((part) => part.type === "toolCall");
 }
 
 /** Only a length stop without calls or visible text can safely be discarded and continued. */

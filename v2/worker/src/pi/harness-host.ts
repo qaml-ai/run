@@ -17,7 +17,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { nextBoundary, type AlarmJobs } from "../lib/alarm-jobs.ts";
-import { extractAssistantText, invalidTurn, isEmptyAtOutputLimit } from "./length-guard.ts";
+import { answerAfterTools, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit } from "./length-guard.ts";
 
 const BG = BACKGROUND_CONTEXT;
 
@@ -494,12 +494,32 @@ export class PiHarnessHost {
     const answer = page.items[0]?.model?.[0];
     // Check the committed turn too, including submissions settled before a restart.
     if (answer?.role !== "assistant") return { operationId, status: "unanswered", reason: "missing_answer" };
-    const detail = invalidTurn(answer);
+    // Rebuild only the immediately preceding tool round, including after a restart. Do not
+    // append the earlier text to the transcript a second time or include past turns in the answer.
+    let prior: string | undefined;
+    if (isBlankStop(answer)) {
+      const history = [];
+      const query = { order: "descending" as const, maxEntryId: settled.answer };
+      let cursor;
+      scan: do {
+        const entries = await conversation.entries(query, 8, cursor, context);
+        for (const entry of entries.items) {
+          if (entry.id === settled.answer) continue;
+          const msg = entry.model?.[0];
+          if (!msg || msg.role === "system") continue;
+          history.push(msg);
+          if (msg.role !== "toolResult") break scan;
+        }
+        cursor = entries.next;
+      } while (cursor);
+      prior = answerAfterTools(history.reverse());
+    }
+    const detail = invalidTurn(answer, prior);
     if (detail) return { operationId, status: "unanswered", reason: "model_error", detail };
     return {
       operationId,
       status: "done",
-      text: extractAssistantText(answer),
+      text: prior ?? extractAssistantText(answer),
       ...(isEmptyAtOutputLimit(answer) ? { emptyAtOutputLimit: true as const } : {}),
     };
   }

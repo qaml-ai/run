@@ -67,7 +67,8 @@ import {
   parseDreamBranchEdits,
   parseDreamConflictResolutions,
 } from "../pi/dream-core.ts";
-import { completePiModel, getModelContextWindow } from "../pi/models.ts";
+import { EMPTY_STOP_ERROR, extractAssistantText } from "../pi/length-guard.ts";
+import { streamPiModel, getModelContextWindow, type MeteredResponse } from "../pi/models.ts";
 import { deliverDueSettlements, enqueueSettlement, settlementDueAt } from "../pi/settlement-outbox.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, extractApiError } from "../types.ts";
@@ -713,22 +714,23 @@ async function collectDreamLines(
   };
 }
 
+interface DreamCharge {
+  tenantId: string;
+  model: string;
+  agentId: string | null;
+  refId: string;
+  completion: MeteredResponse;
+  isByok: boolean;
+  note: string;
+}
+
 /**
  * Durably records a dream LLM call's usage into AgentDO's `settlements` outbox inside a SQLite transaction,
  * pre-arms the retry alarm, and attempts immediate delivery without swallowing errors.
  */
 async function settleDreamCallDurably(
   t: Agent,
-  opts: {
-    tenantId: string;
-    model: string;
-    agentId: string | null;
-    refId: string;
-    completion: Awaited<ReturnType<typeof completePiModel>>;
-    isByok: boolean;
-    note: string;
-    onInTx: () => void;
-  },
+  opts: DreamCharge & { onInTx: () => void },
 ): Promise<void> {
   const sql = t.ctx.storage.sql;
   const dreamCostUsd = opts.isByok ? 0 : opts.completion.costUsd;
@@ -801,7 +803,7 @@ async function settleDreamCallDurably(
 
 function accumulateDreamUsage(
   cur: DreamUsage,
-  completion: Awaited<ReturnType<typeof completePiModel>>,
+  completion: MeteredResponse,
   isByok: boolean,
 ): { nextUsage: DreamUsage; chunkUsageJson: string } {
   const cost = isByok ? 0 : completion.costUsd;
@@ -828,7 +830,7 @@ async function runAndSettleDreamModelCall(
   params: {
     dreamCtx: { env: Agent["env"]; tenantId: string; tenant: ReturnType<typeof getTenantStub> };
     spec: DreamJobSpec;
-    jobId: string;
+    row: DreamJobRow;
     refId: string;
     note: string;
     curUsage: DreamUsage;
@@ -837,12 +839,13 @@ async function runAndSettleDreamModelCall(
     onBilledInTx: (text: string, chunkUsageJson: string, nextUsage: DreamUsage) => void;
   },
 ): Promise<{ text: string; usage: DreamUsage } | null> {
-  const { dreamCtx, spec, jobId } = params;
+  const { dreamCtx, spec, row } = params;
+  const jobId = row.id;
   const funding = await checkDreamFunding(dreamCtx, spec.model, spec.keyScope);
   if (await isJobCancelled(t, spec.tenantId, jobId)) return null;
 
   const userContent = await params.buildUserContent();
-  const completion = await completePiModel({
+  const stream = streamPiModel({
     env: t.env,
     tenantId: spec.tenantId,
     agentId: spec.agentId ?? `dream:${jobId}`,
@@ -855,27 +858,45 @@ async function runAndSettleDreamModelCall(
     messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
   });
 
+  const charge = {
+    tenantId: spec.tenantId, model: spec.model, agentId: spec.agentId,
+    refId: params.refId, isByok: funding.isByok, note: params.note,
+  };
+  let completion: MeteredResponse | undefined;
+  try {
+    for await (const chunk of stream) {
+      if (chunk.type === "metered" || chunk.type === "done") completion = chunk;
+    }
+  } catch (err) {
+    if (!completion) throw err;
+    // MONEY: V2-L31. Commit the failed status and the debt together. Never checkpoint
+    // the failed response as a billed chunk that could be resumed and written to memory.
+    const failure = completion.message.errorMessage === EMPTY_STOP_ERROR
+      ? new ApiError(502, "dream_empty", "The model answered an empty consolidation. Nothing was written.")
+      : err;
+    await failDreamJob(t, row, failure, { ...charge, completion });
+    return null;
+  }
+  if (!completion) throw new ApiError(502, "model_error", "Model stream ended without a terminal message");
+  const text = extractAssistantText(completion.message);
   const { nextUsage, chunkUsageJson } = accumulateDreamUsage(params.curUsage, completion, funding.isByok);
   // MONEY: settle durably before committing or completing the step so crashes never double-bill.
   await settleDreamCallDurably(t, {
-    tenantId: spec.tenantId,
-    model: spec.model,
-    agentId: spec.agentId,
-    refId: params.refId,
-    completion,
-    isByok: funding.isByok,
-    note: params.note,
-    onInTx: () => params.onBilledInTx(completion.text, chunkUsageJson, nextUsage),
+    ...charge, completion,
+    onInTx: () => params.onBilledInTx(text, chunkUsageJson, nextUsage),
   });
 
   if (await isJobCancelled(t, spec.tenantId, jobId)) {
     await syncJobToTenant(t, spec.tenantId, jobId, { usage: nextUsage });
     return null;
   }
-  return { text: completion.text, usage: nextUsage };
+  return { text, usage: nextUsage };
 }
 
-async function failDreamJob(t: Agent, row: DreamJobRow, err: unknown): Promise<void> {
+async function failDreamJob(
+  t: Agent, row: DreamJobRow, err: unknown,
+  charge?: DreamCharge,
+): Promise<void> {
   const sql = t.ctx.storage.sql;
   const now = Date.now();
   const api = err instanceof ApiError ? err : null;
@@ -889,23 +910,32 @@ async function failDreamJob(t: Agent, row: DreamJobRow, err: unknown): Promise<v
   // Nothing merged on a failed job: every planned chunk remains unprocessed and no watermark advances.
   const unprocessedChunks = row.total_chunks + overflowCount;
   const remaining = unprocessedChunks > 0 || overflow.more;
-  sql.exec(
-    `UPDATE dream_jobs
-        SET status = 'failed',
-            phase = 'done',
-            remaining = ?1,
-            unprocessed_chunks = ?2,
-            stop_reason = NULL,
-            error_json = ?3,
-            updated_at = ?4,
-            ended_at = ?4
-      WHERE id = ?5`,
-    remaining ? 1 : 0,
-    unprocessedChunks,
-    JSON.stringify(errorInfo),
-    now,
-    row.id,
-  );
+  const usage = charge
+    ? accumulateDreamUsage(parseUsage(row.usage_json), charge.completion, charge.isByok).nextUsage
+    : undefined;
+  const markFailed = () => {
+    sql.exec(
+      `UPDATE dream_jobs
+          SET status = 'failed',
+              phase = 'done',
+              remaining = ?1,
+              unprocessed_chunks = ?2,
+              stop_reason = NULL,
+              error_json = ?3,
+              updated_at = ?4,
+              ended_at = ?4,
+              usage_json = COALESCE(?6, usage_json)
+        WHERE id = ?5`,
+      remaining ? 1 : 0,
+      unprocessedChunks,
+      JSON.stringify(errorInfo),
+      now,
+      row.id,
+      usage ? JSON.stringify(usage) : null,
+    );
+  };
+  if (charge) await settleDreamCallDurably(t, { ...charge, onInTx: markFailed });
+  else markFailed();
   // If an idle dream failed, respect the idle cooldown so periodic alarms do not tight-loop on retries.
   const spec = JSON.parse(row.spec_json) as DreamJobSpec;
   const localCfg = t.readConfigOrNull();
@@ -915,6 +945,7 @@ async function failDreamJob(t: Agent, row: DreamJobRow, err: unknown): Promise<v
   }
   await syncJobToTenant(t, row.tenant_id, row.id, {
     status: "failed",
+    ...(usage ? { usage } : {}),
     remaining,
     unprocessedChunks,
     stopReason: null,
@@ -1122,7 +1153,7 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
           const modelCall = await runAndSettleDreamModelCall(t, {
             dreamCtx,
             spec,
-            jobId,
+            row,
             refId: chunkRow.ref_id,
             note: `Dream ${jobId} chunk ${chunkIdx}`,
             curUsage: nextUsage,
@@ -1500,7 +1531,7 @@ export async function stepDreamJob(t: Agent, jobId: string): Promise<{ done: boo
           const modelCall = await runAndSettleDreamModelCall(t, {
             dreamCtx,
             spec,
-            jobId,
+            row,
             refId,
             note: `Dream ${jobId} conflict resolution ${attempt}`,
             curUsage: nextUsage,

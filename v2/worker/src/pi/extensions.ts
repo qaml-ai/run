@@ -113,7 +113,7 @@ import type {
 import { createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
-import { createProviderRequestHook, responseCost, wasReasoningRetried } from "./models.ts";
+import { createProviderRequestHook, responseCost, wasReasoningRetried, type PendingCost } from "./models.ts";
 import { concreteModelId } from "../model-ids.ts";
 import { assertDelegateAllowed, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
 import { DEFAULT_HUMAN_INPUT_TTL_MS } from "../lib/codemode-park-policy.ts";
@@ -1121,8 +1121,8 @@ export interface BillingUsageEvent {
   responseIndex?: number;
   /** The response was retried at reasoning "low" after a reasoning-off refusal (wasReasoningRetried). */
   reasoningRetried?: boolean;
-  /** The cost is read from OpenRouter afterwards (responseCost `pending`); `costUsd` is 0 until then. */
-  costPending?: { generationId: string | null };
+  /** The part of the cost still owed to OpenRouter, in addition to any reported cost. */
+  costPending?: PendingCost;
   /** The model has no price (responseCost `unknown`): fine on BYOK, an owed-unknown charge on platform credits. */
   costUnknown?: true;
 }
@@ -1394,7 +1394,8 @@ export function createCamelRunBillingExtension(
             const hasUsage =
               billingEvent.inputTokens > 0 ||
               billingEvent.outputTokens > 0 ||
-              billingEvent.costUsd > 0;
+              billingEvent.costUsd > 0 ||
+              billingEvent.costPending !== undefined;
             if (!hasUsage) return;
             if (typeof rt.commit === "function" && message.usage) {
               const u = message.usage;
