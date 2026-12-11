@@ -14,6 +14,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { CamelRun } from "../sdk/src/index.ts";
+import { calculateAgentTimeCostUsd } from "../worker/src/pi/models.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ADMIN = "pending-cost-admin-secret";
@@ -204,10 +205,12 @@ test("OpenRouter calls bill reported cost with costSource recorded and cron-warm
   const agent = await camel.agents.upsert("deepseek-reporter", { model: "openrouter/deepseek/deepseek-v4.1-flash", instructions: "Answer briefly." });
   const agentRun = await agent.run("case:reported-cost");
   assert.equal(agentRun.status, "completed", JSON.stringify(agentRun.error));
-  assert.equal(agentRun.usage?.costUsd, 0.59);
+  const agentTimeUsd = calculateAgentTimeCostUsd(agentRun.usage?.agentMs ?? 0);
+  assert.equal(Number((agentRun.usage!.costUsd - agentTimeUsd).toFixed(8)), 0.59, "model portion is OpenRouter's exact reported cost");
   assert.equal(agentRun.usage?.costSource, "openrouter");
   const agentRow = await waitFor("durable agent ledger", async () => (await ledger(orTenant.apiKey)).find((r) => r.refId === `run:${agentRun.id}`));
   assert.equal(agentRow.costSource, "openrouter");
+  assert.equal(Number((Math.abs(agentRow.amountUsd) - agentTimeUsd).toFixed(8)), 0.59, "ledger row equals reported model cost + agent time");
 });
 
 test("pending costs: read from OpenRouter afterwards, settled once, or unresolved and paused until an operator acts", async () => {
