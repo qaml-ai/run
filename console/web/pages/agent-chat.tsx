@@ -1,6 +1,7 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AlertTriangle, ArrowUp, Check, ChevronRight, Loader2, Paperclip, X } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
+import { CodeBlock } from "@/components/common";
 import { DocsLink, InfoTip } from "@/components/info-tip";
 import { PreciseMoney } from "@/components/money";
 import { RelativeTime } from "@/components/relative-time";
@@ -148,8 +149,8 @@ async function consumeSse(
   }
 }
 
-/** A name in a sentence: a channel, a tool, the user an actor names. */
-const Mono = ({ children }: { children: ReactNode }) => <span className="text-foreground font-mono text-xs break-all">{children}</span>;
+/** A name in a sentence: a channel, a tool, the user an actor names. Names break between words, never inside one. */
+const Mono = ({ children }: { children: ReactNode }) => <span className="text-foreground font-mono text-xs break-words">{children}</span>;
 
 /** Who is expected to reply, in one sentence (`replyFrom`). It never makes it the reader's job unless no one else is. */
 function whoReplies(from: ReplyFrom, { approval, channel, tool, form }: { approval: boolean; channel?: string; tool?: string; form: boolean }): ReactNode {
@@ -176,16 +177,31 @@ function whoReplies(from: ReplyFrom, { approval, channel, tool, form }: { approv
 /** Whitespace can change a command, and a comma can be part of an array item. Keep each argument intact. */
 const argumentText = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value, null, 2);
 
+/** Past this, a one-line string is laid out as code rather than in the line. */
+const INLINE_CHARS = 80;
+/** A short one-line string, a number, true/false or null reads in the line; anything else is code. */
+const inlineArgument = (value: unknown) =>
+  typeof value === "string" ? !value.includes("\n") && value.length <= INLINE_CHARS : value === null || typeof value !== "object";
+
+/**
+ * A tool's arguments, name by name. A long or multi-line string, an object or an array is a `CodeBlock`: laid out
+ * exactly as sent, scrolling sideways rather than wrapping, so a long command never seems to have a line break it
+ * doesn't have. A short value stays inline; only values break anywhere, names break between words.
+ */
 function ToolArgs({ args }: { args: unknown }) {
   if (!args || typeof args !== "object" || Array.isArray(args)) {
-    return <pre className="bg-muted max-h-40 overflow-auto border px-3 py-2 font-mono text-xs/5 break-words whitespace-pre-wrap">{argumentText(args)}</pre>;
+    return inlineArgument(args)
+      ? <p className="bg-muted border px-3 py-2 font-mono text-xs/5 wrap-anywhere whitespace-pre-wrap">{argumentText(args)}</p>
+      : <CodeBlock code={argumentText(args)} />;
   }
   return (
     <dl className="bg-muted grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border px-3 py-2 text-[13px]/5">
       {Object.entries(args).map(([name, value]) => (
         <Fragment key={name}>
-          <dt className="text-muted-foreground font-mono text-xs/5">{name}</dt>
-          <dd className="min-w-0 font-mono break-words whitespace-pre-wrap">{argumentText(value)}</dd>
+          <dt className="text-muted-foreground font-mono text-xs/5 break-words">{name}</dt>
+          {inlineArgument(value)
+            ? <dd className="min-w-0 font-mono wrap-anywhere whitespace-pre-wrap">{argumentText(value)}</dd>
+            : <dd className="min-w-0"><CodeBlock code={argumentText(value)} /></dd>}
         </Fragment>
       ))}
     </dl>
@@ -196,7 +212,7 @@ function ToolArgs({ args }: { args: unknown }) {
  * A run paused for a reply: what it asks, who is expected to reply (`replyFrom`: the person in a channel
  * conversation, a user the account's app named, that app, or anyone on the account), and until when. The reply
  * controls show where the console can reply: first when no one in particular was asked, behind "Reply here instead"
- * when the person in a channel conversation is the one expected, and not at all where only the account's app can (the
+ * ("Approve or deny here instead" for an approval) when the person in a channel conversation is the one expected, and not at all where only the account's app can (the
  * API refuses the console there).
  */
 function PendingInputCard({
@@ -331,7 +347,7 @@ function PendingInputCard({
         >
           <CollapsibleTrigger className="group/answer text-foreground focus-visible:ring-ring flex h-7 w-fit cursor-pointer items-center gap-1.5 text-[13px]/5 font-medium outline-none focus-visible:ring-2">
             <ChevronRight className="size-3.5 shrink-0 transition-transform duration-150 group-data-panel-open/answer:rotate-90 motion-reduce:transition-none" aria-hidden="true" />
-            Reply here instead
+            {approval ? "Approve or deny here instead" : "Reply here instead"}
           </CollapsibleTrigger>
           <CollapsibleContent>
             <div ref={opened} className="grid scroll-mb-10 gap-2 pt-2">

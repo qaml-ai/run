@@ -371,15 +371,31 @@ describe("pending inputs in Chat", () => {
     expect(screen.queryByRole("button", { name: "Reply here instead" })).toBeNull();
   });
 
-  it("preserves a multiline bash command, array boundaries and JSON values in their own cells", async () => {
+  it("lays out a multi-line or long string, an object and an array as code, and keeps short values inline", async () => {
     const command = "  echo  first\npwd\n";
-    const args = { command, list: ["a, b", 1, "1", null], count: 0, flag: false, empty: null };
+    const long = `curl -sS https://api.example.com/v1/reports/export?format=csv&from=2026-11-01&to=2026-11-30 -o report.csv`;
+    const args = { command, long, list: ["a, b", 1, "1", null], short: "  echo  hi", count: 0, flag: false, empty: null };
     renderChat([pendingRun("run_1", { tool: "bash", args }, { kind: "approval" })]);
     const values = await screen.findAllByRole("definition");
-    expect(screen.getAllByRole("term").map(term => term.textContent)).toEqual(Object.keys(args));
-    expect(values.map(value => value.textContent)).toEqual([command, JSON.stringify(args.list, null, 2), "0", "false", "null"]);
-    for (const value of values) {
-      expect([...value.classList]).toEqual(expect.arrayContaining(["font-mono", "whitespace-pre-wrap", "break-words"]));
+    const names = screen.getAllByRole("term");
+    expect(names.map(term => term.textContent)).toEqual(Object.keys(args));
+    // Names break between words, never inside one; only values may break anywhere.
+    for (const name of names) {
+      expect(name.classList.contains("break-words")).toBe(true);
+      expect(name.classList.contains("wrap-anywhere")).toBe(false);
+    }
+    expect(values.map(value => value.textContent)).toEqual([
+      command, long, JSON.stringify(args.list, null, 2), "  echo  hi", "0", "false", "null",
+    ]);
+    // Code keeps its exact lines and scrolls sideways: no soft wrap that reads as a line break.
+    for (const value of values.slice(0, 3)) {
+      const code = value.querySelector("[data-slot=code-block] pre");
+      expect(code).not.toBeNull();
+      expect(code!.className).not.toMatch(/whitespace-pre-wrap|break-/);
+    }
+    for (const value of values.slice(3)) {
+      expect(value.querySelector("[data-slot=code-block]")).toBeNull();
+      expect([...value.classList]).toEqual(expect.arrayContaining(["font-mono", "whitespace-pre-wrap", "wrap-anywhere"]));
     }
   });
 
@@ -403,11 +419,13 @@ describe("pending inputs in Chat", () => {
     const args = { source: { branch: "next" } };
     const channel = `support-${adapter}`;
     renderChat([pendingRun("run_1", { tool: "merge", args }, { actor: `channel:${adapter}:U123`, kind: "approval" })], channel);
-    const toggle = await screen.findByRole("button", { name: "Reply here instead" });
+    const toggle = await screen.findByRole("button", { name: "Approve or deny here instead" });
+    expect(screen.queryByRole("button", { name: "Reply here instead" })).toBeNull();
     expect(screen.getByText(/An approver in/).textContent).toContain(`An approver in ${channel} replies in ${platform}.`);
     expect(screen.getByText(channel).classList.contains("font-mono")).toBe(true);
     expect(screen.getByRole("term").textContent).toBe("source");
     expect(screen.getByRole("definition").textContent).toBe(JSON.stringify(args.source, null, 2));
+    expect(screen.getByRole("definition").querySelector("[data-slot=code-block]")).not.toBeNull();
     expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
     fireEvent.click(toggle);
     expect(await screen.findByRole("button", { name: "Approve" })).toBeTruthy();
