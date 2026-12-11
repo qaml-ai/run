@@ -6,6 +6,7 @@ import type { Env } from "../types.ts";
 
 export type CompatTenant<Put = unknown> = {
   compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null>;
+  compatGetMany?(namespace: string, ids: string[]): Promise<Array<Record<string, unknown> | null>>;
   compatPut(namespace: string, id: string, doc: Record<string, unknown>, parent?: string | null, opts?: { ifAbsent?: boolean; createdAt?: number }): Promise<Put>;
   compatDelete(namespace: string, id: string): Promise<boolean>;
 };

@@ -196,6 +196,16 @@ export async function resolveMultiagent(
   const resolveList = async (entries: Json[], inline: boolean, where: string): Promise<Json[]> => {
     const names = new Set<string>();
     const resolved: Json[] = [];
+    const prefetched = await Promise.all(
+      entries.map(async (e): Promise<{ ok: true; found: Json | null } | { ok: false; err: unknown } | null> => {
+        if (e.type === "self" || (agent.id && e.id === agent.id)) return null;
+        try {
+          return { ok: true, found: await lookup(e.id as string, e.version as number | undefined) };
+        } catch (err) {
+          return { ok: false, err };
+        }
+      }),
+    );
     for (const [i, e] of entries.entries()) {
       if (e.type === "self") {
         if (names.has(String(agent.name))) throw invalid(`${where}[${i}]: agent names must be unique across the roster ('${String(agent.name)}', the coordinator's name, is listed for {type: "self"})`);
@@ -204,7 +214,9 @@ export async function resolveMultiagent(
         continue;
       }
       if (agent.id && e.id === agent.id) throw invalid(`${where}[${i}]: list the agent itself as {type: "self"}`);
-      const found = await lookup(e.id as string, e.version as number | undefined);
+      const item = prefetched[i]!;
+      if (!item.ok) throw item.err;
+      const found = item.found;
       if (!found) throw invalid(`${where}[${i}]: agent '${String(e.id)}'${e.version ? ` version ${String(e.version)}` : ""} not found`);
       if (found.multiagent) {
         throw invalid(`${where}[${i}]: agent '${String(e.id)}' has its own multiagent configuration; only one level of delegation is allowed`);

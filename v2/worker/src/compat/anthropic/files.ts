@@ -180,25 +180,38 @@ export async function publishSessionOutputs(
       `The session has ${files.length} files in /mnt/session/outputs/; at most ${MAX_SESSION_OUTPUTS} can be published`,
     );
   }
-  for (const entry of files) {
-    const id = await outputFileId(sessionId, entry.path, entry.hash);
-    if (await tenant.compatGet(NS_FILE_DELETED, id)) continue;
+  if (files.length === 0) return;
+  const ids = await Promise.all(files.map((entry) => outputFileId(sessionId, entry.path, entry.hash)));
+  const deleted =
+    typeof tenant.compatGetMany === "function"
+      ? await tenant.compatGetMany(NS_FILE_DELETED, ids)
+      : await Promise.all(ids.map((id) => tenant.compatGet(NS_FILE_DELETED, id)));
+  const toPut: Array<{ id: string; doc: FileDoc }> = [];
+  for (let i = 0; i < files.length; i++) {
+    if (deleted[i]) continue;
+    const entry = files[i]!;
+    const id = ids[i]!;
     const filename = entry.path.slice(entry.path.lastIndexOf("/") + 1);
-    const doc: FileDoc = {
-      file: {
-        id,
-        type: "file",
-        created_at: new Date().toISOString(),
-        downloadable: true,
-        expires_at: null,
-        filename,
-        mime_type: mimeFor(filename),
-        scope: { id: sessionId, type: "session" },
-        size_bytes: entry.size,
+    toPut.push({
+      id,
+      doc: {
+        file: {
+          id,
+          type: "file",
+          created_at: new Date().toISOString(),
+          downloadable: true,
+          expires_at: null,
+          filename,
+          mime_type: mimeFor(filename),
+          scope: { id: sessionId, type: "session" },
+          size_bytes: entry.size,
+        },
+        output: { lineage: repo.lineage, commit: listed.commit, path: entry.path, hash: entry.hash },
       },
-      output: { lineage: repo.lineage, commit: listed.commit, path: entry.path, hash: entry.hash },
-    };
-    await tenant.compatPut(NS_FILE, id, doc, sessionId, { ifAbsent: true });
+    });
+  }
+  for (let i = 0; i < toPut.length; i += 16) {
+    await Promise.all(toPut.slice(i, i + 16).map((item) => tenant.compatPut(NS_FILE, item.id, item.doc, sessionId, { ifAbsent: true })));
   }
 }
 

@@ -141,6 +141,22 @@ export async function loadFile(tenant: Tenant, id: string): Promise<OpenAIFileDo
   return doc;
 }
 
+/** Loads several files in one batched read, omitting absent or expired entries. */
+export async function loadFiles(tenant: Tenant, ids: string[]): Promise<Map<string, OpenAIFileDoc>> {
+  const unique = [...new Set(ids.filter((id) => FILE_ID_RE.test(id)))];
+  const out = new Map<string, OpenAIFileDoc>();
+  if (unique.length === 0) return out;
+  const docs =
+    typeof tenant.compatGetMany === "function"
+      ? await tenant.compatGetMany(NS_FILE, unique)
+      : await Promise.all(unique.map((id) => tenant.compatGet(NS_FILE, id)));
+  for (let i = 0; i < unique.length; i++) {
+    const doc = docs[i] as OpenAIFileDoc | null;
+    if (doc && !isExpired(doc.file)) out.set(unique[i]!, doc);
+  }
+  return out;
+}
+
 /** A file's bytes. `param` names where the id came from, for the 404. */
 export async function readFileBytes(env: Env, tenant: Tenant, tenantId: string, id: string, param?: string): Promise<{ doc: OpenAIFileDoc; bytes: Uint8Array }> {
   let doc: OpenAIFileDoc;
