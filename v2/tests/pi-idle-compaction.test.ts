@@ -1120,6 +1120,13 @@ export default {
       turn3Calls[0]!.totalChars < turn2Chars * 0.5,
       `Expected Turn 3 input (${turn3Calls[0]!.totalChars}) < 50% of Turn 2 (${turn2Chars})`,
     );
+
+    // Turn 3 can cross minTokens again. Stop this agent's alarm before the next test counts shared LLM calls.
+    const stopped = await api("/v2/agents/idle-alarm-trigger", {
+      method: "PUT",
+      body: JSON.stringify({ model: "openai/gpt-idle-test", compactOnIdle: null }),
+    });
+    assert.equal(stopped.status, 200);
   });
 
   // =========================================================================

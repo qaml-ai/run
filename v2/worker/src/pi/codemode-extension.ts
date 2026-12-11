@@ -559,11 +559,8 @@ export function gateCodemodeSection<T extends PromptSection>(section: T, extract
       );
       const rendered = await section.render({ ...input, agent: { ...input.agent, extensions } }, context);
       if (!extraction) return rendered;
-      return [
-        rendered,
-        'Use await camelrun.extract({state: "Invoice INV-2291", fields: {invoice: {type: "text"}}}) for typed values (Clairic). Read answers.invoice.value. For classification or scoring use Clef/Jev decisions when available.',
-        'Optional images (PNG/JPEG/WebP) and documents (PDF) take embedded base64 data URLs. State is optional with media. Model defaults to cloudflare/clairic or choose cloudflare/clairic-flash. Uses platform credits.',
-      ].filter(Boolean).join("\n\n");
+      const hint = 'Clairic extracts typed values from text, images or PDFs (platform credits): await camelrun.extract({state, fields: {id: {type: "text"}}}). Use Clef/Jev for classification or scoring.';
+      return [rendered, hint].filter(Boolean).join("\n\n");
     },
   };
 }
