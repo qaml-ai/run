@@ -62,8 +62,10 @@ export function readWatchableRuns(sql: SqlStorage, parked: boolean, parkedUntil:
       : "";
     return `(SELECT json_array(id, status, started_at) FROM runs WHERE status = '${status}' AND batched_into IS NULL ${admissionFilter} ${notParked} ORDER BY started_at LIMIT 1)`;
   };
-  const row = sql.exec<{ running: string | null; waiting: string | null; queued: string | null }>(
-    `SELECT ${oldest("running")} AS running, ${oldest("input_required")} AS waiting, ${oldest("queued")} AS queued`,
+  const row = sql.exec<{ running: string | null; waiting: number; queued: string | null }>(
+    `SELECT ${oldest("running")} AS running,
+            EXISTS (SELECT 1 FROM runs WHERE status = 'input_required' AND batched_into IS NULL ${notParked}) AS waiting,
+            ${oldest("queued")} AS queued`,
     ...(parked ? [parkedUntil] : []),
   ).one();
   const run = (json: string | null) => {
@@ -71,5 +73,5 @@ export function readWatchableRuns(sql: SqlStorage, parked: boolean, parkedUntil:
     const [id, status, started_at] = JSON.parse(json) as [string, string, number];
     return [{ id, status, started_at }];
   };
-  return row.waiting !== null ? run(row.running) : [...run(row.running), ...run(row.queued)];
+  return Number(row.waiting) === 1 ? run(row.running) : [...run(row.running), ...run(row.queued)];
 }

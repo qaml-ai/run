@@ -43,7 +43,8 @@ export async function createSchedule(t: Agent, body: {
   }): Promise<ScheduleRecord> {
   assertNotDeleting(t);
   t.ensureSql();
-  if (!body.prompt?.trim()) {
+  const prompt = body.prompt?.trim();
+  if (!prompt) {
     throw new ApiError(400, "invalid_request", "`prompt` is required for schedule");
   }
   const intervalSeconds =
@@ -95,7 +96,7 @@ export async function createSchedule(t: Agent, body: {
     intervalSeconds,
     cronExpr,
     timeZone ?? null,
-    body.prompt.trim(),
+    prompt,
     nextDueAt,
     enabled ? 1 : 0,
   );
@@ -105,7 +106,7 @@ export async function createSchedule(t: Agent, body: {
     intervalSeconds,
     cronExpr,
     ...(timeZone ? { timeZone } : {}),
-    prompt: body.prompt.trim(),
+    prompt,
     nextDueAt,
     enabled,
   };

@@ -70,22 +70,48 @@ export async function getOpsRunsOverview(t: Agent, limit = 20): Promise<{
   for (const row of sql.exec<{ status: string; n: number }>("SELECT status, COUNT(*) AS n FROM runs GROUP BY status")) {
     counts[row.status] = Number(row.n);
   }
-  const ids = sql
-    .exec<{ id: string }>("SELECT id FROM runs ORDER BY started_at DESC, rowid DESC LIMIT ?1", Math.max(1, Math.min(100, Math.floor(limit))))
+  const rows = sql
+    .exec<{
+      id: string;
+      status: string;
+      started_at: number;
+      ended_at: number | null;
+      batched_into: string | null;
+      error_json: string | null;
+      tool_calls_json: string;
+      files_changed_count: number;
+      usage_json: string;
+    }>(
+      `SELECT id, status, started_at, ended_at, batched_into, error_json, tool_calls_json,
+              json_array_length(files_changed_json) AS files_changed_count, usage_json
+         FROM runs ORDER BY started_at DESC, rowid DESC LIMIT ?1`,
+      Math.max(1, Math.min(100, Math.floor(limit))),
+    )
     .toArray();
-  const recent = ids.map(({ id }) => {
-    const run = materializeRunRecord(t, id);
+  const recent = rows.map((row) => {
+    const liveOverlay =
+      row.status === "running" || row.status === "input_required"
+        ? t.piEngine?.getActiveRunOverlay(row.id) ?? null
+        : null;
+    const rawError = row.error_json ? (JSON.parse(row.error_json) as { code: string; providerError?: string }) : null;
+    const toolCalls = liveOverlay
+      ? liveOverlay.toolCalls
+      : (JSON.parse(row.tool_calls_json) as Array<{ ok?: boolean }>);
+    let toolErrors = 0;
+    for (const call of toolCalls) {
+      if (!call.ok) toolErrors++;
+    }
     return {
-      id: run.id,
-      status: run.status,
-      startedAt: run.startedAt,
-      endedAt: run.endedAt ?? null,
-      batchedInto: run.batchedInto,
-      error: run.error ? { code: run.error.code, ...(run.error.providerError ? { providerError: run.error.providerError } : {}) } : null,
-      toolCalls: run.toolCalls.length,
-      toolErrors: run.toolCalls.filter((call) => !call.ok).length,
-      filesChanged: run.filesChanged.length,
-      costUsd: run.usage.costUsd,
+      id: row.id,
+      status: row.status,
+      startedAt: row.started_at,
+      endedAt: row.ended_at,
+      batchedInto: row.batched_into,
+      error: rawError ? { code: rawError.code, ...(rawError.providerError ? { providerError: rawError.providerError } : {}) } : null,
+      toolCalls: toolCalls.length,
+      toolErrors,
+      filesChanged: liveOverlay ? liveOverlay.filesChanged.length : Number(row.files_changed_count ?? 0),
+      costUsd: liveOverlay ? liveOverlay.usage.costUsd : (JSON.parse(row.usage_json) as { costUsd: number }).costUsd,
     };
   });
   return { tenantId: cfg.tenantId, counts, recent };
@@ -144,26 +170,27 @@ export async function getOpsHealthStats(t: Agent, opts: { since: number; sequenc
     entry.failed += Number(row.failed);
     tools[name] = entry;
   }
-  const after = sql.exec<{ runs: number; failed: number }>(
-    `SELECT COUNT(*) AS runs, COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed FROM runs
-       WHERE batched_into IS NULL AND started_at >= ?1 AND status IN ('completed', 'failed', 'cancelled')
-         AND json_array_length(tool_calls_json) > 0 AND NOT json_extract(tool_calls_json, '$[#-1].ok')`, since,
-  ).one();
-  const totals = sql.exec<{ cost: number | null; first_at: number | null; last_at: number | null }>(
-    `SELECT SUM(COALESCE(json_extract(usage_json, '$.costUsd'), 0)) AS cost, MIN(started_at) AS first_at,
-              MAX(COALESCE(ended_at, started_at)) AS last_at
+  const afterCond = `status IN ('completed', 'failed', 'cancelled') AND json_array_length(tool_calls_json) > 0 AND NOT json_extract(tool_calls_json, '$[#-1].ok')`;
+  const totals = sql.exec<{ cost: number | null; last_at: number | null; after_runs: number; after_failed: number }>(
+    `SELECT SUM(COALESCE(json_extract(usage_json, '$.costUsd'), 0)) AS cost,
+              MAX(COALESCE(ended_at, started_at)) AS last_at,
+              COALESCE(SUM(CASE WHEN ${afterCond} THEN 1 ELSE 0 END), 0) AS after_runs,
+              COALESCE(SUM(CASE WHEN status = 'failed' AND ${afterCond} THEN 1 ELSE 0 END), 0) AS after_failed
        FROM runs WHERE batched_into IS NULL AND started_at >= ?1`, since,
   ).one();
-  const firstEver = sql.exec<{ first_at: number | null }>("SELECT MIN(started_at) AS first_at FROM runs WHERE batched_into IS NULL").one();
-  const activeDays = sql.exec<{ day: string }>(
-    `SELECT DISTINCT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch') AS day FROM runs
-       WHERE batched_into IS NULL AND started_at >= ?1 ORDER BY day LIMIT 400`, since,
-  ).toArray().map((row) => row.day);
+  const allTime = sql.exec<{ first_at: number | null; ever_completed: number }>(
+    `SELECT (SELECT MIN(started_at) FROM runs WHERE batched_into IS NULL) AS first_at,
+              EXISTS (SELECT 1 FROM runs WHERE batched_into IS NULL AND status = 'completed') AS ever_completed`,
+  ).one();
+  const activeDays: string[] = [];
   const runsByDay: Record<string, number> = {};
   for (const row of sql.exec<{ day: string; n: number }>(
     `SELECT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch') AS day, COUNT(*) AS n FROM runs
        WHERE batched_into IS NULL AND started_at >= ?1 GROUP BY day ORDER BY day LIMIT 400`, since,
-  )) runsByDay[row.day] = Number(row.n);
+  )) {
+    activeDays.push(row.day);
+    runsByDay[row.day] = Number(row.n);
+  }
   const models: Record<string, { runs: number; failed: number; costUsd: number }> = {};
   const agentModel = !requestsDefaultModel(cfg.model) ? cfg.model : null;
   for (const row of sql.exec<{ model: string | null; runs: number; failed: number; cost: number | null }>(
@@ -179,9 +206,6 @@ export async function getOpsHealthStats(t: Agent, opts: { since: number; sequenc
     entry.costUsd += Number(row.cost ?? 0);
     models[name] = entry;
   }
-  const everCompleted = sql.exec<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM (SELECT 1 FROM runs WHERE batched_into IS NULL AND status = 'completed' LIMIT 1)",
-  ).one().n > 0;
   const sequence = (order: "ASC" | "DESC", from: number) => sql.exec<{ id: string; started_at: number; status: string; code: string | null; last_tool_failed: number }>(
     `SELECT id, started_at, status, json_extract(error_json, '$.code') AS code,
               CASE WHEN json_array_length(tool_calls_json) > 0 AND NOT json_extract(tool_calls_json, '$[#-1].ok') THEN 1 ELSE 0 END AS last_tool_failed
@@ -194,13 +218,13 @@ export async function getOpsHealthStats(t: Agent, opts: { since: number; sequenc
     byStatus,
     failedByCode,
     tools,
-    endedAfterToolFailure: { runs: Number(after.runs), failed: Number(after.failed) },
+    endedAfterToolFailure: { runs: Number(totals.after_runs), failed: Number(totals.after_failed) },
     costUsd: Number(totals.cost ?? 0),
     activeDays,
     runsByDay,
     models,
-    everCompleted,
-    firstRunAt: firstEver.first_at === null ? null : Number(firstEver.first_at),
+    everCompleted: Number(allTime.ever_completed) === 1,
+    firstRunAt: allTime.first_at === null ? null : Number(allTime.first_at),
     lastRunAt: totals.last_at === null ? null : Number(totals.last_at),
     first: sequence("ASC", 0),
     recent: sequence("DESC", since).reverse(),

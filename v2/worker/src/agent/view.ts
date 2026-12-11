@@ -5,7 +5,7 @@ import type { AgentDO } from "../agent-do.ts";
 import { sandboxEnvironmentStatus } from "../camelfs/environments.ts";
 import { redactAgentConfigFields } from "../lib/redact.ts";
 import { sandboxBuildSpec } from "../lib/sandbox-env.ts";
-import { effectiveVmSize } from "../lib/vm-size.ts";
+import { formatAgentSandboxView } from "./config-upsert.ts";
 import type { Env, RpcStub } from "../types.ts";
 
 export interface ReadAgentViewOptions {
@@ -40,12 +40,7 @@ export async function readAgentView(
       model: followsDefault ? "camelrun/default" : state.model,
       // The environment and the instance type the agent's VMs start at (the default when it names none), plus the idle
       // window and prewarm mode when explicitly set (lib/vm-idle.ts, lib/vm-prewarm.ts).
-      sandbox: {
-        ...(state.sandbox ?? {}),
-        instanceType: effectiveVmSize(instanceType, env),
-        ...(vmIdleTimeoutS ? { idleTimeoutSeconds: vmIdleTimeoutS } : {}),
-        ...(vmPrewarm ? { prewarm: vmPrewarm } : {}),
-      },
+      sandbox: formatAgentSandboxView({ sandbox: state.sandbox, instanceType, vmIdleTimeoutS, vmPrewarm }, env),
       ...(sandboxStatus ? { sandboxStatus } : {}),
     }),
     ...operatorView,

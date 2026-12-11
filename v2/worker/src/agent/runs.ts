@@ -36,46 +36,58 @@ import { normalizeTaskNotify } from "../lib/task-notify.ts";
 import { assertNotForkSeeding, sealStoredHeaders } from "./storage.ts";
 import { readMemoryMounts } from "./workspace.ts";
 
-export const EXPECTED_RUN_FAILURES = new Set([
+const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
   "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop", "model_retired",
   "admission_queue_timeout",
 ]);
 
-export function readRunRowOrNull(t: Agent, runId: string) {
+const RUN_RECORD_COLUMNS =
+  "id, actor, idempotency_key, status, batched_into, text, output_json, output_grade_json, outcome_json, verify_json, verification_json, tool_calls_json, files_changed_json, usage_json, error_json, started_at, ended_at, admission_state, queued_at, commit_meta_json";
+
+type RunRecordRow = {
+  id: string;
+  actor: string | null;
+  idempotency_key: string | null;
+  status: string;
+  batched_into: string | null;
+  text: string;
+  output_json: string | null;
+  output_grade_json: string | null;
+  outcome_json: string | null;
+  verify_json?: string | null;
+  verification_json?: string | null;
+  tool_calls_json: string;
+  files_changed_json: string;
+  usage_json: string;
+  error_json: string | null;
+  started_at: number;
+  ended_at: number | null;
+  admission_state?: string | null;
+  queued_at?: number | null;
+  commit_meta_json?: string | null;
+};
+
+type RunRow = RunRecordRow & {
+  while_running: string;
+  prompt: string;
+  output_schema_json: string | null;
+  max_steps: number;
+  spend_limit_usd?: number | null;
+};
+
+function isTerminalRunStatus(status: string): status is "completed" | "failed" | "cancelled" {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+function readRunRowOrNull(t: Agent, runId: string): RunRow | null {
   const rows = t.ctx.storage.sql
-    .exec<{
-      id: string;
-      actor: string | null;
-      idempotency_key: string | null;
-      status: string;
-      while_running: string;
-      prompt: string;
-      output_schema_json: string | null;
-      batched_into: string | null;
-      text: string;
-      output_json: string | null;
-      output_grade_json: string | null;
-      outcome_json: string | null;
-      verify_json?: string | null;
-      verification_json?: string | null;
-      tool_calls_json: string;
-      files_changed_json: string;
-      usage_json: string;
-      error_json: string | null;
-      max_steps: number;
-      spend_limit_usd?: number | null;
-      started_at: number;
-      ended_at: number | null;
-      admission_state?: string | null;
-      queued_at?: number | null;
-      commit_meta_json?: string | null;
-    }>(`SELECT * FROM runs WHERE id = ?1 LIMIT 1`, runId)
+    .exec<RunRow>(`SELECT * FROM runs WHERE id = ?1 LIMIT 1`, runId)
     .toArray();
   return rows[0] ?? null;
 }
 
-export function readRunRowOrThrow(t: Agent, runId: string) {
+function readRunRowOrThrow(t: Agent, runId: string) {
   const row = readRunRowOrNull(t, runId);
   if (!row) {
     throw new ApiError(404, "run_not_found", `Run '${runId}' not found`);
@@ -108,7 +120,7 @@ export function recordTerminalRunAnalytics(t: Agent, runId: string, defaultModel
 }
 
 /** Records at once when the run's concrete model is known; returns a promise only when it must be resolved. */
-export function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string): Promise<void> | void {
+function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string): Promise<void> | void {
   try {
     const cfg = t.readConfigOrNull();
     if (!cfg) return;
@@ -129,7 +141,7 @@ export function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?:
          FROM runs WHERE id = ?1 AND batched_into IS NULL LIMIT 1`,
       runId,
     ).toArray()[0];
-    if (!row || (row.status !== "completed" && row.status !== "failed" && row.status !== "cancelled")) return;
+    if (!row || !isTerminalRunStatus(row.status)) return;
     const usage = JSON.parse(row.usage_json) as RunUsage;
     const error = row.error_json ? JSON.parse(row.error_json) as { code?: string; message?: string } : null;
     const status = row.status;
@@ -186,7 +198,7 @@ function readInputRowsByRun(t: Agent, runIds: readonly string[]): Map<string, In
 }
 
 /** `inputRows`: the run's inputs when the caller read them already (`readInputRowsByRun`), else they are read here. */
-export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnType<typeof readRunRowOrNull>>, cfg: AgentConfig, inputRows?: InputRow[], queuePosition?: number): RunRecord {
+function materializeRunRecordFromRow(t: Agent, row: RunRecordRow, cfg: AgentConfig, inputRows?: InputRow[], queuePosition?: number): RunRecord {
   const runId = row.id;
 
   inputRows ??= t.ctx.storage.sql
@@ -259,14 +271,14 @@ export function reportedActiveRunId(t: Agent): string | null {
 }
 
 export function waitForRunSettlement(t: Agent, runId: string): Promise<RunRecord> {
-  const current = materializeRunRecord(t, runId);
-  if (
-    current.status === "completed" ||
-    current.status === "failed" ||
-    current.status === "cancelled" ||
-    current.status === "input_required"
-  ) {
-    return Promise.resolve(current);
+  const row = t.ctx.storage.sql
+    .exec<{ status: string }>(`SELECT status FROM runs WHERE id = ?1 LIMIT 1`, runId)
+    .toArray()[0];
+  if (!row) {
+    throw new ApiError(404, "run_not_found", `Run '${runId}' not found`);
+  }
+  if (isTerminalRunStatus(row.status) || row.status === "input_required") {
+    return Promise.resolve(materializeRunRecord(t, runId));
   }
   return new Promise<RunRecord>((resolve) => {
     const list = t.runWaiters.get(runId) ?? [];
@@ -275,11 +287,11 @@ export function waitForRunSettlement(t: Agent, runId: string): Promise<RunRecord
   });
 }
 
-export function notifyRunWaiters(t: Agent, runId: string): void {
+export function notifyRunWaiters(t: Agent, runId: string, record?: RunRecord): void {
   const waiters = t.runWaiters.get(runId);
   if (!waiters || waiters.length === 0) return;
   t.runWaiters.delete(runId);
-  const rec = materializeRunRecord(t, runId);
+  const rec = record ?? materializeRunRecord(t, runId);
   for (const w of waiters) {
     w(rec);
   }
@@ -316,30 +328,10 @@ export function releaseUnusedPreacquiredHint(t: Agent, tenantId: string, hints?:
 }
 
 /**
- * The spend limit a run starts with. A run of a session with a cumulative budget (`session_budget_usd`) gets what the
- * budget leaves after every earlier run of this agent, read when the run starts rather than when it was queued, and
- * never more than it was queued with. The limit is written back so a run recovered after a restart keeps it.
- */
-export function runSpendLimit(t: Agent, runId: string): number | null {
-  const sql = t.ctx.storage.sql;
-  const row = sql
-    .exec<{ spend_limit_usd: number | null; session_budget_usd: number | null }>(
-      "SELECT spend_limit_usd, session_budget_usd FROM runs WHERE id = ?1",
-      runId,
-    )
-    .one();
-  if (row.session_budget_usd === null) return row.spend_limit_usd;
-  const left = Math.max(0, row.session_budget_usd - lifetimeRunSpendUsd(t, runId));
-  const limit = row.spend_limit_usd === null ? left : Math.min(row.spend_limit_usd, left);
-  if (limit !== row.spend_limit_usd) sql.exec("UPDATE runs SET spend_limit_usd = ?1 WHERE id = ?2", limit, runId);
-  return limit;
-}
-
-/**
  * What every run of this agent has cost so far (`usage_json.costUsd`), apart from `exceptRunId`. All runs, not the
  * 64 `getRunState` lists; followers (`batched_into`) mirror their primary's usage and are not counted twice.
  */
-export function lifetimeRunSpendUsd(t: Agent, exceptRunId?: string): number {
+function lifetimeRunSpendUsd(t: Agent, exceptRunId?: string): number {
   return Number(
     t.ctx.storage.sql
       .exec<{ cost: number | null }>(
@@ -349,12 +341,6 @@ export function lifetimeRunSpendUsd(t: Agent, exceptRunId?: string): number {
       )
       .one().cost ?? 0,
   );
-}
-
-export function runOutputSchemaRetries(t: Agent, runId: string): number | null {
-  return t.ctx.storage.sql
-    .exec<{ output_schema_retries: number | null }>("SELECT output_schema_retries FROM runs WHERE id = ?1", runId)
-    .toArray()[0]?.output_schema_retries ?? null;
 }
 
 /** A channel turn's origin (who wrote, from which channel, verified or not), for the run's tool calls. */
@@ -383,8 +369,12 @@ export function followerIdsFor(t: Agent, runId: string): string[] {
 }
 
 export function finalizeFollowers(t: Agent, primaryRecord: RunRecord, followerIds: string[]): void {
+  if (followerIds.length === 0) return;
   const isPaused = primaryRecord.status === "input_required";
   const statusGuard = isPaused ? "('queued', 'running')" : "('queued', 'running', 'input_required')";
+  const outputJson = JSON.stringify(primaryRecord.output);
+  const errorJson = primaryRecord.error ? JSON.stringify(primaryRecord.error) : null;
+  const endedAt = isPaused ? null : Date.now();
   for (const fid of followerIds) {
     const updated = t.ctx.storage.sql.exec(
       `UPDATE runs
@@ -393,15 +383,145 @@ export function finalizeFollowers(t: Agent, primaryRecord: RunRecord, followerId
       primaryRecord.status,
       primaryRecord.id,
       primaryRecord.text,
-      JSON.stringify(primaryRecord.output),
-      primaryRecord.error ? JSON.stringify(primaryRecord.error) : null,
-      isPaused ? null : Date.now(),
+      outputJson,
+      errorJson,
+      endedAt,
       fid,
     );
     if (updated.rowsWritten > 0 && !isPaused) {
       logRunLifecycle(t, fid, `run_${primaryRecord.status}`, primaryRecord.error?.code);
     }
   }
+}
+
+function finalizeFollowersAndNotify(t: Agent, runId: string, primaryRecord?: RunRecord): void {
+  const followers = followerIdsFor(t, runId);
+  if (followers.length === 0) return;
+  finalizeFollowers(t, primaryRecord ?? materializeRunRecord(t, runId), followers);
+  for (const fid of followers) notifyRunWaiters(t, fid);
+}
+
+async function supersedePendingInputs(t: Agent, actor: string | undefined): Promise<string[]> {
+  const closedIds = await t.ensurePiEngine().supersedePendingInputRuns(actor);
+  for (const closedId of closedIds) finalizeFollowersAndNotify(t, closedId);
+  return closedIds;
+}
+
+function releaseSlotIfGoneOrTerminal(t: Agent, tenantId: string, runId: string): void {
+  const current = t.ctx.storage.sql
+    .exec<{ status: string }>(`SELECT status FROM runs WHERE id = ?1 LIMIT 1`, runId)
+    .toArray()[0];
+  if (!current || isTerminalRunStatus(current.status)) {
+    releaseUnusedPreacquiredHint(t, tenantId, { runId, preacquiredSlot: true });
+  }
+}
+
+function deleteQueuedRunTx(t: Agent, runId: string, runWhere: string): void {
+  t.ctx.storage.transactionSync(() => {
+    t.ctx.storage.sql.exec(`DELETE FROM run_files WHERE run_id = ?1`, runId);
+    t.ctx.storage.sql.exec(`DELETE FROM channel_run_watches WHERE run_id = ?1`, runId);
+    t.ctx.storage.sql.exec(`DELETE FROM run_task_notifies WHERE run_id = ?1`, runId);
+    t.ctx.storage.sql.exec(`DELETE FROM runs WHERE id = ?1 AND ${runWhere}`, runId);
+  });
+}
+
+function insertQueuedRunTx(
+  t: Agent,
+  cfg: AgentConfig,
+  params: {
+    runId: string;
+    idempotencyKey: string | null;
+    whileRunning: string;
+    prompt: string;
+    outputSchema: unknown;
+    maxSteps: number;
+    now: number;
+    spendLimitUsd: number | null;
+    actor: string | null;
+    outputSchemaRetries: number | null;
+    keyScope: string | null;
+    origin: unknown;
+    outcome: ReturnType<typeof normalizeRunOutcome>;
+    sessionBudgetUsd: number | null;
+    supersedeInputs: number;
+    verify: unknown;
+    admissionState: "enqueuing" | null;
+    channelWatch: StartRunInput["channelWatch"] | undefined;
+    notify: { webhook: string } | null;
+    files: RunFile[];
+  },
+): void {
+  const usageJson = JSON.stringify(emptyUsage());
+  const outputSchemaJson = params.outputSchema ? JSON.stringify(params.outputSchema) : null;
+  const originJson = params.origin ? JSON.stringify(params.origin) : null;
+  const outcomeJson = params.outcome ? JSON.stringify({ ...params.outcome, evaluations: [] }) : null;
+  const verifyJson = params.verify ? JSON.stringify(params.verify) : null;
+  t.ctx.storage.transactionSync(() => {
+    t.ctx.storage.sql.exec(
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)`,
+      params.runId,
+      params.idempotencyKey,
+      params.whileRunning,
+      params.prompt,
+      outputSchemaJson,
+      usageJson,
+      params.maxSteps,
+      params.now,
+      params.spendLimitUsd,
+      params.actor,
+      params.outputSchemaRetries,
+      params.keyScope,
+      originJson,
+      outcomeJson,
+      params.sessionBudgetUsd,
+      params.supersedeInputs,
+      verifyJson,
+      params.admissionState,
+      params.admissionState ? params.now : null,
+    );
+    if (params.channelWatch) {
+      if (params.channelWatch.tenantId !== cfg.tenantId) {
+        throw new ApiError(403, "forbidden", "A channel may only watch its own tenant's runs");
+      }
+      t.mayHaveChannelWatches = true;
+      t.ctx.storage.sql.exec(
+        `INSERT INTO channel_run_watches (run_id, channel_id, tenant_id, created_at, stream) VALUES (?1, ?2, ?3, ?4, ?5)
+           ON CONFLICT(run_id) DO NOTHING`,
+        params.runId,
+        params.channelWatch.channelId,
+        params.channelWatch.tenantId,
+        params.now,
+        params.channelWatch.stream ? 1 : 0,
+      );
+    }
+    if (params.notify) registerRunTaskNotify(t, params.runId, params.notify.webhook, params.now);
+    if (params.files.length > 0) {
+      t.ctx.storage.sql.exec(
+        `INSERT INTO run_files (run_id, files_json) VALUES (?1, ?2)`,
+        params.runId,
+        JSON.stringify({ lineage: cfg.lineage, files: params.files }),
+      );
+    }
+  });
+}
+
+async function finishQueuedRunStart(t: Agent, cfg: AgentConfig, runId: string, wait: boolean): Promise<RunRecord> {
+  broadcastEphemeralEvent(t, runId, "run_queued", {
+    runId,
+    queueMode: cfg.queue.mode,
+  });
+  // Allowlisted tenants only (RUN_FOLLOWUP_TENANT_IDS): the runs before this one are classified by what came next.
+  if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live" });
+  const generation = t.storageGeneration;
+  const settlement = wait ? waitForRunSettlement(t, runId) : undefined;
+  await t.scheduleNextAlarm();
+  if (t.storageGeneration !== generation) {
+    if (settlement) return settlement;
+    throw new ApiError(409, "agent_deleting", "The agent was deleted while queuing the run");
+  }
+  t.ctx.waitUntil(t.drainRunQueue());
+  return settlement ?? materializeRunRecord(t, runId);
 }
 
 /**
@@ -558,8 +678,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         return getRun(t, existing[0].id);
       }
       if (wait) {
-        const rec = materializeRunRecord(t, existing[0].id);
-        if (rec.status === "running" && !t.activeRunId) {
+        if (existing[0].status === "running" && !t.activeRunId) {
           t.ctx.waitUntil(t.ensurePiEngine().ensureStarted().catch(() => {}));
         }
         return waitForRunSettlement(t, existing[0].id);
@@ -656,45 +775,27 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     }
 
     const now = Date.now();
-    t.ctx.storage.transactionSync(() => {
-      t.ctx.storage.sql.exec(
-        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at)
-           VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'enqueuing', ?8)`,
-        runId,
-        idempotencyKey,
-        whileRunning,
-        prompt,
-        body.outputSchema ? JSON.stringify(body.outputSchema) : null,
-        JSON.stringify(emptyUsage()),
-        maxSteps,
-        now,
-        spendLimitUsd ?? null,
-        actor ?? null,
-        outputSchemaRetries,
-        keyScope,
-        body.origin ? JSON.stringify(body.origin) : null,
-        outcome ? JSON.stringify({ ...outcome, evaluations: [] }) : null,
-        sessionBudgetUsd ?? null,
-        body.supersedeInputs !== false ? 1 : 0,
-        verify ? JSON.stringify(verify) : null,
-      );
-      if (body.channelWatch) {
-        if (body.channelWatch.tenantId !== cfg.tenantId) throw new ApiError(403, "forbidden", "A channel may only watch its own tenant's runs");
-        t.mayHaveChannelWatches = true;
-        t.ctx.storage.sql.exec(
-          `INSERT INTO channel_run_watches (run_id, channel_id, tenant_id, created_at, stream) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(run_id) DO NOTHING`,
-          runId, body.channelWatch.channelId, body.channelWatch.tenantId, now, body.channelWatch.stream ? 1 : 0,
-        );
-      }
-      if (notify) registerRunTaskNotify(t, runId, notify.webhook, now);
-      if (files.length > 0) {
-        t.ctx.storage.sql.exec(
-          `INSERT INTO run_files (run_id, files_json) VALUES (?1, ?2)`,
-          runId,
-          JSON.stringify({ lineage: cfg.lineage, files }),
-        );
-      }
+    insertQueuedRunTx(t, cfg, {
+      runId,
+      idempotencyKey,
+      whileRunning,
+      prompt,
+      outputSchema: body.outputSchema,
+      maxSteps,
+      now,
+      spendLimitUsd: spendLimitUsd ?? null,
+      actor: actor ?? null,
+      outputSchemaRetries,
+      keyScope,
+      origin: body.origin,
+      outcome,
+      sessionBudgetUsd: sessionBudgetUsd ?? null,
+      supersedeInputs: body.supersedeInputs !== false ? 1 : 0,
+      verify,
+      admissionState: "enqueuing",
+      channelWatch: body.channelWatch,
+      notify,
+      files,
     });
 
     let adm: Awaited<ReturnType<ReturnType<typeof getTenantStub>["acquireOrEnqueueRun"]>>;
@@ -724,25 +825,11 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
           try {
             await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId);
           } catch (abuseErr) {
-            t.ctx.storage.transactionSync(() => {
-              t.ctx.storage.sql.exec(`DELETE FROM run_files WHERE run_id = ?1`, runId);
-              t.ctx.storage.sql.exec(`DELETE FROM channel_run_watches WHERE run_id = ?1`, runId);
-              t.ctx.storage.sql.exec(`DELETE FROM run_task_notifies WHERE run_id = ?1`, runId);
-              t.ctx.storage.sql.exec(`DELETE FROM runs WHERE id = ?1 AND status = 'queued'`, runId);
-            });
+            deleteQueuedRunTx(t, runId, "status = 'queued'");
             throw abuseErr;
           }
         }
-        if (body.supersedeInputs !== false) {
-          const closedIds = await engine.supersedePendingInputRuns(actor);
-          for (const closedId of closedIds) {
-            const followers = followerIdsFor(t, closedId);
-            if (followers.length > 0) {
-              finalizeFollowers(t, materializeRunRecord(t, closedId), followers);
-              for (const fid of followers) notifyRunWaiters(t, fid);
-            }
-          }
-        }
+        if (body.supersedeInputs !== false) await supersedePendingInputs(t, actor);
         if (hints) {
           storePreRunHints(t, cfg, runId, hints, {
             spendLimitUsd: spendLimitUsd ?? null,
@@ -751,28 +838,10 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
             hasVerify: Boolean(verify),
           });
         }
-        broadcastEphemeralEvent(t, runId, "run_queued", {
-          runId,
-          queueMode: cfg.queue.mode,
-        });
-        if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live" });
-        const generation = t.storageGeneration;
-        const settlement = wait ? waitForRunSettlement(t, runId) : undefined;
-        await t.scheduleNextAlarm();
-        if (t.storageGeneration !== generation) {
-          if (settlement) return settlement;
-          throw new ApiError(409, "agent_deleting", "The agent was deleted while queuing the run");
-        }
-        t.ctx.waitUntil(t.drainRunQueue());
-        return settlement ?? materializeRunRecord(t, runId);
+        return finishQueuedRunStart(t, cfg, runId, wait);
       }
 
-      t.ctx.storage.transactionSync(() => {
-        t.ctx.storage.sql.exec(`DELETE FROM run_files WHERE run_id = ?1`, runId);
-        t.ctx.storage.sql.exec(`DELETE FROM channel_run_watches WHERE run_id = ?1`, runId);
-        t.ctx.storage.sql.exec(`DELETE FROM run_task_notifies WHERE run_id = ?1`, runId);
-        t.ctx.storage.sql.exec(`DELETE FROM runs WHERE id = ?1 AND status = 'queued' AND admission_state = 'enqueuing'`, runId);
-      });
+      deleteQueuedRunTx(t, runId, "status = 'queued' AND admission_state = 'enqueuing'");
       throw err;
     } finally {
       t.enqueuingRuns.delete(runId);
@@ -791,7 +860,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       );
       if (updated.rowsWritten === 0) {
         const current = readRunRowOrNull(t, runId);
-        if (!current || current.status === "cancelled" || current.status === "completed" || current.status === "failed") {
+        if (!current || isTerminalRunStatus(current.status)) {
           releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId, preacquiredSlot: true });
         } else if (wait && hints?.waitForQueued) {
           return waitForRunSettlement(t, runId);
@@ -826,22 +895,13 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     );
     if (admittedUpdate.rowsWritten === 0) {
       const current = readRunRowOrNull(t, runId);
-      if (!current || current.status === "cancelled" || current.status === "completed" || current.status === "failed") {
+      if (!current || isTerminalRunStatus(current.status)) {
         releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId, preacquiredSlot: true });
       }
       return current ? materializeRunRecordFromRow(t, current, cfg) : materializeRunRecord(t, runId);
     }
 
-    if (body.supersedeInputs !== false) {
-      const closedIds = await engine.supersedePendingInputRuns(actor);
-      for (const closedId of closedIds) {
-        const followers = followerIdsFor(t, closedId);
-        if (followers.length > 0) {
-          finalizeFollowers(t, materializeRunRecord(t, closedId), followers);
-          for (const fid of followers) notifyRunWaiters(t, fid);
-        }
-      }
-    }
+    if (body.supersedeInputs !== false) await supersedePendingInputs(t, actor);
     storePreRunHints(
       t,
       cfg,
@@ -861,36 +921,14 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         hasVerify: Boolean(verify),
       },
     );
-    broadcastEphemeralEvent(t, runId, "run_queued", {
-      runId,
-      queueMode: cfg.queue.mode,
-    });
-    if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live" });
-    const generation = t.storageGeneration;
-    const settlement = wait ? waitForRunSettlement(t, runId) : undefined;
-    await t.scheduleNextAlarm();
-    if (t.storageGeneration !== generation) {
-      if (settlement) return settlement;
-      throw new ApiError(409, "agent_deleting", "The agent was deleted while queuing the run");
-    }
-    t.ctx.waitUntil(t.drainRunQueue());
-    return settlement ?? materializeRunRecord(t, runId);
+    return finishQueuedRunStart(t, cfg, runId, wait);
   }
 
   // The Worker's authorizeAndPrepareRun admits a run it prepared; anything else is admitted here.
   if (!(hints?.runAdmitted && hints.runId === runId)) await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId);
 
   // Supersede parked input_required runs unless explicitly suppressed
-  if (body.supersedeInputs !== false) {
-    const closedIds = await engine.supersedePendingInputRuns(actor);
-    for (const closedId of closedIds) {
-      const followers = followerIdsFor(t, closedId);
-      if (followers.length > 0) {
-        finalizeFollowers(t, materializeRunRecord(t, closedId), followers);
-        for (const fid of followers) notifyRunWaiters(t, fid);
-      }
-    }
-  }
+  if (body.supersedeInputs !== false) await supersedePendingInputs(t, actor);
 
   if (hints) {
     storePreRunHints(t, cfg, runId, hints, {
@@ -901,64 +939,30 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     });
   }
 
-  const now = Date.now();
-  t.ctx.storage.transactionSync(() => {
-    t.ctx.storage.sql.exec(
-      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)`,
-      runId,
-      idempotencyKey,
-      whileRunning,
-      prompt,
-      body.outputSchema ? JSON.stringify(body.outputSchema) : null,
-      JSON.stringify(emptyUsage()),
-      maxSteps,
-      now,
-      spendLimitUsd ?? null,
-      actor ?? null,
-      outputSchemaRetries,
-      keyScope,
-      body.origin ? JSON.stringify(body.origin) : null,
-      outcome ? JSON.stringify({ ...outcome, evaluations: [] }) : null,
-      sessionBudgetUsd ?? null,
-      body.supersedeInputs !== false ? 1 : 0,
-      verify ? JSON.stringify(verify) : null,
-    );
-    if (body.channelWatch) {
-      if (body.channelWatch.tenantId !== cfg.tenantId) throw new ApiError(403, "forbidden", "A channel may only watch its own tenant's runs");
-      t.mayHaveChannelWatches = true;
-      t.ctx.storage.sql.exec(
-        `INSERT INTO channel_run_watches (run_id, channel_id, tenant_id, created_at, stream) VALUES (?1, ?2, ?3, ?4, ?5)
-           ON CONFLICT(run_id) DO NOTHING`,
-        runId, body.channelWatch.channelId, body.channelWatch.tenantId, now, body.channelWatch.stream ? 1 : 0,
-      );
-    }
-    if (notify) registerRunTaskNotify(t, runId, notify.webhook, now);
-    if (files.length > 0) {
-      t.ctx.storage.sql.exec(
-        `INSERT INTO run_files (run_id, files_json) VALUES (?1, ?2)`,
-        runId,
-        JSON.stringify({ lineage: cfg.lineage, files }),
-      );
-    }
-  });
-
-  broadcastEphemeralEvent(t, runId, "run_queued", {
+  insertQueuedRunTx(t, cfg, {
     runId,
-    queueMode: cfg.queue.mode,
+    idempotencyKey,
+    whileRunning,
+    prompt,
+    outputSchema: body.outputSchema,
+    maxSteps,
+    now: Date.now(),
+    spendLimitUsd: spendLimitUsd ?? null,
+    actor: actor ?? null,
+    outputSchemaRetries,
+    keyScope,
+    origin: body.origin,
+    outcome,
+    sessionBudgetUsd: sessionBudgetUsd ?? null,
+    supersedeInputs: body.supersedeInputs !== false ? 1 : 0,
+    verify,
+    admissionState: null,
+    channelWatch: body.channelWatch,
+    notify,
+    files,
   });
-  // Allowlisted tenants only (RUN_FOLLOWUP_TENANT_IDS): the runs before this one are classified by what came next.
-  if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live" });
 
-  const generation = t.storageGeneration;
-  const settlement = wait ? waitForRunSettlement(t, runId) : undefined;
-  await t.scheduleNextAlarm();
-  if (t.storageGeneration !== generation) {
-    if (settlement) return settlement;
-    throw new ApiError(409, "agent_deleting", "The agent was deleted while queuing the run");
-  }
-  t.ctx.waitUntil(t.drainRunQueue());
-  return settlement ?? materializeRunRecord(t, runId);
+  return finishQueuedRunStart(t, cfg, runId, wait);
 }
 
 /**
@@ -989,7 +993,7 @@ export function queuedRunSupersedingInput(t: Agent): { runId: string; actor: str
 
 /** Supersede the questions a queued run would have superseded at its submit, as `startRun` does. False: none left. */
 async function supersedeInputsFor(t: Agent, queued: { runId: string; actor: string | null }): Promise<boolean> {
-  const closedIds = await t.ensurePiEngine().supersedePendingInputRuns(queued.actor ?? undefined);
+  const closedIds = await supersedePendingInputs(t, queued.actor ?? undefined);
   console.warn({
     message: "Queued run superseded an open question",
     event: "queued_run_superseded_input",
@@ -997,13 +1001,6 @@ async function supersedeInputsFor(t: Agent, queued: { runId: string; actor: stri
     runId: queued.runId,
     closedRunIds: closedIds,
   });
-  for (const closedId of closedIds) {
-    const followers = followerIdsFor(t, closedId);
-    if (followers.length > 0) {
-      finalizeFollowers(t, materializeRunRecord(t, closedId), followers);
-      for (const fid of followers) notifyRunWaiters(t, fid);
-    }
-  }
   return closedIds.length > 0;
 }
 
@@ -1131,6 +1128,7 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
 
   let slotAcquired = false;
   let parked = false;
+  let settledRecord: RunRecord | undefined;
   // Sync mounted memory stores (including /workspace/MEMORY.md view) before the turn starts when mounts exist.
   if (readMemoryMounts(t)) {
     await t.syncMemoryMounts("turn_start");
@@ -1161,14 +1159,49 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
       }
     }
 
+    const runMeta = t.ctx.storage.sql
+      .exec<{
+        actor: string | null;
+        spend_limit_usd: number | null;
+        session_budget_usd: number | null;
+        output_schema_retries: number | null;
+        files_json: string | null;
+      }>(
+        `SELECT r.actor, r.spend_limit_usd, r.session_budget_usd, r.output_schema_retries, f.files_json
+           FROM runs r
+           LEFT JOIN run_files f ON f.run_id = r.id
+          WHERE r.id = ?1`,
+        runId,
+      )
+      .one();
+    let spendLimitUsd = runMeta.spend_limit_usd;
+    if (runMeta.session_budget_usd !== null) {
+      const left = Math.max(0, runMeta.session_budget_usd - lifetimeRunSpendUsd(t, runId));
+      spendLimitUsd = spendLimitUsd === null ? left : Math.min(spendLimitUsd, left);
+      if (spendLimitUsd !== runMeta.spend_limit_usd) {
+        t.ctx.storage.sql.exec("UPDATE runs SET spend_limit_usd = ?1 WHERE id = ?2", spendLimitUsd, runId);
+      }
+    }
     const files: Array<{ lineage: string; file: RunFile }> = [];
-    for (const id of [runId, ...batchedFollowerIds]) {
-      const row = t.ctx.storage.sql
-        .exec<{ files_json: string }>(`SELECT files_json FROM run_files WHERE run_id = ?1`, id)
-        .toArray()[0];
-      if (!row) continue;
-      const queued = JSON.parse(row.files_json) as { lineage: string; files: RunFile[] };
+    const appendRunFiles = (raw: string) => {
+      const queued = JSON.parse(raw) as { lineage: string; files: RunFile[] };
       for (const file of queued.files) files.push({ lineage: queued.lineage, file });
+    };
+    if (runMeta.files_json) appendRunFiles(runMeta.files_json);
+    if (batchedFollowerIds.length > 0) {
+      const followerRows = t.ctx.storage.sql
+        .exec<{ run_id: string; files_json: string }>(
+          `SELECT run_id, files_json FROM run_files WHERE run_id IN (SELECT value FROM json_each(?1))`,
+          JSON.stringify(batchedFollowerIds),
+        )
+        .toArray();
+      if (followerRows.length > 0) {
+        const byId = new Map(followerRows.map((r) => [r.run_id, r.files_json]));
+        for (const fid of batchedFollowerIds) {
+          const raw = byId.get(fid);
+          if (raw) appendRunFiles(raw);
+        }
+      }
     }
 
     const handedOffSlot = slotAcquired;
@@ -1176,12 +1209,12 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
     const result = await t.ensurePiEngine().executeRun({
       runId,
       prompt,
-      actor: runActor(t, runId),
+      actor: runMeta.actor ?? undefined,
       files,
       outputSchema,
       maxSteps: maxSteps > 0 ? maxSteps : undefined,
-      spendLimitUsd: runSpendLimit(t, runId),
-      outputSchemaRetries: runOutputSchemaRetries(t, runId),
+      spendLimitUsd,
+      outputSchemaRetries: runMeta.output_schema_retries,
       keyScope,
       hints,
       slotAcquired: handedOffSlot,
@@ -1193,7 +1226,8 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
       return;
     }
 
-    finalizeFollowers(t, result.record, batchedFollowerIds);
+    settledRecord = result.record;
+    finalizeFollowers(t, settledRecord, batchedFollowerIds);
   } catch (err) {
     if (slotAcquired) {
       await tenantStub.releaseSlot(runId).catch((releaseErr: unknown) => {
@@ -1219,14 +1253,14 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
       }
     });
     if (didFinish) t.recordTerminalRunAnalytics(runId, hints?.defaultModel);
-    const failedRecord = materializeRunRecord(t, runId);
-    finalizeFollowers(t, failedRecord, batchedFollowerIds);
+    settledRecord = materializeRunRecord(t, runId);
+    finalizeFollowers(t, settledRecord, batchedFollowerIds);
   } finally {
     if (!parked) {
       if (t.activeRunId === runId) {
         t.activeRunId = null;
       }
-      notifyRunWaiters(t, runId);
+      notifyRunWaiters(t, runId, settledRecord);
       for (const fid of batchedFollowerIds) {
         notifyRunWaiters(t, fid);
       }
@@ -1545,15 +1579,16 @@ export async function appendPassiveNote(t: Agent, text: string, meta?: Record<st
 
 export async function getRun(t: Agent, runId: string, byIdempotencyKey = false): Promise<RunRecord> {
   t.ensureSql();
-  let targetId = runId;
-  if (byIdempotencyKey) {
-    const row = t.ctx.storage.sql
-      .exec<{ id: string }>("SELECT id FROM runs WHERE idempotency_key = ?1", runId)
-      .toArray()[0];
-    if (!row) throw new ApiError(404, "run_not_found", "No run for that idempotency key");
-    targetId = row.id;
+  const row = byIdempotencyKey
+    ? t.ctx.storage.sql.exec<RunRow>(`SELECT * FROM runs WHERE idempotency_key = ?1 LIMIT 1`, runId).toArray()[0]
+    : readRunRowOrNull(t, runId);
+  if (!row) {
+    throw new ApiError(
+      404,
+      "run_not_found",
+      byIdempotencyKey ? "No run for that idempotency key" : `Run '${runId}' not found`,
+    );
   }
-  const row = readRunRowOrThrow(t, targetId);
   const cfg = t.requireConfig();
   let queuePosition: number | undefined;
   if (row.status === "queued" && row.admission_state === "waiting_slot") {
@@ -1608,13 +1643,14 @@ const OPEN_STATUSES = new Set(["queued", "running", "input_required"]);
 export async function getRunState(t: Agent, opts?: { since?: string }): Promise<RunStateRead> {
   t.ensureSql();
   const sql = t.ctx.storage.sql;
-  type RunRow = NonNullable<ReturnType<typeof readRunRowOrNull>>;
   const open = sql
-    .exec<RunRow>("SELECT * FROM runs WHERE status IN ('queued', 'running', 'input_required') ORDER BY started_at, rowid")
+    .exec<RunRecordRow>(
+      `SELECT ${RUN_RECORD_COLUMNS} FROM runs WHERE status IN ('queued', 'running', 'input_required') ORDER BY started_at, rowid`,
+    )
     .toArray();
   const recent = sql
-    .exec<RunRow>(
-      `SELECT * FROM runs WHERE status IN ('completed', 'failed', 'cancelled')
+    .exec<RunRecordRow>(
+      `SELECT ${RUN_RECORD_COLUMNS} FROM runs WHERE status IN ('completed', 'failed', 'cancelled')
          ORDER BY started_at DESC, rowid DESC LIMIT 64`,
     )
     .toArray();
@@ -1660,7 +1696,17 @@ export async function getRunState(t: Agent, opts?: { since?: string }): Promise<
     }
     runs = wanted.map((row) => materializeRunRecordFromRow(t, row, cfg, inputs.get(row.id), positions.get(row.id)));
   }
-  return { cursor, activeRunId: reportedActiveRunId(t), runs, version, ...(delta ? { ids: rows.map((row) => row.id) } : {}) };
+  let activeRunId = t.activeRunId;
+  if (!activeRunId) {
+    for (let i = open.length - 1; i >= 0; i--) {
+      const r = open[i]!;
+      if (r.status === "running" && r.batched_into === null) {
+        activeRunId = r.id;
+        break;
+      }
+    }
+  }
+  return { cursor, activeRunId, runs, version, ...(delta ? { ids: rows.map((row) => row.id) } : {}) };
 }
 
 /**
@@ -1686,12 +1732,16 @@ export async function getRunRepoCommits(t: Agent, runIds: string[]): Promise<Rec
 export async function getRunsWithPendingInputs(t: Agent): Promise<RunRecord[]> {
   t.ensureSql();
   const rows = t.ctx.storage.sql
-    .exec<{ run_id: string }>(
-      "SELECT DISTINCT run_id FROM inputs WHERE status = 'pending' AND expires_at > ?1",
+    .exec<RunRecordRow>(
+      `SELECT ${RUN_RECORD_COLUMNS} FROM runs
+         WHERE id IN (SELECT DISTINCT run_id FROM inputs WHERE status = 'pending' AND expires_at > ?1)`,
       Date.now(),
     )
     .toArray();
-  return rows.map((row) => materializeRunRecord(t, row.run_id));
+  if (rows.length === 0) return [];
+  const cfg = t.requireConfig();
+  const inputs = readInputRowsByRun(t, rows.map((r) => r.id));
+  return rows.map((row) => materializeRunRecordFromRow(t, row, cfg, inputs.get(row.id)));
 }
 
 export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; supersedeInputs?: boolean; failWith?: { code: string; message: string } }): Promise<{
@@ -1701,13 +1751,9 @@ export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; superse
   t.ensureSql();
   const res = await t.ensurePiEngine().abortRuns(body);
   // A cancelled turn's admission hint goes too; its lease release is an alarm job (SLOT_RELEASE_JOB_FN).
-  for (const runId of res.cancelledRunIds) t.preRunHints.delete(runId);
   for (const runId of res.cancelledRunIds) {
-    const followers = followerIdsFor(t, runId);
-    if (followers.length > 0) {
-      finalizeFollowers(t, materializeRunRecord(t, runId), followers);
-      for (const fid of followers) notifyRunWaiters(t, fid);
-    }
+    t.preRunHints.delete(runId);
+    finalizeFollowersAndNotify(t, runId);
   }
   const hasParentNotifications = parentNotificationsExist(t);
   if (!body?.keepQueued && res.cancelledRunIds.length > 0) {
@@ -1780,19 +1826,27 @@ export async function respondToInput(t: Agent, inputId: string, body?: { approve
       prompt_json: string | null;
       pending_turn_json: string | null;
       expires_at: number;
+      run_actor: string | null;
+      run_origin_json: string | null;
     }>(
-      `SELECT id, run_id, tool_call_id, kind, status, prompt_json, pending_turn_json, expires_at FROM inputs WHERE id = ?1 LIMIT 1`,
+      `SELECT i.id, i.run_id, i.tool_call_id, i.kind, i.status, i.prompt_json, i.pending_turn_json, i.expires_at,
+              r.actor AS run_actor, r.origin_json AS run_origin_json
+         FROM inputs i
+         LEFT JOIN runs r ON r.id = i.run_id
+        WHERE i.id = ?1 LIMIT 1`,
       inputId,
     )
     .toArray();
 
-  const inp = rows[0];
-  if (!inp) {
+  const row = rows[0];
+  if (!row) {
     throw new ApiError(404, "input_not_found", `Input '${inputId}' not found`);
   }
-  const actor = runActor(t, inp.run_id);
+  const { run_actor, run_origin_json, ...inp } = row;
+  const actor = run_actor ?? undefined;
   if (actor) {
-    const channelTurn = () => runOrigin(t, inp.run_id)?.channel !== undefined;
+    const channelTurn = () =>
+      (run_origin_json ? (JSON.parse(run_origin_json) as Record<string, unknown>) : undefined)?.channel !== undefined;
     const allowed = trustedResponder && (
       body?.actor === actor
       || (onBehalfOf === actor && typeof body?.actor === "string" && channelTurn())
@@ -1845,9 +1899,24 @@ export async function admitQueuedRun(
   const cfg = t.readConfigOrNull();
   if (!cfg) return { ok: false, reason: "gone" };
 
-  const row = readRunRowOrNull(t, runId);
+  const row = t.ctx.storage.sql
+    .exec<{
+      status: string;
+      admission_state: string | null;
+      spend_limit_usd: number | null;
+      actor: string | null;
+      has_outcome: number;
+      has_verify: number;
+    }>(
+      `SELECT status, admission_state, spend_limit_usd, actor,
+              outcome_json IS NOT NULL AS has_outcome,
+              verify_json IS NOT NULL AS has_verify
+         FROM runs WHERE id = ?1 LIMIT 1`,
+      runId,
+    )
+    .toArray()[0];
   if (!row) return { ok: false, reason: "gone" };
-  if (row.status === "completed" || row.status === "failed" || row.status === "cancelled") {
+  if (isTerminalRunStatus(row.status)) {
     return { ok: false, reason: "already_terminal" };
   }
   if (row.status === "running" || row.status === "input_required") {
@@ -1873,10 +1942,10 @@ export async function admitQueuedRun(
         prefetchedProvider: hints?.prefetchedProvider,
       },
       {
-        spendLimitUsd: row.spend_limit_usd ?? null,
-        actor: row.actor ?? null,
-        hasOutcome: row.outcome_json !== null,
-        hasVerify: (row.verify_json ?? null) !== null,
+        spendLimitUsd: row.spend_limit_usd,
+        actor: row.actor,
+        hasOutcome: Boolean(row.has_outcome),
+        hasVerify: Boolean(row.has_verify),
       },
     );
   }
@@ -1921,12 +1990,8 @@ export async function failQueuedRun(
   t.enqueuingRetryState.delete(runId);
   t.recordTerminalRunAnalytics(runId);
   const rec = materializeRunRecord(t, runId);
-  const followers = followerIdsFor(t, runId);
-  if (followers.length > 0) {
-    finalizeFollowers(t, rec, followers);
-    for (const fid of followers) notifyRunWaiters(t, fid);
-  }
-  notifyRunWaiters(t, runId);
+  finalizeFollowersAndNotify(t, runId, rec);
+  notifyRunWaiters(t, runId, rec);
   if (parentNotificationsExist(t)) {
     await t.scheduleNextAlarm().catch(() => {});
     t.ctx.waitUntil(drainParentNotifications(t));
@@ -1943,9 +2008,9 @@ export async function cancelRun(t: Agent, runId: string): Promise<RunRecord> {
   const cfg = t.requireConfig();
   const row = readRunRowOrThrow(t, runId);
   if (row.status === "cancelled") {
-    return materializeRunRecord(t, runId);
+    return materializeRunRecordFromRow(t, row, cfg);
   }
-  if (row.status === "completed" || row.status === "failed") {
+  if (isTerminalRunStatus(row.status)) {
     throw apiError("run_changed", `Run '${runId}' is already ${row.status}`);
   }
   if (row.status === "running" || row.status === "input_required") {
@@ -2003,7 +2068,7 @@ export async function cancelRun(t: Agent, runId: string): Promise<RunRecord> {
 }
 
 /** Grace window before recovering an `enqueuing` row so in-flight `enqueueOrRunPi` finishes without racing. */
-export const ENQUEUING_RECOVERY_GRACE_MS = 5_000;
+const ENQUEUING_RECOVERY_GRACE_MS = 5_000;
 const ENQUEUING_RETRY_BASE_MS = 5_000;
 const ENQUEUING_RETRY_MAX_MS = 300_000;
 const ENQUEUING_MAX_RECOVERY_ATTEMPTS = 10;
@@ -2061,7 +2126,7 @@ export async function recoverEnqueuingRuns(t: Agent, now = Date.now()): Promise<
   if (rows.length === 0) return;
 
   const tenantStub = getTenantStub(t.env, cfg.tenantId);
-  const resolvedCfg = await t.ensurePiEngine().resolveDefaultConfig(cfg).catch(() => cfg);
+  let resolvedCfg: AgentConfig | undefined;
   for (const row of rows) {
     if (t.destroying) return;
     if (t.enqueuingRuns.has(row.id)) continue;
@@ -2082,6 +2147,7 @@ export async function recoverEnqueuingRuns(t: Agent, now = Date.now()): Promise<
 
     t.enqueuingRuns.add(row.id);
     try {
+      resolvedCfg ??= await t.ensurePiEngine().resolveDefaultConfig(cfg).catch(() => cfg);
       const adm = await tenantStub.acquireOrEnqueueRun({
         runId: row.id,
         agentId: cfg.id,
@@ -2100,10 +2166,7 @@ export async function recoverEnqueuingRuns(t: Agent, now = Date.now()): Promise<
           row.id,
         );
         if (updated.rowsWritten === 0) {
-          const current = readRunRowOrNull(t, row.id);
-          if (!current || current.status === "cancelled" || current.status === "completed" || current.status === "failed") {
-            releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId: row.id, preacquiredSlot: true });
-          }
+          releaseSlotIfGoneOrTerminal(t, cfg.tenantId, row.id);
           continue;
         }
         storePreRunHints(
@@ -2132,10 +2195,7 @@ export async function recoverEnqueuingRuns(t: Agent, now = Date.now()): Promise<
           row.id,
         );
         if (updated.rowsWritten === 0) {
-          const current = readRunRowOrNull(t, row.id);
-          if (!current || current.status === "cancelled" || current.status === "completed" || current.status === "failed") {
-            releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId: row.id, preacquiredSlot: true });
-          }
+          releaseSlotIfGoneOrTerminal(t, cfg.tenantId, row.id);
         }
       }
     } catch (err) {
