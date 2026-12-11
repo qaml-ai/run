@@ -490,6 +490,16 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
     const parsed = raw ? (JSON.parse(raw) as { tag?: string; args?: { tag?: string }; input?: { tag?: string } }) : {};
     const tag = parsed.args?.tag ?? parsed.input?.tag ?? parsed.tag ?? "default";
 
+    if (req.url?.endsWith("/systemone")) {
+      toolCounts.set(req.url, (toolCounts.get(req.url) ?? 0) + 1);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        answers: { spam: { type: "noul", noul: 0.2 } },
+        usage: { input_tokens: 1000, output_tokens: 0, cost: 0.000042 },
+      }));
+      return;
+    }
+
     if (req.url === "/tool/count") {
       const n = (toolCounts.get(tag) ?? 0) + 1;
       toolCounts.set(tag, n);
@@ -586,6 +596,7 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
         resumed_at: number | null;
         has_code: number;
         record_json: string;
+        state_json: string;
       }>;
       runs: Array<{ id: string; idempotency_key: string | null; status: string; prompt: string }>;
       children: Array<{ id: string; child_agent_id: string; child_agent_key: string; status: string }>;
@@ -615,6 +626,64 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
         { name: "hold_step", description: "Holds until released", parameters: countParams, url: `${toolUrl}/tool/hold` },
       ],
     });
+
+  await t.test("run_workflow decisions keep the parent scope and cached spend across eviction", async () => {
+    const send = async (path: string, method: string, body: unknown) => {
+      const res = await fetch(baseUrl + path, {
+        method, headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      assert.ok(res.ok, `${path} returned ${res.status}`);
+      return res;
+    };
+    for (const scope of ["host", "override", null]) {
+      const prefix = scope ? `/v2/key-scopes/${scope}` : "/v2";
+      await send(`${prefix}/providers/openrouter`, "PUT", {
+        apiKey: "test-only", baseUrl: `${toolUrl}/${scope ?? "tenant"}`,
+      });
+    }
+    for (const keyScope of ["override", null]) {
+      const tag = keyScope ?? "tenant";
+      const path = `/v2/agents/wf-decision-${tag}`;
+      const agent = await (await send(path, "PUT", {
+        model: "mock/default", builtins: ["workflows"], keyScope: "host",
+        tools: [{ name: "hold_step", description: "Hold", parameters: countParams, url: `${toolUrl}/tool/hold` }],
+      })).json() as { id: string };
+      const code = `
+        const ask = state => wf.decide({ model: "typesafe/jev-1.14", state, questions: { spam: { type: "noul", instructions: "Spam?" } } });
+        await ask("before");
+        await wf.tool("hold_step", { tag: "${tag}" });
+        return (await ask("after")).model;
+      `;
+      const gate = armHold();
+      try {
+        const args = JSON.stringify({ code, wait: false, budgetUsd: 1 });
+        await send(path + "/runs", "POST", { prompt: `[CALL:run_workflow(${args})]`, keyScope, wait: true });
+        const row = await until(async () => (await peek(agent.id)).workflows[0],
+          w => !!w && (w.status !== "running" || toolCounts.has("hold:" + tag)), "decision before eviction");
+        assert.equal(row.status, "running", row.record_json);
+        assert.equal(toolCounts.get(`/${tag}/systemone`), 1);
+        const state = JSON.parse(row.state_json);
+        assert.equal(state.decisionKeyScope, keyScope);
+        assert.equal(state.totalCostUsd, 0.000042);
+        assert.equal(JSON.parse(row.record_json).costUsd, 0.000042);
+        await resetAgent(agent.id);
+      } finally {
+        gate.release();
+      }
+      await wakeAgent(agent.id);
+      const done = await until(async () => (await peek(agent.id)).workflows[0],
+        w => !!w && w.status !== "running", "decision after eviction");
+      assert.equal(done.status, "completed", done.record_json);
+      assert.ok(done.resume_count > 0);
+      const record = JSON.parse(done.record_json);
+      assert.equal(record.result, "openrouter/typesafe/jev-1.14");
+      assert.equal(record.costUsd, 0.000084);
+      assert.deepEqual(record.perModel[record.result], { steps: 2, costUsd: 0.000084 });
+      assert.equal(toolCounts.get(`/${tag}/systemone`), 2, "cached decision was not repeated");
+      assert.equal(toolCounts.has("/host/systemone"), false);
+    }
+  });
 
   await t.test("wait:false multi-step workflow resumes automatically via DO alarm after mid-run restart, replaying finished steps and reattaching wf.agent", async () => {
     const agent = await makeAgent("wf-resume-idem");

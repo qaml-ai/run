@@ -165,6 +165,8 @@ export function workflowRunnerAuth(auth: AuthContext): WorkflowRunnerAuth {
 }
 
 export interface WorkflowPersistedState {
+  /** Scope at creation. An explicit null selects tenant-wide keys even if the host has a scope. */
+  decisionKeyScope?: string | null;
   budgetUsd?: number | null;
   totalCostUsd?: number;
   perModel?: Record<string, WorkflowPerModelUsage>;
@@ -565,7 +567,7 @@ export interface WorkflowExecutionController {
   readonly signal: AbortSignal;
   readonly callbacks: Pick<
     WorkflowHostCallbacks,
-    "runDecisionStep" | "runOtherAgentStep" | "afterRunStepCached" | "beginPhase" | "endPhase" | "restoreOpenPhase" | "restoreClosedPhase"
+    "runDecisionStep" | "persistDecisionTx" | "runOtherAgentStep" | "afterRunStepCached" | "beginPhase" | "endPhase" | "restoreOpenPhase" | "restoreClosedPhase"
   >;
   emitStarted(): void;
   getTotalCostUsd(): number;
@@ -691,18 +693,20 @@ export function createWorkflowExecutionController(
         : null;
 
   const runnerAuth: WorkflowRunnerAuth | null = body.runnerAuth ?? restored?.runnerAuth ?? null;
-  const inheritedParentActor =
-    body.actor === undefined && restored?.actor === undefined && parentRunId
-      ? t.ctx.storage.sql
-          .exec<{ actor: string | null }>(`SELECT actor FROM runs WHERE id = ?1 LIMIT 1`, parentRunId)
-          .toArray()[0]?.actor ?? null
-      : null;
+  const parent = parentRunId && !restore?.isResume
+    ? t.ctx.storage.sql.exec<{ actor: string | null; billing_key_scope: string | null }>(
+        `SELECT actor, billing_key_scope FROM runs WHERE id = ?1 LIMIT 1`, parentRunId,
+      ).toArray()[0]
+    : undefined;
+  const decisionKeyScope = restored?.decisionKeyScope !== undefined
+    ? restored.decisionKeyScope
+    : parent ? parent.billing_key_scope : cfg.keyScope ?? null;
   const actor: string | null =
     typeof body.actor === "string" && body.actor.trim()
       ? body.actor.trim()
       : typeof restored?.actor === "string" && restored.actor.trim()
         ? restored.actor.trim()
-        : inheritedParentActor;
+        : parent?.actor ?? null;
   const allowInteractivePark = restored?.allowInteractivePark ?? (body.wait === false);
   const checkedDefinitions = new Set<string>();
 
@@ -764,6 +768,7 @@ export function createWorkflowExecutionController(
       notifyWebhook,
       runnerAuth,
       actor,
+      decisionKeyScope,
       allowInteractivePark,
       maxChildren,
       maxWallMs,
@@ -783,7 +788,7 @@ export function createWorkflowExecutionController(
     );
   };
 
-  const persistDurableState = (statusOverride?: WorkflowStatus) => {
+  const persistDurableState = (statusOverride?: WorkflowStatus, strict = false) => {
     if (t.destroying) return;
     const base = getBaseRecord();
     const status = statusOverride ?? (idle ? "idle" : "running");
@@ -798,6 +803,7 @@ export function createWorkflowExecutionController(
       perModel: modelSummary,
     };
     writeRecord(updated);
+    if (strict) return persistStateJsonTx();
     try {
       persistStateJsonTx();
     } catch {
@@ -1317,11 +1323,13 @@ export function createWorkflowExecutionController(
       finalize(record, err);
     },
     callbacks: {
+      // MONEY: a cached decision skips execution on replay, so its spend must commit with its delivery.
+      persistDecisionTx: () => persistDurableState(undefined, true),
       async runDecisionStep(request, signal) {
         assertActive();
         if (cfg.workflowRoster) throw apiError("workflow_target_forbidden", "Decisions are unavailable under a workflow roster");
         await waitWhilePausedForBudget();
-        const result = await runCodemodeDecision(t.env, cfg.tenantId, request, cfg.keyScope, actor,
+        const result = await runCodemodeDecision(t.env, cfg.tenantId, request, decisionKeyScope, actor,
           AbortSignal.any([signal, abortController.signal]), (model, cost) => {
             totalCostUsd = Number((totalCostUsd + cost).toFixed(8));
             innerBudget?.recordSpend(cost);

@@ -281,6 +281,25 @@ test("fallbackModels: only when asked, reported in fallbackFrom; explicit OpenRo
   );
 });
 
+test("a default batch without Workers AI falls back once for the whole request", async () => {
+  const { env, settlements } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "platform-or-key" } });
+  const calls = stubSystemOne(() => Response.json({
+    answers: { spam: { type: "noul", noul: 0.2 } }, usage: { input_tokens: 100, output_tokens: 0 },
+  }));
+  const items = ["one", "two"].map(state => ({ state, questions: { spam: { type: "noul" as const, instructions: "Spam?" } } }));
+  await assert.rejects(() => runDecisionClassifier(env, "t_test", { items }),
+    (e: unknown) => e instanceof ApiError && e.code === "decision_model_unavailable");
+  const out = await runDecisionClassifier(env, "t_test", { items, fallbackModels: ["typesafe/jev-1.14"] });
+  assert.equal(out.model, "openrouter/typesafe/jev-1.14");
+  assert.deepEqual(out.fallbackFrom?.map(f => [f.model, f.code]), [["cloudflare/clef-2", "decision_model_unavailable"]]);
+  assert.ok("results" in out);
+  assert.equal(out.results.length, 2);
+  assert.ok(out.results.every(item => "answers" in item));
+  assert.equal(calls.length, 2);
+  assert.equal(settlements.length, 1);
+  assert.equal(settlements[0]?.responseCount, 2);
+});
+
 test("explicit Jev decisions preserve scoped and tenant-wide Jev keys on starter accounts", async () => {
   for (const keyScope of [undefined, "team"]) {
     const { env } = mockEnv({ starterOnly: true, providers: { openrouter: { provider: "openrouter", apiKey: "own-key" } as ProviderCredentials } });

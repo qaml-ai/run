@@ -117,6 +117,7 @@ export interface WorkflowHostCallbacks {
   putCachedStep(scope: string, stepKey: string, value: unknown): void;
   deleteCachedStep?(scope: string, stepKey: string): void;
   isEpochCurrent?(): boolean;
+  persistDecisionTx?(): void;
   runDecisionStep?(request: unknown, signal: AbortSignal): Promise<unknown>;
   runAgentStep(prompt: string, opts?: Record<string, unknown>, meta?: WorkflowStepMeta): Promise<unknown>;
   runBashStep(command: string, opts?: Record<string, unknown>, meta?: WorkflowStepMeta): Promise<unknown>;
@@ -157,6 +158,7 @@ export interface WorkflowHostCallbacks {
     value: unknown;
     isControl: boolean;
     preserveResultJson?: boolean;
+    afterCommitTx?: () => void;
   }): { deliverySeq: number; deliveredAt: number };
   onParkBarrierReady?(waitIds: readonly string[]): {
     parked: boolean;
@@ -1379,6 +1381,7 @@ export async function executeAgentWorkflow(
           value: storedValue,
           isControl,
           preserveResultJson,
+          ...(prepared.op === "wf:decide" ? { afterCommitTx: callbacks.persistDecisionTx } : {}),
         });
         seq = recorded.deliverySeq;
         at = recorded.deliveredAt;

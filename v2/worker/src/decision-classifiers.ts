@@ -114,13 +114,17 @@ export interface JevResult {
  * (on plain workerd a shim binding implements this call); a deployment that lacks it anyway answers
  * decision_model_unavailable rather than another model.
  */
-export async function runWorkersAi(env: Pick<Env, "AI">, model: string, input: unknown): Promise<unknown> {
-  const ai = (env as { AI?: Partial<Env["AI"]> }).AI;
+export function requireWorkersAi(env: Pick<Env, "AI">, model: string) {
+  const ai = env.AI;
   // A self-host shim that implements only websearch has no `run`: unavailable, never another model.
   if (!ai || typeof ai.run !== "function") {
     throw new ApiError(503, "decision_model_unavailable", `${model}: this deployment's Workers AI binding does not run models`);
   }
-  return ai.run(model as never, input as never);
+  return ai;
+}
+
+export async function runWorkersAi(env: Pick<Env, "AI">, model: string, input: unknown): Promise<unknown> {
+  return requireWorkersAi(env, model).run(model as never, input as never);
 }
 
 /**

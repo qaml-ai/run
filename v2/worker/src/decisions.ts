@@ -15,7 +15,7 @@ import {
   warmOpenRouterPrice,
 } from "./pi/models.ts";
 import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model-ids.ts";
-import { canonicalDecisionModel, classifyWithJev, decisionModelSpec, type JevResult } from "./decision-classifiers.ts";
+import { canonicalDecisionModel, classifyWithJev, decisionModelSpec, requireWorkersAi, type JevResult } from "./decision-classifiers.ts";
 import { modelErrorFromProvider } from "./pi/provider-errors.ts";
 import { assertMockModelAllowed } from "./lib/runtime-env.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
@@ -1161,6 +1161,9 @@ async function runStructuredBatchDecision(
     },
     "Estimated decision batch cost exceeds available budget",
   );
+  // A missing binding affects the whole batch. Let the request's fallback loop choose another host.
+  const spec = decisionModelSpec(ctx.model);
+  if (spec?.host === "cloudflare") requireWorkersAi(env, spec.wireId);
 
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
