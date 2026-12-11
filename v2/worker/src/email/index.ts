@@ -1,7 +1,7 @@
 import type { Env } from "../types.ts";
 import { logEvent, withTimeout } from "../lib/reliable.ts";
 import { classifyEmailError } from "./errors.ts";
-import { memoryOutbox, recordMessage } from "./outbox.ts";
+import { emailConfigured, memoryOutbox, recordMessage } from "./outbox.ts";
 import { cleanFromName, parseSender, validMessage } from "./validation.ts";
 
 export type EmailMessage = {
@@ -19,9 +19,7 @@ export type SendResult =
   | { status: "not_configured" }
   | { status: "failed"; error: string; retryable: boolean };
 
-export function emailConfigured(env: Env): boolean {
-  return Boolean(env.EMAIL || memoryOutbox(env));
-}
+export { emailConfigured };
 
 export async function sendEmail(env: Env, message: EmailMessage, opts: { signal?: AbortSignal } = {}): Promise<SendResult> {
   const start = Date.now();

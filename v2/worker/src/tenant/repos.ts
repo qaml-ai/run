@@ -1,9 +1,8 @@
 // TenantDO skills and repos.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Tenant } from "./context.ts";
-import { CamelFsClient } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
-import { compareSlug, normalizeAndValidateSkill, selectSkillsBySelectors, type SkillRecord, type SkillSummary, type SkillUpsertInput } from "../skills.ts";
+import type { SkillRecord, SkillSummary, SkillUpsertInput } from "../skills.ts";
 import { ApiError, extractApiError } from "../types.ts";
 import { type RepoRecord, TENANT_REPO_DELETIONS_JOB, parsePaginationCursor } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
@@ -12,10 +11,16 @@ import { kickTenantWebhookOutbox } from "./cma-webhooks.ts";
 import { recordOpsAuditSync } from "./ops.ts";
 import { scheduleJob } from "./runtime.ts";
 
+async function camelfsClient(t: Tenant, tenantId: string) {
+  const { CamelFsClient } = await import("../camelfs.ts");
+  return new CamelFsClient(t.env, tenantId);
+}
+
 // ---- 4b. Tenant-Scoped Skills ----
 
 export async function upsertSkill(t: Tenant, slug: string, input: SkillUpsertInput): Promise<SkillSummary> {
   requireProfile(t);
+  const { compareSlug, normalizeAndValidateSkill } = await import("../skills.ts");
   const normalized = await normalizeAndValidateSkill(slug, input);
   const now = Date.now();
   const tagsJson = JSON.stringify(normalized.tags);
@@ -109,6 +114,8 @@ export async function listSkills(t: Tenant, opts?: { prefix?: string; tag?: stri
          FROM skills ORDER BY slug ASC`,
     )
     .toArray();
+  if (rows.length === 0) return [];
+  const { compareSlug } = await import("../skills.ts");
 
   const prefix = opts?.prefix?.trim() || "";
   const tagLower = opts?.tag?.trim().toLowerCase() || "";
@@ -207,6 +214,7 @@ export async function resolveSkills(t: Tenant, selectors: string[]): Promise<Ski
     )
     .toArray();
 
+  const { selectSkillsBySelectors } = await import("../skills.ts");
   const matchedRows = selectSkillsBySelectors(rows, cleaned);
   return matchedRows.map((row) => ({
     slug: row.slug,
@@ -249,7 +257,7 @@ export async function createRepo(t: Tenant, body?: {
   let commit = body?.commit ?? "";
 
   if (!lineage) {
-    const cfs = new CamelFsClient(t.env, profile.id);
+    const cfs = await camelfsClient(t, profile.id);
     const calledAt = Date.now();
     const created = await cfs.createLineage(undefined, body);
     const lineageMs = Date.now() - calledAt;
@@ -478,7 +486,7 @@ export async function deleteAgentOwnedRepos(t: Tenant, agentId: string): Promise
   const pending = sql.exec<{ lineage: string; repo_id: string }>(
     `SELECT lineage, repo_id FROM repo_lineage_deletions WHERE agent_id = ?1`, agentId,
   ).toArray();
-  const cfs = new CamelFsClient(t.env, profile.id);
+  const cfs = await camelfsClient(t, profile.id);
   for (const { lineage, repo_id } of pending) {
     try {
       await cfs.deleteLineage(lineage);
@@ -518,7 +526,7 @@ async function scheduleRepoDeletionSweep(t: Tenant): Promise<void> {
 
 async function drainLineagesBestEffort(t: Tenant, profileId: string, lineages: Array<{ lineage: string }>): Promise<void> {
   if (lineages.length === 0) return;
-  const sql = t.ctx.storage.sql, cfs = new CamelFsClient(t.env, profileId);
+  const sql = t.ctx.storage.sql, cfs = await camelfsClient(t, profileId);
   for (const { lineage } of lineages) {
     try {
       await cfs.deleteLineage(lineage);
@@ -609,7 +617,7 @@ export function deleteRepoTokensForRepoSync(t: Tenant, repoId: string, now = Dat
 export async function deleteRepo(t: Tenant, repoId: string): Promise<{ deleted: true }> {
   const profile = requireProfile(t);
   const repo = await t.getRepo(repoId);
-  const cfs = new CamelFsClient(t.env, profile.id);
+  const cfs = await camelfsClient(t, profile.id);
   try {
     await cfs.deleteLineage(repo.lineage);
   } catch (err) {

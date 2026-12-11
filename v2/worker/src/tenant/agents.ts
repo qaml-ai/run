@@ -9,7 +9,7 @@ import { attachesCredential, type CredentialAttachment } from "../credentials/na
 import { requestsDefaultModel, type PlatformBilling } from "../starter-credit.ts";
 import { assertModelNotRetired, concreteModelId, getProviderLookupCandidates } from "../model-ids.ts";
 import { foldAgentKey, prefixRangeEnd } from "../lib/agent-key-prefix.ts";
-import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../browser.ts";
+import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../lib/browser-defaults.ts";
 import { ApiError, extractApiError, normalizeCompactOnIdleConfig, type AgentUpsertInput, type AuthContext, type ProviderCredentials } from "../types.ts";
 import { referencesGitHubCredential, refuseGitHubRepos } from "../lib/github-repos.ts";
 import { type AgentIndexEntry, type AgentListEntry, type AgentListOptions, type AgentListPage, type PrepareAgentParams, type PreparedAgent, type SealedProviderRow, type TenantProfile, type VerifiedApiKey, extractAgentFeatureKeys, parsePaginationCursor } from "./shared.ts";

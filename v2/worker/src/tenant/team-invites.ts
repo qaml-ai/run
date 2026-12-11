@@ -3,7 +3,7 @@ import { normalizeConsoleEmail } from "../../../shared/console-email.ts";
 import { primaryHostname } from "../../../shared/public-hosts.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { openSecretBound, randomId, sealSecretBound, sha256Hex, toBase64Url, vaultKeys } from "../crypto.ts";
-import { emailConfigured } from "../email/index.ts";
+import { emailConfigured } from "../email/outbox.ts";
 import { recordTeamMemberJoined } from "../funnel-analytics.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { logEvent } from "../lib/reliable.ts";
