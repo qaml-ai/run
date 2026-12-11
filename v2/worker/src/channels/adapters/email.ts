@@ -254,12 +254,14 @@ export const emailAdapter: ChannelAdapter = {
     const verified = senderVerified(verdict, from);
     const recipient = (req.headers["x-envelope-to"] ?? "").toLowerCase();
     const messageId = messageIds(message.messageId)[0] ?? (message.messageId ? oneLine(message.messageId) : `${req.headers["x-raw-sha256"] ?? crypto.randomUUID()}@local`);
-    const earlier = [...messageIds(message.references), ...messageIds(message.inReplyTo)];
-    const root = messageIds(message.references)[0] ?? messageIds(message.inReplyTo)[0] ?? messageId;
+    const refIds = messageIds(message.references);
+    const replyToIds = messageIds(message.inReplyTo);
+    const earlier = [...refIds, ...replyToIds];
+    const root = refIds[0] ?? replyToIds[0] ?? messageId;
     const subject = oneLine(message.subject ?? "").slice(0, 500) || "(no subject)";
     const body = newText(message.text ?? (message.html ? htmlToText(message.html) : ""));
     const text = `Subject: ${subject}\n\n${body.length > MAX_TEXT ? `${body.slice(0, MAX_TEXT)}\n(message truncated)` : body}`.trim();
-    const refs = [...new Set([...messageIds(message.references), messageId])];
+    const refs = [...new Set([...refIds, messageId])];
     const kept = refs.length > MAX_REFERENCES ? [refs[0]!, ...refs.slice(refs.length - MAX_REFERENCES + 1)] : refs;
     const files = attachmentsOf(message).map((attachment, index) => ({
       ref: `${req.storedKey}#${index}`,

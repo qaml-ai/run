@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { defineExtension, defineTool, type Extension, type ToolRegistration } from "@earendil-works/pi-durable";
 import { arr, obj, opt, str } from "@earendil-works/pi-schema";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
@@ -69,14 +70,19 @@ export function createChannelToolExtension(options: ChannelToolOptions): Extensi
         for (const rawPath of args.files) {
           const path = normalizeRepoPath(rawPath);
           const read = await cfs.read(repo.lineage, { at: repo.branch, path });
-          const bytes = read.base64 !== null
-            ? Uint8Array.from(atob(read.base64), char => char.charCodeAt(0))
-            : new TextEncoder().encode(read.content ?? "");
+          let bytes: Uint8Array;
+          if (read.base64 !== null) {
+            const buf = Buffer.from(read.base64, "base64");
+            bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+          } else {
+            bytes = new TextEncoder().encode(read.content ?? "");
+          }
           if (bytes.byteLength > MAX_FILE_BYTES) throw new ApiError(413, "file_too_large", `${path} is over 50 MB`);
           const name = path.slice(path.lastIndexOf("/") + 1) || "file";
+          const contentType = guessType(path);
           const r2Key = `channels/${cfg.channel.id}/out/${runId || "norun"}/${api.callId}/${name}`;
-          await options.env.MEDIA_BUCKET!.put(r2Key, bytes, { httpMetadata: { contentType: guessType(path) } });
-          files.push({ r2Key, name, contentType: guessType(path), size: bytes.byteLength });
+          await options.env.MEDIA_BUCKET!.put(r2Key, bytes, { httpMetadata: { contentType } });
+          files.push({ r2Key, name, contentType, size: bytes.byteLength });
         }
       }
       const to = args.conversation ? { conversation: args.conversation, ...(args.thread ? { thread: args.thread } : args.to === "new" ? { thread: "new" } : {}) }
