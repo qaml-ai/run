@@ -53,8 +53,11 @@ function OutOfCredit({ id, blocked }: { id?: string; blocked: boolean }) {
 
 function runError(error: unknown): ReactNode {
   const code = error instanceof ApiError ? error.code : (error as { code?: string } | null)?.code;
-  if (code === "insufficient_credits") return <>You&apos;re out of credit. <CreditWays /></>;
+  const starterModel = error instanceof ApiError ? error.starterCreditModel : (error as { starterCreditModel?: string } | null)?.starterCreditModel;
   const message = (error as { message?: string } | null)?.message;
+  if (code === "insufficient_credits") {
+    return starterModel && message ? <>{message} <CreditWays /></> : <>You&apos;re out of credit. <CreditWays /></>;
+  }
   return message ? `The agent couldn't answer: ${message}` : "The agent couldn't answer. Try again.";
 }
 

@@ -24,7 +24,7 @@ const client = new Anthropic({ baseURL: "https://run.camelai.com/anthropic", api
 const env = await client.beta.environments.create({ name: "coding" });
 const agent = await client.beta.agents.create({
   name: "Coder",
-  model: "azure/gpt-6.2-sol",
+  model: "azure/gpt-6-luna", // covered by the $1 starter credit; other models (e.g. azure/gpt-6.2-sol, claude-…) need added balance or BYOK
   system: "You are a careful software engineer. Work on a new branch, run the tests, and open a pull request.",
   tools: [{ type: "agent_toolset_20260401" }],
 });
@@ -82,6 +82,7 @@ curl -X PUT "$CAMELRUN_URL/v2/agents/fix-bot" \
     "instructions": "You fix bugs. Work on a new branch, commit, push it, and open a pull request.",
     "githubRepos": [{ "url": "https://github.com/acme/app", "token": "'"$GITHUB_TOKEN"'" }]
   }'
+# ("camelrun/default" resolves to azure/gpt-6-luna unless overridden in account settings.)
 
 curl -X POST "$CAMELRUN_URL/v2/agents/fix-bot/runs" \
   -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
@@ -189,7 +190,7 @@ What `delegate_task` does:
   preset, `{ branch, head, base, summary, testsPassed }`, read-only clone). Separate agent keys ensure PR tasks' write
   credentials and patch tasks' push-disabled clones never interfere with each other; within each mode the clone
   persists across tasks and tasks run one after another.
-- **Model**: `azure/gpt-6.2-sol` unless `model` names another (see `list_models`).
+- **Model**: `azure/gpt-6.2-sol` unless `model` names another (see `list_models`), or `azure/gpt-6-luna` on starter-credit-only accounts when `model` is omitted (the $1 starter credit covers only `azure/gpt-6-luna`; other models need added balance or BYOK).
 - **Budget**: `budgetUsd` (default $1, at most $25) is the task's (its run's) spend limit.
 - **Shared agent, unchanged by retries**: the repository's agent is reconfigured only when its model or credential
   differs, and never while another task runs on it (`409 agent_busy`: retry once it finishes, or leave `model` and

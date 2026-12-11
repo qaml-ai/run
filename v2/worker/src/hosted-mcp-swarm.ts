@@ -186,7 +186,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       inputs: z.array(z.unknown()).min(1).max(FAN_OUT_MAX_ITEMS).optional().describe("Alias for items"),
       preset: z.string().min(1).optional().describe(`Worker preset (default ${FAN_OUT_DEFAULT_PRESET}, which can run commands; camelrun/research for web-only lookups; camelrun/plain for no tools)`),
       definition: z.string().min(1).optional().describe("Slug of one of your definitions to run as each worker (instead of a preset)"),
-      model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's or definition's, else the account default)"),
+      model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's or definition's, else the account default; $1 starter credit covers azure/gpt-6-luna)"),
       repo: z.union([
         z.string().min(1),
         z.strictObject({

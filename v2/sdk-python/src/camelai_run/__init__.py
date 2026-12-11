@@ -2,7 +2,7 @@
 
 >>> from camelai_run import CamelRun
 >>> client = CamelRun()  # reads CAMELRUN_API_KEY
->>> agent = client.agents.upsert("support", model="openrouter/meta/muse-ember", instructions="Be concise.")
+>>> agent = client.agents.upsert("support", model="azure/gpt-6-luna", instructions="Be concise.")
 >>> run = agent.run("Hello")
 >>> print(run["text"])
 """

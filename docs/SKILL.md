@@ -12,7 +12,7 @@ The API is `https://run.camelai.com/v2`. An agent has a stable key, instructions
 - For an existing Hosted MCP connection, call `whoami` to verify the account. Otherwise, connect an MCP client to `https://run.camelai.com/mcp` and sign in. For example, run `codex mcp add camelrun --url https://run.camelai.com/mcp`, then `codex mcp login camelrun`.
 - For an app or shell, create a `cr_live_…` API key in the [console](https://run.camelai.com/console/tokens) and set `CAMELRUN_API_KEY` in the server environment. Check for the variable without printing it. Have the user set it if it is missing. Keep it out of source files, client-side code, and chat.
 
-Every new signup receives $1 in starter credit and $5 in infrastructure credit for runs using your own provider key (BYOK). On our keys, starter credit pays only for `azure/gpt-6-luna`; other platform model calls use prepaid credit. With your own key for any provider, starter credit (after the infrastructure credit) pays for agent time and VM, so you can try any model without adding credit. On BYOK, the provider bills you for its model calls. camelRun meters active agent time at $0.05 per agent-hour plus VM compute when used. Check the account with `GET /v2/me` and `GET /v2/billing`, or browse the [available models and provider keys](https://camelai.com/docs/camelrun/models-and-keys).
+Every new signup receives $1 in starter credit and $5 in infrastructure credit for runs using your own provider key (BYOK). The default model is `azure/gpt-6-luna` (when `model` is omitted or `camelrun/default`, unless overridden in account settings). On our keys, the $1 starter credit covers only `azure/gpt-6-luna`; other models need added balance or BYOK. With your own key for any provider, starter credit (after the infrastructure credit) pays for agent time and VM, so you can try any model without adding credit. On BYOK, the provider bills you for its model calls. camelRun meters active agent time at $0.05 per agent-hour plus VM compute when used. Check the account with `GET /v2/me` and `GET /v2/billing`, or browse the [available models and provider keys](https://camelai.com/docs/camelrun/models-and-keys).
 
 ## Create an agent and send a prompt
 
@@ -74,8 +74,7 @@ with CamelRun() as client:
 
 ### Hosted MCP
 
-First time: `start_agent({ key: "quickstart", message: "What is a durable agent?" })` creates the agent on the
-account default model (paid by the starter credit) and returns its first reply in one call. Step by step:
+First time: `start_agent({ key: "quickstart", message: "What is a durable agent?" })` creates the agent (defaulting to `azure/gpt-6-luna`, covered by the $1 starter credit) and returns its first reply in one call. Other models need added balance or BYOK. Step by step:
 
 1. `upsert_agent({ key: "quickstart", model: "azure/gpt-6-luna", instructions: "Answer in one sentence." })`
 2. `send_message({ agent: "quickstart", message: "What is a durable agent?" })`
@@ -86,4 +85,4 @@ account default model (paid by the starter credit) and returns its first reply i
 - Claude Managed Agents uses `https://run.camelai.com/anthropic/v1/*`. Set `baseURL: "https://run.camelai.com/anthropic"` in the Anthropic SDK, which adds `/v1` itself.
 - OpenAI Agents uses `https://run.camelai.com/openai/v1/*`. Set `baseURL: "https://run.camelai.com/openai/v1"` in the OpenAI SDK.
 
-Both accept a camelRun tenant API key. [camelRun v2 overview](https://camelai.com/docs/camelrun/overview) · [v1-to-v2 migration guide](https://camelai.com/docs/camelrun/v1-to-v2)
+Both accept a camelRun tenant API key. On starter-credit accounts, pass `model: "azure/gpt-6-luna"` (not `claude-*` or `gpt-*`) when creating compatibility agents/sessions until you add credits or a BYOK key. [camelRun v2 overview](https://camelai.com/docs/camelrun/overview) · [v1-to-v2 migration guide](https://camelai.com/docs/camelrun/v1-to-v2)

@@ -345,7 +345,7 @@ npx wrangler deploy -c svg-renderer/wrangler.mine.jsonc
 node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/check-worker-config.ts worker/wrangler.mine.jsonc
 docker version >/dev/null && npx wrangler deploy -c worker/wrangler.mine.jsonc --secrets-file ~/camelrun-secrets/worker.json
 npx wrangler deploy -c ops-mcp/wrangler.mine.jsonc
-(cd .. && npm ci && npm run build:console)      # the ingress serves console/dist, with /SKILL.md and /llms-full.txt
+(cd .. && npm ci && npm run build:console)      # the ingress serves console/dist, with /SKILL.md, /llms.txt and /llms-full.txt
 npx wrangler deploy -c ingress/wrangler.mine.jsonc --secrets-file ~/camelrun-secrets/ingress.json
 ```
 
@@ -458,7 +458,7 @@ All in the example configs; you only change resource names.
 | `IMAGES` | Cloudflare Images | API | Images | WebP and GIF to PNG for tool images and SVG. Missing: `image_conversion_unavailable` |
 | `CF_VERSION_METADATA` | Version metadata | API | Optional | `GET /v2/version` reports the Worker version id and its tag. Deploy with `wrangler deploy --tag <commit>` to report the commit. Missing: `/v2/version` reports `null`s |
 | `SVG_RENDERER` | Service `camelrun-v2-svg-renderer` | API | SVG | Missing: `svg_renderer_unavailable` |
-| `ASSETS` | Static assets `console/dist` | ingress | Console | The console app, the ops dashboard and the onboarding documents (`/SKILL.md`, `/llms-full.txt`) |
+| `ASSETS` | Static assets `console/dist` | ingress | Console | The console app, the ops dashboard and the onboarding documents (`/SKILL.md`, `/llms.txt`, `/llms-full.txt`) |
 | `V2` | Service, the API Worker | ingress, ops-mcp | Required | Everything the ingress forwards, and the ops reports and actions the ops-mcp Worker calls |
 | `OPS_MCP` | Service `camelrun-v2-ops-mcp` | ingress | Ops MCP | `/ops/mcp` and `/ops/scan-login/mcp`. The ingress authorizes the request, then calls this Worker with the operator and the credential it forwards to the API Worker. Missing: those routes answer `503` (`ops_mcp_unconfigured`) |
 

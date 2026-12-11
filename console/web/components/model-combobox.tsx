@@ -185,7 +185,7 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
               )}
             </Combobox.List>
             <div className="text-muted-foreground border-t px-3 py-2 text-xs/4">
-              Some models run only on your own provider key.{" "}
+              Starter credit covers <span className="font-mono">azure/gpt-6-luna</span>; other models need credit or your own key.{" "}
               <Link to="settings/models" className="text-foreground underline underline-offset-4 whitespace-nowrap">Add a key</Link>
             </div>
           </Combobox.Popup>

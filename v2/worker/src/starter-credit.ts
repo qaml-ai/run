@@ -1,4 +1,7 @@
+import { starterCreditRefusal } from "./funding-guard.ts";
 import { ApiError } from "./types.ts";
+
+export { starterCreditRefusal };
 
 export const SELF_SERVE_STARTER_CREDIT_USD = 1;
 export const STARTER_CREDIT_MODEL = "azure/gpt-6-luna";
@@ -8,7 +11,8 @@ export function isStarterCreditModel(rawModel: string | null | undefined): boole
 }
 
 export function requestsDefaultModel(model: string | null | undefined): boolean {
-  return model == null || model.trim() === "camelrun/default";
+  const trimmed = model?.trim();
+  return !trimmed || trimmed === "camelrun/default";
 }
 
 export interface PlatformBilling {
@@ -28,6 +32,23 @@ export interface PlatformBilling {
  */
 export function isInternalBilling(billing: Pick<PlatformBilling, "billingMode"> | null | undefined, configuredFirstParty = false): boolean {
   return configuredFirstParty || billing?.billingMode === "internal";
+}
+
+/** Whether a tenant runs solely on starter credit (no cash balance, positive starter credit, not internal billing). */
+export function isStarterOnlyBilling(billing: PlatformBilling | null | undefined, configuredFirstParty = false): boolean {
+  return Boolean(billing) && (billing?.balanceUsd ?? 0) <= 0 && (billing?.starterCreditUsd ?? 0) > 0 && !isInternalBilling(billing, configuredFirstParty);
+}
+
+/** Resolves an omitted preset model to the tenant's starter-aware default when the account has only starter credit. */
+export async function resolveStarterPresetModel(opts: {
+  explicitModel?: string;
+  configuredFirstParty: boolean;
+  getProfile?: () => Promise<(PlatformBilling & { defaultModel?: string; effectiveDefaultModel?: string; starterCreditModel?: string }) | null>;
+}): Promise<string | undefined> {
+  if (opts.explicitModel || typeof opts.getProfile !== "function") return opts.explicitModel;
+  const profile = await opts.getProfile();
+  if (!isStarterOnlyBilling(profile, opts.configuredFirstParty)) return undefined;
+  return profile!.effectiveDefaultModel ?? profile!.starterCreditModel ?? profile!.defaultModel ?? STARTER_CREDIT_MODEL;
 }
 
 /** Whether the monthly cap refuses work: always for prepaid tenants, only with a hard cap for internal ones. */
@@ -56,16 +77,10 @@ export function assertPlatformFunds(billing: PlatformBilling | null, model?: str
   const starter = billing?.starterCreditUsd ?? 0;
   const available = cash + (isStarterCreditModel(model) ? starter : 0);
   if (available > 0) return Math.min(available, monthlyRemaining);
-  throw new ApiError(402, "insufficient_credits", starter > 0
-    ? starterCreditRefusal()
-    : "Tenant balance is exhausted. Add credits or configure a BYOK provider key.");
-}
-
-/**
- * The refusal for a platform-billed model other than Luna while only starter credit is left. It names the free
- * path: on the tenant's own provider key (any provider) the starter credit still pays for agent time and VM.
- */
-export function starterCreditRefusal(): string {
-  return `Starter credit covers ${STARTER_CREDIT_MODEL} on our keys. To use other models free of model charges, ` +
-    "add your own provider key (BYOK); your starter credit still covers agent time and VM. Or add credits to use this model on our keys.";
+  if (starter > 0) {
+    throw new ApiError(402, "insufficient_credits", starterCreditRefusal(starter, model, STARTER_CREDIT_MODEL), {
+      starterCreditModel: STARTER_CREDIT_MODEL,
+    });
+  }
+  throw new ApiError(402, "insufficient_credits", "Tenant balance is exhausted. Add credits or configure a BYOK provider key.");
 }

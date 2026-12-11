@@ -78,7 +78,7 @@ const ifNoneMatchField = z.string().optional().describe('Set "*" for create-only
  * validation is enforced strictly in `sanitizeMcpConfigInput` and shared core normalizers.
  */
 export const sharedAgentConfigFields = {
-  model: z.string().min(1).optional().describe("Model ID. Omit for account default (starter credit)."),
+  model: z.string().min(1).optional().describe("Model ID. Omit for account default ($1 starter credit covers azure/gpt-6-luna; others need balance or BYOK)."),
   thinkingLevel: z.enum(THINKING_LEVELS).optional().describe("Thinking"),
   instructions: z.string().optional().describe("Instructions"),
   language: z.string().nullable().optional().describe("BCP 47 tag or null"),

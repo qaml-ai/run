@@ -44,8 +44,7 @@ curl -s $BASE/v2/agents/quickstart/runs -H "$AUTH" -H "Content-Type: application
   -d '{"prompt":"Write a haiku about durable agents."}' | jq -r .text
 ```
 
-The example uses the starter-credit model. To choose another model, list the
-models and pass an `id` as `model` in the upsert:
+The default model is `azure/gpt-6-luna` (when `model` is omitted or `camelrun/default`, unless overridden via `PATCH /v2/settings`). New accounts receive **$1 in free starter credit** — which on platform keys covers only `azure/gpt-6-luna` — plus **$5 in infrastructure credit** for BYOK runs. Other models (including `claude-*` and `gpt-*` on the compatibility APIs, where starter-credit accounts must pass `model: "azure/gpt-6-luna"`) need added balance at [Billing](https://run.camelai.com/console/settings/billing) or your own provider key (BYOK, where starter credit still covers agent time and VM compute for any model). To choose another model, list the available models and pass an `id` as `model` in the upsert:
 
 ```sh
 curl -s "$BASE/v2/models?available=true" -H "$AUTH" | jq -r '.[].id'

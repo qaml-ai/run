@@ -41,6 +41,7 @@ import { boundFilesChanged } from "./lib/files-changed.ts";
 import { hasInteractiveWait, isInteractiveWorkflowWait } from "./lib/codemode-park-policy.ts";
 import { DeadlineError, readStreamBounded, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
 import { listV2ModelsPage, MODELS_PAGE_DEFAULT, MODELS_PAGE_MAX } from "./models.ts";
+import { requestsDefaultModel } from "./starter-credit.ts";
 import {
   OAUTH_ACCESS_PREFIX,
   oauthIssuerFor,
@@ -142,7 +143,7 @@ Available topics (call read_docs with topic, or read MCP resource camelrun://doc
 - auth: API keys, agent tokens, and RFC 9728 discovery metadata
 - workflows: run_workflow
 
-Full docs: https://camelai.com/docs/camelrun/overview`,
+Full docs: https://run.camelai.com/llms.txt · https://run.camelai.com/SKILL.md · https://camelai.com/docs/camelrun/overview`,
 
   overview: `# CamelRun v2 Overview
 
@@ -151,6 +152,7 @@ Base URL: {{BASE_URL}}
 - Per-Agent MCP: POST /v2/agents/:idOrKey/mcp (Bearer cr_live_... or agt_tok_...)
 - REST API: /v2/agents, /v2/definitions, /v2/skills, /v2/repos, /v2/models, /v2/billing
 
+New accounts include $1 free starter credit covering azure/gpt-6-luna on platform keys (other models need added balance or BYOK; on BYOK starter/infra credit covers agent time and VM for any model).
 Agents are durable and keyed: the same key always refers to the same agent and its conversation history until deleted.
 Most tools accept either an agent's key or its ID (agt_...).
 
@@ -346,20 +348,20 @@ interface WaitingElicitation {
 
 const waitingElicitations = new Map<string, WaitingElicitation>();
 
-const HOSTED_MCP_INSTRUCTIONS = `First time? Create an agent and talk to it: start_agent({ key, message }) does both in one call (the account default model, paid by the new account's starter credit). Or call upsert_agent({ key }) and then send_message({ agent: key, message }). whoami shows agentCount and, while it is 0, a next_step.
+const HOSTED_MCP_INSTRUCTIONS = `First time? Create an agent and talk to it: start_agent({ key, message }) does both in one call (defaulting to azure/gpt-6-luna, paid by the new account's $1 starter credit). Or call upsert_agent({ key }) and then send_message({ agent: key, message }). whoami shows agentCount and, while it is 0, a next_step.
 
 Manage durable agents, definitions, skills, schedules, CamelFS repositories, and account billing on CamelRun v2 ({{BASE_URL}}).
 
 - An agent is durable and keyed: the same key refers to the same agent and its conversation history until deleted. Agent tools accept either the agent's key or its id (agt_...).
 - Use start_agent to create an agent and send its first message in one call, upsert_agent to create or update an agent, configure_agent to patch specific settings, fork_agent to branch an agent's history/repo, and send_message to run a prompt. No call here waits on a run longer than 45 s: a run still going returns status "running" with a taskId and cursor; keep polling task_status({ taskId, cursor }) until it settles (or pass wait: false and poll from the start).
-- Omit model in upsert_agent or upsert_definition to use the account default (whoami shows defaultModel and any starterCreditUsd/starterCreditModel; starter credit covers azure/gpt-6-luna on platform keys with no payment upfront; with the account's own provider key for any provider, starter credit covers agent time and VM for any model).
+- Omit model in upsert_agent or upsert_definition to use the account default (whoami shows defaultModel and any starterCreditUsd/starterCreditModel; the $1 starter credit only covers azure/gpt-6-luna on platform keys, other models need added balance or BYOK; with the account's own provider key for any provider, starter credit covers agent time and VM for any model).
 - If a run pauses with status "input_required", inspect pending items with list_inputs and call answer_input with the inputId to resume the turn.
 - Use list_schedules, add_schedule, and delete_schedule to manage cron, interval, or one-shot wake-ups.
 - Use list_repos (paginated), list_files, read_file, write_file, and grep_files to inspect and edit versioned CamelFS repositories, and read_docs for concise API/MCP reference.`;
 
 /** whoami's `next_step` while the account has no agents. */
 const FIRST_AGENT_NEXT_STEP =
-  "No agents yet. Call start_agent({ key: \"my-first-agent\", message: \"...\" }) to create one and send its first message (the default model, covered by the starter credit), or upsert_agent({ key }) and then send_message({ agent: key, message }).";
+  "No agents yet. Call start_agent({ key: \"my-first-agent\", message: \"...\" }) to create one and send its first message (defaults to azure/gpt-6-luna, covered by the $1 starter credit), or upsert_agent({ key }) and then send_message({ agent: key, message }).";
 
 const withBaseUrl = (text: string, origin: string) => text.replaceAll("{{BASE_URL}}", origin);
 const publicOriginFor = (request: Request, env: Env): string =>
@@ -1399,7 +1401,7 @@ export function createTenantMcpServer(
   if (auth.kind !== "oauth") registerAdminTools({ env, ctx, auth, tenantStub, publicOrigin, rawBearer: session.rawBearer ?? null, dispatch, register: register as never });
 
   register("list_models", "List models",
-    `List LLM models available to this account, ${MODELS_PAGE_DEFAULT} per page by default, with the account's defaultModel and the total that match. Each model is compact (id, provider, modelId, reasoning, contextWindow, cost in USD per million input/output tokens, available); OpenRouter models (\`openrouter/*\`) return cost: null with pricingNote ("At cost via OpenRouter") and pricingUrl ("https://openrouter.ai/models"). Pass detail: true for maxTokens, input types, cache and tiered prices. The same model can be listed under several providers (e.g. azure/, openai/, openrouter/openai/): filter with provider or query. You rarely need this: omit model in upsert_agent or fan_out to use the account default (fan_out with a definition uses the definition's model; delegate_task defaults to its preset's model). Note: on platform keys, starter credit on new accounts covers only starterCreditModel from whoami (with the account's own provider key it covers agent time and VM for any model).`,
+    `List LLM models available to this account, ${MODELS_PAGE_DEFAULT} per page by default, with the account's defaultModel and the total that match. Each model is compact (id, provider, modelId, reasoning, contextWindow, cost in USD per million input/output tokens, available); OpenRouter models (\`openrouter/*\`) return cost: null with pricingNote ("At cost via OpenRouter") and pricingUrl ("https://openrouter.ai/models"). Pass detail: true for maxTokens, input types, cache and tiered prices. The same model can be listed under several providers (e.g. azure/, openai/, openrouter/openai/): filter with provider or query. You rarely need this: omit model in upsert_agent or fan_out to use the account default (fan_out with a definition uses the definition's model; delegate_task defaults to its preset's model (or azure/gpt-6-luna on starter-credit-only accounts)). Note: on platform keys, new accounts' $1 starter credit covers only starterCreditModel from whoami (azure/gpt-6-luna); other models need added balance or BYOK (on your own provider key, starter credit covers agent time and VM for any model).`,
     {
       available: z.boolean().optional()
         .describe("Only models available to this account (default true); false adds the rest, each with its unavailableReason"),
@@ -1523,7 +1525,7 @@ export function createTenantMcpServer(
   registerAgent("get_agent", "Get agent",
     "Get an agent's configuration, sandbox defaults/status, active/last run, and pending inputs (credentials redacted).",
     {}, readAnn, async (_args, { entry, stub }) => readAgentView(env, stub, {
-      defaultModel: entry.model === "camelrun/default"
+      defaultModel: requestsDefaultModel(entry.model)
         ? (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
         : undefined,
     }), "agent:read");
@@ -1536,7 +1538,7 @@ export function createTenantMcpServer(
     agentUpsertFields, { ...addAnn, idempotentHint: true }, upsertAgent, { scope: "agent:admin" });
 
   register("start_agent", "Start an agent",
-    `Create or update a keyed agent (omit model for account default) and send its first prompt. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); running returns taskId/cursor for task_status.`,
+    `Create or update a keyed agent (omit model for account default, azure/gpt-6-luna unless overridden; $1 starter credit covers only azure/gpt-6-luna) and send its first prompt. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); running returns taskId/cursor for task_status.`,
     startAgentFields, { ...addAnn, openWorldHint: true }, async ({ key, message, wait, waitSeconds, ...config }, extra) => {
       // Creating needs agent:admin (checked by register) and the first message agent:run; OAuth sessions hold both.
       if (auth.kind !== "oauth") assertTenantScope(auth, "agent:run");

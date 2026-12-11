@@ -17,7 +17,7 @@ import { performance } from "node:perf_hooks";
 const here = dirname(fileURLToPath(import.meta.url));
 const keep = process.argv.includes("--keep");
 const debug = process.env.DEBUG_EVENTS === "1";
-const model = process.env.CAMELRUN_MODEL ?? "openrouter/openai/gpt-6-luna";
+const model = process.env.CAMELRUN_MODEL ?? "azure/gpt-6-luna";
 const agentKey = `x-demo-coding-${Date.now().toString(36)}`;
 const outDir = join(here, "out");
 await rm(outDir, { recursive: true, force: true });

@@ -1,8 +1,8 @@
 // PiAgentEngine usage and billing: slots, VM time, tool and browser usage, paid-tool admission, run admission, pending costs.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
-import { assertPlatformFunds, isInternalBilling, isStarterCreditModel, requestsDefaultModel } from "../starter-credit.ts";
-import { reportFundingBlocked, withFundingReport } from "../funding-guard.ts";
+import { assertPlatformFunds, isInternalBilling, isStarterCreditModel, requestsDefaultModel, STARTER_CREDIT_MODEL } from "../starter-credit.ts";
+import { reportFundingBlocked, starterCreditRefusal, withFundingReport } from "../funding-guard.ts";
 import { isMockModel } from "../lib/runtime-env.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { BROWSER_PRICE_USD_PER_HOUR, browserCostUsd, cdpBrowserProvider, cdpEndpointFromRecord, cloudflareBrowserProvider, type BrowserProvider, type BrowserUsage } from "../browser.ts";
@@ -360,10 +360,19 @@ export async function admitPaidTool(t: Engine, priceUsd = 0): Promise<void> {
   const tracker = toolTracker(t);
   const profile = await getTenantStub(t.host.env, cfg.tenantId).getProfile();
   const billingModel = tracker?.usage.byok ? undefined : tracker?.billingModel;
+  const configuredFirstParty = Boolean(platformCreditReserve(t.host.env, cfg.tenantId));
   await withFundingReport(t.host.env, { tenantId: cfg.tenantId, model: billingModel, billing: tracker?.usage.byok ? "byok" : "platform", surface: "tool" }, () => {
-    const available = assertPlatformFunds(profile, billingModel, Boolean(platformCreditReserve(t.host.env, cfg.tenantId)));
+    const available = assertPlatformFunds(profile, billingModel, configuredFirstParty);
     const incurred = tracker && !tracker.usage.byok ? tracker.usage.costUsd : 0;
     if (incurred >= available || priceUsd > available - incurred) {
+      const starter = profile?.starterCreditUsd ?? 0;
+      const cash = Math.max(0, profile?.balanceUsd ?? 0);
+      const modelFunds = cash + (isStarterCreditModel(billingModel) ? starter : 0);
+      if (!isInternalBilling(profile, configuredFirstParty) && starter > 0 && (incurred >= modelFunds || priceUsd > modelFunds - incurred)) {
+        throw new ApiError(402, "insufficient_credits", starterCreditRefusal(starter, billingModel, STARTER_CREDIT_MODEL), {
+          starterCreditModel: STARTER_CREDIT_MODEL,
+        });
+      }
       throw new ApiError(402, "insufficient_credits", "Insufficient platform credit or monthly headroom for this tool");
     }
   });
@@ -531,16 +540,24 @@ export async function assertVmComputeCredits(t: Engine, cfg: AgentConfig) {
     return { isByok, model: cfg.model };
   }
   if (isByok) {
+    if ((profile?.starterCreditUsd ?? 0) > 0) {
+      return { isByok, model: cfg.model };
+    }
     const infra = await tenantStub.getInfraCredit().catch(() => null);
     if ((infra?.remainingUsd ?? 0) > 0) {
       return { isByok, model: cfg.model };
     }
   }
-  const error = new ApiError(
-    402,
-    "insufficient_credits",
-    "Tenant balance is exhausted. Top up credits or add infra credit before running VM compute.",
-  );
+  const starter = profile?.starterCreditUsd ?? 0;
+  const error = !isByok && starter > 0
+    ? new ApiError(402, "insufficient_credits", starterCreditRefusal(starter, cfg.model, STARTER_CREDIT_MODEL), {
+        starterCreditModel: STARTER_CREDIT_MODEL,
+      })
+    : new ApiError(
+        402,
+        "insufficient_credits",
+        "Tenant balance is exhausted. Top up credits or add infra credit before running VM compute.",
+      );
   await reportFundingBlocked(t.host.env, error, report);
   throw error;
 }

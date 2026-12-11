@@ -69,7 +69,7 @@ provider "anthropic" {
 
 resource "anthropic_beta_agent" "support" {
   name   = "support"
-  model  = { id = "claude-sonnet-5-5" }
+  model  = { id = "claude-sonnet-5-5" } # needs added balance or BYOK; use "azure/gpt-6-luna" on the $1 starter credit
   system = "You answer customer support questions. Be concise."
   mcp_servers = [
     { url = { name = "docs", url = "https://mcp.example.com/mcp" } },
@@ -271,7 +271,7 @@ provider "camelrun" {} # reads CAMELRUN_API_KEY
 
 resource "camelrun_agent" "support" {
   key          = "support"
-  model        = "anthropic/claude-sonnet-5-5"
+  model        = "anthropic/claude-sonnet-5-5" # needs added balance or BYOK; use "azure/gpt-6-luna" (or omit) on the $1 starter credit
   instructions = "You answer customer support questions. Be concise."
   builtins     = ["files", "web_fetch"]
 
