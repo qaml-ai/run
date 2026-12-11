@@ -24,11 +24,11 @@ const extractionSchema = lazy(() => {
       base64: z.string(),
       rotation: z.literal([0, 90, 180, 270]).optional(),
     }),
-  ])).max(32);
+  ]));
   const documents = z.array(z.union([
     z.string().regex(/^data:application\/pdf;base64,/i),
     z.strictObject({ content_type: z.literal("application/pdf"), base64: z.string() }),
-  ])).max(32);
+  ]));
   return z.strictObject({
     model: z.enum(["cloudflare/clairic", "cloudflare/clairic-flash"]).optional(),
     state: z.string().optional(),
@@ -68,10 +68,22 @@ export async function runExtraction(
   env: Env,
   tenantId: string,
   raw: unknown,
-  opts: { signal?: AbortSignal; actor?: string; onCost?: (usd: number) => void } = {},
+  opts: {
+    signal?: AbortSignal;
+    actor?: string;
+    onCost?: (usd: number) => void;
+    waitUntil?: (work: Promise<void>) => void;
+  } = {},
 ) {
   const { signal } = opts;
   const start = Date.now();
+  // Reject by length before serializing or building a Zod union error for every malformed item.
+  // Each PDF contributes at least one page. Workers AI checks the rendered total.
+  if (raw && typeof raw === "object") {
+    const { images, documents } = raw as Record<string, unknown>;
+    const count = (Array.isArray(images) ? images.length : 0) + (Array.isArray(documents) ? documents.length : 0);
+    if (count > 32) throw new ApiError(400, "invalid_request", "At most 32 images and PDF pages combined");
+  }
   if (new TextEncoder().encode(JSON.stringify(raw)).length > MAX_EXTRACTION_BYTES) {
     throw new ApiError(413, "payload_too_large", "Extraction body exceeds 16 MiB");
   }
@@ -82,8 +94,6 @@ export async function runExtraction(
   }
   const { model = "cloudflare/clairic", maxUsd, ...input } = parsed.data;
   const files = [...(input.images ?? []), ...(input.documents ?? [])];
-  // Each PDF contributes at least one page. Workers AI checks the rendered total.
-  if (files.length > 32) throw new ApiError(400, "invalid_request", "At most 32 images and PDF pages combined");
   for (const file of files) validateFile(file);
   if (!files.length && !input.state?.trim()) throw new ApiError(400, "invalid_request", "Provide state, images or documents");
   const specs = Object.values(input.fields);
@@ -102,15 +112,15 @@ export async function runExtraction(
     checkEstimatedCost(costUsd(inputTokens), budget, "Estimated extraction cost exceeds available budget");
   }
 
-  return withDecisionSettlement({
+  // MONEY: AI.run cannot be cancelled. Keep metering and settlement on the binding promise,
+  // and apply the deadline only to the caller waiting for it.
+  const inferAndSettle = () => withDecisionSettlement({
     env, tenantId, model, actor: common.actor, isByok: false, decisionId: decisionId(), surface: "extraction",
   }, async record => {
     const output = await mapDecisionHostError(signal, async () => {
       try {
-        return await withTimeout(() => runWorkersAi(env, wireId, { ...input, model: selector }),
-          EGRESS_DEADLINES.decisionsMs, "Clairic extraction", { signal });
+        return await runWorkersAi(env, wireId, { ...input, model: selector });
       } catch (error) {
-        if (error instanceof DeadlineError) throw new ApiError(408, "deadline_exceeded", "Extraction exceeded its deadline");
         const status = (error as { status?: number } | null)?.status;
         if (status === 400 || status === 422) throw new ApiError(400, "invalid_request", "Clairic rejected the extraction input");
         throw error;
@@ -130,4 +140,15 @@ export async function runExtraction(
     }
     return { ...result.data, model, host: "cloudflare" as const, usage, costUsd: cost, ms: Date.now() - start };
   });
+
+  try {
+    return await withTimeout(() => {
+      const work = inferAndSettle();
+      opts.waitUntil?.(work.then(() => {}, () => {}));
+      return work;
+    }, EGRESS_DEADLINES.decisionsMs, "Clairic extraction", { signal });
+  } catch (error) {
+    if (error instanceof DeadlineError) throw new ApiError(408, "deadline_exceeded", "Extraction exceeded its deadline");
+    throw error;
+  }
 }

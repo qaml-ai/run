@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { doStubUrl } from "./helpers/do-stub-hooks.ts";
 import { afterEach, test } from "node:test";
+import { EGRESS_DEADLINES } from "../worker/src/lib/egress.ts";
 import { ApiError, type Env, type ProviderCredentials } from "../worker/src/types.ts";
 
 // Replace only the Durable Object transport (as media-decisions-billing.test.ts does) so decisions.ts runs end to end.
@@ -460,4 +461,71 @@ test("Clairic maps binding errors and settles metered malformed answers", async 
   }
   assert.equal(settlements.length, 1);
   assert.equal(settlements[0]!.costUsd, 0.0001572);
+});
+
+test("Workers AI Jev settles a metered reply after the caller aborts", async () => {
+  const started = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<unknown>();
+  const { env, settlements } = mockEnv({ extraEnv: { AI: {
+    run() { started.resolve(); return reply.promise; },
+  } } });
+  const controller = new AbortController();
+  const call = runDecisionClassifier(env, "t_test", {
+    model: "cloudflare/typesafe/jev-1.14.0", state: "x", questions: { spam: { type: "noul", instructions: "Spam?" } },
+  }, controller.signal);
+  await started.promise;
+  controller.abort();
+  await new Promise(resolve => setImmediate(resolve));
+  reply.resolve({
+    model: "jev-1.14.0", answers: { spam: { type: "noul", noul: 0.7 } },
+    usage: { input_tokens: 1000, output_tokens: 0 },
+  });
+  await call;
+  assert.equal(settlements.length, 1);
+  assert.equal(settlements[0]!.costUsd, 0.000042);
+});
+
+test("Clairic settles exactly once when metered usage arrives after abort or timeout", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const abort of [true, false]) {
+    const started = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<unknown>();
+    const { env, settlements } = mockEnv({ extraEnv: { AI: {
+      run() { started.resolve(); return reply.promise; },
+    } } });
+    const controller = new AbortController();
+    const pending: Promise<void>[] = [];
+    const costs: number[] = [];
+    const call = runExtraction(env, "t_test", invoice, {
+      signal: controller.signal, waitUntil: work => pending.push(work), onCost: usd => costs.push(usd),
+    });
+    await started.promise;
+    if (abort) controller.abort();
+    else t.mock.timers.tick(EGRESS_DEADLINES.decisionsMs);
+    await assert.rejects(call, abort ? { name: "AbortError" } : { code: "deadline_exceeded" });
+    assert.equal(settlements.length, 0);
+    assert.equal(pending.length, 1);
+    reply.resolve({ model: "clairic", usage: clairicUsage, answers: {}, truncated: false });
+    await Promise.all(pending);
+    assert.deepEqual(costs, [0.0001572]);
+    assert.equal(settlements.length, 1);
+    assert.equal(settlements[0]!.costUsd, 0.0001572);
+    assert.equal(settlements[0]!.inputTokens, 655);
+  }
+});
+
+test("Clairic rejects excessive media counts without reading any array entries", async () => {
+  const { env } = mockEnv();
+  const malformed = (length: number) => Object.defineProperty(new Array(length), 0, {
+    get() { assert.fail("media traversed before count check"); },
+  });
+  for (const media of [
+    { images: malformed(1_000_000) },
+    { documents: malformed(1_000_000) },
+    { images: malformed(17), documents: malformed(16) },
+  ]) {
+    await assert.rejects(runExtraction(env, "t_test", { ...invoice, ...media }), {
+      code: "invalid_request", message: /At most 32/,
+    });
+  }
 });

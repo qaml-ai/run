@@ -876,6 +876,7 @@ function buildCodemodeExtraction(t: Engine): CodemodeGlobal {
       const result = await runExtraction(t.host.env, t.host.getConfig().tenantId, args, {
         signal: context.abortSignal,
         actor: tracker?.actor,
+        waitUntil: work => t.host.ctx.waitUntil(trackBillingWork(t, work)),
         onCost(usd) {
           // MONEY: already settled separately. Count against the run without charging it again.
           if (!tracker) return;
