@@ -22,10 +22,10 @@ import { listedAgents } from "@/lib/agents";
 import { api, useApi, type RepoCommit, type RepoRecord } from "@/lib/api";
 import { routeFor, usePageName } from "@/lib/nav";
 import { Link, navigate, usePath } from "@/lib/router";
+import { branchName } from "@/lib/utils";
 
 const ABOUT = "A repository is a folder of files that keeps every version. Agents read and write it as their workspace, and you can bring back any earlier version.";
 
-const branchName = (ref: string) => ref.replace(/^refs\/heads\//, "");
 const shortCommit = (commit: string) => commit.slice(0, 7);
 const copy = (value: string) => void navigator.clipboard?.writeText(value);
 

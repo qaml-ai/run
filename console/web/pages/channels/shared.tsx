@@ -93,8 +93,6 @@ export function accountLine(channel: Channel): string | undefined {
 /** The link to a Telegram bot, or undefined before Telegram has told us its username. */
 export const botLink = (channel: Channel) => (channel.adapter === "telegram" && channel.account?.username ? `https://t.me/${channel.account.username}` : undefined);
 
-export const isHttpUrl = (value: string) => /^https?:\/\/\S+$/i.test(value.trim());
-
 /** 48 hex characters. No `whsec_` prefix: the API would read such a secret as base64, and signing code would not. */
 export function randomSecret() {
   const bytes = new Uint8Array(24);

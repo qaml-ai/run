@@ -24,7 +24,7 @@ import { SettingsSection, SettingsSections } from "@/components/settings-section
 import { Tag } from "@/components/status";
 import { api, useApi, type ApiToken } from "@/lib/api";
 import { revealFirstInvalid } from "@/lib/focus";
-import { formatDate } from "@/lib/format";
+import { formatDate, joinWords } from "@/lib/format";
 import { userTokens } from "@/lib/onboarding";
 
 /** What a limited key can be allowed to do. The API takes any of these in `scopes` (POST /v2/tokens). */
@@ -68,16 +68,13 @@ function keyHint(prefix: string) {
   return `cr_live_…${bare.slice(-4)}${open ? "…" : ""}`;
 }
 
-/** "a", "a and b", "a, b and c". */
-const joined = (items: string[]) => items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
-
 /** What a new key can do, as the end of a sentence. */
 function accessSentence(scopes: string[]) {
   if (fullAccess(scopes)) return "It can do everything your account can.";
   if (memberKey(scopes)) return "It can do everything a member can, including making keys. Not people or billing.";
   const known = SCOPES.filter(entry => scopes.includes(entry.scope)).map(entry => entry.label.toLowerCase());
   const other = scopes.filter(scope => !SCOPES.some(entry => entry.scope === scope));
-  return `It can only ${joined([...known, ...other])}.`;
+  return `It can only ${joinWords([...known, ...other])}.`;
 }
 
 /** Opening New key: blank, or to rotate a key (prefilled with its access and "<name> (new)"). */

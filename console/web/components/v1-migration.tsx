@@ -7,7 +7,7 @@ import { GoogleMark } from "@/components/brand";
 import { ErrorAlert } from "@/components/common";
 import { Tag } from "@/components/status";
 import { api, useApi, type ApiToken, type ProviderEntry } from "@/lib/api";
-import { formatUsd } from "@/lib/format";
+import { formatUsd, joinWords, plural } from "@/lib/format";
 import { Link, usePath } from "@/lib/router";
 import { cn } from "@/lib/utils";
 
@@ -20,15 +20,6 @@ interface V1MigrationNoticeEntry {
   modelsToChoose: string[];
   secretsToReenter: string[];
   providerKeys: string[];
-}
-
-function plural(count: number, word: string): string {
-  return `${count} ${word}${count === 1 ? "" : "s"}`;
-}
-
-/** "a", "a and b", "a, b and c". */
-function joined(items: string[]): string {
-  return items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
 }
 
 const LINK = "text-foreground font-medium underline underline-offset-4";
@@ -88,7 +79,7 @@ export function V1MigrationBanner() {
   const named = providersDone ? providerNames : missing;
   const extra = credit > 0 ? `${formatUsd(credit)} of unused credit` : undefined;
   const brought = moved.length
-    ? `We brought over ${joined(extra ? [...moved, extra] : moved)}.`
+    ? `We brought over ${joinWords(extra ? [...moved, extra] : moved)}.`
     : extra ? `We linked it and brought over ${extra}.` : "We linked it to this account.";
 
   return (

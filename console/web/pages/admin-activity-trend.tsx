@@ -1,10 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { AdminTrend } from "../../../shared/ops-types";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { opsUrl } from "@/lib/ops";
-
-const number = (n:number) => new Intl.NumberFormat("en-US").format(n);
-const label = (day:string) => new Intl.DateTimeFormat("en-US",{timeZone:"UTC",month:"short",day:"numeric"}).format(new Date(day+"T12:00:00Z"));
+import { count, day as formatDayLabel, opsUrl } from "@/lib/ops";
 
 /** This chart always covers the most recent 14 UTC days. The calendar controls above apply to the other reports. */
 export function AdminActivityTrend({refresh}:{refresh:number}) {
@@ -49,12 +46,12 @@ function TrendPlot({data}:{data:AdminTrend}) {
   const chosen=data.daily[active??data.daily.length-1];
   return <>
     <div className="trend-legend"><span><i className="signup-line"/>Sign-ups</span><span><i className="returning-line"/>Returning active accounts</span></div>
-    <div className="trend-selection" aria-live="polite"><strong>{label(chosen.date)}{chosen.date===data.incomplete_date?" · Partial day":""}</strong><span>{number(chosen.signups)} sign-ups · {number(chosen.returning_active)} returning active accounts</span></div>
+    <div className="trend-selection" aria-live="polite"><strong>{formatDayLabel(chosen.date)}{chosen.date===data.incomplete_date?" · Partial day":""}</strong><span>{count(chosen.signups)} sign-ups · {count(chosen.returning_active)} returning active accounts</span></div>
     <div className="trend-scroll" ref={plotRef}><svg viewBox={`0 0 ${width} ${height}`} className="trend-plot" role="group" aria-labelledby={`${id}-title ${id}-desc`}>
       <title id={`${id}-title`}>Daily sign-ups and returning active accounts, {data.range.start_date} through {data.range.end_date}, UTC</title>
       <desc id={`${id}-desc`}>Two lines sharing the same count axis. Focus or point to a day for its counts, or expand the data table below. Today's counts are provisional.</desc>
-      {[0,1,2,3,4].map(i=><g key={i}><line x1={left} x2={width-right} y1={y(i*step)} y2={y(i*step)} className="trend-grid"/><text x={left-10} y={y(i*step)+4} textAnchor="end" className="trend-axis">{number(i*step)}</text></g>)}
-      {data.daily.map((day,i)=>i===0||i===data.daily.length-1||(i%(width<500?5:3)===0&&i<data.daily.length-2)?<text key={day.date} x={x(i)} y={height-10} textAnchor={i===0?"start":i===data.daily.length-1?"end":"middle"} className="trend-axis">{label(day.date)}</text>:null)}
+      {[0,1,2,3,4].map(i=><g key={i}><line x1={left} x2={width-right} y1={y(i*step)} y2={y(i*step)} className="trend-grid"/><text x={left-10} y={y(i*step)+4} textAnchor="end" className="trend-axis">{count(i*step)}</text></g>)}
+      {data.daily.map((day,i)=>i===0||i===data.daily.length-1||(i%(width<500?5:3)===0&&i<data.daily.length-2)?<text key={day.date} x={x(i)} y={height-10} textAnchor={i===0?"start":i===data.daily.length-1?"end":"middle"} className="trend-axis">{formatDayLabel(day.date)}</text>:null)}
       <path d={path("signups")} className="trend-signups"/><path d={path("returning_active")} className="trend-returning"/>
       {active!==null&&<line x1={x(active)} x2={x(active)} y1={top} y2={height-bottom} className="trend-guide"/>}
       {data.daily.map((day,i)=><g key={day.date}>
@@ -64,6 +61,6 @@ function TrendPlot({data}:{data:AdminTrend}) {
       </g>)}
     </svg></div>
     <p className="trend-period">{data.range.start_date} – {data.range.end_date} · UTC{data.incomplete_date?` · ${data.incomplete_date} is still in progress`:""}</p>
-    <details className="trend-data"><summary>View daily chart data</summary><Table><TableHeader><TableRow><TableHead>UTC date</TableHead><TableHead>Sign-ups</TableHead><TableHead>Returning active accounts</TableHead></TableRow></TableHeader><TableBody>{data.daily.map(day=><TableRow key={day.date}><TableCell>{day.date}{day.date===data.incomplete_date?" · Partial day":""}</TableCell><TableCell>{number(day.signups)}</TableCell><TableCell>{number(day.returning_active)}</TableCell></TableRow>)}</TableBody></Table></details>
+    <details className="trend-data"><summary>View daily chart data</summary><Table><TableHeader><TableRow><TableHead>UTC date</TableHead><TableHead>Sign-ups</TableHead><TableHead>Returning active accounts</TableHead></TableRow></TableHeader><TableBody>{data.daily.map(day=><TableRow key={day.date}><TableCell>{day.date}{day.date===data.incomplete_date?" · Partial day":""}</TableCell><TableCell>{count(day.signups)}</TableCell><TableCell>{count(day.returning_active)}</TableCell></TableRow>)}</TableBody></Table></details>
   </>;
 }

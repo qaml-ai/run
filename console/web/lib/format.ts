@@ -8,7 +8,13 @@ const fractionalPrice = new Intl.NumberFormat("en-US", { minimumFractionDigits: 
 const wholePrice = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
 const compactTokens = new Intl.NumberFormat("en-US", { notation: "compact", minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const wholeTokens = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
+const numberFormat = new Intl.NumberFormat("en-US");
 const seconds = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
+const dateSameYear = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
+const dateOtherYear = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" });
+const dateTimeSameYear = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const dateTimeOtherYear = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+const utcDayFormat = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 
 function formatMoney(value: number, formatter: Intl.NumberFormat, minimum = 0): string {
   const amount = Math.abs(value);
@@ -59,28 +65,27 @@ export function formatRelative(value: number | null | undefined, now: number = D
   return formatDate(value, now);
 }
 
-function formatCalendarDate(date: Date, options: Intl.DateTimeFormatOptions): string {
-  return new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", ...options })
-    .format(date)
-    .replace(/[\u202f\u00a0]/g, " ");
-}
+const normalizeSpaces = (formatted: string): string => formatted.replace(/[\u202f\u00a0]/g, " ");
 
-function formatLocalDate(value: number | null | undefined, now: number, options?: Intl.DateTimeFormatOptions): string {
+function formatLocalDate(value: number | null | undefined, now: number, withTime: boolean): string {
   if (!value) return MISSING;
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return MISSING;
-  const year = date.getFullYear() === new Date(now).getFullYear() ? undefined : "numeric";
-  return formatCalendarDate(date, { ...options, year });
+  const sameYear = date.getFullYear() === new Date(now).getFullYear();
+  const formatter = withTime
+    ? (sameYear ? dateTimeSameYear : dateTimeOtherYear)
+    : (sameYear ? dateSameYear : dateOtherYear);
+  return normalizeSpaces(formatter.format(date));
 }
 
 /** Format a local date, including the year when it differs from the current year. */
 export function formatDate(value: number | null | undefined, now: number = Date.now()): string {
-  return formatLocalDate(value, now);
+  return formatLocalDate(value, now, false);
 }
 
 /** Format a local date and time, including the year when it differs from the current year. */
 export function formatDateTime(value: number | null | undefined, now: number = Date.now()): string {
-  return formatLocalDate(value, now, { hour: "numeric", minute: "2-digit" });
+  return formatLocalDate(value, now, true);
 }
 
 /** Format a YYYY-MM-DD UTC day for a chart tick. */
@@ -88,7 +93,7 @@ export function formatDay(day: string): string {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return day;
   const date = new Date(`${day}T00:00:00Z`);
   if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== day) return day;
-  return formatCalendarDate(date, { timeZone: "UTC" });
+  return normalizeSpaces(utcDayFormat.format(date));
 }
 
 /** Format a duration in milliseconds with up to two units. */
@@ -105,3 +110,14 @@ export function formatDuration(ms: number | null | undefined): string {
   const remainingMinutes = Math.floor((ms % HOUR) / MINUTE);
   return remainingMinutes === 0 ? `${hours}h` : `${hours}h ${remainingMinutes}m`;
 }
+
+/** Format an integer count with grouping separators. */
+export const formatCount = (value: number): string => numberFormat.format(value);
+
+/** A count and its noun, singular or plural: "1 agent", "3 agents". */
+export const plural = (count: number, one: string, many = `${one}s`): string =>
+  `${count} ${count === 1 ? one : many}`;
+
+/** "a", "a and b", "a, b and c"; or "a or b" to ask any one of them. */
+export const joinWords = (items: string[], last: "and" | "or" = "and"): string =>
+  items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} ${last} ${items.at(-1)}`;

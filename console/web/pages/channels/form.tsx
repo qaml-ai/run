@@ -19,10 +19,10 @@ import {
 } from "@/lib/api";
 import { revealFirstInvalid, revealRefusal, revealSoon } from "@/lib/focus";
 import { Link } from "@/lib/router";
-import { cn } from "@/lib/utils";
+import { cn, isHttpUrl } from "@/lib/utils";
 import { agentSetup, ownAgents } from "@/pages/definitions";
 import {
-  type Kind, KINDS, KIND_ORDER, channelPath, kindLabel, NONE, AGENT, KindIcon, emailAddress, accountLine, isHttpUrl,
+  type Kind, KINDS, KIND_ORDER, channelPath, kindLabel, NONE, AGENT, KindIcon, emailAddress, accountLine,
   randomSecret, splitEntries, takenName, examplePlaceholder, ownerDomain, type AccessState, accessBody,
   accessProblem, limitFields, DEFAULT_LIMITS, type LimitInputs, limitInputs, badLimit, changedLimits, numericLimits,
   LIMITS, botFather, errorId, invalidProps, Field, sheetTitle, isPhone, credentialProblem, credentialRefusal,

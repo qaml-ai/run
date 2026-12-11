@@ -10,7 +10,7 @@ import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHea
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api, ApiError, useApi, type AgentUsage, type UsageByAgentResponse, type UsageDay, type UsageResponse, type UsageTotals } from "@/lib/api";
-import { formatDay, formatTokens, formatUsd } from "@/lib/format";
+import { formatCount, formatDay, formatTokens, formatUsd } from "@/lib/format";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate, useSearch } from "@/lib/router";
 import {
@@ -35,7 +35,6 @@ export const DAY_PAGE = 30;
 export const TOP_AGENTS = 5;
 export const AGENT_LIMIT = 100;
 
-const count = new Intl.NumberFormat("en-US");
 /** A token count, or a muted dash for none. */
 const tokens = (value: number) => (value ? formatTokens(value) : <EmptyCell />);
 
@@ -189,7 +188,7 @@ export function UsagePage() {
                 // How calls moved, beside how spend moved: together they tell more work from pricier work. Today's
                 // count is Overview's figure, and the Today range's here.
                 label: "Model calls",
-                value: count.format(summary.totals.calls),
+                value: formatCount(summary.totals.calls),
                 extra: <Meta>{callsChangeWords(summary.totals.calls, summary.priorCalls, days)}</Meta>,
               },
               {
@@ -259,8 +258,8 @@ function Meta({ children }: { children: ReactNode }) {
 
 /** Model calls for a model line; images say what they count; running time has none. */
 function calls(line: UsageLine) {
-  if (line.kind === "model") return count.format(line.responses);
-  if (line.kind === "image" && line.responses) return <span className="text-muted-foreground">{count.format(line.responses)} images</span>;
+  if (line.kind === "model") return formatCount(line.responses);
+  if (line.kind === "image" && line.responses) return <span className="text-muted-foreground">{formatCount(line.responses)} images</span>;
   return <EmptyCell />;
 }
 
@@ -282,9 +281,9 @@ function Change({ line, summary }: { line: UsageLine; summary: UsageSummary }) {
 
 /** The phone's second line, the hidden columns that matter most: "1,060 calls · $0.0146 each". Tokens stay on wide screens. */
 function lineSummary(line: UsageLine) {
-  if (line.kind === "image") return line.responses ? `${count.format(line.responses)} images` : "";
+  if (line.kind === "image") return line.responses ? `${formatCount(line.responses)} images` : "";
   if (line.kind !== "model") return "";
-  const calls = `${count.format(line.responses)} ${line.responses === 1 ? "call" : "calls"}`;
+  const calls = `${formatCount(line.responses)} ${line.responses === 1 ? "call" : "calls"}`;
   return line.responses ? `${calls} · ${perCall(line)} each` : calls;
 }
 
@@ -508,7 +507,7 @@ function ByAgent({ reads, today }: { reads?: AgentReads; today: string }) {
             {(all || !more) && otherAgents && otherAgents.count > 0 && (
               // Not the same agents as in the days before, so no change.
               <TotalsRow
-                label={`${count.format(otherAgents.count)} more ${otherAgents.count === 1 ? "agent" : "agents"}`}
+                label={`${formatCount(otherAgents.count)} more ${otherAgents.count === 1 ? "agent" : "agents"}`}
                 totals={otherAgents}
                 {...figures}
               />
@@ -557,7 +556,7 @@ function SpendChange({ cost, prior }: { cost: number; prior: number | undefined 
 
 /** The phone's second line, for the columns it hides: "242 calls · 38% of spend". */
 function phoneLine(totals: UsageTotals, total: number) {
-  const calls = `${count.format(totals.responses)} ${totals.responses === 1 ? "call" : "calls"}`;
+  const calls = `${formatCount(totals.responses)} ${totals.responses === 1 ? "call" : "calls"}`;
   const portion = share(totals.cost, total);
   return portion === "–" ? calls : `${calls} · ${portion} of spend`;
 }
@@ -615,7 +614,7 @@ function Figures({ totals, total, compare, comparable, prior }: FigureProps & { 
   const portion = share(totals.cost, total);
   return (
     <>
-      <TableCell numeric className="hidden font-mono sm:table-cell">{totals.responses ? count.format(totals.responses) : <EmptyCell />}</TableCell>
+      <TableCell numeric className="hidden font-mono sm:table-cell">{totals.responses ? formatCount(totals.responses) : <EmptyCell />}</TableCell>
       <TableCell numeric className="hidden font-mono md:table-cell">{tokens(totals.input + totals.output)}</TableCell>
       <TableCell numeric className="text-muted-foreground hidden font-mono sm:table-cell">{portion === "–" ? <EmptyCell /> : portion}</TableCell>
       {compare && <TableCell numeric className="text-muted-foreground hidden sm:table-cell"><SpendChange cost={totals.cost} prior={prior} /></TableCell>}
@@ -656,10 +655,10 @@ function DayGroup({ day, today }: { day: UsageDayTotals; today: boolean }) {
             <span className="sr-only">, show spend by model</span>
           </CollapsibleTrigger>
           <TableMeta className="pl-5.5 sm:hidden">
-            {count.format(day.calls)} {day.calls === 1 ? "call" : "calls"} · {models} {models === 1 ? "model" : "models"}
+            {formatCount(day.calls)} {day.calls === 1 ? "call" : "calls"} · {models} {models === 1 ? "model" : "models"}
           </TableMeta>
         </TableCell>
-        <TableCell numeric className={cn(W.calls, "hidden font-mono sm:table-cell")}>{count.format(day.calls)}</TableCell>
+        <TableCell numeric className={cn(W.calls, "hidden font-mono sm:table-cell")}>{formatCount(day.calls)}</TableCell>
         <TableCell numeric className={cn(W.tokens, "hidden font-mono md:table-cell")}>{tokens(day.input)}</TableCell>
         <TableCell numeric className={cn(W.tokens, "hidden font-mono md:table-cell")}>{tokens(day.output)}</TableCell>
         <TableCell numeric className={cn(W.spend, "align-top font-mono sm:align-middle")}>{formatUsd(day.cost)}</TableCell>

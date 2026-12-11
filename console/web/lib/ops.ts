@@ -129,16 +129,27 @@ export function useOps<T>(path: string | undefined, refresh = 0) {
 
 const numberFormat = new Intl.NumberFormat("en-US");
 const compactFormat = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+const usdCents = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const usdWhole = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 0, maximumFractionDigits: 0 });
+const dayFormat = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric" });
+const fullDayFormat = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric", year: "numeric" });
+const monthFormat = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short" });
+const monthYearFormat = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", year: "numeric" });
+const whenFormat = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const clockFormat = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" });
+
 export const count = (value: number) => numberFormat.format(value);
 /** 1,284 / 12.9K / 4.2M: for figures that stand alone. */
 export const compact = (value: number) => Math.abs(value) < 10_000 ? numberFormat.format(Math.round(value)) : compactFormat.format(value);
+/** Chart axis tick formatter in dollars. */
+export const dollarTick = (value: number) => `$${compact(value)}`;
 /** A count and its noun, singular or plural: "1 account", "3 accounts". */
 export const plural = (value: number, one: string, many = `${one}s`) => `${count(value)} ${value === 1 ? one : many}`;
 
 /** USD, with cents under $1,000 and sub-cent amounts shown as such rather than as $0.00. */
 export function usd(value: number) {
   if (value !== 0 && Math.abs(value) < 0.01) return value < 0 ? "−<$0.01" : "<$0.01";
-  return new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: Math.abs(value) >= 1000 ? 0 : 2, minimumFractionDigits: Math.abs(value) >= 1000 ? 0 : 2 }).format(value);
+  return (Math.abs(value) >= 1000 ? usdWhole : usdCents).format(value);
 }
 /** Micro-USD (the credit ledger's unit) as USD. */
 export const micros = (value: number) => usd(value / 1_000_000);
@@ -154,15 +165,15 @@ export function change(current: number, previous: number): { text: string; direc
 }
 
 /** A UTC date (YYYY-MM-DD) as "Mar 14". */
-export const day = (date: string) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric" }).format(new Date(`${date}T12:00:00Z`));
+export const day = (date: string) => dayFormat.format(new Date(`${date}T12:00:00Z`));
 /** A UTC date (YYYY-MM-DD) as "Mar 14, 2026". */
-export const fullDay = (date: string) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric", year: "numeric" }).format(new Date(`${date.slice(0, 10)}T12:00:00Z`));
+export const fullDay = (date: string) => fullDayFormat.format(new Date(`${date.slice(0, 10)}T12:00:00Z`));
 /** A UTC month (YYYY-MM) as "Mar" (or "Mar 2026" with `year`). */
-export const month = (value: string, year = false) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", ...(year ? { year: "numeric" } : {}) }).format(new Date(`${value}-15T12:00:00Z`));
+export const month = (value: string, year = false) => (year ? monthYearFormat : monthFormat).format(new Date(`${value}-15T12:00:00Z`));
 /** An instant as "Mar 14, 3:05 PM" in the viewer's zone. */
-export const when = (iso: string) => new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(iso));
+export const when = (iso: string) => whenFormat.format(new Date(iso));
 /** An instant as "3:05 PM" in the viewer's zone. */
-export const clock = (at: number) => new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" }).format(new Date(at));
+export const clock = (at: number) => clockFormat.format(new Date(at));
 /** How long ago an instant or UTC date was, in words. */
 export function ago(iso: string | null, now = Date.now()) {
   if (!iso) return "—";

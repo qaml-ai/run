@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { AlertTriangle, Check, ChevronRight, History, Link2, Loader2, RotateCcw, X } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
-import { CodeBlock, CopyButton, EmptyState, ErrorAlert } from "@/components/common";
+import { CodeBlock, CopyButton, EmptyState, ErrorAlert, useCopyFeedback } from "@/components/common";
+import { PreciseMoney } from "@/components/money";
 import { RelativeTime } from "@/components/relative-time";
 import { Status, Tag } from "@/components/status";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -11,7 +12,6 @@ import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHea
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, useApi, type AgentDetail, type RunRecord, type StoredMessage } from "@/lib/api";
 import { formatDateTime, formatDuration, formatTokens, formatUsd, formatUsdPrecise } from "@/lib/format";
 import { Link, navigate, useSearch } from "@/lib/router";
@@ -157,25 +157,12 @@ function RunRow({ run, transcript, onOpen }: { run: RunRecord; transcript?: RunT
       <TableCell numeric className="text-muted-foreground hidden lg:table-cell">{took === undefined ? <EmptyCell /> : formatDuration(took)}</TableCell>
       <TableCell numeric className="text-muted-foreground hidden font-mono text-xs md:table-cell">{tokens ? formatTokens(tokens) : <EmptyCell className="font-sans" />}</TableCell>
       <TableCell numeric className="font-mono text-xs max-md:hidden">
-        <Money value={run.usage?.costUsd ?? 0} />
+        <PreciseMoney usd={run.usage?.costUsd ?? 0} />
       </TableCell>
       <TableCell className="text-muted-foreground text-right max-sm:hidden">
         <ChevronRight className="ml-auto size-4" aria-hidden="true" />
       </TableCell>
     </TableRow>
-  );
-}
-
-/** Two decimals, with the exact figure in a tooltip when rounding hides it. */
-function Money({ value }: { value: number }) {
-  const short = formatUsd(value);
-  const exact = formatUsdPrecise(value);
-  if (short === exact) return <>{short}</>;
-  return (
-    <Tooltip>
-      <TooltipTrigger delay={300} render={<span />} className="cursor-default">{short}</TooltipTrigger>
-      <TooltipContent side="top">{exact}</TooltipContent>
-    </Tooltip>
   );
 }
 
@@ -407,17 +394,13 @@ function RunAgain({ agent, transcript }: { agent: AgentDetail; transcript?: RunT
 
 /** Copies this page's address, which opens this same run for whoever follows it. */
 function CopyLink() {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback();
   return (
     <Button
       variant="outline"
       size="sm"
       className="ml-auto"
-      onClick={async () => {
-        await navigator.clipboard.writeText(location.href);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-      }}
+      onClick={() => void copy(location.href)}
     >
       {copied ? <Check data-icon="inline-start" /> : <Link2 data-icon="inline-start" />}
       {copied ? "Copied" : "Copy link"}

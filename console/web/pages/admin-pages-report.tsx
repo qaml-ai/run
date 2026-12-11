@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { PagesReport } from "@/lib/admin-report-types";
-const number=(n:number)=>new Intl.NumberFormat("en-US").format(n);
-const rate=(converted:number,total:number)=>total?new Intl.NumberFormat("en-US",{style:"percent",maximumFractionDigits:1}).format(converted/total):"—";
+import { count as number } from "@/lib/ops";
+const percentFormat = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });
+const rate=(converted:number,total:number)=>total?percentFormat.format(converted/total):"—";
 
 export function AdminPagesReport({report}:{report:PagesReport}) {
   const [sort,setSort]=useState("visitors");

@@ -20,6 +20,7 @@ import { useApi, type AgentSummary, type Channel } from "@/lib/api";
 import { useAgentIndex, useAgentSearch } from "@/lib/agent-index";
 import { useAgentPreviews } from "@/lib/agent-previews";
 import { AGENT_IS, AGENT_PATTERNS, channelConversation, listedAgents } from "@/lib/agents";
+import { formatCount } from "@/lib/format";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate, useSearch } from "@/lib/router";
 import { STATUS, agentStatus, byAttention, needsYou } from "@/lib/status";
@@ -38,7 +39,6 @@ const failedToday = (agent: AgentSummary) => agent.failedRuns24h !== undefined
   : agent.latestRun?.status === "failed" && Date.now() - agent.latestRun.at < DAY;
 /** Rows shown at a time; each shown row reads its last reply, so the page grows on request. */
 const PAGE = 30;
-const count = new Intl.NumberFormat("en-US");
 
 export function AgentsPage() {
   // Every agent, from the console's one agent list (shared with Overview and the sidebar), read again every 10 s.
@@ -192,29 +192,29 @@ export function AgentsPage() {
               </ToggleGroup>
               <p aria-live="polite" className="text-muted-foreground text-[13px]/5 tabular-nums max-sm:hidden sm:ml-auto">
                 {index.walking
-                  ? `Loading ${count.format(all.length)} of ${countLabel(total)}…`
+                  ? `Loading ${formatCount(all.length)} of ${countLabel(total)}…`
                   : needle && remote.loading
                     ? "Searching…"
                     : filter === "all" && !needle
-                      ? all.length === total ? countLabel(total) : `${count.format(all.length)} of ${countLabel(total)}`
-                      : `${count.format(shown.length)} of ${countLabel(total)}`}
+                      ? all.length === total ? countLabel(total) : `${formatCount(all.length)} of ${countLabel(total)}`
+                      : `${formatCount(shown.length)} of ${countLabel(total)}`}
               </p>
             </div>
           </div>
           {/* Past what's loaded, the server finds names by how they start, 200 at a time. */}
           {needle && remote.agents && remote.total !== undefined && remote.total > remote.agents.length ? (
             <p className="text-muted-foreground -mt-1 mb-4 text-[13px]/5">
-              {count.format(remote.total)} agents' names start with “{query.trim()}”. Type more of the name to find one past
-              the first {count.format(remote.agents.length)}.
+              {formatCount(remote.total)} agents' names start with “{query.trim()}”. Type more of the name to find one past
+              the first {formatCount(remote.agents.length)}.
             </p>
           ) : filter === "failed" && index.failures24h && index.failures24h.agents > failedRecently ? (
             <p className="text-muted-foreground -mt-1 mb-4 text-[13px]/5">
-              {countLabel(index.failures24h.agents)} had a failed run in the last 24 hours, and {count.format(failedRecently)} {failedRecently === 1 ? "is" : "are"} listed.
+              {countLabel(index.failures24h.agents)} had a failed run in the last 24 hours, and {formatCount(failedRecently)} {failedRecently === 1 ? "is" : "are"} listed.
               The others have run fine since, and only your 200 most recently active agents say how many of their runs failed.
             </p>
           ) : partial && (
             <p className="text-muted-foreground -mt-1 mb-4 text-[13px]/5">
-              Your {count.format(all.length)} most recently active agents are loaded, of {count.format(total)}. Search finds any
+              Your {formatCount(all.length)} most recently active agents are loaded, of {formatCount(total)}. Search finds any
               agent by the start of its name.
             </p>
           )}
@@ -290,7 +290,7 @@ export function AgentsPage() {
   );
 }
 
-const countLabel = (n: number) => (n === 1 ? "1 agent" : `${count.format(n)} agents`);
+const countLabel = (n: number) => (n === 1 ? "1 agent" : `${formatCount(n)} agents`);
 
 const EMPTY: Record<Filter, { title: string; text: string }> = {
   all: { title: "No agents match", text: "Try another name, model or definition." },
@@ -320,7 +320,7 @@ function NeedsYouStrip({ waiting, failing, loaded, onShow }: {
         <span aria-hidden="true" className="bg-foreground size-1.5 shrink-0" />
         <span>
           {total === 1 ? "1 agent needs you" : `${total} agents need you`}: {parts.join(", ")}.
-          {loaded !== undefined && ` That's among your ${count.format(loaded)} most recently active.`}
+          {loaded !== undefined && ` That's among your ${formatCount(loaded)} most recently active.`}
         </span>
       </span>
       <button
@@ -433,7 +433,7 @@ function ChannelRow({ channel, agents, onShow }: { channel: Channel; agents: Age
     return at !== undefined && (latest === undefined || at > latest) ? at : latest;
   }, undefined);
   const kind = CHANNEL_KIND[channel.adapter ?? channel.kind] ?? "A";
-  const conversations = agents.length === 1 ? "1 conversation" : `${count.format(agents.length)} conversations`;
+  const conversations = agents.length === 1 ? "1 conversation" : `${formatCount(agents.length)} conversations`;
   const models = [...new Set(agents.map(agent => agent.effectiveModel ?? agent.model))];
   return (
     <TableRow
