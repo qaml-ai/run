@@ -5,27 +5,57 @@ export type ToolApproval = { input: string; by: { id: string }; at: number };
 export type ToolCallIdentity = { runId: string; callId: string; actor?: string; approval?: ToolApproval; origin?: Record<string, unknown> };
 
 type PublicJwk = { kty: "OKP"; crv: "Ed25519"; x: string; kid: string; alg: "EdDSA"; use: "sig" };
+type PrivateJwk = { kty: "OKP"; crv: "Ed25519"; x: string; d: string; kid: string };
+
+const MAX_JWK_CACHE = 32;
+const jwkKeyCache = new Map<string, Promise<Awaited<ReturnType<typeof importJWK>>>>();
 
 function invalidKey(): never {
   throw new ApiError(503, "tool_identity_unavailable", "Invalid runtime tool signing key");
+}
+
+function getImportedKey(jwk: PrivateJwk | PublicJwk) {
+  const cacheKey = `${jwk.kid}:${jwk.x}:${"d" in jwk ? "priv" : "pub"}`;
+  const hit = jwkKeyCache.get(cacheKey);
+  if (hit) return hit;
+  if (jwkKeyCache.size >= MAX_JWK_CACHE) {
+    const oldest = jwkKeyCache.keys().next().value;
+    if (oldest !== undefined) jwkKeyCache.delete(oldest);
+  }
+  const pending = importJWK(jwk, "EdDSA").catch((err) => {
+    if (jwkKeyCache.get(cacheKey) === pending) jwkKeyCache.delete(cacheKey);
+    throw err;
+  });
+  jwkKeyCache.set(cacheKey, pending);
+  return pending;
+}
+
+function parseEd25519Jwk(raw: string, requirePrivate: true): PrivateJwk;
+function parseEd25519Jwk(raw: string, requirePrivate: false): PublicJwk;
+function parseEd25519Jwk(raw: string, requirePrivate: boolean): PrivateJwk | PublicJwk {
+  let jwk: JWK;
+  try {
+    jwk = JSON.parse(raw) ?? {};
+  } catch {
+    invalidKey();
+  }
+  const { kty, crv, x, d, kid } = jwk;
+  const hasValidD = requirePrivate ? typeof d === "string" : d === undefined;
+  if (kty !== "OKP" || crv !== "Ed25519" || typeof x !== "string" || !hasValidD || typeof kid !== "string" || !kid) {
+    invalidKey();
+  }
+  return requirePrivate
+    ? { kty: "OKP", crv: "Ed25519", x, d: d as string, kid }
+    : { kty: "OKP", crv: "Ed25519", x, kid, alg: "EdDSA", use: "sig" };
 }
 
 function signingKey(env: Env) {
   if (!env.TOOL_IDENTITY_ISSUER || !env.TOOL_IDENTITY_PRIVATE_JWK) {
     throw new ApiError(503, "tool_identity_unavailable", "Runtime tool identity is not configured");
   }
-  let jwk: JWK;
-  try {
-    jwk = JSON.parse(env.TOOL_IDENTITY_PRIVATE_JWK) ?? {};
-  } catch {
-    invalidKey();
-  }
-  const { kty, crv, x, d, kid } = jwk;
-  if (kty !== "OKP" || crv !== "Ed25519" || typeof x !== "string" || typeof d !== "string" || typeof kid !== "string" || !kid) {
-    invalidKey();
-  }
-  const publicKey: PublicJwk = { kty: "OKP", crv: "Ed25519", x, kid, alg: "EdDSA", use: "sig" };
-  return { issuer: env.TOOL_IDENTITY_ISSUER.replace(/\/+$/, ""), privateKey: { kty, crv, x, d, kid }, publicKey };
+  const privateKey = parseEd25519Jwk(env.TOOL_IDENTITY_PRIVATE_JWK, true);
+  const publicKey: PublicJwk = { kty: "OKP", crv: "Ed25519", x: privateKey.x, kid: privateKey.kid, alg: "EdDSA", use: "sig" };
+  return { issuer: env.TOOL_IDENTITY_ISSUER.replace(/\/+$/, ""), privateKey, publicKey };
 }
 
 /**
@@ -36,17 +66,7 @@ function signingKey(env: Env) {
  */
 function rotationKey(raw: string | undefined): PublicJwk | null {
   if (!raw?.trim()) return null;
-  let jwk: JWK;
-  try {
-    jwk = JSON.parse(raw) ?? {};
-  } catch {
-    invalidKey();
-  }
-  const { kty, crv, x, d, kid } = jwk;
-  if (kty !== "OKP" || crv !== "Ed25519" || typeof x !== "string" || d !== undefined || typeof kid !== "string" || !kid) {
-    invalidKey();
-  }
-  return { kty: "OKP", crv: "Ed25519", x, kid, alg: "EdDSA", use: "sig" };
+  return parseEd25519Jwk(raw, false);
 }
 
 /** Every key a verifier may meet: the signing key first, then the rotation slots. Duplicate kids are a broken rotation. */
@@ -117,7 +137,7 @@ export function mcpSignedAudience(env: Pick<Env, "MCP_AUDIENCE_POLICY">, server:
 
 export async function signToolIdentity(env: Env, agent: AgentConfig, audience: string, call?: ToolCallIdentity) {
   const { issuer, privateKey } = signingKey(env);
-  const key = await importJWK(privateKey, "EdDSA");
+  const key = await getImportedKey(privateKey);
   return new SignJWT({
     tenant: agent.tenantId,
     agent: agent.id,
@@ -157,7 +177,7 @@ export function toolCallbackUrl(env: Env, callId: string): string {
  */
 export async function signToolCallbackToken(env: Env, agent: Pick<AgentConfig, "id" | "tenantId">, call: { runId: string; callId: string }, expiresAtMs: number) {
   const { issuer, privateKey } = signingKey(env);
-  const key = await importJWK(privateKey, "EdDSA");
+  const key = await getImportedKey(privateKey);
   return new SignJWT({ tenant: agent.tenantId, agent: agent.id, req: call.runId, tcid: call.callId })
     .setProtectedHeader({ alg: "EdDSA", kid: privateKey.kid, typ: "JWT" })
     .setIssuer(issuer)
@@ -179,7 +199,7 @@ export async function verifyToolCallbackToken(env: Env, token: string): Promise<
     const { payload } = await jwtVerify(token, async (header) => {
       const jwk = keys.find(key => key.kid === header.kid);
       if (!jwk) throw new Error("unknown kid");
-      return importJWK(jwk, "EdDSA");
+      return getImportedKey(jwk);
     }, { issuer, audience: TOOL_CALLBACK_AUDIENCE, algorithms: ["EdDSA"] });
     const { tenant, agent, req, tcid } = payload as Record<string, unknown>;
     if (typeof tenant !== "string" || typeof agent !== "string" || typeof req !== "string" || typeof tcid !== "string") {
