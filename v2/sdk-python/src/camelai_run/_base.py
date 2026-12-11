@@ -5,14 +5,25 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union, cast
 from urllib.parse import quote
 
 import httpx
 
-from ._errors import CamelRunError
-from ._types import AgentConfig
+from ._errors import CamelRunError, run_failure
+from ._sse import is_terminal, normalize_event
+from ._types import (
+    AgentConfig,
+    AgentEvent,
+    AgentSummary,
+    EventsPage,
+    RunRecord,
+    SwarmItemStatus,
+    ToolDefinition,
+)
 from ._version import __version__
+
+TimeoutTypes = Union[float, httpx.Timeout, None]
 
 DEFAULT_BASE_URL = "https://run.camelai.com"
 API_KEY_ENV = "CAMELRUN_API_KEY"
@@ -152,4 +163,216 @@ def stream_timeout(base: httpx.Timeout) -> httpx.Timeout:
         write=base.write,
         pool=base.pool,
     )
+
+
+def models_params(provider: Optional[str], include_unavailable: bool) -> Dict[str, Any]:
+    return compact({"provider": provider, "include": "unavailable" if include_unavailable else None})
+
+
+def token_create_body(name: Optional[str], scopes: Optional[Sequence[str]]) -> Dict[str, Any]:
+    return compact({"name": name, "scopes": list(scopes) if scopes is not None else None})
+
+
+def stateless_run_body(
+    input: str,
+    model: Optional[str],
+    instructions: Optional[str],
+    output_schema: Optional[Mapping[str, Any]],
+    tools: Optional[Sequence[Union[ToolDefinition, Mapping[str, Any]]]],
+    max_steps: Optional[int],
+) -> Dict[str, Any]:
+    return compact(
+        {
+            "input": input,
+            "model": model,
+            "instructions": instructions,
+            "outputSchema": output_schema,
+            "tools": list(tools) if tools is not None else None,
+            "maxSteps": max_steps,
+        }
+    )
+
+
+def swarm_create_body(
+    items: Sequence[Union[str, Mapping[str, Any]]],
+    *,
+    target: Optional[Union[str, Mapping[str, Any]]],
+    concurrency: Optional[int],
+    output_schema: Optional[Mapping[str, Any]],
+    spend_limit_usd: Optional[float],
+    item_spend_limit_usd: Optional[float],
+    timeout_seconds: Optional[int],
+    branch: Optional[str],
+    fork: Optional[bool],
+    keep_agents: Optional[bool],
+    idempotency_key: Optional[str],
+    metadata: Optional[Mapping[str, Any]],
+    wait: Optional[bool],
+) -> Dict[str, Any]:
+    return compact(
+        {
+            "target": target,
+            "items": list(items),
+            "concurrency": concurrency,
+            "outputSchema": output_schema,
+            "spendLimitUsd": spend_limit_usd,
+            "itemSpendLimitUsd": item_spend_limit_usd,
+            "timeoutSeconds": timeout_seconds,
+            "branch": branch,
+            "fork": fork,
+            "keepAgents": keep_agents,
+            "idempotencyKey": idempotency_key,
+            "metadata": metadata,
+            "wait": wait,
+        }
+    )
+
+
+def swarm_get_params(
+    include_items: Optional[bool],
+    limit: Optional[int],
+    cursor: Optional[str],
+    status: Optional[SwarmItemStatus],
+) -> Dict[str, Any]:
+    return compact(
+        {
+            "includeItems": None if include_items is None else ("true" if include_items else "false"),
+            "limit": limit,
+            "cursor": cursor,
+            "status": status,
+        }
+    )
+
+
+def decide_body(
+    input: str,
+    choices: Sequence[str],
+    instructions: Optional[str],
+    model: Optional[str],
+    fallback_models: Optional[Sequence[str]],
+) -> Dict[str, Any]:
+    return compact(
+        {
+            "input": input,
+            "choices": list(choices),
+            "instructions": instructions,
+            "model": model,
+            "fallbackModels": list(fallback_models) if fallback_models is not None else None,
+        }
+    )
+
+
+def webhook_create_body(
+    url: str,
+    events: Optional[Sequence[str]],
+    secret: Optional[str],
+) -> Dict[str, Any]:
+    return compact({"url": url, "events": list(events) if events is not None else None, "secret": secret})
+
+
+def webhook_update_body(
+    url: Optional[str],
+    events: Optional[Sequence[str]],
+    enabled: Optional[bool],
+) -> Dict[str, Any]:
+    return compact({"url": url, "events": list(events) if events is not None else None, "enabled": enabled})
+
+
+def answer_input_body(
+    approved: Optional[bool],
+    answer: Any,
+    message: Optional[str],
+    wait: Optional[bool],
+) -> Dict[str, Any]:
+    return compact({"approved": approved, "answer": answer, "message": message, "wait": wait})
+
+
+def events_page_from_raw(page: Any) -> EventsPage:
+    events = [normalize_event(raw) for raw in unwrap_list(page, "events")]
+    out: Dict[str, Any] = dict(page) if isinstance(page, dict) else {}
+    out["events"] = events
+    return cast(EventsPage, out)
+
+
+class _BaseClient:
+    def __init__(self, api_key: Optional[str], base_url: str, timeout: TimeoutTypes, owns_http: bool) -> None:
+        self.api_key = resolve_api_key(api_key)
+        self.base_url = resolve_base_url(base_url)
+        self.timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout)
+        self._owns_http = owns_http
+
+    def _headers(self, extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+        }
+        if extra:
+            headers.update(extra)
+        return headers
+
+
+class _BaseAgentHandle:
+    def __init__(self, summary: AgentSummary) -> None:
+        self.summary = summary
+        self.id: str = summary.get("id", "")
+        self.key: str = summary.get("key", "")
+        if not self.id and not self.key:
+            raise CamelRunError("The API returned an agent without an id or key", code="invalid_response")
+        self.agent_token: Optional[str] = summary.get("agentToken")
+        self.model: Optional[str] = summary.get("model")
+        self._path = f"/v2/agents/{seg(self.id or self.key)}"
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(id={self.id!r}, key={self.key!r})"
+
+
+class _BaseRunStream:
+    def __init__(self, body: Dict[str, Any], throw_on_error: bool) -> None:
+        self._body = body
+        self._throw_on_error = throw_on_error
+        self._result: Optional[RunRecord] = None
+        self._text: List[str] = []
+        self.submitted: Optional[RunRecord] = None
+        """The record ``POST .../runs`` returned, once iteration has started."""
+
+    @property
+    def run_id(self) -> Optional[str]:
+        return self.submitted["id"] if self.submitted else None
+
+    @property
+    def text(self) -> str:
+        """The ``text_delta`` text received so far."""
+        return "".join(self._text)
+
+    @property
+    def result(self) -> RunRecord:
+        """The settled run. Raises ``CamelRunError(code="stream_not_finished")`` before the stream ends."""
+        if self._result is None:
+            raise CamelRunError("The run stream has not finished; iterate it or call final_run()", code="stream_not_finished")
+        return self._result
+
+    def _accept(self, event: AgentEvent, run_id: str, cursor: int) -> bool:
+        rid = event.get("runId")
+        if rid and rid != run_id:
+            return False
+        seq = event["seq"]
+        return not (0 < seq <= cursor)
+
+    def _observe(self, event: AgentEvent) -> None:
+        if event["type"] == "text_delta":
+            data = event.get("data")
+            if isinstance(data, dict) and isinstance(data.get("delta"), str):
+                self._text.append(data["delta"])
+
+    def _step(self, event: Optional[AgentEvent], run_id: str, cursor: int) -> Optional[Tuple[AgentEvent, int, bool]]:
+        if event is None or not self._accept(event, run_id, cursor):
+            return None
+        self._observe(event)
+        return event, max(cursor, event["seq"]), is_terminal(event)
+
+    def _finish(self, final: RunRecord) -> None:
+        self._result = final
+        if final["status"] == "failed" and self._throw_on_error:
+            raise run_failure(final)
 
