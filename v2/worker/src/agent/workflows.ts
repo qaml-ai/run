@@ -2,6 +2,8 @@
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Agent } from "./context.ts";
 import { randomId, sha256Hex } from "../crypto.ts";
+import { recordCamelRunAnalytics } from "../analytics.ts";
+import { logEvent } from "../lib/reliable.ts";
 import { inspectOAuthGrant } from "../oauth.ts";
 import { hasScope, intersectScopes } from "../lib/scopes.ts";
 import { API_ERROR_CODES, apiError, type ApiErrorCode } from "../lib/error-codes.ts";
@@ -14,9 +16,11 @@ import {
   isCommittedStepResult,
   WF_MAX_RESUME_ATTEMPTS,
   WF_MAX_WALL_MS,
+  WorkflowCallParkedSignal,
   wrapCommittedStepResult,
   type WorkflowExecutionSummary,
   type WorkflowRecord,
+  type WorkflowSettledWaitStep,
   type WorkflowStatus,
 } from "../workflows.ts";
 import {
@@ -38,6 +42,7 @@ import {
   buildTimerResolvedOutcome,
   cancelOpenWorkflowWaitsTx,
   cancelWorkflowActiveJobIfIdle,
+  cleanupControlStepCache,
   createBoundedStepCache,
   deleteLiveAttemptIfMatch,
   ensureWorkflowActiveJobSync,
@@ -50,12 +55,11 @@ import {
   isAttemptEpochCurrent,
   parkWorkflowTx,
   parseWaitMeta,
-  readStepCacheRaw,
   readWorkflowWait,
   registerLiveAttempt,
+  resetScopeDeliveryJournal,
   respondToWorkflowWaitImpl,
   scheduleWorkflowWaitExpiryAlarmSync,
-  stepCacheRawToOutcome,
   listWaitingSummariesTx,
   WF_RESUME_TOOL_ENVELOPE_KEY,
   WORKFLOW_ACTIVE_FN,
@@ -65,6 +69,7 @@ import {
   WORKFLOW_WAIT_EXPIRY_JOB,
   type LiveWorkflowAttempt,
   type ParkedWaitSpec,
+  type PutStepDeliveryParams,
   type WaitOutcome,
   type WorkflowResumeToolEnvelope,
   type WorkflowWaitAnswerBody,
@@ -122,6 +127,9 @@ type WorkflowRow = {
   attempt_epoch?: number | null;
   active_elapsed_ms?: number | null;
   prelude_hash?: string | null;
+  started_at_virtual?: number | null;
+  seed?: number | null;
+  sandbox_fingerprint?: string | null;
 };
 
 const schemaCapsCache = new WeakMap<SqlStorage, { hasWaitsTable: boolean; hasParkCols: boolean }>();
@@ -144,6 +152,35 @@ function getSchemaCaps(t: Agent): { hasWaitsTable: boolean; hasParkCols: boolean
   const next = { hasWaitsTable, hasParkCols };
   if (hasWaitsTable || hasParkCols) schemaCapsCache.set(sql, next);
   return next;
+}
+
+function isLegacyExecuteRow(row: WorkflowRow): boolean {
+  return (
+    row.started_at_virtual == null &&
+    row.seed == null &&
+    row.sandbox_fingerprint == null
+  );
+}
+
+function emitResumeIncompatible(t: Agent, workflowId: string, reason: string, details: string): void {
+  const cfg = t.readConfigOrNull();
+  const tenantId = cfg?.tenantId ?? "";
+  const agentId = cfg?.id ?? "";
+  recordCamelRunAnalytics(t.env, {
+    event: "codemode_resume_incompatible_total",
+    tenantId,
+    agentId,
+    runId: workflowId,
+    errorCode: reason,
+    errorSummary: details,
+  });
+  logEvent("codemode_resume_incompatible", {
+    tenantId,
+    agentId,
+    workflowId,
+    reason,
+    details,
+  });
 }
 
 function normalizeWorkflowRecord(
@@ -345,10 +382,6 @@ export async function stopWorkflow(t: Agent, workflowId: string): Promise<{ reco
 function abortLiveWorkflowAttempt(t: Agent, live: LiveWorkflowAttempt, message: string): void {
   live.finished = true;
   deleteLiveAttemptIfMatch(t, live);
-  for (const resolve of live.liveWaitResolvers.values()) {
-    resolve({ kind: "cancelled", message });
-  }
-  live.liveWaitResolvers.clear();
   live.pendingParks.clear();
   live.parkAbortController.abort(new Error(message));
   abortWorkflowController(t, live.workflowId, message);
@@ -688,9 +721,11 @@ type WakePreflightResult =
 async function runWakePreflight(
   t: Agent,
   params: {
+    workflowId: string;
     code: string | null;
     codeHash?: string | null;
     preludeHash?: string | null;
+    isLegacyExecuteRun?: boolean;
     persisted: WorkflowPersistedState | null;
   },
 ): Promise<WakePreflightResult> {
@@ -704,9 +739,15 @@ async function runWakePreflight(
       };
     }
   }
-  if (getSchemaCaps(t).hasParkCols && params.preludeHash) {
+  if (getSchemaCaps(t).hasParkCols && params.preludeHash && !params.isLegacyExecuteRun) {
     const currentPreludeHash = await getWorkflowPreludeHash();
     if (currentPreludeHash !== params.preludeHash) {
+      emitResumeIncompatible(
+        t,
+        params.workflowId,
+        "prelude_mismatch",
+        `${params.preludeHash} -> ${currentPreludeHash}`,
+      );
       return {
         ok: false,
         retryable: false,
@@ -840,9 +881,7 @@ function makePreWakeAttempt(workflowId: string, scope: string, epoch: number, pr
     priorActiveElapsedMs,
     parkAbortController: new AbortController(),
     stepCache: null,
-    activeHostSteps: 0,
     pendingParks: new Map(),
-    liveWaitResolvers: new Map(),
     parked: false,
     idled: false,
     finished: false,
@@ -895,12 +934,15 @@ export async function launchWorkflowWakeFromWait(t: Agent, workflowId: string): 
   t.activeWorkflows.add(workflowId);
   registerLiveAttempt(t, preAttempt);
 
+  const isLegacyExecuteRun = isLegacyExecuteRow(row);
   let preflight: WakePreflightResult;
   try {
     preflight = await runWakePreflight(t, {
+      workflowId,
       code: row.code,
       codeHash: row.code_hash,
       preludeHash: row.prelude_hash,
+      isLegacyExecuteRun,
       persisted,
     });
   } catch (err) {
@@ -1090,6 +1132,14 @@ function resumeWorkflowRow(
     throw err;
   }
 
+  const caps = getSchemaCaps(t);
+  const isLegacyExecuteRun = isLegacyExecuteRow(row);
+  const startedAtVirtual =
+    typeof row.started_at_virtual === "number" ? row.started_at_virtual : row.started_at;
+  const seed =
+    typeof row.seed === "number" ? row.seed : crypto.getRandomValues(new Uint32Array(1))[0]!;
+  const sandboxFingerprint = row.sandbox_fingerprint ?? null;
+
   const stateJsonUpdated = restoredState && (budgetOverride !== undefined || options?.runnerAuthOverride !== undefined);
   try {
     t.ctx.storage.transactionSync(() => {
@@ -1101,12 +1151,23 @@ function resumeWorkflowRow(
           row.id,
         );
       }
-      if (getSchemaCaps(t).hasParkCols) {
+      if (caps.hasParkCols) {
         t.ctx.storage.sql.exec(
           `UPDATE workflow_runs SET attempt_epoch = ?2, active_elapsed_ms = ?3 WHERE id = ?1`,
           row.id,
           nextEpoch,
           priorActiveElapsedMs,
+        );
+      }
+      if (isLegacyExecuteRun) {
+        t.ctx.storage.sql.exec(
+          `UPDATE workflow_runs
+              SET started_at_virtual = COALESCE(started_at_virtual, ?2),
+                  seed = COALESCE(seed, ?3)
+            WHERE id = ?1`,
+          row.id,
+          startedAtVirtual,
+          seed,
         );
       }
       ensureWorkflowActiveJobSync(t, now);
@@ -1129,6 +1190,10 @@ function resumeWorkflowRow(
       code: row.code,
       codeHash: row.code_hash ?? null,
       preludeHash: row.prelude_hash ?? null,
+      startedAtVirtual,
+      seed,
+      sandboxFingerprint,
+      isLegacyExecuteRun,
       insideActiveRun: restoredState?.insideActiveRun === true,
       persistResumable: true,
       startedAt: row.started_at,
@@ -1240,6 +1305,7 @@ export function writeTerminalWorkflowRecord(
     if (getSchemaCaps(t).hasWaitsTable) {
       cancelOpenWorkflowWaitsTx(t, record.workflowId, record.endedAt ?? Date.now());
     }
+    cleanupControlStepCache(t, record.scope);
     const clean =
       record.waiting !== undefined
         ? (() => {
@@ -1293,6 +1359,8 @@ export async function executeWorkflowInternal(
     ? `wf:${body.idempotencyKey.trim()}`
     : `wf:${workflowId}`;
   const startedAt = Date.now();
+  const startedAtVirtual = startedAt;
+  const seed = crypto.getRandomValues(new Uint32Array(1))[0]!;
   let runningRecord: WorkflowRecord = {
     workflowId,
     scope,
@@ -1339,21 +1407,29 @@ export async function executeWorkflowInternal(
   };
 
   let alarmArmed: Promise<void> | undefined;
+  const caps = getSchemaCaps(t);
   if (!persistResumable) {
     // Synchronous in-run `run_workflow` tool call: Pi owns turn recovery, so leave `code` null.
-    writeWorkflowRecord(t, runningRecord, { code: null });
-    if (body.codeHash) t.ctx.storage.sql.exec(`UPDATE workflow_runs SET code_hash = ?1 WHERE id = ?2`, body.codeHash, workflowId);
-    try {
-      ctrl.persistStateJsonTx();
-    } catch {
-      // Best-effort state_json update on stripped test tables.
-    }
+    inTransaction(t, () => {
+      writeWorkflowRecord(t, runningRecord, { code: null });
+      if (body.codeHash) {
+        t.ctx.storage.sql.exec(`UPDATE workflow_runs SET code_hash = ?1 WHERE id = ?2`, body.codeHash, workflowId);
+      }
+      resetScopeDeliveryJournal(t, scope);
+      try {
+        ctrl.persistStateJsonTx();
+      } catch {
+        // Best-effort state_json update on stripped test tables.
+      }
+    });
   } else {
     try {
       t.ctx.storage.transactionSync(() => {
         writeWorkflowRecord(t, runningRecord, { code: body.code });
-        if (body.codeHash) t.ctx.storage.sql.exec(`UPDATE workflow_runs SET code_hash = ?1 WHERE id = ?2`, body.codeHash, workflowId);
-        if (getSchemaCaps(t).hasParkCols) {
+        if (body.codeHash) {
+          t.ctx.storage.sql.exec(`UPDATE workflow_runs SET code_hash = ?1 WHERE id = ?2`, body.codeHash, workflowId);
+        }
+        if (caps.hasParkCols) {
           t.ctx.storage.sql.exec(
             `UPDATE workflow_runs
                 SET prelude_hash = ?1,
@@ -1365,6 +1441,17 @@ export async function executeWorkflowInternal(
             workflowId,
           );
         }
+        t.ctx.storage.sql.exec(
+          `UPDATE workflow_runs
+              SET started_at_virtual = ?1,
+                  seed = ?2,
+                  sandbox_fingerprint = NULL
+            WHERE id = ?3`,
+          startedAtVirtual,
+          seed,
+          workflowId,
+        );
+        resetScopeDeliveryJournal(t, scope);
         try {
           ctrl.persistStateJsonTx();
         } catch {
@@ -1388,6 +1475,10 @@ export async function executeWorkflowInternal(
       code: body.code,
       codeHash: body.codeHash ?? null,
       preludeHash: body.preludeHash ?? null,
+      startedAtVirtual,
+      seed,
+      sandboxFingerprint: null,
+      isLegacyExecuteRun: false,
       insideActiveRun,
       persistResumable,
       startedAt,
@@ -1418,6 +1509,10 @@ function launchWorkflowAttempt(
     code: string;
     codeHash?: string | null;
     preludeHash?: string | null;
+    startedAtVirtual?: number;
+    seed?: number;
+    sandboxFingerprint?: string | null;
+    isLegacyExecuteRun?: boolean;
     insideActiveRun: boolean;
     persistResumable?: boolean;
     startedAt: number;
@@ -1459,7 +1554,6 @@ function launchWorkflowAttempt(
   } = params;
   const persistResumable = params.persistResumable ?? !insideActiveRun;
   let runningRecord = params.runningRecord;
-  let parkTimer: ReturnType<typeof setTimeout> | undefined;
 
   const attempt: LiveWorkflowAttempt = {
     workflowId,
@@ -1469,9 +1563,7 @@ function launchWorkflowAttempt(
     priorActiveElapsedMs,
     parkAbortController: new AbortController(),
     stepCache: null,
-    activeHostSteps: 0,
     pendingParks: new Map(),
-    liveWaitResolvers: new Map(),
     parked: false,
     idled: false,
     finished: false,
@@ -1480,15 +1572,7 @@ function launchWorkflowAttempt(
 
   let activeCtrl = params.ctrl;
 
-  const clearParkTimer = () => {
-    if (parkTimer !== undefined) {
-      clearTimeout(parkTimer);
-      parkTimer = undefined;
-    }
-  };
-
   const cleanupStaleOrSuperseded = () => {
-    clearParkTimer();
     deleteLiveAttemptIfMatch(t, attempt);
     activeCtrl?.detachController();
   };
@@ -1526,7 +1610,6 @@ function launchWorkflowAttempt(
     });
     if (!committed) return;
     attempt.idled = true;
-    clearParkTimer();
     deleteLiveAttemptIfMatch(t, attempt);
     attempt.releaseControllerIfCurrent?.();
     emitIdleEvent();
@@ -1571,99 +1654,6 @@ function launchWorkflowAttempt(
     wireController(activeCtrl);
   }
 
-  const scheduleParkBarrier = () => {
-    if (parkTimer !== undefined) return;
-    if (attempt.pendingParks.size === 0 || attempt.activeHostSteps > 0 || !isAttemptEpochCurrent(t, attempt)) {
-      return;
-    }
-    parkTimer = setTimeout(() => {
-      parkTimer = undefined;
-      if (attempt.pendingParks.size === 0 || attempt.activeHostSteps > 0 || !isAttemptEpochCurrent(t, attempt)) {
-        return;
-      }
-      const waits = [...attempt.pendingParks.values()];
-      try {
-        const res = parkWorkflowTx(t, attempt, waits);
-        if (res.parked) {
-          attempt.parkAbortController.abort(new Error("Workflow parked"));
-          void t.alarmJobs.rearm().catch(() => {});
-          if (res.queuedOutbox) {
-            t.ctx.waitUntil(armDeliveryAlarmAndDrain(t).catch(() => {}));
-          }
-          return;
-        }
-        if (res.alreadyResolvedWaitIds.length > 0) {
-          for (const waitId of res.alreadyResolvedWaitIds) {
-            const spec = attempt.pendingParks.get(waitId);
-            if (!spec) continue;
-            attempt.pendingParks.delete(waitId);
-            const raw = readStepCacheRaw(t, scope, spec.stepKey);
-            const outcome = raw !== undefined ? stepCacheRawToOutcome(raw) : null;
-            const resolver = attempt.liveWaitResolvers.get(waitId);
-            if (resolver) {
-              attempt.liveWaitResolvers.delete(waitId);
-              resolver(outcome ?? { kind: "cancelled", message: "Workflow wait settled" });
-            }
-          }
-          if (attempt.pendingParks.size > 0 && attempt.activeHostSteps === 0 && isAttemptEpochCurrent(t, attempt)) {
-            scheduleParkBarrier();
-          }
-        }
-      } catch (err) {
-        const apiErr = extractApiError(err);
-        const msg = err instanceof Error ? err.message : String(err);
-        for (const w of waits) {
-          attempt.pendingParks.delete(w.waitId);
-          const resolver = attempt.liveWaitResolvers.get(w.waitId);
-          if (resolver) {
-            attempt.liveWaitResolvers.delete(w.waitId);
-            resolver({
-              kind: "error",
-              code: apiErr?.code ?? "workflow_failed",
-              message: msg,
-            });
-          }
-        }
-      }
-    }, 0);
-  };
-  attempt.scheduleParkBarrier = scheduleParkBarrier;
-
-  const awaitPendingWait = (
-    spec: ParkedWaitSpec,
-    signal: AbortSignal | undefined,
-    registerPending: boolean,
-  ): Promise<WaitOutcome> => {
-    return new Promise<WaitOutcome>((resolve) => {
-      if (signal?.aborted || attempt.parkAbortController.signal.aborted || !isAttemptEpochCurrent(t, attempt)) {
-        resolve({ kind: "parked" });
-        return;
-      }
-      let settled = false;
-      const cleanupListeners = () => {
-        signal?.removeEventListener("abort", onCancelAbort);
-        attempt.parkAbortController.signal.removeEventListener("abort", onParkAbort);
-      };
-      const finish = (outcome: WaitOutcome) => {
-        if (settled) return;
-        settled = true;
-        cleanupListeners();
-        attempt.liveWaitResolvers.delete(spec.waitId);
-        attempt.pendingParks.delete(spec.waitId);
-        resolve(outcome);
-      };
-      const onCancelAbort = () => finish({ kind: "cancelled", message: "Workflow aborted" });
-      const onParkAbort = () => finish({ kind: "parked" });
-      signal?.addEventListener("abort", onCancelAbort, { once: true });
-      attempt.parkAbortController.signal.addEventListener("abort", onParkAbort, { once: true });
-      attempt.liveWaitResolvers.set(spec.waitId, finish);
-      if (registerPending) {
-        attempt.pendingParks.set(spec.waitId, spec);
-        scheduleParkBarrier();
-      }
-    });
-  };
-
   return trackAuxiliaryWork(t, async () => {
     if (alarmArmed) await alarmArmed;
 
@@ -1694,9 +1684,11 @@ function launchWorkflowAttempt(
     let effectiveRestoredState: WorkflowPersistedState | null | undefined = restoredState;
     if (persistResumable && !params.preflightDone) {
       const pre = await runWakePreflight(t, {
+        workflowId,
         code,
         codeHash: codeHash ?? null,
         preludeHash: preludeHash ?? null,
+        isLegacyExecuteRun: params.isLegacyExecuteRun === true,
         persisted: restoredState ?? null,
       });
 
@@ -1735,6 +1727,17 @@ function launchWorkflowAttempt(
         } catch {
           // Best-effort on stripped test tables.
         }
+      }
+    }
+
+    if (params.isLegacyExecuteRun && persistResumable && getSchemaCaps(t).hasParkCols) {
+      const curPreludeHash = await getWorkflowPreludeHash();
+      if (!t.destroying && isAttemptEpochCurrent(t, attempt)) {
+        t.ctx.storage.sql.exec(
+          `UPDATE workflow_runs SET prelude_hash = ?2 WHERE id = ?1`,
+          workflowId,
+          curPreludeHash,
+        );
       }
     }
 
@@ -1810,7 +1813,6 @@ function launchWorkflowAttempt(
         return readWorkflowRecordRaw(t, workflowId) ?? runningRecord;
       }
       attempt.finished = true;
-      clearParkTimer();
       const record: WorkflowRecord =
         prevRow?.status === "stopped"
           ? {
@@ -1868,7 +1870,6 @@ function launchWorkflowAttempt(
         return readWorkflowRecordRaw(t, workflowId) ?? runningRecord;
       }
       attempt.finished = true;
-      clearParkTimer();
       const prevRecord = prevRow?.status === "stopped" ? (JSON.parse(prevRow.record_json) as WorkflowRecord) : null;
       const record: WorkflowRecord = prevRecord
         ? {
@@ -1911,14 +1912,56 @@ function launchWorkflowAttempt(
       throw err;
     };
 
-    const resolveOrThrowWaitOutcome = (
+    const recordStepDelivery = (p: PutStepDeliveryParams) => {
+      if (!isEpochCurrent()) {
+        throw new Error("workflow_stale_epoch");
+      }
+      return stepCache.putWithDelivery(p);
+    };
+
+    type ResolvedWaitResult =
+      | { kind: "committed"; result: unknown }
+      | { kind: "resume"; envelope: WorkflowResumeToolEnvelope };
+
+    const unwrapSettledOutcome = (
       outcome: WaitOutcome,
       waitId: string,
-    ): { kind: "value"; value: unknown } | { kind: "resume"; envelope: WorkflowResumeToolEnvelope } => {
-      if (outcome.kind === "value") return { kind: "value", value: outcome.value };
+      delivery?: { deliverySeq?: number | null; deliveredAt?: number | null },
+    ): ResolvedWaitResult => {
+      const hasDelivery =
+        typeof delivery?.deliverySeq === "number" && typeof delivery?.deliveredAt === "number";
+      if (outcome.kind === "value") {
+        return {
+          kind: "committed",
+          result: wrapCommittedStepResult(
+            outcome.value,
+            hasDelivery
+              ? { deliverySeq: delivery!.deliverySeq!, deliveredAt: delivery!.deliveredAt! }
+              : undefined,
+          ),
+        };
+      }
       if (outcome.kind === "error") {
+        if (hasDelivery) {
+          return {
+            kind: "committed",
+            result: wrapCommittedStepResult(null, {
+              deliverySeq: delivery!.deliverySeq!,
+              deliveredAt: delivery!.deliveredAt!,
+              outcome: {
+                ok: false,
+                message: outcome.message,
+                properties: { ...(outcome.properties ?? {}), code: outcome.code },
+              },
+              errorCode: outcome.code,
+            }),
+          };
+        }
         const info = (API_ERROR_CODES as Record<string, { status: number }>)[outcome.code as ApiErrorCode];
-        throw new ApiError(info?.status ?? 409, outcome.code, outcome.message);
+        throw Object.assign(
+          new ApiError(info?.status ?? 409, outcome.code, outcome.message),
+          outcome.properties ?? {},
+        );
       }
       if (outcome.kind === "cancelled") {
         throw apiError("workflow_stopped", outcome.message);
@@ -1936,24 +1979,70 @@ function launchWorkflowAttempt(
       throw new Error("Workflow parked while awaiting interactive input");
     };
 
-    const reattachExistingWait = async (
+    const settledWaitStepToResult = (settled: WorkflowSettledWaitStep): ResolvedWaitResult => {
+      if (settled.kind === "resume_tool") {
+        return { kind: "resume", envelope: settled.envelope };
+      }
+      const hasDelivery = settled.deliverySeq !== null && settled.deliveredAt !== null;
+      if (settled.outcome.ok) {
+        return {
+          kind: "committed",
+          result: wrapCommittedStepResult(
+            settled.outcome.value,
+            hasDelivery
+              ? { deliverySeq: settled.deliverySeq!, deliveredAt: settled.deliveredAt! }
+              : undefined,
+          ),
+        };
+      }
+      if (hasDelivery) {
+        return {
+          kind: "committed",
+          result: wrapCommittedStepResult(null, {
+            deliverySeq: settled.deliverySeq!,
+            deliveredAt: settled.deliveredAt!,
+            outcome: settled.outcome,
+            errorCode: settled.errorCode,
+          }),
+        };
+      }
+      const code =
+        settled.errorCode ??
+        (typeof settled.outcome.properties?.code === "string"
+          ? settled.outcome.properties.code
+          : "workflow_failed");
+      const info = (API_ERROR_CODES as Record<string, { status: number }>)[code as ApiErrorCode];
+      throw Object.assign(
+        new ApiError(info?.status ?? 409, code, settled.outcome.message),
+        settled.outcome.properties ?? {},
+      );
+    };
+
+    const reattachExistingWait = (
       stepKey: string,
       waitId: string,
-      signal: AbortSignal | undefined,
-    ): Promise<{ kind: "value"; value: unknown } | { kind: "resume"; envelope: WorkflowResumeToolEnvelope } | null> => {
-      const rawAfterRead = readStepCacheRaw(t, scope, stepKey);
-      const cachedOutcome = rawAfterRead !== undefined ? stepCacheRawToOutcome(rawAfterRead) : null;
-      if (cachedOutcome !== null) {
-        return resolveOrThrowWaitOutcome(cachedOutcome, waitId);
+      callId?: number,
+    ): ResolvedWaitResult | null => {
+      const settled = stepCache.readSettledWaitStep(stepKey);
+      if (settled !== null) {
+        return settledWaitStepToResult(settled);
       }
 
       const existingRow = getSchemaCaps(t).hasWaitsTable ? readWorkflowWait(t, waitId) : null;
       if (existingRow && existingRow.workflow_id === workflowId && existingRow.step_key === stepKey) {
         if (existingRow.status === "waiting") {
+          const effectiveCallId = callId ?? existingRow.call_id ?? null;
+          if (existingRow.call_id === null && callId !== undefined) {
+            t.ctx.storage.sql.exec(
+              `UPDATE workflow_waits SET call_id = ?2 WHERE wait_id = ?1 AND call_id IS NULL`,
+              existingRow.wait_id,
+              callId,
+            );
+          }
           const reattachSpec: ParkedWaitSpec = {
             waitId: existingRow.wait_id,
             stepKey,
-            callId: existingRow.call_id,
+            callId: effectiveCallId,
             kind: existingRow.kind,
             ...(existingRow.tool_name ? { toolName: existingRow.tool_name } : {}),
             actor: existingRow.actor,
@@ -1961,8 +2050,8 @@ function launchWorkflowAttempt(
             expiresAt: existingRow.expires_at,
             emitInputRequiredOutbox: false,
           };
-          const outcome = await awaitPendingWait(reattachSpec, signal, true);
-          return resolveOrThrowWaitOutcome(outcome, existingRow.wait_id);
+          attempt.pendingParks.set(reattachSpec.waitId, reattachSpec);
+          throw new WorkflowCallParkedSignal(reattachSpec.waitId);
         }
         if (existingRow.status === "cancelled") {
           throw apiError("workflow_stopped", "Workflow wait was cancelled");
@@ -1972,7 +2061,10 @@ function launchWorkflowAttempt(
             existingRow.kind === "timer"
               ? buildTimerResolvedOutcome(existingRow)
               : buildExpiredWaitOutcome(existingRow);
-          return resolveOrThrowWaitOutcome(expiredOutcome, existingRow.wait_id);
+          if (expiredOutcome.kind === "value") {
+            return { kind: "committed", result: expiredOutcome.value };
+          }
+          return unwrapSettledOutcome(expiredOutcome, existingRow.wait_id);
         }
       }
       return null;
@@ -1995,14 +2087,31 @@ function launchWorkflowAttempt(
           stepCache.del(s, k);
         },
         isEpochCurrent,
-        onStepStart: () => {
-          attempt.activeHostSteps++;
-        },
-        onStepEnd: () => {
-          attempt.activeHostSteps = Math.max(0, attempt.activeHostSteps - 1);
-          if (attempt.activeHostSteps === 0 && attempt.pendingParks.size > 0) {
-            scheduleParkBarrier();
+        recordStepDelivery,
+        readSettledWaitStep: (stepKey) => stepCache.readSettledWaitStep(stepKey),
+        onParkBarrierReady: (waitIds) => {
+          const waits = waitIds
+            .map((id) => attempt.pendingParks.get(id))
+            .filter((w): w is ParkedWaitSpec => w !== undefined);
+          if (waits.length === 0) {
+            return { parked: false, alreadyResolvedWaitIds: [] };
           }
+          const res = parkWorkflowTx(t, attempt, waits);
+          if (res.parked) {
+            attempt.parkAbortController.abort(new Error("Workflow parked"));
+            void t.alarmJobs.rearm().catch(() => {});
+            if (res.queuedOutbox) {
+              t.ctx.waitUntil(armDeliveryAlarmAndDrain(t).catch(() => {}));
+            }
+          } else if (res.alreadyResolvedWaitIds.length > 0) {
+            for (const id of res.alreadyResolvedWaitIds) {
+              attempt.pendingParks.delete(id);
+            }
+          }
+          return {
+            parked: res.parked,
+            alreadyResolvedWaitIds: res.alreadyResolvedWaitIds,
+          };
         },
         runAgentStep: async (prompt, opts, meta) => {
           if (insideActiveRun) {
@@ -2034,12 +2143,12 @@ function launchWorkflowAttempt(
         runCommitStep: (msg) => engine.executeCommitStep(msg),
         ...(allowInteractivePark
           ? {
-              runSleepStep: async (requestedMs, maxMs, signal, meta) => {
+              runSleepStep: async (requestedMs, maxMs, _signal, meta) => {
                 const stepKey = meta.stepKey;
                 if (meta.existingWaitId) {
-                  const reattached = await reattachExistingWait(stepKey, meta.existingWaitId, signal);
-                  if (reattached?.kind === "value") {
-                    return wrapCommittedStepResult(reattached.value);
+                  const reattached = reattachExistingWait(stepKey, meta.existingWaitId, meta.callId);
+                  if (reattached?.kind === "committed") {
+                    return reattached.result;
                   }
                 }
                 const ms = Math.min(maxMs, Math.max(0, requestedMs));
@@ -2049,7 +2158,7 @@ function launchWorkflowAttempt(
                 const spec: ParkedWaitSpec = {
                   waitId,
                   stepKey,
-                  callId: null,
+                  callId: meta.callId ?? null,
                   kind: "timer",
                   actor: ctrl.actor,
                   keyId: ctrl.runnerAuth?.keyId ?? ctrl.runnerAuth?.oauthGrantId ?? null,
@@ -2066,198 +2175,229 @@ function launchWorkflowAttempt(
                   expiresAt,
                   emitInputRequiredOutbox: false,
                 };
-                const outcome = await awaitPendingWait(spec, signal, true);
-                const resolved = resolveOrThrowWaitOutcome(outcome, waitId);
-                if (resolved.kind === "value") return wrapCommittedStepResult(resolved.value);
-                throw new Error("Unexpected resume outcome for durable timer wait");
+                attempt.pendingParks.set(spec.waitId, spec);
+                throw new WorkflowCallParkedSignal(spec.waitId);
               },
             }
           : {}),
         runToolStep: async (name, args, signal, meta, resumeTool, opts) => {
           const stepKey = meta?.stepKey ?? `tool:${name}:${meta?.idempotencyKey ?? ""}`;
           let currentResume = resumeTool;
-          let currentExistingWaitId = meta?.existingWaitId;
+          const existingWaitId = meta?.existingWaitId;
+          const effectiveCallId = meta?.callId;
 
-          if (meta?.inflightKind === "tool" && !currentExistingWaitId && !currentResume) {
-            throw apiError(
-              "workflow_step_interrupted",
-              `wf.tool step '${name}' was in flight when the agent restarted and may have mutated external state`,
+          if (meta?.inflightKind === "tool" && !existingWaitId && !currentResume) {
+            throw Object.assign(
+              apiError(
+                "workflow_step_interrupted",
+                `wf.tool step '${name}' was in flight when the agent restarted and may have mutated external state`,
+              ),
+              { outcomeKnown: false, stepKey, tool: name },
             );
           }
 
-          for (;;) {
-            if (currentExistingWaitId && !currentResume) {
-              const reattached = await reattachExistingWait(stepKey, currentExistingWaitId, signal);
-              if (reattached) {
-                if (reattached.kind === "value") return wrapCommittedStepResult(reattached.value);
-                currentResume = reattached.envelope;
-                currentExistingWaitId = undefined;
-                continue;
-              }
+          if (existingWaitId && !currentResume) {
+            const reattached = reattachExistingWait(stepKey, existingWaitId, effectiveCallId);
+            if (reattached) {
+              if (reattached.kind === "committed") return reattached.result;
+              currentResume = reattached.envelope;
             }
+          }
 
-            const liveCfg = t.readConfigOrNull() ?? cfg;
-            const effectiveMutating = isOwnerMutatingTool(name, liveCfg) || opts?.mutating === true;
-            let mutatingInflightWritten = false;
+          const liveCfg = t.readConfigOrNull() ?? cfg;
+          const effectiveMutating = isOwnerMutatingTool(name, liveCfg) || opts?.mutating === true;
+          let mutatingInflightWritten = false;
 
-            const interactiveOpts: WorkflowToolInteractiveOptions = {
-              workflowId,
-              allowInteractivePark,
-              ...(currentResume?.source === "approval" ? { approvedBypass: true } : {}),
-              ...(currentResume?.source === "signed_mcp" && currentResume.mcpCheckpoint && currentResume.signal
-                ? {
-                    mcpResume: {
-                      checkpoint: currentResume.mcpCheckpoint,
-                      signal: currentResume.signal,
+          const interactiveOpts: WorkflowToolInteractiveOptions = {
+            workflowId,
+            allowInteractivePark,
+            ...(currentResume?.source === "approval" ? { approvedBypass: true } : {}),
+            ...(currentResume?.source === "signed_mcp" && currentResume.mcpCheckpoint && currentResume.signal
+              ? {
+                  mcpResume: {
+                    checkpoint: currentResume.mcpCheckpoint,
+                    signal: currentResume.signal,
+                  },
+                }
+              : {}),
+            ...(effectiveMutating
+              ? {
+                  beforeMutatingToolExec: () => {
+                    markMutatingToolInflightTx(
+                      t,
+                      attempt,
+                      scope,
+                      stepKey,
+                      currentResume?.waitId,
+                      effectiveCallId,
+                    );
+                    mutatingInflightWritten = true;
+                  },
+                }
+              : {}),
+            ...(allowInteractivePark
+              ? {
+                  asyncWebhook: {
+                    prePost: async ({ waitId, toolName, expiresAt }) => {
+                      const pre = prePostAsyncWebhookTx(t, attempt, {
+                        waitId,
+                        stepKey,
+                        callId: effectiveCallId ?? null,
+                        toolName,
+                        expiresAt,
+                        ...(currentResume ? { priorWaitId: currentResume.waitId } : {}),
+                      });
+                      if (pre.action === "proceed") {
+                        await t.alarmJobs.rearm().catch(() => {});
+                        return { action: "proceed" };
+                      }
+                      if (pre.action === "settled") return pre;
+                      return {
+                        action: "reattach",
+                        waitId: pre.row.wait_id,
+                        expiresAt: pre.row.expires_at,
+                        meta: { source: "webhook_callback" },
+                      };
                     },
-                  }
-                : {}),
-              ...(effectiveMutating
-                ? {
-                    beforeMutatingToolExec: () => {
-                      markMutatingToolInflightTx(t, attempt, scope, stepKey, currentResume?.waitId);
-                      mutatingInflightWritten = true;
+                    settleInline: ({ waitId, value }) => {
+                      const settled = settleAsyncWebhookInlineTx(
+                        t,
+                        attempt,
+                        waitId,
+                        stepKey,
+                        effectiveCallId ?? 0,
+                        value,
+                        recordStepDelivery,
+                      );
+                      if (!settled.raced) {
+                        void t.alarmJobs.rearm().catch(() => {});
+                      }
+                      return settled;
                     },
-                  }
-                : {}),
-              ...(allowInteractivePark
-                ? {
-                    asyncWebhook: {
-                      prePost: async ({ waitId, toolName, expiresAt }) => {
-                        const pre = prePostAsyncWebhookTx(t, attempt, {
-                          waitId,
-                          stepKey,
-                          toolName,
-                          expiresAt,
-                          ...(currentResume ? { priorWaitId: currentResume.waitId } : {}),
-                        });
-                        if (pre.action === "proceed") {
-                          await t.alarmJobs.rearm().catch(() => {});
-                          return { action: "proceed" };
-                        }
-                        if (pre.action === "settled") return pre;
-                        return {
-                          action: "reattach",
-                          waitId: pre.row.wait_id,
-                          expiresAt: pre.row.expires_at,
-                          meta: { source: "webhook_callback" },
-                        };
-                      },
-                      settleInline: ({ waitId, value }) =>
-                        settleAsyncWebhookInlineTx(t, attempt, waitId, stepKey, value),
-                      abortPrePost: (waitId) => {
-                        abortPrePostAsyncWebhookTx(t, attempt, waitId, stepKey);
-                      },
+                    abortPrePost: (waitId) => {
+                      abortPrePostAsyncWebhookTx(t, attempt, waitId, stepKey);
                     },
-                    wsTool: {
-                      preDispatch: ({ waitId, toolName, args: toolArgs, expiresAt }) => {
-                        const socketId = findSocketIdForTool(t, toolName);
-                        const pre = preDispatchWsToolTx(t, attempt, {
-                          waitId,
-                          stepKey,
-                          toolName,
-                          socketId,
-                          expiresAt,
-                          args: toolArgs,
-                          ...(currentResume ? { priorWaitId: currentResume.waitId } : {}),
-                        });
-                        if (pre.action === "proceed") return { action: "proceed", socketId };
-                        if (pre.action === "settled") return pre;
-                        return {
-                          action: "reattach",
-                          waitId: pre.row.wait_id,
-                          expiresAt: pre.row.expires_at,
-                          meta: parseWaitMeta(pre.row.meta_json) as WorkflowToolParkPayload["meta"] | undefined,
-                        };
-                      },
-                      abortPreDispatch: (waitId) => {
-                        abortPreDispatchWsToolTx(t, attempt, waitId, stepKey);
-                      },
+                  },
+                  wsTool: {
+                    preDispatch: ({ waitId, toolName, args: toolArgs, expiresAt }) => {
+                      const socketId = findSocketIdForTool(t, toolName);
+                      const pre = preDispatchWsToolTx(t, attempt, {
+                        waitId,
+                        stepKey,
+                        callId: effectiveCallId ?? null,
+                        toolName,
+                        socketId,
+                        expiresAt,
+                        args: toolArgs,
+                        ...(currentResume ? { priorWaitId: currentResume.waitId } : {}),
+                      });
+                      if (pre.action === "proceed") return { action: "proceed", socketId };
+                      if (pre.action === "settled") return pre;
+                      return {
+                        action: "reattach",
+                        waitId: pre.row.wait_id,
+                        expiresAt: pre.row.expires_at,
+                        meta: parseWaitMeta(pre.row.meta_json) as WorkflowToolParkPayload["meta"] | undefined,
+                      };
                     },
-                  }
-                : {}),
-            };
+                    abortPreDispatch: (waitId) => {
+                      abortPreDispatchWsToolTx(t, attempt, waitId, stepKey);
+                    },
+                  },
+                }
+              : {}),
+          };
 
-            let toolReturned = false;
-            attempt.activeHostSteps++;
-            try {
-              const { value: res, stagedWrites } = await runWithWorkflowLocalSqlTx(() =>
-                engine.executeRegisteredTool(
-                  name,
-                  args,
-                  meta ? `wftool_${meta.idempotencyKey.slice(0, 24)}` : randomId("wftool", 6),
-                  insideActiveRun,
-                  signal,
-                  interactiveOpts,
-                ),
-              );
-              toolReturned = true;
-              attempt.activeHostSteps = Math.max(0, attempt.activeHostSteps - 1);
-              const committed = isCommittedStepResult(res);
-              if (!committed) {
-                commitToolStepAtomicallyTx(t, attempt, scope, stepKey, res, stagedWrites);
-              } else if (stagedWrites.length > 0) {
-                commitToolStepAtomicallyTx(t, attempt, scope, stepKey, res.value, stagedWrites);
-              }
-              if (attempt.activeHostSteps === 0 && attempt.pendingParks.size > 0) {
-                scheduleParkBarrier();
-              }
-              return committed ? res : wrapCommittedStepResult(res);
-            } catch (err) {
-              if (!toolReturned) {
-                attempt.activeHostSteps = Math.max(0, attempt.activeHostSteps - 1);
-                if (!isWorkflowToolParkRequest(err)) {
-                  if (mutatingInflightWritten && isEpochCurrent() && !signal?.aborted) {
-                    clearMutatingToolInflightTx(t, attempt, scope, stepKey);
-                  } else if (currentResume && meta && isEpochCurrent()) {
-                    stepCache.del(scope, meta.stepKey);
+          let toolReturned = false;
+          try {
+            const { value: res, stagedWrites } = await runWithWorkflowLocalSqlTx(() =>
+              engine.executeRegisteredTool(
+                name,
+                args,
+                meta ? `wftool_${meta.idempotencyKey.slice(0, 24)}` : randomId("wftool", 6),
+                insideActiveRun,
+                signal,
+                interactiveOpts,
+              ),
+            );
+            toolReturned = true;
+            if (isCommittedStepResult(res)) {
+              if (stagedWrites.length > 0) {
+                if (res.deliverySeq === undefined && typeof effectiveCallId === "number") {
+                  const rec = commitToolStepAtomicallyTx(
+                    t,
+                    attempt,
+                    scope,
+                    stepKey,
+                    effectiveCallId,
+                    res.value,
+                    stagedWrites,
+                    recordStepDelivery,
+                  );
+                  return wrapCommittedStepResult(res.value, rec);
+                }
+                inTransaction(t, () => {
+                  for (const write of stagedWrites) {
+                    write(t.ctx.storage.sql);
                   }
-                }
+                });
               }
-              if (!isWorkflowToolParkRequest(err)) {
-                if (attempt.activeHostSteps === 0 && attempt.pendingParks.size > 0) {
-                  scheduleParkBarrier();
-                }
-                throw err;
-              }
-              if (!allowInteractivePark) {
-                throw new ApiError(409, "tool_requires_input", err.message);
-              }
-              const req = err.request;
-              if (req.source === "webhook_callback" || req.source === "ws_tool") {
-                // Fast-callback race guard: if an external answer settled `step_cache` before we register
-                // `pendingParks`, return it immediately without parking.
-                const fastRaw = readStepCacheRaw(t, scope, stepKey);
-                const fastOutcome = fastRaw !== undefined ? stepCacheRawToOutcome(fastRaw) : null;
-                if (fastOutcome && !(currentResume && fastOutcome.kind === "resume_tool")) {
-                  const resolved = resolveOrThrowWaitOutcome(fastOutcome, req.waitId);
-                  if (resolved.kind === "value") return wrapCommittedStepResult(resolved.value);
-                  currentResume = resolved.envelope;
-                  currentExistingWaitId = undefined;
-                  continue;
-                }
-              }
-              const spec: ParkedWaitSpec = {
-                waitId: req.waitId,
+              return res;
+            }
+            if (typeof effectiveCallId === "number") {
+              const rec = commitToolStepAtomicallyTx(
+                t,
+                attempt,
+                scope,
                 stepKey,
-                callId: null,
-                kind: req.kind,
-                toolName: req.toolName,
-                actor: ctrl.actor,
-                keyId: ctrl.runnerAuth?.keyId ?? ctrl.runnerAuth?.oauthGrantId ?? null,
-                prompt: req.prompt,
-                meta: req.meta,
-                expiresAt: req.expiresAt,
-                emitInputRequiredOutbox: req.emitInputRequiredOutbox ?? true,
-                ...(currentResume ? { priorWaitId: currentResume.waitId } : {}),
-              };
-              const outcome = await awaitPendingWait(spec, signal, true);
-              const resolved = resolveOrThrowWaitOutcome(outcome, req.waitId);
-              if (resolved.kind === "value") return wrapCommittedStepResult(resolved.value);
-              currentResume = resolved.envelope;
-              currentExistingWaitId = undefined;
-              continue;
+                effectiveCallId,
+                res,
+                stagedWrites,
+                recordStepDelivery,
+              );
+              return wrapCommittedStepResult(res, rec);
             }
+            return res;
+          } catch (err) {
+            if (!toolReturned && !isWorkflowToolParkRequest(err)) {
+              if (mutatingInflightWritten && isEpochCurrent() && !signal?.aborted) {
+                clearMutatingToolInflightTx(t, attempt, scope, stepKey);
+              } else if (currentResume && meta && isEpochCurrent()) {
+                stepCache.del(scope, meta.stepKey);
+              }
+            }
+            if (!isWorkflowToolParkRequest(err)) {
+              throw err;
+            }
+            if (!allowInteractivePark) {
+              throw new ApiError(409, "tool_requires_input", err.message);
+            }
+            const req = err.request;
+            if (req.source === "webhook_callback" || req.source === "ws_tool") {
+              // Fast-callback race guard: if an external answer settled `step_cache` before we register
+              // `pendingParks`, return it immediately without parking.
+              const settled = stepCache.readSettledWaitStep(stepKey);
+              if (settled && !(currentResume && settled.kind === "resume_tool")) {
+                const resolved = settledWaitStepToResult(settled);
+                if (resolved.kind === "committed") return resolved.result;
+              }
+            }
+            const spec: ParkedWaitSpec = {
+              waitId: req.waitId,
+              stepKey,
+              callId: effectiveCallId ?? null,
+              kind: req.kind,
+              toolName: req.toolName,
+              actor: ctrl.actor,
+              keyId: ctrl.runnerAuth?.keyId ?? ctrl.runnerAuth?.oauthGrantId ?? null,
+              prompt: req.prompt,
+              meta: req.meta,
+              expiresAt: req.expiresAt,
+              emitInputRequiredOutbox: req.emitInputRequiredOutbox ?? true,
+              ...(currentResume ? { priorWaitId: currentResume.waitId } : {}),
+            };
+            attempt.pendingParks.set(spec.waitId, spec);
+            throw new WorkflowCallParkedSignal(spec.waitId);
           }
         },
         ...ctrl.callbacks,
@@ -2269,6 +2409,25 @@ function launchWorkflowAttempt(
         reportedMaxWallMs: reportedMaxWallMs ?? ctrl.maxWallMs,
         signal: ctrl.signal,
         parkSignal: attempt.parkAbortController.signal,
+        startedAt: params.startedAtVirtual ?? startedAt,
+        seed: params.seed,
+        expectedFingerprint: params.sandboxFingerprint ?? null,
+        onFingerprint: (fingerprint) => {
+          if (!t.destroying) {
+            t.ctx.storage.sql.exec(
+              `UPDATE workflow_runs SET sandbox_fingerprint = ?2 WHERE id = ?1 AND sandbox_fingerprint IS NULL`,
+              workflowId,
+              fingerprint,
+            );
+          }
+        },
+        onFingerprintMismatch: (expected, actual) => {
+          emitResumeIncompatible(t, workflowId, "fingerprint_mismatch", `${expected} -> ${actual}`);
+        },
+        journal: stepCache.loadJournal(),
+        onDeliveryHandle: (handle) => {
+          attempt.deliveryHandle = handle;
+        },
       },
     ).then(settle, fail);
   });

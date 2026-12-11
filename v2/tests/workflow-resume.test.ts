@@ -262,13 +262,19 @@ describe("workflow resume review-fix invariants (unit)", () => {
         ended_at INTEGER,
         code TEXT,
         resume_count INTEGER NOT NULL DEFAULT 0,
-        resumed_at INTEGER
+        resumed_at INTEGER,
+        started_at_virtual INTEGER,
+        seed INTEGER,
+        sandbox_fingerprint TEXT
       );
       CREATE TABLE step_cache (
         scope TEXT NOT NULL,
         step_key TEXT NOT NULL,
         result_json TEXT NOT NULL,
         created_at INTEGER NOT NULL,
+        call_id INTEGER,
+        delivery_seq INTEGER,
+        delivered_at INTEGER,
         PRIMARY KEY (scope, step_key)
       );
     `);

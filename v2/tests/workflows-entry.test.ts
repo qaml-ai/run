@@ -197,7 +197,7 @@ describe("workflow engine: map scope, explicit step keys, wf method hints", () =
 });
 
 describe("workflow validate lint", () => {
-  it("flags unknown methods with hints, nondeterminism, and secret literals; counts wf.run call sites", () => {
+  it("flags unknown methods with hints and secret literals, allows Date.now/Math.random, and counts wf.run call sites", () => {
     const token = `ghp_${"a1B2".repeat(9)}`;
     const lint = lintWorkflowCode([
       `const items = await wf.step("items", () => [1, 2]);`,
@@ -214,7 +214,7 @@ describe("workflow validate lint", () => {
     assert.equal(byCode("unknown_wf_method")[1]!.fixHint, "did you mean wf.run?");
     assert.equal(byCode("secret_literal")[0]!.line, 7);
     assert.ok(!JSON.stringify(lint).includes(token), "the secret is not echoed");
-    assert.deepEqual(lint.warnings.map((w) => [w.code, w.line]), [["nondeterministic_time", 2], ["nondeterministic_random", 6]]);
+    assert.deepEqual(lint.warnings, []);
     assert.equal(lint.wfRunCallSites, 2);
     assert.deepEqual(lint.definitions, ["classifier"]);
     assert.deepEqual(lint.methods, ["map", "run", "step"]);
@@ -454,14 +454,14 @@ describe("/v2/workflows (workerd)", { timeout: 240_000 }, () => {
     assert.equal(breakout.json.errors[0].code, "syntax_error");
 
     const lint = await api("POST", "/v2/workflows/validate", {
-      code: "const t = Date.now();\nawait wf.askHuman('ok?');\nreturn wf.run({ definition: 'no-such-def' }, 'x');",
+      code: "const t = Date.now();\nconst m = 'mock/echo';\nawait wf.askHuman('ok?');\nreturn wf.run({ definition: 'no-such-def', model: m }, 'x');",
       notify: { webhook: "https://169.254.169.254/x" },
     });
     assert.equal(lint.json.valid, false);
     const codes = lint.json.errors.map((e: { code: string }) => e.code);
     for (const c of ["unknown_wf_method", "invalid_webhook_url", "definition_not_found"]) assert.ok(codes.includes(c), `${c} in ${codes}`);
     assert.match(lint.json.errors.find((e: { code: string }) => e.code === "unknown_wf_method").fixHint, /cannot wait for a person/);
-    assert.equal(lint.json.warnings[0].code, "nondeterministic_time");
+    assert.deepEqual(lint.json.warnings.map((w: { code: string }) => w.code), ["dynamic_model"]);
 
     const minted = await api("POST", "/v2/tokens", { name: "wf-validate", scopes: ["agent:run", "agent:read"] });
     const scoped = String(minted.json.token ?? minted.json.apiKey ?? minted.json.key ?? "");

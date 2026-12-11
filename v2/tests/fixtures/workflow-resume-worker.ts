@@ -24,11 +24,34 @@ export class TenantDO extends RuntimeTenantDO {
   }
 }
 
+type DataPoint = NonNullable<Parameters<AnalyticsEngineDataset["writeDataPoint"]>[0]>;
+const capturedAnalyticsPoints: DataPoint[] = [];
+
 /**
- * AgentDO subclass for `tests/workflow-resume.test.ts` and `tests/workflow-park.test.ts`: exposes genuine DO isolate
- * eviction (`ctx.abort`), alarm triggering (`setAlarm(Date.now())`), SQL inspection, prelude/wait helpers, and backdating.
+ * AgentDO subclass for `tests/workflow-resume.test.ts`, `tests/workflow-park.test.ts`, and
+ * `tests/workflow-start.test.ts`: exposes genuine DO isolate eviction (`ctx.abort`), alarm
+ * triggering (`setAlarm(Date.now())`), SQL inspection, analytics capture, and start metadata helpers.
  */
 export class AgentDO extends RuntimeAgentDO {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, {
+      ...env,
+      ANALYTICS: {
+        writeDataPoint(point) {
+          env.ANALYTICS?.writeDataPoint?.(point);
+          if (point) capturedAnalyticsPoints.push(point);
+        },
+      },
+    });
+  }
+
+  getAnalyticsPointsForTest(): DataPoint[] {
+    return [...capturedAnalyticsPoints];
+  }
+
+  clearAnalyticsPointsForTest(): void {
+    capturedAnalyticsPoints.length = 0;
+  }
   async wakeForTest(): Promise<void> {
     await this.ctx.storage.setAlarm(Date.now());
   }
@@ -45,15 +68,19 @@ export class AgentDO extends RuntimeAgentDO {
       sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some((c) => c.name === col);
     const rows = <T extends Record<string, SqlStorageValue>>(query: string, ...args: SqlStorageValue[]) =>
       sql.exec<T>(query, ...args).toArray();
-    const wfExtra =
-      hasTable("workflow_runs") && hasCol("workflow_runs", "attempt_epoch")
-        ? `, park_count, attempt_epoch, active_elapsed_ms, prelude_hash`
-        : "";
+    const hasParkCols = hasTable("workflow_runs") && hasCol("workflow_runs", "attempt_epoch");
+    const wfExtra = [
+      hasParkCols ? `park_count, attempt_epoch, active_elapsed_ms, prelude_hash` : "",
+      `started_at_virtual, seed, sandbox_fingerprint`,
+    ]
+      .filter(Boolean)
+      .join(", ");
+    const wfExtraSql = wfExtra ? `, ${wfExtra}` : "";
     return {
       workflows: hasTable("workflow_runs")
         ? rows(
-            `SELECT id, scope, status, started_at, ended_at, resume_count, resumed_at,
-                    CASE WHEN code IS NULL THEN 0 ELSE 1 END AS has_code, record_json, state_json${wfExtra}
+            `SELECT id, scope, status, started_at, ended_at, resume_count, resumed_at, code_hash,
+                    CASE WHEN code IS NULL THEN 0 ELSE 1 END AS has_code, record_json, state_json${wfExtraSql}
                FROM workflow_runs ORDER BY started_at ASC`,
           )
         : [],
@@ -73,7 +100,7 @@ export class AgentDO extends RuntimeAgentDO {
         ? Number(sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM step_cache`).one().n)
         : 0,
       stepCache: hasTable("step_cache")
-        ? rows<{ scope: string; step_key: string; result_json: string }>(`SELECT scope, step_key, result_json FROM step_cache`)
+        ? rows(`SELECT scope, step_key, call_id, delivery_seq, delivered_at, result_json FROM step_cache ORDER BY delivery_seq ASC, rowid ASC`)
         : [],
       runtimeKv: hasTable("runtime_kv")
         ? rows<{ k: string; v: string }>(`SELECT k, v FROM runtime_kv`)
@@ -108,6 +135,59 @@ export class AgentDO extends RuntimeAgentDO {
       workflowId,
     );
     if (res.rowsWritten === 0) throw new Error(`workflow ${workflowId} not found`);
+  }
+
+  setSandboxFingerprint(workflowId: string, fingerprint: string | null): void {
+    const res = this.ctx.storage.sql.exec(
+      `UPDATE workflow_runs SET sandbox_fingerprint = ?1 WHERE id = ?2`,
+      fingerprint,
+      workflowId,
+    );
+    if (res.rowsWritten === 0) throw new Error(`workflow ${workflowId} not found`);
+  }
+
+  setCodeHash(workflowId: string, codeHash: string): void {
+    const res = this.ctx.storage.sql.exec(
+      `UPDATE workflow_runs SET code_hash = ?1 WHERE id = ?2`,
+      codeHash,
+      workflowId,
+    );
+    if (res.rowsWritten === 0) throw new Error(`workflow ${workflowId} not found`);
+  }
+
+  stripStartMeta(workflowId: string, opts?: { preludeHash?: string }): void {
+    const sql = this.ctx.storage.sql;
+    const wf = sql
+      .exec<{ scope: string }>(`SELECT scope FROM workflow_runs WHERE id = ?1 LIMIT 1`, workflowId)
+      .toArray()[0];
+    if (!wf) throw new Error(`workflow ${workflowId} not found`);
+    if (opts?.preludeHash !== undefined) {
+      sql.exec(
+        `UPDATE workflow_runs
+            SET started_at_virtual = NULL,
+                seed = NULL,
+                sandbox_fingerprint = NULL,
+                prelude_hash = ?2
+          WHERE id = ?1`,
+        workflowId,
+        opts.preludeHash,
+      );
+    } else {
+      sql.exec(
+        `UPDATE workflow_runs
+            SET started_at_virtual = NULL,
+                seed = NULL,
+                sandbox_fingerprint = NULL
+          WHERE id = ?1`,
+        workflowId,
+      );
+    }
+    sql.exec(`UPDATE workflow_waits SET call_id = NULL WHERE workflow_id = ?1`, workflowId);
+    sql.exec(`DELETE FROM step_cache WHERE scope = ?1 AND step_key LIKE '__ctrl:%'`, wf.scope);
+    sql.exec(
+      `UPDATE step_cache SET call_id = NULL, delivery_seq = NULL, delivered_at = NULL WHERE scope = ?1`,
+      wf.scope,
+    );
   }
 
   async setWaitExpiry(waitId: string, expiresAt: number): Promise<void> {
@@ -254,6 +334,26 @@ export default {
         await stub.setPreludeHash(body.workflowId, body.preludeHash);
         return new Response(null, { status: 204 });
       }
+      case "set-sandbox-fingerprint": {
+        const body = (await request.json()) as { workflowId: string; fingerprint: string | null };
+        await stub.setSandboxFingerprint(body.workflowId, body.fingerprint);
+        return new Response(null, { status: 204 });
+      }
+      case "set-code-hash": {
+        const body = (await request.json()) as { workflowId: string; codeHash: string };
+        await stub.setCodeHash(body.workflowId, body.codeHash);
+        return new Response(null, { status: 204 });
+      }
+      case "strip-start-meta": {
+        const body = (await request.json()) as { workflowId: string; preludeHash?: string };
+        await stub.stripStartMeta(body.workflowId, body.preludeHash ? { preludeHash: body.preludeHash } : undefined);
+        return new Response(null, { status: 204 });
+      }
+      case "analytics":
+        return Response.json({ points: await stub.getAnalyticsPointsForTest() });
+      case "analytics-clear":
+        await stub.clearAnalyticsPointsForTest();
+        return new Response(null, { status: 204 });
       case "set-wait-expiry": {
         const body = (await request.json()) as { waitId: string; expiresAt: number };
         await stub.setWaitExpiry(body.waitId, body.expiresAt);

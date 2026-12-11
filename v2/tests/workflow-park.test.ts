@@ -35,7 +35,7 @@ import {
   type WorkflowHostCallbacks,
 } from "../worker/src/workflows.ts";
 import type { Agent } from "../worker/src/agent/context.ts";
-import type { LiveWorkflowAttempt, WaitOutcome } from "../worker/src/agent/workflow-waits.ts";
+import type { LiveWorkflowAttempt } from "../worker/src/agent/workflow-waits.ts";
 import type { AgentConfig } from "../worker/src/types.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
 
@@ -106,13 +106,19 @@ function setupUnitAgent(): { sql: SqlStorage; agent: Agent } {
       park_count INTEGER NOT NULL DEFAULT 0,
       attempt_epoch INTEGER NOT NULL DEFAULT 1,
       active_elapsed_ms INTEGER NOT NULL DEFAULT 0,
-      prelude_hash TEXT
+      prelude_hash TEXT,
+      started_at_virtual INTEGER,
+      seed INTEGER,
+      sandbox_fingerprint TEXT
     );
     CREATE TABLE step_cache (
       scope TEXT NOT NULL,
       step_key TEXT NOT NULL,
       result_json TEXT NOT NULL,
       created_at INTEGER NOT NULL,
+      call_id INTEGER,
+      delivery_seq INTEGER,
+      delivered_at INTEGER,
       PRIMARY KEY (scope, step_key)
     );
     CREATE TABLE workflow_waits (
@@ -300,9 +306,7 @@ describe("codemode-park-policy & park primitives (unit)", () => {
       priorActiveElapsedMs: 0,
       parkAbortController: new AbortController(),
       stepCache: createBoundedStepCache(agent, scope),
-      activeHostSteps: 0,
       pendingParks: new Map(),
-      liveWaitResolvers: new Map(),
       parked: false,
       idled: false,
       finished: false,
@@ -310,13 +314,16 @@ describe("codemode-park-policy & park primitives (unit)", () => {
     registerLiveAttempt(agent, attempt);
 
     let liveDelivered: unknown = null;
-    attempt.liveWaitResolvers.set("wait_race", (outcome: WaitOutcome) => {
-      liveDelivered = outcome;
-    });
+    attempt.deliveryHandle = {
+      bufferResult(seq, callId, deliveredAt, outcome) {
+        liveDelivered = { seq, callId, deliveredAt, outcome };
+      },
+      resumeParkedTool() {},
+    };
     const now = Date.now();
     sql.exec(
       `INSERT INTO workflow_waits (wait_id, workflow_id, scope, step_key, call_id, kind, tool_name, status, created_at, expires_at)
-         VALUES ('wait_race', ?1, ?2, 'step_race', NULL, 'human', 'ask_human', 'waiting', ?3, ?4)`,
+         VALUES ('wait_race', ?1, ?2, 'step_race', 7, 'human', 'ask_human', 'waiting', ?3, ?4)`,
       wfId,
       scope,
       now,
@@ -329,8 +336,11 @@ describe("codemode-park-policy & park primitives (unit)", () => {
       value: { inputId: "wait_race", answered: true, answer: "fast" },
     });
     assert.equal(r.status, "delivered");
-    assert.deepEqual(liveDelivered, {
-      kind: "value",
+    assert.equal((liveDelivered as { seq: number }).seq, 1);
+    assert.equal((liveDelivered as { callId: number }).callId, 7);
+    assert.equal(typeof (liveDelivered as { deliveredAt: number }).deliveredAt, "number");
+    assert.deepEqual((liveDelivered as { outcome: unknown }).outcome, {
+      ok: true,
       value: { inputId: "wait_race", answered: true, answer: "fast" },
     });
 
@@ -339,7 +349,7 @@ describe("codemode-park-policy & park primitives (unit)", () => {
       {
         waitId: "wait_race",
         stepKey: "step_race",
-        callId: null,
+        callId: 7,
         kind: "human",
         toolName: "ask_human",
         expiresAt: now + 60_000,
@@ -354,7 +364,7 @@ describe("codemode-park-policy & park primitives (unit)", () => {
       {
         waitId: "wait_real",
         stepKey: "step_real",
-        callId: null,
+        callId: 8,
         kind: "human",
         toolName: "ask_human",
         expiresAt: now + 60_000,

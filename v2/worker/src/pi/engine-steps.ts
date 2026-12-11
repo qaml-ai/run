@@ -25,6 +25,8 @@ export type WorkflowPreWaitResult =
   | {
       action: "settled";
       outcome: WaitOutcome;
+      deliverySeq?: number | null;
+      deliveredAt?: number | null;
     }
   | {
       action: "reattach";
@@ -50,8 +52,8 @@ export interface WorkflowToolInteractiveOptions {
       waitId: string;
       value: unknown;
     }):
-      | { raced: true; outcome: WaitOutcome }
-      | { raced: false; value: unknown };
+      | { raced: true; outcome: WaitOutcome; deliverySeq?: number | null; deliveredAt?: number | null }
+      | { raced: false; value: unknown; deliverySeq?: number; deliveredAt?: number };
     abortPrePost(waitId: string): void;
   };
   wsTool?: {
@@ -336,12 +338,39 @@ export async function executeRegisteredTool(
     throw new ApiError(404, "unknown_tool", `Tool '${toolName}' is not registered on this agent`);
   }
   const customSpec = cfg.tools?.find((t) => t.name === toolName);
-  const unwrapSettledOutcome = (outcome: WaitOutcome): unknown => {
-    if (outcome.kind === "value") return wrapCommittedStepResult(outcome.value);
+  const unwrapSettledOutcome = (
+    outcome: WaitOutcome,
+    delivery?: { deliverySeq?: number | null; deliveredAt?: number | null },
+  ): unknown => {
+    const hasDelivery =
+      typeof delivery?.deliverySeq === "number" && typeof delivery?.deliveredAt === "number";
+    if (outcome.kind === "value") {
+      return wrapCommittedStepResult(
+        outcome.value,
+        hasDelivery
+          ? { deliverySeq: delivery!.deliverySeq!, deliveredAt: delivery!.deliveredAt! }
+          : undefined,
+      );
+    }
     if (outcome.kind === "cancelled") throw apiError("workflow_stopped", outcome.message);
     if (outcome.kind === "error") {
+      if (hasDelivery) {
+        return wrapCommittedStepResult(null, {
+          deliverySeq: delivery!.deliverySeq!,
+          deliveredAt: delivery!.deliveredAt!,
+          outcome: {
+            ok: false,
+            message: outcome.message,
+            properties: { ...(outcome.properties ?? {}), code: outcome.code },
+          },
+          errorCode: outcome.code,
+        });
+      }
       const info = (API_ERROR_CODES as Record<string, { status: number }>)[outcome.code as ApiErrorCode];
-      throw new ApiError(info?.status ?? 409, outcome.code, outcome.message);
+      throw Object.assign(
+        new ApiError(info?.status ?? 409, outcome.code, outcome.message),
+        outcome.properties ?? {},
+      );
     }
     throw new Error(`Unexpected settled wait outcome kind '${outcome.kind}'`);
   };
@@ -405,7 +434,7 @@ export async function executeRegisteredTool(
         expiresAt,
       });
       if (pre.action === "settled") {
-        return unwrapSettledOutcome(pre.outcome);
+        return unwrapSettledOutcome(pre.outcome, pre);
       }
       if (pre.action === "reattach") {
         throw new WorkflowToolParkRequest({
@@ -468,7 +497,7 @@ export async function executeRegisteredTool(
     };
     const pre = await workflowInteractive.asyncWebhook.prePost({ waitId, toolName, expiresAt: until });
     if (pre.action === "settled") {
-      return unwrapSettledOutcome(pre.outcome);
+      return unwrapSettledOutcome(pre.outcome, pre);
     }
     if (pre.action === "reattach") {
       throw new WorkflowToolParkRequest({
@@ -522,9 +551,14 @@ export async function executeRegisteredTool(
     }
     const settled = workflowInteractive.asyncWebhook.settleInline({ waitId, value });
     if (settled.raced) {
-      return unwrapSettledOutcome(settled.outcome);
+      return unwrapSettledOutcome(settled.outcome, settled);
     }
-    return wrapCommittedStepResult(settled.value);
+    return wrapCommittedStepResult(
+      settled.value,
+      settled.deliverySeq !== undefined && settled.deliveredAt !== undefined
+        ? { deliverySeq: settled.deliverySeq, deliveredAt: settled.deliveredAt }
+        : undefined,
+    );
   }
   const vmBilling = toolName === "bash" ? await t.assertVmComputeCredits(cfg) : undefined;
   const pendingSettlements: Promise<void>[] = [];

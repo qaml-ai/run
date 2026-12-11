@@ -297,10 +297,8 @@ describe("workflow step models: unit", () => {
       { model: "openai/gpt-5", line: 8 },
     ]);
     assert.deepEqual(lint.warnings.map((w) => [w.code, w.line]), [
-      ["nondeterministic_time", 2],
       ["dynamic_model", 9],
     ]);
-    assert.match(lint.warnings[0]!.fixHint, /camelrun\.step/);
   });
 
   it("passes requestTimeoutMs: EGRESS_DEADLINES.mcpCallMs (300 s) to pi-mcp McpClient on tool calls", async (t) => {

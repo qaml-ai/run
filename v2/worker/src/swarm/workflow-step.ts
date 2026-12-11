@@ -562,7 +562,7 @@ export interface WorkflowExecutionController {
   readonly signal: AbortSignal;
   readonly callbacks: Pick<
     WorkflowHostCallbacks,
-    "runOtherAgentStep" | "afterRunStepCached" | "beginPhase" | "endPhase"
+    "runOtherAgentStep" | "afterRunStepCached" | "beginPhase" | "endPhase" | "restoreOpenPhase" | "restoreClosedPhase"
   >;
   emitStarted(): void;
   getTotalCostUsd(): number;
@@ -1338,6 +1338,18 @@ export function createWorkflowExecutionController(
           completedPhaseScopes.add(closed!.phaseScope);
           persistDurableState();
         }
+      },
+
+      restoreOpenPhase(info) {
+        if (!openPhases.some((p) => p.startedEventId === info.startedEventId)) {
+          openPhases.push(info);
+        }
+      },
+
+      restoreClosedPhase(phaseId: string, startedEventId: string) {
+        if (!startedEventId) return;
+        const idx = openPhases.findIndex((p) => p.startedEventId === startedEventId || p.phaseId === phaseId);
+        if (idx !== -1) openPhases.splice(idx, 1);
       },
 
       async runOtherAgentStep(req: WorkflowRunStepRequest): Promise<unknown> {

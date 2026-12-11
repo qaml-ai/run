@@ -6,9 +6,8 @@
  *   of an async function that is never called, so a `SyntaxError` comes back with the line as written.
  * - **Lint** is a regular-expression pass over the source (comments and strings are not understood, so it can be
  *   fooled; it is a convenience, not a guarantee): unknown `camelrun.*` / `wf.*` methods with what to use instead
- *   (the same hints the script's Proxy throws at run time, workflows.ts WF_METHOD_HINTS), `Date.now()` /
- *   `new Date()` / `Math.random()` (a resumed script replays from its step cache by position and arguments, so a
- *   value that differs on replay re-runs or misses steps), literal/dynamic `model` checks, and secret-looking literals.
+ *   (the same hints the script's Proxy throws at run time, workflows.ts WF_METHOD_HINTS), literal/dynamic `model`
+ *   checks, and secret-looking literals.
  * - **The secret-literal check is a footgun guard, not a security control.** It catches a pasted token by its prefix;
  *   `"gh" + "p_..."` defeats it. Tokens belong in stored credentials (`PUT /v2/credentials/:key`), never in a script.
  * - **The plan** is what can be counted without running it: the `camelrun.run` / `wf.run` call sites (a loop or
@@ -226,22 +225,6 @@ export function lintWorkflowCode(code: string): WorkflowLint {
       code: "unknown_wf_method",
       message: `${receiver}.${name} is not a workflow method (it would throw when the script reaches it)`,
       fixHint: wfMethodFixHint(name, receiver === "camelrun" ? "camelrun" : "wf"),
-    });
-  }
-  const stepPrefix = /\bcamelrun\s*\./.test(code) && !/\bwf\s*\./.test(code) ? "camelrun" : "wf";
-  const nondeterministic: Array<{ re: RegExp; code: string; what: string }> = [
-    { re: /\bDate\s*\.\s*now\s*\(/g, code: "nondeterministic_time", what: "Date.now()" },
-    { re: /\bnew\s+Date\s*\(\s*\)/g, code: "nondeterministic_time", what: "new Date()" },
-    { re: /\bMath\s*\.\s*random\s*\(/g, code: "nondeterministic_random", what: "Math.random()" },
-  ];
-  for (const rule of nondeterministic) {
-    const first = rule.re.exec(code);
-    if (!first) continue;
-    warnings.push({
-      line: lineAt(code, first.index),
-      code: rule.code,
-      message: `${rule.what} gives another value when the workflow resumes after a restart and replays its steps; a step whose arguments change misses the cache and runs again`,
-      fixHint: `compute it once inside a cached step, e.g. const t = await ${stepPrefix}.step("now", () => ${rule.what})`,
     });
   }
   for (const { re, what } of SECRET_PATTERNS) {
