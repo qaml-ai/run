@@ -1591,8 +1591,14 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
       assert.equal(res.headers.get("allow"), "POST");
     }
 
-    // Accept header relaxation (application/json, */*, or omitted) on JSON requests & notifications
-    for (const acceptHeader of ["application/json", "*/*", undefined] as const) {
+    // Accept header relaxation (exact JSON/wildcard ranges, or omitted) on JSON requests & notifications
+    for (const acceptHeader of [
+      "application/json",
+      "application/*",
+      "application/json; charset=utf-8; q=0.8",
+      "*/*",
+      undefined,
+    ] as const) {
       const headers: Record<string, string> = {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
@@ -1617,6 +1623,68 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
       assert.equal(notifRes.status, 202, `${mcpPath} notification Accept=${String(acceptHeader)}`);
       await notifRes.body?.cancel();
     }
+  }
+
+  // Unacceptable Accept headers on tools/call still fail with 406 and do NOT execute the tool
+  for (const badAccept of [
+    "application/json-seq",
+    "application/json;q=0",
+    "application/json;q=0, */*",
+    "application/json-seq, text/event-stream",
+    "text/event-stream",
+  ]) {
+    const rejected = await postMcp(
+      "/v2/mcp",
+      {
+        jsonrpc: "2.0",
+        id: rpcId++,
+        method: "tools/call",
+        params: { name: "upsert_agent", arguments: { key: "mcp-accept-rejected" } },
+      },
+      tenant.apiKey,
+      { Accept: badAccept },
+    );
+    assert.equal(rejected.status, 406, `JSON tools/call Accept=${badAccept}`);
+    await rejected.body?.cancel();
+  }
+  const notCreated = await worker.fetch(`${origin}/v2/agents/mcp-accept-rejected`, {
+    headers: { Authorization: `Bearer ${tenant.apiKey}` },
+  });
+  assert.equal(notCreated.status, 404, "406-rejected tools/call must not execute upsert_agent");
+  await notCreated.body?.cancel();
+
+  // Streaming tools/call (progressToken present) accepts text/* and text/event-stream, rejects non-SSE Accept with 406
+  for (const goodSseAccept of ["text/*", "text/event-stream"]) {
+    const okRes = await postMcp(
+      "/v2/mcp",
+      {
+        jsonrpc: "2.0",
+        id: rpcId++,
+        method: "tools/call",
+        params: { name: "read_docs", arguments: {}, _meta: { progressToken: "pt-accept-sse" } },
+      },
+      tenant.apiKey,
+      { Accept: goodSseAccept },
+    );
+    assert.equal(okRes.status, 200, `SSE tools/call Accept=${goodSseAccept}`);
+    const parsed = await readMcpResponse(okRes);
+    assert.match(parsed.contentType, /text\/event-stream/);
+    assert.equal(parsed.resultMsg?.result?.isError, undefined);
+  }
+  for (const badSseAccept of ["application/json-seq", "application/json", "application/json, text/event-stream;q=0"]) {
+    const badRes = await postMcp(
+      "/v2/mcp",
+      {
+        jsonrpc: "2.0",
+        id: rpcId++,
+        method: "tools/call",
+        params: { name: "read_docs", arguments: {}, _meta: { progressToken: "pt-accept-sse-bad" } },
+      },
+      tenant.apiKey,
+      { Accept: badSseAccept },
+    );
+    assert.equal(badRes.status, 406, `SSE tools/call Accept=${badSseAccept}`);
+    await badRes.body?.cancel();
   }
 });
 

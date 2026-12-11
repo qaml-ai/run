@@ -596,6 +596,49 @@ function isWellFormedMcpProtocolVersion(value: string): boolean {
 const isNotificationOrResponseOnly = (messages: Array<Record<string, any>>) =>
   messages.length > 0 && messages.every((m) => m && typeof m === "object" && (m.id === undefined || m.method === undefined));
 
+const ACCEPTED_MCP_MEDIA_RANGES = {
+  json: ["*/*", "application/*", "application/json"],
+  sse: ["*/*", "text/*", "text/event-stream"],
+} as const;
+
+const ACCEPT_Q_VALUE_RE = /^(?:\d+(?:\.\d*)?|\.\d+)$/;
+
+function parseAcceptQuality(params: string[]): number {
+  for (const rawParam of params) {
+    const eq = rawParam.indexOf("=");
+    if (eq === -1) continue;
+    if (rawParam.slice(0, eq).trim().toLowerCase() !== "q") continue;
+    const rawValue = rawParam.slice(eq + 1).trim();
+    if (!ACCEPT_Q_VALUE_RE.test(rawValue)) return 0;
+    const q = Number(rawValue);
+    return Number.isFinite(q) && q >= 0 && q <= 1 ? q : 0;
+  }
+  return 1;
+}
+
+function acceptsMcpMediaType(acceptHeader: string | null, kind: "json" | "sse"): boolean {
+  if (acceptHeader === null || !acceptHeader.trim()) return true;
+  const ranges: readonly string[] = ACCEPTED_MCP_MEDIA_RANGES[kind];
+  let bestSpecificity = -1;
+  let bestQ = 0;
+  for (const entry of acceptHeader.split(",")) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const [rawRange, ...params] = trimmed.split(";");
+    const mediaRange = rawRange!.trim().toLowerCase();
+    const specificity = ranges.indexOf(mediaRange);
+    if (specificity === -1) continue;
+    const q = parseAcceptQuality(params);
+    if (specificity > bestSpecificity) {
+      bestSpecificity = specificity;
+      bestQ = q;
+    } else if (specificity === bestSpecificity && q > bestQ) {
+      bestQ = q;
+    }
+  }
+  return bestSpecificity >= 0 && bestQ > 0;
+}
+
 function normalizeStatelessMcpHeaders(
   requestHeaders: Headers,
   opts: { stream: boolean; notificationOnly: boolean },
@@ -609,14 +652,12 @@ function normalizeStatelessMcpHeaders(
       headers.set("mcp-protocol-version", LATEST_PROTOCOL_VERSION);
     }
   }
-  const accept = headers.get("accept")?.toLowerCase() ?? "";
-  if (
-    !accept.trim() ||
-    accept.includes("*/*") ||
-    opts.notificationOnly ||
-    (opts.stream ? accept.includes("text/event-stream") : accept.includes("application/json"))
-  ) {
+  if (opts.notificationOnly || acceptsMcpMediaType(headers.get("accept"), opts.stream ? "sse" : "json")) {
     headers.set("accept", "application/json, text/event-stream");
+  } else {
+    // Clear an unacceptable Accept header so the SDK transport's substring check still rejects with 406
+    // (e.g. `application/json-seq, text/event-stream` or `application/json;q=0, text/event-stream`).
+    headers.delete("accept");
   }
   return headers;
 }
