@@ -444,34 +444,46 @@ export async function preflight(env: Env, tenantId: string, tenant: Tenant, d: D
   } catch (error) {
     return { kind: "fail", error: { type: "unknown_error", message: error instanceof Error ? error.message : String(error) }, pause: true };
   }
-  {
-    for (const e of rosterOf(version.multiagent as Json | null | undefined).entries) {
-      if (e?.type !== "agent" || typeof e.id !== "string") continue;
-      const sub = (await tenant.compatGet(NS_AGENT, e.id)) as { agent: Json } | null;
-      if (!sub || sub.agent.archived_at) {
-        return { kind: "fail", error: { type: "agent_archived_error", message: `subagent \`${e.id}\` is archived` }, pause: true };
-      }
+  const rosterEntries = rosterOf(version.multiagent as Json | null | undefined).entries;
+  const subIds = [...new Set(rosterEntries.flatMap((e) => (e?.type === "agent" && typeof e.id === "string" ? [e.id] : [])))];
+  const vaultIds = (p.vault_ids ?? []) as string[];
+  const resources = (p.resources ?? []) as Json[];
+  const fileIds = [...new Set(resources.filter((r) => r.type === "file").map((r) => String(r.file_id)))];
+  const memStoreIds = [...new Set(resources.filter((r) => r.type === "memory_store").map((r) => String(r.memory_store_id)))];
+
+  const [subDocs, envDocRaw, vaultDocs, fileDocs, memStoreDocs] = await Promise.all([
+    subIds.length ? tenant.compatGetMany(NS_AGENT, subIds) : Promise.resolve([]),
+    tenant.compatGet(NS_ENV, String(p.environment_id)),
+    vaultIds.length ? tenant.compatGetMany(NS_VAULT, vaultIds) : Promise.resolve([]),
+    fileIds.length ? tenant.compatGetMany(NS_FILE, fileIds) : Promise.resolve([]),
+    memStoreIds.length ? tenant.compatGetMany(NS_MEMSTORE, memStoreIds) : Promise.resolve([]),
+  ]);
+
+  const subsById = new Map(subIds.map((id, i) => [id, subDocs[i] as { agent: Json } | null]));
+  for (const e of rosterEntries) {
+    if (e?.type !== "agent" || typeof e.id !== "string") continue;
+    const sub = subsById.get(e.id);
+    if (!sub || sub.agent.archived_at) {
+      return { kind: "fail", error: { type: "agent_archived_error", message: `subagent \`${e.id}\` is archived` }, pause: true };
     }
   }
-  const envDoc = (await tenant.compatGet(NS_ENV, String(p.environment_id))) as { environment: Json } | null;
+  const envDoc = envDocRaw as { environment: Json } | null;
   if (!envDoc) return { kind: "fail", error: { type: "environment_not_found_error", message: `environment \`${String(p.environment_id)}\` not found` }, pause: true };
   if (envDoc.environment.archived_at) return { kind: "fail", error: { type: "environment_archived_error", message: `environment \`${String(p.environment_id)}\` is archived` }, pause: true };
-  const vaultIds = (p.vault_ids ?? []) as string[];
-  if (vaultIds.length) {
-    const vaults = await tenant.compatGetMany(NS_VAULT, vaultIds);
-    for (let i = 0; i < vaultIds.length; i++) {
-      const v = (vaults[i] as { vault?: Json } | null)?.vault;
-      if (!v) return { kind: "fail", error: { type: "vault_not_found_error", message: `vault \`${vaultIds[i]}\` not found` }, pause: true };
-      if (v.archived_at) return { kind: "fail", error: { type: "vault_archived_error", message: `vault \`${vaultIds[i]}\` is archived` }, pause: true };
-    }
+  for (let i = 0; i < vaultIds.length; i++) {
+    const v = (vaultDocs[i] as { vault?: Json } | null)?.vault;
+    if (!v) return { kind: "fail", error: { type: "vault_not_found_error", message: `vault \`${vaultIds[i]}\` not found` }, pause: true };
+    if (v.archived_at) return { kind: "fail", error: { type: "vault_archived_error", message: `vault \`${vaultIds[i]}\` is archived` }, pause: true };
   }
-  for (const r of (p.resources ?? []) as Json[]) {
+  const filesById = new Map(fileIds.map((id, i) => [id, fileDocs[i]]));
+  const storesById = new Map(memStoreIds.map((id, i) => [id, memStoreDocs[i] as { store?: Json } | null]));
+  for (const r of resources) {
     if (r.type === "file") {
-      if (!(await tenant.compatGet(NS_FILE, String(r.file_id)))) {
+      if (!filesById.get(String(r.file_id))) {
         return { kind: "fail", error: { type: "file_not_found_error", message: `file \`${String(r.file_id)}\` not found` }, pause: true };
       }
     } else if (r.type === "memory_store") {
-      const s = (await tenant.compatGet(NS_MEMSTORE, String(r.memory_store_id))) as { store?: Json } | null;
+      const s = storesById.get(String(r.memory_store_id));
       if (!s?.store) return { kind: "fail", error: { type: "session_resource_not_found_error", message: `memory store \`${String(r.memory_store_id)}\` not found` }, pause: true };
       if (s.store.archived_at) return { kind: "fail", error: { type: "memory_store_archived_error", message: `memory store \`${String(r.memory_store_id)}\` is archived` }, pause: true };
     }
@@ -643,7 +655,10 @@ export async function recordRun(
   const excess = state.runs - MAX_RUNS_KEPT;
   if (excess > 0) {
     const old = await tenant.compatList(NS_DEPLOYMENT_RUN, { parent: input.deploymentId, limit: Math.min(excess, 1000), order: "asc" });
-    for (const r of old.docs) if (await tenant.compatDelete(NS_DEPLOYMENT_RUN, String(r.id))) state.runs--;
+    for (let i = 0; i < old.docs.length; i += 20) {
+      const deleted = await Promise.all(old.docs.slice(i, i + 20).map((r) => tenant.compatDelete(NS_DEPLOYMENT_RUN, String(r.id))));
+      for (const ok of deleted) if (ok) state.runs--;
+    }
   }
   await tenant.compatPut(NS_DEPLOYMENT_STATE, input.deploymentId, state, input.deploymentId);
   if (input.trigger.type === "schedule") {

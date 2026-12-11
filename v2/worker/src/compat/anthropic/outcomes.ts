@@ -43,6 +43,7 @@ type Tenant = {
   compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null>;
   compatPut(namespace: string, id: string, doc: Record<string, unknown>, parent?: string | null): Promise<unknown>;
   compatDelete(namespace: string, id: string): Promise<boolean>;
+  compatDeleteByParent?(namespace: string, parent: string): Promise<number>;
   compatList(namespace: string, opts?: { parent?: string | null; limit?: number; after?: string; order?: "asc" | "desc" }): Promise<{ docs: Array<Record<string, unknown>>; next: string | null }>;
 };
 
@@ -156,7 +157,14 @@ export async function loadOutcomes(tenant: Tenant, sessionId: string): Promise<M
 }
 
 export async function deleteOutcomes(tenant: Tenant, sessionId: string): Promise<void> {
-  for (const id of (await loadOutcomes(tenant, sessionId)).keys()) await tenant.compatDelete(NS_OUTCOME, id);
+  if (typeof tenant.compatDeleteByParent === "function") {
+    await tenant.compatDeleteByParent(NS_OUTCOME, sessionId);
+    return;
+  }
+  const ids = [...(await loadOutcomes(tenant, sessionId)).keys()];
+  for (let i = 0; i < ids.length; i += 20) {
+    await Promise.all(ids.slice(i, i + 20).map((id) => tenant.compatDelete(NS_OUTCOME, id)));
+  }
 }
 
 /** Fills the description, rubric and `max_iterations` of `user.define_outcome` events built from run records. */

@@ -16,7 +16,7 @@ import { randomId } from "../../crypto.ts";
 import { hostMatches } from "../../lib/network-policy.ts";
 import type { Env } from "../../types.ts";
 import { invalid, OpenAICompatError, unsupported } from "./errors.ts";
-import { loadFile } from "./files.ts";
+import { fileNotFound, loadFiles } from "./files.ts";
 import { normalizeEnvironmentNetwork, normalizeHostedEnvironment, nowSec, parseEnvironmentFiles, type Json } from "./mapping.ts";
 import type { Ctx } from "./routes.ts";
 
@@ -71,6 +71,8 @@ async function checkConfig(ctx: Ctx, config: Json): Promise<void> {
   const files = Array.isArray(config.files) ? (config.files as Json[]) : [];
   if (files.length > MAX_TEMPLATE_FILES) throw invalid(`\`files\` holds at most ${MAX_TEMPLATE_FILES} files.`, "files");
   const parsed = parseEnvironmentFiles(files, "files");
+  const fileIds = parsed.files.filter((f) => f.type !== "inline").map((f) => String(f.file_id));
+  const filesById = fileIds.length > 0 ? await loadFiles(ctx.tenant, fileIds) : new Map();
   let inline = 0;
   for (const [i, f] of parsed.files.entries()) {
     if (f.type === "inline") {
@@ -83,11 +85,9 @@ async function checkConfig(ctx: Ctx, config: Json): Promise<void> {
       }
       continue;
     }
-    try {
-      await loadFile(ctx.tenant, String(f.file_id));
-    } catch (err) {
-      if (err instanceof OpenAICompatError && err.status === 404) throw new OpenAICompatError(404, "invalid_request_error", err.message, "not_found", `files[${i}].file_id`);
-      throw err;
+    const id = String(f.file_id);
+    if (!filesById.has(id)) {
+      throw new OpenAICompatError(404, "invalid_request_error", fileNotFound(id).message, "not_found", `files[${i}].file_id`);
     }
   }
 }

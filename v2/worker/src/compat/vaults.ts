@@ -167,19 +167,89 @@ async function allCredentials(s: VaultScope, vaultId: string): Promise<Credentia
   return out;
 }
 
+type BatchOp = { namespace: string; id: string; doc?: Record<string, unknown> | null; parent?: string | null };
+
+async function getManyDocs(tenant: TenantStub, namespace: string, ids: string[]): Promise<Array<Record<string, unknown> | null>> {
+  if (ids.length === 0) return [];
+  return typeof tenant.compatGetMany === "function"
+    ? tenant.compatGetMany(namespace, ids)
+    : Promise.all(ids.map((id) => tenant.compatGet(namespace, id)));
+}
+
+async function runBatch(tenant: TenantStub, ops: BatchOp[]): Promise<void> {
+  if (ops.length === 0) return;
+  if (typeof tenant.compatBatch === "function") {
+    for (let i = 0; i < ops.length; i += 500) await tenant.compatBatch(ops.slice(i, i + 500));
+    return;
+  }
+  for (let i = 0; i < ops.length; i += 20) {
+    await Promise.all(
+      ops.slice(i, i + 20).map((op) => (op.doc ? tenant.compatPut(op.namespace, op.id, op.doc, op.parent) : tenant.compatDelete(op.namespace, op.id))),
+    );
+  }
+}
+
+function archivedCredentialRecord(cred: CredentialRecord, now: number): CredentialRecord {
+  return {
+    ...cred,
+    sealed: null,
+    ...(cred.oauth ? { oauth: { ...cred.oauth, sealed_refresh: null, sealed_client_secret: null } } : {}),
+    // Anthropic's archived `wag` credential has no scope, aud_tenant or issuer.
+    ...(cred.wag ? { wag: { scope: null, aud_tenant: null, issuer: null } } : {}),
+    archived_at: now,
+    updated_at: now,
+  };
+}
+
+async function loadActiveVaultCredentials(s: VaultScope, vaultIds: string[]): Promise<CredentialRecord[][]> {
+  if (vaultIds.length === 0) return [];
+  const vaultDocs = await getManyDocs(s.tenant, nsVault(s), vaultIds);
+  const activeByVault = new Map<string, CredentialRecord[]>();
+  const activeIds: string[] = [];
+  for (let i = 0; i < vaultIds.length; i++) {
+    const id = vaultIds[i]!;
+    const v = (vaultDocs[i] as { vault?: VaultRecord } | null)?.vault;
+    if (v && !v.archived_at && !activeByVault.has(id)) {
+      activeByVault.set(id, []);
+      activeIds.push(id);
+    }
+  }
+  if (activeIds.length > 0) {
+    const lists = await Promise.all(activeIds.map((id) => allCredentials(s, id)));
+    for (let i = 0; i < activeIds.length; i++) activeByVault.set(activeIds[i]!, lists[i]!);
+  }
+  return vaultIds.map((id) => activeByVault.get(id) ?? []);
+}
+
 /** Archives the vault and each active credential in it (secrets purged), as Anthropic's archive cascades. */
 export async function archiveVault(s: VaultScope, vault: VaultRecord): Promise<VaultRecord> {
   if (vault.archived_at) return vault;
-  for (const c of await allCredentials(s, vault.id)) if (!c.archived_at) await archiveCredential(s, c);
+  const creds = await allCredentials(s, vault.id);
+  const ops: BatchOp[] = [];
+  for (const c of creds) {
+    if (c.archived_at) continue;
+    const now = Math.max(Date.now(), c.updated_at + 1);
+    ops.push(
+      { namespace: nsCredential(s), id: c.id, doc: { credential: archivedCredentialRecord(c, now) }, parent: c.vault_id },
+      { namespace: nsKey(s), id: keyId(c.vault_id, c.url_key) },
+    );
+  }
   const next = { ...vault, archived_at: Date.now(), updated_at: Date.now() };
-  await putVault(s, next);
+  ops.push({ namespace: nsVault(s), id: vault.id, doc: { vault: next } });
+  await runBatch(s.tenant, ops);
   return next;
 }
 
 /** Deletes the vault and every credential in it. */
 export async function deleteVault(s: VaultScope, vault: VaultRecord): Promise<void> {
-  for (const c of await allCredentials(s, vault.id)) await deleteCredential(s, c);
-  await s.tenant.compatDelete(nsVault(s), vault.id);
+  const creds = await allCredentials(s, vault.id);
+  const ops: BatchOp[] = [];
+  for (const c of creds) {
+    ops.push({ namespace: nsCredential(s), id: c.id });
+    if (!c.archived_at) ops.push({ namespace: nsKey(s), id: keyId(c.vault_id, c.url_key) });
+  }
+  ops.push({ namespace: nsVault(s), id: vault.id });
+  await runBatch(s.tenant, ops);
 }
 
 // ---- Credentials ----
@@ -482,23 +552,23 @@ async function casCredential(s: VaultScope, expected: CredentialRecord, next: Cr
 export async function archiveCredential(s: VaultScope, cred: CredentialRecord): Promise<CredentialRecord> {
   if (cred.archived_at) return cred;
   const now = Math.max(Date.now(), cred.updated_at + 1);
-  const next: CredentialRecord = {
-    ...cred,
-    sealed: null,
-    ...(cred.oauth ? { oauth: { ...cred.oauth, sealed_refresh: null, sealed_client_secret: null } } : {}),
-    // Anthropic's archived `wag` credential has no scope, aud_tenant or issuer.
-    ...(cred.wag ? { wag: { scope: null, aud_tenant: null, issuer: null } } : {}),
-    archived_at: now,
-    updated_at: now,
-  };
-  await putCredential(s, next);
-  await s.tenant.compatDelete(nsKey(s), keyId(cred.vault_id, cred.url_key));
+  const next = archivedCredentialRecord(cred, now);
+  await runBatch(s.tenant, [
+    { namespace: nsCredential(s), id: cred.id, doc: { credential: next }, parent: cred.vault_id },
+    { namespace: nsKey(s), id: keyId(cred.vault_id, cred.url_key) },
+  ]);
   return next;
 }
 
 export async function deleteCredential(s: VaultScope, cred: CredentialRecord): Promise<void> {
-  await s.tenant.compatDelete(nsCredential(s), cred.id);
-  if (!cred.archived_at) await s.tenant.compatDelete(nsKey(s), keyId(cred.vault_id, cred.url_key));
+  if (cred.archived_at) {
+    await s.tenant.compatDelete(nsCredential(s), cred.id);
+    return;
+  }
+  await runBatch(s.tenant, [
+    { namespace: nsCredential(s), id: cred.id },
+    { namespace: nsKey(s), id: keyId(cred.vault_id, cred.url_key) },
+  ]);
 }
 
 // ---- Sessions ----
@@ -512,9 +582,14 @@ export async function resolveSessionVaults(s: VaultScope, raw: unknown, param = 
   if (!Array.isArray(raw) || raw.some((v) => typeof v !== "string")) throw s.errors.invalid(`${param} must be an array of vault ids`, param);
   const ids = [...new Set(raw as string[])];
   if (ids.length > MAX_SESSION_VAULTS) throw s.errors.invalid(`${param}: at most ${MAX_SESSION_VAULTS} vaults per session`, param);
+  const validIds = ids.filter((id) => /^[A-Za-z0-9_-]{1,128}$/.test(id));
+  const docs = await getManyDocs(s.tenant, nsVault(s), validIds);
+  const byId = new Map<string, VaultRecord | null>();
+  for (let i = 0; i < validIds.length; i++) byId.set(validIds[i]!, (docs[i] as { vault?: VaultRecord } | null)?.vault ?? null);
   for (const id of ids) {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw s.errors.notFound("vault", id);
-    const vault = await getVault(s, id);
+    const vault = byId.get(id);
+    if (!vault) throw s.errors.notFound("vault", id);
     if (vault.archived_at) throw s.errors.invalid(`Vault '${id}' is archived`, param);
   }
   return ids;
@@ -549,13 +624,11 @@ export async function bindSessionCredentials(
     }
     return bound;
   }
-  const pools: CredentialRecord[][] = [];
-  for (const id of vaultIds) {
-    const vault = await findVault(s, id);
-    // A `wag` credential has nothing sealed: it wins its URL, and its token is obtained at connect time
-    // (credentials/wag-exchange.ts).
-    pools.push(vault && !vault.archived_at ? (await allCredentials(s, id)).filter((c) => !c.archived_at && (c.sealed || isWagCredential(c)) && !isEnvCredential(c)) : []);
-  }
+  // A `wag` credential has nothing sealed: it wins its URL, and its token is obtained at connect time
+  // (credentials/wag-exchange.ts).
+  const pools = (await loadActiveVaultCredentials(s, vaultIds)).map((creds) =>
+    creds.filter((c) => !c.archived_at && (c.sealed || isWagCredential(c)) && !isEnvCredential(c)),
+  );
   const all = pools.flat();
   for (const sv of servers) {
     const key = mcpUrlKey(sv.url);
@@ -629,11 +702,10 @@ async function refreshExpiring(s: VaultScope, bound: Map<string, CredentialRecor
 
 /** The `Authorization` header value of each bound server, opened from the vault. Never log the result. */
 export async function bearerHeaders(s: VaultScope, bound: Map<string, CredentialRecord>): Promise<Map<string, string>> {
+  const entries = [...bound].filter((entry): entry is [string, CredentialRecord & { sealed: string }] => Boolean(entry[1].sealed));
+  const tokens = await Promise.all(entries.map(([, cred]) => openCredentialValue(s.env, s.tenantId, s.prefix, cred.id, cred.sealed)));
   const out = new Map<string, string>();
-  for (const [name, cred] of bound) {
-    if (!cred.sealed) continue;
-    out.set(name, `Bearer ${await openCredentialValue(s.env, s.tenantId, s.prefix, cred.id, cred.sealed)}`);
-  }
+  for (let i = 0; i < entries.length; i++) out.set(entries[i]![0], `Bearer ${tokens[i]!}`);
   return out;
 }
 
@@ -705,10 +777,8 @@ export async function bindSessionEnvCredentials(
 ): Promise<Map<string, CredentialRecord>> {
   const bound = new Map<string, CredentialRecord>();
   const dup = new Set<string>();
-  for (const id of vaultIds) {
-    const vault = await findVault(s, id);
-    if (!vault || vault.archived_at) continue;
-    for (const c of await allCredentials(s, id)) {
+  for (const creds of await loadActiveVaultCredentials(s, vaultIds)) {
+    for (const c of creds) {
       if (!isEnvCredential(c) || c.archived_at || !c.sealed || !c.secret_name) continue;
       if (!bound.has(c.secret_name)) bound.set(c.secret_name, c);
       else if (opts.rule === "unique" && bound.get(c.secret_name)!.id !== c.id) dup.add(c.secret_name);

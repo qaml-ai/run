@@ -57,31 +57,34 @@ interface CompiledOp {
   literals: number;
 }
 
-function compile(ops: ReadonlyArray<readonly [string, string, string]>): CompiledOp[] {
-  return ops
-    .map(([name, method, uri]) => {
-      const keys: string[] = [];
-      let literals = 0;
-      const segs = uri.replace(/\/+$/, "").split("/").filter(Boolean).map((seg) => {
-        const m = /^\{([A-Za-z0-9_]+)(\+?)\}$/.exec(seg);
-        if (m) {
-          keys.push(m[1]!);
-          return m[2] ? "(.+)" : "([^/]+)";
-        }
-        literals++;
-        return seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      });
-      return { name, method, keys, literals, re: new RegExp(`^/${segs.join("/")}/?$`) };
-    })
-    .sort((a, b) => b.literals - a.literals);
+function compile(ops: ReadonlyArray<readonly [string, string, string]>): Map<string, CompiledOp[]> {
+  const byMethod = new Map<string, CompiledOp[]>();
+  for (const [name, method, uri] of ops) {
+    const keys: string[] = [];
+    let literals = 0;
+    const segs = uri.replace(/\/+$/, "").split("/").filter(Boolean).map((seg) => {
+      const m = /^\{([A-Za-z0-9_]+)(\+?)\}$/.exec(seg);
+      if (m) {
+        keys.push(m[1]!);
+        return m[2] ? "(.+)" : "([^/]+)";
+      }
+      literals++;
+      return seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    });
+    const list = byMethod.get(method) ?? [];
+    list.push({ name, method, keys, literals, re: new RegExp(`^/${segs.join("/")}/?$`) });
+    byMethod.set(method, list);
+  }
+  for (const list of byMethod.values()) list.sort((a, b) => b.literals - a.literals);
+  return byMethod;
 }
 
-const DATA_OPS = compile(DATA_PLANE_OPERATIONS);
-const CONTROL_OPS = compile(CONTROL_PLANE_OPERATIONS);
+let dataOps: Map<string, CompiledOp[]> | null = null;
+let controlOps: Map<string, CompiledOp[]> | null = null;
 
 export function matchOperation(plane: "data" | "control", method: string, path: string): { name: string; params: Record<string, string> } | null {
-  for (const op of plane === "data" ? DATA_OPS : CONTROL_OPS) {
-    if (op.method !== method) continue;
+  const ops = plane === "data" ? (dataOps ??= compile(DATA_PLANE_OPERATIONS)) : (controlOps ??= compile(CONTROL_PLANE_OPERATIONS));
+  for (const op of ops.get(method) ?? []) {
     const m = op.re.exec(path || "/");
     if (!m) continue;
     const params: Record<string, string> = {};
