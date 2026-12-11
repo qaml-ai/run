@@ -14,7 +14,7 @@ import { assertPlatformFunds, isInternalBilling, requestsDefaultModel } from "..
 import { extractApiError, type ProviderCredentials } from "../types.ts";
 import { abuseControls, ensureAbuseIdentity } from "./abuse.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
-import { countBusyAgents, prefetchProvider, pruneExpiredLeases } from "./agents.ts";
+import { countBusyAgentsUnprunedSync, prefetchProvider, pruneExpiredLeases, upsertActiveLeaseSync } from "./agents.ts";
 import { findSealedProviderRow } from "./keys.ts";
 import { infraCreditRemainingSync, starterModelSettings } from "./ledger.ts";
 import { ensureSql } from "./runtime.ts";
@@ -215,26 +215,17 @@ export function tryAcquireSlotFastPathSync(
   agentId: string,
   ttlMs = ADMISSION_SLOT_TTL_MS,
   now = Date.now(),
-): boolean {
+): { acquired: true; active: number } | { acquired: false } {
   const limit = profile?.concurrencyLimit ?? 25;
   pruneExpiredLeases(t, now);
   const existingAgentLease = t.ctx.storage.sql
     .exec<{ run_id: string }>(`SELECT run_id FROM active_leases WHERE agent_id = ?1 LIMIT 1`, agentId)
     .toArray();
-  const currentActive = countBusyAgents(t, now);
+  const currentActive = countBusyAgentsUnprunedSync(t);
   const queuedAhead = hasQueuedAdmissionRowsSync(t, now);
   if (existingAgentLease.length > 0 || (currentActive < limit && !queuedAhead)) {
-    const expiresAt = now + ttlMs;
-    t.ctx.storage.sql.exec(
-      `INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(run_id) DO UPDATE SET expires_at = excluded.expires_at`,
-      runId,
-      agentId,
-      now,
-      expiresAt,
-    );
-    return true;
+    upsertActiveLeaseSync(t, runId, agentId, now, now + ttlMs);
+    return { acquired: true, active: existingAgentLease.length > 0 ? currentActive : currentActive + 1 };
   }
   const { maxDepth } = readAdmissionQueueLimitsSync(t);
   const queued = countQueuedRuns(t, now);
@@ -244,7 +235,7 @@ export function tryAcquireSlotFastPathSync(
       `Tenant admission queue is full (${queued}/${maxDepth} queued runs). Retry after running work finishes or cancel queued runs.`,
     );
   }
-  return false;
+  return { acquired: false };
 }
 
 export type AcquireOrEnqueueResult =
@@ -316,7 +307,7 @@ export async function acquireOrEnqueueRun(
     if (existingRunLease.length > 0) {
       t.ctx.storage.sql.exec(`UPDATE active_leases SET expires_at = ?1 WHERE run_id = ?2`, now + ttlMs, input.runId);
       t.ctx.storage.sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, input.runId);
-      return { status: "admitted", balanceUsd, active: countBusyAgents(t, now), limit, defaultModel };
+      return { status: "admitted", balanceUsd, active: countBusyAgentsUnprunedSync(t), limit, defaultModel };
     }
 
     // Idempotency: already present in admission_queue?
@@ -328,17 +319,10 @@ export async function acquireOrEnqueueRun(
       .toArray()[0];
     if (existingQueueRow) {
       if (existingQueueRow.state === "dispatching") {
-        t.ctx.storage.sql.exec(
-          `INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(run_id) DO UPDATE SET expires_at = excluded.expires_at`,
-          input.runId,
-          input.agentId,
-          now,
-          now + ttlMs,
-        );
+        upsertActiveLeaseSync(t, input.runId, input.agentId, now, now + ttlMs);
         t.ctx.storage.sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, input.runId);
         needRearm = scheduleAdmissionAlarmSync(t, now);
-        return { status: "admitted", balanceUsd, active: countBusyAgents(t, now), limit, defaultModel };
+        return { status: "admitted", balanceUsd, active: countBusyAgentsUnprunedSync(t), limit, defaultModel };
       }
       const pos = getAdmissionQueuePositionSync(t, input.runId, now);
       return {
@@ -352,20 +336,19 @@ export async function acquireOrEnqueueRun(
     const existingAgentLease = t.ctx.storage.sql
       .exec<{ run_id: string }>(`SELECT run_id FROM active_leases WHERE agent_id = ?1 LIMIT 1`, input.agentId)
       .toArray();
-    const currentActive = countBusyAgents(t, now);
+    const currentActive = countBusyAgentsUnprunedSync(t);
     const queuedAhead = hasQueuedAdmissionRowsSync(t, now);
 
     // Admit immediately if this agent already holds a lease, or there is a free slot and nobody is waiting ahead.
     if (existingAgentLease.length > 0 || (currentActive < limit && !queuedAhead)) {
-      t.ctx.storage.sql.exec(
-        `INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at) VALUES (?1, ?2, ?3, ?4)
-           ON CONFLICT(run_id) DO UPDATE SET expires_at = excluded.expires_at`,
-        input.runId,
-        input.agentId,
-        now,
-        now + ttlMs,
-      );
-      return { status: "admitted", balanceUsd, active: countBusyAgents(t, now), limit, defaultModel };
+      upsertActiveLeaseSync(t, input.runId, input.agentId, now, now + ttlMs);
+      return {
+        status: "admitted",
+        balanceUsd,
+        active: existingAgentLease.length > 0 ? currentActive : currentActive + 1,
+        limit,
+        defaultModel,
+      };
     }
 
     // Over limit (or entries are already waiting in FIFO order): check depth bound and enqueue.
@@ -411,7 +394,7 @@ export async function acquireOrEnqueueRun(
           drainPlan.toDispatch = drainPlan.toDispatch.filter((d) => d.run_id !== input.runId);
         }
         t.ctx.storage.sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, input.runId);
-        return { status: "admitted", balanceUsd, active: countBusyAgents(t, now), limit, defaultModel };
+        return { status: "admitted", balanceUsd, active: countBusyAgentsUnprunedSync(t), limit, defaultModel };
       }
     }
 
@@ -459,8 +442,26 @@ export interface DrainPlan {
   toDispatch: QueueRow[];
   toFail: Array<{ row: QueueRow; code: string; message: string }>;
   needRearm: boolean;
-  nextAlarmAt: number | null;
   hasMoreQueued: boolean;
+}
+
+type DrainFundingContext = {
+  profile: TenantProfile;
+  settings: ReturnType<typeof starterModelSettings>;
+  configuredFirstParty: boolean;
+  isInternal: boolean;
+  monthSpendUsd?: number;
+  infraCreditRemaining?: number;
+};
+
+function newDrainFundingContext(t: Tenant, profile: TenantProfile): DrainFundingContext {
+  const configuredFirstParty = Boolean(platformCreditReserve(t.env, profile.id));
+  return {
+    profile,
+    settings: starterModelSettings(t, profile),
+    configuredFirstParty,
+    isInternal: isInternalBilling(profile, configuredFirstParty),
+  };
 }
 
 /**
@@ -470,59 +471,38 @@ export interface DrainPlan {
  */
 function checkQueuedEntryFundingSync(
   t: Tenant,
-  profile: TenantProfile | null,
+  ctx: DrainFundingContext | null,
   row: QueueRow,
   now: number,
 ): { code: string; message: string } | null {
-  if (!profile) return null;
-  const settings = starterModelSettings(t, profile);
+  if (!ctx) return null;
+  const { profile, settings, configuredFirstParty, isInternal } = ctx;
   const concrete = row.model
     ? (requestsDefaultModel(row.model) ? settings.defaultModel : concreteModelId(row.model, t.env))
     : settings.defaultModel;
   if (isMockModel(concrete)) return null;
-  const configuredFirstParty = Boolean(platformCreditReserve(t.env, profile.id));
-  if (isInternalBilling(profile, configuredFirstParty)) {
-    // Internal tenant with hard monthly cap still enforces the cap.
-    try {
-      assertPlatformFunds(
-        {
-          balanceUsd: profile.balanceUsd,
-          starterCreditUsd: settings.starterCreditUsd,
-          monthlyCapUsd: profile.monthlyCapUsd,
-          monthSpendUsd: t.getMonthSpendUsd(now),
-          billingMode: profile.billingMode,
-          hardMonthlyCap: profile.hardMonthlyCap,
-        },
-        concrete,
-        configuredFirstParty,
-      );
-      return null;
-    } catch (err) {
-      const api = extractApiError(err);
-      return api ? { code: api.code, message: api.message } : null;
+  if (!isInternal) {
+    const lookup = getProviderLookupCandidates(t.env, concrete, row.key_scope ?? null);
+    const byokRow = lookup.isMock ? null : findSealedProviderRow(t, lookup.candidates, row.key_scope ?? null);
+    if (byokRow) {
+      // BYOK: tokens cost $0, but agent time and VM compute still require positive balance, starter credit, or infra credit.
+      if (profile.balanceUsd > 0 || settings.starterCreditUsd > 0) return null;
+      ctx.infraCreditRemaining ??= infraCreditRemainingSync(t);
+      if (ctx.infraCreditRemaining > 0) return null;
+      return {
+        code: "insufficient_credits",
+        message: "Tenant balance, starter credit and infra credit are exhausted. Runs on your own provider key still pay for agent time and VM compute: top up credits.",
+      };
     }
   }
-
-  const lookup = getProviderLookupCandidates(t.env, concrete, row.key_scope ?? null);
-  const byokRow = lookup.isMock ? null : findSealedProviderRow(t, lookup.candidates, row.key_scope ?? null);
-  if (byokRow) {
-    // BYOK: tokens cost $0, but agent time and VM compute still require positive balance, starter credit, or infra credit.
-    if (profile.balanceUsd > 0 || settings.starterCreditUsd > 0 || infraCreditRemainingSync(t) > 0) {
-      return null;
-    }
-    return {
-      code: "insufficient_credits",
-      message: "Tenant balance, starter credit and infra credit are exhausted. Runs on your own provider key still pay for agent time and VM compute: top up credits.",
-    };
-  }
-
   try {
+    ctx.monthSpendUsd ??= t.getMonthSpendUsd(now);
     assertPlatformFunds(
       {
         balanceUsd: profile.balanceUsd,
         starterCreditUsd: settings.starterCreditUsd,
         monthlyCapUsd: profile.monthlyCapUsd,
-        monthSpendUsd: t.getMonthSpendUsd(now),
+        monthSpendUsd: ctx.monthSpendUsd,
         billingMode: profile.billingMode,
         hardMonthlyCap: profile.hardMonthlyCap,
       },
@@ -638,14 +618,7 @@ export function claimAndScheduleAdmissionDrainSync(t: Tenant, now = Date.now()):
     }
 
     // Refresh lease and retry dispatch.
-    sql.exec(
-      `INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(run_id) DO UPDATE SET expires_at = excluded.expires_at`,
-      row.run_id,
-      row.agent_id,
-      now,
-      now + ADMISSION_SLOT_TTL_MS,
-    );
+    upsertActiveLeaseSync(t, row.run_id, row.agent_id, now, now + ADMISSION_SLOT_TTL_MS);
     sql.exec(
       `UPDATE admission_queue SET dispatch_attempts = dispatch_attempts + 1, last_dispatch_at = ?1 WHERE run_id = ?2`,
       now,
@@ -666,7 +639,8 @@ export function claimAndScheduleAdmissionDrainSync(t: Tenant, now = Date.now()):
   }
 
   // 4. Claim FIFO queued runs into available busy-agent slots.
-  let busy = countBusyAgents(t, now);
+  let busy = countBusyAgentsUnprunedSync(t);
+  const fundingCtx = profile ? newDrainFundingContext(t, profile) : null;
   const candidates = sql
     .exec<QueueRow>(
       `SELECT * FROM admission_queue WHERE state = 'queued' AND expires_at > ?1 ORDER BY seq ASC LIMIT ?2`,
@@ -682,7 +656,7 @@ export function claimAndScheduleAdmissionDrainSync(t: Tenant, now = Date.now()):
       continue;
     }
 
-    const fundingErr = checkQueuedEntryFundingSync(t, profile, row, now);
+    const fundingErr = checkQueuedEntryFundingSync(t, fundingCtx, row, now);
     if (fundingErr) {
       sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, row.run_id);
       toFail.push({ row, code: fundingErr.code, message: fundingErr.message });
@@ -696,14 +670,7 @@ export function claimAndScheduleAdmissionDrainSync(t: Tenant, now = Date.now()):
       break;
     }
 
-    sql.exec(
-      `INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(run_id) DO UPDATE SET expires_at = excluded.expires_at`,
-      row.run_id,
-      row.agent_id,
-      now,
-      now + ADMISSION_SLOT_TTL_MS,
-    );
+    upsertActiveLeaseSync(t, row.run_id, row.agent_id, now, now + ADMISSION_SLOT_TTL_MS);
     if (!alreadyHeld) busy += 1;
     sql.exec(
       `UPDATE admission_queue SET state = 'dispatching', dispatch_attempts = dispatch_attempts + 1, last_dispatch_at = ?1 WHERE run_id = ?2`,
@@ -719,10 +686,16 @@ export function claimAndScheduleAdmissionDrainSync(t: Tenant, now = Date.now()):
   }
 
   const hasMoreQueued = hasQueuedAdmissionRowsSync(t, now);
-  const nextAlarmAt = computeNextAdmissionAlarmSync(t, now);
   const needRearm = scheduleAdmissionAlarmSync(t, now);
 
-  return { toDispatch, toFail, needRearm, nextAlarmAt, hasMoreQueued };
+  return { toDispatch, toFail, needRearm, hasMoreQueued };
+}
+
+function dropQueuedRunAndLeaseSync(t: Tenant, runId: string): void {
+  t.ctx.storage.transactionSync(() => {
+    t.ctx.storage.sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, runId);
+    t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, runId);
+  });
 }
 
 async function dispatchSingleAgentEntry(
@@ -751,18 +724,12 @@ async function dispatchSingleAgentEntry(
       return "acked";
     }
     // Agent deleted or run already cancelled/terminal: drop queue entry AND release claimed lease!
-    t.ctx.storage.transactionSync(() => {
-      t.ctx.storage.sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, row.run_id);
-      t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, row.run_id);
-    });
+    dropQueuedRunAndLeaseSync(t, row.run_id);
     return "freed";
   } catch (err) {
     const api = extractApiError(err);
     if (api && (api.status === 404 || api.code === "agent_deleting" || api.code === "agent_deleted")) {
-      t.ctx.storage.transactionSync(() => {
-        t.ctx.storage.sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, row.run_id);
-        t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, row.run_id);
-      });
+      dropQueuedRunAndLeaseSync(t, row.run_id);
       return "freed";
     }
     logEvent(

@@ -95,27 +95,14 @@ export async function updateVoiceCallIndex(t: Tenant, input: {
 export async function listVoiceCallIds(t: Tenant, input: { state?: "live" | "ended" | null; limit: number }): Promise<string[]> {
   ensureVoiceTables(t);
   const limit = Math.max(1, Math.min(100, Math.trunc(input.limit || 50)));
-  const rows = input.state === "ended"
-    ? t.ctx.storage.sql
-        .exec<{ id: string }>(
-          `SELECT id FROM voice_calls WHERE state = 'ended' ORDER BY created_at DESC, id DESC LIMIT ?1`,
-          limit,
-        )
-        .toArray()
-    : input.state === "live"
-      ? t.ctx.storage.sql
-          .exec<{ id: string }>(
-            `SELECT id FROM voice_calls WHERE state != 'ended' ORDER BY created_at DESC, id DESC LIMIT ?1`,
-            limit,
-          )
-          .toArray()
-      : t.ctx.storage.sql
-          .exec<{ id: string }>(
-            `SELECT id FROM voice_calls ORDER BY created_at DESC, id DESC LIMIT ?1`,
-            limit,
-          )
-          .toArray();
-  return rows.map((r) => r.id);
+  const where = input.state === "ended" ? "WHERE state = 'ended'" : input.state === "live" ? "WHERE state != 'ended'" : "";
+  return t.ctx.storage.sql
+    .exec<{ id: string }>(
+      `SELECT id FROM voice_calls ${where} ORDER BY created_at DESC, id DESC LIMIT ?1`,
+      limit,
+    )
+    .toArray()
+    .map((r) => r.id);
 }
 
 export async function getElevenLabsWebhook(t: Tenant, keyHash: string): Promise<{ webhookId: string; sealedSecret: string } | null> {
@@ -226,12 +213,9 @@ export async function getElevenLabsAgentById(t: Tenant, agentId: string): Promis
 
 export async function deleteElevenLabsAgent(t: Tenant, agentId: string): Promise<boolean> {
   ensureVoiceTables(t);
-  const existing = t.ctx.storage.sql
-    .exec<{ agent_id: string }>(`SELECT agent_id FROM elevenlabs_call_agents WHERE agent_id = ?1 LIMIT 1`, agentId)
-    .toArray();
-  if (existing.length === 0) return false;
-  t.ctx.storage.sql.exec(`DELETE FROM elevenlabs_call_agents WHERE agent_id = ?1`, agentId);
-  return true;
+  return t.ctx.storage.sql
+    .exec<{ agent_id: string }>(`DELETE FROM elevenlabs_call_agents WHERE agent_id = ?1 RETURNING agent_id`, agentId)
+    .toArray().length > 0;
 }
 
 export async function listElevenLabsCache(t: Tenant): Promise<{
@@ -293,34 +277,22 @@ export async function clearElevenLabsCache(t: Tenant, filter?: {
   }): Promise<{ deletedAgents: number; deletedWebhooks: number }> {
   ensureVoiceTables(t);
   return t.ctx.storage.transactionSync(() => {
-    let deletedAgents = 0;
-    if (filter?.agentId) {
-      const count = t.ctx.storage.sql
-        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM elevenlabs_call_agents WHERE agent_id = ?1`, filter.agentId)
-        .one().cnt;
-      t.ctx.storage.sql.exec(`DELETE FROM elevenlabs_call_agents WHERE agent_id = ?1`, filter.agentId);
-      deletedAgents = Number(count ?? 0);
-    } else if (filter?.model) {
-      const count = t.ctx.storage.sql
-        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM elevenlabs_call_agents WHERE model = ?1`, filter.model)
-        .one().cnt;
-      t.ctx.storage.sql.exec(`DELETE FROM elevenlabs_call_agents WHERE model = ?1`, filter.model);
-      deletedAgents = Number(count ?? 0);
-    } else {
-      const count = t.ctx.storage.sql
-        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM elevenlabs_call_agents`)
-        .one().cnt;
-      t.ctx.storage.sql.exec(`DELETE FROM elevenlabs_call_agents`);
-      deletedAgents = Number(count ?? 0);
-    }
-    let deletedWebhooks = 0;
-    if (filter?.includeWebhooks) {
-      const count = t.ctx.storage.sql
-        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM elevenlabs_call_webhooks`)
-        .one().cnt;
-      t.ctx.storage.sql.exec(`DELETE FROM elevenlabs_call_webhooks`);
-      deletedWebhooks = Number(count ?? 0);
-    }
+    const deletedAgents = filter?.agentId
+      ? t.ctx.storage.sql
+          .exec<{ agent_id: string }>(`DELETE FROM elevenlabs_call_agents WHERE agent_id = ?1 RETURNING agent_id`, filter.agentId)
+          .toArray().length
+      : filter?.model
+        ? t.ctx.storage.sql
+            .exec<{ agent_id: string }>(`DELETE FROM elevenlabs_call_agents WHERE model = ?1 RETURNING agent_id`, filter.model)
+            .toArray().length
+        : t.ctx.storage.sql
+            .exec<{ agent_id: string }>(`DELETE FROM elevenlabs_call_agents RETURNING agent_id`)
+            .toArray().length;
+    const deletedWebhooks = filter?.includeWebhooks
+      ? t.ctx.storage.sql
+          .exec<{ key_hash: string }>(`DELETE FROM elevenlabs_call_webhooks RETURNING key_hash`)
+          .toArray().length
+      : 0;
     return { deletedAgents, deletedWebhooks };
   });
 }
@@ -346,18 +318,12 @@ export async function upsertElevenLabsConversation(t: Tenant, input: {
 
 export async function findElevenLabsConversation(t: Tenant, providerCall: string, liveOnly = false): Promise<{ callId: string; tenantId: string; state: string } | null> {
   ensureVoiceTables(t);
-  const row = liveOnly
-    ? t.ctx.storage.sql
-        .exec<{ call_id: string; tenant_id: string; state: string }>(
-          `SELECT call_id, tenant_id, state FROM elevenlabs_conversations WHERE provider_call = ?1 AND state = 'live' LIMIT 1`,
-          providerCall,
-        )
-        .toArray()[0]
-    : t.ctx.storage.sql
-        .exec<{ call_id: string; tenant_id: string; state: string }>(
-          `SELECT call_id, tenant_id, state FROM elevenlabs_conversations WHERE provider_call = ?1 LIMIT 1`,
-          providerCall,
-        )
-        .toArray()[0];
+  const row = t.ctx.storage.sql
+    .exec<{ call_id: string; tenant_id: string; state: string }>(
+      `SELECT call_id, tenant_id, state FROM elevenlabs_conversations
+         WHERE provider_call = ?1 ${liveOnly ? "AND state = 'live'" : ""} LIMIT 1`,
+      providerCall,
+    )
+    .toArray()[0];
   return row ? { callId: row.call_id, tenantId: row.tenant_id, state: row.state } : null;
 }

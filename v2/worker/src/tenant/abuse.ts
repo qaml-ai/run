@@ -9,6 +9,7 @@ import type { AbuseStopParams, AbuseUnsuspendParams, AbuseVmOutcome, AbuseWorkfl
 import { durableTask, durableTaskEngine, durableTaskId, isDurableTaskEngine } from "../lib/durable-task.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { ApiError, extractApiError } from "../types.ts";
+import { mapWithConcurrency } from "../lib/reliable.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, TENANT_ABUSE_JOB, isScanLoginTenantId } from "./shared.ts";
 import { ensureConsoleAccountTables, readProfileOrNull, requireProfile, scanLoginAccountStatus } from "./accounts.ts";
 import { ensureSql, neverInitialized, scheduleJob } from "./runtime.ts";
@@ -265,15 +266,20 @@ export async function suspendAbuse(t: Tenant, reason:string, operator?:string): 
   let vmLookupFailures=0;
   const namespace=t.env.CAMELFS_LINEAGE_DO;
   const lineages=t.ctx.storage.sql.exec<{lineage:string}>("SELECT DISTINCT lineage FROM repos").toArray();
-  if(namespace) for(const {lineage} of lineages) {
-    try {
-      for(const vm of await namespace.get(namespace.idFromName(lineage)).listVms({limit:200})) {
-        if(vm.state==="running") controls.trackVm(vm.vmId,lineage);
+  if(namespace && lineages.length) {
+    const tenantId=requireProfile(t).id;
+    const results=await mapWithConcurrency(lineages,6,async ({lineage})=>{
+      try {
+        return { lineage, vms: await namespace.get(namespace.idFromName(lineage)).listVms({limit:200}), failed: false };
+      } catch(error) {
+        if(extractApiError(error)?.status===404) return { lineage, vms: [], failed: false };
+        console.error(JSON.stringify({event:"tenant_operator_suspend_vm_lookup_failed",tenantId}));
+        return { lineage, vms: [], failed: true };
       }
-    } catch(error) {
-      if(extractApiError(error)?.status===404) continue;
-      vmLookupFailures++;
-      console.error(JSON.stringify({event:"tenant_operator_suspend_vm_lookup_failed",tenantId:requireProfile(t).id}));
+    });
+    for(const r of results) {
+      if(r.failed) vmLookupFailures++;
+      for(const vm of r.vms) if(vm.state==="running") controls.trackVm(vm.vmId,r.lineage);
     }
   }
   const vms=controls.vms();
@@ -416,19 +422,23 @@ export async function deliverAbuseAlerts(t: Tenant): Promise<boolean> {
   if(!t.env.OPS_ABUSE_ALERT_TENANT_ID) return false;
   const kinds="('suspended','would_suspend','vm_recovery_required','vms_stopped','vms_resumed')";
   const pending=t.ctx.storage.sql.exec<{id:string;at:number;kind:string;reason:string}>(`SELECT id,at,kind,reason FROM abuse_events WHERE kind IN ${kinds} AND id NOT IN (SELECT id FROM abuse_alert_deliveries)`).toArray();
+  if(!pending.length) return false;
+  const tenantId=requireProfile(t).id;
   const types:Record<string,string>={would_suspend:"tenant.suspension_detected",vm_recovery_required:"tenant.vm_recovery_required",vms_stopped:"tenant.vms_stopped",vms_resumed:"tenant.vms_resumed",suspended:"tenant.suspended"};
+  let anyFailed=false;
   for(const event of pending) {
     try {
-      const message={kind:"webhook" as const,tenantId:t.env.OPS_ABUSE_ALERT_TENANT_ID,eventType:types[event.kind]??"tenant.suspended",eventId:event.id,createdAt:event.at,payload:{tenantId:requireProfile(t).id,reason:event.reason}};
+      const message={kind:"webhook" as const,tenantId:t.env.OPS_ABUSE_ALERT_TENANT_ID,eventType:types[event.kind]??"tenant.suspended",eventId:event.id,createdAt:event.at,payload:{tenantId,reason:event.reason}};
       if(t.env.EVENTS_QUEUE) await t.env.EVENTS_QUEUE.send(message);
       else await deliverWebhookMessage(t.env,message,true);
       t.ctx.storage.sql.exec("INSERT OR IGNORE INTO abuse_alert_deliveries(id) VALUES(?)",event.id);
     } catch {
-      console.error(JSON.stringify({event:"abuse_alert_delivery_failed",tenantId:requireProfile(t).id}));
-      recordCriticalSignal(t.env.ANALYTICS,"abuse_alert_delivery_failed",{tenantId:requireProfile(t).id,detail:`${event.kind} ${event.id}`});
+      anyFailed=true;
+      console.error(JSON.stringify({event:"abuse_alert_delivery_failed",tenantId}));
+      recordCriticalSignal(t.env.ANALYTICS,"abuse_alert_delivery_failed",{tenantId,detail:`${event.kind} ${event.id}`});
     }
   }
-  return t.ctx.storage.sql.exec(`SELECT 1 FROM abuse_events WHERE kind IN ${kinds} AND id NOT IN (SELECT id FROM abuse_alert_deliveries) LIMIT 1`).toArray().length>0;
+  return anyFailed;
 }
 
 export async function forceRetireAbuseVm(t: Tenant, vmId:string, reason:string, operator?:string): Promise<AbuseStatus> {
@@ -462,10 +472,9 @@ export async function abuseAlarm(t: Tenant): Promise<number|null> {
     return Date.now()+60_000;
   }
   const toStop:Array<AbuseWorkflowVm&{suspended:boolean}>=[];
-  for(const vm of controls.vms()) {
+  const namespace=t.env.CAMELFS_LINEAGE_DO;
+  if(namespace) for(const vm of controls.vms()) {
     try {
-      const namespace=t.env.CAMELFS_LINEAGE_DO;
-      if(!namespace) continue;
       const lineage=namespace.get(namespace.idFromName(vm.lineage));
       // Funding and operator/staff exemptions disable both controls. Quota
       // flags and account age alone must not disable anomaly observation.
@@ -515,16 +524,18 @@ export async function abuseAlarm(t: Tenant): Promise<number|null> {
       console.error(JSON.stringify({event:"tenant_abuse_vm_check_failed",tenantId:requireProfile(t).id,vmId:vm.id}));
     }
   }
-  for(const key of controls.storageReconciliationKeys()) {
+  const reconcileTargets=controls.storageReconciliationKeys().flatMap(key=>{
+    const bucket=key.startsWith("objects/")?t.env.CAMELFS_BUCKET:t.env.MEDIA_BUCKET;
+    if(!bucket) return [];
+    const snapshot=controls.storageReconciliation(key);
+    return snapshot.pending?[]:[{key,bucket,snapshot}];
+  });
+  await mapWithConcurrency(reconcileTargets,6,async ({key,bucket,snapshot})=>{
     try {
-      const bucket=key.startsWith("objects/")?t.env.CAMELFS_BUCKET:t.env.MEDIA_BUCKET;
-      if(!bucket) continue;
-      const snapshot=controls.storageReconciliation(key);
-      if(snapshot.pending) continue;
       const object=await bucket.head(key);
       controls.reconcileStorage(key,snapshot.revision,object?.size??0);
     } catch { console.warn({event:"abuse_expired_write_reconciliation_failed",tenantId:requireProfile(t).id}); }
-  }
+  });
   if(toStop.length && runningAbuseRecovery(t)) return Date.now()+5_000;
   // One stop per event: the suspension's, else today's quota stop.
   const suspendedVms=toStop.filter(vm=>vm.suspended).map(({vmId,lineage})=>({vmId,lineage}));
@@ -538,7 +549,7 @@ export async function abuseAlarm(t: Tenant): Promise<number|null> {
   const pendingAlerts=await deliverAbuseAlerts(t);
   const activeVms=controls.vms();
   let next=abuseStorageMaintenanceAt(t, controls);
-  if(activeVms.length || pendingAlerts || controls.storageReconciliationKeys(1).length) {
+  if(activeVms.length || pendingAlerts) {
     const deadlines=activeVms.map(vm=>vm.reserved_until).filter(at=>at>Date.now());
     const check=Math.min(Date.now()+60_000,...deadlines);
     next=next===null?check:Math.min(next,check);
