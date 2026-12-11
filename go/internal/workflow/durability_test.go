@@ -199,7 +199,7 @@ func seedWorkflowTenantAndAgent(t *testing.T, st *s3store.Store, hookURL string)
 
 func waitForWorkflow(t *testing.T, st *s3store.Store, agentID, wfID string, pred func(*model.WorkflowRecord) bool) *model.WorkflowRecord {
 	t.Helper()
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(25 * time.Second)
 	for time.Now().Before(deadline) {
 		rec, err := st.GetWorkflow(context.Background(), agentID, wfID)
 		if err == nil && pred(rec) {

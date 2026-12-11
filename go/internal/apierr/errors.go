@@ -94,6 +94,7 @@ var Codes = map[string]CodeInfo{
 	"schedule_not_found":            {Status: http.StatusNotFound},
 	"workflow_not_found":            {Status: http.StatusNotFound},
 	"workflow_replay_divergence":    {Status: http.StatusConflict},
+	"workflow_prelude_mismatch":     {Status: http.StatusConflict},
 	"workflow_resume_limit":         {Status: http.StatusUnprocessableEntity},
 	"workflow_budget_exceeded":      {Status: http.StatusPaymentRequired},
 	"workflow_runtime_incompatible": {Status: http.StatusConflict},
