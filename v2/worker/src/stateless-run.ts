@@ -1,6 +1,6 @@
 import { assertPlatformFunds, requestsDefaultModel } from "./starter-credit.ts";
 import { withFundingReport } from "./funding-guard.ts";
-import type { ImageContent, Message as PiAiMessage, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { ImageContent, Message as PiAiMessage, TextContent } from "@earendil-works/pi-ai";
 import { randomId } from "./crypto.ts";
 import { EGRESS_DEADLINES, readResponseBytesBounded, withDeadline } from "./lib/egress.ts";
 import { composeInstructionsWithLanguage, languageInput } from "./lib/language.ts";
@@ -34,10 +34,10 @@ export interface ParsedStatelessRunImage {
   base64: string;
 }
 
-export const MAX_STATELESS_RUN_IMAGES = 8;
-export const MAX_STATELESS_RUN_IMAGES_BASE64_BYTES = 20 * 1024 * 1024;
+const MAX_STATELESS_RUN_IMAGES = 8;
+const MAX_STATELESS_RUN_IMAGES_BASE64_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_STATELESS_RUN_MAX_STEPS = 25;
-export const MAX_STATELESS_RUN_MAX_STEPS = 100;
+const MAX_STATELESS_RUN_MAX_STEPS = 100;
 const MAX_TOOL_WEBHOOK_RESPONSE_BYTES = 1024 * 1024;
 const toolResponseDecoder = new TextDecoder();
 const IMAGE_MEDIA_TYPE_RE = /^image\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
@@ -218,6 +218,24 @@ export async function executeStatelessRun(
     }, "POST /v2/runs");
 
   let succeeded = false;
+  type StreamUsageChunk = Extract<
+    ReturnType<typeof streamPiModel> extends AsyncIterable<infer C> ? C : never,
+    { type: "done" | "metered" }
+  >;
+  const recordStreamUsage = (chunk: StreamUsageChunk): PiAiMessage | null => {
+    // `metered`: a failed response the provider billed; counted here, settled with the run, then it throws.
+    responseCount += 1;
+    const cacheRead = chunk.cacheReadTokens ?? 0;
+    addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead, 0, chunk.costUsd);
+    usage.costSource = mergeCostSource(usage.costSource, chunk.costSource);
+    if ((chunk.costPending || chunk.costUnknown) && !isByok) {
+      pendingCosts.push({ model: `${chunk.message.provider}/${chunk.message.model}`, generationId: chunk.costPending?.generationId ?? null });
+    }
+    if (cacheRead) onCacheRead?.(cacheRead);
+    if (chunk.type === "metered") return null;
+    if (wasReasoningRetried(chunk.message)) usage.reasoningRetries = (usage.reasoningRetries ?? 0) + 1;
+    return chunk.message;
+  };
   try {
     for (let step = 0; step < maxSteps; step++) {
       let stepText = "";
@@ -247,18 +265,7 @@ export async function executeStatelessRun(
             args: chunk.args,
           });
         } else if (chunk.type === "done" || chunk.type === "metered") {
-          // `metered`: a failed response the provider billed; counted here, settled with the run, then it throws.
-          responseCount += 1;
-          const cacheRead = chunk.cacheReadTokens ?? 0;
-          addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead, 0, chunk.costUsd);
-          usage.costSource = mergeCostSource(usage.costSource, chunk.costSource);
-          if ((chunk.costPending || chunk.costUnknown) && !isByok) {
-            pendingCosts.push({ model: `${chunk.message.provider}/${chunk.message.model}`, generationId: chunk.costPending?.generationId ?? null });
-          }
-          if (cacheRead) onCacheRead?.(cacheRead);
-          if (chunk.type === "metered") continue;
-          if (wasReasoningRetried(chunk.message)) usage.reasoningRetries = (usage.reasoningRetries ?? 0) + 1;
-          assistantMessage = chunk.message;
+          assistantMessage = recordStreamUsage(chunk) ?? assistantMessage;
         }
       }
 
@@ -282,47 +289,38 @@ export async function executeStatelessRun(
         if (body.outputSchema) {
           // When tools were in play, `response_format` was withheld to prevent tool suppression; if the model's
           // yielded answer does not yet satisfy `outputSchema`, run one final tools-free turn with `response_format`.
-          if (toolSchemas.length > 0 && gradeAnswer(finalText, body.outputSchema).status === "invalid") {
-            const finalMessages: PiAiMessage[] = [
-              ...flattenMessagesForStructuredOutput(messages),
-              {
-                role: "user",
-                content: structuredOutputFinalizationMessage(
-                  body.outputSchema,
-                  gradeAnswer(finalText, body.outputSchema).errors,
-                ),
-                timestamp: Date.now(),
-              },
-            ];
-            let finalizedText = "";
-            for await (const chunk of streamPiModel({
-              env,
-              tenantId,
-              model,
-              instructions: effectiveInstructions,
-              messages: finalMessages,
-              outputSchema: body.outputSchema,
-              signal,
-              prefetchedCredentials,
-              runId,
-              billingMode: isByok ? "byok" : "platform",
-            })) {
-              if (chunk.type === "text_delta") {
-                finalizedText += chunk.delta;
-              } else if (chunk.type === "done" || chunk.type === "metered") {
-                responseCount += 1;
-                const cacheRead = chunk.cacheReadTokens ?? 0;
-                addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead, 0, chunk.costUsd);
-                usage.costSource = mergeCostSource(usage.costSource, chunk.costSource);
-                if ((chunk.costPending || chunk.costUnknown) && !isByok) {
-                  pendingCosts.push({ model: `${chunk.message.provider}/${chunk.message.model}`, generationId: chunk.costPending?.generationId ?? null });
+          if (toolSchemas.length > 0) {
+            const grade = gradeAnswer(finalText, body.outputSchema);
+            if (grade.status === "invalid") {
+              const finalMessages: PiAiMessage[] = [
+                ...flattenMessagesForStructuredOutput(messages),
+                {
+                  role: "user",
+                  content: structuredOutputFinalizationMessage(body.outputSchema, grade.errors),
+                  timestamp: Date.now(),
+                },
+              ];
+              let finalizedText = "";
+              for await (const chunk of streamPiModel({
+                env,
+                tenantId,
+                model,
+                instructions: effectiveInstructions,
+                messages: finalMessages,
+                outputSchema: body.outputSchema,
+                signal,
+                prefetchedCredentials,
+                runId,
+                billingMode: isByok ? "byok" : "platform",
+              })) {
+                if (chunk.type === "text_delta") {
+                  finalizedText += chunk.delta;
+                } else if (chunk.type === "done" || chunk.type === "metered") {
+                  recordStreamUsage(chunk);
                 }
-                if (cacheRead) onCacheRead?.(cacheRead);
-                if (chunk.type === "metered") continue;
-                if (wasReasoningRetried(chunk.message)) usage.reasoningRetries = (usage.reasoningRetries ?? 0) + 1;
               }
+              if (finalizedText) finalText = finalizedText;
             }
-            if (finalizedText) finalText = finalizedText;
           }
           try {
             structuredOutput = JSON.parse(finalText.trim());
@@ -354,22 +352,11 @@ export async function executeStatelessRun(
       }
 
       for (const tc of stepCalls) {
-        const spec = toolByName.get(tc.name);
-        if (!spec?.url) {
-          toolCallsSummary.push({ id: tc.id, name: tc.name, ok: false });
-          const errMsg: ToolResultMessage = {
-            role: "toolResult",
-            toolCallId: tc.id,
-            toolName: tc.name,
-            isError: true,
-            content: [{ type: "text", text: JSON.stringify({ error: `Stateless tool '${tc.name}' requires a webhook url` }) }],
-            timestamp: Date.now(),
-          };
-          messages.push(errMsg);
-          continue;
-        }
-
         try {
+          const spec = toolByName.get(tc.name);
+          if (!spec?.url) {
+            throw new Error(`Stateless tool '${tc.name}' requires a webhook url`);
+          }
           const safeUrl = assertSafeWebhookUrl(spec.url, env).toString();
           const res = await fetchWithoutRedirects(fetch, safeUrl, {
             method: "POST",

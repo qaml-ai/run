@@ -50,8 +50,8 @@ export interface AgentDeletionStatus {
   keepRepo?: boolean;
 }
 
-export const agentDeletionId = (agentId: string) => durableTaskId("delete-agent", agentId);
-export const agentDeletionStatusUrl = (agentId: string) => `/v2/agents/${encodeURIComponent(agentId)}/deletion`;
+const agentDeletionId = (agentId: string) => durableTaskId("delete-agent", agentId);
+const agentDeletionStatusUrl = (agentId: string) => `/v2/agents/${encodeURIComponent(agentId)}/deletion`;
 
 /**
  * Marks the agent deleting and starts (or joins) its deletion. The engine is checked first, so an agent is never
@@ -151,7 +151,7 @@ export async function readAgentDeletionForTenant(env: Env, tenantId: string, idO
  * (session) is gone at once either way and the agent refuses new runs; the wait only lets a short teardown finish
  * before the answer. A deletion that `failed` is an error, never reported as deleted.
  */
-export const FACADE_DELETE_WAIT_MS = 5_000;
+const FACADE_DELETE_WAIT_MS = 5_000;
 
 export async function waitForAgentDeletion(
   first: AgentDeletionStatus,
