@@ -92,35 +92,46 @@ export interface EmailParts {
   subject: string;
   /** The line inbox lists show after the subject. */
   preheader: string;
-  /** The panel's headline, plain text. */
+  /** The panel's headline, plain text (or `titleHtml` when pre-escaped). */
   title: string;
+  titleHtml?: string;
   /** Paragraphs above the button, as HTML (escape user text with `escapeHtml` or `strong`). */
   paragraphs: string[];
-  button: { label: string; url: string };
+  button: { label: string; labelHtml?: string; url: string };
   /** Plain text before "If the button doesn't work…" under the button: how long the link works, what it does. */
   note?: string;
-  /** Muted lines under the panel, plain text. */
+  /** Put `note` on the same paragraph as the fallback prompt instead of a separate paragraph. */
+  inlineNote?: boolean;
+  /** Muted lines under the panel, plain text (or `footerHtml` when pre-escaped). */
   footer: string[];
+  footerHtml?: string[];
+  /** Custom trailing "about" sentence; defaults to the generic account-email line. */
+  about?: string;
+  /** Custom site for the trailing about link; defaults to `siteOf(button.url)`. */
+  aboutSite?: { origin: string; host: string };
 }
 
 /** The HTML email: a wordmark, one panel (headline, words, one button, the plain link), then muted footer lines. */
 export function renderHtml(parts: EmailParts): string {
   const t = LIGHT;
   const url = escapeHtml(parts.button.url);
-  const site = siteOf(parts.button.url);
+  const site = parts.aboutSite ?? siteOf(parts.button.url);
   const muted = (html: string, bottom: number) =>
     `<p class="cr-muted" style="margin:0 0 ${bottom}px 0;font-family:${SANS};font-size:13px;line-height:20px;color:${t.muted};">${html}</p>`;
-  // What the link does, then the fallback on a line of its own.
-  const notes = [
-    ...(parts.note ? [muted(escapeHtml(parts.note), 12)] : []),
-    muted("If the button doesn't work, paste this into your browser:", 8),
-  ].join("\n            ");
+  // What the link does, then the fallback on a line of its own (or combined inline when requested).
+  const notes = parts.inlineNote && parts.note
+    ? muted(`${escapeHtml(parts.note)} If the button doesn't work, paste this into your browser:`, 8)
+    : [
+        ...(parts.note ? [muted(escapeHtml(parts.note), 12)] : []),
+        muted("If the button doesn't work, paste this into your browser:", 8),
+      ].join("\n            ");
   const paragraph = (html: string, last: boolean) =>
     `<p class="cr-text" style="margin:0 0 ${last ? 28 : 16}px 0;font-family:${SANS};font-size:15px;line-height:24px;color:${t.text};">${html}</p>`;
   const footer = (line: string, last: boolean) =>
     `<p class="cr-muted" style="margin:0 0 ${last ? 0 : 8}px 0;font-size:12px;line-height:18px;color:${t.muted};">${line}</p>`;
-  const about = `camelRun, by camelAI, runs AI agents. <a class="cr-muted" href="${escapeHtml(site.origin)}" target="_blank" style="color:${t.muted};">${escapeHtml(site.host)}</a>`;
-  const footerLines = [...parts.footer.map(escapeHtml), about];
+  const aboutText = parts.about ?? "camelRun, by camelAI, runs AI agents.";
+  const about = `${escapeHtml(aboutText)} <a class="cr-muted" href="${escapeHtml(site.origin)}" target="_blank" style="color:${t.muted};">${escapeHtml(site.host)}</a>`;
+  const footerLines = [...(parts.footerHtml ?? parts.footer.map(escapeHtml)), about];
 
   return `<!DOCTYPE html>
 <html lang="en" xmlns="http://www.w3.org/1999/xhtml">
@@ -171,12 +182,12 @@ export function renderHtml(parts: EmailParts): string {
         </tr>
         <tr>
           <td class="cr-panel" style="background-color:${t.panel};border:1px solid ${t.border};padding:36px 36px 32px 36px;">
-            <h1 class="cr-text cr-h1" style="margin:0 0 12px 0;font-family:${SANS};font-size:24px;line-height:30px;font-weight:600;color:${t.text};letter-spacing:-0.01em;">${escapeHtml(parts.title)}</h1>
+            <h1 class="cr-text cr-h1" style="margin:0 0 12px 0;font-family:${SANS};font-size:24px;line-height:30px;font-weight:600;color:${t.text};letter-spacing:-0.01em;">${parts.titleHtml ?? escapeHtml(parts.title)}</h1>
             ${parts.paragraphs.map((html, index) => paragraph(html, index === parts.paragraphs.length - 1)).join("\n            ")}
             <table role="presentation" class="cr-button-row" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 28px 0;">
               <tr>
                 <td class="cr-button" align="center" bgcolor="${t.button}" style="background-color:${t.button};">
-                  <a href="${url}" target="_blank" style="display:inline-block;padding:13px 22px;font-family:${SANS};font-size:15px;line-height:20px;font-weight:600;color:${t.buttonText};text-decoration:none;">${escapeHtml(parts.button.label)}</a>
+                  <a href="${url}" target="_blank" style="display:inline-block;padding:13px 22px;font-family:${SANS};font-size:15px;line-height:20px;font-weight:600;color:${t.buttonText};text-decoration:none;">${parts.button.labelHtml ?? escapeHtml(parts.button.label)}</a>
                 </td>
               </tr>
             </table>
@@ -201,11 +212,11 @@ export function renderHtml(parts: EmailParts): string {
  * The plain-text twin: the same words in the same order, the link on a line of its own, blank lines between blocks
  * (never two in a row).
  */
-export function renderText(parts: { title: string; paragraphs: string[]; button: { label: string; url: string }; note?: string; footer: string[] }): string {
-  const site = siteOf(parts.button.url);
+export function renderText(parts: { title?: string; paragraphs: string[]; button: { label: string; url: string }; note?: string; footer: string[]; about?: string; aboutSite?: { origin: string } }): string {
+  const site = parts.aboutSite ?? siteOf(parts.button.url);
+  const about = parts.about ?? "camelRun, by camelAI, runs AI agents.";
   return [
-    parts.title,
-    "",
+    ...(parts.title ? [parts.title, ""] : []),
     ...parts.paragraphs.flatMap(line => [line, ""]),
     `${parts.button.label}:`,
     parts.button.url,
@@ -213,6 +224,6 @@ export function renderText(parts: { title: string; paragraphs: string[]; button:
     parts.note ?? "",
     "",
     ...parts.footer.flatMap(line => [line, ""]),
-    `camelRun, by camelAI, runs AI agents. ${site.origin}`,
+    `${about} ${site.origin}`,
   ].filter((line, index, lines) => line !== "" || (index > 0 && lines[index - 1] !== "")).join("\n");
 }

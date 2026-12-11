@@ -110,5 +110,6 @@ describe("team invite email", () => {
       assert.match(withEmail[format], reply);
       assert.doesNotMatch(withoutEmail[format], reply);
     }
+    assert.match(withEmail.text, /reach Maya Okafor\.\nIf you weren't expecting this invite/);
   });
 });
