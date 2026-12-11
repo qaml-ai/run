@@ -128,14 +128,14 @@ func (h *WSHub) SocketOwnsTool(agentID, socketID, toolName string) bool {
 	return c != nil && c.tools[toolName]
 }
 
-// CanAnswer reserves replies for the selected socket while it is live.
-// After a server restart, a reconnected owner can resume a durable wait.
+// CanAnswer matches agent/events.ts. The original recipient can still
+// reply after updating its tools, and a registered replacement can resume.
 func (h *WSHub) CanAnswer(agentID, socketID, owner, tool string) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	clients := h.clients[agentID]
 	c := clients[socketID]
-	return c != nil && c.tools[tool] && (socketID == owner || clients[owner] == nil)
+	return c != nil && (socketID == owner || c.tools[tool])
 }
 
 // DispatchToolCall selects a live socket owning toolName, invokes beforeSend(socketID) so the durable park

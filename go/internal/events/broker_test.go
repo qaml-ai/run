@@ -143,3 +143,23 @@ func TestSSECompletionDuringReplayDrainsAllPages(t *testing.T) {
 		t.Fatal(err, w.Body.Len())
 	}
 }
+
+func TestWebSocketReplyParity(t *testing.T) {
+	h := events.NewWSHub()
+	owner, remove := h.RegisterConnection("a", nil)
+	replacement, drop := h.RegisterConnection("a", nil)
+	defer drop()
+	h.RegisterTools("a", owner, []string{"tool"})
+	h.RegisterTools("a", owner, nil)
+	if !h.CanAnswer("a", owner, owner, "tool") || h.CanAnswer("a", replacement, owner, "tool") {
+		t.Fatal("wrong recipient")
+	}
+	h.RegisterTools("a", replacement, []string{"tool"})
+	if !h.CanAnswer("a", replacement, owner, "tool") {
+		t.Fatal("registered socket rejected")
+	}
+	remove()
+	if h.CanAnswer("a", owner, owner, "tool") {
+		t.Fatal("disconnected socket")
+	}
+}

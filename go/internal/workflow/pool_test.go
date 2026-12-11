@@ -45,7 +45,13 @@ func TestPoolIsolation(t *testing.T) {
 	run := func(seed uint32) string {
 		vm := take()
 		defer vm.Close()
-		if b, _ := vm.mem.ReadByte(page * wasmPageBytes); b != 0 {
+		// Read an actual fresh page, not an out-of-bounds sentinel.
+		if pages, ok := vm.mem.Grow(0); ok && pages <= page {
+			if _, ok := vm.mem.Grow(page + 1 - pages); !ok {
+				t.Fatal("grow fresh page")
+			}
+		}
+		if b, ok := vm.mem.ReadByte(page * wasmPageBytes); !ok || b != 0 {
 			t.Fatal("linear memory leaked")
 		}
 		turn, err := vm.startWorkflow(ctx, `await Promise.resolve();if(globalThis.secret||({}).dirty||globalThis.late||typeof setTimeout!=="undefined"||Date.now()!==42) throw Error("leak"); return Math.random()`, 42, seed)

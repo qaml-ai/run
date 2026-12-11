@@ -213,8 +213,8 @@ func TestCodemodeInfiniteLoopTimeoutAndCancel(t *testing.T) {
 		if err != nil {
 			t.Fatalf("StartWorkflow error: %v", err)
 		}
-		if rec.Status != model.WorkflowStatusFailed || rec.Error == nil || rec.Error.Code != "deadline_exceeded" {
-			t.Fatalf("expected deadline_exceeded failure, got %+v", rec)
+		if rec.Status != model.WorkflowStatusFailed || rec.Error == nil || rec.Error.Code != "workflow_timeout" {
+			t.Fatalf("expected workflow_timeout failure, got %+v", rec)
 		}
 		if elapsed >= 450*time.Millisecond {
 			t.Fatalf("infinite loop took too long to abort: %v (want < 450ms)", elapsed)
@@ -232,8 +232,8 @@ func TestCodemodeInfiniteLoopTimeoutAndCancel(t *testing.T) {
 		if err != nil {
 			t.Fatalf("StartWorkflow error: %v", err)
 		}
-		if rec.Status != model.WorkflowStatusFailed || rec.Error == nil || rec.Error.Code != "deadline_exceeded" {
-			t.Fatalf("expected deadline_exceeded failure, got %+v", rec)
+		if rec.Status != model.WorkflowStatusFailed || rec.Error == nil || rec.Error.Code != "workflow_timeout" {
+			t.Fatalf("expected workflow_timeout failure, got %+v", rec)
 		}
 		if elapsed >= 450*time.Millisecond {
 			t.Fatalf("microtask loop took too long to abort: %v (want < 450ms)", elapsed)
@@ -767,5 +767,16 @@ func TestWorkflowAttemptCleanup(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancel left JS running")
+	}
+}
+
+func TestWorkflowWallTimeoutIncludesInitialJSAndHostWait(t *testing.T) {
+	_, e, ag := makeMemWorkflowEngine(t, 32, 10000, 60000, "")
+	for _, code := range []string{`while(true){}`, `await wf.sleep(30000)`} {
+		start := time.Now()
+		rec, err := e.StartWorkflow(context.Background(), ag, workflow.StartOptions{Code: code, Wait: true, TimeoutSeconds: 1})
+		if err != nil || rec.Error == nil || rec.Error.Code != "workflow_timeout" || rec.Error.Message != "Workflow timed out" || time.Since(start) > 5*time.Second {
+			t.Fatal(rec, err, time.Since(start))
+		}
 	}
 }

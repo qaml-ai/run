@@ -608,6 +608,21 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 	}
 	defer vm.Close()
 
+	// The wall deadline covers the initial JS call, deliveries and host
+	// waits. runTimed separately charges only JS against its CPU budget.
+	wallDeadline := time.Duration(wf.TimeoutSeconds) * time.Second
+	if wallDeadline <= 0 || wallDeadline > time.Duration(MaxWorkflowWallMs)*time.Millisecond {
+		wallDeadline = time.Duration(MaxWorkflowWallMs) * time.Millisecond
+	}
+	parent := ctx
+	wallTimeout := errors.New("workflow wall deadline")
+	ctx, stopWall := context.WithTimeoutCause(parent, wallDeadline, wallTimeout)
+	defer func() {
+		stopWall()
+		if context.Cause(ctx) == wallTimeout {
+			e.failAttempt(parent, ag.ID, wf.WorkflowID, epoch, "workflow_timeout", "Workflow timed out", logs, stepsExecuted, cachedSteps, totalCostUSD, phases)
+		}
+	}()
 	existingWaits, _ := e.Store.ListParkedWaits(ctx, ag.ID)
 	existingByStepKey := make(map[string]model.ParkedWait)
 	for _, w := range existingWaits {
@@ -1191,7 +1206,7 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 			return false
 		}
 		if errors.Is(err, errJSTimeout) {
-			e.failAttempt(ctx, ag.ID, wf.WorkflowID, epoch, "deadline_exceeded", "Workflow JS execution timed out", logs, stepsExecuted, cachedSteps, totalCostUSD, phases)
+			e.failAttempt(ctx, ag.ID, wf.WorkflowID, epoch, "workflow_timeout", "Workflow JS execution timed out", logs, stepsExecuted, cachedSteps, totalCostUSD, phases)
 			return true
 		}
 		if ctx.Err() != nil {
@@ -1214,14 +1229,10 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 	}
 	ingestTurn(initialTurn)
 
-	wallDeadline := time.Duration(wf.TimeoutSeconds) * time.Second
-	if wallDeadline <= 0 || wallDeadline > time.Duration(MaxWorkflowWallMs)*time.Millisecond {
-		wallDeadline = time.Duration(MaxWorkflowWallMs) * time.Millisecond
-	}
-	wallTimer := time.NewTimer(wallDeadline)
-	defer wallTimer.Stop()
-
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		// 1. Drain immediate synchronous host operations (stepCheck/stepSave/phaseBegin/phaseEnd).
 		if len(immediatePending) > 0 {
 			item := immediatePending[0]
@@ -1303,9 +1314,6 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 		// 5. Wait for one live async step completion, context cancellation, or wall timeout.
 		select {
 		case <-ctx.Done():
-			return
-		case <-wallTimer.C:
-			e.failAttempt(ctx, ag.ID, wf.WorkflowID, epoch, "deadline_exceeded", "Workflow timed out", logs, stepsExecuted, cachedSteps, totalCostUSD, phases)
 			return
 		case comp := <-doneCh:
 			inflightLive--

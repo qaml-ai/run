@@ -403,21 +403,14 @@ func TestWSToolParkDisconnectStrangerAndRestartHTTP(t *testing.T) {
 	})
 	callID1 := waitToolCall(ownerFrames)
 
-	// A second registration must not take over an already dispatched call.
-	other, _ := dialWS(srv1.URL, []string{"local_tool"})
 	// Stranger tries to answer callID1 -> ignored!
 	badRes, _ := json.Marshal(map[string]any{"type": "tool_result", "callId": callID1, "result": "hijack"})
 	_ = stranger.Write(context.Background(), websocket.MessageText, badRes)
-	if err := other.Write(context.Background(), websocket.MessageText, badRes); err != nil {
-		t.Fatal(err)
-	}
-	defer other.CloseNow()
 	time.Sleep(100 * time.Millisecond)
 	_, r1Check := httpJSON(t, http.MethodGet, srv1.URL+"/v2/agents/ws-ag/runs/"+run1["id"].(string), apiKey, nil, nil)
 	if r1Check["status"] == "completed" {
 		t.Fatal("stranger socket unexpectedly resolved parked WS tool call")
 	}
-	_ = other.CloseNow()
 
 	// Disconnect owner socket -> parked call fails immediately!
 	_ = owner.Close(websocket.StatusNormalClosure, "bye")

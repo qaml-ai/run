@@ -92,6 +92,7 @@ var Codes = map[string]CodeInfo{
 	"invalid_skill":                 {Status: http.StatusBadRequest},
 	"invalid_skill_slug":            {Status: http.StatusBadRequest},
 	"schedule_not_found":            {Status: http.StatusNotFound},
+	"workflow_timeout":              {Status: http.StatusGatewayTimeout, Retryable: true},
 	"workflow_not_found":            {Status: http.StatusNotFound},
 	"workflow_replay_divergence":    {Status: http.StatusUnprocessableEntity},
 	"workflow_prelude_mismatch":     {Status: http.StatusConflict},
