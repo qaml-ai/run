@@ -168,15 +168,15 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
     return { camel, apiKey, repo, holder, boot, exec, stop, hook, read };
   }
 
-  it("repo swarm shell checkpoints leave caches live but only commit tracked or non-ignored work", async () => {
+  it("repo swarm shell checkpoints skip only untracked caches without post-step negations", async () => {
     const t = await setup("cf-swarm-install");
     await t.camel.repos.write(t.repo.repoId, { message: "base", puts: [
-      { path: ".gitignore", content: "dist/\n*.log\n" },
-      { path: "src/.gitignore", content: "!keep.log\n" },
+      { path: ".gitignore", content: "build/\ndist/\n*.log\n" },
+      { path: "src/.gitignore", content: "*.tmp\n" },
       { path: "node_modules/tracked", content: "original" },
       { path: "dist/tracked", content: "original" },
     ] });
-    const install = "mkdir -p .local/share/pnpm/store src/.cache; touch .local/share/pnpm/store/blob src/.cache/temp node_modules/new dist/new debug.log";
+    const install = "mkdir -p .local/share/pnpm/store src/.cache; touch .local/share/pnpm/store/blob src/.cache/temp";
     const bash = (command: string) => `[CALL:bash ${JSON.stringify({ command })}]`;
     const response = await fetch(`${workerUrl}/v2/swarms`, {
       method: "POST", headers: { Authorization: `Bearer ${t.apiKey}`, "Content-Type": "application/json" },
@@ -184,9 +184,11 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
         repo: t.repo.repoId, target: { config: { model: "mock/default", builtins: ["bash"] } }, wait: true,
         items: [
           bash(install),
-          bash(install) + bash("test -f node_modules/new && echo changed > node_modules/tracked && rm dist/tracked && touch src/keep.log"),
-          bash("mv node_modules/tracked node_modules/renamed"),
+          bash(install) + bash("test -f src/.cache/temp && echo changed > node_modules/tracked && rm dist/tracked && touch src/keep.log"),
+          bash("mv node_modules/tracked node_modules/renamed && echo edited >> node_modules/renamed"),
           bash("echo '*.tmp' > .gitignore && touch debug.log generated.tmp"),
+          bash("mkdir -p src/build .cache && echo '!build/' > src/.gitignore && touch src/build/output.js .cache/new"),
+          bash("echo '!build/' > src/.gitignore") + bash("rm src/.gitignore && mkdir -p .cache && touch .cache/temp"),
         ],
       }),
     });
@@ -194,7 +196,7 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
       status: string; headCommit: string; forkCommit: string; filesChanged: string[]; filesChangedCount: number; diffStat: { totalFiles: number };
     }> };
     assert.equal(response.status, 200, JSON.stringify(result));
-    const [empty, mixed, moved, updated] = result.items;
+    const [empty, mixed, moved, updated, nested, removed] = result.items;
     assert.equal(empty!.status, "completed", JSON.stringify(empty));
     assert.ok(empty!.forkCommit);
     assert.equal(empty!.headCommit, empty!.forkCommit);
@@ -206,7 +208,12 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
     assert.equal(moved!.filesChangedCount, 2);
     assert.equal(moved!.diffStat.totalFiles, 2, "the item diff contains both sides of the rename");
     assert.equal(updated!.status, "completed", JSON.stringify(updated));
-    assert.deepEqual(updated!.filesChanged.sort(), [".gitignore", "debug.log"]);
+    assert.deepEqual(updated!.filesChanged.sort(), [".gitignore", "debug.log", "generated.tmp"]);
+    assert.equal(nested!.status, "completed", JSON.stringify(nested));
+    assert.deepEqual(nested!.filesChanged.sort(), ["src/.gitignore", "src/build/output.js"]);
+    assert.equal(nested!.diffStat.totalFiles, 3, "the nested negation also protects .cache/new");
+    assert.equal(removed!.status, "completed", JSON.stringify(removed));
+    assert.equal(removed!.filesChangedCount, 1, "the removed negation no longer protects .cache/temp");
     const { vmId } = await t.boot();
     const normal = await t.exec(vmId, "touch node_modules/new");
     assert.deepEqual(normal.commit.filesChanged, ["node_modules/new"]);

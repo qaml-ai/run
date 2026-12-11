@@ -5,7 +5,7 @@ import {
   normalizeRepoPath,
 } from "../camelfs.ts";
 import { ApiError } from "../types.ts";
-import { isNoisePath } from "./files-changed.ts";
+import { hasIgnoreNegation, swarmCheckpointFilter } from "../camelfs/swarm-checkpoint.ts";
 
 export const DIFF_DEFAULT_MAX_BYTES = 65_536;
 export const DIFF_MAX_BYTES_CAP = 524_288;
@@ -504,22 +504,17 @@ export async function computeRepoDiff(
     };
   }
 
-  const excludeNoise = Boolean(opts.excludeNoise);
   const fromMap = new Map<string, CamelFsLsEntry>();
   for (const ent of fromLs.entries) {
     if (ent.type === "file") fromMap.set(ent.path, ent);
   }
   const toMap = new Map<string, CamelFsLsEntry>();
-  for (const ent of toLs.entries) {
-    if (ent.type === "file") toMap.set(ent.path, ent);
-  }
-  if (excludeNoise) {
-    // A tracked rename into a cache directory must show both sides in the item diff.
-    const deleted = new Set<string>();
-    for (const [path, entry] of fromMap) if (!toMap.has(path) && entry.hash) deleted.add(entry.hash);
-    for (const [path, entry] of toMap) {
-      if (!fromMap.has(path) && !deleted.has(entry.hash) && isNoisePath(path)) toMap.delete(path);
-    }
+  const filter = opts.excludeNoise && swarmCheckpointFilter(fromLs.entries, () =>
+    hasIgnoreNegation(toLs.entries, (path) => cfs.read(lineage, { at: toCommit, path })));
+  for (const ent of filter ? await filter(toLs.entries) : toLs.entries) {
+    if (ent.type !== "file") continue;
+    if (opts.excludeNoise && !fromMap.has(ent.path) && ent.path.split("/").includes(".git")) continue;
+    toMap.set(ent.path, ent);
   }
 
   const allPaths = Array.from(new Set([...fromMap.keys(), ...toMap.keys()])).sort((a, b) =>

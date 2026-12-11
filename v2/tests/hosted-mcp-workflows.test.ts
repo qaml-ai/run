@@ -365,7 +365,8 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
       const check = await call("run_workflow", { code, budgetUsd: 1, validateOnly: true });
       assert.equal(check.json.valid, true, check.text);
       assert.match(check.json.plan.warnings[0].message, /no tools/);
-      assert.match(check.json.warnings[0].fixHint, /camelrun.run.*web_fetch/);
+      assert.deepEqual(check.json.warnings, []);
+      assert.match(check.json.plan.warnings[0].fixHint, /camelrun.run.*web_fetch/);
     }
     const lookup = await call("run_workflow", {
       code: 'return wf.run({ config: { builtins: ["web_fetch", "web_search"] } }, "lookup")',
@@ -373,6 +374,7 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     });
     assert.equal(lookup.json.valid, true, lookup.text);
     assert.deepEqual(lookup.json.warnings, []);
+    assert.equal(lookup.json.plan.warnings, undefined);
 
     const badStepModel = await call("run_workflow", {
       code: "return (await camelrun.run({ config: { model: 'nonexistent/step-model' } }, 'x')).text;",

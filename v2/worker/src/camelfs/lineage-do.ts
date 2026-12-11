@@ -1,4 +1,4 @@
-import { isSwarmItemRef, swarmCheckpointFilter } from "./swarm-checkpoint.ts";
+import { hasIgnoreNegation, isSwarmItemRef, swarmCheckpointFilter } from "./swarm-checkpoint.ts";
 import { DurableObject } from "cloudflare:workers";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
@@ -4448,7 +4448,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         staged.timing.collectWaitMs += Date.now() - waitStart;
         // Filter before blob admission and upload. Keep the daemon's original cursor and ack the whole chunk.
         if (filter) {
-          const kept = await filter(chunk);
+          const kept = await filter(chunk.puts ?? []);
           if (kept.length !== (chunk.puts?.length ?? 0)) staged.filtered = true;
           chunk.puts = kept;
         }
@@ -4982,7 +4982,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const done = (r: { commit: CamelFsVmExecResult["commit"] | null; more: boolean; error?: unknown }) => ({ ...r, timing, chunks, stageMs, publishMs, skipped });
     const vm = this.getVmRow(vmId);
     const filter = vm?.ref.startsWith("refs/heads/swarm/") && isSwarmItemRef(this.requireLineage().lineage, vm.ref)
-      ? swarmCheckpointFilter(await this.getTreeFast((await this.getCommitFast(vm.head_commit)).tree), (hash) => this.getBlobFast(hash))
+      ? swarmCheckpointFilter(await this.getTreeFast((await this.getCommitFast(vm.head_commit)).tree), async () => {
+          // A later delta chunk may add or remove a nested .gitignore. Inspect the live mount after the command.
+          const { entries } = await this.vmDaemon<{ entries: TreeEntry[] }>(vmId, "/list_files", {
+            vmId, path: "", recursive: true, glob: "**/.gitignore",
+          });
+          return hasIgnoreNegation(entries, (path) => this.vmDaemon<CamelFsReadResponse>(vmId, "/read_file", { vmId, path }));
+        })
       : undefined;
     let first = opts.first;
     let last: CamelFsVmExecResult["commit"] | null = null;

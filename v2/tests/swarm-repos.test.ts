@@ -12,8 +12,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { swarmCheckpointFilter } from "../worker/src/camelfs/swarm-checkpoint.ts";
-import { hashObject } from "../worker/src/camelfs/objects.ts";
+import { hasIgnoreNegation, swarmCheckpointFilter } from "../worker/src/camelfs/swarm-checkpoint.ts";
 import { buildGitHubImportScript, stopVmFlushed } from "../worker/src/camelfs/github-import.ts";
 import { resolveGitHubCredential } from "../worker/src/credentials/github-use.ts";
 import { computeRepoDiff } from "../worker/src/lib/repo-diff.ts";
@@ -98,47 +97,31 @@ describe("swarm-repos unit checks", () => {
     assert.ok(script.includes(String(SWARM_IMPORT_MAX_FILES)) && script.includes(String(SWARM_IMPORT_MAX_TOTAL_BYTES)));
   });
 
-  it("keeps tracked renames across chunks and honors cache exceptions without keeping unrelated installs", async () => {
-    const put = (path: string, text: string) => ({ path, data: new TextEncoder().encode(text), mode: 0o644 });
-    const old = put("node_modules/vendor/old.js", "vendored");
-    const hash = await hashObject("blob", old.data);
-    const filter = swarmCheckpointFilter([
-      { ...old, type: "file", size: old.data.length, hash },
-    ], async () => assert.fail("no stored ignore file"));
-    const rules = put(".gitignore", "node_modules/vendor/*\n!node_modules/vendor/new.js\n!.yarn/cache/kept.zip\n");
-    const allowed = put(".yarn/cache/kept.zip", "new");
-    const renamed = put("node_modules/vendor/new.js", "edited while moving");
-    const other = put("node_modules/vendor/other.js", "install");
-    assert.deepEqual(await filter({
-      puts: [allowed, rules], deletes: [], hasMore: true, nextAfterPath: allowed.path,
-    }), [allowed, rules]);
-    assert.deepEqual(await filter({ puts: [renamed, other], deletes: [old.path] }), [renamed]);
-
-    const dest = put(".yarn/cache/renamed.zip", "vendored");
-    const move = swarmCheckpointFilter([{ ...old, type: "file", size: old.data.length, hash }], async () => assert.fail());
-    assert.deepEqual(await move({ puts: [dest], deletes: [], hasMore: true, nextAfterPath: dest.path }), [dest]);
-    assert.deepEqual(await move({ puts: [], deletes: [old.path] }), []);
-
-    const later = swarmCheckpointFilter([{ ...old, type: "file", size: old.data.length, hash }], async () => assert.fail());
-    const blob = { path: "node_modules/vendor/z.js", mode: old.mode, blob: { objectHash: hash, size: old.data.length } };
-    await later({ puts: [], deletes: [old.path], hasMore: true, nextAfterPath: old.path });
-    assert.deepEqual(await later({ puts: [blob, other], deletes: [] }), [blob]);
+  it("keeps rename+edit destinations anywhere under a tracked cache root and skips only distinct cache roots", async () => {
+    const base = ["node_modules/vendor/old.js", "lib/.yarn/cache/old.zip"].map((path) => ({ path, type: "file" }));
+    const filter = swarmCheckpointFilter(base, async () => false);
+    const keep = [
+      "node_modules/new.js", "node_modules/vendor/.cache/new.js", "lib/.yarn/cache/new.zip",
+      "lib/cache/readme", "dist/generated.js", "debug.log",
+    ].map((path) => ({ path }));
+    const skip = ["app/node_modules/new.js", ".yarn/cache/temp.zip", "src/.cache/file", ".local/share/pnpm/store/new"];
+    assert.deepEqual(await filter([...keep, ...skip.map((path) => ({ path }))]), keep);
   });
 
-  it("uses replaced, added and deleted ignore files before evaluating sibling writes", async () => {
-    const put = (path: string, text: string) => ({ path, base64: Buffer.from(text).toString("base64"), mode: 0o644 });
-    const filter = swarmCheckpointFilter([".gitignore", "src/.gitignore"].map((path) => ({
-      path, type: "file", size: 6, mode: 0o644, hash: "old",
-    })), async () => assert.fail("the old rules no longer apply"));
-    const rules = put(".gitignore", "*.tmp\n");
-    const nested = put("lib/.gitignore", "*.out\n");
-    const file = put("src/result.log", "preserve");
-    const puts = [file, put("new.tmp", "ignore"), put("lib/generated.out", "ignore"), nested, rules];
-    assert.deepEqual(await filter({ puts, deletes: ["src/.gitignore"] }), [file, nested, rules]);
-
-    const opaque = { path: ".gitignore", mode: 0o644, blob: { objectHash: "a".repeat(64), size: 500000 } };
-    const uncertain = [opaque, put("node_modules/new.tmp", "possibly allowed")];
-    assert.deepEqual(await filter({ puts: uncertain, deletes: [] }), uncertain);
+  it("any post-step negation protects every chunk, including paths outside its directory", async () => {
+    const files = [".gitignore", "src/.gitignore"].map((path) => ({ path, type: "file" }));
+    const puts = [{ path: ".cache/generated" }, { path: "src/build/output.js" }];
+    let scans = 0;
+    const filter = swarmCheckpointFilter([], async () => {
+      scans++;
+      return hasIgnoreNegation(files, async (path) => ({ content: path === ".gitignore" ? "build/\n" : "# allow\n!build/\n" }));
+    });
+    assert.deepEqual(await filter(puts), puts);
+    assert.deepEqual(await filter([{ path: "node_modules/new" }]), [{ path: "node_modules/new" }]);
+    assert.equal(scans, 1);
+    assert.equal(await hasIgnoreNegation(files, async () => ({ content: "# !comment\n\\!literal\n*.log" })), false);
+    const unreadable = swarmCheckpointFilter([], async () => { throw new Error("unreadable"); });
+    assert.deepEqual(await unreadable(puts), puts);
   });
 
   it("computeRepoDiff excludes noise paths when excludeNoise: true", async () => {

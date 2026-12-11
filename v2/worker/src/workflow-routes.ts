@@ -243,8 +243,9 @@ export async function validateWorkflowEntry(
       : "repo is owner/name or https://github.com/owner/name; credential is a stored credential's key";
     errors.push({ code: e?.code ?? "invalid_request", message: (err as Error).message, fixHint });
   }
+  const planWarnings: WorkflowIssue[] = [];
   if (hostKey === WORKFLOW_DEFAULT_HOST_KEY && lint.methods.includes("agent")) {
-    warnings.push({
+    planWarnings.push({
       code: "workflow_agent_no_tools",
       message: "camelrun.agent steps run with no tools on workflow-host (no web or shell).",
       fixHint: 'For lookups use camelrun.run({ config: { builtins: ["web_fetch", "web_search"] } }, prompt).',
@@ -290,7 +291,7 @@ export async function validateWorkflowEntry(
     warnings,
     plan: {
       hostAgentKey: hostKey ?? null,
-      ...(warnings.length ? { warnings } : {}),
+      ...(planWarnings.length ? { warnings: planWarnings } : {}),
       wfRunCallSites: lint.wfRunCallSites,
       methods: lint.methods,
       definitions: lint.definitions,
