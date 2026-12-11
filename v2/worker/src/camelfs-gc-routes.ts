@@ -122,13 +122,12 @@ export function registerCamelfsGcRoutes(app: Hono<{ Bindings: Env }>, adminRoute
         if (!run.startsWith("orphans:")) throw apiError("invalid_request", "run is orphans:<id>");
         const items = body.items;
         if (!Array.isArray(items) || items.length > GC_REGISTER_MAX) throw apiError("invalid_request", `items is an array of up to ${GC_REGISTER_MAX} { hash, bytes }`);
-        const graceMs = grace(body.graceMs);
         const backfill = (await control.status()).backfill;
         if (backfill.state !== "complete") throw new ApiError(409, "camelfs_gc_refused", `the object backfill is ${backfill.state}: orphans are only known after it completes`);
+        const groups = [...groupByShard(items as GcItem[])];
+        const graceMs = grace(body.graceMs);
         const results = await Promise.all(
-          [...groupByShard(items as GcItem[])].map(([name, list]) =>
-            gcShard(c.env, name).condemnOrphans(run, list, graceMs),
-          ),
+          groups.map(([name, list]) => gcShard(c.env, name).condemnOrphans(run, list, graceMs)),
         );
         let condemned = 0;
         let owned = 0;
