@@ -108,6 +108,7 @@ type CustomToolSpec struct {
 	CallbackTimeoutMs *int64            `json:"callbackTimeoutMs,omitempty"`
 	Client            bool              `json:"client,omitempty"`
 	Mutating          bool              `json:"mutating,omitempty"`
+	ReadOnly          bool              `json:"readOnly,omitempty"`
 }
 
 // McpServerSpec configures an external MCP server attached to an agent.

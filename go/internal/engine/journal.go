@@ -1,0 +1,245 @@
+// Package engine implements camelRun's durable crash-safe agent loop,
+// conversation journal/compaction, tool execution, and background runner.
+package engine
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/qaml-ai/run/go/internal/llm"
+	"github.com/qaml-ai/run/go/internal/model"
+	"github.com/qaml-ai/run/go/internal/store"
+)
+
+// BuildContext constructs provider-ready LLM messages from durable agent_entries,
+// honoring the latest compaction or reset marker and repairing dangling tool calls
+// so provider requests never fail after a mid-turn crash.
+func BuildContext(instructions string, entries []model.AgentEntry) (string, []llm.Message) {
+	var resetSeq int64
+	var latestCompaction *model.AgentEntry
+
+	for i := range entries {
+		e := &entries[i]
+		if e.Kind == model.EntryReset && e.Seq > resetSeq {
+			resetSeq = e.Seq
+			latestCompaction = nil
+		}
+		if e.Kind == model.EntryCompaction && e.Seq > resetSeq {
+			latestCompaction = e
+		}
+	}
+
+	startAfterSeq := resetSeq
+	var msgs []llm.Message
+	if latestCompaction != nil {
+		headSeq := latestCompaction.Seq
+		if latestCompaction.HeadSeq != nil && *latestCompaction.HeadSeq > headSeq {
+			headSeq = *latestCompaction.HeadSeq
+		}
+		if headSeq > startAfterSeq {
+			startAfterSeq = headSeq
+		}
+		if strings.TrimSpace(latestCompaction.Content.Text) != "" {
+			msgs = append(msgs, llm.Message{
+				Role: "user",
+				Text: "[Conversation summary prior to compaction]:\n" + latestCompaction.Content.Text,
+			})
+		}
+	}
+
+	var pendingToolCalls []llm.ToolCall
+	flushDanglingTools := func() {
+		for _, tc := range pendingToolCalls {
+			msgs = append(msgs, llm.Message{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				ToolName:   tc.Name,
+				Text:       "[interrupted: no tool result recorded]",
+				IsError:    true,
+			})
+		}
+		pendingToolCalls = nil
+	}
+
+	for _, e := range entries {
+		if e.Seq <= startAfterSeq {
+			continue
+		}
+		if e.Kind == model.EntryCompaction || e.Kind == model.EntryReset {
+			continue
+		}
+		switch e.Role {
+		case "assistant":
+			flushDanglingTools()
+			var tcs []llm.ToolCall
+			for _, tc := range e.Content.ToolCalls {
+				tcs = append(tcs, llm.ToolCall{
+					ID:            tc.ID,
+					Name:          tc.Name,
+					ArgumentsJSON: tc.ArgumentsJSON,
+					Args:          tc.Args,
+				})
+				pendingToolCalls = append(pendingToolCalls, llm.ToolCall{
+					ID:   tc.ID,
+					Name: tc.Name,
+				})
+			}
+			msgs = append(msgs, llm.Message{
+				Role:      "assistant",
+				Text:      e.Content.Text,
+				ToolCalls: tcs,
+			})
+		case "tool":
+			// Remove matched call from pending list.
+			filtered := pendingToolCalls[:0]
+			for _, pt := range pendingToolCalls {
+				if pt.ID != e.Content.ToolCallID {
+					filtered = append(filtered, pt)
+				}
+			}
+			pendingToolCalls = filtered
+			msgs = append(msgs, llm.Message{
+				Role:       "tool",
+				ToolCallID: e.Content.ToolCallID,
+				ToolName:   e.Content.ToolName,
+				Text:       e.Content.Text,
+				IsError:    e.Content.IsError,
+			})
+		case "system":
+			flushDanglingTools()
+			msgs = append(msgs, llm.Message{
+				Role: "user",
+				Text: "[System notice]: " + e.Content.Text,
+			})
+		default: // "user"
+			flushDanglingTools()
+			msgs = append(msgs, llm.Message{
+				Role: "user",
+				Text: e.Content.Text,
+			})
+		}
+	}
+	flushDanglingTools()
+
+	return instructions, msgs
+}
+
+// CompactResult summarizes the outcome of CompactHistory.
+type CompactResult struct {
+	CompactedMessages int    `json:"compactedMessages"`
+	UpToSeq           int64  `json:"upToSeq"`
+	Summary           string `json:"summary"`
+}
+
+// CompactHistory summarizes an agent's history and records an EntryCompaction marker.
+func CompactHistory(ctx context.Context, st store.Store, llmClient llm.Client, ag *model.AgentConfig, ownerID, customPrompt string, now int64) (*CompactResult, error) {
+	lease, err := st.AcquireAgentLease(ctx, ag.ID, ownerID, 30*time.Second, now)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = st.ReleaseAgentLease(context.Background(), lease) }()
+
+	entries, err := st.ListAgentEntries(ctx, ag.ID)
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return &CompactResult{CompactedMessages: 0, UpToSeq: 0, Summary: ""}, nil
+	}
+	_, msgs := BuildContext("", entries)
+	lastSeq := entries[len(entries)-1].Seq
+
+	var transcript strings.Builder
+	for _, m := range msgs {
+		transcript.WriteString(m.Role)
+		transcript.WriteString(": ")
+		transcript.WriteString(m.Text)
+		transcript.WriteByte('\n')
+	}
+
+	prompt := "Summarize the conversation above concisely, preserving key facts, decisions, file paths, and pending tasks."
+	if strings.TrimSpace(customPrompt) != "" {
+		prompt = customPrompt
+	}
+
+	summary := ""
+	var compUsage llm.Usage
+	if llmClient != nil {
+		resp, lErr := llmClient.Stream(ctx, llm.Request{
+			TenantID:     ag.TenantID,
+			Model:        ag.Model,
+			SystemPrompt: "You are a concise conversation compactor.",
+			Messages: []llm.Message{
+				{Role: "user", Text: transcript.String() + "\n" + prompt},
+			},
+			MaxTokens: 1024,
+		}, nil)
+		if lErr == nil && strings.TrimSpace(resp.Text) != "" {
+			summary = resp.Text
+			compUsage = resp.Usage
+		}
+	}
+	if summary == "" {
+		summary = fmt.Sprintf("Compacted %d messages through seq %d.", len(msgs), lastSeq)
+	}
+
+	_, err = st.AppendEntryFenced(ctx, lease, model.AgentEntry{
+		AgentID:   ag.ID,
+		Kind:      model.EntryCompaction,
+		Role:      "system",
+		HeadSeq:   &lastSeq,
+		Content:   model.StoredMessageContent{Text: summary},
+		TokensEst: model.EstimateTokens(summary),
+		CreatedAt: now,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if cost, src := llm.ComputeCostUSD(ag.Model, compUsage); cost > 0 {
+		_, _ = st.SettleUsage(context.Background(), model.SettlementOutboxItem{
+			RefID:        fmt.Sprintf("compact:%s:%d", ag.ID, lastSeq),
+			TenantID:     ag.TenantID,
+			AgentID:      ag.ID,
+			AgentKey:     ag.Key,
+			Kind:         "compaction",
+			Model:        ag.Model,
+			InputTokens:  compUsage.InputTokens,
+			OutputTokens: compUsage.OutputTokens,
+			CostUSD:      cost,
+			CostSource:   src,
+			Note:         fmt.Sprintf("Compaction for %s", ag.Key),
+			CreatedAt:    now,
+		}, now)
+	}
+
+	return &CompactResult{
+		CompactedMessages: len(msgs),
+		UpToSeq:           lastSeq,
+		Summary:           summary,
+	}, nil
+}
+
+// ResetContext appends an EntryReset marker so future runs start with a clean context window.
+func ResetContext(ctx context.Context, st store.Store, ag *model.AgentConfig, ownerID string, now int64) (int64, error) {
+	lease, err := st.AcquireAgentLease(ctx, ag.ID, ownerID, 15*time.Second, now)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = st.ReleaseAgentLease(context.Background(), lease) }()
+
+	e, err := st.AppendEntryFenced(ctx, lease, model.AgentEntry{
+		AgentID:   ag.ID,
+		Kind:      model.EntryReset,
+		Role:      "system",
+		Content:   model.StoredMessageContent{Text: "context_reset"},
+		TokensEst: 0,
+		CreatedAt: now,
+	})
+	if err != nil {
+		return 0, err
+	}
+	return e.Seq, nil
+}
