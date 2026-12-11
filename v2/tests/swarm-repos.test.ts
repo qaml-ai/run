@@ -14,7 +14,7 @@ import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { buildGitHubImportScript, stopVmFlushed } from "../worker/src/camelfs/github-import.ts";
 import { resolveGitHubCredential } from "../worker/src/credentials/github-use.ts";
-import { computeRepoDiff } from "../worker/src/lib/repo-diff.ts";
+import { computeRepoDiff, filterNoiseAdditions } from "../worker/src/lib/repo-diff.ts";
 import {
   assertNoSwarmRepoConflicts,
   normalizeSwarmRepoInput,
@@ -96,13 +96,53 @@ describe("swarm-repos unit checks", () => {
     assert.ok(script.includes(String(SWARM_IMPORT_MAX_FILES)) && script.includes(String(SWARM_IMPORT_MAX_TOTAL_BYTES)));
   });
 
+  const file = (path: string, hash = path) => ({ path, hash, type: "file" as const, size: 8, mode: 0o644 });
+  const noRead = async () => assert.fail("unexpected blob read");
+
+  it("keeps an edited move when a regular file replaces the source", async () => {
+    const entries = [file(".cache/src.ts", "edited"), file("src.ts", "replacement")];
+    assert.deepEqual(await filterNoiseAdditions([file("src.ts")], entries, noRead), entries);
+  });
+
+  it("keeps cache additions on deletion, case changes, mode changes, links and ignore edits", async () => {
+    const source = file("src");
+    const link = { ...source, type: "symlink" as const };
+    const dir = { ...source, type: "dir" as const };
+    for (const [before, after] of [
+      [[source], []], [[source], [file("Src")]], [[source], [{ ...source, mode: 0o755 }]],
+      [[source], [link]], [[link], [source]], [[dir], [link]], [[dir], [source]],
+      [[file("src/child")], [link]], [[], [link]], [[], [file("src/.gitignore")]],
+      [[file(".gitignore")], [file(".gitignore", "changed")]],
+    ] as const) {
+      const entries = [...after, file(".cache/new")];
+      assert.deepEqual(await filterNoiseAdditions([...before], entries, noRead), entries);
+    }
+  });
+
+  it("preserves tracked roots and exact copies but hides unrelated new cache files", async () => {
+    const base = [file("node_modules/vendor/old"), file("lib/.yarn/cache/old"), file("source")];
+    const keep = [...base, file("node_modules/.cache/new"), file("lib/.yarn/cache/new"), file(".cache/copy", "source"), file("main")];
+    const entries = [...keep, file("app/node_modules/new"), file(".cache/new"), file(".local/share/pnpm/store/temp")];
+    assert.deepEqual(await filterNoiseAdditions(base, entries, noRead), keep);
+  });
+
+  it("keeps cache additions on negated, unreadable or incomplete ignore rules", async () => {
+    const base = [file("src/.gitignore")];
+    const entries = [...base, file(".cache/new")];
+    for (const content of [null, "", "short", "x\0abcdef", "!build/\n"]) {
+      assert.deepEqual(await filterNoiseAdditions(base, entries, async () => ({ content })), entries);
+    }
+    assert.deepEqual(await filterNoiseAdditions(base, entries, async () => { throw new Error("read failed"); }), entries);
+    assert.deepEqual(await filterNoiseAdditions(base, entries, async () => ({ content: "output/\n" })), base);
+  });
+
   it("computeRepoDiff excludes noise paths when excludeNoise: true", async () => {
     const fakeCfs = {
       listRefs: async () => ({ refs: [] }),
       ls: async (_lin: string, opts: { at: string }) => ({
         commit: opts.at,
         entries: opts.at === "a".repeat(64)
-          ? [{ path: "src/app.ts", type: "file" as const, size: 1, mode: 0o644, hash: "h1" }]
+          ? []
           : [
               { path: "src/app.ts", type: "file" as const, size: 2, mode: 0o644, hash: "h2" },
               { path: "node_modules/x/index.js", type: "file" as const, size: 1, mode: 0o644, hash: "h3" },
@@ -112,7 +152,7 @@ describe("swarm-repos unit checks", () => {
       }),
     };
     const res = await computeRepoDiff(fakeCfs as never, "lin", { from: "a".repeat(64), to: "b".repeat(64), statOnly: true, excludeNoise: true });
-    assert.deepEqual(res.summary, { added: 0, modified: 1, deleted: 0, totalFiles: 1 });
+    assert.deepEqual(res.summary, { added: 1, modified: 0, deleted: 0, totalFiles: 1 });
     assert.deepEqual(res.files.map((f) => f.path), ["src/app.ts"]);
   });
 
@@ -561,7 +601,8 @@ export default {
     const swarmId = swmRes.json.id as string;
     const item0 = swmRes.json.items[0], item1 = swmRes.json.items[1], item2 = swmRes.json.items[2];
     assert.ok(item0.repoId && item0.repoId !== srcRepoId && item0.forkCommit && item0.headCommit !== item0.forkCommit);
-    assert.deepEqual(item0.diffStat, { added: 0, modified: 2, deleted: 0, totalFiles: 2 });
+    // The tracked edits make node_modules/x/i.js a possible move destination.
+    assert.deepEqual(item0.diffStat, { added: 1, modified: 2, deleted: 0, totalFiles: 3 });
     assert.equal(item2.repoId, undefined);
     assert.ok((await testOp("item-provenance", { swarmId, idx: 0 })).json.fork_tree);
 
@@ -571,7 +612,9 @@ export default {
     // REST defaults includeDiff:false; explicit includeDiff=true checks repo:read.
     assert.equal((await api("GET", `/v2/swarms/${swarmId}/items/0`)).json.diff, undefined);
     assert.equal((await api("GET", `/v2/swarms/${swarmId}/items/0?includeDiff=true`, undefined, noRepoReadKey)).status, 403);
-    assert.ok((await api("GET", `/v2/swarms/${swarmId}/items/0?includeDiff=true&diffMaxBytes=4096`, undefined, readWriteKey)).json.diff?.files?.length >= 1);
+    const diff = (await api("GET", `/v2/swarms/${swarmId}/items/0?includeDiff=true&diffMaxBytes=4096`, undefined, readWriteKey)).json.diff;
+    assert.deepEqual(diff.summary, item0.diffStat);
+    assert.ok(diff.files.some((file: { path: string }) => file.path === "node_modules/x/i.js"));
 
     // MCP task_item stays valid JSON <= 40 KB even with oversized diff + text.
     const mcpItem = await mcpCall("task_item", { taskId: `swarm:${swarmId}`, index: 0, includeDiff: true, diffMaxBytes: 32_768 });

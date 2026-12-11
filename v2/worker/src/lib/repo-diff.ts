@@ -5,7 +5,66 @@ import {
   normalizeRepoPath,
 } from "../camelfs.ts";
 import { ApiError } from "../types.ts";
-import { isNoisePath } from "./files-changed.ts";
+import { WORKSPACE_NOISE_DIRS } from "./files-changed.ts";
+
+const cacheDirs = [...WORKSPACE_NOISE_DIRS, ".git"].map((dir) => `/${dir}/`);
+
+// Use the outermost cache directory, including its prefix. A vendored root node_modules
+// protects everything inside it, but doesn't affect packages/app/node_modules.
+function cacheRoot(path: string): string | undefined {
+  const absolute = "/" + path;
+  let first = Infinity;
+  let root: string | undefined;
+  for (const dir of cacheDirs) {
+    const index = absolute.indexOf(dir);
+    if (index >= 0 && index < first) {
+      first = index;
+      root = absolute.slice(0, index + dir.length);
+    }
+  }
+  return root;
+}
+
+function isIgnoreFile(path: string): boolean {
+  return path === ".gitignore" || path.endsWith("/.gitignore");
+}
+
+// V2-L37. A move can leave a replacement at the same path, even with the same type.
+// Hide only additions in a complete, otherwise unchanged tree. Never resolve links.
+export async function filterNoiseAdditions(
+  base: CamelFsLsEntry[],
+  entries: CamelFsLsEntry[],
+  read: (path: string) => Promise<{ content: string | null }>,
+): Promise<CamelFsLsEntry[]> {
+  const current = new Map(entries.map((entry) => [entry.path, entry]));
+  const roots = new Set<string>();
+  const hashes = new Set<string>();
+  for (const file of base) {
+    const next = current.get(file.path);
+    if (!next || !file.hash || next.hash !== file.hash || next.type !== file.type ||
+        next.mode !== file.mode || next.size !== file.size) return entries;
+    current.delete(file.path);
+    const root = cacheRoot(file.path + "/");
+    if (root) roots.add(root);
+    if (file.type === "file") hashes.add(file.hash);
+  }
+
+  const hidden = new Set<string>();
+  for (const file of current.values()) {
+    if (isIgnoreFile(file.path) || file.type === "symlink") return entries;
+    const root = cacheRoot(file.path);
+    if (root && !roots.has(root) && file.type === "file" && file.hash && !hashes.has(file.hash)) hidden.add(file.path);
+  }
+  if (!hidden.size) return entries;
+  for (const file of base) {
+    if (!isIgnoreFile(file.path)) continue;
+    if (file.type !== "file") return entries;
+    const { content } = await read(file.path).catch(() => ({ content: null }));
+    if (content == null || content.includes("\0") || /^!/m.test(content) ||
+        utf8Encoder.encode(content).length !== file.size) return entries;
+  }
+  return entries.filter((file) => !hidden.has(file.path));
+}
 
 export const DIFF_DEFAULT_MAX_BYTES = 65_536;
 export const DIFF_MAX_BYTES_CAP = 524_288;
@@ -504,14 +563,18 @@ export async function computeRepoDiff(
     };
   }
 
-  const excludeNoise = Boolean(opts.excludeNoise);
   const fromMap = new Map<string, CamelFsLsEntry>();
   for (const ent of fromLs.entries) {
-    if (ent.type === "file" && (!excludeNoise || !isNoisePath(ent.path))) fromMap.set(ent.path, ent);
+    if (ent.type === "file") fromMap.set(ent.path, ent);
   }
   const toMap = new Map<string, CamelFsLsEntry>();
-  for (const ent of toLs.entries) {
-    if (ent.type === "file" && (!excludeNoise || !isNoisePath(ent.path))) toMap.set(ent.path, ent);
+  let entries = toLs.entries;
+  // A path-restricted listing cannot rule out a rename from outside the subtree.
+  if (opts.excludeNoise && !pathFilter) {
+    entries = await filterNoiseAdditions(fromLs.entries, entries, (path) => cfs.read(lineage, { at: fromCommit, path }));
+  }
+  for (const ent of entries) {
+    if (ent.type === "file") toMap.set(ent.path, ent);
   }
 
   const allPaths = Array.from(new Set([...fromMap.keys(), ...toMap.keys()])).sort((a, b) =>

@@ -1499,7 +1499,7 @@ export function driveSwarm(t: Agent): Promise<void> {
               finalHeadCommit = refRow.commit;
               if (refRow.tree === finalForkTree) finalDiffStat = { added: 0, modified: 0, deleted: 0, totalFiles: 0 };
               else {
-                const diffRes = await computeRepoDiff(cfs, finalLineage, { from: finalForkCommit, to: refRow.commit, defaultRef: finalBranch ?? refRow.name, statOnly: true, excludeNoise: true }).catch(() => null);
+                const diffRes = await computeRepoDiff(cfs, finalLineage, { from: finalForkCommit, to: refRow.commit, defaultRef: finalBranch ?? refRow.name, statOnly: true, excludeNoise: !res.skippedFiles?.length }).catch(() => null);
                 if (diffRes) finalDiffStat = diffRes.summary;
               }
             }
