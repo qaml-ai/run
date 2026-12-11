@@ -228,16 +228,18 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
 
 /** Clip complete Unicode characters to a UTF-8 byte budget, including the 96-byte index limit. */
 function clipUtf8(value: string | undefined, maxBytes: number): string {
-  let clipped = "";
+  if (!value) return "";
+  if (value.length * 3 <= maxBytes) return value;
   let bytes = 0;
-  for (const character of value ?? "") {
+  let end = 0;
+  for (const character of value) {
     const codePoint = character.codePointAt(0)!;
     const size = codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
     if (bytes + size > maxBytes) break;
     bytes += size;
-    clipped += character;
+    end += character.length;
   }
-  return clipped;
+  return end === value.length ? value : value.slice(0, end);
 }
 
 /** Bearer tokens, database URLs, URL credentials, `sk-` keys and email addresses. Shared with ops transcript reads. */
@@ -250,16 +252,18 @@ export function redactSecretText(msg: string): string {
 
 /** Redact before clipping so a truncated credential can never escape redaction. */
 export function sanitizeAnalyticsError(msg: string | undefined): string {
-  const redacted = redactSecretText(msg ?? "")
+  if (!msg) return "";
+  const redacted = redactSecretText(msg)
     .replace(/\bcr_live_[A-Za-z0-9_.-]+\b/g, "[redacted]")
     .replace(/[\u0000-\u001f\u007f]/g, " ");
-  let summary = "";
+  if (redacted.length <= 240) return redacted;
   let characters = 0;
+  let end = 0;
   for (const character of redacted) {
     if (characters++ === 240) break;
-    summary += character;
+    end += character.length;
   }
-  return summary;
+  return end === redacted.length ? redacted : redacted.slice(0, end);
 }
 
 function boolBlob(value: boolean | undefined): string {
