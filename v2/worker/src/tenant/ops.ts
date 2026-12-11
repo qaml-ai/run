@@ -377,7 +377,7 @@ export async function listOpsTenants(t: Tenant): Promise<OpsRegisteredTenant[]> 
 export async function getOpsRollup(t: Tenant, req: { lookbackDays: number; usageSinceDay: string; windows: OpsRollupWindow[] }): Promise<OpsRollupCapture | null> {
   const [first, ...rest] = req.windows;
   if (!first) throw new Error("getOpsRollup needs at least one window");
-  const snapshot = await t.getOpsSnapshot(req.lookbackDays, first);
+  const snapshot = await getOpsSnapshot(t, req.lookbackDays, { ...first, usageSinceDay: req.usageSinceDay });
   if (!snapshot) return null;
   const windows: Record<string, OpsWindowStats> = {
     [String(first.days)]: {
@@ -389,11 +389,14 @@ export async function getOpsRollup(t: Tenant, req: { lookbackDays: number; usage
     },
   };
   for (const w of rest) windows[String(w.days)] = opsWindowStats(t, w.currentFromMs, w.currentUntilMs, w.previousFromMs);
-  snapshot.usageDaily = snapshot.usageDaily.filter((row) => row.day >= req.usageSinceDay);
   return { snapshot, windows };
 }
 
-export async function getOpsSnapshot(t: Tenant, lookbackDays = 400, opts?: { currentFromMs?: number; currentUntilMs?: number; previousFromMs?: number }): Promise<TenantOpsSnapshot | null> {
+export async function getOpsSnapshot(
+  t: Tenant,
+  lookbackDays = 400,
+  opts?: { currentFromMs?: number; currentUntilMs?: number; previousFromMs?: number; usageSinceDay?: string },
+): Promise<TenantOpsSnapshot | null> {
   const profile = readProfileOrNull(t);
   if (!profile) return null;
   const now = Date.now();
@@ -407,33 +410,14 @@ export async function getOpsSnapshot(t: Tenant, lookbackDays = 400, opts?: { cur
   const activeLeaseAgentIds = activeRows.map((r) => r.agent_id);
   const activeSet = new Set(activeLeaseAgentIds);
 
-  const totalAgentsRow = t.ctx.storage.sql
-    .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM agents_index`)
-    .one();
   const configuredModelRows = t.ctx.storage.sql
     .exec<{ model: string; cnt: number }>(
       `SELECT model, COUNT(*) AS cnt FROM agents_index GROUP BY model ORDER BY cnt DESC`,
     )
     .toArray();
+  const totalAgents = configuredModelRows.reduce((sum, r) => sum + Number(r.cnt), 0);
 
   // Aggregate agent features across all live agents via features_json, definitions, and repo_id
-  const defFeatureMap = new Map<string, string[]>();
-  const defRows = t.ctx.storage.sql
-    .exec<{ slug: string; config_json: string }>(`SELECT slug, config_json FROM definitions`)
-    .toArray();
-  for (const def of defRows) {
-    try {
-      const parsed = JSON.parse(def.config_json) as {
-        builtins?: unknown;
-        mcpServers?: unknown;
-        tools?: unknown;
-        repoId?: string | null;
-      };
-      defFeatureMap.set(def.slug, extractAgentFeatureKeys(parsed));
-    } catch {
-      // Ignore malformed definition JSON
-    }
-  }
   const featureGroups = t.ctx.storage.sql
     .exec<{
       features_json: string | null;
@@ -446,6 +430,35 @@ export async function getOpsSnapshot(t: Tenant, lookbackDays = 400, opts?: { cur
          GROUP BY features_json, definition_slug, has_repo`,
     )
     .toArray();
+  const neededDefSlugs = [
+    ...new Set(
+      featureGroups
+        .filter((g) => !g.features_json && g.definition_slug)
+        .map((g) => g.definition_slug!),
+    ),
+  ];
+  const defFeatureMap = new Map<string, string[]>();
+  if (neededDefSlugs.length > 0) {
+    const defRows = t.ctx.storage.sql
+      .exec<{ slug: string; config_json: string }>(
+        `SELECT slug, config_json FROM definitions WHERE slug IN (SELECT value FROM json_each(?1))`,
+        JSON.stringify(neededDefSlugs),
+      )
+      .toArray();
+    for (const def of defRows) {
+      try {
+        const parsed = JSON.parse(def.config_json) as {
+          builtins?: unknown;
+          mcpServers?: unknown;
+          tools?: unknown;
+          repoId?: string | null;
+        };
+        defFeatureMap.set(def.slug, extractAgentFeatureKeys(parsed));
+      } catch {
+        // Ignore malformed definition JSON
+      }
+    }
+  }
   const featureCounts: Record<string, number> = {};
   for (const group of featureGroups) {
     const keys = new Set<string>();
@@ -487,6 +500,7 @@ export async function getOpsSnapshot(t: Tenant, lookbackDays = 400, opts?: { cur
 
   const clampedDays = Math.min(730, Math.max(1, Math.floor(lookbackDays)));
   const since = new Date(now - clampedDays * 86_400_000).toISOString().slice(0, 10);
+  const effectiveSince = opts?.usageSinceDay && opts.usageSinceDay > since ? opts.usageSinceDay : since;
   const usageRows = t.ctx.storage.sql
     .exec<{
       day: string;
@@ -498,7 +512,7 @@ export async function getOpsSnapshot(t: Tenant, lookbackDays = 400, opts?: { cur
       vm_ms: number;
       agent_ms: number;
       cost_usd: number;
-    }>(`SELECT day, model, runs_count, own_key_runs, input_tokens, output_tokens, vm_ms, agent_ms, cost_usd FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, since)
+    }>(`SELECT day, model, runs_count, own_key_runs, input_tokens, output_tokens, vm_ms, agent_ms, cost_usd FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, effectiveSince)
     .toArray();
 
   // Filter to funding/refund ledger rows so high-volume `usage` and reserve `grant` rows never crowd out topups/purchases/refunds
@@ -570,17 +584,22 @@ export async function getOpsSnapshot(t: Tenant, lookbackDays = 400, opts?: { cur
     .exec<{ kind: string; name: string }>(`SELECT kind, name FROM channels ORDER BY created_at DESC`)
     .toArray();
 
-  const apiKeyCount = Number(t.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM api_keys`).one().cnt ?? 0);
-  const defCount = Number(t.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM definitions`).one().cnt ?? 0);
-  const repoCount = Number(t.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM repos`).one().cnt ?? 0);
-  const webhookCount = Number(t.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM webhooks`).one().cnt ?? 0);
+  const counts = t.ctx.storage.sql
+    .exec<{ api_keys: number; definitions: number; repos: number; webhooks: number }>(
+      `SELECT
+         (SELECT COUNT(*) FROM api_keys) AS api_keys,
+         (SELECT COUNT(*) FROM definitions) AS definitions,
+         (SELECT COUNT(*) FROM repos) AS repos,
+         (SELECT COUNT(*) FROM webhooks) AS webhooks`,
+    )
+    .one();
 
   return {
     profile,
     starterCredit: readStarterCredit(t),
     busyAgents: activeLeaseAgentIds.length,
     activeLeaseAgentIds,
-    totalAgents: Number(totalAgentsRow.cnt ?? 0),
+    totalAgents,
     configuredModels: configuredModelRows.map((r) => ({ model: r.model, count: Number(r.cnt) })),
     featureCounts,
     earliestUsageAt,
@@ -630,10 +649,10 @@ export async function getOpsSnapshot(t: Tenant, lookbackDays = 400, opts?: { cur
     providers: providerRows.map((p) => p.provider),
     channels: channelRows.map((c) => ({ kind: c.kind, name: c.name })),
     counts: {
-      apiKeys: apiKeyCount,
-      definitions: defCount,
-      repos: repoCount,
-      webhooks: webhookCount,
+      apiKeys: Number(counts.api_keys ?? 0),
+      definitions: Number(counts.definitions ?? 0),
+      repos: Number(counts.repos ?? 0),
+      webhooks: Number(counts.webhooks ?? 0),
       channels: channelRows.length,
     },
   };
@@ -643,47 +662,37 @@ export async function getOpsSnapshot(t: Tenant, lookbackDays = 400, opts?: { cur
  * The ops figures that depend on a window: distinct agents that ran and end users (current and previous window),
  * and the top 50 agents by responses in the current window. `getOpsSnapshot` and `getOpsRollup` share it.
  */
-export function opsWindowStats(t: Tenant, currentFromMs: number, currentUntilMs: number, previousFromMs: number): OpsWindowStats {
+function opsWindowStats(t: Tenant, currentFromMs: number, currentUntilMs: number, previousFromMs: number): OpsWindowStats {
   const curFromDay = new Date(currentFromMs).toISOString().slice(0, 10);
   const curUntilDay = new Date(Math.max(currentFromMs, currentUntilMs - 1)).toISOString().slice(0, 10);
   const prevFromDay = new Date(previousFromMs).toISOString().slice(0, 10);
 
-  const agentsRanCurrent = Number(
-    t.ctx.storage.sql
-      .exec<{ cnt: number }>(
-        `SELECT COUNT(DISTINCT note) AS cnt FROM agent_usage_daily WHERE day >= ?1 AND day <= ?2`,
-        curFromDay,
-        curUntilDay,
-      )
-      .one().cnt ?? 0,
-  );
-  const agentsRanPrevious = Number(
-    t.ctx.storage.sql
-      .exec<{ cnt: number }>(
-        `SELECT COUNT(DISTINCT note) AS cnt FROM agent_usage_daily WHERE day >= ?1 AND day < ?2`,
-        prevFromDay,
-        curFromDay,
-      )
-      .one().cnt ?? 0,
-  );
-  const endUsersCurrent = Number(
-    t.ctx.storage.sql
-      .exec<{ cnt: number }>(
-        `SELECT COUNT(DISTINCT actor) AS cnt FROM agent_actors_daily WHERE day >= ?1 AND day <= ?2`,
-        curFromDay,
-        curUntilDay,
-      )
-      .one().cnt ?? 0,
-  );
-  const endUsersPrevious = Number(
-    t.ctx.storage.sql
-      .exec<{ cnt: number }>(
-        `SELECT COUNT(DISTINCT actor) AS cnt FROM agent_actors_daily WHERE day >= ?1 AND day < ?2`,
-        prevFromDay,
-        curFromDay,
-      )
-      .one().cnt ?? 0,
-  );
+  const agentCounts = t.ctx.storage.sql
+    .exec<{ cur: number; prev: number }>(
+      `SELECT COUNT(DISTINCT CASE WHEN day >= ?2 AND day <= ?3 THEN note END) AS cur,
+              COUNT(DISTINCT CASE WHEN day >= ?1 AND day < ?2 THEN note END) AS prev
+         FROM agent_usage_daily
+         WHERE (day >= ?1 AND day < ?2) OR (day >= ?2 AND day <= ?3)`,
+      prevFromDay,
+      curFromDay,
+      curUntilDay,
+    )
+    .one();
+  const actorCounts = t.ctx.storage.sql
+    .exec<{ cur: number; prev: number }>(
+      `SELECT COUNT(DISTINCT CASE WHEN day >= ?2 AND day <= ?3 THEN actor END) AS cur,
+              COUNT(DISTINCT CASE WHEN day >= ?1 AND day < ?2 THEN actor END) AS prev
+         FROM agent_actors_daily
+         WHERE (day >= ?1 AND day < ?2) OR (day >= ?2 AND day <= ?3)`,
+      prevFromDay,
+      curFromDay,
+      curUntilDay,
+    )
+    .one();
+  const agentsRanCurrent = Number(agentCounts.cur ?? 0);
+  const agentsRanPrevious = Number(agentCounts.prev ?? 0);
+  const endUsersCurrent = Number(actorCounts.cur ?? 0);
+  const endUsersPrevious = Number(actorCounts.prev ?? 0);
 
   const rawTopAgentUsage = t.ctx.storage.sql
     .exec<{
@@ -869,7 +878,6 @@ export function recordOpsAuditSync(t: Tenant, rows: Array<{ action: string; fiel
  * same `ops_audit` table as changes. `detail` names what was read (agent, run, page), never its content.
  */
 export async function recordOpsRead(t: Tenant, input: { action: string; field: string; detail: string; actor: string; reason: string }): Promise<{ at: number }> {
-  ensureSql(t);
   requireProfile(t);
   const at = Date.now();
   recordOpsAuditSync(t, [{ action: input.action, field: input.field, oldValue: null, newValue: input.detail.slice(0, 500) }],
@@ -895,7 +903,6 @@ export async function listOpsAudit(t: Tenant, limit = 50): Promise<OpsAuditEntry
  * answers what is due without claiming it (the alert destination is missing, so nothing will be sent).
  */
 export async function claimNewCustomerAlerts(t: Tenant, input: { signup: boolean; now?: number; dryRun?: boolean }): Promise<{ signup: boolean; firstApiRun: FirstApiRun | null }> {
-  ensureSql(t);
   const profile = neverInitialized(t) ? null : readProfileOrNull(t);
   // Internal billing is an operator account: never a new customer.
   if (!profile || profile.billingMode === "internal") return { signup: false, firstApiRun: null };

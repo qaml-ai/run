@@ -206,7 +206,7 @@ export function webhookEventsKey(events: readonly string[]): string {
   return JSON.stringify([...new Set(events.length ? events : ["*"])].sort());
 }
 
-export function webhookView(t: Tenant, r: WebhookViewRow): WebhookView {
+function webhookView(r: WebhookViewRow): WebhookView {
   return {
     id: r.id,
     url: r.url,
@@ -223,7 +223,7 @@ export async function listWebhooks(t: Tenant): Promise<WebhookView[]> {
   requireProfile(t);
   return t.ctx.storage.sql.exec<WebhookViewRow>(
     `SELECT ${webhookViewColumns} FROM webhooks ORDER BY created_at DESC`,
-  ).toArray().map(row => webhookView(t, row));
+  ).toArray().map(webhookView);
 }
 
 export async function updateWebhook(t: Tenant, webhookId: string, patch: WebhookPatch): Promise<WebhookView | null> {
@@ -260,7 +260,7 @@ export async function updateWebhook(t: Tenant, webhookId: string, patch: Webhook
   const row = sql.exec<WebhookViewRow>(
     `UPDATE webhooks SET ${updates.join(", ")} WHERE id = ? RETURNING ${webhookViewColumns}`, ...bindings, webhookId,
   ).one();
-  return webhookView(t, row);
+  return webhookView(row);
 }
 
 export async function recordWebhookDeliveries(t: Tenant, results: WebhookDeliveryResult[]): Promise<void> {
@@ -290,7 +290,7 @@ export async function recordWebhookDeliveries(t: Tenant, results: WebhookDeliver
   });
 }
 
-export function webhookTarget(t: Tenant, r: WebhookTargetRow, events: string[]): WebhookTargetRecord {
+function webhookTarget(r: WebhookTargetRow, events: string[]): WebhookTargetRecord {
   return {
     id: r.id,
     url: r.url,
@@ -315,7 +315,7 @@ export async function listEnabledWebhookTargets(t: Tenant): Promise<WebhookTarge
       console.warn({ message: "Webhook skipped: its events are not a list of event types", webhookId: r.id, tenantId: profile.id });
       continue;
     }
-    targets.push(webhookTarget(t, r, events));
+    targets.push(webhookTarget(r, events));
   }
   return targets;
 }
@@ -326,17 +326,14 @@ export async function getWebhookTarget(t: Tenant, webhookId: string): Promise<(W
   const row = t.ctx.storage.sql.exec<WebhookTargetRow & { enabled: number }>(
     `SELECT ${webhookTargetColumns}, enabled FROM webhooks WHERE id = ?`, webhookId,
   ).toArray()[0];
-  return row ? { ...webhookTarget(t, row, readWebhookEvents(row.events_json) ?? []), enabled: Boolean(row.enabled) } : null;
+  return row ? { ...webhookTarget(row, readWebhookEvents(row.events_json) ?? []), enabled: Boolean(row.enabled) } : null;
 }
 
 export async function deleteWebhook(t: Tenant, webhookId: string): Promise<boolean> {
   requireProfile(t);
-  const existing = t.ctx.storage.sql
-    .exec<{ id: string }>(`SELECT id FROM webhooks WHERE id = ?1 LIMIT 1`, webhookId)
-    .toArray();
-  if (existing.length === 0) return false;
-  t.ctx.storage.sql.exec(`DELETE FROM webhooks WHERE id = ?1`, webhookId);
-  return true;
+  return t.ctx.storage.sql
+    .exec<{ id: string }>(`DELETE FROM webhooks WHERE id = ?1 RETURNING id`, webhookId)
+    .toArray().length > 0;
 }
 
 export function serializeChannelMutation<T>(t: Tenant, operation: () => Promise<T>): Promise<T> {
@@ -430,10 +427,11 @@ export async function createChannel(t: Tenant, input: ChannelCreateInput): Promi
   if (input.agentId !== undefined && (!adapterRecord || typeof input.agentId !== "string" || !input.agentId || input.definition)) {
     throw new ApiError(400, "invalid_request", "An agent is for adapter channels, instead of a definition");
   }
-  t.ctx.storage.sql.exec(
+  const row = t.ctx.storage.sql.exec(
     `INSERT INTO channels (id, kind, name, definition_slug, agent_config_json, outbound_url, sealed_secret, webhook_settings_json, created_at,
          adapter, adapter_json, sealed_credentials, sealed_webhook_secret, status, status_reason, headers_sealed_by, agent_id)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)`,
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+       RETURNING *`,
     id,
     kind,
     name,
@@ -451,12 +449,11 @@ export async function createChannel(t: Tenant, input: ChannelCreateInput): Promi
     adapterRecord?.statusReason ?? null,
     configJsonSealState(agentConfigJson),
     input.agentId ?? null,
-  );
-  const row = readChannelRow(t, id);
-  return channelViewOf(row!);
+  ).one() as unknown as ChannelRow;
+  return channelViewOf(row);
 }
 
-export function readChannelRow(t: Tenant, channelId: string): ChannelRow | null {
+function readChannelRow(t: Tenant, channelId: string): ChannelRow | null {
   return (t.ctx.storage.sql.exec(`SELECT * FROM channels WHERE id = ?1 LIMIT 1`, channelId).toArray()[0] as unknown as ChannelRow | undefined) ?? null;
 }
 
@@ -531,11 +528,11 @@ export async function updateChannel(t: Tenant, channelId: string, patch: {
   const agentConfigJson = patch.agentConfig !== undefined
     ? await sealConfigJson(t.env, profile.id, JSON.stringify(patch.agentConfig))
     : null;
-  t.ctx.storage.sql.exec(
+  const updated = t.ctx.storage.sql.exec(
     `UPDATE channels SET name = ?2, definition_slug = ?3, agent_config_json = coalesce(?4, agent_config_json),
          adapter_json = coalesce(?5, adapter_json), sealed_credentials = coalesce(?6, sealed_credentials),
          status = coalesce(?7, status), status_reason = ?8, headers_sealed_by = coalesce(?9, headers_sealed_by)
-       WHERE id = ?1`,
+       WHERE id = ?1 RETURNING *`,
     channelId,
     patch.name?.trim() || row.name,
     patch.definition !== undefined ? patch.definition : row.definition_slug,
@@ -545,8 +542,7 @@ export async function updateChannel(t: Tenant, channelId: string, patch: {
     patch.adapterRecord?.status ?? null,
     patch.adapterRecord ? patch.adapterRecord.statusReason ?? null : row.status_reason,
     agentConfigJson === null ? null : configJsonSealState(agentConfigJson),
-  );
-  const updated = readChannelRow(t, channelId)!;
+  ).one() as unknown as ChannelRow;
   return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
 }
 
@@ -557,8 +553,7 @@ export async function replaceChannelSecret(t: Tenant, channelId: string, sealedS
   const row = readChannelRow(t, channelId);
   if (!row) return null;
   if (row.kind !== "http") throw new ApiError(400, "invalid_request", "secret can't be changed; create a new channel");
-  t.ctx.storage.sql.exec("UPDATE channels SET sealed_secret = ?2 WHERE id = ?1", channelId, sealedSecret);
-  const updated = readChannelRow(t, channelId)!;
+  const updated = t.ctx.storage.sql.exec("UPDATE channels SET sealed_secret = ?2 WHERE id = ?1 RETURNING *", channelId, sealedSecret).one() as unknown as ChannelRow;
   return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
 }
 
@@ -587,30 +582,31 @@ export async function setChannelAgent(t: Tenant, channelId: string, agentId: str
   const row = readChannelRow(t, channelId);
   if (!row) return null;
   if (!row.adapter) throw new ApiError(400, "invalid_request", "agent is for adapter channels; this is a legacy channel");
+  let updated: ChannelRow;
   if (agentId !== null) {
     if (typeof agentId !== "string" || !agentId) throw new ApiError(400, "invalid_request", "agent must be an agent id");
-    t.ctx.storage.sql.exec(
-      "UPDATE channels SET agent_id = ?2, definition_slug = NULL, agent_config_json = '{}', headers_sealed_by = ?3 WHERE id = ?1",
+    updated = t.ctx.storage.sql.exec(
+      "UPDATE channels SET agent_id = ?2, definition_slug = NULL, agent_config_json = '{}', headers_sealed_by = ?3 WHERE id = ?1 RETURNING *",
       channelId, agentId, configJsonSealState("{}"),
-    );
+    ).one() as unknown as ChannelRow;
   } else {
-    t.ctx.storage.sql.exec(
-      "UPDATE channels SET agent_id = NULL, definition_slug = ?2 WHERE id = ?1", channelId, definition ?? row.definition_slug,
-    );
+    updated = t.ctx.storage.sql.exec(
+      "UPDATE channels SET agent_id = NULL, definition_slug = ?2 WHERE id = ?1 RETURNING *", channelId, definition ?? row.definition_slug,
+    ).one() as unknown as ChannelRow;
   }
-  const updated = readChannelRow(t, channelId)!;
   return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
 }
 
 export async function deleteChannel(t: Tenant, channelId: string): Promise<boolean> {
   requireProfile(t);
-  const existing = t.ctx.storage.sql
-    .exec<{ id: string }>(`SELECT id FROM channels WHERE id = ?1 LIMIT 1`, channelId)
-    .toArray();
-  if (existing.length === 0) return false;
-  t.ctx.storage.sql.exec(`DELETE FROM channels WHERE id = ?1`, channelId);
-  t.ctx.storage.sql.exec(`DELETE FROM channel_deliveries WHERE channel_id = ?1`, channelId);
-  return true;
+  return t.ctx.storage.transactionSync(() => {
+    const deleted = t.ctx.storage.sql
+      .exec<{ id: string }>(`DELETE FROM channels WHERE id = ?1 RETURNING id`, channelId)
+      .toArray();
+    if (deleted.length === 0) return false;
+    t.ctx.storage.sql.exec(`DELETE FROM channel_deliveries WHERE channel_id = ?1`, channelId);
+    return true;
+  });
 }
 
 export async function claimChannelDelivery(t: Tenant, channelId: string, deliveryKey: string): Promise<boolean> {

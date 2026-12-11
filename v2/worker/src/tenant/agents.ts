@@ -30,12 +30,28 @@ export function pruneExpiredLeases(t: Tenant, now = Date.now()): void {
   t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE expires_at <= ?1`, now);
 }
 
-export function countBusyAgents(t: Tenant, now = Date.now()): number {
-  pruneExpiredLeases(t, now);
+export function countBusyAgentsUnprunedSync(t: Tenant): number {
   const rows = t.ctx.storage.sql
     .exec<{ cnt: number }>(`SELECT COUNT(DISTINCT agent_id) AS cnt FROM active_leases`)
     .toArray();
   return Number(rows[0]?.cnt ?? 0);
+}
+
+export function countBusyAgents(t: Tenant, now = Date.now()): number {
+  pruneExpiredLeases(t, now);
+  return countBusyAgentsUnprunedSync(t);
+}
+
+export function upsertActiveLeaseSync(t: Tenant, runId: string, agentId: string, now: number, expiresAt: number): void {
+  t.ctx.storage.sql.exec(
+    `INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(run_id) DO UPDATE SET expires_at = excluded.expires_at`,
+    runId,
+    agentId,
+    now,
+    expiresAt,
+  );
 }
 
 export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId: string, agentId: string, ttlMs = 600_000): { acquired: true; balanceUsd: number; active: number; limit: number } {
@@ -51,7 +67,7 @@ export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId:
     )
     .toArray();
 
-  const currentActive = countBusyAgents(t, now);
+  const currentActive = countBusyAgentsUnprunedSync(t);
   if (existingAgentLease.length === 0 && (currentActive >= limit || hasQueuedAdmissionRowsSync(t, now))) {
     throw new ApiError(
       429,
@@ -60,21 +76,12 @@ export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId:
     );
   }
 
-  const expiresAt = now + ttlMs;
-  t.ctx.storage.sql.exec(
-    `INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at)
-       VALUES (?1, ?2, ?3, ?4)
-       ON CONFLICT(run_id) DO UPDATE SET expires_at = excluded.expires_at`,
-    runId,
-    agentId,
-    now,
-    expiresAt,
-  );
+  upsertActiveLeaseSync(t, runId, agentId, now, now + ttlMs);
 
   return {
     acquired: true,
     balanceUsd,
-    active: countBusyAgents(t, now),
+    active: existingAgentLease.length > 0 ? currentActive : currentActive + 1,
     limit,
   };
 }
@@ -113,15 +120,7 @@ export async function renewSlot(t: Tenant, runId: string, agentId: string, ttlMs
   const tomb = t.ctx.storage.kv.get<number>(`slot_released:${runId}`);
   if (tomb !== undefined && tomb > now) return { expiresAt: now }; // released: a late renew must not resurrect it
   const expiresAt = now + Math.min(Math.max(ttlMs, 0), MAX_SLOT_RENEW_TTL_MS);
-  t.ctx.storage.sql.exec(
-    `INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at)
-       VALUES (?1, ?2, ?3, ?4)
-       ON CONFLICT(run_id) DO UPDATE SET expires_at = excluded.expires_at`,
-    runId,
-    agentId,
-    now,
-    expiresAt,
-  );
+  upsertActiveLeaseSync(t, runId, agentId, now, expiresAt);
   return { expiresAt };
 }
 
@@ -178,7 +177,8 @@ export async function releaseSlot(
  */
 export async function acquireBrowserSessionLease(t: Tenant, agentId: string, sessionId: string, ttlMs: number): Promise<{ ok: boolean; open: number; limit: number }> {
   ensureSql(t);
-  const limit = readProfileOrNull(t)?.browserSessionLimit ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT;
+  const profile = readProfileOrNull(t);
+  const limit = profile?.browserSessionLimit ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT;
   const now = Date.now();
   t.ctx.storage.sql.exec(`DELETE FROM browser_session_leases WHERE expires_at <= ?1`, now);
   const held = t.ctx.storage.sql
@@ -186,7 +186,7 @@ export async function acquireBrowserSessionLease(t: Tenant, agentId: string, ses
     .toArray().length > 0;
   const open = openBrowserSessionCount(t);
   if (!held && open >= limit) {
-    console.info(JSON.stringify({ event: "browser_session_limit", tenantId: readProfileOrNull(t)?.id, agentId, open, limit }));
+    console.info(JSON.stringify({ event: "browser_session_limit", tenantId: profile?.id, agentId, open, limit }));
     return { ok: false, open, limit };
   }
   t.ctx.storage.sql.exec(
@@ -194,7 +194,7 @@ export async function acquireBrowserSessionLease(t: Tenant, agentId: string, ses
        ON CONFLICT(agent_id, session_id) DO UPDATE SET expires_at = excluded.expires_at`,
     agentId, sessionId, now, now + Math.max(0, ttlMs),
   );
-  return { ok: true, open: openBrowserSessionCount(t), limit };
+  return { ok: true, open: held ? open : open + 1, limit };
 }
 
 export async function releaseBrowserSessionLease(t: Tenant, agentId: string, sessionId: string): Promise<void> {
@@ -209,7 +209,7 @@ export async function openBrowserSessions(t: Tenant): Promise<{ open: number; li
   return { open: openBrowserSessionCount(t), limit: readProfileOrNull(t)?.browserSessionLimit ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT };
 }
 
-export function openBrowserSessionCount(t: Tenant): number {
+function openBrowserSessionCount(t: Tenant): number {
   return Number(t.ctx.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM browser_session_leases`).one().n);
 }
 
@@ -295,10 +295,10 @@ export function normalizeDefinitionConfig(t: Tenant, config: AgentUpsertInput): 
 }
 
 export async function upsertDefinition(t: Tenant, slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
-  requireProfile(t);
+  const tenantId = requireProfile(t).id;
   const normalizedConfig = normalizeDefinitionConfig(t, config);
   // Stored with its header values sealed; the result carries them as given.
-  const stored = await sealConfigHeaders(t.env, requireProfile(t).id, normalizedConfig);
+  const stored = await sealConfigHeaders(t.env, tenantId, normalizedConfig);
   const now = Date.now();
   t.ctx.storage.sql.exec(
     `INSERT INTO definitions (slug, config_json, created_at, updated_at, headers_sealed_by)
@@ -310,7 +310,7 @@ export async function upsertDefinition(t: Tenant, slug: string, config: AgentUps
     now,
     headerSealState(stored),
   );
-  return { slug, config: await openConfigHeaders(t.env, requireProfile(t).id, stored), updatedAt: now };
+  return { slug, config: await openConfigHeaders(t.env, tenantId, stored), updatedAt: now };
 }
 
 /**
@@ -318,8 +318,7 @@ export async function upsertDefinition(t: Tenant, slug: string, config: AgentUps
  * AgentDO still on code from before sealing could not open one). A row from before sealing is sealed in place
  * first (lazy migration, V2-L16), unless a write changed it meanwhile.
  */
-export async function definitionForRpc(t: Tenant, row: { slug: string; config_json: string; updated_at: number }): Promise<AgentUpsertInput> {
-  const tenantId = requireProfile(t).id;
+async function definitionForRpc(t: Tenant, tenantId: string, row: { slug: string; config_json: string; updated_at: number }): Promise<AgentUpsertInput> {
   const config = JSON.parse(row.config_json) as AgentUpsertInput;
   if (needsHeaderSealing(t.env, config)) {
     const sealed = await sealConfigHeaders(t.env, tenantId, config);
@@ -336,9 +335,9 @@ export async function definitionForRpc(t: Tenant, row: { slug: string; config_js
 
 /** `PUT /v2/definitions/:slug` with `If-None-Match: *` (V2-L22): an existing slug is `412 definition_exists`. */
 export async function createDefinition(t: Tenant, slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
-  requireProfile(t);
+  const tenantId = requireProfile(t).id;
   const normalizedConfig = normalizeDefinitionConfig(t, config);
-  const stored = await sealConfigHeaders(t.env, requireProfile(t).id, normalizedConfig);
+  const stored = await sealConfigHeaders(t.env, tenantId, normalizedConfig);
   // The check and the insert run with no await between them, so two create-only PUTs for one slug get one 412.
   const existing = t.ctx.storage.sql.exec(`SELECT 1 FROM definitions WHERE slug = ?1 LIMIT 1`, slug).toArray();
   if (existing.length) throw new ApiError(412, "definition_exists", `Definition '${slug}' already exists`);
@@ -350,7 +349,7 @@ export async function createDefinition(t: Tenant, slug: string, config: AgentUps
     now,
     headerSealState(stored),
   );
-  return { slug, config: await openConfigHeaders(t.env, requireProfile(t).id, stored), updatedAt: now };
+  return { slug, config: await openConfigHeaders(t.env, tenantId, stored), updatedAt: now };
 }
 
 export async function getDefinition(t: Tenant, slug: string): Promise<{
@@ -359,7 +358,8 @@ export async function getDefinition(t: Tenant, slug: string): Promise<{
     createdAt: number;
     updatedAt: number;
   } | null> {
-  if (!readProfileOrNull(t)) return null;
+  const profile = readProfileOrNull(t);
+  if (!profile) return null;
   const row = t.ctx.storage.sql
     .exec<{ slug: string; config_json: string; created_at: number; updated_at: number }>(
       `SELECT slug, config_json, created_at, updated_at FROM definitions WHERE slug = ?1 LIMIT 1`,
@@ -369,7 +369,7 @@ export async function getDefinition(t: Tenant, slug: string): Promise<{
   if (!row) return null;
   return {
     slug: row.slug,
-    config: await definitionForRpc(t, row),
+    config: await definitionForRpc(t, profile.id, row),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -378,7 +378,7 @@ export async function getDefinition(t: Tenant, slug: string): Promise<{
 export async function listDefinitions(t: Tenant): Promise<
     Array<{ slug: string; config: AgentUpsertInput; createdAt: number; updatedAt: number }>
   > {
-  requireProfile(t);
+  const tenantId = requireProfile(t).id;
   const rows = t.ctx.storage.sql
     .exec<{ slug: string; config_json: string; created_at: number; updated_at: number }>(
       `SELECT slug, config_json, created_at, updated_at FROM definitions ORDER BY slug ASC`,
@@ -386,7 +386,7 @@ export async function listDefinitions(t: Tenant): Promise<
     .toArray();
   return Promise.all(rows.map(async (r) => ({
     slug: r.slug,
-    config: await definitionForRpc(t, r),
+    config: await definitionForRpc(t, tenantId, r),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   })));
@@ -394,12 +394,9 @@ export async function listDefinitions(t: Tenant): Promise<
 
 export async function deleteDefinition(t: Tenant, slug: string): Promise<boolean> {
   requireProfile(t);
-  const existing = t.ctx.storage.sql
-    .exec<{ slug: string }>(`SELECT slug FROM definitions WHERE slug = ?1 LIMIT 1`, slug)
-    .toArray();
-  if (existing.length === 0) return false;
-  t.ctx.storage.sql.exec(`DELETE FROM definitions WHERE slug = ?1`, slug);
-  return true;
+  return t.ctx.storage.sql
+    .exec<{ slug: string }>(`DELETE FROM definitions WHERE slug = ?1 RETURNING slug`, slug)
+    .toArray().length > 0;
 }
 
 export function resolveAgentSync(t: Tenant, profile: TenantProfile, idOrKey: string): AgentIndexEntry | null {
@@ -626,8 +623,9 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
 
     if (params.preacquireRunId) {
       if (params.allowQueue) {
-        slotAcquired = tryAcquireSlotFastPathSync(t, profile, params.preacquireRunId, agentId);
-        if (slotAcquired) activeBusyAgents = countBusyAgents(t);
+        const fast = tryAcquireSlotFastPathSync(t, profile, params.preacquireRunId, agentId);
+        slotAcquired = fast.acquired;
+        if (fast.acquired) activeBusyAgents = fast.active;
       } else {
         const slot = acquireSlotSync(t, profile, params.preacquireRunId, agentId);
         slotAcquired = true;
@@ -672,11 +670,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
   return {
     tenantId: profile.id,
     balanceUsd: profile.balanceUsd,
-    ...(typeof params.input.prompt === "string" ? { billing: {
-      balanceUsd: profile.balanceUsd, monthlyCapUsd: profile.monthlyCapUsd,
-      billingMode: profile.billingMode, hardMonthlyCap: profile.hardMonthlyCap,
-      starterCreditUsd: settings.starterCreditUsd, monthSpendUsd: t.getMonthSpendUsd(),
-    } } : {}),
+    ...(typeof params.input.prompt === "string" ? { billing: billingSnapshot(t, profile, settings.starterCreditUsd) } : {}),
     created: txResult.created,
     agentId: txResult.agentId,
     canReceiveAgentToken: allowAgentToken,
@@ -810,8 +804,9 @@ export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrep
   let activeBusyAgents: number | undefined;
   let runAdmitted = false;
   if (params.preacquireRunId && params.allowQueue) {
-    slotAcquired = tryAcquireSlotFastPathSync(t, profile, params.preacquireRunId, agentId);
-    if (slotAcquired) activeBusyAgents = countBusyAgents(t);
+    const fast = tryAcquireSlotFastPathSync(t, profile, params.preacquireRunId, agentId);
+    slotAcquired = fast.acquired;
+    if (fast.acquired) activeBusyAgents = fast.active;
     if (params.operation === "run") {
       try {
         (await ensureAbuseIdentity(t)).admitRun(params.preacquireRunId);
@@ -848,11 +843,7 @@ export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrep
     agentId,
     defaultModel: settings.defaultModel,
     balanceUsd: profile.balanceUsd,
-    ...(params.operation === "run" ? { billing: {
-      balanceUsd: profile.balanceUsd, monthlyCapUsd: profile.monthlyCapUsd,
-      billingMode: profile.billingMode, hardMonthlyCap: profile.hardMonthlyCap,
-      starterCreditUsd: settings.starterCreditUsd, monthSpendUsd: t.getMonthSpendUsd(),
-    } } : {}),
+    ...(params.operation === "run" ? { billing: billingSnapshot(t, profile, settings.starterCreditUsd) } : {}),
     slotAcquired,
     ...(activeBusyAgents !== undefined ? { activeBusyAgents } : {}),
     prefetchedProvider,
@@ -935,13 +926,24 @@ export async function updateAgentRepo(t: Tenant, agentId: string, repoId: string
   );
 }
 
+function billingSnapshot(t: Tenant, profile: TenantProfile, starterCreditUsd: number): PlatformBilling {
+  return {
+    balanceUsd: profile.balanceUsd,
+    monthlyCapUsd: profile.monthlyCapUsd,
+    billingMode: profile.billingMode,
+    hardMonthlyCap: profile.hardMonthlyCap,
+    starterCreditUsd,
+    monthSpendUsd: t.getMonthSpendUsd(),
+  };
+}
+
 /**
  * Each agent's latest run (V2-L14). A report needs a newer seq, or a time more than a minute newer: an agent
  * destroyed and recreated under the same id (a delete whose index step failed) starts its seq again.
  */
 function applyRunReportsSync(t: Tenant, agentId: string, reports: RunReport[], now = Date.now()): void {
   const sql = t.ctx.storage.sql;
-  const cutoff = now - 48 * 3_600_000;
+  let anyFailureInserted = false;
   for (const report of reports.slice().sort((a, b) => a.seq - b.seq)) {
     const { runId, status, at, seq } = report;
     const code = status === "failed" || status === "cancelled" ? report.errorCode?.slice(0, 64) ?? null : null;
@@ -952,19 +954,21 @@ function applyRunReportsSync(t: Tenant, agentId: string, reports: RunReport[], n
            SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM agents_index WHERE id = ?2)`,
         runId, agentId, at, code,
       );
-      if (inserted.rowsWritten) {
-        sql.exec(
-          `DELETE FROM agent_run_failures WHERE rowid IN (
-               SELECT rowid FROM agent_run_failures WHERE at < ? ORDER BY at LIMIT 500
-             )`, cutoff,
-        );
-      }
+      if (inserted.rowsWritten) anyFailureInserted = true;
     }
     sql.exec(
       `UPDATE agents_index SET last_run_id = ?1, last_run_status = ?2, last_run_at = ?3, last_run_error_code = ?4,
            last_run_provider_error = ?5, last_run_seq = ?6, updated_at = MAX(updated_at, ?3)
          WHERE id = ?7 AND (last_run_seq < ?6 OR ?3 > last_run_at + 60000)`,
       runId, status, at, code, provider, seq, agentId,
+    );
+  }
+  if (anyFailureInserted) {
+    sql.exec(
+      `DELETE FROM agent_run_failures WHERE rowid IN (
+           SELECT rowid FROM agent_run_failures WHERE at < ? ORDER BY at LIMIT 500
+         )`,
+      now - 48 * 3_600_000,
     );
   }
 }
