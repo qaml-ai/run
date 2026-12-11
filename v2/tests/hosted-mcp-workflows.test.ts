@@ -208,7 +208,7 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     while (Date.now() < deadline) {
       const v = await fn();
       if (v) return v as T;
-      await sleep(150);
+      await sleep(50);
     }
     throw new Error(`timed out waiting for ${what}`);
   }
@@ -230,8 +230,7 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.equal(m![2], createHmac("sha256", secret).update(`${m![1]}.${first.body}`).digest("hex"), "valid signature");
     return JSON.parse(first.body) as { type: string; data: Record<string, any> };
   };
-  const assertStillOnce = async (path: string) => {
-    await sleep(2_000);
+  const assertStillOnce = (path: string) => {
     assert.equal(hooks(path).length, 1, `${path} delivered exactly once`);
   };
 
@@ -425,7 +424,8 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.equal(env.type, "task.completed");
     assert.equal(env.data.taskId, taskId);
     assert.match(String(env.data.result.child), /child says hi/);
-    await assertStillOnce("/e2e");
+    await sleep(2_000);
+    assertStillOnce("/e2e");
     // A Hosted MCP caller has no camelRun agent to wake: the webhook (or polling) is its signal, and the host is not
     // charged a follow-up turn.
     const hostRuns = (await peek(hostId)).runs.filter((r) => r.idempotency_key?.startsWith("wfwake:"));
@@ -635,10 +635,11 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.equal(status.json.status, "stopped");
     // The idle workflow's webhook then hears it was cancelled: one event per outcome.
     await waitFor("task.cancelled after cancel_all", async () => hooks("/idle").length >= 2);
+    // All three paths have delivered. Watch for duplicates together for two seconds.
     await sleep(2_000);
     assert.deepEqual(hooks("/idle").map((r) => r.headers["x-camelrun-event"]), ["task.idle", "task.cancelled"]);
-    await assertStillOnce("/failed");
-    await assertStillOnce("/cancelled");
+    assertStillOnce("/failed");
+    assertStillOnce("/cancelled");
   });
 
   it("an OAuth grant with scope mcp creates the host and runs workflows, as upsert_agent and delegate_task", async () => {

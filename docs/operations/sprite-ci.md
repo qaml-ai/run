@@ -20,8 +20,23 @@ Actions is down or stalled, or when a reviewer asks for it. Agents run targeted 
   longest first, each onto the least-loaded shard. Before this, node's `--test-shard=i/N` took every Nth file. Times
   come from the shards themselves: `scripts/test-file-durations.mjs` is a node:test reporter that prints one line
   per file, and sprite-ci keeps each file's last 5 passing times in `~/.local/state/sprite-test/ci-durations.tsv`.
-  Files with no local time use `scripts/sprite-ci-durations.tsv` (the median over the 2026-12-04 runs before `fa9ed7fd5`), and new
+  Files with no local time use `scripts/ci/v2-durations.tsv`, and new
   files use the median file time. `scripts/sprite-ci --list` prints the plan.
+
+### Updating the shard weights
+
+GitHub CI and sprite-ci use `scripts/ci/plan-shards`. GitHub supplies all top-level v2 test files except
+`onboarding-*`, which have their own job. Only sprite-ci supplies local timing history. To preview GitHub's plan
+from the repo root (shard number, seconds, file count), run
+
+```sh
+printf '%s\n' v2/tests/*.test.ts | grep -v /onboarding- | scripts/ci/plan-shards 12 "$(mktemp -d)"
+```
+
+The TSV records path and median milliseconds from green CI runs 48861331546, 48859776055, 48857953990,
+48851376594 and 48851195484 on 2026-12-11. To refresh it, use `gh run view ID --log` and take the interval
+from each `▷ v2/tests/…` to the next in the same job, ending the last file at `ℹ duration_ms`.
+This includes startup and teardown because files run serially. A stale weight only affects balance.
 
 The rest of this page describes `scripts/sprite-ci.mjs`, an earlier tool that has since been removed.
 
