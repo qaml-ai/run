@@ -133,11 +133,19 @@ function sourceCookieValue(source: KeptSignupSource, clickId: string | undefined
 /** The console paths a signed-out visitor signs in or up on: the only pages Freebuff's tag is served on. */
 const FREEBUFF_TAG_PATHS = new Set(["/", "/sign-in", "/signup"]);
 
-function decodeSourceClickId(raw: string | undefined): string | undefined {
+function parseSourceCookie(
+  raw: string | undefined,
+  includeClickId = false,
+): { source: KeptSignupSource; clickId?: string } | undefined {
   if (!raw) return undefined;
   try {
-    const parsed = JSON.parse(decodeURIComponent(raw)) as { bfcid?: unknown } | null;
-    return freebuffClickId(parsed?.bfcid) ?? undefined;
+    const parsed = JSON.parse(decodeURIComponent(raw)) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const obj = parsed as { ref?: unknown; referrer?: unknown; from?: unknown; bfcid?: unknown };
+    return {
+      source: parseSignupSource({ ref: obj.ref, referrer: obj.referrer ?? obj.from }, false),
+      ...(includeClickId ? { clickId: freebuffClickId(obj.bfcid) ?? undefined } : {}),
+    };
   } catch {
     return undefined;
   }
@@ -154,7 +162,7 @@ async function sha256Base64Url(value: string): Promise<string> {
   return toBase64Url(new Uint8Array(digest));
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
+export function constantTimeEqual(a: string, b: string): boolean {
   const ba = encoder.encode(a);
   const bb = encoder.encode(b);
   const len = Math.max(ba.length, bb.length);
@@ -380,18 +388,6 @@ function parseSignupSource(input: { ref?: unknown; from?: unknown; referrer?: un
   };
 }
 
-function decodeSourceCookie(raw: string | undefined): KeptSignupSource | undefined {
-  if (!raw) return undefined;
-  try {
-    const parsed = JSON.parse(decodeURIComponent(raw)) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    const obj = parsed as { ref?: unknown; referrer?: unknown; from?: unknown };
-    return parseSignupSource({ ref: obj.ref, referrer: obj.referrer ?? obj.from }, false);
-  } catch {
-    return undefined;
-  }
-}
-
 function decodeNextCookie(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   try {
@@ -408,6 +404,10 @@ export function extractRawPathname(rawUrl: string): string | null {
   if (pathStart < 0) return "/";
   const queryOrHash = rawUrl.search(/[?#]/);
   return queryOrHash >= pathStart ? rawUrl.slice(pathStart, queryOrHash) : rawUrl.slice(pathStart);
+}
+
+function isUnsafePathSegment(seg: string): boolean {
+  return seg === "." || seg === ".." || seg.includes("/") || seg.includes("\\") || seg.includes("\0");
 }
 
 export function resolveSafeProxyTarget(
@@ -428,27 +428,10 @@ export function resolveSafeProxyTarget(
     } catch {
       return null;
     }
-    if (
-      decodedSeg === "." ||
-      decodedSeg === ".." ||
-      decodedSeg.includes("/") ||
-      decodedSeg.includes("\\") ||
-      decodedSeg.includes("\0")
-    ) {
-      return null;
-    }
+    if (isUnsafePathSegment(decodedSeg)) return null;
     if (decodedSeg.includes("%")) {
       try {
-        const twice = decodeURIComponent(decodedSeg);
-        if (
-          twice === "." ||
-          twice === ".." ||
-          twice.includes("/") ||
-          twice.includes("\\") ||
-          twice.includes("\0")
-        ) {
-          return null;
-        }
+        if (isUnsafePathSegment(decodeURIComponent(decodedSeg))) return null;
       } catch {
         // A validly single-encoded literal '%' (e.g. '%25ZZ' -> '%ZZ') is permitted.
       }
@@ -797,6 +780,44 @@ interface AdminAccountResult {
   previouslyVerifiedEmails?: string[];
 }
 
+async function buildOAuthStartCookies(opts: {
+  request: Request; env: ConsoleEnv; url: URL; provider: "github" | "google"; state: string;
+  stateCookieName: string; stateCookieValue: string; input: Record<string, unknown>;
+  link: { tenantId: string; accountId?: string } | null; linkCookies: string[]; teamInvite?: string;
+}): Promise<string[]> {
+  const { request, env, url, provider, state, stateCookieName, stateCookieValue, input, link, linkCookies, teamInvite } = opts;
+  const next = safeNextPath(typeof input.next === "string" ? input.next : undefined);
+  const source = parseSignupSource({ ref: input.ref, from: input.from }, browserRefusedMeasurement(request));
+  const cookies = [
+    ...linkCookies,
+    buildCookie(stateCookieName, stateCookieValue, url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
+    buildCookie(SOURCE_COOKIE, sourceCookieValue(source, freebuffSignupClickId(request, url, env, input.bfcid)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
+    buildCookie(SIGNUP_COOKIE, await sealOAuthSignup({
+      type: "oauth_signup", provider, state, ...(link ? { link } : {}), ...(teamInvite !== undefined ? { teamInvite } : {}),
+      inviteCode: typeof input.inviteCode === "string" ? input.inviteCode.slice(0, 512) : undefined,
+      exp: Date.now() + OAUTH_STATE_TTL_SECONDS * 1000,
+    }, env.CONSOLE_SESSION_SECRET!), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
+  ];
+  if (next) cookies.push(buildCookie(NEXT_COOKIE, encodeURIComponent(next), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"));
+  return cookies;
+}
+
+function clearOAuthCookies(url: URL, stateCookie: string): string[] {
+  return [
+    buildCookie(stateCookie, "", url, 0, "/console/auth"),
+    buildCookie(NEXT_COOKIE, "", url, 0, "/console/auth"),
+    buildCookie(SOURCE_COOKIE, "", url, 0, "/console/auth"),
+    buildCookie(SIGNUP_COOKIE, "", url, 0, "/console/auth"),
+  ];
+}
+
+function createPasswordSessionCookie(data: AdminAccountResult, secret: string, url: URL): Promise<string> {
+  return createConsoleSessionCookie({
+    accountId: data.accountId, tenantId: data.tenantId, apiKey: data.apiKey,
+    email: data.email, login: data.login ?? data.email, name: data.name, provider: "password",
+  }, secret, url);
+}
+
 const accountEmailHelpers = {
   readSignup, clearSignup,
   authContext, callV2AdminAccount, isSameOriginMutation, jsonError, readConsoleSessionFromRequest, safeNextPath, signedInHeaders,
@@ -892,35 +913,16 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     authorize.searchParams.set("state", state);
     authorize.searchParams.set("allow_signup", "true");
 
-    const next = safeNextPath(typeof input.next === "string" ? input.next : undefined);
-    const source = parseSignupSource(
-      { ref: input.ref, from: input.from },
-      browserRefusedMeasurement(request),
-    );
-    const cookiesToSet = [...linkCookies,
-      buildCookie(GITHUB_STATE_COOKIE, state, url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
-      buildCookie(SOURCE_COOKIE, sourceCookieValue(source, freebuffSignupClickId(request, url, env, input.bfcid)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
-    ];
-    cookiesToSet.push(buildCookie(SIGNUP_COOKIE, await sealOAuthSignup({
-      type: "oauth_signup", provider: "github", state, ...(link ? { link } : {}),
-      teamInvite: typeof input.teamInvite === "string" ? input.teamInvite.slice(0, 512) : undefined,
-      inviteCode: typeof input.inviteCode === "string" ? input.inviteCode.slice(0, 512) : undefined,
-      exp: Date.now() + OAUTH_STATE_TTL_SECONDS * 1000,
-    }, env.CONSOLE_SESSION_SECRET!), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"));
-    if (next) {
-      cookiesToSet.push(buildCookie(NEXT_COOKIE, encodeURIComponent(next), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"));
-    }
+    const cookiesToSet = await buildOAuthStartCookies({
+      request, env, url, provider: "github", state, stateCookieName: GITHUB_STATE_COOKIE, stateCookieValue: state,
+      input, link, linkCookies, teamInvite: typeof input.teamInvite === "string" ? input.teamInvite.slice(0, 512) : undefined,
+    });
     return oauthStartResponse(request, authorize.href, cookiesToSet);
   }
 
   // GitHub OAuth callback
   if (pathname === "/console/auth/callback" && request.method === "GET") {
-    const clear = [
-      buildCookie(GITHUB_STATE_COOKIE, "", url, 0, "/console/auth"),
-      buildCookie(NEXT_COOKIE, "", url, 0, "/console/auth"),
-      buildCookie(SOURCE_COOKIE, "", url, 0, "/console/auth"),
-      buildCookie(SIGNUP_COOKIE, "", url, 0, "/console/auth"),
-    ];
+    const clear = clearOAuthCookies(url, GITHUB_STATE_COOKIE);
     const { cookies: reqCookies, next, pending, signup, failInvite, refusedSignIn } = await oauthCallbackContext(request, env, "github");
     if (!hasAuthBackend || !env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) {
       return await failInvite("provider_error", clear) ?? failAuthRedirect("GitHub sign-in is not configured", clear);
@@ -929,8 +931,9 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const state = url.searchParams.get("state") ?? "";
     const code = url.searchParams.get("code") ?? "";
     const signupContext = signup?.state === state ? signup : null;
-    const signupSource = decodeSourceCookie(reqCookies[SOURCE_COOKIE]);
-    const freebuffClick = freebuffTagForHost(url, env) ? decodeSourceClickId(reqCookies[SOURCE_COOKIE]) : undefined;
+    const parsedSource = parseSourceCookie(reqCookies[SOURCE_COOKIE], Boolean(freebuffTagForHost(url, env)));
+    const signupSource = parsedSource?.source;
+    const freebuffClick = parsedSource?.clickId;
 
     if (!state || !expected || !constantTimeEqual(state, expected) || (signup?.teamInvite && !signupContext)) {
       return await failInvite("state_mismatch", []) ?? staleOAuthCallback(request, env, next);
@@ -1089,24 +1092,10 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         if (hint) authorize.searchParams.set("login_hint", hint);
       }
 
-      const next = safeNextPath(typeof input.next === "string" ? input.next : undefined);
-      const source = parseSignupSource(
-        { ref: input.ref, from: input.from },
-        browserRefusedMeasurement(request),
-      );
-      const cookiesToSet = [...linkCookies,
-        buildCookie(GOOGLE_STATE_COOKIE, `${state}.${nonce}.${verifier}`, url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
-        buildCookie(SOURCE_COOKIE, sourceCookieValue(source, freebuffSignupClickId(request, url, env, input.bfcid)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
-      ];
-      cookiesToSet.push(buildCookie(SIGNUP_COOKIE, await sealOAuthSignup({
-        type: "oauth_signup", provider: "google", state, ...(link ? { link } : {}),
-        teamInvite,
-        inviteCode: typeof input.inviteCode === "string" ? input.inviteCode.slice(0, 512) : undefined,
-        exp: Date.now() + OAUTH_STATE_TTL_SECONDS * 1000,
-      }, env.CONSOLE_SESSION_SECRET!), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"));
-      if (next) {
-        cookiesToSet.push(buildCookie(NEXT_COOKIE, encodeURIComponent(next), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"));
-      }
+      const cookiesToSet = await buildOAuthStartCookies({
+        request, env, url, provider: "google", state, stateCookieName: GOOGLE_STATE_COOKIE, stateCookieValue: `${state}.${nonce}.${verifier}`,
+        input, link, linkCookies, teamInvite,
+      });
       return oauthStartResponse(request, authorize.href, cookiesToSet);
     } catch (caught) {
       return failAuthRedirect(caught instanceof Error ? caught.message : "Google sign-in failed");
@@ -1115,12 +1104,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
 
   // Google (Gmail) OIDC callback
   if (pathname === "/console/auth/google/callback" && request.method === "GET") {
-    const clear = [
-      buildCookie(GOOGLE_STATE_COOKIE, "", url, 0, "/console/auth"),
-      buildCookie(NEXT_COOKIE, "", url, 0, "/console/auth"),
-      buildCookie(SOURCE_COOKIE, "", url, 0, "/console/auth"),
-      buildCookie(SIGNUP_COOKIE, "", url, 0, "/console/auth"),
-    ];
+    const clear = clearOAuthCookies(url, GOOGLE_STATE_COOKIE);
     const { cookies: reqCookies, next, pending, signup, failInvite, refusedSignIn } = await oauthCallbackContext(request, env, "google");
     if (!hasAuthBackend || !env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
       return await failInvite("provider_error", clear) ?? failAuthRedirect("Google sign-in is not configured", clear);
@@ -1129,8 +1113,9 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const state = url.searchParams.get("state") ?? "";
     const code = url.searchParams.get("code") ?? "";
     const signupContext = signup?.state === state ? signup : null;
-    const signupSource = decodeSourceCookie(reqCookies[SOURCE_COOKIE]);
-    const freebuffClick = freebuffTagForHost(url, env) ? decodeSourceClickId(reqCookies[SOURCE_COOKIE]) : undefined;
+    const parsedSource = parseSourceCookie(reqCookies[SOURCE_COOKIE], Boolean(freebuffTagForHost(url, env)));
+    const signupSource = parsedSource?.source;
+    const freebuffClick = parsedSource?.clickId;
 
     if (!state || !expected || !nonce || !verifier || !constantTimeEqual(state, expected) || (signup?.teamInvite && !signupContext)) {
       return await failInvite("state_mismatch", []) ?? staleOAuthCallback(request, env, next);
@@ -1264,19 +1249,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     }
     const next = signInDestination(acct.data, body?.teamInvite, typeof body?.next === "string" ? safeNextPath(body.next) : undefined,
       await openPendingAuthorize(parseCookies(request.headers.get("cookie")), env.CONSOLE_SESSION_SECRET!));
-    const sessionCookie = await createConsoleSessionCookie(
-      {
-        accountId: acct.data.accountId,
-        tenantId: acct.data.tenantId,
-        apiKey: acct.data.apiKey,
-        email: acct.data.email,
-        login: acct.data.login ?? acct.data.email,
-        name: acct.data.name,
-        provider: "password",
-      },
-      env.CONSOLE_SESSION_SECRET!,
-      url,
-    );
+    const sessionCookie = await createPasswordSessionCookie(acct.data, env.CONSOLE_SESSION_SECRET!, url);
     return Response.json(
       { ok: true, tenant: acct.data.tenantId, ...(next ? { next } : {}) },
       {
@@ -1340,19 +1313,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     }
     const next = signInDestination(acct.data, body?.teamInvite, typeof body?.next === "string" ? safeNextPath(body.next) : undefined,
       await openPendingAuthorize(parseCookies(request.headers.get("cookie")), env.CONSOLE_SESSION_SECRET!));
-    const sessionCookie = await createConsoleSessionCookie(
-      {
-        accountId: acct.data.accountId,
-        tenantId: acct.data.tenantId,
-        apiKey: acct.data.apiKey,
-        email: acct.data.email,
-        login: acct.data.login ?? acct.data.email,
-        name: acct.data.name,
-        provider: "password",
-      },
-      env.CONSOLE_SESSION_SECRET!,
-      url,
-    );
+    const sessionCookie = await createPasswordSessionCookie(acct.data, env.CONSOLE_SESSION_SECRET!, url);
     const headers = signedInHeaders(sessionCookie, url);
     headers.append("Set-Cookie", acct.data.signupAccountId
       ? await signupCookieHeader(url, acct.data.signupAccountId, env.CONSOLE_SESSION_SECRET!)
@@ -1392,7 +1353,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         ? pathname.slice("/console".length)
         : rawTargetPath;
     const rawTargetUrl = resolveSafeProxyTarget(rawTargetPath, "/v2", search, url.origin);
-    const targetUrl = resolveSafeProxyTarget(targetPath, "/v2", search, url.origin);
+    const targetUrl = targetPath === rawTargetPath ? rawTargetUrl : resolveSafeProxyTarget(targetPath, "/v2", search, url.origin);
     if (!rawTargetUrl || !targetUrl) {
       return jsonError(400, "invalid_path", "Invalid request path");
     }
@@ -1400,9 +1361,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     if (loaded instanceof Response) return loaded;
     let { session, cookie } = loaded;
     const canReland = !!session?.accountId && !cookie;
-    let bearerToken: string | null = null;
-    const rawCookie = parseCookies(request.headers.get("cookie"))[COOKIE_NAME];
-    if (session) bearerToken = session.apiKey;
+    let bearerToken: string | null = session?.apiKey ?? null;
     if (!bearerToken) {
       const authHeader = request.headers.get("authorization");
       const match = authHeader?.match(/^Bearer\s+(.+)$/i);
@@ -1410,7 +1369,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     }
     if (!bearerToken) {
       const headers = new Headers({ "Cache-Control": "no-store" });
-      if (rawCookie) {
+      if (parseCookies(request.headers.get("cookie"))[COOKIE_NAME]) {
         for (const c of clearSessionCookies(url)) headers.append("Set-Cookie", c);
       }
       return Response.json({ error: { code: "unauthorized", message: "Not signed in" } }, { status: 401, headers });
@@ -1496,7 +1455,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
   const emailPage = isAccountEmailPage(pathname);
   if (looksLikeAsset && !emailPage) {
     const rawAssetTarget = resolveSafeProxyTarget(rawSubPath, "", "", url.origin);
-    const assetTarget = resolveSafeProxyTarget(subPath, "", "", url.origin);
+    const assetTarget = subPath === rawSubPath ? rawAssetTarget : resolveSafeProxyTarget(subPath, "", "", url.origin);
     if (!rawAssetTarget || !assetTarget) {
       return jsonError(400, "invalid_path", "Invalid request path");
     }
