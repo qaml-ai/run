@@ -48,7 +48,7 @@ function hasText(message: Turn): boolean {
 
 export const EMPTY_STOP_ERROR = "The model stopped without producing an answer or a tool call.";
 
-/** V2-L29. pi-durable runs tools only on toolUse with calls. Every other successful stop becomes an answer.
+/** V2-L31. pi-durable runs tools only on toolUse with calls. Every other successful stop becomes an answer.
  * Never execute a possibly truncated call or mistake progress text alongside it for the final answer. */
 export function invalidTurn(message: Turn, toolAnswer?: string): string | undefined {
   const calls = message.content.some((part) => part.type === "toolCall");
@@ -59,7 +59,7 @@ export function invalidTurn(message: Turn, toolAnswer?: string): string | undefi
   if (!hasText(message) && toolAnswer === undefined) return EMPTY_STOP_ERROR;
 }
 
-/** V2-L31/32. Walk the current submission backwards, one successful tool round at a time.
+/** V2-L33/34. Walk the current submission backwards, one successful tool round at a time.
  * Keep only the current round’s tool IDs while paging through a long transcript. */
 export class ToolAnswerScan {
   private readonly results = new Set<string>();

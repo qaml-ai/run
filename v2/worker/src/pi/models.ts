@@ -391,7 +391,7 @@ export interface PendingCost {
   generationId: string | null;
   /** A second lookup only when both the image attempt and its retry omitted cost. */
   retry?: PendingCost;
-  /** Spend checks only. Never pass this amount to settlement. */
+  /** Spend checks and informational BYOK usage only. Never bill this amount. */
   estimateUsd?: number;
 }
 
@@ -410,7 +410,7 @@ export interface ResponseCost {
   unknown?: true;
 }
 
-// MONEY: V2-L31. Capture the two receipts before merging token counts. The engine
+// MONEY: V2-L33. Capture the two receipts before merging token counts. The engine
 // receives one terminal message, even when both generations need a lookup.
 type RetriedUsage = Usage & { imageRetryCost?: ResponseCost };
 
@@ -440,7 +440,7 @@ export function responseCost(rawModel: string, message: AssistantMessage): Respo
     return { costUsd: Number(reported.total.toFixed(8)), costSource: "openrouter" };
   }
   const status = modelPriceStatus(rawModel);
-  // MONEY: V2-L30, never settle a paid OpenRouter generation at the catalog or live table rate.
+  // MONEY: V2-L32, never settle a paid OpenRouter generation at the catalog or live table rate.
   if (message.provider === "openrouter") {
     if (status === "free") return { costUsd: 0 };
     // A pre-generation rejection (e.g. authentication) must not create an unresolvable debt.
@@ -462,6 +462,15 @@ export function responseCostUsd(rawModel: string, message: AssistantMessage): nu
   return responseCost(rawModel, message).costUsd;
 }
 
+// MONEY: V2-L36. A tenant key has no platform generation lookup. Show the listed price for
+// missing receipts, never the conservative spend ceiling used for unpriced routers.
+export function byokUsageCost(model: string, usage: Pick<MeteredResponse, "costUsd" | "costSource" | "costPending">) {
+  const pending = usage.costPending;
+  if (!pending || modelPriceStatus(model) !== "priced") return { costUsd: usage.costUsd, costSource: usage.costSource };
+  const estimate = (pending.estimateUsd ?? 0) + (pending.retry?.estimateUsd ?? 0);
+  return { costUsd: Number((usage.costUsd + estimate).toFixed(8)), costSource: "estimate" as const };
+}
+
 /**
  * A platform-billed response whose cost is not known yet (pending) or at all (unknown): owe it to TenantDO, which
  * reads the exact cost from OpenRouter and settles it, or marks it unresolved, alerts and pauses the model.
@@ -474,7 +483,7 @@ export async function owePendingModelCost(
   await tenantStub(env, tenantId).owePendingCost(input);
 }
 
-/** MONEY: V2-L32. Separate from usage.costUsd because these charges have their own settlement IDs. */
+/** MONEY: V2-L34. Separate from usage.costUsd because these charges have their own settlement IDs. */
 export interface GenerationSpend {
   estimates: Record<string, number>;
   confirmedUsd: number;
@@ -1180,7 +1189,7 @@ function failedResponseFieldNames(event: unknown): string[] {
     .slice(0, 40);
 }
 
-// MONEY: V2-L30, pi-ai 1.7 throws on response.failed before its Responses usage parser runs.
+// MONEY: V2-L32, pi-ai 1.7 throws on response.failed before its Responses usage parser runs.
 // Match that parser: cached input and reasoning are subsets of input and output respectively.
 function restoreFailedUsage(message: AssistantMessage, event: unknown, model: Model<Api>): void {
   const response = (event as { response?: { usage?: {
@@ -2247,7 +2256,7 @@ export interface MeteredResponse {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens?: number;
-  /** Platform-credit USD for this response known now (responseCost); the caller bills 0 for BYOK. */
+  /** Known platform cost or informational BYOK cost. The caller bills 0 for BYOK. */
   costUsd: number;
   costSource?: CostSource;
   /** Read from OpenRouter afterwards: the caller owes it with owePendingModelCost (platform credits only). */
@@ -2286,12 +2295,12 @@ function addUsage(a: Usage, b: Usage): Usage {
   };
 }
 
-function meteredResponse(ref: { provider: string; modelId: string }, message: AssistantMessage): MeteredResponse {
+function meteredResponse(model: string, message: AssistantMessage, byok: boolean): MeteredResponse {
   const uncachedInput = message.usage?.input ?? 0;
   const cacheReadTokens = message.usage?.cacheRead ?? 0;
   const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
-  const cost = responseCost(`${ref.provider}/${ref.modelId}`, message);
-  return {
+  const cost = responseCost(model, message);
+  const usage: MeteredResponse = {
     inputTokens: uncachedInput + cacheReadTokens + cacheWriteTokens,
     outputTokens: message.usage?.output ?? 0,
     cacheReadTokens,
@@ -2301,6 +2310,7 @@ function meteredResponse(ref: { provider: string; modelId: string }, message: As
     ...(cost.unknown ? { costUnknown: true as const } : {}),
     message,
   };
+  return byok ? { ...usage, ...byokUsageCost(model, usage) } : usage;
 }
 
 /** Whether a failed response carries usage the provider will bill. */
@@ -2415,17 +2425,18 @@ export async function* streamPiModel(
   }
 
   finalMessage ??= await eventStream.result();
+  const usage = () => meteredResponse(`${ref.provider}/${ref.modelId}`, finalMessage, req.billingMode === "byok");
   if (finalMessage.stopReason === "error" || finalMessage.stopReason === "aborted") {
-    // MONEY: a dropped stream may have a generation id but no usage chunk (#1441, V2-L30).
+    // MONEY: a dropped stream may have a generation id but no usage chunk (#1441, V2-L32).
     if (hasReportedUsage(finalMessage) || (finalMessage.provider === "openrouter" && finalMessage.responseId)) {
-      yield { type: "metered", ...meteredResponse(ref, finalMessage) };
+      yield { type: "metered", ...usage() };
     }
     throwStreamFailure(finalMessage);
   }
 
   // Stateless calls have no onYield hook. Charge the failed turn and never return earlier tool progress.
   if (isEmptyAtOutputLimit(finalMessage)) {
-    yield { type: "metered", ...meteredResponse(ref, finalMessage) };
+    yield { type: "metered", ...usage() };
     throw modelApiError("The model reached its output token limit without producing an answer or a tool call.");
   }
   // A toolcall_end can precede a length or error finish. Release only the validated terminal calls.
@@ -2434,5 +2445,5 @@ export async function* streamPiModel(
     const args = part.arguments ?? {};
     yield { type: "tool_call", id: part.id, name: part.name, argumentsJson: JSON.stringify(args), args };
   }
-  yield { type: "done", stopReason: finalMessage.stopReason, ...meteredResponse(ref, finalMessage) };
+  yield { type: "done", stopReason: finalMessage.stopReason, ...usage() };
 }

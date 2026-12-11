@@ -246,7 +246,7 @@ export function createCamelRunOutcomeGraderExtension(options: OutcomeGraderOptio
               continue;
             }
             context.abortSignal?.throwIfAborted();
-            // MONEY: V2-L33. The agent owns index 0 on this task. Keep each grader key stable on replay.
+            // MONEY: V2-L35. The agent owns index 0 on this task. Keep each grader key stable on replay.
             await options.onResponse(message, api, attempt + 1);
             const u = message.usage;
             if (u) usage = { input: usage.input + u.input, output: usage.output + u.output, cacheRead: usage.cacheRead + u.cacheRead, cacheWrite: usage.cacheWrite + u.cacheWrite };

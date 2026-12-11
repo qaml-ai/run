@@ -869,7 +869,7 @@ async function runAndSettleDreamModelCall(
     }
   } catch (err) {
     if (!completion) throw err;
-    // MONEY: V2-L31. Commit the failed status and the debt together. Never checkpoint
+    // MONEY: V2-L33. Commit the failed status and the debt together. Never checkpoint
     // the failed response as a billed chunk that could be resumed and written to memory.
     const failure = completion.message.errorMessage === EMPTY_STOP_ERROR
       ? new ApiError(502, "dream_empty", "The model answered an empty consolidation. Nothing was written.")

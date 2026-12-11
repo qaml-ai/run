@@ -230,7 +230,7 @@ export async function resolvePendingCosts(t: Tenant, refs?: string[]): Promise<n
   return nextDue === null ? null : Math.max(nextDue, now + 1_000);
 }
 
-/** MONEY: V2-L32. A running agent can request the same idempotent settlement as the alarm.
+/** MONEY: V2-L34. A running agent can request the same idempotent settlement as the alarm.
  * Read the ledger too, since the alarm may already have settled a previous step. */
 export async function runGenerationCosts(t: Tenant, refs: string[]): Promise<Record<string, number>> {
   await resolvePendingCosts(t, refs);

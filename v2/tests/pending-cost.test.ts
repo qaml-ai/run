@@ -295,6 +295,29 @@ test("OpenRouter calls bill reported cost with costSource recorded and generatio
   assert.equal(Number((Math.abs(row.amountUsd) - calculateAgentTimeCostUsd(quiet.usage.agentMs ?? 0)).toFixed(8)), 1.18);
 });
 
+test("stateless OpenRouter BYOK reports prices and receipts without debiting tokens or looking up generations", async (t) => {
+  const { call, tenant, origin } = await start();
+  const { apiKey } = await tenant("byok-pricing");
+  const camel = new CamelRun({ baseUrl: origin, apiKey });
+  t.after(() => camel.close());
+  await camel.providers.set("openrouter", { apiKey: "mock-tenant-key" });
+  const before = { ...lookups };
+  for (const [model, input, cost, source] of [
+    ["meta/muse-ember", "case:no-cost-estimate", 0.60, "estimate"],
+    ["meta/muse-ember", "case:reported-cost", 0.59, "openrouter"],
+    ["openrouter/auto", "case:no-cost-estimate", 0, undefined],
+  ] as const) {
+    const res = await call("/v2/runs", { method: "POST", bearer: apiKey, body: JSON.stringify({ model: `openrouter/${model}`, input }) });
+    assert.equal(res.status, 200, await res.clone().text());
+    const { usage } = await res.json() as { usage: { byok: boolean; costUsd: number; costSource?: string } };
+    assert.equal(usage.byok, true);
+    assert.equal(usage.costUsd, cost);
+    assert.equal(usage.costSource, source);
+  }
+  assert.equal((await camel.billing.get()).balanceUsd, 5);
+  assert.deepEqual(lookups, before);
+});
+
 test("pending costs: read from OpenRouter afterwards, settled once, or unresolved and paused until an operator acts", async () => {
   const { call, tenant } = await start();
   type Pending = { refId: string; model: string; generationId: string | null; unresolvedAt: number | null };

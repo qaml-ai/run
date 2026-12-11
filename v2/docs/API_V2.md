@@ -471,8 +471,9 @@ Any `openrouter/<id>` model can be named (`GET /v2/models` lists `cost: null`, `
 "openrouter"`), using `/api/v1/generation` when the response omits cost. In that case the run's initial cost excludes
 the pending charge. It settles separately on the ledger. Spend limits count that charge during the run,
 using a token estimate until the provider confirms the amount. Only the confirmed amount is billed.
-With no known price the run fails with `400 model_price_unknown`.
-BYOK runs are unaffected.
+With no known price a platform-credit run fails with `400 model_price_unknown`.
+On a tenant key (BYOK), usage shows the reported cost or, when absent, the listed token price
+if available (`costSource: "estimate"`). The platform skips generation lookup and charges no model tokens.
 While an earlier call's cost on such a model could not be read from OpenRouter, a platform-credit run on it (started,
 queued or scheduled) fails with `model_cost_unresolved` before any provider call, as `POST /v2/runs` does; runs on the
 tenant's own key go ahead. A run keeps the payer it started with: a run that waited for an answer or recovered after a
