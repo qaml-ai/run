@@ -129,9 +129,9 @@ type ContainerOptions struct {
 }
 
 type agentFence struct {
-	opMu     sync.RWMutex // Destroy takes Lock(); EnsureWorkspace, Exec, ReadFile, WriteFile, ListDir take RLock()
-	ensureMu sync.Mutex   // serializes EnsureWorkspace + host workspace init (always under opMu.RLock())
-	execMu   sync.Mutex   // serializes keyed ExecID claims/executions (always under opMu.RLock(), never nested with ensureMu)
+	opMu     sync.RWMutex  // Destroy takes Lock(); EnsureWorkspace, Exec, ReadFile, WriteFile, ListDir take RLock()
+	ensureMu sync.Mutex    // serializes EnsureWorkspace + host workspace init (always under opMu.RLock())
+	execGate chan struct{} // serializes keyed ExecID claims/executions (always under opMu.RLock(), never nested with ensureMu)
 }
 
 // ContainerDriver implements Driver against a local or remote Docker/Moby Engine API
@@ -166,6 +166,7 @@ type ContainerDriver struct {
 	baseURL        string
 	client         *http.Client
 	user           string
+	chownWorkspace func(string, int, int) error
 	chownUID       int
 	chownGID       int
 	controlTimeout time.Duration
@@ -320,6 +321,7 @@ func NewContainerDriver(opts ContainerOptions) (*ContainerDriver, error) {
 		baseURL:         baseURL,
 		client:          &http.Client{Transport: transport},
 		user:            user,
+		chownWorkspace:  os.Chown,
 		chownUID:        chownUID,
 		chownGID:        chownGID,
 		controlTimeout:  ctrlTimeout,
@@ -392,7 +394,7 @@ func (d *ContainerDriver) getFence(slug string) *agentFence {
 	}
 	f, ok := d.fences[slug]
 	if !ok {
-		f = &agentFence{}
+		f = &agentFence{execGate: make(chan struct{}, 1)}
 		d.fences[slug] = f
 	}
 	return f
@@ -788,12 +790,12 @@ func isManagedContainer(insp containerInspectResponse, agentID string) bool {
 	return insp.Config.Labels["camelrun.managed"] == "true" && insp.Config.Labels["camelrun.agent"] == agentID
 }
 
-func (d *ContainerDriver) daemonDefaultRuntime(ctx context.Context) string {
+func (d *ContainerDriver) daemonDefaultRuntime(ctx context.Context) (string, error) {
 	d.defaultRuntimeMu.Lock()
 	cached := d.defaultRuntime
 	d.defaultRuntimeMu.Unlock()
 	if cached != "" {
-		return cached
+		return cached, nil
 	}
 	var info struct {
 		DefaultRuntime string `json:"DefaultRuntime"`
@@ -804,7 +806,10 @@ func (d *ContainerDriver) daemonDefaultRuntime(ctx context.Context) string {
 		rt = strings.TrimSpace(info.DefaultRuntime)
 	}
 	if rt == "" {
-		rt = "runc"
+		if err != nil {
+			return "", err
+		}
+		return "", fmt.Errorf("cannot determine Docker default runtime (HTTP %d)", status)
 	}
 	d.defaultRuntimeMu.Lock()
 	if d.defaultRuntime == "" {
@@ -813,7 +818,7 @@ func (d *ContainerDriver) daemonDefaultRuntime(ctx context.Context) string {
 		rt = d.defaultRuntime
 	}
 	d.defaultRuntimeMu.Unlock()
-	return rt
+	return rt, nil
 }
 
 func workspacePathsEqual(a, b string) bool {
@@ -867,7 +872,21 @@ func hasNoNewPrivileges(opts []string) bool {
 	return false
 }
 
-func (d *ContainerDriver) verifyContainerConfig(ctx context.Context, insp containerInspectResponse, wsDir string) string {
+// A failed /info request is not evidence of configuration drift.
+// Never delete a running container on an indeterminate runtime check.
+func (d *ContainerDriver) verifyContainerConfig(ctx context.Context, insp containerInspectResponse, wsDir string) (string, error) {
+	runtime := d.Runtime
+	if runtime == "" && insp.HostConfig.Runtime != "" {
+		var err error
+		runtime, err = d.daemonDefaultRuntime(ctx)
+		if err != nil {
+			return "", err
+		}
+	}
+	return d.containerMismatch(insp, wsDir, runtime), nil
+}
+
+func (d *ContainerDriver) containerMismatch(insp containerInspectResponse, wsDir, runtime string) string {
 	if strings.TrimSpace(insp.ID) == "" {
 		return "missing container ID"
 	}
@@ -928,12 +947,8 @@ func (d *ContainerDriver) verifyContainerConfig(ctx context.Context, insp contai
 		return fmt.Sprintf("network mismatch (mode=%q disabled=%v, want mode=%q disabled=%v)",
 			insp.HostConfig.NetworkMode, insp.Config.NetworkDisabled, d.Network, wantDisabled)
 	}
-	if d.Runtime != "" {
-		if insp.HostConfig.Runtime != d.Runtime {
-			return fmt.Sprintf("runtime mismatch (%q != %q)", insp.HostConfig.Runtime, d.Runtime)
-		}
-	} else if insp.HostConfig.Runtime != "" && insp.HostConfig.Runtime != d.daemonDefaultRuntime(ctx) {
-		return fmt.Sprintf("runtime mismatch (%q != default)", insp.HostConfig.Runtime)
+	if insp.HostConfig.Runtime != runtime {
+		return fmt.Sprintf("runtime mismatch (%q != %q)", insp.HostConfig.Runtime, runtime)
 	}
 	if insp.Config.Image != d.Image {
 		return fmt.Sprintf("image mismatch (%q != %q)", insp.Config.Image, d.Image)
@@ -1003,7 +1018,7 @@ func (d *ContainerDriver) ensureHostWorkspaceLocked(ag *model.AgentConfig) (stri
 		return "", fmt.Errorf("create agent workspace: %w", err)
 	}
 	if d.chownUID >= 0 && d.chownGID >= 0 {
-		if err := os.Chown(wsDir, d.chownUID, d.chownGID); err != nil {
+		if err := d.chownWorkspace(wsDir, d.chownUID, d.chownGID); err != nil {
 			return "", fmt.Errorf("chown agent workspace: %w", err)
 		}
 	}
@@ -1201,7 +1216,11 @@ func (d *ContainerDriver) ensureExistingContainerLocked(ctx context.Context, ag 
 		}
 		return "", true, nil
 	}
-	if mismatch := d.verifyContainerConfig(ctx, insp, wsDir); mismatch != "" {
+	mismatch, err := d.verifyContainerConfig(ctx, insp, wsDir)
+	if err != nil {
+		return "", false, err
+	}
+	if mismatch != "" {
 		d.clearVerifiedMarker(slug)
 		if err := d.removeContainer(ctx, insp.ID); err != nil {
 			return "", false, err
@@ -1278,7 +1297,11 @@ func (d *ContainerDriver) createAndStartContainerLocked(ctx context.Context, ag 
 			if !isManagedContainer(insp, ag.ID) {
 				return "", fmt.Errorf("refusing foreign container %q: missing or mismatched camelrun ownership labels", name)
 			}
-			if mismatch := d.verifyContainerConfig(ctx, insp, wsDir); mismatch != "" {
+			mismatch, err := d.verifyContainerConfig(ctx, insp, wsDir)
+			if err != nil {
+				return "", err
+			}
+			if mismatch != "" {
 				return "", fmt.Errorf("newly created container %q failed config verification: %s", name, mismatch)
 			}
 			cid = insp.ID
@@ -1310,7 +1333,11 @@ func (d *ContainerDriver) createAndStartContainerLocked(ctx context.Context, ag 
 		if !isManagedContainer(insp, ag.ID) {
 			return "", fmt.Errorf("refusing foreign container %q: missing or mismatched camelrun ownership labels", name)
 		}
-		if mismatch := d.verifyContainerConfig(ctx, insp, wsDir); mismatch != "" || insp.State.Dead {
+		mismatch, err := d.verifyContainerConfig(ctx, insp, wsDir)
+		if err != nil {
+			return "", err
+		}
+		if mismatch != "" || insp.State.Dead {
 			if !allowConflictRetry {
 				if insp.State.Dead {
 					return "", fmt.Errorf("container %q remained dead after conflict recreate", name)
@@ -2055,8 +2082,15 @@ func (d *ContainerDriver) Exec(ctx context.Context, ag *model.AgentConfig, req E
 
 	var claimPath string
 	if req.ExecID != "" {
-		fence.execMu.Lock()
-		defer fence.execMu.Unlock()
+		select {
+		case fence.execGate <- struct{}{}:
+			defer func() { <-fence.execGate }()
+		case <-ctx.Done():
+			return ExecResult{}, ctx.Err()
+		}
+		if err := ctx.Err(); err != nil {
+			return ExecResult{}, err
+		}
 
 		cached, ok, err := d.loadExecReceipt(ag.ID, req.ExecID)
 		if err != nil {

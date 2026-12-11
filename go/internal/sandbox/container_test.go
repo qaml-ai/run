@@ -1811,8 +1811,8 @@ func TestContainerDriverSeedAndChownErrors(t *testing.T) {
 		t.Fatalf("ReadFile(sub/seed.txt) = (%q, %v)", got, err)
 	}
 
-	// 2. Chown failure propagates error and leaves agent unseeded (when running non-root).
-	if os.Geteuid() != 0 {
+	// A non-root process can still have CAP_CHOWN. Inject EPERM on every host.
+	{
 		drvChown, err := NewContainerDriver(ContainerOptions{
 			Host:          unixHost,
 			WorkspaceRoot: t.TempDir(),
@@ -1822,8 +1822,9 @@ func TestContainerDriverSeedAndChownErrors(t *testing.T) {
 		}
 		drvChown.chownUID = 0
 		drvChown.chownGID = 0
+		drvChown.chownWorkspace = func(string, int, int) error { return os.ErrPermission }
 		agChown := &model.AgentConfig{ID: "ag_chown_err"}
-		if err := drvChown.EnsureWorkspace(ctx, agChown); err == nil {
+		if err := drvChown.EnsureWorkspace(ctx, agChown); !errors.Is(err, os.ErrPermission) {
 			t.Fatal("expected chown error to propagate")
 		}
 		if drvChown.isSeeded(agChown.ID) {
@@ -2611,5 +2612,56 @@ func TestContainerDriverExecClaimReceiptDurability(t *testing.T) {
 	callsBeforeRetry := execCalls.Load()
 	if _, err := drv.Exec(ctx, ag, ExecRequest{Command: "post-rename-sync-fail", ExecID: "sync-fail-post"}); !errors.Is(err, ErrExecAmbiguous) || execCalls.Load() != callsBeforeRetry {
 		t.Fatalf("expected ErrExecAmbiguous on retry after lost rename with preserved claim, err=%v", err)
+	}
+}
+
+func TestContainerRuntimeLookupFailurePreservesWorkspace(t *testing.T) {
+	eng := newMockDockerEngine()
+	var fail atomic.Bool
+	host := startMockUnixDocker(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/info") && fail.Load() {
+			w.WriteHeader(503)
+			return
+		}
+		eng.ServeHTTP(w, r)
+	}))
+	opts := ContainerOptions{Host: host, WorkspaceRoot: t.TempDir(), Runtime: "runc"}
+	d, err := NewContainerDriver(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := &model.AgentConfig{ID: "runtime-check"}
+	ctx := context.Background()
+	if err = d.EnsureWorkspace(ctx, ag); err != nil {
+		t.Fatal(err)
+	}
+	opts.Runtime = ""
+	d, err = NewContainerDriver(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fail.Store(true)
+	if err = d.EnsureWorkspace(ctx, ag); err == nil {
+		t.Fatal("unverified reuse")
+	}
+	fail.Store(false)
+	if err = d.EnsureWorkspace(ctx, ag); err != nil {
+		t.Fatal(err)
+	}
+	eng.mu.Lock()
+	count := eng.containerSeq.Load()
+	eng.mu.Unlock()
+	if count != 1 {
+		t.Fatal("recreated on transient error", count)
+	}
+	slug, _ := sanitizeAgentSlug(ag.ID)
+	gate := d.getFence(slug).execGate
+	gate <- struct{}{}
+	defer func() { <-gate }()
+	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	_, err = d.Exec(ctx, ag, ExecRequest{ExecID: "queued", Command: "true"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
 	}
 }

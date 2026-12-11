@@ -96,7 +96,7 @@ func (m *MemObjectStore) GetRange(_ context.Context, key string, offset, limit i
 		return io.NopCloser(bytes.NewReader(nil)), obj.meta, nil
 	}
 	end := int64(len(obj.data))
-	if limit > 0 && offset+limit < end {
+	if limit > 0 && limit < end-offset {
 		end = offset + limit
 	}
 	slice := append([]byte(nil), obj.data[offset:end]...)
@@ -202,7 +202,11 @@ func (f *FSObjectStore) writeAtomicLocked(key string, p string, data []byte, con
 		_ = os.Remove(tmp)
 		return ObjectMeta{}, wErr
 	}
-	_ = tf.Sync()
+	if err := tf.Sync(); err != nil {
+		_ = tf.Close()
+		_ = os.Remove(tmp)
+		return ObjectMeta{}, err
+	}
 	if cErr := tf.Close(); cErr != nil {
 		_ = os.Remove(tmp)
 		return ObjectMeta{}, cErr
@@ -299,7 +303,7 @@ func (f *FSObjectStore) GetRange(ctx context.Context, key string, offset, limit 
 		return io.NopCloser(bytes.NewReader(nil)), meta, nil
 	}
 	end := int64(len(data))
-	if limit > 0 && offset+limit < end {
+	if limit > 0 && limit < end-offset {
 		end = offset + limit
 	}
 	return io.NopCloser(bytes.NewReader(data[offset:end])), meta, nil

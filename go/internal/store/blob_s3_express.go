@@ -289,17 +289,15 @@ func (s *S3ObjectStore) listExpress(ctx context.Context, prefix, startAfter stri
 		if err != nil {
 			return nil, err
 		}
-		raw, rErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if rErr != nil {
-			return nil, rErr
-		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("s3express LIST prefix=%q: status %d: %s", prefix, resp.StatusCode, string(raw))
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("s3_express LIST prefix=%q: status %d", prefix, resp.StatusCode)
 		}
 		var parsed listBucketResultXML
-		if err := xml.Unmarshal(raw, &parsed); err != nil {
-			return nil, fmt.Errorf("s3express LIST decode XML: %w", err)
+		decodeErr := xml.NewDecoder(resp.Body).Decode(&parsed)
+		_ = resp.Body.Close()
+		if decodeErr != nil {
+			return nil, fmt.Errorf("s3_express LIST decode XML: %w", decodeErr)
 		}
 		for _, c := range parsed.Contents {
 			if prefix != "" && !strings.HasPrefix(c.Key, prefix) {
@@ -310,8 +308,18 @@ func (s *S3ObjectStore) listExpress(ctx context.Context, prefix, startAfter stri
 			}
 			all = append(all, ObjectMeta{Key: c.Key, Size: c.Size, ETag: c.ETag})
 		}
-		if !parsed.IsTruncated || parsed.NextContinuationToken == "" {
+		// Directory buckets are unordered. Keep the smallest limit keys
+		// across pages, dropping references to discarded page data.
+		if limit > 0 && len(all) > limit && len(all)-limit >= limit {
+			sort.Slice(all, func(i, j int) bool { return all[i].Key < all[j].Key })
+			clear(all[limit:])
+			all = all[:limit]
+		}
+		if !parsed.IsTruncated {
 			break
+		}
+		if parsed.NextContinuationToken == "" || parsed.NextContinuationToken == contToken {
+			return nil, fmt.Errorf("S3 LIST continuation token did not advance")
 		}
 		contToken = parsed.NextContinuationToken
 	}

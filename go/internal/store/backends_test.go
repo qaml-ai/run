@@ -731,3 +731,41 @@ func TestAzureBlobObjectStoreCASListAndErrorCodes(t *testing.T) {
 		t.Fatalf("expected [gap/k03.json gap/k04.json] on page2 (no stale marker skip!), got %+v", page2)
 	}
 }
+
+func TestRangeOverflow(t *testing.T) {
+	fs, err := NewFSObjectStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []ObjectStore{NewMemObjectStore(), fs} {
+		ctx := context.Background()
+		if _, err := s.Put(ctx, "k", []byte("abc"), ""); err != nil {
+			t.Fatal(err)
+		}
+		rd, _, err := s.GetRange(ctx, "k", 1, 1<<63-1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(rd)
+		rd.Close()
+		if err != nil || string(data) != "bc" {
+			t.Fatal(err, string(data))
+		}
+	}
+}
+
+func TestS3ListRequiresProgress(t *testing.T) {
+	var n atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n.Add(1) > 2 {
+			w.WriteHeader(500)
+			return
+		}
+		w.Write([]byte(`<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>same</NextContinuationToken></ListBucketResult>`))
+	}))
+	defer srv.Close()
+	s := NewS3ObjectStore(srv.URL, "bucket", "auto", "test", "test")
+	if _, err := s.List(context.Background(), "", "", 0); err == nil || n.Load() != 2 {
+		t.Fatal(err, n.Load())
+	}
+}

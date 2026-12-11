@@ -436,17 +436,15 @@ func (s *AzureBlobObjectStore) List(ctx context.Context, prefix, startAfter stri
 		if err != nil {
 			return nil, err
 		}
-		raw, rErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if rErr != nil {
-			return nil, rErr
-		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			_ = resp.Body.Close()
 			return nil, fmt.Errorf("azure LIST prefix=%q: status %d", prefix, resp.StatusCode)
 		}
 		var parsed azureEnumerationResults
-		if err := xml.Unmarshal(raw, &parsed); err != nil {
-			return nil, fmt.Errorf("azure LIST decode XML: %w", err)
+		decodeErr := xml.NewDecoder(resp.Body).Decode(&parsed)
+		_ = resp.Body.Close()
+		if decodeErr != nil {
+			return nil, fmt.Errorf("azure LIST decode XML: %w", decodeErr)
 		}
 		blobs := parsed.Blobs.Blob
 		if !passedStartAfter && len(blobs) > 0 && blobs[len(blobs)-1].Name >= startAfter {
@@ -469,6 +467,9 @@ func (s *AzureBlobObjectStore) List(ctx context.Context, prefix, startAfter stri
 		}
 		if parsed.NextMarker == "" {
 			break
+		}
+		if marker == parsed.NextMarker {
+			return nil, fmt.Errorf("azure LIST marker did not advance")
 		}
 		marker = parsed.NextMarker
 	}

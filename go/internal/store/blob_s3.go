@@ -416,17 +416,15 @@ func (s *S3ObjectStore) List(ctx context.Context, prefix, startAfter string, lim
 		if err != nil {
 			return nil, err
 		}
-		raw, rErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if rErr != nil {
-			return nil, rErr
-		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("s3 LIST prefix=%q: status %d: %s", prefix, resp.StatusCode, string(raw))
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("s3 LIST prefix=%q: status %d", prefix, resp.StatusCode)
 		}
 		var parsed listBucketResultXML
-		if err := xml.Unmarshal(raw, &parsed); err != nil {
-			return nil, fmt.Errorf("s3 LIST decode XML: %w", err)
+		decodeErr := xml.NewDecoder(resp.Body).Decode(&parsed)
+		_ = resp.Body.Close()
+		if decodeErr != nil {
+			return nil, fmt.Errorf("s3 LIST decode XML: %w", decodeErr)
 		}
 		for _, c := range parsed.Contents {
 			out = append(out, ObjectMeta{
@@ -438,8 +436,11 @@ func (s *S3ObjectStore) List(ctx context.Context, prefix, startAfter string, lim
 				return out, nil
 			}
 		}
-		if !parsed.IsTruncated || parsed.NextContinuationToken == "" {
+		if !parsed.IsTruncated {
 			break
+		}
+		if parsed.NextContinuationToken == "" || parsed.NextContinuationToken == contToken {
+			return nil, fmt.Errorf("S3 LIST continuation token did not advance")
 		}
 		contToken = parsed.NextContinuationToken
 	}
