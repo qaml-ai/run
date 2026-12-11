@@ -1,6 +1,6 @@
 import type { OpsMcpService } from "../ops-mcp/rpc.ts";
 import { SCAN_LOGIN_HEADERS } from "../shared/scan-login.ts";
-import { constantTimeEqual } from "../worker/src/crypto.ts";
+import { constantTimeEqual } from "./console.ts";
 
 export const SCAN_LOGIN_MCP_PATH = "/ops/scan-login/mcp";
 
