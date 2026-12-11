@@ -27,6 +27,7 @@ const LEAD = 60 * MINUTE;
 interface JobRow { id: string; fn: string; time: number; interval_ms: number | null; errors: number; retry: string | null }
 interface JobsState { alarm: number | null; now: number; rows: JobRow[]; dueAt: Record<string, number> }
 interface WakeState {
+  lastIdleCompactedSeq: number;
   alarms: number;
   jobs: Array<{ id: string; fn: string; time: number; interval_ms: number | null }>;
   legacyTable: boolean;
@@ -375,11 +376,26 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
     const agent = await camel.agents.upsert("parked-compact", {
       model: "mock/default",
       builtins: ["human"],
-      compactOnIdle: { enabled: true, idleSeconds: 1, minTokens: 0 },
+      compactOnIdle: { enabled: true, idleSeconds: 1, minTokens: 0, keepRecentTokens: 1 },
     });
     const w = wake(agent.id);
     const paused = await agent.run(`Ask first [CALL:ask_human {"question":"Proceed?"}]`);
     assert.equal(paused.status, "input_required");
+    await delay(1_100); // the last message is now old enough for idle compaction
+    for (const restart of [false, true]) {
+      if (restart) await w.control("crash");
+      for (let tick = 0; tick < 2; tick++) {
+        // Simulate a periodic row left by the previous release, even after eviction.
+        await w.control("push-job", { id: "camelrun:periodic", fn: "camelrun_periodic", time: Date.now() - 1 });
+        await w.control("fire");
+        const parked = await w.state(paused.id);
+        assert.equal(parked.run, "input_required");
+        assert.equal(parked.lastIdleCompactedSeq, 0);
+        assert.ok(!parked.jobs.some((j) => j.id === "camelrun:idle-compact"));
+        const periodic = parked.jobs.find((j) => j.id === "camelrun:periodic");
+        assert.ok(!periodic || periodic.time > Date.now() + 1_000, JSON.stringify(parked.jobs));
+      }
+    }
     await w.control("crash"); // a later isolate: nothing in memory says a run is active
     await w.control("push-job", {
       id: "camelrun:idle-compact",
@@ -401,6 +417,59 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
     assert.equal(state.run, "input_required", "the parked run is untouched");
     const done = await agent.answerInput(paused.inputs[0]!.id, { answer: "yes" });
     assert.equal(done.status, "completed", JSON.stringify(done.error));
+    // No manual tick: settlement must re-arm maintenance on its own.
+    await eventually(async () => (await w.state()).lastIdleCompactedSeq > 0, "idle compaction did not resume");
+    const compacted = (await agent.events()).find((event) => event.type === "context_compacted");
+    const data = compacted?.data as { reason: string; compactedCount: number } | undefined;
+    assert.ok(data, "expected a context_compacted event");
+    assert.equal(data.reason, "idle");
+    assert.ok(data.compactedCount > 0);
+  });
+
+  await t.test("a direct periodic wake backs off a supersede that cannot drain", async () => {
+    const agent = await camel.agents.upsert("held-supersede", { model: "mock/default", builtins: ["human"] });
+    const w = wake(agent.id);
+    const paused = await agent.run(`Ask first [CALL:ask_human {"question":"Proceed?"}]`);
+    assert.equal(paused.status, "input_required");
+    await agent.submit("next", { supersedeInputs: false });
+    await w.control("hold-supersede");
+    await w.control("push-job", { id: "camelrun:periodic", fn: "camelrun_periodic", time: Date.now() - 1 });
+    const before = Date.now();
+    await w.control("fire");
+    const periodic = (await w.state()).jobs.find((j) => j.id === "camelrun:periodic");
+    assert.ok(periodic && periodic.time >= before + MINUTE && periodic.time <= Date.now() + MINUTE);
+  });
+
+  await t.test("an invalid dreaming interval leaves a valid schedule armed", async () => {
+    const agent = await camel.agents.upsert("invalid-dream-interval", {
+      model: "mock/default",
+      // REST accepts malformed intervals even though the SDK types them as numbers.
+      dreaming: { enabled: true, idleSeconds: "invalid" as unknown as number },
+    });
+    assert.equal((await agent.run("undreamed message")).status, "completed");
+    const w = wake(agent.id);
+    const schedule = await agent.schedules.create({ prompt: "heartbeat", intervalSeconds: 600 });
+    await eventually(async () => (await w.alarmAt()) === schedule.nextDueAt, "schedule alarm was not armed");
+    assert.equal((await w.state()).jobs.find((j) => j.id === "camelrun:periodic")?.time, schedule.nextDueAt);
+  });
+
+  await t.test("a stale park deadline yields to the next wait and a zero idle interval skips dreaming", async () => {
+    const agent = await camel.agents.upsert("park-deadlines", {
+      model: "mock/default",
+      dreaming: { enabled: true, idleSeconds: 0 },
+    });
+    assert.equal((await agent.run("hello")).status, "completed");
+    const w = wake(agent.id);
+    const until = Date.now() + 10 * MINUTE;
+    await w.control("seed-waits", until);
+    await w.control("crash");
+    for (let tick = 0; tick < 2; tick++) {
+      await w.control("push-job", { id: "camelrun:periodic", fn: "camelrun_periodic", time: Date.now() - 1 });
+      await w.control("fire");
+      const { jobs } = await w.state();
+      assert.equal(jobs.find((j) => j.id === "camelrun:periodic")?.time, until + 2 * MINUTE);
+      assert.ok(!jobs.some((j) => j.id === "camelrun:dream"));
+    }
   });
 
   await t.test("carries the previous release's jobs over on first start", async () => {
