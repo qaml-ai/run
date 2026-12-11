@@ -1,5 +1,3 @@
-"use client"
-
 import * as React from "react"
 
 import { Link } from "@/lib/router"
@@ -62,16 +60,6 @@ function TableBody({ className, ...props }: React.ComponentProps<"tbody">) {
   )
 }
 
-function TableFooter({ className, ...props }: React.ComponentProps<"tfoot">) {
-  return (
-    <tfoot
-      data-slot="table-footer"
-      className={cn("bg-muted/50 border-t font-medium [&>tr]:last:border-b-0", className)}
-      {...props}
-    />
-  )
-}
-
 /**
  * 44px at least; `lines={2}` for a row whose name has a second line (52px). While the row's menu is open the row stays
  * tinted, so a menu that opens upward over other rows still shows whose it is.
@@ -117,19 +105,6 @@ function TableCell({ className, numeric, ...props }: React.ComponentProps<"td"> 
         numeric && "text-right tabular-nums",
         className
       )}
-      {...props}
-    />
-  )
-}
-
-function TableCaption({
-  className,
-  ...props
-}: React.ComponentProps<"caption">) {
-  return (
-    <caption
-      data-slot="table-caption"
-      className={cn("text-muted-foreground mt-4 text-[13px]", className)}
       {...props}
     />
   )
@@ -199,11 +174,9 @@ export {
   Table,
   TableHeader,
   TableBody,
-  TableFooter,
   TableHead,
   TableRow,
   TableCell,
-  TableCaption,
   TableName,
   TableMeta,
   EmptyCell,

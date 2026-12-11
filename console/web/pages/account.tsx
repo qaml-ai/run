@@ -1,8 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Github, KeyRound, Loader2, LogOut } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
-import { TableFrame } from "@/components/ui/table";
 import { CopyButton, ErrorAlert, PageHeader } from "@/components/common";
 import { accountName } from "@/components/signed-in-as";
 import { GoogleMark } from "@/components/brand";
@@ -14,7 +12,6 @@ import { ChangePassword } from "@/components/change-password";
 import { api, canonicalApiOrigin, type Me } from "@/lib/api";
 import { Link } from "@/lib/router";
 import { planLabel } from "@/lib/status";
-import { cn } from "@/lib/utils";
 
 const LINK = "text-foreground decoration-foreground/30 hover:decoration-foreground underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
 

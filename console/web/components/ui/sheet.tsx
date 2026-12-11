@@ -22,10 +22,6 @@ function SheetTrigger(props: SheetPrimitive.Trigger.Props) {
   return <SheetPrimitive.Trigger data-slot="sheet-trigger" {...props} />
 }
 
-function SheetClose(props: SheetPrimitive.Close.Props) {
-  return <SheetPrimitive.Close data-slot="sheet-close" {...props} />
-}
-
 function SheetOverlay({ className, ...props }: Omit<SheetPrimitive.Backdrop.Props, "className"> & { className?: string }) {
   return (
     <SheetPrimitive.Backdrop
@@ -121,4 +117,4 @@ function SheetDescription({ className, ...props }: Omit<SheetPrimitive.Descripti
   return <SheetPrimitive.Description data-slot="sheet-description" className={cn("text-muted-foreground text-[13px]/5", className)} {...props} />
 }
 
-export { Sheet, SheetTrigger, SheetClose, SheetContent, SheetHeader, SheetBody, SheetFooter, SheetTitle, SheetDescription }
+export { Sheet, SheetTrigger, SheetContent, SheetHeader, SheetBody, SheetFooter, SheetTitle, SheetDescription }

@@ -103,9 +103,6 @@ function rowsToServers(rows: ServerRow[], fresh?: McpServerSpec[]): McpServerSpe
 
 const isHttpUrl = (value: string) => /^https?:\/\/\S+$/i.test(value.trim());
 
-/** The agent a channel's test panel runs on (it lives in lib/agents; still exported here for older imports). */
-export { isChannelTestAgent };
-
 /** A header left as its hidden saved value. */
 const keepsSaved = (header: HeaderRow) => header.saved !== undefined && header.value === "";
 

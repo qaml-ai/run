@@ -1,7 +1,6 @@
 import { type ReactNode, type Ref } from "react";
 import { ChevronRight } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { cn } from "@/lib/utils";
 
 /**
  * The fields most people leave alone, closed under one line that names what's inside: "Advanced · repository, model

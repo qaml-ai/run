@@ -1,5 +1,3 @@
-"use client";
-
 import { memo, useMemo, type ReactNode } from "react";
 import { parseMarkdown, type Block, type Inline } from "@/lib/markdown";
 import { cn } from "@/lib/utils";
