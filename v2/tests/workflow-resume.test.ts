@@ -685,6 +685,33 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
     }
   });
 
+  await t.test("revoking camelrun.decide stops fresh decisions in a running workflow", async () => {
+    await camel.providers.set("openrouter", { apiKey: "test-only", baseUrl: `${toolUrl}/revocation` });
+    const key = "wf-decision-revocation";
+    const agent = await makeAgent(key);
+    const gate = armHold();
+    const started = await agent.runWorkflow(`
+      const ask = state => wf.decide({ model: "typesafe/jev-1.14", state, questions: { spam: { type: "noul", instructions: "Spam?" } } });
+      await ask("allowed");
+      await wf.tool("hold_step", { tag: "revoke" });
+      return await ask("revoked");
+    `, { wait: false });
+    const poll = () => agent.getWorkflow(started.workflowId!);
+    try {
+      const held = await until(poll, w => w.status !== "running" || toolCounts.has("hold:revoke"), "first decision");
+      assert.equal(held.status, "running", JSON.stringify(held.error));
+      assert.equal(toolCounts.get("/revocation/systemone"), 1);
+      await camel.agents.upsert(key, { builtinTools: [] });
+    } finally {
+      gate.release();
+    }
+    const done = await until(poll, w => w.status !== "running", "revoked decision");
+    assert.equal(done.status, "failed");
+    assert.match(done.error?.message ?? "", /camelrun\.decide is disabled by builtinTools/);
+    assert.equal(toolCounts.get("/revocation/systemone"), 1, "no second provider dispatch");
+    assert.equal(done.costUsd, 0.000042);
+  });
+
   await t.test("wait:false multi-step workflow resumes automatically via DO alarm after mid-run restart, replaying finished steps and reattaching wf.agent", async () => {
     const agent = await makeAgent("wf-resume-idem");
     const code = `

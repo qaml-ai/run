@@ -1328,9 +1328,12 @@ export function createWorkflowExecutionController(
       persistDecisionTx: () => persistDurableState(undefined, true),
       async runDecisionStep(request, signal) {
         assertActive();
-        if (!builtinAllowed(cfg, "camelrun.decide")) throw apiError("workflow_target_forbidden", "camelrun.decide is disabled by builtinTools");
         if (cfg.workflowRoster) throw apiError("workflow_target_forbidden", "Decisions are unavailable under a workflow roster");
         await waitWhilePausedForBudget();
+        // The agent's allowlist can change while the workflow is running or waiting for budget.
+        if (!builtinAllowed(t.requireConfig(), "camelrun.decide")) {
+          throw apiError("workflow_target_forbidden", "camelrun.decide is disabled by builtinTools");
+        }
         const result = await runCodemodeDecision(t.env, cfg.tenantId, request, decisionKeyScope, actor,
           AbortSignal.any([signal, abortController.signal]), (model, cost) => {
             totalCostUsd = Number((totalCostUsd + cost).toFixed(8));

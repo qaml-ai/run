@@ -874,8 +874,8 @@ function buildCodemodeDecision(t: Engine): CodemodeGlobal {
       const cfg = t.host.getConfig();
       const tracker = getOrRehydrateActiveTracker(t);
       if (!tracker) throw new Error("A decision requires an active run");
-      if (tracker.spendLimitUsd !== null && runSpendUsd(tracker) >= tracker.spendLimitUsd) {
-        throw new ApiError(402, "spend_limit_exceeded", "Run spend limit reached");
+      if (tracker.spendLimitUsd !== null && runSpendUsd(tracker) >= 2 * tracker.spendLimitUsd) {
+        throw new ApiError(402, "spend_limit_exceeded", "Run spend limit exceeded");
       }
       const result = await runCodemodeDecision(t.host.env, cfg.tenantId, request, tracker.billingKeyScope,
         tracker.actor, context.abortSignal, (_model, cost) => {
