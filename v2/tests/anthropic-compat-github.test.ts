@@ -5,16 +5,16 @@
  * placeholder binding, rotation, deletion, and a clone that fails (no sandbox here) as a vendor-shaped `session.error`
  * while the turn goes on. The clone and push themselves run in a real sandbox in tests/camelfs-outbound-container.test.ts.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { startAgentWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-anthropic-github";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -65,37 +65,12 @@ describe("Managed Agents github_repository resources with the official Anthropic
       }) as typeof stream.write;
     }
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-anthropic-github-"));
-    const configPath = join(tempDir, "wrangler.json");
-    writeFileSync(
-      configPath,
-      JSON.stringify({
-        name: "camelrun-anthropic-github-test",
-        main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-        compatibility_date: "2026-11-05",
-        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-        vars: { DURABLE_TASK_ENGINE: "cloudflare_workflows", ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", DEFAULT_MODEL: "mock/default" },
-        workflows: [{ name: "cma-github-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
-        r2_buckets: [
-          { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
-          { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
-        ],
-        durable_objects: {
-          bindings: [
-            { name: "TENANT_DO", class_name: "TenantDO" },
-            { name: "AGENT_DO", class_name: "AgentDO" },
-            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-            { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-          ],
-        },
-        migrations: [
-          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-          { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
-        ],
-      }),
-    );
-    worker = await startTestWorker({
-      config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" },
+    worker = await startAgentWorker(tempDir, {
+      name: "camelrun-anthropic-github-test",
+      main: "../worker/src/index.ts",
+      vars: { DURABLE_TASK_ENGINE: "cloudflare_workflows", ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", DEFAULT_MODEL: "mock/default" },
+      workflows: [{ name: "cma-github-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
+      ...agentBindings({ lineage: true, buckets: true }),
     });
     workerUrl = (await worker.url).origin;
     await waitForWorkerHealth(workerUrl);

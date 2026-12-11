@@ -1,16 +1,16 @@
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
 import { applyVaultHeaders, mcpUrlKey } from "../worker/src/compat/vaults.ts";
 import type { McpServerSpec } from "../worker/src/types.ts";
 import { CamelRun } from "../sdk/src/index.ts";
-import { startTestWorker } from "./helpers/test-worker.ts";
+import { startAgentWorker } from "./helpers/test-worker.ts";
 
 /**
  * Managed Agents vaults (`/anthropic/v1/vaults`) with the official `@anthropic-ai/sdk` 1.14.0: the exact read shapes
@@ -89,31 +89,11 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
     }
 
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-anthropic-vaults-"));
-    const configPath = join(tempDir, "wrangler.json");
-    writeFileSync(
-      configPath,
-      JSON.stringify({
-        name: "camelrun-anthropic-vaults-test",
-        main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-        compatibility_date: "2026-11-05",
-        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-        vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default", WAG_ISSUER_BASE_URL: "https://run.example.test/v2" },
-        durable_objects: {
-          bindings: [
-            { name: "TENANT_DO", class_name: "TenantDO" },
-            { name: "AGENT_DO", class_name: "AgentDO" },
-            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          ],
-        },
-        migrations: [
-          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-          { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
-        ],
-      }),
-    );
-    worker = await startTestWorker({
-      config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" },
+    worker = await startAgentWorker(tempDir, {
+      name: "camelrun-anthropic-vaults-test",
+      main: "../worker/src/index.ts",
+      vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default", WAG_ISSUER_BASE_URL: "https://run.example.test/v2" },
+      ...agentBindings(),
     });
     workerUrl = (await worker.url).origin;
     await waitFor("the worker", async () => ((await fetch(`${workerUrl}/healthz`).catch(() => null))?.ok ? true : undefined), 15_000);

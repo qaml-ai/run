@@ -3,17 +3,17 @@
  * session cannot be archived or deleted (interrupt it first), and archiving ends the session: its status is
  * `terminated`, and `session.status_terminated` is in its events and on an open stream.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { startAgentWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-anthropic-session-lifecycle";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -87,31 +87,14 @@ describe("Managed Agents session archive and delete", () => {
     const fakeAnthropicUrl = `http://127.0.0.1:${(fakeAnthropic.address() as { port: number }).port}`;
 
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-anthropic-session-lifecycle-"));
-    const configPath = join(tempDir, "wrangler.json");
-    writeFileSync(
-      configPath,
-      JSON.stringify({
-        name: "camelrun-anthropic-session-lifecycle-test",
-        main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-        compatibility_date: "2026-11-05",
-        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-        vars: { DURABLE_TASK_ENGINE: "cloudflare_workflows", ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default" },
-        r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" }],
-        workflows: [{ name: "cma-lifecycle-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
-        durable_objects: {
-          bindings: [
-            { name: "TENANT_DO", class_name: "TenantDO" },
-            { name: "AGENT_DO", class_name: "AgentDO" },
-            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          ],
-        },
-        migrations: [
-          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-          { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
-        ],
-      }),
-    );
-    worker = await startTestWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" } });
+    worker = await startAgentWorker(tempDir, {
+      name: "camelrun-anthropic-session-lifecycle-test",
+      main: "../worker/src/index.ts",
+      vars: { DURABLE_TASK_ENGINE: "cloudflare_workflows", ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default" },
+      r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" }],
+      workflows: [{ name: "cma-lifecycle-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
+      ...agentBindings(),
+    });
     workerUrl = (await worker.url).origin;
     await waitForWorkerHealth(workerUrl);
     const tenant = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "anthropic-session-lifecycle", initialCreditsUsd: 5 });

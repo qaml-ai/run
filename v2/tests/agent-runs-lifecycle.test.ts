@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { workerHooks } from "./helpers/worker-hooks.ts";
+import { agentContext, agentStorage } from "./helpers/agent-storage.ts";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import type { Agent } from "../worker/src/agent/context.ts";
 import { RUN_STALL_AFTER_MS } from "../worker/src/agent/shared.ts";
@@ -8,20 +9,7 @@ import type { Engine } from "../worker/src/pi/engine-context.ts";
 import type { RunReport } from "../worker/src/pi/run-report-outbox.ts";
 import { emptyUsage, type AgentConfig, type Env, type RunRecord } from "../worker/src/types.ts";
 
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    if (specifier === "cloudflare:workers") {
-      return {
-        shortCircuit: true,
-        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
-      };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+const hooks = workerHooks();
 const { AgentDO, TenantDO } = await import("../worker/src/index.ts");
 const { enqueueOrRunPi, finalizeFollowers, reportStalledRuns, STALLED_RUN_FAIL_AFTER_MS, waitForRunSettlement } = await import("../worker/src/agent/runs.ts");
 const { ensureSql } = await import("../worker/src/agent/storage.ts");
@@ -31,76 +19,15 @@ hooks.deregister();
 function objectState(t: TestContext) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  const sql = {
-    exec(query: string, ...params: SQLInputValue[]) {
-      const trimmed = query.trim();
-      if (!params.length && (/^(CREATE|ALTER)/i.test(trimmed) || trimmed.includes(";"))) {
-        db.exec(query);
-        return { toArray: () => [], rowsWritten: 0, one: () => { throw new Error("no rows"); } };
-      }
-      const stmt = db.prepare(query);
-      const bound = params.map((p) => (p instanceof ArrayBuffer ? new Uint8Array(p) : p));
-      const rows = /\?\d+/.test(query)
-        ? stmt.all(Object.fromEntries(bound.map((value, i) => [String(i + 1), value])))
-        : stmt.all(...bound);
-      const iterator = rows.values();
-      return {
-        next: () => iterator.next(),
-        [Symbol.iterator]: () => iterator,
-        toArray: () => rows,
-        rowsWritten: Number(db.prepare("SELECT changes() AS n").get()!.n),
-        one: () => {
-          assert.equal(rows.length, 1);
-          return rows[0];
-        },
-      };
-    },
-  };
+
   const kv = new Map<string, unknown>();
   const storage = {
-    sql,
-    get: async (k: string) => kv.get(k),
-    put: async (k: string, v: unknown) => kv.set(k, v),
-    list: async (opts?: { prefix?: string }) =>
-      new Map([...kv].filter(([k]) => !opts?.prefix || k.startsWith(opts.prefix))),
-    kv: {
-      get: kv.get.bind(kv),
-      put: kv.set.bind(kv),
-      delete: kv.delete.bind(kv),
-      list: (opts?: { prefix?: string }) =>
-        [...kv.entries()].filter(([k]) => !opts?.prefix || k.startsWith(opts.prefix)),
-    },
+    ...agentStorage(db, kv),
     getAlarm: async () => null,
     setAlarm: async () => {},
     deleteAlarm: async () => {},
-    transactionSync<T>(callback: () => T) {
-      db.exec("SAVEPOINT sync_transaction");
-      try {
-        const value = callback();
-        db.exec("RELEASE sync_transaction");
-        return value;
-      } catch (error) {
-        db.exec("ROLLBACK TO sync_transaction");
-        db.exec("RELEASE sync_transaction");
-        throw error;
-      }
-    },
   };
-  const pending = new Set<Promise<unknown>>();
-  let gate: Promise<unknown> = Promise.resolve();
-  const ctx = {
-    storage,
-    getWebSockets: () => [],
-    blockConcurrencyWhile<T>(fn: () => Promise<T>) {
-      const p = gate.then(fn);
-      gate = p.catch(() => {});
-      return p;
-    },
-    waitUntil(p: Promise<unknown>) {
-      pending.add(p);
-      void p.then(() => pending.delete(p), () => pending.delete(p));
-    },
-  } as unknown as DurableObjectState;
+  const { ctx } = agentContext(storage);
   return { db, ctx, kv };
 }
 

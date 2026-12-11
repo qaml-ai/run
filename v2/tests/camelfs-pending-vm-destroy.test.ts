@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
+import { containerHooks } from "./helpers/worker-hooks.ts";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { after, describe, it, type TestContext } from "node:test";
 import type { Env } from "../worker/src/types.ts";
@@ -11,24 +11,7 @@ import type { Env } from "../worker/src/types.ts";
  * idle timeout.
  */
 
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workers") {
-      return {
-        shortCircuit: true,
-        url: `data:text/javascript,${encodeURIComponent(`
-          export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
-          export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
-          export class RpcTarget {}
-        `)}`,
-      };
-    }
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+const hooks = containerHooks();
 after(() => hooks.deregister());
 
 const { CamelfsLineageDO } = await import("../worker/src/camelfs/lineage-do.ts");

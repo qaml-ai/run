@@ -1,14 +1,13 @@
+import { buildLocalContainers, startContainerWorker } from "./helpers/container-worker.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 /**
  * A run's `verify` step (lib/run-verify.ts, pi/engine-verify.ts) against the real Worker and a local camelfsd: after
@@ -18,7 +17,6 @@ import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
  * Cloudflare snapshots, which the local daemon does not take: lib/sandbox-env.ts unit tests cover them).
  */
 
-const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-run-verify-admin";
 const VAULT_SECRET = "test-run-verify-vault-secret-32b!!";
 const DAEMON_TOKEN = "test-run-verify-daemon-token-32-bytes!";
@@ -32,21 +30,12 @@ describe("run verify step and Dockerfile translation (native API, local camelfsd
   before(async () => {
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-v2-run-verify-"));
     chmodSync(tempDir, 0o711); // A root-run daemon starts tenant shells as UID 1000.
-    const binPath = join(tempDir, "camelfs-cf-containerd");
-    execFileSync("go", ["build", "-o", binPath, "./cmd/camelfs-cf-containerd"], { cwd: join(ROOT, "camelfsd"), stdio: "pipe" });
-    containers = await startLocalCamelfsHarness({
-      binaryPath: binPath,
-      dataDir: tempDir,
-      controlToken: DAEMON_TOKEN,
-      readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
-    });
-    const baseConfig = JSON.parse(readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""));
-    const testConfigPath = join(tempDir, "wrangler.run-verify-test.json");
-    writeFileSync(testConfigPath, JSON.stringify({
-      ...baseConfig,
+    containers = await buildLocalContainers(tempDir, DAEMON_TOKEN, () => workerUrl);
+    worker = await startContainerWorker(tempDir, {
+      config: "wrangler.run-verify-test.json",
       name: "camelrun-v2-run-verify-test",
+      bucket: "camelrun-camelfs-v2-run-verify-test",
       compatibility_date: "2026-11-05",
-      main: join(ROOT, "tests/fixtures/camelfs-container-worker.ts"),
       vars: {
         ADMIN_SECRET,
         VAULT_SECRET,
@@ -60,19 +49,6 @@ describe("run verify step and Dockerfile translation (native API, local camelfsd
         CAMELFS_TEST_HOOKS: "true",
         DEFAULT_MODEL: "mock/default",
       },
-      r2_buckets: [...(baseConfig.r2_buckets ?? []), { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2-run-verify-test" }],
-      durable_objects: {
-        bindings: [
-          ...(baseConfig.durable_objects?.bindings ?? []).filter((b: { name?: string }) => b.name !== "CODEMODE_SANDBOX"),
-          { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-          { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
-        ],
-      },
-      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO"] }],
-    }, null, 2));
-    worker = await startTestWorker({
-      config: testConfigPath,
-      dev: { persist: join(tempDir, "wrangler-state"), server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
     workerUrl = (await worker.url).origin;
     await waitForWorkerHealth(workerUrl);

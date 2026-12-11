@@ -8,18 +8,12 @@
  * divergence (`workflow_replay_divergence`), legacy `execute()`-era compat resume, `Promise.all`
  * two-chain 20-wake stress, M3 tightening, and budgets/cancellation across `start()`.
  */
+import { workerHooks } from "./helpers/worker-hooks.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { registerHooks } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, it, test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { loadQuickJSWasm } from "@earendil-works/pi-codemode";
-import { serveCodemodeRemote, type CodemodeRemote } from "@earendil-works/pi-codemode/portable";
-import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { AlarmJobs } from "../worker/src/lib/alarm-jobs.ts";
 import type { Agent } from "../worker/src/agent/context.ts";
@@ -27,20 +21,9 @@ import type { AgentConfig } from "../worker/src/types.ts";
 import type { WorkflowDeliveryHandle } from "../worker/src/workflows.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
 
-const cfHooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    if (specifier === "cloudflare:workers") {
-      return {
-        shortCircuit: true,
-        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
-      };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+import { workflowPoll, workflowConfig, startWorkflowWorker, makeQuickJsRemote } from "./helpers/workflow-fixture.ts";
+
+const cfHooks = workerHooks();
 
 const { createBoundedStepCache } = await import("../worker/src/agent/workflow-waits.ts");
 const { executeAgentWorkflow, getPreDecisionPreludeHash, WorkflowCallParkedSignal } = await import("../worker/src/workflows.ts");
@@ -55,18 +38,6 @@ const ADMIN_SECRET = "test-admin-secret-wf-start";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
 const TOOL_IDENTITY_ISSUER = "http://127.0.0.1:9/v2";
 const toolIdentityKey = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
-
-function makeQuickJsRemote(wasm: Awaited<ReturnType<typeof loadQuickJSWasm>>): () => CodemodeRemote {
-  return () => ({
-    async execute(request, exchange) {
-      await serveCodemodeRemote(request, exchange, {
-        wasm,
-        maxInterruptBudget: 1_000_000,
-        maxMemoryLimitBytes: 32 * 1024 * 1024,
-      });
-    },
-  });
-}
 
 function setupUnitCache(scope: string) {
   const sql = nodeSqlStorage();
@@ -120,21 +91,7 @@ function setupUnitCache(scope: string) {
   return { sql, agent, stepCache };
 }
 
-async function until<T>(
-  read: () => Promise<T>,
-  ok: (value: T) => boolean,
-  label: string,
-  timeoutMs = 25_000,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  let last: T | undefined;
-  while (Date.now() < deadline) {
-    last = await read();
-    if (ok(last)) return last;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  throw new Error(`Timed out waiting for ${label}; last=${JSON.stringify(last)}`);
-}
+const until = workflowPoll(25_000, 25);
 
 // ---------------------------------------------------------------------------
 // 1. Unit tests (real QuickJS WASM via serveCodemodeRemote)
@@ -770,8 +727,7 @@ describe("workflow deterministic start() engine (unit, real QuickJS)", () => {
 // ---------------------------------------------------------------------------
 
 test("workflow deterministic start() E2E (workerd)", { timeout: 180_000 }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "camelrun-wf-start-"));
-  const config = join(dir, "wrangler.json");
+  const { dir, config } = workflowConfig("camelrun-wf-start-");
   const toolCounts = new Map<string, number>();
 
   const server = createServer(async (req, res) => {
@@ -797,77 +753,20 @@ test("workflow deterministic start() E2E (workerd)", { timeout: 180_000 }, async
   assert.ok(addr && typeof addr === "object");
   const serverUrl = `http://127.0.0.1:${addr.port}`;
 
-  t.after(() => {
-    server.closeAllConnections();
-    server.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  writeFileSync(
-    config,
-    JSON.stringify({
-      name: "camelrun-wf-start-test",
-      main: fileURLToPath(new URL("./fixtures/workflow-resume-worker.ts", import.meta.url)),
-      compatibility_date: "2026-11-05",
-      compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-      vars: {
-        ADMIN_SECRET,
-        VAULT_SECRET,
-        TOOL_IDENTITY_ISSUER,
-        TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
-        DEFAULT_MODEL: "mock/default",
-        ALLOW_MOCK_MODEL: "true",
-        ALLOW_PRIVATE_TOOL_URLS: "true",
-      },
-      durable_objects: {
-        bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
-          { name: "AGENT_DO", class_name: "AgentDO" },
-          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-        ],
-      },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
-        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-      ],
-    }),
-  );
-
-  const worker = await unstable_startWorker({
-    config,
-    dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false },
-  });
-  t.after(() => worker.dispose());
-  const baseUrl = (await worker.url).origin;
-
-  const { apiKey } = await CamelRun.createTenant({
-    baseUrl,
-    adminKey: ADMIN_SECRET,
-    name: "Workflow Start Test",
+  const { apiKey, baseUrl, upsertAgent, waitParked, waitTerminal, api } = await startWorkflowWorker(t, server, {
+    dir, config, until,
+    name: "camelrun-wf-start-test",
+    tenant: "Workflow Start Test",
     initialCreditsUsd: 5,
+    media: false,
+    vars: {
+      ADMIN_SECRET, VAULT_SECRET, TOOL_IDENTITY_ISSUER,
+      TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
+
+    },
   });
   const camel = new CamelRun({ baseUrl, apiKey });
   t.after(() => camel.close());
-
-  const api = async <T = any>(method: string, path: string, body?: unknown, token = apiKey) => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method,
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    const text = await res.text();
-    let json: T = undefined as T;
-    try {
-      json = text ? (JSON.parse(text) as T) : (undefined as T);
-    } catch {
-      // non-json response
-    }
-    return { status: res.status, text, json };
-  };
 
   const peek = async (agentId: string) =>
     (await (await fetch(`${baseUrl}/test-wf/${agentId}/peek`)).json()) as {
@@ -903,26 +802,6 @@ test("workflow deterministic start() E2E (workerd)", { timeout: 180_000 }, async
         result_json: string;
       }>;
     };
-
-  const upsertAgent = async (key: string, spec: Record<string, unknown> = {}) => {
-    const res = await api("PUT", `/v2/agents/${key}`, { model: "mock/default", ...spec });
-    assert.ok(res.status === 200 || res.status === 201, res.text);
-    return res.json as { id: string; key: string };
-  };
-
-  const waitParked = (key: string, workflowId: string) =>
-    until(
-      async () => (await api("GET", `/v2/agents/${key}/workflows/${workflowId}`)).json,
-      (rec) => rec?.status === "parked",
-      `${key}:${workflowId} parked`,
-    );
-
-  const waitTerminal = (key: string, workflowId: string) =>
-    until(
-      async () => (await api("GET", `/v2/agents/${key}/workflows/${workflowId}`)).json,
-      (rec) => rec?.status === "completed" || rec?.status === "failed" || rec?.status === "stopped",
-      `${key}:${workflowId} terminal`,
-    );
 
   await t.test("1. park/resume across DO eviction persists start metadata, delivery journal, and virtual clock/seed determinism", async () => {
     const ag = await upsertAgent("wf-start-det", {

@@ -3,17 +3,17 @@
  * `GET /v1/sessions` takes `created_at[gt|gte|lt|lte]`, `agent_version` (with `agent_id`), `memory_store_id` and
  * `deployment_id`, as Managed Agents documents them. A bound that is not a date is a 400, never ignored.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { startAgentWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-anthropic-list-filters";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -35,34 +35,12 @@ describe("Managed Agents list filters", () => {
 
   before(async () => {
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-anthropic-list-filters-"));
-    const configPath = join(tempDir, "wrangler.json");
-    writeFileSync(
-      configPath,
-      JSON.stringify({
-        name: "camelrun-anthropic-list-filters-test",
-        main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-        compatibility_date: "2026-11-05",
-        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-        vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", CAMELFS_VM_PREWARM: "off", DEFAULT_MODEL: "mock/default" },
-        r2_buckets: [
-          { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
-          { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
-        ],
-        durable_objects: {
-          bindings: [
-            { name: "TENANT_DO", class_name: "TenantDO" },
-            { name: "AGENT_DO", class_name: "AgentDO" },
-            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-            { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-          ],
-        },
-        migrations: [
-          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-          { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
-        ],
-      }),
-    );
-    worker = await startTestWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" } });
+    worker = await startAgentWorker(tempDir, {
+      name: "camelrun-anthropic-list-filters-test",
+      main: "../worker/src/index.ts",
+      vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", CAMELFS_VM_PREWARM: "off", DEFAULT_MODEL: "mock/default" },
+      ...agentBindings({ lineage: true, buckets: true }),
+    });
     workerUrl = (await worker.url).origin;
     await waitForWorkerHealth(workerUrl);
     const tenant = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "anthropic-list-filters", initialCreditsUsd: 5 });

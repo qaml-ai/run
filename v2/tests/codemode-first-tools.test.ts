@@ -1,3 +1,4 @@
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -442,20 +443,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
           TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
         },
         services: [{ binding: "AI", service: "camelrun-codemode-first-test", entrypoint: "FakeClairic" }],
-        durable_objects: {
-          bindings: [
-            { name: "TENANT_DO", class_name: "TenantDO" },
-            { name: "AGENT_DO", class_name: "AgentDO" },
-            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-            { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-            { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-          ],
-        },
-        migrations: [
-          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-          { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
-          { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-        ],
+        ...agentBindings({ lineage: true, codemode: true }),
       }),
     );
 

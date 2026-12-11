@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
+import { workerHooks } from "./helpers/worker-hooks.ts";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, it, type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -7,20 +7,7 @@ import type { CamelFsVmExecRequest, CamelFsVmExecResult, CamelFsVmInfo } from ".
 import { createCamelFsExecutionEnv, type CamelFsClientLike } from "../worker/src/pi/camelfs-env.ts";
 import { ApiError, type Env } from "../worker/src/types.ts";
 
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    if (specifier === "cloudflare:workers") {
-      return {
-        shortCircuit: true,
-        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
-      };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+const hooks = workerHooks();
 const { AgentDO } = await import("../worker/src/index.ts");
 const { buildExecutionEnv } = await import("../worker/src/pi/engine-extensions.ts");
 hooks.deregister();

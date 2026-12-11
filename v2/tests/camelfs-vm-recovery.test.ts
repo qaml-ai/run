@@ -1,15 +1,13 @@
+import { buildLocalContainers, startContainerWorker } from "./helpers/container-worker.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
-import { startTestWorker } from "./helpers/test-worker.ts";
 
 /**
  * camelFS workspace VM recovery on the Cloudflare backend:
@@ -24,7 +22,6 @@ import { startTestWorker } from "./helpers/test-worker.ts";
  * Each simulated VM has its own daemon and fixed-identity HTTP proxy. Restart kills and respawns its daemon.
  */
 
-const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-cf-camelfs-vm-admin";
 const VAULT_SECRET = "test-cf-camelfs-vm-vault-secret-32b!";
 const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
@@ -72,7 +69,6 @@ interface VmRowView {
 
 describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost container, two-phase commit)", () => {
   let tempDir: string;
-  let binPath: string;
   let containers: Awaited<ReturnType<typeof startLocalCamelfsHarness>>;
   let containerUrl: string;
   let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
@@ -99,74 +95,25 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-v2-cf-vm-recovery-"));
     chmodSync(tempDir, 0o711); // A root-run daemon starts tenant shells as UID 1000.
 
-    binPath = join(tempDir, "camelfs-cf-containerd");
-    execFileSync("go", ["build", "-o", binPath, "./cmd/camelfs-cf-containerd"], {
-      cwd: join(ROOT, "camelfsd"),
-      stdio: "pipe",
-    });
-    containers = await startLocalCamelfsHarness({
-      binaryPath: binPath,
-      dataDir: tempDir,
-      controlToken: DAEMON_TOKEN,
-      readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
-    });
+    containers = await buildLocalContainers(tempDir, DAEMON_TOKEN, () => workerUrl);
     containerUrl = containers.controlUrl;
 
-    const baseConfig = JSON.parse(
-      readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""),
-    );
-    const testConfigPath = join(tempDir, "wrangler.cf-vm-test.json");
-    writeFileSync(
-      testConfigPath,
-      JSON.stringify(
-        {
-          ...baseConfig,
-          name: "camelrun-v2-cf-camelfs-vm-test",
-          main: join(ROOT, "tests/fixtures/camelfs-container-worker.ts"),
-          vars: {
-            ADMIN_SECRET,
-            VAULT_SECRET,
-            CAMELFS_BACKEND: "cloudflare",
-            ALLOW_MOCK_MODELS: "1",
-            CAMELFS_URL: "",
-            CAMELFS_CONTAINER_URL: containerUrl,
-            CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
-            CAMELFS_VM_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
-            // Test tenants are operator-made (no VM quota counts them): their VMs would otherwise idle 300 s after a command.
-            CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
-            DEFAULT_MODEL: "mock/default",
-          },
-          r2_buckets: [
-            ...(baseConfig.r2_buckets ?? []),
-            { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2-vm-test" },
-          ],
-          durable_objects: {
-            bindings: [
-              ...(baseConfig.durable_objects?.bindings ?? []).filter(
-                (b: { name?: string }) => b.name !== "CODEMODE_SANDBOX",
-              ),
-              { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-              { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
-            ],
-          },
-          migrations: [
-            {
-              tag: "v1",
-              new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO"],
-            },
-          ],
-        },
-        null,
-        2,
-      ),
-    );
-
-    worker = await startTestWorker({
-      config: testConfigPath,
-      dev: {
-        persist: join(tempDir, "wrangler-state"),
-        server: { hostname: "127.0.0.1" },
-        logLevel: "none",
+    worker = await startContainerWorker(tempDir, {
+      config: "wrangler.cf-vm-test.json",
+      name: "camelrun-v2-cf-camelfs-vm-test",
+      bucket: "camelrun-camelfs-v2-vm-test",
+      vars: {
+        ADMIN_SECRET,
+        VAULT_SECRET,
+        CAMELFS_BACKEND: "cloudflare",
+        ALLOW_MOCK_MODELS: "1",
+        CAMELFS_URL: "",
+        CAMELFS_CONTAINER_URL: containerUrl,
+        CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
+        CAMELFS_VM_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
+        // Test tenants are operator-made (no VM quota counts them): their VMs would otherwise idle 300 s after a command.
+        CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
+        DEFAULT_MODEL: "mock/default",
       },
     });
     workerUrl = (await worker.url).origin;

@@ -11,37 +11,24 @@
  * - an OAuth grant with scope mcp hosts and runs workflows;
  * - another account's workflow: handle reads and stops nothing; error codes are registered.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
-import { registerHooks } from "node:module";
+import { workerHooks } from "./helpers/worker-hooks.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { CamelRun } from "../sdk/src/index.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { startAgentWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 import { API_ERROR_CODES } from "../worker/src/lib/error-codes.ts";
 import { parseTaskId } from "../worker/src/run-poll.ts";
 import type { Tenant } from "../worker/src/tenant/context.ts";
 import type { WorkflowRecord } from "../worker/src/workflows.ts";
 
-const cfHooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    if (specifier === "cloudflare:workers") {
-      return {
-        shortCircuit: true,
-        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
-      };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+const cfHooks = workerHooks();
 const { waitWorkflowSliced } = await import("../worker/src/hosted-mcp-workflows.ts");
 const { clearWorkflowAgents, markWorkflowAgent } = await import("../worker/src/tenant/task-control.ts");
 const { resolveCamelRunDocTopic } = await import("../worker/src/hosted-mcp.ts");
@@ -169,7 +156,7 @@ describe("workflow handles and error codes", () => {
 type Received = { path: string; headers: IncomingHttpHeaders; body: string };
 
 describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
-  let worker: Awaited<ReturnType<typeof startTestWorker>> | undefined;
+  let worker: Awaited<ReturnType<typeof startAgentWorker>> | undefined;
   let base = "";
   let key = "";
   let otherKey = "";
@@ -260,33 +247,12 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     hookBase = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
 
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-mcp-workflows-"));
-    const configPath = join(tempDir, "wrangler.json");
-    writeFileSync(configPath, JSON.stringify({
+    worker = await startAgentWorker(tempDir, {
       name: "camelrun-mcp-workflows-test",
-      main: fileURLToPath(new URL("./fixtures/workflows-entry-worker.ts", import.meta.url)),
-      compatibility_date: "2026-11-05",
-      compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+      main: "./fixtures/workflows-entry-worker.ts",
       vars: { DURABLE_TASK_ENGINE: "cloudflare_workflows", ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", DEFAULT_MODEL: "mock/default", ALLOW_MOCK_MODEL: "true" },
-      r2_buckets: [
-        { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
-        { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
-      ],
-      durable_objects: {
-        bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
-          { name: "AGENT_DO", class_name: "AgentDO" },
-          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-        ],
-      },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-        { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
-        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-      ],
-    }));
-    worker = await startTestWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" } });
+      ...agentBindings({ lineage: true, buckets: true, codemode: true }),
+    });
     base = (await worker.url).origin;
     await waitForWorkerHealth(base);
     key = (await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "mcp-workflows", initialCreditsUsd: 10 })).apiKey;

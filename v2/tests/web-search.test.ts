@@ -1,3 +1,4 @@
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -338,17 +339,7 @@ describe("web_search in a run: billed per search at the provider's price", () =>
           WEB_SEARCH_BRAVE_URL: `${fakeUrl}/brave`,
         },
         services: [{ binding: "AI", service: "camelrun-web-search-test", entrypoint: "FakeAi" }],
-        durable_objects: {
-          bindings: [
-            { name: "TENANT_DO", class_name: "TenantDO" },
-            { name: "AGENT_DO", class_name: "AgentDO" },
-            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          ],
-        },
-        migrations: [
-          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-          { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
-        ],
+        ...agentBindings(),
       }),
     );
     worker = await startTestWorker({

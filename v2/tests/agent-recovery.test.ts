@@ -1,3 +1,4 @@
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -52,18 +53,7 @@ describe("agent recovery (#1444)", () => {
         CAMELFS_URL: "http://127.0.0.1:9",
         DEFAULT_MODEL: "mock/default",
       },
-      durable_objects: {
-        bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
-          { name: "AGENT_DO", class_name: "AgentDO" },
-          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-        ],
-      },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
-        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-      ],
+      ...agentBindings({ codemode: true, singleMigration: true }),
     }));
     worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
     baseUrl = (await worker.url).origin;

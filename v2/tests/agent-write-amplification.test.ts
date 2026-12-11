@@ -1,3 +1,4 @@
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type ServerResponse } from "node:http";
@@ -92,18 +93,7 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
     compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET, VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!", DEFAULT_MODEL: "openrouter/openai/gpt-4o-mini" },
-    durable_objects: {
-      bindings: [
-        { name: "TENANT_DO", class_name: "TenantDO" },
-        { name: "AGENT_DO", class_name: "AgentDO" },
-        { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-        { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-      ],
-    },
-    migrations: [
-      { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
-      { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-    ],
+    ...agentBindings({ codemode: true, singleMigration: true }),
   }));
   // An OS-assigned port and no inspector: with wrangler's defaults (8787, 9229) concurrent test files contend for the
   // same ports, and under load unstable_startWorker never resolves (then dispose hangs too, and the file never exits).

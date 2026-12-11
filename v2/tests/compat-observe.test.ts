@@ -10,13 +10,13 @@
  * - Claude: a request that thinks streams `event_start` for `agent.thinking`, then the buffered `agent.thinking`,
  *   before its `agent.message`, as Anthropic orders them; the event list has the same `agent.thinking`.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import { unstable_startWorker } from "wrangler";
@@ -24,7 +24,7 @@ import { buildSessionEvents, type HistoryMessage as CmaHistoryMessage } from "..
 import { ItemBuilder, parseEnvironmentFiles, parseInput } from "../worker/src/compat/openai/mapping.ts";
 import type { RunRecord } from "../worker/src/types.ts";
 import { CamelRun } from "../sdk/src/index.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { startAgentWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-compat-observe";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -188,38 +188,11 @@ describe("compatibility observability and inputs against the Worker", () => {
     imageUrl = `http://127.0.0.1:${addr.port}`;
 
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-compat-observe-"));
-    const configPath = join(tempDir, "wrangler.json");
-    writeFileSync(
-      configPath,
-      JSON.stringify({
-        name: "camelrun-compat-observe-test",
-        main: fileURLToPath(new URL("./fixtures/worker-with-codemode.ts", import.meta.url)),
-        compatibility_date: "2026-11-05",
-        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-        vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", DEFAULT_MODEL: "mock/default" },
-        r2_buckets: [
-          { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
-          { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
-        ],
-        durable_objects: {
-          bindings: [
-            { name: "TENANT_DO", class_name: "TenantDO" },
-            { name: "AGENT_DO", class_name: "AgentDO" },
-            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-            { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-            { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-          ],
-        },
-        migrations: [
-          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-          { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
-          { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-        ],
-      }),
-    );
-    worker = await startTestWorker({
-      config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" },
+    worker = await startAgentWorker(tempDir, {
+      name: "camelrun-compat-observe-test",
+      main: "./fixtures/worker-with-codemode.ts",
+      vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", DEFAULT_MODEL: "mock/default" },
+      ...agentBindings({ lineage: true, buckets: true, codemode: true }),
     });
     workerUrl = (await worker.url).origin;
     await waitForWorkerHealth(workerUrl);
