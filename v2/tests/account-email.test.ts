@@ -162,7 +162,7 @@ test("directory invite proofs and membership session rotation", async t => {
   const hash = await member.issue("verify");
   const secondTeamId = (await createTenant(h, "Second")).tenantId;
   const add = async (id: string, role: "admin" | "member") => {
-    const revision = await dir.changeMembership({ tenantId: id, accountId: member.id, action: "add", role,
+    const revision = await dir.changeMembershipWithOAuthCutoffs({ tenantId: id, accountId: member.id, action: "add", role,
       invitedBy: owner.id, inviteId: "fixture" });
     return (await stub(id).applyMember(revision)).apiKey!;
   };

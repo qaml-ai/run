@@ -26,7 +26,7 @@ import { modelImageInput } from "../../pi/models.ts";
 import { requestsDefaultModel } from "../../starter-credit.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
 import { mintTenantApiKey, openSecret, randomId, sealSecret, vaultKeys } from "../../crypto.ts";
-import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../../schedules.ts";
+import { validateCronExpression, validateScheduleTimeZone } from "../../schedules.ts";
 import { getTenantStub } from "../../tenant-rpc.ts";
 import { durableTask } from "../../lib/durable-task.ts";
 import { automationOccurrenceId, fireOpenAIAutomation, nextAutomationOccurrence as nextOccurrence, NS_AUTOMATION, type AutomationOccurrence } from "./automation-timer.ts";

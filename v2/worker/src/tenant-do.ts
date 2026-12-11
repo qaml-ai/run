@@ -112,12 +112,11 @@ export class TenantDO extends DurableObject<Env> {
   private wagBroker: WagTokenBroker | null = null;
   private mayHaveAdmissionQueue = true;
   private ensureSql(): void { return runtime.ensureSql(tenant(this)); }
-  private recordFirstApiKeyRun(credential: "agent_token" | VerifiedApiKey): void { return accounts.recordFirstApiKeyRun(tenant(this), credential); }
   initTenant(input: Parameters<typeof accounts.initTenant>[1]): Promise<TenantProfile> { return accounts.initTenant(tenant(this), input); }
   getMonthSpendUsd(now = Date.now()): number { return ledger.getMonthSpendUsd(tenant(this), now); }
   getSettings() { return accounts.getSettings(tenant(this)); }
   patchSettings(patch: AccountSettingsPatch) { return accounts.patchSettings(tenant(this), patch); }
-  updateSettings(patch: { defaultModel?: string | null }) { return accounts.updateSettings(tenant(this), patch); }
+  updateSettings(patch: { defaultModel?: string | null }) { return this.patchSettings(patch); }
   getMe(): ReturnType<typeof accounts.getMe> { return accounts.getMe(tenant(this)); }
   getProfile(): ReturnType<typeof accounts.getProfile> { return accounts.getProfile(tenant(this)); }
   protected makeAlarmJobsDue(): Promise<void> { return runtime.makeAlarmJobsDue(tenant(this)); }
@@ -144,27 +143,22 @@ export class TenantDO extends DurableObject<Env> {
   finishAbuseStorageWrite(token:string): Promise<void> { return abuse.finishAbuseStorageWrite(tenant(this), token); }
   cancelAbuseStorageWrite(token:string): Promise<void> { return abuse.cancelAbuseStorageWrite(tenant(this), token); }
   failAbuseStorageWrite(token:string): Promise<void> { return abuse.failAbuseStorageWrite(tenant(this), token); }
-  recordAbuseStorageSize(key:string, bytes:number): Promise<void> { return abuse.recordAbuseStorageSize(tenant(this), key, bytes); }
   resetAbuseUsage(reason?:string, operator?:string): Promise<AbuseStatus> { return abuse.resetAbuseUsage(tenant(this), reason, operator); }
   admitAbuseVm(id: string, lineage: string): Promise<{ vmTimeCounted: boolean }> { return abuse.admitAbuseVm(tenant(this), id, lineage); }
   /** Nothing: a just-used agent calls it while it stays resident, so its tenant's object stays resident too. */
   async keepAlive(): Promise<void> {}
   finishAbuseVm(id: string, account = true): Promise<void> { return abuse.finishAbuseVm(tenant(this), id, account); }
-  sampleAbuseVm(id:string, egressBytes?:number): Promise<AbuseStatus> { return abuse.sampleAbuseVm(tenant(this), id, egressBytes); }
   suspendAbuse(reason:string, operator?:string): Promise<AbuseSuspendResult> { return abuse.suspendAbuse(tenant(this), reason, operator); }
   unsuspendAbuse(reason?:string, operator?:string): Promise<AbuseUnsuspendResult> { return abuse.unsuspendAbuse(tenant(this), reason, operator); }
   abuseWorkflowVmStopped(vmId:string): Promise<void> { return abuse.abuseWorkflowVmStopped(tenant(this), vmId); }
   abuseWorkflowVmResumed(vmId:string): Promise<void> { return abuse.abuseWorkflowVmResumed(tenant(this), vmId); }
   abuseWorkflowVmNeedsRecovery(vmId:string, reason:string): Promise<void> { return abuse.abuseWorkflowVmNeedsRecovery(tenant(this), vmId, reason); }
   abuseWorkflowFinished(instanceId:string, outcomes:AbuseVmOutcome[]): Promise<void> { return abuse.abuseWorkflowFinished(tenant(this), instanceId, outcomes); }
-  listOpenAbuseWorkflows(kind?:"stop"|"unsuspend"): Promise<string[]> { return abuse.listOpenAbuseWorkflows(tenant(this), kind); }
   getAbuseWorkflow(instanceId:string): Promise<AbuseWorkflowRecord|null> { return abuse.getAbuseWorkflow(tenant(this), instanceId); }
   forceRetireAbuseVm(vmId:string, reason:string, operator?:string): Promise<AbuseStatus> { return abuse.forceRetireAbuseVm(tenant(this), vmId, reason, operator); }
   raiseAbuseQuota(input:Partial<AbuseQuotas>, operator?:string): Promise<AbuseStatus> { return abuse.raiseAbuseQuota(tenant(this), input, operator); }
   override alarm(): Promise<void> { return runtime.alarm(tenant(this)); }
   compatTimerSet(namespace: string, id: string, dueAt: number | null): Promise<void> { return compat.compatTimerSet(tenant(this), namespace, id, dueAt); }
-  compatTimerGet(namespace: string, id: string): Promise<number | null> { return compat.compatTimerGet(tenant(this), namespace, id); }
-  private fireCompatTimers(): Promise<number | null> { return compat.fireCompatTimers(tenant(this)); }
   owePendingCost(input: Parameters<typeof ledger.owePendingCost>[1]): Promise<{ queued: true }> { return ledger.owePendingCost(tenant(this), input); }
   assertModelCostResolved(model: string): Promise<void> { return ledger.assertModelCostResolved(tenant(this), model); }
   listPendingCosts(): ReturnType<typeof ledger.listPendingCosts> { return ledger.listPendingCosts(tenant(this)); }
@@ -194,9 +188,6 @@ export class TenantDO extends DurableObject<Env> {
   acceptVerifiedInvite(token: string, accountId: string) {
     return invites.acceptVerifiedInvite(tenant(this), token, accountId);
   }
-  removeMemberWithKeys(tenantId: string, accountId: string, actorId: string) {
-    return members.changeMembership(tenant(this), { action: "remove", tenantId, accountId, actorId, revokeKeys: true });
-  }
   // A directory on an older release must refuse a change before mutating membership without its OAuth cutoff.
   changeMembershipWithOAuthCutoffs(input: MembershipChange) { return members.changeMembership(tenant(this), input); }
   applyMemberWithOAuthCutoffs(input: MemberRevision & OAuthCutoffs) {
@@ -211,7 +202,6 @@ export class TenantDO extends DurableObject<Env> {
   async listMemberships(accountId: string) { return members.listMemberships(tenant(this), accountId); }
   async listTeamMembers(tenantId: string) { return members.listTeamMembers(tenant(this), tenantId); }
   async getMembership(tenantId: string, accountId: string) { return members.getMembership(tenant(this), tenantId, accountId); }
-  changeMembership(input: MembershipChange) { return members.changeMembership(tenant(this), input); }
   async ackTeamSync(tenantId: string, accountId: string, rev: number) { return members.ackTeamSync(tenant(this), tenantId, accountId, rev); }
   async getAccountNames(ids: string[]) { return members.getAccountNames(tenant(this), ids); }
   applyMember(input: MemberRevision) { return keys.applyMember(tenant(this), input, input.revokeKeysRev ?? 0); }
@@ -267,12 +257,6 @@ export class TenantDO extends DurableObject<Env> {
   }
   getAdmissionQueuePosition(runId: string): ReturnType<typeof admissionQueue.getAdmissionQueuePosition> {
     return admissionQueue.getAdmissionQueuePosition(tenant(this), runId);
-  }
-  setAdmissionQueueLimits(input: Parameters<typeof admissionQueue.setAdmissionQueueLimits>[1]): ReturnType<typeof admissionQueue.setAdmissionQueueLimits> {
-    return admissionQueue.setAdmissionQueueLimits(tenant(this), input);
-  }
-  drainAdmissionQueue(): Promise<void> {
-    return admissionQueue.drainAdmissionQueue(tenant(this));
   }
   acquireBrowserSessionLease(agentId: string, sessionId: string, ttlMs: number): Promise<{ ok: boolean; open: number; limit: number }> { return agents.acquireBrowserSessionLease(tenant(this), agentId, sessionId, ttlMs); }
   releaseBrowserSessionLease(agentId: string, sessionId: string): Promise<void> { return agents.releaseBrowserSessionLease(tenant(this), agentId, sessionId); }
@@ -434,7 +418,6 @@ export class TenantDO extends DurableObject<Env> {
   completeV1Migration(input: Parameters<typeof accounts.completeV1Migration>[1]): Promise<boolean> { return accounts.completeV1Migration(tenant(this), input); }
   releaseV1MigrationLease(input: Parameters<typeof accounts.releaseV1MigrationLease>[1]): Promise<void> { return accounts.releaseV1MigrationLease(tenant(this), input); }
   getV1Migration(v1Tenant: string): Promise<(V1MigrationClaim & { matchedBy: string | null; summary: unknown }) | null> { return accounts.getV1Migration(tenant(this), v1Tenant); }
-  listV1Migrations(): Promise<Array<Omit<V1MigrationClaim, "apply"> & { matchedBy: string | null }>> { return accounts.listV1Migrations(tenant(this)); }
   registerChannelRoute(channelId: string, tenantId: string): Promise<{ created: boolean }> { return channels.registerChannelRoute(tenant(this), channelId, tenantId); }
   resolveChannelRoute(channelId: string): Promise<string | null> { return channels.resolveChannelRoute(tenant(this), channelId); }
   registerChannelEmailRoute(address: string, channelId: string, tenantId: string): Promise<void> { return channels.registerChannelEmailRoute(tenant(this), address, channelId, tenantId); }

@@ -29,10 +29,6 @@ export function validateVaultId(s: VaultScope, rawId: string, kind: "vault" | "c
   return rawId;
 }
 
-export function vaultParamId(c: C, s: VaultScope, key: "id" | "cid", kind: "vault" | "credential"): string {
-  return validateVaultId(s, c.req.param(key) ?? "", kind);
-}
-
 export interface OAuthPatchOpts {
   futureExpiry: boolean; clearExpiryOnNewToken: boolean; emptyStringClearsScope: boolean;
   enforceAuthMethodMatch: boolean; quotedErrors?: boolean;

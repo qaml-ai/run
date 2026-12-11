@@ -1,3 +1,4 @@
+import { TimerTenant } from "../helpers/timer-tenant.ts";
 import app, { AgentDO as RuntimeAgentDO, OpenAIAutomationWorkflow as RuntimeAutomationWorkflow, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
 import { registerAutomationInternalFetch } from "../../worker/src/compat/openai/automation-workflow.ts";
 import { automationOccurrenceId, fireOpenAIAutomation } from "../../worker/src/compat/openai/routes.ts";
@@ -26,7 +27,7 @@ let failInvocationRecords = false;
 export class DurableTaskDO extends EvictableDurableTaskDO<Env> {}
 
 /** TenantDO wrapper that can fail invocation records for testing. */
-export class TenantDO extends RuntimeTenantDO {
+export class TenantDO extends TimerTenant {
   failInvocationRecords(on: boolean): void {
     failInvocationRecords = on;
   }
@@ -40,7 +41,7 @@ export class TenantDO extends RuntimeTenantDO {
   /** Fires one automation's facade timer now, as the alarm would at its time (a pending retry included). */
   async fireTimerNow(id: string): Promise<number | null> {
     this.ctx.storage.sql.exec(`UPDATE compat_timers SET retry_at = 0 WHERE namespace = 'oai.automation' AND id = ?1`, id);
-    await (this as unknown as { fireCompatTimers(): Promise<number | null> }).fireCompatTimers();
+    await this.fireTimers();
     return this.compatTimerGet("oai.automation", id);
   }
 }
@@ -100,7 +101,7 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
       case "lose-starts": loseStarts = Number(q.get("count") ?? "1"); return Response.json({ ok: true });
       case "lose-starts-left": return Response.json(loseStarts);
       case "timer": {
-        const stub = env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RuntimeTenantDO;
+        const stub = env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as TenantDO;
         return Response.json({ timer: await stub.compatTimerGet("oai.automation", q.get("id")!) });
       }
       case "run-starts": return Response.json(runStarts);

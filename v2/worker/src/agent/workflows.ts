@@ -81,7 +81,6 @@ import {
   getWorkflowWaits,
   hasDueWaitingRowTx,
   hasInteractiveWaitingRowTx,
-  hasResumableRunningWorkflows,
   isAttemptEpochCurrent,
   listWaitingChildAgentsTx,
   listWaitingMcpTasksTx,

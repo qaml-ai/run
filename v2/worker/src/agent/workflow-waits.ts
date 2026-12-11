@@ -37,7 +37,6 @@ import {
   isWorkflowInflightEnvelope,
   isWorkflowResumeToolEnvelope,
   isWorkflowStepEnvelope,
-  WF_CTRL_ENVELOPE_KEY,
   WF_CTRL_KEY_PREFIX,
   WF_ERROR_ENVELOPE_KEY,
   WF_INFLIGHT_ENVELOPE_KEY,
@@ -53,7 +52,6 @@ import {
   type WorkflowSettledWaitStep,
   type WorkflowWaitSummary,
 } from "../workflows.ts";
-import { armDeliveryAlarmAndDrain } from "./delivery.ts";
 
 /**
  * Durable recovery alarm job for active workflows. Matches `PI_ACTIVE_INTERVAL_MS` (30 s) so one aligned

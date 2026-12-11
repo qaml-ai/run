@@ -7,6 +7,7 @@
  * `memory-stores.ts`, `history-stores.ts`, `dreams.ts`, and `AgentDO.triggerDream`,
  * registered from `hosted-mcp.ts` via a single `registerMemoryTools(...)` call.
  */
+import { withStoreErrors } from "./store-routes.ts";
 import { z } from "zod";
 import { getAgentStub } from "./agent/shared.ts";
 import { assertTenantScope } from "./auth.ts";
@@ -398,29 +399,9 @@ function requireDeleteConfirm(confirm: boolean | undefined, action: string): voi
   }
 }
 
-async function runMemory<T>(fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (err) {
-    throw memoryErrorToApiError(err);
-  }
-}
-
-async function runHistory<T>(fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (err) {
-    throw historyErrorToApiError(err);
-  }
-}
-
-async function runDream<T>(fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (err) {
-    throw dreamErrorToApiError(err);
-  }
-}
+const runMemory = withStoreErrors(memoryErrorToApiError);
+const runHistory = withStoreErrors(historyErrorToApiError);
+const runDream = withStoreErrors(dreamErrorToApiError);
 
 const READ_ANN: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const WRITE_DESTRUCTIVE_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };

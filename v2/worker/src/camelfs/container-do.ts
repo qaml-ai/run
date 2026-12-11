@@ -4,7 +4,7 @@ import { DeadlineError, FetchError, fetchChecked, readBodyCapped, sleep, withTim
 import { ENV_TRANSIENT_MAX_ATTEMPTS, ENV_TRANSIENT_RETRY_BASE_MS, envBuildRetryDelayMs, isTransientEnvBuildError } from "./env-retry.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { claimIsolateFirst } from "../lib/isolate-first.ts";
-import { bindingPendingError, containerBindingPending, lineageBindingPending, refuseBindingPending } from "./transfer-window.ts";
+import { bindingPendingError, containerBindingPending, lineageBindingPending, refuseBindingPending } from "../lib/transfer-window.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
 import {
   CHUNK_INDEX_MIN_BYTES, chunkIndexingStream, chunkIndexKey, decodeVmLineage, getObject, objectKey, putChunkIndex, storeVerifiedBlob,

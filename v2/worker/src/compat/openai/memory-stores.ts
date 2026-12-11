@@ -7,7 +7,7 @@
  * - Formats OpenAI wire envelopes (`agents.memory_store`, `agents.memory_note`, `agents.memory_note.metadata`,
  *   `agents.memory_note.deleted`) and TokenPage / CursorPage pagination.
  */
-import { Buffer } from "node:buffer";
+import { decodeTokenCursor, encodeTokenCursor, parseLimit, parseOrder, rejectUnknown, toEpochSec } from "./store-helpers.ts";
 import type { Context, Hono } from "hono";
 import * as core from "../../memory-stores.ts";
 import type { Env } from "../../types.ts";
@@ -21,48 +21,6 @@ const STORE_FIELDS = new Set(["name", "metadata"]);
 const NOTE_CREATE_FIELDS = new Set(["path", "content"]);
 const NOTE_UPDATE_FIELDS = new Set(["content", "expected_revision"]);
 const MAX_NOTE_CONTENT_BYTES = core.MAX_MEMORY_BYTES;
-
-function toEpochSec(iso: string): number {
-  const ms = Date.parse(iso);
-  return Number.isFinite(ms) ? Math.floor(ms / 1000) : Math.floor(Date.now() / 1000);
-}
-
-function rejectUnknown(body: Json, allowed: ReadonlySet<string>): void {
-  for (const k of Object.keys(body)) {
-    if (!allowed.has(k)) {
-      throw new OpenAICompatError(400, "invalid_request_error", `Unknown parameter: '${k}'.`, "unknown_parameter", k);
-    }
-  }
-}
-
-function encodeTokenCursor(id: string): string {
-  return Buffer.from(JSON.stringify({ a: id }), "utf8").toString("base64url");
-}
-
-function decodeTokenCursor(raw: string): string {
-  try {
-    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as { a?: unknown };
-    if (typeof parsed.a === "string" && parsed.a.length > 0 && parsed.a.length <= 128) return parsed.a;
-  } catch {
-    // fall through
-  }
-  return raw;
-}
-
-function parseLimit(raw: string | undefined, def = 20): number {
-  if (raw === undefined || raw === "") return def;
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < 1 || n > 100) {
-    throw invalid("`limit` must be an integer between 1 and 100.", "limit");
-  }
-  return n;
-}
-
-function parseOrder(raw: string | undefined): "asc" | "desc" {
-  if (raw === undefined || raw === "") return "desc";
-  if (raw !== "asc" && raw !== "desc") throw invalid("`order` must be 'asc' or 'desc'.", "order");
-  return raw;
-}
 
 function memCtx(ctx: Ctx): core.MemoryCtx {
   return { env: ctx.env, tenantId: ctx.auth.tenantId, tenant: ctx.tenant };

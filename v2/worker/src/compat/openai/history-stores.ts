@@ -6,7 +6,7 @@
  * - Attaches sessions referencing `{ type: "history", store_id }` into the core store so cross-session FTS5 search
  *   works both from OpenAI agent loops (`history_search` / `history_read` / `history_list`) and `/v2/history-stores`.
  */
-import { Buffer } from "node:buffer";
+import { decodeTokenCursor, encodeTokenCursor, parseLimit, parseOrder, rejectUnknown, toEpochSec } from "./store-helpers.ts";
 import type { Context, Hono } from "hono";
 import * as core from "../../history-stores.ts";
 import type { Env } from "../../types.ts";
@@ -17,48 +17,6 @@ import type { Ctx } from "./routes.ts";
 type C = Context<{ Bindings: Env }>;
 
 const STORE_FIELDS = new Set(["name", "metadata"]);
-
-function toEpochSec(iso: string): number {
-  const ms = Date.parse(iso);
-  return Number.isFinite(ms) ? Math.floor(ms / 1000) : Math.floor(Date.now() / 1000);
-}
-
-function rejectUnknown(body: Json, allowed: ReadonlySet<string>): void {
-  for (const k of Object.keys(body)) {
-    if (!allowed.has(k)) {
-      throw new OpenAICompatError(400, "invalid_request_error", `Unknown parameter: '${k}'.`, "unknown_parameter", k);
-    }
-  }
-}
-
-function encodeTokenCursor(id: string): string {
-  return Buffer.from(JSON.stringify({ a: id }), "utf8").toString("base64url");
-}
-
-function decodeTokenCursor(raw: string): string {
-  try {
-    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as { a?: unknown };
-    if (typeof parsed.a === "string" && parsed.a.length > 0 && parsed.a.length <= 128) return parsed.a;
-  } catch {
-    // fall through
-  }
-  return raw;
-}
-
-function parseLimit(raw: string | undefined, def = 20): number {
-  if (raw === undefined || raw === "") return def;
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < 1 || n > 100) {
-    throw invalid("`limit` must be an integer between 1 and 100.", "limit");
-  }
-  return n;
-}
-
-function parseOrder(raw: string | undefined): "asc" | "desc" {
-  if (raw === undefined || raw === "") return "desc";
-  if (raw !== "asc" && raw !== "desc") throw invalid("`order` must be 'asc' or 'desc'.", "order");
-  return raw;
-}
 
 function histCtx(ctx: Ctx): core.HistoryCtx {
   return { env: ctx.env, tenantId: ctx.auth.tenantId, tenant: ctx.tenant };

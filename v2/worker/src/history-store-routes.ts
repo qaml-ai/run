@@ -1,7 +1,7 @@
 /**
  * Native v2 HTTP routes for core history stores (`/v2/history-stores*`).
  */
-import type { Context, Hono } from "hono";
+import type { Hono } from "hono";
 import {
   attachAgentRefToHistoryStore,
   createHistoryStore,
@@ -16,21 +16,9 @@ import {
   readHistoryStoreAgent,
   searchHistoryStore,
   updateHistoryStore,
-  type HistoryCtx,
 } from "./history-stores.ts";
-import { getTenantStub } from "./tenant-rpc.ts";
-import { ApiError, type AuthContext, type Env } from "./types.ts";
-
-type C = Context<{ Bindings: Env }>;
-type Json = Record<string, unknown>;
-type TenantRouteFn = (
-  scope: string | readonly string[],
-  fn: (c: C, auth: AuthContext) => Response | Promise<Response>,
-) => (c: C) => Promise<Response>;
-
-function histCtx(c: C, auth: AuthContext): HistoryCtx {
-  return { env: c.env, tenantId: auth.tenantId, tenant: getTenantStub(c.env, auth.tenantId) };
-}
+import { readBody, storeContext as histCtx, withStoreErrors, type TenantRouteFn } from "./store-routes.ts";
+import { ApiError, type Env } from "./types.ts";
 
 function parseLimit(raw: string | undefined, def = 50): number {
   if (raw === undefined || raw === "") return def;
@@ -41,31 +29,7 @@ function parseLimit(raw: string | undefined, def = 50): number {
   return n;
 }
 
-async function readBody(c: C, optional = false): Promise<Json> {
-  const text = await c.req.text();
-  if (!text.trim()) {
-    if (optional) return {};
-    throw new ApiError(400, "invalid_request", "JSON request body is required");
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new ApiError(400, "invalid_json", "Request body must be valid JSON");
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
-  }
-  return parsed as Json;
-}
-
-async function run<T>(fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (err) {
-    throw historyErrorToApiError(err);
-  }
-}
+const run = withStoreErrors(historyErrorToApiError);
 
 export function registerHistoryStoreRoutes(app: Hono<{ Bindings: Env }>, tenantRoute: TenantRouteFn): void {
   const READ = "agent:read";

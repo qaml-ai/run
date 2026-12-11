@@ -89,7 +89,7 @@ export const API_ERROR_CODES = {
   browser_wait_timeout: { status: 504, retryable: true },
   budget_required: { status: 400 },
   builtin_unavailable: { status: 400 },
-  /** A camelFS object woken on a Worker version without its DO bindings (a script transfer; camelfs/transfer-window.ts). */
+  /** A camelFS object woken on a Worker version without its DO bindings (a script transfer; lib/transfer-window.ts). */
   camelfs_binding_pending: { status: 503, retryable: true },
   camelfs_gc_not_configured: { status: 503 },
   camelfs_gc_owner_deleted: { status: 409 },
@@ -438,7 +438,7 @@ export const API_ERROR_CODES = {
   swarm_timeout: { status: 504, retryable: true },
   swarm_too_many_items: { status: 400 },
   task_running: { status: 409 },
-  /** A TenantDO object woken on a Worker version without its TENANT_DO binding (a script transfer; tenant/transfer-window.ts). */
+  /** A TenantDO object woken on a Worker version without its TENANT_DO binding (a script transfer; lib/transfer-window.ts). */
   tenant_binding_pending: { status: 503, retryable: true },
   team_change_pending: { status: 503, retryable: true },
   team_full: { status: 409 },

@@ -1,6 +1,5 @@
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import {
-  ROOT_CONVERSATION_ID,
   type AgentChange,
   type Conversation,
   type ConversationInit,

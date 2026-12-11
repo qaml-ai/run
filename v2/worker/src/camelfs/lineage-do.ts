@@ -6,7 +6,7 @@ import { randomId } from "../crypto.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { activationOf, newActivation, type Activation } from "../lib/isolate-first.ts";
-import { BINDING_PENDING_CODE, isBindingPending, lineageBindingPending, refuseBindingPending } from "./transfer-window.ts";
+import { BINDING_PENDING_CODE, isBindingPending, lineageBindingPending, refuseBindingPending } from "../lib/transfer-window.ts";
 import { ApiError, extractApiError, type Env, type RpcStub } from "../types.ts";
 import type {
   CamelFsCommitInfo,
@@ -4851,7 +4851,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     onCommitted?: (commit: CamelFsVmExecResult["commit"]) => void,
     eventSource: RepoEventSource = "agent",
   ): Promise<CamelFsVmExecResult["commit"]> {
-    const meta = this.requireLineage();
+    this.requireLineage();
     for (let attempt = 0; ; attempt++) {
       const vm = this.getVmRow(vmId);
       if (!vm || vm.state !== "running") {
