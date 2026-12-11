@@ -42,7 +42,7 @@ function assertTeamsEnabled(env: Pick<Env, "TEAMS_ENABLED">): void {
   if (!teamsEnabled(env)) throw apiError("not_found", "Teams are not enabled on this deployment");
 }
 
-async function teamName(env: Env, tenantId: string): Promise<string> {
+export async function teamName(env: Env, tenantId: string): Promise<string> {
   const profile = await getTenantStub(env, tenantId).getProfile();
   if (!profile) throw apiError("tenant_not_found", "Team not found");
   return profile.name;
