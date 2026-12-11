@@ -16,7 +16,7 @@ import { sendOpsAlert } from "../canary.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { BLOCK_ALERT_INTERVAL_MS, computeFundingHeadroom, fundingWarnings, isConfiguredFirstPartyTenant, type FundingHeadroom } from "../funding-guard.ts";
 import { isProductionRuntime } from "../lib/runtime-env.ts";
-import { ApiError } from "../types.ts";
+import { ApiError, type CostSource } from "../types.ts";
 import { TENANT_PENDING_COSTS_JOB, type TenantProfile, platformCreditReserve, roundUsd } from "./shared.ts";
 import { abuseControls } from "./abuse.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
@@ -198,6 +198,7 @@ export async function resolvePendingCosts(t: Tenant): Promise<number | null> {
         outputTokens: 0,
         vmMs: 0,
         costUsd: cost,
+        costSource: "openrouter",
         responseCount: 0,
         note: extra.note ?? `OpenRouter generation ${row.generation_id}`,
         ...(extra.agentId ? { agentId: extra.agentId } : {}),
@@ -819,6 +820,7 @@ export async function settleUsage(t: Tenant, input: {
      * first, then starter credit, and only the uncovered remainder is charged to the balance (never below zero).
      */
     costUsd: number;
+    costSource?: CostSource;
     note?: string;
     agentId?: string;
     actor?: string;
@@ -937,12 +939,13 @@ export async function settleUsage(t: Tenant, input: {
         : platformDue;
       const remaining = currentBalance - charge;
       t.ctx.storage.sql.exec(
-        `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at)
-           VALUES (?1, ?2, ?3, 'usage', ?4, ?5)`,
+        `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, cost_source, created_at)
+           VALUES (?1, ?2, ?3, 'usage', ?4, ?5, ?6)`,
         randomId("led", 8),
         input.refId,
         -charge,
         input.note ?? null,
+        input.costSource ?? null,
         now,
       );
       // BYOK meters the cash charge after infra credit and clamping, plus any starter-covered part. Platform usage

@@ -14,12 +14,15 @@ import type { Env } from "./types.ts";
 
 export { v2ModelCatalog, type ModelCostSpec, type ModelCostTier, type ModelUnavailableReason, type V2ModelCatalogEntry };
 
-export interface V2ModelView extends Omit<V2ModelCatalogEntry, "contextWindow" | "maxTokens" | "cost"> {
+export const OPENROUTER_PRICING_NOTE = "At cost via OpenRouter";
+export const OPENROUTER_PRICING_URL = "https://openrouter.ai/models";
+
+export interface V2ModelView extends Omit<V2ModelCatalogEntry, "contextWindow" | "maxTokens"> {
   /** Null only for a tenant's alias it declared nothing about. */
   contextWindow: number | null;
   maxTokens: number | null;
-  /** Null for a tenant's own alias: camelRun does not bill it. */
-  cost: ModelCostSpec | null;
+  pricingNote?: string;
+  pricingUrl?: string;
   available: boolean;
   unavailableReason?: ModelUnavailableReason;
   /** With `unavailableReason: "model_retired"`: the model to move to. camelRun never runs it in this one's place. */
@@ -61,6 +64,7 @@ export async function listV2Models(
     const retirement = reason === "model_retired" ? modelRetirement(m.id) : undefined;
     return {
       ...m,
+      ...(m.provider === "openrouter" ? { pricingNote: OPENROUTER_PRICING_NOTE, pricingUrl: OPENROUTER_PRICING_URL } : {}),
       available: !reason,
       ...(reason ? { unavailableReason: reason } : {}),
       ...(retirement ? { replacement: retirement.replacement, retiredOn: retirement.retiredOn } : {}),
@@ -109,8 +113,11 @@ export async function listV2Models(
 export const MODELS_PAGE_DEFAULT = 30;
 export const MODELS_PAGE_MAX = 100;
 
-/** The fields an agent needs to pick a model. `cost` is USD per million tokens, as in the full view. */
-export type V2ModelCompactView = Pick<V2ModelView, "id" | "provider" | "modelId" | "reasoning" | "contextWindow" | "available" | "unavailableReason" | "replacement"> & {
+/** The fields an agent needs to pick a model (`cost` is null with `pricingNote` for OpenRouter). */
+export type V2ModelCompactView = Pick<
+  V2ModelView,
+  "id" | "provider" | "modelId" | "reasoning" | "contextWindow" | "pricingNote" | "pricingUrl" | "available" | "unavailableReason" | "replacement"
+> & {
   cost: { input: number; output: number } | null;
 };
 
@@ -122,6 +129,8 @@ export function compactModelView(m: V2ModelView): V2ModelCompactView {
     reasoning: m.reasoning,
     contextWindow: m.contextWindow,
     cost: m.cost ? { input: m.cost.input, output: m.cost.output } : null,
+    ...(m.pricingNote ? { pricingNote: m.pricingNote } : {}),
+    ...(m.pricingUrl ? { pricingUrl: m.pricingUrl } : {}),
     available: m.available,
     ...(m.unavailableReason ? { unavailableReason: m.unavailableReason } : {}),
     ...(m.replacement ? { replacement: m.replacement } : {}),

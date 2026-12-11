@@ -567,6 +567,7 @@ export interface RunUsage {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   costUsd: number;
+  costSource?: "openrouter" | "estimate";
   vmMs: number;
   /** What `vmMs` cost (included in `costUsd`): each command's VM time at its instance type's price, Cloudflare's cost. */
   vmUsd?: number;
@@ -756,6 +757,8 @@ export interface ModelInfo {
   id: string;
   provider: string;
   available: boolean;
+  pricingNote?: string;
+  pricingUrl?: string;
   unavailableReason?: string;
   [key: string]: unknown;
 }

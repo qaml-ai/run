@@ -155,16 +155,13 @@ from probing each model through the runtime several times
 should pick a model that says `true`.
 
 Any model OpenRouter serves can be named as `openrouter/<its id>`, including one
-released today and not in `GET /v1/models`. The runtime looks that one model up when an
-agent takes it, and the agent keeps its context window, longest reply, images and price.
-On platform credits such a call is billed what OpenRouter itself reports charging for it;
-if a response carries no cost, the tokens are billed at OpenRouter's published price for
-the model (`GET https://openrouter.ai/api/v1/models`, refreshed at most every six hours,
-with the last good copy used if OpenRouter cannot be reached). With no known price at all
-(a model OpenRouter does not list, a router model with variable pricing, or OpenRouter
-unreachable before any copy was cached) a run on platform credits is refused with a 400
-`model_price_unknown`, never billed at a guess. With your own OpenRouter key (BYOK) the
-call is not billed to credits and needs no price.
+released today and not in `GET /v2/models` (OpenRouter models show as **At cost via
+OpenRouter**, [openrouter.ai/models](https://openrouter.ai/models)).
+On platform credits every `openrouter/*` call bills what OpenRouter reports (`usage.cost`,
+or `/api/v1/generation` if omitted), falling back to OpenRouter's live table (`GET https://openrouter.ai/api/v1/models`,
+synced via cron / 6h cache, stale fallback if unreachable; `costSource: "openrouter" | "estimate"`).
+With no known price at all (not listed, no reported cost, or unreachable before caching) a
+platform-credit run fails with `400 model_price_unknown`. BYOK runs need no price.
 If OpenRouter has no such model, or lists no tool support for it, making the agent fails
 with a 400 that says so. If OpenRouter cannot be reached and no copy of its list was ever cached, the run fails with
 `model_context_unknown`: no context window or reply limit is guessed.
@@ -206,8 +203,8 @@ better or cheaper model without touching agents:
   `openrouter/meta/muse-ember`.
 - `camelrun/strong`, for judgment (review, plan, decide, final answers):
   `openrouter/google/gemini-4-carbon` on OpenRouter's flex
-  [service tier](https://openrouter.ai/docs/guides/features/service-tiers), half the default
-  tier's price ($1/$5 per million tokens in and out, $0.05 cached, against $2/$10) and slower.
+  [service tier](https://openrouter.ai/docs/guides/features/service-tiers) (slower, lower cost tier; billed
+  **at cost via OpenRouter** — see [openrouter.ai/models](https://openrouter.ai/models)).
   When flex has no capacity, a request waits for it, asking again with backoff for up to 30
   seconds, then is made on the default tier; the rest of that turn stays there. `GET /v1/models`
   lists each route's tier as `serviceTiers`.

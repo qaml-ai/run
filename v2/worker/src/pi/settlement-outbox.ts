@@ -2,7 +2,7 @@ import { logSettlementFailure, type SettleUsageInput } from "../settlement.ts";
 import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import type { Env } from "../types.ts";
+import type { CostSource, Env } from "../types.ts";
 import { accrueAgentTime, calculateAgentTimeCostUsd, calculateVmCostUsd } from "./models.ts";
 import { concreteModelId } from "../model-ids.ts";
 
@@ -184,7 +184,7 @@ export async function reconcileUnsettledRuns(
   const enqueued: string[] = [];
   let fallbackModel: string | undefined;
   for (const row of rows) {
-    let usage: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; vmMs?: number; agentMs?: number; costUsd?: number; byok?: boolean } = {};
+    let usage: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; vmMs?: number; agentMs?: number; costUsd?: number; costSource?: CostSource; byok?: boolean } = {};
     try {
       usage = JSON.parse(row.usage_json) as typeof usage;
     } catch {
@@ -212,6 +212,7 @@ export async function reconcileUnsettledRuns(
           vmMs,
           agentMs,
           costUsd,
+          ...(usage.costSource ? { costSource: usage.costSource } : {}),
           note: `Agent ${billing.agentKey} (${billing.agentId})`,
           agentId: billing.agentId,
           ...(row.actor ? { actor: row.actor } : {}),

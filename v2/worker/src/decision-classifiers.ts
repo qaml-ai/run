@@ -18,7 +18,7 @@ import type { ClassifierModel, ClassifierQuestion, ClassifierResult, JsonObject 
 import * as workersAiSystemOne from "@earendil-works/pi-ai/api/cloudflare-workers-ai-system-one";
 import * as systemOne from "@earendil-works/pi-ai/api/typesafe-system-one";
 import type { ModelCostSpec } from "./model-catalog-data.ts";
-import { ApiError, type Env } from "./types.ts";
+import { ApiError, type CostSource, type Env } from "./types.ts";
 
 export type DecisionHost = "openrouter" | "cloudflare";
 
@@ -105,6 +105,7 @@ export interface JevResult {
   outputTokens: number;
   /** The host's reported charge when present (OpenRouter), else tokens x the model's list price. */
   costUsd: number;
+  costSource?: CostSource;
 }
 
 /**
@@ -205,8 +206,16 @@ export async function classifyWithJev(params: {
   }
   const inputTokens = (result.usage?.input ?? 0) + (result.usage?.cacheRead ?? 0);
   const outputTokens = result.usage?.output ?? 0;
-  const costUsd = result.usage?.cost?.totalFromProvider
-    ? result.usage.cost.total
+  const reported = result.usage?.cost;
+  const providerBilled = reported?.totalFromProvider === true && Number.isFinite(reported.total) && reported.total >= 0;
+  const costUsd = providerBilled
+    ? Number(reported.total.toFixed(8))
     : Number(((inputTokens * spec.cost.input + outputTokens * spec.cost.output) / 1_000_000).toFixed(8));
-  return { answers, inputTokens, outputTokens, costUsd };
+  return {
+    answers,
+    inputTokens,
+    outputTokens,
+    costUsd,
+    ...(spec.host === "openrouter" ? { costSource: providerBilled ? "openrouter" : "estimate" } : {}),
+  };
 }

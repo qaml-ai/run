@@ -214,8 +214,8 @@ function DefaultRow({ option }: { option: DefaultOption }) {
 }
 
 function ModelRow({ model, typed }: { model: Model; typed: boolean }) {
-  // A null cost is the account's own model alias, which camelRun doesn't bill.
-  const price = model.cost ? formatPricePerMillion(model.cost) : "Your key";
+  // A null cost is either an OpenRouter pass-through model (which has pricingNote) or the account's own alias.
+  const price = model.pricingNote ?? (model.cost ? formatPricePerMillion(model.cost) : "Your key");
   const prefix = model.modelId && model.id.endsWith(model.modelId) ? model.id.slice(0, model.id.length - model.modelId.length) : "";
   return (
     <Combobox.Item

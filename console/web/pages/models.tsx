@@ -60,7 +60,7 @@ const UNAVAILABLE_WHY: Partial<Record<NonNullable<Model["unavailableReason"]>, s
 /** Included (your credit), your key, or why not. Matches the model picker's words. */
 function accessOf(model: Model, own: Set<string>): Access {
   if (model.available) {
-    const mine = keyProviders(model.provider).some(provider => own.has(provider)) || model.cost === null;
+    const mine = keyProviders(model.provider).some(provider => own.has(provider)) || (model.cost === null && !model.pricingNote);
     return { kind: mine ? "own" : "included" };
   }
   switch (model.unavailableReason) {
@@ -552,8 +552,15 @@ function OwnKeys({ providers, keySet, onAdd, onReplace, onRemove, onKeySet }: {
   );
 }
 
-/** "$3 / $15" in mono, or a muted dash (with why) when the account's own provider bills the model. */
+/** "$3 / $15", an OpenRouter pass-through link, or a muted dash when your provider bills it. */
 function PriceCell({ model }: { model: Model }) {
+  if (model.pricingNote) {
+    return (
+      <a href={model.pricingUrl ?? "https://openrouter.ai/models"} target="_blank" rel="noopener noreferrer" className="text-muted-foreground hover:text-foreground focus-visible:ring-ring font-sans text-xs underline underline-offset-4 whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background">
+        {model.pricingNote}
+      </a>
+    );
+  }
   if (model.cost) return <>{price(model.cost)}</>;
   return (
     <Tooltip>
@@ -660,11 +667,13 @@ function ModelList({ models, own, keySet, onAddKey }: {
                         {model.maxTokens ? <span className="lg:hidden"> · {formatTokens(model.maxTokens)} max output</span> : null}
                       </TableMeta>
                       <div className="text-[13px]/[18px] sm:hidden">
-                        {model.cost && (
+                        {model.pricingNote ? (
+                          <span className="text-muted-foreground"><PriceCell model={model} /> · </span>
+                        ) : model.cost ? (
                           <span className="text-muted-foreground">
                             <span className="font-mono text-xs">{price(model.cost)}</span>{price(model.cost) === "Free" ? "" : " per 1M"} ·{" "}
                           </span>
-                        )}
+                        ) : null}
                         <AccessCell access={access} onAddKey={() => onAddKey(model.provider)} />
                       </div>
                     </TableCell>

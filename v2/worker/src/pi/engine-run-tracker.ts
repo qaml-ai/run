@@ -1174,6 +1174,7 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
             ...(usage.vmUsd !== undefined ? { vmUsd: usage.vmUsd } : {}),
             agentMs: usage.agentMs ?? 0,
             costUsd: usage.costUsd,
+            ...(usage.costSource ? { costSource: usage.costSource } : {}),
             note: `Agent ${billingCfg.key} (${billingCfg.id})`,
             agentId: billingCfg.id,
             actor: tracker.actor,

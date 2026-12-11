@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { getTenantStub } from "./tenant-rpc.ts";
-import { ApiError, type Env } from "./types.ts";
+import { ApiError, type CostSource, type Env } from "./types.ts";
 
 export const DEFAULT_BILLING_LIMIT = 50;
 export const MAX_BILLING_LIMIT = 200;
@@ -11,6 +11,7 @@ export interface BillingActivityEntry {
   amountUsd: number;
   kind: string;
   note: string | null;
+  costSource?: CostSource;
   createdAt: number;
   agentId?: string;
   agentKey?: string | null;
@@ -89,8 +90,9 @@ export function readBillingActivity(
     amount_usd: number;
     kind: string;
     note: string | null;
+    cost_source: string | null;
     created_at: number;
-  }>(`SELECT rowid AS seq, id, ref_id, amount_usd, kind, note, created_at FROM credit_ledger
+  }>(`SELECT rowid AS seq, id, ref_id, amount_usd, kind, note, cost_source, created_at FROM credit_ledger
       ${before === undefined ? "" : "WHERE rowid < ?"} ORDER BY rowid DESC LIMIT ?`,
     ...(before === undefined ? [limit + 1] : [before, limit + 1]),
   ).toArray();
@@ -99,7 +101,7 @@ export function readBillingActivity(
   const recent = rows.slice(0, limit).map((row) => {
     const entry: BillingActivityEntry = {
       id: row.id, refId: row.ref_id, amountUsd: Number(row.amount_usd),
-      kind: row.kind, note: row.note, createdAt: Number(row.created_at),
+      kind: row.kind, note: row.note, ...(row.cost_source ? { costSource: row.cost_source as CostSource } : {}), createdAt: Number(row.created_at),
     };
     if (row.kind !== "usage" || !row.note) return entry;
     if (row.note.startsWith("voice:")) {

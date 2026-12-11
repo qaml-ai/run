@@ -153,8 +153,8 @@ older grants and unused codes that predate the change and have no account ID.
     (`a=1; b=2`), set as host-only httpOnly cookies. Sealed like every record; the model never sees the values.
 - `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, busyAgents: { busy, limit, queued }, infraCreditUsd?, autoTopUp?, usage?: [...], recent?: [...], nextCursor?, monthlyCapControl? }`
   - `recent` is one page of the credit ledger, newest first in the order entries were recorded (V2-L18): `{ id,
-    refId, amountUsd, kind, note, createdAt, agentId?, agentKey? }`, `kind` one of `usage`, `topup`, `purchase`,
-    `grant`, `refund`. `?limit=` sets the page size (1–200, default 50). `nextCursor` is opaque: pass it back as
+    refId, amountUsd, kind, note, costSource?, createdAt, agentId?, agentKey? }`, `kind` one of `usage`, `topup`,
+    `purchase`, `grant`, `refund` (`costSource` on OpenRouter usage rows is `"openrouter"` when billed from OpenRouter request or generation data, or `"estimate"` when computed from a price table, covering the model cost portion). `?limit=` sets the page size (1–200, default 50). `nextCursor` is opaque: pass it back as
     `?cursor=` for the next page; `null` means there is no more. An entry recorded while you page lands on a new first
     page, so a cursor never repeats or skips one. `?detail=false` omits `usage` and `recent` (unless `limit`/`cursor`
     asks for a ledger page). A bad `limit` or `detail` is `400 invalid_request`; an empty or altered `cursor` is
@@ -279,14 +279,14 @@ older grants and unused codes that predate the change and have no account ID.
     before. For up to a day after a deploy, an account whose data still runs older code answers a create-only `PUT`
     with `503 create_only_unavailable` and saves nothing.
 - `GET /v2/models` (scope `models:read` or `agent:read`): the models the account can use now, as one array of full
-  objects `{ id, provider, modelId, reasoning, contextWindow, maxTokens, input, cost, available, unavailableReason? }`
-  (`cost` in USD per million tokens). Filters, all optional: `provider`, `q` (case-insensitive text the id must
+  objects `{ id, provider, modelId, reasoning, contextWindow, maxTokens, input, cost, pricingNote?, pricingUrl?, available, unavailableReason? }`
+  (`cost` in USD per million tokens, or `null` for `openrouter/*` models with `pricingNote: "At cost via OpenRouter"` and `pricingUrl: "https://openrouter.ai/models"`). Filters, all optional: `provider`, `q` (case-insensitive text the id must
   contain), `reasoning=true|false`, `keyScope`, and `include=unavailable` (or `available=false`) to add the models the
   account cannot use, each with its `unavailableReason` (see docs/guides/models-and-keys.md). `?limit=` or `?cursor=`
   opts into a page instead of the array: `{ defaultModel, total, nextCursor?, models }`, `limit` 1–100 (larger is
   capped at 100, default 30), `nextCursor` passed back as `cursor` (absent on the last page), `total` the count that
   match the filters, `defaultModel` the model an agent that names none runs on. `detail=false` (paged or not) gives compact
-  entries `{ id, provider, modelId, reasoning, contextWindow, cost: { input, output }, available, unavailableReason?,
+  entries `{ id, provider, modelId, reasoning, contextWindow, cost: { input, output } | null, pricingNote?, pricingUrl?, available, unavailableReason?,
   replacement? }`. A page is an offset in catalog order, so it can shift if your provider keys change while you page.
   A bad `limit`, `reasoning` or `detail` is `400 invalid_request`; a bad `cursor` is `400 invalid_cursor`. Hosted MCP
   `list_models` takes `provider`, `query`, `reasoning`, `available`, `keyScope`, `limit`, `cursor` and `detail` and always returns
@@ -465,9 +465,10 @@ credential's `allowedHosts`, and only in the parts of the request its `inject` a
 Run-scope credentials and `attachedTo` are deferred until live bindings exist.
 
 ### Durable Keyed Agents (`/v2/agents`)
-Any `openrouter/<id>` model can be named, including ids not in `GET /v2/models`. Platform-credit runs bill the cost
-OpenRouter reports for the call, else tokens at OpenRouter's published price (cached 6h, stale copy served if the
-refresh fails). With no known price the run fails with `400 model_price_unknown`; BYOK runs are unaffected.
+Any `openrouter/<id>` model can be named (`GET /v2/models` lists `cost: null`, `pricingNote: "At cost via OpenRouter"`,
+`pricingUrl: "https://openrouter.ai/models"`). Platform-credit runs bill OpenRouter's reported cost (`costSource:
+"openrouter"`), falling back to `/api/v1/generation` or OpenRouter's live table (cron / 6h cache; `costSource:
+"estimate"`). With no known price the run fails with `400 model_price_unknown`; BYOK runs are unaffected.
 While an earlier call's cost on such a model could not be read from OpenRouter, a platform-credit run on it (started,
 queued or scheduled) fails with `model_cost_unresolved` before any provider call, as `POST /v2/runs` does; runs on the
 tenant's own key go ahead. A run keeps the payer it started with: a run that waited for an answer or recovered after a
@@ -1265,7 +1266,7 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
     webhook's `lastDelivery` (a failure adds to `consecutiveFailures`, a success resets it); recording it is best
     effort and never changes the answer. No other event has the type `webhook.test`, so `*` never gets it.
     `404 not_found`; `503 webhook_test_unavailable` while the account's runtime is still updating after a deploy.
-  - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source: "catalog" }`. It never includes a web search's or browser call's cost.
+  - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source }` (`source` is `"openrouter"` when billed from OpenRouter's request data, `"estimate"` when OpenRouter omitted cost and fell back to estimates, or `"catalog"` for other providers). It never includes a web search's or browser call's cost.
   - `usage.tool_recorded` (opt-in: only an endpoint whose `events` names it gets it; `*` does not) comes once per answered web search, per browser tool call of a run with an `actor`, and once per interactive browser session opened by a run with an `actor` (its browser time, billed when it closes, wherever it closes), from the same outbox and signing. It is retried on 5xx, 429 and transport failures without a cap; any other 4xx is final (logged, not retried). `data`:
     - `kind: "search"`: `agentId`, `runId`, `actor`, `context`, `keyScope?`, `model` (`web_search:<provider>`), `provider` (the one that answered), `fallbackFrom?` (`[{ provider, code }]`: what failed first when a listed fallback answered), `searches: 1`, `billingMode` (`platform`; `byok` when the tenant's own search key answered, at `costUsd: 0`), `costUsd`, `callId`, `cost: { usd: costUsd, source: "catalog" }`. A search that failed on every provider is no event.
     - `kind: "browser"`: the same identity, `model` (`browser:<engine>`), `provider` (`cloudflare` or `cdp`), `engine`, `browserMs` (`null` when Browser Run sent no `X-Browser-Ms-Used`; billed nothing), `billingMode` (`platform`; `byok` for the tenant's own CDP browser, at $0), `costUsd`, `callId` (`session:<sessionId>` for a session's time), `cost`. A session's event carries the identity of the run that opened it (`runId`, `actor`, `context`, `keyScope?`, stored when it opened), `closedBy`: `close` (`browser_close`), `idle` (its idle timeout), `run_end` (an ephemeral session at its run's end), `agent_delete` or `max_lifetime` (4 hours after it opened), and `idleMs` (its open time with no browser call in flight); `closedInRunId` names the later run it was closed in, when that is not the opening run. Its time joins the opening run's `usage` only when it closes in that run; otherwise it is settled on its own. A session opened by a run without an `actor` (or outside a run) sends no event.

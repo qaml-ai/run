@@ -14,6 +14,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { CamelRun } from "../sdk/src/index.ts";
+import { calculateAgentTimeCostUsd } from "../worker/src/pi/models.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ADMIN = "pending-cost-admin-secret";
@@ -35,16 +36,30 @@ function loadDirModules(dir: string) {
   return modules;
 }
 
-/** Generation lookups seen, by id; `gen-ok` lags once then answers, `gen-never` never does. */
+/** Generation lookups and /api/v1/models calls seen; `gen-ok` lags once then answers, `gen-never` never does. */
 const lookups: Record<string, number> = {};
+let modelsCalls = 0;
+let modelsFail = false;
 
 function chatStream(prompt: string): Response {
-  // The prompt says which case: its generation id (none for "case:noid"), and no usage.cost in any of them.
-  const id = prompt.includes("case:noid") ? undefined : prompt.includes("case:never") ? "gen-never" : prompt.includes("case:ok") ? "gen-ok" : "gen-priced";
+  const id = prompt.includes("case:noid")
+    ? undefined
+    : prompt.includes("case:never")
+      ? "gen-never"
+      : prompt.includes("case:ok")
+        ? "gen-ok"
+        : prompt.includes("case:reported-cost")
+          ? "gen-reported"
+          : "gen-priced";
   const base = id ? { id } : {};
+  const usage = prompt.includes("case:reported-cost")
+    ? { prompt_tokens: 1_000_000, completion_tokens: 1_000_000, total_tokens: 2_000_000, cost: 0.59, is_byok: false }
+    : prompt.includes("case:no-cost-estimate")
+      ? { prompt_tokens: 1_000_000, completion_tokens: 1_000_000, total_tokens: 2_000_000 }
+      : { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 };
   const chunks = [
     { ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: "answer" } }] },
-    { ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } },
+    { ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage },
   ];
   return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", {
     headers: { "content-type": "text/event-stream" },
@@ -64,7 +79,17 @@ async function fakeOpenRouter(request: Request): Promise<Response> {
     if (id === "gen-ok" && lookups[id] >= 2) return Response.json({ data: { id, total_cost: 0.0123 } });
     return new Response(JSON.stringify({ error: { message: "Generation not found" } }), { status: 404 });
   }
-  if (url.pathname === "/api/v1/models") return Response.json({ data: [] });
+  if (url.pathname === "/api/v1/models") {
+    modelsCalls += 1;
+    if (modelsFail) return new Response(JSON.stringify({ error: { message: "upstream unavailable" } }), { status: 503 });
+    return Response.json({
+      data: [
+        { id: "openrouter/auto", pricing: { prompt: "-1", completion: "-1" } },
+        { id: "meta/muse-ember", pricing: { prompt: "0.00000012", completion: "0.00000048" } },
+        { id: "deepseek/deepseek-v4.1-flash", pricing: { prompt: "0.00000012", completion: "0.00000048" } },
+      ],
+    });
+  }
   return new Response("not stubbed", { status: 599 });
 }
 
@@ -75,7 +100,11 @@ test.after(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
-async function start() {
+let started: Promise<{ call: (path: string, init?: RequestInit & { bearer?: string; admin?: boolean }) => Promise<Response>; tenant: (name: string) => Promise<{ tenantId: string; apiKey: string }>; origin: string; mf: Miniflare }> | undefined;
+function start() {
+  return (started ??= startOnce());
+}
+async function startOnce() {
   dir = mkdtempSync(join(tmpdir(), "camelrun-pending-cost-"));
   const out = join(dir, "worker");
   execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "worker/wrangler.jsonc", "--outdir", out], {
@@ -123,7 +152,7 @@ async function start() {
     const t = await CamelRun.createTenant({ baseUrl: origin, adminKey: ADMIN, name, initialCreditsUsd: 5 });
     return { tenantId: t.tenantId, apiKey: t.apiKey };
   };
-  return { call, tenant };
+  return { call, tenant, origin, mf: mf! };
 }
 
 async function waitFor<T>(what: string, probe: () => Promise<T | undefined>, timeoutMs = 20_000): Promise<T> {
@@ -136,13 +165,63 @@ async function waitFor<T>(what: string, probe: () => Promise<T | undefined>, tim
   }
 }
 
+test("OpenRouter calls bill reported cost with costSource recorded and cron-warmed live fallback", async () => {
+  const { call, tenant, origin, mf } = await start();
+  const ledger = async (apiKey: string) =>
+    ((await (await call("/v2/billing", { bearer: apiKey })).json()) as {
+      recent: Array<{ refId: string; amountUsd: number; costSource?: string }>;
+    }).recent;
+  const run = (apiKey: string, model: string, input: string) =>
+    call("/v2/runs", { method: "POST", bearer: apiKey, body: JSON.stringify({ model, input }) });
+
+  const worker = await mf.getWorker("camelrun-worker-v2");
+  await worker.scheduled({ cron: "*/15 * * * *", scheduledTime: new Date(Date.UTC(2026, 11, 10, 12, 35)) });
+  assert.equal(modelsCalls, 1, "cron warmed /api/v1/models");
+
+  const orTenant = await tenant("openrouter-e2e");
+  for (const path of ["/v2/models?provider=openrouter&available=false", "/v2/models?provider=openrouter&detail=false&available=false"]) {
+    const res = await call(path, { bearer: orTenant.apiKey });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as Array<{ id: string; cost: unknown; pricingNote?: string; pricingUrl?: string }> | { models: Array<{ id: string; cost: unknown; pricingNote?: string; pricingUrl?: string }> };
+    const ds = (Array.isArray(body) ? body : body.models).find((m) => m.id === "openrouter/deepseek/deepseek-v4.1-flash");
+    assert.deepEqual([ds?.cost, ds?.pricingNote, ds?.pricingUrl], [null, "At cost via OpenRouter", "https://openrouter.ai/models"], path);
+  }
+  assert.equal(modelsCalls, 1, "subsequent /v2/models calls reuse warmed table");
+
+  // Stateless run: reported usage.cost wins ($0.59, "openrouter"); missing usage.cost falls back ($0.60, "estimate").
+  const reportedRun = await (await run(orTenant.apiKey, "openrouter/deepseek/deepseek-v4.1-flash", "case:reported-cost")).json() as { id: string; usage: { costUsd: number; costSource?: string } };
+  assert.equal(reportedRun.usage.costUsd, 0.59);
+  assert.equal(reportedRun.usage.costSource, "openrouter");
+  const estRun = await (await run(orTenant.apiKey, "openrouter/deepseek/deepseek-v4.1-flash", "case:no-cost-estimate")).json() as { id: string; usage: { costUsd: number; costSource?: string } };
+  assert.equal(estRun.usage.costUsd, 0.6);
+  assert.equal(estRun.usage.costSource, "estimate");
+  const rows = await ledger(orTenant.apiKey);
+  assert.equal(rows.find((r) => r.refId === `srun:${reportedRun.id}`)?.costSource, "openrouter");
+  assert.equal(Math.abs(rows.find((r) => r.refId === `srun:${reportedRun.id}`)!.amountUsd), 0.59);
+  assert.equal(rows.find((r) => r.refId === `srun:${estRun.id}`)?.costSource, "estimate");
+
+  // Durable AgentDO run with OpenRouter reported cost records costSource: "openrouter".
+  const camel = new CamelRun({ baseUrl: origin, apiKey: orTenant.apiKey });
+  const agent = await camel.agents.upsert("deepseek-reporter", { model: "openrouter/deepseek/deepseek-v4.1-flash", instructions: "Answer briefly." });
+  const agentRun = await agent.run("case:reported-cost");
+  assert.equal(agentRun.status, "completed", JSON.stringify(agentRun.error));
+  const agentTimeUsd = calculateAgentTimeCostUsd(agentRun.usage?.agentMs ?? 0);
+  assert.equal(Number((agentRun.usage!.costUsd - agentTimeUsd).toFixed(8)), 0.59, "model portion is OpenRouter's exact reported cost");
+  assert.equal(agentRun.usage?.costSource, "openrouter");
+  const agentRow = await waitFor("durable agent ledger", async () => (await ledger(orTenant.apiKey)).find((r) => r.refId === `run:${agentRun.id}`));
+  assert.equal(agentRow.costSource, "openrouter");
+  assert.equal(Number((Math.abs(agentRow.amountUsd) - agentTimeUsd).toFixed(8)), 0.59, "ledger row equals reported model cost + agent time");
+});
+
 test("pending costs: read from OpenRouter afterwards, settled once, or unresolved and paused until an operator acts", async () => {
   const { call, tenant } = await start();
   type Pending = { refId: string; model: string; generationId: string | null; unresolvedAt: number | null };
   const pending = async (tenantId: string) =>
     ((await (await call(`/v2/admin/ops/account/pending-costs?tenantId=${encodeURIComponent(tenantId)}`, { admin: true })).json()) as { pendingCosts: Pending[] }).pendingCosts;
   const ledger = async (apiKey: string) =>
-    ((await (await call("/v2/billing", { bearer: apiKey })).json()) as { recent: Array<{ refId: string; amountUsd: number }> }).recent;
+    ((await (await call("/v2/billing", { bearer: apiKey })).json()) as {
+      recent: Array<{ refId: string; amountUsd: number; costSource?: string }>;
+    }).recent;
   const run = (apiKey: string, model: string, input: string) =>
     call("/v2/runs", { method: "POST", bearer: apiKey, body: JSON.stringify({ model, input }) });
 
@@ -159,6 +238,7 @@ test("pending costs: read from OpenRouter afterwards, settled once, or unresolve
   });
   assert.equal(settled.length, 1, "billed once");
   assert.equal(Math.abs(settled[0]!.amountUsd), 0.0123, "the exact cost OpenRouter recorded");
+  assert.equal(settled[0]!.costSource, "openrouter");
   assert.ok(lookups["gen-ok"]! >= 2, "the lookup was retried while OpenRouter lagged");
   assert.deepEqual(await pending(a.tenantId), []);
   assert.equal((await run(a.apiKey, ROUTER, "case:ok")).status, 200, "the model stays available");

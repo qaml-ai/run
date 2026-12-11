@@ -758,6 +758,7 @@ async function settleDreamCallDurably(
             cacheReadTokens: opts.completion.cacheReadTokens,
             vmMs: 0,
             costUsd: dreamCostUsd,
+            ...(opts.completion.costSource ? { costSource: opts.completion.costSource } : {}),
             note: opts.note,
             ...(opts.agentId ? { agentId: opts.agentId } : {}),
             ...(opts.isByok ? { byok: true } : {}),

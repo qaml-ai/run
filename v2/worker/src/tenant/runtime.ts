@@ -398,6 +398,7 @@ export function ensureSql(t: Tenant): void {
   }
   // #1445: a facade timer whose handler threw is retried at `retry_at`; its `due_at` (the occurrence) stays.
   ensureColumns(sql, "compat_timers", [["retry_at", "INTEGER"]]);
+  ensureColumns(sql, "credit_ledger", [["cost_source", "TEXT"]]);
   adoptLegacyAutomationSchedules(t);
   sql.exec(`
       CREATE TABLE IF NOT EXISTS ops_audit (

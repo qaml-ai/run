@@ -280,8 +280,8 @@ adjustment by an operator):
 ### Spend
 
 **Spend is `usage.platform_cost`**: what the platform pays model and tool providers for calls on its own keys, in USD.
-For model calls through the platform's OpenRouter key it includes the cost of funding OpenRouter credit
-(`AGENT_OPENROUTER_CREDIT_MULTIPLIER`, 1.055 by default). Calls on accounts' own keys and model servers are not the
+For model calls through the platform's OpenRouter key, v2 records OpenRouter's reported request cost directly
+(at cost, no multiplier). Calls on accounts' own keys and model servers are not the
 platform's spend; their model responses are counted apart (`own_key_responses`, against `platform_responses`).
 Every account's calls count here, admin tenants' and staff's included.
 

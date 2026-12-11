@@ -43,6 +43,7 @@ interface Snapshot {
   models: Record<string, DynamicOpenRouterPrice>;
   /** Every id in the live list, router and free rows included. Absent in snapshots cached before it existed. */
   listed?: Record<string, OpenRouterListing>;
+  maxRate?: { input: number; output: number };
 }
 
 let memo: Snapshot | null = null;
@@ -118,6 +119,20 @@ function parseTable(json: any): Pick<Snapshot, "models" | "listed"> {
   return { models, listed };
 }
 
+function computeMaxRate(models: Record<string, DynamicOpenRouterPrice>): { input: number; output: number } | undefined {
+  let input = 0;
+  let output = 0;
+  for (const p of Object.values(models)) {
+    if (p.input > input) input = p.input;
+    if (p.output > output) output = p.output;
+    for (const t of p.tiers ?? []) {
+      if (t.input > input) input = t.input;
+      if (t.output > output) output = t.output;
+    }
+  }
+  return input > 0 || output > 0 ? { input, output } : undefined;
+}
+
 function workersCache(): Cache | null {
   const c = (globalThis as { caches?: { default?: Cache } }).caches;
   return c?.default ?? null;
@@ -164,7 +179,7 @@ async function refresh(): Promise<void> {
     });
     const { models, listed } = parseTable(res.json());
     if (Object.keys(models).length === 0) throw new Error("openrouter models: empty table");
-    memo = { fetchedAt: Date.now(), models, listed };
+    memo = { fetchedAt: Date.now(), models, listed, maxRate: computeMaxRate(models) };
     nextAttemptAt = 0;
     await writeEdgeCache(memo);
   } catch (err) {
@@ -205,12 +220,18 @@ export function getOpenRouterListing(openRouterModelId: string): OpenRouterListi
   return base !== openRouterModelId ? (listed[base] ?? null) : null;
 }
 
+/** Highest per-1M input and output USD rates in the warmed live table (cached with the snapshot). */
+export function getMaxOpenRouterPrice(): { input: number; output: number } | undefined {
+  if (!memo) return undefined;
+  return (memo.maxRate ??= computeMaxRate(memo.models));
+}
+
 /** Test hook: seed the table directly. */
 export function seedOpenRouterPrices(
   models: Record<string, DynamicOpenRouterPrice>,
   fetchedAt = Date.now(),
   listed?: Record<string, OpenRouterListing>,
 ): void {
-  memo = { fetchedAt, models, ...(listed ? { listed } : {}) };
+  memo = { fetchedAt, models, ...(listed ? { listed } : {}), maxRate: computeMaxRate(models) };
 }
 

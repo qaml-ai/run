@@ -15,14 +15,17 @@ import {
 import { buildBillingUsageEvent } from "../worker/src/pi/extensions.ts";
 import { ApiError } from "../worker/src/types.ts";
 
-// Providers camelRun can bill on the platform key (see `platformHas` in worker/src/models.ts).
+// Providers camelRun prices statically in the catalog (see `platformHas` in worker/src/models.ts).
+// OpenRouter (`openrouter/*`) models have `cost: null` in the catalog (billed at cost via OpenRouter).
 const PLATFORM_PROVIDERS = new Set(["openai", "azure", "anthropic", "gemini", "openrouter"]);
+const STATIC_PRICE_PROVIDERS = new Set(["openai", "azure", "anthropic", "gemini"]);
 const SNAPSHOT_PATH = fileURLToPath(new URL("./fixtures/platform-model-prices.json", import.meta.url));
 
 type SnapshotRow = [id: string, cost: ModelCostSpec];
 
 function currentSnapshot(): SnapshotRow[] {
-  return v2ModelCatalog().filter((m) => PLATFORM_PROVIDERS.has(m.provider))
+  return v2ModelCatalog()
+    .filter((m): m is typeof m & { cost: ModelCostSpec } => STATIC_PRICE_PROVIDERS.has(m.provider) && m.cost !== null)
     .map((m): SnapshotRow => [m.id, m.cost])
     .sort((a, b) => a[0].localeCompare(b[0]));
 }
@@ -51,7 +54,17 @@ test("platform model prices are pinned: a pi-ai bump that drops or reprices a mo
 });
 
 test("every catalogued platform model resolves to a known, non-default price", () => {
+  let openrouterCount = 0;
   for (const m of v2ModelCatalog()) {
+    if (!m.cost) {
+      openrouterCount += 1;
+      assert.equal(m.provider, "openrouter", m.id);
+      assert.ok(m.contextWindow > 0 && m.maxTokens > 0, `${m.id} missing limits`);
+      assert.equal(typeof m.reasoning, "boolean", m.id);
+      assert.equal(modelPriceStatus(m.id), m.modelId.endsWith(":free") ? "free" : "cost_reported", m.id);
+      assert.doesNotThrow(() => assertPlatformModelPriced(m.id, false), m.id);
+      continue;
+    }
     const zero = m.cost.input <= 0 && m.cost.output <= 0;
     assert.equal(hasKnownModelPrice(m.id), !zero || modelPriceStatus(m.id) !== "unknown", m.id);
     if (!PLATFORM_PROVIDERS.has(m.provider)) continue;
@@ -61,6 +74,7 @@ test("every catalogued platform model resolves to a known, non-default price", (
     if (m.cost.tiers) continue; // 1M tokens lands in a tier; tiers are pinned by the snapshot test
     assert.equal(cost, Number((m.cost.input + m.cost.output).toFixed(8)), `${m.id} does not bill at its catalogued rate`);
   }
+  assert.ok(openrouterCount >= 373, `expected >= 373 openrouter catalog rows, got ${openrouterCount}`);
 });
 
 test("models pi-ai 1.7.0 dropped keep their pi-ai 1.6.0 prices and context windows", () => {
@@ -117,7 +131,7 @@ test("guard: no platform model bills $0 unless it is free (an openrouter :free i
   const offenders: string[] = [];
   for (const m of v2ModelCatalog()) {
     if (!PLATFORM_PROVIDERS.has(m.provider)) continue;
-    if (m.cost.input > 0 || m.cost.output > 0) {
+    if (m.cost && (m.cost.input > 0 || m.cost.output > 0)) {
       assert.equal(modelPriceStatus(m.id), "priced", m.id);
       continue;
     }
@@ -167,12 +181,12 @@ test("0-priced and variable OpenRouter routers bill OpenRouter's reported cost, 
   assert.deepEqual(unreported.costPending, { generationId: "gen-123" });
   assert.deepEqual(responseCost("openrouter/openrouter/auto", msg("openrouter/auto", {})), { costUsd: 0, pending: { generationId: null } });
   // A genuinely free :free model stays $0.
-  const freeModel = v2ModelCatalog().find((m) => m.provider === "openrouter" && m.modelId.endsWith(":free") && m.cost.input === 0);
+  const freeModel = v2ModelCatalog().find((m) => m.provider === "openrouter" && m.modelId.endsWith(":free"));
   assert.ok(freeModel);
   assert.equal(modelPriceStatus(freeModel.id), "free");
   assert.equal(responseCostUsd(freeModel.id, msg(freeModel.modelId, {})), 0);
   // A 0-priced model off OpenRouter has no cost report to bill from: refused on platform credits.
-  const zeroElsewhere = v2ModelCatalog().find((m) => m.provider === "gemini" && m.cost.input === 0 && m.cost.output === 0);
+  const zeroElsewhere = v2ModelCatalog().find((m) => m.provider === "gemini" && m.cost && m.cost.input === 0 && m.cost.output === 0);
   if (zeroElsewhere) {
     assert.equal(modelPriceStatus(zeroElsewhere.id), "unknown", zeroElsewhere.id);
     assert.throws(() => assertPlatformModelPriced(zeroElsewhere.id, false));

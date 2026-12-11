@@ -94,7 +94,7 @@ import { awaitWithRenderDeadline, normalizeSvgRasterInput, recordSvgRenderUsage,
 import type { TenantDO } from "../tenant-do.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import type { ToolApproval } from "../tool-identity.ts";
-import { ApiError, extractApiError } from "../types.ts";
+import { ApiError, extractApiError, type CostSource } from "../types.ts";
 import { combineWebTools } from "../lib/web-tool-policy.ts";
 import { ChildRunSettled, DelegateSlotAvailable } from "./park-signals.ts";
 import type {
@@ -1103,6 +1103,7 @@ export interface BillingUsageEvent {
   cacheReadTokens: number;
   cacheWriteTokens?: number;
   costUsd: number;
+  costSource?: CostSource;
   stopReason: string;
   kind?: "response" | "compaction";
   standaloneCompaction?: { isByok: boolean };
@@ -1186,8 +1187,8 @@ export function buildBillingUsageEvent(
   const cacheReadTokens = message.usage?.cacheRead ?? 0;
   const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
   const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
-  // OpenRouter's own charged cost (pi-ai flags it `totalFromProvider`) is authoritative for uncatalogued and
-  // 0-or-variable-priced OpenRouter models; otherwise tokens x price. See responseCostUsd.
+  // For ANY OpenRouter model (catalogued or not), OpenRouter's per-request reported cost (`totalFromProvider`)
+  // wins; otherwise fall back to tokens x table or pending generation lookup. See responseCost().
   const cost = responseCost(`${message.provider}/${message.model}`, message);
   const costUsd = cost.costUsd;
 
@@ -1201,6 +1202,7 @@ export function buildBillingUsageEvent(
     cacheReadTokens,
     cacheWriteTokens,
     costUsd,
+    ...(cost.costSource ? { costSource: cost.costSource } : {}),
     stopReason: message.stopReason,
     kind,
     ...(wasReasoningRetried(message) ? { reasoningRetried: true } : {}),
