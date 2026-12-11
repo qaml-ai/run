@@ -485,6 +485,8 @@ All in the example configs; you only change resource names.
 | `AGENTCORE_COMPAT_ENABLED` | on | `false`, `0`, `off` or `no` answers 404 on the AgentCore routes |
 | `V1_MIGRATION` | `off` | camelAI's own v1 account claims (`claim`). Leave it `off` |
 | `DEPLOYMENT_KIND` | unset (the example sets `self_host`) | `self_host`: this deployment is not camelAI production, so `GET /v2/health/deep` reports only settings every deployment needs (`ADMIN_SECRET`, `VAULT_SECRET`, `CAMELFS_BACKEND`, `DURABLE_TASK_ENGINE`) as missing, not camelAI's Azure, ElevenLabs, Turnstile and other keys, and no camelAI pending config. The example config and the `byo:deploy` installer set it |
+| `WF_AUTO_PARK_THRESHOLD_MS` | `15000` | Positive integer milliseconds a slow-capable workflow step waits inline before transitioning to a parked `slow_call` wait (clamped to `20000` ms max; `0`, `off`, `false`, or `disabled` disables `slow_call` promotion/parking and `wf.map` tail parking while ceilings and `tool_timeout` normalization stay active; unrecognized values fail workflow attempts) |
+| `WF_CHILD_PARK_THRESHOLD_MS` | `120000` | Positive integer milliseconds a workflow child run or delegate waits inline before transitioning to a hibernated `child_run` wait (`0`, `off`, `false`, or `disabled` disables all child parking including `wf.map` tail parks while durable `child_run` routing stays active; unrecognized values fail workflow attempts) |
 
 ### Model provider keys
 

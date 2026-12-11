@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { TOOL_SEARCH_TOOL_NAME } from "@earendil-works/pi-durable/tool-search";
 import { ApiError } from "../worker/src/types.ts";
+import { isParkingCustomTool } from "../worker/src/lib/codemode-park-policy.ts";
 import {
   applyCodemodeCallers,
   DIRECT_MODEL_TOOL_NAMES,
   filterEnabledToolEntries,
-  isParkingCustomTool,
   normalizeCheckpointRef,
 } from "../worker/src/pi/workflow-guards.ts";
 

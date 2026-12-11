@@ -6,7 +6,9 @@
  * constants here so `v2/config/settings.json` stays synced only with real env bindings/vars.
  */
 import type { TaskId, TaskRecord } from "@earendil-works/pi-durable";
-import { ApiError, type AgentConfig } from "../types.ts";
+import { ApiError, type AgentConfig, type CustomToolSpec } from "../types.ts";
+import { EGRESS_DEADLINES } from "./egress.ts";
+import { DeadlineError, FetchError } from "./reliable.ts";
 
 /** Task statuses reported by `pi-durable` `TaskRecord.state.status`. */
 export type CodemodeNestedTaskStatus =
@@ -190,4 +192,253 @@ export function normalizeHumanWaitTtlMs(timeoutSeconds?: unknown): number {
     throw new ApiError(400, "invalid_request", "`timeoutSeconds` must be a positive number");
   }
   return Math.min(Math.max(50, Math.round(n * 1000)), WF_HUMAN_MAX_TTL_MS);
+}
+
+/** Class B slow_call auto-park threshold (ms). */
+export const WF_AUTO_PARK_THRESHOLD_MS = 15_000;
+/** Child run / delegate inline wait threshold before parking into hibernated `child_run` wait (ms). */
+export const WF_CHILD_PARK_THRESHOLD_MS = 120_000;
+/** Extra buffer added on top of a call's transport timeout for its durable `slow_call` hard ceiling (ms). */
+export const WF_CALL_TIMER_CEILING_BUFFER_MS = 10_000;
+/** Smallest non-bash per-call ceiling (sync custom webhook: 10 s + 10 s = 20 s); upper clamp for WF_AUTO_PARK_THRESHOLD_MS. */
+export const WF_AUTO_PARK_MAX_THRESHOLD_MS = EGRESS_DEADLINES.webhookMs + WF_CALL_TIMER_CEILING_BUFFER_MS;
+/** Hard durable ceiling for `wf.commit` R2/DO ref updates (ms). */
+export const WF_COMMIT_CEILING_MS = EGRESS_DEADLINES.mediaMs + WF_CALL_TIMER_CEILING_BUFFER_MS;
+/** Per-AgentDO cap on concurrent held in-memory `slow_call` executions (`B-B1`). */
+export const WF_MAX_HELD_CALLS_PER_AGENT = 8;
+
+function parseThresholdMsEnv(
+  varName: string,
+  raw: string | undefined,
+  defaultMs: number,
+  maxMs: number,
+): number | null {
+  if (raw === undefined) return defaultMs;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return defaultMs;
+  if (trimmed === "0" || trimmed === "off" || trimmed === "false" || trimmed === "disabled") {
+    return null;
+  }
+  if (!/^[1-9]\d*$/.test(trimmed)) {
+    throw new Error(
+      `Invalid ${varName}="${raw.slice(0, 64)}": expected a positive integer (ms), "0", "off", "false", "disabled", or unset`,
+    );
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(
+      `Invalid ${varName}="${raw.slice(0, 64)}": expected a positive integer (ms), "0", "off", "false", "disabled", or unset`,
+    );
+  }
+  return Math.min(parsed, maxMs);
+}
+
+/** Resolve the Class B `slow_call` auto-park threshold from Worker env (`null` = disabled; clamped to <= 20 s). */
+export function resolveWfAutoParkThresholdMs(env?: { WF_AUTO_PARK_THRESHOLD_MS?: string }): number | null {
+  return parseThresholdMsEnv(
+    "WF_AUTO_PARK_THRESHOLD_MS",
+    env?.WF_AUTO_PARK_THRESHOLD_MS,
+    WF_AUTO_PARK_THRESHOLD_MS,
+    WF_AUTO_PARK_MAX_THRESHOLD_MS,
+  );
+}
+
+/** Resolve the `child_run` inline-wait threshold before parking (`null` = disabled). */
+export function resolveWfChildParkThresholdMs(env?: { WF_CHILD_PARK_THRESHOLD_MS?: string }): number | null {
+  return parseThresholdMsEnv(
+    "WF_CHILD_PARK_THRESHOLD_MS",
+    env?.WF_CHILD_PARK_THRESHOLD_MS,
+    WF_CHILD_PARK_THRESHOLD_MS,
+    WF_HUMAN_MAX_TTL_MS,
+  );
+}
+
+/** True when a custom tool uses Class A parking (`async`, `client: true`, or WS tool with no `url`). */
+export function isParkingCustomTool(spec: Pick<CustomToolSpec, "url" | "async" | "client">): boolean {
+  return Boolean(spec.async || spec.client || !spec.url);
+}
+
+/**
+ * Hard per-call ceiling (`transportTimeout + 10 s`) for slow-capable `wf.tool` calls, or `null`
+ * when the call is not a Class B `slow_call` (Class A parks, child waits, or fast local builtins).
+ */
+export function slowCallCeilingMs(input: {
+  toolName: string;
+  extensionName?: string;
+  customTool?: Pick<CustomToolSpec, "url" | "async" | "client">;
+  args?: Record<string, unknown>;
+}): number | null {
+  const { toolName, extensionName, customTool, args } = input;
+  if (toolName === "delegate" || toolName === "wait_agent" || toolName === "ask_human") {
+    return null;
+  }
+  if (extensionName === "camelrun-custom" || customTool) {
+    return customTool?.url && !isParkingCustomTool(customTool)
+      ? EGRESS_DEADLINES.webhookMs + WF_CALL_TIMER_CEILING_BUFFER_MS
+      : null;
+  }
+  if (extensionName === "camelrun-mcp" || extensionName === "camelrun-browser") {
+    return EGRESS_DEADLINES.mcpCallMs + WF_CALL_TIMER_CEILING_BUFFER_MS;
+  }
+  if (toolName === "web_fetch") {
+    return EGRESS_DEADLINES.webFetchMs + WF_CALL_TIMER_CEILING_BUFFER_MS;
+  }
+  if (
+    toolName === "web_search" ||
+    toolName === "render_image" ||
+    extensionName === "camelrun-images" ||
+    extensionName === "camelrun-channel"
+  ) {
+    return EGRESS_DEADLINES.mediaMs + WF_CALL_TIMER_CEILING_BUFFER_MS;
+  }
+  if (toolName === "bash") {
+    const rawTimeout = typeof args?.timeoutSeconds === "number"
+      ? args.timeoutSeconds
+      : typeof args?.timeout === "number"
+        ? args.timeout
+        : 60;
+    const timeoutS = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(Math.ceil(rawTimeout), 1170) : 60;
+    return timeoutS * 1000 + WF_CALL_TIMER_CEILING_BUFFER_MS;
+  }
+  return null;
+}
+
+/**
+ * Owner-declared idempotency check for `slow_call` and MCP Task cold-start recovery (`B-M1`).
+ * Never trusts remote MCP `ToolAnnotations`; explicit `mutating` / `mutatingTools` always wins (fail closed).
+ */
+export function isOwnerIdempotentTool(
+  toolName: string,
+  cfg?: Pick<AgentConfig, "tools" | "mcpServers"> | null,
+  opts?: { serverName?: string; remoteName?: string },
+): boolean {
+  if (!cfg) {
+    return toolName === "web_fetch" || toolName === "web_search";
+  }
+  if (isOwnerMutatingTool(toolName, cfg)) {
+    return false;
+  }
+  const custom = cfg.tools?.find((t) => t.name === toolName);
+  if (custom) {
+    return custom.mutating !== true && custom.idempotent === true;
+  }
+  if (cfg.mcpServers?.length) {
+    for (const server of cfg.mcpServers) {
+      if (opts?.serverName && server.name !== opts.serverName) continue;
+      const prefix = `${server.name}__`;
+      if (!opts?.serverName && !toolName.startsWith(prefix)) continue;
+      const bare = opts?.remoteName ?? (toolName.startsWith(prefix) ? toolName.slice(prefix.length) : toolName);
+      const matches = (list?: string[]): boolean =>
+        Boolean(list?.length && (list.includes("*") || list.includes(toolName) || list.includes(bare)));
+      if (matches(server.idempotentTools) || matches(server.readOnlyTools)) {
+        return true;
+      }
+    }
+  }
+  return toolName === "web_fetch" || toolName === "web_search";
+}
+
+function hasTimeoutMessage(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes("request timed out") ||
+    lower.includes("did not answer within") ||
+    lower.includes("hard ceiling") ||
+    lower.includes("exceeded call ceiling") ||
+    lower.includes("timed out after")
+  );
+}
+
+/** True when an error (or its causal chain) represents a transport/ceiling timeout rather than explicit stop/abort. */
+export function isTransportTimeoutError(err: unknown): boolean {
+  const seen = new Set<unknown>();
+  let cur: unknown = err;
+  for (let depth = 0; depth < 5 && cur && !seen.has(cur); depth++) {
+    seen.add(cur);
+    if (cur instanceof DeadlineError) return true;
+    if (cur instanceof FetchError) {
+      if (cur.kind === "timeout") return true;
+      if (cur.kind === "aborted") {
+        cur = cur.cause;
+        continue;
+      }
+    }
+    if (typeof DOMException !== "undefined" && cur instanceof DOMException && cur.name === "TimeoutError") {
+      return true;
+    }
+    if (cur instanceof Error) {
+      const code = (cur as { code?: unknown }).code;
+      if (
+        cur.name === "TimeoutError" ||
+        cur.name === "DeadlineError" ||
+        code === "tool_timeout" ||
+        code === "ETIMEDOUT" ||
+        code === "UND_ERR_CONNECT_TIMEOUT" ||
+        code === "UND_ERR_HEADERS_TIMEOUT" ||
+        code === "UND_ERR_BODY_TIMEOUT" ||
+        code === -32001 ||
+        code === "MCP error -32001"
+      ) {
+        return true;
+      }
+      if (cur.name !== "AbortError" && hasTimeoutMessage(cur.message)) {
+        return true;
+      }
+      cur = (cur as { cause?: unknown }).cause;
+      continue;
+    }
+    if (typeof cur === "object") {
+      const rec = cur as { code?: unknown; kind?: unknown; cause?: unknown; error?: unknown };
+      if (rec.code === "tool_timeout" || rec.code === -32001 || rec.kind === "timeout") {
+        return true;
+      }
+      cur = rec.cause ?? rec.error;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
+export type ToolTimeoutErrorProps = {
+  error: "tool_timeout";
+  code: "tool_timeout";
+  tool: string;
+  callId: number;
+  stepKey: string;
+  elapsedMs: number;
+  retryable: true;
+  outcomeKnown: false;
+};
+
+/** Build the structured, JSON-serializable properties for a `tool_timeout` error (`B-M2`). */
+export function buildToolTimeoutProperties(params: {
+  tool: string;
+  callId: number;
+  stepKey: string;
+  elapsedMs: number;
+}): ToolTimeoutErrorProps {
+  return {
+    error: "tool_timeout",
+    code: "tool_timeout",
+    tool: params.tool,
+    callId: params.callId,
+    stepKey: params.stepKey,
+    elapsedMs: Math.max(0, Math.round(params.elapsedMs)),
+    retryable: true,
+    outcomeKnown: false,
+  };
+}
+
+/** Build a throwable Error carrying `tool_timeout` structured properties for workflow script catch/replay. */
+export function buildToolTimeoutError(params: {
+  tool: string;
+  callId: number;
+  stepKey: string;
+  elapsedMs: number;
+  message?: string;
+}): Error & ToolTimeoutErrorProps {
+  const props = buildToolTimeoutProperties(params);
+  const msg = params.message ?? `Tool '${params.tool}' timed out after ${props.elapsedMs} ms (outcomeKnown: false)`;
+  return Object.assign(new Error(msg), props);
 }

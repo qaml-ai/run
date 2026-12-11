@@ -44,7 +44,6 @@ export class PiAgentEngine {
   private currentModels: Awaited<ReturnType<typeof buildPiModels>> | null = null;
   // Workflow tool steps may run while this agent also has a parked or running model turn.
   private readonly standaloneTool = new AsyncLocalStorage<boolean>();
-  private readonly standaloneSignals = new Map<string, import("./engine-context.ts").StandaloneSignalSlot>();
   private readonly standaloneInputCaptures = new Map<string, (ev: HumanInputRequiredEvent) => void>();
   private activeTracker: ActiveRunTracker | null = null;
   /** Compaction tasks whose bounded summary failed and declined (`onCompactionFailed`), read by idle and manual compaction. */
@@ -203,7 +202,6 @@ export class PiAgentEngine {
   private finishTrackedRun(tracker: ActiveRunTracker, terminal: { status: "completed"; text: string; output: unknown; outputGrade?: OutputGrade } | { status: "failed" | "cancelled"; error: RunErrorShape }): void { return runTracker.finishTrackedRun(engine(this), tracker, terminal); }
   executeRun(params: Parameters<typeof runs.executeRun>[1]): Promise<{ record: RunRecord; parked: boolean }> { return runs.executeRun(engine(this), params); }
   deliverSignal<T>(taskId: number, token: import("@earendil-works/pi-durable").SignalToken<T>, key: string, value: T): Promise<import("@earendil-works/pi-durable").SignalResult> { return runs.deliverSignal<T>(engine(this), taskId, token, key, value); }
-  deliverStandaloneSignal(signalName: string, key: string, value: unknown): "delivered" | "duplicate" { return steps.deliverStandaloneSignal(engine(this), signalName, key, value); }
   promoteWaitingDelegateSlots(): Promise<void> { return extensions.promoteWaitingDelegateSlots(engine(this)); }
   supersedePendingInputRuns(actor?: string): Promise<string[]> { return runs.supersedePendingInputRuns(engine(this), actor); }
   respondToInput(inputRow: Parameters<typeof runs.respondToInput>[1], body?: Parameters<typeof runs.respondToInput>[2], trustedResponder = false): Promise<RunRecord> { return runs.respondToInput(engine(this), inputRow, body, trustedResponder); }
@@ -260,9 +258,14 @@ export class PiAgentEngine {
   invalidateModel(): void { return models.invalidateModel(engine(this)); }
   appendPassiveNote(text: string, meta?: Record<string, unknown>): Promise<void> { return history.appendPassiveNote(engine(this), text, meta); }
   getLatestMessageMeta(): Promise<{ seq: number; createdAt: number } | null> { return history.getLatestMessageMeta(engine(this)); }
-  executeBashStep(command: string, opts?: Record<string, unknown>): ReturnType<typeof steps.executeBashStep> { return steps.executeBashStep(engine(this), command, opts); }
+  executeBashStep(command: string, opts?: Record<string, unknown>, abortSignal?: AbortSignal): ReturnType<typeof steps.executeBashStep> { return steps.executeBashStep(engine(this), command, opts, abortSignal); }
   executeSetupCommand(command: string, timeoutSeconds: number): ReturnType<typeof steps.executeSetupCommand> { return steps.executeSetupCommand(engine(this), command, timeoutSeconds); }
   executeCommitStep(message: string): Promise<{ ref: string; commit: string }> { return steps.executeCommitStep(engine(this), message); }
+  getWorkflowToolExtension(toolName: string): string | undefined {
+    const cfg = this.host.readConfigOrNull();
+    if (!cfg) return undefined;
+    return extensions.resolveEnabledTools(engine(this), cfg).find((e) => e.tool.name === toolName)?.extension.name;
+  }
   executeRegisteredTool(toolName: string, args: Record<string, unknown>, callId = randomId("tool", 6), insideActiveRun = false, signal?: AbortSignal, workflowInteractive?: steps.WorkflowToolInteractiveOptions): Promise<unknown> { return steps.executeRegisteredTool(engine(this), toolName, args, callId, insideActiveRun, signal, workflowInteractive); }
   consolidateDream(): ReturnType<typeof compaction.consolidateDream> { return compaction.consolidateDream(engine(this)); }
   memoryFileWritten(): boolean { return compaction.memoryFileWritten(engine(this)); }

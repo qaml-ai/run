@@ -139,6 +139,8 @@ export interface PiAgentHost {
     extra?: { callId?: string; detail?: string },
   ): void;
   clearParked?(taskId: number, answered?: boolean): void;
+  /** Wake an in-workflow `taskId = 0` delegate slot wait through `workflow_waits` / live waiters. */
+  deliverWorkflowDelegateSlot?(slotId: string): Promise<"delivered" | "closed" | "not_found">;
   flushRunReports?(): Promise<void>;
   runWorkflow?(body: {
     code: string;

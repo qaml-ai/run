@@ -222,6 +222,16 @@ export interface ExecuteSwarmChildParams {
     ephemeral: boolean;
     branch: string | null;
   }) => void;
+  /** Optional durable waiter used by workflows so long child runs park into `$0` hibernation. */
+  waitForChild?: (info: {
+    agentId: string;
+    agentKey: string;
+    runId: string;
+    ephemeral: boolean;
+    body: StartRunInput;
+    deadlineMs: number;
+    signal?: AbortSignal;
+  }) => Promise<RunRecord>;
 }
 
 /**
@@ -778,8 +788,9 @@ async function startSwarmChildRun(params: {
   budget?: SwarmBudgetController;
   signal?: AbortSignal;
   onChildStarted?: ExecuteSwarmChildParams["onChildStarted"];
+  waitForChild?: ExecuteSwarmChildParams["waitForChild"];
 }): Promise<RunRecord> {
-  const { env, agentId, agentKey, ephemeral, branch, body, deadlineMs, budget, signal, onChildStarted } = params;
+  const { env, agentId, agentKey, ephemeral, branch, body, deadlineMs, budget, signal, onChildStarted, waitForChild } = params;
   const childStub = getAgentStub(env, agentId);
   const idempotencyKey = body.idempotencyKey!;
 
@@ -797,7 +808,10 @@ async function startSwarmChildRun(params: {
     if (isTerminalRunStatus(existingRun.status)) {
       return existingRun;
     }
-    return await waitForChildRun(childStub, { ...body, admission: "queue" }, deadlineMs, signal);
+    const reattachBody = { ...body, admission: "queue" } satisfies StartRunInput;
+    return waitForChild
+      ? await waitForChild({ agentId, agentKey, runId: existingRun.id, ephemeral, body: reattachBody, deadlineMs, signal })
+      : await waitForChildRun(childStub, reattachBody, deadlineMs, signal);
   }
 
   // 2. Guard against cancel, timeout, or budget exhaustion before queuing a new child run.
@@ -820,7 +834,9 @@ async function startSwarmChildRun(params: {
   if (isTerminalRunStatus(started.status)) {
     return started;
   }
-  return await waitForChildRun(childStub, startBody, deadlineMs, signal);
+  return waitForChild
+    ? await waitForChild({ agentId, agentKey, runId: started.id, ephemeral, body: startBody, deadlineMs, signal })
+    : await waitForChildRun(childStub, startBody, deadlineMs, signal);
 }
 
 async function waitForChildRun(
@@ -910,6 +926,7 @@ export async function executeSwarmChild(params: ExecuteSwarmChildParams): Promis
     budget: params.budget,
     signal: params.signal,
     onChildStarted: params.onChildStarted,
+    waitForChild: params.waitForChild,
   });
 
   const usage = run.usage ?? emptyUsage();

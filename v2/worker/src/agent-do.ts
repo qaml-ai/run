@@ -23,6 +23,7 @@ import * as schedules from "./agent/schedules.ts";
 import * as storage from "./agent/storage.ts";
 import * as workflows from "./agent/workflows.ts";
 import * as workspace from "./agent/workspace.ts";
+import type { HeldWorkflowCall, LiveChildWaiter } from "./agent/workflow-waits.ts";
 import * as swarmBatch from "./swarm/batch-engine.ts";
 import type { GitArtifactInput } from "./lib/run-artifacts.ts";
 import * as evalStore from "./evals/store.ts";
@@ -56,6 +57,12 @@ export class AgentDO extends DurableObject<Env> {
   private readonly outlivingWebhookWork = new Set<Promise<void>>();
   /** Workflows executing in this isolate. A `running` row not in here was cut off by a restart. */
   private readonly activeWorkflows = new Set<string>();
+  /** Host-held external workflow calls (HTTP/MCP/bash/commit) that may outlive sandbox teardown (`slow_call`). */
+  private readonly heldCalls = new Map<string, HeldWorkflowCall>();
+  /** In-memory `child_run` inline waiters awaiting signal delivery before child threshold expiry. */
+  private readonly liveChildWaiters = new Map<string, LiveChildWaiter>();
+  /** Bounded buffer of early ChildRunSettled payloads for races where child settles before parent awaits. */
+  private readonly recentChildSettlements = new Map<string, { payload: Record<string, unknown>; at: number }>();
   /** Callers awaiting settlement of an active workflow. */
   private readonly workflowWaiters = new Map<
     string,
