@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
 import type { AdminGrowth } from "../../../../shared/ops-types";
 import { PIXEL_STYLE } from "@/components/brand";
@@ -22,6 +22,20 @@ import { SignupInvites } from "./signup-invites";
 
 const TAB_LABELS: Record<OpsTab, string> = { growth: "Growth", customers: "Customers", mcp: "MCP plugins", usage: "Usage", revenue: "Revenue", health: "Health", journeys: "Journeys" };
 
+/** Isolated from OpsPage so tab fetches don't re-render the entire dashboard. */
+function OpsActivityControls({ children, onRefresh }: { children?: ReactNode; onRefresh: () => void }) {
+  const activity = useOpsActivity();
+  return (
+    <>
+      {activity.updated && <span className="tabular-nums">Updated {clock(activity.updated)}</span>}
+      {children}
+      <Button variant="outline" size="sm" onClick={onRefresh} disabled={activity.loading > 0}>
+        <RefreshCw className={cn(activity.loading > 0 && "animate-spin")} aria-hidden="true" />Refresh
+      </Button>
+    </>
+  );
+}
+
 /**
  * The team's ops dashboard (the admin site, src/admin-site.ts, behind Cloudflare Access): Growth, Customers, Usage,
  * Revenue, Health and Journeys, each answering one question. The tab and the range (7, 30 or 90 UTC days) are in the address, so
@@ -36,7 +50,6 @@ export function OpsPage() {
   const anchor = useRef<HTMLDivElement>(null);
   const me = useOps<{ viewer: string }>("/api/me");
   const growth = useOps<AdminGrowth>(`/api/growth?days=${view.days}`, refresh);
-  const activity = useOpsActivity();
 
   useEffect(() => { document.title = "camelRun ops"; }, []);
   useEffect(() => {
@@ -72,13 +85,11 @@ export function OpsPage() {
           </div>
           <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
             {me.data && <span className="min-w-0 truncate">Signed in as <span className="text-foreground">{me.data.viewer}</span></span>}
-            {activity.updated && <span className="tabular-nums">Updated {clock(activity.updated)}</span>}
-            {/* The cross-tenant figures come from the 15-minute rollup (v2/docs/OPS_ROLLUP.md): say how old they are. */}
-            {data?.snapshot?.source === "d1" && <span className="tabular-nums">Figures as of {clock(Date.parse(data.snapshot.as_of))}</span>}
-            <SignupInvites />
-            <Button variant="outline" size="sm" onClick={() => setRefresh(value => value + 1)} disabled={activity.loading > 0}>
-              <RefreshCw className={cn(activity.loading > 0 && "animate-spin")} aria-hidden="true" />Refresh
-            </Button>
+            <OpsActivityControls onRefresh={() => setRefresh(value => value + 1)}>
+              {/* The cross-tenant figures come from the 15-minute rollup (v2/docs/OPS_ROLLUP.md): say how old they are. */}
+              {data?.snapshot?.source === "d1" && <span className="tabular-nums">Figures as of {clock(Date.parse(data.snapshot.as_of))}</span>}
+              <SignupInvites />
+            </OpsActivityControls>
           </div>
         </div>
       </header>

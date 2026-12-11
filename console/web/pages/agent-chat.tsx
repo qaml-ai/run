@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AlertTriangle, ArrowUp, Check, ChevronRight, Loader2, Paperclip, X } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
 import { InfoTip } from "@/components/info-tip";
@@ -28,7 +28,7 @@ import { errorLabel } from "./agent/errors";
 interface LiveToolCall {
   id: string;
   name: string;
-  args?: Record<string, unknown>;
+  argsJson?: string;
   status: "running" | "done" | "error";
   result?: string;
 }
@@ -299,6 +299,148 @@ function ToolChip({ name, status, args, result }: {
   );
 }
 
+/** Settled history rows, decisions, and run links — memoized so typing or streaming text skips re-rendering past turns. */
+const ChatTranscript = memo(function ChatTranscript({
+  agentId,
+  messages,
+  decided,
+  justDecided,
+  runs,
+  alertedRunId,
+}: {
+  agentId: string;
+  messages: StoredMessage[];
+  decided: Decision[];
+  justDecided: Decision[];
+  runs: RunRecord[];
+  alertedRunId?: string;
+}) {
+  const {
+    toolResults,
+    visibleMessages,
+    toolCallHostSeq,
+    toolCallName,
+    lastMsgSeqByRun,
+    lastReplySeqByRun,
+    toolArgs,
+  } = useMemo(() => {
+    const toolResults = new Map<string, { text: string; isError?: boolean }>();
+    const visibleMessages: StoredMessage[] = [];
+    const toolCallHostSeq = new Map<string, number>();
+    const toolCallName = new Map<string, string>();
+    const lastMsgSeqByRun = new Map<string, number>();
+    const lastReplySeqByRun = new Map<string, number>();
+    const toolArgs = new Map<string, string>();
+
+    for (const m of messages) {
+      if (m.role === "tool" && m.content.toolCallId) {
+        toolResults.set(m.content.toolCallId, { text: m.content.text ?? "", isError: m.content.isError });
+        continue;
+      }
+      if (m.role !== "user" && m.role !== "assistant") continue;
+      visibleMessages.push(m);
+      if (m.runId) {
+        lastMsgSeqByRun.set(m.runId, m.seq);
+        if (m.role === "assistant") lastReplySeqByRun.set(m.runId, m.seq);
+      }
+      if (m.role === "assistant" && m.content.toolCalls) {
+        for (const call of m.content.toolCalls) {
+          if (!toolCallHostSeq.has(call.id)) toolCallHostSeq.set(call.id, m.seq);
+          if (!toolCallName.has(call.id)) toolCallName.set(call.id, call.name);
+          toolArgs.set(`${m.seq}:${call.id}`, call.argumentsJson || JSON.stringify(call.args ?? {}, null, 2));
+        }
+      }
+    }
+
+    return {
+      toolResults,
+      visibleMessages,
+      toolCallHostSeq,
+      toolCallName,
+      lastMsgSeqByRun,
+      lastReplySeqByRun,
+      toolArgs,
+    };
+  }, [messages]);
+
+  const { linesAfter, trailing, runLines } = useMemo(() => {
+    // Each decision goes after the tool call it was about, else after its run's last message, else at the end.
+    const seen = new Set(decided.map(known => known.id));
+    const decisions = [...decided, ...justDecided.filter(mine => !seen.has(mine.id))];
+    const linesAfter = new Map<number, Decision[]>();
+    const trailing: Decision[] = [];
+    for (const decision of decisions) {
+      const resolved = { ...decision, tool: decision.tool ?? toolCallName.get(decision.toolCallId) };
+      const hostSeq = toolCallHostSeq.get(decision.toolCallId) ?? lastMsgSeqByRun.get(decision.runId);
+      if (hostSeq !== undefined) {
+        const list = linesAfter.get(hostSeq);
+        if (list) list.push(resolved);
+        else linesAfter.set(hostSeq, [resolved]);
+      } else {
+        trailing.push(resolved);
+      }
+    }
+
+    // A finished run's cost and link go once, under its last reply (by that reply's seq).
+    const runLines = new Map<number, RunRecord>();
+    for (const run of runs) {
+      const seq = lastReplySeqByRun.get(run.id);
+      if (seq !== undefined && FINISHED.has(run.status) && run.id !== alertedRunId) runLines.set(seq, run);
+    }
+    return { linesAfter, trailing, runLines };
+  }, [decided, justDecided, runs, alertedRunId, toolCallHostSeq, toolCallName, lastMsgSeqByRun, lastReplySeqByRun]);
+
+  return (
+    <>
+      {visibleMessages.map(msg => {
+        const msgRun = runLines.get(msg.seq);
+        return (
+          <Fragment key={msg.seq}>
+            <div className={msg.role === "user" ? "flex justify-end" : "flex min-w-0 flex-col gap-2"}>
+              {msg.role === "user" ? (
+                <div className="bg-muted max-w-[85%] border px-3.5 py-2.5 text-sm/5">
+                  <div className="break-words whitespace-pre-wrap">{msg.content.text ?? ""}</div>
+                  {msg.content.files && msg.content.files.length > 0 && (
+                    <div className="text-muted-foreground mt-2 flex flex-wrap gap-1 font-mono text-xs">
+                      {msg.content.files.map(f => (
+                        <span key={f.path} className="bg-background border px-1.5 py-0.5">{f.path}</span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
+                  {!!msg.content.toolCalls?.length && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {msg.content.toolCalls.map(tc => {
+                        const res = toolResults.get(tc.id);
+                        return (
+                          <ToolChip
+                            key={tc.id}
+                            name={tc.name}
+                            status={res?.isError ? "error" : "done"}
+                            args={toolArgs.get(`${msg.seq}:${tc.id}`)}
+                            result={res?.text}
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+                  {msg.content.text && <AgentMarkdown text={msg.content.text} />}
+                </>
+              )}
+            </div>
+            {linesAfter.get(msg.seq)?.map(decision => <DecisionLine key={decision.id} decision={decision} />)}
+            {msgRun && <RunLine agentId={agentId} run={msgRun} />}
+          </Fragment>
+        );
+      })}
+
+      {trailing.map(decision => <DecisionLine key={decision.id} decision={decision} />)}
+    </>
+  );
+});
+
 export function ConsoleAgentChat({
   agentId,
   agentName = "The agent",
@@ -434,8 +576,8 @@ export function ConsoleAgentChat({
         case "tool_call_start": {
           const callId = String(data.callId ?? data.id ?? Math.random());
           const name = String(data.name ?? "tool");
-          const args = data.args && typeof data.args === "object" ? (data.args as Record<string, unknown>) : undefined;
-          setLiveTools(prev => [...prev.filter(t => t.id !== callId), { id: callId, name, args, status: "running" }]);
+          const argsJson = data.args && typeof data.args === "object" ? JSON.stringify(data.args, null, 2) : undefined;
+          setLiveTools(prev => [...prev.filter(t => t.id !== callId), { id: callId, name, argsJson, status: "running" }]);
           break;
         }
         case "tool_call_end": {
@@ -578,39 +720,13 @@ export function ConsoleAgentChat({
 
 
 
-  // Group tool result messages by toolCallId so assistant tool calls render with their results
-  const toolResults = new Map<string, { text: string; isError?: boolean }>();
-  for (const m of messages) {
-    if (m.role === "tool" && m.content.toolCallId) {
-      toolResults.set(m.content.toolCallId, { text: m.content.text ?? "", isError: m.content.isError });
-    }
-  }
-
-  const visibleMessages = messages.filter(m => m.role === "user" || m.role === "assistant");
-
-  // Each decision goes after the tool call it was about, else after its run's last message, else at the end.
-  const decisions = [...decided, ...justDecided.filter(mine => !decided.some(known => known.id === mine.id))];
-  const linesAfter = new Map<number, Decision[]>();
-  const trailing: Decision[] = [];
-  for (const decision of decisions) {
-    const host = visibleMessages.find(m => m.content.toolCalls?.some(call => call.id === decision.toolCallId))
-      ?? visibleMessages.findLast(m => m.runId === decision.runId);
-    if (host) linesAfter.set(host.seq, [...(linesAfter.get(host.seq) ?? []), decision]);
-    else trailing.push(decision);
-  }
-  const toolName = (decision: Decision) => decision.tool
-    ?? visibleMessages.flatMap(m => m.content.toolCalls ?? []).find(call => call.id === decision.toolCallId)?.name;
+  const hasVisibleMessages = useMemo(
+    () => messages.some(m => m.role === "user" || m.role === "assistant"),
+    [messages],
+  );
   const working = isRunning && pendingInputs.length === 0;
   // The failed-run alert below links its run, so that run's reply doesn't link it again.
   const alerted = lastFailed && !isRunning && !streamingText ? lastFailed.id : undefined;
-  // A finished run's cost and link go once, under its last reply (by that reply's seq).
-  const lastReply = new Map<string, number>();
-  for (const m of visibleMessages) if (m.role === "assistant" && m.runId) lastReply.set(m.runId, m.seq);
-  const runLines = new Map<number, RunRecord>();
-  for (const run of runs) {
-    const seq = lastReply.get(run.id);
-    if (seq !== undefined && FINISHED.has(run.status) && run.id !== alerted) runLines.set(seq, run);
-  }
 
   return (
     <div ref={frame} className="console-agent-chat flex min-h-0 flex-col">
@@ -631,7 +747,7 @@ export function ConsoleAgentChat({
             </Collapsible>
           )}
 
-          {loading && visibleMessages.length === 0 && (
+          {loading && !hasVisibleMessages && (
             <div aria-busy="true" aria-label="Loading the conversation" className="grid gap-6">
               <Skeleton className="ml-auto h-12 w-2/3" />
               <div className="grid gap-2">
@@ -642,7 +758,7 @@ export function ConsoleAgentChat({
             </div>
           )}
 
-          {!loading && visibleMessages.length === 0 && !streamingText && !isRunning && (
+          {!loading && !hasVisibleMessages && !streamingText && !isRunning && (
             <div className="py-16 text-center">
               <p className="text-sm/5 font-medium">Start a conversation</p>
               <p className="text-muted-foreground mt-1 text-[13px]/5">It remembers everything you say here, run after run.</p>
@@ -661,48 +777,14 @@ export function ConsoleAgentChat({
             </div>
           )}
 
-          {visibleMessages.map(msg => (
-            <Fragment key={msg.seq}>
-              <div className={msg.role === "user" ? "flex justify-end" : "flex min-w-0 flex-col gap-2"}>
-                {msg.role === "user" ? (
-                  <div className="bg-muted max-w-[85%] border px-3.5 py-2.5 text-sm/5">
-                    <div className="break-words whitespace-pre-wrap">{msg.content.text ?? ""}</div>
-                    {msg.content.files && msg.content.files.length > 0 && (
-                      <div className="text-muted-foreground mt-2 flex flex-wrap gap-1 font-mono text-xs">
-                        {msg.content.files.map(f => (
-                          <span key={f.path} className="bg-background border px-1.5 py-0.5">{f.path}</span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <>
-                    {!!msg.content.toolCalls?.length && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {msg.content.toolCalls.map(tc => {
-                          const res = toolResults.get(tc.id);
-                          return (
-                            <ToolChip
-                              key={tc.id}
-                              name={tc.name}
-                              status={res?.isError ? "error" : "done"}
-                              args={tc.argumentsJson || JSON.stringify(tc.args ?? {}, null, 2)}
-                              result={res?.text}
-                            />
-                          );
-                        })}
-                      </div>
-                    )}
-                    {msg.content.text && <AgentMarkdown text={msg.content.text} />}
-                  </>
-                )}
-              </div>
-              {linesAfter.get(msg.seq)?.map(decision => <DecisionLine key={decision.id} decision={{ ...decision, tool: toolName(decision) }} />)}
-              {runLines.has(msg.seq) && <RunLine agentId={agentId} run={runLines.get(msg.seq)!} />}
-            </Fragment>
-          ))}
-
-          {trailing.map(decision => <DecisionLine key={decision.id} decision={{ ...decision, tool: toolName(decision) }} />)}
+          <ChatTranscript
+            agentId={agentId}
+            messages={messages}
+            decided={decided}
+            justDecided={justDecided}
+            runs={runs}
+            alertedRunId={alerted}
+          />
 
           {(streamingText || liveTools.length > 0) && (
             <div className="flex min-w-0 flex-col gap-2">
@@ -713,7 +795,7 @@ export function ConsoleAgentChat({
                       key={tool.id}
                       name={tool.name}
                       status={tool.status}
-                      args={tool.args ? JSON.stringify(tool.args, null, 2) : undefined}
+                      args={tool.argsJson}
                       result={tool.result}
                     />
                   ))}

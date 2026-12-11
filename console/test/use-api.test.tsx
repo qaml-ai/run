@@ -43,3 +43,51 @@ it("keeps newer data when an older read finishes after reload", async () => {
   expect(screen.getByRole("status").textContent).toBe("Newer");
   expect(fetch).toHaveBeenCalledTimes(2);
 });
+
+it("skips re-renders on identical polls, updates when data changes, and clears transient errors", async () => {
+  vi.useFakeTimers();
+  const body = { value: "Same" };
+  const fetch = vi.fn()
+    .mockImplementationOnce(() => Response.json(body))
+    .mockImplementationOnce(() => Response.json(body))
+    .mockImplementationOnce(() => Response.json(body))
+    .mockImplementationOnce(() => Response.json({ value: "Updated" }))
+    .mockImplementationOnce(() => Response.json({ error: { message: "Blip" } }, { status: 503 }))
+    .mockImplementationOnce(() => Response.json({ value: "Updated" }));
+  vi.stubGlobal("fetch", fetch);
+  let renders = 0;
+  function Polled() {
+    renders++;
+    const { data, error } = useApi<{ value: string }>("/v2/example", 1_000);
+    return (
+      <>
+        <output>{data?.value}</output>
+        {error && <p role="alert">{error.message}</p>}
+      </>
+    );
+  }
+  try {
+    render(<Polled />);
+    await act(async () => {});
+    expect(screen.getByRole("status").textContent).toBe("Same");
+    const settledRenders = renders;
+
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(renders).toBe(settledRenders);
+
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(screen.getByRole("status").textContent).toBe("Updated");
+    expect(renders).toBe(settledRenders + 1);
+
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(screen.getByRole("alert").textContent).toBe("Blip");
+
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe("Updated");
+  } finally {
+    vi.useRealTimers();
+  }
+});

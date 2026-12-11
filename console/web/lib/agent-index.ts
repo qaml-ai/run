@@ -35,6 +35,7 @@ class AgentIndex {
   private readonly account = new AbortController();
   lastHeadAt = -Infinity;
   private head?: AgentList;
+  private lastHeadJson?: string;
   private headRead?: Promise<void>;
   /** A reload asked while a head read was already on its way: one more read after it, so the answer is current. */
   private readAgain?: Promise<void>;
@@ -102,12 +103,18 @@ class AgentIndex {
     const force = this.forceWalk;
     this.forceWalk = false;
     this.headRead = undefined;
+    const hadHead = this.head !== undefined;
+    const hadHeadError = this.headError !== undefined;
+    const headJson = JSON.stringify(head);
+    const sameHead = hadHead && !hadHeadError && headJson === this.lastHeadJson;
     this.head = head;
+    this.lastHeadJson = headJson;
     this.lastHeadAt = Date.now();
     // A failed walk's error stays until a walk succeeds.
     this.headError = undefined;
-    if (head.agents.length >= HEAD_LIMIT) this.pruneDeleted(head.agents);
+    const pruned = head.agents.length >= HEAD_LIMIT ? this.pruneDeleted(head.agents) : false;
     if (head.agents.length < HEAD_LIMIT) {
+      const hadWalkState = !!this.walk || this.walked.size > 0 || this.serverTotal !== undefined || !this.complete;
       this.walk?.abort();
       this.walk = undefined;
       this.walked.clear();
@@ -115,10 +122,14 @@ class AgentIndex {
       this.lastWalkAt = -Infinity;
       this.walkedOnce = false;
       this.complete = true;
+      if (sameHead && !hadWalkState) return;
     } else if (this.walk) {
       this.walkAgain ||= force;
+      if (sameHead && !pruned) return;
     } else if (force || this.lastHeadAt - this.lastWalkAt > WALK_REFRESH_MS) {
       void this.walkPages();
+      return;
+    } else if (sameHead && !pruned) {
       return;
     }
     this.publish();
@@ -129,12 +140,17 @@ class AgentIndex {
    * sorts at or above the head's oldest entry would be in the head if it still existed: it was deleted. Drop it now,
    * rather than at the next walk.
    */
-  private pruneDeleted(head: AgentSummary[]) {
+  private pruneDeleted(head: AgentSummary[]): boolean {
     const oldest = head.reduce((last, agent) => (byRecent(agent, last) > 0 ? agent : last), head[0]);
     const listed = new Set(head.map(agent => agent.id));
+    let removed = false;
     for (const [id, agent] of this.walked) {
-      if (!listed.has(id) && byRecent(agent, oldest) <= 0) this.walked.delete(id);
+      if (!listed.has(id) && byRecent(agent, oldest) <= 0) {
+        this.walked.delete(id);
+        removed = true;
+      }
     }
+    return removed;
   }
 
   private async walkPages() {
