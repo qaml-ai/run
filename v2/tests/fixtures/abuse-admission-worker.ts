@@ -1,3 +1,5 @@
+import { ensureAbuseIdentity } from "../../worker/src/tenant/abuse.ts";
+import type { Tenant } from "../../worker/src/tenant/context.ts";
 import app, { AgentDO, SignupGuardDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
 import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
 import { middayQuotaDayShift } from "../helpers/quota-day.ts";
@@ -12,7 +14,7 @@ export class TenantDO extends RuntimeTenantDO {
     const id = "fixture-overrun";
     await this.admitAbuseVm(id, "fixture-lineage");
     this.ctx.storage.sql.exec("UPDATE abuse_vms SET accounted_at=? WHERE id=?", Date.now() - 180_000, id);
-    const status = await this.sampleAbuseVm(id);
+    const status = (await ensureAbuseIdentity(this as unknown as Tenant)).sampleVm(id);
     await this.finishAbuseVm(id);
     return status;
   }

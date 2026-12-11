@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
-import { TenantDO } from "../../worker/src/tenant-do.ts";
+import { AbuseTenant } from "../helpers/abuse-tenant.ts";
+import { abuseControls } from "../../worker/src/tenant/abuse.ts";
+import type { Tenant } from "../../worker/src/tenant/context.ts";
 import { TenantAbuseControls, type AbuseIdentity, type AbuseQuotas } from "../../worker/src/abuse-controls.ts";
 import { ApiError, extractApiError, type Env } from "../../worker/src/types.ts";
 import { AbuseStopWorkflow as RuntimeStop, AbuseUnsuspendWorkflow as RuntimeUnsuspend } from "../../worker/src/abuse-workflows.ts";
@@ -16,7 +18,7 @@ registerDurableWorkflow("abuse_stop", AbuseStopWorkflow as never);
 registerDurableWorkflow("abuse_unsuspend", AbuseUnsuspendWorkflow as never);
 export class DurableTaskDO extends EvictableDurableTaskDO<Env> {}
 
-export class AbuseTestTenant extends TenantDO {
+export class AbuseTestTenant extends AbuseTenant {
   // Tests backdate VM time by minutes ("advance-vms") and expect all of it in today: pin the quota day away from midnight.
   // ("quota-day-started" moves one object's boundary on purpose.)
   protected override readonly abuseControlsOptions={quotaDayShiftMs:middayQuotaDayShift()};
@@ -118,7 +120,7 @@ export class AbuseTestTenant extends TenantDO {
     if(op==="cancel-batch") { await this.cancelAbuseStorageWrites(body.tokens as string[]); return this.getAbuseStatus(); }
     if(op==="finish-write") { await this.finishAbuseStorageWrite(String(body.token)); return this.getAbuseStatus(); }
     if(op==="fail-write") { await this.failAbuseStorageWrite(String(body.token)); return this.getAbuseStatus(); }
-    if(op==="storage-size") { await this.recordAbuseStorageSize(String(body.key),Number(body.bytes)); return this.getAbuseStatus(); }
+    if(op==="storage-size") { abuseControls(this as unknown as Tenant).recordStorageSize(String(body.key),Number(body.bytes)); return this.getAbuseStatus(); }
     if(op==="vm") { await this.admitAbuseVm(String(body.id),"lineage"); return this.getAbuseStatus(); }
     if(op==="finish-vm") { await this.finishAbuseVm(String(body.id)); return this.getAbuseStatus(); }
     if(op==="advance-vms") { this.ctx.storage.sql.exec("UPDATE abuse_vms SET accounted_at=accounted_at-?",Number(body.ms)); return this.getAbuseStatus(); }

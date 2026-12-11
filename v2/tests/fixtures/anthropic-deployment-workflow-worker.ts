@@ -1,3 +1,4 @@
+import { TimerTenant } from "../helpers/timer-tenant.ts";
 import app, { AgentDO, AnthropicDeploymentWorkflow as RuntimeDeploymentWorkflow, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
 import { registerDeploymentInternalFetch } from "../../worker/src/compat/anthropic/deployment-workflow.ts";
 import { onDeploymentEvent, type DeploymentEvent } from "../../worker/src/compat/anthropic/deployment-events.ts";
@@ -16,7 +17,7 @@ export class DurableTaskDO extends EvictableDurableTaskDO<Env> {}
 const webhooks: Array<{ type: string; id: string; key: string | null }> = [];
 
 /** TenantDO that can answer as code from before the facade's documents would (deferred updates), and fire timers now. */
-export class TenantDO extends RuntimeTenantDO {
+export class TenantDO extends TimerTenant {
   override async emitCmaWebhooks(...args: Parameters<RuntimeTenantDO["emitCmaWebhooks"]>) {
     for (const e of args[0]) webhooks.push({ type: e.type, id: e.id, key: e.key ?? null });
     return super.emitCmaWebhooks(...args);
@@ -32,7 +33,7 @@ export class TenantDO extends RuntimeTenantDO {
   /** The controllable clock: the deployment's timer fires now, as the alarm would at its due time. */
   async fireTimerNow(id: string): Promise<number | null> {
     this.ctx.storage.sql.exec(`UPDATE compat_timers SET retry_at = 0 WHERE namespace = 'cma.deployment' AND id = ?1`, id);
-    await (this as unknown as { fireCompatTimers(): Promise<number | null> }).fireCompatTimers();
+    await this.fireTimers();
     return this.compatTimerGet("cma.deployment", id);
   }
 }

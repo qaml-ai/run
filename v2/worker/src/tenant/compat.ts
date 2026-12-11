@@ -40,14 +40,6 @@ export async function compatTimerSet(t: Tenant, namespace: string, id: string, d
   await scheduleJob(t, TENANT_COMPAT_TIMERS_JOB, nextCompatTimerAt(t) ?? Date.now());
 }
 
-/** When a facade timer is due next, or null (for tests and ops). */
-export async function compatTimerGet(t: Tenant, namespace: string, id: string): Promise<number | null> {
-  if (!readProfileOrNull(t)) return null;
-  return t.ctx.storage.sql
-    .exec<{ due_at: number }>(`SELECT due_at FROM compat_timers WHERE namespace = ?1 AND id = ?2`, namespace, id)
-    .toArray()[0]?.due_at ?? null;
-}
-
 /** When the facade timers' job is due next (at least 250 ms out), or null when no timer waits. */
 function nextCompatTimerAt(t: Tenant): number | null {
   const next = t.ctx.storage.sql.exec<{ due: number | null }>(`SELECT MIN(COALESCE(retry_at, due_at)) AS due FROM compat_timers`).one().due;

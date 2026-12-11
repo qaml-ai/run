@@ -52,17 +52,17 @@ test("backfill preserves demotions and tombstones; the last admin cannot be demo
   assert.deepEqual((await directory.listMemberships("founder")).map(m => m.role), ["admin"]);
   assert.deepEqual((await directory.listTeamMembers(tenantId)).map(m => m.role), ["admin", "admin"]);
   const founder = { tenantId, accountId: "founder", actorId: "other" };
-  await directory.changeMembership({ ...founder, action: "role", role: "member" });
+  await directory.changeMembershipWithOAuthCutoffs({ ...founder, action: "role", role: "member" });
   assert.equal((await directory.getMembership(tenantId, "founder"))?.role, "member");
   sql.exec("UPDATE console_accounts SET last_team_id=? WHERE id='founder'", tenantId);
-  await directory.changeMembership({ ...founder, action: "remove" });
+  await directory.changeMembershipWithOAuthCutoffs({ ...founder, action: "remove" });
   assert.deepEqual(await directory.listMemberships("founder"), []);
   assert.equal((await directory.getMembership(tenantId, "founder"))?.role, "removed");
   const row = sql.exec("SELECT first_tenant_id, tenant_id, last_team_id FROM console_accounts WHERE id='founder'").one();
   assert.deepEqual({ ...row }, { first_tenant_id: tenantId, tenant_id: "", last_team_id: null });
   const last = { tenantId, accountId: "other", actorId: "other" };
-  await assert.rejects(directory.changeMembership({ ...last, action: "role", role: "member" }), { code: "team_last_admin" });
-  await assert.rejects(directory.changeMembership({ ...last, action: "remove" }), { code: "team_last_admin" });
+  await assert.rejects(directory.changeMembershipWithOAuthCutoffs({ ...last, action: "role", role: "member" }), { code: "team_last_admin" });
+  await assert.rejects(directory.changeMembershipWithOAuthCutoffs({ ...last, action: "remove" }), { code: "team_last_admin" });
   assert.equal((await directory.getMembership(tenantId, "other"))?.rev, 1);
 });
 
@@ -137,7 +137,7 @@ test("OAuth cutoffs survive a founder demotion, pending removal, rejoin and flag
   offline(true);
   await assert.rejects(changeTeamMembership(env, { ...input, action: "remove" }), { code: "team_change_pending" });
   // Acceptance coalesces the unacknowledged removal into the new revision.
-  const rejoin = await directory.changeMembership({ ...input, action: "add", invitedBy: "other", inviteId: "again", role: "member" });
+  const rejoin = await directory.changeMembershipWithOAuthCutoffs({ ...input, action: "add", invitedBy: "other", inviteId: "again", role: "member" });
   offline(false);
   await directory.alarm();
   assert.equal((await tenant.getMemberMirror("founder"))?.rev, rejoin.rev);

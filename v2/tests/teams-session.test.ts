@@ -69,7 +69,7 @@ test("old cookies upgrade by identity, tenant changes take effect on the next re
   const bob = await old("bob@example.org", { provider: "github", providerId: "bob" });
   assert.equal((await open(pair(await getMe(bob))!))?.accountId, "bob");
   const change = async (accountId: string, action: "remove" | "role", tenantId = home.tenantId, actorId = "alice") => {
-    const row = await dir.changeMembership({ tenantId, accountId, actorId, action, role: "member" });
+    const row = await dir.changeMembershipWithOAuthCutoffs({ tenantId, accountId, actorId, action, role: "member" });
     await stub(tenantId).applyMember(row);
   };
   const preDemotion = pair(await getMe(bob))!;
@@ -101,7 +101,7 @@ test("old cookies upgrade by identity, tenant changes take effect on the next re
   assert.equal((await getMe(aliceCookie)).status, 200);
 
   // Landing prefers the saved selection, then the personal team, then the earliest active membership.
-  const join = (tenantId: string) => dir.changeMembership({ tenantId, accountId: "guest", action: "add",
+  const join = (tenantId: string) => dir.changeMembershipWithOAuthCutoffs({ tenantId, accountId: "guest", action: "add",
     role: "member", invitedBy: "alice", inviteId: "invite" });
   await join(home.tenantId);
   await join(other.tenantId);

@@ -1,3 +1,4 @@
+import { KV_MAX_AGE_MS, KV_MAX_DEPTH } from "../../worker/src/tenant/admission-queue.ts";
 import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
 export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 import { nextEnqueuingRecoveryAt } from "../../worker/src/agent/runs.ts";
@@ -47,7 +48,14 @@ export class TenantDO extends RuntimeTenantDO {
       case "limit":
         return this.updateTenantLimits({ concurrencyLimit: body.limit });
       case "queueLimits":
-        return this.setAdmissionQueueLimits({ maxDepth: body.maxDepth, maxAgeMs: body.maxAgeMs });
+        this.ctx.storage.transactionSync(() => {
+          for (const [key, value] of [[KV_MAX_DEPTH, body.maxDepth], [KV_MAX_AGE_MS, body.maxAgeMs]] as const) {
+            if (value === undefined) continue;
+            if (value === null) this.ctx.storage.sql.exec("DELETE FROM tenant_kv WHERE k = ?", key);
+            else this.ctx.storage.sql.exec("INSERT OR REPLACE INTO tenant_kv (k, v) VALUES (?, ?)", key, String(value));
+          }
+        });
+        return { maxDepth: body.maxDepth, maxAgeMs: body.maxAgeMs };
       case "acquire":
         return this.acquireSlot(body.runId!, body.agentId!, body.ttlMs);
       case "acquireOrEnqueue":
@@ -60,9 +68,6 @@ export class TenantDO extends RuntimeTenantDO {
       case "release":
         await this.releaseSlot(body.runId!);
         return { released: true };
-      case "drain":
-        await this.drainAdmissionQueue();
-        return { drained: true };
       case "alarm":
         await this.makeAlarmJobsDue();
         await this.alarm();

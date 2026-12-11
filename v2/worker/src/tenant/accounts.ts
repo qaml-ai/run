@@ -263,10 +263,6 @@ export async function patchSettings(t: Tenant, patch: AccountSettingsPatch) {
   return t.getSettings();
 }
 
-export async function updateSettings(t: Tenant, patch: { defaultModel?: string | null }) {
-  return t.patchSettings(patch);
-}
-
 export async function getMe(t: Tenant): Promise<{
     starterCreditUsd: number;
     starterCreditModel: string;
@@ -664,13 +660,6 @@ export async function getV1Migration(t: Tenant, v1Tenant: string): Promise<(V1Mi
     v1Tenant: row.v1_tenant, v2Tenant: row.v2_tenant, state: row.state as V1MigrationClaim["state"], at: Number(row.at), apply: false,
     matchedBy: row.matched_by, summary: row.summary_json ? JSON.parse(row.summary_json) : null,
   };
-}
-
-export async function listV1Migrations(t: Tenant): Promise<Array<Omit<V1MigrationClaim, "apply"> & { matchedBy: string | null }>> {
-  ensureConsoleAccountTables(t);
-  return t.ctx.storage.sql.exec<V1MigrationRow>(`SELECT * FROM v1_migrations ORDER BY at`).toArray().map(row => ({
-    v1Tenant: row.v1_tenant, v2Tenant: row.v2_tenant, state: row.state as V1MigrationClaim["state"], at: Number(row.at), matchedBy: row.matched_by,
-  }));
 }
 
 export function readConsoleAccountById(t: Tenant, accountId: string): {

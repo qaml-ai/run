@@ -1,5 +1,5 @@
 import { CamelfsLineageDO as RuntimeLineageDO } from "../../worker/src/camelfs/lineage-do.ts";
-import { TenantDO as RuntimeTenantDO } from "../../worker/src/tenant-do.ts";
+import { AbuseTenant } from "../helpers/abuse-tenant.ts";
 import { ApiError, extractApiError } from "../../worker/src/types.ts";
 import { AbuseStopWorkflow as RuntimeStop, AbuseUnsuspendWorkflow as RuntimeUnsuspend } from "../../worker/src/abuse-workflows.ts";
 import { FAST_ABUSE_RETRIES, settleAbuseWorkflows } from "../helpers/abuse-workflows.ts";
@@ -14,7 +14,7 @@ registerDurableWorkflow("abuse_stop", AbuseStopWorkflow as never);
 registerDurableWorkflow("abuse_unsuspend", AbuseUnsuspendWorkflow as never);
 export class DurableTaskDO extends RuntimeDurableTaskDO {}
 
-export class TenantDO extends RuntimeTenantDO {
+export class TenantDO extends AbuseTenant {
   // Pin the quota day away from UTC midnight (tests/helpers/quota-day.ts); usage rows below use its key.
   protected override readonly abuseControlsOptions = { quotaDayShiftMs: middayQuotaDayShift() };
   async fixture(action: string): Promise<void> {
