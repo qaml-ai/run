@@ -106,6 +106,7 @@ class AgentIndex {
     const hadHead = this.head !== undefined;
     const hadHeadError = this.headError !== undefined;
     const headJson = JSON.stringify(head);
+    // Skip only when publish() would produce an equal state.
     const sameHead = hadHead && !hadHeadError && headJson === this.lastHeadJson;
     this.head = head;
     this.lastHeadJson = headJson;

@@ -35,7 +35,7 @@ export async function api<T = any>(
 async function request<T>(
   path: string,
   init: { method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {},
-): Promise<{ value: T; headers: Headers; rawText: string }> {
+): Promise<{ value: T; headers: Headers }> {
   const method = init.method ?? (init.body === undefined ? "GET" : "POST");
   const target = v2Path(path);
   const response = await fetch(target, {
@@ -75,7 +75,7 @@ async function request<T>(
       typeof value?.next === "string" ? value.next : undefined,
     );
   }
-  return { value: value as T, headers: response.headers, rawText: text };
+  return { value: value as T, headers: response.headers };
 }
 
 /**
@@ -116,43 +116,25 @@ export function useApi<T>(path: string | undefined, intervalMs?: number) {
   // before the last one applied is dropped, so an older answer never replaces a newer one.
   const started = useRef(0);
   const applied = useRef(0);
-  const lastGood = useRef<{ path: string; rawText: string } | undefined>(undefined);
-  const hasError = useRef(false);
-  const isLoading = useRef(!!path);
   const reload = useCallback(async () => {
     if (!path) return;
     const mine = ++started.current;
     try {
-      const { value, rawText } = await request<T>(path);
+      const value = await api<T>(path);
       if (mine < applied.current) return;
       applied.current = mine;
-      if (lastGood.current?.path !== path || lastGood.current.rawText !== rawText) {
-        lastGood.current = { path, rawText };
-        setData(value);
-      }
-      if (hasError.current) {
-        hasError.current = false;
-        setError(undefined);
-      }
+      setData(value);
+      setError(undefined);
     } catch (caught) {
       if (mine < applied.current) return;
       applied.current = mine;
-      hasError.current = true;
       setError(caught instanceof ApiError ? caught : new ApiError(0, String(caught)));
     } finally {
-      if (isLoading.current) {
-        isLoading.current = false;
-        setLoading(false);
-      }
+      setLoading(false);
     }
   }, [path]);
   useEffect(() => {
-    if (!path) lastGood.current = undefined;
-    const nextLoading = !!path;
-    if (isLoading.current !== nextLoading) {
-      isLoading.current = nextLoading;
-      setLoading(nextLoading);
-    }
+    setLoading(!!path);
     void reload();
     if (!intervalMs || !path) return;
     return pollWhileVisible(reload, intervalMs);
