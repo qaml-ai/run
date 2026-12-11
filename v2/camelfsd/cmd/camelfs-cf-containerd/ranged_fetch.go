@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,11 +19,16 @@ import (
 const chunkIndexMaxBytes = 256 << 10
 
 func validHash(hash string) bool {
-	if len(hash) != 64 || hash != strings.ToLower(hash) {
+	if len(hash) != 64 {
 		return false
 	}
-	_, err := hex.DecodeString(hash)
-	return err == nil
+	for i := 0; i < 64; i++ {
+		c := hash[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func (f *httpBlobFetcher) FetchChunkIndex(ctx context.Context, hash string) (*cfcontainer.ChunkIndex, error) {

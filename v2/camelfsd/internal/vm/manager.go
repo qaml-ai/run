@@ -758,7 +758,7 @@ func (m *Manager) reaperLoop(ctx context.Context, interval time.Duration) {
 }
 
 func (m *Manager) reapOnce(ctx context.Context) {
-	running, err := m.store.ListRunningVMs(ctx, false)
+	running, err := m.store.ListRunningVMs(ctx)
 	if err != nil {
 		return
 	}

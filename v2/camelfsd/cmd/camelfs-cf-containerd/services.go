@@ -146,7 +146,6 @@ type supervisedService struct {
 	status   serviceStatus
 	settled  chan struct{} // closed at first readiness, ready timeout or final exit
 	settleMu sync.Once
-	proc     *exec.Cmd
 }
 
 func (s *supervisedService) settle() { s.settleMu.Do(func() { close(s.settled) }) }
@@ -169,7 +168,6 @@ type serviceSupervisor struct {
 	home      string
 	defaults  map[string]string
 	initEnv   map[string]string
-	key       string
 	started   time.Time
 	services  []*supervisedService
 	stop      chan struct{}
@@ -180,8 +178,8 @@ type serviceSupervisor struct {
 	sandbox *sandboxRoot
 }
 
-func newServiceSupervisor(dir, workspace, home string, defaults, initEnv map[string]string, key string, specs []serviceSpec) *serviceSupervisor {
-	sup := &serviceSupervisor{dir: dir, workspace: workspace, home: home, defaults: defaults, initEnv: initEnv, key: key,
+func newServiceSupervisor(dir, workspace, home string, defaults, initEnv map[string]string, _ string, specs []serviceSpec) *serviceSupervisor {
+	sup := &serviceSupervisor{dir: dir, workspace: workspace, home: home, defaults: defaults, initEnv: initEnv,
 		started: time.Now(), stop: make(chan struct{})}
 	for _, spec := range specs {
 		sup.services = append(sup.services, &supervisedService{

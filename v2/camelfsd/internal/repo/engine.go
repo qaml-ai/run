@@ -956,25 +956,45 @@ func GrepTextLines(re *regexp.Regexp, filePath string, data []byte, maxMatches i
 	if IsBinary(data) {
 		return false
 	}
-	lines := strings.Split(string(data), "\n")
-	if len(lines) > 0 && lines[len(lines)-1] == "" && strings.HasSuffix(string(data), "\n") {
-		lines = lines[:len(lines)-1]
+	if len(data) > 0 && data[len(data)-1] == '\n' {
+		data = data[:len(data)-1]
 	}
-	for lineIdx, line := range lines {
-		cleanLine := strings.TrimSuffix(line, "\r")
-		if loc := re.FindStringIndex(cleanLine); loc != nil {
+	for lineIdx := 1; ; lineIdx++ {
+		nl := bytes.IndexByte(data, '\n')
+		var line []byte
+		if nl >= 0 {
+			line = data[:nl]
+			data = data[nl+1:]
+		} else {
+			line = data
+		}
+		cleanLine := bytes.TrimSuffix(line, []byte{'\r'})
+		if loc := re.FindIndex(cleanLine); loc != nil {
 			*out = append(*out, GrepMatch{
 				Path:   filePath,
-				Line:   lineIdx + 1,
+				Line:   lineIdx,
 				Column: loc[0] + 1,
-				Text:   cleanLine,
+				Text:   string(cleanLine),
 			})
 			if len(*out) >= maxMatches {
 				return true
 			}
 		}
+		if nl < 0 {
+			break
+		}
 	}
 	return false
+}
+
+func canContainGrepPrefix(dirRel, prefix string, dirOnly bool) bool {
+	if prefix == "" {
+		return true
+	}
+	if dirOnly {
+		return dirRel == prefix || strings.HasPrefix(dirRel, prefix+"/") || strings.HasPrefix(prefix, dirRel+"/")
+	}
+	return strings.HasPrefix(dirRel, prefix) || strings.HasPrefix(prefix, dirRel+"/")
 }
 
 func matchGrepPrefix(filePath, prefix string, dirOnly bool) bool {
@@ -1631,6 +1651,9 @@ func DirGrepFiles(workspaceDir string, req GrepRequest) ([]GrepMatch, error) {
 				return fs.SkipDir
 			}
 			return nil
+		}
+		if d.IsDir() && !canContainGrepPrefix(rel, prefix, dirOnly) {
+			return fs.SkipDir
 		}
 		if d.Type().IsRegular() && matchGrepPrefix(rel, prefix, dirOnly) {
 			allPaths = append(allPaths, rel)

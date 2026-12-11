@@ -3,9 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +19,7 @@ import (
 	"time"
 
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/cfcontainer"
+	"github.com/qaml-ai/camelrun-next/camelfsd/internal/store"
 	"golang.org/x/sys/unix"
 )
 
@@ -56,8 +54,6 @@ var deltaBlobMemMax = cfcontainer.MaxDeltaFileBytes
 
 // deltaBlobRangeMax bounds one /delta_blob read: 6 MiB is 8 MiB of base64, the Worker's read bound.
 const deltaBlobRangeMax = 6 << 20
-
-var objectHashRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // keptBlob is one blob: a file under dir, or (no room on the disk) its bytes.
 type keptBlob struct {
@@ -117,10 +113,7 @@ func (s *deltaBlobStore) collectedLocked(deltaID string) {
 
 // objectHash is the repository's content address of a file: sha256 of "blob <size>\0" and the bytes.
 func objectHash(data []byte) string {
-	h := sha256.New()
-	h.Write([]byte("blob " + strconv.Itoa(len(data)) + "\x00"))
-	h.Write(data)
-	return hex.EncodeToString(h.Sum(nil))
+	return store.HashObject(store.KindBlob, data)
 }
 
 // put keeps data for deltaID and returns its object hash. On an error nothing of data is kept, and deltaID is in the
@@ -357,7 +350,7 @@ func (d *daemonServer) handleDeltaBlob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if !objectHashRE.MatchString(req.ObjectHash) || req.Length <= 0 || req.Length > deltaBlobRangeMax {
+	if !validHash(req.ObjectHash) || req.Length <= 0 || req.Length > deltaBlobRangeMax {
 		writeErr(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("objectHash must be 64 hex digits and length 1..%d", deltaBlobRangeMax))
 		return
 	}
@@ -432,7 +425,7 @@ func (d *daemonServer) handleDeltaBlobUpload(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if !objectHashRE.MatchString(req.ObjectHash) || req.Ticket == "" || len(req.Ticket) > 256 {
+	if !validHash(req.ObjectHash) || req.Ticket == "" || len(req.Ticket) > 256 {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "objectHash must be 64 hex digits and ticket is required")
 		return
 	}
@@ -481,10 +474,18 @@ func (d *daemonServer) handleDeltaBlobUpload(w http.ResponseWriter, r *http.Requ
 	writeErr(w, http.StatusBadGateway, code, fmt.Sprintf("upload of %d bytes answered %d: %v", size, status, lastErr))
 }
 
+func uploadTimeout(size int64) time.Duration {
+	return 30*time.Second + time.Duration(size/(1<<20))*time.Second
+}
+
+func (d *daemonServer) uploadClient() *http.Client {
+	return &http.Client{Transport: d.httpCli.Transport, CheckRedirect: d.httpCli.CheckRedirect}
+}
+
 // uploadBlob PUTs size bytes of body to the upload endpoint. It returns the HTTP status (0 when none arrived).
 func (d *daemonServer) uploadBlob(ctx context.Context, body io.Reader, size int64, hash, ticket string) (int, error) {
 	// The client's own 30 s bound is for small blob reads; an upload gets one scaled to its size (at least 1 MB/s).
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second+time.Duration(size/(1<<20))*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, uploadTimeout(size))
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, blobUploadBaseURL+"/"+hash, body)
 	if err != nil {
@@ -493,7 +494,7 @@ func (d *daemonServer) uploadBlob(ctx context.Context, body io.Reader, size int6
 	req.ContentLength = size
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Camelfs-Upload-Ticket", ticket)
-	client := &http.Client{Transport: d.httpCli.Transport, CheckRedirect: d.httpCli.CheckRedirect}
+	client := d.uploadClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
@@ -523,9 +524,9 @@ const (
 // byte. It returns the parts sent (1 for an object already stored) and the last HTTP status. Any refusal is final
 // (the caller sends the file whole); after the upload began, a failure abandons it (DELETE .../parts) first.
 func (d *daemonServer) uploadBlobParts(ctx context.Context, f io.ReaderAt, size int64, hash, ticket string) (int, int, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second+time.Duration(size/(1<<20))*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, uploadTimeout(size))
 	defer cancel()
-	client := &http.Client{Transport: d.httpCli.Transport, CheckRedirect: d.httpCli.CheckRedirect}
+	client := d.uploadClient()
 	base := blobUploadBaseURL + "/" + hash
 	call := func(ctx context.Context, method, url string, body io.Reader, length int64, header map[string]string) (int, string, error) {
 		req, err := http.NewRequestWithContext(ctx, method, url, body)

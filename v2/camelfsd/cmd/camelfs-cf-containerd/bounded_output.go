@@ -63,15 +63,25 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 		b.tailLen = b.tailMax
 		return n, nil
 	}
-	for _, c := range p {
-		if b.tailLen == b.tailMax {
-			b.tail[b.tailStart] = c
-			b.tailStart = (b.tailStart + 1) % b.tailMax
-			b.omitted++
-		} else {
-			b.tail[(b.tailStart+b.tailLen)%b.tailMax] = c
-			b.tailLen++
+	if space := b.tailMax - b.tailLen; space > 0 {
+		fill := min(space, len(p))
+		writePos := (b.tailStart + b.tailLen) % b.tailMax
+		first := min(fill, b.tailMax-writePos)
+		copy(b.tail[writePos:], p[:first])
+		if fill > first {
+			copy(b.tail, p[first:fill])
 		}
+		b.tailLen += fill
+		p = p[fill:]
+	}
+	if len(p) > 0 {
+		first := min(len(p), b.tailMax-b.tailStart)
+		copy(b.tail[b.tailStart:], p[:first])
+		if len(p) > first {
+			copy(b.tail, p[first:])
+		}
+		b.tailStart = (b.tailStart + len(p)) % b.tailMax
+		b.omitted += int64(len(p))
 	}
 	return n, nil
 }
@@ -94,7 +104,7 @@ func (b *boundedOutput) String() string {
 	out := make([]byte, 0, len(b.head)+b.tailLen+96)
 	out = append(out, b.head...)
 	if b.omitted > 0 {
-		out = append(out, []byte(truncationMarker(b.omitted))...)
+		out = append(out, truncationMarker(b.omitted)...)
 	}
 	if b.tailStart+b.tailLen <= b.tailMax {
 		out = append(out, b.tail[b.tailStart:b.tailStart+b.tailLen]...)

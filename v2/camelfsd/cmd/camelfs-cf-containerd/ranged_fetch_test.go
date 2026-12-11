@@ -74,3 +74,32 @@ func TestRangedFetcherIndexAndRanges(t *testing.T) {
 		t.Fatalf("index request %q", seen[0])
 	}
 }
+
+func TestValidHashCases(t *testing.T) {
+	good := strings.Repeat("09af", 16)
+	if !validHash(good) {
+		t.Fatalf("validHash(%q) = false, want true", good)
+	}
+	for _, bad := range []string{
+		"",
+		strings.Repeat("a", 63),
+		strings.Repeat("a", 65),
+		strings.Repeat("A", 64),
+		strings.Repeat("g", 64),
+		"0123/" + strings.Repeat("a", 59),
+	} {
+		if validHash(bad) {
+			t.Fatalf("validHash(%q) = true, want false", bad)
+		}
+	}
+}
+
+func BenchmarkValidHash(b *testing.B) {
+	good := strings.Repeat("0123456789abcdef", 4)
+	b.ReportAllocs()
+	for b.Loop() {
+		if !validHash(good) {
+			b.Fatal("unexpected")
+		}
+	}
+}

@@ -52,7 +52,6 @@ type localShellProc struct {
 
 type localVMSession struct {
 	mu           sync.Mutex
-	vmID         string
 	baseDir      string
 	workspaceDir string
 	ctrlDir      string
@@ -96,7 +95,7 @@ func (d *LocalDriver) Start(_ context.Context, spec StartSpec) (string, error) {
 		return "", err
 	}
 
-	sess := newLocalSession(spec.VMID, baseDir, workspaceDir, ctrlDir, spec.Env)
+	sess := newLocalSession(baseDir, workspaceDir, ctrlDir, spec.Env)
 	if err := sess.ensureShellLocked(); err != nil {
 		_ = os.RemoveAll(baseDir)
 		return "", err
@@ -109,13 +108,12 @@ func (d *LocalDriver) Start(_ context.Context, spec StartSpec) (string, error) {
 	return "local", nil
 }
 
-func newLocalSession(vmID, baseDir, workspaceDir, ctrlDir string, env map[string]string) *localVMSession {
+func newLocalSession(baseDir, workspaceDir, ctrlDir string, env map[string]string) *localVMSession {
 	initEnv := make(map[string]string, len(env))
 	for k, v := range env {
 		initEnv[k] = v
 	}
 	return &localVMSession{
-		vmID:         vmID,
 		baseDir:      baseDir,
 		workspaceDir: workspaceDir,
 		ctrlDir:      ctrlDir,
