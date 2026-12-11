@@ -5,11 +5,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 )
 
 type memObject struct {
@@ -17,7 +22,7 @@ type memObject struct {
 	meta ObjectMeta
 }
 
-// MemObjectStore is an in-memory ObjectStore with ETag CAS support for tests and dev.
+// MemObjectStore is an in-memory ObjectStore with ETag CAS and List support for fast tests.
 type MemObjectStore struct {
 	mu   sync.RWMutex
 	objs map[string]memObject
@@ -115,7 +120,31 @@ func (m *MemObjectStore) Delete(_ context.Context, key string) error {
 	return nil
 }
 
-// FSObjectStore implements ObjectStore on local disk with atomic writes.
+func (m *MemObjectStore) List(_ context.Context, prefix, startAfter string, limit int) ([]ObjectMeta, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	keys := make([]string, 0, len(m.objs))
+	for k := range m.objs {
+		if prefix != "" && !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		if startAfter != "" && k <= startAfter {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if limit > 0 && len(keys) > limit {
+		keys = keys[:limit]
+	}
+	out := make([]ObjectMeta, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, m.objs[k].meta)
+	}
+	return out, nil
+}
+
+// FSObjectStore implements ObjectStore on local disk with cross-process flock CAS serialization.
 type FSObjectStore struct {
 	root string
 	mu   sync.Mutex
@@ -129,6 +158,28 @@ func NewFSObjectStore(root string) (*FSObjectStore, error) {
 	return &FSObjectStore{root: root}, nil
 }
 
+func (f *FSObjectStore) withLock(exclusive bool, fn func() error) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	lockPath := filepath.Join(f.root, ".cas.lock")
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	defer lf.Close()
+
+	mode := syscall.LOCK_SH
+	if exclusive {
+		mode = syscall.LOCK_EX
+	}
+	if err := syscall.Flock(int(lf.Fd()), mode); err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
+
 func (f *FSObjectStore) resolve(key string) (string, error) {
 	clean := filepath.Clean(strings.TrimPrefix(key, "/"))
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
@@ -137,19 +188,24 @@ func (f *FSObjectStore) resolve(key string) (string, error) {
 	return filepath.Join(f.root, clean), nil
 }
 
-func (f *FSObjectStore) Put(_ context.Context, key string, data []byte, contentType string) (ObjectMeta, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	p, err := f.resolve(key)
-	if err != nil {
-		return ObjectMeta{}, err
-	}
+func (f *FSObjectStore) writeAtomicLocked(key string, p string, data []byte, contentType string) (ObjectMeta, error) {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return ObjectMeta{}, err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	tmp := fmt.Sprintf("%s.tmp.%d.%d", p, os.Getpid(), time.Now().UnixNano())
+	tf, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
 		return ObjectMeta{}, err
+	}
+	if _, wErr := tf.Write(data); wErr != nil {
+		_ = tf.Close()
+		_ = os.Remove(tmp)
+		return ObjectMeta{}, wErr
+	}
+	_ = tf.Sync()
+	if cErr := tf.Close(); cErr != nil {
+		_ = os.Remove(tmp)
+		return ObjectMeta{}, cErr
 	}
 	if err := os.Rename(tmp, p); err != nil {
 		_ = os.Remove(tmp)
@@ -158,46 +214,77 @@ func (f *FSObjectStore) Put(_ context.Context, key string, data []byte, contentT
 	return ObjectMeta{Key: key, Size: int64(len(data)), ETag: computeETag(data), ContentType: contentType}, nil
 }
 
-func (f *FSObjectStore) PutIfNotExists(ctx context.Context, key string, data []byte, contentType string) (ObjectMeta, error) {
-	f.mu.Lock()
-	p, err := f.resolve(key)
-	if err != nil {
-		f.mu.Unlock()
-		return ObjectMeta{}, err
-	}
-	_, statErr := os.Stat(p)
-	f.mu.Unlock()
-	if statErr == nil {
-		return ObjectMeta{}, ErrPreconditionFailed
-	}
-	return f.Put(ctx, key, data, contentType)
+func (f *FSObjectStore) Put(_ context.Context, key string, data []byte, contentType string) (ObjectMeta, error) {
+	var meta ObjectMeta
+	err := f.withLock(true, func() error {
+		p, err := f.resolve(key)
+		if err != nil {
+			return err
+		}
+		meta, err = f.writeAtomicLocked(key, p, data, contentType)
+		return err
+	})
+	return meta, err
 }
 
-func (f *FSObjectStore) PutIfMatch(ctx context.Context, key, etag string, data []byte, contentType string) (ObjectMeta, error) {
-	cur, meta, err := f.Get(ctx, key)
-	if err != nil {
-		return ObjectMeta{}, ErrPreconditionFailed
-	}
-	_ = cur
-	if meta.ETag != etag {
-		return ObjectMeta{}, ErrPreconditionFailed
-	}
-	return f.Put(ctx, key, data, contentType)
+func (f *FSObjectStore) PutIfNotExists(_ context.Context, key string, data []byte, contentType string) (ObjectMeta, error) {
+	var meta ObjectMeta
+	err := f.withLock(true, func() error {
+		p, err := f.resolve(key)
+		if err != nil {
+			return err
+		}
+		if _, statErr := os.Stat(p); statErr == nil {
+			return ErrPreconditionFailed
+		}
+		var wErr error
+		meta, wErr = f.writeAtomicLocked(key, p, data, contentType)
+		return wErr
+	})
+	return meta, err
+}
+
+func (f *FSObjectStore) PutIfMatch(_ context.Context, key, etag string, data []byte, contentType string) (ObjectMeta, error) {
+	var meta ObjectMeta
+	err := f.withLock(true, func() error {
+		p, err := f.resolve(key)
+		if err != nil {
+			return ErrPreconditionFailed
+		}
+		cur, rErr := os.ReadFile(p)
+		if rErr != nil {
+			return ErrPreconditionFailed
+		}
+		if computeETag(cur) != etag {
+			return ErrPreconditionFailed
+		}
+		var wErr error
+		meta, wErr = f.writeAtomicLocked(key, p, data, contentType)
+		return wErr
+	})
+	return meta, err
 }
 
 func (f *FSObjectStore) Get(_ context.Context, key string) ([]byte, ObjectMeta, error) {
-	p, err := f.resolve(key)
-	if err != nil {
-		return nil, ObjectMeta{}, err
-	}
-	data, err := os.ReadFile(p)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, ObjectMeta{}, ErrObjectNotFound
+	var data []byte
+	var meta ObjectMeta
+	err := f.withLock(false, func() error {
+		p, err := f.resolve(key)
+		if err != nil {
+			return err
 		}
-		return nil, ObjectMeta{}, err
-	}
-	return data, ObjectMeta{Key: key, Size: int64(len(data)), ETag: computeETag(data)}, nil
+		raw, rErr := os.ReadFile(p)
+		if rErr != nil {
+			if os.IsNotExist(rErr) {
+				return ErrObjectNotFound
+			}
+			return rErr
+		}
+		data = raw
+		meta = ObjectMeta{Key: key, Size: int64(len(raw)), ETag: computeETag(raw)}
+		return nil
+	})
+	return data, meta, err
 }
 
 func (f *FSObjectStore) GetRange(ctx context.Context, key string, offset, limit int64) (io.ReadCloser, ObjectMeta, error) {
@@ -219,27 +306,92 @@ func (f *FSObjectStore) GetRange(ctx context.Context, key string, offset, limit 
 }
 
 func (f *FSObjectStore) Head(_ context.Context, key string) (ObjectMeta, error) {
-	p, err := f.resolve(key)
-	if err != nil {
-		return ObjectMeta{}, err
-	}
-	data, err := os.ReadFile(p)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return ObjectMeta{}, ErrObjectNotFound
+	var meta ObjectMeta
+	err := f.withLock(false, func() error {
+		p, err := f.resolve(key)
+		if err != nil {
+			return err
 		}
-		return ObjectMeta{}, err
-	}
-	return ObjectMeta{Key: key, Size: int64(len(data)), ETag: computeETag(data)}, nil
+		raw, rErr := os.ReadFile(p)
+		if rErr != nil {
+			if os.IsNotExist(rErr) {
+				return ErrObjectNotFound
+			}
+			return rErr
+		}
+		meta = ObjectMeta{Key: key, Size: int64(len(raw)), ETag: computeETag(raw)}
+		return nil
+	})
+	return meta, err
 }
 
 func (f *FSObjectStore) Delete(_ context.Context, key string) error {
-	p, err := f.resolve(key)
-	if err != nil {
+	return f.withLock(true, func() error {
+		p, err := f.resolve(key)
+		if err != nil {
+			return nil
+		}
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 		return nil
+	})
+}
+
+func (f *FSObjectStore) List(_ context.Context, prefix, startAfter string, limit int) ([]ObjectMeta, error) {
+	type fileItem struct {
+		key  string
+		path string
+		size int64
 	}
-	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-		return err
+	var items []fileItem
+	err := f.withLock(false, func() error {
+		return filepath.WalkDir(f.root, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			base := d.Name()
+			if base == ".cas.lock" || strings.Contains(base, ".tmp.") {
+				return nil
+			}
+			rel, rErr := filepath.Rel(f.root, p)
+			if rErr != nil {
+				return rErr
+			}
+			key := filepath.ToSlash(rel)
+			if prefix != "" && !strings.HasPrefix(key, prefix) {
+				return nil
+			}
+			if startAfter != "" && key <= startAfter {
+				return nil
+			}
+			info, iErr := d.Info()
+			var sz int64
+			if iErr == nil {
+				sz = info.Size()
+			}
+			items = append(items, fileItem{key: key, path: p, size: sz})
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	sort.Slice(items, func(i, j int) bool { return items[i].key < items[j].key })
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+	}
+	out := make([]ObjectMeta, 0, len(items))
+	for _, it := range items {
+		meta := ObjectMeta{Key: it.key, Size: it.size}
+		if raw, rErr := os.ReadFile(it.path); rErr == nil {
+			meta.ETag = computeETag(raw)
+			meta.Size = int64(len(raw))
+		}
+		out = append(out, meta)
+	}
+	return out, nil
 }

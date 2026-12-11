@@ -3,12 +3,15 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/qaml-ai/run/go/internal/store"
@@ -72,6 +75,20 @@ func runObjectStoreSuite(t *testing.T, s store.ObjectStore) {
 		t.Fatalf("PutIfMatch valid etag: %v", err)
 	}
 
+	// List prefix, startAfter, limit ordering
+	_, _ = s.Put(ctx, "agents/a2/other.txt", []byte("other"), "text/plain")
+	listed, err := s.List(ctx, "agents/a1/", "", 10)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(listed) != 2 || listed[0].Key != "agents/a1/blob.txt" || listed[1].Key != "agents/a1/new.txt" {
+		t.Fatalf("List prefix unexpected: %+v", listed)
+	}
+	listedAfter, err := s.List(ctx, "agents/a1/", "agents/a1/blob.txt", 1)
+	if err != nil || len(listedAfter) != 1 || listedAfter[0].Key != "agents/a1/new.txt" {
+		t.Fatalf("List startAfter unexpected: %+v err=%v", listedAfter, err)
+	}
+
 	if err := s.Delete(ctx, "agents/a1/new.txt"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
@@ -86,17 +103,37 @@ func runObjectStoreSuite(t *testing.T, s store.ObjectStore) {
 func TestMemAndFSObjectStores(t *testing.T) {
 	runObjectStoreSuite(t, store.NewMemObjectStore())
 
-	fsStore, err := store.NewFSObjectStore(t.TempDir())
+	dir := t.TempDir()
+	fs1, err := store.NewFSObjectStore(dir)
 	if err != nil {
 		t.Fatalf("NewFSObjectStore: %v", err)
 	}
-	runObjectStoreSuite(t, fsStore)
+	runObjectStoreSuite(t, fs1)
+
+	// Two independent FSObjectStore handles share cross-process flock CAS over disk.
+	fs2, err := store.NewFSObjectStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	m1, err := fs1.PutIfNotExists(ctx, "cas/shared.json", []byte("v1"), "application/json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs2.PutIfMatch(ctx, "cas/shared.json", m1.ETag, []byte("v2"), "application/json"); err != nil {
+		t.Fatalf("fs2 PutIfMatch valid failed: %v", err)
+	}
+	if _, err := fs1.PutIfMatch(ctx, "cas/shared.json", m1.ETag, []byte("stale"), "application/json"); !errors.Is(err, store.ErrPreconditionFailed) {
+		t.Fatalf("fs1 stale PutIfMatch err=%v, want ErrPreconditionFailed", err)
+	}
 }
 
 func TestS3ObjectStoreSigV4(t *testing.T) {
 	mem := store.NewMemObjectStore()
 	var mu sync.Mutex
 	var authHeaders []string
+	var inject429Once atomic.Bool
+	inject429Once.Store(true)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
@@ -111,7 +148,34 @@ func TestS3ObjectStoreSigV4(t *testing.T) {
 			http.Error(w, "bad sigv4 headers", http.StatusForbidden)
 			return
 		}
-		// Path: /test-bucket/<key>
+		if r.Method == http.MethodPut && inject429Once.Swap(false) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		// Bucket root ListObjectsV2: /test-bucket?list-type=2
+		if r.Method == http.MethodGet && strings.TrimSuffix(r.URL.Path, "/") == "/test-bucket" && r.URL.Query().Get("list-type") == "2" {
+			prefix := r.URL.Query().Get("prefix")
+			startAfter := r.URL.Query().Get("start-after")
+			lim, _ := strconv.Atoi(r.URL.Query().Get("max-keys"))
+			items, _ := mem.List(r.Context(), prefix, startAfter, lim)
+			type xmlItem struct {
+				Key  string `xml:"Key"`
+				Size int64  `xml:"Size"`
+				ETag string `xml:"ETag"`
+			}
+			var out struct {
+				XMLName     xml.Name  `xml:"ListBucketResult"`
+				IsTruncated bool      `xml:"IsTruncated"`
+				Contents    []xmlItem `xml:"Contents"`
+			}
+			for _, it := range items {
+				out.Contents = append(out.Contents, xmlItem{Key: it.Key, Size: it.Size, ETag: it.ETag})
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			_ = xml.NewEncoder(w).Encode(out)
+			return
+		}
+
 		key := strings.TrimPrefix(r.URL.Path, "/test-bucket/")
 		switch r.Method {
 		case http.MethodPut:
@@ -183,7 +247,6 @@ func TestS3ObjectStoreSigV4(t *testing.T) {
 	if len(authHeaders) == 0 {
 		t.Fatal("expected SigV4 requests recorded")
 	}
-	// Verify empty slice vs bytes works cleanly
 	if _, err := s3.Put(context.Background(), "empty.bin", []byte{}, "application/octet-stream"); err != nil {
 		t.Fatalf("Put empty: %v", err)
 	}

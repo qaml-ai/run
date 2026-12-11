@@ -6,8 +6,10 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"sort"
@@ -42,22 +44,72 @@ func NewS3ObjectStore(endpoint, bucket, region, accessKey, secretKey string) *S3
 	}
 }
 
-func (s *S3ObjectStore) objectURL(key string) (string, error) {
-	clean := strings.TrimPrefix(key, "/")
+func (s *S3ObjectStore) buildURL(key string, rawQuery string) (string, error) {
 	base, err := url.Parse(s.Endpoint)
 	if err != nil {
 		return "", err
 	}
-	parts := strings.Split(clean, "/")
-	for i, p := range parts {
-		parts[i] = url.PathEscape(p)
+	prefix := strings.TrimRight(base.Path, "/") + "/" + s.Bucket
+	clean := strings.TrimPrefix(key, "/")
+	if clean == "" {
+		base.Path = prefix
+	} else {
+		parts := strings.Split(clean, "/")
+		for i, p := range parts {
+			parts[i] = url.PathEscape(p)
+		}
+		base.Path = prefix + "/" + strings.Join(parts, "/")
 	}
-	base.Path = strings.TrimRight(base.Path, "/") + "/" + s.Bucket + "/" + strings.Join(parts, "/")
+	base.RawQuery = rawQuery
 	return base.String(), nil
 }
 
-func (s *S3ObjectStore) signAndDo(ctx context.Context, method, key string, body []byte, headers map[string]string) (*http.Response, error) {
-	rawURL, err := s.objectURL(key)
+// awsQueryEscape encodes according to RFC 3986 for AWS SigV4 canonical query string (%20 for space, keep ~).
+func awsQueryEscape(s string) string {
+	esc := url.QueryEscape(s)
+	esc = strings.ReplaceAll(esc, "+", "%20")
+	esc = strings.ReplaceAll(esc, "*", "%2A")
+	esc = strings.ReplaceAll(esc, "%7E", "~")
+	return esc
+}
+
+func canonicalQueryString(q url.Values) string {
+	if len(q) == 0 {
+		return ""
+	}
+	type pair struct{ k, v string }
+	var pairs []pair
+	for k, vals := range q {
+		ek := awsQueryEscape(k)
+		if len(vals) == 0 {
+			pairs = append(pairs, pair{k: ek, v: ""})
+			continue
+		}
+		for _, v := range vals {
+			pairs = append(pairs, pair{k: ek, v: awsQueryEscape(v)})
+		}
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].k != pairs[j].k {
+			return pairs[i].k < pairs[j].k
+		}
+		return pairs[i].v < pairs[j].v
+	})
+	var b strings.Builder
+	for i, p := range pairs {
+		if i > 0 {
+			b.WriteByte('&')
+		}
+		b.WriteString(p.k)
+		b.WriteByte('=')
+		b.WriteString(p.v)
+	}
+	return b.String()
+}
+
+func (s *S3ObjectStore) signAndDoOnce(ctx context.Context, method, key string, query url.Values, body []byte, headers map[string]string) (*http.Response, error) {
+	canonQuery := canonicalQueryString(query)
+	rawURL, err := s.buildURL(key, canonQuery)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +158,7 @@ func (s *S3ObjectStore) signAndDo(ctx context.Context, method, key string, body 
 	canonicalReq := strings.Join([]string{
 		method,
 		req.URL.EscapedPath(),
-		req.URL.RawQuery,
+		canonQuery,
 		ch.String(),
 		signedHeaders,
 		payloadHash,
@@ -127,6 +179,28 @@ func (s *S3ObjectStore) signAndDo(ctx context.Context, method, key string, body 
 	req.Header.Set("Authorization", authz)
 
 	return s.Client.Do(req)
+}
+
+func (s *S3ObjectStore) signAndDo(ctx context.Context, method, key string, query url.Values, body []byte, headers map[string]string) (*http.Response, error) {
+	var resp *http.Response
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		resp, err = s.signAndDoOnce(ctx, method, key, query, body, headers)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
+			return resp, nil
+		}
+		_ = resp.Body.Close()
+		backoff := time.Duration(10*(1<<attempt)+rand.Intn(15)) * time.Millisecond
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff):
+		}
+	}
+	return s.signAndDoOnce(ctx, method, key, query, body, headers)
 }
 
 func hmacSHA256(key []byte, data string) []byte {
@@ -152,12 +226,12 @@ func (s *S3ObjectStore) putCond(ctx context.Context, key string, data []byte, co
 	for k, v := range extra {
 		hdrs[k] = v
 	}
-	resp, err := s.signAndDo(ctx, http.MethodPut, key, data, hdrs)
+	resp, err := s.signAndDo(ctx, http.MethodPut, key, nil, data, hdrs)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusPreconditionFailed {
+	if resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusConflict {
 		return ObjectMeta{}, ErrPreconditionFailed
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -173,7 +247,7 @@ func (s *S3ObjectStore) putCond(ctx context.Context, key string, data []byte, co
 }
 
 func (s *S3ObjectStore) Get(ctx context.Context, key string) ([]byte, ObjectMeta, error) {
-	resp, err := s.signAndDo(ctx, http.MethodGet, key, nil, nil)
+	resp, err := s.signAndDo(ctx, http.MethodGet, key, nil, nil, nil)
 	if err != nil {
 		return nil, ObjectMeta{}, err
 	}
@@ -203,7 +277,7 @@ func (s *S3ObjectStore) GetRange(ctx context.Context, key string, offset, limit 
 	} else if offset > 0 {
 		hdrs["Range"] = fmt.Sprintf("bytes=%d-", offset)
 	}
-	resp, err := s.signAndDo(ctx, http.MethodGet, key, nil, hdrs)
+	resp, err := s.signAndDo(ctx, http.MethodGet, key, nil, nil, hdrs)
 	if err != nil {
 		return nil, ObjectMeta{}, err
 	}
@@ -224,7 +298,7 @@ func (s *S3ObjectStore) GetRange(ctx context.Context, key string, offset, limit 
 }
 
 func (s *S3ObjectStore) Head(ctx context.Context, key string) (ObjectMeta, error) {
-	resp, err := s.signAndDo(ctx, http.MethodHead, key, nil, nil)
+	resp, err := s.signAndDo(ctx, http.MethodHead, key, nil, nil, nil)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -245,7 +319,7 @@ func (s *S3ObjectStore) Head(ctx context.Context, key string) (ObjectMeta, error
 }
 
 func (s *S3ObjectStore) Delete(ctx context.Context, key string) error {
-	resp, err := s.signAndDo(ctx, http.MethodDelete, key, nil, nil)
+	resp, err := s.signAndDo(ctx, http.MethodDelete, key, nil, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -257,4 +331,77 @@ func (s *S3ObjectStore) Delete(ctx context.Context, key string) error {
 		return fmt.Errorf("s3 DELETE %s: status %d", key, resp.StatusCode)
 	}
 	return nil
+}
+
+type listBucketResultXML struct {
+	Contents []struct {
+		Key  string `xml:"Key"`
+		Size int64  `xml:"Size"`
+		ETag string `xml:"ETag"`
+	} `xml:"Contents"`
+	IsTruncated           bool   `xml:"IsTruncated"`
+	NextContinuationToken string `xml:"NextContinuationToken"`
+}
+
+func (s *S3ObjectStore) List(ctx context.Context, prefix, startAfter string, limit int) ([]ObjectMeta, error) {
+	var out []ObjectMeta
+	contToken := ""
+
+	for {
+		q := url.Values{}
+		q.Set("list-type", "2")
+		if prefix != "" {
+			q.Set("prefix", prefix)
+		}
+		if startAfter != "" && contToken == "" {
+			q.Set("start-after", startAfter)
+		}
+		if contToken != "" {
+			q.Set("continuation-token", contToken)
+		}
+		if limit > 0 {
+			rem := limit - len(out)
+			if rem <= 0 {
+				break
+			}
+			if rem > 1000 {
+				rem = 1000
+			}
+			q.Set("max-keys", strconv.Itoa(rem))
+		} else {
+			q.Set("max-keys", "1000")
+		}
+
+		resp, err := s.signAndDo(ctx, http.MethodGet, "", q, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		raw, rErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if rErr != nil {
+			return nil, rErr
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("s3 LIST prefix=%q: status %d: %s", prefix, resp.StatusCode, string(raw))
+		}
+		var parsed listBucketResultXML
+		if err := xml.Unmarshal(raw, &parsed); err != nil {
+			return nil, fmt.Errorf("s3 LIST decode XML: %w", err)
+		}
+		for _, c := range parsed.Contents {
+			out = append(out, ObjectMeta{
+				Key:  c.Key,
+				Size: c.Size,
+				ETag: c.ETag,
+			})
+			if limit > 0 && len(out) >= limit {
+				return out, nil
+			}
+		}
+		if !parsed.IsTruncated || parsed.NextContinuationToken == "" {
+			break
+		}
+		contToken = parsed.NextContinuationToken
+	}
+	return out, nil
 }

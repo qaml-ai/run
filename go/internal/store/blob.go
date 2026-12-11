@@ -13,7 +13,7 @@ var (
 	ErrPreconditionFailed = errors.New("precondition failed")
 )
 
-// ObjectMeta describes metadata returned by Head or Put.
+// ObjectMeta describes metadata returned by Head, Put, or List.
 type ObjectMeta struct {
 	Key         string
 	Size        int64
@@ -21,7 +21,7 @@ type ObjectMeta struct {
 	ContentType string
 }
 
-// ObjectStore abstracts portable blob storage (in-memory, filesystem, S3/R2/MinIO).
+// ObjectStore abstracts portable blob storage (in-memory, filesystem w/ flock CAS, or S3/R2/MinIO).
 type ObjectStore interface {
 	Put(ctx context.Context, key string, data []byte, contentType string) (ObjectMeta, error)
 	PutIfNotExists(ctx context.Context, key string, data []byte, contentType string) (ObjectMeta, error)
@@ -30,4 +30,5 @@ type ObjectStore interface {
 	GetRange(ctx context.Context, key string, offset, limit int64) (io.ReadCloser, ObjectMeta, error)
 	Head(ctx context.Context, key string) (ObjectMeta, error)
 	Delete(ctx context.Context, key string) error
+	List(ctx context.Context, prefix, startAfter string, limit int) ([]ObjectMeta, error)
 }
