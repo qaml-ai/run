@@ -1,4 +1,3 @@
-import { importPKCS8, SignJWT } from "jose";
 import { ApiError, type Env } from "./types.ts";
 import { logEvent } from "./lib/reliable.ts";
 import { isProductionRuntime } from "./lib/runtime-env.ts";
@@ -15,6 +14,10 @@ const ED25519_PKCS8_PREFIX = new Uint8Array([
 
 const vaultKeyCache = new Map<string, Promise<CryptoKey>>();
 const ed25519KeyCache = new Map<string, Promise<{ kid: string; key: CryptoKey }>>();
+let joseModulePromise: Promise<typeof import("jose")> | null = null;
+function loadJose(): Promise<typeof import("jose")> {
+  return (joseModulePromise ??= import("jose"));
+}
 
 export function hexToBytes(hex: string): Uint8Array {
   const clean = hex.trim();
@@ -474,7 +477,7 @@ async function importCamelfsSigningKey(spec: string): Promise<{ kid: string; key
     cached = (async () => {
       const trimmed = spec.trim();
       if (trimmed.includes("BEGIN PRIVATE KEY")) {
-        const key = (await importPKCS8(trimmed, "EdDSA")) as CryptoKey;
+        const key = (await (await loadJose()).importPKCS8(trimmed, "EdDSA")) as CryptoKey;
         return { kid: "default", key };
       }
       let kid = "k1";
@@ -485,7 +488,7 @@ async function importCamelfsSigningKey(spec: string): Promise<{ kid: string; key
         rawPart = trimmed.slice(colonIdx + 1).trim();
       }
       if (rawPart.includes("BEGIN PRIVATE KEY")) {
-        const key = (await importPKCS8(rawPart, "EdDSA")) as CryptoKey;
+        const key = (await (await loadJose()).importPKCS8(rawPart, "EdDSA")) as CryptoKey;
         return { kid, key };
       }
       const bytes = decodeKeyMaterial(rawPart);
@@ -523,7 +526,10 @@ export async function mintCamelfsToken(
 ): Promise<string> {
   const signingSpec = env.CAMELFS_SIGNING_KEY?.trim();
   if (signingSpec) {
-    const { kid, key } = await importCamelfsSigningKey(signingSpec);
+    const [{ kid, key }, { SignJWT }] = await Promise.all([
+      importCamelfsSigningKey(signingSpec),
+      loadJose(),
+    ]);
     const nowSec = Math.floor(Date.now() / 1000);
     return new SignJWT({
       lin: lineage,
