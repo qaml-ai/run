@@ -105,6 +105,34 @@ export function chromiumBindingDriver(env: BrowserSessionEnv): SessionDriver {
   };
 }
 
+function ephemeralCdpDriver(
+  provider: SessionDriver["provider"],
+  engine: SessionDriver["engine"],
+  billing: SessionDriver["billing"],
+  endpoint: CdpEndpoint,
+  options: { openSocket?: CdpSocketOpener },
+  connectError: (detail: string) => ApiError,
+): SessionDriver {
+  const open = options.openSocket ?? openWorkersCdpSocket;
+  return {
+    provider,
+    engine,
+    billing,
+    persistent: false,
+    liveView: false,
+    acquire: async () => null,
+    connect: async () => {
+      try {
+        return await open(endpoint);
+      } catch (err) {
+        throw connectError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    release: async () => {},
+    recordedTimes: async () => null,
+  };
+}
+
 export function kitesurfDriver(env: BrowserSessionEnv, options: { openSocket?: CdpSocketOpener } = {}): SessionDriver {
   const account = env.BROWSER_RUN_ACCOUNT_ID?.trim();
   const token = env.BROWSER_RUN_API_TOKEN?.trim();
@@ -118,47 +146,26 @@ export function kitesurfDriver(env: BrowserSessionEnv, options: { openSocket?: C
     );
   }
   const base = env.BROWSER_RUN_API_BASE && !isProduction(env) ? env.BROWSER_RUN_API_BASE.replace(/\/+$/, "") : "https://api.cloudflare.com";
-  const endpoint: CdpEndpoint = {
-    url: `${base}/client/v4/accounts/${encodeURIComponent(account)}/browser-run/devtools/browser?browser=kitesurf`,
-    headers: { Authorization: `Bearer ${token}` },
-  };
-  const open = options.openSocket ?? openWorkersCdpSocket;
-  return {
-    provider: "cloudflare",
-    engine: "kitesurf",
-    billing: "platform",
-    persistent: false,
-    liveView: false,
-    acquire: async () => null,
-    connect: async () => {
-      try {
-        return await open(endpoint);
-      } catch (err) {
-        throw new ApiError(503, "browser_session_unavailable", `browser_session_unavailable: could not open a Kitesurf session (${err instanceof Error ? err.message : String(err)})`);
-      }
+  return ephemeralCdpDriver(
+    "cloudflare",
+    "kitesurf",
+    "platform",
+    {
+      url: `${base}/client/v4/accounts/${encodeURIComponent(account)}/browser-run/devtools/browser?browser=kitesurf`,
+      headers: { Authorization: `Bearer ${token}` },
     },
-    release: async () => {},
-    recordedTimes: async () => null,
-  };
+    options,
+    (detail) => new ApiError(503, "browser_session_unavailable", `browser_session_unavailable: could not open a Kitesurf session (${detail})`),
+  );
 }
 
 export function cdpDriver(endpoint: CdpEndpoint, options: { openSocket?: CdpSocketOpener } = {}): SessionDriver {
-  const open = options.openSocket ?? openWorkersCdpSocket;
-  return {
-    provider: "cdp",
-    engine: "cdp",
-    billing: "tenant",
-    persistent: false,
-    liveView: false,
-    acquire: async () => null,
-    connect: async () => {
-      try {
-        return await open(endpoint);
-      } catch (err) {
-        throw new ApiError(502, "browser_cdp_connect_failed", `browser_cdp_connect_failed: could not reach the account's CDP browser (${err instanceof Error ? err.message : String(err)})`);
-      }
-    },
-    release: async () => {},
-    recordedTimes: async () => null,
-  };
+  return ephemeralCdpDriver(
+    "cdp",
+    "cdp",
+    "tenant",
+    endpoint,
+    options,
+    (detail) => new ApiError(502, "browser_cdp_connect_failed", `browser_cdp_connect_failed: could not reach the account's CDP browser (${detail})`),
+  );
 }

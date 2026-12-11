@@ -33,6 +33,12 @@ import { pageCall, seedStorageScript, type PageOp } from "./page-helper.ts";
 import { Redactor } from "./redact.ts";
 import { BrowserSessionStore, type BrowserEmulation, type SessionRow, type SessionUsageIdentity } from "./store.ts";
 
+/** Awaits pre-launched promises sequentially so wire pipelining stays intact while preserving first-in-order error precedence. */
+async function awaitInOrder(promises: ReadonlyArray<Promise<unknown>>): Promise<void> {
+  for (const p of promises) p.catch(() => {});
+  for (const p of promises) await p;
+}
+
 /** How a session came to close, as its `usage.tool_recorded` event's `closedBy` says. */
 export type SessionClosedBy = "close" | "idle" | "run_end" | "agent_delete" | "max_lifetime";
 
@@ -411,13 +417,13 @@ export class BrowserSessionManager {
       throw new ApiError(409, "browser_session_exists", `browser_session_exists: a session named '${id}' is already open; use it, or browser_close it first`);
     }
     if (previous) await this.freeClosedName(previous);
-    const open = this.store.listOpen();
+    const openIds = this.store.listOpenIds();
     const max = this.maxSessions();
-    if (open.length >= max) {
+    if (openIds.length >= max) {
       throw new ApiError(
         429,
         "browser_session_limit",
-        `browser_session_limit: this agent already has ${open.length} open browser session${open.length === 1 ? "" : "s"} (its limit is ${max}: ${open.map((o) => o.id).join(", ")}); browser_close one before opening another`,
+        `browser_session_limit: this agent already has ${openIds.length} open browser session${openIds.length === 1 ? "" : "s"} (its limit is ${max}: ${openIds.join(", ")}); browser_close one before opening another`,
       );
     }
     let engine: SessionRow["engine"];
@@ -451,8 +457,8 @@ export class BrowserSessionManager {
       SESSION_LIMITS.minIdleMs,
       SESSION_LIMITS.maxIdleMs,
     );
-    // Check credentials before starting a browser: a missing record is an error, not a session without it.
-    await this.recordCredentials();
+    // Check credentials before starting a browser (reused during initial connect): a missing record is an error, not a session without it.
+    const prefetchedRecords = await this.recordCredentials();
     const driver = await this.host.driver(s.provider, engine);
     if (args.url !== undefined) this.checkUrl(args.url, driver);
     if (driver.billing === "platform" && engine !== "cdp" && BROWSER_PRICE_USD_PER_HOUR[engine] > 0) {
@@ -519,7 +525,7 @@ export class BrowserSessionManager {
     try {
       return await this.locked(id, async () => {
         try {
-          const live = await this.ensureLive(id, ctx, driver);
+          const live = await this.ensureLive(id, ctx, driver, prefetchedRecords);
           const notes: string[] = [];
           if (profile) {
             const loaded = await this.loadProfile(live, profile);
@@ -616,15 +622,15 @@ export class BrowserSessionManager {
       }
       return session;
     }
-    const open = this.store.listOpen();
-    if (open.length === 1) return open[0]!.id;
-    if (open.length === 0) {
+    const openIds = this.store.listOpenIds();
+    if (openIds.length === 1) return openIds[0]!;
+    if (openIds.length === 0) {
       // The one session this agent was using reached its maximum lifetime: say so rather than "none is open".
       const last = this.store.listRecent(1)[0];
       if (last && last.closeReason === "max_lifetime" && last.lastUsedAt >= (last.closedAt ?? 0) - SESSION_LIMITS.maxIdleMs) throw this.expiredError(last);
       throw new ApiError(400, "browser_session_required", "browser_session_required: no browser session is open; call browser_open first");
     }
-    throw new ApiError(400, "browser_session_required", `browser_session_required: ${open.length} sessions are open (${open.map((o) => o.id).join(", ")}); pass \`session\``);
+    throw new ApiError(400, "browser_session_required", `browser_session_required: ${openIds.length} sessions are open (${openIds.join(", ")}); pass \`session\``);
   }
 
   /** A session past its maximum lifetime: closed, never reopened behind the caller's back. */
@@ -1004,8 +1010,12 @@ export class BrowserSessionManager {
   /** Cookies (without the credentials' own) and the localStorage of every origin the session visited. */
   private async captureState(id: string, live: Live, currentUrl?: string | null): Promise<SavedState> {
     const sid = this.sid(live);
-    await this.captureStorage(live).catch(() => {});
-    const res = await this.cmd(live, "Network.getAllCookies", {}, { sid, action: "profile" });
+    const [, res, t] = await Promise.all([
+      this.captureStorage(live).catch(() => {}),
+      this.cmd(live, "Network.getAllCookies", {}, { sid, action: "profile" }),
+      // best effort: the current tab is what matters
+      this.cmd(live, "Target.getTargets", {}, { action: "save state" }).catch(() => null),
+    ]);
     const credCookies = new Set(live.creds.flatMap((c) => Object.keys(c.cookies).map((n) => `${n}@${new URL(c.origin).hostname}`)));
     const cookies = ((res.cookies as Array<Record<string, unknown>> | undefined) ?? [])
       .filter((c) => !credCookies.has(`${String(c.name)}@${String(c.domain).replace(/^\./, "")}`))
@@ -1015,18 +1025,13 @@ export class BrowserSessionManager {
         if (typeof c.expires === "number" && c.expires > 0) out.expires = c.expires;
         return out;
       });
-    const row = this.store.get(id);
-    let tabs: string[] = [];
-    try {
-      const t = await this.cmd(live, "Target.getTargets", {}, { action: "save state" });
-      tabs = ((t.targetInfos as Array<{ targetId: string; type: string; url: string }> | undefined) ?? [])
-        .filter((x) => x.type === "page" && x.targetId !== live.current && /^(https?|data):/.test(x.url))
-        .map((x) => x.url)
-        .slice(0, 10);
-    } catch {
-      // best effort: the current tab is what matters
-    }
-    return { cookies, storage: live.storage, url: currentUrl ?? row?.url ?? null, tabs };
+    const tabs = t
+      ? ((t.targetInfos as Array<{ targetId: string; type: string; url: string }> | undefined) ?? [])
+          .filter((x) => x.type === "page" && x.targetId !== live.current && /^(https?|data):/.test(x.url))
+          .map((x) => x.url)
+          .slice(0, 10)
+      : [];
+    return { cookies, storage: live.storage, url: currentUrl ?? this.store.get(id)?.url ?? null, tabs };
   }
 
   private async captureStorage(live: Live): Promise<void> {
@@ -1065,10 +1070,10 @@ export class BrowserSessionManager {
   }
 
   /** The live connection of a session, connecting (and resuming or rebuilding) when there is none. */
-  private async ensureLive(id: string, ctx: ActionContext, knownDriver?: SessionDriver): Promise<Live> {
+  private async ensureLive(id: string, ctx: ActionContext, knownDriver?: SessionDriver, prefetchedRecords?: OriginCredential[]): Promise<Live> {
     const existing = this.live.get(id);
     if (existing && !existing.conn.closed) {
-      if (existing.credRunId !== ctx.runId) await this.applyCredentials(id, existing, ctx.runId);
+      if (existing.credRunId !== ctx.runId) await this.applyCredentials(id, existing, ctx.runId, prefetchedRecords);
       return existing;
     }
     if (existing) this.dropLive(id);
@@ -1132,7 +1137,7 @@ export class BrowserSessionManager {
       live.current = targetId;
       this.store.update(id, { targetId });
       if (row.cleanup.length) await this.cleanupCookies(id, live, row.cleanup, ctx.runId);
-      await this.applyCredentials(id, live, ctx.runId);
+      await this.applyCredentials(id, live, ctx.runId, prefetchedRecords);
       if (live.mode === "rebuilt") {
         if (row.sealedState) {
           const state = JSON.parse(await openSecret(row.sealedState, vaultKeys(this.host.env))) as SavedState;
@@ -1170,24 +1175,30 @@ export class BrowserSessionManager {
     const sid = String(attached.sessionId ?? "");
     live.tabs.set(targetId, sid);
     const opt = { sid, action: "connect" };
-    await this.cmd(live, "Page.enable", {}, opt);
-    await this.cmd(live, "Runtime.enable", {}, opt);
-    await this.cmd(live, "Network.enable", {}, opt);
-    await live.conn.send("Log.enable", {}, { sessionId: sid }).catch(() => {});
-    await this.applyEmulation(live, sid, emulation);
-    await this.setInterception(live, sid);
-    if (Object.keys(live.pendingSeed).length) {
-      const r = await this.cmd(live, "Page.addScriptToEvaluateOnNewDocument", { source: seedStorageScript(live.pendingSeed) }, { sid, action: "profile" });
-      if (typeof r.identifier === "string") live.seedScripts.set(targetId, r.identifier);
-    }
+    await awaitInOrder([
+      this.cmd(live, "Page.enable", {}, opt),
+      this.cmd(live, "Runtime.enable", {}, opt),
+      this.cmd(live, "Network.enable", {}, opt),
+      live.conn.send("Log.enable", {}, { sessionId: sid }).catch(() => {}),
+      this.applyEmulation(live, sid, emulation),
+      this.setInterception(live, sid),
+      ...(Object.keys(live.pendingSeed).length
+        ? [
+            this.cmd(live, "Page.addScriptToEvaluateOnNewDocument", { source: seedStorageScript(live.pendingSeed) }, { sid, action: "profile" }).then((r) => {
+              if (typeof r.identifier === "string") live.seedScripts.set(targetId, r.identifier);
+            }),
+          ]
+        : []),
+    ]);
     return sid;
   }
 
   private async applyEmulation(live: Live, sid: string, e: BrowserEmulation): Promise<void> {
-    const opt = { sid, action: "viewport" };
-    await this.cmd(live, "Emulation.setDeviceMetricsOverride", { width: e.viewport.width, height: e.viewport.height, deviceScaleFactor: e.deviceScaleFactor, mobile: e.mobile }, opt);
-    if (e.userAgent) await this.cmd(live, "Emulation.setUserAgentOverride", { userAgent: e.userAgent }, { sid, action: "userAgent" });
-    if (e.colorScheme) await this.cmd(live, "Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: e.colorScheme }] }, { sid, action: "colorScheme" });
+    await awaitInOrder([
+      this.cmd(live, "Emulation.setDeviceMetricsOverride", { width: e.viewport.width, height: e.viewport.height, deviceScaleFactor: e.deviceScaleFactor, mobile: e.mobile }, { sid, action: "viewport" }),
+      ...(e.userAgent ? [this.cmd(live, "Emulation.setUserAgentOverride", { userAgent: e.userAgent }, { sid, action: "userAgent" })] : []),
+      ...(e.colorScheme ? [this.cmd(live, "Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: e.colorScheme }] }, { sid, action: "colorScheme" })] : []),
+    ]);
   }
 
   /**
@@ -1210,9 +1221,11 @@ export class BrowserSessionManager {
   }
 
   /** Puts the agent's credential records and the run's tokens into the browser (and takes an ended run's out). */
-  private async applyCredentials(id: string, live: Live, runId: string | null): Promise<void> {
-    const records = await this.recordCredentials();
-    const run = await this.runCredentials(runId);
+  private async applyCredentials(id: string, live: Live, runId: string | null, prefetchedRecords?: OriginCredential[]): Promise<void> {
+    const runP = this.runCredentials(runId);
+    runP.catch(() => {});
+    const records = prefetchedRecords ?? (await this.recordCredentials());
+    const run = await runP;
     const previousRun = live.creds.filter((c) => c.source === "run");
     if (previousRun.length && live.credRunId !== runId) {
       const stale = previousRun.flatMap((c) => Object.keys(c.cookies).map((name) => ({ name, url: c.origin })));
@@ -1230,7 +1243,7 @@ export class BrowserSessionManager {
       const pending = run.flatMap((c) => Object.keys(c.cookies).map((name) => ({ name, url: c.origin, runId })));
       if (row && pending.length) this.store.update(id, { cleanup: [...row.cleanup, ...pending] as SessionRow["cleanup"] });
     }
-    for (const tabSid of live.tabs.values()) await this.setInterception(live, tabSid);
+    await awaitInOrder([...live.tabs.values()].map((tabSid) => this.setInterception(live, tabSid)));
   }
 
   private async cleanupCookies(id: string, live: Live, entries: SessionRow["cleanup"], currentRun: string | null): Promise<void> {
@@ -1709,12 +1722,16 @@ export class BrowserSessionManager {
   private async snapshotFor(id: string, live: Live, row: SessionRow, mode: "full" | "diff", offset: number, maxChars: number, url: string | null, ref?: string): Promise<NonNullable<ActionOutcome["snapshot"]>> {
     const r = await this.pageRef<{ lines: string[]; url: string; truncatedNodes?: boolean; n?: number }>(live, row, "snapshot", ref ? { ref } : {}, 15_000);
     const lines = r.lines ?? [];
+    const patch: Partial<Omit<SessionRow, "id">> = {};
     if (typeof r.n === "number" && r.n > live.refFloor) {
       live.refFloor = r.n;
-      this.store.update(id, { refFloor: r.n });
+      patch.refFloor = r.n;
     }
     const prev = row.snapshot;
-    if (!ref) this.store.update(id, { snapshot: lines.length > 6000 ? lines.slice(0, 6000) : lines });
+    if (!ref) patch.snapshot = lines.length > 6000 ? lines.slice(0, 6000) : lines;
+    if (patch.refFloor !== undefined || patch.snapshot !== undefined) {
+      this.store.update(id, patch);
+    }
     const navigated = url !== null && row.url !== null && url !== row.url;
     if (mode === "diff" && prev && !navigated) {
       const { added, removed } = diffSnapshot(prev, lines);
