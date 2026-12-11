@@ -194,11 +194,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A targeted run of named files is one job; the whole suite is 9 shards. Node's --test-shard takes every Nth file
-        # in sorted order, so the few slow files (channels-e2e, camelfs-large-delta-batches, swarm-core, ~1-2.5 min each)
-        # land where the index falls; 9 keeps the slowest shard near 7 min against the 15-minute timeout, where 4 put
-        # 14+ min on one shard. Add shards rather than raising the timeout. The count is only written here.
-        shard: ${{ fromJSON(inputs.tests && '[1]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9]') }}
+        # Targeted runs use one job. Full runs balance measured file times across the matrix.
+        shard: ${{ fromJSON(inputs.tests && '[1]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]') }}
     steps:
       - uses: actions/checkout@v6
         with: { ref: '${{ inputs.ref }}' }
@@ -220,8 +217,10 @@ jobs:
       - name: Run v2 Worker & Ingress E2E tests (shard ${{ matrix.shard }}/${{ strategy.job-total }})
         env:
           TESTS: ${{ inputs.tests }}
+          TRIAGE_REF: ${{ inputs.ref }}
           LKGR_FAILED_FILES: ${{ runner.temp }}/failed-files.txt
         run: |
+          legacy=()
           if [[ -n "$TESTS" ]]; then
             # A targeted run (ci-red.yml): only the named files that exist at this commit; a file added later in the
             # batch is not a failure here.
@@ -230,12 +229,18 @@ jobs:
               if [[ -f "$f" ]]; then files+=("$f"); else echo "$f is not at this commit; skipping it"; fi
             done
             if (( ${#files[@]} == 0 )); then echo "None of the targeted test files is at this commit."; exit 0; fi
-            shard=()
           else
             # The onboarding group runs in its own job (onboarding, below), so it is named on every PR.
             files=()
             for f in v2/tests/*.test.ts; do [[ "$f" == v2/tests/onboarding-* ]] || files+=("$f"); done
-            shard=(--test-shard=${{ matrix.shard }}/${{ strategy.job-total }})
+            if [[ -n "$TRIAGE_REF" && ! -f scripts/ci/plan-shards ]]; then
+              # ci-red can request the full suite at a commit from before the planner existed.
+              legacy=(--test-shard=${{ matrix.shard }}/${{ strategy.job-total }})
+            else
+              plan=$(mktemp -d)
+              printf '%s\n' "${files[@]}" | scripts/ci/plan-shards ${{ strategy.job-total }} "$plan"
+              mapfile -t files < "$plan/shard-${{ matrix.shard }}.files"
+            fi
           fi
           # Names each failing file in $LKGR_FAILED_FILES, for the red-tip triage on next.
           reporter=()
@@ -245,7 +250,7 @@ jobs:
           fi
           XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=v2/.wrangler/logs \
             node --experimental-strip-types --disable-warning=ExperimentalWarning \
-            --test "${shard[@]}" "${reporter[@]}" --test-concurrency=1 --test-timeout=180000 --test-force-exit "${files[@]}"
+            --test "${legacy[@]}" "${reporter[@]}" --test-concurrency=1 --test-timeout=180000 --test-force-exit "${files[@]}"
       - if: failure()
         uses: actions/upload-artifact@v6
         with:
