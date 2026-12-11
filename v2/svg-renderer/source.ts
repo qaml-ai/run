@@ -160,12 +160,11 @@ function matchesSimpleSelector(
 function resolveCssForElement(
   rules: CssRule[],
   tags: string[],
-  attributes: Record<string, string>,
+  classes: Set<string>,
+  id: string | undefined,
   ancestors: ElementNode[],
 ): InheritedStyle {
   if (rules.length === 0) return {};
-  const classes = new Set((attributes.class ?? "").trim().split(/\s+/).filter(Boolean));
-  const id = attributes.id;
   const matched: Array<{ rule: CssRule; order: number }> = [];
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i]!;
@@ -195,6 +194,8 @@ function ownPresentationInherited(attributes: Record<string, string>): Inherited
   Object.assign(out, extractInheritedFromDeclarations(parseStyleDeclarations(attributes.style)));
   return out;
 }
+
+const EMPTY_CLASSES = new Set<string>();
 
 export function prepareSvg(
   svg: unknown,
@@ -231,7 +232,6 @@ export function prepareSvg(
   let width = 0, height = 0, decodedPixels = 0, elements = 0, textboxCount = 0;
   const fallbackScripts = new Set<OnDemandScriptId>();
   const parts: string[] = [];
-  const stack: string[] = [];
   const elementStack: ElementNode[] = [];
   const styleStack: InheritedStyle[] = [];
   const cssRules: CssRule[] = collectDocumentCssRules(svg);
@@ -244,7 +244,6 @@ export function prepareSvg(
     if (++elements > 10_000) throw new Error("SVG has too many elements");
     const element = name.replace(/^.*:/, "").toLowerCase();
     if (textbox) throw new Error("Textbox content must be plain text");
-    stack.push(element);
     if (["script", "foreignobject", "feimage"].includes(element)) reject();
 
     if (elements === 1) {
@@ -282,14 +281,14 @@ export function prepareSvg(
     const parentInherited = styleStack.at(-1) ?? {};
     const node: ElementNode = {
       tag: element,
-      classes: new Set((attributes.class ?? "").trim().split(/\s+/).filter(Boolean)),
+      classes: attributes.class ? new Set(attributes.class.trim().split(/\s+/).filter(Boolean)) : EMPTY_CLASSES,
       id: attributes.id,
     };
     if (name === "textbox") {
       // Textbox expands to <text>, so rules targeting `text` or `textbox` (or its class/id) apply on top of inherited parent styles.
       const inherited: InheritedStyle = {
         ...parentInherited,
-        ...resolveCssForElement(cssRules, ["text", "textbox"], attributes, elementStack),
+        ...resolveCssForElement(cssRules, ["text", "textbox"], node.classes, node.id, elementStack),
       };
       elementStack.push(node);
       styleStack.push(inherited);
@@ -299,7 +298,7 @@ export function prepareSvg(
 
     const nextInherited: InheritedStyle = {
       ...parentInherited,
-      ...resolveCssForElement(cssRules, [element], attributes, elementStack),
+      ...resolveCssForElement(cssRules, [element], node.classes, node.id, elementStack),
       ...ownPresentationInherited(attributes),
     };
     elementStack.push(node);
@@ -307,7 +306,6 @@ export function prepareSvg(
     parts.push(`<${name}${Object.entries(attributes).map(([key, value]) => ` ${key}="${escape(value)}"`).join("")}>`);
   });
   parser.on("closetag", ({ name }) => {
-    stack.pop();
     elementStack.pop();
     styleStack.pop();
     if (textbox) {
@@ -320,9 +318,9 @@ export function prepareSvg(
   });
   const text = (value: string) => {
     if (textbox) textbox.text += value;
-    else if (stack.at(-1) === "style") {
+    else if (elementStack.at(-1)?.tag === "style") {
       parts.push(escape(fontCss(value)));
-    } else parts.push(escape(stack.some(element => element === "text") ? normalizeMissingGlyphs(value, loadedOnDemand, fallbackScripts) : value));
+    } else parts.push(escape(elementStack.some(n => n.tag === "text") ? normalizeMissingGlyphs(value, loadedOnDemand, fallbackScripts) : value));
   };
   parser.on("text", text);
   parser.on("cdata", text);

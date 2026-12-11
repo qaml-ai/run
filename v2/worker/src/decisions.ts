@@ -817,11 +817,7 @@ async function evaluateStructuredItem(params: {
     onUsage,
     est: estimateStructuredItemTokens(item),
     onMock: () => ({ answers: computeDeterministicStructuredAnswers(item.stateText, item.questions, item.questionIds) }),
-    jevInput: () => {
-      const questions: Record<string, DecisionQuestion> = {};
-      for (const qid of item.questionIds) questions[qid] = item.questions[qid]!;
-      return { state: item.stateForPrompt, questions };
-    },
+    jevInput: () => ({ state: item.stateForPrompt, questions: item.questions }),
     onJev: (jev) => ({ answers: jev.answers }),
     llmInput: () => ({
       instructions: STRUCTURED_SYSTEM_PROMPT,
@@ -1120,6 +1116,7 @@ async function runStructuredBatchDecision(
     throw new ApiError(400, "invalid_request", `\`items\` may contain at most ${MAX_BATCH_ITEMS} items`);
   }
 
+  const validatedCache = new Array<ValidatedDecisionItem | undefined>(req.items.length);
   const ctx = await prepareDecisionContext(
     env,
     tenantId,
@@ -1128,9 +1125,11 @@ async function runStructuredBatchDecision(
     () => {
       let inputTokens = 0;
       let outputTokens = 0;
-      for (const rawItem of req.items) {
+      for (let i = 0; i < req.items.length; i++) {
         try {
-          const est = estimateStructuredItemTokens(validateDecisionItem(rawItem));
+          const validated = validateDecisionItem(req.items[i]);
+          validatedCache[i] = validated;
+          const est = estimateStructuredItemTokens(validated);
           inputTokens += est.inputTokens;
           outputTokens += est.outputTokens;
         } catch {
@@ -1146,10 +1145,10 @@ async function runStructuredBatchDecision(
   let totalOutputTokens = 0;
   let totalCostUsd = 0;
   const results = await withDecisionSettlement(ctx, (recordUsage) =>
-    mapWithConcurrency(req.items, BATCH_CONCURRENCY, async (rawItem): Promise<StructuredBatchItemResult> => {
+    mapWithConcurrency(req.items, BATCH_CONCURRENCY, async (rawItem, index): Promise<StructuredBatchItemResult> => {
       if (signal?.aborted) return { error: { message: "Request was aborted" } };
       try {
-        const validated = validateDecisionItem(rawItem);
+        const validated = validatedCache[index] ?? validateDecisionItem(rawItem);
         const evaluated = await evaluateStructuredItem({
           ctx,
           item: validated,
