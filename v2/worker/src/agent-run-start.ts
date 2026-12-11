@@ -8,7 +8,7 @@ import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env, type RunRecord, type StartRunHints, type StartRunInput } from "./types.ts";
 
 /** Bound for awaiting a preacquired concurrency slot release on an error/refusal path before falling back to the 600 s TTL. */
-export const PREACQUIRED_SLOT_RELEASE_TIMEOUT_MS = 2_000;
+const PREACQUIRED_SLOT_RELEASE_TIMEOUT_MS = 2_000;
 
 /**
  * Releases a preacquired concurrency slot on an error or refusal path with a short bounded timeout,
@@ -100,6 +100,26 @@ async function prepareCredsRun(
   };
 }
 
+async function prepareAndStart(
+  env: Env,
+  ctx: Pick<ExecutionContext, "waitUntil">,
+  creds: RunCredentials,
+  idOrKey: string,
+  body: StartRunInput,
+  startFn?: StartFn,
+): Promise<RunRecord> {
+  const preacquireRunId = body.whileRunning !== "steer" ? randomId("run", 8) : undefined;
+  const prep = await prepareCredsRun(env, creds, idOrKey, body, preacquireRunId);
+  return startPreparedRun(
+    env,
+    ctx,
+    creds.tenantId,
+    prep,
+    preacquireRunId,
+    startFn ?? ((stub, hints) => stub.startRun(body, hints)),
+  );
+}
+
 /**
  * Starts a run prepared by `authorizeAndPrepareRun` (`POST /v2/agents/:idOrKey/runs` and Managed Agents) or
  * prepares and starts one directly from `RunCredentials` (`tenant`, `agent`, or `oauth`), releasing any slot on error.
@@ -120,19 +140,15 @@ export async function startPreparedRun(
   runIdOrBody: string | StartRunInput | undefined,
   start?: StartFn,
 ): Promise<RunRecord> {
-  const fromCreds = typeof tenantOrCreds !== "string";
-  const body = fromCreds ? (runIdOrBody as StartRunInput) : undefined;
-  const tenantId = fromCreds ? tenantOrCreds.tenantId : tenantOrCreds;
-  const preacquireRunId = fromCreds
-    ? body!.whileRunning !== "steer" ? randomId("run", 8) : undefined
-    : (runIdOrBody as string | undefined);
-  const prep = fromCreds
-    ? await prepareCredsRun(env, tenantOrCreds, prepOrIdOrKey as string, body!, preacquireRunId)
-    : (prepOrIdOrKey as PreparedRun);
-  const startFn: StartFn = fromCreds ? (stub, hints) => stub.startRun(body!, hints) : start!;
+  if (typeof tenantOrCreds !== "string") {
+    return prepareAndStart(env, _ctx, tenantOrCreds, prepOrIdOrKey as string, runIdOrBody as StartRunInput);
+  }
+  const tenantId = tenantOrCreds;
+  const prep = prepOrIdOrKey as PreparedRun;
+  const preacquireRunId = runIdOrBody as string | undefined;
 
   try {
-    return await startFn(getAgentStub(env, prep.agentId), {
+    return await start!(getAgentStub(env, prep.agentId), {
       runId: preacquireRunId,
       preacquiredSlot: Boolean(prep.slotAcquired),
       defaultModel: prep.defaultModel,
@@ -173,9 +189,7 @@ export async function startAgentRun(
   if (body.keyScope !== undefined && creds.kind !== "tenant") {
     throw new ApiError(403, "forbidden", "A tenant credential is required to override keyScope");
   }
-  const preacquireRunId = body.whileRunning !== "steer" ? randomId("run", 8) : undefined;
-  const prep = await prepareCredsRun(env, creds, idOrKey, body, preacquireRunId);
-  return startPreparedRun(env, ctx, creds.tenantId, prep, preacquireRunId, async (stub, hints) => {
+  return prepareAndStart(env, ctx, creds, idOrKey, body, async (stub, hints) => {
     let runBody = body;
     if (body.verify !== undefined) {
       const normalized = normalizeRunVerify(body.verify);

@@ -22,7 +22,7 @@ export function assertNotDeleting(t: Agent): void {
 }
 
 /** The persisted deletion marker (null when the agent is not being deleted). Reads nothing else, creates nothing. */
-export function readDeletion(t: Agent): AgentDeletionRecord | null {
+function readDeletion(t: Agent): AgentDeletionRecord | null {
   const sql = t.ctx.storage.sql;
   if (sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_deletion'").toArray().length === 0) return null;
   // keep_repo came later: a marker written by older code has no such column (its keepRepo is unknown).
@@ -47,8 +47,9 @@ export function readDeletion(t: Agent): AgentDeletionRecord | null {
   };
 }
 
-export function writeDeletion(t: Agent, record: AgentDeletionRecord): void {
-  t.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS agent_deletion (
+function writeDeletion(t: Agent, record: AgentDeletionRecord, opts?: { freshTable?: boolean }): void {
+  const sql = t.ctx.storage.sql;
+  sql.exec(`CREATE TABLE IF NOT EXISTS agent_deletion (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       tenant_id TEXT NOT NULL,
       agent_id TEXT NOT NULL,
@@ -60,9 +61,11 @@ export function writeDeletion(t: Agent, record: AgentDeletionRecord): void {
       completed_at INTEGER,
       keep_repo INTEGER
     )`);
-  const columns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(agent_deletion)").toArray();
-  if (!columns.some((c) => c.name === "keep_repo")) t.ctx.storage.sql.exec("ALTER TABLE agent_deletion ADD COLUMN keep_repo INTEGER");
-  t.ctx.storage.sql.exec(
+  if (!opts?.freshTable) {
+    const columns = sql.exec<{ name: string }>("PRAGMA table_info(agent_deletion)").toArray();
+    if (!columns.some((c) => c.name === "keep_repo")) sql.exec("ALTER TABLE agent_deletion ADD COLUMN keep_repo INTEGER");
+  }
+  sql.exec(
     `INSERT OR REPLACE INTO agent_deletion (id, tenant_id, agent_id, agent_key, instance_id, state, requested_at, wiped_at, completed_at, keep_repo)
        VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
     record.tenantId, record.agentId, record.agentKey, record.instanceId, record.state, record.requestedAt,
@@ -70,7 +73,7 @@ export function writeDeletion(t: Agent, record: AgentDeletionRecord): void {
   );
 }
 
-export function requireDeletion(t: Agent): AgentDeletionRecord {
+function requireDeletion(t: Agent): AgentDeletionRecord {
   const record = readDeletion(t);
   if (!record) throw new ApiError(409, "agent_not_deleting", "This agent has no deletion in progress");
   return record;
@@ -146,9 +149,7 @@ export async function getDeletion(t: Agent): Promise<AgentDeletionRecord | null>
   return readDeletion(t);
 }
 
-/** Step 1: runs cancelled, browser sessions closed (their browser time is owed before the flush). Errors propagate. */
-export async function deletionCloseSessions(t: Agent): Promise<{ v: 1; cancelledRunIds: string[] }> {
-  const record = requireDeletion(t);
+async function closeSessionsForRecord(t: Agent, record: AgentDeletionRecord): Promise<{ v: 1; cancelledRunIds: string[] }> {
   if (record.state !== "deleting") return { v: 1, cancelledRunIds: [] };
   t.destroying = true;
   rejectAllWorkflowWaiters(t, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
@@ -160,11 +161,16 @@ export async function deletionCloseSessions(t: Agent): Promise<{ v: 1; cancelled
   return { v: 1, cancelledRunIds };
 }
 
+/** Step 1: runs cancelled, browser sessions closed (their browser time is owed before the flush). Errors propagate. */
+export async function deletionCloseSessions(t: Agent): Promise<{ v: 1; cancelledRunIds: string[] }> {
+  return closeSessionsForRecord(t, requireDeletion(t));
+}
+
 /**
  * MONEY: reconciles every terminal run and delivers every owed settlement to TenantDO. Throws
  * `503 settlement_pending` while any cannot be delivered; the Workflow retries it until it can. Nothing is dropped.
  */
-export async function flushOwedSettlements(t: Agent): Promise<void> {
+async function flushOwedSettlements(t: Agent): Promise<void> {
   await waitForAllBillableWork(t);
   const cfg = t.readConfigOrNull();
   if (cfg) {
@@ -189,9 +195,7 @@ export async function flushOwedSettlements(t: Agent): Promise<void> {
   }
 }
 
-/** Step 2. */
-export async function deletionFlushSettlements(t: Agent): Promise<{ v: 1; flushed: true }> {
-  const record = requireDeletion(t);
+async function flushSettlementsForRecord(t: Agent, record: AgentDeletionRecord): Promise<{ v: 1; flushed: true }> {
   if (record.state === "deleting") {
     t.destroying = true;
     t.ensureSql();
@@ -200,21 +204,24 @@ export async function deletionFlushSettlements(t: Agent): Promise<{ v: 1; flushe
   return { v: 1, flushed: true };
 }
 
-/** Step 3a: the VMs to stop, as concrete ids. */
-export async function deletionListVms(t: Agent): Promise<{ v: 1; vmIds: string[] }> {
-  const record = requireDeletion(t);
+/** Step 2. */
+export async function deletionFlushSettlements(t: Agent): Promise<{ v: 1; flushed: true }> {
+  return flushSettlementsForRecord(t, requireDeletion(t));
+}
+
+function listVmsForRecord(t: Agent, record: AgentDeletionRecord): { v: 1; vmIds: string[] } {
   if (record.state !== "deleting") return { v: 1, vmIds: [] };
   t.ensureSql();
   const vmIds = t.ctx.storage.sql.exec<{ vm_id: string }>("SELECT DISTINCT vm_id FROM vm_session ORDER BY vm_id").toArray().map((r) => r.vm_id);
   return { v: 1, vmIds };
 }
 
-/**
- * Step 3b, one per VM: stopped with its final checkpoint. A VM the lineage no longer has is already gone; any other
- * failure, or a VM still running a command, throws so the Workflow retries it and reports the error.
- */
-export async function deletionStopVm(t: Agent, vmId: string): Promise<{ v: 1; vmId: string; state: string }> {
-  const record = requireDeletion(t);
+/** Step 3a: the VMs to stop, as concrete ids. */
+export async function deletionListVms(t: Agent): Promise<{ v: 1; vmIds: string[] }> {
+  return listVmsForRecord(t, requireDeletion(t));
+}
+
+async function stopVmForRecord(t: Agent, record: AgentDeletionRecord, vmId: string): Promise<{ v: 1; vmId: string; state: string }> {
   if (record.state !== "deleting") return { v: 1, vmId, state: "gone" };
   t.ensureSql();
   const cfg = t.readConfigOrNull();
@@ -240,12 +247,24 @@ export async function deletionStopVm(t: Agent, vmId: string): Promise<{ v: 1; vm
 }
 
 /**
- * Step 4: a last flush (anything settled during teardown), then storage is wiped. Only the deletion marker is kept,
- * as a tombstone: it answers status reads and keeps this id refused forever. Idempotent.
+ * Step 3b, one per VM: stopped with its final checkpoint. A VM the lineage no longer has is already gone; any other
+ * failure, or a VM still running a command, throws so the Workflow retries it and reports the error.
  */
-export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }> {
-  const record = requireDeletion(t);
-  if (record.wipedAt !== null) return { v: 1, wipedAt: record.wipedAt };
+export async function deletionStopVm(t: Agent, vmId: string): Promise<{ v: 1; vmId: string; state: string }> {
+  return stopVmForRecord(t, requireDeletion(t), vmId);
+}
+
+async function wipeForRecord(
+  t: Agent,
+  record: AgentDeletionRecord,
+  opts?: { finishDirectly?: boolean },
+): Promise<{ v: 1; wipedAt: number }> {
+  if (record.wipedAt !== null) {
+    if (opts?.finishDirectly && record.completedAt === null) {
+      writeDeletion(t, { ...record, state: "deleted", completedAt: Date.now() });
+    }
+    return { v: 1, wipedAt: record.wipedAt };
+  }
   t.destroying = true;
   rejectAllWorkflowWaiters(t, new ApiError(409, "agent_deleting", "Agent deletion is in progress"));
   t.ensureSql();
@@ -279,9 +298,11 @@ export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }>
     }
   }
   // Native `githubRepos`: every sealed token the agent wrote (lib/github-repos.ts) goes with it, attached or not.
-  const wroteGitHubTokens = t.ctx.storage.sql.exec(`SELECT 1 FROM runtime_kv WHERE k = ?1 LIMIT 1`, GITHUB_TOKENS_WRITTEN_KV).toArray().length > 0;
   // By the deletion record: a create whose config was never written may still have sealed tokens.
-  if (wroteGitHubTokens || cfgBeforeWipe?.githubRepos?.length) {
+  const hasGitHubTokens =
+    Boolean(cfgBeforeWipe?.githubRepos?.length) ||
+    t.ctx.storage.sql.exec(`SELECT 1 FROM runtime_kv WHERE k = ?1 LIMIT 1`, GITHUB_TOKENS_WRITTEN_KV).toArray().length > 0;
+  if (hasGitHubTokens) {
     await getTenantStub(t.env, record.tenantId).compatDeleteByParent(NS_GITHUB_TOKEN, record.agentId);
   }
   // A repository still being created (provisionRepoEarly runs under waitUntil) settles first: recorded, it is the
@@ -293,9 +314,23 @@ export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }>
   await t.ctx.storage.deleteAll();
   t.alarmJobs.forget();
   resetAfterWipe(t);
-  const wipedAt = Date.now();
-  writeDeletion(t, { ...record, state: "wiped", wipedAt });
-  return { v: 1, wipedAt };
+  const now = Date.now();
+  writeDeletion(
+    t,
+    opts?.finishDirectly
+      ? { ...record, state: "deleted", wipedAt: now, completedAt: now }
+      : { ...record, state: "wiped", wipedAt: now },
+    { freshTable: true },
+  );
+  return { v: 1, wipedAt: now };
+}
+
+/**
+ * Step 4: a last flush (anything settled during teardown), then storage is wiped. Only the deletion marker is kept,
+ * as a tombstone: it answers status reads and keeps this id refused forever. Idempotent.
+ */
+export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }> {
+  return wipeForRecord(t, requireDeletion(t));
 }
 
 /** Step 6 (after the tenant index entry is gone): the tombstone says the deletion finished. */
@@ -317,22 +352,21 @@ export async function deleteEphemeralNow(
   t: Agent,
   input: { tenantId: string; agentId: string; instanceId: string; keepRepo?: boolean },
 ): Promise<{ handedOff: boolean }> {
-  await beginDeletion(t, { v: 1, ...input, requestedAt: Date.now() });
-  await deletionCloseSessions(t);
-  await deletionFlushSettlements(t);
-  const { vmIds } = await deletionListVms(t);
+  const record = await beginDeletion(t, { v: 1, ...input, requestedAt: Date.now() });
+  await closeSessionsForRecord(t, record);
+  await flushSettlementsForRecord(t, record);
+  const { vmIds } = listVmsForRecord(t, record);
   if (vmIds.length > 0 && t.env.DURABLE_TASK_ENGINE) {
     return { handedOff: true };
   }
   for (const vmId of vmIds) {
-    await deletionStopVm(t, vmId);
+    await stopVmForRecord(t, record, vmId);
   }
-  await deletionWipe(t);
-  await deletionFinish(t);
+  await wipeForRecord(t, record, { finishDirectly: true });
   return { handedOff: false };
 }
 
-export function resetAfterWipe(t: Agent): void {
+function resetAfterWipe(t: Agent): void {
   t.storageGeneration++;
   t.firstRunReportSeq = null;
   t.cachedConfig = null;
