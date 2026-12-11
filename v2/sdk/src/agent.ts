@@ -22,20 +22,39 @@ export type AgentRunStream<TOutput = unknown> = AsyncGenerator<AgentEvent, RunRe
 
 const ACTIVE_STATUSES = new Set(["queued", "running"]);
 
-function buildQuery(params: Record<string, string | number | boolean | undefined>): string {
+export function buildQuery(params: Record<string, string | number | boolean | undefined>): string {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) if (v !== undefined) qs.set(k, String(v));
   const str = qs.toString();
   return str ? `?${str}` : "";
 }
 
-function unwrapArray<T>(value: unknown, ...fields: string[]): T[] {
+export function unwrapArray<T>(value: unknown, ...fields: string[]): T[] {
   if (Array.isArray(value)) return value as T[];
   if (value && typeof value === "object") {
     const rec = value as Record<string, unknown>;
     for (const f of [...fields, "items"]) if (Array.isArray(rec[f])) return rec[f] as T[];
   }
   return [];
+}
+
+function runRequestBody(prompt: string, wait: boolean, options?: Omit<RunOptions, "wait">): Record<string, unknown> {
+  return {
+    prompt,
+    files: options?.files,
+    idempotencyKey: options?.idempotencyKey,
+    whileRunning: options?.whileRunning,
+    ...(options?.admission !== undefined ? { admission: options.admission } : {}),
+    wait,
+    outputSchema: options?.outputSchema,
+    outputSchemaRetries: options?.outputSchemaRetries,
+    maxSteps: options?.maxSteps,
+    spendLimitUsd: options?.spendLimitUsd,
+    actor: options?.actor,
+    supersedeInputs: options?.supersedeInputs,
+    ...(options?.browserCredentials ? { browserCredentials: options.browserCredentials } : {}),
+    ...(options?.verify !== undefined ? { verify: options.verify } : {}),
+  };
 }
 
 export class AgentHandle {
@@ -118,17 +137,10 @@ export class AgentHandle {
     const wait = options?.wait ?? true;
     let rec = await this.transport.requestJson<RunRecord<TOutput>>(
       "POST", `${this.basePath}/runs`,
-      { prompt, files: options?.files, idempotencyKey: options?.idempotencyKey, whileRunning: options?.whileRunning, ...(options?.admission !== undefined ? { admission: options.admission } : {}), wait, outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, spendLimitUsd: options?.spendLimitUsd, actor: options?.actor, supersedeInputs: options?.supersedeInputs, ...(options?.browserCredentials ? { browserCredentials: options.browserCredentials } : {}), ...(options?.verify !== undefined ? { verify: options.verify } : {}) },
+      runRequestBody(prompt, wait, options),
       { signal: options?.signal },
     );
-    if (wait) {
-      let delay = 40;
-      while (ACTIVE_STATUSES.has(rec.status) && !options?.signal?.aborted) {
-        await new Promise((r) => setTimeout(r, delay));
-        delay = Math.min(250, delay * 2);
-        rec = await this.getRun<TOutput>(rec.id);
-      }
-    }
+    if (wait) rec = await waitUntilSettled(this, rec.id, options?.signal, rec);
     if (rec.status === "failed" && options?.throwOnError !== false) {
       const msg = typeof rec.error === "string" ? rec.error : rec.error?.message ?? `Run ${rec.id} failed`;
       const code = typeof rec.error === "object" && rec.error?.code ? rec.error.code : "run_failed";
@@ -139,9 +151,7 @@ export class AgentHandle {
 
   async submit<TOutput = unknown>(prompt: string, options?: Omit<RunOptions, "wait">): Promise<RunRecord<TOutput>> {
     await this.ensureToolSession();
-    return this.transport.requestJson("POST", `${this.basePath}/runs`,
-      { prompt, files: options?.files, idempotencyKey: options?.idempotencyKey, whileRunning: options?.whileRunning, ...(options?.admission !== undefined ? { admission: options.admission } : {}), wait: false, outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, spendLimitUsd: options?.spendLimitUsd, actor: options?.actor, supersedeInputs: options?.supersedeInputs, ...(options?.browserCredentials ? { browserCredentials: options.browserCredentials } : {}), ...(options?.verify !== undefined ? { verify: options.verify } : {}) },
-      { signal: options?.signal });
+    return this.transport.requestJson("POST", `${this.basePath}/runs`, runRequestBody(prompt, false, options), { signal: options?.signal });
   }
 
   async steer<TOutput = unknown>(prompt: string, options?: Omit<RunOptions, "whileRunning" | "files">): Promise<RunRecord<TOutput>> {
@@ -375,7 +385,7 @@ export class AgentHandle {
   }
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve();
     const done = () => { clearTimeout(timer); signal?.removeEventListener("abort", done); resolve(); };
@@ -385,9 +395,9 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /** Polls a run until it leaves `queued`/`running`, or until `signal` aborts (then returns the run as it is). */
-async function waitUntilSettled<TOutput>(handle: AgentHandle, runId: string, signal?: AbortSignal): Promise<RunRecord<TOutput>> {
+async function waitUntilSettled<TOutput>(handle: AgentHandle, runId: string, signal?: AbortSignal, initial?: RunRecord<TOutput>): Promise<RunRecord<TOutput>> {
   let delay = 40;
-  let run = await handle.getRun<TOutput>(runId);
+  let run = initial ?? (await handle.getRun<TOutput>(runId));
   while (ACTIVE_STATUSES.has(run.status) && !signal?.aborted) {
     await sleep(delay, signal);
     delay = Math.min(250, delay * 2);
