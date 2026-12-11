@@ -56,15 +56,14 @@ function providersFor(t: Tenant, accountId: string): Provider[] {
 
 export function lookupAddress(t: Tenant, email: string): AddressLookup {
   const normalized = email.trim().toLowerCase();
-  const rows = t.ctx.storage.sql.exec<{ id: string }>(
-    `SELECT id FROM console_accounts WHERE email IS NOT NULL AND lower(trim(email)) = ?
+  const rows = t.ctx.storage.sql.exec<{ id: string; has_password: number }>(
+    `SELECT id, password_hash IS NOT NULL AS has_password FROM console_accounts WHERE email IS NOT NULL AND lower(trim(email)) = ?
      ORDER BY password_hash IS NULL, id IS NOT (SELECT account_id FROM console_identities WHERE identity_key = ?), id`,
     normalized, `email:${normalized}`,
   );
   const providers = new Set<Provider>();
   for (const row of rows) {
-    const account = readConsoleAccountById(t, row.id)!;
-    if (account.passwordHash) return { kind: "password", accountId: row.id, verified: accountAddressVerified(t, row.id) };
+    if (row.has_password) return { kind: "password", accountId: row.id, verified: accountAddressVerified(t, row.id) };
     for (const provider of providersFor(t, row.id)) providers.add(provider);
   }
   return providers.size ? { kind: "oauth", providers: [...providers] } : { kind: "none" };

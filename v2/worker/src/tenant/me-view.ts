@@ -16,13 +16,19 @@ export async function readMeView(
   env: Env,
   auth: Pick<AuthContext, "tenantId" | "accountId">,
 ) {
-  const me = await getTenantStub(env, auth.tenantId).getMe();
-  // The account's Claude Managed Agents organization and workspace ids (compat/anthropic/identity.ts): the
-  // `organization_id` and `workspace_id` of Anthropic's Terraform provider.
-  const result = { ...me, ...(await anthropicIdentity(auth.tenantId)) };
-  if (!teamsEnabled(env) || !auth.accountId) return result;
-  const accountId = auth.accountId;
-  const memberships = await teamRpc(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listMemberships(accountId));
+  const useTeams = teamsEnabled(env) && Boolean(auth.accountId);
+  const [me, identity, memberships] = await Promise.all([
+    getTenantStub(env, auth.tenantId).getMe(),
+    // The account's Claude Managed Agents organization and workspace ids (compat/anthropic/identity.ts): the
+    // `organization_id` and `workspace_id` of Anthropic's Terraform provider.
+    anthropicIdentity(auth.tenantId),
+    useTeams
+      ? teamRpc(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listMemberships(auth.accountId!))
+      : null,
+  ]);
+  const result = { ...me, ...identity };
+  if (!memberships) return result;
+  const accountId = auth.accountId!;
   const active = memberships.find((row) => row.tenantId === auth.tenantId);
   if (!active) throw apiError("unauthorized", "Team membership is no longer active");
   return {
