@@ -92,8 +92,9 @@ var Codes = map[string]CodeInfo{
 	"client_tool_declined":   {Status: http.StatusForbidden},
 	"url_not_allowed":        {Status: http.StatusForbidden},
 
-	"unknown_model":         {Status: http.StatusBadRequest},
-	"model_not_found":       {Status: http.StatusBadRequest},
+	"unknown_model":           {Status: http.StatusBadRequest},
+	"model_provider_required": {Status: http.StatusBadRequest},
+	"model_not_found":         {Status: http.StatusBadRequest},
 	"model_unavailable":     {Status: http.StatusBadRequest},
 	"model_retired":         {Status: http.StatusBadRequest},
 	"model_price_unknown":   {Status: http.StatusBadRequest},
