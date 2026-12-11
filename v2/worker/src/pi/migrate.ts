@@ -35,7 +35,7 @@ import {
  * Custom Pi user entry carrying CamelRun per-turn metadata directly inside Pi's
  * transcript (submitted via `PiSubmitOptions.entry` instead of a sidecar table).
  */
-export interface CamelRunUserEntryData {
+interface CamelRunUserEntryData {
   runId?: string | null;
   actor?: string;
   requestId?: string | null;
@@ -112,12 +112,10 @@ const MAX_TOOL_CALL_ARGS_JSON_LENGTH = 512 * 1024;
 const TRUNCATED_TOOL_CALL_PREVIEW_LENGTH = 4_000;
 
 function safeParseToolArgs(tc: ToolCallInvocation): JsonObject {
-  const rawJson =
-    typeof tc.argumentsJson === "string" && tc.argumentsJson.length > 0
-      ? tc.argumentsJson
-      : tc.args && typeof tc.args === "object"
-        ? JSON.stringify(tc.args)
-        : "";
+  const hasArgumentsJson = typeof tc.argumentsJson === "string" && tc.argumentsJson.length > 0;
+  const argsJson =
+    !hasArgumentsJson && tc.args && typeof tc.args === "object" ? JSON.stringify(tc.args) : "";
+  const rawJson = hasArgumentsJson ? tc.argumentsJson : argsJson;
   if (rawJson.length > MAX_TOOL_CALL_ARGS_JSON_LENGTH) {
     return {
       _truncated: true,
@@ -125,9 +123,9 @@ function safeParseToolArgs(tc: ToolCallInvocation): JsonObject {
       preview: rawJson.slice(0, TRUNCATED_TOOL_CALL_PREVIEW_LENGTH).toWellFormed(),
     };
   }
-  if (tc.argumentsJson) {
+  if (hasArgumentsJson) {
     try {
-      const parsed = JSON.parse(tc.argumentsJson);
+      const parsed = JSON.parse(rawJson);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         return parsed as JsonObject;
       }
@@ -136,7 +134,7 @@ function safeParseToolArgs(tc: ToolCallInvocation): JsonObject {
     }
   }
   if (tc.args && typeof tc.args === "object" && !Array.isArray(tc.args)) {
-    return JSON.parse(JSON.stringify(tc.args)) as JsonObject;
+    return JSON.parse(argsJson || JSON.stringify(tc.args)) as JsonObject;
   }
   return {};
 }
@@ -349,18 +347,17 @@ export async function copyPiEntriesToConversation(
   entries: readonly EntryRecord[],
   resolveHead?: (sourceId: number) => number | undefined,
 ): Promise<Map<number, number>> {
-  const idMap = new Map<number, EntryId>();
   const numIdMap = new Map<number, number>();
   for (const entry of entries) {
     let head: EntryId | "self" | undefined;
     if (entry.head !== undefined) {
-      if (Number(entry.head) === Number(entry.id)) {
+      const sourceHead = Number(entry.head);
+      if (sourceHead === Number(entry.id)) {
         head = "self";
       } else {
-        const mapped = idMap.get(Number(entry.head));
-        const earlier = mapped === undefined ? resolveHead?.(Number(entry.head)) : undefined;
-        // EntryId is an erased numeric brand; the map holds ids pi-durable allocated.
-        head = mapped ?? (earlier === undefined ? "self" : (earlier as unknown as EntryId));
+        const target = numIdMap.get(sourceHead) ?? resolveHead?.(sourceHead);
+        // EntryId is an erased numeric brand; numIdMap/resolveHead hold ids pi-durable allocated.
+        head = target === undefined ? "self" : (target as unknown as EntryId);
       }
     }
     const appended = await tx.appendEntry(conversationId, {
@@ -370,7 +367,6 @@ export async function copyPiEntriesToConversation(
       ...(head !== undefined ? { head } : {}),
       ...(entry.edits !== undefined ? { edits: entry.edits } : {}),
     });
-    idMap.set(Number(entry.id), appended.id);
     numIdMap.set(Number(entry.id), Number(appended.id));
   }
   return numIdMap;
@@ -380,10 +376,17 @@ export function extractTextContent(
   content: string | readonly (TextContent | ImageContent)[],
 ): string {
   if (typeof content === "string") return content;
-  return content
-    .filter((b): b is TextContent => b.type === "text" && typeof b.text === "string")
-    .map((b) => b.text)
-    .join("\n");
+  if (content.length === 1) {
+    const b = content[0];
+    return b.type === "text" && typeof b.text === "string" ? b.text : "";
+  }
+  let out: string | undefined;
+  for (const b of content) {
+    if (b.type === "text" && typeof b.text === "string") {
+      out = out === undefined ? b.text : `${out}\n${b.text}`;
+    }
+  }
+  return out ?? "";
 }
 
 export interface MappedHistoryMessage {
@@ -405,7 +408,6 @@ export interface MappedHistoryResult {
 export interface PiEntryMetadata {
   runId: string | null;
   meta?: Record<string, unknown>;
-  repoCommit?: string | null;
 }
 
 export function mapPiHistoryCompaction(entry: EntryRecord): MappedHistoryResult["compaction"] {
@@ -428,6 +430,7 @@ export function mapPiHistoryMessage(
   entry: EntryRecord,
   em: PiEntryMetadata | undefined,
   currentRunId: string | null,
+  opts?: { skipTokensEst?: boolean },
 ): MappedHistoryMessage | null {
   const seq = Number(entry.id);
   if (SystemEntry.is(entry)) return null;
@@ -466,7 +469,7 @@ export function mapPiHistoryMessage(
         ...(attachedFiles ? { files: attachedFiles } : {}),
         ...(hasMeta ? { meta: rawMeta } : {}),
       },
-      tokensEst: estimateTokens(text),
+      tokensEst: opts?.skipTokensEst ? 0 : estimateTokens(text),
       createdAt: msg.timestamp || 0,
     };
   }
@@ -513,7 +516,7 @@ export function mapPiHistoryMessage(
       runId: em?.runId ?? currentRunId,
       role: "assistant",
       content,
-      tokensEst: estimateTokens(text || JSON.stringify(content)),
+      tokensEst: opts?.skipTokensEst ? 0 : estimateTokens(text || JSON.stringify(content)),
       createdAt: msg.timestamp || 0,
     };
   }
@@ -526,9 +529,12 @@ export function mapPiHistoryMessage(
     const text = isSensitiveMcpTool(msg.toolName)
       ? redactSensitiveToolResultText(rawText, Boolean(msg.isError))
       : rawText;
-    const imageBlocks = msg.content.filter(
-      (b): b is ImageContent => b.type === "image" && typeof b.mimeType === "string",
-    );
+    const toolImages: Array<{ contentType: string }> = [];
+    for (const b of msg.content) {
+      if (b.type === "image" && typeof b.mimeType === "string") {
+        toolImages.push({ contentType: b.mimeType });
+      }
+    }
     return {
       seq,
       runId: em?.runId ?? currentRunId,
@@ -537,17 +543,11 @@ export function mapPiHistoryMessage(
         toolCallId: msg.toolCallId,
         toolName: msg.toolName,
         text,
-        ...(imageBlocks.length > 0
-          ? {
-              toolImages: imageBlocks.map((img) => ({
-                contentType: img.mimeType,
-              })),
-            }
-          : {}),
+        ...(toolImages.length > 0 ? { toolImages } : {}),
         ...(msg.isError ? { isError: true } : {}),
         ...(hasMeta ? { meta: em!.meta } : {}),
       },
-      tokensEst: estimateTokens(text),
+      tokensEst: opts?.skipTokensEst ? 0 : estimateTokens(text),
       createdAt: msg.timestamp || 0,
     };
   }

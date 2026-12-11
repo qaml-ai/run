@@ -5,15 +5,12 @@ import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { AssistantEntry, CompactionEntry, ToolResultEntry, type Cursor, type EntryId, type EntryRecord, type SubmissionId } from "@earendil-works/pi-durable";
 import { ApiError, DEFAULT_COMPACT_ON_IDLE_KEEP_RECENT_TOKENS, type AgentConfig } from "../types.ts";
 import { estimateRequestTokens } from "./bounded-compaction.ts";
-import { DREAM_MAX_CHUNKS } from "./dream-core.ts";
 import { extractTextContent, isUserContentEntry, unwrapCompactionSummary, wrapCompactionSummary } from "./migrate.ts";
 import { BG } from "./engine-shared.ts";
 import { assertPlatformLlmCredits } from "./engine-billing.ts";
 import { hasPiRootConversation } from "./engine-history.ts";
 import { activeRunMaxTurns, activeRunRow, refreshModels, syncConversationConfig } from "./engine-models.ts";
 import { getOrRehydrateActiveTracker } from "./engine-run-tracker.ts";
-
-export { DREAM_MAX_CHUNKS };
 
 const isContentEntry = (e: EntryRecord) =>
   isUserContentEntry(e) || AssistantEntry.is(e) || ToolResultEntry.is(e);
@@ -77,15 +74,17 @@ async function runCompactionTask(
     if (result?.entryId === undefined && result?.submissionId === undefined) return null;
 
     let compEntry: EntryRecord | undefined;
-    let cursor: Cursor | undefined;
-    for (;;) {
-      const page = await conv.entries({ order: "descending" }, 16, cursor, BG);
-      compEntry =
-        result?.entryId !== undefined
-          ? page.items.find((e) => Number(e.id) === Number(result.entryId))
-          : page.items.find((e) => CompactionEntry.is(e));
-      if (compEntry || !page.next) break;
-      cursor = page.next;
+    if (result?.entryId !== undefined) {
+      const page = await conv.entries({ minEntryId: result.entryId, maxEntryId: result.entryId }, 1, undefined, BG);
+      compEntry = page.items.find((e) => Number(e.id) === Number(result.entryId));
+    } else {
+      let cursor: Cursor | undefined;
+      for (;;) {
+        const page = await conv.entries({ order: "descending" }, 16, cursor, BG);
+        compEntry = page.items.find((e) => CompactionEntry.is(e));
+        if (compEntry || !page.next) break;
+        cursor = page.next;
+      }
     }
     if (!compEntry || (opts.minEntryId !== undefined && Number(compEntry.id) <= opts.minEntryId)) {
       return null;
@@ -165,7 +164,7 @@ export async function runIdleCompaction(t: Engine, rawCfg: AgentConfig, latestAt
  * Why compaction task `taskId` produced no summary: pi's own failure (a failed, faulted, aborted or orphaned task), or
  * the bounded summary's (it declined, `onCompactionFailed`). `undefined` for a summary or a genuine no-op.
  */
-export function compactionFailure(t: Engine, taskId: number, state: { status: string; outcome?: { status: string; error?: { message?: string; detail?: unknown }; reason?: string } }): { reason: string; message: string } | undefined {
+function compactionFailure(t: Engine, taskId: number, state: { status: string; outcome?: { status: string; error?: { message?: string; detail?: unknown }; reason?: string } }): { reason: string; message: string } | undefined {
   const declined = t.failedCompactions.get(taskId);
   t.failedCompactions.delete(taskId);
   if (declined) return declined;
@@ -182,7 +181,7 @@ export async function compactHistory(t: Engine, body?: {
   const { cfg, conv } = await prepareCompaction(t, t.host.getConfig());
   if (!conv) return { summary: "", upToSeq: 0, compactedCount: 0 };
 
-  const contentEntries = (await t.harness.messages()).filter(isContentEntry);
+  const contentEntries = (await conv.context(BG)).entries.filter(isContentEntry);
   const keepLast = Math.max(0, Math.trunc(body?.keepLast ?? 0));
   let cutIdx = Math.max(0, contentEntries.length - keepLast);
   while (cutIdx > 0 && ToolResultEntry.is(contentEntries[cutIdx]!)) {

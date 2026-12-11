@@ -24,11 +24,11 @@ import { isEmptyAtOutputLimitEntry } from "./length-guard.ts";
 const BG = BACKGROUND_CONTEXT;
 
 /** pi's tables in the object's SQLite database: `pi_entries`, `pi_tasks`, ... The prefix existing objects use. */
-export const PI_STORAGE_PREFIX = "pi_";
+const PI_STORAGE_PREFIX = "pi_";
 
 /** Alarm jobs that wake pi. Both are owned here: only `syncWake` pushes or cancels them. */
 export const PI_ACTIVE_JOB = "pi:active";
-export const PI_SLEEP_JOB = "pi:sleep";
+const PI_SLEEP_JOB = "pi:sleep";
 export const PI_WAKE_FN = "pi_wake";
 
 /**
@@ -48,13 +48,13 @@ export const PI_ACTIVE_INTERVAL_MS = 30_000;
  * than the window starts the count again (a long run that sees an odd restart is not a loop), and a run settling
  * clears it (pi going idle does not: a retry backoff parks it too).
  */
-export const PI_CRASH_STRIKE_LIMIT = 3;
-export const PI_CRASH_STRIKE_WINDOW_MS = 15 * 60_000;
-export const PI_CRASH_STRIKES_KEY = "pi_crash_strikes";
-export const PI_CRASH_SEALED_KEY = "pi_crash_sealed";
+const PI_CRASH_STRIKE_LIMIT = 3;
+const PI_CRASH_STRIKE_WINDOW_MS = 15 * 60_000;
+const PI_CRASH_STRIKES_KEY = "pi_crash_strikes";
+const PI_CRASH_SEALED_KEY = "pi_crash_sealed";
 
 /** An open that takes longer fails clearly instead of tripping the platform's 30 s `blockConcurrencyWhile` limit. */
-export const PI_OPEN_TIMEOUT_MS = 20_000;
+const PI_OPEN_TIMEOUT_MS = 20_000;
 
 export class PiCrashLoopError extends Error {
   readonly code = "recovery_crash_loop";
@@ -615,18 +615,6 @@ export class PiHarnessHost {
     await this.admit(() => conversation.reset(handoff, BG));
   }
 
-  /** Change the root conversation's model. */
-  async setModel(model: { provider: string; id: string }): Promise<void> {
-    const conversation = await this.rootConversation();
-    await conversation.configure({ model: { provider: model.provider, modelId: model.id } }, BG);
-  }
-
-  /** The active transcript, as pi's entries since the newest reset. */
-  async messages(): Promise<EntryRecord[]> {
-    const conversation = await this.rootConversation();
-    return [...(await conversation.context(BG)).entries];
-  }
-
   /** Watch the root conversation's view. */
   async watch(window?: ConversationWindow): Promise<ConversationWatch> {
     const conversation = await this.rootConversation();
@@ -651,5 +639,3 @@ export class PiHarnessHost {
     await opened?.pi.close(BG).catch(() => {});
   }
 }
-
-export { ROOT_CONVERSATION_ID };

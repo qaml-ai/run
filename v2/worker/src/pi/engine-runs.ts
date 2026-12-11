@@ -20,7 +20,7 @@ import { ensureMcpExtensionReady, provisionRepoEarly } from "./engine-extensions
 import { buildUserInputWithFiles, pinLegacyModel, refreshModels, syncConversationConfig } from "./engine-models.ts";
 import { accrueTrackerAgentTime, getOrRehydrateActiveTracker, latestRootEntryId, persistTrackerProgress, reattachActiveTracker, rehydrateTracker, runHasParkedWaits, startWatchForTracker } from "./engine-run-tracker.ts";
 
-export function isPiPendingInputMetadata(value: unknown): value is PiPendingInputMetadata {
+function isPiPendingInputMetadata(value: unknown): value is PiPendingInputMetadata {
   return Boolean(
     value &&
       typeof value === "object" &&
@@ -83,7 +83,6 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
   let release: Promise<unknown> | undefined;
   if (tracker) {
     tracker.pausedForInput = true;
-    persistTrackerProgress(t, tracker);
     if (tracker.slotAcquired) {
       tracker.slotAcquired = false;
       const cfg = t.host.getConfig();
@@ -155,7 +154,7 @@ export async function handleInputExpired(t: Engine, inputId: string): Promise<vo
   }
 }
 
-export function findMostRecentActiveRunId(t: Engine): string | null {
+function findMostRecentActiveRunId(t: Engine): string | null {
   const row = t.host.ctx.storage.sql
     .exec<{ id: string }>(
       `SELECT id FROM runs WHERE status IN ('running', 'queued', 'input_required') ORDER BY started_at DESC LIMIT 1`,
@@ -477,7 +476,7 @@ export async function executeRun(t: Engine, params: {
   }
 }
 
-export async function finalizeAbortedInputs(t: Engine, runId: string, inputs: Array<{ id: string; tool_call_id: string; prompt_json: string | null }>, reasonText: string): Promise<void> {
+async function finalizeAbortedInputs(t: Engine, runId: string, inputs: Array<{ id: string; tool_call_id: string; prompt_json: string | null }>, reasonText: string): Promise<void> {
   for (const inp of inputs) {
     let toolName = "ask_human";
     if (inp.prompt_json) {
@@ -498,7 +497,7 @@ export async function finalizeAbortedInputs(t: Engine, runId: string, inputs: Ar
   }
 }
 
-export async function stopActiveTrackerForAbort(t: Engine, runId?: string): Promise<string | null> {
+async function stopActiveTrackerForAbort(t: Engine, runId?: string): Promise<string | null> {
   const tracker = t.activeTracker;
   if (!tracker || tracker.settled || (runId !== undefined && tracker.runId !== runId)) {
     return null;

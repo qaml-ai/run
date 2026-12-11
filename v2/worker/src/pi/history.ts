@@ -113,6 +113,9 @@ export function readPiHistoryPage(
          ORDER BY entry.id ASC`,
         JSON.stringify(ids.map(({ id }) => id)),
       );
+    const codemodeParentIds: string[] = [];
+    const codemodeMessages: typeof messages = [];
+    const lastAssistantByRun = opts?.usage ? null : new Map<string, (typeof messages)[number]>();
     for (const { record, run_id, meta_json, inherited_run_id } of rows) {
       const entry = JSON.parse(record) as EntryRecord;
       const message = mapPiHistoryMessage(
@@ -125,9 +128,12 @@ export function readPiHistoryPage(
         const model = (entry as { model?: Array<{ usage?: Record<string, unknown>; stopReason?: unknown; content?: unknown }> }).model?.[0];
         const u = model?.usage;
         // How many thinking blocks the response had (their text stays private): the facade's `agent.thinking`.
-        const thinking = Array.isArray(model?.content)
-          ? (model.content as Array<{ type?: unknown }>).filter((b) => b?.type === "thinking").length
-          : 0;
+        let thinking = 0;
+        if (Array.isArray(model?.content)) {
+          for (const b of model.content as Array<{ type?: unknown }>) {
+            if (b?.type === "thinking") thinking++;
+          }
+        }
         if (thinking > 0) message.content.thinking = thinking;
         const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
         if (u) {
@@ -135,47 +141,53 @@ export function readPiHistoryPage(
         }
         if (typeof model?.stopReason === "string") message.content.stopReason = model.stopReason;
       }
+      if (message.role === "assistant") {
+        if (lastAssistantByRun && message.runId) lastAssistantByRun.set(message.runId, message);
+        if (Array.isArray(message.content.toolCalls)) {
+          let hasCodemode = false;
+          for (const call of message.content.toolCalls as Array<{ id?: unknown; name?: unknown }>) {
+            if (call?.name === "codemode" && typeof call.id === "string") {
+              codemodeParentIds.push(call.id);
+              hasCodemode = true;
+            }
+          }
+          if (hasCodemode) codemodeMessages.push(message);
+        }
+      } else if (message.role === "tool" && message.content.toolName === "codemode" && typeof message.content.toolCallId === "string") {
+        codemodeParentIds.push(message.content.toolCallId);
+        codemodeMessages.push(message);
+      }
       messages.push(message);
     }
 
-    const codemodeParentIds: string[] = [];
-    for (const m of messages) {
-      if (m.role === "assistant" && Array.isArray(m.content.toolCalls)) {
-        for (const call of m.content.toolCalls as Array<{ id?: unknown; name?: unknown }>) {
-          if (call?.name === "codemode" && typeof call.id === "string") codemodeParentIds.push(call.id);
-        }
-      } else if (m.role === "tool" && m.content.toolName === "codemode" && typeof m.content.toolCallId === "string") {
-        codemodeParentIds.push(m.content.toolCallId);
-      }
-    }
-    const nestedByParent = readNestedCallsByParent(sql, codemodeParentIds);
-    if (nestedByParent.size > 0) {
-      for (const m of messages) {
-        if (m.role === "assistant" && Array.isArray(m.content.toolCalls)) {
+    const nestedByParent = codemodeParentIds.length > 0 ? readNestedCallsByParent(sql, codemodeParentIds) : null;
+    if (nestedByParent && nestedByParent.size > 0) {
+      for (const m of codemodeMessages) {
+        if (m.role === "assistant") {
           for (const call of m.content.toolCalls as Array<{ id?: unknown; name?: unknown; nestedCalls?: unknown }>) {
             if (call?.name === "codemode" && typeof call.id === "string") {
               const nested = nestedByParent.get(call.id);
               if (nested?.length) call.nestedCalls = nested;
             }
           }
-        } else if (m.role === "tool" && m.content.toolName === "codemode" && typeof m.content.toolCallId === "string") {
-          const nested = nestedByParent.get(m.content.toolCallId);
+        } else {
+          const nested = nestedByParent.get(m.content.toolCallId as string);
           if (nested?.length) m.content.nestedCalls = nested;
         }
       }
     }
 
-    if (!opts?.usage) {
-      const lastAssistantByRun = new Map<string, (typeof messages)[number]>();
-      for (const m of messages) {
-        if (m.role === "assistant" && m.runId) lastAssistantByRun.set(m.runId, m);
+    if (lastAssistantByRun && lastAssistantByRun.size > 0) {
+      const missingStopReasonRunIds: string[] = [];
+      for (const [runId, msg] of lastAssistantByRun) {
+        if (!msg.content.stopReason) missingStopReasonRunIds.push(runId);
       }
-      if (lastAssistantByRun.size > 0) {
+      if (missingStopReasonRunIds.length > 0) {
         try {
           const terminalRuns = sql.exec<{ id: string; status: string; error_json: string | null }>(
             `SELECT id, status, error_json FROM runs
              WHERE id IN (SELECT value FROM json_each(?)) AND status IN ('cancelled', 'failed')`,
-            JSON.stringify([...lastAssistantByRun.keys()]),
+            JSON.stringify(missingStopReasonRunIds),
           ).toArray();
           for (const row of terminalRuns) {
             let err: { code?: unknown; message?: unknown } | null = null;
@@ -188,7 +200,7 @@ export function readPiHistoryPage(
             }
             if (row.status === "failed" && err?.code === "turn_limit") continue;
             const msg = lastAssistantByRun.get(row.id);
-            if (!msg || msg.content.stopReason) continue;
+            if (!msg) continue;
             const hasLaterAssistant = sql.exec<{ ok: number }>(
               `SELECT 1 AS ok FROM pi_entries INDEXED BY camelrun_history_messages
                WHERE conversation_id = ? AND ${isHistoryMessage} AND ${entries.kind} = '${AssistantEntry.kind}'

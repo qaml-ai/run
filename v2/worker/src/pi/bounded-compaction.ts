@@ -18,9 +18,10 @@ import type { Api, AssistantMessage, Message, Model, Models, TextContent } from 
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
+import { sleep as defaultSleep } from "../lib/reliable.ts";
 
 /** Output budget of a summary request: pi's own default (0.8 x its 16,384 reserve). */
-export const SUMMARY_MAX_OUTPUT_TOKENS = 13_107;
+const SUMMARY_MAX_OUTPUT_TOKENS = 13_107;
 /** Room for the system prompt, instructions and the earlier summary's wrapper in a summary request. */
 const SUMMARY_PROMPT_OVERHEAD_TOKENS = 4_096;
 /** Characters per token assumed for a first chunk; a provider overflow halves the chunk. */
@@ -31,7 +32,7 @@ const MIN_CHUNK_CHARS = 8_000;
 const MAX_TRANSIENT_RETRIES = 3;
 
 /** Per-item limits of the summarizer's source (characters). */
-export const SUMMARY_ITEM_LIMITS = {
+const SUMMARY_ITEM_LIMITS = {
   user: 48_000,
   assistant: 24_000,
   toolArgument: 2_000,
@@ -44,25 +45,25 @@ export function toolResultCharCap(contextWindow: number): number {
 }
 
 /** Head and tail of `text` with a marker saying how much was left out; `text` itself when it fits. */
-export function truncateMiddle(text: string, maxChars: number, what = "characters"): string {
+function truncateMiddle(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   const head = Math.floor(maxChars * 0.7);
   const tail = Math.max(0, maxChars - head);
   const omitted = text.length - head - tail;
-  return `${text.slice(0, head)}\n\n[... ${omitted} ${what} truncated by camelRun: this item was ${text.length} characters, too large to keep whole ...]\n\n${tail > 0 ? text.slice(-tail) : ""}`;
+  return `${text.slice(0, head)}\n\n[... ${omitted} characters truncated by camelRun: this item was ${text.length} characters, too large to keep whole ...]\n\n${tail > 0 ? text.slice(-tail) : ""}`;
 }
 
 function contentText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
-  return content
-    .flatMap((block) =>
-      block && typeof block === "object" && (block as { type?: unknown }).type === "text" &&
-      typeof (block as { text?: unknown }).text === "string"
-        ? [(block as { text: string }).text]
-        : [],
-    )
-    .join("\n");
+  const parts: string[] = [];
+  for (const block of content) {
+    if (block && typeof block === "object" && (block as { type?: unknown }).type === "text" &&
+      typeof (block as { text?: unknown }).text === "string") {
+      parts.push((block as { text: string }).text);
+    }
+  }
+  return parts.join("\n");
 }
 
 /**
@@ -73,13 +74,20 @@ function contentText(content: unknown): string {
 export function capOversizedToolResults(messages: readonly Message[], contextWindow: number): Message[] | undefined {
   if (!(contextWindow > 0)) return undefined;
   const cap = toolResultCharCap(contextWindow);
-  let changed = false;
-  const out = messages.map((message) => {
-    if (message.role !== "toolResult" || !Array.isArray(message.content)) return message;
+  let out: Message[] | undefined;
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]!;
+    if (message.role !== "toolResult" || !Array.isArray(message.content)) {
+      out?.push(message);
+      continue;
+    }
     let total = 0;
     for (const block of message.content) if (block.type === "text") total += block.text.length;
-    if (total <= cap) return message;
-    changed = true;
+    if (total <= cap) {
+      out?.push(message);
+      continue;
+    }
+    out ??= messages.slice(0, i);
     // Small blocks (notes, a spill path) stay whole; the large ones share what is left, in proportion to size.
     const SMALL = 4_000;
     let small = 0;
@@ -95,9 +103,9 @@ export function capOversizedToolResults(messages: readonly Message[], contextWin
       const keep = Math.max(SMALL, Math.floor((budget * block.text.length) / large));
       return { ...block, text: truncateMiddle(block.text, keep) } satisfies TextContent;
     });
-    return { ...message, content };
-  });
-  return changed ? out : undefined;
+    out.push({ ...message, content });
+  }
+  return out;
 }
 
 /** Tokens a request over `messages` takes: the newest response's real usage plus estimates of what follows it. */
@@ -106,14 +114,14 @@ export function estimateRequestTokens(messages: readonly Message[]): number {
 }
 
 /** The summarizer's source as transcript items, each cut to `SUMMARY_ITEM_LIMITS` (system messages left out). */
-export function summaryItems(messages: readonly Message[]): string[] {
+function summaryItems(messages: readonly Message[]): string[] {
   const items: string[] = [];
   for (const message of messages) {
     if (message.role === "user") {
       const text = contentText(message.content);
       if (text.length > 0) items.push(`[User]: ${truncateMiddle(text, SUMMARY_ITEM_LIMITS.user)}`);
     } else if (message.role === "assistant") {
-      const text = message.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
+      const text = contentText(message.content);
       if (text.length > 0) items.push(`[Assistant]: ${truncateMiddle(text, SUMMARY_ITEM_LIMITS.assistant)}`);
       const calls = message.content.flatMap((c) =>
         c.type === "toolCall"
@@ -134,7 +142,7 @@ export function summaryItems(messages: readonly Message[]): string[] {
 }
 
 /** Input tokens a summary request may use on `model`. */
-export function summaryInputBudgetTokens(model: Pick<Model<Api>, "contextWindow" | "maxTokens">): number {
+function summaryInputBudgetTokens(model: Pick<Model<Api>, "contextWindow" | "maxTokens">): number {
   return Math.max(0, model.contextWindow - summaryMaxOutputTokens(model) - SUMMARY_PROMPT_OVERHEAD_TOKENS);
 }
 
@@ -199,13 +207,13 @@ Use this EXACT format:
 Keep each section concise. Preserve exact file paths, function names, and error messages.`;
 
 /** The user message of one chunk's request. */
-export function chunkPrompt(chunk: readonly string[], previous: string | undefined, part: number, instructions?: string): string {
+function chunkPrompt(chunk: readonly string[], previous: string | undefined, part: number, instructions?: string): string {
   const earlier = previous === undefined ? "" : `<earlier-summary>\n${previous}\n</earlier-summary>\n\n`;
   const focus = instructions?.trim() ? `\n\nAdditional focus: ${instructions.trim()}` : "";
   return `${earlier}<conversation part="${part}">\n${chunk.join("\n\n")}\n</conversation>\n\n${SUMMARIZATION_PROMPT}${focus}`;
 }
 
-export class BoundedCompactionError extends Error {
+class BoundedCompactionError extends Error {
   override name = "BoundedCompactionError";
 }
 
@@ -226,22 +234,6 @@ export interface BoundedSummaryOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
-const defaultSleep = (ms: number, signal?: AbortSignal) =>
-  new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) return reject(signal.reason);
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => {
-      clearTimeout(timer);
-      reject(signal.reason);
-    }, { once: true });
-  });
-
-/**
- * A summary of `messages` that never sends a request larger than `model`'s window: items cut to size, then summarized
- * chunk by chunk, each chunk folded into the summary so far. A chunk the provider rejects as too large is retried at
- * half the size; transient errors are retried up to three times. Same model throughout. Throws
- * `BoundedCompactionError` when no summary can be made.
- */
 export async function summarizeBounded(options: BoundedSummaryOptions): Promise<{ summary: string; requests: number; chunks: number }> {
   const { models, model, signal } = options;
   const now = options.now ?? Date.now;
@@ -313,7 +305,7 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
             : "Summarization attempted to call a tool",
       );
     }
-    const text = message.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n").trim();
+    const text = contentText(message.content).trim();
     if (!text) throw new BoundedCompactionError("Summarization produced no text");
     summary = text;
     transient = 0;

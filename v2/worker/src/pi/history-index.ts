@@ -3,8 +3,8 @@
  * after each run and lazily on a tool call, so existing agents are backfilled the first time they use it. It reads
  * camelRun's own `pi_entry_meta` for run ids; it never reads or changes pi's tables.
  */
-import { CompactionEntry, type Cursor, type EntryRecord, type Page } from "@earendil-works/pi-durable";
-import { isSensitiveMcpTool, redactSensitiveToolArgs, redactSensitiveToolResultText } from "../lib/sensitive-mcp.ts";
+import { AssistantEntry, CompactionEntry, ToolResultEntry, type Cursor, type EntryRecord, type Page } from "@earendil-works/pi-durable";
+import { isSensitiveMcpTool, redactSensitiveToolResultText } from "../lib/sensitive-mcp.ts";
 import {
   indexDocs,
   isHistoryToolName,
@@ -27,7 +27,7 @@ export type EntryPager = (
 type MetaLookup = (entryIds: readonly number[]) => Map<number, string | null>;
 
 /** camelRun's run id per entry, from its own `pi_entry_meta` table. */
-export function entryRunIds(sql: HistorySql): MetaLookup {
+function entryRunIds(sql: HistorySql): MetaLookup {
   return (ids) => {
     const out = new Map<number, string | null>();
     if (ids.length === 0) return out;
@@ -48,7 +48,7 @@ export function historyDocFromEntry(entry: EntryRecord, runId: string | null, cu
     const c = mapPiHistoryCompaction(entry);
     return c ? { entryId: id, runId: null, role: "compaction", createdAt: at, text: stripCompactionHint(c.summary), upTo: c.upToSeq } : null;
   }
-  const m = mapPiHistoryMessage(entry, runId !== undefined ? { runId } : undefined, currentRun);
+  const m = mapPiHistoryMessage(entry, runId !== undefined ? { runId } : undefined, currentRun, { skipTokensEst: true });
   if (!m) return null;
   const c = m.content as {
     text?: string;
@@ -61,9 +61,7 @@ export function historyDocFromEntry(entry: EntryRecord, runId: string | null, cu
     const calls = c.toolCalls
       .filter((t) => !isHistoryToolName(t.name))
       .map((t) => {
-        const argJson = isSensitiveMcpTool(t.name)
-          ? JSON.stringify(redactSensitiveToolArgs(t.args ?? {}))
-          : t.argumentsJson;
+        const argJson = t.argumentsJson;
         return `[tool call ${t.name}] ${argJson.length > 2000 ? `${argJson.slice(0, 2000)}…` : argJson}`;
       });
     text = [text, ...calls].filter(Boolean).join("\n");
@@ -144,19 +142,34 @@ export function historyDocReader(sql: HistorySql, entries: EntryPager): HistoryD
   return async ({ minEntryId, maxEntryId, limit }) => {
     const out: HistoryDoc[] = [];
     let cursor: Cursor | undefined;
-    // The run a page starts in: the indexed run of the newest message before it.
-    const prior = sql.exec<{ run_id: string | null }>(
-      `SELECT run_id FROM camelrun_history_turns WHERE entry_id < ? AND role != 'compaction' ORDER BY entry_id DESC LIMIT 1`,
-      minEntryId,
-    ).toArray()[0];
-    let run = prior?.run_id ?? null;
+    let priorResolved = false;
+    let run: string | null = null;
     while (out.length < limit) {
       const page = await entries(
         { minEntryId, ...(maxEntryId !== undefined ? { maxEntryId } : {}), order: "ascending" },
-        Math.min(128, Math.max(limit * 2, 8)),
+        maxEntryId === minEntryId ? 1 : Math.min(128, Math.max(limit * 2, 8)),
         cursor,
       );
-      const mapped = docsFromEntries(page.items, lookup(page.items.map((e) => Number(e.id))), run);
+      const runIds = lookup(page.items.map((e) => Number(e.id)));
+      if (!priorResolved && page.items.length > 0) {
+        // Only query the prior indexed run if an entry before the first user content entry inherits currentRun.
+        for (const e of page.items) {
+          if (isUserContentEntry(e)) {
+            priorResolved = true;
+            break;
+          }
+          if ((AssistantEntry.is(e) || ToolResultEntry.is(e)) && runIds.get(Number(e.id)) == null) {
+            const prior = sql.exec<{ run_id: string | null }>(
+              `SELECT run_id FROM camelrun_history_turns WHERE entry_id < ? AND role != 'compaction' ORDER BY entry_id DESC LIMIT 1`,
+              minEntryId,
+            ).toArray()[0];
+            run = prior?.run_id ?? null;
+            priorResolved = true;
+            break;
+          }
+        }
+      }
+      const mapped = docsFromEntries(page.items, runIds, run);
       run = mapped.run;
       out.push(...mapped.docs);
       if (!page.next || page.items.length === 0) break;

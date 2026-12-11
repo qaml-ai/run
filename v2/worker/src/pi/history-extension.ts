@@ -32,6 +32,10 @@ import {
   type HistorySql,
 } from "./history-core.ts";
 
+function formatStoreHit(h: CrossSessionSearchHit, i: number): string {
+  return `${i + 1}. store ${h.storeId} · agent ${h.agentId} · position ${h.position} · ${h.role} · ${isoDate(h.createdAt)} · run ${h.runId ?? "none"}\n   ${h.snippet}`;
+}
+
 export interface CamelRunHistoryExtensionOptions {
   /**
    * Whether the system prompt gets the history line: not when the agent opted out, nor for a facade agent, whose
@@ -190,10 +194,7 @@ export function createCamelRunHistoryExtension(options: CamelRunHistoryExtension
           if (top.length === 0) {
             return `No messages match ${JSON.stringify(query)} across ${searchedAgents} agent${searchedAgents === 1 ? "" : "s"} in ${names}.`;
           }
-          const lines = top.map(
-            (h, i) =>
-              `${i + 1}. store ${h.storeId} · agent ${h.agentId} · position ${h.position} · ${h.role} · ${isoDate(h.createdAt)} · run ${h.runId ?? "none"}\n   ${h.snippet}`,
-          );
+          const lines = top.map(formatStoreHit);
           return `${top.length} result${top.length === 1 ? "" : "s"} for ${JSON.stringify(query)} across ${searchedAgents} agent${searchedAgents === 1 ? "" : "s"} in ${names}, best first (use history_read with storeId, agentId and position for full turns):\n${lines.join("\n")}`;
         }
 
@@ -216,7 +217,7 @@ export function createCamelRunHistoryExtension(options: CamelRunHistoryExtension
         const lines = top.map((h, i) =>
           h.source === "self"
             ? `${i + 1}. self · position ${h.position} · ${h.role} · ${isoDate(h.createdAt)} · run ${h.runId ?? "none"}\n   ${h.snippet}`
-            : `${i + 1}. store ${h.storeId} · agent ${h.agentId} · position ${h.position} · ${h.role} · ${isoDate(h.createdAt)} · run ${h.runId ?? "none"}\n   ${h.snippet}`,
+            : formatStoreHit(h, i),
         );
         return `${head}${top.length} result${top.length === 1 ? "" : "s"} for ${JSON.stringify(query)} across self and ${searchedAgents} store agent${searchedAgents === 1 ? "" : "s"}, best first:\n${lines.join("\n")}`;
       });
