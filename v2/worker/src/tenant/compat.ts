@@ -14,10 +14,10 @@ import { scheduleJob } from "./runtime.ts";
 import { refuseTenantBindingPending, tenantBindingPending } from "./transfer-window.ts";
 
 /** One facade document (an agent version, an environment, a session) and how many one namespace may hold. */
-export const COMPAT_DOC_MAX_BYTES = 512 * 1024;
+const COMPAT_DOC_MAX_BYTES = 512 * 1024;
 
 /** The facade's documents: a vault or an environment. */
-export const COMPAT_DOCS_PER_NAMESPACE = 100_000;
+const COMPAT_DOCS_PER_NAMESPACE = 100_000;
 
 // ---- Facade timers (`lib/compat-timers.ts`): the OpenAI Agents facade's new-session automations ----
 
@@ -49,7 +49,7 @@ export async function compatTimerGet(t: Tenant, namespace: string, id: string): 
 }
 
 /** When the facade timers' job is due next (at least 250 ms out), or null when no timer waits. */
-export function nextCompatTimerAt(t: Tenant): number | null {
+function nextCompatTimerAt(t: Tenant): number | null {
   const next = t.ctx.storage.sql.exec<{ due: number | null }>(`SELECT MIN(COALESCE(retry_at, due_at)) AS due FROM compat_timers`).one().due;
   return next === null ? null : Math.max(next, Date.now() + 250);
 }
@@ -272,10 +272,7 @@ export async function vaultOAuthToken(t: Tenant, req: VaultOAuthTokenRequest): P
     return refreshVaultCredential(
       {
         env: t.env,
-        get: (ns, id) => {
-          const row = t.ctx.storage.sql.exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2`, ns, id).toArray()[0];
-          return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
-        },
+        get: (ns, id) => compatGetSync(t, ns, id),
         cas: (ns, id, expected, credential) => vaultCredentialCasSync(t, ns, id, expected, credential, null),
         // Managed Agents vaults only (`cma`): `vault_credential.refresh_failed`, awaited so it is durably queued before returning.
         onRefreshRefused: req.facade === "cma"
@@ -312,14 +309,7 @@ export async function vaultWagToken(t: Tenant, req: VaultWagTokenRequest): Promi
 
 export async function compatGet(t: Tenant, namespace: string, id: string): Promise<Record<string, unknown> | null> {
   if (!readProfileOrNull(t)) return null;
-  const row = t.ctx.storage.sql
-    .exec<{ doc_json: string }>(
-      `SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1`,
-      namespace,
-      id,
-    )
-    .toArray()[0];
-  return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
+  return compatGetSync(t, namespace, id);
 }
 
 /**
@@ -385,10 +375,19 @@ export async function compatDelete(t: Tenant, namespace: string, id: string): Pr
 export async function compatGetMany(t: Tenant, namespace: string, ids: string[]): Promise<Array<Record<string, unknown> | null>> {
   if (!readProfileOrNull(t)) return ids.map(() => null);
   if (ids.length > 1000) throw new ApiError(400, "invalid_request", "compatGetMany: at most 1000 ids");
-  const sql = t.ctx.storage.sql;
+  if (ids.length === 0) return [];
+  const rows = t.ctx.storage.sql
+    .exec<{ id: string; doc_json: string }>(
+      `SELECT id, doc_json FROM compat_docs WHERE namespace = ?1 AND id IN (SELECT value FROM json_each(?2))`,
+      namespace,
+      JSON.stringify(ids),
+    )
+    .toArray();
+  const byId = new Map<string, string>();
+  for (const row of rows) byId.set(row.id, row.doc_json);
   return ids.map((id) => {
-    const row = sql.exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1`, namespace, id).toArray()[0];
-    return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
+    const raw = byId.get(id);
+    return raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
   });
 }
 
@@ -425,13 +424,9 @@ export async function compatDeleteSkillVersion(t: Tenant, params: {
   > {
   requireProfile(t);
   const sql = t.ctx.storage.sql;
-  const read = (namespace: string, id: string) => {
-    const row = sql.exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1`, namespace, id).toArray()[0];
-    return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
-  };
   return t.ctx.storage.transactionSync(() => {
-    const skillDoc = read(params.skillNamespace, params.skillId);
-    const versionDoc = read(params.versionNamespace, params.versionId);
+    const skillDoc = compatGetSync(t, params.skillNamespace, params.skillId);
+    const versionDoc = compatGetSync(t, params.versionNamespace, params.versionId);
     const skill = skillDoc?.skill as Record<string, unknown> | undefined;
     if (!skillDoc || !skill || !versionDoc || (versionDoc.version as Record<string, unknown> | undefined)?.skill_id !== params.skillId) {
       return { status: "not_found" as const };
@@ -502,7 +497,7 @@ export async function compatAuthorize(t: Tenant, params: CompatAuthorizeParams):
   const auth: AuthContext = tenantKeyAuth(verified);
   if (!hasScope(auth, params.scope)) return { auth, scopeDenied: true, docs: [] };
   const docs: Array<Record<string, unknown> | null> = [];
-  for (const d of params.docs ?? []) docs.push(await t.compatGet(d.namespace, d.id));
+  for (const d of params.docs ?? []) docs.push(compatGetSync(t, d.namespace, d.id));
   const out: CompatAuthorizeResult = { auth, docs };
   if (params.providers) {
     try {
@@ -514,12 +509,9 @@ export async function compatAuthorize(t: Tenant, params: CompatAuthorizeParams):
     }
   }
   if (params.claim) {
-    const sql = t.ctx.storage.sql;
-    const row = sql
-      .exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1`, params.claim.namespace, params.claim.id)
-      .toArray()[0];
-    if (row) sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, params.claim.namespace, params.claim.id);
-    out.claimed = row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
+    const claimed = compatGetSync(t, params.claim.namespace, params.claim.id);
+    if (claimed) t.ctx.storage.sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, params.claim.namespace, params.claim.id);
+    out.claimed = claimed;
   }
   const run = params.run;
   if (run && docs[run.requireDoc]) {

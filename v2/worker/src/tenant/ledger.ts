@@ -2,17 +2,13 @@
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import type { Tenant } from "./context.ts";
 import { AutoTopUp, AUTO_TOP_UP_JOB, type AutoTopUpAction, type AutoTopUpAuth } from "../auto-top-up.ts";
-import { billingError, billingPatch, capConfirmation, monthlyCapControl } from "../billing-controls.ts";
-import { decodeBillingCursor, readBillingActivity, validateBillingLimit } from "../billing-activity.ts";
 import { recordDailyUsage, readUsageDays, readUsageByAgent } from "../tenant-usage.ts";
 import { randomId } from "../crypto.ts";
 import { assertScope } from "../lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "../ops-metadata.ts";
 import { STARTER_CREDIT_MODEL, isInternalBilling, isStarterCreditModel } from "../starter-credit.ts";
 import { expandModelAlias } from "../model-ids.ts";
-import { fetchOpenRouterGenerationCost } from "../pi/openrouter-generation.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
-import { sendOpsAlert } from "../canary.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { BLOCK_ALERT_INTERVAL_MS, computeFundingHeadroom, fundingWarnings, isConfiguredFirstPartyTenant, type FundingHeadroom } from "../funding-guard.ts";
 import { isProductionRuntime } from "../lib/runtime-env.ts";
@@ -31,9 +27,9 @@ import { ensureVoiceTables } from "./voice.ts";
 export const PENDING_COST_UNRESOLVED_ATTEMPTS = 7;
 
 /** Longest `lookbackDays` getOpsSnapshot accepts (730); daily aggregates past it are pruned. */
-export const OPS_DAILY_RETENTION_DAYS = 730;
+const OPS_DAILY_RETENTION_DAYS = 730;
 
-export const USAGE_AGENT_RETENTION_DAYS = 400;
+const USAGE_AGENT_RETENTION_DAYS = 400;
 
 export async function changeAutoTopUp(t: Tenant, auth: AutoTopUpAuth, action: AutoTopUpAction, body: unknown, requestUrl: string) {
   return t.autoTopUp.change(auth, action, body, requestUrl);
@@ -102,7 +98,7 @@ export function starterModelSettings(t: Tenant, profile: TenantProfile, workerDe
 
 // ---- Costs settled after the response (P4): a cost_reported model's response without usage.cost ----
 
-export function ensurePendingCostTable(t: Tenant): void {
+function ensurePendingCostTable(t: Tenant): void {
   t.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pending_costs (
       ref_id TEXT PRIMARY KEY,
       model TEXT NOT NULL,
@@ -163,7 +159,7 @@ export async function assertModelCostResolved(t: Tenant, model: string): Promise
   }
 }
 
-export function alertUnresolvedCost(t: Tenant, refId: string, model: string, reason: string): void {
+function alertUnresolvedCost(t: Tenant, refId: string, model: string, reason: string): void {
   const tenantId = readProfileOrNull(t)?.id ?? "";
   console.error(JSON.stringify({ event: "model_cost_unresolved", tenantId, refId, model, reason }));
   if (t.env.ANALYTICS) {
@@ -186,9 +182,16 @@ export async function resolvePendingCosts(t: Tenant): Promise<number | null> {
       now,
     )
     .toArray();
-  for (const row of due) {
-    const apiKey = t.env.OPENROUTER_API_KEY;
-    const cost = apiKey ? await fetchOpenRouterGenerationCost(apiKey, row.generation_id!) : null;
+  const apiKey = t.env.OPENROUTER_API_KEY;
+  const costs = apiKey && due.length > 0
+    ? await (async () => {
+        const { fetchOpenRouterGenerationCost } = await import("../pi/openrouter-generation.ts");
+        return Promise.all(due.map((row) => fetchOpenRouterGenerationCost(apiKey, row.generation_id!)));
+      })()
+    : due.map(() => null);
+  for (let i = 0; i < due.length; i++) {
+    const row = due[i]!;
+    const cost = costs[i]!;
     if (cost !== null) {
       const extra = JSON.parse(row.input_json) as { note?: string; agentId?: string; actor?: string };
       await t.settleUsage({
@@ -224,7 +227,7 @@ export async function resolvePendingCosts(t: Tenant): Promise<number | null> {
 }
 
 /** 2 s, doubling. Tests (never production) may shorten it with PENDING_COST_RETRY_BASE_MS. */
-export function pendingCostRetryBaseMs(t: Tenant): number {
+function pendingCostRetryBaseMs(t: Tenant): number {
   const override = Number(t.env.PENDING_COST_RETRY_BASE_MS);
   return !isProductionRuntime(t.env) && Number.isFinite(override) && override > 0 ? override : 2_000;
 }
@@ -287,11 +290,13 @@ export async function operatorResolvePendingCost(t: Tenant, input: {
     });
   }
   const now = Date.now();
-  t.ctx.storage.sql.exec("DELETE FROM pending_costs WHERE ref_id = ?1", input.refId);
-  t.ctx.storage.sql.exec(
-    "INSERT INTO pending_cost_audit (ref_id, model, action, cost_usd, reason, operator, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-    input.refId, row.model, input.action, input.action === "settle" ? input.costUsd! : null, input.reason, input.operator, now,
-  );
+  t.ctx.storage.transactionSync(() => {
+    t.ctx.storage.sql.exec("DELETE FROM pending_costs WHERE ref_id = ?1", input.refId);
+    t.ctx.storage.sql.exec(
+      "INSERT INTO pending_cost_audit (ref_id, model, action, cost_usd, reason, operator, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+      input.refId, row.model, input.action, input.action === "settle" ? input.costUsd! : null, input.reason, input.operator, now,
+    );
+  });
   console.warn(JSON.stringify({
     event: "pending_cost_operator_resolved", tenantId: profile.id, refId: input.refId, model: row.model,
     action: input.action, costUsd: input.action === "settle" ? input.costUsd : null, operator: input.operator,
@@ -301,7 +306,7 @@ export async function operatorResolvePendingCost(t: Tenant, input: {
 
 // ---- 3. Billing, Credits, Concurrency Slots & Rate Limits ----
 
-export function billingSummarySync(t: Tenant): {
+function billingSummarySync(t: Tenant): {
     autoTopUp?: ReturnType<AutoTopUp["summary"]>;
     starterCreditUsd: number;
     starterCreditModel: string;
@@ -374,6 +379,7 @@ export function billingSummarySync(t: Tenant): {
 }
 
 export async function getBillingPage(t: Tenant, input: { limit: number; cursor?: string }) {
+  const { decodeBillingCursor, readBillingActivity, validateBillingLimit } = await import("../billing-activity.ts");
   const limit = validateBillingLimit(input.limit);
   const before = decodeBillingCursor(input.cursor);
   return {
@@ -382,16 +388,18 @@ export async function getBillingPage(t: Tenant, input: { limit: number; cursor?:
   };
 }
 
-export function selfServeCap(t: Tenant, profile: TenantProfile) {
+function selfServeCap(t: Tenant, profile: TenantProfile) {
   return !isInternalBilling(profile, isConfiguredFirstPartyTenant(t.env, profile.id));
 }
 
 export async function getBillingControls(t: Tenant) {
+  const { monthlyCapControl } = await import("../billing-controls.ts");
   return { monthlyCapControl: monthlyCapControl(selfServeCap(t, requireProfile(t))) };
 }
 
 // V2-L24. The key, spend and audit are checked or written before the first await.
 export async function applyBillingPatch(t: Tenant, body: unknown, keyId: string) {
+  const { billingError, billingPatch, capConfirmation, monthlyCapControl } = await import("../billing-controls.ts");
   const profile = readProfileOrNull(t);
   const key = profile && activeApiKeySync(t, "id", keyId);
   if (!profile || !key) throw new ApiError(401, "unauthorized", "Invalid API key");
@@ -627,8 +635,9 @@ export async function applyV1MigrationCredits(t: Tenant, input: { v1Tenant: stri
     const decision = (refId: string) =>
       sql.exec<{ v: string }>(`SELECT v FROM tenant_kv WHERE k = ?1`, `decision:${refId}`).toArray()[0]?.v ?? null;
 
-    let paidUsd = Number(find(paidRef)?.amount_usd ?? 0);
-    if (!find(paidRef) && money(input.paidUsd) > 0) {
+    const priorPaid = find(paidRef);
+    let paidUsd = Number(priorPaid?.amount_usd ?? 0);
+    if (!priorPaid && money(input.paidUsd) > 0) {
       paidUsd = money(input.paidUsd);
       insert(paidRef, paidUsd, "topup", "Unused paid credit from your previous camelRun account");
     }
@@ -659,18 +668,18 @@ export async function applyV1MigrationCredits(t: Tenant, input: { v1Tenant: stri
 // transaction that writes the ledger row. It used to be an R2 JSON read-modify-write with no etag, where parallel
 // runs lost decrements and a transient read error turned covered cost into a platform charge.
 
-export function readInfraCreditSync(t: Tenant): InfraCreditRecord | null {
-  const profile = readProfileOrNull(t);
+function readInfraCreditSync(t: Tenant, tenantId?: string): InfraCreditRecord | null {
   const row = t.ctx.storage.sql
     .exec<{ granted_usd: number; used_usd: number; note: string | null; created_at: number; updated_at: number }>(
       `SELECT granted_usd, used_usd, note, created_at, updated_at FROM infra_credit WHERE id = 1`,
     )
     .toArray()[0];
   if (!row) return null;
+  const resolvedTenantId = tenantId ?? readProfileOrNull(t)?.id ?? (t.ctx.id.name ?? "");
   const grantedUsd = roundUsd(Number(row.granted_usd));
   const usedUsd = roundUsd(Number(row.used_usd));
   return {
-    tenantId: profile?.id ?? (t.ctx.id.name ?? ""),
+    tenantId: resolvedTenantId,
     grantedUsd,
     usedUsd,
     remainingUsd: roundUsd(Math.max(0, grantedUsd - usedUsd)),
@@ -774,7 +783,7 @@ export async function getInfraCredit(t: Tenant): Promise<InfraCreditRecord | nul
   const profile = readProfileOrNull(t);
   if (!profile) return null;
   await ensureInfraCreditImported(t, profile.id);
-  return readInfraCreditSync(t);
+  return readInfraCreditSync(t, profile.id);
 }
 
 export async function grantInfraCredit(t: Tenant, input: {
@@ -794,16 +803,16 @@ export async function grantInfraCredit(t: Tenant, input: {
   }
   await ensureInfraCreditImported(t, profile.id);
   const now = Date.now();
-  t.ctx.storage.transactionSync(() => {
-    const before = readInfraCreditSync(t)?.remainingUsd ?? 0;
+  return t.ctx.storage.transactionSync(() => {
+    const before = infraCreditRemainingSync(t);
     applyInfraCreditGrantSync(t, amountUsd, refId, input.note ?? null, now);
-    const after = readInfraCreditSync(t)?.remainingUsd ?? 0;
-    if (input.audit && after !== before) {
-      recordOpsAuditSync(t, [{ action: "infra_credit_grant", field: "infra_credit_usd", oldValue: before, newValue: after }],
+    const afterRecord = readInfraCreditSync(t, profile.id)!;
+    if (input.audit && afterRecord.remainingUsd !== before) {
+      recordOpsAuditSync(t, [{ action: "infra_credit_grant", field: "infra_credit_usd", oldValue: before, newValue: afterRecord.remainingUsd }],
         input.audit.actor, input.audit.reason ?? `${amountUsd} USD (${refId})`, now);
     }
+    return afterRecord;
   });
-  return readInfraCreditSync(t)!;
 }
 
 export async function settleUsage(t: Tenant, input: {
@@ -990,7 +999,7 @@ export async function settleUsage(t: Tenant, input: {
 
 // ---- Funding guard (`funding-guard.ts`) ----
 
-export function isOperatorTenantSync(t: Tenant, profile: TenantProfile, operatorHint = false): boolean {
+function isOperatorTenantSync(t: Tenant, profile: TenantProfile, operatorHint = false): boolean {
   if (operatorHint || profile.billingMode === "internal" || isConfiguredFirstPartyTenant(t.env, profile.id)) return true;
   try {
     return abuseControls(t).identityKind() === "operator";
@@ -999,14 +1008,16 @@ export function isOperatorTenantSync(t: Tenant, profile: TenantProfile, operator
   }
 }
 
-export function fundingHeadroomSync(t: Tenant, operatorHint = false, now = Date.now()): FundingHeadroom {
-  const profile = requireProfile(t);
+function fundingHeadroomSync(t: Tenant, profile: TenantProfile, operatorHint = false, now = Date.now()): FundingHeadroom {
   const today = new Date(now).toISOString().slice(0, 10);
   const weekAgo = new Date(now - 7 * 86_400_000).toISOString().slice(0, 10);
-  const spend = t.ctx.storage.sql.exec<{ today: number; week: number }>(
+  const firstDay = new Date(now).toISOString().slice(0, 7) + "-01";
+  const minDay = weekAgo < firstDay ? weekAgo : firstDay;
+  const spend = t.ctx.storage.sql.exec<{ today: number; week: number; month: number }>(
     `SELECT COALESCE(SUM(CASE WHEN day = ?1 THEN cost_usd END), 0) AS today,
-              COALESCE(SUM(CASE WHEN day >= ?2 AND day < ?1 THEN cost_usd END), 0) AS week
-       FROM usage_daily WHERE day >= ?2`, today, weekAgo,
+              COALESCE(SUM(CASE WHEN day >= ?2 AND day < ?1 THEN cost_usd END), 0) AS week,
+              COALESCE(SUM(CASE WHEN day >= ?3 THEN cost_usd END), 0) AS month
+       FROM usage_daily WHERE day >= ?4`, today, weekAgo, firstDay, minDay,
   ).one();
   const starter = readStarterCredit(t);
   return computeFundingHeadroom({
@@ -1019,7 +1030,7 @@ export function fundingHeadroomSync(t: Tenant, operatorHint = false, now = Date.
     starterCreditUsd: starter?.remainingUsd ?? 0,
     ...(starter ? { starterCreditModel: starter.allowedModel } : {}),
     monthlyCapUsd: profile.monthlyCapUsd,
-    monthSpendUsd: t.getMonthSpendUsd(now),
+    monthSpendUsd: roundUsd(Number(spend.month)),
     todaySpendUsd: Number(spend.today),
     trailingDailyUsd: Number(spend.week) / 7,
     now,
@@ -1028,19 +1039,22 @@ export function fundingHeadroomSync(t: Tenant, operatorHint = false, now = Date.
 
 /** Balance, cap and spend headroom at the trailing 7-day rate; null for a tenant that was never created. */
 export async function getFundingHeadroom(t: Tenant, options: { operator?: boolean; now?: number } = {}): Promise<FundingHeadroom | null> {
-  if (neverInitialized(t) || !readProfileOrNull(t)) return null;
-  return fundingHeadroomSync(t, options.operator, options.now);
+  const profile = neverInitialized(t) ? null : readProfileOrNull(t);
+  if (!profile) return null;
+  return fundingHeadroomSync(t, profile, options.operator, options.now);
 }
 
+const FUNDING_ALERT_UPSERT_SQL =
+  `INSERT INTO funding_alerts (key, last_at) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET last_at = excluded.last_at`;
+const FUNDING_ALERT_PRUNE_SQL = `DELETE FROM funding_alerts WHERE last_at < ?1`;
+
 /** True once per `key` per interval (or ever, for intervalMs Infinity): the alert dedupe. */
-export function claimFundingAlertSync(t: Tenant, key: string, now: number, intervalMs: number): boolean {
+function claimFundingAlertSync(t: Tenant, key: string, now: number, intervalMs: number): boolean {
   const last = t.ctx.storage.sql.exec<{ last_at: number }>(`SELECT last_at FROM funding_alerts WHERE key = ?1`, key).toArray()[0];
   if (last && now - Number(last.last_at) < intervalMs) return false;
-  t.ctx.storage.sql.exec(
-    `INSERT INTO funding_alerts (key, last_at) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET last_at = excluded.last_at`, key, now,
-  );
+  t.ctx.storage.sql.exec(FUNDING_ALERT_UPSERT_SQL, key, now);
   // Keys carry their day or month; anything older than 40 days is dead.
-  t.ctx.storage.sql.exec(`DELETE FROM funding_alerts WHERE last_at < ?1`, now - 40 * 86_400_000);
+  t.ctx.storage.sql.exec(FUNDING_ALERT_PRUNE_SQL, now - 40 * 86_400_000);
   return true;
 }
 
@@ -1052,24 +1066,29 @@ export async function claimCustomerAttentionAlert(t: Tenant, input: { fingerprin
   ensureSql(t);
   const now = input.now ?? Date.now();
   const evidenceKey = `customer_attention_fp:${input.fingerprint.slice(0, 200)}`;
-  const rows = t.ctx.storage.sql.exec<{ key: string; last_at: number }>(
-    `SELECT key, last_at FROM funding_alerts WHERE key IN ('customer_attention', ?1)`, evidenceKey,
-  ).toArray();
-  if (rows.some((row) => row.key === evidenceKey)) return false;
-  const last = rows.find((row) => row.key === "customer_attention");
-  if (last && now - Number(last.last_at) < input.intervalMs) return false;
-  claimFundingAlertSync(t, "customer_attention", now, 0);
-  claimFundingAlertSync(t, evidenceKey, now, Infinity);
-  return true;
+  return t.ctx.storage.transactionSync(() => {
+    const rows = t.ctx.storage.sql.exec<{ key: string; last_at: number }>(
+      `SELECT key, last_at FROM funding_alerts WHERE key IN ('customer_attention', ?1)`, evidenceKey,
+    ).toArray();
+    if (rows.some((row) => row.key === evidenceKey)) return false;
+    const last = rows.find((row) => row.key === "customer_attention");
+    if (last && now - Number(last.last_at) < input.intervalMs) return false;
+    t.ctx.storage.sql.exec(FUNDING_ALERT_UPSERT_SQL, "customer_attention", now);
+    t.ctx.storage.sql.exec(FUNDING_ALERT_UPSERT_SQL, evidenceKey, now);
+    t.ctx.storage.sql.exec(FUNDING_ALERT_PRUNE_SQL, now - 40 * 86_400_000);
+    return true;
+  });
 }
 
 /** The monitor's check: warnings for an operator tenant, each sent once (per month or day, by its key). */
 export async function checkFundingAlerts(t: Tenant, options: { operator?: boolean; now?: number } = {}): Promise<FundingHeadroom | null> {
-  if (neverInitialized(t) || !readProfileOrNull(t)) return null;
+  const profile = neverInitialized(t) ? null : readProfileOrNull(t);
+  if (!profile) return null;
   const now = options.now ?? Date.now();
-  const headroom = fundingHeadroomSync(t, options.operator, now);
+  const headroom = fundingHeadroomSync(t, profile, options.operator, now);
   const due = fundingWarnings(headroom, now).filter((w) => claimFundingAlertSync(t, w.key, now, Infinity));
   if (due.length) {
+    const { sendOpsAlert } = await import("../canary.ts");
     await sendOpsAlert(t.env, "ops.funding_warning", `funding_warning:${headroom.tenantId}:${due.map((w) => w.key).join(",")}`, {
       tenantId: headroom.tenantId, warnings: due.map(({ kind, detail }) => ({ kind, detail })), headroom,
     });
@@ -1092,10 +1111,12 @@ export async function noteFundingBlocked(t: Tenant, input: { tenantId: string; c
     billingMode: input.billing,
   });
   console.warn(JSON.stringify({ event: "funding_blocked", tenantId: input.tenantId, code: input.code, model: input.model ?? null, billing: input.billing, surface: input.surface }));
-  if (neverInitialized(t) || !readProfileOrNull(t)) return { alerted: false };
+  const profile = neverInitialized(t) ? null : readProfileOrNull(t);
+  if (!profile) return { alerted: false };
   const now = Date.now();
-  const headroom = fundingHeadroomSync(t, false, now);
+  const headroom = fundingHeadroomSync(t, profile, false, now);
   if (!headroom.operator || !claimFundingAlertSync(t, "blocked", now, BLOCK_ALERT_INTERVAL_MS)) return { alerted: false };
+  const { sendOpsAlert } = await import("../canary.ts");
   await sendOpsAlert(t.env, "ops.funding_blocked", `funding_blocked:${input.tenantId}:${Math.floor(now / BLOCK_ALERT_INTERVAL_MS)}`, {
     tenantId: input.tenantId, code: input.code, message: input.message, model: input.model ?? null, billing: input.billing,
     surface: input.surface, headroom,

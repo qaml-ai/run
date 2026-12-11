@@ -4,6 +4,7 @@ import type { Tenant } from "./context.ts";
 import { randomId } from "../crypto.ts";
 import type { SkillRecord, SkillSummary, SkillUpsertInput } from "../skills.ts";
 import { ApiError, extractApiError } from "../types.ts";
+
 import { type RepoRecord, TENANT_REPO_DELETIONS_JOB, parsePaginationCursor } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
 import type { RepoForkedFromInput } from "../camelfs/repo-events.ts";
@@ -11,16 +12,70 @@ import { kickTenantWebhookOutbox } from "./cma-webhooks.ts";
 import { recordOpsAuditSync } from "./ops.ts";
 import { scheduleJob } from "./runtime.ts";
 
+const compareSlug = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
 async function camelfsClient(t: Tenant, tenantId: string) {
   const { CamelFsClient } = await import("../camelfs.ts");
   return new CamelFsClient(t.env, tenantId);
+}
+
+type SkillRow = {
+  slug: string;
+  name: string;
+  description: string;
+  tags_json: string;
+  version: number;
+  content_hash: string;
+  markdown: string;
+  files_json: string;
+  created_at: number;
+  updated_at: number;
+};
+
+function mapSkillRow(row: SkillRow): SkillRecord {
+  return {
+    slug: row.slug,
+    name: row.name,
+    description: row.description,
+    tags: JSON.parse(row.tags_json) as string[],
+    version: Number(row.version),
+    contentHash: row.content_hash,
+    markdown: row.markdown,
+    files: JSON.parse(row.files_json) as Record<string, string>,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+type RepoRow = {
+  id: string;
+  name: string;
+  lineage: string;
+  default_ref: string;
+  commit_hash: string;
+  created_at: number;
+  owner_agent_id: string | null;
+  owner_swarm_id?: string | null;
+};
+
+function mapRepoRow(r: RepoRow): RepoRecord {
+  return {
+    repoId: r.id,
+    name: r.name,
+    lineage: r.lineage,
+    defaultRef: r.default_ref,
+    commit: r.commit_hash,
+    createdAt: r.created_at,
+    ...(r.owner_agent_id ? { ownerAgentId: r.owner_agent_id } : {}),
+    ...(r.owner_swarm_id ? { ownerSwarmId: r.owner_swarm_id } : {}),
+  };
 }
 
 // ---- 4b. Tenant-Scoped Skills ----
 
 export async function upsertSkill(t: Tenant, slug: string, input: SkillUpsertInput): Promise<SkillSummary> {
   requireProfile(t);
-  const { compareSlug, normalizeAndValidateSkill } = await import("../skills.ts");
+  const { normalizeAndValidateSkill } = await import("../skills.ts");
   const normalized = await normalizeAndValidateSkill(slug, input);
   const now = Date.now();
   const tagsJson = JSON.stringify(normalized.tags);
@@ -115,7 +170,6 @@ export async function listSkills(t: Tenant, opts?: { prefix?: string; tag?: stri
     )
     .toArray();
   if (rows.length === 0) return [];
-  const { compareSlug } = await import("../skills.ts");
 
   const prefix = opts?.prefix?.trim() || "";
   const tagLower = opts?.tag?.trim().toLowerCase() || "";
@@ -146,48 +200,22 @@ export async function getSkill(t: Tenant, slug: string): Promise<SkillRecord | n
   const clean = slug.trim();
   if (!clean) return null;
   const row = t.ctx.storage.sql
-    .exec<{
-      slug: string;
-      name: string;
-      description: string;
-      tags_json: string;
-      version: number;
-      content_hash: string;
-      markdown: string;
-      files_json: string;
-      created_at: number;
-      updated_at: number;
-    }>(
+    .exec<SkillRow>(
       `SELECT slug, name, description, tags_json, version, content_hash, markdown, files_json, created_at, updated_at
          FROM skills WHERE slug = ?1 LIMIT 1`,
       clean,
     )
     .toArray()[0];
-  if (!row) return null;
-  return {
-    slug: row.slug,
-    name: row.name,
-    description: row.description,
-    tags: JSON.parse(row.tags_json) as string[],
-    version: Number(row.version),
-    contentHash: row.content_hash,
-    markdown: row.markdown,
-    files: JSON.parse(row.files_json) as Record<string, string>,
-    createdAt: Number(row.created_at),
-    updatedAt: Number(row.updated_at),
-  };
+  return row ? mapSkillRow(row) : null;
 }
 
 export async function deleteSkill(t: Tenant, slug: string): Promise<{ deleted: boolean }> {
   requireProfile(t);
   const clean = slug.trim();
   if (!clean) return { deleted: false };
-  const existing = t.ctx.storage.sql
-    .exec<{ slug: string }>(`SELECT slug FROM skills WHERE slug = ?1 LIMIT 1`, clean)
-    .toArray();
-  if (existing.length === 0) return { deleted: false };
-  t.ctx.storage.sql.exec(`DELETE FROM skills WHERE slug = ?1`, clean);
-  return { deleted: true };
+  return {
+    deleted: t.ctx.storage.sql.exec(`DELETE FROM skills WHERE slug = ?1`, clean).rowsWritten > 0,
+  };
 }
 
 export async function resolveSkills(t: Tenant, selectors: string[]): Promise<SkillRecord[]> {
@@ -197,37 +225,15 @@ export async function resolveSkills(t: Tenant, selectors: string[]): Promise<Ski
   if (cleaned.length === 0) return [];
 
   const rows = t.ctx.storage.sql
-    .exec<{
-      slug: string;
-      name: string;
-      description: string;
-      tags_json: string;
-      version: number;
-      content_hash: string;
-      markdown: string;
-      files_json: string;
-      created_at: number;
-      updated_at: number;
-    }>(
+    .exec<SkillRow>(
       `SELECT slug, name, description, tags_json, version, content_hash, markdown, files_json, created_at, updated_at
          FROM skills ORDER BY slug ASC`,
     )
     .toArray();
+  if (rows.length === 0) return [];
 
   const { selectSkillsBySelectors } = await import("../skills.ts");
-  const matchedRows = selectSkillsBySelectors(rows, cleaned);
-  return matchedRows.map((row) => ({
-    slug: row.slug,
-    name: row.name,
-    description: row.description,
-    tags: JSON.parse(row.tags_json) as string[],
-    version: Number(row.version),
-    contentHash: row.content_hash,
-    markdown: row.markdown,
-    files: JSON.parse(row.files_json) as Record<string, string>,
-    createdAt: Number(row.created_at),
-    updatedAt: Number(row.updated_at),
-  }));
+  return selectSkillsBySelectors(rows, cleaned).map(mapSkillRow);
 }
 
 // ---- 6. Repos Directory (`repos`) ----
@@ -336,32 +342,12 @@ export async function listRepos(t: Tenant, opts?: {
     prefix?: string;
   }): Promise<RepoRecord[] | { repos: RepoRecord[]; nextCursor?: string; total: number }> {
   requireProfile(t);
-  type RepoRow = {
-    id: string;
-    name: string;
-    lineage: string;
-    default_ref: string;
-    commit_hash: string;
-    created_at: number;
-    owner_agent_id: string | null;
-    owner_swarm_id?: string | null;
-  };
-  const mapRow = (r: RepoRow): RepoRecord => ({
-    repoId: r.id,
-    name: r.name,
-    lineage: r.lineage,
-    defaultRef: r.default_ref,
-    commit: r.commit_hash,
-    createdAt: r.created_at,
-    ...(r.owner_agent_id ? { ownerAgentId: r.owner_agent_id } : {}),
-    ...(r.owner_swarm_id ? { ownerSwarmId: r.owner_swarm_id } : {}),
-  });
 
   if (opts === undefined) {
     const rows = t.ctx.storage.sql
       .exec<RepoRow>(`SELECT * FROM repos WHERE owner_swarm_id IS NULL ORDER BY created_at DESC, id DESC`)
       .toArray();
-    return rows.map(mapRow);
+    return rows.map(mapRepoRow);
   }
 
   const limit = Math.min(200, Math.max(1, Math.floor(opts.limit ?? 50)));
@@ -391,7 +377,7 @@ export async function listRepos(t: Tenant, opts?: {
     )
     .toArray();
 
-  const repos = rows.map(mapRow);
+  const repos = rows.map(mapRepoRow);
   const nextOffset = offset + repos.length;
   return {
     repos,
@@ -403,30 +389,12 @@ export async function listRepos(t: Tenant, opts?: {
 export async function getRepo(t: Tenant, repoId: string): Promise<RepoRecord> {
   requireProfile(t);
   const row = t.ctx.storage.sql
-    .exec<{
-      id: string;
-      name: string;
-      lineage: string;
-      default_ref: string;
-      commit_hash: string;
-      created_at: number;
-      owner_agent_id: string | null;
-      owner_swarm_id?: string | null;
-    }>(`SELECT * FROM repos WHERE id = ?1 LIMIT 1`, repoId)
+    .exec<RepoRow>(`SELECT * FROM repos WHERE id = ?1 LIMIT 1`, repoId)
     .toArray()[0];
   if (!row) {
     throw new ApiError(404, "not_found", `Repository '${repoId}' not found`);
   }
-  return {
-    repoId: row.id,
-    name: row.name,
-    lineage: row.lineage,
-    defaultRef: row.default_ref,
-    commit: row.commit_hash,
-    createdAt: row.created_at,
-    ...(row.owner_agent_id ? { ownerAgentId: row.owner_agent_id } : {}),
-    ...(row.owner_swarm_id ? { ownerSwarmId: row.owner_swarm_id } : {}),
-  };
+  return mapRepoRow(row);
 }
 
 export async function updateRepoCommit(t: Tenant, repoId: string, commit: string): Promise<void> {
@@ -460,16 +428,7 @@ export async function deleteAgentOwnedRepos(t: Tenant, agentId: string): Promise
       `SELECT id, lineage FROM repos WHERE owner_agent_id = ?1 ORDER BY id`, agentId,
     ).toArray();
     for (const repo of owned) {
-      const agent = sql.exec<{ id: string }>(
-        `SELECT id FROM agents_index WHERE repo_id = ?1 AND id != ?2 LIMIT 1`, repo.id, agentId,
-      ).toArray()[0];
-      const definition = sql.exec<{ slug: string }>(
-        `SELECT slug FROM definitions WHERE json_extract(config_json, '$.repoId') = ?1 LIMIT 1`, repo.id,
-      ).toArray()[0];
-      const channel = sql.exec<{ id: string }>(
-        `SELECT id FROM channels WHERE json_extract(agent_config_json, '$.repoId') = ?1 LIMIT 1`, repo.id,
-      ).toArray()[0];
-      const reason = agent ? `used by agent ${agent.id}` : definition ? `named by definition ${definition.slug}` : channel ? `named by channel ${channel.id}` : null;
+      const reason = repoReferenceReasonSync(sql, repo.id, agentId);
       if (reason) {
         kept.push({ repoId: repo.id, reason });
         continue;
@@ -486,23 +445,26 @@ export async function deleteAgentOwnedRepos(t: Tenant, agentId: string): Promise
   const pending = sql.exec<{ lineage: string; repo_id: string }>(
     `SELECT lineage, repo_id FROM repo_lineage_deletions WHERE agent_id = ?1`, agentId,
   ).toArray();
-  const cfs = await camelfsClient(t, profile.id);
-  for (const { lineage, repo_id } of pending) {
-    try {
-      await cfs.deleteLineage(lineage);
-    } catch (err) {
-      const apiErr = extractApiError(err);
-      if (!apiErr || apiErr.status !== 404) throw err;
+  if (pending.length > 0) {
+    const cfs = await camelfsClient(t, profile.id);
+    for (const { lineage, repo_id } of pending) {
+      try {
+        await cfs.deleteLineage(lineage);
+      } catch (err) {
+        const apiErr = extractApiError(err);
+        if (!apiErr || apiErr.status !== 404) throw err;
+      }
+      sql.exec(`DELETE FROM repo_lineage_deletions WHERE lineage = ?1`, lineage);
+      if (!deleted.includes(repo_id)) deleted.push(repo_id);
     }
-    sql.exec(`DELETE FROM repo_lineage_deletions WHERE lineage = ?1`, lineage);
-    if (!deleted.includes(repo_id)) deleted.push(repo_id);
   }
   return { v: 1, deleted, kept };
 }
 
-function repoReferenceReasonSync(sql: SqlStorage, repoId: string): string | null {
-  const agent = sql.exec<{ id: string }>(
-    `SELECT id FROM agents_index WHERE repo_id = ?1 LIMIT 1`, repoId,
+function repoReferenceReasonSync(sql: SqlStorage, repoId: string, excludeAgentId?: string): string | null {
+  const agent = (excludeAgentId !== undefined
+    ? sql.exec<{ id: string }>(`SELECT id FROM agents_index WHERE repo_id = ?1 AND id != ?2 LIMIT 1`, repoId, excludeAgentId)
+    : sql.exec<{ id: string }>(`SELECT id FROM agents_index WHERE repo_id = ?1 LIMIT 1`, repoId)
   ).toArray()[0];
   if (agent) return `used by agent ${agent.id}`;
   const definition = sql.exec<{ slug: string }>(
