@@ -553,13 +553,15 @@ export function platformCreditReserve(env: Env, tenantId: string) {
  */
 export async function assertByokInfraFunds(env: Env, tenantId: string, balanceUsd?: number): Promise<void> {
   const stub = getTenantStub(env, tenantId);
-  const balance = balanceUsd ?? (await stub.getProfile())?.balanceUsd ?? 0;
+  let profilePromise: ReturnType<typeof stub.getProfile> | undefined;
+  const getProfile = () => (profilePromise ??= stub.getProfile());
+  const balance = balanceUsd ?? (await getProfile())?.balanceUsd ?? 0;
   if (balance > 0) return;
   const infra = await stub.getInfraCredit().catch(() => null);
   if ((infra?.remainingUsd ?? 0) > 0) return;
   // The profile is read only past the cash and infra checks. Starter credit funds BYOK agent time and VM on every
   // provider (the model is on the tenant's own key); internal (operator) tenants are never refused for funding.
-  const profile = await stub.getProfile();
+  const profile = await getProfile();
   if ((profile?.starterCreditUsd ?? 0) > 0) return;
   if (isInternalBilling(profile, !!platformCreditReserve(env, tenantId))) return;
   const error = new ApiError(

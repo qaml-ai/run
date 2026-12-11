@@ -27,9 +27,11 @@ export function rotateConsoleSessionKey(t: Tenant, tenantId: string, notBefore: 
     } else {
       current = saved;
     }
-    for (const key of keys) {
-      if (key.name === CONSOLE_SESSION_KEY_NAME && key.id !== current.id) await tenant.deleteApiKey(key.id);
-    }
+    await Promise.all(
+      keys
+        .filter((key) => key.name === CONSOLE_SESSION_KEY_NAME && key.id !== current.id)
+        .map((key) => tenant.deleteApiKey(key.id)),
+    );
     return current.sealed;
   });
 }

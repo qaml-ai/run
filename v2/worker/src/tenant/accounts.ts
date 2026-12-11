@@ -33,7 +33,13 @@ export function legacyGithubMissingEmail(account: { id: string; tenantId: string
   return new ApiError(409, "account_link_required", "This legacy GitHub account has no email on file. Email support@camelai.com for one-time account linking.");
 }
 
-export function readProfileOrNull(t: Tenant): TenantProfile | null {
+type ProfileWithMeta = {
+  profile: TenantProfile;
+  setupState: SetupState | null;
+  firstApiKeyRunAt: number | null;
+};
+
+function readProfileWithMeta(t: Tenant): ProfileWithMeta | null {
   ensureSql(t);
   const row = t.ctx.storage.sql
     .exec<{
@@ -49,26 +55,37 @@ export function readProfileOrNull(t: Tenant): TenantProfile | null {
       hard_monthly_cap: number | null;
       default_model: string | null;
       browser_session_limit?: number | null;
+      setup_state?: string | null;
       first_api_key_run_at?: number | null;
     }>(`SELECT * FROM tenant_profile WHERE id = 1`)
     .toArray()[0];
   if (!row) return null;
   if (isScanLoginTenantId(row.tenant_id) && scanLoginAccountStatus(t) === "removed") return null;
-  t.firstApiKeyRunKnown = row.first_api_key_run_at != null;
+  const firstApiKeyRunAt = row.first_api_key_run_at == null ? null : Number(row.first_api_key_run_at);
+  t.firstApiKeyRunKnown = firstApiKeyRunAt !== null;
+  const setupState: SetupState | null = row.setup_state === "skipped" || row.setup_state === "done" ? row.setup_state : null;
   return {
-    defaultModel: row.default_model,
-    id: row.tenant_id,
-    name: row.name,
-    tier: row.tier,
-    balanceUsd: Number(row.balance_usd),
-    monthlyCapUsd: Number(row.monthly_cap_usd),
-    concurrencyLimit: Number(row.concurrency_limit),
-    rateLimitRpm: Number(row.rate_limit_rpm),
-    browserSessionLimit: row.browser_session_limit === null || row.browser_session_limit === undefined ? BROWSER_TENANT_SESSION_LIMIT_DEFAULT : Number(row.browser_session_limit),
-    createdAt: Number(row.created_at),
-    billingMode: row.billing_mode === "internal" ? "internal" : "prepaid",
-    hardMonthlyCap: Number(row.hard_monthly_cap ?? 0) === 1,
+    profile: {
+      defaultModel: row.default_model,
+      id: row.tenant_id,
+      name: row.name,
+      tier: row.tier,
+      balanceUsd: Number(row.balance_usd),
+      monthlyCapUsd: Number(row.monthly_cap_usd),
+      concurrencyLimit: Number(row.concurrency_limit),
+      rateLimitRpm: Number(row.rate_limit_rpm),
+      browserSessionLimit: row.browser_session_limit === null || row.browser_session_limit === undefined ? BROWSER_TENANT_SESSION_LIMIT_DEFAULT : Number(row.browser_session_limit),
+      createdAt: Number(row.created_at),
+      billingMode: row.billing_mode === "internal" ? "internal" : "prepaid",
+      hardMonthlyCap: Number(row.hard_monthly_cap ?? 0) === 1,
+    },
+    setupState,
+    firstApiKeyRunAt,
   };
+}
+
+export function readProfileOrNull(t: Tenant): TenantProfile | null {
+  return readProfileWithMeta(t)?.profile ?? null;
 }
 
 export function requireProfile(t: Tenant): TenantProfile {
@@ -205,7 +222,9 @@ function initializeProfile(t: Tenant, input: TenantInit, key: InitialKey | null)
 }
 
 export async function getSettings(t: Tenant) {
-  const profile = requireProfile(t);
+  const meta = readProfileWithMeta(t);
+  if (!meta) throw new ApiError(404, "tenant_not_found", "Tenant not found");
+  const { profile, setupState: setup, firstApiKeyRunAt } = meta;
   const settings = starterModelSettings(t, profile);
   const isStarterOnly = starterOnly(t, profile, settings.starterCreditUsd);
   const defaultModelBlockedByStarterCredit = isStarterOnly && settings.accountDefaultModel !== null &&
@@ -217,11 +236,6 @@ export async function getSettings(t: Tenant) {
               COUNT(*) FILTER (WHERE model <> 'camelrun/default' AND key_scope IS NOT NULL) AS ownModelInKeySet
        FROM agents_index`,
   ).one();
-  const { setup_state, first_api_key_run_at } = t.ctx.storage.sql.exec<{ setup_state: string | null; first_api_key_run_at: number | null }>(
-    "SELECT setup_state, first_api_key_run_at FROM tenant_profile WHERE id = 1",
-  ).one();
-  const setup: SetupState | null = setup_state === "skipped" || setup_state === "done" ? setup_state : null;
-  if (first_api_key_run_at !== null) t.firstApiKeyRunKnown = true;
   return {
     agents,
     defaultModelBlockedByStarterCredit,
@@ -230,7 +244,7 @@ export async function getSettings(t: Tenant) {
     platformDefaultModel: settings.platformDefaultModel,
     effectiveDefaultModel: settings.defaultModel,
     setup,
-    firstApiKeyRunAt: first_api_key_run_at,
+    firstApiKeyRunAt,
   };
 }
 
@@ -702,14 +716,23 @@ export function readConsoleAccountById(t: Tenant, accountId: string): {
   };
 }
 
-export function consoleOAuthKey(t: Tenant, keys: string[]): string | undefined {
+function consoleOAuthKey(keys: string[]): string | undefined {
   return keys.find(key => /^(github|google):/.test(key));
 }
 
 export function saveConsoleIdentityProof(t: Tenant, keys: string[], accountId: string, emails: string[] | undefined): void {
-  const key = consoleOAuthKey(t, keys);
+  const key = consoleOAuthKey(keys);
   if (!key || emails === undefined) return;
   t.ctx.storage.sql.exec("INSERT INTO console_identity_proofs(identity_key, account_id, verified_emails) VALUES (?, ?, ?) ON CONFLICT(identity_key) DO UPDATE SET account_id=excluded.account_id, verified_emails=excluded.verified_emails", key, accountId, JSON.stringify(emails));
+}
+
+function readOAuthVerifiedEmailsSync(sql: SqlStorage, accountId: string): string[] {
+  return sql.exec<{ email: string }>(
+    `SELECT e.value AS email FROM console_identity_proofs p
+       JOIN console_identities i USING(identity_key, account_id), json_each(p.verified_emails) e
+       WHERE p.account_id=? AND (p.identity_key LIKE 'google:%' OR p.identity_key LIKE 'github:%') AND e.type='text'`,
+    accountId,
+  ).toArray().map((row) => row.email.trim().toLowerCase());
 }
 
 /** Proof belongs to the account and its currently bound immutable provider identities. */
@@ -718,10 +741,7 @@ export function accountEmailProofs(t: Tenant, accountId: string) {
   const account = sql.exec<{ email: string | null; name: string | null; password: number; email_verified: string | null }>(
     "SELECT email, name, password_hash IS NOT NULL AS password, email_verified FROM console_accounts WHERE id=?", accountId).toArray()[0];
   if (!account) return null;
-  const verified = new Set(sql.exec<{ email: string }>(`SELECT e.value AS email FROM console_identity_proofs p
-    JOIN console_identities i USING(identity_key, account_id), json_each(p.verified_emails) e
-    WHERE p.account_id=? AND (p.identity_key LIKE 'google:%' OR p.identity_key LIKE 'github:%') AND e.type='text'`,
-    accountId).toArray().map(row => row.email.trim().toLowerCase()));
+  const verified = new Set(readOAuthVerifiedEmailsSync(sql, accountId));
   const emailNorm = account.email?.trim().toLowerCase();
   if (account.password && emailNorm && account.email_verified === emailNorm) verified.add(emailNorm);
   return { email: account.email, name: account.name, password: !!account.password, emailNorm, verified };
@@ -743,10 +763,7 @@ export function consoleOperatorIdentity(t: Tenant, accountId: string): {
   const providers = [...new Set(sql.exec<{ key: string }>(`SELECT identity_key AS key FROM console_identities
     WHERE account_id=? AND (identity_key LIKE 'google:%' OR identity_key LIKE 'github:%')`, accountId).toArray()
     .map(row => row.key.slice(0, row.key.indexOf(":"))))];
-  const verifiedEmails = [...new Set(sql.exec<{ email: string }>(`SELECT e.value AS email FROM console_identity_proofs p
-    JOIN console_identities i USING(identity_key, account_id), json_each(p.verified_emails) e
-    WHERE p.account_id=? AND (p.identity_key LIKE 'google:%' OR p.identity_key LIKE 'github:%') AND e.type='text'`,
-    accountId).toArray().map(row => row.email.trim().toLowerCase()))];
+  const verifiedEmails = [...new Set(readOAuthVerifiedEmailsSync(sql, accountId))];
   return { accountId, tenantId: account.tenant_id, providers, verifiedEmails,
     githubLogin: providers.includes("github") ? account.login : null };
 }
@@ -784,7 +801,7 @@ function verifiedPasswordLink(t: Tenant, input: { rejectPasswordLink?: boolean; 
 }
 
 export function assertConsoleOAuthLink(t: Tenant, account: NonNullable<ReturnType<typeof readConsoleAccountById>>, keys: string[], verifiedEmails: string[] = []): void {
-  const oauthKey = consoleOAuthKey(t, keys);
+  const oauthKey = consoleOAuthKey(keys);
   if (!oauthKey || !account.passwordHash) return;
   const bound = t.ctx.storage.sql.exec<{ account_id: string }>(
     "SELECT account_id FROM console_identities WHERE identity_key = ?", oauthKey,
@@ -903,7 +920,7 @@ export async function lookupConsoleAccount(t: Tenant, input: {
   if (input.unclaimedGithubLogin && !lookupKeys.some(key => key.startsWith("github_login:"))) lookupKeys.push(`github_login:${input.unclaimedGithubLogin.trim().toLowerCase()}`);
   const byIdent = findConsoleAccountByIdentityKeys(t, lookupKeys, input.verifiedEmails) ?? verifiedPasswordLink(t, input);
   if (byIdent) {
-    const key = consoleOAuthKey(t, input.identityKeys);
+    const key = consoleOAuthKey(input.identityKeys);
     const proof = key ? t.ctx.storage.sql.exec<{ verified_emails: string }>("SELECT verified_emails FROM console_identity_proofs WHERE identity_key = ? AND account_id = ?", key, byIdent.id).toArray()[0] : null;
     return { ...byIdent, ...(proof ? { providerVerifiedEmails: JSON.parse(proof.verified_emails) as string[] } : {}) };
   }
@@ -960,21 +977,22 @@ export async function saveConsoleAccount(t: Tenant, input: ConsoleAccountInput) 
 export async function saveTeamSignIn(t: Tenant, input: ConsoleAccountInput) {
   ensureConsoleAccountTables(t);
   return t.ctx.storage.transactionSync(() => {
+    let current: ReturnType<typeof readConsoleAccountById> = null;
     if (input.accountId) {
-      const current = readConsoleAccountById(t, input.accountId);
+      current = readConsoleAccountById(t, input.accountId);
       if (!current) throw new ApiError(409, "account_changed", "Account changed during sign-in");
       input = { ...input, tenantId: current.tenantId };
     }
-    const account = saveConsoleAccountSync(t, input);
+    const account = saveConsoleAccountSync(t, input, current);
     if (account.created && account.tenantId) t.ctx.storage.sql.exec(
       "UPDATE console_accounts SET first_tenant_id=? WHERE id=?", account.tenantId, account.id);
     return account;
   });
 }
 
-export function saveConsoleAccountSync(t: Tenant, input: ConsoleAccountInput) {
+export function saveConsoleAccountSync(t: Tenant, input: ConsoleAccountInput, preloadedExisting?: ReturnType<typeof readConsoleAccountById>) {
   const now = Date.now();
-  let existing = input.accountId ? readConsoleAccountById(t, input.accountId) : null;
+  let existing = preloadedExisting !== undefined ? preloadedExisting : (input.accountId ? readConsoleAccountById(t, input.accountId) : null);
   if (!existing) {
     existing = findConsoleAccountByIdentityKeys(t, input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : input.identityKeys, input.verifiedEmails) ?? verifiedPasswordLink(t, input);
   }
@@ -993,7 +1011,7 @@ export function saveConsoleAccountSync(t: Tenant, input: ConsoleAccountInput) {
   }
   if (existing) {
     assertConsoleOAuthLink(t, existing, input.identityKeys, input.verifiedEmails);
-    if (input.accountId && consoleOAuthKey(t, input.identityKeys)) {
+    if (input.accountId && consoleOAuthKey(input.identityKeys)) {
       const current = findConsoleAccountByIdentityKeys(t, input.identityKeys, input.verifiedEmails) ?? verifiedPasswordLink(t, input);
       if (!current || current.id !== existing.id) {
         throw new ApiError(409, "identity_changed", "This sign-in identity changed during sign-in. Please sign in again.");
@@ -1004,7 +1022,7 @@ export function saveConsoleAccountSync(t: Tenant, input: ConsoleAccountInput) {
   const bindsImmutableGithubId = input.identityKeys.some((k) => k.startsWith("github:"));
 
   if (existing) {
-    const oauthKey = consoleOAuthKey(t, input.identityKeys);
+    const oauthKey = consoleOAuthKey(input.identityKeys);
     const stableMatch = oauthKey && t.ctx.storage.sql.exec("SELECT 1 FROM console_identities WHERE identity_key = ? AND account_id = ?", oauthKey, existing.id).toArray().length > 0;
     const skippedEmails = new Set<string>();
     const identityKeys = input.identityKeys.filter(key => {

@@ -32,7 +32,7 @@ export const inviteSelect = "SELECT i.*, a.name AS inviter_name FROM team_invite
 async function newToken(t: Tenant, id: string) {
   const token = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
   const [hash, sealed] = await Promise.all([sha256Hex(token), sealSecretBound(token, vaultKeys(t.env), id)]);
-  return { id, hash, sealed };
+  return { id, token, hash, sealed };
 }
 
 export async function inviteUrl(t: Tenant, row: InviteRow) {
@@ -40,11 +40,16 @@ export async function inviteUrl(t: Tenant, row: InviteRow) {
   return `${row.origin}/console/invite/${token}`;
 }
 
-async function inviteView(t: Tenant, row: InviteRow, admin: boolean) {
+async function inviteView(t: Tenant, row: InviteRow, admin: boolean, plainToken?: string) {
+  const url = admin
+    ? plainToken !== undefined
+      ? `${row.origin}/console/invite/${plainToken}`
+      : await inviteUrl(t, row)
+    : undefined;
   return {
     id: row.id, email: row.email, role: row.role, invitedBy: { accountId: row.invited_by, name: row.inviter_name },
     createdAt: new Date(row.created_at).toISOString(), expiresAt: new Date(row.expires_at).toISOString(),
-    emailStatus: row.email_status, status: row.status, ...(admin && { url: await inviteUrl(t, row) }),
+    emailStatus: row.email_status, status: row.status, ...(url !== undefined && { url }),
   };
 }
 
@@ -160,41 +165,104 @@ export async function createTeamInvites(t: Tenant, tenantId: string, actorId: st
     const norm = normalizeConsoleEmail(email);
     return { email, norm, token: norm ? await newToken(t, randomId("tinv", 8)) : null };
   }));
+  const validNorms = [...new Set(candidates.flatMap((c) => (c.norm ? [c.norm] : [])))];
+  const origin = `https://${host}`;
   const sql = t.ctx.storage.sql;
-  const { rows, skipped } = t.ctx.storage.transactionSync(() => {
+  const { created, skipped } = t.ctx.storage.transactionSync(() => {
     assertAdmin(t, tenantId, actorId, opts?.trustedAdmin);
     const now = Date.now();
     expireInvites(t, now, tenantId);
     let slots = inviteCapacity(t, tenantId);
     let sends = sendBudget(t, tenantId, now).remaining;
-    const rows: InviteRow[] = [];
+    const validNormsJson = validNorms.length ? JSON.stringify(validNorms) : null;
+    const memberEmails = new Set(
+      validNormsJson
+        ? sql.exec<{ email: string }>(
+            `SELECT lower(trim(a.email)) AS email FROM team_members m
+             JOIN console_accounts a ON a.id = m.account_id
+             WHERE m.tenant_id = ?1 AND m.role <> 'removed'
+               AND lower(trim(a.email)) IN (SELECT value FROM json_each(?2))`,
+            tenantId, validNormsJson,
+          ).toArray().map((r) => r.email)
+        : [],
+    );
+    const pendingEmails = new Set(
+      validNormsJson
+        ? sql.exec<{ email: string }>(
+            `SELECT email_norm AS email FROM team_invites
+             WHERE tenant_id = ?1 AND status = 'pending'
+               AND email_norm IN (SELECT value FROM json_each(?2))`,
+            tenantId, validNormsJson,
+          ).toArray().map((r) => r.email)
+        : [],
+    );
+    const configured = emailConfigured(t.env);
+    let globalRemaining = configured
+      ? Math.max(0, GLOBAL_DAILY_SENDS - sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM team_email_sends WHERE at>?", now - DAY).one().n)
+      : 0;
+    const inviterName = candidates.some((c) => c.norm && c.token)
+      ? sql.exec<{ name: string | null }>("SELECT name FROM console_accounts WHERE id = ?1", actorId).toArray()[0]?.name ?? null
+      : null;
+    const created: Array<{ row: InviteRow; token: string }> = [];
     const skipped: { email: string; reason: string }[] = [];
     for (const { email, norm, token } of candidates) {
       let reason: string | undefined;
       if (!norm || !token) reason = "invalid_email";
-      else if (sql.exec(`SELECT 1 FROM team_members m JOIN console_accounts a ON a.id=m.account_id
-        WHERE m.tenant_id=? AND m.role<>'removed' AND lower(trim(a.email))=? LIMIT 1`, tenantId, norm).toArray().length) reason = "already_member";
-      else if (sql.exec("SELECT 1 FROM team_invites WHERE tenant_id=? AND status='pending' AND email_norm=? LIMIT 1", tenantId, norm).toArray().length) reason = "already_invited";
+      else if (memberEmails.has(norm)) reason = "already_member";
+      else if (pendingEmails.has(norm)) reason = "already_invited";
       else if (slots <= 0 || sends <= 0) reason = "limit";
-      if (reason || !token) {
+      if (reason || !norm || !token) {
         skipped.push({ email, reason: reason ?? "invalid_email" });
         continue;
       }
-      const delivery = queueInviteEmail(t, tenantId, token.id, now);
+      let delivery: { status: InviteRow["email_status"]; error: string | null; next: number | null };
+      if (!configured) {
+        delivery = { status: "not_configured", error: null, next: null };
+      } else if (globalRemaining <= 0) {
+        logEvent("team_invite_email_global_cap", { tenantId, inviteId: token.id });
+        delivery = { status: "failed", error: "global_cap", next: null };
+      } else {
+        sql.exec("INSERT INTO team_email_sends(tenant_id,at) VALUES(?,?)", tenantId, now);
+        globalRemaining--;
+        delivery = { status: "sending", error: null, next: now };
+      }
+      const expiresAt = now + INVITE_TTL;
       sql.exec(`INSERT INTO team_invites(id,tenant_id,email,email_norm,role,invited_by,token_hash,token_sealed,origin,
         status,created_at,expires_at,updated_at,email_status,email_error,email_next_at,last_send_at)
         VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?)`, token.id, tenantId, email, norm, role, actorId, token.hash, token.sealed,
-        `https://${host}`, now, now + INVITE_TTL, now, delivery.status, delivery.error, delivery.next, now);
+        origin, now, expiresAt, now, delivery.status, delivery.error, delivery.next, now);
+      pendingEmails.add(norm);
       if (delivery.status === "sending") sends--;
-      rows.push(fetchInvite(t, tenantId, token.id));
+      created.push({
+        token: token.token,
+        row: {
+          id: token.id,
+          tenant_id: tenantId,
+          email,
+          email_norm: norm,
+          role,
+          invited_by: actorId,
+          inviter_name: inviterName,
+          created_at: now,
+          expires_at: expiresAt,
+          origin,
+          token_hash: token.hash,
+          token_sealed: token.sealed,
+          accepted_by: null,
+          status: "pending",
+          email_status: delivery.status,
+          email_attempts: 0,
+          last_send_at: now,
+        },
+      });
       slots--;
     }
-    if (rows.length) scheduleInviteJob(t);
-    return { rows, skipped };
+    if (created.length) scheduleInviteJob(t);
+    return { created, skipped };
   });
   await t.alarmJobs.rearm();
-  for (const row of rows) recordCamelRunAnalytics(t.env, { event: "team_invite_created", tenantId, agentId: actorId, runId: row.id });
-  return { invites: await Promise.all(rows.map(row => inviteView(t, row, true))), skipped };
+  for (const { row } of created) recordCamelRunAnalytics(t.env, { event: "team_invite_created", tenantId, agentId: actorId, runId: row.id });
+  return { invites: await Promise.all(created.map(({ row, token }) => inviteView(t, row, true, token))), skipped };
 }
 
 function assertUnused(status: InviteRow["status"]) {
@@ -230,7 +298,7 @@ export async function resendTeamInvite(t: Tenant, tenantId: string, actorId: str
   });
   if (result.retryAfter !== undefined) return { retryAfter: result.retryAfter };
   await t.alarmJobs.rearm();
-  return { invite: await inviteView(t, result.row, true) };
+  return { invite: await inviteView(t, result.row, true, token.token) };
 }
 
 const stopSending = "email_next_at=NULL, email_status=CASE WHEN email_status='sending' THEN 'failed' ELSE email_status END";

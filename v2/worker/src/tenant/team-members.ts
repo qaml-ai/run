@@ -71,7 +71,7 @@ function queueRevision(t: Tenant, row: TeamRevision, now: number): TeamRevision 
 }
 
 /** Called inside the directory transaction, including the transaction that consumes an invite. */
-export function changeMembershipSync(t: Tenant, change: MembershipChange): TeamRevision {
+function changeMembershipCoreSync(t: Tenant, change: MembershipChange): { revision: TeamRevision; removed: boolean } {
   const { tenantId, accountId } = change;
   const sql = t.ctx.storage.sql;
   backfill(t, "tenant", tenantId);
@@ -81,10 +81,11 @@ export function changeMembershipSync(t: Tenant, change: MembershipChange): TeamR
   const purge = change.action === "remove" && change.revokeKeys === true;
   const revokeKeysRev = purge ? rev : previous?.revokeKeysRev;
   const role = change.action === "remove" ? "removed" : change.role;
+  const removed = change.action === "remove" && previous?.role !== "removed";
   let legacyGrantCutoff = previous?.legacyGrantCutoff ?? null;
   let removedGrantCutoff = previous?.removedGrantCutoff ?? null;
   if (change.action === "add") {
-    if (previous && previous.role !== "removed") return queueRevision(t, previous, now);
+    if (previous && previous.role !== "removed") return { revision: queueRevision(t, previous, now), removed: false };
     if (!sql.exec("SELECT 1 FROM console_accounts WHERE id = ?", accountId).toArray().length) {
       throw apiError("account_not_found", "Console account not found");
     }
@@ -101,7 +102,7 @@ export function changeMembershipSync(t: Tenant, change: MembershipChange): TeamR
     if (!previous || (previous.role === "removed" && change.action !== "remove")) {
       throw apiError("team_member_not_found", "Team member not found");
     }
-    if (previous.role === role && (!purge || previous.revokeKeysRev === previous.rev)) return queueRevision(t, previous, now);
+    if (previous.role === role && (!purge || previous.revokeKeysRev === previous.rev)) return { revision: queueRevision(t, previous, now), removed: false };
     if (previous.role === "admin" && !sql.exec(
       "SELECT 1 FROM team_members WHERE tenant_id = ? AND role = 'admin' AND account_id <> ? LIMIT 1",
       tenantId, accountId).toArray().length) {
@@ -122,16 +123,23 @@ export function changeMembershipSync(t: Tenant, change: MembershipChange): TeamR
       sql.exec("UPDATE console_accounts SET last_team_id=NULL WHERE id=? AND last_team_id=?", accountId, tenantId);
     }
   }
-  return queueRevision(t, { tenantId, accountId, role, rev, revokeKeysRev, removedGrantCutoff, legacyGrantCutoff }, now);
+  return {
+    revision: queueRevision(t, { tenantId, accountId, role, rev, revokeKeysRev, removedGrantCutoff, legacyGrantCutoff }, now),
+    removed,
+  };
+}
+
+/** Called inside the directory transaction, including the transaction that consumes an invite. */
+export function changeMembershipSync(t: Tenant, change: MembershipChange): TeamRevision {
+  return changeMembershipCoreSync(t, change).revision;
 }
 
 export async function changeMembership(t: Tenant, input: MembershipChange) {
   ensureConsoleAccountTables(t);
-  const removing = input.action === "remove" && getMembership(t, input.tenantId, input.accountId)?.role !== "removed";
-  const row = t.ctx.storage.transactionSync(() => changeMembershipSync(t, input));
-  if (removing) recordCamelRunAnalytics(t.env, { event: "team_member_removed", tenantId: input.tenantId, agentId: input.accountId });
+  const { revision, removed } = t.ctx.storage.transactionSync(() => changeMembershipCoreSync(t, input));
+  if (removed) recordCamelRunAnalytics(t.env, { event: "team_member_removed", tenantId: input.tenantId, agentId: input.accountId });
   await t.alarmJobs.rearm();
-  return row;
+  return revision;
 }
 
 export function ackTeamSync(t: Tenant, tenantId: string, accountId: string, rev: number) {
@@ -207,10 +215,28 @@ export function commitPersonalTeam(t: Tenant, accountId: string, tenantId: strin
 }
 
 export function listAccountTeams(t: Tenant, accountId: string) {
-  return listMemberships(t, accountId).map(({ tenantId: id, role }) => {
-    backfill(t, "tenant", id);
-    const { memberCount } = t.ctx.storage.sql.exec<{ memberCount: number }>(
-      "SELECT COUNT(*) AS memberCount FROM team_members WHERE tenant_id=? AND role<>'removed'", id).one();
-    return { id, role, memberCount };
-  });
+  const memberships = listMemberships(t, accountId);
+  if (memberships.length === 0) return [];
+  const tenantIdsJson = JSON.stringify(memberships.map((m) => m.tenantId));
+  const sql = t.ctx.storage.sql;
+  sql.exec(
+    `INSERT OR IGNORE INTO team_members (tenant_id, account_id, role, rev, joined_at)
+       SELECT tenant_id, id, 'admin', 1, created_at FROM console_accounts
+       WHERE tenant_id <> '' AND tenant_id IN (SELECT value FROM json_each(?1))`,
+    tenantIdsJson,
+  );
+  const counts = new Map(
+    sql.exec<{ tenantId: string; memberCount: number }>(
+      `SELECT tenant_id AS tenantId, COUNT(*) AS memberCount
+         FROM team_members
+         WHERE tenant_id IN (SELECT value FROM json_each(?1)) AND role <> 'removed'
+         GROUP BY tenant_id`,
+      tenantIdsJson,
+    ).toArray().map((r) => [r.tenantId, r.memberCount]),
+  );
+  return memberships.map(({ tenantId: id, role }) => ({
+    id,
+    role,
+    memberCount: counts.get(id) ?? 0,
+  }));
 }
