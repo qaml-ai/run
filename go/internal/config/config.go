@@ -80,6 +80,7 @@ type Config struct {
 	ContainerSharedWorkspace     bool   // required true when CAMELRUN_CONTAINER_HOST is non-unix
 	ContainerPullPolicy          string // "if-not-present" (default) | "always" | "never"
 	WorkflowSleepParkThresholdMs int64
+	CodemodePoolSize             int
 	CodemodeMaxMemoryMB          int
 	CodemodeTimeoutMs            int64
 	BuilderCutoverTenantID       string
@@ -197,6 +198,7 @@ func LoadFromEnv() Config {
 		ContainerSharedWorkspace:     parseEnvBool("CAMELRUN_CONTAINER_SHARED_WORKSPACE", false, &parseErrs),
 		ContainerPullPolicy:          strings.ToLower(envStr("CAMELRUN_CONTAINER_PULL_POLICY", "if-not-present")),
 		WorkflowSleepParkThresholdMs: int64(parseEnvInt("CAMELRUN_WF_SLEEP_PARK_MS", 2000, &parseErrs)),
+		CodemodePoolSize:             parseCodemodePoolSize(&parseErrs),
 		CodemodeMaxMemoryMB:          parseEnvInt("CAMELRUN_CODEMODE_MAX_MEMORY_MB", 32, &parseErrs),
 		CodemodeTimeoutMs:            int64(parseEnvInt("CAMELRUN_CODEMODE_TIMEOUT_MS", 30000, &parseErrs)),
 		BuilderCutoverTenantID:       os.Getenv("BUILDER_CUTOVER_CREDIT_TENANT_ID"),
@@ -317,6 +319,9 @@ func (c Config) Validate() error {
 	if math.IsNaN(c.AutoCompactRatio) || math.IsInf(c.AutoCompactRatio, 0) || c.AutoCompactRatio < 0 || c.AutoCompactRatio > 1 {
 		return fmt.Errorf("CAMELRUN_AUTO_COMPACT_RATIO (%v) must be in (0, 1]", c.AutoCompactRatio)
 	}
+	if c.CodemodePoolSize < 0 || c.CodemodePoolSize > 64 {
+		return fmt.Errorf("CAMELRUN_CODEMODE_POOL_SIZE must be in [0, 64]")
+	}
 	if c.CodemodeMaxMemoryMB < 0 || (c.CodemodeMaxMemoryMB > 0 && (c.CodemodeMaxMemoryMB < 4 || c.CodemodeMaxMemoryMB > 2048)) {
 		return fmt.Errorf("CAMELRUN_CODEMODE_MAX_MEMORY_MB (%d) must be in [4, 2048]", c.CodemodeMaxMemoryMB)
 	}
@@ -367,6 +372,14 @@ func envStr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func parseCodemodePoolSize(errs *[]string) int {
+	const key = "CAMELRUN_CODEMODE_POOL_SIZE"
+	if strings.TrimSpace(os.Getenv(key)) == "0" {
+		return 0
+	}
+	return parseEnvInt(key, 2, errs)
 }
 
 func parseEnvInt(key string, fallback int, errs *[]string) int {

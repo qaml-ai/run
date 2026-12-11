@@ -82,7 +82,7 @@ var (
 	sharedWasmCache     wazero.CompilationCache
 
 	hostPoolMu sync.Mutex
-	hostPool   = make(map[uint32]*compiledWasmHost)
+	hostPool   = make(map[uint32]*hostEntry)
 )
 
 func getWasmCache() wazero.CompilationCache {
@@ -92,7 +92,13 @@ func getWasmCache() wazero.CompilationCache {
 	return sharedWasmCache
 }
 
-func getCompiledHost(maxMemoryMB int) (*compiledWasmHost, error) {
+type hostEntry struct {
+	ready chan struct{}
+	host  *compiledWasmHost
+	err   error
+}
+
+func getCompiledHost(ctx context.Context, maxMemoryMB int) (*compiledWasmHost, error) {
 	if maxMemoryMB <= 0 {
 		maxMemoryMB = DefaultCodemodeMaxMemoryMB
 	}
@@ -102,12 +108,31 @@ func getCompiledHost(maxMemoryMB int) (*compiledWasmHost, error) {
 	}
 
 	hostPoolMu.Lock()
-	defer hostPoolMu.Unlock()
-
-	if h, ok := hostPool[pages]; ok {
-		return h, nil
+	entry := hostPool[pages]
+	if entry == nil {
+		entry = &hostEntry{ready: make(chan struct{})}
+		hostPool[pages] = entry
+		// Compilation is shared. A cancelled caller can leave immediately.
+		go func() {
+			entry.host, entry.err = compileHost(pages)
+			if entry.err != nil {
+				hostPoolMu.Lock()
+				delete(hostPool, pages)
+				hostPoolMu.Unlock()
+			}
+			close(entry.ready)
+		}()
 	}
+	hostPoolMu.Unlock()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-entry.ready:
+		return entry.host, entry.err
+	}
+}
 
+func compileHost(pages uint32) (*compiledWasmHost, error) {
 	bg := context.Background()
 	rcfg := wazero.NewRuntimeConfig().
 		WithCompilationCache(getWasmCache()).
@@ -126,9 +151,7 @@ func getCompiledHost(maxMemoryMB int) (*compiledWasmHost, error) {
 		return nil, fmt.Errorf("compile quickjs wasm: %w", err)
 	}
 
-	h := &compiledWasmHost{rt: rt, compiled: compiled}
-	hostPool[pages] = h
-	return h, nil
+	return &compiledWasmHost{rt: rt, compiled: compiled}, nil
 }
 
 type qjsHostCall struct {
@@ -173,6 +196,7 @@ type qjsVM struct {
 	scratchPtr uint32
 	jsMemLim   uint32
 
+	factory   uint64
 	bridgeVal uint64
 	fnStart   uint64
 	fnDeliver uint64
@@ -194,7 +218,7 @@ func newQJSVM(ctx context.Context, maxMemoryMB int, jsBudget time.Duration) (*qj
 		jsBudget = time.Duration(DefaultCodemodeTimeoutMs) * time.Millisecond
 	}
 
-	host, err := getCompiledHost(maxMemoryMB)
+	host, err := getCompiledHost(ctx, maxMemoryMB)
 	if err != nil {
 		return nil, err
 	}
@@ -332,6 +356,14 @@ func newQJSVM(ctx context.Context, maxMemoryMB int, jsBudget time.Duration) (*qj
 
 	cleanupOnErr = false
 	return vm, nil
+}
+
+func (vm *qjsVM) loadFactory(ctx context.Context) error {
+	var err error
+	// Evaluate only the factory expression. Date and random are initialized
+	// inside the factory after checkout, with this attempt's journaled inputs.
+	vm.factory, err = vm.evalJS(ctx, workflowHarnessJS, "harness.js", jsEvalTypeGlobal)
+	return err
 }
 
 func (v *qjsVM) Close() {
@@ -615,12 +647,13 @@ func (v *qjsVM) drainTurn(ctx context.Context) (qjsTurnResult, error) {
 
 func (v *qjsVM) startWorkflow(parentCtx context.Context, code string, virtualNowMs int64, seed uint32) (qjsTurnResult, error) {
 	var out qjsTurnResult
-	err := v.runTimed(parentCtx, func(callCtx context.Context) error {
-		makeBridgeFn, err := v.evalJS(callCtx, workflowHarnessJS, "harness.js", jsEvalTypeGlobal)
-		if err != nil {
-			return err
+	if v.factory == 0 {
+		if err := v.loadFactory(parentCtx); err != nil {
+			return out, err
 		}
-		defer v.freeJSValue(callCtx, makeBridgeFn)
+	}
+	err := v.runTimed(parentCtx, func(callCtx context.Context) error {
+		defer v.freeJSValue(callCtx, v.factory)
 
 		initBytes, err := json.Marshal(struct {
 			Now   int64             `json:"now"`
@@ -640,7 +673,7 @@ func (v *qjsVM) startWorkflow(parentCtx context.Context, code string, virtualNow
 		}
 		defer v.freeJSValue(callCtx, initStr)
 
-		v.bridgeVal, err = v.callJS(callCtx, makeBridgeFn, jsValUndefined, initStr)
+		v.bridgeVal, err = v.callJS(callCtx, v.factory, jsValUndefined, initStr)
 		if err != nil {
 			return err
 		}
@@ -731,14 +764,20 @@ func (v *qjsVM) deliver(parentCtx context.Context, nowMs int64, callID int64, ok
 }
 
 func validateWorkflowSyntax(wrappedCode string) error {
-	return validateWorkflowSyntaxCtx(context.Background(), wrappedCode)
+	return (&Engine{}).validateWorkflowSyntaxCtx(context.Background(), wrappedCode)
 }
 
-func validateWorkflowSyntaxCtx(ctx context.Context, wrappedCode string) error {
+func (e *Engine) validateWorkflowSyntaxCtx(ctx context.Context, wrappedCode string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	vm, err := newQJSVM(ctx, DefaultCodemodeMaxMemoryMB, 2*time.Second)
+	// A cold syntax check needs no harness. Prefer to leave the last
+	// warm factory for execution, where it saves more work.
+	p := e.pool
+	if p != nil && len(p.ready) < 2 {
+		p = nil
+	}
+	vm, err := p.take(ctx, e.codemodeMaxMemoryMB(), 2*time.Second)
 	if err != nil {
 		return err
 	}

@@ -81,10 +81,10 @@ var SupportedMethods = []string{
 
 // Validate compiles and lints a workflow script and its start options without executing anything.
 func Validate(opts ValidateOptions) ValidateResult {
-	return validateWithContext(context.Background(), opts)
+	return (&Engine{}).Validate(context.Background(), opts)
 }
 
-func validateWithContext(ctx context.Context, opts ValidateOptions) ValidateResult {
+func (e *Engine) Validate(ctx context.Context, opts ValidateOptions) ValidateResult {
 	var errs []Issue
 	var warns []Issue
 
@@ -103,7 +103,7 @@ func validateWithContext(ctx context.Context, opts ValidateOptions) ValidateResu
 		})
 	} else {
 		wrapped := "(async function(wf, camelrun) {\n" + code + "\n})"
-		if err := validateWorkflowSyntaxCtx(ctx, wrapped); err != nil {
+		if err := e.validateWorkflowSyntaxCtx(ctx, wrapped); err != nil {
 			errs = append(errs, Issue{
 				Code:    "syntax_error",
 				Message: err.Error(),

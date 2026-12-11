@@ -168,7 +168,7 @@ func (s *Server) handleValidateWorkflow(w http.ResponseWriter, r *http.Request) 
 		apierr.WriteJSON(w, err)
 		return
 	}
-	res := workflow.Validate(body)
+	res := s.Workflows.Validate(r.Context(), body)
 	if workflowBudgetRequired(authCtx) && (body.BudgetUSD == nil || *body.BudgetUSD <= 0) {
 		res.Valid = false
 		res.Errors = append(res.Errors, workflow.Issue{

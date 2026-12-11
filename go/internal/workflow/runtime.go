@@ -64,6 +64,7 @@ type Engine struct {
 	Cfg                  config.Config
 	SleepParkThresholdMs int64
 
+	pool      *vmPool
 	wakeMu    sync.Mutex
 	active    map[string]struct{} // agentID:workflowID currently executing in memory
 	attemptWg sync.WaitGroup
@@ -105,9 +106,7 @@ func NewEngine(
 		SleepParkThresholdMs: thresh,
 		active:               make(map[string]struct{}),
 	}
-	go func(maxMem int) {
-		_, _ = getCompiledHost(maxMem)
-	}(eng.codemodeMaxMemoryMB())
+	eng.pool = newVMPool(eng.codemodeMaxMemoryMB(), cfg.CodemodePoolSize)
 	return eng
 }
 
@@ -157,7 +156,7 @@ func (e *Engine) RunSyncOrPark(ctx context.Context, ag *model.AgentConfig, code 
 
 // StartWorkflow creates and runs (or parks) a durable workflow on ag.
 func (e *Engine) StartWorkflow(ctx context.Context, ag *model.AgentConfig, opts StartOptions) (*model.WorkflowRecord, error) {
-	val := validateWithContext(ctx, ValidateOptions{
+	val := e.Validate(ctx, ValidateOptions{
 		Code:           opts.Code,
 		Name:           opts.Name,
 		Description:    opts.Description,
@@ -574,7 +573,7 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 		outerError     string
 	)
 
-	vm, vmErr := newQJSVM(ctx, e.codemodeMaxMemoryMB(), e.codemodeTimeout())
+	vm, vmErr := e.pool.take(ctx, e.codemodeMaxMemoryMB(), e.codemodeTimeout())
 	if vmErr != nil {
 		if ctx.Err() != nil {
 			return

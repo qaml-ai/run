@@ -37,6 +37,7 @@ func makeMemWorkflowEngine(t testing.TB, maxMemMB int, timeoutMs, sleepThreshMs 
 		AllowMockModels:              true,
 		DefaultModel:                 "openrouter/openai/gpt-6-luna",
 		WorkflowSleepParkThresholdMs: sleepThreshMs,
+		CodemodePoolSize:             2,
 		CodemodeMaxMemoryMB:          maxMemMB,
 		CodemodeTimeoutMs:            timeoutMs,
 		AllowDevFakeSandbox:          true,
@@ -49,6 +50,7 @@ func makeMemWorkflowEngine(t testing.TB, maxMemMB int, timeoutMs, sleepThreshMs 
 	broker := events.NewBroker()
 	runEng := &engine.Engine{Store: st, LLM: &fixedLLM{costPerTurn: 0.001}, Tools: tools, Broker: broker, Cfg: cfg}
 	wfEng := workflow.NewEngine(st, runEng, nil, tools, sb, nil, nil, nil, broker, cfg)
+	t.Cleanup(wfEng.Close)
 	tools.Workflows = wfEng
 
 	ctx := context.Background()

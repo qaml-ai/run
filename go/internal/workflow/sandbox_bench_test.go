@@ -37,3 +37,37 @@ func BenchmarkQuickJSVMInstantiateAndRun(b *testing.B) {
 		}
 	}
 }
+
+// Exclude replacement work from the timed interval. Use the end-to-end
+// benchmark for sustained demand including misses and background refill.
+func BenchmarkQuickJSPoolHitAndRun(b *testing.B) {
+	ctx := context.Background()
+	p := newVMPool(32, 1)
+	defer (&Engine{pool: p}).Close()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		waitReady(b, p)
+		b.StartTimer()
+		vm, err := p.take(ctx, 32, 5*time.Second)
+		if err != nil {
+			b.Fatal(err)
+		}
+		turn, err := vm.startWorkflow(ctx, `return 1 + 2;`, 1000, 1)
+		vm.Close()
+		if err != nil || turn.State != "fulfilled" {
+			b.Fatal(turn, err)
+		}
+	}
+	b.StopTimer()
+}
+
+func waitReady(t testing.TB, p *vmPool) {
+	deadline := time.Now().Add(20 * time.Second)
+	for len(p.ready) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("pool did not fill")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}

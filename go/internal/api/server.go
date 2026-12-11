@@ -148,6 +148,9 @@ func (s *Server) Shutdown() {
 		s.WSHub.CloseAll()
 	}
 	s.wsWg.Wait()
+	if s.Workflows != nil {
+		s.Workflows.Close()
+	}
 }
 
 func (s *Server) checkModelBillingAdmission(ctx context.Context, tenantID string, keyScope *string, rawModel string) error {

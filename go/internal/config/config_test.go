@@ -47,6 +47,7 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		"CAMELRUN_HEAD_MAX_STEPS",
 		"CAMELRUN_HEAD_MAX_RUN_SUMMARIES",
 		"CAMELRUN_HEAD_MAX_IDEMP_KEYS",
+		"CAMELRUN_CODEMODE_POOL_SIZE",
 		"CAMELRUN_CODEMODE_MAX_MEMORY_MB",
 		"CAMELRUN_CODEMODE_TIMEOUT_MS",
 	} {
@@ -54,6 +55,13 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	}
 
 	cfg := LoadFromEnv()
+	if cfg.CodemodePoolSize != 2 {
+		t.Fatal(cfg.CodemodePoolSize)
+	}
+	t.Setenv("CAMELRUN_CODEMODE_POOL_SIZE", "0")
+	if LoadFromEnv().CodemodePoolSize != 0 {
+		t.Fatal("cannot disable")
+	}
 	if cfg.AllowDevVault {
 		t.Fatal("expected AllowDevVault to default to false")
 	}
