@@ -19,6 +19,21 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		"CAMELRUN_WORKER_POLL_MAX_INTERVAL",
 		"CAMELRUN_WORKER_ENABLED",
 		"CAMELRUN_JOURNAL_BATCH_EVENTS",
+		"CAMELRUN_MEMORY_LIMIT",
+		"CAMELRUN_MAX_REQUEST_BODY_BYTES",
+		"CAMELRUN_BLOB_SPILL_BYTES",
+		"CAMELRUN_TOOL_OUTPUT_MAX_BYTES",
+		"CAMELRUN_ACTIVE_IMAGE_WINDOW",
+		"CAMELRUN_MAX_REHYDRATE_BYTES",
+		"CAMELRUN_AUTO_COMPACT_ENABLED",
+		"CAMELRUN_AUTO_COMPACT_RATIO",
+		"CAMELRUN_AUTO_COMPACT_TOKENS",
+		"CAMELRUN_AUTO_COMPACT_BYTES",
+		"CAMELRUN_HEAD_MAX_SEGMENTS",
+		"CAMELRUN_HEAD_MAX_EVENT_SEGMENTS",
+		"CAMELRUN_HEAD_MAX_STEPS",
+		"CAMELRUN_HEAD_MAX_RUN_SUMMARIES",
+		"CAMELRUN_HEAD_MAX_IDEMP_KEYS",
 	} {
 		t.Setenv(k, "")
 	}
@@ -38,6 +53,13 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	}
 	if cfg.WorkerPollInterval != 100*time.Millisecond || cfg.WorkerPollMaxInterval != 3*time.Second {
 		t.Fatalf("unexpected default poll intervals: %v / %v", cfg.WorkerPollInterval, cfg.WorkerPollMaxInterval)
+	}
+	if cfg.MemoryLimitBytes != 0 || cfg.MaxRequestBodyBytes != 8<<20 || cfg.BlobSpillBytes != 32*1024 ||
+		cfg.ToolOutputMaxBytes != 1<<20 || cfg.ActiveImageWindow != 4 || cfg.MaxRehydrateBytes != 2<<20 ||
+		cfg.AutoCompactDisabled || cfg.AutoCompactRatio != 0.80 ||
+		cfg.HeadMaxSegments != 32 || cfg.HeadMaxEventSegments != 32 ||
+		cfg.HeadMaxSteps != 200 || cfg.HeadMaxRunSummaries != 200 || cfg.HeadMaxIdempKeys != 256 {
+		t.Fatalf("unexpected bounded-memory defaults: %+v", cfg)
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("default config should validate cleanly, got %v", err)
@@ -102,6 +124,11 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		"CAMELRUN_WORKER_POLL_MAX_INTERVAL": "not-a-duration",
 		"CAMELRUN_WORKER_POLL_INTERVAL":     "-5s",
 		"CAMELRUN_JOURNAL_BATCH_EVENTS":     "xyz",
+		"CAMELRUN_MEMORY_LIMIT":             "bad-size",
+		"CAMELRUN_MAX_REQUEST_BODY_BYTES":   "0",
+		"CAMELRUN_AUTO_COMPACT_RATIO":       "1.5",
+		"CAMELRUN_AUTO_COMPACT_ENABLED":     "notabool",
+		"CAMELRUN_HEAD_MAX_STEPS":           "-1",
 	} {
 		t.Setenv(envKey, badVal)
 		c := LoadFromEnv()
@@ -109,5 +136,23 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 			t.Fatalf("expected malformed %s=%q to fail Validate()", envKey, badVal)
 		}
 		t.Setenv(envKey, "")
+	}
+
+	// Valid byte-size suffixes and memory settings load cleanly.
+	t.Setenv("CAMELRUN_MEMORY_LIMIT", "512MiB")
+	t.Setenv("CAMELRUN_MAX_REQUEST_BODY_BYTES", "16M")
+	t.Setenv("CAMELRUN_BLOB_SPILL_BYTES", "64KB")
+	t.Setenv("CAMELRUN_TOOL_OUTPUT_MAX_BYTES", "2MiB")
+	t.Setenv("CAMELRUN_AUTO_COMPACT_RATIO", "0.75")
+	t.Setenv("CAMELRUN_AUTO_COMPACT_TOKENS", "50000")
+	t.Setenv("CAMELRUN_HEAD_MAX_RUN_SUMMARIES", "150")
+	cValid := LoadFromEnv()
+	if err := cValid.Validate(); err != nil {
+		t.Fatalf("valid memory overrides failed Validate(): %v", err)
+	}
+	if cValid.MemoryLimitBytes != 512<<20 || cValid.MaxRequestBodyBytes != 16<<20 ||
+		cValid.BlobSpillBytes != 64_000 || cValid.ToolOutputMaxBytes != 2<<20 ||
+		cValid.AutoCompactRatio != 0.75 || cValid.AutoCompactMaxTokens != 50000 || cValid.HeadMaxRunSummaries != 150 {
+		t.Fatalf("unexpected parsed memory config: %+v", cValid)
 	}
 }

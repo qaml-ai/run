@@ -3,6 +3,7 @@ package s3store
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -10,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/qaml-ai/run/go/internal/apierr"
+	"github.com/qaml-ai/run/go/internal/crypto"
 	"github.com/qaml-ai/run/go/internal/model"
 	"github.com/qaml-ai/run/go/internal/store"
 )
@@ -532,10 +534,55 @@ type journalManifestDoc struct {
 	Segments []journalSegmentRef `json:"segments"`
 }
 
-func (s *Store) loadAllAgentEntries(ctx context.Context, h *agentHead) ([]model.AgentEntry, error) {
+func (s *Store) rollJournalSegments(ctx context.Context, agentID string, epoch int64, h *agentHead) error {
+	if len(h.Segments) == 0 {
+		return nil
+	}
+	rollN := 0
+	if h.ActiveFromSeq > 0 {
+		for rollN < len(h.Segments) && h.Segments[rollN].LastSeq < h.ActiveFromSeq {
+			rollN++
+		}
+	}
+	maxSegs := s.maxHeadSegments()
+	if len(h.Segments)-rollN > maxSegs {
+		keepTarget := max(1, maxSegs/2)
+		excess := len(h.Segments) - keepTarget
+		if excess > rollN {
+			rollN = excess
+		}
+	}
+	if rollN <= 0 {
+		return nil
+	}
+	toArchive := append([]journalSegmentRef(nil), h.Segments[:rollN]...)
+	manKey := fmt.Sprintf("agents/%s/journal/e%010d/manifest_%010d_%010d_%s.json",
+		agentID, epoch, toArchive[0].FirstSeq, toArchive[len(toArchive)-1].LastSeq, crypto.RandomID("jm", 3))
+	man := journalManifestDoc{
+		PrevKey:  h.JournalArchiveKey,
+		FirstSeq: toArchive[0].FirstSeq,
+		LastSeq:  toArchive[len(toArchive)-1].LastSeq,
+		Segments: toArchive,
+	}
+	manBytes, err := json.Marshal(man)
+	if err != nil {
+		return err
+	}
+	if _, err := s.blobs.PutIfNotExists(ctx, manKey, manBytes, "application/json"); err != nil && !errors.Is(err, store.ErrPreconditionFailed) {
+		return err
+	}
+	h.JournalArchiveKey = manKey
+	if man.LastSeq > h.JournalArchiveLastSeq {
+		h.JournalArchiveLastSeq = man.LastSeq
+	}
+	h.Segments = append([]journalSegmentRef(nil), h.Segments[rollN:]...)
+	return nil
+}
+
+func (s *Store) loadAgentEntriesSince(ctx context.Context, h *agentHead, sinceSeq int64) ([]model.AgentEntry, error) {
 	var allRefs []journalSegmentRef
 	archKey := h.JournalArchiveKey
-	if archKey != "" {
+	if archKey != "" && (sinceSeq <= 0 || h.JournalArchiveLastSeq == 0 || h.JournalArchiveLastSeq >= sinceSeq) {
 		var chained [][]journalSegmentRef
 		visited := map[string]bool{}
 		for archKey != "" && !visited[archKey] {
@@ -544,22 +591,60 @@ func (s *Store) loadAllAgentEntries(ctx context.Context, h *agentHead) ([]model.
 			if err != nil {
 				return nil, fmt.Errorf("load journal archive %s: %w", archKey, err)
 			}
-			chained = append(chained, m.Segments)
+			if sinceSeq > 0 && m.LastSeq > 0 && m.LastSeq < sinceSeq {
+				break
+			}
+			var matched []journalSegmentRef
+			for _, seg := range m.Segments {
+				if sinceSeq > 0 && seg.LastSeq > 0 && seg.LastSeq < sinceSeq {
+					continue
+				}
+				matched = append(matched, seg)
+			}
+			if len(matched) > 0 {
+				chained = append(chained, matched)
+			}
+			if sinceSeq > 0 && m.FirstSeq >= sinceSeq {
+				archKey = m.PrevKey
+				continue
+			}
+			if sinceSeq > 0 && m.FirstSeq < sinceSeq {
+				break
+			}
 			archKey = m.PrevKey
 		}
 		for i := len(chained) - 1; i >= 0; i-- {
 			allRefs = append(allRefs, chained[i]...)
 		}
 	}
-	allRefs = append(allRefs, h.Segments...)
+	for _, seg := range h.Segments {
+		if sinceSeq > 0 && seg.LastSeq > 0 && seg.LastSeq < sinceSeq {
+			continue
+		}
+		allRefs = append(allRefs, seg)
+	}
 
-	out := make([]model.AgentEntry, 0, h.EntrySeq)
+	capHint := 0
+	for _, seg := range allRefs {
+		if seg.Count > 0 {
+			capHint += seg.Count
+		}
+	}
+	out := make([]model.AgentEntry, 0, capHint)
 	for _, seg := range allRefs {
 		entries, _, err := getJSON[[]model.AgentEntry](ctx, s.blobs, seg.Key)
 		if err != nil {
 			return nil, fmt.Errorf("load journal segment %s: %w", seg.Key, err)
 		}
-		out = append(out, entries...)
+		if sinceSeq > 0 && seg.FirstSeq < sinceSeq {
+			for _, e := range entries {
+				if e.Seq >= sinceSeq {
+					out = append(out, e)
+				}
+			}
+		} else {
+			out = append(out, entries...)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
 	return out, nil
@@ -578,7 +663,7 @@ func (s *Store) GetHistory(ctx context.Context, agentID string, opts store.Histo
 		return nil, err
 	}
 
-	all, err := s.loadAllAgentEntries(ctx, &h)
+	all, err := s.loadAgentEntriesSince(ctx, &h, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -696,6 +781,9 @@ func (s *Store) ImportHistory(ctx context.Context, agentID string, messages []mo
 			})
 		}
 		if len(newEntries) > 0 {
+			if compaction != nil {
+				doc.ActiveFromSeq = seq
+			}
 			segKey := fmt.Sprintf("agents/%s/journal/seg_%010d_%010d_imp.json", agentID, firstSeq, seq)
 			if _, pErr := putJSON(ctx, s.blobs, segKey, newEntries); pErr != nil {
 				return pErr
@@ -709,12 +797,15 @@ func (s *Store) ImportHistory(ctx context.Context, agentID string, messages []mo
 			})
 			doc.EntrySeq = seq
 		}
+		if rErr := s.rollJournalSegments(ctx, agentID, doc.FenceEpoch, doc); rErr != nil {
+			return rErr
+		}
 		return nil
 	})
 	if err != nil {
 		return 0, false, 0, err
 	}
-	all, _ := s.loadAllAgentEntries(ctx, &h)
+	all, _ := s.loadAgentEntriesSince(ctx, &h, 0)
 	for _, e := range all {
 		if e.Kind == model.EntryUser || e.Kind == model.EntryAssistant || e.Kind == model.EntryToolResult || e.Kind == model.EntrySystem {
 			total++
@@ -744,7 +835,7 @@ func (s *Store) ForkAgent(ctx context.Context, p store.ForkAgentParams) (*model.
 			return nil, apierr.New("fork_point_running", "Cannot fork while a run is active without specifying atSeq")
 		}
 	}
-	entries, err := s.loadAllAgentEntries(ctx, &srcHead)
+	entries, err := s.loadAgentEntriesSince(ctx, &srcHead, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -812,6 +903,7 @@ func (s *Store) ForkAgent(ctx context.Context, p store.ForkAgentParams) (*model.
 	}
 
 	var forkedEntries []model.AgentEntry
+	var activeFromSeq int64
 	for _, e := range entries {
 		if e.Seq > cutoffSeq {
 			break
@@ -819,14 +911,20 @@ func (s *Store) ForkAgent(ctx context.Context, p store.ForkAgentParams) (*model.
 		cp := e
 		cp.AgentID = dst.ID
 		cp.RunID = nil
+		if cp.Kind == model.EntryCompaction {
+			activeFromSeq = cp.Seq
+		} else if cp.Kind == model.EntryReset {
+			activeFromSeq = cp.Seq + 1
+		}
 		forkedEntries = append(forkedEntries, cp)
 	}
 
 	dstHead := agentHead{
-		AgentID:   dst.ID,
-		TenantID:  dst.TenantID,
-		EntrySeq:  cutoffSeq,
-		UpdatedAt: p.Now,
+		AgentID:       dst.ID,
+		TenantID:      dst.TenantID,
+		EntrySeq:      cutoffSeq,
+		ActiveFromSeq: activeFromSeq,
+		UpdatedAt:     p.Now,
 	}
 	if len(forkedEntries) > 0 {
 		segKey := fmt.Sprintf("agents/%s/journal/seg_%010d_%010d_fork.json", dst.ID, forkedEntries[0].Seq, cutoffSeq)

@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/qaml-ai/run/go/internal/crypto"
 	"github.com/qaml-ai/run/go/internal/llm"
 	"github.com/qaml-ai/run/go/internal/model"
+	"github.com/qaml-ai/run/go/internal/netguard"
 	"github.com/qaml-ai/run/go/internal/store"
 )
 
@@ -20,7 +22,7 @@ func (s *Server) handleCreateTenantPublic(w http.ResponseWriter, r *http.Request
 		Name        string `json:"name"`
 		BillingMode string `json:"billingMode"`
 	}
-	if err := readOptionalJSON(r, &body); err != nil {
+	if err := s.readOptionalJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -81,7 +83,7 @@ func (s *Server) handleCreateTenantAdmin(w http.ResponseWriter, r *http.Request)
 		ConcurrencyLimit  int      `json:"concurrencyLimit"`
 		RateLimitRPM      int      `json:"rateLimitRpm"`
 	}
-	if err := readOptionalJSON(r, &body); err != nil {
+	if err := s.readOptionalJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -220,7 +222,7 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var raw map[string]json.RawMessage
-	if err := readJSON(r, &raw); err != nil {
+	if err := s.readJSON(r, &raw); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -288,7 +290,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		Name   string   `json:"name"`
 		Scopes []string `json:"scopes"`
 	}
-	if err := readOptionalJSON(r, &body); err != nil {
+	if err := s.readOptionalJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -451,7 +453,7 @@ func (s *Server) handleUpsertProvider(w http.ResponseWriter, r *http.Request) {
 		APIStyle     *string                            `json:"apiStyle"`
 		Models       map[string]model.DeclaredModelSpec `json:"models"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -509,6 +511,15 @@ func (s *Server) handleUpsertProvider(w http.ResponseWriter, r *http.Request) {
 		baseURL = strings.TrimSpace(*body.BaseURL)
 	} else if existing != nil {
 		baseURL = existing.BaseURL
+	}
+	if baseURL != "" {
+		if err := netguard.ValidateProviderBaseURL(r.Context(), baseURL, netguard.Options{
+			AllowLoopback: s.Cfg.AllowLoopbackURLs,
+			RequireHTTPS:  !s.Cfg.AllowLoopbackURLs,
+		}); err != nil {
+			apierr.WriteJSON(w, apierr.New("invalid_request", fmt.Sprintf("Invalid provider baseUrl: %v", err)))
+			return
+		}
 	}
 	apiStyle := ""
 	if body.APIStyle != nil {
@@ -682,7 +693,7 @@ func (s *Server) handleAdminAddCredits(w http.ResponseWriter, r *http.Request) {
 		Kind      string  `json:"kind"`
 		Note      string  `json:"note"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}

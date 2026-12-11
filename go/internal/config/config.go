@@ -4,6 +4,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -79,6 +80,21 @@ type Config struct {
 	AllowMockModels              bool
 	AllowLoopbackURLs            bool
 	CommitSHA                    string
+	MemoryLimitBytes             int64
+	MaxRequestBodyBytes          int64
+	BlobSpillBytes               int
+	ToolOutputMaxBytes           int
+	ActiveImageWindow            int
+	MaxRehydrateBytes            int64
+	AutoCompactDisabled          bool
+	AutoCompactRatio             float64
+	AutoCompactMaxTokens         int
+	AutoCompactMaxBytes          int
+	HeadMaxSegments              int
+	HeadMaxEventSegments         int
+	HeadMaxSteps                 int
+	HeadMaxRunSummaries          int
+	HeadMaxIdempKeys             int
 
 	parseErrors []string
 }
@@ -104,6 +120,8 @@ func LoadFromEnv() Config {
 		ownerRouting = parseEnvBool("CAMELRUN_OWNER_ROUTING", ownerRouting, &parseErrs)
 	}
 
+	allowMockModels := parseEnvBool("ALLOW_MOCK_MODELS", true, &parseErrs)
+	autoCompactEnabled := parseEnvBool("CAMELRUN_AUTO_COMPACT_ENABLED", true, &parseErrs)
 	return Config{
 		ListenAddr:                   envStr("CAMELRUN_LISTEN_ADDR", ":8080"),
 		StoreBackend:                 storeBackend,
@@ -166,9 +184,24 @@ func LoadFromEnv() Config {
 		LeaseRenewInterval:           parseEnvDuration("CAMELRUN_LEASE_RENEW_INTERVAL", 5*time.Second, &parseErrs),
 		WorkerPollInterval:           parseEnvDuration("CAMELRUN_WORKER_POLL_INTERVAL", 100*time.Millisecond, &parseErrs),
 		WorkerPollMaxInterval:        parseEnvDuration("CAMELRUN_WORKER_POLL_MAX_INTERVAL", 3*time.Second, &parseErrs),
-		AllowMockModels:              parseEnvBool("ALLOW_MOCK_MODELS", true, &parseErrs),
+		AllowMockModels:              allowMockModels,
 		AllowLoopbackURLs:            parseEnvBool("ALLOW_LOOPBACK_URLS", false, &parseErrs),
 		CommitSHA:                    envStr("CAMELRUN_COMMIT_SHA", "dev"),
+		MemoryLimitBytes:             parseEnvByteSize("CAMELRUN_MEMORY_LIMIT", 0, &parseErrs),
+		MaxRequestBodyBytes:          parseEnvByteSize("CAMELRUN_MAX_REQUEST_BODY_BYTES", 8<<20, &parseErrs),
+		BlobSpillBytes:               parseEnvByteSizeInt("CAMELRUN_BLOB_SPILL_BYTES", 32*1024, &parseErrs),
+		ToolOutputMaxBytes:           parseEnvByteSizeInt("CAMELRUN_TOOL_OUTPUT_MAX_BYTES", 1<<20, &parseErrs),
+		ActiveImageWindow:            parseEnvInt("CAMELRUN_ACTIVE_IMAGE_WINDOW", 4, &parseErrs),
+		MaxRehydrateBytes:            parseEnvByteSize("CAMELRUN_MAX_REHYDRATE_BYTES", 2<<20, &parseErrs),
+		AutoCompactDisabled:          !autoCompactEnabled,
+		AutoCompactRatio:             parseEnvFloat("CAMELRUN_AUTO_COMPACT_RATIO", 0.80, &parseErrs),
+		AutoCompactMaxTokens:         parseEnvInt("CAMELRUN_AUTO_COMPACT_TOKENS", 0, &parseErrs),
+		AutoCompactMaxBytes:          parseEnvByteSizeInt("CAMELRUN_AUTO_COMPACT_BYTES", 0, &parseErrs),
+		HeadMaxSegments:              parseEnvInt("CAMELRUN_HEAD_MAX_SEGMENTS", 32, &parseErrs),
+		HeadMaxEventSegments:         parseEnvInt("CAMELRUN_HEAD_MAX_EVENT_SEGMENTS", 32, &parseErrs),
+		HeadMaxSteps:                 parseEnvInt("CAMELRUN_HEAD_MAX_STEPS", 200, &parseErrs),
+		HeadMaxRunSummaries:          parseEnvInt("CAMELRUN_HEAD_MAX_RUN_SUMMARIES", 200, &parseErrs),
+		HeadMaxIdempKeys:             parseEnvInt("CAMELRUN_HEAD_MAX_IDEMP_KEYS", 256, &parseErrs),
 		parseErrors:                  parseErrs,
 	}
 }
@@ -214,7 +247,51 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("unknown sandbox driver %q (supported: sprites, fake)", c.SandboxDriver)
 	}
+	if c.MemoryLimitBytes < 0 || c.MaxRequestBodyBytes < 0 || c.BlobSpillBytes < 0 || c.ToolOutputMaxBytes < 0 ||
+		c.ActiveImageWindow < 0 || c.MaxRehydrateBytes < 0 || c.AutoCompactMaxTokens < 0 || c.AutoCompactMaxBytes < 0 ||
+		c.HeadMaxSegments < 0 || c.HeadMaxEventSegments < 0 || c.HeadMaxSteps < 0 || c.HeadMaxRunSummaries < 0 || c.HeadMaxIdempKeys < 0 {
+		return fmt.Errorf("memory and rolling-cap settings must be non-negative")
+	}
+	if math.IsNaN(c.AutoCompactRatio) || math.IsInf(c.AutoCompactRatio, 0) || c.AutoCompactRatio < 0 || c.AutoCompactRatio > 1 {
+		return fmt.Errorf("CAMELRUN_AUTO_COMPACT_RATIO (%v) must be in (0, 1]", c.AutoCompactRatio)
+	}
 	return nil
+}
+
+// ParseByteSize parses a positive integer byte count or suffixed size (B, K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB).
+func ParseByteSize(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty byte size")
+	}
+	lower := strings.ToLower(s)
+	type unit struct {
+		suf  string
+		mult int64
+	}
+	units := []unit{
+		{"tib", 1 << 40}, {"gib", 1 << 30}, {"mib", 1 << 20}, {"kib", 1 << 10},
+		{"tb", 1000 * 1000 * 1000 * 1000}, {"gb", 1000 * 1000 * 1000}, {"mb", 1000 * 1000}, {"kb", 1000},
+		{"t", 1 << 40}, {"g", 1 << 30}, {"m", 1 << 20}, {"k", 1 << 10},
+		{"b", 1},
+	}
+	mult := int64(1)
+	numPart := lower
+	for _, u := range units {
+		if strings.HasSuffix(lower, u.suf) {
+			mult = u.mult
+			numPart = strings.TrimSpace(strings.TrimSuffix(lower, u.suf))
+			break
+		}
+	}
+	n, err := strconv.ParseInt(numPart, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("invalid positive byte size %q", raw)
+	}
+	if n > math.MaxInt64/mult {
+		return 0, fmt.Errorf("byte size overflows int64: %q", raw)
+	}
+	return n * mult, nil
 }
 
 func envStr(key, fallback string) string {
@@ -274,4 +351,43 @@ func parseEnvDuration(key string, fallback time.Duration, errs *[]string) time.D
 	}
 	*errs = append(*errs, fmt.Sprintf("%s=%q (invalid duration)", key, v))
 	return fallback
+}
+
+func parseEnvByteSize(key string, fallback int64, errs *[]string) int64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := ParseByteSize(v)
+	if err != nil {
+		*errs = append(*errs, fmt.Sprintf("%s=%q (%v)", key, v, err))
+		return fallback
+	}
+	return n
+}
+
+func parseEnvByteSizeInt(key string, fallback int, errs *[]string) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := ParseByteSize(v)
+	if err != nil || n > math.MaxInt {
+		*errs = append(*errs, fmt.Sprintf("%s=%q (expected positive byte size within int range)", key, v))
+		return fallback
+	}
+	return int(n)
+}
+
+func parseEnvFloat(key string, fallback float64, errs *[]string) float64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+		*errs = append(*errs, fmt.Sprintf("%s=%q (expected positive number)", key, v))
+		return fallback
+	}
+	return f
 }

@@ -205,7 +205,7 @@ func (s *Store) ParkRunForWaitFenced(ctx context.Context, lease model.AgentLease
 		stored.RunnableKey = ""
 		// Hold SlotToken until ParkedWait transitions cleanly to "parked"; cleared below if parked!
 		*h.ActiveRun = stored
-		upsertRunSummaryDoc(h, stored)
+		s.upsertRunSummaryDoc(h, stored)
 		parkedDoc = &stored
 		ev = appendHeadEvent(h, &p.RunID, "tool_call_parked", map[string]any{
 			"runId":      p.RunID,
@@ -318,7 +318,7 @@ func (s *Store) ClearRunParkFenced(ctx context.Context, lease model.AgentLease, 
 			}
 		}
 		*h.ActiveRun = stored
-		upsertRunSummaryDoc(h, stored)
+		s.upsertRunSummaryDoc(h, stored)
 		runDoc = &stored
 		return nil
 	})
@@ -478,7 +478,7 @@ func (s *Store) wakeWaitTarget(ctx context.Context, w *model.ParkedWait, now int
 				h.ActiveRun.RunRev++
 				cp := *h.ActiveRun
 				runDoc = &cp
-				upsertRunSummaryDoc(h, cp)
+				s.upsertRunSummaryDoc(h, cp)
 			}
 			return nil
 		})

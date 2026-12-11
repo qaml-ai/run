@@ -45,7 +45,7 @@ func (s *Server) handleStartAgentWorkflow(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var body workflow.StartOptions
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -122,7 +122,7 @@ func (s *Server) handleResumeAgentWorkflow(w http.ResponseWriter, r *http.Reques
 		BudgetUSD *float64 `json:"budgetUsd"`
 		HasBudget bool     `json:"-"`
 	}
-	if err := readOptionalJSON(r, &body); err != nil {
+	if err := s.readOptionalJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -164,7 +164,7 @@ func (s *Server) handleValidateWorkflow(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var body workflow.ValidateOptions
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -195,7 +195,7 @@ func (s *Server) handleStartWorkflow(w http.ResponseWriter, r *http.Request) {
 		Repo  string `json:"repo"`
 		Model string `json:"model"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}

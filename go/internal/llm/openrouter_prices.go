@@ -42,6 +42,8 @@ type openRouterPricesSnapshot struct {
 }
 
 // OpenRouterPriceTable caches OpenRouter's live model pricing table in memory and optionally S3.
+// Security: ModelsURL MUST come strictly from operator config (OPENROUTER_PRICES_URL / OPENROUTER_BASE_URL),
+// never from tenant-supplied input.
 type OpenRouterPriceTable struct {
 	ModelsURL  string
 	HTTPClient *http.Client

@@ -5,26 +5,61 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/qaml-ai/run/go/internal/apierr"
 	"github.com/qaml-ai/run/go/internal/config"
 	"github.com/qaml-ai/run/go/internal/crypto"
+	"github.com/qaml-ai/run/go/internal/netguard"
 	"github.com/qaml-ai/run/go/internal/store"
 )
 
+const maxProviderErrorBytes = 512
+
+func sanitizeProviderError(raw []byte) string {
+	var b strings.Builder
+	b.Grow(min(len(raw), maxProviderErrorBytes))
+	s := string(raw)
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == '\t' {
+			r = ' '
+		} else if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if r == utf8.RuneError {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if len(cleaned) <= maxProviderErrorBytes {
+		return cleaned
+	}
+	limit := maxProviderErrorBytes - 3
+	out := cleaned[:limit]
+	for len(out) > 0 && !utf8.ValidString(out) {
+		out = out[:len(out)-1]
+	}
+	return out + "..."
+}
+
 // OpenAICompatClient streams chat completions from any OpenAI/OpenRouter-compatible endpoint.
 type OpenAICompatClient struct {
-	BaseURL      string
-	APIKey       string
-	Headers      map[string]string
-	HTTPClient   *http.Client
-	IsOpenRouter bool
-	BYOK         bool
+	BaseURL        string
+	APIKey         string
+	Headers        map[string]string
+	HTTPClient     *http.Client
+	IsOpenRouter   bool
+	BYOK           bool
+	MaxStreamBytes int64
+	MaxOutputBytes int
 }
 
 type openAIChatReq struct {
@@ -49,7 +84,36 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 	if req.SystemPrompt != "" {
 		msgs = append(msgs, map[string]any{"role": "system", "content": req.SystemPrompt})
 	}
+	var pendingToolImages []ContentImage
+	flushToolImages := func() {
+		if len(pendingToolImages) == 0 {
+			return
+		}
+		parts := []map[string]any{
+			{"type": "text", "text": "[Attached images from tool output]"},
+		}
+		for _, img := range pendingToolImages {
+			mt := strings.TrimSpace(img.MediaType)
+			if mt == "" {
+				mt = "image/png"
+			}
+			parts = append(parts, map[string]any{
+				"type": "image_url",
+				"image_url": map[string]any{
+					"url": "data:" + mt + ";base64," + img.Data,
+				},
+			})
+		}
+		msgs = append(msgs, map[string]any{
+			"role":    "user",
+			"content": parts,
+		})
+		pendingToolImages = nil
+	}
 	for _, m := range req.Messages {
+		if m.Role != "tool" {
+			flushToolImages()
+		}
 		item := map[string]any{"role": m.Role}
 		switch m.Role {
 		case "assistant":
@@ -78,12 +142,46 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 			}
 		case "tool":
 			item["tool_call_id"] = m.ToolCallID
-			item["content"] = m.Text
+			contentText := m.Text
+			if len(m.Images) > 0 {
+				pendingToolImages = append(pendingToolImages, m.Images...)
+				note := fmt.Sprintf("[attached %d image(s)]", len(m.Images))
+				if contentText == "" {
+					contentText = note
+				} else if !strings.Contains(contentText, note) {
+					contentText += "\n" + note
+				}
+			}
+			item["content"] = contentText
 		default:
-			item["content"] = m.Text
+			if len(m.Images) > 0 && m.Role == "user" {
+				parts := make([]map[string]any, 0, len(m.Images)+1)
+				if m.Text != "" {
+					parts = append(parts, map[string]any{
+						"type": "text",
+						"text": m.Text,
+					})
+				}
+				for _, img := range m.Images {
+					mt := strings.TrimSpace(img.MediaType)
+					if mt == "" {
+						mt = "image/png"
+					}
+					parts = append(parts, map[string]any{
+						"type": "image_url",
+						"image_url": map[string]any{
+							"url": "data:" + mt + ";base64," + img.Data,
+						},
+					})
+				}
+				item["content"] = parts
+			} else {
+				item["content"] = m.Text
+			}
 		}
 		msgs = append(msgs, item)
 	}
+	flushToolImages()
 
 	var tools []map[string]any
 	for _, t := range req.Tools {
@@ -145,14 +243,19 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
+		if strings.Contains(err.Error(), "url_not_allowed") {
+			blockedErr := apierr.New("url_not_allowed", "Provider baseUrl is blocked by egress policy")
+			return Response{StopReason: "error", ErrorMessage: blockedErr.Message}, blockedErr
+		}
 		return Response{StopReason: "error", ErrorMessage: err.Error()}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		apiErr := apierr.New("model_error", fmt.Sprintf("Model provider HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawErr))))
-		apiErr.ProviderError = strings.TrimSpace(string(rawErr))
+		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		sanitized := sanitizeProviderError(rawErr)
+		apiErr := apierr.New("model_error", fmt.Sprintf("Model provider HTTP %d: %s", resp.StatusCode, sanitized))
+		apiErr.ProviderError = sanitized
 		return Response{StopReason: "error", ErrorMessage: apiErr.Message}, apiErr
 	}
 
@@ -168,11 +271,26 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 	if c.IsOpenRouter {
 		provider = "openrouter"
 	}
+	const defaultMaxStreamBytes int64 = 16 << 20
+	const defaultMaxOutputBytes = 4 << 20
+	const maxSSELineBytes = 1 << 20
+
+	maxStreamBytes := c.MaxStreamBytes
+	if maxStreamBytes <= 0 {
+		maxStreamBytes = defaultMaxStreamBytes
+	}
+	maxOutputBytes := c.MaxOutputBytes
+	if maxOutputBytes <= 0 {
+		maxOutputBytes = defaultMaxOutputBytes
+	}
+
 	var textBuf strings.Builder
+	accumulatedOutputBytes := 0
 	out := Response{Model: req.Model, Provider: provider, StopReason: "stop", BYOK: c.BYOK}
 
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	lr := &io.LimitedReader{R: resp.Body, N: maxStreamBytes + 1}
+	scanner := bufio.NewScanner(lr)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineBytes)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data:") {
@@ -220,12 +338,22 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 		if len(chunk.Choices) > 0 {
 			ch := chunk.Choices[0]
 			if ch.Delta.Content != "" {
+				accumulatedOutputBytes += len(ch.Delta.Content)
+				if accumulatedOutputBytes > maxOutputBytes {
+					err := apierr.New("runaway_output", fmt.Sprintf("Model output exceeded %d byte limit", maxOutputBytes))
+					return Response{StopReason: "error", ErrorMessage: err.Error()}, err
+				}
 				textBuf.WriteString(ch.Delta.Content)
 				if onEvent != nil {
 					onEvent(StreamEvent{Type: "text_delta", Delta: ch.Delta.Content})
 				}
 			}
 			for _, tcd := range ch.Delta.ToolCalls {
+				accumulatedOutputBytes += len(tcd.Function.Name) + len(tcd.Function.Arguments)
+				if accumulatedOutputBytes > maxOutputBytes {
+					err := apierr.New("runaway_output", fmt.Sprintf("Model output exceeded %d byte limit", maxOutputBytes))
+					return Response{StopReason: "error", ErrorMessage: err.Error()}, err
+				}
 				acc, exists := accMap[tcd.Index]
 				if !exists {
 					acc = &tcAcc{}
@@ -278,7 +406,15 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 		}
 	}
 	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			roErr := apierr.New("runaway_output", fmt.Sprintf("Model SSE line exceeded %d byte limit", maxSSELineBytes))
+			return Response{StopReason: "error", ErrorMessage: roErr.Error()}, roErr
+		}
 		return Response{StopReason: "error", ErrorMessage: err.Error()}, err
+	}
+	if lr.N <= 0 {
+		roErr := apierr.New("runaway_output", fmt.Sprintf("Model SSE stream exceeded %d byte limit", maxStreamBytes))
+		return Response{StopReason: "error", ErrorMessage: roErr.Error()}, roErr
 	}
 
 	out.Text = textBuf.String()
@@ -316,11 +452,37 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 
 // RouterClient selects mock, tenant BYOK, or platform credentials dynamically per request.
 type RouterClient struct {
-	Cfg      config.Config
-	Store    store.Store
-	Vault    crypto.VaultKeys
-	Mock     Client
-	BaseHTTP *http.Client
+	Cfg           config.Config
+	Store         store.Store
+	Vault         crypto.VaultKeys
+	Mock          Client
+	BaseHTTP      *http.Client
+	TenantHTTP    *http.Client
+	TenantNetOpts *netguard.Options
+
+	tenantHTTPOnce sync.Once
+	safeTenantHTTP *http.Client
+}
+
+func (r *RouterClient) tenantHTTPClient() *http.Client {
+	if r.TenantHTTP != nil {
+		return r.TenantHTTP
+	}
+	r.tenantHTTPOnce.Do(func() {
+		opts := netguard.Options{
+			AllowLoopback: r.Cfg.AllowLoopbackURLs,
+			RequireHTTPS:  !r.Cfg.AllowLoopbackURLs,
+			Timeout:       5 * time.Minute,
+		}
+		if r.TenantNetOpts != nil {
+			opts = *r.TenantNetOpts
+			if opts.Timeout <= 0 {
+				opts.Timeout = 5 * time.Minute
+			}
+		}
+		r.safeTenantHTTP = netguard.NewSafeHTTPClient(opts)
+	})
+	return r.safeTenantHTTP
 }
 
 // Stream resolves the target provider credentials and executes the streaming call.
@@ -376,14 +538,17 @@ func (r *RouterClient) Stream(ctx context.Context, req Request, onEvent func(Str
 				}
 			}
 			baseURL := row.BaseURL
-			if baseURL == "" {
+			httpCli := r.BaseHTTP
+			if baseURL != "" {
+				httpCli = r.tenantHTTPClient()
+			} else {
 				baseURL = defaultProviderBaseURL(cand, r.Cfg)
 			}
 			client := &OpenAICompatClient{
 				BaseURL:      baseURL,
 				APIKey:       apiKey,
 				Headers:      hdrs,
-				HTTPClient:   r.BaseHTTP,
+				HTTPClient:   httpCli,
 				IsOpenRouter: cand == "openrouter",
 				BYOK:         apiKey != "",
 			}

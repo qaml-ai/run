@@ -66,12 +66,14 @@ type TaskResult struct {
 	ErrorMessage   string
 	InputKey       string
 	InputRequest   *InputRequest
+	Images         []model.RunAttachment
 }
 
 // CallOutcome is returned by CallTool: either an immediate result or a background MCP Task.
 type CallOutcome struct {
 	ImmediateText string
 	IsError       bool
+	Images        []model.RunAttachment
 	Task          *TaskResult
 }
 
@@ -79,6 +81,7 @@ type CallOutcome struct {
 type Client struct {
 	AllowLoopbackURLs bool
 	MinPollIntervalMs int64
+	MaxResponseBytes  int64
 	Signer            *crypto.ToolSigner
 	HTTP              *http.Client
 	netOpts           netguard.Options
@@ -238,9 +241,16 @@ func (c *Client) rpc(ctx context.Context, ag *model.AgentConfig, spec model.McpS
 	if nextSID := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); nextSID != "" {
 		sessionID = nextSID
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	maxResp := c.MaxResponseBytes
+	if maxResp <= 0 {
+		maxResp = 2 * 1024 * 1024
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
 	if err != nil {
 		return nil, sessionID, err
+	}
+	if int64(len(raw)) > maxResp {
+		return nil, sessionID, fmt.Errorf("mcp_response_too_large: MCP response exceeded %d bytes", maxResp)
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, sessionID, fmt.Errorf("mcp_auth_expired: MCP server HTTP %d", resp.StatusCode)
@@ -375,8 +385,8 @@ func (c *Client) CallTool(ctx context.Context, ag *model.AgentConfig, tool Disco
 		return &CallOutcome{Task: tr}, nil
 	}
 
-	txt, isErr := ExtractCallToolOutput(res)
-	return &CallOutcome{ImmediateText: txt, IsError: isErr}, nil
+	txt, imgs, isErr := ExtractCallToolOutputWithImages(res)
+	return &CallOutcome{ImmediateText: txt, IsError: isErr, Images: imgs}, nil
 }
 
 // GetTask polls `tasks/get` for current MCP task progress/completion/inputRequests.
@@ -446,7 +456,7 @@ func (c *Client) parseTaskObj(obj map[string]any, sid string) *TaskResult {
 	}
 
 	if resObj, ok := obj["result"].(map[string]any); ok {
-		tr.ResultText, tr.IsError = ExtractCallToolOutput(resObj)
+		tr.ResultText, tr.Images, tr.IsError = ExtractCallToolOutputWithImages(resObj)
 	}
 	if errObj, ok := obj["error"].(map[string]any); ok {
 		msg, _ := errObj["message"].(string)
@@ -482,13 +492,39 @@ func (c *Client) parseTaskObj(obj map[string]any, sid string) *TaskResult {
 
 // ExtractCallToolOutput formats MCP `tools/call` `result` into text matching camelRun.
 func ExtractCallToolOutput(res map[string]any) (string, bool) {
+	txt, _, isErr := ExtractCallToolOutputWithImages(res)
+	return txt, isErr
+}
+
+// ExtractCallToolOutputWithImages extracts bounded text output and structured image attachments from an MCP `tools/call` result.
+func ExtractCallToolOutputWithImages(res map[string]any) (string, []model.RunAttachment, bool) {
 	isErr, _ := res["isError"].(bool)
+	truncNote := fmt.Sprintf("\n[truncated: output exceeded %d byte limit]", MaxTaskResultByte)
 	if content, ok := res["content"].([]any); ok && len(content) > 0 {
 		var parts []string
+		var images []model.RunAttachment
 		for _, item := range content {
 			m, ok := item.(map[string]any)
 			if !ok {
 				continue
+			}
+			typ, _ := m["type"].(string)
+			if typ == "image" {
+				if dataStr, ok := m["data"].(string); ok && strings.TrimSpace(dataStr) != "" {
+					mt, _ := m["mimeType"].(string)
+					if strings.TrimSpace(mt) == "" {
+						mt = "image/png"
+					}
+					fn, _ := m["filename"].(string)
+					images = append(images, model.RunAttachment{
+						Type:      "image",
+						MediaType: mt,
+						Data:      strings.TrimSpace(dataStr),
+						Filename:  fn,
+					})
+					parts = append(parts, fmt.Sprintf("[image attachment (%s)]", mt))
+					continue
+				}
 			}
 			if txt, ok := m["text"].(string); ok {
 				parts = append(parts, txt)
@@ -499,16 +535,16 @@ func ExtractCallToolOutput(res map[string]any) (string, bool) {
 		}
 		joined := strings.Join(parts, "\n")
 		if len(joined) > MaxTaskResultByte {
-			joined = joined[:MaxTaskResultByte]
+			joined = joined[:MaxTaskResultByte] + truncNote
 		}
-		return joined, isErr
+		return joined, images, isErr
 	}
 	b, _ := json.Marshal(res)
 	s := string(b)
 	if len(s) > MaxTaskResultByte {
-		s = s[:MaxTaskResultByte]
+		s = s[:MaxTaskResultByte] + truncNote
 	}
-	return s, isErr
+	return s, nil, isErr
 }
 
 func toSet(items []string) map[string]bool {

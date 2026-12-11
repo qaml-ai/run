@@ -16,10 +16,18 @@ import (
 
 // FlySpritesDriver implements Driver against the Fly Sprites HTTP API.
 type FlySpritesDriver struct {
-	BaseURL string
-	Token   string
-	Org     string
-	Client  *http.Client
+	BaseURL        string
+	Token          string
+	Org            string
+	Client         *http.Client
+	MaxOutputBytes int
+}
+
+func (d *FlySpritesDriver) maxOutputBytes() int {
+	if d != nil && d.MaxOutputBytes > 0 {
+		return d.MaxOutputBytes
+	}
+	return 1 << 20
 }
 
 // NewFlySpritesDriver creates a Fly Sprites sandbox driver.
@@ -28,10 +36,11 @@ func NewFlySpritesDriver(baseURL, token, org string) *FlySpritesDriver {
 		baseURL = "https://api.sprites.dev"
 	}
 	return &FlySpritesDriver{
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		Token:   strings.TrimSpace(token),
-		Org:     strings.TrimSpace(org),
-		Client:  &http.Client{Timeout: 120 * time.Second},
+		BaseURL:        strings.TrimRight(baseURL, "/"),
+		Token:          strings.TrimSpace(token),
+		Org:            strings.TrimSpace(org),
+		Client:         &http.Client{Timeout: 120 * time.Second},
+		MaxOutputBytes: 1 << 20,
 	}
 }
 
@@ -75,9 +84,13 @@ func (d *FlySpritesDriver) doJSON(ctx context.Context, method, path string, body
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	maxResp := max(int64(2<<20), int64(d.maxOutputBytes())*2)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
 	if err != nil {
 		return resp.StatusCode, nil, err
+	}
+	if int64(len(raw)) > maxResp {
+		return resp.StatusCode, nil, fmt.Errorf("sprites response exceeded %d byte limit", maxResp)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && out != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -148,12 +161,16 @@ func (d *FlySpritesDriver) ReadFile(ctx context.Context, ag *model.AgentConfig, 
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	limit := d.maxOutputBytes()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("sprites read HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if len(raw) > limit {
+		raw = append(raw[:limit], []byte(fmt.Sprintf("\n[truncated: file exceeded %d byte limit]", limit))...)
 	}
 	return raw, nil
 }

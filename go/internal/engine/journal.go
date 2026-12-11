@@ -4,128 +4,55 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/qaml-ai/run/go/internal/apierr"
+	"github.com/qaml-ai/run/go/internal/config"
 	"github.com/qaml-ai/run/go/internal/llm"
 	"github.com/qaml-ai/run/go/internal/model"
 	"github.com/qaml-ai/run/go/internal/store"
+)
+
+const (
+	maxCompactTranscriptBytes = 512 * 1024
+	imageEstBytesPerImage     = 4000 // ~1000 tokens at 4 bytes/token
 )
 
 // BuildContext constructs provider-ready LLM messages from durable agent_entries,
 // honoring the latest compaction or reset marker and repairing dangling tool calls
 // so provider requests never fail after a mid-turn crash.
 func BuildContext(instructions string, entries []model.AgentEntry) (string, []llm.Message) {
-	var resetSeq int64
-	var latestCompaction *model.AgentEntry
-
-	for i := range entries {
-		e := &entries[i]
-		if e.Kind == model.EntryReset && e.Seq > resetSeq {
-			resetSeq = e.Seq
-			latestCompaction = nil
-		}
-		if e.Kind == model.EntryCompaction && e.Seq > resetSeq {
-			latestCompaction = e
-		}
-	}
-
-	startAfterSeq := resetSeq
-	var msgs []llm.Message
-	if latestCompaction != nil {
-		headSeq := latestCompaction.Seq
-		if latestCompaction.HeadSeq != nil && *latestCompaction.HeadSeq > headSeq {
-			headSeq = *latestCompaction.HeadSeq
-		}
-		if headSeq > startAfterSeq {
-			startAfterSeq = headSeq
-		}
-		if strings.TrimSpace(latestCompaction.Content.Text) != "" {
-			msgs = append(msgs, llm.Message{
-				Role: "user",
-				Text: "[Conversation summary prior to compaction]:\n" + latestCompaction.Content.Text,
-			})
-		}
-	}
-
-	var pendingToolCalls []llm.ToolCall
-	flushDanglingTools := func() {
-		for _, tc := range pendingToolCalls {
-			msgs = append(msgs, llm.Message{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				ToolName:   tc.Name,
-				Text:       "[interrupted: no tool result recorded]",
-				IsError:    true,
-			})
-		}
-		pendingToolCalls = nil
-	}
-
-	for _, e := range entries {
-		if e.Seq <= startAfterSeq {
-			continue
-		}
-		if e.Kind == model.EntryCompaction || e.Kind == model.EntryReset {
-			continue
-		}
-		switch e.Role {
-		case "assistant":
-			flushDanglingTools()
-			var tcs []llm.ToolCall
-			for _, tc := range e.Content.ToolCalls {
-				tcs = append(tcs, llm.ToolCall{
-					ID:            tc.ID,
-					Name:          tc.Name,
-					ArgumentsJSON: tc.ArgumentsJSON,
-					Args:          tc.Args,
-				})
-				pendingToolCalls = append(pendingToolCalls, llm.ToolCall{
-					ID:   tc.ID,
-					Name: tc.Name,
-				})
+	return buildMessagesFromEntries(instructions, entries, func(e model.AgentEntry) (string, []llm.ContentImage) {
+		text := e.Content.Text
+		if e.Content.TextRef != nil {
+			if text == "" {
+				text = e.Content.TextRef.Preview
 			}
-			msgs = append(msgs, llm.Message{
-				Role:      "assistant",
-				Text:      e.Content.Text,
-				ToolCalls: tcs,
-			})
-		case "tool":
-			// Remove matched call from pending list.
-			filtered := pendingToolCalls[:0]
-			for _, pt := range pendingToolCalls {
-				if pt.ID != e.Content.ToolCallID {
-					filtered = append(filtered, pt)
-				}
+			note := fmt.Sprintf("[offloaded output omitted: %dB sha256=%s]", e.Content.TextRef.SizeBytes, shortSHA(e.Content.TextRef.SHA256))
+			if text == "" {
+				text = note
+			} else {
+				text += "\n" + note
 			}
-			pendingToolCalls = filtered
-			msgs = append(msgs, llm.Message{
-				Role:       "tool",
-				ToolCallID: e.Content.ToolCallID,
-				ToolName:   e.Content.ToolName,
-				Text:       e.Content.Text,
-				IsError:    e.Content.IsError,
-			})
-		case "system":
-			flushDanglingTools()
-			msgs = append(msgs, llm.Message{
-				Role: "user",
-				Text: "[System notice]: " + e.Content.Text,
-			})
-		default: // "user"
-			flushDanglingTools()
-			msgs = append(msgs, llm.Message{
-				Role: "user",
-				Text: e.Content.Text,
-			})
 		}
-	}
-	flushDanglingTools()
-
-	return instructions, msgs
+		for _, att := range e.Content.Attachments {
+			label := att.Filename
+			if label == "" {
+				label = att.MediaType
+			}
+			note := fmt.Sprintf("[attachment: %s (%s, %dB) sha256=%s]", label, att.MediaType, att.SizeBytes, shortSHA(att.SHA256))
+			if text == "" {
+				text = note
+			} else {
+				text += "\n" + note
+			}
+		}
+		return text, nil
+	})
 }
 
 // CompactResult summarizes the outcome of CompactHistory.
@@ -133,6 +60,67 @@ type CompactResult struct {
 	CompactedMessages int    `json:"compactedMessages"`
 	UpToSeq           int64  `json:"upToSeq"`
 	Summary           string `json:"summary"`
+}
+
+// EstimateContextBytes returns a fast approximate byte count for active context messages, tool schemas, and images.
+func EstimateContextBytes(sysPrompt string, msgs []llm.Message, tools []llm.ToolSchema) int {
+	total := len(sysPrompt)
+	for _, m := range msgs {
+		total += len(m.Text) + len(m.ToolCallID) + len(m.ToolName)
+		for _, tc := range m.ToolCalls {
+			total += len(tc.Name) + len(tc.ArgumentsJSON) + 16
+			if tc.ArgumentsJSON == "" && tc.Args != nil {
+				if b, err := json.Marshal(tc.Args); err == nil {
+					total += len(b)
+				}
+			}
+		}
+		total += len(m.Images) * imageEstBytesPerImage
+	}
+	if len(tools) > 0 {
+		if b, err := json.Marshal(tools); err == nil {
+			total += len(b)
+		}
+	}
+	return total
+}
+
+// EstimateContextTokens estimates prompt token usage for the active context window.
+func EstimateContextTokens(sysPrompt string, msgs []llm.Message, tools []llm.ToolSchema) int {
+	n := EstimateContextBytes(sysPrompt, msgs, tools)
+	if n <= 0 {
+		return 0
+	}
+	return (n + 3) / 4
+}
+
+func autoCompactThresholdTokens(cfg config.Config, ag *model.AgentConfig, contextWindow int) int {
+	if cfg.AutoCompactDisabled {
+		return 0
+	}
+	ratio := cfg.AutoCompactRatio
+	if ratio <= 0 || ratio > 1 {
+		ratio = 0.80
+	}
+	if contextWindow <= 0 {
+		contextWindow = 128000
+	}
+	threshold := int(float64(contextWindow) * ratio)
+	tighten := func(cand int) {
+		if cand > 0 && (threshold <= 0 || cand < threshold) {
+			threshold = cand
+		}
+	}
+	if ag != nil && ag.CompactThresholdTokens != nil && *ag.CompactThresholdTokens > 0 {
+		tighten(*ag.CompactThresholdTokens)
+	}
+	if cfg.AutoCompactMaxTokens > 0 {
+		tighten(cfg.AutoCompactMaxTokens)
+	}
+	if cfg.AutoCompactMaxBytes > 0 {
+		tighten(max(1, (cfg.AutoCompactMaxBytes+3)/4))
+	}
+	return threshold
 }
 
 // CompactHistory summarizes an agent's history and records an EntryCompaction marker.
@@ -143,6 +131,10 @@ func CompactHistory(ctx context.Context, st store.Store, llmClient llm.Client, a
 // CompactHistory summarizes an agent's history using the Engine's lease timing and pricing config.
 func (e *Engine) CompactHistory(ctx context.Context, ag *model.AgentConfig, ownerID, customPrompt string, now int64) (*CompactResult, error) {
 	return compactHistory(ctx, e.Store, e.LLM, ag, ownerID, customPrompt, e.Cfg.LeaseTTL, e.Cfg.LeaseRenewInterval, e.Cfg.DefaultModel, e.priceTable(), e.Cfg.PendingCostBaseDelayMs, now, e.notifySettlementEnqueued, e.notifyJobEnqueued)
+}
+
+func (e *Engine) compactHistoryWithLease(ctx context.Context, ag *model.AgentConfig, lease model.AgentLease, modelOverride, keyScopeOverride, customPrompt string, now int64, runID *string) (*CompactResult, *model.AgentEventRecord, error) {
+	return compactHistoryWithLease(ctx, e.Store, e.LLM, ag, lease, modelOverride, keyScopeOverride, customPrompt, e.Cfg.DefaultModel, e.priceTable(), e.Cfg.PendingCostBaseDelayMs, now, e.notifySettlementEnqueued, e.notifyJobEnqueued, runID)
 }
 
 func compactHistory(
@@ -192,12 +184,31 @@ func compactHistory(
 		<-renewDone
 	}()
 
-	entries, err := st.ListAgentEntries(compactCtx, ag.ID)
+	res, _, err := compactHistoryWithLease(compactCtx, st, llmClient, ag, lease, "", "", customPrompt, defaultModel, prices, pendingBaseDelayMs, now, onSettlementEnqueued, onJobEnqueued, nil)
+	return res, err
+}
+
+func compactHistoryWithLease(
+	ctx context.Context,
+	st store.Store,
+	llmClient llm.Client,
+	ag *model.AgentConfig,
+	lease model.AgentLease,
+	modelOverride, keyScopeOverride, customPrompt string,
+	defaultModel string,
+	prices *llm.OpenRouterPriceTable,
+	pendingBaseDelayMs int64,
+	now int64,
+	onSettlementEnqueued func(),
+	onJobEnqueued func(),
+	runID *string,
+) (*CompactResult, *model.AgentEventRecord, error) {
+	entries, err := st.ListActiveAgentEntries(ctx, ag.ID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(entries) == 0 {
-		return &CompactResult{CompactedMessages: 0, UpToSeq: 0, Summary: ""}, nil
+		return &CompactResult{CompactedMessages: 0, UpToSeq: 0, Summary: ""}, nil, nil
 	}
 	_, msgs := BuildContext("", entries)
 	lastSeq := entries[len(entries)-1].Seq
@@ -206,8 +217,20 @@ func compactHistory(
 	for _, m := range msgs {
 		transcript.WriteString(m.Role)
 		transcript.WriteString(": ")
-		transcript.WriteString(m.Text)
+		txt := m.Text
+		if txt == "" && len(m.ToolCalls) > 0 {
+			var names []string
+			for _, tc := range m.ToolCalls {
+				names = append(names, tc.Name)
+			}
+			txt = "[tool calls: " + strings.Join(names, ", ") + "]"
+		}
+		transcript.WriteString(txt)
 		transcript.WriteByte('\n')
+	}
+	transcriptText := transcript.String()
+	if len(transcriptText) > maxCompactTranscriptBytes {
+		transcriptText = "[...earlier transcript truncated...]\n" + transcriptText[len(transcriptText)-maxCompactTranscriptBytes:]
 	}
 
 	prompt := "Summarize the conversation above concisely, preserving key facts, decisions, file paths, and pending tasks."
@@ -216,24 +239,32 @@ func compactHistory(
 	}
 
 	if llmClient == nil {
-		return nil, apierr.New("compaction_failed", "Compaction failed: no LLM client configured")
+		return nil, nil, apierr.New("compaction_failed", "Compaction failed: no LLM client configured")
 	}
-	resp, lErr := llmClient.Stream(compactCtx, llm.Request{
+	targetModel := ag.Model
+	if strings.TrimSpace(modelOverride) != "" {
+		targetModel = modelOverride
+	}
+	keyScope := derefStr(ag.KeyScope)
+	if strings.TrimSpace(keyScopeOverride) != "" {
+		keyScope = keyScopeOverride
+	}
+	resp, lErr := llmClient.Stream(ctx, llm.Request{
 		TenantID:     ag.TenantID,
-		Model:        ag.Model,
-		KeyScope:     derefStr(ag.KeyScope),
+		Model:        targetModel,
+		KeyScope:     keyScope,
 		SystemPrompt: "You are a concise conversation compactor.",
 		Messages: []llm.Message{
-			{Role: "user", Text: transcript.String() + "\n" + prompt},
+			{Role: "user", Text: transcriptText + "\n" + prompt},
 		},
 		MaxTokens: 1024,
 	}, nil)
 	if lErr != nil {
-		return nil, apierr.New("compaction_failed", fmt.Sprintf("Compaction LLM call failed: %v", lErr))
+		return nil, nil, apierr.New("compaction_failed", fmt.Sprintf("Compaction LLM call failed: %v", lErr))
 	}
 	summary := strings.TrimSpace(resp.Text)
 	if summary == "" {
-		return nil, apierr.New("compaction_failed", "Compaction failed: model returned empty summary")
+		return nil, nil, apierr.New("compaction_failed", "Compaction failed: model returned empty summary")
 	}
 
 	compEntry := model.AgentEntry{
@@ -246,7 +277,7 @@ func compactHistory(
 		CreatedAt: now,
 	}
 
-	concrete := llm.ConcreteModelID(ag.Model, defaultModel)
+	concrete := llm.ConcreteModelID(targetModel, defaultModel)
 	rc := llm.ResolveResponseCost(concrete, defaultModel, resp, prices)
 	if rc.Pending {
 		var unresPtr *int64
@@ -254,7 +285,7 @@ func compactHistory(
 			tNow := nowMs()
 			unresPtr = &tNow
 		}
-		if pErr := recordPendingCostWithRetry(compactCtx, st, model.PendingCostRecord{
+		if pErr := recordPendingCostWithRetry(ctx, st, model.PendingCostRecord{
 			RefID:           fmt.Sprintf("compact:%s:%d", ag.ID, lastSeq),
 			TenantID:        ag.TenantID,
 			AgentID:         ag.ID,
@@ -270,13 +301,13 @@ func compactHistory(
 			UpdatedAt:       now,
 			UnresolvedAt:    unresPtr,
 		}, pendingBaseDelayMs); pErr != nil {
-			return nil, apierr.New("settlement_failed", fmt.Sprintf("Failed to record pending compaction cost: %v", pErr))
+			return nil, nil, apierr.New("settlement_failed", fmt.Sprintf("Failed to record pending compaction cost: %v", pErr))
 		}
 		if onJobEnqueued != nil {
 			onJobEnqueued()
 		}
-		if _, err = st.CommitCompactionFenced(compactCtx, lease, compEntry, nil); err != nil {
-			return nil, err
+		if _, err = st.CommitCompactionFenced(ctx, lease, compEntry, nil); err != nil {
+			return nil, nil, err
 		}
 	} else if rc.CostUSD > 0 {
 		settle := model.SettlementOutboxItem{
@@ -295,8 +326,8 @@ func compactHistory(
 			Note:         fmt.Sprintf("Compaction for %s", ag.Key),
 			CreatedAt:    now,
 		}
-		if _, err = st.CommitCompactionFenced(compactCtx, lease, compEntry, &settle); err != nil {
-			return nil, err
+		if _, err = st.CommitCompactionFenced(ctx, lease, compEntry, &settle); err != nil {
+			return nil, nil, err
 		}
 		// Settle inline best-effort AFTER durable outbox commit; if inline fails,
 		// Runner.DrainSettlementsOnce retries idempotently from the committed outbox.
@@ -306,16 +337,29 @@ func compactHistory(
 			onSettlementEnqueued()
 		}
 	} else {
-		if _, err = st.CommitCompactionFenced(compactCtx, lease, compEntry, nil); err != nil {
-			return nil, err
+		if _, err = st.CommitCompactionFenced(ctx, lease, compEntry, nil); err != nil {
+			return nil, nil, err
 		}
+	}
+
+	evData := map[string]any{
+		"compactedMessages": len(msgs),
+		"upToSeq":           lastSeq,
+		"automatic":         runID != nil,
+	}
+	if runID != nil && *runID != "" {
+		evData["runId"] = *runID
+	}
+	var evPtr *model.AgentEventRecord
+	if ev, evErr := st.AppendEventFenced(ctx, lease, runID, "context_compacted", evData, now); evErr == nil && ev.Seq > 0 {
+		evPtr = &ev
 	}
 
 	return &CompactResult{
 		CompactedMessages: len(msgs),
 		UpToSeq:           lastSeq,
 		Summary:           summary,
-	}, nil
+	}, evPtr, nil
 }
 
 func derefStr(p *string) string {

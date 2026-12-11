@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,15 +18,23 @@ import (
 	"github.com/qaml-ai/run/go/internal/model"
 )
 
-const maxOutputBytes = 256 * 1024
+const defaultMaxOutputBytes = 1 << 20
 
 // FakeDriver implements Driver using local workspace directories and OS subprocesses.
 // Workspace files and idempotent exec receipts persist on disk across process restarts.
 type FakeDriver struct {
-	BaseDir  string
-	allowDev bool
-	mu       sync.Mutex
-	inited   map[string]bool
+	BaseDir        string
+	MaxOutputBytes int
+	allowDev       bool
+	mu             sync.Mutex
+	inited         map[string]bool
+}
+
+func (f *FakeDriver) maxOutputBytes() int {
+	if f != nil && f.MaxOutputBytes > 0 {
+		return f.MaxOutputBytes
+	}
+	return defaultMaxOutputBytes
 }
 
 // NewFakeDriver creates a FakeDriver rooted at baseDir (or os.TempDir if empty).
@@ -140,9 +150,10 @@ func (f *FakeDriver) Exec(ctx context.Context, ag *model.AgentConfig, req ExecRe
 	}
 	cmd.Env = env
 
+	limit := f.maxOutputBytes()
 	var outBuf, errBuf limitedBuffer
-	outBuf.max = maxOutputBytes
-	errBuf.max = maxOutputBytes
+	outBuf.max = limit
+	errBuf.max = limit
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 
@@ -162,8 +173,8 @@ func (f *FakeDriver) Exec(ctx context.Context, ag *model.AgentConfig, req ExecRe
 		} else if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 			return ExecResult{
 				ExitCode:   124,
-				Stdout:     outBuf.String(),
-				Stderr:     errBuf.String(),
+				Stdout:     outBuf.StringWithNote(),
+				Stderr:     errBuf.StringWithNote(),
 				DurationMs: dur,
 				Truncated:  outBuf.truncated || errBuf.truncated,
 			}, context.DeadlineExceeded
@@ -174,8 +185,8 @@ func (f *FakeDriver) Exec(ctx context.Context, ag *model.AgentConfig, req ExecRe
 
 	res := ExecResult{
 		ExitCode:   exitCode,
-		Stdout:     outBuf.String(),
-		Stderr:     errBuf.String(),
+		Stdout:     outBuf.StringWithNote(),
+		Stderr:     errBuf.StringWithNote(),
 		DurationMs: dur,
 		Truncated:  outBuf.truncated || errBuf.truncated,
 	}
@@ -197,7 +208,20 @@ func (f *FakeDriver) ReadFile(ctx context.Context, ag *model.AgentConfig, relPat
 	if err != nil {
 		return nil, err
 	}
-	return os.ReadFile(target)
+	fh, err := os.Open(target)
+	if err != nil {
+		return nil, err
+	}
+	defer fh.Close()
+	limit := f.maxOutputBytes()
+	raw, err := io.ReadAll(io.LimitReader(fh, int64(limit)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > limit {
+		raw = append(raw[:limit], []byte(fmt.Sprintf("\n[truncated: file exceeded %d byte limit]", limit))...)
+	}
+	return raw, nil
 }
 
 func (f *FakeDriver) WriteFile(ctx context.Context, ag *model.AgentConfig, relPath string, data []byte) error {
@@ -281,4 +305,11 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 
 func (b *limitedBuffer) String() string {
 	return b.buf.String()
+}
+
+func (b *limitedBuffer) StringWithNote() string {
+	if !b.truncated {
+		return b.buf.String()
+	}
+	return b.buf.String() + fmt.Sprintf("\n[truncated: output exceeded %d byte limit]", b.max)
 }

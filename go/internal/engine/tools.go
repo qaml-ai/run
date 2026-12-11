@@ -56,12 +56,13 @@ type ParkInstruction struct {
 	ChildRunID  string
 }
 
-// ExecResult captures tool output, sandbox duration, or an unpinned park instruction.
+// ExecResult captures tool output, attachments, sandbox duration, or an unpinned park instruction.
 type ExecResult struct {
-	Text    string
-	IsError bool
-	VmMs    int64
-	Park    *ParkInstruction
+	Text        string
+	Attachments []model.RunAttachment
+	IsError     bool
+	VmMs        int64
+	Park        *ParkInstruction
 }
 
 // Tool is an executable agent tool with a declared crash-recovery replay policy.
@@ -96,16 +97,24 @@ type Registry struct {
 	allowLoopbackURLs bool
 	httpClient        *http.Client
 
-	Store     store.Store
-	Sandbox   sandbox.Driver
-	WSHub     *events.WSHub
-	MCP       *mcpclient.Client
-	Signer    *crypto.ToolSigner
-	WakeFn    func()
-	Workflows WorkflowRunnerCallback
+	Store              store.Store
+	Sandbox            sandbox.Driver
+	WSHub              *events.WSHub
+	MCP                *mcpclient.Client
+	Signer             *crypto.ToolSigner
+	WakeFn             func()
+	Workflows          WorkflowRunnerCallback
+	MaxToolOutputBytes int
 
 	mcpMu    sync.RWMutex
 	mcpCache map[string][]mcpclient.DiscoveredTool
+}
+
+func (r *Registry) maxToolOutputBytes() int {
+	if r != nil && r.MaxToolOutputBytes > 0 {
+		return r.MaxToolOutputBytes
+	}
+	return 1 << 20
 }
 
 // NewRegistry creates a tool Registry with SSRF-protected outbound HTTP transport.
@@ -486,10 +495,14 @@ func (r *Registry) executeAsyncWebhook(ctx context.Context, ag *model.AgentConfi
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	limit := min(512*1024, r.maxToolOutputBytes())
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
 		_ = r.Store.ClearParkedWait(ctx, ag.ID, meta.ToolCallID, false)
 		return ExecResult{}, err
+	}
+	if len(body) > limit {
+		body = append(body[:limit], []byte(fmt.Sprintf("\n[truncated: output exceeded %d byte limit]", limit))...)
 	}
 	if resp.StatusCode == http.StatusAccepted {
 		return ExecResult{
@@ -565,9 +578,9 @@ func (r *Registry) executeMCPTool(ctx context.Context, ag *model.AgentConfig, mt
 		}, nil
 	}
 	if out.IsError {
-		return ExecResult{Text: out.ImmediateText, IsError: true}, fmt.Errorf("%s", out.ImmediateText)
+		return ExecResult{Text: out.ImmediateText, Attachments: out.Images, IsError: true}, fmt.Errorf("%s", out.ImmediateText)
 	}
-	return ExecResult{Text: out.ImmediateText}, nil
+	return ExecResult{Text: out.ImmediateText, Attachments: out.Images}, nil
 }
 
 func (r *Registry) executeWebhook(ctx context.Context, spec model.CustomToolSpec, meta ExecutionMeta, args map[string]any) (string, error) {
@@ -600,9 +613,13 @@ func (r *Registry) executeWebhook(ctx context.Context, spec model.CustomToolSpec
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	limit := min(512*1024, r.maxToolOutputBytes())
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
 		return "", err
+	}
+	if len(body) > limit {
+		body = append(body[:limit], []byte(fmt.Sprintf("\n[truncated: output exceeded %d byte limit]", limit))...)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return string(body), fmt.Errorf("webhook HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))

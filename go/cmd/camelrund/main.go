@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/qaml-ai/run/go/internal/events"
 	"github.com/qaml-ai/run/go/internal/fleet"
 	"github.com/qaml-ai/run/go/internal/llm"
+	"github.com/qaml-ai/run/go/internal/netguard"
 	"github.com/qaml-ai/run/go/internal/store"
 	"github.com/qaml-ai/run/go/internal/store/s3store"
 )
@@ -62,10 +64,20 @@ func openObjectStore(backend, fsRoot string, cfg config.Config) (store.ObjectSto
 	}
 }
 
+func applyMemoryLimit(cfg config.Config) (bool, int64) {
+	if cfg.MemoryLimitBytes <= 0 {
+		return false, 0
+	}
+	return true, debug.SetMemoryLimit(cfg.MemoryLimitBytes)
+}
+
 func main() {
 	cfg := config.LoadFromEnv()
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("config validation: %v", err)
+	}
+	if applied, _ := applyMemoryLimit(cfg); applied {
+		log.Printf("applied CAMELRUN_MEMORY_LIMIT=%d bytes", cfg.MemoryLimitBytes)
 	}
 	if cfg.WorkerID == "" {
 		cfg.WorkerID = crypto.RandomID("wrk", 6)
@@ -85,8 +97,13 @@ func main() {
 	defer closeStateObj()
 
 	st := s3store.New(stateObjStore, s3store.Options{
-		JournalBatchEvents: cfg.JournalBatchEvents,
-		JournalBatchMs:     cfg.JournalBatchMs,
+		JournalBatchEvents:   cfg.JournalBatchEvents,
+		JournalBatchMs:       cfg.JournalBatchMs,
+		MaxHeadSegments:      cfg.HeadMaxSegments,
+		MaxHeadEventSegments: cfg.HeadMaxEventSegments,
+		MaxHeadSteps:         cfg.HeadMaxSteps,
+		MaxHeadRunSummaries:  cfg.HeadMaxRunSummaries,
+		MaxHeadIdempKeys:     cfg.HeadMaxIdempKeys,
 	})
 	defer st.Close()
 
@@ -116,13 +133,20 @@ func main() {
 
 	broker := events.NewBroker()
 	tools := engine.NewRegistry(cfg.AllowLoopbackURLs)
+	tools.MaxToolOutputBytes = cfg.ToolOutputMaxBytes
 	llmClient := &llm.RouterClient{
 		Cfg:   cfg,
 		Store: st,
 		Vault: vault,
+		TenantHTTP: netguard.NewSafeHTTPClient(netguard.Options{
+			AllowLoopback: cfg.AllowLoopbackURLs,
+			RequireHTTPS:  !cfg.AllowLoopbackURLs,
+			Timeout:       5 * time.Minute,
+		}),
 	}
 	eng := &engine.Engine{
 		Store:  st,
+		Blobs:  blobs,
 		LLM:    llmClient,
 		Tools:  tools,
 		Broker: broker,

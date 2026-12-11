@@ -57,6 +57,9 @@ type runStorageDoc struct {
 	SettlementEnqueuedAt *int64            `json:"settlementEnqueuedAt,omitempty"`
 	ActiveParkID         *string           `json:"activeParkId,omitempty"`
 	ParkKind             string            `json:"parkKind,omitempty"`
+	TextRef              *model.BlobRef    `json:"textRef,omitempty"`
+	Attachments          []model.BlobRef   `json:"attachments,omitempty"`
+	Slimmed              bool              `json:"slimmed,omitempty"`
 	RunRev               int64             `json:"runRev,omitempty"`
 	RunnableKey          string            `json:"runnableKey,omitempty"`
 	SlotToken            string            `json:"slotToken,omitempty"`
@@ -89,6 +92,8 @@ func toRunStorageDoc(r model.RunRecord) runStorageDoc {
 		SettlementEnqueuedAt: r.SettlementEnqueuedAt,
 		ActiveParkID:         r.ActiveParkID,
 		ParkKind:             r.ParkKind,
+		TextRef:              r.TextRef,
+		Attachments:          r.Attachments,
 		InputDocs:            inDocs,
 	}
 }
@@ -121,6 +126,8 @@ func (d runStorageDoc) toModel() model.RunRecord {
 	r.SettlementEnqueuedAt = d.SettlementEnqueuedAt
 	r.ActiveParkID = d.ActiveParkID
 	r.ParkKind = d.ParkKind
+	r.TextRef = d.TextRef
+	r.Attachments = d.Attachments
 	if len(d.InputDocs) > 0 {
 		r.Inputs = make([]model.PendingInputView, 0, len(d.InputDocs))
 		for _, id := range d.InputDocs {
@@ -134,29 +141,32 @@ func (d runStorageDoc) toModel() model.RunRecord {
 }
 
 type agentHead struct {
-	AgentID            string                       `json:"agentId"`
-	TenantID           string                       `json:"tenantId"`
-	FenceEpoch         int64                        `json:"fenceEpoch"`
-	FenceOwner         string                       `json:"fenceOwner,omitempty"`
-	EntrySeq           int64                        `json:"entrySeq"`
-	EventSeq           int64                        `json:"eventSeq"`
-	JournalArchiveKey  string                       `json:"journalArchiveKey,omitempty"`
-	EventArchiveKey    string                       `json:"eventArchiveKey,omitempty"`
-	Segments           []journalSegmentRef          `json:"segments"`
-	EventSegments      []eventSegmentRef            `json:"eventSegments"`
-	InlineEvents       []model.AgentEventRecord     `json:"inlineEvents"`
-	ActiveRun          *runStorageDoc               `json:"activeRun,omitempty"`
-	QueuedRuns         []runStorageDoc              `json:"queuedRuns,omitempty"`
-	InputRuns          []runStorageDoc              `json:"inputRuns,omitempty"`
-	Steps              []model.RunStep              `json:"steps,omitempty"`
-	Steers             []model.AgentSteer           `json:"steers,omitempty"`
-	RunSummaries       []runStorageDoc              `json:"runSummaries,omitempty"`
-	PendingSettlements []model.SettlementOutboxItem `json:"pendingSettlements,omitempty"`
-	RecentIdempKeys    map[string]string            `json:"recentIdempKeys,omitempty"`
-	SteerSeq           int64                        `json:"steerSeq"`
-	CrashStrikes       int                          `json:"crashStrikes"`
-	CrashStrikesAt     int64                        `json:"crashStrikesAt"`
-	UpdatedAt          int64                        `json:"updatedAt"`
+	AgentID               string                       `json:"agentId"`
+	TenantID              string                       `json:"tenantId"`
+	FenceEpoch            int64                        `json:"fenceEpoch"`
+	FenceOwner            string                       `json:"fenceOwner,omitempty"`
+	EntrySeq              int64                        `json:"entrySeq"`
+	ActiveFromSeq         int64                        `json:"activeFromSeq,omitempty"`
+	EventSeq              int64                        `json:"eventSeq"`
+	JournalArchiveKey     string                       `json:"journalArchiveKey,omitempty"`
+	JournalArchiveLastSeq int64                        `json:"journalArchiveLastSeq,omitempty"`
+	EventArchiveKey       string                       `json:"eventArchiveKey,omitempty"`
+	Segments              []journalSegmentRef          `json:"segments"`
+	EventSegments         []eventSegmentRef            `json:"eventSegments"`
+	InlineEvents          []model.AgentEventRecord     `json:"inlineEvents"`
+	ActiveRun             *runStorageDoc               `json:"activeRun,omitempty"`
+	QueuedRuns            []runStorageDoc              `json:"queuedRuns,omitempty"`
+	InputRuns             []runStorageDoc              `json:"inputRuns,omitempty"`
+	Steps                 []model.RunStep              `json:"steps,omitempty"`
+	Steers                []model.AgentSteer           `json:"steers,omitempty"`
+	RunSummaries          []runStorageDoc              `json:"runSummaries,omitempty"`
+	PendingSettlements    []model.SettlementOutboxItem `json:"pendingSettlements,omitempty"`
+	RecentIdempKeys       map[string]string            `json:"recentIdempKeys,omitempty"`
+	RecentIdempOrder      []string                     `json:"recentIdempOrder,omitempty"`
+	SteerSeq              int64                        `json:"steerSeq"`
+	CrashStrikes          int                          `json:"crashStrikes"`
+	CrashStrikesAt        int64                        `json:"crashStrikesAt"`
+	UpdatedAt             int64                        `json:"updatedAt"`
 }
 
 type idempRunRef struct {
@@ -261,8 +271,9 @@ func (s *Store) flushEventsIfNeeded(ctx context.Context, agentID string, lease *
 		})
 		h.InlineEvents = nil
 
-		if len(h.EventSegments) > 32 {
-			rollN := len(h.EventSegments) - 16
+		maxEvSegs := s.maxHeadEventSegments()
+		if len(h.EventSegments) > maxEvSegs {
+			rollN := len(h.EventSegments) - max(1, maxEvSegs/2)
 			toArchive := append([]eventSegmentRef(nil), h.EventSegments[:rollN]...)
 			manKey := fmt.Sprintf("agents/%s/events/manifest_%010d_%010d_%s.json",
 				agentID, toArchive[0].FirstSeq, toArchive[len(toArchive)-1].LastSeq, crypto.RandomID("m", 4))
@@ -321,47 +332,181 @@ func (s *Store) putRunArchiveMonotonic(ctx context.Context, agentID string, doc 
 	return err
 }
 
-func upsertRunSummaryDoc(h *agentHead, doc runStorageDoc) {
+func slimTerminalSummary(d runStorageDoc) runStorageDoc {
+	if !d.Status.IsTerminal() || d.Slimmed {
+		return d
+	}
+	d.Slimmed = true
+	if len(d.Prompt) > 512 {
+		d.Prompt = d.Prompt[:512]
+	}
+	if len(d.Text) > 512 {
+		d.Text = d.Text[:512]
+	}
+	d.Output = nil
+	d.OutputSchema = nil
+	return d
+}
+
+func (s *Store) upsertRunSummaryDoc(h *agentHead, doc runStorageDoc) {
+	replaced := false
 	for i := range h.RunSummaries {
 		if h.RunSummaries[i].ID == doc.ID {
 			h.RunSummaries[i] = doc
-			return
+			replaced = true
+			break
 		}
 	}
-	h.RunSummaries = append([]runStorageDoc{doc}, h.RunSummaries...)
-	if len(h.RunSummaries) > 100 {
-		h.RunSummaries = h.RunSummaries[:100]
+	if !replaced {
+		h.RunSummaries = append([]runStorageDoc{doc}, h.RunSummaries...)
+	}
+
+	maxSummaries := s.maxHeadRunSummaries()
+	nonTermCount := 0
+	for i := range h.RunSummaries {
+		if i > 0 && h.RunSummaries[i].Status.IsTerminal() {
+			h.RunSummaries[i] = slimTerminalSummary(h.RunSummaries[i])
+		}
+		if !h.RunSummaries[i].Status.IsTerminal() {
+			nonTermCount++
+		}
+	}
+	if len(h.RunSummaries) <= maxSummaries {
+		return
+	}
+	termBudget := max(0, maxSummaries-nonTermCount)
+	termKept := 0
+	trimmed := make([]runStorageDoc, 0, min(len(h.RunSummaries), maxSummaries+nonTermCount))
+	for i := range h.RunSummaries {
+		rs := h.RunSummaries[i]
+		if !rs.Status.IsTerminal() {
+			trimmed = append(trimmed, rs)
+			continue
+		}
+		if termKept < termBudget {
+			if i > 0 {
+				rs = slimTerminalSummary(rs)
+			}
+			trimmed = append(trimmed, rs)
+			termKept++
+		}
+	}
+	h.RunSummaries = trimmed
+}
+
+func removeRunSteps(h *agentHead, runID string) {
+	if len(h.Steps) == 0 || runID == "" {
+		return
+	}
+	keep := h.Steps[:0]
+	for _, st := range h.Steps {
+		if st.RunID != runID {
+			keep = append(keep, st)
+		}
+	}
+	h.Steps = keep
+}
+
+func (s *Store) trimHeadSteps(h *agentHead) {
+	maxSteps := s.maxHeadSteps()
+	if maxSteps <= 0 || len(h.Steps) <= maxSteps {
+		return
+	}
+	activeCount := 0
+	for _, st := range h.Steps {
+		if st.Status == "running" || st.Status == "pending" || st.Status == "waiting" {
+			activeCount++
+		}
+	}
+	termBudget := max(0, maxSteps-activeCount)
+	keep := make([]bool, len(h.Steps))
+	termKept := 0
+	for i := len(h.Steps) - 1; i >= 0; i-- {
+		st := h.Steps[i]
+		if st.Status == "running" || st.Status == "pending" || st.Status == "waiting" {
+			keep[i] = true
+			continue
+		}
+		if termKept < termBudget {
+			keep[i] = true
+			termKept++
+		}
+	}
+	trimmed := make([]model.RunStep, 0, activeCount+termKept)
+	for i, st := range h.Steps {
+		if keep[i] {
+			trimmed = append(trimmed, st)
+		}
+	}
+	h.Steps = trimmed
+}
+
+func (s *Store) recordHeadIdempKey(h *agentHead, idempHash, runID string) {
+	if idempHash == "" {
+		return
+	}
+	if h.RecentIdempKeys == nil {
+		h.RecentIdempKeys = make(map[string]string)
+	}
+	if len(h.RecentIdempKeys) > 0 && len(h.RecentIdempOrder) == 0 {
+		existing := make([]string, 0, len(h.RecentIdempKeys))
+		for k := range h.RecentIdempKeys {
+			existing = append(existing, k)
+		}
+		sort.Strings(existing)
+		h.RecentIdempOrder = existing
+	}
+	if _, exists := h.RecentIdempKeys[idempHash]; exists {
+		filtered := h.RecentIdempOrder[:0]
+		for _, k := range h.RecentIdempOrder {
+			if k != idempHash {
+				filtered = append(filtered, k)
+			}
+		}
+		h.RecentIdempOrder = filtered
+	}
+	h.RecentIdempKeys[idempHash] = runID
+	h.RecentIdempOrder = append(h.RecentIdempOrder, idempHash)
+
+	maxKeys := s.maxHeadIdempKeys()
+	for maxKeys > 0 && len(h.RecentIdempKeys) > maxKeys && len(h.RecentIdempOrder) > 0 {
+		oldest := h.RecentIdempOrder[0]
+		h.RecentIdempOrder = h.RecentIdempOrder[1:]
+		if oldest != idempHash {
+			delete(h.RecentIdempKeys, oldest)
+		}
 	}
 }
 
-func upsertRunSummary(h *agentHead, r model.RunRecord) {
-	upsertRunSummaryDoc(h, toRunStorageDoc(r))
-}
-
-func (s *Store) findRunInHead(h *agentHead, runID string) (*model.RunRecord, bool) {
+func (s *Store) findRunInHeadDetailed(h *agentHead, runID string) (*model.RunRecord, bool, bool) {
 	if h.ActiveRun != nil && h.ActiveRun.ID == runID {
 		m := h.ActiveRun.toModel()
-		return &m, true
+		return &m, false, true
 	}
 	for i := range h.QueuedRuns {
 		if h.QueuedRuns[i].ID == runID {
 			m := h.QueuedRuns[i].toModel()
-			return &m, true
+			return &m, false, true
 		}
 	}
 	for i := range h.InputRuns {
 		if h.InputRuns[i].ID == runID {
 			m := h.InputRuns[i].toModel()
-			return &m, true
+			return &m, false, true
 		}
 	}
 	for i := range h.RunSummaries {
 		if h.RunSummaries[i].ID == runID {
 			m := h.RunSummaries[i].toModel()
-			return &m, true
+			return &m, h.RunSummaries[i].Slimmed, true
 		}
 	}
-	return nil, false
+	return nil, false, false
+}
+
+func (s *Store) findRunInHead(h *agentHead, runID string) (*model.RunRecord, bool) {
+	r, _, ok := s.findRunInHeadDetailed(h, runID)
+	return r, ok
 }
 
 func (s *Store) CheckRateLimit(ctx context.Context, tenantID, bucketKey string, cost float64, now int64) error {
@@ -448,7 +593,7 @@ func (s *Store) CreateRun(ctx context.Context, run model.RunRecord) (*model.RunR
 				}
 				archived := toRunStorageDocPreservingMeta(ir, idoc, true)
 				archived.RunnableKey = ""
-				upsertRunSummaryDoc(h, archived)
+				s.upsertRunSummaryDoc(h, archived)
 				supersededArchived = append(supersededArchived, archived)
 			}
 			h.InputRuns = nil
@@ -457,17 +602,9 @@ func (s *Store) CreateRun(ctx context.Context, run model.RunRecord) (*model.RunR
 		createdDoc.RunRev = 1
 		createdDoc.RunnableKey = runnableKey(run.StartedAt, run.AgentID, run.ID)
 		h.QueuedRuns = append(h.QueuedRuns, createdDoc)
-		upsertRunSummaryDoc(h, createdDoc)
+		s.upsertRunSummaryDoc(h, createdDoc)
 		if idempHash != "" {
-			h.RecentIdempKeys[idempHash] = run.ID
-			if len(h.RecentIdempKeys) > 256 {
-				for k := range h.RecentIdempKeys {
-					if k != idempHash {
-						delete(h.RecentIdempKeys, k)
-						break
-					}
-				}
-			}
+			s.recordHeadIdempKey(h, idempHash, run.ID)
 		}
 		h.UpdatedAt = run.StartedAt
 		return nil
@@ -509,13 +646,20 @@ func (s *Store) CreateRun(ctx context.Context, run model.RunRecord) (*model.RunR
 }
 
 func (s *Store) GetRun(ctx context.Context, agentID, runID string) (*model.RunRecord, error) {
+	var slimFallback *model.RunRecord
 	if h, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID)); err == nil {
-		if r, ok := s.findRunInHead(&h, runID); ok {
-			return r, nil
+		if r, slimmed, ok := s.findRunInHeadDetailed(&h, runID); ok {
+			if !slimmed {
+				return r, nil
+			}
+			slimFallback = r
 		}
 	}
 	doc, _, err := getJSON[runStorageDoc](ctx, s.blobs, agentRunObjKey(agentID, runID))
 	if errors.Is(err, store.ErrObjectNotFound) {
+		if slimFallback != nil {
+			return slimFallback, nil
+		}
 		return nil, store.ErrNotFound
 	}
 	if err != nil {
@@ -584,7 +728,10 @@ func (s *Store) QueueSteer(ctx context.Context, steer model.AgentSteer, follower
 		h.SteerSeq++
 		steer.ID = h.SteerSeq
 		h.Steers = append(h.Steers, steer)
-		upsertRunSummaryDoc(h, followerDoc)
+		s.upsertRunSummaryDoc(h, followerDoc)
+		if followerRun.IdempotencyKey != nil && *followerRun.IdempotencyKey != "" {
+			s.recordHeadIdempKey(h, hashHex(*followerRun.IdempotencyKey), followerRun.ID)
+		}
 		h.UpdatedAt = steer.CreatedAt
 		return nil
 	})
@@ -653,7 +800,8 @@ func (s *Store) CancelRun(ctx context.Context, agentID, runID string, now int64)
 			doc := toRunStorageDocPreservingMeta(r, prev, true)
 			doc.RunnableKey = ""
 			doc.SlotToken = ""
-			upsertRunSummaryDoc(h, doc)
+			s.upsertRunSummaryDoc(h, doc)
+			removeRunSteps(h, r.ID)
 			cancelledDocs = append(cancelledDocs, doc)
 			if r.ID == runID {
 				cp := r
@@ -775,7 +923,8 @@ func (s *Store) AbortRuns(ctx context.Context, agentID string, keepQueued, super
 			doc := toRunStorageDocPreservingMeta(r, d, true)
 			doc.RunnableKey = ""
 			doc.SlotToken = ""
-			upsertRunSummaryDoc(h, doc)
+			s.upsertRunSummaryDoc(h, doc)
+			removeRunSteps(h, r.ID)
 			cancelled = append(cancelled, r.ID)
 			cancelledDocs = append(cancelledDocs, doc)
 			rid := r.ID
@@ -926,7 +1075,7 @@ func (s *Store) RespondToInput(ctx context.Context, agentID, inputID string, p s
 				updatedRun = &r
 				h.QueuedRuns = append(h.QueuedRuns, updatedDoc)
 				h.InputRuns = append(h.InputRuns[:idx], h.InputRuns[idx+1:]...)
-				upsertRunSummaryDoc(h, updatedDoc)
+				s.upsertRunSummaryDoc(h, updatedDoc)
 				rid := r.ID
 				appendHeadEvent(h, &rid, "input_resolved", map[string]any{
 					"id":     inputID,
@@ -992,7 +1141,18 @@ func (s *Store) ListAgentEntries(ctx context.Context, agentID string) ([]model.A
 	if err != nil {
 		return nil, err
 	}
-	return s.loadAllAgentEntries(ctx, &h)
+	return s.loadAgentEntriesSince(ctx, &h, 0)
+}
+
+func (s *Store) ListActiveAgentEntries(ctx context.Context, agentID string) ([]model.AgentEntry, error) {
+	h, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID))
+	if errors.Is(err, store.ErrObjectNotFound) {
+		return []model.AgentEntry{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.loadAgentEntriesSince(ctx, &h, h.ActiveFromSeq)
 }
 
 func (s *Store) GetEvents(ctx context.Context, agentID string, after int64, latest bool, runID string, limit int) ([]model.AgentEventRecord, int64, error) {

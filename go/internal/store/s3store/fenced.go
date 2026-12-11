@@ -61,6 +61,12 @@ func (s *Store) appendEntriesFenced(ctx context.Context, lease model.AgentLease,
 				e.ID = seq
 				e.Seq = seq
 				e.AgentID = lease.AgentID
+				switch e.Kind {
+				case model.EntryCompaction:
+					h.ActiveFromSeq = seq
+				case model.EntryReset:
+					h.ActiveFromSeq = seq + 1
+				}
 				committed = append(committed, e)
 			}
 			segKey := fmt.Sprintf("agents/%s/journal/e%010d/seg_%010d_%010d_%s.json",
@@ -82,26 +88,8 @@ func (s *Store) appendEntriesFenced(ctx context.Context, lease model.AgentLease,
 			h.EntrySeq = seq
 		}
 
-		if len(h.Segments) > 32 {
-			rollN := len(h.Segments) - 16
-			toArchive := append([]journalSegmentRef(nil), h.Segments[:rollN]...)
-			manKey := fmt.Sprintf("agents/%s/journal/e%010d/manifest_%010d_%010d_%s.json",
-				lease.AgentID, lease.Epoch, toArchive[0].FirstSeq, toArchive[len(toArchive)-1].LastSeq, crypto.RandomID("jm", 3))
-			man := journalManifestDoc{
-				PrevKey:  h.JournalArchiveKey,
-				FirstSeq: toArchive[0].FirstSeq,
-				LastSeq:  toArchive[len(toArchive)-1].LastSeq,
-				Segments: toArchive,
-			}
-			manBytes, mErr := json.Marshal(man)
-			if mErr != nil {
-				return nil, mErr
-			}
-			if _, pErr := s.blobs.PutIfNotExists(ctx, manKey, manBytes, "application/json"); pErr != nil && !errors.Is(pErr, store.ErrPreconditionFailed) {
-				return nil, pErr
-			}
-			h.JournalArchiveKey = manKey
-			h.Segments = append([]journalSegmentRef(nil), h.Segments[rollN:]...)
+		if rErr := s.rollJournalSegments(ctx, lease.AgentID, lease.Epoch, &h); rErr != nil {
+			return nil, rErr
 		}
 
 		if extraMutate != nil {
@@ -184,13 +172,22 @@ func (s *Store) BeginRunFenced(ctx context.Context, lease model.AgentLease, runI
 	}
 
 	var toAdd []model.AgentEntry
-	if prompt != "" && !queuedDoc.UserEntryRecorded {
+	if (prompt != "" || queuedDoc.TextRef != nil || len(queuedDoc.Attachments) > 0) && !queuedDoc.UserEntryRecorded {
+		toks := model.EstimateTokens(prompt)
+		if queuedDoc.TextRef != nil && queuedDoc.TextRef.SizeBytes > int64(len(prompt)) {
+			toks = int(queuedDoc.TextRef.SizeBytes+3) / 4
+		}
+		toks += len(queuedDoc.Attachments) * 1000
 		toAdd = append(toAdd, model.AgentEntry{
-			RunID:     &runID,
-			Kind:      model.EntryUser,
-			Role:      "user",
-			Content:   model.StoredMessageContent{Text: prompt},
-			TokensEst: model.EstimateTokens(prompt),
+			RunID: &runID,
+			Kind:  model.EntryUser,
+			Role:  "user",
+			Content: model.StoredMessageContent{
+				Text:        prompt,
+				TextRef:     queuedDoc.TextRef,
+				Attachments: queuedDoc.Attachments,
+			},
+			TokensEst: toks,
 			CreatedAt: now,
 		})
 	}
@@ -222,7 +219,7 @@ func (s *Store) BeginRunFenced(ctx context.Context, lease model.AgentLease, runI
 				}
 				doc.ActiveRun = &stored
 				promoted = &stored
-				upsertRunSummaryDoc(doc, stored)
+				s.upsertRunSummaryDoc(doc, stored)
 				continue
 			}
 			remainQ = append(remainQ, qd)
@@ -261,6 +258,7 @@ func (s *Store) CreateRunStepFenced(ctx context.Context, lease model.AgentLease,
 			step.ArgsJSON = json.RawMessage(`{}`)
 		}
 		h.Steps = append(h.Steps, step)
+		s.trimHeadSteps(h)
 		h.UpdatedAt = step.UpdatedAt
 		return nil
 	})
@@ -319,13 +317,14 @@ func (s *Store) CommitModelTurnFenced(ctx context.Context, lease model.AgentLeas
 			pt.Attempts = 0
 			h.Steps = append(h.Steps, pt)
 		}
+		s.trimHeadSteps(h)
 		if h.ActiveRun != nil && h.ActiveRun.ID == p.RunID {
 			r := h.ActiveRun.toModel()
 			r.Text = p.AssistantText
 			r.Usage = p.Usage
 			stored := toRunStorageDocPreservingMeta(r, *h.ActiveRun, true)
 			h.ActiveRun = &stored
-			upsertRunSummaryDoc(h, stored)
+			s.upsertRunSummaryDoc(h, stored)
 		}
 		h.UpdatedAt = p.Now
 		return nil
@@ -337,18 +336,34 @@ func (s *Store) CommitModelTurnFenced(ctx context.Context, lease model.AgentLeas
 }
 
 func (s *Store) CommitToolResultFenced(ctx context.Context, lease model.AgentLease, p store.CommitToolResultParams) (*model.AgentEntry, error) {
-	resRaw, _ := json.Marshal(map[string]any{"text": p.ResultText, "isError": p.IsError})
+	stepPreview := p.ResultText
+	if len(stepPreview) > 1024 {
+		stepPreview = stepPreview[:1024] + "...[truncated]"
+	}
+	resRaw, _ := json.Marshal(map[string]any{
+		"text":       stepPreview,
+		"isError":    p.IsError,
+		"hasBlobRef": p.TextRef != nil,
+		"attCount":   len(p.Attachments),
+	})
+	toks := model.EstimateTokens(p.ResultText)
+	if p.TextRef != nil && p.TextRef.SizeBytes > int64(len(p.ResultText)) {
+		toks = int(p.TextRef.SizeBytes+3) / 4
+	}
+	toks += len(p.Attachments) * 1000
 	entries, err := s.appendEntriesFenced(ctx, lease, []model.AgentEntry{{
 		RunID: &p.RunID,
 		Kind:  model.EntryToolResult,
 		Role:  "tool",
 		Content: model.StoredMessageContent{
-			Text:       p.ResultText,
-			ToolCallID: p.ToolCallID,
-			ToolName:   p.ToolName,
-			IsError:    p.IsError,
+			Text:        p.ResultText,
+			TextRef:     p.TextRef,
+			Attachments: p.Attachments,
+			ToolCallID:  p.ToolCallID,
+			ToolName:    p.ToolName,
+			IsError:     p.IsError,
 		},
-		TokensEst: model.EstimateTokens(p.ResultText),
+		TokensEst: toks,
 		CreatedAt: p.Now,
 	}}, func(h *agentHead) error {
 		for i := range h.Steps {
@@ -360,12 +375,13 @@ func (s *Store) CommitToolResultFenced(ctx context.Context, lease model.AgentLea
 				break
 			}
 		}
+		s.trimHeadSteps(h)
 		if h.ActiveRun != nil && h.ActiveRun.ID == p.RunID {
 			r := h.ActiveRun.toModel()
 			r.ToolCalls = append(r.ToolCalls, p.ToolSummary)
 			stored := toRunStorageDocPreservingMeta(r, *h.ActiveRun, true)
 			h.ActiveRun = &stored
-			upsertRunSummaryDoc(h, stored)
+			s.upsertRunSummaryDoc(h, stored)
 		}
 		h.UpdatedAt = p.Now
 		return nil
@@ -403,12 +419,21 @@ func (s *Store) DrainSteersFenced(ctx context.Context, lease model.AgentLease, r
 	for _, sr := range unconsumed {
 		rid := sr.SteerRunID
 		steerIDs[sr.ID] = true
+		toks := model.EstimateTokens(sr.Prompt)
+		if sr.TextRef != nil && sr.TextRef.SizeBytes > int64(len(sr.Prompt)) {
+			toks = int(sr.TextRef.SizeBytes+3) / 4
+		}
+		toks += len(sr.Attachments) * 1000
 		toAdd = append(toAdd, model.AgentEntry{
-			RunID:     &rid,
-			Kind:      model.EntryUser,
-			Role:      "user",
-			Content:   model.StoredMessageContent{Text: sr.Prompt},
-			TokensEst: model.EstimateTokens(sr.Prompt),
+			RunID: &rid,
+			Kind:  model.EntryUser,
+			Role:  "user",
+			Content: model.StoredMessageContent{
+				Text:        sr.Prompt,
+				TextRef:     sr.TextRef,
+				Attachments: sr.Attachments,
+			},
+			TokensEst: toks,
 			CreatedAt: now,
 		})
 	}
@@ -473,7 +498,7 @@ func (s *Store) ParkRunForInputFenced(ctx context.Context, lease model.AgentLeas
 		stored.SlotToken = ""
 		h.InputRuns = append(h.InputRuns, stored)
 		h.ActiveRun = nil
-		upsertRunSummaryDoc(h, stored)
+		s.upsertRunSummaryDoc(h, stored)
 		parkedDoc = &stored
 		ev = appendHeadEvent(h, &p.RunID, "input_required", map[string]any{
 			"inputId":    p.InputID,
@@ -622,15 +647,8 @@ func (s *Store) CommitRunTerminalFenced(ctx context.Context, lease model.AgentLe
 		stored.SlotToken = ""
 		finalDoc = &stored
 		h.ActiveRun = nil
-		upsertRunSummaryDoc(h, stored)
-
-		var keepSteps []model.RunStep
-		for _, st := range h.Steps {
-			if st.RunID != p.RunID {
-				keepSteps = append(keepSteps, st)
-			}
-		}
-		h.Steps = keepSteps
+		s.upsertRunSummaryDoc(h, stored)
+		removeRunSteps(h, p.RunID)
 
 		for i := range h.RunSummaries {
 			if h.RunSummaries[i].BatchedInto != nil && *h.RunSummaries[i].BatchedInto == p.RunID && !h.RunSummaries[i].Status.IsTerminal() {

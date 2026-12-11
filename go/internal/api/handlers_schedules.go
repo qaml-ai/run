@@ -42,7 +42,7 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		Enabled         *bool  `json:"enabled"`
 		Prompt          string `json:"prompt"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}

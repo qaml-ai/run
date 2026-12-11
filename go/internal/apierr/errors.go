@@ -123,6 +123,7 @@ var Codes = map[string]CodeInfo{
 	"model_key_missing":       {Status: http.StatusServiceUnavailable},
 	"model_cost_unresolved":   {Status: http.StatusServiceUnavailable, Retryable: true},
 	"compaction_failed":       {Status: http.StatusBadGateway},
+	"context_too_large":       {Status: http.StatusBadRequest},
 	"output_schema_invalid":   {Status: http.StatusUnprocessableEntity},
 	"runaway_output":          {Status: http.StatusBadGateway},
 
@@ -134,10 +135,11 @@ var Codes = map[string]CodeInfo{
 	"settlement_failed":    {Status: http.StatusServiceUnavailable, Retryable: true},
 	"settlement_pending":   {Status: http.StatusServiceUnavailable, Retryable: true},
 
-	"repo_not_found":    {Status: http.StatusNotFound},
-	"file_not_found":    {Status: http.StatusNotFound},
-	"owner_unavailable": {Status: http.StatusServiceUnavailable, Retryable: true},
-	"internal_error":    {Status: http.StatusInternalServerError},
+	"repo_not_found":        {Status: http.StatusNotFound},
+	"file_not_found":        {Status: http.StatusNotFound},
+	"owner_unavailable":     {Status: http.StatusServiceUnavailable, Retryable: true},
+	"owner_outcome_unknown": {Status: http.StatusGatewayTimeout, Retryable: false},
+	"internal_error":        {Status: http.StatusInternalServerError},
 }
 
 // Error is a structured API error serialized as { "error": { ... } }.

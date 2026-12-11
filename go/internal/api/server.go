@@ -91,8 +91,13 @@ func NewServer(
 			return nil, err
 		}
 	}
-	if eng != nil && eng.OpenRouterPrices == nil {
-		eng.OpenRouterPrices = llm.NewOpenRouterPriceTable(cfg.OpenRouterPricesURL, blobs, nil)
+	if eng != nil {
+		if eng.Blobs == nil {
+			eng.Blobs = blobs
+		}
+		if eng.OpenRouterPrices == nil {
+			eng.OpenRouterPrices = llm.NewOpenRouterPriceTable(cfg.OpenRouterPricesURL, blobs, nil)
+		}
 	}
 
 	tools.Store = st
@@ -100,6 +105,9 @@ func NewServer(
 	tools.WSHub = wsHub
 	tools.MCP = mcpCli
 	tools.Sandbox = sb
+	if tools.MaxToolOutputBytes <= 0 && cfg.ToolOutputMaxBytes > 0 {
+		tools.MaxToolOutputBytes = cfg.ToolOutputMaxBytes
+	}
 	if runner != nil {
 		tools.WakeFn = runner.Wake
 	}
@@ -269,7 +277,25 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v2/workflows/{handle}", s.handleGetWorkflowByHandle)
 	mux.HandleFunc("POST /v2/workflows/{handle}/cancel", s.handleCancelWorkflowByHandle)
 
-	return s.withCORS(s.withPeerHopGuard(mux))
+	return s.withCORS(s.withMaxBodyBytes(s.withPeerHopGuard(mux)))
+}
+
+const defaultMaxRequestBodyBytes int64 = 8 * 1024 * 1024
+
+func (s *Server) maxRequestBodyBytes() int64 {
+	if s != nil && s.Cfg.MaxRequestBodyBytes > 0 {
+		return s.Cfg.MaxRequestBodyBytes
+	}
+	return defaultMaxRequestBodyBytes
+}
+
+func (s *Server) withMaxBodyBytes(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil && r.Body != http.NoBody {
+			r.Body = http.MaxBytesReader(w, r.Body, s.maxRequestBodyBytes())
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) withCORS(next http.Handler) http.Handler {
@@ -311,12 +337,27 @@ func (s *Server) requireAdmin(r *http.Request) error {
 	return nil
 }
 
-func readJSON(r *http.Request, dst any) error {
+func (s *Server) readJSON(r *http.Request, dst any) error {
 	if r.Body == nil {
 		return apierr.New("invalid_json", "Request body is required")
 	}
 	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024))
+	limit := s.maxRequestBodyBytes()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return apierr.New("payload_too_large", "Request body exceeds maximum size limit")
+		}
+		return apierr.New("invalid_json", err.Error())
+	}
+	if int64(len(raw)) > limit {
+		return apierr.New("payload_too_large", "Request body exceeds maximum size limit")
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return apierr.New("invalid_json", "Empty JSON body")
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	if err := dec.Decode(dst); err != nil {
 		if errors.Is(err, io.EOF) {
 			return apierr.New("invalid_json", "Empty JSON body")
@@ -326,17 +367,22 @@ func readJSON(r *http.Request, dst any) error {
 	return nil
 }
 
-func readOptionalJSON(r *http.Request, dst any) error {
+func (s *Server) readOptionalJSON(r *http.Request, dst any) error {
 	if r.Body == nil {
 		return nil
 	}
 	defer r.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxForwardBodyBytes+1))
+	limit := s.maxRequestBodyBytes()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
-		return err
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return apierr.New("payload_too_large", "Request body exceeds maximum size limit")
+		}
+		return apierr.New("invalid_json", err.Error())
 	}
-	if len(raw) > maxForwardBodyBytes {
-		return apierr.New("payload_too_large", "Request body exceeds 4 MiB limit")
+	if int64(len(raw)) > limit {
+		return apierr.New("payload_too_large", "Request body exceeds maximum size limit")
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return nil

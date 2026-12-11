@@ -50,6 +50,7 @@ const crashStrikeWindowMs = 10 * 60 * 1000
 // Engine executes durable, lease-fenced agent runs.
 type Engine struct {
 	Store                store.Store
+	Blobs                store.ObjectStore
 	LLM                  llm.Client
 	Tools                *Registry
 	Broker               *events.Broker
@@ -57,6 +58,83 @@ type Engine struct {
 	OpenRouterPrices     *llm.OpenRouterPriceTable
 	OnSettlementEnqueued func()
 	OnJobEnqueued        func()
+}
+
+func (e *Engine) blobStore() store.ObjectStore {
+	if e != nil && e.Blobs != nil {
+		return e.Blobs
+	}
+	type objectStorer interface {
+		ObjectStore() store.ObjectStore
+	}
+	if e != nil {
+		if os, ok := e.Store.(objectStorer); ok {
+			return os.ObjectStore()
+		}
+	}
+	return nil
+}
+
+func (e *Engine) blobSpillBytes() int {
+	if e != nil && e.Cfg.BlobSpillBytes > 0 {
+		return e.Cfg.BlobSpillBytes
+	}
+	return defaultBlobSpillBytes
+}
+
+func (e *Engine) toolOutputMaxBytes() int {
+	if e != nil && e.Cfg.ToolOutputMaxBytes > 0 {
+		return e.Cfg.ToolOutputMaxBytes
+	}
+	return defaultToolOutputMaxBytes
+}
+
+func (e *Engine) rehydrateOpts() RehydrateOptions {
+	if e == nil {
+		return RehydrateOptions{}
+	}
+	return RehydrateOptions{
+		ActiveImageWindow: e.Cfg.ActiveImageWindow,
+		HasImageWindow:    e.Cfg.ActiveImageWindow > 0,
+		MaxRehydrateBytes: e.Cfg.MaxRehydrateBytes,
+		RecentTextWindow:  defaultRecentTextWindow,
+	}
+}
+
+func (e *Engine) prepareToolResultForCommit(ctx context.Context, ag *model.AgentConfig, rawText string, atts []model.RunAttachment) (string, *model.BlobRef, []model.BlobRef, error) {
+	cappedText, truncated := CapToolOutput(rawText, e.toolOutputMaxBytes())
+	blobs := e.blobStore()
+	if blobs == nil {
+		return cappedText, nil, nil, nil
+	}
+	tenantID := ""
+	agentID := ""
+	if ag != nil {
+		tenantID = ag.TenantID
+		agentID = ag.ID
+	}
+	maxInline := e.Cfg.MaxRequestBodyBytes
+	if maxInline <= 0 {
+		maxInline = 8 * 1024 * 1024
+	}
+	rewritten, inlineRefs, err := SpillInlineDataURLs(ctx, blobs, tenantID, agentID, cappedText, maxInline)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	var attRefs []model.BlobRef
+	attRefs = append(attRefs, inlineRefs...)
+	for _, a := range atts {
+		ref, sErr := SpillAttachment(ctx, blobs, tenantID, agentID, a, maxInline)
+		if sErr != nil {
+			return "", nil, nil, sErr
+		}
+		attRefs = append(attRefs, ref)
+	}
+	storedText, textRef, err := SpillTextIfLarge(ctx, blobs, tenantID, agentID, rewritten, e.blobSpillBytes(), truncated)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return storedText, textRef, attRefs, nil
 }
 
 func (e *Engine) notifySettlementEnqueued() {
@@ -94,6 +172,28 @@ func (e *Engine) isPlatformBilled(ctx context.Context, ag *model.AgentConfig, ru
 		}
 	}
 	return true
+}
+
+func (e *Engine) modelContextWindow(ctx context.Context, ag *model.AgentConfig, run *model.RunRecord, concreteModel string) int {
+	var declared map[string]model.DeclaredModelSpec
+	if ref, err := llm.ParseModelRef(concreteModel, e.Cfg.DefaultModel); err == nil && !ref.IsMock && e.Store != nil && ag != nil && ag.TenantID != "" {
+		scope := "default"
+		if run != nil && run.KeyScope != nil && strings.TrimSpace(*run.KeyScope) != "" {
+			scope = strings.TrimSpace(*run.KeyScope)
+		} else if ag.KeyScope != nil && strings.TrimSpace(*ag.KeyScope) != "" {
+			scope = strings.TrimSpace(*ag.KeyScope)
+		}
+		for _, cand := range ref.Candidates {
+			if pk, gErr := e.Store.GetProviderKey(ctx, ag.TenantID, scope, cand); gErr == nil && strings.TrimSpace(pk.ModelsJSON) != "" {
+				var parsed map[string]model.DeclaredModelSpec
+				if json.Unmarshal([]byte(pk.ModelsJSON), &parsed) == nil && len(parsed) > 0 {
+					declared = parsed
+					break
+				}
+			}
+		}
+	}
+	return llm.LookupModelContextWindow(concreteModel, e.Cfg.DefaultModel, declared)
 }
 
 func startLeaseRenewer(parentCtx context.Context, st store.Store, lease model.AgentLease, leaseTTL, renewEvery time.Duration, runID string, slotTTL time.Duration) (context.Context, context.CancelFunc, <-chan struct{}) {
@@ -442,11 +542,18 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 				"", false, releaseLease)
 		}
 
-		entries, err := e.Store.ListAgentEntries(runCtx, ag.ID)
+		entries, err := e.Store.ListActiveAgentEntries(runCtx, ag.ID)
 		if err != nil {
 			return err
 		}
-		sysPrompt, llmMsgs := BuildContext(ag.Instructions, entries)
+		sysPrompt, llmMsgs, rErr := BuildContextWithRehydration(runCtx, e.blobStore(), ag.Instructions, entries, e.rehydrateOpts())
+		if rErr != nil {
+			if errors.Is(rErr, store.ErrObjectNotFound) {
+				return e.failRunTerminal(runCtx, lease, ag, latestRun, &accUsage, segStartedAt,
+					"internal_error", rErr.Error(), "", false, releaseLease)
+			}
+			return rErr
+		}
 		toolSchemas := e.Tools.BuildSchemas(ag)
 
 		if e.isPlatformBilled(runCtx, ag, latestRun, concreteModel) {
@@ -460,6 +567,52 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 				return e.failRunTerminal(runCtx, lease, ag, latestRun, &accUsage, segStartedAt,
 					"model_price_unknown",
 					fmt.Sprintf("Model '%s' has no known price", concreteModel),
+					"", false, releaseLease)
+			}
+		}
+
+		ctxWin := e.modelContextWindow(runCtx, ag, latestRun, concreteModel)
+		thresholdTok := autoCompactThresholdTokens(e.Cfg, ag, ctxWin)
+		estTokens := EstimateContextTokens(sysPrompt, llmMsgs, toolSchemas)
+		estBytes := EstimateContextBytes(sysPrompt, llmMsgs, toolSchemas)
+		needsCompact := !e.Cfg.AutoCompactDisabled &&
+			((thresholdTok > 0 && estTokens > thresholdTok) || (e.Cfg.AutoCompactMaxBytes > 0 && estBytes > e.Cfg.AutoCompactMaxBytes))
+		if needsCompact && e.LLM != nil {
+			keyScopeCompact := derefStr(ag.KeyScope)
+			if latestRun.KeyScope != nil {
+				keyScopeCompact = *latestRun.KeyScope
+			}
+			_, compEv, cErr := e.compactHistoryWithLease(runCtx, ag, lease, concreteModel, keyScopeCompact, "", nowMs(), &runID)
+			if cErr != nil {
+				var ae *apierr.Error
+				if errors.As(cErr, &ae) {
+					return e.failRunTerminal(runCtx, lease, ag, latestRun, &accUsage, segStartedAt,
+						ae.Code, ae.Message, ae.ProviderError, false, releaseLease)
+				}
+				return cErr
+			}
+			if compEv != nil {
+				e.publishEvent(ag.ID, *compEv)
+			}
+			entries, err = e.Store.ListActiveAgentEntries(runCtx, ag.ID)
+			if err != nil {
+				return err
+			}
+			sysPrompt, llmMsgs, rErr = BuildContextWithRehydration(runCtx, e.blobStore(), ag.Instructions, entries, e.rehydrateOpts())
+			if rErr != nil {
+				if errors.Is(rErr, store.ErrObjectNotFound) {
+					return e.failRunTerminal(runCtx, lease, ag, latestRun, &accUsage, segStartedAt,
+						"internal_error", rErr.Error(), "", false, releaseLease)
+				}
+				return rErr
+			}
+			estTokens = EstimateContextTokens(sysPrompt, llmMsgs, toolSchemas)
+			estBytes = EstimateContextBytes(sysPrompt, llmMsgs, toolSchemas)
+			if (thresholdTok > 0 && estTokens > thresholdTok) || (e.Cfg.AutoCompactMaxBytes > 0 && estBytes > e.Cfg.AutoCompactMaxBytes) {
+				return e.failRunTerminal(runCtx, lease, ag, latestRun, &accUsage, segStartedAt,
+					"context_too_large",
+					fmt.Sprintf("Active context (%d est tokens, %d bytes) exceeds compaction threshold (%d tokens) even after compaction",
+						estTokens, estBytes, thresholdTok),
 					"", false, releaseLease)
 			}
 		}
@@ -798,13 +951,19 @@ func (e *Engine) resumeFromParkedWait(ctx context.Context, lease model.AgentLeas
 	if isErr {
 		stepStatus = "failed"
 	}
+	storedText, textRef, attRefs, sErr := e.prepareToolResultForCommit(ctx, ag, resText, nil)
+	if sErr != nil {
+		return false, sErr
+	}
 	if _, err := e.Store.CommitToolResultFenced(ctx, lease, store.CommitToolResultParams{
 		RunID:       run.ID,
 		StepID:      stepID,
 		StepStatus:  stepStatus,
 		ToolCallID:  toolCallID,
 		ToolName:    toolName,
-		ResultText:  resText,
+		ResultText:  storedText,
+		TextRef:     textRef,
+		Attachments: attRefs,
 		IsError:     isErr,
 		ErrorText:   errText,
 		ToolSummary: model.ToolCallSummary{ID: toolCallID, Name: toolName, OK: !isErr},
@@ -927,13 +1086,19 @@ func (e *Engine) executeToolStep(ctx context.Context, lease model.AgentLease, ag
 		default:
 			return true, nil
 		}
+		storedText, textRef, attRefs, sErr := e.prepareToolResultForCommit(ctx, ag, resText, nil)
+		if sErr != nil {
+			return false, sErr
+		}
 		if _, cErr := e.Store.CommitToolResultFenced(ctx, lease, store.CommitToolResultParams{
 			RunID:       run.ID,
 			StepID:      st.ID,
 			StepStatus:  stepStatus,
 			ToolCallID:  st.ToolCallID,
 			ToolName:    st.ToolName,
-			ResultText:  resText,
+			ResultText:  storedText,
+			TextRef:     textRef,
+			Attachments: attRefs,
 			IsError:     isErr,
 			ErrorText:   errText,
 			ToolSummary: model.ToolCallSummary{ID: st.ToolCallID, Name: st.ToolName, OK: !isErr},
@@ -1086,13 +1251,19 @@ func (e *Engine) executeToolStep(ctx context.Context, lease model.AgentLease, ag
 			if isErr {
 				stepStatus = "failed"
 			}
+			storedText, textRef, attRefs, sErr := e.prepareToolResultForCommit(ctx, ag, resText, nil)
+			if sErr != nil {
+				return false, sErr
+			}
 			if _, cErr := e.Store.CommitToolResultFenced(ctx, lease, store.CommitToolResultParams{
 				RunID:       run.ID,
 				StepID:      st.ID,
 				StepStatus:  stepStatus,
 				ToolCallID:  st.ToolCallID,
 				ToolName:    st.ToolName,
-				ResultText:  resText,
+				ResultText:  storedText,
+				TextRef:     textRef,
+				Attachments: attRefs,
 				IsError:     isErr,
 				ErrorText:   errText,
 				ToolSummary: model.ToolCallSummary{ID: st.ToolCallID, Name: st.ToolName, OK: !isErr},
@@ -1130,13 +1301,19 @@ func (e *Engine) executeToolStep(ctx context.Context, lease model.AgentLease, ag
 		stepStatus = "failed"
 		errText = "nonzero_exit"
 	}
+	storedText, textRef, attRefs, sErr := e.prepareToolResultForCommit(ctx, ag, resText, execRes.Attachments)
+	if sErr != nil {
+		return false, sErr
+	}
 	if _, err := e.Store.CommitToolResultFenced(ctx, lease, store.CommitToolResultParams{
 		RunID:       run.ID,
 		StepID:      st.ID,
 		StepStatus:  stepStatus,
 		ToolCallID:  st.ToolCallID,
 		ToolName:    st.ToolName,
-		ResultText:  resText,
+		ResultText:  storedText,
+		TextRef:     textRef,
+		Attachments: attRefs,
 		IsError:     isErr,
 		ErrorText:   errText,
 		ToolSummary: model.ToolCallSummary{ID: st.ToolCallID, Name: st.ToolName, OK: !isErr},

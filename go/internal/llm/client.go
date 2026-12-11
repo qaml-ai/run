@@ -26,10 +26,18 @@ type Request struct {
 	OutputSchema  json.RawMessage
 }
 
+// ContentImage represents an inline image attachment sent to a multimodal LLM.
+type ContentImage struct {
+	MediaType string
+	Data      string // base64 payload without data: prefix
+	Filename  string
+}
+
 // Message represents a system/user/assistant/tool message in provider-neutral form.
 type Message struct {
 	Role       string
 	Text       string
+	Images     []ContentImage
 	ToolCalls  []ToolCall
 	ToolCallID string
 	ToolName   string

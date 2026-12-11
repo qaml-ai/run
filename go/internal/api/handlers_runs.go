@@ -15,6 +15,7 @@ import (
 	"github.com/qaml-ai/run/go/internal/apierr"
 	"github.com/qaml-ai/run/go/internal/auth"
 	"github.com/qaml-ai/run/go/internal/crypto"
+	"github.com/qaml-ai/run/go/internal/engine"
 	"github.com/qaml-ai/run/go/internal/events"
 	"github.com/qaml-ai/run/go/internal/fleet"
 	"github.com/qaml-ai/run/go/internal/llm"
@@ -28,7 +29,7 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteJSON(w, err)
 		return
 	}
-	if s.forwardToOwnerIfRemote(w, r, ag.ID) {
+	if s.forwardRunWaitToOwnerIfRemote(w, r, ag.ID) {
 		return
 	}
 	if ag.Deleting {
@@ -37,20 +38,21 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Prompt           string          `json:"prompt"`
-		Input            string          `json:"input"`
-		WhileRunning     string          `json:"whileRunning"`
-		IdempotencyKey   string          `json:"idempotencyKey"`
-		Wait             bool            `json:"wait"`
-		TimeoutMs        int64           `json:"timeoutMs"`
-		MaxSteps         int             `json:"maxSteps"`
-		SpendLimitUSD    *float64        `json:"spendLimitUsd"`
-		OutputSchema     json.RawMessage `json:"outputSchema"`
-		KeyScope         *string         `json:"keyScope"`
-		Actor            string          `json:"actor"`
-		SupersedesInputs *bool           `json:"supersedesInputs"`
+		Prompt           string                `json:"prompt"`
+		Input            string                `json:"input"`
+		Attachments      []model.RunAttachment `json:"attachments"`
+		WhileRunning     string                `json:"whileRunning"`
+		IdempotencyKey   string                `json:"idempotencyKey"`
+		Wait             bool                  `json:"wait"`
+		TimeoutMs        int64                 `json:"timeoutMs"`
+		MaxSteps         int                   `json:"maxSteps"`
+		SpendLimitUSD    *float64              `json:"spendLimitUsd"`
+		OutputSchema     json.RawMessage       `json:"outputSchema"`
+		KeyScope         *string               `json:"keyScope"`
+		Actor            string                `json:"actor"`
+		SupersedesInputs *bool                 `json:"supersedesInputs"`
 	}
-	if err := readOptionalJSON(r, &body); err != nil {
+	if err := s.readOptionalJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -98,6 +100,11 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 			apierr.WriteJSON(w, apierr.New("agent_busy", "Agent already has an active run"))
 			return
 		case "steer":
+			spilledPrompt, textRef, attRefs, spErr := s.spillRunInput(r.Context(), ag.TenantID, ag.ID, prompt, body.Attachments)
+			if spErr != nil {
+				apierr.WriteJSON(w, spErr)
+				return
+			}
 			followerID := crypto.RandomID("run", 8)
 			actor := strings.TrimSpace(body.Actor)
 			if actor == "" {
@@ -105,19 +112,23 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 			}
 			batchedInto := *activeRunID
 			follower, qErr := s.Store.QueueSteer(r.Context(), model.AgentSteer{
-				AgentID:    ag.ID,
-				RunID:      *activeRunID,
-				SteerRunID: followerID,
-				Prompt:     prompt,
-				Actor:      actor,
-				CreatedAt:  now,
+				AgentID:     ag.ID,
+				RunID:       *activeRunID,
+				SteerRunID:  followerID,
+				Prompt:      spilledPrompt,
+				TextRef:     textRef,
+				Attachments: attRefs,
+				Actor:       actor,
+				CreatedAt:   now,
 			}, model.RunRecord{
 				ID:             followerID,
 				AgentID:        ag.ID,
 				TenantID:       ag.TenantID,
 				Actor:          actor,
 				IdempotencyKey: idempPtr,
-				Prompt:         prompt,
+				Prompt:         spilledPrompt,
+				TextRef:        textRef,
+				Attachments:    attRefs,
 				BatchedInto:    &batchedInto,
 				Usage:          model.EmptyUsage(),
 				StartedAt:      now,
@@ -168,6 +179,11 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteJSON(w, admErr)
 		return
 	}
+	spilledPrompt, textRef, attRefs, spErr := s.spillRunInput(r.Context(), ag.TenantID, ag.ID, prompt, body.Attachments)
+	if spErr != nil {
+		apierr.WriteJSON(w, spErr)
+		return
+	}
 	rec, err := s.Store.CreateRun(r.Context(), model.RunRecord{
 		ID:               runID,
 		AgentID:          ag.ID,
@@ -176,7 +192,9 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 		IdempotencyKey:   idempPtr,
 		Status:           model.RunStatusQueued,
 		WhileRunning:     whileRunning,
-		Prompt:           prompt,
+		Prompt:           spilledPrompt,
+		TextRef:          textRef,
+		Attachments:      attRefs,
 		OutputSchema:     body.OutputSchema,
 		MaxSteps:         body.MaxSteps,
 		SpendLimitUSD:    body.SpendLimitUSD,
@@ -297,7 +315,7 @@ func (s *Server) handleAbortRuns(w http.ResponseWriter, r *http.Request) {
 		KeepQueued      bool `json:"keepQueued"`
 		SupersedeInputs bool `json:"supersedeInputs"`
 	}
-	if err := readOptionalJSON(r, &body); err != nil {
+	if err := s.readOptionalJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -580,7 +598,7 @@ func (s *Server) handleRespondInput(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteJSON(w, err)
 		return
 	}
-	if s.forwardToOwnerIfRemote(w, r, ag.ID) {
+	if s.forwardRunWaitToOwnerIfRemote(w, r, ag.ID) {
 		return
 	}
 	inputID := strings.TrimSpace(r.PathValue("inputId"))
@@ -592,7 +610,7 @@ func (s *Server) handleRespondInput(w http.ResponseWriter, r *http.Request) {
 		Wait      bool   `json:"wait"`
 		TimeoutMs int64  `json:"timeoutMs"`
 	}
-	if err := readOptionalJSON(r, &body); err != nil {
+	if err := s.readOptionalJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -659,6 +677,7 @@ func (s *Server) handleStatelessRun(w http.ResponseWriter, r *http.Request) {
 		Instructions  string                 `json:"instructions"`
 		Prompt        string                 `json:"prompt"`
 		Input         string                 `json:"input"`
+		Attachments   []model.RunAttachment  `json:"attachments"`
 		Tools         []model.CustomToolSpec `json:"tools"`
 		MaxSteps      int                    `json:"maxSteps"`
 		SpendLimitUSD float64                `json:"spendLimitUsd"`
@@ -667,7 +686,7 @@ func (s *Server) handleStatelessRun(w http.ResponseWriter, r *http.Request) {
 		Wait          *bool                  `json:"wait"`
 		TimeoutMs     int64                  `json:"timeoutMs"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -723,6 +742,12 @@ func (s *Server) handleStatelessRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	spilledPrompt, textRef, attRefs, spErr := s.spillRunInput(r.Context(), ag.TenantID, ag.ID, prompt, body.Attachments)
+	if spErr != nil {
+		apierr.WriteJSON(w, spErr)
+		return
+	}
+
 	runID := crypto.RandomID("run", 8)
 	rec, err := s.Store.CreateRun(r.Context(), model.RunRecord{
 		ID:             runID,
@@ -731,7 +756,9 @@ func (s *Server) handleStatelessRun(w http.ResponseWriter, r *http.Request) {
 		Actor:          "api",
 		Status:         model.RunStatusQueued,
 		WhileRunning:   "queue",
-		Prompt:         prompt,
+		Prompt:         spilledPrompt,
+		TextRef:        textRef,
+		Attachments:    attRefs,
 		OutputSchema:   body.OutputSchema,
 		MaxSteps:       body.MaxSteps,
 		KeyScope:       body.KeyScope,
@@ -911,4 +938,55 @@ func (s *Server) respondParkedInput(
 		return true, http.StatusOK, map[string]any{"ok": true, "inputId": inputID, "status": tr.Status}, nil
 	}
 	return false, 0, nil, nil
+}
+
+func (s *Server) blobStore() store.ObjectStore {
+	if s != nil && s.Blobs != nil {
+		return s.Blobs
+	}
+	type objectStorer interface {
+		ObjectStore() store.ObjectStore
+	}
+	if s != nil {
+		if os, ok := s.Store.(objectStorer); ok {
+			return os.ObjectStore()
+		}
+	}
+	return nil
+}
+
+func (s *Server) blobSpillBytes() int {
+	if s != nil && s.Cfg.BlobSpillBytes > 0 {
+		return s.Cfg.BlobSpillBytes
+	}
+	return 32 * 1024
+}
+
+func (s *Server) spillRunInput(ctx context.Context, tenantID, agentID, prompt string, atts []model.RunAttachment) (string, *model.BlobRef, []model.BlobRef, error) {
+	blobs := s.blobStore()
+	if blobs == nil {
+		if len(atts) > 0 {
+			return "", nil, nil, apierr.New("invalid_attachments", "Blob object store is not configured for attachments")
+		}
+		return prompt, nil, nil, nil
+	}
+	maxAtt := s.maxRequestBodyBytes()
+	rewritten, inlineRefs, err := engine.SpillInlineDataURLs(ctx, blobs, tenantID, agentID, prompt, maxAtt)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	var attRefs []model.BlobRef
+	attRefs = append(attRefs, inlineRefs...)
+	for _, a := range atts {
+		ref, aErr := engine.SpillAttachment(ctx, blobs, tenantID, agentID, a, maxAtt)
+		if aErr != nil {
+			return "", nil, nil, aErr
+		}
+		attRefs = append(attRefs, ref)
+	}
+	storedPrompt, textRef, err := engine.SpillTextIfLarge(ctx, blobs, tenantID, agentID, rewritten, s.blobSpillBytes(), false)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return storedPrompt, textRef, attRefs, nil
 }

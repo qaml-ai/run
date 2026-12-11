@@ -361,6 +361,8 @@ type RunRecord struct {
 	SettlementEnqueuedAt *int64             `json:"-"`
 	ActiveParkID         *string            `json:"-"`
 	ParkKind             string             `json:"-"`
+	TextRef              *BlobRef           `json:"-"`
+	Attachments          []BlobRef          `json:"-"`
 	Text                 string             `json:"text"`
 	Output               any                `json:"output"`
 	BatchedInto          *string            `json:"batchedInto"`
@@ -392,9 +394,31 @@ type ToolCallInvocation struct {
 	Args          map[string]any `json:"args"`
 }
 
+// BlobRef references an immutable content-addressed payload offloaded to ObjectStore.
+type BlobRef struct {
+	Key       string `json:"key"`
+	SHA256    string `json:"sha256"`
+	SizeBytes int64  `json:"sizeBytes"`
+	MediaType string `json:"mediaType,omitempty"`
+	Preview   string `json:"preview,omitempty"`
+	Filename  string `json:"filename,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+// RunAttachment describes an inbound image or binary attachment on a run or tool result.
+type RunAttachment struct {
+	Type        string `json:"type,omitempty"`
+	MediaType   string `json:"mediaType,omitempty"`
+	ContentType string `json:"contentType,omitempty"`
+	Data        string `json:"data,omitempty"`
+	Filename    string `json:"filename,omitempty"`
+}
+
 // StoredMessageContent matches StoredMessageContent in v2/worker/src/types.ts.
 type StoredMessageContent struct {
 	Text         string               `json:"text,omitempty"`
+	TextRef      *BlobRef             `json:"textRef,omitempty"`
+	Attachments  []BlobRef            `json:"attachments,omitempty"`
 	ToolCalls    []ToolCallInvocation `json:"toolCalls,omitempty"`
 	ToolCallID   string               `json:"toolCallId,omitempty"`
 	ToolName     string               `json:"toolName,omitempty"`
@@ -478,14 +502,16 @@ type AgentLease struct {
 
 // AgentSteer represents a mid-run steering message queued for postTools boundary delivery.
 type AgentSteer struct {
-	ID         int64
-	AgentID    string
-	RunID      string
-	SteerRunID string
-	Prompt     string
-	Actor      string
-	ConsumedAt *int64
-	CreatedAt  int64
+	ID          int64
+	AgentID     string
+	RunID       string
+	SteerRunID  string
+	Prompt      string
+	TextRef     *BlobRef  `json:"textRef,omitempty"`
+	Attachments []BlobRef `json:"attachments,omitempty"`
+	Actor       string
+	ConsumedAt  *int64
+	CreatedAt   int64
 }
 
 // SettlementOutboxItem represents an idempotent charge queued atomically on run completion.

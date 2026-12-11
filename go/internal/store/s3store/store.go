@@ -26,17 +26,27 @@ import (
 // so independent worker pods can claim disjoint key ranges instead of contending on one prefix.
 const QueueShardCount = 16
 
-// Options tunes s3store journal segment batching and compaction thresholds.
+// Options tunes s3store journal segment batching, compaction thresholds, and head rolling caps.
 type Options struct {
-	JournalBatchEvents int
-	JournalBatchMs     int
+	JournalBatchEvents   int
+	JournalBatchMs       int
+	MaxHeadSegments      int
+	MaxHeadEventSegments int
+	MaxHeadSteps         int
+	MaxHeadRunSummaries  int
+	MaxHeadIdempKeys     int
 }
 
 // Store implements store.Store on any S3-compatible ObjectStore (S3, R2, MinIO, FS, Mem, Express, Azure).
 type Store struct {
-	blobs              store.ObjectStore
-	journalBatchEvents int
-	journalBatchMs     int
+	blobs                store.ObjectStore
+	journalBatchEvents   int
+	journalBatchMs       int
+	maxHeadSegmentsN     int
+	maxHeadEventSegsN    int
+	maxHeadStepsN        int
+	maxHeadRunSummariesN int
+	maxHeadIdempKeysN    int
 
 	cursorMu        sync.Mutex
 	runnableCursors [QueueShardCount]string
@@ -52,6 +62,11 @@ type Store struct {
 func New(blobs store.ObjectStore, opts ...Options) *Store {
 	batchEvents := 32
 	batchMs := 250
+	maxSegs := 32
+	maxEvSegs := 32
+	maxSteps := 200
+	maxRuns := 200
+	maxIdemp := 256
 	if len(opts) > 0 {
 		if opts[0].JournalBatchEvents > 0 {
 			batchEvents = opts[0].JournalBatchEvents
@@ -59,11 +74,31 @@ func New(blobs store.ObjectStore, opts ...Options) *Store {
 		if opts[0].JournalBatchMs > 0 {
 			batchMs = opts[0].JournalBatchMs
 		}
+		if opts[0].MaxHeadSegments > 0 {
+			maxSegs = opts[0].MaxHeadSegments
+		}
+		if opts[0].MaxHeadEventSegments > 0 {
+			maxEvSegs = opts[0].MaxHeadEventSegments
+		}
+		if opts[0].MaxHeadSteps > 0 {
+			maxSteps = opts[0].MaxHeadSteps
+		}
+		if opts[0].MaxHeadRunSummaries > 0 {
+			maxRuns = opts[0].MaxHeadRunSummaries
+		}
+		if opts[0].MaxHeadIdempKeys > 0 {
+			maxIdemp = opts[0].MaxHeadIdempKeys
+		}
 	}
 	st := &Store{
-		blobs:              blobs,
-		journalBatchEvents: batchEvents,
-		journalBatchMs:     batchMs,
+		blobs:                blobs,
+		journalBatchEvents:   batchEvents,
+		journalBatchMs:       batchMs,
+		maxHeadSegmentsN:     maxSegs,
+		maxHeadEventSegsN:    maxEvSegs,
+		maxHeadStepsN:        maxSteps,
+		maxHeadRunSummariesN: maxRuns,
+		maxHeadIdempKeysN:    maxIdemp,
 	}
 	var seed [16]byte
 	if _, err := rand.Read(seed[:]); err == nil {
@@ -71,6 +106,44 @@ func New(blobs store.ObjectStore, opts ...Options) *Store {
 		st.timerShard.Store(binary.LittleEndian.Uint64(seed[8:]))
 	}
 	return st
+}
+
+// ObjectStore returns the underlying ObjectStore used by this Store.
+func (s *Store) ObjectStore() store.ObjectStore { return s.blobs }
+
+func (s *Store) maxHeadSegments() int {
+	if s != nil && s.maxHeadSegmentsN > 0 {
+		return s.maxHeadSegmentsN
+	}
+	return 32
+}
+
+func (s *Store) maxHeadEventSegments() int {
+	if s != nil && s.maxHeadEventSegsN > 0 {
+		return s.maxHeadEventSegsN
+	}
+	return 32
+}
+
+func (s *Store) maxHeadSteps() int {
+	if s != nil && s.maxHeadStepsN > 0 {
+		return s.maxHeadStepsN
+	}
+	return 200
+}
+
+func (s *Store) maxHeadRunSummaries() int {
+	if s != nil && s.maxHeadRunSummariesN > 0 {
+		return s.maxHeadRunSummariesN
+	}
+	return 200
+}
+
+func (s *Store) maxHeadIdempKeys() int {
+	if s != nil && s.maxHeadIdempKeysN > 0 {
+		return s.maxHeadIdempKeysN
+	}
+	return 256
 }
 
 // NextKnownTimerDueMs returns the earliest known future timer runAt (Unix ms), or 0 if none is cached.

@@ -343,6 +343,7 @@ func TestAzureSharedKeyStringToSignSpec(t *testing.T) {
 		verifyReq   func(t *testing.T, r *http.Request, body []byte)
 		respStatus  int
 		respHeaders map[string]string
+		respBody    string
 		wantWireCL  string
 	}
 
@@ -386,77 +387,35 @@ func TestAzureSharedKeyStringToSignSpec(t *testing.T) {
 			},
 		},
 		{
-			name:        "comp=lease acquire signs empty Content-Length slot",
-			account:     account,
-			container:   container,
-			respStatus:  http.StatusCreated,
-			respHeaders: map[string]string{"x-ms-lease-id": "lease-abc"},
-			wantWireCL:  "0",
+			name:       "List GET signs sorted query params and empty Content-Length slot",
+			account:    account,
+			container:  container,
+			respStatus: http.StatusOK,
+			respHeaders: map[string]string{
+				"Content-Type": "application/xml",
+			},
+			respBody:   `<EnumerationResults><Blobs></Blobs><NextMarker></NextMarker></EnumerationResults>`,
+			wantWireCL: "0",
 			call: func(ctx context.Context, az *AzureBlobObjectStore) error {
-				_, err := az.AcquireBlobLease(ctx, "agents/a1/lease.json", "lease-abc", 15)
+				_, err := az.List(ctx, "items/", "", 10)
 				return err
 			},
-			verifyReq: func(t *testing.T, r *http.Request, _ []byte) {
+			verifyReq: func(t *testing.T, r *http.Request, body []byte) {
 				t.Helper()
-				msDate := r.Header.Get("x-ms-date")
-				expectedS2S := "PUT\n\n\n\n\n\n\n\n\n\n\n\n" +
-					"x-ms-date:" + msDate + "\n" +
-					"x-ms-lease-action:acquire\n" +
-					"x-ms-lease-duration:15\n" +
-					"x-ms-proposed-lease-id:lease-abc\n" +
-					"x-ms-version:" + azureAPIVersion + "\n" +
-					"/camelrunprem/state/agents/a1/lease.json\ncomp:lease"
-				want := hmacAuth(account, rawKey, expectedS2S)
-				if got := r.Header.Get("Authorization"); got != want {
-					t.Fatalf("lease acquire Authorization mismatch:\ngot:  %s\nwant: %s", got, want)
+				if len(body) != 0 {
+					t.Fatalf("expected empty GET body, got %d bytes", len(body))
 				}
-			},
-		},
-		{
-			name:       "comp=lease renew signs empty Content-Length slot",
-			account:    account,
-			container:  container,
-			respStatus: http.StatusOK,
-			wantWireCL: "0",
-			call: func(ctx context.Context, az *AzureBlobObjectStore) error {
-				return az.RenewBlobLease(ctx, "agents/a1/lease.json", "lease-abc")
-			},
-			verifyReq: func(t *testing.T, r *http.Request, _ []byte) {
-				t.Helper()
-				msDate := r.Header.Get("x-ms-date")
-				expectedS2S := "PUT\n\n\n\n\n\n\n\n\n\n\n\n" +
-					"x-ms-date:" + msDate + "\n" +
-					"x-ms-lease-action:renew\n" +
-					"x-ms-lease-id:lease-abc\n" +
-					"x-ms-version:" + azureAPIVersion + "\n" +
-					"/camelrunprem/state/agents/a1/lease.json\ncomp:lease"
-				want := hmacAuth(account, rawKey, expectedS2S)
-				if got := r.Header.Get("Authorization"); got != want {
-					t.Fatalf("lease renew Authorization mismatch:\ngot:  %s\nwant: %s", got, want)
+				if got := r.Header.Get("Content-Length"); got != "" {
+					t.Fatalf("expected no Content-Length header on GET, got %q", got)
 				}
-			},
-		},
-		{
-			name:       "comp=lease release signs empty Content-Length slot",
-			account:    account,
-			container:  container,
-			respStatus: http.StatusOK,
-			wantWireCL: "0",
-			call: func(ctx context.Context, az *AzureBlobObjectStore) error {
-				return az.ReleaseBlobLease(ctx, "agents/a1/lease.json", "lease-abc")
-			},
-			verifyReq: func(t *testing.T, r *http.Request, _ []byte) {
-				t.Helper()
 				msDate := r.Header.Get("x-ms-date")
-				expectedS2S := "PUT\n\n\n\n\n\n\n\n\n\n\n\n" +
+				expectedS2S := "GET\n\n\n\n\n\n\n\n\n\n\n\n" +
 					"x-ms-date:" + msDate + "\n" +
-					"x-ms-lease-action:release\n" +
-					"x-ms-lease-id:lease-abc\n" +
 					"x-ms-version:" + azureAPIVersion + "\n" +
-					"/camelrunprem/state/agents/a1/lease.json\ncomp:lease"
+					"/camelrunprem/state\ncomp:list\nmaxresults:10\nprefix:items/\nrestype:container"
 				want := hmacAuth(account, rawKey, expectedS2S)
 				if got := r.Header.Get("Authorization"); got != want {
-					t.Fatalf("lease release Authorization mismatch:\ngot:  %s\nwant: %s", got, want)
+					t.Fatalf("List GET Authorization mismatch:\ngot:  %s\nwant: %s\nexpectedS2S:\n%q", got, want, expectedS2S)
 				}
 			},
 		},
@@ -554,6 +513,9 @@ func TestAzureSharedKeyStringToSignSpec(t *testing.T) {
 				}
 				w.Header().Set("ETag", `"etag_ok"`)
 				w.WriteHeader(tc.respStatus)
+				if tc.respBody != "" {
+					_, _ = w.Write([]byte(tc.respBody))
+				}
 			}))
 			defer srv.Close()
 
@@ -576,17 +538,16 @@ func TestAzureSharedKeyStringToSignSpec(t *testing.T) {
 	}
 }
 
-func TestAzureBlobObjectStoreCASListMarkerAndErrorCodes(t *testing.T) {
+func TestAzureBlobObjectStoreCASListAndErrorCodes(t *testing.T) {
 	const account = "camelrunprem"
 	const container = "state"
 	rawKey := []byte("0123456789abcdef0123456789abcdef")
 	b64Key := base64.StdEncoding.EncodeToString(rawKey)
 
 	mem := NewMemObjectStore()
-	var leaseMu sync.Mutex
-	leases := map[string]string{}
-	var wireBlobsServed atomic.Int64
 	var seenMarkers []string
+	var serverPageCap atomic.Int64
+	serverPageCap.Store(5000)
 	var nextErrMode atomic.Value
 	nextErrMode.Store("")
 
@@ -600,6 +561,9 @@ func TestAzureBlobObjectStoreCASListMarkerAndErrorCodes(t *testing.T) {
 			maxRes, _ := strconv.Atoi(r.URL.Query().Get("maxresults"))
 			if maxRes <= 0 {
 				maxRes = 5000
+			}
+			if capLimit := int(serverPageCap.Load()); capLimit > 0 && maxRes > capLimit {
+				maxRes = capLimit
 			}
 			marker := r.URL.Query().Get("marker")
 			offset := 0
@@ -624,7 +588,6 @@ func TestAzureBlobObjectStoreCASListMarkerAndErrorCodes(t *testing.T) {
 				end = len(all)
 			}
 			page := all[offset:end]
-			wireBlobsServed.Add(int64(len(page)))
 			w.Header().Set("Content-Type", "application/xml")
 			_, _ = fmt.Fprint(w, `<EnumerationResults><Blobs>`)
 			for _, it := range page {
@@ -635,38 +598,6 @@ func TestAzureBlobObjectStoreCASListMarkerAndErrorCodes(t *testing.T) {
 		}
 
 		key := strings.TrimPrefix(r.URL.Path, "/"+container+"/")
-		if r.URL.Query().Get("comp") == "lease" {
-			action := r.Header.Get("x-ms-lease-action")
-			leaseMu.Lock()
-			defer leaseMu.Unlock()
-			switch action {
-			case "acquire":
-				if leases[key] != "" {
-					w.Header().Set("x-ms-error-code", "LeaseAlreadyPresent")
-					w.WriteHeader(http.StatusConflict)
-					return
-				}
-				lid := r.Header.Get("x-ms-proposed-lease-id")
-				if lid == "" {
-					lid = "lease-1"
-				}
-				leases[key] = lid
-				w.Header().Set("x-ms-lease-id", lid)
-				w.WriteHeader(http.StatusCreated)
-			case "renew":
-				if leases[key] == "" || leases[key] != r.Header.Get("x-ms-lease-id") {
-					w.Header().Set("x-ms-error-code", "LeaseIdMismatchWithLeaseOperation")
-					w.WriteHeader(http.StatusPreconditionFailed)
-					return
-				}
-				w.WriteHeader(http.StatusOK)
-			case "release":
-				delete(leases, key)
-				w.WriteHeader(http.StatusOK)
-			}
-			return
-		}
-
 		switch r.Method {
 		case http.MethodPut:
 			if mode := nextErrMode.Swap("").(string); mode != "" {
@@ -674,12 +605,6 @@ func TestAzureBlobObjectStoreCASListMarkerAndErrorCodes(t *testing.T) {
 				case "409_invalid_blob_type":
 					w.Header().Set("x-ms-error-code", "InvalidBlobType")
 					w.WriteHeader(http.StatusConflict)
-				case "409_lease_mismatch":
-					w.Header().Set("x-ms-error-code", "LeaseIdMismatchWithBlobOperation")
-					w.WriteHeader(http.StatusConflict)
-				case "412_lease_mismatch":
-					w.Header().Set("x-ms-error-code", "LeaseIdMismatchWithBlobOperation")
-					w.WriteHeader(http.StatusPreconditionFailed)
 				}
 				return
 			}
@@ -758,67 +683,51 @@ func TestAzureBlobObjectStoreCASListMarkerAndErrorCodes(t *testing.T) {
 		t.Fatalf("expected ErrPreconditionFailed on BlobAlreadyExists 409, got %v", err)
 	}
 
-	// Non-conditional 409 and lease 409/412 MUST NOT be mapped to ErrPreconditionFailed!
+	// Non-conditional 409 MUST NOT be mapped to ErrPreconditionFailed.
 	nextErrMode.Store("409_invalid_blob_type")
-	if _, err := az.PutIfNotExists(ctx, "agents/a1/other.json", []byte(`{}`), "application/json"); err == nil || errors.Is(err, ErrPreconditionFailed) || errors.Is(err, ErrAzureLeaseConflict) {
-		t.Fatalf("409 InvalidBlobType must not map to ErrPreconditionFailed/lease, got %v", err)
-	}
-	nextErrMode.Store("409_lease_mismatch")
-	if _, err := az.Put(ctx, "agents/a1/other.json", []byte(`{}`), "application/json"); !errors.Is(err, ErrAzureLeaseConflict) || errors.Is(err, ErrPreconditionFailed) {
-		t.Fatalf("409 LeaseIdMismatch must map to ErrAzureLeaseConflict (not ErrPreconditionFailed), got %v", err)
-	}
-	nextErrMode.Store("412_lease_mismatch")
-	if _, err := az.PutIfMatch(ctx, "agents/a1/lease.json", m1.ETag, []byte(`{}`), "application/json"); !errors.Is(err, ErrAzureLeaseConflict) || errors.Is(err, ErrPreconditionFailed) {
-		t.Fatalf("412 LeaseIdMismatch must map to ErrAzureLeaseConflict (not ErrPreconditionFailed), got %v", err)
+	if _, err := az.PutIfNotExists(ctx, "agents/a1/other.json", []byte(`{}`), "application/json"); err == nil || errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("409 InvalidBlobType must not map to ErrPreconditionFailed, got %v", err)
 	}
 
 	if _, err := az.PutIfMatch(ctx, "agents/a1/lease.json", m1.ETag, []byte(`{"epoch":2}`), "application/json"); err != nil {
 		t.Fatalf("PutIfMatch: %v", err)
 	}
 
-	// 2. O(N) List pagination with opaque NextMarker continuation (10 items, page size 3)
+	// 2. Intra-call multi-page NextMarker continuation when server caps page size to 3.
 	for i := 0; i < 10; i++ {
 		_, _ = az.Put(ctx, fmt.Sprintf("items/k%02d.json", i), []byte(`{}`), "application/json")
 	}
-	wireBlobsServed.Store(0)
+	serverPageCap.Store(3)
 	seenMarkers = nil
-	var gotKeys []string
-	after := ""
-	for {
-		page, err := az.List(ctx, "items/", after, 3)
-		if err != nil {
-			t.Fatalf("List(after=%q): %v", after, err)
-		}
-		for _, it := range page {
-			gotKeys = append(gotKeys, it.Key)
-			after = it.Key
-		}
-		if len(page) < 3 {
-			break
-		}
+	allItems, err := az.List(ctx, "items/", "", 10)
+	if err != nil {
+		t.Fatalf("List multi-page: %v", err)
 	}
-	if len(gotKeys) != 10 {
-		t.Fatalf("expected 10 items, got %d: %v", len(gotKeys), gotKeys)
-	}
-	if wireBlobsServed.Load() != 10 {
-		t.Fatalf("expected O(N)=10 blobs transferred with marker continuation, got %d (quadratic re-scan!)", wireBlobsServed.Load())
+	if len(allItems) != 10 {
+		t.Fatalf("expected 10 items, got %d: %v", len(allItems), allItems)
 	}
 	if len(seenMarkers) != 3 {
-		t.Fatalf("expected 3 opaque marker continuations, got %v", seenMarkers)
+		t.Fatalf("expected 3 intra-call opaque NextMarker continuations, got %v", seenMarkers)
 	}
 
-	// 3. Lease ops succeed and held conflict returns ErrAzureLeaseConflict
-	lid, err := az.AcquireBlobLease(ctx, "agents/a1/lease.json", "my-lease", 15)
-	if err != nil || lid != "my-lease" {
-		t.Fatalf("AcquireBlobLease = (%q, %v)", lid, err)
+	// 3. B3 regression: inserting a key between two paginated List calls must NOT be skipped by any marker cache.
+	serverPageCap.Store(2)
+	for _, k := range []string{"gap/k00.json", "gap/k02.json", "gap/k04.json", "gap/k06.json"} {
+		_, _ = az.Put(ctx, k, []byte(`{}`), "application/json")
 	}
-	if _, err := az.AcquireBlobLease(ctx, "agents/a1/lease.json", "other", 15); !errors.Is(err, ErrAzureLeaseConflict) {
-		t.Fatalf("expected ErrAzureLeaseConflict on held lease, got %v", err)
+	page1, err := az.List(ctx, "gap/", "", 2)
+	if err != nil || len(page1) != 2 || page1[0].Key != "gap/k00.json" || page1[1].Key != "gap/k02.json" {
+		t.Fatalf("page1 = %+v err=%v", page1, err)
 	}
-	if err := az.RenewBlobLease(ctx, "agents/a1/lease.json", lid); err != nil {
-		t.Fatalf("RenewBlobLease: %v", err)
+	// Insert key between lastKey (gap/k02.json) and old NextMarker target (gap/k04.json).
+	if _, err := az.Put(ctx, "gap/k03.json", []byte(`{"new":true}`), "application/json"); err != nil {
+		t.Fatalf("Put gap/k03.json: %v", err)
 	}
-	if err := az.ReleaseBlobLease(ctx, "agents/a1/lease.json", lid); err != nil {
-		t.Fatalf("ReleaseBlobLease: %v", err)
+	page2, err := az.List(ctx, "gap/", page1[len(page1)-1].Key, 2)
+	if err != nil {
+		t.Fatalf("page2: %v", err)
+	}
+	if len(page2) != 2 || page2[0].Key != "gap/k03.json" || page2[1].Key != "gap/k04.json" {
+		t.Fatalf("expected [gap/k03.json gap/k04.json] on page2 (no stale marker skip!), got %+v", page2)
 	}
 }

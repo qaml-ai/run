@@ -21,6 +21,8 @@ var (
 )
 
 // FetchOpenRouterGenerationCost queries OpenRouter /api/v1/generation?id=<id> and returns the billed total_cost.
+// Security: generationURL MUST come strictly from operator config (OPENROUTER_GENERATION_URL / OPENROUTER_BASE_URL),
+// never from tenant-supplied input.
 // retryable is true for 200 without total_cost, 404, 408, 429, 5xx, and transport errors.
 func FetchOpenRouterGenerationCost(ctx context.Context, generationURL, apiKey, generationID string, client *http.Client) (*float64, bool, error) {
 	if strings.TrimSpace(generationID) == "" {

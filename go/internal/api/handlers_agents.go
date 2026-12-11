@@ -39,7 +39,7 @@ func (s *Server) handleUpsertDefinition(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var body model.DefinitionConfig
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -136,7 +136,7 @@ func (s *Server) handleTranslateDockerfile(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var body map[string]any
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -255,7 +255,7 @@ func (s *Server) handleCreateEnvironment(w http.ResponseWriter, r *http.Request)
 		Config     map[string]any `json:"config"`
 		Networking map[string]any `json:"networking"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -381,7 +381,7 @@ func (s *Server) handleUpsertAgent(w http.ResponseWriter, r *http.Request) {
 		CompactThresholdTokens *int                   `json:"compactThresholdTokens"`
 		Sandbox                *model.SandboxConfig   `json:"sandbox"`
 	}
-	if err := readOptionalJSON(r, &body); err != nil {
+	if err := s.readOptionalJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -633,7 +633,7 @@ func (s *Server) handlePatchAgentModel(w http.ResponseWriter, r *http.Request) {
 		ExpectedModel string  `json:"expectedModel"`
 		KeyScope      *string `json:"keyScope"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -667,7 +667,7 @@ func (s *Server) handlePatchAgentSpendLimit(w http.ResponseWriter, r *http.Reque
 		SpendLimitUSD         float64  `json:"spendLimitUsd"`
 		ExpectedSpendLimitUSD *float64 `json:"expectedSpendLimitUsd"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -796,7 +796,7 @@ func (s *Server) handleImportHistory(w http.ResponseWriter, r *http.Request) {
 		Append     bool                   `json:"append"`
 		Compaction *store.CompactionInput `json:"compaction"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -821,7 +821,7 @@ func (s *Server) handleCompactHistory(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		CustomPrompt string `json:"customPrompt"`
 	}
-	if err := readOptionalJSON(r, &body); err != nil {
+	if err := s.readOptionalJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
@@ -864,7 +864,7 @@ func (s *Server) handleForkAgent(w http.ResponseWriter, r *http.Request) {
 		Instructions *string             `json:"instructions"`
 		ToolIdentity *model.ToolIdentity `json:"toolIdentity"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}

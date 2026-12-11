@@ -360,9 +360,13 @@ func execWebFetch(ctx context.Context, reg *Registry, _ *model.AgentConfig, _ Ex
 		return ExecResult{}, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	limit := min(256*1024, reg.maxToolOutputBytes())
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
 		return ExecResult{}, err
+	}
+	if len(body) > limit {
+		body = append(body[:limit], []byte(fmt.Sprintf("\n[truncated: output exceeded %d byte limit]", limit))...)
 	}
 	b, _ := json.Marshal(map[string]any{
 		"status":      resp.StatusCode,

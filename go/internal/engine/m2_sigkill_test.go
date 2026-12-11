@@ -797,7 +797,24 @@ func TestLeaseRenewalHangingStoreCancelsBeforeExpiry(t *testing.T) {
 
 func TestLeaseRenewalHangingS3503RetriesRespectsDeadline(t *testing.T) {
 	mem := store.NewMemObjectStore()
+	bt := &blockingTool{
+		started:     make(chan struct{}),
+		cancelledAt: make(chan time.Duration, 1),
+	}
 	var leasePuts atomic.Int64
+	var renew503Puts atomic.Int64
+	var lastLeaseExpiresAtMs atomic.Int64
+	recordHealthyLease := func(key string, body []byte) {
+		if !strings.HasSuffix(key, "/lease.json") {
+			return
+		}
+		var ld struct {
+			ExpiresAt int64 `json:"expiresAt"`
+		}
+		if json.Unmarshal(body, &ld) == nil && ld.ExpiresAt > 0 {
+			lastLeaseExpiresAtMs.Store(ld.ExpiresAt)
+		}
+	}
 	s3Mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("list-type") == "2" {
 			prefix := r.URL.Query().Get("prefix")
@@ -815,14 +832,24 @@ func TestLeaseRenewalHangingS3503RetriesRespectsDeadline(t *testing.T) {
 		switch r.Method {
 		case http.MethodPut:
 			body, _ := io.ReadAll(r.Body)
-			if strings.HasSuffix(key, "/lease.json") && !strings.Contains(string(body), `"ExpiresAt":0`) && leasePuts.Add(1) >= 2 {
-				// Return slow 503s on renewal to exercise S3ObjectStore retries under renew deadline.
+			if strings.HasSuffix(key, "/lease.json") && !strings.Contains(string(body), `"expiresAt":0`) && !strings.Contains(string(body), `"ExpiresAt":0`) {
+				n := leasePuts.Add(1)
+				toolRunning := false
 				select {
-				case <-r.Context().Done():
-				case <-time.After(75 * time.Millisecond):
-					w.WriteHeader(http.StatusServiceUnavailable)
+				case <-bt.started:
+					toolRunning = true
+				default:
 				}
-				return
+				if toolRunning && n >= 2 {
+					renew503Puts.Add(1)
+					// Return slow 503s on renewal to exercise S3ObjectStore retries under renew deadline.
+					select {
+					case <-r.Context().Done():
+					case <-time.After(75 * time.Millisecond):
+						w.WriteHeader(http.StatusServiceUnavailable)
+					}
+					return
+				}
 			}
 			if r.Header.Get("If-None-Match") == "*" {
 				meta, err := mem.PutIfNotExists(r.Context(), key, body, r.Header.Get("Content-Type"))
@@ -830,6 +857,7 @@ func TestLeaseRenewalHangingS3503RetriesRespectsDeadline(t *testing.T) {
 					w.WriteHeader(http.StatusPreconditionFailed)
 					return
 				}
+				recordHealthyLease(key, body)
 				w.Header().Set("ETag", meta.ETag)
 				w.WriteHeader(http.StatusOK)
 				return
@@ -840,11 +868,13 @@ func TestLeaseRenewalHangingS3503RetriesRespectsDeadline(t *testing.T) {
 					w.WriteHeader(http.StatusPreconditionFailed)
 					return
 				}
+				recordHealthyLease(key, body)
 				w.Header().Set("ETag", meta.ETag)
 				w.WriteHeader(http.StatusOK)
 				return
 			}
 			meta, _ := mem.Put(r.Context(), key, body, r.Header.Get("Content-Type"))
+			recordHealthyLease(key, body)
 			w.Header().Set("ETag", meta.ETag)
 			w.WriteHeader(http.StatusOK)
 		case http.MethodGet:
@@ -889,12 +919,9 @@ func TestLeaseRenewalHangingS3503RetriesRespectsDeadline(t *testing.T) {
 		Prompt: "s3 503 renew", MaxSteps: 5, Usage: model.EmptyUsage(), StartedAt: now,
 	})
 
-	bt := &blockingTool{
-		started:     make(chan struct{}),
-		cancelledAt: make(chan time.Duration, 1),
-	}
 	reg := engine.NewRegistry(true)
 	reg.Register(bt)
+	leaseTTL := 800 * time.Millisecond
 	eng := &engine.Engine{
 		Store: st,
 		LLM: &scriptedLLM{
@@ -910,23 +937,28 @@ func TestLeaseRenewalHangingS3503RetriesRespectsDeadline(t *testing.T) {
 		Cfg: config.Config{
 			DefaultModel:       "mock/default",
 			AllowMockModels:    true,
-			LeaseTTL:           360 * time.Millisecond,
-			LeaseRenewInterval: 90 * time.Millisecond,
+			LeaseTTL:           leaseTTL,
+			LeaseRenewInterval: 200 * time.Millisecond,
 		},
 	}
 
 	tStart := time.Now()
 	err := eng.ExecuteRun(context.Background(), "ag_rs3", "run_rs3", "wrk-rs3")
+	doneMs := time.Now().UnixMilli()
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected ExecuteRun to cancel on repeated S3 503 lease renewal retries, got err=%v", err)
 	}
 	elapsed := time.Since(tStart)
-	requireBlockingToolCancelled(t, bt)
-	if elapsed >= 360*time.Millisecond {
-		t.Fatalf("S3 503 renew retries took %v (>= leaseTTL 360ms); must cancel before expiry", elapsed)
+	toolElapsed := requireBlockingToolCancelled(t, bt)
+	if toolElapsed >= leaseTTL {
+		t.Fatalf("blockingTool cancelled in %v (>= leaseTTL %v); must cancel before expiry", toolElapsed, leaseTTL)
 	}
-	if leasePuts.Load() < 2 {
-		t.Fatalf("expected at least 1 lease renewal PUT hitting S3 mock, got %d", leasePuts.Load())
+	if expMs := lastLeaseExpiresAtMs.Load(); expMs <= 0 || doneMs >= expMs {
+		t.Fatalf("S3 503 renew retries finished at %d >= latest granted lease ExpiresAt %d (elapsed %v); must cancel before expiry",
+			doneMs, expMs, elapsed)
+	}
+	if renew503Puts.Load() < 1 || leasePuts.Load() < 2 {
+		t.Fatalf("expected at least 1 503 lease renewal PUT hitting S3 mock, got 503s=%d puts=%d", renew503Puts.Load(), leasePuts.Load())
 	}
 	t.Logf("S3 503 renew retries canceled cleanly in %v after %d lease PUTs", elapsed, leasePuts.Load())
 }

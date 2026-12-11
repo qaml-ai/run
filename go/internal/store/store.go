@@ -91,6 +91,7 @@ type Store interface {
 	RespondToInput(ctx context.Context, agentID, inputID string, p RespondInputParams) (*model.RunRecord, error)
 	ListRunSteps(ctx context.Context, runID string) ([]model.RunStep, error)
 	ListAgentEntries(ctx context.Context, agentID string) ([]model.AgentEntry, error)
+	ListActiveAgentEntries(ctx context.Context, agentID string) ([]model.AgentEntry, error)
 	GetEvents(ctx context.Context, agentID string, after int64, latest bool, runID string, limit int) (events []model.AgentEventRecord, nextAfter int64, err error)
 	AppendEvent(ctx context.Context, agentID string, runID *string, typ string, data map[string]any, now int64) (model.AgentEventRecord, error)
 
@@ -346,6 +347,8 @@ type CommitToolResultParams struct {
 	ToolCallID  string
 	ToolName    string
 	ResultText  string
+	TextRef     *model.BlobRef
+	Attachments []model.BlobRef
 	IsError     bool
 	ErrorText   string
 	ToolSummary model.ToolCallSummary

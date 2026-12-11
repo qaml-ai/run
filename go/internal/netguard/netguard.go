@@ -4,6 +4,7 @@ package netguard
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -20,7 +21,9 @@ var (
 // Options configures URL validation, DNS resolution, dial pinning, and timeouts.
 type Options struct {
 	AllowLoopback bool
+	RequireHTTPS  bool
 	Timeout       time.Duration
+	TLSConfig     *tls.Config
 	LookupIPAddr  func(ctx context.Context, host string) ([]net.IPAddr, error)
 	DialContext   func(ctx context.Context, network, addr string) (net.Conn, error)
 }
@@ -138,24 +141,83 @@ func ResolveAndValidateIPs(ctx context.Context, host string, opts Options) ([]ne
 	return ips, nil
 }
 
-// ValidateURL validates scheme, hostname, and resolved IPs for an outbound HTTP(S) request.
-func ValidateURL(ctx context.Context, rawURL string, opts Options) error {
+func validateURLSyntax(rawURL string, opts Options) (*url.URL, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return fmt.Errorf("url_not_allowed: invalid URL: %w", err)
+		return nil, fmt.Errorf("url_not_allowed: invalid URL: %w", err)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("url_not_allowed: unsupported scheme %q", u.Scheme)
+	scheme := strings.ToLower(u.Scheme)
+	if opts.RequireHTTPS && !opts.AllowLoopback {
+		if scheme != "https" {
+			return nil, fmt.Errorf("url_not_allowed: only https URLs are allowed")
+		}
+	} else if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("url_not_allowed: unsupported scheme %q", u.Scheme)
 	}
 	host := u.Hostname()
 	if host == "" {
-		return fmt.Errorf("url_not_allowed: missing host")
+		return nil, fmt.Errorf("url_not_allowed: missing host")
+	}
+	return u, nil
+}
+
+// ValidateURL validates scheme, hostname, and resolved IPs for an outbound HTTP(S) request.
+func ValidateURL(ctx context.Context, rawURL string, opts Options) error {
+	u, err := validateURLSyntax(rawURL, opts)
+	if err != nil {
+		return err
 	}
 	if opts.AllowLoopback {
 		return nil
 	}
-	_, err = ResolveAndValidateIPs(ctx, host, opts)
+	_, err = ResolveAndValidateIPs(ctx, u.Hostname(), opts)
 	return err
+}
+
+// ValidateProviderBaseURL validates a tenant-supplied BYOK provider baseUrl, rejecting
+// userinfo, query strings, fragments, non-HTTPS URLs (unless AllowLoopback is enabled),
+// and loopback/private/link-local/CGNAT/metadata hosts.
+func ValidateProviderBaseURL(ctx context.Context, rawURL string, opts Options) error {
+	if !opts.AllowLoopback {
+		opts.RequireHTTPS = true
+	}
+	u, err := validateURLSyntax(rawURL, opts)
+	if err != nil {
+		return err
+	}
+	if u.User != nil {
+		return fmt.Errorf("url_not_allowed: userinfo is not allowed in baseUrl")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return fmt.Errorf("url_not_allowed: query string is not allowed in baseUrl")
+	}
+	if u.Fragment != "" || strings.Contains(rawURL, "#") {
+		return fmt.Errorf("url_not_allowed: fragment is not allowed in baseUrl")
+	}
+	if opts.AllowLoopback {
+		return nil
+	}
+	_, err = ResolveAndValidateIPs(ctx, u.Hostname(), opts)
+	return err
+}
+
+type safeRoundTripper struct {
+	base http.RoundTripper
+	opts Options
+}
+
+func (s *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, fmt.Errorf("url_not_allowed: missing request URL")
+	}
+	u, err := validateURLSyntax(req.URL.String(), s.opts)
+	if err != nil {
+		return nil, err
+	}
+	if !s.opts.AllowLoopback && IsForbiddenHostname(u.Hostname()) {
+		return nil, fmt.Errorf("url_not_allowed: internal/loopback host forbidden (%s)", u.Hostname())
+	}
+	return s.base.RoundTrip(req)
 }
 
 // NewSafeHTTPClient constructs an *http.Client that pins dialed TCP connections to
@@ -163,7 +225,8 @@ func ValidateURL(ctx context.Context, rawURL string, opts Options) error {
 func NewSafeHTTPClient(opts Options) *http.Client {
 	eff := opts.withDefaults()
 	tr := &http.Transport{
-		Proxy: nil, // prevent environment proxy bypass when enforcing egress rules
+		Proxy:           nil, // prevent environment proxy bypass when enforcing egress rules
+		TLSClientConfig: eff.TLSConfig,
 	}
 	if eff.AllowLoopback {
 		tr.Proxy = http.ProxyFromEnvironment
@@ -183,7 +246,7 @@ func NewSafeHTTPClient(opts Options) *http.Client {
 	}
 	return &http.Client{
 		Timeout:   eff.Timeout,
-		Transport: tr,
+		Transport: &safeRoundTripper{base: tr, opts: eff},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return fmt.Errorf("url_not_allowed: too many redirects")

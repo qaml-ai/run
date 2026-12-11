@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/qaml-ai/run/go/internal/api"
+	"github.com/qaml-ai/run/go/internal/apierr"
 	"github.com/qaml-ai/run/go/internal/config"
 	"github.com/qaml-ai/run/go/internal/crypto"
 	"github.com/qaml-ai/run/go/internal/engine"
@@ -596,7 +597,7 @@ func TestOwnerRoutingForwardTimeoutDoesNotDuplicateRun(t *testing.T) {
 	}
 }
 
-func TestOwnerRouting502ReturnsRetryableNoDuplicate(t *testing.T) {
+func TestOwnerRouting502ReturnsNonRetryable504WithoutKeyAnd503WithKey(t *testing.T) {
 	mem := store.NewMemObjectStore()
 	modelSrv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, fl http.Flusher) {
 		llm.WriteSSEChunk(w, fl, map[string]any{
@@ -626,6 +627,7 @@ func TestOwnerRouting502ReturnsRetryableNoDuplicate(t *testing.T) {
 		t.Fatalf("acquire lease: %v", err)
 	}
 
+	// Without Idempotency-Key -> non-retryable 504 owner_outcome_unknown, NO Retry-After.
 	req, _ := http.NewRequest(http.MethodPost, nodeA.url+"/v2/agents/ag-502/runs", strings.NewReader(`{"prompt":"no dup on 502"}`))
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
@@ -636,19 +638,281 @@ func TestOwnerRouting502ReturnsRetryableNoDuplicate(t *testing.T) {
 	defer resp.Body.Close()
 	var parsed map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&parsed)
-	assertAPIErrorResponse(t, resp.StatusCode, parsed, http.StatusServiceUnavailable, "owner_unavailable")
-	if resp.Header.Get("Retry-After") == "" {
-		t.Fatalf("expected Retry-After on 503")
+	assertAPIErrorResponse(t, resp.StatusCode, parsed, http.StatusGatewayTimeout, "owner_outcome_unknown")
+	if resp.Header.Get("Retry-After") != "" {
+		t.Fatalf("expected NO Retry-After on non-retryable 504, got %q", resp.Header.Get("Retry-After"))
 	}
 	_, runs, _ := nodeA.st.ListRuns(context.Background(), agID, 10)
 	if len(runs) != 0 {
 		t.Fatalf("expected 0 runs after 502 forward failure, got %d", len(runs))
 	}
 
+	// With Idempotency-Key -> retryable 503 owner_unavailable with Retry-After.
+	reqKey, _ := http.NewRequest(http.MethodPost, nodeA.url+"/v2/agents/ag-502/runs", strings.NewReader(`{"prompt":"no dup on 502"}`))
+	reqKey.Header.Set("Authorization", "Bearer "+apiKey)
+	reqKey.Header.Set("Content-Type", "application/json")
+	reqKey.Header.Set("Idempotency-Key", "idem-502-safe")
+	respKey, err := http.DefaultClient.Do(reqKey)
+	if err != nil {
+		t.Fatalf("POST runs with key: %v", err)
+	}
+	defer respKey.Body.Close()
+	var parsedKey map[string]any
+	_ = json.NewDecoder(respKey.Body).Decode(&parsedKey)
+	assertAPIErrorResponse(t, respKey.StatusCode, parsedKey, http.StatusServiceUnavailable, "owner_unavailable")
+	if respKey.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After on 503 with Idempotency-Key")
+	}
+
 	// Idempotent read GET falls back locally and succeeds.
 	stGet, _ := httpJSON(t, http.MethodGet, nodeA.url+"/v2/agents/ag-502/runs", apiKey, nil, nil)
 	if stGet != 200 {
 		t.Fatalf("expected GET runs local fallback 200, got %d", stGet)
+	}
+}
+
+func TestOwnerRoutingWaitOver10sSingleRun(t *testing.T) {
+	t.Parallel()
+
+	t.Run("busy_two_node_wait_over_10s", func(t *testing.T) {
+		t.Parallel()
+		mem := store.NewMemObjectStore()
+		r1Entered := make(chan struct{}, 1)
+		var callN atomic.Int64
+		modelSrv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, fl http.Flusher) {
+			n := callN.Add(1)
+			if n == 1 {
+				select {
+				case r1Entered <- struct{}{}:
+				default:
+				}
+				time.Sleep(10200 * time.Millisecond)
+			}
+			llm.WriteSSEChunk(w, fl, map[string]any{
+				"id":      fmt.Sprintf("gen_wait10_%d", n),
+				"choices": []map[string]any{{"finish_reason": "stop", "delta": map[string]any{"content": fmt.Sprintf("reply-%d", n)}}},
+				"usage":   map[string]any{"prompt_tokens": 5, "completion_tokens": 5, "cost": 0.01},
+			})
+			llm.WriteSSEDone(w, fl)
+		})
+		defer modelSrv.Close()
+
+		ownerNode := newRoutingTestNode(t, mem, modelSrv.Server.URL, "node-owner-10s", true)
+		nonOwner := newRoutingTestNode(t, mem, modelSrv.Server.URL, "node-nonowner-10s", false)
+
+		// Wait for both nodes to register in fleet/nodes/
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			items, _ := mem.List(context.Background(), "fleet/nodes/", "", 10)
+			if len(items) >= 2 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		_, tenRes := httpJSON(t, http.MethodPost, ownerNode.url+"/v2/admin/tenants", "adm_m25", nil, map[string]any{
+			"name": "Wait10s Tenant", "initialCreditsUsd": 5.0,
+		})
+		apiKey := tenRes["apiKey"].(string)
+		_, agRes := httpJSON(t, http.MethodPut, ownerNode.url+"/v2/agents/ag-wait-10s", apiKey, nil, map[string]any{
+			"model": "openrouter/openai/gpt-6-luna",
+		})
+		agID := agRes["id"].(string)
+
+		// Start R1 on ownerNode (holds lease for >10s).
+		stR1, r1 := httpJSON(t, http.MethodPost, ownerNode.url+"/v2/agents/ag-wait-10s/runs", apiKey, nil, map[string]any{
+			"prompt": "hold lease 10s", "wait": false,
+		})
+		if stR1 != http.StatusAccepted {
+			t.Fatalf("start R1 = %d %+v", stR1, r1)
+		}
+		select {
+		case <-r1Entered:
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for R1 to enter model call on owner")
+		}
+
+		// Send wait=true run WITHOUT Idempotency-Key to nonOwner while R1 holds lease >10s.
+		start := time.Now()
+		cli := &http.Client{Timeout: 25 * time.Second}
+		req, _ := http.NewRequest(http.MethodPost, nonOwner.url+"/v2/agents/ag-wait-10s/runs", strings.NewReader(`{"prompt":"queued behind R1","wait":true,"timeoutMs":20000}`))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatalf("wait=true routed POST /runs: %v", err)
+		}
+		defer resp.Body.Close()
+		var r2 map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&r2)
+		if resp.StatusCode != http.StatusOK || r2["status"] != "completed" || r2["text"] != "reply-2" {
+			t.Fatalf("expected 200 completed reply-2 after >10s wait, got %d %+v", resp.StatusCode, r2)
+		}
+		if elapsed := time.Since(start); elapsed < 9*time.Second {
+			t.Fatalf("expected wait to block behind >10s owner run, finished too fast in %v", elapsed)
+		}
+		_, runs, err := ownerNode.st.ListRuns(context.Background(), agID, 20)
+		if err != nil || len(runs) != 2 {
+			t.Fatalf("expected exactly 2 runs (R1 + single R2), got %d err=%v", len(runs), err)
+		}
+	})
+
+	t.Run("slow_owner_http_hold_over_10s", func(t *testing.T) {
+		t.Parallel()
+		mem := store.NewMemObjectStore()
+		modelSrv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, fl http.Flusher) {
+			llm.WriteSSEDone(w, fl)
+		})
+		defer modelSrv.Close()
+
+		nodeA := newRoutingTestNode(t, mem, modelSrv.Server.URL, "node-slow-10s", false)
+		var hits atomic.Int64
+		slowOwner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			time.Sleep(10200 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"run_slow_ok","status":"completed","text":"slow-ok"}`))
+		}))
+		defer slowOwner.Close()
+		registerPeerNodeInStore(t, mem, "owner-slow-10s", slowOwner.URL)
+
+		_, tenRes := httpJSON(t, http.MethodPost, nodeA.url+"/v2/admin/tenants", "adm_m25", nil, map[string]any{
+			"name": "SlowHTTP Tenant", "initialCreditsUsd": 5.0,
+		})
+		apiKey := tenRes["apiKey"].(string)
+		_, agRes := httpJSON(t, http.MethodPut, nodeA.url+"/v2/agents/ag-slow-http-10s", apiKey, nil, map[string]any{
+			"model": "openrouter/openai/gpt-6-luna",
+		})
+		agID := agRes["id"].(string)
+		if _, err := nodeA.st.AcquireAgentLease(context.Background(), agID, "owner-slow-10s", 20*time.Second, time.Now().UnixMilli()); err != nil {
+			t.Fatalf("acquire lease: %v", err)
+		}
+
+		cli := &http.Client{Timeout: 25 * time.Second}
+		req, _ := http.NewRequest(http.MethodPost, nodeA.url+"/v2/agents/ag-slow-http-10s/runs", strings.NewReader(`{"prompt":"hold 10.2s","wait":true,"timeoutMs":20000}`))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatalf("POST runs to slow HTTP owner: %v", err)
+		}
+		defer resp.Body.Close()
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		if resp.StatusCode != http.StatusOK || body["id"] != "run_slow_ok" || body["status"] != "completed" {
+			t.Fatalf("expected 200 completed after 10.2s hold (no 8s timeout), got %d %+v", resp.StatusCode, body)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected exactly 1 forward hit, got %d", hits.Load())
+		}
+	})
+}
+
+func TestOwnerRoutingDialError503VsOutcomeUnknown504(t *testing.T) {
+	t.Parallel()
+	mem := store.NewMemObjectStore()
+	modelSrv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, fl http.Flusher) {
+		llm.WriteSSEDone(w, fl)
+	})
+	defer modelSrv.Close()
+
+	nodeA := newRoutingTestNode(t, mem, modelSrv.Server.URL, "node-a-dial-vs-504", true)
+
+	_, tenRes := httpJSON(t, http.MethodPost, nodeA.url+"/v2/admin/tenants", "adm_m25", nil, map[string]any{
+		"name": "DialVs504 Tenant", "initialCreditsUsd": 5.0,
+	})
+	apiKey := tenRes["apiKey"].(string)
+	_, agRes := httpJSON(t, http.MethodPut, nodeA.url+"/v2/agents/ag-dial-vs-504", apiKey, nil, map[string]any{
+		"model": "openrouter/openai/gpt-6-luna",
+	})
+	agID := agRes["id"].(string)
+
+	// 1. Dial error (closed localhost port) without Idempotency-Key -> retryable 503 owner_unavailable with Retry-After.
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadURL := "http://" + deadLn.Addr().String()
+	_ = deadLn.Close()
+	registerPeerNodeInStore(t, mem, "owner-dead-dial", deadURL)
+	if _, err := nodeA.st.AcquireAgentLease(context.Background(), agID, "owner-dead-dial", 10*time.Second, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("acquire lease: %v", err)
+	}
+
+	reqDial, _ := http.NewRequest(http.MethodPost, nodeA.url+"/v2/agents/ag-dial-vs-504/runs", strings.NewReader(`{"prompt":"dial error"}`))
+	reqDial.Header.Set("Authorization", "Bearer "+apiKey)
+	reqDial.Header.Set("Content-Type", "application/json")
+	respDial, err := http.DefaultClient.Do(reqDial)
+	if err != nil {
+		t.Fatalf("dial test request: %v", err)
+	}
+	var bodyDial map[string]any
+	_ = json.NewDecoder(respDial.Body).Decode(&bodyDial)
+	respDial.Body.Close()
+	assertAPIErrorResponse(t, respDial.StatusCode, bodyDial, http.StatusServiceUnavailable, "owner_unavailable")
+	if respDial.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After on dial failure 503")
+	}
+	if !apierr.Codes["owner_unavailable"].Retryable {
+		t.Fatal("owner_unavailable must remain Retryable=true")
+	}
+
+	// 2. Outcome unknown (owner accepts request, holds past timeout without Idempotency-Key) -> non-retryable 504 owner_outcome_unknown.
+	nodeA.fleetMgr.Router.Client.Timeout = 100 * time.Millisecond
+	releaseHold := make(chan struct{})
+	defer close(releaseHold)
+	slowOwner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case <-releaseHold:
+		case <-time.After(400 * time.Millisecond):
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slowOwner.Close()
+	registerPeerNodeInStore(t, mem, "owner-unknown-504", slowOwner.URL)
+	_ = mem.Delete(context.Background(), "agents/"+agID+"/lease.json")
+	if _, err := nodeA.st.AcquireAgentLease(context.Background(), agID, "owner-unknown-504", 10*time.Second, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("acquire lease 504: %v", err)
+	}
+
+	req504, _ := http.NewRequest(http.MethodPost, nodeA.url+"/v2/agents/ag-dial-vs-504/runs", strings.NewReader(`{"prompt":"timeout no key"}`))
+	req504.Header.Set("Authorization", "Bearer "+apiKey)
+	req504.Header.Set("Content-Type", "application/json")
+	resp504, err := http.DefaultClient.Do(req504)
+	if err != nil {
+		t.Fatalf("504 test request: %v", err)
+	}
+	var body504 map[string]any
+	_ = json.NewDecoder(resp504.Body).Decode(&body504)
+	resp504.Body.Close()
+	assertAPIErrorResponse(t, resp504.StatusCode, body504, http.StatusGatewayTimeout, "owner_outcome_unknown")
+	if resp504.Header.Get("Retry-After") != "" {
+		t.Fatalf("expected NO Retry-After on 504 owner_outcome_unknown, got %q", resp504.Header.Get("Retry-After"))
+	}
+	if apierr.Codes["owner_outcome_unknown"].Retryable {
+		t.Fatal("owner_outcome_unknown MUST have Retryable=false")
+	}
+	_, runs, _ := nodeA.st.ListRuns(context.Background(), agID, 10)
+	if len(runs) != 0 {
+		t.Fatalf("expected 0 local runs after 504 outcome-unknown, got %d", len(runs))
+	}
+
+	// 3. Same timeout WITH Idempotency-Key -> retryable 503 owner_unavailable with Retry-After.
+	reqKey, _ := http.NewRequest(http.MethodPost, nodeA.url+"/v2/agents/ag-dial-vs-504/runs", strings.NewReader(`{"prompt":"timeout with key"}`))
+	reqKey.Header.Set("Authorization", "Bearer "+apiKey)
+	reqKey.Header.Set("Content-Type", "application/json")
+	reqKey.Header.Set("Idempotency-Key", "idem-timeout-safe")
+	respKey, err := http.DefaultClient.Do(reqKey)
+	if err != nil {
+		t.Fatalf("timeout with key request: %v", err)
+	}
+	var bodyKey map[string]any
+	_ = json.NewDecoder(respKey.Body).Decode(&bodyKey)
+	respKey.Body.Close()
+	assertAPIErrorResponse(t, respKey.StatusCode, bodyKey, http.StatusServiceUnavailable, "owner_unavailable")
+	if respKey.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After on 503 with Idempotency-Key")
 	}
 }
 
@@ -728,6 +992,7 @@ func TestOwnerRoutingRejectsOver4MiBWith413(t *testing.T) {
 	defer modelSrv.Close()
 
 	nodeA := newRoutingTestNode(t, mem, modelSrv.Server.URL, "node-a-413", false)
+	nodeA.srv.Cfg.MaxRequestBodyBytes = 4 * 1024 * 1024
 	var ownerHits atomic.Int64
 	remoteOwner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		ownerHits.Add(1)

@@ -56,7 +56,11 @@ func NewDriver(cfg config.Config) (Driver, error) {
 	}
 	switch drv {
 	case "sprites":
-		return NewFlySpritesDriver(cfg.FlySpritesAPIURL, cfg.FlySpritesToken, cfg.FlySpritesOrg), nil
+		drv := NewFlySpritesDriver(cfg.FlySpritesAPIURL, cfg.FlySpritesToken, cfg.FlySpritesOrg)
+		if cfg.ToolOutputMaxBytes > 0 {
+			drv.MaxOutputBytes = cfg.ToolOutputMaxBytes
+		}
+		return drv, nil
 	case "fake":
 		if !cfg.AllowDevFakeSandbox {
 			return nil, fmt.Errorf("fake sandbox driver is disabled unless CAMELRUN_ALLOW_DEV_FAKE_SANDBOX=true is explicitly set (dev/test only)")
@@ -65,7 +69,14 @@ func NewDriver(cfg config.Config) (Driver, error) {
 		if dir == "" && cfg.StoreFSRoot != "" {
 			dir = filepath.Join(cfg.StoreFSRoot, "workspaces")
 		}
-		return NewFakeDriver(dir, cfg.AllowDevFakeSandbox)
+		fdrv, err := NewFakeDriver(dir, cfg.AllowDevFakeSandbox)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.ToolOutputMaxBytes > 0 {
+			fdrv.MaxOutputBytes = cfg.ToolOutputMaxBytes
+		}
+		return fdrv, nil
 	default:
 		return nil, fmt.Errorf("unknown sandbox driver %q (supported: sprites, fake)", cfg.SandboxDriver)
 	}

@@ -333,6 +333,40 @@ func MergeCostSource(a, b string) string {
 	return "estimate"
 }
 
+// LookupModelContextWindow resolves the model context window in tokens
+// (declared BYOK specs -> built-in catalog -> conservative 128000 default).
+func LookupModelContextWindow(modelID, defaultModel string, declared map[string]model.DeclaredModelSpec) int {
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed != "" && len(declared) > 0 {
+		if spec, ok := declared[trimmed]; ok && spec.ContextWindow > 0 {
+			return spec.ContextWindow
+		}
+		if ref, err := ParseModelRef(trimmed, defaultModel); err == nil {
+			if spec, ok := declared[ref.ModelID]; ok && spec.ContextWindow > 0 {
+				return spec.ContextWindow
+			}
+			if spec, ok := declared[ref.Provider+"/"+ref.ModelID]; ok && spec.ContextWindow > 0 {
+				return spec.ContextWindow
+			}
+		}
+	}
+	if trimmed != "" {
+		if entry, ok := catalogByID[strings.ToLower(trimmed)]; ok && entry.ContextWindow != nil && *entry.ContextWindow > 0 {
+			return *entry.ContextWindow
+		}
+	}
+	if ref, err := ParseModelRef(trimmed, defaultModel); err == nil {
+		canon := strings.ToLower(ref.Provider + "/" + ref.ModelID)
+		if entry, ok := catalogByID[canon]; ok && entry.ContextWindow != nil && *entry.ContextWindow > 0 {
+			return *entry.ContextWindow
+		}
+		if entry, ok := catalogByID[strings.ToLower(ref.ModelID)]; ok && entry.ContextWindow != nil && *entry.ContextWindow > 0 {
+			return *entry.ContextWindow
+		}
+	}
+	return 128000
+}
+
 // LookupModelCost resolves catalog or live OpenRouter token rates without any hardcoded default price.
 func LookupModelCost(modelID, defaultModel string, live *OpenRouterPriceTable) (*ModelCostSpec, bool) {
 	resolved := strings.TrimSpace(modelID)

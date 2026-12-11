@@ -57,6 +57,11 @@ func (s *Server) handleToolCallback(w http.ResponseWriter, r *http.Request) {
 
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxToolCallbackBodyBytes+1))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			apierr.WriteJSON(w, apierr.New("payload_too_large", "Request body exceeds callback size limit"))
+			return
+		}
 		apierr.WriteJSON(w, apierr.New("invalid_request", err.Error()))
 		return
 	}
@@ -159,7 +164,7 @@ func (s *Server) handleTextRun(w http.ResponseWriter, r *http.Request) {
 		TimeoutMs    int             `json:"timeoutMs"`
 		Model        string          `json:"model"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}

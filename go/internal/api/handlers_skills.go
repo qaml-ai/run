@@ -54,7 +54,7 @@ func (s *Server) handleUpsertSkill(w http.ResponseWriter, r *http.Request) {
 		Markdown    string            `json:"markdown"`
 		Files       map[string]string `json:"files"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	if err := s.readJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
 	}
