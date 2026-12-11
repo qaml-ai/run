@@ -37,6 +37,7 @@ import {
   updateHistoryStore,
   type HistoryCtx,
 } from "./history-stores.ts";
+import { lazy } from "./lib/lazy.ts";
 import { apiError } from "./lib/reliable.ts";
 import {
   archiveMemoryStore,
@@ -145,6 +146,14 @@ function binarySearchPrefix(
   return best;
 }
 
+function keysByBytesDesc(obj: Record<string, unknown>, keys: readonly string[]): string[] {
+  if (keys.length <= 1) return [...keys];
+  return keys
+    .map((k) => [k, jsonBytes(obj[k])] as const)
+    .sort((a, b) => b[1] - a[1])
+    .map(([k]) => k);
+}
+
 function shrinkObjectToFit(
   obj: Record<string, unknown>,
   keyPrefix: string,
@@ -175,9 +184,10 @@ function shrinkObjectToFit(
 
   // If nested non-protected subfields (e.g. error, metadata, consolidatedThrough) still overflow, clip/omit largest.
   while (!fits()) {
-    const candidates = Object.keys(obj)
-      .filter((k) => !PROTECTED_ITEM_KEYS.has(k) && obj[k] !== undefined && obj[k] !== null)
-      .sort((a, b) => jsonBytes(obj[b]) - jsonBytes(obj[a]));
+    const candidates = keysByBytesDesc(
+      obj,
+      Object.keys(obj).filter((k) => !PROTECTED_ITEM_KEYS.has(k) && obj[k] !== undefined && obj[k] !== null),
+    );
     if (candidates.length === 0) break;
     const prop = candidates[0]!;
     if (isPlainObject(obj[prop]) && typeof obj[prop].message === "string" && obj[prop].message.length > 200) {
@@ -225,10 +235,11 @@ export function boundMemoryJsonReply(
   };
 
   const fits = () => jsonBytes(assemble()) <= maxBytes;
-  if (fits()) return assemble();
+  const initial = assemble();
+  if (jsonBytes(initial) <= maxBytes) return initial;
 
   // 1. Shrink top-level string values (e.g. transcript read `text`, dream `summary`).
-  for (const key of Object.keys(body).sort((a, b) => jsonBytes(body[b]) - jsonBytes(body[a]))) {
+  for (const key of keysByBytesDesc(body, Object.keys(body))) {
     if (fits()) break;
     const val = body[key];
     if (typeof val !== "string" || val.length === 0) continue;
@@ -246,7 +257,7 @@ export function boundMemoryJsonReply(
   }
 
   // 2. Shrink nested object payloads (e.g. `memory`, `version`, `dream`, `store`).
-  for (const key of Object.keys(body).sort((a, b) => jsonBytes(body[b]) - jsonBytes(body[a]))) {
+  for (const key of keysByBytesDesc(body, Object.keys(body))) {
     if (fits()) break;
     const val = body[key];
     if (!isPlainObject(val)) continue;
@@ -256,7 +267,7 @@ export function boundMemoryJsonReply(
   }
 
   // 3. Slim list arrays losslessly first (drop inline `content` / clip bulky item text), then binary-search prefix count.
-  for (const key of Object.keys(body).sort((a, b) => jsonBytes(body[b]) - jsonBytes(body[a]))) {
+  for (const key of keysByBytesDesc(body, Object.keys(body))) {
     if (fits()) break;
     const val = body[key];
     if (!Array.isArray(val) || val.length === 0) continue;
@@ -347,7 +358,7 @@ export function boundMemoryJsonReply(
   }
 
   while (!fits()) {
-    const rest = Object.keys(body).sort((a, b) => jsonBytes(body[b]) - jsonBytes(body[a]));
+    const rest = keysByBytesDesc(body, Object.keys(body));
     if (rest.length === 0) break;
     const k = rest[0]!;
     delete body[k];
@@ -362,7 +373,7 @@ type RegisterFn = <S extends z.ZodRawShape>(
   name: string,
   title: string,
   description: string,
-  inputSchema: S,
+  inputSchema: z.ZodObject<S>,
   annotations: ToolAnn,
   handler: (args: z.infer<z.ZodObject<S>>, extra: { signal: AbortSignal }) => Promise<unknown>,
   options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean },
@@ -411,30 +422,21 @@ async function runDream<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-const dreamInputItemSchema = z.strictObject({
-  type: z.enum(["memory_store", "sessions", "agent", "history_store"]).describe("Input source type"),
-  memoryStoreId: z.string().min(1).optional().describe("Store id or agent:<keyOrId> (when type is memory_store)"),
-  agentIds: z.array(z.string().min(1)).min(1).optional().describe("Agent ids or keys (when type is sessions)"),
-  agentId: z.string().min(1).optional().describe("Agent id or key (when type is agent)"),
-  historyStoreId: z.string().min(1).optional().describe("History store id (when type is history_store)"),
-});
+const READ_ANN: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+const WRITE_DESTRUCTIVE_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
+const DREAMS_WRITE_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
 
-export function registerMemoryTools(d: MemoryToolDeps): void {
-  const tenantId = d.auth.tenantId;
-  const memCtx: MemoryCtx = { env: d.env, tenantId, tenant: d.tenantStub };
-  const histCtx: HistoryCtx = { env: d.env, tenantId, tenant: d.tenantStub };
-  const dreamCtx: DreamCtx = { env: d.env, tenantId, tenant: d.tenantStub };
+const memoryToolSchemas = lazy(() => {
+  const dreamInputItemSchema = z.strictObject({
+    type: z.enum(["memory_store", "sessions", "agent", "history_store"]).describe("Input source type"),
+    memoryStoreId: z.string().min(1).optional().describe("Store id or agent:<keyOrId> (when type is memory_store)"),
+    agentIds: z.array(z.string().min(1)).min(1).optional().describe("Agent ids or keys (when type is sessions)"),
+    agentId: z.string().min(1).optional().describe("Agent id or key (when type is agent)"),
+    historyStoreId: z.string().min(1).optional().describe("History store id (when type is history_store)"),
+  });
 
-  const readAnn: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
-  const writeDestructiveAnn: ToolAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
-
-  // ---- Memory Stores (13 routes -> 2 tools) ----
-
-  d.register(
-    "memory_stores_read",
-    "Read memory stores",
-    "Read memory stores, memories, and immutable versions (storeId accepts memstore_... or agent:<keyOrId>). Actions: list_stores, get_store, list_memories, get_memory, list_versions, get_version.",
-    {
+  return {
+    memoryStoresRead: z.object({
       action: z.enum(["list_stores", "get_store", "list_memories", "get_memory", "list_versions", "get_version"]),
       storeId: z.string().min(1).optional().describe("Memory store id or agent:<agentKeyOrId>"),
       memoryId: z.string().min(1).optional().describe("Memory id (mem_...); optional filter for list_versions"),
@@ -446,101 +448,8 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
       includeArchived: z.boolean().optional().describe("Include archived stores in list_stores (default false)"),
       limit: z.number().int().min(1).max(100).optional().describe("Page size (1-100; max 20 when includeContent is true)"),
       cursor: z.string().min(1).optional().describe("nextCursor from previous page"),
-    },
-    readAnn,
-    async (args) => {
-      switch (args.action) {
-        case "list_stores": {
-          const out = await runMemory(() =>
-            listMemoryStores(memCtx, {
-              limit: args.limit ?? 50,
-              after: args.cursor,
-              includeArchived: args.includeArchived ?? false,
-            }),
-          );
-          return boundMemoryJsonReply(
-            { nextCursor: out.next, stores: out.stores.map(formatMemoryStore) },
-            { restHint: "Use GET /v2/memory-stores or pass a smaller limit." },
-          );
-        }
-        case "get_store": {
-          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
-          const storeId = await resolveStoreParam(memCtx, rawStoreId);
-          const store = await runMemory(() => getMemoryStore(memCtx, storeId));
-          return boundMemoryJsonReply(
-            { store: formatMemoryStore(store) },
-            { restHint: `Use GET /v2/memory-stores/${storeId} for full metadata.` },
-          );
-        }
-        case "list_memories": {
-          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
-          const storeId = await resolveStoreParam(memCtx, rawStoreId);
-          const page = await runMemory(() =>
-            listMemoriesPage(memCtx, storeId, {
-              limit: args.limit,
-              after: args.cursor,
-              prefix: args.prefix,
-              depth: args.depth,
-              includeContent: args.includeContent ?? false,
-            }),
-          );
-          return boundMemoryJsonReply(
-            {
-              storeId,
-              nextCursor: page.nextCursor,
-              ...(page.prefixes.length > 0 ? { prefixes: page.prefixes } : {}),
-              memories: page.memories,
-            },
-            { restHint: "Call get_memory for a single note or pass a smaller limit." },
-          );
-        }
-        case "get_memory": {
-          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
-          const memoryId = requireNonEmpty(args.memoryId, "memoryId", args.action);
-          const storeId = await resolveStoreParam(memCtx, rawStoreId);
-          const memory = await runMemory(() => getMemory(memCtx, storeId, memoryId, args.includeContent ?? true));
-          return boundMemoryJsonReply(
-            { memory: formatMemory(memory) },
-            { restHint: `Use GET /v2/memory-stores/${storeId}/memories/${memoryId} to fetch full content.` },
-          );
-        }
-        case "list_versions": {
-          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
-          const storeId = await resolveStoreParam(memCtx, rawStoreId);
-          const out = await runMemory(() =>
-            listMemoryVersions(memCtx, storeId, {
-              limit: args.limit,
-              page: args.cursor,
-              includeContent: args.includeContent ?? false,
-              memoryId: args.memoryId,
-              operation: args.operation,
-            }),
-          );
-          return boundMemoryJsonReply(
-            { storeId, nextCursor: out.nextPage, versions: out.versions.map(formatMemoryVersion) },
-            { restHint: "Call get_version for a single version or pass a smaller limit." },
-          );
-        }
-        case "get_version": {
-          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
-          const versionId = requireNonEmpty(args.versionId, "versionId", args.action);
-          const storeId = await resolveStoreParam(memCtx, rawStoreId);
-          const version = await runMemory(() => getMemoryVersion(memCtx, storeId, versionId, args.includeContent ?? true));
-          return boundMemoryJsonReply(
-            { version: formatMemoryVersion(version) },
-            { restHint: `Use GET /v2/memory-stores/${storeId}/versions/${versionId} for full content.` },
-          );
-        }
-      }
-    },
-    { scope: ["agent:read", "repo:read"], skipCap: true },
-  );
-
-  d.register(
-    "memory_stores_write",
-    "Write memory stores",
-    "Create, update, archive, or delete memory stores and memories (storeId accepts memstore_... or agent:<keyOrId>). Actions: create_store, update_store, archive_store, delete_store, create_memory, update_memory, delete_memory. Deletes require confirm: true.",
-    {
+    }),
+    memoryStoresWrite: z.object({
       action: z.enum([
         "create_store",
         "update_store",
@@ -561,8 +470,186 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
       expectedRevision: z.number().int().min(0).nullable().optional().describe("Optimistic concurrency revision guard"),
       expectedSha256: z.string().nullable().optional().describe("Optimistic concurrency SHA-256 hex guard"),
       confirm: z.boolean().optional().describe("Must be true for delete_store and delete_memory"),
+    }),
+    historyStoresRead: z.object({
+      action: z.enum(["list", "get", "list_agents", "search", "read"]),
+      storeId: z.string().min(1).optional().describe("History store id (hist_...)"),
+      agentId: z.string().min(1).optional().describe("Attached agent id (agt_...) for read"),
+      agentKey: z.string().min(1).optional().describe("Attached agent key (resolved to agentId) for read"),
+      query: z.string().min(1).optional().describe("FTS5 search query for search"),
+      role: z.enum(["user", "assistant", "tool", "compaction"]).optional().describe("Filter search by role"),
+      after: z.string().min(1).optional().describe("Lower time bound for search (ISO-8601)"),
+      before: z
+        .union([z.string().min(1), z.number().int().min(0)])
+        .optional()
+        .describe("Upper time bound (ISO-8601 string) for search, or entry position (int) for read"),
+      position: z.number().int().min(0).optional().describe("Transcript entry position to read around"),
+      runId: z.string().min(1).optional().describe("Filter read to a single run id"),
+      maxCharsPerMessage: z.number().int().min(1).optional().describe("Max chars per message in read"),
+      limit: z.number().int().min(1).max(100).optional().describe("Page/result limit (1-100; search caps at 30)"),
+      cursor: z.string().min(1).optional().describe("nextCursor from previous page"),
+    }),
+    historyStoresWrite: z.object({
+      action: z.enum(["create", "update", "delete", "attach_agent", "detach_agent"]),
+      storeId: z.string().min(1).optional().describe("History store id (hist_...)"),
+      name: z.string().nullable().optional().describe("Store name (1-255 chars)"),
+      description: z.string().nullable().optional().describe("Store description (up to 1024 chars)"),
+      metadata: z.record(z.string(), z.string().nullable()).nullable().optional().describe("Up to 16 key/value pairs (null deletes key)"),
+      agentId: z.string().min(1).optional().describe("Agent id (agt_...)"),
+      agentKey: z.string().min(1).optional().describe("Agent key (alternative to agentId)"),
+      externalId: z.string().min(1).optional().describe("Optional external session identifier"),
+      confirm: z.boolean().optional().describe("Must be true for delete"),
+    }),
+    dreamsRead: z.object({
+      action: z.enum(["list", "get"]),
+      dreamId: z.string().min(1).optional().describe("Dream job id (drm_...)"),
+      limit: z.number().int().min(1).max(100).optional().describe("Page size for list (1-100, default 20)"),
+      cursor: z.string().min(1).optional().describe("nextCursor from previous list"),
+      includeArchived: z.boolean().optional().describe("Include archived dreams in list (default false)"),
+      statuses: z
+        .array(z.enum(["pending", "running", "completed", "failed", "cancelled"]))
+        .optional()
+        .describe("Filter list by dream status"),
+      createdGt: z.string().min(1).optional().describe("Filter created after RFC 3339 timestamp"),
+      createdLt: z.string().min(1).optional().describe("Filter created before RFC 3339 timestamp"),
+      createdGte: z.string().min(1).optional().describe("Filter created at or after RFC 3339 timestamp"),
+      createdLte: z.string().min(1).optional().describe("Filter created at or before RFC 3339 timestamp"),
+    }),
+    dreamsWrite: z.object({
+      action: z.enum(["create", "cancel", "archive", "trigger_agent"]),
+      dreamId: z.string().min(1).optional().describe("Dream job id (drm_...) for cancel or archive"),
+      agent: z.string().min(1).optional().describe("Agent key or id (agt_...) for trigger_agent or runner binding"),
+      agentId: z.string().min(1).optional().describe("Alias for agent"),
+      inputs: z.array(dreamInputItemSchema).min(1).optional().describe("Input sources for create"),
+      targetStoreId: z.string().min(1).nullable().optional().describe("Target memory store id or agent:<keyOrId>"),
+      model: z.string().min(1).nullable().optional().describe("Model id (default camelrun/default)"),
+      keyScope: z.string().min(1).nullable().optional().describe("Optional BYOK key scope"),
+      instructions: z.string().nullable().optional().describe("Consolidation instructions"),
+      budgetUsd: z.number().positive().nullable().optional().describe("Optional spend budget in USD"),
+    }),
+  };
+});
+
+export function registerMemoryTools(d: MemoryToolDeps): void {
+  const tenantId = d.auth.tenantId;
+  const memCtx: MemoryCtx = { env: d.env, tenantId, tenant: d.tenantStub };
+  const histCtx: HistoryCtx = { env: d.env, tenantId, tenant: d.tenantStub };
+  const dreamCtx: DreamCtx = { env: d.env, tenantId, tenant: d.tenantStub };
+  const schemas = memoryToolSchemas();
+
+  const resolveMemoryStoreId = (rawStoreId: string | undefined, action: string) =>
+    resolveStoreParam(memCtx, requireNonEmpty(rawStoreId, "storeId", action));
+
+  const resolveHistoryAgentId = async (
+    agentId: string | undefined,
+    agentKey: string | undefined,
+    action: string,
+  ): Promise<string> => {
+    const trimmed = agentId?.trim() ?? "";
+    if (trimmed) return trimmed;
+    const key = requireNonEmpty(agentKey, "agentId or agentKey", action);
+    const resolved = await d.tenantStub.resolveAgent(key);
+    if (!resolved) throw apiError("agent_not_found", `No agent '${key}'`);
+    return resolved.id;
+  };
+
+  // ---- Memory Stores (13 routes -> 2 tools) ----
+
+  d.register(
+    "memory_stores_read",
+    "Read memory stores",
+    "Read memory stores, memories, and immutable versions (storeId accepts memstore_... or agent:<keyOrId>). Actions: list_stores, get_store, list_memories, get_memory, list_versions, get_version.",
+    schemas.memoryStoresRead,
+    READ_ANN,
+    async (args) => {
+      switch (args.action) {
+        case "list_stores": {
+          const out = await runMemory(() =>
+            listMemoryStores(memCtx, {
+              limit: args.limit ?? 50,
+              after: args.cursor,
+              includeArchived: args.includeArchived ?? false,
+            }),
+          );
+          return boundMemoryJsonReply(
+            { nextCursor: out.next, stores: out.stores.map(formatMemoryStore) },
+            { restHint: "Use GET /v2/memory-stores or pass a smaller limit." },
+          );
+        }
+        case "get_store": {
+          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
+          const store = await runMemory(() => getMemoryStore(memCtx, storeId));
+          return boundMemoryJsonReply(
+            { store: formatMemoryStore(store) },
+            { restHint: `Use GET /v2/memory-stores/${storeId} for full metadata.` },
+          );
+        }
+        case "list_memories": {
+          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
+          const page = await runMemory(() =>
+            listMemoriesPage(memCtx, storeId, {
+              limit: args.limit,
+              after: args.cursor,
+              prefix: args.prefix,
+              depth: args.depth,
+              includeContent: args.includeContent ?? false,
+            }),
+          );
+          return boundMemoryJsonReply(
+            {
+              storeId,
+              nextCursor: page.nextCursor,
+              ...(page.prefixes.length > 0 ? { prefixes: page.prefixes } : {}),
+              memories: page.memories,
+            },
+            { restHint: "Call get_memory for a single note or pass a smaller limit." },
+          );
+        }
+        case "get_memory": {
+          const memoryId = requireNonEmpty(args.memoryId, "memoryId", args.action);
+          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
+          const memory = await runMemory(() => getMemory(memCtx, storeId, memoryId, args.includeContent ?? true));
+          return boundMemoryJsonReply(
+            { memory: formatMemory(memory) },
+            { restHint: `Use GET /v2/memory-stores/${storeId}/memories/${memoryId} to fetch full content.` },
+          );
+        }
+        case "list_versions": {
+          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
+          const out = await runMemory(() =>
+            listMemoryVersions(memCtx, storeId, {
+              limit: args.limit,
+              page: args.cursor,
+              includeContent: args.includeContent ?? false,
+              memoryId: args.memoryId,
+              operation: args.operation,
+            }),
+          );
+          return boundMemoryJsonReply(
+            { storeId, nextCursor: out.nextPage, versions: out.versions.map(formatMemoryVersion) },
+            { restHint: "Call get_version for a single version or pass a smaller limit." },
+          );
+        }
+        case "get_version": {
+          const versionId = requireNonEmpty(args.versionId, "versionId", args.action);
+          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
+          const version = await runMemory(() => getMemoryVersion(memCtx, storeId, versionId, args.includeContent ?? true));
+          return boundMemoryJsonReply(
+            { version: formatMemoryVersion(version) },
+            { restHint: `Use GET /v2/memory-stores/${storeId}/versions/${versionId} for full content.` },
+          );
+        }
+      }
     },
-    writeDestructiveAnn,
+    { scope: ["agent:read", "repo:read"], skipCap: true },
+  );
+
+  d.register(
+    "memory_stores_write",
+    "Write memory stores",
+    "Create, update, archive, or delete memory stores and memories (storeId accepts memstore_... or agent:<keyOrId>). Actions: create_store, update_store, archive_store, delete_store, create_memory, update_memory, delete_memory. Deletes require confirm: true.",
+    schemas.memoryStoresWrite,
+    WRITE_DESTRUCTIVE_ANN,
     async (args) => {
       const actor = memoryActorOf(d.auth);
       switch (args.action) {
@@ -577,8 +664,7 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
           return boundMemoryJsonReply({ store: formatMemoryStore(store) });
         }
         case "update_store": {
-          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
-          const storeId = await resolveStoreParam(memCtx, rawStoreId);
+          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
           const store = await runMemory(() =>
             updateMemoryStore(memCtx, storeId, {
               name: args.name,
@@ -589,22 +675,19 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
           return boundMemoryJsonReply({ store: formatMemoryStore(store) });
         }
         case "archive_store": {
-          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
-          const storeId = await resolveStoreParam(memCtx, rawStoreId);
+          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
           const store = await runMemory(() => archiveMemoryStore(memCtx, storeId));
           return boundMemoryJsonReply({ store: formatMemoryStore(store) });
         }
         case "delete_store": {
           requireDeleteConfirm(args.confirm, args.action);
-          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
-          const storeId = await resolveStoreParam(memCtx, rawStoreId);
+          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
           const out = await runMemory(() => deleteMemoryStore(memCtx, storeId));
           return boundMemoryJsonReply({ ok: true, deleted: true, id: out.id });
         }
         case "create_memory": {
-          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
           const path = requireNonEmpty(args.path, "path", args.action);
-          const storeId = await resolveStoreParam(memCtx, rawStoreId);
+          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
           const memory = await runMemory(() =>
             createMemory(
               memCtx,
@@ -619,9 +702,8 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
           );
         }
         case "update_memory": {
-          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
           const memoryId = requireNonEmpty(args.memoryId, "memoryId", args.action);
-          const storeId = await resolveStoreParam(memCtx, rawStoreId);
+          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
           const memory = await runMemory(() =>
             updateMemory(
               memCtx,
@@ -644,9 +726,8 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
         }
         case "delete_memory": {
           requireDeleteConfirm(args.confirm, args.action);
-          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
           const memoryId = requireNonEmpty(args.memoryId, "memoryId", args.action);
-          const storeId = await resolveStoreParam(memCtx, rawStoreId);
+          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
           const out = await runMemory(() =>
             deleteMemory(
               memCtx,
@@ -674,25 +755,8 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
     "history_stores_read",
     "Read history stores",
     "List history stores, inspect attached agents, or search and read verbatim transcripts across sessions. Actions: list, get, list_agents, search, read.",
-    {
-      action: z.enum(["list", "get", "list_agents", "search", "read"]),
-      storeId: z.string().min(1).optional().describe("History store id (hist_...)"),
-      agentId: z.string().min(1).optional().describe("Attached agent id (agt_...) for read"),
-      agentKey: z.string().min(1).optional().describe("Attached agent key (resolved to agentId) for read"),
-      query: z.string().min(1).optional().describe("FTS5 search query for search"),
-      role: z.enum(["user", "assistant", "tool", "compaction"]).optional().describe("Filter search by role"),
-      after: z.string().min(1).optional().describe("Lower time bound for search (ISO-8601)"),
-      before: z
-        .union([z.string().min(1), z.number().int().min(0)])
-        .optional()
-        .describe("Upper time bound (ISO-8601 string) for search, or entry position (int) for read"),
-      position: z.number().int().min(0).optional().describe("Transcript entry position to read around"),
-      runId: z.string().min(1).optional().describe("Filter read to a single run id"),
-      maxCharsPerMessage: z.number().int().min(1).optional().describe("Max chars per message in read"),
-      limit: z.number().int().min(1).max(100).optional().describe("Page/result limit (1-100; search caps at 30)"),
-      cursor: z.string().min(1).optional().describe("nextCursor from previous page"),
-    },
-    readAnn,
+    schemas.historyStoresRead,
+    READ_ANN,
     async (args) => {
       switch (args.action) {
         case "list": {
@@ -745,13 +809,7 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
             throw apiError("invalid_request", "'before' must be a non-negative integer position for read");
           }
           const beforePos = args.before;
-          let targetAgentId = args.agentId?.trim() ?? "";
-          if (!targetAgentId) {
-            const key = requireNonEmpty(args.agentKey, "agentId or agentKey", args.action);
-            const resolved = await d.tenantStub.resolveAgent(key);
-            if (!resolved) throw apiError("agent_not_found", `No agent '${key}'`);
-            targetAgentId = resolved.id;
-          }
+          const targetAgentId = await resolveHistoryAgentId(args.agentId, args.agentKey, args.action);
           const out = await runHistory(() =>
             readHistoryStoreAgent(histCtx, storeId, targetAgentId, {
               ...(args.position !== undefined ? { position: args.position } : {}),
@@ -774,18 +832,8 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
     "history_stores_write",
     "Write history stores",
     "Create, update, or delete history stores, and attach or detach agents. Actions: create, update, delete, attach_agent, detach_agent. delete requires confirm: true.",
-    {
-      action: z.enum(["create", "update", "delete", "attach_agent", "detach_agent"]),
-      storeId: z.string().min(1).optional().describe("History store id (hist_...)"),
-      name: z.string().nullable().optional().describe("Store name (1-255 chars)"),
-      description: z.string().nullable().optional().describe("Store description (up to 1024 chars)"),
-      metadata: z.record(z.string(), z.string().nullable()).nullable().optional().describe("Up to 16 key/value pairs (null deletes key)"),
-      agentId: z.string().min(1).optional().describe("Agent id (agt_...)"),
-      agentKey: z.string().min(1).optional().describe("Agent key (alternative to agentId)"),
-      externalId: z.string().min(1).optional().describe("Optional external session identifier"),
-      confirm: z.boolean().optional().describe("Must be true for delete"),
-    },
-    writeDestructiveAnn,
+    schemas.historyStoresWrite,
+    WRITE_DESTRUCTIVE_ANN,
     async (args) => {
       switch (args.action) {
         case "create": {
@@ -828,13 +876,7 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
         }
         case "detach_agent": {
           const storeId = requireNonEmpty(args.storeId, "storeId", args.action);
-          let targetAgentId = args.agentId?.trim() ?? "";
-          if (!targetAgentId) {
-            const key = requireNonEmpty(args.agentKey, "agentId or agentKey", args.action);
-            const resolved = await d.tenantStub.resolveAgent(key);
-            if (!resolved) throw apiError("agent_not_found", `No agent '${key}'`);
-            targetAgentId = resolved.id;
-          }
+          const targetAgentId = await resolveHistoryAgentId(args.agentId, args.agentKey, args.action);
           const out = await runHistory(() => detachAgentFromHistoryStore(histCtx, storeId, targetAgentId));
           return boundMemoryJsonReply({ ok: true, deleted: true, agentId: out.agentId });
         }
@@ -849,22 +891,8 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
     "dreams_read",
     "Read dream jobs",
     "List or inspect memory consolidation dream jobs. Actions: list, get.",
-    {
-      action: z.enum(["list", "get"]),
-      dreamId: z.string().min(1).optional().describe("Dream job id (drm_...)"),
-      limit: z.number().int().min(1).max(100).optional().describe("Page size for list (1-100, default 20)"),
-      cursor: z.string().min(1).optional().describe("nextCursor from previous list"),
-      includeArchived: z.boolean().optional().describe("Include archived dreams in list (default false)"),
-      statuses: z
-        .array(z.enum(["pending", "running", "completed", "failed", "cancelled"]))
-        .optional()
-        .describe("Filter list by dream status"),
-      createdGt: z.string().min(1).optional().describe("Filter created after RFC 3339 timestamp"),
-      createdLt: z.string().min(1).optional().describe("Filter created before RFC 3339 timestamp"),
-      createdGte: z.string().min(1).optional().describe("Filter created at or after RFC 3339 timestamp"),
-      createdLte: z.string().min(1).optional().describe("Filter created at or before RFC 3339 timestamp"),
-    },
-    readAnn,
+    schemas.dreamsRead,
+    READ_ANN,
     async (args) => {
       switch (args.action) {
         case "list": {
@@ -902,19 +930,8 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
     "dreams_write",
     "Run or manage dreams",
     "Create, cancel, or archive memory consolidation dreams, or trigger dreaming on one agent. Actions: create, cancel, archive, trigger_agent.",
-    {
-      action: z.enum(["create", "cancel", "archive", "trigger_agent"]),
-      dreamId: z.string().min(1).optional().describe("Dream job id (drm_...) for cancel or archive"),
-      agent: z.string().min(1).optional().describe("Agent key or id (agt_...) for trigger_agent or runner binding"),
-      agentId: z.string().min(1).optional().describe("Alias for agent"),
-      inputs: z.array(dreamInputItemSchema).min(1).optional().describe("Input sources for create"),
-      targetStoreId: z.string().min(1).nullable().optional().describe("Target memory store id or agent:<keyOrId>"),
-      model: z.string().min(1).nullable().optional().describe("Model id (default camelrun/default)"),
-      keyScope: z.string().min(1).nullable().optional().describe("Optional BYOK key scope"),
-      instructions: z.string().nullable().optional().describe("Consolidation instructions"),
-      budgetUsd: z.number().positive().nullable().optional().describe("Optional spend budget in USD"),
-    },
-    { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    schemas.dreamsWrite,
+    DREAMS_WRITE_ANN,
     async (args) => {
       switch (args.action) {
         case "create": {
