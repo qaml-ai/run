@@ -7,7 +7,7 @@ import { SCAN_LOGIN_TTL_SECONDS } from "../../../shared/scan-login.ts";
 import { constantTimeEqual, mintTenantApiKey, openSecret, randomId, vaultKeys } from "../crypto.ts";
 import { STARTER_CREDIT_MODEL, isStarterCreditModel, type PlatformBilling } from "../starter-credit.ts";
 import { assertModelNotRetired, getProviderLookupCandidates } from "../model-ids.ts";
-import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../browser.ts";
+import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../lib/browser-defaults.ts";
 import { ApiError, CONSOLE_SESSION_KEY_NAME, SCAN_LOGIN_SESSION_KEY_NAME, accountSettingsPatch, type AccountSettingsPatch, type SetupState } from "../types.ts";
 import { applyInfraCreditGrantSync, starterModelSettings, starterOnly } from "./ledger.ts";
 import { abuseControls } from "./abuse.ts";

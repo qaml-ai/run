@@ -3,7 +3,8 @@
 import type { Tenant } from "./context.ts";
 import { COMPAT_TIMER_RETRY_MS, COMPAT_TIMERS_PER_ALARM, compatTimerHandler } from "../lib/compat-timers.ts";
 import { tenantKeyAuth, hasScope } from "../lib/scopes.ts";
-import { credentialSealedFields, refreshVaultCredential, type VaultOAuthTokenRequest, type VaultOAuthTokenResult } from "../compat/vault-oauth.ts";
+import { credentialSealedFields } from "../compat/vault-sealed-fields.ts";
+import type { VaultOAuthTokenRequest, VaultOAuthTokenResult } from "../compat/vault-oauth.ts";
 import type { VaultWagTokenRequest, VaultWagTokenResult } from "../credentials/wag-exchange.ts";
 import { ApiError, type AuthContext } from "../types.ts";
 import { TENANT_COMPAT_TIMERS_JOB } from "./shared.ts";
@@ -266,29 +267,32 @@ export async function vaultOAuthToken(t: Tenant, req: VaultOAuthTokenRequest): P
   const key = `${req.facade}:${req.credentialId}`;
   const running = t.vaultOAuthInFlight.get(key);
   if (running) return running;
-  const task = refreshVaultCredential(
-    {
-      env: t.env,
-      get: (ns, id) => {
-        const row = t.ctx.storage.sql.exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2`, ns, id).toArray()[0];
-        return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
-      },
-      cas: (ns, id, expected, credential) => vaultCredentialCasSync(t, ns, id, expected, credential, null),
-      // Managed Agents vaults only (`cma`): `vault_credential.refresh_failed`, awaited so it is durably queued before returning.
-      onRefreshRefused: req.facade === "cma"
-        ? async (cred) => {
-            await t.emitCmaWebhooks([{ type: "vault_credential.refresh_failed", id: cred.id, extra: { vault_id: cred.vault_id } }]).catch((error) => {
-              console.error({
-                message: "Managed Agents vault_credential.refresh_failed webhook emit failed",
-                credentialId: cred.id,
-                error: error instanceof Error ? error.message : String(error),
+  const task = (async () => {
+    const { refreshVaultCredential } = await import("../compat/vault-oauth.ts");
+    return refreshVaultCredential(
+      {
+        env: t.env,
+        get: (ns, id) => {
+          const row = t.ctx.storage.sql.exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2`, ns, id).toArray()[0];
+          return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
+        },
+        cas: (ns, id, expected, credential) => vaultCredentialCasSync(t, ns, id, expected, credential, null),
+        // Managed Agents vaults only (`cma`): `vault_credential.refresh_failed`, awaited so it is durably queued before returning.
+        onRefreshRefused: req.facade === "cma"
+          ? async (cred) => {
+              await t.emitCmaWebhooks([{ type: "vault_credential.refresh_failed", id: cred.id, extra: { vault_id: cred.vault_id } }]).catch((error) => {
+                console.error({
+                  message: "Managed Agents vault_credential.refresh_failed webhook emit failed",
+                  credentialId: cred.id,
+                  error: error instanceof Error ? error.message : String(error),
+                });
               });
-            });
-          }
-        : undefined,
-    },
-    req,
-  ).finally(() => t.vaultOAuthInFlight.delete(key));
+            }
+          : undefined,
+      },
+      req,
+    );
+  })().finally(() => t.vaultOAuthInFlight.delete(key));
   t.vaultOAuthInFlight.set(key, task);
   return task;
 }

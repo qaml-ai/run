@@ -5,6 +5,10 @@ import type { EmailMessage } from "./index.ts";
 type Entry = EmailMessage & { messageId: string };
 const messages: Entry[] = [];
 
+export function emailConfigured(env: Env): boolean {
+  return Boolean(env.EMAIL || memoryOutbox(env));
+}
+
 export function memoryOutbox(env: Env): Entry[] | undefined {
   return env.EMAIL_OUTBOX === "memory" && !isProductionRuntime(env) ? messages : undefined;
 }

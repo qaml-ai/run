@@ -28,6 +28,7 @@
  *   `mcp_oauth_refresh_failed`; the credential is not marked and the next call tries again.
  * - a 401 with no refresh configured: `mcp_oauth_reauth_required` (the server rejected the only token there is).
  */
+import { credentialSealedFields } from "./vault-sealed-fields.ts";
 import { openSecretBound, sealSecretBound, vaultKeys } from "../crypto.ts";
 import { EGRESS_DEADLINES, withDeadline } from "../lib/egress.ts";
 import { readResponseTextBounded } from "../lib/exec-output.ts";
@@ -85,10 +86,7 @@ export interface VaultOAuthRef {
 export const refreshAad = (credentialAad: string) => `${credentialAad}:refresh`;
 export const clientSecretAad = (credentialAad: string) => `${credentialAad}:client_secret`;
 
-/** The stored ciphertexts compared when updating a credential read over RPC. */
-export function credentialSealedFields(c: { sealed?: unknown; oauth?: { sealed_refresh?: unknown; sealed_client_secret?: unknown } | null }): Array<string | null> {
-  return [c.sealed, c.oauth?.sealed_refresh, c.oauth?.sealed_client_secret].map(v => typeof v === "string" ? v : null);
-}
+export { credentialSealedFields };
 
 /** True when a refresh should run before a turn: refresh configured, not marked, and the token expires soon. */
 export function needsRefreshSoon(oauth: OAuthState | undefined, now = Date.now()): boolean {

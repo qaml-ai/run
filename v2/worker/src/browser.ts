@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import { browserRunQuickAction, type QuickActionName } from "./bindings/browser.ts";
+import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "./lib/browser-defaults.ts";
 import { cdpQuickAction, type CdpEndpoint, type CdpSocketOpener } from "./lib/cdp.ts";
 import { imageHeader, imageIntact } from "./lib/image-header.ts";
 import { FILE_LIMITS } from "./lib/limits.ts";
@@ -202,7 +203,7 @@ export const BROWSER_PRICE_USD_PER_HOUR: Record<BrowserEngine, number> = {
  * Open Chromium (Browser Run) sessions one tenant may hold across all its agents, unless an operator set the tenant's
  * own `browserSessionLimit` (`PATCH /v2/admin/ops/account`). Counted in the TenantDO (`browser_session_leases`).
  */
-export const BROWSER_TENANT_SESSION_LIMIT_DEFAULT = 20;
+export { BROWSER_TENANT_SESSION_LIMIT_DEFAULT };
 
 export interface BrowserLimitEffect {
   /** The change needs `confirm: true` (and a reason). */
