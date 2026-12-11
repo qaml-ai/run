@@ -31,8 +31,16 @@ export function limitEmailRedemption(env: Env, ip: string) {
   return enforce(env, "account_email", [{ dimension: "redeem_ip", value: authRateLimitIp(ip), limit: 60, windowMs: 15 * minute }]);
 }
 
+export const WELCOME_EMAIL_DAILY_LIMIT = 500;
+
 export async function takeEmailCapacity(env: Env) {
   const refused = await takeAuthBuckets(env, "account_email", [{ dimension: "global", value: "all", limit: 1000, windowMs: day }]);
   if (refused !== null) logEvent("account_email_cap_reached", {});
+  return refused === null;
+}
+
+export async function takeWelcomeEmailCapacity(env: Env) {
+  const refused = await takeAuthBuckets(env, "welcome_email", [{ dimension: "global", value: "all", limit: WELCOME_EMAIL_DAILY_LIMIT, windowMs: day }]);
+  if (refused !== null) logEvent("welcome_email_cap_reached", {});
   return refused === null;
 }

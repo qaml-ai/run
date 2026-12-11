@@ -2477,6 +2477,7 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
   if (teamInvite && !existing) {
     const invited = await invitedSignup(c.env, teamInvite, { tenantId: "", identityKeys: saveIdentityKeys,
       email, login, name, verifiedEmails, unclaimedGithubLogin, rejectPasswordLink: true }, provider);
+    // Known follow-up: invitedSignup returns before the v1 export lookup, so a returning v1 user joining via team invite still queues welcome mail.
     if ("accountId" in invited && invited.accountId) queueWelcomeEmail(c.executionCtx, c.env, invited.accountId);
     return c.json(invited);
   }
@@ -2569,7 +2570,7 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
     recordAccountSignedUp(c.env, {
       tenantId: saved.tenantId, provider, credit: signupCreditOutcome(v1Excluded, signupCredits), ref: signupSource?.ref,
     });
-    queueWelcomeEmail(c.executionCtx, c.env, saved.id);
+    if (v1Matches.length === 0) queueWelcomeEmail(c.executionCtx, c.env, saved.id);
   }
   let v1Migration: V1ClaimOutcome[] = [];
   if (saved.tenantId && v1Matches.length) {

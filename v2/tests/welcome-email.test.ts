@@ -6,13 +6,18 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
-import { queueWelcomeEmail, sendWelcomeEmail, welcomeEmailEnabled } from "../worker/src/account-email/send.ts";
+import {
+  takeEmailCapacity, takeWelcomeEmailCapacity, WELCOME_EMAIL_DAILY_LIMIT,
+} from "../worker/src/account-email/limits.ts";
+import { deliverAccountEmail, queueWelcomeEmail, sendWelcomeEmail, welcomeEmailEnabled } from "../worker/src/account-email/send.ts";
 import { memoryOutbox } from "../worker/src/email/outbox.ts";
 import {
   renderWelcomeEmail, WELCOME_EMAIL_LINKS, WELCOME_EMAIL_REPLY_TO,
   WELCOME_EMAIL_SUBJECT, WELCOME_EMAIL_TAG, welcomeEmailMessage,
 } from "../worker/src/email/templates/welcome.ts";
+import { DeadlineError } from "../worker/src/lib/reliable.ts";
 import type { Env } from "../worker/src/types.ts";
+import type { V1ExportIndex, V1ExportTenant } from "../worker/src/v1-migration-plan.ts";
 import { cookieJar, ORIGIN, signUpWithProvider, startOnboardingStack, teamBrowser, type Stack } from "./helpers/onboarding.ts";
 
 const EXPECTED_TEXT = [
@@ -108,6 +113,7 @@ test("welcome email helper gates on WELCOME_EMAIL_ENABLED, configuration, daily 
     SIGNUP_GUARD_DO: { getByName: () => ({ take: async () => ({ allowed: false, retryAfter: 60 }) }) } as unknown as Env["SIGNUP_GUARD_DO"],
   }), "usr_capped");
   assert.equal(cappedOutbox.length, 0);
+  assert.ok(logs.some(line => line.includes('"event":"welcome_email_cap_reached"')));
   assert.ok(logs.some(line => line.includes('"event":"account_email"') && line.includes('"purpose":"welcome"') && line.includes('"result":"capped"')));
 
   // Swallows claim throw in waitUntil without leaking address.
@@ -138,7 +144,94 @@ test("welcome email helper gates on WELCOME_EMAIL_ENABLED, configuration, daily 
 });
 
 type OutboxMail = { to: string; subject: string; text: string; html: string; replyTo?: string; fromName?: string; tag: string };
-type Session = { email: string; apiKey: string; tenantId: string; accountId?: string; created?: boolean };
+type Session = { email: string; apiKey: string; tenantId: string; accountId?: string; created?: boolean; v1Migrated?: boolean };
+
+test("welcome email makes a single provider attempt when EMAIL.send records acceptance then times out", async t => {
+  const logs: string[] = [];
+  t.mock.method(console, "log", (line: string) => logs.push(line));
+  const accepted: unknown[] = [];
+  let calls = 0;
+  const address = "accepted-then-timed-out@example.com";
+  const env = {
+    WELCOME_EMAIL_ENABLED: "true",
+    EMAIL: {
+      send: async (mail: unknown) => {
+        calls++;
+        accepted.push(mail);
+        throw new DeadlineError("email_send", 10_000);
+      },
+    },
+    TENANT_DO: {
+      idFromName: (id: string) => id,
+      get: () => ({ claimWelcomeEmail: async () => ({ claimed: true, email: address }) }),
+    },
+    SIGNUP_GUARD_DO: {
+      getByName: () => ({ take: async () => ({ allowed: true, retryAfter: 0 }) }),
+    },
+  } as unknown as Env;
+
+  await sendWelcomeEmail(env, "usr_timeout");
+  assert.equal(calls, 1);
+  assert.equal(accepted.length, 1);
+  assert.ok(logs.some(line => line.includes('"event":"email_send"') && line.includes('"tag":"welcome"') && line.includes('"result":"failed"') && line.includes('"error":"timeout"')));
+  assert.ok(logs.some(line => line.includes('"event":"account_email"') && line.includes('"purpose":"welcome"') && line.includes('"result":"failed"') && line.includes('"attempts":1')));
+  assert.equal(logs.some(line => line.includes(address)), false, "must never log email addresses");
+});
+
+test("welcome email has a separate daily budget; exhausting it still lets verification and reset mail send", async t => {
+  const logs: string[] = [];
+  t.mock.method(console, "log", (line: string) => logs.push(line));
+  let now = 0;
+  const windows = new Map<string, number[]>();
+  const env = {
+    EMAIL_OUTBOX: "memory",
+    WELCOME_EMAIL_ENABLED: "true",
+    TENANT_DO: {
+      idFromName: (id: string) => id,
+      get: () => ({ claimWelcomeEmail: async () => ({ claimed: true, email: "over-welcome-cap@example.com" }) }),
+    },
+    SIGNUP_GUARD_DO: {
+      getByName(key: string) {
+        return {
+          take(limit: number, ms: number) {
+            const times = (windows.get(key) ?? []).filter(time => time > now);
+            windows.set(key, times);
+            if (times.length >= limit) return { allowed: false, retryAfter: Math.ceil((times[0]! - now) / 1000) };
+            times.push(now + ms);
+            return { allowed: true, retryAfter: 0 };
+          },
+        };
+      },
+    },
+  } as unknown as Env;
+  const outbox = memoryOutbox(env)!;
+  outbox.length = 0;
+  t.after(() => { outbox.length = 0; });
+
+  for (let i = 0; i < WELCOME_EMAIL_DAILY_LIMIT; i++) assert.equal(await takeWelcomeEmailCapacity(env), true);
+  assert.equal(await takeWelcomeEmailCapacity(env), false);
+  assert.equal(await takeWelcomeEmailCapacity({ ...env, AUTH_RATE_LIMIT_ENABLED: "false" }), false);
+
+  await sendWelcomeEmail(env, "usr_over_welcome_cap");
+  assert.equal(outbox.length, 0);
+  assert.ok(logs.some(line => line.includes('"event":"welcome_email_cap_reached"')));
+  assert.ok(logs.some(line => line.includes('"event":"account_email"') && line.includes('"purpose":"welcome"') && line.includes('"result":"capped"')));
+
+  await deliverAccountEmail(env, "verify", {
+    to: "verify@example.com", subject: "Verify", text: "verify", html: "<p>verify</p>", tag: "account_verify",
+  });
+  await deliverAccountEmail(env, "reset", {
+    to: "reset@example.com", subject: "Reset", text: "reset", html: "<p>reset</p>", tag: "account_reset",
+  });
+
+  assert.deepEqual(outbox.map(m => m.tag), ["account_verify", "account_reset"]);
+  assert.equal(await takeEmailCapacity(env), true);
+  assert.equal(logs.some(line => line.includes("account_email_cap_reached")), false);
+  assert.equal(windows.size, 2);
+
+  now += 86_400_000;
+  assert.equal(await takeWelcomeEmailCapacity(env), true);
+});
 
 test("welcome email lifecycle in workerd (OAuth, password verify/reset, invites, failures, concurrency, legacy, self-host)", { timeout: 180_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), "welcome-email-"));
@@ -166,6 +259,7 @@ test("welcome email lifecycle in workerd (OAuth, password verify/reset, invites,
       ],
     },
     migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "SignupGuardDO"] }],
+    r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "welcome-email-test-media" }],
   }));
   const worker = await unstable_startWorker({
     config,
@@ -213,6 +307,72 @@ test("welcome email lifecycle in workerd (OAuth, password verify/reset, invites,
   };
   const password = crypto.randomUUID();
   const teams = { "x-test-teams": "1" };
+  const putR2 = async (key: string, value: unknown) => {
+    const res = await worker.fetch(`${origin}/_test/r2?key=${encodeURIComponent(key)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "X-Admin-Key": adminKey },
+      body: JSON.stringify(value),
+    });
+    assert.equal(res.status, 204);
+  };
+
+  await t.test("(0) returning v1 OAuth user on empty v2 directory skips welcome email", async () => {
+    const v1Tenant = "v1-returning";
+    const returningEmail = "v1-returning@example.com";
+    const record: V1ExportTenant = {
+      version: 1,
+      v1Tenant,
+      status: "eligible",
+      identity: {
+        signIn: "google",
+        githubLogin: null,
+        githubId: null,
+        googleSub: "g-v1-returning",
+        createdAt: 1,
+        billing: "prepaid",
+        emails: [{ email: returningEmail, source: "google" }],
+      },
+      identityKeys: [],
+      credit: { paidRemainingUsd: 5, freeRemainingUsd: 0, disputed: false, ledgerMatchesBalance: true },
+      definitions: [],
+      agents: [],
+      schedules: [],
+      channels: [],
+      webhooks: [],
+      triggers: 0,
+      providerKeys: [],
+    };
+    const index: V1ExportIndex = {
+      version: 1,
+      exportedAt: 1,
+      sourceSnapshot: "synthetic",
+      keys: {
+        "google:g-v1-returning": [v1Tenant],
+        [`email:${returningEmail}`]: [v1Tenant],
+      },
+      tenants: {
+        [v1Tenant]: { status: "eligible", paidUsd: 5, freeUsd: 0 },
+      },
+    };
+    await putR2(`ops/v1-export/${v1Tenant}.json`, record);
+    await putR2("ops/v1-export/index.json", index);
+
+    const returning = await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-v1-returning", email: returningEmail, emailVerified: true,
+    }, { "x-test-v1-migration": "claim" }));
+    assert.equal(returning.created, true);
+    assert.equal(returning.v1Migrated, true);
+    assert.equal((await me(returning.apiKey)).status, 200);
+    assert.equal((await welcomesFor(returningEmail)).length, 0);
+
+    const unmatchedEmail = "new-with-v1-on@example.com";
+    const fresh = await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-v1-unmatched", email: unmatchedEmail, emailVerified: true,
+    }, { "x-test-v1-migration": "claim" }));
+    assert.equal(fresh.created, true);
+    assert.equal(fresh.v1Migrated, undefined);
+    assert.equal((await welcomesFor(unmatchedEmail)).length, 1);
+  });
 
   await t.test("(a)+(b) OAuth first-time signup sends once and repeat logins do not send again", async () => {
     // Google (teams off)
@@ -283,6 +443,13 @@ test("welcome email lifecycle in workerd (OAuth, password verify/reset, invites,
     assert.equal(heldRes.status, 200);
     assert.equal(JSON.parse(heldRes.headers.get("x-test-attempts")!).length, 1);
 
+    const timeoutEmail = "timeout-welcome@example.com";
+    const timeoutRes = await admin("oauth-login", {
+      provider: "google", externalId: "g-timeout", email: timeoutEmail, emailVerified: true,
+    }, { "x-test-mail-delivery": "timeout" });
+    assert.equal(timeoutRes.status, 200);
+    assert.equal(JSON.parse(timeoutRes.headers.get("x-test-attempts")!).length, 1);
+
     const failClaimEmail = "fail-claim-welcome@example.com";
     assert.equal((await post("/_test/fail-welcome-claim", {})).status, 204);
     const s2 = await ok<Session>(admin("oauth-login", {
@@ -300,7 +467,7 @@ test("welcome email lifecycle in workerd (OAuth, password verify/reset, invites,
     assert.equal((await post("/_test/skew", false)).status, 204);
     assert.equal((await welcomesFor(skewEmail)).length, 0);
 
-    const check = await ok<{ leaked: boolean }>(post("/_test/log-check", [failSendEmail, heldEmail, failClaimEmail, skewEmail]));
+    const check = await ok<{ leaked: boolean }>(post("/_test/log-check", [failSendEmail, heldEmail, timeoutEmail, failClaimEmail, skewEmail]));
     assert.equal(check.leaked, false);
     const { lines } = await ok<{ lines: string[] }>(post("/_test/diagnostics", {}));
     assert.ok(lines.some(l => l.includes('"event":"account_email"') && l.includes('"purpose":"welcome"') && l.includes('"result":"upgrade_pending"')));

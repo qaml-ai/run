@@ -143,6 +143,10 @@ export default {
       await directory.changeAddress(id, email);
       return new Response(null, { status: 204 });
     }
+    if (path === "/_test/r2" && request.method === "PUT" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
+      await env.MEDIA_BUCKET!.put(new URL(request.url).searchParams.get("key")!, await request.text());
+      return new Response(null, { status: 204 });
+    }
     const vars = { ...env };
     if (request.headers.has("x-test-signin-limits")) {
       Object.assign(vars, { AUTH_RATE_LIMIT_ENABLED: "true", SIGNIN_IP_LIMIT: "2", SIGNIN_ACCOUNT_LIMIT: "2" });
@@ -150,6 +154,7 @@ export default {
     if (request.headers.get("x-test-teams") === "1") vars.TEAMS_ENABLED = "true";
     if (request.headers.get("x-test-welcome") === "1") vars.WELCOME_EMAIL_ENABLED = "true";
     else if (request.headers.get("x-test-welcome") === "0") delete vars.WELCOME_EMAIL_ENABLED;
+    if (request.headers.get("x-test-v1-migration") === "claim") vars.V1_MIGRATION = "claim";
     if (path === "/_test/fail-join" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
       await directory.failNextJoin(await request.json<JoinFailure>());
       return new Response(null, { status: 204 });
@@ -174,11 +179,12 @@ export default {
     const release = Promise.withResolvers<void>();
     const attempts: number[] = [];
     const delivery = request.headers.get("x-test-mail-delivery");
-    if (delivery === "held" || delivery === "transient") {
+    if (delivery === "held" || delivery === "transient" || delivery === "timeout") {
       delete vars.EMAIL_OUTBOX;
       vars.EMAIL = { async send() {
         attempts.push(Date.now());
         if (delivery === "held") await release.promise;
+        else if (delivery === "timeout") throw new Error("provider ack timed out");
         else if (attempts.length < 3) throw new Error("E_DELIVERY_FAILED");
         return { messageId: "test-only" };
       } };

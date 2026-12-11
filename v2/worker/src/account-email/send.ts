@@ -8,7 +8,7 @@ import { apiError, logEvent, retry, withTimeout } from "../lib/reliable.ts";
 import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../tenant/shared.ts";
 import type { Env } from "../types.ts";
-import { limitEmailRequest, takeEmailCapacity } from "./limits.ts";
+import { limitEmailRequest, takeEmailCapacity, takeWelcomeEmailCapacity } from "./limits.ts";
 import { pendingInviteFor } from "./teams.ts";
 import { newEmailToken, type EmailPurpose } from "./tokens.ts";
 
@@ -56,16 +56,21 @@ export async function deliverAccountEmail(env: Env, purpose: Purpose, message: E
   const start = Date.now();
   let attempts = 0;
   let result = "failed";
+  const welcome = purpose === "welcome";
   const transient = new Error("email_delivery_retryable");
   try {
     await withTimeout(signal => retry(async () => {
-      if (!await takeEmailCapacity(env)) { result = "capped"; return; }
+      if (!await (welcome ? takeWelcomeEmailCapacity(env) : takeEmailCapacity(env))) { result = "capped"; return; }
       signal.throwIfAborted();
       attempts++;
       const sent = await sendEmail(env, message, { signal });
       result = sent.status;
-      if (sent.status === "failed" && sent.retryable) throw transient;
-    }, { attempts: 3, baseMs: 1000, factor: 3, maxMs: 3000, jitter: false, retryOn: e => e === transient, signal, label: "account_email" }), 20_000, "account_email");
+      if (!welcome && sent.status === "failed" && sent.retryable) throw transient;
+    }, {
+      attempts: welcome ? 1 : 3,
+      baseMs: 1000, factor: 3, maxMs: 3000, jitter: false,
+      retryOn: e => e === transient, signal, label: "account_email",
+    }), 20_000, "account_email");
   } catch {
     result = "failed";
   } finally {
