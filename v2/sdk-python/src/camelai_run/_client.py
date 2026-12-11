@@ -10,8 +10,9 @@ from typing import Any, Dict, Generator, Iterator, List, Mapping, Optional, Sequ
 import httpx
 
 from . import _base as b
-from ._errors import CamelRunError, error_from_response, run_failure
-from ._sse import ACTIVE_STATUSES, event_from_message, is_terminal, iter_sse, normalize_event
+from ._base import TimeoutTypes, _BaseAgentHandle, _BaseClient, _BaseRunStream
+from ._errors import error_from_response, run_failure
+from ._sse import ACTIVE_STATUSES, event_from_message, iter_sse, normalize_event
 from ._types import (
     AgentConfig,
     AgentEvent,
@@ -39,10 +40,7 @@ from ._types import (
 )
 from ._webhooks import DEFAULT_TOLERANCE_SECONDS, verify_webhook
 
-TimeoutTypes = Union[float, httpx.Timeout, None]
-
-
-class CamelRun:
+class CamelRun(_BaseClient):
     """camelRun v2 API client.
 
     ``api_key`` defaults to the ``CAMELRUN_API_KEY`` environment variable; without either the
@@ -57,10 +55,7 @@ class CamelRun:
         timeout: TimeoutTypes = b.DEFAULT_TIMEOUT,
         http_client: Optional[httpx.Client] = None,
     ) -> None:
-        self.api_key = b.resolve_api_key(api_key)
-        self.base_url = b.resolve_base_url(base_url)
-        self.timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout)
-        self._owns_http = http_client is None
+        super().__init__(api_key, base_url, timeout, http_client is None)
         self._http = http_client if http_client is not None else httpx.Client()
         self.agents = Agents(self)
         self.models = Models(self)
@@ -94,16 +89,6 @@ class CamelRun:
         return cast(TenantInfo, self._request("GET", "/v2/me"))
 
     # ---- transport ----
-
-    def _headers(self, extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "User-Agent": b.USER_AGENT,
-            "Accept": "application/json",
-        }
-        if extra:
-            headers.update(extra)
-        return headers
 
     def _request(
         self,
@@ -156,7 +141,7 @@ class Models:
 
     def list(self, provider: Optional[str] = None, include_unavailable: bool = False) -> List[Model]:
         """``GET /v2/models``: usable models, or every model (each with ``unavailableReason``)."""
-        params = b.compact({"provider": provider, "include": "unavailable" if include_unavailable else None})
+        params = b.models_params(provider, include_unavailable)
         return cast(List[Model], b.unwrap_list(self._client._request("GET", "/v2/models", params=params), "models"))
 
 
@@ -166,8 +151,7 @@ class Tokens:
 
     def create(self, name: Optional[str] = None, scopes: Optional[Sequence[str]] = None) -> ApiToken:
         """``POST /v2/tokens``. The returned ``token`` is shown only once."""
-        body = b.compact({"name": name, "scopes": list(scopes) if scopes is not None else None})
-        return cast(ApiToken, self._client._request("POST", "/v2/tokens", json=body))
+        return cast(ApiToken, self._client._request("POST", "/v2/tokens", json=b.token_create_body(name, scopes)))
 
     def list(self) -> List[ApiToken]:
         return cast(List[ApiToken], b.unwrap_list(self._client._request("GET", "/v2/tokens"), "tokens"))
@@ -232,16 +216,7 @@ class Runs:
         max_steps: Optional[int] = None,
     ) -> RunRecord:
         """``POST /v2/runs``: a one-shot stateless run (no agent is kept)."""
-        body = b.compact(
-            {
-                "input": input,
-                "model": model,
-                "instructions": instructions,
-                "outputSchema": output_schema,
-                "tools": list(tools) if tools is not None else None,
-                "maxSteps": max_steps,
-            }
-        )
+        body = b.stateless_run_body(input, model, instructions, output_schema, tools, max_steps)
         return cast(RunRecord, self._client._request("POST", "/v2/runs", json=body))
 
 
@@ -267,22 +242,20 @@ class Swarms:
         wait: Optional[bool] = None,
     ) -> Union[SwarmSummary, SwarmDetail]:
         """``POST /v2/swarms``: start a durable fan-out across worker agents."""
-        body = b.compact(
-            {
-                "target": target,
-                "items": list(items),
-                "concurrency": concurrency,
-                "outputSchema": output_schema,
-                "spendLimitUsd": spend_limit_usd,
-                "itemSpendLimitUsd": item_spend_limit_usd,
-                "timeoutSeconds": timeout_seconds,
-                "branch": branch,
-                "fork": fork,
-                "keepAgents": keep_agents,
-                "idempotencyKey": idempotency_key,
-                "metadata": metadata,
-                "wait": wait,
-            }
+        body = b.swarm_create_body(
+            items,
+            target=target,
+            concurrency=concurrency,
+            output_schema=output_schema,
+            spend_limit_usd=spend_limit_usd,
+            item_spend_limit_usd=item_spend_limit_usd,
+            timeout_seconds=timeout_seconds,
+            branch=branch,
+            fork=fork,
+            keep_agents=keep_agents,
+            idempotency_key=idempotency_key,
+            metadata=metadata,
+            wait=wait,
         )
         return cast(Union[SwarmSummary, SwarmDetail], self._client._request("POST", "/v2/swarms", json=body))
 
@@ -296,14 +269,7 @@ class Swarms:
         status: Optional[SwarmItemStatus] = None,
     ) -> SwarmDetail:
         """``GET /v2/swarms/:swarmId``: read progress, cost so far, and paginated per-item results."""
-        params = b.compact(
-            {
-                "includeItems": None if include_items is None else ("true" if include_items else "false"),
-                "limit": limit,
-                "cursor": cursor,
-                "status": status,
-            }
-        )
+        params = b.swarm_get_params(include_items, limit, cursor, status)
         return cast(SwarmDetail, self._client._request("GET", f"/v2/swarms/{b.seg(swarm_id)}", params=params))
 
     def get_item(self, swarm_id: str, index: int) -> SwarmItemRecord:
@@ -367,15 +333,7 @@ class Decisions:
         fallback_models: Optional[Sequence[str]] = None,
     ) -> DecisionResult:
         """``POST /v2/decisions``: pick one of ``choices`` for ``input``."""
-        body = b.compact(
-            {
-                "input": input,
-                "choices": list(choices),
-                "instructions": instructions,
-                "model": model,
-                "fallbackModels": list(fallback_models) if fallback_models is not None else None,
-            }
-        )
+        body = b.decide_body(input, choices, instructions, model, fallback_models)
         return cast(DecisionResult, self._client._request("POST", "/v2/decisions", json=body))
 
 
@@ -384,8 +342,7 @@ class Webhooks:
         self._client = client
 
     def create(self, url: str, events: Optional[Sequence[str]] = None, secret: Optional[str] = None) -> WebhookEndpoint:
-        body = b.compact({"url": url, "events": list(events) if events is not None else None, "secret": secret})
-        return cast(WebhookEndpoint, self._client._request("POST", "/v2/webhooks", json=body))
+        return cast(WebhookEndpoint, self._client._request("POST", "/v2/webhooks", json=b.webhook_create_body(url, events, secret)))
 
     def list(self) -> List[WebhookEndpoint]:
         return cast(List[WebhookEndpoint], b.unwrap_list(self._client._request("GET", "/v2/webhooks"), "webhooks"))
@@ -398,8 +355,7 @@ class Webhooks:
         events: Optional[Sequence[str]] = None,
         enabled: Optional[bool] = None,
     ) -> WebhookEndpoint:
-        body = b.compact({"url": url, "events": list(events) if events is not None else None, "enabled": enabled})
-        return cast(WebhookEndpoint, self._client._request("PATCH", f"/v2/webhooks/{b.seg(webhook_id)}", json=body))
+        return cast(WebhookEndpoint, self._client._request("PATCH", f"/v2/webhooks/{b.seg(webhook_id)}", json=b.webhook_update_body(url, events, enabled)))
 
     def delete(self, webhook_id: str) -> Dict[str, Any]:
         return cast(Dict[str, Any], self._client._request("DELETE", f"/v2/webhooks/{b.seg(webhook_id)}"))
@@ -419,22 +375,12 @@ class Webhooks:
         return verify_webhook(payload, signature_header, secret, tolerance_seconds=tolerance_seconds, now=now)
 
 
-class AgentHandle:
+class AgentHandle(_BaseAgentHandle):
     """A keyed agent. Returned by ``client.agents.upsert/get`` and ``fork``."""
 
     def __init__(self, client: CamelRun, summary: AgentSummary) -> None:
         self._client = client
-        self.summary = summary
-        self.id: str = summary.get("id", "")
-        self.key: str = summary.get("key", "")
-        if not self.id and not self.key:
-            raise CamelRunError("The API returned an agent without an id or key", code="invalid_response")
-        self.agent_token: Optional[str] = summary.get("agentToken")
-        self.model: Optional[str] = summary.get("model")
-        self._path = f"/v2/agents/{b.seg(self.id or self.key)}"
-
-    def __repr__(self) -> str:
-        return f"AgentHandle(id={self.id!r}, key={self.key!r})"
+        super().__init__(summary)
 
     def run(
         self,
@@ -553,11 +499,7 @@ class AgentHandle:
     def events_page(self, after: int = 0, run_id: Optional[str] = None) -> EventsPage:
         """``GET /v2/agents/:idOrKey/events`` as JSON: ``{events, nextAfter}``."""
         params = b.compact({"after": after, "runId": run_id})
-        page = self._client._request("GET", f"{self._path}/events", params=params)
-        events = [normalize_event(raw) for raw in b.unwrap_list(page, "events")]
-        out: Dict[str, Any] = dict(page) if isinstance(page, dict) else {}
-        out["events"] = events
-        return cast(EventsPage, out)
+        return b.events_page_from_raw(self._client._request("GET", f"{self._path}/events", params=params))
 
     def events(self, after: int = 0, run_id: Optional[str] = None) -> List[AgentEvent]:
         """Stored events after sequence ``after`` (optionally of one run)."""
@@ -593,7 +535,7 @@ class AgentHandle:
         wait: Optional[bool] = None,
     ) -> RunRecord:
         """``POST /v2/agents/:idOrKey/inputs/:inputId``: approve/deny or answer a paused run's input."""
-        body = b.compact({"approved": approved, "answer": answer, "message": message, "wait": wait})
+        body = b.answer_input_body(approved, answer, message, wait)
         return cast(RunRecord, self._client._request("POST", f"{self._path}/inputs/{b.seg(input_id)}", json=body))
 
     def fork(self, key: Optional[str] = None, at_seq: Optional[int] = None) -> "AgentHandle":
@@ -673,34 +615,13 @@ class AgentHandle:
         return (_wait_deletion(self._client, accepted, timeout)) if wait else accepted
 
 
-class RunStream:
+class RunStream(_BaseRunStream):
     """Events of one run, from ``AgentHandle.stream``. Iterate it, then read ``.result``."""
 
     def __init__(self, handle: AgentHandle, body: Dict[str, Any], throw_on_error: bool) -> None:
         self._handle = handle
-        self._body = body
-        self._throw_on_error = throw_on_error
+        super().__init__(body, throw_on_error)
         self._iterator: Optional[Generator[AgentEvent, None, None]] = None
-        self._result: Optional[RunRecord] = None
-        self._text: List[str] = []
-        self.submitted: Optional[RunRecord] = None
-        """The record ``POST .../runs`` returned, once iteration has started."""
-
-    @property
-    def run_id(self) -> Optional[str]:
-        return self.submitted["id"] if self.submitted else None
-
-    @property
-    def text(self) -> str:
-        """The ``text_delta`` text received so far."""
-        return "".join(self._text)
-
-    @property
-    def result(self) -> RunRecord:
-        """The settled run. Raises ``CamelRunError(code="stream_not_finished")`` before the stream ends."""
-        if self._result is None:
-            raise CamelRunError("The run stream has not finished; iterate it or call final_run()", code="stream_not_finished")
-        return self._result
 
     def __iter__(self) -> Iterator[AgentEvent]:
         if self._iterator is None:
@@ -732,19 +653,6 @@ class RunStream:
     ) -> None:
         self.close()
 
-    def _accept(self, event: AgentEvent, run_id: str, cursor: int) -> bool:
-        rid = event.get("runId")
-        if rid and rid != run_id:
-            return False
-        seq = event["seq"]
-        return not (0 < seq <= cursor)
-
-    def _observe(self, event: AgentEvent) -> None:
-        if event["type"] == "text_delta":
-            data = event.get("data")
-            if isinstance(data, dict) and isinstance(data.get("delta"), str):
-                self._text.append(data["delta"])
-
     def _events(self) -> Generator[AgentEvent, None, None]:
         handle = self._handle
         client = handle._client
@@ -760,30 +668,26 @@ class RunStream:
                 if b.is_event_stream(response):
                     try:
                         for message in iter_sse(response.iter_lines()):
-                            event = event_from_message(message)
-                            if event is None or not self._accept(event, run_id, cursor):
+                            step = self._step(event_from_message(message), run_id, cursor)
+                            if step is None:
                                 continue
-                            cursor = max(cursor, event["seq"])
+                            event, cursor, terminal = step
                             received = True
-                            self._observe(event)
                             yield event
-                            if is_terminal(event):
-                                terminal = True
+                            if terminal:
                                 break
                     except (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError):
                         pass  # The stream dropped; the status check below decides whether to reconnect.
                 else:
                     response.read()
                     for raw in b.unwrap_list(b.decode_json(response), "events"):
-                        event = normalize_event(raw)
-                        if not self._accept(event, run_id, cursor):
+                        step = self._step(normalize_event(raw), run_id, cursor)
+                        if step is None:
                             continue
-                        cursor = max(cursor, event["seq"])
+                        event, cursor, terminal = step
                         received = True
-                        self._observe(event)
                         yield event
-                        if is_terminal(event):
-                            terminal = True
+                        if terminal:
                             break
             if terminal:
                 break
@@ -797,9 +701,7 @@ class RunStream:
             time.sleep(delay)
             delay = min(b.POLL_MAX_SECONDS, delay * 2)
             final = handle.get_run(run_id)
-        self._result = final
-        if final["status"] == "failed" and self._throw_on_error:
-            raise run_failure(final)
+        self._finish(final)
 
 
 def _wait_deletion(client: Any, accepted: Dict[str, Any], timeout: float) -> Dict[str, Any]:
