@@ -23,7 +23,6 @@ export function toWireToolDefinition(tool: ToolDefinition | LocalTool<any, any>)
   if ("client" in tool && tool.client !== undefined) def.client = tool.client;
   if ("mutating" in tool && tool.mutating !== undefined) def.mutating = tool.mutating;
   if ("idempotent" in tool && tool.idempotent !== undefined) def.idempotent = tool.idempotent;
-  if ("readOnly" in tool && tool.readOnly !== undefined) def.readOnly = tool.readOnly;
   return def;
 }
 

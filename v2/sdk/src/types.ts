@@ -171,8 +171,6 @@ export interface ToolDefinition {
   mutating?: boolean;
   /** Owner-asserted idempotent marker for `wf.tool`: safe to retry on cold-start recovery if not mutating. */
   idempotent?: boolean;
-  /** Owner-asserted read-only marker for `wf.tool`: safe to retry on cold-start recovery if not mutating. */
-  readOnly?: boolean;
 }
 export interface LocalTool<TArgs = Record<string, unknown>, TResult = unknown> extends Omit<ToolDefinition, "url"> {
   execute: (args: TArgs) => TResult | Promise<TResult>;

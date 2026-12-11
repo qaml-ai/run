@@ -2691,26 +2691,25 @@ export function shortenChildWaitSlowAtTx(
   thresholdMs: number,
   now = Date.now(),
 ): { dueWaitIds: string[] } {
-  if (callIds.length === 0) return { dueWaitIds: [] };
+  if (callIds.length === 0 || !Number.isFinite(thresholdMs) || thresholdMs <= 0) return { dueWaitIds: [] };
   const callSet = new Set(callIds);
   const dueWaitIds: string[] = [];
   inTransaction(t, () => {
     const rows = t.ctx.storage.sql
       .exec<WorkflowWaitRow>(
         `SELECT * FROM workflow_waits
-          WHERE workflow_id = ?1 AND status = 'waiting' AND kind = 'child_run' AND is_slow = 0`,
+          WHERE workflow_id = ?1 AND status = 'waiting' AND kind = 'child_run' AND is_slow = 0 AND slow_at IS NOT NULL`,
         workflowId,
       )
       .toArray();
     let changed = false;
     for (const row of rows) {
-      if (row.call_id === null || !callSet.has(row.call_id)) continue;
+      if (row.call_id === null || !callSet.has(row.call_id) || row.slow_at === null) continue;
       if (!t.liveChildWaiters?.has(row.wait_id)) continue;
       const meta = parseWaitMeta(row.meta_json);
       const startedAt = typeof meta?.startedAt === "number" ? meta.startedAt : row.created_at;
       const candidateSlowAt = startedAt + thresholdMs;
-      const nextSlowAt =
-        row.slow_at === null ? candidateSlowAt : Math.min(row.slow_at, candidateSlowAt);
+      const nextSlowAt = Math.min(row.slow_at, candidateSlowAt);
       if (row.slow_at !== nextSlowAt) {
         t.ctx.storage.sql.exec(
           `UPDATE workflow_waits SET slow_at = ?2 WHERE wait_id = ?1 AND status = 'waiting' AND is_slow = 0`,
@@ -2930,7 +2929,8 @@ function reconcileOneEvictedWaitTx(
 
 /**
  * Resolve every waiting `slow_call` row whose in-memory `t.heldCalls` handle is missing on cold start (`B-M1`),
- * failing closed with `workflow_step_interrupted` unless owner config declared it idempotent/read-only.
+ * failing closed with `workflow_step_interrupted` unless owner config declared it idempotent (`tools[].idempotent`
+ * or `mcpServers[].idempotentTools` / `readOnlyTools`).
  */
 export function reconcileEvictedSlowCallsTx(
   t: Agent,

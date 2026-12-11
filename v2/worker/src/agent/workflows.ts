@@ -10,13 +10,13 @@ import { API_ERROR_CODES, apiError, type ApiErrorCode } from "../lib/error-codes
 import {
   buildToolTimeoutError,
   buildToolTimeoutProperties,
-  classifyToolParkPolicy,
   hasInteractiveWait,
   isOwnerIdempotentTool,
   isOwnerMutatingTool,
   isTransportTimeoutError,
   resolveWfAutoParkThresholdMs,
   resolveWfChildParkThresholdMs,
+  slowCallCeilingMs,
   WF_COMMIT_CEILING_MS,
   WF_MAX_HELD_CALLS_PER_AGENT,
 } from "../lib/codemode-park-policy.ts";
@@ -1934,7 +1934,11 @@ function launchWorkflowAttempt(
     const effectiveWaitForChildRef = params.waitForChildRef ?? waitForChildRef;
     let ctrl: ReturnType<typeof createWorkflowExecutionController>;
     let stepCache: ReturnType<typeof createBoundedStepCache>;
+    let parsedAutoParkThresholdMs: number | null;
+    let parsedChildParkThresholdMs: number | null;
     try {
+      parsedAutoParkThresholdMs = resolveWfAutoParkThresholdMs(t.env);
+      parsedChildParkThresholdMs = resolveWfChildParkThresholdMs(t.env);
       ctrl =
         activeCtrl ??
         createWorkflowExecutionController(
@@ -1981,6 +1985,8 @@ function launchWorkflowAttempt(
       throw err;
     }
 
+    const autoParkThresholdMs = parsedAutoParkThresholdMs;
+    const childParkThresholdMs = parsedChildParkThresholdMs;
     const allowInteractivePark = ctrl.allowInteractivePark;
 
     const isEpochCurrent = () => isAttemptEpochCurrent(t, attempt);
@@ -2222,8 +2228,6 @@ function launchWorkflowAttempt(
       };
     };
 
-    const autoParkThresholdMs = resolveWfAutoParkThresholdMs(t.env);
-    const childParkThresholdMs = resolveWfChildParkThresholdMs(t.env);
     const hasWaitsTable = getSchemaCaps(t).hasWaitsTable;
 
     const awaitWorkflowChildWait = async (childWaitParams: {
@@ -2931,7 +2935,9 @@ function launchWorkflowAttempt(
           };
         },
         onMapPoolDrained: (callIds) => {
-          if (!allowInteractivePark || autoParkThresholdMs === null || !hasWaitsTable) return;
+          if (!allowInteractivePark || autoParkThresholdMs === null || childParkThresholdMs === null || !hasWaitsTable) {
+            return;
+          }
           const { dueWaitIds } = shortenChildWaitSlowAtTx(t, workflowId, callIds, autoParkThresholdMs);
           void t.alarmJobs.rearm().catch(() => {});
           if (dueWaitIds.length > 0) {
@@ -3013,14 +3019,13 @@ function launchWorkflowAttempt(
           });
         },
         runBashStep: (cmd, opts, meta) => {
-          const bashPolicy = classifyToolParkPolicy({ toolName: "bash", args: opts });
           const retryOnResume = opts?.retryOnResume === true;
           return runClassBSlowCall({
             toolName: "bash",
             callKind: "bash",
             stepKey: meta?.stepKey ?? `bash:${meta?.idempotencyKey ?? ""}`,
             effectiveCallId: meta?.callId,
-            ceilingMs: bashPolicy.ceilingMs ?? 70_000,
+            ceilingMs: slowCallCeilingMs({ toolName: "bash", args: opts }) ?? 70_000,
             ownerIdempotent: retryOnResume,
             existingWaitId: meta?.existingWaitId,
             deleteInflightOnCancel: retryOnResume,
@@ -3327,23 +3332,23 @@ function launchWorkflowAttempt(
             engine.getWorkflowToolExtension(name) ??
             (liveCfg.mcpServers?.some((s) => name.startsWith(`${s.name}__`)) ? "camelrun-mcp" : undefined);
           const customSpec = liveCfg.tools?.find((ct) => ct.name === name);
-          const policy = classifyToolParkPolicy({
+          const ceilingMs = slowCallCeilingMs({
             toolName: name,
             extensionName: registeredExt,
             customTool: customSpec,
             args,
           });
-          const ownerIdempotent = isOwnerIdempotentTool(name, liveCfg);
+          const ownerIdempotent = !effectiveMutating && isOwnerIdempotentTool(name, liveCfg);
 
           let toolReturned = false;
           try {
-            if (policy.parkClass === "slow_call" && (!currentResume || currentResume.source === "approval")) {
+            if (ceilingMs !== null && (!currentResume || currentResume.source === "approval")) {
               const slowRes = await runClassBSlowCall({
                 toolName: name,
                 callKind: "tool",
                 stepKey,
                 effectiveCallId,
-                ceilingMs: policy.ceilingMs ?? 70_000,
+                ceilingMs,
                 ownerIdempotent,
                 deleteInflightOnCancel: !effectiveMutating,
                 runner: (callSignal) =>

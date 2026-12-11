@@ -2787,7 +2787,7 @@
       "feature": "workflows",
       "default": "15000",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "Milliseconds before a running slow_call workflow step transitions into a parked slow_call wait (default 15000; 0 or off disables)"
+      "note": "Milliseconds before a running slow_call workflow step transitions into a parked slow_call wait (default 15000, clamped <= 20000; 0/off/false/disabled disables slow_call promotion/parking and tail parks while ceilings/tool_timeout remain; unrecognized values fail workflow attempts)"
     },
     {
       "name": "WF_CHILD_PARK_THRESHOLD_MS",
@@ -2799,7 +2799,7 @@
       "feature": "workflows",
       "default": "120000",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "Milliseconds before a running wf.run, wf.agent, or delegate step parks into a hibernated child_run wait (default 120000; 0 or off disables)"
+      "note": "Milliseconds before a running wf.run, wf.agent, or delegate step parks into a hibernated child_run wait (default 120000; 0/off/false/disabled disables all child parking including wf.map tail parks while durable child_run routing remains; unrecognized values fail workflow attempts)"
     }
   ]
 }

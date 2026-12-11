@@ -18,14 +18,16 @@ import { AlarmJobs } from "../worker/src/lib/alarm-jobs.ts";
 import {
   buildToolTimeoutError,
   buildToolTimeoutProperties,
-  classifyToolParkPolicy,
   isOwnerIdempotentTool,
   isTransportTimeoutError,
   resolveWfAutoParkThresholdMs,
   resolveWfChildParkThresholdMs,
+  slowCallCeilingMs,
+  WF_AUTO_PARK_MAX_THRESHOLD_MS,
   WF_AUTO_PARK_THRESHOLD_MS,
   WF_CHILD_PARK_THRESHOLD_MS,
   WF_COMMIT_CEILING_MS,
+  WF_HUMAN_MAX_TTL_MS,
 } from "../worker/src/lib/codemode-park-policy.ts";
 import { EGRESS_DEADLINES } from "../worker/src/lib/egress.ts";
 import { DeadlineError, FetchError } from "../worker/src/lib/reliable.ts";
@@ -56,6 +58,7 @@ const cfHooks = registerHooks({
 });
 const {
   processDueWorkflowCallTimers,
+  shortenChildWaitSlowAtTx,
   stepCacheRawToOutcome,
   WF_CALL_TIMER_JOB,
 } = await import("../worker/src/agent/workflow-waits.ts");
@@ -91,62 +94,106 @@ async function until<T>(
 // ---------------------------------------------------------------------------
 
 describe("PR 1e park policy, ceilings, idempotency, and timeout normalization", () => {
-  test("resolveWfAutoParkThresholdMs & resolveWfChildParkThresholdMs handle defaults, off/0, and numbers", () => {
+  test("resolveWfAutoParkThresholdMs & resolveWfChildParkThresholdMs validate, clamp, and reject bad values (L1)", () => {
     assert.equal(resolveWfAutoParkThresholdMs(undefined), WF_AUTO_PARK_THRESHOLD_MS);
     assert.equal(resolveWfAutoParkThresholdMs({}), 15_000);
+    assert.equal(resolveWfAutoParkThresholdMs({ WF_AUTO_PARK_THRESHOLD_MS: "" }), 15_000);
+    assert.equal(resolveWfAutoParkThresholdMs({ WF_AUTO_PARK_THRESHOLD_MS: "   " }), 15_000);
     assert.equal(resolveWfAutoParkThresholdMs({ WF_AUTO_PARK_THRESHOLD_MS: "250" }), 250);
-    assert.equal(resolveWfAutoParkThresholdMs({ WF_AUTO_PARK_THRESHOLD_MS: "0" }), null);
-    assert.equal(resolveWfAutoParkThresholdMs({ WF_AUTO_PARK_THRESHOLD_MS: "off" }), null);
-    assert.equal(resolveWfAutoParkThresholdMs({ WF_AUTO_PARK_THRESHOLD_MS: "bad" }), 15_000);
+    assert.equal(resolveWfAutoParkThresholdMs({ WF_AUTO_PARK_THRESHOLD_MS: " 15000 " }), 15_000);
+    assert.equal(resolveWfAutoParkThresholdMs({ WF_AUTO_PARK_THRESHOLD_MS: "25000" }), WF_AUTO_PARK_MAX_THRESHOLD_MS);
+    for (const offVal of ["0", "off", "OFF", " Off ", "false", "FALSE", "disabled", "DISABLED"]) {
+      assert.equal(resolveWfAutoParkThresholdMs({ WF_AUTO_PARK_THRESHOLD_MS: offVal }), null);
+      assert.equal(resolveWfChildParkThresholdMs({ WF_CHILD_PARK_THRESHOLD_MS: offVal }), null);
+    }
 
     assert.equal(resolveWfChildParkThresholdMs(undefined), WF_CHILD_PARK_THRESHOLD_MS);
     assert.equal(resolveWfChildParkThresholdMs({}), 120_000);
+    assert.equal(resolveWfChildParkThresholdMs({ WF_CHILD_PARK_THRESHOLD_MS: "" }), 120_000);
+    assert.equal(resolveWfChildParkThresholdMs({ WF_CHILD_PARK_THRESHOLD_MS: "   " }), 120_000);
     assert.equal(resolveWfChildParkThresholdMs({ WF_CHILD_PARK_THRESHOLD_MS: "750" }), 750);
-    assert.equal(resolveWfChildParkThresholdMs({ WF_CHILD_PARK_THRESHOLD_MS: "false" }), null);
+    assert.equal(resolveWfChildParkThresholdMs({ WF_CHILD_PARK_THRESHOLD_MS: "9999999999" }), WF_HUMAN_MAX_TTL_MS);
+
+    for (const bad of ["no", "0.0", "00", "01", "-1", "1.5", "1e3", "abc", "null", "Infinity"]) {
+      assert.throws(
+        () => resolveWfAutoParkThresholdMs({ WF_AUTO_PARK_THRESHOLD_MS: bad }),
+        /Invalid WF_AUTO_PARK_THRESHOLD_MS=/,
+        `expected WF_AUTO_PARK_THRESHOLD_MS=${JSON.stringify(bad)} to throw`,
+      );
+      assert.throws(
+        () => resolveWfChildParkThresholdMs({ WF_CHILD_PARK_THRESHOLD_MS: bad }),
+        /Invalid WF_CHILD_PARK_THRESHOLD_MS=/,
+        `expected WF_CHILD_PARK_THRESHOLD_MS=${JSON.stringify(bad)} to throw`,
+      );
+    }
   });
 
-  test("classifyToolParkPolicy classifies Class A, child_run, slow_call ceilings (+10s), and inline builtins", () => {
-    assert.equal(classifyToolParkPolicy({ toolName: "delegate" }).parkClass, "child_run");
-    assert.equal(classifyToolParkPolicy({ toolName: "wait_agent" }).parkClass, "child_run");
-    assert.equal(classifyToolParkPolicy({ toolName: "ask_human" }).parkClass, "class_a");
+  test("slowCallCeilingMs returns ceilings (+10s) for slow-capable calls and null otherwise", () => {
+    assert.equal(slowCallCeilingMs({ toolName: "delegate" }), null);
+    assert.equal(slowCallCeilingMs({ toolName: "wait_agent" }), null);
+    assert.equal(slowCallCeilingMs({ toolName: "ask_human" }), null);
     assert.equal(
-      classifyToolParkPolicy({
+      slowCallCeilingMs({
         toolName: "wh_async",
         extensionName: "camelrun-custom",
         customTool: { url: "https://example.com/hook", async: true },
-      }).parkClass,
-      "class_a",
+      }),
+      null,
     );
     assert.equal(
-      classifyToolParkPolicy({
+      slowCallCeilingMs({
         toolName: "client_only",
         extensionName: "camelrun-custom",
         customTool: { client: true },
-      }).parkClass,
-      "class_a",
+      }),
+      null,
     );
-    assert.deepEqual(
-      classifyToolParkPolicy({
+    assert.equal(
+      slowCallCeilingMs({
+        toolName: "ws_only",
+        extensionName: "camelrun-custom",
+        customTool: {},
+      }),
+      null,
+    );
+    assert.equal(
+      slowCallCeilingMs({
         toolName: "wh_sync",
         extensionName: "camelrun-custom",
         customTool: { url: "https://example.com/sync" },
       }),
-      { parkClass: "slow_call", ceilingMs: EGRESS_DEADLINES.webhookMs + 10_000 },
+      EGRESS_DEADLINES.webhookMs + 10_000,
     );
-    assert.deepEqual(
-      classifyToolParkPolicy({ toolName: "srv__op", extensionName: "camelrun-mcp" }),
-      { parkClass: "slow_call", ceilingMs: EGRESS_DEADLINES.mcpCallMs + 10_000 },
+    assert.equal(
+      slowCallCeilingMs({ toolName: "srv__op", extensionName: "camelrun-mcp" }),
+      EGRESS_DEADLINES.mcpCallMs + 10_000,
     );
-    assert.deepEqual(
-      classifyToolParkPolicy({ toolName: "web_fetch" }),
-      { parkClass: "slow_call", ceilingMs: EGRESS_DEADLINES.webFetchMs + 10_000 },
+    assert.equal(
+      slowCallCeilingMs({ toolName: "browser_open", extensionName: "camelrun-browser" }),
+      EGRESS_DEADLINES.mcpCallMs + 10_000,
     );
-    assert.deepEqual(
-      classifyToolParkPolicy({ toolName: "bash", args: { timeoutSeconds: 180 } }),
-      { parkClass: "slow_call", ceilingMs: 190_000 },
+    assert.equal(
+      slowCallCeilingMs({ toolName: "web_fetch" }),
+      EGRESS_DEADLINES.webFetchMs + 10_000,
     );
-    assert.equal(classifyToolParkPolicy({ toolName: "read" }).parkClass, "inline");
-    assert.equal(classifyToolParkPolicy({ toolName: "memory_write" }).parkClass, "inline");
+    assert.equal(
+      slowCallCeilingMs({ toolName: "web_search" }),
+      EGRESS_DEADLINES.mediaMs + 10_000,
+    );
+    assert.equal(
+      slowCallCeilingMs({ toolName: "render_image", extensionName: "camelrun-images" }),
+      EGRESS_DEADLINES.mediaMs + 10_000,
+    );
+    assert.equal(
+      slowCallCeilingMs({ toolName: "channel_send", extensionName: "camelrun-channel" }),
+      EGRESS_DEADLINES.mediaMs + 10_000,
+    );
+    assert.equal(
+      slowCallCeilingMs({ toolName: "bash", args: { timeoutSeconds: 180 } }),
+      190_000,
+    );
+    assert.equal(slowCallCeilingMs({ toolName: "read" }), null);
+    assert.equal(slowCallCeilingMs({ toolName: "memory_write" }), null);
     assert.equal(WF_COMMIT_CEILING_MS, EGRESS_DEADLINES.mediaMs + 10_000);
   });
 
@@ -154,7 +201,6 @@ describe("PR 1e park policy, ceilings, idempotency, and timeout normalization", 
     const cfg: Pick<AgentConfig, "tools" | "mcpServers"> = {
       tools: [
         { name: "wh_idem", description: "d", parameters: {}, url: "https://x.test/1", idempotent: true },
-        { name: "wh_ro", description: "d", parameters: {}, url: "https://x.test/2", readOnly: true },
         { name: "wh_both", description: "d", parameters: {}, url: "https://x.test/3", idempotent: true, mutating: true },
         { name: "wh_plain", description: "d", parameters: {}, url: "https://x.test/4" },
       ],
@@ -170,7 +216,6 @@ describe("PR 1e park policy, ceilings, idempotency, and timeout normalization", 
     };
 
     assert.equal(isOwnerIdempotentTool("wh_idem", cfg), true);
-    assert.equal(isOwnerIdempotentTool("wh_ro", cfg), true);
     assert.equal(isOwnerIdempotentTool("wh_both", cfg), false);
     assert.equal(isOwnerIdempotentTool("wh_plain", cfg), false);
     assert.equal(isOwnerIdempotentTool("srv__list_items", cfg), true);
@@ -392,6 +437,74 @@ describe("PR 1e park policy, ceilings, idempotency, and timeout normalization", 
     assert.equal(alarmJobs.get(WF_CALL_TIMER_JOB), undefined);
   });
 
+  test("M1: shortenChildWaitSlowAtTx never arms slow_at on rows with slow_at = NULL (child park off)", () => {
+    const sql = nodeSqlStorage();
+    sql.exec(`
+      CREATE TABLE workflow_waits (
+        wait_id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        step_key TEXT NOT NULL,
+        call_id INTEGER,
+        kind TEXT NOT NULL,
+        tool_name TEXT,
+        status TEXT NOT NULL,
+        is_slow INTEGER NOT NULL DEFAULT 0,
+        actor TEXT,
+        key_id TEXT,
+        prompt_json TEXT,
+        meta_json TEXT,
+        answer_json TEXT,
+        created_at INTEGER NOT NULL,
+        slow_at INTEGER,
+        next_poll_at INTEGER,
+        expires_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+    `);
+    const storage = {
+      sql,
+      transactionSync: <T>(fn: () => T): T => fn(),
+    } as unknown as DurableObjectStorage;
+    const alarmJobs = new AlarmJobs(storage);
+    const liveChildWaiters = new Map<string, unknown>([
+      ["chld_null", { waitId: "chld_null" }],
+      ["chld_armed", { waitId: "chld_armed" }],
+    ]);
+    const agent = {
+      ctx: { storage, waitUntil: () => {} },
+      alarmJobs,
+      liveChildWaiters,
+      heldCalls: new Map(),
+    } as unknown as Agent;
+
+    const now = Date.now();
+    const startedAt = now - 20_000;
+    sql.exec(
+      `INSERT INTO workflow_waits (wait_id, workflow_id, scope, step_key, call_id, kind, tool_name, status, is_slow, meta_json, created_at, slow_at, expires_at)
+       VALUES ('chld_null', 'wf_tail', 'wf:wf_tail', 's1', 1, 'child_run', 'wf.run', 'waiting', 0, ?1, ?2, NULL, ?3)`,
+      JSON.stringify({ startedAt }),
+      startedAt,
+      now + 300_000,
+    );
+    sql.exec(
+      `INSERT INTO workflow_waits (wait_id, workflow_id, scope, step_key, call_id, kind, tool_name, status, is_slow, meta_json, created_at, slow_at, expires_at)
+       VALUES ('chld_armed', 'wf_tail', 'wf:wf_tail', 's2', 2, 'child_run', 'wf.run', 'waiting', 0, ?1, ?2, ?3, ?4)`,
+      JSON.stringify({ startedAt }),
+      startedAt,
+      startedAt + 120_000,
+      now + 300_000,
+    );
+
+    const res = shortenChildWaitSlowAtTx(agent, "wf_tail", [1, 2], 15_000, now);
+    assert.deepEqual(res.dueWaitIds, ["chld_armed"]);
+
+    const nullRow = sql.exec<{ slow_at: number | null }>(`SELECT slow_at FROM workflow_waits WHERE wait_id = 'chld_null'`).one();
+    assert.equal(nullRow.slow_at, null, "child_run with slow_at = NULL must stay NULL");
+    const armedRow = sql.exec<{ slow_at: number | null }>(`SELECT slow_at FROM workflow_waits WHERE wait_id = 'chld_armed'`).one();
+    assert.equal(armedRow.slow_at, startedAt + 15_000);
+  });
+
   test("PR 2 #2 & 1c Low #2/#3: fail closed when callId is missing or stagedWrites appear after delivery", () => {
     assert.throws(() => requireNumericStepCallId(undefined, "failMcpTaskCreate"), /numeric callId/);
     assert.throws(() => requireNumericStepCallId(undefined, "asyncWebhook.settleInline"), /numeric callId/);
@@ -506,8 +619,8 @@ describe("PR 1e park policy, ceilings, idempotency, and timeout normalization", 
 // 2. Real workerd E2E tests
 // ---------------------------------------------------------------------------
 
-describe("PR 1e workerd E2E (slow_call, keep-alive, B-M1, B-M2, child 120s/tail, follow-ups)", { timeout: 180_000 }, () => {
-  test("covers timer park, fast inline, keep-alive, cold-start B-M1, ceiling tool_timeout B-M2, children B-H4, cancel, and PR 2 #1", async (t) => {
+describe("PR 1e workerd E2E (slow_call, keep-alive, B-M1, B-M2, child 120s/tail, follow-ups)", { timeout: 240_000 }, () => {
+  test("covers timer park, fast inline, keep-alive, cold-start B-M1, ceiling tool_timeout B-M2, children B-H4, cancel, and PR 2 #1", { timeout: 180_000 }, async (t) => {
     const dir = mkdtempSync(join(tmpdir(), "camelrun-wf-1e-test-"));
     const configPath = join(dir, "wrangler.jsonc");
     const toolIdentityKey = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
@@ -912,11 +1025,10 @@ describe("PR 1e workerd E2E (slow_call, keep-alive, B-M1, B-M2, child 120s/tail,
       model: "mock/default",
       builtins: ["delegate"],
       delegate: { maxParallel: 4 },
-      tools: [
+        tools: [
         { name: "fast_hook", description: "Fast sync hook", parameters: hookParams, url: `${serverUrl}/hook/fast` },
         { name: "gate_hook", description: "Gated unannotated hook", parameters: hookParams, url: `${serverUrl}/hook/gate` },
         { name: "idem_hook", description: "Idempotent hook", parameters: hookParams, url: `${serverUrl}/hook/gate`, idempotent: true },
-        { name: "ro_hook", description: "Read-only hook", parameters: hookParams, url: `${serverUrl}/hook/gate`, readOnly: true },
       ],
       mcpServers: [
         {
@@ -974,7 +1086,7 @@ describe("PR 1e workerd E2E (slow_call, keep-alive, B-M1, B-M2, child 120s/tail,
       assert.ok(!pkAfter.jobs.includes("camelrun:workflow_active"), "WORKFLOW_ACTIVE_JOB must cancel once workflow completes");
     });
 
-    await t.test("2. B-M1 cold-start recovery: unannotated & untrusted-annotation fail closed; owner idempotent/readOnly retry", async () => {
+    await t.test("2. B-M1 cold-start recovery: unannotated, untrusted-annotation & script mutating fail closed; owner idempotent retries", async () => {
       // 2a. Unannotated slow_call evicted -> workflow_step_interrupted (outcomeKnown: false)
       const gUn = regGate("evict_unannotated");
       const wUn = await api("POST", "/v2/agents/wf-1e/workflows", {
@@ -998,7 +1110,7 @@ describe("PR 1e workerd E2E (slow_call, keep-alive, B-M1, B-M2, child 120s/tail,
       assert.equal(dUn.result.outcomeKnown, false);
       assert.equal(counts.get("hook:evict_unannotated"), 1);
 
-      // 2b. Owner idempotent: tools[].idempotent, tools[].readOnly, and mcpServers[].idempotentTools retry cleanly
+      // 2b. Owner idempotent: tools[].idempotent and mcpServers[].idempotentTools retry cleanly
       const gIdem = regGate("evict_idem_hook");
       const wIdem = await api("POST", "/v2/agents/wf-1e/workflows", {
         wait: false,
@@ -1011,19 +1123,6 @@ describe("PR 1e workerd E2E (slow_call, keep-alive, B-M1, B-M2, child 120s/tail,
       const dIdem = await waitWf("wf-1e", wIdem.json.workflowId, ["completed", "failed"]);
       assert.equal(dIdem.status, "completed", dIdem.text);
       assert.equal(dIdem.result.retriedCount, 2);
-
-      const gRo = regGate("evict_ro_hook");
-      const wRo = await api("POST", "/v2/agents/wf-1e/workflows", {
-        wait: false,
-        code: `return await wf.tool("ro_hook", { tag: "evict_ro_hook", hangOnceThenOk: true });`,
-      });
-      await gRo.started;
-      await waitWf("wf-1e", wRo.json.workflowId, ["parked"]);
-      await api("GET", `/test-wf/${agentId}/reset`);
-      await api("GET", `/test-wf/${agentId}/wake`);
-      const dRo = await waitWf("wf-1e", wRo.json.workflowId, ["completed", "failed"]);
-      assert.equal(dRo.status, "completed", dRo.text);
-      assert.equal(dRo.result.retriedCount, 2);
 
       const gMcpIdem = regGate("evict_mcp_idem");
       const wMcpIdem = await api("POST", "/v2/agents/wf-1e/workflows", {
@@ -1052,6 +1151,29 @@ describe("PR 1e workerd E2E (slow_call, keep-alive, B-M1, B-M2, child 120s/tail,
       assert.equal(dUntrusted.status, "failed");
       assert.equal(dUntrusted.error?.code, "workflow_step_interrupted");
       assert.equal(counts.get("mcp:evict_untrusted_ro"), 1);
+
+      // 2d. M2: script `{ mutating: true }` overrides owner `tools[].idempotent` and fails closed when evicted after slow_call promotion
+      const gScriptMut = regGate("evict_idem_script_mutating");
+      const wScriptMut = await api("POST", "/v2/agents/wf-1e/workflows", {
+        wait: false,
+        code: `
+          try {
+            return await wf.tool("idem_hook", { tag: "evict_idem_script_mutating", hangOnceThenOk: true }, { mutating: true });
+          } catch (e) {
+            return { caught: true, code: e.code, outcomeKnown: e.outcomeKnown };
+          }
+        `,
+      });
+      await gScriptMut.started;
+      await waitWf("wf-1e", wScriptMut.json.workflowId, ["parked"]);
+      await api("GET", `/test-wf/${agentId}/reset`);
+      await api("GET", `/test-wf/${agentId}/wake`);
+      const dScriptMut = await waitWf("wf-1e", wScriptMut.json.workflowId, ["completed", "failed"]);
+      assert.equal(dScriptMut.status, "completed", dScriptMut.text);
+      assert.equal(dScriptMut.result.caught, true);
+      assert.equal(dScriptMut.result.code, "workflow_step_interrupted");
+      assert.equal(dScriptMut.result.outcomeKnown, false);
+      assert.equal(counts.get("hook:evict_idem_script_mutating"), 1, "script { mutating: true } must fail closed, not retry");
     });
 
     await t.test("3. B-M2 hard ceiling expiry produces structured tool_timeout (catchable + replayed deterministically)", async () => {
@@ -1208,5 +1330,255 @@ describe("PR 1e workerd E2E (slow_call, keep-alive, B-M1, B-M2, child 120s/tail,
       assert.equal(counts.get("task_create:late_park"), 1, "wake replay must reattach instead of re-creating late_park");
       assert.deepEqual(done.result, [{ from: "fast_park" }, { from: "late_park_survived" }]);
     });
+  });
+
+  test("M1: WF_AUTO_PARK_THRESHOLD_MS=off & WF_CHILD_PARK_THRESHOLD_MS=off disable all slow_call & child parking (including drained wf.map tail) while keeping ceilings & tool_timeout", { timeout: 180_000 }, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "camelrun-wf-1e-off-"));
+    const configPath = join(dir, "wrangler.jsonc");
+    const toolIdentityKey = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
+
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const raw = Buffer.concat(chunks).toString("utf8");
+
+      if (req.url === "/hook/fast" && req.method === "POST") {
+        const parsed = JSON.parse(raw) as { delayMs?: number; args?: { delayMs?: number } };
+        const body = parsed.args ?? parsed;
+        if (body.delayMs) await sleep(body.delayMs);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (req.url === "/mcp-plain" && req.method === "POST") {
+        const rpc = JSON.parse(raw) as { id?: number | string; method: string; params?: Record<string, unknown> };
+        if (rpc.method === "initialize") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-11-25",
+              serverInfo: { name: "plain-mcp", version: "1.0.0" },
+              capabilities: { tools: {} },
+            },
+          }));
+          return;
+        }
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              tools: [
+                {
+                  name: "slow_op",
+                  description: "Plain MCP tool",
+                  inputSchema: { type: "object", properties: { timeoutErr: { type: "boolean" } } },
+                },
+              ],
+            },
+          }));
+          return;
+        }
+        if (rpc.method === "tools/call") {
+          const args = (rpc.params?.arguments ?? {}) as { timeoutErr?: boolean };
+          if (args.timeoutErr) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              error: { code: -32001, message: "Request timed out" },
+            }));
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }], structuredContent: { ok: true } },
+          }));
+          return;
+        }
+      }
+
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Failed to bind server");
+    const serverUrl = `http://127.0.0.1:${addr.port}`;
+
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        name: "camelrun-wf-1e-off-test",
+        main: fileURLToPath(new URL("./fixtures/workflow-resume-worker.ts", import.meta.url)),
+        compatibility_date: "2026-11-05",
+        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+        vars: {
+          ADMIN_SECRET,
+          VAULT_SECRET,
+          TOOL_IDENTITY_ISSUER,
+          TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
+          DEFAULT_MODEL: "mock/default",
+          ALLOW_MOCK_MODEL: "true",
+          ALLOW_PRIVATE_TOOL_URLS: "true",
+          WF_AUTO_PARK_THRESHOLD_MS: "off",
+          WF_CHILD_PARK_THRESHOLD_MS: "off",
+        },
+        durable_objects: {
+          bindings: [
+            { name: "TENANT_DO", class_name: "TenantDO" },
+            { name: "AGENT_DO", class_name: "AgentDO" },
+            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+            { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
+          ],
+        },
+        r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" }],
+        migrations: [
+          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
+          { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
+        ],
+      }),
+    );
+
+    const worker = await unstable_startWorker({
+      config: configPath,
+      dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false },
+    });
+    t.after(() => worker.dispose());
+    const baseUrl = (await worker.url).origin;
+
+    const { apiKey } = await CamelRun.createTenant({
+      baseUrl,
+      adminKey: ADMIN_SECRET,
+      name: "WF 1e Off Test",
+      initialCreditsUsd: 5,
+    });
+    const api = async <T = any>(method: string, path: string, body?: unknown) => {
+      const res = await fetch(`${baseUrl}${path}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      const text = await res.text();
+      let json: T = undefined as T;
+      try {
+        json = text ? (JSON.parse(text) as T) : (undefined as T);
+      } catch {}
+      return { status: res.status, text, json };
+    };
+    const peek = async (agentId: string) => (await api("GET", `/test-wf/${agentId}/peek`)).json;
+    const waitWf = (agentKey: string, wfId: string, wantStatuses: string[], timeoutMs = 20_000) =>
+      until(
+        async () => (await api("GET", `/v2/agents/${agentKey}/workflows/${wfId}`)).json,
+        (rec) => Boolean(rec && wantStatuses.includes(rec.status)),
+        `wf ${wfId} -> ${wantStatuses.join("|")}`,
+        timeoutMs,
+      );
+
+    const up = await api("PUT", "/v2/agents/wf-1e-off", {
+      model: "mock/default",
+      builtins: ["delegate"],
+      delegate: { maxParallel: 4 },
+      tools: [
+        {
+          name: "fast_hook",
+          description: "Sync hook",
+          parameters: { type: "object", properties: { delayMs: { type: "number" } } },
+          url: `${serverUrl}/hook/fast`,
+        },
+      ],
+      mcpServers: [{ name: "plain", url: `${serverUrl}/mcp-plain` }],
+    });
+    assert.ok(up.status === 200 || up.status === 201, up.text);
+    const agentId = up.json.id as string;
+
+    // 1. Slow external call stays inline (no slow_call promotion, no held calls)
+    const wHook = await api("POST", "/v2/agents/wf-1e-off/workflows", {
+      wait: false,
+      code: `return await wf.tool("fast_hook", { delayMs: 400 });`,
+    });
+    assert.equal(wHook.status, 202, wHook.text);
+    const dHook = await waitWf("wf-1e-off", wHook.json.workflowId, ["completed", "failed"]);
+    assert.equal(dHook.status, "completed", dHook.text);
+    assert.equal(dHook.parkCount ?? 0, 0);
+    assert.equal(dHook.result.ok, true);
+    const pkHook = await peek(agentId);
+    assert.equal(pkHook.heldCallsCount, 0);
+
+    // 2. Delegate child run AND drained wf.map tail complete with parkCount === 0 (no child park)
+    const wChild = await api("POST", "/v2/agents/wf-1e-off/workflows", {
+      wait: false,
+      code: `return await wf.tool("delegate", { prompt: "[DELAY:400] child off" });`,
+    });
+    assert.equal(wChild.status, 202, wChild.text);
+    const dChild = await waitWf("wf-1e-off", wChild.json.workflowId, ["completed", "failed"]);
+    assert.equal(dChild.status, "completed", JSON.stringify(dChild));
+    assert.equal(dChild.parkCount ?? 0, 0);
+
+    const wTail = await api("POST", "/v2/agents/wf-1e-off/workflows", {
+      wait: false,
+      code: `
+        return await wf.map(
+          ["[DELAY:40] f1", "[DELAY:40] f2", "[DELAY:500] tail_off"],
+          (p, _i, itemWf) => itemWf.run({ config: { model: "mock/default" } }, p),
+          { concurrency: 3 }
+        );
+      `,
+    });
+    assert.equal(wTail.status, 202, wTail.text);
+    const dTail = await waitWf("wf-1e-off", wTail.json.workflowId, ["completed", "failed"]);
+    assert.equal(dTail.status, "completed", JSON.stringify(dTail));
+    assert.equal(dTail.parkCount ?? 0, 0, "drained wf.map tail must NOT park when WF_CHILD_PARK_THRESHOLD_MS=off");
+    assert.equal(dTail.result.length, 3);
+
+    // 3. Per-call ceilings and tool_timeout normalization remain active with both switches off
+    const wTimeout = await api("POST", "/v2/agents/wf-1e-off/workflows", {
+      wait: false,
+      code: `
+        try {
+          await wf.tool("plain__slow_op", { timeoutErr: true });
+          return { caught: false };
+        } catch (e) {
+          return {
+            caught: true,
+            error: e.error,
+            code: e.code,
+            tool: e.tool,
+            callId: e.callId,
+            stepKey: e.stepKey,
+            elapsedMs: e.elapsedMs,
+            retryable: e.retryable,
+            outcomeKnown: e.outcomeKnown,
+          };
+        }
+      `,
+    });
+    assert.equal(wTimeout.status, 202, wTimeout.text);
+    const dTimeout = await waitWf("wf-1e-off", wTimeout.json.workflowId, ["completed", "failed"]);
+    assert.equal(dTimeout.status, "completed", dTimeout.text);
+    assert.equal(dTimeout.result.caught, true);
+    assert.equal(dTimeout.result.error, "tool_timeout");
+    assert.equal(dTimeout.result.code, "tool_timeout");
+    assert.equal(dTimeout.result.tool, "plain__slow_op");
+    assert.equal(typeof dTimeout.result.callId, "number");
+    assert.equal(typeof dTimeout.result.stepKey, "string");
+    assert.equal(dTimeout.result.retryable, true);
+    assert.equal(dTimeout.result.outcomeKnown, false);
   });
 });

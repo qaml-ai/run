@@ -200,33 +200,57 @@ export const WF_AUTO_PARK_THRESHOLD_MS = 15_000;
 export const WF_CHILD_PARK_THRESHOLD_MS = 120_000;
 /** Extra buffer added on top of a call's transport timeout for its durable `slow_call` hard ceiling (ms). */
 export const WF_CALL_TIMER_CEILING_BUFFER_MS = 10_000;
+/** Smallest non-bash per-call ceiling (sync custom webhook: 10 s + 10 s = 20 s); upper clamp for WF_AUTO_PARK_THRESHOLD_MS. */
+export const WF_AUTO_PARK_MAX_THRESHOLD_MS = EGRESS_DEADLINES.webhookMs + WF_CALL_TIMER_CEILING_BUFFER_MS;
 /** Hard durable ceiling for `wf.commit` R2/DO ref updates (ms). */
 export const WF_COMMIT_CEILING_MS = EGRESS_DEADLINES.mediaMs + WF_CALL_TIMER_CEILING_BUFFER_MS;
 /** Per-AgentDO cap on concurrent held in-memory `slow_call` executions (`B-B1`). */
 export const WF_MAX_HELD_CALLS_PER_AGENT = 8;
 
-function parseThresholdMsEnv(raw: string | undefined, defaultMs: number): number | null {
+function parseThresholdMsEnv(
+  varName: string,
+  raw: string | undefined,
+  defaultMs: number,
+  maxMs: number,
+): number | null {
   if (raw === undefined) return defaultMs;
   const trimmed = raw.trim().toLowerCase();
   if (!trimmed) return defaultMs;
-  if (trimmed === "0" || trimmed === "off" || trimmed === "false" || trimmed === "disabled" || trimmed === "null") {
+  if (trimmed === "0" || trimmed === "off" || trimmed === "false" || trimmed === "disabled") {
     return null;
   }
-  const parsed = Number(trimmed);
-  if (!Number.isFinite(parsed) || parsed <= 0) {
-    return defaultMs;
+  if (!/^[1-9]\d*$/.test(trimmed)) {
+    throw new Error(
+      `Invalid ${varName}="${raw.slice(0, 64)}": expected a positive integer (ms), "0", "off", "false", "disabled", or unset`,
+    );
   }
-  return Math.min(Math.max(1, Math.round(parsed)), WF_HUMAN_MAX_TTL_MS);
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(
+      `Invalid ${varName}="${raw.slice(0, 64)}": expected a positive integer (ms), "0", "off", "false", "disabled", or unset`,
+    );
+  }
+  return Math.min(parsed, maxMs);
 }
 
-/** Resolve the Class B `slow_call` auto-park threshold from Worker env (`null` = disabled). */
+/** Resolve the Class B `slow_call` auto-park threshold from Worker env (`null` = disabled; clamped to <= 20 s). */
 export function resolveWfAutoParkThresholdMs(env?: { WF_AUTO_PARK_THRESHOLD_MS?: string }): number | null {
-  return parseThresholdMsEnv(env?.WF_AUTO_PARK_THRESHOLD_MS, WF_AUTO_PARK_THRESHOLD_MS);
+  return parseThresholdMsEnv(
+    "WF_AUTO_PARK_THRESHOLD_MS",
+    env?.WF_AUTO_PARK_THRESHOLD_MS,
+    WF_AUTO_PARK_THRESHOLD_MS,
+    WF_AUTO_PARK_MAX_THRESHOLD_MS,
+  );
 }
 
 /** Resolve the `child_run` inline-wait threshold before parking (`null` = disabled). */
 export function resolveWfChildParkThresholdMs(env?: { WF_CHILD_PARK_THRESHOLD_MS?: string }): number | null {
-  return parseThresholdMsEnv(env?.WF_CHILD_PARK_THRESHOLD_MS, WF_CHILD_PARK_THRESHOLD_MS);
+  return parseThresholdMsEnv(
+    "WF_CHILD_PARK_THRESHOLD_MS",
+    env?.WF_CHILD_PARK_THRESHOLD_MS,
+    WF_CHILD_PARK_THRESHOLD_MS,
+    WF_HUMAN_MAX_TTL_MS,
+  );
 }
 
 /** True when a custom tool uses Class A parking (`async`, `client: true`, or WS tool with no `url`). */
@@ -234,56 +258,38 @@ export function isParkingCustomTool(spec: Pick<CustomToolSpec, "url" | "async" |
   return Boolean(spec.async || spec.client || !spec.url);
 }
 
-export type WorkflowToolParkClass = "class_a" | "child_run" | "slow_call" | "inline";
-
-export interface ClassifyWorkflowToolInput {
+/**
+ * Hard per-call ceiling (`transportTimeout + 10 s`) for slow-capable `wf.tool` calls, or `null`
+ * when the call is not a Class B `slow_call` (Class A parks, child waits, or fast local builtins).
+ */
+export function slowCallCeilingMs(input: {
   toolName: string;
   extensionName?: string;
   customTool?: Pick<CustomToolSpec, "url" | "async" | "client">;
   args?: Record<string, unknown>;
-}
-
-/** Classify a workflow tool call (`wf.tool`) into Class A park, child_run, Class B slow_call, or fast inline. */
-export function classifyToolParkPolicy(input: ClassifyWorkflowToolInput): {
-  parkClass: WorkflowToolParkClass;
-  ceilingMs?: number;
-} {
+}): number | null {
   const { toolName, extensionName, customTool, args } = input;
-  if (toolName === "delegate" || toolName === "wait_agent") {
-    return { parkClass: "child_run" };
-  }
-  if (toolName === "ask_human") {
-    return { parkClass: "class_a" };
+  if (toolName === "delegate" || toolName === "wait_agent" || toolName === "ask_human") {
+    return null;
   }
   if (extensionName === "camelrun-custom" || customTool) {
-    if (customTool && isParkingCustomTool(customTool)) {
-      return { parkClass: "class_a" };
-    }
-    if (customTool?.url) {
-      return {
-        parkClass: "slow_call",
-        ceilingMs: EGRESS_DEADLINES.webhookMs + WF_CALL_TIMER_CEILING_BUFFER_MS,
-      };
-    }
-    return { parkClass: "class_a" };
+    return customTool?.url && !isParkingCustomTool(customTool)
+      ? EGRESS_DEADLINES.webhookMs + WF_CALL_TIMER_CEILING_BUFFER_MS
+      : null;
   }
-  if (extensionName === "camelrun-mcp") {
-    return {
-      parkClass: "slow_call",
-      ceilingMs: EGRESS_DEADLINES.mcpCallMs + WF_CALL_TIMER_CEILING_BUFFER_MS,
-    };
+  if (extensionName === "camelrun-mcp" || extensionName === "camelrun-browser") {
+    return EGRESS_DEADLINES.mcpCallMs + WF_CALL_TIMER_CEILING_BUFFER_MS;
   }
   if (toolName === "web_fetch") {
-    return {
-      parkClass: "slow_call",
-      ceilingMs: EGRESS_DEADLINES.webFetchMs + WF_CALL_TIMER_CEILING_BUFFER_MS,
-    };
+    return EGRESS_DEADLINES.webFetchMs + WF_CALL_TIMER_CEILING_BUFFER_MS;
   }
-  if (toolName === "web_search") {
-    return {
-      parkClass: "slow_call",
-      ceilingMs: EGRESS_DEADLINES.mediaMs + WF_CALL_TIMER_CEILING_BUFFER_MS,
-    };
+  if (
+    toolName === "web_search" ||
+    toolName === "render_image" ||
+    extensionName === "camelrun-images" ||
+    extensionName === "camelrun-channel"
+  ) {
+    return EGRESS_DEADLINES.mediaMs + WF_CALL_TIMER_CEILING_BUFFER_MS;
   }
   if (toolName === "bash") {
     const rawTimeout = typeof args?.timeoutSeconds === "number"
@@ -292,28 +298,13 @@ export function classifyToolParkPolicy(input: ClassifyWorkflowToolInput): {
         ? args.timeout
         : 60;
     const timeoutS = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(Math.ceil(rawTimeout), 1170) : 60;
-    return {
-      parkClass: "slow_call",
-      ceilingMs: timeoutS * 1000 + WF_CALL_TIMER_CEILING_BUFFER_MS,
-    };
+    return timeoutS * 1000 + WF_CALL_TIMER_CEILING_BUFFER_MS;
   }
-  if (extensionName === "camelrun-browser") {
-    return {
-      parkClass: "slow_call",
-      ceilingMs: EGRESS_DEADLINES.mcpCallMs + WF_CALL_TIMER_CEILING_BUFFER_MS,
-    };
-  }
-  if (toolName === "render_image" || extensionName === "camelrun-images" || extensionName === "camelrun-channel") {
-    return {
-      parkClass: "slow_call",
-      ceilingMs: EGRESS_DEADLINES.mediaMs + WF_CALL_TIMER_CEILING_BUFFER_MS,
-    };
-  }
-  return { parkClass: "inline" };
+  return null;
 }
 
 /**
- * Owner-declared idempotency / read-only check for `slow_call` and MCP Task cold-start recovery (`B-M1`).
+ * Owner-declared idempotency check for `slow_call` and MCP Task cold-start recovery (`B-M1`).
  * Never trusts remote MCP `ToolAnnotations`; explicit `mutating` / `mutatingTools` always wins (fail closed).
  */
 export function isOwnerIdempotentTool(
@@ -329,7 +320,7 @@ export function isOwnerIdempotentTool(
   }
   const custom = cfg.tools?.find((t) => t.name === toolName);
   if (custom) {
-    return custom.mutating !== true && (custom.idempotent === true || custom.readOnly === true);
+    return custom.mutating !== true && custom.idempotent === true;
   }
   if (cfg.mcpServers?.length) {
     for (const server of cfg.mcpServers) {

@@ -278,9 +278,9 @@ export interface Env {
   VOICE_ELEVENLABS_BASE_URL?: string;
   VOICE_PUBLIC_URL?: string;
   AGENT_VOICE_SESSIONS_PER_TENANT?: string;
-  /** Workflow auto-park threshold for slow_call tools in ms (default 15000; "0" or "off" disables). */
+  /** Workflow auto-park threshold for slow_call tools in ms (default 15000, clamped <= 20000; "0"/"off"/"false"/"disabled" disables). */
   WF_AUTO_PARK_THRESHOLD_MS?: string;
-  /** Workflow auto-park threshold for child runs/delegates in ms (default 120000; "0" or "off" disables). */
+  /** Workflow auto-park threshold for child runs/delegates in ms (default 120000; "0"/"off"/"false"/"disabled" disables). */
   WF_CHILD_PARK_THRESHOLD_MS?: string;
 }
 
@@ -359,8 +359,6 @@ export interface CustomToolSpec {
   mutating?: boolean;
   /** Owner-asserted idempotent marker for `wf.tool`: safe to retry on cold-start recovery if not mutating. */
   idempotent?: boolean;
-  /** Owner-asserted read-only marker for `wf.tool`: safe to retry on cold-start recovery if not mutating. */
-  readOnly?: boolean;
 }
 
 export interface McpServerSpec {

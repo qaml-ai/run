@@ -32,8 +32,6 @@ export const DIRECT_MODEL_TOOL_NAMES: ReadonlySet<string> = new Set([
   "stop_workflow",
 ]);
 
-export { isParkingCustomTool };
-
 /**
  * Marks every tool outside `DIRECT_MODEL_TOOL_NAMES` (and optional `extraDirectToolNames`) as codemode-only
  * (`callers: ["tools"]`), while direct tools keep both `"model"` and `"tools"` so they remain callable either directly

@@ -163,7 +163,6 @@ const mcpCustomToolRuntimeSchema = z.object({
   client: z.boolean().optional(),
   mutating: z.boolean().optional(),
   idempotent: z.boolean().optional(),
-  readOnly: z.boolean().optional(),
 });
 
 // Strips internal vaultOAuth/vaultWag keys so an MCP caller cannot forge vault credential bindings.
