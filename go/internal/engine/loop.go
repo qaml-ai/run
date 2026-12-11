@@ -550,7 +550,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 			}
 			return rErr
 		}
-		toolSchemas := e.Tools.BuildSchemas(ag)
+		toolSchemas := e.Tools.BuildSchemas(runCtx, ag)
 
 		if e.isPlatformBilled(runCtx, ag, latestRun, concreteModel) {
 			if pend, pErr := e.Store.HasUnresolvedPendingCost(runCtx, ag.TenantID, billingModel); pErr == nil && pend != nil {

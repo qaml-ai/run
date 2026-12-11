@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -107,7 +108,7 @@ type Registry struct {
 	MaxToolOutputBytes int
 
 	mcpMu    sync.RWMutex
-	mcpCache map[string][]mcpclient.DiscoveredTool
+	mcpCache map[[2]string]mcpDiscovery
 }
 
 func (r *Registry) maxToolOutputBytes() int {
@@ -122,7 +123,7 @@ func NewRegistry(allowLoopbackURLs bool) *Registry {
 	reg := &Registry{
 		builtins:          make(map[string]registeredEntry),
 		allowLoopbackURLs: allowLoopbackURLs,
-		mcpCache:          make(map[string][]mcpclient.DiscoveredTool),
+		mcpCache:          make(map[[2]string]mcpDiscovery),
 	}
 	reg.httpClient = reg.newSafeHTTPClient(30 * time.Second)
 	return reg
@@ -156,18 +157,29 @@ func (r *Registry) RegisterSuite(suite string, tools ...Tool) {
 	}
 }
 
+type mcpDiscovery struct {
+	fingerprint [32]byte
+	tools       []mcpclient.DiscoveredTool
+}
+
 func (r *Registry) discoverMCP(ctx context.Context, ag *model.AgentConfig) []mcpclient.DiscoveredTool {
 	if r.MCP == nil || len(ag.MCPServers) == 0 {
 		return nil
 	}
 	var all []mcpclient.DiscoveredTool
 	for _, spec := range ag.MCPServers {
-		cacheKey := ag.ID + "|" + spec.Name + "|" + spec.URL
+		if ctx.Err() != nil {
+			break
+		}
+		// Sessions, credentials and tool filters must change together.
+		cacheKey := [2]string{ag.ID, spec.Name}
+		raw, _ := json.Marshal(spec)
+		fingerprint := sha256.Sum256(raw)
 		r.mcpMu.RLock()
 		cached, ok := r.mcpCache[cacheKey]
 		r.mcpMu.RUnlock()
-		if ok {
-			all = append(all, cached...)
+		if ok && cached.fingerprint == fingerprint {
+			all = append(all, cached.tools...)
 			continue
 		}
 		tools, err := r.MCP.DiscoverTools(ctx, ag, spec)
@@ -175,7 +187,7 @@ func (r *Registry) discoverMCP(ctx context.Context, ag *model.AgentConfig) []mcp
 			continue
 		}
 		r.mcpMu.Lock()
-		r.mcpCache[cacheKey] = tools
+		r.mcpCache[cacheKey] = mcpDiscovery{fingerprint, tools}
 		r.mcpMu.Unlock()
 		all = append(all, tools...)
 	}
@@ -191,7 +203,7 @@ func HasBuiltinEnabled(ag *model.AgentConfig, nameOrSuite string) bool {
 }
 
 // BuildSchemas returns all LLM ToolSchemas enabled for ag.
-func (r *Registry) BuildSchemas(ag *model.AgentConfig) []llm.ToolSchema {
+func (r *Registry) BuildSchemas(ctx context.Context, ag *model.AgentConfig) []llm.ToolSchema {
 	var schemas []llm.ToolSchema
 	seen := make(map[string]bool)
 
@@ -246,7 +258,7 @@ func (r *Registry) BuildSchemas(ag *model.AgentConfig) []llm.ToolSchema {
 	}
 
 	if r.MCP != nil && len(ag.MCPServers) > 0 {
-		mcpTools := r.discoverMCP(context.Background(), ag)
+		mcpTools := r.discoverMCP(ctx, ag)
 		for _, mt := range mcpTools {
 			deferred := mt.Server.Deferred != nil && *mt.Server.Deferred
 			if deferred && hasToolSearch {
@@ -372,6 +384,13 @@ func (r *Registry) executeCustomTool(ctx context.Context, ag *model.AgentConfig,
 	return ExecResult{Text: txt}, err
 }
 
+// Failed dispatch must clean up even if the request was cancelled.
+func (r *Registry) clearPending(ctx context.Context, agentID, callID string) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	_ = r.Store.ClearParkedWait(cleanup, agentID, callID, false)
+}
+
 func (r *Registry) dispatchWSTool(ctx context.Context, ag *model.AgentConfig, ct model.CustomToolSpec, meta ExecutionMeta, args map[string]any, now int64) (ExecResult, error) {
 	if r.Store == nil || r.WSHub == nil {
 		return ExecResult{}, fmt.Errorf("websocket tool runtime unavailable")
@@ -397,7 +416,7 @@ func (r *Registry) dispatchWSTool(ctx context.Context, ag *model.AgentConfig, ct
 		})
 	})
 	if err != nil {
-		_ = r.Store.ClearParkedWait(ctx, ag.ID, meta.ToolCallID, false)
+		r.clearPending(ctx, ag.ID, meta.ToolCallID)
 		return ExecResult{}, err
 	}
 	return ExecResult{
@@ -435,6 +454,8 @@ func (r *Registry) executeAsyncWebhook(ctx context.Context, ag *model.AgentConfi
 
 	timeoutMs := asyncWebhookTimeoutMs(spec)
 	expiresAt := now + timeoutMs
+	ctx, cancel := context.WithDeadline(ctx, time.UnixMilli(expiresAt))
+	defer cancel()
 	cbTok, err := r.Signer.SignToolCallbackToken(ag.TenantID, ag.ID, meta.RunID, meta.ToolCallID, expiresAt+callbackTokenGraceMs)
 	if err != nil {
 		return ExecResult{}, err
@@ -476,12 +497,12 @@ func (r *Registry) executeAsyncWebhook(ctx context.Context, ag *model.AgentConfi
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		_ = r.Store.ClearParkedWait(ctx, ag.ID, meta.ToolCallID, false)
+		r.clearPending(ctx, ag.ID, meta.ToolCallID)
 		return ExecResult{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, spec.URL, bytes.NewReader(raw))
 	if err != nil {
-		_ = r.Store.ClearParkedWait(ctx, ag.ID, meta.ToolCallID, false)
+		r.clearPending(ctx, ag.ID, meta.ToolCallID)
 		return ExecResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -490,7 +511,7 @@ func (r *Registry) executeAsyncWebhook(ctx context.Context, ag *model.AgentConfi
 	}
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
-		_ = r.Store.ClearParkedWait(ctx, ag.ID, meta.ToolCallID, false)
+		r.clearPending(ctx, ag.ID, meta.ToolCallID)
 		return ExecResult{}, err
 	}
 	defer resp.Body.Close()
@@ -498,7 +519,7 @@ func (r *Registry) executeAsyncWebhook(ctx context.Context, ag *model.AgentConfi
 	limit := min(512*1024, r.maxToolOutputBytes())
 	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
-		_ = r.Store.ClearParkedWait(ctx, ag.ID, meta.ToolCallID, false)
+		r.clearPending(ctx, ag.ID, meta.ToolCallID)
 		return ExecResult{}, err
 	}
 	if len(body) > limit {
@@ -515,7 +536,7 @@ func (r *Registry) executeAsyncWebhook(ctx context.Context, ag *model.AgentConfi
 			},
 		}, nil
 	}
-	_ = r.Store.ClearParkedWait(ctx, ag.ID, meta.ToolCallID, false)
+	r.clearPending(ctx, ag.ID, meta.ToolCallID)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return ExecResult{Text: string(body), IsError: true}, fmt.Errorf("Webhook tool '%s' returned HTTP %d: %s", spec.Name, resp.StatusCode, strings.TrimSpace(string(body)))
 	}

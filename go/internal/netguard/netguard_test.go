@@ -151,3 +151,24 @@ func TestSafeHTTPClientDNSRebindPinningAndRedirects(t *testing.T) {
 		}
 	}
 }
+
+func TestCloseIdleConnections(t *testing.T) {
+	var dials atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	defer srv.Close()
+	c := NewSafeHTTPClient(Options{AllowLoopback: true, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		dials.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, network, address)
+	}})
+	for range 2 {
+		resp, err := c.Get(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		c.CloseIdleConnections()
+	}
+	if dials.Load() != 2 {
+		t.Fatal("idle connection retained")
+	}
+}

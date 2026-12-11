@@ -206,6 +206,12 @@ type safeRoundTripper struct {
 	opts Options
 }
 
+func (s *safeRoundTripper) CloseIdleConnections() {
+	if closer, ok := s.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
 func (s *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil {
 		return nil, fmt.Errorf("url_not_allowed: missing request URL")
@@ -225,6 +231,8 @@ func (s *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 func NewSafeHTTPClient(opts Options) *http.Client {
 	eff := opts.withDefaults()
 	tr := &http.Transport{
+		// Match the standard transport for long-lived clients visiting many hosts.
+		MaxIdleConns: 100, IdleConnTimeout: 90 * time.Second,
 		Proxy:           nil, // prevent environment proxy bypass when enforcing egress rules
 		TLSClientConfig: eff.TLSConfig,
 	}

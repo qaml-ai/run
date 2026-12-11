@@ -227,3 +227,14 @@ func TestMCPClientSSRFBlocksResolvedPrivateIPsAndRedirects(t *testing.T) {
 		}
 	}
 }
+
+func TestMismatchedRPCReply(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"id":99,"result":{"value":"wrong"}}`))
+	}))
+	defer srv.Close()
+	_, _, err := New(true, nil).rpc(context.Background(), nil, model.McpServerSpec{URL: srv.URL}, "", "", "", "tools/list", nil)
+	if err == nil || !strings.Contains(err.Error(), "id mismatch") {
+		t.Fatal(err)
+	}
+}

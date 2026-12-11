@@ -260,6 +260,7 @@ func (c *Client) rpc(ctx context.Context, ag *model.AgentConfig, spec model.McpS
 	}
 
 	var rpcResp struct {
+		ID     *int64         `json:"id"`
 		Result map[string]any `json:"result"`
 		Error  *struct {
 			Code    int    `json:"code"`
@@ -268,6 +269,9 @@ func (c *Client) rpc(ctx context.Context, ag *model.AgentConfig, spec model.McpS
 	}
 	if err := json.Unmarshal(raw, &rpcResp); err != nil {
 		return nil, sessionID, fmt.Errorf("invalid MCP JSON-RPC response: %w", err)
+	}
+	if rpcResp.ID != nil && *rpcResp.ID != id {
+		return nil, sessionID, fmt.Errorf("MCP response id mismatch")
 	}
 	if rpcResp.Error != nil {
 		return nil, sessionID, fmt.Errorf("MCP error (%d): %s", rpcResp.Error.Code, rpcResp.Error.Message)
