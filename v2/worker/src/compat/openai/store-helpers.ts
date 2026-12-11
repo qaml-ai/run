@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { invalid, OpenAICompatError } from "./errors.ts";
-import type { Json } from "./mapping.ts";
+import { normalizeMetadata, type Json } from "./mapping.ts";
 
 export function toEpochSec(iso: string): number {
   const ms = Date.parse(iso);
@@ -42,4 +42,44 @@ export function parseOrder(raw: string | undefined): "asc" | "desc" {
   if (raw === undefined || raw === "") return "desc";
   if (raw !== "asc" && raw !== "desc") throw invalid("`order` must be 'asc' or 'desc'.", "order");
   return raw;
+}
+
+const STORE_FIELDS = new Set(["name", "metadata"]);
+
+export function storeMetadata(body: Json) {
+  rejectUnknown(body, STORE_FIELDS);
+  return body.metadata === undefined || body.metadata === null ? body.metadata : normalizeMetadata(body.metadata, "metadata");
+}
+
+export function storePatch(body: Json) {
+  const metadata = storeMetadata(body);
+  return { name: body.name, metadata, replaceMetadata: true, allowClearName: true, maxNameLength: 256 };
+}
+
+export function tokenPageQuery(req: { query(name: string): string | undefined }) {
+  const limit = parseLimit(req.query("limit"));
+  const order = parseOrder(req.query("order"));
+  const rawPage = req.query("page");
+  return { limit, order, afterId: rawPage ? decodeTokenCursor(rawPage) : undefined };
+}
+
+export function tokenPage(rows: readonly { id: string }[], next: unknown, data: Json[]) {
+  const lastId = rows.at(-1)?.id;
+  const hasMore = Boolean(next) && Boolean(lastId);
+  return {
+    object: "list",
+    data,
+    next_page: hasMore && lastId ? encodeTokenCursor(lastId) : null,
+    has_more: hasMore,
+  };
+}
+
+export function storeView(object: "agents.memory_store" | "agents.history_store") {
+  return (s: { id: string; createdAt: string; name?: string | null; metadata: object }): Json => ({
+    id: s.id,
+    object,
+    created_at: toEpochSec(s.createdAt),
+    name: s.name || null,
+    metadata: Object.keys(s.metadata).length > 0 ? s.metadata : null,
+  });
 }

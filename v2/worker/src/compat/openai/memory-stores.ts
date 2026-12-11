@@ -7,17 +7,17 @@
  * - Formats OpenAI wire envelopes (`agents.memory_store`, `agents.memory_note`, `agents.memory_note.metadata`,
  *   `agents.memory_note.deleted`) and TokenPage / CursorPage pagination.
  */
-import { decodeTokenCursor, encodeTokenCursor, parseLimit, parseOrder, rejectUnknown, toEpochSec } from "./store-helpers.ts";
+import { parseLimit, parseOrder, rejectUnknown, toEpochSec, storeMetadata, storePatch, storeView, tokenPage, tokenPageQuery } from "./store-helpers.ts";
 import type { Context, Hono } from "hono";
 import * as core from "../../memory-stores.ts";
 import type { Env } from "../../types.ts";
 import { invalid, OpenAICompatError } from "./errors.ts";
-import { normalizeMetadata, type Json } from "./mapping.ts";
+import type { Json } from "./mapping.ts";
 import type { Ctx } from "./routes.ts";
 
 type C = Context<{ Bindings: Env }>;
 
-const STORE_FIELDS = new Set(["name", "metadata"]);
+const renderStore = storeView("agents.memory_store");
 const NOTE_CREATE_FIELDS = new Set(["path", "content"]);
 const NOTE_UPDATE_FIELDS = new Set(["content", "expected_revision"]);
 const MAX_NOTE_CONTENT_BYTES = core.MAX_MEMORY_BYTES;
@@ -61,16 +61,6 @@ async function wrap<T>(fn: () => Promise<T>): Promise<T> {
   } catch (err) {
     mapError(err);
   }
-}
-
-function renderStore(s: core.CoreMemoryStore): Json {
-  return {
-    id: s.id,
-    object: "agents.memory_store",
-    created_at: toEpochSec(s.createdAt),
-    name: s.name || null,
-    metadata: Object.keys(s.metadata).length > 0 ? s.metadata : null,
-  };
 }
 
 function renderNoteMeta(m: core.CoreMemory): Json {
@@ -117,8 +107,7 @@ export function registerMemoryStoreRoutes(
   // POST /agents/memory_stores
   app.post("/agents/memory_stores", h(async (ctx, c) => {
     const body = await readBody(c);
-    rejectUnknown(body, STORE_FIELDS);
-    const metadata = body.metadata === undefined || body.metadata === null ? {} : normalizeMetadata(body.metadata, "metadata");
+    const metadata = storeMetadata(body) ?? {};
     const store = await wrap(() =>
       core.createMemoryStore(memCtx(ctx), {
         name: body.name,
@@ -132,22 +121,12 @@ export function registerMemoryStoreRoutes(
 
   // GET /agents/memory_stores (TokenPage)
   app.get("/agents/memory_stores", h(async (ctx, c) => {
-    const limit = parseLimit(c.req.query("limit"));
-    const order = parseOrder(c.req.query("order"));
-    const rawPage = c.req.query("page");
-    const afterId = rawPage ? decodeTokenCursor(rawPage) : undefined;
+    const page = tokenPageQuery(c.req);
     const out = await wrap(() =>
-      core.listMemoryStores(memCtx(ctx), { limit, order, afterId, includeArchived: false }),
+      core.listMemoryStores(memCtx(ctx), { ...page, includeArchived: false }),
     );
     const data = out.stores.map(renderStore);
-    const lastId = out.stores[out.stores.length - 1]?.id;
-    const hasMore = Boolean(out.next) && Boolean(lastId);
-    return json({
-      object: "list",
-      data,
-      next_page: hasMore && lastId ? encodeTokenCursor(lastId) : null,
-      has_more: hasMore,
-    });
+    return json(tokenPage(out.stores, out.next, data));
   }));
 
   // GET /agents/memory_stores/:id
@@ -161,21 +140,9 @@ export function registerMemoryStoreRoutes(
   app.post("/agents/memory_stores/:id", h(async (ctx, c) => {
     const id = c.req.param("id") ?? "";
     const body = await readBody(c);
-    rejectUnknown(body, STORE_FIELDS);
-    const metadata =
-      body.metadata === undefined
-        ? undefined
-        : body.metadata === null
-          ? null
-          : normalizeMetadata(body.metadata, "metadata");
+    const patch = storePatch(body);
     const store = await wrap(() =>
-      core.updateMemoryStore(memCtx(ctx), id, {
-        name: body.name,
-        metadata,
-        replaceMetadata: true,
-        allowClearName: true,
-        maxNameLength: 256,
-      }),
+      core.updateMemoryStore(memCtx(ctx), id, patch),
     );
     return json(renderStore(store));
   }));
