@@ -60,7 +60,8 @@ export function recordOAuthTokenIssued(
 
 const MCP_METHODS = new Set([
   "initialize", "notifications/initialized", "ping", "tools/list", "tools/call", "resources/list",
-  "resources/templates/list", "prompts/list", "logging/setLevel", "notifications/cancelled",
+  "resources/templates/list", "resources/read", "prompts/list", "prompts/get", "logging/setLevel",
+  "completion/complete", "notifications/cancelled",
 ]);
 /** Our tool names are lowercase snake case; anything else a client sends is recorded as `other`. */
 const TOOL_NAME = /^[a-z][a-z0-9_]{0,47}$/;

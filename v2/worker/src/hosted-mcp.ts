@@ -1,7 +1,7 @@
 import { tenantKeyAuth } from "./lib/scopes.ts";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { ErrorCode, LATEST_PROTOCOL_VERSION, McpError, SUPPORTED_PROTOCOL_VERSIONS, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getAgentStub } from "./agent/shared.ts";
 import { readAgentView } from "./agent/view.ts";
@@ -128,11 +128,11 @@ function parseMcpCursor(cursor?: string): number {
 }
 
 /** Hosted MCP docs; `{{BASE_URL}}` is the deployment's public origin (`withBaseUrl`). */
-const CAMELRUN_DOCS: Record<string, string> = {
+const CAMELRUN_DOCS = {
   index: `# CamelRun v2 Documentation Index
 
-Available topics (call read_docs with topic):
-- overview: Architecture, endpoints, authentication, and core concepts
+Available topics (call read_docs with topic, or read MCP resource camelrun://docs/<topic>):
+- overview: Quickstart, starter credit ($1 for azure/gpt-6-luna), endpoints, and core concepts
 - mcp: Hosted Tenant MCP (/mcp, /v2/mcp) and Per-Agent MCP (/v2/agents/:idOrKey/mcp)
 - agents: Durable keyed agents, definitions, forking, runs, history, inputs
 - schedules: Cron, interval, and one-shot agent schedules
@@ -152,7 +152,12 @@ Base URL: {{BASE_URL}}
 - REST API: /v2/agents, /v2/definitions, /v2/skills, /v2/repos, /v2/models, /v2/billing
 
 Agents are durable and keyed: the same key always refers to the same agent and its conversation history until deleted.
-Most tools accept either an agent's key or its ID (agt_...).`,
+Most tools accept either an agent's key or its ID (agt_...).
+
+## Quickstart & Starter Credit
+- Check your account defaults and balances with \`whoami\` (\`defaultModel\`, \`starterCreditUsd\`, \`starterCreditModel\`, \`agentCount\`).
+- New signups receive $1 in starter credit (plus $5 in infrastructure credit for BYOK runs). On platform keys, starter credit covers \`azure/gpt-6-luna\` (the default model) with no payment upfront; with your own provider key for any provider, starter credit covers agent time and VM for any model.
+- Create and message your first agent in one call: \`start_agent({ key: "my-first-agent", message: "..." })\` (omit \`model\` to use the account default), or call \`upsert_agent({ key })\` followed by \`send_message({ agent: key, message })\`.`,
 
   mcp: `# CamelRun v2 Hosted MCP
 
@@ -248,14 +253,83 @@ Tools: list_skills, get_skill, upsert_skill, delete_skill.
   - /.well-known/oauth-protected-resource/mcp (resource: /mcp)
   - /.well-known/oauth-protected-resource/v2/mcp (resource: /v2/mcp)
   - /.well-known/oauth-protected-resource/v2/agents/:idOrKey/mcp`,
+} as const satisfies Record<string, string>;
+
+type CamelRunDocTopic = keyof typeof CAMELRUN_DOCS;
+
+const CAMELRUN_DOC_META: Record<CamelRunDocTopic, { title: string; description: string }> = {
+  index: { title: "CamelRun v2 Documentation Index", description: "Topic index for CamelRun v2 docs and MCP resources." },
+  overview: { title: "CamelRun v2 Overview & Quickstart", description: "Architecture, quickstart, $1 azure/gpt-6-luna starter credit, endpoints, and core concepts." },
+  mcp: { title: "CamelRun v2 Hosted MCP", description: "Tenant and per-agent Hosted MCP endpoints, streaming, fan_out, and task control." },
+  agents: { title: "Agents & Definitions", description: "Keyed durable agents, reusable definitions, runs, and human inputs." },
+  schedules: { title: "Agent Schedules", description: "Cron, interval, and one-shot agent schedules." },
+  camelfs: { title: "CamelFS Versioned Repositories", description: "Versioned CamelFS repositories and file tools." },
+  skills: { title: "Tenant Skills", description: "Tenant-scoped reusable markdown skills and attachment." },
+  workflows: { title: "CamelRun Workflows", description: "Asynchronous durable cloud workflows (run_workflow)." },
+  evals: { title: "Evals and Offline A/B Tests", description: "Versioned eval sets, A/B eval runs, and comparisons." },
+  auth: { title: "Authentication & Discovery", description: "API keys, agent tokens, OAuth 2.1, and RFC 9728 metadata." },
 };
 
-const DOC_ALIASES: Record<string, string> = {
-  "": "index", index: "index", "llms.txt": "index", overview: "overview",
+const ALL_DOC_TOPICS = Object.keys(CAMELRUN_DOCS) as CamelRunDocTopic[];
+const PER_AGENT_DOC_TOPICS: readonly CamelRunDocTopic[] = ["index", "overview", "mcp"];
+const MCP_RESOURCE_NOT_FOUND = -32002;
+
+const DOC_ALIASES: Record<string, CamelRunDocTopic> = {
+  "": "index", index: "index", "llms.txt": "index", overview: "overview", quickstart: "overview",
   mcp: "mcp", "guides/mcp-server": "mcp", "reference/cli": "mcp",
   agents: "agents", definitions: "agents", "guides/definitions": "agents", "guides/tools": "agents",
   schedules: "schedules", workflows: "workflows", camelfs: "camelfs", repos: "camelfs", skills: "skills", evals: "evals", auth: "auth",
 };
+
+function resolveCamelRunDocTopic(raw: string): CamelRunDocTopic | undefined {
+  const normalized = raw.trim().toLowerCase().replace(/^\/+/, "").replace(/^docs\//, "").replace(/\.md$/, "");
+  const topic = DOC_ALIASES[normalized];
+  return topic && Object.hasOwn(CAMELRUN_DOCS, topic) ? topic : undefined;
+}
+
+function renderCamelRunDoc(topic: CamelRunDocTopic, publicOrigin: string): string {
+  return withBaseUrl(CAMELRUN_DOCS[topic], publicOrigin);
+}
+
+/** Registers CamelRun doc resources and the `camelrun://docs/{topic}` template from `CAMELRUN_DOCS` with no duplication. */
+function registerMcpDocResources(
+  server: McpServer,
+  publicOrigin: string,
+  topics: readonly CamelRunDocTopic[],
+): void {
+  const allowedTopics = new Set<CamelRunDocTopic>(topics);
+  for (const topic of topics) {
+    const meta = CAMELRUN_DOC_META[topic];
+    server.registerResource(
+      `docs-${topic}`,
+      `camelrun://docs/${topic}`,
+      { title: meta.title, description: meta.description, mimeType: "text/markdown" },
+      async (uri) => ({
+        contents: [{ uri: uri.href, mimeType: "text/markdown", text: renderCamelRunDoc(topic, publicOrigin) }],
+      }),
+    );
+  }
+  server.registerResource(
+    "camelrun-docs",
+    new ResourceTemplate("camelrun://docs/{topic}", {
+      list: undefined,
+      complete: {
+        topic: (value) => topics.filter((t) => t.startsWith(value.trim().toLowerCase())),
+      },
+    }),
+    { title: "CamelRun v2 Docs", description: "Read any CamelRun v2 documentation topic by name or alias.", mimeType: "text/markdown" },
+    async (uri, variables) => {
+      const rawTopic = typeof variables.topic === "string" ? variables.topic : String(variables.topic ?? "");
+      const resolved = resolveCamelRunDocTopic(rawTopic);
+      if (!resolved || !allowedTopics.has(resolved)) {
+        throw new McpError(MCP_RESOURCE_NOT_FOUND, `Resource ${uri.href} not found`, { uri: uri.href });
+      }
+      return {
+        contents: [{ uri: uri.href, mimeType: "text/markdown", text: renderCamelRunDoc(resolved, publicOrigin) }],
+      };
+    },
+  );
+}
 
 interface McpExtra {
   requestId: string | number;
@@ -373,7 +447,7 @@ async function authenticateMcpRequest(
 
   const publicOrigin = publicOriginFor(request, env);
   const resourceOrigin = oauthResourceOriginFor(request, env);
-  const authHeader = request.headers.get("authorization") ?? request.headers.get("Authorization");
+  const authHeader = request.headers.get("authorization");
   const rawBearer = authHeader?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || null;
   const fail = (response: Response) => ({ ok: false as const, response });
   const unauthorized = () => fail(mcpUnauthorized(request, resourceOrigin, agentIdOrKey));
@@ -509,15 +583,53 @@ function recordMcpRefusal(
   });
 }
 
+const MCP_PROTOCOL_VERSION_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isWellFormedMcpProtocolVersion(value: string): boolean {
+  if (!MCP_PROTOCOL_VERSION_DATE_RE.test(value)) return false;
+  const [year, month, day] = value.split("-").map(Number) as [number, number, number];
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  return parsed.getUTCFullYear() === year && parsed.getUTCMonth() === month - 1 && parsed.getUTCDate() === day;
+}
+
+const isNotificationOrResponseOnly = (messages: Array<Record<string, any>>) =>
+  messages.length > 0 && messages.every((m) => m && typeof m === "object" && (m.id === undefined || m.method === undefined));
+
+function normalizeStatelessMcpHeaders(
+  requestHeaders: Headers,
+  opts: { stream: boolean; notificationOnly: boolean },
+): Headers {
+  const headers = new Headers(requestHeaders);
+  headers.delete("content-length");
+  const rawVersion = headers.get("mcp-protocol-version");
+  if (rawVersion !== null) {
+    const trimmed = rawVersion.trim();
+    if (!(SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(trimmed) && isWellFormedMcpProtocolVersion(trimmed)) {
+      headers.set("mcp-protocol-version", LATEST_PROTOCOL_VERSION);
+    }
+  }
+  const accept = headers.get("accept")?.toLowerCase() ?? "";
+  if (
+    !accept.trim() ||
+    accept.includes("*/*") ||
+    opts.notificationOnly ||
+    (opts.stream ? accept.includes("text/event-stream") : accept.includes("application/json"))
+  ) {
+    headers.set("accept", "application/json, text/event-stream");
+  }
+  return headers;
+}
+
 async function handleStatelessTransport(
   request: Request,
   server: McpServer,
   body: string,
   stream: boolean,
+  notificationOnly: boolean,
   extraHeaders: Record<string, string>,
 ): Promise<Response> {
-  const headers = new Headers(request.headers);
-  headers.delete("content-length");
+  const headers = normalizeStatelessMcpHeaders(request.headers, { stream, notificationOnly });
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: !stream });
   await server.connect(transport);
   let streaming = false;
@@ -1015,6 +1127,7 @@ export async function serveHostedTenantMcp(
     server,
     authed.body,
     shouldStream,
+    isNotificationOrResponseOnly(authed.messages),
     hasSensitiveCall ? { "Cache-Control": "no-store" } : {},
   );
   recordMcpAnswer(env, ctx, request, response, {
@@ -1040,8 +1153,75 @@ export function createTenantMcpServer(
 
   const server = new McpServer(
     { name: "camelrun", title: "CamelRun", version: MCP_SERVER_VERSION },
-    { instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}`, publicOrigin) },
+    {
+      capabilities: { resources: {}, prompts: {}, logging: {} },
+      instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}`, publicOrigin),
+    },
   );
+  registerMcpDocResources(server, publicOrigin, ALL_DOC_TOPICS);
+
+  const canReadSkills = auth.kind === "oauth" ? hasScope(auth, ["agents", "mcp"]) : hasScope(auth, "skills:read");
+  if (canReadSkills && typeof env.MEDIA_BUCKET?.list === "function") {
+    const listTenantSkillResources = async () => {
+      try {
+        const skills = await skillStore.listSkills(tenantId);
+        return skills.map((s) => ({
+          uri: `camelrun://skills/${s.slug}`,
+          name: `skill-${s.slug}`,
+          title: s.name || s.slug,
+          description: s.description || `Tenant skill ${s.slug}`,
+          mimeType: "text/markdown",
+        }));
+      } catch {
+        return [];
+      }
+    };
+    server.registerResource(
+      "tenant-skills",
+      new ResourceTemplate("camelrun://skills/{+slug}", {
+        list: async () => ({ resources: await listTenantSkillResources() }),
+        complete: {
+          slug: async (value) => {
+            try {
+              const prefix = value.trim().toLowerCase();
+              const skills = await skillStore.listSkills(tenantId);
+              return skills.map((s) => s.slug).filter((s) => s.startsWith(prefix));
+            } catch {
+              return [];
+            }
+          },
+        },
+      }),
+      { title: "Tenant Skills", description: "Tenant-scoped reusable markdown skills.", mimeType: "text/markdown" },
+      async (uri, variables) => {
+        try {
+          assertTenantScope(auth, auth.kind === "oauth" ? ["agents", "mcp"] : "skills:read");
+          const rawSlug = typeof variables.slug === "string" ? variables.slug : String(variables.slug ?? "");
+          let slug: string;
+          try {
+            slug = decodeURIComponent(rawSlug).trim();
+          } catch {
+            throw new McpError(ErrorCode.InvalidParams, `Invalid skill URI '${uri.href}'`);
+          }
+          const skill = await skillStore.getSkill(tenantId, slug);
+          if (!skill) {
+            throw new McpError(MCP_RESOURCE_NOT_FOUND, `Resource ${uri.href} not found`, { uri: uri.href });
+          }
+          return { contents: [{ uri: uri.href, mimeType: "text/markdown", text: skill.markdown }] };
+        } catch (err) {
+          if (err instanceof McpError) throw err;
+          const apiErr = extractApiError(err);
+          if (apiErr && apiErr.status < 500) {
+            throw new McpError(
+              apiErr.status === 404 ? MCP_RESOURCE_NOT_FOUND : ErrorCode.InvalidParams,
+              apiErr.message,
+            );
+          }
+          throw new McpError(ErrorCode.InternalError, "Unable to read skill resource");
+        }
+      },
+    );
+  }
 
   const readAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
   const addAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
@@ -1196,15 +1376,14 @@ export function createTenantMcpServer(
   register("read_docs", "Read CamelRun docs",
     "Read concise CamelRun v2 API and Hosted MCP documentation. Omit topic for the documentation index.",
     {
-      topic: z.string().optional().describe("Topic name: overview, mcp, agents, workflows, schedules, camelfs, skills, evals, auth (default: index)"),
+      topic: z.string().optional().describe("Topic name: overview, quickstart, mcp, agents, workflows, schedules, camelfs, skills, evals, auth (default: index)"),
       path: z.string().optional().describe("Alias for topic (v1 compatibility, e.g. 'llms.txt' or 'guides/definitions.md')"),
     }, readAnn, async ({ topic, path }) => {
       const raw = (topic ?? path ?? "index").trim().toLowerCase();
-      const resolved = DOC_ALIASES[raw.replace(/^\/+/, "").replace(/^docs\//, "").replace(/\.md$/, "")];
-      return withBaseUrl(
-        resolved && CAMELRUN_DOCS[resolved] ? CAMELRUN_DOCS[resolved]! : `Unknown doc topic '${raw}'.\n\n${CAMELRUN_DOCS.index}`,
-        publicOrigin,
-      );
+      const resolved = resolveCamelRunDocTopic(raw);
+      return resolved
+        ? renderCamelRunDoc(resolved, publicOrigin)
+        : withBaseUrl(`Unknown doc topic '${raw}'.\n\n${CAMELRUN_DOCS.index}`, publicOrigin);
     }, { scope: ["mcp", "agent:read", "docs:read"] });
 
   // ---- Definitions ----
@@ -1733,11 +1912,17 @@ export async function servePerAgentMcp(
   const agentEntry = await getTenantStub(env, runCreds.tenantId).resolveAgent(agentId).catch(() => null);
   const agentName = agentEntry?.key || idOrKey;
 
-  const server = new McpServer({
-    name: "camelrun-agent",
-    title: agentName ? `CamelRun agent (${agentName})` : "CamelRun agent",
-    version: MCP_SERVER_VERSION,
-  });
+  const server = new McpServer(
+    {
+      name: "camelrun-agent",
+      title: agentName ? `CamelRun agent (${agentName})` : "CamelRun agent",
+      version: MCP_SERVER_VERSION,
+    },
+    {
+      capabilities: { resources: {}, prompts: {}, logging: {} },
+    },
+  );
+  registerMcpDocResources(server, publicOrigin, PER_AGENT_DOC_TOPICS);
 
   server.registerTool(
     "message",
@@ -1817,6 +2002,7 @@ export async function servePerAgentMcp(
     server,
     body,
     messages.some((m) => m?.method === "tools/call"),
+    isNotificationOrResponseOnly(messages),
     initialize && sessionId ? { "Mcp-Session-Id": sessionId } : {},
   );
   recordMcpAnswer(env, ctx, request, response, {
