@@ -106,4 +106,28 @@ test("email channel: a Gmail forwarding confirmation reaches the event log, neve
   assert.ok(!log.some(e => e.outcome === "run_started" || e.type === "outbound"), JSON.stringify(log));
   const agents = await json(await request("/v2/agents", "GET", undefined, auth));
   assert.equal(agents.agents.length, 0, JSON.stringify(agents));
+
+  // Inbound emails with >100 References IDs stay below SQLite's bound-parameter limit and still thread by known alias.
+  const sender = "maya@example.com";
+  const threaded = await json(await request("/v2/channels", "POST", { kind: "email", definition: "inbox", access: { allow: [sender] } }, auth), 201);
+  const deliverTo = (raw: string) =>
+    fetch(`${origin}/cdn-cgi/local/email?from=${encodeURIComponent(sender)}&to=${encodeURIComponent(threaded.address)}`, { method: "POST", body: raw });
+  const threadedEvents = async () => (await json(await request(`/v2/channels/${threaded.id}/events?limit=200`, "GET", undefined, auth))).events as any[];
+  const deliverAndCheck = async (messageId: string, extraHeaders: string[] = []) => {
+    const res = await deliverTo([
+      "Authentication-Results: mx.cloudflare.net; spf=pass smtp.mailfrom=maya@example.com; dkim=pass header.d=example.com; dmarc=pass",
+      `From: Maya <${sender}>`, `To: ${threaded.address}`, "Subject: Long thread", `Message-ID: <${messageId}>`,
+      ...extraHeaders, "Content-Type: text/plain; charset=utf-8", "", "Hello", "",
+    ].join("\r\n"));
+    assert.ok(res.status < 500, await res.text());
+  };
+  await deliverAndCheck("root-120@example.com");
+  await waitFor("initial threaded email run_started", async () => (await threadedEvents()).some(e => e.outcome === "run_started"));
+  const refs120 = [...Array.from({ length: 119 }, (_, i) => `<pad-${i}@example.com>`), "<root-120@example.com>"].join(" ");
+  await deliverAndCheck("reply-120@example.com", [`References: ${refs120}`]);
+  const startedRows = await waitFor("120-ref reply run_started", async () => {
+    const rows = (await threadedEvents()).filter(e => e.outcome === "run_started");
+    return rows.length === 2 ? rows : false;
+  });
+  assert.deepEqual(startedRows.map(e => e.conversation), ["root-120@example.com", "root-120@example.com"]);
 });

@@ -5,7 +5,7 @@ import { getAgentStub } from "../agent/shared.ts";
 import { CamelFsClient } from "../camelfs.ts";
 import { openSecret, randomId, vaultKeys } from "../crypto.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { ApiError, extractApiError, type Env, type QueueMessagePayload, type RunFile, type RunRecord } from "../types.ts";
+import { ApiError, extractApiError, type Env, type RunFile, type RunRecord } from "../types.ts";
 import { adapterAgentKey, ensureChannelAgent } from "./agents.ts";
 import { processHttpInbound } from "./http-inbound.ts";
 import {
@@ -24,8 +24,6 @@ import { buildAdapterCtx } from "./ctx.ts";
 import { getAdapter } from "./registry.ts";
 import { cardToMarkdown, splitMarkdown } from "./render.ts";
 import type { ChannelOrigin, ChannelRunEvent, ChannelRuntimeConfig } from "./types.ts";
-
-export { getChannelStub } from "./stub.ts";
 import { approvalVerdict, configChanges, framePrompt, mayAnswer, pairingCodeIn, readInboundFile, replyBody, sharedBeyondOwner, signInUrl, URL_INPUT } from "./channel-do-pure.ts";
 import { conversationMode, headerField, isQuietReply, quoteRuntimeMarkers, mayBecomeQuiet, quietAllowed, spansThreads, triggerMode, triggers } from "./channel-do-pure.ts";
 import { outboxBackoffMs } from "../lib/retry-schedules.ts";
@@ -62,6 +60,9 @@ const RETENTION = [
   ["run_events", "", "at", DEDUPE_MS],
   ["pending_inputs", "state != 'pending'", "created_at", EVENT_LOG_MS],
 ] as const;
+const RETENTION_EXISTS_SQL = RETENTION.map(([table, condition]) =>
+  `EXISTS(SELECT 1 FROM ${table}${condition ? ` WHERE ${condition}` : ""})`,
+).join(" OR ");
 const INBOX_MAX_ATTEMPTS = 6;
 const OUTBOX_MAX_ATTEMPTS = 8;
 const STREAM_MIN_INTERVAL_MS = 1_000;
@@ -667,8 +668,7 @@ export class ChannelDO extends DurableObject<Env> {
       }
     }
     if (candidates.length === 0) {
-      const any = RETENTION.some(([table, condition]) =>
-        sql.exec(`SELECT 1 FROM ${table}${condition ? ` WHERE ${condition}` : ""} LIMIT 1`).toArray().length > 0);
+      const any = sql.exec<{ any: number }>(`SELECT (${RETENTION_EXISTS_SQL}) AS any`).one().any === 1;
       if (any) candidates.push(now + 86_400_000);
     }
     if (candidates.length === 0) {
@@ -734,7 +734,7 @@ export class ChannelDO extends DurableObject<Env> {
         if (permanent || attempts >= INBOX_MAX_ATTEMPTS) {
           sql.exec("UPDATE inbox SET state = 'failed', attempts = ?2 WHERE id = ?1", row.id, attempts);
           this.log("turn", "failed", { eventId: row.event_id, conversation: event.conversation.id, detail: `${code}: ${(error as Error)?.message ?? ""}`, who });
-          await this.notifyFailure(cfg, event, code).catch(() => {});
+          await this.notifyFailure(event, code).catch(() => {});
         } else {
           sql.exec("UPDATE inbox SET attempts = ?2, next_at = ?3 WHERE id = ?1", row.id, attempts, Date.now() + 2_000 * 2 ** attempts);
           this.log("turn", "retry", { eventId: row.event_id, detail: code, who });
@@ -748,7 +748,7 @@ export class ChannelDO extends DurableObject<Env> {
   }
 
   /** A turn that could not start tells the sender so, once: never a silent drop. */
-  private async notifyFailure(cfg: ChannelRuntimeConfig, event: InboundEvent, code: string): Promise<void> {
+  private async notifyFailure(event: InboundEvent, code: string): Promise<void> {
     if (event.kind !== "message" && event.kind !== "command") return;
     // Chatter a trigger mode picked up was never aimed at the agent: no public apology for it.
     if (!event.mentionsBot) return;
@@ -871,10 +871,15 @@ export class ChannelDO extends DurableObject<Env> {
       ["c1d", 86_400_000, cfg.limits.perChannelPerDay],
     ];
     const sql = this.sql();
+    const keys = checks.map(([key]) => key);
+    const byKey = new Map(
+      sql.exec<{ key: string; count: number; window_start: number; notified: number }>(
+        `SELECT key, count, window_start, notified FROM counters WHERE key IN (${keys.map((_, i) => `?${i + 1}`).join(", ")})`,
+        ...keys,
+      ).toArray().map(r => [r.key, r]),
+    );
     for (const [key, windowMs, max] of checks) {
-      const row = sql.exec<{ count: number; window_start: number; notified: number }>(
-        "SELECT count, window_start, notified FROM counters WHERE key = ?1", key,
-      ).toArray()[0];
+      const row = byKey.get(key);
       if (row && now - row.window_start < windowMs && row.count >= max) {
         // Only a notice actually sent uses up the window's one notice.
         if (!mayNotify) return { over: true, notify: false, which: key.split(":")[0] };
@@ -997,18 +1002,18 @@ export class ChannelDO extends DurableObject<Env> {
 
     this.throwIfOff();
     // Seen: a reaction now, before the agent is resolved and the run started. Never awaited.
-    const ackRef = this.startAck(cfg, adapter, event, target);
+    const ackRef = this.startAck(adapter, event, target);
     try {
       const answering = cfg.agent ? await this.boundAgent(cfg, event, target) : await this.conversationAgent(cfg, event, target);
       if (!answering) {
-        if (ackRef) this.reactLater(cfg, adapter, target, ackRef, false);
+        if (ackRef) this.reactLater(adapter, target, ackRef, false);
         return;
       }
       const { key: agentKey, id: agentId } = answering;
       // Unaddressed chatter in a thread new to the agent (`all` mode) while it waits on a question elsewhere: the same
       // rule as above, known only once the agent is.
       if (!event.mentionsBot && this.sql().exec("SELECT 1 FROM pending_inputs WHERE agent_id = ?1 AND state = 'pending' LIMIT 1", agentId).toArray().length > 0) {
-        if (ackRef) this.reactLater(cfg, adapter, target, ackRef, false);
+        if (ackRef) this.reactLater(adapter, target, ackRef, false);
         this.log("inbound", "dropped", { eventId: event.id, detail: "awaiting_input", who });
         return;
       }
@@ -1058,14 +1063,14 @@ export class ChannelDO extends DurableObject<Env> {
         quietAllowed(trigger) && !event.mentionsBot ? 1 : 0,
       ).rowsWritten > 0;
       // A retried inbox row whose turn exists already: the reaction stays only while that turn still owns it.
-      if (!inserted && ackRef && this.readTurn(run.id)?.ack_ref !== ackRef) this.reactLater(cfg, adapter, target, ackRef, false);
+      if (!inserted && ackRef && this.readTurn(run.id)?.ack_ref !== ackRef) this.reactLater(adapter, target, ackRef, false);
       this.log("turn", "run_started", { eventId: event.id, conversation: target.conversation, detail: `${run.id}:${run.status}`, who });
       // Registered after the turn row, so whichever event arrives first finds it; a run already settled is delivered now.
       await agentStub.watchRunForChannel(run.id, { channelId: cfg.id, tenantId: cfg.tenantId });
       await this.typingNow(cfg, run.id);
     } catch (error) {
       // No turn to clear it later (or a retry re-adds it): the reaction comes off with the failure notice.
-      if (ackRef) this.reactLater(cfg, adapter, target, ackRef, false);
+      if (ackRef) this.reactLater(adapter, target, ackRef, false);
       throw error;
     }
   }
@@ -1329,7 +1334,7 @@ export class ChannelDO extends DurableObject<Env> {
     }
     const adapter = getAdapter(cfg.adapter!);
     // Whatever happened, the agent has answered: the receipt reaction is done.
-    this.clearAck(cfg, adapter, turn);
+    this.clearAck(adapter, turn);
     if (message.type === "input_required" && message.input) {
       const input = message.input;
       const prompt = input.prompt ?? {};
@@ -1396,7 +1401,7 @@ export class ChannelDO extends DurableObject<Env> {
         if (turn.stream_ref && turn.stream_mode === "native") {
           this.enqueue(turn.target_key, message.runId, { op: "stream_end", ref: turn.stream_ref, text: "", streamLen: turn.stream_len });
         }
-        await this.clearStatus(cfg, adapter, turn);
+        await this.clearStatus(adapter, turn);
       } else {
         this.enqueue(turn.target_key, message.runId, { op: "send", part: { type: "text", markdown: `Sorry, the agent couldn't finish this (${code}).` } });
       }
@@ -1535,7 +1540,7 @@ export class ChannelDO extends DurableObject<Env> {
         this.enqueue(turn.target_key, turn.run_id, { op: "stream_end", ref: turn.stream_ref, text: "", streamLen: turn.stream_len });
       }
       // Nothing is posted, so nothing replaces the status line: clear it.
-      await this.clearStatus(cfg, adapter, turn);
+      await this.clearStatus(adapter, turn);
       this.log("turn", quiet ? "quiet_reply" : "empty_reply", { detail: turn.run_id });
       return;
     }
@@ -1551,7 +1556,7 @@ export class ChannelDO extends DurableObject<Env> {
   }
 
   /** A turn that ends without a reply: take its status line down (`typing(…, "")`; a typing indicator ends by itself). */
-  private async clearStatus(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, turn: TurnRow): Promise<void> {
+  private async clearStatus(adapter: ChannelAdapter, turn: TurnRow): Promise<void> {
     if (!adapter.typing || !adapter.manifest.capabilities.typing || turn.stream_ref || this.turnedOff()) return;
     const thread = this.readThread(turn.target_key);
     if (!thread) return;
@@ -1617,7 +1622,7 @@ export class ChannelDO extends DurableObject<Env> {
           );
           this.log("stream", "started", { detail: startedMode });
           // The reply has started: the receipt reaction has done its job.
-          this.clearAck(cfg, adapter, turn);
+          this.clearAck(adapter, turn);
         } else {
           this.sql().exec("UPDATE turns SET stream_len = ?2, last_edit_at = ?3, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, text.length, now);
         }
@@ -1661,25 +1666,25 @@ export class ChannelDO extends DurableObject<Env> {
   // ---- Receipt reaction and Stop control ----
 
   /** Puts the receipt reaction on the message that starts a run, without waiting for it. Returns the message ref. */
-  private startAck(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent, target: Target): string | null {
+  private startAck(adapter: ChannelAdapter, event: InboundEvent, target: Target): string | null {
     if (!adapter.react || !event.messageRef || this.kvGet("reactions_off")) return null;
-    this.reactLater(cfg, adapter, target, event.messageRef, true);
+    this.reactLater(adapter, target, event.messageRef, true);
     return event.messageRef;
   }
 
   /** Takes the receipt reaction off once, when the reply starts or the run ends. */
-  private clearAck(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, turn: TurnRow): void {
+  private clearAck(adapter: ChannelAdapter, turn: TurnRow): void {
     if (!turn.ack_ref) return;
     this.sql().exec("UPDATE turns SET ack_ref = NULL WHERE run_id = ?1", turn.run_id);
     const thread = this.readThread(turn.target_key);
-    if (thread) this.reactLater(cfg, adapter, this.threadTarget(thread), turn.ack_ref, false);
+    if (thread) this.reactLater(adapter, this.threadTarget(thread), turn.ack_ref, false);
     turn.ack_ref = null;
   }
 
   /** Reactions in flight, by message: a removal waits for its add so the two never cross. */
   private reactions = new Map<string, Promise<void>>();
 
-  private reactLater(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, target: Target, messageRef: string, on: boolean): void {
+  private reactLater(adapter: ChannelAdapter, target: Target, messageRef: string, on: boolean): void {
     const before = this.reactions.get(messageRef) ?? Promise.resolve();
     const next = before.then(async () => {
       if (this.kvGet("reactions_off")) return;
@@ -1799,10 +1804,17 @@ export class ChannelDO extends DurableObject<Env> {
   /** Milliseconds until every bucket has a token (0: spent now when `spend`). */
   private bucketWait(adapter: ChannelAdapter, target: Target, now: number, spend: boolean): number {
     const sql = this.sql();
-    const states = this.bucketKeys(adapter, target).map(bucket => {
-      const row = sql.exec<{ tokens: number; updated_at: number; blocked_until: number }>(
-        "SELECT tokens, updated_at, blocked_until FROM buckets WHERE key = ?1", bucket.key,
-      ).toArray()[0];
+    const buckets = this.bucketKeys(adapter, target);
+    const byKey = buckets.length === 0
+      ? new Map<string, { tokens: number; updated_at: number; blocked_until: number }>()
+      : new Map(
+          sql.exec<{ key: string; tokens: number; updated_at: number; blocked_until: number }>(
+            `SELECT key, tokens, updated_at, blocked_until FROM buckets WHERE key IN (${buckets.map((_, i) => `?${i + 1}`).join(", ")})`,
+            ...buckets.map(b => b.key),
+          ).toArray().map(r => [r.key, r]),
+        );
+    const states = buckets.map(bucket => {
+      const row = byKey.get(bucket.key);
       const tokens = row ? Math.min(bucket.burst, row.tokens + ((now - row.updated_at) / 1000) * bucket.perSecond) : bucket.burst;
       const blocked = row?.blocked_until ?? 0;
       const wait = blocked > now ? blocked - now : tokens >= 1 ? 0 : Math.ceil(((1 - tokens) / bucket.perSecond) * 1000);
@@ -2227,18 +2239,20 @@ export class ChannelDO extends DurableObject<Env> {
     const pairing = pairingRaw ? JSON.parse(pairingRaw) as { expiresAt: number } | null : null;
     const ownerName = cfg?.access.owner ? this.kvGet("ownerName") : null;
     const since = Date.now() - EVENT_LOG_MS;
-    const count = (state: string) => sql.exec<{ n: number }>(
-      "SELECT count(*) AS n FROM outbox WHERE state = ?1 AND created_at >= ?2", state, since,
-    ).one().n;
+    const counts = sql.exec<{ conversations: number; uncertain: number; failed: number; pending: number }>(
+      `SELECT
+         (SELECT count(*) FROM threads) AS conversations,
+         (SELECT count(*) FROM outbox WHERE state = 'uncertain' AND created_at >= ?1) AS uncertain,
+         (SELECT count(*) FROM outbox WHERE state = 'failed' AND created_at >= ?1) AS failed,
+         (SELECT count(*) FROM outbox WHERE state = 'pending') AS pending`,
+      since,
+    ).one();
     return {
       owner: cfg?.access.owner ?? null,
       ...(ownerName !== null ? { ownerName } : {}),
       paired: Boolean(cfg?.access.owner),
       pairing: pairing && pairing.expiresAt > Date.now() ? { expiresAt: pairing.expiresAt } : null,
-      conversations: sql.exec<{ n: number }>("SELECT count(*) AS n FROM threads").one().n,
-      uncertain: count("uncertain"),
-      failed: count("failed"),
-      pending: sql.exec<{ n: number }>("SELECT count(*) AS n FROM outbox WHERE state = 'pending'").one().n,
+      ...counts,
     };
   }
 

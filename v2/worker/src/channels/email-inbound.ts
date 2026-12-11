@@ -1,4 +1,5 @@
 import { bytesToHex } from "../crypto.ts";
+import { channelEmailDomains } from "../channels.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../tenant/shared.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type Env } from "../types.ts";
@@ -19,10 +20,6 @@ import { getChannelStub } from "./stub.ts";
 
 /** Email Routing's own limit. */
 const MAX_RAW_BYTES = 25 * 1024 * 1024;
-
-function domains(env: Env): string[] {
-  return (env.CHANNEL_EMAIL_DOMAIN ?? "").split(",").map(value => value.trim().toLowerCase()).filter(Boolean);
-}
 
 async function readRaw(stream: ReadableStream<Uint8Array>, limit: number): Promise<Uint8Array | null> {
   const reader = stream.getReader();
@@ -51,7 +48,7 @@ export async function receiveChannelEmail(message: ForwardableEmailMessage, env:
   const log = (fields: Record<string, unknown>) => console.log(JSON.stringify({ type: "channel_email_inbound", ...fields }));
   const to = message.to.trim().toLowerCase();
   const domain = to.slice(to.lastIndexOf("@") + 1);
-  if (!domains(env).includes(domain)) {
+  if (!channelEmailDomains(env).includes(domain)) {
     log({ rejected: "unknown_domain" });
     message.setReject("This address does not receive mail");
     return;
