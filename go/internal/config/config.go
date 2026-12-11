@@ -80,6 +80,8 @@ type Config struct {
 	ContainerSharedWorkspace     bool   // required true when CAMELRUN_CONTAINER_HOST is non-unix
 	ContainerPullPolicy          string // "if-not-present" (default) | "always" | "never"
 	WorkflowSleepParkThresholdMs int64
+	CodemodeMaxMemoryMB          int
+	CodemodeTimeoutMs            int64
 	BuilderCutoverTenantID       string
 	WorkerEnabled                bool
 	WorkerID                     string
@@ -195,6 +197,8 @@ func LoadFromEnv() Config {
 		ContainerSharedWorkspace:     parseEnvBool("CAMELRUN_CONTAINER_SHARED_WORKSPACE", false, &parseErrs),
 		ContainerPullPolicy:          strings.ToLower(envStr("CAMELRUN_CONTAINER_PULL_POLICY", "if-not-present")),
 		WorkflowSleepParkThresholdMs: int64(parseEnvInt("CAMELRUN_WF_SLEEP_PARK_MS", 2000, &parseErrs)),
+		CodemodeMaxMemoryMB:          parseEnvInt("CAMELRUN_CODEMODE_MAX_MEMORY_MB", 32, &parseErrs),
+		CodemodeTimeoutMs:            int64(parseEnvInt("CAMELRUN_CODEMODE_TIMEOUT_MS", 30000, &parseErrs)),
 		BuilderCutoverTenantID:       os.Getenv("BUILDER_CUTOVER_CREDIT_TENANT_ID"),
 		WorkerEnabled:                parseEnvBool("CAMELRUN_WORKER_ENABLED", true, &parseErrs),
 		WorkerID:                     os.Getenv("CAMELRUN_WORKER_ID"),
@@ -312,6 +316,12 @@ func (c Config) Validate() error {
 	}
 	if math.IsNaN(c.AutoCompactRatio) || math.IsInf(c.AutoCompactRatio, 0) || c.AutoCompactRatio < 0 || c.AutoCompactRatio > 1 {
 		return fmt.Errorf("CAMELRUN_AUTO_COMPACT_RATIO (%v) must be in (0, 1]", c.AutoCompactRatio)
+	}
+	if c.CodemodeMaxMemoryMB < 0 || (c.CodemodeMaxMemoryMB > 0 && (c.CodemodeMaxMemoryMB < 4 || c.CodemodeMaxMemoryMB > 2048)) {
+		return fmt.Errorf("CAMELRUN_CODEMODE_MAX_MEMORY_MB (%d) must be in [4, 2048]", c.CodemodeMaxMemoryMB)
+	}
+	if c.CodemodeTimeoutMs < 0 || (c.CodemodeTimeoutMs > 0 && (c.CodemodeTimeoutMs < 10 || c.CodemodeTimeoutMs > 600000)) {
+		return fmt.Errorf("CAMELRUN_CODEMODE_TIMEOUT_MS (%d) must be in [10, 600000]", c.CodemodeTimeoutMs)
 	}
 	return nil
 }
