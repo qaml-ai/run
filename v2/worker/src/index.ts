@@ -186,6 +186,7 @@ import type { ConsoleAccountInput } from "./tenant/accounts.ts";
 import { inviteErrorPath, isTeamInviteError } from "../../shared/team-invites.ts";
 import { consoleKeyCurrent } from "./console-key.ts";
 import { acceptPendingInviteOnVerified, acceptTeamInvite, assertSessionCurrent, consoleInviteStatus, consoleTeamSession, invitedSignup, listConsoleTeams, memberSession, teamInviteToken } from "./console-teams.ts";
+import { createTeamInvitesFor } from "./team-service.ts";
 import { teamRpc, teamsEnabled } from "./teams.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
@@ -2299,6 +2300,18 @@ app.post("/v2/admin/console/teams", adminRoute(async c => {
 app.post("/v2/admin/console/invite-status", adminRoute(async c => {
   if (!teamsEnabled(c.env)) return c.notFound();
   return c.json(await consoleInviteStatus(c.env, await readOptionalJson(c)));
+}));
+
+// Invite people to any tenant's team (operator tenants may have no console members). The same path as
+// POST /v2/team/invites, as a trusted platform admin: invites only, accepted by the invitee's verified email.
+app.post("/v2/admin/tenants/:tenantId/team/invites", adminRoute(async c => {
+  if (!teamsEnabled(c.env)) return c.notFound();
+  const tenantId = param(c, "tenantId");
+  if (isScanLoginTenantId(tenantId)) throw new ApiError(403, "forbidden", "Scan accounts have no team");
+  if (!(await getTenantStub(c.env, tenantId).getProfile())) throw new ApiError(404, "tenant_not_found", "Tenant not found");
+  const body = await readOptionalJson(c);
+  const auth = { kind: "admin" as const, tenantId, scopes: ["*"] };
+  return c.json(await createTeamInvitesFor(c.env, auth, { emails: body.emails, role: body.role }), 200, { "Cache-Control": "no-store" });
 }));
 
 app.post("/v2/admin/console/invite-accept", adminRoute(async c => {
