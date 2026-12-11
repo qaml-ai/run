@@ -611,6 +611,12 @@ func (s *Store) CancelRun(ctx context.Context, agentID, runID string, now int64)
 	for _, pid := range clearParkIDs {
 		_ = s.ClearParkedWait(ctx, agentID, pid, false)
 	}
+	for _, r := range cancelledRuns {
+		if ref, _ := s.PopChildRunWaiter(ctx, r.ID); ref != nil {
+			sig := model.ParkedSignalPayload{OK: false, Error: "Child run cancelled", At: now}
+			_, _, _ = s.DeliverParkedSignal(ctx, ref.ParentAgentID, ref.WaitID, ref.ParentTenantID, ref.ParentRunID, sig, now)
+		}
+	}
 	if targetRun != nil {
 		return targetRun, nil
 	}
@@ -685,6 +691,12 @@ func (s *Store) AbortRuns(ctx context.Context, agentID string, keepQueued, super
 	for _, pid := range clearParkIDs {
 		_ = s.ClearParkedWait(ctx, agentID, pid, false)
 	}
+	for _, d := range cancelledDocs {
+		if ref, _ := s.PopChildRunWaiter(ctx, d.ID); ref != nil {
+			sig := model.ParkedSignalPayload{OK: false, Error: "Child run aborted", At: now}
+			_, _, _ = s.DeliverParkedSignal(ctx, ref.ParentAgentID, ref.WaitID, ref.ParentTenantID, ref.ParentRunID, sig, now)
+		}
+	}
 	return cancelled, nil
 }
 
@@ -699,6 +711,42 @@ func (s *Store) ListPendingInputRuns(ctx context.Context, agentID string) ([]mod
 	out := make([]model.RunRecord, 0, len(h.InputRuns))
 	for _, id := range h.InputRuns {
 		out = append(out, id.toModel())
+	}
+	if waits, wErr := s.ListParkedWaits(ctx, agentID); wErr == nil {
+		for _, w := range waits {
+			if w.State != "parked" || w.InputID == "" {
+				continue
+			}
+			var detail struct {
+				Prompt  map[string]any `json:"prompt"`
+				McpTask struct {
+					Status string         `json:"status"`
+					Prompt map[string]any `json:"prompt"`
+				} `json:"mcpTask"`
+			}
+			_ = json.Unmarshal(w.Detail, &detail)
+			prompt := detail.Prompt
+			if w.Kind == "mcp_task" {
+				if detail.McpTask.Status != "input_required" {
+					continue
+				}
+				prompt = detail.McpTask.Prompt
+			}
+			out = append(out, model.RunRecord{
+				ID:      w.RunID,
+				AgentID: agentID,
+				Status:  model.RunStatusInputRequired,
+				Inputs: []model.PendingInputView{{
+					ID:         w.InputID,
+					RunID:      w.RunID,
+					ToolCallID: w.ToolCallID,
+					Kind:       "question",
+					Prompt:     prompt,
+					Status:     "pending",
+					ExpiresAt:  w.ExpiresAt,
+				}},
+			})
+		}
 	}
 	return out, nil
 }

@@ -116,19 +116,34 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 	segStartedAt := nowMs()
 
 	if run.Status == model.RunStatusRunning {
-		strikes, err := e.Store.BumpAgentCrashStrikesFenced(runCtx, lease, crashStrikeWindowMs, nowMs())
-		if err != nil {
-			return err
+		if run.ActiveParkID != nil && *run.ActiveParkID != "" {
+			resumed, pErr := e.resumeFromParkedWait(runCtx, lease, ag, run, &accUsage)
+			if pErr != nil {
+				return pErr
+			}
+			if !resumed {
+				return nil
+			}
+			segStartedAt = nowMs()
+			run, err = e.Store.GetRun(runCtx, agentID, runID)
+			if err != nil {
+				return err
+			}
+		} else {
+			strikes, err := e.Store.BumpAgentCrashStrikesFenced(runCtx, lease, crashStrikeWindowMs, nowMs())
+			if err != nil {
+				return err
+			}
+			if strikes >= 3 {
+				return e.failRunTerminal(runCtx, lease, ag, run, &accUsage, segStartedAt, "recovery_crash_loop",
+					"Agent aborted after 3 consecutive crashes during run recovery", "", false)
+			}
+			if err := e.recoverInflightSteps(runCtx, lease, ag, runID); err != nil {
+				return err
+			}
+			ev, _ := e.Store.AppendEvent(runCtx, ag.ID, &runID, "run_resumed", map[string]any{"runId": runID, "strikes": strikes}, nowMs())
+			e.publishEvent(ag.ID, ev)
 		}
-		if strikes >= 3 {
-			return e.failRunTerminal(runCtx, lease, ag, run, &accUsage, segStartedAt, "recovery_crash_loop",
-				"Agent aborted after 3 consecutive crashes during run recovery", "", false)
-		}
-		if err := e.recoverInflightSteps(runCtx, lease, ag, runID); err != nil {
-			return err
-		}
-		ev, _ := e.Store.AppendEvent(runCtx, ag.ID, &runID, "run_resumed", map[string]any{"runId": runID, "strikes": strikes}, nowMs())
-		e.publishEvent(ag.ID, ev)
 	}
 
 	if run.Status == model.RunStatusQueued {
@@ -198,7 +213,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 			}
 		}
 		for _, toolStep := range pendingTools {
-			parked, err := e.executeToolStep(runCtx, lease, ag, latestRun, &accUsage, toolStep)
+			parked, err := e.executeToolStep(runCtx, lease, ag, latestRun, &accUsage, &segStartedAt, toolStep)
 			if err != nil {
 				return err
 			}
@@ -428,6 +443,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 		if settle != nil {
 			e.settleInlineBestEffort(settle)
 		}
+		e.notifyChildWaiter(ag, runID, string(model.RunStatusCompleted), resp.Text, "")
 		return nil
 	}
 }
@@ -488,13 +504,203 @@ func (e *Engine) recoverInflightSteps(ctx context.Context, lease model.AgentLeas
 	return nil
 }
 
-func (e *Engine) executeToolStep(ctx context.Context, lease model.AgentLease, ag *model.AgentConfig, run *model.RunRecord, accUsage *model.RunUsage, st model.RunStep) (parked bool, err error) {
+func (e *Engine) resumeFromParkedWait(ctx context.Context, lease model.AgentLease, ag *model.AgentConfig, run *model.RunRecord, accUsage *model.RunUsage) (bool, error) {
+	waitID := *run.ActiveParkID
+	wait, err := e.Store.GetParkedWait(ctx, ag.ID, waitID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			_ = e.Store.ClearRunParkFenced(ctx, lease, run.ID)
+			return true, nil
+		}
+		return false, err
+	}
+	if wait.State == "parked" || wait.State == "pending" {
+		return false, nil
+	}
+
+	// Re-acquire tenant concurrency slot before resuming execution.
+	if sErr := e.Store.AcquireSlot(ctx, ag.TenantID, run.ID, ag.ID, 10*time.Minute, nowMs()); sErr != nil {
+		var ae *apierr.Error
+		if errors.As(sErr, &ae) && (ae.Code == "insufficient_credits" || ae.Code == "monthly_cap_exceeded") {
+			_ = e.failRunTerminal(ctx, lease, ag, run, accUsage, nowMs(), ae.Code, ae.Message, "", false)
+			return false, nil
+		}
+		// Concurrency busy: leave park answered and retry on next poll.
+		return false, nil
+	}
+
+	resText, isErr, errText := formatWaitSignalOutcome(wait)
+	stepID := wait.StepID
+	toolCallID := wait.ToolCallID
+	toolName := wait.ToolName
+	if stepID == "" {
+		steps, _ := e.Store.ListRunSteps(ctx, run.ID)
+		for _, st := range steps {
+			if st.ToolCallID == toolCallID {
+				stepID = st.ID
+				if toolName == "" {
+					toolName = st.ToolName
+				}
+				break
+			}
+		}
+	}
+
+	stepStatus := "completed"
+	if isErr {
+		stepStatus = "failed"
+	}
+	if _, err := e.Store.CommitToolResultFenced(ctx, lease, store.CommitToolResultParams{
+		RunID:       run.ID,
+		StepID:      stepID,
+		StepStatus:  stepStatus,
+		ToolCallID:  toolCallID,
+		ToolName:    toolName,
+		ResultText:  resText,
+		IsError:     isErr,
+		ErrorText:   errText,
+		ToolSummary: model.ToolCallSummary{ID: toolCallID, Name: toolName, OK: !isErr},
+		Now:         nowMs(),
+	}); err != nil {
+		return false, err
+	}
+	if err := e.Store.ClearRunParkFenced(ctx, lease, run.ID); err != nil {
+		return false, err
+	}
+	finEv, _ := e.Store.AppendEvent(ctx, ag.ID, &run.ID, "tool_call_finished", map[string]any{
+		"runId":      run.ID,
+		"toolCallId": toolCallID,
+		"toolName":   toolName,
+		"ok":         !isErr,
+		"resumed":    true,
+	}, nowMs())
+	e.publishEvent(ag.ID, finEv)
+	_ = e.Store.ClearParkedWait(ctx, ag.ID, waitID, true)
+	return true, nil
+}
+
+func formatWaitSignalOutcome(wait *model.ParkedWait) (resText string, isErr bool, errText string) {
+	if wait.State == "expired" {
+		msg := fmt.Sprintf("Timed out waiting for %s (%s)", wait.ToolName, wait.ToolCallID)
+		return msg, true, "tool_timeout"
+	}
+	if wait.State == "cancelled" {
+		msg := fmt.Sprintf("Cancelled %s (%s)", wait.ToolName, wait.ToolCallID)
+		return msg, true, "cancelled"
+	}
+	if wait.Signal == nil {
+		return "null", false, ""
+	}
+	if !wait.Signal.OK {
+		msg := wait.Signal.Error
+		if msg == "" {
+			msg = "Tool failed"
+		}
+		return msg, true, msg
+	}
+	if len(wait.Signal.Result) == 0 {
+		return "null", false, ""
+	}
+	// If scalar JSON string, unwrap cleanly or preserve JSON representation matching TS.
+	var strVal string
+	if json.Unmarshal(wait.Signal.Result, &strVal) == nil && !strings.HasPrefix(strings.TrimSpace(string(wait.Signal.Result)), "{") && !strings.HasPrefix(strings.TrimSpace(string(wait.Signal.Result)), "[") {
+		return strVal, false, ""
+	}
+	return string(wait.Signal.Result), false, ""
+}
+
+func formatInputAnswerOutcome(ans any) (resText string, isErr bool, errText string) {
+	m, ok := ans.(map[string]any)
+	if !ok {
+		b, _ := json.Marshal(ans)
+		return string(b), false, ""
+	}
+	payload := m["answer"]
+	if payload == nil && m["message"] != nil && m["message"] != "" {
+		payload = m["message"]
+	}
+	if pm, isMap := payload.(map[string]any); isMap {
+		if ie, _ := pm["is_error"].(bool); ie {
+			if errStr, ok := pm["error"].(string); ok && errStr != "" {
+				return errStr, true, errStr
+			}
+			if content, ok := pm["content"]; ok {
+				b, _ := json.Marshal(content)
+				return string(b), true, string(b)
+			}
+			return "Client tool error", true, "client_tool_error"
+		}
+	}
+	if s, ok := payload.(string); ok {
+		return s, false, ""
+	}
+	b, _ := json.Marshal(payload)
+	return string(b), false, ""
+}
+
+func (e *Engine) executeToolStep(ctx context.Context, lease model.AgentLease, ag *model.AgentConfig, run *model.RunRecord, accUsage *model.RunUsage, segStartedAt *int64, st model.RunStep) (parked bool, err error) {
 	var argsMap map[string]any
 	if len(st.ArgsJSON) > 0 {
 		_ = json.Unmarshal(st.ArgsJSON, &argsMap)
 	}
 	if argsMap == nil {
 		argsMap = map[string]any{}
+	}
+
+	var matched *model.PendingInputView
+	for i := range run.Inputs {
+		if run.Inputs[i].ToolCallID == st.ToolCallID {
+			matched = &run.Inputs[i]
+			break
+		}
+	}
+
+	// If ask_human or client:true input has already been resolved, commit its answer directly without re-executing!
+	if matched != nil && (st.ToolName == "ask_human" || matched.Prompt["clientTool"] == true) {
+		var resText, errText string
+		var isErr bool
+		stepStatus := "completed"
+		switch matched.Status {
+		case "denied":
+			isErr = true
+			stepStatus = "failed"
+			resText = "Tool declined by caller"
+			errText = "client_tool_declined"
+		case "expired":
+			isErr = true
+			stepStatus = "failed"
+			resText = "Timed out waiting for input"
+			errText = "input_expired"
+		case "answered":
+			resText, isErr, errText = formatInputAnswerOutcome(matched.Answer)
+			if isErr {
+				stepStatus = "failed"
+			}
+		default:
+			return true, nil
+		}
+		if _, cErr := e.Store.CommitToolResultFenced(ctx, lease, store.CommitToolResultParams{
+			RunID:       run.ID,
+			StepID:      st.ID,
+			StepStatus:  stepStatus,
+			ToolCallID:  st.ToolCallID,
+			ToolName:    st.ToolName,
+			ResultText:  resText,
+			IsError:     isErr,
+			ErrorText:   errText,
+			ToolSummary: model.ToolCallSummary{ID: st.ToolCallID, Name: st.ToolName, OK: !isErr},
+			Now:         nowMs(),
+		}); cErr != nil {
+			return false, cErr
+		}
+		finEv, _ := e.Store.AppendEvent(ctx, ag.ID, &run.ID, "tool_call_finished", map[string]any{
+			"runId":      run.ID,
+			"toolCallId": st.ToolCallID,
+			"toolName":   st.ToolName,
+			"ok":         !isErr,
+		}, nowMs())
+		e.publishEvent(ag.ID, finEv)
+		return false, nil
 	}
 
 	// Check approval requirement before executing tool.
@@ -506,14 +712,9 @@ func (e *Engine) executeToolStep(ctx context.Context, lease model.AgentLease, ag
 		}
 	}
 	if needsApproval {
-		var matched *model.PendingInputView
-		for i := range run.Inputs {
-			if run.Inputs[i].ToolCallID == st.ToolCallID {
-				matched = &run.Inputs[i]
-				break
-			}
-		}
 		if matched == nil {
+			accUsage.AgentMs += max(0, nowMs()-*segStartedAt)
+			*segStartedAt = nowMs()
 			ev, pErr := e.Store.ParkRunForInputFenced(ctx, lease, store.ParkRunForInputParams{
 				RunID:      run.ID,
 				InputID:    crypto.RandomID("inp", 8),
@@ -564,16 +765,112 @@ func (e *Engine) executeToolStep(ctx context.Context, lease model.AgentLease, ag
 	}, nowMs())
 	e.publishEvent(ag.ID, startEv)
 
-	resText, execErr := e.Tools.Execute(ctx, ag, st.ToolName, ExecutionMeta{
+	execRes, execErr := e.Tools.ExecuteRich(ctx, ag, st.ToolName, ExecutionMeta{
 		TenantID:   ag.TenantID,
 		AgentID:    ag.ID,
 		RunID:      run.ID,
+		StepID:     st.ID,
 		ToolCallID: st.ToolCallID,
+		Actor:      run.Actor,
 	}, argsMap)
+	if execRes.VmMs > 0 {
+		accUsage.VmMs += execRes.VmMs
+	}
+
+	if execErr == nil && execRes.Park != nil {
+		// Pause active billing clock BEFORE parking!
+		accUsage.AgentMs += max(0, nowMs()-*segStartedAt)
+		*segStartedAt = nowMs()
+
+		if execRes.Park.Kind == "human_input" {
+			// Reset step to "pending" before parking so input resume executes the answer-commit path.
+			st.Status = "pending"
+			st.UpdatedAt = nowMs()
+			if err := e.Store.UpdateRunStepFenced(ctx, lease, st); err != nil {
+				return false, err
+			}
+			ev, pErr := e.Store.ParkRunForInputFenced(ctx, lease, store.ParkRunForInputParams{
+				RunID:      run.ID,
+				InputID:    crypto.RandomID("inp", 8),
+				ToolCallID: st.ToolCallID,
+				Kind:       execRes.Park.InputKind,
+				Prompt:     execRes.Park.InputPrompt,
+				ExpiresAt:  execRes.Park.ExpiresAt,
+				Usage:      *accUsage,
+				Now:        nowMs(),
+			})
+			if pErr != nil {
+				return false, pErr
+			}
+			if ev != nil {
+				e.publishEvent(ag.ID, *ev)
+			}
+			return true, nil
+		}
+
+		already, pEv, pErr := e.Store.ParkRunForWaitFenced(ctx, lease, store.ParkRunForWaitParams{
+			RunID:       run.ID,
+			WaitID:      execRes.Park.WaitID,
+			Kind:        execRes.Park.Kind,
+			StepID:      st.ID,
+			ToolCallID:  st.ToolCallID,
+			ToolName:    st.ToolName,
+			ExpiresAt:   execRes.Park.ExpiresAt,
+			NextPollAt:  execRes.Park.NextPollAt,
+			PollJobKind: execRes.Park.PollJobKind,
+			Usage:       *accUsage,
+			Now:         nowMs(),
+		})
+		if pErr != nil {
+			return false, pErr
+		}
+		if already != nil {
+			// Early signal arrived before we parked: consume synchronously and continue!
+			tmpWait := &model.ParkedWait{
+				Kind:       execRes.Park.Kind,
+				State:      "answered",
+				ToolCallID: st.ToolCallID,
+				ToolName:   st.ToolName,
+				Signal:     already,
+			}
+			resText, isErr, errText := formatWaitSignalOutcome(tmpWait)
+			stepStatus := "completed"
+			if isErr {
+				stepStatus = "failed"
+			}
+			if _, cErr := e.Store.CommitToolResultFenced(ctx, lease, store.CommitToolResultParams{
+				RunID:       run.ID,
+				StepID:      st.ID,
+				StepStatus:  stepStatus,
+				ToolCallID:  st.ToolCallID,
+				ToolName:    st.ToolName,
+				ResultText:  resText,
+				IsError:     isErr,
+				ErrorText:   errText,
+				ToolSummary: model.ToolCallSummary{ID: st.ToolCallID, Name: st.ToolName, OK: !isErr},
+				Now:         nowMs(),
+			}); cErr != nil {
+				return false, cErr
+			}
+			finEv, _ := e.Store.AppendEvent(ctx, ag.ID, &run.ID, "tool_call_finished", map[string]any{
+				"runId":      run.ID,
+				"toolCallId": st.ToolCallID,
+				"toolName":   st.ToolName,
+				"ok":         !isErr,
+			}, nowMs())
+			e.publishEvent(ag.ID, finEv)
+			return false, nil
+		}
+		if pEv != nil {
+			e.publishEvent(ag.ID, *pEv)
+		}
+		return true, nil
+	}
 
 	stepStatus := "completed"
 	errText := ""
-	isErr := false
+	isErr := execRes.IsError
+	resText := execRes.Text
 	if execErr != nil {
 		isErr = true
 		stepStatus = "failed"
@@ -581,6 +878,9 @@ func (e *Engine) executeToolStep(ctx context.Context, lease model.AgentLease, ag
 		if resText == "" {
 			resText = errText
 		}
+	} else if isErr {
+		stepStatus = "failed"
+		errText = "nonzero_exit"
 	}
 	if _, err := e.Store.CommitToolResultFenced(ctx, lease, store.CommitToolResultParams{
 		RunID:       run.ID,
@@ -657,7 +957,34 @@ func (e *Engine) failRunTerminal(ctx context.Context, lease model.AgentLease, ag
 	if settle != nil {
 		e.settleInlineBestEffort(settle)
 	}
+	e.notifyChildWaiter(ag, run.ID, string(model.RunStatusFailed), "", msg)
 	return nil
+}
+
+func (e *Engine) notifyChildWaiter(ag *model.AgentConfig, childRunID, status, text, errMsg string) {
+	ref, err := e.Store.PopChildRunWaiter(context.Background(), childRunID)
+	if err != nil || ref == nil {
+		return
+	}
+	now := nowMs()
+	payload, _ := json.Marshal(map[string]any{
+		"runId":        childRunID,
+		"childAgentId": ag.ID,
+		"childKey":     ag.Key,
+		"status":       status,
+		"text":         text,
+		"error":        errMsg,
+	})
+	sig := model.ParkedSignalPayload{
+		OK:     status == string(model.RunStatusCompleted),
+		Result: payload,
+		Error:  errMsg,
+		At:     now,
+	}
+	_, _, _ = e.Store.DeliverParkedSignal(context.Background(), ref.ParentAgentID, ref.WaitID, ref.ParentTenantID, ref.ParentRunID, sig, now)
+	if e.Tools != nil && e.Tools.WakeFn != nil {
+		e.Tools.WakeFn()
+	}
 }
 
 func (e *Engine) settleInlineBestEffort(item *model.SettlementOutboxItem) {

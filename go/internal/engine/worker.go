@@ -4,19 +4,25 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/qaml-ai/run/go/internal/crypto"
 	"github.com/qaml-ai/run/go/internal/model"
+	"github.com/qaml-ai/run/go/internal/schedule"
 )
 
-// Runner polls for runnable/recovered runs, due settlement outbox entries, and durable jobs.
+// Runner polls for runnable/recovered runs, due settlement outbox entries, and durable timers/jobs.
 type Runner struct {
 	Engine            *Engine
 	WorkerID          string
 	PollInterval      time.Duration
 	MaxConcurrentRuns int
+
+	// OnWakeWorkflow resumes a parked or interrupted workflow when its wake job fires.
+	OnWakeWorkflow func(ctx context.Context, agentID, workflowID string)
 
 	wakeCh chan struct{}
 
@@ -143,19 +149,21 @@ func (r *Runner) DrainSettlementsOnce(ctx context.Context) {
 }
 
 func (r *Runner) jobLoop(ctx context.Context) {
-	ticker := time.NewTicker(max(200*time.Millisecond, r.PollInterval*5))
+	ticker := time.NewTicker(max(50*time.Millisecond, r.PollInterval))
 	defer ticker.Stop()
 	for {
 		r.ProcessJobsOnce(ctx)
 		select {
 		case <-ctx.Done():
 			return
+		case <-r.wakeCh:
 		case <-ticker.C:
 		}
 	}
 }
 
-// ProcessJobsOnce claims and runs due background durable jobs (e.g. async agent deletion).
+// ProcessJobsOnce claims and runs due background durable jobs (agent deletion, park timeouts,
+// MCP task polling, cron/interval schedules, and workflow wakeups).
 func (r *Runner) ProcessJobsOnce(ctx context.Context) {
 	jobs, err := r.Engine.Store.ClaimJobs(ctx, r.WorkerID, 10, 30*time.Second, nowMs())
 	if err != nil {
@@ -179,9 +187,272 @@ func (r *Runner) ProcessJobsOnce(ctx context.Context) {
 				continue
 			}
 			_ = r.Engine.Store.CompleteJob(ctx, j.ID, nowMs())
+
+		case "park_timeout":
+			var payload struct {
+				AgentID string `json:"agentId"`
+				WaitID  string `json:"waitId"`
+			}
+			if err := json.Unmarshal(j.PayloadJSON, &payload); err != nil {
+				_ = r.Engine.Store.CompleteJob(ctx, j.ID, nowMs())
+				continue
+			}
+			if exp, _, err := r.Engine.Store.ExpireParkedWait(ctx, payload.AgentID, payload.WaitID, nowMs()); err == nil && exp {
+				r.Wake()
+			}
+			_ = r.Engine.Store.CompleteJob(ctx, j.ID, nowMs())
+
+		case "mcp_task_poll":
+			r.handleMcpTaskPollJob(ctx, j)
+
+		case "schedule_fire":
+			r.handleScheduleFireJob(ctx, j)
+
+		case "workflow_wake":
+			var payload struct {
+				AgentID    string `json:"agentId"`
+				WorkflowID string `json:"workflowId"`
+			}
+			if err := json.Unmarshal(j.PayloadJSON, &payload); err == nil && payload.AgentID != "" && payload.WorkflowID != "" {
+				_ = r.Engine.Store.CompleteJob(ctx, j.ID, nowMs())
+				if r.OnWakeWorkflow != nil {
+					wfAgent, wfID := payload.AgentID, payload.WorkflowID
+					r.wg.Add(1)
+					go func() {
+						defer r.wg.Done()
+						r.OnWakeWorkflow(ctx, wfAgent, wfID)
+					}()
+				}
+			} else {
+				_ = r.Engine.Store.CompleteJob(ctx, j.ID, nowMs())
+			}
+
 		default:
 			_ = r.Engine.Store.CompleteJob(ctx, j.ID, nowMs())
 		}
+	}
+}
+
+func (r *Runner) handleScheduleFireJob(ctx context.Context, j model.DurableJob) {
+	now := nowMs()
+	var payload struct {
+		AgentID    string `json:"agentId"`
+		TenantID   string `json:"tenantId"`
+		ScheduleID string `json:"scheduleId"`
+		DueAt      int64  `json:"dueAt"`
+	}
+	if err := json.Unmarshal(j.PayloadJSON, &payload); err != nil {
+		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		return
+	}
+	sched, err := r.Engine.Store.GetSchedule(ctx, payload.AgentID, payload.ScheduleID)
+	if err != nil || !sched.Enabled {
+		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		return
+	}
+	ag, err := r.Engine.Store.GetAgentByID(ctx, payload.AgentID)
+	if err != nil {
+		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		return
+	}
+
+	idempKey := "schedule:" + sched.ID + ":" + strconv.FormatInt(payload.DueAt, 10)
+	runID := crypto.RandomID("run", 8)
+	billModel := ag.Model
+	if created, cErr := r.Engine.Store.CreateRun(ctx, model.RunRecord{
+		ID:             runID,
+		AgentID:        ag.ID,
+		TenantID:       ag.TenantID,
+		Actor:          "schedule:" + sched.ID,
+		IdempotencyKey: &idempKey,
+		Status:         model.RunStatusQueued,
+		WhileRunning:   "queue",
+		Prompt:         sched.Prompt,
+		MaxSteps:       24,
+		SpendLimitUSD:  &ag.SpendLimitUSD,
+		KeyScope:       ag.KeyScope,
+		BillingModel:   &billModel,
+		AdmissionState: "admitted",
+		Usage:          model.EmptyUsage(),
+		StartedAt:      now,
+	}); cErr == nil && created != nil {
+		if ev, evErr := r.Engine.Store.AppendEvent(ctx, ag.ID, &created.ID, "run_queued", map[string]any{
+			"runId":      created.ID,
+			"scheduleId": sched.ID,
+		}, now); evErr == nil && r.Engine.Broker != nil {
+			r.Engine.Broker.Publish(ag.ID, ev)
+		}
+	}
+
+	if sched.IntervalSeconds == nil && sched.CronExpr == nil {
+		_ = r.Engine.Store.AdvanceSchedule(ctx, ag.ID, sched.ID, nil, true, now)
+	} else {
+		baseTs := max(now, payload.DueAt)
+		if nextDue, err := schedule.ComputeNextDue(sched.IntervalSeconds, sched.CronExpr, nil, baseTs, sched.TimeZone); err == nil {
+			_ = r.Engine.Store.AdvanceSchedule(ctx, ag.ID, sched.ID, &nextDue, false, now)
+		} else {
+			_ = r.Engine.Store.AdvanceSchedule(ctx, ag.ID, sched.ID, nil, true, now)
+		}
+	}
+	_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+	r.Wake()
+}
+
+func (r *Runner) handleMcpTaskPollJob(ctx context.Context, j model.DurableJob) {
+	now := nowMs()
+	var payload struct {
+		AgentID string `json:"agentId"`
+		WaitID  string `json:"waitId"`
+	}
+	if err := json.Unmarshal(j.PayloadJSON, &payload); err != nil {
+		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		return
+	}
+	wait, err := r.Engine.Store.GetParkedWait(ctx, payload.AgentID, payload.WaitID)
+	if err != nil || (wait.State != "parked" && wait.State != "pending") {
+		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		return
+	}
+	if wait.ExpiresAt > 0 && now >= wait.ExpiresAt {
+		if exp, _, _ := r.Engine.Store.ExpireParkedWait(ctx, payload.AgentID, payload.WaitID, now); exp {
+			r.Wake()
+		}
+		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		return
+	}
+	if r.Engine.Tools == nil || r.Engine.Tools.MCP == nil {
+		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		return
+	}
+	ag, err := r.Engine.Store.GetAgentByID(ctx, payload.AgentID)
+	if err != nil {
+		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		return
+	}
+
+	var detail struct {
+		McpTask struct {
+			ServerName     string `json:"serverName"`
+			ServerURL      string `json:"serverUrl"`
+			RemoteName     string `json:"remoteName"`
+			TaskID         string `json:"taskId"`
+			SessionID      string `json:"sessionId"`
+			PollIntervalMs int64  `json:"pollIntervalMs"`
+			PendingInputKey string `json:"pendingInputKey"`
+		} `json:"mcpTask"`
+	}
+	_ = json.Unmarshal(wait.Detail, &detail)
+	var spec model.McpServerSpec
+	for _, s := range ag.MCPServers {
+		if s.Name == detail.McpTask.ServerName {
+			spec = s
+			break
+		}
+	}
+	if spec.URL == "" {
+		spec = model.McpServerSpec{Name: detail.McpTask.ServerName, URL: detail.McpTask.ServerURL}
+	}
+
+	tr, err := r.Engine.Tools.MCP.GetTask(ctx, ag, spec, detail.McpTask.SessionID, detail.McpTask.TaskID)
+	if err != nil {
+		attempts := j.Attempts + 1
+		backoff := int64(2000) << min(attempts, 6)
+		if backoff > 5*60*1000 {
+			backoff = 5 * 60 * 1000
+		}
+		_ = r.Engine.Store.FailJob(ctx, j.ID, err.Error(), now+backoff, attempts >= j.MaxAttempts, now)
+		return
+	}
+
+	switch tr.Status {
+	case "completed":
+		resJSON, _ := json.Marshal(tr.ResultText)
+		_, _, _ = r.Engine.Store.DeliverParkedSignal(ctx, ag.ID, wait.ID, ag.TenantID, wait.RunID, model.ParkedSignalPayload{
+			OK:     !tr.IsError,
+			Result: resJSON,
+			Error:  tr.ErrorMessage,
+			At:     now,
+		}, now)
+		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		r.Wake()
+	case "failed", "cancelled":
+		msg := tr.ErrorMessage
+		if msg == "" {
+			msg = fmt.Sprintf("MCP task %s ended with status %s", tr.TaskID, tr.Status)
+		}
+		_, _, _ = r.Engine.Store.DeliverParkedSignal(ctx, ag.ID, wait.ID, ag.TenantID, wait.RunID, model.ParkedSignalPayload{
+			OK:    false,
+			Error: msg,
+			At:    now,
+		}, now)
+		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		r.Wake()
+	case "input_required":
+		// Record pending input on ParkedWait and pause polling until caller resolves input via /inputs/:id.
+		inputID := wait.InputID
+		if inputID == "" || detail.McpTask.PendingInputKey != tr.InputKey {
+			inputID = crypto.RandomID("inp", 8)
+		}
+		var prompt map[string]any
+		if tr.InputRequest != nil {
+			prompt = map[string]any{
+				"mcpTask":       true,
+				"tool":          wait.ToolName,
+				"taskId":        tr.TaskID,
+				"key":           tr.InputKey,
+				"question":      tr.InputRequest.Message,
+				"mode":          tr.InputRequest.Mode,
+				"elicitation":   tr.InputRequest,
+			}
+		} else {
+			prompt = map[string]any{
+				"mcpTask": true,
+				"tool":    wait.ToolName,
+				"taskId":  tr.TaskID,
+				"key":     tr.InputKey,
+			}
+		}
+		updatedDetail, _ := json.Marshal(map[string]any{
+			"source": "mcp_task",
+			"mcpTask": map[string]any{
+				"serverName":      spec.Name,
+				"serverUrl":       spec.URL,
+				"remoteName":      detail.McpTask.RemoteName,
+				"taskId":          tr.TaskID,
+				"sessionId":       tr.SessionID,
+				"status":          "input_required",
+				"pollIntervalMs":  tr.PollIntervalMs,
+				"pendingInputKey": tr.InputKey,
+				"prompt":          prompt,
+			},
+		})
+		_, _ = r.Engine.Store.UpdateParkedWait(ctx, ag.ID, wait.ID, func(w *model.ParkedWait) error {
+			w.InputID = inputID
+			w.Detail = updatedDetail
+			w.UpdatedAt = now
+			return nil
+		})
+		if wait.RunID != "" {
+			rid := wait.RunID
+			ev, _ := r.Engine.Store.AppendEvent(ctx, ag.ID, &rid, "input_required", map[string]any{
+				"inputId":    inputID,
+				"kind":       "question",
+				"toolCallId": wait.ToolCallID,
+				"prompt":     prompt,
+				"expiresAt":  wait.ExpiresAt,
+			}, now)
+			r.Engine.publishEvent(ag.ID, ev)
+		}
+		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+	default:
+		nextAt := now + tr.PollIntervalMs
+		if tr.PollIntervalMs <= 0 {
+			nextAt = now + detail.McpTask.PollIntervalMs
+		}
+		if nextAt <= now {
+			nextAt = now + 50
+		}
+		_ = r.Engine.Store.FailJob(ctx, j.ID, "", nextAt, false, now)
 	}
 }
 
