@@ -36,6 +36,7 @@ const HEAD_KEYS = [
   "error",
 ] as const;
 
+const HEAD_KEY_SET = new Set<string>(HEAD_KEYS);
 const encoder = new TextEncoder();
 
 function jsonByteSize(value: unknown): number {
@@ -75,14 +76,13 @@ export function boundMediaJsonReply<T extends Record<string, unknown>>(
   const restHint = opts.restHint ?? "use a smaller limit or cursor";
   const head: Record<string, unknown> = {};
   const body: Record<string, unknown> = {};
-  const headKeySet = new Set<string>(HEAD_KEYS);
 
   for (const key of HEAD_KEYS) {
     if (value[key] !== undefined) head[key] = value[key];
   }
   if (head.error !== undefined) head.error = boundedErrorValue(head.error);
   for (const [key, entry] of Object.entries(value)) {
-    if (!headKeySet.has(key) && entry !== undefined) body[key] = entry;
+    if (!HEAD_KEY_SET.has(key) && entry !== undefined) body[key] = entry;
   }
 
   const notes: Record<string, string> =
@@ -103,10 +103,20 @@ export function boundMediaJsonReply<T extends Record<string, unknown>>(
   };
 
   const originalLengths: Record<string, number> = {};
-  while (jsonByteSize(assemble()) > maxBytes) {
+  let out = assemble();
+  while (jsonByteSize(out) > maxBytes) {
     const keys = Object.keys(body);
     if (keys.length === 0) break;
-    const key = keys.reduce((a, b) => (jsonByteSize(body[b]) > jsonByteSize(body[a]) ? b : a));
+    let key = keys[0]!;
+    let maxSize = jsonByteSize(body[key]);
+    for (let i = 1; i < keys.length; i++) {
+      const candidate = keys[i]!;
+      const sz = jsonByteSize(body[candidate]);
+      if (sz > maxSize) {
+        maxSize = sz;
+        key = candidate;
+      }
+    }
     const current = body[key];
     if (typeof current === "string" && current.length >= 200) {
       originalLengths[key] ??= current.length;
@@ -123,6 +133,7 @@ export function boundMediaJsonReply<T extends Record<string, unknown>>(
       delete body[key];
       notes[key] = `omitted (exceeded ${maxBytes}-byte reply cap); ${restHint}`;
     }
+    out = assemble();
   }
-  return assemble();
+  return out;
 }

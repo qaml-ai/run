@@ -31,6 +31,7 @@ import {
   type EvalSetSummary,
 } from "./evals/types.ts";
 import { apiError } from "./lib/error-codes.ts";
+import { lazy } from "./lib/lazy.ts";
 import { MAX_RUN_REPLY_BYTES } from "./run-poll.ts";
 import type { AuthContext, Env } from "./types.ts";
 
@@ -317,8 +318,9 @@ export function boundEvalRunsListReply(
     };
   };
 
-  if (prettyBytes(assemble(compactRuns, page.nextCursor)) <= maxBytes || compactRuns.length <= 1) {
-    return assemble(compactRuns, page.nextCursor);
+  const initial = assemble(compactRuns, page.nextCursor);
+  if (prettyBytes(initial) <= maxBytes || compactRuns.length <= 1) {
+    return initial;
   }
   const k = fitPrefix(compactRuns, 1, (n) => {
     const kept = compactRuns.slice(0, n);
@@ -364,8 +366,9 @@ export function boundEvalCompareReply(
     (offset + n < cmp.disagreements.length ? String(offset + n) : null);
 
   const initialCursor = cursorFor(sliced.length);
-  if (prettyBytes(assemble(sliced, cmp.ungradedCases, initialCursor, {})) <= maxBytes) {
-    return assemble(sliced, cmp.ungradedCases, initialCursor, {});
+  const initial = assemble(sliced, cmp.ungradedCases, initialCursor, {});
+  if (prettyBytes(initial) <= maxBytes) {
+    return initial;
   }
 
   const notes: Record<string, string> = {};
@@ -429,8 +432,9 @@ export function boundEvalSetReply(
   });
 
   const initialCursor = cursorFor(sliced.length);
-  if (prettyBytes(assemble(sliced, initialCursor, {})) <= maxBytes) {
-    return assemble(sliced, initialCursor, {});
+  const initial = assemble(sliced, initialCursor, {});
+  if (prettyBytes(initial) <= maxBytes) {
+    return initial;
   }
 
   const notes: Record<string, string> = {};
@@ -507,8 +511,9 @@ export function boundEvalSetsListReply(
   });
 
   const initialCursor = cursorFor(sliced.length);
-  if (prettyBytes(assemble(sliced, initialCursor)) <= maxBytes || sliced.length <= 1) {
-    return assemble(sliced, initialCursor);
+  const initial = assemble(sliced, initialCursor);
+  if (prettyBytes(initial) <= maxBytes || sliced.length <= 1) {
+    return initial;
   }
   const k = fitPrefix(sliced, 1, (n) => {
     const c = cursorFor(n);
@@ -524,7 +529,7 @@ type RegisterFn = <S extends z.ZodRawShape>(
   name: string,
   title: string,
   description: string,
-  inputSchema: S,
+  inputSchema: z.ZodObject<S>,
   annotations: ToolAnn,
   handler: (args: z.infer<z.ZodObject<S>>) => Promise<unknown>,
   options: { scope: string | readonly string[]; skipCap?: boolean },
@@ -536,31 +541,85 @@ export interface EvalToolDeps {
   register: RegisterFn;
 }
 
+const READ_ANN: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+const UPSERT_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true };
+const START_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
+const CANCEL_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
+
+const evalToolSchemas = lazy(() => ({
+  evalSetUpsert: z.object({
+    slug: z.string().min(1).max(100).describe("Eval set slug (1-100 of [A-Za-z0-9._-], starting with a letter or digit)"),
+    name: z.string().nullable().optional().describe("Optional display name"),
+    description: z.string().nullable().optional().describe("Optional short description"),
+    defaults: z.looseObject({
+      graders: z.array(z.record(z.string(), z.unknown())).optional().describe("Default graders for cases without their own"),
+    }).optional().describe("Optional set-level defaults"),
+    cases: z.array(z.looseObject({
+      id: z.string().min(1).describe("Case ID (1-128 of [A-Za-z0-9_.-], unique in the set)"),
+      input: z.looseObject({ prompt: z.string().min(1) }).describe("Case input { prompt }"),
+      expected: z.looseObject({
+        text: z.string().optional(),
+        output: z.unknown().optional(),
+      }).optional().describe("Optional expected text / structured output"),
+      graders: z.array(z.record(z.string(), z.unknown())).optional().describe("Case graders (replaces defaults.graders when set)"),
+      tags: z.array(z.string()).optional().describe("Optional tags (up to 20)"),
+    })).min(1).max(EVAL_MAX_CASES).describe(`Eval cases (1-${EVAL_MAX_CASES})`),
+  }),
+  evalSetGet: z.object({
+    slug: z.string().min(1).max(100).optional().describe("Eval set slug (omit to list all eval sets)"),
+    version: z.number().int().min(1).optional().describe("Optional set version (requires slug; default: latest)"),
+    limit: z.number().int().min(1).max(EVAL_MAX_CASES).optional().describe(`Max cases (or sets when listing) per page (1-${EVAL_MAX_CASES})`),
+    cursor: z.string().min(1).optional().describe("Pagination cursor (nextCursor from a previous reply)"),
+  }),
+  evalRunStart: z.object({
+    evalSet: z.string().min(1).max(100).describe("Eval set slug"),
+    version: z.number().int().min(1).optional().describe("Eval set version to run (default: latest)"),
+    variants: z.array(z.looseObject({
+      name: z.string().min(1).max(64).describe("Variant name (1-64 of [A-Za-z0-9._-])"),
+      agent: z.string().min(1).optional().describe("Existing agent key or id to copy config from (requires agent:admin)"),
+      overrides: z.record(z.string(), z.unknown()).optional().describe("Config overrides when using `agent`"),
+      config: z.record(z.string(), z.unknown()).optional().describe("Inline variant config (model, instructions, builtins, etc.)"),
+    })).min(1).max(EVAL_MAX_VARIANTS).describe(`1 to ${EVAL_MAX_VARIANTS} variants (2+ compare against the first as baseline)`),
+    trials: z.number().int().min(1).max(EVAL_MAX_TRIALS).optional().describe(`Trials per case and variant (1-${EVAL_MAX_TRIALS}, default 1)`),
+    budget: z.looseObject({
+      maxSpendUsd: z.number().positive().describe("Required total spend cap in USD across agent runs and LLM judges"),
+    }).describe("Run spend budget: { maxSpendUsd }"),
+    maxConcurrency: z.number().int().min(1).max(EVAL_MAX_CONCURRENCY).optional().describe(`Concurrent trials across the run (1-${EVAL_MAX_CONCURRENCY}, default 4)`),
+    trialSpendLimitUsd: z.number().positive().optional().describe("Optional per-trial spend cap in USD (at most a variant's budget share)"),
+    trialTimeoutSeconds: z.number().int().min(5).max(6 * 3600).optional().describe("Per-trial timeout in seconds (5-21600, default 600)"),
+    label: z.string().max(200).optional().describe("Optional label (at most 200 characters)"),
+  }),
+  evalRunGet: z.object({
+    id: z.string().min(1).describe("Eval run ID (evr_...)"),
+    results: z.boolean().optional().describe("Include a page of per-trial results (default true; pass false while polling)"),
+    resultsLimit: z.number().int().min(1).max(EVAL_RESULTS_PAGE_MAX).optional()
+      .describe(`Per-trial results per page (1-${EVAL_RESULTS_PAGE_MAX}, default ${MCP_RESULTS_DEFAULT_LIMIT})`),
+    resultsCursor: z.string().min(1).optional().describe("Pagination cursor (resultsNextCursor from a previous reply)"),
+  }),
+  evalRunsList: z.object({
+    evalSet: z.string().min(1).max(100).optional().describe("Filter runs to this eval set slug"),
+    limit: z.number().int().min(1).max(100).optional().describe(`Max runs per page (1-100, default ${MCP_RUNS_LIST_DEFAULT_LIMIT})`),
+    cursor: z.string().min(1).optional().describe("Pagination cursor (nextCursor from a previous reply)"),
+  }),
+  evalRunCancel: z.object({
+    id: z.string().min(1).describe("Eval run ID (evr_...) to cancel"),
+  }),
+  evalCompare: z.object({
+    runs: z.array(z.string().min(1)).length(2).describe("Two eval run IDs [baselineRunId, candidateRunId] on the same eval set version"),
+    variants: z.array(z.string().min(1)).length(2).optional().describe("Optional variant name per run [variantA, variantB] (default: first variant of each run)"),
+    limit: z.number().int().min(1).max(200).optional().describe("Max disagreements per page (1-200)"),
+    cursor: z.string().min(1).optional().describe("Pagination cursor for disagreements (nextCursor from a previous reply)"),
+  }),
+}));
+
 export function registerEvalTools(d: EvalToolDeps): void {
   const tenantId = d.auth.tenantId;
-  const readAnn: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+  const schemas = evalToolSchemas();
 
   d.register("eval_set_upsert", "Upsert eval set",
     'Create or update a versioned eval set by slug (same content keeps the version; changes bump it). Code-grader env values read back as "***"; sending "***" back keeps the saved value (same case, grader id, command and cwd).',
-    {
-      slug: z.string().min(1).max(100).describe("Eval set slug (1-100 of [A-Za-z0-9._-], starting with a letter or digit)"),
-      name: z.string().nullable().optional().describe("Optional display name"),
-      description: z.string().nullable().optional().describe("Optional short description"),
-      defaults: z.looseObject({
-        graders: z.array(z.record(z.string(), z.unknown())).optional().describe("Default graders for cases without their own"),
-      }).optional().describe("Optional set-level defaults"),
-      cases: z.array(z.looseObject({
-        id: z.string().min(1).describe("Case ID (1-128 of [A-Za-z0-9_.-], unique in the set)"),
-        input: z.looseObject({ prompt: z.string().min(1) }).describe("Case input { prompt }"),
-        expected: z.looseObject({
-          text: z.string().optional(),
-          output: z.unknown().optional(),
-        }).optional().describe("Optional expected text / structured output"),
-        graders: z.array(z.record(z.string(), z.unknown())).optional().describe("Case graders (replaces defaults.graders when set)"),
-        tags: z.array(z.string()).optional().describe("Optional tags (up to 20)"),
-      })).min(1).max(EVAL_MAX_CASES).describe(`Eval cases (1-${EVAL_MAX_CASES})`),
-    },
-    { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true },
+    schemas.evalSetUpsert,
+    UPSERT_ANN,
     async ({ slug, name, description, defaults, cases }) => {
       const { set, created } = await upsertEvalSet(d.env, tenantId, slug.trim(), pickDefined({ name, description, defaults, cases }));
       return boundEvalSetReply(set, { created });
@@ -569,13 +628,8 @@ export function registerEvalTools(d: EvalToolDeps): void {
 
   d.register("eval_set_get", "Get or list eval sets",
     "Read a versioned eval set by slug (and optional version) with paged cases, or omit slug to list all eval sets.",
-    {
-      slug: z.string().min(1).max(100).optional().describe("Eval set slug (omit to list all eval sets)"),
-      version: z.number().int().min(1).optional().describe("Optional set version (requires slug; default: latest)"),
-      limit: z.number().int().min(1).max(EVAL_MAX_CASES).optional().describe(`Max cases (or sets when listing) per page (1-${EVAL_MAX_CASES})`),
-      cursor: z.string().min(1).optional().describe("Pagination cursor (nextCursor from a previous reply)"),
-    },
-    readAnn,
+    schemas.evalSetGet,
+    READ_ANN,
     async ({ slug, version, limit, cursor }) => {
       const offset = parseOffsetCursor(cursor);
       if (slug === undefined) {
@@ -590,25 +644,8 @@ export function registerEvalTools(d: EvalToolDeps): void {
 
   d.register("eval_run_start", "Start eval run",
     `Start an eval or offline A/B test run over an eval set with 1-${EVAL_MAX_VARIANTS} variants and a required budget { maxSpendUsd }. Variants can use an inline config or copy an existing agent (agent variants require agent:admin). Poll eval_run_get until terminal.`,
-    {
-      evalSet: z.string().min(1).max(100).describe("Eval set slug"),
-      version: z.number().int().min(1).optional().describe("Eval set version to run (default: latest)"),
-      variants: z.array(z.looseObject({
-        name: z.string().min(1).max(64).describe("Variant name (1-64 of [A-Za-z0-9._-])"),
-        agent: z.string().min(1).optional().describe("Existing agent key or id to copy config from (requires agent:admin)"),
-        overrides: z.record(z.string(), z.unknown()).optional().describe("Config overrides when using `agent`"),
-        config: z.record(z.string(), z.unknown()).optional().describe("Inline variant config (model, instructions, builtins, etc.)"),
-      })).min(1).max(EVAL_MAX_VARIANTS).describe(`1 to ${EVAL_MAX_VARIANTS} variants (2+ compare against the first as baseline)`),
-      trials: z.number().int().min(1).max(EVAL_MAX_TRIALS).optional().describe(`Trials per case and variant (1-${EVAL_MAX_TRIALS}, default 1)`),
-      budget: z.looseObject({
-        maxSpendUsd: z.number().positive().describe("Required total spend cap in USD across agent runs and LLM judges"),
-      }).describe("Run spend budget: { maxSpendUsd }"),
-      maxConcurrency: z.number().int().min(1).max(EVAL_MAX_CONCURRENCY).optional().describe(`Concurrent trials across the run (1-${EVAL_MAX_CONCURRENCY}, default 4)`),
-      trialSpendLimitUsd: z.number().positive().optional().describe("Optional per-trial spend cap in USD (at most a variant's budget share)"),
-      trialTimeoutSeconds: z.number().int().min(5).max(6 * 3600).optional().describe("Per-trial timeout in seconds (5-21600, default 600)"),
-      label: z.string().max(200).optional().describe("Optional label (at most 200 characters)"),
-    },
-    { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    schemas.evalRunStart,
+    START_ANN,
     async (args) => {
       const run = await createEvalRun(d.env, d.auth, pickDefined(args));
       return boundEvalRunReply(run, {
@@ -620,14 +657,8 @@ export function registerEvalTools(d: EvalToolDeps): void {
 
   d.register("eval_run_get", "Get eval run",
     "Get an eval run's status, spend, per-variant summary, comparison, and a bounded page of per-trial results (excerpts clipped; pass results: false while polling).",
-    {
-      id: z.string().min(1).describe("Eval run ID (evr_...)"),
-      results: z.boolean().optional().describe("Include a page of per-trial results (default true; pass false while polling)"),
-      resultsLimit: z.number().int().min(1).max(EVAL_RESULTS_PAGE_MAX).optional()
-        .describe(`Per-trial results per page (1-${EVAL_RESULTS_PAGE_MAX}, default ${MCP_RESULTS_DEFAULT_LIMIT})`),
-      resultsCursor: z.string().min(1).optional().describe("Pagination cursor (resultsNextCursor from a previous reply)"),
-    },
-    readAnn,
+    schemas.evalRunGet,
+    READ_ANN,
     async ({ id, results, resultsLimit, resultsCursor }) => {
       const includeResults = results !== false;
       const startOffset = parseOffsetCursor(resultsCursor);
@@ -642,12 +673,8 @@ export function registerEvalTools(d: EvalToolDeps): void {
 
   d.register("eval_runs_list", "List eval runs",
     "List eval runs newest first, optionally filtered by evalSet, with pagination and compact variant summaries.",
-    {
-      evalSet: z.string().min(1).max(100).optional().describe("Filter runs to this eval set slug"),
-      limit: z.number().int().min(1).max(100).optional().describe(`Max runs per page (1-100, default ${MCP_RUNS_LIST_DEFAULT_LIMIT})`),
-      cursor: z.string().min(1).optional().describe("Pagination cursor (nextCursor from a previous reply)"),
-    },
-    readAnn,
+    schemas.evalRunsList,
+    READ_ANN,
     async ({ evalSet, limit, cursor }) => {
       const page = await listEvalRunsForTenant(d.env, tenantId, {
         ...(evalSet !== undefined ? { evalSet: evalSet.trim() } : {}),
@@ -660,10 +687,8 @@ export function registerEvalTools(d: EvalToolDeps): void {
 
   d.register("eval_run_cancel", "Cancel eval run",
     "Cancel an eval run in progress (finished trials stay readable). An already finished run is returned as it is.",
-    {
-      id: z.string().min(1).describe("Eval run ID (evr_...) to cancel"),
-    },
-    { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    schemas.evalRunCancel,
+    CANCEL_ANN,
     async ({ id }) => {
       const run = await cancelEvalRunForTenant(d.env, tenantId, id.trim());
       return boundEvalRunReply(run, { includeResults: false });
@@ -672,13 +697,8 @@ export function registerEvalTools(d: EvalToolDeps): void {
 
   d.register("eval_compare", "Compare eval runs",
     "Compare one variant from each of two finished eval runs on the same eval set version (deltas, paged disagreements, ungraded cases).",
-    {
-      runs: z.array(z.string().min(1)).length(2).describe("Two eval run IDs [baselineRunId, candidateRunId] on the same eval set version"),
-      variants: z.array(z.string().min(1)).length(2).optional().describe("Optional variant name per run [variantA, variantB] (default: first variant of each run)"),
-      limit: z.number().int().min(1).max(200).optional().describe("Max disagreements per page (1-200)"),
-      cursor: z.string().min(1).optional().describe("Pagination cursor for disagreements (nextCursor from a previous reply)"),
-    },
-    readAnn,
+    schemas.evalCompare,
+    READ_ANN,
     async ({ runs, variants, limit, cursor }) => {
       const offset = parseOffsetCursor(cursor);
       const cmp = await compareEvalRunsForTenant(d.env, tenantId, {

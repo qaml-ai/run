@@ -12,6 +12,7 @@ import { getAgentStub } from "./agent/shared.ts";
 import { type RunCredentials } from "./agent-run-start.ts";
 import { assertTenantScope } from "./auth.ts";
 import { codingTaskExtras, startCodingTask } from "./coding-tasks.ts";
+import { lazy } from "./lib/lazy.ts";
 import { MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs, waitSecondsSchema } from "./run-poll.ts";
 import { normalizeSandboxInput } from "./lib/agent-policy.ts";
 import {
@@ -132,10 +133,46 @@ interface McpExtraLike {
 
 type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean; idempotentHint?: boolean };
 type RegisterFn = <S extends z.ZodRawShape>(
-  name: string, title: string, description: string, inputSchema: S, annotations: ToolAnn,
+  name: string, title: string, description: string, inputSchema: z.ZodObject<S>, annotations: ToolAnn,
   handler: (args: z.infer<z.ZodObject<S>>, extra: McpExtraLike) => Promise<unknown>,
   options: { scope: string | readonly string[]; skipCap?: boolean },
 ) => void;
+
+const READ_ANN: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+const WRITE_OPEN_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
+
+const codingToolSchemas = lazy(() => ({
+  delegateTask: z.object({
+    repo: z.string().min(1).describe("GitHub repository: owner/name or https://github.com/owner/name"),
+    task: z.string().min(1).max(100_000).optional().describe("What to do, as you would tell an engineer (the issue, the bug, the acceptance criteria)"),
+    prompt: z.string().min(1).max(100_000).optional().describe("Alias for task"),
+    mode: z.enum(["pr", "patch"]).optional()
+      .describe("pr (default: commits, pushes, opens a PR; stored GitHub token required) or patch (read-only clone, public repos need no token, commits locally without pushing for task_artifacts)"),
+    budgetUsd: z.number().positive().max(DELEGATE_MAX_BUDGET_USD).optional()
+      .describe(`Spend limit of this task in USD (default ${DELEGATE_DEFAULT_BUDGET_USD})`),
+    model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's, azure/gpt-6.2-sol)"),
+    preset: z.string().min(1).optional().describe("Agent preset (default camelrun/coder in pr mode, camelrun/coder-patch in patch mode)"),
+    credential: z.string().min(1).max(128).optional()
+      .describe("Key of the stored credential with the GitHub token (default: the first of github-<owner>-<repo>, github-<owner>, github that exists; omitted for public repos in patch mode)"),
+    notify: z.strictObject({ webhook: z.string().url() }).optional()
+      .describe("Completion notification: one signed POST (task.completed, task.failed, task.cancelled, or task.input_required when it needs an answer) to this https URL; the receiver verifies X-CamelRun-Signature with the account's notify secret (a person reads it from GET /v2/webhooks/notify-secret)"),
+    requestId: z.string().min(1).max(120).optional()
+      .describe("Idempotency key: retrying with the same requestId returns the same task"),
+    wait: z.boolean().optional().describe(`Wait up to ${MAX_WAIT_SECONDS} s for the task to finish (same as waitSeconds: ${MAX_WAIT_SECONDS})`),
+    waitSeconds: waitSecondsSchema.optional()
+      .describe(`Seconds to wait for the task to finish before returning (0-${MAX_WAIT_SECONDS}, default 0); it keeps running either way`),
+  }),
+  taskArtifacts: z.object({
+    taskId: z.string().min(1).describe("run:<agentKey>:<runId>, as send_message, start_agent, get_run or delegate_task return"),
+    kind: z.enum(["diff", "patch"]).optional().describe("diff (default: commits since base plus uncommitted files) or patch (git format-patch of the commits since base)"),
+    branch: z.string().min(1).optional().describe("Read this branch's commits instead of the working copy (default: the working copy, or a delegate_task's branch)"),
+    base: z.string().min(1).optional().describe("Base branch, tag or commit (default: the remote's default branch)"),
+    mountPath: z.string().min(1).optional().describe("The working copy's path under /workspace when the agent has several"),
+    offset: z.number().int().min(0).optional().describe("Byte offset of the page: 0 (default), then the previous reply's nextOffset"),
+    maxBytes: z.number().int().min(ARTIFACT_MIN_PAGE_BYTES).max(ARTIFACT_MAX_PAGE_BYTES).optional()
+      .describe(`Page size in bytes (default ${ARTIFACT_PAGE_BYTES}, ${ARTIFACT_MIN_PAGE_BYTES} to ${ARTIFACT_MAX_PAGE_BYTES})`),
+  }),
+}));
 
 export interface CodingToolDeps {
   env: Env;
@@ -155,31 +192,13 @@ export interface CodingToolDeps {
 }
 
 export function registerCodingTools(d: CodingToolDeps): void {
+  const schemas = codingToolSchemas();
   d.register("delegate_task", "Delegate a coding task",
     `Hand a coding task on a GitHub repository to a cloud agent: default mode "pr" works on a new branch camelrun/<task>, follows repository conventions, runs its tests, commits, pushes and opens a pull request, and requires the repository's GitHub token stored by a person as a credential (PUT /v2/credentials/github-<owner>-<repo>, or github-<owner>, or github; never pass a token here). ` +
     `Mode "patch" clones read-only (no token for public repos; optional read-only stored credential for private), commits locally with push/PR disabled, and returns { branch, head, base, summary, testsPassed } (no prUrl) for task_artifacts. ` +
     `Returns at once (or after waitSeconds, at most ${MAX_WAIT_SECONDS}) with taskId run:<agentKey>:<runId>; poll task_status { taskId, cursor } (or get_run) until done. Reuses one agent per repo+mode (coder-<owner>--<repo> or patch-<owner>--<repo>); budgetUsd caps spend (default ${DELEGATE_DEFAULT_BUDGET_USD}, at most ${DELEGATE_MAX_BUDGET_USD}). For steps or loops see run_workflow.`,
-    {
-      repo: z.string().min(1).describe("GitHub repository: owner/name or https://github.com/owner/name"),
-      task: z.string().min(1).max(100_000).optional().describe("What to do, as you would tell an engineer (the issue, the bug, the acceptance criteria)"),
-      prompt: z.string().min(1).max(100_000).optional().describe("Alias for task"),
-      mode: z.enum(["pr", "patch"]).optional()
-        .describe("pr (default: commits, pushes, opens a PR; stored GitHub token required) or patch (read-only clone, public repos need no token, commits locally without pushing for task_artifacts)"),
-      budgetUsd: z.number().positive().max(DELEGATE_MAX_BUDGET_USD).optional()
-        .describe(`Spend limit of this task in USD (default ${DELEGATE_DEFAULT_BUDGET_USD})`),
-      model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's, azure/gpt-6.2-sol)"),
-      preset: z.string().min(1).optional().describe("Agent preset (default camelrun/coder in pr mode, camelrun/coder-patch in patch mode)"),
-      credential: z.string().min(1).max(128).optional()
-        .describe("Key of the stored credential with the GitHub token (default: the first of github-<owner>-<repo>, github-<owner>, github that exists; omitted for public repos in patch mode)"),
-      notify: z.strictObject({ webhook: z.string().url() }).optional()
-        .describe("Completion notification: one signed POST (task.completed, task.failed, task.cancelled, or task.input_required when it needs an answer) to this https URL; the receiver verifies X-CamelRun-Signature with the account's notify secret (a person reads it from GET /v2/webhooks/notify-secret)"),
-      requestId: z.string().min(1).max(120).optional()
-        .describe("Idempotency key: retrying with the same requestId returns the same task"),
-      wait: z.boolean().optional().describe(`Wait up to ${MAX_WAIT_SECONDS} s for the task to finish (same as waitSeconds: ${MAX_WAIT_SECONDS})`),
-      waitSeconds: waitSecondsSchema.optional()
-        .describe(`Seconds to wait for the task to finish before returning (0-${MAX_WAIT_SECONDS}, default 0); it keeps running either way`),
-    },
-    { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    schemas.delegateTask,
+    WRITE_OPEN_ANN,
     async (args, extra) => {
       if (d.auth.kind !== "oauth") assertTenantScope(d.auth, "agent:run");
       const { wait, waitSeconds, ...taskInput } = args;
@@ -215,17 +234,8 @@ export function registerCodingTools(d: CodingToolDeps): void {
     "kind \"diff\" (default): the unified diff of the commits since base plus uncommitted and untracked files (git apply). kind \"patch\": a git format-patch mbox of the commits since base (git am); with only uncommitted changes it says so, use diff. " +
     `Returns filesChanged (status and path, at most 200, node_modules and package stores excluded and counted), base, baseCommit, head, and one page of at most maxBytes (default ${ARTIFACT_PAGE_BYTES}, at most ${ARTIFACT_MAX_PAGE_BYTES}); while truncated is true, call again with offset: nextOffset and append the pages in order. ` +
     "A delegate_task run defaults to its branch. An agent with no git working copy gets no_git_workspace: give it githubRepos. Runs one read-only git command in the agent's sandbox.",
-    {
-      taskId: z.string().min(1).describe("run:<agentKey>:<runId>, as send_message, start_agent, get_run or delegate_task return"),
-      kind: z.enum(["diff", "patch"]).optional().describe("diff (default: commits since base plus uncommitted files) or patch (git format-patch of the commits since base)"),
-      branch: z.string().min(1).optional().describe("Read this branch's commits instead of the working copy (default: the working copy, or a delegate_task's branch)"),
-      base: z.string().min(1).optional().describe("Base branch, tag or commit (default: the remote's default branch)"),
-      mountPath: z.string().min(1).optional().describe("The working copy's path under /workspace when the agent has several"),
-      offset: z.number().int().min(0).optional().describe("Byte offset of the page: 0 (default), then the previous reply's nextOffset"),
-      maxBytes: z.number().int().min(ARTIFACT_MIN_PAGE_BYTES).max(ARTIFACT_MAX_PAGE_BYTES).optional()
-        .describe(`Page size in bytes (default ${ARTIFACT_PAGE_BYTES}, ${ARTIFACT_MIN_PAGE_BYTES} to ${ARTIFACT_MAX_PAGE_BYTES})`),
-    },
-    { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    schemas.taskArtifacts,
+    READ_ANN,
     async ({ taskId, kind, branch, base, mountPath, offset, maxBytes }) => {
       const id = parseTaskId(taskId);
       if (id.kind !== "run") throw new ApiError(400, "invalid_task_id", "task_artifacts takes a run's task id, run:<agentKey>:<runId>");
