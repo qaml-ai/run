@@ -7,6 +7,7 @@
  * a normal result with where to poll next. A swarm's cursor is its completion sequence (items in the order they
  * settled, swarm/batch-engine.ts `getSwarmCompletions`), so polls resume exactly where the last one stopped.
  */
+import type { RawRegister } from "./lib/hosted-tool.ts";
 import { z } from "zod";
 import type { AgentDO } from "./agent-do.ts";
 import { getAgentStub } from "./agent/shared.ts";
@@ -52,19 +53,12 @@ export interface McpExtraLike {
   sendNotification?(notification: Record<string, unknown>): Promise<void>;
 }
 
-type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean; idempotentHint?: boolean };
-type RegisterFn = <S extends z.ZodRawShape>(
-  name: string, title: string, description: string, inputSchema: S, annotations: ToolAnn,
-  handler: (args: z.infer<z.ZodObject<S>>, extra: McpExtraLike) => Promise<unknown>,
-  options: { scope: string | readonly string[]; skipCap?: boolean },
-) => void;
-
 export interface SwarmToolDeps {
   env: Env;
   auth: AuthContext;
   tenantStub: TenantStub;
   publicOrigin: string;
-  register: RegisterFn;
+  register: RawRegister<McpExtraLike>;
   /** hosted-mcp.ts's run poll (as task_status on run: handles): the run's summary, task handle and cursor. */
   pollRunTask: (handle: { agentKey: string; runId: string }, waitMs: number, cursor: number | undefined, extra: McpExtraLike) => Promise<Record<string, unknown>>;
 }

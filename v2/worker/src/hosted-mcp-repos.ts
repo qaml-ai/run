@@ -4,6 +4,7 @@
  * Thin adapters over shared core functions in `camelfs/repo-ops.ts`, `swarm/service.ts`, `agent-deletion.ts`,
  * `agent/import-history-input.ts`, and `AgentDO`, returning cursor-bounded JSON <= 40-48 KB.
  */
+import type { RegisterFn, Signal, ToolAnn } from "./lib/hosted-tool.ts";
 import { z } from "zod";
 import { readAgentDeletionForTenant } from "./agent-deletion.ts";
 import { normalizeImportHistoryInput } from "./agent/import-history-input.ts";
@@ -37,17 +38,6 @@ import type { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type AuthContext, type Env } from "./types.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;
-type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean; idempotentHint?: boolean };
-type RegisterFn = <S extends z.ZodRawShape>(
-  name: string,
-  title: string,
-  description: string,
-  inputSchema: z.ZodObject<S>,
-  annotations: ToolAnn,
-  handler: (args: z.infer<z.ZodObject<S>>, extra: { signal: AbortSignal }) => Promise<unknown>,
-  options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean },
-) => void;
-
 const utf8 = new TextEncoder();
 const READ_ANN: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const DESTRUCTIVE_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
@@ -145,7 +135,7 @@ export interface ReposSwarmsAgentToolDeps {
   auth: AuthContext;
   tenantStub: TenantStub;
   cfs: CamelFsClient;
-  register: RegisterFn;
+  register: RegisterFn<[Signal]>;
 }
 
 function pickDefined<T extends Record<string, unknown>>(obj: T): { [K in keyof T]?: Exclude<T[K], undefined> } {

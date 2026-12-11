@@ -15,6 +15,7 @@
  * `POST /v2/workflows` with an API key.
  */
 import { DECIDE_DOC } from "./decision-docs.ts";
+import type { WorkflowRegister } from "./lib/hosted-tool.ts";
 import { z } from "zod";
 import { getAgentStub } from "./agent/shared.ts";
 import { FAN_OUT_MAX_BUDGET_USD } from "./lib/fan-out.ts";
@@ -131,18 +132,12 @@ export async function cancelWorkflowTask(env: Env, tenantStub: TenantStub, handl
   return boundWorkflowReply({ ...rest, ...(view.cancelled ? {} : { note: "Already ended." }) });
 }
 
-type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean };
-type RegisterFn = <S extends z.ZodRawShape>(
-  name: string, title: string, description: string, inputSchema: S, annotations: ToolAnn,
-  handler: (args: z.infer<z.ZodObject<S>>, extra: McpExtraLike) => Promise<unknown>, options: { scope: string | readonly string[] },
-) => void;
-
 export interface WorkflowToolDeps {
   env: Env;
   auth: AuthContext;
   tenantStub: TenantStub;
   publicOrigin: string;
-  register: RegisterFn;
+  register: WorkflowRegister<McpExtraLike>;
   /** hosted-mcp.ts's `upsert_agent` (the host agent is created with the caller's credentials). */
   upsertAgent: (input: { key: string } & Record<string, unknown>) => Promise<{ id: string }>;
 }

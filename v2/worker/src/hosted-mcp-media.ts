@@ -7,6 +7,7 @@
  * `media-core.ts`, `stateless-run.ts`, `decisions.ts`, `lib/coding-task.ts`,
  * and `lib/sandbox-dockerfile-api.ts`.
  */
+import type { RegisterFn, Signal, ToolAnn } from "./lib/hosted-tool.ts";
 import { z } from "zod";
 import { assertTenantScope } from "./auth.ts";
 import { DECISION_MODELS_DOC } from "./decision-docs.ts";
@@ -49,21 +50,6 @@ function pickDefined<T extends Record<string, unknown>>(obj: T): { [K in keyof T
   for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v;
   return out as { [K in keyof T]?: Exclude<T[K], undefined> };
 }
-
-interface McpExtraLike {
-  signal: AbortSignal;
-}
-
-type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean; idempotentHint?: boolean };
-type RegisterFn = <S extends z.ZodRawShape>(
-  name: string,
-  title: string,
-  description: string,
-  inputSchema: z.ZodObject<S>,
-  annotations: ToolAnn,
-  handler: (args: z.infer<z.ZodObject<S>>, extra: McpExtraLike) => Promise<unknown>,
-  options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean },
-) => void;
 
 const READ_ANN: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const READ_OPEN_ANN: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
@@ -227,7 +213,7 @@ export interface MediaToolDeps {
   ctx: Pick<ExecutionContext, "waitUntil">;
   auth: AuthContext;
   publicOrigin: string;
-  register: RegisterFn;
+  register: RegisterFn<[Signal]>;
 }
 
 const AGENT_KEY_OR_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
