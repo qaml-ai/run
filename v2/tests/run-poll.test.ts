@@ -459,10 +459,11 @@ describe("bounded run replies (task_status, get_run, REST run reads)", () => {
     const reply = await followAndSummarizeRun(stubFor(run) as never, agent, run, 0, extra() as never) as Record<string, any>;
     assert.deepEqual(reply.filesChanged, own);
     assert.equal(reply.filesChangedCount, 4_912);
+    assert.equal(reply.filesChangedSource, "sandbox_writes");
     assert.equal(reply.filesChangedHidden, 4_900);
     assert.equal(reply.filesChangedTruncated, false);
     assert.equal(reply.truncated, undefined);
-    assert.deepEqual(boundFilesChanged(reply.filesChanged), { filesChanged: own, filesChangedCount: 12, filesChangedHidden: 0, filesChangedTruncated: false });
+    assert.deepEqual(boundFilesChanged(reply.filesChanged), { filesChangedSource: "sandbox_writes", filesChanged: own, filesChangedCount: 12, filesChangedHidden: 0, filesChangedTruncated: false });
     const once = publicRunRecord(run);
     assert.deepEqual(publicRunRecord(once), once, "bounding twice changes nothing");
   });
@@ -514,6 +515,15 @@ describe("bounded run replies (task_status, get_run, REST run reads)", () => {
     assert.ok(bytes(sent(reply)) <= 1_000);
   });
 
+  it("labels sandbox writes including Git metadata on coding task polls", async () => {
+    const run = settled({ filesChanged: ["repo/.git/index", "repo/.git/HEAD", "repo/README.md"] });
+    const reply = await followAndSummarizeRun(stubFor(run) as never, agent, run, 0, extra() as never) as Record<string, unknown>;
+    assert.equal(reply.filesChangedSource, "sandbox_writes");
+    assert.equal(reply.filesChangedCount, 3);
+    assert.equal(reply.filesChangedHidden, 2);
+    assert.deepEqual(reply.filesChanged, ["repo/README.md"]);
+  });
+
   it("a normal small run is unchanged", async () => {
     const run = settled({
       text: "Fixed the bug.", output: { ok: true }, toolCalls: [{ id: "c1", name: "bash", ok: true }],
@@ -535,6 +545,7 @@ describe("bounded run replies (task_status, get_run, REST run reads)", () => {
     assert.deepEqual(rest.filesChanged, ["src/a.ts", "src/b.ts"]);
     assert.equal(rest.text, "Fixed the bug.");
     assert.equal(rest.filesChangedCount, 2);
+    assert.equal(rest.filesChangedSource, "sandbox_writes");
   });
 
   it("REST run reads keep filesChanged an array of strings, bounded, with the count fields", () => {

@@ -563,6 +563,9 @@ export default {
     assert.ok(item0.repoId && item0.repoId !== srcRepoId && item0.forkCommit && item0.headCommit !== item0.forkCommit);
     assert.deepEqual(item0.diffStat, { added: 0, modified: 2, deleted: 0, totalFiles: 2 });
     assert.equal(item2.repoId, undefined);
+    assert.ok(item2.forkCommit);
+    assert.equal(item2.headCommit, item2.forkCommit);
+    assert.equal(item2.diffStat.totalFiles, 0);
     assert.ok((await testOp("item-provenance", { swarmId, idx: 0 })).json.fork_tree);
 
     const visibleIds = new Set(((await api("GET", "/v2/repos")).json.repos as Array<{ repoId: string }>).map((r) => r.repoId));

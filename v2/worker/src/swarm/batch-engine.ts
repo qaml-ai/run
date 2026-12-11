@@ -1493,15 +1493,17 @@ export function driveSwarm(t: Agent): Promise<void> {
           const listed = await cfs.listRefs(finalLineage).catch(() => ({ refs: [] as Array<{ name: string; commit: string; tree: string }> }));
           const refRow = finalBranch ? listed.refs.find((r) => r.name === finalBranch) : undefined;
           if (refRow) {
-            if (refRow.tree === finalForkTree && !keepAgent) {
-              emptyForkToDelete = finalRepoId; finalRepoId = null; finalForkCommit = null;
-            } else {
-              finalHeadCommit = refRow.commit;
-              if (refRow.tree === finalForkTree) finalDiffStat = { added: 0, modified: 0, deleted: 0, totalFiles: 0 };
-              else {
-                const diffRes = await computeRepoDiff(cfs, finalLineage, { from: finalForkCommit, to: refRow.commit, defaultRef: finalBranch ?? refRow.name, statOnly: true, excludeNoise: true }).catch(() => null);
-                if (diffRes) finalDiffStat = diffRes.summary;
+            finalHeadCommit = refRow.commit;
+            if (refRow.tree === finalForkTree) {
+              finalDiffStat = { added: 0, modified: 0, deleted: 0, totalFiles: 0 };
+              if (!keepAgent) {
+                emptyForkToDelete = finalRepoId;
+                finalRepoId = null;
+                finalHeadCommit = finalForkCommit;
               }
+            } else {
+              const diffRes = await computeRepoDiff(cfs, finalLineage, { from: finalForkCommit, to: refRow.commit, defaultRef: finalBranch ?? refRow.name, statOnly: true, excludeNoise: true }).catch(() => null);
+              if (diffRes) finalDiffStat = diffRes.summary;
             }
           }
         }

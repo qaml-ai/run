@@ -1,3 +1,4 @@
+import { isSwarmItemRef, swarmCheckpointFilter } from "./swarm-checkpoint.ts";
 import { DurableObject } from "cloudflare:workers";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
@@ -164,6 +165,7 @@ const isVmRootUsers = (vm: Pick<VmRow, "root_users" | "access_key">): boolean =>
 type TreeUpdate = { path: string; entry: TreeEntry | null };
 
 interface StagedWorkspaceDelta {
+  filtered?: boolean;
   updates: TreeUpdate[];
   deltaIds: string[];
   chunks: number;
@@ -4425,7 +4427,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const staged: StagedWorkspaceDelta = { updates: [], deltaIds: [], chunks: 0, twoPhase: true, timing: newCommitTiming(), skipped: [] };
     // A read-only workspace is mounted read-only: it never has changes and never produces a commit.
     // (Its daemon would refuse the collect with 409 workspace_read_only.)
-    if (accessFromKey(this.getVmRow(vmId)?.access_key).readOnly) return staged;
+    const vm = this.getVmRow(vmId);
+    if (accessFromKey(vm?.access_key).readOnly) return staged;
+    const include = vm?.ref.startsWith("refs/heads/swarm/") && isSwarmItemRef(this.requireLineage().lineage, vm.ref)
+      ? swarmCheckpointFilter(await this.getTreeFast((await this.getCommitFast(vm.head_commit)).tree), (hash) => this.getBlobFast(hash))
+      : undefined;
     if (!first) await this.flushPendingAcks(vmId);
     const seen = new Set<string>();
     let directR2Puts = 0;
@@ -4441,6 +4447,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         const chunk = await (ahead ?? collect(afterPath));
         ahead = null;
         staged.timing.collectWaitMs += Date.now() - waitStart;
+        // Filter before blob admission and upload. Keep the daemon's original cursor and ack the whole chunk.
+        if (include) {
+          const kept: typeof chunk.puts = [];
+          for (const put of chunk.puts ?? []) {
+            if (await include(exactWorkspacePath(put.path))) kept.push(put);
+            else staged.filtered = true;
+          }
+          chunk.puts = kept;
+        }
         // One batch stays within MAX_DIRECT_R2_PUTS_PER_COMMIT storage requests: a chunk that would pass it waits for
         // the next batch (checkpointWorkspace), unless it is the batch's first (a chunk is bounded by its own options).
         // Each staged chunk costs two more requests (its collect and its storage admission), and a batch stages at most
@@ -5001,12 +5016,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             opts.eventSource ?? "agent",
           );
           publishMs += Date.now() - publishStart;
+          if (cr.changed || staged.filtered) await this.ackWorkspaceDelta(vmId, staged);
           if (cr.changed) {
-            await this.ackWorkspaceDelta(vmId, staged);
             files.push(...cr.filesChanged);
             last = { ...cr, filesChanged: [...files] };
             committed++;
           }
+        } else if (staged.filtered) {
+          // A cache-only batch advances the live baseline without publishing an empty commit.
+          await this.ackWorkspaceDelta(vmId, staged);
         }
         if (!staged.more) {
           if (last) delete last.pending;

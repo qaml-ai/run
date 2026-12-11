@@ -206,9 +206,5 @@ export function registerWorkflowTools(d: WorkflowToolDeps): void {
     { scope: "agent:run" });
 }
 
-/**
- * run_workflow's description, and read_docs topic `workflows` (one text: the bundle budget is tight;
- * docs/skills/camelrun-workflows/SKILL.md is the long form).
- */
 export const RUN_WORKFLOW_DOC = `Run long work asynchronously in the cloud (delegate_task: one coding task; fan_out: one prompt over a list; run_workflow: steps, loops, mixed workers). validateOnly: true checks syntax, methods, definitions and models free (plan.models). Returns taskId at once; notify.webhook gets a signed task.* event per outcome, or poll task_status until completed, failed, stopped or idle; results report perModel spend.
-code: async function body; camelrun (alias wf) in scope: camelrun.run(target, prompt, { model? }), camelrun.map(items, (item, i, itemWf) => ...) (itemWf after an await), camelrun.parallel, camelrun.phase, camelrun.step, camelrun.sleep, camelrun.agent(prompt, { model? }), camelrun.bash (needs repo). Optional top-level model sets the host default. No tokens in code.`;
+code: async function body; camelrun (alias wf) in scope: camelrun.run(target, prompt, { model? }), camelrun.map(items, (item, i, itemWf) => ...) (itemWf after an await), camelrun.parallel, camelrun.phase, camelrun.step, camelrun.sleep, camelrun.agent(prompt, { model? }), camelrun.bash (needs repo). Without repo, camelrun.agent has no tools (no web or shell), even with a model override. For lookups use camelrun.run({ config: { builtins: ["web_fetch", "web_search"] } }, prompt). Optional top-level model sets the host default. No tokens in code.`;

@@ -178,7 +178,7 @@ Most tools accept either an agent's key or its ID (agt_...).
   returns newEvents since cursor (type, seq, tool name or short text; at most 50 events / 20 KB) and the next cursor.
   Call again with that cursor until status is completed, failed, cancelled or input_required.
   A run reply is at most 40 KB with taskId, status and cursor first; filesChanged lists at most 50 paths (caches such
-  as node_modules and the pnpm store left out, filesChangedCount counts all); a shortened field is named in truncated
+  as node_modules and the pnpm store left out, filesChangedCount counts all sandbox writes including .git); a shortened field is named in truncated
   with where to read the rest.
 - For long work: send_message({ ..., wait: false }), then poll task_status with the returned taskId and cursor.
 - taskId format: run:<agentKey>:<runId>, swarm:<id> or workflow:<agentKey>:<id>. Progress notifications (_meta.progressToken) keep working while a call waits.
@@ -213,7 +213,7 @@ Most tools accept either an agent's key or its ID (agt_...).
   Waits (send_message, start_agent, answer_input, get_run, task_status) are capped at 45 s; a run still going returns
   status "running" with taskId and cursor: poll task_status. A run reply is at most 40 KB with taskId, status and
   cursor first; filesChanged lists at most 50 paths (caches such as node_modules left out, filesChangedCount counts
-  all), and anything shortened is named in truncated with where to read the rest.
+  all sandbox writes including .git), and anything shortened is named in truncated with where to read the rest.
   If a run returns status "input_required", inspect pending inputs via list_inputs and resume with answer_input.
   Parked background workflows waiting on ask_human, approval, signed-MCP, or MCP task input_required waits also appear
   in list_inputs (under workflowWaits[]), and resume via answer_input (using inputId or waitId, and actor if required).`,
@@ -240,7 +240,18 @@ Tools: list_skills, get_skill, upsert_skill, delete_skill.
 - Skills are tenant-scoped markdown bundles (slug like "team/deploy-guide", optional tags and reference files).
 - Attach skills to agents or definitions via skills: ["team/*"] and include "skills" in builtins so agents can discover and read them on demand.`,
 
-  workflows: RUN_WORKFLOW_DOC,
+  workflows: `# Workflows
+${RUN_WORKFLOW_DOC}
+
+Use agent for synthesis from supplied data. Use run for independent workers. Each worker needs its own tools.
+For example, pass this code to run_workflow with budgetUsd and validateOnly: true. Check plan.warnings, then omit validateOnly to run it.
+
+const rows = await camelrun.map(["hono", "zod"], (pkg, i, itemWf) =>
+  itemWf.run({ config: { builtins: ["web_fetch", "web_search"] } },
+    "Fetch https://registry.npmjs.org/" + pkg + "/latest and report name, version and license."));
+return rows.map(row => row.text);
+
+Inside map, use itemWf for steps after an await. With repo, agent uses the repository's coding agent.`,
 
   evals: EVALS_MCP_DOC,
 
@@ -274,17 +285,30 @@ const ALL_DOC_TOPICS = Object.keys(CAMELRUN_DOCS) as CamelRunDocTopic[];
 const PER_AGENT_DOC_TOPICS: readonly CamelRunDocTopic[] = ["index", "overview", "mcp"];
 const MCP_RESOURCE_NOT_FOUND = -32002;
 
-const DOC_ALIASES: Record<string, CamelRunDocTopic> = {
-  "": "index", index: "index", "llms.txt": "index", overview: "overview", quickstart: "overview",
-  mcp: "mcp", "guides/mcp-server": "mcp", "reference/cli": "mcp",
-  agents: "agents", definitions: "agents", "guides/definitions": "agents", "guides/tools": "agents",
-  schedules: "schedules", workflows: "workflows", camelfs: "camelfs", repos: "camelfs", skills: "skills", evals: "evals", auth: "auth",
+// Public guides and reference pages share concise topics. Keep unknown paths unknown.
+const DOC_ALIASES: Partial<Record<CamelRunDocTopic, string[]>> = {
+  index: ["", "readme", "llms.txt", "llms-full.txt"],
+  overview: [
+    "quickstart", "concepts", "compatibility", "pricing", "production", "apply", "errors", "events", "limits", "sdk",
+    "terraform", "end-user-auto-top-up", "end-user-credits", "migrate-from-bedrock-agentcore",
+    "migrate-from-claude-managed-agents", "migrate-from-langgraph-deep-agents", "migrate-from-openai-agents",
+  ],
+  mcp: ["mcp-server", "cli", "swarms-from-mcp", "coding-agent-github"],
+  agents: [
+    "definitions", "tools", "browser", "channels", "custom-models", "decisions", "dreaming", "human-input", "images",
+    "multi-agent", "multi-user", "projects", "session-transcripts", "slack", "stateless-runs", "structured-output",
+    "voice-calls", "voice", "webhooks",
+  ],
+  camelfs: ["repos", "files", "computers"],
+  schedules: ["monitors", "triggers"],
+  auth: ["vault", "github-apps", "models-and-keys", "proxied-credentials", "workload-authorization-grants"],
+  workflows: ["camelrun-workflows/skill"],
+  skills: ["skill"],
 };
 
-function resolveCamelRunDocTopic(raw: string): CamelRunDocTopic | undefined {
-  const normalized = raw.trim().toLowerCase().replace(/^\/+/, "").replace(/^docs\//, "").replace(/\.md$/, "");
-  const topic = DOC_ALIASES[normalized];
-  return topic && Object.hasOwn(CAMELRUN_DOCS, topic) ? topic : undefined;
+export function resolveCamelRunDocTopic(raw: string): CamelRunDocTopic | undefined {
+  const slug = raw.trim().toLowerCase().replace(/^(?:\.\/|\/+)?(?:docs\/)?(?:guides\/|reference\/|skills\/)?/, "").replace(/\.md$/, "");
+  return ALL_DOC_TOPICS.find((topic) => topic === slug || DOC_ALIASES[topic]?.includes(slug));
 }
 
 function renderCamelRunDoc(topic: CamelRunDocTopic, publicOrigin: string): string {
@@ -1616,7 +1640,7 @@ export function createTenantMcpServer(
     }, "agent:read");
 
   register("task_status", "Task status",
-    `Status of a task by its taskId: run:<agentKey>:<runId> (send_message, start_agent, get_run, delegate_task), swarm:<id> (fan_out) or workflow:<agentKey>:<id> (run_workflow). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}). A run returns status, the reply when settled, newEvents since cursor and the next cursor. A swarm returns state, progress { done, total, completed, failed, costUsd }, newItems (index, status, short summary, cost) settled since cursor and the next cursor. Status running is normal: call again with the returned cursor until the task is completed, failed, cancelled, input_required, stopped or idle. A reply is at most 40 KB, taskId, status and cursor first; a shortened field is named in truncated.`,
+    `Status of a task by its taskId: run:<agentKey>:<runId> (send_message, start_agent, get_run, delegate_task), swarm:<id> (fan_out) or workflow:<agentKey>:<id> (run_workflow). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}). A run returns status, the reply when settled, newEvents since cursor and the next cursor. filesChangedCount counts distinct sandbox paths written, including .git. Use task_artifacts filesCount for the Git diff. A swarm returns state, progress { done, total, completed, failed, costUsd }, newItems (index, status, short summary, cost) settled since cursor and the next cursor. Status running is normal: call again with the returned cursor until the task is completed, failed, cancelled, input_required, stopped or idle. A reply is at most 40 KB, taskId, status and cursor first; a shortened field is named in truncated.`,
     {
       taskId: z.string().min(1).max(300).describe("Task handle: run:<agentKey>:<runId>, swarm:<id> or workflow:<agentKey>:<id>"),
       waitSeconds: waitSecondsSchema.optional(),

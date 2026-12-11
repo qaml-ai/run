@@ -165,8 +165,44 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
     const stop = (vmId: string) => testPost<{ state: string }>(`/_test/stop-vm/${lineage}/${encodeURIComponent(vmId)}`, {});
     const hook = (at: string, ms = 0) => testPost(`/_test/checkpoint-hook/${lineage}`, { at, ms });
     const read = async (path: string) => (await camel.repos.read(repo.repoId, { path })).content;
-    return { camel, repo, holder, boot, exec, stop, hook, read };
+    return { camel, apiKey, repo, holder, boot, exec, stop, hook, read };
   }
+
+  it("repo swarm shell checkpoints leave caches live but only commit tracked or non-ignored work", async () => {
+    const t = await setup("cf-swarm-install");
+    await t.camel.repos.write(t.repo.repoId, { message: "base", puts: [
+      { path: ".gitignore", content: "dist/\n*.log\n" },
+      { path: "src/.gitignore", content: "!keep.log\n" },
+      { path: "node_modules/tracked", content: "original" },
+      { path: "dist/tracked", content: "original" },
+    ] });
+    const install = "mkdir -p .local/share/pnpm/store src/.cache; touch .local/share/pnpm/store/blob src/.cache/temp node_modules/new dist/new debug.log";
+    const bash = (command: string) => `[CALL:bash ${JSON.stringify({ command })}]`;
+    const response = await fetch(`${workerUrl}/v2/swarms`, {
+      method: "POST", headers: { Authorization: `Bearer ${t.apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        repo: t.repo.repoId, target: { config: { model: "mock/default", builtins: ["bash"] } }, wait: true,
+        items: [bash(install), bash(install) + bash("test -f node_modules/new && echo changed > node_modules/tracked && rm dist/tracked && touch src/keep.log")],
+      }),
+    });
+    const result = await response.json() as { items: Array<{
+      status: string; headCommit: string; forkCommit: string; filesChangedCount: number; diffStat: { totalFiles: number };
+    }> };
+    assert.equal(response.status, 200, JSON.stringify(result));
+    const [empty, mixed] = result.items;
+    assert.equal(empty!.status, "completed", JSON.stringify(empty));
+    assert.ok(empty!.forkCommit);
+    assert.equal(empty!.headCommit, empty!.forkCommit);
+    assert.equal(empty!.filesChangedCount, 0);
+    assert.equal(mixed!.status, "completed", JSON.stringify(mixed));
+    assert.equal(mixed!.filesChangedCount, 3, JSON.stringify(mixed));
+    assert.equal(mixed!.diffStat.totalFiles, 3);
+    const { vmId } = await t.boot();
+    const normal = await t.exec(vmId, "touch node_modules/new");
+    assert.deepEqual(normal.commit.filesChanged, ["node_modules/new"]);
+    await t.stop(vmId);
+    await t.camel.close();
+  });
 
   it("a file-tool write after the collect wins over the checkpoint, live and after a fresh mount", async () => {
     const t = await setup("cf-stale-checkpoint");

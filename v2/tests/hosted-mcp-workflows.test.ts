@@ -13,7 +13,7 @@
  */
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
@@ -44,7 +44,19 @@ const cfHooks = registerHooks({
 });
 const { waitWorkflowSliced } = await import("../worker/src/hosted-mcp-workflows.ts");
 const { clearWorkflowAgents, markWorkflowAgent } = await import("../worker/src/tenant/task-control.ts");
+const { resolveCamelRunDocTopic } = await import("../worker/src/hosted-mcp.ts");
 cfHooks.deregister();
+
+it("resolves every public guide and reference page to a hosted docs topic", () => {
+  for (const dir of ["guides", "reference"]) {
+    for (const name of readdirSync(new URL(`../../docs/${dir}/`, import.meta.url))) {
+      if (name.endsWith(".md")) assert.ok(resolveCamelRunDocTopic(`docs/${dir}/${name}`), name);
+    }
+  }
+  assert.equal(resolveCamelRunDocTopic("guides/missing.md"), undefined);
+  assert.equal(resolveCamelRunDocTopic("guides/definitions.md"), "agents");
+  assert.equal(resolveCamelRunDocTopic("reference/cli.md"), "mcp");
+});
 
 const ADMIN_SECRET = "test-admin-secret-mcp-workflows";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -314,6 +326,11 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.match(docs.text, /perModel/);
     assert.match(docs.text, /itemWf/);
     assert.match(docs.text, /validateOnly/);
+    assert.match(tool.description, /camelrun.agent has no tools.*web_fetch.*web_search/);
+    assert.match(docs.text, /itemWf.run.*web_fetch/);
+    for (const path of ["guides/workflows.md", "workflows.md", "/docs/guides/Workflows.MD", "skills/camelrun-workflows/SKILL.md"]) {
+      assert.equal((await call("read_docs", { path })).text, docs.text);
+    }
 
     for (const args of [{ code: "return 1;" }, { code: "return 1;", budgetUsd: 51 }, { code: "return 1;", budgetUsd: 0 }]) {
       const refused = await call("run_workflow", args);
@@ -343,6 +360,19 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     // The account key may omit a budget on REST; over MCP it is required and capped, and the plan says so.
     assert.equal(ok.json.plan.budget.required, true);
     assert.equal(ok.json.plan.budget.maxUsd, 50);
+
+    for (const code of ["return camelrun.agent('x')", "return wf.map([1], (x,i,itemWf) => itemWf.agent('x'))"]) {
+      const check = await call("run_workflow", { code, budgetUsd: 1, validateOnly: true });
+      assert.equal(check.json.valid, true, check.text);
+      assert.match(check.json.plan.warnings[0].message, /no tools/);
+      assert.match(check.json.warnings[0].fixHint, /camelrun.run.*web_fetch/);
+    }
+    const lookup = await call("run_workflow", {
+      code: 'return wf.run({ config: { builtins: ["web_fetch", "web_search"] } }, "lookup")',
+      budgetUsd: 1, validateOnly: true,
+    });
+    assert.equal(lookup.json.valid, true, lookup.text);
+    assert.deepEqual(lookup.json.warnings, []);
 
     const badStepModel = await call("run_workflow", {
       code: "return (await camelrun.run({ config: { model: 'nonexistent/step-model' } }, 'x')).text;",

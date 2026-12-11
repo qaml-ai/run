@@ -507,11 +507,11 @@ export async function computeRepoDiff(
   const excludeNoise = Boolean(opts.excludeNoise);
   const fromMap = new Map<string, CamelFsLsEntry>();
   for (const ent of fromLs.entries) {
-    if (ent.type === "file" && (!excludeNoise || !isNoisePath(ent.path))) fromMap.set(ent.path, ent);
+    if (ent.type === "file") fromMap.set(ent.path, ent);
   }
   const toMap = new Map<string, CamelFsLsEntry>();
   for (const ent of toLs.entries) {
-    if (ent.type === "file" && (!excludeNoise || !isNoisePath(ent.path))) toMap.set(ent.path, ent);
+    if (ent.type === "file" && (!excludeNoise || fromMap.has(ent.path) || !isNoisePath(ent.path))) toMap.set(ent.path, ent);
   }
 
   const allPaths = Array.from(new Set([...fromMap.keys(), ...toMap.keys()])).sort((a, b) =>
