@@ -289,7 +289,7 @@ async function runJev(
 }
 
 /** A host failure is a 502 model_error with the provider's message; our own errors (unavailable, mismatch) stay. */
-async function mapDecisionHostError<T>(signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> {
+export async function mapDecisionHostError<T>(signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> {
   try {
     return await call();
   } catch (err) {
@@ -305,7 +305,7 @@ function optionalString(value: unknown, field: string): string | undefined {
   return value.trim() || undefined;
 }
 
-function validateCommonOptions(req: DecisionCommonOptions): {
+export function validateCommonOptions(req: DecisionCommonOptions): {
   keyScope: string | null;
   actor: string | undefined;
   maxUsd: number | undefined;
@@ -709,15 +709,19 @@ interface DecisionItemUsage {
   costSource?: CostSource;
 }
 
-interface DecisionContext {
+interface SettlementContext {
   env: Env;
   tenantId: string;
   model: string;
-  keyScope: string | null;
   actor?: string;
   isByok: boolean;
-  prefetchedCredentials?: Record<string, ProviderCredentials | null>;
   decisionId: string;
+  surface?: "extraction";
+}
+
+interface DecisionContext extends SettlementContext {
+  keyScope: string | null;
+  prefetchedCredentials?: Record<string, ProviderCredentials | null>;
 }
 
 /** Runs mock, Jev, or streaming LLM evaluation with shared metering and pending-cost handling. */
@@ -834,6 +838,20 @@ async function evaluateStructuredItem(params: {
   });
 }
 
+export async function platformBudgetUsd(
+  env: Env, tenantId: string, model: string, surface: "decision" | "extraction",
+  maxUsd?: number, billing?: PlatformBilling | null,
+): Promise<number | undefined> {
+  const profile = billing ?? await getTenantStub(env, tenantId).getProfile();
+  const available = await withFundingReport(env, { tenantId, model, billing: "platform", surface },
+    () => assertPlatformFunds(profile, model, Boolean(platformCreditReserve(env, tenantId))));
+  return Number.isFinite(available) ? Math.min(maxUsd ?? available, available) : maxUsd;
+}
+
+export function checkEstimatedCost(estimated: number, budgetUsd: number, message: string): void {
+  if (estimated > budgetUsd) throw new ApiError(402, "spend_limit", message);
+}
+
 async function resolveProviderContext(
   env: Env,
   tenantId: string,
@@ -856,13 +874,7 @@ async function resolveProviderContext(
     ? { isByok: false, prefetchedProvider: undefined }
     : await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
   if (resolved.isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, billing?.balanceUsd);
-  let budgetUsd = maxUsd;
-  if (!resolved.isByok) {
-    const profile = billing ?? await getTenantStub(env, tenantId).getProfile();
-    const available = await withFundingReport(env, { tenantId, model, billing: "platform", surface: "decision" },
-      () => assertPlatformFunds(profile, model, Boolean(platformCreditReserve(env, tenantId))));
-    if (Number.isFinite(available)) budgetUsd = Math.min(maxUsd ?? available, available);
-  }
+  const budgetUsd = resolved.isByok ? maxUsd : await platformBudgetUsd(env, tenantId, model, "decision", maxUsd, billing);
   assertPlatformModelPriced(model, resolved.isByok, env);
   await assertModelCostResolved(env, tenantId, model, resolved.isByok);
   return {
@@ -875,7 +887,7 @@ async function resolveProviderContext(
 }
 
 /** A decision call's id: its settlement is `dec:<id>`, and its model calls' analytics carry it as the run id. */
-function decisionId(): string {
+export function decisionId(): string {
   return randomId("d", 8);
 }
 
@@ -890,8 +902,8 @@ async function settleDecisionUsage(params: {
   costSource?: CostSource;
   actor?: string;
   isByok: boolean;
-  /** The decision's id (`decisionId()`), also its model calls' correlation id in analytics. */
-  decisionId: string;
+  refId: string;
+  source: string;
   /** Metered provider responses the charge covers (a batch's items); one when omitted. */
   responseCount?: number;
 }): Promise<void> {
@@ -903,7 +915,7 @@ async function settleDecisionUsage(params: {
   // A BYOK decision paid its provider directly and used no VM time: the platform-paid amount is $0
   // (the catalog cost stays in the response for the caller's information), and usage is recorded as own-key.
   await settleUsageNow(env, tenantId, {
-    refId: `dec:${params.decisionId}`,
+    refId: params.refId,
     ...(params.responseCount !== undefined ? { responseCount: params.responseCount } : {}),
     model,
     inputTokens,
@@ -912,10 +924,10 @@ async function settleDecisionUsage(params: {
     vmMs: 0,
     costUsd: isByok ? 0 : costUsd,
     ...(costSource ? { costSource } : {}),
-    note: "POST /v2/decisions",
+    note: params.source,
     ...(actor ? { actor } : {}),
     ...(isByok ? { byok: true } : {}),
-  }, "POST /v2/decisions");
+  }, params.source);
 }
 
 async function prepareDecisionContext(
@@ -933,16 +945,14 @@ async function prepareDecisionContext(
     const concrete = concreteModelId(model, env);
     await warmOpenRouterPrice(concrete);
     const est = estimateTokensFn();
-    if (estimatePiCostUsd(concrete, est.inputTokens, est.outputTokens) > budgetUsd) {
-      throw new ApiError(402, "spend_limit", budgetMessage);
-    }
+    checkEstimatedCost(estimatePiCostUsd(concrete, est.inputTokens, est.outputTokens), budgetUsd, budgetMessage);
   }
   return { env, tenantId, model, keyScope, actor, isByok, prefetchedCredentials, decisionId: decisionId() };
 }
 
 /** Runs a decision body and settles any recorded usage once in `finally` (rethrowing settlement errors on success, logging `settlement_dropped` on failure). */
-async function withDecisionSettlement<T>(
-  ctx: DecisionContext,
+export async function withDecisionSettlement<T>(
+  ctx: SettlementContext,
   fn: (recordUsage: (usage: DecisionItemUsage, responseCount?: number) => void) => Promise<T>,
 ): Promise<T> {
   let hasUsage = false;
@@ -968,6 +978,8 @@ async function withDecisionSettlement<T>(
   } finally {
     const settledCostUsd = responses !== undefined ? Number(costUsd.toFixed(8)) : costUsd;
     if (hasUsage && (settledCostUsd > 0 || inputTokens > 0 || outputTokens > 0)) {
+      const source = ctx.surface === "extraction" ? "codemode camelrun.extract" : "POST /v2/decisions";
+      const refId = `${ctx.surface === "extraction" ? "ext" : "dec"}:${ctx.decisionId}`;
       const settle = settleDecisionUsage({
         env: ctx.env,
         tenantId: ctx.tenantId,
@@ -979,7 +991,8 @@ async function withDecisionSettlement<T>(
         ...(costSource ? { costSource } : {}),
         actor: ctx.actor,
         isByok: ctx.isByok,
-        decisionId: ctx.decisionId,
+        refId,
+        source,
         ...(responses !== undefined ? { responseCount: responses } : {}),
       });
       if (succeeded) {
@@ -988,9 +1001,9 @@ async function withDecisionSettlement<T>(
         await settle.catch((error: unknown) => {
           logSettlementFailure({
             event: "settlement_dropped",
-            source: "POST /v2/decisions",
+            source,
             tenantId: ctx.tenantId,
-            refId: `dec:${ctx.decisionId}`,
+            refId,
             costUsd: ctx.isByok ? 0 : settledCostUsd,
             error,
             analytics: ctx.env.ANALYTICS,

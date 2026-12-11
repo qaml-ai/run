@@ -8,6 +8,7 @@ import { createChannelToolExtension } from "../channels/agent-tool.ts";
 import { createCamelRunSwarmExtension } from "../swarm/extension.ts";
 import { requireProductionBinding } from "../lib/runtime-env.ts";
 import { defineExtension, defineTool, section, type Extension, type TaskId, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
+import { runExtraction } from "../extractions.ts";
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
@@ -864,6 +865,29 @@ export function buildCodemodeFsGlobals(t: Engine): CodemodeGlobal[] {
   });
 }
 
+function buildCodemodeExtraction(t: Engine): CodemodeGlobal {
+  return {
+    name: "camelrun.extract",
+    async execute(args, _api, context) {
+      const tracker = getOrRehydrateActiveTracker(t);
+      if (tracker && tracker.spendLimitUsd !== null && runSpendUsd(tracker) >= 2 * tracker.spendLimitUsd) {
+        throw new ApiError(402, "spend_limit_exceeded", "Run spend limit exceeded");
+      }
+      const result = await runExtraction(t.host.env, t.host.getConfig().tenantId, args, {
+        signal: context.abortSignal,
+        actor: tracker?.actor,
+        onCost(usd) {
+          // MONEY: already settled separately. Count against the run without charging it again.
+          if (!tracker) return;
+          tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + usd).toFixed(8));
+          persistTrackerProgress(t, tracker);
+        },
+      });
+      return JSON.parse(JSON.stringify(result));
+    },
+  };
+}
+
 export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Promise<void> {
   const snap = t.registry.snapshot();
 
@@ -982,7 +1006,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         env: t.host.env,
         instanceName: () => `${t.host.getConfig().id}:root`,
         models: false,
-        globals: buildCodemodeFsGlobals(t),
+        globals: [...buildCodemodeFsGlobals(t), buildCodemodeExtraction(t)],
       }),
     );
   }

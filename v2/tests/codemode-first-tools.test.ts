@@ -441,6 +441,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
           TOOL_IDENTITY_ISSUER: "http://127.0.0.1:9/v2",
           TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
         },
+        services: [{ binding: "AI", service: "camelrun-codemode-first-test", entrypoint: "FakeClairic" }],
         durable_objects: {
           bindings: [
             { name: "TENANT_DO", class_name: "TenantDO" },
@@ -583,6 +584,22 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     for (const callable of ["grep_files", "list_files", "delete_file"]) {
       assert.match(filesSys, new RegExp(`### \`${callable}\``), `missing ${callable} in <codemode>`);
     }
+  });
+
+  it("advertises Clairic and returns its typed answer through the codemode sandbox", async () => {
+    const agent = await putAgent("clairic", { model: "anthropic/claude-haiku-5-5", builtins: ["codemode"] });
+    const before = modelBodies.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        const r = await camelrun.extract({ state: "Invoice INV-2291", fields: { invoice: { type: "text" } } });
+        return [r.answers.invoice.value, r.usage.passes, r.costUsd].join("|");
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    const run = await agent.run("Extract the invoice number");
+    assert.equal(run.status, "completed");
+    assert.match(systemTextOf(modelBodies[before]!), /camelrun\.extract/);
+    assert.match(JSON.stringify(modelBodies[before + 1]!.messages), /INV-2291\|3\|0\.0001572/);
   });
 
   it("wraps mock-provider codemode-only directives, persists codemode_nested_calls, and hydrates getHistory()", async () => {
