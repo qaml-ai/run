@@ -61,6 +61,7 @@ func (f *FakeClient) Stream(ctx context.Context, req Request, onEvent func(Strea
 			Text:       reply,
 			StopReason: "stop",
 			Model:      req.Model,
+			Provider:   "mock",
 			Usage:      Usage{InputTokens: 12, OutputTokens: 6, CostSource: "estimate"},
 		}
 		if onEvent != nil {
@@ -101,6 +102,7 @@ func (f *FakeClient) Stream(ctx context.Context, req Request, onEvent func(Strea
 		ToolCalls:  turn.ToolCalls,
 		StopReason: stop,
 		Model:      req.Model,
+		Provider:   "mock",
 		Usage: Usage{
 			InputTokens:   turn.InputTokens,
 			OutputTokens:  turn.OutputTokens,

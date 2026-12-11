@@ -108,13 +108,102 @@ type Registry struct {
 	mcpCache map[string][]mcpclient.DiscoveredTool
 }
 
-// NewRegistry creates a tool Registry.
+// NewRegistry creates a tool Registry with SSRF-protected outbound HTTP transport.
 func NewRegistry(allowLoopbackURLs bool) *Registry {
-	return &Registry{
+	reg := &Registry{
 		builtins:          make(map[string]registeredEntry),
 		allowLoopbackURLs: allowLoopbackURLs,
-		httpClient:        &http.Client{Timeout: 30 * time.Second},
 		mcpCache:          make(map[string][]mcpclient.DiscoveredTool),
+	}
+	reg.httpClient = reg.newSafeHTTPClient(30 * time.Second)
+	return reg
+}
+
+func isForbiddenIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	// Block CGNAT 100.64.0.0/10 as well.
+	if v4 := ip.To4(); v4 != nil && v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+		return true
+	}
+	return false
+}
+
+func isForbiddenHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+		return true
+	}
+	return false
+}
+
+func (r *Registry) resolveAndValidateIPs(ctx context.Context, host string) ([]net.IPAddr, error) {
+	if isForbiddenHostname(host) {
+		return nil, fmt.Errorf("url_not_allowed: internal/loopback host forbidden (%s)", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isForbiddenIP(ip) {
+			return nil, fmt.Errorf("url_not_allowed: private/loopback IP %s forbidden", host)
+		}
+		return []net.IPAddr{{IP: ip}}, nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("url_not_allowed: DNS lookup failed for %q: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("url_not_allowed: no addresses resolved for %q", host)
+	}
+	for _, ipa := range ips {
+		if isForbiddenIP(ipa.IP) {
+			return nil, fmt.Errorf("url_not_allowed: resolved private/loopback IP %s forbidden", ipa.IP.String())
+		}
+	}
+	return ips, nil
+}
+
+func (r *Registry) newSafeHTTPClient(timeout time.Duration) *http.Client {
+	baseDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy: nil, // prevent proxy bypass when enforcing egress IP rules
+	}
+	if r.allowLoopbackURLs {
+		tr.Proxy = http.ProxyFromEnvironment
+		tr.DialContext = baseDialer.DialContext
+	} else {
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("url_not_allowed: invalid dial address %q: %w", addr, err)
+			}
+			ips, err := r.resolveAndValidateIPs(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			return baseDialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		}
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("url_not_allowed: too many redirects")
+			}
+			if req.URL != nil {
+				if err := r.validateURLWithCtx(req.Context(), req.URL.String()); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
 	}
 }
 
@@ -599,6 +688,12 @@ func (r *Registry) executeWebhook(ctx context.Context, spec model.CustomToolSpec
 }
 
 func (r *Registry) validateURL(rawURL string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return r.validateURLWithCtx(ctx, rawURL)
+}
+
+func (r *Registry) validateURLWithCtx(ctx context.Context, rawURL string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return fmt.Errorf("url_not_allowed: invalid URL: %w", err)
@@ -609,14 +704,6 @@ func (r *Registry) validateURL(rawURL string) error {
 	if r.allowLoopbackURLs {
 		return nil
 	}
-	host := u.Hostname()
-	if strings.EqualFold(host, "localhost") {
-		return fmt.Errorf("url_not_allowed: loopback host forbidden")
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-			return fmt.Errorf("url_not_allowed: private/loopback IP %s forbidden", host)
-		}
-	}
-	return nil
+	_, err = r.resolveAndValidateIPs(ctx, u.Hostname())
+	return err
 }

@@ -23,7 +23,7 @@ var (
 	ErrConflict = errors.New("conflict")
 )
 
-// Store is the complete persistence interface implemented by sqlite and postgres backends.
+// Store is the complete persistence interface implemented purely on S3-compatible ObjectStore CAS.
 type Store interface {
 	auth.Verifier
 
@@ -112,6 +112,7 @@ type Store interface {
 	DrainSteersFenced(ctx context.Context, lease model.AgentLease, runID string, now int64) ([]model.AgentEntry, error)
 	ParkRunForInputFenced(ctx context.Context, lease model.AgentLease, p ParkRunForInputParams) (*model.AgentEventRecord, error)
 	AppendEntryFenced(ctx context.Context, lease model.AgentLease, entry model.AgentEntry) (model.AgentEntry, error)
+	AppendEventFenced(ctx context.Context, lease model.AgentLease, runID *string, typ string, data map[string]any, now int64) (model.AgentEventRecord, error)
 	CommitRunTerminalFenced(ctx context.Context, lease model.AgentLease, p CommitRunTerminalParams) (*model.AgentEventRecord, error)
 
 	// Billing, ledger & durable outbox/jobs
@@ -128,6 +129,18 @@ type Store interface {
 	ClaimJobs(ctx context.Context, ownerID string, limit int, lockDuration time.Duration, now int64) ([]model.DurableJob, error)
 	CompleteJob(ctx context.Context, jobID string, now int64) error
 	FailJob(ctx context.Context, jobID string, errMsg string, nextRunAt int64, dead bool, now int64) error
+	CompleteJobFenced(ctx context.Context, jobID, ownerID string, claimSeq int64, now int64) error
+	FailJobFenced(ctx context.Context, jobID, ownerID string, claimSeq int64, errMsg string, nextRunAt int64, dead bool, now int64) error
+	ReconcileActiveAgents(ctx context.Context, now int64) (int, error)
+
+	// OpenRouter pending generation costs & unresolved-model pause
+	RecordPendingCost(ctx context.Context, rec model.PendingCostRecord, baseDelayMs int64) (created bool, err error)
+	GetPendingCost(ctx context.Context, tenantID, refID string) (*model.PendingCostRecord, error)
+	ListPendingCosts(ctx context.Context, tenantID string) ([]model.PendingCostRecord, error)
+	HasUnresolvedPendingCost(ctx context.Context, tenantID, modelID string) (*model.PendingCostRecord, error)
+	UpdatePendingCostAttempt(ctx context.Context, tenantID, refID string, attempts int, lastErr string, unresolvedAt *int64, now int64) error
+	DeletePendingCost(ctx context.Context, tenantID, refID string) error
+	ResolvePendingCost(ctx context.Context, tenantID, refID, action string, costUSD *float64, reason, operator string, now int64) error
 
 	// Skills
 	UpsertSkill(ctx context.Context, tenantID, slug string, p UpsertSkillParams) (*model.SkillRecord, error)

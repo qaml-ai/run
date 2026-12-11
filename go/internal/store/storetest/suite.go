@@ -1,4 +1,4 @@
-// Package storetest provides shared Store contract tests run against SQLite and PostgreSQL.
+// Package storetest provides shared Store contract tests run against S3-compatible ObjectStore CAS backends.
 package storetest
 
 import (

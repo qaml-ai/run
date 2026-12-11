@@ -12,6 +12,7 @@ type wsClient struct {
 	id    string
 	tools map[string]bool
 	send  func([]byte) error
+	close func()
 }
 
 // WSHub tracks live WebSocket client connections per agent and routes local client tool calls.
@@ -34,8 +35,13 @@ func randomSockID() string {
 }
 
 // RegisterConnection adds a connected socket for agentID and returns its unique socketID
-// and an unregister cleanup callback.
-func (h *WSHub) RegisterConnection(agentID string, send func([]byte) error) (socketID string, unregister func()) {
+// and an unregister cleanup callback. An optional close callback allows graceful server shutdown
+// to terminate active WebSocket handlers cleanly.
+func (h *WSHub) RegisterConnection(agentID string, send func([]byte) error, closeFn ...func()) (socketID string, unregister func()) {
+	var cf func()
+	if len(closeFn) > 0 {
+		cf = closeFn[0]
+	}
 	id := randomSockID()
 	h.mu.Lock()
 	if h.clients[agentID] == nil {
@@ -45,6 +51,7 @@ func (h *WSHub) RegisterConnection(agentID string, send func([]byte) error) (soc
 		id:    id,
 		tools: make(map[string]bool),
 		send:  send,
+		close: cf,
 	}
 	h.mu.Unlock()
 
@@ -57,6 +64,26 @@ func (h *WSHub) RegisterConnection(agentID string, send func([]byte) error) (soc
 				delete(h.clients, agentID)
 			}
 		}
+	}
+}
+
+// CloseAll closes all active WebSocket connections tracked by the hub.
+func (h *WSHub) CloseAll() {
+	if h == nil {
+		return
+	}
+	h.mu.RLock()
+	var closers []func()
+	for _, m := range h.clients {
+		for _, c := range m {
+			if c.close != nil {
+				closers = append(closers, c.close)
+			}
+		}
+	}
+	h.mu.RUnlock()
+	for _, fn := range closers {
+		fn()
 	}
 }
 

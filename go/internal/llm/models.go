@@ -322,19 +322,176 @@ func ListCatalog(configuredProviders map[string]bool, hasPlatformOpenRouter, has
 	return out
 }
 
-// ComputeCostUSD returns billed cost when reported by OpenRouter, or estimates cost from catalog rates.
+// MergeCostSource combines response cost sources across multi-turn runs.
+func MergeCostSource(a, b string) string {
+	if b == "" {
+		return a
+	}
+	if a == "" || a == b {
+		return b
+	}
+	return "estimate"
+}
+
+// LookupModelCost resolves catalog or live OpenRouter token rates without any hardcoded default price.
+func LookupModelCost(modelID, defaultModel string, live *OpenRouterPriceTable) (*ModelCostSpec, bool) {
+	resolved := strings.TrimSpace(modelID)
+	if ref, err := ParseModelRef(resolved, defaultModel); err == nil {
+		canonKey := strings.ToLower(ref.Provider + "/" + ref.ModelID)
+		if entry, ok := catalogByID[canonKey]; ok && entry.Cost != nil {
+			cp := *entry.Cost
+			return &cp, true
+		}
+		if ref.Provider == "openrouter" && live != nil {
+			if lp, ok := live.Lookup(ref.ModelID); ok && lp.Cost != nil {
+				cp := *lp.Cost
+				return &cp, true
+			}
+		}
+	}
+	if entry, ok := catalogByID[strings.ToLower(resolved)]; ok && entry.Cost != nil {
+		cp := *entry.Cost
+		return &cp, true
+	}
+	return nil, false
+}
+
+// ModelPriceStatus classifies how a platform-billed call to rawModel is priced:
+// "priced" | "free" | "cost_reported" | "unknown".
+func ModelPriceStatus(rawModel, defaultModel string, live *OpenRouterPriceTable) string {
+	trimmed := strings.TrimSpace(rawModel)
+	if trimmed == "mock" || strings.HasPrefix(trimmed, "mock/") {
+		return "priced"
+	}
+	ref, err := ParseModelRef(trimmed, defaultModel)
+	if err != nil {
+		return "unknown"
+	}
+	if ref.IsMock {
+		return "priced"
+	}
+	isOpenRouter := ref.Provider == "openrouter"
+	var liveEntry *OpenRouterModelPrice
+	if isOpenRouter && live != nil {
+		liveEntry, _ = live.Lookup(ref.ModelID)
+		if liveEntry != nil && liveEntry.Kind == "variable" {
+			return "cost_reported"
+		}
+	}
+	canonKey := strings.ToLower(ref.Provider + "/" + ref.ModelID)
+	catEntry, hasCat := catalogByID[canonKey]
+	var spec *ModelCostSpec
+	if hasCat && catEntry.Cost != nil {
+		spec = catEntry.Cost
+	}
+	if liveEntry != nil && liveEntry.Cost != nil {
+		spec = liveEntry.Cost
+	}
+	if spec == nil {
+		if isOpenRouter && (hasCat || liveEntry != nil) {
+			if strings.HasSuffix(strings.ToLower(ref.ModelID), ":free") && (liveEntry == nil || liveEntry.Kind == "free") {
+				return "free"
+			}
+			return "cost_reported"
+		}
+		return "unknown"
+	}
+	if spec.Input > 0 || spec.Output > 0 {
+		return "priced"
+	}
+	if !isOpenRouter {
+		return "unknown"
+	}
+	if strings.HasSuffix(strings.ToLower(ref.ModelID), ":free") && (liveEntry == nil || liveEntry.Kind == "free") {
+		return "free"
+	}
+	return "cost_reported"
+}
+
+// ComputeCatalogEstimateUSD calculates token cost from known catalog/live rates (never a hardcoded default price).
+func ComputeCatalogEstimateUSD(modelID, defaultModel string, usage Usage, live *OpenRouterPriceTable) (float64, bool) {
+	status := ModelPriceStatus(modelID, defaultModel, live)
+	if status == "free" {
+		return 0, true
+	}
+	spec, ok := LookupModelCost(modelID, defaultModel, live)
+	if !ok || spec == nil || (spec.Input <= 0 && spec.Output <= 0) {
+		return 0, false
+	}
+	cacheReadRate := spec.CacheRead
+	if cacheReadRate == 0 {
+		cacheReadRate = spec.Input
+	}
+	cacheWriteRate := spec.CacheWrite
+	if cacheWriteRate == 0 {
+		cacheWriteRate = spec.Input
+	}
+	nonCachedInput := max(int64(0), usage.InputTokens-usage.CacheReadTokens-usage.CacheWriteTokens)
+	usd := float64(nonCachedInput)/1_000_000*spec.Input +
+		float64(usage.OutputTokens)/1_000_000*spec.Output +
+		float64(usage.CacheReadTokens)/1_000_000*cacheReadRate +
+		float64(usage.CacheWriteTokens)/1_000_000*cacheWriteRate
+	return model.RoundUSD(usd), true
+}
+
+// ResponseCost describes the resolved billing charge or deferred OpenRouter generation lookup.
+type ResponseCost struct {
+	CostUSD      float64
+	CostSource   string
+	Pending      bool
+	GenerationID *string
+	Unknown      bool
+}
+
+// ResolveResponseCost resolves billing for one provider response matching v2/worker/src/pi/models.ts.
+// On platform-billed OpenRouter calls, final cost comes ONLY from OpenRouter's reported usage.cost or
+// a deferred generation lookup (`Pending: true`) — never from catalog estimates or hardcoded fallback rates.
+func ResolveResponseCost(rawModel, defaultModel string, resp Response, live *OpenRouterPriceTable) ResponseCost {
+	trimmed := strings.TrimSpace(rawModel)
+	ref, err := ParseModelRef(trimmed, defaultModel)
+	if resp.Provider == "mock" || (err == nil && ref.IsMock) {
+		if resp.Usage.BilledCostUSD != nil && *resp.Usage.BilledCostUSD >= 0 {
+			return ResponseCost{CostUSD: model.RoundUSD(*resp.Usage.BilledCostUSD), CostSource: "estimate"}
+		}
+		return ResponseCost{CostUSD: 0, CostSource: "estimate"}
+	}
+	if resp.Usage.BilledCostUSD != nil && *resp.Usage.BilledCostUSD >= 0 {
+		return ResponseCost{CostUSD: model.RoundUSD(*resp.Usage.BilledCostUSD), CostSource: "openrouter"}
+	}
+	isOpenRouter := resp.Provider == "openrouter" || (err == nil && ref.Provider == "openrouter")
+	if isOpenRouter {
+		if ModelPriceStatus(trimmed, defaultModel, live) == "free" {
+			return ResponseCost{CostUSD: 0, CostSource: "openrouter"}
+		}
+		if resp.BYOK {
+			if est, ok := ComputeCatalogEstimateUSD(trimmed, defaultModel, resp.Usage, live); ok {
+				return ResponseCost{CostUSD: est, CostSource: "estimate"}
+			}
+			return ResponseCost{CostUSD: 0, Unknown: true}
+		}
+		// Platform-billed OpenRouter response without usage.cost MUST stay pending (never charged as catalog estimate).
+		var genPtr *string
+		if id := strings.TrimSpace(resp.Usage.GenerationID); id != "" {
+			genPtr = &id
+		}
+		return ResponseCost{CostUSD: 0, Pending: true, GenerationID: genPtr}
+	}
+	if est, ok := ComputeCatalogEstimateUSD(trimmed, defaultModel, resp.Usage, live); ok {
+		return ResponseCost{CostUSD: est, CostSource: "estimate"}
+	}
+	if resp.Usage.InputTokens > 0 || resp.Usage.OutputTokens > 0 {
+		return ResponseCost{CostUSD: 0, Unknown: true}
+	}
+	return ResponseCost{CostUSD: 0, CostSource: "estimate"}
+}
+
+// ComputeCostUSD resolves reported OpenRouter cost or known catalog estimate (returns 0 without hardcoded fallback if unknown).
 func ComputeCostUSD(modelID string, usage Usage) (costUSD float64, source string) {
 	if usage.BilledCostUSD != nil {
 		return model.RoundUSD(*usage.BilledCostUSD), "openrouter"
 	}
-	spec := ModelCostSpec{Input: 0.50, Output: 2.00}
-	if entry, ok := catalogByID[strings.ToLower(strings.TrimSpace(modelID))]; ok && entry.Cost != nil {
-		spec = *entry.Cost
+	if est, ok := ComputeCatalogEstimateUSD(modelID, "", usage, nil); ok {
+		return est, "estimate"
 	}
-	nonCachedInput := max(int64(0), usage.InputTokens-usage.CacheReadTokens)
-	usd := float64(nonCachedInput)/1_000_000*spec.Input +
-		float64(usage.OutputTokens)/1_000_000*spec.Output +
-		float64(usage.CacheReadTokens)/1_000_000*spec.CacheRead +
-		float64(usage.CacheWriteTokens)/1_000_000*spec.CacheWrite
-	return model.RoundUSD(usd), "estimate"
+	return 0, "unknown"
 }

@@ -164,8 +164,12 @@ func (c *OpenAICompatClient) Stream(ctx context.Context, req Request, onEvent fu
 	accMap := make(map[int]*tcAcc)
 	maxIdx := -1
 
+	provider := "openai"
+	if c.IsOpenRouter {
+		provider = "openrouter"
+	}
 	var textBuf strings.Builder
-	out := Response{Model: req.Model, StopReason: "stop", BYOK: c.BYOK}
+	out := Response{Model: req.Model, Provider: provider, StopReason: "stop", BYOK: c.BYOK}
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)

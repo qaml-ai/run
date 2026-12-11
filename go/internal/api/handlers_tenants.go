@@ -70,19 +70,24 @@ func (s *Server) handleCreateTenantAdmin(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body struct {
-		TenantID         string  `json:"tenantId"`
-		Name             string  `json:"name"`
-		Tier             string  `json:"tier"`
-		BillingMode      string  `json:"billingMode"`
-		InitialCredits   float64 `json:"initialCredits"`
-		StarterCreditUSD float64 `json:"starterCreditUsd"`
-		MonthlyCapUSD    float64 `json:"monthlyCapUsd"`
-		ConcurrencyLimit int     `json:"concurrencyLimit"`
-		RateLimitRPM     int     `json:"rateLimitRpm"`
+		TenantID          string   `json:"tenantId"`
+		Name              string   `json:"name"`
+		Tier              string   `json:"tier"`
+		BillingMode       string   `json:"billingMode"`
+		InitialCredits    float64  `json:"initialCredits"`
+		InitialCreditsUSD *float64 `json:"initialCreditsUsd"`
+		StarterCreditUSD  float64  `json:"starterCreditUsd"`
+		MonthlyCapUSD     float64  `json:"monthlyCapUsd"`
+		ConcurrencyLimit  int      `json:"concurrencyLimit"`
+		RateLimitRPM      int      `json:"rateLimitRpm"`
 	}
 	if err := readOptionalJSON(r, &body); err != nil {
 		apierr.WriteJSON(w, err)
 		return
+	}
+	initialCredits := body.InitialCredits
+	if body.InitialCreditsUSD != nil {
+		initialCredits = *body.InitialCreditsUSD
 	}
 	tid := strings.TrimSpace(body.TenantID)
 	if tid == "" {
@@ -99,7 +104,7 @@ func (s *Server) handleCreateTenantAdmin(w http.ResponseWriter, r *http.Request)
 		Name:             name,
 		Tier:             body.Tier,
 		BillingMode:      body.BillingMode,
-		InitialCredits:   body.InitialCredits,
+		InitialCredits:   initialCredits,
 		StarterCreditUSD: body.StarterCreditUSD,
 		MonthlyCapUSD:    body.MonthlyCapUSD,
 		ConcurrencyLimit: body.ConcurrencyLimit,

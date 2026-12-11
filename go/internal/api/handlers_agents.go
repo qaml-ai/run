@@ -822,7 +822,12 @@ func (s *Server) handleCompactHistory(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteJSON(w, err)
 		return
 	}
-	res, err := engine.CompactHistory(r.Context(), s.Store, s.LLM, ag, "api-compact", body.CustomPrompt, time.Now().UnixMilli())
+	var res *engine.CompactResult
+	if s.Engine != nil {
+		res, err = s.Engine.CompactHistory(r.Context(), ag, "api-compact", body.CustomPrompt, time.Now().UnixMilli())
+	} else {
+		res, err = engine.CompactHistory(r.Context(), s.Store, s.LLM, ag, "api-compact", body.CustomPrompt, time.Now().UnixMilli())
+	}
 	if err != nil {
 		writeStoreErr(w, err, "", "")
 		return

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/qaml-ai/run/go/internal/config"
 	"github.com/qaml-ai/run/go/internal/model"
 )
 
@@ -45,6 +46,26 @@ type Driver interface {
 	WriteFile(ctx context.Context, ag *model.AgentConfig, relPath string, data []byte) error
 	ListDir(ctx context.Context, ag *model.AgentConfig, relPath string) ([]FileEntry, error)
 	Destroy(ctx context.Context, agentID string) error
+}
+
+// NewDriver instantiates the configured sandbox driver, rejecting unknown values instead of falling back.
+func NewDriver(cfg config.Config) (Driver, error) {
+	drv := strings.ToLower(strings.TrimSpace(cfg.SandboxDriver))
+	if drv == "" {
+		drv = "sprites"
+	}
+	switch drv {
+	case "sprites":
+		return NewFlySpritesDriver(cfg.FlySpritesAPIURL, cfg.FlySpritesToken, cfg.FlySpritesOrg), nil
+	case "fake":
+		dir := cfg.SandboxDir
+		if dir == "" && cfg.StoreFSRoot != "" {
+			dir = filepath.Join(cfg.StoreFSRoot, "workspaces")
+		}
+		return NewFakeDriver(dir)
+	default:
+		return nil, fmt.Errorf("unknown sandbox driver %q (supported: sprites, fake)", cfg.SandboxDriver)
+	}
 }
 
 // SafeJoin resolves rel inside root, rejecting path traversal or absolute escapes.

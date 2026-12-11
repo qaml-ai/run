@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/qaml-ai/run/go/internal/crypto"
 	"github.com/qaml-ai/run/go/internal/model"
 	"github.com/qaml-ai/run/go/internal/store"
 )
+
+const recentRefIDCap = 1024
 
 type ledgerHeadDoc struct {
 	TenantID         string              `json:"tenantId"`
@@ -32,8 +35,16 @@ type settlementOutboxDoc struct {
 	Item model.SettlementOutboxItem `json:"item"`
 }
 
-type timerIndexDoc struct {
-	Key string `json:"key"`
+// jobDoc is the canonical S3 object for a durable job (`jobs/<hash>.json`).
+// Timer keys in `timers/` are secondary due-time pointers that always resolve
+// back to and mutate this document via ETag CAS.
+type jobDoc struct {
+	Job      model.DurableJob `json:"job"`
+	TimerKey string           `json:"timerKey,omitempty"`
+}
+
+type timerIdxDoc struct {
+	JobID string `json:"jobId"`
 }
 
 func ledgerHeadKey(tid string) string { return "tenants/" + tid + "/ledger/head.json" }
@@ -43,11 +54,20 @@ func ledgerRefMarkerKey(tid, refID string) string {
 func settlementOutboxKey(refID string) string {
 	return "outbox/settlements/" + hashHex(refID) + ".json"
 }
-func timerObjKey(runAt int64, jobID string) string {
-	bucket := time.UnixMilli(runAt).UTC().Format("200601021504")
-	return fmt.Sprintf("timers/%s/%013d_%s.json", bucket, runAt, jobID)
+func jobObjKey(jobID string) string {
+	return "jobs/" + hashHex(jobID) + ".json"
 }
-func timerIDPtrKey(jobID string) string { return "timer_ids/" + jobID + ".json" }
+func timerShard(jobID string) string {
+	return hashHex(jobID)[:1]
+}
+
+func timerObjKey(runAt int64, jobID string) string {
+	if runAt < 0 {
+		runAt = 0
+	}
+	bucket := time.UnixMilli(runAt).UTC().Format("200601021504")
+	return fmt.Sprintf("timers/%s/%s/%013d_%s.json", timerShard(jobID), bucket, runAt, hashHex(jobID))
+}
 
 func hasRefID(list []string, target string) bool {
 	for _, r := range list {
@@ -58,12 +78,24 @@ func hasRefID(list []string, target string) bool {
 	return false
 }
 
-func appendRefID(list []string, refID string) []string {
+// appendRefIDWithMarkers ensures any refID about to be evicted from the bounded
+// RecentRefIDs ring has its durable ledger/refs marker materialized before it
+// leaves RecentRefIDs, preventing unbounded-history double-settlement/topup.
+func (s *Store) appendRefIDWithMarkers(ctx context.Context, tenantID string, list []string, refID string, now int64) ([]string, error) {
 	list = append(list, refID)
-	if len(list) > 512 {
-		list = list[len(list)-512:]
+	if len(list) > recentRefIDCap {
+		evict := len(list) - recentRefIDCap
+		for _, oldRef := range list[:evict] {
+			if _, err := putJSONIfNotExists(ctx, s.blobs, ledgerRefMarkerKey(tenantID, oldRef), ledgerRefMarkerDoc{
+				RefID:     oldRef,
+				CreatedAt: now,
+			}); err != nil && !errors.Is(err, store.ErrPreconditionFailed) {
+				return nil, err
+			}
+		}
+		list = append([]string(nil), list[evict:]...)
 	}
-	return list
+	return list, nil
 }
 
 func appendLedgerEntry(list []model.LedgerEntry, e model.LedgerEntry) []model.LedgerEntry {
@@ -100,8 +132,12 @@ func (s *Store) AddCredits(ctx context.Context, tenantID string, amountUSD float
 			return nil
 		}
 		applied = true
+		nextRefs, aErr := s.appendRefIDWithMarkers(ctx, tenantID, doc.RecentRefIDs, refID, now)
+		if aErr != nil {
+			return aErr
+		}
 		doc.BalanceUSD = model.RoundUSD(doc.BalanceUSD + rounded)
-		doc.RecentRefIDs = appendRefID(doc.RecentRefIDs, refID)
+		doc.RecentRefIDs = nextRefs
 		doc.RecentEntries = appendLedgerEntry(doc.RecentEntries, model.LedgerEntry{
 			ID:        crypto.RandomID("led", 8),
 			RefID:     refID,
@@ -115,8 +151,8 @@ func (s *Store) AddCredits(ctx context.Context, tenantID string, amountUSD float
 	if err != nil {
 		return 0, false, err
 	}
-	if applied {
-		_, _ = putJSONIfNotExists(ctx, s.blobs, ledgerRefMarkerKey(tenantID, refID), ledgerRefMarkerDoc{RefID: refID, CreatedAt: now})
+	if _, mErr := putJSONIfNotExists(ctx, s.blobs, ledgerRefMarkerKey(tenantID, refID), ledgerRefMarkerDoc{RefID: refID, CreatedAt: now}); mErr != nil && !errors.Is(mErr, store.ErrPreconditionFailed) {
+		return 0, false, mErr
 	}
 	return model.RoundUSD(lh.BalanceUSD), applied, nil
 }
@@ -167,6 +203,10 @@ func (s *Store) SettleUsage(ctx context.Context, item model.SettlementOutboxItem
 			applied = false
 			return nil
 		}
+		nextRefs, aErr := s.appendRefIDWithMarkers(ctx, item.TenantID, doc.RecentRefIDs, item.RefID, now)
+		if aErr != nil {
+			return aErr
+		}
 		applied = true
 
 		remaining := cost
@@ -183,8 +223,10 @@ func (s *Store) SettleUsage(ctx context.Context, item model.SettlementOutboxItem
 				remaining = model.RoundUSD(remaining - used)
 			}
 		}
-		if item.BYOK && doc.BalanceUSD > 0 {
-			doc.BalanceUSD = model.RoundUSD(max(0, doc.BalanceUSD-remaining))
+		if item.BYOK {
+			if doc.BalanceUSD > 0 {
+				doc.BalanceUSD = model.RoundUSD(max(0, doc.BalanceUSD-remaining))
+			}
 		} else {
 			doc.BalanceUSD = model.RoundUSD(doc.BalanceUSD - remaining)
 		}
@@ -203,7 +245,7 @@ func (s *Store) SettleUsage(ctx context.Context, item model.SettlementOutboxItem
 			ak := item.AgentKey
 			keyPtr = &ak
 		}
-		doc.RecentRefIDs = appendRefID(doc.RecentRefIDs, item.RefID)
+		doc.RecentRefIDs = nextRefs
 		doc.RecentEntries = appendLedgerEntry(doc.RecentEntries, model.LedgerEntry{
 			ID:         crypto.RandomID("led", 8),
 			RefID:      item.RefID,
@@ -220,8 +262,8 @@ func (s *Store) SettleUsage(ctx context.Context, item model.SettlementOutboxItem
 	if err != nil {
 		return false, err
 	}
-	if applied {
-		_, _ = putJSONIfNotExists(ctx, s.blobs, ledgerRefMarkerKey(item.TenantID, item.RefID), ledgerRefMarkerDoc{RefID: item.RefID, CreatedAt: now})
+	if _, mErr := putJSONIfNotExists(ctx, s.blobs, ledgerRefMarkerKey(item.TenantID, item.RefID), ledgerRefMarkerDoc{RefID: item.RefID, CreatedAt: now}); mErr != nil && !errors.Is(mErr, store.ErrPreconditionFailed) {
+		return false, mErr
 	}
 	return applied, nil
 }
@@ -230,35 +272,77 @@ func (s *Store) ClaimDueSettlements(ctx context.Context, limit int, claimDuratio
 	if limit <= 0 {
 		limit = 20
 	}
-	metas, err := s.blobs.List(ctx, "outbox/settlements/", "", limit*4)
-	if err != nil {
-		return nil, err
-	}
 	claimUntil := now + claimDuration.Milliseconds()
 	var items []model.SettlementOutboxItem
-	for _, m := range metas {
-		if len(items) >= limit {
+	after := ""
+	for len(items) < limit {
+		metas, err := s.blobs.List(ctx, "outbox/settlements/", after, 100)
+		if err != nil {
+			return nil, err
+		}
+		if len(metas) == 0 {
 			break
 		}
-		var claimed *model.SettlementOutboxItem
-		_, cErr := casJSON[settlementOutboxDoc](ctx, s.blobs, m.Key, nil, func(doc *settlementOutboxDoc) error {
-			if doc.Item.NextAttemptAt > now {
-				return store.ErrConflict
+		for _, m := range metas {
+			after = m.Key
+			if len(items) >= limit {
+				break
 			}
-			doc.Item.NextAttemptAt = claimUntil
-			cp := doc.Item
-			claimed = &cp
-			return nil
-		})
-		if cErr == nil && claimed != nil {
-			items = append(items, *claimed)
+			var claimed *model.SettlementOutboxItem
+			_, cErr := casJSON[settlementOutboxDoc](ctx, s.blobs, m.Key, nil, func(doc *settlementOutboxDoc) error {
+				if doc.Item.NextAttemptAt > now {
+					return store.ErrConflict
+				}
+				doc.Item.NextAttemptAt = claimUntil
+				cp := doc.Item
+				claimed = &cp
+				return nil
+			})
+			if cErr == nil && claimed != nil {
+				items = append(items, *claimed)
+			}
+		}
+		if len(metas) < 100 {
+			break
 		}
 	}
 	return items, nil
 }
 
 func (s *Store) MarkSettlementDone(ctx context.Context, refID string, _ int64) error {
-	return s.blobs.Delete(ctx, settlementOutboxKey(refID))
+	var agentID string
+	if doc, _, err := getJSON[settlementOutboxDoc](ctx, s.blobs, settlementOutboxKey(refID)); err == nil {
+		agentID = doc.Item.AgentID
+	}
+	if err := s.blobs.Delete(ctx, settlementOutboxKey(refID)); err != nil && !errors.Is(err, store.ErrObjectNotFound) {
+		return err
+	}
+	if agentID != "" {
+		_, _ = casJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID), nil, func(h *agentHead) error {
+			if len(h.PendingSettlements) == 0 {
+				return store.ErrConflict
+			}
+			filtered := h.PendingSettlements[:0]
+			removed := false
+			for _, it := range h.PendingSettlements {
+				if it.RefID == refID {
+					removed = true
+					continue
+				}
+				filtered = append(filtered, it)
+			}
+			if !removed {
+				return store.ErrConflict
+			}
+			if len(filtered) == 0 {
+				h.PendingSettlements = nil
+			} else {
+				h.PendingSettlements = append([]model.SettlementOutboxItem(nil), filtered...)
+			}
+			return nil
+		})
+	}
+	return nil
 }
 
 func (s *Store) ScheduleSettlementRetry(ctx context.Context, refID string, attempts int, nextAttemptAt int64) error {
@@ -271,19 +355,42 @@ func (s *Store) ScheduleSettlementRetry(ctx context.Context, refID string, attem
 }
 
 func (s *Store) ListPendingSettlementsForAgent(ctx context.Context, agentID string) ([]model.SettlementOutboxItem, error) {
-	metas, err := s.blobs.List(ctx, "outbox/settlements/", "", 500)
-	if err != nil {
-		return nil, err
-	}
 	var out []model.SettlementOutboxItem
-	for _, m := range metas {
-		doc, _, gErr := getJSON[settlementOutboxDoc](ctx, s.blobs, m.Key)
-		if gErr == nil && doc.Item.AgentID == agentID {
-			out = append(out, doc.Item)
+	seen := map[string]bool{}
+	after := ""
+	for {
+		metas, err := s.blobs.List(ctx, "outbox/settlements/", after, 200)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range metas {
+			after = m.Key
+			doc, _, gErr := getJSON[settlementOutboxDoc](ctx, s.blobs, m.Key)
+			if gErr == nil && doc.Item.AgentID == agentID {
+				seen[doc.Item.RefID] = true
+				out = append(out, doc.Item)
+			}
+		}
+		if len(metas) < 200 {
+			break
+		}
+	}
+	if h, _, hErr := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID)); hErr == nil {
+		for _, it := range h.PendingSettlements {
+			if seen[it.RefID] {
+				continue
+			}
+			if _, _, lErr := getJSON[ledgerRefMarkerDoc](ctx, s.blobs, ledgerRefMarkerKey(it.TenantID, it.RefID)); lErr == nil {
+				continue
+			}
+			seen[it.RefID] = true
+			out = append(out, it)
 		}
 	}
 	return out, nil
 }
+
+var errJobActive = errors.New("job already active")
 
 func (s *Store) EnqueueJob(ctx context.Context, job model.DurableJob) error {
 	if job.MaxAttempts <= 0 {
@@ -292,114 +399,287 @@ func (s *Store) EnqueueJob(ctx context.Context, job model.DurableJob) error {
 	if job.State == "" {
 		job.State = "pending"
 	}
-	key := timerObjKey(job.RunAt, job.ID)
-	if _, err := putJSONIfNotExists(ctx, s.blobs, key, job); err != nil {
-		if errors.Is(err, store.ErrPreconditionFailed) {
-			return nil
+	if job.RunAt < 0 {
+		job.RunAt = 0
+	}
+	job.LockedBy = ""
+	job.LockedUntil = 0
+
+	tk := timerObjKey(job.RunAt, job.ID)
+	var oldTimer string
+	var existingState, existingTimer string
+
+	doc, err := casJSON[jobDoc](ctx, s.blobs, jobObjKey(job.ID), func() *jobDoc {
+		return &jobDoc{}
+	}, func(d *jobDoc) error {
+		if d.Job.ID != "" && (d.Job.State == "pending" || d.Job.State == "running") {
+			existingState = d.Job.State
+			existingTimer = d.TimerKey
+			return errJobActive
 		}
+		// Monotonic ClaimSeq across completed/dead job ID reuse (e.g., recurring schedules).
+		oldTimer = d.TimerKey
+		var nextSeq int64
+		if d.Job.ID != "" {
+			nextSeq = d.Job.ClaimSeq + 1
+		}
+		cp := job
+		cp.ClaimSeq = nextSeq
+		d.Job = cp
+		d.TimerKey = tk
+		return nil
+	})
+	if errors.Is(err, errJobActive) {
+		if existingState == "pending" && existingTimer != "" {
+			_, _ = putJSONIfNotExists(ctx, s.blobs, existingTimer, timerIdxDoc{JobID: job.ID})
+		}
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	_, err := putJSON(ctx, s.blobs, timerIDPtrKey(job.ID), timerIndexDoc{Key: key})
-	return err
+	if _, pErr := putJSON(ctx, s.blobs, doc.TimerKey, timerIdxDoc{JobID: job.ID}); pErr != nil {
+		return pErr
+	}
+	if oldTimer != "" && oldTimer != doc.TimerKey {
+		_ = s.blobs.Delete(ctx, oldTimer)
+	}
+	return nil
 }
 
 func (s *Store) ClaimJobs(ctx context.Context, ownerID string, limit int, lockDuration time.Duration, now int64) ([]model.DurableJob, error) {
 	if limit <= 0 {
 		limit = 10
 	}
-	// List up to current minute bucket lexicographically (`timers/YYYYMMDDHHMM/`).
-	// Notice timers/ prefix keys start with YYYYMMDDHHMM, so listing prefix "timers/" in sorted order stops cleanly once > nowBucket!
 	nowBucket := time.UnixMilli(now).UTC().Format("200601021504")
-	metas, err := s.blobs.List(ctx, "timers/", "", limit*8)
-	if err != nil {
-		return nil, err
-	}
 	lockUntil := now + lockDuration.Milliseconds()
+	const pageLimit = 100
+
+	startShard := int((s.timerShard.Add(1) - 1) % QueueShardCount)
 	var claimed []model.DurableJob
-	for _, m := range metas {
-		if len(claimed) >= limit {
-			break
-		}
-		// Extract bucket portion after "timers/"
-		rest := m.Key[len("timers/"):]
-		if len(rest) >= 12 && rest[:12] > nowBucket {
-			break
-		}
-		var outJob *model.DurableJob
-		_, cErr := casJSON[model.DurableJob](ctx, s.blobs, m.Key, nil, func(j *model.DurableJob) error {
-			due := (j.State == "pending" && j.RunAt <= now) || (j.State == "running" && j.LockedUntil <= now)
-			if !due {
-				return store.ErrConflict
+
+	for off := 0; off < QueueShardCount && len(claimed) < limit; off++ {
+		sh := (startShard + off) % QueueShardCount
+		prefix := fmt.Sprintf("timers/%x/", sh)
+
+		s.cursorMu.Lock()
+		startCursor := s.timerCursors[sh]
+		s.cursorMu.Unlock()
+
+		after := startCursor
+		wrapped := false
+		nextCursor := ""
+
+		for len(claimed) < limit {
+			metas, err := s.blobs.List(ctx, prefix, after, pageLimit)
+			if err != nil {
+				return nil, err
 			}
-			j.State = "running"
-			j.LockedBy = ownerID
-			j.LockedUntil = lockUntil
-			j.Attempts++
-			j.UpdatedAt = now
-			cp := *j
-			outJob = &cp
-			return nil
-		})
-		if cErr == nil && outJob != nil {
-			claimed = append(claimed, *outJob)
+			if len(metas) == 0 {
+				if startCursor != "" && !wrapped {
+					wrapped = true
+					after = ""
+					continue
+				}
+				nextCursor = ""
+				break
+			}
+
+			hitFuture := false
+			reachedStart := false
+			for _, m := range metas {
+				if wrapped && m.Key > startCursor {
+					reachedStart = true
+					break
+				}
+				rest := strings.TrimPrefix(m.Key, prefix)
+				if len(rest) >= 12 && rest[:12] > nowBucket {
+					hitFuture = true
+					break
+				}
+				after = m.Key
+				nextCursor = m.Key
+
+				idx, _, gErr := getJSON[timerIdxDoc](ctx, s.blobs, m.Key)
+				if gErr != nil || idx.JobID == "" {
+					continue
+				}
+
+				var outJob *model.DurableJob
+				stale := false
+				_, cErr := casJSON[jobDoc](ctx, s.blobs, jobObjKey(idx.JobID), nil, func(d *jobDoc) error {
+					if d.TimerKey != m.Key || d.Job.State == "completed" || d.Job.State == "dead" {
+						stale = true
+						return store.ErrConflict
+					}
+					due := (d.Job.State == "pending" && d.Job.RunAt <= now) || (d.Job.State == "running" && d.Job.LockedUntil <= now)
+					if !due {
+						return store.ErrConflict
+					}
+					d.Job.State = "running"
+					d.Job.LockedBy = ownerID
+					d.Job.LockedUntil = lockUntil
+					d.Job.ClaimSeq++
+					d.Job.Attempts++
+					d.Job.UpdatedAt = now
+					cp := d.Job
+					outJob = &cp
+					return nil
+				})
+				if stale {
+					_ = s.blobs.Delete(ctx, m.Key)
+					continue
+				}
+				if cErr == nil && outJob != nil {
+					claimed = append(claimed, *outJob)
+					if len(claimed) >= limit {
+						break
+					}
+				}
+			}
+
+			if len(claimed) >= limit || reachedStart {
+				if reachedStart {
+					nextCursor = ""
+				}
+				break
+			}
+			if hitFuture || len(metas) < pageLimit {
+				if startCursor != "" && !wrapped {
+					wrapped = true
+					after = ""
+					continue
+				}
+				nextCursor = ""
+				break
+			}
 		}
+
+		s.cursorMu.Lock()
+		s.timerCursors[sh] = nextCursor
+		s.cursorMu.Unlock()
 	}
+
 	return claimed, nil
 }
 
-func (s *Store) CompleteJob(ctx context.Context, jobID string, _ int64) error {
-	ptr, _, err := getJSON[timerIndexDoc](ctx, s.blobs, timerIDPtrKey(jobID))
-	if errors.Is(err, store.ErrObjectNotFound) {
+func (s *Store) CompleteJobFenced(ctx context.Context, jobID, ownerID string, claimSeq int64, now int64) error {
+	var oldTimer string
+	_, err := casJSON[jobDoc](ctx, s.blobs, jobObjKey(jobID), nil, func(d *jobDoc) error {
+		if d.Job.State != "running" || d.Job.LockedBy != ownerID || d.Job.ClaimSeq != claimSeq {
+			return store.ErrLeaseLost
+		}
+		oldTimer = d.TimerKey
+		d.Job.State = "completed"
+		d.Job.LockedBy = ""
+		d.Job.LockedUntil = 0
+		d.Job.UpdatedAt = now
+		d.TimerKey = ""
 		return nil
+	})
+	if errors.Is(err, store.ErrObjectNotFound) {
+		return store.ErrLeaseLost
 	}
 	if err != nil {
 		return err
 	}
-	_ = s.blobs.Delete(ctx, ptr.Key)
-	_ = s.blobs.Delete(ctx, timerIDPtrKey(jobID))
+	if oldTimer != "" {
+		_ = s.blobs.Delete(ctx, oldTimer)
+	}
 	return nil
 }
 
-func (s *Store) FailJob(ctx context.Context, jobID string, errMsg string, nextRunAt int64, dead bool, now int64) error {
-	ptr, _, err := getJSON[timerIndexDoc](ctx, s.blobs, timerIDPtrKey(jobID))
+func (s *Store) CompleteJob(ctx context.Context, jobID string, now int64) error {
+	var oldTimer string
+	_, err := casJSON[jobDoc](ctx, s.blobs, jobObjKey(jobID), nil, func(d *jobDoc) error {
+		oldTimer = d.TimerKey
+		if d.Job.State == "completed" {
+			d.TimerKey = ""
+			return nil
+		}
+		d.Job.State = "completed"
+		d.Job.ClaimSeq++
+		d.Job.LockedBy = ""
+		d.Job.LockedUntil = 0
+		d.Job.UpdatedAt = now
+		d.TimerKey = ""
+		return nil
+	})
 	if errors.Is(err, store.ErrObjectNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if dead {
-		j, _, gErr := getJSON[model.DurableJob](ctx, s.blobs, ptr.Key)
-		if gErr == nil {
-			j.State = "dead"
-			j.LastError = errMsg
-			j.UpdatedAt = now
-			_, _ = putJSON(ctx, s.blobs, "timers_dead/"+jobID+".json", j)
-		}
-		_ = s.blobs.Delete(ctx, ptr.Key)
-		_ = s.blobs.Delete(ctx, timerIDPtrKey(jobID))
+	if oldTimer != "" {
+		_ = s.blobs.Delete(ctx, oldTimer)
+	}
+	return nil
+}
+
+func (s *Store) FailJobFenced(ctx context.Context, jobID, ownerID string, claimSeq int64, errMsg string, nextRunAt int64, dead bool, now int64) error {
+	return s.failJobCAS(ctx, jobID, true, ownerID, claimSeq, errMsg, nextRunAt, dead, now)
+}
+
+func (s *Store) FailJob(ctx context.Context, jobID string, errMsg string, nextRunAt int64, dead bool, now int64) error {
+	err := s.failJobCAS(ctx, jobID, false, "", 0, errMsg, nextRunAt, dead, now)
+	if errors.Is(err, store.ErrObjectNotFound) {
 		return nil
 	}
-	newKey := timerObjKey(nextRunAt, jobID)
-	j, _, gErr := getJSON[model.DurableJob](ctx, s.blobs, ptr.Key)
-	if gErr != nil {
-		return gErr
+	return err
+}
+
+func (s *Store) failJobCAS(ctx context.Context, jobID string, fenced bool, ownerID string, claimSeq int64, errMsg string, nextRunAt int64, dead bool, now int64) error {
+	if nextRunAt < 0 {
+		nextRunAt = 0
 	}
-	j.State = "pending"
-	j.RunAt = nextRunAt
-	j.LastError = errMsg
-	if errMsg == "" {
-		j.Attempts = 0
+	var oldTimer string
+	doc, err := casJSON[jobDoc](ctx, s.blobs, jobObjKey(jobID), nil, func(d *jobDoc) error {
+		if fenced {
+			if d.Job.State != "running" || d.Job.LockedBy != ownerID || d.Job.ClaimSeq != claimSeq {
+				return store.ErrLeaseLost
+			}
+		} else {
+			d.Job.ClaimSeq++
+		}
+		oldTimer = d.TimerKey
+		d.Job.LastError = errMsg
+		if errMsg == "" {
+			d.Job.Attempts = 0
+		}
+		d.Job.LockedBy = ""
+		d.Job.LockedUntil = 0
+		d.Job.UpdatedAt = now
+		if dead {
+			d.Job.State = "dead"
+			d.TimerKey = ""
+		} else {
+			d.Job.State = "pending"
+			d.Job.RunAt = nextRunAt
+			d.TimerKey = timerObjKey(nextRunAt, jobID)
+		}
+		return nil
+	})
+	if err != nil {
+		if fenced && errors.Is(err, store.ErrObjectNotFound) {
+			return store.ErrLeaseLost
+		}
+		return err
 	}
-	j.LockedBy = ""
-	j.LockedUntil = 0
-	j.UpdatedAt = now
-	if _, pErr := putJSON(ctx, s.blobs, newKey, j); pErr != nil {
-		return pErr
+	if dead {
+		_, _ = putJSON(ctx, s.blobs, "timers_dead/"+jobID+".json", doc.Job)
+		if oldTimer != "" {
+			_ = s.blobs.Delete(ctx, oldTimer)
+		}
+		return nil
 	}
-	if newKey != ptr.Key {
-		_ = s.blobs.Delete(ctx, ptr.Key)
-		_, _ = putJSON(ctx, s.blobs, timerIDPtrKey(jobID), timerIndexDoc{Key: newKey})
+	if doc.TimerKey != "" {
+		if _, pErr := putJSON(ctx, s.blobs, doc.TimerKey, timerIdxDoc{JobID: jobID}); pErr != nil {
+			return pErr
+		}
+	}
+	if oldTimer != "" && oldTimer != doc.TimerKey {
+		_ = s.blobs.Delete(ctx, oldTimer)
 	}
 	return nil
 }

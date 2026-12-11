@@ -6,13 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/qaml-ai/run/go/internal/crypto"
+	"github.com/qaml-ai/run/go/internal/llm"
 	"github.com/qaml-ai/run/go/internal/model"
 	"github.com/qaml-ai/run/go/internal/schedule"
+	"github.com/qaml-ai/run/go/internal/store"
 )
+
+const defaultReconcileIntervalMs = 2000
 
 // Runner polls for runnable/recovered runs, due settlement outbox entries, and durable timers/jobs.
 type Runner struct {
@@ -24,7 +30,8 @@ type Runner struct {
 	// OnWakeWorkflow resumes a parked or interrupted workflow when its wake job fires.
 	OnWakeWorkflow func(ctx context.Context, agentID, workflowID string)
 
-	wakeCh chan struct{}
+	wakeCh        chan struct{}
+	lastReconcile atomic.Int64
 
 	mu       sync.Mutex
 	inflight map[string]struct{}
@@ -72,7 +79,23 @@ func (r *Runner) WaitShutdown() {
 	r.wg.Wait()
 }
 
+// ReconcileOnce repairs crash-stranded active/queued agents, missing runnable markers,
+// and missing settlement outbox entries stored transactionally inside agent heads.
+func (r *Runner) ReconcileOnce(ctx context.Context) int {
+	now := nowMs()
+	r.lastReconcile.Store(now)
+	n, err := r.Engine.Store.ReconcileActiveAgents(ctx, now)
+	if err != nil {
+		return 0
+	}
+	if n > 0 {
+		r.Wake()
+	}
+	return n
+}
+
 func (r *Runner) runLoop(ctx context.Context) {
+	r.ReconcileOnce(ctx)
 	ticker := time.NewTicker(r.PollInterval)
 	defer ticker.Stop()
 	for {
@@ -134,9 +157,17 @@ func (r *Runner) settlementLoop(ctx context.Context) {
 	}
 }
 
+func (r *Runner) jobLockTTL() time.Duration {
+	d := 30 * time.Second
+	if r.Engine != nil && r.Engine.Cfg.LeaseTTL > 0 && r.Engine.Cfg.LeaseTTL*2 < d {
+		d = max(500*time.Millisecond, r.Engine.Cfg.LeaseTTL*2)
+	}
+	return d
+}
+
 // DrainSettlementsOnce processes due items in settlement_outbox idempotently.
 func (r *Runner) DrainSettlementsOnce(ctx context.Context) {
-	due, err := r.Engine.Store.ClaimDueSettlements(ctx, 20, 30*time.Second, nowMs())
+	due, err := r.Engine.Store.ClaimDueSettlements(ctx, 20, r.jobLockTTL(), nowMs())
 	if err != nil {
 		return
 	}
@@ -155,6 +186,9 @@ func (r *Runner) jobLoop(ctx context.Context) {
 	ticker := time.NewTicker(max(50*time.Millisecond, r.PollInterval))
 	defer ticker.Stop()
 	for {
+		if nowMs()-r.lastReconcile.Load() >= defaultReconcileIntervalMs {
+			r.ReconcileOnce(ctx)
+		}
 		r.ProcessJobsOnce(ctx)
 		select {
 		case <-ctx.Done():
@@ -166,9 +200,9 @@ func (r *Runner) jobLoop(ctx context.Context) {
 }
 
 // ProcessJobsOnce claims and runs due background durable jobs (agent deletion, park timeouts,
-// MCP task polling, cron/interval schedules, and workflow wakeups).
+// MCP task polling, cron/interval schedules, pending OpenRouter cost polling, and workflow wakeups).
 func (r *Runner) ProcessJobsOnce(ctx context.Context) {
-	jobs, err := r.Engine.Store.ClaimJobs(ctx, r.WorkerID, 10, 30*time.Second, nowMs())
+	jobs, err := r.Engine.Store.ClaimJobs(ctx, r.WorkerID, 10, r.jobLockTTL(), nowMs())
 	if err != nil {
 		return
 	}
@@ -180,16 +214,16 @@ func (r *Runner) ProcessJobsOnce(ctx context.Context) {
 				AgentID  string `json:"agentId"`
 			}
 			if err := json.Unmarshal(j.PayloadJSON, &payload); err != nil {
-				_ = r.Engine.Store.FailJob(ctx, j.ID, err.Error(), nowMs()+5000, true, nowMs())
+				_ = r.Engine.Store.FailJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, err.Error(), nowMs()+5000, true, nowMs())
 				continue
 			}
 			if err := r.Engine.Store.CompleteAgentDeletion(ctx, payload.TenantID, payload.AgentID, nowMs()); err != nil {
-				attempts := j.Attempts + 1
+				attempts := j.Attempts
 				dead := attempts >= j.MaxAttempts
-				_ = r.Engine.Store.FailJob(ctx, j.ID, err.Error(), nowMs()+5000, dead, nowMs())
+				_ = r.Engine.Store.FailJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, err.Error(), nowMs()+5000, dead, nowMs())
 				continue
 			}
-			_ = r.Engine.Store.CompleteJob(ctx, j.ID, nowMs())
+			_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, nowMs())
 
 		case "park_timeout":
 			var payload struct {
@@ -197,16 +231,19 @@ func (r *Runner) ProcessJobsOnce(ctx context.Context) {
 				WaitID  string `json:"waitId"`
 			}
 			if err := json.Unmarshal(j.PayloadJSON, &payload); err != nil {
-				_ = r.Engine.Store.CompleteJob(ctx, j.ID, nowMs())
+				_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, nowMs())
 				continue
 			}
 			if exp, _, err := r.Engine.Store.ExpireParkedWait(ctx, payload.AgentID, payload.WaitID, nowMs()); err == nil && exp {
 				r.Wake()
 			}
-			_ = r.Engine.Store.CompleteJob(ctx, j.ID, nowMs())
+			_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, nowMs())
 
 		case "mcp_task_poll":
 			r.handleMcpTaskPollJob(ctx, j)
+
+		case "pending_cost_poll":
+			r.handlePendingCostPollJob(ctx, j)
 
 		case "schedule_fire":
 			r.handleScheduleFireJob(ctx, j)
@@ -217,7 +254,7 @@ func (r *Runner) ProcessJobsOnce(ctx context.Context) {
 				WorkflowID string `json:"workflowId"`
 			}
 			if err := json.Unmarshal(j.PayloadJSON, &payload); err == nil && payload.AgentID != "" && payload.WorkflowID != "" {
-				_ = r.Engine.Store.CompleteJob(ctx, j.ID, nowMs())
+				_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, nowMs())
 				if r.OnWakeWorkflow != nil {
 					wfAgent, wfID := payload.AgentID, payload.WorkflowID
 					r.wg.Add(1)
@@ -227,13 +264,102 @@ func (r *Runner) ProcessJobsOnce(ctx context.Context) {
 					}()
 				}
 			} else {
-				_ = r.Engine.Store.CompleteJob(ctx, j.ID, nowMs())
+				_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, nowMs())
 			}
 
 		default:
-			_ = r.Engine.Store.CompleteJob(ctx, j.ID, nowMs())
+			_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, nowMs())
 		}
 	}
+}
+
+func (r *Runner) handlePendingCostPollJob(ctx context.Context, j model.DurableJob) {
+	now := nowMs()
+	var payload struct {
+		TenantID string `json:"tenantId"`
+		RefID    string `json:"refId"`
+	}
+	if err := json.Unmarshal(j.PayloadJSON, &payload); err != nil || payload.TenantID == "" || payload.RefID == "" {
+		_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
+		return
+	}
+	rec, err := r.Engine.Store.GetPendingCost(ctx, payload.TenantID, payload.RefID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
+			return
+		}
+		_ = r.Engine.Store.FailJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, err.Error(), now+5000, false, now)
+		return
+	}
+	if rec.GenerationID == nil || strings.TrimSpace(*rec.GenerationID) == "" {
+		if rec.UnresolvedAt == nil {
+			_ = r.Engine.Store.UpdatePendingCostAttempt(ctx, rec.TenantID, rec.RefID, rec.Attempts, "missing OpenRouter generation id", &now, now)
+		}
+		_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
+		return
+	}
+	genURL := strings.TrimSpace(r.Engine.Cfg.OpenRouterGenerationURL)
+	if genURL == "" && r.Engine.Cfg.OpenRouterBaseURL != "" {
+		genURL = strings.TrimRight(r.Engine.Cfg.OpenRouterBaseURL, "/") + "/generation"
+	}
+	cost, retryable, gErr := llm.FetchOpenRouterGenerationCost(ctx, genURL, r.Engine.Cfg.OpenRouterAPIKey, *rec.GenerationID, nil)
+	if gErr == nil && cost != nil {
+		_, sErr := r.Engine.Store.SettleUsage(ctx, model.SettlementOutboxItem{
+			RefID:        rec.RefID,
+			TenantID:     rec.TenantID,
+			AgentID:      rec.AgentID,
+			AgentKey:     rec.AgentKey,
+			Kind:         "run",
+			Model:        rec.Model,
+			InputTokens:  rec.InputTokens,
+			OutputTokens: rec.OutputTokens,
+			CacheRead:    rec.CacheReadTokens,
+			VmMs:         rec.VmMs,
+			AgentMs:      rec.AgentMs,
+			CostUSD:      *cost,
+			CostSource:   "openrouter",
+			Note:         rec.Note,
+			Actor:        rec.Actor,
+			CreatedAt:    now,
+		}, now)
+		if sErr != nil {
+			attempts := rec.Attempts + 1
+			_ = r.Engine.Store.UpdatePendingCostAttempt(ctx, rec.TenantID, rec.RefID, attempts, sErr.Error(), nil, now)
+			_ = r.Engine.Store.FailJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, sErr.Error(), now+5000, false, now)
+			return
+		}
+		_ = r.Engine.Store.DeletePendingCost(ctx, rec.TenantID, rec.RefID)
+		_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
+		return
+	}
+	if ctx.Err() != nil {
+		_ = r.Engine.Store.FailJobFenced(context.Background(), j.ID, r.WorkerID, j.ClaimSeq, "", now, false, now)
+		return
+	}
+	attempts := rec.Attempts + 1
+	var unresolvedAt *int64
+	if attempts >= 7 || !retryable {
+		unresolvedAt = &now
+	}
+	errText := ""
+	if gErr != nil {
+		errText = gErr.Error()
+	}
+	_ = r.Engine.Store.UpdatePendingCostAttempt(ctx, rec.TenantID, rec.RefID, attempts, errText, unresolvedAt, now)
+	if !retryable || attempts >= j.MaxAttempts {
+		_ = r.Engine.Store.FailJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, errText, now, true, now)
+		return
+	}
+	baseMs := r.Engine.Cfg.PendingCostBaseDelayMs
+	if baseMs <= 0 {
+		baseMs = 2000
+	}
+	backoff := baseMs << min(attempts-1, 10)
+	if backoff > 60*60*1000 {
+		backoff = 60 * 60 * 1000
+	}
+	_ = r.Engine.Store.FailJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, errText, now+backoff, false, now)
 }
 
 func (r *Runner) handleScheduleFireJob(ctx context.Context, j model.DurableJob) {
@@ -245,17 +371,17 @@ func (r *Runner) handleScheduleFireJob(ctx context.Context, j model.DurableJob) 
 		DueAt      int64  `json:"dueAt"`
 	}
 	if err := json.Unmarshal(j.PayloadJSON, &payload); err != nil {
-		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
 		return
 	}
 	sched, err := r.Engine.Store.GetSchedule(ctx, payload.AgentID, payload.ScheduleID)
 	if err != nil || !sched.Enabled {
-		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
 		return
 	}
 	ag, err := r.Engine.Store.GetAgentByID(ctx, payload.AgentID)
 	if err != nil {
-		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
 		return
 	}
 
@@ -297,7 +423,7 @@ func (r *Runner) handleScheduleFireJob(ctx context.Context, j model.DurableJob) 
 			_ = r.Engine.Store.AdvanceSchedule(ctx, ag.ID, sched.ID, nil, true, now)
 		}
 	}
-	_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+	_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
 	r.Wake()
 }
 
@@ -308,28 +434,28 @@ func (r *Runner) handleMcpTaskPollJob(ctx context.Context, j model.DurableJob) {
 		WaitID  string `json:"waitId"`
 	}
 	if err := json.Unmarshal(j.PayloadJSON, &payload); err != nil {
-		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
 		return
 	}
 	wait, err := r.Engine.Store.GetParkedWait(ctx, payload.AgentID, payload.WaitID)
 	if err != nil || (wait.State != "parked" && wait.State != "pending") {
-		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
 		return
 	}
 	if wait.ExpiresAt > 0 && now >= wait.ExpiresAt {
 		if exp, _, _ := r.Engine.Store.ExpireParkedWait(ctx, payload.AgentID, payload.WaitID, now); exp {
 			r.Wake()
 		}
-		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
 		return
 	}
 	if r.Engine.Tools == nil || r.Engine.Tools.MCP == nil {
-		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
 		return
 	}
 	ag, err := r.Engine.Store.GetAgentByID(ctx, payload.AgentID)
 	if err != nil {
-		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
 		return
 	}
 
@@ -360,15 +486,15 @@ func (r *Runner) handleMcpTaskPollJob(ctx context.Context, j model.DurableJob) {
 	if err != nil {
 		if ctx.Err() != nil {
 			// Worker shutting down: immediately unlock job so restarted worker picks it up without 30s lease delay.
-			_ = r.Engine.Store.FailJob(context.Background(), j.ID, "", now, false, now)
+			_ = r.Engine.Store.FailJobFenced(context.Background(), j.ID, r.WorkerID, j.ClaimSeq, "", now, false, now)
 			return
 		}
-		attempts := j.Attempts + 1
+		attempts := j.Attempts
 		backoff := int64(2000) << min(attempts, 6)
 		if backoff > 5*60*1000 {
 			backoff = 5 * 60 * 1000
 		}
-		_ = r.Engine.Store.FailJob(ctx, j.ID, err.Error(), now+backoff, attempts >= j.MaxAttempts, now)
+		_ = r.Engine.Store.FailJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, err.Error(), now+backoff, attempts >= j.MaxAttempts, now)
 		return
 	}
 
@@ -381,7 +507,7 @@ func (r *Runner) handleMcpTaskPollJob(ctx context.Context, j model.DurableJob) {
 			Error:  tr.ErrorMessage,
 			At:     now,
 		}, now)
-		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
 		r.Wake()
 	case "failed", "cancelled":
 		msg := tr.ErrorMessage
@@ -393,7 +519,7 @@ func (r *Runner) handleMcpTaskPollJob(ctx context.Context, j model.DurableJob) {
 			Error: msg,
 			At:    now,
 		}, now)
-		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
 		r.Wake()
 	case "input_required":
 		// Record pending input on ParkedWait and pause polling until caller resolves input via /inputs/:id.
@@ -451,7 +577,7 @@ func (r *Runner) handleMcpTaskPollJob(ctx context.Context, j model.DurableJob) {
 			}, now)
 			r.Engine.publishEvent(ag.ID, ev)
 		}
-		_ = r.Engine.Store.CompleteJob(ctx, j.ID, now)
+		_ = r.Engine.Store.CompleteJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, now)
 	default:
 		nextAt := now + tr.PollIntervalMs
 		if tr.PollIntervalMs <= 0 {
@@ -460,7 +586,7 @@ func (r *Runner) handleMcpTaskPollJob(ctx context.Context, j model.DurableJob) {
 		if nextAt <= now {
 			nextAt = now + 50
 		}
-		_ = r.Engine.Store.FailJob(ctx, j.ID, "", nextAt, false, now)
+		_ = r.Engine.Store.FailJobFenced(ctx, j.ID, r.WorkerID, j.ClaimSeq, "", nextAt, false, now)
 	}
 }
 

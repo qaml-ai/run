@@ -51,6 +51,42 @@ func TestModelAliasRetirementAndCost(t *testing.T) {
 	if est != 0.60 || estSrc != "estimate" {
 		t.Fatalf("ComputeCostUSD estimate = (%v, %q), want (0.6, estimate)", est, estSrc)
 	}
+
+	// Unknown model never falls back to a hardcoded default price.
+	unkCost, unkSrc := llm.ComputeCostUSD("openai/unknown-future-model", llm.Usage{InputTokens: 1000, OutputTokens: 500})
+	if unkCost != 0 || unkSrc != "unknown" {
+		t.Fatalf("ComputeCostUSD unknown = (%v, %q), want (0, unknown)", unkCost, unkSrc)
+	}
+	if st := llm.ModelPriceStatus("openrouter/openai/gpt-6-luna", "azure/gpt-6-luna", nil); st != "priced" {
+		t.Fatalf("ModelPriceStatus priced = %q", st)
+	}
+	if st := llm.ModelPriceStatus("openrouter/meta/muse-ember-1.1:free", "azure/gpt-6-luna", nil); st != "free" {
+		t.Fatalf("ModelPriceStatus free = %q", st)
+	}
+	if st := llm.ModelPriceStatus("openrouter/unknown/custom-model", "azure/gpt-6-luna", nil); st != "unknown" {
+		t.Fatalf("ModelPriceStatus unknown = %q", st)
+	}
+
+	// OpenRouter platform response without usage.cost stays Pending instead of billing catalog estimate!
+	rcPend := llm.ResolveResponseCost("openrouter/openai/gpt-6-luna", "azure/gpt-6-luna", llm.Response{
+		Provider: "openrouter",
+		Model:    "openai/gpt-6-luna",
+		Usage:    llm.Usage{InputTokens: 1000, OutputTokens: 500, GenerationID: "gen_miss"},
+	}, nil)
+	if !rcPend.Pending || rcPend.CostUSD != 0 || rcPend.GenerationID == nil || *rcPend.GenerationID != "gen_miss" {
+		t.Fatalf("ResolveResponseCost pending = %+v", rcPend)
+	}
+	// OpenRouter free model is never pending.
+	rcFree := llm.ResolveResponseCost("openrouter/meta/muse-ember-1.1:free", "azure/gpt-6-luna", llm.Response{
+		Provider: "openrouter",
+		Usage:    llm.Usage{InputTokens: 1000, OutputTokens: 500},
+	}, nil)
+	if rcFree.Pending || rcFree.CostUSD != 0 || rcFree.CostSource != "openrouter" {
+		t.Fatalf("ResolveResponseCost free = %+v", rcFree)
+	}
+	if m := llm.MergeCostSource("openrouter", "estimate"); m != "estimate" {
+		t.Fatalf("MergeCostSource = %q, want estimate", m)
+	}
 }
 
 func TestOpenAICompatSSETextAndToolCalls(t *testing.T) {

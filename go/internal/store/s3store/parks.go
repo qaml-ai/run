@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
-	"time"
 
 	"github.com/qaml-ai/run/go/internal/apierr"
+	"github.com/qaml-ai/run/go/internal/crypto"
 	"github.com/qaml-ai/run/go/internal/model"
 	"github.com/qaml-ai/run/go/internal/store"
 )
@@ -134,8 +134,13 @@ func (s *Store) UpdateParkedWait(ctx context.Context, agentID, waitID string, mu
 	return &updated, nil
 }
 
+// ParkRunForWaitFenced executes the fenced CAS on agentHead BEFORE any runnable-marker delete or slot release:
+//  1. Fast-check ParkedWait for early answer.
+//  2. Enqueue timeout/poll timer job.
+//  3. Fenced CAS on agentHead setting ActiveParkID (preserving slot token until park commits).
+//  4. Transition ParkedWait from "pending" -> "parked" (if already answered, rollback park & keep slot!).
+//  5. Archive run, delete old runnable key, and conditionally release slot token.
 func (s *Store) ParkRunForWaitFenced(ctx context.Context, lease model.AgentLease, p store.ParkRunForWaitParams) (*model.ParkedSignalPayload, *model.AgentEventRecord, error) {
-	// Fast check before touching slot/queue: did signal already arrive?
 	if curW, _, gErr := getJSON[model.ParkedWait](ctx, s.blobs, agentParkKey(lease.AgentID, p.WaitID)); gErr == nil {
 		if curW.State == "answered" && curW.Signal != nil {
 			cp := *curW.Signal
@@ -143,24 +148,6 @@ func (s *Store) ParkRunForWaitFenced(ctx context.Context, lease model.AgentLease
 		}
 	}
 
-	// Verify fence and remove runnable queue entry + release concurrency slot BEFORE transitioning
-	// ParkedWait to "parked". That guarantees a fast callback arriving during park cannot have
-	// its newly written runnable queue entry overwritten by our Delete(runnableKey).
-	var tenantID string
-	var startedAt int64
-	if preHead, _, gErr := getJSON[agentHead](ctx, s.blobs, agentHeadKey(lease.AgentID)); gErr == nil {
-		if preHead.FenceEpoch != lease.Epoch {
-			return nil, nil, store.ErrLeaseLost
-		}
-		tenantID = preHead.TenantID
-		if preHead.ActiveRun != nil && preHead.ActiveRun.ID == p.RunID {
-			startedAt = preHead.ActiveRun.StartedAt
-			_ = s.blobs.Delete(ctx, runnableKey(startedAt, lease.AgentID, p.RunID))
-			_ = s.ReleaseSlot(ctx, p.RunID)
-		}
-	}
-
-	// Enqueue durable wake timer before marking ParkedWait as "parked".
 	jobKind := p.PollJobKind
 	runAt := p.NextPollAt
 	if jobKind == "" {
@@ -190,27 +177,37 @@ func (s *Store) ParkRunForWaitFenced(ctx context.Context, lease model.AgentLease
 		})
 	}
 
+	var tenantID string
 	var ev model.AgentEventRecord
 	var parkedDoc *runStorageDoc
+	var oldRunnableKey, oldSlotToken string
 
 	_, err := s.casHeadFenced(ctx, lease, func(h *agentHead) error {
+		ev = model.AgentEventRecord{}
+		parkedDoc = nil
+		oldRunnableKey = ""
+		oldSlotToken = ""
 		if h.ActiveRun == nil || h.ActiveRun.ID != p.RunID {
 			return nil
 		}
 		tenantID = h.TenantID
-		r := h.ActiveRun.toModel()
-		startedAt = r.StartedAt
+		prev := *h.ActiveRun
+		oldRunnableKey = prev.RunnableKey
+		oldSlotToken = prev.SlotToken
+		r := prev.toModel()
 		r.Usage = p.Usage
 		r.AgentSegStartedAt = nil
 		wid := p.WaitID
 		r.ActiveParkID = &wid
 		r.ParkKind = p.Kind
 		r.NormalizeSlices()
-		stored := toRunStorageDoc(r)
+		stored := toRunStorageDocPreservingMeta(r, prev, true)
+		stored.RunnableKey = ""
+		// Hold SlotToken until ParkedWait transitions cleanly to "parked"; cleared below if parked!
 		*h.ActiveRun = stored
-		upsertRunSummary(h, r)
+		upsertRunSummaryDoc(h, stored)
 		parkedDoc = &stored
-		ev = s.appendHeadEvent(ctx, h, &p.RunID, "tool_call_parked", map[string]any{
+		ev = appendHeadEvent(h, &p.RunID, "tool_call_parked", map[string]any{
 			"runId":      p.RunID,
 			"waitId":     p.WaitID,
 			"kind":       p.Kind,
@@ -225,12 +222,7 @@ func (s *Store) ParkRunForWaitFenced(ctx context.Context, lease model.AgentLease
 		_ = s.CompleteJob(ctx, parkJobID(p.WaitID), p.Now)
 		return nil, nil, err
 	}
-	if parkedDoc != nil {
-		_, _ = putJSON(ctx, s.blobs, agentRunObjKey(lease.AgentID, parkedDoc.ID), *parkedDoc)
-	}
 
-	// Atomically transition ParkedWait from "pending" -> "parked". If DeliverParkedSignal
-	// already delivered an answer in the window above, roll back ActiveParkID + re-acquire slot!
 	var already *model.ParkedSignalPayload
 	_, wErr := casJSON[model.ParkedWait](ctx, s.blobs, agentParkKey(lease.AgentID, p.WaitID), func() *model.ParkedWait {
 		return &model.ParkedWait{
@@ -280,13 +272,28 @@ func (s *Store) ParkRunForWaitFenced(ctx context.Context, lease model.AgentLease
 		return nil, nil, wErr
 	}
 	if already != nil {
+		// Early signal won before we finished parking: rollback ActiveParkID and KEEP our active slot!
 		_ = s.CompleteJob(ctx, parkJobID(p.WaitID), p.Now)
 		_ = s.ClearRunParkFenced(ctx, lease, p.RunID)
-		if tenantID != "" {
-			_ = s.AcquireSlot(ctx, tenantID, p.RunID, lease.AgentID, 10*time.Minute, p.Now)
-		}
+		_ = s.flushEventsIfNeeded(ctx, lease.AgentID)
 		return already, nil, nil
 	}
+
+	// Only clear SlotToken & release slot AFTER ParkedWait is durably "parked"!
+	if parkedDoc != nil {
+		_, _ = s.casHeadFenced(ctx, lease, func(h *agentHead) error {
+			if h.ActiveRun != nil && h.ActiveRun.ID == parkedDoc.ID && h.ActiveRun.SlotToken == oldSlotToken {
+				h.ActiveRun.SlotToken = ""
+			}
+			return nil
+		})
+		_ = s.putRunArchiveMonotonic(ctx, lease.AgentID, *parkedDoc)
+		if oldRunnableKey != "" {
+			_ = s.blobs.Delete(ctx, oldRunnableKey)
+		}
+		_ = s.releaseSlotWithToken(ctx, p.RunID, oldSlotToken)
+	}
+	_ = s.flushEventsIfNeeded(ctx, lease.AgentID)
 
 	if ev.Seq == 0 {
 		return nil, nil, nil
@@ -300,12 +307,18 @@ func (s *Store) ClearRunParkFenced(ctx context.Context, lease model.AgentLease, 
 		if h.ActiveRun == nil || h.ActiveRun.ID != runID {
 			return nil
 		}
-		r := h.ActiveRun.toModel()
+		prev := *h.ActiveRun
+		r := prev.toModel()
 		r.ActiveParkID = nil
 		r.ParkKind = ""
-		stored := toRunStorageDoc(r)
+		stored := toRunStorageDocPreservingMeta(r, prev, true)
+		if stored.SlotToken == "" {
+			if ptr, _, sErr := getJSON[slotPtrDoc](ctx, s.blobs, slotPtrKey(runID)); sErr == nil {
+				stored.SlotToken = ptr.Token
+			}
+		}
 		*h.ActiveRun = stored
-		upsertRunSummary(h, r)
+		upsertRunSummaryDoc(h, stored)
 		runDoc = &stored
 		return nil
 	})
@@ -313,7 +326,7 @@ func (s *Store) ClearRunParkFenced(ctx context.Context, lease model.AgentLease, 
 		return err
 	}
 	if runDoc != nil {
-		_, _ = putJSON(ctx, s.blobs, agentRunObjKey(lease.AgentID, runDoc.ID), *runDoc)
+		_ = s.putRunArchiveMonotonic(ctx, lease.AgentID, *runDoc)
 	}
 	return nil
 }
@@ -453,13 +466,31 @@ func (s *Store) wakeWaitTarget(ctx context.Context, w *model.ParkedWait, now int
 		})
 	}
 	if w.RunID != "" {
-		run, err := s.GetRun(ctx, w.AgentID, w.RunID)
-		if err == nil && !run.Status.IsTerminal() {
-			// Ensure expired lease isn't blocking ClaimRunnableRuns; active lease is already released on park.
-			_, _ = putJSON(ctx, s.blobs, runnableKey(run.StartedAt, w.AgentID, w.RunID), runnableQueueDoc{
+		var wakeKey string
+		var startedAt int64
+		var runDoc *runStorageDoc
+		nonce := crypto.RandomID("w", 3)
+		_, cErr := casJSON[agentHead](ctx, s.blobs, agentHeadKey(w.AgentID), nil, func(h *agentHead) error {
+			if h.ActiveRun != nil && h.ActiveRun.ID == w.RunID && !h.ActiveRun.Status.IsTerminal() {
+				startedAt = h.ActiveRun.StartedAt
+				wakeKey = runnableKeyWithNonce(startedAt, w.AgentID, w.RunID, nonce)
+				h.ActiveRun.RunnableKey = wakeKey
+				h.ActiveRun.RunRev++
+				cp := *h.ActiveRun
+				runDoc = &cp
+				upsertRunSummaryDoc(h, cp)
+			}
+			return nil
+		})
+		if cErr == nil && wakeKey != "" {
+			if runDoc != nil {
+				_ = s.putRunArchiveMonotonic(ctx, w.AgentID, *runDoc)
+			}
+			_, _ = putJSON(ctx, s.blobs, activeAgentKey(w.AgentID), agentKeyPtrDoc{AgentID: w.AgentID})
+			_, _ = putJSON(ctx, s.blobs, wakeKey, runnableQueueDoc{
 				AgentID:   w.AgentID,
 				RunID:     w.RunID,
-				StartedAt: run.StartedAt,
+				StartedAt: startedAt,
 			})
 		}
 	}

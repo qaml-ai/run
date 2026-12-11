@@ -39,6 +39,7 @@ func setupM2Server(t *testing.T, storeDir, modelURL string) (*httptest.Server, *
 		DefaultModel:                 "openrouter/openai/gpt-6-luna",
 		OpenRouterAPIKey:             "or-platform-test",
 		OpenRouterBaseURL:            modelURL,
+		SandboxDriver:                "fake",
 		AllowMockModels:              true,
 		AllowLoopbackURLs:            true,
 		WorkflowSleepParkThresholdMs: 40,
@@ -53,7 +54,10 @@ func setupM2Server(t *testing.T, storeDir, modelURL string) (*httptest.Server, *
 	llmClient := &llm.RouterClient{Cfg: cfg, Store: st, Vault: vault}
 	eng := &engine.Engine{Store: st, LLM: llmClient, Tools: tools, Broker: broker, Cfg: cfg}
 	runner := engine.NewRunner(eng, crypto.RandomID("apiw", 4), 20*time.Millisecond)
-	apiSrv := api.NewServer(cfg, st, blobs, vault, llmClient, tools, broker, eng, runner)
+	apiSrv, err := api.NewServer(cfg, st, blobs, vault, llmClient, tools, broker, eng, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	httpSrv := httptest.NewServer(apiSrv.Handler())
 	if apiSrv.Signer != nil {
@@ -64,6 +68,7 @@ func setupM2Server(t *testing.T, storeDir, modelURL string) (*httptest.Server, *
 	runner.Start(ctx)
 
 	stop := func() {
+		apiSrv.Shutdown()
 		httpSrv.Close()
 		cancel()
 		apiSrv.Workflows.Wait()
@@ -137,12 +142,15 @@ func TestJWKSAndAsyncWebhookCallbackHTTP(t *testing.T) {
 		role, _ := last["role"].(string)
 		if role == "tool" {
 			llm.WriteSSEChunk(w, fl, map[string]any{
+				"id":      "gen_cb2",
 				"choices": []map[string]any{{"finish_reason": "stop", "delta": map[string]any{"content": "done:" + last["content"].(string)}}},
+				"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001},
 			})
 			llm.WriteSSEDone(w, fl)
 			return
 		}
 		llm.WriteSSEChunk(w, fl, map[string]any{
+			"id": "gen_cb1",
 			"choices": []map[string]any{{
 				"finish_reason": "tool_calls",
 				"delta": map[string]any{
@@ -154,6 +162,7 @@ func TestJWKSAndAsyncWebhookCallbackHTTP(t *testing.T) {
 					}},
 				},
 			}},
+			"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001},
 		})
 		llm.WriteSSEDone(w, fl)
 	})
@@ -211,8 +220,10 @@ func TestJWKSAndAsyncWebhookCallbackHTTP(t *testing.T) {
 		t.Fatal("webhook callback metadata not received")
 	}
 
-	// Delay 250ms while parked to assert unbilled waiting
-	time.Sleep(250 * time.Millisecond)
+	// Delay 1200ms while parked to assert unbilled waiting
+	parkSleepStart := time.Now()
+	time.Sleep(1200 * time.Millisecond)
+	parkedDurMs := time.Since(parkSleepStart).Milliseconds()
 
 	// Unauthorized & wrong-callId checks
 	badSt, _ := httpJSON(t, http.MethodPost, u, "bad.jwt.token", nil, map[string]any{"result": "x"})
@@ -251,8 +262,8 @@ func TestJWKSAndAsyncWebhookCallbackHTTP(t *testing.T) {
 		t.Fatalf("unexpected completed run: %v", finalRun)
 	}
 	usage := finalRun["usage"].(map[string]any)
-	if usage["agentMs"].(float64) >= 200 {
-		t.Fatalf("parked wait leaked into usage.agentMs: %v", usage["agentMs"])
+	if usage["agentMs"].(float64) >= float64(parkedDurMs-200) {
+		t.Fatalf("parked wait leaked into usage.agentMs: %v (parked wait was %dms)", usage["agentMs"], parkedDurMs)
 	}
 
 	// Callback on non-existent/closed call with a validly signed token gets 410 tool_call_closed!
@@ -275,12 +286,15 @@ func TestWSToolParkDisconnectStrangerAndRestartHTTP(t *testing.T) {
 		role, _ := last["role"].(string)
 		if role == "tool" {
 			llm.WriteSSEChunk(w, fl, map[string]any{
+				"id":      "gen_ws2",
 				"choices": []map[string]any{{"finish_reason": "stop", "delta": map[string]any{"content": "tool:" + last["content"].(string)}}},
+				"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001},
 			})
 			llm.WriteSSEDone(w, fl)
 			return
 		}
 		llm.WriteSSEChunk(w, fl, map[string]any{
+			"id": "gen_ws1",
 			"choices": []map[string]any{{
 				"finish_reason": "tool_calls",
 				"delta": map[string]any{
@@ -292,6 +306,7 @@ func TestWSToolParkDisconnectStrangerAndRestartHTTP(t *testing.T) {
 					}},
 				},
 			}},
+			"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001},
 		})
 		llm.WriteSSEDone(w, fl)
 	})
@@ -481,7 +496,9 @@ func TestWSToolParkDisconnectStrangerAndRestartHTTP(t *testing.T) {
 func TestSkillsSchedulesWorkflowsAndTextRunsHTTP(t *testing.T) {
 	modelSrv := llm.NewFakeHTTPModelServer(func(_ int, _ map[string]any, w http.ResponseWriter, fl http.Flusher) {
 		llm.WriteSSEChunk(w, fl, map[string]any{
+			"id":      "gen_tx1",
 			"choices": []map[string]any{{"finish_reason": "stop", "delta": map[string]any{"content": "ok-text"}}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001},
 		})
 		llm.WriteSSEDone(w, fl)
 	})

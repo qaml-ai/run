@@ -115,7 +115,12 @@ func (f *FakeDriver) Exec(ctx context.Context, ag *model.AgentConfig, req ExecRe
 
 	cmd := exec.CommandContext(execCtx, "sh", "-c", req.Command)
 	cmd.Dir = workdir
-	env := os.Environ()
+	// Never inherit the server process environment (secrets, API keys, tokens).
+	env := []string{
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"HOME=" + workdir,
+		"TMPDIR=" + os.TempDir(),
+	}
 	if ag.Sandbox != nil {
 		for k, v := range ag.Sandbox.Env {
 			env = append(env, k+"="+v)

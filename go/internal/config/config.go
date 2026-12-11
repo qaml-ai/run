@@ -3,6 +3,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -29,16 +30,19 @@ type Config struct {
 	VaultSealKey       string // "current" (default) or "next"
 	AllowDevVault      bool
 	DefaultModel       string
-	OpenRouterAPIKey   string
-	OpenRouterBaseURL  string
-	OpenAIAPIKey       string
-	OpenAIBaseURL      string
-	AnthropicAPIKey    string
+	OpenRouterAPIKey             string
+	OpenRouterBaseURL            string
+	OpenRouterPricesURL          string
+	OpenRouterGenerationURL      string
+	PendingCostBaseDelayMs       int64
+	OpenAIAPIKey                 string
+	OpenAIBaseURL                string
+	AnthropicAPIKey              string
 	ToolIdentityIssuer           string
 	ToolIdentityPrivateJWK       string
 	ToolIdentityNextPublicJWK    string
 	ToolIdentityPrevPublicJWK    string
-	SandboxDriver                string // "fake" (default) | "sprites"
+	SandboxDriver                string // "sprites" (default) | "fake"
 	SandboxDir                   string
 	FlySpritesAPIURL             string
 	FlySpritesToken              string
@@ -57,44 +61,44 @@ type Config struct {
 
 // LoadFromEnv loads configuration from process environment variables.
 func LoadFromEnv() Config {
-	allowDevVault := envBool("ALLOW_DEV_VAULT_SECRET", true)
+	allowDevVault := envBool("ALLOW_DEV_VAULT_SECRET", false)
 	storeBackend := strings.ToLower(envStr("CAMELRUN_STORE_BACKEND", envStr("CAMELRUN_BLOB_BACKEND", "fs")))
-	switch storeBackend {
-	case "mem", "fs", "s3":
-	default:
-		storeBackend = "fs"
-	}
 	blobBackend := strings.ToLower(envStr("CAMELRUN_BLOB_BACKEND", storeBackend))
+	openRouterBase := envStr("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+	openRouterBaseTrim := strings.TrimRight(openRouterBase, "/")
 
 	return Config{
-		ListenAddr:         envStr("CAMELRUN_LISTEN_ADDR", ":8080"),
-		StoreBackend:       storeBackend,
-		StoreFSRoot:        envStr("CAMELRUN_STORE_FS_ROOT", "./camelrun-data"),
-		BlobBackend:        blobBackend,
-		BlobFSRoot:         envStr("CAMELRUN_BLOB_FS_ROOT", "./camelrun-blobs"),
-		S3Endpoint:         os.Getenv("CAMELRUN_S3_ENDPOINT"),
-		S3Bucket:           os.Getenv("CAMELRUN_S3_BUCKET"),
-		S3Region:           envStr("CAMELRUN_S3_REGION", "auto"),
-		S3AccessKey:        os.Getenv("CAMELRUN_S3_ACCESS_KEY"),
-		S3SecretKey:        os.Getenv("CAMELRUN_S3_SECRET_KEY"),
-		JournalBatchEvents: envInt("CAMELRUN_JOURNAL_BATCH_EVENTS", 32),
-		JournalBatchMs:     envInt("CAMELRUN_JOURNAL_BATCH_MS", 250),
-		AdminSecret:        os.Getenv("ADMIN_SECRET"),
-		VaultSecret:        os.Getenv("VAULT_SECRET"),
-		VaultSecretNext:    os.Getenv("VAULT_SECRET_NEXT"),
-		VaultSealKey:       envStr("VAULT_SEAL_KEY", "current"),
-		AllowDevVault:      allowDevVault,
-		DefaultModel:       envStr("DEFAULT_MODEL", "azure/gpt-6-luna"),
-		OpenRouterAPIKey:   os.Getenv("OPENROUTER_API_KEY"),
-		OpenRouterBaseURL:  envStr("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-		OpenAIAPIKey:       os.Getenv("OPENAI_API_KEY"),
-		OpenAIBaseURL:      envStr("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-		AnthropicAPIKey:    os.Getenv("ANTHROPIC_API_KEY"),
+		ListenAddr:                   envStr("CAMELRUN_LISTEN_ADDR", ":8080"),
+		StoreBackend:                 storeBackend,
+		StoreFSRoot:                  envStr("CAMELRUN_STORE_FS_ROOT", "./camelrun-data"),
+		BlobBackend:                  blobBackend,
+		BlobFSRoot:                   envStr("CAMELRUN_BLOB_FS_ROOT", "./camelrun-blobs"),
+		S3Endpoint:                   os.Getenv("CAMELRUN_S3_ENDPOINT"),
+		S3Bucket:                     os.Getenv("CAMELRUN_S3_BUCKET"),
+		S3Region:                     envStr("CAMELRUN_S3_REGION", "auto"),
+		S3AccessKey:                  os.Getenv("CAMELRUN_S3_ACCESS_KEY"),
+		S3SecretKey:                  os.Getenv("CAMELRUN_S3_SECRET_KEY"),
+		JournalBatchEvents:           envInt("CAMELRUN_JOURNAL_BATCH_EVENTS", 32),
+		JournalBatchMs:               envInt("CAMELRUN_JOURNAL_BATCH_MS", 250),
+		AdminSecret:                  os.Getenv("ADMIN_SECRET"),
+		VaultSecret:                  os.Getenv("VAULT_SECRET"),
+		VaultSecretNext:              os.Getenv("VAULT_SECRET_NEXT"),
+		VaultSealKey:                 envStr("VAULT_SEAL_KEY", "current"),
+		AllowDevVault:                allowDevVault,
+		DefaultModel:                 envStr("DEFAULT_MODEL", "azure/gpt-6-luna"),
+		OpenRouterAPIKey:             os.Getenv("OPENROUTER_API_KEY"),
+		OpenRouterBaseURL:            openRouterBase,
+		OpenRouterPricesURL:          envStr("OPENROUTER_PRICES_URL", openRouterBaseTrim+"/models"),
+		OpenRouterGenerationURL:      envStr("OPENROUTER_GENERATION_URL", openRouterBaseTrim+"/generation"),
+		PendingCostBaseDelayMs:       int64(envInt("CAMELRUN_PENDING_COST_BASE_MS", 2000)),
+		OpenAIAPIKey:                 os.Getenv("OPENAI_API_KEY"),
+		OpenAIBaseURL:                envStr("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+		AnthropicAPIKey:              os.Getenv("ANTHROPIC_API_KEY"),
 		ToolIdentityIssuer:           envStr("TOOL_IDENTITY_ISSUER", "http://127.0.0.1:8080/v2"),
 		ToolIdentityPrivateJWK:       os.Getenv("TOOL_IDENTITY_PRIVATE_JWK"),
 		ToolIdentityNextPublicJWK:    os.Getenv("TOOL_IDENTITY_NEXT_PUBLIC_JWK"),
 		ToolIdentityPrevPublicJWK:    os.Getenv("TOOL_IDENTITY_PREVIOUS_PUBLIC_JWK"),
-		SandboxDriver:                strings.ToLower(envStr("CAMELRUN_SANDBOX_DRIVER", "fake")),
+		SandboxDriver:                strings.ToLower(envStr("CAMELRUN_SANDBOX_DRIVER", "sprites")),
 		SandboxDir:                   envStr("CAMELRUN_SANDBOX_DIR", ""),
 		FlySpritesAPIURL:             envStr("FLY_SPRITES_API_URL", "https://api.sprites.dev"),
 		FlySpritesToken:              os.Getenv("FLY_SPRITES_TOKEN"),
@@ -102,14 +106,34 @@ func LoadFromEnv() Config {
 		WorkflowSleepParkThresholdMs: int64(envInt("CAMELRUN_WF_SLEEP_PARK_MS", 2000)),
 		BuilderCutoverTenantID:       os.Getenv("BUILDER_CUTOVER_CREDIT_TENANT_ID"),
 		WorkerEnabled:                envBool("CAMELRUN_WORKER_ENABLED", true),
-		WorkerID:           os.Getenv("CAMELRUN_WORKER_ID"),
-		LeaseTTL:           envDuration("CAMELRUN_LEASE_TTL", 15*time.Second),
-		LeaseRenewInterval: envDuration("CAMELRUN_LEASE_RENEW_INTERVAL", 5*time.Second),
-		WorkerPollInterval: envDuration("CAMELRUN_WORKER_POLL_INTERVAL", 100*time.Millisecond),
-		AllowMockModels:    envBool("ALLOW_MOCK_MODELS", true),
-		AllowLoopbackURLs:  envBool("ALLOW_LOOPBACK_URLS", true),
-		CommitSHA:          envStr("CAMELRUN_COMMIT_SHA", "dev"),
+		WorkerID:                     os.Getenv("CAMELRUN_WORKER_ID"),
+		LeaseTTL:                     envDuration("CAMELRUN_LEASE_TTL", 15*time.Second),
+		LeaseRenewInterval:           envDuration("CAMELRUN_LEASE_RENEW_INTERVAL", 5*time.Second),
+		WorkerPollInterval:           envDuration("CAMELRUN_WORKER_POLL_INTERVAL", 100*time.Millisecond),
+		AllowMockModels:              envBool("ALLOW_MOCK_MODELS", true),
+		AllowLoopbackURLs:            envBool("ALLOW_LOOPBACK_URLS", false),
+		CommitSHA:                    envStr("CAMELRUN_COMMIT_SHA", "dev"),
 	}
+}
+
+// Validate checks backend and driver configuration values without falling back silently.
+func (c Config) Validate() error {
+	switch strings.ToLower(strings.TrimSpace(c.StoreBackend)) {
+	case "", "mem", "fs", "s3":
+	default:
+		return fmt.Errorf("unknown store backend %q (supported: mem, fs, s3)", c.StoreBackend)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.BlobBackend)) {
+	case "", "mem", "fs", "s3":
+	default:
+		return fmt.Errorf("unknown blob backend %q (supported: mem, fs, s3)", c.BlobBackend)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.SandboxDriver)) {
+	case "", "sprites", "fake":
+	default:
+		return fmt.Errorf("unknown sandbox driver %q (supported: sprites, fake)", c.SandboxDriver)
+	}
+	return nil
 }
 
 func envStr(key, fallback string) string {

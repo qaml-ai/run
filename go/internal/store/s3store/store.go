@@ -6,17 +6,25 @@ package s3store
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand"
+	mrand "math/rand"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/qaml-ai/run/go/internal/store"
 )
+
+// QueueShardCount shards runnable-queue and timer prefixes into 16 hex buckets (`0`..`f`)
+// so independent worker pods can claim disjoint key ranges instead of contending on one prefix.
+const QueueShardCount = 16
 
 // Options tunes s3store journal segment batching and compaction thresholds.
 type Options struct {
@@ -29,6 +37,12 @@ type Store struct {
 	blobs              store.ObjectStore
 	journalBatchEvents int
 	journalBatchMs     int
+
+	cursorMu        sync.Mutex
+	runnableCursors [QueueShardCount]string
+	timerCursors    [QueueShardCount]string
+	runnableShard   atomic.Uint64
+	timerShard      atomic.Uint64
 }
 
 // New constructs a Store backed by blobs.
@@ -43,11 +57,17 @@ func New(blobs store.ObjectStore, opts ...Options) *Store {
 			batchMs = opts[0].JournalBatchMs
 		}
 	}
-	return &Store{
+	st := &Store{
 		blobs:              blobs,
 		journalBatchEvents: batchEvents,
 		journalBatchMs:     batchMs,
 	}
+	var seed [16]byte
+	if _, err := rand.Read(seed[:]); err == nil {
+		st.runnableShard.Store(binary.LittleEndian.Uint64(seed[:8]))
+		st.timerShard.Store(binary.LittleEndian.Uint64(seed[8:]))
+	}
+	return st
 }
 
 // Migrate is a no-op for schema-less object storage.
@@ -103,7 +123,7 @@ func putJSONIfNotExists[T any](ctx context.Context, blobs store.ObjectStore, key
 // Business/domain errors returned from mutate are propagated immediately without retry.
 func casJSON[T any](ctx context.Context, blobs store.ObjectStore, key string, initFn func() *T, mutate func(*T) error) (T, error) {
 	var zero T
-	for attempt := 0; attempt < 24; attempt++ {
+	for attempt := 0; attempt < 64; attempt++ {
 		if ctx.Err() != nil {
 			return zero, ctx.Err()
 		}
@@ -159,7 +179,7 @@ func casJSON[T any](ctx context.Context, blobs store.ObjectStore, key string, in
 }
 
 func backoffCAS(ctx context.Context, attempt int) {
-	d := time.Duration(2+min(attempt*3, 30)+rand.Intn(6)) * time.Millisecond
+	d := time.Duration(2+min(attempt*2, 80)+mrand.Intn(8)) * time.Millisecond
 	select {
 	case <-ctx.Done():
 	case <-time.After(d):

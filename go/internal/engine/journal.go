@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/qaml-ai/run/go/internal/apierr"
 	"github.com/qaml-ai/run/go/internal/llm"
 	"github.com/qaml-ai/run/go/internal/model"
 	"github.com/qaml-ai/run/go/internal/store"
@@ -135,13 +136,42 @@ type CompactResult struct {
 
 // CompactHistory summarizes an agent's history and records an EntryCompaction marker.
 func CompactHistory(ctx context.Context, st store.Store, llmClient llm.Client, ag *model.AgentConfig, ownerID, customPrompt string, now int64) (*CompactResult, error) {
-	lease, err := st.AcquireAgentLease(ctx, ag.ID, ownerID, 30*time.Second, now)
+	return compactHistory(ctx, st, llmClient, ag, ownerID, customPrompt, 15*time.Second, 5*time.Second, "", nil, 2000, now)
+}
+
+// CompactHistory summarizes an agent's history using the Engine's lease timing and pricing config.
+func (e *Engine) CompactHistory(ctx context.Context, ag *model.AgentConfig, ownerID, customPrompt string, now int64) (*CompactResult, error) {
+	return compactHistory(ctx, e.Store, e.LLM, ag, ownerID, customPrompt, e.Cfg.LeaseTTL, e.Cfg.LeaseRenewInterval, e.Cfg.DefaultModel, e.priceTable(), e.Cfg.PendingCostBaseDelayMs, now)
+}
+
+func compactHistory(
+	ctx context.Context,
+	st store.Store,
+	llmClient llm.Client,
+	ag *model.AgentConfig,
+	ownerID, customPrompt string,
+	leaseTTL, renewInterval time.Duration,
+	defaultModel string,
+	prices *llm.OpenRouterPriceTable,
+	pendingBaseDelayMs int64,
+	now int64,
+) (*CompactResult, error) {
+	if leaseTTL <= 0 {
+		leaseTTL = 15 * time.Second
+	}
+	lease, err := st.AcquireAgentLease(ctx, ag.ID, ownerID, leaseTTL, now)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = st.ReleaseAgentLease(context.Background(), lease) }()
 
-	entries, err := st.ListAgentEntries(ctx, ag.ID)
+	compactCtx, cancelCompact, renewDone := startLeaseRenewer(ctx, st, lease, leaseTTL, renewInterval, "", 0)
+	defer func() {
+		cancelCompact()
+		<-renewDone
+	}()
+
+	entries, err := st.ListAgentEntries(compactCtx, ag.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -164,28 +194,28 @@ func CompactHistory(ctx context.Context, st store.Store, llmClient llm.Client, a
 		prompt = customPrompt
 	}
 
-	summary := ""
-	var compUsage llm.Usage
-	if llmClient != nil {
-		resp, lErr := llmClient.Stream(ctx, llm.Request{
-			TenantID:     ag.TenantID,
-			Model:        ag.Model,
-			SystemPrompt: "You are a concise conversation compactor.",
-			Messages: []llm.Message{
-				{Role: "user", Text: transcript.String() + "\n" + prompt},
-			},
-			MaxTokens: 1024,
-		}, nil)
-		if lErr == nil && strings.TrimSpace(resp.Text) != "" {
-			summary = resp.Text
-			compUsage = resp.Usage
-		}
+	if llmClient == nil {
+		return nil, apierr.New("compaction_failed", "Compaction failed: no LLM client configured")
 	}
+	resp, lErr := llmClient.Stream(compactCtx, llm.Request{
+		TenantID:     ag.TenantID,
+		Model:        ag.Model,
+		KeyScope:     derefStr(ag.KeyScope),
+		SystemPrompt: "You are a concise conversation compactor.",
+		Messages: []llm.Message{
+			{Role: "user", Text: transcript.String() + "\n" + prompt},
+		},
+		MaxTokens: 1024,
+	}, nil)
+	if lErr != nil {
+		return nil, apierr.New("compaction_failed", fmt.Sprintf("Compaction LLM call failed: %v", lErr))
+	}
+	summary := strings.TrimSpace(resp.Text)
 	if summary == "" {
-		summary = fmt.Sprintf("Compacted %d messages through seq %d.", len(msgs), lastSeq)
+		return nil, apierr.New("compaction_failed", "Compaction failed: model returned empty summary")
 	}
 
-	_, err = st.AppendEntryFenced(ctx, lease, model.AgentEntry{
+	_, err = st.AppendEntryFenced(compactCtx, lease, model.AgentEntry{
 		AgentID:   ag.ID,
 		Kind:      model.EntryCompaction,
 		Role:      "system",
@@ -198,18 +228,44 @@ func CompactHistory(ctx context.Context, st store.Store, llmClient llm.Client, a
 		return nil, err
 	}
 
-	if cost, src := llm.ComputeCostUSD(ag.Model, compUsage); cost > 0 {
+	concrete := llm.ConcreteModelID(ag.Model, defaultModel)
+	rc := llm.ResolveResponseCost(concrete, defaultModel, resp, prices)
+	if rc.Pending {
+		var unresPtr *int64
+		if rc.GenerationID == nil || *rc.GenerationID == "" {
+			tNow := nowMs()
+			unresPtr = &tNow
+		}
+		_, _ = st.RecordPendingCost(context.Background(), model.PendingCostRecord{
+			RefID:           fmt.Sprintf("compact:%s:%d", ag.ID, lastSeq),
+			TenantID:        ag.TenantID,
+			AgentID:         ag.ID,
+			AgentKey:        ag.Key,
+			Model:           concrete,
+			GenerationID:    rc.GenerationID,
+			Actor:           "compaction",
+			InputTokens:     resp.Usage.InputTokens,
+			OutputTokens:    resp.Usage.OutputTokens,
+			CacheReadTokens: resp.Usage.CacheReadTokens,
+			Note:            fmt.Sprintf("Compaction for %s", ag.Key),
+			CreatedAt:       now,
+			UpdatedAt:       now,
+			UnresolvedAt:    unresPtr,
+		}, pendingBaseDelayMs)
+	} else if rc.CostUSD > 0 {
 		_, _ = st.SettleUsage(context.Background(), model.SettlementOutboxItem{
 			RefID:        fmt.Sprintf("compact:%s:%d", ag.ID, lastSeq),
 			TenantID:     ag.TenantID,
 			AgentID:      ag.ID,
 			AgentKey:     ag.Key,
 			Kind:         "compaction",
-			Model:        ag.Model,
-			InputTokens:  compUsage.InputTokens,
-			OutputTokens: compUsage.OutputTokens,
-			CostUSD:      cost,
-			CostSource:   src,
+			Model:        concrete,
+			InputTokens:  resp.Usage.InputTokens,
+			OutputTokens: resp.Usage.OutputTokens,
+			CacheRead:    resp.Usage.CacheReadTokens,
+			CostUSD:      rc.CostUSD,
+			CostSource:   rc.CostSource,
+			BYOK:         resp.BYOK,
 			Note:         fmt.Sprintf("Compaction for %s", ag.Key),
 			CreatedAt:    now,
 		}, now)
@@ -220,6 +276,13 @@ func CompactHistory(ctx context.Context, st store.Store, llmClient llm.Client, a
 		UpToSeq:           lastSeq,
 		Summary:           summary,
 	}, nil
+}
+
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }
 
 // ResetContext appends an EntryReset marker so future runs start with a clean context window.

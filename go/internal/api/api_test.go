@@ -49,6 +49,7 @@ func setupTestServer(t *testing.T, modelURL string) *testEnv {
 		DefaultModel:       "azure/gpt-6-luna",
 		OpenRouterAPIKey:   "or-platform-test",
 		OpenRouterBaseURL:  modelURL,
+		SandboxDriver:      "fake",
 		AllowMockModels:    true,
 		AllowLoopbackURLs:  true,
 		LeaseTTL:           5 * time.Second,
@@ -66,10 +67,14 @@ func setupTestServer(t *testing.T, modelURL string) *testEnv {
 	ctx, cancel := context.WithCancel(context.Background())
 	runner.Start(ctx)
 
-	apiSrv := api.NewServer(cfg, st, blobs, vault, llmClient, tools, broker, eng, runner)
+	apiSrv, err := api.NewServer(cfg, st, blobs, vault, llmClient, tools, broker, eng, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
 	httpSrv := httptest.NewServer(apiSrv.Handler())
 
 	t.Cleanup(func() {
+		apiSrv.Shutdown()
 		httpSrv.Close()
 		cancel()
 		runner.WaitShutdown()
@@ -122,6 +127,7 @@ func TestV2CoreAPIEndpointsLifecycleAndStreaming(t *testing.T) {
 	modelSrv := llm.NewFakeHTTPModelServer(func(callIdx int, body map[string]any, w http.ResponseWriter, fl http.Flusher) {
 		rawMsgs, _ := body["messages"].([]any)
 		lastUserText := ""
+		firstSysText := ""
 		lastRole := ""
 		lastToolText := ""
 		for _, item := range rawMsgs {
@@ -129,6 +135,9 @@ func TestV2CoreAPIEndpointsLifecycleAndStreaming(t *testing.T) {
 			role, _ := m["role"].(string)
 			content, _ := m["content"].(string)
 			lastRole = role
+			if role == "system" && firstSysText == "" {
+				firstSysText = content
+			}
 			if role == "user" {
 				lastUserText = content
 			}
@@ -137,6 +146,16 @@ func TestV2CoreAPIEndpointsLifecycleAndStreaming(t *testing.T) {
 			}
 		}
 		switch {
+		case strings.Contains(strings.ToLower(firstSysText), "compactor"):
+			llm.WriteSSEChunk(w, fl, map[string]any{
+				"id": "gen_comp",
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"delta":         map[string]any{"content": "Summary of alpha conversation and tool runs."},
+				}},
+				"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 10, "cost": 0.002},
+			})
+			llm.WriteSSEDone(w, fl)
 		case strings.Contains(lastUserText, "needs-approval"):
 			if lastRole == "tool" && strings.Contains(lastToolText, "approved-ok") {
 				llm.WriteSSEChunk(w, fl, map[string]any{

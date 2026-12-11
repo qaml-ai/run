@@ -22,11 +22,98 @@ const crashStrikeWindowMs = 10 * 60 * 1000
 
 // Engine executes durable, lease-fenced agent runs.
 type Engine struct {
-	Store  store.Store
-	LLM    llm.Client
-	Tools  *Registry
-	Broker *events.Broker
-	Cfg    config.Config
+	Store            store.Store
+	LLM              llm.Client
+	Tools            *Registry
+	Broker           *events.Broker
+	Cfg              config.Config
+	OpenRouterPrices *llm.OpenRouterPriceTable
+}
+
+func (e *Engine) priceTable() *llm.OpenRouterPriceTable {
+	return e.OpenRouterPrices
+}
+
+func (e *Engine) isPlatformBilled(ctx context.Context, ag *model.AgentConfig, run *model.RunRecord, concreteModel string) bool {
+	ref, err := llm.ParseModelRef(concreteModel, e.Cfg.DefaultModel)
+	if err != nil || ref.IsMock {
+		return false
+	}
+	scope := "default"
+	if run != nil && run.KeyScope != nil && strings.TrimSpace(*run.KeyScope) != "" {
+		scope = strings.TrimSpace(*run.KeyScope)
+	} else if ag != nil && ag.KeyScope != nil && strings.TrimSpace(*ag.KeyScope) != "" {
+		scope = strings.TrimSpace(*ag.KeyScope)
+	}
+	if e.Store != nil && ag != nil && ag.TenantID != "" {
+		for _, cand := range ref.Candidates {
+			if _, gErr := e.Store.GetProviderKey(ctx, ag.TenantID, scope, cand); gErr == nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func startLeaseRenewer(parentCtx context.Context, st store.Store, lease model.AgentLease, leaseTTL, renewEvery time.Duration, runID string, slotTTL time.Duration) (context.Context, context.CancelFunc, <-chan struct{}) {
+	if leaseTTL <= 0 {
+		leaseTTL = 15 * time.Second
+	}
+	if renewEvery <= 0 {
+		renewEvery = max(25*time.Millisecond, leaseTTL/3)
+	}
+	if slotTTL <= 0 {
+		slotTTL = 10 * time.Minute
+	}
+	safetyMargin := max(50*time.Millisecond, leaseTTL/4)
+	retryEvery := min(renewEvery, max(15*time.Millisecond, leaseTTL/8))
+
+	runCtx, cancelRun := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		curLease := lease
+		waitDur := renewEvery
+		for {
+			timer := time.NewTimer(waitDur)
+			select {
+			case <-runCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			now := nowMs()
+			nextLease, rErr := st.RenewAgentLease(runCtx, curLease, leaseTTL, now)
+			if rErr != nil {
+				if errors.Is(rErr, store.ErrLeaseLost) {
+					cancelRun()
+					return
+				}
+				// Transient renewal failure: keep retrying rapidly, and cancel BEFORE lease TTL expires.
+				if nowMs()+retryEvery.Milliseconds() >= curLease.ExpiresAt-safetyMargin.Milliseconds() {
+					cancelRun()
+					return
+				}
+				waitDur = retryEvery
+				continue
+			}
+			curLease = nextLease
+			waitDur = renewEvery
+			if runID != "" {
+				_ = st.RenewSlot(runCtx, runID, slotTTL, now)
+			}
+		}
+	}()
+	return runCtx, cancelRun, done
+}
+
+func (e *Engine) appendFencedEvent(ctx context.Context, lease model.AgentLease, runID *string, typ string, data map[string]any, now int64) error {
+	ev, err := e.Store.AppendEventFenced(ctx, lease, runID, typ, data, now)
+	if err != nil {
+		return err
+	}
+	e.publishEvent(lease.AgentID, ev)
+	return nil
 }
 
 func nowMs() int64 {
@@ -70,34 +157,11 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 		_ = e.Store.ReleaseAgentLease(context.Background(), lease)
 	}()
 
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
-
-	// Background lease + slot renewal cancels runCtx immediately if lease ownership is fenced away.
-	renewDone := make(chan struct{})
-	go func() {
-		defer close(renewDone)
-		ticker := time.NewTicker(renewEvery)
-		defer ticker.Stop()
-		curLease := lease
-		for {
-			select {
-			case <-runCtx.Done():
-				return
-			case <-ticker.C:
-				now := nowMs()
-				nextLease, rErr := e.Store.RenewAgentLease(runCtx, curLease, leaseTTL, now)
-				if rErr != nil {
-					if errors.Is(rErr, store.ErrLeaseLost) {
-						cancelRun()
-					}
-					return
-				}
-				curLease = nextLease
-				_ = e.Store.RenewSlot(runCtx, runID, 10*time.Minute, now)
-			}
-		}
-	}()
+	slotTTL := 10 * time.Minute
+	if leaseTTL > 0 && leaseTTL*4 < slotTTL {
+		slotTTL = max(2*time.Second, leaseTTL*4)
+	}
+	runCtx, cancelRun, renewDone := startLeaseRenewer(ctx, e.Store, lease, leaseTTL, renewEvery, runID, slotTTL)
 	defer func() {
 		cancelRun()
 		<-renewDone
@@ -141,15 +205,20 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 			if err := e.recoverInflightSteps(runCtx, lease, ag, runID); err != nil {
 				return err
 			}
-			ev, _ := e.Store.AppendEvent(runCtx, ag.ID, &runID, "run_resumed", map[string]any{"runId": runID, "strikes": strikes}, nowMs())
-			e.publishEvent(ag.ID, ev)
+			if err := e.appendFencedEvent(runCtx, lease, &runID, "run_resumed", map[string]any{"runId": runID, "strikes": strikes}, nowMs()); err != nil {
+				return err
+			}
 		}
 	}
 
 	if run.Status == model.RunStatusQueued {
-		if err := e.Store.AcquireSlot(runCtx, ten.ID, runID, ag.ID, 10*time.Minute, nowMs()); err != nil {
+		if err := e.Store.AcquireSlot(runCtx, ten.ID, runID, ag.ID, slotTTL, nowMs()); err != nil {
 			var ae *apierr.Error
 			if errors.As(err, &ae) {
+				if ae.Code == "concurrency_limit_exceeded" {
+					// Tenant concurrency slots full: leave run durably queued until a slot frees.
+					return nil
+				}
 				return e.failRunTerminal(runCtx, lease, ag, run, &accUsage, segStartedAt, ae.Code, ae.Message, "", false)
 			}
 			return err
@@ -228,11 +297,12 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 			return err
 		}
 		if len(steers) > 0 {
-			ev, _ := e.Store.AppendEvent(runCtx, ag.ID, &runID, "steer_applied", map[string]any{
+			if err := e.appendFencedEvent(runCtx, lease, &runID, "steer_applied", map[string]any{
 				"runId": runID,
 				"count": len(steers),
-			}, nowMs())
-			e.publishEvent(ag.ID, ev)
+			}, nowMs()); err != nil {
+				return err
+			}
 		}
 
 		// Real-spend spendLimitUsd check (AGENTS.md: never block before real spend arrives).
@@ -256,6 +326,21 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 		}
 		sysPrompt, llmMsgs := BuildContext(ag.Instructions, entries)
 		toolSchemas := e.Tools.BuildSchemas(ag)
+
+		if e.isPlatformBilled(runCtx, ag, latestRun, concreteModel) {
+			if pend, pErr := e.Store.HasUnresolvedPendingCost(runCtx, ag.TenantID, billingModel); pErr == nil && pend != nil {
+				return e.failRunTerminal(runCtx, lease, ag, latestRun, &accUsage, segStartedAt,
+					"model_cost_unresolved",
+					fmt.Sprintf("Model '%s' is temporarily suspended because prior charge '%s' could not be resolved", concreteModel, pend.RefID),
+					"", false)
+			}
+			if llm.ModelPriceStatus(concreteModel, e.Cfg.DefaultModel, e.priceTable()) == "unknown" {
+				return e.failRunTerminal(runCtx, lease, ag, latestRun, &accUsage, segStartedAt,
+					"model_price_unknown",
+					fmt.Sprintf("Model '%s' has no known price", concreteModel),
+					"", false)
+			}
+		}
 
 		modelStepID := crypto.RandomID("stp", 8)
 		stepNow := nowMs()
@@ -293,16 +378,14 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 			ThinkingLevel: ag.ThinkingLevel,
 			OutputSchema:  latestRun.OutputSchema,
 		}, func(se llm.StreamEvent) {
-			if se.Type == "text_delta" && se.Delta != "" {
-				if seq, sErr := e.Store.ReserveEventSeq(runCtx, ag.ID); sErr == nil {
-					e.publishEvent(ag.ID, model.AgentEventRecord{
-						Seq:       seq,
-						RunID:     &runID,
-						Type:      "text_delta",
-						Data:      map[string]any{"runId": runID, "delta": se.Delta},
-						CreatedAt: nowMs(),
-					})
-				}
+			if se.Type == "text_delta" && se.Delta != "" && runCtx.Err() == nil {
+				e.publishEvent(ag.ID, model.AgentEventRecord{
+					Seq:       0,
+					RunID:     &runID,
+					Type:      "text_delta",
+					Data:      map[string]any{"runId": runID, "delta": se.Delta},
+					CreatedAt: nowMs(),
+				})
 			}
 		})
 		if lErr != nil {
@@ -325,18 +408,45 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 		}
 
 		modelTurnsDone++
-		turnCost, turnCostSrc := llm.ComputeCostUSD(concreteModel, resp.Usage)
+		rc := llm.ResolveResponseCost(concreteModel, e.Cfg.DefaultModel, resp, e.priceTable())
 		accUsage.InputTokens += resp.Usage.InputTokens
 		accUsage.OutputTokens += resp.Usage.OutputTokens
 		accUsage.CacheReadTokens += resp.Usage.CacheReadTokens
 		accUsage.CacheWriteTokens += resp.Usage.CacheWriteTokens
-		accUsage.CostUSD = model.RoundUSD(accUsage.CostUSD + turnCost)
-		if turnCostSrc == "openrouter" || accUsage.CostSource == "" {
-			accUsage.CostSource = turnCostSrc
-		}
 		accUsage.BYOK = resp.BYOK
 		accUsage.AgentMs += nowMs() - segStartedAt
 		segStartedAt = nowMs()
+
+		if rc.Pending {
+			nowPend := nowMs()
+			var unresPtr *int64
+			if rc.GenerationID == nil || *rc.GenerationID == "" {
+				unresPtr = &nowPend
+			}
+			_, _ = e.Store.RecordPendingCost(runCtx, model.PendingCostRecord{
+				RefID:           fmt.Sprintf("run:%s:turn:%d", runID, modelTurnsDone),
+				TenantID:        ag.TenantID,
+				AgentID:         ag.ID,
+				AgentKey:        ag.Key,
+				RunID:           runID,
+				Model:           billingModel,
+				GenerationID:    rc.GenerationID,
+				Actor:           latestRun.Actor,
+				InputTokens:     resp.Usage.InputTokens,
+				OutputTokens:    resp.Usage.OutputTokens,
+				CacheReadTokens: resp.Usage.CacheReadTokens,
+				Note:            fmt.Sprintf("Run %s turn %d pending OpenRouter cost", runID, modelTurnsDone),
+				CreatedAt:       nowPend,
+				UpdatedAt:       nowPend,
+				UnresolvedAt:    unresPtr,
+			}, e.Cfg.PendingCostBaseDelayMs)
+		} else if rc.Unknown && !resp.BYOK {
+			return e.failRunTerminal(runCtx, lease, ag, latestRun, &accUsage, segStartedAt,
+				"model_price_unknown", fmt.Sprintf("Model '%s' has no known price", concreteModel), "", false)
+		} else {
+			accUsage.CostUSD = model.RoundUSD(accUsage.CostUSD + rc.CostUSD)
+			accUsage.CostSource = llm.MergeCostSource(accUsage.CostSource, rc.CostSource)
+		}
 
 		modelTCs := make([]model.ToolCallInvocation, 0, len(resp.ToolCalls))
 		newPendingSteps := make([]model.RunStep, 0, len(resp.ToolCalls))
@@ -490,7 +600,7 @@ func (e *Engine) recoverInflightSteps(ctx context.Context, lease model.AgentLeas
 				}); err != nil {
 					return err
 				}
-				ev, _ := e.Store.AppendEvent(ctx, ag.ID, &runID, "tool_call_finished", map[string]any{
+				ev, _ := e.Store.AppendEventFenced(ctx, lease, &runID, "tool_call_finished", map[string]any{
 					"runId":      runID,
 					"toolCallId": st.ToolCallID,
 					"toolName":   st.ToolName,
@@ -526,7 +636,11 @@ func (e *Engine) resumeFromParkedWait(ctx context.Context, lease model.AgentLeas
 	}
 
 	// Re-acquire tenant concurrency slot before resuming execution.
-	if sErr := e.Store.AcquireSlot(ctx, ag.TenantID, run.ID, ag.ID, 10*time.Minute, nowMs()); sErr != nil {
+	slotTTL := 10 * time.Minute
+	if e.Cfg.LeaseTTL > 0 && e.Cfg.LeaseTTL*4 < slotTTL {
+		slotTTL = max(2*time.Second, e.Cfg.LeaseTTL*4)
+	}
+	if sErr := e.Store.AcquireSlot(ctx, ag.TenantID, run.ID, ag.ID, slotTTL, nowMs()); sErr != nil {
 		var ae *apierr.Error
 		if errors.As(sErr, &ae) && (ae.Code == "insufficient_credits" || ae.Code == "monthly_cap_exceeded") {
 			_ = e.failRunTerminal(ctx, lease, ag, run, accUsage, nowMs(), ae.Code, ae.Message, "", false)
@@ -574,7 +688,7 @@ func (e *Engine) resumeFromParkedWait(ctx context.Context, lease model.AgentLeas
 	if err := e.Store.ClearRunParkFenced(ctx, lease, run.ID); err != nil {
 		return false, err
 	}
-	finEv, _ := e.Store.AppendEvent(ctx, ag.ID, &run.ID, "tool_call_finished", map[string]any{
+	finEv, _ := e.Store.AppendEventFenced(ctx, lease, &run.ID, "tool_call_finished", map[string]any{
 		"runId":      run.ID,
 		"toolCallId": toolCallID,
 		"toolName":   toolName,
@@ -700,7 +814,7 @@ func (e *Engine) executeToolStep(ctx context.Context, lease model.AgentLease, ag
 		}); cErr != nil {
 			return false, cErr
 		}
-		finEv, _ := e.Store.AppendEvent(ctx, ag.ID, &run.ID, "tool_call_finished", map[string]any{
+		finEv, _ := e.Store.AppendEventFenced(ctx, lease, &run.ID, "tool_call_finished", map[string]any{
 			"runId":      run.ID,
 			"toolCallId": st.ToolCallID,
 			"toolName":   st.ToolName,
@@ -764,7 +878,7 @@ func (e *Engine) executeToolStep(ctx context.Context, lease model.AgentLease, ag
 	if err := e.Store.UpdateRunStepFenced(ctx, lease, st); err != nil {
 		return false, err
 	}
-	startEv, _ := e.Store.AppendEvent(ctx, ag.ID, &run.ID, "tool_call_started", map[string]any{
+	startEv, _ := e.Store.AppendEventFenced(ctx, lease, &run.ID, "tool_call_started", map[string]any{
 		"runId":        run.ID,
 		"toolCallId":   st.ToolCallID,
 		"toolName":     st.ToolName,
@@ -859,7 +973,7 @@ func (e *Engine) executeToolStep(ctx context.Context, lease model.AgentLease, ag
 			}); cErr != nil {
 				return false, cErr
 			}
-			finEv, _ := e.Store.AppendEvent(ctx, ag.ID, &run.ID, "tool_call_finished", map[string]any{
+			finEv, _ := e.Store.AppendEventFenced(ctx, lease, &run.ID, "tool_call_finished", map[string]any{
 				"runId":      run.ID,
 				"toolCallId": st.ToolCallID,
 				"toolName":   st.ToolName,
@@ -904,7 +1018,7 @@ func (e *Engine) executeToolStep(ctx context.Context, lease model.AgentLease, ag
 		return false, err
 	}
 
-	finEv, _ := e.Store.AppendEvent(ctx, ag.ID, &run.ID, "tool_call_finished", map[string]any{
+	finEv, _ := e.Store.AppendEventFenced(ctx, lease, &run.ID, "tool_call_finished", map[string]any{
 		"runId":      run.ID,
 		"toolCallId": st.ToolCallID,
 		"toolName":   st.ToolName,
@@ -1001,7 +1115,7 @@ func (e *Engine) settleInlineBestEffort(item *model.SettlementOutboxItem) {
 }
 
 func (e *Engine) publishEvent(agentID string, ev model.AgentEventRecord) {
-	if e.Broker != nil && ev.Seq > 0 {
+	if e.Broker != nil && ev.Type != "" {
 		e.Broker.Publish(agentID, ev)
 	}
 }

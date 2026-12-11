@@ -156,6 +156,14 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 	}
 	runID := crypto.RandomID("run", 8)
 	billModel := llm.ConcreteModelID(ag.Model, s.Cfg.DefaultModel)
+	keyScope := body.KeyScope
+	if keyScope == nil {
+		keyScope = ag.KeyScope
+	}
+	if admErr := s.checkModelBillingAdmission(r.Context(), ag.TenantID, keyScope, billModel); admErr != nil {
+		apierr.WriteJSON(w, admErr)
+		return
+	}
 	rec, err := s.Store.CreateRun(r.Context(), model.RunRecord{
 		ID:               runID,
 		AgentID:          ag.ID,
@@ -371,6 +379,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	s.wsWg.Add(1)
+	defer s.wsWg.Done()
 	defer conn.CloseNow()
 
 	ctx, cancel := context.WithCancel(r.Context())
@@ -389,12 +399,17 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	var sockID string
 	if s.WSHub != nil {
 		var unregister func()
-		sockID, unregister = s.WSHub.RegisterConnection(ag.ID, sendFrame)
+		sockID, unregister = s.WSHub.RegisterConnection(ag.ID, sendFrame, func() {
+			cancel()
+			_ = conn.CloseNow()
+		})
 		defer func() {
 			unregister()
-			_, _ = s.Store.FailParkedWaitsBySocket(context.Background(), ag.ID, sockID, "Tool WebSocket closed before client answered", time.Now().UnixMilli())
-			if s.Runner != nil {
-				s.Runner.Wake()
+			if !s.shuttingDown.Load() {
+				_, _ = s.Store.FailParkedWaitsBySocket(context.Background(), ag.ID, sockID, "Tool WebSocket closed before client answered", time.Now().UnixMilli())
+				if s.Runner != nil {
+					s.Runner.Wake()
+				}
 			}
 		}()
 	}
@@ -626,6 +641,10 @@ func (s *Server) handleStatelessRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rawModel := llm.ConcreteModelID(body.Model, s.Cfg.DefaultModel)
+	if admErr := s.checkModelBillingAdmission(r.Context(), authCtx.TenantID, body.KeyScope, rawModel); admErr != nil {
+		apierr.WriteJSON(w, admErr)
+		return
+	}
 	now := time.Now().UnixMilli()
 	agID := crypto.RandomID("ag", 8)
 	rawTok, tokHash := crypto.MintAgentToken(authCtx.TenantID, agID)

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -27,13 +28,18 @@ func openObjectStore(backend, fsRoot string, cfg config.Config) (store.ObjectSto
 		return store.NewS3ObjectStore(cfg.S3Endpoint, cfg.S3Bucket, cfg.S3Region, cfg.S3AccessKey, cfg.S3SecretKey), nil
 	case "fs":
 		return store.NewFSObjectStore(fsRoot)
-	default:
+	case "mem":
 		return store.NewMemObjectStore(), nil
+	default:
+		return nil, fmt.Errorf("unknown object store backend %q", backend)
 	}
 }
 
 func main() {
 	cfg := config.LoadFromEnv()
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("config validation: %v", err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -81,7 +87,10 @@ func main() {
 		Cfg:    cfg,
 	}
 	runner := engine.NewRunner(eng, cfg.WorkerID, cfg.WorkerPollInterval)
-	srv := api.NewServer(cfg, st, blobs, vault, llmClient, tools, broker, eng, runner)
+	srv, err := api.NewServer(cfg, st, blobs, vault, llmClient, tools, broker, eng, runner)
+	if err != nil {
+		log.Fatalf("server init: %v", err)
+	}
 	if cfg.WorkerEnabled {
 		runner.Start(ctx)
 	}
@@ -102,7 +111,11 @@ func main() {
 	log.Printf("camelrund shutting down...")
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	srv.Shutdown()
 	_ = httpSrv.Shutdown(shutCtx)
+	if srv.Workflows != nil {
+		srv.Workflows.Wait()
+	}
 	runner.WaitShutdown()
 	os.Exit(0)
 }

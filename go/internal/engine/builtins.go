@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/qaml-ai/run/go/internal/apierr"
 	"github.com/qaml-ai/run/go/internal/crypto"
 	"github.com/qaml-ai/run/go/internal/model"
 	"github.com/qaml-ai/run/go/internal/sandbox"
@@ -371,14 +372,8 @@ func execWebFetch(ctx context.Context, reg *Registry, _ *model.AgentConfig, _ Ex
 	return ExecResult{Text: string(b)}, nil
 }
 
-func execWebSearch(_ context.Context, _ *Registry, _ *model.AgentConfig, _ ExecutionMeta, args map[string]any) (ExecResult, error) {
-	q := argString(args, "query", "q")
-	b, _ := json.Marshal(map[string]any{
-		"query":   q,
-		"results": []any{},
-		"note":    "No external search provider key configured in local runtime",
-	})
-	return ExecResult{Text: string(b)}, nil
+func execWebSearch(_ context.Context, _ *Registry, _ *model.AgentConfig, _ ExecutionMeta, _ map[string]any) (ExecResult, error) {
+	return ExecResult{}, apierr.New("web_search_unavailable", "web_search is unavailable: no external search provider configured in this runtime")
 }
 
 func execAskHuman(_ context.Context, _ *Registry, _ *model.AgentConfig, meta ExecutionMeta, args map[string]any) (ExecResult, error) {

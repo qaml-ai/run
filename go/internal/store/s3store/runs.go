@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/qaml-ai/run/go/internal/apierr"
+	"github.com/qaml-ai/run/go/internal/crypto"
 	"github.com/qaml-ai/run/go/internal/model"
 	"github.com/qaml-ai/run/go/internal/store"
 )
@@ -27,12 +28,19 @@ type eventSegmentRef struct {
 	LastSeq  int64  `json:"lastSeq"`
 }
 
+type eventManifestDoc struct {
+	PrevKey  string            `json:"prevKey,omitempty"`
+	FirstSeq int64             `json:"firstSeq"`
+	LastSeq  int64             `json:"lastSeq"`
+	Segments []eventSegmentRef `json:"segments"`
+}
+
 type inputStorageDoc struct {
 	model.PendingInputView
 	Answer any `json:"answer,omitempty"`
 }
 
-// runStorageDoc preserves model.RunRecord fields marked `json:"-"` across S3 JSON serialization.
+// runStorageDoc preserves model.RunRecord fields marked `json:"-"` and internal durability state across S3 JSON serialization.
 type runStorageDoc struct {
 	model.RunRecord
 	TenantID             string            `json:"tenantId"`
@@ -49,6 +57,10 @@ type runStorageDoc struct {
 	SettlementEnqueuedAt *int64            `json:"settlementEnqueuedAt,omitempty"`
 	ActiveParkID         *string           `json:"activeParkId,omitempty"`
 	ParkKind             string            `json:"parkKind,omitempty"`
+	RunRev               int64             `json:"runRev,omitempty"`
+	RunnableKey          string            `json:"runnableKey,omitempty"`
+	SlotToken            string            `json:"slotToken,omitempty"`
+	UserEntryRecorded    bool              `json:"userEntryRecorded,omitempty"`
 	InputDocs            []inputStorageDoc `json:"inputDocs,omitempty"`
 }
 
@@ -81,6 +93,18 @@ func toRunStorageDoc(r model.RunRecord) runStorageDoc {
 	}
 }
 
+func toRunStorageDocPreservingMeta(r model.RunRecord, prev runStorageDoc, bumpRev bool) runStorageDoc {
+	d := toRunStorageDoc(r)
+	d.RunRev = prev.RunRev
+	if bumpRev {
+		d.RunRev++
+	}
+	d.RunnableKey = prev.RunnableKey
+	d.SlotToken = prev.SlotToken
+	d.UserEntryRecorded = prev.UserEntryRecorded
+	return d
+}
+
 func (d runStorageDoc) toModel() model.RunRecord {
 	r := d.RunRecord
 	r.TenantID = d.TenantID
@@ -110,24 +134,29 @@ func (d runStorageDoc) toModel() model.RunRecord {
 }
 
 type agentHead struct {
-	AgentID        string                   `json:"agentId"`
-	TenantID       string                   `json:"tenantId"`
-	FenceEpoch     int64                    `json:"fenceEpoch"`
-	EntrySeq       int64                    `json:"entrySeq"`
-	EventSeq       int64                    `json:"eventSeq"`
-	Segments       []journalSegmentRef      `json:"segments"`
-	EventSegments  []eventSegmentRef        `json:"eventSegments"`
-	InlineEvents   []model.AgentEventRecord `json:"inlineEvents"`
-	ActiveRun      *runStorageDoc           `json:"activeRun,omitempty"`
-	QueuedRuns     []runStorageDoc          `json:"queuedRuns,omitempty"`
-	InputRuns      []runStorageDoc          `json:"inputRuns,omitempty"`
-	Steps          []model.RunStep          `json:"steps,omitempty"`
-	Steers         []model.AgentSteer       `json:"steers,omitempty"`
-	RunSummaries   []runStorageDoc          `json:"runSummaries,omitempty"`
-	SteerSeq       int64                    `json:"steerSeq"`
-	CrashStrikes   int                      `json:"crashStrikes"`
-	CrashStrikesAt int64                    `json:"crashStrikesAt"`
-	UpdatedAt      int64                    `json:"updatedAt"`
+	AgentID            string                       `json:"agentId"`
+	TenantID           string                       `json:"tenantId"`
+	FenceEpoch         int64                        `json:"fenceEpoch"`
+	FenceOwner         string                       `json:"fenceOwner,omitempty"`
+	EntrySeq           int64                        `json:"entrySeq"`
+	EventSeq           int64                        `json:"eventSeq"`
+	JournalArchiveKey  string                       `json:"journalArchiveKey,omitempty"`
+	EventArchiveKey    string                       `json:"eventArchiveKey,omitempty"`
+	Segments           []journalSegmentRef          `json:"segments"`
+	EventSegments      []eventSegmentRef            `json:"eventSegments"`
+	InlineEvents       []model.AgentEventRecord     `json:"inlineEvents"`
+	ActiveRun          *runStorageDoc               `json:"activeRun,omitempty"`
+	QueuedRuns         []runStorageDoc              `json:"queuedRuns,omitempty"`
+	InputRuns          []runStorageDoc              `json:"inputRuns,omitempty"`
+	Steps              []model.RunStep              `json:"steps,omitempty"`
+	Steers             []model.AgentSteer           `json:"steers,omitempty"`
+	RunSummaries       []runStorageDoc              `json:"runSummaries,omitempty"`
+	PendingSettlements []model.SettlementOutboxItem `json:"pendingSettlements,omitempty"`
+	RecentIdempKeys    map[string]string            `json:"recentIdempKeys,omitempty"`
+	SteerSeq           int64                        `json:"steerSeq"`
+	CrashStrikes       int                          `json:"crashStrikes"`
+	CrashStrikesAt     int64                        `json:"crashStrikesAt"`
+	UpdatedAt          int64                        `json:"updatedAt"`
 }
 
 type idempRunRef struct {
@@ -144,12 +173,14 @@ type slotDoc struct {
 	TenantID  string `json:"tenantId"`
 	RunID     string `json:"runId"`
 	AgentID   string `json:"agentId"`
+	Token     string `json:"token,omitempty"`
 	ExpiresAt int64  `json:"expiresAt"`
 }
 
 type slotPtrDoc struct {
 	TenantID string `json:"tenantId"`
 	AgentID  string `json:"agentId"`
+	Token    string `json:"token,omitempty"`
 }
 
 type rateBucketDoc struct {
@@ -157,17 +188,30 @@ type rateBucketDoc struct {
 	LastRefillMs int64   `json:"lastRefillMs"`
 }
 
-func runnableKey(startedAt int64, agentID, runID string) string {
-	return fmt.Sprintf("queue/runnable/%013d_%s_%s.json", startedAt, agentID, runID)
+func activeAgentKey(aid string) string { return "active_agents/" + aid + ".json" }
+
+func runnableShard(agentID string) string {
+	return hashHex(agentID)[:1]
 }
 
-func slotKey(tid, runID string) string { return "tenants/" + tid + "/slots/" + runID + ".json" }
-func slotPtrKey(runID string) string   { return "slots_by_run/" + runID + ".json" }
+func runnableKey(startedAt int64, agentID, runID string) string {
+	return fmt.Sprintf("queue/runnable/%s/%013d_%s_%s.json", runnableShard(agentID), startedAt, agentID, runID)
+}
+
+func runnableKeyWithNonce(startedAt int64, agentID, runID, nonce string) string {
+	if nonce == "" {
+		return runnableKey(startedAt, agentID, runID)
+	}
+	return fmt.Sprintf("queue/runnable/%s/%013d_%s_%s_%s.json", runnableShard(agentID), startedAt, agentID, runID, nonce)
+}
+
+func slotPtrKey(runID string) string { return "slots_by_run/" + runID + ".json" }
 func rateBucketKey(tid, b string) string {
 	return "tenants/" + tid + "/ratelimit/" + urlSafe(b) + ".json"
 }
 
-func (s *Store) appendHeadEvent(ctx context.Context, h *agentHead, runID *string, typ string, data map[string]any, now int64) model.AgentEventRecord {
+// appendHeadEvent appends an event in memory inside agentHead without performing S3 I/O inside a CAS closure.
+func appendHeadEvent(h *agentHead, runID *string, typ string, data map[string]any, now int64) model.AgentEventRecord {
 	h.EventSeq++
 	if data == nil {
 		data = map[string]any{}
@@ -180,27 +224,86 @@ func (s *Store) appendHeadEvent(ctx context.Context, h *agentHead, runID *string
 		CreatedAt: now,
 	}
 	h.InlineEvents = append(h.InlineEvents, ev)
-	if len(h.InlineEvents) >= s.journalBatchEvents {
-		firstSeq := h.InlineEvents[0].Seq
-		lastSeq := h.InlineEvents[len(h.InlineEvents)-1].Seq
-		segKey := fmt.Sprintf("agents/%s/events/seg_%010d_%010d_e%d_%d.json", h.AgentID, firstSeq, lastSeq, h.FenceEpoch, now)
-		if _, err := putJSON(ctx, s.blobs, segKey, h.InlineEvents); err == nil {
-			h.EventSegments = append(h.EventSegments, eventSegmentRef{
-				Key:      segKey,
-				FirstSeq: firstSeq,
-				LastSeq:  lastSeq,
-			})
-			if len(h.EventSegments) > 32 {
-				h.EventSegments = h.EventSegments[len(h.EventSegments)-32:]
-			}
-			h.InlineEvents = nil
-		}
-	}
 	return ev
 }
 
-func upsertRunSummary(h *agentHead, r model.RunRecord) {
-	doc := toRunStorageDoc(r)
+// flushEventsIfNeeded spills full inline event batches to immutable S3 segments outside the CAS mutate closure,
+// archiving older segment references into manifest chains so head.json stays bounded without losing any events.
+func (s *Store) flushEventsIfNeeded(ctx context.Context, agentID string) error {
+	for attempt := 0; attempt < 8; attempt++ {
+		h, etag, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID))
+		if err != nil || len(h.InlineEvents) < s.journalBatchEvents {
+			return nil
+		}
+
+		segEvents := append([]model.AgentEventRecord(nil), h.InlineEvents...)
+		firstSeq := segEvents[0].Seq
+		lastSeq := segEvents[len(segEvents)-1].Seq
+		segKey := fmt.Sprintf("agents/%s/events/seg_%010d_%010d_%s.json", agentID, firstSeq, lastSeq, crypto.RandomID("e", 4))
+		if _, pErr := putJSONIfNotExists(ctx, s.blobs, segKey, segEvents); pErr != nil && !errors.Is(pErr, store.ErrPreconditionFailed) {
+			return pErr
+		}
+
+		h.EventSegments = append(h.EventSegments, eventSegmentRef{
+			Key:      segKey,
+			FirstSeq: firstSeq,
+			LastSeq:  lastSeq,
+		})
+		h.InlineEvents = nil
+
+		if len(h.EventSegments) > 32 {
+			rollN := len(h.EventSegments) - 16
+			toArchive := append([]eventSegmentRef(nil), h.EventSegments[:rollN]...)
+			manKey := fmt.Sprintf("agents/%s/events/manifest_%010d_%010d_%s.json",
+				agentID, toArchive[0].FirstSeq, toArchive[len(toArchive)-1].LastSeq, crypto.RandomID("m", 4))
+			man := eventManifestDoc{
+				PrevKey:  h.EventArchiveKey,
+				FirstSeq: toArchive[0].FirstSeq,
+				LastSeq:  toArchive[len(toArchive)-1].LastSeq,
+				Segments: toArchive,
+			}
+			if _, mErr := putJSONIfNotExists(ctx, s.blobs, manKey, man); mErr != nil && !errors.Is(mErr, store.ErrPreconditionFailed) {
+				return mErr
+			}
+			h.EventArchiveKey = manKey
+			h.EventSegments = append([]eventSegmentRef(nil), h.EventSegments[rollN:]...)
+		}
+
+		b, mErr := json.Marshal(h)
+		if mErr != nil {
+			return mErr
+		}
+		if _, cErr := s.blobs.PutIfMatch(ctx, agentHeadKey(agentID), etag, b, "application/json"); cErr != nil {
+			if errors.Is(cErr, store.ErrPreconditionFailed) {
+				backoffCAS(ctx, attempt)
+				continue
+			}
+			return cErr
+		}
+		return nil
+	}
+	return nil
+}
+
+func (s *Store) putRunArchiveMonotonic(ctx context.Context, agentID string, doc runStorageDoc) error {
+	key := agentRunObjKey(agentID, doc.ID)
+	_, err := casJSON[runStorageDoc](ctx, s.blobs, key, func() *runStorageDoc {
+		cp := doc
+		return &cp
+	}, func(cur *runStorageDoc) error {
+		if cur.RunRev > doc.RunRev {
+			return nil
+		}
+		if cur.Status.IsTerminal() && !doc.Status.IsTerminal() {
+			return nil
+		}
+		*cur = doc
+		return nil
+	})
+	return err
+}
+
+func upsertRunSummaryDoc(h *agentHead, doc runStorageDoc) {
 	for i := range h.RunSummaries {
 		if h.RunSummaries[i].ID == doc.ID {
 			h.RunSummaries[i] = doc
@@ -211,6 +314,10 @@ func upsertRunSummary(h *agentHead, r model.RunRecord) {
 	if len(h.RunSummaries) > 100 {
 		h.RunSummaries = h.RunSummaries[:100]
 	}
+}
+
+func upsertRunSummary(h *agentHead, r model.RunRecord) {
+	upsertRunSummaryDoc(h, toRunStorageDoc(r))
 }
 
 func (s *Store) findRunInHead(h *agentHead, runID string) (*model.RunRecord, bool) {
@@ -269,91 +376,6 @@ func (s *Store) CheckRateLimit(ctx context.Context, tenantID, bucketKey string, 
 	return err
 }
 
-func (s *Store) CountBusyAgents(ctx context.Context, tenantID string, now int64) (int, int, int, error) {
-	ten, err := s.GetTenant(ctx, tenantID)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	metas, err := s.blobs.List(ctx, "tenants/"+tenantID+"/slots/", "", 1000)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	agents := make(map[string]bool)
-	for _, m := range metas {
-		sl, _, gErr := getJSON[slotDoc](ctx, s.blobs, m.Key)
-		if gErr != nil {
-			continue
-		}
-		if sl.ExpiresAt <= now {
-			_ = s.blobs.Delete(ctx, m.Key)
-			_ = s.blobs.Delete(ctx, slotPtrKey(sl.RunID))
-			continue
-		}
-		agents[sl.AgentID] = true
-	}
-	return len(agents), ten.ConcurrencyLimit, 0, nil
-}
-
-func (s *Store) AcquireSlot(ctx context.Context, tenantID, runID, agentID string, ttl time.Duration, now int64) error {
-	ten, err := s.GetTenant(ctx, tenantID)
-	if err != nil {
-		return err
-	}
-	metas, err := s.blobs.List(ctx, "tenants/"+tenantID+"/slots/", "", 1000)
-	if err != nil {
-		return err
-	}
-	busyAgents := make(map[string]bool)
-	alreadyHolding := false
-	for _, m := range metas {
-		sl, _, gErr := getJSON[slotDoc](ctx, s.blobs, m.Key)
-		if gErr != nil {
-			continue
-		}
-		if sl.ExpiresAt <= now {
-			_ = s.blobs.Delete(ctx, m.Key)
-			_ = s.blobs.Delete(ctx, slotPtrKey(sl.RunID))
-			continue
-		}
-		busyAgents[sl.AgentID] = true
-		if sl.AgentID == agentID {
-			alreadyHolding = true
-		}
-	}
-	if !alreadyHolding && ten.ConcurrencyLimit > 0 && len(busyAgents) >= ten.ConcurrencyLimit {
-		return apierr.New("concurrency_limit_exceeded", "Tenant concurrency limit reached")
-	}
-	exp := now + ttl.Milliseconds()
-	if _, err := putJSON(ctx, s.blobs, slotKey(tenantID, runID), slotDoc{
-		TenantID: tenantID, RunID: runID, AgentID: agentID, ExpiresAt: exp,
-	}); err != nil {
-		return err
-	}
-	_, err = putJSON(ctx, s.blobs, slotPtrKey(runID), slotPtrDoc{TenantID: tenantID, AgentID: agentID})
-	return err
-}
-
-func (s *Store) RenewSlot(ctx context.Context, runID string, ttl time.Duration, now int64) error {
-	ptr, _, err := getJSON[slotPtrDoc](ctx, s.blobs, slotPtrKey(runID))
-	if err != nil {
-		return nil
-	}
-	_, _ = casJSON[slotDoc](ctx, s.blobs, slotKey(ptr.TenantID, runID), nil, func(sl *slotDoc) error {
-		sl.ExpiresAt = now + ttl.Milliseconds()
-		return nil
-	})
-	return nil
-}
-
-func (s *Store) ReleaseSlot(ctx context.Context, runID string) error {
-	ptr, _, err := getJSON[slotPtrDoc](ctx, s.blobs, slotPtrKey(runID))
-	if err == nil {
-		_ = s.blobs.Delete(ctx, slotKey(ptr.TenantID, runID))
-	}
-	_ = s.blobs.Delete(ctx, slotPtrKey(runID))
-	return nil
-}
-
 func (s *Store) CreateRun(ctx context.Context, run model.RunRecord) (*model.RunRecord, error) {
 	run.NormalizeSlices()
 	if run.WhileRunning == "" {
@@ -362,25 +384,37 @@ func (s *Store) CreateRun(ctx context.Context, run model.RunRecord) (*model.RunR
 	if run.AdmissionState == "" {
 		run.AdmissionState = "admitted"
 	}
+	var idempHash string
 	if run.IdempotencyKey != nil && *run.IdempotencyKey != "" {
-		ikKey := agentIdempKey(run.AgentID, hashHex(*run.IdempotencyKey))
-		if _, err := putJSONIfNotExists(ctx, s.blobs, ikKey, idempRunRef{RunID: run.ID}); err != nil {
-			if errors.Is(err, store.ErrPreconditionFailed) {
-				existing, _, gErr := getJSON[idempRunRef](ctx, s.blobs, ikKey)
-				if gErr == nil && existing.RunID != "" {
-					return s.GetRun(ctx, run.AgentID, existing.RunID)
-				}
-				return nil, store.ErrConflict
+		idempHash = hashHex(*run.IdempotencyKey)
+		if existing, _, gErr := getJSON[idempRunRef](ctx, s.blobs, agentIdempKey(run.AgentID, idempHash)); gErr == nil && existing.RunID != "" {
+			if rec, rErr := s.GetRun(ctx, run.AgentID, existing.RunID); rErr == nil {
+				return rec, nil
 			}
-			return nil, err
+			// Stale idempotency marker without stored run: repair rather than poison forever.
 		}
 	}
 
+	// Register active agent BEFORE mutating head so orphan reconciler can always discover it.
+	_, _ = putJSON(ctx, s.blobs, activeAgentKey(run.AgentID), agentKeyPtrDoc{AgentID: run.AgentID})
+
 	var supersededArchived []runStorageDoc
-	runDoc := toRunStorageDoc(run)
+	var existingRunID string
+	var createdDoc runStorageDoc
 	_, err := casJSON[agentHead](ctx, s.blobs, agentHeadKey(run.AgentID), func() *agentHead {
 		return &agentHead{AgentID: run.AgentID, TenantID: run.TenantID}
 	}, func(h *agentHead) error {
+		supersededArchived = supersededArchived[:0]
+		existingRunID = ""
+		if idempHash != "" {
+			if h.RecentIdempKeys == nil {
+				h.RecentIdempKeys = map[string]string{}
+			}
+			if prevID := h.RecentIdempKeys[idempHash]; prevID != "" {
+				existingRunID = prevID
+				return nil
+			}
+		}
 		if run.SupersedesInputs && len(h.InputRuns) > 0 {
 			ended := run.StartedAt
 			errShape := &model.RunErrorShape{Code: "superseded", Message: "Superseded by new message"}
@@ -394,30 +428,58 @@ func (s *Store) CreateRun(ctx context.Context, run model.RunRecord) (*model.RunR
 						ir.Inputs[j].Status = "superseded"
 					}
 				}
-				upsertRunSummary(h, ir)
-				supersededArchived = append(supersededArchived, toRunStorageDoc(ir))
+				archived := toRunStorageDocPreservingMeta(ir, idoc, true)
+				archived.RunnableKey = ""
+				upsertRunSummaryDoc(h, archived)
+				supersededArchived = append(supersededArchived, archived)
 			}
 			h.InputRuns = nil
 		}
-		h.QueuedRuns = append(h.QueuedRuns, runDoc)
-		upsertRunSummary(h, run)
+		createdDoc = toRunStorageDoc(run)
+		createdDoc.RunRev = 1
+		createdDoc.RunnableKey = runnableKey(run.StartedAt, run.AgentID, run.ID)
+		h.QueuedRuns = append(h.QueuedRuns, createdDoc)
+		upsertRunSummaryDoc(h, createdDoc)
+		if idempHash != "" {
+			h.RecentIdempKeys[idempHash] = run.ID
+			if len(h.RecentIdempKeys) > 256 {
+				for k := range h.RecentIdempKeys {
+					if k != idempHash {
+						delete(h.RecentIdempKeys, k)
+						break
+					}
+				}
+			}
+		}
 		h.UpdatedAt = run.StartedAt
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	if existingRunID != "" {
+		if idempHash != "" {
+			_, _ = putJSON(ctx, s.blobs, agentIdempKey(run.AgentID, idempHash), idempRunRef{RunID: existingRunID})
+		}
+		return s.GetRun(ctx, run.AgentID, existingRunID)
+	}
+
 	_, _ = putJSON(ctx, s.blobs, "run_agent_idx/"+run.ID+".json", agentKeyPtrDoc{AgentID: run.AgentID})
 	for _, sr := range supersededArchived {
-		_, _ = putJSON(ctx, s.blobs, agentRunObjKey(run.AgentID, sr.ID), sr)
+		_ = s.putRunArchiveMonotonic(ctx, run.AgentID, sr)
 	}
-	if _, err := putJSON(ctx, s.blobs, agentRunObjKey(run.AgentID, run.ID), runDoc); err != nil {
+	if err := s.putRunArchiveMonotonic(ctx, run.AgentID, createdDoc); err != nil {
 		return nil, err
 	}
-	if _, err := putJSON(ctx, s.blobs, runnableKey(run.StartedAt, run.AgentID, run.ID), runnableQueueDoc{
-		AgentID: run.AgentID, RunID: run.ID, StartedAt: run.StartedAt,
-	}); err != nil {
-		return nil, err
+	if idempHash != "" {
+		_, _ = putJSON(ctx, s.blobs, agentIdempKey(run.AgentID, idempHash), idempRunRef{RunID: run.ID})
+	}
+	if createdDoc.AdmissionState != "queued" {
+		if _, err := putJSONIfNotExists(ctx, s.blobs, createdDoc.RunnableKey, runnableQueueDoc{
+			AgentID: run.AgentID, RunID: run.ID, StartedAt: run.StartedAt,
+		}); err != nil && !errors.Is(err, store.ErrPreconditionFailed) {
+			return nil, err
+		}
 	}
 	return s.GetRun(ctx, run.AgentID, run.ID)
 }
@@ -440,14 +502,16 @@ func (s *Store) GetRun(ctx context.Context, agentID, runID string) (*model.RunRe
 }
 
 func (s *Store) GetRunByIdempotencyKey(ctx context.Context, agentID, key string) (*model.RunRecord, error) {
-	ref, _, err := getJSON[idempRunRef](ctx, s.blobs, agentIdempKey(agentID, hashHex(key)))
-	if errors.Is(err, store.ErrObjectNotFound) {
-		return nil, store.ErrNotFound
+	keyHash := hashHex(key)
+	if ref, _, err := getJSON[idempRunRef](ctx, s.blobs, agentIdempKey(agentID, keyHash)); err == nil && ref.RunID != "" {
+		return s.GetRun(ctx, agentID, ref.RunID)
 	}
-	if err != nil {
-		return nil, err
+	if h, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID)); err == nil {
+		if rid := h.RecentIdempKeys[keyHash]; rid != "" {
+			return s.GetRun(ctx, agentID, rid)
+		}
 	}
-	return s.GetRun(ctx, agentID, ref.RunID)
+	return nil, store.ErrNotFound
 }
 
 func (s *Store) ListRuns(ctx context.Context, agentID string, limit int) (*string, []model.RunRecord, error) {
@@ -488,34 +552,48 @@ func (s *Store) QueueSteer(ctx context.Context, steer model.AgentSteer, follower
 	followerRun.Status = model.RunStatusRunning
 	followerRun.WhileRunning = "steer"
 	followerRun.AdmissionState = "admitted"
-	if followerRun.IdempotencyKey != nil && *followerRun.IdempotencyKey != "" {
-		_, _ = putJSONIfNotExists(ctx, s.blobs, agentIdempKey(followerRun.AgentID, hashHex(*followerRun.IdempotencyKey)), idempRunRef{RunID: followerRun.ID})
-	}
+	followerDoc := toRunStorageDoc(followerRun)
+	followerDoc.RunRev = 1
 	_, err := casJSON[agentHead](ctx, s.blobs, agentHeadKey(followerRun.AgentID), func() *agentHead {
 		return &agentHead{AgentID: followerRun.AgentID, TenantID: followerRun.TenantID}
 	}, func(h *agentHead) error {
 		h.SteerSeq++
 		steer.ID = h.SteerSeq
 		h.Steers = append(h.Steers, steer)
-		upsertRunSummary(h, followerRun)
+		upsertRunSummaryDoc(h, followerDoc)
 		h.UpdatedAt = steer.CreatedAt
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	_, _ = putJSON(ctx, s.blobs, agentRunObjKey(followerRun.AgentID, followerRun.ID), toRunStorageDoc(followerRun))
+	_ = s.putRunArchiveMonotonic(ctx, followerRun.AgentID, followerDoc)
+	if followerRun.IdempotencyKey != nil && *followerRun.IdempotencyKey != "" {
+		_, _ = putJSONIfNotExists(ctx, s.blobs, agentIdempKey(followerRun.AgentID, hashHex(*followerRun.IdempotencyKey)), idempRunRef{RunID: followerRun.ID})
+	}
 	return s.GetRun(ctx, followerRun.AgentID, followerRun.ID)
+}
+
+type slotReleaseTarget struct {
+	runID     string
+	slotToken string
 }
 
 func (s *Store) CancelRun(ctx context.Context, agentID, runID string, now int64) (*model.RunRecord, error) {
 	var casErr error
-	var cancelledRuns []runStorageDoc
+	var cancelledDocs []runStorageDoc
 	var removedRunnableKeys []string
+	var slotTargets []slotReleaseTarget
 	var clearParkIDs []string
 	var targetRun *model.RunRecord
 
 	_, err := casJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID), nil, func(h *agentHead) error {
+		cancelledDocs = cancelledDocs[:0]
+		removedRunnableKeys = removedRunnableKeys[:0]
+		slotTargets = slotTargets[:0]
+		clearParkIDs = clearParkIDs[:0]
+		targetRun = nil
+
 		cur, ok := s.findRunInHead(h, runID)
 		if !ok {
 			casErr = store.ErrNotFound
@@ -527,7 +605,8 @@ func (s *Store) CancelRun(ctx context.Context, agentID, runID string, now int64)
 		}
 		errShape := &model.RunErrorShape{Code: "cancelled", Message: "Run was cancelled"}
 
-		markCancel := func(r *model.RunRecord) {
+		markCancel := func(prev runStorageDoc) {
+			r := prev.toModel()
 			if r.ActiveParkID != nil && *r.ActiveParkID != "" {
 				clearParkIDs = append(clearParkIDs, *r.ActiveParkID)
 				r.ActiveParkID = nil
@@ -541,25 +620,31 @@ func (s *Store) CancelRun(ctx context.Context, agentID, runID string, now int64)
 					r.Inputs[j].Status = "cancelled"
 				}
 			}
-			upsertRunSummary(h, *r)
-			cancelledRuns = append(cancelledRuns, toRunStorageDoc(*r))
+			if prev.RunnableKey != "" {
+				removedRunnableKeys = append(removedRunnableKeys, prev.RunnableKey)
+			}
 			removedRunnableKeys = append(removedRunnableKeys, runnableKey(r.StartedAt, agentID, r.ID))
+			slotTargets = append(slotTargets, slotReleaseTarget{runID: r.ID, slotToken: prev.SlotToken})
+
+			doc := toRunStorageDocPreservingMeta(r, prev, true)
+			doc.RunnableKey = ""
+			doc.SlotToken = ""
+			upsertRunSummaryDoc(h, doc)
+			cancelledDocs = append(cancelledDocs, doc)
+			if r.ID == runID {
+				cp := r
+				targetRun = &cp
+			}
 		}
 
 		if h.ActiveRun != nil && h.ActiveRun.ID == runID {
-			cp := h.ActiveRun.toModel()
-			markCancel(&cp)
-			targetRun = &cp
+			markCancel(*h.ActiveRun)
 			h.ActiveRun = nil
 		}
 		var remainQ []runStorageDoc
 		for _, qd := range h.QueuedRuns {
 			if qd.ID == runID || (qd.BatchedInto != nil && *qd.BatchedInto == runID) {
-				cp := qd.toModel()
-				markCancel(&cp)
-				if cp.ID == runID {
-					targetRun = &cp
-				}
+				markCancel(qd)
 				continue
 			}
 			remainQ = append(remainQ, qd)
@@ -569,9 +654,7 @@ func (s *Store) CancelRun(ctx context.Context, agentID, runID string, now int64)
 		var remainI []runStorageDoc
 		for _, id := range h.InputRuns {
 			if id.ID == runID {
-				cp := id.toModel()
-				markCancel(&cp)
-				targetRun = &cp
+				markCancel(id)
 				continue
 			}
 			remainI = append(remainI, id)
@@ -580,15 +663,16 @@ func (s *Store) CancelRun(ctx context.Context, agentID, runID string, now int64)
 
 		for i := range h.RunSummaries {
 			if h.RunSummaries[i].BatchedInto != nil && *h.RunSummaries[i].BatchedInto == runID && !h.RunSummaries[i].Status.IsTerminal() {
-				cp := h.RunSummaries[i].toModel()
-				cp.Status = model.RunStatusCancelled
-				cp.EndedAt = &now
-				cp.Error = errShape
-				h.RunSummaries[i] = toRunStorageDoc(cp)
-				cancelledRuns = append(cancelledRuns, h.RunSummaries[i])
+				fr := h.RunSummaries[i].toModel()
+				fr.Status = model.RunStatusCancelled
+				fr.EndedAt = &now
+				fr.Error = errShape
+				fd := toRunStorageDocPreservingMeta(fr, h.RunSummaries[i], true)
+				h.RunSummaries[i] = fd
+				cancelledDocs = append(cancelledDocs, fd)
 			}
 		}
-		s.appendHeadEvent(ctx, h, &runID, "run_cancelled", map[string]any{
+		appendHeadEvent(h, &runID, "run_cancelled", map[string]any{
 			"runId": runID,
 			"error": errShape,
 		}, now)
@@ -601,9 +685,11 @@ func (s *Store) CancelRun(ctx context.Context, agentID, runID string, now int64)
 		}
 		return nil, err
 	}
-	for _, r := range cancelledRuns {
-		_, _ = putJSON(ctx, s.blobs, agentRunObjKey(agentID, r.ID), r)
-		_ = s.ReleaseSlot(ctx, r.ID)
+	for _, r := range cancelledDocs {
+		_ = s.putRunArchiveMonotonic(ctx, agentID, r)
+	}
+	for _, st := range slotTargets {
+		_ = s.releaseSlotWithToken(ctx, st.runID, st.slotToken)
 	}
 	for _, rk := range removedRunnableKeys {
 		_ = s.blobs.Delete(ctx, rk)
@@ -611,12 +697,13 @@ func (s *Store) CancelRun(ctx context.Context, agentID, runID string, now int64)
 	for _, pid := range clearParkIDs {
 		_ = s.ClearParkedWait(ctx, agentID, pid, false)
 	}
-	for _, r := range cancelledRuns {
+	for _, r := range cancelledDocs {
 		if ref, _ := s.PopChildRunWaiter(ctx, r.ID); ref != nil {
 			sig := model.ParkedSignalPayload{OK: false, Error: "Child run cancelled", At: now}
 			_, _, _ = s.DeliverParkedSignal(ctx, ref.ParentAgentID, ref.WaitID, ref.ParentTenantID, ref.ParentRunID, sig, now)
 		}
 	}
+	_ = s.flushEventsIfNeeded(ctx, agentID)
 	if targetRun != nil {
 		return targetRun, nil
 	}
@@ -627,9 +714,16 @@ func (s *Store) AbortRuns(ctx context.Context, agentID string, keepQueued, super
 	var cancelled []string
 	var cancelledDocs []runStorageDoc
 	var removeRunnables []string
+	var slotTargets []slotReleaseTarget
 	var clearParkIDs []string
 
 	_, err := casJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID), nil, func(h *agentHead) error {
+		cancelled = cancelled[:0]
+		cancelledDocs = cancelledDocs[:0]
+		removeRunnables = removeRunnables[:0]
+		slotTargets = slotTargets[:0]
+		clearParkIDs = clearParkIDs[:0]
+
 		errShape := &model.RunErrorShape{Code: "aborted", Message: "Run was aborted"}
 		abortOne := func(d runStorageDoc) {
 			r := d.toModel()
@@ -648,12 +742,20 @@ func (s *Store) AbortRuns(ctx context.Context, agentID string, keepQueued, super
 					}
 				}
 			}
-			upsertRunSummary(h, r)
-			cancelled = append(cancelled, r.ID)
-			cancelledDocs = append(cancelledDocs, toRunStorageDoc(r))
+			if d.RunnableKey != "" {
+				removeRunnables = append(removeRunnables, d.RunnableKey)
+			}
 			removeRunnables = append(removeRunnables, runnableKey(r.StartedAt, agentID, r.ID))
+			slotTargets = append(slotTargets, slotReleaseTarget{runID: r.ID, slotToken: d.SlotToken})
+
+			doc := toRunStorageDocPreservingMeta(r, d, true)
+			doc.RunnableKey = ""
+			doc.SlotToken = ""
+			upsertRunSummaryDoc(h, doc)
+			cancelled = append(cancelled, r.ID)
+			cancelledDocs = append(cancelledDocs, doc)
 			rid := r.ID
-			s.appendHeadEvent(ctx, h, &rid, "run_cancelled", map[string]any{"runId": r.ID, "error": errShape}, now)
+			appendHeadEvent(h, &rid, "run_cancelled", map[string]any{"runId": r.ID, "error": errShape}, now)
 		}
 
 		if h.ActiveRun != nil {
@@ -682,8 +784,10 @@ func (s *Store) AbortRuns(ctx context.Context, agentID string, keepQueued, super
 		return nil, err
 	}
 	for _, d := range cancelledDocs {
-		_, _ = putJSON(ctx, s.blobs, agentRunObjKey(agentID, d.ID), d)
-		_ = s.ReleaseSlot(ctx, d.ID)
+		_ = s.putRunArchiveMonotonic(ctx, agentID, d)
+	}
+	for _, st := range slotTargets {
+		_ = s.releaseSlotWithToken(ctx, st.runID, st.slotToken)
 	}
 	for _, rk := range removeRunnables {
 		_ = s.blobs.Delete(ctx, rk)
@@ -697,6 +801,7 @@ func (s *Store) AbortRuns(ctx context.Context, agentID string, keepQueued, super
 			_, _, _ = s.DeliverParkedSignal(ctx, ref.ParentAgentID, ref.WaitID, ref.ParentTenantID, ref.ParentRunID, sig, now)
 		}
 	}
+	_ = s.flushEventsIfNeeded(ctx, agentID)
 	return cancelled, nil
 }
 
@@ -754,10 +859,14 @@ func (s *Store) ListPendingInputRuns(ctx context.Context, agentID string) ([]mod
 func (s *Store) RespondToInput(ctx context.Context, agentID, inputID string, p store.RespondInputParams) (*model.RunRecord, error) {
 	var casErr error
 	var updatedRun *model.RunRecord
+	var updatedDoc runStorageDoc
 
 	_, err := casJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID), nil, func(h *agentHead) error {
+		casErr = nil
+		updatedRun = nil
 		for idx := range h.InputRuns {
-			r := h.InputRuns[idx].toModel()
+			prev := h.InputRuns[idx]
+			r := prev.toModel()
 			for j := range r.Inputs {
 				in := &r.Inputs[j]
 				if in.ID != inputID {
@@ -769,7 +878,7 @@ func (s *Store) RespondToInput(ctx context.Context, agentID, inputID string, p s
 				}
 				if in.ExpiresAt > 0 && p.Now > in.ExpiresAt {
 					in.Status = "expired"
-					h.InputRuns[idx] = toRunStorageDoc(r)
+					h.InputRuns[idx] = toRunStorageDocPreservingMeta(r, prev, true)
 					casErr = apierr.New("input_expired", "Input has expired")
 					return casErr
 				}
@@ -787,12 +896,15 @@ func (s *Store) RespondToInput(ctx context.Context, agentID, inputID string, p s
 				}
 				r.Status = model.RunStatusQueued
 				r.AdmissionState = "admitted"
+				updatedDoc = toRunStorageDocPreservingMeta(r, prev, true)
+				updatedDoc.RunnableKey = runnableKeyWithNonce(r.StartedAt, agentID, r.ID, crypto.RandomID("w", 3))
+				updatedDoc.SlotToken = ""
 				updatedRun = &r
-				h.QueuedRuns = append(h.QueuedRuns, toRunStorageDoc(r))
+				h.QueuedRuns = append(h.QueuedRuns, updatedDoc)
 				h.InputRuns = append(h.InputRuns[:idx], h.InputRuns[idx+1:]...)
-				upsertRunSummary(h, r)
+				upsertRunSummaryDoc(h, updatedDoc)
 				rid := r.ID
-				s.appendHeadEvent(ctx, h, &rid, "input_resolved", map[string]any{
+				appendHeadEvent(h, &rid, "input_resolved", map[string]any{
 					"id":     inputID,
 					"runId":  r.ID,
 					"status": newStatus,
@@ -811,11 +923,13 @@ func (s *Store) RespondToInput(ctx context.Context, agentID, inputID string, p s
 		return nil, err
 	}
 	if updatedRun != nil {
-		_, _ = putJSON(ctx, s.blobs, agentRunObjKey(agentID, updatedRun.ID), toRunStorageDoc(*updatedRun))
-		_, _ = putJSON(ctx, s.blobs, runnableKey(updatedRun.StartedAt, agentID, updatedRun.ID), runnableQueueDoc{
+		_, _ = putJSON(ctx, s.blobs, activeAgentKey(agentID), agentKeyPtrDoc{AgentID: agentID})
+		_ = s.putRunArchiveMonotonic(ctx, agentID, updatedDoc)
+		_, _ = putJSON(ctx, s.blobs, updatedDoc.RunnableKey, runnableQueueDoc{
 			AgentID: agentID, RunID: updatedRun.ID, StartedAt: updatedRun.StartedAt,
 		})
 	}
+	_ = s.flushEventsIfNeeded(ctx, agentID)
 	return updatedRun, nil
 }
 
@@ -872,15 +986,44 @@ func (s *Store) GetEvents(ctx context.Context, agentID string, after int64, late
 		return []model.AgentEventRecord{}, h.EventSeq, nil
 	}
 
-	var all []model.AgentEventRecord
+	var matchedRefs []eventSegmentRef
+	if h.EventArchiveKey != "" {
+		var chained [][]eventSegmentRef
+		archKey := h.EventArchiveKey
+		visited := map[string]bool{}
+		for archKey != "" && !visited[archKey] {
+			visited[archKey] = true
+			man, _, mErr := getJSON[eventManifestDoc](ctx, s.blobs, archKey)
+			if mErr != nil {
+				return nil, after, fmt.Errorf("load event archive %s: %w", archKey, mErr)
+			}
+			if man.LastSeq <= after {
+				break
+			}
+			chained = append(chained, man.Segments)
+			archKey = man.PrevKey
+		}
+		for i := len(chained) - 1; i >= 0; i-- {
+			for _, seg := range chained[i] {
+				if seg.LastSeq > after {
+					matchedRefs = append(matchedRefs, seg)
+				}
+			}
+		}
+	}
 	for _, seg := range h.EventSegments {
-		if seg.LastSeq <= after {
-			continue
+		if seg.LastSeq > after {
+			matchedRefs = append(matchedRefs, seg)
 		}
+	}
+
+	var all []model.AgentEventRecord
+	for _, seg := range matchedRefs {
 		evs, _, gErr := getJSON[[]model.AgentEventRecord](ctx, s.blobs, seg.Key)
-		if gErr == nil {
-			all = append(all, evs...)
+		if gErr != nil {
+			return nil, after, fmt.Errorf("load event segment %s: %w", seg.Key, gErr)
 		}
+		all = append(all, evs...)
 	}
 	all = append(all, h.InlineEvents...)
 	sort.Slice(all, func(i, j int) bool { return all[i].Seq < all[j].Seq })
@@ -908,11 +1051,29 @@ func (s *Store) GetEvents(ctx context.Context, agentID string, after int64, late
 func (s *Store) AppendEvent(ctx context.Context, agentID string, runID *string, typ string, data map[string]any, now int64) (model.AgentEventRecord, error) {
 	var ev model.AgentEventRecord
 	_, err := casJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID), nil, func(h *agentHead) error {
-		ev = s.appendHeadEvent(ctx, h, runID, typ, data, now)
+		ev = appendHeadEvent(h, runID, typ, data, now)
 		h.UpdatedAt = now
 		return nil
 	})
-	return ev, err
+	if err != nil {
+		return model.AgentEventRecord{}, err
+	}
+	_ = s.flushEventsIfNeeded(ctx, agentID)
+	return ev, nil
+}
+
+func (s *Store) AppendEventFenced(ctx context.Context, lease model.AgentLease, runID *string, typ string, data map[string]any, now int64) (model.AgentEventRecord, error) {
+	var ev model.AgentEventRecord
+	_, err := s.casHeadFenced(ctx, lease, func(h *agentHead) error {
+		ev = appendHeadEvent(h, runID, typ, data, now)
+		h.UpdatedAt = now
+		return nil
+	})
+	if err != nil {
+		return model.AgentEventRecord{}, err
+	}
+	_ = s.flushEventsIfNeeded(ctx, lease.AgentID)
+	return ev, nil
 }
 
 func (s *Store) ReserveEventSeq(ctx context.Context, agentID string) (int64, error) {
@@ -929,77 +1090,218 @@ func (s *Store) ClaimRunnableRuns(ctx context.Context, limit int, now int64) ([]
 	if limit <= 0 {
 		limit = 20
 	}
-	metas, err := s.blobs.List(ctx, "queue/runnable/", "", limit*4)
-	if err != nil {
-		return nil, err
-	}
+	pageSize := max(limit*2, 32)
+	startShard := int((s.runnableShard.Add(1) - 1) % QueueShardCount)
+
 	var out []store.RunnableRun
-	for _, m := range metas {
-		if len(out) >= limit {
-			break
+	seenRun := make(map[string]bool, limit*2)
+
+	for off := 0; off < QueueShardCount && len(out) < limit; off++ {
+		sh := (startShard + off) % QueueShardCount
+		prefix := fmt.Sprintf("queue/runnable/%x/", sh)
+
+		s.cursorMu.Lock()
+		after := s.runnableCursors[sh]
+		s.cursorMu.Unlock()
+
+		metas, err := s.blobs.List(ctx, prefix, after, pageSize)
+		if err != nil {
+			return nil, err
 		}
-		q, _, gErr := getJSON[runnableQueueDoc](ctx, s.blobs, m.Key)
-		if gErr != nil {
-			continue
+		if len(metas) == 0 && after != "" {
+			after = ""
+			metas, err = s.blobs.List(ctx, prefix, "", pageSize)
+			if err != nil {
+				return nil, err
+			}
 		}
-		ag, _, aErr := getJSON[agentConfigDoc](ctx, s.blobs, agentConfigKey(q.AgentID))
-		if aErr != nil || ag.Deleting || ag.ForkSeeding {
-			if errors.Is(aErr, store.ErrObjectNotFound) {
+
+		nextCursor := ""
+		if len(metas) >= pageSize {
+			nextCursor = metas[len(metas)-1].Key
+		}
+		s.cursorMu.Lock()
+		s.runnableCursors[sh] = nextCursor
+		s.cursorMu.Unlock()
+
+		for _, m := range metas {
+			if len(out) >= limit {
+				break
+			}
+			q, _, gErr := getJSON[runnableQueueDoc](ctx, s.blobs, m.Key)
+			if gErr != nil || seenRun[q.RunID] {
+				continue
+			}
+			ag, _, aErr := getJSON[agentConfigDoc](ctx, s.blobs, agentConfigKey(q.AgentID))
+			if aErr != nil || ag.Deleting || ag.ForkSeeding {
+				if errors.Is(aErr, store.ErrObjectNotFound) {
+					_ = s.blobs.Delete(ctx, m.Key)
+				}
+				continue
+			}
+			h, _, hErr := getJSON[agentHead](ctx, s.blobs, agentHeadKey(q.AgentID))
+			if hErr != nil {
+				continue
+			}
+			s.materializePendingSettlements(ctx, &h)
+			run, ok := s.findRunInHead(&h, q.RunID)
+			if !ok || run.BatchedInto != nil {
 				_ = s.blobs.Delete(ctx, m.Key)
-			}
-			continue
-		}
-		h, _, hErr := getJSON[agentHead](ctx, s.blobs, agentHeadKey(q.AgentID))
-		if hErr != nil {
-			continue
-		}
-		run, ok := s.findRunInHead(&h, q.RunID)
-		if !ok || run.BatchedInto != nil {
-			_ = s.blobs.Delete(ctx, m.Key)
-			continue
-		}
-		if run.Status.IsTerminal() || run.Status == model.RunStatusInputRequired {
-			_ = s.blobs.Delete(ctx, m.Key)
-			continue
-		}
-		if run.Status == model.RunStatusQueued && run.AdmissionState == "admitted" {
-			if h.ActiveRun != nil && h.ActiveRun.ID != run.ID {
 				continue
 			}
-			if len(h.InputRuns) > 0 {
+			if run.Status.IsTerminal() || run.Status == model.RunStatusInputRequired {
+				_ = s.blobs.Delete(ctx, m.Key)
 				continue
 			}
-			out = append(out, store.RunnableRun{RunID: run.ID, AgentID: q.AgentID, Status: run.Status})
-			continue
-		}
-		if run.Status == model.RunStatusRunning {
-			if run.ActiveParkID != nil && *run.ActiveParkID != "" {
-				if w, wErr := s.GetParkedWait(ctx, q.AgentID, *run.ActiveParkID); wErr == nil && (w.State == "parked" || w.State == "pending") {
+			if run.Status == model.RunStatusQueued && run.AdmissionState == "admitted" {
+				if h.ActiveRun != nil && h.ActiveRun.ID != run.ID {
 					continue
 				}
-			}
-			lease, _, lErr := getJSON[model.AgentLease](ctx, s.blobs, agentLeaseKey(q.AgentID))
-			if errors.Is(lErr, store.ErrObjectNotFound) || (lErr == nil && lease.ExpiresAt <= now) {
+				if len(h.InputRuns) > 0 {
+					continue
+				}
+				if lease, _, lErr := getJSON[model.AgentLease](ctx, s.blobs, agentLeaseKey(q.AgentID)); lErr == nil && lease.ExpiresAt > now {
+					continue
+				}
+				seenRun[run.ID] = true
 				out = append(out, store.RunnableRun{RunID: run.ID, AgentID: q.AgentID, Status: run.Status})
+				continue
+			}
+			if run.Status == model.RunStatusRunning {
+				if run.ActiveParkID != nil && *run.ActiveParkID != "" {
+					if w, wErr := s.GetParkedWait(ctx, q.AgentID, *run.ActiveParkID); wErr == nil && (w.State == "parked" || w.State == "pending") {
+						continue
+					}
+				}
+				lease, _, lErr := getJSON[model.AgentLease](ctx, s.blobs, agentLeaseKey(q.AgentID))
+				if errors.Is(lErr, store.ErrObjectNotFound) || (lErr == nil && lease.ExpiresAt <= now) {
+					seenRun[run.ID] = true
+					out = append(out, store.RunnableRun{RunID: run.ID, AgentID: q.AgentID, Status: run.Status})
+				}
 			}
 		}
 	}
 	return out, nil
 }
 
+func (s *Store) materializePendingSettlements(ctx context.Context, h *agentHead) int {
+	repaired := 0
+	for _, it := range h.PendingSettlements {
+		if it.RefID == "" {
+			continue
+		}
+		if _, _, lErr := getJSON[ledgerRefMarkerDoc](ctx, s.blobs, ledgerRefMarkerKey(it.TenantID, it.RefID)); lErr == nil {
+			continue
+		}
+		if _, pErr := putJSONIfNotExists(ctx, s.blobs, settlementOutboxKey(it.RefID), settlementOutboxDoc{Item: it}); pErr == nil {
+			repaired++
+		}
+	}
+	return repaired
+}
+
+func (s *Store) ReconcileActiveAgents(ctx context.Context, now int64) (int, error) {
+	repaired := 0
+	startAfter := ""
+	for {
+		metas, err := s.blobs.List(ctx, "active_agents/", startAfter, 100)
+		if err != nil {
+			return repaired, err
+		}
+		if len(metas) == 0 {
+			break
+		}
+		for _, m := range metas {
+			startAfter = m.Key
+			ptr, _, pErr := getJSON[agentKeyPtrDoc](ctx, s.blobs, m.Key)
+			if pErr != nil || ptr.AgentID == "" {
+				continue
+			}
+			h, _, hErr := getJSON[agentHead](ctx, s.blobs, agentHeadKey(ptr.AgentID))
+			if errors.Is(hErr, store.ErrObjectNotFound) {
+				_ = s.blobs.Delete(ctx, m.Key)
+				continue
+			}
+			if hErr != nil {
+				continue
+			}
+			repaired += s.materializePendingSettlements(ctx, &h)
+
+			lease, _, lErr := getJSON[model.AgentLease](ctx, s.blobs, agentLeaseKey(ptr.AgentID))
+			leaseExpired := errors.Is(lErr, store.ErrObjectNotFound) || (lErr == nil && lease.ExpiresAt <= now)
+
+			if h.ActiveRun != nil && h.ActiveRun.Status == model.RunStatusRunning {
+				ar := h.ActiveRun
+				if ar.ActiveParkID != nil && *ar.ActiveParkID != "" {
+					w, wErr := s.GetParkedWait(ctx, ptr.AgentID, *ar.ActiveParkID)
+					if errors.Is(wErr, store.ErrNotFound) || (wErr == nil && w.State != "parked" && w.State != "pending") {
+						rk := ar.RunnableKey
+						if rk == "" {
+							rk = runnableKey(ar.StartedAt, ptr.AgentID, ar.ID)
+						}
+						if _, err := putJSONIfNotExists(ctx, s.blobs, rk, runnableQueueDoc{
+							AgentID: ptr.AgentID, RunID: ar.ID, StartedAt: ar.StartedAt,
+						}); err == nil {
+							repaired++
+						}
+					}
+				} else if leaseExpired {
+					rk := ar.RunnableKey
+					if rk == "" {
+						rk = runnableKey(ar.StartedAt, ptr.AgentID, ar.ID)
+					}
+					if _, err := putJSONIfNotExists(ctx, s.blobs, rk, runnableQueueDoc{
+						AgentID: ptr.AgentID, RunID: ar.ID, StartedAt: ar.StartedAt,
+					}); err == nil {
+						repaired++
+					}
+				}
+			} else if h.ActiveRun == nil && len(h.QueuedRuns) > 0 && len(h.InputRuns) == 0 {
+				q := h.QueuedRuns[0]
+				if q.AdmissionState == "" || q.AdmissionState == "admitted" {
+					rk := q.RunnableKey
+					if rk == "" {
+						rk = runnableKey(q.StartedAt, ptr.AgentID, q.ID)
+					}
+					if _, err := putJSONIfNotExists(ctx, s.blobs, rk, runnableQueueDoc{
+						AgentID: ptr.AgentID, RunID: q.ID, StartedAt: q.StartedAt,
+					}); err == nil {
+						repaired++
+					}
+				}
+			} else if h.ActiveRun == nil && len(h.QueuedRuns) == 0 && len(h.InputRuns) == 0 && len(h.PendingSettlements) == 0 {
+				_ = s.blobs.Delete(ctx, m.Key)
+			}
+		}
+		if len(metas) < 100 {
+			break
+		}
+	}
+	return repaired, nil
+}
+
 func (s *Store) AcquireAgentLease(ctx context.Context, agentID, ownerID string, ttl time.Duration, now int64) (model.AgentLease, error) {
+	if ownerID == "" {
+		return model.AgentLease{}, store.ErrConflict
+	}
+	var headEpoch int64
+	if h, _, hErr := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID)); hErr == nil {
+		headEpoch = h.FenceEpoch
+	}
+
 	var casErr error
 	exp := now + ttl.Milliseconds()
 	lease, err := casJSON[model.AgentLease](ctx, s.blobs, agentLeaseKey(agentID), func() *model.AgentLease {
-		return &model.AgentLease{AgentID: agentID, OwnerID: ownerID, Epoch: 0, ExpiresAt: exp}
+		return &model.AgentLease{AgentID: agentID, OwnerID: ownerID, Epoch: headEpoch, ExpiresAt: exp}
 	}, func(cur *model.AgentLease) error {
 		if cur.Epoch > 0 && cur.OwnerID != ownerID && cur.ExpiresAt > now {
 			casErr = store.ErrLeaseHeld
 			return casErr
 		}
+		nextEpoch := max(cur.Epoch, headEpoch) + 1
 		cur.AgentID = agentID
 		cur.OwnerID = ownerID
-		cur.Epoch++
+		cur.Epoch = nextEpoch
 		cur.ExpiresAt = exp
 		return nil
 	})
@@ -1012,17 +1314,20 @@ func (s *Store) AcquireAgentLease(ctx context.Context, agentID, ownerID string, 
 
 	var headErr error
 	_, err = casJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID), func() *agentHead {
-		return &agentHead{AgentID: agentID, FenceEpoch: lease.Epoch, UpdatedAt: now}
+		return &agentHead{AgentID: agentID, FenceEpoch: lease.Epoch, FenceOwner: lease.OwnerID, UpdatedAt: now}
 	}, func(h *agentHead) error {
-		if h.FenceEpoch > lease.Epoch {
+		// Wait: if head was just created by initFn with our own epoch/owner, allow!
+		if h.FenceEpoch > lease.Epoch || (h.FenceEpoch == lease.Epoch && h.FenceOwner != "" && h.FenceOwner != lease.OwnerID) {
 			headErr = store.ErrLeaseHeld
 			return headErr
 		}
 		h.FenceEpoch = lease.Epoch
+		h.FenceOwner = lease.OwnerID
 		h.UpdatedAt = now
 		return nil
 	})
 	if err != nil {
+		_ = s.ReleaseAgentLease(context.Background(), lease)
 		if headErr != nil {
 			return model.AgentLease{}, headErr
 		}
@@ -1051,19 +1356,23 @@ func (s *Store) RenewAgentLease(ctx context.Context, lease model.AgentLease, ttl
 	return updated, nil
 }
 
+// ReleaseAgentLease conditionally zeroes ExpiresAt on matching (OwnerID, Epoch) WITHOUT deleting lease.json,
+// guaranteeing monotonic non-decreasing lease epochs across releases and re-acquisitions.
 func (s *Store) ReleaseAgentLease(ctx context.Context, lease model.AgentLease) error {
-	cur, etag, err := getJSON[model.AgentLease](ctx, s.blobs, agentLeaseKey(lease.AgentID))
-	if errors.Is(err, store.ErrObjectNotFound) || err != nil {
+	var lostErr error
+	_, err := casJSON[model.AgentLease](ctx, s.blobs, agentLeaseKey(lease.AgentID), nil, func(cur *model.AgentLease) error {
+		if cur.OwnerID != lease.OwnerID || cur.Epoch != lease.Epoch {
+			lostErr = store.ErrLeaseLost
+			return lostErr
+		}
+		cur.ExpiresAt = 0
+		return nil
+	})
+	if lostErr != nil {
+		return store.ErrLeaseLost
+	}
+	if errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
-	if cur.OwnerID != lease.OwnerID || cur.Epoch != lease.Epoch {
-		return nil
-	}
-	cur.ExpiresAt = 0
-	b, _ := json.Marshal(cur)
-	if _, pErr := s.blobs.PutIfMatch(ctx, agentLeaseKey(lease.AgentID), etag, b, "application/json"); pErr != nil {
-		return nil
-	}
-	_ = s.blobs.Delete(ctx, agentLeaseKey(lease.AgentID))
-	return nil
+	return err
 }

@@ -123,6 +123,9 @@ func FormatWSFrame(ev model.AgentEventRecord) []byte {
 
 func formatSSEFrame(ev model.AgentEventRecord) []byte {
 	b, _ := json.Marshal(ev)
+	if ev.Seq == 0 {
+		return []byte(fmt.Sprintf("event: %s\ndata: %s\n\n", ev.Type, string(b)))
+	}
 	return []byte(fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Type, string(b)))
 }
 
@@ -175,6 +178,8 @@ func WriteSSE(w http.ResponseWriter, r *http.Request, st store.Store, broker *Br
 
 	cursor := opts.After
 	var duringReplay []model.AgentEventRecord
+	var duringReplayEphemeral []model.AgentEventRecord
+	liveMode := false
 
 	drainChanNonBlocking := func() {
 		for {
@@ -183,7 +188,11 @@ func WriteSSE(w http.ResponseWriter, r *http.Request, st store.Store, broker *Br
 				if opts.RunID != "" && (ev.RunID == nil || *ev.RunID != opts.RunID) {
 					continue
 				}
-				duringReplay = append(duringReplay, ev)
+				if ev.Seq == 0 {
+					duringReplayEphemeral = append(duringReplayEphemeral, ev)
+				} else {
+					duringReplay = append(duringReplay, ev)
+				}
 			default:
 				return
 			}
@@ -191,6 +200,18 @@ func WriteSSE(w http.ResponseWriter, r *http.Request, st store.Store, broker *Br
 	}
 
 	writeEvent := func(ev model.AgentEventRecord) (terminal bool, err error) {
+		if ev.Seq == 0 {
+			if !liveMode {
+				return false, nil
+			}
+			if _, wErr := w.Write(formatSSEFrame(ev)); wErr != nil {
+				return false, wErr
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+			return false, nil
+		}
 		if ev.Seq > cursor {
 			if _, wErr := w.Write(formatSSEFrame(ev)); wErr != nil {
 				return false, wErr
@@ -262,6 +283,8 @@ func WriteSSE(w http.ResponseWriter, r *http.Request, st store.Store, broker *Br
 		return nil
 	}
 
+	liveMode = true
+
 	// Flush remaining buffered events received during replay, deduplicated by cursor.
 	drainChanNonBlocking()
 	for _, ev := range duringReplay {
@@ -271,6 +294,12 @@ func WriteSSE(w http.ResponseWriter, r *http.Request, st store.Store, broker *Br
 		}
 	}
 	duringReplay = nil
+	for _, ev := range duringReplayEphemeral {
+		if _, err := writeEvent(ev); err != nil {
+			return err
+		}
+	}
+	duringReplayEphemeral = nil
 
 	// Check once more if target run finished while we replayed without emitting via live channel.
 	if opts.RunID != "" {

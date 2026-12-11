@@ -85,6 +85,7 @@ type Response struct {
 	StopReason   string // "stop" | "toolUse" | "length" | "error"
 	ErrorMessage string
 	Model        string
+	Provider     string // "openrouter" | "openai" | "mock"
 	Usage        Usage
 	BYOK         bool
 }

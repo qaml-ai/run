@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/qaml-ai/run/go/internal/config"
 	"github.com/qaml-ai/run/go/internal/model"
 )
 
@@ -137,5 +138,49 @@ func TestFlySpritesDriverHTTP(t *testing.T) {
 	}
 	if err := drv.Destroy(ctx, ag.ID); err != nil {
 		t.Fatalf("Destroy: %v", err)
+	}
+}
+
+func TestFakeDriverStripsServerEnvironmentSecrets(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	t.Setenv("CAMELRUN_TEST_SECRET_LEAK", "top-secret-value")
+
+	drv, err := NewFakeDriver(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := &model.AgentConfig{
+		ID: "ag_env_iso",
+		Sandbox: &model.SandboxConfig{
+			Env: map[string]string{"AGENT_OWN_VAR": "agent-ok"},
+		},
+	}
+	res, err := drv.Exec(ctx, ag, ExecRequest{
+		AgentID: ag.ID,
+		Command: "env",
+		Env:     map[string]string{"REQ_VAR": "req-ok"},
+	})
+	if err != nil {
+		t.Fatalf("Exec env: %v", err)
+	}
+	if strings.Contains(res.Stdout, "CAMELRUN_TEST_SECRET_LEAK") || strings.Contains(res.Stdout, "top-secret-value") {
+		t.Fatalf("FakeDriver leaked server environment secret into sandbox command: %q", res.Stdout)
+	}
+	if !strings.Contains(res.Stdout, "AGENT_OWN_VAR=agent-ok") || !strings.Contains(res.Stdout, "REQ_VAR=req-ok") {
+		t.Fatalf("expected agent/request env vars preserved, got: %q", res.Stdout)
+	}
+}
+
+func TestNewDriverRejectsUnknown(t *testing.T) {
+	if _, err := NewDriver(config.Config{SandboxDriver: "unknown-driver"}); err == nil {
+		t.Fatal("expected unknown sandbox driver to fail instead of falling back")
+	}
+	drv, err := NewDriver(config.Config{SandboxDriver: ""})
+	if err != nil {
+		t.Fatalf("default NewDriver: %v", err)
+	}
+	if _, ok := drv.(*FlySpritesDriver); !ok {
+		t.Fatalf("default NewDriver returned %T, want *FlySpritesDriver", drv)
 	}
 }

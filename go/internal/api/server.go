@@ -2,12 +2,14 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
-	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/qaml-ai/run/go/internal/apierr"
@@ -25,21 +27,23 @@ import (
 
 // Server serves the /v2 REST API, SSE streams, and WebSockets.
 type Server struct {
-	Cfg       config.Config
-	Store     store.Store
-	Blobs     store.ObjectStore
-	Vault     crypto.VaultKeys
-	LLM       llm.Client
-	Tools     *engine.Registry
-	Broker    *events.Broker
-	Engine    *engine.Engine
-	Runner    *engine.Runner
-	Signer    *crypto.ToolSigner
-	WSHub     *events.WSHub
-	MCP       *mcpclient.Client
-	Sandbox   sandbox.Driver
-	Workflows *workflow.Engine
-	StartedAt time.Time
+	Cfg          config.Config
+	Store        store.Store
+	Blobs        store.ObjectStore
+	Vault        crypto.VaultKeys
+	LLM          llm.Client
+	Tools        *engine.Registry
+	Broker       *events.Broker
+	Engine       *engine.Engine
+	Runner       *engine.Runner
+	Signer       *crypto.ToolSigner
+	WSHub        *events.WSHub
+	MCP          *mcpclient.Client
+	Sandbox      sandbox.Driver
+	Workflows    *workflow.Engine
+	StartedAt    time.Time
+	wsWg         sync.WaitGroup
+	shuttingDown atomic.Bool
 }
 
 // NewServer constructs an API Server and wires M2 subsystems (Signer, Sandbox, WSHub, MCP, Builtins, Workflows).
@@ -53,7 +57,10 @@ func NewServer(
 	broker *events.Broker,
 	eng *engine.Engine,
 	runner *engine.Runner,
-) *Server {
+) (*Server, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	if tools == nil {
 		tools = engine.NewRegistry(cfg.AllowLoopbackURLs)
 	}
@@ -76,15 +83,14 @@ func NewServer(
 	}
 	sb := tools.Sandbox
 	if sb == nil {
-		if cfg.SandboxDriver == "sprites" {
-			sb = sandbox.NewFlySpritesDriver(cfg.FlySpritesAPIURL, cfg.FlySpritesToken, cfg.FlySpritesOrg)
-		} else {
-			dir := cfg.SandboxDir
-			if dir == "" && cfg.StoreFSRoot != "" {
-				dir = filepath.Join(cfg.StoreFSRoot, "workspaces")
-			}
-			sb, _ = sandbox.NewFakeDriver(dir)
+		var err error
+		sb, err = sandbox.NewDriver(cfg)
+		if err != nil {
+			return nil, err
 		}
+	}
+	if eng != nil && eng.OpenRouterPrices == nil {
+		eng.OpenRouterPrices = llm.NewOpenRouterPriceTable(cfg.OpenRouterPricesURL, blobs, nil)
 	}
 
 	tools.Store = st
@@ -119,7 +125,49 @@ func NewServer(
 		Sandbox:   sb,
 		Workflows: wfEng,
 		StartedAt: time.Now().UTC(),
+	}, nil
+}
+
+// Shutdown marks the server shutting down, closes live WebSockets, and waits for active WS handlers to exit cleanly.
+func (s *Server) Shutdown() {
+	if s == nil {
+		return
 	}
+	s.shuttingDown.Store(true)
+	if s.WSHub != nil {
+		s.WSHub.CloseAll()
+	}
+	s.wsWg.Wait()
+}
+
+func (s *Server) checkModelBillingAdmission(ctx context.Context, tenantID string, keyScope *string, rawModel string) error {
+	concrete := llm.ConcreteModelID(rawModel, s.Cfg.DefaultModel)
+	ref, err := llm.ParseModelRef(concrete, s.Cfg.DefaultModel)
+	if err != nil || ref.IsMock {
+		return nil
+	}
+	scope := "default"
+	if keyScope != nil && strings.TrimSpace(*keyScope) != "" {
+		scope = strings.TrimSpace(*keyScope)
+	}
+	if s.Store != nil && tenantID != "" {
+		for _, cand := range ref.Candidates {
+			if _, gErr := s.Store.GetProviderKey(ctx, tenantID, scope, cand); gErr == nil {
+				return nil // BYOK call
+			}
+		}
+		if pend, pErr := s.Store.HasUnresolvedPendingCost(ctx, tenantID, concrete); pErr == nil && pend != nil {
+			return apierr.New("model_cost_unresolved", "Model '"+concrete+"' is temporarily suspended while a prior OpenRouter charge is unresolved")
+		}
+	}
+	var prices *llm.OpenRouterPriceTable
+	if s.Engine != nil {
+		prices = s.Engine.OpenRouterPrices
+	}
+	if llm.ModelPriceStatus(concrete, s.Cfg.DefaultModel, prices) == "unknown" {
+		return apierr.New("model_price_unknown", "Model '"+concrete+"' has no known price")
+	}
+	return nil
 }
 
 // Handler returns the configured HTTP handler with all v2 routes registered.

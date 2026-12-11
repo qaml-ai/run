@@ -523,12 +523,39 @@ func (s *Store) CompleteAgentDeletion(ctx context.Context, tenantID, agentID str
 	return nil
 }
 
+type journalManifestDoc struct {
+	PrevKey  string              `json:"prevKey,omitempty"`
+	FirstSeq int64               `json:"firstSeq"`
+	LastSeq  int64               `json:"lastSeq"`
+	Segments []journalSegmentRef `json:"segments"`
+}
+
 func (s *Store) loadAllAgentEntries(ctx context.Context, h *agentHead) ([]model.AgentEntry, error) {
+	var allRefs []journalSegmentRef
+	archKey := h.JournalArchiveKey
+	if archKey != "" {
+		var chained [][]journalSegmentRef
+		visited := map[string]bool{}
+		for archKey != "" && !visited[archKey] {
+			visited[archKey] = true
+			m, _, err := getJSON[journalManifestDoc](ctx, s.blobs, archKey)
+			if err != nil {
+				return nil, fmt.Errorf("load journal archive %s: %w", archKey, err)
+			}
+			chained = append(chained, m.Segments)
+			archKey = m.PrevKey
+		}
+		for i := len(chained) - 1; i >= 0; i-- {
+			allRefs = append(allRefs, chained[i]...)
+		}
+	}
+	allRefs = append(allRefs, h.Segments...)
+
 	out := make([]model.AgentEntry, 0, h.EntrySeq)
-	for _, seg := range h.Segments {
+	for _, seg := range allRefs {
 		entries, _, err := getJSON[[]model.AgentEntry](ctx, s.blobs, seg.Key)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("load journal segment %s: %w", seg.Key, err)
 		}
 		out = append(out, entries...)
 	}

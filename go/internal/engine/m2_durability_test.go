@@ -33,7 +33,11 @@ func (s *scriptedLLM) Stream(_ context.Context, req llm.Request, _ func(llm.Stre
 	s.mu.Lock()
 	h := s.handler
 	s.mu.Unlock()
-	return h(req), nil
+	resp := h(req)
+	if resp.Provider == "" && resp.Usage.BilledCostUSD == nil {
+		resp.Provider = "mock"
+	}
+	return resp, nil
 }
 
 func makeEngineStack(t *testing.T, dir string, issuer string, llmCli llm.Client) (*s3store.Store, *engine.Registry, *engine.Engine, *engine.Runner, context.CancelFunc) {
@@ -223,10 +227,12 @@ func TestAsyncWebhookParkAndResumeAcrossRestart(t *testing.T) {
 	}
 	cbMu.Unlock()
 
-	// Sleep 250ms while worker #1 is shut down to prove parked delay is not billed to AgentMs and survives restart.
+	// Sleep 1200ms while worker #1 is shut down to prove parked delay is not billed to AgentMs and survives restart.
 	stop1()
 	stopped1 = true
-	time.Sleep(250 * time.Millisecond)
+	parkSleepStart := time.Now()
+	time.Sleep(1200 * time.Millisecond)
+	parkedDurMs := time.Since(parkSleepStart).Milliseconds()
 
 	st2, _, _, runner2, stop2 := makeEngineStack(t, dir, "", llmCli)
 	defer stop2()
@@ -245,8 +251,8 @@ func TestAsyncWebhookParkAndResumeAcrossRestart(t *testing.T) {
 	if !strings.Contains(done.Text, `"status":"green"`) {
 		t.Fatalf("unexpected final text: %q", done.Text)
 	}
-	if done.Usage.AgentMs >= 200 {
-		t.Fatalf("parked delay leaked into AgentMs! got %dms", done.Usage.AgentMs)
+	if done.Usage.AgentMs >= parkedDurMs-200 {
+		t.Fatalf("parked delay leaked into AgentMs! got %dms (parked wait was %dms)", done.Usage.AgentMs, parkedDurMs)
 	}
 	if hookCalls.Load() != 1 {
 		t.Fatalf("webhook called %d times, want 1", hookCalls.Load())

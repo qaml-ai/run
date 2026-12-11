@@ -550,6 +550,7 @@ type DurableJob struct {
 	MaxAttempts int             `json:"maxAttempts"`
 	LockedBy    string          `json:"lockedBy"`
 	LockedUntil int64           `json:"lockedUntil"`
+	ClaimSeq    int64           `json:"claimSeq,omitempty"`
 	LastError   string          `json:"lastError"`
 	CreatedAt   int64           `json:"createdAt"`
 	UpdatedAt   int64           `json:"updatedAt"`
@@ -803,4 +804,27 @@ func maskURLSecrets(raw string) string {
 		u.RawQuery = q.Encode()
 	}
 	return u.String()
+}
+
+// PendingCostRecord tracks an OpenRouter cost_reported or uncosted response whose cost is resolved via /api/v1/generation.
+type PendingCostRecord struct {
+	RefID           string  `json:"refId"`
+	TenantID        string  `json:"tenantId"`
+	AgentID         string  `json:"agentId,omitempty"`
+	AgentKey        string  `json:"agentKey,omitempty"`
+	RunID           string  `json:"runId,omitempty"`
+	Model           string  `json:"model"`
+	GenerationID    *string `json:"generationId"`
+	Actor           string  `json:"actor,omitempty"`
+	InputTokens     int64   `json:"inputTokens"`
+	OutputTokens    int64   `json:"outputTokens"`
+	CacheReadTokens int64   `json:"cacheReadTokens"`
+	VmMs            int64   `json:"vmMs"`
+	AgentMs         int64   `json:"agentMs"`
+	Note            string  `json:"note"`
+	Attempts        int     `json:"attempts"`
+	CreatedAt       int64   `json:"createdAt"`
+	UpdatedAt       int64   `json:"updatedAt"`
+	UnresolvedAt    *int64  `json:"unresolvedAt"`
+	LastError       string  `json:"lastError,omitempty"`
 }
