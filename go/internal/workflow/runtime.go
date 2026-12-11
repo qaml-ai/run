@@ -61,8 +61,14 @@ type Engine struct {
 	Cfg                  config.Config
 	SleepParkThresholdMs int64
 
-	wakeMu sync.Mutex
-	active map[string]struct{} // agentID:workflowID currently executing in memory
+	wakeMu    sync.Mutex
+	active    map[string]struct{} // agentID:workflowID currently executing in memory
+	attemptWg sync.WaitGroup
+}
+
+// Wait blocks until all background workflow execution goroutines have exited.
+func (e *Engine) Wait() {
+	e.attemptWg.Wait()
 }
 
 // NewEngine creates a workflow Engine.
@@ -226,7 +232,11 @@ func (e *Engine) StartWorkflow(ctx context.Context, ag *model.AgentConfig, opts 
 		return e.Store.GetWorkflow(ctx, ag.ID, created.WorkflowID)
 	}
 
-	go e.executeAttempt(context.Background(), ag, created)
+	e.attemptWg.Add(1)
+	go func() {
+		defer e.attemptWg.Done()
+		e.executeAttempt(context.Background(), ag, created)
+	}()
 	// Briefly yield so fast synchronous scripts/parks settle if immediate.
 	time.Sleep(15 * time.Millisecond)
 	return e.Store.GetWorkflow(ctx, ag.ID, created.WorkflowID)
@@ -368,7 +378,11 @@ func (e *Engine) ResumeWorkflow(ctx context.Context, agentID, workflowID string,
 	}
 
 	if opts.Manual {
-		go e.executeAttempt(context.Background(), ag, bumped)
+		e.attemptWg.Add(1)
+		go func() {
+			defer e.attemptWg.Done()
+			e.executeAttempt(context.Background(), ag, bumped)
+		}()
 	} else {
 		e.executeAttempt(ctx, ag, bumped)
 	}
@@ -1183,6 +1197,7 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 				}
 				if wf.PauseOnBudget && totalCostUSD >= *wf.BudgetUSD {
 					budgetPauseReq = true
+					continue
 				}
 			}
 

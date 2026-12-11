@@ -343,13 +343,20 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 		stepTs := nowMs()
 		for _, tc := range resp.ToolCalls {
 			argsRaw := []byte(tc.ArgumentsJSON)
+			if len(argsRaw) == 0 && len(tc.Args) > 0 {
+				argsRaw, _ = json.Marshal(tc.Args)
+			}
 			if len(argsRaw) == 0 {
 				argsRaw = []byte("{}")
+			}
+			argsStr := tc.ArgumentsJSON
+			if argsStr == "" {
+				argsStr = string(argsRaw)
 			}
 			modelTCs = append(modelTCs, model.ToolCallInvocation{
 				ID:            tc.ID,
 				Name:          tc.Name,
-				ArgumentsJSON: tc.ArgumentsJSON,
+				ArgumentsJSON: argsStr,
 				Args:          tc.Args,
 			})
 			newPendingSteps = append(newPendingSteps, model.RunStep{

@@ -28,6 +28,7 @@ type Runner struct {
 
 	mu       sync.Mutex
 	inflight map[string]struct{}
+	loopWg   sync.WaitGroup
 	wg       sync.WaitGroup
 }
 
@@ -57,15 +58,17 @@ func (r *Runner) Wake() {
 	}
 }
 
-// Start runs the background polling loops until ctx is cancelled, waiting for in-flight runs when WaitShutdown is called.
+// Start runs the background polling loops until ctx is cancelled, waiting for all loops and in-flight runs when WaitShutdown is called.
 func (r *Runner) Start(ctx context.Context) {
-	go r.runLoop(ctx)
-	go r.settlementLoop(ctx)
-	go r.jobLoop(ctx)
+	r.loopWg.Add(3)
+	go func() { defer r.loopWg.Done(); r.runLoop(ctx) }()
+	go func() { defer r.loopWg.Done(); r.settlementLoop(ctx) }()
+	go func() { defer r.loopWg.Done(); r.jobLoop(ctx) }()
 }
 
-// WaitShutdown blocks until all spawned in-flight run goroutines exit.
+// WaitShutdown blocks until the background polling loops and all spawned in-flight run goroutines exit.
 func (r *Runner) WaitShutdown() {
+	r.loopWg.Wait()
 	r.wg.Wait()
 }
 
