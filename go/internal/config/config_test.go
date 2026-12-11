@@ -47,6 +47,8 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		"CAMELRUN_HEAD_MAX_STEPS",
 		"CAMELRUN_HEAD_MAX_RUN_SUMMARIES",
 		"CAMELRUN_HEAD_MAX_IDEMP_KEYS",
+		"CAMELRUN_CODEMODE_MAX_MEMORY_MB",
+		"CAMELRUN_CODEMODE_TIMEOUT_MS",
 	} {
 		t.Setenv(k, "")
 	}
@@ -79,7 +81,8 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		cfg.ToolOutputMaxBytes != 1<<20 || cfg.ActiveImageWindow != 4 || cfg.MaxRehydrateBytes != 2<<20 ||
 		cfg.AutoCompactDisabled || cfg.AutoCompactRatio != 0.80 ||
 		cfg.HeadMaxSegments != 32 || cfg.HeadMaxEventSegments != 32 ||
-		cfg.HeadMaxSteps != 200 || cfg.HeadMaxRunSummaries != 200 || cfg.HeadMaxIdempKeys != 256 {
+		cfg.HeadMaxSteps != 200 || cfg.HeadMaxRunSummaries != 200 || cfg.HeadMaxIdempKeys != 256 ||
+		cfg.CodemodeMaxMemoryMB != 32 || cfg.CodemodeTimeoutMs != 30000 {
 		t.Fatalf("unexpected bounded-memory defaults: %+v", cfg)
 	}
 	if err := cfg.Validate(); err != nil {
@@ -158,6 +161,12 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		"bad_cpus_high":         func(c *Config) { c.ContainerCPUs = 512 },
 		"bad_pids_low":          func(c *Config) { c.ContainerPidsLimit = 4 },
 		"bad_ws_nul":            func(c *Config) { c.ContainerWorkspaceRoot = "/tmp/ws\x00bad" },
+		"bad_codemode_mem_neg":  func(c *Config) { c.CodemodeMaxMemoryMB = -1 },
+		"bad_codemode_mem_low":  func(c *Config) { c.CodemodeMaxMemoryMB = 3 },
+		"bad_codemode_mem_high": func(c *Config) { c.CodemodeMaxMemoryMB = 4096 },
+		"bad_codemode_to_neg":   func(c *Config) { c.CodemodeTimeoutMs = -1 },
+		"bad_codemode_to_low":   func(c *Config) { c.CodemodeTimeoutMs = 5 },
+		"bad_codemode_to_high":  func(c *Config) { c.CodemodeTimeoutMs = 700000 },
 	} {
 		bad := cfg
 		mutate(&bad)
@@ -186,6 +195,8 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		"CAMELRUN_CONTAINER_HOST":             "ftp://bad",
 		"CAMELRUN_CONTAINER_SHARED_WORKSPACE": "notabool",
 		"CAMELRUN_CONTAINER_PULL_POLICY":      "invalid",
+		"CAMELRUN_CODEMODE_MAX_MEMORY_MB":     "0",
+		"CAMELRUN_CODEMODE_TIMEOUT_MS":        "abc",
 	} {
 		t.Setenv(envKey, badVal)
 		c := LoadFromEnv()
@@ -203,13 +214,16 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	t.Setenv("CAMELRUN_AUTO_COMPACT_RATIO", "0.75")
 	t.Setenv("CAMELRUN_AUTO_COMPACT_TOKENS", "50000")
 	t.Setenv("CAMELRUN_HEAD_MAX_RUN_SUMMARIES", "150")
+	t.Setenv("CAMELRUN_CODEMODE_MAX_MEMORY_MB", "64")
+	t.Setenv("CAMELRUN_CODEMODE_TIMEOUT_MS", "5000")
 	cValid := LoadFromEnv()
 	if err := cValid.Validate(); err != nil {
 		t.Fatalf("valid memory overrides failed Validate(): %v", err)
 	}
 	if cValid.MemoryLimitBytes != 512<<20 || cValid.MaxRequestBodyBytes != 16<<20 ||
 		cValid.BlobSpillBytes != 64_000 || cValid.ToolOutputMaxBytes != 2<<20 ||
-		cValid.AutoCompactRatio != 0.75 || cValid.AutoCompactMaxTokens != 50000 || cValid.HeadMaxRunSummaries != 150 {
+		cValid.AutoCompactRatio != 0.75 || cValid.AutoCompactMaxTokens != 50000 || cValid.HeadMaxRunSummaries != 150 ||
+		cValid.CodemodeMaxMemoryMB != 64 || cValid.CodemodeTimeoutMs != 5000 {
 		t.Fatalf("unexpected parsed memory config: %+v", cValid)
 	}
 

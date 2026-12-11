@@ -1,13 +1,12 @@
 // Package workflow implements deterministic JS workflow and codemode execution
-// on pure-Go Sobek with S3 CAS step caching, journaled virtual clock/PRNG, and unpinned parking.
+// on QuickJS-NG in WASM (wazero) with S3 CAS step caching, journaled virtual clock/PRNG, and unpinned parking.
 package workflow
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strings"
-
-	"github.com/grafana/sobek"
 )
 
 const (
@@ -82,6 +81,10 @@ var SupportedMethods = []string{
 
 // Validate compiles and lints a workflow script and its start options without executing anything.
 func Validate(opts ValidateOptions) ValidateResult {
+	return validateWithContext(context.Background(), opts)
+}
+
+func validateWithContext(ctx context.Context, opts ValidateOptions) ValidateResult {
 	var errs []Issue
 	var warns []Issue
 
@@ -100,7 +103,7 @@ func Validate(opts ValidateOptions) ValidateResult {
 		})
 	} else {
 		wrapped := "(async function(wf, camelrun) {\n" + code + "\n})"
-		if _, err := sobek.Compile("workflow.js", wrapped, false); err != nil {
+		if err := validateWorkflowSyntaxCtx(ctx, wrapped); err != nil {
 			errs = append(errs, Issue{
 				Code:    "syntax_error",
 				Message: err.Error(),
