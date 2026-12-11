@@ -2,8 +2,11 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -37,6 +40,40 @@ type dataBase struct{ base }
 
 func (b *dataBase) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
 	b.configure(req.ProviderData, &resp.Diagnostics)
+}
+
+func (b *base) deletePath(ctx context.Context, path, what string, diags *diag.Diagnostics) {
+	if _, err := b.client.Do(ctx, client.Request{Method: http.MethodDelete, Path: path}, nil); err != nil && !client.IsNotFound(err) {
+		apiError(diags, what, err)
+	}
+}
+
+func (b *base) findInList(
+	ctx context.Context, path string, query url.Values, listKey, what string,
+	ignoreNotFound bool, match func(map[string]any) bool, diags *diag.Diagnostics,
+) map[string]any {
+	var raw map[string]json.RawMessage
+	err := b.client.Get(ctx, path, query, &raw)
+	if ignoreNotFound && client.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		apiError(diags, what, err)
+		return nil
+	}
+	var items []map[string]any
+	if data, ok := raw[listKey]; ok {
+		if err := json.Unmarshal(data, &items); err != nil {
+			diags.AddError(what, err.Error())
+			return nil
+		}
+	}
+	for _, item := range items {
+		if match(item) {
+			return item
+		}
+	}
+	return nil
 }
 
 // apiError adds err as an error diagnostic: its summary names what failed, its detail carries the API's status, error

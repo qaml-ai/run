@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -10,7 +11,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	"github.com/qaml-ai/terraform-provider-camelrun/internal/client"
 )
@@ -63,7 +63,7 @@ func (r *definitionResource) put(ctx context.Context, s schema.Schema, config, s
 	serverHeaders := headersByName(config["mcp_server_headers_wo"])
 	toolHeaders := headersByName(config["tool_headers_wo"])
 	if bad := headerNamesUnknown(config, serverHeaders, toolHeaders); len(bad) > 0 {
-		diags.AddError("Headers for an unknown MCP server or tool", "These header maps name no entry of mcp_servers or tools: "+joinComma(bad))
+		diags.AddError("Headers for an unknown MCP server or tool", "These header maps name no entry of mcp_servers or tools: "+strings.Join(bad, ", "))
 		return false
 	}
 	slug := strOf(config["slug"])
@@ -93,17 +93,6 @@ func (r *definitionResource) put(ctx context.Context, s schema.Schema, config, s
 	return true
 }
 
-func joinComma(list []string) string {
-	out := ""
-	for i, s := range list {
-		if i > 0 {
-			out += ", "
-		}
-		out += s
-	}
-	return out
-}
-
 // read is the definition's state from the API, or nil when it does not exist.
 func (r *definitionResource) read(ctx context.Context, s schema.Schema, slug string, prior values, diags *diag.Diagnostics) values {
 	var def struct {
@@ -120,7 +109,7 @@ func (r *definitionResource) read(ctx context.Context, s schema.Schema, slug str
 		apiError(diags, "Reading definition "+slug, err)
 		return nil
 	}
-	attrTypes := s.Type().(basetypes.ObjectType).AttrTypes
+	attrTypes := attrTypesOf(s)
 	out := configFromAPI(def.Config, attrTypes, configFields, prior)
 	out["slug"] = types.StringValue(def.Slug)
 	out["id"] = types.StringValue(def.Slug)
@@ -131,14 +120,6 @@ func (r *definitionResource) read(ctx context.Context, s schema.Schema, slug str
 	}
 	clearWriteOnly(s, out)
 	return out
-}
-
-func (r *definitionResource) save(ctx context.Context, s schema.Schema, vals values, into *tftypesValue, diags *diag.Diagnostics) {
-	raw, d := encode(ctx, s, vals)
-	if addDiags(diags, d) {
-		return
-	}
-	*into = raw
 }
 
 func (r *definitionResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -158,7 +139,7 @@ func (r *definitionResource) Create(ctx context.Context, req resource.CreateRequ
 		}
 		return
 	}
-	r.save(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *definitionResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -175,7 +156,7 @@ func (r *definitionResource) Read(ctx context.Context, req resource.ReadRequest,
 		resp.State.RemoveResource(ctx)
 		return
 	}
-	r.save(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *definitionResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -199,7 +180,7 @@ func (r *definitionResource) Update(ctx context.Context, req resource.UpdateRequ
 		}
 		return
 	}
-	r.save(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *definitionResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -209,10 +190,7 @@ func (r *definitionResource) Delete(ctx context.Context, req resource.DeleteRequ
 		return
 	}
 	slug := strOf(state["slug"])
-	_, err := r.client.Do(ctx, client.Request{Method: http.MethodDelete, Path: "/v2/definitions/" + client.Seg(slug)}, nil)
-	if err != nil && !client.IsNotFound(err) {
-		apiError(&resp.Diagnostics, "Deleting definition "+slug, err)
-	}
+	r.deletePath(ctx, "/v2/definitions/"+client.Seg(slug), "Deleting definition "+slug, &resp.Diagnostics)
 }
 
 func (r *definitionResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -225,5 +203,5 @@ func (r *definitionResource) ImportState(ctx context.Context, req resource.Impor
 		resp.Diagnostics.AddError("Importing definition", "no definition has the slug "+req.ID)
 		return
 	}
-	r.save(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
 }

@@ -12,7 +12,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/qaml-ai/terraform-provider-camelrun/internal/client"
 )
@@ -115,17 +115,16 @@ func (r *skillResource) read(ctx context.Context, s schema.Schema, slug string, 
 		apiError(diags, "Reading skill "+slug, err)
 		return nil
 	}
-	attrTypes := s.Type().(basetypes.ObjectType).AttrTypes
+	attrTypes := attrTypesOf(s)
 	out := values{}
 	for name, t := range attrTypes {
-		var p = prior[name]
-		out[name] = fromAPI(api[camel(name)], t, p)
+		out[name] = fromAPI(api[camel(name)], t, prior[name])
 	}
 	out["id"] = out["slug"]
 	return out
 }
 
-func (r *skillResource) finish(ctx context.Context, s schema.Schema, slug string, prior values, into *tftypesValue, diags *diag.Diagnostics) {
+func (r *skillResource) finish(ctx context.Context, s schema.Schema, slug string, prior values, into *tftypes.Value, diags *diag.Diagnostics) {
 	st := r.read(ctx, s, slug, prior, diags)
 	if diags.HasError() {
 		return
@@ -134,10 +133,7 @@ func (r *skillResource) finish(ctx context.Context, s schema.Schema, slug string
 		diags.AddError("Skill "+slug+" not found", "the skill was saved but reads back as not found")
 		return
 	}
-	raw, d := encode(ctx, s, st)
-	if !addDiags(diags, d) {
-		*into = raw
-	}
+	storeState(ctx, s, st, into, diags)
 }
 
 func (r *skillResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -163,10 +159,7 @@ func (r *skillResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		resp.State.RemoveResource(ctx)
 		return
 	}
-	raw, d := encode(ctx, s, st)
-	if !addDiags(&resp.Diagnostics, d) {
-		resp.State.Raw = raw
-	}
+	storeState(ctx, s, st, &resp.State.Raw, &resp.Diagnostics)
 }
 
 func (r *skillResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -185,9 +178,7 @@ func (r *skillResource) Delete(ctx context.Context, req resource.DeleteRequest, 
 		return
 	}
 	slug := strOf(state["slug"])
-	if _, err := r.client.Do(ctx, client.Request{Method: http.MethodDelete, Path: skillPath(slug)}, nil); err != nil && !client.IsNotFound(err) {
-		apiError(&resp.Diagnostics, "Deleting skill "+slug, err)
-	}
+	r.deletePath(ctx, skillPath(slug), "Deleting skill "+slug, &resp.Diagnostics)
 }
 
 func (r *skillResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {

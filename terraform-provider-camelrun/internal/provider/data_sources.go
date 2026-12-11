@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/url"
 	"strconv"
 
@@ -12,48 +13,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
-	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/qaml-ai/terraform-provider-camelrun/internal/client"
 )
 
 // Data sources read with the same generic conversion as the resources (convert.go), on the datasource schema.
-
-func dsRead(ctx context.Context, s schema.Schema, raw tftypes.Value) (values, diag.Diagnostics) {
-	var diags diag.Diagnostics
-	v, err := s.Type().ValueFromTerraform(ctx, raw)
-	if err != nil {
-		diags.AddError("Reading Terraform data", err.Error())
-		return nil, diags
-	}
-	out := values{}
-	for k, a := range v.(basetypes.ObjectValue).Attributes() {
-		out[k] = a
-	}
-	return out, diags
-}
-
-func dsEncode(ctx context.Context, s schema.Schema, vals values, into *tftypes.Value, diags *diag.Diagnostics) {
-	objType := s.Type().(basetypes.ObjectType)
-	attrs := map[string]attr.Value{}
-	for name, t := range objType.AttrTypes {
-		if v, ok := vals[name]; ok && v != nil {
-			attrs[name] = v
-		} else {
-			attrs[name] = nullOf(t)
-		}
-	}
-	obj, d := types.ObjectValue(objType.AttrTypes, attrs)
-	if addDiags(diags, d) {
-		return
-	}
-	raw, err := obj.ToTerraformValue(ctx)
-	if err != nil {
-		diags.AddError("Writing Terraform data", err.Error())
-		return
-	}
-	*into = raw
-}
 
 // fill sets each attribute of attrTypes not already in vals from the API object, by camelCase name.
 func fill(vals values, attrTypes map[string]attr.Type, api map[string]any) {
@@ -63,10 +27,6 @@ func fill(vals values, attrTypes map[string]attr.Type, api map[string]any) {
 		}
 		vals[name] = fromAPI(api[camel(name)], t, nil)
 	}
-}
-
-func attrTypesOf(s schema.Schema) map[string]attr.Type {
-	return s.Type().(basetypes.ObjectType).AttrTypes
 }
 
 // ---- camelrun_account ----
@@ -120,7 +80,7 @@ func (d *accountDataSource) Read(ctx context.Context, req datasource.ReadRequest
 		vals["busy_agents_limit"] = fromAPI(busy["limit"], types.Int64Type, nil)
 	}
 	fill(vals, attrTypesOf(s), me)
-	dsEncode(ctx, s, vals, &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, vals, &resp.State.Raw, &resp.Diagnostics)
 }
 
 // ---- camelrun_agent / camelrun_agents ----
@@ -175,7 +135,7 @@ func (d *agentDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, 
 
 func (d *agentDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	s := agentDataSchema()
-	in, diags := dsRead(ctx, s, req.Config.Raw)
+	in, diags := readValues(ctx, s, req.Config.Raw)
 	if addDiags(&resp.Diagnostics, diags) {
 		return
 	}
@@ -188,7 +148,7 @@ func (d *agentDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	b, _ := json.Marshal(api)
 	vals := values{"id_or_key": in["id_or_key"], "config_json": types.StringValue(string(b))}
 	fill(vals, attrTypesOf(s), api)
-	dsEncode(ctx, s, vals, &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, vals, &resp.State.Raw, &resp.Diagnostics)
 }
 
 type agentsDataSource struct{ dataBase }
@@ -221,7 +181,7 @@ func (d *agentsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 
 func (d *agentsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	s := agentsDataSchema()
-	in, diags := dsRead(ctx, s, req.Config.Raw)
+	in, diags := readValues(ctx, s, req.Config.Raw)
 	if addDiags(&resp.Diagnostics, diags) {
 		return
 	}
@@ -266,7 +226,7 @@ func (d *agentsDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 	if !known(vals["total"]) {
 		vals["total"] = types.Int64Value(int64(len(rows)))
 	}
-	dsEncode(ctx, s, vals, &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, vals, &resp.State.Raw, &resp.Diagnostics)
 }
 
 // ---- camelrun_model / camelrun_models ----
@@ -286,7 +246,10 @@ var modelAttrs = map[string]schema.Attribute{
 }
 
 func modelValue(m map[string]any, t basetypes.ObjectType) attr.Value {
-	m = copyMap(m)
+	m = maps.Clone(m)
+	if m == nil {
+		m = map[string]any{}
+	}
 	m["providerName"] = m["provider"]
 	if c, ok := m["cost"]; ok && c != nil {
 		b, _ := json.Marshal(c)
@@ -351,7 +314,7 @@ func (d *modelDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, 
 
 func (d *modelDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	s := modelDataSchema()
-	in, diags := dsRead(ctx, s, req.Config.Raw)
+	in, diags := readValues(ctx, s, req.Config.Raw)
 	if addDiags(&resp.Diagnostics, diags) {
 		return
 	}
@@ -363,11 +326,11 @@ func (d *modelDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	for _, m := range list {
 		if m["id"] == id {
 			obj := modelValue(m, s.Type().(basetypes.ObjectType)).(basetypes.ObjectValue)
-			vals := values{}
+			dsVals := values{}
 			for k, v := range obj.Attributes() {
-				vals[k] = v
+				dsVals[k] = v
 			}
-			dsEncode(ctx, s, vals, &resp.State.Raw, &resp.Diagnostics)
+			storeState(ctx, s, dsVals, &resp.State.Raw, &resp.Diagnostics)
 			return
 		}
 	}
@@ -403,7 +366,7 @@ func (d *modelsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 
 func (d *modelsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	s := modelsDataSchema()
-	in, diags := dsRead(ctx, s, req.Config.Raw)
+	in, diags := readValues(ctx, s, req.Config.Raw)
 	if addDiags(&resp.Diagnostics, diags) {
 		return
 	}
@@ -417,5 +380,5 @@ func (d *modelsDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 		rows = append(rows, modelValue(m, rowType))
 	}
 	vals := values{"provider_name": in["provider_name"], "include_unavailable": in["include_unavailable"], "models": types.ListValueMust(rowType, rows)}
-	dsEncode(ctx, s, vals, &resp.State.Raw, &resp.Diagnostics)
+	storeState(ctx, s, vals, &resp.State.Raw, &resp.Diagnostics)
 }

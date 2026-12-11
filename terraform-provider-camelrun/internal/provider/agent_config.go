@@ -1,6 +1,8 @@
 package provider
 
 import (
+	"maps"
+
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -350,11 +352,7 @@ func configFromAPI(api map[string]any, attrTypes map[string]attr.Type, names []s
 	api = normalizeAPIConfig(api)
 	out := values{}
 	for _, name := range names {
-		var p attr.Value
-		if prior != nil {
-			p = prior[name]
-		}
-		out[name] = fromAPI(api[camel(name)], attrTypes[name], p)
+		out[name] = fromAPI(api[camel(name)], attrTypes[name], prior[name])
 	}
 	return out
 }
@@ -363,9 +361,9 @@ func configFromAPI(api map[string]any, attrTypes map[string]attr.Type, names []s
 // server's `auth` as runtimeAuth, setup commands given as strings as objects, and a sandbox without an environment
 // (the API always reports the effective instance type) apart.
 func normalizeAPIConfig(in map[string]any) map[string]any {
-	api := map[string]any{}
-	for k, v := range in {
-		api[k] = v
+	api := maps.Clone(in)
+	if api == nil {
+		api = map[string]any{}
 	}
 	if h, ok := api["history"].(map[string]any); ok {
 		if e, ok := h["enabled"].(bool); ok {
@@ -381,10 +379,7 @@ func normalizeAPIConfig(in map[string]any) map[string]any {
 			if !ok {
 				continue
 			}
-			c := map[string]any{}
-			for k, v := range m {
-				c[k] = v
-			}
+			c := maps.Clone(m)
 			if auth, ok := c["auth"].(map[string]any); ok && auth["type"] == "runtime" {
 				c["runtimeAuth"] = true
 			}
@@ -395,10 +390,7 @@ func normalizeAPIConfig(in map[string]any) map[string]any {
 		api["mcpServers"] = out
 	}
 	if sb, ok := api["sandbox"].(map[string]any); ok {
-		c := map[string]any{}
-		for k, v := range sb {
-			c[k] = v
-		}
+		c := maps.Clone(sb)
 		if setup, ok := c["setup"].([]any); ok {
 			norm := make([]any, 0, len(setup))
 			for _, s := range setup {
