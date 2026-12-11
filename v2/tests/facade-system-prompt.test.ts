@@ -287,6 +287,7 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     assert.ok(system!.startsWith("<codemode>\n"), system);
     assertHistoryInCodemode(system);
     assert.ok(system!.endsWith(`</codemode>\n\n${HISTORY_PROMPT_LINE}\n\n<instructions>\n${SYSTEM}\n</instructions>`), system);
+    assert.doesNotMatch(system!, /camelrun\.decide|<decisions>/);
     assert.deepEqual(toolsOf(body), ["codemode"]);
   });
 

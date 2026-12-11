@@ -48,7 +48,7 @@ import { isParkingCustomTool } from "../lib/codemode-park-policy.ts";
 import { applyCodemodeCallers, filterEnabledToolEntries } from "./workflow-guards.ts";
 import { resolveSearchPlan, webSearch } from "./web-search.ts";
 import { createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
-import { compactionHistoryHint } from "./history-core.ts";
+import { compactionHistoryHint, HISTORY_TOOL_NAMES } from "./history-core.ts";
 import { createCamelRunHistoryExtension } from "./history-extension.ts";
 import { createCamelRunMemoryExtension } from "./memory-extension.ts";
 import { docsFromEntries } from "./history-index.ts";
@@ -1009,6 +1009,13 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         env: t.host.env,
         instanceName: () => `${t.host.getConfig().id}:root`,
         models: false,
+        // History alone implicitly enables codemode. Keep that prompt unchanged unless the agent
+        // explicitly requested codemode or has other tools for scripts to call.
+        scriptReference: (input) => {
+          const explicit = t.host.getConfig().builtins.includes("codemode");
+          const otherTools = input.agent.callable.some(tool => !HISTORY_TOOL_NAMES.some(name => name === tool.name));
+          return explicit || otherTools ? DECIDE_DOC : undefined;
+        },
         globals: [
           ...buildCodemodeFsGlobals(t),
           buildCodemodeExtraction(t),
@@ -1033,13 +1040,6 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         ],
       }),
     );
-  }
-  if (!snap.extension("camelrun-decisions")) {
-    t.registry.install(defineExtension({
-      name: "camelrun-decisions",
-      sections: [section("decisions", (input) =>
-        input.agent.tools.some((tool) => tool.name === "codemode") ? DECIDE_DOC : undefined)],
-    }));
   }
   if (!snap.extension("camelrun-codemode-attachments")) {
     t.registry.install(

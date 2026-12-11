@@ -74,6 +74,8 @@ export interface CamelRunCodemodeOptions {
   models?: boolean;
   /** Optional host globals exposed to scripts. */
   globals?: readonly CodemodeGlobal[];
+  /** Host globals documented inside the codemode section, after the callable tools. */
+  scriptReference?: (input: PromptInput) => string | undefined;
   /**
    * Barrier predicate deciding when an outstanding nested call allows the outer `codemode` tool
    * to park and tear down its sandbox (default: Class A `isClassAParkedCall`).
@@ -162,7 +164,9 @@ export function createCamelRunCodemodeExtension(
   return {
     ...extension,
     ...(tools ? { tools } : {}),
-    sections: extension.sections?.map((s) => (s.key === CODEMODE_TOOL_NAME ? gateCodemodeSection(s, options.globals?.some(g => g.name === "camelrun.extract")) : s)),
+    sections: extension.sections?.map((s) => s.key === CODEMODE_TOOL_NAME
+      ? gateCodemodeSection(s, options.globals?.some(g => g.name === "camelrun.extract"), options.scriptReference)
+      : s),
   };
 }
 
@@ -546,7 +550,11 @@ async function executeParkableCodemode(
  * Gated: the section renders only when the request offers the codemode tool, and then names only the namespaces with
  * at least one tool a script can call (deferred ones included: `searchTools()` finds those).
  */
-export function gateCodemodeSection<T extends PromptSection>(section: T, extraction = false): T {
+export function gateCodemodeSection<T extends PromptSection>(
+  section: T,
+  extraction = false,
+  scriptReference?: CamelRunCodemodeOptions["scriptReference"],
+): T {
   return {
     ...section,
     async render(input: PromptInput, context: Parameters<PromptSection["render"]>[1]) {
@@ -558,9 +566,10 @@ export function gateCodemodeSection<T extends PromptSection>(section: T, extract
           : ext,
       );
       const rendered = await section.render({ ...input, agent: { ...input.agent, extensions } }, context);
-      if (!extraction) return rendered;
+      const reference = scriptReference?.(input);
+      if (!extraction && !reference) return rendered;
       const hint = 'Clairic extracts typed values from text, images or PDFs (platform credits): await camelrun.extract({state, fields: {id: {type: "text"}}}). Use Clef/Jev for classification or scoring.';
-      return [rendered, hint].filter(Boolean).join("\n\n");
+      return [rendered, extraction && hint, reference].filter(Boolean).join("\n\n");
     },
   };
 }

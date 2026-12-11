@@ -498,6 +498,14 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.deepEqual(toolNamesOf(modelBodies.at(-1)!), []);
     assert.doesNotMatch(systemTextOf(modelBodies.at(-1)!), /<codemode>/);
 
+    const scripts = await putAgent("explicit-codemode", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"], history: { enabled: false },
+    });
+    assert.equal((await scripts.run("classify")).status, "completed");
+    const scriptPrompt = systemTextOf(modelBodies.at(-1)!);
+    assert.match(scriptPrompt, /<codemode>[\s\S]*camelrun\.decide[\s\S]*Default cloudflare\/clef-2[\s\S]*<\/codemode>/);
+    assert.doesNotMatch(scriptPrompt, /<decisions>/);
+
     // Agent with builtin suites, all 4 custom tool shapes, and MCP server:
     // model sees ONLY DIRECT_MODEL_TOOL_NAMES + parking custom tools (no grep_files/list_files/spawn_agent/send_message/sync_crm/web_fetch/history_*/MCP/tool_search).
     const full = await putAgent("policy-check", {
