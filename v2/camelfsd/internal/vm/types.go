@@ -12,7 +12,6 @@ type StartSpec struct {
 	MemoryMiB int                              `json:"memoryMiB"`
 	Env       map[string]string                `json:"env,omitempty"`
 	Files     map[string]repo.MaterializedFile `json:"files,omitempty"`
-	Tree      []repo.TreeEntry                 `json:"tree,omitempty"`
 }
 
 // DriverCheckpoint carries either an O(delta) upperdir patch (Firecracker FUSE+overlayfs)

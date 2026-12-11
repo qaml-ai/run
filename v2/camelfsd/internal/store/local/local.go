@@ -17,7 +17,6 @@ import (
 )
 
 type LocalStore struct {
-	dataDir string
 	objDir  string
 	db      *sql.DB
 	writeMu sync.Mutex
@@ -41,9 +40,8 @@ func Open(dataDir string) (*LocalStore, error) {
 	db.SetMaxIdleConns(4)
 
 	s := &LocalStore{
-		dataDir: dataDir,
-		objDir:  objDir,
-		db:      db,
+		objDir: objDir,
+		db:     db,
 	}
 	if err := s.initSchema(); err != nil {
 		_ = db.Close()
@@ -185,20 +183,6 @@ func (s *LocalStore) GetObject(_ context.Context, hash string) (store.ObjectKind
 		return "", nil, apperr.Internal("unpack object", err)
 	}
 	return kind, data, nil
-}
-
-func (s *LocalStore) HasObject(_ context.Context, hash string) (bool, error) {
-	if len(hash) < 4 {
-		return false, nil
-	}
-	_, err := os.Stat(s.objectPath(hash))
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	return false, apperr.Internal("stat object", err)
 }
 
 func (s *LocalStore) LinkObjects(ctx context.Context, lineage string, hashes []string) error {
@@ -692,7 +676,7 @@ func (s *LocalStore) GetRunningVMByRef(ctx context.Context, lineage, ref string)
 	return vm, nil
 }
 
-func (s *LocalStore) ListRunningVMs(ctx context.Context, _ bool) ([]*store.VMRecord, error) {
+func (s *LocalStore) ListRunningVMs(ctx context.Context) ([]*store.VMRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+vmColumns+` FROM vms WHERE state = 'running'`)
 	if err != nil {
 		return nil, apperr.Internal("list running vms", err)

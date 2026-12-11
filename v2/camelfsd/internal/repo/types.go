@@ -8,7 +8,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/apperr"
-	"github.com/qaml-ai/camelrun-next/camelfsd/internal/store"
 )
 
 const (
@@ -275,5 +274,3 @@ func IsBinary(data []byte) bool {
 	}
 	return !utf8.Valid(data)
 }
-
-var _ = store.KindBlob

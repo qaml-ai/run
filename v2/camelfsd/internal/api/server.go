@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -114,7 +115,7 @@ func decodeJSONBody(r *http.Request, dst any, allowEmpty bool) error {
 	if err != nil {
 		return apperr.InvalidRequest("failed reading request body")
 	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
+	if len(bytes.TrimSpace(raw)) == 0 {
 		if allowEmpty {
 			return nil
 		}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 )
@@ -72,5 +73,30 @@ func TestBoundedOutputExactlyHeadNoMarker(t *testing.T) {
 	b.WriteString("678")
 	if got := b.String(); got != "12345678" || b.Truncated() {
 		t.Fatalf("head+partial tail must be verbatim: %q truncated=%v", got, b.Truncated())
+	}
+}
+
+func TestBoundedOutputWrapAroundPartialToFull(t *testing.T) {
+	b := newBoundedOutput(4, 6)
+	// Fill head (4) + 3 bytes of tail, then write 5 bytes (wraps tail partial -> full + 2 omitted), then write 5 more bytes.
+	b.WriteString("ABCDxyz")
+	b.WriteString("12345")
+	b.WriteString("67890")
+	got := b.String()
+	want := "ABCD\n[camelfs: output truncated, 7 bytes omitted]\n567890"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func BenchmarkBoundedOutputWrite(b *testing.B) {
+	chunk := bytes.Repeat([]byte("x"), execLineBufBytes)
+	b.SetBytes(int64(len(chunk) * 32))
+	b.ReportAllocs()
+	for b.Loop() {
+		bo := newBoundedOutput(execHeadBytes, execTailBytes)
+		for range 32 {
+			_, _ = bo.Write(chunk)
+		}
 	}
 }

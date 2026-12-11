@@ -15,12 +15,9 @@ import (
 type ObjectKind string
 
 const (
-	KindBlob        ObjectKind = "blob"
-	KindTree        ObjectKind = "tree"
-	KindCommit      ObjectKind = "commit"
-	KindDiskMap     ObjectKind = "disk-map"
-	KindDiskChunk   ObjectKind = "disk-chunk"
-	KindExecReceipt ObjectKind = "exec-receipt"
+	KindBlob   ObjectKind = "blob"
+	KindTree   ObjectKind = "tree"
+	KindCommit ObjectKind = "commit"
 )
 
 type LineageRecord struct {
@@ -117,7 +114,6 @@ type CompleteExecParams struct {
 type ObjectStore interface {
 	PutObject(ctx context.Context, lineage string, kind ObjectKind, data []byte) (string, error)
 	GetObject(ctx context.Context, hash string) (ObjectKind, []byte, error)
-	HasObject(ctx context.Context, hash string) (bool, error)
 	LinkObjects(ctx context.Context, lineage string, hashes []string) error
 }
 
@@ -134,7 +130,7 @@ type RepoStore interface {
 
 type VMStore interface {
 	GetRunningVMByRef(ctx context.Context, lineage, ref string) (*VMRecord, error)
-	ListRunningVMs(ctx context.Context, consistent bool) ([]*VMRecord, error)
+	ListRunningVMs(ctx context.Context) ([]*VMRecord, error)
 	ListRunningVMsByLineage(ctx context.Context, lineage string) ([]*VMRecord, error)
 	CreateRunningVM(ctx context.Context, vm *VMRecord) error
 	GetVM(ctx context.Context, vmID string) (*VMRecord, error)
@@ -153,13 +149,16 @@ type Store interface {
 
 // HashObject computes the canonical Git-style SHA-256 content hash for (kind, data).
 func HashObject(kind ObjectKind, data []byte) string {
+	var hdr [48]byte
+	buf := append(hdr[:0], kind...)
+	buf = append(buf, ' ')
+	buf = strconv.AppendInt(buf, int64(len(data)), 10)
+	buf = append(buf, 0)
 	h := sha256.New()
-	h.Write([]byte(kind))
-	h.Write([]byte(" "))
-	h.Write([]byte(strconv.Itoa(len(data))))
-	h.Write([]byte{0})
+	h.Write(buf)
 	h.Write(data)
-	return hex.EncodeToString(h.Sum(nil))
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(sum[:0]))
 }
 
 // PackObject compresses "<kind>\x00<data>" with zlib.

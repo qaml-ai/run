@@ -1,8 +1,13 @@
 package repo_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -395,5 +400,101 @@ func TestRestoreExpectedCommitCAS(t *testing.T) {
 	nowV1, err := eng.Read(ctx, lin.Lineage, repo.ReadParams{At: "refs/heads/main", Path: "app.txt"})
 	if err != nil || nowV1.Content == nil || *nowV1.Content != "v1\n" {
 		t.Fatalf("expected v1 after matching CAS restore, got %+v (err=%v)", nowV1, err)
+	}
+}
+
+func TestGrepTextLinesEdgeCasesAndDirPrefix(t *testing.T) {
+	emptyRe := regexp.MustCompile("^$")
+	for _, tc := range []struct {
+		name string
+		data string
+		want []int
+	}{
+		{"empty", "", []int{1}},
+		{"single_nl", "\n", []int{1}},
+		{"trailing_two_nl", "a\n\n", []int{2}},
+		{"crlf_empty", "\r\n", []int{1}},
+	} {
+		var got []repo.GrepMatch
+		repo.GrepTextLines(emptyRe, tc.name, []byte(tc.data), 10, &got)
+		if len(got) != len(tc.want) || got[0].Line != tc.want[0] || got[0].Text != "" {
+			t.Fatalf("%s: got %+v, want lines %v", tc.name, got, tc.want)
+		}
+	}
+
+	dir := t.TempDir()
+	files := map[string]string{
+		"src/a.txt":        "needle here\n",
+		"src/nested/b.txt": "needle nested\n",
+		"src2/c.txt":       "needle sibling\n",
+		"other/d.txt":      "needle ignored\n",
+	}
+	for rel, body := range files {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dirOnlyMatches, err := repo.DirGrepFiles(dir, repo.GrepRequest{Pattern: "needle", PathPrefix: "src/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirOnlyMatches) != 2 || dirOnlyMatches[0].Path != "src/a.txt" || dirOnlyMatches[1].Path != "src/nested/b.txt" {
+		t.Fatalf("dirOnly src/ got %+v", dirOnlyMatches)
+	}
+
+	fileOrPrefixMatches, err := repo.DirGrepFiles(dir, repo.GrepRequest{Pattern: "needle", PathPrefix: "src"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fileOrPrefixMatches) != 3 || fileOrPrefixMatches[2].Path != "src2/c.txt" {
+		t.Fatalf("prefix src got %+v", fileOrPrefixMatches)
+	}
+}
+
+func BenchmarkGrepTextLinesNoMatch1MiB(b *testing.B) {
+	line := []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")
+	data := bytes.Repeat(line, (1<<20)/len(line))
+	re := regexp.MustCompile("UNMATCHABLE_NEEDLE")
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	var out []repo.GrepMatch
+	for b.Loop() {
+		out = out[:0]
+		repo.GrepTextLines(re, "big.log", data, 100, &out)
+	}
+}
+
+func BenchmarkDirGrepFilesScoped(b *testing.B) {
+	dir := b.TempDir()
+	for i := range 500 {
+		p := filepath.Join(dir, "node_modules", fmt.Sprintf("pkg%02d", i/25), fmt.Sprintf("file%03d.js", i))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("export const x = 1;\n"), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for i := range 5 {
+		p := filepath.Join(dir, "src", fmt.Sprintf("mod%d.ts", i))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("export const needle = true;\n"), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	req := repo.GrepRequest{Pattern: "needle", PathPrefix: "src/"}
+	b.ReportAllocs()
+	for b.Loop() {
+		m, err := repo.DirGrepFiles(dir, req)
+		if err != nil || len(m) != 5 {
+			b.Fatalf("DirGrepFiles: len=%d err=%v", len(m), err)
+		}
 	}
 }
