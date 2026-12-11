@@ -465,6 +465,7 @@ export class TenantDO extends DurableObject<Env> {
     if (result.status === "reset") await this.alarmJobs.rearm();
     return result;
   }
+  async claimWelcomeEmail(accountId: string) { return accountEmail.claimWelcomeEmail(tenant(this), accountId); }
   rotateConsoleSessionKey(tenantId: string, notBefore: number) { return accountSessions.rotateConsoleSessionKey(tenant(this), tenantId, notBefore); }
   finishAccountSessionsEnd(rotation: accountSessions.SessionRotation) { return accountSessions.finishAccountSessionsEnd(tenant(this), rotation); }
   async accountSessionsNotBefore(accountId: string) { return accountSessions.accountSessionsNotBefore(tenant(this), accountId); }

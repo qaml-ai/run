@@ -2596,6 +2596,23 @@
       "note": "memory captures the last 100 messages in the test isolate"
     },
     {
+      "name": "WELCOME_EMAIL_ENABLED",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "product email",
+      "default": "false",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#product-email",
+      "note": "true sends camelAI's hosted welcome email once per newly verified user; leave unset when self-hosting",
+      "production": {
+        "api": {
+          "source": "config"
+        }
+      }
+    },
+    {
       "name": "CHANNEL_EMAIL",
       "kind": "binding",
       "binding": "send_email",

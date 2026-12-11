@@ -593,7 +593,8 @@ export function ensureConsoleAccountTables(t: Tenant): void {
     ["removed_grant_cutoff", "INTEGER"], ["legacy_grant_cutoff", "INTEGER"]]);
   // The account-email verification flow owns writes to email_verified and email_verified_at.
   ensureColumns(t.ctx.storage.sql, "console_accounts", [["last_team_id", "TEXT"], ["first_tenant_id", "TEXT"],
-    ["pending_tenant_id", "TEXT"], ["pending_invite_id", "TEXT"], ["email_verified", "TEXT"], ["email_verified_at", "INTEGER"]]);
+    ["pending_tenant_id", "TEXT"], ["pending_invite_id", "TEXT"], ["email_verified", "TEXT"], ["email_verified_at", "INTEGER"],
+    ["welcome_email_at", "INTEGER DEFAULT 0"]]);
   ensureColumns(t.ctx.storage.sql, "ops_tenants", [["signup_source_json", "TEXT"]]);
   ensureAccountEmailTables(t.ctx.storage.sql);
   t.consoleAccountsSchemaReady = true;
@@ -1077,8 +1078,8 @@ export function saveConsoleAccountSync(t: Tenant, input: ConsoleAccountInput, pr
   const accountId = input.accountId || randomId("usr", 8);
   t.ctx.storage.sql.exec(
     `INSERT INTO console_accounts
-        (id, tenant_id, email, login, name, password_hash, password_salt, sealed_console_key, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)`,
+        (id, tenant_id, email, login, name, password_hash, password_salt, sealed_console_key, created_at, updated_at, welcome_email_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, NULL)`,
     accountId,
     input.tenantId,
     input.email ?? null,

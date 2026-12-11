@@ -233,7 +233,7 @@ export function changeAccountPassword(t: Tenant, input: NewPassword & { accountI
 }
 
 export function redeemAccountResetToken(t: Tenant, input: NewPassword & { hash: string }, now = Date.now()):
-  { status: InvalidStatus } | { status: "reset"; account: PasswordAccount; notBefore: number } {
+  { status: InvalidStatus } | { status: "reset"; account: PasswordAccount; notBefore: number; verifiedNow: boolean } {
   return transaction(t, () => {
     const token = readToken(t, "reset", input.hash);
     if (!token) return { status: "invalid" };
@@ -241,9 +241,26 @@ export function redeemAccountResetToken(t: Tenant, input: NewPassword & { hash: 
     const status = tokenStatus(row, now);
     if (status !== "valid") return { status };
     const sql = t.ctx.storage.sql;
+    const verifiedNow = !accountAddressVerified(t, account.id);
     markAccountEmailVerified(t, account.id, row.email_norm, now);
     sql.exec(`UPDATE account_email_tokens SET status = 'used', used_at = ? WHERE token_hash = ?
       OR (account_id = ? AND purpose = 'verify' AND status = 'live')`, now, input.hash, account.id);
-    return { status: "reset", ...writePasswordAndEndSessions(t, account, input, now) };
+    return { status: "reset", ...writePasswordAndEndSessions(t, account, input, now), verifiedNow };
+  });
+}
+
+export function claimWelcomeEmail(t: Tenant, accountId: string, now = Date.now()): { claimed: boolean; email: string | null } {
+  return transaction(t, () => {
+    if (!accountAddressVerified(t, accountId)) return { claimed: false, email: null };
+    const row = t.ctx.storage.sql.exec<{ email: string | null }>(
+      `UPDATE console_accounts
+          SET welcome_email_at = ?1
+        WHERE id = ?2 AND welcome_email_at IS NULL AND email IS NOT NULL
+        RETURNING email`,
+      Math.max(1, now),
+      accountId,
+    ).toArray()[0];
+    const email = row?.email?.trim() || null;
+    return email ? { claimed: true, email } : { claimed: false, email: null };
   });
 }

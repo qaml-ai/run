@@ -523,6 +523,7 @@ need no key.
 `EMAIL_FROM` defaults to `camelRun <no-reply@mail.camelai.com>`. In your own deployment, set it to an address on your
 onboarded domain and update the `EMAIL` binding's sender allowlist to match. If `TenantDO` runs in a separate Worker,
 give it the same `EMAIL` binding, sender allowlist and `EMAIL_FROM`. The directory object sends team invitations.
+`WELCOME_EMAIL_ENABLED=true` sends camelAI's hosted welcome email once per newly verified user; leave it unset (the default) when self-hosting.
 To test delivery from the API Worker, send
 `POST /ops/v2/admin/email/test` (the `/ops/v2` door) with `X-Admin-Key` and a JSON body containing `to`.
 

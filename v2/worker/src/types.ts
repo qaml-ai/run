@@ -132,6 +132,8 @@ export interface Env {
   EMAIL?: { send(message: unknown): Promise<{ messageId?: string }> };
   EMAIL_FROM?: string;
   EMAIL_OUTBOX?: string;
+  /** "true": send camelAI's hosted welcome email once per newly verified user. Unset/off by default for self-hosters. */
+  WELCOME_EMAIL_ENABLED?: string;
   /** Cloudflare Email Service `send_email` binding for email channel replies. */
   CHANNEL_EMAIL?: { send(message: unknown): Promise<{ messageId: string }> };
   /** Domains email channels receive on, comma separated; the first is where new addresses are made. */

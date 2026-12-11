@@ -17,6 +17,7 @@
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
     "EMAIL_FROM": "camelRun <no-reply@mail.camelai.com>",
+    "WELCOME_EMAIL_ENABLED": "true",
     "TEAMS_ENABLED": "true",
     // Durable tasks (agent deletion, the ops rollup) run on Cloudflare Workflows, the "workflows" bindings below
     // (worker/src/lib/durable-task.ts; docs/operations/self-host.md#durable-tasks).
