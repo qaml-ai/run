@@ -44,6 +44,7 @@ type Server struct {
 	Workflows    *workflow.Engine
 	Fleet        *fleet.Manager
 	StartedAt    time.Time
+	wsMu         sync.Mutex
 	wsWg         sync.WaitGroup
 	shuttingDown atomic.Bool
 }
@@ -143,7 +144,9 @@ func (s *Server) Shutdown() {
 	if s == nil {
 		return
 	}
+	s.wsMu.Lock()
 	s.shuttingDown.Store(true)
+	s.wsMu.Unlock()
 	if s.WSHub != nil {
 		s.WSHub.CloseAll()
 	}

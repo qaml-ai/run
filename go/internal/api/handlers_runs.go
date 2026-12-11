@@ -435,7 +435,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	s.wsMu.Lock()
+	if s.shuttingDown.Load() {
+		s.wsMu.Unlock()
+		_ = conn.CloseNow()
+		return
+	}
 	s.wsWg.Add(1)
+	s.wsMu.Unlock()
 	defer s.wsWg.Done()
 	defer conn.CloseNow()
 
@@ -449,6 +456,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			return nil
 		case <-ctx.Done():
 			return ctx.Err()
+		default:
+			return errors.New("WebSocket outbox full")
 		}
 	}
 
@@ -470,6 +479,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
+	// Shutdown may have taken its CloseAll snapshot before registration.
+	if s.shuttingDown.Load() {
+		return
+	}
 	ch, unsub := s.Broker.Subscribe(ag.ID)
 	defer unsub()
 
@@ -521,7 +534,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				"type":  "tools_registered",
 				"tools": msg.Tools,
 			})
-			_ = sendFrame(ack)
+			if err := sendFrame(ack); err != nil {
+				cancel()
+			}
 		case "tool_result":
 			if msg.CallID == "" {
 				continue
@@ -530,7 +545,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			if gErr != nil || wait.Kind != "ws_tool" {
 				continue
 			}
-			if s.WSHub != nil && !s.WSHub.SocketOwnsTool(ag.ID, sockID, wait.ToolName) {
+			if s.WSHub != nil && !s.WSHub.CanAnswer(ag.ID, sockID, wait.SocketID, wait.ToolName) {
 				continue
 			}
 			now := time.Now().UnixMilli()

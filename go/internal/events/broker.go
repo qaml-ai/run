@@ -186,8 +186,10 @@ func WriteSSE(w http.ResponseWriter, r *http.Request, st store.Store, broker *Br
 	var duringReplayEphemeral []model.AgentEventRecord
 	liveMode := false
 
+	// Bound the combined replay backlog by the subscriber capacity.
+	// Leave excess events on the broker channel for the live loop.
 	drainChanNonBlocking := func() {
-		for {
+		for len(duringReplay)+len(duringReplayEphemeral) < cap(ch) && ctx.Err() == nil {
 			select {
 			case ev := <-ch:
 				if opts.RunID != "" && (ev.RunID == nil || *ev.RunID != opts.RunID) {
@@ -311,10 +313,20 @@ func WriteSSE(w http.ResponseWriter, r *http.Request, st store.Store, broker *Br
 		if latest, err := st.GetRun(ctx, agentID, opts.RunID); err == nil {
 			if latest.Status != model.RunStatusRunning && latest.Status != model.RunStatusQueued {
 				// One final tail check for any missed terminal events in DB > cursor.
-				evs, _, _ := st.GetEvents(ctx, agentID, cursor, false, opts.RunID, 50)
-				for _, ev := range evs {
-					if _, err := writeEvent(ev); err != nil {
+				for ctx.Err() == nil {
+					prev := cursor
+					evs, head, err := st.GetEvents(ctx, agentID, cursor, false, opts.RunID, 50)
+					if err != nil {
 						return err
+					}
+					for _, ev := range evs {
+						terminal, err := writeEvent(ev)
+						if err != nil || terminal {
+							return err
+						}
+					}
+					if cursor == prev || cursor >= head {
+						break
 					}
 				}
 				return nil

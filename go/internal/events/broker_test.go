@@ -108,3 +108,38 @@ func TestSSEReplayLiveMergeDedupeAndTerminalClose(t *testing.T) {
 		t.Fatalf("FormatWSFrame invalid: %s err=%v", wsFrame, err)
 	}
 }
+
+type finishingStore struct {
+	store.Store
+	reads int
+}
+
+func (s *finishingStore) GetRun(context.Context, string, string) (*model.RunRecord, error) {
+	s.reads++
+	status := model.RunStatusRunning
+	if s.reads > 1 {
+		status = model.RunStatusCompleted
+	}
+	return &model.RunRecord{Status: status}, nil
+}
+func (s *finishingStore) GetEvents(_ context.Context, _ string, after int64, latest bool, _ string, limit int) ([]model.AgentEventRecord, int64, error) {
+	if latest {
+		return nil, 0, nil
+	}
+	var page []model.AgentEventRecord
+	for seq := after + 1; seq <= 101 && len(page) < limit; seq++ {
+		kind := "text_delta"
+		if seq == 101 {
+			kind = "run_completed"
+		}
+		page = append(page, model.AgentEventRecord{Seq: seq, Type: kind})
+	}
+	return page, 101, nil
+}
+func TestSSECompletionDuringReplayDrainsAllPages(t *testing.T) {
+	w := httptest.NewRecorder()
+	err := events.WriteSSE(w, httptest.NewRequest("GET", "/", nil), &finishingStore{}, events.NewBroker(), "a", events.SSEOptions{RunID: "r"})
+	if err != nil || strings.Count(w.Body.String(), "id: ") != 101 || !strings.Contains(w.Body.String(), "event: run_completed") {
+		t.Fatal(err, w.Body.Len())
+	}
+}

@@ -403,14 +403,21 @@ func TestWSToolParkDisconnectStrangerAndRestartHTTP(t *testing.T) {
 	})
 	callID1 := waitToolCall(ownerFrames)
 
+	// A second registration must not take over an already dispatched call.
+	other, _ := dialWS(srv1.URL, []string{"local_tool"})
 	// Stranger tries to answer callID1 -> ignored!
 	badRes, _ := json.Marshal(map[string]any{"type": "tool_result", "callId": callID1, "result": "hijack"})
 	_ = stranger.Write(context.Background(), websocket.MessageText, badRes)
+	if err := other.Write(context.Background(), websocket.MessageText, badRes); err != nil {
+		t.Fatal(err)
+	}
+	defer other.CloseNow()
 	time.Sleep(100 * time.Millisecond)
 	_, r1Check := httpJSON(t, http.MethodGet, srv1.URL+"/v2/agents/ws-ag/runs/"+run1["id"].(string), apiKey, nil, nil)
 	if r1Check["status"] == "completed" {
 		t.Fatal("stranger socket unexpectedly resolved parked WS tool call")
 	}
+	_ = other.CloseNow()
 
 	// Disconnect owner socket -> parked call fails immediately!
 	_ = owner.Close(websocket.StatusNormalClosure, "bye")
@@ -639,4 +646,36 @@ return { wr, rd, stdout: sh.stdout.trim() };
 	if dupTxtSt != 409 {
 		t.Fatalf("expected 409 duplicate_request on reused UUIDv4 key, got %d", dupTxtSt)
 	}
+}
+
+func TestWSShutdownDuringUpgrade(t *testing.T) {
+	srv, app, stop := setupM2Server(t, t.TempDir(), "")
+	defer stop()
+	_, tr := httpJSON(t, http.MethodPost, srv.URL+"/v2/admin/tenants", "adm_m2_secret", nil, map[string]any{"name": "Shutdown", "initialCreditsUsd": 1})
+	key := tr["apiKey"].(string)
+	_, ag := httpJSON(t, http.MethodPut, srv.URL+"/v2/agents/close-ws", key, nil, map[string]any{"model": "openrouter/openai/gpt-6-luna"})
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v2/agents/" + ag["id"].(string) + "/ws?token=" + key
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	first, _, err := websocket.Dial(ctx, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.CloseNow()
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			c, _, err := websocket.Dial(ctx, url, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			_, _, _ = c.Read(ctx)
+			if ctx.Err() != nil {
+				t.Error("socket survived shutdown")
+			}
+		})
+	}
+	app.Shutdown()
+	wg.Wait()
 }
