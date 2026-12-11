@@ -221,7 +221,7 @@ export class TenantAbuseControls {
     this.storage.sql.exec("UPDATE abuse_vms SET accounted_at = MAX(accounted_at, ?) WHERE id=?", now,id);
   }
 
-  status(now = Date.now()): AbuseStatus {
+  private coreState(now = Date.now()) {
     const profile = this.profile();
     const row = this.storage.sql.exec<StateRow>("SELECT identity,overrides,reason,suspended_at,eligibility,suspension_kind FROM abuse_state WHERE id=1").one();
     const identity = row.identity ? JSON.parse(row.identity) as AbuseIdentity : null;
@@ -246,12 +246,6 @@ export class TenantAbuseControls {
       this.storage.sql.exec("UPDATE abuse_state SET eligibility=? WHERE id=1",JSON.stringify(cached));
     }
     const exemption=!config.enabled?"disabled":cached.exemption??(now-profile.createdAt>=config.days*DAY_MS?"account_age":null);
-    if(exemption===null) {
-      this.expireStorageReservations(now);
-    }
-    const {day} = this.quotaDay(now);
-    const daily = this.storage.sql.exec<{ runs: number; vm_ms: number }>("SELECT runs,vm_ms FROM abuse_daily WHERE day=?", day).toArray()[0];
-    const bytes = this.storage.sql.exec<{bytes:number}>("SELECT bytes FROM abuse_storage_totals WHERE id=1").one().bytes;
     const suspended=row.reason !== null;
     const suspensionKind=!suspended?null:row.suspension_kind==="manual"?"manual" as const:"automatic" as const;
     const anomalyEligible=config.autoSuspend && cached.exemption === null;
@@ -260,15 +254,36 @@ export class TenantAbuseControls {
       eligible: exemption === null, exemption, suspended, suspensionKind,
       suspensionEnforced: isSuspensionEnforced({suspended,suspensionKind,anomalyEligible,autoSuspendMode:config.autoSuspendMode}),
       anomalyEligible,
-      reason: row.reason, suspendedAt: row.suspended_at,autoSuspendMode:config.autoSuspendMode,
-      usage: { day, runs: daily?.runs ?? 0, vmMinutes: (daily?.vm_ms ?? 0)/60_000, r2Bytes: bytes },
-      quotas: {...config.quotas,...overrides}, overrides,
+      reason: row.reason, suspendedAt: row.suspended_at, autoSuspendMode: config.autoSuspendMode,
+      quotas: {...config.quotas,...overrides}, overrides, config,
+    };
+  }
+
+  private dailyUsage(day: string): { runs: number; vmMs: number } {
+    const daily = this.storage.sql.exec<{ runs: number; vm_ms: number }>("SELECT runs,vm_ms FROM abuse_daily WHERE day=?", day).toArray()[0];
+    return { runs: daily?.runs ?? 0, vmMs: daily?.vm_ms ?? 0 };
+  }
+
+  private storageBytes(): number {
+    return this.storage.sql.exec<{bytes:number}>("SELECT bytes FROM abuse_storage_totals WHERE id=1").one().bytes;
+  }
+
+  status(now = Date.now()): AbuseStatus {
+    const { config: _config, ...core } = this.coreState(now);
+    if(core.eligible) {
+      this.expireStorageReservations(now);
+    }
+    const {day} = this.quotaDay(now);
+    const daily = this.dailyUsage(day);
+    return {
+      ...core,
+      usage: { day, runs: daily.runs, vmMinutes: daily.vmMs/60_000, r2Bytes: this.storageBytes() },
       recoveryRequiredVms:this.storage.sql.exec<{vmId:string;lineage:string;reason:string}>("SELECT r.vm_id vmId,v.lineage,r.reason FROM abuse_vm_recovery r JOIN abuse_vms v ON v.id=r.vm_id ORDER BY r.vm_id").toArray(),
       alerts: this.storage.sql.exec<{id:string;at:number;kind:string;reason:string;operator:string|null}>("SELECT * FROM abuse_events ORDER BY at DESC LIMIT 50").toArray().map(e=>({...e, ...(e.operator ? {operator:e.operator} : {operator:undefined})})),
     };
   }
 
-  assertAdmission(status=this.status()): void {
+  assertAdmission(status: Pick<AbuseStatus, "suspended" | "suspensionKind" | "anomalyEligible" | "autoSuspendMode" | "reason"> = this.coreState()): void {
     if (isSuspensionEnforced(status)) throw suspensionError(status);
   }
 
@@ -289,28 +304,32 @@ export class TenantAbuseControls {
 
   admitRun(id: string): void {
     this.storage.transactionSync(()=>{
-      const status=this.status(); this.assertAdmission(status);
+      const now=Date.now();
+      const status=this.coreState(now); this.assertAdmission(status);
       if(!status.eligible) return;
       if(this.storage.sql.exec("SELECT 1 FROM abuse_runs WHERE id=?",id).toArray().length) return;
-      if(status.eligible && status.usage.runs >= status.quotas.runsPerDay) throw new ApiError(429,"new_tenant_run_quota",`New-account daily run quota reached (${status.quotas.runsPerDay}). Purchase credits or contact support.`);
-      this.storage.sql.exec("DELETE FROM abuse_runs WHERE day<?",this.quotaDay(Date.now()-8*DAY_MS).day);
-      this.storage.sql.exec("INSERT INTO abuse_runs(id,day) VALUES(?,?)",id,status.usage.day);
-      this.storage.sql.exec("INSERT INTO abuse_daily(day,runs) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET runs=runs+1",status.usage.day);
+      const {day}=this.quotaDay(now);
+      if(this.dailyUsage(day).runs >= status.quotas.runsPerDay) throw new ApiError(429,"new_tenant_run_quota",`New-account daily run quota reached (${status.quotas.runsPerDay}). Purchase credits or contact support.`);
+      this.storage.sql.exec("DELETE FROM abuse_runs WHERE day<?",this.quotaDay(now-8*DAY_MS).day);
+      this.storage.sql.exec("INSERT INTO abuse_runs(id,day) VALUES(?,?)",id,day);
+      this.storage.sql.exec("INSERT INTO abuse_daily(day,runs) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET runs=runs+1",day);
     });
   }
 
   admitStorage(objects: Array<{key:string;bytes:number}>): void {
     this.storage.transactionSync(()=>{
-      const status=this.status(); this.assertAdmission(status);
+      const now=Date.now();
+      const status=this.coreState(now); this.assertAdmission(status);
       if(!status.eligible) return;
-      let total=status.usage.r2Bytes;
+      this.expireStorageReservations(now);
+      let total=this.storageBytes();
       const unique=new Map(objects.map(o=>[o.key,o.bytes]));
       for(const [key,bytes] of unique) {
         if(!Number.isSafeInteger(bytes)||bytes<0) throw new ApiError(400,"invalid_storage_size","Object size must be a non-negative integer");
         const old=this.storage.sql.exec<{bytes:number}>("SELECT MAX(bytes) bytes FROM (SELECT bytes FROM abuse_storage WHERE key=? UNION ALL SELECT bytes FROM abuse_storage_writes WHERE key=?)",key,key).one().bytes??0;
         total+=Math.max(bytes-old,0);
       }
-      if(status.eligible && total>status.quotas.r2Bytes) throw new ApiError(429,"new_tenant_storage_quota",`New-account storage quota reached (${status.quotas.r2Bytes} bytes). Purchase credits or contact support.`);
+      if(total>status.quotas.r2Bytes) throw new ApiError(429,"new_tenant_storage_quota",`New-account storage quota reached (${status.quotas.r2Bytes} bytes). Purchase credits or contact support.`);
       for(const [key,bytes] of unique) {
         this.storage.sql.exec("INSERT INTO abuse_storage(key,bytes) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET bytes=MAX(bytes,excluded.bytes)",key,bytes);
         this.advanceStorageRevision(key);
@@ -319,7 +338,7 @@ export class TenantAbuseControls {
   }
 
   preserveStorage(objects:Array<{key:string;bytes:number}>,inventory=false):void {
-    if(!inventory && !this.status().eligible) return;
+    if(!inventory && !this.coreState().eligible) return;
     // Final VM snapshots preserve already-running work even when access is suspended.
     for(const {key,bytes} of objects) {
       if(!Number.isSafeInteger(bytes)||bytes<0) throw new ApiError(400,"invalid_storage_size","Object size must be a non-negative integer");
@@ -330,15 +349,19 @@ export class TenantAbuseControls {
 
   beginStorageWrite(key:string,bytes:number):string {
     return this.storage.transactionSync(()=>{
-      const status=this.status();
+      const now=Date.now();
+      const status=this.coreState(now);
       if(!status.eligible) return "";
       if(!Number.isSafeInteger(bytes)||bytes<0) throw new ApiError(400,"invalid_storage_size","Object size must be a non-negative integer");
+      this.expireStorageReservations(now);
       const old=this.storage.sql.exec<{bytes:number}>("SELECT MAX(bytes) bytes FROM (SELECT bytes FROM abuse_storage WHERE key=? UNION ALL SELECT bytes FROM abuse_storage_writes WHERE key=?)",key,key).one().bytes??0;
       // An admitted immutable object may finish uploading after suspension.
-      if(bytes>old) this.assertAdmission(status);
-      if(status.eligible && bytes>old && status.usage.r2Bytes+Math.max(bytes-old,0)>status.quotas.r2Bytes) throw new ApiError(429,"new_tenant_storage_quota",`New-account storage quota reached (${status.quotas.r2Bytes} bytes). Purchase credits or contact support.`);
+      if(bytes>old) {
+        this.assertAdmission(status);
+        if(this.storageBytes()+Math.max(bytes-old,0)>status.quotas.r2Bytes) throw new ApiError(429,"new_tenant_storage_quota",`New-account storage quota reached (${status.quotas.r2Bytes} bytes). Purchase credits or contact support.`);
+      }
       const token=crypto.randomUUID();
-      this.storage.sql.exec("INSERT INTO abuse_storage_writes(token,key,bytes,expires_at) VALUES(?,?,?,?)",token,key,bytes,Date.now()+3_600_000);
+      this.storage.sql.exec("INSERT INTO abuse_storage_writes(token,key,bytes,expires_at) VALUES(?,?,?,?)",token,key,bytes,now+3_600_000);
       this.advanceStorageRevision(key);
       return token;
     });
@@ -346,7 +369,7 @@ export class TenantAbuseControls {
 
   beginStorageDelete(key:string):string {
     return this.storage.transactionSync(()=>{
-      if(!this.status().eligible) return "";
+      if(!this.coreState().eligible) return "";
       const token=crypto.randomUUID();
       this.storage.sql.exec("INSERT INTO abuse_storage_writes(token,key,bytes,expires_at) VALUES(?,?,0,?)",token,key,Date.now()+3_600_000);
       this.advanceStorageRevision(key);
@@ -439,7 +462,7 @@ export class TenantAbuseControls {
   admitVm(id: string, lineage: string): number | null {
     return this.storage.transactionSync(()=>{
       const now=Date.now();
-      const status=this.status(now); this.assertAdmission(status);
+      const status=this.coreState(now); this.assertAdmission(status);
       if(!status.eligible && !status.anomalyEligible) return null;
       const existing=this.storage.sql.exec<{reserved_until:number;accounted_at:number}>("SELECT reserved_until,accounted_at FROM abuse_vms WHERE id=?",id).toArray()[0];
       if(existing && existing.reserved_until>now) return existing.reserved_until;
@@ -447,9 +470,10 @@ export class TenantAbuseControls {
       // reserves no quota and cannot deny or stop work.
       let deadline=now+60_000;
       if(status.eligible) {
+        const vmMs=this.dailyUsage(this.quotaDay(now).day).vmMs;
         const reserved=this.storage.sql.exec<{ms:number}>("SELECT COALESCE(SUM(MAX(MAX(reserved_until,?)-accounted_at,0)),0) ms FROM abuse_vms WHERE id<>?",now,id).one().ms;
         const unconfirmed=existing?Math.max(0,now-existing.accounted_at):0;
-        const available=status.quotas.vmMinutesPerDay*60_000-status.usage.vmMinutes*60_000-reserved-unconfirmed;
+        const available=status.quotas.vmMinutesPerDay*60_000-vmMs-reserved-unconfirmed;
         if(available<=0) throw new ApiError(429,"new_tenant_vm_quota",`New-account daily VM quota reached or reserved (${status.quotas.vmMinutesPerDay} minutes). Purchase credits or contact support.`);
         deadline=now+Math.min(60_000,available);
       }
@@ -460,7 +484,7 @@ export class TenantAbuseControls {
 
   finishVm(id: string,account=true): void {
     this.storage.transactionSync(()=>{
-      const status=this.status();
+      const status=this.coreState();
       if(account && (status.eligible || status.anomalyEligible)) this.accountVmTime(Date.now(),id);
       this.storage.sql.exec("DELETE FROM abuse_vms WHERE id=?",id);
       this.storage.sql.exec("DELETE FROM abuse_vm_recovery WHERE vm_id=?",id);
@@ -480,11 +504,12 @@ export class TenantAbuseControls {
 
   sampleVm(id: string, egressBytes?: number, now=Date.now()): AbuseStatus {
     this.storage.transactionSync(()=>{
-      let status=this.status(now);
-      if(status.eligible || status.anomalyEligible) { this.accountVmTime(now,id); status=this.status(now); }
-      const config=abuseConfig(this.env);
-      if(!status.anomalyEligible || (status.suspended && config.autoSuspendMode === "enforce")) return;
-      if(status.usage.vmMinutes > status.quotas.vmMinutesPerDay*config.vmMultiplier) this.suspend(`VM usage exceeded ${config.vmMultiplier} times the daily quota`,now);
+      const state=this.coreState(now);
+      if(state.eligible || state.anomalyEligible) this.accountVmTime(now,id);
+      const { config } = state;
+      if(!state.anomalyEligible || (state.suspended && config.autoSuspendMode === "enforce")) return;
+      const vmMinutes=this.dailyUsage(this.quotaDay(now).day).vmMs/60_000;
+      if(vmMinutes > state.quotas.vmMinutesPerDay*config.vmMultiplier) this.suspend(`VM usage exceeded ${config.vmMultiplier} times the daily quota`,now,config);
       if(egressBytes===undefined || !Number.isSafeInteger(egressBytes)||egressBytes<0) return;
       const row=this.storage.sql.exec<{egress_bytes:number;egress_at:number;high_minutes:number}>("SELECT egress_bytes,egress_at,high_minutes FROM abuse_vms WHERE id=?",id).toArray()[0];
       if(!row) return;
@@ -499,15 +524,15 @@ export class TenantAbuseControls {
       this.storage.sql.exec("UPDATE abuse_vms SET egress_bytes=?,egress_at=? WHERE id=?",egressBytes,now,id);
       const recent=this.storage.sql.exec<{minute:number;bytes:number}>("SELECT minute,bytes FROM abuse_egress_minutes WHERE minute<=? ORDER BY minute DESC LIMIT ?",minute,Math.ceil(config.egressMinutes)).toArray();
       if(recent.length>=config.egressMinutes && recent.every((r,index)=>r.minute===minute-index && r.bytes>=config.egressBytesPerMinute)) {
-        this.suspend(`Tenant VM egress exceeded ${config.egressBytesPerMinute} bytes/minute for ${config.egressMinutes} consecutive minutes`,now);
+        this.suspend(`Tenant VM egress exceeded ${config.egressBytesPerMinute} bytes/minute for ${config.egressMinutes} consecutive minutes`,now,config);
       }
       this.storage.sql.exec("DELETE FROM abuse_egress_minutes WHERE minute<?",minute-60);
     });
     return this.status(now);
   }
 
-  private suspend(reason:string,now:number):void {
-    if(abuseConfig(this.env).autoSuspendMode==="log") {
+  private suspend(reason:string,now:number,config=abuseConfig(this.env)):void {
+    if(config.autoSuspendMode==="log") {
       const recent=this.storage.sql.exec("SELECT 1 FROM abuse_events WHERE kind='would_suspend' AND reason=? AND at>? LIMIT 1",reason,now-60_000).toArray().length;
       if(!recent) { this.event("would_suspend",reason,undefined,now); console.warn({event:"tenant_abuse_would_suspend",tenantId:this.profile().id,reason}); }
       return;
@@ -541,7 +566,7 @@ export class TenantAbuseControls {
     return this.status();
   }
   raiseQuota(input:Partial<AbuseQuotas>,operator?:string):AbuseStatus {
-    const current=this.status(); const overrides={...current.overrides};
+    const current=this.coreState(); const overrides={...current.overrides};
     for(const key of ["vmMinutesPerDay","r2Bytes","runsPerDay"] as const) if(input[key]!==undefined) {
       const n=input[key]!;
       if(!Number.isSafeInteger(n)||n<current.quotas[key]) throw new ApiError(400,"invalid_quota",`${key} must be an integer at least ${current.quotas[key]}`);
