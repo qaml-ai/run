@@ -1,0 +1,65 @@
+// Package sandbox defines a portable workspace and shell execution driver
+// supporting local directory fakes for tests/dev and Fly Sprites/Machines HTTP APIs.
+package sandbox
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"github.com/qaml-ai/run/go/internal/model"
+)
+
+// ExecRequest configures one command invocation inside an agent workspace.
+type ExecRequest struct {
+	AgentID        string
+	Command        string
+	Workdir        string
+	Env            map[string]string
+	TimeoutSeconds int
+	ExecID         string // optional idempotency key for replay-safe exec receipts
+}
+
+// ExecResult captures bounded command output and timing metrics.
+type ExecResult struct {
+	ExitCode   int    `json:"exitCode"`
+	Stdout     string `json:"stdout"`
+	Stderr     string `json:"stderr"`
+	DurationMs int64  `json:"durationMs"`
+	Truncated  bool   `json:"truncated,omitempty"`
+}
+
+// FileEntry describes a file or directory inside a sandbox workspace.
+type FileEntry struct {
+	Path  string `json:"path"`
+	IsDir bool   `json:"isDir"`
+	Size  int64  `json:"size"`
+}
+
+// Driver abstracts stateful per-agent sandboxes (Fake local workspace or Fly Sprites).
+type Driver interface {
+	EnsureWorkspace(ctx context.Context, ag *model.AgentConfig) error
+	Exec(ctx context.Context, ag *model.AgentConfig, req ExecRequest) (ExecResult, error)
+	ReadFile(ctx context.Context, ag *model.AgentConfig, relPath string) ([]byte, error)
+	WriteFile(ctx context.Context, ag *model.AgentConfig, relPath string, data []byte) error
+	ListDir(ctx context.Context, ag *model.AgentConfig, relPath string) ([]FileEntry, error)
+	Destroy(ctx context.Context, agentID string) error
+}
+
+// SafeJoin resolves rel inside root, rejecting path traversal or absolute escapes.
+func SafeJoin(root, rel string) (string, error) {
+	cleanedRoot := filepath.Clean(root)
+	cleanRel := filepath.ToSlash(strings.TrimSpace(rel))
+	if cleanRel == "" || cleanRel == "." {
+		return cleanedRoot, nil
+	}
+	if strings.HasPrefix(cleanRel, "/") {
+		return "", fmt.Errorf("invalid_path: absolute paths are not allowed (%q)", rel)
+	}
+	joined := filepath.Clean(filepath.Join(cleanedRoot, filepath.FromSlash(cleanRel)))
+	if joined != cleanedRoot && !strings.HasPrefix(joined, cleanedRoot+string(filepath.Separator)) {
+		return "", fmt.Errorf("invalid_path: path escapes workspace (%q)", rel)
+	}
+	return joined, nil
+}
