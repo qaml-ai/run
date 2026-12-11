@@ -275,7 +275,7 @@ func (s *Store) ParkRunForWaitFenced(ctx context.Context, lease model.AgentLease
 		// Early signal won before we finished parking: rollback ActiveParkID and KEEP our active slot!
 		_ = s.CompleteJob(ctx, parkJobID(p.WaitID), p.Now)
 		_ = s.ClearRunParkFenced(ctx, lease, p.RunID)
-		_ = s.flushEventsIfNeeded(ctx, lease.AgentID)
+		_ = s.flushEventsIfNeeded(ctx, lease.AgentID, &lease)
 		return already, nil, nil
 	}
 
@@ -293,7 +293,7 @@ func (s *Store) ParkRunForWaitFenced(ctx context.Context, lease model.AgentLease
 		}
 		_ = s.releaseSlotWithToken(ctx, p.RunID, oldSlotToken)
 	}
-	_ = s.flushEventsIfNeeded(ctx, lease.AgentID)
+	_ = s.flushEventsIfNeeded(ctx, lease.AgentID, &lease)
 
 	if ev.Seq == 0 {
 		return nil, nil, nil

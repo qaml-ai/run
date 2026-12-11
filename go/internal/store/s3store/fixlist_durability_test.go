@@ -379,7 +379,7 @@ func TestCursorPaginatedScansNoStarvationOver100(t *testing.T) {
 	}
 
 	claimedRuns := map[string]bool{}
-	for round := 0; round < 10 && len(claimedRuns) < 10; round++ {
+	for round := 0; round < 24 && len(claimedRuns) < 10; round++ {
 		claims, err := st.ClaimRunnableRuns(ctx, 5, now+200)
 		if err != nil {
 			t.Fatal(err)

@@ -44,12 +44,12 @@ func NewS3ObjectStore(endpoint, bucket, region, accessKey, secretKey string) *S3
 	}
 }
 
-func (s *S3ObjectStore) buildURL(key string, rawQuery string) (string, error) {
-	base, err := url.Parse(s.Endpoint)
+func buildS3URL(endpoint, bucket, key, rawQuery string) (string, error) {
+	base, err := url.Parse(endpoint)
 	if err != nil {
 		return "", err
 	}
-	prefix := strings.TrimRight(base.Path, "/") + "/" + s.Bucket
+	prefix := strings.TrimRight(base.Path, "/") + "/" + bucket
 	clean := strings.TrimPrefix(key, "/")
 	if clean == "" {
 		base.Path = prefix
@@ -62,6 +62,10 @@ func (s *S3ObjectStore) buildURL(key string, rawQuery string) (string, error) {
 	}
 	base.RawQuery = rawQuery
 	return base.String(), nil
+}
+
+func (s *S3ObjectStore) buildURL(key string, rawQuery string) (string, error) {
+	return buildS3URL(s.Endpoint, s.Bucket, key, rawQuery)
 }
 
 // awsQueryEscape encodes according to RFC 3986 for AWS SigV4 canonical query string (%20 for space, keep ~).
@@ -107,20 +111,7 @@ func canonicalQueryString(q url.Values) string {
 	return b.String()
 }
 
-func (s *S3ObjectStore) signAndDoOnce(ctx context.Context, method, key string, query url.Values, body []byte, headers map[string]string) (*http.Response, error) {
-	canonQuery := canonicalQueryString(query)
-	rawURL, err := s.buildURL(key, canonQuery)
-	if err != nil {
-		return nil, err
-	}
-	var bodyReader io.Reader
-	if body != nil {
-		bodyReader = bytes.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
-	if err != nil {
-		return nil, err
-	}
+func signAWSV4(req *http.Request, region, service, accessKey, secretKey, canonQuery string, body []byte, extraHeaders map[string]string) {
 	now := time.Now().UTC()
 	amzDate := now.Format("20060102T150405Z")
 	dateStamp := now.Format("20060102")
@@ -131,7 +122,7 @@ func (s *S3ObjectStore) signAndDoOnce(ctx context.Context, method, key string, q
 	req.Header.Set("Host", req.URL.Host)
 	req.Header.Set("X-Amz-Date", amzDate)
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
-	for k, v := range headers {
+	for k, v := range extraHeaders {
 		if v != "" {
 			req.Header.Set(k, v)
 		}
@@ -155,9 +146,13 @@ func (s *S3ObjectStore) signAndDoOnce(ctx context.Context, method, key string, q
 	}
 	signedHeaders := strings.Join(signedHeaderKeys, ";")
 
+	escapedPath := req.URL.EscapedPath()
+	if escapedPath == "" {
+		escapedPath = "/"
+	}
 	canonicalReq := strings.Join([]string{
-		method,
-		req.URL.EscapedPath(),
+		req.Method,
+		escapedPath,
 		canonQuery,
 		ch.String(),
 		signedHeaders,
@@ -165,19 +160,35 @@ func (s *S3ObjectStore) signAndDoOnce(ctx context.Context, method, key string, q
 	}, "\n")
 
 	crSum := sha256.Sum256([]byte(canonicalReq))
-	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, s.Region)
+	scope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, region, service)
 	stringToSign := fmt.Sprintf("AWS4-HMAC-SHA256\n%s\n%s\n%s", amzDate, scope, hex.EncodeToString(crSum[:]))
 
-	kDate := hmacSHA256([]byte("AWS4"+s.SecretKey), dateStamp)
-	kRegion := hmacSHA256(kDate, s.Region)
-	kService := hmacSHA256(kRegion, "s3")
+	kDate := hmacSHA256([]byte("AWS4"+secretKey), dateStamp)
+	kRegion := hmacSHA256(kDate, region)
+	kService := hmacSHA256(kRegion, service)
 	kSigning := hmacSHA256(kService, "aws4_request")
 	sig := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
 
 	authz := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-		s.AccessKey, scope, signedHeaders, sig)
+		accessKey, scope, signedHeaders, sig)
 	req.Header.Set("Authorization", authz)
+}
 
+func (s *S3ObjectStore) signAndDoOnce(ctx context.Context, method, key string, query url.Values, body []byte, headers map[string]string) (*http.Response, error) {
+	canonQuery := canonicalQueryString(query)
+	rawURL, err := s.buildURL(key, canonQuery)
+	if err != nil {
+		return nil, err
+	}
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	signAWSV4(req, s.Region, "s3", s.AccessKey, s.SecretKey, canonQuery, body, headers)
 	return s.Client.Do(req)
 }
 

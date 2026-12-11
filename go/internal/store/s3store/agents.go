@@ -538,7 +538,7 @@ func (s *Store) loadAllAgentEntries(ctx context.Context, h *agentHead) ([]model.
 		visited := map[string]bool{}
 		for archKey != "" && !visited[archKey] {
 			visited[archKey] = true
-			m, _, err := getJSON[journalManifestDoc](ctx, s.blobs, archKey)
+			m, _, err := readJSONWithFleet[journalManifestDoc](ctx, s.blobs, s.fleet, archKey)
 			if err != nil {
 				return nil, fmt.Errorf("load journal archive %s: %w", archKey, err)
 			}
@@ -553,7 +553,7 @@ func (s *Store) loadAllAgentEntries(ctx context.Context, h *agentHead) ([]model.
 
 	out := make([]model.AgentEntry, 0, h.EntrySeq)
 	for _, seg := range allRefs {
-		entries, _, err := getJSON[[]model.AgentEntry](ctx, s.blobs, seg.Key)
+		entries, _, err := readJSONWithFleet[[]model.AgentEntry](ctx, s.blobs, s.fleet, seg.Key)
 		if err != nil {
 			return nil, fmt.Errorf("load journal segment %s: %w", seg.Key, err)
 		}
@@ -568,7 +568,7 @@ func (s *Store) GetHistory(ctx context.Context, agentID string, opts store.Histo
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	h, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID))
+	h, _, err := s.readAgentHead(ctx, agentID)
 	if errors.Is(err, store.ErrObjectNotFound) {
 		return &store.HistoryPage{Messages: []model.StoredMessage{}, NextAfter: opts.After}, nil
 	}

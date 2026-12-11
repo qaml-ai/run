@@ -13,15 +13,41 @@ import (
 // Config holds the runtime configuration for camelrund.
 type Config struct {
 	ListenAddr         string
-	StoreBackend       string // "mem", "fs", or "s3"
+	StoreBackend       string // "mem", "fs", "s3", "s3-express", "tiered", "azure"
 	StoreFSRoot        string
-	BlobBackend        string // "mem", "fs", or "s3" (shares S3 credentials if s3)
+	BlobBackend        string // "mem", "fs", "s3", "s3-express", "tiered", "azure"
 	BlobFSRoot         string
 	S3Endpoint         string
 	S3Bucket           string
 	S3Region           string
 	S3AccessKey        string
 	S3SecretKey        string
+	S3ExpressEndpoint  string
+	S3ExpressBucket    string
+	S3ExpressRegion    string
+	S3ExpressAZID      string
+	S3ExpressAccessKey string
+	S3ExpressSecretKey string
+	S3ExpressSessionMode string
+	TieredPromoteMode     string // "async" (default) | "sync"
+	TieredPromoteInterval time.Duration
+	TieredBillingSync     bool
+	AzureBlobEndpoint   string
+	AzureBlobAccount    string
+	AzureBlobKey        string
+	AzureBlobContainer  string
+	AzureBlobRedundancy string // "zrs" (default) | "lrs"
+	AzureBlobUseLeases  bool
+	DurabilityMode         string // "bucket" (default per relaxed SLA) | "fleet"
+	FleetSecret            string
+	PeerAdvertiseURL       string
+	FleetZone              string
+	FleetDataDir           string
+	FleetReplicationFactor int
+	FleetNodeTTL           time.Duration
+	FleetHeartbeatInterval time.Duration
+	FleetClockSkew         time.Duration
+	OwnerRoutingEnabled    bool
 	JournalBatchEvents int
 	JournalBatchMs     int
 	AdminSecret        string
@@ -66,6 +92,26 @@ func LoadFromEnv() Config {
 	blobBackend := strings.ToLower(envStr("CAMELRUN_BLOB_BACKEND", storeBackend))
 	openRouterBase := envStr("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
 	openRouterBaseTrim := strings.TrimRight(openRouterBase, "/")
+	s3Region := envStr("CAMELRUN_S3_REGION", "auto")
+	s3AccessKey := os.Getenv("CAMELRUN_S3_ACCESS_KEY")
+	s3SecretKey := os.Getenv("CAMELRUN_S3_SECRET_KEY")
+	expressAccessKey := envStr("CAMELRUN_S3_EXPRESS_ACCESS_KEY", s3AccessKey)
+	expressSecretKey := envStr("CAMELRUN_S3_EXPRESS_SECRET_KEY", s3SecretKey)
+	fleetSecret := os.Getenv("CAMELRUN_FLEET_SECRET")
+	peerAdvertiseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("CAMELRUN_PEER_ADVERTISE_URL")), "/")
+	ownerRouting := peerAdvertiseURL != "" && fleetSecret != ""
+	if v := strings.TrimSpace(os.Getenv("CAMELRUN_OWNER_ROUTING")); v != "" {
+		ownerRouting = envBool("CAMELRUN_OWNER_ROUTING", ownerRouting)
+	}
+	durability := strings.ToLower(envStr("CAMELRUN_DURABILITY", envStr("DURABILITY", "bucket")))
+	fleetRep := 1
+	if v := strings.TrimSpace(os.Getenv("CAMELRUN_FLEET_REPLICATION_FACTOR")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			fleetRep = n
+		} else {
+			fleetRep = -1
+		}
+	}
 
 	return Config{
 		ListenAddr:                   envStr("CAMELRUN_LISTEN_ADDR", ":8080"),
@@ -75,9 +121,35 @@ func LoadFromEnv() Config {
 		BlobFSRoot:                   envStr("CAMELRUN_BLOB_FS_ROOT", "./camelrun-blobs"),
 		S3Endpoint:                   os.Getenv("CAMELRUN_S3_ENDPOINT"),
 		S3Bucket:                     os.Getenv("CAMELRUN_S3_BUCKET"),
-		S3Region:                     envStr("CAMELRUN_S3_REGION", "auto"),
-		S3AccessKey:                  os.Getenv("CAMELRUN_S3_ACCESS_KEY"),
-		S3SecretKey:                  os.Getenv("CAMELRUN_S3_SECRET_KEY"),
+		S3Region:                     s3Region,
+		S3AccessKey:                  s3AccessKey,
+		S3SecretKey:                  s3SecretKey,
+		S3ExpressEndpoint:            os.Getenv("CAMELRUN_S3_EXPRESS_ENDPOINT"),
+		S3ExpressBucket:              os.Getenv("CAMELRUN_S3_EXPRESS_BUCKET"),
+		S3ExpressRegion:              envStr("CAMELRUN_S3_EXPRESS_REGION", s3Region),
+		S3ExpressAZID:                os.Getenv("CAMELRUN_S3_EXPRESS_AZ_ID"),
+		S3ExpressAccessKey:           expressAccessKey,
+		S3ExpressSecretKey:           expressSecretKey,
+		S3ExpressSessionMode:         envStr("CAMELRUN_S3_EXPRESS_SESSION_MODE", "ReadWrite"),
+		TieredPromoteMode:            strings.ToLower(envStr("CAMELRUN_TIERED_PROMOTE_MODE", "async")),
+		TieredPromoteInterval:        envDuration("CAMELRUN_TIERED_PROMOTE_INTERVAL", 500*time.Millisecond),
+		TieredBillingSync:            envBool("CAMELRUN_TIERED_BILLING_SYNC", true),
+		AzureBlobEndpoint:            os.Getenv("CAMELRUN_AZURE_BLOB_ENDPOINT"),
+		AzureBlobAccount:             os.Getenv("CAMELRUN_AZURE_BLOB_ACCOUNT"),
+		AzureBlobKey:                 os.Getenv("CAMELRUN_AZURE_BLOB_KEY"),
+		AzureBlobContainer:           os.Getenv("CAMELRUN_AZURE_BLOB_CONTAINER"),
+		AzureBlobRedundancy:          strings.ToLower(envStr("CAMELRUN_AZURE_BLOB_REDUNDANCY", "zrs")),
+		AzureBlobUseLeases:           envBool("CAMELRUN_AZURE_BLOB_USE_LEASES", false),
+		DurabilityMode:               durability,
+		FleetSecret:                  fleetSecret,
+		PeerAdvertiseURL:             peerAdvertiseURL,
+		FleetZone:                    os.Getenv("CAMELRUN_FLEET_ZONE"),
+		FleetDataDir:                 envStr("CAMELRUN_FLEET_DATA_DIR", "./camelrun-fleet-wal"),
+		FleetReplicationFactor:       fleetRep,
+		FleetNodeTTL:                 envDuration("CAMELRUN_FLEET_NODE_TTL", 10*time.Second),
+		FleetHeartbeatInterval:       envDuration("CAMELRUN_FLEET_HEARTBEAT_INTERVAL", 2*time.Second),
+		FleetClockSkew:               envDuration("CAMELRUN_FLEET_CLOCK_SKEW", 30*time.Second),
+		OwnerRoutingEnabled:          ownerRouting,
 		JournalBatchEvents:           envInt("CAMELRUN_JOURNAL_BATCH_EVENTS", 32),
 		JournalBatchMs:               envInt("CAMELRUN_JOURNAL_BATCH_MS", 250),
 		AdminSecret:                  os.Getenv("ADMIN_SECRET"),
@@ -116,17 +188,44 @@ func LoadFromEnv() Config {
 	}
 }
 
-// Validate checks backend and driver configuration values without falling back silently.
+// Validate checks backend, durability, and driver configuration values without falling back silently.
 func (c Config) Validate() error {
 	switch strings.ToLower(strings.TrimSpace(c.StoreBackend)) {
-	case "", "mem", "fs", "s3":
+	case "", "mem", "fs", "s3", "s3-express", "tiered", "azure":
 	default:
-		return fmt.Errorf("unknown store backend %q (supported: mem, fs, s3)", c.StoreBackend)
+		return fmt.Errorf("unknown store backend %q (supported: mem, fs, s3, s3-express, tiered, azure)", c.StoreBackend)
 	}
 	switch strings.ToLower(strings.TrimSpace(c.BlobBackend)) {
-	case "", "mem", "fs", "s3":
+	case "", "mem", "fs", "s3", "s3-express", "tiered", "azure":
 	default:
-		return fmt.Errorf("unknown blob backend %q (supported: mem, fs, s3)", c.BlobBackend)
+		return fmt.Errorf("unknown blob backend %q (supported: mem, fs, s3, s3-express, tiered, azure)", c.BlobBackend)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.TieredPromoteMode)) {
+	case "", "async", "sync":
+	default:
+		return fmt.Errorf("unknown tiered promote mode %q (supported: async, sync)", c.TieredPromoteMode)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.AzureBlobRedundancy)) {
+	case "", "zrs", "lrs":
+	default:
+		return fmt.Errorf("unknown azure blob redundancy %q (supported: zrs, lrs)", c.AzureBlobRedundancy)
+	}
+	dur := strings.ToLower(strings.TrimSpace(c.DurabilityMode))
+	switch dur {
+	case "", "bucket", "fleet":
+	default:
+		return fmt.Errorf("unknown durability mode %q (supported: bucket, fleet)", c.DurabilityMode)
+	}
+	if dur == "fleet" {
+		if strings.TrimSpace(c.FleetSecret) == "" {
+			return fmt.Errorf("CAMELRUN_FLEET_SECRET is required when durability mode is fleet")
+		}
+		if c.FleetReplicationFactor < 1 || c.FleetReplicationFactor > 2 {
+			return fmt.Errorf("CAMELRUN_FLEET_REPLICATION_FACTOR must be 1 or 2, got %d", c.FleetReplicationFactor)
+		}
+	}
+	if c.OwnerRoutingEnabled && strings.TrimSpace(c.PeerAdvertiseURL) != "" && strings.TrimSpace(c.FleetSecret) == "" {
+		return fmt.Errorf("CAMELRUN_FLEET_SECRET is required when owner routing is enabled")
 	}
 	switch strings.ToLower(strings.TrimSpace(c.SandboxDriver)) {
 	case "", "sprites", "fake":

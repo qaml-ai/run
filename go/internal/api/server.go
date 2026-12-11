@@ -18,6 +18,7 @@ import (
 	"github.com/qaml-ai/run/go/internal/crypto"
 	"github.com/qaml-ai/run/go/internal/engine"
 	"github.com/qaml-ai/run/go/internal/events"
+	"github.com/qaml-ai/run/go/internal/fleet"
 	"github.com/qaml-ai/run/go/internal/llm"
 	"github.com/qaml-ai/run/go/internal/mcpclient"
 	"github.com/qaml-ai/run/go/internal/sandbox"
@@ -41,6 +42,7 @@ type Server struct {
 	MCP          *mcpclient.Client
 	Sandbox      sandbox.Driver
 	Workflows    *workflow.Engine
+	Fleet        *fleet.Manager
 	StartedAt    time.Time
 	wsWg         sync.WaitGroup
 	shuttingDown atomic.Bool
@@ -267,7 +269,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v2/workflows/{handle}", s.handleGetWorkflowByHandle)
 	mux.HandleFunc("POST /v2/workflows/{handle}/cancel", s.handleCancelWorkflowByHandle)
 
-	return s.withCORS(mux)
+	// Internal peer-to-peer fleet endpoints (HMAC-authenticated)
+	mux.HandleFunc("POST /internal/fleet/replicate", s.handleFleetReplicate)
+	mux.HandleFunc("GET /internal/fleet/wal", s.handleFleetGetWAL)
+	mux.HandleFunc("POST /internal/fleet/ack-uploaded", s.handleFleetAckUploaded)
+
+	return s.withCORS(s.withPeerHopGuard(mux))
 }
 
 func (s *Server) withCORS(next http.Handler) http.Handler {

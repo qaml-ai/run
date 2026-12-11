@@ -93,6 +93,7 @@ type SSEOptions struct {
 	Follow            bool
 	HeartbeatInterval time.Duration
 	MaxDuration       time.Duration
+	SkipHeaders       bool
 }
 
 // FormatWSFrame serializes ev in the v2 WebSocket event frame shape.
@@ -146,17 +147,21 @@ func WriteSSE(w http.ResponseWriter, r *http.Request, st store.Store, broker *Br
 	ch, unsub := broker.Subscribe(agentID)
 	defer unsub()
 
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
+	if !opts.SkipHeaders {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+	}
 
 	fl, _ := w.(http.Flusher)
-	if _, err := w.Write([]byte(": connected\n\nretry: 100\n\n")); err != nil {
-		return err
-	}
-	if fl != nil {
-		fl.Flush()
+	if !opts.SkipHeaders {
+		if _, err := w.Write([]byte(": connected\n\nretry: 100\n\n")); err != nil {
+			return err
+		}
+		if fl != nil {
+			fl.Flush()
+		}
 	}
 
 	var runRec *model.RunRecord
@@ -319,6 +324,8 @@ func WriteSSE(w http.ResponseWriter, r *http.Request, st store.Store, broker *Br
 
 	ticker := time.NewTicker(hbInterval)
 	defer ticker.Stop()
+	s3Poll := time.NewTicker(150 * time.Millisecond)
+	defer s3Poll.Stop()
 
 	for {
 		select {
@@ -331,6 +338,15 @@ func WriteSSE(w http.ResponseWriter, r *http.Request, st store.Store, broker *Br
 			term, err := writeEvent(ev)
 			if err != nil || term {
 				return err
+			}
+		case <-s3Poll.C:
+			if evs, _, gErr := st.GetEvents(ctx, agentID, cursor, false, opts.RunID, 50); gErr == nil {
+				for _, ev := range evs {
+					term, err := writeEvent(ev)
+					if err != nil || term {
+						return err
+					}
+				}
 			}
 		case <-ticker.C:
 			if _, err := w.Write([]byte(": heartbeat\n\n")); err != nil {

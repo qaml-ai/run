@@ -16,6 +16,7 @@ import (
 	"github.com/qaml-ai/run/go/internal/auth"
 	"github.com/qaml-ai/run/go/internal/crypto"
 	"github.com/qaml-ai/run/go/internal/events"
+	"github.com/qaml-ai/run/go/internal/fleet"
 	"github.com/qaml-ai/run/go/internal/llm"
 	"github.com/qaml-ai/run/go/internal/model"
 	"github.com/qaml-ai/run/go/internal/store"
@@ -25,6 +26,9 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 	_, ag, err := s.resolveAgent(r, "run")
 	if err != nil {
 		apierr.WriteJSON(w, err)
+		return
+	}
+	if s.forwardToOwnerIfRemote(w, r, ag.ID) {
 		return
 	}
 	if ag.Deleting {
@@ -214,6 +218,9 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteJSON(w, err)
 		return
 	}
+	if s.forwardToOwnerIfRemote(w, r, ag.ID) {
+		return
+	}
 	limit := 64
 	if l := r.URL.Query().Get("limit"); l != "" {
 		if n, err := strconv.Atoi(l); err == nil {
@@ -237,6 +244,9 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteJSON(w, err)
 		return
 	}
+	if s.forwardToOwnerIfRemote(w, r, ag.ID) {
+		return
+	}
 	key := r.PathValue("runId")
 	var rec *model.RunRecord
 	if r.URL.Query().Get("by") == "idempotency-key" {
@@ -257,6 +267,9 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteJSON(w, err)
 		return
 	}
+	if s.forwardToOwnerIfRemote(w, r, ag.ID) {
+		return
+	}
 	runID := r.PathValue("runId")
 	now := time.Now().UnixMilli()
 	rec, err := s.Store.CancelRun(r.Context(), ag.ID, runID, now)
@@ -275,6 +288,9 @@ func (s *Server) handleAbortRuns(w http.ResponseWriter, r *http.Request) {
 	_, ag, err := s.resolveAgent(r, "cancel")
 	if err != nil {
 		apierr.WriteJSON(w, err)
+		return
+	}
+	if s.forwardToOwnerIfRemote(w, r, ag.ID) {
 		return
 	}
 	var body struct {
@@ -323,15 +339,36 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	isSSE := q.Get("format") == "sse" || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 	if isSSE {
 		follow := q.Get("follow") == "true" || runID != ""
-		if q.Get("after") == "latest" {
+		headersSent := false
+		if r.Header.Get(fleet.HeaderPeerHop) != "" {
+			if s.Fleet != nil && s.Fleet.Nodes != nil {
+				if _, _, _, remote := s.Fleet.Nodes.ResolveAgentOwner(r.Context(), ag.ID); remote {
+					w.Header().Set(fleet.HeaderOwnerStale, "1")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+			}
+		} else if s.Fleet != nil && s.Fleet.Router != nil && s.Fleet.Router.Enabled() {
+			handled, sent, lastSeq := s.Fleet.Router.TryProxySSE(w, r, ag.ID, after)
+			if handled {
+				return
+			}
+			headersSent = sent
+			after = lastSeq
+		}
+		if q.Get("after") == "latest" && !headersSent {
 			_, head, _ := s.Store.GetEvents(r.Context(), ag.ID, 0, true, runID, 0)
 			after = head
 		}
 		_ = events.WriteSSE(w, r, s.Store, s.Broker, ag.ID, events.SSEOptions{
-			After:  after,
-			RunID:  runID,
-			Follow: follow,
+			After:       after,
+			RunID:       runID,
+			Follow:      follow,
+			SkipHeaders: headersSent,
 		})
+		return
+	}
+	if s.forwardToOwnerIfRemote(w, r, ag.ID) {
 		return
 	}
 
@@ -540,6 +577,9 @@ func (s *Server) handleRespondInput(w http.ResponseWriter, r *http.Request) {
 	_, ag, err := s.resolveAgent(r, "input")
 	if err != nil {
 		apierr.WriteJSON(w, err)
+		return
+	}
+	if s.forwardToOwnerIfRemote(w, r, ag.ID) {
 		return
 	}
 	inputID := strings.TrimSpace(r.PathValue("inputId"))

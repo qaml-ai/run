@@ -26,17 +26,19 @@ import (
 // so independent worker pods can claim disjoint key ranges instead of contending on one prefix.
 const QueueShardCount = 16
 
-// Options tunes s3store journal segment batching and compaction thresholds.
+// Options tunes s3store journal segment batching, compaction thresholds, and optional fleet replication.
 type Options struct {
 	JournalBatchEvents int
 	JournalBatchMs     int
+	Fleet              FleetHooks
 }
 
-// Store implements store.Store on any S3-compatible ObjectStore (S3, R2, MinIO, FS, Mem).
+// Store implements store.Store on any S3-compatible ObjectStore (S3, R2, MinIO, FS, Mem, Express, Tiered, Azure).
 type Store struct {
 	blobs              store.ObjectStore
 	journalBatchEvents int
 	journalBatchMs     int
+	fleet              FleetHooks
 
 	cursorMu        sync.Mutex
 	runnableCursors [QueueShardCount]string
@@ -49,6 +51,7 @@ type Store struct {
 func New(blobs store.ObjectStore, opts ...Options) *Store {
 	batchEvents := 32
 	batchMs := 250
+	var fleetHooks FleetHooks
 	if len(opts) > 0 {
 		if opts[0].JournalBatchEvents > 0 {
 			batchEvents = opts[0].JournalBatchEvents
@@ -56,11 +59,13 @@ func New(blobs store.ObjectStore, opts ...Options) *Store {
 		if opts[0].JournalBatchMs > 0 {
 			batchMs = opts[0].JournalBatchMs
 		}
+		fleetHooks = opts[0].Fleet
 	}
 	st := &Store{
 		blobs:              blobs,
 		journalBatchEvents: batchEvents,
 		journalBatchMs:     batchMs,
+		fleet:              fleetHooks,
 	}
 	var seed [16]byte
 	if _, err := rand.Read(seed[:]); err == nil {
@@ -68,6 +73,16 @@ func New(blobs store.ObjectStore, opts ...Options) *Store {
 		st.timerShard.Store(binary.LittleEndian.Uint64(seed[8:]))
 	}
 	return st
+}
+
+// SetFleetHooks attaches or replaces the FleetHooks instance (typically before starting HTTP/worker loops).
+func (s *Store) SetFleetHooks(f FleetHooks) {
+	s.fleet = f
+}
+
+// Blobs returns the underlying ObjectStore for fleet/admin helpers.
+func (s *Store) Blobs() store.ObjectStore {
+	return s.blobs
 }
 
 // Migrate is a no-op for schema-less object storage.

@@ -674,13 +674,19 @@ func TestMultiWorkerScaleOutOverHTTPS3(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			var pending []string
+			var details []string
 			for _, sp := range specs {
 				_, rr := httpReqOnLive(sp.idx, http.MethodGet, "/v2/agents/"+sp.agentKey+"/runs/"+sp.runID, apiKey, nil)
 				if rr["status"] != "completed" {
 					pending = append(pending, fmt.Sprintf("%s(%s):%s=%v", sp.agentKey, sp.kind, sp.runID, rr["status"]))
+					hb, _, _ := s3Mock.mem.Get(context.Background(), "agents/"+sp.agentID+"/head.json")
+					lb, _, _ := s3Mock.mem.Get(context.Background(), "agents/"+sp.agentID+"/lease.json")
+					details = append(details, fmt.Sprintf("%s lease=%s headLen=%d", sp.agentID, string(lb), len(hb)))
 				}
 			}
-			t.Fatalf("timed out waiting for all %d runs to complete; unfinished=%v", totalRuns, pending)
+			cb, _, _ := s3Mock.mem.Get(context.Background(), "tenants/"+tenID+"/concurrency.json")
+			qms, _ := s3Mock.mem.List(context.Background(), "queue/runnable/", "", 100)
+			t.Fatalf("timed out waiting for all %d runs to complete; unfinished=%v details=%v conc=%s queuedMarkers=%d", totalRuns, pending, details, string(cb), len(qms))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

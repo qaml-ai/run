@@ -167,6 +167,15 @@ func (e *Engine) ExecuteRun(ctx context.Context, agentID, runID, ownerID string)
 		<-renewDone
 	}()
 
+	// Re-read authoritative run state AFTER AcquireAgentLease (fleet WAL takeover may have advanced Status/Steps/Usage).
+	run, err = e.Store.GetRun(runCtx, agentID, runID)
+	if err != nil {
+		return err
+	}
+	if run.Status.IsTerminal() || run.Status == model.RunStatusInputRequired {
+		return nil
+	}
+
 	concreteModel := llm.ConcreteModelID(ag.Model, e.Cfg.DefaultModel)
 	billingModel := concreteModel
 	if run.BillingModel != nil && *run.BillingModel != "" {

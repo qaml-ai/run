@@ -229,19 +229,38 @@ func appendHeadEvent(h *agentHead, runID *string, typ string, data map[string]an
 
 // flushEventsIfNeeded spills full inline event batches to immutable S3 segments outside the CAS mutate closure,
 // archiving older segment references into manifest chains so head.json stays bounded without losing any events.
-func (s *Store) flushEventsIfNeeded(ctx context.Context, agentID string) error {
+func (s *Store) flushEventsIfNeeded(ctx context.Context, agentID string, lease *model.AgentLease) error {
+	fleetEnabled := lease != nil && s.fleet != nil && s.fleet.Enabled()
 	for attempt := 0; attempt < 8; attempt++ {
-		h, etag, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID))
+		h, etag, err := s.readAgentHead(ctx, agentID)
 		if err != nil || len(h.InlineEvents) < s.journalBatchEvents {
 			return nil
+		}
+		if lease != nil && !leaseMatchesHead(&h, *lease) {
+			if fleetEnabled {
+				s.fleet.InvalidateAgent(agentID)
+			}
+			return store.ErrLeaseLost
 		}
 
 		segEvents := append([]model.AgentEventRecord(nil), h.InlineEvents...)
 		firstSeq := segEvents[0].Seq
 		lastSeq := segEvents[len(segEvents)-1].Seq
 		segKey := fmt.Sprintf("agents/%s/events/seg_%010d_%010d_%s.json", agentID, firstSeq, lastSeq, crypto.RandomID("e", 4))
-		if _, pErr := putJSONIfNotExists(ctx, s.blobs, segKey, segEvents); pErr != nil && !errors.Is(pErr, store.ErrPreconditionFailed) {
-			return pErr
+		if lease != nil {
+			segKey = fmt.Sprintf("agents/%s/events/e%010d/seg_%010d_%010d_%s.json", agentID, lease.Epoch, firstSeq, lastSeq, crypto.RandomID("e", 4))
+		}
+		segBytes, mErr := json.Marshal(segEvents)
+		if mErr != nil {
+			return mErr
+		}
+		var fleetSegs []FleetSegmentBlob
+		if fleetEnabled {
+			fleetSegs = append(fleetSegs, FleetSegmentBlob{Key: segKey, Body: segBytes})
+		} else {
+			if _, pErr := s.blobs.PutIfNotExists(ctx, segKey, segBytes, "application/json"); pErr != nil && !errors.Is(pErr, store.ErrPreconditionFailed) {
+				return pErr
+			}
 		}
 
 		h.EventSegments = append(h.EventSegments, eventSegmentRef{
@@ -256,14 +275,26 @@ func (s *Store) flushEventsIfNeeded(ctx context.Context, agentID string) error {
 			toArchive := append([]eventSegmentRef(nil), h.EventSegments[:rollN]...)
 			manKey := fmt.Sprintf("agents/%s/events/manifest_%010d_%010d_%s.json",
 				agentID, toArchive[0].FirstSeq, toArchive[len(toArchive)-1].LastSeq, crypto.RandomID("m", 4))
+			if lease != nil {
+				manKey = fmt.Sprintf("agents/%s/events/e%010d/manifest_%010d_%010d_%s.json",
+					agentID, lease.Epoch, toArchive[0].FirstSeq, toArchive[len(toArchive)-1].LastSeq, crypto.RandomID("m", 4))
+			}
 			man := eventManifestDoc{
 				PrevKey:  h.EventArchiveKey,
 				FirstSeq: toArchive[0].FirstSeq,
 				LastSeq:  toArchive[len(toArchive)-1].LastSeq,
 				Segments: toArchive,
 			}
-			if _, mErr := putJSONIfNotExists(ctx, s.blobs, manKey, man); mErr != nil && !errors.Is(mErr, store.ErrPreconditionFailed) {
+			manBytes, mErr := json.Marshal(man)
+			if mErr != nil {
 				return mErr
+			}
+			if fleetEnabled {
+				fleetSegs = append(fleetSegs, FleetSegmentBlob{Key: manKey, Body: manBytes})
+			} else {
+				if _, mErr := s.blobs.PutIfNotExists(ctx, manKey, manBytes, "application/json"); mErr != nil && !errors.Is(mErr, store.ErrPreconditionFailed) {
+					return mErr
+				}
 			}
 			h.EventArchiveKey = manKey
 			h.EventSegments = append([]eventSegmentRef(nil), h.EventSegments[rollN:]...)
@@ -272,6 +303,28 @@ func (s *Store) flushEventsIfNeeded(ctx context.Context, agentID string) error {
 		b, mErr := json.Marshal(h)
 		if mErr != nil {
 			return mErr
+		}
+		if fleetEnabled {
+			_, cErr := s.fleet.CommitFenced(ctx, FleetCommitBatch{
+				AgentID:      agentID,
+				OwnerID:      lease.OwnerID,
+				Epoch:        lease.Epoch,
+				ExpectedETag: etag,
+				Segments:     fleetSegs,
+				HeadKey:      agentHeadKey(agentID),
+				HeadBody:     b,
+				EntrySeq:     h.EntrySeq,
+				EventSeq:     h.EventSeq,
+				UpdatedAt:    h.UpdatedAt,
+			})
+			if cErr == nil {
+				return nil
+			}
+			if errors.Is(cErr, store.ErrPreconditionFailed) || errors.Is(cErr, store.ErrConflict) {
+				backoffCAS(ctx, attempt)
+				continue
+			}
+			return cErr
 		}
 		if _, cErr := s.blobs.PutIfMatch(ctx, agentHeadKey(agentID), etag, b, "application/json"); cErr != nil {
 			if errors.Is(cErr, store.ErrPreconditionFailed) {
@@ -461,7 +514,13 @@ func (s *Store) CreateRun(ctx context.Context, run model.RunRecord) (*model.RunR
 		if idempHash != "" {
 			_, _ = putJSON(ctx, s.blobs, agentIdempKey(run.AgentID, idempHash), idempRunRef{RunID: existingRunID})
 		}
-		return s.GetRun(ctx, run.AgentID, existingRunID)
+		rec, gErr := s.GetRun(ctx, run.AgentID, existingRunID)
+		if gErr == nil && rec.Status == model.RunStatusQueued && rec.AdmissionState != "queued" {
+			_, _ = putJSONIfNotExists(ctx, s.blobs, runnableKey(rec.StartedAt, rec.AgentID, rec.ID), runnableQueueDoc{
+				AgentID: rec.AgentID, RunID: rec.ID, StartedAt: rec.StartedAt,
+			})
+		}
+		return rec, gErr
 	}
 
 	_, _ = putJSON(ctx, s.blobs, "run_agent_idx/"+run.ID+".json", agentKeyPtrDoc{AgentID: run.AgentID})
@@ -485,7 +544,7 @@ func (s *Store) CreateRun(ctx context.Context, run model.RunRecord) (*model.RunR
 }
 
 func (s *Store) GetRun(ctx context.Context, agentID, runID string) (*model.RunRecord, error) {
-	if h, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID)); err == nil {
+	if h, _, err := s.readAgentHead(ctx, agentID); err == nil {
 		if r, ok := s.findRunInHead(&h, runID); ok {
 			return r, nil
 		}
@@ -506,7 +565,7 @@ func (s *Store) GetRunByIdempotencyKey(ctx context.Context, agentID, key string)
 	if ref, _, err := getJSON[idempRunRef](ctx, s.blobs, agentIdempKey(agentID, keyHash)); err == nil && ref.RunID != "" {
 		return s.GetRun(ctx, agentID, ref.RunID)
 	}
-	if h, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID)); err == nil {
+	if h, _, err := s.readAgentHead(ctx, agentID); err == nil {
 		if rid := h.RecentIdempKeys[keyHash]; rid != "" {
 			return s.GetRun(ctx, agentID, rid)
 		}
@@ -518,7 +577,7 @@ func (s *Store) ListRuns(ctx context.Context, agentID string, limit int) (*strin
 	if limit <= 0 || limit > 100 {
 		limit = 64
 	}
-	h, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID))
+	h, _, err := s.readAgentHead(ctx, agentID)
 	if errors.Is(err, store.ErrObjectNotFound) {
 		return nil, []model.RunRecord{}, nil
 	}
@@ -703,7 +762,7 @@ func (s *Store) CancelRun(ctx context.Context, agentID, runID string, now int64)
 			_, _, _ = s.DeliverParkedSignal(ctx, ref.ParentAgentID, ref.WaitID, ref.ParentTenantID, ref.ParentRunID, sig, now)
 		}
 	}
-	_ = s.flushEventsIfNeeded(ctx, agentID)
+	_ = s.flushEventsIfNeeded(ctx, agentID, nil)
 	if targetRun != nil {
 		return targetRun, nil
 	}
@@ -801,12 +860,12 @@ func (s *Store) AbortRuns(ctx context.Context, agentID string, keepQueued, super
 			_, _, _ = s.DeliverParkedSignal(ctx, ref.ParentAgentID, ref.WaitID, ref.ParentTenantID, ref.ParentRunID, sig, now)
 		}
 	}
-	_ = s.flushEventsIfNeeded(ctx, agentID)
+	_ = s.flushEventsIfNeeded(ctx, agentID, nil)
 	return cancelled, nil
 }
 
 func (s *Store) ListPendingInputRuns(ctx context.Context, agentID string) ([]model.RunRecord, error) {
-	h, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID))
+	h, _, err := s.readAgentHead(ctx, agentID)
 	if errors.Is(err, store.ErrObjectNotFound) {
 		return []model.RunRecord{}, nil
 	}
@@ -929,7 +988,7 @@ func (s *Store) RespondToInput(ctx context.Context, agentID, inputID string, p s
 			AgentID: agentID, RunID: updatedRun.ID, StartedAt: updatedRun.StartedAt,
 		})
 	}
-	_ = s.flushEventsIfNeeded(ctx, agentID)
+	_ = s.flushEventsIfNeeded(ctx, agentID, nil)
 	return updatedRun, nil
 }
 
@@ -941,7 +1000,7 @@ func (s *Store) ListRunSteps(ctx context.Context, runID string) ([]model.RunStep
 	if err != nil {
 		return nil, err
 	}
-	h, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(ptr.AgentID))
+	h, _, err := s.readAgentHead(ctx, ptr.AgentID)
 	if err != nil {
 		return []model.RunStep{}, nil
 	}
@@ -961,7 +1020,7 @@ func (s *Store) ListRunSteps(ctx context.Context, runID string) ([]model.RunStep
 }
 
 func (s *Store) ListAgentEntries(ctx context.Context, agentID string) ([]model.AgentEntry, error) {
-	h, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID))
+	h, _, err := s.readAgentHead(ctx, agentID)
 	if errors.Is(err, store.ErrObjectNotFound) {
 		return []model.AgentEntry{}, nil
 	}
@@ -975,7 +1034,7 @@ func (s *Store) GetEvents(ctx context.Context, agentID string, after int64, late
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	h, _, err := getJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID))
+	h, _, err := s.readAgentHead(ctx, agentID)
 	if errors.Is(err, store.ErrObjectNotFound) {
 		return []model.AgentEventRecord{}, after, nil
 	}
@@ -993,7 +1052,7 @@ func (s *Store) GetEvents(ctx context.Context, agentID string, after int64, late
 		visited := map[string]bool{}
 		for archKey != "" && !visited[archKey] {
 			visited[archKey] = true
-			man, _, mErr := getJSON[eventManifestDoc](ctx, s.blobs, archKey)
+			man, _, mErr := readJSONWithFleet[eventManifestDoc](ctx, s.blobs, s.fleet, archKey)
 			if mErr != nil {
 				return nil, after, fmt.Errorf("load event archive %s: %w", archKey, mErr)
 			}
@@ -1019,7 +1078,7 @@ func (s *Store) GetEvents(ctx context.Context, agentID string, after int64, late
 
 	var all []model.AgentEventRecord
 	for _, seg := range matchedRefs {
-		evs, _, gErr := getJSON[[]model.AgentEventRecord](ctx, s.blobs, seg.Key)
+		evs, _, gErr := readJSONWithFleet[[]model.AgentEventRecord](ctx, s.blobs, s.fleet, seg.Key)
 		if gErr != nil {
 			return nil, after, fmt.Errorf("load event segment %s: %w", seg.Key, gErr)
 		}
@@ -1058,7 +1117,7 @@ func (s *Store) AppendEvent(ctx context.Context, agentID string, runID *string, 
 	if err != nil {
 		return model.AgentEventRecord{}, err
 	}
-	_ = s.flushEventsIfNeeded(ctx, agentID)
+	_ = s.flushEventsIfNeeded(ctx, agentID, nil)
 	return ev, nil
 }
 
@@ -1072,7 +1131,7 @@ func (s *Store) AppendEventFenced(ctx context.Context, lease model.AgentLease, r
 	if err != nil {
 		return model.AgentEventRecord{}, err
 	}
-	_ = s.flushEventsIfNeeded(ctx, lease.AgentID)
+	_ = s.flushEventsIfNeeded(ctx, lease.AgentID, &lease)
 	return ev, nil
 }
 
@@ -1116,18 +1175,14 @@ func (s *Store) ClaimRunnableRuns(ctx context.Context, limit int, now int64) ([]
 			}
 		}
 
-		nextCursor := ""
-		if len(metas) >= pageSize {
-			nextCursor = metas[len(metas)-1].Key
-		}
-		s.cursorMu.Lock()
-		s.runnableCursors[sh] = nextCursor
-		s.cursorMu.Unlock()
-
+		brokeEarly := false
+		lastKey := ""
 		for _, m := range metas {
 			if len(out) >= limit {
+				brokeEarly = true
 				break
 			}
+			lastKey = m.Key
 			q, _, gErr := getJSON[runnableQueueDoc](ctx, s.blobs, m.Key)
 			if gErr != nil || seenRun[q.RunID] {
 				continue
@@ -1180,6 +1235,13 @@ func (s *Store) ClaimRunnableRuns(ctx context.Context, limit int, now int64) ([]
 				}
 			}
 		}
+		nextCursor := ""
+		if (brokeEarly || len(metas) >= pageSize) && lastKey != "" {
+			nextCursor = lastKey
+		}
+		s.cursorMu.Lock()
+		s.runnableCursors[sh] = nextCursor
+		s.cursorMu.Unlock()
 	}
 	return out, nil
 }
@@ -1290,6 +1352,8 @@ func (s *Store) AcquireAgentLease(ctx context.Context, agentID, ownerID string, 
 	}
 
 	var casErr error
+	var prevOwner string
+	var prevEpoch int64
 	exp := now + ttl.Milliseconds()
 	lease, err := casJSON[model.AgentLease](ctx, s.blobs, agentLeaseKey(agentID), func() *model.AgentLease {
 		return &model.AgentLease{AgentID: agentID, OwnerID: ownerID, Epoch: headEpoch, ExpiresAt: exp}
@@ -1298,7 +1362,9 @@ func (s *Store) AcquireAgentLease(ctx context.Context, agentID, ownerID string, 
 			casErr = store.ErrLeaseHeld
 			return casErr
 		}
-		nextEpoch := max(cur.Epoch, headEpoch) + 1
+		prevOwner = cur.OwnerID
+		prevEpoch = max(cur.Epoch, headEpoch)
+		nextEpoch := prevEpoch + 1
 		cur.AgentID = agentID
 		cur.OwnerID = ownerID
 		cur.Epoch = nextEpoch
@@ -1312,18 +1378,66 @@ func (s *Store) AcquireAgentLease(ctx context.Context, agentID, ownerID string, 
 		return model.AgentLease{}, err
 	}
 
+	var rec *FleetRecoveredState
+	if s.fleet != nil && s.fleet.Enabled() && prevEpoch > 0 {
+		minRecEpoch := headEpoch
+		if minRecEpoch <= 0 || minRecEpoch > prevEpoch {
+			minRecEpoch = prevEpoch
+		}
+		var recErr error
+		rec, recErr = s.fleet.OnBeforeLeaseTakeover(ctx, agentID, prevOwner, minRecEpoch, lease.Epoch)
+		if recErr != nil {
+			_ = s.ReleaseAgentLease(context.Background(), lease)
+			return model.AgentLease{}, recErr
+		}
+	}
+
 	var headErr error
-	_, err = casJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID), func() *agentHead {
+	var finalHead agentHead
+	finalHead, err = casJSON[agentHead](ctx, s.blobs, agentHeadKey(agentID), func() *agentHead {
 		return &agentHead{AgentID: agentID, FenceEpoch: lease.Epoch, FenceOwner: lease.OwnerID, UpdatedAt: now}
 	}, func(h *agentHead) error {
-		// Wait: if head was just created by initFn with our own epoch/owner, allow!
 		if h.FenceEpoch > lease.Epoch || (h.FenceEpoch == lease.Epoch && h.FenceOwner != "" && h.FenceOwner != lease.OwnerID) {
 			headErr = store.ErrLeaseHeld
 			return headErr
 		}
+		if rec != nil && len(rec.HeadBody) > 0 {
+			var recHead agentHead
+			if json.Unmarshal(rec.HeadBody, &recHead) == nil && shouldAdvanceHead(&recHead, h) {
+				// Preserve any concurrent non-fenced QueuedRuns/Steers added on the bucket since recHead.
+				known := map[string]bool{}
+				if recHead.ActiveRun != nil {
+					known[recHead.ActiveRun.ID] = true
+				}
+				for _, q := range recHead.QueuedRuns {
+					known[q.ID] = true
+				}
+				for _, ir := range recHead.InputRuns {
+					known[ir.ID] = true
+				}
+				for _, rs := range recHead.RunSummaries {
+					known[rs.ID] = true
+				}
+				for _, q := range h.QueuedRuns {
+					if !known[q.ID] {
+						recHead.QueuedRuns = append(recHead.QueuedRuns, q)
+						upsertRunSummaryDoc(&recHead, q)
+					}
+				}
+				for _, st := range h.Steers {
+					if st.ID > recHead.SteerSeq {
+						recHead.Steers = append(recHead.Steers, st)
+					}
+				}
+				if h.SteerSeq > recHead.SteerSeq {
+					recHead.SteerSeq = h.SteerSeq
+				}
+				*h = recHead
+			}
+		}
 		h.FenceEpoch = lease.Epoch
 		h.FenceOwner = lease.OwnerID
-		h.UpdatedAt = now
+		h.UpdatedAt = max(h.UpdatedAt, now)
 		return nil
 	})
 	if err != nil {
@@ -1332,6 +1446,16 @@ func (s *Store) AcquireAgentLease(ctx context.Context, agentID, ownerID string, 
 			return model.AgentLease{}, headErr
 		}
 		return model.AgentLease{}, err
+	}
+	if rec != nil {
+		s.materializePendingSettlements(ctx, &finalHead)
+		if finalHead.ActiveRun != nil {
+			_, _ = putJSON(ctx, s.blobs, "run_agent_idx/"+finalHead.ActiveRun.ID+".json", agentKeyPtrDoc{AgentID: agentID})
+			_ = s.putRunArchiveMonotonic(ctx, agentID, *finalHead.ActiveRun)
+		}
+		if len(finalHead.RunSummaries) > 0 {
+			_ = s.putRunArchiveMonotonic(ctx, agentID, finalHead.RunSummaries[0])
+		}
 	}
 	return lease, nil
 }
@@ -1359,6 +1483,12 @@ func (s *Store) RenewAgentLease(ctx context.Context, lease model.AgentLease, ttl
 // ReleaseAgentLease conditionally zeroes ExpiresAt on matching (OwnerID, Epoch) WITHOUT deleting lease.json,
 // guaranteeing monotonic non-decreasing lease epochs across releases and re-acquisitions.
 func (s *Store) ReleaseAgentLease(ctx context.Context, lease model.AgentLease) error {
+	if s.fleet != nil {
+		if s.fleet.Enabled() {
+			_ = s.fleet.FlushAgent(ctx, lease.AgentID)
+		}
+		s.fleet.InvalidateAgent(lease.AgentID)
+	}
 	var lostErr error
 	_, err := casJSON[model.AgentLease](ctx, s.blobs, agentLeaseKey(lease.AgentID), nil, func(cur *model.AgentLease) error {
 		if cur.OwnerID != lease.OwnerID || cur.Epoch != lease.Epoch {

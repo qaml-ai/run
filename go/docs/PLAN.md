@@ -172,7 +172,45 @@ go/
 ## 7. Milestones
 
 - **M1 (Done)**: Skeleton, config, `apierr`, `crypto`, `auth`, `ObjectStore` (Mem + cross-process `flock` FS + pure-Go SigV4 S3 with `ListObjectsV2` & `429` retry), pure-S3 `s3store` (zero SQL/Postgres/SQLite, lease epoch fencing, batched journals & events, minute-bucketed timers, CAS billing ledger & outbox), `llm`, `events` (SSE bridge), durable `engine`, core `/v2` REST + WS API, `camelrund`, `SIGKILL` subprocess & HTTP-S3 durability + zombie-writer tests, Cost-Per-Run model, draft PR.
-- **M2**: Builtin tools (`files`, `bash`, `web_search`, `web_fetch`, `human`, `delegate`, `skills`, `history`, `tool_search`), Fly Sprites/Machines + fake `SandboxDriver`, deterministic JS codemode/workflow runtime (journaled clock/random, `wf.*`, `step_cache`, `attempt_epoch`, `parkWorkflowTx`), durable `wf.sleep` timers on `timers/`, async 202 webhook tools, WS local tools, MCP Tasks (`2026-07-28`), auto-park/resume + durability tests.
+- **M2 (Done)**: Builtin tools (`files`, `bash`, `web`, `human`, `delegate`, `skills`, `history`, `tool_search`), Fly Sprites/Machines + fake `SandboxDriver`, deterministic JS `codemode`/workflow runtime (Sobek VM, journaled clock/PRNG, `wf.*`, `step_cache`, `attempt_epoch`, `parkWorkflowTx`), durable `wf.sleep` timers on `timers/`, async 202 webhook tools + Ed25519 JWKS callbacks, WS local tools, MCP `2026-07-28` Tasks & elicitation, auto-park/resume + real `SIGKILL` tests + Stage 1 E.17 multi-worker scale-out test.
+- **M2.5 (Done)**: Relaxed-SLA defaults (`DURABILITY=bucket` default), `S3ExpressObjectStore` (`CreateSession`), `TieredObjectStore` (`async`/`sync` w/ synchronous Cold billing), `AzureBlobObjectStore` (`SharedKey`, `ZRS`/`LRS`, optional native leases), `internal/fleet` (`celld`-inspired fsync peer WAL, LTX-style `e<010d_epoch>/` segments, takeover recovery, HMAC-signed peer owner routing + live SSE proxy w/ S3 replay fallback), separate-process `SIGKILL` & partition tests, and side-by-side Storage Bake-Off (`~/camelrun-reports/go-rewrite/storage-bakeoff.md`).
+
+---
+
+## 8. Relaxed Durability SLA, Owner Routing & Durability Mode Matrix (M2.5)
+
+### Target SLA (Explicit)
+- **Normal node crash durability**: Every acknowledged write (journal turn, tool commit, park state, billing ledger update) survives any `SIGKILL` / VM loss.
+- **Zone loss tolerance (relaxed)**: A rare single-Availability-Zone failure may lose at most the last few seconds of non-billing agent journal writes when running AZ-local hot tiers (`<= 500ms` in `tiered` async mode; up to full single-AZ exposure if running `s3-express` alone without Cold promotion).
+- **Non-negotiable invariants across ALL modes**:
+  1. Single-writer lease + monotonic epoch fencing (`agents/<aid>/lease.json` never deleted + `head.FenceEpoch`).
+  2. No duplicate execution of non-idempotent (`unsafe`) tools (`steps[]` intent-before-exec fails closed).
+  3. **Billing reconciliation invariant**: No lost or double billing settlement even under mid-turn crash OR catastrophic hot-AZ zone loss (`BillingSync=true` writes `outbox/settlements/`, `pending_costs/`, and `tenants/*/ledger/` synchronously to multi-AZ Cold storage; ledger `RecentRefIDs` + `ledger/refs/` markers stay idempotent across replays).
+  4. No stuck runs (`ReconcileActiveAgents`, `park_timeout`, lease TTL expiry).
+
+### Zone-Loss Windows by Backend
+- **`s3` / `r2` / `tiered(sync)` / `azure(zrs)`**: **`0 ms`** zone-loss window (every acked write is multi-AZ synchronous before response).
+- **`s3-express` alone**: Single-AZ storage (`99.95%` availability, no cross-AZ replication). Plainly **weaker durability than today's multi-AZ storage** — losing the hosting Availability Zone loses un-backed-up state in that directory bucket.
+- **`tiered` (`PromoteAsync`, default `TieredPromoteInterval=500ms`, `BillingSync=true`)**:
+  - **Non-billing journal/run tail**: bounded `<= 500ms` window (time between Hot Express ACK and Cold S3 Standard promotion).
+  - **Billing settlements, pending costs, and tenant ledgers**: **`0 ms`** window — written synchronously to multi-AZ Cold S3 Standard before returning ACK (`TestM25TieredAsyncZoneLossBillingReconciles`).
+- **`fleet` (`DURABILITY=fleet`, peers across AZs + S3 bucket)**: **`0 ms`** single-node or single-peer-AZ crash window when `FleetZone`-spread peers are healthy (takeover pulls un-uploaded WAL from surviving peers via `OnBeforeLeaseTakeover`). Note: keeping `DURABILITY=bucket` as default until `storage-bakeoff.md` proves peer complexity is needed; S3 Express + `tiered(async)` already satisfies the relaxed SLA with one stateless Go binary and lower p50 commit latency (`5.1–5.8ms` simulated vs `11.85ms` peer WAL).
+
+### Owner Routing Justification (`Peer HTTP` vs `S3 Replay`)
+- **Decision**: Keep HMAC-signed peer owner routing (`CAMELRUN_OWNER_ROUTING=true` when peers configured), with automatic **S3 replay fallback** (`TryProxySSE` / `TryForwardHTTP`).
+- **Why**: Pure S3 SSE polling can only deliver durable events after S3 flush (`~100–250ms` cadence) and cannot stream ephemeral `text_delta` tokens when a client connects to a non-owner pod. Forwarding run/event requests 1 hop over HMAC-signed peer HTTP (binding method, URI, body SHA-256, timestamp, and replay-guarded nonce) delivers sub-millisecond live `text_delta` SSE and owner read-your-writes while immediately falling back to S3 SSE replay if the owner dies mid-stream (`TestM25OwnerRoutingAndSSEProxyFallback`). Zero gossip or consensus protocols are added — nodes discover peers and owners purely through bucket lease/node records.
+
+### Durability Mode Matrix
+
+| Mode / Backend Config | Env Setting | Sync Write Path | Multi-AZ Safe? | Zone-Loss Window | Recommended Use |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **Bucket: S3 Standard / R2** *(default)* | `CAMELRUN_STORE_BACKEND=s3`, `CAMELRUN_DURABILITY=bucket` | Direct S3/R2 `If-Match`/`If-None-Match` CAS | **Yes** | `0 ms` | Simplest zero-config multi-AZ default |
+| **Bucket: S3 Express One Zone** | `CAMELRUN_STORE_BACKEND=s3-express`, `CAMELRUN_DURABILITY=bucket` | Express `CreateSession` single-AZ directory bucket CAS | **No (Single-AZ)** | Single-AZ exposure (weaker than today's multi-AZ) | Ephemeral/dev workloads needing `<6ms` commits |
+| **Tiered Async** *(Express → Std)* | `CAMELRUN_STORE_BACKEND=tiered`, `CAMELRUN_TIERED_PROMOTE_MODE=async` | Express Hot CAS + Sync Cold for billing + Async Cold journal | **Billing: Yes; Journal: `<=500ms`** | `0 ms` billing / `<=500ms` journal | Best AWS speed + relaxed-SLA fit (1 stateless binary) |
+| **Tiered Sync** *(Express → Std)* | `CAMELRUN_STORE_BACKEND=tiered`, `CAMELRUN_TIERED_PROMOTE_MODE=sync` | Hot Express read cache + Sync Cold durable write | **Yes** | `0 ms` | Read-heavy workloads wanting multi-AZ `0ms` writes |
+| **Fleet** *(Peers + Bucket)* | `CAMELRUN_DURABILITY=fleet` (+ `CAMELRUN_FLEET_SECRET`, `WAL` dir) | Race `1–2` peer disk `fsync`s vs bucket CAS; async bucket upload; LTX `e<epoch>/` segments | **Yes w/ cross-AZ peers** | `0 ms` (`1+` peer survives) | Multi-node clusters over slow S3 needing sub-RTT WAL commits |
+| **Bucket: Azure Prem ZRS** | `CAMELRUN_STORE_BACKEND=azure`, `CAMELRUN_AZURE_BLOB_REDUNDANCY=zrs` | SharedKey BlockBlob CAS (`If-Match`/`If-None-Match` + optional leases) | **Yes (3+ AZ sync)** | `0 ms` | Best single-tier multi-AZ latency/simplicity balance |
+| **Bucket: Azure Prem LRS** | `CAMELRUN_STORE_BACKEND=azure`, `CAMELRUN_AZURE_BLOB_REDUNDANCY=lrs` | Same as above within single AZ/cluster | **No (AZ-local)** | LRS AZ exposure | Low-cost Azure dev/staging |
 - **M3**: Full billing parity: OpenRouter live price table + `/api/v1/generation` pending-cost resolver, starter/infra credits, internal/reserve billing, sharded tenant ledger/RPM under high write fan-out (`>1/s` R2 safety), monthly caps (`PATCH /v2/billing`), Stripe Checkout + webhooks + auto-top-up, FIFO admission queue, `spendLimitUsd` parallel-delegate tests, kill-restart settlement tests.
 - **M4**: Reuse `v2/camelfsd` in `go/` for `/v2/repos/*` (blobs, diff, fork, shallow fork, restore, repo tokens), GitHub repo cloning/egress gateway, S3 object GC, and `/v2/swarms/*` + swarm repos.
 - **M5**: Thin compatibility adapters: CMA (`/anthropic/v1/*` — 77 routes + SSE), OpenAI Agents (`/openai/v1/*` — 79 routes + SSE), `terraform-provider-camelrun` verification, AgentCore/LangGraph importer.
