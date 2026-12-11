@@ -66,7 +66,7 @@ type Engine struct {
 
 	pool      *vmPool
 	wakeMu    sync.Mutex
-	active    map[string]struct{} // agentID:workflowID currently executing in memory
+	active    map[string]context.CancelFunc // agentID:workflowID currently executing in memory
 	attemptWg sync.WaitGroup
 }
 
@@ -104,7 +104,7 @@ func NewEngine(
 		Broker:               broker,
 		Cfg:                  cfg,
 		SleepParkThresholdMs: thresh,
-		active:               make(map[string]struct{}),
+		active:               make(map[string]context.CancelFunc),
 	}
 	eng.pool = newVMPool(eng.codemodeMaxMemoryMB(), cfg.CodemodePoolSize)
 	return eng
@@ -452,6 +452,27 @@ func waitKindToStepKind(wk string) string {
 // CancelWorkflow stops an active or parked workflow, cancelling open waits and remote MCP tasks.
 func (e *Engine) CancelWorkflow(ctx context.Context, agentID, workflowID string) (*model.WorkflowRecord, error) {
 	now := time.Now().UnixMilli()
+	stopped, err := e.Store.UpdateWorkflowCAS(ctx, agentID, workflowID, 0, func(cur *model.WorkflowRecord) error {
+		if cur.Status.IsTerminal() {
+			return nil
+		}
+		ended := now
+		cur.AttemptEpoch++
+		cur.Status = model.WorkflowStatusStopped
+		cur.EndedAt = &ended
+		cur.Waiting = nil
+		return nil
+	})
+	if err != nil || stopped.Status != model.WorkflowStatusStopped {
+		return stopped, err
+	}
+	// Fence new writes before interrupting local JS and cleaning up waits.
+	e.wakeMu.Lock()
+	cancel := e.active[agentID+":"+workflowID]
+	e.wakeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	waits, _ := e.Store.ListParkedWaits(ctx, agentID)
 	ag, _ := e.Store.GetAgentByID(ctx, agentID)
 
@@ -486,17 +507,7 @@ func (e *Engine) CancelWorkflow(ctx context.Context, agentID, workflowID string)
 		_ = e.Store.ClearParkedWait(ctx, agentID, w.ID, false)
 	}
 
-	return e.Store.UpdateWorkflowCAS(ctx, agentID, workflowID, 0, func(cur *model.WorkflowRecord) error {
-		if cur.Status.IsTerminal() {
-			return nil
-		}
-		ended := now
-		cur.AttemptEpoch++
-		cur.Status = model.WorkflowStatusStopped
-		cur.EndedAt = &ended
-		cur.Waiting = nil
-		return nil
-	})
+	return stopped, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -529,7 +540,8 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 		e.wakeMu.Unlock()
 		return
 	}
-	e.active[lockKey] = struct{}{}
+	ctx, cancel := context.WithCancel(ctx)
+	e.active[lockKey] = cancel
 	e.wakeMu.Unlock()
 	defer func() {
 		e.wakeMu.Lock()
@@ -537,7 +549,13 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 		e.wakeMu.Unlock()
 	}()
 
+	var steps sync.WaitGroup
+	defer func() { cancel(); steps.Wait() }()
 	epoch := wf.AttemptEpoch
+	// Cancellation can win before the asynchronous attempt registers.
+	if current, err := e.Store.GetWorkflow(ctx, ag.ID, wf.WorkflowID); err == nil && (current.AttemptEpoch != epoch || current.Status.IsTerminal()) {
+		return
+	}
 	virtualClockMs := wf.StartedAtVirtual
 	if virtualClockMs == 0 {
 		virtualClockMs = wf.StartedAt
@@ -573,6 +591,13 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 		outerError     string
 	)
 
+	// A promise can settle with arbitrarily many other calls outstanding.
+	finish := func(c wfStepCompletion) {
+		select {
+		case doneCh <- c:
+		case <-ctx.Done():
+		}
+	}
 	vm, vmErr := e.pool.take(ctx, e.codemodeMaxMemoryMB(), e.codemodeTimeout())
 	if vmErr != nil {
 		if ctx.Err() != nil {
@@ -838,7 +863,9 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 				return
 			}
 			inflightLive++
+			steps.Add(1)
 			go func(cid int64, dMs int64, sKey string) {
+				defer steps.Done()
 				if dMs > 0 {
 					select {
 					case <-time.After(time.Duration(dMs) * time.Millisecond):
@@ -847,13 +874,13 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 				}
 				now := time.Now().UnixMilli()
 				outB, _ := json.Marshal(map[string]any{"wokeAt": now, "ok": true})
-				doneCh <- wfStepCompletion{
+				finish(wfStepCompletion{
 					callID:      cid,
 					stepKey:     sKey,
 					kind:        "sleep",
 					outcomeJSON: outB,
 					deliveredAt: now,
-				}
+				})
 			}(call.ID, reqMs, stepKey)
 			return
 
@@ -912,7 +939,9 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 			}
 			inflightLive++
 			toolCallID := crypto.RandomID("call", 8)
+			steps.Add(1)
 			go func(cid int64, sKey, name, tcid string, args map[string]any) {
+				defer steps.Done()
 				execRes, err := e.Tools.ExecuteRich(ctx, ag, name, engine.ExecutionMeta{
 					TenantID:   ag.TenantID,
 					AgentID:    ag.ID,
@@ -950,13 +979,13 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 							UpdatedAt:  now,
 						})
 					}
-					doneCh <- wfStepCompletion{
+					finish(wfStepCompletion{
 						callID:      cid,
 						stepKey:     sKey,
 						kind:        "tool",
 						deliveredAt: 0,
 						errMsg:      "__PARK__:" + execRes.Park.WaitID + ":" + execRes.Park.PollJobKind,
-					}
+					})
 					return
 				}
 				var outB json.RawMessage
@@ -969,7 +998,7 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 				} else {
 					outB, _ = json.Marshal(execRes.Text)
 				}
-				doneCh <- wfStepCompletion{
+				finish(wfStepCompletion{
 					callID:      cid,
 					stepKey:     sKey,
 					kind:        "tool",
@@ -977,7 +1006,7 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 					isErr:       isErr,
 					errMsg:      errMsg,
 					deliveredAt: now,
-				}
+				})
 			}(call.ID, stepKey, tName, toolCallID, tArgs)
 			return
 
@@ -994,10 +1023,12 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 				ErrorMessage: "__inflight__",
 			})
 			inflightLive++
+			steps.Add(1)
 			go func(cid int64, sKey, command string, o map[string]any) {
+				defer steps.Done()
 				now := time.Now().UnixMilli()
 				if e.Sandbox == nil {
-					doneCh <- wfStepCompletion{callID: cid, stepKey: sKey, kind: "bash", isErr: true, errMsg: "sandbox not configured", deliveredAt: now}
+					finish(wfStepCompletion{callID: cid, stepKey: sKey, kind: "bash", isErr: true, errMsg: "sandbox not configured", deliveredAt: now})
 					return
 				}
 				timeoutSec := 60
@@ -1011,11 +1042,11 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 				})
 				now = time.Now().UnixMilli()
 				if err != nil {
-					doneCh <- wfStepCompletion{callID: cid, stepKey: sKey, kind: "bash", isErr: true, errMsg: err.Error(), deliveredAt: now}
+					finish(wfStepCompletion{callID: cid, stepKey: sKey, kind: "bash", isErr: true, errMsg: err.Error(), deliveredAt: now})
 					return
 				}
 				outB, _ := json.Marshal(res)
-				doneCh <- wfStepCompletion{
+				finish(wfStepCompletion{
 					callID:      cid,
 					stepKey:     sKey,
 					kind:        "bash",
@@ -1023,7 +1054,7 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 					isErr:       res.ExitCode != 0,
 					errMsg:      res.Stderr,
 					deliveredAt: now,
-				}
+				})
 			}(call.ID, stepKey, cmdStr, optsMap)
 			return
 
@@ -1053,7 +1084,13 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 
 		case "agent", "run":
 			inflightLive++
+			steps.Add(1)
 			go func(cid int64, sKey, nKind string, pl map[string]any) {
+				defer steps.Done()
+				if e.Runner == nil {
+					finish(wfStepCompletion{callID: cid, stepKey: sKey, kind: nKind, isErr: true, errMsg: "workflow runner unavailable", deliveredAt: time.Now().UnixMilli()})
+					return
+				}
 				targetAg := ag
 				if nKind == "run" {
 					if tKey, ok := pl["target"].(string); ok && tKey != "" {
@@ -1094,16 +1131,14 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 					StartedAt:      now,
 				})
 				if err != nil {
-					doneCh <- wfStepCompletion{callID: cid, stepKey: sKey, kind: nKind, isErr: true, errMsg: err.Error(), deliveredAt: now}
+					finish(wfStepCompletion{callID: cid, stepKey: sKey, kind: nKind, isErr: true, errMsg: err.Error(), deliveredAt: now})
 					return
 				}
-				if e.Runner != nil {
-					e.Runner.Wake()
-				}
+				e.Runner.Wake()
 				finalRun, err := e.Runner.WaitForRun(ctx, targetAg.ID, created.ID, time.Duration(wf.TimeoutSeconds)*time.Second)
 				now = time.Now().UnixMilli()
 				if err != nil {
-					doneCh <- wfStepCompletion{callID: cid, stepKey: sKey, kind: nKind, isErr: true, errMsg: err.Error(), deliveredAt: now}
+					finish(wfStepCompletion{callID: cid, stepKey: sKey, kind: nKind, isErr: true, errMsg: err.Error(), deliveredAt: now})
 					return
 				}
 				outB, _ := json.Marshal(finalRun)
@@ -1112,7 +1147,7 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 				if finalRun.Error != nil {
 					errMsg = finalRun.Error.Message
 				}
-				doneCh <- wfStepCompletion{
+				finish(wfStepCompletion{
 					callID:      cid,
 					stepKey:     sKey,
 					kind:        nKind,
@@ -1121,7 +1156,7 @@ func (e *Engine) executeAttempt(ctx context.Context, ag *model.AgentConfig, wf *
 					errMsg:      errMsg,
 					deliveredAt: now,
 					costUSD:     finalRun.Usage.CostUSD,
-				}
+				})
 			}(call.ID, stepKey, normKind, payload)
 			return
 		}

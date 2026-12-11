@@ -737,3 +737,35 @@ func BenchmarkCodemodeTrivialRun(b *testing.B) {
 		}
 	}
 }
+
+func TestWorkflowAttemptCleanup(t *testing.T) {
+	_, e, ag := makeMemWorkflowEngine(t, 32, 5000, 60000, "")
+	ctx := context.Background()
+	rec, err := e.StartWorkflow(ctx, ag, workflow.StartOptions{Code: `return await wf.agent("no runner")`, Wait: true})
+	if err != nil || rec.Error == nil || !strings.Contains(rec.Error.Message, "runner unavailable") {
+		t.Fatal(rec, err)
+	}
+	before := runtime.NumGoroutine()
+	rec, err = e.StartWorkflow(ctx, ag, workflow.StartOptions{Code: `for(let i=0;i<128;i++)wf.sleep(30000);return 1`, Wait: true})
+	if err != nil || rec.Status != model.WorkflowStatusCompleted {
+		t.Fatal(rec, err)
+	}
+	if runtime.NumGoroutine() > before+64 {
+		t.Fatal("sleep workers survived attempt")
+	}
+	rec, err = e.StartWorkflow(ctx, ag, workflow.StartOptions{Code: `while(true){}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err = e.CancelWorkflow(ctx, ag.ID, rec.WorkflowID)
+	if err != nil || rec.Status != model.WorkflowStatusStopped {
+		t.Fatal(rec, err)
+	}
+	done := make(chan struct{})
+	go func() { e.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel left JS running")
+	}
+}
