@@ -421,6 +421,11 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.equal(initRes.status, 200);
   const initParsed = await readMcpResponse(initRes);
   assert.equal(initParsed.resultMsg?.result?.serverInfo?.name, "camelrun");
+  assert.equal(initParsed.resultMsg?.result?.protocolVersion, "2025-03-26");
+  assert.ok(initParsed.resultMsg?.result?.capabilities?.resources, "tenant initialize advertises resources");
+  assert.ok(initParsed.resultMsg?.result?.capabilities?.prompts, "tenant initialize advertises prompts");
+  assert.ok(initParsed.resultMsg?.result?.capabilities?.logging, "tenant initialize advertises logging");
+  assert.ok(initParsed.resultMsg?.result?.capabilities?.completions, "tenant initialize advertises completions");
   assert.match(String(initParsed.resultMsg?.result?.instructions ?? ""), /Omit model in upsert_agent.*azure\/gpt-6-luna/);
 
   const listToolsRes = await postMcp(
@@ -574,6 +579,17 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   const docsIndex = await callTenantTool("read_docs", {});
   assert.equal(docsIndex.isError, false);
   assert.match(docsIndex.rawText, /CamelRun v2 Documentation Index/);
+  const docsOverview = await callTenantTool("read_docs", { topic: "overview" });
+  assert.equal(docsOverview.isError, false);
+  assert.match(docsOverview.rawText, /\$1 in starter credit/);
+  assert.match(docsOverview.rawText, /azure\/gpt-6-luna/);
+  const docsQuickstart = await callTenantTool("read_docs", { topic: "quickstart" });
+  assert.equal(docsQuickstart.isError, false);
+  assert.equal(docsQuickstart.rawText, docsOverview.rawText);
+  const docsWorkflows = await callTenantTool("read_docs", { topic: "workflows" });
+  assert.equal(docsWorkflows.isError, false);
+  const docsEvals = await callTenantTool("read_docs", { topic: "evals" });
+  assert.equal(docsEvals.isError, false);
   const docsSchedules = await callTenantTool("read_docs", { topic: "schedules" });
   assert.equal(docsSchedules.isError, false);
   assert.match(docsSchedules.rawText, /add_schedule/);
@@ -595,6 +611,99 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   const gotSkill = await callTenantTool("get_skill", { slug: "ops/deploy-check" });
   assert.equal(gotSkill.isError, false);
   assert.match(gotSkill.json().markdown, /Always verify typecheck/);
+
+  // MCP Resources, templates, prompts, logging, ping, completions on tenant MCP (`/v2/mcp` and `/mcp`)
+  const rpcMcp = async (
+    path: string,
+    method: string,
+    params: Record<string, unknown> = {},
+    token = tenant.apiKey,
+    extraHeaders: Record<string, string> = {},
+  ) => {
+    const res = await postMcp(path, { jsonrpc: "2.0", id: rpcId++, method, params }, token, extraHeaders);
+    const parsed = await readMcpResponse(res);
+    return { status: res.status, headers: res.headers, msg: parsed.resultMsg ?? {} };
+  };
+
+  const tenantResources = await rpcMcp("/v2/mcp", "resources/list");
+  assert.equal(tenantResources.status, 200);
+  const listedResources = tenantResources.msg.result?.resources as Array<{
+    uri: string;
+    name: string;
+    title?: string;
+    description?: string;
+    mimeType?: string;
+  }>;
+  assert.ok(listedResources.length >= 11, `expected docs + skill resources, got ${listedResources.length}`);
+  for (const topic of ["index", "overview", "mcp", "agents", "workflows", "schedules", "camelfs", "skills", "evals", "auth"]) {
+    const item = listedResources.find((r) => r.uri === `camelrun://docs/${topic}`);
+    assert.ok(item, `missing resource camelrun://docs/${topic}`);
+    assert.ok(item.name && item.title && item.description, `incomplete metadata on ${item.uri}`);
+    assert.equal(item.mimeType, "text/markdown");
+  }
+  const skillResEntry = listedResources.find((r) => r.uri === "camelrun://skills/ops/deploy-check");
+  assert.ok(skillResEntry, "expected tenant skill in resources/list");
+  assert.equal(skillResEntry.mimeType, "text/markdown");
+
+  for (const [uri, expectedText] of [
+    ["camelrun://docs/index", docsIndex.rawText],
+    ["camelrun://docs/overview", docsOverview.rawText],
+    ["camelrun://docs/quickstart", docsQuickstart.rawText],
+    ["camelrun://docs/workflows", docsWorkflows.rawText],
+    ["camelrun://docs/evals", docsEvals.rawText],
+  ] as const) {
+    const readRes = await rpcMcp("/mcp", "resources/read", { uri });
+    assert.equal(readRes.status, 200);
+    assert.equal(readRes.msg.error, undefined, `resources/read ${uri}: ${JSON.stringify(readRes.msg.error)}`);
+    assert.deepEqual(readRes.msg.result?.contents, [{ uri, mimeType: "text/markdown", text: expectedText }]);
+  }
+
+  const readSkillRes = await rpcMcp("/v2/mcp", "resources/read", { uri: "camelrun://skills/ops/deploy-check" });
+  assert.equal(readSkillRes.status, 200);
+  assert.deepEqual(readSkillRes.msg.result?.contents, [{
+    uri: "camelrun://skills/ops/deploy-check",
+    mimeType: "text/markdown",
+    text: "# Deploy Check\nAlways verify typecheck and tests.\n",
+  }]);
+
+  const missingDocRes = await rpcMcp("/v2/mcp", "resources/read", { uri: "camelrun://docs/does-not-exist" });
+  assert.equal(missingDocRes.status, 200);
+  assert.equal(missingDocRes.msg.error?.code, -32002);
+
+  const unknownUriRes = await rpcMcp("/v2/mcp", "resources/read", { uri: "camelrun://other/missing" });
+  assert.equal(unknownUriRes.status, 200);
+  assert.equal(unknownUriRes.msg.error?.code, -32602);
+
+  const templatesRes = await rpcMcp("/v2/mcp", "resources/templates/list");
+  assert.equal(templatesRes.status, 200);
+  const templateUris = new Set(
+    ((templatesRes.msg.result?.resourceTemplates ?? []) as Array<{ uriTemplate: string }>).map((x) => x.uriTemplate),
+  );
+  assert.ok(templateUris.has("camelrun://docs/{topic}"));
+  assert.ok(templateUris.has("camelrun://skills/{+slug}"));
+
+  const promptsRes = await rpcMcp("/v2/mcp", "prompts/list");
+  assert.equal(promptsRes.status, 200);
+  assert.deepEqual(promptsRes.msg.result?.prompts, []);
+
+  const missingPromptRes = await rpcMcp("/v2/mcp", "prompts/get", { name: "does-not-exist" });
+  assert.equal(missingPromptRes.status, 200);
+  assert.equal(missingPromptRes.msg.error?.code, -32602);
+
+  const logRes = await rpcMcp("/v2/mcp", "logging/setLevel", { level: "info" });
+  assert.equal(logRes.status, 200);
+  assert.deepEqual(logRes.msg.result, {});
+
+  const pingRes = await rpcMcp("/v2/mcp", "ping");
+  assert.equal(pingRes.status, 200);
+  assert.deepEqual(pingRes.msg.result, {});
+
+  const completeRes = await rpcMcp("/v2/mcp", "completion/complete", {
+    ref: { type: "ref/resource", uri: "camelrun://docs/{topic}" },
+    argument: { name: "topic", value: "ov" },
+  });
+  assert.equal(completeRes.status, 200);
+  assert.deepEqual(completeRes.msg.result?.completion?.values, ["overview"]);
 
   // Definitions (including secret redaction of mcpServers[].headers & tools[].headers)
   const upsertDef = await callTenantTool("upsert_definition", {
@@ -1024,6 +1133,15 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.equal((await callWithToken(mcpOnlyKey, "whoami", {})).isError, false);
   assert.equal((await callWithToken(mcpOnlyKey, "list_models", {})).isError, false);
   assert.equal((await callWithToken(mcpOnlyKey, "read_docs", {})).isError, false);
+  const mcpOnlyResources = await rpcMcp("/v2/mcp", "resources/list", {}, mcpOnlyKey);
+  assert.equal(mcpOnlyResources.status, 200);
+  assert.ok(
+    !(mcpOnlyResources.msg.result?.resources as Array<{ uri: string }>).some((r) => r.uri.startsWith("camelrun://skills/")),
+    "scopes:[mcp] must not expose tenant skill resources",
+  );
+  const mcpOnlySkillRead = await rpcMcp("/v2/mcp", "resources/read", { uri: "camelrun://skills/ops/deploy-check" }, mcpOnlyKey);
+  assert.equal(mcpOnlySkillRead.status, 200);
+  assert.equal(mcpOnlySkillRead.msg.error?.code, -32602);
   for (const [toolName, toolArgs] of [
     ["list_agents", {}],
     ["get_billing", {}],
@@ -1157,8 +1275,60 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
     agent2.agentToken,
   );
   assert.equal(agentInitRes.status, 200);
+  const agentInitParsed = await readMcpResponse(agentInitRes);
+  assert.ok(agentInitParsed.resultMsg?.result?.capabilities?.resources, "per-agent initialize advertises resources");
+  assert.ok(agentInitParsed.resultMsg?.result?.capabilities?.prompts, "per-agent initialize advertises prompts");
+  assert.ok(agentInitParsed.resultMsg?.result?.capabilities?.logging, "per-agent initialize advertises logging");
+  assert.ok(agentInitParsed.resultMsg?.result?.capabilities?.completions, "per-agent initialize advertises completions");
   const sessionNoElicit = agentInitRes.headers.get("mcp-session-id");
   assert.ok(sessionNoElicit && sessionNoElicit.endsWith("."), `unexpected session: ${sessionNoElicit}`);
+
+  const agentResources = await rpcMcp(`/v2/agents/${agent2.key}/mcp`, "resources/list", {}, agent2.agentToken);
+  assert.equal(agentResources.status, 200);
+  const agentResourceList = agentResources.msg.result?.resources as Array<{ uri: string; mimeType?: string }>;
+  assert.ok(agentResourceList.some((r) => r.uri === "camelrun://docs/index"));
+  assert.ok(agentResourceList.some((r) => r.uri === "camelrun://docs/overview"));
+  assert.ok(!JSON.stringify(agentResourceList).includes("TOP_SECRET_INSTRUCTIONS_NEVER_SHOWN"));
+
+  const agentReadOverview = await rpcMcp(
+    `/v2/agents/${agent2.key}/mcp`,
+    "resources/read",
+    { uri: "camelrun://docs/overview" },
+    agent2.agentToken,
+  );
+  assert.equal(agentReadOverview.status, 200);
+  assert.match(agentReadOverview.msg.result?.contents?.[0]?.text ?? "", /azure\/gpt-6-luna/);
+  assert.match(agentReadOverview.msg.result?.contents?.[0]?.text ?? "", /\$1 in starter credit/);
+
+  const agentMissingDoc = await rpcMcp(
+    `/v2/agents/${agent2.key}/mcp`,
+    "resources/read",
+    { uri: "camelrun://docs/does-not-exist" },
+    agent2.agentToken,
+  );
+  assert.equal(agentMissingDoc.status, 200);
+  assert.equal(agentMissingDoc.msg.error?.code, -32002);
+
+  const agentTemplates = await rpcMcp(`/v2/agents/${agent2.key}/mcp`, "resources/templates/list", {}, agent2.agentToken);
+  assert.equal(agentTemplates.status, 200);
+  assert.deepEqual(
+    ((agentTemplates.msg.result?.resourceTemplates ?? []) as Array<{ uriTemplate: string }>).map((x) => x.uriTemplate),
+    ["camelrun://docs/{topic}"],
+  );
+  const agentPrompts = await rpcMcp(`/v2/agents/${agent2.key}/mcp`, "prompts/list", {}, agent2.agentToken);
+  assert.equal(agentPrompts.status, 200);
+  assert.deepEqual(agentPrompts.msg.result?.prompts, []);
+  assert.deepEqual((await rpcMcp(`/v2/agents/${agent2.key}/mcp`, "logging/setLevel", { level: "warning" }, agent2.agentToken)).msg.result, {});
+  assert.deepEqual((await rpcMcp(`/v2/agents/${agent2.key}/mcp`, "ping", {}, agent2.agentToken)).msg.result, {});
+  assert.deepEqual(
+    (await rpcMcp(
+      `/v2/agents/${agent2.key}/mcp`,
+      "completion/complete",
+      { ref: { type: "ref/resource", uri: "camelrun://docs/{topic}" }, argument: { name: "topic", value: "ov" } },
+      agent2.agentToken,
+    )).msg.result?.completion?.values,
+    ["overview"],
+  );
 
   const agentToolsRes = await postMcp(
     `/v2/agents/${agent2.key}/mcp`,
@@ -1350,6 +1520,172 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.equal(followerState.json().model, "camelrun/default");
   const followers = await callTenantTool("list_agents", { prefix: "mcp-default-follower" });
   assert.equal(followers.json().agents[0].keyScope, "mcp-keys");
+
+  // ---- E. Protocol version negotiation (no upper bound) & client-compatibility headers ----
+
+  for (const [mcpPath, token] of [
+    ["/v2/mcp", tenant.apiKey],
+    ["/mcp", tenant.apiKey],
+    [`/v2/agents/${agent2.key}/mcp`, agent2.agentToken],
+  ] as const) {
+    // Known supported versions echo back
+    for (const knownVersion of ["2025-03-26", "2025-06-18", "2025-11-25"]) {
+      const res = await rpcMcp(mcpPath, "initialize", {
+        protocolVersion: knownVersion,
+        capabilities: {},
+        clientInfo: { name: "compat-client", version: "1.0.0" },
+      }, token);
+      assert.equal(res.status, 200, `${mcpPath} init ${knownVersion}`);
+      assert.equal(res.msg.result?.protocolVersion, knownVersion, `${mcpPath} echo ${knownVersion}`);
+    }
+
+    // Future protocol versions succeed and negotiate down to our latest supported version
+    for (const futureVersion of ["2026-11-05", "2099-01-01"]) {
+      const initFuture = await rpcMcp(mcpPath, "initialize", {
+        protocolVersion: futureVersion,
+        capabilities: {},
+        clientInfo: { name: "future-client", version: "2.0.0" },
+      }, token);
+      assert.equal(initFuture.status, 200, `${mcpPath} init ${futureVersion}`);
+      assert.equal(initFuture.msg.result?.protocolVersion, "2025-11-25", `${mcpPath} future ${futureVersion}`);
+
+      const notified = await postMcp(
+        mcpPath,
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        token,
+        { "MCP-Protocol-Version": futureVersion },
+      );
+      assert.equal(notified.status, 202, `${mcpPath} notifications/initialized ${futureVersion}`);
+      await notified.body?.cancel();
+
+      for (const method of ["tools/list", "resources/list"] as const) {
+        const res = await rpcMcp(mcpPath, method, {}, token, { "MCP-Protocol-Version": futureVersion });
+        assert.equal(res.status, 200, `${mcpPath} ${method} header ${futureVersion}`);
+        assert.equal(res.msg.error, undefined, `${mcpPath} ${method} ${futureVersion}: ${JSON.stringify(res.msg.error)}`);
+      }
+      const readRes = await rpcMcp(
+        mcpPath,
+        "resources/read",
+        { uri: "camelrun://docs/index" },
+        token,
+        { "MCP-Protocol-Version": futureVersion },
+      );
+      assert.equal(readRes.status, 200);
+      assert.match(readRes.msg.result?.contents?.[0]?.text ?? "", /CamelRun v2 Documentation Index/);
+    }
+
+    // Garbage MCP-Protocol-Version headers deterministically fail with 400 -32000
+    for (const badVersion of ["not-a-version", "2026-99-99"]) {
+      const badRes = await rpcMcp(mcpPath, "tools/list", {}, token, { "MCP-Protocol-Version": badVersion });
+      assert.equal(badRes.status, 400, `${mcpPath} bad version ${badVersion}`);
+      assert.equal(badRes.msg.error?.code, -32000);
+    }
+
+    // GET and DELETE with a future MCP-Protocol-Version still answer 405 cleanly
+    for (const httpMethod of ["GET", "DELETE"] as const) {
+      const res = await worker.fetch(`${origin}${mcpPath}`, {
+        method: httpMethod,
+        headers: { Authorization: `Bearer ${token}`, "MCP-Protocol-Version": "2099-01-01" },
+      });
+      assert.equal(res.status, 405, `${httpMethod} ${mcpPath}`);
+      assert.equal(res.headers.get("allow"), "POST");
+    }
+
+    // Accept header relaxation (exact JSON/wildcard ranges, or omitted) on JSON requests & notifications
+    for (const acceptHeader of [
+      "application/json",
+      "application/*",
+      "application/json; charset=utf-8; q=0.8",
+      "*/*",
+      undefined,
+    ] as const) {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": "2026-11-05",
+      };
+      if (acceptHeader !== undefined) headers.Accept = acceptHeader;
+
+      const listRes = await worker.fetch(`${origin}${mcpPath}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: rpcId++, method: "tools/list", params: {} }),
+      });
+      assert.equal(listRes.status, 200, `${mcpPath} Accept=${String(acceptHeader)}`);
+      const listParsed = await readMcpResponse(listRes);
+      assert.ok(Array.isArray(listParsed.resultMsg?.result?.tools));
+
+      const notifRes = await worker.fetch(`${origin}${mcpPath}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      });
+      assert.equal(notifRes.status, 202, `${mcpPath} notification Accept=${String(acceptHeader)}`);
+      await notifRes.body?.cancel();
+    }
+  }
+
+  // Unacceptable Accept headers on tools/call still fail with 406 and do NOT execute the tool
+  for (const badAccept of [
+    "application/json-seq",
+    "application/json;q=0",
+    "application/json;q=0, */*",
+    "application/json-seq, text/event-stream",
+    "text/event-stream",
+  ]) {
+    const rejected = await postMcp(
+      "/v2/mcp",
+      {
+        jsonrpc: "2.0",
+        id: rpcId++,
+        method: "tools/call",
+        params: { name: "upsert_agent", arguments: { key: "mcp-accept-rejected" } },
+      },
+      tenant.apiKey,
+      { Accept: badAccept },
+    );
+    assert.equal(rejected.status, 406, `JSON tools/call Accept=${badAccept}`);
+    await rejected.body?.cancel();
+  }
+  const notCreated = await worker.fetch(`${origin}/v2/agents/mcp-accept-rejected`, {
+    headers: { Authorization: `Bearer ${tenant.apiKey}` },
+  });
+  assert.equal(notCreated.status, 404, "406-rejected tools/call must not execute upsert_agent");
+  await notCreated.body?.cancel();
+
+  // Streaming tools/call (progressToken present) accepts text/* and text/event-stream, rejects non-SSE Accept with 406
+  for (const goodSseAccept of ["text/*", "text/event-stream"]) {
+    const okRes = await postMcp(
+      "/v2/mcp",
+      {
+        jsonrpc: "2.0",
+        id: rpcId++,
+        method: "tools/call",
+        params: { name: "read_docs", arguments: {}, _meta: { progressToken: "pt-accept-sse" } },
+      },
+      tenant.apiKey,
+      { Accept: goodSseAccept },
+    );
+    assert.equal(okRes.status, 200, `SSE tools/call Accept=${goodSseAccept}`);
+    const parsed = await readMcpResponse(okRes);
+    assert.match(parsed.contentType, /text\/event-stream/);
+    assert.equal(parsed.resultMsg?.result?.isError, undefined);
+  }
+  for (const badSseAccept of ["application/json-seq", "application/json", "application/json, text/event-stream;q=0"]) {
+    const badRes = await postMcp(
+      "/v2/mcp",
+      {
+        jsonrpc: "2.0",
+        id: rpcId++,
+        method: "tools/call",
+        params: { name: "read_docs", arguments: {}, _meta: { progressToken: "pt-accept-sse-bad" } },
+      },
+      tenant.apiKey,
+      { Accept: badSseAccept },
+    );
+    assert.equal(badRes.status, 406, `SSE tools/call Accept=${badSseAccept}`);
+    await badRes.body?.cancel();
+  }
 });
 
 test("v2 ingress routes /mcp, /v2/mcp, /v2/agents/:id/mcp, and protected-resource metadata directly to V2", async (t) => {
