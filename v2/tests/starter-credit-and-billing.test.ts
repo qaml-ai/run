@@ -2018,3 +2018,199 @@ test("starter-credit 402 insufficient_credits message names remaining credit and
   assert.ok(mcpErrText.includes('requested "azure/gpt-6.1-terra"'), mcpErrText);
   assert.ok(mcpErrText.includes("Nothing was started"), mcpErrText);
 });
+
+test("Hosted MCP delegate_task defaults to azure/gpt-6-luna on starter-credit accounts and keeps azure/gpt-6.2-sol on funded accounts", async t => {
+  const makeAccount = async (cash: number) => {
+    const { ctx, drain } = objectState(t);
+    const env = {
+      DEFAULT_MODEL: "azure/gpt-6.1-terra",
+      AZURE_OPENAI_LUNA_ENDPOINT: "https://luna.example.test",
+      AZURE_OPENAI_LUNA_API_KEY: "test-luna",
+      AZURE_OPENAI_SOL_ENDPOINT: "https://terra.example.test",
+      AZURE_OPENAI_SOL_API_KEY: "test-terra",
+      CAMELFS_PREWARM: "off",
+      ALLOW_DEV_VAULT_SECRET: "1",
+      TENANT_DO: { idFromName: (name: string) => name, get: () => tenant },
+    } as unknown as Env;
+    const tenant = new TenantDO(ctx, env);
+    await tenant.initTenant({
+      tenantId: "test", name: "fixture", initialCreditsUsd: cash, initialStarterCreditUsd: 1,
+      initialInfraCreditUsd: 5, monthlyCapUsd: 0, keyId: "test", keyPrefix: "test", keyHash: "fixture-hash",
+    });
+    await tenant.configureAbuseIdentity({ kind: "self_serve", email: "user@example.test", verified: true, provider: "github" });
+    const agents = bindTestAgents(t, env);
+    const key = await mintTenantApiKey("test");
+    await tenant.createApiKey({ id: key.id, name: "owner", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+    const flush = async () => {
+      for (let i = 0; i < 4; i++) {
+        await drain();
+        for (const s of agents.states.values()) await s.drain();
+      }
+    };
+    return { ctx, flush, env, key };
+  };
+
+  const modelsSeen: Array<{ host: string; model: string }> = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input, init);
+    const url = new URL(req.url);
+    if (url.hostname === "github.com" && url.pathname === "/acme/public.git/info/refs") {
+      return new Response("", { status: 200 });
+    }
+    assert.ok(url.hostname === "luna.example.test" || url.hostname === "terra.example.test", `unexpected fetch: ${req.url}`);
+    const body = JSON.parse(await req.text()) as { model: string };
+    modelsSeen.push({ host: url.hostname, model: body.model });
+    return azureText(JSON.stringify({
+      branch: "camelrun/fix-1234",
+      head: "a".repeat(40),
+      base: "b".repeat(40),
+      summary: "Fixed.",
+      testsPassed: true,
+    }), 100, 20);
+  });
+
+  const callDelegate = async (acc: Awaited<ReturnType<typeof makeAccount>>, task: string) => {
+    const res = await app.fetch(new Request("https://test/v2/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${acc.key.token}`, "content-type": "application/json", accept: MCP_ACCEPT },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "delegate_task", arguments: { repo: "acme/public", task, mode: "patch" } },
+      }),
+    }), acc.env, acc.ctx as unknown as ExecutionContext);
+    assert.equal(res.status, 200, await res.clone().text());
+    const parsed = await readMcpResponse(res);
+    assert.equal(parsed.resultMsg?.result?.isError, undefined, JSON.stringify(parsed));
+    const view = JSON.parse(String(parsed.resultMsg?.result?.content?.[0]?.text ?? "{}")) as Record<string, unknown>;
+    const agentRes = await app.fetch(new Request("https://test/v2/agents/patch-acme--public", {
+      headers: { authorization: `Bearer ${acc.key.token}` },
+    }), acc.env, acc.ctx as unknown as ExecutionContext);
+    assert.equal(agentRes.status, 200);
+    const agent = await agentRes.json() as { model: string };
+    await acc.flush();
+    return { view, agentModel: agent.model };
+  };
+
+  // 1. Starter-credit-only account omits model -> resolves to azure/gpt-6-luna
+  {
+    modelsSeen.length = 0;
+    const starter = await makeAccount(0);
+    const out = await callDelegate(starter, "Fix issue #1");
+    assert.equal(out.view.model, "azure/gpt-6-luna");
+    assert.equal(out.agentModel, "azure/gpt-6-luna");
+    assert.deepEqual(modelsSeen, [{ host: "luna.example.test", model: "gpt-6-luna" }]);
+  }
+
+  // 2. Funded account omits model -> keeps preset model azure/gpt-6.2-sol
+  {
+    modelsSeen.length = 0;
+    const funded = await makeAccount(5);
+    const out = await callDelegate(funded, "Fix issue #2");
+    assert.equal(out.view.model, "azure/gpt-6.2-sol");
+    assert.equal(out.agentModel, "azure/gpt-6.2-sol");
+    assert.deepEqual(modelsSeen, [{ host: "terra.example.test", model: "gpt-6.2-sol" }]);
+  }
+});
+
+test("admitPaidTool uses starterCreditRefusal when starter credit is left and avoids repeating luna", async t => {
+  const engineOf = (obj: InstanceType<typeof AgentDO>) =>
+    (obj as unknown as { ensurePiEngine(): import("../worker/src/pi/agent-engine.ts").PiAgentEngine }).ensurePiEngine();
+
+  // Case 1: Active azure/gpt-6-luna run has exhausted $0.50 remaining starter credit.
+  {
+    const { env, settle } = await setup(t, 0);
+    await settle("use-half-starter", 0.5);
+    const state = objectState(t);
+    const agent = new AgentDO(state.ctx, env);
+    await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: STARTER_CREDIT_MODEL, builtins: ["web_search"] });
+    const usage = { inputTokens: 0, outputTokens: 0, costUsd: 0.5, vmMs: 0, agentMs: 0 };
+    state.db.prepare("INSERT INTO runs (id, status, prompt, usage_json, started_at, billing_model) VALUES (?, 'input_required', '', ?, 1, ?)")
+      .run("luna-exhausted", JSON.stringify(usage), STARTER_CREDIT_MODEL);
+    env.AI = { websearch: async () => assert.fail("unfunded search reached provider") } as unknown as Ai;
+    const woken = new AgentDO(state.ctx, env);
+    await woken.getState();
+    await assert.rejects(
+      () => engineOf(woken).executeRegisteredTool("web_search", { query: "test" }, "search", true),
+      (err: unknown) => err instanceof ApiError
+        && err.status === 402
+        && err.code === "insufficient_credits"
+        && err.starterCreditModel === STARTER_CREDIT_MODEL
+        && err.message.includes(`Your $0.50 free starter credit only covers model "${STARTER_CREDIT_MODEL}".`)
+        && !err.message.includes(`requested "${STARTER_CREDIT_MODEL}"`)
+        && err.message.includes("https://run.camelai.com/console/settings/billing"),
+    );
+  }
+
+  // Case 2: Active non-Luna run with $0.0001 cash and $0.50 starter credit cannot cover $0.00025 web_search.
+  {
+    const { env, tenant, settle } = await setup(t, 0.0001);
+    await settle("use-half-starter", 0.5);
+    const state = objectState(t);
+    const agent = new AgentDO(state.ctx, env);
+    await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: "azure/gpt-6.1-terra", builtins: ["web_search"] });
+    const usage = { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0, agentMs: 0 };
+    state.db.prepare("INSERT INTO runs (id, status, prompt, usage_json, started_at, billing_model) VALUES (?, 'input_required', '', ?, 1, ?)")
+      .run("terra-tiny-cash", JSON.stringify(usage), "azure/gpt-6.1-terra");
+    env.AI = { websearch: async () => assert.fail("unfunded search reached provider") } as unknown as Ai;
+    const woken = new AgentDO(state.ctx, env);
+    await woken.getState();
+    assert.equal((await tenant.getMe()).starterCreditUsd, 0.5);
+    await assert.rejects(
+      () => engineOf(woken).executeRegisteredTool("web_search", { query: "test" }, "search", true),
+      (err: unknown) => err instanceof ApiError
+        && err.status === 402
+        && err.code === "insufficient_credits"
+        && err.starterCreditModel === STARTER_CREDIT_MODEL
+        && err.message.includes(`Your $0.50 free starter credit only covers model "${STARTER_CREDIT_MODEL}" (requested "azure/gpt-6.1-terra")`)
+        && err.message.includes("https://run.camelai.com/console/settings/billing"),
+    );
+  }
+});
+
+test("assertVmComputeCredits counts starter credit for BYOK and returns starterCreditRefusal for non-BYOK when starter credit remains", async t => {
+  const { env, tenant, settle } = await setup(t, 0);
+  env.ALLOW_DEV_VAULT_SECRET = "1";
+  await tenant.grantInfraCredit({ amountUsd: -5, refId: "drain-infra", note: null });
+  await settle("use-quarter-starter", 0.25);
+  await tenant.setProviderSecret("openai", "sk-byok");
+  assert.equal((await tenant.getInfraCredit())?.remainingUsd, 0);
+  assert.equal((await tenant.getMe()).starterCreditUsd, 0.75);
+
+  const state = objectState(t);
+  const agent = new AgentDO(state.ctx, env);
+  await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: "openai/gpt-4o", builtins: ["bash"] });
+  const engine = (agent as unknown as {
+    ensurePiEngine(): {
+      assertVmComputeCredits(cfg: import("../worker/src/types.ts").AgentConfig): Promise<{ isByok: boolean; model: string }>;
+    };
+  }).ensurePiEngine();
+
+  const byokCfg = { id: "agent", key: "agent", tenantId: "test", model: "openai/gpt-4o" } as import("../worker/src/types.ts").AgentConfig;
+  const mockCfg = { id: "agent", key: "agent", tenantId: "test", model: "mock/test" } as import("../worker/src/types.ts").AgentConfig;
+
+  // 1. BYOK with $0 cash, $0 infra, $0.75 starter credit is admitted.
+  assert.deepEqual(await engine.assertVmComputeCredits(byokCfg), { isByok: true, model: "openai/gpt-4o" });
+
+  // 2. Non-BYOK mock/test with $0 cash and $0.75 starter credit uses starterCreditRefusal.
+  await assert.rejects(
+    () => engine.assertVmComputeCredits(mockCfg),
+    (err: unknown) => err instanceof ApiError
+      && err.status === 402
+      && err.code === "insufficient_credits"
+      && err.starterCreditModel === STARTER_CREDIT_MODEL
+      && err.message.includes(`Your $0.75 free starter credit only covers model "${STARTER_CREDIT_MODEL}" (requested "mock/test")`),
+  );
+
+  // 3. Exhaust remaining starter credit -> BYOK VM is refused with exhausted message.
+  await settle("drain-starter", 0.75);
+  assert.equal((await tenant.getMe()).starterCreditUsd, 0);
+  await assert.rejects(
+    () => engine.assertVmComputeCredits(byokCfg),
+    (err: unknown) => err instanceof ApiError
+      && err.status === 402
+      && err.code === "insufficient_credits"
+      && err.message === "Tenant balance is exhausted. Top up credits or add infra credit before running VM compute.",
+  );
+});

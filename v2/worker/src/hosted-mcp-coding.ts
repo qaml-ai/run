@@ -150,7 +150,7 @@ const codingToolSchemas = lazy(() => ({
       .describe("pr (default: commits, pushes, opens a PR; stored GitHub token required) or patch (read-only clone, public repos need no token, commits locally without pushing for task_artifacts)"),
     budgetUsd: z.number().positive().max(DELEGATE_MAX_BUDGET_USD).optional()
       .describe(`Spend limit of this task in USD (default ${DELEGATE_DEFAULT_BUDGET_USD})`),
-    model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's, azure/gpt-6.2-sol; pass azure/gpt-6-luna for the $1 starter credit, others need balance or BYOK)"),
+    model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's, azure/gpt-6.2-sol; starter-credit-only accounts default to azure/gpt-6-luna, other models need balance or BYOK)"),
     preset: z.string().min(1).optional().describe("Agent preset (default camelrun/coder in pr mode, camelrun/coder-patch in patch mode)"),
     credential: z.string().min(1).max(128).optional()
       .describe("Key of the stored credential with the GitHub token (default: the first of github-<owner>-<repo>, github-<owner>, github that exists; omitted for public repos in patch mode)"),

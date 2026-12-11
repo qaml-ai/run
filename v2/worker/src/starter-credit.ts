@@ -34,6 +34,23 @@ export function isInternalBilling(billing: Pick<PlatformBilling, "billingMode"> 
   return configuredFirstParty || billing?.billingMode === "internal";
 }
 
+/** Whether a tenant runs solely on starter credit (no cash balance, positive starter credit, not internal billing). */
+export function isStarterOnlyBilling(billing: PlatformBilling | null | undefined, configuredFirstParty = false): boolean {
+  return Boolean(billing) && (billing?.balanceUsd ?? 0) <= 0 && (billing?.starterCreditUsd ?? 0) > 0 && !isInternalBilling(billing, configuredFirstParty);
+}
+
+/** Resolves an omitted preset model to the tenant's starter-aware default when the account has only starter credit. */
+export async function resolveStarterPresetModel(opts: {
+  explicitModel?: string;
+  configuredFirstParty: boolean;
+  getProfile?: () => Promise<(PlatformBilling & { defaultModel?: string; effectiveDefaultModel?: string; starterCreditModel?: string }) | null>;
+}): Promise<string | undefined> {
+  if (opts.explicitModel || typeof opts.getProfile !== "function") return opts.explicitModel;
+  const profile = await opts.getProfile();
+  if (!isStarterOnlyBilling(profile, opts.configuredFirstParty)) return undefined;
+  return profile!.effectiveDefaultModel ?? profile!.starterCreditModel ?? profile!.defaultModel ?? STARTER_CREDIT_MODEL;
+}
+
 /** Whether the monthly cap refuses work: always for prepaid tenants, only with a hard cap for internal ones. */
 export function monthlyCapEnforced(billing: PlatformBilling | null | undefined, configuredFirstParty = false): boolean {
   if ((billing?.monthlyCapUsd ?? 0) <= 0) return false;

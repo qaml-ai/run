@@ -48,11 +48,12 @@ export function starterCreditRefusal(
     ? `Your ${formatStarterCreditUsd(remainingUsd)} free starter credit`
     : "Your free starter credit";
   const requested = requestedModel?.trim();
-  const lead = requested
-    ? `${amount} only covers model "${starterModel}" (requested "${requested}"). Pass model: "${starterModel}" to run for free now. `
+  const otherModel = requested && requested.toLowerCase() !== starterModel.toLowerCase() ? requested : undefined;
+  const lead = otherModel
+    ? `${amount} only covers model "${starterModel}" (requested "${otherModel}"). Pass model: "${starterModel}" to run for free now. `
     : `${amount} only covers model "${starterModel}". `;
   return `${lead}Starter credit covers ${starterModel} on our keys. To use other models free of model charges, ` +
-    `add your own provider key (BYOK); your starter credit still covers agent time and VM. Or add credits at ${STARTER_CREDIT_BILLING_URL} to use ${requested ? "this model" : "other models"} on our keys.`;
+    `add your own provider key (BYOK); your starter credit still covers agent time and VM. Or add credits at ${STARTER_CREDIT_BILLING_URL} to use ${otherModel ? "this model" : "other models"} on our keys.`;
 }
 
 /** The configured first-party reserve tenants: explicit config, read the same way as `platformCreditReserve`. */

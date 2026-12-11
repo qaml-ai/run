@@ -43,8 +43,8 @@ for event in stream:
 print()
 print(stream.result["status"])  # the settled RunRecord
 
-# New accounts get $1 in free starter credit covering `azure/gpt-6-luna` on platform keys
-# (and default to it when `model` is omitted); other models need added balance or BYOK.
+# Default model is `azure/gpt-6-luna` (unless overridden). New accounts get $1 in free starter
+# credit covering only `azure/gpt-6-luna` on platform keys; other models need added balance or BYOK.
 
 # Read the conversation back.
 for message in agent.history(limit=20):

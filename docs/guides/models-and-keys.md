@@ -93,9 +93,7 @@ removed, at most 500 characters) and, when it is recognisable, `providerError`: 
 `/v2/decisions` (which said `provider_error` before).
 
 **The default model.** An account can choose its default model (console: Settings › Models; API:
-`PATCH /v2/settings` with `{ "defaultModel": "<id>" }`, `null` to clear). Without one, it is the platform's
-`DEFAULT_MODEL` (`azure/gpt-6-luna` on run.camelai.com), or the starter credit's model while the account has only
-starter credit.
+`PATCH /v2/settings` with `{ "defaultModel": "<id>" }`, `null` to clear). Without one, the default model is `azure/gpt-6-luna` on run.camelai.com (the platform's `DEFAULT_MODEL`; on deployments with another `DEFAULT_MODEL`, starter-credit-only accounts still default to `azure/gpt-6-luna`).
 
 - An agent made without a model stores `camelrun/default` and follows the default: it runs on the account default,
   and on the platform default while there is none, so a change of either reaches it at its next run. A run under way
@@ -119,8 +117,7 @@ OpenRouter, Anthropic, OpenAI, Gemini, Bedrock and so on), so a new account can 
 adding credit. A BYOK run needs a balance, infra credit or starter credit above $0 to start; with none, it is refused
 with `insufficient_credits`.
 
-On the platform's keys, starter credit pays only for the starter model (`azure/gpt-6-luna`). Other models there,
-including `:free` models on the platform's OpenRouter, need credit you add; the refusal says so and points to BYOK.
+On the platform's keys, the $1 starter credit covers only `azure/gpt-6-luna`. Other models there, including `:free` models on the platform's OpenRouter, need added balance or BYOK; the refusal says so and points to BYOK.
 See [pricing](../pricing.md).
 
 ## Choosing a model

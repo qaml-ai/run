@@ -6,7 +6,7 @@ If you are a coding agent setting up camelRun or calling it for the first time, 
 
 **Starter credit and default model:**
 - New accounts include **$1 in free starter credit** and **$5 in infrastructure credit** for bring-your-own-key (BYOK) runs.
-- On platform keys, the **$1 starter credit only covers `azure/gpt-6-luna`**. Starter-credit accounts default to `azure/gpt-6-luna` when `model` is omitted or `camelrun/default` (funded accounts follow the deployment's `DEFAULT_MODEL` — `azure/gpt-6-luna` on `run.camelai.com`, or `azure/gpt-6.1-terra` where configured — or their account default set via `PATCH /v2/settings`).
+- The default model is `azure/gpt-6-luna` (when `model` is omitted or `camelrun/default`, unless overridden in account settings via `PATCH /v2/settings`). On platform keys, the **$1 starter credit covers only `azure/gpt-6-luna`**; other models need added balance or BYOK.
 - Other platform-billed models (including `claude-*`, `gpt-*`, `gemini/*`, and `openrouter/*`) require added credit (<https://run.camelai.com/console/settings/billing>) or your own provider key (BYOK, where starter and infrastructure credit cover agent time and VM compute for any model).
 - When calling the Claude Managed Agents or OpenAI Agents compatibility APIs (`POST /anthropic/v1/sessions`, `POST /openai/v1/agents/sessions`), starter-credit accounts must pass `model: "azure/gpt-6-luna"` (not `claude-*` or `gpt-*`) or `"camelrun/default"` until they add credits or a BYOK key.
 - Clients: `@camelai/run` 2.x (TypeScript/npm), `camelai-run` 2.x (Python/PyPI), `@camelai/camelrun` 2.x (CLI), or Hosted MCP (`https://run.camelai.com/mcp`) with a `cr_live_...` API key (the v1 `/v1` API was retired on 2026-11-21 and answers `410 V1_OPERATION_RETIRED`).
