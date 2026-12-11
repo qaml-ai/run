@@ -24,18 +24,31 @@ function cacheRoot(path: string): string | undefined {
   return root;
 }
 
-type File = { path: string; type: string };
+type File = { path: string; type: string; size?: number };
 
-export async function hasIgnoreNegation(files: File[], read: (path: string) => Promise<{ content: string | null }>): Promise<boolean> {
-  for (const { path, type } of files) {
-    if (type !== "file" || !(path === ".gitignore" || path.endsWith("/.gitignore"))) continue;
-    const { content } = await read(path);
-    if (content == null || /^!/m.test(content)) return true;
+export function isIgnoreFile(path: string): boolean {
+  return path === ".gitignore" || path.endsWith("/.gitignore");
+}
+
+export async function hasIgnoreNegation<T extends File>(files: T[], read: (file: T) => Promise<{ content: string | null }>): Promise<boolean> {
+  for (const file of files) {
+    const { path, type, size } = file;
+    if (!isIgnoreFile(path)) continue;
+    if (type !== "file") return true;
+    const { content } = await read(file);
+    if (content == null || content.includes("\0") || /^!/m.test(content)) return true;
+    if (size !== undefined && new TextEncoder().encode(content).length !== size) return true;
   }
   return false;
 }
 
-/** Only discard wholly untracked caches. Check the post-step workspace once, across all chunks. */
+/** A deletion could be the source of a move into any directory, even when the bytes changed. */
+export function hasTrackedDeletion(base: File[], remaining: File[]): boolean {
+  const paths = new Set(remaining.filter((file) => file.type !== "dir").map((file) => file.path));
+  return base.some((file) => file.type !== "dir" && !paths.has(file.path));
+}
+
+/** Only discard wholly untracked caches. Check the immutable ignore files once, across all chunks. */
 export function swarmCheckpointFilter(base: File[], hasNegation: () => Promise<boolean>) {
   const tracked = new Set(base.filter((file) => file.type !== "dir").map((file) => cacheRoot(file.path)));
   let keepAll: boolean | undefined;
@@ -43,7 +56,7 @@ export function swarmCheckpointFilter(base: File[], hasNegation: () => Promise<b
     if (keepAll) return puts;
     const kept = puts.filter(({ path }) => {
       const root = cacheRoot(path);
-      return !root || tracked.has(root);
+      return !root || tracked.has(root) || isIgnoreFile(path);
     });
     if (kept.length === puts.length) return puts;
     // An unreadable rules file or incomplete scan must never cost the caller a file.

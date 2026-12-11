@@ -94,6 +94,7 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
             // Test tenants are operator-made (no VM quota counts them): their VMs would otherwise idle 300 s after a command.
             CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
             CAMELFS_TEST_HOOKS: "true",
+            TEST_EMPTY_LIST: "1",
             DEFAULT_MODEL: "mock/default",
           },
           r2_buckets: [
@@ -189,6 +190,11 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
           bash("echo '*.tmp' > .gitignore && touch debug.log generated.tmp"),
           bash("mkdir -p src/build .cache && echo '!build/' > src/.gitignore && touch src/build/output.js .cache/new"),
           bash("echo '!build/' > src/.gitignore") + bash("rm src/.gitignore && mkdir -p .cache && touch .cache/temp"),
+          bash("mkdir -p .cache && mv dist/tracked .cache/moved && echo edited >> .cache/moved && touch .cache/other"),
+          // .cache sorts before dist. The source deletion arrives after the first 1,000 puts.
+          bash("mkdir -p .cache && touch .cache/f{1..1001} && mv dist/tracked .cache/moved"),
+          // The second checkpoint must see the committed negation despite an empty live listing.
+          bash("echo '!build/' > src/.gitignore") + bash("mkdir -p .cache && touch .cache/new"),
         ],
       }),
     });
@@ -196,7 +202,7 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
       status: string; headCommit: string; forkCommit: string; filesChanged: string[]; filesChangedCount: number; diffStat: { totalFiles: number };
     }> };
     assert.equal(response.status, 200, JSON.stringify(result));
-    const [empty, mixed, moved, updated, nested, removed] = result.items;
+    const [empty, mixed, moved, updated, nested, removed, intoCache, lateDelete, inherited] = result.items;
     assert.equal(empty!.status, "completed", JSON.stringify(empty));
     assert.ok(empty!.forkCommit);
     assert.equal(empty!.headCommit, empty!.forkCommit);
@@ -213,7 +219,12 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
     assert.deepEqual(nested!.filesChanged.sort(), ["src/.gitignore", "src/build/output.js"]);
     assert.equal(nested!.diffStat.totalFiles, 3, "the nested negation also protects .cache/new");
     assert.equal(removed!.status, "completed", JSON.stringify(removed));
-    assert.equal(removed!.filesChangedCount, 1, "the removed negation no longer protects .cache/temp");
+    assert.equal(removed!.filesChangedCount, 2, "deleting a tracked ignore file protects the whole step");
+    for (const [item, count] of [[intoCache, 3], [lateDelete, 1003], [inherited, 2]] as const) {
+      assert.equal(item!.status, "completed", JSON.stringify(item));
+      assert.equal(item!.filesChangedCount, count, JSON.stringify(item));
+      assert.equal(item!.diffStat.totalFiles, count, "the diff must include the retained files");
+    }
     const { vmId } = await t.boot();
     const normal = await t.exec(vmId, "touch node_modules/new");
     assert.deepEqual(normal.commit.filesChanged, ["node_modules/new"]);

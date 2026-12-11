@@ -114,7 +114,7 @@ describe("swarm-repos unit checks", () => {
     let scans = 0;
     const filter = swarmCheckpointFilter([], async () => {
       scans++;
-      return hasIgnoreNegation(files, async (path) => ({ content: path === ".gitignore" ? "build/\n" : "# allow\n!build/\n" }));
+      return hasIgnoreNegation(files, async ({ path }) => ({ content: path === ".gitignore" ? "build/\n" : "# allow\n!build/\n" }));
     });
     assert.deepEqual(await filter(puts), puts);
     assert.deepEqual(await filter([{ path: "node_modules/new" }]), [{ path: "node_modules/new" }]);
@@ -122,6 +122,17 @@ describe("swarm-repos unit checks", () => {
     assert.equal(await hasIgnoreNegation(files, async () => ({ content: "# !comment\n\\!literal\n*.log" })), false);
     const unreadable = swarmCheckpointFilter([], async () => { throw new Error("unreadable"); });
     assert.deepEqual(await unreadable(puts), puts);
+  });
+
+  it("keeps cache candidates on failed, truncated or ambiguous ignore reads", async () => {
+    const base = [{ path: "src/.gitignore", type: "file", size: 8 }];
+    const puts = [{ path: ".cache/destination" }];
+    for (const content of [null, "", "short", "x\0abcdef", "!build/\n"]) {
+      const filter = swarmCheckpointFilter(base, () => hasIgnoreNegation(base, async () => ({ content })));
+      assert.deepEqual(await filter(puts), puts);
+    }
+    const failed = swarmCheckpointFilter(base, () => hasIgnoreNegation(base, async () => { throw new Error("read failed"); }));
+    assert.deepEqual(await failed(puts), puts);
   });
 
   it("computeRepoDiff excludes noise paths when excludeNoise: true", async () => {

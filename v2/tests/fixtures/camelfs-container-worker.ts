@@ -43,6 +43,14 @@ export class AgentDO extends RuntimeAgentDO {
 
 /** The runtime CamelfsLineageDO plus a test-only isolate reset (`ctx.abort`) to simulate full Worker deploys. */
 export class CamelfsLineageDO extends RuntimeCamelfsLineageDO {
+  protected override async vmDaemon<T>(vmId: string, path: string, payload: unknown): Promise<T> {
+    // DirListEntries can return success with no entries if a file disappears during the walk.
+    if (path === "/list_files" && (this.env as Env & { TEST_EMPTY_LIST?: string }).TEST_EMPTY_LIST === "1") {
+      return { entries: [] } as T;
+    }
+    return super.vmDaemon<T>(vmId, path, payload);
+  }
+
   testReset(): void {
     this.ctx.abort("test lineage isolate reset");
   }

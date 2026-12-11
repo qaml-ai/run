@@ -5,7 +5,7 @@ import {
   normalizeRepoPath,
 } from "../camelfs.ts";
 import { ApiError } from "../types.ts";
-import { hasIgnoreNegation, swarmCheckpointFilter } from "../camelfs/swarm-checkpoint.ts";
+import { hasIgnoreNegation, hasTrackedDeletion, swarmCheckpointFilter } from "../camelfs/swarm-checkpoint.ts";
 
 export const DIFF_DEFAULT_MAX_BYTES = 65_536;
 export const DIFF_MAX_BYTES_CAP = 524_288;
@@ -509,8 +509,8 @@ export async function computeRepoDiff(
     if (ent.type === "file") fromMap.set(ent.path, ent);
   }
   const toMap = new Map<string, CamelFsLsEntry>();
-  const filter = opts.excludeNoise && swarmCheckpointFilter(fromLs.entries, () =>
-    hasIgnoreNegation(toLs.entries, (path) => cfs.read(lineage, { at: toCommit, path })));
+  const filter = opts.excludeNoise && !hasTrackedDeletion(fromLs.entries, toLs.entries) && swarmCheckpointFilter(fromLs.entries, () =>
+    hasIgnoreNegation(toLs.entries, ({ path }) => cfs.read(lineage, { at: toCommit, path })));
   for (const ent of filter ? await filter(toLs.entries) : toLs.entries) {
     if (ent.type !== "file") continue;
     if (opts.excludeNoise && !fromMap.has(ent.path) && ent.path.split("/").includes(".git")) continue;

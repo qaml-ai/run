@@ -1,4 +1,4 @@
-import { hasIgnoreNegation, isSwarmItemRef, swarmCheckpointFilter } from "./swarm-checkpoint.ts";
+import { hasIgnoreNegation, isIgnoreFile, isSwarmItemRef, swarmCheckpointFilter } from "./swarm-checkpoint.ts";
 import { DurableObject } from "cloudflare:workers";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
@@ -166,6 +166,7 @@ type TreeUpdate = { path: string; entry: TreeEntry | null };
 
 interface StagedWorkspaceDelta {
   filtered?: boolean;
+  keepAll?: boolean;
   updates: TreeUpdate[];
   deltaIds: string[];
   chunks: number;
@@ -4446,7 +4447,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         const chunk = await (ahead ?? collect(afterPath));
         ahead = null;
         staged.timing.collectWaitMs += Date.now() - waitStart;
-        // Filter before blob admission and upload. Keep the daemon's original cursor and ack the whole chunk.
+        // Only two-phase chunks can be collected again if a later chunk changes the decision.
+        if (filter && (!chunk.deltaId || !Array.isArray(chunk.deletes) || chunk.deletes.length ||
+          chunk.skipped?.length || chunk.puts?.some((put) => isIgnoreFile(put.path)) ||
+          (chunk.hasMore && !chunk.nextAfterPath))) {
+          staged.keepAll = true;
+          filter = undefined;
+        }
         if (filter) {
           const kept = await filter(chunk.puts ?? []);
           if (kept.length !== (chunk.puts?.length ?? 0)) staged.filtered = true;
@@ -4981,15 +4988,27 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const skipped: SkippedFile[] = [];
     const done = (r: { commit: CamelFsVmExecResult["commit"] | null; more: boolean; error?: unknown }) => ({ ...r, timing, chunks, stageMs, publishMs, skipped });
     const vm = this.getVmRow(vmId);
-    const filter = vm?.ref.startsWith("refs/heads/swarm/") && isSwarmItemRef(this.requireLineage().lineage, vm.ref)
-      ? swarmCheckpointFilter(await this.getTreeFast((await this.getCommitFast(vm.head_commit)).tree), async () => {
-          // A later delta chunk may add or remove a nested .gitignore. Inspect the live mount after the command.
-          const { entries } = await this.vmDaemon<{ entries: TreeEntry[] }>(vmId, "/list_files", {
-            vmId, path: "", recursive: true, glob: "**/.gitignore",
-          });
-          return hasIgnoreNegation(entries, (path) => this.vmDaemon<CamelFsReadResponse>(vmId, "/read_file", { vmId, path }));
-        })
-      : undefined;
+    let filter: ReturnType<typeof swarmCheckpointFilter> | undefined;
+    const swarmItem = vm?.ref.startsWith("refs/heads/swarm/") && isSwarmItemRef(this.requireLineage().lineage, vm.ref);
+    // A previous batch may have committed the source deletion before this invocation sees the destination.
+    const pendingKey = `swarm:unfiltered:${vmId}`;
+    let unfiltered = swarmItem && this.ctx.storage.kv.get<boolean>(pendingKey) === true;
+    if (vm && swarmItem && !unfiltered) {
+      // A live directory walk can silently return an empty listing after a concurrent removal.
+      // Read immutable rules instead. Any change to them in the delta disables filtering below.
+      try {
+        const { tree } = await this.getCommitFast(vm.head_commit);
+        if (tree) {
+          const base = await this.getTreeFast(tree);
+          filter = swarmCheckpointFilter(base, () => hasIgnoreNegation(base, async ({ hash }) => {
+            const bytes = await this.getBlobFast(hash);
+            return { content: new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes) };
+          }));
+        }
+      } catch {
+        // The optional filter cannot prove the directory is untracked. Stage everything.
+      }
+    }
     let first = opts.first;
     let last: CamelFsVmExecResult["commit"] | null = null;
     const files: string[] = [];
@@ -4998,7 +5017,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     for (let batch = 0; batch < maxBatches; batch++) {
       try {
         const stageStart = Date.now();
-        const staged = await this.collectWorkspaceDelta(vmId, opts.preserve?.() ?? false, first, filter);
+        let staged = await this.collectWorkspaceDelta(vmId, opts.preserve?.() ?? false, first, filter);
+        // No chunk has been acknowledged yet. A deletion (including a rename source) or rule edit
+        // may sort after the cache writes. Never filter a partial batch or a moving base.
+        if (filter && (staged.more || staged.keepAll || this.getVmRow(vmId)?.head_commit !== vm?.head_commit)) {
+          filter = undefined;
+          if (staged.filtered) staged = await this.collectWorkspaceDelta(vmId, opts.preserve?.() ?? false);
+        }
+        if (swarmItem && staged.more && !unfiltered) {
+          this.ctx.storage.kv.put(pendingKey, true);
+          unfiltered = true;
+        }
         stageMs += Date.now() - stageStart;
         first = undefined;
         chunks += staged.chunks;
@@ -5033,6 +5062,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           await this.ackWorkspaceDelta(vmId, staged);
         }
         if (!staged.more) {
+          if (unfiltered) this.ctx.storage.kv.delete(pendingKey);
           if (last) delete last.pending;
           return done({ commit: last, more: false });
         }
