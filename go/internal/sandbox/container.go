@@ -77,12 +77,17 @@ const execLauncherScript = `_s=""; ` +
 	`if [ -x /usr/bin/setsid ]; then _s=/usr/bin/setsid; ` +
 	`elif [ -x /bin/setsid ]; then _s=/bin/setsid; fi; ` +
 	`if [ -n "$_s" ]; then ` +
-	`"$_s" /bin/sh -c 'printf "__CAMELRUN_PGID__:%s:%s\n" "$1" "$$"; exec /bin/sh -c "$2"' _ "$1" "$2"; ` +
+	`"$_s" /bin/sh -c 'if IFS= read -r _cr_l < "/proc/$$/stat" 2>/dev/null; then ` +
+	`_cr_r="${_cr_l##*) }"; _cr_r="${_cr_r#* }"; _cr_r="${_cr_r#* }"; _cr_pg="${_cr_r%% *}"; _cr_r="${_cr_r#* }"; _cr_sid="${_cr_r%% *}"; ` +
+	`if [ "$_cr_pg" = "$$" ] && [ "$_cr_sid" = "$$" ]; then printf "__CAMELRUN_PGID__:%s:%s\n" "$1" "$$"; ` +
+	`else printf "__CAMELRUN_PGID__:%s:none\n" "$1"; fi; ` +
+	`else printf "__CAMELRUN_PGID__:%s:none\n" "$1"; fi; exec /bin/sh -c "$2"' _ "$1" "$2"; ` +
 	`_rc=$?; exit "$_rc"; ` +
-	`else printf "__CAMELRUN_PGID__:%s:%s\n" "$1" "$$"; exec /bin/sh -c "$2"; fi`
+	`else printf "__CAMELRUN_PGID__:%s:none\n" "$1"; exec /bin/sh -c "$2"; fi`
 
 const killPGIDScript = `pg="$1"; ` +
 	`[ -n "$pg" ] && [ "$pg" -gt 1 ] && [ "$pg" != "$$" ] || exit 1; ` +
+	`[ -r "/proc/$$/stat" ] || exit 1; ` +
 	`kill -9 "-$pg" 2>/dev/null || true; ` +
 	`for f in /proc/[0-9]*/stat; do ` +
 	`[ -r "$f" ] || continue; ` +
@@ -174,6 +179,7 @@ type ContainerDriver struct {
 
 	defaultRuntimeMu sync.Mutex
 	defaultRuntime   string
+	syncDirFn        func(string) error // optional test hook for directory fsync durability checks
 }
 
 // NewContainerDriver validates options and initializes a hardened OCI container sandbox driver.
@@ -493,27 +499,95 @@ func (d *ContainerDriver) receiptsDir(agentID string) (string, error) {
 	return filepath.Join(d.WorkspaceRoot, ".camelrun-receipts", slug), nil
 }
 
+func syncDir(dir string) error {
+	df, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	syncErr := df.Sync()
+	closeErr := df.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+func (d *ContainerDriver) syncDir(dir string) error {
+	if d != nil && d.syncDirFn != nil {
+		return d.syncDirFn(dir)
+	}
+	return syncDir(dir)
+}
+
+func (d *ContainerDriver) mkdirAllSynced(target string, perm os.FileMode, enforcePerm bool) error {
+	clean := filepath.Clean(target)
+	fi, err := os.Stat(clean)
+	if err == nil {
+		if !fi.IsDir() {
+			return fmt.Errorf("%q exists and is not a directory", clean)
+		}
+		if enforcePerm && fi.Mode().Perm() != perm {
+			if chErr := os.Chmod(clean, perm); chErr != nil {
+				return chErr
+			}
+			if sErr := d.syncDir(clean); sErr != nil {
+				return sErr
+			}
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	parent := filepath.Dir(clean)
+	if parent != clean {
+		if pErr := d.mkdirAllSynced(parent, 0o755, false); pErr != nil {
+			return pErr
+		}
+	}
+	if mkErr := os.Mkdir(clean, perm); mkErr != nil {
+		if !errors.Is(mkErr, os.ErrExist) {
+			return mkErr
+		}
+		fi2, stErr := os.Stat(clean)
+		if stErr != nil {
+			return stErr
+		}
+		if !fi2.IsDir() {
+			return fmt.Errorf("%q exists and is not a directory", clean)
+		}
+	}
+	if enforcePerm {
+		if chErr := os.Chmod(clean, perm); chErr != nil {
+			return chErr
+		}
+	}
+	if sErr := d.syncDir(clean); sErr != nil {
+		return sErr
+	}
+	if parent != clean {
+		if sErr := d.syncDir(parent); sErr != nil {
+			return sErr
+		}
+	}
+	return nil
+}
+
 func (d *ContainerDriver) ensureReceiptsDir(agentID string) (string, error) {
 	slug, err := sanitizeAgentSlug(agentID)
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(d.WorkspaceRoot, 0o755); err != nil {
+	if err := d.mkdirAllSynced(d.WorkspaceRoot, 0o755, false); err != nil {
 		return "", fmt.Errorf("create workspace root: %w", err)
 	}
 	base := filepath.Join(d.WorkspaceRoot, ".camelrun-receipts")
-	if err := os.MkdirAll(base, 0o700); err != nil {
+	if err := d.mkdirAllSynced(base, 0o700, true); err != nil {
 		return "", fmt.Errorf("create receipts dir: %w", err)
 	}
-	if err := os.Chmod(base, 0o700); err != nil {
-		return "", fmt.Errorf("chmod receipts dir: %w", err)
-	}
 	dir := filepath.Join(base, slug)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := d.mkdirAllSynced(dir, 0o700, true); err != nil {
 		return "", fmt.Errorf("create agent receipts dir: %w", err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return "", fmt.Errorf("chmod agent receipts dir: %w", err)
 	}
 	return dir, nil
 }
@@ -604,24 +678,33 @@ type containerInspectConfig struct {
 	NetworkDisabled bool              `json:"NetworkDisabled"`
 }
 
+type containerHostMount struct {
+	Type     string `json:"Type"`
+	Source   string `json:"Source"`
+	Target   string `json:"Target"`
+	ReadOnly bool   `json:"ReadOnly"`
+}
+
 type containerHostConfig struct {
-	Binds          []string          `json:"Binds"`
-	NetworkMode    string            `json:"NetworkMode"`
-	Runtime        string            `json:"Runtime,omitempty"`
-	CapAdd         []string          `json:"CapAdd,omitempty"`
-	CapDrop        []string          `json:"CapDrop"`
-	SecurityOpt    []string          `json:"SecurityOpt"`
-	Privileged     bool              `json:"Privileged"`
-	ReadonlyRootfs bool              `json:"ReadonlyRootfs"`
-	Tmpfs          map[string]string `json:"Tmpfs,omitempty"`
-	Memory         int64             `json:"Memory"`
-	MemorySwap     int64             `json:"MemorySwap"`
-	NanoCpus       int64             `json:"NanoCpus"`
-	PidsLimit      *int64            `json:"PidsLimit"`
-	Init           *bool             `json:"Init"`
-	PidMode        string            `json:"PidMode"`
-	IpcMode        string            `json:"IpcMode"`
-	UTSMode        string            `json:"UTSMode"`
+	Binds          []string             `json:"Binds"`
+	Mounts         []containerHostMount `json:"Mounts,omitempty"`
+	VolumesFrom    []string             `json:"VolumesFrom,omitempty"`
+	NetworkMode    string               `json:"NetworkMode"`
+	Runtime        string               `json:"Runtime,omitempty"`
+	CapAdd         []string             `json:"CapAdd,omitempty"`
+	CapDrop        []string             `json:"CapDrop"`
+	SecurityOpt    []string             `json:"SecurityOpt"`
+	Privileged     bool                 `json:"Privileged"`
+	ReadonlyRootfs bool                 `json:"ReadonlyRootfs"`
+	Tmpfs          map[string]string    `json:"Tmpfs,omitempty"`
+	Memory         int64                `json:"Memory"`
+	MemorySwap     int64                `json:"MemorySwap"`
+	NanoCpus       int64                `json:"NanoCpus"`
+	PidsLimit      *int64               `json:"PidsLimit"`
+	Init           *bool                `json:"Init"`
+	PidMode        string               `json:"PidMode"`
+	IpcMode        string               `json:"IpcMode"`
+	UTSMode        string               `json:"UTSMode"`
 }
 
 type containerInspectResponse struct {
@@ -788,28 +871,48 @@ func (d *ContainerDriver) verifyContainerConfig(ctx context.Context, insp contai
 	if strings.TrimSpace(insp.ID) == "" {
 		return "missing container ID"
 	}
-	if len(insp.Mounts) > 0 {
-		foundWS := false
-		for _, m := range insp.Mounts {
-			if m.Destination != "/workspace" {
-				continue
-			}
-			if m.Type != "bind" || !m.RW || !workspacePathsEqual(m.Source, wsDir) {
-				return fmt.Sprintf("workspace mount mismatch (type=%q rw=%v source=%q)", m.Type, m.RW, m.Source)
-			}
-			foundWS = true
-		}
-		if !foundWS {
-			return "missing /workspace mount"
-		}
-	} else if len(insp.HostConfig.Binds) != 1 {
+	if len(insp.HostConfig.VolumesFrom) > 0 {
+		return fmt.Sprintf("unexpected VolumesFrom %v", insp.HostConfig.VolumesFrom)
+	}
+	if len(insp.HostConfig.Mounts) > 0 {
+		return fmt.Sprintf("unexpected HostConfig.Mounts (%d)", len(insp.HostConfig.Mounts))
+	}
+	if len(insp.HostConfig.Binds) != 1 {
 		return fmt.Sprintf("unexpected bind count %d", len(insp.HostConfig.Binds))
 	}
-	for _, b := range insp.HostConfig.Binds {
-		src, dst, mode, ok := parseBindSpec(b)
-		if !ok || dst != "/workspace" || !workspacePathsEqual(src, wsDir) || (mode != "" && mode != "rw") {
-			return fmt.Sprintf("bind spec mismatch (%q)", b)
+	src, dst, mode, ok := parseBindSpec(insp.HostConfig.Binds[0])
+	if !ok || dst != "/workspace" || !workspacePathsEqual(src, wsDir) || (mode != "" && mode != "rw") {
+		return fmt.Sprintf("bind spec mismatch (%q)", insp.HostConfig.Binds[0])
+	}
+	if len(insp.Mounts) == 0 {
+		return "missing container mounts"
+	}
+	foundWS := false
+	foundTmp := false
+	for _, m := range insp.Mounts {
+		switch m.Destination {
+		case "/workspace":
+			if foundWS {
+				return "duplicate /workspace mount"
+			}
+			if m.Type != "bind" || !m.RW || !workspacePathsEqual(m.Source, wsDir) || (m.Mode != "" && m.Mode != "rw") {
+				return fmt.Sprintf("workspace mount mismatch (type=%q rw=%v mode=%q source=%q)", m.Type, m.RW, m.Mode, m.Source)
+			}
+			foundWS = true
+		case "/tmp":
+			if foundTmp {
+				return "duplicate /tmp mount"
+			}
+			if m.Type != "tmpfs" || !m.RW || m.Source != "" {
+				return fmt.Sprintf("/tmp mount mismatch (type=%q rw=%v source=%q)", m.Type, m.RW, m.Source)
+			}
+			foundTmp = true
+		default:
+			return fmt.Sprintf("unexpected mount destination %q (type=%q source=%q)", m.Destination, m.Type, m.Source)
 		}
+	}
+	if !foundWS {
+		return "missing /workspace mount"
 	}
 	if !hasCapDropAll(insp.HostConfig.CapDrop) || len(insp.HostConfig.CapAdd) > 0 {
 		return fmt.Sprintf("capabilities mismatch (drop=%v add=%v)", insp.HostConfig.CapDrop, insp.HostConfig.CapAdd)
@@ -841,8 +944,11 @@ func (d *ContainerDriver) verifyContainerConfig(ctx context.Context, insp contai
 	if !insp.HostConfig.ReadonlyRootfs {
 		return "ReadonlyRootfs is false"
 	}
-	tmpSpec := insp.HostConfig.Tmpfs["/tmp"]
-	if !hasMountOpt(tmpSpec, "nosuid") || !hasMountOpt(tmpSpec, "nodev") {
+	if len(insp.HostConfig.Tmpfs) != 1 {
+		return fmt.Sprintf("unexpected Tmpfs mount count %d", len(insp.HostConfig.Tmpfs))
+	}
+	tmpSpec, hasTmp := insp.HostConfig.Tmpfs["/tmp"]
+	if !hasTmp || !hasMountOpt(tmpSpec, "nosuid") || !hasMountOpt(tmpSpec, "nodev") || hasMountOpt(tmpSpec, "ro") || hasMountOpt(tmpSpec, "suid") || hasMountOpt(tmpSpec, "dev") {
 		return fmt.Sprintf("/tmp tmpfs mismatch (%q)", tmpSpec)
 	}
 	wantMem := int64(d.MemoryMB) * 1024 * 1024
@@ -890,7 +996,7 @@ func (d *ContainerDriver) ensureHostWorkspaceLocked(ag *model.AgentConfig) (stri
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(d.WorkspaceRoot, 0o755); err != nil {
+	if err := d.mkdirAllSynced(d.WorkspaceRoot, 0o755, false); err != nil {
 		return "", fmt.Errorf("create workspace root: %w", err)
 	}
 	if err := os.MkdirAll(wsDir, 0o755); err != nil {
@@ -1458,18 +1564,20 @@ func demuxDockerStream(r io.Reader, stdout, stderr io.Writer) error {
 }
 
 type pgidPrefixFilter struct {
-	dst     io.Writer
-	prefix  string
-	pgid    *atomic.Int64
-	pending []byte
-	done    bool
+	dst         io.Writer
+	prefix      string
+	pgid        *atomic.Int64
+	established *atomic.Bool
+	pending     []byte
+	done        bool
 }
 
-func newPGIDPrefixFilter(dst io.Writer, nonce string, pgid *atomic.Int64) *pgidPrefixFilter {
+func newPGIDPrefixFilter(dst io.Writer, nonce string, pgid *atomic.Int64, established *atomic.Bool) *pgidPrefixFilter {
 	return &pgidPrefixFilter{
-		dst:    dst,
-		prefix: pgidSentinelPrefix + nonce + ":",
-		pgid:   pgid,
+		dst:         dst,
+		prefix:      pgidSentinelPrefix + nonce + ":",
+		pgid:        pgid,
+		established: established,
 	}
 }
 
@@ -1511,6 +1619,9 @@ func (f *pgidPrefixFilter) Write(p []byte) (int, error) {
 	pidStr := strings.TrimSpace(string(line[len(prefixBytes):]))
 	if parsed, err := strconv.ParseInt(pidStr, 10, 64); err == nil && parsed > 1 {
 		f.pgid.Store(parsed)
+		if f.established != nil {
+			f.established.Store(true)
+		}
 	}
 	rest := f.pending[nlIdx+1:]
 	f.pending = nil
@@ -1635,13 +1746,14 @@ func (d *ContainerDriver) waitExecStopped(ctx context.Context, execID string, ma
 	}
 }
 
-func (d *ContainerDriver) terminateExecOutOfBand(containerID, slug, dockerExecID string, pgid int64) error {
+func (d *ContainerDriver) terminateExecOutOfBand(containerID, slug, dockerExecID string, pgid int64, pgidEstablished bool) error {
 	cleanupTimeout := min(max(d.controlTimeout, 10*time.Second), 15*time.Second)
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 
 	var killErr error
-	if pgid > 1 {
+	killConfirmed := false
+	if pgidEstablished && pgid > 1 {
 		pgStr := strconv.FormatInt(pgid, 10)
 		for attempt := 0; attempt < 3; attempt++ {
 			exitCode, _, err := d.runInternalExec(cleanupCtx, containerID, []string{
@@ -1649,6 +1761,7 @@ func (d *ContainerDriver) terminateExecOutOfBand(containerID, slug, dockerExecID
 			}, 4096)
 			if err == nil && exitCode == 0 {
 				killErr = nil
+				killConfirmed = true
 				break
 			}
 			if err != nil {
@@ -1663,21 +1776,27 @@ func (d *ContainerDriver) terminateExecOutOfBand(containerID, slug, dockerExecID
 					timer.Stop()
 				case <-timer.C:
 				}
+				if cleanupCtx.Err() != nil {
+					break
+				}
 			}
 		}
 	}
 
 	stopped := false
 	var inspectErr error
-	if dockerExecID != "" {
+	if killConfirmed && dockerExecID != "" {
 		stopped, inspectErr = d.waitExecStopped(cleanupCtx, dockerExecID, max(d.execGrace, 500*time.Millisecond))
 	}
-	if killErr == nil && stopped {
+	if killConfirmed && stopped {
 		return nil
 	}
 
 	d.clearVerifiedMarker(slug)
 	if restartErr := d.restartContainer(cleanupCtx, containerID); restartErr != nil {
+		if !pgidEstablished || pgid <= 1 {
+			return fmt.Errorf("exec process group unknown/unestablished and container restart fallback failed: %w", restartErr)
+		}
 		if killErr != nil {
 			return fmt.Errorf("kill failed (%v) and container restart fallback failed: %w", killErr, restartErr)
 		}
@@ -1689,11 +1808,11 @@ func (d *ContainerDriver) terminateExecOutOfBand(containerID, slug, dockerExecID
 	return nil
 }
 
-func wrapTermErr(baseErr, termErr error) error {
+func joinTermErr(baseErr, termErr error) error {
 	if termErr == nil {
 		return baseErr
 	}
-	return fmt.Errorf("%w (out-of-band termination incomplete: %v)", baseErr, termErr)
+	return errors.Join(baseErr, fmt.Errorf("out-of-band exec cleanup failed: %w", termErr))
 }
 
 func (d *ContainerDriver) resolveExecWorkdir(wsDir, reqWorkdir string) (string, error) {
@@ -1738,7 +1857,7 @@ type execClaimRecord struct {
 	StartedAt    string `json:"startedAt"`
 }
 
-func writeFileAtomic0600(dir, targetPath string, data []byte) error {
+func (d *ContainerDriver) writeFileAtomic0600(dir, targetPath string, data []byte) error {
 	tmp, err := os.CreateTemp(dir, ".tmp-receipt-*")
 	if err != nil {
 		return err
@@ -1769,6 +1888,9 @@ func writeFileAtomic0600(dir, targetPath string, data []byte) error {
 		return err
 	}
 	cleanupTmp = false
+	if err := d.syncDir(dir); err != nil {
+		return fmt.Errorf("sync receipts dir after rename: %w", err)
+	}
 	return nil
 }
 
@@ -1861,10 +1983,13 @@ func (d *ContainerDriver) claimExecID(agentID, execID, containerID string) (stri
 	if err := fh.Close(); err != nil {
 		return "", fmt.Errorf("close exec claim: %w", err)
 	}
+	if err := d.syncDir(dir); err != nil {
+		return "", fmt.Errorf("sync exec claim dir: %w", err)
+	}
 	return claimPath, nil
 }
 
-func updateExecClaim(claimPath, execID, containerID, dockerExecID string) error {
+func (d *ContainerDriver) updateExecClaim(claimPath, execID, containerID, dockerExecID string) error {
 	rec := execClaimRecord{
 		ExecID:       execID,
 		ContainerID:  containerID,
@@ -1875,7 +2000,7 @@ func updateExecClaim(claimPath, execID, containerID, dockerExecID string) error 
 	if err != nil {
 		return fmt.Errorf("marshal exec claim update: %w", err)
 	}
-	if err := writeFileAtomic0600(filepath.Dir(claimPath), claimPath, payload); err != nil {
+	if err := d.writeFileAtomic0600(filepath.Dir(claimPath), claimPath, payload); err != nil {
 		return fmt.Errorf("update exec claim: %w", err)
 	}
 	return nil
@@ -1894,7 +2019,7 @@ func (d *ContainerDriver) saveExecReceipt(agentID, execID string, res ExecResult
 	if err != nil {
 		return fmt.Errorf("marshal exec receipt: %w", err)
 	}
-	if err := writeFileAtomic0600(dir, receiptPath, b); err != nil {
+	if err := d.writeFileAtomic0600(dir, receiptPath, b); err != nil {
 		return fmt.Errorf("persist exec receipt: %w", err)
 	}
 	return nil
@@ -1997,7 +2122,7 @@ func (d *ContainerDriver) Exec(ctx context.Context, ag *model.AgentConfig, req E
 		return ExecResult{}, formatDockerError("exec create", status, raw)
 	}
 	if claimPath != "" {
-		if err := updateExecClaim(claimPath, req.ExecID, containerID, execResp.ID); err != nil {
+		if err := d.updateExecClaim(claimPath, req.ExecID, containerID, execResp.ID); err != nil {
 			return ExecResult{}, err
 		}
 	}
@@ -2019,15 +2144,15 @@ func (d *ContainerDriver) Exec(ctx context.Context, ag *model.AgentConfig, req E
 	resp, err := d.client.Do(startReq)
 	if err != nil {
 		dur := max(int64(1), time.Since(start).Milliseconds())
-		if errors.Is(ctx.Err(), context.Canceled) {
-			termErr := d.terminateExecOutOfBand(containerID, slug, execResp.ID, 0)
-			return ExecResult{}, wrapTermErr(context.Canceled, termErr)
+		ctxErr, execCtxErr := ctx.Err(), execCtx.Err()
+		termErr := d.terminateExecOutOfBand(containerID, slug, execResp.ID, 0, false)
+		if errors.Is(ctxErr, context.Canceled) {
+			return ExecResult{}, joinTermErr(context.Canceled, termErr)
 		}
-		if errors.Is(execCtx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			termErr := d.terminateExecOutOfBand(containerID, slug, execResp.ID, 0)
-			return ExecResult{ExitCode: 124, DurationMs: dur}, wrapTermErr(context.DeadlineExceeded, termErr)
+		if errors.Is(execCtxErr, context.DeadlineExceeded) || errors.Is(ctxErr, context.DeadlineExceeded) {
+			return ExecResult{ExitCode: 124, DurationMs: dur}, joinTermErr(context.DeadlineExceeded, termErr)
 		}
-		return ExecResult{}, err
+		return ExecResult{}, joinTermErr(err, termErr)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -2040,7 +2165,8 @@ func (d *ContainerDriver) Exec(ctx context.Context, ag *model.AgentConfig, req E
 	outBuf := limitedBuffer{max: limit}
 	errBuf := limitedBuffer{max: limit}
 	var pgid atomic.Int64
-	pgidFilter := newPGIDPrefixFilter(&outBuf, pgidNonce, &pgid)
+	var pgidEstablished atomic.Bool
+	pgidFilter := newPGIDPrefixFilter(&outBuf, pgidNonce, &pgid, &pgidEstablished)
 
 	demuxErr := demuxDockerStream(resp.Body, pgidFilter, &errBuf)
 	_ = resp.Body.Close()
@@ -2048,40 +2174,41 @@ func (d *ContainerDriver) Exec(ctx context.Context, ag *model.AgentConfig, req E
 	dur := max(int64(1), time.Since(start).Milliseconds())
 
 	if errors.Is(ctx.Err(), context.Canceled) {
-		termErr := d.terminateExecOutOfBand(containerID, slug, execResp.ID, pgid.Load())
-		return ExecResult{}, wrapTermErr(context.Canceled, termErr)
+		termErr := d.terminateExecOutOfBand(containerID, slug, execResp.ID, pgid.Load(), pgidEstablished.Load())
+		return ExecResult{}, joinTermErr(context.Canceled, termErr)
 	}
 	if errors.Is(execCtx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		termErr := d.terminateExecOutOfBand(containerID, slug, execResp.ID, pgid.Load())
+		termErr := d.terminateExecOutOfBand(containerID, slug, execResp.ID, pgid.Load(), pgidEstablished.Load())
 		return ExecResult{
 			ExitCode:   124,
 			Stdout:     outBuf.StringWithNote(),
 			Stderr:     errBuf.StringWithNote(),
 			DurationMs: dur,
 			Truncated:  outBuf.truncated || errBuf.truncated,
-		}, wrapTermErr(context.DeadlineExceeded, termErr)
+		}, joinTermErr(context.DeadlineExceeded, termErr)
 	}
 	if demuxErr != nil {
-		return ExecResult{}, fmt.Errorf("container exec stream: %w", demuxErr)
+		termErr := d.terminateExecOutOfBand(containerID, slug, execResp.ID, pgid.Load(), pgidEstablished.Load())
+		return ExecResult{}, joinTermErr(fmt.Errorf("container exec stream: %w", demuxErr), termErr)
 	}
 
 	exitCode, err := d.inspectExecWithPoll(execCtx, execResp.ID)
 	if err != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			termErr := d.terminateExecOutOfBand(containerID, slug, execResp.ID, pgid.Load())
-			return ExecResult{}, wrapTermErr(context.Canceled, termErr)
+		ctxErr, execCtxErr := ctx.Err(), execCtx.Err()
+		termErr := d.terminateExecOutOfBand(containerID, slug, execResp.ID, pgid.Load(), pgidEstablished.Load())
+		if errors.Is(ctxErr, context.Canceled) {
+			return ExecResult{}, joinTermErr(context.Canceled, termErr)
 		}
-		if errors.Is(execCtx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			termErr := d.terminateExecOutOfBand(containerID, slug, execResp.ID, pgid.Load())
+		if errors.Is(execCtxErr, context.DeadlineExceeded) || errors.Is(ctxErr, context.DeadlineExceeded) {
 			return ExecResult{
 				ExitCode:   124,
 				Stdout:     outBuf.StringWithNote(),
 				Stderr:     errBuf.StringWithNote(),
 				DurationMs: dur,
 				Truncated:  outBuf.truncated || errBuf.truncated,
-			}, wrapTermErr(context.DeadlineExceeded, termErr)
+			}, joinTermErr(context.DeadlineExceeded, termErr)
 		}
-		return ExecResult{}, err
+		return ExecResult{}, joinTermErr(err, termErr)
 	}
 
 	res := ExecResult{
@@ -2330,20 +2457,23 @@ func (d *ContainerDriver) ListDir(ctx context.Context, ag *model.AgentConfig, re
 	maxEntries := d.maxListEntries()
 	maxBytes := d.maxOutputBytes()
 	approxBytes := 16
+	examined := 0
 	var out []FileEntry
 
 	for {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		batch, readErr := dirFh.ReadDir(listDirBatchSize)
+		batchLimit := min(listDirBatchSize, maxEntries-examined+1)
+		batch, readErr := dirFh.ReadDir(batchLimit)
 		for _, ent := range batch {
+			examined++
+			if examined > maxEntries {
+				return nil, fmt.Errorf("%w: directory %q exceeds max entries (%d)", ErrDirEntriesLimitExceeded, relPath, maxEntries)
+			}
 			name := ent.Name()
 			if name == ".camelrun_exec" || strings.HasPrefix(name, mountCheckPrefix) {
 				continue
-			}
-			if len(out) >= maxEntries {
-				return nil, fmt.Errorf("%w: directory %q exceeds max entries (%d)", ErrDirEntriesLimitExceeded, relPath, maxEntries)
 			}
 			entryPath := name
 			if rel != "." {

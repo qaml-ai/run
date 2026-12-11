@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ type mockContainerState struct {
 	paused       bool
 	dead         bool
 	createSpec   containerCreateRequest
+	extraMounts  []containerMountInfo
 	createCount  int
 	startCount   int
 	inspectCount int
@@ -49,23 +51,26 @@ type mockExecRecord struct {
 }
 
 type mockDockerEngine struct {
-	mu             sync.Mutex
-	containers     map[string]*mockContainerState
-	containerSeq   atomic.Int64
-	execs          map[string]*mockExecRecord
-	execSeq        atomic.Int64
-	images         map[string]bool
-	pullCount      int
-	pullError      string
-	conflictRace   bool                    // simulate 409 on create after 404 inspect
-	conflictRun    bool                    // whether racing container is already running
-	conflictSpec   *containerCreateRequest // optional spec override for 409 racing container
-	mountCheckFail bool
-	execHandler    func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request)
-	killHandler    func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request)
-	destroyHook    func(idOrName string)
-	oversizedResp  bool
-	requests       []string
+	mu                  sync.Mutex
+	containers          map[string]*mockContainerState
+	containerSeq        atomic.Int64
+	execs               map[string]*mockExecRecord
+	execSeq             atomic.Int64
+	images              map[string]bool
+	pullCount           int
+	pullError           string
+	conflictRace        bool                    // simulate 409 on create after 404 inspect
+	conflictRun         bool                    // whether racing container is already running
+	conflictSpec        *containerCreateRequest // optional spec override for 409 racing container
+	conflictExtraMounts []containerMountInfo    // optional inspect .Mounts override for 409 racing container
+	mountCheckFail      bool
+	restartFail         bool
+	execInspectFail     bool
+	execHandler         func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request)
+	killHandler         func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request)
+	destroyHook         func(idOrName string)
+	oversizedResp       bool
+	requests            []string
 }
 
 func newMockDockerEngine() *mockDockerEngine {
@@ -88,9 +93,9 @@ func (m *mockDockerEngine) findContainerLocked(idOrName string) (string, *mockCo
 	return "", nil
 }
 
-func buildMockMounts(binds []string) []containerMountInfo {
+func buildMockMounts(hc containerHostConfig, extra []containerMountInfo) []containerMountInfo {
 	var mounts []containerMountInfo
-	for _, b := range binds {
+	for _, b := range hc.Binds {
 		src, dst, mode, ok := parseBindSpec(b)
 		if !ok {
 			continue
@@ -103,6 +108,15 @@ func buildMockMounts(binds []string) []containerMountInfo {
 			RW:          mode != "ro",
 		})
 	}
+	for _, hm := range hc.Mounts {
+		mounts = append(mounts, containerMountInfo{
+			Type:        hm.Type,
+			Source:      hm.Source,
+			Destination: hm.Target,
+			RW:          !hm.ReadOnly,
+		})
+	}
+	mounts = append(mounts, extra...)
 	return mounts
 }
 
@@ -176,13 +190,16 @@ func (m *mockDockerEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				raceSpec = *m.conflictSpec
 				m.conflictSpec = nil
 			}
+			extra := append([]containerMountInfo(nil), m.conflictExtraMounts...)
+			m.conflictExtraMounts = nil
 			cid := fmt.Sprintf("cid-%d-%s", m.containerSeq.Add(1), name)
 			m.containers[name] = &mockContainerState{
-				id:         cid,
-				name:       name,
-				exists:     true,
-				running:    m.conflictRun,
-				createSpec: raceSpec,
+				id:          cid,
+				name:        name,
+				exists:      true,
+				running:     m.conflictRun,
+				createSpec:  raceSpec,
+				extraMounts: extra,
 			}
 			w.WriteHeader(http.StatusConflict)
 			_, _ = w.Write([]byte(`{"message":"Conflict. The container name is already in use"}`))
@@ -248,7 +265,7 @@ func (m *mockDockerEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"NetworkDisabled": st.createSpec.NetworkDisabled,
 			},
 			"HostConfig": st.createSpec.HostConfig,
-			"Mounts":     buildMockMounts(st.createSpec.HostConfig.Binds),
+			"Mounts":     buildMockMounts(st.createSpec.HostConfig, st.extraMounts),
 		})
 
 	case r.Method == http.MethodPost && strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/start"):
@@ -284,6 +301,12 @@ func (m *mockDockerEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/restart"):
 		idOrName := strings.TrimSuffix(strings.TrimPrefix(path, "/containers/"), "/restart")
 		m.mu.Lock()
+		if m.restartFail {
+			m.mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"daemon restart failed"}`))
+			return
+		}
 		_, st := m.findContainerLocked(idOrName)
 		if st != nil && st.exists {
 			st.restartCount++
@@ -415,6 +438,12 @@ func (m *mockDockerEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if rec == nil {
 			m.mu.Unlock()
 			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if m.execInspectFail && len(rec.cmd) >= 3 && rec.cmd[2] == execLauncherScript {
+			m.mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"exec inspect unavailable"}`))
 			return
 		}
 		running := rec.running
@@ -1383,6 +1412,60 @@ func TestContainerDriverBoundedListDir(t *testing.T) {
 	if err != nil || len(ents) != 10 || ents[0].Path != "ok-00.txt" || ents[9].Path != "ok-09.txt" {
 		t.Fatalf("unexpected sorted ListDir result: (%+v, %v)", ents, err)
 	}
+
+	// Filtered marker-prefix names count against the scan limit (MaxListEntries=25).
+	agMarkersOnly := &model.AgentConfig{ID: "ag_listdir_markers_only"}
+	markerDir, err := drv.ensureHostWorkspace(agMarkersOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 30; i++ {
+		if err := os.WriteFile(filepath.Join(markerDir, fmt.Sprintf("%s%03d", mountCheckPrefix, i)), []byte("m"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := drv.ListDir(ctx, agMarkersOnly, ""); !errors.Is(err, ErrDirEntriesLimitExceeded) {
+		t.Fatalf("expected ErrDirEntriesLimitExceeded when filtered marker entries exceed MaxListEntries, got %v", err)
+	}
+
+	// Combined filtered + regular entries exceeding MaxListEntries also fail closed.
+	agMixedOver := &model.AgentConfig{ID: "ag_listdir_mixed_over"}
+	mixedOverDir, err := drv.ensureHostWorkspace(agMixedOver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		if err := os.WriteFile(filepath.Join(mixedOverDir, fmt.Sprintf("%s%03d", mountCheckPrefix, i)), []byte("m"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 6; i++ {
+		if err := os.WriteFile(filepath.Join(mixedOverDir, fmt.Sprintf("reg-%02d.txt", i)), []byte("r"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := drv.ListDir(ctx, agMixedOver, ""); !errors.Is(err, ErrDirEntriesLimitExceeded) {
+		t.Fatalf("expected ErrDirEntriesLimitExceeded when mixed filtered+regular entries exceed MaxListEntries, got %v", err)
+	}
+
+	// Combined filtered + regular entries within MaxListEntries return only regular entries.
+	agMixedOK := &model.AgentConfig{ID: "ag_listdir_mixed_ok"}
+	mixedOKDir, err := drv.ensureHostWorkspace(agMixedOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if err := os.WriteFile(filepath.Join(mixedOKDir, fmt.Sprintf("%s%03d", mountCheckPrefix, i)), []byte("m"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mixedOKDir, fmt.Sprintf("reg-%02d.txt", i)), []byte("r"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mixedEnts, err := drv.ListDir(ctx, agMixedOK, "")
+	if err != nil || len(mixedEnts) != 5 {
+		t.Fatalf("expected 5 non-marker entries within scan limit, got (%+v, %v)", mixedEnts, err)
+	}
 }
 
 func TestContainerDriverAtomicExecIDAndPermissions(t *testing.T) {
@@ -1922,5 +2005,611 @@ func TestContainerDriverRealDockerSmoke(t *testing.T) {
 	}
 	if err := drvUpdated.Destroy(ctx, ag.ID); err != nil {
 		t.Fatalf("Destroy 2 (idempotent): %v", err)
+	}
+}
+
+func TestContainerDriverExecUnknownPGIDAndCleanupFailures(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Direct pgidPrefixFilter check for ":none" vs numeric PGID.
+	var filterOut bytes.Buffer
+	var pg atomic.Int64
+	var est atomic.Bool
+	pf := newPGIDPrefixFilter(&filterOut, "n1", &pg, &est)
+	if _, err := pf.Write([]byte(pgidSentinelPrefix + "n1:none\nhello\n")); err != nil {
+		t.Fatal(err)
+	}
+	pf.Flush()
+	if est.Load() || pg.Load() != 0 || filterOut.String() != "hello\n" {
+		t.Fatalf("unexpected filter state on :none: est=%v pg=%d out=%q", est.Load(), pg.Load(), filterOut.String())
+	}
+
+	// Verify launcher script emits :none (not $$) when setsid is unavailable, and numeric PGID when setsid establishes a group.
+	noSetsidScript := strings.ReplaceAll(execLauncherScript, "/usr/bin/setsid", "/nonexistent/setsid")
+	noSetsidScript = strings.ReplaceAll(noSetsidScript, "/bin/setsid", "/nonexistent/setsid")
+	outNoSetsid, err := exec.Command("/bin/sh", "-c", noSetsidScript, "_", "n2", "echo payload").CombinedOutput()
+	if err != nil {
+		t.Fatalf("no-setsid launcher failed: %v (%s)", err, outNoSetsid)
+	}
+	if string(outNoSetsid) != pgidSentinelPrefix+"n2:none\npayload\n" {
+		t.Fatalf("expected :none marker when setsid missing, got %q", string(outNoSetsid))
+	}
+	if _, err := os.Stat("/usr/bin/setsid"); err == nil {
+		outSetsid, err := exec.Command("/bin/sh", "-c", execLauncherScript, "_", "n3", "echo payload").CombinedOutput()
+		if err != nil {
+			t.Fatalf("setsid launcher failed: %v (%s)", err, outSetsid)
+		}
+		lines := strings.SplitN(string(outSetsid), "\n", 2)
+		if !strings.HasPrefix(lines[0], pgidSentinelPrefix+"n3:") || strings.HasSuffix(lines[0], ":none") || (len(lines) < 2 || lines[1] != "payload\n") {
+			t.Fatalf("expected numeric PGID marker under setsid, got %q", string(outSetsid))
+		}
+	}
+
+	eng := newMockDockerEngine()
+	unixHost := startMockUnixDocker(t, eng)
+	drv, err := NewContainerDriver(ContainerOptions{
+		Host:          unixHost,
+		WorkspaceRoot: t.TempDir(),
+		ExecGrace:     50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := &model.AgentConfig{ID: "ag_unknown_pgid"}
+	if err := drv.EnsureWorkspace(ctx, ag); err != nil {
+		t.Fatal(err)
+	}
+	name, _ := drv.ContainerName(ag.ID)
+
+	var killCalls atomic.Int32
+	eng.mu.Lock()
+	eng.killHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		killCalls.Add(1)
+		rec.exitCode = 0
+		w.WriteHeader(http.StatusOK)
+	}
+	// 2. Cancel before PGID marker arrives while Docker reports Running=false -> must still restart container!
+	cancelCtx, cancelFn := context.WithCancel(ctx)
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		rec.running = false
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			cancelFn()
+		}()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+	eng.mu.Unlock()
+
+	_, errCancel := drv.Exec(cancelCtx, ag, ExecRequest{Command: "sleep 30", TimeoutSeconds: 10})
+	if !errors.Is(errCancel, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", errCancel)
+	}
+	eng.mu.Lock()
+	restartsAfterCancel := eng.containers[name].restartCount
+	eng.mu.Unlock()
+	if killCalls.Load() != 0 || restartsAfterCancel != 1 {
+		t.Fatalf("cancel before PGID marker must skip pgid kill and restart container: killCalls=%d restarts=%d", killCalls.Load(), restartsAfterCancel)
+	}
+
+	// 3. Timeout when launcher reports :none (setsid unavailable) -> strips marker, skips pgid kill, restarts container.
+	eng.mu.Lock()
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		nonce := rec.cmd[4]
+		rec.running = false
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeStdcopyFrame(1, []byte(pgidSentinelPrefix+nonce+":none\npartial-out")))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+	eng.mu.Unlock()
+
+	resNone, errNone := drv.Exec(ctx, ag, ExecRequest{Command: "sleep 30", TimeoutSeconds: 1})
+	if !errors.Is(errNone, context.DeadlineExceeded) || resNone.ExitCode != 124 || resNone.Stdout != "partial-out" {
+		t.Fatalf("expected DeadlineExceeded with ExitCode=124 and stripped marker, got (%+v, %v)", resNone, errNone)
+	}
+	eng.mu.Lock()
+	restartsAfterNone := eng.containers[name].restartCount
+	eng.mu.Unlock()
+	if killCalls.Load() != 0 || restartsAfterNone != 2 {
+		t.Fatalf(":none PGID must skip pgid kill and restart container: killCalls=%d restarts=%d", killCalls.Load(), restartsAfterNone)
+	}
+
+	// 4. Restart failure joins with base timeout error via errors.Join.
+	eng.mu.Lock()
+	eng.restartFail = true
+	eng.mu.Unlock()
+	_, errJoin := drv.Exec(ctx, ag, ExecRequest{Command: "sleep 30", TimeoutSeconds: 1})
+	if !errors.Is(errJoin, context.DeadlineExceeded) || !strings.Contains(errJoin.Error(), "daemon restart failed") {
+		t.Fatalf("expected joined DeadlineExceeded + restart error, got %v", errJoin)
+	}
+	if multi, ok := errJoin.(interface{ Unwrap() []error }); !ok || len(multi.Unwrap()) != 2 {
+		t.Fatalf("expected errors.Join multi-unwrap error, got %T (%v)", errJoin, errJoin)
+	}
+}
+
+func TestContainerDriverExecAmbiguousPostStartCleanup(t *testing.T) {
+	ctx := context.Background()
+	eng := newMockDockerEngine()
+	unixHost := startMockUnixDocker(t, eng)
+	drv, err := NewContainerDriver(ContainerOptions{
+		Host:          unixHost,
+		WorkspaceRoot: t.TempDir(),
+		ExecGrace:     50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := &model.AgentConfig{ID: "ag_ambiguous_post_start"}
+	if err := drv.EnsureWorkspace(ctx, ag); err != nil {
+		t.Fatal(err)
+	}
+	name, _ := drv.ContainerName(ag.ID)
+
+	var killedPGID atomic.Value
+	eng.mu.Lock()
+	eng.killHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		killedPGID.Store(rec.cmd[4])
+		eng.mu.Lock()
+		for _, er := range eng.execs {
+			if len(er.cmd) >= 3 && er.cmd[2] == execLauncherScript {
+				er.running = false
+			}
+		}
+		eng.mu.Unlock()
+		rec.exitCode = 0
+		w.WriteHeader(http.StatusOK)
+	}
+
+	// 1. Truncated stream after PGID marker kills PGID cleanly without restart.
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		nonce := rec.cmd[4]
+		rec.running = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeStdcopyFrame(1, []byte(pgidSentinelPrefix+nonce+":4321\n")))
+		var truncated [12]byte
+		truncated[0] = 1
+		binary.BigEndian.PutUint32(truncated[4:8], 100)
+		copy(truncated[8:], "abcd")
+		_, _ = w.Write(truncated[:])
+	}
+	eng.mu.Unlock()
+
+	if _, err := drv.Exec(ctx, ag, ExecRequest{Command: "trunc-after-pgid"}); err == nil {
+		t.Fatal("expected error on truncated stream")
+	}
+	if got, _ := killedPGID.Load().(string); got != "4321" {
+		t.Fatalf("expected PGID 4321 kill on truncated stream, got %q", got)
+	}
+	eng.mu.Lock()
+	if eng.containers[name].restartCount != 0 {
+		eng.mu.Unlock()
+		t.Fatalf("expected 0 restarts when PGID kill succeeded on truncated stream, got %d", eng.containers[name].restartCount)
+	}
+
+	// 2. Truncated stream before PGID marker triggers container restart.
+	killedPGID.Store("")
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		rec.running = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte{1, 0, 0, 0}) // incomplete 8-byte header
+	}
+	eng.mu.Unlock()
+
+	if _, err := drv.Exec(ctx, ag, ExecRequest{Command: "trunc-before-pgid"}); err == nil {
+		t.Fatal("expected error on truncated header")
+	}
+	eng.mu.Lock()
+	restartsAfterTrunc := eng.containers[name].restartCount
+	if restartsAfterTrunc != 1 {
+		eng.mu.Unlock()
+		t.Fatalf("expected 1 restart on truncated stream without PGID, got %d", restartsAfterTrunc)
+	}
+
+	// 3. Stream type 3 daemon error after /start triggers container restart.
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		rec.running = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeStdcopyFrame(3, []byte("stream attach failure")))
+	}
+	eng.mu.Unlock()
+
+	errType3 := execErrOnly(drv, ctx, ag, ExecRequest{Command: "type3"})
+	if errType3 == nil || !strings.Contains(errType3.Error(), "stream attach failure") {
+		t.Fatalf("expected stream type 3 error, got %v", errType3)
+	}
+	eng.mu.Lock()
+	if eng.containers[name].restartCount != 2 {
+		eng.mu.Unlock()
+		t.Fatalf("expected container restart after type 3 stream error, got %d", eng.containers[name].restartCount)
+	}
+
+	// 4. Non-context /exec/{id}/json inspect error triggers cleanup and joins restart failure without misclassifying as DeadlineExceeded.
+	eng.execInspectFail = true
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		nonce := rec.cmd[4]
+		rec.running = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeStdcopyFrame(1, []byte(pgidSentinelPrefix+nonce+":4321\nok\n")))
+	}
+	eng.mu.Unlock()
+
+	if err := execErrOnly(drv, ctx, ag, ExecRequest{Command: "inspect-500", TimeoutSeconds: 10}); err == nil || !strings.Contains(err.Error(), "exec inspect unavailable") || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected non-timeout exec inspect error, got %v", err)
+	}
+	eng.mu.Lock()
+	if eng.containers[name].restartCount != 3 {
+		eng.mu.Unlock()
+		t.Fatalf("expected restart fallback when waitExecStopped fails with 500, got %d", eng.containers[name].restartCount)
+	}
+	eng.restartFail = true
+	eng.mu.Unlock()
+
+	errInspectJoin := execErrOnly(drv, ctx, ag, ExecRequest{Command: "inspect-500-restart-fail", TimeoutSeconds: 10})
+	if errInspectJoin == nil || !strings.Contains(errInspectJoin.Error(), "exec inspect unavailable") || !strings.Contains(errInspectJoin.Error(), "daemon restart failed") || errors.Is(errInspectJoin, context.DeadlineExceeded) {
+		t.Fatalf("expected joined inspect + restart errors without DeadlineExceeded, got %v", errInspectJoin)
+	}
+
+	// 5. Connection drop during /exec/{id}/start (d.client.Do err) triggers cleanup and joins restart failure.
+	eng.mu.Lock()
+	eng.execInspectFail = false
+	eng.restartFail = false
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}
+	eng.mu.Unlock()
+
+	if err := execErrOnly(drv, ctx, ag, ExecRequest{Command: "drop-conn", TimeoutSeconds: 10}); err == nil {
+		t.Fatal("expected transport error on dropped /start connection")
+	}
+	eng.mu.Lock()
+	if eng.containers[name].restartCount != 4 {
+		eng.mu.Unlock()
+		t.Fatalf("expected container restart on /start transport error, got %d", eng.containers[name].restartCount)
+	}
+	eng.restartFail = true
+	eng.mu.Unlock()
+
+	errDropJoin := execErrOnly(drv, ctx, ag, ExecRequest{Command: "drop-conn-restart-fail", TimeoutSeconds: 10})
+	if errDropJoin == nil || !strings.Contains(errDropJoin.Error(), "daemon restart failed") {
+		t.Fatalf("expected joined transport + restart error, got %v", errDropJoin)
+	}
+}
+
+func execErrOnly(d *ContainerDriver, ctx context.Context, ag *model.AgentConfig, req ExecRequest) error {
+	_, err := d.Exec(ctx, ag, req)
+	return err
+}
+
+func TestContainerDriverFullMountVerification(t *testing.T) {
+	ctx := context.Background()
+	eng := newMockDockerEngine()
+	unixHost := startMockUnixDocker(t, eng)
+	wsRoot := t.TempDir()
+
+	drv, err := NewContainerDriver(ContainerOptions{
+		Host:          unixHost,
+		WorkspaceRoot: wsRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertRecreated := func(label string, mutate func(spec *containerCreateRequest, extra *[]containerMountInfo)) {
+		t.Helper()
+		ag := &model.AgentConfig{ID: "ag_mount_" + label}
+		name, _ := drv.ContainerName(ag.ID)
+		wsDir, _ := drv.WorkspaceDir(ag.ID)
+		spec := drv.buildCreateSpec(ag, wsDir)
+		var extra []containerMountInfo
+		mutate(&spec, &extra)
+		oldID := "cid-bad-" + label
+
+		eng.mu.Lock()
+		eng.containers[name] = &mockContainerState{
+			id:          oldID,
+			name:        name,
+			exists:      true,
+			running:     true,
+			createSpec:  spec,
+			extraMounts: extra,
+		}
+		eng.mu.Unlock()
+
+		if err := drv.EnsureWorkspace(ctx, ag); err != nil {
+			t.Fatalf("%s: EnsureWorkspace: %v", label, err)
+		}
+		eng.mu.Lock()
+		cur := eng.containers[name]
+		eng.mu.Unlock()
+		if cur == nil || !cur.exists || cur.id == oldID || len(cur.createSpec.HostConfig.Mounts) > 0 || len(cur.createSpec.HostConfig.Binds) != 1 || len(cur.createSpec.HostConfig.Tmpfs) != 1 {
+			t.Fatalf("%s: expected bad owned container %s to be recreated cleanly, got %+v", label, oldID, cur)
+		}
+	}
+
+	// Normal reuse checks.
+	assertRecreated("extra_host_mount", func(spec *containerCreateRequest, _ *[]containerMountInfo) {
+		spec.HostConfig.Mounts = []containerHostMount{{Type: "bind", Source: "/etc", Target: "/host-etc", ReadOnly: true}}
+	})
+	assertRecreated("extra_inspect_mount", func(_ *containerCreateRequest, extra *[]containerMountInfo) {
+		*extra = []containerMountInfo{{Type: "bind", Source: "/var/run", Destination: "/host-var", RW: false}}
+	})
+	assertRecreated("tmp_as_bind", func(_ *containerCreateRequest, extra *[]containerMountInfo) {
+		*extra = []containerMountInfo{{Type: "bind", Source: "/tmp", Destination: "/tmp", RW: true}}
+	})
+	assertRecreated("extra_tmpfs", func(spec *containerCreateRequest, _ *[]containerMountInfo) {
+		spec.HostConfig.Tmpfs["/var/tmp"] = "rw,nosuid,nodev"
+	})
+	assertRecreated("extra_bind", func(spec *containerCreateRequest, _ *[]containerMountInfo) {
+		spec.HostConfig.Binds = append(spec.HostConfig.Binds, "/etc:/host-etc:ro")
+	})
+
+	// 409 conflict path checks (both HostConfig.Mounts and inspect .Mounts extras).
+	ag409Struct := &model.AgentConfig{ID: "ag_mount_409_struct"}
+	ws409Struct, _ := drv.WorkspaceDir(ag409Struct.ID)
+	bad409Struct := drv.buildCreateSpec(ag409Struct, ws409Struct)
+	bad409Struct.HostConfig.Mounts = []containerHostMount{{Type: "bind", Source: "/etc", Target: "/host-etc", ReadOnly: true}}
+	eng.mu.Lock()
+	eng.conflictRace = true
+	eng.conflictRun = true
+	eng.conflictSpec = &bad409Struct
+	eng.mu.Unlock()
+	if err := drv.EnsureWorkspace(ctx, ag409Struct); err != nil {
+		t.Fatalf("409 structured mount recreate: %v", err)
+	}
+	name409Struct, _ := drv.ContainerName(ag409Struct.ID)
+	eng.mu.Lock()
+	if got := eng.containers[name409Struct]; got == nil || len(got.createSpec.HostConfig.Mounts) != 0 {
+		eng.mu.Unlock()
+		t.Fatalf("expected 409 container with HostConfig.Mounts to be recreated, got %+v", got)
+	}
+	eng.mu.Unlock()
+
+	ag409Extra := &model.AgentConfig{ID: "ag_mount_409_extra"}
+	ws409Extra, _ := drv.WorkspaceDir(ag409Extra.ID)
+	bad409Extra := drv.buildCreateSpec(ag409Extra, ws409Extra)
+	eng.mu.Lock()
+	eng.conflictRace = true
+	eng.conflictRun = true
+	eng.conflictSpec = &bad409Extra
+	eng.conflictExtraMounts = []containerMountInfo{{Type: "volume", Source: "unexpected-vol", Destination: "/data", RW: true}}
+	eng.mu.Unlock()
+	if err := drv.EnsureWorkspace(ctx, ag409Extra); err != nil {
+		t.Fatalf("409 extra inspect mount recreate: %v", err)
+	}
+	name409Extra, _ := drv.ContainerName(ag409Extra.ID)
+	eng.mu.Lock()
+	if got := eng.containers[name409Extra]; got == nil || len(got.extraMounts) != 0 {
+		eng.mu.Unlock()
+		t.Fatalf("expected 409 container with extra .Mounts to be recreated, got %+v", got)
+	}
+	eng.mu.Unlock()
+
+	// Valid container with /workspace bind AND /tmp tmpfs present in .Mounts is reused without recreation.
+	agValid := &model.AgentConfig{ID: "ag_mount_valid_tmpfs"}
+	nameValid, _ := drv.ContainerName(agValid.ID)
+	wsValid, _ := drv.WorkspaceDir(agValid.ID)
+	if _, err := drv.ensureHostWorkspace(agValid); err != nil {
+		t.Fatal(err)
+	}
+	eng.mu.Lock()
+	eng.containers[nameValid] = &mockContainerState{
+		id:         "cid-valid-with-tmpfs",
+		name:       nameValid,
+		exists:     true,
+		running:    true,
+		createSpec: drv.buildCreateSpec(agValid, wsValid),
+		extraMounts: []containerMountInfo{
+			{Type: "tmpfs", Source: "", Destination: "/tmp", RW: true},
+		},
+	}
+	eng.mu.Unlock()
+	if err := drv.EnsureWorkspace(ctx, agValid); err != nil {
+		t.Fatalf("valid reuse with /tmp tmpfs in .Mounts: %v", err)
+	}
+	eng.mu.Lock()
+	if eng.containers[nameValid].id != "cid-valid-with-tmpfs" || eng.containers[nameValid].createCount != 0 {
+		eng.mu.Unlock()
+		t.Fatalf("expected valid container with /workspace bind and /tmp tmpfs to be reused, got %+v", eng.containers[nameValid])
+	}
+	eng.mu.Unlock()
+}
+
+func TestContainerDriverExecClaimReceiptDurability(t *testing.T) {
+	ctx := context.Background()
+	eng := newMockDockerEngine()
+	unixHost := startMockUnixDocker(t, eng)
+	nestedRoot := filepath.Join(t.TempDir(), "nested", "wsroot")
+
+	drv, err := NewContainerDriver(ContainerOptions{
+		Host:          unixHost,
+		WorkspaceRoot: nestedRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := &model.AgentConfig{ID: "ag_durable_claims"}
+	rDir, err := drv.receiptsDir(ag.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiptBase := filepath.Join(nestedRoot, ".camelrun-receipts")
+	rPath, cPath := execReceiptPaths(rDir, "durable-1")
+
+	var mu sync.Mutex
+	var events []string
+	var postStartSyncSawBoth bool
+	startedDocker := false
+
+	drv.syncDirFn = func(dir string) error {
+		mu.Lock()
+		events = append(events, "SYNC:"+dir)
+		if startedDocker && dir == rDir {
+			_, rErr := os.Stat(rPath)
+			_, cErr := os.Stat(cPath)
+			if rErr == nil && cErr == nil {
+				postStartSyncSawBoth = true
+			}
+		}
+		mu.Unlock()
+		return syncDir(dir)
+	}
+	eng.mu.Lock()
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		startedDocker = true
+		events = append(events, "DOCKER_START")
+		mu.Unlock()
+		rec.exitCode = 0
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeStdcopyFrame(1, []byte("ok\n")))
+	}
+	eng.mu.Unlock()
+
+	if _, err := drv.Exec(ctx, ag, ExecRequest{Command: "echo durable", ExecID: "durable-1"}); err != nil {
+		t.Fatalf("Exec durable-1: %v", err)
+	}
+
+	mu.Lock()
+	evSnapshot := append([]string(nil), events...)
+	sawBoth := postStartSyncSawBoth
+	mu.Unlock()
+
+	startIdx := -1
+	for i, ev := range evSnapshot {
+		if ev == "DOCKER_START" {
+			startIdx = i
+			break
+		}
+	}
+	if startIdx < 0 {
+		t.Fatalf("missing DOCKER_START event: %v", evSnapshot)
+	}
+	preStart := evSnapshot[:startIdx]
+	postStart := evSnapshot[startIdx+1:]
+
+	countSync := func(list []string, dir string) int {
+		n := 0
+		for _, ev := range list {
+			if ev == "SYNC:"+dir {
+				n++
+			}
+		}
+		return n
+	}
+	if countSync(preStart, filepath.Dir(nestedRoot)) == 0 || countSync(preStart, nestedRoot) == 0 || countSync(preStart, receiptBase) == 0 {
+		t.Fatalf("expected newly created receipt parent dirs synced before DOCKER_START, preStart=%v", preStart)
+	}
+
+	// Verify ensureReceiptsDir directly syncs newly created nested parents even without prior EnsureWorkspace.
+	directParent := filepath.Join(t.TempDir(), "direct-parent")
+	directRoot := filepath.Join(directParent, "direct-ws")
+	drvDirect, err := NewContainerDriver(ContainerOptions{
+		Host:          unixHost,
+		WorkspaceRoot: directRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var directSyncs []string
+	drvDirect.syncDirFn = func(dir string) error {
+		directSyncs = append(directSyncs, dir)
+		return syncDir(dir)
+	}
+	directDir, err := drvDirect.ensureReceiptsDir("ag_direct_receipts")
+	if err != nil {
+		t.Fatalf("ensureReceiptsDir: %v", err)
+	}
+	directBase := filepath.Join(directRoot, ".camelrun-receipts")
+	for _, wantDir := range []string{filepath.Dir(directParent), directParent, directRoot, directBase, directDir} {
+		if countSync(func() []string {
+			out := make([]string, len(directSyncs))
+			for i, d := range directSyncs {
+				out[i] = "SYNC:" + d
+			}
+			return out
+		}(), wantDir) == 0 {
+			t.Fatalf("ensureReceiptsDir missed sync for %s (synced=%v)", wantDir, directSyncs)
+		}
+	}
+	// rDir must be synced for dir creation, initial claim creation, and claim update rename before DOCKER_START.
+	if got := countSync(preStart, rDir); got < 3 {
+		t.Fatalf("expected >=3 syncs on %s before DOCKER_START (mkdir + claim create + claim update), got %d (%v)", rDir, got, preStart)
+	}
+	if countSync(postStart, rDir) == 0 || !sawBoth {
+		t.Fatalf("expected receipt dir sync after rename while claim still existed on disk, postStart=%v sawBoth=%v", postStart, sawBoth)
+	}
+	if _, err := os.Stat(cPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected claim file %s removed after durable receipt sync, stat err=%v", cPath, err)
+	}
+
+	// Failure to sync claim before /start fails closed without invoking Docker /start.
+	var execCalls atomic.Int32
+	eng.mu.Lock()
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		execCalls.Add(1)
+		rec.exitCode = 0
+		w.WriteHeader(http.StatusOK)
+	}
+	eng.mu.Unlock()
+
+	drv.syncDirFn = func(dir string) error {
+		if dir == rDir {
+			return fmt.Errorf("injected pre-start dir sync error")
+		}
+		return syncDir(dir)
+	}
+	if _, err := drv.Exec(ctx, ag, ExecRequest{Command: "never-start", ExecID: "sync-fail-pre"}); err == nil || !strings.Contains(err.Error(), "injected pre-start dir sync error") {
+		t.Fatalf("expected pre-start dir sync error, got %v", err)
+	}
+	if execCalls.Load() != 0 {
+		t.Fatalf("pre-start dir sync failure must not call Docker /start, calls=%d", execCalls.Load())
+	}
+
+	// Failure to sync directory after receipt rename returns an error and leaves the claim intact.
+	rPathPost, cPathPost := execReceiptPaths(rDir, "sync-fail-post")
+	var failAfterStart atomic.Bool
+	drv.syncDirFn = func(dir string) error {
+		if failAfterStart.Load() && dir == rDir {
+			return fmt.Errorf("injected post-rename dir sync error")
+		}
+		return syncDir(dir)
+	}
+	eng.mu.Lock()
+	eng.execHandler = func(rec *mockExecRecord, w http.ResponseWriter, r *http.Request) {
+		execCalls.Add(1)
+		failAfterStart.Store(true)
+		rec.exitCode = 0
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeStdcopyFrame(1, []byte("done\n")))
+	}
+	eng.mu.Unlock()
+
+	if _, err := drv.Exec(ctx, ag, ExecRequest{Command: "post-rename-sync-fail", ExecID: "sync-fail-post"}); err == nil || !strings.Contains(err.Error(), "injected post-rename dir sync error") {
+		t.Fatalf("expected post-rename dir sync error, got %v", err)
+	}
+	if _, err := os.Stat(cPathPost); err != nil {
+		t.Fatalf("claim %s must remain on disk when post-rename dir sync fails: %v", cPathPost, err)
+	}
+	// If the non-fsynced receipt rename were lost on crash, retry must fail closed with ErrExecAmbiguous.
+	_ = os.Remove(rPathPost)
+	callsBeforeRetry := execCalls.Load()
+	if _, err := drv.Exec(ctx, ag, ExecRequest{Command: "post-rename-sync-fail", ExecID: "sync-fail-post"}); !errors.Is(err, ErrExecAmbiguous) || execCalls.Load() != callsBeforeRetry {
+		t.Fatalf("expected ErrExecAmbiguous on retry after lost rename with preserved claim, err=%v", err)
 	}
 }
