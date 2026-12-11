@@ -24,12 +24,9 @@ import { buildNewCustomers } from "./customer-health.ts";
 import { durableTask, durableTaskId } from "./lib/durable-task.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
-import type { OpsRegisteredTenant, OpsRollupCapture, OpsRollupWindow, OpsWindowStats, TenantOpsSnapshot } from "./tenant/shared.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, type OpsRegisteredTenant, type OpsRollupCapture, type OpsRollupWindow, type OpsWindowStats, type TenantOpsSnapshot } from "./tenant/shared.ts";
 import type { OpsHistoryTenant } from "./ops-v1-history.ts";
 import { ApiError, type Env } from "./types.ts";
-
-/** The console accounts DO (`ops-api.ts` CONSOLE_ACCOUNTS_DO_NAME): it holds the tenant registry. */
-const REGISTRY_DO_NAME = "__console_accounts__";
 
 /** The usage report's windows the rollup captures (agents that ran and end users are distinct counts per window). */
 export const OPS_ROLLUP_WINDOWS = [30, 1, 7, 14, 90] as const;
@@ -62,8 +59,7 @@ export interface OpsRollupTotals { registered: number; captured: number; legacy:
 
 /** `20261202T1745`: the 15-minute slot a time falls in (UTC). */
 export function opsRollupSlot(ms: number): string {
-  const start = Math.floor(ms / SLOT_MS) * SLOT_MS;
-  return new Date(start).toISOString().slice(0, 16).replace(/[-:]/g, "");
+  return new Date(opsRollupSlotStart(ms)).toISOString().slice(0, 16).replace(/[-:]/g, "");
 }
 
 export function opsRollupSlotStart(ms: number): number {
@@ -133,7 +129,7 @@ export async function scheduleOpsRollup(env: Env, scheduledTime: number): Promis
 /** Step 1: the registry into D1 (in its order, for the batches), and the slot row. Returns how many tenants. */
 export async function copyRegistry(env: Env, slot: string, asOf: number): Promise<number> {
   const d1 = db(env);
-  const registry = await getTenantStub(env, REGISTRY_DO_NAME).listOpsTenants();
+  const registry = await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants();
   const statements: D1PreparedStatement[] = [
     d1.prepare(
       `INSERT INTO ops_rollup_slots (slot, as_of, started_at, status, registered) VALUES (?1, ?2, ?3, 'running', ?4)
@@ -157,9 +153,14 @@ type Captured =
   | { kind: "missing" };
 
 /** One tenant via `getOpsRollup`. */
-export async function captureTenant(env: Env, tenantId: string, asOf: number, usageSinceDay: string): Promise<Captured> {
+export async function captureTenant(
+  env: Env,
+  tenantId: string,
+  asOf: number,
+  usageSinceDay: string,
+  windows: OpsRollupWindow[] = OPS_ROLLUP_WINDOWS.map((days) => rollupWindow(days, asOf)),
+): Promise<Captured> {
   const stub = getTenantStub(env, tenantId);
-  const windows = OPS_ROLLUP_WINDOWS.map((days) => rollupWindow(days, asOf));
   const capture = await stub.getOpsRollup({ lookbackDays: OPS_ROLLUP_LOOKBACK_DAYS, usageSinceDay, windows });
   return capture ? { kind: "captured", rpc: "rollup-v1", capture } : { kind: "missing" };
 }
@@ -190,6 +191,7 @@ export async function captureBatch(
      ORDER BY r.position LIMIT ?2 OFFSET ?3`,
   ).bind(slot, OPS_ROLLUP_BATCH, batch * OPS_ROLLUP_BATCH).all<{ tenant_id: string; usage_synced_day: string | null }>();
   const out = { captured: 0, legacy: 0, missing: 0, failed: 0 };
+  const windows = OPS_ROLLUP_WINDOWS.map((days) => rollupWindow(days, asOf));
   await mapWithConcurrency(regs, OPS_ROLLUP_CONCURRENCY, async (reg) => {
     // A tenant synced before keeps its older days; the first sync, and the day's first slot, read all of them.
     const syncedMs = reg.usage_synced_day ? Date.parse(`${reg.usage_synced_day}T00:00:00Z`) : NaN;
@@ -198,7 +200,7 @@ export async function captureBatch(
       : [utcDate(syncedMs - USAGE_RESYNC_DAYS * DAY_MS), mutableSinceDay].sort()[0]!;
     let got: Captured;
     try {
-      got = await captureTenant(env, reg.tenant_id, asOf, sinceDay);
+      got = await captureTenant(env, reg.tenant_id, asOf, sinceDay, windows);
     } catch (error) {
       out.failed++;
       console.error(JSON.stringify({
@@ -349,6 +351,18 @@ async function latestCompleteSlot(d1: D1Database): Promise<RollupSlotRow> {
   return row;
 }
 
+function d1SnapshotInfo(slot: string, asOf: number, tenants: number, stale: number, failed: number): AdminSnapshotInfo {
+  return {
+    source: "d1",
+    as_of: new Date(asOf).toISOString(),
+    slot,
+    age_seconds: Math.max(0, Math.round((Date.now() - asOf) / 1000)),
+    tenants,
+    stale_tenants: stale,
+    failed_tenants: failed,
+  };
+}
+
 /**
  * The tenants as of the newest complete slot, shaped like the live fan-out's (`{reg, snapshot}`), with usage from
  * `lookbackDays` before the slot. `windowDays` picks the usage report's window stats; without it they are absent
@@ -371,33 +385,38 @@ export async function loadRollupTenants(
         `ask for one of those (got ${windowDays})`,
     );
   }
+  const includeWindows = windowDays !== undefined;
+  const winCol = includeWindows ? ", windows_json" : "";
+  // Reports only aggregate runs_count, own_key_runs and cost_usd; skip unused token/runtime columns on read.
+  const usageCols = "u.tenant_id, u.day, u.model, u.runs_count, u.own_key_runs, u.cost_usd";
+  const needFallback = slot.failed > 0 || slot.missing > 0 || slot.captured < slot.registered;
+  const fallbackStmt = d1.prepare(
+    `SELECT s.tenant_id, s.slot, s.state_json${includeWindows ? ", s.windows_json" : ""} FROM ops_tenant_snapshots s
+     JOIN ops_registry_slots r ON r.tenant_id = s.tenant_id AND r.slot = ?1
+     WHERE s.day = (SELECT MAX(day) FROM ops_tenant_snapshots t WHERE t.tenant_id = s.tenant_id)
+       AND NOT EXISTS (SELECT 1 FROM ops_slot_snapshots ss WHERE ss.slot = ?1 AND ss.tenant_id = s.tenant_id)`,
+  ).bind(slot.slot);
+
   let regsRes: D1Result<Record<string, unknown>>;
   let slotSnapsRes: D1Result<Record<string, unknown>>;
-  let fallbackSnapsRes: D1Result<Record<string, unknown>>;
+  let fallbackSnapsRes: D1Result<Record<string, unknown>> | undefined;
   let slotUsageRes: D1Result<Record<string, unknown>>;
   let histUsageRes: D1Result<Record<string, unknown>>;
   try {
-    [regsRes, slotSnapsRes, fallbackSnapsRes, slotUsageRes, histUsageRes] = await d1.batch([
+    [regsRes, slotSnapsRes, slotUsageRes, histUsageRes, fallbackSnapsRes] = await d1.batch([
       d1.prepare(`SELECT tenant_id, registration_json FROM ops_registry_slots WHERE slot = ?1 ORDER BY position`).bind(slot.slot),
-      d1.prepare(`SELECT tenant_id, slot, state_json, windows_json FROM ops_slot_snapshots WHERE slot = ?1`).bind(slot.slot),
+      d1.prepare(`SELECT tenant_id, slot, state_json${winCol} FROM ops_slot_snapshots WHERE slot = ?1`).bind(slot.slot),
       d1.prepare(
-        `SELECT s.tenant_id, s.slot, s.state_json, s.windows_json FROM ops_tenant_snapshots s
-         JOIN ops_registry_slots r ON r.tenant_id = s.tenant_id AND r.slot = ?1
-         WHERE s.day = (SELECT MAX(day) FROM ops_tenant_snapshots t WHERE t.tenant_id = s.tenant_id)
-           AND NOT EXISTS (SELECT 1 FROM ops_slot_snapshots ss WHERE ss.slot = ?1 AND ss.tenant_id = s.tenant_id)`,
-      ).bind(slot.slot),
-      d1.prepare(
-        `SELECT u.tenant_id, u.day, u.model, u.runs_count, u.own_key_runs, u.input_tokens, u.output_tokens, u.vm_ms,
-           u.agent_ms, u.cost_usd
+        `SELECT ${usageCols}
          FROM ops_slot_usage_daily u JOIN ops_registry_slots r ON r.tenant_id = u.tenant_id AND r.slot = ?1
          WHERE u.slot = ?1 AND u.day >= ?2`,
       ).bind(slot.slot, since),
       d1.prepare(
-        `SELECT u.tenant_id, u.day, u.model, u.runs_count, u.own_key_runs, u.input_tokens, u.output_tokens, u.vm_ms,
-           u.agent_ms, u.cost_usd
+        `SELECT ${usageCols}
          FROM ops_usage_daily u JOIN ops_registry_slots r ON r.tenant_id = u.tenant_id AND r.slot = ?1
          WHERE u.day >= ?2`,
       ).bind(slot.slot, since),
+      ...(needFallback ? [fallbackStmt] : []),
     ]);
   } catch (error) {
     rethrowNotMigrated(error);
@@ -405,27 +424,43 @@ export async function loadRollupTenants(
 
   // Coalesce historical usage with the slot's mutable recent days (slot rows override historical rows).
   const usageMap = new Map<string, Map<string, TenantOpsSnapshot["usageDaily"][number]>>();
-  for (const u of [...histUsageRes!.results, ...slotUsageRes!.results]) {
-    const id = String(u.tenant_id);
-    let byKey = usageMap.get(id);
-    if (!byKey) usageMap.set(id, (byKey = new Map()));
-    const day = String(u.day);
-    const model = String(u.model);
-    byKey.set(`${day}\0${model}`, {
-      day,
-      model,
-      runsCount: Number(u.runs_count),
-      ownKeyRuns: Number(u.own_key_runs),
-      inputTokens: Number(u.input_tokens),
-      outputTokens: Number(u.output_tokens),
-      vmMs: Number(u.vm_ms),
-      agentMs: Number(u.agent_ms),
-      costUsd: Number(u.cost_usd),
-    });
+  for (const rows of [histUsageRes!.results, slotUsageRes!.results]) {
+    for (const u of rows) {
+      const id = String(u.tenant_id);
+      let byKey = usageMap.get(id);
+      if (!byKey) usageMap.set(id, (byKey = new Map()));
+      const day = String(u.day);
+      const model = String(u.model);
+      byKey.set(`${day}\0${model}`, {
+        day,
+        model,
+        runsCount: Number(u.runs_count),
+        ownKeyRuns: Number(u.own_key_runs),
+        inputTokens: 0,
+        outputTokens: 0,
+        vmMs: 0,
+        agentMs: 0,
+        costUsd: Number(u.cost_usd),
+      });
+    }
   }
-  const snapById = new Map<string, { slot: string; state: string; windows: string }>();
-  for (const s of [...fallbackSnapsRes!.results, ...slotSnapsRes!.results]) {
-    snapById.set(String(s.tenant_id), { slot: String(s.slot), state: String(s.state_json), windows: String(s.windows_json) });
+  const snapById = new Map<string, { slot: string; state: string; windows?: string }>();
+  const putSnaps = (rows: Record<string, unknown>[], overwrite: boolean) => {
+    for (const s of rows) {
+      const key = String(s.tenant_id);
+      if (overwrite || !snapById.has(key)) {
+        snapById.set(key, {
+          slot: String(s.slot),
+          state: String(s.state_json),
+          ...(includeWindows ? { windows: String(s.windows_json) } : {}),
+        });
+      }
+    }
+  };
+  putSnaps(slotSnapsRes!.results, true);
+  if (fallbackSnapsRes) putSnaps(fallbackSnapsRes.results, false);
+  else if (regsRes!.results.some((r) => !snapById.has(String(r.tenant_id)))) {
+    putSnaps((await fallbackStmt.all<Record<string, unknown>>()).results, false);
   }
   const tenants: OpsHistoryTenant[] = [];
   let stale = 0;
@@ -435,9 +470,9 @@ export async function loadRollupTenants(
     if (!snap) continue; // Never captured (no profile, or failed every slot so far): the live path skips it too.
     if (snap.slot !== slot.slot) stale++;
     const state = JSON.parse(snap.state) as Omit<TenantOpsSnapshot, "usageDaily">;
-    const windows = JSON.parse(snap.windows) as Record<string, OpsWindowStats>;
-    const win = windowDays !== undefined ? windows[String(windowDays)] : undefined;
-    if (windowDays !== undefined && !win) {
+    const windows = includeWindows ? JSON.parse(snap.windows!) as Record<string, OpsWindowStats> : undefined;
+    const win = windows ? windows[String(windowDays)] : undefined;
+    if (includeWindows && !win) {
       throw new ApiError(503, "ops_window_not_rolled_up", `Tenant ${id}'s snapshot has no ${windowDays}-day window yet; the next slot adds it`);
     }
     const usageDaily = [...(usageMap.get(id)?.values() ?? [])]
@@ -452,15 +487,7 @@ export async function loadRollupTenants(
     registeredCount: slot.registered,
     failedCount: slot.failed,
     asOf: slot.as_of,
-    snapshot: {
-      source: "d1",
-      as_of: new Date(slot.as_of).toISOString(),
-      slot: slot.slot,
-      age_seconds: Math.max(0, Math.round((Date.now() - slot.as_of) / 1000)),
-      tenants: tenants.length,
-      stale_tenants: stale,
-      failed_tenants: slot.failed,
-    },
+    snapshot: d1SnapshotInfo(slot.slot, slot.as_of, tenants.length, stale, slot.failed),
   };
 }
 
@@ -479,15 +506,7 @@ export async function loadRollupRegistry(env: Env): Promise<{ tenants: OpsRegist
   const tenants = results.map((r) => JSON.parse(r.registration_json) as OpsRegisteredTenant);
   return {
     tenants,
-    snapshot: {
-      source: "d1",
-      as_of: new Date(slot.as_of).toISOString(),
-      slot: slot.slot,
-      age_seconds: Math.max(0, Math.round((Date.now() - slot.as_of) / 1000)),
-      tenants: tenants.length,
-      stale_tenants: 0,
-      failed_tenants: slot.failed,
-    },
+    snapshot: d1SnapshotInfo(slot.slot, slot.as_of, tenants.length, 0, slot.failed),
   };
 }
 
@@ -535,14 +554,6 @@ export async function loadRollupCustomerHealth(env: Env, days: number, limit: nu
   const report = JSON.parse(row.report_json) as AdminCustomerHealthReport;
   return {
     ...report,
-    snapshot: {
-      source: "d1",
-      as_of: new Date(row.as_of).toISOString(),
-      slot: row.slot,
-      age_seconds: Math.max(0, Math.round((Date.now() - row.as_of) / 1000)),
-      tenants: report.accounts.length,
-      stale_tenants: 0,
-      failed_tenants: report.excluded?.unreadable ?? 0,
-    },
+    snapshot: d1SnapshotInfo(row.slot, row.as_of, report.accounts.length, 0, report.excluded?.unreadable ?? 0),
   };
 }
