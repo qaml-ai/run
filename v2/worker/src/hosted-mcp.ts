@@ -348,7 +348,7 @@ interface WaitingElicitation {
 
 const waitingElicitations = new Map<string, WaitingElicitation>();
 
-const HOSTED_MCP_INSTRUCTIONS = `First time? Create an agent and talk to it: start_agent({ key, message }) does both in one call (defaulting to azure/gpt-6-luna, paid by the new account's $1 starter credit). Or call upsert_agent({ key }) and then send_message({ agent: key, message }). whoami shows agentCount and, while it is 0, a next_step.
+const HOSTED_MCP_INSTRUCTIONS = `First time? Create an agent with create_agent({ key }), then send one prompt with run_agent({ agent: key, message }). Omit model to use the account default. For new accounts the $1 starter credit covers azure/gpt-6-luna on platform keys; use whoami to check the default model and credit. Use the returned run status or get_run to read the result. Existing agents are not changed by create_agent. On clients exposing start_agent, it creates or updates an agent and sends a prompt in one call; upsert_agent changes configuration and send_message sends a prompt to an existing agent.
 
 Manage durable agents, definitions, skills, schedules, CamelFS repositories, and account billing on CamelRun v2 ({{BASE_URL}}).
 
@@ -361,7 +361,7 @@ Manage durable agents, definitions, skills, schedules, CamelFS repositories, and
 
 /** whoami's `next_step` while the account has no agents. */
 const FIRST_AGENT_NEXT_STEP =
-  "No agents yet. Call start_agent({ key: \"my-first-agent\", message: \"...\" }) to create one and send its first message (defaults to azure/gpt-6-luna, covered by the $1 starter credit), or upsert_agent({ key }) and then send_message({ agent: key, message }).";
+  "No agents yet. Call create_agent({ key: \"my-first-agent\" }) and then run_agent({ agent: \"my-first-agent\", message: \"...\" }). Omit model for the account default. Platform-key starter credit covers azure/gpt-6-luna.";
 
 const withBaseUrl = (text: string, origin: string) => text.replaceAll("{{BASE_URL}}", origin);
 const publicOriginFor = (request: Request, env: Env): string =>
@@ -1533,13 +1533,36 @@ export function createTenantMcpServer(
   const upsertAgent = (args: { key: string; ifNoneMatch?: string } & Record<string, unknown>) =>
     upsertMcpAgent(agentConfigDeps, args);
 
+  // The store's published create_agent tool must not overwrite an existing agent.
+  // Use the same atomic create-only check as the v2 API (never read-then-write).
+  register("create_agent", "Create agent",
+    "Create one new durable agent with a unique key. Does not send a message or change an existing agent. To change configuration use configure_agent; to send a prompt use run_agent.",
+    {
+      key: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).describe("Unique agent key (1–80 letters, digits, underscores, or hyphens)"),
+      definition: z.string().min(1).optional().describe("Definition slug to copy settings from"),
+      model: z.string().min(1).optional().describe("Model ID from list_models (omit for the account default)"),
+      name: z.string().optional().describe("Legacy display name; v2 uses the key to identify the agent"),
+      systemPrompt: z.string().optional().describe("Instructions for an agent without a definition"),
+      systemPromptAppend: z.string().optional().describe("Extra instructions for an agent without a definition"),
+      builtins: z.array(z.string()).optional().describe("Built-in tools for an agent without a definition"),
+    }, addAnn, async ({ key, definition, model, systemPrompt, systemPromptAppend, builtins }) => {
+      if (definition && (systemPrompt !== undefined || systemPromptAppend !== undefined || builtins !== undefined)) {
+        throw new ApiError(400, "invalid_request", "Use the definition's instructions and built-ins, or omit definition to supply your own.");
+      }
+      const instructions = [systemPrompt, systemPromptAppend].filter((part) => part !== undefined).join("\n\n");
+      return upsertAgent({ key, ifNoneMatch: "*", ...pickDefined({
+        definition, model, builtins,
+        instructions: systemPrompt !== undefined || systemPromptAppend !== undefined ? instructions : undefined,
+      }) });
+    }, { scope: "agent:admin" });
+
   register("upsert_agent", "Create or update agent",
-    "Create or update a keyed agent (keeps history; full PUT /v2/agents/:key config parity).",
-    agentUpsertFields, { ...addAnn, idempotentHint: true }, upsertAgent, { scope: "agent:admin" });
+    "Create an agent or replace selected settings on an existing agent with the same key. Its settings can be overwritten; history is retained. Does not send a message.",
+    agentUpsertFields, { ...destructiveAnn, idempotentHint: true }, upsertAgent, { scope: "agent:admin" });
 
   register("start_agent", "Start an agent",
     `Create or update a keyed agent (omit model for account default, azure/gpt-6-luna unless overridden; $1 starter credit covers only azure/gpt-6-luna) and send its first prompt. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); running returns taskId/cursor for task_status.`,
-    startAgentFields, { ...addAnn, openWorldHint: true }, async ({ key, message, wait, waitSeconds, ...config }, extra) => {
+    startAgentFields, { ...destructiveAnn, openWorldHint: true }, async ({ key, message, wait, waitSeconds, ...config }, extra) => {
       // Creating needs agent:admin (checked by register) and the first message agent:run; OAuth sessions hold both.
       if (auth.kind !== "oauth") assertTenantScope(auth, "agent:run");
       const agent = await upsertAgent({ key, ...config });
@@ -1551,7 +1574,7 @@ export function createTenantMcpServer(
 
   registerAgent("configure_agent", "Configure agent",
     "Patch an agent's config (or expectedModel/expectedSpendLimitUsd CAS) while keeping history.",
-    configureAgentFields, { ...addAnn, idempotentHint: true }, (patch, agentCtx) =>
+    configureAgentFields, { ...destructiveAnn, idempotentHint: true }, (patch, agentCtx) =>
       configureMcpAgent(agentConfigDeps, agentCtx, patch),
     "agent:admin");
 
@@ -1579,8 +1602,31 @@ export function createTenantMcpServer(
       id: entry.id, key: entry.key,
     }), "agent:admin");
 
+  const runWaitField = z.number().min(0).max(300).optional()
+    .describe(`Seconds to wait (server caps at ${MAX_WAIT_SECONDS}); zero returns without waiting`);
+  const legacyWaitSeconds = (wait: number | undefined) =>
+    wait === undefined ? undefined : Math.min(MAX_WAIT_SECONDS, wait);
+
+  registerAgent("run_agent", "Send one prompt to an existing agent",
+    "Send one user prompt to an existing agent and return its reply or run ID. This does not create, configure, or schedule an agent. The run uses account credits and the agent can use its configured tools, subject to its existing approvals. If the result is still running, use get_run to read it.",
+    {
+      message: z.string().min(1).describe("Prompt to send"),
+      requestId: z.string().min(1).max(120).optional().describe("Reuse this ID to retry the same prompt without starting a duplicate run"),
+      wait: runWaitField,
+      steer: z.boolean().optional().describe("If true, deliver the prompt to the active run; otherwise queue it"),
+      from: z.string().optional().describe("Legacy sender field; v2 uses the authenticated account identity"),
+      allowDisconnected: z.boolean().optional().describe("Legacy v1 option; v2 does not support bypassing tool availability"),
+    }, { ...addAnn, openWorldHint: true }, async ({ message, requestId, wait, steer, allowDisconnected }, { entry, stub }, extra) => {
+      if (allowDisconnected) throw new ApiError(400, "invalid_request", "V2 does not support allowDisconnected; reconnect the agent's tools instead.");
+      const run = await startPreparedRun(env, ctx, runCreds, entry.id, {
+        prompt: message, idempotencyKey: requestId, whileRunning: steer ? "steer" : "queue", wait: false,
+      });
+      return followAndSummarizeRun(stub, entry, run,
+        resolveWaitMs({ waitSeconds: legacyWaitSeconds(wait) }, DEFAULT_WAIT_SECONDS), extra);
+    }, "agent:run");
+
   registerAgent("send_message", "Send message to agent",
-    `Send a prompt to an agent and wait for its turn to settle (streaming progress when requested). Returns reply text, structured output, usage, filesChanged, and pending inputs if status is input_required. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a turn still going then returns status running with taskId and cursor (not an error): keep polling task_status or get_run with that cursor until it settles. For long work pass wait: false and poll.`,
+    `Send one user prompt to an existing agent. Does not create, configure, or schedule an agent. A run uses account credits and can use the agent's configured tools, subject to its existing approvals. Returns reply text, structured output, usage, filesChanged, and pending inputs if status is input_required. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a turn still going then returns status running with taskId and cursor (not an error): keep polling task_status or get_run with that cursor until it settles. For long work pass wait: false and poll.`,
     {
       message: z.string().min(1).describe("Message / prompt to send to the agent"),
       requestId: z.string().min(1).max(120).optional()
@@ -1607,14 +1653,14 @@ export function createTenantMcpServer(
       requestId: z.string().min(1).optional().describe("Idempotency key / requestId (alternative to runId)"),
       byIdempotencyKey: z.boolean().optional()
         .describe("Look up runId as an idempotency key (default false unless requestId is used)"),
-      wait: z.boolean().optional().describe(`Wait for the run to settle if still running (default false; true waits up to ${DEFAULT_WAIT_SECONDS} s)`),
+      wait: z.union([z.boolean(), z.number().min(0).max(300)]).optional().describe(`Wait for the run to settle, or pass legacy seconds capped at ${MAX_WAIT_SECONDS}`),
       waitSeconds: waitSecondsSchema.optional(),
       cursor: eventCursorSchema.optional(),
     }, readAnn, async ({ runId, requestId, byIdempotencyKey, wait, waitSeconds, cursor }, agentCtx, extra) => {
       const lookupId = (runId ?? requestId)?.trim();
       if (!lookupId) throw new ApiError(400, "invalid_request", "Provide `runId` or `requestId`");
       return pollRun(agentCtx, { id: lookupId, byIdempotencyKey: Boolean(byIdempotencyKey || (!runId && requestId)) },
-        resolveWaitMs({ wait, waitSeconds }, 0), cursor, extra);
+        resolveWaitMs({ wait: typeof wait === "boolean" ? wait : undefined, waitSeconds: waitSeconds ?? (typeof wait === "number" ? legacyWaitSeconds(wait) : undefined) }, 0), cursor, extra);
     }, "agent:read");
 
   register("task_status", "Task status",
