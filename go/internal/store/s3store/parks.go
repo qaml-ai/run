@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"time"
 
 	"github.com/qaml-ai/run/go/internal/apierr"
 	"github.com/qaml-ai/run/go/internal/model"
@@ -134,13 +135,109 @@ func (s *Store) UpdateParkedWait(ctx context.Context, agentID, waitID string, mu
 }
 
 func (s *Store) ParkRunForWaitFenced(ctx context.Context, lease model.AgentLease, p store.ParkRunForWaitParams) (*model.ParkedSignalPayload, *model.AgentEventRecord, error) {
-	// Atomically check whether an early signal already arrived before parking.
+	// Fast check before touching slot/queue: did signal already arrive?
+	if curW, _, gErr := getJSON[model.ParkedWait](ctx, s.blobs, agentParkKey(lease.AgentID, p.WaitID)); gErr == nil {
+		if curW.State == "answered" && curW.Signal != nil {
+			cp := *curW.Signal
+			return &cp, nil, nil
+		}
+	}
+
+	// Verify fence and remove runnable queue entry + release concurrency slot BEFORE transitioning
+	// ParkedWait to "parked". That guarantees a fast callback arriving during park cannot have
+	// its newly written runnable queue entry overwritten by our Delete(runnableKey).
+	var tenantID string
+	var startedAt int64
+	if preHead, _, gErr := getJSON[agentHead](ctx, s.blobs, agentHeadKey(lease.AgentID)); gErr == nil {
+		if preHead.FenceEpoch != lease.Epoch {
+			return nil, nil, store.ErrLeaseLost
+		}
+		tenantID = preHead.TenantID
+		if preHead.ActiveRun != nil && preHead.ActiveRun.ID == p.RunID {
+			startedAt = preHead.ActiveRun.StartedAt
+			_ = s.blobs.Delete(ctx, runnableKey(startedAt, lease.AgentID, p.RunID))
+			_ = s.ReleaseSlot(ctx, p.RunID)
+		}
+	}
+
+	// Enqueue durable wake timer before marking ParkedWait as "parked".
+	jobKind := p.PollJobKind
+	runAt := p.NextPollAt
+	if jobKind == "" {
+		jobKind = "park_timeout"
+		runAt = p.ExpiresAt
+	}
+	if runAt <= 0 {
+		runAt = p.ExpiresAt
+	}
+	if runAt > 0 {
+		payload, _ := json.Marshal(map[string]any{
+			"agentId":    lease.AgentID,
+			"runId":      p.RunID,
+			"waitId":     p.WaitID,
+			"toolCallId": p.ToolCallID,
+		})
+		_ = s.EnqueueJob(ctx, model.DurableJob{
+			ID:          parkJobID(p.WaitID),
+			Kind:        jobKind,
+			JobKey:      jobKind + ":" + p.WaitID,
+			PayloadJSON: payload,
+			State:       "pending",
+			RunAt:       runAt,
+			MaxAttempts: 10,
+			CreatedAt:   p.Now,
+			UpdatedAt:   p.Now,
+		})
+	}
+
+	var ev model.AgentEventRecord
+	var parkedDoc *runStorageDoc
+
+	_, err := s.casHeadFenced(ctx, lease, func(h *agentHead) error {
+		if h.ActiveRun == nil || h.ActiveRun.ID != p.RunID {
+			return nil
+		}
+		tenantID = h.TenantID
+		r := h.ActiveRun.toModel()
+		startedAt = r.StartedAt
+		r.Usage = p.Usage
+		r.AgentSegStartedAt = nil
+		wid := p.WaitID
+		r.ActiveParkID = &wid
+		r.ParkKind = p.Kind
+		r.NormalizeSlices()
+		stored := toRunStorageDoc(r)
+		*h.ActiveRun = stored
+		upsertRunSummary(h, r)
+		parkedDoc = &stored
+		ev = s.appendHeadEvent(ctx, h, &p.RunID, "tool_call_parked", map[string]any{
+			"runId":      p.RunID,
+			"waitId":     p.WaitID,
+			"kind":       p.Kind,
+			"toolCallId": p.ToolCallID,
+			"toolName":   p.ToolName,
+			"expiresAt":  p.ExpiresAt,
+		}, p.Now)
+		h.UpdatedAt = p.Now
+		return nil
+	})
+	if err != nil {
+		_ = s.CompleteJob(ctx, parkJobID(p.WaitID), p.Now)
+		return nil, nil, err
+	}
+	if parkedDoc != nil {
+		_, _ = putJSON(ctx, s.blobs, agentRunObjKey(lease.AgentID, parkedDoc.ID), *parkedDoc)
+	}
+
+	// Atomically transition ParkedWait from "pending" -> "parked". If DeliverParkedSignal
+	// already delivered an answer in the window above, roll back ActiveParkID + re-acquire slot!
 	var already *model.ParkedSignalPayload
 	_, wErr := casJSON[model.ParkedWait](ctx, s.blobs, agentParkKey(lease.AgentID, p.WaitID), func() *model.ParkedWait {
 		return &model.ParkedWait{
 			ID:         p.WaitID,
 			Kind:       p.Kind,
 			State:      "parked",
+			TenantID:   tenantID,
 			AgentID:    lease.AgentID,
 			RunID:      p.RunID,
 			StepID:     p.StepID,
@@ -183,79 +280,12 @@ func (s *Store) ParkRunForWaitFenced(ctx context.Context, lease model.AgentLease
 		return nil, nil, wErr
 	}
 	if already != nil {
-		return already, nil, nil
-	}
-
-	var ev model.AgentEventRecord
-	var parkedDoc *runStorageDoc
-	var startedAt int64
-
-	_, err := s.casHeadFenced(ctx, lease, func(h *agentHead) error {
-		if h.ActiveRun == nil || h.ActiveRun.ID != p.RunID {
-			return nil
+		_ = s.CompleteJob(ctx, parkJobID(p.WaitID), p.Now)
+		_ = s.ClearRunParkFenced(ctx, lease, p.RunID)
+		if tenantID != "" {
+			_ = s.AcquireSlot(ctx, tenantID, p.RunID, lease.AgentID, 10*time.Minute, p.Now)
 		}
-		r := h.ActiveRun.toModel()
-		startedAt = r.StartedAt
-		r.Usage = p.Usage
-		r.AgentSegStartedAt = nil
-		wid := p.WaitID
-		r.ActiveParkID = &wid
-		r.ParkKind = p.Kind
-		r.NormalizeSlices()
-		stored := toRunStorageDoc(r)
-		*h.ActiveRun = stored
-		upsertRunSummary(h, r)
-		parkedDoc = &stored
-		ev = s.appendHeadEvent(ctx, h, &p.RunID, "tool_call_parked", map[string]any{
-			"runId":      p.RunID,
-			"waitId":     p.WaitID,
-			"kind":       p.Kind,
-			"toolCallId": p.ToolCallID,
-			"toolName":   p.ToolName,
-			"expiresAt":  p.ExpiresAt,
-		}, p.Now)
-		h.UpdatedAt = p.Now
-		return nil
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if parkedDoc != nil {
-		_, _ = putJSON(ctx, s.blobs, agentRunObjKey(lease.AgentID, parkedDoc.ID), *parkedDoc)
-		// Unpinned park: remove from runnable queue and release concurrency slot!
-		_ = s.blobs.Delete(ctx, runnableKey(startedAt, lease.AgentID, parkedDoc.ID))
-		_ = s.ReleaseSlot(ctx, parkedDoc.ID)
-	}
-
-	// Enqueue durable wake timer (either MCP task poll interval or park expiry timeout).
-	jobKind := p.PollJobKind
-	runAt := p.NextPollAt
-	if jobKind == "" {
-		jobKind = "park_timeout"
-		runAt = p.ExpiresAt
-	}
-	if runAt <= 0 {
-		runAt = p.ExpiresAt
-	}
-	if runAt > 0 {
-		payload, _ := json.Marshal(map[string]any{
-			"agentId":    lease.AgentID,
-			"runId":      p.RunID,
-			"waitId":     p.WaitID,
-			"toolCallId": p.ToolCallID,
-		})
-		_ = s.EnqueueJob(ctx, model.DurableJob{
-			ID:          parkJobID(p.WaitID),
-			Kind:        jobKind,
-			JobKey:      jobKind + ":" + p.WaitID,
-			PayloadJSON: payload,
-			State:       "pending",
-			RunAt:       runAt,
-			MaxAttempts: 10,
-			CreatedAt:   p.Now,
-			UpdatedAt:   p.Now,
-		})
+		return already, nil, nil
 	}
 
 	if ev.Seq == 0 {

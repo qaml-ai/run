@@ -387,16 +387,26 @@ func (s *Store) DrainSteersFenced(ctx context.Context, lease model.AgentLease, r
 }
 
 func (s *Store) ParkRunForInputFenced(ctx context.Context, lease model.AgentLease, p store.ParkRunForInputParams) (*model.AgentEventRecord, error) {
+	// Pre-flight read to remove runnable queue marker and release concurrency slot BEFORE
+	// publishing `input_required` on agentHead (prevents RespondToInput / CountBusyAgents races).
+	if preHead, _, gErr := getJSON[agentHead](ctx, s.blobs, agentHeadKey(lease.AgentID)); gErr == nil {
+		if preHead.FenceEpoch != lease.Epoch {
+			return nil, store.ErrLeaseLost
+		}
+		if preHead.ActiveRun != nil && preHead.ActiveRun.ID == p.RunID {
+			_ = s.blobs.Delete(ctx, runnableKey(preHead.ActiveRun.StartedAt, lease.AgentID, p.RunID))
+			_ = s.ReleaseSlot(ctx, p.RunID)
+		}
+	}
+
 	var ev model.AgentEventRecord
 	var parkedDoc *runStorageDoc
-	var startedAt int64
 
 	_, err := s.casHeadFenced(ctx, lease, func(h *agentHead) error {
 		if h.ActiveRun == nil || h.ActiveRun.ID != p.RunID {
 			return nil
 		}
 		r := h.ActiveRun.toModel()
-		startedAt = r.StartedAt
 		r.Status = model.RunStatusInputRequired
 		r.AgentSegStartedAt = nil
 		r.Usage = p.Usage
@@ -439,7 +449,7 @@ func (s *Store) ParkRunForInputFenced(ctx context.Context, lease model.AgentLeas
 	}
 	if parkedDoc != nil {
 		_, _ = putJSON(ctx, s.blobs, agentRunObjKey(lease.AgentID, parkedDoc.ID), *parkedDoc)
-		_ = s.blobs.Delete(ctx, runnableKey(startedAt, lease.AgentID, parkedDoc.ID))
+		_ = s.blobs.Delete(ctx, runnableKey(parkedDoc.StartedAt, lease.AgentID, parkedDoc.ID))
 		_ = s.ReleaseSlot(ctx, parkedDoc.ID)
 	}
 	if ev.Seq == 0 {

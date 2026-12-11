@@ -358,6 +358,11 @@ func (r *Runner) handleMcpTaskPollJob(ctx context.Context, j model.DurableJob) {
 
 	tr, err := r.Engine.Tools.MCP.GetTask(ctx, ag, spec, detail.McpTask.SessionID, detail.McpTask.TaskID)
 	if err != nil {
+		if ctx.Err() != nil {
+			// Worker shutting down: immediately unlock job so restarted worker picks it up without 30s lease delay.
+			_ = r.Engine.Store.FailJob(context.Background(), j.ID, "", now, false, now)
+			return
+		}
 		attempts := j.Attempts + 1
 		backoff := int64(2000) << min(attempts, 6)
 		if backoff > 5*60*1000 {

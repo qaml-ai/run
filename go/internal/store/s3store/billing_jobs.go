@@ -388,6 +388,9 @@ func (s *Store) FailJob(ctx context.Context, jobID string, errMsg string, nextRu
 	j.State = "pending"
 	j.RunAt = nextRunAt
 	j.LastError = errMsg
+	if errMsg == "" {
+		j.Attempts = 0
+	}
 	j.LockedBy = ""
 	j.LockedUntil = 0
 	j.UpdatedAt = now
