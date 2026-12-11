@@ -10,7 +10,7 @@ Legend: `[ ]` not started, `[~]` partial / in progress, `[x]` implemented and pr
 - [x] `GET /healthz`, `GET /v2`, `GET /v2/health` (`v2/worker/src/index.ts:366-368`) — **M1** (`TestV2CoreAPIEndpointsLifecycleAndStreaming`)
 - [x] `GET /v2/version` (`v2/worker/src/index.ts:369`) — **M1** (`TestV2CoreAPIEndpointsLifecycleAndStreaming`)
 - [ ] `GET /v2/health/deep` (`v2/worker/src/index.ts:370-373`) — **M6**
-- [ ] `GET /v2/.well-known/jwks.json` (`v2/worker/src/index.ts:374`) — **M2**
+- [x] `GET /v2/.well-known/jwks.json` (`v2/worker/src/index.ts:374`) — **M2** (`TestToolSignerCallbackTokensAndJWKS`, `TestJWKSAndAsyncWebhookCallbackHTTP`)
 - [ ] WAG issuers `GET /v2/issuers/:id/.well-known/openid-configuration`, `GET /.well-known/*/v2/issuers/:id`, `GET /v2/issuers/:id/jwks.json` — **M6**
 - [ ] Retired v1 edge responses `ALL /v1/*`, `/clients/*` -> `410 V1_OPERATION_RETIRED` — **M6**
 
@@ -30,7 +30,7 @@ Legend: `[ ]` not started, `[~]` partial / in progress, `[x]` implemented and pr
 - [~] `PUT / GET / DELETE /v2/definitions/:slug` (`If-None-Match: *` -> 412 `definition_exists`) — **M1** (`TestV2CoreAPIEndpointsLifecycleAndStreaming`, `TestStoreContractMem`; `?secretsFrom=` in **M2**)
 - [~] `POST /v2/sandbox/dockerfile` (Dockerfile -> sandbox translator) — **M1** (`TestV2CoreAPIEndpointsLifecycleAndStreaming`; strict layout validation in **M2**)
 - [x] Core environments store `POST / GET / DELETE /v2/environments/:id` — **M1** (`TestV2CoreAPIEndpointsLifecycleAndStreaming`, `TestStoreContractMem`; snapshot builder in **M2**)
-- [ ] `GET / PUT / DELETE /v2/skills/:slug{.+}` (flat + slash-namespaced slugs, YAML frontmatter, SHA-256 `contentHash`, 512 KiB cap) — **M2**
+- [x] `GET / PUT / DELETE /v2/skills/:slug{.+}` (flat + slash-namespaced slugs, YAML frontmatter, SHA-256 `contentHash`, 512 KiB cap) — **M2** (`TestS3StoreSkillsSchedulesParksAndWorkflows`, `TestSkillsSchedulesWorkflowsAndTextRunsHTTP`)
 
 ### 4. Agents, History, Compaction & Fork
 - [x] `PUT /v2/agents/:key` (`If-None-Match: *` -> `412 agent_exists`, definition inheritance, `agentToken`) — **M1** (`TestV2CoreAPIEndpointsLifecycleAndStreaming`, `TestStoreContractMem`)
@@ -50,17 +50,18 @@ Legend: `[ ]` not started, `[~]` partial / in progress, `[x]` implemented and pr
 - [ ] `GET /v2/agents/:idOrKey/runs/:runId/artifacts` (`diff|patch` paged) — **M4**
 - [x] `POST /v2/agents/:idOrKey/runs/:runId/cancel`, `POST /v2/agents/:idOrKey/abort` — **M1** (`s3store/runs.go`, `handlers_runs.go`)
 - [x] `GET /v2/agents/:idOrKey/events` (JSON page + SSE stream with `: connected`, `retry: 100`, `Last-Event-ID`, `follow=true`, 10s heartbeat) — **M1** (`TestSSEReplayLiveMergeDedupeAndTerminalClose`, `TestV2CoreAPIEndpointsLifecycleAndStreaming`)
-- [~] `GET /v2/agents/:idOrKey/ws` (WebSocket live events) — **M1** (`TestV2CoreAPIEndpointsLifecycleAndStreaming`; bidirectional `register_tools`/`tool_call`/`tool_result` in **M2**)
-- [~] `GET /v2/agents/:idOrKey/inputs`, `POST /v2/agents/:idOrKey/inputs/:inputId` (approval park/resume) — **M1** (`TestV2CoreAPIEndpointsLifecycleAndStreaming`; question, client tool, workflow wait in **M2**)
-- [ ] `POST /v2/tool-callbacks/:callId` (EdDSA JWT authenticated async webhook callback) — **M2**
-- [~] `POST /v2/runs` (stateless run) — **M1** (`TestV2CoreAPIEndpointsLifecycleAndStreaming`); `POST /v2/runs/text`, `/v2/decisions`, `/v2/coding-tasks`, `/v2/cancel-all` in **M2–M6**
+- [x] `GET /v2/agents/:idOrKey/ws` (WebSocket live events + bidirectional `register_tools`/`tool_call`/`tool_result` + disconnect fail + stranger guard) — **M2** (`TestV2CoreAPIEndpointsLifecycleAndStreaming`, `TestWSToolParkDisconnectStrangerAndRestartHTTP`)
+- [x] `GET /v2/agents/:idOrKey/inputs`, `POST /v2/agents/:idOrKey/inputs/:inputId` (approval, `ask_human`, `client: true`, MCP Task elicitation, workflow wait) — **M2** (`TestAskHumanAndClientToolParkResumeAcrossRestart`, `TestMCPTaskPollingAndElicitationAcrossRestart`)
+- [x] `POST /v2/tool-callbacks/:callId` (EdDSA JWT authenticated async webhook callback, `200 accepted`/`duplicate`, `401`/`403`, `410 tool_call_closed`) — **M2** (`TestToolSignerCallbackTokensAndJWKS`, `TestJWKSAndAsyncWebhookCallbackHTTP`)
+- [~] `POST /v2/runs` (stateless run — `TestV2CoreAPIEndpointsLifecycleAndStreaming`) & `POST /v2/runs/text` (UUIDv4 `Idempotency-Key` dedupe — `TestSkillsSchedulesWorkflowsAndTextRunsHTTP`); `/v2/decisions`, `/v2/coding-tasks`, `/v2/cancel-all` in **M4–M6**
 
 ### 6. Tools, Parking, Codemode, Workflows, Schedules & Dreams
-- [ ] Builtin suites: `files`, `images`, `bash`, `web_search`, `web_fetch`, `human`, `delegate`, `swarm`, `workflows`, `skills`, `history`, `tool_search`, `browser`, `memory_*` — **M2/M4/M6**
-- [~] Custom webhook tools (sync HTTP w/ `replayPolicy` safe vs unsafe) — **M1** (`TestKillRestartMidUnsafeToolFailsClosed`, `TestKillRestartMidSafeToolReexecutes`, `TestV2CoreAPIEndpointsLifecycleAndStreaming`); async `202`, `client: true`, WS tools in **M2**
-- [ ] Deterministic JS `codemode` sandbox + foreground auto-park/journal replay — **M2**
-- [ ] Workflows (`POST/GET /v2/agents/:id/workflows`, `/cancel`, `/resume`, `POST/GET /v2/workflows`, `/validate`, `wf.*` runtime, journaled clock/PRNG, `step_cache`, `workflow_waits`, MCP Tasks `2026-07-28`, `wf.sleep`) — **M2**
-- [ ] Schedules (`POST/GET/DELETE /v2/agents/:id/schedules`, IANA DST cron + intervals) — **M2**
+- [~] Builtin suites: `files`, `bash`, `web`, `human`, `delegate`, `skills`, `history`, `tool_search`, `codemode` — **M2** (`TestSkillsSchedulesWorkflowsAndTextRunsHTTP`, `TestAskHumanAndClientToolParkResumeAcrossRestart`, `TestDelegateChildRunParkAndNoZeroSpendLimit`); `images`, `swarm`, `browser`, `memory_*` in **M4/M6**
+- [x] `SandboxDriver` (`FakeDriver` workspace persistence & `ExecID` receipts + `FlySpritesDriver` HTTP API) — **M2** (`TestFakeDriverAndPathSafety`, `TestFlySpritesDriverHTTP`)
+- [x] Custom webhook tools (sync HTTP w/ safe/unsafe replay + async `202` callbacks + `client: true` + WebSocket local tools) — **M2** (`TestAsyncWebhookParkAndResumeAcrossRestart`, `TestAsyncWebhookFastCallbackBeforePark`, `TestWSToolParkDisconnectStrangerAndRestartHTTP`)
+- [x] Deterministic JS `codemode` sandbox (pure-Go Sobek) + foreground auto-park/journal replay — **M2** (`TestWorkflowDurableSleepParkResumeAndDeterministicReplay`, `TestWorkflowRealSubprocessSIGKILLParkResume`)
+- [x] Workflows (`POST/GET /v2/agents/:id/workflows`, `/cancel`, `/resume`, `POST/GET /v2/workflows`, `/validate`, `wf.*` runtime, journaled clock/`mulberry32` PRNG, `step_cache`, S3 `ParkedWait`, MCP Tasks `2026-07-28`, `wf.sleep`) — **M2** (`TestWorkflowParallelAndMapDeterministicReplay`, `TestWorkflowReplayDivergenceAndEpochFencing`, `TestWorkflowValidateAndBudgetPauseResume`, `TestMCPClientDiscoverSyncAndTasksLifecycle`, `TestMCPTaskPollingAndElicitationAcrossRestart`)
+- [x] Schedules (`POST/GET/DELETE /v2/agents/:id/schedules`, IANA DST 5-field cron + intervals) — **M2** (`TestParseAndNextCronDue`, `TestIntervalScheduleFiresOnceAcrossRestart`, `TestSkillsSchedulesWorkflowsAndTextRunsHTTP`)
 - [ ] Dreams (`POST /v2/agents/:id/dream`, `/v2/dreams/*`) — **M4/M6**
 
 ### 7. Billing, Credits, Metering & Rate Limits
@@ -97,7 +98,7 @@ Legend: `[ ]` not started, `[~]` partial / in progress, `[x]` implemented and pr
 - [x] Batched SSE `eventSeq` + subscribe-before-replay deduplication + `Last-Event-ID` resume — **M1** (`TestSSEReplayLiveMergeDedupeAndTerminalClose`, `TestV2CoreAPIEndpointsLifecycleAndStreaming`)
 - [x] Context derivation (`BuildContext`) + fork dangling-tool-call extension (`ForkAgent`) — **M1** (`TestStoreContractMem`)
 - [x] Durable minute-bucketed `timers/<YYYYMMDDHHMM>/` CAS claims & `agent_deletion` async job completion — **M1** (`TestStoreContractMem`, `TestV2CoreAPIEndpointsLifecycleAndStreaming`)
-- [ ] `CodemodeSandbox` -> deterministic Go/JS sandbox with monotonic virtual clock, `mulberry32` PRNG, strict `seq` delivery, `attempt_epoch` fencing — **M2**
+- [x] `CodemodeSandbox` -> pure-Go Sobek VM with monotonic journaled virtual `Date`, `mulberry32` PRNG, strict `DeliverySeq` replay ordering, `AttemptEpoch` fencing, `workflow_replay_divergence`, unbilled S3 CAS `ParkedWait`s (`agents/<aid>/parks/`) — **M2** (`TestWorkflowDurableSleepParkResumeAndDeterministicReplay`, `TestWorkflowRealSubprocessSIGKILLParkResume`, `TestWorkflowParallelAndMapDeterministicReplay`, `TestWorkflowReplayDivergenceAndEpochFencing`)
 - [ ] `CamelfsLineageDO` / `ContainerDO` / `ObjectIndexDO` -> `v2/camelfsd` + S3 CAS refs, two-phase delta acks, fork handover, race-free GC — **M4**
 - [ ] `SignupGuardDO`, `VoiceCallDO`, `ChannelDO`, `AgentCoreDO` -> S3 CAS objects — **M5/M6**
 
@@ -107,5 +108,8 @@ Legend: `[ ]` not started, `[~]` partial / in progress, `[x]` implemented and pr
 - [x] `create-only-put.test.ts` -> `TestStoreContractMem`, `TestV2CoreAPIEndpointsLifecycleAndStreaming` (`If-None-Match: *` -> 412) — **M1**
 - [~] `agent-recovery.test.ts` & `agent-teardown.test.ts` -> M1 crash recovery & async `DELETE` (`TestV2CoreAPIEndpointsLifecycleAndStreaming`); parallel delegates / full cleanup sweeps in **M3**
 - [~] `settlement-outbox.test.ts` -> M1 outbox idempotency (`TestIdempotentRunAndSettlementOutboxRetry`, `TestKillBeforeOutboxDrainSettlesOnceOnRestart`); backoff / starter credit edge cases in **M3**
-- [~] `human-input-lifecycle.test.ts` -> M1 approval park/resume (`TestV2CoreAPIEndpointsLifecycleAndStreaming`); expiry timer sweeper in **M2**
-- [ ] M2–M6 durability suites (`agent-unpinned-parks`, `async-webhook-tool`, `ws-tool-parks`, `delegate-parks`, `codemode-park`, `workflow-*`, `admission-queue`, `pending-cost`, `camelfs-*`, `swarm-*`, `durable-webhook-outbox`, `voice-call-*`, `oauth-token-single-use`) — **M2–M6**
+- [x] `agent-unpinned-parks.test.ts` & `async-webhook-tool.test.ts` -> `TestAsyncWebhookParkAndResumeAcrossRestart`, `TestAsyncWebhookFastCallbackBeforePark`, `TestToolSignerCallbackTokensAndJWKS`, `TestJWKSAndAsyncWebhookCallbackHTTP` (unbilled park wait, concurrency slot released) — **M2**
+- [x] `ws-tool-parks.test.ts` & `ws-tool-signal.test.ts` -> `TestWSToolParkDisconnectStrangerAndRestartHTTP` (disconnect fails call, stranger socket ignored, restart continuity) — **M2**
+- [x] `human-input-lifecycle.test.ts` & `delegate-parks.test.ts` -> `TestAskHumanAndClientToolParkResumeAcrossRestart`, `TestDelegateChildRunParkAndNoZeroSpendLimit` — **M2**
+- [x] `codemode-park.test.ts`, `workflow-park.test.ts`, `workflow-resume.test.ts`, `workflow-mcp-tasks.test.ts`, `schedules.test.ts` -> `TestWorkflowDurableSleepParkResumeAndDeterministicReplay`, `TestWorkflowRealSubprocessSIGKILLParkResume`, `TestWorkflowParallelAndMapDeterministicReplay`, `TestWorkflowReplayDivergenceAndEpochFencing`, `TestWorkflowValidateAndBudgetPauseResume`, `TestMCPTaskPollingAndElicitationAcrossRestart`, `TestIntervalScheduleFiresOnceAcrossRestart` — **M2**
+- [ ] M3–M6 durability suites (`admission-queue`, `pending-cost`, `camelfs-*`, `swarm-*`, `durable-webhook-outbox`, `voice-call-*`, `oauth-token-single-use`) — **M3–M6**
