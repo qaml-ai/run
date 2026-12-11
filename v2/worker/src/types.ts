@@ -370,6 +370,10 @@ export interface McpServerSpec {
    * or `"*"`) treated as mutating so `wf.tool` fails closed on mid-call crash rather than retrying.
    */
   mutatingTools?: string[];
+  /** Owner-marked remote tool names safe to retry automatically on ambiguous creation failure. */
+  idempotentTools?: string[];
+  /** Owner-marked read-only remote tool names safe to retry automatically on ambiguous creation failure. */
+  readOnlyTools?: string[];
   deferred?: boolean;
   /**
    * Set by the compatibility facades on a server whose `Authorization` is a vault `mcp_oauth` credential's access token

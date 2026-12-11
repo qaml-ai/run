@@ -59,16 +59,23 @@ import { sessionFormCall, sessionToolRegistrations, withSessionForm, type Browse
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { mintAgentToken, openSecret, randomId, sealSecret, vaultKeys } from "../crypto.ts";
 import {
-  boundResponseBody,
   EGRESS_DEADLINES,
   ResponseTooLargeError,
-  withDeadline,
 } from "../lib/egress.ts";
+import { decideMcpTaskAugmentation } from "../lib/codemode-park-policy.ts";
+import { apiError } from "../lib/error-codes.ts";
 import { imageHeader } from "../lib/image-header.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
-import { fetchMcpWithRedirects, type McpCredentialsDropped } from "../lib/mcp-redirect.ts";
+import type { McpCredentialsDropped } from "../lib/mcp-redirect.ts";
+import {
+  createSafeMcpFetch,
+  hasServerTasksCapability,
+  parseToolTaskSupport,
+  probeMcpServerCapabilities,
+  type DiscoveredMcpToolMeta,
+} from "../lib/mcp-tasks.ts";
 import { computeRepoDiff } from "../lib/repo-diff.ts";
-import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
+import { assertSafeWebhookUrl } from "../lib/webhook-url.ts";
 import { openToolHeaders } from "../lib/tool-header-seal.ts";
 import { normalizeVmPrewarm } from "../lib/vm-prewarm.ts";
 import { splitAuthorization, vaultOAuthRefOf, VaultOAuthProvider } from "../compat/vault-oauth.ts";
@@ -1556,6 +1563,8 @@ export function createCamelRunBillingExtension(
 
 // ---- 6. CamelRun MCP Extension (`@earendil-works/pi-mcp` + signed-runtime elicitation via ToolPark) ----
 
+export { createSafeMcpFetch };
+
 export interface CamelRunMcpExtensionOptions {
   env: Env;
   agent: AgentConfig;
@@ -1574,6 +1583,8 @@ export interface CamelRunMcpExtensionOptions {
   onCredentialsDropped?: (event: McpCredentialsDropped) => void;
   /** Called if MCP tool discovery fails for any server (so callers do not cache an empty toolset). */
   onDiscoveryError?: (serverName: string, error: unknown) => void;
+  /** Called with per-tool capability metadata (used by background workflows for pre-send MCP Tasks negotiation). */
+  onToolsDiscovered?: (meta: DiscoveredMcpToolMeta[]) => void;
   fetch?: typeof globalThis.fetch;
   /** Default `deferred` flag for MCP tools (when `tool_search` builtin is enabled). */
   deferByDefault?: boolean;
@@ -1585,45 +1596,6 @@ type SignedMcpCheckpoint = {
   key?: string;
   sealedState?: string;
 };
-
-/**
- * The fetch of an MCP transport: the SSRF guard and the agent's network policy on every redirect hop, at most
- * `MAX_MCP_REDIRECTS` hops, credentials only on the server's own origin (`lib/mcp-redirect.ts`), a deadline and a
- * bounded body.
- */
-export function createSafeMcpFetch(
-  env: WebhookUrlEnv,
-  ms: number,
-  base: typeof globalThis.fetch = globalThis.fetch,
-  signal?: AbortSignal | null,
-  maxBytes = EGRESS_DEADLINES.mcpResponseBytes,
-  redirects?: {
-    server: { name: string; url: string };
-    network?: AgentConfig["network"];
-    onCredentialsDropped?: (event: McpCredentialsDropped) => void;
-  },
-): typeof globalThis.fetch {
-  return async (input, init) => {
-    const rawUrl =
-      typeof input === "string"
-        ? input
-        : input instanceof URL
-          ? input.toString()
-          : input.url;
-    const res = await fetchMcpWithRedirects(
-      base,
-      input,
-      { ...init, signal: withDeadline(ms, init?.signal ?? signal) },
-      {
-        env,
-        server: redirects?.server ?? { name: "mcp", url: rawUrl },
-        network: redirects?.network ?? null,
-        onCredentialsDropped: redirects?.onCredentialsDropped,
-      },
-    );
-    return boundResponseBody(res, maxBytes);
-  };
-}
 
 /** One `onCredentialsDropped` call per run, server and target origin. */
 function credentialsDroppedOnce(options: CamelRunMcpExtensionOptions): ((event: McpCredentialsDropped) => void) | undefined {
@@ -1638,14 +1610,32 @@ function credentialsDroppedOnce(options: CamelRunMcpExtensionOptions): ((event: 
   };
 }
 
+function toDiscoveredToolMeta(d: DiscoveredMcpTool): DiscoveredMcpToolMeta {
+  return {
+    qualifiedName: d.qualifiedName,
+    remoteName: d.remoteName,
+    server: d.server,
+    serverSupportsTasks: d.serverSupportsTasks === true,
+    ...(d.toolTaskSupport ? { toolTaskSupport: d.toolTaskSupport } : {}),
+    protocolVersion: d.protocolVersion ?? "2025-11-25",
+    discoveryMode: d.discoveryMode ?? "stateless",
+  };
+}
+
 async function discoverStandardMcpTools(
   server: McpServerSpec,
   options: CamelRunMcpExtensionOptions,
   signal?: AbortSignal,
-): Promise<ToolRegistration[]> {
+): Promise<{ tools: ToolRegistration[]; meta: DiscoveredMcpToolMeta[] }> {
   const safeUrl = assertSafeWebhookUrl(server.url, options.env).toString();
   const fetchImpl = options.fetch;
   const redirects = { server, network: options.agent.network, onCredentialsDropped: options.onCredentialsDropped };
+  const identity = {
+    env: options.env,
+    agent: options.agent,
+    ...(fetchImpl ? { fetch: fetchImpl } : {}),
+    onCredentialsDropped: options.onCredentialsDropped,
+  };
   const client = new McpClient({ name: "camelrun-v2", version: "2.0.0" });
   // Sealed header values (V2-L16) are opened for each transport only; one that can't be opened fails the turn by name.
   const opened = await openToolHeaders(options.env, options.agent.tenantId, { kind: "mcp", name: server.name }, server.headers);
@@ -1675,7 +1665,30 @@ async function discoverStandardMcpTools(
   try {
     await client.connect(transport);
     const listed = await client.listTools({ signal });
+    let serverSupportsTasks = hasServerTasksCapability(client.serverCapabilities);
+    let protocolVersion = client.protocolVersion ?? "2025-11-25";
+    let discoveryMode: "initialize" | "stateless" = "initialize";
+    if (
+      !serverSupportsTasks &&
+      listed.some((t) => {
+        const ts = parseToolTaskSupport(t);
+        return ts === "optional" || ts === "required";
+      })
+    ) {
+      try {
+        const probed = await probeMcpServerCapabilities(server, identity, { signal, tryInitialize2026: true });
+        if (probed.serverSupportsTasks) {
+          serverSupportsTasks = true;
+          protocolVersion = probed.protocolVersion;
+          discoveryMode = probed.discoveryMode;
+        }
+      } catch {
+        // Treat capability probe failure as "no Tasks support" so working tools stay usable.
+      }
+    }
+
     const tools: ToolRegistration[] = [];
+    const meta: DiscoveredMcpToolMeta[] = [];
 
     for (const remoteTool of listed) {
       if (server.allowTools && !server.allowTools.includes(remoteTool.name)) continue;
@@ -1684,6 +1697,16 @@ async function discoverStandardMcpTools(
       const qualifiedName = `${server.name}__${remoteTool.name}`;
       const parameters = normalizeMcpInputSchema(remoteTool.inputSchema) as unknown as JsonObject;
       const remoteName = remoteTool.name;
+      const toolTaskSupport = parseToolTaskSupport(remoteTool);
+      meta.push({
+        qualifiedName,
+        remoteName,
+        server,
+        serverSupportsTasks,
+        ...(toolTaskSupport ? { toolTaskSupport } : {}),
+        protocolVersion,
+        discoveryMode,
+      });
 
       const deferred = server.deferred ?? options.deferByDefault ?? false;
       tools.push(
@@ -1693,6 +1716,14 @@ async function discoverStandardMcpTools(
           parameters,
           ...(deferred ? { deferred: true as const } : {}),
           async execute(args, _api, context) {
+            const decision = decideMcpTaskAugmentation({
+              serverSupportsTasks,
+              toolTaskSupport,
+              callerCanPark: false,
+            });
+            if (decision.mode === "reject_unsupported") {
+              throw apiError(decision.code, decision.message);
+            }
             const callUrl = assertSafeWebhookUrl(server.url, options.env).toString();
             const callClient = new McpClient({
               name: "camelrun-v2",
@@ -1720,6 +1751,12 @@ async function discoverStandardMcpTools(
                 (args ?? {}) as Record<string, unknown>,
                 { signal: context.abortSignal },
               );
+              if ((result as unknown as Record<string, unknown>).resultType === "task") {
+                throw apiError(
+                  "mcp_task_protocol_error",
+                  `MCP tool '${remoteName}' returned a task for a non-task-augmented call`,
+                );
+              }
               return formatToolOutput({ content: toLlmContent(result) }, { isError: Boolean(result.isError) });
             } finally {
               await callClient.close().catch(() => {});
@@ -1729,7 +1766,7 @@ async function discoverStandardMcpTools(
       );
     }
 
-    return tools;
+    return { tools, meta };
   } catch (streamableErr) {
     if (
       (streamableErr instanceof ApiError && streamableErr.code === "invalid_webhook_url") ||
@@ -1741,25 +1778,32 @@ async function discoverStandardMcpTools(
     // the server just rejected.
     if (isVaultOAuthError(streamableErr)) {
       options.onDiscoveryError?.(server.name, streamableErr);
-      return [];
+      return { tools: [], meta: [] };
     }
-    // Fallback to stateless JSON-RPC discovery/invocation for lightweight HTTP MCP servers
+    // Fallback to stateless JSON-RPC discovery/invocation for lightweight HTTP MCP servers (or 2026-07-28 servers).
     try {
       const discovered = await discoverMcpTools(
         options.env,
         { ...options.agent, mcpServers: [server] },
         signal,
-        { onCredentialsDropped: options.onCredentialsDropped },
+        {
+          onCredentialsDropped: options.onCredentialsDropped,
+          ...(fetchImpl ? { fetch: fetchImpl } : {}),
+        },
       );
       if (discovered.length === 0) {
         // Note: `discoverMcpTools` swallows errors for non-auth servers and returns `[]`.
         // Verify reachability or report discovery failure when streamable transport already failed.
         options.onDiscoveryError?.(server.name, streamableErr);
+        return { tools: [], meta: [] };
       }
-      return discovered.map((d) => buildStatelessMcpTool(d, options));
+      return {
+        tools: discovered.map((d) => buildStatelessMcpTool(d, options)),
+        meta: discovered.map(toDiscoveredToolMeta),
+      };
     } catch (fallbackErr) {
       options.onDiscoveryError?.(server.name, fallbackErr);
-      return [];
+      return { tools: [], meta: [] };
     }
   } finally {
     await client.close().catch(() => {});
@@ -1802,6 +1846,15 @@ function buildStatelessMcpTool(
       api: ToolExecutionApi<JsonValue, SignedMcpCheckpoint>,
       context: Context,
     ): Promise<ToolExecutionResult | ToolPark<SignedMcpCheckpoint>> {
+      const decision = decideMcpTaskAugmentation({
+        serverSupportsTasks: discovered.serverSupportsTasks === true,
+        toolTaskSupport: discovered.toolTaskSupport,
+        callerCanPark: false,
+      });
+      if (decision.mode === "reject_unsupported") {
+        throw apiError(decision.code, decision.message);
+      }
+
       const runId = options.getRunId?.() ?? `run_${api.conversationId}`;
       const actor = options.getActor?.();
 
@@ -1862,6 +1915,7 @@ function buildStatelessMcpTool(
             env: options.env,
             agent: options.agent,
             call: { runId, callId: api.callId, actor, approval, origin: options.getOrigin?.() },
+            ...(options.fetch ? { fetch: options.fetch } : {}),
             onCredentialsDropped: options.onCredentialsDropped,
           },
           context.abortSignal,
@@ -1928,21 +1982,26 @@ export async function createCamelRunMcpExtension(
   const genericServers = servers.filter((s) => s.auth?.type !== "runtime");
   const signedServers = servers.filter((s) => s.auth?.type === "runtime");
 
-  const [genericToolLists, signedDiscovered] = await Promise.all([
+  const [genericResults, signedDiscovered] = await Promise.all([
     Promise.all(
       genericServers.map((server) => discoverStandardMcpTools(server, options, signal)),
     ),
     signedServers.length > 0
       ? discoverMcpTools(options.env, { ...options.agent, mcpServers: signedServers }, signal, {
           onCredentialsDropped: options.onCredentialsDropped,
+          ...(options.fetch ? { fetch: options.fetch } : {}),
         })
       : Promise.resolve([]),
   ]);
 
   const tools: ToolRegistration[] = [
-    ...genericToolLists.flat(),
+    ...genericResults.flatMap((r) => r.tools),
     ...signedDiscovered.map((d) => buildStatelessMcpTool(d, options)),
   ];
+  options.onToolsDiscovered?.([
+    ...genericResults.flatMap((r) => r.meta),
+    ...signedDiscovered.map(toDiscoveredToolMeta),
+  ]);
 
   return defineExtension({
     name: "camelrun-mcp",

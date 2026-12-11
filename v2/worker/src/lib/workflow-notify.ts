@@ -165,6 +165,7 @@ export function queueWorkflowInputRequiredOutbox(
     prompt?: Record<string, unknown> | null;
     expiresAt: number;
   },
+  opts?: { eventSuffix?: string },
 ): boolean {
   if (t.destroying || !t.sqlReady) return false;
   const cfg = t.readConfigOrNull();
@@ -192,11 +193,12 @@ export function queueWorkflowInputRequiredOutbox(
       expiresAt: wait.expiresAt,
     },
   };
+  const suffix = opts?.eventSuffix ? `${wait.waitId}_${opts.eventSuffix}` : wait.waitId;
   const message = taskNotifyMessage(
     cfg.tenantId,
     state.notifyWebhook,
     "task.input_required",
-    workflowInputRequiredEventId(workflowId, wait.waitId),
+    workflowInputRequiredEventId(workflowId, suffix),
     payload,
   );
   const res = t.ctx.storage.sql.exec(

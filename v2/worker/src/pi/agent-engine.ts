@@ -57,6 +57,7 @@ export class PiAgentEngine {
   private installedMcpFingerprint = "";
   /** The MCP server list the installed `camelrun-mcp` tools were discovered from (set even when discovery failed). */
   private mcpToolsFingerprint = "";
+  private readonly mcpToolMeta = new Map<string, import("../lib/mcp-tasks.ts").DiscoveredMcpToolMeta>();
   private lastAppliedAgentConfigFp = "";
   private readonly tmpEntries = new Map<string, TmpScratchEntry>();
   private readonly activeBillingWork = new Set<Promise<unknown>>();

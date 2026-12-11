@@ -6,6 +6,7 @@ import {
   type CodemodeRun,
 } from "@earendil-works/pi-codemode/portable";
 import { sha256Hex } from "./crypto.ts";
+import type { WorkflowMcpTaskSummary } from "./agent/workflow-mcp-tasks.ts";
 import {
   shouldParkSleep,
   WF_SLEEP_PARK_MAX_MS,
@@ -28,6 +29,8 @@ export interface WorkflowStepMeta {
   inflightKind?: string;
   /** Deterministic VM call id (`1, 2, ...`) under `sandbox.start()`. */
   callId?: number;
+  /** True when an in-flight `mcp_task_create` envelope exists with no recorded `waitId` (ambiguous create). */
+  ambiguousMcpCreate?: boolean;
 }
 
 export interface WorkflowPhaseSpec {
@@ -50,6 +53,7 @@ export interface WorkflowWaitSummary {
   stepKey: string;
   toolName?: string;
   prompt?: Record<string, unknown>;
+  mcpTask?: WorkflowMcpTaskSummary;
   expiresAt: number;
 }
 
@@ -1687,6 +1691,7 @@ export async function executeAgentWorkflow(
         let resumeTool: WorkflowResumeToolEnvelope | undefined = overrideResumeTool;
         let existingWaitId: string | undefined;
         let inflightKind: string | undefined;
+        let ambiguousMcpCreate = false;
         if (!resumeTool) {
           if (tryServeCached(cached)) return;
           if (isWorkflowResumeToolEnvelope(cached)) {
@@ -1694,6 +1699,8 @@ export async function executeAgentWorkflow(
           } else if (isWorkflowInflightEnvelope(cached)) {
             if (typeof cached.waitId === "string" && cached.waitId) {
               existingWaitId = cached.waitId;
+            } else if (cached.kind === "mcp_task_create") {
+              ambiguousMcpCreate = true;
             }
             if (typeof cached.kind === "string" && cached.kind) {
               inflightKind = cached.kind;
@@ -1714,6 +1721,7 @@ export async function executeAgentWorkflow(
                 callId: call.id,
                 ...(existingWaitId ? { existingWaitId } : {}),
                 ...(inflightKind ? { inflightKind } : {}),
+                ...(ambiguousMcpCreate ? { ambiguousMcpCreate: true } : {}),
               },
               resumeTool,
               opts,
@@ -2060,6 +2068,7 @@ export async function executeAgentWorkflow(
       abortReasonCode === "workflow_runtime_incompatible" ||
       abortReasonCode === "workflow_replay_divergence" ||
       abortReasonCode === "workflow_park_limit_exceeded" ||
+      abortReasonCode === "mcp_task_limit_exceeded" ||
       abortReasonCode === "workflow_failed"
     ) {
       return makeSummary("failed", { code: abortReasonCode, message: abortReasonMessage }, { logs });
@@ -2114,6 +2123,7 @@ export async function executeAgentWorkflow(
       abortReasonCode === "workflow_runtime_incompatible" ||
       abortReasonCode === "workflow_replay_divergence" ||
       abortReasonCode === "workflow_park_limit_exceeded" ||
+      abortReasonCode === "mcp_task_limit_exceeded" ||
       abortReasonCode === "workflow_failed"
     ) {
       return makeSummary("failed", { code: abortReasonCode, message: abortReasonMessage });

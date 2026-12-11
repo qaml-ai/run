@@ -210,8 +210,8 @@ Most tools accept either an agent's key or its ID (agt_...).`,
   cursor first; filesChanged lists at most 50 paths (caches such as node_modules left out, filesChangedCount counts
   all), and anything shortened is named in truncated with where to read the rest.
   If a run returns status "input_required", inspect pending inputs via list_inputs and resume with answer_input.
-  Parked background workflows waiting on ask_human, approval, or signed-MCP also appear in list_inputs (under
-  workflowWaits[]), and resume via answer_input (using inputId or waitId, and actor if required).`,
+  Parked background workflows waiting on ask_human, approval, signed-MCP, or MCP task input_required waits also appear
+  in list_inputs (under workflowWaits[]), and resume via answer_input (using inputId or waitId, and actor if required).`,
 
   schedules: `# Agent Schedules
 
@@ -1465,7 +1465,7 @@ export function createTenantMcpServer(
     }, "agent:read");
 
   registerAgent("list_inputs", "List pending inputs",
-    "List pending approvals and human questions waiting for an answer on an agent (both paused runs and parked background workflows via workflowWaits[]).",
+    "List pending approvals, human questions, and `input_required` MCP task waits waiting for an answer on an agent (both paused runs and parked background workflows via workflowWaits[]).",
     {}, readAnn, async (_args, { entry, stub }) => {
       const [runs, rawWorkflowWaits] = await Promise.all([
         stub.getRunsWithPendingInputs(),
@@ -1480,7 +1480,7 @@ export function createTenantMcpServer(
     }, "agent:read");
 
   registerAgent("answer_input", "Answer pending input",
-    `Answer a pending approval, human question, or parked background workflow wait on an agent and resume its paused run or workflow. Supports both v2 (inputId/waitId, approved, answer, actor, message) and v1/alias (id, value) parameters. Waits for the resumed run/workflow at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a run still going returns status running with taskId and cursor.`,
+    `Answer a pending approval, human question, or parked background workflow wait (including MCP task \`input_required\` waits) on an agent and resume its paused run or workflow. Supports both v2 (inputId/waitId, approved, answer, actor, message) and v1/alias (id, value) parameters. Waits for the resumed run/workflow at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a run still going returns status running with taskId and cursor.`,
     {
       inputId: z.string().min(1).optional().describe("Pending input or workflow wait ID (inp_...)"),
       waitId: z.string().min(1).optional().describe("Alias for inputId (parked workflow wait ID)"),
@@ -1541,7 +1541,7 @@ export function createTenantMcpServer(
           ...(workflow.status === "parked" && hasInteractiveWait(workflow.waiting)
             ? { hint: "The workflow parked on another wait; call list_inputs and answer_input with the next waitId." }
             : workflow.status === "parked"
-              ? { hint: "The workflow is waiting on a timer, webhook callback, or connected tool call." }
+              ? { hint: "The workflow is waiting on a timer, webhook callback, connected tool call, or MCP task." }
               : {}),
         };
       }

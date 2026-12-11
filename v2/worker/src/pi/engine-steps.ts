@@ -6,13 +6,33 @@ import { renewConcurrencySlotForCommand } from "./engine-billing.ts";
 import type { TextContent } from "@earendil-works/pi-ai";
 import { ROOT_CONVERSATION_ID, type TaskId, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { CamelFsClient } from "../camelfs.ts";
-import { randomId } from "../crypto.ts";
+import { openSecret, randomId, sealSecret, vaultKeys } from "../crypto.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
 import { normalizeCheckpointRef } from "./workflow-guards.ts";
 import { approvalListMatches } from "../lib/approval.ts";
 import { API_ERROR_CODES, apiError, type ApiErrorCode } from "../lib/error-codes.ts";
-import { normalizeHumanWaitTtlMs, type WorkflowWaitKind } from "../lib/codemode-park-policy.ts";
-import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
+import {
+  clampMcpTaskPollIntervalMs,
+  decideMcpTaskAugmentation,
+  normalizeHumanWaitTtlMs,
+  normalizeMcpTaskTtlMs,
+  type WorkflowWaitKind,
+} from "../lib/codemode-park-policy.ts";
+import {
+  cancelMcpTask,
+  closeMcpSessionBestEffort,
+  getMcpTask,
+  invokeMcpToolTaskAugmented,
+  makeMcpStructuredError,
+  McpAuthExpiredError,
+  McpHttpStatusError,
+  McpInputRequired,
+  McpJsonRpcError,
+  validateMcpTaskInputRequests,
+  type McpInputResponse,
+} from "../lib/mcp-tasks.ts";
+import { buildMcpTaskPrompt, buildTaskTerminalOutcome, type WorkflowMcpTaskMeta } from "../agent/workflow-mcp-tasks.ts";
+import { signToolCallbackToken, toolCallbackUrl, type ToolApproval } from "../tool-identity.ts";
 import { wrapCommittedStepResult } from "../workflows.ts";
 import { asyncWebhookTimeoutMs, CALLBACK_TOKEN_GRACE_MS, CLIENT_TOOL_TIMEOUT_MS, WS_TOOL_CALL_TIMEOUT_MS } from "./custom-tool-parks.ts";
 import { BG } from "./engine-shared.ts";
@@ -45,6 +65,7 @@ export interface WorkflowToolInteractiveOptions {
   allowInteractivePark?: boolean;
   approvedBypass?: boolean;
   mcpResume?: { checkpoint: Record<string, unknown>; signal: Record<string, unknown> };
+  effectiveMutating?: boolean;
   beforeMutatingToolExec?: () => void;
   asyncWebhook?: {
     prePost(params: { waitId: string; toolName: string; expiresAt: number }): Promise<WorkflowPreWaitResult>;
@@ -65,20 +86,29 @@ export interface WorkflowToolInteractiveOptions {
     }): WorkflowPreWaitResult;
     abortPreDispatch(waitId: string): void;
   };
+  reserveMcpTaskSlot?: () => () => void;
+  ambiguousMcpCreate?: boolean;
+  beginMcpTaskCreate?: () => void;
+  clearMcpTaskCreate?: () => void;
+  failMcpTaskCreate?: (err: unknown) => unknown;
+  persistMcpTaskWait?: (req: WorkflowToolParkPayload) => { persisted: boolean; queuedOutbox: boolean };
 }
 
 export interface WorkflowToolParkPayload {
   waitId: string;
   kind: WorkflowWaitKind;
-  source: "ask_human" | "approval" | "signed_mcp" | "client_tool" | "ws_tool" | "webhook_callback";
+  source: "ask_human" | "approval" | "signed_mcp" | "client_tool" | "ws_tool" | "webhook_callback" | "mcp_task";
   toolName: string;
-  prompt: Record<string, unknown>;
+  prompt?: Record<string, unknown>;
   expiresAt: number;
+  nextPollAt?: number | null;
   emitInputRequiredOutbox?: boolean;
+  releaseSlot?: () => void;
   meta: {
-    source: "ask_human" | "approval" | "signed_mcp" | "client_tool" | "ws_tool" | "webhook_callback";
+    source: "ask_human" | "approval" | "signed_mcp" | "client_tool" | "ws_tool" | "webhook_callback" | "mcp_task";
     mcpCheckpoint?: Record<string, unknown>;
     mcpInput?: Record<string, unknown>;
+    mcpTask?: WorkflowMcpTaskMeta;
     socket?: string;
     tool?: string;
   };
@@ -559,6 +589,337 @@ export async function executeRegisteredTool(
         ? { deliverySeq: settled.deliverySeq, deliveredAt: settled.deliveredAt }
         : undefined,
     );
+  }
+  const mcpMeta = t.mcpToolMeta.get(toolName);
+  if (mcpMeta) {
+    const decision = decideMcpTaskAugmentation({
+      serverSupportsTasks: mcpMeta.serverSupportsTasks,
+      toolTaskSupport: mcpMeta.toolTaskSupport,
+      callerCanPark: Boolean(workflowInteractive?.allowInteractivePark),
+    });
+    if (decision.mode === "reject_unsupported") {
+      throw apiError(decision.code, decision.message);
+    }
+    if (decision.mode === "task_augmented") {
+      let approval: ToolApproval | undefined;
+      let mcpInput: McpInputResponse | undefined;
+      if (workflowInteractive?.mcpResume) {
+        const cp = workflowInteractive.mcpResume.checkpoint;
+        const val = workflowInteractive.mcpResume.signal;
+        if (cp.mode === "approval") {
+          approval = {
+            input: String(cp.inputId ?? ""),
+            by: { id: typeof val.actor === "string" ? val.actor : cfg.id },
+            at: typeof val.at === "number" ? val.at : Date.now(),
+          };
+        } else if (typeof cp.key === "string") {
+          const requestState =
+            typeof cp.sealedState === "string"
+              ? await openSecret(cp.sealedState, vaultKeys(t.host.env))
+              : undefined;
+          const action: "accept" | "decline" =
+            val.action === "decline" || val.approved === false ? "decline" : "accept";
+          mcpInput = {
+            key: cp.key,
+            ...(requestState !== undefined ? { requestState } : {}),
+            response: {
+              action,
+              ...(val.content !== undefined
+                ? { content: val.content }
+                : val.answer !== undefined
+                  ? { content: val.answer }
+                  : {}),
+            },
+          };
+        }
+      }
+
+      if (workflowInteractive?.ambiguousMcpCreate) {
+        const ownerMarkedSafe =
+          !workflowInteractive.effectiveMutating &&
+          (Boolean(mcpMeta.server.idempotentTools?.includes(mcpMeta.remoteName)) ||
+            Boolean(mcpMeta.server.readOnlyTools?.includes(mcpMeta.remoteName)));
+        if (!ownerMarkedSafe) {
+          throw makeMcpStructuredError(
+            "workflow_step_interrupted",
+            `MCP task creation for tool '${toolName}' was interrupted before a taskId was recorded; outcome is unknown (outcomeKnown: false)`,
+            {
+              error: "workflow_step_interrupted",
+              code: "workflow_step_interrupted",
+              tool: toolName,
+              outcomeKnown: false,
+            },
+          );
+        }
+      }
+
+      const releaseSlot = workflowInteractive?.reserveMcpTaskSlot?.();
+      let parkHandedOff = false;
+      workflowInteractive?.beginMcpTaskCreate?.();
+      try {
+        const outcome = await invokeMcpToolTaskAugmented(
+          mcpMeta,
+          args,
+          {
+            env: t.host.env,
+            agent: cfg,
+            call: { runId: `wf_${callId}`, callId, ...(approval ? { approval } : {}) },
+            onCredentialsDropped: (event) => {
+              t.host.recordAndBroadcastEvent(null, "run_warning", {
+                code: "mcp_redirect_credentials_dropped",
+                servers: [event.server],
+                message:
+                  `MCP server '${event.server}' redirected from ${event.fromOrigin} to ${event.toOrigin}; ` +
+                  `its credentials (${event.headers.join(", ")}) were not sent there. Set the server's URL to the new endpoint.`,
+              });
+            },
+          },
+          abortSignal,
+          mcpInput,
+        );
+        if (outcome.kind === "result") {
+          workflowInteractive?.clearMcpTaskCreate?.();
+          return outcome.value;
+        }
+        let { task, sessionId } = outcome;
+        const { protocolVersion } = outcome;
+        if (
+          (task.status === "completed" && !task.result) ||
+          (task.status === "failed" && !task.error) ||
+          (task.status === "input_required" && !task.inputRequests)
+        ) {
+          const fetched = await getMcpTask(
+            mcpMeta.server,
+            {
+              taskId: task.taskId,
+              protocolVersion,
+              ...(sessionId ? { sessionId } : {}),
+            },
+            { env: t.host.env, agent: cfg },
+            abortSignal,
+          );
+          task = fetched.task;
+          sessionId = fetched.sessionId ?? sessionId;
+          if (task.status === "completed" || task.status === "failed" || task.status === "cancelled") {
+            void closeMcpSessionBestEffort(mcpMeta.server, sessionId, protocolVersion, {
+              env: t.host.env,
+              agent: cfg,
+            });
+          }
+        }
+        if (task.status === "completed" || task.status === "failed" || task.status === "cancelled") {
+          workflowInteractive?.clearMcpTaskCreate?.();
+          const term = buildTaskTerminalOutcome(task, toolName);
+          if (term.kind === "value") return term.value;
+          if (term.kind === "error") {
+            throw makeMcpStructuredError(
+              term.code as Parameters<typeof apiError>[0],
+              term.message,
+              term.properties ?? {},
+            );
+          }
+        }
+
+        const now = Date.now();
+        const pollIntervalMs = clampMcpTaskPollIntervalMs(task.pollIntervalMs);
+        const ttlMs = normalizeMcpTaskTtlMs(task.ttlMs);
+        const expiresAt = now + ttlMs;
+        const baseTaskMeta: WorkflowMcpTaskMeta = {
+          serverName: mcpMeta.server.name,
+          serverUrl: mcpMeta.server.url,
+          remoteName: mcpMeta.remoteName,
+          taskId: task.taskId,
+          protocolVersion,
+          ...(sessionId ? { sessionId } : {}),
+          status: task.status === "input_required" ? "input_required" : "working",
+          ...(task.statusMessage ? { statusMessage: task.statusMessage } : {}),
+          pollIntervalMs,
+          ttlMs,
+          ...(task.createdAt ? { createdAt: task.createdAt } : {}),
+          ...(task.lastUpdatedAt ? { lastUpdatedAt: task.lastUpdatedAt } : {}),
+          answeredInputKeys: [],
+          consecutivePollErrors: 0,
+        };
+
+        let parkPayload: WorkflowToolParkPayload;
+        if (task.status === "input_required") {
+          const validated = validateMcpTaskInputRequests(task.inputRequests);
+          if (!validated.ok) {
+            workflowInteractive?.clearMcpTaskCreate?.();
+            t.host.ctx.waitUntil(
+              cancelMcpTask(
+                mcpMeta.server,
+                {
+                  taskId: task.taskId,
+                  protocolVersion,
+                  ...(sessionId ? { sessionId } : {}),
+                },
+                { env: t.host.env, agent: cfg },
+              ).catch(() => {}),
+            );
+            throw makeMcpStructuredError(
+              "mcp_task_input_unsupported",
+              validated.reason,
+              {
+                error: "mcp_task_input_unsupported",
+                code: "mcp_task_input_unsupported",
+                tool: toolName,
+                taskId: task.taskId,
+              },
+            );
+          }
+          const first = validated.entries[0]!;
+          const { prompt, mode } = buildMcpTaskPrompt(toolName, task.taskId, first.key, first.input);
+          parkPayload = {
+            waitId: `inp_${randomId("mt", 8)}`,
+            kind: "mcp_task",
+            source: "mcp_task",
+            toolName,
+            prompt,
+            expiresAt,
+            nextPollAt: null,
+            emitInputRequiredOutbox: true,
+            meta: {
+              source: "mcp_task",
+              mcpTask: {
+                ...baseTaskMeta,
+                status: "input_required",
+                pendingInputKey: first.key,
+                pendingInputMode: mode,
+              },
+            },
+          };
+        } else {
+          parkPayload = {
+            waitId: `inp_${randomId("mt", 8)}`,
+            kind: "mcp_task",
+            source: "mcp_task",
+            toolName,
+            expiresAt,
+            nextPollAt: now + pollIntervalMs,
+            emitInputRequiredOutbox: false,
+            meta: {
+              source: "mcp_task",
+              mcpTask: baseTaskMeta,
+            },
+          };
+        }
+
+        if (workflowInteractive?.persistMcpTaskWait) {
+          let persistedRes: { persisted: boolean; queuedOutbox: boolean };
+          try {
+            persistedRes = workflowInteractive.persistMcpTaskWait(parkPayload);
+          } catch (persistErr) {
+            t.host.ctx.waitUntil(
+              cancelMcpTask(
+                mcpMeta.server,
+                {
+                  taskId: task.taskId,
+                  protocolVersion,
+                  ...(sessionId ? { sessionId } : {}),
+                },
+                { env: t.host.env, agent: cfg },
+              ).catch(() => {}),
+            );
+            workflowInteractive.clearMcpTaskCreate?.();
+            throw persistErr;
+          }
+          if (!persistedRes.persisted) {
+            t.host.ctx.waitUntil(
+              cancelMcpTask(
+                mcpMeta.server,
+                {
+                  taskId: task.taskId,
+                  protocolVersion,
+                  ...(sessionId ? { sessionId } : {}),
+                },
+                { env: t.host.env, agent: cfg },
+              ).catch(() => {}),
+            );
+            workflowInteractive.clearMcpTaskCreate?.();
+            throw apiError("workflow_stopped", "Workflow attempt was superseded before MCP task could be persisted");
+          }
+          parkHandedOff = true;
+          releaseSlot?.();
+          throw new WorkflowToolParkRequest({
+            ...parkPayload,
+            emitInputRequiredOutbox: false,
+          });
+        }
+
+        parkHandedOff = true;
+        throw new WorkflowToolParkRequest({
+          ...parkPayload,
+          releaseSlot,
+        });
+      } catch (err) {
+        if (err instanceof WorkflowToolParkRequest) {
+          throw err;
+        }
+        if (err instanceof McpInputRequired) {
+          workflowInteractive?.clearMcpTaskCreate?.();
+          const inputId = `inp_${randomId("mcp", 8)}`;
+          const expiresAt = Date.now() + normalizeHumanWaitTtlMs(undefined);
+          const elicitation = err.input.method === "elicitation/create" ? err.input.params : undefined;
+          const isApproval = !elicitation;
+          if (isApproval && approval) {
+            throw new Error(`MCP tool '${toolName}' requested approval again`);
+          }
+          const sealedState =
+            !isApproval && err.requestState !== undefined
+              ? await sealSecret(err.requestState, vaultKeys(t.host.env))
+              : undefined;
+          const mode = elicitation ? elicitation.mode : "approval";
+          throw new WorkflowToolParkRequest({
+            waitId: inputId,
+            kind: isApproval ? "approval" : "human",
+            source: "signed_mcp",
+            toolName,
+            prompt: isApproval
+              ? { tool: toolName, args, message: `Approve execution of tool '${toolName}'?` }
+              : { tool: toolName, question: elicitation.message, elicitation },
+            expiresAt,
+            meta: {
+              source: "signed_mcp",
+              mcpCheckpoint: {
+                inputId,
+                mode,
+                ...(!isApproval ? { key: err.key } : {}),
+                ...(sealedState !== undefined ? { sealedState } : {}),
+              },
+              mcpInput: { mode, ...(!isApproval ? { key: err.key } : {}), url: mcpMeta.server.url },
+            },
+          });
+        }
+        if (
+          err instanceof McpJsonRpcError ||
+          (err instanceof McpHttpStatusError &&
+            err.status >= 400 &&
+            err.status < 500 &&
+            err.status !== 408 &&
+            err.status !== 429) ||
+          err instanceof McpAuthExpiredError ||
+          (err instanceof ApiError &&
+            (err.code === "mcp_task_protocol_error" ||
+              err.code === "mcp_auth_expired" ||
+              err.code === "invalid_webhook_url" ||
+              err.code === "invalid_tool_auth" ||
+              err.code.startsWith("tool_header_") ||
+              err.code.startsWith("mcp_oauth_") ||
+              err.code === "mcp_authentication_failed_error" ||
+              err.code === "mcp_connection_failed_error" ||
+              err.code === "mcp_redirect_credentials_dropped"))
+        ) {
+          workflowInteractive?.clearMcpTaskCreate?.();
+        } else if (!abortSignal?.aborted && workflowInteractive?.failMcpTaskCreate) {
+          const committed = workflowInteractive.failMcpTaskCreate(err);
+          if (committed !== undefined) return committed;
+        }
+        throw err;
+      } finally {
+        if (!parkHandedOff) releaseSlot?.();
+      }
+    }
   }
   const vmBilling = toolName === "bash" ? await t.assertVmComputeCredits(cfg) : undefined;
   const pendingSettlements: Promise<void>[] = [];

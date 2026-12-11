@@ -378,6 +378,7 @@ export function ensureSql(t: Agent): void {
       CREATE INDEX IF NOT EXISTS idx_wf_waits_wf ON workflow_waits(workflow_id, status);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_wf_waits_step ON workflow_waits(scope, step_key) WHERE status = 'waiting';
       CREATE INDEX IF NOT EXISTS idx_wf_waits_due ON workflow_waits(status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_wf_waits_poll ON workflow_waits(status, kind, next_poll_at) WHERE kind = 'mcp_task';
       CREATE TABLE IF NOT EXISTS vm_session (
         branch TEXT PRIMARY KEY,
         vm_id TEXT NOT NULL,

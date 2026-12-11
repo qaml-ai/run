@@ -175,6 +175,8 @@ const mcpServerRuntimeSchema = z.object({
   allowTools: z.array(z.string()).optional(),
   denyTools: z.array(z.string()).optional(),
   mutatingTools: z.array(z.string()).optional(),
+  idempotentTools: z.array(z.string()).optional(),
+  readOnlyTools: z.array(z.string()).optional(),
 });
 
 const queueRuntimeSchema = z.object({
