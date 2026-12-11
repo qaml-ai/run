@@ -4,7 +4,7 @@ import { emailConfigured } from "./email/index.ts";
 import { recordTeamMemberJoined } from "./funnel-analytics.ts";
 import { apiError } from "./lib/error-codes.ts";
 import { enforceAuthRateLimit, normalizeConsoleEmail } from "./signup-guard.ts";
-import { listAccountTeamsWithNames } from "./team-service.ts";
+import { listAccountTeamsWithNames, teamName } from "./team-service.ts";
 import { applyTeamRevision, teamRpc, teamsEnabled } from "./teams.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "./tenant/shared.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
@@ -29,12 +29,6 @@ export async function assertSessionCurrent(env: Env, accountId: string, issuedAt
 
 export function teamInviteToken(env: Env, raw: unknown) {
   return teamsEnabled(env) && typeof raw === "string" && raw ? raw : undefined;
-}
-
-async function teamName(env: Env, tenantId: string) {
-  const profile = await getTenantStub(env, tenantId).getProfile();
-  if (!profile) throw apiError("tenant_not_found", "Team not found");
-  return profile.name;
 }
 
 /** No provisioning here. Only a fresh sign-in may create a personal team. */
@@ -125,7 +119,10 @@ export async function consoleInviteStatus(env: Env, body: Record<string, unknown
   if (invite.status !== "valid") return invite;
   if (accountId && invite.signedIn === undefined) throw apiError("do_update_pending", "Invite status is updating. Retry shortly.");
   const { tenantId, ...publicFields } = invite;
-  const membership = accountId && await teamRpc(() => dir.getMembership(tenantId, accountId));
-  return { ...publicFields, emailSignup: emailConfigured(env), team: { name: await teamName(env, tenantId) },
+  const [name, membership] = await Promise.all([
+    teamName(env, tenantId),
+    accountId ? teamRpc(() => dir.getMembership(tenantId, accountId)) : Promise.resolve(undefined),
+  ]);
+  return { ...publicFields, emailSignup: emailConfigured(env), team: { name },
     ...(accountId ? { alreadyMember: !!membership && membership.role !== "removed" } : {}) };
 }
