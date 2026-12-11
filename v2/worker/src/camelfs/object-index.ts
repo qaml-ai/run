@@ -23,7 +23,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
 import { vaultKeyStatus } from "../crypto.ts";
-import { logEvent } from "../lib/reliable.ts";
+import { logEvent, mapWithConcurrency } from "../lib/reliable.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { chunkIndexKey, objectKey } from "./objects.ts";
 
@@ -35,12 +35,19 @@ export const GC_MIN_GRACE_MS = 60_000;
 /** Hashes per register / unregister / sweep page: each sweep entry is two R2 requests. */
 export const GC_REGISTER_MAX = 2000;
 const UNREGISTER_PAGE = 1000;
+const GC_SQL_CHUNK = 500;
 const SWEEP_PAGE_MAX = 200;
 const SWEEP_CONCURRENCY = 6;
 const PURGE_LINEAGES_PER_STEP = 20;
 const PURGE_RETRY_MS = 30_000;
 
 const HASH_RE = /^[0-9a-f]{64}$/;
+
+function forEachChunk<T>(items: readonly T[], fn: (chunk: readonly T[]) => void): void {
+  for (let i = 0; i < items.length; i += GC_SQL_CHUNK) {
+    fn(items.slice(i, i + GC_SQL_CHUNK));
+  }
+}
 
 export type GcOwner = string;
 export interface GcItem { hash: string; bytes?: number }
@@ -241,14 +248,27 @@ export class CamelfsObjectIndexDO extends DurableObject<Env> {
     if (!Array.isArray(items) || items.length > GC_REGISTER_MAX) {
       throw new ApiError(400, "invalid_request", `register takes up to ${GC_REGISTER_MAX} objects`);
     }
+    const byHash = new Map<string, number>();
     for (const it of items) {
       if (!HASH_RE.test(it?.hash)) throw new ApiError(400, "invalid_request", "not an object hash");
+      const bytes = Number.isSafeInteger(it.bytes) && (it.bytes as number) >= 0 ? (it.bytes as number) : -1;
+      const prev = byHash.get(it.hash);
+      if (prev === undefined || (prev < 0 && bytes >= 0)) byHash.set(it.hash, bytes);
     }
+    const entries = [...byHash];
     for (;;) {
       if (this.isDead(owner)) {
         throw new ApiError(409, "camelfs_gc_owner_deleted", `tenant ${owner} was purged: its objects are being deleted and it may not store new ones`);
       }
-      const busy = items.filter((it) => this.deletingSince(it.hash) > 0).map((it) => it.hash);
+      const busy: string[] = [];
+      forEachChunk(entries, (chunk) => {
+        for (const r of this.sql.exec<{ hash: string }>(
+          `SELECT hash FROM gc_condemned WHERE deleting_since > 0 AND hash IN (SELECT value FROM json_each(?1))`,
+          JSON.stringify(chunk.map(([h]) => h)),
+        )) {
+          busy.push(r.hash);
+        }
+      });
       if (busy.length === 0) break;
       await Promise.all(busy.map((h) => this.finishDeletion(h)));
     }
@@ -256,20 +276,31 @@ export class CamelfsObjectIndexDO extends DurableObject<Env> {
     const now = this.now();
     let revived = 0;
     this.ctx.storage.transactionSync(() => {
-      for (const it of items) {
-        const bytes = Number.isSafeInteger(it.bytes) && (it.bytes as number) >= 0 ? (it.bytes as number) : -1;
-        this.sql.exec(`INSERT OR IGNORE INTO gc_objects (hash, bytes, first_at) VALUES (?, ?, ?)`, it.hash, bytes, now);
-        if (bytes >= 0) this.sql.exec(`UPDATE gc_objects SET bytes = ? WHERE hash = ? AND bytes < 0`, bytes, it.hash);
-        this.sql.exec(`INSERT OR IGNORE INTO gc_owners (hash, owner, at) VALUES (?, ?, ?)`, it.hash, owner, now);
-        revived += this.sql.exec(`DELETE FROM gc_condemned WHERE hash = ? RETURNING hash`, it.hash).toArray().length;
-      }
+      forEachChunk(entries, (chunk) => {
+        const rowsJson = JSON.stringify(chunk.map(([h, b]) => ({ h, b })));
+        const hashesJson = JSON.stringify(chunk.map(([h]) => h));
+        this.sql.exec(
+          `INSERT INTO gc_objects (hash, bytes, first_at)
+             SELECT json_extract(value, '$.h'), json_extract(value, '$.b'), ?1 FROM json_each(?2)
+             WHERE true
+             ON CONFLICT(hash) DO UPDATE SET bytes = CASE
+               WHEN gc_objects.bytes < 0 AND excluded.bytes >= 0 THEN excluded.bytes
+               ELSE gc_objects.bytes
+             END`,
+          now, rowsJson,
+        );
+        this.sql.exec(
+          `INSERT OR IGNORE INTO gc_owners (hash, owner, at)
+             SELECT value, ?1, ?2 FROM json_each(?3)`,
+          owner, now, hashesJson,
+        );
+        revived += this.sql.exec(
+          `DELETE FROM gc_condemned WHERE hash IN (SELECT value FROM json_each(?1)) RETURNING hash`,
+          hashesJson,
+        ).toArray().length;
+      });
     });
     return { registered: items.length, revived };
-  }
-
-  private deletingSince(hash: string): number {
-    const row = this.sql.exec<{ d: number }>(`SELECT deleting_since AS d FROM gc_condemned WHERE hash = ?`, hash).toArray()[0];
-    return row ? Number(row.d) : 0;
   }
 
   /** The deletion of `hash` that was started (marked): joins the one in flight, or redoes one an eviction cut short. */
@@ -322,15 +353,20 @@ export class CamelfsObjectIndexDO extends DurableObject<Env> {
       .toArray();
     let condemned = 0;
     this.ctx.storage.transactionSync(() => {
-      for (const { hash } of page) {
-        this.sql.exec(`DELETE FROM gc_owners WHERE hash = ? AND owner = ?`, hash, owner);
-        if (this.sql.exec(`SELECT 1 FROM gc_owners WHERE hash = ? LIMIT 1`, hash).toArray().length === 0) {
-          condemned += this.sql.exec(
-            `INSERT OR IGNORE INTO gc_condemned (hash, owner, condemned_at, eligible_at, deleting_since) VALUES (?, ?, ?, ?, 0) RETURNING hash`,
-            hash, owner, now, now + graceMs,
-          ).toArray().length;
-        }
-      }
+      forEachChunk(page, (chunk) => {
+        const hashesJson = JSON.stringify(chunk.map((r) => r.hash));
+        this.sql.exec(
+          `DELETE FROM gc_owners WHERE owner = ?1 AND hash IN (SELECT value FROM json_each(?2))`,
+          owner, hashesJson,
+        );
+        condemned += this.sql.exec(
+          `INSERT OR IGNORE INTO gc_condemned (hash, owner, condemned_at, eligible_at, deleting_since)
+             SELECT value, ?1, ?2, ?3, 0 FROM json_each(?4)
+             WHERE NOT EXISTS (SELECT 1 FROM gc_owners WHERE hash = value)
+             RETURNING hash`,
+          owner, now, now + graceMs, hashesJson,
+        ).toArray().length;
+      });
     });
     return { done: page.length < UNREGISTER_PAGE, removed: page.length, condemned };
   }
@@ -349,20 +385,43 @@ export class CamelfsObjectIndexDO extends DurableObject<Env> {
     const now = this.now();
     let condemned = 0;
     let owned = 0;
+    const valid = items.filter((it) => HASH_RE.test(it.hash));
     this.ctx.storage.transactionSync(() => {
-      for (const it of items) {
-        if (!HASH_RE.test(it.hash)) continue;
-        if (this.sql.exec(`SELECT 1 FROM gc_owners WHERE hash = ? LIMIT 1`, it.hash).toArray().length > 0) {
+      const uniqueHashes = [...new Set(valid.map((it) => it.hash))];
+      const ownedSet = new Set<string>();
+      forEachChunk(uniqueHashes, (chunk) => {
+        for (const r of this.sql.exec<{ hash: string }>(
+          `SELECT DISTINCT hash FROM gc_owners WHERE hash IN (SELECT value FROM json_each(?1))`,
+          JSON.stringify(chunk),
+        )) {
+          ownedSet.add(r.hash);
+        }
+      });
+      const orphanMap = new Map<string, number>();
+      for (const it of valid) {
+        if (ownedSet.has(it.hash)) {
           owned++;
           continue;
         }
-        const bytes = Number.isSafeInteger(it.bytes) && (it.bytes as number) >= 0 ? (it.bytes as number) : -1;
-        this.sql.exec(`INSERT OR IGNORE INTO gc_objects (hash, bytes, first_at) VALUES (?, ?, ?)`, it.hash, bytes, now);
-        condemned += this.sql.exec(
-          `INSERT OR IGNORE INTO gc_condemned (hash, owner, condemned_at, eligible_at, deleting_since) VALUES (?, ?, ?, ?, 0) RETURNING hash`,
-          it.hash, run, now, now + graceMs,
-        ).toArray().length;
+        if (!orphanMap.has(it.hash)) {
+          orphanMap.set(it.hash, Number.isSafeInteger(it.bytes) && (it.bytes as number) >= 0 ? (it.bytes as number) : -1);
+        }
       }
+      forEachChunk([...orphanMap], (chunk) => {
+        const rowsJson = JSON.stringify(chunk.map(([h, b]) => ({ h, b })));
+        const hashesJson = JSON.stringify(chunk.map(([h]) => h));
+        this.sql.exec(
+          `INSERT OR IGNORE INTO gc_objects (hash, bytes, first_at)
+             SELECT json_extract(value, '$.h'), json_extract(value, '$.b'), ?1 FROM json_each(?2)`,
+          now, rowsJson,
+        );
+        condemned += this.sql.exec(
+          `INSERT OR IGNORE INTO gc_condemned (hash, owner, condemned_at, eligible_at, deleting_since)
+             SELECT value, ?1, ?2, ?3, 0 FROM json_each(?4)
+             RETURNING hash`,
+          run, now, now + graceMs, hashesJson,
+        ).toArray().length;
+      });
     });
     return { condemned, owned };
   }
@@ -396,18 +455,40 @@ export class CamelfsObjectIndexDO extends DurableObject<Env> {
     };
     if (req.mode === "dry-run") {
       let heads = Math.max(0, Math.min(SWEEP_PAGE_MAX, req.headBudget ?? 50));
+      const needHead: string[] = [];
       for (const r of rows) {
         out.objects++;
         if (out.sample.length < 10) out.sample.push(r.hash);
-        let bytes = r.bytes ?? -1;
-        if (bytes < 0 && heads > 0) {
+        if ((r.bytes ?? -1) < 0 && heads > 0) {
           heads--;
-          const head = await this.bucket.head(objectKey(r.hash));
-          bytes = head?.size ?? 0;
-          if (head) this.sql.exec(`UPDATE gc_objects SET bytes = ? WHERE hash = ?`, bytes, r.hash);
+          needHead.push(r.hash);
         }
-        if (bytes < 0) out.unknownBytes++;
-        else out.bytes += bytes;
+      }
+      const headSizes = new Map<string, number>();
+      if (needHead.length > 0) {
+        const fetched = await mapWithConcurrency(needHead, SWEEP_CONCURRENCY, async (hash) => ({
+          hash,
+          head: await this.bucket.head(objectKey(hash)),
+        }));
+        const toUpdate: Array<[string, number]> = [];
+        for (const { hash, head } of fetched) {
+          const size = head?.size ?? 0;
+          headSizes.set(hash, size);
+          if (head) toUpdate.push([hash, size]);
+        }
+        if (toUpdate.length > 0) {
+          this.ctx.storage.transactionSync(() => {
+            for (const [hash, size] of toUpdate) {
+              this.sql.exec(`UPDATE gc_objects SET bytes = ? WHERE hash = ?`, size, hash);
+            }
+          });
+        }
+      }
+      for (const r of rows) {
+        const bytes = r.bytes ?? -1;
+        const resolved = bytes >= 0 ? bytes : headSizes.get(r.hash) ?? -1;
+        if (resolved < 0) out.unknownBytes++;
+        else out.bytes += resolved;
       }
       return out;
     }
@@ -415,7 +496,7 @@ export class CamelfsObjectIndexDO extends DurableObject<Env> {
     const stale = this.sql.exec<{ hash: string }>(
       `SELECT hash FROM gc_condemned WHERE owner = ? AND deleting_since > 0 ORDER BY hash LIMIT ?`, req.owner, limit,
     ).toArray().filter((r) => !this.deleting.has(r.hash));
-    for (const r of stale) await this.runDeletion(r.hash);
+    await mapWithConcurrency(stale, SWEEP_CONCURRENCY, (r) => this.runDeletion(r.hash));
     let next = 0;
     const worker = async () => {
       while (next < rows.length) {
@@ -464,15 +545,33 @@ export class CamelfsObjectIndexDO extends DurableObject<Env> {
   /** Owners of each hash (verification and the orphan analysis). */
   async ownersOf(hashes: string[]): Promise<Record<string, { owners: string[]; condemned: boolean; deleting: boolean; deleted: boolean }>> {
     const out: Record<string, { owners: string[]; condemned: boolean; deleting: boolean; deleted: boolean }> = {};
-    for (const h of hashes.slice(0, 1000)) {
-      if (!HASH_RE.test(h)) continue;
-      out[h] = {
-        owners: this.sql.exec<{ owner: string }>(`SELECT owner FROM gc_owners WHERE hash = ? ORDER BY owner`, h).toArray().map((r) => r.owner),
-        condemned: this.sql.exec(`SELECT 1 FROM gc_condemned WHERE hash = ?`, h).toArray().length > 0,
-        deleting: this.deletingSince(h) > 0,
-        deleted: this.sql.exec(`SELECT 1 FROM gc_deleted WHERE hash = ?`, h).toArray().length > 0,
-      };
+    const valid = [...new Set(hashes.slice(0, 1000).filter((h) => HASH_RE.test(h)))];
+    for (const h of valid) {
+      out[h] = { owners: [], condemned: false, deleting: false, deleted: false };
     }
+    forEachChunk(valid, (chunk) => {
+      const chunkJson = JSON.stringify(chunk);
+      for (const r of this.sql.exec<{ hash: string; owner: string }>(
+        `SELECT hash, owner FROM gc_owners WHERE hash IN (SELECT value FROM json_each(?1)) ORDER BY hash, owner`,
+        chunkJson,
+      )) {
+        out[r.hash]!.owners.push(r.owner);
+      }
+      for (const r of this.sql.exec<{ hash: string; d: number }>(
+        `SELECT hash, deleting_since AS d FROM gc_condemned WHERE hash IN (SELECT value FROM json_each(?1))`,
+        chunkJson,
+      )) {
+        const entry = out[r.hash]!;
+        entry.condemned = true;
+        if (Number(r.d) > 0) entry.deleting = true;
+      }
+      for (const r of this.sql.exec<{ hash: string }>(
+        `SELECT hash FROM gc_deleted WHERE hash IN (SELECT value FROM json_each(?1))`,
+        chunkJson,
+      )) {
+        out[r.hash]!.deleted = true;
+      }
+    });
     return out;
   }
 
@@ -548,11 +647,21 @@ export class CamelfsObjectIndexDO extends DurableObject<Env> {
     const cur = this.backfillState();
     if (cur.state !== "running") throw new ApiError(409, "camelfs_gc_refused", `the backfill is ${cur.state}, not running`);
     if (!Array.isArray(listedIds) || listedIds.length === 0) throw new ApiError(400, "invalid_request", "listedIds is the list of lineage object ids");
-    const missing: string[] = [];
-    for (const id of new Set(listedIds)) {
-      const row = this.sql.exec<{ at: number }>(`SELECT at FROM gc_backfilled WHERE object_id = ?`, id).toArray()[0];
-      if (!row || row.at < (cur.startedAt ?? 0)) missing.push(id);
-    }
+    const uniqueIds = [...new Set(listedIds)];
+    const seenAt = new Map<string, number>();
+    forEachChunk(uniqueIds, (chunk) => {
+      for (const row of this.sql.exec<{ object_id: string; at: number }>(
+        `SELECT object_id, at FROM gc_backfilled WHERE object_id IN (SELECT value FROM json_each(?1))`,
+        JSON.stringify(chunk),
+      )) {
+        seenAt.set(row.object_id, row.at);
+      }
+    });
+    const minAt = cur.startedAt ?? 0;
+    const missing = uniqueIds.filter((id) => {
+      const at = seenAt.get(id);
+      return at === undefined || at < minAt;
+    });
     if (missing.length) {
       throw new ApiError(409, "camelfs_gc_refused", `${missing.length} listed lineages have no backfill since the backfill started (first: ${missing.slice(0, 5).join(", ")})`);
     }
@@ -728,8 +837,15 @@ export class CamelfsObjectIndexDO extends DurableObject<Env> {
           if ((err as { status?: number })?.status !== 404) throw err;
           page = { repos: [] }; // no tenant profile: no repositories
         }
-        for (const repo of page.repos) {
-          this.sql.exec(`INSERT OR IGNORE INTO gc_lineages (tenant, lineage, at) VALUES (?, ?, ?)`, owner, repo.lineage, now);
+        if (page.repos.length > 0) {
+          this.ctx.storage.transactionSync(() => {
+            forEachChunk(page.repos, (chunk) => {
+              this.sql.exec(
+                `INSERT OR IGNORE INTO gc_lineages (tenant, lineage, at) SELECT ?1, value, ?2 FROM json_each(?3)`,
+                owner, now, JSON.stringify(chunk.map((r) => r.lineage)),
+              );
+            });
+          });
         }
         save("lineages", { ...step, repoCursor: page.nextCursor ?? null, reposDone: !page.nextCursor });
         return this.now();
@@ -739,8 +855,11 @@ export class CamelfsObjectIndexDO extends DurableObject<Env> {
         `SELECT lineage FROM gc_lineages WHERE tenant = ? AND lineage > ? ORDER BY lineage LIMIT ?`,
         owner, step.after ?? "", PURGE_LINEAGES_PER_STEP,
       ).toArray();
-      for (const { lineage } of batch) {
-        const res = await lineages.get(lineages.idFromName(lineage)).deleteLineageForPurge(owner);
+      const results = await mapWithConcurrency(batch, SWEEP_CONCURRENCY, async ({ lineage }) => ({
+        lineage,
+        res: await lineages.get(lineages.idFromName(lineage)).deleteLineageForPurge(owner),
+      }));
+      for (const { lineage, res } of results) {
         if (res.deleted) report.lineagesDeleted++;
         else report.lineagesMissing++;
         if (res.reason === "other_tenant") logEvent("camelfs_gc_purge_foreign_lineage", { owner, lineage }, { level: "warn" });

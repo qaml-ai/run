@@ -40,7 +40,9 @@ function groupByShard(items: GcItem[]): Map<string, GcItem[]> {
   for (const it of items) {
     if (!HASH_RE.test(it.hash)) throw apiError("invalid_request", `not an object hash: ${String(it.hash).slice(0, 80)}`);
     const name = gcShardName(it.hash);
-    out.set(name, [...(out.get(name) ?? []), it]);
+    const list = out.get(name);
+    if (list) list.push(it);
+    else out.set(name, [it]);
   }
   return out;
 }
@@ -105,9 +107,12 @@ export function registerCamelfsGcRoutes(app: Hono<{ Bindings: Env }>, adminRoute
         const hashes = body.hashes;
         if (!Array.isArray(hashes) || hashes.length > 1000) throw apiError("invalid_request", "hashes is an array of up to 1000 object hashes");
         const out: Record<string, unknown> = {};
-        for (const [name, items] of groupByShard((hashes as string[]).map((hash) => ({ hash })))) {
-          Object.assign(out, await gcShard(c.env, name).ownersOf(items.map((i) => i.hash)));
-        }
+        const perShard = await Promise.all(
+          [...groupByShard((hashes as string[]).map((hash) => ({ hash })))].map(([name, items]) =>
+            gcShard(c.env, name).ownersOf(items.map((i) => i.hash)),
+          ),
+        );
+        Object.assign(out, ...perShard);
         return c.json(out);
       }
       case "owned-hashes":
@@ -117,16 +122,21 @@ export function registerCamelfsGcRoutes(app: Hono<{ Bindings: Env }>, adminRoute
         if (!run.startsWith("orphans:")) throw apiError("invalid_request", "run is orphans:<id>");
         const items = body.items;
         if (!Array.isArray(items) || items.length > GC_REGISTER_MAX) throw apiError("invalid_request", `items is an array of up to ${GC_REGISTER_MAX} { hash, bytes }`);
+        const graceMs = grace(body.graceMs);
         const backfill = (await control.status()).backfill;
         if (backfill.state !== "complete") throw new ApiError(409, "camelfs_gc_refused", `the object backfill is ${backfill.state}: orphans are only known after it completes`);
+        const results = await Promise.all(
+          [...groupByShard(items as GcItem[])].map(([name, list]) =>
+            gcShard(c.env, name).condemnOrphans(run, list, graceMs),
+          ),
+        );
         let condemned = 0;
         let owned = 0;
-        for (const [name, list] of groupByShard(items as GcItem[])) {
-          const r = await gcShard(c.env, name).condemnOrphans(run, list, grace(body.graceMs));
+        for (const r of results) {
           condemned += r.condemned;
           owned += r.owned;
         }
-        const purge = await control.startPurge({ owner: run, kind: "orphans", graceMs: grace(body.graceMs), by: "admin" });
+        const purge = await control.startPurge({ owner: run, kind: "orphans", graceMs, by: "admin" });
         return c.json({ condemned, owned, purge });
       }
       default:
