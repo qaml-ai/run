@@ -18,7 +18,7 @@
 import type { AdminSpeed, AdminSpeedGroup, AdminSpeedMetric, AdminSpeedStat, AdminSpeedWindow, AdminSpeedWindowKey } from "../../../shared/ops-types.ts";
 import { ANALYTICS_DATASET, DEFAULT_ACCOUNT_ID, sendOpsAlert } from "./canary.ts";
 import { apiError } from "./lib/error-codes.ts";
-import { fetchChecked, isRetryableFetchError, logEvent, retry, RetryError } from "./lib/reliable.ts";
+import { fetchChecked, isRetryableFetchError, logEvent, mapWithConcurrency, retry, RetryError } from "./lib/reliable.ts";
 import type { Env } from "./types.ts";
 
 export const SPEED_SINCE = "2026-12-04";
@@ -142,18 +142,6 @@ export function speedAlertConfig(env: Env): { thresholdMs: number; minRuns: numb
   };
 }
 
-async function limited<T>(tasks: Array<() => Promise<T>>, limit: number): Promise<T[]> {
-  const out = new Array<T>(tasks.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, async () => {
-    while (next < tasks.length) {
-      const i = next++;
-      out[i] = await tasks[i]!();
-    }
-  }));
-  return out;
-}
-
 /** The full speed section: 3 windows x (3 metrics x overall and split, plus the canary) = 21 queries, 6 at a time. */
 export async function buildSpeedReport(env: Env, fetchImpl: typeof fetch = fetch): Promise<AdminSpeed> {
   try {
@@ -167,7 +155,7 @@ export async function buildSpeedReport(env: Env, fetchImpl: typeof fetch = fetch
       }
       tasks.push(() => queryAnalytics(env, canarySpeedSql(w.interval), fetchImpl));
     }
-    const results = await limited(tasks, 6);
+    const results = await mapWithConcurrency(tasks, 6, (task) => task());
     const windows = {} as Record<AdminSpeedWindowKey, AdminSpeedWindow>;
     let i = 0;
     for (const w of SPEED_WINDOWS) {

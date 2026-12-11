@@ -305,20 +305,6 @@ export function normalizeWebTools(raw: unknown, field = "webTools"): WebToolsPol
   return normalizedOrUndefined(out) ?? null;
 }
 
-/** A stable key for a policy ("" for none): what the Worker compares with what the agent's object stored. */
-export function webToolsKey(p: WebToolsPolicy | null | undefined): string {
-  if (!p) return "";
-  const loc = p.search?.userLocation;
-  return JSON.stringify([
-    p.search?.allowedDomains ?? null,
-    p.search?.blockedDomains ?? null,
-    loc ? [loc.city ?? null, loc.region ?? null, loc.country ?? null, loc.timezone ?? null] : null,
-    p.fetch?.allowedDomains ?? null,
-    p.fetch?.blockedDomains ?? null,
-    p.fetch?.maxContentTokens ?? null,
-  ]);
-}
-
 /** Text added to a tool's description so the model knows its limits. */
 export function webToolsNote(rules: WebDomainRules | undefined): string {
   if (!rules) return "";
