@@ -611,7 +611,7 @@ describe("overview: failed runs", () => {
     expect(screen.queryByText("Failed · 24h")).toBeNull();
   });
 
-  it("lists what needs you first, in Needs you, and the rest in its agents panel", async () => {
+  it("lists latest failures first and keeps waiting agents in last-run order in Agents", async () => {
     stub([
       agent("quiet", { updatedAt: NOW, latestRun: { id: "r1", status: "completed", at: NOW } }),
       agent("broken", { updatedAt: NOW - 7_200_000, latestRun: { id: "r2", status: "failed", at: NOW - 7_200_000 } }),
@@ -622,8 +622,7 @@ describe("overview: failed runs", () => {
     await screen.findByRole("link", { name: "quiet" });
     const names = (heading: string) => [...screen.getByRole("heading", { name: heading }).closest("[data-slot=table-frame]")!
       .querySelectorAll("tbody [data-slot=table-name]")].map(name => name.textContent);
-    expect(names("Needs you")).toEqual(["asking", "broken"]);
-    // Not repeated below.
-    expect(names("Agents")).toEqual(["quiet"]);
+    expect(names("Latest run failed")).toEqual(["broken"]);
+    expect(names("Agents")).toEqual(["quiet", "asking"]);
   });
 });

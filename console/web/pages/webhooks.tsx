@@ -28,7 +28,7 @@ import { cn } from "@/lib/utils";
 const EVENTS = [
   { type: "run.completed", label: "Run finished" },
   { type: "run.failed", label: "Run failed" },
-  { type: "run.input_required", label: "Needs input" },
+  { type: "run.input_required", label: "Run waiting for a reply" },
 ] as const;
 
 const OTHER_EVENTS: Record<string, string> = {

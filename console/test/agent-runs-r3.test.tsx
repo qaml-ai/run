@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentDetail, RunRecord, StoredMessage } from "@/lib/api";
 import { AgentPage } from "@/pages/agent";
 import { firstLine, transcriptsByRun } from "@/pages/agent/run-history";
+import { json, pendingRun } from "./agent-fixtures";
 
 // Round 3: Run again from a failed run's sheet (O12), no empty sections on a failed run (O14), and run previews that
 // read a leading table as the Agents list does (O16).
@@ -72,10 +73,16 @@ const messages: StoredMessage[] = [
   { seq: 3, runId: failedKnown.id, role: "user", content: { text: "Run the same cleanup on leads.csv.", files: [attachment] }, tokensEst: 9, createdAt: startedAt + 5000 },
 ];
 
-const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
-
 function renderRuns(suffix: string, overrides: Partial<AgentDetail> = {}) {
   history.replaceState(null, "", `${agentUrl}/runs${suffix}`);
+  const runs = [failedOld, tableFirst, failedKnown];
+  const historyMessages = [...messages];
+  if (overrides.lastRun) {
+    runs.push(overrides.lastRun);
+    historyMessages.push({
+      seq: 4, runId: overrides.lastRun.id, role: "user", content: { text: "Review my changes" }, tokensEst: 3, createdAt: overrides.lastRun.startedAt,
+    });
+  }
   const writes: { method: string; path: string; body: unknown }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
@@ -84,8 +91,8 @@ function renderRuns(suffix: string, overrides: Partial<AgentDetail> = {}) {
       return json({ ...base, id: "run_new", status: "queued" });
     }
     if (path === agentApi) return json({ ...agent, ...overrides });
-    if (path === `${agentApi}/runs`) return json({ cursor: 1, activeRunId: null, runs: [failedOld, tableFirst, failedKnown] });
-    if (path === `${agentApi}/history?before=latest&limit=200`) return json({ messages });
+    if (path === `${agentApi}/runs`) return json({ cursor: 1, activeRunId: null, runs });
+    if (path === `${agentApi}/history?before=latest&limit=200`) return json({ messages: historyMessages });
     return json({});
   }));
   render(<AgentPage id="agt_1" />);
@@ -191,21 +198,30 @@ describe("Runs tab, round 3", () => {
     );
   });
 
-  it("doesn't send while the agent waits on an approval, and says why (a new message would cancel it)", async () => {
-    const waiting: RunRecord = {
-      ...base,
-      id: "run_waiting",
-      status: "input_required",
-      endedAt: undefined,
-      inputs: [{ id: "inp_1", runId: "run_waiting", toolCallId: "tc_1", kind: "approval", prompt: { tool: "merge" }, status: "pending", expiresAt: startedAt + 86_400_000 }],
-    };
+  it("shows the pending question below the prompt on a waiting run", async () => {
+    const lastRun = pendingRun("run_waiting", { question: "Which branch?" }, { startedAt: startedAt + 7000 });
+    renderRuns("", { lastRun });
+
+    const row = await screen.findByRole("row", { name: "Open run: Review my changes" });
+    expect(within(row).getByText("Which branch?")).toBeTruthy();
+    expect(within(row).getByText("Waiting").getAttribute("data-slot")).toBe("status-text");
+    expect(within(row).queryByText("No reply")).toBeNull();
+  });
+
+  it.each([
+    ["approval", "an approval", { tool: "merge" }],
+    ["question", "a reply", { question: "Which branch?" }],
+  ] as const)("blocks Run again and explains why for a pending %s", async (kind, waitsOn, prompt) => {
+    const waiting = pendingRun("run_waiting", prompt, { kind, startedAt: startedAt + 7000 });
     const writes = renderRuns(`?run=${failedKnown.id}`, { lastRun: waiting });
 
     const sheet = within(await screen.findByRole("dialog", { name: "Run" }));
     const button = sheet.getByRole<HTMLButtonElement>("button", { name: "Run again" });
     expect(button.disabled).toBe(true);
     const about = document.getElementById(button.getAttribute("aria-describedby")!)!;
-    expect(about.textContent).toBe("data-janitor is waiting for your approval in Chat. Answer it first: a new message would cancel it.");
+    expect(about.textContent).toBe(
+      `data-janitor is waiting for ${waitsOn} in Chat. A new message would cancel it, so it can't run again until then.`,
+    );
     expect(within(about).getByRole("link", { name: "Chat" }).getAttribute("href")).toBe(agentUrl);
     fireEvent.click(button);
     expect(writes).toEqual([]);

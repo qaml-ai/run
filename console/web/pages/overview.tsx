@@ -16,7 +16,7 @@ import { listedAgents } from "@/lib/agents";
 import { formatCount, formatUsd } from "@/lib/format";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate } from "@/lib/router";
-import { STATUS, agentStatus, byAttention, needsYou } from "@/lib/status";
+import { agentStatus, byAttention, isWaiting, latestRunFailed } from "@/lib/status";
 import { changeWords, shortChange, summarizeUsage, type UsageLine } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 import { errorLabel } from "@/pages/agent/errors";
@@ -26,13 +26,13 @@ const WEEK = 7 * 86_400_000;
 /** Rows in Top models, running time and "N more models" included: as many as fit beside the chart. */
 const TOP_ROWS = 6;
 const AGENT_ROWS = 8;
-/** Rows in Needs you before "All N" takes over. */
-const NEEDS_ROWS = 5;
+/** Rows in the failed panel before "All failed" takes over. */
+const FAILED_ROWS = 5;
 
 /**
- * Home once setup is done: is everything OK, and what is it costing. First what needs you (only while something
- * does), then four figures, the last 30 days of spend beside the models behind it, then the agents, running first.
- * Credit lives in the sidebar, not here.
+ * Home once setup is done: is everything OK, and what is it costing. First the agents whose latest run failed (only
+ * while any did), then four figures, the last 30 days of spend beside the models behind it, then the agents, running
+ * first, with how many wait for a reply. Credit lives in the sidebar, not here.
  */
 export function OverviewPage({ billing }: { billing?: Billing }) {
   const usage = useApi<UsageResponse>(`/v2/usage?days=${2 * RANGE}`);
@@ -44,8 +44,13 @@ export function OverviewPage({ billing }: { billing?: Billing }) {
   const agents = useMemo(() => index.agents && listedAgents(index.agents), [index.agents]);
   const summary = useMemo(() => (usage.data ? summarizeUsage(usage.data, RANGE) : undefined), [usage.data]);
   const sorted = useMemo(() => agents && [...agents].sort(byAttention), [agents]);
-  // A server from before run status can't tell what needs you: then there's no panel.
-  const attention = index.failures24h !== undefined ? sorted?.filter(needsYou) : undefined;
+  // A server from before run status can't tell which failed: then there's no panel.
+  const attention = index.failures24h !== undefined ? sorted?.filter(latestRunFailed) : undefined;
+  // Waiting for a reply is a normal state, mostly for someone else to end (the person in a channel conversation, a
+  // user of the account's app), and the list doesn't say whose: no panel, one quiet link in the agents panel to the
+  // Agents list, which reads each one's question and says who replies.
+  const waiting = index.failures24h !== undefined ? agents?.filter(isWaiting).length : undefined;
+
 
   // Figures wait for both reads, so spend never flashes $0.00 before the page knows the account is quiet.
   const ready = summary && (agents || index.error) ? summary : undefined;
@@ -62,7 +67,7 @@ export function OverviewPage({ billing }: { billing?: Billing }) {
         description={`What's running now, and what your agents cost over the last ${RANGE} days.`}
       />
       <ErrorAlert error={usage.error ?? index.error} />
-      {!!attention?.length && <NeedsYouPanel agents={attention} channels={channels} loaded={index.complete ? undefined : agents?.length} />}
+      {!!attention?.length && <FailedPanel agents={attention} channels={channels} loaded={index.complete ? undefined : agents?.length} />}
 
       {quiet ? (
         <QuietAccount setupClosed={setupClosed} dormant={!!agents?.some(agent => Date.now() - agent.createdAt > 2 * RANGE * 86_400_000)} />
@@ -76,7 +81,14 @@ export function OverviewPage({ billing }: { billing?: Billing }) {
         </>
       )}
 
-      {(!quiet || !!agents?.length) && <AgentsPanel agents={attention?.length ? sorted?.filter(agent => !attention.includes(agent)) : sorted} channels={channels} needsYou={!!attention?.length} />}
+      {(!quiet || !!agents?.length) && (
+        <AgentsPanel
+          agents={attention?.length ? sorted?.filter(agent => !attention.includes(agent)) : sorted}
+          channels={channels}
+          failedAbove={!!attention?.length}
+          waiting={waiting}
+        />
+      )}
     </>
   );
 }
@@ -249,44 +261,31 @@ function ModelRow({ children, cost, total, change, className }: {
   );
 }
 
-/** "Waiting · 2h ago", or a failure's class and time: "Model error · 9d ago". */
-function attentionDetail(agent: AgentSummary) {
-  const latest = agent.latestRun;
-  if (!latest) return undefined;
-  const waiting = agentStatus(agent).label === STATUS.needsInput.label;
-  return <>{waiting ? "Waiting" : errorLabel(latest.error?.code)} · <RelativeTime value={latest.at} /></>;
-}
-
 /**
- * First on the page, only while something needs you: agents waiting for an answer, then those whose latest run failed,
- * each with the one thing to do (answer it in Chat, or open the run that failed). Past five, "All N" opens the Agents
- * list's Needs you.
+ * First on the page, only while an agent's latest run failed: each with its failure's class and time, and the run
+ * that failed. Past five, "All failed" opens the Agents list's failures.
  */
-function NeedsYouPanel({ agents, channels, loaded }: { agents: AgentSummary[]; channels?: readonly Channel[]; loaded?: number }) {
-  const waiting = agents.filter(agent => agentStatus(agent).label === STATUS.needsInput.label).length;
-  const failing = agents.length - waiting;
-  const summary = [
-    waiting ? `${formatCount(waiting)} waiting for an answer` : "",
-    failing ? `${formatCount(failing)} whose latest run failed` : "",
-  ].filter(Boolean).join(", ");
+function FailedPanel({ agents, channels, loaded }: { agents: AgentSummary[]; channels?: readonly Channel[]; loaded?: number }) {
   return (
     <TableFrame className="mb-4">
       <div className="flex items-start justify-between gap-3 border-b px-3 py-3.5">
         <div className="grid gap-0.5">
           <h2 className="flex items-center gap-2 text-[15px]/[22px] font-semibold">
             <span aria-hidden="true" className="bg-foreground size-1.5 shrink-0" />
-            Needs you
+            Latest run failed
           </h2>
-          <p className="text-muted-foreground text-[13px]/[18px]">{summary}.{loaded !== undefined && ` Among your ${formatCount(loaded)} most recently active agents.`}</p>
+          <p className="text-muted-foreground text-[13px]/[18px]">
+            {agents.length === 1 ? "1 agent" : `${formatCount(agents.length)} agents`}, newest first.
+            {loaded !== undefined && ` Among your ${formatCount(loaded)} most recently active agents.`}
+          </p>
         </div>
-        {agents.length > NEEDS_ROWS && <MoreLink to="agents?show=needs-you">All {formatCount(agents.length)}</MoreLink>}
+        {agents.length > FAILED_ROWS && <MoreLink to="agents?show=failed">All failed</MoreLink>}
       </div>
       <Table>
         <TableBody>
-          {agents.slice(0, NEEDS_ROWS).map(agent => {
-            const answer = agentStatus(agent).label === STATUS.needsInput.label;
+          {agents.slice(0, FAILED_ROWS).map(agent => {
             const run = agent.latestRun;
-            const to = answer || !run ? `agents/${agent.id}` : `agents/${agent.id}/runs?run=${encodeURIComponent(run.id)}`;
+            const to = run ? `agents/${agent.id}/runs?run=${encodeURIComponent(run.id)}` : `agents/${agent.id}`;
             return (
               <TableRow
                 key={agent.id}
@@ -299,11 +298,11 @@ function NeedsYouPanel({ agents, channels, loaded }: { agents: AgentSummary[]; c
               >
                 <TableCell className="max-w-0">
                   <TableName to={`agents/${agent.id}`}><AgentName agentKey={agent.key} channels={channels} /></TableName>
-                  <TableMeta>{attentionDetail(agent)}</TableMeta>
+                  {run && <TableMeta>{errorLabel(run.error?.code)} · <RelativeTime value={run.at} /></TableMeta>}
                 </TableCell>
                 <TableCell className="w-0 whitespace-nowrap max-sm:hidden"><Status status={agentStatus(agent)} /></TableCell>
                 <TableCell className="w-0 text-right whitespace-nowrap">
-                  <MoreLink to={to}>{answer ? "Answer" : "Open run"}</MoreLink>
+                  <MoreLink to={to}>Open run</MoreLink>
                 </TableCell>
               </TableRow>
             );
@@ -316,13 +315,16 @@ function NeedsYouPanel({ agents, channels, loaded }: { agents: AgentSummary[]; c
 
 /**
  * A table's panel: its title row sits at the table's own 12px inset, so the title lines up with the first column.
- * While Needs you shows above it, the agents there aren't repeated here.
+ * While the failed panel shows above it, the agents there aren't repeated here. Agents waiting for a reply keep their
+ * place by last run, with a muted Waiting; the title row says how many and links to them, sorted out by who answers.
  */
-function AgentsPanel({ agents, channels, needsYou: above }: {
+function AgentsPanel({ agents, channels, failedAbove: above, waiting }: {
   agents?: AgentSummary[];
   channels?: readonly Channel[];
-  /** Needs you is on the page, holding the agents that need you. */
-  needsYou?: boolean;
+  /** The failed panel is on the page, holding the agents whose latest run failed. */
+  failedAbove?: boolean;
+  /** How many agents wait for a reply; undefined while unknown. */
+  waiting?: number;
 }) {
   const open = (event: MouseEvent<HTMLTableRowElement>, agent: AgentSummary) => {
     if ((event.target as HTMLElement).closest("a, button")) return;
@@ -330,14 +332,17 @@ function AgentsPanel({ agents, channels, needsYou: above }: {
   };
   return (
     <TableFrame>
-      <div className="flex items-start justify-between gap-3 border-b px-3 py-3.5">
+      <div className="flex items-start justify-between gap-3 border-b px-3 py-3.5 max-sm:flex-col">
         <div className="grid gap-0.5">
           <h2 className="text-[15px]/[22px] font-semibold">Agents</h2>
           <p className="text-muted-foreground text-[13px]/[18px]">
-            {above ? "The rest: what's running first, then by last run." : "What needs you and what's running first, then by last run."}
+            {above ? "The rest: what's running first, then by last run." : "What's running first, then by last run."}
           </p>
         </div>
-        <MoreLink to="agents">All agents</MoreLink>
+        <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1 max-sm:justify-start">
+          {!!waiting && <MoreLink to="agents?show=waiting">{formatCount(waiting)} waiting for a reply</MoreLink>}
+          <MoreLink to="agents">All agents</MoreLink>
+        </div>
       </div>
       {!agents ? (
         <div className="grid gap-3 p-3">
@@ -346,7 +351,7 @@ function AgentsPanel({ agents, channels, needsYou: above }: {
           <Skeleton className="h-5 w-2/3" />
         </div>
       ) : agents.length === 0 && above ? (
-        <p className="text-muted-foreground px-3 py-5 text-[13px]/5">Every agent is in Needs you, above.</p>
+        <p className="text-muted-foreground px-3 py-5 text-[13px]/5">Every agent's latest run failed: they're all above.</p>
       ) : agents.length === 0 ? (
         <div className="flex flex-col items-start gap-3 px-3 py-5 sm:flex-row sm:items-center sm:justify-between">
           <p className="text-muted-foreground text-[13px]/5">No agents right now. Ones you create here or from your code show up in this list.</p>

@@ -15,6 +15,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api, useApi, type AgentDetail, type RunRecord, type StoredMessage } from "@/lib/api";
 import { formatDateTime, formatDuration, formatTokens, formatUsd, formatUsdPrecise } from "@/lib/format";
 import { Link, navigate, useSearch } from "@/lib/router";
+import { inputText } from "@/lib/inputs";
 import { runStatus } from "@/lib/status";
 import { cn } from "@/lib/utils";
 import { errorLabel } from "./errors";
@@ -119,7 +120,11 @@ function RunRow({ run, transcript, onOpen }: { run: RunRecord; transcript?: RunT
   // have no prompt to show: their reply (or error) is the only line.
   const prompt = firstLine(transcript?.prompt);
   const reply = firstLine(run.text || transcript?.reply);
-  const second = run.status === "failed" ? run.error?.message || errorLabel(run.error?.code) : reply || (run.status === "running" || run.status === "queued" ? "Working…" : "No reply");
+  // A run waiting for a reply has none yet: what it asks is its second line.
+  const asks = run.status === "input_required" ? run.inputs?.find(input => input.status === "pending") : undefined;
+  const second = run.status === "failed"
+    ? run.error?.message || errorLabel(run.error?.code)
+    : asks ? inputText(asks) : reply || (run.status === "running" || run.status === "queued" ? "Working…" : "No reply");
   const tokens = (run.usage?.inputTokens ?? 0) + (run.usage?.outputTokens ?? 0);
   const took = runDuration(run);
   return (
@@ -339,7 +344,7 @@ function RunAgain({ agent, transcript }: { agent: AgentDetail; transcript?: RunT
   const attachments = transcript?.attachments ?? [];
   const asks = agent.lastRun?.status === "input_required" ? agent.lastRun.inputs?.filter(input => input.status === "pending") ?? [] : [];
   const waiting = agent.lastRun?.status === "input_required";
-  const waitsOn = asks.length > 0 && asks.every(input => input.kind === "question") ? "answer" : "approval";
+  const waitsOn = asks.length > 0 && asks.every(input => input.kind === "question") ? "a reply" : "an approval";
   const chat = <Link to={`agents/${agent.id}`} className="text-foreground font-medium underline underline-offset-4">Chat</Link>;
 
   async function send() {
@@ -374,7 +379,7 @@ function RunAgain({ agent, transcript }: { agent: AgentDetail; transcript?: RunT
       <div id="run-again-about" className="grid min-w-0 flex-1 gap-1 text-[13px]/5">
         {waiting ? (
           <p className="text-muted-foreground">
-            {agent.key} is waiting for your {waitsOn} in {chat}. Answer it first: a new message would cancel it.
+            {agent.key} is waiting for {waitsOn} in {chat}. A new message would cancel it, so it can't run again until then.
           </p>
         ) : (
           <p className="text-muted-foreground">

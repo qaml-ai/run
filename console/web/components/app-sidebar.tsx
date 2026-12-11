@@ -24,7 +24,7 @@ export interface SidebarProps {
   setup?: Step[];
   /** Get started is the page shown. */
   starting: boolean;
-  /** Agents that need you (waiting for an answer, or their latest run failed); undefined while unknown. */
+  /** Agents whose latest run failed (not those waiting for a reply); undefined while unknown. */
   needsYou?: number;
 }
 
@@ -120,7 +120,7 @@ export function MobileTopBar({ billing, needsYou, onOpenNav }: { billing?: Billi
         variant="ghost"
         size="icon"
         className="relative size-10"
-        aria-label={needsYou ? `Open navigation (${needsYou} ${needsYou === 1 ? "agent needs" : "agents need"} you)` : "Open navigation"}
+        aria-label={needsYou ? `Open navigation (${needsYou} ${needsYou === 1 ? "agent's" : "agents'"} latest run failed)` : "Open navigation"}
         onClick={onOpenNav}
       >
         <Menu className="size-5" />

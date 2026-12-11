@@ -3,8 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSummary } from "../web/lib/api";
 import { AgentsPage } from "../web/pages/agents";
 import { ConsoleAgentChat } from "../web/pages/agent-chat";
-
-const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+import { json } from "./agent-fixtures";
 
 afterEach(() => {
   cleanup();
@@ -188,8 +187,8 @@ describe("v2 agents & streaming chat", () => {
 
     expect(await screen.findByText("Initial question")).toBeTruthy();
     expect(await screen.findByText("Streaming hello!")).toBeTruthy();
-    expect(await screen.findByText("deploy_prod")).toBeTruthy();
-    expect(screen.getByText(/wants to run/)).toBeTruthy();
+    expect(await screen.findByText("Waiting for an approval")).toBeTruthy();
+    expect(screen.getByText(/wants to run/).textContent).toBe("The agent wants to run deploy_prod");
 
     fireEvent.click(screen.getByRole("button", { name: "Approve" }));
     await waitFor(() =>
@@ -256,7 +255,7 @@ describe("v2 agents & streaming chat", () => {
 
     render(<ConsoleAgentChat agentId="agt_1" repoId={null} branch="refs/heads/main" />);
 
-    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Message" }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Message" })));
   });
 
   it("shows the working status and steers an active run when Interrupt is selected", async () => {
@@ -320,15 +319,15 @@ describe("agents list: each agent's latest run", () => {
   const names = () => [...document.querySelectorAll("tbody [data-slot=table-name]")].map(name => name.textContent);
   const statusCell = (key: string) => within(screen.getByRole("row", { name: new RegExp(key) })).getAllByRole("cell")[1];
 
-  it("reads each agent's latest run: badges for what needs you or runs, Idle when done or before any report", async () => {
+  it("gives Running and Failed badges and shows Waiting and Idle as plain text", async () => {
     stubRuns();
     render(<AgentsPage />);
     await screen.findByRole("row", { name: /digest-writer/ });
 
-    // Needs input, Running, Failed first, then by last run (as the column reads), one that hasn't reported a run last.
-    expect(names()).toEqual(["pr-reviewer", "queue-worker", "invoice-bot", "digest-writer", "support-triage", "fresh-agent"]);
-    expect(within(statusCell("pr-reviewer")).getByText("Needs input").closest("[data-slot=status-badge]")?.getAttribute("data-tone")).toBe("attention");
-    expect(statusCell("pr-reviewer").textContent).toContain("Waiting · 2h ago");
+    // Running and Failed come first. Tied last runs sort by activity, and an unreported run comes last.
+    expect(names()).toEqual(["queue-worker", "invoice-bot", "digest-writer", "support-triage", "pr-reviewer", "fresh-agent"]);
+    expect(within(statusCell("pr-reviewer")).getByText("Waiting").getAttribute("data-slot")).toBe("status-text");
+    expect(statusCell("pr-reviewer").textContent).toContain("For a reply · 2h ago");
     expect(within(statusCell("queue-worker")).getByText("Running").closest("[data-slot=status-badge]")?.getAttribute("data-tone")).toBe("live");
     expect(within(statusCell("invoice-bot")).getByText("Failed").closest("[data-slot=status-badge]")?.getAttribute("data-tone")).toBe("destructive");
     expect(within(statusCell("invoice-bot")).getByText(/^Model error ·/)).toBeTruthy();
@@ -337,18 +336,18 @@ describe("agents list: each agent's latest run", () => {
     expect(within(statusCell("support-triage")).getByText("Idle")).toBeTruthy();
   });
 
-  it("says in one line what needs you, and its link shows only those agents", async () => {
+  it("filters to waiting agents and explains who replies and how long they have", async () => {
     stubRuns();
     render(<AgentsPage />);
 
-    const strip = await screen.findByRole("status");
-    expect(strip.textContent).toBe("2 agents need you: 1 waiting for an answer, 1 whose latest run failed.Show them");
-    fireEvent.click(within(strip).getByRole("button", { name: "Show them" }));
-    expect(names()).toEqual(["pr-reviewer", "invoice-bot"]);
-    expect(new URLSearchParams(location.search).get("show")).toBe("needs-you");
+    const filter = within(await screen.findByRole("group", { name: "Show" }));
     expect(screen.queryByRole("status")).toBeNull();
-    const filter = within(screen.getByRole("group", { name: "Show" }));
-    expect(filter.getByRole("button", { name: /^Needs you/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(filter.queryByRole("button", { name: /^Needs you/ })).toBeNull();
+    fireEvent.click(filter.getByRole("button", { name: /^Waiting\s*1$/ }));
+    expect(names()).toEqual(["pr-reviewer"]);
+    expect(new URLSearchParams(location.search).get("show")).toBe("waiting");
+    expect(filter.getByRole("button", { name: /^Waiting\s*1$/, pressed: true })).toBeTruthy();
+    expect(screen.getByText("Under each status: who replies. With no reply in 14 days, an agent goes on without one.")).toBeTruthy();
   });
 
   it("opens on Failed · 24h from Overview's link: every agent with a failed run in a day, recovered ones too", async () => {
@@ -363,11 +362,10 @@ describe("agents list: each agent's latest run", () => {
     // Each row says why it is here: the one that recovered still shows its failure.
     expect(statusCell("support-triage").textContent).toBe("Idle1 failed run in 24h");
     expect(statusCell("invoice-bot").textContent).toMatch(/^FailedModel error · 2h ago/);
-    // The line above the list belongs to the full list only.
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByText(/Under each status/)).toBeNull();
   });
 
-  it("stays quiet when nothing needs you: no line, and no empty Needs you or Failed · 24h filter", async () => {
+  it("hides empty Waiting and Failed · 24h filters under All", async () => {
     stubRuns(agents.filter(agent => ["agt_done", "agt_new"].includes(agent.id)), { runs: 0, agents: 0 });
     render(<AgentsPage />);
 
@@ -377,24 +375,27 @@ describe("agents list: each agent's latest run", () => {
     expect(filter.getAllByRole("button").map(button => button.textContent)).toEqual(["All", "Running0"]);
   });
 
-  it("says Nothing needs you when that filter is chosen and nothing is left", async () => {
-    history.replaceState(null, "", "/console/agents?show=needs-you");
+  it("keeps the selected Waiting filter visible when nothing is waiting", async () => {
+    history.replaceState(null, "", "/console/agents?show=waiting");
     stubRuns(agents.filter(agent => agent.id === "agt_done"), { runs: 0, agents: 0 });
     render(<AgentsPage />);
 
-    expect(await screen.findByText("Nothing needs you")).toBeTruthy();
+    expect(await screen.findByText("Nothing is waiting")).toBeTruthy();
+    expect(screen.getByText("Agents show here while they wait for a reply to a question or an approval.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Waiting\s*0$/, pressed: true })).toBeTruthy();
   });
 
   it("says Idle for every agent that isn't running while the server can't report runs yet", async () => {
-    stubRuns(agents.map(({ latestRun: _latest, failedRuns24h: _failed, needsInput: _needs, ...rest }) => rest), undefined);
+    stubRuns(agents.map(({ latestRun: _latest, failedRuns24h: _failed, needsInput: _needs, ...rest }) => rest), null);
     render(<AgentsPage />);
 
     await screen.findByRole("row", { name: /digest-writer/ });
     // The phone line repeats the state, so each row says it twice in the DOM.
     expect(within(statusCell("digest-writer")).getByText("Idle")).toBeTruthy();
     expect(screen.queryByRole("status")).toBeNull();
-    // It can't know what needs you, so it doesn't offer to show it.
+    // A server without run reports can't say who is waiting or whose run failed.
     const filter = within(screen.getByRole("group", { name: "Show" }));
-    expect(filter.queryByRole("button", { name: /^Needs you/ })).toBeNull();
+    expect(filter.queryByRole("button", { name: /^Waiting/ })).toBeNull();
+    expect(filter.queryByRole("button", { name: /^Failed/ })).toBeNull();
   });
 });
