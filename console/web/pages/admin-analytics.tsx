@@ -1,4 +1,3 @@
-"use client";
 import { useEffect, useState } from "react";
 import { Activity, Users, CreditCard, Play, CalendarDays, RefreshCw, PlugZap, AlertCircle, MousePointerClick, Globe } from "lucide-react";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";

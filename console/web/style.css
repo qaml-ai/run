@@ -58,13 +58,6 @@
   }
 }
 
-@custom-variant data-selected {
-  &:where([data-selected="true"]),
-  &:where([data-selected]:not([data-selected="false"])) {
-    @slot;
-  }
-}
-
 @custom-variant data-disabled {
   &:where([data-disabled="true"]),
   &:where([data-disabled]:not([data-disabled="false"])) {

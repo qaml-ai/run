@@ -16,10 +16,6 @@ function PopoverTrigger(props: PopoverPrimitive.Trigger.Props) {
   return <PopoverPrimitive.Trigger data-slot="popover-trigger" {...props} />
 }
 
-function PopoverClose(props: PopoverPrimitive.Close.Props) {
-  return <PopoverPrimitive.Close data-slot="popover-close" {...props} />
-}
-
 type PositionerProps = Pick<PopoverPrimitive.Positioner.Props, "side" | "sideOffset" | "align" | "alignOffset" | "anchor" | "collisionPadding">
 
 function PopoverContent({
@@ -68,4 +64,4 @@ function PopoverDescription({ className, ...props }: Omit<PopoverPrimitive.Descr
   return <PopoverPrimitive.Description data-slot="popover-description" className={cn("text-muted-foreground text-[13px]/5", className)} {...props} />
 }
 
-export { Popover, PopoverTrigger, PopoverClose, PopoverContent, PopoverHeader, PopoverTitle, PopoverDescription }
+export { Popover, PopoverTrigger, PopoverContent, PopoverHeader, PopoverTitle, PopoverDescription }

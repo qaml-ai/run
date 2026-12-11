@@ -26,10 +26,6 @@ function Avatar({ className, size = "default", ...props }: Omit<AvatarPrimitive.
   )
 }
 
-function AvatarImage({ className, ...props }: Omit<AvatarPrimitive.Image.Props, "className"> & { className?: string }) {
-  return <AvatarPrimitive.Image data-slot="avatar-image" className={cn("size-full object-cover", className)} {...props} />
-}
-
 function AvatarFallback({ className, style, ...props }: Omit<AvatarPrimitive.Fallback.Props, "className" | "style"> & { className?: string; style?: React.CSSProperties }) {
   return (
     <AvatarPrimitive.Fallback
@@ -48,4 +44,4 @@ function initials(name: string | null | undefined): string {
   return (words.length === 1 ? words[0].slice(0, 1) : words[0].slice(0, 1) + words[words.length - 1].slice(0, 1)).toUpperCase()
 }
 
-export { Avatar, AvatarImage, AvatarFallback, initials }
+export { Avatar, AvatarFallback, initials }

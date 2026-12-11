@@ -1,5 +1,3 @@
-"use client"
-
 import * as React from "react"
 import { Select as SelectPrimitive } from "@base-ui/react/select"
 
@@ -35,19 +33,6 @@ function Select({ items, children, onValueChange, ...props }: SelectProps) {
     >
       {children}
     </SelectPrimitive.Root>
-  )
-}
-
-function SelectGroup({
-  className,
-  ...props
-}: React.ComponentProps<typeof SelectPrimitive.Group> & { className?: string }) {
-  return (
-    <SelectPrimitive.Group
-      data-slot="select-group"
-      className={cn("scroll-my-1 p-1", className)}
-      {...props}
-    />
   )
 }
 
@@ -127,20 +112,6 @@ function SelectContent({
   )
 }
 
-function SelectLabel({
-  className,
-  ...props
-}: React.ComponentProps<typeof SelectPrimitive.GroupLabel> & { className?: string }) {
-  return (
-    <SelectPrimitive.GroupLabel
-      data-slot="select-label"
-      className={cn("text-muted-foreground px-2 pt-2 pb-1 text-[10px] uppercase tracking-[0.3em]", className)}
-      style={{ fontFamily: '"Silkscreen", monospace' }}
-      {...props}
-    />
-  )
-}
-
 function SelectItem({
   className,
   children,
@@ -174,19 +145,6 @@ function SelectItem({
         <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
       )}
     </SelectPrimitive.Item>
-  )
-}
-
-function SelectSeparator({
-  className,
-  ...props
-}: React.ComponentProps<typeof SelectPrimitive.Separator> & { className?: string }) {
-  return (
-    <SelectPrimitive.Separator
-      data-slot="select-separator"
-      className={cn("bg-border/50 -mx-1 my-1 h-px pointer-events-none", className)}
-      {...props}
-    />
   )
 }
 
@@ -225,12 +183,9 @@ function SelectScrollDownButton({
 export {
   Select,
   SelectContent,
-  SelectGroup,
   SelectItem,
-  SelectLabel,
   SelectScrollDownButton,
   SelectScrollUpButton,
-  SelectSeparator,
   SelectTrigger,
   SelectValue,
 }
