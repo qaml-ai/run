@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { mapWithConcurrency } from "../lib/reliable.ts";
 import { ApiError } from "../types.ts";
 
 export type ObjectKind = "blob" | "tree" | "commit";
@@ -52,12 +54,7 @@ export function objectKey(hash: string): string {
  * sha256("<kind> <byteLength>\0<data>")
  */
 export async function hashObject(kind: ObjectKind, data: Uint8Array): Promise<string> {
-  const header = encoder.encode(`${kind} ${data.byteLength}\0`);
-  const combined = new Uint8Array(header.byteLength + data.byteLength);
-  combined.set(header, 0);
-  combined.set(data, header.byteLength);
-  const digest = await crypto.subtle.digest("SHA-256", combined);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  return createHash("sha256").update(`${kind} ${data.byteLength}\0`).update(data).digest("hex");
 }
 
 export async function putObjectPrehashed(
@@ -128,17 +125,18 @@ export function chunkIndexingStream(
 ): TransformStream<Uint8Array, Uint8Array> {
   const whole = new crypto.DigestStream("SHA-256");
   const wholeW = whole.getWriter();
-  let cur = new crypto.DigestStream("SHA-256");
-  let curW = cur.getWriter();
+  let cur: typeof whole | null = null;
+  let curW: WritableStreamDefaultWriter<Uint8Array> | null = null;
   let curN = 0;
   let total = 0;
   const digests: Array<Promise<ArrayBuffer>> = [];
   let ready = wholeW.write(encoder.encode(`blob ${size}\0`));
   const endChunk = async () => {
+    if (!cur || !curW) return;
     await curW.close();
     digests.push(cur.digest);
-    cur = new crypto.DigestStream("SHA-256");
-    curW = cur.getWriter();
+    cur = null;
+    curW = null;
     curN = 0;
   };
   return new TransformStream<Uint8Array, Uint8Array>({
@@ -146,8 +144,12 @@ export function chunkIndexingStream(
       await ready;
       ready = wholeW.write(chunk);
       for (let off = 0; off < chunk.byteLength;) {
+        if (!cur) {
+          cur = new crypto.DigestStream("SHA-256");
+          curW = cur.getWriter();
+        }
         const take = Math.min(chunkBytes - curN, chunk.byteLength - off);
-        await curW.write(chunk.subarray(off, off + take));
+        await curW!.write(chunk.subarray(off, off + take));
         curN += take;
         off += take;
         if (curN === chunkBytes) await endChunk();
@@ -221,11 +223,13 @@ export async function storeVerifiedBlob(
     if (received > size) throw mismatch(`the upload is longer than ${size} bytes`);
     return n;
   };
-  const verify = async () => {
+  const verify = async (alreadyEof = false) => {
     // One byte past the end proves the stream is over (a longer body is refused, never truncated).
-    if ((await fill(new Uint8Array(1))) !== 0 || received !== size) throw mismatch(`the upload has ${received} bytes, not ${size}`);
+    if ((!alreadyEof && (await fill(new Uint8Array(1))) !== 0) || received !== size) {
+      throw mismatch(`the upload has ${received} bytes, not ${size}`);
+    }
     await hashed.close();
-    const got = Array.from(new Uint8Array(await digest.digest), (b) => b.toString(16).padStart(2, "0")).join("");
+    const got = toHex(await digest.digest);
     if (got !== hash) throw mismatch(`the upload hashes to ${got}, not ${hash}`);
   };
   try {
@@ -233,13 +237,14 @@ export async function storeVerifiedBlob(
       // `proveExisting`: the object is already stored (perhaps by another tenant: the bucket is shared), so nothing is
       // written, but the caller still proves it holds these exact bytes. Only then may its lineage name the hash
       // (repo blob uploads); a hash alone never grants access to someone else's content.
-      const part = new Uint8Array(Math.min(partBytes, Math.max(1, size)));
-      while (received < size) {
-        const n = await fill(part.subarray(0, Math.min(part.byteLength, size - received)));
-        if (n === 0) break;
-        await hashed.write(part.slice(0, n));
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        received += value.byteLength;
+        if (received > size) throw mismatch(`the upload is longer than ${size} bytes`);
+        if (value.byteLength > 0) await hashed.write(value);
       }
-      await verify();
+      await verify(true);
       return "exists";
     }
     if (size <= partBytes) {
@@ -383,6 +388,10 @@ export class VerifiedPartUpload {
       }
       if (this.failed) throw this.failed; // failed (and its readers cancelled) while this part was arriving
       if (!data) throw new ApiError(422, "blob_mismatch", `part ${n} is not ${want} bytes`);
+      const chunkDigest =
+        this.size >= CHUNK_INDEX_MIN_BYTES && this.partBytes === CHUNK_INDEX_CHUNK_BYTES
+          ? crypto.subtle.digest("SHA-256", data)
+          : null;
       const put = this.upload.uploadPart(n, data);
       const tracked = put.then(() => {}, () => {});
       this.puts.add(tracked);
@@ -390,7 +399,7 @@ export class VerifiedPartUpload {
       if (n > this.hashedThrough + 1) await new Promise<void>((resolve) => this.turns.set(n, resolve));
       if (this.failed) throw this.failed;
       await this.hasher.write(data);
-      if (this.size >= CHUNK_INDEX_MIN_BYTES && this.partBytes === CHUNK_INDEX_CHUNK_BYTES) this.chunkHashes[n - 1] = toHex(await crypto.subtle.digest("SHA-256", data));
+      if (chunkDigest) this.chunkHashes[n - 1] = toHex(await chunkDigest);
       this.hashedThrough = n;
       const next = this.turns.get(n + 1);
       if (next) { this.turns.delete(n + 1); next(); }
@@ -493,21 +502,7 @@ export async function putObjectsParallel(
   items: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }>,
   concurrency = 6,
 ): Promise<void> {
-  if (items.length === 0) return;
-  if (items.length <= concurrency) {
-    await Promise.all(items.map((it) => putObjectPrehashed(bucket, it.kind, it.hash, it.data)));
-    return;
-  }
-  let idx = 0;
-  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    for (;;) {
-      const i = idx++;
-      if (i >= items.length) return;
-      const it = items[i];
-      await putObjectPrehashed(bucket, it.kind, it.hash, it.data);
-    }
-  });
-  await Promise.all(workers);
+  await mapWithConcurrency(items, concurrency, (it) => putObjectPrehashed(bucket, it.kind, it.hash, it.data));
 }
 
 export function encodeTreeBytes(entries: TreeEntry[]): Uint8Array {
@@ -665,7 +660,7 @@ export function exactWorkspacePath(raw: string): string {
 // the decode must be native: the per-character atob loop took seconds of DO CPU on a 50 MB delta.
 // `Buffer` is present under nodejs_compat; the loop is the fallback for runtimes without it.
 type BufferCtor = {
-  from(input: string | Uint8Array, encoding?: string): Uint8Array & { toString(encoding: string): string };
+  from(input: string | Uint8Array | ArrayBufferLike, encodingOrOffset?: string | number, length?: number): Uint8Array & { toString(encoding: string): string };
 };
 const nodeBuffer: BufferCtor | undefined = (globalThis as { Buffer?: BufferCtor }).Buffer;
 
@@ -682,7 +677,7 @@ export function base64ToBytes(b64: string): Uint8Array {
 
 export function bytesToBase64(bytes: Uint8Array): string {
   if (nodeBuffer) {
-    return nodeBuffer.from(bytes).toString("base64");
+    return nodeBuffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
   }
   let bin = "";
   const chunk = 0x8000;
@@ -838,22 +833,24 @@ export function grepTextLines(
 ): boolean {
   if (isBinary(data)) return false;
   const text = decoder.decode(data);
-  const lines = text.split("\n");
-  if (lines.length > 0 && lines[lines.length - 1] === "" && text.endsWith("\n")) {
-    lines.pop();
-  }
-  for (let i = 0; i < lines.length; i++) {
-    const clean = lines[i].endsWith("\r") ? lines[i].slice(0, -1) : lines[i];
+  const len = text.length;
+  for (let pos = 0, lineNo = 1; ; lineNo++) {
+    const nl = text.indexOf("\n", pos);
+    const rawEnd = nl === -1 ? len : nl;
+    const lineEnd = rawEnd > pos && text.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
+    const clean = text.slice(pos, lineEnd);
     const m = re.exec(clean);
     if (m) {
       out.push({
         path: filePath,
-        line: i + 1,
+        line: lineNo,
         column: m.index + 1,
         text: clean,
       });
       if (out.length >= maxMatches) return true;
     }
+    if (nl === -1 || nl + 1 >= len) break;
+    pos = nl + 1;
   }
   return false;
 }

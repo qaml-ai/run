@@ -4,13 +4,7 @@
  */
 
 export const REPO_EVENT_CHECKPOINT = "repo.checkpoint" as const;
-export const REPO_EVENT_FORKED = "repo.forked" as const;
 export const REPO_EVENT_RESTORED = "repo.restored" as const;
-
-export type RepoWebhookEventType =
-  | typeof REPO_EVENT_CHECKPOINT
-  | typeof REPO_EVENT_FORKED
-  | typeof REPO_EVENT_RESTORED;
 
 export type RepoEventSource = "api" | "mcp" | "agent" | "auto_checkpoint" | "channel";
 
@@ -34,8 +28,6 @@ export const REPO_EVENT_ALARM_MIN_RETRY_MS = 1_000;
 export const REPO_EVENT_HANDOFF_MAX_ATTEMPTS = 12;
 
 /** Numeric timing indices for `CamelfsLineageDO` test/runtime window lookups. */
-export const REPO_TIMING_COALESCE = 0 as const;
-export const REPO_TIMING_MAX_WAIT = 1 as const;
 export const REPO_TIMING_NO_SUB_TTL = 2 as const;
 export const REPO_TIMING_MISSING_RETRY = 3 as const;
 export const REPO_TIMING_MISSING_MAX_AGE = 4 as const;
@@ -73,20 +65,6 @@ export interface RepoCheckpointEventData {
   changes?: RepoFileChangeCounts;
   coalesced: boolean;
   windowMs?: number;
-}
-
-export interface RepoForkedEventData {
-  repoId: string;
-  lineage: string;
-  tenantId: string;
-  ref: string;
-  commit: string;
-  sourceRepoId: string | null;
-  sourceLineage: string;
-  sourceRef?: string;
-  atCommit: string;
-  source: "api" | "agent";
-  actor?: string;
 }
 
 export interface RepoRestoredEventData {

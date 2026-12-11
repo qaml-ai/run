@@ -1,7 +1,7 @@
 import { abuseMeteredBucket } from "./abuse-storage.ts";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { imageHeader, imageIntact } from "./lib/image-header.ts";
+import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-header.ts";
 import { toolImageKey, type ToolImageRef } from "./tool-images.ts";
 import { z } from "zod";
 import { fitImage } from "@earendil-works/pi-durable/images/fit";
@@ -29,8 +29,11 @@ export function parseRunFiles(input: unknown): RunFile[] {
 }
 
 export function isImageAttachment(file: RunFile): boolean {
-  return /^image\/(png|jpeg|gif|webp)$/.test(file.contentType);
+  return RASTER_IMAGE_MIME_TYPES.has(file.contentType);
 }
+
+const toBytesView = (buf: Buffer): Uint8Array<ArrayBuffer> =>
+  new Uint8Array(buf.buffer as ArrayBuffer, buf.byteOffset, buf.byteLength);
 
 function imageBase64Size(bytes: number): number {
   return 4 * Math.ceil(bytes / 3);
@@ -76,7 +79,7 @@ async function storeFittedImage(
     width: header.width,
     height: header.height,
   };
-  await abuseMeteredBucket(media.env, media.tenantId, media.env.MEDIA_BUCKET!).put(toolImageKey(media.tenantId, ref), new Uint8Array(bytes), {
+  await abuseMeteredBucket(media.env, media.tenantId, media.env.MEDIA_BUCKET!).put(toolImageKey(media.tenantId, ref), toBytesView(bytes), {
     httpMetadata: { contentType: ref.contentType },
   });
   return ref;
@@ -98,7 +101,7 @@ async function fitAttachmentImage(
   if (read.commit !== file.commit || read.size !== size || !read.base64) {
     throw new ApiError(422, "attachment_invalid", `Attachment ${file.path} could not be read as an image`);
   }
-  const fitted = await fitImage(new Uint8Array(Buffer.from(read.base64, "base64")), file.contentType, fit.limits, fit.processor);
+  const fitted = await fitImage(toBytesView(Buffer.from(read.base64, "base64")), file.contentType, fit.limits, fit.processor);
   if (fitted.kind !== "fitted") {
     throw new ApiError(413, "attachment_size", `Image ${file.path} exceeds the model request image limit`);
   }
@@ -123,7 +126,7 @@ async function resizeOversizedAttachmentImage(
     throw new ApiError(422, "attachment_invalid", `Attachment ${file.path} could not be read as an image`);
   }
   const rawBytes = Buffer.from(read.base64, "base64");
-  const output = await media.env.IMAGES.input(new Blob([new Uint8Array(rawBytes)]).stream())
+  const output = await media.env.IMAGES.input(new Blob([toBytesView(rawBytes)]).stream())
     .transform({ width: FILE_LIMITS.requestImageSide, height: FILE_LIMITS.requestImageSide, fit: "scale-down" })
     .output({ format: "image/jpeg", quality: 80, anim: false });
   const response = output.response();
@@ -150,7 +153,7 @@ async function resizeOversizedAttachmentImage(
     width: header.width,
     height: header.height,
   };
-  await abuseMeteredBucket(media.env, media.tenantId, media.env.MEDIA_BUCKET).put(toolImageKey(media.tenantId, ref), new Uint8Array(bytes), {
+  await abuseMeteredBucket(media.env, media.tenantId, media.env.MEDIA_BUCKET).put(toolImageKey(media.tenantId, ref), toBytesView(bytes), {
     httpMetadata: { contentType: ref.contentType },
   });
   return ref;
