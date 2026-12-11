@@ -13,10 +13,10 @@ import {
   revokeRepoToken,
 } from "./tokens.ts";
 import { registerTeamRoutes } from "./team-routes.ts";
-import { dismissV1Migration, getV1MigrationStatus, listTenantProviders, listTenantTokens, parseProviderKeyScope } from "./tenant/account-view.ts";
+import { dismissV1Migration, getV1MigrationStatus, listTenantProviders, listTenantTokens } from "./tenant/account-view.ts";
 import { readTenantUsage } from "./tenant-usage.ts";
 import { checkSpeedAlert } from "./speed.ts";
-import { redactDefinition, publicRunRecord, restoreVerifySpec, verifyHasRedactedValue } from "./lib/redact.ts";
+import { redactDefinition, publicRunRecord } from "./lib/redact.ts";
 import {
   handleMediaDeleteRequest,
   handleMediaUploadRequest,
@@ -30,7 +30,6 @@ import { changeAutoTopUp, createStripeCheckout, handleStripeWebhook } from "./bi
 import { cors } from "hono/cors";
 import { AgentDO, getAgentStub } from "./agent-do.ts";
 import {
-  assertAgentAccess,
   assertTenantScope,
   authenticateRequest,
   canReceiveAgentToken,
@@ -98,7 +97,6 @@ import {
 import { readAgentView } from "./agent/view.ts";
 import { parseIfNoneMatch, upsertDefinitionFor } from "./definitions.ts";
 import { readMeView } from "./tenant/me-view.ts";
-import { normalizeRunVerify } from "./lib/run-verify.ts";
 import { sandboxBuildSpec } from "./lib/sandbox-env.ts";
 import { codingTaskView, getPreset, PRESETS } from "./lib/coding-task.ts";
 import { codingTaskExtras, startCodingTask, waitForCodingRunCapped } from "./coding-tasks.ts";
@@ -225,11 +223,9 @@ import {
   ApiError,
   errorResponse,
   extractApiError,
-  isConsoleSignInKeyName,
   toApiErrorResponse,
   type AgentUpsertInput,
   type AuthContext,
-  type ChannelWebhookSettings,
   type Env,
   type QueueMessagePayload,
   type StartRunInput,

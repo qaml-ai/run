@@ -112,7 +112,6 @@ export class TenantDO extends DurableObject<Env> {
   private wagBroker: WagTokenBroker | null = null;
   private mayHaveAdmissionQueue = true;
   private ensureSql(): void { return runtime.ensureSql(tenant(this)); }
-  private recordFirstApiKeyRun(credential: "agent_token" | VerifiedApiKey): void { return accounts.recordFirstApiKeyRun(tenant(this), credential); }
   initTenant(input: Parameters<typeof accounts.initTenant>[1]): Promise<TenantProfile> { return accounts.initTenant(tenant(this), input); }
   getMonthSpendUsd(now = Date.now()): number { return ledger.getMonthSpendUsd(tenant(this), now); }
   getSettings() { return accounts.getSettings(tenant(this)); }

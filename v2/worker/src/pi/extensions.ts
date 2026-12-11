@@ -730,7 +730,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
       }
       recordUsage();
 
-      const out = await writeRepoCommit(
+      await writeRepoCommit(
         { cfs, repoId, lineage, branch, ...options },
         { message: `render ${path}`, puts: [{ path, base64: image.data, mode: 0o644 }] },
       );

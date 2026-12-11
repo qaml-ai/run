@@ -4,7 +4,7 @@ import type { Engine } from "./engine-context.ts";
 import { assertPlatformFunds } from "../starter-credit.ts";
 import { reportFundingBlocked } from "../funding-guard.ts";
 import { isMockModel } from "../lib/runtime-env.ts";
-import { ROOT_CONVERSATION_ID, type JsonObject, type TaskId } from "@earendil-works/pi-durable";
+import type { JsonObject, TaskId } from "@earendil-works/pi-durable";
 import { assertByokInfraFunds, platformCreditReserve } from "../tenant/shared.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, emptyUsage, extractApiError, type AgentConfig, type RunFile, type RunRecord, type StartRunHints } from "../types.ts";

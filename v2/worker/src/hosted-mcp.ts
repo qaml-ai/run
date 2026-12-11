@@ -35,7 +35,7 @@ import { assertTenantScope, hasScope, parseRequestCredentials } from "./auth.ts"
 import { MAX_BILLING_LIMIT, readBillingView } from "./billing-activity.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mcpCredentialOf, recordMcpAnswer, type McpCredential } from "./funnel-analytics.ts";
-import { randomId, sha256Hex } from "./crypto.ts";
+import { sha256Hex } from "./crypto.ts";
 import { redactDefinition } from "./lib/redact.ts";
 import { boundFilesChanged } from "./lib/files-changed.ts";
 import { hasInteractiveWait, isInteractiveWorkflowWait } from "./lib/codemode-park-policy.ts";

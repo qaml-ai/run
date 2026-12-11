@@ -4851,7 +4851,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     onCommitted?: (commit: CamelFsVmExecResult["commit"]) => void,
     eventSource: RepoEventSource = "agent",
   ): Promise<CamelFsVmExecResult["commit"]> {
-    const meta = this.requireLineage();
+    this.requireLineage();
     for (let attempt = 0; ; attempt++) {
       const vm = this.getVmRow(vmId);
       if (!vm || vm.state !== "running") {
