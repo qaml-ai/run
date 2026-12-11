@@ -20,10 +20,10 @@
  * `RUN_FOLLOWUP_TENANT_IDS` (default empty), because processing customers' prompts is not approved beyond it.
  */
 
-export const REASK_SIMILARITY = 0.6;
-export const REASK_MIN_TOKENS = 3;
-export const REASK_WINDOW_MS = 24 * 3_600_000;
-export const EDIT_WINDOW_MS = 30 * 60_000;
+const REASK_SIMILARITY = 0.6;
+const REASK_MIN_TOKENS = 3;
+const REASK_WINDOW_MS = 24 * 3_600_000;
+const EDIT_WINDOW_MS = 30 * 60_000;
 export const TERMINAL_AFTER_MS = 7 * 24 * 3_600_000;
 /** A prompt seen this many times in an agent's runs is treated as automated (a script, a schedule since removed). */
 export const AUTOMATED_REPEATS = 3;
@@ -135,6 +135,15 @@ export function classifyRunFollowups(
   const results: RunFollowup[] = [];
   const last = complete ? runs.length : runs.length - 1;
   let consumed = 0;
+  let cachedIndex = -1;
+  let cachedTokens: Set<string> | null = null;
+  const tokensAt = (index: number): Set<string> => {
+    if (index === cachedIndex && cachedTokens) return cachedTokens;
+    const tokens = promptTokens(runs[index]!.prompt);
+    cachedIndex = index;
+    cachedTokens = tokens;
+    return tokens;
+  };
   for (let i = 0; i < last; i++) {
     const run = runs[i]!;
     const next = runs[i + 1] ?? null;
@@ -142,7 +151,7 @@ export function classifyRunFollowups(
       if (ctx.now - run.startedAt > TERMINAL_AFTER_MS) { consumed++; continue; }
       break;
     }
-    const result = classifyOne(run, next, ctx);
+    const result = classifyOne(run, next, ctx, i, tokensAt);
     if (!result) break;
     results.push(result);
     consumed++;
@@ -150,7 +159,13 @@ export function classifyRunFollowups(
   return { results, consumed };
 }
 
-function classifyOne(run: FollowupRun, next: FollowupRun | null, ctx: FollowupContext): RunFollowup | null {
+function classifyOne(
+  run: FollowupRun,
+  next: FollowupRun | null,
+  ctx: FollowupContext,
+  index: number,
+  tokensAt: (index: number) => Set<string>,
+): RunFollowup | null {
   const ended = run.endedAt!;
   const gapMs = next ? next.startedAt - ended : null;
   const followed = gapMs !== null && gapMs <= TERMINAL_AFTER_MS;
@@ -166,11 +181,14 @@ function classifyOne(run: FollowupRun, next: FollowupRun | null, ctx: FollowupCo
   let correction = false;
   const automated = run.automated || (next?.automated ?? false);
   if (next && followed) {
-    const a = promptTokens(run.prompt);
-    const b = promptTokens(next.prompt);
+    const a = tokensAt(index);
+    const b = tokensAt(index + 1);
     if (a.size >= REASK_MIN_TOKENS && b.size >= REASK_MIN_TOKENS) similarity = Number(jaccard(a, b).toFixed(4));
-    const identical = normalizePrompt(run.prompt) === normalizePrompt(next.prompt);
-    reask = similarity !== null && similarity >= REASK_SIMILARITY && gapMs! <= REASK_WINDOW_MS && !(identical && automated);
+    reask =
+      similarity !== null &&
+      similarity >= REASK_SIMILARITY &&
+      gapMs! <= REASK_WINDOW_MS &&
+      !(automated && normalizePrompt(run.prompt) === normalizePrompt(next.prompt));
     correction = !next.automated && isCorrection(next.prompt);
   }
   const cancelled = run.status === "cancelled";
@@ -193,17 +211,20 @@ function classifyOne(run: FollowupRun, next: FollowupRun | null, ctx: FollowupCo
 }
 
 /** A follow-up other than silence: a next run, a steer, a cancel, an edit or a delete. */
-export function hasFollowupSignal(f: RunFollowup): boolean {
+function hasFollowupSignal(f: RunFollowup): boolean {
   return !f.terminal || f.steered || f.cancelled || f.configEdit;
 }
 
 /** `RUN_FOLLOWUP_TENANT_IDS`: comma-separated tenant ids; empty (the default) turns the signals off for everyone. */
 export function runFollowupAllowlist(env: { RUN_FOLLOWUP_TENANT_IDS?: string }): Set<string> {
-  return new Set((env.RUN_FOLLOWUP_TENANT_IDS ?? "").split(",").map((id) => id.trim()).filter(Boolean));
+  if (!env.RUN_FOLLOWUP_TENANT_IDS) return new Set();
+  return new Set(env.RUN_FOLLOWUP_TENANT_IDS.split(",").map((id) => id.trim()).filter(Boolean));
 }
 
 export function runFollowupEnabled(env: { RUN_FOLLOWUP_TENANT_IDS?: string }, tenantId: string | undefined | null): boolean {
-  return !!tenantId && runFollowupAllowlist(env).has(tenantId);
+  const raw = env.RUN_FOLLOWUP_TENANT_IDS;
+  if (!tenantId || !raw || !raw.includes(tenantId)) return false;
+  return runFollowupAllowlist(env).has(tenantId);
 }
 
 /** Aggregate counts over classified runs, for the backfill answer and customer health. */

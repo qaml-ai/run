@@ -18,18 +18,21 @@ const AGENTS_PER_CALL_DEFAULT = 100;
 const AGENTS_PER_CALL_MAX = 200;
 const SAMPLE_MAX = 200;
 
-export type SilentFailureRate = NonNullable<AdminCustomerHealth["silent_failure_rate"]>;
+type SilentFailureRate = NonNullable<AdminCustomerHealth["silent_failure_rate"]>;
+
+function share(n: number, total: number): number | null {
+  return total > 0 ? Number((n / total).toFixed(4)) : null;
+}
 
 /** Rates from a tally: regretted and covered shares of completed runs (null without one). */
-export function followupRates(t: FollowupTally): { silent_failure_rate: number | null; coverage: number | null; class_rates: Record<FollowupClass, number | null> } {
-  const share = (n: number) => (t.completed > 0 ? Number((n / t.completed).toFixed(4)) : null);
+function followupRates(t: FollowupTally): { silent_failure_rate: number | null; coverage: number | null; class_rates: Record<FollowupClass, number | null> } {
   return {
-    silent_failure_rate: share(t.completedByClass.regretted),
-    coverage: share(t.completedWithSignal),
+    silent_failure_rate: share(t.completedByClass.regretted, t.completed),
+    coverage: share(t.completedWithSignal, t.completed),
     class_rates: {
-      accepted: share(t.completedByClass.accepted),
-      regretted: share(t.completedByClass.regretted),
-      abandoned: share(t.completedByClass.abandoned),
+      accepted: share(t.completedByClass.accepted, t.completed),
+      regretted: share(t.completedByClass.regretted, t.completed),
+      abandoned: share(t.completedByClass.abandoned, t.completed),
     },
   };
 }
@@ -53,7 +56,7 @@ WHERE timestamp >= NOW() - INTERVAL '${Math.max(1, Math.min(90, Math.floor(days)
 GROUP BY class`;
 }
 
-export function parseSilentFailureRows(rows: Array<{ class?: unknown; runs?: unknown; with_signal?: unknown }>): SilentFailureRate {
+function parseSilentFailureRows(rows: Array<{ class?: unknown; runs?: unknown; with_signal?: unknown }>): SilentFailureRate {
   const counts: Record<FollowupClass, number> = { accepted: 0, regretted: 0, abandoned: 0 };
   let withSignal = 0;
   for (const row of rows) {
@@ -63,8 +66,7 @@ export function parseSilentFailureRows(rows: Array<{ class?: unknown; runs?: unk
     withSignal += Math.round(Number(row.with_signal) || 0);
   }
   const completed = counts.accepted + counts.regretted + counts.abandoned;
-  const share = (n: number) => (completed > 0 ? Number((n / completed).toFixed(4)) : null);
-  return { rate: share(counts.regretted), coverage: share(withSignal), completed, with_signal: withSignal, ...counts };
+  return { rate: share(counts.regretted, completed), coverage: share(withSignal, completed), completed, with_signal: withSignal, ...counts };
 }
 
 /**

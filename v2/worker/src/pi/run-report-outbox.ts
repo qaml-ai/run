@@ -1,4 +1,5 @@
 import { recordCamelRunAnalytics } from "../analytics.ts";
+import { DEFAULT_OUTBOX_CLAIM_MS, outboxBackoffMs } from "../lib/sql-outbox.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import type { Env, RunStatus } from "../types.ts";
 
@@ -31,7 +32,6 @@ const lifecycle = new Map<string, RunReport["status"]>([
   ["run_completed", "completed"], ["run_failed", "failed"], ["run_cancelled", "cancelled"],
 ]);
 const statuses = new Set(lifecycle.values());
-const CLAIM_MS = 60_000;
 const MAX_AGE_MS = 7 * 24 * 3_600_000;
 const BATCH = 20;
 
@@ -67,7 +67,7 @@ export function enqueueRunReport(
      ON CONFLICT(run_id) DO UPDATE SET seq = excluded.seq, status = excluded.status, at = excluded.at,
        error_code = excluded.error_code, provider_error = excluded.provider_error, created_at = excluded.created_at,
        next_attempt_at = excluded.next_attempt_at, attempts = 0 WHERE excluded.seq > run_reports.seq`,
-    runId, seq, status, at, code, provider, at + CLAIM_MS,
+    runId, seq, status, at, code, provider, at + DEFAULT_OUTBOX_CLAIM_MS,
   ).rowsWritten > 0;
 }
 
@@ -122,7 +122,7 @@ export async function deliverRunReports(
   if (!rows.length) return { full, retry: false };
   for (const row of rows) {
     if (row.next_attempt_at <= now) {
-      sql.exec("UPDATE run_reports SET next_attempt_at = ? WHERE run_id = ?", now + CLAIM_MS, row.run_id);
+      sql.exec("UPDATE run_reports SET next_attempt_at = ? WHERE run_id = ?", now + DEFAULT_OUTBOX_CLAIM_MS, row.run_id);
     }
   }
   const reports = rows.map(rowToRunReport);
@@ -151,7 +151,7 @@ export async function deliverRunReports(
          WHERE attempts > 0 AND run_id NOT IN (SELECT value FROM json_each(?))`,
         JSON.stringify(rows.map(row => row.run_id)),
       ).one().next ?? 0;
-      const next = Math.max(waiting, finished + Math.min(3_600_000, 1000 * 2 ** Math.max(...rows.map(row => row.attempts))));
+      const next = Math.max(waiting, finished + outboxBackoffMs(Math.max(...rows.map(row => row.attempts))));
       for (const row of rows) {
         sql.exec("UPDATE run_reports SET attempts = attempts + 1, next_attempt_at = ? WHERE run_id = ? AND seq = ?",
           next, row.run_id, row.seq);

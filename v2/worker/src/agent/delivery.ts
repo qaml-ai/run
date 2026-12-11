@@ -19,15 +19,26 @@ import { workflowWakeIdempotencyKey, type WorkflowWakeTurnMessage } from "../lib
 export const APP_WEBHOOK_MAX_ATTEMPTS = 12;
 
 /** How often a channel turn's streaming text is pushed to its ChannelDO. */
-export const CHANNEL_PROGRESS_INTERVAL_MS = 900;
+const CHANNEL_PROGRESS_INTERVAL_MS = 900;
 
 type AgentOutboxMessage =
   | QueueMessagePayload
   | { kind: "cma_webhook_emit"; tenantId: string; events: CmaWebhookEvent[] }
   | WorkflowWakeTurnMessage;
 
+function isTerminalRunStatus(status: string | null): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+function insertDelivery(sql: SqlStorage, id: string, message: unknown, nextAttemptAt: number, required = 0, ignore = false): void {
+  sql.exec(
+    `INSERT${ignore ? " OR IGNORE" : ""} INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, ?)`,
+    id, JSON.stringify(message), nextAttemptAt, required,
+  );
+}
+
 /** Fast-path outbox drain; the armed DO alarm is always the durable backstop. */
-export function drainDueAppWebhooksNow(t: Agent): Promise<void> {
+function drainDueAppWebhooksNow(t: Agent): Promise<void> {
   if (t.destroying || !t.sqlReady) return Promise.resolve();
   const generation = t.storageGeneration;
   const stopping = () => t.destroying || t.storageGeneration !== generation;
@@ -139,9 +150,13 @@ export function enqueueAppWebhook(t: Agent, tenantId: string, eventType: string,
   }
   if (t.destroying || !t.sqlReady) return;
   // Commit synchronously in the caller's transaction; enabled targets and opt-in subscriptions are filtered at drain time.
-  t.ctx.storage.sql.exec(
-    "INSERT OR IGNORE INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, ?)",
-    event.eventId, JSON.stringify(event), event.createdAt, required === "server_errors" ? 2 : required ? 1 : 0,
+  insertDelivery(
+    t.ctx.storage.sql,
+    event.eventId,
+    event,
+    event.createdAt,
+    required === "server_errors" ? 2 : required ? 1 : 0,
+    true,
   );
   kickDeliveryAlarmAndDrain(t);
 }
@@ -159,12 +174,7 @@ export function enqueueCmaWebhooksInTx(t: Agent, tenantId: string, events: CmaWe
     event.key ? event : { ...event, key: `${id}:${index}` },
   );
   const message: AgentOutboxMessage = { kind: "cma_webhook_emit", tenantId, events: keyed };
-  t.ctx.storage.sql.exec(
-    "INSERT OR IGNORE INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
-    id,
-    JSON.stringify(message),
-    now,
-  );
+  insertDelivery(t.ctx.storage.sql, id, message, now, 0, true);
   return true;
 }
 
@@ -182,10 +192,7 @@ export function enqueueCmaWebhooks(t: Agent, tenantId: string, events: CmaWebhoo
 export async function enqueueOutboundDelivery(t: Agent, message: QueueMessagePayload): Promise<{ id: string }> {
   t.ensureSql();
   const id = message.kind === "webhook" ? message.eventId : randomId("out", 16);
-  t.ctx.storage.sql.exec(
-    "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
-    id, JSON.stringify(message), Date.now(),
-  );
+  insertDelivery(t.ctx.storage.sql, id, message, Date.now());
   await armDeliveryAlarmAndDrain(t);
   return { id };
 }
@@ -198,10 +205,7 @@ export async function enqueueOutboundDelivery(t: Agent, message: QueueMessagePay
 export async function registerChannelReplyOnRunComplete(t: Agent, runId: string, template: Omit<Extract<QueueMessagePayload, { kind: "channel_reply" }>, "replyText">): Promise<{ queued: boolean }> {
   t.ensureSql();
   const existing = materializeRunRecordOrNull(t, runId);
-  if (
-    existing &&
-    (existing.status === "completed" || existing.status === "failed" || existing.status === "cancelled")
-  ) {
+  if (existing && isTerminalRunStatus(existing.status)) {
     if (!existing.text) return { queued: false };
     await t.enqueueOutboundDelivery({ ...template, replyText: existing.text });
     return { queued: true };
@@ -219,12 +223,7 @@ export async function registerChannelReplyOnRunComplete(t: Agent, runId: string,
 function enqueueChannelReply(sql: SqlStorage, templateJson: string, replyText: string, now: number): void {
   const template = JSON.parse(templateJson) as Omit<Extract<QueueMessagePayload, { kind: "channel_reply" }>, "replyText">;
   const msg: Extract<QueueMessagePayload, { kind: "channel_reply" }> = { ...template, replyText };
-  sql.exec(
-    "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
-    randomId("out", 16),
-    JSON.stringify(msg),
-    now,
-  );
+  insertDelivery(sql, randomId("out", 16), msg, now);
 }
 
 export function flushPendingChannelReplyInTx(t: Agent, runId: string, replyText: string): number {
@@ -310,9 +309,7 @@ export function reconcilePendingChannelReplies(t: Agent, scheduleAlarm = true, n
     for (const row of rows) {
       const deleted = sql.exec(`DELETE FROM pending_channel_replies WHERE run_id = ?1`, row.run_id);
       if (deleted.rowsWritten === 0) continue;
-      const runIsTerminal =
-        row.status === "completed" || row.status === "failed" || row.status === "cancelled";
-      const replyText = runIsTerminal ? (row.text ?? "") : (row.primary_text ?? "");
+      const replyText = isTerminalRunStatus(row.status) ? (row.text ?? "") : (row.primary_text ?? "");
       if (!replyText) continue;
       enqueueChannelReply(sql, row.message_json, replyText, now);
       enqueued++;
@@ -374,7 +371,7 @@ export async function watchRunForChannel(t: Agent, runId: string, watcher: { cha
   );
   const record = materializeRunRecordOrNull(t, runId);
   if (!record) return { status: "unknown" };
-  if (record.status === "completed" || record.status === "failed" || record.status === "cancelled") {
+  if (isTerminalRunStatus(record.status)) {
     if (queueChannelRunEvent(t, runId, `run_${record.status}`, { text: record.text, error: record.error }, false)) {
       await armDeliveryAlarmAndDrain(t);
     }
@@ -395,7 +392,7 @@ export function activeRunStreamsToChannel(t: Agent): boolean {
     .toArray().length > 0;
 }
 
-export function channelWatchesFor(t: Agent, runId: string): Array<{ run_id: string; channel_id: string; tenant_id: string }> {
+function channelWatchesFor(t: Agent, runId: string): Array<{ run_id: string; channel_id: string; tenant_id: string }> {
   if (!t.mayHaveChannelWatches || !t.sqlReady) return [];
   const rows = t.ctx.storage.sql
     .exec<{ run_id: string; channel_id: string; tenant_id: string }>(
@@ -440,10 +437,7 @@ export function queueRunTaskNotify(t: Agent, runId: string, type: string, data: 
   for (const row of rows) {
     const payload = runNotifyPayload({ agentId: cfg.id, agentKey: cfg.key, runId: row.run_id, eventType, data });
     const message = taskNotifyMessage(cfg.tenantId, row.url, eventType, runNotifyEventId(row.run_id, eventType, data), payload);
-    sql.exec(
-      "INSERT OR IGNORE INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
-      message.eventId, JSON.stringify(message), message.createdAt,
-    );
+    insertDelivery(sql, message.eventId, message, message.createdAt, 0, true);
     if (eventType !== "task.input_required") sql.exec("DELETE FROM run_task_notifies WHERE run_id = ?1", row.run_id);
   }
   kickDeliveryAlarmAndDrain(t);
@@ -476,10 +470,7 @@ export function queueChannelRunEvent(t: Agent, runId: string, type: string, data
         },
       } : {}),
     };
-    t.ctx.storage.sql.exec(
-      "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
-      randomId("out", 16), JSON.stringify({ kind: "channel_event", tenantId: watch.tenant_id, event } satisfies QueueMessagePayload), now,
-    );
+    insertDelivery(t.ctx.storage.sql, randomId("out", 16), { kind: "channel_event", tenantId: watch.tenant_id, event } satisfies QueueMessagePayload, now);
     if (terminal) t.ctx.storage.sql.exec("DELETE FROM channel_run_watches WHERE run_id = ?1", watch.run_id);
   }
   if (terminal) t.channelProgress.delete(runId);
