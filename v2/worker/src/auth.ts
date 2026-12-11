@@ -60,12 +60,14 @@ async function parseExtractedCredentials(
     throw new ApiError(401, "unauthorized", "Repository tokens are not accepted in query parameters");
   }
 
+  const tokenHash = await sha256Hex(token);
+
   if (token.startsWith("cr_live_")) {
     const tenantId = parseTenantApiKeyTenant(token);
     if (!tenantId) {
       throw new ApiError(401, "unauthorized", "Invalid API key");
     }
-    return { kind: "tenant", tenantId, tokenHash: await sha256Hex(token) };
+    return { kind: "tenant", tenantId, tokenHash };
   }
 
   if (token.startsWith("agt_tok_")) {
@@ -73,7 +75,7 @@ async function parseExtractedCredentials(
     if (!ids) {
       throw new ApiError(401, "unauthorized", "Invalid agent token");
     }
-    return { kind: "agent", tenantId: ids.tenantId, agentId: ids.agentId, tokenHash: await sha256Hex(token) };
+    return { kind: "agent", tenantId: ids.tenantId, agentId: ids.agentId, tokenHash };
   }
 
   if (token.startsWith(REPO_TOKEN_PREFIX)) {
@@ -81,7 +83,7 @@ async function parseExtractedCredentials(
     if (!tenantId) {
       throw new ApiError(401, "unauthorized", "Invalid repo token");
     }
-    return { kind: "repo", tenantId, tokenHash: await sha256Hex(token) };
+    return { kind: "repo", tenantId, tokenHash };
   }
 
   throw new ApiError(401, "unauthorized", "Unrecognized token format");
