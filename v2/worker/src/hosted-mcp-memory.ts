@@ -606,8 +606,9 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
           );
         }
         case "get_memory": {
+          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
           const memoryId = requireNonEmpty(args.memoryId, "memoryId", args.action);
-          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
+          const storeId = await resolveStoreParam(memCtx, rawStoreId);
           const memory = await runMemory(() => getMemory(memCtx, storeId, memoryId, args.includeContent ?? true));
           return boundMemoryJsonReply(
             { memory: formatMemory(memory) },
@@ -631,8 +632,9 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
           );
         }
         case "get_version": {
+          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
           const versionId = requireNonEmpty(args.versionId, "versionId", args.action);
-          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
+          const storeId = await resolveStoreParam(memCtx, rawStoreId);
           const version = await runMemory(() => getMemoryVersion(memCtx, storeId, versionId, args.includeContent ?? true));
           return boundMemoryJsonReply(
             { version: formatMemoryVersion(version) },
@@ -686,8 +688,9 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
           return boundMemoryJsonReply({ ok: true, deleted: true, id: out.id });
         }
         case "create_memory": {
+          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
           const path = requireNonEmpty(args.path, "path", args.action);
-          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
+          const storeId = await resolveStoreParam(memCtx, rawStoreId);
           const memory = await runMemory(() =>
             createMemory(
               memCtx,
@@ -702,8 +705,9 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
           );
         }
         case "update_memory": {
+          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
           const memoryId = requireNonEmpty(args.memoryId, "memoryId", args.action);
-          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
+          const storeId = await resolveStoreParam(memCtx, rawStoreId);
           const memory = await runMemory(() =>
             updateMemory(
               memCtx,
@@ -726,8 +730,9 @@ export function registerMemoryTools(d: MemoryToolDeps): void {
         }
         case "delete_memory": {
           requireDeleteConfirm(args.confirm, args.action);
+          const rawStoreId = requireNonEmpty(args.storeId, "storeId", args.action);
           const memoryId = requireNonEmpty(args.memoryId, "memoryId", args.action);
-          const storeId = await resolveMemoryStoreId(args.storeId, args.action);
+          const storeId = await resolveStoreParam(memCtx, rawStoreId);
           const out = await runMemory(() =>
             deleteMemory(
               memCtx,

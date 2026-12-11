@@ -109,10 +109,11 @@ export function boundJsonReply(
   const original: Record<string, number> = {};
   const suffix = opts.restHint ? `; ${opts.restHint}` : "";
 
-  let out = assemble();
-  while (jsonBytes(out) > maxBytes) {
+  while (true) {
+    const out = assemble();
+    if (jsonBytes(out) <= maxBytes) return out;
     const keys = Object.keys(body);
-    if (keys.length === 0) break;
+    if (keys.length === 0) return out;
     const key = largestJsonKey(body, keys);
     const value = body[key];
 
@@ -123,7 +124,6 @@ export function boundJsonReply(
       if (typeof head.returned === "number") head.returned = kept.length;
       if (typeof head.offset === "number") head.nextCursor = String(head.offset + kept.length);
       notes[key] = `kept the first ${kept.length} of ${original[key]}${suffix}`;
-      out = assemble();
       continue;
     }
 
@@ -141,7 +141,6 @@ export function boundJsonReply(
           if (typeof subVal === "string" && subVal.length >= MIN_KEPT_TEXT * 2) {
             body[key] = [{ ...obj, [subKey]: clipUtf16Safe(subVal, Math.floor(subVal.length / 2)), truncated: true }];
             notes[key] = `trimmed ${key}[0].${subKey}${suffix}`;
-            out = assemble();
             continue;
           }
           if (Object.keys(obj).length > 1) {
@@ -149,19 +148,16 @@ export function boundJsonReply(
             delete copy[subKey];
             body[key] = [copy];
             notes[key] = `omitted ${key}[0].${subKey}${suffix}`;
-            out = assemble();
             continue;
           }
         }
       } else if (typeof first === "string" && first.length >= MIN_KEPT_TEXT * 2) {
         body[key] = [clipUtf16Safe(first, Math.floor(first.length / 2))];
         notes[key] = `trimmed ${key}[0]${suffix}`;
-        out = assemble();
         continue;
       }
       delete body[key];
       notes[key] = `left out (too large for one reply)${suffix}`;
-      out = assemble();
       continue;
     }
 
@@ -169,14 +165,10 @@ export function boundJsonReply(
       original[key] ??= value.length;
       body[key] = clipUtf16Safe(value, Math.floor(value.length / 2));
       notes[key] = `kept the first ${(body[key] as string).length - 1} of ${original[key]} characters${suffix}`;
-      out = assemble();
       continue;
     }
 
     delete body[key];
     notes[key] = `left out (too large for one reply)${suffix}`;
-    out = assemble();
   }
-
-  return out;
 }
