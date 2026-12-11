@@ -61,12 +61,11 @@ export const SETTLEMENT_CLAIM_MS = 60_000;
  * Retry backoff: 1 s · 2^attempts, capped at one hour. During a long TenantDO outage every AgentDO holding an owed
  * row wakes at most hourly (a billed alarm per wake), and the charge is never dropped.
  */
-export const SETTLEMENT_MAX_BACKOFF_MS = 3_600_000;
 /** A row that reached this many failed attempts (~1.1 h of retries) is reported once as `settlement_stuck`. */
-export const SETTLEMENT_STUCK_ATTEMPTS = 12;
+const SETTLEMENT_STUCK_ATTEMPTS = 12;
 
 export function settlementBackoffMs(attempts: number): number {
-  return outboxBackoffMs(attempts, SETTLEMENT_MAX_BACKOFF_MS);
+  return outboxBackoffMs(attempts);
 }
 
 /**
@@ -111,9 +110,9 @@ export function enqueueSettlement(sql: SqlStorage, owed: OwedSettlement, now = D
  * reconciled rather than re-sent. Anything newer that has no charge-owed row is sent through the outbox; TenantDO
  * dedupes on `ref_id`, so a run that WAS settled inline before the outbox existed costs one no-op RPC and nothing else.
  */
-export const SETTLEMENT_RECONCILE_WINDOW_MS = 7 * 24 * 3_600_000;
+const SETTLEMENT_RECONCILE_WINDOW_MS = 7 * 24 * 3_600_000;
 /** Rows reconciled per periodic tick; the alarm re-arms while any remain. */
-export const SETTLEMENT_RECONCILE_BATCH = 25;
+const SETTLEMENT_RECONCILE_BATCH = 25;
 
 /**
  * Add `runs.settlement_enqueued_at` (the per-run "its charge has been accounted for" stamp) and backfill it for
@@ -248,18 +247,18 @@ export function settlementDueAt(sql: SqlStorage): number | null {
  * settlement's `costUsd` with `byok: true`; TenantDO draws it from the tenant's infra credit and clamps the remainder
  * to the balance, all in the one transaction that writes the ledger row (no separate credit read, no balance read).
  */
-export async function deliverSettlement(env: Env, owed: OwedSettlement, sql?: SqlStorage, stopping?: () => boolean): Promise<void> {
+async function deliverSettlement(env: Env, owed: OwedSettlement, sql: SqlStorage, stopping: () => boolean): Promise<void> {
   const tenantStub = getTenantStub(env, owed.tenantId);
   // Older engines sometimes queued an alias. Recover the original run's snapshot where possible.
   let model = owed.input.model;
   if (requestsDefaultModel(model)) {
-    const snapshot = sql && owed.kind === "run" && owed.refId.startsWith("run:")
+    const snapshot = owed.kind === "run" && owed.refId.startsWith("run:")
       ? readRunBilling(sql, owed.refId.slice(4))?.model : null;
     model = snapshot && !requestsDefaultModel(snapshot) ? snapshot : (await tenantStub.getMe()).defaultModel;
-    if (stopping?.()) return;
+    if (stopping()) return;
   }
   model = concreteModelId(model, env);
-  if (model !== owed.input.model && sql) {
+  if (model !== owed.input.model) {
     // Persist the repair before delivery so a setting change between retries cannot change the charge.
     sql.exec("UPDATE settlements SET input_json = ?1 WHERE ref_id = ?2", JSON.stringify({ ...owed.input, model }), owed.refId);
   }
@@ -378,6 +377,7 @@ export async function flushAllSettlements(
       "SELECT ref_id, tenant_id, kind, input_json, attempts FROM settlements ORDER BY created_at",
     )
     .toArray();
+  if (rows.length === 0) return { remaining: 0 };
   for (let i = 0; i < rows.length; i += batchSize) {
     await deliverSettlementRows(env, sql, rows.slice(i, i + batchSize), now, () => false);
   }

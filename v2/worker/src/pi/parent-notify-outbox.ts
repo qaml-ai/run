@@ -29,12 +29,10 @@ export const PARENT_NOTIFY_SCHEMA = `
 `;
 
 /** Run statuses that settle a parent's wait: terminal, or needing input (what `wait_agent` always returned on). */
-export const PARENT_NOTIFY_STATUSES = ["completed", "failed", "cancelled", "input_required"] as const;
+const PARENT_NOTIFY_STATUSES = ["completed", "failed", "cancelled", "input_required"] as const;
 const STATUS_LIST = PARENT_NOTIFY_STATUSES.map((s) => `'${s}'`).join(", ");
 
-export const PARENT_NOTIFY_CLAIM_MS = 60_000;
-export const PARENT_NOTIFY_MAX_BACKOFF_MS = 3_600_000;
-export const PARENT_NOTIFY_MAX_AGE_MS = 7 * 24 * 3_600_000;
+const PARENT_NOTIFY_MAX_AGE_MS = 7 * 24 * 3_600_000;
 
 export interface ParentNotification {
   readonly runId: string;
@@ -48,10 +46,6 @@ export interface ParentNotification {
 }
 
 export type ParentDeliveryOutcome = "delivered" | "duplicate" | "closed" | "not_found" | "rejected";
-
-export function parentNotifyBackoffMs(attempts: number): number {
-  return outboxBackoffMs(attempts, PARENT_NOTIFY_MAX_BACKOFF_MS);
-}
 
 export function enqueueParentNotification(
   sql: SqlStorage,
@@ -76,12 +70,11 @@ export function hasParentNotifications(sql: SqlStorage): boolean {
 
 /** Earliest time a settled run's row is due, or null. A row whose run is still going is not due. */
 export function parentNotificationDueAt(sql: SqlStorage): number | null {
-  // The empty-table probe keeps agents that never delegated from joining against `runs`.
-  if (!hasParentNotifications(sql)) return null;
+  // CROSS JOIN keeps `parent_notifications` outer so SQLite probes `runs` by primary key rather than scanning `idx_runs_status`.
   const row = sql
     .exec<{ due: number | null }>(
       `SELECT MIN(n.next_attempt_at) AS due FROM parent_notifications n
-       JOIN runs r ON r.id = n.run_id WHERE r.status IN (${STATUS_LIST})`,
+       CROSS JOIN runs r ON r.id = n.run_id WHERE r.status IN (${STATUS_LIST})`,
     )
     .one();
   return row.due;
@@ -108,11 +101,10 @@ export async function deliverDueParentNotifications(
   stopping: () => boolean,
   limit = 10,
 ): Promise<void> {
-  if (!hasParentNotifications(sql)) return;
   const rows = sql
     .exec<DueRow>(
       `SELECT n.run_id, n.parent_task_id, n.parent_agent_id, n.tenant_id, n.attempts, n.created_at, r.status
-       FROM parent_notifications n JOIN runs r ON r.id = n.run_id
+       FROM parent_notifications n CROSS JOIN runs r ON r.id = n.run_id
        WHERE r.status IN (${STATUS_LIST}) AND n.next_attempt_at <= ?1
        ORDER BY n.next_attempt_at LIMIT ?2`,
       now,
@@ -127,7 +119,6 @@ export async function deliverDueParentNotifications(
     rows,
     now,
     stopping,
-    claimMs: PARENT_NOTIFY_CLAIM_MS,
     deliver: async (row, attempt) => {
       await deliver({
         runId: row.run_id,
@@ -152,7 +143,7 @@ export async function deliverDueParentNotifications(
           error: error instanceof Error ? error.message : String(error),
         });
       }
-      return Date.now() + parentNotifyBackoffMs(attempt);
+      return Date.now() + outboxBackoffMs(attempt);
     },
   });
 }

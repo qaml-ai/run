@@ -72,7 +72,7 @@ export function drainParentNotifications(t: Agent, now = Date.now()): Promise<vo
   return work;
 }
 
-export async function deliverParentNotification(t: Agent, row: ParentNotification): Promise<ParentDeliveryOutcome> {
+async function deliverParentNotification(t: Agent, row: ParentNotification): Promise<ParentDeliveryOutcome> {
   const cfg = t.requireConfig();
   return getAgentStub(t.env, row.parentAgentId).deliverChildRunSettled({
     tenantId: row.tenantId,
@@ -120,12 +120,7 @@ export async function listChildAgents(t: Agent, limit = 1000): Promise<Array<{
  */
 export async function archiveChildAgent(t: Agent, handleId: string): Promise<boolean> {
   t.ensureSql();
-  const exists = t.ctx.storage.sql
-    .exec<{ id: string }>("SELECT id FROM children WHERE id = ?1 LIMIT 1", handleId)
-    .toArray();
-  if (exists.length === 0) return false;
-  t.ctx.storage.sql.exec("UPDATE children SET status = 'archived' WHERE id = ?1", handleId);
-  return true;
+  return t.ctx.storage.sql.exec("UPDATE children SET status = 'archived' WHERE id = ?1", handleId).rowsWritten > 0;
 }
 
 /**
@@ -146,11 +141,11 @@ export async function deliverChildRunSettled(t: Agent, msg: {
   const cfg = t.readConfigOrNull();
   if (!cfg || t.destroying) return "not_found";
   if (msg.tenantId !== cfg.tenantId) return "rejected";
-  const owned = t.ctx.storage.sql
-    .exec(`SELECT 1 FROM children WHERE child_agent_id = ?1 LIMIT 1`, msg.childAgentId)
-    .toArray();
-  if (owned.length === 0) return "rejected";
   if (!Number.isInteger(msg.parentTaskId) || msg.parentTaskId < 0) return "rejected";
+  const handle = t.ctx.storage.sql
+    .exec<{ id: string }>(`SELECT id FROM children WHERE child_agent_id = ?1 ORDER BY rowid DESC LIMIT 1`, msg.childAgentId)
+    .toArray()[0]?.id;
+  if (!handle) return "rejected";
   const payload = {
     runId: msg.runId,
     childAgentId: msg.childAgentId,
@@ -165,15 +160,10 @@ export async function deliverChildRunSettled(t: Agent, msg: {
   const sessionId = cmaSessionIdOfKey(cfg.key);
   if (sessionId && result === "delivered" && isParentWaitSettled(msg.status)) {
     // A coordinator told its child's run settled: the child thread is idle (Managed Agents `session.thread_idled`).
-    const handle = t.ctx.storage.sql
-      .exec<{ id: string }>(`SELECT id FROM children WHERE child_agent_id = ?1 ORDER BY rowid DESC LIMIT 1`, msg.childAgentId)
-      .toArray()[0]?.id;
-    if (handle) {
-      if (enqueueCmaWebhooksInTx(t, cfg.tenantId, [
-        { type: "session.thread_idled", id: sessionId, extra: { session_thread_id: cmaThreadIdOfHandle(handle) } },
-      ])) {
-        await armDeliveryAlarmAndDrain(t);
-      }
+    if (enqueueCmaWebhooksInTx(t, cfg.tenantId, [
+      { type: "session.thread_idled", id: sessionId, extra: { session_thread_id: cmaThreadIdOfHandle(handle) } },
+    ])) {
+      await armDeliveryAlarmAndDrain(t);
     }
   }
   return result === "invalid" ? "rejected" : result;

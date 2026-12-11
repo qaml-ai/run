@@ -15,27 +15,55 @@ import { deliverWorkflowWebhookCallback, deliverWorkflowWsToolResult, failWorkfl
 import { launchWorkflowWakeFromWait } from "./workflows.ts";
 
 /** The hibernatable-socket tag of compatibility-API streams that take `notice` frames (`notifyCompatWatchers`). */
-export const COMPAT_WATCH_TAG = "compat-watch";
+const COMPAT_WATCH_TAG = "compat-watch";
+const COMPAT_WATCH_PAYLOAD = JSON.stringify({ type: "notice", notice: "compat_changed" });
 
-export interface WsAttachment {
+interface WsAttachment {
   tools: string[];
   /** Stable for the life of the connection; a parked tool call remembers the socket it went to. */
   id?: string;
 }
 
 /** Durable events kept per agent (the SSE replay window), trimmed every EVENTS_TRIM_EVERY inserts. */
-export const EVENTS_RETAINED = 200;
+const EVENTS_RETAINED = 200;
 
-export const EVENTS_TRIM_EVERY = 32;
+const EVENTS_TRIM_EVERY = 32;
 
-export const RUN_LIFECYCLE_EVENTS = new Set([
+const RUN_LIFECYCLE_EVENTS = new Set([
   "run_queued", "run_started", "run_resumed", "input_required",
   "run_completed", "run_failed", "run_cancelled",
 ]);
 
-export const PARENT_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
+const RUN_SETTLED_OR_INPUT_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
 
-export const CHANNEL_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
+const ACTOR_WEBHOOK_EVENTS = new Set([
+  "run_started", "run_resumed", "run_completed", "run_failed", "run_cancelled", "input_required",
+]);
+
+function readWsAttachment(ws: WebSocket): WsAttachment | null {
+  try {
+    return ws.deserializeAttachment() as WsAttachment | null;
+  } catch {
+    return null;
+  }
+}
+
+function maybeLogRunLifecycle(t: Agent, runId: string, type: string, data: Record<string, unknown>): void {
+  if (!RUN_LIFECYCLE_EVENTS.has(type)) return;
+  const code = (data.error as { code?: unknown } | undefined)?.code ?? data.code;
+  logRunLifecycle(t, runId, type, typeof code === "string" ? code : undefined);
+}
+
+function verifyScrubberFromJson(verifyJson: string | null | undefined): VerifyScrubber | null {
+  const env = parseVerifyEnvFromJson(verifyJson);
+  if (!env) return null;
+  const scrubber = createVerifyScrubber(env);
+  return scrubber.isEmpty ? null : scrubber;
+}
+
+function eventRunId(runId: string | null, data: Record<string, unknown>): string | null {
+  return runId ?? (typeof data.runId === "string" ? data.runId : null);
+}
 
 export function nextEventSeq(t: Agent): number {
   const sql = t.ctx.storage.sql;
@@ -62,7 +90,10 @@ export function nextEventSeq(t: Agent): number {
   return t.lastEventSeq;
 }
 
-export function dispatchLiveEvent(t: Agent, record: AgentEventRecord): void {
+function dispatchLiveEvent(t: Agent, record: AgentEventRecord): void {
+  const sockets = typeof t.ctx?.getWebSockets === "function" ? t.ctx.getWebSockets() : [];
+  if (sockets.length === 0) return;
+
   const wsPayload = JSON.stringify({
     type: "event",
     seq: record.seq,
@@ -74,7 +105,6 @@ export function dispatchLiveEvent(t: Agent, record: AgentEventRecord): void {
     },
   });
 
-  const sockets = typeof t.ctx?.getWebSockets === "function" ? t.ctx.getWebSockets() : [];
   for (const ws of sockets) {
     try {
       ws.send(wsPayload);
@@ -104,10 +134,7 @@ export function broadcastEphemeralEvent(t: Agent, runId: string | null, type: st
       const oldest = t.lastRunActivityAt.keys().next().value;
       if (oldest !== undefined) t.lastRunActivityAt.delete(oldest);
     }
-    if (RUN_LIFECYCLE_EVENTS.has(type)) {
-      const code = (data.error as { code?: unknown } | undefined)?.code ?? data.code;
-      logRunLifecycle(t, runId, type, typeof code === "string" ? code : undefined);
-    }
+    maybeLogRunLifecycle(t, runId, type, data);
   }
   dispatchLiveEvent(t, record);
   if (runId) noteChannelProgress(t, runId, type, data);
@@ -138,10 +165,7 @@ function readVerifyScrubberForRun(t: Agent, runId: string): VerifyScrubber | nul
     const row = t.ctx.storage.sql
       .exec<{ verify_json: string | null }>(`SELECT verify_json FROM runs WHERE id = ?1 LIMIT 1`, runId)
       .toArray()[0];
-    const env = parseVerifyEnvFromJson(row?.verify_json);
-    if (!env) return null;
-    const scrubber = createVerifyScrubber(env);
-    return scrubber.isEmpty ? null : scrubber;
+    return verifyScrubberFromJson(row?.verify_json);
   } catch {
     return null;
   }
@@ -151,7 +175,7 @@ function scrubStoredVerificationEvents(t: Agent, records: AgentEventRecord[]): A
   const runIds = new Set<string>();
   for (const ev of records) {
     if (ev.type !== "run_verification") continue;
-    const runId = ev.runId ?? (typeof ev.data.runId === "string" ? ev.data.runId : null);
+    const runId = eventRunId(ev.runId, ev.data);
     if (runId) runIds.add(runId);
   }
   if (runIds.size === 0) return records;
@@ -165,10 +189,8 @@ function scrubStoredVerificationEvents(t: Agent, records: AgentEventRecord[]): A
       )
       .toArray();
     for (const row of rows) {
-      const env = parseVerifyEnvFromJson(row.verify_json);
-      if (!env) continue;
-      const scrubber = createVerifyScrubber(env);
-      if (!scrubber.isEmpty) scrubbers.set(row.id, scrubber);
+      const scrubber = verifyScrubberFromJson(row.verify_json);
+      if (scrubber) scrubbers.set(row.id, scrubber);
     }
   } catch {
     return records;
@@ -178,7 +200,7 @@ function scrubStoredVerificationEvents(t: Agent, records: AgentEventRecord[]): A
   let changed = false;
   const out = records.map((ev) => {
     if (ev.type !== "run_verification") return ev;
-    const runId = ev.runId ?? (typeof ev.data.runId === "string" ? ev.data.runId : null);
+    const runId = eventRunId(ev.runId, ev.data);
     if (!runId) return ev;
     const scrubber = scrubbers.get(runId);
     if (!scrubber) return ev;
@@ -195,7 +217,7 @@ export function recordAndBroadcastEvent(t: Agent, runId: string | null, type: st
   const seq = nextEventSeq(t);
   let eventData = data;
   if (type === "run_verification") {
-    const verifyRunId = runId ?? (typeof data.runId === "string" ? data.runId : null);
+    const verifyRunId = eventRunId(runId, data);
     if (verifyRunId) {
       const scrubber = readVerifyScrubberForRun(t, verifyRunId);
       if (scrubber) eventData = scrubRunVerificationWith(data, scrubber);
@@ -227,24 +249,21 @@ export function recordAndBroadcastEvent(t: Agent, runId: string | null, type: st
   };
   if (runId) {
     t.lastRunActivityAt.set(runId, now);
-  }
-  if (runId && RUN_LIFECYCLE_EVENTS.has(type)) {
-    const code = (data.error as { code?: unknown } | undefined)?.code ?? data.code;
-    logRunLifecycle(t, runId, type, typeof code === "string" ? code : undefined);
+    maybeLogRunLifecycle(t, runId, type, data);
   }
 
   dispatchLiveEvent(t, record);
-  if (runId && CHANNEL_NOTIFY_EVENTS.has(type)) queueChannelRunEvent(t, runId, type, data);
-  if (runId && CHANNEL_NOTIFY_EVENTS.has(type)) queueRunTaskNotify(t, runId, type, data);
-
-  if (runId && PARENT_NOTIFY_EVENTS.has(type) && parentNotificationsExist(t)) {
-    // A parent may be parked on this run. The status row is written around this event, so look a tick later.
-    t.ctx.waitUntil(Promise.resolve().then(() => drainParentNotifications(t)));
+  const isSettledOrInput = RUN_SETTLED_OR_INPUT_EVENTS.has(type);
+  if (runId && isSettledOrInput) {
+    queueChannelRunEvent(t, runId, type, data);
+    queueRunTaskNotify(t, runId, type, data);
+    if (parentNotificationsExist(t)) {
+      // A parent may be parked on this run. The status row is written around this event, so look a tick later.
+      t.ctx.waitUntil(Promise.resolve().then(() => drainParentNotifications(t)));
+    }
   }
 
-  const actor = runId && ["run_started", "run_resumed", "run_completed", "run_failed", "run_cancelled", "input_required"].includes(type)
-    ? runActor(t, runId)
-    : undefined;
+  const actor = runId && ACTOR_WEBHOOK_EVENTS.has(type) ? runActor(t, runId) : undefined;
   if (actor) {
     const cfg = t.requireConfig();
     enqueueAppWebhook(t, cfg.tenantId, type === "input_required" ? "run.input_required" : `run.${type.slice(4)}`, {
@@ -256,13 +275,7 @@ export function recordAndBroadcastEvent(t: Agent, runId: string | null, type: st
       ...(type === "run_completed" ? { text: data.text } : {}),
       ...(type === "run_failed" ? { error: data.error ?? { code: data.code, message: data.message } } : {}),
     }, true, true);
-  } else if (
-    type === "run_completed" ||
-    type === "run_failed" ||
-    type === "run_cancelled" ||
-    type === "input_required" ||
-    type === "dream_completed"
-  ) {
+  } else if (isSettledOrInput || type === "dream_completed") {
     const cfg = t.readConfigOrNull();
     if (cfg) {
       const webhookType =
@@ -320,29 +333,23 @@ export function raiseCmaSessionWebhooks(t: Agent, runId: string, type: string, d
   if (queued) kickDeliveryAlarmAndDrain(t);
 }
 
-export function findSocketForTool(t: Agent, toolName: string): WebSocket | null {
+function findToolSocket(t: Agent, toolName: string): { ws: WebSocket; attachment: WsAttachment } | null {
   const sockets = typeof t.ctx?.getWebSockets === "function" ? t.ctx.getWebSockets() : [];
   for (const ws of sockets) {
-    try {
-      const attachment = ws.deserializeAttachment() as WsAttachment | null;
-      if (attachment?.tools?.includes(toolName)) {
-        return ws;
-      }
-    } catch {
-      // ignore
+    const attachment = readWsAttachment(ws);
+    if (attachment?.tools?.includes(toolName)) {
+      return { ws, attachment };
     }
   }
   return null;
 }
 
+export function findSocketForTool(t: Agent, toolName: string): WebSocket | null {
+  return findToolSocket(t, toolName)?.ws ?? null;
+}
+
 export function findSocketIdForTool(t: Agent, toolName: string): string | null {
-  const ws = findSocketForTool(t, toolName);
-  if (!ws) return null;
-  try {
-    return (ws.deserializeAttachment() as WsAttachment | null)?.id ?? null;
-  } catch {
-    return null;
-  }
+  return findToolSocket(t, toolName)?.attachment.id ?? null;
 }
 
 /**
@@ -351,13 +358,12 @@ export function findSocketIdForTool(t: Agent, toolName: string): string | null {
  * the answer arrives in `webSocketMessage` and is delivered to the parked tool call as a signal.
  */
 export function dispatchWebSocketTool(t: Agent, name: string, args: Record<string, unknown>, callId: string, onSocket: (socketId: string) => void): void {
-  const ws = findSocketForTool(t, name);
-  if (!ws) {
+  const found = findToolSocket(t, name);
+  if (!found) {
     throw new Error(`No connected WebSocket registered tool '${name}'`);
   }
-  const attachment = ws.deserializeAttachment() as WsAttachment | null;
-  onSocket(attachment?.id ?? "");
-  ws.send(JSON.stringify({ type: "tool_call", callId, name, args }));
+  onSocket(found.attachment.id ?? "");
+  found.ws.send(JSON.stringify({ type: "tool_call", callId, name, args }));
 }
 
 /**
@@ -398,10 +404,10 @@ export async function deliverToolCallback(t: Agent, msg: {
 }
 
 /** Fails (or answers) the parked tool calls that went to one socket or are named by `callId`. */
-export async function deliverClientToolAnswers(t: Agent, rows: Array<{ task_id: number; call_id: string }>, answer: (callId: string) => { ok: boolean; result?: JsonValue; error?: string; at: number }): Promise<void> {
+async function deliverClientToolAnswers(t: Agent, rows: Array<{ task_id: number; call_id: string }>, answer: () => { ok: boolean; result?: JsonValue; error?: string; at: number }): Promise<void> {
   for (const row of rows) {
     try {
-      const result = await t.ensurePiEngine().deliverSignal(row.task_id, ClientToolResult, row.call_id, answer(row.call_id));
+      const result = await t.ensurePiEngine().deliverSignal(row.task_id, ClientToolResult, row.call_id, answer());
       if (result === "invalid") console.warn({ message: "Client tool result was invalid", callId: row.call_id });
     } catch (error) {
       console.warn({
@@ -413,13 +419,8 @@ export async function deliverClientToolAnswers(t: Agent, rows: Array<{ task_id: 
   }
 }
 
-export async function failParkedToolCallsOfSocket(t: Agent, ws: WebSocket, reason: string): Promise<void> {
-  let id: string | undefined;
-  try {
-    id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
-  } catch {
-    // the attachment of a closed socket is not always readable
-  }
+async function failParkedToolCallsOfSocket(t: Agent, ws: WebSocket, reason: string): Promise<void> {
+  const id = readWsAttachment(ws)?.id;
   if (!id) return;
   if (parkedWaitsExist(t)) {
     const rows = t.ctx.storage.sql
@@ -461,12 +462,7 @@ export async function webSocketMessage(t: Agent, ws: WebSocket, message: string 
     const tools = Array.isArray(parsed.tools)
       ? parsed.tools.filter((t): t is string => typeof t === "string")
       : [];
-    let id: string | undefined;
-    try {
-      id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
-    } catch {
-      // a new socket has no attachment yet
-    }
+    const id = readWsAttachment(ws)?.id;
     ws.serializeAttachment({ tools, id: id ?? randomId("ws", 6) } satisfies WsAttachment);
     ws.send(JSON.stringify({ type: "tools_registered", tools }));
     return;
@@ -495,12 +491,7 @@ export async function webSocketMessage(t: Agent, ws: WebSocket, message: string 
       return;
     }
     // Only a socket that registered the tool (or the one the call went to) may answer it.
-    let sender: WsAttachment | null = null;
-    try {
-      sender = ws.deserializeAttachment() as WsAttachment | null;
-    } catch {
-      sender = null;
-    }
+    const sender = readWsAttachment(ws);
     const target = (() => {
       try {
         return JSON.parse(row.detail ?? "{}") as { socket?: string; tool?: string };
@@ -539,7 +530,7 @@ export async function webSocketError(t: Agent, ws: WebSocket, error: unknown): P
   );
 }
 
-export function fetchStoredEvents(t: Agent, afterSeq: number, runIdFilter: string | null): AgentEventRecord[] {
+function fetchStoredEvents(t: Agent, afterSeq: number, runIdFilter: string | null): AgentEventRecord[] {
   t.ensureSql();
   const rows = runIdFilter
     ? t.ctx.storage.sql
@@ -590,7 +581,7 @@ export async function notifyCompatWatchers(t: Agent): Promise<number> {
   let sent = 0;
   for (const ws of t.ctx.getWebSockets(COMPAT_WATCH_TAG)) {
     try {
-      ws.send(JSON.stringify({ type: "notice", notice: "compat_changed" }));
+      ws.send(COMPAT_WATCH_PAYLOAD);
       sent++;
     } catch {
       // Closed socket
@@ -676,7 +667,7 @@ export async function fetch(t: Agent, request: Request): Promise<Response> {
     const method = request.method;
 
     if (method === "GET" && path === "/ws") {
-      const upgrade = request.headers.get("upgrade") ?? request.headers.get("Upgrade") ?? "";
+      const upgrade = request.headers.get("upgrade") ?? "";
       if (upgrade.toLowerCase() !== "websocket") {
         throw new ApiError(426, "upgrade_required", "Expected WebSocket Upgrade header");
       }

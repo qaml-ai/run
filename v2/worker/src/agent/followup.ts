@@ -13,7 +13,9 @@ import {
   normalizePrompt,
   PROMPT_CHARS,
   runFollowupEnabled,
+  TERMINAL_AFTER_MS,
   type FollowupClass,
+  type FollowupContext,
   type FollowupRun,
   type FollowupTally,
   type RunFollowup,
@@ -21,7 +23,7 @@ import {
 
 /** runtime_kv: the last run settled ({ startedAt, id }), and the owner's recent config edit times. */
 export const FOLLOWUP_CURSOR_KEY = "run_followup_cursor";
-export const FOLLOWUP_EDITS_KEY = "run_followup_config_edits";
+const FOLLOWUP_EDITS_KEY = "run_followup_config_edits";
 const EDITS_KEPT = 50;
 /** Rows read per page, and at most per call (a backfill of a long history continues on the next call). */
 const PAGE = 500;
@@ -111,26 +113,10 @@ export function emitRunFollowups(
     t.ensureSql();
     const sql = t.ctx.storage.sql;
     const now = opts.now ?? Date.now();
+    const deletedAt = opts.deletedAt ?? null;
     const sample = Math.max(0, Math.min(200, opts.sample ?? 0));
-    const ctx = { now, configEdits: readEdits(t), deletedAt: opts.deletedAt ?? null };
-    // Backfill: the stored config's last update stands in for owner edits from before they were recorded. It can also
-    // be an internal write (repository setup, a default-model change), so live passes never use it.
-    const updatedAt = opts.source === "backfill"
-      ? sql.exec<{ updated_at: number }>(`SELECT updated_at FROM config WHERE id = 1`).toArray()[0]?.updated_at
-      : undefined;
-    if (typeof updatedAt === "number" && updatedAt > (cfg.createdAt ?? 0) && !ctx.configEdits.includes(updatedAt)) {
-      ctx.configEdits.push(updatedAt);
-    }
-    const automatedPrompts = new Set<string>();
-    for (const row of sql.exec<{ p: string }>(`SELECT substr(prompt, 1, ${PROMPT_CHARS}) AS p FROM schedules`)) {
-      automatedPrompts.add(normalizePrompt(row.p));
-    }
-    for (const row of sql.exec<{ p: string }>(
-      `SELECT substr(prompt, 1, ${PROMPT_CHARS}) AS p FROM runs WHERE batched_into IS NULL
-         GROUP BY p HAVING COUNT(*) >= ${AUTOMATED_REPEATS} LIMIT 500`,
-    )) {
-      automatedPrompts.add(normalizePrompt(row.p));
-    }
+    let ctx: FollowupContext | null = null;
+    let automatedPrompts: Set<string> | null = null;
 
     let cursor = (() => {
       try {
@@ -152,11 +138,42 @@ export function emitRunFollowups(
         cursor?.id ?? "",
       ).toArray();
       if (rows.length === 0) break;
+      const first = rows[0]!;
+      const firstFinished =
+        (first.status === "completed" || first.status === "failed" || first.status === "cancelled") &&
+        first.ended_at !== null;
+      if (
+        (!firstFinished && now - first.started_at <= TERMINAL_AFTER_MS) ||
+        (firstFinished && rows.length === 1 && deletedAt === null && now - first.ended_at! <= TERMINAL_AFTER_MS)
+      ) {
+        break;
+      }
+      if (!ctx) {
+        ctx = { now, configEdits: readEdits(t), deletedAt };
+        // Backfill: the stored config's last update stands in for owner edits from before they were recorded. It can also
+        // be an internal write (repository setup, a default-model change), so live passes never use it.
+        const updatedAt = opts.source === "backfill"
+          ? sql.exec<{ updated_at: number }>(`SELECT updated_at FROM config WHERE id = 1`).toArray()[0]?.updated_at
+          : undefined;
+        if (typeof updatedAt === "number" && updatedAt > (cfg.createdAt ?? 0) && !ctx.configEdits.includes(updatedAt)) {
+          ctx.configEdits.push(updatedAt);
+        }
+        automatedPrompts = new Set<string>();
+        for (const row of sql.exec<{ p: string }>(`SELECT substr(prompt, 1, ${PROMPT_CHARS}) AS p FROM schedules`)) {
+          automatedPrompts.add(normalizePrompt(row.p));
+        }
+        for (const row of sql.exec<{ p: string }>(
+          `SELECT substr(prompt, 1, ${PROMPT_CHARS}) AS p FROM runs WHERE batched_into IS NULL
+             GROUP BY p HAVING COUNT(*) >= ${AUTOMATED_REPEATS} LIMIT 500`,
+        )) {
+          automatedPrompts.add(normalizePrompt(row.p));
+        }
+      }
       const complete = rows.length <= PAGE;
       const steered = new Set(
         sql.exec<{ id: string }>(
           `SELECT DISTINCT batched_into AS id FROM runs WHERE while_running = 'steer' AND batched_into IS NOT NULL AND started_at >= ?1`,
-          rows[0]!.started_at,
+          first.started_at,
         ).toArray().map((r) => r.id),
       );
       const runs: FollowupRun[] = rows.map((row) => ({
@@ -165,7 +182,7 @@ export function emitRunFollowups(
         prompt: row.prompt,
         startedAt: row.started_at,
         endedAt: row.ended_at,
-        automated: isAutomated(row, automatedPrompts),
+        automated: isAutomated(row, automatedPrompts!),
         steered: steered.has(row.id),
       }));
       const { results, consumed } = classifyRunFollowups(runs, ctx, complete);
@@ -201,7 +218,7 @@ export function emitRunFollowups(
 
 /** A schedule's prompt, an HTTP webhook delivery, or a prompt that recurs in this agent's runs. */
 function isAutomated(row: Row, automatedPrompts: Set<string>): boolean {
-  if (automatedPrompts.has(normalizePrompt(row.prompt))) return true;
+  if (automatedPrompts.size > 0 && automatedPrompts.has(normalizePrompt(row.prompt))) return true;
   if (row.origin_json) {
     try {
       const origin = JSON.parse(row.origin_json) as { channel?: { kind?: unknown } };
