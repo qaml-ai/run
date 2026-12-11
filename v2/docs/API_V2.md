@@ -480,7 +480,7 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
 - `PUT /v2/agents/:key` (`upsert`):
   ```json
   {
-    "model": "openrouter/meta/muse-ember",
+    "model": "azure/gpt-6-luna",
     "instructions": "Be concise.",
     "definition": "optional-slug",
     "tools": [{ "name": "lookupOrder", "description": "...", "parameters": { "type": "object", ... }, "url": "optional-webhook-url", "requiresApproval": false }],

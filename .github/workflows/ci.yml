@@ -80,7 +80,7 @@ jobs:
             [[ -z "$f" ]] && continue
             # Ingress serves these documents from console/dist (build:console copies them into ASSETS);
             # tests/config-docs.test.ts checks the deploy guides against v2/config/settings.json.
-            if [[ "$f" == docs/SKILL.md || "$f" == docs/llms-full.txt || "$f" == docs/operations/deploy-your-own-cloudflare.md || "$f" == docs/operations/self-host.md ]]; then
+            if [[ "$f" == docs/SKILL.md || "$f" == docs/llms.txt || "$f" == docs/llms-full.txt || "$f" == docs/operations/deploy-your-own-cloudflare.md || "$f" == docs/operations/self-host.md ]]; then
               echo "code=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -148,6 +148,7 @@ jobs:
         run: |
           npm run build:console
           cmp -s docs/SKILL.md console/dist/SKILL.md
+          cmp -s docs/llms.txt console/dist/llms.txt
           cmp -s docs/llms-full.txt console/dist/llms-full.txt
       - name: Typecheck and bundle v2 Workers and SDK
         working-directory: v2

@@ -1156,8 +1156,10 @@ export class ApiError extends Error {
   readonly unavailableReason?: string;
   /** With code `model_retired`: the model to move to (named only; never run in the retired model's place). */
   readonly replacement?: string;
+  /** With code `insufficient_credits` on a starter-credit account: the model covered by starter credit. */
+  readonly starterCreditModel?: string;
 
-  constructor(status: number, code: string, message: string, extra?: { retryAfterSeconds?: number; providerError?: string; unavailableReason?: string; replacement?: string; cause?: unknown }) {
+  constructor(status: number, code: string, message: string, extra?: { retryAfterSeconds?: number; providerError?: string; unavailableReason?: string; replacement?: string; starterCreditModel?: string; cause?: unknown }) {
     super(message, extra?.cause !== undefined ? { cause: extra.cause } : undefined);
     this.name = "ApiError";
     this.status = status;
@@ -1166,6 +1168,7 @@ export class ApiError extends Error {
     if (extra?.unavailableReason) this.unavailableReason = extra.unavailableReason;
     if (extra?.replacement) this.replacement = extra.replacement;
     if (extra?.providerError) this.providerError = extra.providerError;
+    if (extra?.starterCreditModel) this.starterCreditModel = extra.starterCreditModel;
   }
 }
 
@@ -1175,7 +1178,7 @@ export class ApiError extends Error {
  */
 export function extractApiError(
   err: unknown,
-): { status: number; code: string; message: string; retryAfterSeconds?: number; providerError?: string; unavailableReason?: string; replacement?: string } | null {
+): { status: number; code: string; message: string; retryAfterSeconds?: number; providerError?: string; unavailableReason?: string; replacement?: string; starterCreditModel?: string } | null {
   if (err instanceof ApiError) {
     return {
       status: err.status,
@@ -1185,10 +1188,11 @@ export function extractApiError(
       ...(err.unavailableReason ? { unavailableReason: err.unavailableReason } : {}),
       ...(err.replacement ? { replacement: err.replacement } : {}),
       ...(err.providerError ? { providerError: err.providerError } : {}),
+      ...(err.starterCreditModel ? { starterCreditModel: err.starterCreditModel } : {}),
     };
   }
   if (err && typeof err === "object") {
-    const record = err as { status?: unknown; code?: unknown; message?: unknown; retryAfterSeconds?: unknown; providerError?: unknown; unavailableReason?: unknown; replacement?: unknown };
+    const record = err as { status?: unknown; code?: unknown; message?: unknown; retryAfterSeconds?: unknown; providerError?: unknown; unavailableReason?: unknown; replacement?: unknown; starterCreditModel?: unknown };
     if (typeof record.status === "number" && typeof record.code === "string") {
       return {
         status: record.status,
@@ -1201,6 +1205,7 @@ export function extractApiError(
         ...(typeof record.unavailableReason === "string" ? { unavailableReason: record.unavailableReason } : {}),
         ...(typeof record.replacement === "string" ? { replacement: record.replacement } : {}),
         ...(typeof record.providerError === "string" ? { providerError: record.providerError } : {}),
+        ...(typeof record.starterCreditModel === "string" ? { starterCreditModel: record.starterCreditModel } : {}),
       };
     }
   }

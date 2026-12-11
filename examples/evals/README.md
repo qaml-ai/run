@@ -13,6 +13,8 @@ script from the repository root.
 
 Set `CAMELRUN_URL` to use another deployment. The default is `https://run.camelai.com`.
 
+> Note: this A/B comparison runs OpenRouter models, which require added balance or an OpenRouter BYOK key. New accounts' **$1 starter credit** on platform keys only covers `azure/gpt-6-luna`.
+
 The script uploads [the set](support-triage.set.json), pins the returned version in
 [the run request](ab-run.json), and polls the run until it reaches a terminal status. It prints the per-variant
 summary, comparison and spend. Each invocation starts a new run with 12 planned trials and a shared $1 budget

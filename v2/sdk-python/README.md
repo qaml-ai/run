@@ -25,7 +25,7 @@ client = CamelRun()  # reads CAMELRUN_API_KEY; or CamelRun(api_key="cr_live_..."
 # (spend_limit_usd -> spendLimitUsd); a dict in the API's own shape works too.
 agent = client.agents.upsert(
     "support",
-    model="openrouter/meta/muse-ember",
+    model="azure/gpt-6-luna",
     instructions="Be concise.",
     builtins=["web_fetch"],
     spend_limit_usd=5,
@@ -42,6 +42,9 @@ for event in stream:
         print(event["data"]["delta"], end="", flush=True)
 print()
 print(stream.result["status"])  # the settled RunRecord
+
+# New accounts get $1 in free starter credit covering `azure/gpt-6-luna` on platform keys
+# (and default to it when `model` is omitted); other models need added balance or BYOK.
 
 # Read the conversation back.
 for message in agent.history(limit=20):
@@ -71,7 +74,7 @@ from camelai_run import AsyncCamelRun
 
 async def main() -> None:
     async with AsyncCamelRun() as client:
-        agent = await client.agents.upsert("support", model="openrouter/meta/muse-ember")
+        agent = await client.agents.upsert("support", model="azure/gpt-6-luna")
         stream = agent.stream("Hello")
         async for event in stream:
             if event["type"] == "text_delta":

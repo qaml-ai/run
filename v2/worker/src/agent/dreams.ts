@@ -882,6 +882,7 @@ async function failDreamJob(t: Agent, row: DreamJobRow, err: unknown): Promise<v
   const errorInfo = {
     type: api?.code ?? "dream_failed",
     message: err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500),
+    ...(api?.starterCreditModel ? { starterCreditModel: api.starterCreditModel } : {}),
   };
   const overflow = parsePlanOverflow(row.plan_overflow_json, row.remaining === 1);
   const overflowCount = effectiveOverflowChunks(overflow);
@@ -1766,13 +1767,15 @@ export async function runAgentDreamNow(t: Agent): Promise<{
 
   const finalRow = readLocalDreamRow(t.ctx.storage.sql, job.id);
   if (!finalRow || finalRow.status === "failed") {
-    const errInfo = finalRow?.error_json ? (JSON.parse(finalRow.error_json) as { type?: string; message?: string }) : null;
+    const errInfo = finalRow?.error_json ? (JSON.parse(finalRow.error_json) as { type?: string; message?: string; starterCreditModel?: string }) : null;
     const code = errInfo?.type ?? "dream_failed";
     const msg = errInfo?.message ?? "Dream consolidation failed";
     if (code === "dream_empty") throw new ApiError(502, "dream_empty", msg);
     if (code === "dream_merge_conflict") throw new ApiError(409, "dream_merge_conflict", msg);
     if (code === "dream_model_window_unknown") throw new ApiError(502, "dream_model_window_unknown", msg);
-    if (code === "insufficient_credits") throw new ApiError(402, "insufficient_credits", msg);
+    if (code === "insufficient_credits") {
+      throw new ApiError(402, "insufficient_credits", msg, errInfo?.starterCreditModel ? { starterCreditModel: errInfo.starterCreditModel } : undefined);
+    }
     throw new ApiError(502, "dream_failed", msg);
   }
   if (finalRow.status === "cancelled") {

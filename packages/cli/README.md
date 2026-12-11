@@ -14,6 +14,8 @@ camelrun models
 camelrun keys create --name ci
 ```
 
+New accounts include **$1 in free starter credit** covering `azure/gpt-6-luna` on platform keys; `agents upsert` without `--model` defaults to `azure/gpt-6-luna` on starter-credit accounts (other models need added balance or BYOK).
+
 `agents upsert --config agent.json` takes the whole `PUT /v2/agents/:key` body (see the
 [API](https://github.com/qaml-ai/run/blob/main/v2/docs/API_V2.md)); flags override its fields.
 

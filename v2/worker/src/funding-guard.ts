@@ -28,6 +28,32 @@ export const SPEND_SPIKE_MIN_USD = 25;
 /** A cap change leaving less than this many days at the trailing rate needs confirmation. */
 export const CAP_CONFIRM_DAYS = 1;
 export const BLOCK_ALERT_INTERVAL_MS = 60 * 60_000;
+export const STARTER_CREDIT_BILLING_URL = "https://run.camelai.com/console/settings/billing";
+
+function formatStarterCreditUsd(remainingUsd: number): string {
+  const clamped = Math.max(0, remainingUsd);
+  return clamped > 0 && clamped < 0.01 ? `$${clamped.toFixed(4)}` : `$${clamped.toFixed(2)}`;
+}
+
+/**
+ * Shared 402 `insufficient_credits` message for every surface (native /v2, Anthropic & OpenAI compat, Hosted MCP,
+ * dreams, decisions, media, voice, admission queue) when an account still has free starter credit left.
+ */
+export function starterCreditRefusal(
+  remainingUsd?: number,
+  requestedModel?: string,
+  starterModel = "azure/gpt-6-luna",
+): string {
+  const amount = remainingUsd !== undefined && Number.isFinite(remainingUsd)
+    ? `Your ${formatStarterCreditUsd(remainingUsd)} free starter credit`
+    : "Your free starter credit";
+  const requested = requestedModel?.trim();
+  const lead = requested
+    ? `${amount} only covers model "${starterModel}" (requested "${requested}"). Pass model: "${starterModel}" to run for free now. `
+    : `${amount} only covers model "${starterModel}". `;
+  return `${lead}Starter credit covers ${starterModel} on our keys. To use other models free of model charges, ` +
+    `add your own provider key (BYOK); your starter credit still covers agent time and VM. Or add credits at ${STARTER_CREDIT_BILLING_URL} to use ${requested ? "this model" : "other models"} on our keys.`;
+}
 
 /** The configured first-party reserve tenants: explicit config, read the same way as `platformCreditReserve`. */
 export function isConfiguredFirstPartyTenant(env: Pick<Env, "BUILDER_CUTOVER_CREDIT_TENANT_ID" | "APP_RUNTIME_CREDIT_TENANT_IDS">, tenantId: string): boolean {

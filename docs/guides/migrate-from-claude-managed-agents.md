@@ -36,13 +36,18 @@ key.
 
 ## Models
 
+- **Free starter credit:** new accounts receive **$1 in starter credit** that on platform keys only covers
+  `azure/gpt-6-luna` (plus $5 infrastructure credit for BYOK). Starter-credit accounts must pass
+  `model: "azure/gpt-6-luna"` (not `claude-…`) until they add credits at
+  <https://run.camelai.com/console/settings/billing> or add their own Anthropic BYOK key (without added credits or a
+  BYOK key, `POST /anthropic/v1/sessions` returns `402 insufficient_credits`).
 - `claude-…` model ids go straight to Anthropic, with prompt caching: on your own Anthropic key when the account has
   one ([Models and keys](models-and-keys.md)), else on camelRun's Anthropic key, billed from your camelRun credit at
   Anthropic's prices (the exact id, dated or not, must be in the catalog there, else `model_price_unknown`). With no
   Anthropic key at all a `claude-…` id is refused (`anthropic_key_required`); name `openrouter/anthropic/…` to run the
   same Claude model through OpenRouter.
-- Any camelRun model id works too (`azure/gpt-6.1-terra`, `openrouter/…`): change the agent's `model` and its
-  sessions move to that provider.
+- Any camelRun model id works too (`azure/gpt-6-luna`, `azure/gpt-6.1-terra`, `openrouter/…`): change the agent's
+  `model` and its sessions move to that provider.
 - `effort` maps to camelRun's thinking level (`xhigh` and `max` map to `high`).
 
 ## What is supported

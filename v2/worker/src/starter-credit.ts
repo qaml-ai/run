@@ -1,4 +1,7 @@
+import { starterCreditRefusal } from "./funding-guard.ts";
 import { ApiError } from "./types.ts";
+
+export { starterCreditRefusal };
 
 export const SELF_SERVE_STARTER_CREDIT_USD = 1;
 export const STARTER_CREDIT_MODEL = "azure/gpt-6-luna";
@@ -8,7 +11,8 @@ export function isStarterCreditModel(rawModel: string | null | undefined): boole
 }
 
 export function requestsDefaultModel(model: string | null | undefined): boolean {
-  return model == null || model.trim() === "camelrun/default";
+  const trimmed = model?.trim();
+  return !trimmed || trimmed === "camelrun/default";
 }
 
 export interface PlatformBilling {
@@ -56,16 +60,10 @@ export function assertPlatformFunds(billing: PlatformBilling | null, model?: str
   const starter = billing?.starterCreditUsd ?? 0;
   const available = cash + (isStarterCreditModel(model) ? starter : 0);
   if (available > 0) return Math.min(available, monthlyRemaining);
-  throw new ApiError(402, "insufficient_credits", starter > 0
-    ? starterCreditRefusal()
-    : "Tenant balance is exhausted. Add credits or configure a BYOK provider key.");
-}
-
-/**
- * The refusal for a platform-billed model other than Luna while only starter credit is left. It names the free
- * path: on the tenant's own provider key (any provider) the starter credit still pays for agent time and VM.
- */
-export function starterCreditRefusal(): string {
-  return `Starter credit covers ${STARTER_CREDIT_MODEL} on our keys. To use other models free of model charges, ` +
-    "add your own provider key (BYOK); your starter credit still covers agent time and VM. Or add credits to use this model on our keys.";
+  if (starter > 0) {
+    throw new ApiError(402, "insufficient_credits", starterCreditRefusal(starter, model, STARTER_CREDIT_MODEL), {
+      starterCreditModel: STARTER_CREDIT_MODEL,
+    });
+  }
+  throw new ApiError(402, "insufficient_credits", "Tenant balance is exhausted. Add credits or configure a BYOK provider key.");
 }

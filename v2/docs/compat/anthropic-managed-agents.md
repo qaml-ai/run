@@ -23,7 +23,7 @@ const client = new Anthropic({
 const env = await client.beta.environments.create({ name: "quickstart", config: { type: "cloud" } });
 const agent = await client.beta.agents.create({
   name: "Helper",
-  model: "claude-sonnet-5-5", // unchanged: still Claude
+  model: "claude-sonnet-5-5", // needs added balance or BYOK; pass "azure/gpt-6-luna" on the $1 starter credit
   tools: [{ type: "agent_toolset_20260401" }],
 });
 const session = await client.beta.sessions.create({ agent: agent.id, environment_id: env.id });
@@ -51,10 +51,10 @@ for await (const ev of stream) {
 stream.controller.abort();
 ```
 
-**Optional: another model.** Change only the model field. Gemini, for example:
+**Try on the $1 starter credit (or pick another model).** New accounts get $1 in free starter credit that only covers `azure/gpt-6-luna` on platform keys — starter-credit accounts must pass `model: "azure/gpt-6-luna"` (not `claude-*`) until they add credits or a BYOK key:
 
 ```js
-const agent = await client.beta.agents.create({ name: "Helper", model: "gemini/gemini-4-neon", tools: [{ type: "agent_toolset_20260401" }] });
+const agent = await client.beta.agents.create({ name: "Helper", model: "azure/gpt-6-luna", tools: [{ type: "agent_toolset_20260401" }] });
 ```
 
 Any camelRun model id (one containing `/`: `gemini/…`, `openai/…`, `openrouter/…`, `azure/…`) passes through; the

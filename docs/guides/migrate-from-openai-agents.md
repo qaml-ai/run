@@ -16,7 +16,7 @@ const client = new OpenAI({
 });
 
 const agent = await client.beta.agents.create({
-  model: "gpt-5.5",
+  model: "gpt-5.5", // needs added balance or BYOK; pass "azure/gpt-6-luna" on the $1 starter credit
   instructions: "You help with orders.",
   tools: [{
     type: "function",
@@ -66,8 +66,10 @@ The following work as they do at OpenAI:
 
 **Models.**
 
+- **Free starter credit:** new accounts include **$1 in starter credit** covering only `azure/gpt-6-luna` on platform
+  keys; pass `model: "azure/gpt-6-luna"` (not `gpt-5.5`) until you add credits or a BYOK key.
 - An OpenAI model name runs on camelRun's OpenAI route: `gpt-5.5` becomes `openai/gpt-5.5`.
-- Any camelRun model id also works as `model`, for example `azure/gpt-6.1-terra` or `openrouter/…`.
+- Any camelRun model id also works as `model`, for example `azure/gpt-6-luna`, `azure/gpt-6.1-terra` or `openrouter/…`.
 - Runs are billed to your camelRun credit, or to your own provider key if you added one.
 - A model camelRun has no price for fails its turn with `model_price_unknown`.
 

@@ -23,6 +23,7 @@ import { assertSetupFunding } from "../../setup-funding.ts";
 import { MAX_PARKED_RESULT_BYTES } from "../../pi/custom-tool-parks.ts";
 import { CamelFsClient } from "../../camelfs.ts";
 import { modelImageInput } from "../../pi/models.ts";
+import { requestsDefaultModel } from "../../starter-credit.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
 import { mintTenantApiKey, openSecret, randomId, sealSecret, vaultKeys } from "../../crypto.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../../schedules.ts";
@@ -233,8 +234,9 @@ export async function v2<T = Json>(ctx: Ctx, method: string, path: string, body?
     parsed = null;
   }
   if (!res.ok) {
-    const err = (parsed as { error?: { code?: string; message?: string } } | null)?.error;
-    throw new OpenAICompatError(res.status, typeForStatus(res.status), err?.message ?? `camelRun returned ${res.status}`, err?.code ?? null);
+    const err = (parsed as { error?: { code?: string; message?: string; starterCreditModel?: string } } | null)?.error;
+    const extra = typeof err?.starterCreditModel === "string" ? { starter_credit_model: err.starterCreditModel } : undefined;
+    throw new OpenAICompatError(res.status, typeForStatus(res.status), err?.message ?? `camelRun returned ${res.status}`, err?.code ?? null, null, extra);
   }
   return parsed as T;
 }
@@ -748,13 +750,14 @@ function imageError(err: unknown, param: string): never {
  */
 async function readInputImages(ctx: Ctx, model: string, images: InputImage[], param: string): Promise<StoredImage[]> {
   if (images.length === 0) return [];
+  const effectiveModel = requestsDefaultModel(model) ? (await ctx.tenant.getMe()).defaultModel : model;
   const providers = await ctx.tenant.listProviders().catch(() => []);
   const declared = Object.fromEntries(providers.map((p) => [p.provider, p.models]));
-  const accepts = modelImageInput(model, ctx.env, declared);
+  const accepts = modelImageInput(effectiveModel, ctx.env, declared);
   if (accepts === null) {
-    throw invalid(`The session's model (${model}) is not in camelRun's catalog, so whether it takes images is unknown; declare it in your provider's \`models\` with its \`input\`.`, param);
+    throw invalid(`The session's model (${effectiveModel}) is not in camelRun's catalog, so whether it takes images is unknown; declare it in your provider's \`models\` with its \`input\`.`, param);
   }
-  if (!accepts) throw invalid(`The session's model (${model}) does not accept image input; send text, or use a model that takes images.`, param);
+  if (!accepts) throw invalid(`The session's model (${effectiveModel}) does not accept image input; send text, or use a model that takes images.`, param);
   const out: StoredImage[] = [];
   for (const [i, img] of images.entries()) {
     const where = `${param} image ${i}`;

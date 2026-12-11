@@ -1,7 +1,7 @@
 {
   // The edge Worker (console, /ops, OAuth, /mcp and the compat APIs) for a deployment in your own Cloudflare account.
   // Copy it to wrangler.<yours>.jsonc. Needs ../../console/dist (npm run build:console at the repo root), which also
-  // holds the docs it serves (/SKILL.md, /llms-full.txt).
+  // holds the docs it serves (/SKILL.md, /llms.txt, /llms-full.txt).
   "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "camelrun-v2-ingress",
   "main": "worker.ts",

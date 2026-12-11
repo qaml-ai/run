@@ -33,7 +33,7 @@ const client = new Anthropic({
 
 const agent = await client.beta.agents.create({
   name: "researcher",
-  model: "gemini/gemini-4-neon", // or claude-…, openai/…, openrouter/…, your own endpoint
+  model: "azure/gpt-6-luna", // covered by the $1 starter credit; or claude-…, openai/…, gemini/…, openrouter/… with added balance or BYOK
 });
 ```
 
@@ -71,6 +71,8 @@ Moving from somewhere else? Import from the [OpenAI Agents API](docs/guides/migr
 ## Get started
 
 Create an account and an API key at [run.camelai.com/console](https://run.camelai.com/console), then:
+
+> New accounts receive **$1 in free starter credit** (which on platform keys covers `azure/gpt-6-luna`; other models, including `claude-*` and `gpt-*`, need added balance or your own provider key via BYOK) and **$5 in infrastructure credit** for BYOK runs. Starter-credit accounts default to `azure/gpt-6-luna` when `model` is omitted.
 
 ```sh
 BASE=https://run.camelai.com/v2/agents/hello; AUTH="Authorization: Bearer $CAMELRUN_API_KEY"

@@ -777,7 +777,7 @@ export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrep
   if (auth.kind === "agent" && auth.agentId === params.idOrKey) {
     const row = resolveAgentSync(t, profile, auth.agentId);
     agentId = auth.agentId;
-    model = row?.model ?? params.defaultModel;
+    model = row?.model ?? "camelrun/default";
     keyScope = row?.keyScope ?? null;
   } else {
     const row = resolveAgentSync(t, profile, params.idOrKey);

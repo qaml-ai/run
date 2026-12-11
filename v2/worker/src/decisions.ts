@@ -1196,12 +1196,12 @@ export async function runDecisionClassifier(
   // The caller's model and every fallback it listed are checked up front: a retired one is refused with
   // model_retired before any call, rather than tried, failed and skipped over to the next.
   for (const m of [req.model, ...fallbacks]) {
-    if (typeof m === "string" && !requestsDefaultModel(m)) assertModelNotRetired(resolveDecisionModel(env, m), env);
+    if (typeof m === "string" && (!m.trim() || !requestsDefaultModel(m))) assertModelNotRetired(resolveDecisionModel(env, m), env);
   }
   const failed: NonNullable<DecisionServedBy["fallbackFrom"]> = [];
   for (let attempt = 0; ; attempt++) {
     const raw = attempt === 0 ? req.model : fallbacks[attempt - 1];
-    const wantsDefault = raw === undefined || (typeof raw === "string" && requestsDefaultModel(raw));
+    const wantsDefault = raw === undefined || (typeof raw === "string" && raw.trim() !== "" && requestsDefaultModel(raw));
     const profile = wantsDefault ? await getTenantStub(env, tenantId).getProfile() : undefined;
     const starterOnly = profile && profile.balanceUsd <= 0 && profile.starterCreditUsd > 0 && !isInternalBilling(profile, !!platformCreditReserve(env, tenantId));
     let model = resolveDecisionModel(env, raw);

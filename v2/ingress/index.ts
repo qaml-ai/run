@@ -90,7 +90,7 @@ function legacyRetired(): Response {
   );
 }
 
-// V2-L8: the repository documents docs/SKILL.md and docs/llms-full.txt. `npm run build:console` copies them into
+// V2-L8: the repository documents docs/SKILL.md, docs/llms.txt and docs/llms-full.txt. `npm run build:console` copies them into
 // console/dist (console/vite.config.ts), so they ship as static assets instead of text modules in this bundle.
 async function onboardingDocument(request: Request, env: Env, pathname: string): Promise<Response> {
   const skill = pathname === "/SKILL.md";
@@ -247,8 +247,7 @@ export default {
       if (request.method === "GET" || request.method === "HEAD") {
         if (pathname === "/") return Response.redirect(DEFAULT_ROOT_REDIRECT, 302);
         if (pathname === "/docs" || pathname.startsWith("/docs/")) return Response.redirect(docsUrl, 302);
-        if (pathname === "/llms.txt") return Response.redirect("https://camelai.com/docs/llms.txt", 302);
-        if (pathname === "/SKILL.md" || pathname === "/llms-full.txt") return onboardingDocument(request, env, pathname);
+        if (pathname === "/SKILL.md" || pathname === "/llms.txt" || pathname === "/llms-full.txt") return onboardingDocument(request, env, pathname);
         if (pathname === "/robots.txt") return new Response("User-agent: *\nAllow: /\n", { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
         if (pathname === "/health" || pathname === "/healthz") {
           return env.V2.fetch(withoutInternalHeaders(new Request(new URL("/v2/health", request.url), request)));

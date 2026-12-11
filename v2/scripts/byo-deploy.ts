@@ -724,7 +724,7 @@ function newestMtimeMs(path: string): number {
 
 export function isConsoleDistStale(repoRoot: string): { stale: boolean; reason: string } {
   const distDir = join(repoRoot, "console/dist");
-  const requiredOutputs = ["index.html", "SKILL.md", "llms-full.txt"].map((f) => join(distDir, f));
+  const requiredOutputs = ["index.html", "SKILL.md", "llms.txt", "llms-full.txt"].map((f) => join(distDir, f));
   for (const file of requiredOutputs) {
     if (!existsSync(file)) return { stale: true, reason: `missing ${relative(repoRoot, file)}` };
   }
@@ -733,6 +733,7 @@ export function isConsoleDistStale(repoRoot: string): { stale: boolean; reason: 
     join(repoRoot, "console/web"),
     join(repoRoot, "console/vite.config.ts"),
     join(repoRoot, "docs/SKILL.md"),
+    join(repoRoot, "docs/llms.txt"),
     join(repoRoot, "docs/llms-full.txt"),
   ];
   const newestSource = Math.max(...sources.map((s) => newestMtimeMs(s)));

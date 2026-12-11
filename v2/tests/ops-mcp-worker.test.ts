@@ -28,7 +28,7 @@ test("ops MCP runs in workerd behind the ingress over the OPS_MCP service bindin
   // The point of the split: the ingress bundle carries no MCP SDK, zod, ajv, MCP handlers or bundled documents.
   const inputs = Object.keys((JSON.parse(readFileSync(metafile, "utf8")) as { inputs: Record<string, unknown> }).inputs);
   const heavy = inputs.filter((path) =>
-    /node_modules\/(zod|ajv|ajv-formats|@modelcontextprotocol)\//.test(path) || /(^|\/)ops-mcp\//.test(path) || /docs\/(SKILL\.md|llms-full\.txt)$/.test(path));
+    /node_modules\/(zod|ajv|ajv-formats|@modelcontextprotocol)\//.test(path) || /(^|\/)ops-mcp\//.test(path) || /docs\/(SKILL\.md|llms\.txt|llms-full\.txt)$/.test(path));
   assert.deepEqual(heavy, [], "camelrun-v2-ingress must reach these only through OPS_MCP or ASSETS");
 
   const ingressConfig = parseJsonc(readFileSync(join(ROOT, "ingress/wrangler.jsonc"), "utf8")) as {

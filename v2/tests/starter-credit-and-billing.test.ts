@@ -13,6 +13,7 @@ import {
 } from "@earendil-works/pi-codemode";
 import { ApiError, type Env } from "../worker/src/types.ts";
 import { assertPlatformFunds, isStarterCreditModel, STARTER_CREDIT_MODEL } from "../worker/src/starter-credit.ts";
+import { MCP_ACCEPT, readMcpResponse } from "./helpers/mcp-client.ts";
 
 // Run the production TenantDO schema, transactions and admission paths on SQLite without a listener.
 const hooks = registerHooks({
@@ -1740,4 +1741,280 @@ test("built-in platform default is azure/gpt-6-luna so default runs use starter 
   }), env, ctx as unknown as ExecutionContext);
   assert.equal(upsertExplicit.status, 201);
   assert.equal((await upsertExplicit.json() as { model: string }).model, "azure/gpt-6.1-terra");
+});
+
+test("starter-credit accounts resolve omitted models and camelrun/default to azure/gpt-6-luna across native, MCP and compat while funded accounts keep DEFAULT_MODEL", async t => {
+  const makeAccount = async (cash: number) => {
+    const { ctx, drain } = objectState(t);
+    const env = {
+      DEFAULT_MODEL: "azure/gpt-6.1-terra",
+      AZURE_OPENAI_LUNA_ENDPOINT: "https://luna.example.test",
+      AZURE_OPENAI_LUNA_API_KEY: "test-luna",
+      AZURE_OPENAI_SOL_ENDPOINT: "https://terra.example.test",
+      AZURE_OPENAI_SOL_API_KEY: "test-terra",
+      ANTHROPIC_API_KEY: "test-anthropic",
+      OPENAI_API_KEY: "test-openai",
+      ALLOW_DEV_VAULT_SECRET: "1",
+      TENANT_DO: { idFromName: (name: string) => name, get: () => tenant },
+    } as unknown as Env;
+    const tenant = new TenantDO(ctx, env);
+    await tenant.initTenant({
+      tenantId: "test", name: "fixture", initialCreditsUsd: cash, initialStarterCreditUsd: 1,
+      initialInfraCreditUsd: 5, monthlyCapUsd: 0, keyId: "test", keyPrefix: "test", keyHash: "fixture-hash",
+    });
+    await tenant.configureAbuseIdentity({ kind: "self_serve", email: "user@example.test", verified: true, provider: "github" });
+    const agents = bindTestAgents(t, env);
+    const key = await mintTenantApiKey("test");
+    await tenant.createApiKey({ id: key.id, name: "owner", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+    const flush = async () => {
+      for (let i = 0; i < 4; i++) {
+        await drain();
+        for (const s of agents.states.values()) await s.drain();
+      }
+    };
+    return { ctx, flush, env, key };
+  };
+
+  const modelsSeen: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input, init);
+    const host = new URL(req.url).hostname;
+    assert.ok(host === "luna.example.test" || host === "terra.example.test", `unexpected host: ${host}`);
+    const body = JSON.parse(await req.text()) as { model: string };
+    modelsSeen.push(body.model);
+    return azureText(`ok from ${body.model}`, 100, 20);
+  });
+
+  // 1. Starter-only account ($0 cash, $1 starter credit) with DEFAULT_MODEL="azure/gpt-6.1-terra"
+  {
+    const starter = await makeAccount(0);
+    const headers = { authorization: `Bearer ${starter.key.token}`, "content-type": "application/json" };
+    const call = (path: string, method: string, body?: unknown, extraHeaders?: Record<string, string>) =>
+      app.fetch(new Request(`https://test${path}`, {
+        method,
+        headers: { ...headers, ...extraHeaders },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      }), starter.env, starter.ctx as unknown as ExecutionContext);
+
+    // PUT /v2/agents/:key (omitted, "", and "camelrun/default") + POST /v2/agents/:key/runs
+    for (const [slug, body] of [
+      ["omitted", { instructions: "Help." }],
+      ["empty", { model: "", instructions: "Help." }],
+      ["alias", { model: "camelrun/default", instructions: "Help." }],
+    ] as const) {
+      const put = await call(`/v2/agents/${slug}`, "PUT", body);
+      assert.equal(put.status, 201, await put.clone().text());
+      const created = await put.json() as { model: string; effectiveModel: string };
+      assert.equal(created.model, "camelrun/default");
+      assert.equal(created.effectiveModel, STARTER_CREDIT_MODEL);
+      const run = await call(`/v2/agents/${slug}/runs`, "POST", { prompt: "hi", wait: true });
+      assert.equal(run.status, 200, await run.clone().text());
+      assert.equal((await run.json() as { status: string }).status, "completed");
+    }
+
+    // POST /v2/runs (omitted, "", and "camelrun/default")
+    for (const body of [{ input: "hi" }, { model: "", input: "hi" }, { model: "camelrun/default", input: "hi" }]) {
+      const res = await call("/v2/runs", "POST", body);
+      assert.equal(res.status, 200, await res.clone().text());
+    }
+
+    // Hosted MCP start_agent (omitted model)
+    const mcpRes = await call("/v2/mcp", "POST", {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "start_agent", arguments: { key: "mcp-starter", message: "hello" } },
+    }, { accept: MCP_ACCEPT });
+    assert.equal(mcpRes.status, 200, await mcpRes.clone().text());
+    const mcpParsed = await readMcpResponse(mcpRes);
+    assert.equal(mcpParsed.resultMsg?.result?.isError, undefined, JSON.stringify(mcpParsed));
+
+    // Anthropic compat: environment + agent(model: "camelrun/default") + session + event
+    const cmaHeaders = {
+      "x-api-key": starter.key.token,
+      "anthropic-beta": "managed-agents-2026-04-01",
+      "content-type": "application/json",
+    };
+    const envRes = await app.fetch(new Request("https://test/anthropic/v1/environments", {
+      method: "POST", headers: cmaHeaders, body: JSON.stringify({ name: "cma-env", config: { type: "cloud" } }),
+    }), starter.env, starter.ctx as unknown as ExecutionContext);
+    assert.equal(envRes.status, 200, await envRes.clone().text());
+    const envDoc = await envRes.json() as { id: string };
+
+    const cmaAgentRes = await app.fetch(new Request("https://test/anthropic/v1/agents", {
+      method: "POST", headers: cmaHeaders, body: JSON.stringify({ name: "cma-default", model: "camelrun/default", system: "Help." }),
+    }), starter.env, starter.ctx as unknown as ExecutionContext);
+    assert.equal(cmaAgentRes.status, 200, await cmaAgentRes.clone().text());
+    const cmaAgent = await cmaAgentRes.json() as { id: string };
+
+    const cmaSessionRes = await app.fetch(new Request("https://test/anthropic/v1/sessions", {
+      method: "POST", headers: cmaHeaders, body: JSON.stringify({ agent: cmaAgent.id, environment_id: envDoc.id }),
+    }), starter.env, starter.ctx as unknown as ExecutionContext);
+    assert.equal(cmaSessionRes.status, 200, await cmaSessionRes.clone().text());
+    const cmaSession = await cmaSessionRes.json() as { id: string };
+
+    const cmaSendRes = await app.fetch(new Request(`https://test/anthropic/v1/sessions/${cmaSession.id}/events`, {
+      method: "POST", headers: cmaHeaders, body: JSON.stringify({ events: [{ type: "user.message", content: [{ type: "text", text: "hi" }] }] }),
+    }), starter.env, starter.ctx as unknown as ExecutionContext);
+    assert.equal(cmaSendRes.status, 200, await cmaSendRes.clone().text());
+
+    // OpenAI compat: session with inline agent(model: "camelrun/default")
+    const oaiRes = await call("/openai/v1/agents/sessions", "POST", {
+      agent: { model: "camelrun/default", instructions: "Help." },
+      environment: { type: "none" },
+      input: "hi",
+    });
+    assert.equal(oaiRes.status, 200, await oaiRes.clone().text());
+
+    // OpenAI readInputImages resolves camelrun/default through tenant default (not unknown DEFAULT_MODEL)
+    starter.env.DEFAULT_MODEL = "custom/unknown-no-catalog";
+    const oaiImgRes = await call("/openai/v1/agents/sessions", "POST", {
+      agent: { model: "camelrun/default", instructions: "Help." },
+      environment: { type: "none" },
+      input: [{ type: "message", role: "user", content: [{ type: "input_image", image_url: "data:image/png;base64,AAAA" }] }],
+    });
+    assert.equal(oaiImgRes.status, 400);
+    const oaiImgErr = await oaiImgRes.json() as { error: { message: string } };
+    assert.doesNotMatch(oaiImgErr.error.message, /not in camelRun's catalog/);
+    assert.match(oaiImgErr.error.message, /truncated|PNG|valid image/i);
+    starter.env.DEFAULT_MODEL = "azure/gpt-6.1-terra";
+
+    await starter.flush();
+    // 3 keyed runs + 3 stateless runs + 1 MCP start_agent + 1 CMA turn + 1 OpenAI turn = 9 calls, ALL gpt-6-luna.
+    assert.equal(modelsSeen.length, 9, modelsSeen.join(", "));
+    assert.ok(modelsSeen.every((m) => m === "gpt-6-luna"), modelsSeen.join(", "));
+  }
+
+  // 2. Funded account ($5 cash) under the same DEFAULT_MODEL="azure/gpt-6.1-terra" keeps DEFAULT_MODEL unchanged.
+  {
+    modelsSeen.length = 0;
+    const funded = await makeAccount(5);
+    const headers = { authorization: `Bearer ${funded.key.token}`, "content-type": "application/json" };
+    const call = (path: string, method = "GET", body?: unknown) =>
+      app.fetch(new Request(`https://test${path}`, {
+        method,
+        headers,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      }), funded.env, funded.ctx as unknown as ExecutionContext);
+
+    const me = await (await call("/v2/me")).json() as { defaultModel: string };
+    assert.equal(me.defaultModel, "azure/gpt-6.1-terra");
+
+    const put = await call("/v2/agents/funded-default", "PUT", { instructions: "Help." });
+    assert.equal(put.status, 201);
+    assert.equal((await put.json() as { effectiveModel: string }).effectiveModel, "azure/gpt-6.1-terra");
+
+    const stateless = await call("/v2/runs", "POST", { input: "hi" });
+    assert.equal(stateless.status, 200, await stateless.clone().text());
+    await funded.flush();
+    assert.deepEqual(modelsSeen, ["gpt-6.1-terra"]);
+  }
+});
+
+test("starter-credit 402 insufficient_credits message names remaining credit and azure/gpt-6-luna across native, compat and MCP", async t => {
+  const { ctx } = objectState(t);
+  const env = {
+    DEFAULT_MODEL: "azure/gpt-6.1-terra",
+    AZURE_OPENAI_LUNA_ENDPOINT: "https://luna.example.test",
+    AZURE_OPENAI_LUNA_API_KEY: "test-luna",
+    ANTHROPIC_API_KEY: "test-anthropic",
+    OPENAI_API_KEY: "test-openai",
+    ALLOW_DEV_VAULT_SECRET: "1",
+    TENANT_DO: { idFromName: (name: string) => name, get: () => tenant },
+  } as unknown as Env;
+  const tenant = new TenantDO(ctx, env);
+  await tenant.initTenant({
+    tenantId: "test", name: "fixture", initialCreditsUsd: 0, initialStarterCreditUsd: 0.97,
+    initialInfraCreditUsd: 5, monthlyCapUsd: 0, keyId: "test", keyPrefix: "test", keyHash: "fixture-hash",
+  });
+  await tenant.configureAbuseIdentity({ kind: "self_serve", email: "user@example.test", verified: true, provider: "github" });
+  bindTestAgents(t, env);
+  const key = await mintTenantApiKey("test");
+  await tenant.createApiKey({ id: key.id, name: "owner", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+  const headers = { authorization: `Bearer ${key.token}`, "content-type": "application/json" };
+  const call = (path: string, body: unknown, extraHeaders?: Record<string, string>) =>
+    app.fetch(new Request(`https://test${path}`, {
+      method: "POST",
+      headers: { ...headers, ...extraHeaders },
+      body: JSON.stringify(body),
+    }), env, ctx as unknown as ExecutionContext);
+
+  // Native POST /v2/runs
+  const stateless = await call("/v2/runs", { model: "anthropic/claude-sonnet-5-5", input: "hi" });
+  assert.equal(stateless.status, 402);
+  const statelessErr = (await stateless.json() as { error: { code: string; message: string; starterCreditModel?: string } }).error;
+  assert.equal(statelessErr.code, "insufficient_credits");
+  assert.equal(statelessErr.starterCreditModel, "azure/gpt-6-luna");
+  assert.ok(statelessErr.message.includes('Your $0.97 free starter credit only covers model "azure/gpt-6-luna" (requested "anthropic/claude-sonnet-5-5")'), statelessErr.message);
+  assert.ok(statelessErr.message.includes('Pass model: "azure/gpt-6-luna" to run for free now.'), statelessErr.message);
+  assert.ok(statelessErr.message.includes("https://run.camelai.com/console/settings/billing"), statelessErr.message);
+
+  // Native PUT /v2/agents/:key + POST /v2/agents/:key/runs
+  const putPaid = await app.fetch(new Request("https://test/v2/agents/terra-agent", {
+    method: "PUT", headers, body: JSON.stringify({ model: "azure/gpt-6.1-terra", instructions: "Help." }),
+  }), env, ctx as unknown as ExecutionContext);
+  assert.equal(putPaid.status, 201);
+  const agentRun = await call("/v2/agents/terra-agent/runs", { prompt: "hi", wait: true });
+  assert.equal(agentRun.status, 402);
+  const agentErr = (await agentRun.json() as { error: { code: string; message: string; starterCreditModel?: string } }).error;
+  assert.equal(agentErr.code, "insufficient_credits");
+  assert.equal(agentErr.starterCreditModel, "azure/gpt-6-luna");
+  assert.ok(agentErr.message.includes('Your $0.97 free starter credit only covers model "azure/gpt-6-luna" (requested "azure/gpt-6.1-terra")'), agentErr.message);
+
+  // Anthropic compat: POST /v1/agents succeeds (allows BYOK setup); POST /v1/sessions returns actionable 402
+  const cmaHeaders = {
+    "x-api-key": key.token,
+    "anthropic-beta": "managed-agents-2026-04-01",
+    "content-type": "application/json",
+  };
+  const envRes = await app.fetch(new Request("https://test/anthropic/v1/environments", {
+    method: "POST", headers: cmaHeaders, body: JSON.stringify({ name: "cma-env", config: { type: "cloud" } }),
+  }), env, ctx as unknown as ExecutionContext);
+  assert.equal(envRes.status, 200);
+  const envDoc = await envRes.json() as { id: string };
+
+  const cmaAgentRes = await app.fetch(new Request("https://test/anthropic/v1/agents", {
+    method: "POST", headers: cmaHeaders, body: JSON.stringify({ name: "claude", model: "claude-sonnet-5-5" }),
+  }), env, ctx as unknown as ExecutionContext);
+  assert.equal(cmaAgentRes.status, 200);
+  const cmaAgent = await cmaAgentRes.json() as { id: string };
+
+  const cmaSession = await app.fetch(new Request("https://test/anthropic/v1/sessions", {
+    method: "POST", headers: cmaHeaders, body: JSON.stringify({ agent: cmaAgent.id, environment_id: envDoc.id }),
+  }), env, ctx as unknown as ExecutionContext);
+  assert.equal(cmaSession.status, 402);
+  const cmaErrBody = await cmaSession.json() as { type: string; error: { type: string; message: string; starter_credit_model?: string } };
+  assert.equal(cmaErrBody.type, "error");
+  assert.equal(cmaErrBody.error.type, "billing_error");
+  assert.equal(cmaErrBody.error.starter_credit_model, "azure/gpt-6-luna");
+  assert.ok(cmaErrBody.error.message.startsWith("insufficient_credits: Your $0.97 free starter credit only covers model \"azure/gpt-6-luna\" (requested \"anthropic/claude-sonnet-5-5\")"), cmaErrBody.error.message);
+  assert.ok(cmaErrBody.error.message.includes('Pass model: "azure/gpt-6-luna" to run for free now.'), cmaErrBody.error.message);
+  assert.ok(cmaErrBody.error.message.includes("https://run.camelai.com/console/settings/billing"), cmaErrBody.error.message);
+
+  // OpenAI compat: POST /v1/agents/sessions returns actionable 402
+  const oaiSession = await call("/openai/v1/agents/sessions", {
+    agent: { model: "gpt-5.5", instructions: "Help." },
+    environment: { type: "none" },
+  });
+  assert.equal(oaiSession.status, 402);
+  const oaiErrBody = await oaiSession.json() as { error: { code: string; message: string; starter_credit_model?: string } };
+  assert.equal(oaiErrBody.error.code, "insufficient_credits");
+  assert.equal(oaiErrBody.error.starter_credit_model, "azure/gpt-6-luna");
+  assert.ok(oaiErrBody.error.message.includes('Your $0.97 free starter credit only covers model "azure/gpt-6-luna" (requested "openai/gpt-5.5")'), oaiErrBody.error.message);
+  assert.ok(oaiErrBody.error.message.includes("https://run.camelai.com/console/settings/billing"), oaiErrBody.error.message);
+
+  // Hosted MCP start_agent with paid model
+  const mcpRes = await call("/v2/mcp", {
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "start_agent", arguments: { key: "mcp-paid", model: "azure/gpt-6.1-terra", message: "hi" } },
+  }, { accept: MCP_ACCEPT });
+  assert.equal(mcpRes.status, 200);
+  const mcpParsed = await readMcpResponse(mcpRes);
+  const mcpErrText = String(mcpParsed.resultMsg?.result?.content?.[0]?.text ?? "");
+  assert.equal(mcpParsed.resultMsg?.result?.isError, true, JSON.stringify(mcpParsed));
+  assert.match(mcpErrText, /^402 \(insufficient_credits\): Your \$0\.97 free starter credit/);
+  assert.ok(mcpErrText.includes('requested "azure/gpt-6.1-terra"'), mcpErrText);
+  assert.ok(mcpErrText.includes("Nothing was started"), mcpErrText);
 });
