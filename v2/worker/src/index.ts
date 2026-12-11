@@ -2695,6 +2695,10 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
       throw new ApiError(503, "v1_migration_unavailable", "Account setup is temporarily unavailable. Please retry sign-up shortly.");
     }
   }
+  const requireVerifiedEmail = c.env.REQUIRE_NEW_PASSWORD_EMAIL_VERIFICATION === "on";
+  if (requireVerifiedEmail && !emailConfigured(c.env)) {
+    throw new ApiError(503, "email_verification_unavailable", "Email signup is temporarily unavailable. Try again later or sign up with Google or GitHub.");
+  }
   if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `email:${email}`);
   const { hash, salt } = await hashPassword(password);
   const tenantId = await claimSignupTenant(c.env, { kind: "password", email }, randomId("tnt", 8));
@@ -2708,7 +2712,10 @@ async function passwordSignup(c: Context<{ Bindings: Env }>, stage: { claimed: b
   const enabled = teamsEnabled(c.env);
   if (enabled) await teamRpc(() => getTenantStub(c.env, tenantId).initPersonalTeam({ tenantId, name: name || email, ...signupCredits }));
   const consoleKey = enabled ? null : await ensureTenantConsoleKey(c.env, tenantId, name || email, null, signupCredits);
-  await getTenantStub(c.env, tenantId).configureAbuseIdentity({ kind: "self_serve", email, verified: false, provider: "password" });
+  await getTenantStub(c.env, tenantId).configureAbuseIdentity({
+    kind: "self_serve", email, verified: false, provider: "password",
+    ...(requireVerifiedEmail ? { requireVerifiedEmail: true } : {}),
+  });
   const accountInput: ConsoleAccountInput = {
     tenantId,
     identityKeys: [`email:${email}`],

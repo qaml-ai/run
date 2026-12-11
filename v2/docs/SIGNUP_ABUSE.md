@@ -24,6 +24,14 @@ Existing GitHub accounts matched by immutable provider ID can sign in when `/use
 
 ## Account email
 
+When `REQUIRE_NEW_PASSWORD_EMAIL_VERIFICATION=on`, newly created standalone password-signup tenants cannot start
+work or consume their starter allowance until they prove mailbox ownership. Users can still sign in and request
+another verification email. Accounts created before the rollout, OAuth signups, and existing invite verification
+rules are unchanged. Leave the flag off until account email delivery is verified; turning it off also removes
+the new work gate from accounts that were created during the rollout. The starter allowance is reserved at signup;
+it is not spendable before verification while this flag is on.
+
+
 Password accounts verify their address and reset a forgotten password by email, through the product sender (the `EMAIL` binding, `v2/worker/src/email/`). The design is `docs/design/account-email.md`.
 
 - Signup answers first; the verification email is issued and sent afterwards (`waitUntil`, up to 3 attempts while the failure is retryable; `E_RECIPIENT_SUPPRESSED` and other permanent failures are not retried). A sender outage or bounce never blocks signup or sign-in. The console shows a quiet prompt with "send again"; nothing is gated on it except password-to-OAuth linking and, with Teams, accepting a team invite.

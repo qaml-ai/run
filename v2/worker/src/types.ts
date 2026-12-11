@@ -32,6 +32,7 @@ export interface Env {
   SIGNUP_GUARD_DO?: DurableObjectNamespace<SignupGuardDO>;
   TEAMS_ENABLED?: string;
   SIGNUP_MODE?: "open" | "oauth_only" | "invite";
+  REQUIRE_NEW_PASSWORD_EMAIL_VERIFICATION?: "on" | "off";
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET?: string;
   /** Freebuff's ingest key for signup conversions (freebuff-conversions.ts). Unset: nothing is reported. */
