@@ -1,6 +1,7 @@
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { navigate } from "../web/lib/router";
+import { reloadOnChunkError } from "../web/lib/utils";
 import { App } from "../web/main";
 
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
@@ -67,11 +68,32 @@ it("titles the active detail page once its name loads and clears it on navigatio
   render(<App />);
   await waitFor(() => expect(document.title).toBe("Agents · camelRun"));
   await act(async () => agent.resolve(Response.json({ id: "agt_1", key: "support", model: "test", repoId: null })));
-  expect(document.title).toBe("Files · support · Agents · camelRun");
+  await waitFor(() => expect(document.title).toBe("Files · support · Agents · camelRun"));
   act(() => navigate("repos/repo_1/history"));
   expect(document.title).toBe("Repositories · camelRun");
   await act(async () => repo.resolve(Response.json({ repoId: "repo_1", name: "Support files", defaultRef: "refs/heads/main" })));
-  expect(document.title).toBe("History · Support files · Repositories · camelRun");
+  await waitFor(() => expect(document.title).toBe("History · Support files · Repositories · camelRun"));
   act(() => navigate("repos"));
   expect(document.title).toBe("Repositories · camelRun");
+});
+
+it("reloads once on a chunk preload error, then lets the error boundary catch a repeat", () => {
+  sessionStorage.clear();
+  const target = new EventTarget();
+  const reload = vi.fn();
+  const stop = reloadOnChunkError({ target, reload });
+  try {
+    const first = new Event("vite:preloadError", { cancelable: true });
+    target.dispatchEvent(first);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(first.defaultPrevented).toBe(true);
+
+    const second = new Event("vite:preloadError", { cancelable: true });
+    target.dispatchEvent(second);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(second.defaultPrevented).toBe(false);
+  } finally {
+    stop();
+    sessionStorage.clear();
+  }
 });

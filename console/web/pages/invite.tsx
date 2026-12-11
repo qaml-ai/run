@@ -8,7 +8,7 @@ import { PixelButton } from "@/components/ui/pixel-button";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AuthLayout } from "@/components/auth-layout";
-import { GoogleMark } from "@/components/brand";
+import { GoogleMark } from "@/components/ui/logo";
 import { ErrorAlert } from "@/components/common";
 import { api, useApi } from "@/lib/api";
 import {

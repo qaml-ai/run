@@ -1,7 +1,6 @@
 import type { ComponentProps, ReactNode } from "react";
-import { PIXEL_STYLE } from "@/components/brand";
 import type { StatusDisplay, StatusTone } from "@/lib/status";
-import { cn } from "@/lib/utils";
+import { cn, PIXEL_STYLE } from "@/lib/utils";
 
 const tones: Record<StatusTone, { badge: string; pixel?: string }> = {
   // Signal blue means live and nothing else: a pulsing pixel on the info tint. The words stay ink.

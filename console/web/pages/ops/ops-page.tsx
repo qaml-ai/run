@@ -1,24 +1,24 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Component, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
 import type { AdminGrowth } from "../../../../shared/ops-types";
-import { PIXEL_STYLE } from "@/components/brand";
 import { Button } from "@/components/ui/button";
 import { FullLogo } from "@/components/ui/logo";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { clock, count, plural, RANGES, readView, useOps, useOpsActivity, viewSearch, type OpsRange, type OpsTab } from "@/lib/ops";
-import { cn } from "@/lib/utils";
-import { AdminAnalytics } from "../admin-analytics";
-import { AccountDialog } from "./account-dialog";
-import { CustomersTab } from "./customers-tab";
+import { cn, lazyNamed, PIXEL_STYLE } from "@/lib/utils";
 import { GrowthTab } from "./growth-tab";
-import { HealthTab } from "./health-tab";
-import { McpTab } from "./mcp-tab";
 import { Choice, Hint } from "./parts";
-import { RevenueTab } from "./revenue-tab";
-import { UsageTab } from "./usage-tab";
 import { SignupInvites } from "./signup-invites";
+
+const AdminAnalytics = lazyNamed(() => import("../admin-analytics"), "AdminAnalytics");
+const AccountDialog = lazyNamed(() => import("./account-dialog"), "AccountDialog");
+const CustomersTab = lazyNamed(() => import("./customers-tab"), "CustomersTab");
+const HealthTab = lazyNamed(() => import("./health-tab"), "HealthTab");
+const McpTab = lazyNamed(() => import("./mcp-tab"), "McpTab");
+const RevenueTab = lazyNamed(() => import("./revenue-tab"), "RevenueTab");
+const UsageTab = lazyNamed(() => import("./usage-tab"), "UsageTab");
 
 const TAB_LABELS: Record<OpsTab, string> = { growth: "Growth", customers: "Customers", mcp: "MCP plugins", usage: "Usage", revenue: "Revenue", health: "Health", journeys: "Journeys" };
 
@@ -36,6 +36,31 @@ function OpsActivityControls({ children, onRefresh }: { children?: ReactNode; on
   );
 }
 
+class OpsErrorBoundary extends Component<{ children: ReactNode; label?: string }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div role="alert" className="bg-card flex flex-wrap items-center justify-between gap-3 border px-4 py-3 text-sm">
+        <div>
+          <p className="font-medium">{this.props.label ?? "Could not load section"}</p>
+          <p className="text-muted-foreground text-xs">Reload the page if the app was updated while this tab was open.</p>
+        </div>
+        <Button size="sm" variant="outline" onClick={() => location.reload()}>Reload</Button>
+      </div>
+    );
+  }
+}
+
+function LazyTab({ children }: { children: ReactNode }) {
+  return (
+    <OpsErrorBoundary>
+      <Suspense fallback={<Skeleton className="h-64 w-full" />}>{children}</Suspense>
+    </OpsErrorBoundary>
+  );
+}
+
 /**
  * The team's ops dashboard (the admin site, src/admin-site.ts, behind Cloudflare Access): Growth, Customers, Usage,
  * Revenue, Health and Journeys, each answering one question. The tab and the range (7, 30 or 90 UTC days) are in the address, so
@@ -47,6 +72,8 @@ export function OpsPage() {
   // Usage and Health start with everyone included (camelBot, chiridion, operators, and self-serve) so live platform usage is visible immediately.
   const [everyone, setEveryone] = useState({ usage: true, health: true });
   const [account, setAccount] = useState<string | null>(null);
+  const [accountOpened, setAccountOpened] = useState(false);
+  if (account && !accountOpened) setAccountOpened(true);
   const anchor = useRef<HTMLDivElement>(null);
   const me = useOps<{ viewer: string }>("/api/me");
   const growth = useOps<AdminGrowth>(`/api/growth?days=${view.days}`, refresh);
@@ -125,15 +152,21 @@ export function OpsPage() {
 
         <main className="mx-auto w-full max-w-6xl px-4 pt-6 pb-16 md:px-6 md:pt-8">
           <TabsContent value="growth" className="text-sm"><GrowthTab days={view.days} refresh={refresh} growth={growth} /></TabsContent>
-          <TabsContent value="customers" className="text-sm"><CustomersTab days={view.days} refresh={refresh} onAccount={setAccount} /></TabsContent>
-          <TabsContent value="mcp" className="text-sm"><McpTab days={view.days} refresh={refresh} /></TabsContent>
-          <TabsContent value="usage" className="text-sm"><UsageTab days={view.days} refresh={refresh} everyone={everyone.usage} onAccount={setAccount} /></TabsContent>
-          <TabsContent value="revenue" className="text-sm"><RevenueTab days={view.days} refresh={refresh} onAccount={setAccount} /></TabsContent>
-          <TabsContent value="health" className="text-sm"><HealthTab days={view.days} refresh={refresh} everyone={everyone.health} onAccount={setAccount} /></TabsContent>
-          <TabsContent value="journeys" className="text-sm"><AdminAnalytics refresh={refresh} /></TabsContent>
+          <TabsContent value="customers" className="text-sm"><LazyTab><CustomersTab days={view.days} refresh={refresh} onAccount={setAccount} /></LazyTab></TabsContent>
+          <TabsContent value="mcp" className="text-sm"><LazyTab><McpTab days={view.days} refresh={refresh} /></LazyTab></TabsContent>
+          <TabsContent value="usage" className="text-sm"><LazyTab><UsageTab days={view.days} refresh={refresh} everyone={everyone.usage} onAccount={setAccount} /></LazyTab></TabsContent>
+          <TabsContent value="revenue" className="text-sm"><LazyTab><RevenueTab days={view.days} refresh={refresh} onAccount={setAccount} /></LazyTab></TabsContent>
+          <TabsContent value="health" className="text-sm"><LazyTab><HealthTab days={view.days} refresh={refresh} everyone={everyone.health} onAccount={setAccount} /></LazyTab></TabsContent>
+          <TabsContent value="journeys" className="text-sm"><LazyTab><AdminAnalytics refresh={refresh} /></LazyTab></TabsContent>
         </main>
       </Tabs>
-      <AccountDialog tenant={account} days={view.days} refresh={refresh} onClose={() => setAccount(null)} onMutated={() => setRefresh(value => value + 1)} />
+      {accountOpened && (
+        <OpsErrorBoundary label="Could not load account details">
+          <Suspense fallback={null}>
+            <AccountDialog tenant={account} days={view.days} refresh={refresh} onClose={() => setAccount(null)} onMutated={() => setRefresh(value => value + 1)} />
+          </Suspense>
+        </OpsErrorBoundary>
+      )}
     </div>
   );
 }

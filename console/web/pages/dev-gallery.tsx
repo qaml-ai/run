@@ -2,7 +2,6 @@ import { useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, Bot, Clock, Copy, Globe, Info, Mail, MessageSquare, Plus, Send, Trash2, Webhook } from "lucide-react";
 import { Advanced } from "@/components/advanced";
 import { Address, AuthMessage, HelpNote, MoreHelp, RetryButton, TextLink } from "@/components/auth-message";
-import { PIXEL_STYLE } from "@/components/brand";
 import { PasswordInput } from "@/components/password-input";
 import { ResendVerificationLink, SendLinkButton } from "@/components/verify-email";
 import { LineLabel } from "@/components/charts";
@@ -48,7 +47,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import type { BuiltinSuite, Model } from "@/lib/api";
 import { formatTokens, formatUsd, formatUsdPrecise } from "@/lib/format";
 import { STATUS, agentStatus, planLabel, runStatus } from "@/lib/status";
-import { cn } from "@/lib/utils";
+import { cn, PIXEL_STYLE } from "@/lib/utils";
 
 /**
  * Every primitive and shared composite, for design review. Not in the nav; main.tsx serves it at /console/__gallery.

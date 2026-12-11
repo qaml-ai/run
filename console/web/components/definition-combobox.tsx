@@ -1,8 +1,7 @@
 import { useMemo, useState } from "react";
 import { Combobox } from "@base-ui/react/combobox";
 import { Check, ChevronsUpDown, Search } from "lucide-react";
-import { PIXEL_STYLE } from "@/components/brand";
-import { cn } from "@/lib/utils";
+import { cn, PIXEL_STYLE } from "@/lib/utils";
 
 /** One row of a `DefinitionCombobox`. */
 export interface DefinitionOption {

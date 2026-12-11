@@ -1,12 +1,11 @@
 import { useMemo, useState } from "react";
 import { Combobox } from "@base-ui/react/combobox";
 import { Check, ChevronsUpDown, Search, X } from "lucide-react";
-import { PIXEL_STYLE } from "@/components/brand";
 import { useApi, type Model } from "@/lib/api";
 import { formatPricePerMillion } from "@/lib/format";
 import { Link } from "@/lib/router";
 import { providerName } from "@/lib/providers";
-import { cn } from "@/lib/utils";
+import { cn, PIXEL_STYLE } from "@/lib/utils";
 
 interface ModelGroup {
   value: string;

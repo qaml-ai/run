@@ -3,7 +3,7 @@ import { Github, KeyRound, Loader2, LogOut } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { CopyButton, ErrorAlert, PageHeader } from "@/components/common";
 import { accountName } from "@/components/signed-in-as";
-import { GoogleMark } from "@/components/brand";
+import { GoogleMark } from "@/components/ui/logo";
 import { SettingsRow, SettingsRows, SettingsSection, SettingsSections } from "@/components/settings-section";
 import { LinkPreviousAccount, LinkPreviousAccountResult } from "@/components/v1-migration";
 import { StatusBadge } from "@/components/status";

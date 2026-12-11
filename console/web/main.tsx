@@ -1,4 +1,4 @@
-import { lazy, StrictMode, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Component, lazy, StrictMode, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { CircleCheck, Loader2, LogOut } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -9,10 +9,9 @@ import { MobileTopBar, NavSheet, SidebarContent, type SidebarProps } from "@/com
 import { AutoTopUpAlert } from "@/components/auto-top-up";
 import { BalanceAlert, balanceNoticeShows } from "@/components/billing-banner";
 import { V1MigrationBanner } from "@/components/v1-migration";
-import { ErrorAlert, PageErrorBoundary } from "@/components/common";
+import { ErrorAlert } from "@/components/common";
 import { IntegrationsHeader } from "@/components/console-nav";
 import { NavigationPrompt } from "@/components/navigation-prompt";
-import { NotFound } from "@/components/not-found";
 import { api, useApi, type Billing, type Me } from "@/lib/api";
 import { setAgentIndexAccount, useAgentIndex } from "@/lib/agent-index";
 import { listedAgents } from "@/lib/agents";
@@ -21,31 +20,50 @@ import { documentTitle, inviteToken, PageNameContext, redirectFor, routeFor, typ
 import { finishSetup, homePage, setSetupAccount, startFrom, useOnboarding, useSetupClosed } from "@/lib/onboarding";
 import { navigate, usePath, useSearch } from "@/lib/router";
 import { isAdmin, roleOf, teamLabel, teamsOn } from "@/lib/team";
-import { cn, syncSystemTheme } from "@/lib/utils";
+import { cn, lazyNamed, reloadOnChunkError, syncSystemTheme } from "@/lib/utils";
 import { AccountEmailNotices } from "@/components/verify-email";
 import { accountEmailPage } from "@/lib/account-email";
-import { AccountPage } from "@/pages/account";
-import { AccountEmailRoute } from "@/pages/account-email";
-import { AgentPage } from "@/pages/agent";
-import { AgentsPage } from "@/pages/agents";
-import { BillingPage } from "@/pages/billing";
-import { ChannelsPage } from "@/pages/channels";
-import { DefinitionsPage } from "@/pages/definitions";
-import { ModelsPage } from "@/pages/models";
-import { OverviewPage } from "@/pages/overview";
-import { RepoPage, ReposPage } from "@/pages/repos";
-import { SignIn } from "@/pages/sign-in";
-import { InvitePage } from "@/pages/invite";
-import { GetStartedPage } from "@/pages/start";
-import { TeamPage } from "@/pages/team";
-import { TokensPage } from "@/pages/tokens";
-import { UsagePage } from "@/pages/usage";
-import { WebhooksPage } from "@/pages/webhooks";
 import "@fontsource-variable/figtree";
 import "@fontsource-variable/geist-mono";
 import "./style.css";
 
+reloadOnChunkError();
 syncSystemTheme();
+
+const StatusPanel = lazy(() =>
+  import("@/components/brand").then(
+    module => ({ default: module.StatusPanel }),
+    () => ({
+      default: ({ label, detail, action }: { code: string; label: string; detail: ReactNode; action?: ReactNode }) => (
+        <main className="flex min-h-[40dvh] flex-col items-center justify-center gap-3 p-6 text-center">
+          <h1 className="text-[15px]/[22px] font-semibold">{label}</h1>
+          <p className="text-muted-foreground max-w-sm text-[13px]/5">{detail}</p>
+          {action && <div className="mt-1">{action}</div>}
+        </main>
+      ),
+    }),
+  ),
+);
+const NotFound = lazyNamed(() => import("@/components/not-found"), "NotFound");
+const AccountPage = lazyNamed(() => import("@/pages/account"), "AccountPage");
+const AccountEmailRoute = lazyNamed(() => import("@/pages/account-email"), "AccountEmailRoute");
+const AgentPage = lazyNamed(() => import("@/pages/agent"), "AgentPage");
+const AgentsPage = lazyNamed(() => import("@/pages/agents"), "AgentsPage");
+const BillingPage = lazyNamed(() => import("@/pages/billing"), "BillingPage");
+const ChannelsPage = lazyNamed(() => import("@/pages/channels"), "ChannelsPage");
+const DefinitionsPage = lazyNamed(() => import("@/pages/definitions"), "DefinitionsPage");
+const DevGallery = lazyNamed(() => import("@/pages/dev-gallery"), "DevGallery");
+const InvitePage = lazyNamed(() => import("@/pages/invite"), "InvitePage");
+const ModelsPage = lazyNamed(() => import("@/pages/models"), "ModelsPage");
+const OverviewPage = lazyNamed(() => import("@/pages/overview"), "OverviewPage");
+const RepoPage = lazyNamed(() => import("@/pages/repos"), "RepoPage");
+const ReposPage = lazyNamed(() => import("@/pages/repos"), "ReposPage");
+const SignIn = lazyNamed(() => import("@/pages/sign-in"), "SignIn");
+const GetStartedPage = lazyNamed(() => import("@/pages/start"), "GetStartedPage");
+const TeamPage = lazyNamed(() => import("@/pages/team"), "TeamPage");
+const TokensPage = lazyNamed(() => import("@/pages/tokens"), "TokensPage");
+const UsagePage = lazyNamed(() => import("@/pages/usage"), "UsagePage");
+const WebhooksPage = lazyNamed(() => import("@/pages/webhooks"), "WebhooksPage");
 
 /** While setup is open, unfinished steps refresh this often. Get started also polls every 3s while step 3 waits. */
 const SETUP_POLL_MS = 30_000;
@@ -58,34 +76,63 @@ function Spinner() {
   );
 }
 
+function PageSpinner() {
+  return (
+    <div className="text-muted-foreground flex min-h-[40dvh] items-center justify-center">
+      <Loader2 className="animate-spin" />
+    </div>
+  );
+}
+
+/** A page that fails to render shows an error in place of itself; the rest of the console stays usable. */
+class PageErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <Suspense fallback={<PageSpinner />}>
+        <StatusPanel code="ERROR" label="Something went wrong" detail="The request could not be completed."
+          action={<Button onClick={() => location.reload()}>Reload</Button>} />
+      </Suspense>
+    );
+  }
+}
+
+function LazyScreen({ children }: { children: ReactNode }) {
+  return (
+    <PageErrorBoundary>
+      <Suspense fallback={<Spinner />}>{children}</Suspense>
+    </PageErrorBoundary>
+  );
+}
+
 export function App() {
   const me = useApi<Me>("/v2/me");
   const path = usePath();
   // An invite link opens signed in or not, outside the console's frame (only the invited address can join with it).
   const invite = inviteToken(path);
-  if (invite) return <InvitePage token={invite} />;
+  if (invite) return <LazyScreen key={path}><InvitePage token={invite} /></LazyScreen>;
   // An explicit sign-in must remain reachable even when a console session exists.
   // In particular, OAuth may need a new provider identity while preserving `next`.
-  if (path === "sign-in") return <SignIn onSignedIn={() => void me.reload()} />;
+  if (path === "sign-in") return <LazyScreen key="sign-in"><SignIn onSignedIn={() => void me.reload()} /></LazyScreen>;
   // Links from account emails and "Forgot password?" work signed in or out.
   const emailPage = accountEmailPage(path);
-  if (emailPage) return <AccountEmailRoute page={emailPage} />;
+  if (emailPage) return <LazyScreen key={path}><AccountEmailRoute page={emailPage} /></LazyScreen>;
   if (me.loading && !me.data) return <Spinner />;
   // A suspended account still signs in, so its owner sees why nothing else works.
   if (!me.data && me.error?.code === "tenant_suspended") return <Suspended message={me.error.message} />;
-  if (!me.data) return <SignIn onSignedIn={() => void me.reload()} />;
+  if (!me.data) return <LazyScreen key="sign-in"><SignIn onSignedIn={() => void me.reload()} /></LazyScreen>;
   // The component gallery: a design reference for the team, loaded only when opened.
   if (path === "__gallery") {
     return (
-      <Suspense fallback={<Spinner />}>
+      <LazyScreen key={path}>
         <DevGallery />
-      </Suspense>
+      </LazyScreen>
     );
   }
   return <Console me={me.data} />;
 }
-
-const DevGallery = lazy(() => import("@/pages/dev-gallery").then(module => ({ default: module.DevGallery })));
 
 function Suspended({ message }: { message: string }) {
   return (
@@ -276,7 +323,9 @@ function Console({ me }: { me: Me }) {
               {/* Tabs inside one agent or repository keep the page mounted. */}
               <PageErrorBoundary key={pageKey}>
                 {route.page !== "billing" && billing.error && !billing.data && <ErrorAlert error={billing.error} />}
-                <PageNameContext value={setPageName}>{page}</PageNameContext>
+                <PageNameContext value={setPageName}>
+                  <Suspense fallback={<PageSpinner />}>{page}</Suspense>
+                </PageNameContext>
               </PageErrorBoundary>
             </div>
           </div>
