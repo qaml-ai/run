@@ -165,6 +165,10 @@ const MOVED: Record<string, string> = {
 export function redirectFor(path: string, search: string): string | undefined {
   const [section, id] = path.split("/");
   const query = new URLSearchParams(search);
+  if (path === "agents" && query.get("show") === "needs-you") {
+    query.set("show", "waiting");
+    return withQuery(path, query);
+  }
   if (section === "settings" && !id) return withQuery(SETTINGS_ITEM.to, query);
   if (section === "integrations" && !id) return withQuery("integrations/channels", query);
   if (section === "volumes") return withQuery(id ? `repos/${id}` : "repos", query);

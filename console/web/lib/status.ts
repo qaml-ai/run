@@ -28,18 +28,16 @@ export const STATUS = {
 } as const satisfies Record<string, StatusDisplay>;
 
 /**
- * An agent's state: Running while a run is at work, then Waiting (its latest run paused for a reply), then Failed (its
- * latest run failed), else Idle: its latest run finished or was stopped, or it has no run to report (never run, or not
- * since the update that added reports). Idle claims nothing about a run; lists' "Last run" says "–" when there's none.
- * One word, as on the agent's own page.
+ * Waiting comes first because a run queued behind an open question can already hold a run slot. Otherwise the agent
+ * reads Running while at work, Failed if its latest run failed, and Idle if it finished, stopped or has no run to report.
  */
 export function agentStatus(
-  agent: Pick<AgentSummary, "running" | "latestRun"> | Pick<AgentDetail, "status">,
+  agent: Pick<AgentSummary, "running" | "latestRun"> | Pick<AgentDetail, "status" | "lastRun">,
 ): StatusDisplay {
-  if ("status" in agent) return agent.status === "running" ? STATUS.running : STATUS.idle;
-  const latest = agent.latestRun?.status;
-  if (agent.running || latest === "running") return STATUS.running;
+  const latest = "status" in agent ? agent.lastRun?.status : agent.latestRun?.status;
+  const running = "status" in agent ? agent.status === "running" : agent.running || latest === "running";
   if (latest === "input_required") return STATUS.waiting;
+  if (running) return STATUS.running;
   if (latest === "failed") return STATUS.failed;
   return STATUS.idle;
 }

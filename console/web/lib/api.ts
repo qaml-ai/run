@@ -310,9 +310,10 @@ export interface AgentPage {
   total: number;
 }
 
-/** `GET /v2/agents`. `failures24h` counts every agent, not only the 200 listed; missing from older servers. */
+/** `GET /v2/agents`. The counts cover the whole account, beyond the 200 listed. Older servers omit them. */
 export interface AgentList {
   agents: AgentSummary[];
+  counts?: { total: number; needsInput: number; latestFailed: number };
   failures24h?: { runs: number; agents: number };
 }
 

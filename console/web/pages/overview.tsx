@@ -11,12 +11,12 @@ import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle }
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { useApi, type AgentList, type AgentSummary, type Billing, type Channel, type UsageResponse } from "@/lib/api";
-import { useAgentIndex } from "@/lib/agent-index";
+import { useAgentIndex, waitingCount } from "@/lib/agent-index";
 import { listedAgents } from "@/lib/agents";
 import { formatCount, formatUsd } from "@/lib/format";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate } from "@/lib/router";
-import { agentStatus, byAttention, isWaiting, latestRunFailed } from "@/lib/status";
+import { agentStatus, byAttention, latestRunFailed } from "@/lib/status";
 import { changeWords, shortChange, summarizeUsage, type UsageLine } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 import { errorLabel } from "@/pages/agent/errors";
@@ -49,7 +49,7 @@ export function OverviewPage({ billing }: { billing?: Billing }) {
   // Waiting for a reply is a normal state, mostly for someone else to end (the person in a channel conversation, a
   // user of the account's app), and the list doesn't say whose: no panel, one quiet link in the agents panel to the
   // Agents list, which reads each one's question and says who replies.
-  const waiting = index.failures24h !== undefined ? agents?.filter(isWaiting).length : undefined;
+  const waiting = waitingCount(index, agents);
 
 
   // Figures wait for both reads, so spend never flashes $0.00 before the page knows the account is quiet.

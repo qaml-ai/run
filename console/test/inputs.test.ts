@@ -10,13 +10,13 @@ describe("who replies", () => {
     [undefined, { kind: "anyone" }, "You or your app replies", true],
     ["channel:slack:U123", { kind: "channel", platform: "Slack" }, "Sender replies in Slack", true],
     ["channel:telegram:123", { kind: "channel", platform: "Telegram" }, "Sender replies in Telegram", true],
-    ["channel:email:team@example.com", { kind: "channel", platform: "email" }, "Sender replies by email", true],
+    ["channel:email:team@example.com", { kind: "channel", platform: "Email" }, "Sender replies by email", true],
     ["channel:http:user:42", { kind: "server", user: "user:42" }, "Your server replies", true],
     ["user:42", { kind: "actor", actor: "user:42" }, "Your app's user replies", false],
   ] as const)("identifies the reply source and console access for actor %s", (actor, expected, label, here) => {
     const from = replyFrom({ actor }, question);
     expect(from).toEqual(expected);
-    expect(replyFromShort(from)).toBe(label);
+    expect(replyFromShort(from, "question")).toBe(label);
     expect(answerableHere(from, question)).toBe(here);
   });
 
@@ -24,7 +24,7 @@ describe("who replies", () => {
     const input = { kind: "question", prompt: { clientTool: true, tool: "lookup" } } as const;
     const from = replyFrom({ actor: "channel:slack:U123" }, input);
     expect(from).toEqual({ kind: "code", tool: "lookup" });
-    expect(replyFromShort(from)).toBe("Your app replies");
+    expect(replyFromShort(from, input.kind)).toBe("Your app replies");
     expect(answerableHere(from, input)).toBe(false);
     expect(inputText(input)).toBe("Waiting for the result of lookup");
   });
@@ -76,7 +76,7 @@ describe("agent and run status", () => {
   it.each([
     [waiting("asking", 1), STATUS.waiting, true, false],
     [failed("broken", 1), STATUS.failed, false, true],
-    [{ ...waiting("now-running", 1), running: true }, STATUS.running, false, false],
+    [{ ...waiting("queued-behind-question", 1), running: true }, STATUS.waiting, true, false],
     [{ ...failed("retrying", 1), running: true }, STATUS.running, false, false],
     [agent("active", { latestRun: { id: "run_1", status: "running", at: 1 } }), STATUS.running, false, false],
     [agent("recovered", { failedRuns24h: 1 }), STATUS.idle, false, false],
@@ -85,6 +85,11 @@ describe("agent and run status", () => {
     expect(agentStatus(row)).toEqual(status);
     expect(isWaiting(row)).toBe(waits);
     expect(latestRunFailed(row)).toBe(failedLatest);
+  });
+
+  it("keeps the same Waiting status on the agent page when a queued run holds a slot", () => {
+    const lastRun = pendingRun("asking", { question: "Which queue?" });
+    expect(agentStatus({ status: "running", lastRun })).toEqual(STATUS.waiting);
   });
 
   it("puts running then failed agents first, interleaves waiting with idle by last run, and leaves unreported runs last", () => {

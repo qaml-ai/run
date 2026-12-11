@@ -20,7 +20,7 @@ import { followsDefault, useAccountDefault } from "@/lib/default-model";
 import { routeFor, usePageName } from "@/lib/nav";
 import { Link, navigate, useNavigationGuard, usePath } from "@/lib/router";
 import { formatDuration, formatUsd } from "@/lib/format";
-import { STATUS, type StatusDisplay } from "@/lib/status";
+import { agentStatus } from "@/lib/status";
 import { cn, lazyNamed } from "@/lib/utils";
 import { ConsoleAgentChat } from "./agent-chat";
 import { draftIsDirty, type SettingsDraft } from "./agent/settings-save";
@@ -167,7 +167,7 @@ export function AgentPage({ id }: { id: string }) {
         infoLabel="About this agent"
         docs={fromChannel ? "channels" : "concepts"}
         docsLabel={fromChannel ? "Channels docs" : "Agents docs"}
-        status={<Status status={headerStatus(data)} />}
+        status={<Status status={agentStatus(data)} />}
         actions={
           <>
             {isRunning && (
@@ -324,19 +324,6 @@ export function AgentPage({ id }: { id: string }) {
       />
     </>
   );
-}
-
-/**
- * Beside the name: Running while a run is active, a muted Waiting while the latest run waits for a reply (the chat
- * says what it asks and who answers), Failed when the latest run failed (the chat says how, with a link to the run),
- * otherwise a muted "Idle".
- */
-function headerStatus(agent: AgentDetail): StatusDisplay {
-  const last = agent.lastRun;
-  if (agent.status === "running") return STATUS.running;
-  if (last?.status === "input_required") return STATUS.waiting;
-  if (last?.status === "failed") return STATUS.failed;
-  return STATUS.idle;
 }
 
 /** The header's shape while the agent loads: breadcrumb, title, meta line, tabs, then the tab's body. */

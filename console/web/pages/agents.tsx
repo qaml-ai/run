@@ -17,7 +17,7 @@ import {
 } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useApi, type AgentSummary, type Channel } from "@/lib/api";
-import { useAgentIndex, useAgentSearch } from "@/lib/agent-index";
+import { useAgentIndex, useAgentSearch, waitingCount } from "@/lib/agent-index";
 import { useAgentPreviews } from "@/lib/agent-previews";
 import { AGENT_IS, AGENT_PATTERNS, channelConversation, listedAgents } from "@/lib/agents";
 import { formatCount } from "@/lib/format";
@@ -30,8 +30,6 @@ import { errorLabel } from "@/pages/agent/errors";
 /** `?show=`: Running, Waiting (for a reply), or Failed · 24h (Overview links to the last two). */
 type Filter = "all" | "running" | "waiting" | "failed";
 const FILTERS: Filter[] = ["all", "running", "waiting", "failed"];
-/** Old links: Needs you held the agents waiting for a reply (and those whose latest run failed). */
-const OLD_FILTERS: Record<string, Filter> = { "needs-you": "waiting" };
 const DAY = 86_400_000;
 /**
  * Had a failed run in the last 24 hours. Past the 200 most recently active, the list doesn't count an agent's failed
@@ -49,19 +47,16 @@ export function AgentsPage() {
   // Channel names, so an agent a channel made reads as its channel and conversation: one read for the whole list.
   const channels = useApi<{ channels: Channel[] }>("/v2/channels").data?.channels;
   const [query, setQuery] = useState("");
-  const [filter, setFilterState] = useState<Filter>(() => {
-    const raw = new URLSearchParams(location.search).get("show");
-    const show = (raw && OLD_FILTERS[raw]) || (raw as Filter | null);
-    return show && FILTERS.includes(show) ? show : "all";
-  });
-  // The filter stays in the address, so Overview can link to it and a reload keeps it.
+  // The Agents link and Back can change the filter without leaving this page.
+  const search = useSearch();
+  const show = new URLSearchParams(search).get("show");
+  const filter = FILTERS.find(value => value === show) ?? "all";
   const setFilter = (next: Filter) => {
-    setFilterState(next);
     const params = new URLSearchParams(location.search);
     if (next === "all") params.delete("show");
     else params.set("show", next);
     const rest = params.toString();
-    history.replaceState(history.state, "", `${location.pathname}${rest ? `?${rest}` : ""}`);
+    navigate(rest ? `agents?${rest}` : "agents", { replace: true });
   };
   const [creating, setCreating] = useState(false);
   const [duplicating, setDuplicating] = useState<AgentSummary>();
@@ -69,7 +64,6 @@ export function AgentsPage() {
   const setupClosed = useSetupClosed();
 
   // Other pages link to agents?new=1 to open New agent; the param goes once it has.
-  const search = useSearch();
   useEffect(() => {
     const params = new URLSearchParams(search);
     if (params.get("new") !== "1") return;
@@ -82,7 +76,7 @@ export function AgentsPage() {
   // Running and failed first, then the most recently active. A channel's test agent isn't listed.
   const all = useMemo(() => index.agents && listedAgents(index.agents).sort(byAttention), [index.agents]);
   const running = all?.filter(agent => agentStatus(agent).label === STATUS.running.label).length ?? 0;
-  const waiting = all?.filter(isWaiting).length ?? 0;
+  const waiting = waitingCount(index, all);
   const failedRecently = all?.filter(failedToday).length ?? 0;
   // A server from before run status reports none: it can't tell which wait or failed, so those filters stay away.
   const statusKnown = index.failures24h !== undefined;
@@ -107,9 +101,8 @@ export function AgentsPage() {
     return true;
   });
   // Under All and Waiting, with no search, a channel's conversations (each an agent of its own) fold into one row per
-  // channel at the end: each waits on, and is answered by, the person who wrote there, so the rows left on their own
-  // are the ones that may be the reader's. Under All, a conversation running or whose latest run failed keeps its
-  // place. The row searches for them.
+  // channel at the end. The sender or an approver usually replies there. Under All, a conversation running or whose
+  // latest run failed keeps its place. The row searches for them.
   const groups = new Map<string, { channel: Channel; agents: AgentSummary[] }>();
   const folds = (filter === "all" || filter === "waiting") && !needle && !!channels;
   const rows = !folds ? shown : shown.filter(agent => {
@@ -182,7 +175,7 @@ export function AgentsPage() {
                   <span className="text-muted-foreground font-mono text-xs tabular-nums">{running}</span>
                 </ToggleGroupItem>
                 {/* Each only while it has something to show (or is chosen): an empty filter is noise. */}
-                {statusKnown && (waiting > 0 || filter === "waiting") && (
+                {waiting !== undefined && (waiting > 0 || filter === "waiting") && (
                   <ToggleGroupItem value="waiting" className="max-sm:flex-1 max-sm:px-2">
                     Waiting
                     <span className="text-muted-foreground font-mono text-xs tabular-nums">{waiting}</span>
@@ -217,7 +210,7 @@ export function AgentsPage() {
               {countLabel(index.failures24h.agents)} had a failed run in the last 24 hours, and {formatCount(failedRecently)} {failedRecently === 1 ? "is" : "are"} listed.
               The others have run fine since, and only your 200 most recently active agents say how many of their runs failed.
             </p>
-          ) : filter === "waiting" && waiting > 0 ? (
+          ) : filter === "waiting" && !!waiting ? (
             <p className="text-muted-foreground -mt-1 mb-4 max-w-3xl text-[13px]/5">
               Under each status: who's expected to reply. After 14 days with no reply, an agent goes on without one.
               {partial && ` Among your ${formatCount(all.length)} most recently active agents.`}
@@ -324,7 +317,7 @@ function statusDetail(agent: AgentSummary, failures: boolean, waitingOn?: Waitin
   const count = agent.failedRuns24h ?? 0;
   if (failures && count > 0) return count === 1 ? "1 failed run in 24h" : `${count} failed runs in 24h`;
   if (latest && label === STATUS.waiting.label) {
-    const who = waitingOn ? replyFromShort(replyFrom(waitingOn.run, waitingOn.input)) : "For a reply";
+    const who = waitingOn ? replyFromShort(replyFrom(waitingOn.run, waitingOn.input), waitingOn.input.kind) : "For a reply";
     return <>{who} · <RelativeTime value={latest.at} /></>;
   }
   return undefined;

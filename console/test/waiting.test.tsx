@@ -1,7 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { refreshAgentIndex } from "@/lib/agent-index";
 import type { RunRecord } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
+import { navigate } from "@/lib/router";
 import { ConsoleAgentChat } from "@/pages/agent-chat";
 import { AgentsPage } from "@/pages/agents";
 import { ActivityList } from "@/pages/channels/activity";
@@ -12,13 +14,14 @@ import { agent, failed, HOUR, json, now, pendingRun, slack, stubAccount, waiting
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   history.replaceState(null, "", "/");
 });
 
 describe("Waiting on the Agents list", () => {
-  it("opens old filter links on Waiting and reads each question and reply source from inputs", async () => {
-    history.replaceState(null, "", "/console/agents?show=needs-you");
-    const account = waiting("reviewer", now - HOUR);
+  it("opens the Waiting filter and reads each question and reply source from inputs", async () => {
+    history.replaceState(null, "", "/console/agents?show=waiting");
+    const account = { ...waiting("reviewer", now - HOUR), running: true };
     const app = waiting("support", now - 2 * HOUR);
     const calls = stubAccount([account, app, failed("broken", now), agent("done")], {
       failures: { runs: 1, agents: 1 },
@@ -46,6 +49,25 @@ describe("Waiting on the Agents list", () => {
     expect(calls.filter(path => path.endsWith("/inputs"))).toHaveLength(2);
   });
 
+  it("follows the Agents link and Back and Forward while the list stays mounted", async () => {
+    history.replaceState(null, "", "/console/agents?show=waiting");
+    stubAccount([waiting("reviewer", now), agent("done")]);
+    render(<AgentsPage />);
+    const selected = (name: RegExp) => screen.findByRole("button", { name, pressed: true });
+    expect(await selected(/^Waiting/)).toBeTruthy();
+    expect(screen.queryByText("done")).toBeNull();
+
+    act(() => navigate("agents"));
+    expect(await selected(/^All$/)).toBeTruthy();
+    expect(screen.getByText("done")).toBeTruthy();
+    history.back();
+    expect(await selected(/^Waiting/)).toBeTruthy();
+    expect(screen.queryByText("done")).toBeNull();
+    history.forward();
+    expect(await selected(/^All$/)).toBeTruthy();
+    expect(screen.getByText("done")).toBeTruthy();
+  });
+
   it("shows a neutral reply source until the pending approval loads", async () => {
     history.replaceState(null, "", "/console/agents?show=waiting");
     const response = Promise.withResolvers<Response>();
@@ -63,12 +85,109 @@ describe("Waiting on the Agents list", () => {
     expect(row.textContent).not.toContain("For a reply");
   });
 
+  it("reuses the first four input reads when paging before they finish", async () => {
+    const agents = Array.from({ length: 31 }, (_, i) => waiting(`reviewer-${i}`, now - i));
+    const release = Promise.withResolvers<void>();
+    const calls = stubAccount(agents, {
+      extra(path) {
+        if (!path.endsWith("/inputs")) return;
+        return release.promise.then(() => json({ runs: [pendingRun("run", { question: "Which branch?" })] }));
+      },
+    });
+    const reads = () => calls.filter(path => path.endsWith("/inputs"));
+    render(<AgentsPage />);
+    const more = await screen.findByRole("button", { name: "Show 1 more" });
+    expect(reads()).toHaveLength(4);
+    fireEvent.click(more);
+    expect(reads()).toHaveLength(4);
+    await act(async () => { release.resolve(); });
+    expect(screen.getAllByText("Which branch?")).toHaveLength(31);
+    expect(reads()).toHaveLength(31);
+    expect(new Set(reads()).size).toBe(31);
+  });
+
+  it("retries a failed read on the next unchanged list poll and keeps successful empty reads", async () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    const calls = stubAccount([waiting("reviewer", now), waiting("answered", now)], {
+      extra(path) {
+        if (path.endsWith("/agt_answered/inputs")) return json({ runs: [] });
+        if (!path.endsWith("/agt_reviewer/inputs")) return;
+        if (++attempts === 1) return new Response("", { status: 503 });
+        return json({ runs: [pendingRun("run", { question: "Which branch?" }, { actor: "user:42" })] });
+      },
+    });
+    await act(async () => { render(<AgentsPage />); });
+    expect(attempts).toBe(1);
+    expect(screen.queryByText("Which branch?")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(screen.getByText("Which branch?").closest("tr")!.textContent).toContain("Your app's user replies");
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(calls.filter(path => path === "/console/v2/agents")).toHaveLength(3);
+    expect(calls.filter(path => path.endsWith("/agt_answered/inputs"))).toHaveLength(1);
+    expect(attempts).toBe(2);
+  });
+
+  it("hides both the old question and responder until the newer version loads", async () => {
+    const reviewer = waiting("reviewer", now - HOUR);
+    const response = Promise.withResolvers<Response>();
+    const calls = stubAccount([reviewer], {
+      extra(path) {
+        if (!path.endsWith("/inputs")) return;
+        if (reviewer.updatedAt === now) return response.promise;
+        return json({ runs: [pendingRun("old", { question: "Which ticket?" }, { actor: "user:42" })] });
+      },
+    });
+    render(<AgentsPage />);
+    const row = (await screen.findByText("Which ticket?")).closest("tr")!;
+    expect(row.textContent).toContain("Your app's user replies");
+    reviewer.updatedAt = now;
+    await act(refreshAgentIndex);
+    expect(calls.filter(path => path.endsWith("/inputs"))).toHaveLength(2);
+    expect(row.textContent).not.toContain("Which ticket?");
+    expect(row.textContent).not.toContain("Your app's user replies");
+    expect(row.textContent).toContain("Loading…");
+    expect(row.textContent).toContain("For a reply");
+    response.resolve(json({ runs: [pendingRun("new", { question: "Which branch?" })] }));
+    expect(await within(row).findByText("Which branch?")).toBeTruthy();
+    expect(row.textContent).toContain("You or your app replies");
+  });
+
+  it("ignores a late response for a version superseded while its read was in flight", async () => {
+    const reviewer = waiting("reviewer", now - HOUR);
+    const old = Promise.withResolvers<Response>();
+    stubAccount([reviewer], {
+      extra(path) {
+        if (!path.endsWith("/inputs")) return;
+        if (reviewer.updatedAt !== now) return old.promise;
+        return json({ runs: [pendingRun("new", { question: "Which branch?" })] });
+      },
+    });
+    render(<AgentsPage />);
+    const row = await screen.findByRole("row", { name: /reviewer/ });
+    const first = vi.mocked(fetch).mock.calls.find(([path]) => String(path).endsWith("/inputs"));
+    reviewer.updatedAt = now;
+    await act(refreshAgentIndex);
+    expect(first?.[1]?.signal?.aborted).toBe(true);
+    expect(row.textContent).toContain("Which branch?");
+    await act(async () => { old.resolve(json({ runs: [pendingRun("old", { question: "Which ticket?" })] })); });
+    expect(row.textContent).toContain("Which branch?");
+    expect(row.textContent).not.toContain("Which ticket?");
+  });
+
   it("folds waiting Slack conversations under All and Waiting, leaving running and failed conversations separate", async () => {
     const thread = (name: string) => `ch_ch_northwind_0a1b2c3d4e5f_t_${name}_1a2b3c4d5e`;
     stubAccount([
       waiting(thread("C01"), now), waiting(thread("C02"), now), agent(thread("C03")),
       failed(thread("C04"), now), agent(thread("C05"), { running: true }),
-    ], { failures: { runs: 1, agents: 1 } });
+    ], {
+      failures: { runs: 1, agents: 1 },
+      extra(path) {
+        if (path === `/console/v2/agents/agt_${thread("C01")}/inputs`) return json({ runs: [
+          pendingRun("merge", { tool: "merge" }, { actor: "channel:slack:U123", kind: "approval" }),
+        ] });
+      },
+    });
     render(<AgentsPage />);
 
     const all = await screen.findByRole("button", { name: "Show support-slack's 3 conversations" });
@@ -82,13 +201,41 @@ describe("Waiting on the Agents list", () => {
     expect(screen.queryByRole("row", { name: /C0/ })).toBeNull();
 
     fireEvent.click(within(folded).getByRole("button"));
-    expect(screen.getByRole("row", { name: /C01/ })).toBeTruthy();
+    const approval = screen.getByRole("row", { name: /C01/ });
+    expect(await within(approval).findByText("Wants to run merge")).toBeTruthy();
+    expect(approval.textContent).toContain("Approver replies in Slack");
+    expect(approval.textContent).not.toContain("Sender replies");
     expect(screen.getByRole("row", { name: /C02/ })).toBeTruthy();
     expect(screen.queryByRole("row", { name: /C03/ })).toBeNull();
   });
 });
 
 describe("Waiting on Overview", () => {
+  it("counts a waiting agent past the 2,000 loaded on both Overview and the Agents filter", async () => {
+    const recent = Array.from({ length: 2_000 }, (_, i) => agent(`done-${i}`));
+    const counts = { total: 2_001, needsInput: 1, latestFailed: 0 };
+    stubAccount([...recent, waiting("old", now - 2 * HOUR)], {
+      extra: path => path === "/console/v2/agents"
+        ? json({ agents: recent.slice(0, 200), counts, failures24h: { runs: 0, agents: 0 } })
+        : undefined,
+    });
+    render(<><OverviewPage /><AgentsPage /></>);
+    expect(await screen.findByText("2,000 of 2,001 agents")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "1 waiting for a reply" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Waiting\s*1$/ })).toBeTruthy();
+  });
+
+  it("uses the listed agents on both pages when the index is complete", async () => {
+    const agents = [waiting("reviewer", now), agent("done")];
+    const counts = { total: 2, needsInput: 2, latestFailed: 0 };
+    stubAccount(agents, {
+      extra: path => path === "/console/v2/agents" ? json({ agents, counts, failures24h: { runs: 0, agents: 0 } }) : undefined,
+    });
+    render(<><OverviewPage /><AgentsPage /></>);
+    expect(await screen.findByRole("link", { name: "1 waiting for a reply" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Waiting\s*1$/ })).toBeTruthy();
+  });
+
   it("reserves the first five rows for the newest failures and links separately to waiting agents", async () => {
     const failures = Array.from({ length: 6 }, (_, i) => failed(`failed-${i}`, now - (i + 1) * HOUR));
     stubAccount([...failures, waiting("reviewer", now), waiting("support", now - HOUR)], { failures: { runs: 6, agents: 6 } });
@@ -121,13 +268,13 @@ describe("Waiting on Overview", () => {
   });
 });
 
-function renderChat(runs: readonly RunRecord[], channelName?: string) {
+function renderChat(runs: readonly RunRecord[], channelName?: string, postResponse?: Response) {
   const path = "/console/v2/agents/agt_1";
   const posts: { url: string; body: unknown }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     if (init?.method === "POST") {
       posts.push({ url, body: JSON.parse(String(init.body)) });
-      return json({ id: runs[0].id, status: "running" });
+      return postResponse ?? json({ id: runs[0].id, status: "running" });
     }
     if (url === `${path}/inputs`) return json({ runs: posts.length ? [] : runs });
     if (url === `${path}/runs`) return json({ cursor: 1, activeRunId: null, runs: [] });
@@ -176,6 +323,43 @@ describe("pending inputs in Chat", () => {
     expect(screen.getByRole("button", { name: "Reply" })).toBeTruthy();
   });
 
+  it.each([
+    [403, "input_actor_mismatch", "Only the person this question is for can reply. The console can't reply for them."],
+    [403, "forbidden", "Server message"],
+    [409, "input_actor_mismatch", "Server message"],
+  ] as const)("shows the inline reply error for %s %s", async (status, code, message) => {
+    const run = pendingRun("run_1", question, { actor: "channel:slack:U123" });
+    const response = new Response(JSON.stringify({ error: { code, message: "Server message" } }), { status });
+    renderChat([run], undefined, response);
+    fireEvent.click(await screen.findByRole("button", { name: "Reply here instead" }));
+    const reply = await screen.findByRole<HTMLInputElement>("textbox", { name: "Your reply" });
+    fireEvent.change(reply, { target: { value: "next" } });
+    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
+    expect((await within(reply.closest<HTMLElement>("[data-input-id]")!).findByRole("alert")).textContent).toBe(message);
+    expect(reply.value).toBe("next");
+  });
+
+  it("directs a channel form to the API with the human input docs and no reply controls", async () => {
+    const elicitation = { mode: "form", requestedSchema: { type: "object" } };
+    renderChat([pendingRun("run_1", { ...question, elicitation }, { actor: "channel:slack:U123" })], slack.name);
+    expect((await screen.findByText(/This question is a form/)).textContent).toContain(
+      "This question is a form, which can't be answered from Slack or here. Answer it through the API.",
+    );
+    expect(screen.getByRole("link", { name: /Human input docs/ }).getAttribute("href")).toMatch(/\/human-input$/);
+    expect(screen.queryByText(/The person who wrote/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply here instead" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Your reply" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+  });
+
+  it("keeps a channel URL sign-in with the sender", async () => {
+    const elicitation = { mode: "url", url: "https://example.org/sign-in" };
+    renderChat([pendingRun("run_1", { ...question, elicitation }, { actor: "channel:slack:U123" })], slack.name);
+    expect((await screen.findByText(/The person who wrote/)).textContent).toContain("The person who wrote in support-slack replies in Slack.");
+    expect(screen.queryByText(/This question is a form/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply here instead" })).toBeNull();
+  });
+
   it("explains why the console cannot reply for the app's user, even with suggested replies", async () => {
     renderChat([pendingRun("run_1", { ...question, options: ["next"] }, { actor: "user:42" })]);
     expect((await screen.findByText(/The console can't reply for them/)).textContent).toContain(
@@ -187,13 +371,25 @@ describe("pending inputs in Chat", () => {
     expect(screen.queryByRole("button", { name: "Reply here instead" })).toBeNull();
   });
 
-  it("shows a tool's flat arguments and what happens when an approval expires", async () => {
+  it("preserves a multiline bash command, array boundaries and JSON values in their own cells", async () => {
+    const command = "  echo  first\npwd\n";
+    const args = { command, list: ["a, b", 1, "1", null], count: 0, flag: false, empty: null };
+    renderChat([pendingRun("run_1", { tool: "bash", args }, { kind: "approval" })]);
+    const values = await screen.findAllByRole("definition");
+    expect(screen.getAllByRole("term").map(term => term.textContent)).toEqual(Object.keys(args));
+    expect(values.map(value => value.textContent)).toEqual([command, JSON.stringify(args.list, null, 2), "0", "false", "null"]);
+    for (const value of values) {
+      expect([...value.classList]).toEqual(expect.arrayContaining(["font-mono", "whitespace-pre-wrap", "break-words"]));
+    }
+  });
+
+  it("shows a tool's arguments and what happens when an approval expires", async () => {
     const run = pendingRun("run_1", approval, { kind: "approval" });
     renderChat([run]);
     expect(await screen.findByText("Waiting for an approval")).toBeTruthy();
     expect(screen.getByText(/reviewer wants to run/).textContent).toBe("reviewer wants to run merge");
     expect(screen.getAllByRole("term").map(term => term.textContent)).toEqual(["branch", "checks"]);
-    expect(screen.getAllByRole("definition").map(value => value.textContent)).toEqual(["next", "lint, test"]);
+    expect(screen.getAllByRole("definition").map(value => value.textContent)).toEqual(["next", JSON.stringify(approval.args.checks, null, 2)]);
     expect(screen.getByText(/Anyone on your account/).textContent).toBe(
       `Anyone on your account can approve or deny it here. With no reply by ${formatDateTime(run.inputs[0].expiresAt)}, it goes on without running merge.`,
     );
@@ -201,12 +397,17 @@ describe("pending inputs in Chat", () => {
     expect(screen.getByRole("button", { name: "Deny" })).toBeTruthy();
   });
 
-  it("names the Slack approvers and shows nested arguments as JSON", async () => {
+  it.each([
+    ["slack", "Slack"], ["telegram", "Telegram"], ["email", "Email"],
+  ])("names an approver in %s and shows nested arguments as JSON", async (adapter, platform) => {
     const args = { source: { branch: "next" } };
-    renderChat([pendingRun("run_1", { tool: "merge", args }, { actor: "channel:slack:U123", kind: "approval" })], slack.name);
+    const channel = `support-${adapter}`;
+    renderChat([pendingRun("run_1", { tool: "merge", args }, { actor: `channel:${adapter}:U123`, kind: "approval" })], channel);
     const toggle = await screen.findByRole("button", { name: "Reply here instead" });
-    expect(screen.getByText(/one of its approvers/).textContent).toContain("support-slack's owner or one of its approvers replies in Slack.");
-    expect(screen.getByText(/"source"/, { selector: "pre" }).textContent).toBe(JSON.stringify(args, null, 2));
+    expect(screen.getByText(/An approver in/).textContent).toContain(`An approver in ${channel} replies in ${platform}.`);
+    expect(screen.getByText(channel).classList.contains("font-mono")).toBe(true);
+    expect(screen.getByRole("term").textContent).toBe("source");
+    expect(screen.getByRole("definition").textContent).toBe(JSON.stringify(args.source, null, 2));
     expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
     fireEvent.click(toggle);
     expect(await screen.findByRole("button", { name: "Approve" })).toBeTruthy();

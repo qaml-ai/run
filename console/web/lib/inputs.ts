@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { onAgentIndexRead } from "./agent-index";
 import { api, type AgentSummary, type PendingInputView, type RunRecord } from "./api";
 
 /**
@@ -8,7 +9,7 @@ import { api, type AgentSummary, type PendingInputView, type RunRecord } from ".
  * reply is addressed to yet, so this reads what the run and its input do say, and stays neutral where they don't.
  */
 export type ReplyFrom =
-  /** Someone in a Slack, Telegram or email conversation: their reply there answers it, and so can the account. */
+  /** The actor looks like a Slack, Telegram or email sender. Only the server knows the run's actual origin. */
   | { kind: "channel"; platform: string }
   /** A user the account's own server named through an HTTP channel: the server answers through the API. */
   | { kind: "server"; user?: string }
@@ -19,7 +20,7 @@ export type ReplyFrom =
   /** No one in particular: anyone on the account can answer, here or from code. */
   | { kind: "anyone" };
 
-const PLATFORMS: Record<string, string> = { slack: "Slack", telegram: "Telegram", email: "email" };
+const PLATFORMS: Record<string, string> = { slack: "Slack", telegram: "Telegram", email: "Email" };
 
 /**
  * Who `input` waits for. Channel turns carry `channel:<adapter>:<sender>` as their actor; any other actor came from
@@ -80,37 +81,71 @@ export function newestInput(runs: readonly RunRecord[]): WaitingOn | undefined {
   return { ...newest, more: pending.length - 1 };
 }
 
-/**
- * What each waiting agent in view asks, and of whom: one read of `/v2/agents/:id/inputs` per row shown, four at a
- * time, kept until the agent changes. The list reads these in place of the row's last message (`useAgentPreviews`),
- * so a waiting row costs no more than any other. `null` when nothing is pending (answered since, or the read failed).
- */
+async function readWaitingInput(id: string, signal: AbortSignal) {
+  try {
+    const response = await api<{ runs?: RunRecord[] }>(`/v2/agents/${encodeURIComponent(id)}/inputs`, { signal });
+    return newestInput(response.runs ?? []) ?? null;
+  } catch {
+    // An empty response (null) can be kept until the agent changes. A failed read needs another try.
+    return undefined;
+  }
+}
+
+/** A waiting row reads its question in place of its last message. Keep at most four reads in flight across pages. */
 export function useWaitingInputs(agents: AgentSummary[]): Record<string, WaitingOn | null> {
-  const cache = useRef(new Map<string, { activity: number; value: WaitingOn | null }>());
-  const [found, setFound] = useState<Record<string, WaitingOn | null>>({});
-  const key = agents.map(agent => `${agent.id}:${agent.updatedAt}`).join("|");
+  const reading = useRef(new Map<string, AbortController>());
+  const [found, setFound] = useState<Record<string, { updatedAt: number; value: WaitingOn | null }>>({});
+  const [failed, setFailed] = useState(() => new Set<string>());
+  const visible: Record<string, WaitingOn | null> = {};
+  const pending = new Map<string, AgentSummary>();
+  for (const agent of agents) {
+    const key = `${agent.id}:${agent.updatedAt}`;
+    const read = found[agent.id];
+    // A newer question can belong to someone else. Hide both parts as soon as the list changes.
+    if (read?.updatedAt === agent.updatedAt) visible[agent.id] = read.value;
+    else if (failed.has(key)) visible[agent.id] = null;
+    else pending.set(key, agent);
+  }
+
+  const retry = failed.size > 0;
   useEffect(() => {
-    let cancelled = false;
-    const pending = agents.filter(agent => cache.current.get(agent.id)?.activity !== agent.updatedAt);
-    const run = async () => {
-      while (pending.length && !cancelled) {
-        const agent = pending.shift()!;
-        let value: WaitingOn | null = null;
-        try {
-          const response = await api<{ runs?: RunRecord[] }>(`/v2/agents/${encodeURIComponent(agent.id)}/inputs`);
-          value = newestInput(response.runs ?? []) ?? null;
-        } catch {
-          // The row keeps its plain "Waiting"; the agent's page says the rest.
-        }
-        if (cancelled) return;
-        cache.current.set(agent.id, { activity: agent.updatedAt, value });
-        setFound(current => ({ ...current, [agent.id]: value }));
-      }
+    if (!retry) return;
+    return onAgentIndexRead(() => setFailed(new Set()));
+  }, [retry]);
+
+  useEffect(() => {
+    const requests = reading.current;
+    return () => {
+      requests.forEach(controller => controller.abort());
+      requests.clear();
     };
-    void Promise.all(Array.from({ length: Math.min(4, pending.length) }, run));
-    return () => { cancelled = true; };
-  }, [key]);
-  return found;
+  }, []);
+
+  const pendingKey = [...pending.keys()].join("|");
+  useEffect(() => {
+    const requests = reading.current;
+    // Paging can keep the first rows on screen. Only abandon a read if its row or version has gone away.
+    for (const [key, controller] of requests) {
+      if (!pending.has(key)) {
+        controller.abort();
+        requests.delete(key);
+      }
+    }
+    for (const [key, { id, updatedAt }] of pending) {
+      if (requests.size >= 4) break;
+      if (requests.has(key)) continue;
+      const controller = new AbortController();
+      requests.set(key, controller);
+      const { signal } = controller;
+      void readWaitingInput(id, signal).then(value => {
+        if (signal.aborted) return;
+        requests.delete(key);
+        if (value === undefined) setFailed(current => new Set(current).add(key));
+        else setFound(current => ({ ...current, [id]: { updatedAt, value } }));
+      });
+    }
+  }, [pendingKey]);
+  return visible;
 }
 
 /**
@@ -119,10 +154,13 @@ export function useWaitingInputs(agents: AgentSummary[]): Record<string, Waiting
  * so the row says the app or the reader, never "anyone on your account" (that the account *can* reply is the agent
  * page's to say). The agent's page says it in full.
  */
-export function replyFromShort(from: ReplyFrom): string {
+export function replyFromShort(from: ReplyFrom, kind: PendingInputView["kind"]): string {
   switch (from.kind) {
     case "anyone": return "You or your app replies";
-    case "channel": return from.platform === "email" ? "Sender replies by email" : `Sender replies in ${from.platform}`;
+    case "channel":
+      // The sender may not be allowed to approve a tool call.
+      if (kind === "approval") return `Approver replies in ${from.platform}`;
+      return from.platform === "Email" ? "Sender replies by email" : `Sender replies in ${from.platform}`;
     case "server": return "Your server replies";
     case "actor": return "Your app's user replies";
     case "code": return "Your app replies";

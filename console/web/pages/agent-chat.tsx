@@ -13,6 +13,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   api,
+  ApiError,
   v2Path,
   type AgentEventRecord,
   type PendingInputView,
@@ -158,9 +159,8 @@ function whoReplies(from: ReplyFrom, { approval, channel, tool, form }: { approv
       if (form) return "It needs a form or a sign-in the console can't show yet, so your app replies.";
       return approval ? "Anyone on your account can approve or deny it here." : "Anyone on your account can reply here.";
     case "channel":
-      // In a channel only its owner or approvers may approve; the person who wrote replies to a question.
-      if (approval) return <>{where}'s owner or one of its approvers replies in {from.platform === "email" ? "the email thread" : from.platform}.</>;
-      if (from.platform === "email") return <>The person who wrote to {where} replies by email.</>;
+      if (approval) return <>An approver in {where} replies in {from.platform}.</>;
+      if (from.platform === "Email") return <>The person who wrote to {where} replies by email.</>;
       return <>The person who wrote in {where} replies in {from.platform}.</>;
     case "server":
       return from.user
@@ -173,22 +173,19 @@ function whoReplies(from: ReplyFrom, { approval, channel, tool, form }: { approv
   }
 }
 
-/**
- * A tool call's arguments: a flat object as name and value pairs, which reads without knowing JSON; anything nested
- * as JSON.
- */
+/** Whitespace can change a command, and a comma can be part of an array item. Keep each argument intact. */
+const argumentText = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value, null, 2);
+
 function ToolArgs({ args }: { args: unknown }) {
-  const flat = args && typeof args === "object" && !Array.isArray(args)
-    && Object.values(args).every(value => value === null || typeof value !== "object" || (Array.isArray(value) && value.every(item => typeof item !== "object")));
-  if (!flat) {
-    return <pre className="bg-muted max-h-40 overflow-auto border px-3 py-2 font-mono text-xs/5">{JSON.stringify(args, null, 2)}</pre>;
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return <pre className="bg-muted max-h-40 overflow-auto border px-3 py-2 font-mono text-xs/5 break-words whitespace-pre-wrap">{argumentText(args)}</pre>;
   }
   return (
     <dl className="bg-muted grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border px-3 py-2 text-[13px]/5">
-      {Object.entries(args as Record<string, unknown>).map(([name, value]) => (
+      {Object.entries(args).map(([name, value]) => (
         <Fragment key={name}>
           <dt className="text-muted-foreground font-mono text-xs/5">{name}</dt>
-          <dd className="min-w-0 break-words">{Array.isArray(value) ? value.join(", ") : String(value)}</dd>
+          <dd className="min-w-0 font-mono break-words whitespace-pre-wrap">{argumentText(value)}</dd>
         </Fragment>
       ))}
     </dl>
@@ -234,7 +231,9 @@ function PendingInputCard({
       });
       onResolved(payload.approved !== false);
     } catch (caught) {
-      setError((caught as Error).message);
+      setError(caught instanceof ApiError && caught.status === 403 && caught.code === "input_actor_mismatch"
+        ? "Only the person this question is for can reply. The console can't reply for them."
+        : (caught as Error).message);
     } finally {
       setBusy(false);
     }
@@ -252,12 +251,15 @@ function PendingInputCard({
       ? inputText(input)
       : approval ? `${agentName} wants an approval to go on.` : `${agentName} needs a reply to go on.`;
 
-  // An MCP server's form or sign-in can't be filled in here; in a channel, its person still finishes it there.
-  const form = prompt.elicitation !== undefined;
-  const who = whoReplies(from, { approval, channel: channelName, tool, form });
+  // A channel can point someone to a sign-in URL, but its text replies can't supply a form's structured answer.
+  const elicitation = prompt.elicitation as { mode?: string } | undefined;
+  const channelForm = from.kind === "channel" && elicitation?.mode === "form";
+  const who = channelForm
+    ? `This question is a form, which can't be answered from ${from.platform} or here. Answer it through the API.`
+    : whoReplies(from, { approval, channel: channelName, tool, form: elicitation !== undefined });
   const after = approval ? <>it goes on without running {tool ? <Mono>{tool}</Mono> : "the tool"}</> : "it goes on without one";
   // Where only the account's app can reply, the docs say how.
-  const docs = !here && from.kind !== "channel";
+  const docs = !here && (from.kind !== "channel" || channelForm);
   const opened = useRef<HTMLDivElement>(null);
 
   const controls = approval ? (
