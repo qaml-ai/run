@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { Check, CircleStop, Code, Copy, Eraser, Minimize2, Trash2 } from "lucide-react";
 import { ChannelAgentInfo, ChannelOrigin, DefinitionChannels, TestConversationNote } from "@/components/agent-channels";
 import { CallFromCodeDialog } from "@/components/agent-code";
@@ -21,12 +21,14 @@ import { routeFor, usePageName } from "@/lib/nav";
 import { Link, navigate, useNavigationGuard, usePath } from "@/lib/router";
 import { formatDuration, formatUsd } from "@/lib/format";
 import { STATUS, type StatusDisplay } from "@/lib/status";
-import { cn } from "@/lib/utils";
+import { cn, lazyNamed } from "@/lib/utils";
 import { ConsoleAgentChat } from "./agent-chat";
-import { AgentSchedules } from "./agent-schedules";
-import { AgentFiles } from "./agent/files";
-import { AgentRuns } from "./agent/runs";
-import { AgentSettings, draftIsDirty, type SettingsDraft } from "./agent/settings";
+import { draftIsDirty, type SettingsDraft } from "./agent/settings-save";
+
+const AgentSchedules = lazyNamed(() => import("./agent-schedules"), "AgentSchedules");
+const AgentFiles = lazyNamed(() => import("./agent/files"), "AgentFiles");
+const AgentRuns = lazyNamed(() => import("./agent/runs"), "AgentRuns");
+const AgentSettings = lazyNamed(() => import("./agent/settings"), "AgentSettings");
 
 const TABS = [
   { tab: undefined, label: "Chat" },
@@ -233,20 +235,28 @@ export function AgentPage({ id }: { id: string }) {
       )}
 
       {current === "runs" ? (
-        <AgentRuns agent={data} />
+        <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+          <AgentRuns agent={data} />
+        </Suspense>
       ) : current === "files" ? (
-        <AgentFiles agent={data} onRepoReady={() => void agent.reload()} />
+        <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+          <AgentFiles agent={data} onRepoReady={() => void agent.reload()} />
+        </Suspense>
       ) : current === "schedules" ? (
-        <AgentSchedules agentId={data.id} />
+        <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+          <AgentSchedules agentId={data.id} />
+        </Suspense>
       ) : current === "settings" ? (
-        <AgentSettings
-          agent={data}
-          draft={draft}
-          onDraftChange={setDraft}
-          onSaved={() => agent.reload()}
-          onClear={() => setDialog("clear")}
-          onDelete={() => setDialog("delete")}
-        />
+        <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+          <AgentSettings
+            agent={data}
+            draft={draft}
+            onDraftChange={setDraft}
+            onSaved={() => agent.reload()}
+            onClear={() => setDialog("clear")}
+            onDelete={() => setDialog("delete")}
+          />
+        </Suspense>
       ) : (
         <ConsoleAgentChat
           key={`${data.id}:${chatEpoch}`}

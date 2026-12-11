@@ -29,6 +29,64 @@ export interface AgentEdits {
   builtins?: BuiltinSuite[];
 }
 
+/** What the form holds that differs from the agent, as typed. The agent page keeps it, so it survives a tab switch. */
+export interface SettingsDraft {
+  instructions?: string;
+  model?: string;
+  builtins?: BuiltinSuite[];
+  spendLimit?: string;
+}
+
+const DRAFT_KEY: Record<SettingsField, keyof SettingsDraft> = {
+  instructions: "instructions",
+  model: "model",
+  builtins: "builtins",
+  spendLimitUsd: "spendLimit",
+};
+
+/**
+ * The draft after a save of `submitted`: a saved field goes only while it still holds what was sent. One typed while
+ * the save (or the reload after it) was on its way stays, unsaved (#1453).
+ */
+export function draftAfterSave(current: SettingsDraft, submitted: SettingsDraft, saved: readonly SettingsField[]): SettingsDraft {
+  const left = { ...current };
+  for (const field of saved) {
+    const key = DRAFT_KEY[field];
+    if (JSON.stringify(current[key]) === JSON.stringify(submitted[key])) delete left[key];
+  }
+  return left;
+}
+
+/** "$8.50" typed as "8.5", "8.50" or "$8.50"; undefined unless it's a finite amount of $0 or more. */
+function parseAmount(text: string): number | undefined {
+  const clean = text.trim().replace(/^\$/, "");
+  if (!/^\d+(\.\d+)?$/.test(clean)) return undefined;
+  const value = Number(clean);
+  return Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/** The edits a draft asks for, parsed; and whether every edited field is valid. */
+export function draftEdits(agent: AgentDetail, draft: SettingsDraft) {
+  const spend = draft.spendLimit === undefined ? undefined : parseAmount(draft.spendLimit);
+  const edits: AgentEdits = {
+    instructions: draft.instructions,
+    model: draft.model,
+    builtins: draft.builtins,
+    spendLimitUsd: spend,
+  };
+  const problems = {
+    model: draft.model !== undefined && !draft.model.trim() ? "Pick a model." : undefined,
+    spendLimit: draft.spendLimit !== undefined && spend === undefined ? "Use an amount of $0 or more, like 10 or 2.50." : undefined,
+  };
+  return { changed: changedEdits(agent, edits), problems };
+}
+
+/** True when the draft has anything to save or to fix. */
+export function draftIsDirty(agent: AgentDetail, draft: SettingsDraft) {
+  const { changed, problems } = draftEdits(agent, draft);
+  return Object.keys(changed).length > 0 || !!problems.model || !!problems.spendLimit;
+}
+
 export interface SaveStep {
   fields: SettingsField[];
   method: "PATCH" | "PUT";

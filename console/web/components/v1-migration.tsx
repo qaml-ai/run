@@ -3,7 +3,7 @@ import { Check, Github, Info, PackageCheck } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { GoogleMark } from "@/components/brand";
+import { GoogleMark } from "@/components/ui/logo";
 import { ErrorAlert } from "@/components/common";
 import { Tag } from "@/components/status";
 import { api, useApi, type ApiToken, type ProviderEntry } from "@/lib/api";

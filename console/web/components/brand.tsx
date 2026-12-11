@@ -3,12 +3,10 @@ import { DitherAurora, DitherLiquid, TONES } from "@/components/dither";
 import { DitherPanel } from "@/components/ui/dither-panel";
 import { Eyebrow } from "@/components/ui/eyebrow";
 import { useArtTheme } from "@/hooks/use-art-theme";
-import { cn } from "@/lib/utils";
+import { cn, PIXEL_STYLE } from "@/lib/utils";
 
 /** CamelCool, the display face: only the first-session moments console/DESIGN.md lists use it. */
 export const DISPLAY_STYLE = { fontFamily: '"CamelCool", "Silkscreen", monospace', fontWeight: 400 } as const;
-/** Silkscreen, the pixel face of eyebrows, badges, table heads and brand buttons. */
-export const PIXEL_STYLE = { fontFamily: '"Silkscreen", monospace' } as const;
 /** A ground-colored glow for copy that sits on dither art. */
 export const GLOW = "[text-shadow:0_0_16px_rgba(246,244,238,0.85)] dark:[text-shadow:0_0_16px_rgba(11,11,12,0.85)]";
 
@@ -90,14 +88,5 @@ export function StatusPanel({ code, label, detail, action }: { code: string; lab
         </div>
       </div>
     </div>
-  );
-}
-
-/** Google's "G", in the text color: the console is monochrome. */
-export function GoogleMark({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" className={className} aria-hidden="true" fill="currentColor">
-      <path d="M12 10.2v3.9h5.5c-.2 1.3-1.6 3.9-5.5 3.9-3.3 0-6-2.7-6-6.1s2.7-6.1 6-6.1c1.9 0 3.1.8 3.8 1.5l2.6-2.5C16.8 3.3 14.6 2.3 12 2.3 6.6 2.3 2.3 6.6 2.3 12s4.3 9.7 9.7 9.7c5.6 0 9.3-3.9 9.3-9.5 0-.6-.1-1.1-.2-1.6H12z" />
-    </svg>
   );
 }

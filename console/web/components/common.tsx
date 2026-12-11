@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { AlertCircle, Check, ChevronDown, Copy } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -6,10 +6,9 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
-import { PIXEL_STYLE, StatusPanel } from "@/components/brand";
 import { DocsLink } from "@/components/info-tip";
 import type { DocsPage } from "@/lib/docs";
-import { cn } from "@/lib/utils";
+import { cn, PIXEL_STYLE } from "@/lib/utils";
 
 export { DetailHeader, LinkTabs, PageHeader, TabIntro } from "@/components/page-header";
 
@@ -33,17 +32,6 @@ export function Stats({ items, columns = 4 }: {
       ))}
     </dl>
   );
-}
-
-/** A page that fails to render shows an error in place of itself; the rest of the console stays usable. */
-export class PageErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
-  state = { failed: false };
-  static getDerivedStateFromError() { return { failed: true }; }
-  render() {
-    if (!this.state.failed) return this.props.children;
-    return <StatusPanel code="ERROR" label="Something went wrong" detail="The request could not be completed."
-      action={<Button onClick={() => location.reload()}>Reload</Button>} />;
-  }
 }
 
 export function ErrorAlert({ error, title = "Something went wrong", className }: { error?: { message: string } | string; title?: string; className?: string }) {
