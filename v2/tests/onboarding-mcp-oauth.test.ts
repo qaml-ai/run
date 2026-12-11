@@ -178,13 +178,23 @@ async function firstSession(stack: Stack, token: string, label: string, mcpOrigi
   const initMsg = await readMcp(init);
   assert.equal(initMsg.result?.serverInfo?.name, "camelrun");
   assert.ok(initMsg.result?.capabilities?.tools, "the server offers tools");
+  assert.ok(initMsg.result?.capabilities?.resources, "the server offers resources");
   // The instructions open with the first-time path, so an assistant knows what to do after connecting.
   assert.match(String(initMsg.result?.instructions ?? ""), /^First time\? Create an agent .*start_agent.*upsert_agent.*send_message/s);
   const initialized = await mcpPost(stack, token, { jsonrpc: "2.0", method: "notifications/initialized" }, { origin: mcpOrigin, sessionId });
   assert.ok(initialized.status === 202 || initialized.status === 200, `notifications/initialized: ${initialized.status}`);
   await initialized.body?.cancel();
 
-  const list = await readMcp(await mcpPost(stack, token, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, { origin: mcpOrigin, sessionId }));
+  const resources = await readMcp(await mcpPost(stack, token, { jsonrpc: "2.0", id: 20, method: "resources/list", params: {} }, { origin: mcpOrigin, sessionId }));
+  assert.ok(Array.isArray(resources.result?.resources) && resources.result.resources.length > 0, "resources/list returns docs");
+  const prompts = await readMcp(await mcpPost(stack, token, { jsonrpc: "2.0", id: 21, method: "prompts/list", params: {} }, { origin: mcpOrigin, sessionId }));
+  assert.ok(Array.isArray(prompts.result?.prompts), "prompts/list succeeds");
+
+  const list = await readMcp(
+    await mcpPost(stack, token, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, {
+      origin: mcpOrigin, sessionId, headers: { "MCP-Protocol-Version": "2026-11-05" },
+    }),
+  );
   const tools = (list.result?.tools ?? []) as Array<{ name: string; inputSchema?: Record<string, any> }>;
   const names = new Set(tools.map((tool) => tool.name));
   for (const name of FIRST_SESSION_TOOLS) assert.ok(names.has(name), `tools/list for ${label} is missing ${name}: ${[...names].join(", ")}`);
