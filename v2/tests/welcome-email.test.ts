@@ -1,0 +1,500 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+import { queueWelcomeEmail, sendWelcomeEmail, welcomeEmailEnabled } from "../worker/src/account-email/send.ts";
+import { memoryOutbox } from "../worker/src/email/outbox.ts";
+import {
+  renderWelcomeEmail, WELCOME_EMAIL_LINKS, WELCOME_EMAIL_REPLY_TO,
+  WELCOME_EMAIL_SUBJECT, WELCOME_EMAIL_TAG, welcomeEmailMessage,
+} from "../worker/src/email/templates/welcome.ts";
+import type { Env } from "../worker/src/types.ts";
+import { cookieJar, ORIGIN, signUpWithProvider, startOnboardingStack, teamBrowser, type Stack } from "./helpers/onboarding.ts";
+
+const EXPECTED_TEXT = [
+  "Hey,",
+  "",
+  "Thanks for signing up for camelRun. Here are the docs to get started: https://run.camelai.com/docs (or jump straight into the quickstart: https://camelai.com/docs/camelrun/quickstart).",
+  "",
+  "If you run into anything or want to talk through what you're building, just reply to this email. You can also grab time with me here: https://calendar.app.google/VhZUfhtgwCQg5RRC8.",
+  "",
+  "Miguel",
+].join("\n");
+
+test("welcome email constants and rendering match Miguel's approved copy", () => {
+  assert.equal(WELCOME_EMAIL_TAG, "welcome");
+  assert.equal(WELCOME_EMAIL_SUBJECT, "Welcome to camelRun");
+  assert.equal(WELCOME_EMAIL_REPLY_TO, "miguel@camelai.com");
+  assert.deepEqual(WELCOME_EMAIL_LINKS, {
+    docs: "https://run.camelai.com/docs",
+    quickstart: "https://camelai.com/docs/camelrun/quickstart",
+    calendar: "https://calendar.app.google/VhZUfhtgwCQg5RRC8",
+  });
+
+  const rendered = renderWelcomeEmail();
+  assert.equal(rendered.subject, "Welcome to camelRun");
+  assert.equal(rendered.text, EXPECTED_TEXT);
+  assert.ok(!/<img\b/i.test(rendered.html), "no tracking images");
+  assert.ok(!/unsubscribe/i.test(rendered.html), "personal note without marketing boilerplate");
+  for (const url of Object.values(WELCOME_EMAIL_LINKS)) {
+    assert.ok(rendered.html.includes(`<a href="${url}">${url}</a>`), `expected clickable link for ${url}`);
+  }
+  assert.ok(rendered.html.includes("<p>Hey,</p>"));
+  assert.ok(rendered.html.includes("<p>Miguel</p>"));
+
+  const msg = welcomeEmailMessage("new.user@example.com");
+  assert.equal(msg.to, "new.user@example.com");
+  assert.equal(msg.tag, "welcome");
+  assert.equal(msg.replyTo, "miguel@camelai.com");
+  assert.equal(msg.subject, "Welcome to camelRun");
+  assert.equal(msg.text, EXPECTED_TEXT);
+  assert.equal(msg.fromName, undefined);
+});
+
+test("welcome email helper gates on WELCOME_EMAIL_ENABLED, configuration, daily cap, and swallows errors without logging addresses", async t => {
+  assert.equal(welcomeEmailEnabled({}), false);
+  assert.equal(welcomeEmailEnabled({ WELCOME_EMAIL_ENABLED: "false" }), false);
+  assert.equal(welcomeEmailEnabled({ WELCOME_EMAIL_ENABLED: "0" }), false);
+  assert.equal(welcomeEmailEnabled({ WELCOME_EMAIL_ENABLED: "true" }), true);
+
+  let directoryCalls = 0;
+  let queued = 0;
+  const pending: Promise<void>[] = [];
+  const ctx: Pick<ExecutionContext, "waitUntil"> = {
+    waitUntil(p) {
+      queued++;
+      pending.push(Promise.resolve(p));
+    },
+  };
+  const stubEnv = (overrides: Partial<Env> = {}): Env => ({
+    EMAIL_OUTBOX: "memory",
+    WELCOME_EMAIL_ENABLED: "true",
+    TENANT_DO: {
+      idFromName: (id: string) => id,
+      get: () => ({
+        claimWelcomeEmail: async () => {
+          directoryCalls++;
+          return { claimed: true, email: "secret-person@example.com" };
+        },
+      }),
+    },
+    SIGNUP_GUARD_DO: {
+      getByName: () => ({
+        take: async () => ({ allowed: true, retryAfter: 0 }),
+      }),
+    },
+    ...overrides,
+  } as unknown as Env);
+
+  // Disabled for self-hosters by default.
+  await sendWelcomeEmail(stubEnv({ WELCOME_EMAIL_ENABLED: undefined }), "usr_1");
+  queueWelcomeEmail(ctx, stubEnv({ WELCOME_EMAIL_ENABLED: undefined }), "usr_1");
+  // Disabled when EMAIL is unbound and EMAIL_OUTBOX is not memory.
+  await sendWelcomeEmail(stubEnv({ EMAIL_OUTBOX: undefined, EMAIL: undefined }), "usr_1");
+  queueWelcomeEmail(ctx, stubEnv({ EMAIL_OUTBOX: undefined, EMAIL: undefined }), "usr_1");
+  assert.equal(directoryCalls, 0);
+  assert.equal(queued, 0);
+
+  // Respects the global daily account-email cap.
+  const logs: string[] = [];
+  t.mock.method(console, "log", (line: string) => logs.push(line));
+  const cappedOutbox = memoryOutbox({ EMAIL_OUTBOX: "memory" } as Env)!;
+  t.after(() => { cappedOutbox.length = 0; });
+  await sendWelcomeEmail(stubEnv({
+    SIGNUP_GUARD_DO: { getByName: () => ({ take: async () => ({ allowed: false, retryAfter: 60 }) }) } as unknown as Env["SIGNUP_GUARD_DO"],
+  }), "usr_capped");
+  assert.equal(cappedOutbox.length, 0);
+  assert.ok(logs.some(line => line.includes('"event":"account_email"') && line.includes('"purpose":"welcome"') && line.includes('"result":"capped"')));
+
+  // Swallows claim throw in waitUntil without leaking address.
+  queueWelcomeEmail(ctx, stubEnv({
+    TENANT_DO: {
+      idFromName: (id: string) => id,
+      get: () => ({ claimWelcomeEmail: async () => { throw new Error("claim boom secret-person@example.com"); } }),
+    } as unknown as Env["TENANT_DO"],
+  }), "usr_fail_claim");
+  // Swallows missing RPC method during deferred rollout.
+  queueWelcomeEmail(ctx, stubEnv({
+    TENANT_DO: {
+      idFromName: (id: string) => id,
+      get: () => ({ claimWelcomeEmail: async () => { throw new Error('RPC receiver does not implement the method "claimWelcomeEmail"'); } }),
+    } as unknown as Env["TENANT_DO"],
+  }), "usr_skew");
+  // Swallows send failure.
+  queueWelcomeEmail(ctx, stubEnv({
+    EMAIL_OUTBOX: undefined,
+    EMAIL: { send: async () => { throw Object.assign(new Error("E_VALIDATION_ERROR secret-person@example.com"), { code: "E_VALIDATION_ERROR" }); } },
+  }), "usr_fail_send");
+
+  await Promise.all(pending);
+  assert.equal(queued, 3);
+  assert.ok(logs.some(line => line.includes('"purpose":"welcome"') && line.includes('"result":"upgrade_pending"')));
+  assert.ok(logs.filter(line => line.includes('"purpose":"welcome"') && line.includes('"result":"failed"')).length >= 2);
+  assert.equal(logs.some(line => line.includes("secret-person@example.com")), false, "must never log email addresses");
+});
+
+type OutboxMail = { to: string; subject: string; text: string; html: string; replyTo?: string; fromName?: string; tag: string };
+type Session = { email: string; apiKey: string; tenantId: string; accountId?: string; created?: boolean };
+
+test("welcome email lifecycle in workerd (OAuth, password verify/reset, invites, failures, concurrency, legacy, self-host)", { timeout: 180_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "welcome-email-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = join(dir, "wrangler.json");
+  const adminKey = crypto.randomUUID();
+  writeFileSync(config, JSON.stringify({
+    name: "welcome-email-test",
+    main: fileURLToPath(new URL("./fixtures/account-email-worker.ts", import.meta.url)),
+    compatibility_date: "2026-11-05",
+    compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+    vars: {
+      ADMIN_SECRET: adminKey,
+      VAULT_SECRET: crypto.randomUUID(),
+      EMAIL_OUTBOX: "memory",
+      PUBLIC_HOSTNAMES: "primary.test",
+      AUTH_RATE_LIMIT_ENABLED: "false",
+      WELCOME_EMAIL_ENABLED: "true",
+    },
+    durable_objects: {
+      bindings: [
+        { name: "TENANT_DO", class_name: "TenantDO" },
+        { name: "AGENT_DO", class_name: "AgentDO" },
+        { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
+      ],
+    },
+    migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "SignupGuardDO"] }],
+  }));
+  const worker = await unstable_startWorker({
+    config,
+    dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false },
+  });
+  t.after(() => worker.dispose());
+
+  const origin = "https://worker.internal.test";
+  const base = "/v2/admin/console/";
+  const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+    worker.fetch(origin + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Admin-Key": adminKey, ...headers },
+      body: JSON.stringify(body),
+    });
+  const admin = (path: string, body: unknown, headers: Record<string, string> = {}) => post(base + path, body, headers);
+  const route = (path: string, body: unknown, headers: Record<string, string> = {}) => admin("account-email/" + path, body, headers);
+  const ok = async <T>(response: ReturnType<typeof worker.fetch>, status = 200) => {
+    const res = await response;
+    assert.equal(res.status, status);
+    return res.json() as Promise<T>;
+  };
+  const outbox = async () =>
+    (await ok<{ messages: OutboxMail[] }>(worker.fetch(origin + "/v2/admin/email/outbox", { headers: { "X-Admin-Key": adminKey } }))).messages;
+  const welcomesFor = async (email: string) => (await outbox()).filter(m => m.to === email && m.tag === "welcome");
+  const tokenFrom = async (email: string, purpose: "verify" | "reset") => {
+    const msg = (await outbox()).filter(m => m.to === email && m.tag === "account_" + purpose).at(-1);
+    assert.ok(msg, `expected ${purpose} email`);
+    const match = msg.text.match(/https:\/\/[^/]+\/console\/(?:verify-email|reset-password)\/([A-Za-z0-9_-]{43})(?![A-Za-z0-9_-])/);
+    assert.ok(match, "expected token link");
+    return match[1]!;
+  };
+  const me = (apiKey: string) => worker.fetch(origin + "/v2/me", { headers: { Authorization: "Bearer " + apiKey } });
+  const assertWelcomeShape = (msg: OutboxMail, to: string) => {
+    assert.equal(msg.to, to);
+    assert.equal(msg.tag, "welcome");
+    assert.equal(msg.subject, "Welcome to camelRun");
+    assert.equal(msg.replyTo, "miguel@camelai.com");
+    assert.equal(msg.fromName, undefined);
+    assert.equal(msg.text, EXPECTED_TEXT);
+    for (const url of Object.values(WELCOME_EMAIL_LINKS)) {
+      assert.ok(msg.text.includes(url));
+      assert.ok(msg.html.includes(`href="${url}"`));
+    }
+  };
+  const password = crypto.randomUUID();
+  const teams = { "x-test-teams": "1" };
+
+  await t.test("(a)+(b) OAuth first-time signup sends once and repeat logins do not send again", async () => {
+    // Google (teams off)
+    const googleEmail = "oauth-google@example.com";
+    const first = await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-1", email: googleEmail, emailVerified: true,
+    }));
+    assert.equal(first.created, true);
+    assert.equal((await me(first.apiKey)).status, 200);
+    const msgs = await welcomesFor(googleEmail);
+    assert.equal(msgs.length, 1);
+    assertWelcomeShape(msgs[0]!, googleEmail);
+
+    const repeat = await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-1", email: googleEmail, emailVerified: true,
+    }));
+    assert.equal(repeat.created, false);
+    assert.equal((await welcomesFor(googleEmail)).length, 1);
+
+    // GitHub (teams on)
+    const ghEmail = "oauth-github@example.com";
+    const gh1 = await ok<Session>(admin("oauth-login", {
+      provider: "github", externalId: "gh-1", email: ghEmail, emailVerified: true, login: "ghuser",
+    }, teams));
+    assert.equal(gh1.created, true);
+    assert.equal((await welcomesFor(ghEmail)).length, 1);
+    assertWelcomeShape((await welcomesFor(ghEmail))[0]!, ghEmail);
+
+    const gh2 = await ok<Session>(admin("oauth-login", {
+      provider: "github", externalId: "gh-1", email: ghEmail, emailVerified: true, login: "ghuser",
+    }, teams));
+    assert.equal(gh2.created, false);
+    assert.equal((await welcomesFor(ghEmail)).length, 1);
+
+    // Invited OAuth signup (teams on)
+    const invitedEmail = "invited-oauth@example.com";
+    const invites = await ok<{ invites: { url: string }[] }>(worker.fetch(origin + "/v2/team/invites", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + gh1.apiKey, "Content-Type": "application/json", ...teams },
+      body: JSON.stringify({ emails: [invitedEmail], role: "member" }),
+    }));
+    const teamInvite = new URL(invites.invites[0]!.url).pathname.split("/").pop()!;
+    const invited = await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-invited", email: invitedEmail, emailVerified: true, teamInvite,
+    }, teams));
+    assert.equal(invited.created, true);
+    assert.equal((await welcomesFor(invitedEmail)).length, 1);
+    assertWelcomeShape((await welcomesFor(invitedEmail))[0]!, invitedEmail);
+    // Repeat sign-in after joining team sends nothing more.
+    await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-invited", email: invitedEmail, emailVerified: true,
+    }, teams));
+    assert.equal((await welcomesFor(invitedEmail)).length, 1);
+  });
+
+  await t.test("(c) send failure, held send, claim failure, and skew never fail signup or leak addresses", async () => {
+    const failSendEmail = "fail-send-welcome@example.com";
+    const s1 = await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-fail-send", email: failSendEmail, emailVerified: true,
+    }, { "x-test-fail-send": "1" }));
+    assert.equal((await me(s1.apiKey)).status, 200);
+    assert.equal((await welcomesFor(failSendEmail)).length, 0);
+
+    const heldEmail = "held-welcome@example.com";
+    const heldRes = await admin("oauth-login", {
+      provider: "google", externalId: "g-held", email: heldEmail, emailVerified: true,
+    }, { "x-test-mail-delivery": "held" });
+    assert.equal(heldRes.status, 200);
+    assert.equal(JSON.parse(heldRes.headers.get("x-test-attempts")!).length, 1);
+
+    const failClaimEmail = "fail-claim-welcome@example.com";
+    assert.equal((await post("/_test/fail-welcome-claim", {})).status, 204);
+    const s2 = await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-fail-claim", email: failClaimEmail, emailVerified: true,
+    }));
+    assert.equal((await me(s2.apiKey)).status, 200);
+    assert.equal((await welcomesFor(failClaimEmail)).length, 0);
+
+    const skewEmail = "skew-welcome@example.com";
+    assert.equal((await post("/_test/skew", true)).status, 204);
+    const s3 = await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-skew", email: skewEmail, emailVerified: true,
+    }));
+    assert.equal((await me(s3.apiKey)).status, 200);
+    assert.equal((await post("/_test/skew", false)).status, 204);
+    assert.equal((await welcomesFor(skewEmail)).length, 0);
+
+    const check = await ok<{ leaked: boolean }>(post("/_test/log-check", [failSendEmail, heldEmail, failClaimEmail, skewEmail]));
+    assert.equal(check.leaked, false);
+    const { lines } = await ok<{ lines: string[] }>(post("/_test/diagnostics", {}));
+    assert.ok(lines.some(l => l.includes('"event":"account_email"') && l.includes('"purpose":"welcome"') && l.includes('"result":"upgrade_pending"')));
+  });
+
+  await t.test("(d) password signup sends after verification (including invite and reset) and not before", async () => {
+    const pwEmail = "pw-verify-welcome@example.com";
+    const signed = await ok<Session & { signupAccountId: string }>(admin("password-signup", {
+      email: pwEmail, password,
+    }), 201);
+    assert.equal((await welcomesFor(pwEmail)).length, 0, "no welcome email before verification");
+    const verifyToken = await tokenFrom(pwEmail, "verify");
+
+    // Unbound click (sign_in_required) must not verify or send welcome.
+    const unbound = await ok<{ status: string }>(route("verify", { token: verifyToken }));
+    assert.equal(unbound.status, "sign_in_required");
+    assert.equal((await welcomesFor(pwEmail)).length, 0);
+
+    // Bound verify sends welcome once.
+    const verified = await ok<{ status: string }>(route("verify", { token: verifyToken, signupAccountId: signed.signupAccountId }));
+    assert.equal(verified.status, "verified");
+    assert.equal((await welcomesFor(pwEmail)).length, 1);
+    assertWelcomeShape((await welcomesFor(pwEmail))[0]!, pwEmail);
+
+    // Repeat verify, password login, and linking Google do not send again.
+    assert.equal((await ok<{ status: string }>(route("verify", { token: verifyToken, signupAccountId: signed.signupAccountId }))).status, "already_verified");
+    await ok<Session>(admin("password-login", { email: pwEmail, password }));
+    await ok<Session>(admin("oauth-login", { provider: "google", externalId: "g-linked-pw", email: pwEmail, emailVerified: true }));
+    assert.equal((await welcomesFor(pwEmail)).length, 1);
+
+    // Invited password signup (teams on)
+    const inviter = await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-inviter", email: "inviter-pw@example.com", emailVerified: true,
+    }, teams));
+    const invitedPwEmail = "invited-pw@example.com";
+    const teamInv = await ok<{ invites: { url: string }[] }>(worker.fetch(origin + "/v2/team/invites", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + inviter.apiKey, "Content-Type": "application/json", ...teams },
+      body: JSON.stringify({ emails: [invitedPwEmail], role: "member" }),
+    }));
+    const teamInvite = new URL(teamInv.invites[0]!.url).pathname.split("/").pop()!;
+    const invitedSignup = await ok<{ signupAccountId: string }>(admin("password-signup", {
+      email: invitedPwEmail, password, teamInvite,
+    }, teams), 201);
+    assert.equal((await welcomesFor(invitedPwEmail)).length, 0);
+    const invVerifyTok = await tokenFrom(invitedPwEmail, "verify");
+    const invVerified = await ok<{ status: string; joined?: { teamId: string } }>(
+      route("verify", { token: invVerifyTok, signupAccountId: invitedSignup.signupAccountId }, teams),
+    );
+    assert.equal(invVerified.status, "verified");
+    assert.ok(invVerified.joined?.teamId);
+    assert.equal((await welcomesFor(invitedPwEmail)).length, 1);
+
+    // Unverified password signup verified via password reset sends once on first reset, never on second reset.
+    const resetVerifyEmail = "pw-reset-verify@example.com";
+    await ok<Session>(admin("password-signup", { email: resetVerifyEmail, password }), 201);
+    assert.equal((await welcomesFor(resetVerifyEmail)).length, 0);
+    await ok(route("forgot", { email: resetVerifyEmail }), 202);
+    const resetTok1 = await tokenFrom(resetVerifyEmail, "reset");
+    await ok<Session>(route("reset", { token: resetTok1, password: crypto.randomUUID() }));
+    assert.equal((await welcomesFor(resetVerifyEmail)).length, 1);
+    await ok(route("forgot", { email: resetVerifyEmail }), 202);
+    const resetTok2 = await tokenFrom(resetVerifyEmail, "reset");
+    await ok<Session>(route("reset", { token: resetTok2, password: crypto.randomUUID() }));
+    assert.equal((await welcomesFor(resetVerifyEmail)).length, 1);
+  });
+
+  await t.test("(e) concurrent duplicate triggers send at most once", async () => {
+    const email = "concurrent-trigger@example.com";
+    const s = await ok<Session & { signupAccountId: string }>(admin("password-signup", { email, password }, teams), 201);
+    assert.equal((await welcomesFor(email)).length, 0);
+    const tok = await tokenFrom(email, "verify");
+    // Unblock welcome claim by verifying WITHOUT welcome trigger (x-test-welcome: 0), then fire 5 concurrent triggers.
+    assert.equal((await ok<{ status: string }>(route("verify", { token: tok, signupAccountId: s.signupAccountId }, { ...teams, "x-test-welcome": "0" }))).status, "verified");
+    assert.equal((await welcomesFor(email)).length, 0);
+    assert.equal((await post("/_test/trigger-welcome", { accountId: s.signupAccountId, count: 5 })).status, 204);
+    assert.equal((await welcomesFor(email)).length, 1);
+
+    // Concurrent identical OAuth signups send once.
+    const raceEmail = "concurrent-oauth@example.com";
+    const [r1, r2] = await Promise.all([
+      ok<Session>(admin("oauth-login", { provider: "google", externalId: "g-race", email: raceEmail, emailVerified: true }, teams)),
+      ok<Session>(admin("oauth-login", { provider: "google", externalId: "g-race", email: raceEmail, emailVerified: true }, teams)),
+    ]);
+    assert.equal(r1.tenantId, r2.tenantId);
+    assert.equal((await welcomesFor(raceEmail)).length, 1);
+  });
+
+  await t.test("(f) existing/legacy accounts (welcome_email_at = 0) never receive a welcome email", async () => {
+    // Legacy OAuth account simulated by resetting welcome_email_at = 0 and clearing outbox.
+    const legacyOAuth = "legacy-oauth@example.com";
+    await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-legacy", email: legacyOAuth, emailVerified: true,
+    }, { "x-test-welcome": "0" }));
+    const acctOAuth = await ok<{ id: string }>(post("/_test/console-account", { identityKeys: ["google:g-legacy"] }));
+    assert.equal((await post("/_test/mark-legacy-welcome", { id: acctOAuth.id })).status, 204);
+    await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-legacy", email: legacyOAuth, emailVerified: true,
+    }));
+    assert.equal((await post("/_test/trigger-welcome", { accountId: acctOAuth.id, count: 1 })).status, 204);
+    assert.equal((await welcomesFor(legacyOAuth)).length, 0);
+
+    // Legacy unverified password account verifying later still must NOT receive a welcome email.
+    const legacyPw = "legacy-pw@example.com";
+    const pw = await ok<Session & { signupAccountId: string }>(admin("password-signup", { email: legacyPw, password }, { "x-test-welcome": "0" }), 201);
+    assert.equal((await post("/_test/mark-legacy-welcome", { id: pw.signupAccountId })).status, 204);
+    const tok = await tokenFrom(legacyPw, "verify");
+    assert.equal((await ok<{ status: string }>(route("verify", { token: tok, signupAccountId: pw.signupAccountId }))).status, "verified");
+    assert.equal((await welcomesFor(legacyPw)).length, 0);
+  });
+
+  await t.test("(g) self-hoster default (WELCOME_EMAIL_ENABLED unset) sends no welcome email", async () => {
+    const oauthEmail = "selfhost-oauth@example.com";
+    await ok<Session>(admin("oauth-login", {
+      provider: "google", externalId: "g-selfhost", email: oauthEmail, emailVerified: true,
+    }, { "x-test-welcome": "0" }));
+    assert.equal((await welcomesFor(oauthEmail)).length, 0);
+
+    const pwEmail = "selfhost-pw@example.com";
+    const pw = await ok<Session & { signupAccountId: string }>(admin("password-signup", { email: pwEmail, password }, { "x-test-welcome": "0" }), 201);
+    const tok = await tokenFrom(pwEmail, "verify");
+    assert.equal((await ok<{ status: string }>(route("verify", { token: tok, signupAccountId: pw.signupAccountId }, { "x-test-welcome": "0" }))).status, "verified");
+    assert.equal((await welcomesFor(pwEmail)).length, 0);
+  });
+});
+
+test("onboarding: full ingress stack sends one welcome email for new Google and verified password signups", { timeout: 180_000 }, async t => {
+  const stack = await startOnboardingStack(t, {
+    fakeEmail: true,
+    vars: { WELCOME_EMAIL_ENABLED: "true", TEAMS_ENABLED: "true" },
+  });
+  type OnboardingMsg = {
+    from: { name: string; email: string } | string;
+    to: string;
+    subject: string;
+    text: string;
+    html: string;
+    replyTo?: string;
+  };
+  type Mailbox = { messages: OnboardingMsg[]; pending: number };
+
+  const waitForMailbox = async (s: Stack, ready: (m: Mailbox) => boolean) => {
+    const deadline = Date.now() + 8_000;
+    for (;;) {
+      const res = await s.admin("/_onboarding/email");
+      assert.equal(res.status, 200);
+      const box = await res.json<Mailbox>();
+      if (ready(box)) return box;
+      assert.ok(Date.now() < deadline, "timed out waiting for onboarding mailbox");
+      await delay(30);
+    }
+  };
+
+  // 1. Brand-new Google signup via ingress receives 1 welcome email.
+  const googleEmail = "onboarding-welcome-google@example.com";
+  const googleJar = cookieJar();
+  const landed = await signUpWithProvider(stack, googleJar, { provider: "google", id: "onb-welcome-g1", email: googleEmail });
+  assert.equal(landed.url.pathname, "/console/");
+  const box1 = await waitForMailbox(stack, m => m.pending === 0 && m.messages.some(msg => msg.to === googleEmail));
+  const googleMsgs = box1.messages.filter(m => m.to === googleEmail);
+  assert.equal(googleMsgs.length, 1);
+  assert.deepEqual(googleMsgs[0]!.from, { name: "camelRun", email: "no-reply@mail.camelai.com" });
+  assert.equal(googleMsgs[0]!.subject, "Welcome to camelRun");
+  assert.equal(googleMsgs[0]!.replyTo, "miguel@camelai.com");
+  assert.equal(googleMsgs[0]!.text, EXPECTED_TEXT);
+  for (const url of Object.values(WELCOME_EMAIL_LINKS)) {
+    assert.ok(googleMsgs[0]!.html.includes(`href="${url}"`));
+  }
+
+  // Repeat Google sign-in does not send a second welcome email.
+  const repeat = await signUpWithProvider(stack, cookieJar(), { provider: "google", id: "onb-welcome-g1", email: googleEmail });
+  assert.equal(repeat.url.pathname, "/console/");
+  const box2 = await waitForMailbox(stack, m => m.pending === 0);
+  assert.equal(box2.messages.filter(m => m.to === googleEmail).length, 1);
+
+  // 2. Password signup sends verification first (no welcome), then welcome once verified.
+  const pwEmail = "onboarding-welcome-pw@example.com";
+  const browser = teamBrowser(stack);
+  assert.equal((await browser.password("signup", pwEmail)).status, 201);
+  const box3 = await waitForMailbox(stack, m => m.pending === 0 && m.messages.some(msg => msg.to === pwEmail));
+  const beforeVerify = box3.messages.filter(m => m.to === pwEmail);
+  assert.equal(beforeVerify.length, 1);
+  assert.equal(beforeVerify[0]!.subject, "Verify your email for camelRun");
+  const verifyHref = beforeVerify[0]!.text.match(/https:\/\/[^\s]+\/console\/verify-email\/[^\s]+/)?.[0];
+  assert.ok(verifyHref);
+  const token = new URL(verifyHref).pathname.split("/").pop()!;
+  assert.equal((await browser.call(new URL(verifyHref).pathname)).status, 200);
+  assert.equal((await browser.call("/console/auth/email/verify", { token })).status, 200);
+
+  const box4 = await waitForMailbox(stack, m =>
+    m.pending === 0 && m.messages.filter(msg => msg.to === pwEmail && msg.subject === "Welcome to camelRun").length === 1);
+  const afterVerify = box4.messages.filter(m => m.to === pwEmail);
+  assert.equal(afterVerify.length, 2);
+  assert.equal(afterVerify[1]!.replyTo, "miguel@camelai.com");
+  assert.equal(afterVerify[1]!.text, EXPECTED_TEXT);
+  assert.equal(stack.unexpectedOutbound.length, 0);
+});

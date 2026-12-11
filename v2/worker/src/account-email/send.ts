@@ -3,6 +3,7 @@ import { emailConfigured, sendEmail, type EmailMessage } from "../email/index.ts
 import { renderPasswordResetOAuthEmail } from "../email/templates/password-reset-oauth.ts";
 import { renderPasswordResetEmail } from "../email/templates/password-reset.ts";
 import { renderVerifyEmail } from "../email/templates/verify-email.ts";
+import { welcomeEmailMessage } from "../email/templates/welcome.ts";
 import { apiError, logEvent, retry, withTimeout } from "../lib/reliable.ts";
 import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../tenant/shared.ts";
@@ -15,7 +16,7 @@ export function directory(env: Env) {
   return getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME);
 }
 
-type Purpose = EmailPurpose | "reset_oauth";
+type Purpose = EmailPurpose | "reset_oauth" | "welcome";
 
 function linkOrigin(env: Env, hostname: string) {
   const hosts = publicHostnames(env);
@@ -73,7 +74,7 @@ export async function deliverAccountEmail(env: Env, purpose: Purpose, message: E
 }
 
 // Background errors must never reach signup or disclose the address, token or provider diagnostic.
-export function queueAccountEmail(ctx: Pick<ExecutionContext, "waitUntil">, purpose: EmailPurpose, work: () => Promise<void>) {
+export function queueAccountEmail(ctx: Pick<ExecutionContext, "waitUntil">, purpose: Purpose, work: () => Promise<void>) {
   const start = Date.now();
   ctx.waitUntil(work().catch(error => {
     logEvent("account_email", { purpose, attempts: 0, result: isMissingRpcMethod(error) ? "upgrade_pending" : "failed", latencyMs: Date.now() - start });
@@ -87,6 +88,22 @@ export function queueSignupVerification(ctx: Pick<ExecutionContext, "waitUntil">
     const render = await prepareEmailLink(env, hostname, { accountId, email, purpose: "verify", teamName });
     if (render) await deliverAccountEmail(env, "verify", await render());
   });
+}
+
+export function welcomeEmailEnabled(env: Pick<Env, "WELCOME_EMAIL_ENABLED">): boolean {
+  return env.WELCOME_EMAIL_ENABLED === "true";
+}
+
+export async function sendWelcomeEmail(env: Env, accountId: string) {
+  if (!welcomeEmailEnabled(env) || !emailConfigured(env)) return;
+  const claim = await withTimeout(() => directory(env).claimWelcomeEmail(accountId), 5_000, "claim_welcome_email");
+  if (!claim.claimed || !claim.email) return;
+  await deliverAccountEmail(env, "welcome", welcomeEmailMessage(claim.email));
+}
+
+export function queueWelcomeEmail(ctx: Pick<ExecutionContext, "waitUntil">, env: Env, accountId: string) {
+  if (!welcomeEmailEnabled(env) || !emailConfigured(env)) return;
+  queueAccountEmail(ctx, "welcome", () => sendWelcomeEmail(env, accountId));
 }
 
 export async function sendForgotEmail(env: Env, hostname: string, email: string, next?: string) {

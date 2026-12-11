@@ -172,7 +172,7 @@ import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./
 import { bridgeEvents } from "./sse-bridge.ts";
 import { receiveChannelEmail } from "./channels/email-inbound.ts";
 import { registerAccountEmailRoutes } from "./account-email/routes.ts";
-import { queueSignupVerification } from "./account-email/send.ts";
+import { queueSignupVerification, queueWelcomeEmail } from "./account-email/send.ts";
 import { emailConfigured, sendEmail } from "./email/index.ts";
 import { adminTestMessage } from "./email/admin-test.ts";
 import { memoryOutbox } from "./email/outbox.ts";
@@ -2475,8 +2475,10 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
   const saveIdentityKeys = [providerIdentity, ...(email ? [`oauth_email:${email}`, `email:${email}`] : [])];
   if (existing && !byProvider && existing.email) saveIdentityKeys.push(`email:${normalizeConsoleEmail(existing.email)!}`);
   if (teamInvite && !existing) {
-    return c.json(await invitedSignup(c.env, teamInvite, { tenantId: "", identityKeys: saveIdentityKeys,
-      email, login, name, verifiedEmails, unclaimedGithubLogin, rejectPasswordLink: true }, provider));
+    const invited = await invitedSignup(c.env, teamInvite, { tenantId: "", identityKeys: saveIdentityKeys,
+      email, login, name, verifiedEmails, unclaimedGithubLogin, rejectPasswordLink: true }, provider);
+    if ("accountId" in invited && invited.accountId) queueWelcomeEmail(c.executionCtx, c.env, invited.accountId);
+    return c.json(invited);
   }
   // v1 accounts this verified sign-in proves (docs/V1_MIGRATION.md). Read before creating a tenant: a sign-in that
   // matches an excluded v1 account gets no starter grant. A new tenant is not created without that answer.
@@ -2567,6 +2569,7 @@ app.post("/v2/admin/console/oauth-login", adminRoute(async (c) => {
     recordAccountSignedUp(c.env, {
       tenantId: saved.tenantId, provider, credit: signupCreditOutcome(v1Excluded, signupCredits), ref: signupSource?.ref,
     });
+    queueWelcomeEmail(c.executionCtx, c.env, saved.id);
   }
   let v1Migration: V1ClaimOutcome[] = [];
   if (saved.tenantId && v1Matches.length) {

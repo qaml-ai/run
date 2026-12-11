@@ -3,6 +3,7 @@ import signupFixture, { AgentDO, SignupGuardDO, TenantDO as BaseTenant } from ".
 import type { Env } from "../../worker/src/types.ts";
 import type { Tenant } from "../../worker/src/tenant/context.ts";
 import { issueAccountEmailToken } from "../../worker/src/tenant/account-email.ts";
+import { sendWelcomeEmail } from "../../worker/src/account-email/send.ts";
 import { END_SESSIONS_JOB, scheduleAccountSessionsEnd } from "../../worker/src/tenant/account-sessions.ts";
 import { apiError } from "../../worker/src/lib/error-codes.ts";
 
@@ -18,8 +19,10 @@ export { AgentDO, SignupGuardDO };
 export class TenantDO extends BaseTenant {
   private old = false;
   private failRotation = false;
+  private failWelcomeClaim = false;
   private joinFailure?: JoinFailure;
   failNextJoin(code: JoinFailure) { this.joinFailure = code; }
+  failNextWelcomeClaim() { this.failWelcomeClaim = true; }
   override async acceptPendingInviteOnVerified(accountId: string) {
     if (this.joinFailure) {
       const code = this.joinFailure;
@@ -76,6 +79,17 @@ export class TenantDO extends BaseTenant {
     this.available("redeemAccountResetToken");
     return super.redeemAccountResetToken(input);
   }
+  override async claimWelcomeEmail(accountId: string) {
+    this.available("claimWelcomeEmail");
+    if (this.failWelcomeClaim) {
+      this.failWelcomeClaim = false;
+      throw new Error("welcome_claim_boom");
+    }
+    return super.claimWelcomeEmail(accountId);
+  }
+  markLegacyWelcome(id: string) {
+    this.ctx.storage.sql.exec("UPDATE console_accounts SET welcome_email_at = 0 WHERE id = ?", id);
+  }
   issueAt(input: Parameters<typeof issueAccountEmailToken>[1], now: number) {
     return issueAccountEmailToken(this as unknown as Tenant, input, now);
   }
@@ -102,6 +116,9 @@ export default {
         recordedSend: diagnostics.some(line => line.includes('"event":"account_email"') && line.includes('"result":"sent"') && line.includes('"attempts":1')),
         recordedFailure: diagnostics.some(line => line.includes('"event":"account_email"') && line.includes('"result":"failed"') && line.includes('"attempts":1')),
       });
+    }
+    if (path === "/_test/diagnostics" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
+      return Response.json({ lines: diagnostics });
     }
     if (path === "/_test/skew") {
       await directory.setSkew(await request.json());
@@ -131,12 +148,28 @@ export default {
       Object.assign(vars, { AUTH_RATE_LIMIT_ENABLED: "true", SIGNIN_IP_LIMIT: "2", SIGNIN_ACCOUNT_LIMIT: "2" });
     }
     if (request.headers.get("x-test-teams") === "1") vars.TEAMS_ENABLED = "true";
+    if (request.headers.get("x-test-welcome") === "1") vars.WELCOME_EMAIL_ENABLED = "true";
+    else if (request.headers.get("x-test-welcome") === "0") delete vars.WELCOME_EMAIL_ENABLED;
     if (path === "/_test/fail-join" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
       await directory.failNextJoin(await request.json<JoinFailure>());
       return new Response(null, { status: 204 });
     }
+    if (path === "/_test/fail-welcome-claim" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
+      await directory.failNextWelcomeClaim();
+      return new Response(null, { status: 204 });
+    }
+    if (path === "/_test/mark-legacy-welcome" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
+      const { id } = await request.json<{ id: string }>();
+      await directory.markLegacyWelcome(id);
+      return new Response(null, { status: 204 });
+    }
     if (request.headers.has("x-test-fail-send")) vars.EMAIL_FROM = "invalid";
     if (request.headers.has("x-test-no-email")) delete vars.EMAIL_OUTBOX;
+    if (path === "/_test/trigger-welcome" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
+      const { accountId, count = 1 } = await request.json<{ accountId: string; count?: number }>();
+      await Promise.all(Array.from({ length: count }, () => sendWelcomeEmail(vars, accountId)));
+      return new Response(null, { status: 204 });
+    }
 
     const release = Promise.withResolvers<void>();
     const attempts: number[] = [];

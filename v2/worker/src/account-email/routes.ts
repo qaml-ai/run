@@ -13,7 +13,7 @@ import type { PasswordAccount } from "../tenant/account-email.ts";
 import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import type { Env } from "../types.ts";
 import { limitEmailRedemption, limitEmailRequest, limitEmailRequestIp } from "./limits.ts";
-import { deliverAccountEmail, directory, prepareEmailLink, queueAccountEmail, sendForgotEmail } from "./send.ts";
+import { deliverAccountEmail, directory, prepareEmailLink, queueAccountEmail, queueWelcomeEmail, sendForgotEmail } from "./send.ts";
 import { accountForInvite, joinOnVerified, pendingInviteFor } from "./teams.ts";
 import { emailTokenHash } from "./tokens.ts";
 
@@ -152,6 +152,7 @@ export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers
     const invite = result.accountId && await pendingInviteFor(c.env, result.accountId);
     const verified = { status, email, signedIn, sameAccount, ...(invite && { invite }), inviteError: result.inviteError };
     if ((status === "verified" || status === "already_verified") && result.accountId && email) {
+      if (status === "verified") queueWelcomeEmail(c.executionCtx, c.env, result.accountId);
       if (result.tenantId) {
         await getTenantStub(c.env, result.tenantId).configureAbuseIdentity({ kind: "self_serve", email, verified: true, provider: "password", existingOnly: true });
       }
@@ -222,6 +223,7 @@ export function registerAccountEmailRoutes(app: Hono<{ Bindings: Env }>, helpers
       throw apiError(code, code);
     }
     const { id, tenantId, email, login, name } = res.account;
+    if (res.verifiedNow) queueWelcomeEmail(c.executionCtx, c.env, id);
     const profile = { email, login: login ?? email, name };
     const sessionsNotBefore = res.notBefore;
     const apiKey = await finishPasswordRotation(c.env, res.account, sessionsNotBefore);
