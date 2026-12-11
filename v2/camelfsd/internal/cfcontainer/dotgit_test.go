@@ -138,7 +138,7 @@ func TestWorkspaceGitRepositorySurvivesRemount(t *testing.T) {
 	}
 	mount := func(manifest []TreeEntry) *MountSession {
 		base := t.TempDir()
-		sess, err := MountBest(context.Background(), manifest, store, filepath.Join(base, "state"), filepath.Join(base, "ws"))
+		sess, err := mountBest(context.Background(), manifest, store, filepath.Join(base, "state"), filepath.Join(base, "ws"), nil, MountOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}

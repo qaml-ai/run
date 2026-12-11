@@ -61,7 +61,7 @@ func TestSameIDMountWaitsForUnmountDirectoryCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mount, err := cfcontainer.MountBestOwned(context.Background(), nil, nil, stateDir, mountDir, tenantFileOwner())
+	mount, err := cfcontainer.MountBestOwnedWith(context.Background(), nil, nil, stateDir, mountDir, tenantFileOwner(), cfcontainer.MountOptions{})
 	if err != nil {
 		t.Skipf("FUSE mounting is unavailable: %v", err)
 	}

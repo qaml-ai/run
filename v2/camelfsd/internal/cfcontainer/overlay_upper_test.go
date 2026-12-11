@@ -3,8 +3,10 @@ package cfcontainer
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -173,5 +175,38 @@ func TestOverlayDiskUpperRemovedOnClose(t *testing.T) {
 	}
 	if _, err := os.Stat(upper); !os.IsNotExist(err) {
 		t.Fatalf("upper after Close: %v", err)
+	}
+}
+
+func BenchmarkOvScanLockedSparse(b *testing.B) {
+	upper := filepath.Join(b.TempDir(), "upper")
+	if err := os.MkdirAll(filepath.Join(upper, "a/b"), 0o755); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper, "a/b/edited.py"), []byte("new"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	base := make(map[string]commitSig, 5000)
+	lower := make(map[string]struct{}, 5000)
+	for i := range 5000 {
+		p := fmt.Sprintf("venv/lib/python3.12/site-packages/pkg_%02d/mod_%04d.py", i/100, i)
+		base[p] = commitSig{mode: S_IFREG | 0o644}
+		lower[p] = struct{}{}
+	}
+	sess := &MountSession{
+		UpperDir:     upper,
+		overlayMode:  true,
+		ovMu:         &sync.Mutex{},
+		ovBaseline:   base,
+		ovLowerPaths: lower,
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		sess.ovMu.Lock()
+		items, _, err := sess.ovScanLocked()
+		sess.ovMu.Unlock()
+		if err != nil || len(items) != 1 {
+			b.Fatalf("ovScanLocked: len=%d err=%v", len(items), err)
+		}
 	}
 }

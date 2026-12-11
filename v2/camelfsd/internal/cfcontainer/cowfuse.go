@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -99,12 +100,8 @@ const (
 
 const (
 	fattrMode     uint32 = 1 << 0
-	fattrUID      uint32 = 1 << 1
-	fattrGID      uint32 = 1 << 2
 	fattrSize     uint32 = 1 << 3
-	fattrAtime    uint32 = 1 << 4
 	fattrMtime    uint32 = 1 << 5
-	fattrAtimeNow uint32 = 1 << 7
 	fattrMtimeNow uint32 = 1 << 8
 )
 
@@ -215,21 +212,32 @@ type Stats struct {
 }
 
 type cowNode struct {
-	ino        uint64
-	parent     uint64
-	name       string
-	mode       uint32
-	size       uint64
-	mtimeSec   uint64
-	mtimeNsec  uint32
-	nlink      uint32
-	uid        uint32
-	gid        uint32
-	blobHash   string
-	linkTarget string
-	upperPath  string // non-empty once created or copied-up on local scratch disk
-	dirty      bool
-	children   map[string]*cowNode
+	ino            uint64
+	parent         uint64
+	name           string
+	mode           uint32
+	size           uint64
+	mtimeSec       uint64
+	mtimeNsec      uint32
+	nlink          uint32
+	uid            uint32
+	gid            uint32
+	blobHash       string
+	linkTarget     string
+	upperPath      string // non-empty once created or copied-up on local scratch disk
+	dirty          bool
+	children       map[string]*cowNode
+	sortedChildren []*cowNode
+}
+
+func (n *cowNode) setChildLocked(name string, child *cowNode) {
+	n.children[name] = child
+	n.sortedChildren = nil
+}
+
+func (n *cowNode) deleteChildLocked(name string) {
+	delete(n.children, name)
+	n.sortedChildren = nil
 }
 
 func (n *cowNode) isDir() bool     { return n.mode&S_IFMT == S_IFDIR }
@@ -454,6 +462,16 @@ func NewCowFuseServerWithConfig(manifest []TreeEntry, fetcher BlobFetcher, upper
 		}
 	}
 	s.addGitRepoDirsLocked(sorted)
+	for _, n := range s.nodes {
+		if n.isDir() && len(n.children) > 0 {
+			children := make([]*cowNode, 0, len(n.children))
+			for _, ch := range n.children {
+				children = append(children, ch)
+			}
+			sort.Slice(children, func(i, j int) bool { return children[i].name < children[j].name })
+			n.sortedChildren = children
+		}
+	}
 	return s, nil
 }
 
@@ -811,7 +829,7 @@ func (s *CowFuseServer) ensureDirPathLocked(relDir string) *cowNode {
 			mtimeNsec: uint32(now.Nanosecond()),
 			children:  make(map[string]*cowNode),
 		}
-		cur.children[part] = dir
+		cur.setChildLocked(part, dir)
 		cur.nlink++
 		s.nodes[ino] = dir
 		cur = dir
@@ -847,21 +865,42 @@ func readFileBounded(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if maxBytes > 0 && info.Size() > maxBytes {
+	size := info.Size()
+	if maxBytes > 0 && size > maxBytes {
 		return nil, safepath.ErrFileTooLarge
 	}
-	var rd io.Reader = f
-	if maxBytes > 0 {
-		rd = io.LimitReader(f, maxBytes+1)
+	capHint := size + 1
+	if maxBytes > 0 && capHint > maxBytes+1 {
+		capHint = maxBytes + 1
 	}
-	data, err := io.ReadAll(rd)
-	if err != nil {
-		return nil, err
+	if capHint < 1 {
+		capHint = 1
 	}
-	if maxBytes > 0 && int64(len(data)) > maxBytes {
+	buf := make([]byte, 0, capHint)
+	for {
+		if maxBytes > 0 && int64(len(buf)) > maxBytes {
+			return nil, safepath.ErrFileTooLarge
+		}
+		if len(buf) == cap(buf) {
+			buf = append(buf, 0)[:len(buf)]
+		}
+		readEnd := cap(buf)
+		if maxBytes > 0 && int64(readEnd) > maxBytes+1 {
+			readEnd = int(maxBytes + 1)
+		}
+		n, err := f.Read(buf[len(buf):readEnd])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+	}
+	if maxBytes > 0 && int64(len(buf)) > maxBytes {
 		return nil, safepath.ErrFileTooLarge
 	}
-	return data, nil
+	return buf, nil
 }
 
 // CollectDeltaChunk returns one bounded, path-ordered chunk of the puts and deletes since the
@@ -1073,7 +1112,7 @@ func (s *CowFuseServer) ApplyOps(ops []LiveOp) error {
 					uid:    s.uid,
 					gid:    s.gid,
 				}
-				parent.children[base] = n
+				parent.setChildLocked(base, n)
 				s.nodes[ino] = n
 			}
 			up := filepath.Join(s.upperDir, fmt.Sprintf("%d.blob", n.ino))
@@ -1105,7 +1144,7 @@ func (s *CowFuseServer) ApplyOps(ops []LiveOp) error {
 			}
 			if parent != nil && parent.isDir() {
 				if target, ok := parent.children[base]; ok {
-					delete(parent.children, base)
+					parent.deleteChildLocked(base)
 					if target.isDir() && parent.nlink > 2 {
 						parent.nlink--
 					}
@@ -1136,14 +1175,14 @@ func (s *CowFuseServer) ApplyOps(ops []LiveOp) error {
 			if !ok {
 				continue
 			}
-			delete(oldParent.children, path.Base(fromClean))
+			oldParent.deleteChildLocked(path.Base(fromClean))
 			newParent := s.root
 			if d := path.Dir(toClean); d != "." && d != "" {
 				newParent = s.ensureDirPathLocked(d)
 			}
 			node.parent = newParent.ino
 			node.name = path.Base(toClean)
-			newParent.children[node.name] = node
+			newParent.setChildLocked(node.name, node)
 			if sig, ok := s.knownPaths[fromClean]; ok {
 				delete(s.knownPaths, fromClean)
 				s.knownPaths[toClean] = sig
@@ -1375,7 +1414,7 @@ func (s *CowFuseServer) handleInit(unique uint64, body []byte) []byte {
 
 	out := make([]byte, fuseOutHeaderSize+fuseInitOutSize)
 	b := out[fuseOutHeaderSize:]
-	le.PutUint32(b[0:4], minUint32(inMajor, fuseKernelVersion))
+	le.PutUint32(b[0:4], min(inMajor, fuseKernelVersion))
 	le.PutUint32(b[4:8], uint32(minor))
 	le.PutUint32(b[8:12], readahead)
 	le.PutUint32(b[12:16], outFlags)
@@ -1518,7 +1557,7 @@ func (s *CowFuseServer) handleSymlink(unique, parentIno uint64, body []byte) []b
 		linkTarget: linkTarget,
 		dirty:      true,
 	}
-	parent.children[name] = n
+	parent.setChildLocked(name, n)
 	s.nodes[ino] = n
 	rel := s.nodePathLocked(n)
 	s.dirtyPaths[rel] = struct{}{}
@@ -1563,7 +1602,7 @@ func (s *CowFuseServer) handleMkdir(unique, parentIno uint64, body []byte) []byt
 		mtimeNsec: uint32(now.Nanosecond()),
 		children:  make(map[string]*cowNode),
 	}
-	parent.children[name] = n
+	parent.setChildLocked(name, n)
 	parent.nlink++
 	s.nodes[ino] = n
 
@@ -1601,7 +1640,7 @@ func (s *CowFuseServer) createFileLocked(parent *cowNode, name string, mode uint
 		upperPath: up,
 		dirty:     true,
 	}
-	parent.children[name] = n
+	parent.setChildLocked(name, n)
 	s.nodes[ino] = n
 	rel := s.nodePathLocked(n)
 	s.dirtyPaths[rel] = struct{}{}
@@ -1694,7 +1733,7 @@ func (s *CowFuseServer) handleUnlink(unique, parentIno uint64, body []byte, isDi
 			s.mu.Unlock()
 			return makeErrorReply(unique, -int32(syscall.ENOTEMPTY))
 		}
-		delete(parent.children, name)
+		parent.deleteChildLocked(name)
 		if parent.nlink > 2 {
 			parent.nlink--
 		}
@@ -1706,7 +1745,7 @@ func (s *CowFuseServer) handleUnlink(unique, parentIno uint64, body []byte, isDi
 		return makeErrorReply(unique, -int32(syscall.EISDIR))
 	}
 	rel := s.nodePathLocked(child)
-	delete(parent.children, name)
+	parent.deleteChildLocked(name)
 	delete(s.dirtyPaths, rel)
 	s.deletedPaths[rel] = struct{}{}
 	s.touchLocked(rel)
@@ -1780,7 +1819,7 @@ func (s *CowFuseServer) handleRename(unique, oldParentIno uint64, body []byte, v
 		s.touchLocked(repRel)
 	}
 
-	delete(oldParent.children, oldName)
+	oldParent.deleteChildLocked(oldName)
 	if node.isDir() && oldParent != newParent {
 		if oldParent.nlink > 2 {
 			oldParent.nlink--
@@ -1789,7 +1828,7 @@ func (s *CowFuseServer) handleRename(unique, oldParentIno uint64, body []byte, v
 	}
 	node.parent = newParent.ino
 	node.name = newName
-	newParent.children[newName] = node
+	newParent.setChildLocked(newName, node)
 
 	for _, ol := range oldLeaves {
 		delete(s.dirtyPaths, ol)
@@ -2017,34 +2056,32 @@ func (s *CowFuseServer) handleRead(ctx context.Context, unique, nodeid uint64, b
 	if offset >= fileSize || size == 0 {
 		return makeErrorReply(unique, 0)
 	}
+	readLen := int(min(uint64(size), fileSize-offset))
+	out := make([]byte, fuseOutHeaderSize+readLen)
 
 	if up != "" {
 		f, err := os.Open(up)
 		if err != nil {
 			return makeErrorReply(unique, -int32(syscall.EIO))
 		}
-		buf := make([]byte, size)
-		nr, rErr := f.ReadAt(buf, int64(offset))
+		nr, rErr := f.ReadAt(out[fuseOutHeaderSize:], int64(offset))
 		_ = f.Close()
 		if rErr != nil && !errors.Is(rErr, io.EOF) {
 			return makeErrorReply(unique, -int32(syscall.EIO))
 		}
-		out := make([]byte, fuseOutHeaderSize+nr)
-		copy(out[fuseOutHeaderSize:], buf[:nr])
-		return finishReply(out, unique, 0)
+		return finishReply(out[:fuseOutHeaderSize+nr], unique, 0)
 	}
 
 	if hash != "" {
-		buf := make([]byte, fuseOutHeaderSize+int(size))
-		if nr, ok := s.blobs.readAt(hash, buf[fuseOutHeaderSize:], int64(offset)); ok {
-			return finishReply(buf[:fuseOutHeaderSize+nr], unique, 0)
+		if nr, ok := s.blobs.readAt(hash, out[fuseOutHeaderSize:], int64(offset)); ok {
+			return finishReply(out[:fuseOutHeaderSize+nr], unique, 0)
 		}
 		// A miss: the reader waits on this blob, so what sits next to it is likely read next.
 		s.boostPrefetch(nodeid)
 		// A large blob with a chunk index: only the chunks this read covers (ranged.go).
 		if rb := s.rangedFor(ctx, hash); rb != nil {
-			if nr, err := rb.readAt(ctx, buf[fuseOutHeaderSize:], int64(offset)); err == nil {
-				return finishReply(buf[:fuseOutHeaderSize+nr], unique, 0)
+			if nr, err := rb.readAt(ctx, out[fuseOutHeaderSize:], int64(offset)); err == nil {
+				return finishReply(out[:fuseOutHeaderSize+nr], unique, 0)
 			} else if ctx.Err() == nil {
 				s.ranged.fallbacks.Add(1)
 			}
@@ -2057,14 +2094,16 @@ func (s *CowFuseServer) handleRead(ctx context.Context, unique, nodeid uint64, b
 	if offset >= uint64(len(data)) {
 		return makeErrorReply(unique, 0)
 	}
-	end := offset + uint64(size)
-	if end > uint64(len(data)) {
-		end = uint64(len(data))
-	}
+	end := min(offset+uint64(size), uint64(len(data)))
 	slice := data[offset:end]
-	out := make([]byte, fuseOutHeaderSize+len(slice))
-	copy(out[fuseOutHeaderSize:], slice)
-	return finishReply(out, unique, 0)
+	if len(slice) <= readLen {
+		out = out[:fuseOutHeaderSize+len(slice)]
+		copy(out[fuseOutHeaderSize:], slice)
+		return finishReply(out, unique, 0)
+	}
+	grown := make([]byte, fuseOutHeaderSize+len(slice))
+	copy(grown[fuseOutHeaderSize:], slice)
+	return finishReply(grown, unique, 0)
 }
 
 func (s *CowFuseServer) handleWrite(ctx context.Context, unique, nodeid uint64, body []byte) []byte {
@@ -2204,14 +2243,21 @@ func (s *CowFuseServer) handleReaddir(unique, nodeid uint64, body []byte, plus b
 	if parentNode == nil {
 		parentNode = n
 	}
-	children := make([]*cowNode, 0, len(n.children))
-	for _, ch := range n.children {
-		children = append(children, ch)
+	total := 2 + len(n.children)
+	if int(offset) >= total {
+		s.mu.RUnlock()
+		return makeErrorReply(unique, 0)
 	}
-	sort.Slice(children, func(i, j int) bool { return children[i].name < children[j].name })
+	children := n.sortedChildren
+	if children == nil && len(n.children) > 0 {
+		children = make([]*cowNode, 0, len(n.children))
+		for _, ch := range n.children {
+			children = append(children, ch)
+		}
+		sort.Slice(children, func(i, j int) bool { return children[i].name < children[j].name })
+	}
 
-	total := 2 + len(children)
-	outCap := fuseOutHeaderSize + minInt(maxSize, 64*1024)
+	outCap := fuseOutHeaderSize + min(maxSize, 64*1024)
 	out := make([]byte, fuseOutHeaderSize, outCap)
 
 	for idx := int(offset); idx < total; idx++ {
@@ -2239,7 +2285,8 @@ func (s *CowFuseServer) handleReaddir(unique, nodeid uint64, body []byte, plus b
 			break
 		}
 		start := len(out)
-		out = append(out, make([]byte, recLen)...)
+		out = slices.Grow(out, recLen)[:start+recLen]
+		clear(out[start:])
 		dOff := start
 		if plus {
 			s.encodeEntryOut(out[start:start+fuseEntryOutSize], target)
@@ -2330,18 +2377,4 @@ func direntType(mode uint32) uint32 {
 	default:
 		return 8
 	}
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func minUint32(a, b uint32) uint32 {
-	if a < b {
-		return a
-	}
-	return b
 }

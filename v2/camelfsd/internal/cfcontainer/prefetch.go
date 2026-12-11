@@ -162,13 +162,19 @@ func (s *CowFuseServer) startPrefetch(cfg PrefetchConfig) {
 func (p *prefetcher) walkLocked(n *cowNode) {
 	if n.isDir() {
 		start := len(p.items)
-		names := make([]string, 0, len(n.children))
-		for name := range n.children {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			p.walkLocked(n.children[name])
+		if n.sortedChildren != nil {
+			for _, ch := range n.sortedChildren {
+				p.walkLocked(ch)
+			}
+		} else {
+			names := make([]string, 0, len(n.children))
+			for name := range n.children {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				p.walkLocked(n.children[name])
+			}
 		}
 		if len(p.items) > start {
 			p.spans[n.ino] = [2]int{start, len(p.items)}
