@@ -574,6 +574,17 @@ describe("Dream unread chunks, per-chunk watermarks, and exit-path audit", { tim
     const kv = await fixture<Record<string, string>>(`agent/${agentId}/kv`);
     assert.equal(Number(kv.dream_consolidated_through ?? 0), 0, "failed job must not advance watermark");
 
+    const [failed] = await fixture<Array<{ id: string; status: string; usage_json: string }>>(`agent/${agentId}/dream-jobs`);
+    assert.equal(failed!.status, "failed");
+    assert.equal(JSON.parse(failed!.usage_json).outputTokens, 2_000, "both calls count toward usage");
+    const { chunks } = await fixture<{ chunks: Array<{ status: string; response_text: string | null; ref_id: string }> }>(
+      `agent/${agentId}/dream/${failed!.id}/inspect`,
+    );
+    assert.equal(chunks[1]!.status, "pending", "the failed call is never a successful checkpoint");
+    assert.equal(chunks[1]!.response_text, null);
+    const ledger = await fixture<Array<{ refId: string }>>(`tenant/${tenantId}/ledger`);
+    assert.equal(ledger.filter((row) => row.refId === chunks[1]!.ref_id).length, 1);
+
     // Next pass redoes both chunks cleanly.
     const callsBefore = llmRequests.length;
     const ok = await req("/v2/agents/error-mid-agent/dream", { method: "POST" });

@@ -9,7 +9,7 @@
  * With nothing cached and the fetch failing, the lookup is empty and platform-billed admission fails closed.
  *
  * Billing precedence for these models: OpenRouter's own reported `usage.cost` (pi-ai sets `cost.totalFromProvider`)
- * when present, else tokens x this table. See `buildBillingUsageEvent` in extensions.ts.
+ * when present, else the generation record. See `buildBillingUsageEvent` in extensions.ts.
  */
 
 import { fetchChecked } from "../lib/reliable.ts";

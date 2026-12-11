@@ -13,7 +13,7 @@ import {
   redactSecretPatterns,
   redactSensitiveToolArgs,
 } from "../lib/sensitive-mcp.ts";
-import { maxOutputTokensError } from "./length-guard.ts";
+import { extractAssistantText, maxOutputTokensError } from "./length-guard.ts";
 import { isRunawayOutputError, runawayOutputError } from "./runaway-guard.ts";
 import { buildOutputGrade, normalizeOutputSchemaRetries, countCorrections, parseStructuredAnswer, type OutputGrade } from "./output-grader.ts";
 import { readRunOutcome } from "./run-outcome.ts";
@@ -21,7 +21,7 @@ import { ackRunReport, peekRunReport } from "./run-report-outbox.ts";
 import { enqueueSettlement, reconcileUnsettledRuns, SETTLEMENT_CLAIM_MS } from "./settlement-outbox.ts";
 import { PI_ACTIVE_JOB } from "./harness-host.ts";
 import { CamelRunUserEntry } from "./migrate.ts";
-import { accrueAgentTime } from "./models.ts";
+import { accrueAgentTime, generationSpendUsd, refreshGenerationSpend } from "./models.ts";
 import { concreteModelId } from "../model-ids.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
 import { type ActiveRunRow, type ActiveRunTracker, BG, type RunProgressEvent } from "./engine-shared.ts";
@@ -40,21 +40,18 @@ interface PiRunProgress {
   partialTextLen: number;
   openToolCalls: string[];
   delegatedCostUsd?: number;
+  generationSpend?: ActiveRunTracker["generationSpend"];
   delegatedRunCosts?: Record<string, number>;
   reservedDelegatedCosts?: Record<string, number>;
   /** Legacy pre-R7 field kept optional for backward-compatible parsing. */
   accountedChildRuns?: string[];
 }
 
-const RUN_ENTRY_PAGE_SIZE = 8;
-
-function extractAssistantText(msg: AssistantMessage): string {
-  let out = "";
-  for (const b of msg.content) {
-    if (b.type === "text" && typeof b.text === "string") out += b.text;
-  }
-  return out;
+export function runSpendUsd(tracker: ActiveRunTracker): number {
+  return Number((tracker.usage.costUsd + tracker.delegatedCostUsd + generationSpendUsd(tracker.generationSpend)).toFixed(8));
 }
+
+const RUN_ENTRY_PAGE_SIZE = 8;
 
 function extractAssistantToolCalls(msg: AssistantMessage): ToolCall[] {
   return msg.content.filter((b): b is ToolCall => b.type === "toolCall");
@@ -297,6 +294,7 @@ export function rehydrateTracker(t: Engine, row: ActiveRunRow): ActiveRunTracker
     spendLimitUsd: row.spend_limit_usd ?? null,
     usage: { ...existingRec.usage },
     delegatedCostUsd: progress?.delegatedCostUsd ?? 0,
+    generationSpend: progress?.generationSpend,
     delegatedRunCosts,
     reservedDelegatedCosts,
     filesChanged: new Set(existingRec.filesChanged),
@@ -375,6 +373,7 @@ function serializeStreamProgress(tracker: ActiveRunTracker): string | null {
     attemptTextStart: tracker.attemptTextStart,
     partialTextLen: tracker.partialTextLen,
     openToolCalls: [...tracker.openToolCalls],
+    generationSpend: tracker.generationSpend,
     ...(tracker.delegatedCostUsd > 0 ? { delegatedCostUsd: tracker.delegatedCostUsd } : {}),
     ...(hasDelegatedRunCosts ? { delegatedRunCosts: { ...tracker.delegatedRunCosts } } : {}),
     ...(hasReservedDelegatedCosts
@@ -904,7 +903,8 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
 
       await t.recordRunRepoCommit(tracker, t.host.readConfigOrNull() ?? cfg);
 
-      const effectiveSpentUsd = Number((tracker.usage.costUsd + tracker.delegatedCostUsd).toFixed(8));
+      if (tracker.generationSpend) await refreshGenerationSpend(t.host.env, cfg.tenantId, tracker.generationSpend);
+      const effectiveSpentUsd = runSpendUsd(tracker);
       const postRunSpendError =
         tracker.spendLimitError ??
         (tracker.spendLimitUsd !== null &&
@@ -942,7 +942,7 @@ export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, 
       } else if (graderError) {
         t.finishTrackedRun(tracker, { status: "failed", error: { code: "outcome_grader_failed", message: graderError } });
       } else if (result.status === "done" && !postRunSpendError) {
-        const text = result.text || tracker.accumulatedText;
+        const text = result.text ?? tracker.accumulatedText;
         const output = tracker.outputSchema ? tryParseStructuredOutput(text) : null;
         const outputGrade = tracker.outputSchema ? await gradeFinalAnswer(t, tracker, tracker.outputSchema, text) : undefined;
         t.finishTrackedRun(tracker, { status: "completed", text, output, outputGrade });

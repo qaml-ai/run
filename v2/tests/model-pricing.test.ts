@@ -178,8 +178,8 @@ test("0-priced and variable OpenRouter routers bill OpenRouter's reported cost, 
   // No reported cost: nothing is guessed. The cost is pending on the generation id, read from OpenRouter afterwards.
   const unreported = buildBillingUsageEvent({ ...(msg("openrouter/auto", {}) as object), responseId: "gen-123" } as never, api, "response");
   assert.equal(unreported.costUsd, 0);
-  assert.deepEqual(unreported.costPending, { generationId: "gen-123" });
-  assert.deepEqual(responseCost("openrouter/openrouter/auto", msg("openrouter/auto", {})), { costUsd: 0, pending: { generationId: null } });
+  assert.deepEqual(unreported.costPending, { generationId: "gen-123", estimateUsd: 0.21 });
+  assert.deepEqual(responseCost("openrouter/openrouter/auto", msg("openrouter/auto", {})), { costUsd: 0, pending: { generationId: null, estimateUsd: 0.21 } });
   // A genuinely free :free model stays $0.
   const freeModel = v2ModelCatalog().find((m) => m.provider === "openrouter" && m.modelId.endsWith(":free"));
   assert.ok(freeModel);

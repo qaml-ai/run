@@ -1558,6 +1558,31 @@ test("a resumed run keeps the payer it started with; the next run uses a key add
   }
 });
 
+test("a spend check after recovery reads a settled generation and an outbox replay cannot charge again", async t => {
+  const { env, tenant } = await setup(t, 5);
+  const { refreshGenerationSpend, generationSpendUsd } = await import("../worker/src/pi/models.ts");
+  const debt = { refId: "cost:replayed", model: "openrouter/openrouter/auto", generationId: "gen-replayed" };
+  const snapshot = { estimates: { [debt.refId]: 0.06 }, confirmedUsd: 0 };
+  env.OPENROUTER_API_KEY = "fixture";
+  let lookups = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    lookups++;
+    return Response.json({ data: { total_cost: 0.037 } });
+  });
+  const before = (await tenant.getBillingPage({ limit: 50 })).monthSpendUsd;
+  for (let i = 0; i < 2; i++) {
+    await tenant.owePendingCost(debt);
+    const recovered = structuredClone(snapshot);
+    await refreshGenerationSpend(env, "test", recovered);
+    await refreshGenerationSpend(env, "test", recovered);
+    assert.equal(generationSpendUsd(recovered), 0.037);
+    assert.deepEqual(await tenant.listPendingCosts(), []);
+  }
+  assert.equal(lookups, 1);
+  const after = (await tenant.getBillingPage({ limit: 50 })).monthSpendUsd;
+  assert.equal(Number((after - before).toFixed(8)), 0.037);
+});
+
 test("a platform-funded run on a model with an unresolved cost fails before any provider call (#1441)", async t => {
   const { tenant, env } = await setup(t, 5);
   seedOpenRouterPrices({});

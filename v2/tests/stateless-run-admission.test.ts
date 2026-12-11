@@ -13,13 +13,19 @@ const PLATFORM_MODEL = "azure/gpt-6.2-sol";
 // A catalogued id: a model the catalog does not know needs a declared context window (model_context_unknown).
 const BYOK_MODEL = "anthropic/claude-sonnet-5-5";
 
-function azureSse(text: string): string {
+function azureSse(text: string, mode?: "length" | "no-deltas"): string {
   const frame = (event: Record<string, unknown>) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
   return (
     frame({ type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] } }) +
-    frame({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: text }) +
+    (mode === "no-deltas" ? "" : frame({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: text })) +
     frame({ type: "response.output_item.done", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text }] } }) +
-    frame({ type: "response.completed", response: { id: "resp_1", status: "completed", output: [], usage: { input_tokens: 1_000, output_tokens: 100, total_tokens: 1_100 } } })
+    frame({
+      type: mode === "length" ? "response.incomplete" : "response.completed",
+      response: {
+        id: "resp_1", output: [], usage: { input_tokens: 1_000, output_tokens: 100, total_tokens: 1_100 },
+        ...mode === "length" ? { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } : { status: "completed" },
+      },
+    })
   );
 }
 
@@ -75,7 +81,13 @@ test("POST /v2/runs is admitted like an agent run: balance gate, BYOK key with $
         return;
       }
       res.writeHead(200, { "content-type": "text/event-stream" });
-      res.end(azureSse("platform answer"));
+      if (bodyText.includes("length-only")) {
+        res.end(azureSse(" ", "length"));
+      } else if (bodyText.includes("no-deltas")) {
+        res.end(azureSse("terminal text", "no-deltas"));
+      } else {
+        res.end(azureSse("platform answer"));
+      }
       return;
     }
     if (path.endsWith("/v1/messages")) {
@@ -185,6 +197,16 @@ test("POST /v2/runs is admitted like an agent run: balance gate, BYOK key with $
     assert.ok(out.usage.costUsd > 0);
     assert.equal(azureCalls, 1);
     assert.equal(Number((1 - (await camel.billing.get()).balanceUsd).toFixed(8)), out.usage.costUsd);
+  });
+
+  await t.test("a blank length stop fails and is metered, and a terminal item alone still answers", async () => {
+    const before = await camel.billing.get();
+    const res = await run({ input: "length-only" });
+    assert.equal(res.status, 502);
+    assert.match(await res.text(), /output token limit/);
+    assert.ok((await camel.billing.get()).balanceUsd < before.balanceUsd);
+    const answer = await run({ input: "no-deltas" });
+    assert.equal(((await answer.json()) as { text: string }).text, "terminal text");
   });
 
   await t.test("the run holds a busy slot for its duration", async () => {

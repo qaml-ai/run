@@ -104,7 +104,8 @@ import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts
 import { assertMockModelAllowed, isProductionRuntime } from "../lib/runtime-env.ts";
 import { readStoredPiImage } from "./image-storage.ts";
 import { createMockProvider } from "./mock-provider.ts";
-import { continuationReasoning, withoutContinuedLengthStops } from "./length-guard.ts";
+import { answerRoom } from "./output-headroom.ts";
+import { answerAfterTools, continuationReasoning, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit, withoutContinuedLengthStops } from "./length-guard.ts";
 import { isRunawayOutputError, maxTurnOutputTokens, RunawayOutputGuard, runawayOutputError } from "./runaway-guard.ts";
 import { payloadHasTools, stripToolsForStructuredOutput } from "./structured-output.ts";
 
@@ -386,12 +387,18 @@ export function hasKnownModelPrice(rawModel: string, env?: Pick<Env, "DEFAULT_MO
 
 export const mergeCostSource = (a?: CostSource, b?: CostSource): CostSource | undefined => (!b ? a : !a || a === b ? b : "estimate");
 
+export interface PendingCost {
+  generationId: string | null;
+  /** A second lookup only when both the image attempt and its retry omitted cost. */
+  retry?: PendingCost;
+  /** Spend checks and informational BYOK usage only. Never bill this amount. */
+  estimateUsd?: number;
+}
+
 /**
  * The cost of one provider response on platform credits: agent turns and compaction (buildBillingUsageEvent),
  * `/v2/runs`, `/v2/decisions` and memory consolidation. OpenRouter's reported `usage.cost` wins when present; otherwise
- * `cost_reported` models queue `pending` (`/api/v1/generation`) and priced models fall back to tokens x table:
- * - a `cost_reported` response without `usage.cost` is `pending` on its generation id: its exact cost is read from
- *   OpenRouter afterwards and settled then (TenantDO.owePendingCost);
+ * queue a generation lookup for paid OpenRouter models. Table prices are for estimates only.
  * - a model with no price at all is `unknown` (admission refuses those on platform credits, so on a BYOK call this
  *   only means the informational cost is 0).
  */
@@ -399,8 +406,24 @@ export interface ResponseCost {
   costUsd: number;
   costSource?: CostSource;
   /** Set when the cost must be looked up afterwards: OpenRouter's generation id (null when the response had none). */
-  pending?: { generationId: string | null };
+  pending?: PendingCost;
   unknown?: true;
+}
+
+// MONEY: V2-L33. Capture the two receipts before merging token counts. The engine
+// receives one terminal message, even when both generations need a lookup.
+type RetriedUsage = Usage & { imageRetryCost?: ResponseCost };
+
+function combinedCost(first: ResponseCost, retry: ResponseCost): ResponseCost {
+  const pending = first.pending && retry.pending
+    ? { ...first.pending, retry: retry.pending }
+    : first.pending ?? retry.pending;
+  const costSource = mergeCostSource(first.costSource, retry.costSource);
+  return {
+    costUsd: Number((first.costUsd + retry.costUsd).toFixed(8)),
+    ...(costSource ? { costSource } : {}),
+    ...(pending ? { pending } : {}),
+  };
 }
 
 export function responseCost(rawModel: string, message: AssistantMessage): ResponseCost {
@@ -409,21 +432,43 @@ export function responseCost(rawModel: string, message: AssistantMessage): Respo
   const cacheReadTokens = message.usage?.cacheRead ?? 0;
   const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
   const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
+  const retryCost = (message.usage as RetriedUsage | undefined)?.imageRetryCost;
+  if (retryCost) return retryCost;
   const reported = message.usage?.cost;
   if (message.provider === "mock") return { costUsd: Math.max(0, reported?.total ?? 0) };
   if (message.provider === "openrouter" && reported?.totalFromProvider === true && Number.isFinite(reported.total) && reported.total >= 0) {
     return { costUsd: Number(reported.total.toFixed(8)), costSource: "openrouter" };
   }
   const status = modelPriceStatus(rawModel);
-  if (status === "cost_reported") return { costUsd: 0, pending: { generationId: message.responseId || null } };
+  // MONEY: V2-L32, never settle a paid OpenRouter generation at the catalog or live table rate.
+  if (message.provider === "openrouter") {
+    if (status === "free") return { costUsd: 0 };
+    // A pre-generation rejection (e.g. authentication) must not create an unresolvable debt.
+    if ((message.stopReason === "error" || message.stopReason === "aborted") && !message.responseId && !hasReportedUsage(message)) {
+      return { costUsd: 0 };
+    }
+    const estimateUsd = status === "priced"
+      ? calculatePiCostUsd(rawModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens)
+      : estimatePiCostUsd(rawModel, inputTokens, outputTokens);
+    return { costUsd: 0, pending: { generationId: message.responseId || null, estimateUsd } };
+  }
   if (status === "unknown") return { costUsd: 0, unknown: true };
   const costUsd = calculatePiCostUsd(rawModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens);
-  return message.provider === "openrouter" ? { costUsd, costSource: "estimate" } : { costUsd };
+  return { costUsd };
 }
 
 /** `responseCost(...).costUsd`: the amount known now (0 while a cost is pending or unknown). */
 export function responseCostUsd(rawModel: string, message: AssistantMessage): number {
   return responseCost(rawModel, message).costUsd;
+}
+
+// MONEY: V2-L36. A tenant key has no platform generation lookup. Show the listed price for
+// missing receipts, never the conservative spend ceiling used for unpriced routers.
+export function byokUsageCost(model: string, usage: Pick<MeteredResponse, "costUsd" | "costSource" | "costPending">) {
+  const pending = usage.costPending;
+  if (!pending || modelPriceStatus(model) !== "priced") return { costUsd: usage.costUsd, costSource: usage.costSource };
+  const estimate = (pending.estimateUsd ?? 0) + (pending.retry?.estimateUsd ?? 0);
+  return { costUsd: Number((usage.costUsd + estimate).toFixed(8)), costSource: "estimate" as const };
 }
 
 /**
@@ -438,7 +483,36 @@ export async function owePendingModelCost(
   await tenantStub(env, tenantId).owePendingCost(input);
 }
 
-/** Refuse a cost_reported model on platform credits while an earlier call's cost for it is unresolved. */
+/** MONEY: V2-L34. Separate from usage.costUsd because these charges have their own settlement IDs. */
+export interface GenerationSpend {
+  estimates: Record<string, number>;
+  confirmedUsd: number;
+}
+
+export function generationSpendUsd(spend?: GenerationSpend): number {
+  if (!spend) return 0;
+  return Object.values(spend.estimates).reduce((sum, estimate) => sum + estimate, spend.confirmedUsd);
+}
+
+export async function refreshGenerationSpend(env: Env, tenantId: string, spend: GenerationSpend): Promise<void> {
+  const refs = Object.keys(spend.estimates);
+  if (!refs.length) return;
+  // The alarm still owns retries if OpenRouter lags or TenantDO is unavailable during an update.
+  let settled: Record<string, number>;
+  try {
+    settled = await tenantStub(env, tenantId).runGenerationCosts(refs);
+  } catch {
+    console.warn(JSON.stringify({ event: "generation_spend_unavailable", tenantId, count: refs.length }));
+    return;
+  }
+  for (const [ref, cost] of Object.entries(settled)) {
+    if (!Object.hasOwn(spend.estimates, ref)) continue;
+    delete spend.estimates[ref];
+    spend.confirmedUsd += cost;
+  }
+}
+
+/** Refuse an OpenRouter model on platform credits while an earlier call's cost for it is unresolved. */
 export async function assertModelCostResolved(
   env: Env,
   tenantId: string,
@@ -448,7 +522,7 @@ export async function assertModelCostResolved(
   if (isByok) return;
   const ref = parsePiModelRef(rawModel, env);
   const model = `${ref.provider}/${ref.modelId}`;
-  if (modelPriceStatus(model) !== "cost_reported") return;
+  if (ref.provider !== "openrouter" || modelPriceStatus(model) === "free") return;
   await tenantStub(env, tenantId).assertModelCostResolved(model);
 }
 
@@ -1115,6 +1189,31 @@ function failedResponseFieldNames(event: unknown): string[] {
     .slice(0, 40);
 }
 
+// MONEY: V2-L32, pi-ai 1.7 throws on response.failed before its Responses usage parser runs.
+// Match that parser: cached input and reasoning are subsets of input and output respectively.
+function restoreFailedUsage(message: AssistantMessage, event: unknown, model: Model<Api>): void {
+  const response = (event as { response?: { usage?: {
+    input_tokens?: number; output_tokens?: number;
+    input_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
+    output_tokens_details?: { reasoning_tokens?: number };
+  } } }).response;
+  const raw = response?.usage;
+  if (!raw || hasReportedUsage(message)) return;
+  const tokens = (n?: number) => n && Number.isSafeInteger(n) && n > 0 ? n : 0;
+  const input = tokens(raw.input_tokens);
+  const output = tokens(raw.output_tokens);
+  const cacheRead = Math.min(input, tokens(raw.input_tokens_details?.cached_tokens));
+  const cacheWrite = Math.min(input - cacheRead, tokens(raw.input_tokens_details?.cache_write_tokens));
+  if (!input && !output) return;
+  message.usage = {
+    input: input - cacheRead - cacheWrite, output, cacheRead, cacheWrite,
+    reasoning: Math.min(output, tokens(raw.output_tokens_details?.reasoning_tokens)),
+    totalTokens: input + output,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  calculateCost(model, message.usage);
+}
+
 export function wrapStreamsWithOverrides(
   streams: ProviderStreams,
   resolvePerModel: (
@@ -1284,10 +1383,19 @@ export function wrapStreamsWithOverrides(
       let originRetries = 0;
       // MONEY: usage a refused attempt reported (an image the provider's filter rejected after reading the request)
       // rides on the response that ends the call, so the billing hook meters both attempts, once (#1441).
-      let carried: Usage | undefined;
+      let carried: AssistantMessage | undefined;
       const withCarried = (...messages: Array<AssistantMessage | undefined>) => {
         if (!carried) return;
-        for (const msg of new Set(messages)) if (msg) msg.usage = addUsage(msg.usage, carried);
+        for (const msg of new Set(messages)) {
+          if (!msg) continue;
+          const usage: RetriedUsage = addUsage(msg.usage, carried.usage);
+          if (model.provider === "openrouter") {
+            const id = `${model.provider}/${model.id}`;
+            usage.imageRetryCost = combinedCost(responseCost(id, carried), responseCost(id, msg));
+            usage.cost.total = usage.imageRetryCost.costUsd;
+          }
+          msg.usage = usage;
+        }
         carried = undefined;
       };
       let attemptModel = model;
@@ -1299,6 +1407,7 @@ export function wrapStreamsWithOverrides(
           let done: Extract<AssistantMessageEvent, { type: "done" }> | undefined;
           let finalMsg: AssistantMessage | undefined;
           let failedResponseEvent: unknown;
+          let chatRefusal = false;
           const callerStreamEvent = attemptOptions?.onProviderStreamEvent;
           const callerSignal = attemptOptions?.signal;
           const turnAbort = new AbortController();
@@ -1315,6 +1424,11 @@ export function wrapStreamsWithOverrides(
             signal: turnAbort.signal,
             onProviderStreamEvent: async (data: unknown, eventModel: Model<Api>) => {
               if ((data as { type?: unknown } | null)?.type === "response.failed") failedResponseEvent = data;
+              // Chat deltas can carry a refusal outside content, which pi-ai otherwise ignores.
+              if (eventModel.api === "openai-completions") {
+                const choice = (data as { choices?: Array<{ delta?: { refusal?: unknown } }> } | null)?.choices?.[0];
+                if (choice?.delta?.refusal) chatRefusal = true;
+              }
               await callerStreamEvent?.(data, eventModel);
             },
           } as typeof attemptOptions;
@@ -1374,6 +1488,7 @@ export function wrapStreamsWithOverrides(
                     provider: model.provider,
                     model: model.id,
                     usage,
+                    responseId: partial?.responseId,
                     stopReason: "error",
                     errorMessage: trip.message,
                     timestamp: Date.now(),
@@ -1418,7 +1533,13 @@ export function wrapStreamsWithOverrides(
             }
             if (!failure) {
               finalMsg ??= await inner.result();
-              if (finalMsg.stopReason === "error" || finalMsg.stopReason === "aborted") {
+              const prior = isBlankStop(finalMsg) ? answerAfterTools(context.messages) : undefined;
+              const detail = chatRefusal ? "Provider content_filter: the model refused the request." : invalidTurn(finalMsg, prior);
+              if (detail) {
+                // Fail before pi commits the answer or a successful retry quarantines images. Keep usage.
+                const content = finalMsg.content.filter((part) => part.type !== "toolCall");
+                failure = { type: "error", reason: "error", error: { ...finalMsg, content, stopReason: "error", errorMessage: detail } };
+              } else if (finalMsg.stopReason === "error" || finalMsg.stopReason === "aborted") {
                 failure = { type: "error", reason: finalMsg.stopReason, error: finalMsg };
               }
             }
@@ -1428,6 +1549,7 @@ export function wrapStreamsWithOverrides(
             callerSignal?.removeEventListener("abort", onCallerAbort);
           }
 
+          if (failure && failedResponseEvent !== undefined) restoreFailedUsage(failure.error, failedResponseEvent, attemptModel);
           if (failure && failedResponseEvent !== undefined && failure.error.errorMessage?.includes(NO_ERROR_DETAILS)) {
             const detail = describeFailedResponse(failedResponseEvent);
             if (detail) failure.error.errorMessage = `${failure.error.errorMessage} (${detail})`;
@@ -1439,6 +1561,9 @@ export function wrapStreamsWithOverrides(
             }));
           }
           if (failure) {
+            if (failure.error.rawStopReason === "refusal") {
+              failure.error.errorMessage = "Provider content_filter: " + (failure.error.errorMessage || "refusal");
+            }
             const errMsg = failure.error.errorMessage ?? "";
             const aborted = options?.signal?.aborted || failure.reason === "aborted" ||
               failure.error.stopReason === "aborted";
@@ -1483,7 +1608,9 @@ export function wrapStreamsWithOverrides(
             if (willRetry) {
               retryReason = errMsg;
               held.length = 0;
-              if (hasReportedUsage(failure.error)) carried = addUsage(carried, failure.error.usage);
+              if (hasReportedUsage(failure.error) || (model.provider === "openrouter" && failure.error.responseId)) {
+                carried = failure.error;
+              }
               attempt++;
               continue;
             }
@@ -2059,6 +2186,20 @@ export function createProviderRequestHook(
       }
     }
 
+    // pi-ai clamps maxOutputTokens to the remaining context but Gemini 2.5's fixed thinkingBudget
+    // stays at its level default (up to 32768). Only intervene when it can consume the entire reply.
+    if (model.api === "google-generative-ai" && model.id.includes("2.5-")) {
+      const config = next.config as { maxOutputTokens?: number; thinkingConfig?: { thinkingBudget?: number } } | undefined;
+      const budget = config?.thinkingConfig?.thinkingBudget;
+      const room = answerRoom(config?.maxOutputTokens ?? 0);
+      // Stay within the budgets pi-ai uses even at minimal (512 for Flash Lite, 128 for Pro/Flash).
+      const minimum = model.id.includes("2.5-flash-lite") ? 512 : 128;
+      if (room && budget !== undefined && budget >= room.limit && room.reasoningCeiling >= minimum) {
+        ensureClone();
+        next.config = { ...config, thinkingConfig: { ...config?.thinkingConfig, thinkingBudget: room.reasoningCeiling } };
+      }
+    }
+
     // 2. OpenRouter zero-data-retention privacy flag
     if (model.provider === "openrouter") {
       ensureClone();
@@ -2115,11 +2256,11 @@ export interface MeteredResponse {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens?: number;
-  /** Platform-credit USD for this response known now (responseCost); the caller bills 0 for BYOK. */
+  /** Known platform cost or informational BYOK cost. The caller bills 0 for BYOK. */
   costUsd: number;
   costSource?: CostSource;
   /** Read from OpenRouter afterwards: the caller owes it with owePendingModelCost (platform credits only). */
-  costPending?: { generationId: string | null };
+  costPending?: PendingCost;
   costUnknown?: true;
   message: AssistantMessage;
 }
@@ -2133,14 +2274,13 @@ export type PiModelStreamChunk =
    */
   | ({ type: "metered" } & MeteredResponse);
 
-/** `a` plus `b`, tokens and cost; `a` may be missing. */
-function addUsage(a: Usage | undefined, b: Usage): Usage {
-  if (!a) return JSON.parse(JSON.stringify(b)) as Usage;
+function addUsage(a: Usage, b: Usage): Usage {
   const totalFromProvider = a.cost.totalFromProvider === true && b.cost.totalFromProvider === true;
   return {
     ...a,
     input: a.input + b.input,
     output: a.output + b.output,
+    reasoning: (a.reasoning ?? 0) + (b.reasoning ?? 0),
     cacheRead: a.cacheRead + b.cacheRead,
     cacheWrite: a.cacheWrite + b.cacheWrite,
     totalTokens: a.totalTokens + b.totalTokens,
@@ -2155,12 +2295,12 @@ function addUsage(a: Usage | undefined, b: Usage): Usage {
   };
 }
 
-function meteredResponse(ref: { provider: string; modelId: string }, message: AssistantMessage): MeteredResponse {
+function meteredResponse(model: string, message: AssistantMessage, byok: boolean): MeteredResponse {
   const uncachedInput = message.usage?.input ?? 0;
   const cacheReadTokens = message.usage?.cacheRead ?? 0;
   const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
-  const cost = responseCost(`${ref.provider}/${ref.modelId}`, message);
-  return {
+  const cost = responseCost(model, message);
+  const usage: MeteredResponse = {
     inputTokens: uncachedInput + cacheReadTokens + cacheWriteTokens,
     outputTokens: message.usage?.output ?? 0,
     cacheReadTokens,
@@ -2170,11 +2310,12 @@ function meteredResponse(ref: { provider: string; modelId: string }, message: As
     ...(cost.unknown ? { costUnknown: true as const } : {}),
     message,
   };
+  return byok ? { ...usage, ...byokUsageCost(model, usage) } : usage;
 }
 
 /** Whether a failed response carries usage the provider will bill. */
-function hasReportedUsage(message: AssistantMessage | undefined): message is AssistantMessage {
-  const u = message?.usage;
+function hasReportedUsage(message: AssistantMessage): boolean {
+  const u = message.usage;
   return Boolean(u && (u.input > 0 || u.output > 0 || u.cacheRead > 0 || u.cacheWrite > 0 || (u.cost?.total ?? 0) > 0));
 }
 
@@ -2277,72 +2418,32 @@ export async function* streamPiModel(
   for await (const ev of eventStream) {
     if (ev.type === "text_delta") {
       yield { type: "text_delta", delta: ev.delta };
-    } else if (ev.type === "toolcall_end") {
-      const args =
-        ev.toolCall.arguments && typeof ev.toolCall.arguments === "object"
-          ? (ev.toolCall.arguments as Record<string, unknown>)
-          : {};
-      yield {
-        type: "tool_call",
-        id: ev.toolCall.id,
-        name: ev.toolCall.name,
-        argumentsJson: JSON.stringify(args),
-        args,
-      };
-    } else if (ev.type === "done") {
-      finalMessage = ev.message;
-    } else if (ev.type === "error") {
-      // MONEY: usage the provider reported on a failed response is billed before the error (#1441).
-      if (hasReportedUsage(ev.error)) yield { type: "metered", ...meteredResponse(ref, ev.error) };
-      throwStreamFailure(ev.error);
+    } else if (ev.type === "done" || ev.type === "error") {
+      finalMessage = ev.type === "done" ? ev.message : ev.error;
+      break;
     }
   }
 
-  if (!finalMessage) {
-    finalMessage = await eventStream.result();
-  }
+  finalMessage ??= await eventStream.result();
+  const usage = () => meteredResponse(`${ref.provider}/${ref.modelId}`, finalMessage, req.billingMode === "byok");
   if (finalMessage.stopReason === "error" || finalMessage.stopReason === "aborted") {
-    if (hasReportedUsage(finalMessage)) yield { type: "metered", ...meteredResponse(ref, finalMessage) };
+    // MONEY: a dropped stream may have a generation id but no usage chunk (#1441, V2-L32).
+    if (hasReportedUsage(finalMessage) || (finalMessage.provider === "openrouter" && finalMessage.responseId)) {
+      yield { type: "metered", ...usage() };
+    }
     throwStreamFailure(finalMessage);
   }
 
-  yield { type: "done", stopReason: finalMessage.stopReason, ...meteredResponse(ref, finalMessage) };
-}
-
-export async function completePiModel(
-  req: StreamPiModelRequest,
-): Promise<{
-  text: string;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  costUsd: number;
-  costSource?: CostSource;
-  costPending?: { generationId: string | null };
-  costUnknown?: true;
-  message: AssistantMessage;
-}> {
-  let text = "";
-  let doneChunk: Extract<PiModelStreamChunk, { type: "done" }> | null = null;
-  for await (const chunk of streamPiModel(req)) {
-    if (chunk.type === "text_delta") {
-      text += chunk.delta;
-    } else if (chunk.type === "done") {
-      doneChunk = chunk;
-    }
+  // Stateless calls have no onYield hook. Charge the failed turn and never return earlier tool progress.
+  if (isEmptyAtOutputLimit(finalMessage)) {
+    yield { type: "metered", ...usage() };
+    throw modelApiError("The model reached its output token limit without producing an answer or a tool call.");
   }
-  if (!doneChunk) {
-    throw new ApiError(502, "model_error", "Model stream ended without a terminal message");
+  // A toolcall_end can precede a length or error finish. Release only the validated terminal calls.
+  for (const part of finalMessage.content) {
+    if (part.type !== "toolCall") continue;
+    const args = part.arguments ?? {};
+    yield { type: "tool_call", id: part.id, name: part.name, argumentsJson: JSON.stringify(args), args };
   }
-  return {
-    text,
-    inputTokens: doneChunk.inputTokens,
-    outputTokens: doneChunk.outputTokens,
-    cacheReadTokens: doneChunk.cacheReadTokens ?? 0,
-    costUsd: doneChunk.costUsd,
-    ...(doneChunk.costSource ? { costSource: doneChunk.costSource } : {}),
-    ...(doneChunk.costPending ? { costPending: doneChunk.costPending } : {}),
-    ...(doneChunk.costUnknown ? { costUnknown: true as const } : {}),
-    message: doneChunk.message,
-  };
+  yield { type: "done", stopReason: finalMessage.stopReason, ...usage() };
 }

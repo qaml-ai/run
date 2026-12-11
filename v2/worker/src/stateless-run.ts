@@ -7,7 +7,12 @@ import { composeInstructionsWithLanguage, languageInput } from "./lib/language.t
 import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model-ids.ts";
-import { addModelUsage, assertPlatformModelPriced, mergeCostSource, resolveTenantByokProvider, streamPiModel, wasReasoningRetried, owePendingModelCost, assertModelCostResolved } from "./pi/models.ts";
+import {
+  addModelUsage, assertModelCostResolved, assertPlatformModelPriced, generationSpendUsd, mergeCostSource,
+  owePendingModelCost, refreshGenerationSpend, resolveTenantByokProvider, streamPiModel, wasReasoningRetried,
+  type GenerationSpend,
+} from "./pi/models.ts";
+import { answerAfterTools, extractAssistantText, isBlankStop } from "./pi/length-guard.ts";
 import { gradeAnswer } from "./pi/output-grader.ts";
 import { flattenMessagesForStructuredOutput, structuredOutputFinalizationMessage } from "./pi/structured-output.ts";
 import { logSettlementFailure, settleUsageNow } from "./settlement.ts";
@@ -200,7 +205,19 @@ export async function executeStatelessRun(
   let finalText = "";
   let structuredOutput: unknown = null;
   let error: { code: string; message: string } | null = null;
-  const pendingCosts: Array<{ model: string; generationId: string | null }> = [];
+  let pendingCount = 0;
+  const generations: GenerationSpend = { estimates: {}, confirmedUsd: 0 };
+  const overLimit = async (moreWork: boolean) => {
+    if (spendLimitUsd === null) return false;
+    if (pendingCount) await refreshGenerationSpend(env, tenantId, generations);
+    const spent = Number((usage.costUsd + generationSpendUsd(generations)).toFixed(8));
+    if (spent < spendLimitUsd || (!moreWork && spent === spendLimitUsd)) return false;
+    error = {
+      code: "spend_limit_exceeded",
+      message: `Run spend limit exceeded ($${spent.toFixed(6)} >= $${spendLimitUsd.toFixed(6)})`,
+    };
+    return true;
+  };
 
   const settleAccumulatedUsage = () =>
     settleUsageNow(env, tenantId, {
@@ -222,14 +239,23 @@ export async function executeStatelessRun(
     ReturnType<typeof streamPiModel> extends AsyncIterable<infer C> ? C : never,
     { type: "done" | "metered" }
   >;
-  const recordStreamUsage = (chunk: StreamUsageChunk): PiAiMessage | null => {
+  const recordStreamUsage = async (chunk: StreamUsageChunk): Promise<PiAiMessage | null> => {
     // `metered`: a failed response the provider billed; counted here, settled with the run, then it throws.
     responseCount += 1;
     const cacheRead = chunk.cacheReadTokens ?? 0;
     addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead, 0, chunk.costUsd);
     usage.costSource = mergeCostSource(usage.costSource, chunk.costSource);
     if ((chunk.costPending || chunk.costUnknown) && !isByok) {
-      pendingCosts.push({ model: `${chunk.message.provider}/${chunk.message.model}`, generationId: chunk.costPending?.generationId ?? null });
+      // MONEY: queue each charge now so the next step can check its actual cost.
+      const refId = `cost:${runId}:${pendingCount++}`;
+      generations.estimates[refId] = chunk.costPending?.estimateUsd ?? 0;
+      await owePendingModelCost(env, tenantId, {
+        refId, model: `${chunk.message.provider}/${chunk.message.model}`,
+        generationId: chunk.costPending?.generationId ?? null, note: "POST /v2/runs",
+      }).catch((err: unknown) => {
+        if (chunk.type !== "metered") throw err;
+        console.error(JSON.stringify({ event: "pending_cost_owe_failed", tenantId, refId }));
+      });
     }
     if (cacheRead) onCacheRead?.(cacheRead);
     if (chunk.type === "metered") return null;
@@ -238,7 +264,8 @@ export async function executeStatelessRun(
   };
   try {
     for (let step = 0; step < maxSteps; step++) {
-      let stepText = "";
+      // A tool may have taken long enough for a pending generation to settle.
+      if (step && pendingCount && await overLimit(true)) break;
       const stepCalls: ToolCallInvocation[] = [];
       let assistantMessage: PiAiMessage | null = null;
 
@@ -255,9 +282,7 @@ export async function executeStatelessRun(
         runId,
         billingMode: isByok ? "byok" : "platform",
       })) {
-        if (chunk.type === "text_delta") {
-          stepText += chunk.delta;
-        } else if (chunk.type === "tool_call") {
+        if (chunk.type === "tool_call") {
           stepCalls.push({
             id: chunk.id,
             name: chunk.name,
@@ -265,25 +290,16 @@ export async function executeStatelessRun(
             args: chunk.args,
           });
         } else if (chunk.type === "done" || chunk.type === "metered") {
-          assistantMessage = recordStreamUsage(chunk) ?? assistantMessage;
+          assistantMessage = await recordStreamUsage(chunk) ?? assistantMessage;
         }
       }
 
-      if (stepText) finalText = stepText;
-      if (assistantMessage) {
+      if (assistantMessage?.role === "assistant") {
+        finalText = isBlankStop(assistantMessage) ? answerAfterTools(messages) ?? "" : extractAssistantText(assistantMessage);
         messages.push(assistantMessage);
       }
 
-      if (
-        spendLimitUsd !== null &&
-        (usage.costUsd > spendLimitUsd || (stepCalls.length > 0 && usage.costUsd >= spendLimitUsd))
-      ) {
-        error = {
-          code: "spend_limit_exceeded",
-          message: `Run spend limit exceeded ($${usage.costUsd.toFixed(6)} >= $${spendLimitUsd.toFixed(6)})`,
-        };
-        break;
-      }
+      if (await overLimit(stepCalls.length > 0)) break;
 
       if (stepCalls.length === 0) {
         if (body.outputSchema) {
@@ -292,6 +308,7 @@ export async function executeStatelessRun(
           if (toolSchemas.length > 0) {
             const grade = gradeAnswer(finalText, body.outputSchema);
             if (grade.status === "invalid") {
+              if (await overLimit(true)) break;
               const finalMessages: PiAiMessage[] = [
                 ...flattenMessagesForStructuredOutput(messages),
                 {
@@ -300,7 +317,6 @@ export async function executeStatelessRun(
                   timestamp: Date.now(),
                 },
               ];
-              let finalizedText = "";
               for await (const chunk of streamPiModel({
                 env,
                 tenantId,
@@ -313,13 +329,12 @@ export async function executeStatelessRun(
                 runId,
                 billingMode: isByok ? "byok" : "platform",
               })) {
-                if (chunk.type === "text_delta") {
-                  finalizedText += chunk.delta;
-                } else if (chunk.type === "done" || chunk.type === "metered") {
-                  recordStreamUsage(chunk);
+                if (chunk.type === "done" || chunk.type === "metered") {
+                  await recordStreamUsage(chunk);
+                  finalText = extractAssistantText(chunk.message);
                 }
               }
-              if (finalizedText) finalText = finalizedText;
+              if (await overLimit(false)) break;
             }
           }
           try {
@@ -403,18 +418,6 @@ export async function executeStatelessRun(
     }
     succeeded = true;
   } finally {
-    // MONEY: costs OpenRouter did not report are read afterwards by TenantDO (never guessed).
-    for (const [i, pending] of pendingCosts.entries()) {
-      await owePendingModelCost(env, tenantId, {
-        refId: `cost:${runId}:${i}`,
-        model: pending.model,
-        generationId: pending.generationId,
-        note: "POST /v2/runs",
-      }).catch((error: unknown) => {
-        console.error(JSON.stringify({ event: "pending_cost_owe_failed", tenantId, refId: `cost:${runId}:${i}`, error: error instanceof Error ? error.message : String(error) }));
-        if (succeeded) throw error;
-      });
-    }
     if (responseCount > 0 || usage.inputTokens > 0 || usage.outputTokens > 0 || usage.costUsd > 0) {
       if (succeeded) {
         // MONEY: the run result is the terminal state; it is not returned until TenantDO acknowledged the charge.

@@ -113,7 +113,7 @@ import type {
 import { createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
-import { createProviderRequestHook, responseCost, wasReasoningRetried } from "./models.ts";
+import { createProviderRequestHook, responseCost, wasReasoningRetried, type PendingCost } from "./models.ts";
 import { concreteModelId } from "../model-ids.ts";
 import { assertDelegateAllowed, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
 import { DEFAULT_HUMAN_INPUT_TTL_MS } from "../lib/codemode-park-policy.ts";
@@ -1115,14 +1115,14 @@ export interface BillingUsageEvent {
   kind?: "response" | "compaction";
   standaloneCompaction?: { isByok: boolean };
   /**
-   * A compaction's provider responses in order, from 0: one compaction task can make several (a prefix attempt, then
-   * bounded chunks and their retries), and each is settled under its own identity (#1440).
+   * Settlement index within a task. The agent uses 0 and outcome grader attempts use 1 and 2.
+   * Compaction counts its own responses from 0, including chunks and retries (#1440).
    */
   responseIndex?: number;
   /** The response was retried at reasoning "low" after a reasoning-off refusal (wasReasoningRetried). */
   reasoningRetried?: boolean;
-  /** The cost is read from OpenRouter afterwards (responseCost `pending`); `costUsd` is 0 until then. */
-  costPending?: { generationId: string | null };
+  /** The part of the cost still owed to OpenRouter, in addition to any reported cost. */
+  costPending?: PendingCost;
   /** The model has no price (responseCost `unknown`): fine on BYOK, an owed-unknown charge on platform credits. */
   costUnknown?: true;
 }
@@ -1195,7 +1195,7 @@ export function buildBillingUsageEvent(
   const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
   const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
   // For ANY OpenRouter model (catalogued or not), OpenRouter's per-request reported cost (`totalFromProvider`)
-  // wins; otherwise fall back to tokens x table or pending generation lookup. See responseCost().
+  // wins. Missing cost goes to generation lookup. See responseCost().
   const cost = responseCost(`${message.provider}/${message.model}`, message);
   const costUsd = cost.costUsd;
 
@@ -1230,7 +1230,7 @@ export interface CamelRunBillingExtensionOptions {
   /** Active run's spend cap in USD. Omit or return `undefined` / `<= 0` for unlimited. */
   getSpendLimitUsd?: () => number | undefined;
   /** Optional external cumulative spend (e.g. VM ms + prior steps); if omitted, reads `UsageDoc` total. */
-  getSpentUsd?: () => number;
+  getSpentUsd?: () => number | Promise<number>;
   /** Called when `beforeRequest` trips the spend limit. */
   onSpendLimitExceeded?: (event: SpendLimitExceededEvent) => void | Promise<void>;
   /**
@@ -1394,7 +1394,8 @@ export function createCamelRunBillingExtension(
             const hasUsage =
               billingEvent.inputTokens > 0 ||
               billingEvent.outputTokens > 0 ||
-              billingEvent.costUsd > 0;
+              billingEvent.costUsd > 0 ||
+              billingEvent.costPending !== undefined;
             if (!hasUsage) return;
             if (typeof rt.commit === "function" && message.usage) {
               const u = message.usage;

@@ -161,6 +161,7 @@ export class TenantDO extends DurableObject<Env> {
   compatTimerSet(namespace: string, id: string, dueAt: number | null): Promise<void> { return compat.compatTimerSet(tenant(this), namespace, id, dueAt); }
   owePendingCost(input: Parameters<typeof ledger.owePendingCost>[1]): Promise<{ queued: true }> { return ledger.owePendingCost(tenant(this), input); }
   assertModelCostResolved(model: string): Promise<void> { return ledger.assertModelCostResolved(tenant(this), model); }
+  runGenerationCosts(refs: string[]): ReturnType<typeof ledger.runGenerationCosts> { return ledger.runGenerationCosts(tenant(this), refs); }
   listPendingCosts(): ReturnType<typeof ledger.listPendingCosts> { return ledger.listPendingCosts(tenant(this)); }
   operatorResolvePendingCost(input: Parameters<typeof ledger.operatorResolvePendingCost>[1]): ReturnType<typeof ledger.operatorResolvePendingCost> { return ledger.operatorResolvePendingCost(tenant(this), input); }
   getTeamRoster(tenantId: string, viewer: string | null, canWrite: boolean) { return invites.teamRoster(tenant(this), tenantId, viewer, canWrite); }

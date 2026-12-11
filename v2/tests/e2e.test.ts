@@ -1691,7 +1691,9 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.match(sseRun.text, /SSE upstream \(meta\/muse-ember\) saw/);
     assert.equal(sseRun.usage.inputTokens, 18);
     assert.equal(sseRun.usage.outputTokens, 10);
-    // 18 * $0.10/1M + 10 * $0.50/1M = $0.0000068
+    // BYOK with no inline cost. The caller sees 18 * $0.10/1M + 10 * $0.50/1M = $0.0000068.
+    assert.equal(sseRun.usage.byok, true);
+    assert.equal(sseRun.usage.costSource, "estimate");
     assert.equal(sseRun.usage.costUsd, Number((0.0000068 + calculateAgentTimeCostUsd(sseRun.usage.agentMs ?? 0)).toFixed(8)));
     assert.deepEqual(lastProviderOptions, { data_collection: "deny" });
 

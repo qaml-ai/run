@@ -77,8 +77,14 @@ test("Azure wake-up uses the same credentials as billing without prefetched secr
             deployment: body.model,
             gateway: request.headers.get("x-tenant-gateway"),
           });
-          const event = { type: "response.completed", response: { id: "resp_test", status: "completed", output: [] } };
-          return new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+          const item = { type: "message", id: "msg", role: "assistant", content: [{ type: "output_text", text: "ok" }] };
+          const events = [
+            { type: "response.output_item.done", output_index: 0, item },
+            { type: "response.completed", response: { id: "resp_test", status: "completed", output: [item] } },
+          ];
+          return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+            headers: { "content-type": "text/event-stream" },
+          });
         },
       }).result();
       assert.equal(result.stopReason, "stop");

@@ -220,7 +220,9 @@ describe("agent time billing through TenantDO", () => {
       assert.equal(run.usage.inputTokens, 1000, "tokens are metered but not charged");
       const agentMs = run.usage.agentMs ?? 0;
       assert.ok(agentMs >= PROVIDER_DELAY_MS - 100, `agentMs ${agentMs} covers the provider call`);
-      assert.ok(run.usage.costUsd >= calculateAgentTimeCostUsd(agentMs), "run costUsd (catalog tokens + agent time) includes agent time");
+      assert.equal(run.usage.costSource, "estimate");
+      // 1,000 input and 100 output tokens at $0.15 and $0.60 per million.
+      assert.equal(run.usage.costUsd, Number((0.00021 + calculateAgentTimeCostUsd(agentMs)).toFixed(8)));
       // Settlement recomputes a BYOK run's charge as infra cost (vm + agent time) and draws infra credit first:
       // the tenant pays exactly the agent time, never the tokens, and never zero.
       assert.ok(calculateAgentTimeCostUsd(agentMs) > 0);
