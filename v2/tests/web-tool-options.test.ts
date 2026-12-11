@@ -21,7 +21,6 @@ import {
   domainRefusal,
   intersectAllowed,
   normalizeWebTools,
-  webToolsKey,
 } from "../worker/src/lib/web-tool-policy.ts";
 import { executeWebFetch } from "../worker/src/pi/tool-guards.ts";
 import { webSearch } from "../worker/src/pi/web-search.ts";
@@ -130,10 +129,6 @@ describe("web tool domain lists: Managed Agents' rules", () => {
     ]) {
       assert.throws(() => normalizeWebTools(bad), (e: unknown) => e instanceof ApiError && e.status === 400, JSON.stringify(bad));
     }
-  });
-
-  it("keys per-tool web options by configuration", () => {
-    assert.notEqual(webToolsKey({ search: { userLocation: { country: "US" } } }), webToolsKey({ search: { userLocation: { country: "CA" } } }));
   });
 });
 

@@ -15,41 +15,7 @@ export const EXEC_OUTPUT_LIMITS = Object.freeze({
 
 import { readResponseBytesBounded, ResponseTooLargeError } from "./egress.ts";
 
-const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-
-export function execTruncationMarker(omittedBytes: number): string {
-  return `\n[camelfs: output truncated, ${omittedBytes} bytes omitted]\n`;
-}
-
-/**
- * Head+tail truncation of `text` to `headBytes + tailBytes` (UTF-8 bytes), with the daemon's marker
- * in between. Returns the input untouched when it fits. Cuts land on code-point boundaries.
- */
-export function boundExecOutput(
-  text: string,
-  limits: { headBytes: number; tailBytes: number } = EXEC_OUTPUT_LIMITS,
-  /**
-   * The daemon already truncated this stream (head + its own marker + tail, a little over the
-   * bound). Re-truncating would cut that marker and report a wrong omitted count, so the text is
-   * passed through; the response-size cap still bounds it.
-   */
-  alreadyTruncated = false,
-): { text: string; truncated: boolean; bytes: number } {
-  if (alreadyTruncated) return { text, truncated: true, bytes: encoder.encode(text).byteLength };
-  const bytes = encoder.encode(text);
-  const max = limits.headBytes + limits.tailBytes;
-  if (bytes.byteLength <= max) return { text, truncated: false, bytes: bytes.byteLength };
-  const head = decoder.decode(bytes.subarray(0, limits.headBytes), { stream: true });
-  // Flush the decoder so a code point split at the head cut is dropped, not carried into the tail.
-  decoder.decode();
-  let tailStart = bytes.byteLength - limits.tailBytes;
-  // Step forward past UTF-8 continuation bytes so the tail starts on a code point.
-  while (tailStart < bytes.byteLength && (bytes[tailStart]! & 0xc0) === 0x80) tailStart++;
-  const tail = decoder.decode(bytes.subarray(tailStart));
-  const omitted = tailStart - limits.headBytes;
-  return { text: `${head}${execTruncationMarker(omitted)}${tail}`, truncated: true, bytes: bytes.byteLength };
-}
 
 /** Reads a response body as text, failing once it passes `maxBytes` instead of buffering it whole. */
 export async function readResponseTextBounded(res: Response, maxBytes: number): Promise<string> {

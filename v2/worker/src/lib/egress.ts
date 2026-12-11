@@ -37,16 +37,6 @@ export function withDeadline(ms: number, signal?: AbortSignal | null): AbortSign
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-/** A fetch that applies `withDeadline(ms, init.signal)` to every request, for clients that take a fetch. */
-export function fetchWithDeadline(
-  ms: number,
-  base: typeof globalThis.fetch = globalThis.fetch,
-  signal?: AbortSignal | null,
-): typeof globalThis.fetch {
-  return (input, init) =>
-    base(input, { ...init, signal: withDeadline(ms, init?.signal ?? signal) });
-}
-
 export class ResponseTooLargeError extends Error {
   readonly maxBytes: number;
   constructor(maxBytes: number) {
