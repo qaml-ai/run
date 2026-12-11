@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { toolImageKey, type ToolImageRef } from "../tool-images.ts";
-import { parseMarker, type ImageReference } from "./image-request-marker.ts";
+import { IMAGE_MIME, parseMarker, type ImageReference } from "./image-request-marker.ts";
 
 // Keep Pi's image shape so history exposes the original MIME type on tool
 // results. Only server-produced blocks carry this field.
@@ -10,7 +10,6 @@ interface StoredPiImage extends ImageContent {
   imageRef: { tenantId: string; digest: string; size: number };
 }
 
-const IMAGE_MIME = /^image\/[a-zA-Z0-9.+-]+$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 
 export function readStoredPiImage(

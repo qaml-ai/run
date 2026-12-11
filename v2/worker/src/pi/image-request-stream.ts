@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { parseMarker, type ImageReference } from "./image-request-marker.ts";
 
 export interface ImageBucket {
@@ -23,12 +24,15 @@ export interface PreparedBody {
 }
 
 type Part = string | ImageReference;
+type EncodedPart = Uint8Array | ImageReference;
 const encoder = new TextEncoder();
 const IMAGE_URL_PREFIX = /^data:image\/[a-zA-Z0-9.+-]+;base64,/;
+const INLINE_DATA_KEYS = ["inlineData", "inline_data"] as const;
 const TEXT_FIELDS = new Set(["text", "content", "input", "instructions", "system", "output", "arguments"]);
 const CHUNK_BYTES = 48 * 1024; // Divisible by three, so only the last chunk can have padding.
 
 function parseImageUrl(value: string): ImageReference | null {
+  if (!value.startsWith("data:image/")) return null;
   const prefix = IMAGE_URL_PREFIX.exec(value)?.[0];
   return prefix ? parseMarker(value.slice(prefix.length)) : null;
 }
@@ -83,7 +87,7 @@ function imageParts(body: string, allowReference: StreamOptions["allowReference"
     if (obj.type === "input_image") obj.image_url = replace(obj.image_url, true);
 
     // Accept both Google SDK and REST JSON spellings.
-    for (const key of ["inlineData", "inline_data"]) {
+    for (const key of INLINE_DATA_KEYS) {
       if (!obj[key] || typeof obj[key] !== "object") continue;
       const data = obj[key] as Record<string, unknown>;
       const mime = data.mimeType ?? data.mime_type;
@@ -102,7 +106,8 @@ function imageParts(body: string, allowReference: StreamOptions["allowReference"
         source.bytes = replace(source.bytes, false, ref => { image.format = ref.mimeType.slice("image/".length); });
       }
     }
-    for (const [key, child] of Object.entries(obj)) {
+    for (const key in obj) {
+      const child = obj[key];
       if (typeof child !== "string" || !TEXT_FIELDS.has(key)) visit(child);
     }
   };
@@ -142,13 +147,7 @@ function waitFor<T>(operation: Promise<T>, signal: AbortSignal, dispose?: (value
 }
 
 function base64(bytes: Uint8Array): Uint8Array {
-  // Build the binary string in slices: spreading a 48 KiB chunk into fromCharCode's arguments
-  // sits one V8 stack-size change away from a RangeError on every image turn.
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 4096) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 4096) as unknown as number[]);
-  }
-  return encoder.encode(btoa(binary));
+  return encoder.encode(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64"));
 }
 
 async function* encodeObject(
@@ -206,10 +205,10 @@ async function* encodeObject(
   }
 }
 
-async function* outputParts(parts: Part[], bucket: ImageBucket, signal: AbortSignal): AsyncGenerator<Uint8Array> {
+async function* outputParts(parts: EncodedPart[], bucket: ImageBucket, signal: AbortSignal): AsyncGenerator<Uint8Array> {
   for (const part of parts) {
     signal.throwIfAborted();
-    if (typeof part === "string") yield encoder.encode(part);
+    if (part instanceof Uint8Array) yield part;
     else yield* encodeObject(bucket, part, signal);
   }
 }
@@ -267,12 +266,20 @@ async function prepareParts(
   }
   signal.throwIfAborted();
 
-  const length = parts.reduce((sum, part) => sum + (typeof part === "string"
-    ? encoder.encode(part).byteLength : 4 * Math.ceil(part.size / 3)), 0);
+  let length = 0;
+  const encoded: EncodedPart[] = parts.map((part) => {
+    if (typeof part === "string") {
+      const bytes = encoder.encode(part);
+      length += bytes.byteLength;
+      return bytes;
+    }
+    length += 4 * Math.ceil(part.size / 3);
+    return part;
+  });
   if (!Number.isSafeInteger(length)) throw new Error("Request body too large");
   const fixed = options.createFixedLengthStream?.(length) ?? new FixedLengthStream(length);
   const abort = (reason: unknown) => controller.abort(reason);
-  const source = generatorStream(outputParts(parts, bucket, signal), abort);
+  const source = generatorStream(outputParts(encoded, bucket, signal), abort);
   const done = waitFor(source.pipeTo(fixed.writable, { signal }), signal);
   // The caller can await this rejection even if fetch fails before reading.
   void done.catch(() => {});

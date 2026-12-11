@@ -17,10 +17,9 @@ import {
   LENGTH_CONTINUATION_MARKER,
   OUTCOME_MARKER,
   STRUCTURED_OUTPUT_MARKER,
+  userMessagePrefix,
 } from "./run-input-markers.ts";
 import { structuredOutputFinalizationMessage } from "./structured-output.ts";
-
-export { CORRECTION_MARKER };
 
 /**
  * Deterministic output grader: the first "outcome" grader of a run.
@@ -50,6 +49,7 @@ export const MAX_OUTPUT_SCHEMA_RETRIES = 5;
 
 const MAX_REPORTED_ERRORS = 10;
 const MAX_ERROR_CHARS = 200;
+const FENCED_JSON_RE = /```(?:json)?\s*([\s\S]*?)```/i;
 
 export type OutputGradeStatus = "valid" | "invalid" | "unchecked";
 
@@ -79,7 +79,7 @@ export function parseStructuredAnswer(text: string): { ok: true; value: unknown 
   try {
     return { ok: true, value: JSON.parse(trimmed) };
   } catch {
-    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    const fenced = trimmed.match(FENCED_JSON_RE);
     if (fenced?.[1]) {
       try {
         return { ok: true, value: JSON.parse(fenced[1].trim()) };
@@ -140,8 +140,6 @@ function correctionMessage(errors: string[], retry: number, maxRetries: number):
   ].join("\n");
 }
 
-/** Re-exported from `run-input-markers.ts` for callers that import `CORRECTION_MARKER` from here. */
-
 /** Reads entries newest first, as `HookApi.entries` and `ConversationHandle.entries` do. */
 export type DescendingEntryReader = (
   query: { order: "descending"; maxEntryId?: EntryId },
@@ -151,13 +149,6 @@ export type DescendingEntryReader = (
 
 const SCAN_PAGE = 32;
 const SCAN_MAX_PAGES = 16;
-
-function userText(entry: EntryRecord): string | null {
-  const message = entry.model?.[0];
-  if (message?.role !== "user") return null;
-  if (typeof message.content === "string") return message.content;
-  return message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
-}
 
 /**
  * Corrective retries already spent in the current run: the correction inputs between the newest entry (at or below
@@ -173,12 +164,13 @@ export async function countCorrections(
   marker = CORRECTION_MARKER,
   transparent: readonly string[] = [LENGTH_CONTINUATION_MARKER, STRUCTURED_OUTPUT_MARKER],
 ): Promise<number> {
+  const minChars = transparent.reduce((n, prefix) => Math.max(n, prefix.length), marker.length);
   let count = 0;
   let cursor: Cursor | undefined;
   for (let pages = 0; pages < SCAN_MAX_PAGES; pages++) {
     const page = await read({ order: "descending", ...(maxEntryId === undefined ? {} : { maxEntryId }) }, SCAN_PAGE, cursor);
     for (const entry of page.items) {
-      const text = userText(entry);
+      const text = userMessagePrefix(entry.model?.[0], minChars);
       if (text === null) continue;
       if (transparent.some((prefix) => text.startsWith(prefix))) continue;
       if (!text.startsWith(marker)) return count;
@@ -219,7 +211,7 @@ export interface CamelRunOutputGraderOptions {
  * pi-durable 1.6.1+ tags hook results: `{ kind: "continue", continue }` (requesting tasks would be
  * `{ kind: "tasks", tasks }`).
  */
-function yieldContinue(input: UserInput): { readonly kind: "continue"; readonly continue: UserInput } {
+export function yieldContinue(input: UserInput): { readonly kind: "continue"; readonly continue: UserInput } {
   return { kind: "continue", continue: input };
 }
 
@@ -230,7 +222,7 @@ export function createCamelRunOutputGraderExtension(options: CamelRunOutputGrade
       hook(GenerationTask, {
         async onYield(answer, api, context: Context) {
           const cfg = options.getGradingConfig();
-          if (!cfg) return undefined;
+          if (!cfg || cfg.maxRetries < 0) return undefined;
           const text = answer.content.map((part) => (part.type === "text" ? part.text : "")).join("");
           const graded = gradeAnswer(text, cfg.schema);
           if (graded.status !== "invalid") return undefined;
@@ -239,20 +231,22 @@ export function createCamelRunOutputGraderExtension(options: CamelRunOutputGrade
           // tool calls. If the yielded answer does not yet satisfy `outputSchema` and `outputSchemaRetries` is 0
           // (when > 0, the corrective retry itself runs tools-free with `response_format`), run one tools-free
           // finalization turn with `response_format` attached.
-          const agentDoc = await api.snapshot(AgentDoc, api.conversationId, context);
-          const agentTools = agentDoc?.tools;
-          const hasAgentTools = Array.isArray(agentTools) ? agentTools.length > 0 : agentTools !== undefined;
-          if (cfg.maxRetries === 0 && agentDoc?.model?.provider !== "mock" && hasAgentTools) {
-            const finalized = await countCorrections(read, undefined, STRUCTURED_OUTPUT_MARKER, [
-              LENGTH_CONTINUATION_MARKER,
-              CORRECTION_MARKER,
-              OUTCOME_MARKER,
-            ]);
-            if (finalized === 0) {
-              return yieldContinue(structuredOutputFinalizationMessage(cfg.schema, graded.errors));
+          if (cfg.maxRetries === 0) {
+            const agentDoc = await api.snapshot(AgentDoc, api.conversationId, context);
+            const agentTools = agentDoc?.tools;
+            const hasAgentTools = Array.isArray(agentTools) ? agentTools.length > 0 : agentTools !== undefined;
+            if (agentDoc?.model?.provider !== "mock" && hasAgentTools) {
+              const finalized = await countCorrections(read, undefined, STRUCTURED_OUTPUT_MARKER, [
+                LENGTH_CONTINUATION_MARKER,
+                CORRECTION_MARKER,
+                OUTCOME_MARKER,
+              ]);
+              if (finalized === 0) {
+                return yieldContinue(structuredOutputFinalizationMessage(cfg.schema, graded.errors));
+              }
             }
+            return undefined;
           }
-          if (cfg.maxRetries <= 0) return undefined;
           const spent = await countCorrections(read);
           if (spent >= cfg.maxRetries) return undefined; // retries spent: the answer stands, flagged at settlement
           const retry = spent + 1;

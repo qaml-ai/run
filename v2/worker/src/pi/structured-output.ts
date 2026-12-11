@@ -1,5 +1,5 @@
 import type { AssistantMessage, ImageContent, Message, TextContent, TranscriptContext } from "@earendil-works/pi-ai";
-import { CORRECTION_MARKER, STRUCTURED_OUTPUT_MARKER } from "./run-input-markers.ts";
+import { CORRECTION_MARKER, STRUCTURED_OUTPUT_MARKER, userMessagePrefix } from "./run-input-markers.ts";
 
 /**
  * Provider-agnostic structured output handling when tools are in play.
@@ -51,18 +51,14 @@ export function payloadHasTools(payload: Record<string, unknown>): boolean {
   return false;
 }
 
-function userMessageText(message: Message | undefined): string | null {
-  if (message?.role !== "user") return null;
-  if (typeof message.content === "string") return message.content;
-  return message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
-}
+const STRUCTURED_TURN_PREFIX_LEN = Math.max(STRUCTURED_OUTPUT_MARKER.length, CORRECTION_MARKER.length);
 
 /** True when the request's final non-system turn is a structured-output finalization or schema correction turn. */
 export function isStructuredOutputTurn(messages: readonly Message[]): boolean {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (!msg || (msg as { role?: string }).role === "system") continue;
-    const text = userMessageText(msg);
+    const text = userMessagePrefix(msg, STRUCTURED_TURN_PREFIX_LEN);
     if (text === null) return false;
     return text.startsWith(STRUCTURED_OUTPUT_MARKER) || text.startsWith(CORRECTION_MARKER);
   }
@@ -141,7 +137,8 @@ function flattenAssistantToolCalls(message: AssistantMessage): AssistantMessage 
   };
 }
 
-function stripToolsFromMessages(messages: readonly Message[]): Message[] {
+/** Flattens a plain `Message[]` list (used by stateless runs) for a tools-free structured-output finalization call. */
+export function flattenMessagesForStructuredOutput(messages: readonly Message[]): Message[] {
   const out: Message[] = [];
   let pendingToolBlocks: (TextContent | ImageContent)[] | null = null;
   let pendingToolTimestamp = 0;
@@ -213,13 +210,8 @@ function stripToolsFromMessages(messages: readonly Message[]): Message[] {
  */
 export function stripToolsForStructuredOutput(context: TranscriptContext): TranscriptContext {
   if (!isStructuredOutputTurn(context.messages)) return context;
-  const out = stripToolsFromMessages(context.messages);
+  const out = flattenMessagesForStructuredOutput(context.messages);
   const next: Record<string, unknown> = { ...context, messages: out };
   if ("tools" in next) delete next.tools;
   return next as unknown as TranscriptContext;
-}
-
-/** Flattens a plain `Message[]` list (used by stateless runs) for a tools-free structured-output finalization call. */
-export function flattenMessagesForStructuredOutput(messages: readonly Message[]): Message[] {
-  return stripToolsFromMessages(messages);
 }

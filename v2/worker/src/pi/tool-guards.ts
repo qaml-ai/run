@@ -16,6 +16,7 @@ import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { ApiError, type AgentConfig, type CustomToolSpec, type Env } from "../types.ts";
 
 const MAX_WEB_FETCH_REDIRECTS = 5;
+const UTF8_DECODER = new TextDecoder("utf-8");
 
 /**
  * Reads at most `maxBytes` from a response body without throwing `ResponseTooLargeError`,
@@ -54,7 +55,7 @@ async function readResponseTextPrefix(res: Response, maxBytes: number): Promise<
     joined.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder("utf-8").decode(joined);
+  return UTF8_DECODER.decode(joined);
 }
 
 export async function executeWebFetch(

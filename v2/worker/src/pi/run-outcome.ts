@@ -17,14 +17,16 @@ export interface StoredRunOutcome extends OutcomeSpec {
   evaluations: OutcomeEvaluation[];
 }
 
+const ALLOWED_OUTCOME_KEYS = new Set(["id", "description", "rubric", "maxIterations"]);
+const OUTCOME_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
 /** Validates `StartRunInput.outcome`. Every bad field is a 400; nothing is defaulted but `maxIterations`. */
 export function normalizeRunOutcome(raw: unknown): OutcomeSpec | null {
   if (raw === undefined || raw === null) return null;
   if (typeof raw !== "object" || Array.isArray(raw)) throw new ApiError(400, "invalid_outcome", "outcome must be an object");
   const o = raw as Record<string, unknown>;
-  const allowed = new Set(["id", "description", "rubric", "maxIterations"]);
-  for (const k of Object.keys(o)) if (!allowed.has(k)) throw new ApiError(400, "invalid_outcome", `outcome.${k} is not a field (id, description, rubric, maxIterations)`);
-  if (typeof o.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(o.id)) throw new ApiError(400, "invalid_outcome", "outcome.id must be 1-128 letters, digits, '_' or '-'");
+  for (const k of Object.keys(o)) if (!ALLOWED_OUTCOME_KEYS.has(k)) throw new ApiError(400, "invalid_outcome", `outcome.${k} is not a field (id, description, rubric, maxIterations)`);
+  if (typeof o.id !== "string" || !OUTCOME_ID_RE.test(o.id)) throw new ApiError(400, "invalid_outcome", "outcome.id must be 1-128 letters, digits, '_' or '-'");
   if (typeof o.description !== "string" || !o.description.trim() || o.description.length > MAX_OUTCOME_DESCRIPTION_CHARS) {
     throw new ApiError(400, "invalid_outcome", `outcome.description must be a non-empty string of at most ${MAX_OUTCOME_DESCRIPTION_CHARS} characters`);
   }

@@ -1,7 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { AgentDoc, defineExtension, GenerationTask, hook, type EntryRecord, type Extension, type HookApi } from "@earendil-works/pi-durable";
-import { countCorrections, parseStructuredAnswer } from "./output-grader.ts";
+import { countCorrections, parseStructuredAnswer, yieldContinue } from "./output-grader.ts";
 import { LENGTH_CONTINUATION_MARKER, OUTCOME_MARKER, STRUCTURED_OUTPUT_MARKER } from "./run-input-markers.ts";
 
 export { OUTCOME_MARKER };
@@ -161,13 +161,13 @@ export function workLog(items: string[]): string {
   for (let i = items.length - 1; i >= 0; i--) {
     const size = items[i]!.length + 2;
     if (used + size > MAX_WORK_CHARS) {
-      kept.unshift(`(${i + 1} earlier items left out)`);
+      kept.push(`(${i + 1} earlier items left out)`);
       break;
     }
-    kept.unshift(items[i]!);
+    kept.push(items[i]!);
     used += size;
   }
-  return kept.join("\n\n");
+  return kept.reverse().join("\n\n");
 }
 
 const PAGE = 32;
@@ -267,7 +267,7 @@ export function createCamelRunOutcomeGraderExtension(options: OutcomeGraderOptio
           const text = last
             ? finalTurnMessage(iteration + 1, spec.maxIterations, verdict.explanation)
             : revisionMessage(iteration + 1, spec.maxIterations, verdict.explanation);
-          return { kind: "continue" as const, continue: text };
+          return yieldContinue(text);
         },
       }),
     ],

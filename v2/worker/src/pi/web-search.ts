@@ -437,12 +437,18 @@ class Attempt extends Error {
   }
 }
 
+const utf8Decoder = new TextDecoder();
+
+function nonJsonAttempt(id: SearchProviderId): Attempt {
+  return new Attempt("search_provider_failed", `${id} answered with something other than JSON (or more than ${SEARCH_LIMITS.maxBytes} bytes)`);
+}
+
 async function readJson(res: Response, id: SearchProviderId, signal: AbortSignal | undefined): Promise<unknown> {
   try {
-    return JSON.parse(new TextDecoder().decode(await readResponseBytesBounded(res, SEARCH_LIMITS.maxBytes)));
+    return JSON.parse(utf8Decoder.decode(await readResponseBytesBounded(res, SEARCH_LIMITS.maxBytes)));
   } catch (err) {
     if (signal?.aborted) throw err;
-    throw new Attempt("search_provider_failed", `${id} answered with something other than JSON (or more than ${SEARCH_LIMITS.maxBytes} bytes)`);
+    throw nonJsonAttempt(id);
   }
 }
 
@@ -458,7 +464,7 @@ function statusAttempt(status: number, body: string, id: SearchProviderId, query
 /** A failed binding answer: its reason from at most ERROR_BODY_BYTES, read for at most ERROR_BODY_MS. */
 async function failedStatus(res: Response, id: SearchProviderId, query: string, secrets: string[]): Promise<Attempt> {
   const body = await bounded(readResponseBytesBounded(res, ERROR_BODY_BYTES), id, ERROR_BODY_MS, undefined)
-    .then((bytes) => new TextDecoder().decode(bytes))
+    .then((bytes) => utf8Decoder.decode(bytes))
     .catch(() => {
       res.body?.cancel().catch(() => {});
       return "";
@@ -556,15 +562,15 @@ async function attemptDirect(
     if (err.kind === "aborted") throw err.cause ?? err;
     if (err.kind === "status") throw statusAttempt(err.status!, err.body ?? "", id, query, secrets);
     if (err.kind === "too_large") {
-      throw new Attempt("search_provider_failed", `${id} answered with something other than JSON (or more than ${SEARCH_LIMITS.maxBytes} bytes)`);
+      throw nonJsonAttempt(id);
     }
     throw new Attempt("search_provider_failed", err.kind === "timeout" ? `${id} did not answer within ${timeoutMs} ms` : `${id} could not be reached`);
   }
   let body: unknown;
   try {
-    body = JSON.parse(new TextDecoder().decode(bytes));
+    body = JSON.parse(utf8Decoder.decode(bytes));
   } catch {
-    throw new Attempt("search_provider_failed", `${id} answered with something other than JSON (or more than ${SEARCH_LIMITS.maxBytes} bytes)`);
+    throw nonJsonAttempt(id);
   }
   return { hits: parseResults(id, body), billing: cred.source };
 }
