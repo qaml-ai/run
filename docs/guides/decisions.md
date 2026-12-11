@@ -41,6 +41,28 @@ These facts hold for v2 (2026-12-01); the rest of this page is v1's.
 - **Cost.** A 3-question decision about a short message is about 450 tokens: about $0.00002 on Jev, about $0.0003 on
   `openai/gpt-4.1-mini` ($0.40/$1.60 per million tokens, plus its prompt and JSON output).
 
+## Extract values in v2 agent codemode
+
+Use Clef or Jev to choose a label or score. To read typed values from a source, use Clairic inside an agent's codemode script.
+
+```js
+const result = await camelrun.extract({
+  state: "Invoice INV-2291, total $80.00",
+  fields: { invoice: { type: "text" }, total: { type: "number", unit: "USD", decimals: 2 } },
+});
+return result.answers.invoice.value;
+```
+
+Pass `images` (PNG, JPEG, WebP) or `documents` (PDF) as arrays of base64 data URLs or `{content_type, base64}` objects.
+With media, `state` is optional. The combined limit is 32 images and PDF pages, 4 MiB per file and 16 MiB per request.
+Both models have a 65,536-token context. See [Clairic](https://developers.cloudflare.com/workers-ai/models/clairic/)
+for field specs, `reference_date` and `options`. Check `truncated` for incomplete answers.
+
+`cloudflare/clairic` (default) costs $0.24 per million input tokens and
+[`cloudflare/clairic-flash`](https://developers.cloudflare.com/workers-ai/models/clairic-flash/) costs $0.10.
+Both use platform credits. Output is free. Optional `maxUsd` checks an estimate before the call. Actual `costUsd`
+uses `usage.input_tokens`, which already includes all passes.
+
 ## v1 (retired)
 
 `POST /v1/decisions` answers typed questions about a state (a message, a record, a document) with a decision model:

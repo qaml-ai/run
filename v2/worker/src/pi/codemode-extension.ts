@@ -162,7 +162,7 @@ export function createCamelRunCodemodeExtension(
   return {
     ...extension,
     ...(tools ? { tools } : {}),
-    sections: extension.sections?.map((s) => (s.key === CODEMODE_TOOL_NAME ? gateCodemodeSection(s) : s)),
+    sections: extension.sections?.map((s) => (s.key === CODEMODE_TOOL_NAME ? gateCodemodeSection(s, options.globals?.some(g => g.name === "camelrun.extract")) : s)),
   };
 }
 
@@ -546,10 +546,10 @@ async function executeParkableCodemode(
  * Gated: the section renders only when the request offers the codemode tool, and then names only the namespaces with
  * at least one tool a script can call (deferred ones included: `searchTools()` finds those).
  */
-export function gateCodemodeSection<T extends PromptSection>(section: T): T {
+export function gateCodemodeSection<T extends PromptSection>(section: T, extraction = false): T {
   return {
     ...section,
-    render(input: PromptInput, context: Parameters<PromptSection["render"]>[1]) {
+    async render(input: PromptInput, context: Parameters<PromptSection["render"]>[1]) {
       if (!input.agent.tools.some((tool) => tool.name === CODEMODE_TOOL_NAME)) return undefined;
       const callable = new Set(input.agent.callable.map((tool) => tool.name));
       const extensions = input.agent.extensions.map((ext) =>
@@ -557,7 +557,10 @@ export function gateCodemodeSection<T extends PromptSection>(section: T): T {
           ? { ...ext, namespace: undefined }
           : ext,
       );
-      return section.render({ ...input, agent: { ...input.agent, extensions } }, context);
+      const rendered = await section.render({ ...input, agent: { ...input.agent, extensions } }, context);
+      if (!extraction) return rendered;
+      const hint = 'Clairic extracts typed values from text, images or PDFs (platform credits): await camelrun.extract({state, fields: {id: {type: "text"}}}). Use Clef/Jev for classification or scoring.';
+      return [rendered, hint].filter(Boolean).join("\n\n");
     },
   };
 }

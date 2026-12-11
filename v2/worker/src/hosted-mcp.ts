@@ -135,7 +135,7 @@ const CAMELRUN_DOCS = {
 Available topics (call read_docs with topic, or read MCP resource camelrun://docs/<topic>):
 - overview: Quickstart, starter credit ($1 for azure/gpt-6-luna), endpoints, and core concepts
 - mcp: Hosted Tenant MCP (/mcp, /v2/mcp) and Per-Agent MCP (/v2/agents/:idOrKey/mcp)
-- agents: Durable keyed agents, definitions, forking, runs, history, inputs
+- agents: Durable keyed agents, definitions, forking, runs, history, inputs, Clairic extraction in codemode
 - schedules: Cron, interval, and one-shot agent schedules
 - camelfs: Versioned CamelFS repositories and file tools
 - skills: Tenant-scoped reusable markdown skills
@@ -218,7 +218,17 @@ Most tools accept either an agent's key or its ID (agt_...).
   all sandbox writes including .git), and anything shortened is named in truncated with where to read the rest.
   If a run returns status "input_required", inspect pending inputs via list_inputs and resume with answer_input.
   Parked background workflows waiting on ask_human, approval, signed-MCP, or MCP task input_required waits also appear
-  in list_inputs (under workflowWaits[]), and resume via answer_input (using inputId or waitId, and actor if required).`,
+  in list_inputs (under workflowWaits[]), and resume via answer_input (using inputId or waitId, and actor if required).
+
+## Extract values in agent codemode
+Use Clairic to read typed values from text, images or PDFs. Use Clef/Jev decisions for classification or scoring.
+In a codemode script, call \`const r = await camelrun.extract({state: "Invoice INV-2291", fields: {invoice: {type: "text"}}})\`
+and read \`r.answers.invoice.value\`. Fields accept Clairic specs such as {type: "number", decimals: 2, unit: "USD"}.
+Pass reference_date (YYYY-MM-DD) for relative dates. Supply images (PNG/JPEG/WebP) or documents (PDF) as arrays
+of data URLs or {content_type, base64} objects. No remote URLs. State is optional with media.
+The 65,536-token models cloudflare/clairic (default) and cloudflare/clairic-flash cost $0.24 and $0.10 per million
+input tokens on platform credits. Output is free. usage.input_tokens already includes every pass. Check costUsd and
+truncated. At most 32 images and rendered PDF pages combined, 4 MiB each file, 16 MiB request.`,
 
   schedules: `# Agent Schedules
 
@@ -297,7 +307,7 @@ const DOC_ALIASES: Partial<Record<CamelRunDocTopic, string[]>> = {
   ],
   mcp: ["mcp-server", "cli", "swarms-from-mcp", "coding-agent-github"],
   agents: [
-    "definitions", "tools", "browser", "channels", "custom-models", "decisions", "dreaming", "human-input", "images",
+    "definitions", "tools", "browser", "channels", "custom-models", "codemode", "decisions", "extraction", "dreaming", "human-input", "images",
     "multi-agent", "multi-user", "projects", "session-transcripts", "slack", "stateless-runs", "structured-output",
     "voice-calls", "voice", "webhooks",
   ],
@@ -1443,7 +1453,7 @@ export function createTenantMcpServer(
   register("read_docs", "Read CamelRun docs",
     "Read concise CamelRun v2 API and Hosted MCP documentation. Omit topic for the documentation index.",
     {
-      topic: z.string().optional().describe("Topic name: overview, quickstart, mcp, agents, workflows, schedules, camelfs, skills, evals, auth (default: index)"),
+      topic: z.string().optional().describe("Topic name: overview, quickstart, mcp, agents, codemode, workflows, schedules, camelfs, skills, evals, auth (default: index)"),
       path: z.string().optional().describe("Alias for topic (v1 compatibility, e.g. 'llms.txt' or 'guides/definitions.md')"),
     }, readAnn, async ({ topic, path }) => {
       const raw = (topic ?? path ?? "index").trim().toLowerCase();
