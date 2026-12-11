@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
-import { startTestWorker } from "./helpers/test-worker.ts";
+import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 /**
  * camelFS checkpoints stay consistent with the live workspace (Cloudflare backend, local daemon):
@@ -25,21 +25,6 @@ const ADMIN_SECRET = "test-cf-camelfs-vm-admin";
 const VAULT_SECRET = "test-cf-camelfs-vm-vault-secret-32b!";
 const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
 const IDLE_TIMEOUT_S = 30;
-
-async function waitForHealth(url: string, timeoutMs = 10_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  let lastErr: unknown;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url, { headers: { "X-Camelfs-Daemon-Token": DAEMON_TOKEN } });
-      if (res.ok) return;
-    } catch (err) {
-      lastErr = err;
-    }
-    await new Promise((r) => setTimeout(r, 60));
-  }
-  throw new Error(`Timed out waiting for ${url}: ${String(lastErr)}`);
-}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -145,7 +130,7 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
       },
     });
     workerUrl = (await worker.url).origin;
-    await waitForHealth(`${workerUrl}/healthz`);
+    await waitForWorkerHealth(workerUrl);
   });
 
   // Every step runs, each bounded, even when one fails or stalls (helpers/local-camelfs.ts).
