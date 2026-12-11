@@ -918,8 +918,9 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           recordOutcomeEvaluation(t.host.ctx.storage.sql, runId, evaluation);
           t.host.recordAndBroadcastEvent(runId, "outcome_evaluation", { runId, ...evaluation });
         },
-        // A grader response is billed to the run like the agent's own responses.
-        onResponse: (message, api) => trackBillingWork(t, t.handleBillingUsage(buildBillingUsageEvent(message, api, "response"))),
+        onResponse: (message, api, responseIndex) => trackBillingWork(t, t.handleBillingUsage({
+          ...buildBillingUsageEvent(message, api, "response"), responseIndex,
+        })),
       }),
     );
   }

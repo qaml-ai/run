@@ -1115,8 +1115,8 @@ export interface BillingUsageEvent {
   kind?: "response" | "compaction";
   standaloneCompaction?: { isByok: boolean };
   /**
-   * A compaction's provider responses in order, from 0: one compaction task can make several (a prefix attempt, then
-   * bounded chunks and their retries), and each is settled under its own identity (#1440).
+   * Settlement index within a task. The agent uses 0 and outcome grader attempts use 1 and 2.
+   * Compaction counts its own responses from 0, including chunks and retries (#1440).
    */
   responseIndex?: number;
   /** The response was retried at reasoning "low" after a reasoning-off refusal (wasReasoningRetried). */

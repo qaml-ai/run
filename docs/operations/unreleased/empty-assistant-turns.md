@@ -8,6 +8,6 @@ or tool call. Stateless runs report the failure immediately. Gemini 2.5 requests
 room for an answer when the thinking budget would fill the reply.
 
 OpenAI Responses failures retain the provider's reported token usage, including reasoning.
-OpenRouter image retries account for each attempt. Failed memory consolidation and
+OpenRouter image retries and outcome grading account for each attempt. Failed memory consolidation and
 interrupted compaction also settle provider charges, including pending generation lookups.
 Spend limits count estimated generation costs until OpenRouter confirms the charge.

@@ -39,6 +39,8 @@ function loadDirModules(dir: string) {
 /** Generation lookups and /api/v1/models calls seen; `gen-ok` lags once then answers, `gen-never` never does. */
 const lookups: Record<string, number> = {};
 const spendCalls: Record<string, number> = {};
+const outcomeCosts = new Map([["gen-agent", 0.11], ["gen-grader-1", 0.07], ["gen-grader-2", 0.03]]);
+let graderAttempts = 0;
 let modelsCalls = 0;
 let modelsFail = false;
 let compactionAttempts = 0;
@@ -82,8 +84,8 @@ function sse(chunks: unknown[], done = true) {
   });
 }
 
-function generation(id: string, finish: string, cost?: number) {
-  const delta = { role: "assistant", content: finish === "stop" ? "answer" : "" };
+function generation(id: string, finish: string, cost?: number, text = "answer") {
+  const delta = { role: "assistant", content: finish === "stop" ? text : "" };
   const usage = { prompt_tokens: 10, completion_tokens: 80, total_tokens: 90, cost, is_byok: false };
   return sse([{ id, choices: [{ index: 0, delta, finish_reason: finish }], usage }]);
 }
@@ -95,6 +97,11 @@ async function fakeOpenRouter(request: Request): Promise<Response> {
   if (url.pathname === "/api/v1/chat/completions") {
     const body = (await request.json()) as { messages?: Array<{ content?: unknown }> };
     const prompt = JSON.stringify(body.messages ?? []);
+    if (prompt.includes("case:grade-twice")) {
+      if (!prompt.includes("You are a grader.")) return generation("gen-agent", "stop");
+      const text = ++graderAttempts === 1 ? "invalid verdict" : '{"result":"satisfied","explanation":"Correct"}';
+      return generation(`gen-grader-${graderAttempts}`, "stop", undefined, text);
+    }
     const spendId = prompt.match(/case:(spend-(?:agent|stateless)-(?:high|low|lag|sum))/)?.[1];
     if (spendId) {
       spendCalls[spendId] = (spendCalls[spendId] ?? 0) + 1;
@@ -125,6 +132,7 @@ async function fakeOpenRouter(request: Request): Promise<Response> {
   if (url.pathname === "/api/v1/generation") {
     const id = url.searchParams.get("id") ?? "";
     lookups[id] = (lookups[id] ?? 0) + 1;
+    if (outcomeCosts.has(id)) return Response.json({ data: { id, total_cost: outcomeCosts.get(id) } });
     if (id.startsWith("spend-") && (!id.endsWith("-lag") || lookups[id] > 1)) {
       return Response.json({ data: { id, total_cost: id.endsWith("-high") ? 0.17 : 0.037 } });
     }
@@ -417,6 +425,34 @@ async function generationCharges(bearer: string, expected: number) {
     return rows.length >= expected ? rows : undefined;
   });
 }
+
+test("the agent and both outcome grader attempts settle three OpenRouter generations independently", async (t) => {
+  const { tenant, origin, call } = await start();
+  const { apiKey } = await tenant("grade-twice");
+  const camel = new CamelRun({ baseUrl: origin, apiKey });
+  t.after(() => camel.close());
+  const agent = await camel.agents.upsert("graded", { model: "openrouter/deepseek/deepseek-v4.1-flash", builtins: [] });
+  const res = await call(`/v2/agents/${agent.id}/runs`, {
+    method: "POST", bearer: apiKey,
+    body: JSON.stringify({
+      prompt: "case:grade-twice", wait: true,
+      outcome: { id: "grade", description: "case:grade-twice", rubric: "Return an answer." },
+    }),
+  });
+  assert.equal(res.status, 200, await res.clone().text());
+  const run = await res.json() as { id: string; status: string; outcome: { evaluations: { result: string }[] } };
+  assert.equal(run.status, "completed");
+  assert.equal(run.outcome.evaluations[0]?.result, "satisfied");
+  assert.equal(graderAttempts, 2);
+  const charges = await generationCharges(apiKey, 3);
+  const agentCharge = charges.find((row) => Math.abs(row.amountUsd) === outcomeCosts.get("gen-agent"));
+  assert.ok(agentCharge && agentCharge.refId.startsWith(`cost:${agent.id}:${run.id}:`));
+  const byRef = new Map(charges.map((row) => [row.refId, Math.abs(row.amountUsd)]));
+  assert.equal(charges.length, 3);
+  assert.equal(byRef.get(`${agentCharge.refId}:1`), outcomeCosts.get("gen-grader-1"));
+  assert.equal(byRef.get(`${agentCharge.refId}:2`), outcomeCosts.get("gen-grader-2"));
+  for (const id of outcomeCosts.keys()) assert.equal(lookups[id], 1, id);
+});
 
 test("an image rejection and retry each settle once with any combination of inline and pending costs", async (t) => {
   const { tenant, origin } = await start();
