@@ -379,8 +379,11 @@ export const API_ERROR_CODES = {
   reset_link_expired: { status: 410 },
   reset_link_invalid: { status: 404 },
   reset_link_replaced: { status: 410 },
-  /** fan_out with a repository (coding swarms are not supported yet: lib/fan-out.ts). */
-  repo_unsupported: { status: 400 },
+  repository_authentication_error: { status: 401 },
+  repository_checkout_error: { status: 400 },
+  repository_clone_error: { status: 502 },
+  repository_forbidden_error: { status: 403 },
+  repository_not_found_error: { status: 404 },
   reset_link_used: { status: 410 },
   repo_not_found: { status: 404 },
   repo_token_limit: { status: 409 },

@@ -5,6 +5,7 @@ import {
   normalizeRepoPath,
 } from "../camelfs.ts";
 import { ApiError } from "../types.ts";
+import { isNoisePath } from "./files-changed.ts";
 
 export const DIFF_DEFAULT_MAX_BYTES = 65_536;
 export const DIFF_MAX_BYTES_CAP = 524_288;
@@ -55,6 +56,7 @@ export interface RepoDiffOptions {
   statOnly?: boolean;
   maxBytes?: number;
   contextLines?: number;
+  excludeNoise?: boolean;
 }
 
 const BINARY_EXTENSIONS = new Set([
@@ -502,13 +504,14 @@ export async function computeRepoDiff(
     };
   }
 
+  const excludeNoise = Boolean(opts.excludeNoise);
   const fromMap = new Map<string, CamelFsLsEntry>();
   for (const ent of fromLs.entries) {
-    if (ent.type === "file") fromMap.set(ent.path, ent);
+    if (ent.type === "file" && (!excludeNoise || !isNoisePath(ent.path))) fromMap.set(ent.path, ent);
   }
   const toMap = new Map<string, CamelFsLsEntry>();
   for (const ent of toLs.entries) {
-    if (ent.type === "file") toMap.set(ent.path, ent);
+    if (ent.type === "file" && (!excludeNoise || !isNoisePath(ent.path))) toMap.set(ent.path, ent);
   }
 
   const allPaths = Array.from(new Set([...fromMap.keys(), ...toMap.keys()])).sort((a, b) =>

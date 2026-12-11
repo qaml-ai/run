@@ -331,7 +331,7 @@ export async function createEvalRun(env: Env, auth: AuthContext, raw: Record<str
         timeoutSeconds: input.trialTimeoutSeconds,
         idempotencyKey: `eval:${runId}:${v.name}`,
         metadata: { evalRunId: runId, variant: v.name },
-      });
+      }, { publicOrigin: "" });
       swarmIds[v.name] = swarm.id;
     }
     return evals.evalStartRun(runId, swarmIds);

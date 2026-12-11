@@ -9,7 +9,7 @@ import { getAgentStub } from "../agent/shared.ts";
 import { apiError } from "../lib/error-codes.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import type { AuthContext, Env } from "../types.ts";
-import { callSwarmRpc, cancelSwarmFor, createSwarm, deleteSwarmFor, listSwarmsFor } from "./service.ts";
+import { callSwarmRpc, cancelSwarmFor, createSwarm, deleteSwarmFor, listSwarmsFor, readSwarmItemWithDiff } from "./service.ts";
 import {
   SWARM_MAX_REQUEST_BYTES,
   SWARM_PAGE_DEFAULT_LIMIT,
@@ -79,7 +79,11 @@ export function registerSwarmRoutes(
     tenantRoute("agent:run", async (c, auth) => {
       const body = await readSwarmBody(c);
       const headerIdem = c.req.header("idempotency-key")?.trim() || undefined;
-      const { swarm: result } = await createSwarm(c.env, auth, body, headerIdem ? { idempotencyKey: headerIdem } : {});
+      const publicOrigin = new URL(c.req.url).origin;
+      const { swarm: result } = await createSwarm(c.env, auth, body, {
+        ...(headerIdem ? { idempotencyKey: headerIdem } : {}),
+        publicOrigin,
+      });
       return c.json(result, result.status === "running" ? 202 : 200);
     }),
   );
@@ -133,12 +137,19 @@ export function registerSwarmRoutes(
       if (!Number.isInteger(itemIdx) || itemIdx < 0) {
         throw apiError("invalid_request", "Item index must be a non-negative integer");
       }
-      const tenant = getTenantStub(c.env, auth.tenantId);
-      const idx = await callSwarmRpc("getSwarmIndex", () => tenant.getSwarmIndex(swarmId));
-      if (!idx) throw apiError("swarm_not_found", `Swarm '${swarmId}' not found`);
-
-      const swarmStub = getAgentStub(c.env, swarmDoName(auth.tenantId, swarmId));
-      const item = await callSwarmRpc("getSwarmItem", () => swarmStub.getSwarmItem(auth.tenantId, itemIdx));
+      const rawIncludeDiff = c.req.query("includeDiff");
+      const includeDiff = rawIncludeDiff !== undefined && rawIncludeDiff !== ""
+        ? parseBoolQuery(rawIncludeDiff, false)
+        : undefined;
+      const diffMaxBytes = parseIntQuery(c.req.query("diffMaxBytes"), "diffMaxBytes");
+      if (diffMaxBytes !== undefined && diffMaxBytes < 0) {
+        throw apiError("invalid_request", "'diffMaxBytes' must be a non-negative integer");
+      }
+      const item = await readSwarmItemWithDiff(c.env, auth, swarmId, itemIdx, {
+        includeDiff,
+        diffMaxBytes,
+        surface: "rest",
+      });
       return c.json(item);
     }),
   );

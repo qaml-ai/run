@@ -113,7 +113,7 @@ The tenant Hosted MCP server (`/mcp` and `/v2/mcp`) exposes resource-grouped too
 - **`agent_maintenance_read`** (`agent:read`, `readOnlyHint: true`): `list_runs` (paginated run window) and `get_deletion` (deletion status, including post-deletion `agt_*` ID lookups).
 - **`agent_maintenance_write`** (`agent:run` / `agent:admin`, `destructiveHint: true`): `ensure_repo` (`agent:admin`), `compact` (`agent:run`), `reset_context` (`agent:run`, `confirm: true`), and `import_history` (`agent:admin`, `confirm: true`).
 
-Existing Hosted MCP tools also accept optional parity parameters: `delete_agent` (`keepRepo`), `get_history` (`before`), `abort_agent` (`supersedeInputs`), and `fan_out` (`timeoutSeconds`).
+Existing Hosted MCP tools also accept optional parity parameters: `delete_agent` (`keepRepo`), `get_history` (`before`), `abort_agent` (`supersedeInputs`), `fan_out` (`repo`, `timeoutSeconds`), and `task_item` (`includeDiff`, `diffMaxBytes`, bounded to 40 KB valid JSON; `repo:read` required for repository swarms and item diffs). Local folders can be pushed and pulled with `camelrun repo push|diff|apply|pull` (`packages/cli`).
 
 ## v2 Hosted Tenant MCP: Account, Usage, Providers, Credentials, Team, Tokens
 

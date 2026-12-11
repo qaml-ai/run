@@ -16,7 +16,8 @@ import { adoptLegacyAutomationSchedules, fireCompatTimers } from "./compat.ts";
 import { resolvePendingCosts } from "./ledger.ts";
 import { ensureOpsAggregates } from "./ops.ts";
 import { ensureAdmissionQueueSchema, runAdmissionQueueAlarm } from "./admission-queue.ts";
-import { FREEBUFF_CONVERSION_JOB, TENANT_ABUSE_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, TENANT_REPO_TOKENS_SWEEP_JOB, TENANT_WEBHOOK_OUTBOX_JOB, type TenantAlarmJobId } from "./shared.ts";
+import { FREEBUFF_CONVERSION_JOB, TENANT_ABUSE_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, TENANT_REPO_DELETIONS_JOB, TENANT_REPO_TOKENS_SWEEP_JOB, TENANT_WEBHOOK_OUTBOX_JOB, type TenantAlarmJobId } from "./shared.ts";
+import { drainPendingRepoLineageDeletions } from "./repos.ts";
 import { isTenantBindingPending } from "./transfer-window.ts";
 
 /** Adds any missing columns to `table` in one `PRAGMA table_info`, returning the column names that were added. */
@@ -326,13 +327,17 @@ export function ensureSql(t: Tenant): void {
     ["model_specs_json", "TEXT"],
   ]);
   ensureColumns(sql, "scoped_provider_keys", [["model_specs_json", "TEXT"]]);
-  // The agent a repo was provisioned for (`createRepo({ forAgent })`): its deletion deletes the repo when nothing else
-  // uses it. Repos from before the column, and repos a caller created, have none and are never deleted with an agent.
-  ensureColumns(sql, "repos", [["owner_agent_id", "TEXT"]]);
-  // A repo row removed with its agent, its lineage not yet deleted (a retried step finishes it).
+  // The agent (`owner_agent_id`) or swarm (`owner_swarm_id`) a repo was provisioned for: its deletion deletes the
+  // repo when nothing else uses it. Repos without an owner are never deleted automatically.
+  ensureColumns(sql, "repos", [
+    ["owner_agent_id", "TEXT"],
+    ["owner_swarm_id", "TEXT"],
+  ]);
+  // A repo row removed with its agent or swarm, its lineage not yet deleted (a retried step or alarm sweep finishes it).
   sql.exec(`CREATE TABLE IF NOT EXISTS repo_lineage_deletions (
       lineage TEXT PRIMARY KEY, repo_id TEXT NOT NULL, agent_id TEXT NOT NULL, created_at INTEGER NOT NULL
     )`);
+  ensureColumns(sql, "repo_lineage_deletions", [["swarm_id", "TEXT"]]);
   ensureColumns(sql, "agents_index", [
     ["model_revision", "INTEGER NOT NULL DEFAULT 0"],
     ["key_scope", "TEXT"],
@@ -527,6 +532,7 @@ export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutc
     else if(id===TENANT_WEBHOOK_OUTBOX_JOB) next=await drainTenantWebhookOutbox(t);
     else if(id===TENANT_ADMISSION_QUEUE_JOB) next=await runAdmissionQueueAlarm(t);
     else if(id===TENANT_REPO_TOKENS_SWEEP_JOB) next=neverInitialized(t)||!readProfileOrNull(t)?null:(await import("./repo-tokens.ts")).sweepExpiredRepoTokens(t);
+    else if(id===TENANT_REPO_DELETIONS_JOB) next=neverInitialized(t)||!readProfileOrNull(t)?null:await drainPendingRepoLineageDeletions(t);
     else {
       console.error(JSON.stringify({ event: "tenant_alarm_job_unknown", jobId: job.id, fn: job.fn }));
       next=null;

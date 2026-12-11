@@ -36,6 +36,21 @@ export function recordFilesChanged(t: Engine, files: string[]): void {
   persistTrackerProgress(t, tracker);
 }
 
+export function recordCommitState(
+  t: Engine,
+  state: { pending: boolean; skipped?: Array<{ path: string; size: number; limit?: number }> },
+): void {
+  const tracker = getOrRehydrateActiveTracker(t);
+  if (!tracker) return;
+  tracker.commitPending = state.pending;
+  if (state.skipped?.length) {
+    const merged = new Map((tracker.skippedFiles ?? []).map((f) => [f.path, f]));
+    for (const f of state.skipped) merged.set(f.path, f);
+    tracker.skippedFiles = [...merged.values()].slice(-100);
+  }
+  persistTrackerProgress(t, tracker);
+}
+
 /**
  * Keeps the run's TenantDO concurrency lease alive while it works. Called on every model
  * response and around every bash command. A renewal happens once SLOT_RENEW_INTERVAL_MS of the

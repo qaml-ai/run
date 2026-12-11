@@ -455,6 +455,8 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["admission_state", "TEXT"],
     // Epoch ms when the run entered the per-tenant admission queue.
     ["queued_at", "INTEGER"],
+    // Workspace checkpoint state (`{ pending?: boolean; skipped?: Array<{ path, size, limit? }> }`) for swarm settle.
+    ["commit_meta_json", "TEXT"],
   ]);
   if (addedRunsCols.has("billing_key_scope")) {
     t.ctx.storage.sql.exec(`UPDATE runs SET billing_key_scope = (SELECT json_extract(config_json, '$.keyScope') FROM config WHERE id = 1)

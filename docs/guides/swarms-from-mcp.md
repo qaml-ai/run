@@ -30,19 +30,11 @@ fan_out {
   `POST /v2/swarms` with an API key (2,000).
 - **Workers**: a `preset`, or `definition` (one of your definitions); `model` overrides the model, else the
   preset's or definition's, else the account default. The presets:
-  - `camelrun/shell` (the default): `bash` and `files` in the worker's own empty Linux sandbox, plus `web_search` and
-    `web_fetch`. For items that run commands: tests on several runtimes, builds, installs, scripts. The VM boots only
-    on the worker's first command, and its workspace repository is created then too, so a worker that only searches
-    the web boots no VM, creates no repository and pays no VM time.
-  - `camelrun/research`: `web_search` and `web_fetch` only, no shell and no sandbox. The cheapest worker for web
-    lookups.
-  - `camelrun/plain`: no tools, the model only (classification, extraction, rewriting).
+- **`camelrun/shell` (the default):** `bash` and `files` in the worker's own Linux sandbox, plus `web_search` and `web_fetch`. For items that run commands: tests on several runtimes, builds, installs, scripts, or repo tasks. When `repo` is omitted, the sandbox starts empty and its VM boots only on the first command (a worker that only searches the web boots no VM, creates no repository, and pays no VM time). When `repo` is provided (a `repo_*` ID, GitHub `owner/name`, or `{ id?, github?, ref?, credential? }`), each worker gets its own shallow fork mounted at `/workspace` as a plain tree (no `.git` directory and no GitHub credentials — workers cannot push to a remote), and any edits return as a branch, `diffStat`, and bounded diff. Use `camelrun repo push` from a terminal first to run `fan_out` against a local folder.
+- **`camelrun/research`:** `web_search` and `web_fetch` only, no shell and no sandbox. The cheapest worker for web lookups.
+- **`camelrun/plain`:** no tools, the model only (classification, extraction, rewriting).
 
-  A `camelrun/shell` worker has what any agent with `bash` on your account has and no more: the account's default
-  sandbox egress, no stored credential (fan_out passes none; use a definition that attaches credentials for that),
-  and a throwaway workspace deleted with the worker, so it has nothing to push to a remote with. `repo` and the
-  `coder` preset are refused for now: a coding worker needs its own clone, credential and branch; use
-  `delegate_task`.
+  Repository swarms require the `repo:read` scope (`403` otherwise); private GitHub repositories use your account's stored credentials (`credential:read|write` or a team admin's OAuth grant) during a short-lived async import VM (`phase: "preparing"`, max 25,000 files / 1 GiB tree / 500 MiB per file / 300 s) before workers start. The `coder` preset remains refused in `fan_out` (use `delegate_task` for single-agent PR workflows).
 - **Budget, always.** `budgetUsd` caps the whole swarm (default **$5**, at most $50 over MCP): new workers stop
   starting once it is spent, and running ones are stopped at twice it. `itemBudgetUsd` caps each worker.
 - **Concurrency 10 by default** (at most 100). The REST default stays 25: an unattended local agent can fan out by
@@ -71,11 +63,15 @@ instead of waiting). Pass the returned `cursor` back: each item comes exactly on
 When a swarm is done:
 
 - `task_result { taskId, cursor?, limit?, status? }`: a page of the table (`index`, `status`, a 400-character
-  `summary`, `costUsd`), `limit` 50 by default (at most 200), `nextCursor` (an item index) while more remain. For a
-  run handle it returns the run's result.
-- `task_item { taskId, index }`: one item, bounded to 40 KB of JSON (`taskId`, `index`, and `status` first; `text`,
-  structured `output`, bounded `filesChanged` + counts, `branch`, `usage`, `costUsd`, `error`, and the worker's
-  `agentKey` and `runId`). Shortened fields are named in `truncated` (the REST endpoint returns `text` and `output` whole; `filesChanged` is bounded to 50 non-cache paths there too).
+  `summary`, `costUsd`, plus `repoId`, `branch`, and `diffStat` when changed), `limit` 50 by default (at most 200),
+  `nextCursor` (an item index) while more remain. For a run handle it returns the run's result.
+- `task_item { taskId, index, includeDiff?, diffMaxBytes? }`: one item, bounded to 40 KB of JSON (`taskId`, `index`, and
+  `status` first; `text`, structured `output`, bounded `filesChanged` + counts, `repoId`, `branch`, `forkCommit`,
+  `headCommit`, `diffStat`, `skipped`, optional unified `diff` defaulting to on up to 16 KB, max 32 KB when the caller
+  holds `repo:read`, `usage`, `costUsd`, `error`, and worker ids). Shortened fields are named in `truncated` (the REST
+  endpoint `GET /v2/swarms/:id/items/:index` returns `text` and `output` whole, with `includeDiff` defaulting to false;
+  `filesChanged` is bounded to 50 non-cache paths there too, and `camelrun repo diff / apply / pull <itemRepoId> --from <forkCommit>`
+  handles larger diffs or local application).
 
 ## Stopping work
 
@@ -121,7 +117,6 @@ lower `concurrency` or stop some tasks. A local agent should not retry those in 
 
 ## Not yet
 
-- Coding swarms (`fan_out { repo }`): each worker would need its own clone, credential and branch.
 - A per-key monthly spending cap for the key a local agent uses (today the account's monthly cap applies; see
   `docs/operations/unreleased/mcp-fan-out.md`).
 - Slack and email notifications.

@@ -145,7 +145,7 @@ export function getOrRehydrateActiveTracker(t: Engine): ActiveRunTracker | null 
   if (!t.host.readConfigOrNull()) return null;
 
   const row = t.host.ctx.storage.sql.exec<ActiveRunRow>(
-    `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at, billing_model, billing_key_scope
+    `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at, billing_model, billing_key_scope, commit_meta_json
        FROM runs
        WHERE status IN ('running', 'input_required') AND batched_into IS NULL
        ORDER BY started_at DESC
@@ -299,6 +299,8 @@ export function rehydrateTracker(t: Engine, row: ActiveRunRow): ActiveRunTracker
     delegatedRunCosts,
     reservedDelegatedCosts,
     filesChanged: new Set(existingRec.filesChanged),
+    ...(existingRec.commitPending ? { commitPending: true } : {}),
+    ...(existingRec.skippedFiles?.length ? { skippedFiles: [...existingRec.skippedFiles] } : {}),
     toolCalls,
     openToolCalls: new Set(progress?.openToolCalls),
     seenToolEnds: new Set(toolCalls.map((t) => t.id)),
@@ -419,12 +421,20 @@ export function syncAgentTimeToParks(t: Engine, runId: string): void {
   }
 }
 
+function serializeCommitMeta(tracker: ActiveRunTracker): string | null {
+  if (!tracker.commitPending && !tracker.skippedFiles?.length) return null;
+  return JSON.stringify({
+    ...(tracker.commitPending ? { pending: true } : {}),
+    ...(tracker.skippedFiles?.length ? { skipped: tracker.skippedFiles } : {}),
+  });
+}
+
 export function persistTrackerProgress(t: Engine, tracker: ActiveRunTracker): void {
   accrueTrackerAgentTime(tracker);
   t.host.ctx.storage.sql.exec(
     `UPDATE runs
        SET text = ?1, tool_calls_json = ?2, files_changed_json = ?3, usage_json = ?4,
-           baseline_entry_id = ?5, pi_progress_json = ?6, agent_seg_started_at = ?8
+           baseline_entry_id = ?5, pi_progress_json = ?6, agent_seg_started_at = ?8, commit_meta_json = ?9
        WHERE id = ?7 AND status IN ('running', 'input_required')`,
     tracker.accumulatedText,
     JSON.stringify(tracker.toolCalls),
@@ -434,6 +444,7 @@ export function persistTrackerProgress(t: Engine, tracker: ActiveRunTracker): vo
     serializeStreamProgress(t, tracker),
     tracker.runId,
     tracker.agentSegStartedAt,
+    serializeCommitMeta(tracker),
   );
 }
 
@@ -1128,7 +1139,8 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
       `UPDATE runs
          SET status = ?1, text = ?2, output_json = ?3, tool_calls_json = ?4,
              files_changed_json = ?5, usage_json = ?6, error_json = ?7, ended_at = ?8,
-             pi_progress_json = NULL, settlement_enqueued_at = ?8, output_grade_json = ?10, agent_seg_started_at = NULL
+             pi_progress_json = NULL, settlement_enqueued_at = ?8, output_grade_json = ?10, agent_seg_started_at = NULL,
+             commit_meta_json = ?11
          WHERE id = ?9 AND status IN ('running', 'input_required')`,
       terminal.status,
       completed ? terminal.text : tracker.accumulatedText,
@@ -1140,6 +1152,7 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
       endedAt,
       tracker.runId,
       completed && terminal.outputGrade ? JSON.stringify(terminal.outputGrade) : null,
+      serializeCommitMeta(tracker),
     );
     if (updated.rowsWritten === 0) return;
     didFinish = true;

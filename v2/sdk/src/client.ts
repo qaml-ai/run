@@ -3,14 +3,14 @@ import { isLocalTool, toWireToolDefinition } from "./tools.ts";
 import { createChannelsApi } from "./channels.ts";
 import { verifyWebhook } from "./webhooks.ts";
 import {
-  CamelRunError, type AccountSettings, type AddCreditsInput, type AgentConfig, type AgentDeleteOptions, type AgentDeletion, type AgentDefinition, type AgentListPage, type AgentSummary, type ListAgentsOptions,
+  CamelRunError, type AccountSettings, type AddCreditsInput, type AgentConfig, type AgentDeleteOptions, type AgentDeletion, type AgentDefinition, type AgentListPage, type AgentSummary, type ByteStreamLike, type ListAgentsOptions,
   type ApiToken, type BillingInfo, type BillingOptions, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
   type DecisionRequest, type DecisionResult, type DefinitionConfig, type DockerfileTranslation, type FetchLike, type SandboxLayout,
-  type GenerateImageInput, type ImageRecord, type ListModelsOptions, type ListSkillsOptions, type ModelInfo, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoCommit,
-  type RepoDiffOptions, type RepoDiffResult, type RepoEntry, type RepoGrepMatch, type RepoInfo, type RepoLeaseRefInput,
-  type RepoLeaseRefResult, type RepoReadResult, type RepoTokenCreateInput, type RepoTokenCreated, type RepoTokenRevokeResult, type RepoTokenSummary, type RepoUpdateRefInput, type RepoUpdateRefResult,
+  type GenerateImageInput, type ImageRecord, type ListModelsOptions, type ListSkillsOptions, type ModelInfo, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoBlobUploadData, type RepoBlobUploadOptions, type RepoBlobUploadResult, type RepoCommit,
+  type RepoDiffOptions, type RepoDiffResult, type RepoEntry, type RepoForkInput, type RepoGrepMatch, type RepoInfo, type RepoLeaseRefInput,
+  type RepoLeaseRefResult, type RepoPutFile, type RepoReadResult, type RepoSyncFileEntry, type RepoSyncOptions, type RepoSyncResult, type RepoTokenCreateInput, type RepoTokenCreated, type RepoTokenRevokeResult, type RepoTokenSummary, type RepoUpdateRefInput, type RepoUpdateRefResult,
   type RepoWriteInput, type RepoWriteResult, type ResponseLike, type RunRecord, type SkillRecord, type SkillSummary, type SkillUpsertInput, type SpeechInput,
-  type SpeechResult, type StatelessRunOptions, type SwarmCreateInput, type SwarmDetail, type SwarmGetOptions, type SwarmIndexEntry, type SwarmItemRecord, type SwarmListOptions, type SwarmSummary, type SwarmWaitOptions, type TenantInfo, type TranscribeInput,
+  type SpeechResult, type StatelessRunOptions, type SwarmCreateInput, type SwarmDetail, type SwarmGetItemOptions, type SwarmGetOptions, type SwarmIndexEntry, type SwarmItemRecord, type SwarmListOptions, type SwarmSummary, type SwarmWaitOptions, type TenantInfo, type TranscribeInput,
   type TranscriptionResult, type UpsertOptions, type WebhookEndpoint, type WebhookTestResult, type WebhookUpdateInput, type WebSocketConstructorLike,
 } from "./types.ts";
 
@@ -46,7 +46,25 @@ function unwrapList<T>(res: unknown, key: string): T[] {
   return [];
 }
 
+const sdkTextEncoder = new TextEncoder();
+
+/** Computes camelFS content hash (`sha256("blob <len>\\0" + bytes)`) in lowercase hex via WebCrypto. */
+export async function hashBlob(data: Uint8Array): Promise<string> {
+  const header = sdkTextEncoder.encode(`blob ${data.byteLength}\0`);
+  const framed = new Uint8Array(header.byteLength + data.byteLength);
+  framed.set(header, 0);
+  framed.set(data, header.byteLength);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", framed));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+interface NodeBufferLike {
+  from(arrayBuffer: ArrayBufferLike, byteOffset?: number, length?: number): { toString(encoding: string): string };
+}
+
 function bytesToBase64(bytes: Uint8Array): string {
+  const Buf = (globalThis as { Buffer?: NodeBufferLike }).Buffer;
+  if (Buf) return Buf.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
   let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(bin);
@@ -59,7 +77,76 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
+function isByteStream(value: unknown): value is ByteStreamLike {
+  return Boolean(value && typeof value === "object" && typeof (value as ByteStreamLike).getReader === "function");
+}
+
+async function readAllBytes(data: Uint8Array | ByteStreamLike): Promise<Uint8Array> {
+  if (data instanceof Uint8Array) return data;
+  const reader = data.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+const SYNC_BLOB_THRESHOLD_BYTES = 256 * 1024;
+const SYNC_MAX_BATCH_BYTES = 28 * 1024 * 1024;
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new CamelRunError("Request aborted", { code: "aborted" }));
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => { clearTimeout(timer); reject(signal?.reason ?? new CamelRunError("Request aborted", { code: "aborted" })); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function withRetry<T>(fn: () => Promise<T>, opts: { maxRetries?: number; signal?: AbortSignal } = {}): Promise<T> {
+  const maxRetries = Math.max(0, opts.maxRetries ?? 5);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const retryable = !opts.signal?.aborted && (
+        !(err instanceof CamelRunError) ||
+        (err.code !== "aborted" && (err.status === 429 || (err.status !== undefined && err.status >= 500)))
+      );
+      if (attempt >= maxRetries || !retryable) throw err;
+      const ra = err instanceof CamelRunError ? err.retryAfterMs : undefined;
+      const delayMs = ra !== undefined
+        ? ra + (ra > 0 ? Math.floor(Math.random() * 100) : 0)
+        : Math.round(Math.min(15_000, 200 * (2 ** attempt)) * (0.5 + Math.random() * 0.5));
+      await sleepAbortable(delayMs, opts.signal);
+    }
+  }
+}
+
 async function throwHttpError(res: ResponseLike, fallbackPath: string): Promise<never> {
+  const raRaw = res.headers.get("retry-after")?.trim();
+  const raSecs = raRaw ? Number(raRaw) : NaN;
+  const raDate = raRaw && !Number.isFinite(raSecs) ? Date.parse(raRaw) : NaN;
+  const retryAfterMs = Number.isFinite(raSecs) && raSecs >= 0
+    ? Math.round(raSecs * 1_000)
+    : Number.isFinite(raDate) ? Math.max(0, raDate - Date.now()) : undefined;
   const raw = await res.text().catch(() => "");
   let code = `http_${res.status}`;
   let message = raw || `Request to ${fallbackPath} failed with status ${res.status}`;
@@ -73,7 +160,7 @@ async function throwHttpError(res: ResponseLike, fallbackPath: string): Promise<
       else if (typeof parsed.message === "string") message = parsed.message;
     } catch {}
   }
-  throw new CamelRunError(message, { code, status: res.status });
+  throw new CamelRunError(message, { code, status: res.status, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
 }
 
 export class CamelRunAdmin {
@@ -172,9 +259,160 @@ export class CamelRun {
     read: (repoId: string, options: { path: string; at?: string; offset?: number; limit?: number }): Promise<RepoReadResult> =>
       this.requestJson("GET", `/v2/repos/${encodeURIComponent(repoId)}/files${buildQuery(options)}`),
     write: (repoId: string, input: RepoWriteInput): Promise<RepoWriteResult> => {
-      const { path, content, base64, mode, puts, ...rest } = input;
-      const resolvedPuts = puts ?? (path ? [{ path, content, base64, mode }] : undefined);
+      const { path, content, base64, blob, mode, puts, ...rest } = input;
+      const resolvedPuts = puts ?? (path ? [{ path, content, base64, blob, mode }] : undefined);
       return this.requestJson("POST", `/v2/repos/${encodeURIComponent(repoId)}/write`, { ...rest, ...(resolvedPuts ? { puts: resolvedPuts } : {}) });
+    },
+    uploadBlob: async (repoId: string, hash: string, data: RepoBlobUploadData, opts?: RepoBlobUploadOptions): Promise<RepoBlobUploadResult> => {
+      const size = typeof data === "function" ? opts?.size : data.byteLength;
+      if (!Number.isSafeInteger(size) || size === undefined || size < 0) {
+        throw new CamelRunError("Streaming uploadBlob requires opts.size", { code: "invalid_request" });
+      }
+      return withRetry(
+        async () => {
+          const body = typeof data === "function" ? await data() : data;
+          const res = await this.requestRaw("PUT", `/v2/repos/${encodeURIComponent(repoId)}/blobs/${encodeURIComponent(hash)}`, {
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "Content-Length": String(size),
+            },
+            body,
+            ...(opts?.signal ? { signal: opts.signal } : {}),
+          });
+          return (await res.json()) as RepoBlobUploadResult;
+        },
+        { maxRetries: opts?.maxRetries, signal: opts?.signal },
+      );
+    },
+    fork: (repoId: string, input?: RepoForkInput): Promise<RepoInfo> =>
+      this.requestJson("POST", `/v2/repos/${encodeURIComponent(repoId)}/fork`, input ?? {}),
+    syncFiles: async (repoId: string, files: readonly RepoSyncFileEntry[], opts: RepoSyncOptions = {}): Promise<RepoSyncResult> => {
+      const concurrency = Math.max(1, Math.min(64, Math.floor(opts.concurrency ?? 16)));
+      const maxRetries = opts.maxRetries ?? 5;
+      const targetRef = opts.ref || "refs/heads/main";
+      const uploadedHashes = new Set<string>();
+      const cachedHashes = new Map<string, string>();
+      const localPaths = new Set(files.map((f) => f.path));
+      const filesTotal = files.length;
+      const bytesTotal = files.reduce((sum, f) => sum + f.size, 0);
+      const maxAttempts = opts.expectedCommit ? 1 : 3;
+
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        let filesDone = 0;
+        let bytesDone = 0;
+        const emit = () => opts.onProgress?.({
+          filesDone: Math.min(filesTotal, filesDone),
+          filesTotal,
+          bytesDone: Math.min(bytesTotal, bytesDone),
+          bytesTotal,
+        });
+        emit();
+
+        let commitChain = Promise.resolve();
+        let commitPending = false;
+        let commitError: unknown = null;
+        try {
+          const lsRes = await withRetry(() => this.repos.ls(repoId, { ...(opts.ref ? { at: opts.ref } : {}), recursive: true }), { maxRetries, signal: opts.signal });
+          let headCommit = opts.expectedCommit ?? lsRes.commit;
+          const remoteMap = new Map(lsRes.entries.filter((e) => e.type !== "dir").map((e) => [e.path, e]));
+          const deletes = [...remoteMap.keys()].filter((p) => !localPaths.has(p));
+          let uploaded = 0, inline = 0, unchanged = 0, chunks = 0;
+
+          const enqueueWrite = (batch: { puts: RepoPutFile[]; deletes: string[] }) => {
+            const prev = commitChain;
+            commitPending = true;
+            const next = prev.then(async () => {
+              if (commitError) return;
+              chunks++;
+              const writeRes = await withRetry(() => this.repos.write(repoId, {
+                ref: targetRef,
+                ...(headCommit ? { expectedCommit: headCommit } : {}),
+                message: opts.message ?? "sync files",
+                ...(batch.puts.length ? { puts: batch.puts } : {}),
+                ...(batch.deletes.length ? { deletes: batch.deletes } : {}),
+              }), { maxRetries, signal: opts.signal });
+              headCommit = writeRes.commit;
+            }).catch((err) => { commitError ??= err; }).finally(() => { if (commitChain === next) commitPending = false; });
+            commitChain = next;
+          };
+
+          let curPuts: RepoPutFile[] = [], curDeletes: string[] = [], curBytes = 128;
+          const flush = async () => {
+            if (!curPuts.length && !curDeletes.length) return;
+            const batch = { puts: curPuts, deletes: curDeletes };
+            curPuts = []; curDeletes = []; curBytes = 128;
+            if (commitPending) await commitChain;
+            enqueueWrite(batch);
+          };
+          const pack = async (kind: "put" | "del", item: RepoPutFile | string) => {
+            const sz = sdkTextEncoder.encode(JSON.stringify(item)).byteLength + 2;
+            while (curBytes > 128 && curBytes + sz > SYNC_MAX_BATCH_BYTES) {
+              if (commitError) throw commitError;
+              if (commitPending) { await commitChain; continue; } // F5: backpressure caps in-memory batches.
+              await flush();
+            }
+            if (kind === "put") curPuts.push(item as RepoPutFile); else curDeletes.push(item as string);
+            curBytes += sz;
+          };
+
+          const blobPuts: RepoPutFile[] = [];
+          const blobInFlight = new Map<string, Promise<void>>();
+          let cursor = 0, failed = false;
+          await Promise.all(
+            Array.from({ length: Math.min(concurrency, Math.max(1, files.length)) }, async () => {
+              try {
+                while (!failed && !commitError && cursor < files.length) {
+                  const entry = files[cursor++]!;
+                  const mode = entry.mode ?? 0o644;
+                  const hash = cachedHashes.get(entry.path) ?? await entry.hash();
+                  cachedHashes.set(entry.path, hash);
+                  if (failed || commitError) return;
+                  const remote = remoteMap.get(entry.path);
+                  if (remote && remote.type === "file" && remote.hash === hash && remote.mode === mode) {
+                    unchanged++;
+                  } else if (entry.size >= SYNC_BLOB_THRESHOLD_BYTES) {
+                    if (!uploadedHashes.has(hash)) {
+                      let p = blobInFlight.get(hash);
+                      if (!p) {
+                        p = this.repos.uploadBlob(repoId, hash, () => entry.open(), { size: entry.size, maxRetries, signal: opts.signal })
+                          .then(() => { uploadedHashes.add(hash); });
+                        blobInFlight.set(hash, p);
+                      }
+                      await p;
+                    }
+                    blobPuts.push({ path: entry.path, blob: hash, mode });
+                    uploaded++;
+                  } else {
+                    const bytes = await readAllBytes(await entry.open());
+                    await pack("put", { path: entry.path, base64: bytesToBase64(bytes), mode });
+                    inline++;
+                  }
+                  filesDone++; bytesDone += entry.size; emit();
+                }
+              } catch (err) {
+                failed = true;
+                throw err;
+              }
+            }),
+          );
+          if (commitError) throw commitError;
+
+          // All large blobs are in R2 and LineageDO; commit deletes and blob-referenced puts after workers settle.
+          for (const d of deletes) await pack("del", d);
+          for (const p of blobPuts) await pack("put", p);
+          await flush();
+          await commitChain;
+          if (commitError) throw commitError;
+
+          filesDone = filesTotal; bytesDone = bytesTotal; emit();
+          return { repoId, ref: targetRef, commit: headCommit, uploaded, inline, deleted: deletes.length, unchanged, chunks };
+        } catch (err) {
+          await commitChain.catch(() => {});
+          if (err instanceof CamelRunError && err.status === 409 && attempt + 1 < maxAttempts) continue;
+          throw err;
+        }
+      }
+      throw new CamelRunError("Repository write conflicted repeatedly during syncFiles", { code: "conflict", status: 409 });
     },
     restore: (repoId: string, input: { targetCommit: string; ref?: string; expectedCommit?: string; holder?: string; message?: string }): Promise<{ commit: string; tree: string }> =>
       this.requestJson("POST", `/v2/repos/${encodeURIComponent(repoId)}/restore`, input),
@@ -285,8 +523,14 @@ export class CamelRun {
           status: options?.status,
         })}`,
       ),
-    getItem: <TOutput = unknown>(swarmId: string, index: number): Promise<SwarmItemRecord<TOutput>> =>
-      this.requestJson("GET", `/v2/swarms/${encodeURIComponent(swarmId)}/items/${encodeURIComponent(String(index))}`),
+    getItem: <TOutput = unknown>(swarmId: string, index: number, options?: SwarmGetItemOptions): Promise<SwarmItemRecord<TOutput>> =>
+      this.requestJson(
+        "GET",
+        `/v2/swarms/${encodeURIComponent(swarmId)}/items/${encodeURIComponent(String(index))}${buildQuery({
+          includeDiff: options?.includeDiff,
+          diffMaxBytes: options?.diffMaxBytes,
+        })}`,
+      ),
     list: async (options?: SwarmListOptions): Promise<SwarmIndexEntry[]> =>
       unwrapList<SwarmIndexEntry>(
         await this.requestJson("GET", `/v2/swarms${buildQuery({ limit: options?.limit, status: options?.status })}`),
@@ -408,11 +652,20 @@ export class CamelRun {
     return handle;
   }
 
-  private async requestRaw(method: string, path: string, init?: { headers?: Record<string, string>; body?: string; signal?: AbortSignal }): Promise<ResponseLike> {
-    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+  private async requestRaw(
+    method: string,
+    path: string,
+    init?: { headers?: Record<string, string>; body?: string | Uint8Array | ArrayBuffer | ByteStreamLike; signal?: AbortSignal },
+  ): Promise<ResponseLike> {
+    const body = init?.body;
+    const rawFetch = this.fetchImpl as unknown as (
+      input: string,
+      init?: { method?: string; headers?: Record<string, string>; body?: unknown; duplex?: "half"; signal?: AbortSignal },
+    ) => Promise<ResponseLike>;
+    const res = await rawFetch(`${this.baseUrl}${path}`, {
       method,
       headers: { Authorization: `Bearer ${this.apiKey}`, ...(init?.headers ?? {}) },
-      ...(init?.body !== undefined ? { body: init.body } : {}),
+      ...(body !== undefined ? { body, ...(isByteStream(body) ? { duplex: "half" as const } : {}) } : {}),
       ...(init?.signal ? { signal: init.signal } : {}),
     });
     if (!res.ok) await throwHttpError(res, path);

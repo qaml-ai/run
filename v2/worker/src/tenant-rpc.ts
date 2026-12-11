@@ -1,6 +1,23 @@
 import type { TenantDO } from "./tenant-do.ts";
+import { apiError } from "./lib/error-codes.ts";
 import { retryWhileTenantBindingPending, tenantBindingPendingError } from "./tenant/transfer-window.ts";
 import { ApiError, extractApiError, type Env, type RpcStub } from "./types.ts";
+
+/** Runs a TenantDO RPC and converts a missing-method error during deferred rollout into `do_update_pending`. */
+export async function callTenantRpcOrPending<T>(
+  method: string,
+  fn: () => Promise<T>,
+  label = "Tenant service",
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (isMissingRpcMethod(err, method)) {
+      throw apiError("do_update_pending", `${label} is updating; retry in a moment`);
+    }
+    throw err;
+  }
+}
 
 /** Workerd names the absent method when a deferred object is still on an older release. */
 export function isMissingRpcMethod(error: unknown, method?: string): boolean {

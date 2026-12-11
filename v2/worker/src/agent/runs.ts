@@ -69,6 +69,7 @@ export function readRunRowOrNull(t: Agent, runId: string) {
       ended_at: number | null;
       admission_state?: string | null;
       queued_at?: number | null;
+      commit_meta_json?: string | null;
     }>(`SELECT * FROM runs WHERE id = ?1 LIMIT 1`, runId)
     .toArray();
   return rows[0] ?? null;
@@ -210,6 +211,9 @@ export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnTyp
   const rawVerify = row.verify_json ? (JSON.parse(row.verify_json) as RunVerifySpec) : undefined;
   const rawVerification = row.verification_json ? (JSON.parse(row.verification_json) as RunVerification) : undefined;
   const queuedAt = row.queued_at !== undefined && row.queued_at !== null ? Number(row.queued_at) : undefined;
+  const commitMeta = row.commit_meta_json
+    ? (JSON.parse(row.commit_meta_json) as { pending?: boolean; skipped?: Array<{ path: string; size: number; limit?: number }> })
+    : null;
 
   return {
     id: row.id,
@@ -231,6 +235,8 @@ export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnTyp
     inputs,
     toolCalls: liveOverlay ? liveOverlay.toolCalls : (JSON.parse(row.tool_calls_json) as ToolCallSummary[]),
     filesChanged: liveOverlay ? liveOverlay.filesChanged : (JSON.parse(row.files_changed_json) as string[]),
+    ...(commitMeta?.pending ? { commitPending: true } : {}),
+    ...(commitMeta?.skipped?.length ? { skippedFiles: commitMeta.skipped } : {}),
     usage: liveOverlay ? liveOverlay.usage : (JSON.parse(row.usage_json) as RunUsage),
     error: row.error_json ? JSON.parse(row.error_json) : null,
   };

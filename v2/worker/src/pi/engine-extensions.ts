@@ -33,7 +33,7 @@ import { allowsNoHost, urlHostAllowed } from "../lib/network-policy.ts";
 import { sandboxBuildSpec, sandboxServices } from "../lib/sandbox-env.ts";
 import type { VmPrewarmMode } from "../lib/vm-prewarm.ts";
 import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
-import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordFilesChanged, recordWebSearch, renewConcurrencySlotForCommand, searchCredentials, toolTracker } from "./engine-billing.ts";
+import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordCommitState, recordFilesChanged, recordWebSearch, renewConcurrencySlotForCommand, searchCredentials, toolTracker } from "./engine-billing.ts";
 import { prepareHistoryIndex } from "./engine-history.ts";
 import { accrueTrackerAgentTime, getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
 import { handleInputCancelled, handleInputRequired, raiseCmaThreadCreated } from "./engine-runs.ts";
@@ -172,6 +172,7 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
     getResolvedSkills: () => getResolvedSkills(t),
     onFilesChanged: (files) => recordFilesChanged(t, files),
     onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
+    onCommitState: (state) => recordCommitState(t, state),
     getVmSession: (branch, policyKey, lineage) => {
       const row = sql
         .exec<{ vm_id: string; lease_expires_at: number; lineage: string }>(

@@ -18,7 +18,7 @@ import { normalizeTaskNotify } from "./lib/task-notify.ts";
 import { DeadlineError, withTimeout } from "./lib/reliable.ts";
 import { boundRunReply, MAX_RUN_REPLY_BYTES, MAX_WAIT_SECONDS, parseTaskId, resolveWaitMs, RUN_REPLY_REST, waitSecondsSchema } from "./run-poll.ts";
 import { cancelWorkflowTask, followWorkflowTask } from "./hosted-mcp-workflows.ts";
-import { callSwarmRpc, cancelSwarmFor, createSwarm, swarmStubFor } from "./swarm/service.ts";
+import { callSwarmRpc, cancelSwarmFor, createSwarm, readSwarmItemWithDiff, swarmStubFor } from "./swarm/service.ts";
 import {
   SWARM_MAX_CONCURRENCY,
   SWARM_MAX_ITEM_TIMEOUT_SECONDS,
@@ -44,7 +44,7 @@ const RESULT_MAX_LIMIT = 200;
 
 /** The server instructions' line about swarms and task control (appended to hosted-mcp.ts's). */
 export const SWARM_MCP_INSTRUCTIONS =
-  `- Parallel work: fan_out({ prompt: "... ${ITEM_PLACEHOLDER} ...", items: [...], budgetUsd }) runs one cloud worker per item (at most ${FAN_OUT_MAX_ITEMS}, ${FAN_OUT_DEFAULT_CONCURRENCY} at a time by default, $${FAN_OUT_DEFAULT_BUDGET_USD} budget by default) and returns taskId swarm:<id>. Workers use preset ${FAN_OUT_DEFAULT_PRESET} by default (bash and files in an empty sandbox plus web tools: it can run tests, builds and scripts); camelrun/research is web-only and camelrun/plain has no tools. Poll task_status({ taskId, cursor }) for progress and newly finished items, then task_result({ taskId }) for the table and task_item({ taskId, index }) for one item in full. task_cancel({ taskId }) stops one task; cancel_all({ confirm: true }) stops everything running on the account.`;
+  `- Parallel work: fan_out({ prompt: "... ${ITEM_PLACEHOLDER} ...", items, repo?, budgetUsd }) runs one cloud worker per item (at most ${FAN_OUT_MAX_ITEMS}, ${FAN_OUT_DEFAULT_CONCURRENCY} at a time by default, $${FAN_OUT_DEFAULT_BUDGET_USD} budget by default) and returns taskId swarm:<id>. Pass repo ("repo_*", GitHub "owner/name", or { id?, github?, ref?, credential? }; requires repo:read) to give each worker its own shallow fork mounted at /workspace (no .git or credentials; push a local folder first with camelrun repo push). Workers use preset ${FAN_OUT_DEFAULT_PRESET} by default (bash and files in its sandbox plus web tools); camelrun/research is web-only and camelrun/plain has no tools. Poll task_status({ taskId, cursor }) for progress and newly finished items, then task_result({ taskId }) for the table (including branch & diffStat when repo is set) and task_item({ taskId, index, includeDiff?, diffMaxBytes? }) for one item's output and bounded diff (40 KB max). task_cancel({ taskId }) stops one task; cancel_all({ confirm: true }) stops everything running on the account.`;
 
 export interface McpExtraLike {
   signal: AbortSignal;
@@ -63,6 +63,7 @@ export interface SwarmToolDeps {
   env: Env;
   auth: AuthContext;
   tenantStub: TenantStub;
+  publicOrigin: string;
   register: RegisterFn;
   /** hosted-mcp.ts's run poll (as task_status on run: handles): the run's summary, task handle and cursor. */
   pollRunTask: (handle: { agentKey: string; runId: string }, waitMs: number, cursor: number | undefined, extra: McpExtraLike) => Promise<Record<string, unknown>>;
@@ -94,6 +95,8 @@ function swarmView(summary: SwarmSummary) {
     kind: "swarm" as const,
     swarmId: summary.id,
     status: summary.status,
+    ...(summary.phase ? { phase: summary.phase } : {}),
+    ...(summary.repo ? { repo: summary.repo } : {}),
     state: swarmState(summary.status),
     progress: swarmProgress(summary),
     budgetUsd: summary.spendLimitUsd,
@@ -184,7 +187,15 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       preset: z.string().min(1).optional().describe(`Worker preset (default ${FAN_OUT_DEFAULT_PRESET}, which can run commands; camelrun/research for web-only lookups; camelrun/plain for no tools)`),
       definition: z.string().min(1).optional().describe("Slug of one of your definitions to run as each worker (instead of a preset)"),
       model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's or definition's, else the account default)"),
-      repo: z.string().min(1).optional().describe("Not supported yet (refused): use delegate_task for coding work on a repository"),
+      repo: z.union([
+        z.string().min(1),
+        z.strictObject({
+          id: z.string().min(1).optional().describe("Existing camelFS repository id (repo_*)"),
+          github: z.string().min(1).optional().describe("GitHub owner/name or URL (public or private with a stored credential)"),
+          ref: z.string().min(1).optional().describe("Branch, tag, or commit ref to snapshot"),
+          credential: z.string().min(1).optional().describe("Stored credential key for private GitHub import"),
+        }),
+      ]).optional().describe("Repository to mount at /workspace on each worker's own shallow fork: a camelFS repo id (repo_*), GitHub owner/name, or { id?, github?, ref?, credential? }. Requires repo:read; item edits return as branch + diff."),
       concurrency: z.number().int().min(1).max(SWARM_MAX_CONCURRENCY).optional()
         .describe(`Workers running at once (default ${FAN_OUT_DEFAULT_CONCURRENCY}, max ${SWARM_MAX_CONCURRENCY})`),
       budgetUsd: z.number().positive().max(FAN_OUT_MAX_BUDGET_USD).optional()
@@ -204,7 +215,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       // Validated here as well as in the core, so a bad URL is refused before anything else is looked at.
       if (args.notify) normalizeTaskNotify(d.env, args.notify);
       const { input, budgetUsd, concurrency, preset } = fanOutSwarmInput(args);
-      const { swarm, created } = await createSwarm(d.env, d.auth, input);
+      const { swarm, created } = await createSwarm(d.env, d.auth, input, { publicOrigin: d.publicOrigin });
       const followed = await followSwarmTask(d.env, tenantId, swarm.id,
         resolveWaitMs({ wait: args.wait, waitSeconds: args.waitSeconds }, 0), 0, extra);
       return {
@@ -238,17 +249,23 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
     { scope: "agent:read" });
 
   d.register("task_item", "Task item",
-    "Read one item of a swarm (fan_out): its text, structured output, files changed (at most 50 paths, caches omitted and counted in filesChangedCount/filesChangedHidden), branch, usage, cost, error and worker ids. Replies stay under 40 KB of JSON with taskId, index and status first; truncated names any shortened fields and where to read the full item.",
+    "Read one item of a swarm (fan_out): its text, structured output, files changed (at most 50 paths, caches omitted and counted in filesChangedCount/filesChangedHidden), repoId, branch, forkCommit, headCommit, diffStat, skipped, optional unified diff (requires repo:read; default on up to 16 KB, max 32 KB), usage, cost, error and worker ids. Replies stay under 40 KB of JSON with taskId, index and status first; truncated names any shortened fields and where to read the full item.",
     {
       taskId: taskIdParam.describe("Task handle: swarm:<id>"),
       index: z.number().int().min(0).describe("Item index (0-based, the order of fan_out's items)"),
+      includeDiff: z.boolean().optional().describe("Include unified diff of worker edits (default true when caller holds repo:read; explicit true without repo:read fails 403)"),
+      diffMaxBytes: z.number().int().min(0).max(32_768).optional().describe("Maximum unified diff bytes to inline (default 16384, max 32768)"),
     }, readAnn,
-    async ({ taskId, index }) => {
+    async ({ taskId, index, includeDiff, diffMaxBytes }) => {
       const handle = parseTaskId(taskId);
       if (handle.kind !== "swarm") throw new ApiError(400, "invalid_task_id", "task_item takes a swarm:<id> handle; for a run use task_result or get_run");
-      const stub = await swarmStubFor(d.env, tenantId, handle.swarmId);
-      const item = await callSwarmRpc("getSwarmItem", () => stub.getSwarmItem(tenantId, index));
+      const item = await readSwarmItemWithDiff(d.env, d.auth, handle.swarmId, index, {
+        includeDiff,
+        diffMaxBytes,
+        surface: "mcp",
+      });
       const itemRest = `GET /v2/swarms/${handle.swarmId}/items/${index} returns the full item`;
+      const itemDiffRest = `GET /v2/swarms/${handle.swarmId}/items/${index}?includeDiff=true or repos tools with repoId return the full diff`;
       return boundRunReply(
         { taskId: taskId.trim(), ...item },
         MAX_RUN_REPLY_BYTES,
@@ -259,11 +276,12 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
           output: itemRest,
           metadata: itemRest,
           summary: itemRest,
+          diff: itemDiffRest,
           filesChanged: "at most 50 paths are listed anywhere; filesChangedCount and filesChangedHidden count the rest",
         },
       );
     },
-    { scope: "agent:read" });
+    { scope: "agent:read", skipCap: true });
 
   d.register("task_cancel", "Cancel a task",
     "Stop one task by taskId. swarm:<id>: cancels the swarm (no new workers; running workers are aborted; finished items are kept). run:<agentKey>:<runId>: cancels that run (aborts it if running, drops it if queued). A task already finished is reported, not an error.",

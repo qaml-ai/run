@@ -411,7 +411,8 @@ describe("unit: bounded JSON, pagination & structural secret redaction", () => {
         CREATE TABLE runs (
           id TEXT PRIMARY KEY, status TEXT, text TEXT, output_json TEXT, tool_calls_json TEXT,
           files_changed_json TEXT, usage_json TEXT, error_json TEXT, ended_at INTEGER,
-          pi_progress_json TEXT, settlement_enqueued_at INTEGER, output_grade_json TEXT, agent_seg_started_at INTEGER
+          pi_progress_json TEXT, settlement_enqueued_at INTEGER, output_grade_json TEXT, agent_seg_started_at INTEGER,
+          commit_meta_json TEXT
         );
         CREATE TABLE pi_entries (id INTEGER PRIMARY KEY, conversation_id INTEGER, head INTEGER, commit_seq INTEGER, record TEXT NOT NULL);
         ${SETTLEMENT_OUTBOX_SCHEMA}

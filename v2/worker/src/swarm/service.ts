@@ -4,10 +4,16 @@
  * funding, idempotency, tenant ownership) lives here once, so the two surfaces cannot drift.
  */
 import { getAgentStub } from "../agent/shared.ts";
+import { CamelFsClient } from "../camelfs.ts";
+import { resolveGitHubCredential } from "../credentials/github-use.ts";
 import { randomId } from "../crypto.ts";
 import { apiError } from "../lib/error-codes.ts";
+import { computeRepoDiff } from "../lib/repo-diff.ts";
+import { hasScope, assertScope } from "../lib/scopes.ts";
+import { type SwarmRepoConfig } from "../lib/swarm-repo.ts";
 import { assertSetupFunding } from "../setup-funding.ts";
 import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
+import { assertByokInfraFunds, type RepoRecord } from "../tenant/shared.ts";
 import { extractApiError, type AuthContext, type Env } from "../types.ts";
 import { assertMayRunDefinitionWorkers } from "./definition-access.ts";
 import { validateSwarmCreateInput } from "./batch-engine.ts";
@@ -17,6 +23,7 @@ import {
   type SwarmCreateInput,
   type SwarmDetail,
   type SwarmIndexEntry,
+  type SwarmItemRecord,
   type SwarmSummary,
   type SwarmTarget,
 } from "./types.ts";
@@ -34,33 +41,68 @@ export async function callSwarmRpc<T>(method: string, fn: () => Promise<T>): Pro
   }
 }
 
-async function preflightTarget(tenant: TenantStub, target: SwarmTarget, auth: AuthContext): Promise<{ model?: string; keyScope?: string | null }> {
+async function preflightTarget(
+  tenant: TenantStub,
+  target: SwarmTarget,
+  auth: AuthContext,
+): Promise<{ model?: string; keyScope?: string | null; repoId?: string | null }> {
   const norm = normalizeSwarmTarget(target);
   if (norm.kind === "agent") {
     const existing = await tenant.resolveAgent(norm.agentIdOrKey);
     if (!existing) throw apiError("agent_not_found", `Target agent '${norm.agentIdOrKey}' not found`);
-    return { model: existing.model || undefined, keyScope: existing.keyScope ?? null };
+    return { model: existing.model || undefined, keyScope: existing.keyScope ?? null, repoId: existing.repoId ?? null };
   }
   if (norm.kind === "definition") {
     const def = await tenant.getDefinition(norm.definition);
     if (!def) throw apiError("definition_not_found", `Agent definition '${norm.definition}' not found`);
     assertMayRunDefinitionWorkers(auth, norm.definition, def.config as { credentials?: unknown });
-    const defCfg = def.config as { model?: string; keyScope?: string | null };
+    const defCfg = def.config as { model?: string; keyScope?: string | null; repoId?: string | null };
     return {
       model: norm.overrides.model ?? defCfg.model,
       keyScope: norm.overrides.keyScope !== undefined ? norm.overrides.keyScope : (defCfg.keyScope ?? null),
+      repoId: norm.overrides.repoId !== undefined ? norm.overrides.repoId : (defCfg.repoId ?? null),
     };
   }
-  return { model: norm.config.model, keyScope: norm.config.keyScope ?? null };
+  return { model: norm.config.model, keyScope: norm.config.keyScope ?? null, repoId: norm.config.repoId ?? null };
+}
+
+async function resolveBaseRepoRef(
+  cfs: CamelFsClient,
+  baseRepo: RepoRecord,
+  requestedRef?: string,
+): Promise<{ ref: string; commit: string }> {
+  const defaultRef = baseRepo.defaultRef || "refs/heads/main";
+  if (!requestedRef && baseRepo.commit) {
+    return { ref: defaultRef, commit: baseRepo.commit };
+  }
+  if (requestedRef && /^[0-9a-f]{64}$/i.test(requestedRef)) {
+    const commit = requestedRef.toLowerCase();
+    // F1: camelFS commits are 64-hex SHA-256 hashes; validate non-ref commits at create before dispatching workers.
+    await cfs.ls(baseRepo.lineage, { at: commit, path: "", recursive: false });
+    return { ref: defaultRef, commit };
+  }
+  const refs = (await cfs.listRefs(baseRepo.lineage)).refs ?? [];
+  if (!requestedRef) {
+    const match = refs.find((r) => r.name === defaultRef);
+    return { ref: defaultRef, commit: match?.commit || baseRepo.commit || "" };
+  }
+  const match = refs.find(
+    (r) => r.name === requestedRef || (!requestedRef.startsWith("refs/") && r.name === `refs/heads/${requestedRef}`),
+  );
+  if (match) return { ref: match.name, commit: match.commit };
+  throw apiError("not_found", `Ref '${requestedRef}' not found on repository '${baseRepo.repoId}'`);
 }
 
 /**
- * `POST /v2/swarms`: validates ALL fields (items, concurrency, budgets, timeouts, wait cap, worker configs, SSRF, notify)
+ * `POST /v2/swarms`: validates ALL fields (items, concurrency, budgets, timeouts, wait cap, worker configs, SSRF, notify, repo)
  * before registering in TenantDO so an invalid request never leaves a phantom `swarms_index` row; then abuse admission,
- * every distinct target and its funding (402 before anything is written), the idempotency key, and the start.
+ * every distinct target and repo preflight, funding (402 before anything is written), the idempotency key, and the start.
  */
 export async function createSwarm(
-  env: Env, auth: AuthContext, body: SwarmCreateInput, opts: { idempotencyKey?: string } = {},
+  env: Env,
+  auth: AuthContext,
+  body: SwarmCreateInput,
+  opts: { idempotencyKey?: string; publicOrigin: string },
 ): Promise<{ swarm: SwarmSummary | SwarmDetail; created: boolean }> {
   const tenantId = auth.tenantId;
   const validated = validateSwarmCreateInput(env, body);
@@ -90,25 +132,61 @@ export async function createSwarm(
   await tenant.assertAbuseAdmission();
 
   const fundingTargets = new Map<string, { model?: string; keyScope?: string | null }>();
-  const recordFundingTarget = (info: { model?: string; keyScope?: string | null }) => {
+  const explicitRepoIds = new Set<string>();
+  if (validated.repo?.kind === "camelfs") {
+    explicitRepoIds.add(validated.repo.repoId);
+  }
+  const recordPreflight = (info: { model?: string; keyScope?: string | null; repoId?: string | null }, where: string) => {
     const key = `${info.model ?? ""}\0${info.keyScope ?? ""}`;
-    if (!fundingTargets.has(key)) fundingTargets.set(key, info);
+    if (!fundingTargets.has(key)) fundingTargets.set(key, { model: info.model, keyScope: info.keyScope });
+    if (info.repoId) {
+      if (validated.repo && (validated.repo.kind !== "camelfs" || validated.repo.repoId !== info.repoId)) {
+        throw apiError("invalid_request", `${where}: \`repoId\` ('${info.repoId}') conflicts with top-level \`repo\``);
+      }
+      explicitRepoIds.add(info.repoId);
+    }
   };
-  if (validated.defaultTarget !== null) recordFundingTarget(await preflightTarget(tenant, validated.defaultTarget, auth));
+  if (validated.defaultTarget !== null) recordPreflight(await preflightTarget(tenant, validated.defaultTarget, auth), "target");
   const checkedTargets = new Set<string>();
   for (const item of validated.normalizedItems) {
     if (item.target === null) continue;
     const key = JSON.stringify(item.target);
     if (checkedTargets.has(key)) continue;
     checkedTargets.add(key);
-    recordFundingTarget(await preflightTarget(tenant, item.target, auth));
+    recordPreflight(await preflightTarget(tenant, item.target, auth), `items[${item.idx}].target`);
+  }
+
+  // B6: require `repo:read` whenever top-level `repo` or any target/item/definition `repoId` is given.
+  if (validated.repo !== null || explicitRepoIds.size > 0) {
+    assertScope(auth, "repo:read", "Swarms with a repository require the repo:read scope");
+  }
+
+  const validatedRepos = new Map<string, RepoRecord>();
+  for (const repoId of explicitRepoIds) validatedRepos.set(repoId, await tenant.getRepo(repoId));
+
+  let resolvedRepo: SwarmRepoConfig | null = null;
+  if (validated.repo?.kind === "camelfs") {
+    const baseRepo = validatedRepos.get(validated.repo.repoId)!;
+    const { ref, commit } = await resolveBaseRepoRef(new CamelFsClient(env, tenantId), baseRepo, validated.repo.ref);
+    resolvedRepo = { source: "camelfs", baseRepoId: baseRepo.repoId, baseLineage: baseRepo.lineage, baseRef: ref, baseCommit: commit };
+  } else if (validated.repo?.kind === "github") {
+    const cred = await resolveGitHubCredential({
+      env, tenantId, tenantStub: tenant, auth, repo: validated.repo.repo, credential: validated.repo.credential, publicOrigin: opts.publicOrigin, mode: "swarm",
+    });
+    await assertByokInfraFunds(env, tenantId);
+    resolvedRepo = {
+      source: "github",
+      github: validated.repo.repo,
+      ...(validated.repo.ref ? { ref: validated.repo.ref } : {}),
+      ...(cred ? { credentialKey: cred.key, credentialId: cred.id } : {}),
+    };
   }
 
   let cachedDefaultModel: string | undefined;
   for (const ft of fundingTargets.values()) {
     let model = ft.model;
     if (!model || model === "default") {
-      if (cachedDefaultModel === undefined) cachedDefaultModel = (await tenant.getMe()).defaultModel;
+      cachedDefaultModel ??= (await tenant.getMe()).defaultModel;
       model = cachedDefaultModel;
     }
     await assertSetupFunding(env, tenantId, model, { surface: "swarm_create", keyScope: ft.keyScope ?? null });
@@ -119,12 +197,48 @@ export async function createSwarm(
   );
   const swarm = await callSwarmRpc("startSwarm", () =>
     getAgentStub(env, swarmDoName(tenantId, entry.id)).startSwarm({
-      swarmId: entry.id,
-      tenantId,
-      input: { ...body, ...(idempotencyKey ? { idempotencyKey } : {}) },
+      swarmId: entry.id, tenantId, input: { ...body, ...(idempotencyKey ? { idempotencyKey } : {}) }, resolvedRepo,
     }),
   );
   return { swarm, created };
+}
+
+/** Reads a swarm item and optionally computes its bounded unified diff (`forkCommit..headCommit`), enforcing `repo:read`. */
+export async function readSwarmItemWithDiff(
+  env: Env,
+  auth: AuthContext,
+  swarmId: string,
+  index: number,
+  opts: { includeDiff?: boolean; diffMaxBytes?: number; surface: "rest" | "mcp" },
+): Promise<SwarmItemRecord> {
+  const isMcp = opts.surface === "mcp";
+  const canReadRepo = hasScope(auth, "repo:read");
+  if (opts.includeDiff === true && !canReadRepo) {
+    throw apiError("forbidden", "Reading swarm item diffs requires the repo:read scope");
+  }
+  const stub = await swarmStubFor(env, auth.tenantId, swarmId);
+  const item = await callSwarmRpc("getSwarmItem", () => stub.getSwarmItem(auth.tenantId, index));
+  const wantsDiff = opts.includeDiff !== undefined ? opts.includeDiff : (isMcp && canReadRepo);
+  if (!wantsDiff || !canReadRepo || !item.repoId || !item.forkCommit || !item.headCommit) {
+    return item;
+  }
+  const tenant = getTenantStub(env, auth.tenantId);
+  const repo = await tenant.getRepo(item.repoId).catch((err: unknown) => {
+    if (extractApiError(err)?.status === 404) return null;
+    throw err;
+  });
+  if (!repo) return item;
+  const maxBytes = opts.diffMaxBytes !== undefined
+    ? Math.min(isMcp ? 32_768 : 524_288, Math.max(0, Math.floor(opts.diffMaxBytes)))
+    : (isMcp ? 16_384 : 65_536);
+  const diff = await computeRepoDiff(new CamelFsClient(env, auth.tenantId), repo.lineage, {
+    from: item.forkCommit,
+    to: item.headCommit,
+    defaultRef: item.branch ?? repo.defaultRef,
+    maxBytes,
+    excludeNoise: true,
+  });
+  return { ...item, diff };
 }
 
 /** The swarm's Durable Object, after checking the tenant owns a swarm by that id (404 `swarm_not_found`). */

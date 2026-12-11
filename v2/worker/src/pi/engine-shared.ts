@@ -185,6 +185,8 @@ export interface ActiveRunTracker {
    */
   reservedDelegatedCosts: Record<string, number>;
   filesChanged: Set<string>;
+  commitPending?: boolean;
+  skippedFiles?: Array<{ path: string; size: number; limit?: number }>;
   toolCalls: ToolCallSummary[];
   openToolCalls: Set<string>;
   seenToolEnds: Set<string>;
@@ -232,4 +234,5 @@ export type ActiveRunRow = {
   agent_seg_started_at: number | null;
   billing_model: string | null;
   billing_key_scope: string | null;
+  commit_meta_json?: string | null;
 };

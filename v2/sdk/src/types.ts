@@ -678,13 +678,21 @@ export interface HistoryMessage {
 export interface RepoRefLease { holder: string; epoch: number; expiresAt: number; }
 export interface RepoRefInfo { name: string; commit: string; tree: string; updatedAt: number; lease?: RepoRefLease | null; }
 export interface RepoInfo { repoId: string; name?: string | null; lineage: string; defaultRef: string; commit: string; tree?: string; createdAt?: number; refs?: RepoRefInfo[]; }
-export interface RepoEntry { path: string; type: "file" | "dir" | "symlink" | (string & {}); size: number; mode: number; hash: string; }
-export interface RepoPutFile { path: string; content?: string; base64?: string; mode?: number; }
+export interface RepoEntry { path: string; type: "file" | "dir" | (string & {}); size: number; mode: number; hash: string; }
+export interface RepoPutFile { path: string; content?: string; base64?: string; blob?: string; mode?: number; }
 export interface RepoMoveFile { from: string; to: string; }
+export interface RepoBlobUploadResult { hash: string; size: number; stored: boolean; }
+export interface RepoForkInput { name?: string; sourceRef?: string; atCommit?: string; shallow?: boolean; }
+export type RepoBlobUploadData = Uint8Array | (() => Uint8Array | ByteStreamLike | Promise<Uint8Array | ByteStreamLike>);
+export interface RepoBlobUploadOptions { size?: number; signal?: AbortSignal; maxRetries?: number; }
+export interface RepoSyncProgress { filesDone: number; filesTotal: number; bytesDone: number; bytesTotal: number; }
+export interface RepoSyncFileEntry { path: string; size: number; mode?: number; hash: () => string | Promise<string>; open: () => Uint8Array | ByteStreamLike | Promise<Uint8Array | ByteStreamLike>; }
+export interface RepoSyncOptions { ref?: string; message?: string; expectedCommit?: string; concurrency?: number; maxRetries?: number; signal?: AbortSignal; onProgress?: (progress: RepoSyncProgress) => void; }
+export interface RepoSyncResult { repoId: string; ref: string; commit: string; uploaded: number; inline: number; deleted: number; unchanged: number; chunks: number; }
 export interface RepoWriteInput {
   ref?: string; expectedCommit?: string; holder?: string; author?: string; message?: string;
   puts?: RepoPutFile[]; deletes?: string[]; moves?: RepoMoveFile[];
-  path?: string; content?: string; base64?: string; mode?: number;
+  path?: string; content?: string; base64?: string; blob?: string; mode?: number;
 }
 export interface RepoWriteResult { commit: string; tree: string; changed: string[]; totalBytes: number; }
 export interface RepoReadResult { commit: string; path: string; size: number; mode: number; binary: boolean; content: string | null; base64: string | null; }
@@ -913,6 +921,42 @@ export interface SwarmItemInput {
   maxSteps?: number;
 }
 
+export interface SwarmRepoObjectInput {
+  id?: string;
+  github?: string;
+  ref?: string;
+  credential?: string;
+}
+
+export type SwarmRepoInput = string | SwarmRepoObjectInput;
+
+export interface SwarmRepoSummary {
+  source: "camelfs" | "github";
+  repoId?: string;
+  github?: string;
+  ref?: string;
+  baseCommit?: string;
+  sourceSha?: string;
+}
+
+export interface SwarmItemDiffStat {
+  added: number;
+  modified: number;
+  deleted: number;
+  totalFiles: number;
+}
+
+export interface SwarmItemSkippedFile {
+  path: string;
+  size: number;
+  limit?: number;
+}
+
+export interface SwarmGetItemOptions {
+  includeDiff?: boolean;
+  diffMaxBytes?: number;
+}
+
 export interface SwarmCreateInput {
   target?: SwarmTarget;
   items: Array<SwarmItemInput | string>;
@@ -929,6 +973,8 @@ export interface SwarmCreateInput {
   fork?: boolean;
   forkRepo?: boolean;
   keepAgents?: boolean;
+  keepAgent?: boolean;
+  repo?: SwarmRepoInput;
   idempotencyKey?: string;
   metadata?: Record<string, unknown> | null;
   wait?: boolean;
@@ -970,7 +1016,15 @@ export interface SwarmItemRecord<TOutput = unknown> {
   usage: RunUsage | null;
   costUsd: number;
   branch: string | null;
+  repoId?: string | null;
+  forkCommit?: string | null;
+  headCommit?: string | null;
+  diffStat?: SwarmItemDiffStat | null;
+  skipped?: SwarmItemSkippedFile[];
   filesChanged: string[];
+  filesChangedCount?: number;
+  filesChangedTruncated?: boolean;
+  diff?: RepoDiffResult;
   error: { code: string; message: string } | null;
   startedAt: number | null;
   endedAt: number | null;
@@ -979,6 +1033,8 @@ export interface SwarmItemRecord<TOutput = unknown> {
 export interface SwarmSummary {
   id: string;
   status: SwarmStatus;
+  phase?: "preparing";
+  repo?: SwarmRepoSummary;
   idempotencyKey: string | null;
   target: SwarmTarget | null;
   concurrency: number;
@@ -1050,12 +1106,14 @@ export class CamelRunError extends Error {
   readonly code: string;
   readonly status?: number;
   readonly run?: RunRecord<unknown>;
+  readonly retryAfterMs?: number;
 
-  constructor(message: string, options?: { code?: string; status?: number; run?: RunRecord<unknown>; cause?: unknown }) {
+  constructor(message: string, options?: { code?: string; status?: number; run?: RunRecord<unknown>; retryAfterMs?: number; cause?: unknown }) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "CamelRunError";
     this.code = options?.code ?? "camelrun_error";
     this.status = options?.status;
     this.run = options?.run;
+    this.retryAfterMs = options?.retryAfterMs;
   }
 }

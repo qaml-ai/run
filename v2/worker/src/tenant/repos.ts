@@ -5,11 +5,12 @@ import { CamelFsClient } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { compareSlug, normalizeAndValidateSkill, selectSkillsBySelectors, type SkillRecord, type SkillSummary, type SkillUpsertInput } from "../skills.ts";
 import { ApiError, extractApiError } from "../types.ts";
-import { type RepoRecord, parsePaginationCursor } from "./shared.ts";
+import { type RepoRecord, TENANT_REPO_DELETIONS_JOB, parsePaginationCursor } from "./shared.ts";
 import { readProfileOrNull, requireProfile } from "./accounts.ts";
 import type { RepoForkedFromInput } from "../camelfs/repo-events.ts";
 import { kickTenantWebhookOutbox } from "./cma-webhooks.ts";
 import { recordOpsAuditSync } from "./ops.ts";
+import { scheduleJob } from "./runtime.ts";
 
 // ---- 4b. Tenant-Scoped Skills ----
 
@@ -233,6 +234,8 @@ export async function createRepo(t: Tenant, body?: {
     internal?: boolean;
     /** Also points this agent at the new repo (what `updateAgentRepo` does), in the same call; `branch` defaults to the repo's. */
     forAgent?: { agentId: string; branch?: string };
+    /** When set, the repo is owned by a swarm (`owner_swarm_id`, hidden from default `listRepos`). */
+    ownerSwarmId?: string;
     /** Source fork details; when set, emits a transactional `repo.forked` webhook event. */
     forkedFrom?: RepoForkedFromInput;
   }): Promise<RepoRecord> {
@@ -266,7 +269,7 @@ export async function createRepo(t: Tenant, body?: {
   const sql = t.ctx.storage.sql;
   const writeRepo = () => {
     sql.exec(
-      "INSERT INTO repos(id,name,lineage,default_ref,commit_hash,created_at,owner_agent_id)VALUES(?1,?2,?3,?4,?5,?6,?7)",
+      "INSERT INTO repos(id,name,lineage,default_ref,commit_hash,created_at,owner_agent_id,owner_swarm_id)VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
       repoId,
       name,
       lineage,
@@ -274,6 +277,7 @@ export async function createRepo(t: Tenant, body?: {
       commit,
       createdAt,
       body?.forAgent?.agentId ?? null,
+      body?.ownerSwarmId ?? null,
     );
     if (body?.forAgent) {
       sql.exec(
@@ -298,7 +302,24 @@ export async function createRepo(t: Tenant, body?: {
     defaultRef,
     commit,
     createdAt,
+    ...(body?.ownerSwarmId ? { ownerSwarmId: body.ownerSwarmId } : {}),
   };
+}
+
+/** Creates a swarm-owned repository (hidden from default `listRepos`, deleted with the swarm). */
+export async function createSwarmOwnedRepo(t: Tenant, body: {
+    name?: string;
+    existingLineage: string;
+    defaultRef?: string;
+    commit?: string;
+    internal?: boolean;
+    ownerSwarmId: string;
+  }): Promise<RepoRecord> {
+  const ownerSwarmId = body.ownerSwarmId.trim();
+  if (!ownerSwarmId || !body.existingLineage) {
+    throw new ApiError(400, "invalid_request", "ownerSwarmId and existingLineage are required");
+  }
+  return createRepo(t, { ...body, ownerSwarmId });
 }
 
 export async function listRepos(t: Tenant, opts?: {
@@ -315,6 +336,7 @@ export async function listRepos(t: Tenant, opts?: {
     commit_hash: string;
     created_at: number;
     owner_agent_id: string | null;
+    owner_swarm_id?: string | null;
   };
   const mapRow = (r: RepoRow): RepoRecord => ({
     repoId: r.id,
@@ -324,11 +346,12 @@ export async function listRepos(t: Tenant, opts?: {
     commit: r.commit_hash,
     createdAt: r.created_at,
     ...(r.owner_agent_id ? { ownerAgentId: r.owner_agent_id } : {}),
+    ...(r.owner_swarm_id ? { ownerSwarmId: r.owner_swarm_id } : {}),
   });
 
   if (opts === undefined) {
     const rows = t.ctx.storage.sql
-      .exec<RepoRow>(`SELECT * FROM repos ORDER BY created_at DESC, id DESC`)
+      .exec<RepoRow>(`SELECT * FROM repos WHERE owner_swarm_id IS NULL ORDER BY created_at DESC, id DESC`)
       .toArray();
     return rows.map(mapRow);
   }
@@ -337,13 +360,13 @@ export async function listRepos(t: Tenant, opts?: {
   const offset = parsePaginationCursor(opts.cursor);
   const prefix = opts.prefix?.trim() || "";
 
-  const clauses: string[] = [];
+  const clauses: string[] = [`owner_swarm_id IS NULL`];
   const params: unknown[] = [];
   if (prefix) {
     params.push(prefix.length, prefix, prefix.length, prefix);
     clauses.push(`(substr(id, 1, ?1) = ?2 OR substr(name, 1, ?3) = ?4)`);
   }
-  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const whereSql = `WHERE ${clauses.join(" AND ")}`;
 
   const totalRow = t.ctx.storage.sql
     .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM repos ${whereSql}`, ...params)
@@ -380,6 +403,7 @@ export async function getRepo(t: Tenant, repoId: string): Promise<RepoRecord> {
       commit_hash: string;
       created_at: number;
       owner_agent_id: string | null;
+      owner_swarm_id?: string | null;
     }>(`SELECT * FROM repos WHERE id = ?1 LIMIT 1`, repoId)
     .toArray()[0];
   if (!row) {
@@ -393,6 +417,7 @@ export async function getRepo(t: Tenant, repoId: string): Promise<RepoRecord> {
     commit: row.commit_hash,
     createdAt: row.created_at,
     ...(row.owner_agent_id ? { ownerAgentId: row.owner_agent_id } : {}),
+    ...(row.owner_swarm_id ? { ownerSwarmId: row.owner_swarm_id } : {}),
   };
 }
 
@@ -465,6 +490,97 @@ export async function deleteAgentOwnedRepos(t: Tenant, agentId: string): Promise
     if (!deleted.includes(repo_id)) deleted.push(repo_id);
   }
   return { v: 1, deleted, kept };
+}
+
+function repoReferenceReasonSync(sql: SqlStorage, repoId: string): string | null {
+  const agent = sql.exec<{ id: string }>(
+    `SELECT id FROM agents_index WHERE repo_id = ?1 LIMIT 1`, repoId,
+  ).toArray()[0];
+  if (agent) return `used by agent ${agent.id}`;
+  const definition = sql.exec<{ slug: string }>(
+    `SELECT slug FROM definitions WHERE json_extract(config_json, '$.repoId') = ?1 LIMIT 1`, repoId,
+  ).toArray()[0];
+  if (definition) return `named by definition ${definition.slug}`;
+  const channel = sql.exec<{ id: string }>(
+    `SELECT id FROM channels WHERE json_extract(agent_config_json, '$.repoId') = ?1 LIMIT 1`, repoId,
+  ).toArray()[0];
+  return channel ? `named by channel ${channel.id}` : null;
+}
+
+const REPO_DELETION_RETRY_MS = 60_000;
+const REPO_DELETION_SWEEP_BATCH = 25;
+
+async function scheduleRepoDeletionSweep(t: Tenant): Promise<void> {
+  if (typeof t.ctx.storage.setAlarm === "function") {
+    await scheduleJob(t, TENANT_REPO_DELETIONS_JOB, Date.now() + REPO_DELETION_RETRY_MS).catch(() => {});
+  }
+}
+
+async function drainLineagesBestEffort(t: Tenant, profileId: string, lineages: Array<{ lineage: string }>): Promise<void> {
+  if (lineages.length === 0) return;
+  const sql = t.ctx.storage.sql, cfs = new CamelFsClient(t.env, profileId);
+  for (const { lineage } of lineages) {
+    try {
+      await cfs.deleteLineage(lineage);
+      sql.exec(`DELETE FROM repo_lineage_deletions WHERE lineage = ?1`, lineage);
+    } catch (err) {
+      const api = extractApiError(err);
+      if (api?.status === 404) sql.exec(`DELETE FROM repo_lineage_deletions WHERE lineage = ?1`, lineage);
+      else console.warn(JSON.stringify({ event: "tenant_repo_lineage_deletion_retry", lineage, error: err instanceof Error ? err.message : String(err) }));
+    }
+  }
+}
+
+async function deleteSwarmOwnedRows(t: Tenant, swarmId: string, repoId?: string): Promise<{ deleted: string[]; kept: Array<{ repoId: string; reason: string }> }> {
+  const profile = readProfileOrNull(t);
+  if (!profile) return { deleted: [], kept: [] };
+  const sql = t.ctx.storage.sql;
+  const kept: Array<{ repoId: string; reason: string }> = [], deleted: string[] = [], lineages: Array<{ lineage: string }> = [];
+  t.ctx.storage.transactionSync(() => {
+    const owned = (repoId
+      ? sql.exec<{ id: string; lineage: string }>(`SELECT id, lineage FROM repos WHERE id = ?1 AND owner_swarm_id = ?2 LIMIT 1`, repoId, swarmId)
+      : sql.exec<{ id: string; lineage: string }>(`SELECT id, lineage FROM repos WHERE owner_swarm_id = ?1 ORDER BY id`, swarmId)
+    ).toArray();
+    for (const repo of owned) {
+      const reason = repoReferenceReasonSync(sql, repo.id);
+      if (reason) {
+        sql.exec(`UPDATE repos SET owner_swarm_id = NULL WHERE id = ?1`, repo.id);
+        kept.push({ repoId: repo.id, reason });
+        continue;
+      }
+      sql.exec(`DELETE FROM repos WHERE id = ?1`, repo.id);
+      deleteRepoTokensForRepoSync(t, repo.id);
+      sql.exec(`INSERT OR IGNORE INTO repo_lineage_deletions (lineage, repo_id, agent_id, swarm_id, created_at) VALUES (?1, ?2, '', ?3, ?4)`, repo.lineage, repo.id, swarmId, Date.now());
+      deleted.push(repo.id);
+      lineages.push({ lineage: repo.lineage });
+    }
+  });
+  if (lineages.length > 0) {
+    await scheduleRepoDeletionSweep(t);
+    await drainLineagesBestEffort(t, profile.id, lineages);
+  }
+  return { deleted, kept };
+}
+
+/** Deletes one swarm-owned repo (unhiding if still referenced instead of deleting). */
+export async function deleteSwarmOwnedRepo(t: Tenant, swarmId: string, repoId: string): Promise<{ v: 1; deleted: boolean; keptReason?: string }> {
+  const { deleted, kept } = await deleteSwarmOwnedRows(t, swarmId, repoId);
+  return { v: 1, deleted: deleted.length > 0, ...(kept[0] ? { keptReason: kept[0].reason } : {}) };
+}
+
+/** Deletes all repos owned by `swarmId` before Swarm DO tables are dropped (unhiding still-referenced repos). */
+export async function deleteSwarmOwnedRepos(t: Tenant, swarmId: string): Promise<{ v: 1; deleted: string[]; kept: Array<{ repoId: string; reason: string }> }> {
+  return { v: 1, ...(await deleteSwarmOwnedRows(t, swarmId)) };
+}
+
+/** Alarm sweep (`TENANT_REPO_DELETIONS_JOB`): drains residual `repo_lineage_deletions` rows and reschedules while any remain (M6). */
+export async function drainPendingRepoLineageDeletions(t: Tenant): Promise<number | null> {
+  const profile = readProfileOrNull(t);
+  if (!profile) return null;
+  const sql = t.ctx.storage.sql;
+  const rows = sql.exec<{ lineage: string }>(`SELECT lineage FROM repo_lineage_deletions ORDER BY created_at ASC LIMIT ?1`, REPO_DELETION_SWEEP_BATCH).toArray();
+  await drainLineagesBestEffort(t, profile.id, rows);
+  return sql.exec(`SELECT 1 FROM repo_lineage_deletions LIMIT 1`).toArray().length > 0 ? Date.now() + REPO_DELETION_RETRY_MS : null;
 }
 
 /** Deletes all tokens belonging to `repoId` when the repository is deleted (called inside the deletion transaction). */
