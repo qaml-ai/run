@@ -6,8 +6,8 @@ It left the Needs you panel on Overview, the Agents list's Needs you line and fi
 Agents item, which now hold only the agents whose latest run failed (Overview's panel is titled "Latest run failed").
 
 - Overview's Agents panel links "N waiting for a reply" to the Agents list's new **Waiting** filter (`?show=waiting`;
-  the old `?show=needs-you` opens it). There, each agent shows its question and who replies ("Anyone on your account",
-  "Your app's user replies", "Sender replies in Slack"), read from the run's `actor`; a channel's waiting conversations
+  the old `?show=needs-you` opens it). There, each agent shows its question and who's expected to reply ("You or your
+  app replies", "Your app's user replies", "Sender replies in Slack"), read from the run's `actor`; a channel's waiting conversations
   fold into one row per channel, as quiet ones do under All.
 - On an agent's Chat, the waiting card says what it asks, who replies and until when ("With no reply by Dec 25, 1:44
   PM, it goes on without one"), shows the agent's suggested replies as buttons, and offers Reply or Approve only where

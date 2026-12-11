@@ -38,7 +38,7 @@ describe("Waiting on the Agents list", () => {
     expect(screen.getByText("2 of 4 agents")).toBeTruthy();
     const reviewer = within(screen.getByRole("row", { name: /reviewer/ }));
     expect(await reviewer.findByText("Which branch?")).toBeTruthy();
-    expect(reviewer.getAllByRole("cell")[1].textContent).toContain("Anyone on your account · 1h ago");
+    expect(reviewer.getAllByRole("cell")[1].textContent).toContain("You or your app replies · 1h ago");
     const support = within(screen.getByRole("row", { name: /support/ }));
     expect(await support.findByText("Which ticket?")).toBeTruthy();
     expect(support.getAllByRole("cell")[1].textContent).toContain("Your app's user replies · 2h ago");
@@ -59,7 +59,7 @@ describe("Waiting on the Agents list", () => {
     const run = pendingRun("run_reviewer", { tool: "merge" }, { agentId: "agt_reviewer", kind: "approval" });
     response.resolve(json({ runs: [run] }));
     expect(await within(row).findByText("Wants to run merge")).toBeTruthy();
-    expect(row.textContent).toContain("Anyone on your account · 1h ago");
+    expect(row.textContent).toContain("You or your app replies · 1h ago");
     expect(row.textContent).not.toContain("For a reply");
   });
 

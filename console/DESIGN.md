@@ -190,10 +190,12 @@ each one's run and input):
 
 - Overview has no panel for it: the Agents panel keeps waiting agents in their place, muted, and its title row links
   "21 waiting for a reply" to the Agents list's **Waiting** filter.
-- Under Waiting, a line says "Under each status: who replies", and each row shows its question and who replies
-  ("Anyone on your account", "Your app's user replies", "Sender replies in Slack") with the time. A channel's waiting
-  conversations fold into one row per channel at the end ("Senders reply in Slack"), as quiet ones do under All, so
-  the rows left on their own are the ones that may be the reader's.
+- Under Waiting, a line says "Under each status: who's expected to reply", and each row shows its question and who's
+  expected to reply ("You or your app replies", "Your app's user replies", "Sender replies in Slack") with the time.
+  A list slot says who's *expected* to reply, so with no one named it never says "Anyone on your account": most of
+  those are an app's conversation whose app named no user. Only the agent's page says who *can* reply. A channel's
+  waiting conversations fold into one row per channel at the end ("Senders reply in Slack"), as quiet ones do under
+  All, so the rows left on their own are the ones that may be the reader's.
 - On the agent's Chat, the card says what it asks, who replies, and "With no reply by <date>, it goes on without one"
   (inputs expire after 14 days). It offers Reply (the agent's suggested replies as buttons first) or Approve and Deny
   only where the console may: at once when no one was named, behind "Reply here instead" in a channel conversation,

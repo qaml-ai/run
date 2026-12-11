@@ -347,7 +347,7 @@ describe("agents list: each agent's latest run", () => {
     expect(names()).toEqual(["pr-reviewer"]);
     expect(new URLSearchParams(location.search).get("show")).toBe("waiting");
     expect(filter.getByRole("button", { name: /^Waiting\s*1$/, pressed: true })).toBeTruthy();
-    expect(screen.getByText("Under each status: who replies. With no reply in 14 days, an agent goes on without one.")).toBeTruthy();
+    expect(screen.getByText("Under each status: who's expected to reply. After 14 days with no reply, an agent goes on without one.")).toBeTruthy();
   });
 
   it("opens on Failed · 24h from Overview's link: every agent with a failed run in a day, recovered ones too", async () => {

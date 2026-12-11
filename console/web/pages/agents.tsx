@@ -219,7 +219,7 @@ export function AgentsPage() {
             </p>
           ) : filter === "waiting" && waiting > 0 ? (
             <p className="text-muted-foreground -mt-1 mb-4 max-w-3xl text-[13px]/5">
-              Under each status: who replies. With no reply in 14 days, an agent goes on without one.
+              Under each status: who's expected to reply. After 14 days with no reply, an agent goes on without one.
               {partial && ` Among your ${formatCount(all.length)} most recently active agents.`}
             </p>
           ) : partial && (
@@ -312,7 +312,7 @@ const EMPTY: Record<Filter, { title: string; text: string }> = {
 
 /**
  * What a state means, in muted words: a failure's class and time ("Model error · 2h ago"), who a waiting agent's reply
- * is expected from and since when ("Sender replies in Slack · 4h ago", "Anyone on your account · 3m ago"; "For a reply"
+ * is expected from and since when ("Sender replies in Slack · 4h ago", "You or your app replies · 3m ago"; "For a reply"
  * until its question is read), and under Failed · 24h, why the agent is there when its latest run went fine
  * ("2 failed runs in 24h"). Nothing for a state that says it all.
  */

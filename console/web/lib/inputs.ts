@@ -114,12 +114,14 @@ export function useWaitingInputs(agents: AgentSummary[]): Record<string, Waiting
 }
 
 /**
- * Who replies, in a few words for a list row, each naming who: "Anyone on your account", "Your app's user replies",
- * "Sender replies in Slack". The agent's page says it in full.
+ * Who's expected to reply, in a few words for a list row: "You or your app replies", "Your app's user replies",
+ * "Sender replies in Slack". With no one named, most runs are still an app's conversation whose app named no user,
+ * so the row says the app or the reader, never "anyone on your account" (that the account *can* reply is the agent
+ * page's to say). The agent's page says it in full.
  */
 export function replyFromShort(from: ReplyFrom): string {
   switch (from.kind) {
-    case "anyone": return "Anyone on your account";
+    case "anyone": return "You or your app replies";
     case "channel": return from.platform === "email" ? "Sender replies by email" : `Sender replies in ${from.platform}`;
     case "server": return "Your server replies";
     case "actor": return "Your app's user replies";

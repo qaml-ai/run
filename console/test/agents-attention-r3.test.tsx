@@ -93,7 +93,7 @@ describe("Agents list (O03, O05, O20, O21)", () => {
     stubAccount([...fleet(2_300), waiting("old-approval", now - 30 * 60_000 - 300 * 30_000)]);
     render(<AgentsPage />);
     expect(await screen.findByText(
-      "Under each status: who replies. With no reply in 14 days, an agent goes on without one. Among your 2,000 most recently active agents.",
+      "Under each status: who's expected to reply. After 14 days with no reply, an agent goes on without one. Among your 2,000 most recently active agents.",
     )).toBeTruthy();
   });
 

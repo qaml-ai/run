@@ -7,7 +7,7 @@ describe("who replies", () => {
   const question = { prompt: { question: "Which queue?" } };
 
   it.each([
-    [undefined, { kind: "anyone" }, "Anyone on your account", true],
+    [undefined, { kind: "anyone" }, "You or your app replies", true],
     ["channel:slack:U123", { kind: "channel", platform: "Slack" }, "Sender replies in Slack", true],
     ["channel:telegram:123", { kind: "channel", platform: "Telegram" }, "Sender replies in Telegram", true],
     ["channel:email:team@example.com", { kind: "channel", platform: "email" }, "Sender replies by email", true],
