@@ -37,6 +37,23 @@ const DEFAULT_HEAD_KEYS = [
   "truncated", "truncatedFields", "summary", "hint", "deleted", "ok",
 ] as const;
 
+const DEFAULT_HEAD_KEY_SET = new Set<string>(DEFAULT_HEAD_KEYS);
+const PROTECTED_SINGLE_ITEM_KEYS = new Set(["truncated", "id", "path", "runId", "agentId", "commit"]);
+
+function largestJsonKey(obj: Record<string, unknown>, keys: readonly string[]): string {
+  let best = keys[0]!;
+  let bestBytes = jsonBytes(obj[best]);
+  for (let i = 1; i < keys.length; i++) {
+    const k = keys[i]!;
+    const sz = jsonBytes(obj[k]);
+    if (sz > bestBytes) {
+      bestBytes = sz;
+      best = k;
+    }
+  }
+  return best;
+}
+
 export function boundJsonReply(
   reply: Record<string, unknown>,
   opts: { maxBytes?: number; restHint?: string; headKeys?: readonly string[] } = {},
@@ -44,8 +61,8 @@ export function boundJsonReply(
   const maxBytes = opts.maxBytes ?? MCP_REPOS_DEFAULT_MAX_BYTES;
   const orderedHeadKeys = opts.headKeys?.length
     ? [...new Set([...DEFAULT_HEAD_KEYS, ...opts.headKeys])]
-    : [...DEFAULT_HEAD_KEYS];
-  const headKeySet = new Set<string>(orderedHeadKeys);
+    : DEFAULT_HEAD_KEYS;
+  const headKeySet = opts.headKeys?.length ? new Set<string>(orderedHeadKeys) : DEFAULT_HEAD_KEY_SET;
 
   const booleanTruncated = typeof reply.truncated === "boolean";
   const head: Record<string, unknown> = {};
@@ -92,10 +109,12 @@ export function boundJsonReply(
   const original: Record<string, number> = {};
   const suffix = opts.restHint ? `; ${opts.restHint}` : "";
 
-  while (jsonBytes(assemble()) > maxBytes) {
+  while (true) {
+    const out = assemble();
+    if (jsonBytes(out) <= maxBytes) return out;
     const keys = Object.keys(body);
-    if (keys.length === 0) break;
-    const key = keys.reduce((a, b) => (jsonBytes(body[b]) > jsonBytes(body[a]) ? b : a));
+    if (keys.length === 0) return out;
+    const key = largestJsonKey(body, keys);
     const value = body[key];
 
     if (Array.isArray(value) && value.length > 1) {
@@ -112,13 +131,12 @@ export function boundJsonReply(
       const first = value[0];
       if (first && typeof first === "object" && !Array.isArray(first)) {
         const obj = first as Record<string, unknown>;
-        const protectedKeys = new Set(["truncated", "id", "path", "runId", "agentId", "commit"]);
-        const candidateKeys = Object.keys(obj).filter((k) => !protectedKeys.has(k) && obj[k] !== undefined);
+        const candidateKeys = Object.keys(obj).filter((k) => !PROTECTED_SINGLE_ITEM_KEYS.has(k) && obj[k] !== undefined);
         const searchKeys = candidateKeys.length > 0
           ? candidateKeys
           : Object.keys(obj).filter((k) => k !== "truncated" && obj[k] !== undefined);
         if (searchKeys.length > 0) {
-          const subKey = searchKeys.reduce((a, b) => (jsonBytes(obj[b]) > jsonBytes(obj[a]) ? b : a));
+          const subKey = largestJsonKey(obj, searchKeys);
           const subVal = obj[subKey];
           if (typeof subVal === "string" && subVal.length >= MIN_KEPT_TEXT * 2) {
             body[key] = [{ ...obj, [subKey]: clipUtf16Safe(subVal, Math.floor(subVal.length / 2)), truncated: true }];
@@ -153,6 +171,4 @@ export function boundJsonReply(
     delete body[key];
     notes[key] = `left out (too large for one reply)${suffix}`;
   }
-
-  return assemble();
 }
