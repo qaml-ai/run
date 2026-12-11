@@ -527,7 +527,7 @@ func (s *Server) handleUpsertAgent(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) {
-			apierr.WriteJSON(w, apierr.New("agent_exists", "Agent already exists"))
+			apierr.WriteJSON(w, apierr.WithStatus(http.StatusPreconditionFailed, "agent_exists", "Agent already exists"))
 			return
 		}
 		writeStoreErr(w, err, "", "")
