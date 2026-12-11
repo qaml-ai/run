@@ -155,10 +155,25 @@ test("Anthropic overloaded after thinking stays a provider error", async () => {
 });
 
 test("OpenRouter normalized length survives native MAX_TOKENS, a malformed upstream stop stays an error", async () => {
-  for (const [finish_reason, native_finish_reason, expected] of [
-    ["length", "MAX_TOKENS", "length"], ["stop", "MALFORMED_RESPONSE", "error"],
-  ]) {
-    const { message } = await replay("openrouter", [{ choices: [{ index: 0, finish_reason, native_finish_reason, delta: {} }] }]);
-    assert.equal(message.stopReason, expected);
-  }
+  const { message: length } = await replay("openrouter", [
+    { choices: [{ index: 0, finish_reason: "length", native_finish_reason: "MAX_TOKENS", delta: {} }] },
+  ]);
+  assert.equal(length.stopReason, "length");
+
+  // pi-ai flags malformed native stops only without visible output. Make an empty stop legitimate
+  // so the ordinary empty-turn guard cannot produce a false positive.
+  const { message: call } = await replay("openrouter", [{ choices: [{ index: 0, finish_reason: "tool_calls",
+    delta: { tool_calls: [{ index: 0, id: "call", type: "function", function: { name: "lookup", arguments: "{}" } }] },
+  }] }]);
+  assert.equal(call.stopReason, "toolUse");
+  const history: Message[] = [task, call, {
+    role: "toolResult", toolCallId: "call", toolName: "lookup", content: [], isError: false, timestamp: 2,
+  }];
+  const stop = (native_finish_reason: string) => replay("openrouter", [
+    { choices: [{ index: 0, finish_reason: "stop", native_finish_reason, delta: {} }] },
+  ], history);
+  assert.equal((await stop("end_turn")).message.stopReason, "stop");
+  const { message } = await stop("MALFORMED_RESPONSE");
+  assert.equal(message.stopReason, "error");
+  assert.match(message.errorMessage!, /native_finish_reason: MALFORMED_RESPONSE/);
 });

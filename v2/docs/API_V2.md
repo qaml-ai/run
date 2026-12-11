@@ -469,7 +469,9 @@ Run-scope credentials and `attachedTo` are deferred until live bindings exist.
 Any `openrouter/<id>` model can be named (`GET /v2/models` lists `cost: null`, `pricingNote: "At cost via OpenRouter"`,
 `pricingUrl: "https://openrouter.ai/models"`). Platform-credit runs bill OpenRouter's reported cost (`costSource:
 "openrouter"`), using `/api/v1/generation` when the response omits cost. In that case the run's initial cost excludes
-the pending charge. It settles separately on the ledger. With no known price the run fails with `400 model_price_unknown`.
+the pending charge. It settles separately on the ledger. Spend limits count that charge during the run,
+using a token estimate until the provider confirms the amount. Only the confirmed amount is billed.
+With no known price the run fails with `400 model_price_unknown`.
 BYOK runs are unaffected.
 While an earlier call's cost on such a model could not be read from OpenRouter, a platform-credit run on it (started,
 queued or scheduled) fails with `model_cost_unresolved` before any provider call, as `POST /v2/runs` does; runs on the
@@ -479,8 +481,9 @@ next run uses that key). Usage the provider reports on a response it then fails 
 in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's key the platform model charge is $0.
 
 An assistant turn that stops without visible text or a tool call fails with `model_error` unless it follows
-a successful tool round. In that case the run keeps the answer given alongside the calls or completes with
-the tool actions alone. A progress update like “Checking history” cannot serve as the answer. At the output limit,
+successful tool rounds. In that case the run keeps the latest answer given alongside the calls in this
+submission or completes with the tool actions alone. Provider-tagged commentary is excluded. Untagged
+text is preserved regardless of wording or language. At the output limit,
 an agent can continue twice before failing with `max_output_tokens`. A tool call cut off at that limit fails
 with `model_error` and is never executed. Stateless runs fail on the first empty limit stop.
 

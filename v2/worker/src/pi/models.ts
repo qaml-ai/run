@@ -390,13 +390,15 @@ export const mergeCostSource = (a?: CostSource, b?: CostSource): CostSource | un
 export interface PendingCost {
   generationId: string | null;
   /** A second lookup only when both the image attempt and its retry omitted cost. */
-  retryGenerationId?: string | null;
+  retry?: PendingCost;
+  /** Spend checks only. Never pass this amount to settlement. */
+  estimateUsd?: number;
 }
 
 /**
  * The cost of one provider response on platform credits: agent turns and compaction (buildBillingUsageEvent),
  * `/v2/runs`, `/v2/decisions` and memory consolidation. OpenRouter's reported `usage.cost` wins when present; otherwise
- * queue a generation lookup for paid OpenRouter models. Table prices are for admission estimates only.
+ * queue a generation lookup for paid OpenRouter models. Table prices are for estimates only.
  * - a model with no price at all is `unknown` (admission refuses those on platform credits, so on a BYOK call this
  *   only means the informational cost is 0).
  */
@@ -414,7 +416,7 @@ type RetriedUsage = Usage & { imageRetryCost?: ResponseCost };
 
 function combinedCost(first: ResponseCost, retry: ResponseCost): ResponseCost {
   const pending = first.pending && retry.pending
-    ? { ...first.pending, retryGenerationId: retry.pending.generationId }
+    ? { ...first.pending, retry: retry.pending }
     : first.pending ?? retry.pending;
   const costSource = mergeCostSource(first.costSource, retry.costSource);
   return {
@@ -445,7 +447,10 @@ export function responseCost(rawModel: string, message: AssistantMessage): Respo
     if ((message.stopReason === "error" || message.stopReason === "aborted") && !message.responseId && !hasReportedUsage(message)) {
       return { costUsd: 0 };
     }
-    return { costUsd: 0, pending: { generationId: message.responseId || null } };
+    const estimateUsd = status === "priced"
+      ? calculatePiCostUsd(rawModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens)
+      : estimatePiCostUsd(rawModel, inputTokens, outputTokens);
+    return { costUsd: 0, pending: { generationId: message.responseId || null, estimateUsd } };
   }
   if (status === "unknown") return { costUsd: 0, unknown: true };
   const costUsd = calculatePiCostUsd(rawModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens);
@@ -467,6 +472,35 @@ export async function owePendingModelCost(
   input: { refId: string; model: string; generationId: string | null; note: string; agentId?: string; actor?: string },
 ): Promise<void> {
   await tenantStub(env, tenantId).owePendingCost(input);
+}
+
+/** MONEY: V2-L32. Separate from usage.costUsd because these charges have their own settlement IDs. */
+export interface GenerationSpend {
+  estimates: Record<string, number>;
+  confirmedUsd: number;
+}
+
+export function generationSpendUsd(spend?: GenerationSpend): number {
+  if (!spend) return 0;
+  return Object.values(spend.estimates).reduce((sum, estimate) => sum + estimate, spend.confirmedUsd);
+}
+
+export async function refreshGenerationSpend(env: Env, tenantId: string, spend: GenerationSpend): Promise<void> {
+  const refs = Object.keys(spend.estimates);
+  if (!refs.length) return;
+  // The alarm still owns retries if OpenRouter lags or TenantDO is unavailable during an update.
+  let settled: Record<string, number>;
+  try {
+    settled = await tenantStub(env, tenantId).runGenerationCosts(refs);
+  } catch {
+    console.warn(JSON.stringify({ event: "generation_spend_unavailable", tenantId, count: refs.length }));
+    return;
+  }
+  for (const [ref, cost] of Object.entries(settled)) {
+    if (!Object.hasOwn(spend.estimates, ref)) continue;
+    delete spend.estimates[ref];
+    spend.confirmedUsd += cost;
+  }
 }
 
 /** Refuse an OpenRouter model on platform credits while an earlier call's cost for it is unresolved. */

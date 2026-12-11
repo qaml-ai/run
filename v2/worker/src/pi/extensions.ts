@@ -1230,7 +1230,7 @@ export interface CamelRunBillingExtensionOptions {
   /** Active run's spend cap in USD. Omit or return `undefined` / `<= 0` for unlimited. */
   getSpendLimitUsd?: () => number | undefined;
   /** Optional external cumulative spend (e.g. VM ms + prior steps); if omitted, reads `UsageDoc` total. */
-  getSpentUsd?: () => number;
+  getSpentUsd?: () => number | Promise<number>;
   /** Called when `beforeRequest` trips the spend limit. */
   onSpendLimitExceeded?: (event: SpendLimitExceededEvent) => void | Promise<void>;
   /**

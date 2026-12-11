@@ -156,7 +156,8 @@ released today and not in `GET /v2/models` (OpenRouter models show as **At cost 
 OpenRouter**, [openrouter.ai/models](https://openrouter.ai/models)).
 On platform credits every `openrouter/*` call bills what OpenRouter reports (`usage.cost`,
 or `/api/v1/generation` if omitted). A missing charge is settled separately when the
-generation record arrives. Live prices are used for admission estimates.
+generation record arrives. Spend limits count a provisional token estimate while a
+generation is pending. The confirmed cost replaces the estimate as soon as it is available.
 With no known price at all (not listed, no reported cost, or unreachable before caching) a
 platform-credit run fails with `400 model_price_unknown`. BYOK runs need no price.
 If OpenRouter has no such model, or lists no tool support for it, making the agent fails

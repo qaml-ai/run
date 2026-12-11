@@ -121,10 +121,17 @@ test("a quiet end_turn can only reuse an answer from a fully successful tool rou
   assert.ok(result.role === "toolResult");
   assert.equal(answerAfterTools([call, { ...result, isError: true }]), undefined);
   assert.equal(answerAfterTools([call, { ...result, toolCallId: "other" }]), undefined);
-  call.content[0] = { ...part, text: "Checking history" };
-  assert.equal(answerAfterTools([call, result]), undefined);
+  const later = answered();
+  assert.equal(answerAfterTools([call, result, later, result]), part.text);
+  assert.equal(answerAfterTools([call, result, userText("new input"), later, result]), "");
+  assert.equal(answerAfterTools([call, { ...result, isError: true }, later, result]), "");
+  for (const text of ["Checking history", "Reading is my favorite hobby.", "Running water"]) {
+    call.content[0] = { ...part, text };
+    assert.equal(answerAfterTools([call, result]), text);
+  }
   call.content[0] = { ...part, textSignature: '{"v":1,"id":"msg","phase":"commentary"}' };
   assert.equal(answerAfterTools([call, result]), undefined);
+  assert.equal(answerAfterTools([call, result, later, result]), undefined);
   call.content.push({ ...part, text: "Running water", textSignature: '{"v":1,"id":"final","phase":"final_answer"}' });
   assert.equal(answerAfterTools([call, result]), "Running water");
 });

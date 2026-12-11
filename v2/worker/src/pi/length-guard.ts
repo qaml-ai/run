@@ -59,33 +59,48 @@ export function invalidTurn(message: Turn, toolAnswer?: string): string | undefi
   if (!hasText(message) && toolAnswer === undefined) return EMPTY_STOP_ERROR;
 }
 
-/** V2-L31. A provider may end quietly after a successful tool round. Only use that round's
- * answer, never accumulated progress, another user input or a failed tool. An empty string
- * means the tools themselves completed the work. Undefined means there is no usable result. */
-export function answerAfterTools(history: readonly Message[]): string | undefined {
-  const results = new Set<string>();
-  for (let i = history.length - 1; i >= 0; i--) {
-    const msg = history[i]!;
-    if (msg.role === "system") continue;
+/** V2-L31/32. Walk the current submission backwards, one successful tool round at a time.
+ * Keep only the current round’s tool IDs while paging through a long transcript. */
+export class ToolAnswerScan {
+  private readonly results = new Set<string>();
+  answer: string | undefined;
+  private commentary = false;
+
+  /** Stop at the newest answer, a failed or incomplete round, or a new user input. */
+  visit(msg: Message): boolean {
+    if (msg.role === "system") return true;
     if (msg.role === "toolResult") {
-      if (msg.isError) return undefined;
-      results.add(msg.toolCallId);
-      continue;
+      if (msg.isError) return false;
+      this.results.add(msg.toolCallId);
+      return true;
     }
-    if (msg.role !== "assistant" || msg.stopReason !== "toolUse") return undefined;
+    if (msg.role !== "assistant" || msg.stopReason !== "toolUse") return false;
     const calls = msg.content.filter((part) => part.type === "toolCall");
-    if (!calls.length || calls.some((call) => !results.has(call.id))) return undefined;
-    const blocks = msg.content.filter((part) => part.type === "text").filter((part) => part.text.trim());
-    if (!blocks.length) return "";
-    // Responses tags progress explicitly. Untagged providers can also send a short
-    // present-tense status before the call, e.g. "Checking history".
-    const final = blocks.filter((part) => part.textSignature?.includes('"phase":"final_answer"'));
-    if (final.length) return final.map((part) => part.text).join("");
-    if (blocks.some((part) => part.textSignature?.includes('"phase":"commentary"'))) return undefined;
-    const text = extractAssistantText(msg).trim();
-    if (/^(?:I(?:'|’)m |I am )?(?:checking|looking up|searching|fetching|reading|running|reviewing)\b[^.!?\n]*[.…]*$/i.test(text)) return undefined;
-    return text;
+    if (!calls.length || calls.some((call) => !this.results.has(call.id))) return false;
+    this.results.clear();
+
+    // Responses labels commentary. Other providers' untagged text can be the answer in any language.
+    const blocks = msg.content.filter((part) => part.type === "text");
+    const final = blocks.filter((part) => part.textSignature?.includes('"phase":"final_answer"') && part.text.trim());
+    const visible = final.length ? final : blocks.filter((part) => !part.textSignature?.includes('"phase":"commentary"'));
+    const text = visible.map((part) => part.text).join("");
+    if (text.trim()) {
+      this.answer = text;
+      return false;
+    }
+    if (hasText(msg)) this.commentary = true;
+    // Empty string means successful actions alone. Explicit progress alone is not an answer.
+    this.answer = this.commentary ? undefined : "";
+    return true;
   }
+}
+
+export function answerAfterTools(history: readonly Message[]): string | undefined {
+  const scan = new ToolAnswerScan();
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (!scan.visit(history[i]!)) break;
+  }
+  return scan.answer;
 }
 
 export function isBlankStop(message: Turn): boolean {

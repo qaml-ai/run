@@ -35,7 +35,7 @@ import type { VmPrewarmMode } from "../lib/vm-prewarm.ts";
 import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
 import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordCommitState, recordFilesChanged, recordWebSearch, renewConcurrencySlotForCommand, searchCredentials, toolTracker } from "./engine-billing.ts";
 import { prepareHistoryIndex } from "./engine-history.ts";
-import { accrueTrackerAgentTime, getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
+import { runSpendUsd, accrueTrackerAgentTime, getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
 import { handleInputCancelled, handleInputRequired, raiseCmaThreadCreated } from "./engine-runs.ts";
 import { readySandboxEnvironment } from "../camelfs/environments.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
@@ -50,7 +50,7 @@ import { createCamelRunHistoryExtension } from "./history-extension.ts";
 import { createCamelRunMemoryExtension } from "./memory-extension.ts";
 import { docsFromEntries } from "./history-index.ts";
 import { MEMORY_FILE_PROMPT_LINE } from "./dream-core.ts";
-import { createProviderRequestExtension, type BlockedImagesStore } from "./models.ts";
+import { createProviderRequestExtension, refreshGenerationSpend, type BlockedImagesStore } from "./models.ts";
 import { concreteModelId } from "../model-ids.ts";
 import { scrubProviderError } from "./provider-errors.ts";
 import { approvalListMatches } from "../lib/approval.ts";
@@ -931,10 +931,11 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           const limit = getOrRehydrateActiveTracker(t)?.spendLimitUsd;
           return limit === null || limit === undefined ? undefined : limit;
         },
-        getSpentUsd: () => {
+        getSpentUsd: async () => {
           const tracker = getOrRehydrateActiveTracker(t);
+          if (tracker?.generationSpend) await refreshGenerationSpend(t.host.env, t.host.getConfig().tenantId, tracker.generationSpend);
           if (tracker) accrueTrackerAgentTime(tracker);
-          return tracker ? Number((tracker.usage.costUsd + tracker.delegatedCostUsd).toFixed(8)) : 0;
+          return tracker ? runSpendUsd(tracker) : 0;
         },
         onSpendLimitExceeded: (ev) => {
           const tracker = getOrRehydrateActiveTracker(t);
@@ -1235,7 +1236,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           if (!tracker) return undefined;
           const limit = tracker.spendLimitUsd;
           if (limit === null || !Number.isFinite(limit) || limit < 0) return undefined;
-          return { limitUsd: limit, spentUsd: Number((tracker.usage.costUsd + tracker.delegatedCostUsd).toFixed(8)) };
+          return { limitUsd: limit, spentUsd: runSpendUsd(tracker) };
         },
         listRunningChildAgentIds: () => {
           const runId = getOrRehydrateActiveTracker(t)?.runId;
@@ -1340,7 +1341,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
             if (!tracker) return undefined;
             const limit = tracker.spendLimitUsd;
             if (limit === null || !Number.isFinite(limit) || limit < 0) return undefined;
-            return { limitUsd: limit, spentUsd: Number((tracker.usage.costUsd + tracker.delegatedCostUsd).toFixed(8)) };
+            return { limitUsd: limit, spentUsd: runSpendUsd(tracker) };
           },
           recordSwarmSpendUsd: (costUsd, swarmId) => {
             if (!Number.isFinite(costUsd) || costUsd <= 0) return;

@@ -17,7 +17,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { nextBoundary, type AlarmJobs } from "../lib/alarm-jobs.ts";
-import { answerAfterTools, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit } from "./length-guard.ts";
+import { ToolAnswerScan, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit } from "./length-guard.ts";
 
 const BG = BACKGROUND_CONTEXT;
 
@@ -494,25 +494,22 @@ export class PiHarnessHost {
     const answer = page.items[0]?.model?.[0];
     // Check the committed turn too, including submissions settled before a restart.
     if (answer?.role !== "assistant") return { operationId, status: "unanswered", reason: "missing_answer" };
-    // Rebuild only the immediately preceding tool round, including after a restart. Do not
-    // append the earlier text to the transcript a second time or include past turns in the answer.
+    // Recover the last answer in this submission across successful tools, including after restart.
     let prior: string | undefined;
     if (isBlankStop(answer)) {
-      const history = [];
-      const query = { order: "descending" as const, maxEntryId: settled.answer };
+      const scan = new ToolAnswerScan();
+      const query = { order: "descending" as const, minEntryId: settled.entry, maxEntryId: settled.answer };
       let cursor;
-      scan: do {
+      pages: do {
         const entries = await conversation.entries(query, 8, cursor, context);
         for (const entry of entries.items) {
           if (entry.id === settled.answer) continue;
           const msg = entry.model?.[0];
-          if (!msg || msg.role === "system") continue;
-          history.push(msg);
-          if (msg.role !== "toolResult") break scan;
+          if (msg && !scan.visit(msg)) break pages;
         }
         cursor = entries.next;
       } while (cursor);
-      prior = answerAfterTools(history.reverse());
+      prior = scan.answer;
     }
     const detail = invalidTurn(answer, prior);
     if (detail) return { operationId, status: "unanswered", reason: "model_error", detail };

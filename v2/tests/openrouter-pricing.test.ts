@@ -110,13 +110,13 @@ test("provider-reported OpenRouter cost wins over the table for both catalogued 
   // A computed total is not a provider receipt, even with a warm price table.
   const est = buildBillingUsageEvent(usage({ total: 99 }), api, "response");
   assert.equal(est.costUsd, 0);
-  assert.deepEqual(est.costPending, { generationId: null });
+  assert.deepEqual(est.costPending, { generationId: null, estimateUsd: 0.018 });
   // Catalogued OpenRouter models ALSO honor OpenRouter's reported cost first,.
   const catReported = buildBillingUsageEvent({ ...(usage({ total: 0.59, totalFromProvider: true }, 1_000_000, 1_000_000) as object), model: "deepseek/deepseek-v4.1-flash" } as never, api, "response");
   assert.equal(catReported.costUsd, 0.59);
   assert.equal(catReported.costSource, "openrouter");
   const catFallback = responseCost("openrouter/deepseek/deepseek-v4.1-flash", { ...(usage({}, 1_000_000, 1_000_000) as object), model: "deepseek/deepseek-v4.1-flash" } as never);
-  assert.deepEqual(catFallback, { costUsd: 0, pending: { generationId: null } });
+  assert.deepEqual(catFallback, { costUsd: 0, pending: { generationId: null, estimateUsd: 0.60 } });
   const emberReported = responseCost("openrouter/meta/muse-ember", { ...(usage({ total: 0.42, totalFromProvider: true }) as object), model: "meta/muse-ember" } as never);
   assert.equal(emberReported.costUsd, 0.42);
   assert.equal(emberReported.costSource, "openrouter");
@@ -178,7 +178,7 @@ test("catalog metadata, fail-safe responseCost without live table, and listV2Mod
   );
   assert.deepEqual(
     responseCost("openrouter/deepseek/deepseek-v4.1-flash", { provider: "openrouter", model: "deepseek/deepseek-v4.1-flash", stopReason: "stop", responseId: "gen-uncached", usage: { input: 1000, output: 1000, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } } as never),
-    { costUsd: 0, pending: { generationId: "gen-uncached" } },
+    { costUsd: 0, pending: { generationId: "gen-uncached", estimateUsd: 0.21 } },
   );
   assert.throws(() => calculatePiCostUsd("openrouter/deepseek/deepseek-v4.1-flash", 1000, 1000), (e: unknown) => (e as { code?: string }).code === "model_price_unknown");
   assert.equal(calculatePiCostUsd("openrouter/meta/muse-ember-1.1:free", 1000, 1000), 0);
