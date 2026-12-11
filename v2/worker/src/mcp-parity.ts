@@ -19,7 +19,7 @@ export const MCP_ALLOWLIST_RATCHET = {
   channels_webhooks: 0,
   voice_media_utils: 0,
   account_team: 0,
-  evals_in_flight: 10,
+  evals_in_flight: 1,
   compat_v2_backed_memory_dreams: 0,
   compat_v2_backed_runs: 0,
   compat_only_anthropic: 46,
@@ -144,17 +144,17 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "DELETE /v2/swarms/:swarmId": "swarms_write/delete",
   "POST /v2/cancel-all": "cancel_all",
 
-  // ---- Evals (in-flight: CE-74) (10) ----
-  "PUT /v2/evals/sets/:slug": { allow: "in_flight: CE-74 (feat/evals-mcp)", category: "in_flight", ratchet: "evals_in_flight" },
-  "GET /v2/evals/sets": { allow: "in_flight: CE-74 (feat/evals-mcp)", category: "in_flight", ratchet: "evals_in_flight" },
-  "GET /v2/evals/sets/:slug": { allow: "in_flight: CE-74 (feat/evals-mcp)", category: "in_flight", ratchet: "evals_in_flight" },
+  // ---- Evals (9 mapped; 1 allowlisted delete) ----
+  "PUT /v2/evals/sets/:slug": "eval_set_upsert",
+  "GET /v2/evals/sets": "eval_set_get",
+  "GET /v2/evals/sets/:slug": "eval_set_get",
   "DELETE /v2/evals/sets/:slug": { allow: "in_flight: CE-74 (feat/evals-mcp)", category: "in_flight", ratchet: "evals_in_flight" },
-  "POST /v2/evals/runs": { allow: "in_flight: CE-74 (feat/evals-mcp)", category: "in_flight", ratchet: "evals_in_flight" },
-  "GET /v2/evals/runs": { allow: "in_flight: CE-74 (feat/evals-mcp)", category: "in_flight", ratchet: "evals_in_flight" },
-  "GET /v2/evals/runs/:id": { allow: "in_flight: CE-74 (feat/evals-mcp)", category: "in_flight", ratchet: "evals_in_flight" },
-  "GET /v2/evals/runs/:id/comparison": { allow: "in_flight: CE-74 (feat/evals-mcp)", category: "in_flight", ratchet: "evals_in_flight" },
-  "POST /v2/evals/runs/:id/cancel": { allow: "in_flight: CE-74 (feat/evals-mcp)", category: "in_flight", ratchet: "evals_in_flight" },
-  "POST /v2/evals/compare": { allow: "in_flight: CE-74 (feat/evals-mcp)", category: "in_flight", ratchet: "evals_in_flight" },
+  "POST /v2/evals/runs": "eval_run_start",
+  "GET /v2/evals/runs": "eval_runs_list",
+  "GET /v2/evals/runs/:id": "eval_run_get",
+  "GET /v2/evals/runs/:id/comparison": ["eval_run_get", "eval_compare"],
+  "POST /v2/evals/runs/:id/cancel": "eval_run_cancel",
+  "POST /v2/evals/compare": "eval_compare",
 
   // ---- Workflows (9) ----
   "POST /v2/agents/:idOrKey/workflows": "run_workflow",
