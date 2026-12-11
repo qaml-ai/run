@@ -1,4 +1,9 @@
-# camelRun Go Rewrite Architecture & Plan (`github.com/qaml-ai/run/go`)
+# camelRun Go Rewrite Architecture, S3-Only Storage Design & Cost Model (`github.com/qaml-ai/run/go`)
+
+> **Architecture Decision (2026-12-10 22:00 CST Pivot):**
+> Primary persistence is **S3-compatible object storage ONLY** (AWS S3, Cloudflare R2, MinIO), using conditional writes (`If-None-Match: *` and `If-Match` ETag CAS). **Zero PostgreSQL, zero SQLite, zero SQL.** Fast in-process/local tests use `MemObjectStore` and `flock`-serialized `FSObjectStore` implementing the exact same `store.ObjectStore` interface. Only **one** third-party Go module exists in `go.mod`: `github.com/coder/websocket`.
+
+---
 
 ## 1. Codebase Measurements (Baseline `origin/next` @ `716af4559`)
 
@@ -15,94 +20,148 @@
 
 ---
 
-## 2. Portable Design & Justification (Zero Cloudflare Primitives, Zero `pi-durable`)
+## 2. S3-Only Durable Design & Justification
 
-### 2.1 System of Record: PostgreSQL (`pgx/v5`) + SQLite (`modernc.org/sqlite`)
-- **Production**: PostgreSQL via `github.com/jackc/pgx/v5/pgxpool`. Single-database ACID transactions across tenants, agents, runs, entries, leases, credit ledger, and durable jobs eliminate cross-DO RPC partial-failure windows and outbox reconciliation gaps where appropriate, while keeping outboxes for external deliveries (webhooks, OpenRouter async generation lookups, cross-service sync).
-- **Dev / Test Default**: Pure-Go SQLite (`modernc.org/sqlite`) with `WAL` mode, `busy_timeout=10000`, and `foreign_keys=ON`. Keeps unit, API, and multi-process `SIGKILL` crash tests sub-second with zero external DB server, while exercising real multi-process file locking and ACID persistence. Both drivers implement `internal/store.Store` and run the shared `storetest` contract suite.
+### 2.1 Zero Non-S3 Storage Components in Core Runtime
+- **State Store (`internal/store/s3store` over `store.ObjectStore`)**: Every tenant profile, API key, vaulted provider credential, definition, environment, agent config, run manifest, journal segment, event batch, lease, concurrency slot, rate-limit bucket, credit ledger, settlement outbox item, and durable timer is stored in S3-compatible objects using `PutIfNotExists` (`If-None-Match: *`), `PutIfMatch` (`If-Match: <etag>`), `Get`, `Head`, and `List` (`ListObjectsV2`).
+- **Transport Retry**: `S3ObjectStore` signs every request with pure-Go AWS SigV4 (canonical RFC-3986 sorted query strings for `ListObjectsV2`) and retries HTTP `429` / `503` with bounded jitter backoff.
+- **When a non-S3 wake nudge is justified**: M1–M3 uses pure S3 `queue/runnable/` and `timers/` polling with idle exponential backoff (e.g. `100ms` active -> `2s–5s` when idle). Past **~10 stateless API/worker pods**, a tiny non-durable **pub/sub wake hint** (e.g. NATS/Redis Streams wake ping — `$0` persistence needed since S3 remains 100% source of truth on missed wake) would eliminate idle `LIST` Class A cost (`~$4–$18/mo/pod` at aggressive polling, derived in Section 6). It is **not** required for correctness or M1–M7 durability and is omitted today (`0` non-S3 stores).
 
-### 2.2 Single-Writer Serialization & Lease Fencing (Replaces DO Single-Threaded Isolation)
-- Cloudflare Durable Objects enforce one logical writer per `agentId` or `tenantId`. In Go, multiple API/worker replicas may run concurrently.
-- **Per-Agent Fencing**: Table `agent_leases(agent_id PK, owner_id, epoch, expires_at)` plus `pg_advisory_xact_lock(hashtext(agent_id))` on Postgres (and `BEGIN IMMEDIATE` on SQLite). Acquiring a lease checks `expires_at <= now` (or matching `owner_id`), increments `epoch` monotonically, and returns `AgentLease{AgentID, OwnerID, Epoch}`.
-- **Fenced Commits**: Every engine mutation (`CreateRunStepFenced`, `UpdateRunStepFenced`, `CommitModelTurnFenced`, `CommitToolResultFenced`, `CommitRunTerminalFenced`, `AppendEntryFenced`) asserts `WHERE agent_id = $1 AND owner_id = $2 AND epoch = $3` inside the SQL transaction. If a paused worker wakes up after its lease expired and another worker incremented `epoch`, all stale writes fail immediately with `ErrLeaseLost`, preventing split-brain corruption or duplicate tool calls.
+### 2.2 Per-Agent Single-Writer Leases & Epoch Fencing (Zombie-Writer Protection)
+- **Lease Object** (`agents/<aid>/lease.json`): `{agentId, ownerId, epoch, expiresAt}`.
+  - `AcquireAgentLease`: creates with `If-None-Match: *` (`epoch = 1`) or steals an expired lease (`cur.ExpiresAt <= now || cur.OwnerID == ownerID`) via `If-Match: <etag>`, incrementing `epoch` monotonically (`cur.Epoch + 1`). Live contention returns `ErrLeaseHeld`.
+  - Immediately after lease acquisition, `AcquireAgentLease` advances `head.FenceEpoch = lease.Epoch` on `agents/<aid>/head.json` via `PutIfMatch` (refusing if a higher epoch already won).
+- **Authoritative Manifest** (`agents/<aid>/head.json`): single-writer CAS commit point holding `fenceEpoch`, `entrySeq`, `eventSeq`, `segments[]`, `eventSegments[]`, `inlineEvents[]`, `activeRun`, `queuedRuns[]`, `inputRuns[]`, `steps[]`, `steers[]`, `runSummaries[]`, and `crashStrikes`.
+- **Fencing Invariant**: Every engine mutation (`BeginRunFenced`, `CreateRunStepFenced`, `UpdateRunStepFenced`, `CommitModelTurnFenced`, `CommitToolResultFenced`, `DrainSteersFenced`, `ParkRunForInputFenced`, `AppendEntryFenced`, `CommitRunTerminalFenced`) verifies `head.FenceEpoch == lease.Epoch` inside its `If-Match` CAS commit on `head.json`.
+  - If Worker A pauses after acquiring `epoch=1`, Worker B steals the lease at `epoch=2` and stamps `FenceEpoch=2`, and Zombie Worker A wakes up and writes any immutable segment (`seg_..._e1.json`), Worker A's `head.json` `PutIfMatch` fails with `ErrPreconditionFailed` -> re-read observes `FenceEpoch=2 != 1` -> returns `ErrLeaseLost`. Orphan segments are never linked into `head.Segments` and are ignored on recovery and reads.
 
-### 2.3 Durable Queue & Timers (Replaces `AlarmJobs`, `EVENTS_QUEUE`, `compat_timers`, Workflows)
-- Table `durable_jobs(id PK, kind, key, payload_json, state, run_at, attempts, max_attempts, locked_by, locked_until, created_at, updated_at)`.
-- **Postgres**: claimed via `UPDATE ... WHERE id = (SELECT id FROM durable_jobs ... FOR UPDATE SKIP LOCKED LIMIT N)`.
-- **SQLite**: claimed atomically inside `BEGIN IMMEDIATE`.
-- Handles delayed timers (`wf.sleep`), cron/interval schedules, async `agent_deletion` steps, webhook deliveries (with exponential backoff and dead-letter retention), and stalled-run watchdogs.
+### 2.3 Batched / Group-Committed Journal & Crash-Recovery Tail Discovery
+- **Immutable Turn/Entry Segments** (`agents/<aid>/journal/seg_<010d_first>_<010d_last>_e<epoch>.json`): appended immutably before updating `head.Segments` via `If-Match`. History pagination reads only overlapping segment ranges.
+- **Batched Durable Events**: `head.InlineEvents` buffers recent events inline inside the same `head.json` CAS commit as run lifecycle updates (`run_started`, `input_required`, `run_completed`, `run_failed`, `run_cancelled`). When `len(InlineEvents) >= JournalBatchEvents` (default `32`, configurable via `CAMELRUN_JOURNAL_BATCH_EVENTS`), it seals an immutable `agents/<aid>/events/seg_<first>_<last>_e<epoch>_<ts>.json` object and records it in `head.EventSegments`.
+- **Crash-Recovery Tail Discovery**:
+  - Queued and running runs maintain a small marker `queue/runnable/<013d_startedAt>_<aid>_<runId>.json` until the run reaches a terminal/parked state **and** any settlement outbox item is written.
+  - Any stateless worker can list `queue/runnable/` and inspect `head.json` + `lease.json`. If a run is `status == "running"` and `lease.json` is absent or expired (`ExpiresAt <= now`), the worker re-acquires the lease (`epoch++`), runs recovery (`3-strike` crash-loop breaker -> `unsafe` running tool steps fail closed -> `safe` running tool steps reset to `pending` -> `running` model steps marked `interrupted`), and finishes the run cleanly without duplicating completed tools or billing.
 
-### 2.4 Fresh Go Agent Loop (Replaces `@earendil-works/pi-durable`)
-No code from `pi/` or `pi-durable` is ported. Instead, `internal/engine` implements a clean explicit state machine over 6 tables (`runs`, `run_steps`, `agent_entries`, `agent_events`, `agent_inputs`, `agent_steers`):
-1. **Intent-before-exec**: Before calling a tool, `run_steps` transitions `pending -> running` (`attempts++`) in SQLite/Postgres.
-   - `replay_policy = "unsafe"` (side-effecting tools, default for webhooks/bash): if the worker is `SIGKILL`'d mid-tool, recovery sees `status = 'running'` and fails closed (`interrupted` synthetic tool result) instead of re-executing.
-   - `replay_policy = "safe"` (idempotent read tools): resets `running -> pending` and executes cleanly.
-2. **Turn boundary & steers**: Model call steps commit `AssistantEntry` + `usage` + `pending` child `tool_call` steps atomically (`CommitModelTurnFenced`). Queued steers in `agent_steers` drain strictly at the `postTools` boundary before the next model request.
-3. **Crash-loop breaker**: `agents.crash_strikes` counts consecutive recovery openings within a 15-minute window while a run is `running`; at 3 strikes it seals (`recovery_crash_loop`) and fails the run safely.
-4. **Context derivation**: `BuildContext` walks from the latest `compaction` or `reset` `head_seq`, orders tool results directly after their `assistant` calls, and synthesizes error results for any dangling call so providers never reject history after crashes or forks.
-5. **Atomic settlement**: `CommitRunTerminalFenced` writes terminal run state, `settlement_outbox` row (`ref_id = "run:" + runId`), durable terminal event, and releases `active_slots` in a **single** SQL transaction.
+### 2.4 Durable Timers, Wake Queue & Async Jobs
+- **Time-Bucketed Durable Timers**: `timers/<YYYYMMDDHHMM>/<013d_runAt>_<jobId>.json` + `timer_ids/<jobId>.json`.
+- `ClaimJobs` lists `timers/` lexicographically up to the current UTC minute bucket `nowBucket`, locking due jobs via `If-Match` (`state = "running"`, `lockedBy`, `lockedUntil`, `attempts++`), allowing any stateless pod to recover/retry stalled workflows, delayed `wf.sleep` timers, cron schedules, webhooks, and async agent deletions.
 
-### 2.5 Billing, Idempotent Settlement & Spend Limits
-- **Zero up-front reservations**: Matching `AGENTS.md`, `spendLimitUsd` is never reserved up front and never handed out as fractional budgets that starve parallel delegates. Admission checks positive platform funds (or starter/infra credit) and monthly cap; live spend is checked against actual accumulated `costUsd` before each model/tool turn, with runaway stopped at `2x`.
-- **Exactly-once settlement**: `settlement_outbox` delivers to `Store.SettleUsage`, which inserts `credit_ledger(tenant_id, ref_id UNIQUE)` with `ON CONFLICT DO NOTHING` and debits `tenants.balance_usd` + `usage_daily` + `usage_agent_daily` **only** when the ledger insert succeeds.
-
-### 2.6 Object Storage & Sandboxes
-- **ObjectStore (`internal/store/blob.go`)**: Minimal `Put`, `PutIfNotExists`, `PutIfMatch` (ETag CAS for OAuth single-use codes/tokens), `Get`, `GetRange`, `Head`, `Delete`. Implemented for in-memory (`MemObjectStore`), local filesystem (`FSObjectStore`), and pure-Go AWS SigV4 S3/R2/MinIO (`S3ObjectStore`).
-- **camelFS (M4)** & **Sandboxes (M2)**: Reuse existing Go packages in `v2/camelfsd` (`internal/store`, `internal/repo`, `internal/vm`, `internal/cfcontainer` promoted/shared) and implement `SandboxDriver` for Fly Sprites/Machines alongside a fast local/fake driver for tests.
+### 2.5 Billing Settlement, Ledger, Idempotency Keys, Slots & Rate Limits
+- **Authoritative Per-Tenant Ledger CAS** (`tenants/<tid>/ledger/head.json`): single-PUT CAS holding `balanceUsd`, `starterCreditUsd`, `infraCreditUsd`, `monthSpend`, `recentRefIds` (bounded sliding deduplication ring), and `recentEntries[]`, plus long-term per-ref markers `tenants/<tid>/ledger/refs/<sha256(refId)>.json` (`PutIfNotExists`).
+  - `AddCredits` and `SettleUsage` atomically check dedupe (`refs/<hash>` + `recentRefIds`) and update balance + monthly spend + ledger entry in ONE `If-Match` CAS on `ledger/head.json` — eliminating partial balance-vs-ledger crash windows.
+- **Settlement Outbox** (`outbox/settlements/<sha256(refId)>.json`): written **before** removing `queue/runnable/...` on terminal commit. Even if the pod is `SIGKILL`ed immediately after `CommitRunTerminalFenced` before inline `SettleUsage` runs, a restarted worker drains the outbox and debits `ledger/head.json` strictly once.
+- **Idempotency Keys**: `agents/<aid>/idempotency/<sha256(key)>.json` written with `If-None-Match: *` -> on `412`, fetches the winning `RunID` and returns it idempotently.
+- **Concurrency Slots & Rate Limits**: `tenants/<tid>/slots/<runId>.json` + `slots_by_run/<runId>.json` (expired TTLs lazily reaped on check) and CAS token bucket `tenants/<tid>/ratelimit/<bucket>.json`.
 
 ---
 
-## 3. Durable Object → Go Equivalent Mapping & Invariants
+## 3. Cloudflare R2 vs AWS S3 Tradeoffs & Honest S3 Awkwardness
 
-| Cloudflare DO / Primitive | Go Equivalent | Key Invariants Preserved |
+| Dimension | Cloudflare R2 | AWS S3 Standard (`us-east-1`) | Impact on Go Design |
+| --- | --- | --- | --- |
+| **Storage price** | `$0.015 / GB-mo` (moving to `$0.0185 / GB-mo` in 2027) | `$0.023 / GB-mo` (first 50 TB) | Negligible vs DO SQLite (`$0.20 / GB-mo`) — 8–13× cheaper at rest |
+| **Write / List price** | **`$4.50 / 1M`** Class A (`PUT`/`LIST`/`COPY`) | **`$5.00 / 1M`** (`PUT`/`COPY`/`POST`/`LIST`) | Dominates per-run cost on very short 1-turn runs; keep PUTs low via coalesced manifests & backoff polling |
+| **Read price** | **`$0.36 / 1M`** Class B (`GET`/`HEAD`) | **`$0.40 / 1M`** (`GET`/`HEAD`) | ~12× cheaper than PUTs; `GET` is cheap |
+| **Egress** | **`$0.00 / GB`** globally | `$0.00 / GB` inside same AWS region; `$0.09 / GB` internet | Run Go pods in `us-east-1` with S3 to keep egress `$0` |
+| **Conditional CAS** | Strong consistency; `If-None-Match` / `If-Match` at `$0` extra surcharge | Strong consistency; `If-None-Match` / `If-Match` at `$0` extra surcharge (`412` billed as PUT) | Identical protocol across R2, S3, MinIO |
+| **Per-key write rate** | **1 write/sec per exact same key limit** (`429` above) | **`3,500 PUT/s`** per prefix (no 1/sec single-key cap) | **Critical constraint on R2** (see hot-key mitigations below) |
+
+### Honest Assessment: Where S3 Is Awkward & How We Answer It
+1. **Hot single-key contention under R2's 1 write/sec limit**:
+   - *Where it hits*: `tenants/<tid>/ledger/head.json`, `tenants/<tid>/ratelimit/<bucket>.json`, and rapid `CreateRunStepFenced` + `CommitModelTurnFenced` updates to a single `agents/<aid>/head.json`.
+   - *Design answer*:
+     - (a) Immutable per-turn/per-epoch segment objects (`journal/seg_*_e<epoch>.json`, `events/seg_*`) never collide on key names.
+     - (b) Bounded retry with random jitter on HTTP `429` / `503` in `S3ObjectStore`.
+     - (c) **Batch/shard high-throughput keys** (in M3 if a tenant exceeds >1 settlement/sec or high RPM): shard `ledger/shards/<0..15>.json` (summed lazily or compacted periodically) and coalesce in-pod soft token-bucket refill syncing to S3 every `>= 2s`, while S3 remains exact for billing settlement.
+2. **Listing & Custom Ordering**:
+   - S3 only lists lexicographically by UTF-8 key (`ListObjectsV2`).
+   - *Answer*: Zero-padded timestamps (`%013d`) give chronological `queue/runnable/` and minute-bucketed `timers/<YYYYMMDDHHMM>/` ordering; per-tenant lightweight summary records (`agents_idx/<aid>.json`) support `ListAgents` filtering and custom sorts in-memory without scanning journal histories.
+3. **Secondary Indexes**:
+   - Lookups by alternate key (`agentKey`, `apiKeyHash`, `idempotencyKey`, `deletionKey`) use O(1) pointer objects (`agent_keys/<urlSafe>`, `keys/<sha256>`, `idempotency/<sha256>`), trading 1 small `PutIfNotExists` on create for 1 `GET` at runtime.
+
+---
+
+## 4. Cost-Per-Run Model (Measured Op Counts & Public List Prices)
+
+> Every derived dollar figure below is an **`ESTIMATE`** derived from published list prices (retrieved Dec 2026) and repo measurements in `~/camelrun-reports/go-rewrite/facts.md` (`do-cost-audit-2026-12-07.md`, `cheap-agents/report.md`). Excludes upstream LLM token fees (same on all stacks) and optional VM containers (`~$0.00104–$0.0053/run` when used, ~1.04% of prod runs).
+
+### Public List Prices & Sources
+- **Cloudflare Workers Paid** (`https://developers.cloudflare.com/workers/platform/pricing/`): `$5/mo` (incl. `10M` reqs), overage `$0.30/M` reqs, `$0.02/M` CPU ms.
+- **Cloudflare Durable Objects** (`https://developers.cloudflare.com/durable-objects/platform/pricing/`): `$0.15/M` reqs, `$12.50/M` GB-s (`128 MiB` DO = `0.125 GiB`), `$1.00/M` SQLite rows written, `$0.001/M` SQLite rows read, `$0.20/GB-mo` SQLite storage.
+- **Cloudflare R2** (`https://developers.cloudflare.com/r2/pricing/`, `https://developers.cloudflare.com/r2/platform/limits/`): `$4.50/M` Class A, `$0.36/M` Class B, `$0.015/GB-mo` storage, `$0` egress, `1 write/sec` per same object key.
+- **AWS S3 Standard `us-east-1`** (`https://aws.amazon.com/s3/pricing/`): `$5.00/M` PUT/LIST, `$0.40/M` GET/HEAD, `$0.023/GB-mo`, `$0` same-region EC2/ECS egress, `$0` conditional-write surcharge.
+- **Go Stateless Compute (Fly.io Machines)** (`https://fly.io/docs/about/pricing/`): `2 × shared-cpu-1x` (1 GB each, HA pair) = `~$13.40/mo` (`$6.70/mo` each); scales to `2 × performance-2x` (`~$132/mo`) at `10×`.
+
+### Per-Run Comparison (`ESTIMATE`)
+
+| Run Shape | Metric / Cost Component | (a) Today CF Workers + DO + `pi-durable` | (b) Go + Cloudflare R2 | (c) Go + AWS S3 (`us-east-1`) |
+| --- | --- | --- | --- | --- |
+| **Plain 1-turn run (0 tools, non-VM)** | **Ops per run** | `116` DO SQLite rows written (`101` AgentDO + `15` TenantDO), `~10` DO RPCs, `0.63–1.88 GB-s` DO RAM, `2` Worker reqs (`facts.md`) | **M1 uncoalesced:** `26` Class A + `18` Class B<br>**Coalesced target:** `~10` Class A + `~7` Class B | Same op count (`26 P / 18 G` uncoalesced; `~10 P / 7 G` coalesced) |
+| | **State/Ops cost / run (`ESTIMATE`)** | `116×$1/M + 10×$0.15/M + 1.25×$12.50/M` = **`$0.000133/run`** marginal (`$0.000190/run` w/ storage) | Uncoalesced: `(26×$4.50 + 18×$0.36)/1M` = **`$0.000124/run`**<br>Coalesced: **`$0.0000475/run`** | Uncoalesced: **`$0.000137/run`**<br>Coalesced: **`$0.0000528/run`** |
+| **5-tool / codemode run (non-VM)** | **Ops per run** | `1,151–1,153` DO SQLite rows written (`101 + 5×207 + 15`), `~25` DO RPCs, `~2.5 GB-s` (`facts.md`) | Uncoalesced: `~45` Class A + `~30` Class B<br>Coalesced: `~20` Class A + `~12` Class B | Same (`~45 P / 30 G` uncoalesced; `~20 P / 12 G` coalesced) |
+| | **State/Ops cost / run (`ESTIMATE`)** | `1,153×$1/M` + DO/Workers = **`~$0.0012–$0.0015/run`** | Uncoalesced: **`$0.000213/run`**<br>Coalesced: **`$0.000094/run`** | Uncoalesced: **`$0.000237/run`**<br>Coalesced: **`$0.000105/run`** |
+
+### Monthly Infra Total at Observed `1×` & `10×` Scale (`ESTIMATE`)
+Observed baseline (`facts.md`): `1×` = `~210,000 runs/mo` (`~6,600–7,000/day`), `60 GB` stored state. (Blended prod CF DO steady state on Dec 6 post-compaction: `$6.90/day ≈ $207/mo`, or **`$0.00099–$0.00105/run`** including SSE/ops-rollups/compaction/retries.)
+
+| Scale | Component | (a) CF Workers + DO (`facts.md`) | (b) Go + Cloudflare R2 | (c) Go + AWS S3 (`us-east-1`) |
+| --- | --- | --- | --- | --- |
+| **`1×` (`210k runs/mo`, `60 GB`)** | Per-run state ops (blend 80% plain / 20% multi-tool) | `~$195/mo` (incl. DO rows/duration + rollups; measured `$207/mo`) | `$30/mo` uncoalesced / **`$12/mo` coalesced** | `$33/mo` uncoalesced / **`$13/mo` coalesced** |
+| | Idle background polling (`LIST` on `queue/runnable` & `timers` @ 5s idle backoff) | Included in DO alarm / requests | `~1.55M` LISTs = **`$7.00/mo`** (or `$0` extra with NATS nudge) | `~1.55M` LISTs = **`$7.75/mo`** |
+| | Storage at rest (`60 GB`) | `$12.00/mo` (`$0.20/GB-mo`) | **`$0.90/mo`** (`$0.015/GB-mo`) | **`$1.38/mo`** (`$0.023/GB-mo`) |
+| | Compute (Workers vs 2× HA Go pods `shared-cpu-1x`) | `$5.00/mo` | `$13.40/mo` | `$13.40/mo` (or ECS/EC2 t4g) |
+| | **Monthly Total (`1×`, `ESTIMATE`)** | **`~$207 / mo`** (`$0.00099/run`) | **`$33.30–$51.30 / mo`** (`$0.00016–$0.00024/run`) | **`$35.53–$55.53 / mo`** (`$0.00017–$0.00026/run`) |
+| **`10×` (`2.1M runs/mo`, `200 GB`)** | **Monthly Total (`10×`, `ESTIMATE`)** | **`~$750–$1,100 / mo`** (DO row write linear growth) | **`~$170–$360 / mo`** (2× perf-2x `$66` or auto-scale pods + ops) | **`~$185–$400 / mo`** |
+
+**Takeaway:** Pure Go + S3/R2 removes the **85% `pi-durable` SQLite row-write amplification** (`$1/M` DO rows written) and drops per-run multi-tool state cost by **~6–12×**, reducing `1×` baseline state+control-plane cost from **`~$207/mo` to `~$33–$55/mo`** (`ESTIMATE`) with simpler operational footprint (1 binary + 1 S3 bucket, no DB servers or migrations).
+
+---
+
+## 5. Durable Object → S3 ObjectStore Mapping & Invariants
+
+| Cloudflare DO / Primitive | Go S3 CAS Equivalent | Key Invariants Preserved |
 | --- | --- | --- |
-| `TenantDO` (`tenant-do.ts`) | `internal/store` (`tenants`, `api_keys`, `provider_keys`, `credit_ledger`, `active_slots`, `rate_buckets`, `admission_queue`, `webhooks`, `definitions`, `skills`, `repos`, `repo_tokens`, `channels`, `compat_docs`) | Per-tenant isolation, `cr_live_`/`agt_tok_`/`cr_repo_` SHA-256 verification, AES-256-GCM vaulted secrets, idempotent `credit_ledger.ref_id`, FIFO `admission_queue`, token-bucket RPM, `If-None-Match: *` create-only CAS |
-| `AgentDO` (`agent-do.ts`) | `internal/engine` + `agent_leases`, `runs`, `run_steps`, `agent_entries`, `agent_events`, `agent_inputs`, `agent_steers`, `settlement_outbox`, `workflow_runs`, `step_cache`, `workflow_waits`, `parked_waits` | Single-writer `agent_leases` + `epoch` fencing, intent-before-exec `run_steps`, 3-strike crash-loop breaker, `EVENTS_RETAINED` replay ring + monotonic `event_seq`, `postTools` steer drain, unpinned parks (`input_required` releases slot & pauses `agentMs`) |
-| `VoiceCallDO` (`voice-call-do.ts`) | `voice_calls` + `voice_charges` + `durable_jobs` (M6) | Single-writer lease per call, persistent charge retry via `credit_ledger` idempotency keys, watchdog & ask-agent reconciliation |
-| `ChannelDO` (`channels/channel-do.ts`) | `channels` + `channel_inbox`/`channel_outbox` + `durable_jobs` (M6) | Per-target FIFO outbox, dedupe keys, disabled channel inbox drop & outbox hold |
-| `CamelfsLineageDO` (`camelfs/lineage-do.ts`) | `v2/camelfsd` `repo.Engine` + Postgres/SQLite + S3 `ObjectStore` (M4) | Content-addressed SHA-256 trees/commits/blobs, CAS refs + fencing `lease_epoch`, two-phase delta acks, fork handover durability |
-| `CamelfsContainerDO` (`camelfs/container-do.ts`) | `SandboxDriver` (Fly Sprites/Machines + `camelfs-cf-containerd` / local driver) (M2/M4) | Policy-isolated VMs (network/readonly/env/size), idempotent `exec_id` receipts, idle reaping while never reaping active `busy_until` commands |
-| `CamelfsObjectIndexDO` (`camelfs/object-index.ts`) | `camelfs_object_owners` + `camelfs_condemned` + `durable_jobs` GC sweep (M4) | Race-free `register` vs `sweep` (revives condemned objects atomically in SQL tx) |
-| `SignupGuardDO` (`signup-guard-do.ts`) | `auth_attempts`, `signup_invites`, `invite_claims`, `signup_reservations` | Atomic sliding-window rate limits, single-use invites, cross-provider identity conflict check |
-| `AgentCoreDO` (`compat/agentcore/store.ts`) | `agentcore_memories`, `agentcore_events`, `agentcore_records` (TSVECTOR/FTS5) | `client_token` idempotency, batched TTL expiry |
-| `DurableTaskDO` & CF Workflows (`AgentDeletionWorkflow`, `OpsRollupWorkflow`, `OpenAIAutomationWorkflow`, `AnthropicDeploymentWorkflow`, `AbuseStop/UnsuspendWorkflow`) | `durable_tasks` + `durable_task_steps` + `durable_jobs` | Step checkpointing (`in_flight` guard), retry backoff, generation fencing, async `DELETE /v2/agents/:id` settlement-flush-before-wipe |
-| `CodemodeSandbox` (`v2/codemode-sandbox`) | `internal/sandbox/codemode` (embedded JS runtime with deterministic virtual clock + `mulberry32` PRNG + journal replay) (M2) | Exact deterministic replay, strict `seq` delivery, `attempt_epoch` fencing, `parkWorkflowTx` barrier, `workflow_replay_divergence` guard |
-| `BrowserShimSessionDO` / `R2ShimDO` | `internal/browser` + `ObjectStore` | Session lease cap & cleanup, atomic object storage |
-| `EVENTS_QUEUE` & DLQ (`webhooks.ts`, `events-dlq.ts`) | `durable_jobs(kind='webhook_delivery')` + DLQ audit table | At-least-once delivery, 5-6 retries w/ exponential backoff & `Retry-After`, DLQ alert without infinite loop |
-| `MEDIA_BUCKET` & `CAMELFS_BUCKET` | `ObjectStore` (`MemObjectStore` / `FSObjectStore` / `S3ObjectStore`) | `PutIfMatch` ETag CAS (OAuth codes/tokens), `PutIfNotExists` content-addressed uploads, ranged reads |
-| `OPS_DB` (D1 RCU slots) | Postgres/SQLite ops rollup tables (`ops_rollup_slots`, `ops_tenant_snapshots`, `ops_usage_daily`) | Atomic slot publication without regressing newer slots |
+| `TenantDO` (`tenant-do.ts`) | `s3store` (`tenants/<tid>/profile.json`, `keys/`, `providers/`, `definitions/`, `environments/`, `ledger/head.json`, `slots/`, `ratelimit/`) | Per-tenant isolation, `cr_live_`/`agt_tok_`/`cr_repo_` SHA-256 verification, AES-256-GCM vaulted secrets, idempotent ledger `ref_id`, concurrency slots, token-bucket RPM, `If-None-Match: *` create-only CAS |
+| `AgentDO` (`agent-do.ts`) | `internal/engine` + `agents/<aid>/lease.json`, `head.json`, `journal/seg_*.json`, `events/seg_*.json`, `runs/<runId>.json`, `outbox/settlements/` | Single-writer `lease.json` + monotonic `fenceEpoch`, intent-before-exec `steps[]`, 3-strike crash-loop breaker, `eventSeq` replay + SSE/WS bridge, `postTools` steer drain, unpinned parks (`input_required` releases slot & queue marker) |
+| `VoiceCallDO` (`voice-call-do.ts`) | `voice/<callId>.json` CAS + `timers/` (M6) | Single-writer call lease, persistent charge retry via idempotent `ledger/refs/` keys |
+| `ChannelDO` (`channels/channel-do.ts`) | `channels/<id>/head.json` CAS + `inbox/` / `outbox/` (M6) | Per-target FIFO outbox, dedupe keys, disabled channel outbox hold |
+| `CamelfsLineageDO` (`camelfs/lineage-do.ts`) | `v2/camelfsd` `repo.Engine` + S3 `ObjectStore` CAS refs (M4) | Content-addressed SHA-256 trees/commits/blobs, CAS refs + fencing `leaseEpoch`, fork handover durability |
+| `CamelfsContainerDO` (`camelfs/container-do.ts`) | `SandboxDriver` (Fly Sprites/Machines + `camelfs-cf-containerd` / local driver) (M2/M4) | Policy-isolated VMs, idempotent `exec_id` receipts, idle reaping without reaping active commands |
+| `CamelfsObjectIndexDO` (`camelfs/object-index.ts`) | Sharded owner manifests + CAS condemned tombstones in S3 (M4) | Race-free register vs GC sweep |
+| `SignupGuardDO` (`signup-guard-do.ts`) | `signup/limits/<hash>.json`, `signup/invites/<codeSafe>.json` CAS (M6) | Sliding-window rate limits, `If-None-Match: *` single-use invite claim |
+| `AgentCoreDO` (`compat/agentcore/store.ts`) | `agentcore/<tid>/...` S3 objects + token dedupe (M5/M6) | `client_token` idempotency, TTL reaping |
+| `DurableTaskDO` & Workflows | `timers/<YYYYMMDDHHMM>/` + workflow `head.json` CAS (M2/M5) | Step checkpointing, `attempt_epoch` fencing, async `agent_deletion` settlement flush |
+| `CodemodeSandbox` (`v2/codemode-sandbox`) | `internal/sandbox/codemode` deterministic JS runtime (M2) | Virtual clock, `mulberry32` PRNG, strict `seq` delivery, `workflow_replay_divergence` guard |
+| `EVENTS_QUEUE` & DLQ | `outbox/webhooks/` + DLQ S3 prefix (M6) | At-least-once delivery w/ exponential backoff & `Retry-After` |
+| `MEDIA_BUCKET` & `CAMELFS_BUCKET` | `ObjectStore` (`MemObjectStore` / `FSObjectStore` / `S3ObjectStore`) | Direct pass-through S3/R2 CAS (`If-None-Match: *`, `If-Match`, ranged GET) |
 
 ---
 
-## 4. Go Package Layout (`go/`)
+## 6. Go Package Layout (`go/`)
 
 ```text
 go/
-├── go.mod                        # module github.com/qaml-ai/run/go
+├── go.mod                        # module github.com/qaml-ai/run/go (ONLY coder/websocket 3p dep)
 ├── docs/
-│   ├── PLAN.md                   # this architecture & milestone plan
+│   ├── PLAN.md                   # S3-only architecture, tradeoffs, Cost-Per-Run model, milestones
 │   └── PARITY.md                 # living parity & durability checklist
-├── migrations/
-│   ├── sqlite/0001_initial.sql   # SQLite WAL schema
-│   └── postgres/0001_initial.sql # PostgreSQL schema
 ├── cmd/
-│   └── camelrund/main.go         # HTTP API server + durable worker pool binary
+│   └── camelrund/main.go         # HTTP API server + stateless S3 worker binary
 └── internal/
-    ├── config/                   # Env configuration & defaults
+    ├── config/                   # S3/FS/Mem store config, journal batching, lease/worker env
     ├── apierr/                   # 1:1 API_ERROR_CODES registry & HTTP JSON writer
     ├── crypto/                   # IDs, SHA-256, cr_live_/agt_tok_/cr_repo_, AES-GCM vault, Anthropic IDs
     ├── auth/                     # Bearer/Admin/Query token parsing & scope enforcement
     ├── model/                    # Wire-compatible v2 structs, usage, secret redaction
-    ├── store/                    # Store & ObjectStore interfaces + mem/fs/S3 impls
-    │   ├── storetest/            # Shared SQLite + Postgres contract test suite
-    │   ├── sqlite/               # SQLite WAL implementation
-    │   └── postgres/             # PostgreSQL pgxpool + advisory lock + SKIP LOCKED impl
+    ├── store/                    # Store & ObjectStore interfaces + mem/flock-fs/SigV4-S3 impls
+    │   ├── s3store/              # Pure S3 CAS implementation (leases, batched journals, timers, ledger)
+    │   └── storetest/            # Shared Store contract suite
     ├── llm/                      # Pluggable LLM Client, OpenAI/OpenRouter SSE, FakeClient, catalog
     ├── events/                   # In-process pub/sub broker + SSEBridge (replay + Last-Event-ID + heartbeat)
-    ├── engine/                   # Fresh Go durable agent loop, journal, tools, background worker, SIGKILL tests
-    ├── api/                      # net/http v2 REST & WebSocket handlers
+    ├── engine/                   # Durable Go agent loop, journal/compaction, tools, worker, SIGKILL tests
+    ├── api/                      # net/http v2 REST & WebSocket handlers + E2E tests
     ├── sandbox/                  # [M2] Fly Sprites/Machines SandboxDriver + deterministic JS codemode/workflows
-    ├── billing/                  # [M3] OpenRouter at-cost & generation polling, Stripe, rate/abuse controls
+    ├── billing/                  # [M3] OpenRouter at-cost & generation polling, Stripe, sharded/abuse controls
     ├── camelfs/                  # [M4] Reused v2/camelfsd engine, blobs, lineage, swarms
     ├── compat/                   # [M5] CMA (/anthropic/v1), OpenAI Agents (/openai/v1), AgentCore
     └── mcp/                      # [M6] Hosted MCP (/mcp, /v2/mcp, /v2/agents/:id/mcp), OAuth 2.1, Ops API
@@ -110,12 +169,12 @@ go/
 
 ---
 
-## 5. Milestones
+## 7. Milestones
 
-- **M1 (Current)**: Skeleton, config, `apierr`, `crypto`, `auth`, dual `store` (SQLite + Postgres + `ObjectStore`), migrations, `llm` (OpenAI/OpenRouter + fake), `events` (SSE bridge), durable `engine` (lease fencing, intent-before-exec, crash recovery, settlement outbox), core `/v2` REST + WS API, `camelrund`, `SIGKILL` subprocess durability tests, draft PR.
-- **M2**: Builtin tools (`files`, `bash`, `web_search`, `web_fetch`, `human`, `delegate`, `skills`, `history`, `tool_search`), Fly Sprites/Machines + fake `SandboxDriver`, deterministic JS codemode/workflow runtime (journaled clock/random, `wf.*`, `step_cache`, `attempt_epoch`, `parkWorkflowTx`), durable `wf.sleep` timers, async 202 webhook tools, WS local tools, MCP Tasks (`2026-07-28`), auto-park/resume + durability tests.
-- **M3**: Full billing parity: OpenRouter live price table + `/api/v1/generation` pending-cost resolver, starter/infra credits, internal/reserve billing, monthly caps (`PATCH /v2/billing`), Stripe Checkout + webhooks + auto-top-up, RPM & concurrency quotas, `spendLimitUsd` parallel-delegate tests, kill-restart settlement tests.
-- **M4**: Reuse `v2/camelfsd` in `go/` for `/v2/repos/*` (blobs, diff, fork, shallow fork, restore, repo tokens), GitHub repo cloning/egress gateway, object GC, and `/v2/swarms/*` + swarm repos.
+- **M1 (Done)**: Skeleton, config, `apierr`, `crypto`, `auth`, `ObjectStore` (Mem + cross-process `flock` FS + pure-Go SigV4 S3 with `ListObjectsV2` & `429` retry), pure-S3 `s3store` (zero SQL/Postgres/SQLite, lease epoch fencing, batched journals & events, minute-bucketed timers, CAS billing ledger & outbox), `llm`, `events` (SSE bridge), durable `engine`, core `/v2` REST + WS API, `camelrund`, `SIGKILL` subprocess & HTTP-S3 durability + zombie-writer tests, Cost-Per-Run model, draft PR.
+- **M2**: Builtin tools (`files`, `bash`, `web_search`, `web_fetch`, `human`, `delegate`, `skills`, `history`, `tool_search`), Fly Sprites/Machines + fake `SandboxDriver`, deterministic JS codemode/workflow runtime (journaled clock/random, `wf.*`, `step_cache`, `attempt_epoch`, `parkWorkflowTx`), durable `wf.sleep` timers on `timers/`, async 202 webhook tools, WS local tools, MCP Tasks (`2026-07-28`), auto-park/resume + durability tests.
+- **M3**: Full billing parity: OpenRouter live price table + `/api/v1/generation` pending-cost resolver, starter/infra credits, internal/reserve billing, sharded tenant ledger/RPM under high write fan-out (`>1/s` R2 safety), monthly caps (`PATCH /v2/billing`), Stripe Checkout + webhooks + auto-top-up, FIFO admission queue, `spendLimitUsd` parallel-delegate tests, kill-restart settlement tests.
+- **M4**: Reuse `v2/camelfsd` in `go/` for `/v2/repos/*` (blobs, diff, fork, shallow fork, restore, repo tokens), GitHub repo cloning/egress gateway, S3 object GC, and `/v2/swarms/*` + swarm repos.
 - **M5**: Thin compatibility adapters: CMA (`/anthropic/v1/*` — 77 routes + SSE), OpenAI Agents (`/openai/v1/*` — 79 routes + SSE), `terraform-provider-camelrun` verification, AgentCore/LangGraph importer.
-- **M6**: Hosted MCP server (`/mcp`, `/v2/mcp`, `/v2/agents/:id/mcp`) with full 84-tool parity, OAuth 2.1 AS (DCR, PKCE, rotating refresh tokens), channels, webhooks, teams, evals, memory/history stores, media, voice calls, console/ops endpoints.
+- **M6**: Hosted MCP server (`/mcp`, `/v2/mcp`, `/v2/agents/:id/mcp`) with full parity, OAuth 2.1 AS (R2/S3 ETag CAS), channels, webhooks, teams, evals, memory/history stores, media, voice calls, console/ops endpoints.
 - **M7**: Run full `conformance/` suite (Anthropic SDK, OpenAI SDK, Anthropic TF provider) + `terraform-provider-camelrun` acceptance tests against `camelrund`; fix every gap; hardening.
