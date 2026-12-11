@@ -1,3 +1,4 @@
+import { mapWithConcurrency } from "./lib/reliable.ts";
 import type { Env } from "./types.ts";
 
 export const SELF_SERVE_INFRA_CREDIT_USD = 5;
@@ -141,34 +142,27 @@ export async function loadAllSignupSources(env: Env): Promise<Map<string, Stored
       cursor = listed.truncated ? listed.cursor : undefined;
     } while (cursor);
 
-    const concurrency = 20;
-    let idx = 0;
-    await Promise.all(
-      Array.from({ length: Math.min(concurrency, keys.length) }, async () => {
-        while (idx < keys.length) {
-          const key = keys[idx++]!;
-          try {
-            const obj = await env.MEDIA_BUCKET!.get(key);
-            if (!obj) continue;
-            const parsed = (await obj.json()) as Partial<StoredSignupSource> | null;
-            const tenantId = typeof parsed?.tenantId === "string" && parsed.tenantId.trim()
-              ? parsed.tenantId.trim()
-              : key.slice(SIGNUP_SOURCE_PREFIX.length, -".json".length);
-            const normalized = normalizeSignupSource(parsed?.source);
-            if (!tenantId || !normalized) continue;
-            out.set(tenantId, {
-              tenantId,
-              source: normalized,
-              recordedAt: typeof parsed?.recordedAt === "number" && Number.isFinite(parsed.recordedAt)
-                ? parsed.recordedAt
-                : Date.now(),
-            });
-          } catch {
-            // Skip unreadable object
-          }
-        }
-      }),
-    );
+    await mapWithConcurrency(keys, 20, async (key) => {
+      try {
+        const obj = await env.MEDIA_BUCKET!.get(key);
+        if (!obj) return;
+        const parsed = (await obj.json()) as Partial<StoredSignupSource> | null;
+        const tenantId = typeof parsed?.tenantId === "string" && parsed.tenantId.trim()
+          ? parsed.tenantId.trim()
+          : key.slice(SIGNUP_SOURCE_PREFIX.length, -".json".length);
+        const normalized = normalizeSignupSource(parsed?.source);
+        if (!tenantId || !normalized) return;
+        out.set(tenantId, {
+          tenantId,
+          source: normalized,
+          recordedAt: typeof parsed?.recordedAt === "number" && Number.isFinite(parsed.recordedAt)
+            ? parsed.recordedAt
+            : Date.now(),
+        });
+      } catch {
+        // Skip unreadable object
+      }
+    });
   } catch {
     // Non-fatal; return whatever was loaded
   }

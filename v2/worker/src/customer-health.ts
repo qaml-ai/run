@@ -11,26 +11,25 @@
  * Runs counted are agent runs. Stateless `/v2/runs` calls and decisions have no agent and show in usage only.
  */
 import type { Hono } from "hono";
-import type {
-  AdminAttentionReason,
-  AdminCustomerHealth,
-  AdminCustomerHealthReport,
+import {
+  DAY_MS,
+  type AdminAttentionReason,
+  type AdminCustomerHealth,
+  type AdminCustomerHealthReport,
 } from "../../../shared/ops-types.ts";
 import { getAgentStub, type OpsHealthRun } from "./agent/shared.ts";
-import { ANALYTICS_DATASET, DEFAULT_ACCOUNT_ID, OPS_ALERT_NOT_CONFIGURED, opsAlertDestination, sendOpsAlert } from "./canary.ts";
+import { ANALYTICS_DATASET, OPS_ALERT_NOT_CONFIGURED, opsAlertDestination, queryAnalyticsEngineSql, sendOpsAlert } from "./canary.ts";
 import { isConfiguredFirstPartyTenant } from "./funding-guard.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
 import { getStaffDomains, isStaffAccount } from "./ops-metadata.ts";
+import { intParam, OPS_ID_RE } from "./ops-transcripts.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
-import type { OpsRegisteredTenant } from "./tenant/shared.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, type OpsRegisteredTenant } from "./tenant/shared.ts";
 import { ApiError, type Env } from "./types.ts";
 import { loadRollupCustomerHealth, opsReportSource } from "./ops-rollup.ts";
 import { readSilentFailureRate } from "./run-followup-ops.ts";
 
-const DAY_MS = 86_400_000;
-const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
-const ID = /^[A-Za-z0-9_.:@-]{1,200}$/;
 
 /** Runs window for one account; signup window for the new-customers list. */
 export const HEALTH_DAYS_DEFAULT = 30;
@@ -337,7 +336,7 @@ type BootRow = { tenant?: unknown; boots?: unknown; reused?: unknown; p50?: unkn
 
 /** One query for every account's `vm_boot` points in the window. Ids are validated before they reach the SQL. */
 export function bootTimesSql(tenantIds: string[], days: number): string {
-  const ids = tenantIds.filter((id) => ID.test(id)).map((id) => `'${id}'`).join(", ");
+  const ids = tenantIds.filter((id) => OPS_ID_RE.test(id)).map((id) => `'${id}'`).join(", ");
   return `SELECT index1 AS tenant,
        SUM(_sample_interval) AS boots,
        SUM(IF(blob5 = 'reused', _sample_interval, 0)) AS reused,
@@ -367,23 +366,16 @@ export type BootTimes =
 
 /** Boot counts and p50/p95 per account; unavailable (with why) without `CF_ANALYTICS_API_TOKEN` or on a failed query. */
 export async function readBootTimes(env: Env, tenantIds: string[], days: number, fetchImpl: typeof fetch = fetch): Promise<BootTimes> {
-  const token = env.CF_ANALYTICS_API_TOKEN?.trim();
-  if (!token) return { available: false, reason: "CF_ANALYTICS_API_TOKEN is not set" };
+  if (!env.CF_ANALYTICS_API_TOKEN?.trim()) return { available: false, reason: "CF_ANALYTICS_API_TOKEN is not set" };
   if (!tenantIds.length) return { available: true, byTenant: new Map() };
-  const account = env.CF_ANALYTICS_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID;
-  try {
-    const res = await fetchImpl(`https://api.cloudflare.com/client/v4/accounts/${account}/analytics_engine/sql`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}` },
-      body: bootTimesSql(tenantIds, days),
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!res.ok) return { available: false, reason: `Analytics Engine answered HTTP ${res.status}` };
-    const rows = ((await res.json()) as { data?: BootRow[] }).data ?? [];
-    return { available: true, byTenant: parseBootRows(rows) };
-  } catch {
-    return { available: false, reason: "Analytics Engine query failed" };
+  const res = await queryAnalyticsEngineSql<BootRow>(env, bootTimesSql(tenantIds, days), fetchImpl);
+  if (!res.ok) {
+    return {
+      available: false,
+      reason: res.reason === "http" ? `Analytics Engine answered HTTP ${res.status}` : "Analytics Engine query failed",
+    };
   }
+  return { available: true, byTenant: parseBootRows(res.rows) };
 }
 
 // ---- Collection ----
@@ -504,16 +496,18 @@ export async function buildNewCustomers(
   excluded.over_limit = Math.max(0, candidates.length - limit);
   const chosen = candidates.slice(0, limit);
   const share = Math.max(LIST_AGENT_FLOOR, Math.min(LIST_AGENT_LIMIT, Math.floor(LIST_AGENT_BUDGET / Math.max(1, chosen.length))));
-  const collected = await mapWithConcurrency(chosen, 4, async (reg) => {
-    try {
-      return { reg, result: await collectAccountRuns(env, reg.tenantId, since, share) };
-    } catch {
-      return { reg, result: null };
-    }
-  });
-  const boot = opts.withBootTimes === false
-    ? { available: false as const, reason: "not requested" }
-    : await readBootTimes(env, chosen.map((r) => r.tenantId), days);
+  const [collected, boot] = await Promise.all([
+    mapWithConcurrency(chosen, 4, async (reg) => {
+      try {
+        return { reg, result: await collectAccountRuns(env, reg.tenantId, since, share) };
+      } catch {
+        return { reg, result: null };
+      }
+    }),
+    opts.withBootTimes === false
+      ? Promise.resolve({ available: false as const, reason: "not requested" })
+      : readBootTimes(env, chosen.map((r) => r.tenantId), days),
+  ]);
   const accounts: AdminCustomerHealth[] = [];
   for (const { reg, result } of collected) {
     if (!result) { excluded.unreadable++; continue; }
@@ -589,15 +583,6 @@ export async function runCustomerAttentionMonitor(
 
 // ---- Route ----
 
-function intParam(raw: string | undefined, name: string, fallback: number, min: number, max: number): number {
-  if (raw === undefined || raw === "") return fallback;
-  const value = Number(raw);
-  if (!Number.isSafeInteger(value) || value < min || value > max) {
-    throw new ApiError(400, "invalid_request", `\`${name}\` must be an integer from ${min} to ${max}`);
-  }
-  return value;
-}
-
 export function registerCustomerHealthRoutes(app: Hono<{ Bindings: Env }>): void {
   /**
    * With `tenantId`: that account's figures over the last `days` days (default 30). Without: accounts that signed up
@@ -607,7 +592,7 @@ export function registerCustomerHealthRoutes(app: Hono<{ Bindings: Env }>): void
     const rawTenant = c.req.query("tenantId");
     if (rawTenant !== undefined && rawTenant !== "") {
       const tenantId = rawTenant.trim();
-      if (!ID.test(tenantId)) throw new ApiError(400, "invalid_request", "`tenantId` must be an id");
+      if (!OPS_ID_RE.test(tenantId)) throw new ApiError(400, "invalid_request", "`tenantId` must be an id");
       const days = intParam(c.req.query("days"), "days", HEALTH_DAYS_DEFAULT, 1, HEALTH_DAYS_MAX);
       const report = await buildAccountHealth(c.env, tenantId, days);
       if (!report) throw new ApiError(404, "account_not_found", "Account not found");
