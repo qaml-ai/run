@@ -28,11 +28,12 @@ export class OpsAggregatesTestTenant extends TenantDO {
     await this.getOpsSnapshot(30);
   }
 
-  async schemaWakeWrites() {
+  async schemaWakeWrites(snapshot: boolean) {
     const changes = () => this.ctx.storage.sql.exec<{ n: number }>("SELECT total_changes() AS n").one().n;
     const before = changes();
     (this as unknown as { schemaReady: boolean }).schemaReady = false;
-    await this.getUsageDays(1);
+    if (snapshot) await this.getOpsSnapshot(400);
+    else await this.getUsageDays(1);
     return changes() - before;
   }
 
@@ -51,11 +52,15 @@ export class OpsAggregatesTestTenant extends TenantDO {
     );
   }
 
-  /**
-   * Simulates a tenant that existed before the aggregate trigger: drops the aggregates, inserts
-   * rows straight into credit_ledger, and lets the next call re-run the schema step, which records
-   * the backfill cutoff at the current max rowid.
-   */
+  async inflateAggregates() {
+    this.ctx.storage.sql.exec(`
+      DELETE FROM ops_aggregate_state;
+      UPDATE ledger_totals SET total_usd = total_usd * 2, row_count = row_count * 2;
+      UPDATE agent_usage_daily SET responses = responses * 2;
+    `);
+  }
+
+  // Simulate a tenant that existed before the aggregate trigger.
   async injectLegacy(rows: LegacyRow[]) {
     const sql = this.ctx.storage.sql;
     // Even INSERT OR IGNORE fires a BEFORE INSERT trigger. A second schema pass must skip the marker entirely.
@@ -94,7 +99,7 @@ export class OpsAggregatesTestTenant extends TenantDO {
           "SELECT day, note, responses FROM agent_usage_daily ORDER BY day, note",
         )
         .toArray(),
-      pendingBackfill: sql.exec("SELECT 1 FROM ops_aggregate_state WHERE k = 'backfill_cutoff_rowid'").toArray().length > 0,
+      pendingBackfill: sql.exec("SELECT 1 FROM ops_aggregate_state WHERE k = 'rebuild_v1'").toArray().length === 0,
     };
   }
 }
@@ -149,7 +154,11 @@ export default {
         case "usage":
           return Response.json(await tenant.usageState());
         case "schema-wake":
-          return Response.json(await tenant.schemaWakeWrites());
+        case "ops-wake":
+          return Response.json(await tenant.schemaWakeWrites(mode === "ops-wake"));
+        case "inflate":
+          await tenant.inflateAggregates();
+          return Response.json(null);
         case "prune-retention":
           await tenant.pruneRetentionBoundary();
           return Response.json(null);
