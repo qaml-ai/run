@@ -11,17 +11,17 @@
  *   over `workflow_events`, `notify.webhook` on completed / failed / cancelled / idle, and the durable wake turn across
  *   a DO restart.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import type { CodemodeRemote } from "@earendil-works/pi-codemode/portable";
 import { CamelRun } from "../sdk/src/index.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { startAgentWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 import { executeAgentWorkflow, type WorkflowHostCallbacks, type WorkflowRecord } from "../worker/src/workflows.ts";
 import { workflowEntryView } from "../worker/src/lib/workflow-host.ts";
 import { lintWorkflowCode, wfMethodFixHint } from "../worker/src/lib/workflow-validate.ts";
@@ -270,7 +270,7 @@ const PAT = `github_pat_${crypto.randomUUID().replaceAll("-", "")}`;
 type Received = { path: string; headers: IncomingHttpHeaders; body: string };
 
 describe("/v2/workflows (workerd)", { timeout: 240_000 }, () => {
-  let worker: Awaited<ReturnType<typeof startTestWorker>> | undefined;
+  let worker: Awaited<ReturnType<typeof startAgentWorker>> | undefined;
   let base = "";
   let key = "";
   let tempDir = "";
@@ -325,33 +325,12 @@ describe("/v2/workflows (workerd)", { timeout: 240_000 }, () => {
     hookBase = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
 
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-workflows-entry-"));
-    const configPath = join(tempDir, "wrangler.json");
-    writeFileSync(configPath, JSON.stringify({
+    worker = await startAgentWorker(tempDir, {
       name: "camelrun-workflows-entry-test",
-      main: fileURLToPath(new URL("./fixtures/workflows-entry-worker.ts", import.meta.url)),
-      compatibility_date: "2026-11-05",
-      compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+      main: "./fixtures/workflows-entry-worker.ts",
       vars: { DURABLE_TASK_ENGINE: "cloudflare_workflows", ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", DEFAULT_MODEL: "mock/default", ALLOW_MOCK_MODEL: "true" },
-      r2_buckets: [
-        { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
-        { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
-      ],
-      durable_objects: {
-        bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
-          { name: "AGENT_DO", class_name: "AgentDO" },
-          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-        ],
-      },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-        { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
-        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-      ],
-    }));
-    worker = await startTestWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" } });
+      ...agentBindings({ lineage: true, buckets: true, codemode: true }),
+    });
     base = (await worker.url).origin;
     await waitForWorkerHealth(base);
     key = (await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "workflows-entry", initialCreditsUsd: 10 })).apiKey;

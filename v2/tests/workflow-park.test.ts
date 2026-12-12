@@ -3,18 +3,12 @@
  * B-H2 park/resolve races, active_elapsed_ms clock, prelude/auth checks on wake, idle VM teardown,
  * interactive waits (`ask_human`, approvals, signed-MCP elicitation), `/inputs` & `/inputs/:id` fallback.
  */
+import { workerHooks } from "./helpers/worker-hooks.ts";
 import assert from "node:assert/strict";
 import { createHash, createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { registerHooks } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, it, test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { AlarmJobs } from "../worker/src/lib/alarm-jobs.ts";
 import {
   isClassAParkedCall,
   normalizeHumanWaitTtlMs,
@@ -34,25 +28,11 @@ import {
   wrapWorkflowStepValue,
   type WorkflowHostCallbacks,
 } from "../worker/src/workflows.ts";
-import type { Agent } from "../worker/src/agent/context.ts";
 import type { LiveWorkflowAttempt } from "../worker/src/agent/workflow-waits.ts";
-import type { AgentConfig } from "../worker/src/types.ts";
-import { nodeSqlStorage } from "./helpers/node-sql.ts";
 
-const cfHooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    if (specifier === "cloudflare:workers") {
-      return {
-        shortCircuit: true,
-        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
-      };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+import { workflowPoll, workflowConfig, startWorkflowWorker, workflowUnitAgent } from "./helpers/workflow-fixture.ts";
+
+const cfHooks = workerHooks();
 
 const {
   createBoundedStepCache,
@@ -72,111 +52,9 @@ const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
 const TOOL_IDENTITY_ISSUER = "http://127.0.0.1:9/v2";
 const toolIdentityKey = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
 
-async function until<T>(
-  read: () => Promise<T>,
-  ok: (value: T) => boolean,
-  label: string,
-  timeoutMs = 20_000,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  let last: T | undefined;
-  while (Date.now() < deadline) {
-    last = await read();
-    if (ok(last)) return last;
-    await new Promise((r) => setTimeout(r, 80));
-  }
-  throw new Error(`Timed out waiting for ${label}; last=${JSON.stringify(last)}`);
-}
+const until = workflowPoll(20_000, 80);
 
-function setupUnitAgent(): { sql: SqlStorage; agent: Agent } {
-  const sql = nodeSqlStorage();
-  sql.exec(`
-    CREATE TABLE workflow_runs (
-      id TEXT PRIMARY KEY,
-      scope TEXT NOT NULL,
-      status TEXT NOT NULL,
-      record_json TEXT NOT NULL,
-      started_at INTEGER NOT NULL,
-      ended_at INTEGER,
-      code TEXT,
-      resume_count INTEGER NOT NULL DEFAULT 0,
-      resumed_at INTEGER,
-      state_json TEXT,
-      code_hash TEXT,
-      park_count INTEGER NOT NULL DEFAULT 0,
-      attempt_epoch INTEGER NOT NULL DEFAULT 1,
-      active_elapsed_ms INTEGER NOT NULL DEFAULT 0,
-      prelude_hash TEXT,
-      started_at_virtual INTEGER,
-      seed INTEGER,
-      sandbox_fingerprint TEXT
-    );
-    CREATE TABLE step_cache (
-      scope TEXT NOT NULL,
-      step_key TEXT NOT NULL,
-      result_json TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      call_id INTEGER,
-      delivery_seq INTEGER,
-      delivered_at INTEGER,
-      PRIMARY KEY (scope, step_key)
-    );
-    CREATE TABLE workflow_waits (
-      wait_id TEXT PRIMARY KEY,
-      workflow_id TEXT NOT NULL,
-      scope TEXT NOT NULL,
-      step_key TEXT NOT NULL,
-      call_id INTEGER,
-      kind TEXT NOT NULL,
-      tool_name TEXT,
-      status TEXT NOT NULL,
-      is_slow INTEGER NOT NULL DEFAULT 0,
-      actor TEXT,
-      key_id TEXT,
-      prompt_json TEXT,
-      meta_json TEXT,
-      answer_json TEXT,
-      created_at INTEGER NOT NULL,
-      slow_at INTEGER,
-      next_poll_at INTEGER,
-      expires_at INTEGER NOT NULL,
-      resolved_at INTEGER
-    );
-    CREATE TABLE app_webhook_deliveries (
-      id TEXT PRIMARY KEY,
-      message_json TEXT NOT NULL,
-      next_attempt_at INTEGER NOT NULL,
-      attempts INTEGER NOT NULL DEFAULT 0,
-      last_error TEXT,
-      required INTEGER NOT NULL DEFAULT 0
-    );
-  `);
-  const storage = {
-    sql,
-    transactionSync: <T>(fn: () => T): T => fn(),
-  } as unknown as DurableObjectStorage;
-  const alarmJobs = new AlarmJobs(storage);
-  const agent = {
-    ctx: {
-      storage,
-      waitUntil: () => {},
-    },
-    alarmJobs,
-    activeWorkflows: new Set<string>(),
-    workflowWaiters: new Map(),
-    destroying: false,
-    sqlReady: true,
-    ensureSql: () => {},
-    readConfigOrNull: () =>
-      ({
-        id: "ag_unit",
-        key: "unit-agent",
-        tenantId: "ten_unit",
-        model: "mock/default",
-      }) as AgentConfig,
-  } as unknown as Agent;
-  return { sql, agent };
-}
+const setupUnitAgent = () => workflowUnitAgent({ id: "ag_unit", key: "unit-agent", tenantId: "ten_unit" });
 
 // ---------------------------------------------------------------------------
 // 1. Unit tests
@@ -554,8 +432,7 @@ describe("codemode-park-policy & park primitives (unit)", () => {
 // ---------------------------------------------------------------------------
 
 test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 180_000 }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "camelrun-wf-park-"));
-  const config = join(dir, "wrangler.json");
+  const { dir, config } = workflowConfig("camelrun-wf-park-");
 
   const toolCounts = new Map<string, number>();
   const mcpCalls: Array<{ tool: string; inputResponses?: unknown; requestState?: unknown; authHeader?: string }> = [];
@@ -750,78 +627,20 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
   assert.ok(addr && typeof addr === "object");
   const serverUrl = `http://127.0.0.1:${addr.port}`;
 
-  t.after(() => {
-    server.closeAllConnections();
-    server.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  writeFileSync(
-    config,
-    JSON.stringify({
-      name: "camelrun-wf-park-test",
-      main: fileURLToPath(new URL("./fixtures/workflow-resume-worker.ts", import.meta.url)),
-      compatibility_date: "2026-11-05",
-      compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-      vars: {
-        ADMIN_SECRET,
-        VAULT_SECRET,
-        TOOL_IDENTITY_ISSUER,
-        TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
-        DEFAULT_MODEL: "mock/default",
-        ALLOW_MOCK_MODEL: "true",
-        ALLOW_PRIVATE_TOOL_URLS: "true",
-      },
-      durable_objects: {
-        bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
-          { name: "AGENT_DO", class_name: "AgentDO" },
-          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-        ],
-      },
-      r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" }],
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
-        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-      ],
-    }),
-  );
-
-  const worker = await unstable_startWorker({
-    config,
-    dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false },
-  });
-  t.after(() => worker.dispose());
-  const baseUrl = (await worker.url).origin;
-
-  const { tenantId, apiKey } = await CamelRun.createTenant({
-    baseUrl,
-    adminKey: ADMIN_SECRET,
-    name: "Workflow Park Test",
+  const { apiKey, baseUrl, tenantId, upsertAgent, waitParked, waitTerminal, api } = await startWorkflowWorker(t, server, {
+    dir, config, until,
+    name: "camelrun-wf-park-test",
+    tenant: "Workflow Park Test",
     initialCreditsUsd: 5,
+
+    vars: {
+      ADMIN_SECRET, VAULT_SECRET, TOOL_IDENTITY_ISSUER,
+      TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
+
+    },
   });
   const camel = new CamelRun({ baseUrl, apiKey });
   t.after(() => camel.close());
-
-  const api = async <T = any>(method: string, path: string, body?: unknown, token = apiKey) => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method,
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    const text = await res.text();
-    let json: T = undefined as T;
-    try {
-      json = text ? (JSON.parse(text) as T) : (undefined as T);
-    } catch {
-      // ignore non-json
-    }
-    return { status: res.status, text, json };
-  };
 
   const peek = async (agentId: string) =>
     (await (await fetch(`${baseUrl}/test-wf/${agentId}/peek`)).json()) as {
@@ -839,26 +658,6 @@ test("workflow Class A parking & interactive waits (workerd E2E)", { timeout: 18
       runs: Array<{ id: string; idempotency_key: string | null; status: string }>;
       jobs: string[];
     };
-
-  const upsertAgent = async (key: string, spec: Record<string, unknown> = {}) => {
-    const res = await api("PUT", `/v2/agents/${key}`, { model: "mock/default", ...spec });
-    assert.ok(res.status === 200 || res.status === 201, res.text);
-    return res.json as { id: string; key: string; agentToken?: string };
-  };
-
-  const waitParked = (key: string, workflowId: string) =>
-    until(
-      async () => (await api("GET", `/v2/agents/${key}/workflows/${workflowId}`)).json,
-      (rec) => rec?.status === "parked",
-      `${key}:${workflowId} parked`,
-    );
-
-  const waitTerminal = (key: string, workflowId: string) =>
-    until(
-      async () => (await api("GET", `/v2/agents/${key}/workflows/${workflowId}`)).json,
-      (rec) => rec?.status === "completed" || rec?.status === "failed" || rec?.status === "stopped",
-      `${key}:${workflowId} terminal`,
-    );
 
   await t.test("1. ask_human parks, exposes GET /inputs workflowWaits[], replays earlier step via step_cache, answers via /inputs/:id fallback", async () => {
     await upsertAgent("wf-ask-1", {

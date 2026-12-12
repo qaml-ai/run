@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { workerHooks } from "./helpers/worker-hooks.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -49,20 +49,7 @@ import { nodeSqlStorage } from "./helpers/node-sql.ts";
 import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    if (specifier === "cloudflare:workers") {
-      return {
-        shortCircuit: true,
-        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
-      };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+const hooks = workerHooks();
 const { registeredAppRoutes } = await import("../worker/src/index.ts");
 hooks.deregister();
 

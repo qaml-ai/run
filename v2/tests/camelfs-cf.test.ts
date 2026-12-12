@@ -1,19 +1,17 @@
+import { buildLocalContainers, startContainerWorker } from "./helpers/container-worker.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { getObject, objectKey, unpackLegacyS3Object } from "../worker/src/camelfs/objects.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { waitForWorkerHealth } from "./helpers/test-worker.ts";
 
-const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-cf-camelfs-admin";
 const VAULT_SECRET = "test-cf-camelfs-vault-secret-32b!!";
 const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
@@ -39,77 +37,27 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     chmodSync(tempDir, 0o711); // A root-run daemon starts tenant shells as UID 1000.
 
     // 1. Build and start the Cloudflare Container FUSE daemon locally
-    const binPath = join(tempDir, "camelfs-cf-containerd");
-    execFileSync("go", ["build", "-o", binPath, "./cmd/camelfs-cf-containerd"], {
-      cwd: join(ROOT, "camelfsd"),
-      stdio: "pipe",
-    });
-
-    containers = await startLocalCamelfsHarness({
-      binaryPath: binPath,
-      dataDir: tempDir,
-      controlToken: DAEMON_TOKEN,
-      readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
-    });
+    containers = await buildLocalContainers(tempDir, DAEMON_TOKEN, () => workerUrl);
     containerUrl = containers.controlUrl;
 
     // 2. Start real Cloudflare workerd with CAMELFS_BACKEND=cloudflare (NO external camelfsd!)
-    const baseConfig = JSON.parse(
-      readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""),
-    );
-    const testConfigPath = join(tempDir, "wrangler.cf-test.json");
-    writeFileSync(
-      testConfigPath,
-      JSON.stringify(
-        {
-          ...baseConfig,
-          name: "camelrun-v2-cf-camelfs-test",
-          main: join(ROOT, "tests/fixtures/camelfs-container-worker.ts"),
-          vars: {
-            ADMIN_SECRET,
-            VAULT_SECRET,
-            CAMELFS_BACKEND: "cloudflare",
-            ALLOW_MOCK_MODELS: "1",
-            CAMELFS_URL: "",
-            // Tiny storage budgets so the maintenance pass actually prunes in test 1.
-            CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES: "1",
-            CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES: "1",
-            CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES: "0",
-            CAMELFS_CONTAINER_URL: containerUrl,
-            CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
-            DEFAULT_MODEL: "mock/default",
-          },
-          r2_buckets: [
-            ...(baseConfig.r2_buckets ?? []),
-            { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2-test" },
-          ],
-          durable_objects: {
-            bindings: [
-              ...(baseConfig.durable_objects?.bindings ?? []).filter(
-                (b: { name?: string }) => b.name !== "CODEMODE_SANDBOX",
-              ),
-              { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-              { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
-            ],
-          },
-          migrations: [
-            {
-              tag: "v1",
-              new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO"],
-            },
-          ],
-        },
-        null,
-        2,
-      ),
-    );
-
-    worker = await startTestWorker({
-      config: testConfigPath,
-      dev: {
-        persist: join(tempDir, "wrangler-state"),
-        server: { hostname: "127.0.0.1" },
-        logLevel: "none",
+    worker = await startContainerWorker(tempDir, {
+      config: "wrangler.cf-test.json",
+      name: "camelrun-v2-cf-camelfs-test",
+      bucket: "camelrun-camelfs-v2-test",
+      vars: {
+        ADMIN_SECRET,
+        VAULT_SECRET,
+        CAMELFS_BACKEND: "cloudflare",
+        ALLOW_MOCK_MODELS: "1",
+        CAMELFS_URL: "",
+        // Tiny storage budgets so the maintenance pass actually prunes in test 1.
+        CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES: "1",
+        CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES: "1",
+        CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES: "0",
+        CAMELFS_CONTAINER_URL: containerUrl,
+        CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
+        DEFAULT_MODEL: "mock/default",
       },
     });
     workerUrl = (await worker.url).origin;

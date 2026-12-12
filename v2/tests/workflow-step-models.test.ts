@@ -7,16 +7,16 @@
  *   runtime rejection before spending, `workflowRoster` refusal, fan-out on model A + synthesis on model B
  *   (`perModel` accounting, events carrying `model`, replay cache hit, single shared budget pause/resume).
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { McpClient } from "@earendil-works/pi-mcp";
 import type { CodemodeRemote } from "@earendil-works/pi-codemode/portable";
 import { CamelRun } from "../sdk/src/index.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { startAgentWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 import { executeAgentWorkflow, type WorkflowHostCallbacks } from "../worker/src/workflows.ts";
 import { lintWorkflowCode, compileWorkflowCode, wfMethodFixHint } from "../worker/src/lib/workflow-validate.ts";
 import { checkWorkflowModel, nearestValidModelIds, type WorkflowModelLookupContext } from "../worker/src/lib/workflow-models.ts";
@@ -488,7 +488,7 @@ const ADMIN_SECRET = "test-admin-secret-wf-step-models";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
 
 describe("workflow step models (workerd)", { timeout: 240_000 }, () => {
-  let worker: Awaited<ReturnType<typeof startTestWorker>> | undefined;
+  let worker: Awaited<ReturnType<typeof startAgentWorker>> | undefined;
   let base = "";
   let key = "";
   let tempDir = "";
@@ -521,12 +521,9 @@ describe("workflow step models (workerd)", { timeout: 240_000 }, () => {
 
   before(async () => {
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-wf-step-models-"));
-    const configPath = join(tempDir, "wrangler.json");
-    writeFileSync(configPath, JSON.stringify({
+    worker = await startAgentWorker(tempDir, {
       name: "camelrun-wf-step-models-test",
-      main: fileURLToPath(new URL("./fixtures/workflows-entry-worker.ts", import.meta.url)),
-      compatibility_date: "2026-11-05",
-      compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+      main: "./fixtures/workflows-entry-worker.ts",
       vars: {
         DURABLE_TASK_ENGINE: "cloudflare_workflows",
         ADMIN_SECRET,
@@ -537,26 +534,8 @@ describe("workflow step models (workerd)", { timeout: 240_000 }, () => {
         AZURE_OPENAI_LUNA_API_KEY: "test-luna-key",
         AZURE_OPENAI_LUNA_ENDPOINT: "https://luna.example.invalid",
       },
-      r2_buckets: [
-        { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
-        { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
-      ],
-      durable_objects: {
-        bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
-          { name: "AGENT_DO", class_name: "AgentDO" },
-          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-        ],
-      },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-        { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
-        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-      ],
-    }));
-    worker = await startTestWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" } });
+      ...agentBindings({ lineage: true, buckets: true, codemode: true }),
+    });
     base = (await worker.url).origin;
     await waitForWorkerHealth(base);
     key = (await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "wf-step-models", initialCreditsUsd: 20 })).apiKey;

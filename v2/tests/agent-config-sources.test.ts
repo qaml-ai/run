@@ -2,6 +2,7 @@
  * An agent made from a definition, a channel or a Managed Agents import has the tool list, approvals, network,
  * workspace and sandbox settings its sources give it (lib/agent-policy.ts), as one made with them in the request has.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -203,18 +204,7 @@ describe("agents made from definitions, channels and imports", () => {
         { binding: "MEDIA_BUCKET", bucket_name: "agent-config-sources-media" },
         { binding: "CAMELFS_BUCKET", bucket_name: "agent-config-sources-camelfs" },
       ],
-      durable_objects: {
-        bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
-          { name: "AGENT_DO", class_name: "AgentDO" },
-          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-        ],
-      },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-        { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
-      ],
+      ...agentBindings({ lineage: true }),
     }));
     worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false } });
     url = (await worker.url).toString().replace(/\/$/, "");

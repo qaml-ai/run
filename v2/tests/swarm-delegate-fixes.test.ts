@@ -1,10 +1,9 @@
+import { buildLocalContainers, startContainerWorker } from "./helpers/container-worker.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import {
@@ -17,9 +16,7 @@ import {
 import { normalizeChildBranchRef, provisionChildWorkspace } from "../worker/src/lib/child-branch.ts";
 import type { Env } from "../worker/src/types.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
-import { startTestWorker } from "./helpers/test-worker.ts";
 
-const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-swarm-fixes-admin";
 const VAULT_SECRET = "test-swarm-fixes-vault-secret-32b!";
 const DAEMON_TOKEN = "test-swarm-fixes-daemon-token-32b!";
@@ -231,73 +228,22 @@ describe("swarm primitive fixes E2E (workflow delegate/wait_agent, child branche
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-swarm-fixes-"));
     chmodSync(tempDir, 0o711);
 
-    const binPath = join(tempDir, "camelfs-cf-containerd");
-    execFileSync("go", ["build", "-o", binPath, "./cmd/camelfs-cf-containerd"], {
-      cwd: join(ROOT, "camelfsd"),
-      stdio: "pipe",
-    });
+    containers = await buildLocalContainers(tempDir, DAEMON_TOKEN, () => workerUrl);
 
-    containers = await startLocalCamelfsHarness({
-      binaryPath: binPath,
-      dataDir: tempDir,
-      controlToken: DAEMON_TOKEN,
-      readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
-    });
-
-    const baseConfig = JSON.parse(
-      readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""),
-    );
-    const testConfigPath = join(tempDir, "wrangler.swarm-fixes.json");
-    writeFileSync(
-      testConfigPath,
-      JSON.stringify(
-        {
-          ...baseConfig,
-          name: "camelrun-v2-swarm-fixes-test",
-          main: join(ROOT, "tests/fixtures/camelfs-container-worker.ts"),
-          vars: {
-            ADMIN_SECRET,
-            VAULT_SECRET,
-            CAMELFS_BACKEND: "cloudflare",
-            CAMELFS_URL: "",
-            CAMELFS_CONTAINER_URL: containers.controlUrl,
-            CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
-            DEFAULT_MODEL: "mock/default",
-            ALLOW_MOCK_MODELS: "1",
-          },
-          r2_buckets: [
-            ...(baseConfig.r2_buckets ?? []),
-            { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-swarm-fixes" },
-          ],
-          durable_objects: {
-            bindings: [
-              ...(baseConfig.durable_objects?.bindings ?? []).map(
-                (b: { name?: string }) =>
-                  b.name === "CODEMODE_SANDBOX" ? { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" } : b,
-              ),
-              { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-              { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
-            ],
-          },
-          migrations: [
-            {
-              tag: "v1",
-              new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO"],
-            },
-            { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-          ],
-        },
-        null,
-        2,
-      ),
-    );
-
-    worker = await startTestWorker({
-      config: testConfigPath,
-      dev: {
-        persist: join(tempDir, "wrangler-state"),
-        server: { hostname: "127.0.0.1" },
-        logLevel: "none",
+    worker = await startContainerWorker(tempDir, {
+      config: "wrangler.swarm-fixes.json",
+      name: "camelrun-v2-swarm-fixes-test",
+      bucket: "camelrun-camelfs-swarm-fixes",
+      codemode: true,
+      vars: {
+        ADMIN_SECRET,
+        VAULT_SECRET,
+        CAMELFS_BACKEND: "cloudflare",
+        CAMELFS_URL: "",
+        CAMELFS_CONTAINER_URL: containers.controlUrl,
+        CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
+        DEFAULT_MODEL: "mock/default",
+        ALLOW_MOCK_MODELS: "1",
       },
     });
     workerUrl = (await worker.url).origin;

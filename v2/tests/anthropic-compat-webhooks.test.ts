@@ -5,17 +5,17 @@
  * lifecycle and the facade routes) and vault events, a paused endpoint, a regenerated secret, the test event, and the
  * auto-disable on a redirect. No events queue here, so each delivery is made once, from the TenantDO.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { startTestWorker } from "./helpers/test-worker.ts";
+import { startAgentWorker } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-anthropic-webhooks";
 const VAULT_SECRET = "test-vault-secret-anthropic-webhooks-32b!";
@@ -77,33 +77,13 @@ describe("Managed Agents webhooks (/anthropic/v1/_camelrun/webhooks) with the of
     }
 
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-anthropic-webhooks-"));
-    const configPath = join(tempDir, "wrangler.json");
-    writeFileSync(
-      configPath,
-      JSON.stringify({
-        name: "camelrun-anthropic-webhooks-test",
-        main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-        compatibility_date: "2026-11-05",
-        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-        vars: { DURABLE_TASK_ENGINE: "cloudflare_workflows", ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default" },
-        r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" }],
-        workflows: [{ name: "cma-webhooks-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
-        durable_objects: {
-          bindings: [
-            { name: "TENANT_DO", class_name: "TenantDO" },
-            { name: "AGENT_DO", class_name: "AgentDO" },
-            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          ],
-        },
-        migrations: [
-          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-          { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
-        ],
-      }),
-    );
-    worker = await startTestWorker({
-      config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" },
+    worker = await startAgentWorker(tempDir, {
+      name: "camelrun-anthropic-webhooks-test",
+      main: "../worker/src/index.ts",
+      vars: { DURABLE_TASK_ENGINE: "cloudflare_workflows", ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default" },
+      r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" }],
+      workflows: [{ name: "cma-webhooks-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
+      ...agentBindings(),
     });
     workerUrl = (await worker.url).origin;
     await waitFor("the worker", async () => ((await fetch(`${workerUrl}/healthz`).catch(() => null))?.ok ? true : undefined), 15_000);

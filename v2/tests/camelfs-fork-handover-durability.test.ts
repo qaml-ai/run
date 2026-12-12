@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
+import { workerHooks } from "./helpers/worker-hooks.ts";
 import { test, type TestContext } from "node:test";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
 import type { Env } from "../worker/src/types.ts";
@@ -13,20 +13,7 @@ import {
   type TreeEntry,
 } from "../worker/src/camelfs/objects.ts";
 
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    if (specifier === "cloudflare:workers") {
-      return {
-        shortCircuit: true,
-        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
-      };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+const hooks = workerHooks();
 
 const { CamelfsLineageDO } = await import("../worker/src/camelfs/lineage-do.ts");
 hooks.deregister();

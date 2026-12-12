@@ -1,3 +1,4 @@
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
@@ -158,18 +159,7 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
       VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!",
       DEFAULT_MODEL: "mock/default",
     },
-    durable_objects: {
-      bindings: [
-        { name: "TENANT_DO", class_name: "TenantDO" },
-        { name: "AGENT_DO", class_name: "AgentDO" },
-        { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-        { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-      ],
-    },
-    migrations: [
-      { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
-      { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-    ],
+    ...agentBindings({ codemode: true, singleMigration: true }),
   }));
   const worker = await unstable_startWorker({
     config,

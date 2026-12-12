@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { agentContext, agentStorage } from "./helpers/agent-storage.ts";
+import { DatabaseSync } from "node:sqlite";
 import { after, describe, it, type TestContext } from "node:test";
 import type { Agent } from "../worker/src/agent/context.ts";
 import type { AgentConfig, Env } from "../worker/src/types.ts";
@@ -48,89 +49,16 @@ function makeAgentStorage(t: TestContext) {
   t.after(() => db.close());
   const kv = new Map<string, unknown>();
   let alarmAt: number | null = null;
-  const sql = {
-    exec(query: string, ...params: SQLInputValue[]) {
-      const trimmed = query.trim();
-      if (!params.length && (/^(CREATE|ALTER)/i.test(trimmed) || trimmed.includes(";"))) {
-        db.exec(query);
-        return { toArray: () => [], rowsWritten: 0, one: () => { throw new Error("no rows"); } };
-      }
-      const stmt = db.prepare(query);
-      const bound = params.map((p) => (p instanceof ArrayBuffer ? new Uint8Array(p) : p));
-      const rows = /\?\d+/.test(query)
-        ? stmt.all(Object.fromEntries(bound.map((value, i) => [String(i + 1), value])))
-        : stmt.all(...bound);
-      const iterator = rows.values();
-      return {
-        next: () => iterator.next(),
-        [Symbol.iterator]: () => iterator,
-        toArray: () => rows,
-        rowsWritten: Number(db.prepare("SELECT changes() AS n").get()!.n),
-        one: () => {
-          assert.equal(rows.length, 1);
-          return rows[0];
-        },
-      };
-    },
-  };
 
+  const base = agentStorage(db, kv);
   const makeCtx = (opts?: { dropWaitUntil?: boolean }) => {
-    const pending = new Set<Promise<unknown>>();
-    let gate: Promise<unknown> = Promise.resolve();
     const storage = {
-      sql,
-      get: async (k: string) => kv.get(k),
-      put: async (k: string, v: unknown) => kv.set(k, v),
-      list: async (o?: { prefix?: string }) =>
-        new Map([...kv].filter(([k]) => !o?.prefix || k.startsWith(o.prefix))),
-      kv: {
-        get: kv.get.bind(kv),
-        put: kv.set.bind(kv),
-        delete: kv.delete.bind(kv),
-        list: (o?: { prefix?: string }) =>
-          [...kv.entries()].filter(([k]) => !o?.prefix || k.startsWith(o.prefix)),
-      },
+      ...base,
       getAlarm: async () => alarmAt,
       setAlarm: async (at: number) => { alarmAt = at; },
       deleteAlarm: async () => { alarmAt = null; },
-      transactionSync<T>(callback: () => T) {
-        db.exec("SAVEPOINT sync_transaction");
-        try {
-          const value = callback();
-          db.exec("RELEASE sync_transaction");
-          return value;
-        } catch (error) {
-          db.exec("ROLLBACK TO sync_transaction");
-          db.exec("RELEASE sync_transaction");
-          throw error;
-        }
-      },
     };
-    const ctx = {
-      storage,
-      getWebSockets: () => [],
-      blockConcurrencyWhile<T>(fn: () => Promise<T>) {
-        const p = gate.then(fn);
-        gate = p.catch(() => {});
-        return p;
-      },
-      waitUntil(p: Promise<unknown>) {
-        if (opts?.dropWaitUntil) {
-          void p.catch(() => {});
-          return;
-        }
-        pending.add(p);
-        void p.then(() => pending.delete(p), () => pending.delete(p));
-      },
-    } as unknown as DurableObjectState;
-    return {
-      ctx,
-      flushWaitUntil: async () => {
-        while (pending.size > 0) {
-          await Promise.allSettled([...pending]);
-        }
-      },
-    };
+    return agentContext(storage, opts?.dropWaitUntil);
   };
 
   return { db, getAlarm: () => alarmAt, makeCtx };

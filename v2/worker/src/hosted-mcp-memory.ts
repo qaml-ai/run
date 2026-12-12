@@ -7,7 +7,9 @@
  * `memory-stores.ts`, `history-stores.ts`, `dreams.ts`, and `AgentDO.triggerDream`,
  * registered from `hosted-mcp.ts` via a single `registerMemoryTools(...)` call.
  */
+import { headOf, jsonBytes, replyParts } from "./lib/mcp-reply.ts";
 import { withStoreErrors } from "./store-routes.ts";
+import type { RegisterFn, Signal, ToolAnn } from "./lib/hosted-tool.ts";
 import { z } from "zod";
 import { getAgentStub } from "./agent/shared.ts";
 import { assertTenantScope } from "./auth.ts";
@@ -68,16 +70,6 @@ import type { AuthContext, Env } from "./types.ts";
 /** Hard UTF-8 byte cap on one JSON reply (kept under half of MCP clients' ~88-100 KB cutoffs). */
 export const MAX_MEMORY_MCP_REPLY_BYTES = 40_000;
 
-const utf8 = new TextEncoder();
-const jsonBytes = (value: unknown): number => utf8.encode(JSON.stringify(value)).byteLength;
-const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
-
-function headOf(s: string, n: number): string {
-  if (n <= 0) return "";
-  const end = Math.min(n, s.length);
-  return end > 0 && isHighSurrogate(s.charCodeAt(end - 1)) ? s.slice(0, end - 1) : s.slice(0, end);
-}
-
 const HEAD_KEYS = [
   "ok",
   "deleted",
@@ -124,27 +116,32 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
-function binarySearchPrefix(
-  str: string,
-  apply: (candidate: string) => void,
-  fits: () => boolean,
-): string {
-  let lo = 0;
-  let hi = Math.max(0, str.length - 1);
-  let best = "";
+function largestPrefix(lo: number, length: number, tryPrefix: (count: number) => boolean): number {
+  let hi = length - 1;
+  let best = lo - 1;
   while (lo <= hi) {
     const mid = Math.floor((lo + hi) / 2);
-    const candidate = `${headOf(str, mid)}…`;
-    apply(candidate);
-    if (fits()) {
-      best = candidate;
+    if (tryPrefix(mid)) {
+      best = mid;
       lo = mid + 1;
     } else {
       hi = mid - 1;
     }
   }
-  apply(best);
   return best;
+}
+
+function shrinkString(obj: Record<string, unknown>, key: string, note: string, notes: Record<string, string>, fits: () => boolean) {
+  const raw = obj[key] as string;
+  const apply = (candidate: string) => {
+    obj[key] = candidate;
+    notes[note] = `kept ${Math.max(0, candidate.length - 1)} of ${raw.length} chars`;
+  };
+  const best = largestPrefix(0, raw.length, (count) => {
+    apply(`${headOf(raw, count)}…`);
+    return fits();
+  });
+  apply(best < 0 ? "" : `${headOf(raw, best)}…`);
 }
 
 function keysByBytesDesc(obj: Record<string, unknown>, keys: readonly string[]): string[] {
@@ -168,19 +165,7 @@ function shrinkObjectToFit(
   for (const prop of stringKeys) {
     if (fits()) return;
     if (PROTECTED_ITEM_KEYS.has(prop) && (obj[prop] as string).length <= 256) continue;
-    const raw = obj[prop] as string;
-    const noteKey = `${keyPrefix}.${prop}`;
-    const origLen = raw.length;
-    const kept = binarySearchPrefix(
-      raw,
-      (cand) => {
-        obj[prop] = cand;
-        notes[noteKey] = `kept ${Math.max(0, cand.length - 1)} of ${origLen} chars`;
-      },
-      fits,
-    );
-    if (!kept) obj[prop] = "";
-    notes[noteKey] = `kept ${Math.max(0, kept.length - 1)} of ${origLen} chars`;
+    shrinkString(obj, prop, `${keyPrefix}.${prop}`, notes, fits);
   }
 
   // If nested non-protected subfields (e.g. error, metadata, consolidatedThrough) still overflow, clip/omit largest.
@@ -211,30 +196,10 @@ export function boundMemoryJsonReply(
   opts?: { maxBytes?: number; restHint?: string },
 ): Record<string, unknown> {
   const maxBytes = opts?.maxBytes ?? MAX_MEMORY_MCP_REPLY_BYTES;
-  const head: Record<string, unknown> = {};
-  const body: Record<string, unknown> = {};
-  for (const k of HEAD_KEYS) if (reply[k] !== undefined) head[k] = reply[k];
-  for (const [k, v] of Object.entries(reply)) if (!(k in head) && v !== undefined) body[k] = v;
-
-  const notes: Record<string, string> = isPlainObject(head.truncated)
-    ? { ...(head.truncated as Record<string, string>) }
-    : {};
-
-  const assemble = (): Record<string, unknown> => {
-    const out: Record<string, unknown> = {};
-    for (const k of HEAD_KEYS) {
-      if (k === "truncated") {
-        if (Object.keys(notes).length > 0) out.truncated = notes;
-      } else if (k === "hint") {
-        const hint = head.hint ?? (Object.keys(notes).length > 0 ? opts?.restHint : undefined);
-        if (hint !== undefined) out.hint = hint;
-      } else if (head[k] !== undefined) {
-        out[k] = head[k];
-      }
-    }
-    return Object.assign(out, body);
-  };
-
+  const { head, body, notes, assemble } = replyParts(reply, HEAD_KEYS, {
+    strictNotes: true,
+    restHint: opts?.restHint,
+  });
   const fits = () => jsonBytes(assemble()) <= maxBytes;
   const initial = assemble();
   if (jsonBytes(initial) <= maxBytes) return initial;
@@ -244,17 +209,7 @@ export function boundMemoryJsonReply(
     if (fits()) break;
     const val = body[key];
     if (typeof val !== "string" || val.length === 0) continue;
-    const origLen = val.length;
-    const kept = binarySearchPrefix(
-      val,
-      (cand) => {
-        body[key] = cand;
-        notes[key] = `kept ${Math.max(0, cand.length - 1)} of ${origLen} chars`;
-      },
-      fits,
-    );
-    if (!kept) body[key] = "";
-    notes[key] = `kept ${Math.max(0, kept.length - 1)} of ${origLen} chars`;
+    shrinkString(body, key, key, notes, fits);
   }
 
   // 2. Shrink nested object payloads (e.g. `memory`, `version`, `dream`, `store`).
@@ -303,20 +258,11 @@ export function boundMemoryJsonReply(
     }
     if (fits()) break;
 
-    let lo = 1;
-    let hi = items.length - 1;
-    let bestCount = 0;
-    while (lo <= hi) {
-      const mid = Math.floor((lo + hi) / 2);
+    const bestCount = largestPrefix(1, origLen, (mid) => {
       body[key] = items.slice(0, mid);
       notes[key] = `kept ${mid} of ${origLen} items to fit ${maxBytes}B cap (call again with smaller limit)`;
-      if (fits()) {
-        bestCount = mid;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
+      return fits();
+    });
 
     if (bestCount > 0) {
       body[key] = items.slice(0, bestCount);
@@ -340,22 +286,14 @@ export function boundMemoryJsonReply(
   if (!fits() && Array.isArray(head.prefixes) && head.prefixes.length > 0) {
     const all = head.prefixes;
     const origLen = all.length;
-    let lo = 0;
-    let hi = origLen - 1;
-    let best = 0;
-    while (lo <= hi) {
-      const mid = Math.floor((lo + hi) / 2);
+    const best = largestPrefix(0, origLen, (mid) => {
       head.prefixes = all.slice(0, mid);
       notes.prefixes = `kept ${mid} of ${origLen} prefixes to fit ${maxBytes}B cap`;
-      if (fits()) {
-        best = mid;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
-    head.prefixes = all.slice(0, best);
-    notes.prefixes = `kept ${best} of ${origLen} prefixes to fit ${maxBytes}B cap`;
+      return fits();
+    });
+    const kept = Math.max(0, best);
+    head.prefixes = all.slice(0, kept);
+    notes.prefixes = `kept ${kept} of ${origLen} prefixes to fit ${maxBytes}B cap`;
   }
 
   while (!fits()) {
@@ -369,22 +307,11 @@ export function boundMemoryJsonReply(
   return assemble();
 }
 
-type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean; idempotentHint?: boolean };
-type RegisterFn = <S extends z.ZodRawShape>(
-  name: string,
-  title: string,
-  description: string,
-  inputSchema: z.ZodObject<S>,
-  annotations: ToolAnn,
-  handler: (args: z.infer<z.ZodObject<S>>, extra: { signal: AbortSignal }) => Promise<unknown>,
-  options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean },
-) => void;
-
 export interface MemoryToolDeps {
   env: Env;
   auth: AuthContext;
   tenantStub: ReturnType<typeof getTenantStub>;
-  register: RegisterFn;
+  register: RegisterFn<[Signal]>;
 }
 
 function requireNonEmpty(value: string | undefined, field: string, action: string): string {

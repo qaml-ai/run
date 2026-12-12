@@ -6,17 +6,17 @@
  * - Attaches sessions referencing `{ type: "history", store_id }` into the core store so cross-session FTS5 search
  *   works both from OpenAI agent loops (`history_search` / `history_read` / `history_list`) and `/v2/history-stores`.
  */
-import { decodeTokenCursor, encodeTokenCursor, parseLimit, parseOrder, rejectUnknown, toEpochSec } from "./store-helpers.ts";
+import { storeMetadata, storePatch, storeView, tokenPage, tokenPageQuery } from "./store-helpers.ts";
 import type { Context, Hono } from "hono";
 import * as core from "../../history-stores.ts";
 import type { Env } from "../../types.ts";
 import { invalid, OpenAICompatError } from "./errors.ts";
-import { normalizeMetadata, type Json } from "./mapping.ts";
+import type { Json } from "./mapping.ts";
 import type { Ctx } from "./routes.ts";
 
 type C = Context<{ Bindings: Env }>;
 
-const STORE_FIELDS = new Set(["name", "metadata"]);
+const renderStore = storeView("agents.history_store");
 
 function histCtx(ctx: Ctx): core.HistoryCtx {
   return { env: ctx.env, tenantId: ctx.auth.tenantId, tenant: ctx.tenant };
@@ -37,16 +37,6 @@ async function wrap<T>(fn: () => Promise<T>): Promise<T> {
   } catch (err) {
     mapError(err);
   }
-}
-
-function renderStore(s: core.CoreHistoryStore): Json {
-  return {
-    id: s.id,
-    object: "agents.history_store",
-    created_at: toEpochSec(s.createdAt),
-    name: s.name || null,
-    metadata: Object.keys(s.metadata).length > 0 ? s.metadata : null,
-  };
 }
 
 export async function assertOpenAIHistoryStoresExist(ctx: Ctx, storeIds: readonly string[]): Promise<void> {
@@ -83,8 +73,7 @@ export function registerHistoryStoreRoutes(
   // POST /agents/history_stores
   app.post("/agents/history_stores", h(async (ctx, c) => {
     const body = await readBody(c);
-    rejectUnknown(body, STORE_FIELDS);
-    const metadata = body.metadata === undefined || body.metadata === null ? {} : normalizeMetadata(body.metadata, "metadata");
+    const metadata = storeMetadata(body) ?? {};
     const store = await wrap(() =>
       core.createHistoryStore(histCtx(ctx), { name: body.name, metadata, maxNameLength: 256 }),
     );
@@ -93,20 +82,10 @@ export function registerHistoryStoreRoutes(
 
   // GET /agents/history_stores (TokenPage)
   app.get("/agents/history_stores", h(async (ctx, c) => {
-    const limit = parseLimit(c.req.query("limit"));
-    const order = parseOrder(c.req.query("order"));
-    const rawPage = c.req.query("page");
-    const afterId = rawPage ? decodeTokenCursor(rawPage) : undefined;
-    const out = await wrap(() => core.listHistoryStores(histCtx(ctx), { limit, order, afterId }));
+    const page = tokenPageQuery(c.req);
+    const out = await wrap(() => core.listHistoryStores(histCtx(ctx), page));
     const data = out.stores.map(renderStore);
-    const lastId = out.stores[out.stores.length - 1]?.id;
-    const hasMore = Boolean(out.next) && Boolean(lastId);
-    return json({
-      object: "list",
-      data,
-      next_page: hasMore && lastId ? encodeTokenCursor(lastId) : null,
-      has_more: hasMore,
-    });
+    return json(tokenPage(out.stores, out.next, data));
   }));
 
   // GET /agents/history_stores/:id
@@ -118,21 +97,9 @@ export function registerHistoryStoreRoutes(
   // POST /agents/history_stores/:id
   app.post("/agents/history_stores/:id", h(async (ctx, c) => {
     const body = await readBody(c);
-    rejectUnknown(body, STORE_FIELDS);
-    const metadata =
-      body.metadata === undefined
-        ? undefined
-        : body.metadata === null
-          ? null
-          : normalizeMetadata(body.metadata, "metadata");
+    const patch = storePatch(body);
     const store = await wrap(() =>
-      core.updateHistoryStore(histCtx(ctx), c.req.param("id") ?? "", {
-        name: body.name,
-        metadata,
-        replaceMetadata: true,
-        allowClearName: true,
-        maxNameLength: 256,
-      }),
+      core.updateHistoryStore(histCtx(ctx), c.req.param("id") ?? "", patch),
     );
     return json(renderStore(store));
   }));
@@ -146,11 +113,8 @@ export function registerHistoryStoreRoutes(
   // GET /agents/history_stores/:id/sessions (TokenPage of AgentSession)
   app.get("/agents/history_stores/:id/sessions", h(async (ctx, c) => {
     const storeId = c.req.param("id") ?? "";
-    const limit = parseLimit(c.req.query("limit"));
-    const order = parseOrder(c.req.query("order"));
-    const rawPage = c.req.query("page");
-    const afterId = rawPage ? decodeTokenCursor(rawPage) : undefined;
-    const out = await wrap(() => core.listHistoryStoreMembers(histCtx(ctx), storeId, { limit, order, afterId }));
+    const page = tokenPageQuery(c.req);
+    const out = await wrap(() => core.listHistoryStoreMembers(histCtx(ctx), storeId, page));
     const sessions = (
       await Promise.all(
         out.members
@@ -158,13 +122,6 @@ export function registerHistoryStoreRoutes(
           .map((m) => renderSessionById(ctx, m.externalId!)),
       )
     ).filter((s): s is Json => s !== null);
-    const lastId = out.members[out.members.length - 1]?.id;
-    const hasMore = Boolean(out.next) && Boolean(lastId);
-    return json({
-      object: "list",
-      data: sessions,
-      next_page: hasMore && lastId ? encodeTokenCursor(lastId) : null,
-      has_more: hasMore,
-    });
+    return json(tokenPage(out.members, out.next, sessions));
   }));
 }

@@ -4,6 +4,7 @@
  * `web_search.allowed_domains` and `location`. The matching rules, web_fetch on every hop, web_search filtering and the
  * providers' native options, the version-skew handshake, and both facades driven by their official SDKs.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
@@ -282,19 +283,7 @@ describe("the facades, driven by the official SDKs", () => {
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
         vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", CAMELFS_VM_PREWARM: "off", DEFAULT_MODEL: "mock/default", CF_AI_GATEWAY_ID: "gw-test" },
         services: [{ binding: "AI", service: "camelrun-web-tool-options-test", entrypoint: "FakeAi" }],
-        durable_objects: {
-          bindings: [
-            { name: "TENANT_DO", class_name: "TenantDO" },
-            { name: "AGENT_DO", class_name: "AgentDO" },
-            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-            { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-          ],
-        },
-        migrations: [
-          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-          { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
-          { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-        ],
+        ...agentBindings({ codemode: true }),
       }),
     );
     const port = await freePort();

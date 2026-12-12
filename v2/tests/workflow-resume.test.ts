@@ -11,10 +11,11 @@
  *   - 6-hour wall-time limit across resumes and legacy `code = NULL` fallback (`workflow_interrupted`).
  *   - `wait: true` workflow survives client HTTP disconnect and `GET` returns the completed record.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { registerHooks } from "node:module";
+import { workerHooks } from "./helpers/worker-hooks.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, test } from "node:test";
@@ -36,20 +37,7 @@ import {
   type WorkflowRecord,
 } from "../worker/src/workflows.ts";
 
-const cfHooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    if (specifier === "cloudflare:workers") {
-      return {
-        shortCircuit: true,
-        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
-      };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+const cfHooks = workerHooks();
 const { createCamelRunDelegateExtension } = await import("../worker/src/pi/extensions.ts");
 const {
   resumeInterruptedWorkflows,
@@ -553,18 +541,7 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
         ALLOW_MOCK_MODEL: "true",
         ALLOW_PRIVATE_TOOL_URLS: "true",
       },
-      durable_objects: {
-        bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
-          { name: "AGENT_DO", class_name: "AgentDO" },
-          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-        ],
-      },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
-        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-      ],
+      ...agentBindings({ codemode: true, singleMigration: true }),
     }),
   );
 

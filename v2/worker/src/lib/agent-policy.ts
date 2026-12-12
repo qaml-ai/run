@@ -245,9 +245,21 @@ export function normalizeHistoryConfig(raw: unknown): { enabled: boolean } {
 
 /** `memoryStores`: up to 8 store ids or `{ storeId, access?, instructions? }`; `null` or `[]` clears them. */
 export function normalizeMemoryStoreBindings(raw: unknown): AgentMemoryStoreBinding[] {
+  return normalizeStoreBindings(raw, "memory");
+}
+
+/** `historyStores`: up to 8 store ids or `{ storeId, access? }` (`read_write` default, or `read_only`); `null` or `[]` clears them. */
+export function normalizeHistoryStoreBindings(raw: unknown): AgentHistoryStoreBinding[] {
+  return normalizeStoreBindings(raw, "history");
+}
+
+function normalizeStoreBindings(raw: unknown, kind: "memory" | "history"): AgentMemoryStoreBinding[] {
+  const pattern = kind === "memory"
+    ? /^(?:memstore_[A-Za-z0-9]{1,64}|agent:[A-Za-z0-9._:-]{1,128})$/
+    : /^hist_[A-Za-z0-9]{1,64}$/;
   if (raw === null) return [];
   if (!Array.isArray(raw) || raw.length > 8) {
-    throw new ApiError(400, "invalid_request", "`memoryStores` must be an array of at most 8 memory store bindings, or null");
+    throw new ApiError(400, "invalid_request", `\`${kind}Stores\` must be an array of at most 8 ${kind} store bindings, or null`);
   }
   const seen = new Set<string>();
   const out: AgentMemoryStoreBinding[] = [];
@@ -260,72 +272,32 @@ export function normalizeMemoryStoreBindings(raw: unknown): AgentMemoryStoreBind
     } else if (item && typeof item === "object" && !Array.isArray(item)) {
       const o = item as Record<string, unknown>;
       if (typeof o.storeId !== "string") {
-        throw new ApiError(400, "invalid_request", "`memoryStores[].storeId` must be a string");
+        throw new ApiError(400, "invalid_request", `\`${kind}Stores[].storeId\` must be a string`);
       }
       storeId = o.storeId.trim();
       if (o.access !== undefined && o.access !== null) {
         if (o.access !== "read_write" && o.access !== "read_only") {
-          throw new ApiError(400, "invalid_request", "`memoryStores[].access` must be 'read_write' or 'read_only'");
+          throw new ApiError(400, "invalid_request", `\`${kind}Stores[].access\` must be 'read_write' or 'read_only'`);
         }
         access = o.access;
       }
-      if (o.instructions !== undefined && o.instructions !== null) {
+      if (kind === "memory" && o.instructions !== undefined && o.instructions !== null) {
         if (typeof o.instructions !== "string" || o.instructions.length > 4096) {
-          throw new ApiError(400, "invalid_request", "`memoryStores[].instructions` must be a string of at most 4,096 characters");
+          throw new ApiError(400, "invalid_request", `\`${kind}Stores[].instructions\` must be a string of at most 4,096 characters`);
         }
         if (o.instructions.trim()) instructions = o.instructions;
       }
     } else {
-      throw new ApiError(400, "invalid_request", "`memoryStores` entries must be store id strings or `{ storeId, access?, instructions? }` objects");
+      throw new ApiError(400, "invalid_request", `\`${kind}Stores\` entries must be store id strings or \`{ storeId, access?${kind === "memory" ? ", instructions?" : ""} }\` objects`);
     }
-    if (!/^(?:memstore_[A-Za-z0-9]{1,64}|agent:[A-Za-z0-9._:-]{1,128})$/.test(storeId)) {
-      throw new ApiError(400, "invalid_request", `Invalid memory store id '${storeId.slice(0, 64)}'`);
+    if (!pattern.test(storeId)) {
+      throw new ApiError(400, "invalid_request", `Invalid ${kind} store id '${storeId.slice(0, 64)}'`);
     }
     if (seen.has(storeId)) {
-      throw new ApiError(400, "invalid_request", `Duplicate memory store id '${storeId}'`);
+      throw new ApiError(400, "invalid_request", `Duplicate ${kind} store id '${storeId}'`);
     }
     seen.add(storeId);
     out.push({ storeId, access, ...(instructions ? { instructions } : {}) });
-  }
-  return out;
-}
-
-/** `historyStores`: up to 8 store ids or `{ storeId, access? }` (`read_write` default, or `read_only`); `null` or `[]` clears them. */
-export function normalizeHistoryStoreBindings(raw: unknown): AgentHistoryStoreBinding[] {
-  if (raw === null) return [];
-  if (!Array.isArray(raw) || raw.length > 8) {
-    throw new ApiError(400, "invalid_request", "`historyStores` must be an array of at most 8 history store bindings, or null");
-  }
-  const seen = new Set<string>();
-  const out: AgentHistoryStoreBinding[] = [];
-  for (const item of raw) {
-    let storeId: string;
-    let access: "read_write" | "read_only" = "read_write";
-    if (typeof item === "string") {
-      storeId = item.trim();
-    } else if (item && typeof item === "object" && !Array.isArray(item)) {
-      const o = item as Record<string, unknown>;
-      if (typeof o.storeId !== "string") {
-        throw new ApiError(400, "invalid_request", "`historyStores[].storeId` must be a string");
-      }
-      storeId = o.storeId.trim();
-      if (o.access !== undefined && o.access !== null) {
-        if (o.access !== "read_write" && o.access !== "read_only") {
-          throw new ApiError(400, "invalid_request", "`historyStores[].access` must be 'read_write' or 'read_only'");
-        }
-        access = o.access;
-      }
-    } else {
-      throw new ApiError(400, "invalid_request", "`historyStores` entries must be store id strings or `{ storeId, access? }` objects");
-    }
-    if (!/^hist_[A-Za-z0-9]{1,64}$/.test(storeId)) {
-      throw new ApiError(400, "invalid_request", `Invalid history store id '${storeId.slice(0, 64)}'`);
-    }
-    if (seen.has(storeId)) {
-      throw new ApiError(400, "invalid_request", `Duplicate history store id '${storeId}'`);
-    }
-    seen.add(storeId);
-    out.push({ storeId, access });
   }
   return out;
 }

@@ -4,6 +4,7 @@
  * under `MAX_MEDIA_REPLY_BYTES` (40 KB UTF-8) without ever truncating JSON mid-token.
  */
 
+import { headOf, jsonBytes, largestField, replyParts } from "./mcp-reply.ts";
 export const MAX_MEDIA_REPLY_BYTES = 40_000;
 
 const HEAD_KEYS = [
@@ -37,28 +38,15 @@ const HEAD_KEYS = [
 ] as const;
 
 const HEAD_KEY_SET = new Set<string>(HEAD_KEYS);
-const encoder = new TextEncoder();
-
-function jsonByteSize(value: unknown): number {
-  return encoder.encode(JSON.stringify(value) ?? "null").byteLength;
-}
-
-function surrogateSafeHead(text: string, maxUnits: number): string {
-  if (maxUnits <= 0) return "";
-  if (maxUnits >= text.length) return text;
-  const code = text.charCodeAt(maxUnits - 1);
-  const end = code >= 0xd800 && code <= 0xdbff ? maxUnits - 1 : maxUnits;
-  return text.slice(0, end);
-}
 
 function boundedErrorValue(err: unknown): unknown {
   if (typeof err === "string") {
-    return err.length > 1000 ? `${surrogateSafeHead(err, 1000)}…` : err;
+    return err.length > 1000 ? `${headOf(err, 1000)}…` : err;
   }
   if (err && typeof err === "object" && !Array.isArray(err)) {
     const rec = err as Record<string, unknown>;
     if (typeof rec.message === "string" && rec.message.length > 1000) {
-      return { ...rec, message: `${surrogateSafeHead(rec.message, 1000)}…` };
+      return { ...rec, message: `${headOf(rec.message, 1000)}…` };
     }
   }
   return err;
@@ -74,54 +62,20 @@ export function boundMediaJsonReply<T extends Record<string, unknown>>(
 ): Record<string, unknown> {
   const maxBytes = opts.maxBytes ?? MAX_MEDIA_REPLY_BYTES;
   const restHint = opts.restHint ?? "use a smaller limit or cursor";
-  const head: Record<string, unknown> = {};
-  const body: Record<string, unknown> = {};
-
-  for (const key of HEAD_KEYS) {
-    if (value[key] !== undefined) head[key] = value[key];
-  }
-  if (head.error !== undefined) head.error = boundedErrorValue(head.error);
-  for (const [key, entry] of Object.entries(value)) {
-    if (!HEAD_KEY_SET.has(key) && entry !== undefined) body[key] = entry;
-  }
-
-  const notes: Record<string, string> =
-    head.truncated && typeof head.truncated === "object" && !Array.isArray(head.truncated)
-      ? { ...(head.truncated as Record<string, string>) }
-      : {};
-
-  const assemble = () => {
-    const out: Record<string, unknown> = {};
-    for (const key of HEAD_KEYS) {
-      if (key === "truncated") {
-        if (Object.keys(notes).length > 0) out.truncated = notes;
-      } else if (head[key] !== undefined) {
-        out[key] = head[key];
-      }
-    }
-    return Object.assign(out, body);
-  };
-
-  const originalLengths: Record<string, number> = {};
+  const { body, notes, original: originalLengths, assemble } = replyParts(value, HEAD_KEYS, {
+    reserved: HEAD_KEY_SET,
+    sanitizeError: boundedErrorValue,
+    strictNotes: true,
+  });
   let out = assemble();
-  while (jsonByteSize(out) > maxBytes) {
-    const keys = Object.keys(body);
-    if (keys.length === 0) break;
-    let key = keys[0]!;
-    let maxSize = jsonByteSize(body[key]);
-    for (let i = 1; i < keys.length; i++) {
-      const candidate = keys[i]!;
-      const sz = jsonByteSize(body[candidate]);
-      if (sz > maxSize) {
-        maxSize = sz;
-        key = candidate;
-      }
-    }
+  while (jsonBytes(out, "null") > maxBytes) {
+    const key = largestField(body, Object.keys(body), "null");
+    if (key === undefined) break;
     const current = body[key];
     if (typeof current === "string" && current.length >= 200) {
       originalLengths[key] ??= current.length;
       const nextLen = Math.max(100, Math.floor(current.length / 2));
-      const trimmed = `${surrogateSafeHead(current, nextLen)}…`;
+      const trimmed = `${headOf(current, nextLen)}…`;
       body[key] = trimmed;
       notes[key] = `kept first ${trimmed.length - 1} of ${originalLengths[key]} chars; ${restHint}`;
     } else if (Array.isArray(current) && current.length > 1) {

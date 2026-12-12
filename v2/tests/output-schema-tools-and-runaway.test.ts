@@ -9,14 +9,13 @@
  *    ceilings mid-stream, aborting the upstream stream early and failing with `runaway_output`
  *    instead of burning ~99k tokens in a single turn.
  */
+import { buildLocalContainers, startContainerWorker } from "./helpers/container-worker.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Api, Model } from "@earendil-works/pi-ai";
@@ -29,9 +28,8 @@ import {
 } from "../worker/src/pi/runaway-guard.ts";
 import { payloadHasTools } from "../worker/src/pi/structured-output.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { waitForWorkerHealth } from "./helpers/test-worker.ts";
 
-const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-output-schema-runaway-admin";
 const VAULT_SECRET = "test-output-schema-runaway-vault-32b!";
 const DAEMON_TOKEN = "test-output-schema-runaway-daemon-32!";
@@ -234,70 +232,27 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
 
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-schema-runaway-"));
     chmodSync(tempDir, 0o711);
-    const binPath = join(tempDir, "camelfs-cf-containerd");
-    execFileSync("go", ["build", "-o", binPath, "./cmd/camelfs-cf-containerd"], {
-      cwd: join(ROOT, "camelfsd"),
-      stdio: "pipe",
-    });
-    containers = await startLocalCamelfsHarness({
-      binaryPath: binPath,
-      dataDir: tempDir,
-      controlToken: DAEMON_TOKEN,
-      readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
-    });
+    containers = await buildLocalContainers(tempDir, DAEMON_TOKEN, () => workerUrl);
 
-    const baseConfig = JSON.parse(readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""));
-    const testConfigPath = join(tempDir, "wrangler.schema-runaway-test.json");
-    writeFileSync(
-      testConfigPath,
-      JSON.stringify(
-        {
-          ...baseConfig,
-          name: "camelrun-v2-schema-runaway-test",
-          compatibility_date: "2026-11-05",
-          main: join(ROOT, "tests/fixtures/camelfs-container-worker.ts"),
-          vars: {
-            ADMIN_SECRET,
-            VAULT_SECRET,
-            CAMELFS_BACKEND: "cloudflare",
-            ALLOW_MOCK_MODELS: "1",
-            CAMELFS_URL: "",
-            CAMELFS_CONTAINER_URL: containers.controlUrl,
-            CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
-            CAMELFS_CONTAINER_INSTANCE: "standard-2",
-            CAMELFS_PREWARM: "never",
-            CAMELFS_VM_IDLE_TIMEOUT_S: "15",
-            CAMELFS_TEST_HOOKS: "true",
-            DEFAULT_MODEL: "mock/default",
-          },
-          r2_buckets: [
-            ...(baseConfig.r2_buckets ?? []),
-            { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-schema-runaway-test" },
-          ],
-          durable_objects: {
-            bindings: [
-              ...(baseConfig.durable_objects?.bindings ?? []).map((b: { name?: string }) =>
-                b.name === "CODEMODE_SANDBOX" ? { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" } : b,
-              ),
-              { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-              { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
-            ],
-          },
-          migrations: [
-            { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO"] },
-            { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-          ],
-        },
-        null,
-        2,
-      ),
-    );
-    worker = await startTestWorker({
-      config: testConfigPath,
-      dev: {
-        persist: join(tempDir, "wrangler-state"),
-        server: { hostname: "127.0.0.1" },
-        logLevel: "none",
+    worker = await startContainerWorker(tempDir, {
+      config: "wrangler.schema-runaway-test.json",
+      name: "camelrun-v2-schema-runaway-test",
+      bucket: "camelrun-camelfs-schema-runaway-test",
+      compatibility_date: "2026-11-05",
+      codemode: true,
+      vars: {
+        ADMIN_SECRET,
+        VAULT_SECRET,
+        CAMELFS_BACKEND: "cloudflare",
+        ALLOW_MOCK_MODELS: "1",
+        CAMELFS_URL: "",
+        CAMELFS_CONTAINER_URL: containers.controlUrl,
+        CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
+        CAMELFS_CONTAINER_INSTANCE: "standard-2",
+        CAMELFS_PREWARM: "never",
+        CAMELFS_VM_IDLE_TIMEOUT_S: "15",
+        CAMELFS_TEST_HOOKS: "true",
+        DEFAULT_MODEL: "mock/default",
       },
     });
     workerUrl = (await worker.url).origin;

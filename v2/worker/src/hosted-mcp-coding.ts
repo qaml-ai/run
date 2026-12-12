@@ -6,6 +6,7 @@
  * A GitHub token is never an MCP input (it would land in the model's transcript and the client's logs): a repository
  * names a stored credential (`credential`, `PUT /v2/credentials/:key`), which the person stores themselves.
  */
+import type { CodingRegister, Signal as McpExtraLike, ToolAnn } from "./lib/hosted-tool.ts";
 import { z } from "zod";
 import type { AgentDO } from "./agent-do.ts";
 import { getAgentStub } from "./agent/shared.ts";
@@ -127,17 +128,6 @@ export async function assertMcpCodingFieldsSupported(stub: RpcStub<AgentDO>, fie
   if (fields.githubRepos !== undefined) await assertAgentSupportsGitHubRepos(stub, fields.credentialRefs, fields.readOnlyRepos);
 }
 
-interface McpExtraLike {
-  signal: AbortSignal;
-}
-
-type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean; idempotentHint?: boolean };
-type RegisterFn = <S extends z.ZodRawShape>(
-  name: string, title: string, description: string, inputSchema: z.ZodObject<S>, annotations: ToolAnn,
-  handler: (args: z.infer<z.ZodObject<S>>, extra: McpExtraLike) => Promise<unknown>,
-  options: { scope: string | readonly string[]; skipCap?: boolean },
-) => void;
-
 const READ_ANN: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const WRITE_OPEN_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
 
@@ -181,7 +171,7 @@ export interface CodingToolDeps {
   runCreds: RunCredentials;
   tenantStub: TenantStub;
   publicOrigin: string;
-  register: RegisterFn;
+  register: CodingRegister;
   /** hosted-mcp.ts's capped wait and summary (the same as get_run's: task handle, cursor, where to poll next). */
   followRun: (
     stub: RpcStub<AgentDO>, agent: { id: string; key: string }, run: RunRecord, waitMs: number, extra: McpExtraLike,
