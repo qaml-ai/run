@@ -165,17 +165,53 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
     const stop = (vmId: string) => testPost<{ state: string }>(`/_test/stop-vm/${lineage}/${encodeURIComponent(vmId)}`, {});
     const hook = (at: string, ms = 0) => testPost(`/_test/checkpoint-hook/${lineage}`, { at, ms });
     const read = async (path: string) => (await camel.repos.read(repo.repoId, { path })).content;
-    return { camel, repo, holder, boot, exec, stop, hook, read };
+    return { camel, apiKey, repo, holder, boot, exec, stop, hook, read };
   }
+
+  it("swarm checkpoints persist cache bytes even when a later move has the same signature", async () => {
+    const t = await setup("cf-swarm-move");
+    await t.camel.repos.write(t.repo.repoId, { message: "base", puts: [{ path: "src", content: "original" }] });
+    const bash = (command: string) => `[CALL:bash ${JSON.stringify({ command })}]`;
+    const response = await fetch(`${workerUrl}/v2/swarms`, {
+      method: "POST", headers: { Authorization: `Bearer ${t.apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        repo: t.repo.repoId, target: { config: { model: "mock/default", builtins: ["bash"] } }, wait: true,
+        items: [
+          bash("mkdir .cache && echo edited > .cache/moved"),
+          // The second checkpoint can omit the destination because its mode and bytes match the first.
+          bash("mkdir .cache && echo edited > .cache/moved") +
+            bash("echo edited > src && mv src .cache/moved && ln -s .cache/moved src"),
+          bash("mkdir .cache && mv src .cache/moved && echo edited >> .cache/moved && echo replacement > src"),
+          bash("mkdir .cache && touch .cache/f{1..1001} && mv src .cache/moved"),
+        ],
+      }),
+    });
+    const result = await response.json() as { items: Array<{
+      status: string; repoId: string; headCommit: string; diffStat: { totalFiles: number };
+    }> };
+    assert.equal(response.status, 200, JSON.stringify(result));
+    const [cache, link, replacement, lateDelete] = result.items;
+    for (const [item, content] of [[cache, "edited\n"], [link, "edited\n"], [replacement, "originaledited\n"], [lateDelete, "original"]] as const) {
+      assert.equal(item!.status, "completed", JSON.stringify(item));
+      assert.equal((await t.camel.repos.read(item!.repoId, { at: item!.headCommit, path: ".cache/moved" })).content, content);
+    }
+    assert.equal(cache!.diffStat.totalFiles, 0);
+    assert.deepEqual(link!.diffStat, { added: 1, modified: 0, deleted: 1, totalFiles: 2 });
+    assert.deepEqual(replacement!.diffStat, { added: 1, modified: 1, deleted: 0, totalFiles: 2 });
+    assert.equal(lateDelete!.diffStat.totalFiles, 1003);
+    await t.camel.close();
+  });
 
   it("a file-tool write after the collect wins over the checkpoint, live and after a fresh mount", async () => {
     const t = await setup("cf-stale-checkpoint");
     const { vmId } = await t.boot();
     // The command writes A; its checkpoint is held after the collect, and the file tool writes B meanwhile.
     await t.hook("before_commit", 2500);
-    const running = t.exec(vmId, "echo A > p.txt");
+    const running = t.exec(vmId, "echo A > p.txt && mkdir .cache && echo keep > .cache/new");
     await sleep(1000);
-    await t.camel.repos.write(t.repo.repoId, { holder: t.holder, message: "file tool", puts: [{ path: "p.txt", content: "B\n" }] });
+    await t.camel.repos.write(t.repo.repoId, { holder: t.holder, message: "file tool", puts: [
+      { path: "p.txt", content: "B\n" }, { path: ".cache/tracked", content: "tracked" }, { path: ".gitignore", content: "!.cache/\n" },
+    ] });
     const done = await running;
     assert.equal(done.exitCode, 0);
     assert.equal(done.commit.error, undefined, JSON.stringify(done.commit));
@@ -184,6 +220,7 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
     await t.stop(vmId);
     const next = await t.boot();
     assert.equal((await t.exec(next.vmId, "cat p.txt")).stdout, "B\n");
+    assert.equal((await t.exec(next.vmId, "cat .cache/new .cache/tracked")).stdout, "keep\ntracked");
     await t.camel.close();
   });
 

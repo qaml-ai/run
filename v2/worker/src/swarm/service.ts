@@ -236,7 +236,7 @@ export async function readSwarmItemWithDiff(
     to: item.headCommit,
     defaultRef: item.branch ?? repo.defaultRef,
     maxBytes,
-    excludeNoise: true,
+    excludeNoise: !item.skipped?.length,
   });
   return { ...item, diff };
 }
