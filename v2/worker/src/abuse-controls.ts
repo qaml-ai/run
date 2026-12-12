@@ -5,6 +5,8 @@ export interface AbuseIdentity {
   existingOnly?: boolean;
   email: string | null;
   verified: boolean;
+  /** Set only when a new password signup is subject to the email rollout. */
+  requireVerifiedEmail?: boolean;
   provider: "password" | "github" | "google" | null;
 }
 export interface AbuseQuotas { vmMinutesPerDay: number; r2Bytes: number; runsPerDay: number }
@@ -15,6 +17,7 @@ export interface AbuseWorkflowRef { instanceId:string; kind:"stop"|"unsuspend"; 
 export interface AbuseUnsuspendResult extends AbuseStatus { vmRecovery:AbuseVmRecovery[]; workflow?:AbuseWorkflowRef|null }
 export interface AbuseStatus {
   verified: boolean | null;
+  emailVerificationRequired?: boolean;
   provider: AbuseIdentity["provider"] | null;
   eligible: boolean;
   exemption: string | null;
@@ -186,6 +189,7 @@ export class TenantAbuseControls {
     const merged={...identity,
       kind:previous?.kind === "operator_made" || previous?.kind === "operator" ? "operator_made" : identity.kind,
       verified:identity.verified || Boolean(previous?.verified && previous.email===identity.email),
+      requireVerifiedEmail: identity.requireVerifiedEmail || previous?.requireVerifiedEmail,
     };
     this.storage.sql.exec("UPDATE abuse_state SET identity = ?,eligibility=NULL WHERE id = 1", JSON.stringify(merged));
   }
@@ -251,6 +255,8 @@ export class TenantAbuseControls {
     const anomalyEligible=config.autoSuspend && cached.exemption === null;
     return {
       verified: identity?.verified ?? null, provider: identity?.provider ?? null,
+      emailVerificationRequired: Boolean(this.env.REQUIRE_NEW_PASSWORD_EMAIL_VERIFICATION === "on" &&
+        identity?.requireVerifiedEmail && !identity.verified),
       eligible: exemption === null, exemption, suspended, suspensionKind,
       suspensionEnforced: isSuspensionEnforced({suspended,suspensionKind,anomalyEligible,autoSuspendMode:config.autoSuspendMode}),
       anomalyEligible,
@@ -283,8 +289,11 @@ export class TenantAbuseControls {
     };
   }
 
-  assertAdmission(status: Pick<AbuseStatus, "suspended" | "suspensionKind" | "anomalyEligible" | "autoSuspendMode" | "reason"> = this.coreState()): void {
+  assertAdmission(status: Pick<AbuseStatus, "suspended" | "suspensionKind" | "anomalyEligible" | "autoSuspendMode" | "reason" | "emailVerificationRequired"> = this.coreState()): void {
     if (isSuspensionEnforced(status)) throw suspensionError(status);
+    if (status.emailVerificationRequired) {
+      throw new ApiError(403, "email_verification_required", "Verify your email in the camelRun console before running work.");
+    }
   }
 
   /** Operator suspension. Always enforced, whatever AUTO_SUSPEND_MODE or anomaly eligibility says. */
