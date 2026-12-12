@@ -17,14 +17,12 @@ export function parseAgentUsageNote(note: string): { agentKey: string; agentId: 
 }
 
 /**
- * Running aggregates for the ops snapshot, so /ops never scans credit_ledger on the hottest DO.
+ * Running aggregates for the ops snapshot, so routine snapshots avoid scanning credit_ledger on the hottest DO.
  *
  * `ledger_totals` (per kind: sum, first row time, row count) and `agent_usage_daily` (per day and
  * agent note: response rows, newest row time) are maintained by an AFTER INSERT trigger on
  * credit_ledger, so every writer, present and future, keeps them current without touching the
- * money path. Rows that predate the trigger are folded in once by `backfillOpsAggregates`
- * (rowid <= the cutoff recorded here); rows after it are the trigger's. Deleting a ledger row
- * never changes the totals, which is what lets `pruneUsageLedger` drop old usage rows.
+ * money path. The first ops snapshot also covers rows that predate the trigger.
  */
 export function ensureOpsAggregates(t: Tenant): void {
   const sql = t.ctx.storage.sql;
@@ -61,48 +59,29 @@ export function ensureOpsAggregates(t: Tenant): void {
             last_at = MAX(last_at, excluded.last_at);
       END;
     `);
-  const state = sql.exec<{ v: string }>(`SELECT v FROM ops_aggregate_state WHERE k = 'backfill_cutoff_rowid'`).toArray();
-  if (state.length === 0) {
-    const maxRowid = Number(
-      sql.exec<{ max_rowid: number | null }>(`SELECT MAX(rowid) AS max_rowid FROM credit_ledger`).one().max_rowid ?? 0,
-    );
-    sql.exec(`INSERT INTO ops_aggregate_state (k, v) VALUES ('backfill_cutoff_rowid', ?1)`, String(maxRowid));
-  }
 }
 
-/** Folds the ledger rows that predate the aggregate trigger into the aggregates, once (a full scan, off the money path). */
-export function backfillOpsAggregates(t: Tenant): void {
+/**
+ * CE-115: deleting the old cutoff after backfill let each cold start add the same rows again.
+ * Ignore any legacy cutoff. Only a committed rebuild marks this version complete. TenantDO
+ * retains credit_ledger in full (pruneUsageLedger trims daily tables only). Replace both
+ * aggregates together, including rows already counted by the trigger before this snapshot.
+ */
+function rebuildOpsAggregatesOnce(t: Tenant): void {
   const sql = t.ctx.storage.sql;
-  const cutoffRow = sql
-    .exec<{ v: string }>(`SELECT v FROM ops_aggregate_state WHERE k = 'backfill_cutoff_rowid'`)
-    .toArray()[0];
-  if (!cutoffRow) return;
-  const cutoff = Number(cutoffRow.v);
+  if (sql.exec("SELECT 1 FROM ops_aggregate_state WHERE k = 'rebuild_v1'").toArray().length) return;
   t.ctx.storage.transactionSync(() => {
-    if (cutoff > 0) {
-      sql.exec(
-        `INSERT INTO ledger_totals (kind, total_usd, first_at, row_count)
-           SELECT kind, COALESCE(SUM(amount_usd), 0), MIN(created_at), COUNT(*) FROM credit_ledger
-           WHERE rowid <= ?1 GROUP BY kind
-           ON CONFLICT(kind) DO UPDATE SET
-             total_usd = total_usd + excluded.total_usd,
-             first_at = MIN(COALESCE(first_at, excluded.first_at), excluded.first_at),
-             row_count = row_count + excluded.row_count`,
-        cutoff,
-      );
-      sql.exec(
-        `INSERT INTO agent_usage_daily (day, note, responses, last_at)
-           SELECT strftime('%Y-%m-%d', created_at / 1000, 'unixepoch') AS day, note, COUNT(*), MAX(created_at)
-           FROM credit_ledger
-           WHERE rowid <= ?1 AND kind = 'usage' AND note LIKE 'Agent %(%)'
-           GROUP BY day, note
-           ON CONFLICT(day, note) DO UPDATE SET
-             responses = responses + excluded.responses,
-             last_at = MAX(last_at, excluded.last_at)`,
-        cutoff,
-      );
-    }
-    sql.exec(`DELETE FROM ops_aggregate_state WHERE k = 'backfill_cutoff_rowid'`);
+    sql.exec(`
+      DELETE FROM ledger_totals;
+      DELETE FROM agent_usage_daily;
+      INSERT INTO ledger_totals (kind, total_usd, first_at, row_count)
+        SELECT kind, SUM(amount_usd), MIN(created_at), COUNT(*) FROM credit_ledger GROUP BY kind;
+      INSERT INTO agent_usage_daily (day, note, responses, last_at)
+        SELECT strftime('%Y-%m-%d', created_at / 1000, 'unixepoch') AS day, note, COUNT(*), MAX(created_at)
+        FROM credit_ledger WHERE kind = 'usage' AND note LIKE 'Agent %(%)'
+        GROUP BY day, note;
+      INSERT INTO ops_aggregate_state (k, v) VALUES ('rebuild_v1', 'done');
+    `);
   });
 }
 
@@ -401,7 +380,7 @@ export async function getOpsSnapshot(
   if (!profile) return null;
   const now = Date.now();
   pruneExpiredLeases(t, now);
-  backfillOpsAggregates(t);
+  rebuildOpsAggregatesOnce(t);
   pruneUsageLedger(t, now);
 
   const activeRows = t.ctx.storage.sql
