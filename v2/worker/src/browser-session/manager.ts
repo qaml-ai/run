@@ -1038,10 +1038,16 @@ export class BrowserSessionManager {
       }
       const live = this.live.get(row.id);
       if (live && live.credRunId === runId) {
-        await this.bestEffort("browser_session_credentials_failed", () => this.locked(row.id, () => this.applyCredentials(row.id, live, null)), { sessionId: row.id, runId });
+        await this.bestEffort("browser_session_credentials_failed", () => this.locked(row.id, async () => {
+          const current = this.store.get(row.id);
+          if (current?.status === "open" && sameInstance(current, row)) await this.applyCredentials(row.id, live, null);
+        }), { sessionId: row.id, runId });
       }
       // Between turns the object holds no socket: the next call reconnects (Chromium) or rebuilds (Kitesurf, cdp).
-      if (this.live.has(row.id) && !this.locks.has(row.id)) this.dropLive(row.id);
+      if (this.live.has(row.id) && !this.locks.has(row.id)) {
+        const current = this.store.get(row.id);
+        if (current?.status === "open" && sameInstance(current, row)) this.dropLive(row.id);
+      }
     }
   }
 
@@ -1253,9 +1259,17 @@ export class BrowserSessionManager {
       throw err;
     });
     const conn = new CdpConnection(socket);
+    const current = this.store.get(id);
+    if (current?.status !== "open" || !sameInstance(current, row)) {
+      conn.close();
+      throw new ApiError(410, "browser_session_closed", `browser_session_closed: session '${id}' is closed`);
+    }
     // A connection span, from connect to teardown: what a Kitesurf session is billed on.
     this.store.startConnectedSpan(id, this.now());
-    conn.onClose(() => this.store.endConnectedSpan(id, this.now()));
+    conn.onClose(() => {
+      const current = this.store.get(id);
+      if (current && sameInstance(current, row)) this.store.endConnectedSpan(id, this.now());
+    });
     const live: Live = {
       conn,
       driver,
@@ -1334,7 +1348,7 @@ export class BrowserSessionManager {
       this.startTimer(id, live);
       return live;
     } catch (err) {
-      this.dropLive(id);
+      if (this.live.get(id) === live) this.dropLive(id);
       throw err;
     }
   }

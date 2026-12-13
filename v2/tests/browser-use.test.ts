@@ -300,12 +300,12 @@ describe("Browser Use sessions", () => {
     });
   }
 
-  for (const reason of ["max_lifetime", "run_end"]) {
-    it("leaves a replacement open when a name is reused during " + reason, async () => {
+  for (const [reason, ephemeral] of [["max_lifetime", true], ["run_end", true], ["run_end", false]] as const) {
+    it(`leaves a replacement connected when a name is reused during ${reason} (ephemeral=${ephemeral})`, async () => {
       const { h, manager } = harness(false, 2);
       for (const name of ["a", "b"]) {
         h.remoteId = name;
-        await manager.open({ name, ephemeral: true }, ctx);
+        await manager.open({ name, ephemeral: name === "a" || ephemeral }, ctx);
         h.now += 1_000;
       }
       if (reason === "max_lifetime") h.now += SESSION_LIMITS.maxLifetimeMs;
@@ -313,11 +313,12 @@ describe("Browser Use sessions", () => {
         h.onPatch = async () => {};
         await manager.close("b", "closed_by_agent");
         h.remoteId = "replacement";
-        await manager.open({ name: "b" }, ctx);
+        await manager.open({ name: "b", ephemeral: false }, { ...ctx, runId: "next" });
       };
       if (reason === "run_end") await manager.onRunSettled(ctx.runId);
       else await manager.reap();
       assert.deepEqual(h.calls, ["POST", "POST", "PATCH", "PATCH", "POST"]);
+      assert.equal(h.browser.openConnections, 1);
       assert.equal(manager.store.get("b")?.remoteId, "replacement");
       assert.equal(manager.store.get("b")?.status, "open");
       assert.deepEqual(h.usage.map(({ bill }) => [bill.providerUsage?.providerSessionId, bill.closedBy]), [
@@ -325,6 +326,22 @@ describe("Browser Use sessions", () => {
       ]);
     });
   }
+
+  it("closes a successful stale reconnect without installing it over a replacement", async () => {
+    const { h, manager, restart } = harness();
+    await manager.open({ name: "s" }, ctx);
+    await manager.onRunSettled(ctx.runId);
+    const other = restart();
+    h.onGet = async () => {
+      await other.close("s", "closed_by_agent");
+      await other.open({ name: "s" }, ctx);
+    };
+    await assert.rejects(manager.snapshot("s", ctx, {}), { code: "browser_session_closed" });
+    assert.equal(h.browser.connections, 3);
+    assert.equal(h.browser.openConnections, 1);
+    assert.equal(manager.store.get("s")?.connectedSince, h.now);
+    assert.deepEqual(h.calls, ["POST", "GET", "PATCH", "POST"]);
+  });
 
   it("ignores a lost reconnect after the same name, run, timestamp and remote id are reused", async () => {
     const { h, manager, restart } = harness();
