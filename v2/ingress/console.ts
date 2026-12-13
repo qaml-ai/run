@@ -1332,6 +1332,20 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     return Response.json({ ok: true }, { headers });
   }
 
+  // Only a user-activated, same-origin navigation may initiate linking. Never accept a caller's bearer here.
+  if (pathname === "/console/auth/context/start" && request.method === "GET") {
+    if (request.headers.get("sec-fetch-site") !== "same-origin" || request.headers.get("sec-fetch-user") !== "?1" ||
+        request.headers.get("sec-fetch-dest") !== "document") return jsonError(403, "forbidden", "Connect from the Models page");
+    const loaded = await loadConsoleSession(request, env);
+    if (loaded instanceof Response) return loaded;
+    if (!loaded.session || !env.ADMIN_SECRET) return jsonError(401, "unauthorized", "Not signed in");
+    const response = await env.V2.fetch(new Request(new URL("/v2/providers/context/oauth/start", url.origin), {
+      method: "POST", redirect: "manual",
+      headers: { Authorization: "Bearer " + loaded.session.apiKey, "X-Admin-Key": env.ADMIN_SECRET },
+    }));
+    return attachCookie(response, loaded.cookie);
+  }
+
   // ---- 2. Authenticated v2 API proxy (/console/v2/* -> env.V2 /v2/*) ----
   const isV2Proxy =
     pathname === "/console/v2" ||

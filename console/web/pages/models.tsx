@@ -264,6 +264,7 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
   const [error, setError] = useState<string>();
   // Checked on Save, like every other form: each missing field says so beside it, and the first takes focus.
   const [checked, setChecked] = useState(false);
+  const scraper = provider === "context" || provider === "firecrawl";
   const custom = provider === "custom";
   const name = provider ? providerName(provider) : "";
   const secret = provider ? secretLabel(provider) : "Provider API key";
@@ -290,9 +291,9 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
         method: "PUT",
         body: {
           apiKey: apiKey.trim(),
-          ...(baseUrl.trim() ? { baseUrl: baseUrl.trim() } : {}),
+          ...(!scraper && baseUrl.trim() ? { baseUrl: baseUrl.trim() } : {}),
           // "Provider's default" clears a style the replaced key had; a new key just leaves it out.
-          ...(apiStyle !== "default" ? { apiStyle } : replacing?.apiStyle ? { apiStyle: null } : {}),
+          ...(scraper ? {} : apiStyle !== "default" ? { apiStyle } : replacing?.apiStyle ? { apiStyle: null } : {}),
         },
       });
       onSaved(targetSet);
@@ -369,26 +370,28 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
           </div>
           {custom && baseUrlField}
           <Advanced
-            contents={custom ? "API style, model key set" : "base URL, API style, model key set"}
+            contents={scraper ? "model key set" : custom ? "API style, model key set" : "base URL, API style, model key set"}
             open={advanced}
             onOpenChange={setAdvanced}
           >
-            {!custom && baseUrlField}
-            <div className="grid gap-2">
-              <div className="flex items-center gap-1">
-                <Label htmlFor={`${fieldId}-style`}>API style</Label>
-                <InfoTip label="About API style">
-                  The request format your endpoint expects. Leave it on the provider's default unless your base URL speaks another.
-                </InfoTip>
+            {!scraper && <>
+              {!custom && baseUrlField}
+              <div className="grid gap-2">
+                <div className="flex items-center gap-1">
+                  <Label htmlFor={`${fieldId}-style`}>API style</Label>
+                  <InfoTip label="About API style">
+                    The request format your endpoint expects. Leave it on the provider's default unless your base URL speaks another.
+                  </InfoTip>
+                </div>
+                <Select value={apiStyle} onValueChange={setApiStyle}>
+                  <SelectTrigger id={`${fieldId}-style`} className="w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="default">Provider's default</SelectItem>
+                    {API_STYLES.map(([style, label]) => <SelectItem key={style} value={style}>{label}</SelectItem>)}
+                  </SelectContent>
+                </Select>
               </div>
-              <Select value={apiStyle} onValueChange={setApiStyle}>
-                <SelectTrigger id={`${fieldId}-style`} className="w-full"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="default">Provider's default</SelectItem>
-                  {API_STYLES.map(([style, label]) => <SelectItem key={style} value={style}>{label}</SelectItem>)}
-                </SelectContent>
-              </Select>
-            </div>
+            </>}
             <div className="grid gap-2">
               <div className="flex items-center gap-1">
                 <Label htmlFor={`${fieldId}-set`} optional>Model key set</Label>
@@ -710,6 +713,59 @@ function ModelList({ models, own, keySet, onAddKey }: {
   );
 }
 
+function ContextConnection({ hasKey }: { hasKey: boolean }) {
+  const status = useApi<{ oauth: { connected: boolean; configured: boolean; status: string } }>("/v2/providers/context");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const oauth = status.data?.oauth;
+  const [confirming, setConfirming] = useState(false);
+  const pending = oauth?.status === "pending_revocation";
+  async function disconnect() {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api("/v2/providers/context/oauth", { method: "DELETE" });
+      await status.reload();
+    } catch (caught) {
+      setError((caught as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <SettingsSection title="Context.dev"
+      description="Read pages with web_fetch on your Context.dev credits. A saved Context.dev key takes priority over OAuth."
+      actions={oauth?.connected || pending
+        ? <Button variant="outline" disabled={busy} onClick={() => pending ? void disconnect() : setConfirming(true)}>
+            {pending ? "Retry disconnect" : "Disconnect Context.dev"}
+          </Button>
+        : <Button id="context-dev" variant="outline" disabled={!oauth?.configured}
+            onClick={() => window.location.assign("/console/auth/context/start")}>Connect with Context.dev</Button>}>
+      <AlertDialog open={confirming} onOpenChange={setConfirming}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Disconnect Context.dev?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This revokes the connection on all devices that share it. Saved API keys stay in place.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={disconnect}>Disconnect</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <ErrorAlert error={status.error ?? error} />
+      {oauth && <p className="text-muted-foreground text-sm">
+        {hasKey && "API key saved. "}{pending ? "Disconnected locally. Retry to revoke access on Context.dev."
+          : oauth.status === "reconnect_required" ? "Reconnect required. Connect with Context.dev again."
+          : oauth.connected ? "OAuth connected." : oauth.configured ? "OAuth disconnected." : "OAuth is unavailable on this deployment."}
+      </p>}
+    </SettingsSection>
+  );
+}
+
 export function ModelsPage() {
   const [keySet, setKeySet] = useState("");
   const providersPath = keySet ? `/v2/key-scopes/${encodeURIComponent(keySet)}/providers` : "/v2/providers";
@@ -767,6 +823,7 @@ export function ModelsPage() {
           onRemove={entry => { setRemoving(entry); setConfirming(true); }}
           onKeySet={setKeySet}
         />
+        {!keySet && <ContextConnection hasKey={own.has("context")} />}
         <ModelList models={modelsRes.data} own={own} keySet={keySet} onAddKey={provider => setDialog({ provider })} />
       </SettingsSections>
       {dialog && (
@@ -786,7 +843,9 @@ export function ModelsPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>Remove your {removingName} key?</AlertDialogTitle>
             <AlertDialogDescription>
-              {keySet
+              {removing?.provider === "context" || removing?.provider === "firecrawl"
+                ? `web_fetch will skip this ${removingName} key and use the next available option.`
+                : keySet
                 ? `Agents in model key set ${keySet} can't use ${removingName} models until you add a key again.`
                 : `${removingName} models that are included go back to billing your credit. Models that need your key stop working.`}
             </AlertDialogDescription>

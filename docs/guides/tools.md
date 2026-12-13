@@ -369,9 +369,16 @@ internal address (`invalid_webhook_url`). Webhook tools refuse redirects. MCP se
 the server's own host or `allowedHosts`; a POST follows only `307` and `308`. The `Authorization` header, vault
 credentials and every custom header go only to the server's own origin: a hop to another origin carries only the MCP
 protocol headers, and the run records a `run_warning` (`mcp_redirect_credentials_dropped`). `web_fetch` takes HTTP and HTTPS URLs on public
-hosts, checks each of up to 5 redirects, has 30 seconds, and returns up to `maxChars` characters of the body (default
+hosts, checks up to 5 redirects on direct requests, has 30 seconds, and returns up to `maxChars` characters of the body (default
 16,000), reading at most 2 MiB. The agent's `network` policy limits `web_fetch`, `web_search` and MCP redirects,
 but not webhook tools or an MCP server's configured URL.
+
+With a scraper configured, `web_fetch` sends the requested URL to Context.dev first, then Firecrawl if
+configured and needed, then fetches directly. Scrapers return Markdown. The Context.dev API key takes
+priority over OAuth. Delete the key to resume OAuth. OAuth refreshes before expiry and once on a 401.
+Scoped agents use only keys in their scope. An agent with a network policy or fetch domain lists always
+fetches directly so camelRun can check every redirect. Scrapers handle their own redirects.
+Each provider bills your account directly, including any chargeable partial results before fallback.
 
 ## Network policy: `network`
 

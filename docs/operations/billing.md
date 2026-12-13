@@ -297,7 +297,8 @@ A **prepaid tenant** pays for:
   that path, like a process crash, still needs provider-side usage reconciliation.
 - **Agent time**, $0.01 per hour an agent spends in a run (model calls and tool
   execution, not idle loaded time), metered continuously, with or without its own key.
-- **Web searches and page renders** on the platform's keys (`platformKeys.exa`,
+- **v2 web_fetch** uses only your Context.dev or Firecrawl credentials. No platform render charge applies.
+- **Legacy web searches and page renders** on the platform's keys (`platformKeys.exa`,
   `.brave`, `.parallel`, `.firecrawl`), at the answering provider's price per
   search ($0.007, $0.005, $0.001) and $0.00083 per page `web_fetch` has Firecrawl
   render. The hour's usage entry counts them (`searches`, `renders`, and their

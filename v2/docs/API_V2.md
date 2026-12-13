@@ -142,6 +142,23 @@ older grants and unused codes that predate the change and have no account ID.
     that record only, never the platform's key, and costs nothing. An agent with a key scope uses the scope's record
     and, without one, fails with `search_provider_key_missing`; an agent without a key scope and with no record uses
     the platform's key at the platform price. Cloudflare's providers (`cloudflare-*`) always run on camelRun's account.
+  - `PUT /v2/providers/context` or `/v2/providers/firecrawl` takes `{ apiKey }` for web_fetch. DELETE removes
+    that key. Both support the same key-scoped routes. GET `/v2/providers/context` returns
+    `{ provider: "context", apiKeyConfigured, oauth: { configured, connected, status, expiresAt } }` without secrets.
+    Timestamps are Unix milliseconds. OAuth is account-wide.
+  - `POST /v2/providers/context/oauth/start` returns a console link `{ authorizeUrl }` or 503
+    `context_oauth_not_configured`. Open the URL and click Connect with Context.dev in the intended team.
+    The console binds the latest attempt to that browser with a ten-minute HttpOnly cookie.
+    `GET /v2/providers/context/oauth/callback` consumes state once and exchanges the code with S256 PKCE.
+    Success redirects to `/console/models`. Invalid state returns 400 and exchange failure returns 502.
+    `DELETE /v2/providers/context/oauth` clears OAuth and pending state, attempts revocation and returns
+    `{ deleted: true, revoked }`. A failed revocation leaves encrypted tokens disabled with status
+    `pending_revocation`. Repeat DELETE to retry. A rejected refresh grant changes `connected` to
+    `reconnect_required` in the status field. Otherwise an unlinked account shows `disconnected`.
+    Context.dev revocation covers other grants on the same connection too.
+  - Hosted MCP uses `admin_providers_read` action `get_context` and `admin_providers_write` actions
+    `put_provider`, `delete_provider` (provider `context` or `firecrawl`), `start_context_oauth` and
+    `disconnect_context_oauth`. Writes require `confirm: true`.
   - `PUT /v2/providers/browser-use` (or `/v2/key-scopes/:scope/providers/browser-use`) takes `{ apiKey }` for
     Browser Use Cloud sessions. The key is sealed and write-only. Scoped sessions require their own record.
   - `PUT /v2/providers/cdp` (or `/v2/key-scopes/:scope/providers/cdp`): the account's own browser, for agents with

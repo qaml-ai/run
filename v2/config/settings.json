@@ -490,6 +490,30 @@
       }
     },
     {
+      "name": "CONTEXT_OAUTH_CLIENT_ID",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "web_fetch",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "Context.dev server app client id for web_fetch OAuth on the Worker running TenantDO"
+    },
+    {
+      "name": "CONTEXT_OAUTH_CLIENT_SECRET",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "web_fetch",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "Context.dev server app client secret for web_fetch OAuth on the Worker running TenantDO"
+    },
+    {
       "name": "CONSOLE_OAUTH_PROOF",
       "kind": "var",
       "workers": [

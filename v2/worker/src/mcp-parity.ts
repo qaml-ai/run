@@ -64,7 +64,11 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "GET /v2/tokens": ["account_read/list_tokens", "admin_keys_read/list_tokens"],
   "DELETE /v2/tokens/:id": "admin_keys_write/revoke_token",
 
-  // ---- Models & Providers (8) ----
+  // ---- Models & Providers ----
+  "GET /v2/providers/context": "admin_providers_read/get_context",
+  "POST /v2/providers/context/oauth/start": "admin_providers_write/start_context_oauth",
+  "DELETE /v2/providers/context/oauth": "admin_providers_write/disconnect_context_oauth",
+  "GET /v2/providers/context/oauth/callback": { allow: "N/A: Context.dev browser redirect with single-use state.", category: "na" },
   "PUT /v2/providers/:provider": "admin_providers_write/put_provider",
   "GET /v2/providers": ["account_read/list_providers", "admin_providers_read/list_providers"],
   "DELETE /v2/providers/:provider": "admin_providers_write/delete_provider",
@@ -623,6 +627,8 @@ export const CONSOLE_ACTION_PARITY: Record<string, ConsoleParityEntry> = {
   "GET /v2/tokens": "GET /v2/tokens",
   "POST /v2/tokens": "POST /v2/tokens",
   "DELETE /v2/tokens/:id": "DELETE /v2/tokens/:id",
+  "GET /v2/providers/context": "GET /v2/providers/context",
+  "DELETE /v2/providers/context/oauth": "DELETE /v2/providers/context/oauth",
   "GET /v2/providers": "GET /v2/providers",
   "PUT /v2/providers/:provider": "PUT /v2/providers/:provider",
   "DELETE /v2/providers/:provider": "DELETE /v2/providers/:provider",

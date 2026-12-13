@@ -14,6 +14,7 @@ import { assertUrlHostAllowed, type NetworkPolicy } from "../lib/network-policy.
 import { CHARS_PER_TOKEN, domainRefusal, urlNotAllowed, type WebToolsPolicy } from "../lib/web-tool-policy.ts";
 import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { ApiError, type AgentConfig, type CustomToolSpec, type Env } from "../types.ts";
+import { scrapePage, type ScrapeCredential } from "./web-scrape.ts";
 
 const MAX_WEB_FETCH_REDIRECTS = 5;
 const UTF8_DECODER = new TextDecoder("utf-8");
@@ -60,7 +61,7 @@ async function readResponseTextPrefix(res: Response, maxBytes: number): Promise<
 
 export async function executeWebFetch(
   args: { url: string; maxChars?: number },
-  opts?: { signal?: AbortSignal; fetcher?: Fetcher; network?: NetworkPolicy; webTools?: WebToolsPolicy["fetch"] },
+  opts?: { signal?: AbortSignal; fetcher?: Fetcher; credential?: ScrapeCredential; network?: NetworkPolicy; webTools?: WebToolsPolicy["fetch"] },
 ): Promise<{ url: string; status: number; contentType: string; body: string }> {
   const requested =
     typeof args.maxChars === "number" && Number.isFinite(args.maxChars) && args.maxChars > 0
@@ -84,6 +85,11 @@ export async function executeWebFetch(
         return url;
       }
     : assertSafeBrowserUrl;
+  // Scrapers follow redirects themselves. When policy needs per-hop checks only the direct path can enforce it.
+  if (opts?.credential && !network && !rules?.allowedDomains && !rules?.blockedDomains) {
+    const page = await scrapePage(validate(args.url).href, opts.credential, fetcher, signal);
+    if (page) return { ...page, body: page.body.slice(0, maxChars) };
+  }
   const { response, finalUrl } = await fetchWithValidatedRedirects(
     fetcher,
     args.url,

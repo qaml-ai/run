@@ -36,7 +36,7 @@ import { allowsNoHost, urlHostAllowed } from "../lib/network-policy.ts";
 import { sandboxBuildSpec, sandboxServices } from "../lib/sandbox-env.ts";
 import type { VmPrewarmMode } from "../lib/vm-prewarm.ts";
 import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
-import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordCommitState, recordFilesChanged, recordWebSearch, renewConcurrencySlotForCommand, searchCredentials, toolTracker } from "./engine-billing.ts";
+import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordCommitState, recordFilesChanged, recordWebSearch, renewConcurrencySlotForCommand, searchCredentials, toolKeyScope, toolTracker } from "./engine-billing.ts";
 import { prepareHistoryIndex } from "./engine-history.ts";
 import { runSpendUsd, accrueTrackerAgentTime, getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
 import { handleInputCancelled, handleInputRequired, raiseCmaThreadCreated } from "./engine-runs.ts";
@@ -464,8 +464,11 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
         { open: true },
       ),
       execute: async (args, _api, context) => {
-        const { network, webTools } = t.host.getConfig();
+        const config = t.host.getConfig();
+        const { network, webTools } = config;
         const fetched = await executeWebFetch(args, {
+          credential: (provider, rejected) => getTenantStub(t.host.env, config.tenantId)
+            .scrapeCredential(provider, toolKeyScope(t, config), rejected),
           signal: context.abortSignal,
           ...(network ? { network } : {}),
           ...(webTools?.fetch ? { webTools: webTools.fetch } : {}),
