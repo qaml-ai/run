@@ -10,14 +10,14 @@ afterEach(() => cleanup());
 describe("v2 console navigation", () => {
   it("lists the main nav in two fixed groups", () => {
     expect(WATCH_NAV.map(item => item.label)).toEqual(["Overview", "Agents", "Usage"]);
-    expect(BUILD_NAV.map(item => item.label)).toEqual(["Definitions", "Repositories", "Integrations"]);
-    expect(SETTINGS_NAV.map(item => item.label)).toEqual(["API keys", "Models", "Billing", "Team", "Account"]);
+    expect(BUILD_NAV.map(item => item.label)).toEqual(["API keys", "Models", "Definitions", "Repositories", "Integrations"]);
+    expect(SETTINGS_NAV.map(item => item.label)).toEqual(["Billing", "Team", "Account"]);
     expect(SETTINGS_ITEM.label).toBe("Settings");
 
     expect(WATCH_NAV.map(item => item.to)).toEqual(["", "agents", "usage"]);
-    expect(BUILD_NAV.map(item => item.to)).toEqual(["definitions", "repos", "integrations/channels"]);
-    expect(SETTINGS_NAV.map(item => item.to)).toEqual(["settings/api-keys", "settings/models", "settings/billing", "settings/team", "settings/account"]);
-    expect(SETTINGS_ITEM.to).toBe("settings/api-keys");
+    expect(BUILD_NAV.map(item => item.to)).toEqual(["api-keys", "models", "definitions", "repos", "integrations/channels"]);
+    expect(SETTINGS_NAV.map(item => item.to)).toEqual(["settings/billing", "settings/team", "settings/account"]);
+    expect(SETTINGS_ITEM.to).toBe("settings/billing");
   });
 
   it("routes every place, and unknown paths to not found", () => {
@@ -44,8 +44,8 @@ describe("v2 console navigation", () => {
       "integrations/webhooks": { page: "webhooks", area: "console", nav: "integrations/channels", tabs: "integrations" },
       "integrations/nope": notFound,
       "settings/account": { page: "account", area: "settings", nav: "settings/account" },
-      "settings/api-keys": { page: "api-keys", area: "settings", nav: "settings/api-keys" },
-      "settings/models": { page: "models", area: "settings", nav: "settings/models" },
+      "api-keys": { page: "api-keys", area: "console", nav: "api-keys" },
+      "models": { page: "models", area: "console", nav: "models" },
       "settings/billing": { page: "billing", area: "settings", nav: "settings/billing" },
       "settings/team": { page: "team", area: "settings", nav: "settings/team" },
       "settings/nope": notFound,
@@ -63,14 +63,17 @@ describe("v2 console navigation", () => {
 
   it("redirects old URLs to their new homes, keeping the query", () => {
     const redirects = [
-      ["tokens", "", "settings/api-keys"],
-      ["models", "", "settings/models"],
+      ["tokens", "", "api-keys"],
+      ["settings/api-keys", "?source=guide", "api-keys?source=guide"],
+      ["settings/models", "", "models"],
+      ["settings", "?tab=api-keys&source=guide", "api-keys?source=guide"],
+      ["settings", "?section=models", "models"],
       ["billing", "", "settings/billing"],
       ["billing", "?checkout=success&session=cs_1", "settings/billing?checkout=success&session=cs_1"],
       ["team", "?invite=1", "settings/team?invite=1"],
       ["account", "", "settings/account"],
-      ["settings", "", "settings/api-keys"],
-      ["settings", "?source=menu", "settings/api-keys?source=menu"],
+      ["settings", "", "settings/billing"],
+      ["settings", "?source=menu", "settings/billing?source=menu"],
       ["telemetry", "", "settings/account"],
       ["channels", "", "integrations/channels"],
       ["webhooks", "?x=1", "integrations/webhooks?x=1"],
@@ -87,7 +90,12 @@ describe("v2 console navigation", () => {
       expect(redirectFor(path, search), `/console/${path}${search}`).toBe(destination);
     }
 
+    expect(redirectFor("settings", "?from=docs", "#models")).toBe("models?from=docs");
+    expect(redirectFor("settings", "", "#api-keys")).toBe("api-keys");
+    expect(redirectFor("settings/api-keys", "?source=team", "#rotate")).toBe("api-keys?source=team#rotate");
+
     const currentPaths = [
+      "models", "api-keys", "settings/models/extra",
       "", "overview", "agents", "agents/agt_1/runs", "settings/billing", "settings/team",
       "integrations/channels", "start", "nope", "constructor", "toString",
     ];
@@ -114,7 +122,8 @@ describe("v2 console navigation", () => {
     expect(documentTitle("repos")).toBe("Repositories · camelRun");
     expect(documentTitle("", true)).toBe("Get started · camelRun");
     expect(documentTitle("")).toBe("Overview · camelRun");
-    expect(documentTitle("settings/api-keys")).toBe("API keys · Settings · camelRun");
+    expect(documentTitle("api-keys")).toBe("API keys · camelRun");
+    expect(documentTitle("models")).toBe("Models · camelRun");
     expect(documentTitle("settings/billing")).toBe("Billing · Settings · camelRun");
     expect(documentTitle("integrations/webhooks")).toBe("Webhooks · Integrations · camelRun");
     expect(documentTitle("agents/agt_1/runs")).toBe("Agents · camelRun");
@@ -144,20 +153,20 @@ describe("v2 console navigation", () => {
     expect(link("Overview").getAttribute("aria-current")).toBe("page");
     overview.unmount();
 
-    render(<SettingsNav current="settings/api-keys" teams />);
+    render(<SettingsNav current="settings/billing" teams />);
     expect(link("Back to console").getAttribute("href")).toBe("/console/");
     expect(link("Account").getAttribute("href")).toBe("/console/settings/account");
-    expect(link("API keys").getAttribute("href")).toBe("/console/settings/api-keys");
-    expect(link("API keys").getAttribute("aria-current")).toBe("page");
-    expect(link("Models").getAttribute("href")).toBe("/console/settings/models");
+    expect(screen.queryByRole("link", { name: "API keys" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Models" })).toBeNull();
+    expect(link("Billing").getAttribute("aria-current")).toBe("page");
     expect(link("Billing").getAttribute("href")).toBe("/console/settings/billing");
     expect(link("Team").getAttribute("href")).toBe("/console/settings/team");
   });
 
   it("keeps the other Settings links when teams are off", () => {
-    render(<SettingsNav current="settings/api-keys" teams={false} />);
+    render(<SettingsNav current="settings/billing" teams={false} />);
     const nav = within(screen.getByRole("navigation", { name: "Settings" }));
-    expect(nav.getAllByRole("link").map(link => link.textContent)).toEqual(["API keys", "Models", "Billing", "Account"]);
+    expect(nav.getAllByRole("link").map(link => link.textContent)).toEqual(["Billing", "Account"]);
   });
 
   it("shows Get started's progress card with the next step's short label, and hides it once every step is done", () => {

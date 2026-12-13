@@ -547,7 +547,7 @@ function RemoveDialog({ member, teamName, onClose, onRemove }: {
               <span className="text-muted-foreground grid text-[13px]/5 text-pretty">
                 <span className={cn("col-start-1 row-start-1", revokeKeys && "invisible")}>
                   {one ? "The key" : "The keys"} {named} {one ? "keeps" : "keep"} working for anyone who has a copy, {first} included.
-                  To lock {first} out without breaking anything, use Rotate key on <Link to="settings/api-keys" className={LINK}>API keys</Link> to
+                  To lock {first} out without breaking anything, use Rotate key on <Link to="api-keys" className={LINK}>API keys</Link> to
                   replace {one ? "it" : "them"}.
                 </span>
                 <span className={cn("col-start-1 row-start-1", !revokeKeys && "invisible")}>
@@ -559,7 +559,7 @@ function RemoveDialog({ member, teamName, onClose, onRemove }: {
         )}
         {tokens.error && (
           <p className="text-muted-foreground text-[13px]/5 text-pretty">
-            Couldn't check which API keys {first} made. After removing them, review the keys on <Link to="settings/api-keys" className={LINK}>API keys</Link>.
+            Couldn't check which API keys {first} made. After removing them, review the keys on <Link to="api-keys" className={LINK}>API keys</Link>.
           </p>
         )}
         <AlertDialogFooter>

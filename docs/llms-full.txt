@@ -2,10 +2,10 @@
 
 The hosted API is https://run.camelai.com/v2. For setup with a coding agent,
 start with https://run.camelai.com/SKILL.md. Use a `cr_live_…` tenant API key
-from https://run.camelai.com/console/tokens in `CAMELRUN_API_KEY`, or sign in to
+from https://run.camelai.com/console/api-keys in `CAMELRUN_API_KEY`, or sign in to
 Hosted MCP at https://run.camelai.com/mcp.
 
-The default model is `azure/gpt-6-luna` (unless overridden in account settings).
+The default model is `azure/gpt-6-luna` (unless overridden in [Models](https://run.camelai.com/console/models)).
 All new signups get $1 of free starter credit (which on platform keys covers
 only `azure/gpt-6-luna`) and $5 of infrastructure credit for bring-your-own-key
 (BYOK) runs; other models (including `claude-*` and `gpt-*` on compatibility
@@ -46,7 +46,7 @@ codex mcp add camelrun --url https://run.camelai.com/mcp && codex mcp login came
 
 ## 1. Get an API key
 
-Sign in to the console at <https://run.camelai.com/console> and create an API
+Sign in to the console at <https://run.camelai.com/console/api-keys> and create an API
 key, then export it:
 
 ```sh

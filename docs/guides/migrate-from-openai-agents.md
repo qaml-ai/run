@@ -5,7 +5,7 @@ camelRun serves OpenAI's hosted Agents API (the beta behind `client.beta.agents`
 two settings:
 
 - **`baseURL`**: `https://run.camelai.com/openai/v1`.
-- **The API key**: a camelRun API key (`cr_live_…`). Make one in the [console](https://run.camelai.com/console).
+- **The API key**: a camelRun API key (`cr_live_…`). Make one in the [console](https://run.camelai.com/console/api-keys).
 
 ```ts
 import OpenAI from "openai";

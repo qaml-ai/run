@@ -19,7 +19,7 @@ codex mcp add camelrun --url https://run.camelai.com/mcp && codex mcp login came
 
 ## 1. Get an API key
 
-Sign in to the console at <https://run.camelai.com/console> and create an API
+Sign in to the console at <https://run.camelai.com/console/api-keys> and create an API
 key, then export it:
 
 ```sh

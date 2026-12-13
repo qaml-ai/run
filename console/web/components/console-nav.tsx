@@ -44,7 +44,7 @@ export function NeedsYouCount({ count }: { count: number }) {
 }
 
 /**
- * The main nav: what you watch (Overview, Agents, Usage), a rule, then the building blocks (Definitions,
+ * The main nav: what you watch (Overview, Agents, Usage), a rule, then the building blocks (API keys, Models, Definitions,
  * Repositories, Integrations). `current` is the `to` of the place shown; `overviewTo` is where Overview goes
  * ("overview" while home is still Get started, so the item always opens the real Overview). Agents carries how many
  * agents need you.
@@ -82,7 +82,7 @@ export function FootNav() {
   );
 }
 
-/** The Settings area's sidebar: the way back, the eyebrow, then its four pages. */
+/** The Settings area's sidebar: the way back, the eyebrow, then its pages. */
 /** With teams off (no `team` on `/v2/me`) there is no Team page. */
 export function SettingsNav({ current, teams = true }: { current?: string; teams?: boolean }) {
   return (

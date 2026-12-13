@@ -398,7 +398,7 @@ describe("billing settings", () => {
     renderBilling({ balanceUsd: 0, infraCreditUsd: 5 });
 
     expect(screen.getByRole("status").textContent).toBe("Included models need credit. Agents on your own model key still run.");
-    expect(screen.getByRole("link", { name: "or add a model key" }).getAttribute("href")).toBe("/console/settings/models");
+    expect(screen.getByRole("link", { name: "or add a model key" }).getAttribute("href")).toBe("/console/models");
     expect(screen.getByText("+$5.00")).toBeTruthy();
     expect(screen.getByText("for agents using your own model key")).toBeTruthy();
   });
