@@ -168,7 +168,40 @@ describe("unit: provider-agnostic outputSchema withholding & runaway-output guar
     assert.equal(payloadHasTools({ tools: [] }), false);
   });
 
-  it("detectRepetitionLoop catches degenerate cycles, ignores normal varied prose/code, and skips toolcall_delta", () => {
+  it("keeps interleaved tool arguments separate and checks inside large deltas", () => {
+    const guard = new RunawayOutputGuard();
+    const observe = (contentIndex: number, delta: string) =>
+      guard.observe({ type: "toolcall_delta", contentIndex, delta, partial: {} as never });
+    const half = "? 1".repeat(7000);
+    assert.equal(observe(0, half), null);
+    assert.equal(observe(1, half), null);
+    assert.equal(observe(1, "unrelated"), null);
+    assert.equal(observe(0, half + 'end"}')?.repetition?.period, 3);
+  });
+
+  it("allows large streamed tool arguments, including exact fixture patterns", () => {
+    const rows = (line: (i: number) => string) => Array.from({ length: 4000 }, (_, i) => line(i)).join("\n");
+    const fixtures = {
+      code: rows(i => 'import { item' + i + ' } from "./items/item' + i + '";'),
+      html: rows(i => '<div id="row-' + i + '"><span>value</span></div>'),
+      svg: '<path d="M0 0L1 1"/>'.repeat(5000),
+      json: JSON.stringify(Array.from({ length: 4000 }, (_, id) => ({ id, active: true, label: "example" }))),
+      base64: Buffer.alloc(90_000).toString("base64"),
+      csv: "0,0,0,0,0,0,0,0,0,0\n".repeat(5000),
+      block: " ".repeat(80_000) + rows(i => " ".repeat(80) + "case " + i + ": break;"),
+    };
+    for (const [path, content] of Object.entries(fixtures)) {
+      assert.ok(content.length > 80_000, path);
+      const guard = new RunawayOutputGuard();
+      const args = JSON.stringify({ path, content });
+      for (let off = 0; off < args.length; off += 113) {
+        const delta = args.slice(off, off + 113);
+        assert.equal(guard.observe({ type: "toolcall_delta", contentIndex: 0, delta, partial: {} as never }), null, path);
+      }
+    }
+  });
+
+  it("detectRepetitionLoop catches degenerate cycles, ignores normal varied prose/code, and allows modest tool argument repetition", () => {
     const normal = Array.from({ length: 200 }, (_, i) => `Step ${i}: check file_${i}.ts -> result=${i * 37}\n`).join("");
     assert.equal(detectRepetitionLoop(normal), null);
     assert.equal(detectRepetitionLoop("=".repeat(200)), null, "short divider must not false-positive");
@@ -584,6 +617,45 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
         (run.usage.outputTokens ?? 0) < 10_000,
         `expected bounded outputTokens, got ${run.usage.outputTokens}`,
       );
+    } finally {
+      await camel.close();
+    }
+  });
+
+  it("aborts a bash argument loop before the provider finishes the call (CE-124)", async () => {
+    capturedRequests.length = 0;
+    const camel = await newClient("runaway-bash");
+    let upstreamDone: ReturnType<typeof streamUntilClientAborts> | undefined;
+    try {
+      activeHandler = async (_body, res) => {
+        const args = JSON.stringify({ command: "echo " + "? 1".repeat(29_000) });
+        function* loop() {
+          for (let off = 0; off < args.length; off += 128) {
+            const slice = args.slice(off, off + 128);
+            const call = {
+              index: 0,
+              ...(off === 0 ? { id: "call_loop", type: "function" } : {}),
+              function: { ...(off === 0 ? { name: "bash" } : {}), arguments: slice },
+            };
+            const delta = { role: off === 0 ? "assistant" : undefined, tool_calls: [call] };
+            yield { chars: slice.length, sse: sseChunk({
+              id: "chatcmpl-bash-loop", choices: [{ index: 0, delta, finish_reason: null }],
+            }) };
+          }
+        }
+        upstreamDone = streamUntilClientAborts(res, loop(), "data: [DONE]\n\n", { gateChars: 45_000 });
+        await upstreamDone;
+      };
+      const agent = await camel.agents.upsert("runaway-bash-agent", {
+        model: "openrouter/deepseek/deepseek-v4.1-flash",
+        builtins: ["bash"],
+      });
+      const run = await agent.run("Trigger bash argument loop", { throwOnError: false });
+      assert.equal(run.status, "failed");
+      assert.equal(errorCodeOf(run.error), "runaway_output");
+      assert.match(JSON.stringify(run.error), /3-char pattern across \d+ chars in toolcall/);
+      assert.equal(capturedRequests.length, 1);
+      assert.ok((await upstreamDone)?.clientAborted);
     } finally {
       await camel.close();
     }
