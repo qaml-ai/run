@@ -73,6 +73,13 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   manage billing" note, no Add credit, no card or change buttons, and notices ask them to ask an admin instead.
 - **Home** (`/console/`) is Get started until its three steps are done or skipped (a per-account flag in localStorage;
   `web/lib/onboarding.ts`), then Overview. `/start` always opens Get started; `?start=code` opens step 3.
+- **Overview** opens on its four figures, straight under the header: Spend · 30 days, Model calls today, Running now,
+  Failed · 24h. Then Daily spend beside Top models (halves at 1024, 2:1 from 1280), then the Agents panel (running
+  first, then by last run). Failures are said once, in Failed · 24h: the number of agents, red above 0, and "Show
+  them" to Agents › Failed · 24h. No panel repeats them and the Agents panel doesn't lift them out of last-run order;
+  a failed row's Last run reads "Model error · 2m ago". Model ids on Overview drop their provider
+  ("claude-sonnet-4-5"). With nothing run in 60 days and no failure, one empty state stands in for the figures and
+  charts.
 - **URLs:** an agent's tabs (`/agents/:id/runs|files|schedules|settings`, none is Chat), a repository's
   (`/repos/:id/files|history`) and Integrations' (`/integrations/channels|webhooks`) are link tabs with their own URLs.
   A run opens as `?run=`, a definition as `definitions?edit=`, a channel as `integrations/channels?channel=<id>`,
@@ -144,7 +151,7 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   the primary style. `PixelButton` only for sign-in, the first-key moment and checkout.
 - **Disclosure.** `Collapsible`, `Accordion` and `Advanced` animate height and opacity in 150ms ease-out, both ways,
   and snap under reduced motion. Progressive disclosure first: what it is, why, one action; the rest nested.
-- **Data.** `CodeBlock` (header bar, copy, folds past 320px; the only thing besides tab rows that scrolls sideways),
+- **Data.** `CodeBlock` (header bar, copy, folds past 320px; with tab rows and a tool approval's long argument values, the only things that scroll sideways),
   `Tag` (data in a box, mono, its own case), `RelativeTime` (relative, with the absolute time in a tooltip), and
   `web/lib/format.ts` (money to 2 decimals and "<$0.01", 4 decimals only in tooltips; tokens compact, "56.6K"; history
   dates "Nov 30, 10:16 PM"). Charts are plain SVG bars on Overview and Usage only, one per UTC day, with a tooltip per
@@ -172,18 +179,39 @@ One standard, in `components/ui/table.tsx`, for every table:
 ## Status
 
 `web/lib/status.ts` and `Status` (`components/status.tsx`). A badge (Silkscreen, `StatusBadge`) only for a state that is
-live or needs you: Running (blue pixel), Needs input (ink), Failed (red), Queued, and plan names. Normal states are
-muted words, never a badge and never blank: an agent reads its latest run (Needs input, Running and Failed are badges,
-in that order), and is otherwise "Idle", one word everywhere, whether its latest run finished or it has none to report
-(lists' "Last run" then shows "–"; agents report from their next run after the update that added it), a finished run
-"Done", a cancelled one "Stopped", a
-channel "Ready" or "Off" (its Needs setup, Not paired, Disconnected and Can't reply are badges), a webhook "Ready" or
-"Off" (Failed when its latest delivery failed). One word per state: "Running", never "Working" or "busy". Failures
-show their class and time ("Model error · 2h ago", "Server error (500) · 2h ago"); the message is in the run sheet.
+live or needs you: Running (blue pixel), Failed (red), Queued, and plan names. Normal states are muted words, never a
+badge and never blank: an agent reads its latest run (Waiting, then Running, then Failed), and is otherwise "Idle", one
+word everywhere, whether its latest run finished or it has none to report (lists' "Last run" then shows "–"; agents
+report from their next run after the update that added it), a finished run "Done", a cancelled one "Stopped", one
+paused for a reply "Waiting", a channel "Ready" or "Off" (its Needs setup, Not paired, Disconnected and Can't reply
+are badges), a webhook "Ready" or "Off" (Failed when its latest delivery failed). One word per state: "Running", never
+"Working" or "busy". Failures show their class and time ("Model error · 2h ago", "Server error (500) · 2h ago"); the
+message is in the run sheet.
 
-**Needs you** is an agent waiting for an answer or whose latest run failed. It's the same set everywhere: the panel
-that opens Overview while there are any, the Agents list's line and filter, and the count on the sidebar's Agents item
-(an ink square and the number; a square on the phone's menu button).
+**Waiting** is an agent whose latest run paused for a reply (`input_required`: an `ask_human` question, a tool
+approval, an MCP form or sign-in, a tool the account's app runs). It's a normal state, not an alarm, because the reply
+is rarely the reader's to give: in a channel conversation the person who wrote replies there; for a user the account's
+app named (the run's `actor`), only that app may reply; only when no one was named can anyone on the account. The list
+API doesn't say which, so nothing claims it's the reader's job and nothing hides it either (`web/lib/inputs.ts` reads
+each one's run and input):
+
+- Overview has no panel for it: the Agents panel keeps waiting agents in their place, muted, and its title row links
+  "21 waiting for a reply" to the Agents list's **Waiting** filter.
+- Under Waiting, a line says "Under each status: who's expected to reply", and each row shows its question and who's
+  expected to reply ("You or your app replies", "Your app's user replies", "Sender replies in Slack") with the time.
+  A list slot says who's *expected* to reply, so with no one named it never says "Anyone on your account": most of
+  those are an app's conversation whose app named no user. Only the agent's page says who *can* reply. A channel's
+  waiting conversations fold into one row per channel at the end ("Senders reply in Slack"), as quiet ones do under
+  All, so the rows left on their own are the ones that may be the reader's.
+- On the agent's Chat, the card says what it asks, who replies, and "With no reply by <date>, it goes on without one"
+  (inputs expire after 14 days). It offers Reply (the agent's suggested replies as buttons first) or Approve and Deny
+  only where the console may: at once when no one was named, behind "Reply here instead" in a channel conversation,
+  not at all for an app's user (the API refuses the console there; the card links the docs). Typing in the composer
+  while a question is open says that sending cancels it.
+- The word is **reply** ("Waiting for a reply", "Reply here instead"), never "needs input", "needs you" or "answer".
+
+Until the API says who an input is addressed to, the count on the sidebar's Agents item (an ink square and the
+number; a square on the phone's menu button) holds only the agents whose **latest run failed**.
 
 ## Copy
 
@@ -209,6 +237,7 @@ name an API term when someone needs it. En dash "–" for an empty value.
 | vm time, sandbox time, agent time | **Running time** ("agents at work"), the last row of any model list, under a rule |
 | responses | **Model calls** |
 | compact, reset context, abort, fork | **Summarize history, Clear conversation, Stop run, Duplicate** |
+| `input_required`, a pending input, `ask_human` | **Waiting**, **waiting for a reply**; what it asks is its **question** (an **approval** for a tool); never "needs input" or "needs you" |
 | usage tier | **Plan** |
 | concurrency | **Running at once** ("2 of 10") |
 | balance | **Credit** |

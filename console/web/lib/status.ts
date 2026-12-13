@@ -2,9 +2,9 @@ import type { AgentDetail, AgentSummary, RunStatus } from "@/lib/api";
 
 /**
  * The console's one status vocabulary (console/DESIGN.md). A badge appears only for a state that is live or needs
- * the reader: Running, Needs input, Failed, Queued, and plan names. Normal states are muted plain text, never a badge
- * and never a blank cell: an agent is "Idle", a finished run "Done", a cancelled one "Stopped" (`Status` draws both
- * kinds). One word per state: "Running", never "Working" or "busy".
+ * the reader: Running, Failed, Queued, and plan names. Normal states are muted plain text, never a badge and never a
+ * blank cell: an agent is "Idle", a finished run "Done", a cancelled one "Stopped", and one paused for a reply
+ * "Waiting" (`Status` draws both kinds). One word per state: "Running", never "Working" or "busy".
  */
 export type StatusTone = "live" | "attention" | "destructive" | "outline";
 
@@ -17,7 +17,9 @@ export interface StatusDisplay {
 
 export const STATUS = {
   running: { tone: "live", label: "Running" },
-  needsInput: { tone: "attention", label: "Needs input" },
+  // Paused for a reply (a question, an approval). Most replies come from someone other than the reader (the person in
+  // a channel conversation, a user of their app), so it reads as a normal state, not an alarm.
+  waiting: { tone: null, label: "Waiting" },
   failed: { tone: "destructive", label: "Failed" },
   queued: { tone: "outline", label: "Queued" },
   idle: { tone: null, label: "Idle" },
@@ -26,43 +28,59 @@ export const STATUS = {
 } as const satisfies Record<string, StatusDisplay>;
 
 /**
- * An agent's state, what needs the reader first: Needs input, then Running, then Failed (its latest run failed), else
- * Idle: its latest run finished or was stopped, or it has no run to report (never run, or not since the update that
- * added reports). Idle claims nothing about a run; lists' "Last run" says "–" when there's none. One word, as on the
- * agent's own page.
+ * Waiting comes first because a run queued behind an open question can already hold a run slot. Otherwise the agent
+ * reads Running while at work, Failed if its latest run failed, and Idle if it finished, stopped or has no run to report.
  */
 export function agentStatus(
-  agent: Pick<AgentSummary, "running" | "latestRun"> | Pick<AgentDetail, "status">,
+  agent: Pick<AgentSummary, "running" | "latestRun"> | Pick<AgentDetail, "status" | "lastRun">,
 ): StatusDisplay {
-  if ("status" in agent) return agent.status === "running" ? STATUS.running : STATUS.idle;
-  const latest = agent.latestRun?.status;
-  if (latest === "input_required") return STATUS.needsInput;
-  if (agent.running || latest === "running") return STATUS.running;
+  const latest = "status" in agent ? agent.lastRun?.status : agent.latestRun?.status;
+  const running = "status" in agent ? agent.status === "running" : agent.running || latest === "running";
+  if (latest === "input_required") return STATUS.waiting;
+  if (running) return STATUS.running;
   if (latest === "failed") return STATUS.failed;
   return STATUS.idle;
 }
 
-/** Waiting on a person, or its latest run failed: what the Agents list's "Needs you" shows. */
-export const needsYou = (agent: Pick<AgentSummary, "running" | "latestRun">) => {
-  const label = agentStatus(agent).label;
-  return label === STATUS.needsInput.label || label === STATUS.failed.label;
-};
+/** Its latest run paused for a reply. Who gives it depends on who started the run (`lib/inputs.ts`). */
+export const isWaiting = (agent: Pick<AgentSummary, "running" | "latestRun">) => agentStatus(agent).label === STATUS.waiting.label;
+
+/** Its latest run failed: what the count on the sidebar's Agents item holds. */
+export const latestRunFailed = (agent: Pick<AgentSummary, "running" | "latestRun">) => agentStatus(agent).label === STATUS.failed.label;
 
 /**
- * Needs input, Running, Failed first, then by last run, newest first, as lists' "Last run" column reads; agents that
- * haven't reported a run go last, by when they were last active (all of them, from a server without run status).
+ * Running, then Failed first, then by last run, newest first, as lists' "Last run" column reads (an agent waiting for
+ * a reply sits where its question puts it); agents that haven't reported a run go last, by when they were last active
+ * (all of them, from a server without run status).
  */
 export function byAttention(a: AgentSummary, b: AgentSummary) {
-  const rank = (agent: AgentSummary) => ({ [STATUS.needsInput.label]: 0, [STATUS.running.label]: 1, [STATUS.failed.label]: 2 } as Record<string, number>)[agentStatus(agent).label] ?? 3;
-  const ran = (agent: AgentSummary) => agent.latestRun?.at ?? -Infinity;
-  return rank(a) - rank(b) || (ran(b) === ran(a) ? 0 : ran(b) > ran(a) ? 1 : -1) || b.updatedAt - a.updatedAt;
+  const rank = (agent: AgentSummary) => ({ [STATUS.running.label]: 0, [STATUS.failed.label]: 1 } as Record<string, number>)[agentStatus(agent).label] ?? 2;
+  return rank(a) - rank(b) || byRun(a, b);
 }
 
-/** A run's state. Completed ("Done") and cancelled runs get no badge; a cancelled run reads "Stopped", as "Stop run" does. */
+/**
+ * Running first, then by last run, as Overview's Agents panel reads: an agent whose latest run failed keeps its place
+ * there, because Overview says failures once, in its Failed · 24h figure.
+ */
+export function byLastRun(a: AgentSummary, b: AgentSummary) {
+  const rank = (agent: AgentSummary) => (agentStatus(agent).label === STATUS.running.label ? 0 : 1);
+  return rank(a) - rank(b) || byRun(a, b);
+}
+
+/** Newest last run first; agents that haven't reported a run go last, by when they were last active. */
+function byRun(a: AgentSummary, b: AgentSummary) {
+  const ran = (agent: AgentSummary) => agent.latestRun?.at ?? -Infinity;
+  return (ran(b) === ran(a) ? 0 : ran(b) > ran(a) ? 1 : -1) || b.updatedAt - a.updatedAt;
+}
+
+/**
+ * A run's state. Completed ("Done"), cancelled and waiting runs get no badge; a cancelled run reads "Stopped", as
+ * "Stop run" does.
+ */
 export function runStatus(status: RunStatus): StatusDisplay {
   switch (status) {
     case "running": return STATUS.running;
-    case "input_required": return STATUS.needsInput;
+    case "input_required": return STATUS.waiting;
     case "failed": return STATUS.failed;
     case "queued": return STATUS.queued;
     case "cancelled": return STATUS.stopped;

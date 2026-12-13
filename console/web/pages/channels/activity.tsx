@@ -179,7 +179,8 @@ function OutcomeWord({ row }: { row: Extract<ActivityRow, { kind: "message" }> }
     case "delivered": return <Word>Delivered</Word>;
     case "not_delivered": return <StatusBadge tone="destructive">Not delivered</StatusBadge>;
     case "running": return <StatusBadge tone="live">Running</StatusBadge>;
-    case "needs_input": return <StatusBadge tone="attention">Needs input</StatusBadge>;
+    // The person who wrote answers it here, in the conversation: normal, not an alarm.
+    case "needs_input": return <Word>Waiting</Word>;
     case "replying": return <Word>Replying</Word>;
     case "no_reply": return <Word>No reply</Word>;
     case "run_failed": return <StatusBadge tone="destructive">Failed</StatusBadge>;
@@ -189,7 +190,7 @@ function OutcomeWord({ row }: { row: Extract<ActivityRow, { kind: "message" }> }
     case "over_limit": return <Word>Over a limit</Word>;
     case "context": return <Word>Read as context</Word>;
     case "refused": return <Word>Refused</Word>;
-    default: return <Word>Waiting</Word>;
+    default: return <Word>Received</Word>;
   }
 }
 
@@ -202,7 +203,7 @@ function outcomeReason(channel: Channel, row: Extract<ActivityRow, { kind: "mess
   const http = channel.adapter === "http" || isLegacyChannel(channel);
   switch (row.outcome) {
     case "not_delivered": return undeliveredWords(channel, row);
-    case "needs_input": return "The agent asked a question or for an approval, and is waiting for the answer.";
+    case "needs_input": return "The agent asked a question or for an approval, and waits for a reply in the conversation.";
     case "no_reply": return "The agent finished without a reply, or the run was stopped.";
     case "started": return "It started a run. The request didn't wait for the reply, so open the conversation to see it.";
     case "run_failed": {

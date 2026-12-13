@@ -30,15 +30,15 @@ function NavLink({ item, to = item.to, active, needsYou }: { item: NavItem; to?:
 }
 
 /**
- * How many agents need you (waiting for an answer, or their latest run failed), at the end of the Agents item: the
- * same ink square as the Agents list's Needs you line, then the number. Nothing while none do.
+ * How many agents' latest run failed, at the end of the Agents item: an ink square, then the number. Agents waiting
+ * for a reply aren't counted. Nothing while none failed.
  */
 export function NeedsYouCount({ count }: { count: number }) {
   return (
     <span className="text-foreground ml-auto flex shrink-0 items-center gap-1.5 font-mono text-xs tabular-nums">
       <span aria-hidden="true" className="bg-foreground size-1.5" />
       {count}
-      <span className="sr-only">{count === 1 ? " needs you" : " need you"}</span>
+      <span className="sr-only">{count === 1 ? " agent's latest run failed" : " agents' latest run failed"}</span>
     </span>
   );
 }
@@ -47,7 +47,7 @@ export function NeedsYouCount({ count }: { count: number }) {
  * The main nav: what you watch (Overview, Agents, Usage), a rule, then the building blocks (API keys, Models, Definitions,
  * Repositories, Integrations). `current` is the `to` of the place shown; `overviewTo` is where Overview goes
  * ("overview" while home is still Get started, so the item always opens the real Overview). Agents carries how many
- * agents need you.
+ * agents' latest run failed.
  */
 export function MainNav({ current, overviewTo = "", needsYou }: { current?: string; overviewTo?: string; needsYou?: number }) {
   return (

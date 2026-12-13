@@ -15,7 +15,7 @@ import { NavigationPrompt } from "@/components/navigation-prompt";
 import { api, useApi, type Billing, type Me } from "@/lib/api";
 import { setAgentIndexAccount, useAgentIndex } from "@/lib/agent-index";
 import { listedAgents } from "@/lib/agents";
-import { needsYou } from "@/lib/status";
+import { latestRunFailed } from "@/lib/status";
 import { documentTitle, inviteToken, PageNameContext, redirectFor, routeFor, type Route } from "@/lib/nav";
 import { finishSetup, homePage, setSetupAccount, startFrom, useOnboarding, useSetupClosed } from "@/lib/onboarding";
 import { navigate, usePath, useSearch } from "@/lib/router";
@@ -193,12 +193,12 @@ function Console({ me }: { me: Me }) {
 
   const route = routeFor(path);
   const billing = useApi<Billing>("/v2/billing", 30_000);
-  // The Agents item's count of agents that need you, from the console's one agent list. The shell reads it once a
-  // minute; pages that show agents read it faster, and nothing ever polls it twice. A server from before run status
-  // can't tell what needs you: no count.
+  // The Agents item's count of agents whose latest run failed, from the console's one agent list. Agents waiting for a
+  // reply don't count: that reply is mostly someone else's to give. The shell reads it once a minute; pages that show
+  // agents read it faster, and nothing ever polls it twice. A server from before run status can't tell: no count.
   const agentIndex = useAgentIndex({ pollMs: 60_000 });
   const attention = agentIndex.agents && agentIndex.failures24h !== undefined
-    ? listedAgents(agentIndex.agents).filter(needsYou).length
+    ? listedAgents(agentIndex.agents).filter(latestRunFailed).length
     : undefined;
 
   // Home is Get started until its steps are done or skipped. `/start` (and `?start=code`) always open it.

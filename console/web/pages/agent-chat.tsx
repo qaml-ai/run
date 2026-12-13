@@ -1,11 +1,11 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AlertTriangle, ArrowUp, Check, ChevronRight, Loader2, Paperclip, X } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
-import { InfoTip } from "@/components/info-tip";
+import { DocsLink, InfoTip } from "@/components/info-tip";
 import { PreciseMoney } from "@/components/money";
 import { RelativeTime } from "@/components/relative-time";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { StatusBadge, Tag } from "@/components/status";
+import { Tag } from "@/components/status";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
@@ -13,6 +13,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   api,
+  ApiError,
   v2Path,
   type AgentEventRecord,
   type PendingInputView,
@@ -20,7 +21,7 @@ import {
   type StoredMessage,
 } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
-import { STATUS } from "@/lib/status";
+import { answerableHere, inputOptions, inputText, replyFrom, type ReplyFrom } from "@/lib/inputs";
 import { Link } from "@/lib/router";
 import { cn, fileToBase64 } from "@/lib/utils";
 import { errorLabel } from "./agent/errors";
@@ -147,16 +148,95 @@ async function consumeSse(
   }
 }
 
-/** A run waiting on you: approve or deny a tool call, or answer the agent's question. */
+/** A name in a sentence: a channel, a tool, the user an actor names. Names break between words, never inside one. */
+const Mono = ({ children }: { children: ReactNode }) => <span className="text-foreground font-mono text-xs break-words">{children}</span>;
+
+/** Who is expected to reply, in one sentence (`replyFrom`). It never makes it the reader's job unless no one else is. */
+function whoReplies(from: ReplyFrom, { approval, channel, tool, form }: { approval: boolean; channel?: string; tool?: string; form: boolean }): ReactNode {
+  const where = channel ? <Mono>{channel}</Mono> : "its channel";
+  switch (from.kind) {
+    case "anyone":
+      if (form) return "It needs a form or a sign-in the console can't show yet, so your app replies.";
+      return approval ? "Anyone on your account can approve or deny it here." : "Anyone on your account can reply here.";
+    case "channel":
+      if (approval) return <>An approver in {where} replies in {from.platform}.</>;
+      if (from.platform === "Email") return <>The person who wrote to {where} replies by email.</>;
+      return <>The person who wrote in {where} replies in {from.platform}.</>;
+    case "server":
+      return from.user
+        ? <>Asked for <Mono>{from.user}</Mono> through {where}, so your server replies.</>
+        : <>Asked through {where}, so your server replies.</>;
+    case "actor":
+      return <>Your app started this for its user <Mono>{from.actor}</Mono>, who replies through your app. The console can't reply for them.</>;
+    case "code":
+      return <>Your app runs {tool ? <Mono>{tool}</Mono> : "this tool"} and sends back its result.</>;
+  }
+}
+
+/** Past this, a value is laid out as code under its name rather than in the line. */
+const INLINE_CHARS = 80;
+/**
+ * A value as it reads in the line: a string as sent, anything else as compact JSON (a short array stays on one line).
+ * Undefined when it has to be laid out as code: a multi-line or long string, or JSON too long for the line.
+ */
+function inlineArgument(value: unknown): string | undefined {
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return text !== undefined && !text.includes("\n") && text.length <= INLINE_CHARS ? text : undefined;
+}
+/** Whitespace can change a command, and a comma can be part of an array item: code keeps each argument intact. */
+const codeArgument = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value, null, 2);
+
+/**
+ * A tool's arguments, name by name, in one muted frame. A short value reads in the line. A long or multi-line one is
+ * laid out exactly as sent, scrolling sideways rather than wrapping, so a long command never seems to have a line
+ * break it doesn't have; it sits bare in the frame (no second box, no header bar). Names break between words.
+ */
+function ToolArgs({ args }: { args: unknown }) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    const inline = inlineArgument(args);
+    return inline !== undefined
+      ? <p className="bg-muted border px-3 py-2 font-mono text-xs/5 wrap-anywhere whitespace-pre-wrap">{inline}</p>
+      : <pre className="bg-muted overflow-x-auto border px-3 py-2 font-mono text-xs/5 whitespace-pre">{codeArgument(args)}</pre>;
+  }
+  return (
+    <dl className="bg-muted grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 border px-3 py-2 text-[13px]/5">
+      {Object.entries(args).map(([name, value]) => {
+        const inline = inlineArgument(value);
+        return (
+          <Fragment key={name}>
+            <dt className="text-muted-foreground font-mono text-xs/5 break-words">{name}</dt>
+            {inline !== undefined
+              ? <dd className="min-w-0 font-mono wrap-anywhere whitespace-pre-wrap">{inline}</dd>
+              : <dd className="min-w-0"><pre className="overflow-x-auto font-mono text-[13px]/5 whitespace-pre">{codeArgument(value)}</pre></dd>}
+          </Fragment>
+        );
+      })}
+    </dl>
+  );
+}
+
+/**
+ * A run paused for a reply: what it asks, who is expected to reply (`replyFrom`: the person in a channel
+ * conversation, a user the account's app named, that app, or anyone on the account), and until when. The reply
+ * controls show where the console can reply: first when no one in particular was asked, behind "Reply here instead"
+ * ("Approve or deny here instead" for an approval) when the person in a channel conversation is the one expected, and not at all where only the account's app can (the
+ * API refuses the console there).
+ */
 function PendingInputCard({
   agentId,
   agentName,
+  channelName,
   input,
+  run,
   onResolved,
 }: {
   agentId: string;
   agentName: string;
+  /** The channel that made this agent, to say where its person answers. */
+  channelName?: string;
   input: PendingInputView;
+  /** The run it paused, for who started it. */
+  run?: Pick<RunRecord, "actor">;
   /** Called once the answer is in; `approved` is false for a denial. */
   onResolved: (approved: boolean) => void;
 }) {
@@ -174,66 +254,117 @@ function PendingInputCard({
       });
       onResolved(payload.approved !== false);
     } catch (caught) {
-      setError((caught as Error).message);
+      setError(caught instanceof ApiError && caught.status === 403 && caught.code === "input_actor_mismatch"
+        ? "Only the person this question is for can reply. The console can't reply for them."
+        : (caught as Error).message);
     } finally {
       setBusy(false);
     }
   }
 
-  const promptObj = input.prompt ?? {};
-  const questionText =
-    typeof promptObj.question === "string"
-      ? promptObj.question
-      : typeof promptObj.message === "string"
-        ? promptObj.message
-        : typeof promptObj.tool === "string"
-          ? <>{agentName} wants to run <Tag>{promptObj.tool}</Tag></>
-          : input.kind === "approval"
-            ? `${agentName} wants your approval to go on.`
-            : `${agentName} needs an answer to go on.`;
+  const prompt = input.prompt ?? {};
+  const tool = typeof prompt.tool === "string" ? prompt.tool : undefined;
+  const approval = input.kind === "approval";
+  const options = inputOptions(input);
+  const from = replyFrom(run, input);
+  const here = answerableHere(from, input);
+  const asked = approval && tool
+    ? <>{agentName} wants to run <Tag>{tool}</Tag></>
+    : typeof prompt.question === "string" || typeof prompt.message === "string" || prompt.clientTool === true
+      ? inputText(input)
+      : approval ? `${agentName} wants an approval to go on.` : `${agentName} needs a reply to go on.`;
+
+  // A channel can point someone to a sign-in URL, but its text replies can't supply a form's structured answer.
+  const elicitation = prompt.elicitation as { mode?: string } | undefined;
+  const channelForm = from.kind === "channel" && elicitation?.mode === "form";
+  const who = channelForm
+    ? `This question is a form, which can't be answered from ${from.platform} or here. Answer it through the API.`
+    : whoReplies(from, { approval, channel: channelName, tool, form: elicitation !== undefined });
+  const after = approval ? <>it goes on without running {tool ? <Mono>{tool}</Mono> : "the tool"}</> : "it goes on without one";
+  // Where only the account's app can reply, the docs say how.
+  const docs = !here && (from.kind !== "channel" || channelForm);
+  const opened = useRef<HTMLDivElement>(null);
+
+  const controls = approval ? (
+    <div className="flex gap-2">
+      <Button disabled={busy} onClick={() => void respond({ approved: true })}>
+        {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Approve
+      </Button>
+      <Button variant="outline" disabled={busy} onClick={() => void respond({ approved: false })}>
+        Deny
+      </Button>
+    </div>
+  ) : (
+    <div className="grid gap-2">
+      {options.length > 0 && (
+        // The agent's own suggestions reply in one click; the field below takes anything else.
+        <div className="flex flex-wrap gap-2" role="group" aria-label="Suggested replies">
+          {options.map(option => (
+            <Button key={option} variant="outline" disabled={busy} className="h-auto min-h-8 max-w-full py-1.5 text-left whitespace-normal" onClick={() => void respond({ approved: true, answer: option })}>
+              {option}
+            </Button>
+          ))}
+        </div>
+      )}
+      <form
+        className="flex gap-2"
+        onSubmit={(event: FormEvent) => {
+          event.preventDefault();
+          if (!answer.trim()) return;
+          void respond({ approved: true, answer: answer.trim() });
+        }}
+      >
+        <Input
+          aria-label="Your reply"
+          placeholder={options.length ? "Or type a reply…" : "Type your reply…"}
+          value={answer}
+          disabled={busy}
+          onChange={event => setAnswer(event.target.value)}
+        />
+        <Button type="submit" disabled={busy || !answer.trim()}>
+          {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Reply
+        </Button>
+      </form>
+    </div>
+  );
 
   return (
-    <div data-input-id={input.id} className="bg-card grid gap-3 border border-l-3 border-l-foreground p-4 text-sm/5">
-      <div className="grid gap-1.5">
-        <StatusBadge status={STATUS.needsInput} />
-        <p className="font-medium">{questionText}</p>
+    <div data-input-id={input.id} className="bg-card grid gap-3 border p-4 text-sm/5">
+      <div className="grid gap-1">
+        <p className="text-muted-foreground text-[13px]/5">{approval ? "Waiting for an approval" : "Waiting for a reply"}</p>
+        <p className="font-medium break-words">{asked}</p>
       </div>
-      {promptObj.args !== undefined && (
-        <pre className="bg-muted max-h-40 overflow-auto border px-3 py-2 font-mono text-xs/5">
-          {JSON.stringify(promptObj.args, null, 2)}
-        </pre>
-      )}
-      {error && <p role="alert" className="text-destructive text-[13px]/5">{error}</p>}
-      {input.kind === "approval" ? (
-        <div className="flex gap-2">
-          <Button disabled={busy} onClick={() => void respond({ approved: true })}>
-            {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Approve
-          </Button>
-          <Button variant="outline" disabled={busy} onClick={() => void respond({ approved: false })}>
-            Deny
-          </Button>
-        </div>
-      ) : (
-        <form
-          className="flex gap-2"
-          onSubmit={(event: FormEvent) => {
-            event.preventDefault();
-            if (!answer.trim()) return;
-            void respond({ approved: true, answer: answer.trim() });
+      {approval && prompt.args !== undefined && <ToolArgs args={prompt.args} />}
+      {here && from.kind === "anyone" && controls}
+      <p className="text-muted-foreground text-[13px]/5">
+        {who} With no reply by {formatDateTime(input.expiresAt)}, {after}.
+        {docs && <> <DocsLink page="human-input" /></>}
+      </p>
+      {here && from.kind !== "anyone" && (
+        // The person in the conversation is the one asked; the account may reply instead, one step further in.
+        <Collapsible
+          className="-mt-1"
+          onOpenChange={open => {
+            // The composer sits right under the card: bring the reply into view, ready to type.
+            if (open) requestAnimationFrame(() => {
+              opened.current?.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+              (opened.current?.querySelector<HTMLElement>("input") ?? opened.current?.querySelector<HTMLElement>("button"))?.focus({ preventScroll: true });
+            });
           }}
         >
-          <Input
-            aria-label="Your answer"
-            placeholder="Type your answer…"
-            value={answer}
-            disabled={busy}
-            onChange={event => setAnswer(event.target.value)}
-          />
-          <Button type="submit" disabled={busy || !answer.trim()}>
-            {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Reply
-          </Button>
-        </form>
+          <CollapsibleTrigger className="group/answer text-foreground focus-visible:ring-ring flex h-7 w-fit cursor-pointer items-center gap-1.5 text-[13px]/5 font-medium outline-none focus-visible:ring-2">
+            <ChevronRight className="size-3.5 shrink-0 transition-transform duration-150 group-data-panel-open/answer:rotate-90 motion-reduce:transition-none" aria-hidden="true" />
+            {approval ? "Approve or deny here instead" : "Reply here instead"}
+          </CollapsibleTrigger>
+          <CollapsibleContent>
+            <div ref={opened} className="grid scroll-mb-10 gap-2 pt-2">
+              <p className="text-muted-foreground text-[13px]/5">Your reply goes to the agent, not to the person who wrote.</p>
+              {controls}
+            </div>
+          </CollapsibleContent>
+        </Collapsible>
       )}
+      {error && <p role="alert" className="text-destructive text-[13px]/5">{error}</p>}
     </div>
   );
 }
@@ -418,6 +549,7 @@ const ChatTranscript = memo(function ChatTranscript({
 export function ConsoleAgentChat({
   agentId,
   agentName = "The agent",
+  channelName,
   repoId,
   branch,
   onAgentChanged,
@@ -425,6 +557,8 @@ export function ConsoleAgentChat({
   agentId: string;
   /** How the transcript names the agent: "pr-reviewer wants to run …". */
   agentName?: string;
+  /** For an agent a channel made, the channel's name: a question there is its person's to answer. */
+  channelName?: string;
   repoId: string | null;
   branch: string;
   /** Called when the agent's state may have changed (a run started or ended, an answer went in), so its header reloads. */
@@ -453,16 +587,12 @@ export function ConsoleAgentChat({
   }, []);
 
   const composer = useRef<HTMLTextAreaElement>(null);
-  // On a desktop the Chat tab opens ready to type. Not on phones or tablets, where focus would raise the keyboard.
-  useEffect(() => {
-    if (window.matchMedia?.("(hover: hover) and (pointer: fine) and (min-width: 1024px)").matches) {
-      composer.current?.focus({ preventScroll: true });
-    }
-  }, []);
 
   const [messages, setMessages] = useState<StoredMessage[]>([]);
   const [compaction, setCompaction] = useState<{ id: string; upToSeq: number; summary: string } | null>(null);
   const [pendingInputs, setPendingInputs] = useState<PendingInputView[]>([]);
+  // Who started each paused run (its actor), which says who is expected to answer.
+  const [inputRuns, setInputRuns] = useState<Record<string, Pick<RunRecord, "actor">>>({});
   // Approvals answered or denied, from the runs; and the ones answered here that the runs don't show yet.
   const [decided, setDecided] = useState<Decision[]>([]);
   const [justDecided, setJustDecided] = useState<Decision[]>([]);
@@ -484,6 +614,17 @@ export function ConsoleAgentChat({
   const [sendError, setSendError] = useState<string>();
   const [mode, setMode] = useState<"queue" | "steer">("queue");
   const fileInput = useRef<HTMLInputElement>(null);
+
+  // On a desktop the Chat tab opens ready to type, once it has loaded. Not on phones or tablets, where focus would raise
+  // the keyboard, and not while a question waits: a message would cancel it, and it may not be the reader's to answer.
+  const focused = useRef(false);
+  useEffect(() => {
+    if (loading || focused.current) return;
+    focused.current = true;
+    if (pendingInputs.length === 0 && window.matchMedia?.("(hover: hover) and (pointer: fine) and (min-width: 1024px)").matches) {
+      composer.current?.focus({ preventScroll: true });
+    }
+  }, [loading, pendingInputs.length]);
 
   const cursorRef = useRef(0);
   // Read through a ref: the page may pass a new callback on every render, and that must not reconnect the stream.
@@ -510,6 +651,7 @@ export function ConsoleAgentChat({
       const latest = [...(runState.runs ?? [])].sort((a, b) => b.startedAt - a.startedAt)[0];
       setLastFailed(latest?.status === "failed" ? latest : null);
       setPendingInputs((inputsRes.runs ?? []).flatMap(r => r.inputs ?? []).filter(i => i.status === "pending"));
+      setInputRuns(Object.fromEntries((inputsRes.runs ?? []).map(r => [r.id, { actor: r.actor }])));
       setDecided(decisionsFrom(runState.runs ?? []));
       setRuns(runState.runs ?? []);
       if (runState.cursor > cursorRef.current) cursorRef.current = runState.cursor;
@@ -784,7 +926,9 @@ export function ConsoleAgentChat({
               key={input.id}
               agentId={agentId}
               agentName={agentName}
+              channelName={channelName}
               input={input}
+              run={inputRuns[input.runId]}
               onResolved={approved => {
                 if (input.kind === "approval") {
                   setJustDecided(current => [
@@ -794,7 +938,7 @@ export function ConsoleAgentChat({
                 }
                 setPendingInputs(current => current.filter(pending => pending.id !== input.id));
                 void loadSnapshot();
-                // The header's Needs input goes once the agent says so.
+                // The header's Waiting goes once the agent says so.
                 agentChanged.current?.();
               }}
             />
@@ -837,6 +981,12 @@ export function ConsoleAgentChat({
         }}
       >
         {sendError && <p role="alert" className="text-destructive mb-2 text-[13px]/5">{sendError}</p>}
+        {/* A new message supersedes an open question (v2 engine-runs): said once there's one to send, and kept while typing. */}
+        {pendingInputs.length > 0 && draft.trim() && (
+          <p role="status" className="text-muted-foreground mb-2 text-[13px]/5">
+            Sending this cancels the {pendingInputs.length > 1 ? "questions" : pendingInputs[0].kind === "approval" ? "approval request" : "question"} above.
+          </p>
+        )}
         <div className="focus-within:border-ring focus-within:ring-1 focus-within:ring-ring bg-card border p-2 transition-shadow">
           {files.length > 0 && (
             <div className="mb-1 flex flex-wrap gap-1 px-1">

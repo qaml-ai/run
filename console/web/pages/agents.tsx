@@ -17,18 +17,19 @@ import {
 } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useApi, type AgentSummary, type Channel } from "@/lib/api";
-import { useAgentIndex, useAgentSearch } from "@/lib/agent-index";
+import { useAgentIndex, useAgentSearch, waitingCount } from "@/lib/agent-index";
 import { useAgentPreviews } from "@/lib/agent-previews";
 import { AGENT_IS, AGENT_PATTERNS, channelConversation, listedAgents } from "@/lib/agents";
 import { formatCount } from "@/lib/format";
+import { inputText, replyFrom, replyFromShort, useWaitingInputs, type WaitingOn } from "@/lib/inputs";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate, useSearch } from "@/lib/router";
-import { STATUS, agentStatus, byAttention, needsYou } from "@/lib/status";
+import { STATUS, agentStatus, byAttention, isWaiting, latestRunFailed } from "@/lib/status";
 import { errorLabel } from "@/pages/agent/errors";
 
-/** `?show=`: Running, Needs you (waiting for an answer, or the latest run failed), or Failed · 24h (Overview links here). */
-type Filter = "all" | "running" | "needs-you" | "failed";
-const FILTERS: Filter[] = ["all", "running", "needs-you", "failed"];
+/** `?show=`: Running, Waiting (for a reply), or Failed · 24h (Overview links to the last two). */
+type Filter = "all" | "running" | "waiting" | "failed";
+const FILTERS: Filter[] = ["all", "running", "waiting", "failed"];
 const DAY = 86_400_000;
 /**
  * Had a failed run in the last 24 hours. Past the 200 most recently active, the list doesn't count an agent's failed
@@ -46,18 +47,16 @@ export function AgentsPage() {
   // Channel names, so an agent a channel made reads as its channel and conversation: one read for the whole list.
   const channels = useApi<{ channels: Channel[] }>("/v2/channels").data?.channels;
   const [query, setQuery] = useState("");
-  const [filter, setFilterState] = useState<Filter>(() => {
-    const show = new URLSearchParams(location.search).get("show") as Filter | null;
-    return show && FILTERS.includes(show) ? show : "all";
-  });
-  // The filter stays in the address, so Overview can link to it and a reload keeps it.
+  // The Agents link and Back can change the filter without leaving this page.
+  const search = useSearch();
+  const show = new URLSearchParams(search).get("show");
+  const filter = FILTERS.find(value => value === show) ?? "all";
   const setFilter = (next: Filter) => {
-    setFilterState(next);
     const params = new URLSearchParams(location.search);
     if (next === "all") params.delete("show");
     else params.set("show", next);
     const rest = params.toString();
-    history.replaceState(history.state, "", `${location.pathname}${rest ? `?${rest}` : ""}`);
+    navigate(rest ? `agents?${rest}` : "agents", { replace: true });
   };
   const [creating, setCreating] = useState(false);
   const [duplicating, setDuplicating] = useState<AgentSummary>();
@@ -65,7 +64,6 @@ export function AgentsPage() {
   const setupClosed = useSetupClosed();
 
   // Other pages link to agents?new=1 to open New agent; the param goes once it has.
-  const search = useSearch();
   useEffect(() => {
     const params = new URLSearchParams(search);
     if (params.get("new") !== "1") return;
@@ -75,13 +73,12 @@ export function AgentsPage() {
     history.replaceState(history.state, "", `${location.pathname}${rest ? `?${rest}` : ""}`);
   }, [search]);
 
-  // What needs you first (waiting, running, failed), then the most recently active. A channel's test agent isn't listed.
+  // Running and failed first, then the most recently active. A channel's test agent isn't listed.
   const all = useMemo(() => index.agents && listedAgents(index.agents).sort(byAttention), [index.agents]);
   const running = all?.filter(agent => agentStatus(agent).label === STATUS.running.label).length ?? 0;
-  const waiting = all?.filter(agent => agentStatus(agent).label === STATUS.needsInput.label).length ?? 0;
-  const failing = all?.filter(agent => agentStatus(agent).label === STATUS.failed.label).length ?? 0;
+  const waiting = waitingCount(index, all);
   const failedRecently = all?.filter(failedToday).length ?? 0;
-  // A server from before run status reports none: it can't tell what needs you, so those filters and the line stay away.
+  // A server from before run status reports none: it can't tell which wait or failed, so those filters stay away.
   const statusKnown = index.failures24h !== undefined;
   const needle = query.trim().toLowerCase();
   // An account with more agents than the list loads: search asks the server too, which finds any agent by the start
@@ -95,7 +92,7 @@ export function AgentsPage() {
   }, [all, needle, remote.agents]);
   const shown = pool.filter(agent => {
     if (filter === "running" && agentStatus(agent).label !== STATUS.running.label) return false;
-    if (filter === "needs-you" && !needsYou(agent)) return false;
+    if (filter === "waiting" && !isWaiting(agent)) return false;
     if (filter === "failed" && !failedToday(agent)) return false;
     if (needle) {
       const words = `${agent.key} ${agentNameText(agent.key, channels)} ${agent.id} ${agent.model} ${agent.effectiveModel ?? ""} ${agent.definition ?? ""}`;
@@ -103,12 +100,14 @@ export function AgentsPage() {
     }
     return true;
   });
-  // Under All, with no search, a channel's quiet conversations (each an agent of its own) fold into one row per
-  // channel at the end; a conversation that needs you or is running keeps its place. The row searches for them.
+  // Under All and Waiting, with no search, a channel's conversations (each an agent of its own) fold into one row per
+  // channel at the end. The sender or an approver usually replies there. Under All, a conversation running or whose
+  // latest run failed keeps its place. The row searches for them.
   const groups = new Map<string, { channel: Channel; agents: AgentSummary[] }>();
-  const rows = filter !== "all" || needle || !channels ? shown : shown.filter(agent => {
+  const folds = (filter === "all" || filter === "waiting") && !needle && !!channels;
+  const rows = !folds ? shown : shown.filter(agent => {
     const found = channelConversation(agent.key, channels);
-    if (!found || needsYou(agent) || agentStatus(agent).label === STATUS.running.label) return true;
+    if (!found || latestRunFailed(agent) || agentStatus(agent).label === STATUS.running.label) return true;
     const group = groups.get(found.channel.id) ?? { channel: found.channel, agents: [] };
     group.agents.push(agent);
     groups.set(found.channel.id, group);
@@ -118,7 +117,9 @@ export function AgentsPage() {
   const [limit, setLimit] = useState(PAGE);
   useEffect(() => setLimit(PAGE), [filter, needle]);
   const visible = rows.slice(0, limit);
-  const previews = useAgentPreviews(visible);
+  // A waiting row shows what it asks and of whom in place of its last message: one read per row either way.
+  const previews = useAgentPreviews(visible.filter(agent => !isWaiting(agent)));
+  const asks = useWaitingInputs(visible.filter(isWaiting));
   const empty = all?.length === 0;
   // How many the account has: the listed ones when every agent is loaded, else the server's count.
   const total = index.complete || index.total === undefined ? all?.length ?? 0 : index.total;
@@ -153,9 +154,6 @@ export function AgentsPage() {
         </EmptyState>
       ) : (
         <>
-          {statusKnown && waiting + failing > 0 && filter === "all" && (
-            <NeedsYouStrip waiting={waiting} failing={failing} loaded={index.complete ? undefined : all.length} onShow={() => setFilter("needs-you")} />
-          )}
           <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center">
             <div className="relative sm:w-64">
               <Search aria-hidden="true" className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2" />
@@ -177,10 +175,10 @@ export function AgentsPage() {
                   <span className="text-muted-foreground font-mono text-xs tabular-nums">{running}</span>
                 </ToggleGroupItem>
                 {/* Each only while it has something to show (or is chosen): an empty filter is noise. */}
-                {statusKnown && (waiting + failing > 0 || filter === "needs-you") && (
-                  <ToggleGroupItem value="needs-you" className="max-sm:flex-1 max-sm:px-2">
-                    Needs you
-                    <span className="text-muted-foreground font-mono text-xs tabular-nums">{waiting + failing}</span>
+                {waiting !== undefined && (waiting > 0 || filter === "waiting") && (
+                  <ToggleGroupItem value="waiting" className="max-sm:flex-1 max-sm:px-2">
+                    Waiting
+                    <span className="text-muted-foreground font-mono text-xs tabular-nums">{waiting}</span>
                   </ToggleGroupItem>
                 )}
                 {statusKnown && (failedRecently > 0 || filter === "failed") && (
@@ -211,6 +209,11 @@ export function AgentsPage() {
             <p className="text-muted-foreground -mt-1 mb-4 text-[13px]/5">
               {countLabel(index.failures24h.agents)} had a failed run in the last 24 hours, and {formatCount(failedRecently)} {failedRecently === 1 ? "is" : "are"} listed.
               The others have run fine since, and only your 200 most recently active agents say how many of their runs failed.
+            </p>
+          ) : filter === "waiting" && !!waiting ? (
+            <p className="text-muted-foreground -mt-1 mb-4 max-w-3xl text-[13px]/5">
+              Under each status: who's expected to reply. After 14 days with no reply, an agent goes on without one.
+              {partial && ` Among your ${formatCount(all.length)} most recently active agents.`}
             </p>
           ) : partial && (
             <p className="text-muted-foreground -mt-1 mb-4 text-[13px]/5">
@@ -254,6 +257,7 @@ export function AgentsPage() {
                       channels={channels}
                       failures={filter === "failed"}
                       preview={previews[agent.id]}
+                      waitingOn={asks[agent.id]}
                       onDuplicate={() => setDuplicating(agent)}
                       onDelete={() => setDeleting(agent)}
                     />
@@ -295,79 +299,54 @@ const countLabel = (n: number) => (n === 1 ? "1 agent" : `${formatCount(n)} agen
 const EMPTY: Record<Filter, { title: string; text: string }> = {
   all: { title: "No agents match", text: "Try another name, model or definition." },
   running: { title: "Nothing is running", text: "Agents show here while they work on a run." },
-  "needs-you": { title: "Nothing needs you", text: "Agents show here when they wait for an answer or their latest run fails." },
+  waiting: { title: "Nothing is waiting", text: "Agents show here while they wait for a reply to a question or an approval." },
   failed: { title: "No failed runs in the last 24 hours", text: "Agents show here for a day after a run of theirs fails." },
 };
 
 /**
- * One quiet line above the full list while an agent waits for an answer or its latest run failed, in the badges'
- * order. "Show them" opens Needs you; the badges say the rest.
+ * What a state means, in muted words: a failure's class and time ("Model error · 2h ago"), who a waiting agent's reply
+ * is expected from and since when ("Sender replies in Slack · 4h ago", "You or your app replies · 3m ago"; "For a reply"
+ * until its question is read), and under Failed · 24h, why the agent is there when its latest run went fine
+ * ("2 failed runs in 24h"). Nothing for a state that says it all.
  */
-function NeedsYouStrip({ waiting, failing, loaded, onShow }: {
-  waiting: number;
-  failing: number;
-  /** Set when the list holds only the most recent agents: how many. */
-  loaded?: number;
-  onShow: () => void;
-}) {
-  const total = waiting + failing;
-  const parts = total === 1
-    ? [waiting ? "it's waiting for an answer" : "its latest run failed"]
-    : [waiting ? `${waiting} waiting for an answer` : "", failing ? `${failing} whose latest run failed` : ""].filter(Boolean);
-  return (
-    <div role="status" className="bg-card mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 border px-3 py-2 text-[13px]/5">
-      <span className="flex min-w-0 items-center gap-2">
-        <span aria-hidden="true" className="bg-foreground size-1.5 shrink-0" />
-        <span>
-          {total === 1 ? "1 agent needs you" : `${total} agents need you`}: {parts.join(", ")}.
-          {loaded !== undefined && ` That's among your ${formatCount(loaded)} most recently active.`}
-        </span>
-      </span>
-      <button
-        type="button"
-        className="text-foreground focus-visible:ring-ring focus-visible:ring-offset-background cursor-pointer font-medium underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
-        onClick={onShow}
-      >
-        Show {total === 1 ? "it" : "them"}
-      </button>
-    </div>
-  );
-}
-
-/**
- * What a state means, in muted words: a failure's class and time ("Model error · 2h ago"), how long it has waited
- * ("Waiting · 4h ago"), and under Failed · 24h, why the agent is there when its latest run went fine ("2 failed runs in
- * 24h"). Nothing for a state that says it all.
- */
-function statusDetail(agent: AgentSummary, failures: boolean) {
+function statusDetail(agent: AgentSummary, failures: boolean, waitingOn?: WaitingOn | null) {
   const latest = agent.latestRun;
   const label = agentStatus(agent).label;
   if (latest && label === STATUS.failed.label) return <>{errorLabel(latest.error?.code)} · <RelativeTime value={latest.at} /></>;
   // Under Failed · 24h the failures are why the row is there, whatever the agent does now.
   const count = agent.failedRuns24h ?? 0;
   if (failures && count > 0) return count === 1 ? "1 failed run in 24h" : `${count} failed runs in 24h`;
-  if (latest && label === STATUS.needsInput.label) return <>Waiting · <RelativeTime value={latest.at} /></>;
+  if (latest && label === STATUS.waiting.label) {
+    const who = waitingOn ? replyFromShort(replyFrom(waitingOn.run, waitingOn.input), waitingOn.input.kind) : "For a reply";
+    return <>{who} · <RelativeTime value={latest.at} /></>;
+  }
   return undefined;
 }
 
 /**
- * One agent: its name and last reply, its status, the model, the definition it started from, and when it was last
- * active. The whole row opens the agent. Below 640px the row stacks: name and badge, the reply, then the model and time
- * on one muted line.
+ * One agent: its name and last reply (or, while it waits for a reply, what it asks), its status, the model, the
+ * definition it started from, and when it was last active. The whole row opens the agent. Below 640px the row stacks:
+ * name and badge, the reply, then the model and time on one muted line.
  */
-function AgentRow({ agent, channels, failures, preview, onDuplicate, onDelete }: {
+function AgentRow({ agent, channels, failures, preview, waitingOn, onDuplicate, onDelete }: {
   agent: AgentSummary;
   /** To name an agent a channel made by its channel and conversation. */
   channels?: readonly Channel[];
   /** Under Failed · 24h: say why the agent is there. */
   failures: boolean;
   preview?: string;
+  /** A waiting agent's newest question and its run; undefined while it's read, null with none found. */
+  waitingOn?: WaitingOn | null;
   onDuplicate: () => void;
   onDelete: () => void;
 }) {
   const to = `agents/${agent.id}`;
   const status = agentStatus(agent);
-  const detail = statusDetail(agent, failures);
+  const waiting = status.label === STATUS.waiting.label;
+  const detail = statusDetail(agent, failures, waitingOn);
+  const line = waiting
+    ? waitingOn === undefined ? undefined : waitingOn ? inputText(waitingOn.input) : "Waiting for a reply"
+    : preview;
   const latest = agent.latestRun;
   return (
     <TableRow
@@ -385,7 +364,7 @@ function AgentRow({ agent, channels, failures, preview, onDuplicate, onDelete }:
           <Status status={status} className="text-xs sm:hidden" />
         </div>
         <TableMeta>
-          {preview === undefined ? <span className="opacity-60">Loading…</span> : preview || "No messages yet"}
+          {line === undefined ? <span className="opacity-60">Loading…</span> : line || "No messages yet"}
         </TableMeta>
         <p className="text-muted-foreground mt-0.5 flex min-w-0 items-center gap-1.5 text-xs/4 lg:hidden">
           <span className="truncate font-mono"><AgentModel agent={agent} /></span>
@@ -423,9 +402,18 @@ function AgentRow({ agent, channels, failures, preview, onDuplicate, onDelete }:
 
 const CHANNEL_KIND: Record<string, string> = { telegram: "Telegram", slack: "Slack", email: "Email", http: "HTTP" };
 
+/** Who replies to a channel's waiting conversations, as an agent's row says it for one (`replyFromShort`). */
+const ANSWERED: Record<string, string> = {
+  telegram: "Senders reply in Telegram",
+  slack: "Senders reply in Slack",
+  email: "Senders reply by email",
+  http: "Your server replies",
+};
+
 /**
- * One channel's quiet conversations, folded into a row at the end of All: the channel's name, how many, when one last
- * ran. Opening it searches for the channel, which lists each conversation.
+ * One channel's conversations, folded into a row at the end of All (the quiet ones) and of Waiting (the ones waiting
+ * for their person): the channel's name, how many, when one last ran. Opening it searches for the channel, which
+ * lists each conversation.
  */
 function ChannelRow({ channel, agents, onShow }: { channel: Channel; agents: AgentSummary[]; onShow: () => void }) {
   const last = agents.reduce<number | undefined>((latest, agent) => {
@@ -434,6 +422,8 @@ function ChannelRow({ channel, agents, onShow }: { channel: Channel; agents: Age
   }, undefined);
   const kind = CHANNEL_KIND[channel.adapter ?? channel.kind] ?? "A";
   const conversations = agents.length === 1 ? "1 conversation" : `${formatCount(agents.length)} conversations`;
+  // Waiting conversations fold too: their person answers them, in the channel.
+  const waiting = agents.filter(isWaiting).length;
   const models = [...new Set(agents.map(agent => agent.effectiveModel ?? agent.model))];
   return (
     <TableRow
@@ -458,7 +448,13 @@ function ChannelRow({ channel, agents, onShow }: { channel: Channel; agents: Age
       </TableCell>
       {/* The same cells as an agent's row, so the columns line up at every width. */}
       <TableCell className="max-sm:hidden">
-        <Status status={STATUS.idle} />
+        <Status status={waiting ? STATUS.waiting : STATUS.idle} />
+        {/* Who replies, in the words an agent's row uses ("Sender replies in Slack"). */}
+        {waiting > 0 && (
+          <span className="text-muted-foreground mt-0.5 block text-xs/4 whitespace-nowrap">
+            {waiting === agents.length ? ANSWERED[channel.adapter ?? channel.kind] ?? "Senders reply there" : `${formatCount(waiting)} waiting for a reply`}
+          </span>
+        )}
       </TableCell>
       <TableCell className="text-muted-foreground hidden font-mono text-xs lg:table-cell">
         {models.length === 1 ? <AgentModel agent={agents[0]} /> : <EmptyCell label="Several models" />}

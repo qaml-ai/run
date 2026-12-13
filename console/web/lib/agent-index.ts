@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { api, ApiError, type AgentList, type AgentPage, type AgentSummary } from "./api";
+import { isWaiting } from "./status";
 
 export const HEAD_LIMIT = 200;
 export const WALK_LIMIT = 2_000;
@@ -16,9 +17,17 @@ export interface AgentIndexState {
   /** True while the first walk loads pages; a later refresh runs quietly, keeping what's shown. */
   walking: boolean;
   /** Account-wide counts from the head, when the server provides them. */
+  counts?: AgentList["counts"];
   failures24h?: { runs: number; agents: number };
   /** Head errors take precedence over walk errors. */
   error?: ApiError;
+}
+
+/** Count the rows the console lists unless the index is still loading or stopped at the walk limit. */
+export function waitingCount(index: AgentIndexState, listed: AgentSummary[] | undefined): number | undefined {
+  if (!index.complete && index.counts) return index.counts.needsInput;
+  if (!index.counts && !index.failures24h) return undefined;
+  return listed?.filter(isWaiting).length;
 }
 
 const emptyState: AgentIndexState = { complete: false, walking: false };
@@ -29,6 +38,13 @@ const byRecent = (a: AgentSummary, b: AgentSummary) =>
 
 const subscribers = new Map<() => void, number | undefined>();
 const notify = () => subscribers.forEach((_, listener) => listener());
+
+// Unchanged polls skip publish(). Rows whose own reads failed still need a chance to retry on that poll.
+const readListeners = new Set<() => void>();
+export function onAgentIndexRead(listener: () => void) {
+  readListeners.add(listener);
+  return () => { readListeners.delete(listener); };
+}
 
 class AgentIndex {
   state = emptyState;
@@ -64,6 +80,7 @@ class AgentIndex {
       total,
       complete: this.complete,
       walking: !!this.walk && !this.walkedOnce,
+      counts: this.head?.counts,
       failures24h: this.head?.failures24h,
       error: this.headError ?? this.walkError,
     };
@@ -111,6 +128,7 @@ class AgentIndex {
     this.head = head;
     this.lastHeadJson = headJson;
     this.lastHeadAt = Date.now();
+    readListeners.forEach(listener => listener());
     // A failed walk's error stays until a walk succeeds.
     this.headError = undefined;
     const pruned = head.agents.length >= HEAD_LIMIT ? this.pruneDeleted(head.agents) : false;
@@ -287,6 +305,7 @@ export function resetAgentIndex(): void {
   accountId = undefined;
   clearIndex(false);
   subscribers.clear();
+  readListeners.clear();
   accountListeners.clear();
   updatePolling();
 }

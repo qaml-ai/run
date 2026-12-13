@@ -172,6 +172,14 @@ function movedSettingsPage(value: string | null) {
  */
 export function redirectFor(path: string, search: string, hash = ""): string | undefined {
   const [section, id] = path.split("/");
+  // Needs you became Waiting: old links open the Waiting filter.
+  if (path === "agents") {
+    const query = new URLSearchParams(search);
+    if (query.get("show") === "needs-you") {
+      query.set("show", "waiting");
+      return withQuery(path, query) + hash;
+    }
+  }
   if (section === "settings") {
     if (id) {
       const page = movedSettingsPage(id);

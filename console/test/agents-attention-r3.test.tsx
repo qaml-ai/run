@@ -1,68 +1,18 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MobileTopBar } from "@/components/app-sidebar";
 import { MainNav } from "@/components/console-nav";
-import type { AgentSummary, Channel } from "@/lib/api";
+import { utcDay } from "@/lib/usage";
 import { AgentsPage } from "@/pages/agents";
 import { DefinitionsPage } from "@/pages/definitions";
 import { OverviewPage } from "@/pages/overview";
-
-const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
-const now = Date.now();
-const HOUR = 3_600_000;
+import { agent, failed, HOUR, json, now, stubAccount, waiting } from "./agent-fixtures";
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   history.replaceState(null, "", "/");
 });
-
-function agent(key: string, extra: Partial<AgentSummary> = {}): AgentSummary {
-  return {
-    id: `agt_${key}`, key, model: "openai/gpt-5-mini", repoId: null, branch: "refs/heads/main", definition: null,
-    running: false, createdAt: now - 48 * HOUR, updatedAt: now - HOUR,
-    latestRun: { id: `run_${key}`, status: "completed", at: now - HOUR }, needsInput: false, failedRuns24h: 0, ...extra,
-  };
-}
-
-const waiting = (key: string, at: number) => agent(key, { updatedAt: at, latestRun: { id: `run_${key}`, status: "input_required", at }, needsInput: true });
-const failed = (key: string, at: number) => agent(key, {
-  updatedAt: at, latestRun: { id: `run_${key}`, status: "failed", at, error: { code: "model_error" } }, failedRuns24h: 1,
-});
-
-const slack: Channel = {
-  id: "ch_northwind.0a1b2c3d4e5f", kind: "slack", adapter: "slack", name: "support-slack", definition: "support-agent",
-  outboundUrl: null, createdAt: now, webhookUrl: "https://run.example/hook",
-};
-
-/** A full account: the unpaged list holds the 200 most recent; the paged one walks every agent, newest first. */
-function stubAccount(every: AgentSummary[], { failures = { runs: 0, agents: 0 }, extra }: {
-  failures?: { runs: number; agents: number };
-  extra?: (path: string) => Response | undefined;
-} = {}) {
-  const sorted = [...every].sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id));
-  const calls: string[] = [];
-  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
-    calls.push(path);
-    const handled = extra?.(path);
-    if (handled) return handled;
-    const url = new URL(path, "http://console.test");
-    if (url.pathname === "/console/v2/agents") {
-      if (!url.searchParams.has("limit")) return json({ agents: sorted.slice(0, 200), failures24h: failures });
-      const prefix = url.searchParams.get("prefix") ?? "";
-      const matching = sorted.filter(row => row.key.startsWith(prefix) || row.id.startsWith(prefix));
-      const from = Number(url.searchParams.get("cursor") ?? 0);
-      const limit = Number(url.searchParams.get("limit"));
-      const page = matching.slice(from, from + limit).map(({ failedRuns24h: _, ...rest }) => rest);
-      return json({ agents: page, total: matching.length, ...(from + limit < matching.length ? { nextCursor: String(from + limit) } : {}) });
-    }
-    if (url.pathname.endsWith("/history")) return json({ messages: [] });
-    if (url.pathname === "/console/v2/channels") return json({ channels: [slack] });
-    if (url.pathname === "/console/v2/definitions") return json({ definitions: [] });
-    if (url.pathname === "/console/v2/usage") return json({ days: [] });
-    return json({});
-  }));
-  return calls;
-}
 
 /** `count` agents active in the last few hours, newest first, so older ones fall past the first 200. */
 const fleet = (count: number) => Array.from({ length: count }, (_, at) => agent(`fleet-${String(at + 1).padStart(4, "0")}`, {
@@ -104,14 +54,15 @@ describe("Agents list (O03, O05, O20, O21)", () => {
     )).toBeTruthy();
   });
 
-  it("loads every agent of a large account, so an agent past the first 200 still needs you", async () => {
+  it("counts and filters to a waiting agent past the first 200 without loading its preview early", async () => {
     const old = waiting("old-approval", now - 30 * HOUR);
     const calls = stubAccount([...fleet(450), old], { failures: { runs: 0, agents: 0 } });
     render(<AgentsPage />);
 
     expect(await screen.findByText("451 agents")).toBeTruthy();
-    expect(screen.getByRole("status").textContent).toContain("1 agent needs you");
-    expect(screen.getByRole("row", { name: /old-approval/ })).toBeTruthy();
+    const filter = within(screen.getByRole("group", { name: "Show" }));
+    const waitingFilter = filter.getByRole("button", { name: /^Waiting\s*1$/ });
+    expect(screen.queryByText("old-approval")).toBeNull();
     // The head, then three pages of 200: never a request per agent beyond the 30 shown rows' previews.
     expect(calls.filter(path => path.startsWith("/console/v2/agents?")).length).toBe(3);
     // Thirty rows at a time.
@@ -119,6 +70,10 @@ describe("Agents list (O03, O05, O20, O21)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show 30 more" }));
     expect(screen.getAllByRole("row").length).toBe(61);
     expect(screen.getByRole("button", { name: "Show 30 more" })).toBeTruthy();
+    expect(calls).not.toContain("/console/v2/agents/agt_old-approval/inputs");
+    fireEvent.click(waitingFilter);
+    expect(await screen.findByRole("row", { name: /old-approval/ })).toBeTruthy();
+    expect(calls).toContain("/console/v2/agents/agt_old-approval/inputs");
   });
 
   it("says when only the most recent agents are loaded, and searches the rest by the start of a name", async () => {
@@ -133,11 +88,13 @@ describe("Agents list (O03, O05, O20, O21)", () => {
     expect(calls).toContain("/console/v2/agents?limit=200&order=recent&prefix=fleet-229");
   });
 
-  it("says Needs you covers only the agents loaded, when that's not all of them", async () => {
+  it("says Waiting covers only the agents loaded on a partial list", async () => {
+    history.replaceState(null, "", "/console/agents?show=waiting");
     stubAccount([...fleet(2_300), waiting("old-approval", now - 30 * 60_000 - 300 * 30_000)]);
     render(<AgentsPage />);
-    const strip = await screen.findByText(/1 agent needs you/);
-    expect(strip.textContent).toContain("That's among your 2,000 most recently active.");
+    expect(await screen.findByText(
+      "Under each status: who's expected to reply. After 14 days with no reply, an agent goes on without one. Among your 2,000 most recently active agents.",
+    )).toBeTruthy();
   });
 
   it("counts an agent past the first 200 whose latest run failed today under Failed · 24h, and says when the account has more", async () => {
@@ -163,7 +120,8 @@ describe("Agents list (O03, O05, O20, O21)", () => {
 });
 
 describe("Overview (O01, O67)", () => {
-  it("opens with what needs you: answer the waiting agent, open the failed run", async () => {
+  it("keeps the failed and the waiting agent in Agents, each with its status, and links to failures only from the figure", async () => {
+    // Nothing spent: the failed run stopped before its first model call. The figures still show, to say it failed.
     stubAccount([
       agent("support-triage"),
       waiting("pr-reviewer", now - 2 * HOUR),
@@ -171,34 +129,41 @@ describe("Overview (O01, O67)", () => {
     ], { failures: { runs: 1, agents: 1 } });
     render(<OverviewPage />);
 
-    const panel = within((await screen.findByRole("heading", { name: "Needs you" })).closest("[data-slot=table-frame]") as HTMLElement);
-    expect(panel.getByText("1 waiting for an answer, 1 whose latest run failed.")).toBeTruthy();
-    const rows = panel.getAllByRole("row");
-    expect(rows.map(row => row.textContent)).toEqual([
-      expect.stringContaining("pr-reviewer"),
-      expect.stringContaining("data-janitor"),
-    ]);
-    expect(within(rows[0]).getByRole("link", { name: "Answer" }).getAttribute("href")).toBe("/console/agents/agt_pr-reviewer");
-    expect(within(rows[1]).getByText(/Model error/)).toBeTruthy();
-    expect(within(rows[1]).getByRole("link", { name: "Open run" }).getAttribute("href")).toBe("/console/agents/agt_data-janitor/runs?run=run_data-janitor");
+    const panel = within((await screen.findByRole("heading", { name: "Agents" })).closest<HTMLElement>("[data-slot=table-frame]")!);
+    const broken = await panel.findByRole("row", { name: /data-janitor/ });
+    expect(within(broken).getByText("Failed").closest("[data-slot=status-badge]")).toBeTruthy();
+    expect(broken.textContent).toContain("Model error · 5h ago");
+    expect(within(panel.getByRole("row", { name: /pr-reviewer/ })).getByText("Waiting").classList.contains("text-muted-foreground")).toBe(true);
+    expect((await screen.findAllByRole("link", { name: /Show them|All failed|Open run/ })).map(link => link.textContent)).toEqual(["Show them"]);
+    expect(screen.queryByText("Nothing has run yet")).toBeNull();
+    expect(screen.getByRole("link", { name: "pr-reviewer" }).getAttribute("href")).toBe("/console/agents/agt_pr-reviewer");
   });
 
-  it("has no Needs you panel while nothing needs you, and Running now says its limit without an (i)", async () => {
-    stubAccount([agent("support-triage", { running: true })]);
+  it("omits the waiting link for a running agent and shows its plan limit", async () => {
+    // The plan limit lives in the usage figures, which disappear on a quiet account.
+    stubAccount([agent("support-triage", { running: true })], {
+      extra: path => path.startsWith("/console/v2/usage?") ? json({ days: [
+        { day: utcDay(now), model: "openai/gpt-5-mini", kind: "turn", cost: 1, platformCost: 1, responses: 1, input: 10, output: 5 },
+      ] }) : undefined,
+    });
     render(<OverviewPage billing={{ busyAgents: { active: 1, limit: 10 } } as never} />);
 
-    expect(await screen.findByText("Your plan runs up to 10 at once")).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Needs you" })).toBeNull();
+    expect(await screen.findByRole("link", { name: "support-triage" })).toBeTruthy();
+    expect(screen.getByText("Your plan runs up to 10 at once")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: /waiting for a reply/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "About running at once" })).toBeNull();
   });
 });
 
 describe("the sidebar's Agents item (O02)", () => {
-  it("counts the agents that need you, and says nothing while none do", () => {
-    const { rerender } = render(<MainNav current="" needsYou={3} />);
-    expect(screen.getByRole("link", { name: "Agents 3 need you" })).toBeTruthy();
-    rerender(<MainNav current="" needsYou={0} />);
-    expect(screen.getByRole("link", { name: "Agents" })).toBeTruthy();
+  it.each([
+    [0, ""],
+    [1, "1 agent's latest run failed"],
+    [3, "3 agents' latest run failed"],
+  ] as const)("announces %i latest failures in the sidebar and the mobile menu", (count, label) => {
+    render(<><MainNav current="" needsYou={count} /><MobileTopBar needsYou={count} onOpenNav={vi.fn()} /></>);
+    expect(screen.getByRole("link", { name: label ? `Agents ${label}` : "Agents" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: label ? `Open navigation (${label})` : "Open navigation" })).toBeTruthy();
   });
 });
 

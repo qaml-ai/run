@@ -21,6 +21,7 @@ const DOCS_LABELS: Record<DocsPage, string> = {
   production: "Production docs",
   "mcp-server": "MCP server docs",
   limits: "Limits docs",
+  "human-input": "Human input docs",
 };
 
 /** The words a docs link shows: it names its target ("Agents docs"), never "Learn more". */

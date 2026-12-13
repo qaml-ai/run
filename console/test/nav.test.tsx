@@ -83,6 +83,8 @@ describe("v2 console navigation", () => {
       ["volumes", "", "repos"],
       ["volumes/repo_123", "", "repos/repo_123"],
       ["inbox", "", "agents"],
+      ["agents", "?show=needs-you", "agents?show=waiting"],
+      ["agents", "?show=needs-you&new=1", "agents?show=waiting&new=1"],
       ["workspaces", "", ""],
       ["computers", "", ""],
     ];
@@ -102,6 +104,8 @@ describe("v2 console navigation", () => {
     for (const path of currentPaths) {
       expect(redirectFor(path, ""), `/console/${path}`).toBeUndefined();
     }
+    expect(redirectFor("agents", "?show=waiting")).toBeUndefined();
+    expect(redirectFor("agents/agt_1", "?show=needs-you")).toBeUndefined();
   });
 
   it("extracts and decodes a token from a single invite path segment", () => {
