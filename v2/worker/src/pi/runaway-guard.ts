@@ -7,8 +7,7 @@ import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
  * streamed deltas:
  * 1. Repeated-output loop detection on `text_delta` and `thinking_delta`: aborts immediately when a text or thinking
  *    channel emits a contiguous exact periodic repetition (period 1..1024 chars, >= 6 consecutive repeats,
- *    >= 3,072 chars total). Intentionally skipped for `toolcall_delta` so legitimate tool calls writing repeated lines,
- *    CSV tables, fixtures, or padding are never falsely aborted.
+ *    >= 3,072 chars total). Tool arguments use stricter thresholds (CE-124).
  * 2. Model/caller output token ceiling enforcement: enforces an explicit caller `maxTokens` cap (or the model's own
  *    catalog `maxTokens`) if a provider ignores `max_tokens` and streams past it. Does not introduce any lower default
  *    cap below the model's catalog `maxTokens`.
@@ -129,12 +128,39 @@ interface ChannelState {
   charsSinceCheck: number;
 }
 
+// CE-124: require both a long span and at least 1,024 short repeats. Check inside large deltas too,
+// since a provider may deliver an entire argument (including its closing JSON) in one event.
+const TOOL_LOOP = { minSpanChars: 32_768, maxPeriodChars: 64, minCycles: 1_024 };
+const TOOL_WINDOW = TOOL_LOOP.maxPeriodChars * TOOL_LOOP.minCycles;
+const TOOL_INTERVAL = 4_096;
+
+function observeToolArgs(state: ChannelState, delta: string): RepetitionMatch | null {
+  for (let offset = 0; offset < delta.length;) {
+    const size = Math.min(TOOL_INTERVAL - state.charsSinceCheck, delta.length - offset);
+    state.tail += delta.slice(offset, offset + size);
+    offset += size;
+    state.charsSinceCheck += size;
+    if (state.charsSinceCheck < TOOL_INTERVAL) break;
+    state.charsSinceCheck = 0;
+    state.tail = state.tail.slice(-TOOL_WINDOW);
+    const match = detectRepetitionLoop(state.tail, TOOL_LOOP);
+    if (!match) continue;
+    // Even exact runs can be base64 (zero-filled files), indentation, repeated rows, JSON or markup.
+    // Inspect two cycles so an escaped newline split across the period boundary still matches.
+    const sample = state.tail.slice(-2 * match.period);
+    if (/^(?:[A-Za-z0-9+/=_-]+|\s+)$/.test(sample) || /\\[nrt]|[{},<>]/.test(sample)) continue;
+    return match;
+  }
+  return null;
+}
+
 export class RunawayOutputGuard {
   readonly maxOutputTokens: number | undefined;
   private readonly channels: Record<RepetitionChannel, ChannelState> = {
     text: { tail: "", charsSinceCheck: 0 },
     thinking: { tail: "", charsSinceCheck: 0 },
   };
+  private readonly toolArgs = new Map<number, ChannelState>();
   private totalChars = 0;
 
   constructor(options?: { maxOutputTokens?: number }) {
@@ -146,26 +172,19 @@ export class RunawayOutputGuard {
   }
 
   observe(ev: AssistantMessageEvent): RunawayTrip | null {
-    let channel: RunawayChannel | null = null;
-    let delta = "";
-    if (ev.type === "text_delta") {
-      channel = "text";
-      delta = ev.delta;
-    } else if (ev.type === "thinking_delta") {
-      channel = "thinking";
-      delta = ev.delta;
-    } else if (ev.type === "toolcall_delta") {
-      channel = "toolcall";
-      delta = ev.delta;
-    }
-
-    if (!channel || delta.length === 0) return null;
-
+    if (ev.type === "toolcall_end") this.toolArgs.delete(ev.contentIndex);
+    if (ev.type !== "text_delta" && ev.type !== "thinking_delta" && ev.type !== "toolcall_delta") return null;
+    const { delta } = ev;
+    if (!delta.length) return null;
+    const channel = ev.type === "text_delta" ? "text" : ev.type === "thinking_delta" ? "thinking" : "toolcall";
     this.totalChars += delta.length;
 
-    // Only check for repetition loops on text and thinking deltas; tool-call arguments legitimately carry
-    // large repeated fixtures (CSVs, repeated lines, test padding).
-    if (channel === "text" || channel === "thinking") {
+    let match: RepetitionMatch | null = null;
+    if (channel === "toolcall") {
+      const state = this.toolArgs.get(ev.contentIndex) ?? { tail: "", charsSinceCheck: 0 };
+      this.toolArgs.set(ev.contentIndex, state);
+      match = observeToolArgs(state, delta);
+    } else {
       const state = this.channels[channel];
       state.tail += delta;
       state.charsSinceCheck += delta.length;
@@ -175,19 +194,19 @@ export class RunawayOutputGuard {
         if (state.tail.length > REPEAT_WINDOW_CHARS) {
           state.tail = state.tail.slice(state.tail.length - REPEAT_WINDOW_CHARS);
         }
-        const match = detectRepetitionLoop(state.tail);
-        if (match) {
-          return {
-            kind: "repetition_loop",
-            channel,
-            estimatedOutputTokens: this.estimatedOutputTokens,
-            ...(this.maxOutputTokens !== undefined ? { maxOutputTokens: this.maxOutputTokens } : {}),
-            repetition: match,
-            // Avoid retryable-error substrings such as "terminated" or "timeout" so pi-durable fails cleanly once.
-            message: `${RUNAWAY_OUTPUT_ERROR_PREFIX} stopped model stream after detecting a repeated output loop (${match.cycles} consecutive repeats of a ${match.period}-char pattern across ${match.spanChars} chars in ${channel})`,
-          };
-        }
+        match = detectRepetitionLoop(state.tail);
       }
+    }
+    if (match) {
+      return {
+        kind: "repetition_loop",
+        channel,
+        estimatedOutputTokens: this.estimatedOutputTokens,
+        ...(this.maxOutputTokens !== undefined ? { maxOutputTokens: this.maxOutputTokens } : {}),
+        repetition: match,
+        // Avoid retryable-error substrings such as "terminated" or "timeout" so pi-durable fails cleanly once.
+        message: `${RUNAWAY_OUTPUT_ERROR_PREFIX} stopped model stream after detecting a repeated output loop (${match.cycles} consecutive repeats of a ${match.period}-char pattern across ${match.spanChars} chars in ${channel})`,
+      };
     }
 
     if (this.maxOutputTokens !== undefined) {
