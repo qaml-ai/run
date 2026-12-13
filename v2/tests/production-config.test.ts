@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseJsonc } from "../scripts/check-worker-config.ts";
 import {
   checkManifest, checkWorkerConfig, missingWorkerConfig, pendingWorkerConfig, PENDING_OVERDUE_DAYS, PRODUCTION_WORKERS, requiredSecretNames, workerSettings,
@@ -211,8 +212,9 @@ test("the split Worker reports the same missing and pending settings as the full
   const { join } = await import("node:path");
   const outdir = mkdtempSync(join(tmpdir(), "health-settings-"));
   t.after(() => rmSync(outdir, { recursive: true, force: true }));
-  await buildSplit({ entryPoints: { health: "worker/src/production-config.ts" }, outdir });
-  const bundled = await import(join(outdir, "health.js"));
+  const health = fileURLToPath(new URL("../worker/src/production-config.ts", import.meta.url));
+  await buildSplit({ entryPoints: { health }, outdir });
+  const bundled = await import(pathToFileURL(join(outdir, "health.js")).href);
   const now = Date.now();
   for (const env of [{}, { DEPLOYMENT_KIND: "self_host" }, Object.fromEntries(settings.map(s => [s.name, "set"]))]) {
     assert.deepEqual(bundled.missingWorkerConfig(env), missingWorkerConfig(env));

@@ -791,7 +791,7 @@ export default {
 });
 
 // ---- Finding 5: Delegated child agents inherit parent or definition keyScope ----
-test("F5: delegated child agents inherit parent keyScope or definition keyScope instead of dropping it", async (t) => {
+test("F5: delegates keep the parent keyScope and use the definition scope only when the parent is unscoped", async (t) => {
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
       if (specifier === "cloudflare:workflows") {
@@ -817,6 +817,7 @@ test("F5: delegated child agents inherit parent keyScope or definition keyScope 
   t.after(() => hooks.deregister());
   const { createCamelRunDelegateExtension } = await import("../worker/src/pi/extensions.ts");
 
+  const runScopes: Array<string | null | undefined> = [];
   const initCalls: Array<Record<string, unknown>> = [];
   const indexWrites: Array<{ keyScope?: string | null }> = [];
 
@@ -842,10 +843,12 @@ test("F5: delegated child agents inherit parent keyScope or definition keyScope 
       initCalls.push(incoming);
       return { config: incoming, created: true };
     },
-    async startRun() {
+    async startRun(input: { keyScope?: string | null }) {
+      runScopes.push(input.keyScope);
       return { id: "run_child_1", status: "completed", text: "done", output: null, filesChanged: [] };
     },
-    async startDelegatedRun() {
+    async startDelegatedRun(input: { keyScope?: string | null }) {
+      runScopes.push(input.keyScope);
       return { id: "run_child_1", status: "completed", text: "done", output: null, filesChanged: [] };
     },
   };
@@ -891,10 +894,11 @@ test("F5: delegated child agents inherit parent keyScope or definition keyScope 
   assert.equal(initCalls.at(-1)?.keyScope, "org_parent");
   assert.equal(indexWrites.at(-1)?.keyScope, "org_parent");
 
-  // 2. Parent with keyScope="org_parent", definition specifies keyScope="org_def" -> uses "org_def"
+  // 2. Scoped keys are looked up by exact ID. Switching to org_def would grant a different set of credentials.
   await delegateScoped.execute({ prompt: "work 2", key: "child-def-override", definition: "def-with-scope" }, fakeApi(), {} as never);
-  assert.equal(initCalls.at(-1)?.keyScope, "org_def");
-  assert.equal(indexWrites.at(-1)?.keyScope, "org_def");
+  assert.equal(initCalls.at(-1)?.keyScope, "org_parent");
+  assert.equal(indexWrites.at(-1)?.keyScope, "org_parent");
+  assert.equal(runScopes.at(-1), "org_parent");
 
   // 3. Parent with keyScope="org_parent", definition omits keyScope -> inherits "org_parent"
   await delegateScoped.execute({ prompt: "work 3", key: "child-def-inherit", definition: "def-no-scope" }, fakeApi(), {} as never);
@@ -907,4 +911,12 @@ test("F5: delegated child agents inherit parent keyScope or definition keyScope 
   const delegateUnscoped = extUnscoped.tools.find((t) => t.name === "delegate")!;
   await delegateUnscoped.execute({ prompt: "work 4", key: "child-null" }, fakeApi(), {} as never);
   assert.equal(initCalls.at(-1)?.keyScope, null);
+  assert.equal(indexWrites.at(-1)?.keyScope, null);
+  assert.equal(runScopes.at(-1) ?? null, null);
+
+  // 5. With no parent scope, a definition can confine the child to its own scope.
+  await delegateUnscoped.execute({ prompt: "work 5", key: "child-def-only", definition: "def-with-scope" }, fakeApi(), {} as never);
+  assert.equal(initCalls.at(-1)?.keyScope, "org_def");
+  assert.equal(indexWrites.at(-1)?.keyScope, "org_def");
+  assert.equal(runScopes.at(-1), "org_def");
 });
