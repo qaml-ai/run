@@ -239,7 +239,7 @@ export type BuiltinSuite =
   | "delegate"
   | "workflows"
   | "web_search"
-  | "web_fetch" | "web_extract" | "web_screenshot" | "web_satellite"
+  | "web_fetch" | "web_extract" | "web_screenshot"
   | "human"
   | "skills";
 

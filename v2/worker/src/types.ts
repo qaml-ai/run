@@ -333,7 +333,6 @@ export type BuiltinSuite =
   | "web_fetch"
   | "web_extract"
   | "web_screenshot"
-  | "web_satellite"
   | "human"
   | "skills"
   | "tool_search"
@@ -796,7 +795,6 @@ export interface RunUsage {
   webFetches?: number;
   webExtracts?: number;
   webScreenshots?: number;
-  webSatellites?: number;
   webSearchUsd?: number;
   /**
    * Browser tool calls (Browser Run responses), the browser time Cloudflare reported for them, and what it cost at

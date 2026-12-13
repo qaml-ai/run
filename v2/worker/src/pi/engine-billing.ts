@@ -150,11 +150,11 @@ export function enqueueToolUsageEvent(t: Engine, cfg: AgentConfig, tracker: Acti
   );
 }
 
-// MONEY: provider credits are informational. Direct reads and USGS imagery are free.
-export function recordFreeWebTool(t: Engine, tool: "web_fetch" | "web_extract" | "web_screenshot" | "web_satellite",
+// MONEY: provider credits are informational. Direct reads are free.
+export function recordFreeWebTool(t: Engine, tool: "web_fetch" | "web_extract" | "web_screenshot",
   provider: string, callId: string, tracker: ActiveRunTracker | null, credits?: number) {
   if (!tracker) return;
-  const counter = { web_fetch: "webFetches", web_extract: "webExtracts", web_screenshot: "webScreenshots", web_satellite: "webSatellites" } as const;
+  const counter = { web_fetch: "webFetches", web_extract: "webExtracts", web_screenshot: "webScreenshots" } as const;
   const field = counter[tool];
   tracker.usage[field] = (tracker.usage[field] ?? 0) + 1;
   enqueueToolUsageEvent(t, t.host.getConfig(), tracker, tool + "_" + encodeURIComponent(callId), {

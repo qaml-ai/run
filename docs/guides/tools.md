@@ -224,7 +224,6 @@ a pending input on the run, and the call resumes when it is answered. Plain MCP 
 | `web_search` | `web_search` (`{ query, limit? }`, see [Web providers](#web-providers)) |
 | `web_extract` | `{ url, schema, prompt? }` for structured page data |
 | `web_screenshot` | `{ url, fullPage?, includeImages?, path? }` for a PNG and optional image links |
-| `web_satellite` | `{ address?, lat?, lon?, sizeMeters?, widthPx? }` for a free US aerial PNG |
 | `codemode` | `codemode` (a script that calls the other tools, see [Tools from code](#tools-from-code-codemode)) |
 | `delegate` | `delegate`, `spawn_agent`, `send_message`, `wait_agent` (child agents; a child never gets `delegate`) |
 | `workflows` | `run_workflow` |
@@ -382,15 +381,14 @@ Connecting Context.dev or Firecrawl enables search, fetch, extraction and screen
 including existing agents. An explicit `search.provider` keeps its existing provider and fallback list.
 Otherwise search tries Context.dev, Firecrawl, then the deployment's normal search plan. Page reads try
 the same two providers for Markdown, then a direct GET. Without scraper credentials, explicitly enabled
-`web_search` and `web_fetch` still work. The free `web_satellite` needs no key. A keyless agent with
-empty built-ins and history disabled stays tool-less unless granted satellite access. An agent that
-gains search solely through an Exa, Brave or Parallel credential uses that credential by default.
+`web_search` and `web_fetch` still work. An agent that gains search solely through an Exa, Brave or
+Parallel credential uses that credential by default.
 
 In **Models → Web tools**, or with `PATCH /v2/settings`, choose the scraper order. For example,
 `{"webProviders":{"order":["firecrawl","context"]}}` puts Firecrawl first. A one-element list
 uses only that scraper. An agent's **Settings → Tools** or `PUT /v2/agents/:key` accepts the same field.
 The agent order replaces the account order. Send `webProviders: null` to clear a setting.
-`webProviders: { enabled: false }` at either level disables all five tools. An agent cannot undo an
+`webProviders: { enabled: false }` at either level disables all four tools. An agent cannot undo an
 account disable. The `builtinTools` allowlist still applies. Swarm children and compatibility sessions
 get only their explicitly granted tools.
 
@@ -411,18 +409,6 @@ Search sends supported domain filters upstream and checks returned links locally
 and screenshots refuse restricted requests because a remote browser controls its own redirects.
 Extraction requires one URL and a JSON Schema object. Unrestricted multi-site answers are disabled.
 Screenshots return an inline PNG. `includeImages` adds page image URLs. A PNG `path` must be writable.
-
-### US aerial imagery
-
-Call `web_satellite({address: "1600 Pennsylvania Ave NW, Washington, DC"})` or supply `lat` and `lon`.
-An address goes to `geocoding.geo.census.gov`. Coordinates go to `imagery.nationalmap.gov` for a coverage
-check and a square [NAIPPlus image](https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer).
-Both hosts must pass network and fetch domain rules when used. The default view spans 500 metres at
-1024 pixels. Set `sizeMeters` and `widthPx` (1–4000) to change it. Coverage is limited to the contiguous
-US. Missing coverage at the centre returns an error.
-
-USGS, USDA, The National Map: Orthoimagery.
-This product uses the Census Bureau Data API but is not endorsed or certified by the Census Bureau.
 
 ## Network policy: `network`
 

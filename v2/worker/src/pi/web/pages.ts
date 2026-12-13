@@ -22,13 +22,13 @@ export async function webExtract(args: { url?: string; schema: object; prompt?: 
 }
 
 // Only public, policy-checked GETs. Never forward a provider credential to an image host.
-async function download(url: string, opts: WebOptions, image: boolean) {
+async function downloadScreenshot(url: string, opts: WebOptions) {
   const validate = validator(opts);
   validate(url);
   return fetchChecked(url, {
-    label: image ? "web image" : "location lookup",
+    label: "web image",
     timeoutMs: EGRESS_DEADLINES.imageDownloadMs,
-    maxBytes: image ? BROWSER_LIMITS.maxScreenshotBytes : EGRESS_DEADLINES.webFetchMaxBytes,
+    maxBytes: BROWSER_LIMITS.maxScreenshotBytes,
     init: { signal: opts.signal },
     fetch: async (_, init) => (await fetchWithValidatedRedirects(opts.fetcher ?? fetch, url, validate, init)).response,
   });
@@ -52,47 +52,7 @@ export async function webScreenshot(args: { url: string; fullPage?: boolean; inc
     }
   }
   const inline = /^data:image\/png;base64,([a-zA-Z0-9+/]+=*)$/.exec(raw);
-  const image = decodeValidatedImage(inline?.[1] ?? (await download(raw, opts, true)).bytes, provider);
+  const image = decodeValidatedImage(inline?.[1] ?? (await downloadScreenshot(raw, opts)).bytes, provider);
   if (image.contentType !== "image/png") throw new Error("Expected a PNG screenshot");
   return { image, provider, urls, sources, usage, truncated: false };
-}
-
-const census = "https://geocoding.geo.census.gov/geocoder/locations/onelineaddress";
-const usgs = "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer";
-const attribution = "USGS, USDA, The National Map: Orthoimagery. This product uses the Census Bureau Data API but is not endorsed or certified by the Census Bureau.";
-
-export async function webSatellite(args: { address?: string; lat?: number; lon?: number; widthPx?: number; sizeMeters?: number }, opts: WebOptions) {
-  let { lat, lon } = args;
-  const { widthPx = 1024, sizeMeters = 500 } = args;
-  if (!Number.isInteger(widthPx) || widthPx < 1 || widthPx > 4000 || !Number.isFinite(sizeMeters) || sizeMeters <= 0) {
-    throw new Error("Use widthPx 1–4000 and positive sizeMeters");
-  }
-  const sources = [usgs];
-  validator(opts)(usgs);
-  if (args.address?.trim()) {
-    if (lat !== undefined || lon !== undefined) throw new Error("Supply an address or coordinates, not both");
-    const query = new URLSearchParams({ address: args.address.trim(), benchmark: "Public_AR_Current", format: "json" });
-    const match = (await download(census + "?" + query, opts, false)).json<{
-      result?: { addressMatches?: { coordinates?: { x: number; y: number } }[] };
-    }>().result?.addressMatches?.[0]?.coordinates;
-    if (!match) throw new Error("Census found no matching US address");
-    lat = match.y;
-    lon = match.x;
-    sources.push(census);
-  }
-  const noCoverage = "No NAIP imagery coverage at this location (contiguous US only)";
-  if (typeof lat !== "number" || typeof lon !== "number" || !Number.isFinite(lat + lon)) throw new Error("Supply address or lat and lon");
-  if (lat < 24 || lat > 50 || lon < -125 || lon > -66) throw new Error(noCoverage);
-  // Web Mercator metres are scaled by sec(latitude). Check the centre pixel before requesting a raster.
-  const radians = lat * Math.PI / 180;
-  const x = 6378137 * lon * Math.PI / 180;
-  const y = 6378137 * Math.asinh(Math.tan(radians));
-  const half = sizeMeters / (2 * Math.cos(radians));
-  const identify = new URLSearchParams({ geometry: [x, y].join(","), geometryType: "esriGeometryPoint", returnCatalogItems: "false", f: "json" });
-  const value = (await download(usgs + "/identify?" + identify, opts, false)).json<{ value?: string }>().value;
-  if (value == null || !String(value).trim() || /nodata|null/i.test(String(value))) throw new Error(noCoverage);
-  const params = new URLSearchParams({ bbox: [x-half, y-half, x+half, y+half].join(","), bboxSR: "3857", imageSR: "3857",
-    size: [widthPx, widthPx].join(","), format: "png", f: "image" });
-  const image = decodeValidatedImage((await download(usgs + "/exportImage?" + params, opts, true)).bytes, "USGS");
-  return { image, provider: "usgs", data: { lat, lon, sizeMeters, widthPx }, sources, attribution, usage: {}, truncated: false };
 }

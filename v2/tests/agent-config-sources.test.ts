@@ -34,7 +34,7 @@ describe("resolveAgentPolicy", () => {
       { keyScope: "other", webProviders: { enabled: false }, builtinTools: ["web_fetch", "web_extract"],
         webTools: { fetch: { blockedDomains: ["private.example.org"] } } },
       { keyScope: null, webProviders: { enabled: true }, builtinTools: ["web_fetch", "web_search", "web_extract"],
-        webTools: { fetch: { allowedDomains: ["docs.example.org", "elsewhere.org"] } } },
+        webTools: { fetch: { allowedDomains: ["docs.example.org", "example.net"] } } },
     );
     assert.equal(result.keyScope, "run");
     assert.deepEqual(result.builtinTools, ["web_fetch"]);
@@ -267,7 +267,7 @@ describe("agents made from definitions, channels and imports", () => {
     assert.equal(definition.status, 200, definition.text);
     const swarm = await call("POST", "/v2/swarms", {
       target: { definition: "web-worker", webProviders: { enabled: true }, builtinTools: ["web_search", "web_fetch"],
-        webTools: { fetch: { allowedDomains: ["docs.example.org", "outside.org"] } } },
+        webTools: { fetch: { allowedDomains: ["docs.example.org", "example.net"] } } },
       items: ["test"], keepAgents: true, wait: true,
     });
     assert.equal(swarm.status, 200, swarm.text);

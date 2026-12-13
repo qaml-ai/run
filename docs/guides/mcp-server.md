@@ -145,7 +145,8 @@ Connect to the tenant Hosted MCP server at `/mcp` or `/v2/mcp` with an API key (
 - **Definitions (`upsert_definition`)**: supports full `PUT /v2/definitions/:slug` configuration fields (`thinkingLevel`, `toolIdentity`, `builtinTools`, `network`, `webTools`, `webProviders`, `approvalRequired`, `memoryStores`, `historyStores`, `browser`, `search`, `workspace`, `sandbox`, `delegateRoster`, `delegate`, `workflowRoster`, `verify`, `dreaming.instructions`/`budgetUsd`, `tools[].client`), create-only `ifNoneMatch: "*"` (`412 definition_exists`), and `secretsFrom` to carry matching redacted secrets across slugs.
 - **Agents (`create_agent`, `upsert_agent`, `start_agent`, `configure_agent`, `get_agent`)**:
   - Set `webProviders` on create, upsert, start or configure. Read it with `get_agent`. The agent order overrides
-    the account order. Account and agent disables both apply. See [Web providers](tools.md#web-providers).
+    the account order. Disabling web tools at either level turns off `web_search`, `web_fetch`, `web_extract`
+    and `web_screenshot`. See [Web providers](tools.md#web-providers).
   - `create_agent` accepts the same `browser` setting as `upsert_agent`, `start_agent` and `configure_agent`, for example `{"provider":"browser-use","timeoutMinutes":45}`. See [browser providers](browser.md).
   - `upsert_agent` and `start_agent` accept the full configuration field set of `PUT /v2/agents/:key`, `definition` inheritance, `ifNoneMatch: "*"` (`412 agent_exists`), and `githubRepos[].credential` without exposing `agentToken`.
   - `configure_agent` patches any configuration field (including `githubRepos`, `sandbox`, `network`, stores, and `verify`) or performs idle compare-and-swap updates via `expectedModel` / `expectedSpendLimitUsd`, returning the same redacted view as `GET /v2/agents/:idOrKey` (`get_agent`).

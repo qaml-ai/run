@@ -22,7 +22,7 @@ import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { assertScreenshotPathExtension } from "../browser.ts";
 import { effectiveBuiltins, webAccess, type WebTool } from "./web/availability.ts";
 import type { WebOptions } from "./web/registry.ts";
-import { webExtract, webScreenshot, webSatellite } from "./web/pages.ts";
+import { webExtract, webScreenshot } from "./web/pages.ts";
 import { CamelFsClient, normalizeRepoPath, defaultVmIdleTimeoutS } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { getSkillStore, type SkillRecord } from "../skills.ts";
@@ -495,41 +495,32 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
     execute: async (args, api, context) => textResult(await webExtract(args, await options("web_extract", api.callId, context.abortSignal))),
   }) as ToolRegistration);
 
-  for (const name of ["web_satellite", "web_screenshot"] as const) {
-    tools.push(defineTool({
-      name,
-      description: name === "web_satellite"
-        ? "USGS aerial PNG of a contiguous US address or lat and lon. Default 500 metres across and 1024 pixels."
-        : "Capture a PNG of a public URL. Optionally list page images or save to a workspace PNG path.",
-      parameters: name === "web_satellite"
-        ? obj({ address: opt(str()), lat: opt(num()), lon: opt(num()), sizeMeters: opt(num()), widthPx: opt(num()) })
-        : obj({ url: str(), fullPage: opt(bool()), includeImages: opt(bool()), path: opt(str()) }),
-      execute: async (args, api, context) => {
-        const opts = await options(name, api.callId, context.abortSignal);
-        const path = name === "web_screenshot" && "path" in args && args.path ? normalizeRepoPath(args.path) : undefined;
-        if (path) {
-          assertScreenshotPathExtension(path, "image/png");
-          assertWorkspaceWritable(t.host.getConfig().workspace, { puts: [{ path }] });
-        }
-        const { image, ...metadata } = name === "web_screenshot"
-          ? await webScreenshot(args as Parameters<typeof webScreenshot>[0], opts)
-          : await webSatellite(args as Parameters<typeof webSatellite>[0], opts);
-        if (name === "web_satellite") recordFreeWebTool(t, name, "usgs", api.callId, toolTracker(t));
-        if (path) {
-          const repo = await t.host.ensureAgentRepository();
-          await writeRepoCommit({
-            cfs: new CamelFsClient(t.host.env, cfg.tenantId), ...repo, agentId: cfg.id,
-            onFilesChanged: files => recordFilesChanged(t, files),
-            onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
-          }, { message: "Web screenshot " + path, puts: [{ path, base64: image.base64, mode: 0o644 }] });
-        }
-        return { output: [
-          { type: "text", text: JSON.stringify({ ...metadata, path, width: image.width, height: image.height }) },
-          { type: "image", mimeType: image.contentType, data: image.base64 },
-        ] };
-      },
-    }) as ToolRegistration);
-  }
+  tools.push(defineTool({
+    name: "web_screenshot",
+    description: "Capture a PNG of a public URL. Optionally list page images or save to a workspace PNG path.",
+    parameters: obj({ url: str(), fullPage: opt(bool()), includeImages: opt(bool()), path: opt(str()) }),
+    execute: async (args, api, context) => {
+      const opts = await options("web_screenshot", api.callId, context.abortSignal);
+      const path = args.path ? normalizeRepoPath(args.path) : undefined;
+      if (path) {
+        assertScreenshotPathExtension(path, "image/png");
+        assertWorkspaceWritable(t.host.getConfig().workspace, { puts: [{ path }] });
+      }
+      const { image, ...metadata } = await webScreenshot(args, opts);
+      if (path) {
+        const repo = await t.host.ensureAgentRepository();
+        await writeRepoCommit({
+          cfs: new CamelFsClient(t.host.env, cfg.tenantId), ...repo, agentId: cfg.id,
+          onFilesChanged: files => recordFilesChanged(t, files),
+          onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
+        }, { message: "Web screenshot " + path, puts: [{ path, base64: image.base64, mode: 0o644 }] });
+      }
+      return { output: [
+        { type: "text", text: JSON.stringify({ ...metadata, path, width: image.width, height: image.height }) },
+        { type: "image", mimeType: image.contentType, data: image.base64 },
+      ] };
+    },
+  }) as ToolRegistration);
 
   tools.push(
     defineTool({

@@ -140,7 +140,7 @@ export interface BillingInfo {
 export interface AddCreditsInput { amountUsd: number; refId?: string; note?: string; adminKey: string; }
 
 export type BuiltinCategory =
-  | "files" | "images" | "browser" | "bash" | "codemode" | "delegate" | "swarm" | "workflows" | "web_search" | "web_fetch" | "web_extract" | "web_screenshot" | "web_satellite" | "human" | "skills" | "tool_search"
+  | "files" | "images" | "browser" | "bash" | "codemode" | "delegate" | "swarm" | "workflows" | "web_search" | "web_fetch" | "web_extract" | "web_screenshot" | "human" | "skills" | "tool_search"
   | (string & {});
 
 export interface McpServerConfig {
@@ -605,7 +605,6 @@ export interface RunUsage {
   webFetches?: number;
   webExtracts?: number;
   webScreenshots?: number;
-  webSatellites?: number;
   webSearchUsd?: number;
   /** Browser tool calls, the browser time they used, and its cost (Chromium $0.09 per browser-hour, Kitesurf $0 in beta; included in `costUsd`). */
   browserCalls?: number;

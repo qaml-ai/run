@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { CamelRun } from "../sdk/src/index.ts";
 import { accountSettingsPatch } from "../worker/src/types.ts";
 import { webAccess } from "../worker/src/pi/web/availability.ts";
-import { webExtract, webSatellite, webScreenshot } from "../worker/src/pi/web/pages.ts";
+import { webExtract, webScreenshot } from "../worker/src/pi/web/pages.ts";
 import { executeWebFetch } from "../worker/src/pi/tool-guards.ts";
 import { webSearch } from "../worker/src/pi/web/search.ts";
 import { AgentCoreWorld, createTenant } from "./helpers/agentcore-harness.ts";
@@ -17,14 +17,12 @@ test("web settings reject malformed lists, allow narrowing and preserve empty ch
   for (const webProviders of [[], { order: [] }, { order: ["other"] }, { order: ["context", "context"] }, { enabled: 1 }, { unknown: true }]) {
     assert.throws(() => accountSettingsPatch({ webProviders }), /webProviders/);
   }
-  assert.deepEqual(webAccess({ builtins: [], history: { enabled: false } },
-    { context: false, firecrawl: false }, false).tools, []);
   const state = { context: true, firecrawl: true };
   const cfg = { builtins: [], builtinTools: ["web_screenshot"] };
   assert.deepEqual(webAccess(cfg, state, false).tools, ["web_screenshot"]);
   assert.deepEqual(webAccess({ ...cfg, parentAgentId: "leader" }, state, false).tools, []);
   assert.deepEqual(webAccess({ ...cfg, webProviders: { enabled: true } }, { ...state, settings: { enabled: false } }, false).tools, []);
-  assert.deepEqual(webAccess({ builtins: [] }, { context: false, firecrawl: false }, false).tools, ["web_satellite"]);
+  assert.deepEqual(webAccess({ builtins: [] }, { context: false, firecrawl: false }, false).tools, []);
 });
 
 test("only definite rejections advance the paid chain, even on legacy search", async () => {
@@ -86,7 +84,7 @@ test("search prefers Context, sends domain lists, filters and records credits", 
     fetcher: async (input, init) => {
       assert.equal(input, "https://api.context.dev/v1/web/search");
       assert.deepEqual(JSON.parse(String(init?.body)).includeDomains, ["example.org"]);
-      return Response.json({ results: [{ title: "ok", url }, { url: "https://other.org" }, { url: "http://localhost/" }], key_metadata: { credits_consumed: 2 } });
+      return Response.json({ results: [{ title: "ok", url }, { url: "https://example.net" }, { url: "http://localhost/" }], key_metadata: { credits_consumed: 2 } });
     },
   });
   assert.equal(result.priceUsd, 0);
@@ -121,30 +119,6 @@ test("schema extraction and screenshots use each backend's wire format and rejec
   await assert.rejects(webScreenshot({ url }, { credential, fetcher: async input => String(input).includes("api.context.dev")
     ? Response.json({ screenshot: { data: "https://cdn.example.org/image" } }) : Response.redirect("http://127.0.0.1/") }));
   await assert.rejects(webExtract({ schema, url }, { credential, fetcher: async () => Response.json({ json: { data: { link: "http://localhost/" } } }) }));
-});
-
-test("Census and USGS require permitted hosts, check coverage and return attributed imagery", async () => {
-  const calls: URL[] = [];
-  const fetcher = async (input: RequestInfo | URL) => {
-    const u = new URL(String(input));
-    calls.push(u);
-    if (u.hostname === "geocoding.geo.census.gov") return Response.json({ result: { addressMatches: [{ coordinates: { x: -77, y: 38 } }] } });
-    if (u.pathname.endsWith("/identify")) return Response.json({ value: "100,120,110" });
-    return new Response(Buffer.from(png, "base64"));
-  };
-  const args = { address: "Example St", widthPx: 500 };
-  await assert.rejects(webSatellite(args, { fetcher, network: { allowedHosts: ["imagery.nationalmap.gov"] } }));
-  await assert.rejects(webSatellite(args, { fetcher, webTools: { blockedDomains: ["imagery.nationalmap.gov"] } }));
-  assert.equal(calls.length, 0);
-  const shot = await webSatellite(args, { fetcher });
-  assert.equal(calls.length, 3);
-  assert.equal(calls[0]?.searchParams.get("address"), args.address);
-  assert.match(calls[2]!.pathname, /USGSNAIPPlus\/ImageServer\/exportImage$/);
-  assert.equal(calls[2]?.searchParams.get("size"), "500,500");
-  assert.match(shot.attribution, /USGS, USDA.*not endorsed/);
-  assert.equal(shot.image.base64, png);
-  await assert.rejects(webSatellite({ lat: 35, lon: -90 }, { fetcher: async () => Response.json({ value: "NoData" }) }), /coverage/);
-  await assert.rejects(webSatellite({ lat: 51, lon: 0 }, { fetcher }), /coverage/);
 });
 
 test("existing native agents pick up keys and pinned search wins", async t => {

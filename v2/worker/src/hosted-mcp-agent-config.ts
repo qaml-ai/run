@@ -66,7 +66,7 @@ export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhig
 
 export const BUILTIN_SUITES = [
   "files", "images", "browser", "bash", "codemode", "delegate", "swarm", "workflows",
-  "web_search", "web_fetch", "web_extract", "web_screenshot", "web_satellite", "human", "skills", "tool_search", "history",
+  "web_search", "web_fetch", "web_extract", "web_screenshot", "human", "skills", "tool_search", "history",
 ] as const satisfies readonly BuiltinSuite[];
 
 const utf8 = new TextEncoder();
