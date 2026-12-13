@@ -79,12 +79,12 @@ const ifNoneMatchField = z.string().optional().describe('Set "*" for create-only
  * validation is enforced strictly in `sanitizeMcpConfigInput` and shared core normalizers.
  */
 export const sharedAgentConfigFields = {
-  model: z.string().min(1).optional().describe("Model ID. Omit for account default."),
+  model: z.string().min(1).optional().describe("Omit for account default. Luna accepts starter credit."),
   thinkingLevel: z.enum(THINKING_LEVELS).optional(),
   instructions: z.string().optional(),
   language: z.string().nullable().optional().describe("BCP 47 tag or null"),
   builtins: z.array(z.string()).optional(),
-  builtinTools: z.array(z.string()).nullable().optional().describe("Builtin allowlist including camelrun.decide and camelrun.extract. Null clears."),
+  builtinTools: z.array(z.string()).nullable().optional().describe("Allowlist incl. camelrun.decide and camelrun.extract. Null clears."),
   skills: z.array(z.string()).optional(),
   tools: z.array(z.unknown()).optional().describe("Custom tools"),
   mcpServers: z.array(z.unknown()).optional(),
@@ -111,7 +111,7 @@ export const sharedAgentConfigFields = {
   credentials: z.unknown().optional().describe("Native credentials (API key only)"),
   spendLimitUsd: z.number().min(0).optional(),
   idleTtlSeconds: z.number().min(0).optional()
-    .describe("Ignored. Idle agents never expire."),
+    .describe("Accepted for compatibility; has no effect. Idle agents are never expired"),
   repoId: z.string().nullable().optional(),
   branch: z.string().min(1).optional(),
   keyScope: z.string().nullable().optional().describe("BYOK key scope"),

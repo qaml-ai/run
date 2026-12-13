@@ -225,6 +225,7 @@ export async function getSettings(t: Tenant) {
   const meta = readProfileWithMeta(t);
   if (!meta) throw new ApiError(404, "tenant_not_found", "Tenant not found");
   const { profile, setupState: setup, firstApiKeyRunAt } = meta;
+  const webProviders = t.ctx.storage.kv.get<import("../types.ts").WebProviders>("webProviders");
   const settings = starterModelSettings(t, profile);
   const isStarterOnly = starterOnly(t, profile, settings.starterCreditUsd);
   const defaultModelBlockedByStarterCredit = isStarterOnly && settings.accountDefaultModel !== null &&
@@ -238,7 +239,7 @@ export async function getSettings(t: Tenant) {
   ).one();
   return {
     agents,
-    webProviders: t.ctx.storage.kv.get<import("../types.ts").WebProviders>("webProviders") ?? null,
+    ...(webProviders ? { webProviders } : {}),
     defaultModelBlockedByStarterCredit,
     ...(isStarterOnly && { starterCreditModel: settings.starterCreditModel }),
     defaultModel: settings.accountDefaultModel,
