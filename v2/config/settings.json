@@ -1219,6 +1219,30 @@
       "note": "Account id for interactive Kitesurf sessions (Browser Run CDP endpoint)"
     },
     {
+      "name": "BROWSER_USE_API_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "browser-sessions",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#browser",
+      "note": "Platform Browser Use key, only with an explicit hourly price"
+    },
+    {
+      "name": "BROWSER_USE_PRICE_PER_HOUR_USD",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "browser-sessions",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#browser",
+      "note": "Positive USD per browser-hour for platform Browser Use sessions"
+    },
+    {
       "name": "BROWSER_RUN_API_TOKEN",
       "kind": "secret",
       "workers": [

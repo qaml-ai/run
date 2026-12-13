@@ -322,6 +322,7 @@ export function enqueueSessionUsageEvent(t: Engine, cfg: AgentConfig, session: S
       context: identity.context,
       ...(identity.keyScope ? { keyScope: identity.keyScope } : {}),
       ...fields,
+      ...session.providerUsage,
       closedBy: session.closedBy,
       idleMs: session.idleMs,
       cost: { usd: fields.costUsd, source: "catalog" },
@@ -394,6 +395,9 @@ export async function browserProviderFor(t: Engine, cfg: AgentConfig): Promise<B
         return provider.quickAction(action, payload, engine, opts);
       },
     };
+  }
+  if (setting.provider === "browser-use") {
+    throw new ApiError(400, "browser_engine_unsupported", "browser_engine_unsupported: Browser Use requires browser_open with the URL, then session tools without a URL. Finish with browser_close.");
   }
   return cdpBrowserProvider(await cdpEndpointFor(t, cfg));
 }

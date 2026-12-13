@@ -4,6 +4,19 @@
  * created here (`CREATE TABLE IF NOT EXISTS`), so the AgentDO only hands over its `SqlStorage`.
  */
 
+import type { BrowserProviderId } from "../browser.ts";
+
+/** Non-secret fields only. Reconnect obtains fresh connection URLs using the opening credential source. */
+export interface ProviderState {
+  billing: "tenant" | "platform";
+  keyScope: string | null;
+  expiresAt: number;
+  proxyCountryCode: string | null;
+  proxyUsedMb?: string;
+  browserCost?: string;
+  finishedAt?: number;
+}
+
 export interface BrowserViewport {
   width: number;
   height: number;
@@ -32,7 +45,8 @@ export interface SessionUsageIdentity {
 
 export interface SessionRow {
   id: string;
-  provider: "cloudflare" | "cdp";
+  provider: BrowserProviderId;
+  providerState?: ProviderState;
   engine: "kitesurf" | "chromium" | "cdp";
   remoteId: string | null;
   status: SessionStatus;
@@ -79,6 +93,7 @@ type Row = {
   id: string;
   provider: string;
   engine: string;
+  provider_state_json: string | null;
   remote_id: string | null;
   status: string;
   ephemeral: number;
@@ -163,6 +178,11 @@ export class BrowserSessionStore {
         origins_json TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS browser_pending_creates (
+        creation_id TEXT PRIMARY KEY,
+        state_json TEXT NOT NULL,
+        due_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS browser_pending_bills (
         session_id TEXT PRIMARY KEY,
         input_json TEXT NOT NULL,
@@ -181,6 +201,7 @@ export class BrowserSessionStore {
     if (!columns.some((c) => c.name === "connected_ms")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN connected_ms INTEGER NOT NULL DEFAULT 0");
     if (!columns.some((c) => c.name === "connected_since")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN connected_since INTEGER");
     if (!columns.some((c) => c.name === "run_settled_at")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN run_settled_at INTEGER");
+    if (!columns.some((c) => c.name === "provider_state_json")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN provider_state_json TEXT");
     this.ready = true;
   }
 
@@ -190,6 +211,7 @@ export class BrowserSessionStore {
       provider: r.provider as SessionRow["provider"],
       engine: r.engine as SessionRow["engine"],
       remoteId: r.remote_id,
+      ...(r.provider_state_json ? { providerState: JSON.parse(r.provider_state_json) as ProviderState } : {}),
       status: r.status as SessionStatus,
       ephemeral: r.ephemeral === 1,
       runId: r.run_id,
@@ -222,13 +244,14 @@ export class BrowserSessionStore {
     this.sql.exec(
       `INSERT INTO browser_sessions (id, provider, engine, remote_id, status, ephemeral, run_id, profile, emulation_json, target_id, url, title,
         idle_ms, created_at, acquired_at, last_used_at, closed_at, close_reason, sealed_state, snapshot_json, cleanup_json, ref_floor, usage_identity_json,
-        usd_per_hour, active_ms, connected_ms, connected_since, run_settled_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)`,
+        usd_per_hour, active_ms, connected_ms, connected_since, run_settled_at, provider_state_json)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)`,
       s.id, s.provider, s.engine, s.remoteId, s.status, s.ephemeral ? 1 : 0, s.runId, s.profile, JSON.stringify(s.emulation),
       s.targetId, s.url, s.title, s.idleMs, s.createdAt, s.acquiredAt, s.lastUsedAt, s.closedAt, s.closeReason, s.sealedState,
       s.snapshot ? JSON.stringify(s.snapshot) : null, s.cleanup.length ? JSON.stringify(s.cleanup) : null, s.refFloor,
       s.usageIdentity ? JSON.stringify(s.usageIdentity) : null,
       s.usdPerHour ?? null, s.activeMs ?? 0, s.connectedMs ?? 0, s.connectedSince ?? null, s.runSettledAt ?? null,
+      s.providerState ? JSON.stringify(s.providerState) : null,
     );
   }
 
@@ -270,6 +293,7 @@ export class BrowserSessionStore {
       vals.push(v);
       cols.push(`${col} = ?${vals.length}`);
     };
+    if (patch.providerState !== undefined) set("provider_state_json", JSON.stringify(patch.providerState));
     if (patch.remoteId !== undefined) set("remote_id", patch.remoteId);
     if (patch.status !== undefined) set("status", patch.status);
     if (patch.runId !== undefined) set("run_id", patch.runId);
@@ -332,20 +356,19 @@ export class BrowserSessionStore {
   nextDueAt(maxLifetimeMs = Number.MAX_SAFE_INTEGER): number | null {
     this.ensure();
     const row = this.sql
-      .exec<{ idle: number | null; bill: number | null; expire: number | null }>(
+      .exec<{ idle: number | null; bill: number | null; creation: number | null; expire: number | null }>(
         `SELECT
            (SELECT MIN(
-              CASE
-                WHEN run_settled_at IS NOT NULL THEN MIN(run_settled_at, last_used_at + idle_ms, created_at + ?1)
-                ELSE MIN(last_used_at + idle_ms, created_at + ?1)
-              END
+              MIN(COALESCE(run_settled_at, last_used_at + idle_ms), last_used_at + idle_ms, created_at + ?1,
+                  COALESCE(json_extract(provider_state_json, '$.expiresAt'), created_at + ?1))
             ) FROM browser_sessions WHERE status = 'open') AS idle,
+           (SELECT MIN(due_at) FROM browser_pending_creates) AS creation,
            (SELECT MIN(due_at) FROM browser_pending_bills) AS bill,
            (SELECT MIN(closed_at) FROM browser_sessions WHERE status = 'closed') AS expire`,
         maxLifetimeMs,
       )
       .one();
-    const all = [row.idle, row.bill, row.expire === null ? null : row.expire + CLOSED_SESSION_RETENTION_MS].filter((v): v is number => typeof v === "number");
+    const all = [row.idle, row.bill, row.creation, row.expire === null ? null : row.expire + CLOSED_SESSION_RETENTION_MS].filter((v): v is number => typeof v === "number");
     return all.length ? Math.min(...all) : null;
   }
 
@@ -407,6 +430,23 @@ export class BrowserSessionStore {
   deleteRunCredentials(runId: string): void {
     this.ensure();
     this.sql.exec(`DELETE FROM browser_run_credentials WHERE run_id = ?1`, runId);
+  }
+
+  putPendingCreate(id: string, state: ProviderState, dueAt: number): void {
+    this.ensure();
+    this.sql.exec("INSERT OR REPLACE INTO browser_pending_creates VALUES (?1, ?2, ?3)", id, JSON.stringify(state), dueAt);
+  }
+
+  duePendingCreates(now: number): Array<{ id: string; state: ProviderState }> {
+    this.ensure();
+    return this.sql.exec<{ creation_id: string; state_json: string }>(
+      "SELECT creation_id, state_json FROM browser_pending_creates WHERE due_at <= ?1", now,
+    ).toArray().map(r => ({ id: r.creation_id, state: JSON.parse(r.state_json) }));
+  }
+
+  deletePendingCreate(id: string): void {
+    this.ensure();
+    this.sql.exec("DELETE FROM browser_pending_creates WHERE creation_id = ?1", id);
   }
 
   // ---- pending bills ----

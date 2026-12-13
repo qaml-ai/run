@@ -71,6 +71,8 @@ export const API_ERROR_CODES = {
   browser_option_not_found: { status: 409 },
   browser_page_script_failed: { status: 502 },
   browser_profile_too_large: { status: 413 },
+  browser_provider_billing: { status: 402 },
+  browser_provider_forbidden: { status: 403 },
   browser_provider_lookup_failed: { status: 503, retryable: true },
   browser_provider_not_configured: { status: 400 },
   browser_session_closed: { status: 410 },

@@ -10,12 +10,14 @@
  *   `browser=kitesurf`), and the binding has no Kitesurf sessions. It needs `BROWSER_RUN_ACCOUNT_ID` and
  *   `BROWSER_RUN_API_TOKEN` (a token with only the Browser Run Write permission). After a lost connection the session is rebuilt
  *   (cookies, localStorage, URL) and the result says so.
+ * - `browser-use`: Browser Use Cloud owns the Chromium process. Its v4 API starts, resumes and stops it by id.
  * - `cdp`: the tenant's own browser over its DevTools WebSocket (Browserbase, Steel, Browserless...). Its network,
  *   lifetime and bill are the tenant's; a reconnect that no longer finds the session's tab rebuilds it, as for Kitesurf.
  */
 import { browserRunSessions } from "../bindings/browser.ts";
 import type { BrowserEnv, BrowserProviderId, BrowserResultEngine } from "../browser.ts";
 import { adaptWebSocket, openWorkersCdpSocket, type CdpEndpoint, type CdpSocket, type CdpSocketOpener } from "../lib/cdp.ts";
+import type { ProviderState, BrowserViewport } from "./store.ts";
 import { ApiError } from "../types.ts";
 
 export interface BrowserSessionEnv extends BrowserEnv {
@@ -35,10 +37,17 @@ export interface SessionDriver {
   readonly billing: "platform" | "tenant";
   /** Tabs, cookies and page state survive a disconnect (reconnecting resumes rather than rebuilds). */
   readonly persistent: boolean;
-  /** Browser Run Live View (`Cloudflare.getLiveView`) is available. */
+  /** The provider supports a live link. */
   readonly liveView: boolean;
-  /** Starts the browser; answers its Browser Run session id, or null when the connection is the session. */
-  acquire(keepAliveMs: number): Promise<string | null>;
+  /** Provider-specific price, durable fields and connection-only data, when supplied. */
+  readonly usdPerHour?: number;
+  readonly state?: ProviderState;
+  readonly liveUrl?: string;
+  readonly secrets?: string[];
+  /** Starts the browser and returns its remote id, or null when the connection is the session. */
+  acquire(keepAliveMs: number, viewport?: BrowserViewport, creationId?: string): Promise<string | null>;
+  /** Find and stop a Browser Use create whose response never arrived. */
+  reconcileCreate?(creationId: string): Promise<boolean>;
   connect(remoteId: string | null): Promise<CdpSocket>;
   /** Ends the browser (best effort; Browser Run also closes an idle session itself after its keep-alive). */
   release(remoteId: string | null): Promise<void>;
@@ -105,6 +114,19 @@ export function chromiumBindingDriver(env: BrowserSessionEnv): SessionDriver {
   };
 }
 
+/** Shared socket transport. The provider controls the diagnostic because the URL can contain credentials. */
+export async function connectCdp(
+  endpoint: CdpEndpoint,
+  connectError: (detail: string) => ApiError,
+  open: CdpSocketOpener = openWorkersCdpSocket,
+): Promise<CdpSocket> {
+  try {
+    return await open(endpoint);
+  } catch (err) {
+    throw connectError(err instanceof Error ? err.message : String(err));
+  }
+}
+
 function ephemeralCdpDriver(
   provider: SessionDriver["provider"],
   engine: SessionDriver["engine"],
@@ -113,7 +135,6 @@ function ephemeralCdpDriver(
   options: { openSocket?: CdpSocketOpener },
   connectError: (detail: string) => ApiError,
 ): SessionDriver {
-  const open = options.openSocket ?? openWorkersCdpSocket;
   return {
     provider,
     engine,
@@ -121,13 +142,7 @@ function ephemeralCdpDriver(
     persistent: false,
     liveView: false,
     acquire: async () => null,
-    connect: async () => {
-      try {
-        return await open(endpoint);
-      } catch (err) {
-        throw connectError(err instanceof Error ? err.message : String(err));
-      }
-    },
+    connect: () => connectCdp(endpoint, connectError, options.openSocket),
     release: async () => {},
     recordedTimes: async () => null,
   };

@@ -64,7 +64,7 @@ function harness(opts: { persistent?: boolean; engine?: "chromium" | "kitesurf" 
   const reaps: number[] = [];
   const recorded: Harness["recorded"] = { times: null };
   let remote = 0;
-  const driver = (provider: "cloudflare" | "cdp", eng: string): SessionDriver => ({
+  const driver = (provider: SessionDriver["provider"], eng: string): SessionDriver => ({
     provider,
     engine: eng as SessionDriver["engine"],
     billing: provider === "cdp" ? "tenant" : "platform",

@@ -49,6 +49,21 @@ describe("browser sessions in a run (workerd, the account's cdp browser)", () =>
     const api = (path: string, init: RequestInit = {}) =>
       fetcher(`${baseUrl}${path}`, { ...init, headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json", ...(init.headers ?? {}) } });
 
+    const cloud = await camel.agents.upsert("cloud", { model: "mock/default", builtins: ["browser"], browser: { provider: "browser-use", proxyCountryCode: null } });
+    const missingCloud = await cloud.run('[CALL:browser_open({})]');
+    assert.match(missingCloud.text, /browser_provider_not_configured/);
+    assert.match((await cloud.run('[CALL:browser_markdown({"url":"https://app.test/login"})]')).text, /requires browser_open/);
+    for (const path of ["/v2/providers", "/v2/key-scopes/team/providers"]) {
+      const write = await api(path + "/browser-use", { method: "PUT", body: JSON.stringify({ apiKey: "write-only-test-value" }) });
+      assert.equal(write.status, 200);
+      assert.doesNotMatch(await write.text(), /write-only-test-value/);
+      const read = await api(path);
+      assert.equal(read.status, 200);
+      const text = await read.text();
+      assert.match(text, /browser-use/);
+      assert.doesNotMatch(text, /write-only-test-value|apiKey/);
+    }
+
     const put = await api("/v2/providers/cdp", { method: "PUT", body: JSON.stringify({ baseUrl: served.url }) });
     assert.equal(put.status, 200, await put.clone().text());
     const agent = await camel.agents.upsert("sessions", { model: "mock/default", builtins: ["browser"], browser: { provider: "cdp" } });

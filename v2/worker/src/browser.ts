@@ -10,8 +10,8 @@ import { ApiError, type Env, type LlmToolSchema, type ProviderCredentials } from
 export { parseIpBytes };
 
 export type BrowserEngine = "kitesurf" | "chromium";
-/** Who runs the browser: Cloudflare Browser Run (camelRun's, billed by engine), or a tenant's own over CDP. */
-export type BrowserProviderId = "cloudflare" | "cdp";
+/** Who runs the browser: Cloudflare Browser Run, Browser Use or a tenant's own browser over CDP. */
+export type BrowserProviderId = "cloudflare" | "cdp" | "browser-use";
 /** The engine a result reports: a Browser Run engine, or `cdp` for a tenant's own browser (whatever it runs). */
 export type BrowserResultEngine = BrowserEngine | "cdp";
 export type BrowserExtractMode = "scrape" | "links" | "content" | "accessibilityTree";
@@ -309,12 +309,33 @@ export function cdpBrowserProvider(endpoint: CdpEndpoint, options: { openSocket?
   };
 }
 
+export interface BrowserUseOptions {
+  proxyCountryCode?: string | null;
+  profileId?: string;
+  solveCaptchas?: boolean;
+  enableRecording?: boolean;
+  timeoutMinutes?: number;
+}
+
+export function browserUseOverrides(proxyCountryCode: unknown, profileId: unknown): BrowserUseOptions {
+  if (proxyCountryCode !== undefined && proxyCountryCode !== null && (typeof proxyCountryCode !== "string" || !/^[a-z]{2}$/.test(proxyCountryCode))) {
+    throw new ApiError(400, "invalid_request", "proxyCountryCode must be a two-letter lowercase country code or null");
+  }
+  if (profileId !== undefined && (typeof profileId !== "string" || !profileId.trim() || profileId.trim() !== profileId)) {
+    throw new ApiError(400, "invalid_request", "profileId must be a non-empty Browser Use profile id");
+  }
+  return {
+    ...(proxyCountryCode !== undefined ? { proxyCountryCode } : {}),
+    ...(profileId !== undefined ? { profileId } : {}),
+  };
+}
+
 /**
  * An agent's `browser` setting: which provider, for Browser Run the default engine, and for interactive sessions
  * whether `browser_evaluate` is allowed, which tenant credential records (`browser-credential-<name>`) the agent's
  * sessions use, how many sessions it may keep open and their default idle timeout.
  */
-export interface BrowserConfig {
+export interface BrowserConfig extends BrowserUseOptions {
   provider: BrowserProviderId;
   engine?: BrowserEngine;
   evaluate?: boolean;
@@ -323,7 +344,8 @@ export interface BrowserConfig {
   idleTimeoutSeconds?: number;
 }
 
-const BROWSER_CONFIG_KEYS = ["provider", "engine", "evaluate", "credentials", "maxSessions", "idleTimeoutSeconds"];
+const BROWSER_USE_KEYS = ["proxyCountryCode", "profileId", "solveCaptchas", "enableRecording", "timeoutMinutes"];
+const BROWSER_CONFIG_KEYS = [...BROWSER_USE_KEYS, "provider", "engine", "evaluate", "credentials", "maxSessions", "idleTimeoutSeconds"];
 
 /** Validates an agent's or definition's `browser` (400 `invalid_request`); `null` clears it. */
 export function normalizeBrowserConfig(raw: unknown): BrowserConfig | null {
@@ -335,14 +357,32 @@ export function normalizeBrowserConfig(raw: unknown): BrowserConfig | null {
   for (const k of Object.keys(o)) {
     if (!BROWSER_CONFIG_KEYS.includes(k)) throw new ApiError(400, "invalid_request", `\`browser.${k}\` is not a setting (${BROWSER_CONFIG_KEYS.join(", ")})`);
   }
-  if (o.provider !== "cloudflare" && o.provider !== "cdp") {
-    throw new ApiError(400, "invalid_request", "`browser.provider` must be \"cloudflare\" or \"cdp\"");
+  if (o.provider !== "cloudflare" && o.provider !== "cdp" && o.provider !== "browser-use") {
+    throw new ApiError(400, "invalid_request", "`browser.provider` must be \"cloudflare\", \"cdp\" or \"browser-use\"");
   }
   if (o.engine !== undefined && o.engine !== "kitesurf" && o.engine !== "chromium") {
     throw new ApiError(400, "invalid_request", "`browser.engine` must be \"kitesurf\" or \"chromium\"");
   }
-  if (o.provider === "cdp" && o.engine !== undefined) {
-    throw new ApiError(400, "invalid_request", "`browser.engine` applies to Cloudflare Browser Run only; a cdp browser runs what its vendor runs");
+  if (o.provider !== "cloudflare" && o.engine !== undefined) {
+    throw new ApiError(400, "invalid_request", "`browser.engine` applies to Cloudflare Browser Run only");
+  }
+  const options: BrowserUseOptions = {};
+  if (o.provider === "browser-use") {
+    Object.assign(options, browserUseOverrides(o.proxyCountryCode, o.profileId));
+    for (const key of ["solveCaptchas", "enableRecording"] as const) {
+      if (o[key] === undefined) continue;
+      if (typeof o[key] !== "boolean") throw new ApiError(400, "invalid_request", `browser.${key} must be a boolean`);
+      options[key] = o[key];
+    }
+    if (o.timeoutMinutes !== undefined) {
+      const minutes = o.timeoutMinutes;
+      if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > 240) {
+        throw new ApiError(400, "invalid_request", "browser.timeoutMinutes must be an integer from 1 to 240");
+      }
+      options.timeoutMinutes = minutes;
+    }
+  } else if (BROWSER_USE_KEYS.some((key) => o[key] !== undefined)) {
+    throw new ApiError(400, "invalid_request", `${BROWSER_USE_KEYS.join(", ")} apply only to browser-use`);
   }
   if (o.evaluate !== undefined && typeof o.evaluate !== "boolean") throw new ApiError(400, "invalid_request", "`browser.evaluate` must be a boolean");
   if (o.credentials !== undefined) {
@@ -358,6 +398,7 @@ export function normalizeBrowserConfig(raw: unknown): BrowserConfig | null {
   }
   return {
     provider: o.provider,
+    ...options,
     ...(o.engine ? { engine: o.engine as BrowserEngine } : {}),
     ...(typeof o.evaluate === "boolean" ? { evaluate: o.evaluate } : {}),
     ...(Array.isArray(o.credentials) ? { credentials: [...new Set(o.credentials as string[])] } : {}),

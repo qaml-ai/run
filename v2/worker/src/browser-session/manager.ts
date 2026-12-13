@@ -19,6 +19,9 @@ import {
   decodeValidatedImage,
   fitsInlineImageBudget,
   overInlineBudgetNote,
+  browserUseOverrides,
+  type BrowserConfig,
+  type BrowserUseOptions,
   type BrowserEngine,
   type BrowserProviderId,
   type BrowserUsage,
@@ -31,7 +34,7 @@ import { credentialCookieParams, credentialHeaderNames, credentialSecrets, type 
 import type { BrowserSessionEnv, SessionDriver } from "./drivers.ts";
 import { pageCall, seedStorageScript, type PageOp } from "./page-helper.ts";
 import { Redactor } from "./redact.ts";
-import { BrowserSessionStore, type BrowserEmulation, type SessionRow, type SessionUsageIdentity } from "./store.ts";
+import { BrowserSessionStore, type BrowserEmulation, type ProviderState, type SessionRow, type SessionUsageIdentity } from "./store.ts";
 
 /** Awaits pre-launched promises sequentially so wire pipelining stays intact while preserving first-in-order error precedence. */
 async function awaitInOrder(promises: ReadonlyArray<Promise<unknown>>): Promise<void> {
@@ -54,6 +57,12 @@ export interface SessionBill {
   usdPerHour: number;
   /** Open time with no action in flight (open to close, minus the time inside `browser_open` and every browser call). */
   idleMs: number;
+  providerUsage?: {
+    providerSessionId: string | null;
+    proxyCountryCode: string | null;
+    proxyUsedMb?: string;
+    browserCost?: string;
+  };
 }
 
 /** A close reason as the event's `closedBy`: a failed open is closed by camelRun as browser_close would be. */
@@ -121,14 +130,11 @@ export const SESSION_LIMITS = Object.freeze({
   pendingBillRetryMs: 30_000,
 });
 
-export interface BrowserSessionSettings {
-  provider: BrowserProviderId;
-  engine?: BrowserEngine;
-  /** `browser_evaluate` allowed (default: off on the platform browser, on for the account's own cdp browser). */
-  evaluate?: boolean;
-  credentials?: string[];
-  maxSessions?: number;
-  idleTimeoutSeconds?: number;
+export type BrowserSessionSettings = BrowserConfig;
+
+function expiresAt(row: SessionRow): number {
+  const max = row.createdAt + SESSION_LIMITS.maxLifetimeMs;
+  return Math.min(max, row.providerState?.expiresAt ?? max);
 }
 
 export interface SessionManagerHost {
@@ -137,7 +143,7 @@ export interface SessionManagerHost {
   now?: () => number;
   settings(): BrowserSessionSettings;
   /** The driver for the agent's provider and an engine (a `cdp` provider reads the tenant's record). */
-  driver(provider: BrowserProviderId, engine: BrowserEngine | "cdp"): Promise<SessionDriver>;
+  driver(provider: BrowserProviderId, engine: BrowserEngine | "cdp", state?: SessionRow["providerState"], options?: BrowserUseOptions): Promise<SessionDriver>;
   /** A tenant credential record by name (`browser-credential-<name>`), or null when there is none. */
   credentialRecord(name: string): Promise<OriginCredential | null>;
   /**
@@ -150,6 +156,7 @@ export interface SessionManagerHost {
    * run has no actor (or there is no run), so its close sends no event.
    */
   usageIdentity?(runId: string | null): SessionUsageIdentity | null;
+  isRunSettled?(runId: string): boolean;
   admitPaidBrowser?(): Promise<void>;
   /**
    * The tenant's count of open Chromium (Browser Run) sessions across its agents (TenantDO `browser_session_leases`):
@@ -356,6 +363,8 @@ export class BrowserSessionManager {
   readonly store: BrowserSessionStore;
   private readonly live = new Map<string, Live>();
   private readonly locks = createKeyedSerializer();
+  private readonly opening = new Map<string, { runId: string | null; settled: boolean; creationId?: string }>();
+  private readonly reconciling = new Set<string>();
   /** Sessions whose close is in progress in this object: recovery leaves their owed release to that close. */
   private readonly closing = new Set<string>();
   private readonly now: () => number;
@@ -406,18 +415,23 @@ export class BrowserSessionManager {
     userAgent?: string;
     colorScheme?: "light" | "dark";
     profile?: string;
+    profileId?: string;
+    proxyCountryCode?: string | null;
     ephemeral?: boolean;
     idleTimeoutSeconds?: number;
     timeoutMs?: number;
   }, ctx: ActionContext): Promise<ActionOutcome> {
     const s = this.settings();
+    // The run tracker may be gone by the time acquire returns.
+    const usageIdentity = this.host.usageIdentity?.(ctx.runId) ?? null;
     const id = this.sessionIdFrom(args.name);
     const previous = this.store.get(id);
     if (previous?.status === "open") {
       throw new ApiError(409, "browser_session_exists", `browser_session_exists: a session named '${id}' is already open; use it, or browser_close it first`);
     }
     if (previous) await this.freeClosedName(previous);
-    const openIds = this.store.listOpenIds();
+    if (this.opening.has(id)) throw new ApiError(409, "browser_session_exists", "browser_session_exists: this session is already opening");
+    const openIds = [...this.store.listOpenIds(), ...this.opening.keys()];
     const max = this.maxSessions();
     if (openIds.length >= max) {
       throw new ApiError(
@@ -427,7 +441,16 @@ export class BrowserSessionManager {
       );
     }
     let engine: SessionRow["engine"];
-    if (s.provider === "cdp") {
+    const overrides = browserUseOverrides(args.proxyCountryCode, args.profileId);
+    if (s.provider !== "browser-use" && Object.keys(overrides).length) {
+      throw new ApiError(400, "invalid_request", "proxyCountryCode and profileId apply only to Browser Use");
+    }
+    if (s.provider === "browser-use") {
+      if (args.engine !== undefined && args.engine !== "chromium") {
+        throw new ApiError(400, "browser_engine_unsupported", "browser_engine_unsupported: Browser Use runs Chromium only");
+      }
+      engine = "chromium";
+    } else if (s.provider === "cdp") {
       if (args.engine !== undefined) {
         throw new ApiError(400, "browser_engine_unsupported", `browser_engine_unsupported: this agent's browser is the account's own CDP browser, so engine '${String(args.engine)}' cannot be chosen; leave engine out`);
       }
@@ -443,95 +466,145 @@ export class BrowserSessionManager {
     const profile = args.profile === undefined ? null : this.profileName(args.profile);
     const emulation: BrowserEmulation = {
       viewport: {
-        width: clampInt(args.viewport?.width, BROWSER_LIMITS.defaultViewport.width, BROWSER_LIMITS.minViewportDim, BROWSER_LIMITS.maxViewportDim),
-        height: clampInt(args.viewport?.height, BROWSER_LIMITS.defaultViewport.height, BROWSER_LIMITS.minViewportDim, BROWSER_LIMITS.maxViewportDim),
+        width: clampInt(args.viewport?.width, BROWSER_LIMITS.defaultViewport.width, BROWSER_LIMITS.minViewportDim, s.provider === "browser-use" ? 6144 : BROWSER_LIMITS.maxViewportDim),
+        height: clampInt(args.viewport?.height, BROWSER_LIMITS.defaultViewport.height, BROWSER_LIMITS.minViewportDim, s.provider === "browser-use" ? 3456 : BROWSER_LIMITS.maxViewportDim),
       },
       deviceScaleFactor: typeof args.deviceScaleFactor === "number" && args.deviceScaleFactor >= 1 && args.deviceScaleFactor <= 3 ? args.deviceScaleFactor : 1,
       mobile: args.mobile === true,
       ...(typeof args.userAgent === "string" && args.userAgent.trim() ? { userAgent: args.userAgent.trim().slice(0, 500) } : {}),
       ...(args.colorScheme === "dark" || args.colorScheme === "light" ? { colorScheme: args.colorScheme } : {}),
     };
+    const notes: string[] = [];
+    if (s.provider === "browser-use") {
+      if (emulation.userAgent || emulation.mobile || emulation.colorScheme || emulation.deviceScaleFactor !== 1) {
+        notes.push("Browser Use fixes the user agent, mobile mode, color scheme and scale. Only the screen size was requested.");
+      }
+      delete emulation.userAgent;
+      delete emulation.colorScheme;
+      emulation.mobile = false;
+      emulation.deviceScaleFactor = 1;
+    }
     const idleMs = clampInt(
       typeof args.idleTimeoutSeconds === "number" ? args.idleTimeoutSeconds * 1000 : s.idleTimeoutSeconds !== undefined ? s.idleTimeoutSeconds * 1000 : undefined,
       SESSION_LIMITS.defaultIdleMs,
       SESSION_LIMITS.minIdleMs,
       SESSION_LIMITS.maxIdleMs,
     );
-    // Check credentials before starting a browser (reused during initial connect): a missing record is an error, not a session without it.
-    const prefetchedRecords = await this.recordCredentials();
-    const driver = await this.host.driver(s.provider, engine);
-    if (args.url !== undefined) this.checkUrl(args.url, driver);
-    if (driver.billing === "platform" && engine !== "cdp" && BROWSER_PRICE_USD_PER_HOUR[engine] > 0) {
-      await this.host.admitPaidBrowser?.();
-    }
-    const capped = countsAgainstTenantCap({ provider: driver.provider, engine });
-    if (capped) await this.acquireTenantLease(id);
-    let remoteId: string | null;
-    // MONEY: a Chromium session's billed time starts when it is asked for, as Browser Run's own record does.
-    const acquireStartedAt = this.now();
+    // Reserve capacity before the first asynchronous lookup so parallel opens cannot exceed maxSessions.
+    const opening = { runId: ctx.runId, settled: false, creationId: s.provider === "browser-use" ? crypto.randomUUID() : undefined };
+    this.opening.set(id, opening);
+    let driver: SessionDriver;
+    let row: SessionRow;
+    let now: number;
+    let prefetchedRecords: OriginCredential[];
     try {
-      // Browser Run's keep-alive is its cap, not the idle timeout: camelRun's reaper closes the session at its idle
-      // timeout (which Live View can raise), and Browser Run's own close is only the backstop.
-      remoteId = await driver.acquire(SESSION_LIMITS.maxIdleMs);
-    } catch (err) {
-      if (capped) await this.releaseTenantLease(id);
-      throw err;
+      // Check credentials before starting a browser (reused during initial connect): a missing record is an error, not a session without it.
+      prefetchedRecords = await this.recordCredentials();
+      driver = await this.host.driver(s.provider, engine, undefined, { ...s, ...overrides });
+      if (args.url !== undefined) this.checkUrl(args.url, driver);
+      const usdPerHour = engine === "cdp" || driver.billing !== "platform" ? 0 : driver.usdPerHour ?? BROWSER_PRICE_USD_PER_HOUR[engine];
+      if (usdPerHour > 0) {
+        await this.host.admitPaidBrowser?.();
+      }
+      const { creationId } = opening;
+      if (creationId && driver.state) {
+        // A restart after POST must leave both the lookup key and an alarm, even without a remote id.
+        const due = this.now() + SESSION_LIMITS.pendingBillRetryMs;
+        this.store.putPendingCreate(creationId, driver.state, due);
+        try {
+          await this.host.scheduleReap(due);
+        } catch (err) {
+          this.store.deletePendingCreate(creationId);
+          throw err;
+        }
+      }
+      const capped = countsAgainstTenantCap({ provider: driver.provider, engine });
+      if (capped) await this.acquireTenantLease(id);
+      let remoteId: string | null;
+      // MONEY: a Chromium session's billed time starts when it is asked for, as Browser Run's own record does.
+      const acquireStartedAt = this.now();
+      try {
+        // Browser Run's keep-alive is its cap, not the idle timeout: camelRun's reaper closes the session at its idle
+        // timeout (which Live View can raise), and Browser Run's own close is only the backstop.
+        remoteId = await driver.acquire(SESSION_LIMITS.maxIdleMs, emulation.viewport, creationId);
+      } catch (err) {
+        if (capped) await this.releaseTenantLease(id);
+        if (creationId && driver.state) {
+          if (err instanceof ApiError && err.code !== "browser_timeout" && err.code !== "browser_session_unavailable") {
+            this.store.deletePendingCreate(creationId);
+          } else {
+            await this.reconcileCreate(creationId, driver.state, driver);
+          }
+        }
+        throw err;
+      }
+      now = this.now();
+      // From here a browser and a lease exist: a failure before the row holds them must not leave them behind.
+      const abandon = async (err: unknown): Promise<never> => {
+        await this.bestEffort("browser_session_release_failed", () => driver.release(remoteId), { sessionId: id });
+        if (capped) await this.releaseTenantLease(id);
+        throw err;
+      };
+      row = {
+        id,
+        ...(driver.state ? { providerState: driver.state } : {}),
+        provider: driver.provider,
+        engine,
+        remoteId,
+        status: "open",
+        // Sessions outlive their run by default (in a chat each message is its own run); `ephemeral: true` opts into
+        // closing at run end. Every session still closes after its idle timeout.
+        ephemeral: args.ephemeral === true,
+        runId: ctx.runId,
+        profile,
+        emulation,
+        targetId: null,
+        url: null,
+        title: null,
+        idleMs,
+        createdAt: now,
+        acquiredAt: acquireStartedAt,
+        lastUsedAt: now,
+        closedAt: null,
+        closeReason: null,
+        sealedState: null,
+        snapshot: null,
+        cleanup: [],
+        refFloor: 0,
+        usageIdentity,
+        // MONEY: the price is captured at open, so a later price change never reprices this session.
+        usdPerHour,
+        activeMs: 0,
+        connectedMs: 0,
+        connectedSince: null,
+      };
+      try {
+        if (row.ephemeral && row.runId && (opening.settled || this.host.isRunSettled?.(row.runId))) {
+          row.runSettledAt = now;
+        }
+        this.store.insert(row);
+        if (creationId) this.store.deletePendingCreate(creationId);
+      } catch (err) {
+        return await abandon(err);
+      }
+    } finally {
+      this.opening.delete(id);
     }
-    const now = this.now();
-    // From here a browser and a lease exist: a failure before the row holds them must not leave them behind.
-    const abandon = async (err: unknown): Promise<never> => {
-      await this.bestEffort("browser_session_release_failed", () => driver.release(remoteId), { sessionId: id });
-      if (capped) await this.releaseTenantLease(id);
-      throw err;
-    };
-    const row: SessionRow = {
-      id,
-      provider: driver.provider,
-      engine,
-      remoteId,
-      status: "open",
-      // Sessions outlive their run by default (in a chat each message is its own run); `ephemeral: true` opts into
-      // closing at run end. Every session still closes after its idle timeout.
-      ephemeral: args.ephemeral === true,
-      runId: ctx.runId,
-      profile,
-      emulation,
-      targetId: null,
-      url: null,
-      title: null,
-      idleMs,
-      createdAt: now,
-      acquiredAt: acquireStartedAt,
-      lastUsedAt: now,
-      closedAt: null,
-      closeReason: null,
-      sealedState: null,
-      snapshot: null,
-      cleanup: [],
-      refFloor: 0,
-      usageIdentity: this.host.usageIdentity?.(ctx.runId) ?? null,
-      // MONEY: the price is captured at open, so a later price change never reprices this session.
-      usdPerHour: engine === "cdp" || driver.billing !== "platform" ? 0 : BROWSER_PRICE_USD_PER_HOUR[engine],
-      activeMs: 0,
-      connectedMs: 0,
-      connectedSince: null,
-    };
-    try {
-      this.store.insert(row);
-    } catch (err) {
-      return await abandon(err);
+    if (row.runSettledAt != null) {
+      await this.close(id, "run_ended", { saveProfile: false });
+      throw new ApiError(410, "browser_session_closed", "browser_session_closed: opening run ended");
     }
     await this.armReap();
     try {
       return await this.locked(id, async () => {
         try {
           const live = await this.ensureLive(id, ctx, driver, prefetchedRecords);
-          const notes: string[] = [];
           if (profile) {
             const loaded = await this.loadProfile(live, profile);
             notes.push(loaded ? `Profile '${profile}' loaded: ${loaded.cookies} cookies, localStorage for ${loaded.origins} origin(s).` : `Profile '${profile}' is new: it will be saved when the session closes.`);
           }
-          let summary = `Opened browser session '${id}' (${this.engineLabel(row)}, viewport ${emulation.viewport.width}x${emulation.viewport.height}, idle timeout ${Math.round(idleMs / 1000)} s, closes at the latest ${Math.round(SESSION_LIMITS.maxLifetimeMs / 3_600_000)} h after opening${row.ephemeral ? ", or when this run ends" : "; kept across runs until browser_close or a timeout"}).`;
+          const lifetime = row.providerState ? new Date(expiresAt(row)).toISOString() : `${SESSION_LIMITS.maxLifetimeMs / 3_600_000} h after opening`;
+          let summary = `Opened browser session '${id}' (${this.engineLabel(row)}, ${row.providerState ? "screen" : "viewport"} ${emulation.viewport.width}x${emulation.viewport.height}, idle timeout ${Math.round(idleMs / 1000)} s, closes at the latest ${lifetime}${row.ephemeral ? ", or when this run ends" : "; kept across runs until browser_close or a timeout"}).`;
           if (args.url) {
             const timeout = clampInt(args.timeoutMs, SESSION_LIMITS.defaultActionTimeoutMs, 1_000, SESSION_LIMITS.maxActionTimeoutMs);
             await this.navigateTo(id, live, args.url, timeout);
@@ -608,6 +681,7 @@ export class BrowserSessionManager {
   }
 
   private engineLabel(row: Pick<SessionRow, "provider" | "engine">): string {
+    if (row.provider === "browser-use") return "Browser Use Chromium";
     return row.provider === "cdp" ? "the account's own CDP browser" : `Browser Run ${row.engine}`;
   }
 
@@ -635,6 +709,7 @@ export class BrowserSessionManager {
 
   /** A session past its maximum lifetime: closed, never reopened behind the caller's back. */
   private expiredError(row: SessionRow): ApiError {
+    if (row.providerState) return new ApiError(410, "browser_session_expired", `browser_session_expired: Browser Use session '${row.id}' expired. Open a new session.`);
     const hours = Math.round(SESSION_LIMITS.maxLifetimeMs / 3_600_000);
     return new ApiError(
       410,
@@ -646,7 +721,7 @@ export class BrowserSessionManager {
   /** Closes a session past its maximum lifetime and answers `browser_session_expired` (the call is not run). */
   private async assertNotExpired(id: string): Promise<void> {
     const row = this.store.get(id);
-    if (!row || row.status !== "open" || row.createdAt + SESSION_LIMITS.maxLifetimeMs > this.now()) return;
+    if (!row || row.status !== "open" || expiresAt(row) > this.now()) return;
     await this.close(id, "max_lifetime");
     throw this.expiredError(row);
   }
@@ -668,8 +743,8 @@ export class BrowserSessionManager {
         openForSeconds: Math.round(((r.closedAt ?? now) - r.createdAt) / 1000),
         ...(r.status === "open"
           ? {
-              idleClosesInSeconds: Math.max(0, Math.round((Math.min(r.lastUsedAt + r.idleMs, r.createdAt + SESSION_LIMITS.maxLifetimeMs) - now) / 1000)),
-              expiresAt: new Date(r.createdAt + SESSION_LIMITS.maxLifetimeMs).toISOString(),
+              idleClosesInSeconds: Math.max(0, Math.round((Math.min(r.lastUsedAt + r.idleMs, expiresAt(r)) - now) / 1000)),
+              expiresAt: new Date(expiresAt(r)).toISOString(),
             }
           : { closeReason: r.closeReason }),
       })),
@@ -690,7 +765,7 @@ export class BrowserSessionManager {
       let live = this.live.get(id);
       if ((!live || live.conn.closed) && row.profile && opts.saveProfile !== false) {
         // A Chromium session is disconnected between calls: reconnect to its Browser Run session to read the profile.
-        const driver = await this.host.driver(row.provider, row.engine).catch(() => null);
+        const driver = await this.host.driver(row.provider, row.engine, row.providerState).catch(() => null);
         if (driver?.persistent) live = await this.ensureLive(id, { runId: null, callId: "close" }, driver).catch(() => undefined);
       }
       if (row.profile && opts.saveProfile !== false) {
@@ -722,28 +797,30 @@ export class BrowserSessionManager {
       // MONEY (#1443): a Chromium session's release and bill are recorded as owed with the close, in the same write batch
       // (no await between: SQLite commits them together), so a restart during the release below leaves work that
       // recovery finishes (`settlePending`), never a closed session that is unbilled with its lease and browser up.
-      const owesRelease = countsAgainstTenantCap(row);
-      if (owesRelease) {
-        this.store.putPendingBill(
-          id,
-          { row: { ...(this.store.get(id) ?? row), sealedState: null, snapshot: null }, closedAt, runId: opts.runId ?? null, closedBy, releaseOwed: true } satisfies PendingBillInput,
-          closedAt + SESSION_LIMITS.pendingBillRetryMs,
-          0,
+      const owesRelease = countsAgainstTenantCap(row) || !!row.providerState;
+      const pending: PendingBillInput = {
+        row: { ...(this.store.get(id) ?? row), sealedState: null, snapshot: null },
+        closedAt, runId: opts.runId ?? null, closedBy, releaseOwed: true,
+      };
+      if (owesRelease) this.store.putPendingBill(id, pending, closedAt + SESSION_LIMITS.pendingBillRetryMs, 0);
+      if (row.providerState) {
+        await this.finishProviderClose(pending, 0, live?.driver);
+        if (this.releaseStillOwed(id)) note = "Remote stop pending. camelRun will retry until the Browser Use timeout.";
+      } else {
+        if (owesRelease) await this.releaseTenantLease(id);
+        await this.bestEffort(
+          "browser_session_release_failed",
+          async () => {
+            const driver = live?.driver ?? (await this.host.driver(row.provider, row.engine, row.providerState));
+            await driver.release(row.remoteId);
+          },
+          { sessionId: id },
         );
-      }
-      if (owesRelease) await this.releaseTenantLease(id);
-      await this.bestEffort(
-        "browser_session_release_failed",
-        async () => {
-          const driver = live?.driver ?? (await this.host.driver(row.provider, row.engine));
-          await driver.release(row.remoteId);
-        },
-        { sessionId: id },
-      );
-      // The billed time ends once the browser was told to close, as Browser Run's record of the session does. The owed
-      // record is checked in the same synchronous step as the bill, which replaces it: one bill, whoever gets there.
-      if (!owesRelease || this.releaseStillOwed(id)) {
-        await this.bill(this.store.get(id) ?? row, closedAt, this.now(), opts.runId ?? null, closedBy);
+        // The billed time ends once the browser was told to close, as Browser Run's record of the session does. The owed
+        // record is checked in the same synchronous step as the bill, which replaces it: one bill, whoever gets there.
+        if (!owesRelease || this.releaseStillOwed(id)) {
+          await this.bill(this.store.get(id) ?? row, closedAt, this.now(), opts.runId ?? null, closedBy);
+        }
       }
     } finally {
       this.closing.delete(id);
@@ -791,6 +868,12 @@ export class BrowserSessionManager {
       identity: row.usageIdentity ?? null,
       closedBy,
       usdPerHour: sessionUsdPerHour(row),
+      ...(row.providerState ? { providerUsage: {
+        providerSessionId: row.remoteId,
+        proxyCountryCode: row.providerState.proxyCountryCode,
+        proxyUsedMb: row.providerState.proxyUsedMb,
+        browserCost: row.providerState.browserCost,
+      } } : {}),
       idleMs: Math.max(0, openMs - Math.min(openMs, row.activeMs ?? 0)),
     };
     // A Kitesurf session opened before spans were recorded (no captured rate) keeps the wall time it was opened under.
@@ -803,7 +886,7 @@ export class BrowserSessionManager {
       console.warn(JSON.stringify({ event: "browser_session_ms_clamped", sessionId: row.id, engine: row.engine, measuredMs: elapsed, billedMs: measured }));
     }
     this.host.onUsage(
-      { provider: row.provider, billing: row.provider === "cdp" ? "tenant" : "platform", engine: row.engine, browserMsUsed: measured },
+      { provider: row.provider, billing: row.providerState?.billing ?? (row.provider === "cdp" ? "tenant" : "platform"), engine: row.engine, browserMsUsed: measured },
       `session:${row.id}`,
       bill,
     );
@@ -814,10 +897,31 @@ export class BrowserSessionManager {
         releasedAt + SESSION_LIMITS.pendingBillRetryMs,
         1,
       );
-    } else if (countsAgainstTenantCap(row)) {
+    } else if (countsAgainstTenantCap(row) || row.providerState) {
       // Nothing to reconcile: the bill (just sent, in this synchronous step) ends the close's owed record.
       this.store.deletePendingBill(row.id);
     }
+  }
+
+  /** MONEY: retain the owed close on transient failure. A provider timeout also ends billing. */
+  private async finishProviderClose(input: PendingBillInput, attempts: number, liveDriver?: SessionDriver): Promise<void> {
+    const { row, closedAt } = input;
+    try {
+      const driver = liveDriver ?? await this.host.driver(row.provider, row.engine, row.providerState);
+      await driver.release(row.remoteId);
+      if (driver.state) row.providerState = driver.state;
+    } catch {
+      if (!this.pendingMatches(row.id, input)) return;
+      if (this.now() < expiresAt(row)) {
+        this.store.putPendingBill(row.id, input, Math.min(expiresAt(row), this.now() + SESSION_LIMITS.pendingBillRetryMs), attempts + 1);
+        return;
+      }
+    }
+    if (!this.pendingMatches(row.id, input)) return;
+    this.store.update(row.id, { providerState: row.providerState });
+    // MONEY: a lost stop response must not turn retry latency into browser time.
+    const end = Math.min(row.providerState?.finishedAt ?? closedAt, this.now(), expiresAt(row));
+    await this.bill(row, closedAt, end, input.runId ?? null, input.closedBy ?? "close");
   }
 
   /**
@@ -828,18 +932,28 @@ export class BrowserSessionManager {
    */
   private async settlePending(key: string, input: PendingBillInput, attempts: number): Promise<void> {
     const { row, closedAt } = input;
+    if (!this.pendingMatches(key, input)) return;
     if (input.releaseOwed) {
       // A close a restart interrupted (#1443). Its own close, still running in this object, finishes it instead.
       if (this.closing.has(key)) return;
+      if (row.providerState) {
+        this.closing.add(key);
+        try {
+          await this.finishProviderClose(input, attempts);
+        } finally {
+          this.closing.delete(key);
+        }
+        return;
+      }
       if (countsAgainstTenantCap(row)) await this.releaseTenantLease(row.id);
       await this.bestEffort(
         "browser_session_release_failed",
-        async () => (await this.host.driver(row.provider, row.engine)).release(row.remoteId),
+        async () => (await this.host.driver(row.provider, row.engine, row.providerState)).release(row.remoteId),
         { sessionId: row.id },
       );
       // MONEY: billed to now, when the browser was told to close, but never past the keep-alive that closed it by itself.
       // The bill replaces the owed record in the same synchronous step that checks it, so recovery run twice bills once.
-      if (!this.releaseStillOwed(key)) return;
+      if (!this.pendingMatches(key, input)) return;
       await this.bill(row, closedAt, Math.min(this.now(), closedAt + SESSION_LIMITS.maxIdleMs), input.runId ?? null, input.closedBy ?? "close");
       return;
     }
@@ -851,11 +965,12 @@ export class BrowserSessionManager {
     let times: { startTime?: number; endTime?: number } | null = null;
     let error: string | undefined;
     try {
-      const driver = await this.host.driver(row.provider, row.engine);
+      const driver = await this.host.driver(row.provider, row.engine, row.providerState);
       times = await driver.recordedTimes(row.remoteId);
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
     }
+    if (!this.pendingMatches(key, input)) return;
     if (times?.startTime && times.endTime && times.endTime >= times.startTime) {
       this.store.deletePendingBill(key);
       const recordedMs = times.endTime - times.startTime;
@@ -876,6 +991,13 @@ export class BrowserSessionManager {
     }));
   }
 
+  /** MONEY: a queued alarm may outlive the session that held this reusable name. Recheck after I/O too. */
+  private pendingMatches(key: string, input: PendingBillInput): boolean {
+    const current = this.store.getPendingBill(key)?.input as PendingBillInput | undefined;
+    return !!current && current.row.remoteId === input.row.remoteId && current.row.createdAt === input.row.createdAt &&
+      current.releaseOwed === input.releaseOwed && current.billedMs === input.billedMs;
+  }
+
   /** A Chromium close's release and bill are still owed (see `PendingBillInput.releaseOwed`). */
   private releaseStillOwed(key: string): boolean {
     return (this.store.getPendingBill(key)?.input as PendingBillInput | undefined)?.releaseOwed === true;
@@ -886,6 +1008,9 @@ export class BrowserSessionManager {
    * and deletes its per-run credentials. Returns whether any open ephemeral session needs closing.
    */
   markRunSettled(runId: string): boolean {
+    for (const opening of this.opening.values()) {
+      if (opening.runId === runId) opening.settled = true;
+    }
     const marked = this.store.markRunSettled(runId, this.now());
     this.store.deleteRunCredentials(runId);
     return marked > 0;
@@ -910,20 +1035,58 @@ export class BrowserSessionManager {
     }
   }
 
+  private async reconcileCreate(id: string, state: ProviderState, driver?: SessionDriver): Promise<void> {
+    if (this.reconciling.has(id)) return;
+    this.reconciling.add(id);
+    try {
+      driver ??= await this.host.driver("browser-use", "chromium", state);
+      if (await driver.reconcileCreate?.(id)) {
+        this.store.deletePendingCreate(id);
+        return;
+      }
+    } catch {
+      // The create may still be in flight or its label may not be visible yet.
+    } finally {
+      this.reconciling.delete(id);
+    }
+    if (this.now() >= state.expiresAt) this.store.deletePendingCreate(id);
+    else this.store.putPendingCreate(id, state, Math.min(state.expiresAt, this.now() + SESSION_LIMITS.pendingBillRetryMs));
+  }
+
+  private async reapCreates(now: number): Promise<void> {
+    // Exclude live opens before the first await. They may finish while another lookup runs.
+    const active = new Set([...this.opening.values()].map(o => o.creationId));
+    const abandoned = this.store.duePendingCreates(now).filter(({ id, state }) => {
+      if (!active.has(id)) return true;
+      this.store.putPendingCreate(id, state, this.now() + SESSION_LIMITS.pendingBillRetryMs);
+      return false;
+    });
+    for (const { id, state } of abandoned) await this.reconcileCreate(id, state);
+  }
+
   async closeAll(reason: string): Promise<void> {
     for (const row of this.store.listOpen()) {
       await this.bestEffort("browser_session_close_failed", () => this.close(row.id, reason), { sessionId: row.id, reason });
     }
+    await this.reapCreates(Number.MAX_SAFE_INTEGER);
     for (const bill of this.store.duePendingBills(Number.MAX_SAFE_INTEGER)) {
       await this.bestEffort("browser_session_settle_failed", () => this.settlePending(bill.sessionId, bill.input as PendingBillInput, SESSION_LIMITS.pendingBillAttempts), { sessionId: bill.sessionId });
+    }
+    if (reason === "agent_deleted" && ([...this.opening.values()].some(o => o.creationId) ||
+      this.store.duePendingCreates(Number.MAX_SAFE_INTEGER).length || this.store.listOpen().some((r) => r.providerState) ||
+      this.store.duePendingBills(Number.MAX_SAFE_INTEGER).some((b) => (b.input as PendingBillInput).row.providerState))) {
+      throw new ApiError(503, "browser_session_unavailable", "browser_session_unavailable: Browser Use stop still pending. Retry deletion.");
     }
   }
 
   /** The alarm's job: close idle and expired sessions, reconcile closed ones, forget old closed rows. Answers the next due time. */
   async reap(): Promise<number | null> {
     const now = this.now();
-    for (const row of this.store.listOpen()) {
-      if (row.createdAt + SESSION_LIMITS.maxLifetimeMs <= now) {
+    for (const snapshot of this.store.listOpen()) {
+      // Closing an earlier session can yield long enough for this name to be reused.
+      const row = this.store.get(snapshot.id);
+      if (row?.status !== "open" || row.createdAt !== snapshot.createdAt || row.remoteId !== snapshot.remoteId) continue;
+      if (expiresAt(row) <= now) {
         await this.bestEffort("browser_session_close_failed", () => this.close(row.id, "max_lifetime"), { sessionId: row.id, reason: "max_lifetime" });
         continue;
       }
@@ -937,6 +1100,7 @@ export class BrowserSessionManager {
         await this.bestEffort("browser_session_close_failed", () => this.close(row.id, "idle_timeout"), { sessionId: row.id, reason: "idle_timeout" });
       }
     }
+    await this.reapCreates(now);
     for (const bill of this.store.duePendingBills(now)) {
       await this.bestEffort("browser_session_settle_failed", () => this.settlePending(bill.sessionId, bill.input as PendingBillInput, bill.attempts), { sessionId: bill.sessionId });
     }
@@ -1079,9 +1243,14 @@ export class BrowserSessionManager {
     if (existing) this.dropLive(id);
     const row = this.store.get(id);
     if (!row || row.status !== "open") throw new ApiError(410, "browser_session_closed", `browser_session_closed: session '${id}' is closed`);
-    const driver = knownDriver ?? (await this.host.driver(row.provider, row.engine));
+    const driver = knownDriver ?? (await this.host.driver(row.provider, row.engine, row.providerState));
     this.endOrphanSpan(id, this.now());
-    const socket = await driver.connect(row.remoteId);
+    const socket = await driver.connect(row.remoteId).catch(async (err) => {
+      if (row.providerState && err instanceof ApiError && err.code === "browser_session_lost" && !knownDriver) {
+        await this.close(id, "provider_stopped", { saveProfile: false });
+      }
+      throw err;
+    });
     const conn = new CdpConnection(socket);
     // A connection span, from connect to teardown: what a Kitesurf session is billed on.
     this.store.startConnectedSpan(id, this.now());
@@ -1104,8 +1273,8 @@ export class BrowserSessionManager {
       creds: [],
       credRunId: null,
       headerNames: new Set(),
-      redactor: new Redactor([]),
-      guard: driver.billing === "platform",
+      redactor: new Redactor(driver.secrets ?? []),
+      guard: driver.provider !== "cdp",
       fetchOn: false,
       storage: {},
       pendingSeed: {},
@@ -1194,6 +1363,7 @@ export class BrowserSessionManager {
   }
 
   private async applyEmulation(live: Live, sid: string, e: BrowserEmulation): Promise<void> {
+    if (live.driver.provider === "browser-use") return;
     await awaitInOrder([
       this.cmd(live, "Emulation.setDeviceMetricsOverride", { width: e.viewport.width, height: e.viewport.height, deviceScaleFactor: e.deviceScaleFactor, mobile: e.mobile }, { sid, action: "viewport" }),
       ...(e.userAgent ? [this.cmd(live, "Emulation.setUserAgentOverride", { userAgent: e.userAgent }, { sid, action: "userAgent" })] : []),
@@ -1234,7 +1404,7 @@ export class BrowserSessionManager {
     live.creds = [...records, ...run];
     live.credRunId = runId;
     live.headerNames = credentialHeaderNames(live.creds);
-    live.redactor = new Redactor(credentialSecrets(live.creds));
+    live.redactor = new Redactor([...credentialSecrets(live.creds), ...(live.driver.secrets ?? [])]);
     const sid = this.sid(live);
     const cookies = live.creds.flatMap(credentialCookieParams);
     if (cookies.length) await this.cmd(live, "Network.setCookies", { cookies }, { sid, action: "credentials" });
@@ -1417,7 +1587,7 @@ export class BrowserSessionManager {
   }
 
   /** What a navigation may go to: http(s) (public hosts on camelRun's browser), `about:blank`, or a `data:` page. */
-  private checkUrl(url: unknown, driver: Pick<SessionDriver, "billing">): string {
+  private checkUrl(url: unknown, driver: Pick<SessionDriver, "provider">): string {
     if (typeof url !== "string" || !url.trim()) throw new ApiError(400, "invalid_request", "`url` must be a non-empty string");
     const u = url.trim();
     if (u === "about:blank") return u;
@@ -1426,7 +1596,7 @@ export class BrowserSessionManager {
       if (!/^data:(text\/html|text\/plain|image\/[a-z+.-]+|application\/json)[;,]/i.test(u)) throw new ApiError(400, "browser_url_blocked", "only data:text/html, text/plain, application/json and image data: URLs can be opened");
       return u;
     }
-    if (driver.billing === "platform") {
+    if (driver.provider !== "cdp") {
       this.assertPlatformUrl(u);
     } else if (!/^https?:\/\//i.test(u)) {
       throw new ApiError(400, "browser_url_blocked", "Only http://, https://, data: and about:blank URLs can be opened");
@@ -1481,9 +1651,9 @@ export class BrowserSessionManager {
           : `browser_engine_unsupported: ${action} needs CDP ${err.method}, which this ${engine === "cdp" ? "CDP browser" : engine} does not support`,
       );
     }
-    if (err instanceof CdpClosedError) return new ApiError(502, "browser_session_lost", `browser_session_lost: ${err.message} during ${action}; the next call reconnects`);
+    if (err instanceof CdpClosedError) return new ApiError(502, "browser_session_lost", `browser_session_lost: ${live.redactor.text(err.message)} during ${action}; the next call reconnects`);
     if (err instanceof CdpTimeoutError) return new ApiError(504, "browser_timeout", `browser_timeout: ${action}: ${err.message}`);
-    if (err instanceof CdpCommandError) return new ApiError(502, "browser_cdp_failed", `browser_cdp_failed: ${action}: ${err.message}`);
+    if (err instanceof CdpCommandError) return new ApiError(502, "browser_cdp_failed", `browser_cdp_failed: ${action}: ${live.redactor.text(err.message)}`);
     return err instanceof Error ? err : new Error(String(err));
   }
 
@@ -1639,13 +1809,17 @@ export class BrowserSessionManager {
     started = this.now(),
   ): Promise<ActionOutcome> {
     const row = this.store.get(id)!;
+    // A signed live link is the result of browser_live_view. Keep its signature but mask any CDP credentials.
+    const redact = (text: string) => live.driver.secrets ? live.redactor.knownSecrets(text) : text;
     const notes = [...out.notes];
-    if (live.mode === "rebuilt") {
+    if (live.mode === "rebuilt" && row.providerState) {
+      notes.push("Browser Use resumed, but the previous tab is gone. Take a new snapshot before using refs.");
+    } else if (live.mode === "rebuilt") {
       notes.push(
         `This session was rebuilt: ${live.driver.engine === "kitesurf" ? "a Kitesurf session lasts only while connected, and the connection closes between turns or after 30 s without a browser call, so" : "its browser connection had closed, so"} a new page was opened at the last URL with the saved cookies, localStorage, viewport and tabs. Anything only in the old page (unsaved form input, in-memory JavaScript state) is gone and every earlier ref is stale: use the refs in this result. A session that must keep in-page state needs engine: "chromium".`,
       );
     } else if (live.mode === "resumed" && live.connectedAt >= started) {
-      notes.push("Reconnected to the same browser (resumed): tabs, cookies and page state are as they were; viewport and emulation were set again.");
+      notes.push(row.providerState ? "Reconnected to the same Browser Use browser (resumed)." : "Reconnected to the same browser (resumed): tabs, cookies and page state are as they were; viewport and emulation were set again.");
     }
     live.mode = "resumed";
     if (live.blocked.length) notes.push(`Blocked ${live.blocked.length} request(s) to private, loopback or metadata hosts: ${[...new Set(live.blocked)].slice(0, 3).map((u) => live.redactor.url(u).slice(0, 100)).join(", ")}`);
@@ -1683,8 +1857,8 @@ export class BrowserSessionManager {
     const now = this.now();
     live.lastUsedAt = now;
     const patch: Partial<SessionRow> = { lastUsedAt: now };
-    if (state.url !== undefined) patch.url = state.url;
-    if (state.title !== undefined) patch.title = state.title;
+    if (state.url !== undefined) patch.url = redact(state.url);
+    if (state.title !== undefined) patch.title = redact(state.title);
     if (!live.dialog && (row.profile || !live.driver.persistent)) {
       try {
         if (!live.driver.persistent) {
@@ -1702,26 +1876,26 @@ export class BrowserSessionManager {
     this.startTimer(id, live);
     const tabs = [...live.tabs.keys()];
     return {
-      summary: out.summary,
+      summary: redact(out.summary),
       session: {
         id,
         provider: row.provider,
         engine: row.engine,
-        url: state.url ?? row.url,
-        title: state.title ?? row.title,
+        url: patch.url ?? row.url,
+        title: patch.title ?? row.title,
         tab: tabs.length ? { index: Math.max(0, tabs.indexOf(live.current)) + 1, count: tabs.length } : null,
-        ...(live.dialog ? { dialog: { type: live.dialog.type, message: live.dialog.message.slice(0, 300) } } : {}),
+        ...(live.dialog ? { dialog: { type: live.dialog.type, message: redact(live.dialog.message.slice(0, 300)) } } : {}),
       },
-      ...(out.body !== undefined ? { body: out.body } : {}),
+      ...(out.body !== undefined ? { body: redact(out.body) } : {}),
       ...(snapshot ? { snapshot } : {}),
       ...(out.image ? { image: out.image } : {}),
-      notes,
+      notes: notes.map(redact),
     };
   }
 
   private async snapshotFor(id: string, live: Live, row: SessionRow, mode: "full" | "diff", offset: number, maxChars: number, url: string | null, ref?: string): Promise<NonNullable<ActionOutcome["snapshot"]>> {
     const r = await this.pageRef<{ lines: string[]; url: string; truncatedNodes?: boolean; n?: number }>(live, row, "snapshot", ref ? { ref } : {}, 15_000);
-    const lines = r.lines ?? [];
+    const lines = live.driver.secrets ? (r.lines ?? []).map((line) => live.redactor.text(line)) : r.lines ?? [];
     const patch: Partial<Omit<SessionRow, "id">> = {};
     if (typeof r.n === "number" && r.n > live.refFloor) {
       live.refFloor = r.n;
@@ -2264,6 +2438,12 @@ export class BrowserSessionManager {
 
   liveView(session: unknown, ctx: ActionContext, args: { mode?: "tab" | "full" | "devtools"; expiresInSeconds?: number; instructions?: string; handoffTimeoutSeconds?: number }): Promise<ActionOutcome> {
     return this.act(session, ctx, "live view", async (live, row) => {
+      if (row.providerState) {
+        if (!live.driver.liveUrl || args.instructions || args.mode || args.expiresInSeconds || args.handoffTimeoutSeconds) {
+          throw new ApiError(400, "browser_engine_unsupported", "browser_engine_unsupported: Browser Use requires a live link and supports no mode, expiry or handoff options");
+        }
+        return { summary: `Browser Use Live View: ${live.driver.liveUrl} Share only with the intended person. The session idle timeout still applies.`, snapshot: "none", settle: false };
+      }
       if (!live.driver.liveView) {
         throw new ApiError(
           400,

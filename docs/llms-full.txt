@@ -416,6 +416,8 @@ Standard error envelope:
     that record only, never the platform's key, and costs nothing. An agent with a key scope uses the scope's record
     and, without one, fails with `search_provider_key_missing`; an agent without a key scope and with no record uses
     the platform's key at the platform price. Cloudflare's providers (`cloudflare-*`) always run on camelRun's account.
+  - `PUT /v2/providers/browser-use` (or `/v2/key-scopes/:scope/providers/browser-use`) takes `{ apiKey }` for
+    Browser Use Cloud sessions. The key is sealed and write-only. Scoped sessions require their own record.
   - `PUT /v2/providers/cdp` (or `/v2/key-scopes/:scope/providers/cdp`): the account's own browser, for agents with
     `browser: { provider: "cdp" }`. `baseUrl` is its DevTools WebSocket URL (`wss://…/devtools/browser`, a public
     host); `apiKey`, when given, replaces `{apiKey}` in that URL (`wss://connect.steel.dev?apiKey={apiKey}`) or is
@@ -550,17 +552,21 @@ lookup or tokens at OpenRouter's live price table (cached 6h / refreshed on cron
   - `idleTtlSeconds` (agents and definitions) is accepted and stored for compatibility with v1 clients, and has no
     effect: v2 never expires or deletes an idle agent. An idle agent costs nothing: its Durable Object hibernates, and
     its workspace container stops after `CAMELFS_VM_IDLE_TIMEOUT_S` (60 seconds by default).
-  - `browser: { provider: "cloudflare", engine?: "kitesurf" | "chromium" } | { provider: "cdp" }` (or `null` to
+  - `browser: { provider: "cloudflare", engine?: "kitesurf" | "chromium" } | { provider: "cdp" } | { provider: "browser-use" }` (or `null` to
     clear) says where the `browser_*` tools run. The default is Cloudflare Browser Run with Kitesurf (a deployment
     can change its default with `BROWSER_DEFAULT_ENGINE`; production sets `kitesurf`); `engine` sets this agent's default, and a tool call's
     own `engine` beats both. `cdp` uses the account's (or the run's key scope's) `cdp` provider record: the tenant
     pays its browser vendor and camelRun bills no browser time. Without that record the tools fail with
     `browser_provider_not_configured`; a failing tenant browser never falls back to Browser Run. Each result says
-    which `provider` and `engine` answered. A definition can set it too. Interactive sessions (`browser_open` and the
+    which `provider` and `engine` answered. `browser-use` runs interactive Chromium sessions only. It accepts
+    `proxyCountryCode` (lowercase ISO-2 or null for no proxy), `profileId` (tenant key only), `solveCaptchas`,
+    `enableRecording` and `timeoutMinutes` (1–240, default 60). `browser_open` can override the country and profile id.
+    Browser Use wall time costs $0 with a tenant key. Unscoped sessions without one require a platform key and
+    a positive `BROWSER_USE_PRICE_PER_HOUR_USD` rate. A definition can set it too. Interactive sessions (`browser_open` and the
     rest, see `docs/guides/browser.md`) take four more fields: `evaluate` (allow `browser_evaluate`; default off on
-    Browser Run, on for `cdp`), `credentials` (names of `browser-credential-<name>` records to apply), `maxSessions`
+    Browser Run and Browser Use, on for `cdp`), `credentials` (names of `browser-credential-<name>` records to apply), `maxSessions`
     (open at once, 1-10, default 3) and `idleTimeoutSeconds` (30-1200, default 300). Every session also closes 4 hours
-    after it opened; the next call on it is `410 browser_session_expired`. An account may hold 20 open Chromium
+    after it opened; the next call on it is `410 browser_session_expired`. An account may hold 20 open Browser Run Chromium
     sessions across its agents (per account: `browserSessionLimit`); past it `browser_open` is `429
     browser_session_limit`, naming the limit. A session's engine is fixed when it
     opens; what Kitesurf cannot do is `browser_engine_unsupported`, never a switch to Chromium. Kitesurf sessions need
@@ -788,7 +794,7 @@ lookup or tokens at OpenRouter's live price table (cached 6h / refreshed on cron
   - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source }` (`source` is `"openrouter"` when billed from OpenRouter's request data, `"estimate"` when OpenRouter omitted cost and fell back to estimates, or `"catalog"` for other providers). It never includes a web search's or browser call's cost.
   - `usage.tool_recorded` (opt-in: only an endpoint whose `events` names it gets it; `*` does not) comes once per answered web search, per browser tool call of a run with an `actor`, and once per interactive browser session opened by a run with an `actor` (its browser time, billed when it closes, wherever it closes), from the same outbox and signing. It is retried on 5xx, 429 and transport failures without a cap; any other 4xx is final (logged, not retried). `data`:
     - `kind: "search"`: `agentId`, `runId`, `actor`, `context`, `keyScope?`, `model` (`web_search:<provider>`), `provider` (the one that answered), `fallbackFrom?` (`[{ provider, code }]`: what failed first when a listed fallback answered), `searches: 1`, `billingMode` (`platform`; `byok` when the tenant's own search key answered, at `costUsd: 0`), `costUsd`, `callId`, `cost: { usd: costUsd, source: "catalog" }`. A search that failed on every provider is no event.
-    - `kind: "browser"`: the same identity, `model` (`browser:<engine>`), `provider` (`cloudflare` or `cdp`), `engine`, `browserMs` (`null` when Browser Run sent no `X-Browser-Ms-Used`; billed nothing), `billingMode` (`platform`; `byok` for the tenant's own CDP browser, at $0), `costUsd`, `callId` (`session:<sessionId>` for a session's time), `cost`. A session's event carries the identity of the run that opened it (`runId`, `actor`, `context`, `keyScope?`, stored when it opened), `closedBy`: `close` (`browser_close`), `idle` (its idle timeout), `run_end` (an ephemeral session at its run's end), `agent_delete` or `max_lifetime` (4 hours after it opened), and `idleMs` (its open time with no browser call in flight); `closedInRunId` names the later run it was closed in, when that is not the opening run. Its time joins the opening run's `usage` only when it closes in that run; otherwise it is settled on its own. A session opened by a run without an `actor` (or outside a run) sends no event.
+    - `kind: "browser"`: the same identity, `model` (`browser:<engine>`), `provider` (`cloudflare`, `browser-use` or `cdp`), `engine`, `browserMs` (`null` when Browser Run sent no `X-Browser-Ms-Used`; billed nothing), `billingMode` (`platform`; `byok` for tenant CDP or Browser Use keys at $0), `costUsd`, `callId` (`session:<sessionId>` for a session's time), `cost`. Browser Use adds `providerSessionId`, `proxyCountryCode` and, when available, `proxyUsedMb` and `browserCost`. A session's event carries the identity of the run that opened it (`runId`, `actor`, `context`, `keyScope?`, stored when it opened), `closedBy`: `close` (`browser_close`), `idle` (its idle timeout), `run_end` (an ephemeral session at its run's end), `agent_delete` or `max_lifetime` (4 hours after it opened), and `idleMs` (its open time with no browser call in flight); `closedInRunId` names the later run it was closed in, when that is not the opening run. Its time joins the opening run's `usage` only when it closes in that run; otherwise it is settled on its own. A session opened by a run without an `actor` (or outside a run) sends no event.
     - The envelope `id` (and `X-CamelRun-Delivery`) is stable per call (`evt_usage_search_<callId>_<runId>`, `evt_usage_browser_<callId>_<n>_<runId>`; a session's is `evt_usage_browser_session%3A<sessionId>_0_<runId>`, `runId` being the opening run): a retried delivery or a re-executed call is the same event; count each `id` once. The run's `usage` totals the same costs in `webSearchUsd` and `browserUsd`.
   - **Repository events** (`repo.checkpoint`, `repo.forked`, `repo.restored`; opt-in):
     - Endpoints subscribed to `*` or `[]` do **not** receive `repo.*` events unless they list the event names explicitly, so existing run/usage webhook receivers never see unexpected workspace traffic.
