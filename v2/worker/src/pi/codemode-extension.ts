@@ -564,6 +564,8 @@ async function executeParkableCodemode(
     finished = true;
     clearTimeout(activeTimer);
     clearFallbackTimer();
+    // Release unread pages even if QuickJS could not decode __get or called it directly.
+    innerController.abort();
     watchController.abort();
     await liveWatchPromise;
     await liveWatch?.stop().catch(() => {});
