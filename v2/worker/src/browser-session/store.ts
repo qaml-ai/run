@@ -14,6 +14,7 @@ export interface ProviderState {
   proxyCountryCode: string | null;
   proxyUsedMb?: string;
   browserCost?: string;
+  finishedAt?: number;
 }
 
 export interface BrowserViewport {
@@ -176,6 +177,11 @@ export class BrowserSessionStore {
         sealed TEXT NOT NULL,
         origins_json TEXT NOT NULL,
         created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS browser_pending_creates (
+        creation_id TEXT PRIMARY KEY,
+        state_json TEXT NOT NULL,
+        due_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS browser_pending_bills (
         session_id TEXT PRIMARY KEY,
@@ -350,18 +356,19 @@ export class BrowserSessionStore {
   nextDueAt(maxLifetimeMs = Number.MAX_SAFE_INTEGER): number | null {
     this.ensure();
     const row = this.sql
-      .exec<{ idle: number | null; bill: number | null; expire: number | null }>(
+      .exec<{ idle: number | null; bill: number | null; creation: number | null; expire: number | null }>(
         `SELECT
            (SELECT MIN(
               MIN(COALESCE(run_settled_at, last_used_at + idle_ms), last_used_at + idle_ms, created_at + ?1,
                   COALESCE(json_extract(provider_state_json, '$.expiresAt'), created_at + ?1))
             ) FROM browser_sessions WHERE status = 'open') AS idle,
+           (SELECT MIN(due_at) FROM browser_pending_creates) AS creation,
            (SELECT MIN(due_at) FROM browser_pending_bills) AS bill,
            (SELECT MIN(closed_at) FROM browser_sessions WHERE status = 'closed') AS expire`,
         maxLifetimeMs,
       )
       .one();
-    const all = [row.idle, row.bill, row.expire === null ? null : row.expire + CLOSED_SESSION_RETENTION_MS].filter((v): v is number => typeof v === "number");
+    const all = [row.idle, row.bill, row.creation, row.expire === null ? null : row.expire + CLOSED_SESSION_RETENTION_MS].filter((v): v is number => typeof v === "number");
     return all.length ? Math.min(...all) : null;
   }
 
@@ -423,6 +430,23 @@ export class BrowserSessionStore {
   deleteRunCredentials(runId: string): void {
     this.ensure();
     this.sql.exec(`DELETE FROM browser_run_credentials WHERE run_id = ?1`, runId);
+  }
+
+  putPendingCreate(id: string, state: ProviderState, dueAt: number): void {
+    this.ensure();
+    this.sql.exec("INSERT OR REPLACE INTO browser_pending_creates VALUES (?1, ?2, ?3)", id, JSON.stringify(state), dueAt);
+  }
+
+  duePendingCreates(now: number): Array<{ id: string; state: ProviderState }> {
+    this.ensure();
+    return this.sql.exec<{ creation_id: string; state_json: string }>(
+      "SELECT creation_id, state_json FROM browser_pending_creates WHERE due_at <= ?1", now,
+    ).toArray().map(r => ({ id: r.creation_id, state: JSON.parse(r.state_json) }));
+  }
+
+  deletePendingCreate(id: string): void {
+    this.ensure();
+    this.sql.exec("DELETE FROM browser_pending_creates WHERE creation_id = ?1", id);
   }
 
   // ---- pending bills ----

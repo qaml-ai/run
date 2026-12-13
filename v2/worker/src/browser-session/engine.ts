@@ -74,6 +74,10 @@ export function createBrowserSessionManager(d: BrowserSessionEngineDeps): Browse
     },
     onUsage: d.onUsage,
     usageIdentity: d.usageIdentity,
+    isRunSettled(runId) {
+      const run = d.sql.exec<{ status: string }>("SELECT status FROM runs WHERE id = ?1", runId).toArray()[0];
+      return !run || ["completed", "failed", "cancelled"].includes(run.status);
+    },
     async scheduleReap(at) {
       const existing = d.alarmJobs.get(BROWSER_REAP_JOB);
       if (existing && existing.retry === "retry" && existing.time <= at) {

@@ -34,7 +34,7 @@ import { credentialCookieParams, credentialHeaderNames, credentialSecrets, type 
 import type { BrowserSessionEnv, SessionDriver } from "./drivers.ts";
 import { pageCall, seedStorageScript, type PageOp } from "./page-helper.ts";
 import { Redactor } from "./redact.ts";
-import { BrowserSessionStore, type BrowserEmulation, type SessionRow, type SessionUsageIdentity } from "./store.ts";
+import { BrowserSessionStore, type BrowserEmulation, type ProviderState, type SessionRow, type SessionUsageIdentity } from "./store.ts";
 
 /** Awaits pre-launched promises sequentially so wire pipelining stays intact while preserving first-in-order error precedence. */
 async function awaitInOrder(promises: ReadonlyArray<Promise<unknown>>): Promise<void> {
@@ -156,6 +156,7 @@ export interface SessionManagerHost {
    * run has no actor (or there is no run), so its close sends no event.
    */
   usageIdentity?(runId: string | null): SessionUsageIdentity | null;
+  isRunSettled?(runId: string): boolean;
   admitPaidBrowser?(): Promise<void>;
   /**
    * The tenant's count of open Chromium (Browser Run) sessions across its agents (TenantDO `browser_session_leases`):
@@ -362,7 +363,8 @@ export class BrowserSessionManager {
   readonly store: BrowserSessionStore;
   private readonly live = new Map<string, Live>();
   private readonly locks = createKeyedSerializer();
-  private readonly opening = new Map<string, BrowserProviderId>();
+  private readonly opening = new Map<string, { runId: string | null; settled: boolean; creationId?: string }>();
+  private readonly reconciling = new Set<string>();
   /** Sessions whose close is in progress in this object: recovery leaves their owed release to that close. */
   private readonly closing = new Set<string>();
   private readonly now: () => number;
@@ -420,6 +422,8 @@ export class BrowserSessionManager {
     timeoutMs?: number;
   }, ctx: ActionContext): Promise<ActionOutcome> {
     const s = this.settings();
+    // The run tracker may be gone by the time acquire returns.
+    const usageIdentity = this.host.usageIdentity?.(ctx.runId) ?? null;
     const id = this.sessionIdFrom(args.name);
     const previous = this.store.get(id);
     if (previous?.status === "open") {
@@ -487,7 +491,8 @@ export class BrowserSessionManager {
       SESSION_LIMITS.maxIdleMs,
     );
     // Reserve capacity before the first asynchronous lookup so parallel opens cannot exceed maxSessions.
-    this.opening.set(id, s.provider);
+    const opening = { runId: ctx.runId, settled: false, creationId: s.provider === "browser-use" ? crypto.randomUUID() : undefined };
+    this.opening.set(id, opening);
     let driver: SessionDriver;
     let row: SessionRow;
     let now: number;
@@ -501,6 +506,18 @@ export class BrowserSessionManager {
       if (usdPerHour > 0) {
         await this.host.admitPaidBrowser?.();
       }
+      const { creationId } = opening;
+      if (creationId && driver.state) {
+        // A restart after POST must leave both the lookup key and an alarm, even without a remote id.
+        const due = this.now() + SESSION_LIMITS.pendingBillRetryMs;
+        this.store.putPendingCreate(creationId, driver.state, due);
+        try {
+          await this.host.scheduleReap(due);
+        } catch (err) {
+          this.store.deletePendingCreate(creationId);
+          throw err;
+        }
+      }
       const capped = countsAgainstTenantCap({ provider: driver.provider, engine });
       if (capped) await this.acquireTenantLease(id);
       let remoteId: string | null;
@@ -509,9 +526,16 @@ export class BrowserSessionManager {
       try {
         // Browser Run's keep-alive is its cap, not the idle timeout: camelRun's reaper closes the session at its idle
         // timeout (which Live View can raise), and Browser Run's own close is only the backstop.
-        remoteId = await driver.acquire(SESSION_LIMITS.maxIdleMs, emulation.viewport);
+        remoteId = await driver.acquire(SESSION_LIMITS.maxIdleMs, emulation.viewport, creationId);
       } catch (err) {
         if (capped) await this.releaseTenantLease(id);
+        if (creationId && driver.state) {
+          if (err instanceof ApiError && err.code !== "browser_timeout" && err.code !== "browser_session_unavailable") {
+            this.store.deletePendingCreate(creationId);
+          } else {
+            await this.reconcileCreate(creationId, driver.state, driver);
+          }
+        }
         throw err;
       }
       now = this.now();
@@ -547,7 +571,7 @@ export class BrowserSessionManager {
         snapshot: null,
         cleanup: [],
         refFloor: 0,
-        usageIdentity: this.host.usageIdentity?.(ctx.runId) ?? null,
+        usageIdentity,
         // MONEY: the price is captured at open, so a later price change never reprices this session.
         usdPerHour,
         activeMs: 0,
@@ -555,12 +579,20 @@ export class BrowserSessionManager {
         connectedSince: null,
       };
       try {
+        if (row.ephemeral && row.runId && (opening.settled || this.host.isRunSettled?.(row.runId))) {
+          row.runSettledAt = now;
+        }
         this.store.insert(row);
+        if (creationId) this.store.deletePendingCreate(creationId);
       } catch (err) {
         return await abandon(err);
       }
     } finally {
       this.opening.delete(id);
+    }
+    if (row.runSettledAt != null) {
+      await this.close(id, "run_ended", { saveProfile: false });
+      throw new ApiError(410, "browser_session_closed", "browser_session_closed: opening run ended");
     }
     await this.armReap();
     try {
@@ -887,7 +919,9 @@ export class BrowserSessionManager {
     }
     if (!this.releaseStillOwed(row.id)) return;
     this.store.update(row.id, { providerState: row.providerState });
-    await this.bill(row, closedAt, Math.min(this.now(), expiresAt(row)), input.runId ?? null, input.closedBy ?? "close");
+    // MONEY: a lost stop response must not turn retry latency into browser time.
+    const end = Math.min(row.providerState?.finishedAt ?? Infinity, this.now(), expiresAt(row));
+    await this.bill(row, closedAt, end, input.runId ?? null, input.closedBy ?? "close");
   }
 
   /**
@@ -965,6 +999,9 @@ export class BrowserSessionManager {
    * and deletes its per-run credentials. Returns whether any open ephemeral session needs closing.
    */
   markRunSettled(runId: string): boolean {
+    for (const opening of this.opening.values()) {
+      if (opening.runId === runId) opening.settled = true;
+    }
     const marked = this.store.markRunSettled(runId, this.now());
     this.store.deleteRunCredentials(runId);
     return marked > 0;
@@ -989,14 +1026,45 @@ export class BrowserSessionManager {
     }
   }
 
+  private async reconcileCreate(id: string, state: ProviderState, driver?: SessionDriver): Promise<void> {
+    if (this.reconciling.has(id)) return;
+    this.reconciling.add(id);
+    try {
+      driver ??= await this.host.driver("browser-use", "chromium", state);
+      if (await driver.reconcileCreate?.(id)) {
+        this.store.deletePendingCreate(id);
+        return;
+      }
+    } catch {
+      // The create may still be in flight or its label may not be visible yet.
+    } finally {
+      this.reconciling.delete(id);
+    }
+    if (this.now() >= state.expiresAt) this.store.deletePendingCreate(id);
+    else this.store.putPendingCreate(id, state, Math.min(state.expiresAt, this.now() + SESSION_LIMITS.pendingBillRetryMs));
+  }
+
+  private async reapCreates(now: number): Promise<void> {
+    // Exclude live opens before the first await. They may finish while another lookup runs.
+    const active = new Set([...this.opening.values()].map(o => o.creationId));
+    const abandoned = this.store.duePendingCreates(now).filter(({ id, state }) => {
+      if (!active.has(id)) return true;
+      this.store.putPendingCreate(id, state, this.now() + SESSION_LIMITS.pendingBillRetryMs);
+      return false;
+    });
+    for (const { id, state } of abandoned) await this.reconcileCreate(id, state);
+  }
+
   async closeAll(reason: string): Promise<void> {
     for (const row of this.store.listOpen()) {
       await this.bestEffort("browser_session_close_failed", () => this.close(row.id, reason), { sessionId: row.id, reason });
     }
+    await this.reapCreates(Number.MAX_SAFE_INTEGER);
     for (const bill of this.store.duePendingBills(Number.MAX_SAFE_INTEGER)) {
       await this.bestEffort("browser_session_settle_failed", () => this.settlePending(bill.sessionId, bill.input as PendingBillInput, SESSION_LIMITS.pendingBillAttempts), { sessionId: bill.sessionId });
     }
-    if (reason === "agent_deleted" && ([...this.opening.values()].includes("browser-use") || this.store.listOpen().some((r) => r.providerState) ||
+    if (reason === "agent_deleted" && ([...this.opening.values()].some(o => o.creationId) ||
+      this.store.duePendingCreates(Number.MAX_SAFE_INTEGER).length || this.store.listOpen().some((r) => r.providerState) ||
       this.store.duePendingBills(Number.MAX_SAFE_INTEGER).some((b) => (b.input as PendingBillInput).row.providerState))) {
       throw new ApiError(503, "browser_session_unavailable", "browser_session_unavailable: Browser Use stop still pending. Retry deletion.");
     }
@@ -1020,6 +1088,7 @@ export class BrowserSessionManager {
         await this.bestEffort("browser_session_close_failed", () => this.close(row.id, "idle_timeout"), { sessionId: row.id, reason: "idle_timeout" });
       }
     }
+    await this.reapCreates(now);
     for (const bill of this.store.duePendingBills(now)) {
       await this.bestEffort("browser_session_settle_failed", () => this.settlePending(bill.sessionId, bill.input as PendingBillInput, bill.attempts), { sessionId: bill.sessionId });
     }

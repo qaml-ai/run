@@ -45,7 +45,9 @@ export interface SessionDriver {
   readonly liveUrl?: string;
   readonly secrets?: string[];
   /** Starts the browser and returns its remote id, or null when the connection is the session. */
-  acquire(keepAliveMs: number, viewport?: BrowserViewport): Promise<string | null>;
+  acquire(keepAliveMs: number, viewport?: BrowserViewport, creationId?: string): Promise<string | null>;
+  /** Find and stop a Browser Use create whose response never arrived. */
+  reconcileCreate?(creationId: string): Promise<boolean>;
   connect(remoteId: string | null): Promise<CdpSocket>;
   /** Ends the browser (best effort; Browser Run also closes an idle session itself after its keep-alive). */
   release(remoteId: string | null): Promise<void>;

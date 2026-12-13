@@ -68,7 +68,8 @@ function harness(byok = true) {
   const scopes: Array<string | null> = [];
   const h = {
     now: Date.now(), timeout: Number(SESSION_LIMITS.maxLifetimeMs), failStop: false, failSocket: false, stopped: false, admits: 0,
-    scope: byok ? "team" : null, rate: "0.6", body: {}, byok,
+    scope: byok ? "team" : null, rate: "0.6", body: {} as { metadata: { camelRunCreationId: string } }, byok,
+    settled: false, onPost: async () => {}, visible: true, finishedAt: "", failRead: false, alarm: 0,
     calls, usage, scopes, browser,
   };
   const host: SessionManagerHost = {
@@ -86,6 +87,12 @@ function harness(byok = true) {
         transport: async (input, init) => {
           const method = init!.method!;
           calls.push(method);
+          const query = new URL(String(input)).searchParams;
+          if (query.has("metadata")) {
+            assert.equal(method, "GET");
+            assert.equal(query.get("metadata"), "camelRunCreationId=" + h.body.metadata.camelRunCreationId);
+            return Response.json({ items: h.visible ? [{ ...session, metadata: h.body.metadata }] : [] });
+          }
           assert.equal(String(input), method === "POST" ? endpoint : endpoint + "/" + id);
           assert.equal(init?.redirect, "error");
           const headers = new Headers(init?.headers);
@@ -93,11 +100,16 @@ function harness(byok = true) {
           assert.ok(headers.get("x-browser-use-api-key") === (byok ? tenant.apiKey : platform.BROWSER_USE_API_KEY));
           if (method === "PATCH") {
             assert.deepEqual(JSON.parse(String(init?.body)), { action: "stop" });
+            if (h.failStop && h.finishedAt) throw Error("lost stop response");
             if (h.failStop) return new Response(null, { status: 503 });
-            return Response.json({ id, status: "stopped", browserCost: "0.073", proxyUsedMb: "2.55" });
+            if (h.stopped && h.finishedAt) return new Response("already stopped", { status: 409 });
+            return Response.json({ id, status: "stopped", finishedAt: h.finishedAt || new Date(h.now).toISOString(), browserCost: "0.073", proxyUsedMb: "2.55" });
           }
-          if (method === "POST") h.body = JSON.parse(String(init?.body));
-          return Response.json({ ...session, ...(h.stopped ? { status: "stopped" } : {}),
+          if (method === "POST") {
+            h.body = JSON.parse(String(init?.body));
+            await h.onPost();
+          } else if (h.failRead) throw Error("offline");
+          return Response.json({ ...session, ...(h.stopped ? { status: "stopped", finishedAt: h.finishedAt } : {}),
             timeoutAt: new Date(h.now + h.timeout).toISOString() }, { status: method === "POST" ? 201 : 200 });
         },
         openSocket: async (ep) => {
@@ -108,7 +120,9 @@ function harness(byok = true) {
       });
     },
     tenantSessions: { acquire: async () => assert.fail(), release: async () => assert.fail() },
-    credentialRecord: async () => null, scheduleReap: async () => {},
+    credentialRecord: async () => null, scheduleReap: async at => { h.alarm = at; },
+    usageIdentity: () => h.settled ? null : { actor: "opener" },
+    isRunSettled: () => h.settled,
     admitPaidBrowser: async () => { h.admits++; },
     onUsage: (u, _, bill) => void usage.push({ usage: u, bill }),
     readWorkspaceFile: async () => assert.fail(), writeWorkspaceFile: async () => assert.fail(),
@@ -123,7 +137,8 @@ describe("Browser Use sessions", () => {
       name: "s", url, viewport, profile: "local", profileId: "remote", proxyCountryCode: null, mobile: true, userAgent: "unsupported",
     }, ctx);
     assert.match(JSON.stringify(opened), /Only the screen size/);
-    assert.deepEqual(h.body, { profileId: "remote", proxyCountryCode: null, timeout: 240, solveCaptchas: false, enableRecording: true,
+    assert.ok(h.body.metadata.camelRunCreationId);
+    assert.deepEqual(h.body, { metadata: h.body.metadata, profileId: "remote", proxyCountryCode: null, timeout: 240, solveCaptchas: false, enableRecording: true,
       browserScreenWidth: 1440, browserScreenHeight: 900, allowResizing: false });
     assert.ok(!h.browser.commands.some(c => c.method.startsWith("Emulation.")));
     assert.doesNotMatch(JSON.stringify([manager.store.get("s"), opened, await manager.console("s", ctx, {})]), /placeholder|signed-value|view.test/);
@@ -182,7 +197,7 @@ describe("Browser Use sessions", () => {
     const after = restart();
     await after.reap();
     await after.reap();
-    assert.deepEqual(h.calls, ["POST", "PATCH", "PATCH"]);
+    assert.deepEqual(h.calls, ["POST", "PATCH", "GET", "PATCH"]);
     assert.equal(h.usage.length, 1);
     const { usage, bill } = h.usage[0]!;
     assert.equal(usage.billing, "platform");
@@ -190,6 +205,68 @@ describe("Browser Use sessions", () => {
     assert.equal(browserCostUsd(usage.engine, usage.browserMsUsed!, bill.usdPerHour), 0.015);
     assert.equal(after.store.getPendingBill("s"), null);
   });
+
+  for (const delayed of [false, true]) {
+    it("recovers a lost POST response " + (delayed ? "after restart" : "immediately"), async () => {
+      const { h, manager, restart } = harness();
+      h.visible = !delayed;
+      let pending: { id: string }[] = [];
+      h.onPost = async () => {
+        pending = restart().store.duePendingCreates(h.alarm);
+        throw Error("connection lost");
+      };
+      await assert.rejects(manager.open({ name: "s" }, ctx), { code: "browser_session_unavailable" });
+      assert.deepEqual(pending.map(p => p.id), [h.body.metadata.camelRunCreationId]);
+      assert.doesNotMatch(JSON.stringify(pending), /placeholder|signed-value|view.test/);
+      if (delayed) {
+        assert.deepEqual(h.calls, ["POST", "GET"]);
+        h.scope = "other";
+        h.visible = true;
+        h.now = h.alarm;
+        await restart().reap();
+        assert.deepEqual(h.scopes, ["team", "team"]);
+      }
+      assert.deepEqual(h.calls, delayed ? ["POST", "GET", "GET", "PATCH"] : ["POST", "GET", "PATCH"]);
+      assert.equal(manager.store.nextDueAt(), null);
+      assert.equal(h.usage.length, 0);
+    });
+  }
+
+  for (const signal of ["settlement", "terminal status"]) {
+    it("stops and bills a late ephemeral acquire on " + signal, async () => {
+      const { h, manager } = harness(false);
+      h.onPost = async () => {
+        if (signal === "settlement") await manager.onRunSettled(ctx.runId);
+        h.settled = true;
+        h.now += 5_000;
+      };
+      await assert.rejects(manager.open({ name: "s", ephemeral: true, profile: "local" }, ctx), { code: "browser_session_closed" });
+      await manager.reap();
+      assert.deepEqual(h.calls, ["POST", "PATCH"]);
+      assert.equal(h.browser.commands.length, 0);
+      assert.equal(manager.store.get("s")?.closeReason, "run_ended");
+      assert.equal(h.usage[0]?.bill.identity?.actor, "opener");
+      assert.deepEqual(h.usage.map(({ usage, bill }) => [usage.browserMsUsed, bill.closedBy, bill.ownerRunId]), [[5_000, "run_end", ctx.runId]]);
+    });
+  }
+
+  for (const source of ["GET", "PATCH"]) {
+    it("bills a lost stop response through finishedAt from " + source, async () => {
+      const { h, manager, restart } = harness(false);
+      await manager.open({ name: "s" }, ctx);
+      h.now += 12_000;
+      h.finishedAt = new Date(h.now).toISOString();
+      h.failStop = h.failRead = true;
+      await manager.close("s", "closed_by_agent");
+      assert.equal(h.usage.length, 0);
+      h.now += SESSION_LIMITS.pendingBillRetryMs;
+      h.failStop = h.failRead = false;
+      h.stopped = source === "GET";
+      await restart().reap();
+      await restart().reap();
+      assert.deepEqual(h.usage.map(u => u.usage.browserMsUsed), [12_000]);
+    });
+  }
 
   it("stops after a failed connect without exposing signed endpoints", async () => {
     const { h, manager } = harness();

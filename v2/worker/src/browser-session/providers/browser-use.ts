@@ -13,6 +13,8 @@ interface BrowserUseSession {
   cdpUrl?: string;
   liveUrl?: string;
   timeoutAt?: string;
+  finishedAt?: string;
+  metadata?: Record<string, string>;
   proxyUsedMb?: string;
   browserCost?: string;
 }
@@ -24,9 +26,9 @@ const unavailable = () => apiError("browser_session_unavailable", "browser_sessi
 
 /** Never propagate transport errors or upstream bodies. Either may include signed URLs or authentication headers. */
 export function browserUseClient(apiKey: string, transport?: Transport) {
-  async function request(method: "GET" | "PATCH" | "POST", id?: string, body?: object): Promise<BrowserUseSession | null> {
+  async function request<T = BrowserUseSession>(method: "GET" | "PATCH" | "POST", id?: string, body?: object, query = ""): Promise<T | null> {
     try {
-      const res = await fetchChecked(id ? BROWSERS + "/" + encodeURIComponent(id) : BROWSERS, {
+      const res = await fetchChecked(id ? BROWSERS + "/" + encodeURIComponent(id) : BROWSERS + query, {
         label: "Browser Use " + method,
         timeoutMs: 30_000,
         maxBytes: 1 << 20,
@@ -39,7 +41,7 @@ export function browserUseClient(apiKey: string, transport?: Transport) {
         },
       });
       if (method === "PATCH" && !res.bytes.length) return null;
-      const data = res.json<BrowserUseSession>();
+      const data = res.json<T>();
       if (!data || typeof data !== "object") throw unavailable();
       return data;
     } catch (err) {
@@ -63,9 +65,22 @@ export function browserUseClient(apiKey: string, transport?: Transport) {
     }
   }
 
+  async function read(id: string) {
+    const session = await request("GET", id);
+    if (!session || session.id !== id) throw unavailable();
+    return session;
+  }
+
   return {
-    async create(options: BrowserUseOptions, viewport: BrowserViewport) {
+    async find(creationId: string) {
+      const query = new URLSearchParams({ metadata: "camelRunCreationId=" + creationId });
+      const list = await request<{ items: BrowserUseSession[] }>("GET", undefined, undefined, "?" + query);
+      return list?.items.find(item => item.metadata?.camelRunCreationId === creationId &&
+        typeof item.id === "string" && /^[a-zA-Z0-9_-]+$/.test(item.id));
+    },
+    async create(options: BrowserUseOptions, viewport: BrowserViewport, creationId: string = crypto.randomUUID()) {
       const session = await request("POST", undefined, {
+        metadata: { camelRunCreationId: creationId },
         timeout: options.timeoutMinutes,
         proxyCountryCode: options.proxyCountryCode,
         profileId: options.profileId,
@@ -79,15 +94,25 @@ export function browserUseClient(apiKey: string, transport?: Transport) {
       return session;
     },
     async get(id: string) {
-      const session = await request("GET", id);
-      if (!session || session.id !== id) throw unavailable();
+      const session = await read(id);
       if (session.status === "stopped") throw lost();
       return session;
     },
     async stop(id: string) {
-      const result = await request("PATCH", id, { action: "stop" });
+      let result;
+      try {
+        result = await request("PATCH", id, { action: "stop" });
+      } catch (err) {
+        // The stop may have committed before the connection failed.
+        const session = await read(id).catch(() => null);
+        if (session?.status === "stopped") return session;
+        throw err;
+      }
       if (result?.status === "active") throw unavailable();
-      return result;
+      if (result?.finishedAt) return result;
+      // A repeated stop may only acknowledge that the session already ended.
+      const session = await read(id).catch(() => null);
+      return session?.status === "stopped" ? { ...result, ...session } : result;
     },
   };
 }
@@ -122,7 +147,11 @@ export async function browserUseDriver(
     throw apiError("invalid_request", "Browser Use profileId requires your own Browser Use key. Use profile for agent-local storage.");
   }
   const client = browserUseClient(apiKey, test.transport);
-  let state = previous;
+  const state = previous ?? {
+    billing, keyScope,
+    expiresAt: Date.now() + (options.timeoutMinutes ?? 60) * 60_000,
+    proxyCountryCode: options.proxyCountryCode === undefined ? "us" : options.proxyCountryCode,
+  };
   let current: BrowserUseSession | undefined;
   const secrets = [apiKey];
   return {
@@ -133,17 +162,19 @@ export async function browserUseDriver(
     persistent: true,
     liveView: true,
     secrets,
-    get state() { return state; },
+    state,
     get liveUrl() { return current?.liveUrl; },
-    async acquire(_keepAlive, viewport) {
+    async reconcileCreate(creationId) {
+      const session = await client.find(creationId);
+      if (!session) return false;
+      if (session.status !== "stopped") await client.stop(session.id);
+      return true;
+    },
+    async acquire(_keepAlive, viewport, creationId) {
       if (!viewport) throw unavailable();
-      current = await client.create(options, viewport);
+      current = await client.create(options, viewport, creationId);
       const timeout = Date.parse(current.timeoutAt ?? "");
-      state = {
-        billing, keyScope,
-        expiresAt: Number.isFinite(timeout) ? timeout : Date.now() + (options.timeoutMinutes ?? 60) * 60_000,
-        proxyCountryCode: options.proxyCountryCode === undefined ? "us" : options.proxyCountryCode,
-      };
+      if (Number.isFinite(timeout)) state.expiresAt = timeout;
       return current.id;
     },
     async connect(id) {
@@ -162,9 +193,11 @@ export async function browserUseDriver(
     async release(id) {
       if (!id) return;
       const result = await client.stop(id);
+      const finishedAt = Date.parse(result?.finishedAt ?? "");
+      if (Number.isFinite(finishedAt)) state.finishedAt = finishedAt;
       for (const k of ["proxyUsedMb", "browserCost"] as const) {
         const value = result?.[k];
-        if (state && value != null && /^\d+(?:\.\d+)?$/.test(String(value))) state[k] = String(value);
+        if (value != null && /^\d+(?:\.\d+)?$/.test(String(value))) state[k] = String(value);
       }
     },
     recordedTimes: async () => null,
