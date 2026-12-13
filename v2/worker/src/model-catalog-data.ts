@@ -55,6 +55,8 @@ export type CompactModelRow = readonly [
 
 // Custom/legacy non-pi-ai entries + compact OpenRouter table (avoids 307 KiB openrouter.json bundle bloat).
 const STATIC_CATALOG_ROWS: readonly CompactModelRow[] = [
+  // OpenAI Standard rates, including 30-minute cache writes. Not yet in pi-ai 1.7.0.
+  ["openai","gpt-6.3-astra",1,1050000,128000,1,8,40,0.4,10,[[272000,16,60,0.8,20]]],
   // Retired from pi-ai 1.7.0 (it dropped these from its openai and azure catalogs, and two Gemini previews)
   // but still named by existing agents, which keep running. Prices, context windows and output limits are
   // pi-ai 1.6.0 verbatim. Without these rows a retired model silently priced at the $0.50/$2 per Mtok default

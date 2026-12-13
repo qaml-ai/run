@@ -77,6 +77,16 @@ test("every catalogued platform model resolves to a known, non-default price", (
   assert.ok(openrouterCount >= 373, `expected >= 373 openrouter catalog rows, got ${openrouterCount}`);
 });
 
+test("OpenAI gpt-6.3-astra prices the whole request by total input including cached tokens", () => {
+  for (const model of ["openai/gpt-6.3-astra", "gpt-6.3-astra"]) {
+    assert.equal(modelPriceStatus(model), "priced");
+    assert.equal(getModelContextWindow(model), 1_050_000);
+    // 200k uncached, 50k read, 22k written and 10k output. One more input token changes all four rates.
+    assert.equal(calculatePiCostUsd(model, 272_000, 10_000, 0, 50_000, 22_000), 2.24);
+    assert.equal(calculatePiCostUsd(model, 272_001, 10_000, 0, 50_000, 22_000), 4.280016);
+  }
+});
+
 test("models pi-ai 1.7.0 dropped keep their pi-ai 1.6.0 prices and context windows", () => {
   // [model, input, output, cacheRead, contextWindow] in USD per Mtok
   const retired: Array<[string, number, number, number, number]> = [
