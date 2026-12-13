@@ -168,6 +168,76 @@ describe("unit: provider-agnostic outputSchema withholding & runaway-output guar
     assert.equal(payloadHasTools({ tools: [] }), false);
   });
 
+  it("matches the original suffix scan across seeded random and periodic inputs", () => {
+    function reference(text: string, opts: Parameters<typeof detectRepetitionLoop>[1]) {
+      const { minSpanChars = 3072, maxPeriodChars = 1024, minCycles = 6 } = opts ?? {};
+      if (text.length < minSpanChars) return null;
+      const last = text.length - 1;
+      const upper = Math.min(maxPeriodChars, Math.floor(text.length / minCycles));
+      for (let period = 1; period <= upper; period++) {
+        if (text.charCodeAt(last - period) !== text.charCodeAt(last)) continue;
+        if (period > 1 && text.charCodeAt(last - 1 - period) !== text.charCodeAt(last - 1)) continue;
+        const mid = period >> 1;
+        if (mid > 1 && text.charCodeAt(last - mid) !== text.charCodeAt(last - mid - period)) continue;
+        let matched = 0;
+        while (matched < text.length - period &&
+          text.charCodeAt(last - matched) === text.charCodeAt(last - matched - period)) matched++;
+        const spanChars = matched + period;
+        const cycles = Math.floor(spanChars / period);
+        if (spanChars >= minSpanChars && cycles >= minCycles) return { period, cycles, spanChars };
+      }
+      return null;
+    }
+
+    let seed = 127;
+    const random = (n: number) => Math.floor(((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32) * n);
+    const noise = (length: number) => Array.from({ length }, () => "abcΩ"[random(4)]).join("");
+    for (const opts of [
+      undefined,
+      { minSpanChars: 17, maxPeriodChars: 9, minCycles: 2 },
+      { minSpanChars: 4, maxPeriodChars: 16, minCycles: 1 },
+      { minSpanChars: 90, maxPeriodChars: 7, minCycles: 12 },
+    ]) {
+      const check = (text: string) => assert.deepEqual(detectRepetitionLoop(text, opts), reference(text, opts));
+      const min = opts?.minSpanChars ?? 3072;
+      for (const length of [0, min - 1, min, min + 1]) {
+        check("!".repeat(length));
+        check(noise(length));
+      }
+      for (const period of [1, 2, 3, 7, 9, 10, 31, 511, 512, 513, 1024, 1025]) {
+        const pattern = noise(period);
+        for (let i = 0; i < 8; i++) {
+          const length = i < 4 ? min + i - 2 : period * (opts?.minCycles ?? 6) + i - 5;
+          const suffix = pattern.repeat(Math.ceil(length / period)).slice(0, length);
+          check(noise(random(100)) + suffix);
+          check(noise(length));
+        }
+      }
+    }
+  });
+
+  for (const [type, blockSize] of [["text_delta", 3072], ["thinking_delta", 3071], ["toolcall_delta", 32768]] as const) {
+    it(`handles 1 MiB of near-repetitions in ${type} without tripping`, () => {
+      const guard = new RunawayOutputGuard();
+      const block = "b" + "!".repeat(blockSize - 1);
+      const size = 1 << 20;
+      const stream = block.repeat(Math.ceil(size / blockSize)).slice(0, size);
+      const start = performance.now();
+      for (let offset = 0; offset < size; offset += 512) {
+        const delta = stream.slice(offset, offset + 512);
+        assert.equal(guard.observe({ type, contentIndex: 0, delta, partial: {} as never }), null);
+      }
+      const elapsed = performance.now() - start;
+      assert.ok(elapsed < 1000, `${type} took ${elapsed} ms`);
+    });
+  }
+
+  it("reports only the original scan window even before the lazy trim", () => {
+    const guard = new RunawayOutputGuard();
+    const trip = guard.observe({ type: "text_delta", contentIndex: 0, delta: "!".repeat(12000), partial: {} as never });
+    assert.deepEqual(trip?.repetition, { period: 1, cycles: 8192, spanChars: 8192 });
+  });
+
   it("keeps interleaved tool arguments separate and checks inside large deltas", () => {
     const guard = new RunawayOutputGuard();
     const observe = (contentIndex: number, delta: string) =>
@@ -235,6 +305,21 @@ describe("unit: provider-agnostic outputSchema withholding & runaway-output guar
       assert.equal(trip, null, `legitimate ~38k-token turn within 131k catalog maxTokens must not trip at line ${i}`);
     }
     assert.ok(largeGuard.estimatedOutputTokens > 35_000);
+  });
+
+  it("bounds character reads when all 1024 periods have long partial matches", () => {
+    const tail = ("b" + "!".repeat(3071)).repeat(3).slice(-8192);
+    let reads = 0;
+    const counted = {
+      length: tail.length,
+      charCodeAt(index: number) {
+        reads++;
+        return tail.charCodeAt(index);
+      },
+    };
+    assert.equal(detectRepetitionLoop(counted as unknown as string), null);
+    // Two reads per extension and at most one failed comparison per period.
+    assert.ok(reads <= 2 * (tail.length + 1024), String(reads));
   });
 });
 
