@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
-import { FETCH_BYTES, scriptWithBytes } from "../codemode-sandbox/src/guest.ts";
+import { CHUNK, FETCH_BYTES, scriptWithBytes } from "../codemode-sandbox/src/guest.ts";
 import { fetchGlobals } from "../worker/src/pi/codemode-bytes.ts";
 import { codemodeFetch, createCodemodeFsGlobals, executeWebFetch } from "../worker/src/pi/tool-guards.ts";
 import type { CamelFsWriteRequest } from "../worker/src/camelfs.ts";
@@ -37,6 +37,85 @@ test("guarded GET enforces the byte cap and aborts a stalled body", async () => 
       new Response(new ReadableStream({ cancel() { cancelled = true; } })) }), { name: "TimeoutError" });
     assert.ok(cancelled);
   } finally { clearTimeout(hold); }
+});
+
+test("concurrent downloads share a budget while streaming and release it on abort and delivery", async () => {
+  const full = Promise.withResolvers<void>();
+  let waiting = 0, pulls = 0, cancelled = 0;
+  const page = new Uint8Array(CHUNK);
+  const [get, next] = fetchGlobals(async signal => ({ signal, fetcher: async input => {
+    let sent = 0;
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (sent === FETCH_BYTES) {
+          if (String(input).endsWith("/hold")) {
+            if (++waiting === 2) full.resolve();
+            return new Promise<void>(() => {});
+          }
+          return controller.close();
+        }
+        pulls++;
+        sent += page.length;
+        controller.enqueue(page);
+      },
+      cancel() { cancelled++; },
+    }, { highWaterMark: 0 }));
+  } }));
+  const download = (path: string, abortSignal?: AbortSignal) =>
+    get!.execute(url + path, {} as never, { abortSignal } as never);
+  const controller = new AbortController();
+  const held = Promise.allSettled([download("/hold", controller.signal), download("/hold", controller.signal)]);
+  await full.promise;
+  pulls = 0;
+  await assert.rejects(download("/more"), /Concurrent downloads/);
+  assert.ok(pulls * CHUNK < FETCH_BYTES, "stop pulling before the third body is buffered");
+  assert.equal(cancelled, 1);
+  controller.abort();
+  assert.deepEqual((await held).map(r => r.status), ["rejected", "rejected"]);
+  assert.equal(cancelled, 3);
+
+  // Retained pages count until delivered or discarded on cancellation.
+  const cancel = new AbortController();
+  await download("/pending", cancel.signal);
+  const result = await download("/complete") as { id: string };
+  await assert.rejects(download("/more"), /Concurrent downloads/);
+  cancel.abort();
+  for (let offset = CHUNK; offset < FETCH_BYTES; offset += CHUNK) {
+    await next!.execute(result.id, {} as never, {} as never);
+  }
+  const cleanup = new AbortController();
+  await Promise.all([download("/again", cleanup.signal), download("/again", cleanup.signal)]);
+  cleanup.abort();
+});
+
+test("host file globals enforce current allowlists and approvals before staging or touching camelFS", async () => {
+  let policy: { builtinTools?: string[]; approvalRequired?: string[] } = {};
+  let repoCalls = 0;
+  const globals = createCodemodeFsGlobals({
+    env: {} as never,
+    getConfig: () => ({ builtins: ["files"], ...policy }) as never,
+    ensureAgentRepository: async () => { repoCalls++; throw Error("unexpected repo access"); },
+    onFilesChanged() {}, async onRepoCommit() {},
+  });
+  const call = (name: string, args: unknown) => globals.find(g => g.name === name)!.execute(args, {} as never, {} as never);
+  const data = "A".repeat(CHUNK * 4 / 3);
+  const id = await call("__part", { data });
+  for (const approval of [false, true]) {
+    policy = approval ? { approvalRequired: ["*"] } : { builtinTools: ["codemode"] };
+    const denied = approval ? /tools\.write/ : /builtinTools/;
+    await assert.rejects(call("__part", { data }), denied);
+    for (const content of ["text", new Uint8Array([1]), new ArrayBuffer(1), { base64: "AQ==" }, { id, base64: "AQ==" }]) {
+      await assert.rejects(call("fs.writeFile", ["a", content]), denied);
+    }
+    await assert.rejects(call("fs.readFile", ["a"]), approval ? /tools\.read/ : /builtinTools/);
+    await assert.rejects(call("fs.readdir", [""]), approval ? /tools\.list_files/ : /builtinTools/);
+  }
+  policy = { builtinTools: ["write"], approvalRequired: ["*", "!write"] };
+  await assert.rejects(call("__part", { data: data.slice(1) + "=" }), /Invalid upload/);
+  for (const base64 of [42, "%%%", "AR==", data + "AAAA"]) {
+    await assert.rejects(call("fs.writeFile", ["a", { base64 }]), /Invalid final upload/);
+  }
+  assert.equal(repoCalls, 0);
 });
 
 test("web_fetch cancels binary bodies and points to the byte API", async () => {

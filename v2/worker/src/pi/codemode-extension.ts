@@ -601,10 +601,9 @@ export function gateCodemodeSection<T extends PromptSection>(
         ? DECIDE_DOC + (callable.has("run_workflow") ? WORKFLOW_ALIAS : "")
         : undefined;
       const extraction = globals.some(g => g.name === "camelrun.extract");
-      const files = globals.some(g => g.name === "fs.writeFile");
+      const files = callable.has("write") && globals.some(g => g.name === "fs.writeFile");
       const web = webInstructions(callable, globals.some(g => g.name === "__get"), files);
-      const writes = files && ("fs.writeFile(path, content)" + (callable.has("write") ? " and tools.write({path, content})" : "") +
-        " accept string, Uint8Array or ArrayBuffer. Await writes to a writable workspace path.");
+      const writes = files && "fs.writeFile(path, content) and tools.write({path, content}) accept string, Uint8Array or ArrayBuffer. Await writes to a writable workspace path. For approval use tools.write with text.";
       if (!extraction && !reference && !web && !writes) return rendered;
       return [rendered, writes, web, extraction && EXTRACT_DOC, reference].filter(Boolean).join("\n\n");
     },

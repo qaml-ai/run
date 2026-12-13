@@ -48,11 +48,13 @@ export class ResponseTooLargeError extends Error {
 
 /**
  * Reads a response body, failing once it passes `maxBytes` instead of buffering it whole. The body
- * is cancelled on overflow so the connection is released.
+ * is cancelled on overflow so the connection is released. With a sink the returned array is empty.
  */
-export async function readResponseBytesBounded(res: Response, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array> {
+export async function readResponseBytesBounded(
+  res: Response, maxBytes: number, signal?: AbortSignal, sink?: (chunk: Uint8Array) => void,
+): Promise<Uint8Array> {
   try {
-    return await readStreamBounded(res.body, res.headers.get("content-length"), maxBytes, signal);
+    return await readStreamBounded(res.body, res.headers.get("content-length"), maxBytes, signal, sink);
   } catch (err) {
     if (err instanceof StreamTooLargeError) throw new ResponseTooLargeError(maxBytes);
     throw err;

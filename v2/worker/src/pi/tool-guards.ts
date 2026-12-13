@@ -1,3 +1,4 @@
+import { builtinAllowed } from "../lib/agent-policy.ts";
 import { approvalListMatches } from "../lib/approval.ts";
 import { binaryHint, CHUNK, VM_HEAP, FETCH_BYTES } from "../../../codemode-sandbox/src/guest.ts";
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
@@ -28,10 +29,10 @@ function directGet(url: string, opts: WebOptions, signal: AbortSignal) {
   }, WEB_FETCH_LIMITS.redirects);
 }
 
-export async function codemodeFetch(url: string, opts: WebOptions) {
+export async function codemodeFetch(url: string, opts: WebOptions, sink?: (chunk: Uint8Array) => void) {
   const signal = withDeadline(opts.timeoutMs ?? EGRESS_DEADLINES.webFetchMs, opts.signal);
   const { response, finalUrl } = await directGet(url, opts, signal);
-  const bytes = await readResponseBytesBounded(response, FETCH_BYTES, signal);
+  const bytes = await readResponseBytesBounded(response, FETCH_BYTES, signal, sink);
   return { url: finalUrl, status: response.status, statusText: response.statusText,
     headers: [...response.headers], bytes };
 }
@@ -146,10 +147,15 @@ export interface CodemodeFsGlobalsOptions {
 }
 
 export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): CodemodeGlobal[] {
-  const assertFilesEnabled = (): AgentConfig => {
+  const assertFilesEnabled = (tool: "read" | "write" | "list_files"): AgentConfig => {
     const cfg = opts.getConfig();
     if (!(cfg.builtins ?? []).includes("files")) {
       throw new ApiError(403, "tool_not_enabled", "File access requires the 'files' builtin");
+    }
+    if (!builtinAllowed(cfg, tool)) throw new ApiError(403, "tool_not_enabled", tool + " is disabled by builtinTools");
+    if (approvalListMatches(cfg.approvalRequired, tool)) {
+      const usage = tool === "write" ? "tools.write({path, content}) with text" : `tools.${tool}({path})`;
+      throw new Error(`Approval required. Use ${usage} to request approval.`);
     }
     return cfg;
   };
@@ -160,12 +166,12 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
     {
       name: "__part",
       async execute(args) {
-        assertFilesEnabled();
+        assertFilesEnabled("write");
         const { id: prior, data } = args as { id?: string; data: string };
         const id = prior ?? crypto.randomUUID();
         const prefix = prior === undefined ? "" : uploads.get(prior);
         if (prefix === undefined) throw new Error("Upload expired");
-        if (typeof id !== "string" || typeof data !== "string" || data.length !== CHUNK * 4 / 3 || staged + CHUNK > VM_HEAP) {
+        if (typeof id !== "string" || typeof data !== "string" || data.length !== CHUNK * 4 / 3 || /[^A-Za-z0-9+/]/.test(data) || staged + CHUNK > VM_HEAP) {
           throw new Error("Invalid upload or script memory exceeded");
         }
         uploads.set(id, prefix + data);
@@ -177,10 +183,9 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
       name: "fs.readFile",
       spread: true,
       async execute(rawArgs) {
-        const cfg = assertFilesEnabled();
+        const cfg = assertFilesEnabled("read");
         const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
         const filePath = normalizeRepoPath(String(tuple[0] ?? ""));
-        if (tuple[1] === "image" && approvalListMatches(cfg.approvalRequired, "read")) throw new Error("Use tools.read({path}) for approval");
         const { lineage, branch } = await opts.ensureAgentRepository();
         const cfs = new CamelFsClient(opts.env, cfg.tenantId);
         const res = await cfs.read(lineage, { at: branch, path: filePath });
@@ -195,7 +200,7 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
       name: "fs.writeFile",
       spread: true,
       async execute(rawArgs) {
-        const cfg = assertFilesEnabled();
+        const cfg = assertFilesEnabled("write");
         const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
         const filePath = normalizeRepoPath(String(tuple[0] ?? ""));
         const value = tuple[1];
@@ -203,10 +208,14 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
         if (prefix === undefined) throw new Error("Upload expired");
         uploads.delete(value?.id);
         staged -= prefix.length * 3 / 4;
+        if ((value?.id !== undefined || value?.base64 !== undefined) &&
+            (typeof value.base64 !== "string" || value.base64.length > CHUNK * 4 / 3 ||
+             Buffer.from(value.base64, "base64").toString("base64") !== value.base64)) {
+          throw new Error("Invalid final upload chunk");
+        }
         const data = value instanceof Uint8Array || value instanceof ArrayBuffer
           ? { base64: Buffer.from(new Uint8Array(value)).toString("base64") }
           : typeof value?.base64 === "string" ? { base64: prefix + value.base64 } : { content: String(value ?? "") };
-        if ("base64" in data && approvalListMatches(cfg.approvalRequired, "write")) throw new Error("Binary writes require approval");
         // The lineage refuses it too (every write by this agent is checked there); this names the path first.
         assertWorkspaceWritable(cfg.workspace, { puts: [{ path: filePath }] });
         const { repoId, lineage, branch } = await opts.ensureAgentRepository();
@@ -222,7 +231,7 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
       name: "fs.readdir",
       spread: true,
       async execute(rawArgs) {
-        const cfg = assertFilesEnabled();
+        const cfg = assertFilesEnabled("list_files");
         const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
         const dirPath = String(tuple[0] ?? "");
         const { lineage, branch } = await opts.ensureAgentRepository();

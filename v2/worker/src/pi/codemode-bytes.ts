@@ -5,34 +5,66 @@ import { codemodeFetch } from "./tool-guards.ts";
 import type { WebOptions } from "./web/registry.ts";
 
 export function fetchGlobals(options: (signal?: AbortSignal) => Promise<WebOptions>, onFetch?: (id: string) => void): CodemodeGlobal[] {
-  const pending = new Map<string, Uint8Array>();
+  const pending = new Map<string, () => string>();
   let staged = 0;
   return [{
     name: "__get",
     async execute(url, api, context) {
       if (typeof url !== "string") throw new TypeError("fetch requires a URL string");
       const opts = await options(context.abortSignal);
-      const { bytes, ...meta } = await codemodeFetch(url, opts);
       const id = crypto.randomUUID();
-      onFetch?.(api.callId + ":" + id);
-      if (bytes.length > CHUNK) {
-        if (staged + bytes.length > VM_HEAP) throw new Error("Script memory exceeded");
-        pending.set(id, bytes);
-        staged += bytes.length;
+      const pages: Buffer[] = [];
+      let size = 0;
+      const release = () => {
+        staged -= pages.length * CHUNK;
+        pages.length = 0;
+        pending.delete(id);
+        opts.signal?.removeEventListener("abort", release);
+      };
+      const take = () => {
+        const page = pages.shift();
+        if (!page) return "";
+        staged -= CHUNK;
+        if (!pages.length) release();
+        const end = pages.length ? CHUNK : (size % CHUNK || CHUNK);
+        return page.toString("base64", 0, end);
+      };
+      try {
+        // Pi calls globals concurrently. Charge each RPC page before allocating it,
+        // including incomplete bodies, and keep the charge until the VM takes it.
+        const { bytes: _, ...meta } = await codemodeFetch(url, opts, chunk => {
+          while (chunk.length) {
+            const offset = size % CHUNK;
+            if (!offset) {
+              if (staged + CHUNK > VM_HEAP) throw new Error("Concurrent downloads exceed script memory");
+              pages.push(Buffer.alloc(CHUNK));
+              staged += CHUNK;
+            }
+            const part = chunk.subarray(0, CHUNK - offset);
+            pages.at(-1)!.set(part, offset);
+            size += part.length;
+            chunk = chunk.subarray(part.length);
+          }
+        });
+        opts.signal?.throwIfAborted();
+        onFetch?.(api.callId + ":" + id);
+        const data = take();
+        if (pages.length) {
+          pending.set(id, take);
+          opts.signal?.addEventListener("abort", release, { once: true });
+        }
+        return { ...meta, id, size, data };
+      } catch (error) {
+        release();
+        throw error;
       }
-      return { ...meta, id, size: bytes.length, data: Buffer.from(bytes.subarray(0, CHUNK)).toString("base64") };
     },
   }, {
     name: "__next",
     async execute(id) {
-      const bytes = typeof id === "string" && pending.get(id);
-      if (!bytes) throw new Error("Download expired");
-      const rest = bytes.subarray(CHUNK);
-      if (rest.length <= CHUNK) {
-        pending.delete(id);
-        staged -= bytes.buffer.byteLength;
-      } else pending.set(id, rest);
-      return Buffer.from(rest.subarray(0, CHUNK)).toString("base64");
+      const take = typeof id === "string" && pending.get(id);
+      if (!take) throw new Error("Download expired");
+      return take();
     },
   }, {
     name: "__decode",

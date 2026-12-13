@@ -408,12 +408,14 @@ function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
  * even where the runtime doesn't error the stream on abort). Strict mode (a body the caller wants) throws
  * `StreamTooLargeError` past `max` and `signal.reason` on abort; `partial` mode (an error body) returns what it has,
  * flagging an abort. "prefix" stops as soon as max bytes arrive, without waiting for EOF.
+ * With a sink, deliver each bounded chunk immediately and return no buffered bytes.
  */
 export async function readCapped(
   body: ReadableStream<Uint8Array> | null,
   max: number,
   signal: AbortSignal | undefined,
   mode: "strict" | "partial" | "prefix",
+  sink?: (chunk: Uint8Array) => void,
 ): Promise<{ bytes: Uint8Array; aborted: boolean; truncated?: boolean }> {
   let aborted = false;
   if (!body) return { bytes: new Uint8Array(), aborted };
@@ -426,6 +428,7 @@ export async function readCapped(
   const onAbort = () => void reader.cancel(signal!.reason).catch(() => {});
   signal?.addEventListener("abort", onAbort, { once: true });
   const chunks: Uint8Array[] = [];
+  const accept = sink ?? ((chunk: Uint8Array) => chunks.push(chunk));
   let size = 0;
   let completed = false;
   try {
@@ -446,11 +449,11 @@ export async function readCapped(
           await reader.cancel().catch(() => {});
           throw new StreamTooLargeError(max);
         }
-        chunks.push(value.subarray(0, max - size));
+        accept(value.subarray(0, max - size));
         size = max;
         break;
       }
-      chunks.push(value);
+      accept(value);
       size += value.byteLength;
     }
   } finally {
@@ -458,7 +461,7 @@ export async function readCapped(
     if (completed) reader.releaseLock();
     else reader.cancel().catch(() => {});
   }
-  const out = new Uint8Array(size);
+  const out = new Uint8Array(sink ? 0 : size);
   let at = 0;
   for (const c of chunks) {
     out.set(c, at);
@@ -476,6 +479,7 @@ export async function readStreamBounded(
   contentLength: string | number | null | undefined,
   maxBytes: number,
   signal?: AbortSignal,
+  sink?: (chunk: Uint8Array) => void,
 ): Promise<Uint8Array> {
   const declared =
     typeof contentLength === "number"
@@ -487,7 +491,7 @@ export async function readStreamBounded(
     await body?.cancel().catch(() => {});
     throw new StreamTooLargeError(maxBytes, declared);
   }
-  return (await readCapped(body, maxBytes, signal, "strict")).bytes;
+  return (await readCapped(body, maxBytes, signal, "strict", sink)).bytes;
 }
 
 async function statusError(

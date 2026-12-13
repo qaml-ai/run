@@ -333,7 +333,7 @@ Replace the example URL with a public photo URL. HTTP errors resolve to a respon
 `response.url` for the final URL and `response.headers.get("content-type")` for the media type.
 Read the body once with `arrayBuffer()`, `blob()`, `text()` or `json()`. A timeout, a policy refusal,
 more than five redirects or a body over 15 MiB rejects the call. The 30-second deadline covers
-redirects and the body. The 32 MiB script heap still applies, so process large downloads one at a time.
+redirects and the body. Concurrent downloads share a 32 MiB host buffer budget, separate from the 32 MiB script heap. Process large downloads one at a time.
 
 Enable `web_fetch` for this helper. Account or agent `webProviders.enabled: false` disables it.
 Include `web_fetch` in any `builtinTools` allowlist. When that tool requires approval, use
@@ -342,7 +342,9 @@ The text tool's `maxChars` and `maxContentTokens` control text extraction only.
 
 Enable `files` for workspace access. Both `fs.writeFile(path, content)` and
 `tools.write({path, content})` accept strings, `Uint8Array` views and `ArrayBuffer` values.
-Use a writable path. Binary writes and the image shortcut cannot request tool approval.
+Use a writable path. The file globals require the corresponding `write`, `read` or `list_files` permission.
+If approval is required, use `tools.write({path, content})` with text, `tools.read({path})` or
+`tools.list_files({path})`. Binary writes cannot request approval.
 The string form `tools.read(path)` returns a data URL for PNG, JPEG, GIF and WebP.
 The object form `tools.read({path})` keeps its usual text and attachment behavior.
 
