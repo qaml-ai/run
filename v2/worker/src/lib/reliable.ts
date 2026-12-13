@@ -407,32 +407,35 @@ function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
  * Reads at most `max` bytes. When `signal` aborts, the read is cancelled (so a stalled body can't outlive the deadline,
  * even where the runtime doesn't error the stream on abort). Strict mode (a body the caller wants) throws
  * `StreamTooLargeError` past `max` and `signal.reason` on abort; `partial` mode (an error body) returns what it has,
- * flagging an abort.
+ * flagging an abort. "prefix" stops as soon as max bytes arrive, without waiting for EOF.
+ * With a sink, deliver each bounded chunk immediately and return no buffered bytes.
  */
-async function readCapped(
+export async function readCapped(
   body: ReadableStream<Uint8Array> | null,
   max: number,
   signal: AbortSignal | undefined,
-  partial: boolean,
+  mode: "strict" | "partial" | "prefix",
+  sink?: (chunk: Uint8Array) => void,
 ): Promise<{ bytes: Uint8Array; aborted: boolean; truncated?: boolean }> {
   let aborted = false;
   if (!body) return { bytes: new Uint8Array(), aborted };
   if (signal?.aborted) {
     body.cancel().catch(() => {});
-    if (!partial) throw signal.reason;
+    if (mode === "strict") throw signal.reason;
     return { bytes: new Uint8Array(), aborted: true };
   }
   const reader = body.getReader();
   const onAbort = () => void reader.cancel(signal!.reason).catch(() => {});
   signal?.addEventListener("abort", onAbort, { once: true });
   const chunks: Uint8Array[] = [];
+  const accept = sink ?? ((chunk: Uint8Array) => chunks.push(chunk));
   let size = 0;
   let completed = false;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (signal?.aborted) {
-        if (!partial) throw signal.reason;
+        if (mode === "strict") throw signal.reason;
         aborted = true;
         break;
       }
@@ -441,16 +444,16 @@ async function readCapped(
         break;
       }
       if (!value || value.byteLength === 0) continue;
-      if (size + value.byteLength > max) {
-        if (!partial) {
+      if (size + value.byteLength > max || (mode === "prefix" && size + value.byteLength === max)) {
+        if (mode === "strict") {
           await reader.cancel().catch(() => {});
           throw new StreamTooLargeError(max);
         }
-        chunks.push(value.subarray(0, max - size));
+        accept(value.subarray(0, max - size));
         size = max;
         break;
       }
-      chunks.push(value);
+      accept(value);
       size += value.byteLength;
     }
   } finally {
@@ -458,7 +461,7 @@ async function readCapped(
     if (completed) reader.releaseLock();
     else reader.cancel().catch(() => {});
   }
-  const out = new Uint8Array(size);
+  const out = new Uint8Array(sink ? 0 : size);
   let at = 0;
   for (const c of chunks) {
     out.set(c, at);
@@ -476,6 +479,7 @@ export async function readStreamBounded(
   contentLength: string | number | null | undefined,
   maxBytes: number,
   signal?: AbortSignal,
+  sink?: (chunk: Uint8Array) => void,
 ): Promise<Uint8Array> {
   const declared =
     typeof contentLength === "number"
@@ -487,7 +491,7 @@ export async function readStreamBounded(
     await body?.cancel().catch(() => {});
     throw new StreamTooLargeError(maxBytes, declared);
   }
-  return (await readCapped(body, maxBytes, signal, false)).bytes;
+  return (await readCapped(body, maxBytes, signal, "strict", sink)).bytes;
 }
 
 async function statusError(
@@ -501,7 +505,7 @@ async function statusError(
   let note = "";
   try {
     const signal = opts.signal ? AbortSignal.any([opts.signal, bodyDeadline.signal]) : bodyDeadline.signal;
-    const read = await readCapped(res.body, opts.errorBodyBytes ?? 4096, signal, true);
+    const read = await readCapped(res.body, opts.errorBodyBytes ?? 4096, signal, "partial");
     body = new TextDecoder().decode(read.bytes);
     if (read.aborted) note = ` (error body incomplete after ${errorBodyMs} ms)`;
     else if (read.truncated || Number(res.headers.get("content-length")) > read.bytes.length) note = " (error body incomplete)";

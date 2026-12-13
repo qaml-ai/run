@@ -315,6 +315,39 @@ namespace (`coding`, `repo`, `browser`, `delegate`, `skills`, `mcp`, `channel`).
 request offers the `codemode` tool, and names only the namespaces that have at least one tool a script can call. An
 agent without `codemode`, or with no tools, gets no such section.
 
+### Download a file in codemode
+
+Use `JSON.parse(await tools.web_fetch({url}))` for page text or rendered Markdown. A direct binary
+response gives a download hint. Use `fetch(url)` for original bytes, JSON or HTTP status and headers.
+It makes a direct GET without Context.dev or Firecrawl. It accepts a URL string only.
+
+```js
+const path = "photo.jpg";
+const response = await fetch("https://example.org/photo.jpg");
+if (!response.ok) throw Error(String(response.status));
+await fs.writeFile(path, await response.arrayBuffer());
+image(await tools.read(path));
+```
+
+Replace the example URL with a public photo URL. HTTP errors resolve to a response. Inspect
+`response.url` for the final URL and `response.headers.get("content-type")` for the media type.
+Read the body once with `arrayBuffer()`, `blob()`, `text()` or `json()`. A timeout, a policy refusal,
+more than five redirects or a body over 15 MiB rejects the call. The 30-second deadline covers
+redirects and the body. Concurrent downloads share a 32 MiB host buffer budget, separate from the 32 MiB script heap. Process large downloads one at a time.
+
+Enable `web_fetch` for this helper. Account or agent `webProviders.enabled: false` disables it.
+Include `web_fetch` in any `builtinTools` allowlist. When that tool requires approval, use
+`tools.web_fetch` to request it. Each hop must pass public HTTP(S), agent network and fetch domain rules.
+The text tool's `maxChars` and `maxContentTokens` control text extraction only.
+
+Enable `files` for workspace access. Both `fs.writeFile(path, content)` and
+`tools.write({path, content})` accept strings, `Uint8Array` views and `ArrayBuffer` values.
+Use a writable path. The file globals require the corresponding `write`, `read` or `list_files` permission.
+If approval is required, use `tools.write({path, content})` with text, `tools.read({path})` or
+`tools.list_files({path})`. Binary writes cannot request approval.
+The string form `tools.read(path)` returns a data URL for PNG, JPEG, GIF and WebP.
+The object form `tools.read({path})` keeps its usual text and attachment behavior.
+
 ## The system prompt
 
 A run's system prompt is made only of these sections:

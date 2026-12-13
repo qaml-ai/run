@@ -1,5 +1,5 @@
 /** Available by default in codemode. An agent's builtinTools allowlist must include each full helper name. */
-declare namespace camelrun {
+export declare namespace camelrun {
   type ScriptInput<T> = Omit<T, "keyScope" | "actor" | "subject">;
   /** Requires camelrun.decide when builtinTools is set. Defaults to cloudflare/clef-2. */
   function decide(input: ScriptInput<import("../decisions.ts").DecisionRequest>): Promise<import("../decisions.ts").DecisionResponse>;
@@ -34,7 +34,7 @@ declare namespace camelrun {
  * All four return JSON text. Use JSON.parse(await tools.web_fetch({url})) to read a WebPageResult.
  * Routing is automatic. Network and domain limits apply to input URLs, redirects and returned links.
  */
-declare namespace tools {
+export declare namespace tools {
   type WebParameters = typeof import("./web/codemode.ts").webParameters;
   type WebInput<K extends keyof WebParameters> = import("@earendil-works/pi-schema").Static<WebParameters[K]>;
   type Scraper = import("../types.ts").WebProvider;
@@ -67,4 +67,32 @@ declare namespace tools {
   function web_extract(args: WebInput<"web_extract">): Promise<string>;
   /** Parse as WebScreenshotResult. The PNG is attached to the model response separately. */
   function web_screenshot(args: WebInput<"web_screenshot">): Promise<string>;
+}
+
+/**
+ * Available with web_fetch. Direct public GET, 5 validated redirects, 30 s and 15 MiB.
+ * Check ok and read the body once. Use tools.web_fetch for rendered Markdown.
+ * @example
+ * const getPhoto = fetch;
+ * const response = await getPhoto("https://example.org/photo.jpg");
+ * if (!response.ok) throw Error(String(response.status));
+ * const path = "photo.jpg";
+ * await fs.writeFile(path, await response.arrayBuffer());
+ * image(await tools.read(path));
+ */
+export declare function fetch(url: string): Promise<CodemodeResponse>;
+export interface CodemodeResponse extends Pick<Response, "ok" | "status" | "statusText" | "url" | "bodyUsed" | "arrayBuffer" | "text" | "json"> {
+  readonly headers: Pick<Headers, "get" | "has" | "entries" | "keys" | "values" | typeof Symbol.iterator>;
+  blob(): Promise<Pick<Blob, "size" | "type" | "arrayBuffer" | "text">>;
+}
+export declare namespace fs {
+  type Content = string | Uint8Array | ArrayBuffer;
+  function writeFile(path: string, content: Content): Promise<import("../camelfs.ts").CamelFsWriteResponse>;
+  function readFile(path: string): Promise<string>;
+}
+export declare namespace tools {
+  function read(args: { path: string; offset?: number; limit?: number; at?: string }): Promise<string>;
+  function write(args: { path: string; content: fs.Content }): Promise<string>;
+  /** For a workspace image, returns a data URL suitable for image(). */
+  function read(path: string): Promise<string>;
 }

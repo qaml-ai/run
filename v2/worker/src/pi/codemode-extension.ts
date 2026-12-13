@@ -7,6 +7,7 @@
  * `quickjs.wasm` (623 KiB) stays exclusively inside the dedicated
  * `camelrun-v2-codemode-sandbox` Worker.
  */
+import { scriptWithBytes, VM_HEAP } from "../../../codemode-sandbox/src/guest.ts";
 import { webInstructions } from "./web/codemode.ts";
 import { DECIDE_DOC } from "../decision-docs.ts";
 import { withAbortSignal, type Context } from "@earendil-works/chord/context";
@@ -52,7 +53,7 @@ import type { Env } from "../types.ts";
 import { CODEMODE_MAX_TIMEOUT_MS } from "./codemode-attachments.ts";
 
 export const DEFAULT_CODEMODE_INTERRUPT_BUDGET = 500_000;
-export const DEFAULT_CODEMODE_MEMORY_LIMIT_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_CODEMODE_MEMORY_LIMIT_BYTES = VM_HEAP;
 /** Default active-execution cap (excluding parked waits): 15 min, matching `CODEMODE_MAX_TIMEOUT_MS`. */
 export const DEFAULT_CODEMODE_MAX_ACTIVE_MS = CODEMODE_MAX_TIMEOUT_MS;
 /** Fallback poll interval while the VM sits idle with outstanding nested calls. */
@@ -157,6 +158,7 @@ export function createCamelRunCodemodeExtension(
     tool.name === CODEMODE_TOOL_NAME
       ? ({
           ...tool,
+          description: tool.description.replace("No Node, file system, network, or timers.", "No Node, raw network or timers. See enabled fetch and file helpers in the system prompt."),
           execute: (args, api, context) =>
             executeParkableCodemode(args as CodemodeToolInput, api, context, {
               sandbox,
@@ -434,7 +436,9 @@ async function executeParkableCodemode(
 
   const instrumentedSandbox = {
     start(code: string, runOptions: CodemodeRunOptions): CodemodeRun {
-      const innerRun = opts.sandbox.start(code, {
+      const names = new Set(runOptions.globals?.map(g => g.name));
+      const script = scriptWithBytes(code, names.has("__get"), names.has("__part"));
+      const innerRun = opts.sandbox.start(script, {
         ...runOptions,
         onCall(call) {
           clearFallbackTimer();
@@ -597,9 +601,11 @@ export function gateCodemodeSection<T extends PromptSection>(
         ? DECIDE_DOC + (callable.has("run_workflow") ? WORKFLOW_ALIAS : "")
         : undefined;
       const extraction = globals.some(g => g.name === "camelrun.extract");
-      const web = webInstructions(callable);
-      if (!extraction && !reference && !web) return rendered;
-      return [rendered, web, extraction && EXTRACT_DOC, reference].filter(Boolean).join("\n\n");
+      const files = callable.has("write") && globals.some(g => g.name === "fs.writeFile");
+      const web = webInstructions(callable, globals.some(g => g.name === "__get"), files);
+      const writes = files && "fs.writeFile(path, content) and tools.write({path, content}) accept string, Uint8Array or ArrayBuffer. Await writes to a writable workspace path. For approval use tools.write with text.";
+      if (!extraction && !reference && !web && !writes) return rendered;
+      return [rendered, writes, web, extraction && EXTRACT_DOC, reference].filter(Boolean).join("\n\n");
     },
   };
 }

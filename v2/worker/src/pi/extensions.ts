@@ -1,3 +1,4 @@
+import { writeRepoCommit } from "./write-repo.ts";
 import { Buffer } from "node:buffer";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -180,29 +181,6 @@ function toJsonValue(value: unknown): JsonValue {
   return JSON.parse(JSON.stringify(value ?? null)) as JsonValue;
 }
 
-export async function writeRepoCommit(
-  opts: {
-    cfs: CamelFsClient;
-    repoId: string;
-    lineage: string;
-    branch: string;
-    agentId: string;
-    onFilesChanged?: (files: string[]) => void;
-    onRepoCommit?: (repoId: string, commit: string) => void | Promise<void>;
-  },
-  write: { message: string; puts?: Array<{ path: string; base64: string; mode?: number }>; deletes?: string[] },
-) {
-  const out = await opts.cfs.write(opts.lineage, {
-    ref: opts.branch,
-    holder: opts.agentId,
-    author: `agent:${opts.agentId}`,
-    ...write,
-  });
-  opts.onFilesChanged?.(out.changed);
-  await opts.onRepoCommit?.(opts.repoId, out.commit);
-  return out;
-}
-
 export function createCamelRunImageStorageExtension(tenantId: string, bucket?: R2Bucket): Extension {
   return defineExtension({
     name: "camelrun-image-storage",
@@ -383,7 +361,9 @@ export function createCamelRunCodingExtension(
       name: "coding",
       description: "Read, write, edit files and run bash commands in the workspace",
     },
-    tools: baseTools,
+    tools: baseTools.map(tool => tool.name === "write" ? {
+      ...tool, description: "Create or overwrite a file and create parent directories. Codemode also accepts Uint8Array or ArrayBuffer content.",
+    } : tool),
     sections: baseCoding.sections as Extension["sections"],
     hooks: baseCoding.hooks,
     wraps,
