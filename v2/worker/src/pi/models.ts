@@ -58,6 +58,7 @@ import {
   DEFAULT_MODEL_ID,
   expandModelAlias,
   getProviderLookupCandidates,
+  inferBareProvider,
   isUnscopedPlatformAzureModel,
   modelRetiredError,
   modelRetirement,
@@ -126,11 +127,8 @@ function lookupPiAiModel(resolved: string): Model<Api> | undefined {
   return PI_AI_CATALOGS[ref.provider]?.[ref.modelId];
 }
 
-// Static rows require a provider-qualified id even when pi-ai accepts a bare model name.
 function lookupStaticModel(resolved: string) {
-  if (resolved.includes("/")) return lookupCatalogModel(resolved);
-  const ref = parsePiModelRef(resolved);
-  return lookupCatalogModel(`${ref.provider}/${ref.modelId}`);
+  return lookupCatalogModel(inferBareProvider(resolved) === "openai" ? `openai/${resolved}` : resolved);
 }
 
 /** Fetched OpenRouter price for `openrouter/<id>` (overrides static catalog when warmed via `ensureOpenRouterPrices`). */

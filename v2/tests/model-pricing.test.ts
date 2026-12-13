@@ -8,6 +8,7 @@ import {
   calculatePiCostUsd,
   getModelContextWindow,
   hasKnownModelPrice,
+  isReasoningModel,
   modelPriceStatus,
   responseCost,
   responseCostUsd,
@@ -75,6 +76,14 @@ test("every catalogued platform model resolves to a known, non-default price", (
     assert.equal(cost, Number((m.cost.input + m.cost.output).toFixed(8)), `${m.id} does not bill at its catalogued rate`);
   }
   assert.ok(openrouterCount >= 373, `expected >= 373 openrouter catalog rows, got ${openrouterCount}`);
+});
+
+test("bare Grok and retired Gemini ids do not inherit provider-qualified static rows", () => {
+  for (const model of ["grok-4.3", "gemini-3.1-flash-lite-preview"]) {
+    assert.equal(modelPriceStatus(model), "unknown", model);
+    assert.equal(getModelContextWindow(model), null, model);
+    assert.equal(isReasoningModel(model), false, model);
+  }
 });
 
 test("OpenAI gpt-6.3-astra prices the whole request by total input including cached tokens", () => {
