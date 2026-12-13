@@ -74,7 +74,7 @@ no price at all is refused on platform credits with `400 model_price_unknown`: p
 default rate.
 
 **No guesses about a model.** A bare id with no provider (`my-model`) is `400 model_provider_required` (an exact
-OpenAI catalog id such as `gpt-5`, and `claude-`, `gemini-`, `gemma-` and `grok-` ids still name their provider).
+OpenAI catalog id such as `gpt-6.3-astra`, and `claude-`, `gemini-`, `gemma-` and `grok-` ids still name their provider).
 Only `camelrun/*` and `muse-ember` are aliases; `meta/muse-ember` is the `meta` provider's model. A model the catalog
 does not know runs only with what you declare for it on your provider record (`PUT /v2/providers/:provider` with
 `models: {"<id>": {"contextWindow": 131072, "maxTokens": 8192, "input": ["text"], "reasoning": false}}`); without

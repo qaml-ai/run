@@ -543,6 +543,8 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.equal(models.isError, false);
   assert.ok((models.json().models as Array<{ id: string }>).some((m) => m.id === "openai/gpt-4o-mini"));
 
+  assert.ok((models.json().models as Array<{ id: string }>).some((m) => m.id === "openai/gpt-6.3-astra"));
+
   // list_models: a compact first page with the total and the default model, small enough for any agent's tool output
   // (dogfood-1: the unpaged list was 88,742 characters, over Claude Code's limit).
   const firstPage = await callTenantTool("list_models", { available: false });
