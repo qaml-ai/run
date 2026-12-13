@@ -100,10 +100,10 @@ export class ContextConnection {
         await this.queueRevocation(grant);
         throw apiError("invalid_request", "Context.dev authorization cancelled");
       }
-      const displaced = this.kv.get<Grant>(tokenKey);
+      // Same-scope approvals share a connection. Revoking the old grant would revoke the new one too.
+      // https://docs.context.dev/oauth-apps/reference
       this.kv.delete(reconnectKey);
       this.kv.put(tokenKey, grant);
-      if (displaced) await this.queueRevocation(displaced);
     } finally {
       if (this.kv.get<Pending>(pendingKey)?.hash === hash) this.kv.delete(pendingKey);
     }

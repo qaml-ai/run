@@ -216,21 +216,19 @@ test("only definitive OAuth refresh rejection requires reconnect", async () => {
   }
 });
 
-test("reconnect queues the displaced grant and retries failed revocation without losing the replacement", async () => {
-  const { conn, start, fail, calls } = fixture();
+test("reconnect replaces the local grant and only disconnect revokes the shared connection", async () => {
+  const { conn, start, calls } = fixture();
   await conn.finish((await start()).get("state")!, "code", "browser");
-  fail(async () => calls.at(-1)!.endpoint.endsWith("/revoke")
-    ? new Response(null, { status: 503 })
-    : Response.json({ access_token: "new", refresh_token: "new-refresh", expires_in: 3600 }));
   await conn.finish((await start()).get("state")!, "code", "browser");
-  assert.equal(calls.at(-1)!.form.get("token"), "refresh1");
-  assert.equal(await conn.access(), "new");
-  fail(async () => new Response());
+  assert.equal(await conn.access(), "access2");
+  assert.equal(calls.length, 2);
   assert.equal((await conn.disconnect()).revoked, true);
-  assert.deepEqual(calls.slice(-2).map(call => call.form.get("token")).sort(), ["new-refresh", "refresh1"]);
+  assert.equal(calls.length, 3);
+  assert.ok(calls[2]!.endpoint.endsWith("/revoke"));
+  assert.equal(calls[2]!.form.get("token"), "refresh2");
 });
 
-test("a stale invalid_grant cannot invalidate a newer connection", async t => {
+test("a stale invalid_grant cannot invalidate a newer connection", async () => {
   const { conn, start, fail } = fixture();
   await conn.finish((await start()).get("state")!, "code", "browser");
   const response = Promise.withResolvers<Response>();
@@ -239,11 +237,8 @@ test("a stale invalid_grant cannot invalidate a newer connection", async t => {
   const refresh = conn.access("access1");
   await entered.promise;
   fail(async () => Response.json({ access_token: "new", refresh_token: "new-refresh", expires_in: 3600 }));
-  const reconnect = conn.finish((await start()).get("state")!, "code", "browser");
-  // Revocation joins the outstanding refresh to pick up any rotated token.
-  await t.waitFor(async () => assert.equal(await conn.access(), "new"));
+  await conn.finish((await start()).get("state")!, "code", "browser");
   response.resolve(Response.json({ error: "invalid_grant" }, { status: 400 }));
   await assert.rejects(refresh);
-  await reconnect;
   assert.equal(await conn.access(), "new");
 });
