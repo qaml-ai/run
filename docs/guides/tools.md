@@ -221,7 +221,10 @@ a pending input on the run, and the call resumes when it is answered. Plain MCP 
 | `images` | `render_image` (an SVG rendered to a PNG in the workspace, shown to the model) |
 | `browser` | the `browser_*` tools: interactive sessions and one-shot `browser_markdown`, `browser_screenshot`, `browser_snapshot`, `browser_extract`. See [Browser sessions](browser.md) |
 | `web_fetch` | `web_fetch` (`{ url, maxChars? }`: one HTTP(S) URL, up to 5 redirects, 30 seconds) |
-| `web_search` | `web_search` (`{ query, limit? }`; the provider is set by `search`, see the API reference) |
+| `web_search` | `web_search` (`{ query, limit? }`, see [Web providers](#web-providers)) |
+| `web_extract` | `{ url, schema, prompt? }` for structured page data |
+| `web_screenshot` | `{ url, fullPage?, includeImages?, path? }` for a PNG and optional image links |
+| `web_satellite` | `{ address?, lat?, lon?, sizeMeters?, widthPx? }` for a free US aerial PNG |
 | `codemode` | `codemode` (a script that calls the other tools, see [Tools from code](#tools-from-code-codemode)) |
 | `delegate` | `delegate`, `spawn_agent`, `send_message`, `wait_agent` (child agents; a child never gets `delegate`) |
 | `workflows` | `run_workflow` |
@@ -373,12 +376,53 @@ hosts, checks up to 5 redirects on direct requests, has 30 seconds, and returns 
 16,000), reading at most 2 MiB. The agent's `network` policy limits `web_fetch`, `web_search` and MCP redirects,
 but not webhook tools or an MCP server's configured URL.
 
-With a scraper configured, `web_fetch` sends the requested URL to Context.dev first, then Firecrawl if
-configured and needed, then fetches directly. Scrapers return Markdown. The Context.dev API key takes
-priority over OAuth. Delete the key to resume OAuth. OAuth refreshes before expiry and once on a 401.
-Scoped agents use only keys in their scope. An agent with a network policy or fetch domain lists always
-fetches directly so camelRun can check every redirect. Scrapers handle their own redirects.
-Each provider bills your account directly, including any chargeable partial results before fallback.
+## Web providers
+
+Connecting Context.dev or Firecrawl enables search, fetch, extraction and screenshots for native agents,
+including existing agents. An explicit `search.provider` keeps its existing provider and fallback list.
+Otherwise search tries Context.dev, Firecrawl, then the deployment's normal search plan. Page reads try
+the same two providers for Markdown, then a direct GET. Without scraper credentials, explicitly enabled
+`web_search` and `web_fetch` still work. The free `web_satellite` needs no key. A keyless agent with
+empty built-ins and history disabled stays tool-less unless granted satellite access. An agent that
+gains search solely through an Exa, Brave or Parallel credential uses that credential by default.
+
+In **Models → Web tools**, or with `PATCH /v2/settings`, choose the scraper order. For example,
+`{"webProviders":{"order":["firecrawl","context"]}}` puts Firecrawl first. A one-element list
+uses only that scraper. An agent's **Settings → Tools** or `PUT /v2/agents/:key` accepts the same field.
+The agent order replaces the account order. Send `webProviders: null` to clear a setting.
+`webProviders: { enabled: false }` at either level disables all five tools. An agent cannot undo an
+account disable. The `builtinTools` allowlist still applies. Swarm children and compatibility sessions
+get only their explicitly granted tools.
+
+The run's key scope applies to every credential lookup. Only an unscoped run can use the account's
+Context.dev OAuth connection. An explicit key takes priority over OAuth. Removing the key restores OAuth.
+A rejected OAuth token can refresh once on HTTP 401.
+
+**Fallback and charges.** A missing credential, a connection refused before sending, or a definite
+HTTP rejection (including 401, 402, 403, 429 and server errors without charge evidence) permits another
+paid attempt. A timeout, HTTP 408 or 504, a job or charge receipt, or any 2xx response stops paid fallback,
+even for empty or invalid results. Only `web_fetch` can still try the free direct path. A later tool call
+is a new request. Provider credits appear in `usage.credits` when reported. camelRun charges $0 for BYOK.
+
+Results include `provider`, `sources`, `truncated`, `usage` and one of `items`, `pages`, `urls` or `data`.
+Search retains `results` and fetch retains `url`, `status`, `contentType` and `body`.
+Search sends supported domain filters upstream and checks returned links locally. Network policy and
+`webTools.fetch` domain restrictions force direct page reads with checks at every redirect. Extraction
+and screenshots refuse restricted requests because a remote browser controls its own redirects.
+Extraction requires one URL and a JSON Schema object. Unrestricted multi-site answers are disabled.
+Screenshots return an inline PNG. `includeImages` adds page image URLs. A PNG `path` must be writable.
+
+### US aerial imagery
+
+Call `web_satellite({address: "1600 Pennsylvania Ave NW, Washington, DC"})` or supply `lat` and `lon`.
+An address goes to `geocoding.geo.census.gov`. Coordinates go to `imagery.nationalmap.gov` for a coverage
+check and a square [NAIPPlus image](https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer).
+Both hosts must pass network and fetch domain rules when used. The default view spans 500 metres at
+1024 pixels. Set `sizeMeters` and `widthPx` (1–4000) to change it. Coverage is limited to the contiguous
+US. Missing coverage at the centre returns an error.
+
+USGS, USDA, The National Map: Orthoimagery.
+This product uses the Census Bureau Data API but is not endorsed or certified by the Census Bureau.
 
 ## Network policy: `network`
 

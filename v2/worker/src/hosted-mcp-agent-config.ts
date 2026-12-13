@@ -66,7 +66,7 @@ export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhig
 
 export const BUILTIN_SUITES = [
   "files", "images", "browser", "bash", "codemode", "delegate", "swarm", "workflows",
-  "web_search", "web_fetch", "human", "skills", "tool_search", "history",
+  "web_search", "web_fetch", "web_extract", "web_screenshot", "web_satellite", "human", "skills", "tool_search", "history",
 ] as const satisfies readonly BuiltinSuite[];
 
 const utf8 = new TextEncoder();
@@ -79,7 +79,7 @@ const ifNoneMatchField = z.string().optional().describe('Set "*" for create-only
  * validation is enforced strictly in `sanitizeMcpConfigInput` and shared core normalizers.
  */
 export const sharedAgentConfigFields = {
-  model: z.string().min(1).optional().describe("Model ID. Omit for account default ($1 starter credit covers azure/gpt-6-luna; others need balance or BYOK)."),
+  model: z.string().min(1).optional().describe("Model ID. Omit for account default."),
   thinkingLevel: z.enum(THINKING_LEVELS).optional(),
   instructions: z.string().optional(),
   language: z.string().nullable().optional().describe("BCP 47 tag or null"),
@@ -97,6 +97,7 @@ export const sharedAgentConfigFields = {
   history: z.unknown().optional().describe("History tools"),
   browser: browserConfigSchema.optional(),
   search: z.unknown().optional().describe("Web search"),
+  webProviders: z.unknown().optional().describe("enabled, order (context/firecrawl)"),
   webTools: z.unknown().optional().describe("Web domain policy"),
   workspace: z.unknown().optional().describe("Workspace access"),
   sandbox: codingAgentFieldsSchema.sandbox,
@@ -110,7 +111,7 @@ export const sharedAgentConfigFields = {
   credentials: z.unknown().optional().describe("Native credentials (API key only)"),
   spendLimitUsd: z.number().min(0).optional(),
   idleTtlSeconds: z.number().min(0).optional()
-    .describe("Accepted for compatibility; has no effect. Idle agents are never expired"),
+    .describe("Ignored. Idle agents never expire."),
   repoId: z.string().nullable().optional(),
   branch: z.string().min(1).optional(),
   keyScope: z.string().nullable().optional().describe("BYOK key scope"),

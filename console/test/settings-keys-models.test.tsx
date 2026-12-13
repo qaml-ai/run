@@ -275,8 +275,8 @@ describe("provider keys", () => {
     fireEvent.click(dialog.getByRole("button", { name: "Provider" }));
 
     const options = (await screen.findAllByRole("option")).map(option => option.textContent);
-    expect(options).toContain("Context.dev · web_fetch");
-    expect(options).toContain("Firecrawl · web_fetch");
+    expect(options).toContain("Context.dev · Web tools");
+    expect(options).toContain("Firecrawl · Web tools");
     expect(options).toContain("OpenAI · API key");
     expect(options).toContain("ChatGPT plan · access token");
     expect(options.some(option => option?.includes("Responses"))).toBe(false);

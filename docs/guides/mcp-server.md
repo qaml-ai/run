@@ -120,7 +120,7 @@ Existing Hosted MCP tools also accept optional parity parameters: `delete_agent`
 The v2 Hosted Tenant MCP server (`/mcp`, `/v2/mcp`) provides two resource-grouped tools for tenant API keys (`disallowOAuth: true`; omitted from OAuth `tools/list` and refused with `403` over OAuth to match REST, never returning raw secrets or invite links):
 
 - **`account_read`** (`readOnlyHint: true`, bounded to 40 KB valid JSON with pagination/metadata fields first and cursor paging via `limit`/`cursor`):
-  - `get_settings` (scope `tenant:read`): account default model, availability, agent model breakdown, and onboarding `setup` state (`GET /v2/settings`).
+  - `get_settings` (scope `tenant:read`): account default model, availability, agent model breakdown, `webProviders`, and onboarding `setup` state (`GET /v2/settings`).
   - `get_usage` (scope `billing:read`, optional `days` 1–365, `by: "agent"`, `agent`, `limit`, `cursor`): daily usage rows or per-agent spend breakdown (`GET /v2/usage`).
   - `get_auto_top_up` (scope `billing:read`): auto top-up configuration and masked card summary (`GET /v2/billing/auto-top-up`).
   - `list_providers` (scope `*`, optional `keyScope`, paged): configured provider metadata (`provider`, `baseUrl`, `apiStyle`, `modelAliases`, declared `models`, `updatedAt`); never returns keys or header values (`GET /v2/providers`, `GET /v2/key-scopes/:scope/providers`).
@@ -130,7 +130,9 @@ The v2 Hosted Tenant MCP server (`/mcp`, `/v2/mcp`) provides two resource-groupe
   - `list_tokens` (scope `tokens:read`, `tokens:write`, or `admin`, paged): API key metadata (`id`, `name`, `prefix`, `scopes`, `createdBy`, `current`); never returns token secrets and hides internal console sign-in keys (`GET /v2/tokens`).
   - `v1_migration` (scope `*`): pending v1 migration notice if not dismissed (`GET /v2/me/v1-migration`).
 - **`account_settings_write`** (`readOnlyHint: false`, `destructiveHint: false`, scope `*`):
-  - `update_settings`: requires `confirm: true`; updates `defaultModel` and/or `setup` (`PATCH /v2/settings`).
+  - `update_settings`: requires `confirm: true`; updates `defaultModel`, `setup` or `webProviders` (`PATCH /v2/settings`).
+    For example, send `{"action":"update_settings","confirm":true,"webProviders":{"order":["firecrawl","context"]}}`.
+    Use `{"enabled":false}` for `webProviders` to disable all web tools, or `null` to reset.
   - `dismiss_v1_migration`: dismisses the v1 migration notice (`POST /v2/me/v1-migration/dismiss`).
 
 **Admin-key-only mutations & secret reads**: minting or revoking API keys or repo tokens, writing/deleting provider keys or stored credentials, reading/rotating `webhooks/notify-secret`, billing checkout / monthly cap / auto-top-up card & charge mutations, and mutating team invites or member roles require an admin API key + `confirm: true` via the `admin_*` tools below (OAuth sessions are rejected).
@@ -140,8 +142,10 @@ The v2 Hosted Tenant MCP server (`/mcp`, `/v2/mcp`) provides two resource-groupe
 Connect to the tenant Hosted MCP server at `/mcp` or `/v2/mcp` with an API key (`cr_live_...`) or a tenant-scoped OAuth 2.1 grant:
 
 - **Account (`whoami`)**: returns the same tenant projection as `GET /v2/me` (including `anthropicIdentity` IDs and, when Teams is enabled on a console/OAuth session, `accountId`, `team`, and `teamCount`) plus `defaultModel`, `url`, `agentCount`, and `next_step`.
-- **Definitions (`upsert_definition`)**: supports full `PUT /v2/definitions/:slug` configuration fields (`thinkingLevel`, `toolIdentity`, `builtinTools`, `network`, `webTools`, `approvalRequired`, `memoryStores`, `historyStores`, `browser`, `search`, `workspace`, `sandbox`, `delegateRoster`, `delegate`, `workflowRoster`, `verify`, `dreaming.instructions`/`budgetUsd`, `tools[].client`), create-only `ifNoneMatch: "*"` (`412 definition_exists`), and `secretsFrom` to carry matching redacted secrets across slugs.
+- **Definitions (`upsert_definition`)**: supports full `PUT /v2/definitions/:slug` configuration fields (`thinkingLevel`, `toolIdentity`, `builtinTools`, `network`, `webTools`, `webProviders`, `approvalRequired`, `memoryStores`, `historyStores`, `browser`, `search`, `workspace`, `sandbox`, `delegateRoster`, `delegate`, `workflowRoster`, `verify`, `dreaming.instructions`/`budgetUsd`, `tools[].client`), create-only `ifNoneMatch: "*"` (`412 definition_exists`), and `secretsFrom` to carry matching redacted secrets across slugs.
 - **Agents (`create_agent`, `upsert_agent`, `start_agent`, `configure_agent`, `get_agent`)**:
+  - Set `webProviders` on create, upsert, start or configure. Read it with `get_agent`. The agent order overrides
+    the account order. Account and agent disables both apply. See [Web providers](tools.md#web-providers).
   - `create_agent` accepts the same `browser` setting as `upsert_agent`, `start_agent` and `configure_agent`, for example `{"provider":"browser-use","timeoutMinutes":45}`. See [browser providers](browser.md).
   - `upsert_agent` and `start_agent` accept the full configuration field set of `PUT /v2/agents/:key`, `definition` inheritance, `ifNoneMatch: "*"` (`412 agent_exists`), and `githubRepos[].credential` without exposing `agentToken`.
   - `configure_agent` patches any configuration field (including `githubRepos`, `sandbox`, `network`, stores, and `verify`) or performs idle compare-and-swap updates via `expectedModel` / `expectedSpendLimitUsd`, returning the same redacted view as `GET /v2/agents/:idOrKey` (`get_agent`).

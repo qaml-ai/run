@@ -143,6 +143,7 @@ export interface SwarmWorkerConfig {
   browser?: AgentConfig["browser"] | null;
   search?: AgentConfig["search"] | null;
   network?: AgentConfig["network"] | null;
+  webProviders?: AgentConfig["webProviders"] | null;
   webTools?: AgentConfig["webTools"] | null;
   workspace?: AgentConfig["workspace"] | null;
   sandbox?: AgentUpsertInput["sandbox"];

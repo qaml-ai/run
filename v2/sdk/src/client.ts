@@ -189,7 +189,7 @@ export class CamelRun {
 
   readonly settings = {
     get: (): Promise<AccountSettings> => this.requestJson("GET", "/v2/settings"),
-    update: (patch: { defaultModel?: string | null; setup?: "skipped" | "done" | null }): Promise<AccountSettings> => this.requestJson("PATCH", "/v2/settings", patch),
+    update: (patch: { webProviders?: AccountSettings["webProviders"]; defaultModel?: string | null; setup?: "skipped" | "done" | null }): Promise<AccountSettings> => this.requestJson("PATCH", "/v2/settings", patch),
   };
 
   readonly models = {

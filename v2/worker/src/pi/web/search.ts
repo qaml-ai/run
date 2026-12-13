@@ -10,24 +10,21 @@
  * - `exa`, `brave`, `parallel`: the providers' own APIs, on the platform's key (`EXA_API_KEY`, `BRAVE_SEARCH_API_KEY`,
  *   `PARALLEL_API_KEY`) or on a tenant's own key (BYOK, see `SearchCredentialResolver`).
  *
- * Which provider: the agent's `search.provider`, else `WEB_SEARCH_DEFAULT_PROVIDER`, else `cloudflare-ceramic`. A search
- * goes to that provider only. `search.fallback` lists providers to try, in order, after it fails; there is no implicit
- * chain. The outcome names the provider that answered and, after a fallback, what failed first (`fallbackFrom`). With
- * no fallback left the tool fails with a `WebSearchError` naming the provider and its scrubbed error
- * (`search_provider_failed`, `search_provider_not_configured`, `search_not_configured`...), never with empty results.
- *
+ * Scoped web providers run before this legacy plan unless the agent pins search.provider.
+ * Only definite rejections can advance a paid fallback.
  * Each answered search is billed at its provider's price (docs/pricing.md) unless it ran on the tenant's own key.
  *
  * The platform hosts are fixed. The `WEB_SEARCH_*_URL` overrides exist for tests: they are honoured only for
  * `http://127.0.0.1:<port>` outside production (neither `CAMELFS_BACKEND=cloudflare` nor `STRIPE_MODE=live`), as
  * `COMPAT_ANTHROPIC_API_ORIGIN` is. Redirects are refused, so a key never leaves for another host.
  */
-import { cloudflareWebSearch, CLOUDFLARE_SEARCH_PROVIDER, type CloudflareSearchProviderId } from "../bindings/ai-search.ts";
-import { assertSafeBrowserUrl } from "../browser.ts";
-import { readResponseBytesBounded } from "../lib/egress.ts";
-import { FetchError, fetchChecked } from "../lib/reliable.ts";
-import { fetchWithoutRedirects, type Fetcher } from "../lib/no-redirect.ts";
-import { ApiError } from "../types.ts";
+import { cloudflareWebSearch, CLOUDFLARE_SEARCH_PROVIDER, type CloudflareSearchProviderId } from "../../bindings/ai-search.ts";
+import { assertSafeBrowserUrl } from "../../browser.ts";
+import { readResponseBytesBounded } from "../../lib/egress.ts";
+import { FetchError, fetchChecked } from "../../lib/reliable.ts";
+import { fetchWithoutRedirects, type Fetcher } from "../../lib/no-redirect.ts";
+import { requestWeb, refusedBeforeSend, rejectedStatus, type WebOptions } from "./registry.ts";
+import { ApiError, type WebProvider } from "../../types.ts";
 
 export const DIRECT_SEARCH_PROVIDERS = ["exa", "brave", "parallel"] as const;
 export type DirectSearchProviderId = (typeof DIRECT_SEARCH_PROVIDERS)[number];
@@ -101,7 +98,9 @@ export interface SearchFailure {
 
 export interface SearchOutcome {
   query: string;
-  provider: SearchProviderId;
+  provider: SearchProviderId | WebProvider;
+  usage?: { credits?: number };
+  truncated?: boolean;
   /** `platform`: billed at `priceUsd`; `tenant`: the tenant's own key answered, `priceUsd` is 0. */
   billing: "platform" | "tenant";
   priceUsd: number;
@@ -431,8 +430,10 @@ function errorText(body: string): string {
 
 class Attempt extends Error {
   readonly code: string;
-  constructor(code: string, message: string) {
+  readonly ambiguous: boolean;
+  constructor(code: string, message: string, ambiguous = false) {
     super(message);
+    this.ambiguous = ambiguous;
     this.code = code;
   }
 }
@@ -440,7 +441,7 @@ class Attempt extends Error {
 const utf8Decoder = new TextDecoder();
 
 function nonJsonAttempt(id: SearchProviderId): Attempt {
-  return new Attempt("search_provider_failed", `${id} answered with something other than JSON (or more than ${SEARCH_LIMITS.maxBytes} bytes)`);
+  return new Attempt("search_provider_failed", `${id} answered with something other than JSON (or more than ${SEARCH_LIMITS.maxBytes} bytes)`, true);
 }
 
 async function readJson(res: Response, id: SearchProviderId, signal: AbortSignal | undefined): Promise<unknown> {
@@ -458,7 +459,7 @@ const ERROR_BODY_MS = 2_000;
 
 function statusAttempt(status: number, body: string, id: SearchProviderId, query: string, secrets: string[]): Attempt {
   const detail = scrubProviderMessage(errorText(body), query, secrets);
-  return new Attempt("search_provider_failed", `${id} answered HTTP ${status}${detail ? ` (${detail})` : ""}`);
+  return new Attempt("search_provider_failed", `${id} answered HTTP ${status}${detail ? ` (${detail})` : ""}`, !rejectedStatus(status, body));
 }
 
 /** A failed binding answer: its reason from at most ERROR_BODY_BYTES, read for at most ERROR_BODY_MS. */
@@ -475,7 +476,7 @@ async function failedStatus(res: Response, id: SearchProviderId, query: string, 
 /** Resolves with `p`, or fails at `timeoutMs` or on the caller's abort (for the binding, which takes no signal). */
 function bounded<T>(p: Promise<T>, id: SearchProviderId, timeoutMs: number, signal: AbortSignal | undefined): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Attempt("search_provider_failed", `${id} did not answer within ${timeoutMs} ms`)), timeoutMs);
+    const timer = setTimeout(() => reject(new Attempt("search_provider_failed", `${id} did not answer within ${timeoutMs} ms`, true)), timeoutMs);
     const onAbort = () => reject(signal?.reason ?? new Error("aborted"));
     signal?.addEventListener("abort", onAbort, { once: true });
     p.then(resolve, reject).finally(() => {
@@ -508,11 +509,12 @@ async function attemptCloudflare(
     const message = err instanceof Error ? err.message : String(err);
     // A stand-in (the self-host AiShim) or the guard names its error code first: keep it.
     const coded = /^(search_[a-z_]{1,60}): ([\s\S]*)$/.exec(message);
-    if (coded) throw new Attempt(coded[1]!, scrubProviderMessage(coded[2]!, query));
-    throw new Attempt("search_provider_failed", `${id} failed (${scrubProviderMessage(message, query)})`);
+    if (coded) throw new Attempt(coded[1]!, scrubProviderMessage(coded[2]!, query), coded[1] !== "search_not_configured");
+    throw new Attempt("search_provider_failed", `${id} failed (${scrubProviderMessage(message, query)})`, !refusedBeforeSend(err));
   }
   if (!res.ok) throw await failedStatus(res, id, query, []);
   const body = (await readJson(res, id, signal)) as { metadata?: { answeredBy?: unknown } } | null;
+  if (!body || typeof body !== "object" || !("items" in body) || !Array.isArray(body.items)) throw nonJsonAttempt(id);
   const answeredBy = typeof body?.metadata?.answeredBy === "string" ? body.metadata.answeredBy.slice(0, 80) : undefined;
   return { hits: parseResults(id, body), billing: "platform", ...(answeredBy ? { answeredBy } : {}) };
 }
@@ -564,7 +566,7 @@ async function attemptDirect(
     if (err.kind === "too_large") {
       throw nonJsonAttempt(id);
     }
-    throw new Attempt("search_provider_failed", err.kind === "timeout" ? `${id} did not answer within ${timeoutMs} ms` : `${id} could not be reached`);
+    throw new Attempt("search_provider_failed", err.kind === "timeout" ? `${id} did not answer within ${timeoutMs} ms` : `${id} could not be reached`, !refusedBeforeSend(err));
   }
   let body: unknown;
   try {
@@ -572,7 +574,9 @@ async function attemptDirect(
   } catch {
     throw nonJsonAttempt(id);
   }
-  return { hits: parseResults(id, body), billing: cred.source };
+  const hits = parseResults(id, body);
+  if (!hits.length && !(body && typeof body === "object" && (id === "brave" ? "web" in body : "results" in body))) throw nonJsonAttempt(id);
+  return { hits, billing: cred.source };
 }
 
 /**
@@ -589,7 +593,7 @@ function locationApplied(id: SearchProviderId, loc: SearchRestrict["location"]):
 }
 
 /**
- * Runs one search on `plan.provider`, then on each of `plan.fallback` in order while they fail. Throws `WebSearchError`
+ * Tries scoped web providers, then the legacy search plan after definite refusals. Throws `WebSearchError`
  * when the query is empty or no listed provider answered; rethrows an abort.
  */
 export async function webSearch(
@@ -602,6 +606,7 @@ export async function webSearch(
     fetcher?: Fetcher;
     signal?: AbortSignal;
     timeoutMs?: number;
+    web?: WebOptions;
     /** Domain lists and location (`AgentConfig.webTools.search`). */
     restrict?: SearchRestrict;
   } = {},
@@ -610,6 +615,28 @@ export async function webSearch(
   if (!query) throw new WebSearchError("invalid_request", "web_search needs a non-empty query");
   const n = Math.trunc(Number(args.limit ?? SEARCH_LIMITS.defaultCount));
   const count = Math.min(SEARCH_LIMITS.maxCount, Math.max(1, Number.isFinite(n) && n > 0 ? n : SEARCH_LIMITS.defaultCount));
+  const keep = (hit: SearchHit) => {
+    try {
+      assertSafeBrowserUrl(hit.url);
+      return opts.restrict?.keep?.(hit.url) ?? true;
+    } catch { return false; }
+  };
+  if (opts.web) {
+    const answer = await requestWeb({ kind: "search", query, count, include: opts.restrict?.include, exclude: opts.restrict?.exclude },
+      { ...opts.web, fetcher: opts.fetcher ?? opts.web.fetcher, signal: opts.signal ?? opts.web.signal, timeoutMs: opts.timeoutMs ?? opts.web.timeoutMs });
+    if (answer) {
+      const { provider, result, usage } = answer;
+      const rows = provider === "context" ? result.results : result.data?.web;
+      // Both return title, url and description, like Cloudflare.
+      const hits = parseResults("cloudflare-ceramic", { items: rows });
+      if (!hits.length) throw new WebSearchError("search_provider_failed", provider + " returned no usable results. Paid fallback stopped.");
+      const filtered = hits.filter(keep);
+      const location = opts.restrict?.location;
+      return { query, provider, billing: "tenant", priceUsd: 0, usage, truncated: filtered.length > count,
+        results: filtered.slice(0, count),
+        ...(location ? { userLocation: { applied: [], notApplied: Object.keys(location) } } : {}) };
+    }
+  }
   // Every direct call goes through fetchChecked (attemptDirect); this is only its transport.
   const fetcher: Fetcher = opts.fetcher ?? globalThis.fetch.bind(globalThis);
   const resolveCredential = opts.credentials ?? platformSearchCredentials(env);
@@ -632,13 +659,14 @@ export async function webSearch(
       const got = isDirectSearchProvider(id)
         ? await attemptDirect(env, id, query, ask, credentials, fetcher, opts.signal, timeoutMs, restrict)
         : await attemptCloudflare(env, id, query, ask, opts.signal, timeoutMs);
-      const kept = restrict?.keep ? got.hits.filter((h) => restrict.keep!(h.url)) : got.hits;
+      const kept = got.hits.filter(keep);
       const location = locationApplied(id, restrict?.location);
       return {
         query,
         provider: id,
         billing: got.billing,
         priceUsd: got.billing === "tenant" ? 0 : SEARCH_PRICE_USD[id],
+        truncated: kept.length > count,
         results: withinBudget(kept.slice(0, count)),
         ...(location ? { userLocation: location } : {}),
         ...(failures.length ? { fallbackFrom: failures } : {}),
@@ -653,6 +681,7 @@ export async function webSearch(
       }
       if (!(err instanceof Attempt)) throw err;
       failures.push({ provider: id, code: err.code, message: err.message });
+      if (err.ambiguous) break;
     }
   }
   if (fundingError) throw fundingError;

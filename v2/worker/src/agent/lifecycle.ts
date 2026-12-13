@@ -26,7 +26,7 @@ import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 import { readDefaultMemoryStoreId } from "./workspace.ts";
 
-export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "workflowRoster" | "instanceType" | "vmIdleTimeoutS" | "vmPrewarm" | "parentAgentId" | "egressSecrets" | "credentials" | "githubRepos" | "history" | "memoryStores" | "historyStores" | "verify">> & {
+export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "webProviders" | "workspace" | "sandbox" | "delegateRoster" | "delegate" | "workflowRoster" | "instanceType" | "vmIdleTimeoutS" | "vmPrewarm" | "parentAgentId" | "egressSecrets" | "credentials" | "githubRepos" | "history" | "memoryStores" | "historyStores" | "verify">> & {
   /** The runs' default verify step (normalized by the Worker, lib/run-verify.ts); `null` clears it. */
   verify?: AgentConfig["verify"] | null;
   /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
@@ -65,6 +65,7 @@ export type InitAgentIncoming = Partial<Omit<AgentConfig, "compactOnIdle" | "too
   builtinTools?: string[] | null;
   network?: AgentConfig["network"] | null;
   /** `null` clears the per-tool web options. */
+  webProviders?: AgentConfig["webProviders"] | null;
   webTools?: AgentConfig["webTools"] | null;
   browser?: AgentConfig["browser"] | null;
   search?: AgentConfig["search"] | null;
@@ -195,6 +196,8 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     ...((incoming.network !== undefined ? incoming.network : existing?.network)
       ? { network: (incoming.network !== undefined ? incoming.network : existing?.network)! }
       : {}),
+    ...((incoming.webProviders !== undefined ? incoming.webProviders : existing?.webProviders)
+      ? { webProviders: incoming.webProviders ?? existing?.webProviders } : {}),
     ...((incoming.webTools !== undefined ? incoming.webTools : existing?.webTools)
       ? { webTools: (incoming.webTools !== undefined ? incoming.webTools : existing?.webTools)! }
       : {}),
@@ -673,6 +676,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
     approvalRequired: cfg.approvalRequired ?? [],
     ...(cfg.builtinTools ? { builtinTools: cfg.builtinTools } : {}),
     ...(cfg.network ? { network: cfg.network } : {}),
+    ...(cfg.webProviders ? { webProviders: cfg.webProviders } : {}),
     ...(cfg.webTools ? { webTools: cfg.webTools } : {}),
     // Bound credentials: names, placeholders and record ids only (never a secret). For the Worker and operators: every
     // API read strips them (lib/redact.ts).

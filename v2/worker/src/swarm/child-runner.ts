@@ -38,6 +38,7 @@ import { childEgressSecrets } from "../credentials/native.ts";
 import {
   emptyUsage,
   extractApiError,
+  normalizeWebProviders,
   type AgentConfig,
   type BuiltinSuite,
   type Env,
@@ -70,6 +71,7 @@ export type SwarmProjectedParentConfig = Pick<
   | "network"
   | "workspace"
   | "webTools"
+  | "webProviders"
   | "browser"
   | "search"
   | "language"
@@ -93,6 +95,7 @@ export function projectParentConfig(cfg: AgentConfig | SwarmProjectedParentConfi
     keyScope: cfg.keyScope,
     ...(cfg.network !== undefined ? { network: cfg.network } : {}),
     ...(cfg.workspace !== undefined ? { workspace: cfg.workspace } : {}),
+    ...(cfg.webProviders !== undefined ? { webProviders: cfg.webProviders } : {}),
     ...(cfg.webTools !== undefined ? { webTools: cfg.webTools } : {}),
     ...(cfg.browser !== undefined ? { browser: cfg.browser } : {}),
     ...(cfg.search !== undefined ? { search: cfg.search } : {}),
@@ -731,6 +734,7 @@ async function resolveOrCreateWorkerAgent(
     mcpServers: overrides.mcpServers ?? defCfg?.mcpServers ?? [],
     network: mergedNetwork,
     webTools: mergedWebTools,
+    webProviders: parentCfg?.webProviders?.enabled === false ? parentCfg.webProviders : normalizeWebProviders(overrides.webProviders ?? defCfg?.webProviders ?? parentCfg?.webProviders ?? null),
     workspace: mergedWorkspace,
     ...((overrides.browser ?? defCfg?.browser ?? parentCfg?.browser)
       ? { browser: (overrides.browser ?? defCfg?.browser ?? parentCfg?.browser)! }

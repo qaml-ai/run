@@ -17,7 +17,7 @@ import {
   SEARCH_PRICE_USD,
   webSearch,
   WebSearchError,
-} from "../worker/src/pi/web-search.ts";
+} from "../worker/src/pi/web/search.ts";
 import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-web-search";
@@ -195,13 +195,13 @@ describe("web_search providers (stubbed)", () => {
   });
 
   it("falls back only to listed providers, in order, and reports what failed first", async () => {
-    const both = stubFetch({ exa: () => json({ error: "unauthorized" }, 401), brave: () => new Response("<html>oops</html>"), parallel: () => json(PARALLEL_ANSWER) });
+    const both = stubFetch({ exa: () => json({ error: "unauthorized" }, 401), brave: () => new Response(null, { status: 402 }), parallel: () => json(PARALLEL_ANSWER) });
     const out = await webSearch(allKeys, { query: "q" }, { provider: "exa", fallback: ["brave", "parallel"] }, { fetcher: both.fetcher });
     assert.equal(out.provider, "parallel");
     assert.equal(out.priceUsd, 0.001);
     assert.deepEqual(out.fallbackFrom, [
       { provider: "exa", code: "search_provider_failed", message: "exa answered HTTP 401 (unauthorized)" },
-      { provider: "brave", code: "search_provider_failed", message: "brave answered with something other than JSON (or more than 2097152 bytes)" },
+      { provider: "brave", code: "search_provider_failed", message: "brave answered HTTP 402" },
     ]);
     // Cloudflare fails, and the listed Brave answers.
     const ai = fakeAi(() => new Response("{}", { status: 503 }));

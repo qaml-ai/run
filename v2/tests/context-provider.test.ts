@@ -94,7 +94,7 @@ test("web_fetch uses Context.dev, Firecrawl then direct, enforcing URL guards an
   const fetcher = async (input: RequestInfo | URL) => {
     const host = new URL(String(input)).hostname;
     requests.push(host);
-    if (host === "api.context.dev") return Response.json({ metadata: { statusCode: 403 }, markdown: { data: "blocked" } });
+    if (host === "api.context.dev") return new Response(null, { status: 403 });
     if (host === "api.firecrawl.dev") return requests.length === 2 ? Response.json({ success: true, data: { markdown: "render" } }) : new Response(null, { status: 429 });
     return new Response("direct");
   };
@@ -159,6 +159,8 @@ test("the public callback connects only the initiating TenantDO and never overri
   const tenant = ns.get(ns.idFromName(tenantId)) as any;
   assert.equal((await tenant.scrapeCredential("context", null)).oauth, true);
   assert.equal(await tenant.scrapeCredential("context", "isolated"), null);
+  assert.equal((await tenant.webProviderState(null)).context, true);
+  assert.equal((await tenant.webProviderState("isolated")).context, false);
   assert.equal((await h.fetch(path, { method: "PUT", bearer, body: JSON.stringify({ apiKey: "explicit" }) })).status, 200);
   assert.equal((await tenant.scrapeCredential("context", null)).oauth, false);
   assert.equal((await h.fetch(path, { method: "DELETE", bearer })).status, 200);

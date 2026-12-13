@@ -24,7 +24,7 @@ import {
   normalizeWebTools,
 } from "../worker/src/lib/web-tool-policy.ts";
 import { executeWebFetch } from "../worker/src/pi/tool-guards.ts";
-import { webSearch } from "../worker/src/pi/web-search.ts";
+import { webSearch } from "../worker/src/pi/web/search.ts";
 import { ApiError } from "../worker/src/types.ts";
 
 const ADMIN_SECRET = "test-admin-secret-web-tool-options";

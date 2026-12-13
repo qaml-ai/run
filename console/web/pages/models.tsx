@@ -1,3 +1,4 @@
+import { WebProviderPicker } from "@/components/web-providers";
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Check, ChevronDown, ChevronsUpDown, KeyRound, Loader2, Plus, Search, Trash2 } from "lucide-react";
 import {
@@ -735,7 +736,7 @@ function ContextConnection({ hasKey }: { hasKey: boolean }) {
 
   return (
     <SettingsSection title="Context.dev"
-      description="Read pages with web_fetch on your Context.dev credits. A saved Context.dev key takes priority over OAuth."
+      description="Search, read, extract and capture pages on your Context.dev credits. A saved Context.dev key takes priority over OAuth."
       actions={oauth?.connected || pending
         ? <Button variant="outline" disabled={busy} onClick={() => pending ? void disconnect() : setConfirming(true)}>
             {pending ? "Retry disconnect" : "Disconnect Context.dev"}
@@ -772,6 +773,8 @@ export function ModelsPage() {
   const modelsPath = keySet
     ? `/v2/models?include=unavailable&keyScope=${encodeURIComponent(keySet)}`
     : "/v2/models?include=unavailable";
+  const settings = useApi<import("@/lib/api").AccountSettings>("/v2/settings");
+  const [savingWeb, setSavingWeb] = useState(false);
   const providersRes = useApi<{ providers: ProviderEntry[] }>(providersPath);
   const modelsRes = useApi<Model[]>(modelsPath);
   const [dialog, setDialog] = useState<KeyDialogTarget>();
@@ -823,6 +826,22 @@ export function ModelsPage() {
           onRemove={entry => { setRemoving(entry); setConfirming(true); }}
           onKeySet={setKeySet}
         />
+        {!keySet && <SettingsSection title="Web tools" description="Choose which connected accounts to try before standard search or direct page reads. Disabling web tools applies to every agent.">
+          <WebProviderPicker value={settings.data?.webProviders} disabled={savingWeb || !settings.data}
+            onChange={async webProviders => {
+              setSavingWeb(true);
+              setError(undefined);
+              try {
+                await api("/v2/settings", { method: "PATCH", body: { webProviders } });
+                await settings.reload();
+              } catch (caught) {
+                setError((caught as Error).message);
+              } finally {
+                setSavingWeb(false);
+              }
+            }} />
+          <ErrorAlert error={settings.error} />
+        </SettingsSection>}
         {!keySet && <ContextConnection hasKey={own.has("context")} />}
         <ModelList models={modelsRes.data} own={own} keySet={keySet} onAddKey={provider => setDialog({ provider })} />
       </SettingsSections>

@@ -1,5 +1,4 @@
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
-import { assertSafeBrowserUrl } from "../browser.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { EGRESS_DEADLINES, withDeadline } from "../lib/egress.ts";
 import { readResponseTextBounded } from "../lib/exec-output.ts";
@@ -10,11 +9,10 @@ import {
 } from "../lib/no-redirect.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
 import { openToolHeaders, type ToolHeaderSealEnv } from "../lib/tool-header-seal.ts";
-import { assertUrlHostAllowed, type NetworkPolicy } from "../lib/network-policy.ts";
-import { CHARS_PER_TOKEN, domainRefusal, urlNotAllowed, type WebToolsPolicy } from "../lib/web-tool-policy.ts";
+import { CHARS_PER_TOKEN } from "../lib/web-tool-policy.ts";
 import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { ApiError, type AgentConfig, type CustomToolSpec, type Env } from "../types.ts";
-import { scrapePage, type ScrapeCredential } from "./web-scrape.ts";
+import { fetchMarkdown, restricted, validator, type WebOptions } from "./web/registry.ts";
 
 const MAX_WEB_FETCH_REDIRECTS = 5;
 const UTF8_DECODER = new TextDecoder("utf-8");
@@ -61,8 +59,8 @@ async function readResponseTextPrefix(res: Response, maxBytes: number): Promise<
 
 export async function executeWebFetch(
   args: { url: string; maxChars?: number },
-  opts?: { signal?: AbortSignal; fetcher?: Fetcher; credential?: ScrapeCredential; network?: NetworkPolicy; webTools?: WebToolsPolicy["fetch"] },
-): Promise<{ url: string; status: number; contentType: string; body: string }> {
+  opts: WebOptions = {},
+) {
   const requested =
     typeof args.maxChars === "number" && Number.isFinite(args.maxChars) && args.maxChars > 0
       ? Math.min(Math.floor(args.maxChars), 512_000)
@@ -73,22 +71,17 @@ export async function executeWebFetch(
   const maxBytes = Math.min(maxChars * 4, EGRESS_DEADLINES.webFetchMaxBytes);
   const fetcher: Fetcher = opts?.fetcher ?? fetch;
   const signal = withDeadline(EGRESS_DEADLINES.webFetchMs, opts?.signal);
-  const network = opts?.network;
-  const rules = opts?.webTools;
-  // Every hop is checked, so a redirect cannot leave the agent's allowed hosts or the tool's domain lists.
-  const validate = network || rules
-    ? (raw: string) => {
-        const url = assertSafeBrowserUrl(raw);
-        if (network) assertUrlHostAllowed(url, network);
-        const refused = domainRefusal(rules, url);
-        if (refused) throw urlNotAllowed(refused);
-        return url;
-      }
-    : assertSafeBrowserUrl;
-  // Scrapers follow redirects themselves. When policy needs per-hop checks only the direct path can enforce it.
-  if (opts?.credential && !network && !rules?.allowedDomains && !rules?.blockedDomains) {
-    const page = await scrapePage(validate(args.url).href, opts.credential, fetcher, signal);
-    if (page) return { ...page, body: page.body.slice(0, maxChars) };
+  const validate = validator(opts);
+  const url = validate(args.url).href;
+  const rendered = await fetchMarkdown(url, { ...opts, signal }).catch(() => {
+    signal.throwIfAborted();
+    return null; // A direct GET is free even if the paid request was accepted.
+  });
+  if (rendered) {
+    const { provider, sources, usage, ...page } = rendered;
+    const truncated = page.body.length > maxChars;
+    page.body = page.body.slice(0, maxChars);
+    return { ...page, pages: [page], provider, sources, usage, truncated };
   }
   const { response, finalUrl } = await fetchWithValidatedRedirects(
     fetcher,
@@ -101,12 +94,15 @@ export async function executeWebFetch(
     MAX_WEB_FETCH_REDIRECTS,
   );
   const text = await readResponseTextPrefix(response, maxBytes);
-  return {
+  const page = {
     url: finalUrl,
     status: response.status,
     contentType: response.headers.get("content-type") ?? "text/plain",
     body: text.slice(0, maxChars),
   };
+  return { ...page, provider: "direct", pages: [page], sources: [finalUrl], usage: {},
+    truncated: text.length > maxChars || new TextEncoder().encode(text).length >= maxBytes,
+    ...(restricted(opts) ? { note: "Direct fetch checks policy at each redirect." } : {}) };
 }
 
 export interface WebhookToolCallOptions {

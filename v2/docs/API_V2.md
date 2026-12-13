@@ -94,7 +94,11 @@ older grants and unused codes that predate the change and have no account ID.
   starter credit's model while the account has only starter credit, else the platform default. `accountDefaultModel`
   is the account default as set (`null` when none), `platformDefaultModel` the platform's.
 - `GET /v2/settings` (scope `tenant:read`) / `PATCH /v2/settings` (full access): account settings, OAuth refused as on
-  `/v2/me`. Today: the account default model (V2-L15) and Get started's state (V2-L20).
+  `/v2/me`. Includes the default model (V2-L15), setup state (V2-L20) and `webProviders`.
+  PATCH accepts `{"webProviders":{"enabled":true,"order":["context","firecrawl"]}}` or `{"webProviders":null}`.
+  Both properties are optional. A supplied order is a nonempty, unique subset in preference order.
+  The object replaces the previous setting. Null resets it. An older account object refuses the write with
+  `do_update_pending` during rollout.
   ```json
   { "defaultModel": "anthropic/claude-sonnet-5-5", "platformDefaultModel": "azure/gpt-6-luna",
     "effectiveDefaultModel": "anthropic/claude-sonnet-5-5", "defaultModelAvailable": true,
@@ -142,7 +146,7 @@ older grants and unused codes that predate the change and have no account ID.
     that record only, never the platform's key, and costs nothing. An agent with a key scope uses the scope's record
     and, without one, fails with `search_provider_key_missing`; an agent without a key scope and with no record uses
     the platform's key at the platform price. Cloudflare's providers (`cloudflare-*`) always run on camelRun's account.
-  - `PUT /v2/providers/context` or `/v2/providers/firecrawl` takes `{ apiKey }` for web_fetch. DELETE removes
+  - `PUT /v2/providers/context` or `/v2/providers/firecrawl` takes `{ apiKey }` for the web tools. DELETE removes
     that key. Both support the same key-scoped routes. GET `/v2/providers/context` returns
     `{ provider: "context", apiKeyConfigured, oauth: { configured, connected, status, expiresAt } }` without secrets.
     Timestamps are Unix milliseconds. OAuth is account-wide.
@@ -825,10 +829,16 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     echo the `network`, `workspace`, `sandbox` environment, `sandbox.services` and `sandbox.instanceType` they applied (the instance type needs AgentDO policy 7); a missing or different echo (code from before the policy,
     during a rollout) is refused with `503 sandbox_policy_unconfirmed`, before any command runs. An unrestricted,
     writable agent needs no echo.
+  - `webProviders` accepts the account settings shape. Agent order overrides the account order. Either
+    `enabled:false` disables all web tools. Connected credentials enable `web_search`, `web_fetch`,
+    `web_extract` and `web_screenshot`. Free `web_satellite` needs no key. Child and facade grants and
+    `builtinTools` still apply. See [Web providers](../../docs/guides/tools.md#web-providers) for inputs,
+    output, network restrictions, USGS and Census attribution and paid retry rules.
   - `search: { provider?, fallback?: string[] }` (or `null`) picks `web_search`'s provider: `cloudflare-ceramic`,
     `cloudflare-exa`, `cloudflare-linkup` (Cloudflare Web Search), or `exa`, `brave`, `parallel` (their own APIs). The
-    default is the deployment's `WEB_SEARCH_DEFAULT_PROVIDER` (`cloudflare-ceramic` in production, and when unset).
-    A search goes to that provider only; `fallback` (up to 5, opt-in) is tried in order after it fails, and the result
+    agent's explicit choice takes precedence. Otherwise connected Context.dev and Firecrawl accounts are tried
+    in `webProviders.order` (default Context.dev first) before the deployment's `WEB_SEARCH_DEFAULT_PROVIDER` (`cloudflare-ceramic` in production, and when unset).
+    A definite rejection permits `fallback` (up to 5, opt-in) in order. The result
     then has `fallbackFrom: [{ provider, code, message }]`. With nothing left the tool fails with a coded message:
     `search_provider_failed` (the provider answered an error or timed out; its message, scrubbed of the query and
     secrets), `search_provider_not_configured` (no key for a direct provider), `search_not_configured` (Cloudflare
@@ -1317,7 +1327,11 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
     `404 not_found`; `503 webhook_test_unavailable` while the account's runtime is still updating after a deploy.
   - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source }` (`source` is `"openrouter"` when billed from OpenRouter's request data, `"estimate"` when OpenRouter omitted cost and fell back to estimates, or `"catalog"` for other providers). It never includes a web search's or browser call's cost.
   - `usage.tool_recorded` (opt-in: only an endpoint whose `events` names it gets it; `*` does not) comes once per answered web search, per browser tool call of a run with an `actor`, and once per interactive browser session opened by a run with an `actor` (its browser time, billed when it closes, wherever it closes), from the same outbox and signing. It is retried on 5xx, 429 and transport failures without a cap; any other 4xx is final (logged, not retried). `data`:
-    - `kind: "search"`: `agentId`, `runId`, `actor`, `context`, `keyScope?`, `model` (`web_search:<provider>`), `provider` (the one that answered), `fallbackFrom?` (`[{ provider, code }]`: what failed first when a listed fallback answered), `searches: 1`, `billingMode` (`platform`; `byok` when the tenant's own search key answered, at `costUsd: 0`), `costUsd`, `callId`, `cost: { usd: costUsd, source: "catalog" }`. A search that failed on every provider is no event.
+    - `kind` is `web_fetch`, `web_extract`, `web_screenshot` or `web_satellite` for the other web tools.
+      These calls have `costUsd: 0`. BYOK calls including search carry `billingMode: "byok"` and `credits` when
+      reported. Direct and satellite calls use `platform`. Run counters are `webFetches`, `webExtracts`,
+      `webScreenshots`, `webSatellites` and `webSearches`.
+    - `kind: "search"`: `agentId`, `runId`, `actor`, `context`, `keyScope?`, `model` (`web_search:<provider>`), `provider` (the one that answered), `fallbackFrom?` (`[{ provider, code }]`: what failed first when a listed fallback answered), `searches: 1`, `billingMode` (`platform`; `byok` when the tenant's own search key answered, at `costUsd: 0`), `costUsd`, `callId`, `cost: { usd: costUsd, source: "catalog" }`. An accepted scraper request counts even if its content is unusable.
     - `kind: "browser"`: the same identity, `model` (`browser:<engine>`), `provider` (`cloudflare`, `browser-use` or `cdp`), `engine`, `browserMs` (`null` when Browser Run sent no `X-Browser-Ms-Used`; billed nothing), `billingMode` (`platform`; `byok` for tenant CDP or Browser Use keys at $0), `costUsd`, `callId` (`session:<sessionId>` for a session's time), `cost`. Browser Use adds `providerSessionId`, `proxyCountryCode` and, when available, `proxyUsedMb` and `browserCost`. A session's event carries the identity of the run that opened it (`runId`, `actor`, `context`, `keyScope?`, stored when it opened), `closedBy`: `close` (`browser_close`), `idle` (its idle timeout), `run_end` (an ephemeral session at its run's end), `agent_delete` or `max_lifetime` (4 hours after it opened), and `idleMs` (its open time with no browser call in flight); `closedInRunId` names the later run it was closed in, when that is not the opening run. Its time joins the opening run's `usage` only when it closes in that run; otherwise it is settled on its own. A session opened by a run without an `actor` (or outside a run) sends no event.
     - The envelope `id` (and `X-CamelRun-Delivery`) is stable per call (`evt_usage_search_<callId>_<runId>`, `evt_usage_browser_<callId>_<n>_<runId>`; a session's is `evt_usage_browser_session%3A<sessionId>_<instanceId>_<runId>`, with a new `instanceId` per open and the opening `runId`): a retried delivery or a re-executed call is the same event; count each `id` once. The run's `usage` totals the same costs in `webSearchUsd` and `browserUsd`.
   - **Repository events** (`repo.checkpoint`, `repo.forked`, `repo.restored`; opt-in):

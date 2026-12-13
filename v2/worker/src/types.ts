@@ -20,7 +20,7 @@ import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
 import type { CamelfsObjectIndexDO } from "./camelfs/object-index.ts";
 import type { SignupGuardDO } from "./signup-guard-do.ts";
 import type { BrowserConfig } from "./browser.ts";
-import type { SearchConfig } from "./pi/web-search.ts";
+import type { SearchConfig } from "./pi/web/search.ts";
 import type { NetworkPolicy } from "./lib/network-policy.ts";
 import type { WebToolsPolicy } from "./lib/web-tool-policy.ts";
 
@@ -259,7 +259,7 @@ export interface Env {
   ANTHROPIC_API_KEY?: string;
   GEMINI_API_KEY?: string;
   OPENROUTER_API_KEY?: string;
-  /** web_search's default provider (`v2/worker/src/pi/web-search.ts`); unset: cloudflare-ceramic. */
+  /** web_search's default provider (`v2/worker/src/pi/web/search.ts`); unset: cloudflare-ceramic. */
   WEB_SEARCH_DEFAULT_PROVIDER?: string;
   /** Platform keys of the direct web_search providers `exa`, `brave` and `parallel`. */
   EXA_API_KEY?: string;
@@ -331,6 +331,9 @@ export type BuiltinSuite =
   | "workflows"
   | "web_search"
   | "web_fetch"
+  | "web_extract"
+  | "web_screenshot"
+  | "web_satellite"
   | "human"
   | "skills"
   | "tool_search"
@@ -591,6 +594,7 @@ export interface AgentConfig {
   history?: HistoryConfig;
   /** Where the browser tools run: Cloudflare Browser Run (default; `engine` picks the default engine), Browser Use or the account's own `cdp` browser. */
   browser?: BrowserConfig;
+  webProviders?: WebProviders;
   /** Which provider web_search uses (default: WEB_SEARCH_DEFAULT_PROVIDER, else cloudflare-ceramic), and an opt-in fallback list. */
   search?: SearchConfig;
   /** Set on an adapter channel's agents: the channel they answer on (gives them send_channel_message). */
@@ -701,6 +705,7 @@ export interface AgentUpsertInput {
   history?: { enabled?: boolean } | null;
   /** `{ provider: "cloudflare", engine?: "kitesurf" | "chromium" }` or `{ provider: "cdp" | "browser-use" }`; `null` clears it. */
   browser?: BrowserConfig | null;
+  webProviders?: WebProviders | null;
   /** `{ provider?, fallback? }` for web_search; `null` clears it. */
   search?: SearchConfig | null;
   /** `{ readOnly?: boolean, readOnlyPaths?: string[], sessionDir?: boolean, memoryDir?: boolean, rootUsers?: boolean }` (`rootUsers` is deprecated, always-on on Cloudflare sandboxes); `null` makes the workspace writable again. */
@@ -788,6 +793,10 @@ export interface RunUsage {
   agentMs?: number;
   /** web_search calls a provider answered, and what they cost (included in `costUsd`; $0 on the tenant's own key). */
   webSearches?: number;
+  webFetches?: number;
+  webExtracts?: number;
+  webScreenshots?: number;
+  webSatellites?: number;
   webSearchUsd?: number;
   /**
    * Browser tool calls (Browser Run responses), the browser time Cloudflare reported for them, and what it cost at
@@ -948,13 +957,30 @@ export function isConsoleSignInKeyName(name: string): boolean {
 
 export type SetupState = "skipped" | "done";
 
-export type AccountSettingsPatch = { defaultModel?: string | null; setup?: SetupState | null };
+export type WebProvider = "context" | "firecrawl";
+export interface WebProviders { enabled?: boolean; order?: WebProvider[] }
+
+export function normalizeWebProviders(raw: unknown): WebProviders | null {
+  if (raw === null) return null;
+  const v = raw as WebProviders;
+  if (!v || typeof v !== "object" || Array.isArray(v) ||
+      Object.keys(v).some(k => k !== "enabled" && k !== "order") ||
+      (v.enabled !== undefined && typeof v.enabled !== "boolean") ||
+      (v.order !== undefined && (!Array.isArray(v.order) || !v.order.length ||
+        new Set(v.order).size !== v.order.length || v.order.some(p => p !== "context" && p !== "firecrawl")))) {
+    throw new ApiError(400, "invalid_request", "webProviders expects enabled (boolean) and/or order (unique list of context, firecrawl), or null");
+  }
+  return v;
+}
+
+export type AccountSettingsPatch = { webProviders?: WebProviders | null; defaultModel?: string | null; setup?: SetupState | null };
 
 export function accountSettingsPatch(body: unknown): AccountSettingsPatch {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new ApiError(400, "invalid_request", "Settings must be an object");
   }
   const patch: AccountSettingsPatch = {};
+  if ("webProviders" in body) patch.webProviders = normalizeWebProviders(body.webProviders);
   if ("defaultModel" in body) {
     const value = body.defaultModel;
     if (value !== null && (typeof value !== "string" || !value.trim() || value.trim().length > 200)) {

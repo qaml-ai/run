@@ -181,7 +181,7 @@ function toJsonValue(value: unknown): JsonValue {
   return JSON.parse(JSON.stringify(value ?? null)) as JsonValue;
 }
 
-async function writeRepoCommit(
+export async function writeRepoCommit(
   opts: {
     cfs: CamelFsClient;
     repoId: string;
@@ -2603,6 +2603,7 @@ export function createCamelRunDelegateExtension(
       ...(builtinTools ? { builtinTools } : {}),
       network: config.network ?? defCfg?.network ?? null,
       webTools,
+      webProviders: config.webProviders?.enabled === false ? config.webProviders : defCfg?.webProviders ?? config.webProviders,
       workspace,
       instanceType: config.instanceType ?? null,
       // A child's VM idles as long as its parent's does.

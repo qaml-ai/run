@@ -10,7 +10,7 @@
  */
 import { durableTaskEngines, type DurableTaskEngineReport, type DurableTaskName } from "./lib/durable-task.ts";
 import { operatorFundingHeadroom, type FundingHeadroom } from "./funding-guard.ts";
-import { DIRECT_SEARCH_PROVIDERS, parseResults, SEARCH_KEY_ENV, searchRequest, type DirectSearchProviderId } from "./pi/web-search.ts";
+import { DIRECT_SEARCH_PROVIDERS, parseResults, SEARCH_KEY_ENV, searchRequest, type DirectSearchProviderId } from "./pi/web/search.ts";
 import type { PendingConfigItem } from "./production-config.ts";
 import type { Env } from "./types.ts";
 

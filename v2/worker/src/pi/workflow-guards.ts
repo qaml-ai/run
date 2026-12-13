@@ -146,6 +146,9 @@ function enabledBySuite(
     (extensionName === "camelrun-browser" && builtins.has("browser")) ||
     (extensionName === "camelrun-delegate" && builtins.has("delegate")) ||
     (extensionName === "camelrun-swarm" && builtins.has("swarm")) ||
+    (name === "web_extract" && builtins.has(name)) ||
+    (name === "web_satellite" && builtins.has(name)) ||
+    (name === "web_screenshot" && builtins.has(name)) ||
     (name === "web_fetch" && builtins.has("web_fetch")) ||
     (name === "web_search" && builtins.has("web_search")) ||
     ((name === "run_workflow" || name === "get_workflow" || name === "stop_workflow") && builtins.has("workflows"))
