@@ -244,6 +244,8 @@ export interface Env {
   /** Interactive Kitesurf sessions: Browser Run's CDP endpoint needs the account and an API token (only the Browser Run Write permission). */
   BROWSER_RUN_ACCOUNT_ID?: string;
   BROWSER_RUN_API_TOKEN?: string;
+  BROWSER_USE_API_KEY?: string;
+  BROWSER_USE_PRICE_PER_HOUR_USD?: string;
   OPENAI_API_KEY?: string;
   AZURE_OPENAI_SOL_ENDPOINT?: string;
   AZURE_OPENAI_SOL_API_KEY?: string;
@@ -585,7 +587,7 @@ export interface AgentConfig {
   dreaming: DreamingConfig;
   /** Absent: the history tools are on. `{ enabled: false }` turns them (and the index) off. */
   history?: HistoryConfig;
-  /** Where the browser tools run: Cloudflare Browser Run (default; `engine` picks the default engine) or the account's own `cdp` browser. */
+  /** Where the browser tools run: Cloudflare Browser Run (default; `engine` picks the default engine), Browser Use or the account's own `cdp` browser. */
   browser?: BrowserConfig;
   /** Which provider web_search uses (default: WEB_SEARCH_DEFAULT_PROVIDER, else cloudflare-ceramic), and an opt-in fallback list. */
   search?: SearchConfig;
@@ -695,7 +697,7 @@ export interface AgentUpsertInput {
   dreaming?: Partial<DreamingConfig>;
   /** `{ enabled: false }` opts the agent out of the history tools; `{ enabled: true }` or `null` is the default (on). */
   history?: { enabled?: boolean } | null;
-  /** `{ provider: "cloudflare", engine?: "kitesurf" | "chromium" }` or `{ provider: "cdp" }`; `null` clears it. */
+  /** `{ provider: "cloudflare", engine?: "kitesurf" | "chromium" }` or `{ provider: "cdp" | "browser-use" }`; `null` clears it. */
   browser?: BrowserConfig | null;
   /** `{ provider?, fallback? }` for web_search; `null` clears it. */
   search?: SearchConfig | null;

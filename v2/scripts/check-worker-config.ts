@@ -188,6 +188,13 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
   if (vars.BROWSER_RUN_API_TOKEN !== undefined) {
     report.errors.push("BROWSER_RUN_API_TOKEN is in vars: it is a Cloudflare API token, set it as a secret (wrangler secret put BROWSER_RUN_API_TOKEN) and remove it from the config");
   }
+  if (vars.BROWSER_USE_API_KEY !== undefined) {
+    report.errors.push("BROWSER_USE_API_KEY must be a Worker secret. Remove it from vars.");
+  }
+  const browserUseRate = Number(vars.BROWSER_USE_PRICE_PER_HOUR_USD);
+  if (vars.BROWSER_USE_PRICE_PER_HOUR_USD !== undefined && (!Number.isFinite(browserUseRate) || browserUseRate <= 0)) {
+    report.errors.push("BROWSER_USE_PRICE_PER_HOUR_USD must be a positive hourly rate in USD");
+  }
   const sessionAccount = str("BROWSER_RUN_ACCOUNT_ID");
   const accountId = typeof config.account_id === "string" ? config.account_id : "";
   if (sessionAccount && accountId && sessionAccount !== accountId) {

@@ -100,6 +100,10 @@ export function parseProviderUpsertBody(provider: string, body: ProviderUpsertBo
   } else if (provider.startsWith(CREDENTIAL_PROVIDER_PREFIX)) {
     // A per-origin browser credential (browser-session/origin-credentials.ts): the exact origin, headers, cookies in apiKey.
     validateCredentialRecordUpsert(provider, body);
+  } else if (provider.trim().toLowerCase() === "browser-use") {
+    if (!apiKey || body.baseUrl != null || headers || body.modelAliases !== undefined || body.apiStyle != null || body.models !== undefined) {
+      throw new ApiError(400, "invalid_request", "browser-use accepts only an apiKey for Browser Use Cloud");
+    }
   } else if (provider === "cdp") {
     // A tenant's own browser: the DevTools WebSocket URL is the record; a token goes in apiKey (as {apiKey} in the
     // URL, or Bearer) or headers, both sealed. An unauthenticated endpoint (a private Chrome container) needs neither.

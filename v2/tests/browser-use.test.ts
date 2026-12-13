@@ -1,0 +1,235 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { browserCostUsd, normalizeBrowserConfig, type BrowserUsage } from "../worker/src/browser.ts";
+import { browserUseClient, browserUseDriver } from "../worker/src/browser-session/providers/browser-use.ts";
+import { BrowserSessionManager, SESSION_LIMITS, type SessionBill, type SessionManagerHost } from "../worker/src/browser-session/manager.ts";
+import { executeSessionTool } from "../worker/src/browser-session/tools.ts";
+import { parseProviderUpsertBody } from "../worker/src/providers.ts";
+import { FakeBrowser } from "./helpers/fake-browser.ts";
+import { nodeSqlStorage } from "./helpers/node-sql.ts";
+
+const ctx = { runId: "run", callId: "call" };
+const viewport = { width: 1440, height: 900 };
+const url = "https://app.test/";
+const id = "ea910131-8166-4452-940a-e197c21b6435";
+const endpoint = "https://api.browser-use.com/api/v4/browsers";
+const session = { id, status: "active", cdpUrl: "wss://cdp.test/connect?token=signed-value", liveUrl: "https://view.test/watch?jwt=eyJfakeheader.testpayload.testsignature" };
+const platform = { BROWSER_USE_API_KEY: "platform-placeholder", BROWSER_USE_PRICE_PER_HOUR_USD: "0.6" };
+const tenant = { apiKey: "tenant-placeholder" };
+
+describe("Browser Use v4", () => {
+  it("validates agent settings, restrictions and key records", () => {
+    const config = { provider: "browser-use", proxyCountryCode: null, profileId: "p", solveCaptchas: false, enableRecording: true, timeoutMinutes: 240 };
+    assert.deepEqual(normalizeBrowserConfig(config), config);
+    for (const invalid of [{ provider: "cdp" }, { engine: "kitesurf" }, { proxyCountryCode: "USA" }, { proxyCountryCode: "US" },
+      { profileId: "" }, { solveCaptchas: "yes" }, { enableRecording: 1 }, ...[0, 1.5, 241].map(timeoutMinutes => ({ timeoutMinutes }))]) {
+      assert.throws(() => normalizeBrowserConfig({ ...config, ...invalid }), { code: "invalid_request" });
+    }
+    for (const input of [{}, { headers: { x: "y" } }, { ...tenant, baseUrl: "https://other.test" }]) {
+      assert.throws(() => parseProviderUpsertBody("browser-use", input), { code: "invalid_request" });
+    }
+  });
+
+  it("maps errors without upstream text, accepts repeated stop and refuses lost sessions", async () => {
+    for (const [status, code] of [[401, "browser_provider_not_configured"], [402, "browser_provider_billing"], [403, "browser_provider_forbidden"],
+      [404, "invalid_request"], [422, "invalid_request"], [429, "browser_session_limit"], [503, "browser_session_unavailable"]] as const) {
+      const client = browserUseClient(tenant.apiKey, async () => new Response(tenant.apiKey + session.cdpUrl, { status }));
+      await assert.rejects(client.create({}, viewport), (err: Error & { code?: string }) => {
+        assert.equal(err.code, code);
+        assert.doesNotMatch(String(err), /placeholder|signed-value/);
+        return true;
+      });
+    }
+    for (const status of [404, 409, 410, 422]) {
+      await browserUseClient("fake", async () => new Response("already stopped", { status })).stop(id);
+    }
+    for (const response of [new Response(null, { status: 404 }), Response.json({ id, status: "stopped" })]) {
+      await assert.rejects(browserUseClient("fake", async () => response).get(id), { code: "browser_session_lost" });
+    }
+  });
+
+  it("requires a key, explicit platform rate, and BYOK in a scope or with a vendor profile", async () => {
+    for (const env of [{}, { BROWSER_USE_API_KEY: "placeholder" }, { ...platform, BROWSER_USE_PRICE_PER_HOUR_USD: "0" }]) {
+      await assert.rejects(browserUseDriver(env, {}, null, async () => null), { code: "browser_provider_not_configured" });
+    }
+    await assert.rejects(browserUseDriver(platform, {}, "scope", async () => null), { code: "browser_provider_not_configured" });
+    await assert.rejects(browserUseDriver(platform, { profileId: "other" }, null, async () => null), { code: "invalid_request" });
+    await assert.rejects(browserUseDriver(platform, {}, null, async () => { throw Error("lookup"); }), { code: "browser_provider_lookup_failed" });
+  });
+});
+
+function harness(byok = true) {
+  const browser = new FakeBrowser({ persistent: true, pages: {
+    [url]: { title: "Home", elements: [{ role: "textbox", name: "Name", ref: true, type: "text" }], console: ["tenant-placeholder signed-value"] },
+  } });
+  const sql = nodeSqlStorage();
+  const calls: string[] = [];
+  const usage: Array<{ usage: BrowserUsage; bill: SessionBill }> = [];
+  const scopes: Array<string | null> = [];
+  const h = {
+    now: Date.now(), timeout: Number(SESSION_LIMITS.maxLifetimeMs), failStop: false, failSocket: false, stopped: false, admits: 0,
+    scope: byok ? "team" : null, rate: "0.6", body: {}, byok,
+    calls, usage, scopes, browser,
+  };
+  const host: SessionManagerHost = {
+    sql, env: { VAULT_SECRET: "browser-use-test-vault-secret-32bytes", BROWSER: undefined as never },
+    now: () => h.now,
+    settings: () => ({ provider: "browser-use", maxSessions: 1, solveCaptchas: false, enableRecording: true,
+      timeoutMinutes: 240, proxyCountryCode: "us", ...(byok ? { profileId: "default" } : {}) }),
+    driver: async (provider, engine, state, options) => {
+      assert.equal(provider, "browser-use");
+      assert.equal(engine, "chromium");
+      return browserUseDriver({ ...platform, BROWSER_USE_PRICE_PER_HOUR_USD: h.rate }, options ?? {}, h.scope, async scope => {
+        scopes.push(scope);
+        return h.byok ? tenant : null;
+      }, state, {
+        transport: async (input, init) => {
+          const method = init!.method!;
+          calls.push(method);
+          assert.equal(String(input), method === "POST" ? endpoint : endpoint + "/" + id);
+          assert.equal(init?.redirect, "error");
+          const headers = new Headers(init?.headers);
+          assert.equal(headers.get("authorization"), null);
+          assert.ok(headers.get("x-browser-use-api-key") === (byok ? tenant.apiKey : platform.BROWSER_USE_API_KEY));
+          if (method === "PATCH") {
+            assert.deepEqual(JSON.parse(String(init?.body)), { action: "stop" });
+            if (h.failStop) return new Response(null, { status: 503 });
+            return Response.json({ id, status: "stopped", browserCost: "0.073", proxyUsedMb: "2.55" });
+          }
+          if (method === "POST") h.body = JSON.parse(String(init?.body));
+          return Response.json({ ...session, ...(h.stopped ? { status: "stopped" } : {}),
+            timeoutAt: new Date(h.now + h.timeout).toISOString() }, { status: method === "POST" ? 201 : 200 });
+        },
+        openSocket: async (ep) => {
+          assert.ok(ep.url === session.cdpUrl && !ep.headers);
+          if (h.failSocket) throw Error(ep.url + tenant.apiKey);
+          return browser.socket();
+        },
+      });
+    },
+    tenantSessions: { acquire: async () => assert.fail(), release: async () => assert.fail() },
+    credentialRecord: async () => null, scheduleReap: async () => {},
+    admitPaidBrowser: async () => { h.admits++; },
+    onUsage: (u, _, bill) => void usage.push({ usage: u, bill }),
+    readWorkspaceFile: async () => assert.fail(), writeWorkspaceFile: async () => assert.fail(),
+  };
+  return { h, manager: new BrowserSessionManager(host), restart: () => new BrowserSessionManager(host) };
+}
+
+describe("Browser Use sessions", () => {
+  it("opens with overrides, acts, disconnects, resumes by id and stops once at BYOK wall time", async () => {
+    const { h, manager } = harness();
+    const opened = await executeSessionTool(manager, "browser_open", {
+      name: "s", url, viewport, profile: "local", profileId: "remote", proxyCountryCode: null, mobile: true, userAgent: "unsupported",
+    }, ctx);
+    assert.match(JSON.stringify(opened), /Only the screen size/);
+    assert.deepEqual(h.body, { profileId: "remote", proxyCountryCode: null, timeout: 240, solveCaptchas: false, enableRecording: true,
+      browserScreenWidth: 1440, browserScreenHeight: 900, allowResizing: false });
+    assert.ok(!h.browser.commands.some(c => c.method.startsWith("Emulation.")));
+    assert.doesNotMatch(JSON.stringify([manager.store.get("s"), opened, await manager.console("s", ctx, {})]), /placeholder|signed-value|view.test/);
+    h.now += 500;
+    await manager.type("s", ctx, { ref: "e1", text: "Ada" });
+    await manager.onRunSettled(ctx.runId);
+    assert.equal(h.browser.openConnections, 0);
+    h.scope = "other";
+    const snap = await manager.snapshot("s", { ...ctx, runId: "next" }, {});
+    assert.match(snap.notes.join(), /resumed/);
+    assert.match(snap.body!, /Ada/);
+    assert.ok((await manager.liveView("s", ctx, {})).summary.includes(session.liveUrl));
+    assert.deepEqual(h.scopes, ["team", "team"]);
+    h.now += 69_500;
+    await manager.closeByTool("s", {}, ctx.runId);
+    assert.deepEqual(h.calls, ["POST", "GET", "PATCH"]);
+    assert.equal(h.admits, 0);
+    assert.equal(h.usage[0]!.usage.billing, "tenant");
+    assert.equal(h.usage[0]!.usage.browserMsUsed, 70_000);
+    assert.equal(h.usage[0]!.bill.usdPerHour, 0);
+    assert.deepEqual(h.usage[0]!.bill.providerUsage, { providerSessionId: id, proxyCountryCode: null, browserCost: "0.073", proxyUsedMb: "2.55" });
+    assert.equal(manager.list().profiles.length, 1);
+  });
+
+  for (const reason of ["idle", "max_lifetime", "run_end", "agent_delete"]) {
+    it("stops exactly once on " + reason, async () => {
+      const { h, manager } = harness();
+      await manager.open({ name: "s", ephemeral: reason === "run_end" }, ctx);
+      if (reason === "agent_delete") await manager.closeAll("agent_deleted");
+      else if (reason === "run_end") await manager.onRunSettled(ctx.runId);
+      else {
+        h.now += reason === "idle" ? SESSION_LIMITS.defaultIdleMs : SESSION_LIMITS.maxLifetimeMs;
+        await manager.reap();
+      }
+      await manager.reap();
+      assert.deepEqual(h.calls, ["POST", "PATCH"]);
+      assert.deepEqual(h.usage.map(u => u.bill.closedBy), [reason]);
+    });
+  }
+
+  it("reserves an agent slot during acquisition and retries an owed stop after restart at the captured platform rate", async () => {
+    const { h, manager, restart } = harness(false);
+    const opening = manager.open({ name: "s" }, ctx);
+    await assert.rejects(manager.open({ name: "extra" }, ctx), { code: "browser_session_limit" });
+    await opening;
+    assert.equal(h.admits, 1);
+    h.failStop = true;
+    h.now += 60_000;
+    await manager.closeByTool("s", {}, ctx.runId);
+    assert.equal(h.usage.length, 0);
+    assert.doesNotMatch(JSON.stringify(manager.store.getPendingBill("s")), /placeholder|signed-value|view.test/);
+    h.byok = true;
+    h.rate = "99";
+    h.failStop = false;
+    h.now += SESSION_LIMITS.pendingBillRetryMs;
+    const after = restart();
+    await after.reap();
+    await after.reap();
+    assert.deepEqual(h.calls, ["POST", "PATCH", "PATCH"]);
+    assert.equal(h.usage.length, 1);
+    const { usage, bill } = h.usage[0]!;
+    assert.equal(usage.billing, "platform");
+    assert.equal(bill.usdPerHour, 0.6);
+    assert.equal(browserCostUsd(usage.engine, usage.browserMsUsed!, bill.usdPerHour), 0.015);
+    assert.equal(after.store.getPendingBill("s"), null);
+  });
+
+  it("stops after a failed connect without exposing signed endpoints", async () => {
+    const { h, manager } = harness();
+    h.failSocket = true;
+    await assert.rejects(manager.open({}, ctx), (err: Error) => {
+      assert.doesNotMatch(String(err), /placeholder|signed-value/);
+      return /browser_cdp_connect_failed/.test(String(err));
+    });
+    assert.deepEqual(h.calls, ["POST", "PATCH"]);
+  });
+
+  it("schedules a shorter provider timeout, caps the bill and rejects calls after expiration", async () => {
+    const { h, manager } = harness(false);
+    h.timeout = 60_000;
+    await manager.open({ name: "s" }, ctx);
+    assert.equal(manager.store.nextDueAt(SESSION_LIMITS.maxLifetimeMs), h.now + h.timeout);
+    h.now += 70_000;
+    await assert.rejects(manager.snapshot("s", ctx, {}), { code: "browser_session_expired" });
+    assert.equal(h.usage[0]!.usage.browserMsUsed, 60_000);
+    assert.deepEqual(h.calls, ["POST", "PATCH"]);
+  });
+
+  it("keeps an agent deletion retryable while the remote stop is owed", async () => {
+    const { h, manager, restart } = harness();
+    await manager.open({ name: "s" }, ctx);
+    h.failStop = true;
+    await assert.rejects(manager.closeAll("agent_deleted"), { code: "browser_session_unavailable" });
+    assert.equal(h.usage.length, 0);
+    h.failStop = false;
+    await restart().closeAll("agent_deleted");
+    assert.deepEqual(h.usage.map(u => u.bill.closedBy), ["agent_delete"]);
+  });
+
+  it("never replaces a stopped browser on reconnect", async () => {
+    const { h, manager } = harness();
+    await manager.open({ name: "s" }, ctx);
+    await manager.onRunSettled(ctx.runId);
+    h.stopped = true;
+    await assert.rejects(manager.snapshot("s", ctx, {}), { code: "browser_session_lost" });
+    assert.deepEqual(h.calls, ["POST", "GET", "PATCH"]);
+    assert.equal(manager.store.get("s")?.status, "closed");
+  });
+});

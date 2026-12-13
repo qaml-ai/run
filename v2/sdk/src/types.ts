@@ -190,11 +190,10 @@ export interface CompactOnIdleConfig {
 
 export type AgentEngine = "pi";
 
-/** Where the browser tools run: Cloudflare Browser Run (`engine` sets the default engine), or the account's own CDP browser (`PUT /v2/providers/cdp`). */
 /** web_search's provider and an opt-in fallback list (tried in order only after `provider` fails). */
 export type SearchProvider = "cloudflare-ceramic" | "cloudflare-exa" | "cloudflare-linkup" | "exa" | "brave" | "parallel";
 export interface SearchConfig { provider?: SearchProvider; fallback?: SearchProvider[]; }
-/** Interactive browser session settings shared by both providers. */
+/** Interactive browser session settings shared by all browser providers. */
 export interface BrowserSessionConfig {
   /** Allow browser_evaluate (default: off on Cloudflare Browser Run, on for the account's own cdp browser). */
   evaluate?: boolean;
@@ -202,10 +201,21 @@ export interface BrowserSessionConfig {
   credentials?: string[];
   /** Open sessions at a time, 1-10 (default 3). */
   maxSessions?: number;
-  /** Default idle timeout of a session, 30-1200 s (default 600). */
+  /** Default idle timeout of a session, 30-1200 s (default 300). */
   idleTimeoutSeconds?: number;
 }
-export type BrowserConfig = ({ provider: "cloudflare"; engine?: "kitesurf" | "chromium" } | { provider: "cdp" }) & BrowserSessionConfig;
+export type BrowserConfig = (
+  | { provider: "cloudflare"; engine?: "kitesurf" | "chromium" }
+  | { provider: "cdp" }
+  | {
+      provider: "browser-use";
+      proxyCountryCode?: string | null;
+      profileId?: string;
+      solveCaptchas?: boolean;
+      enableRecording?: boolean;
+      timeoutMinutes?: number;
+    }
+) & BrowserSessionConfig;
 /** A short-lived browser token for one run, applied to one exact origin only (`browserCredentials` on a run). */
 export interface RunBrowserCredential { origin: string; headers?: Record<string, string>; cookies?: Record<string, string>; }
 

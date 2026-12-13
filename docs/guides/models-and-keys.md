@@ -6,6 +6,9 @@
 
 These facts hold for v2 (2026-12-01); the rest of this page is v1's.
 
+**Browser Use.** Store a Browser Use Cloud key with `PUT /v2/providers/browser-use` and `{ "apiKey": "…" }`.
+Use `/v2/key-scopes/:scope/providers/browser-use` for a scoped agent. See [Browser sessions](browser.md#browser-use-cloud).
+
 **Reasoning.** A reasoning model whose agent, definition or call sets no `thinkingLevel` runs at `low`, never off:
 pi-ai sends an unset level as reasoning off (`reasoning: {effort: "none"}`, or thinking disabled), and about a third
 of OpenRouter's reasoning models (Gemini 4 Carbon behind `camelrun/strong`, Claude Sonnet 5.5 and Opus 5.5, Fable 5,

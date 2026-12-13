@@ -558,6 +558,8 @@ snapshot, extract) for one-shot calls, and Chromium sessions. A tenant can use i
 | --- | --- | --- | --- |
 | `BROWSER_DEFAULT_ENGINE` | var | `kitesurf` | `kitesurf` or `chromium`: the engine of a call or session when neither it nor the agent picks one. Kitesurf is free while in beta; Chromium is billed per browser-hour |
 | `BROWSER_RUN_ACCOUNT_ID` | var | none | Your account id (the config's `account_id`). Interactive Kitesurf sessions (`browser_open` and the rest) run on Browser Run's CDP endpoint, which the binding does not expose. `check:config` fails when it differs from `account_id` |
+| `BROWSER_USE_API_KEY` | secret | none | Optional platform Browser Use Cloud key. Keep it out of vars. Tenant keys take precedence |
+| `BROWSER_USE_PRICE_PER_HOUR_USD` | var | none | Positive USD per browser-hour. Both settings are required for platform Browser Use sessions. Scoped sessions require their own key |
 | `BROWSER_RUN_API_TOKEN` | secret | none | An account API token with only the **Browser Run Write** permission, for those sessions. Never a var |
 | `BROWSER_RUN_API_BASE`, `BROWSER_ALLOW_LOOPBACK` | var | none | Tests only; ignored in production |
 

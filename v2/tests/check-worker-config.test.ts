@@ -46,6 +46,15 @@ describe("check-worker-config", () => {
     }
   });
 
+  it("keeps the Browser Use key out of vars and requires a positive configured price", () => {
+    const errors = (vars: object) => checkWorkerConfig("x", { vars }).errors.join();
+    assert.match(errors({ BROWSER_USE_API_KEY: "placeholder" }), /BROWSER_USE_API_KEY/);
+    for (const price of ["", "0", "-1", "NaN", "Infinity"]) {
+      assert.match(errors({ BROWSER_USE_PRICE_PER_HOUR_USD: price }), /BROWSER_USE_PRICE_PER_HOUR_USD/);
+    }
+    assert.doesNotMatch(errors({ BROWSER_USE_PRICE_PER_HOUR_USD: "0.50" }), /BROWSER_USE/);
+  });
+
   it("passes every checked-in Worker config", () => {
     for (const name of ["wrangler.production.jsonc", "wrangler.pilot.jsonc", "wrangler.chiridion-staging.jsonc", "wrangler.jsonc", "../self-host/wrangler.jsonc"]) {
       const report = checkWorkerConfig(name, read(name));

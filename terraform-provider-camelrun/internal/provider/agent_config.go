@@ -210,11 +210,16 @@ func configAttributes(kind configKind) map[string]schema.Attribute {
 			Optional:            true, Computed: computed,
 		},
 		"browser": schema.SingleNestedAttribute{
-			MarkdownDescription: "Where the `browser_*` tools run: Cloudflare Browser Run (`cloudflare`) or the account's own `cdp` browser.",
+			MarkdownDescription: "Where the `browser_*` tools run: Cloudflare Browser Run (`cloudflare`), Browser Use (`browser-use`) or the account's own `cdp` browser.",
 			Optional:            true, Computed: computed,
 			Attributes: map[string]schema.Attribute{
-				"provider":             schema.StringAttribute{MarkdownDescription: "`cloudflare` or `cdp`.", Required: true, Validators: []validator.String{stringvalidator.OneOf("cloudflare", "cdp")}},
+				"provider":             schema.StringAttribute{MarkdownDescription: "`cloudflare`, `browser-use` or `cdp`.", Required: true, Validators: []validator.String{stringvalidator.OneOf("cloudflare", "browser-use", "cdp")}},
 				"engine":               leafString("`kitesurf` or `chromium` (Cloudflare only).", stringvalidator.OneOf("kitesurf", "chromium")),
+				"proxy_country_code":   leafString("Browser Use proxy country (two lowercase letters)."),
+				"profile_id":           leafString("Browser Use profile id (tenant key only)."),
+				"solve_captchas":       leafBool("Enable Browser Use CAPTCHA solving."),
+				"enable_recording":     leafBool("Enable Browser Use recording."),
+				"timeout_minutes":      leafInt("Browser Use timeout in minutes (1-240)."),
 				"evaluate":             leafBool("Allow `browser_evaluate`."),
 				"credentials":          leafStrings("Names of `browser-credential-<name>` provider keys applied to sessions."),
 				"max_sessions":         leafInt("Sessions open at once (1-10, default 3)."),
