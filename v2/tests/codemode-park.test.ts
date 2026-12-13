@@ -30,6 +30,8 @@ import {
   CODEMODE_ATTACHMENT_TTL_MS,
   sqlAttachmentStore,
 } from "../worker/src/pi/codemode-attachments.ts";
+import { CHUNK, FETCH_BYTES } from "../codemode-sandbox/src/guest.ts";
+import { fetchGlobals } from "../worker/src/pi/codemode-bytes.ts";
 import { createCamelRunCodemodeExtension } from "../worker/src/pi/codemode-extension.ts";
 import {
   createCamelRunHumanExtension,
@@ -171,6 +173,46 @@ function createSqliteShim(t: TestContext): SqlStorage {
 }
 
 const wasmPromise = loadQuickJSWasm();
+
+for (const direct of [false, true]) {
+  test(`codemode releases retained pages after ${direct ? "direct __get" : "first RPC decode failure"}`, async t => {
+    const models = await buildPiModels({ env: makeBaseEnv(), tenantId: "tnt_fetch", credentialLookup: async () => null });
+    const registry = createRegistry();
+    // Six retained pages plus two 15 MiB downloads would exceed the 32 MiB budget.
+    let remoteCalls = 0;
+    const size = CHUNK * 6 + 1;
+    const globals = fetchGlobals(async signal => ({
+      signal, fetcher: async input => new Response(new Uint8Array(String(input).endsWith("/large") ? FETCH_BYTES : size)),
+    }), () => { remoteCalls++; });
+    const extension = createCamelRunCodemodeExtension({ remote: makeTrackedRemote(await wasmPromise).remoteFactory, globals });
+    const tool = extension.tools![0]!;
+    // Keep parent task cancellation from masking a missing script cleanup.
+    registry.install({ ...extension, tools: [{
+      ...tool,
+      execute: (args, api) => tool.execute(args, api, BACKGROUND_CONTEXT),
+    } as ToolRegistration] });
+    const harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
+    t.after(() => harness.close(BACKGROUND_CONTEXT));
+    const root = await harness.root(BACKGROUND_CONTEXT, {
+      agent: { model: { provider: "mock", modelId: "default" } },
+    });
+    const code = direct
+      ? 'return (await __get("https://example.org")).size'
+      : 'globalThis.held = new Uint8Array(31 << 20); await fetch("https://example.org")';
+    const sub = await root.submit(
+      { type: "input", content: `[CALL:codemode ${JSON.stringify({ code })}] done` }, BACKGROUND_CONTEXT,
+    );
+    await sub.wait(BACKGROUND_CONTEXT);
+    const result = lastToolResultText((await root.context(BACKGROUND_CONTEXT)).messages);
+    assert.equal(remoteCalls, 1);
+    assert.equal(result.isError, !direct, result.text);
+    assert.match(result.text, direct ? new RegExp(String(size)) : /out of memory/i);
+    const cleanup = new AbortController();
+    t.after(() => cleanup.abort());
+    const download = () => globals[0]!.execute("https://example.org/large", {} as never, { abortSignal: cleanup.signal } as never);
+    await Promise.all([download(), download()]);
+  });
+}
 
 test("codemode parks at $0 on nested ask_human, leaves CodemodeRunDoc.result unset, survives >15m sleep and SQLite reopen, and replays journal", async (t) => {
   const wasm = await wasmPromise;
