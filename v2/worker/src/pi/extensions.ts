@@ -102,7 +102,6 @@ import type { TenantDO } from "../tenant-do.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import type { ToolApproval } from "../tool-identity.ts";
 import { ApiError, extractApiError, type CostSource } from "../types.ts";
-import { combineWebTools } from "../lib/web-tool-policy.ts";
 import { ChildRunSettled, DelegateSlotAvailable } from "./park-signals.ts";
 import type {
   AgentConfig,
@@ -117,7 +116,7 @@ import { createProviderRequestHook, responseCost, wasReasoningRetried, type Pend
 import { concreteModelId } from "../model-ids.ts";
 import { assertDelegateAllowed, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
 import { DEFAULT_HUMAN_INPUT_TTL_MS } from "../lib/codemode-park-policy.ts";
-import { resolveDelegateMaxParallel } from "../lib/agent-policy.ts";
+import { childPolicy, resolveDelegateMaxParallel } from "../lib/agent-policy.ts";
 import { provisionChildWorkspace } from "../lib/child-branch.ts";
 
 function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
@@ -2568,9 +2567,8 @@ export function createCamelRunDelegateExtension(
     // Real spend only (#1511): a rerun after a restart (#1444) and a parallel sibling both see the parent's real
     // remaining, never one another's unspent budget.
     const childSpendLimit = resolveChildSpendLimit(defCfg?.spendLimitUsd ?? config.spendLimitUsd);
-    const rawBuiltinTools = defCfg?.builtins ? defCfg.builtinTools : config.builtinTools;
-    const builtinTools = rawBuiltinTools?.filter((t) => !DELEGATE_TOOLS.has(t));
-    const webTools = combineWebTools(config.webTools, defCfg?.webTools ?? undefined) ?? null;
+    const policy = childPolicy(config, defCfg);
+    const builtinTools = policy.builtinTools?.filter(t => !DELEGATE_TOOLS.has(t));
     const workspace = hasWorkspacePolicy(config.workspace)
       ? config.workspace!
       : hasWorkspacePolicy(defCfg?.workspace ?? undefined)
@@ -2592,18 +2590,17 @@ export function createCamelRunDelegateExtension(
       tenantId: config.tenantId,
       key: childKey,
       model: args.model ?? defCfg?.model ?? config.model,
-      keyScope: defCfg?.keyScope !== undefined ? defCfg.keyScope : (config.keyScope ?? null),
+      keyScope: policy.keyScope,
       instructions: args.instructions ?? defCfg?.instructions ?? config.instructions,
       ...(language !== undefined ? { language } : {}),
       ...(defEntry?.slug ? { definition: defEntry.slug } : {}),
       builtins: (defCfg?.builtins ?? config.builtins).filter((b) => b !== "delegate"),
       // A child keeps its parent's (or its definition's) opt-out of the history tools.
       ...((defCfg?.history ?? config.history)?.enabled === false ? { history: { enabled: false as const } } : {}),
-      // A definition's own tool list applies with its suites; without suites the child takes the parent's.
       ...(builtinTools ? { builtinTools } : {}),
       network: config.network ?? defCfg?.network ?? null,
-      webTools,
-      webProviders: config.webProviders?.enabled === false ? config.webProviders : defCfg?.webProviders ?? config.webProviders,
+      webTools: policy.webTools,
+      webProviders: policy.webProviders,
       workspace,
       instanceType: config.instanceType ?? null,
       // A child's VM idles as long as its parent's does.
@@ -2652,6 +2649,7 @@ export function createCamelRunDelegateExtension(
     const childStub = getAgentStub(env, childAgent.id);
     const stepIdempotencyKey = park ? park.plan.idempotencyKey : ids?.idempotencyKey;
     const startBody = {
+      ...(policy.keyScope ? { keyScope: policy.keyScope } : {}),
       prompt: args.prompt,
       wait: false,
       admission: "queue" as const,
@@ -2980,7 +2978,8 @@ export function createCamelRunDelegateExtension(
       if (child.status === "archived") {
         throw new Error(`Child agent '${args.childId}' is archived and cannot receive messages`);
       }
-      const childSpendLimit = resolveChildSpendLimit(getConfig()?.spendLimitUsd);
+      const parent = getConfig();
+      const childSpendLimit = resolveChildSpendLimit(parent?.spendLimitUsd);
       const whileRunning = args.whileRunning === "steer" ? "steer" : "queue";
       if (whileRunning === "steer" && childSpendLimit !== undefined) {
         throw new ApiError(
@@ -2991,6 +2990,7 @@ export function createCamelRunDelegateExtension(
       }
       const out = await getAgentStub(options.env, child.childAgentId).startRun({
         prompt: args.prompt,
+        ...(parent?.keyScope ? { keyScope: parent.keyScope } : {}),
         whileRunning,
         ...(args.wait ? {} : { admission: "queue" as const }),
         wait: Boolean(args.wait ?? false),

@@ -18,7 +18,7 @@
 import { getAgentStub } from "../agent/shared.ts";
 import { startAgentDeletion } from "../agent-deletion.ts";
 import { CamelFsClient } from "../camelfs.ts";
-import { normalizeApprovalRequired, resolveAgentPolicy, splitSandboxInput } from "../lib/agent-policy.ts";
+import { childPolicy, normalizeApprovalRequired, resolveAgentPolicy, splitSandboxInput } from "../lib/agent-policy.ts";
 import { provisionChildWorkspace } from "../lib/child-branch.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultKeys } from "../crypto.ts";
 import { apiError } from "../lib/error-codes.ts";
@@ -28,7 +28,6 @@ import { normalizeSandboxEnvironment, sandboxBuildSpec } from "../lib/sandbox-en
 import { effectiveVmSize, normalizeInstanceType } from "../lib/vm-size.ts";
 import { normalizeVmIdleTimeout } from "../lib/vm-idle.ts";
 import { normalizeVmPrewarm } from "../lib/vm-prewarm.ts";
-import { combineWebTools } from "../lib/web-tool-policy.ts";
 import { assertSafeWebhookUrl } from "../lib/webhook-url.ts";
 import { hasWorkspacePolicy, isRestricted } from "../lib/workspace-access.ts";
 import { concreteModelId } from "../model-ids.ts";
@@ -70,6 +69,7 @@ export type SwarmProjectedParentConfig = Pick<
   | "keyScope"
   | "network"
   | "workspace"
+  | "builtinTools"
   | "webTools"
   | "webProviders"
   | "browser"
@@ -95,6 +95,7 @@ export function projectParentConfig(cfg: AgentConfig | SwarmProjectedParentConfi
     keyScope: cfg.keyScope,
     ...(cfg.network !== undefined ? { network: cfg.network } : {}),
     ...(cfg.workspace !== undefined ? { workspace: cfg.workspace } : {}),
+    ...(cfg.builtinTools !== undefined ? { builtinTools: cfg.builtinTools } : {}),
     ...(cfg.webProviders !== undefined ? { webProviders: cfg.webProviders } : {}),
     ...(cfg.webTools !== undefined ? { webTools: cfg.webTools } : {}),
     ...(cfg.browser !== undefined ? { browser: cfg.browser } : {}),
@@ -278,6 +279,7 @@ export function validateSwarmWorkerConfig(env: Env, cfg: Partial<SwarmWorkerConf
   if (cfg.approvalRequired !== undefined) {
     normalizeApprovalRequired(cfg.approvalRequired);
   }
+  if (cfg.webProviders !== undefined) normalizeWebProviders(cfg.webProviders);
   if (cfg.verify !== undefined && cfg.verify !== null) normalizeRunVerify(cfg.verify);
   resolveAgentPolicy(env, cfg as Partial<import("../types.ts").AgentUpsertInput>);
 }
@@ -468,12 +470,9 @@ async function resolveOrCreateWorkerAgent(
 
   const mergedInstructions =
     options?.instructions ?? overrides.instructions ?? defCfg?.instructions ?? "";
-  const mergedKeyScope =
-    overrides.keyScope !== undefined
-      ? overrides.keyScope
-      : defCfg?.keyScope !== undefined
-        ? defCfg.keyScope
-        : (parentCfg?.keyScope ?? null);
+  const policy = childPolicy(parentCfg,
+    { ...defCfg, ...resolvedDefPolicy }, { ...overrides, ...resolvedOverridePolicy });
+  const mergedKeyScope = policy.keyScope;
 
   // Builtins: ephemeral/inline workers receive ONLY what their definition or inline config explicitly
   // specifies, with minimal default `[]` (no inherited `delegate`, `swarm`, `workflows`, `bash`,
@@ -485,13 +484,7 @@ async function resolveOrCreateWorkerAgent(
     ? rawBuiltins.filter((b) => !RECURSIVE_SUITES.has(b))
     : [];
 
-  const rawBuiltinTools =
-    overrides.builtinTools !== undefined
-      ? overrides.builtinTools
-      : defCfg?.builtinTools;
-  const mergedBuiltinTools = rawBuiltinTools
-    ? rawBuiltinTools.filter((t) => !RECURSIVE_TOOL_NAMES.has(t))
-    : undefined;
+  const mergedBuiltinTools = policy.builtinTools?.filter(t => !RECURSIVE_TOOL_NAMES.has(t));
 
   // Preserve `approvalRequired` from definition (and allow overrides to add, never strip, approvals).
   const mergedApprovalRequired = [
@@ -510,9 +503,6 @@ async function resolveOrCreateWorkerAgent(
       : hasWorkspacePolicy(resolvedOverridePolicy.workspace ?? undefined)
         ? resolvedOverridePolicy.workspace!
         : null;
-  const mergedWebTools =
-    combineWebTools(parentCfg?.webTools, resolvedOverridePolicy.webTools ?? resolvedDefPolicy.webTools ?? undefined) ?? null;
-
   const mergedSandbox =
     overrides.sandbox !== undefined
       ? (resolvedOverridePolicy.sandbox ?? null)
@@ -733,8 +723,8 @@ async function resolveOrCreateWorkerAgent(
     tools: overrides.tools ?? defCfg?.tools ?? [],
     mcpServers: overrides.mcpServers ?? defCfg?.mcpServers ?? [],
     network: mergedNetwork,
-    webTools: mergedWebTools,
-    webProviders: parentCfg?.webProviders?.enabled === false ? parentCfg.webProviders : normalizeWebProviders(overrides.webProviders ?? defCfg?.webProviders ?? parentCfg?.webProviders ?? null),
+    webTools: policy.webTools,
+    webProviders: policy.webProviders,
     workspace: mergedWorkspace,
     ...((overrides.browser ?? defCfg?.browser ?? parentCfg?.browser)
       ? { browser: (overrides.browser ?? defCfg?.browser ?? parentCfg?.browser)! }
@@ -909,7 +899,9 @@ export async function executeSwarmChild(params: ExecuteSwarmChildParams): Promis
     forkTree: worker.forkTree,
   });
 
+  const parentScope = params.parentContext?.parentConfig.keyScope;
   const runBody: StartRunInput = {
+    ...(parentScope ? { keyScope: parentScope } : {}),
     prompt: params.prompt,
     idempotencyKey: params.idempotencyKey,
     wait: false,

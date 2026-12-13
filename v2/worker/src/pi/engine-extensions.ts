@@ -454,6 +454,11 @@ export function provisionRepoEarly(t: Engine, cfg: AgentConfig, trigger: Prewarm
   ));
 }
 
+function childParentConfig(t: Engine) {
+  const cfg = t.host.getConfig();
+  return { ...cfg, keyScope: toolKeyScope(t, cfg) ?? cfg.keyScope };
+}
+
 async function currentWebAccess(t: Engine, cfg: AgentConfig) {
   // A deferred TenantDO can still be on the previous release. Keep unrelated tools running.
   const state = await getTenantStub(t.host.env, cfg.tenantId).webProviderState(toolKeyScope(t, cfg)).catch(error => {
@@ -1292,7 +1297,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
       applyCodemodeCallers(
         createCamelRunDelegateExtension({
         env: t.host.env,
-        getConfig: () => t.host.getConfig(),
+        getConfig: () => childParentConfig(t),
         getRunId: () => getOrRehydrateActiveTracker(t)?.runId ?? "",
         onPark: ({ taskId, kind, until }) => {
           // Standalone workflow tool calls (`taskId === 0`) are not pi tasks and must not write `parked_waits`.
@@ -1453,7 +1458,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
       applyCodemodeCallers(
         createCamelRunSwarmExtension({
           env: t.host.env,
-          getConfig: () => t.host.getConfig(),
+          getConfig: () => childParentConfig(t),
           getRunId: () => getOrRehydrateActiveTracker(t)?.runId ?? "",
           getRunBudgetUsd: () => {
             const tracker = getOrRehydrateActiveTracker(t);

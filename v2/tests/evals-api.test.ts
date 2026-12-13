@@ -160,6 +160,13 @@ describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
     assert.equal(noBudget.status, 400);
     assert.match(noBudget.body.error.message, /budget/);
 
+    const badProviders = await api("POST", "/v2/evals/runs", {
+      evalSet: "triage", budget: { maxSpendUsd: 1 },
+      variants: [{ name: "a", config: { model: "mock/echo", webProviders: { order: ["unknown"] } } }],
+    });
+    assert.equal(badProviders.status, 400);
+    assert.match(badProviders.body.error.message, /webProviders/);
+
     const tooManyTrials = await api("POST", "/v2/evals/runs", {
       evalSet: "triage", trials: 11, budget: { maxSpendUsd: 1 }, variants: [{ name: "a", config: { model: "mock/echo" } }],
     });
@@ -188,7 +195,7 @@ describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
 
   it("runs an A/B test of two variants to the end, with per-variant summary and comparison", async () => {
     // Variant b is a copy of a real agent with a model override; the agent itself is never changed.
-    const agentPut = await api("PUT", "/v2/agents/triage-bot", { model: "mock/echo", builtins: [], instructions: "Be brief." });
+    const agentPut = await api("PUT", "/v2/agents/triage-bot", { model: "mock/echo", builtins: [], instructions: "Be brief.", webProviders: { enabled: false } });
     assert.ok(agentPut.status === 200 || agentPut.status === 201, JSON.stringify(agentPut.body));
 
     const started = await api("POST", "/v2/evals/runs", {
@@ -206,6 +213,8 @@ describe("/v2/evals: eval sets, A/B runs, comparisons", () => {
     assert.match(started.body.id, /^evr_/);
     assert.equal(started.body.evalSetVersion, 2);
     assert.equal(started.body.variants.length, 2);
+    const copied = await api("GET", `/v2/swarms/${started.body.variants[1].swarmId}`);
+    assert.deepEqual(copied.body.target.config.webProviders, { enabled: false });
     abRunId = started.body.id;
 
     const run = await waitForRun(abRunId);

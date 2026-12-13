@@ -15,7 +15,7 @@ import { modelPriceStatus, warmOpenRouterPrice } from "../pi/models.ts";
 import { createSwarm } from "../swarm/service.ts";
 import type { SwarmItemInput, SwarmWorkerConfig } from "../swarm/types.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { extractApiError, type AuthContext, type Env } from "../types.ts";
+import { normalizeWebProviders, extractApiError, type AuthContext, type Env } from "../types.ts";
 import { compareRuns } from "./aggregate.ts";
 import { codeVerifySpec, effectiveGraders, normalizeEvalSetInput } from "./graders.ts";
 import { evalsDoName, type StoredVariant } from "./store.ts";
@@ -53,7 +53,7 @@ const JUDGE_BUDGET_SHARE = 0.2;
 
 const VARIANT_CONFIG_KEYS: ReadonlySet<string> = new Set([
   "model", "instructions", "builtins", "builtinTools", "skills", "tools", "mcpServers", "thinkingLevel", "network",
-  "webTools", "sandbox", "instanceType", "keyScope", "language", "browser", "search",
+  "webTools", "webProviders", "sandbox", "instanceType", "keyScope", "language", "browser", "search",
 ]);
 
 export function evalsStub(env: Env, tenantId: string) {
@@ -123,6 +123,7 @@ function variantConfig(raw: unknown, field: string): EvalVariantConfig {
     }
   }
   const cfg = raw as EvalVariantConfig;
+  if (cfg.webProviders !== undefined) normalizeWebProviders(cfg.webProviders);
   if (cfg.model !== undefined && (typeof cfg.model !== "string" || !cfg.model.trim())) {
     throw apiError("invalid_request", `\`${field}.model\` must be a non-empty model id`);
   }
@@ -221,13 +222,15 @@ async function resolveVariant(env: Env, tenantId: string, v: NormalizedRunInput[
     mcpServers: state.mcpServers ?? [],
     ...(state.network ? { network: state.network } : {}),
     ...(state.workspace ? { workspace: state.workspace } : {}),
+    ...(state.webProviders ? { webProviders: state.webProviders } : {}),
     ...(state.webTools ? { webTools: state.webTools } : {}),
     ...(state.browser ? { browser: state.browser } : {}),
     ...(state.search ? { search: state.search } : {}),
     ...(state.sandbox ? { sandbox: state.sandbox } : {}),
     ...(state.instanceType ? { instanceType: state.instanceType } : {}),
   } as SwarmWorkerConfig;
-  return { ...base, ...(v.config as SwarmWorkerConfig) };
+  return { ...base, ...(v.config as SwarmWorkerConfig),
+    ...(state.webProviders?.enabled === false ? { webProviders: state.webProviders } : {}) };
 }
 
 /** Every model the run calls must have a price: an unpriced one is refused up front, never counted as $0. */

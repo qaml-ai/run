@@ -481,6 +481,12 @@ describe("Native /v2/swarms API and builtins: ['swarm'] leader tools", () => {
     const beforeList = await api<{ swarms: Array<{ id: string }> }>("GET", "/v2/swarms?limit=100");
     const beforeCount = beforeList.body.swarms.length;
 
+    const badProviders = await api("POST", "/v2/swarms", {
+      target: { config: { model: "mock/echo", webProviders: { order: ["unknown"] } } },
+      items: ["x"],
+    });
+    assert.equal(badProviders.status, 400);
+
     const badConcurrency = await api<{ error?: { code: string } }>("POST", "/v2/swarms", {
       target: { config: { model: "mock/echo", builtins: [] } },
       items: ["x"],

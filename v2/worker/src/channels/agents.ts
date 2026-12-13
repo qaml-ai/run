@@ -6,7 +6,7 @@ import { languageInput } from "../lib/language.ts";
 import { concreteModelId } from "../model-ids.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { extractApiError, type AgentUpsertInput, type Env } from "../types.ts";
+import { normalizeWebProviders, extractApiError, type AgentUpsertInput, type Env } from "../types.ts";
 import { assertCredentialsConfirmed, credentialsUnconfirmed, definitionAgentBindings } from "../credentials/native.ts";
 import { isPreNativeBindingRejection } from "../lib/egress-secrets.ts";
 
@@ -78,6 +78,8 @@ export async function ensureChannelAgent(
     builtinTools: resolved.builtinTools ?? null,
     approvalRequired: resolved.approvalRequired ?? [],
     network: resolved.network ?? null,
+    webTools: resolved.webTools ?? null,
+    webProviders: normalizeWebProviders(config.webProviders ?? null),
     workspace: resolved.workspace ?? null,
     sandbox: resolved.sandbox ?? null,
     instanceType: resolved.instanceType ?? null,
