@@ -203,3 +203,19 @@ test("secrets.required in the production Wrangler configs lists exactly producti
     assert.equal(config.secrets, undefined, `${file} has no secrets.required`);
   }
 });
+
+test("the split Worker reports the same missing and pending settings as the full manifest", async t => {
+  const { buildSplit } = await import("../scripts/split-build.mjs");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const outdir = mkdtempSync(join(tmpdir(), "health-settings-"));
+  t.after(() => rmSync(outdir, { recursive: true, force: true }));
+  await buildSplit({ entryPoints: { health: "worker/src/production-config.ts" }, outdir });
+  const bundled = await import(join(outdir, "health.js"));
+  const now = Date.now();
+  for (const env of [{}, { DEPLOYMENT_KIND: "self_host" }, Object.fromEntries(settings.map(s => [s.name, "set"]))]) {
+    assert.deepEqual(bundled.missingWorkerConfig(env), missingWorkerConfig(env));
+    assert.deepEqual(bundled.pendingWorkerConfig(env, now), pendingWorkerConfig(env, now));
+  }
+});
