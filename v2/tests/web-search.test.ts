@@ -204,18 +204,18 @@ describe("web_search providers (stubbed)", () => {
       { provider: "brave", code: "search_provider_failed", message: "brave answered HTTP 402" },
     ]);
     // Cloudflare fails, and the listed Brave answers.
-    const ai = fakeAi(() => new Response("{}", { status: 503 }));
+    const ai = fakeAi(() => new Response("{}", { status: 429 }));
     const braveUp = stubFetch({ brave: () => json(BRAVE_ANSWER) });
     const fromCf = await webSearch({ ...allKeys, AI: ai.AI }, { query: "q" }, { provider: "cloudflare-ceramic", fallback: ["brave"] }, { fetcher: braveUp.fetcher });
     assert.equal(fromCf.provider, "brave");
     assert.equal(fromCf.fallbackFrom?.[0]?.provider, "cloudflare-ceramic");
     assert.equal(fromCf.fallbackFrom?.[0]?.code, "search_provider_failed");
 
-    const allDown = stubFetch({ exa: () => json({}, 503), brave: () => json({}, 429), parallel: () => { throw new TypeError("fetch failed"); } });
+    const allDown = stubFetch({ exa: () => json({}, 403), brave: () => json({}, 429), parallel: () => { throw new TypeError("fetch failed"); } });
     await assert.rejects(
       webSearch(allKeys, { query: "q" }, { provider: "exa", fallback: ["brave", "parallel"] }, { fetcher: allDown.fetcher }),
       (err: unknown) => {
-        errCode("search_provider_failed", /every listed provider failed: exa \(search_provider_failed\): exa answered HTTP 503; brave \(search_provider_failed\): brave answered HTTP 429; parallel \(search_provider_failed\): parallel could not be reached/)(err);
+        errCode("search_provider_failed", /every listed provider failed: exa \(search_provider_failed\): exa answered HTTP 403; brave \(search_provider_failed\): brave answered HTTP 429; parallel \(search_provider_failed\): parallel could not be reached/)(err);
         assert.ok(!(err as Error).message.includes("exa-k") && !(err as Error).message.includes("brave-k"), "keys never reach the model");
         return true;
       },
@@ -280,6 +280,7 @@ describe("web_search in a run: billed per search at the provider's price", () =>
         if (url.pathname === "/exa") {
           const query = String(body.query ?? "");
           seen.push({ path: "/exa", key: req.headers["x-api-key"] as string | undefined, query });
+          if (query.includes("exa-rejected")) return send(429, { error: "rate limited" });
           if (query.includes("exa-down")) return send(500, { error: "down" });
           return send(200, { results: [{ title: "Exa result title", url: "https://example.com/exa", highlights: ["from exa"] }] });
         }
@@ -405,7 +406,7 @@ describe("web_search in a run: billed per search at the provider's price", () =>
     assert.equal(seen.at(-1)!.path, "/exa", "Brave is not asked without a fallback");
 
     const withFallback = await camel.agents.upsert("fallback-searcher", { model: "mock/default", builtins: ["web_search"], search: { provider: "exa", fallback: ["brave"] } });
-    const fellBack = await withFallback.run('again [CALL:web_search {"query":"exa-down please"}]');
+    const fellBack = await withFallback.run('again [CALL:web_search {"query":"exa-rejected please"}]');
     assert.equal(fellBack.status, "completed");
     assert.match(fellBack.text, /Brave result title/);
     assert.match(fellBack.text, /"provider":"brave"/);

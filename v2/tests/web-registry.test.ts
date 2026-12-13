@@ -28,7 +28,7 @@ test("web settings reject malformed lists, allow narrowing and preserve empty ch
 });
 
 test("only definite rejections advance the paid chain, even on legacy search", async () => {
-  for (const status of [400, 401, 402, 403, 429, 500, 503]) {
+  for (const status of [401, 402, 403, 429]) {
     const calls: string[] = [];
     const page = await executeWebFetch({ url }, { credential, fetcher: async input => {
       calls.push(new URL(String(input)).hostname);
@@ -39,7 +39,24 @@ test("only definite rejections advance the paid chain, even on legacy search", a
     assert.deepEqual(page.usage, { credits: 3 });
     assert.equal(page.pages[0]?.body, "abc");
   }
-  for (const response of [() => Response.json({}), () => Response.json({ creditsUsed: 1 }, { status: 503 }),
+  const lookups: string[] = [];
+  await assert.rejects(webSearch({}, { query: "q" }, { provider: "exa" }, {
+    web: { credential: async provider => { lookups.push(provider); throw new Error("unavailable"); } },
+  }), /credential lookup failed/);
+  assert.deepEqual(lookups, ["context"]);
+  const refused = Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" });
+  const fallback = await executeWebFetch({ url }, { credential, fetcher: async input => {
+    if (String(input).includes("context.dev")) throw refused;
+    return Response.json({ data: { markdown: "accepted" } });
+  } });
+  assert.equal(fallback.provider, "firecrawl");
+  for (const response of [
+    () => new Response(new ReadableStream({ start(controller) { controller.error(refused); } })),
+    ...[400, 408, 500, 502, 503].map(status => () => new Response(null, { status })),
+    () => new Response("x".repeat(5000), { status: 401 }),
+    () => new Response("short", { status: 403, headers: { "content-length": "100" } }),
+    () => Response.json({ creditsUsed: 1 }, { status: 429 }),
+    () => Response.json({}), () => Response.json({ creditsUsed: 1 }, { status: 503 }),
     () => new Response(null, { status: 504 }), () => new Response("malformed"), () => { throw new Error("timeout"); }]) {
     const calls: string[] = [];
     const page = await executeWebFetch({ url }, { credential, fetcher: async input => {
@@ -50,6 +67,10 @@ test("only definite rejections advance the paid chain, even on legacy search", a
     assert.deepEqual(calls, ["https://api.context.dev/v1/web/scrape", url]);
   }
   let calls = 0;
+  await assert.rejects(webSearch({ EXA_API_KEY: "test", BRAVE_SEARCH_API_KEY: "test" }, { query: "q" },
+    { provider: "exa", fallback: ["brave"] }, { fetcher: async () => { calls++; return new Response(null, { status: 503 }); } }), /503/);
+  assert.equal(calls, 1);
+  calls = 0;
   await assert.rejects(webSearch({ EXA_API_KEY: "test", BRAVE_SEARCH_API_KEY: "test" }, { query: "q" },
     { provider: "exa", fallback: ["brave"] }, { fetcher: async () => { calls++; return new Response("malformed"); } }), /other than JSON/);
   assert.equal(calls, 1);

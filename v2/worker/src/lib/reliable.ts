@@ -283,13 +283,14 @@ export class FetchError extends Error {
   readonly status?: number;
   readonly diagnostic?: string;
   readonly body?: string;
+  readonly incomplete?: boolean;
   readonly retryable: boolean;
   constructor(
     label: string,
     kind: FetchFailure,
     url: string,
     detail: string,
-    extra: { status?: number; diagnostic?: string; body?: string; cause?: unknown } = {},
+    extra: { status?: number; diagnostic?: string; body?: string; incomplete?: boolean; cause?: unknown } = {},
   ) {
     super(`${label}: ${detail} (${url})`, extra.cause === undefined ? undefined : { cause: extra.cause });
     this.name = "FetchError";
@@ -298,6 +299,7 @@ export class FetchError extends Error {
     this.url = url;
     if (extra.status !== undefined) this.status = extra.status;
     if (extra.diagnostic !== undefined) this.diagnostic = extra.diagnostic;
+    if (extra.incomplete) this.incomplete = true;
     if (extra.body !== undefined) this.body = extra.body;
     this.retryable =
       kind === "timeout" || kind === "transport" || (kind === "status" && (extra.status === 408 || extra.status === 429 || (extra.status ?? 0) >= 500));
@@ -412,7 +414,7 @@ async function readCapped(
   max: number,
   signal: AbortSignal | undefined,
   partial: boolean,
-): Promise<{ bytes: Uint8Array; aborted: boolean }> {
+): Promise<{ bytes: Uint8Array; aborted: boolean; truncated?: boolean }> {
   let aborted = false;
   if (!body) return { bytes: new Uint8Array(), aborted };
   if (signal?.aborted) {
@@ -462,7 +464,7 @@ async function readCapped(
     out.set(c, at);
     at += c.byteLength;
   }
-  return { bytes: out, aborted };
+  return { bytes: out, aborted, truncated: !completed };
 }
 
 /**
@@ -502,6 +504,7 @@ async function statusError(
     const read = await readCapped(res.body, opts.errorBodyBytes ?? 4096, signal, true);
     body = new TextDecoder().decode(read.bytes);
     if (read.aborted) note = ` (error body incomplete after ${errorBodyMs} ms)`;
+    else if (read.truncated || Number(res.headers.get("content-length")) > read.bytes.length) note = " (error body incomplete)";
   } catch (err) {
     note = ` (error body unreadable: ${err instanceof Error ? err.message : String(err)})`;
   } finally {
@@ -512,6 +515,7 @@ async function statusError(
     status: res.status,
     diagnostic,
     body: body || undefined,
+    incomplete: !!note,
   });
 }
 
@@ -563,12 +567,12 @@ export async function fetchChecked(input: RequestInfo | URL, opts: FetchCheckedR
   const callerSignal = opts.init?.signal ?? undefined;
   const signal = callerSignal ? AbortSignal.any([callerSignal, deadline.signal]) : deadline.signal;
   const timer = setTimeout(() => deadline.abort(new DeadlineError(label, opts.timeoutMs)), opts.timeoutMs);
-  const fail = (err: unknown): FetchError => {
+  const fail = (err: unknown, incomplete = false): FetchError => {
     if (err instanceof FetchError) return err;
     if (deadline.signal.aborted) return new FetchError(label, "timeout", url, `no response within ${opts.timeoutMs} ms`, { cause: err });
     if (callerSignal?.aborted) return new FetchError(label, "aborted", url, "aborted by the caller", { cause: callerSignal.reason ?? err });
     if (err instanceof StreamTooLargeError) return new FetchError(label, "too_large", url, err.message);
-    return new FetchError(label, "transport", url, `request failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+    return new FetchError(label, "transport", url, `request failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err, incomplete });
   };
   try {
     const doFetch = opts.fetch ?? ((i: RequestInfo | URL, init?: RequestInit) => fetch(i, init));
@@ -587,7 +591,7 @@ export async function fetchChecked(input: RequestInfo | URL, opts: FetchCheckedR
     try {
       bytes = await readStreamBounded(res.body, res.headers.get("content-length"), opts.maxBytes, signal);
     } catch (err) {
-      throw fail(err);
+      throw fail(err, true);
     }
     return {
       status: res.status,

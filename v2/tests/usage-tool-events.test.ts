@@ -60,7 +60,7 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
         }
         const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
         if (url.pathname === "/exa") {
-          if (String(body.query ?? "").includes("exa-down")) return send(500, { error: "down" });
+          if (String(body.query ?? "").includes("exa-down")) return send(429, { error: "down" });
           return send(200, { results: [{ title: "Exa result", url: "https://example.com/exa", highlights: ["exa"] }] });
         }
         if (url.pathname === "/brave") {

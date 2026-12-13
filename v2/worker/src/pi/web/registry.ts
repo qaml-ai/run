@@ -77,13 +77,14 @@ function payload(provider: WebProvider, op: Operation) {
     : { url, formats: [{ type: "screenshot", fullPage: !!op.fullPage }, ...(op.includeImages ? ["images"] : [])] };
 }
 
-export function rejectedStatus(status: number, body = "") {
+export function rejectedStatus(status: number, body = "", incomplete = false) {
   // A job receipt or charge overrides even an HTTP failure. A gateway timeout is ambiguous.
-  return status >= 400 && status !== 408 && status !== 504 &&
+  return !incomplete && [401, 402, 403, 429].includes(status) &&
     !/credits[_-]?(?:used|consumed)|job[_-]?id|scrapeId|"charged"\s*:\s*true/i.test(body);
 }
 
 export function refusedBeforeSend(error: unknown) {
+  if (error instanceof FetchError && (error.kind !== "transport" || error.incomplete)) return false;
   const cause = (error as { cause?: { cause?: { code?: string }; code?: string } })?.cause;
   return (cause?.cause?.code ?? cause?.code) === "ECONNREFUSED";
 }
@@ -105,7 +106,10 @@ export async function requestWeb(op: Operation, opts: WebOptions) {
     opts.signal?.throwIfAborted();
     const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(opts.signal ? [opts.signal] : [])]);
     const lookup = (rejected?: string) => withTimeout(() => credential(provider, rejected), timeoutMs, provider, { signal });
-    const auth = await lookup().catch(() => null);
+    const auth = await lookup().catch(() => {
+      opts.signal?.throwIfAborted();
+      throw new Error(provider + " credential lookup failed. Paid fallback stopped.");
+    });
     opts.signal?.throwIfAborted();
     if (!auth) continue;
     const base = provider === "context" ? "https://api.context.dev/v1/web/" : "https://api.firecrawl.dev/v2/";
@@ -119,7 +123,7 @@ export async function requestWeb(op: Operation, opts: WebOptions) {
     let result: Reply;
     try {
       const response = await send(auth.token).catch(async error => {
-        if (!auth.oauth || !(error instanceof FetchError) || error.status !== 401 || !rejectedStatus(401, error.body)) throw error;
+        if (!auth.oauth || !(error instanceof FetchError) || error.status !== 401 || !rejectedStatus(401, error.body, error.incomplete)) throw error;
         const refreshed = await lookup(auth.token).catch(() => null);
         if (!refreshed) throw error;
         return send(refreshed.token);
@@ -127,7 +131,7 @@ export async function requestWeb(op: Operation, opts: WebOptions) {
       result = response.json<Reply>();
     } catch (error) {
       opts.signal?.throwIfAborted();
-      if (error instanceof FetchError && ((error.status && rejectedStatus(error.status, error.body)) || refusedBeforeSend(error))) continue;
+      if (error instanceof FetchError && ((error.status && rejectedStatus(error.status, error.body, error.incomplete)) || refusedBeforeSend(error))) continue;
       throw new Error(provider + " may have accepted the request. Paid fallback stopped.");
     }
     const credits = result?.key_metadata?.credits_consumed ?? result?.creditsUsed ?? result?.data?.creditsUsed ?? result?.data?.metadata?.creditsUsed;

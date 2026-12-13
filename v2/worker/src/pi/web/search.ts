@@ -457,20 +457,20 @@ async function readJson(res: Response, id: SearchProviderId, signal: AbortSignal
 const ERROR_BODY_BYTES = 8 * 1024;
 const ERROR_BODY_MS = 2_000;
 
-function statusAttempt(status: number, body: string, id: SearchProviderId, query: string, secrets: string[]): Attempt {
+function statusAttempt(status: number, body: string, id: SearchProviderId, query: string, secrets: string[], incomplete = false): Attempt {
   const detail = scrubProviderMessage(errorText(body), query, secrets);
-  return new Attempt("search_provider_failed", `${id} answered HTTP ${status}${detail ? ` (${detail})` : ""}`, !rejectedStatus(status, body));
+  return new Attempt("search_provider_failed", `${id} answered HTTP ${status}${detail ? ` (${detail})` : ""}`, !rejectedStatus(status, body, incomplete));
 }
 
 /** A failed binding answer: its reason from at most ERROR_BODY_BYTES, read for at most ERROR_BODY_MS. */
 async function failedStatus(res: Response, id: SearchProviderId, query: string, secrets: string[]): Promise<Attempt> {
-  const body = await bounded(readResponseBytesBounded(res, ERROR_BODY_BYTES), id, ERROR_BODY_MS, undefined)
-    .then((bytes) => utf8Decoder.decode(bytes))
+  const bytes = await bounded(readResponseBytesBounded(res, ERROR_BODY_BYTES), id, ERROR_BODY_MS, undefined)
     .catch(() => {
       res.body?.cancel().catch(() => {});
-      return "";
+      return null;
     });
-  return statusAttempt(res.status, body, id, query, secrets);
+  return statusAttempt(res.status, bytes ? utf8Decoder.decode(bytes) : "", id, query, secrets,
+    !bytes || Number(res.headers.get("content-length")) > bytes.length);
 }
 
 /** Resolves with `p`, or fails at `timeoutMs` or on the caller's abort (for the binding, which takes no signal). */
@@ -539,7 +539,7 @@ async function attemptDirect(
   try {
     cred = await credentials(id);
   } catch (err) {
-    if (err instanceof WebSearchError) throw new Attempt(err.code, err.message.replace(/^[a-z_]+: /, ""));
+    if (err instanceof WebSearchError) throw new Attempt(err.code, err.message.replace(/^[a-z_]+: /, ""), err.code === "search_provider_lookup_failed");
     throw err;
   }
   const endpoint = cred.source === "tenant" && cred.baseUrl ? tenantEndpoint(env, id, cred.baseUrl) : searchEndpoint(env, id);
@@ -562,7 +562,7 @@ async function attemptDirect(
   } catch (err) {
     if (!(err instanceof FetchError)) throw err;
     if (err.kind === "aborted") throw err.cause ?? err;
-    if (err.kind === "status") throw statusAttempt(err.status!, err.body ?? "", id, query, secrets);
+    if (err.kind === "status") throw statusAttempt(err.status!, err.body ?? "", id, query, secrets, err.incomplete);
     if (err.kind === "too_large") {
       throw nonJsonAttempt(id);
     }

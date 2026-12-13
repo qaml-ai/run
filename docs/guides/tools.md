@@ -399,8 +399,8 @@ Context.dev OAuth connection. An explicit key takes priority over OAuth. Removin
 A rejected OAuth token can refresh once on HTTP 401.
 
 **Fallback and charges.** A missing credential, a connection refused before sending, or a definite
-HTTP rejection (including 401, 402, 403, 429 and server errors without charge evidence) permits another
-paid attempt. A timeout, HTTP 408 or 504, a job or charge receipt, or any 2xx response stops paid fallback,
+HTTP rejection (only a complete 401, 402, 403 or 429 without charge evidence) permits another
+paid attempt. A timeout, any 5xx, an incomplete response, a job or charge receipt, or any 2xx stops paid fallback,
 even for empty or invalid results. Only `web_fetch` can still try the free direct path. A later tool call
 is a new request. Provider credits appear in `usage.credits` when reported. camelRun charges $0 for BYOK.
 
