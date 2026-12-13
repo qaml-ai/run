@@ -89,33 +89,47 @@ export function detectRepetitionLoop(
     minCycles?: number;
   },
 ): RepetitionMatch | null {
+  return detectTail(text, text.length, opts);
+}
+
+function detectTail(
+  text: string,
+  windowChars: number,
+  opts?: Parameters<typeof detectRepetitionLoop>[1],
+): RepetitionMatch | null {
   const minSpan = opts?.minSpanChars ?? REPEAT_MIN_SPAN_CHARS;
   const maxPeriod = opts?.maxPeriodChars ?? REPEAT_MAX_PERIOD_CHARS;
   const minCycles = opts?.minCycles ?? REPEAT_MIN_CYCLES;
-  const len = text.length;
+  const len = Math.min(text.length, windowChars);
   if (len < minSpan) return null;
 
-  const upperPeriod = Math.min(maxPeriod, Math.floor(len / minCycles));
-  const lastIdx = len - 1;
-  const lastChar = text.charCodeAt(lastIdx);
-  const prevChar = text.charCodeAt(lastIdx - 1);
-
+  const upperPeriod = Math.min(maxPeriod, Math.floor(len / minCycles), len - 1);
+  if (!(upperPeriod >= 1)) return null;
+  const last = text.length - 1;
+  // matched(p) is z[p] of the reversed window. Reuse the prefix match in [left, right).
+  // Successful extensions advance the frontier, so total work is O(len + upperPeriod) (CE-127).
+  const z = new Int32Array(upperPeriod + 1);
+  let left = 0;
+  let right = 0;
   for (let period = 1; period <= upperPeriod; period++) {
-    // Fast O(1) rejection on last, second-to-last, and midpoint characters before scanning.
-    if (text.charCodeAt(lastIdx - period) !== lastChar) continue;
-    if (period > 1 && text.charCodeAt(lastIdx - 1 - period) !== prevChar) continue;
-    const mid = period >> 1;
-    if (mid > 1 && text.charCodeAt(lastIdx - mid) !== text.charCodeAt(lastIdx - mid - period)) continue;
-
-    const maxCheck = len - period;
-    let matched = 0;
-    while (matched < maxCheck && text.charCodeAt(lastIdx - matched) === text.charCodeAt(lastIdx - matched - period)) {
+    let matched = period < right ? Math.min(z[period - left]!, right - period) : 0;
+    while (period + matched < len && text.charCodeAt(last - matched) === text.charCodeAt(last - period - matched)) {
       matched++;
+    }
+    z[period] = matched;
+    if (period + matched > right) {
+      left = period;
+      right = period + matched;
     }
     const spanChars = matched + period;
     if (spanChars >= minSpan) {
       const cycles = Math.floor(spanChars / period);
       if (cycles >= minCycles) {
+        // Only sub-two-cycle options can qualify without covering the old suffix probes.
+        if (matched < period) {
+          const mid = period >> 1;
+          if (matched < 2 || (mid > 1 && text.charCodeAt(last - mid) !== text.charCodeAt(last - period - mid))) continue;
+        }
         return { period, cycles, spanChars };
       }
     }
@@ -142,8 +156,8 @@ function observeToolArgs(state: ChannelState, delta: string): RepetitionMatch | 
     state.charsSinceCheck += size;
     if (state.charsSinceCheck < TOOL_INTERVAL) break;
     state.charsSinceCheck = 0;
-    state.tail = state.tail.slice(-TOOL_WINDOW);
-    const match = detectRepetitionLoop(state.tail, TOOL_LOOP);
+    if (state.tail.length > 2 * TOOL_WINDOW) state.tail = state.tail.slice(-TOOL_WINDOW);
+    const match = detectTail(state.tail, TOOL_WINDOW, TOOL_LOOP);
     if (!match) continue;
     // Even exact runs can be base64 (zero-filled files), indentation, repeated rows, JSON or markup.
     // Inspect two cycles so an escaped newline split across the period boundary still matches.
@@ -181,8 +195,11 @@ export class RunawayOutputGuard {
 
     let match: RepetitionMatch | null = null;
     if (channel === "toolcall") {
-      const state = this.toolArgs.get(ev.contentIndex) ?? { tail: "", charsSinceCheck: 0 };
-      this.toolArgs.set(ev.contentIndex, state);
+      let state = this.toolArgs.get(ev.contentIndex);
+      if (!state) {
+        state = { tail: "", charsSinceCheck: 0 };
+        this.toolArgs.set(ev.contentIndex, state);
+      }
       match = observeToolArgs(state, delta);
     } else {
       const state = this.channels[channel];
@@ -191,10 +208,10 @@ export class RunawayOutputGuard {
 
       if (state.charsSinceCheck >= REPEAT_CHECK_INTERVAL_CHARS && state.tail.length >= REPEAT_MIN_SPAN_CHARS) {
         state.charsSinceCheck = 0;
-        if (state.tail.length > REPEAT_WINDOW_CHARS) {
-          state.tail = state.tail.slice(state.tail.length - REPEAT_WINDOW_CHARS);
+        if (state.tail.length > 2 * REPEAT_WINDOW_CHARS) {
+          state.tail = state.tail.slice(-REPEAT_WINDOW_CHARS);
         }
-        match = detectRepetitionLoop(state.tail);
+        match = detectTail(state.tail, REPEAT_WINDOW_CHARS);
       }
     }
     if (match) {
