@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { z } from "zod";
 import { browserRunQuickAction, type QuickActionName } from "./bindings/browser.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "./lib/browser-defaults.ts";
 import { cdpQuickAction, type CdpEndpoint, type CdpSocketOpener } from "./lib/cdp.ts";
@@ -309,102 +310,59 @@ export function cdpBrowserProvider(endpoint: CdpEndpoint, options: { openSocket?
   };
 }
 
-export interface BrowserUseOptions {
-  proxyCountryCode?: string | null;
-  profileId?: string;
-  solveCaptchas?: boolean;
-  enableRecording?: boolean;
-  timeoutMinutes?: number;
-}
+const browserOverrides = z.object({
+  proxyCountryCode: z.string().regex(/^[a-z]{2}$/).nullable().optional(),
+  profileId: z.string().min(1).refine(id => id.trim() === id).optional(),
+});
+
+const browserUseOptions = browserOverrides.extend({
+  solveCaptchas: z.boolean().optional(),
+  enableRecording: z.boolean().optional(),
+  timeoutMinutes: z.number().int().min(1).max(240).optional(),
+});
+const browserUseKeys = browserUseOptions.keyof().options;
+export type BrowserUseOptions = z.infer<typeof browserUseOptions>;
 
 export function browserUseOverrides(proxyCountryCode: unknown, profileId: unknown): BrowserUseOptions {
-  if (proxyCountryCode !== undefined && proxyCountryCode !== null && (typeof proxyCountryCode !== "string" || !/^[a-z]{2}$/.test(proxyCountryCode))) {
-    throw new ApiError(400, "invalid_request", "proxyCountryCode must be a two-letter lowercase country code or null");
-  }
-  if (profileId !== undefined && (typeof profileId !== "string" || !profileId.trim() || profileId.trim() !== profileId)) {
-    throw new ApiError(400, "invalid_request", "profileId must be a non-empty Browser Use profile id");
-  }
-  return {
-    ...(proxyCountryCode !== undefined ? { proxyCountryCode } : {}),
-    ...(profileId !== undefined ? { profileId } : {}),
-  };
+  const result = browserOverrides.safeParse({
+    ...(proxyCountryCode !== undefined && { proxyCountryCode }),
+    ...(profileId !== undefined && { profileId }),
+  });
+  if (!result.success) throw new ApiError(400, "invalid_request", result.error.issues[0]!.path[0] === "profileId"
+    ? "profileId must be a non-empty Browser Use profile id"
+    : "proxyCountryCode must be a two-letter lowercase country code or null");
+  return result.data;
 }
 
-/**
- * An agent's `browser` setting: which provider, for Browser Run the default engine, and for interactive sessions
- * whether `browser_evaluate` is allowed, which tenant credential records (`browser-credential-<name>`) the agent's
- * sessions use, how many sessions it may keep open and their default idle timeout.
- */
-export interface BrowserConfig extends BrowserUseOptions {
-  provider: BrowserProviderId;
-  engine?: BrowserEngine;
-  evaluate?: boolean;
-  credentials?: string[];
-  maxSessions?: number;
-  idleTimeoutSeconds?: number;
-}
+/** Shared by REST and hosted MCP. Null clears the setting. */
+export const browserConfigSchema = z.strictObject({
+  provider: z.enum(["cloudflare", "cdp", "browser-use"]),
+  engine: z.enum(["kitesurf", "chromium"]).optional(),
+  ...browserUseOptions.shape,
+  evaluate: z.boolean().optional(),
+  credentials: z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,62}$/)).max(20).optional(),
+  maxSessions: z.number().int().min(1).max(10).optional(),
+  idleTimeoutSeconds: z.number().min(30).max(1200).optional(),
+}).refine(o => o.provider === "cloudflare" || o.engine === undefined, {
+  path: ["engine"], message: "applies to Cloudflare Browser Run only",
+}).refine(o => o.provider === "browser-use" || browserUseKeys.every(key => o[key] === undefined), {
+  message: "Browser Use options apply only to browser-use",
+}).nullable();
 
-const BROWSER_USE_KEYS = ["proxyCountryCode", "profileId", "solveCaptchas", "enableRecording", "timeoutMinutes"];
-const BROWSER_CONFIG_KEYS = [...BROWSER_USE_KEYS, "provider", "engine", "evaluate", "credentials", "maxSessions", "idleTimeoutSeconds"];
+export type BrowserConfig = NonNullable<z.infer<typeof browserConfigSchema>>;
 
-/** Validates an agent's or definition's `browser` (400 `invalid_request`); `null` clears it. */
 export function normalizeBrowserConfig(raw: unknown): BrowserConfig | null {
-  if (raw === null) return null;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new ApiError(400, "invalid_request", "`browser` must be an object like { provider: \"cloudflare\", engine: \"kitesurf\" } or null");
+  const result = browserConfigSchema.safeParse(raw);
+  if (!result.success) {
+    const issue = result.error.issues[0]!;
+    const message = issue.code === "unrecognized_keys" ? `browser.${issue.keys[0]} is not a setting`
+      : `${["browser", ...issue.path].join(".")} ${issue.message}`;
+    throw new ApiError(400, "invalid_request", message);
   }
-  const o = raw as Record<string, unknown>;
-  for (const k of Object.keys(o)) {
-    if (!BROWSER_CONFIG_KEYS.includes(k)) throw new ApiError(400, "invalid_request", `\`browser.${k}\` is not a setting (${BROWSER_CONFIG_KEYS.join(", ")})`);
-  }
-  if (o.provider !== "cloudflare" && o.provider !== "cdp" && o.provider !== "browser-use") {
-    throw new ApiError(400, "invalid_request", "`browser.provider` must be \"cloudflare\", \"cdp\" or \"browser-use\"");
-  }
-  if (o.engine !== undefined && o.engine !== "kitesurf" && o.engine !== "chromium") {
-    throw new ApiError(400, "invalid_request", "`browser.engine` must be \"kitesurf\" or \"chromium\"");
-  }
-  if (o.provider !== "cloudflare" && o.engine !== undefined) {
-    throw new ApiError(400, "invalid_request", "`browser.engine` applies to Cloudflare Browser Run only");
-  }
-  const options: BrowserUseOptions = {};
-  if (o.provider === "browser-use") {
-    Object.assign(options, browserUseOverrides(o.proxyCountryCode, o.profileId));
-    for (const key of ["solveCaptchas", "enableRecording"] as const) {
-      if (o[key] === undefined) continue;
-      if (typeof o[key] !== "boolean") throw new ApiError(400, "invalid_request", `browser.${key} must be a boolean`);
-      options[key] = o[key];
-    }
-    if (o.timeoutMinutes !== undefined) {
-      const minutes = o.timeoutMinutes;
-      if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > 240) {
-        throw new ApiError(400, "invalid_request", "browser.timeoutMinutes must be an integer from 1 to 240");
-      }
-      options.timeoutMinutes = minutes;
-    }
-  } else if (BROWSER_USE_KEYS.some((key) => o[key] !== undefined)) {
-    throw new ApiError(400, "invalid_request", `${BROWSER_USE_KEYS.join(", ")} apply only to browser-use`);
-  }
-  if (o.evaluate !== undefined && typeof o.evaluate !== "boolean") throw new ApiError(400, "invalid_request", "`browser.evaluate` must be a boolean");
-  if (o.credentials !== undefined) {
-    if (!Array.isArray(o.credentials) || o.credentials.length > 20 || o.credentials.some((c) => typeof c !== "string" || !/^[a-z0-9][a-z0-9_-]{0,62}$/.test(c))) {
-      throw new ApiError(400, "invalid_request", "`browser.credentials` must list up to 20 credential names (the part after `browser-credential-` of a provider record)");
-    }
-  }
-  if (o.maxSessions !== undefined && (typeof o.maxSessions !== "number" || !Number.isInteger(o.maxSessions) || o.maxSessions < 1 || o.maxSessions > 10)) {
-    throw new ApiError(400, "invalid_request", "`browser.maxSessions` must be an integer from 1 to 10");
-  }
-  if (o.idleTimeoutSeconds !== undefined && (typeof o.idleTimeoutSeconds !== "number" || o.idleTimeoutSeconds < 30 || o.idleTimeoutSeconds > 1200)) {
-    throw new ApiError(400, "invalid_request", "`browser.idleTimeoutSeconds` must be from 30 to 1200 (Browser Run closes a session idle for 20 minutes)");
-  }
-  return {
-    provider: o.provider,
-    ...options,
-    ...(o.engine ? { engine: o.engine as BrowserEngine } : {}),
-    ...(typeof o.evaluate === "boolean" ? { evaluate: o.evaluate } : {}),
-    ...(Array.isArray(o.credentials) ? { credentials: [...new Set(o.credentials as string[])] } : {}),
-    ...(typeof o.maxSessions === "number" ? { maxSessions: o.maxSessions } : {}),
-    ...(typeof o.idleTimeoutSeconds === "number" ? { idleTimeoutSeconds: Math.round(o.idleTimeoutSeconds) } : {}),
-  };
+  const config = result.data;
+  if (config?.credentials) config.credentials = [...new Set(config.credentials)];
+  if (config?.idleTimeoutSeconds !== undefined) config.idleTimeoutSeconds = Math.round(config.idleTimeoutSeconds);
+  return config;
 }
 
 /**

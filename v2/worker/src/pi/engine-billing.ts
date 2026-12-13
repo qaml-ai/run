@@ -304,9 +304,9 @@ export function recordBrowserUsage(t: Engine, usage: BrowserUsage, callId: strin
  * An interactive session's one `usage.tool_recorded` browser event, sent when its time is billed at close wherever that
  * is (the opening run, a later run, the idle reaper, the opening run's end, agent delete), on the identity stored when
  * it opened: `runId` is the opening run, `closedInRunId` a later run it closed in, `closedBy` how it closed, `idleMs`
- * its open time with no action in flight. Its id is
- * the one a close in the opening run always had (`evt_usage_browser_session%3A<id>_0_<openingRunId>`), so a retried
- * bill or delivery is one event. A session opened by a run without an actor sends none, as that run's model responses.
+ * its open time with no action in flight.
+ * The instance id survives retries and distinguishes reopens. Older bills keep their original 0.
+ * Sessions opened without an actor send no event.
  */
 export function enqueueSessionUsageEvent(t: Engine, cfg: AgentConfig, session: SessionBill, fields: { callId: string; costUsd: number } & Record<string, unknown>): void {
   const { identity, ownerRunId, runId } = session;
@@ -328,7 +328,7 @@ export function enqueueSessionUsageEvent(t: Engine, cfg: AgentConfig, session: S
       cost: { usd: fields.costUsd, source: "catalog" },
     },
     {
-      eventId: `evt_usage_browser_${encodeURIComponent(fields.callId)}_0_${ownerRunId}`,
+      eventId: `evt_usage_browser_${encodeURIComponent(fields.callId)}_${session.instanceId ?? 0}_${ownerRunId}`,
       retry: "server_errors",
       outlivesAgent: session.closedBy === "agent_delete",
     },

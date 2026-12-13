@@ -282,9 +282,8 @@ session can be billed up to that alarm's delay (about 30 seconds) more than its 
 
 A session name can be used again as soon as its session is closed. The closed session stays in `browser_sessions` for
 24 hours under its own id (`<name>~<8 hex>`), with its own bill; the name opens a new session. If the earlier close is
-still finishing, `browser_open` answers `409 browser_session_closing`: try again. The one limit: when the same run
-closes a name and opens it again, both sessions are billed, but their `usage.tool_recorded` events share the envelope
-`id` (`evt_usage_browser_session%3A<name>_0_<runId>`), so a receiver that counts each `id` once sees the first only.
+still finishing, `browser_open` answers `409 browser_session_closing`. Try again after it finishes.
+Each open gets a distinct `usage.tool_recorded` envelope id even when one run reuses a name. Retries keep that id.
 
 ## Deploying into your own Cloudflare account
 

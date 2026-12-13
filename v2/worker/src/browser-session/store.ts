@@ -44,6 +44,8 @@ export interface SessionUsageIdentity {
 }
 
 export interface SessionRow {
+  /** Unique per open, absent on rows and pending bills from before CE-122. */
+  instanceId?: string;
   id: string;
   provider: BrowserProviderId;
   providerState?: ProviderState;
@@ -90,6 +92,7 @@ export interface SessionRow {
 }
 
 type Row = {
+  instance_id: string | null;
   id: string;
   provider: string;
   engine: string;
@@ -136,6 +139,7 @@ export class BrowserSessionStore {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS browser_sessions (
         id TEXT PRIMARY KEY,
+        instance_id TEXT,
         provider TEXT NOT NULL,
         engine TEXT NOT NULL,
         remote_id TEXT,
@@ -202,12 +206,14 @@ export class BrowserSessionStore {
     if (!columns.some((c) => c.name === "connected_since")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN connected_since INTEGER");
     if (!columns.some((c) => c.name === "run_settled_at")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN run_settled_at INTEGER");
     if (!columns.some((c) => c.name === "provider_state_json")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN provider_state_json TEXT");
+    if (!columns.some(c => c.name === "instance_id")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN instance_id TEXT");
     this.ready = true;
   }
 
   private fromRow(r: Row): SessionRow {
     return {
       id: r.id,
+      instanceId: r.instance_id ?? undefined,
       provider: r.provider as SessionRow["provider"],
       engine: r.engine as SessionRow["engine"],
       remoteId: r.remote_id,
@@ -244,14 +250,14 @@ export class BrowserSessionStore {
     this.sql.exec(
       `INSERT INTO browser_sessions (id, provider, engine, remote_id, status, ephemeral, run_id, profile, emulation_json, target_id, url, title,
         idle_ms, created_at, acquired_at, last_used_at, closed_at, close_reason, sealed_state, snapshot_json, cleanup_json, ref_floor, usage_identity_json,
-        usd_per_hour, active_ms, connected_ms, connected_since, run_settled_at, provider_state_json)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)`,
+        usd_per_hour, active_ms, connected_ms, connected_since, run_settled_at, provider_state_json, instance_id)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)`,
       s.id, s.provider, s.engine, s.remoteId, s.status, s.ephemeral ? 1 : 0, s.runId, s.profile, JSON.stringify(s.emulation),
       s.targetId, s.url, s.title, s.idleMs, s.createdAt, s.acquiredAt, s.lastUsedAt, s.closedAt, s.closeReason, s.sealedState,
       s.snapshot ? JSON.stringify(s.snapshot) : null, s.cleanup.length ? JSON.stringify(s.cleanup) : null, s.refFloor,
       s.usageIdentity ? JSON.stringify(s.usageIdentity) : null,
       s.usdPerHour ?? null, s.activeMs ?? 0, s.connectedMs ?? 0, s.connectedSince ?? null, s.runSettledAt ?? null,
-      s.providerState ? JSON.stringify(s.providerState) : null,
+      s.providerState ? JSON.stringify(s.providerState) : null, s.instanceId ?? null,
     );
   }
 
@@ -285,7 +291,7 @@ export class BrowserSessionStore {
   }
 
   /** Updates the given fields of a session. */
-  update(id: string, patch: Partial<Omit<SessionRow, "id">>): void {
+  update(id: string, patch: Partial<Omit<SessionRow, "id" | "instanceId">>): void {
     this.ensure();
     const cols: string[] = [];
     const vals: unknown[] = [];

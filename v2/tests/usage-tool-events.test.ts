@@ -52,7 +52,7 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
           deliveries.push({ path: url.pathname, headers: req.headers, body: raw, event });
           // A receiver that refuses the new type: its 4xx is final.
           if (url.pathname === "/hook-refuse") return send(400, { error: "unknown event type" });
-          if (url.pathname === "/hook-tool" && !failedOnce.has(event.id)) {
+          if (url.pathname === "/hook-tool" && event.data.closedBy !== "agent_delete" && !failedOnce.has(event.id)) {
             failedOnce.add(event.id);
             return send(500, { error: "try again" });
           }
@@ -357,16 +357,19 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
         browser: { provider: "cdp" },
         toolIdentity: { subject: "owner", context: CONTEXT },
       });
-      const run = await agent.run(
-        '[CALL:browser_open({"url":"https://app.test/home","name":"s1"})] [CALL:browser_snapshot({"session":"s1"})] [CALL:browser_close({"session":"s1"})]',
-        { actor: "user-6" },
-      );
+      const cycle = '[CALL:browser_open({"url":"https://app.test/home","name":"s1"})] [CALL:browser_snapshot({"session":"s1"})] [CALL:browser_close({"session":"s1"})]';
+      const run = await agent.run([cycle, cycle].join(" "), { actor: "user-6" });
       assert.equal(run.status, "completed", JSON.stringify(run.error));
       assert.match(run.text, /Closed browser session 's1'/);
-      const ev = single(await eventsOf(run.id, "browser", 1));
-      const callId = ev.data.callId as string;
-      assert.match(callId, /^session:/, "a session's time is named by its session, not a tool call");
-      assert.equal(ev.id, `evt_usage_browser_${encodeURIComponent(callId)}_0_${run.id}`);
+      const received = await eventsOf(run.id, "browser", 2);
+      const ids = new Set(received.map(d => d.event.id));
+      assert.equal(ids.size, 2, "both closes survive outbox dedupe");
+      for (const id of ids) {
+        const event = single(received.filter(d => d.event.id === id));
+        assert.equal(event.data.callId, "session:s1");
+        assert.match(id, new RegExp(`^evt_usage_browser_session%3As1_[a-f0-9-]{36}_${run.id}$`));
+      }
+      const ev = received[0]!.event;
       assert.equal(ev.data.actor, "user-6");
       assert.equal(ev.data.provider, "cdp");
       assert.equal(ev.data.engine, "cdp");
@@ -378,9 +381,9 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
       assert.equal(typeof ev.data.idleMs, "number", "a session's event says how long it sat idle");
       assert.ok((ev.data.idleMs as number) >= 0 && (ev.data.idleMs as number) <= (ev.data.browserMs as number));
       assert.equal(ev.data.closedInRunId, undefined, "closed in the run that opened it");
-      // The session tools themselves bill nothing per call: the close is the run's only browser event.
+      // The session tools themselves bill nothing per call: only the two closes emit events.
       await new Promise((r) => setTimeout(r, 1_000));
-      assert.equal(new Set(deliveries.filter((d) => d.event.data.runId === run.id && d.event.data.kind === "browser").map((d) => d.event.id)).size, 1);
+      assert.equal(new Set(deliveries.filter((d) => d.event.data.runId === run.id && d.event.data.kind === "browser").map((d) => d.event.id)).size, 2);
 
       // With sessions on, the stateless form (url, no session) is still one Quick Action and one event per response.
       const cfAgent = await other.agents.upsert("session-stateless", { model: "mock/default", builtins: ["browser"], toolIdentity: { subject: "owner", context: CONTEXT } });
@@ -424,7 +427,7 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
       assert.equal(opener.status, "completed", JSON.stringify(opener.error));
       const identity = { agentId: agent.id, runId: opener.id, actor: "user-7", context: CONTEXT, kind: "browser", model: "browser:cdp", provider: "cdp", engine: "cdp", billingMode: "byok", costUsd: 0 };
       const expectEvent = (ev: Delivery["event"], name: string, extra: Record<string, unknown>) => {
-        assert.equal(ev.id, `evt_usage_browser_${encodeURIComponent(`session:${name}`)}_0_${opener.id}`, "the id a close in the opening run has");
+        assert.match(ev.id, new RegExp(`^evt_usage_browser_session%3A${name}_[a-f0-9-]{36}_${opener.id}$`));
         assert.equal(typeof ev.data.browserMs, "number");
         assert.equal(typeof ev.data.idleMs, "number");
         const { browserMs: _ms, idleMs: _idle, ...rest } = ev.data;
@@ -458,12 +461,11 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
       const doomed = await other.agents.upsert("late-sessions-deleted", spec);
       const doomedRun = await doomed.run('[CALL:browser_open({"url":"https://app.test/home","name":"gone"})]', { actor: "user-10" });
       assert.equal(doomedRun.status, "completed", JSON.stringify(doomedRun.error));
-      failedOnce.add(`evt_usage_browser_${encodeURIComponent("session:gone")}_0_${doomedRun.id}`);
       await doomed.delete();
       const deadline = Date.now() + 20_000;
       while (sessionEvents("gone").length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
       const gone = single(sessionEvents("gone"));
-      assert.equal(gone.id, `evt_usage_browser_${encodeURIComponent("session:gone")}_0_${doomedRun.id}`);
+      assert.match(gone.id, new RegExp(`^evt_usage_browser_session%3Agone_[a-f0-9-]{36}_${doomedRun.id}$`));
       assert.equal(gone.data.runId, doomedRun.id);
       assert.equal(gone.data.actor, "user-10");
       assert.equal(gone.data.closedBy, "agent_delete");
