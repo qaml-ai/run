@@ -100,8 +100,10 @@ export class ContextConnection {
         await this.queueRevocation(grant);
         throw apiError("invalid_request", "Context.dev authorization cancelled");
       }
+      const displaced = this.kv.get<Grant>(tokenKey);
       this.kv.delete(reconnectKey);
       this.kv.put(tokenKey, grant);
+      if (displaced) await this.queueRevocation(displaced);
     } finally {
       if (this.kv.get<Pending>(pendingKey)?.hash === hash) this.kv.delete(pendingKey);
     }
@@ -123,10 +125,13 @@ export class ContextConnection {
       const sealed = await sealSecret(JSON.stringify({ access, refresh }), vaultKeys(this.env));
       return { sealed, version: crypto.randomUUID(), expiresAt: Date.now() + expires_in * 1000 };
     } catch (error) {
-      if (version && error instanceof FetchError && (error.status === 400 || error.status === 401)) {
+      if (error instanceof FetchError && (error.status === 400 || error.status === 401)) {
         let reason: unknown;
         try { reason = JSON.parse(error.body ?? "").error; } catch { /* An unreadable response proves nothing. */ }
-        if ((reason === "invalid_grant" || reason === "invalid_client") && this.kv.get<Grant>(tokenKey)?.version === version) {
+        if (reason === "invalid_client") {
+          throw apiError("context_oauth_not_configured", "Context.dev rejected the OAuth client. Check the server configuration.");
+        }
+        if (reason === "invalid_grant" && version && this.kv.get<Grant>(tokenKey)?.version === version) {
           this.kv.delete(tokenKey);
           this.kv.put(reconnectKey, true);
         }

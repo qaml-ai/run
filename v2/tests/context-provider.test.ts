@@ -199,7 +199,7 @@ test("a callback overtaken by disconnect revokes its late grant", async () => {
 
 test("only definitive OAuth refresh rejection requires reconnect", async () => {
   for (const [status, error, expected] of [
-    [400, "invalid_grant", "reconnect_required"], [401, "invalid_client", "reconnect_required"],
+    [400, "invalid_grant", "reconnect_required"], [401, "invalid_client", "connected"], [400, "invalid_client", "connected"],
     [500, "invalid_grant", "connected"], [400, "other", "connected"], [0, "network", "connected"],
   ] as const) {
     const { conn, start, fail } = fixture();
@@ -208,13 +208,29 @@ test("only definitive OAuth refresh rejection requires reconnect", async () => {
       if (!status) throw new Error("network");
       return Response.json({ error }, { status });
     });
-    await assert.rejects(conn.access("access1"));
+    await assert.rejects(conn.access("access1"), {
+      code: error === "invalid_client" ? "context_oauth_not_configured" : "context_oauth_exchange_failed",
+    });
     assert.equal(conn.status().status, expected);
     assert.equal(await conn.access(), expected === "connected" ? "access1" : null);
   }
 });
 
-test("a stale invalid_grant cannot invalidate a newer connection", async () => {
+test("reconnect queues the displaced grant and retries failed revocation without losing the replacement", async () => {
+  const { conn, start, fail, calls } = fixture();
+  await conn.finish((await start()).get("state")!, "code", "browser");
+  fail(async () => calls.at(-1)!.endpoint.endsWith("/revoke")
+    ? new Response(null, { status: 503 })
+    : Response.json({ access_token: "new", refresh_token: "new-refresh", expires_in: 3600 }));
+  await conn.finish((await start()).get("state")!, "code", "browser");
+  assert.equal(calls.at(-1)!.form.get("token"), "refresh1");
+  assert.equal(await conn.access(), "new");
+  fail(async () => new Response());
+  assert.equal((await conn.disconnect()).revoked, true);
+  assert.deepEqual(calls.slice(-2).map(call => call.form.get("token")).sort(), ["new-refresh", "refresh1"]);
+});
+
+test("a stale invalid_grant cannot invalidate a newer connection", async t => {
   const { conn, start, fail } = fixture();
   await conn.finish((await start()).get("state")!, "code", "browser");
   const response = Promise.withResolvers<Response>();
@@ -223,8 +239,11 @@ test("a stale invalid_grant cannot invalidate a newer connection", async () => {
   const refresh = conn.access("access1");
   await entered.promise;
   fail(async () => Response.json({ access_token: "new", refresh_token: "new-refresh", expires_in: 3600 }));
-  await conn.finish((await start()).get("state")!, "code", "browser");
+  const reconnect = conn.finish((await start()).get("state")!, "code", "browser");
+  // Revocation joins the outstanding refresh to pick up any rotated token.
+  await t.waitFor(async () => assert.equal(await conn.access(), "new"));
   response.resolve(Response.json({ error: "invalid_grant" }, { status: 400 }));
   await assert.rejects(refresh);
+  await reconnect;
   assert.equal(await conn.access(), "new");
 });
