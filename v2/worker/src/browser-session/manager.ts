@@ -1082,7 +1082,10 @@ export class BrowserSessionManager {
   /** The alarm's job: close idle and expired sessions, reconcile closed ones, forget old closed rows. Answers the next due time. */
   async reap(): Promise<number | null> {
     const now = this.now();
-    for (const row of this.store.listOpen()) {
+    for (const snapshot of this.store.listOpen()) {
+      // Closing an earlier session can yield long enough for this name to be reused.
+      const row = this.store.get(snapshot.id);
+      if (row?.status !== "open" || row.createdAt !== snapshot.createdAt || row.remoteId !== snapshot.remoteId) continue;
       if (expiresAt(row) <= now) {
         await this.bestEffort("browser_session_close_failed", () => this.close(row.id, "max_lifetime"), { sessionId: row.id, reason: "max_lifetime" });
         continue;

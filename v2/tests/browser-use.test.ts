@@ -58,7 +58,7 @@ describe("Browser Use v4", () => {
   });
 });
 
-function harness(byok = true) {
+function harness(byok = true, maxSessions = 1) {
   const browser = new FakeBrowser({ persistent: true, pages: {
     [url]: { title: "Home", elements: [{ role: "textbox", name: "Name", ref: true, type: "text" }], console: ["tenant-placeholder signed-value"] },
   } });
@@ -76,7 +76,7 @@ function harness(byok = true) {
   const host: SessionManagerHost = {
     sql, env: { VAULT_SECRET: "browser-use-test-vault-secret-32bytes", BROWSER: undefined as never },
     now: () => h.now,
-    settings: () => ({ provider: "browser-use", maxSessions: 1, solveCaptchas: false, enableRecording: true,
+    settings: () => ({ provider: "browser-use", maxSessions, solveCaptchas: false, enableRecording: true,
       timeoutMinutes: 240, proxyCountryCode: "us", ...(byok ? { profileId: "default" } : {}) }),
     driver: async (provider, engine, state, options) => {
       assert.equal(provider, "browser-use");
@@ -298,6 +298,29 @@ describe("Browser Use sessions", () => {
       assert.equal(manager.store.getPendingBill("s"), null);
     });
   }
+
+  it("leaves a replacement open when an expired name is reused during the first alarm stop", async () => {
+    const { h, manager } = harness(false, 2);
+    for (const name of ["a", "b"]) {
+      h.remoteId = name;
+      await manager.open({ name }, ctx);
+      h.now += 1_000;
+    }
+    h.now += SESSION_LIMITS.maxLifetimeMs;
+    h.onPatch = async () => {
+      h.onPatch = async () => {};
+      await manager.close("b", "closed_by_agent");
+      h.remoteId = "replacement";
+      await manager.open({ name: "b" }, ctx);
+    };
+    await manager.reap();
+    assert.deepEqual(h.calls, ["POST", "POST", "PATCH", "PATCH", "POST"]);
+    assert.equal(manager.store.get("b")?.remoteId, "replacement");
+    assert.equal(manager.store.get("b")?.status, "open");
+    assert.deepEqual(h.usage.map(({ bill }) => [bill.providerUsage?.providerSessionId, bill.closedBy]), [
+      ["b", "close"], ["a", "max_lifetime"],
+    ]);
+  });
 
   it("skips a stale stop when another pending session reopens and closes during the alarm", async () => {
     const { h, manager } = harness(false);
