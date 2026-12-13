@@ -135,7 +135,7 @@ export function handleErrors(response: HttpResponse, z: ZObject, bundle: Bundle)
   const safe = redact(message, apiKey);
   if (response.status === 401) {
     throw new z.errors.ExpiredAuthError(
-      `camelRun rejected the API key (${safe}). Create a new key in the camelRun console (https://run.camelai.com/console) and reconnect.`,
+      `camelRun rejected the API key (${safe}). Create a new key in the camelRun console (https://run.camelai.com/console/api-keys) and reconnect.`,
     );
   }
   if (response.status === 429) {

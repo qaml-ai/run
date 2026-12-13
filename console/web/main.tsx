@@ -186,7 +186,7 @@ function Console({ me }: { me: Me }) {
     dispatchEvent(new PopStateEvent("popstate"));
   }, [search]);
 
-  const redirect = redirectFor(path, search);
+  const redirect = redirectFor(path, search, location.hash);
   useLayoutEffect(() => {
     if (redirect) navigate(redirect, { replace: true });
   }, [redirect]);

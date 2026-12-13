@@ -61,7 +61,7 @@ describe("New agent", () => {
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "my-agent" } });
     expect(createCode(sheet)).toContain("AGENT=http://localhost:3000/v2/agents/my-agent");
     expect(createCode(sheet)).toContain(`-d '{\n  "builtins": ["files", "web_fetch"]\n}'`);
-    expect(sheet.getByRole("link", { name: "API keys" }).getAttribute("href")).toBe("/console/settings/api-keys");
+    expect(sheet.getByRole("link", { name: "API keys" }).getAttribute("href")).toBe("/console/api-keys");
 
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "ticket-123" } });
     fireEvent.change(sheet.getByLabelText(/^Instructions/), { target: { value: "Don't guess." } });
@@ -229,6 +229,6 @@ describe("Agent page", () => {
     const code = dialog.getByRole("tabpanel", { name: "curl" }).querySelector("pre code")!.textContent!;
     expect(code).toContain("AGENT=http://localhost:3000/v2/agents/support-triage");
     expect(code).toContain(`curl -sS $AGENT/runs -H "$AUTH" -H "$JSON" \\\n  -d '{"prompt": "Say hello.", "wait": true}'`);
-    expect(dialog.getByRole("link", { name: "API keys" }).getAttribute("href")).toBe("/console/settings/api-keys");
+    expect(dialog.getByRole("link", { name: "API keys" }).getAttribute("href")).toBe("/console/api-keys");
   });
 });

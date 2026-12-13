@@ -90,15 +90,15 @@ export function V1MigrationBanner() {
         <p>{brought} Old chats didn't move. To finish:</p>
         <ul className="grid gap-1">
           <Todo done={keysDone}>
-            <Link to="settings/api-keys" className={LINK}>Create new API keys</Link>. Your old ones don't work here.
+            <Link to="api-keys" className={LINK}>Create new API keys</Link>. Your old ones don't work here.
           </Todo>
           <Todo done={providersDone}>
             {named.length ? (
               <>Add your {named.map((provider, at) => (
                 <span key={provider}>{at > 0 && (at === named.length - 1 ? " and " : ", ")}<Tag className="align-middle">{provider}</Tag></span>
-              ))} {named.length === 1 ? "key" : "keys"} again in <Link to="settings/models" className={LINK}>Models</Link>.</>
+              ))} {named.length === 1 ? "key" : "keys"} again in <Link to="models" className={LINK}>Models</Link>.</>
             ) : (
-              <>Add any provider keys you used again in <Link to="settings/models" className={LINK}>Models</Link>.</>
+              <>Add any provider keys you used again in <Link to="models" className={LINK}>Models</Link>.</>
             )}
           </Todo>
           {models.length > 0 && <Todo>Pick a model for {models.join("; ")}.</Todo>}

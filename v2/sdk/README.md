@@ -43,7 +43,7 @@ console.log(await agent.history({ limit: 20 }));
 client.close();
 ```
 
-Create an API key (`cr_live_…`) in the console at <https://run.camelai.com/console>. It controls every agent in the
+Create an API key (`cr_live_…`) in the console at <https://run.camelai.com/console/api-keys>. It controls every agent in the
 account: keep it on your server. A browser gets the agent's own token (`agent.agentToken`) instead.
 
 An agent that names no `model` uses the account's default (`azure/gpt-6-luna` unless overridden). On our keys, a new account's **$1 starter credit** covers only `azure/gpt-6-luna`; other models need added balance at <https://run.camelai.com/console/settings/billing> or your own provider key via BYOK (where starter and infrastructure credit cover agent time and VM for any model). See [models and provider keys](https://camelai.com/docs/camelrun/models-and-keys).

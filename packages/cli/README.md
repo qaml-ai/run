@@ -5,7 +5,7 @@ CI.
 
 ```sh
 npm install -g @camelai/camelrun        # or: npx @camelai/camelrun <command>
-camelrun login                           # an API key (cr_live_…) from https://run.camelai.com/console
+camelrun login                           # an API key (cr_live_…) from https://run.camelai.com/console/api-keys
 camelrun agents upsert support --instructions "Answer support questions briefly." --builtins web_search
 camelrun run support "Which tickets look urgent?"
 camelrun stream support "Summarize them"   # the reply as it is written

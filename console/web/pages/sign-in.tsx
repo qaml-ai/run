@@ -10,6 +10,8 @@ import { ErrorAlert } from "@/components/common";
 import { api, useApi } from "@/lib/api";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { redirectFor } from "@/lib/nav";
+import { usePath } from "@/lib/router";
 import { startNext } from "@/lib/onboarding";
 import { consoleLoginUrl, signupSource } from "@/lib/signup-source";
 import { PasswordForm, SignUpForm } from "@/pages/password-sign-in";
@@ -44,7 +46,11 @@ const MODE_PATHS: Record<Mode, string> = { signin: "/console/", signup: "/consol
 
 export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
   const query = new URLSearchParams(location.search);
-  const next = startNext(location.pathname, location.search) ?? (query.get("next") || undefined);
+  // Keep direct links from docs and old Settings bookmarks through provider sign-in.
+  const path = usePath();
+  const destination = redirectFor(path, location.search, location.hash) ?? path + location.search + location.hash;
+  const pageNext = /^(api-keys|models)(?:[?#]|$)/.test(destination) ? `/console/${destination}` : undefined;
+  const next = startNext(location.pathname, location.search) ?? (query.get("next") || pageNext);
   const source = signupSource(location.search, document.referrer, location.origin);
   const methods = useApi<{
     github?: boolean;
@@ -62,7 +68,8 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
     return location.pathname === MODE_PATHS.signup || fromProductHunt ? "signup" : "signin";
   });
   const choose = (chosen: Mode) => {
-    history.replaceState(history.state, "", MODE_PATHS[chosen] + location.search);
+    if (pageNext && !query.has("next")) query.set("next", pageNext);
+    history.replaceState(history.state, "", MODE_PATHS[chosen] + (pageNext ? `?${query}` : location.search));
     setMode(chosen);
   };
 

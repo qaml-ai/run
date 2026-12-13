@@ -146,12 +146,12 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
               <p className="text-foreground mt-2 text-xs/4">
                 Follows the account default, but its model key set <span className="font-mono">{scope}</span> has no {blockedProvider} key,
                 so its runs fail. Pick a model it can run, or add the key in{" "}
-                <Link to="settings/models" className="underline underline-offset-4">Models</Link>.
+                <Link to="models" className="underline underline-offset-4">Models</Link>.
               </p>
             ) : model === FOLLOW_DEFAULT ? (
               <p className="text-muted-foreground mt-2 text-xs/4">
                 Follows the account default. Change it in{" "}
-                <Link to="settings/models" className="text-foreground underline underline-offset-4">Models</Link>.
+                <Link to="models" className="text-foreground underline underline-offset-4">Models</Link>.
               </p>
             ) : defaultBlocked ? (
               // Not offered: it would be refused.

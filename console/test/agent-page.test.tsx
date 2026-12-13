@@ -303,7 +303,7 @@ describe("AgentPage", () => {
     const field = await screen.findByLabelText("Model");
     await waitFor(() => expect(field.textContent).toBe("Account default (azure/gpt-6.1-terra)"));
     expect(screen.getByText(/^Follows the account default\. Change it in/)).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Models" }).getAttribute("href")).toBe("/console/settings/models");
+    expect(screen.getByRole("link", { name: "Models" }).getAttribute("href")).toBe("/console/models");
     expect(screen.queryByRole("button", { name: /^Use account default/ })).toBeNull();
     // The header names the model it runs on, not the alias.
     expect(screen.getAllByText("azure/gpt-6.1-terra").length).toBeGreaterThan(0);

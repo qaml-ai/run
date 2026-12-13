@@ -562,7 +562,7 @@ describe("Team settings", () => {
     const remove = dialog.getByText((_, element) => element?.textContent?.replace(/\s+/g, " ").trim() === deleteText);
     expect(keep.classList.contains("invisible")).toBe(false);
     expect(remove.classList.contains("invisible")).toBe(true);
-    expect(within(keep).getByRole("link", { name: "API keys" }).getAttribute("href")).toBe("/console/settings/api-keys");
+    expect(within(keep).getByRole("link", { name: "API keys" }).getAttribute("href")).toBe("/console/api-keys");
     if (revokeKeys) {
       await user.click(checkbox);
       expect(keep.classList.contains("invisible")).toBe(true);
@@ -579,7 +579,7 @@ describe("Team settings", () => {
     const dialog = await openRemoval(user);
     const link = await dialog.findByRole("link", { name: "API keys" });
     expect(link.closest("p")?.textContent).toBe("Couldn't check which API keys Sam made. After removing them, review the keys on API keys.");
-    expect(link.getAttribute("href")).toBe("/console/settings/api-keys");
+    expect(link.getAttribute("href")).toBe("/console/api-keys");
     expect(dialog.queryByRole("checkbox")).toBeNull();
     await user.click(dialog.getByRole("button", { name: "Remove" }));
     expect(fetch.mock.calls.filter(([, init]) => init.method === "DELETE")).toEqual([

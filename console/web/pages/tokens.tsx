@@ -430,7 +430,6 @@ function KeyHint({ prefix }: { prefix: string }) {
   );
 }
 
-/** Settings › API keys. `tenant` is no longer shown here (the Account ID lives on Settings › Account). */
 export function TokensPage({ role, you }: { tenant?: string; role?: "admin" | "member"; you?: string }) {
   const tokensRes = useApi<{ tokens: ApiToken[] }>("/v2/tokens");
   const [creating, setCreating] = useState<Creating>();

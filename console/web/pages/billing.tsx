@@ -336,7 +336,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
           <SettingsSection
             title="Credit"
             description={<>
-              Model calls on included models bill at the prices in <Link to="settings/models" className={LINK}>Models</Link>;
+              Model calls on included models bill at the prices in <Link to="models" className={LINK}>Models</Link>;
               running time is {AGENT_HOUR} an hour while an agent works, and nothing while it's idle.
             </>}
           >
@@ -426,7 +426,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                   <div className="flex shrink-0 flex-col items-start gap-2 sm:items-end">
                     {admin && <Button variant={reached ? "outline" : "default"} onClick={() => setAddingCredit(true)}><Plus data-icon="inline-start" />Add credit</Button>}
                     {empty && (
-                      <Link to="settings/models" className={cn(LINK, "text-[13px]/5")}>
+                      <Link to="models" className={cn(LINK, "text-[13px]/5")}>
                         {admin ? (infra > 0 ? "or add a model key" : "or use your own model key") : (infra > 0 ? "Add a model key" : "Use your own model key")}
                       </Link>
                     )}

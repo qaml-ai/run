@@ -39,6 +39,6 @@ describe('authentication', () => {
   it('the API key field is a required password field', () => {
     const field = (App.authentication as any).fields[0];
     expect(field).toMatchObject({ key: 'apiKey', type: 'password', required: true });
-    expect(field.helpText).toContain('https://run.camelai.com/console');
+    expect(field.helpText).toContain('https://run.camelai.com/console/api-keys');
   });
 });

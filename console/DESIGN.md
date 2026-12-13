@@ -54,13 +54,13 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
 ## Structure
 
 - **Sidebar** (`web/lib/nav.ts`, `components/app-sidebar.tsx`): what you watch (Overview, Agents, Usage), a rule, then
-  the building blocks (Definitions, Repositories, Integrations). At the foot: Docs, Settings, the Credit row, the
+  the building blocks (API keys, Models, Definitions, Repositories, Integrations). At the foot: Docs, Settings, the Credit row, the
   account menu. The Credit row (and the phone top bar's credit chip) is one link to Billing in every state, with the
   red pixel when credit is low or gone; it never holds an Add credit button. While setup is open, Get started's
   progress card sits above the nav ("1/3 · Next: Create an API key"). The desktop sidebar starts at 1024px; below
   that, a 56px top bar and the nav in a left sheet.
-- **Settings** is its own place, opening on API keys (`/settings/api-keys`, `models`, `billing`, `team`, `account`, in
-  that order): the sidebar swaps to its pages with "Back to console".
+- **Settings** opens on Billing (`/settings/billing`, then Team and Account). The sidebar swaps to its pages
+  with "Back to console".
 - **Teams** show only when `/v2/me` has `team` (servers turn them on). They stay quiet for a team of one: Team is a
   Settings page; the team's name sits under yours in the account menu when it has a name of its own (not just
   yours, as older teams are named), and the menu lists your teams to switch only when you're on more than one, each

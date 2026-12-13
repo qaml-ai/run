@@ -25,7 +25,7 @@ function CreditWays() {
   return (
     <>
       <Link className={LINK} to="settings/billing?add=credit">Add credit</Link> or{" "}
-      <Link className={LINK} to="settings/models">use your own model key</Link> to run models.
+      <Link className={LINK} to="models">use your own model key</Link> to run models.
     </>
   );
 }
@@ -423,7 +423,7 @@ export function CreateKey({ count, created, onCreated, onContinue, onUseMcp }: {
       </div>
       <p className="text-muted-foreground text-[13px]/5">
         It&apos;s named Quickstart. Rotate or revoke it any time in{" "}
-        <Link className={LINK} to="settings/api-keys">API keys</Link>.
+        <Link className={LINK} to="api-keys">API keys</Link>.
       </p>
       {onUseMcp && (
         <p className="text-muted-foreground text-[13px]/5">

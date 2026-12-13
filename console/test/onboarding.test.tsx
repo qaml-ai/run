@@ -420,7 +420,7 @@ describe("Get started page", () => {
     const addCredit = screen.getByRole("link", { name: "Add credit" });
     const modelKey = screen.getByRole("link", { name: "use your own model key" });
     expect(addCredit.getAttribute("href")).toBe("/console/settings/billing?add=credit");
-    expect(modelKey.getAttribute("href")).toBe("/console/settings/models");
+    expect(modelKey.getAttribute("href")).toBe("/console/models");
     const note = screen.getByText(
       (_, element) => element?.tagName === "P"
         && element.textContent === "You're out of credit. Add credit or use your own model key to run models.",
