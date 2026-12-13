@@ -64,13 +64,14 @@ function harness(byok = true) {
   } });
   const sql = nodeSqlStorage();
   const calls: string[] = [];
+  const created = new Set<string>();
   const usage: Array<{ usage: BrowserUsage; bill: SessionBill }> = [];
   const scopes: Array<string | null> = [];
   const h = {
     now: Date.now(), timeout: Number(SESSION_LIMITS.maxLifetimeMs), failStop: false, failSocket: false, stopped: false, admits: 0,
     scope: byok ? "team" : null, rate: "0.6", body: {} as { metadata: { camelRunCreationId: string } }, byok,
     settled: false, onPost: async () => {}, visible: true, finishedAt: "", failRead: false, alarm: 0,
-    calls, usage, scopes, browser,
+    calls, usage, scopes, browser, remoteId: id, onPatch: async () => {},
   };
   const host: SessionManagerHost = {
     sql, env: { VAULT_SECRET: "browser-use-test-vault-secret-32bytes", BROWSER: undefined as never },
@@ -93,6 +94,9 @@ function harness(byok = true) {
             assert.equal(query.get("metadata"), "camelRunCreationId=" + h.body.metadata.camelRunCreationId);
             return Response.json({ items: h.visible ? [{ ...session, metadata: h.body.metadata }] : [] });
           }
+          const id = method === "POST" ? h.remoteId : new URL(String(input)).pathname.split("/").pop()!;
+          if (method === "POST") created.add(id);
+          else assert.ok(created.has(id));
           assert.equal(String(input), method === "POST" ? endpoint : endpoint + "/" + id);
           assert.equal(init?.redirect, "error");
           const headers = new Headers(init?.headers);
@@ -100,6 +104,7 @@ function harness(byok = true) {
           assert.ok(headers.get("x-browser-use-api-key") === (byok ? tenant.apiKey : platform.BROWSER_USE_API_KEY));
           if (method === "PATCH") {
             assert.deepEqual(JSON.parse(String(init?.body)), { action: "stop" });
+            await h.onPatch();
             if (h.failStop && h.finishedAt) throw Error("lost stop response");
             if (h.failStop) return new Response(null, { status: 503 });
             if (h.stopped && h.finishedAt) return new Response("already stopped", { status: 409 });
@@ -109,7 +114,7 @@ function harness(byok = true) {
             h.body = JSON.parse(String(init?.body));
             await h.onPost();
           } else if (h.failRead) throw Error("offline");
-          return Response.json({ ...session, ...(h.stopped ? { status: "stopped", finishedAt: h.finishedAt } : {}),
+          return Response.json({ ...session, id, ...(h.stopped ? { status: "stopped", finishedAt: h.finishedAt } : {}),
             timeoutAt: new Date(h.now + h.timeout).toISOString() }, { status: method === "POST" ? 201 : 200 });
         },
         openSocket: async (ep) => {
@@ -267,6 +272,65 @@ describe("Browser Use sessions", () => {
       assert.deepEqual(h.usage.map(u => u.usage.browserMsUsed), [12_000]);
     });
   }
+
+  for (const expires of [false, true]) {
+    it("holds an already-stopped bill after GET fails until " + (expires ? "expiry" : "recovery"), async () => {
+      const { h, manager, restart } = harness(false);
+      const expiry = h.now + h.timeout;
+      await manager.open({ name: "s" }, ctx);
+      h.now += 12_000;
+      h.finishedAt = new Date(h.now + 500).toISOString();
+      h.failStop = h.failRead = true;
+      await manager.close("s", "closed_by_agent");
+      h.failStop = false;
+      h.stopped = true;
+      h.now += SESSION_LIMITS.pendingBillRetryMs;
+      const next = await restart().reap();
+      assert.deepEqual(h.calls, ["POST", "PATCH", "GET", "PATCH", "GET"]);
+      assert.equal(h.usage.length, 0);
+      assert.ok(manager.store.getPendingBill("s"));
+      assert.equal(next, h.now + SESSION_LIMITS.pendingBillRetryMs);
+      h.now = expires ? expiry : next!;
+      h.failRead = expires;
+      await restart().reap();
+      await restart().reap();
+      assert.deepEqual(h.usage.map(u => u.usage.browserMsUsed), [expires ? 12_000 : 12_500]);
+      assert.equal(manager.store.getPendingBill("s"), null);
+    });
+  }
+
+  it("skips a stale stop when another pending session reopens and closes during the alarm", async () => {
+    const { h, manager } = harness(false);
+    h.failStop = true;
+    for (const name of ["a", "b"]) {
+      h.remoteId = name;
+      await manager.open({ name }, ctx);
+      h.now += 1_000;
+      await manager.close(name, "closed_by_agent");
+    }
+    h.now += SESSION_LIMITS.pendingBillRetryMs;
+    h.failStop = false;
+    const [, second] = manager.store.duePendingBills(h.now);
+    const name = second!.sessionId;
+    // While the first PATCH is in flight, reopening the second name settles its old stop.
+    h.onPatch = async () => {
+      h.onPatch = async () => {};
+      h.remoteId = "replacement";
+      await manager.open({ name }, ctx);
+      h.failStop = true;
+      await manager.close(name, "closed_by_agent");
+      h.failStop = false;
+    };
+    await manager.reap();
+    const billed = () => h.usage.map(u => u.bill.providerUsage?.providerSessionId).sort();
+    assert.deepEqual(billed(), ["a", "b"]);
+    assert.equal(manager.store.get(name)?.remoteId, "replacement");
+    assert.ok(manager.store.getPendingBill(name));
+    h.now += SESSION_LIMITS.pendingBillRetryMs;
+    await manager.reap();
+    assert.deepEqual(billed(), ["a", "b", "replacement"]);
+    assert.equal(manager.store.getPendingBill(name), null);
+  });
 
   it("stops after a failed connect without exposing signed endpoints", async () => {
     const { h, manager } = harness();

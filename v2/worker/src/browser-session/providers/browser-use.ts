@@ -194,7 +194,9 @@ export async function browserUseDriver(
       if (!id) return;
       const result = await client.stop(id);
       const finishedAt = Date.parse(result?.finishedAt ?? "");
-      if (Number.isFinite(finishedAt)) state.finishedAt = finishedAt;
+      // An idempotent stop alone confirms cleanup, but billing still needs the finish time.
+      if (!Number.isFinite(finishedAt)) throw unavailable();
+      state.finishedAt = finishedAt;
       for (const k of ["proxyUsedMb", "browserCost"] as const) {
         const value = result?.[k];
         if (value != null && /^\d+(?:\.\d+)?$/.test(String(value))) state[k] = String(value);

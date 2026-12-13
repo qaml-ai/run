@@ -911,16 +911,16 @@ export class BrowserSessionManager {
       await driver.release(row.remoteId);
       if (driver.state) row.providerState = driver.state;
     } catch {
-      if (!this.releaseStillOwed(row.id)) return;
+      if (!this.pendingMatches(row.id, input)) return;
       if (this.now() < expiresAt(row)) {
         this.store.putPendingBill(row.id, input, Math.min(expiresAt(row), this.now() + SESSION_LIMITS.pendingBillRetryMs), attempts + 1);
         return;
       }
     }
-    if (!this.releaseStillOwed(row.id)) return;
+    if (!this.pendingMatches(row.id, input)) return;
     this.store.update(row.id, { providerState: row.providerState });
     // MONEY: a lost stop response must not turn retry latency into browser time.
-    const end = Math.min(row.providerState?.finishedAt ?? Infinity, this.now(), expiresAt(row));
+    const end = Math.min(row.providerState?.finishedAt ?? closedAt, this.now(), expiresAt(row));
     await this.bill(row, closedAt, end, input.runId ?? null, input.closedBy ?? "close");
   }
 
@@ -932,6 +932,7 @@ export class BrowserSessionManager {
    */
   private async settlePending(key: string, input: PendingBillInput, attempts: number): Promise<void> {
     const { row, closedAt } = input;
+    if (!this.pendingMatches(key, input)) return;
     if (input.releaseOwed) {
       // A close a restart interrupted (#1443). Its own close, still running in this object, finishes it instead.
       if (this.closing.has(key)) return;
@@ -952,7 +953,7 @@ export class BrowserSessionManager {
       );
       // MONEY: billed to now, when the browser was told to close, but never past the keep-alive that closed it by itself.
       // The bill replaces the owed record in the same synchronous step that checks it, so recovery run twice bills once.
-      if (!this.releaseStillOwed(key)) return;
+      if (!this.pendingMatches(key, input)) return;
       await this.bill(row, closedAt, Math.min(this.now(), closedAt + SESSION_LIMITS.maxIdleMs), input.runId ?? null, input.closedBy ?? "close");
       return;
     }
@@ -969,6 +970,7 @@ export class BrowserSessionManager {
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
     }
+    if (!this.pendingMatches(key, input)) return;
     if (times?.startTime && times.endTime && times.endTime >= times.startTime) {
       this.store.deletePendingBill(key);
       const recordedMs = times.endTime - times.startTime;
@@ -987,6 +989,13 @@ export class BrowserSessionManager {
       event: "browser_session_unreconciled", sessionId: row.id, engine: row.engine, billedMs: input.billedMs,
       reason: error ? `Browser Run's session record could not be read: ${error}` : "Browser Run did not report the session's end time",
     }));
+  }
+
+  /** MONEY: a queued alarm may outlive the session that held this reusable name. Recheck after I/O too. */
+  private pendingMatches(key: string, input: PendingBillInput): boolean {
+    const current = this.store.getPendingBill(key)?.input as PendingBillInput | undefined;
+    return !!current && current.row.remoteId === input.row.remoteId && current.row.createdAt === input.row.createdAt &&
+      current.releaseOwed === input.releaseOwed && current.billedMs === input.billedMs;
   }
 
   /** A Chromium close's release and bill are still owed (see `PendingBillInput.releaseOwed`). */
