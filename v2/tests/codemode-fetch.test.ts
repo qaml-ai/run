@@ -88,6 +88,26 @@ test("concurrent downloads share a budget while streaming and release it on abor
   cleanup.abort();
 });
 
+test("caught QuickJS allocation failures release undelivered pages for the next download", async t => {
+  const globals = fetchGlobals(async () => ({ fetcher: async () => new Response(new Uint8Array(FETCH_BYTES)) }));
+  const vm = new CodemodeSandbox({
+    memoryLimitBytes: 32 << 20,
+    globals: globals.map(g => ({ ...g, execute: (args: unknown) => g.execute(args, {} as never, {} as never) })),
+  });
+  t.after(() => vm.close());
+  const result = await vm.execute(scriptWithBytes(`
+    let held = new Uint8Array(20 << 20)
+    const errors = []
+    for (let i = 0; i < 2; i++) {
+      try { await fetch("${url}") } catch (error) { errors.push(error.message) }
+    }
+    held = null
+    return [errors, (await (await fetch("${url}")).arrayBuffer()).byteLength]
+  `, true, false));
+  if (!result.ok) assert.fail(result.error.message);
+  assert.deepEqual(result.value, [["out of memory", "out of memory"], FETCH_BYTES]);
+});
+
 test("host file globals enforce current allowlists and approvals before staging or touching camelFS", async () => {
   let policy: { builtinTools?: string[]; approvalRequired?: string[] } = {};
   let repoCalls = 0;

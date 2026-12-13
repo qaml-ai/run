@@ -48,10 +48,16 @@ const responseSource = `
   async function fetch(url, init) {
     if (init !== undefined) throw new TypeError("Only fetch(url) is supported")
     const meta = await __get(url)
-    const bytes = new Uint8Array(meta.size)
-    bytes.setFromBase64(meta.data)
-    for (let i = ${CHUNK}; i < meta.size; i += ${CHUNK}) bytes.subarray(i).setFromBase64(await __next(meta.id))
-    return new Response(meta, bytes)
+    let response
+    try {
+      const bytes = new Uint8Array(meta.size)
+      bytes.setFromBase64(meta.data)
+      for (let i = ${CHUNK}; i < meta.size; i += ${CHUNK}) bytes.subarray(i).setFromBase64(await __next(meta.id))
+      response = new Response(meta, bytes)
+      return response
+    } finally {
+      if (!response) await __discard(meta.id)
+    }
   }
   Object.assign(globalThis, {fetch, Response, Headers, Blob})
 })();

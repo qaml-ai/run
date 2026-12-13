@@ -5,7 +5,7 @@ import { codemodeFetch } from "./tool-guards.ts";
 import type { WebOptions } from "./web/registry.ts";
 
 export function fetchGlobals(options: (signal?: AbortSignal) => Promise<WebOptions>, onFetch?: (id: string) => void): CodemodeGlobal[] {
-  const pending = new Map<string, () => string>();
+  const pending = new Map<string, { take(): string; release(): void }>();
   let staged = 0;
   return [{
     name: "__get",
@@ -50,7 +50,7 @@ export function fetchGlobals(options: (signal?: AbortSignal) => Promise<WebOptio
         onFetch?.(api.callId + ":" + id);
         const data = take();
         if (pages.length) {
-          pending.set(id, take);
+          pending.set(id, { take, release });
           opts.signal?.addEventListener("abort", release, { once: true });
         }
         return { ...meta, id, size, data };
@@ -62,9 +62,15 @@ export function fetchGlobals(options: (signal?: AbortSignal) => Promise<WebOptio
   }, {
     name: "__next",
     async execute(id) {
-      const take = typeof id === "string" && pending.get(id);
-      if (!take) throw new Error("Download expired");
-      return take();
+      const download = typeof id === "string" && pending.get(id);
+      if (!download) throw new Error("Download expired");
+      return download.take();
+    },
+  }, {
+    name: "__discard",
+    async execute(id) {
+      if (typeof id === "string") pending.get(id)?.release();
+      return undefined;
     },
   }, {
     name: "__decode",
