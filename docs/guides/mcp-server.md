@@ -141,7 +141,8 @@ Connect to the tenant Hosted MCP server at `/mcp` or `/v2/mcp` with an API key (
 
 - **Account (`whoami`)**: returns the same tenant projection as `GET /v2/me` (including `anthropicIdentity` IDs and, when Teams is enabled on a console/OAuth session, `accountId`, `team`, and `teamCount`) plus `defaultModel`, `url`, `agentCount`, and `next_step`.
 - **Definitions (`upsert_definition`)**: supports full `PUT /v2/definitions/:slug` configuration fields (`thinkingLevel`, `toolIdentity`, `builtinTools`, `network`, `webTools`, `approvalRequired`, `memoryStores`, `historyStores`, `browser`, `search`, `workspace`, `sandbox`, `delegateRoster`, `delegate`, `workflowRoster`, `verify`, `dreaming.instructions`/`budgetUsd`, `tools[].client`), create-only `ifNoneMatch: "*"` (`412 definition_exists`), and `secretsFrom` to carry matching redacted secrets across slugs.
-- **Agents (`upsert_agent`, `start_agent`, `configure_agent`, `get_agent`)**:
+- **Agents (`create_agent`, `upsert_agent`, `start_agent`, `configure_agent`, `get_agent`)**:
+  - `create_agent` accepts the same `browser` setting as `upsert_agent`, `start_agent` and `configure_agent`, for example `{"provider":"browser-use","timeoutMinutes":45}`. See [browser providers](browser.md).
   - `upsert_agent` and `start_agent` accept the full configuration field set of `PUT /v2/agents/:key`, `definition` inheritance, `ifNoneMatch: "*"` (`412 agent_exists`), and `githubRepos[].credential` without exposing `agentToken`.
   - `configure_agent` patches any configuration field (including `githubRepos`, `sandbox`, `network`, stores, and `verify`) or performs idle compare-and-swap updates via `expectedModel` / `expectedSpendLimitUsd`, returning the same redacted view as `GET /v2/agents/:idOrKey` (`get_agent`).
 - **Agent listings (`list_agents`, `definition_agents`)**: accept `order: "id" | "recent"`, keep `failures24h`, and return bounded valid JSON (<= 40 KB) with adjusted `nextCursor` pagination.

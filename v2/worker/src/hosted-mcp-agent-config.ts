@@ -24,6 +24,7 @@ import {
 import { getAgentStub } from "./agent/shared.ts";
 import { readAgentView } from "./agent/view.ts";
 import { assertTenantScope } from "./auth.ts";
+import { browserConfigSchema } from "./browser.ts";
 import { ensureSandboxEnvironment } from "./camelfs/environments.ts";
 import {
   assertCredentialsConfirmed,
@@ -79,39 +80,39 @@ const ifNoneMatchField = z.string().optional().describe('Set "*" for create-only
  */
 export const sharedAgentConfigFields = {
   model: z.string().min(1).optional().describe("Model ID. Omit for account default ($1 starter credit covers azure/gpt-6-luna; others need balance or BYOK)."),
-  thinkingLevel: z.enum(THINKING_LEVELS).optional().describe("Thinking"),
-  instructions: z.string().optional().describe("Instructions"),
+  thinkingLevel: z.enum(THINKING_LEVELS).optional(),
+  instructions: z.string().optional(),
   language: z.string().nullable().optional().describe("BCP 47 tag or null"),
-  builtins: z.array(z.string()).optional().describe("Built-ins"),
+  builtins: z.array(z.string()).optional(),
   builtinTools: z.array(z.string()).nullable().optional().describe("Builtin allowlist including camelrun.decide and camelrun.extract. Null clears."),
-  skills: z.array(z.string()).optional().describe("Skills"),
+  skills: z.array(z.string()).optional(),
   tools: z.array(z.unknown()).optional().describe("Custom tools"),
-  mcpServers: z.array(z.unknown()).optional().describe("MCP servers"),
+  mcpServers: z.array(z.unknown()).optional(),
   approvalRequired: z.array(z.string()).optional().describe("Approval tools"),
-  toolIdentity: z.unknown().optional().describe("Tool identity"),
-  queue: z.unknown().optional().describe("Queue mode"),
-  dreaming: z.unknown().optional().describe("Dreaming"),
-  compactThresholdTokens: z.number().min(1).optional().describe("Compact tokens"),
-  compactOnIdle: z.unknown().optional().describe("Idle compact"),
+  toolIdentity: z.unknown().optional(),
+  queue: z.unknown().optional(),
+  dreaming: z.unknown().optional(),
+  compactThresholdTokens: z.number().min(1).optional(),
+  compactOnIdle: z.unknown().optional(),
   history: z.unknown().optional().describe("History tools"),
-  browser: z.unknown().optional().describe("Browser"),
+  browser: browserConfigSchema.optional(),
   search: z.unknown().optional().describe("Web search"),
   webTools: z.unknown().optional().describe("Web domain policy"),
   workspace: z.unknown().optional().describe("Workspace access"),
   sandbox: codingAgentFieldsSchema.sandbox,
   network: codingAgentFieldsSchema.network,
-  memoryStores: z.unknown().optional().describe("Memory stores"),
-  historyStores: z.unknown().optional().describe("History stores"),
-  delegateRoster: z.unknown().optional().describe("Delegate roster"),
-  delegate: z.unknown().optional().describe("Delegate settings"),
-  workflowRoster: z.unknown().optional().describe("Workflow roster"),
-  verify: z.unknown().optional().describe("Verify spec"),
+  memoryStores: z.unknown().optional(),
+  historyStores: z.unknown().optional(),
+  delegateRoster: z.unknown().optional(),
+  delegate: z.unknown().optional(),
+  workflowRoster: z.unknown().optional(),
+  verify: z.unknown().optional(),
   credentials: z.unknown().optional().describe("Native credentials (API key only)"),
-  spendLimitUsd: z.number().min(0).optional().describe("Spend limit USD"),
+  spendLimitUsd: z.number().min(0).optional(),
   idleTtlSeconds: z.number().min(0).optional()
     .describe("Accepted for compatibility; has no effect. Idle agents are never expired"),
-  repoId: z.string().nullable().optional().describe("Repo ID"),
-  branch: z.string().min(1).optional().describe("Branch ref"),
+  repoId: z.string().nullable().optional(),
+  branch: z.string().min(1).optional(),
   keyScope: z.string().nullable().optional().describe("BYOK key scope"),
 };
 

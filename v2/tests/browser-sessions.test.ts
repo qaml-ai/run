@@ -113,7 +113,8 @@ async function code(p: Promise<unknown>): Promise<string> {
 
 /** A bill without its measured idle time (checked to be a number), for exact comparisons. */
 function bare(bill: SessionBill): Omit<SessionBill, "idleMs"> {
-  const { idleMs, ...rest } = bill;
+  const { idleMs, instanceId, ...rest } = bill;
+  assert.ok(instanceId);
   assert.equal(typeof idleMs, "number");
   assert.ok(idleMs >= 0);
   return rest;

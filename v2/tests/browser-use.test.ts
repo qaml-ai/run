@@ -70,7 +70,7 @@ function harness(byok = true, maxSessions = 1) {
   const h = {
     now: Date.now(), timeout: Number(SESSION_LIMITS.maxLifetimeMs), failStop: false, failSocket: false, stopped: false, admits: 0,
     scope: byok ? "team" : null, rate: "0.6", body: {} as { metadata: { camelRunCreationId: string } }, byok,
-    settled: false, onPost: async () => {}, visible: true, finishedAt: "", failRead: false, alarm: 0,
+    settled: false, onPost: async () => {}, onGet: async () => {}, visible: true, finishedAt: "", failRead: false, alarm: 0,
     calls, usage, scopes, browser, remoteId: id, onPatch: async () => {},
   };
   const host: SessionManagerHost = {
@@ -113,7 +113,8 @@ function harness(byok = true, maxSessions = 1) {
           if (method === "POST") {
             h.body = JSON.parse(String(init?.body));
             await h.onPost();
-          } else if (h.failRead) throw Error("offline");
+          } else await h.onGet();
+          if (method === "GET" && h.failRead) throw Error("offline");
           return Response.json({ ...session, id, ...(h.stopped ? { status: "stopped", finishedAt: h.finishedAt } : {}),
             timeoutAt: new Date(h.now + h.timeout).toISOString() }, { status: method === "POST" ? 201 : 200 });
         },
@@ -299,27 +300,64 @@ describe("Browser Use sessions", () => {
     });
   }
 
-  it("leaves a replacement open when an expired name is reused during the first alarm stop", async () => {
-    const { h, manager } = harness(false, 2);
-    for (const name of ["a", "b"]) {
-      h.remoteId = name;
-      await manager.open({ name }, ctx);
-      h.now += 1_000;
-    }
-    h.now += SESSION_LIMITS.maxLifetimeMs;
-    h.onPatch = async () => {
-      h.onPatch = async () => {};
-      await manager.close("b", "closed_by_agent");
-      h.remoteId = "replacement";
-      await manager.open({ name: "b" }, ctx);
+  for (const [reason, ephemeral] of [["max_lifetime", true], ["run_end", true], ["run_end", false]] as const) {
+    it(`leaves a replacement connected when a name is reused during ${reason} (ephemeral=${ephemeral})`, async () => {
+      const { h, manager } = harness(false, 2);
+      for (const name of ["a", "b"]) {
+        h.remoteId = name;
+        await manager.open({ name, ephemeral: name === "a" || ephemeral }, ctx);
+        h.now += 1_000;
+      }
+      if (reason === "max_lifetime") h.now += SESSION_LIMITS.maxLifetimeMs;
+      h.onPatch = async () => {
+        h.onPatch = async () => {};
+        await manager.close("b", "closed_by_agent");
+        h.remoteId = "replacement";
+        await manager.open({ name: "b", ephemeral: false }, { ...ctx, runId: "next" });
+      };
+      if (reason === "run_end") await manager.onRunSettled(ctx.runId);
+      else await manager.reap();
+      assert.deepEqual(h.calls, ["POST", "POST", "PATCH", "PATCH", "POST"]);
+      assert.equal(h.browser.openConnections, 1);
+      assert.equal(manager.store.get("b")?.remoteId, "replacement");
+      assert.equal(manager.store.get("b")?.status, "open");
+      assert.deepEqual(h.usage.map(({ bill }) => [bill.providerUsage?.providerSessionId, bill.closedBy]), [
+        ["b", "close"], ["a", reason],
+      ]);
+    });
+  }
+
+  it("closes a successful stale reconnect without installing it over a replacement", async () => {
+    const { h, manager, restart } = harness();
+    await manager.open({ name: "s" }, ctx);
+    await manager.onRunSettled(ctx.runId);
+    const other = restart();
+    h.onGet = async () => {
+      await other.close("s", "closed_by_agent");
+      await other.open({ name: "s" }, ctx);
     };
-    await manager.reap();
-    assert.deepEqual(h.calls, ["POST", "POST", "PATCH", "PATCH", "POST"]);
-    assert.equal(manager.store.get("b")?.remoteId, "replacement");
-    assert.equal(manager.store.get("b")?.status, "open");
-    assert.deepEqual(h.usage.map(({ bill }) => [bill.providerUsage?.providerSessionId, bill.closedBy]), [
-      ["b", "close"], ["a", "max_lifetime"],
-    ]);
+    await assert.rejects(manager.snapshot("s", ctx, {}), { code: "browser_session_closed" });
+    assert.equal(h.browser.connections, 3);
+    assert.equal(h.browser.openConnections, 1);
+    assert.equal(manager.store.get("s")?.connectedSince, h.now);
+    assert.deepEqual(h.calls, ["POST", "GET", "PATCH", "POST"]);
+  });
+
+  it("ignores a lost reconnect after the same name, run, timestamp and remote id are reused", async () => {
+    const { h, manager, restart } = harness();
+    await manager.open({ name: "s" }, ctx);
+    await manager.onRunSettled(ctx.runId);
+    const other = restart();
+    const original = manager.store.get("s")!.instanceId;
+    h.onGet = async () => {
+      await other.close("s", "closed_by_agent");
+      await other.open({ name: "s" }, ctx);
+      h.stopped = true;
+    };
+    await assert.rejects(manager.snapshot("s", ctx, {}), { code: "browser_session_lost" });
+    assert.notEqual(manager.store.get("s")?.instanceId, original);
+    assert.equal(manager.store.get("s")?.status, "open");
+    assert.deepEqual(h.calls, ["POST", "GET", "PATCH", "POST"]);
   });
 
   it("skips a stale stop when another pending session reopens and closes during the alarm", async () => {

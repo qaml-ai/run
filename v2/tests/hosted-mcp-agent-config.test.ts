@@ -309,6 +309,12 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
     assert.equal(listed.status, 200);
     const tools = listed.msg.result?.tools as Array<{ name: string; inputSchema: Record<string, any> }>;
     assert.ok(tools.length >= 43);
+    for (const name of ["create_agent", "upsert_agent", "start_agent", "configure_agent", "upsert_definition"]) {
+      const browser = tools.find(tool => tool.name === name)!.inputSchema.properties.browser;
+      const props = browser.anyOf.find((s: any) => s.type === "object").properties;
+      assert.deepEqual(props.provider.enum, ["cloudflare", "cdp", "browser-use"]);
+      assert.equal(props.timeoutMinutes.maximum, 240);
+    }
     const modifiedNames = new Set([
       "whoami",
       "upsert_definition",
@@ -342,6 +348,17 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
     });
     assert.equal(tokenRejected.isError, true);
     assert.match(tokenRejected.text, /never accepted over MCP/);
+  });
+
+  await t.test("create_agent stores Browser Use settings and rejects mismatched options", async () => {
+    const browser = { provider: "browser-use", proxyCountryCode: null, profileId: "work", timeoutMinutes: 45, solveCaptchas: false, enableRecording: true };
+    const key = "browser-config";
+    const created = await mcpCall(h.origin, apiKey, "create_agent", { key, browser });
+    assert.equal(created.isError, false, created.text);
+    const read = await mcpCall(h.origin, apiKey, "get_agent", { agent: key });
+    assert.deepEqual(read.json.browser, browser);
+    const bad = await mcpCall(h.origin, apiKey, "configure_agent", { agent: key, browser: { ...browser, engine: "chromium" } });
+    assert.equal(bad.isError, true);
   });
 
   await t.test("whoami includes anthropicIdentity and team fields for console and OAuth sessions", async () => {

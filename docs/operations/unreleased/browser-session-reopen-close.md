@@ -13,6 +13,5 @@ Fixes #1443.
   marks it closed; the agent's next alarm finishes them and bills the session once, up to that moment, at most 20
   minutes past the close and 4 hours in all. Such a session can be billed up to about 30 seconds more than its browser
   ran.
-- **Known limit.** When one run closes a name and opens it again, both sessions are billed, but their
-  `usage.tool_recorded` events share the envelope `id`, so a receiver that counts each `id` once sees the first only.
-  See `docs/guides/browser.md`.
+- **Session identity (CE-122).** Delayed cleanup cannot close a replacement session. Reopening a name in one run
+  gives each session its own usage webhook id. Hosted MCP `create_agent` now accepts `browser` settings.

@@ -42,11 +42,17 @@ async function awaitInOrder(promises: ReadonlyArray<Promise<unknown>>): Promise<
   for (const p of promises) await p;
 }
 
+/** Names can be reused across any await. Older rows and queued bills have no instance id. */
+function sameInstance(a: SessionRow, b: SessionRow): boolean {
+  return a.instanceId === b.instanceId && a.createdAt === b.createdAt && a.remoteId === b.remoteId && a.runId === b.runId;
+}
+
 /** How a session came to close, as its `usage.tool_recorded` event's `closedBy` says. */
 export type SessionClosedBy = "close" | "idle" | "run_end" | "agent_delete" | "max_lifetime";
 
 /** A billed session's close: the closing run (null outside a run), the opening run and its stored event identity. */
 export interface SessionBill {
+  instanceId?: string;
   /** The run the session closed in, or null (the idle reaper, an ephemeral session at run end, agent delete). */
   runId: string | null;
   /** The run that opened the session: it funds the session and names its event. */
@@ -379,7 +385,7 @@ export class BrowserSessionManager {
 
   // ---------------------------------------------------------------- lifecycle
 
-  private settings(): Required<Pick<BrowserSessionSettings, "provider">> & BrowserSessionSettings {
+  private settings(): BrowserSessionSettings {
     return this.host.settings();
   }
 
@@ -547,6 +553,7 @@ export class BrowserSessionManager {
       };
       row = {
         id,
+        instanceId: creationId ?? crypto.randomUUID(),
         ...(driver.state ? { providerState: driver.state } : {}),
         provider: driver.provider,
         engine,
@@ -591,7 +598,7 @@ export class BrowserSessionManager {
       this.opening.delete(id);
     }
     if (row.runSettledAt != null) {
-      await this.close(id, "run_ended", { saveProfile: false });
+      await this.close(row, "run_ended", { saveProfile: false });
       throw new ApiError(410, "browser_session_closed", "browser_session_closed: opening run ended");
     }
     await this.armReap();
@@ -617,7 +624,7 @@ export class BrowserSessionManager {
       });
     } catch (err) {
       // A session that failed to start does not stay open (or billed) behind the error.
-      await this.bestEffort("browser_session_close_failed", () => this.close(id, "open_failed", { saveProfile: false }), { sessionId: id, reason: "open_failed" });
+      await this.bestEffort("browser_session_close_failed", () => this.close(row, "open_failed", { saveProfile: false }), { sessionId: id, reason: "open_failed" });
       throw err;
     }
   }
@@ -722,7 +729,7 @@ export class BrowserSessionManager {
   private async assertNotExpired(id: string): Promise<void> {
     const row = this.store.get(id);
     if (!row || row.status !== "open" || expiresAt(row) > this.now()) return;
-    await this.close(id, "max_lifetime");
+    await this.close(row, "max_lifetime");
     throw this.expiredError(row);
   }
 
@@ -754,10 +761,11 @@ export class BrowserSessionManager {
   }
 
   /** Closes a session: saves its profile (when it has one and is connected), ends the browser, bills its time. */
-  async close(id: string, reason: string, opts: { saveProfile?: boolean; runId?: string | null } = {}): Promise<{ closed: boolean; profileSaved?: boolean; note?: string }> {
+  async close(target: string | SessionRow, reason: string, opts: { saveProfile?: boolean; runId?: string | null } = {}): Promise<{ closed: boolean; profileSaved?: boolean; note?: string }> {
+    const id = typeof target === "string" ? target : target.id;
     if (this.closing.has(id)) return { closed: false };
     const row = this.store.get(id);
-    if (!row || row.status !== "open") return { closed: false };
+    if (row?.status !== "open" || (typeof target !== "string" && !sameInstance(row, target))) return { closed: false };
     this.closing.add(id);
     let profileSaved: boolean | undefined;
     let note: string | undefined;
@@ -787,7 +795,8 @@ export class BrowserSessionManager {
           note = `profile '${row.profile}' was not saved: the session was not connected when it closed`;
         }
       }
-      if (this.store.get(id)?.status !== "open") return { closed: false };
+      const current = this.store.get(id);
+      if (current?.status !== "open" || !sameInstance(current, row)) return { closed: false };
       this.dropLive(id);
       const closedAt = this.now();
       // The connection span ends now (a dropped connection ended its own); one left open by an eviction ends as below.
@@ -865,6 +874,7 @@ export class BrowserSessionManager {
     const bill: SessionBill = {
       runId,
       ownerRunId: row.runId,
+      instanceId: row.instanceId,
       identity: row.usageIdentity ?? null,
       closedBy,
       usdPerHour: sessionUsdPerHour(row),
@@ -994,7 +1004,7 @@ export class BrowserSessionManager {
   /** MONEY: a queued alarm may outlive the session that held this reusable name. Recheck after I/O too. */
   private pendingMatches(key: string, input: PendingBillInput): boolean {
     const current = this.store.getPendingBill(key)?.input as PendingBillInput | undefined;
-    return !!current && current.row.remoteId === input.row.remoteId && current.row.createdAt === input.row.createdAt &&
+    return !!current && sameInstance(current.row, input.row) &&
       current.releaseOwed === input.releaseOwed && current.billedMs === input.billedMs;
   }
 
@@ -1023,15 +1033,21 @@ export class BrowserSessionManager {
     }
     for (const row of this.store.listOpen()) {
       if (row.ephemeral && row.runId === runId) {
-        await this.bestEffort("browser_session_close_failed", () => this.close(row.id, "run_ended"), { sessionId: row.id, runId });
+        await this.bestEffort("browser_session_close_failed", () => this.close(row, "run_ended"), { sessionId: row.id, runId });
         continue;
       }
       const live = this.live.get(row.id);
       if (live && live.credRunId === runId) {
-        await this.bestEffort("browser_session_credentials_failed", () => this.locked(row.id, () => this.applyCredentials(row.id, live, null)), { sessionId: row.id, runId });
+        await this.bestEffort("browser_session_credentials_failed", () => this.locked(row.id, async () => {
+          const current = this.store.get(row.id);
+          if (current?.status === "open" && sameInstance(current, row)) await this.applyCredentials(row.id, live, null);
+        }), { sessionId: row.id, runId });
       }
       // Between turns the object holds no socket: the next call reconnects (Chromium) or rebuilds (Kitesurf, cdp).
-      if (this.live.has(row.id) && !this.locks.has(row.id)) this.dropLive(row.id);
+      if (this.live.has(row.id) && !this.locks.has(row.id)) {
+        const current = this.store.get(row.id);
+        if (current?.status === "open" && sameInstance(current, row)) this.dropLive(row.id);
+      }
     }
   }
 
@@ -1066,7 +1082,7 @@ export class BrowserSessionManager {
 
   async closeAll(reason: string): Promise<void> {
     for (const row of this.store.listOpen()) {
-      await this.bestEffort("browser_session_close_failed", () => this.close(row.id, reason), { sessionId: row.id, reason });
+      await this.bestEffort("browser_session_close_failed", () => this.close(row, reason), { sessionId: row.id, reason });
     }
     await this.reapCreates(Number.MAX_SAFE_INTEGER);
     for (const bill of this.store.duePendingBills(Number.MAX_SAFE_INTEGER)) {
@@ -1083,22 +1099,13 @@ export class BrowserSessionManager {
   async reap(): Promise<number | null> {
     const now = this.now();
     for (const snapshot of this.store.listOpen()) {
-      // Closing an earlier session can yield long enough for this name to be reused.
       const row = this.store.get(snapshot.id);
-      if (row?.status !== "open" || row.createdAt !== snapshot.createdAt || row.remoteId !== snapshot.remoteId) continue;
-      if (expiresAt(row) <= now) {
-        await this.bestEffort("browser_session_close_failed", () => this.close(row.id, "max_lifetime"), { sessionId: row.id, reason: "max_lifetime" });
-        continue;
-      }
-      if (row.ephemeral && row.runSettledAt !== null && row.runSettledAt !== undefined) {
-        await this.bestEffort("browser_session_close_failed", () => this.close(row.id, "run_ended"), { sessionId: row.id, reason: "run_ended" });
-        continue;
-      }
-      const live = this.live.get(row.id);
-      const lastUsed = Math.max(row.lastUsedAt, live?.lastUsedAt ?? 0);
-      if (lastUsed + row.idleMs <= now) {
-        await this.bestEffort("browser_session_close_failed", () => this.close(row.id, "idle_timeout"), { sessionId: row.id, reason: "idle_timeout" });
-      }
+      if (row?.status !== "open") continue;
+      const lastUsed = Math.max(row.lastUsedAt, this.live.get(row.id)?.lastUsedAt ?? 0);
+      const reason = expiresAt(row) <= now ? "max_lifetime"
+        : row.ephemeral && row.runSettledAt != null ? "run_ended"
+        : lastUsed + row.idleMs <= now ? "idle_timeout" : null;
+      if (reason) await this.bestEffort("browser_session_close_failed", () => this.close(snapshot, reason), { sessionId: row.id, reason });
     }
     await this.reapCreates(now);
     for (const bill of this.store.duePendingBills(now)) {
@@ -1247,14 +1254,22 @@ export class BrowserSessionManager {
     this.endOrphanSpan(id, this.now());
     const socket = await driver.connect(row.remoteId).catch(async (err) => {
       if (row.providerState && err instanceof ApiError && err.code === "browser_session_lost" && !knownDriver) {
-        await this.close(id, "provider_stopped", { saveProfile: false });
+        await this.close(row, "provider_stopped", { saveProfile: false });
       }
       throw err;
     });
     const conn = new CdpConnection(socket);
+    const current = this.store.get(id);
+    if (current?.status !== "open" || !sameInstance(current, row)) {
+      conn.close();
+      throw new ApiError(410, "browser_session_closed", `browser_session_closed: session '${id}' is closed`);
+    }
     // A connection span, from connect to teardown: what a Kitesurf session is billed on.
     this.store.startConnectedSpan(id, this.now());
-    conn.onClose(() => this.store.endConnectedSpan(id, this.now()));
+    conn.onClose(() => {
+      const current = this.store.get(id);
+      if (current && sameInstance(current, row)) this.store.endConnectedSpan(id, this.now());
+    });
     const live: Live = {
       conn,
       driver,
@@ -1333,7 +1348,7 @@ export class BrowserSessionManager {
       this.startTimer(id, live);
       return live;
     } catch (err) {
-      this.dropLive(id);
+      if (this.live.get(id) === live) this.dropLive(id);
       throw err;
     }
   }
