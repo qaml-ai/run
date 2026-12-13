@@ -87,7 +87,12 @@ export interface OutputHeadroom {
 export function outputHeadroom(model: ModelShape | undefined, thinkingLevel: string | undefined): OutputHeadroom | undefined {
   if (!model || !thinkingLevel || !LONG_THINKING_LEVELS.has(thinkingLevel)) return undefined;
   if (!choosesOwnThinkingLength(model)) return undefined;
-  const limit = Math.floor(model.maxTokens);
+  return answerRoom(model.maxTokens);
+}
+
+/** Also used for Gemini's explicit budget, against the actual context-clamped output limit. */
+export function answerRoom(maxTokens: number): OutputHeadroom | undefined {
+  const limit = Math.floor(maxTokens);
   if (!Number.isFinite(limit) || limit <= 0) return undefined;
   const headroom = Math.min(ANSWER_HEADROOM_TOKENS, Math.floor(limit / 4));
   if (headroom <= 0) return undefined;

@@ -3,17 +3,11 @@
  * hard per-call ceiling & `tool_timeout` normalization (`B-M2`), child threshold / tail park (`B-H4`),
  * and folded PR 2 / PR 1c follow-ups.
  */
+import { workerHooks } from "./helpers/worker-hooks.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { registerHooks } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { unstable_startWorker } from "wrangler";
-import { CamelRun } from "../sdk/src/index.ts";
 import { AlarmJobs } from "../worker/src/lib/alarm-jobs.ts";
 import {
   buildToolTimeoutError,
@@ -42,20 +36,9 @@ import type { Agent } from "../worker/src/agent/context.ts";
 import type { AgentConfig } from "../worker/src/types.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
 
-const cfHooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    if (specifier === "cloudflare:workers") {
-      return {
-        shortCircuit: true,
-        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
-      };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+import { workflowPoll, workflowConfig, startWorkflowWorker } from "./helpers/workflow-fixture.ts";
+
+const cfHooks = workerHooks();
 const {
   processDueWorkflowCallTimers,
   shortenChildWaitSlowAtTx,
@@ -73,21 +56,7 @@ const VAULT_SECRET = "test-vault-secret-wf-1e-32bytes-min";
 const TOOL_IDENTITY_ISSUER = "https://camelrun.test";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function until<T>(
-  read: () => Promise<T>,
-  pred: (value: T) => boolean,
-  label: string,
-  timeoutMs = 25_000,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  let last: T | undefined;
-  while (Date.now() < deadline) {
-    last = await read();
-    if (pred(last)) return last;
-    await sleep(60);
-  }
-  throw new Error(`Timed out waiting for ${label}; last=${JSON.stringify(last)}`);
-}
+const until = workflowPoll(25_000, 60);
 
 // ---------------------------------------------------------------------------
 // 1. Pure policy & error normalization unit tests
@@ -621,8 +590,7 @@ describe("PR 1e park policy, ceilings, idempotency, and timeout normalization", 
 
 describe("PR 1e workerd E2E (slow_call, keep-alive, B-M1, B-M2, child 120s/tail, follow-ups)", { timeout: 240_000 }, () => {
   test("covers timer park, fast inline, keep-alive, cold-start B-M1, ceiling tool_timeout B-M2, children B-H4, cancel, and PR 2 #1", { timeout: 180_000 }, async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), "camelrun-wf-1e-test-"));
-    const configPath = join(dir, "wrangler.jsonc");
+    const { dir, config } = workflowConfig("camelrun-wf-1e-test-", "wrangler.jsonc");
     const toolIdentityKey = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
 
     const counts = new Map<string, number>();
@@ -939,76 +907,20 @@ describe("PR 1e workerd E2E (slow_call, keep-alive, B-M1, B-M2, child 120s/tail,
     if (!addr || typeof addr === "string") throw new Error("Failed to bind server");
     const serverUrl = `http://127.0.0.1:${addr.port}`;
 
-    t.after(() => {
-      lateParkRelease?.();
-      server.closeAllConnections();
-      server.close();
-      rmSync(dir, { recursive: true, force: true });
-    });
-
-    writeFileSync(
-      configPath,
-      JSON.stringify({
-        name: "camelrun-wf-1e-test",
-        main: fileURLToPath(new URL("./fixtures/workflow-resume-worker.ts", import.meta.url)),
-        compatibility_date: "2026-11-05",
-        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-        vars: {
-          ADMIN_SECRET,
-          VAULT_SECRET,
-          TOOL_IDENTITY_ISSUER,
-          TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
-          DEFAULT_MODEL: "mock/default",
-          ALLOW_MOCK_MODEL: "true",
-          ALLOW_PRIVATE_TOOL_URLS: "true",
-          WF_AUTO_PARK_THRESHOLD_MS: "250",
-          WF_CHILD_PARK_THRESHOLD_MS: "1500",
-        },
-        durable_objects: {
-          bindings: [
-            { name: "TENANT_DO", class_name: "TenantDO" },
-            { name: "AGENT_DO", class_name: "AgentDO" },
-            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-            { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-          ],
-        },
-        r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" }],
-        migrations: [
-          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
-          { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-        ],
-      }),
-    );
-
-    const worker = await unstable_startWorker({
-      config: configPath,
-      dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false },
-    });
-    t.after(() => worker.dispose());
-    const baseUrl = (await worker.url).origin;
-
-    const { apiKey } = await CamelRun.createTenant({
-      baseUrl,
-      adminKey: ADMIN_SECRET,
-      name: "WF 1e Test",
+    const { api } = await startWorkflowWorker(t, server, {
+      dir, config, until,
+      name: "camelrun-wf-1e-test",
+      tenant: "WF 1e Test",
       initialCreditsUsd: 5,
+      requireAuth: true,
+      beforeClose: () => lateParkRelease?.(),
+      vars: {
+        ADMIN_SECRET, VAULT_SECRET, TOOL_IDENTITY_ISSUER,
+        TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
+        WF_AUTO_PARK_THRESHOLD_MS: "250",
+        WF_CHILD_PARK_THRESHOLD_MS: "1500",
+      },
     });
-    const api = async <T = any>(method: string, path: string, body?: unknown) => {
-      const res = await fetch(`${baseUrl}${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-        },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-      });
-      const text = await res.text();
-      let json: T = undefined as T;
-      try {
-        json = text ? (JSON.parse(text) as T) : (undefined as T);
-      } catch {}
-      return { status: res.status, text, json };
-    };
     const peek = async (agentId: string) => (await api("GET", `/test-wf/${agentId}/peek`)).json;
     const waitWf = (agentKey: string, wfId: string, wantStatuses: string[], timeoutMs = 20_000) =>
       until(
@@ -1333,8 +1245,7 @@ describe("PR 1e workerd E2E (slow_call, keep-alive, B-M1, B-M2, child 120s/tail,
   });
 
   test("M1: WF_AUTO_PARK_THRESHOLD_MS=off & WF_CHILD_PARK_THRESHOLD_MS=off disable all slow_call & child parking (including drained wf.map tail) while keeping ceilings & tool_timeout", { timeout: 180_000 }, async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), "camelrun-wf-1e-off-"));
-    const configPath = join(dir, "wrangler.jsonc");
+    const { dir, config } = workflowConfig("camelrun-wf-1e-off-", "wrangler.jsonc");
     const toolIdentityKey = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
 
     const server = createServer(async (req, res) => {
@@ -1413,75 +1324,19 @@ describe("PR 1e workerd E2E (slow_call, keep-alive, B-M1, B-M2, child 120s/tail,
     if (!addr || typeof addr === "string") throw new Error("Failed to bind server");
     const serverUrl = `http://127.0.0.1:${addr.port}`;
 
-    t.after(() => {
-      server.closeAllConnections();
-      server.close();
-      rmSync(dir, { recursive: true, force: true });
-    });
-
-    writeFileSync(
-      configPath,
-      JSON.stringify({
-        name: "camelrun-wf-1e-off-test",
-        main: fileURLToPath(new URL("./fixtures/workflow-resume-worker.ts", import.meta.url)),
-        compatibility_date: "2026-11-05",
-        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-        vars: {
-          ADMIN_SECRET,
-          VAULT_SECRET,
-          TOOL_IDENTITY_ISSUER,
-          TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
-          DEFAULT_MODEL: "mock/default",
-          ALLOW_MOCK_MODEL: "true",
-          ALLOW_PRIVATE_TOOL_URLS: "true",
-          WF_AUTO_PARK_THRESHOLD_MS: "off",
-          WF_CHILD_PARK_THRESHOLD_MS: "off",
-        },
-        durable_objects: {
-          bindings: [
-            { name: "TENANT_DO", class_name: "TenantDO" },
-            { name: "AGENT_DO", class_name: "AgentDO" },
-            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-            { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-          ],
-        },
-        r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" }],
-        migrations: [
-          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
-          { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-        ],
-      }),
-    );
-
-    const worker = await unstable_startWorker({
-      config: configPath,
-      dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false },
-    });
-    t.after(() => worker.dispose());
-    const baseUrl = (await worker.url).origin;
-
-    const { apiKey } = await CamelRun.createTenant({
-      baseUrl,
-      adminKey: ADMIN_SECRET,
-      name: "WF 1e Off Test",
+    const { api } = await startWorkflowWorker(t, server, {
+      dir, config, until,
+      name: "camelrun-wf-1e-off-test",
+      tenant: "WF 1e Off Test",
       initialCreditsUsd: 5,
+      requireAuth: true,
+      vars: {
+        ADMIN_SECRET, VAULT_SECRET, TOOL_IDENTITY_ISSUER,
+        TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
+        WF_AUTO_PARK_THRESHOLD_MS: "off",
+        WF_CHILD_PARK_THRESHOLD_MS: "off",
+      },
     });
-    const api = async <T = any>(method: string, path: string, body?: unknown) => {
-      const res = await fetch(`${baseUrl}${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-        },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-      });
-      const text = await res.text();
-      let json: T = undefined as T;
-      try {
-        json = text ? (JSON.parse(text) as T) : (undefined as T);
-      } catch {}
-      return { status: res.status, text, json };
-    };
     const peek = async (agentId: string) => (await api("GET", `/test-wf/${agentId}/peek`)).json;
     const waitWf = (agentKey: string, wfId: string, wantStatuses: string[], timeoutMs = 20_000) =>
       until(

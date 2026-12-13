@@ -7,6 +7,9 @@
  * header with a plain-text "403 Forbidden" (swarm-core, CI run 48479581821; #1816). Port 0 lets workerd bind a
  * kernel-assigned port atomically, and `worker.url` reports it.
  */
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 
 type StartWorkerOptions = Parameters<typeof unstable_startWorker>[0];
@@ -43,4 +46,25 @@ export async function waitForWorkerHealth(origin: string, { path = "/healthz", t
     await new Promise((r) => setTimeout(r, 50));
   }
   throw new Error(`worker at ${origin} never answered ${path} with 2xx in ${timeoutMs} ms (last: ${last})`);
+}
+
+/** Resolve entry points relative to tests/, keeping the caller in charge of health checks and teardown. */
+export function startAgentWorker(tempDir: string, { name, main, ...settings }: {
+  name: string;
+  main: string;
+  vars: Record<string, unknown>;
+  r2_buckets?: unknown[];
+  workflows?: unknown[];
+  durable_objects: object;
+  migrations: unknown[];
+}) {
+  const config = join(tempDir, "wrangler.json");
+  writeFileSync(config, JSON.stringify({
+    name,
+    main: fileURLToPath(new URL(main, new URL("../", import.meta.url))),
+    compatibility_date: "2026-11-05",
+    compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+    ...settings,
+  }));
+  return startTestWorker({ config, dev: { persist: false, logLevel: "none" } });
 }

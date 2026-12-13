@@ -1,29 +1,12 @@
 /**
- * Transfer-window resilience for TenantDO (`worker/src/tenant/transfer-window.ts`, `worker/src/tenant-rpc.ts`,
+ * Transfer-window resilience for TenantDO (`worker/src/lib/transfer-window.ts`, `worker/src/tenant-rpc.ts`,
  * docs/operations/tenant-do-split-runbook.md) and `isolateFirst` activation analytics on TenantDO and SignupGuardDO.
  */
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
+import { containerHooks } from "./helpers/worker-hooks.ts";
 import { after, describe, it } from "node:test";
 
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workers") {
-      return {
-        url: `data:text/javascript,${encodeURIComponent(`
-          export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
-          export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
-          export class RpcTarget {}
-        `)}`,
-        shortCircuit: true,
-      };
-    }
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+const hooks = containerHooks();
 after(() => hooks.deregister());
 
 const { ApiError } = await import("../worker/src/types.ts");
@@ -32,14 +15,14 @@ const { resetIsolateFirstForTest } = await import("../worker/src/lib/isolate-fir
 const { getRawTenantStub, getTenantStub } = await import("../worker/src/tenant-rpc.ts");
 const {
   isTenantBindingPending,
-  refuseTenantBindingPending,
+  refuseBindingPending,
   retryWhileTenantBindingPending,
-  TENANT_ABORT_DELAY_MS,
+  TRANSFER_ABORT_DELAY_MS,
   TENANT_BINDING_PENDING_CODE,
   tenantBindingPending,
   tenantBindingPendingDelayMs,
   tenantBindingPendingError,
-} = await import("../worker/src/tenant/transfer-window.ts");
+} = await import("../worker/src/lib/transfer-window.ts");
 const { TenantDO } = await import("../worker/src/tenant-do.ts");
 const { SignupGuardDO } = await import("../worker/src/signup-guard-do.ts");
 const { createRoutedChannel, deleteRoutedChannel } = await import("../worker/src/tenant/channels.ts");
@@ -47,7 +30,7 @@ const { createScanLoginAccount } = await import("../worker/src/tenant/accounts.t
 const { fireCompatTimers } = await import("../worker/src/tenant/compat.ts");
 type Tenant = import("../worker/src/tenant/context.ts").Tenant;
 
-describe("tenant/transfer-window helpers", () => {
+describe("TenantDO transfer-window helpers", () => {
   it("detects missing TENANT_DO binding and formats a retryable 503 error", () => {
     assert.equal(tenantBindingPending({ TENANT_DO: undefined as unknown as Env["TENANT_DO"] }), true);
     assert.equal(tenantBindingPending({ TENANT_DO: {} as Env["TENANT_DO"] }), false);
@@ -60,7 +43,7 @@ describe("tenant/transfer-window helpers", () => {
     assert.equal(isTenantBindingPending(new Error("network failure")), false);
   });
 
-  it("refuseTenantBindingPending throws 503 and schedules ctx.abort once via ctx.waitUntil", async () => {
+  it("refuseBindingPending throws 503 and schedules ctx.abort once via ctx.waitUntil", async () => {
     const aborts: string[] = [];
     const waited: Promise<unknown>[] = [];
     const scheduled: Array<{ fn: () => void; ms: number }> = [];
@@ -75,16 +58,16 @@ describe("tenant/transfer-window helpers", () => {
     };
     const state: { abortScheduled?: boolean } = {};
     assert.throws(
-      () => refuseTenantBindingPending(ctx, state, "createRoutedChannel", (fn, ms) => { scheduled.push({ fn, ms }); }),
+      () => refuseBindingPending(ctx, "tenant", state, "createRoutedChannel", (fn, ms) => { scheduled.push({ fn, ms }); }),
       (err: unknown) => err instanceof ApiError && err.status === 503 && err.code === "tenant_binding_pending",
     );
     // Second call on the same object throws 503 without scheduling a second abort.
     assert.throws(
-      () => refuseTenantBindingPending(ctx, state, "deleteRoutedChannel", (fn, ms) => { scheduled.push({ fn, ms }); }),
+      () => refuseBindingPending(ctx, "tenant", state, "deleteRoutedChannel", (fn, ms) => { scheduled.push({ fn, ms }); }),
       (err: unknown) => err instanceof ApiError && err.status === 503 && err.code === "tenant_binding_pending",
     );
     assert.equal(scheduled.length, 1);
-    assert.equal(scheduled[0]!.ms, TENANT_ABORT_DELAY_MS);
+    assert.equal(scheduled[0]!.ms, TRANSFER_ABORT_DELAY_MS);
     assert.equal(waited.length, 1);
     assert.equal(aborts.length, 0);
     scheduled[0]!.fn();

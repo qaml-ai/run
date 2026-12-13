@@ -120,7 +120,7 @@ Existing Hosted MCP tools also accept optional parity parameters: `delete_agent`
 The v2 Hosted Tenant MCP server (`/mcp`, `/v2/mcp`) provides two resource-grouped tools for tenant API keys (`disallowOAuth: true`; omitted from OAuth `tools/list` and refused with `403` over OAuth to match REST, never returning raw secrets or invite links):
 
 - **`account_read`** (`readOnlyHint: true`, bounded to 40 KB valid JSON with pagination/metadata fields first and cursor paging via `limit`/`cursor`):
-  - `get_settings` (scope `tenant:read`): account default model, availability, agent model breakdown, and onboarding `setup` state (`GET /v2/settings`).
+  - `get_settings` (scope `tenant:read`): account default model, availability, agent model breakdown, `webProviders`, and onboarding `setup` state (`GET /v2/settings`).
   - `get_usage` (scope `billing:read`, optional `days` 1–365, `by: "agent"`, `agent`, `limit`, `cursor`): daily usage rows or per-agent spend breakdown (`GET /v2/usage`).
   - `get_auto_top_up` (scope `billing:read`): auto top-up configuration and masked card summary (`GET /v2/billing/auto-top-up`).
   - `list_providers` (scope `*`, optional `keyScope`, paged): configured provider metadata (`provider`, `baseUrl`, `apiStyle`, `modelAliases`, declared `models`, `updatedAt`); never returns keys or header values (`GET /v2/providers`, `GET /v2/key-scopes/:scope/providers`).
@@ -130,7 +130,9 @@ The v2 Hosted Tenant MCP server (`/mcp`, `/v2/mcp`) provides two resource-groupe
   - `list_tokens` (scope `tokens:read`, `tokens:write`, or `admin`, paged): API key metadata (`id`, `name`, `prefix`, `scopes`, `createdBy`, `current`); never returns token secrets and hides internal console sign-in keys (`GET /v2/tokens`).
   - `v1_migration` (scope `*`): pending v1 migration notice if not dismissed (`GET /v2/me/v1-migration`).
 - **`account_settings_write`** (`readOnlyHint: false`, `destructiveHint: false`, scope `*`):
-  - `update_settings`: requires `confirm: true`; updates `defaultModel` and/or `setup` (`PATCH /v2/settings`).
+  - `update_settings`: requires `confirm: true`; updates `defaultModel`, `setup` or `webProviders` (`PATCH /v2/settings`).
+    For example, send `{"action":"update_settings","confirm":true,"webProviders":{"order":["firecrawl","context"]}}`.
+    Use `{"enabled":false}` for `webProviders` to disable all web tools, or `null` to reset.
   - `dismiss_v1_migration`: dismisses the v1 migration notice (`POST /v2/me/v1-migration/dismiss`).
 
 **Admin-key-only mutations & secret reads**: minting or revoking API keys or repo tokens, writing/deleting provider keys or stored credentials, reading/rotating `webhooks/notify-secret`, billing checkout / monthly cap / auto-top-up card & charge mutations, and mutating team invites or member roles require an admin API key + `confirm: true` via the `admin_*` tools below (OAuth sessions are rejected).
@@ -140,8 +142,12 @@ The v2 Hosted Tenant MCP server (`/mcp`, `/v2/mcp`) provides two resource-groupe
 Connect to the tenant Hosted MCP server at `/mcp` or `/v2/mcp` with an API key (`cr_live_...`) or a tenant-scoped OAuth 2.1 grant:
 
 - **Account (`whoami`)**: returns the same tenant projection as `GET /v2/me` (including `anthropicIdentity` IDs and, when Teams is enabled on a console/OAuth session, `accountId`, `team`, and `teamCount`) plus `defaultModel`, `url`, `agentCount`, and `next_step`.
-- **Definitions (`upsert_definition`)**: supports full `PUT /v2/definitions/:slug` configuration fields (`thinkingLevel`, `toolIdentity`, `builtinTools`, `network`, `webTools`, `approvalRequired`, `memoryStores`, `historyStores`, `browser`, `search`, `workspace`, `sandbox`, `delegateRoster`, `delegate`, `workflowRoster`, `verify`, `dreaming.instructions`/`budgetUsd`, `tools[].client`), create-only `ifNoneMatch: "*"` (`412 definition_exists`), and `secretsFrom` to carry matching redacted secrets across slugs.
-- **Agents (`upsert_agent`, `start_agent`, `configure_agent`, `get_agent`)**:
+- **Definitions (`upsert_definition`)**: supports full `PUT /v2/definitions/:slug` configuration fields (`thinkingLevel`, `toolIdentity`, `builtinTools`, `network`, `webTools`, `webProviders`, `approvalRequired`, `memoryStores`, `historyStores`, `browser`, `search`, `workspace`, `sandbox`, `delegateRoster`, `delegate`, `workflowRoster`, `verify`, `dreaming.instructions`/`budgetUsd`, `tools[].client`), create-only `ifNoneMatch: "*"` (`412 definition_exists`), and `secretsFrom` to carry matching redacted secrets across slugs.
+- **Agents (`create_agent`, `upsert_agent`, `start_agent`, `configure_agent`, `get_agent`)**:
+  - Set `webProviders` on create, upsert, start or configure. Read it with `get_agent`. The agent order overrides
+    the account order. Disabling web tools at either level turns off `web_search`, `web_fetch`, `web_extract`
+    and `web_screenshot`. See [Web providers](tools.md#web-providers).
+  - `create_agent` accepts the same `browser` setting as `upsert_agent`, `start_agent` and `configure_agent`, for example `{"provider":"browser-use","timeoutMinutes":45}`. See [browser providers](browser.md).
   - `upsert_agent` and `start_agent` accept the full configuration field set of `PUT /v2/agents/:key`, `definition` inheritance, `ifNoneMatch: "*"` (`412 agent_exists`), and `githubRepos[].credential` without exposing `agentToken`.
   - `configure_agent` patches any configuration field (including `githubRepos`, `sandbox`, `network`, stores, and `verify`) or performs idle compare-and-swap updates via `expectedModel` / `expectedSpendLimitUsd`, returning the same redacted view as `GET /v2/agents/:idOrKey` (`get_agent`).
 - **Agent listings (`list_agents`, `definition_agents`)**: accept `order: "id" | "recent"`, keep `failures24h`, and return bounded valid JSON (<= 40 KB) with adjusted `nextCursor` pagination.
@@ -157,6 +163,9 @@ The tenant Hosted MCP server (`/mcp` and `/v2/mcp`) also exposes resource-groupe
 - `media_write` (`*` or OAuth; `destructiveHint: true`): `transcribe` (base64 audio or `tts_*` `mediaId`), `speech` (returns `mediaId` and signed `/v2/media/tts_*` URL), `generate_image` (supports `{ mediaId }` reference edits), `upload_media`, `render_svg` (stores PNG in `MEDIA_BUCKET` and returns signed URL), and `delete_media` (requires `confirm: true`).
 - `utilities_read` (`agent:read` for `list_presets` and `get_preset`; `agent:read` or `agent:write` for `translate_dockerfile`; `readOnlyHint: true`): `list_presets`, `get_preset`, and `translate_dockerfile`.
 - `utilities_run` (`agent:run`): `run_stateless` (inline custom webhook tools disallow plaintext `headers` over MCP) and `classify_decision` (legacy, structured, and batch modes).
+  The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `cloudflare/clef-omni`,
+  `cloudflare/clef-flash`, `cloudflare/typesafe/jev-1.14.0`, `openrouter/typesafe/jev-1.14` and `openrouter/typesafe/jev-1.13`.
+  See `read_docs({ topic: "decisions" })` for the `camelrun.decide` equivalent in agent codemode and workflows.
 
 All money-costing operations (`voice_calls_write.create`, `media_write.speech`, `media_write.transcribe`, `media_write.generate_image`, `utilities_run.run_stateless`, `utilities_run.classify_decision`) share the exact REST balance, monthly cap, and settlement guards (`402 insufficient_credits` / `monthly_cap_exceeded`).
 
@@ -190,8 +199,8 @@ The hosted tenant MCP server (`https://run.camelai.com/v2/mcp`, `/mcp`) also exp
 | `admin_keys_write` | Write | `admin` (`repo:write` for repo tokens) | `create_token`, `revoke_token` (active key requires `revokeSelf: true`, matching REST `409 cannot_revoke_active_key`), `create_repo_token`, `revoke_repo_token`, `create_agentcore_access_key`, `delete_agentcore_access_key` |
 | `admin_credentials_read` | Read metadata + secret read | `admin` + `credential:read`/`credential:write`, `anthropic:read`, or `*` | `list_credentials`, `get_credential`, `list_credential_audit`, `read_notify_secret` (plaintext secret, requires `confirm: true`), CMA & OpenAI vault reads |
 | `admin_credentials_write` | Write | `admin` + `credential:write`, `anthropic:write`, or `*` | `put_credential`, `delete_credential`, `rotate_notify_secret`, CMA & OpenAI vault/credential create/update/delete/archive, `regenerate_cma_webhook_secret`, `rotate_cma_session_github_token` |
-| `admin_providers_read` | Read metadata | `*` | `list_providers`, `list_key_scope_providers` |
-| `admin_providers_write` | Write | `*` | `put_provider`, `delete_provider`, `put_key_scope_provider`, `delete_key_scope_provider`, `delete_key_scope` (shares REST SSRF/allowlist validation on `baseUrl`) |
+| `admin_providers_read` | Read metadata | `*` | `list_providers`, `list_key_scope_providers`, `get_context` (Context.dev key and OAuth status) |
+| `admin_providers_write` | Write | `*` | `start_context_oauth` (open `authorizeUrl` in the console, select the intended team and click Connect with Context.dev), `disconnect_context_oauth`, `put_provider`, `delete_provider`, `put_key_scope_provider`, `delete_key_scope_provider`, `delete_key_scope` (shares REST SSRF/allowlist validation on `baseUrl`) |
 | `admin_team_read` | Read | `admin` + `team:read` | Paginated team profile, `members`, `invites`, `limits` |
 | `admin_team_write` | Write | `admin` + `team:write` (`team:read` for self-remove) | `rename_team`, `create_invites`, `resend_invite`, `revoke_invite`, `update_member_role`, `remove_member` (shares REST team validation & admin API key support) |
 | `admin_billing_write` | Write | `admin` + `billing:write` | `update_billing` ($1–$10,000 cap bounds), `create_checkout` (returns Stripe Checkout URL only), `update_auto_top_up`, `start_auto_top_up_card`, `complete_auto_top_up_card`, `remove_auto_top_up_card` |

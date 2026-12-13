@@ -5,6 +5,8 @@
  *
  * Thin adapter over shared Response-free domain functions; never accepts or returns plaintext secrets.
  */
+import { jsonBytes, largestField, replyParts } from "./lib/mcp-reply.ts";
+import type { RegisterFn, ToolAnn } from "./lib/hosted-tool.ts";
 import { z } from "zod";
 import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
 import { readAutoTopUp } from "./billing-stripe.ts";
@@ -33,17 +35,6 @@ import type { getTenantStub } from "./tenant-rpc.ts";
 import type { AuthContext, Env } from "./types.ts";
 
 type TenantStub = ReturnType<typeof getTenantStub>;
-type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean; idempotentHint?: boolean };
-type RegisterFn = <S extends z.ZodRawShape>(
-  name: string,
-  title: string,
-  description: string,
-  inputSchema: z.ZodObject<S>,
-  annotations: ToolAnn,
-  handler: (args: z.infer<z.ZodObject<S>>) => Promise<unknown>,
-  options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean },
-) => void;
-
 const READ_ANN: ToolAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const WRITE_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 
@@ -73,6 +64,7 @@ const accountToolSchemas = lazy(() => ({
   accountSettingsWrite: z.object({
     action: z.enum(["update_settings", "dismiss_v1_migration"]),
     defaultModel: z.string().min(1).nullable().optional().describe("update_settings: account default model ID or null"),
+    webProviders: z.object({ enabled: z.boolean().optional(), order: z.array(z.enum(["context", "firecrawl"])).optional() }).strict().nullable().optional(),
     setup: z.enum(["skipped", "done"]).nullable().optional().describe("update_settings: onboarding setup state or null"),
     confirm: z.boolean().optional().describe("Required true for update_settings"),
   }),
@@ -102,8 +94,6 @@ const ACCOUNT_REPLY_HEAD = [
 ] as const;
 
 const ACCOUNT_REPLY_HEAD_SET = new Set<string>(ACCOUNT_REPLY_HEAD);
-const utf8 = new TextEncoder();
-const jsonBytes = (value: unknown) => utf8.encode(JSON.stringify(value)).byteLength;
 const PAGE_DEFAULT = 50;
 const PAGE_MAX = 200;
 
@@ -148,81 +138,37 @@ export function boundAccountReply(
   opts?: { maxBytes?: number; offsetArrayKey?: string; offset?: number },
 ): Record<string, unknown> {
   const maxBytes = opts?.maxBytes ?? MAX_ACCOUNT_REPLY_BYTES;
-  const head: Record<string, unknown> = {};
+  const { head, body, notes, original: originalLen, assemble } = replyParts(reply, ACCOUNT_REPLY_HEAD, {
+    reserved: ACCOUNT_REPLY_HEAD_SET,
+  });
   const scalars: Record<string, unknown> = {};
   const arrays: Record<string, unknown[]> = {};
-
-  for (const k of ACCOUNT_REPLY_HEAD) if (reply[k] !== undefined) head[k] = reply[k];
-  for (const [k, v] of Object.entries(reply)) {
-    if (ACCOUNT_REPLY_HEAD_SET.has(k) || v === undefined) continue;
-    if (Array.isArray(v)) arrays[k] = v;
-    else scalars[k] = v;
+  for (const [key, value] of Object.entries(body)) {
+    if (Array.isArray(value)) arrays[key] = value;
+    else scalars[key] = value;
   }
-
-  const notes: Record<string, string> = { ...(head.truncated as Record<string, string> | undefined) };
-  const assemble = () => {
-    const out: Record<string, unknown> = {};
-    for (const k of ACCOUNT_REPLY_HEAD) {
-      if (k === "truncated") {
-        if (Object.keys(notes).length) out.truncated = notes;
-      } else if (head[k] !== undefined) {
-        out[k] = head[k];
-      }
-    }
-    return Object.assign(out, scalars, arrays);
-  };
-
-  const originalLen: Record<string, number> = {};
-  let out = assemble();
+  let out = assemble(scalars, arrays);
   while (jsonBytes(out) > maxBytes) {
     const arrayKeys = Object.keys(arrays).filter((k) => arrays[k].length > 0);
-    const scalarKeys = Object.keys(scalars);
-    if (!arrayKeys.length && !scalarKeys.length) break;
-
-    let targetKey = "";
-    let targetIsArray = false;
-    let maxSize = -1;
-    for (const k of arrayKeys) {
-      const sz = jsonBytes(arrays[k]);
-      if (sz > maxSize) {
-        maxSize = sz;
-        targetKey = k;
-        targetIsArray = true;
-      }
-    }
-    for (const k of scalarKeys) {
-      const sz = jsonBytes(scalars[k]);
-      if (sz > maxSize) {
-        maxSize = sz;
-        targetKey = k;
-        targetIsArray = false;
-      }
-    }
+    const targetKey = largestField(out, [...arrayKeys, ...Object.keys(scalars)]);
     if (!targetKey) break;
 
-    if (targetIsArray) {
+    if (Array.isArray(out[targetKey])) {
       const arr = arrays[targetKey]!;
       originalLen[targetKey] ??= arr.length;
-      if (arr.length > 1) {
-        const kept = arr.slice(0, Math.floor(arr.length / 2));
-        arrays[targetKey] = kept;
-        if (targetKey === opts?.offsetArrayKey && opts.offset !== undefined) {
-          head.nextCursor = String(opts.offset + kept.length);
-          notes[targetKey] = `kept first ${kept.length} of ${originalLen[targetKey]}; pass cursor or read ${restHint}`;
-        } else {
-          if (targetKey === "credentials" || targetKey === "events") delete head.nextCursor;
-          notes[targetKey] = `kept first ${kept.length} of ${originalLen[targetKey]}; pass smaller limit or read ${restHint}`;
-        }
-      } else {
-        arrays[targetKey] = [];
-        if (targetKey === opts?.offsetArrayKey && opts.offset !== undefined) {
-          head.nextCursor = String(opts.offset);
-        } else if (targetKey === "credentials" || targetKey === "events") {
-          delete head.nextCursor;
-        }
-        notes[targetKey] = `left out (too large for one reply); read ${restHint}`;
+      const kept = arr.slice(0, Math.floor(arr.length / 2));
+      arrays[targetKey] = kept;
+      const offset = targetKey === opts?.offsetArrayKey ? opts.offset : undefined;
+      if (offset !== undefined) {
+        head.nextCursor = String(offset + kept.length);
+      } else if (targetKey === "credentials" || targetKey === "events") {
+        delete head.nextCursor;
       }
-      out = assemble();
+      const retry = offset !== undefined ? "pass cursor" : "pass smaller limit";
+      notes[targetKey] = kept.length
+        ? `kept first ${kept.length} of ${originalLen[targetKey]}; ${retry} or read ${restHint}`
+        : `left out (too large for one reply); read ${restHint}`;
+      out = assemble(scalars, arrays);
       continue;
     }
 
@@ -235,7 +181,7 @@ export function boundAccountReply(
       delete scalars[targetKey];
       notes[targetKey] = `left out (too large for one reply); read ${restHint}`;
     }
-    out = assemble();
+    out = assemble(scalars, arrays);
   }
 
   return out;
@@ -432,7 +378,7 @@ export function registerAccountTools(d: AccountToolDeps): void {
   d.register(
     "account_settings_write",
     "Update account settings",
-    "Update account settings (update_settings: requires confirm: true, sets defaultModel or setup) or dismiss the v1 migration notice (dismiss_v1_migration). Tenant API keys only.",
+    "Update account settings (update_settings: requires confirm: true, sets defaultModel, setup or webProviders) or dismiss the v1 migration notice (dismiss_v1_migration). Tenant API keys only.",
     schemas.accountSettingsWrite,
     WRITE_ANN,
     async (args) => {
@@ -447,6 +393,7 @@ export function registerAccountTools(d: AccountToolDeps): void {
           }
           const patch: Record<string, unknown> = {};
           if (args.defaultModel !== undefined) patch.defaultModel = args.defaultModel;
+          if (args.webProviders !== undefined) patch.webProviders = args.webProviders;
           if (args.setup !== undefined) patch.setup = args.setup;
           const updated = await updateAccountSettings(d.env, tenantId, patch);
           return boundAccountReply({ action: "update_settings", ...updated }, "PATCH /v2/settings");

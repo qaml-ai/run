@@ -25,7 +25,7 @@ function CreditWays() {
   return (
     <>
       <Link className={LINK} to="settings/billing?add=credit">Add credit</Link> or{" "}
-      <Link className={LINK} to="settings/models">use your own model key</Link> to run models.
+      <Link className={LINK} to="models">use your own model key</Link> to run models.
     </>
   );
 }
@@ -53,8 +53,11 @@ function OutOfCredit({ id, blocked }: { id?: string; blocked: boolean }) {
 
 function runError(error: unknown): ReactNode {
   const code = error instanceof ApiError ? error.code : (error as { code?: string } | null)?.code;
-  if (code === "insufficient_credits") return <>You&apos;re out of credit. <CreditWays /></>;
+  const starterModel = error instanceof ApiError ? error.starterCreditModel : (error as { starterCreditModel?: string } | null)?.starterCreditModel;
   const message = (error as { message?: string } | null)?.message;
+  if (code === "insufficient_credits") {
+    return starterModel && message ? <>{message} <CreditWays /></> : <>You&apos;re out of credit. <CreditWays /></>;
+  }
   return message ? `The agent couldn't answer: ${message}` : "The agent couldn't answer. Try again.";
 }
 
@@ -420,7 +423,7 @@ export function CreateKey({ count, created, onCreated, onContinue, onUseMcp }: {
       </div>
       <p className="text-muted-foreground text-[13px]/5">
         It&apos;s named Quickstart. Rotate or revoke it any time in{" "}
-        <Link className={LINK} to="settings/api-keys">API keys</Link>.
+        <Link className={LINK} to="api-keys">API keys</Link>.
       </p>
       {onUseMcp && (
         <p className="text-muted-foreground text-[13px]/5">

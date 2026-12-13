@@ -59,7 +59,7 @@ async function everyAgent(onProgress: (loaded: number, total: number) => void): 
 }
 
 /**
- * Settings › Models: the account default. New agents use it, and so do agents that follow it (`camelrun/default`);
+ * Models: the account default. New agents use it, and so do agents that follow it (`camelrun/default`);
  * agents with a model of their own keep theirs, and the line under the picker (counted on the server, every agent)
  * offers to switch them, behind a confirm that says how many. Agents in a model key set keep their model: its keys may
  * not cover the default. With none set it is the platform default, or on starter credit the model that credit pays

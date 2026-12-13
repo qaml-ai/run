@@ -2,18 +2,18 @@
  * Claude Managed Agents compatibility: memory stores (stores, memories, versions) with the official SDK, and sessions
  * that mount them, against a Worker with camelFS on Cloudflare (lineage Durable Object and R2, no containers).
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer as createHttpServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { startAgentWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-anthropic-memory";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -111,45 +111,18 @@ describe("Managed Agents compatibility: memory stores", () => {
     const fakeAddr = fakeAnthropic.address();
     assert.ok(fakeAddr && typeof fakeAddr === "object");
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-anthropic-memory-"));
-    const configPath = join(tempDir, "wrangler.json");
-    writeFileSync(
-      configPath,
-      JSON.stringify({
-        name: "camelrun-anthropic-memory-test",
-        main: fileURLToPath(new URL("./fixtures/worker-with-codemode.ts", import.meta.url)),
-        compatibility_date: "2026-11-05",
-        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-        vars: {
-          ADMIN_SECRET,
-          VAULT_SECRET,
-          CAMELFS_URL: "",
-          CAMELFS_VM_PREWARM: "off",
-          DEFAULT_MODEL: "mock/default",
-          COMPAT_ANTHROPIC_API_ORIGIN: `http://127.0.0.1:${fakeAddr.port}`,
-        },
-        r2_buckets: [
-          { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
-          { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
-        ],
-        durable_objects: {
-          bindings: [
-            { name: "TENANT_DO", class_name: "TenantDO" },
-            { name: "AGENT_DO", class_name: "AgentDO" },
-            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-            { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-            { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-          ],
-        },
-        migrations: [
-          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-          { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
-          { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-        ],
-      }),
-    );
-    worker = await startTestWorker({
-      config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" },
+    worker = await startAgentWorker(tempDir, {
+      name: "camelrun-anthropic-memory-test",
+      main: "./fixtures/worker-with-codemode.ts",
+      vars: {
+        ADMIN_SECRET,
+        VAULT_SECRET,
+        CAMELFS_URL: "",
+        CAMELFS_VM_PREWARM: "off",
+        DEFAULT_MODEL: "mock/default",
+        COMPAT_ANTHROPIC_API_ORIGIN: `http://127.0.0.1:${fakeAddr.port}`,
+      },
+      ...agentBindings({ lineage: true, buckets: true, codemode: true }),
     });
     workerUrl = (await worker.url).origin;
     await waitForWorkerHealth(workerUrl);

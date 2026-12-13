@@ -55,11 +55,13 @@ test("a response.failed without an error says which response failed, not only 'U
     error: null,
     incomplete_details: null,
     output: [{ type: "message", id: "msg_1", role: "assistant", content: [] }],
-    usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13 },
+    usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13, input_tokens_details: { cached_tokens: 4 }, output_tokens_details: { reasoning_tokens: 3 } },
     instructions: "secret system prompt",
   })) as typeof fetch;
   const result = await collect();
   assert.equal(result.stopReason, "error");
+  const u = result.usage;
+  assert.deepEqual([u.input, u.cacheRead, u.output, u.reasoning, u.totalTokens], [6, 4, 3, 3, 13]);
   assert.equal(
     result.errorMessage,
     "Unknown error (no error details in response) (response resp_0abc123, status failed, 1 output items, 3 output tokens)",

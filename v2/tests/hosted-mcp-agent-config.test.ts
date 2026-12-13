@@ -309,6 +309,12 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
     assert.equal(listed.status, 200);
     const tools = listed.msg.result?.tools as Array<{ name: string; inputSchema: Record<string, any> }>;
     assert.ok(tools.length >= 43);
+    for (const name of ["create_agent", "upsert_agent", "start_agent", "configure_agent", "upsert_definition"]) {
+      const browser = tools.find(tool => tool.name === name)!.inputSchema.properties.browser;
+      const props = browser.anyOf.find((s: any) => s.type === "object").properties;
+      assert.deepEqual(props.provider.enum, ["cloudflare", "cdp", "browser-use"]);
+      assert.equal(props.timeoutMinutes.maximum, 240);
+    }
     const modifiedNames = new Set([
       "whoami",
       "upsert_definition",
@@ -324,6 +330,10 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
       .reduce((sum, tool) => sum + JSON.stringify(tool).length, 0);
     assert.ok(modifiedChars <= 21_407, `modified tools/list entries grew beyond baseline 21407: ${modifiedChars}`);
 
+    for (const name of ["upsert_definition", "upsert_agent", "configure_agent", "start_agent"]) {
+      const field = tools.find(tool => tool.name === name)!.inputSchema.properties.builtinTools;
+      assert.match(field.description, /camelrun\.decide and camelrun\.extract/, name);
+    }
     const cfgProps = tools.find((tool) => tool.name === "configure_agent")!.inputSchema.properties;
     assert.ok(cfgProps.githubRepos && cfgProps.sandbox && cfgProps.network, "configure_agent has coding fields");
     assert.ok(cfgProps.expectedModel && cfgProps.expectedSpendLimitUsd, "configure_agent has CAS fields");
@@ -338,6 +348,30 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
     });
     assert.equal(tokenRejected.isError, true);
     assert.match(tokenRejected.text, /never accepted over MCP/);
+  });
+
+  await t.test("account and agent web provider settings round trip and reject unknown providers", async () => {
+    const webProviders = { order: ["firecrawl", "context"] };
+    const update = await mcpCall(h.origin, apiKey, "account_settings_write", { action: "update_settings", confirm: true, webProviders });
+    assert.equal(update.isError, false, update.text);
+    assert.deepEqual((await mcpCall(h.origin, apiKey, "account_read", { action: "get_settings" })).json.webProviders, webProviders);
+    const key = "web-config";
+    const created = await mcpCall(h.origin, apiKey, "create_agent", { key, webProviders: { enabled: false } });
+    assert.equal(created.isError, false, created.text);
+    assert.deepEqual((await mcpCall(h.origin, apiKey, "get_agent", { agent: key })).json.webProviders, { enabled: false });
+    assert.equal((await mcpCall(h.origin, apiKey, "configure_agent", { agent: key, webProviders: { order: ["none"] } })).isError, true);
+    await mcpCall(h.origin, apiKey, "account_settings_write", { action: "update_settings", confirm: true, webProviders: null });
+  });
+
+  await t.test("create_agent stores Browser Use settings and rejects mismatched options", async () => {
+    const browser = { provider: "browser-use", proxyCountryCode: null, profileId: "work", timeoutMinutes: 45, solveCaptchas: false, enableRecording: true };
+    const key = "browser-config";
+    const created = await mcpCall(h.origin, apiKey, "create_agent", { key, browser });
+    assert.equal(created.isError, false, created.text);
+    const read = await mcpCall(h.origin, apiKey, "get_agent", { agent: key });
+    assert.deepEqual(read.json.browser, browser);
+    const bad = await mcpCall(h.origin, apiKey, "configure_agent", { agent: key, browser: { ...browser, engine: "chromium" } });
+    assert.equal(bad.isError, true);
   });
 
   await t.test("whoami includes anthropicIdentity and team fields for console and OAuth sessions", async () => {
@@ -371,7 +405,7 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
       ifNoneMatch: "*",
       thinkingLevel: "high",
       toolIdentity: { subject: "mcp-def-subject", context: { org: "acme" } },
-      builtinTools: ["bash", "files"],
+      builtinTools: ["bash", "files", "camelrun.decide"],
       builtins: ["bash", "files", "web_search", "web_fetch"],
       network: { allowedHosts: ["api.example.com", "hooks.example.com"], packageManagers: false },
       webTools: { search: { allowedDomains: ["docs.example.com"] }, fetch: { blockedDomains: ["evil.example"] } },
@@ -407,7 +441,7 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
     assert.equal(created.isError, false, created.text);
     assert.equal(created.json.config.thinkingLevel, "high");
     assert.deepEqual(created.json.config.toolIdentity, { subject: "mcp-def-subject", context: { org: "acme" } });
-    assert.deepEqual(created.json.config.builtinTools, ["bash", "files"]);
+    assert.deepEqual(created.json.config.builtinTools, ["bash", "files", "camelrun.decide"]);
     assert.deepEqual(created.json.config.dreaming, { enabled: true, idleSeconds: 120, instructions: "Keep crisp notes", budgetUsd: 0.25 });
     assert.equal(created.json.config.tools.find((tool: any) => tool.name === "client_ping")?.client, true);
     assert.equal(created.json.config.verify.env.VERIFY_TOK, "***");

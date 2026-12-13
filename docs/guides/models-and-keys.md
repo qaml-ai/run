@@ -6,6 +6,9 @@
 
 These facts hold for v2 (2026-12-01); the rest of this page is v1's.
 
+**Browser Use.** Store a Browser Use Cloud key with `PUT /v2/providers/browser-use` and `{ "apiKey": "…" }`.
+Use `/v2/key-scopes/:scope/providers/browser-use` for a scoped agent. See [Browser sessions](browser.md#browser-use-cloud).
+
 **Reasoning.** A reasoning model whose agent, definition or call sets no `thinkingLevel` runs at `low`, never off:
 pi-ai sends an unset level as reasoning off (`reasoning: {effort: "none"}`, or thinking disabled), and about a third
 of OpenRouter's reasoning models (Gemini 4 Carbon behind `camelrun/strong`, Claude Sonnet 5.5 and Opus 5.5, Fable 5,
@@ -71,7 +74,7 @@ no price at all is refused on platform credits with `400 model_price_unknown`: p
 default rate.
 
 **No guesses about a model.** A bare id with no provider (`my-model`) is `400 model_provider_required` (an exact
-OpenAI catalog id such as `gpt-5`, and `claude-`, `gemini-`, `gemma-` and `grok-` ids still name their provider).
+OpenAI catalog id such as `gpt-6.3-astra`, and `claude-`, `gemini-`, `gemma-` and `grok-` ids still name their provider).
 Only `camelrun/*` and `muse-ember` are aliases; `meta/muse-ember` is the `meta` provider's model. A model the catalog
 does not know runs only with what you declare for it on your provider record (`PUT /v2/providers/:provider` with
 `models: {"<id>": {"contextWindow": 131072, "maxTokens": 8192, "input": ["text"], "reasoning": false}}`); without
@@ -92,23 +95,21 @@ removed, at most 500 characters) and, when it is recognisable, `providerError`: 
 `rate_limit_exceeded`, `context_length` as `context_length_exceeded`), and the 502 body of `/v2/runs` and
 `/v2/decisions` (which said `provider_error` before).
 
-**The default model.** An account can choose its default model (console: Settings › Models; API:
-`PATCH /v2/settings` with `{ "defaultModel": "<id>" }`, `null` to clear). Without one, it is the platform's
-`DEFAULT_MODEL` (`azure/gpt-6-luna` on run.camelai.com), or the starter credit's model while the account has only
-starter credit.
+**The default model.** An account can choose its default model (console: [Models](https://run.camelai.com/console/models); API:
+`PATCH /v2/settings` with `{ "defaultModel": "<id>" }`, `null` to clear). Without one, the default model is `azure/gpt-6-luna` on run.camelai.com (the platform's `DEFAULT_MODEL`; on deployments with another `DEFAULT_MODEL`, starter-credit-only accounts still default to `azure/gpt-6-luna`).
 
 - An agent made without a model stores `camelrun/default` and follows the default: it runs on the account default,
   and on the platform default while there is none, so a change of either reaches it at its next run. A run under way
   or paused for input keeps its model.
 - An agent made with a model, or from a definition that names one, keeps that model. So does every agent made before
   the account default existed: each stored the default of its day. To have one follow the default, set its model to
-  `camelrun/default` (`PATCH /v2/agents/:id/model`, or "Use account default" in the console; Settings › Models
+  `camelrun/default` (`PATCH /v2/agents/:id/model`, or "Use account default" in the console; Models
   switches every agent with a model of its own at once).
-- `POST /v2/runs` and `POST /v2/runs/text` without a `model` use the account default. `/v2/decisions` keeps its own.
+- `POST /v2/runs` and `POST /v2/runs/text` without a `model` use the account default. `/v2/decisions` defaults to [Clef 2](decisions.md#in-v2-post-v2decisions).
 - An agent with a model key set calls providers with that set's keys only, so the default it follows needs a key in
   the set for its provider.
 - If the default stops working (its key removed, the model retired), runs on it fail with their usual code and
-  Settings › Models says why. Nothing falls back to another model.
+  Models says why. Nothing falls back to another model.
 
 ## Your own keys and credit
 
@@ -119,8 +120,7 @@ OpenRouter, Anthropic, OpenAI, Gemini, Bedrock and so on), so a new account can 
 adding credit. A BYOK run needs a balance, infra credit or starter credit above $0 to start; with none, it is refused
 with `insufficient_credits`.
 
-On the platform's keys, starter credit pays only for the starter model (`azure/gpt-6-luna`). Other models there,
-including `:free` models on the platform's OpenRouter, need credit you add; the refusal says so and points to BYOK.
+On the platform's keys, the $1 starter credit covers only `azure/gpt-6-luna`. Other models there, including `:free` models on the platform's OpenRouter, need added balance or BYOK; the refusal says so and points to BYOK.
 See [pricing](../pricing.md).
 
 ## Choosing a model
@@ -158,8 +158,9 @@ Any model OpenRouter serves can be named as `openrouter/<its id>`, including one
 released today and not in `GET /v2/models` (OpenRouter models show as **At cost via
 OpenRouter**, [openrouter.ai/models](https://openrouter.ai/models)).
 On platform credits every `openrouter/*` call bills what OpenRouter reports (`usage.cost`,
-or `/api/v1/generation` if omitted), falling back to OpenRouter's live table (`GET https://openrouter.ai/api/v1/models`,
-synced via cron / 6h cache, stale fallback if unreachable; `costSource: "openrouter" | "estimate"`).
+or `/api/v1/generation` if omitted). A missing charge is settled separately when the
+generation record arrives. Spend limits count a provisional token estimate while a
+generation is pending. The confirmed cost replaces the estimate as soon as it is available.
 With no known price at all (not listed, no reported cost, or unreachable before caching) a
 platform-credit run fails with `400 model_price_unknown`. BYOK runs need no price.
 If OpenRouter has no such model, or lists no tool support for it, making the agent fails
@@ -227,9 +228,12 @@ the model's provider, else your account's own key for the provider
 charged to your credit. An account that signed up before billing never uses the
 platform's. A provider with your own key never uses the platform's. An agent on
 a provider none of these has a key for is still made, and its runs fail with
-`model_key_missing`, naming the key to set. Web search and `web_fetch`'s page
-rendering take their keys (`exa`, `brave`, `parallel`, `firecrawl`) the same way,
-without key scopes.
+`model_key_missing`, naming the key to set. In v2, add a Context.dev or Firecrawl API key under **Models → Add provider key**,
+or select **Connect with Context.dev** to authorize access on your Context.dev credits.
+These credentials enable web search, page reads, JSON extraction and screenshots. On existing agents too,
+Context.dev and Firecrawl take priority over the deployment search default. An explicit agent `search.provider`
+still wins. Use **Models → Web tools** to change the order or disable web tools for the account.
+See [Web providers](tools.md#web-providers) for key scopes, agent overrides and fallback billing.
 
 `PUT /v1/providers/:provider/key` checks the key with the provider before it
 stores it, and refuses one the provider rejects. `{"apiKey": "…", "verify": false}`

@@ -9,14 +9,13 @@
  *    ceilings mid-stream, aborting the upstream stream early and failing with `runaway_output`
  *    instead of burning ~99k tokens in a single turn.
  */
+import { buildLocalContainers, startContainerWorker } from "./helpers/container-worker.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Api, Model } from "@earendil-works/pi-ai";
@@ -29,9 +28,8 @@ import {
 } from "../worker/src/pi/runaway-guard.ts";
 import { payloadHasTools } from "../worker/src/pi/structured-output.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { waitForWorkerHealth } from "./helpers/test-worker.ts";
 
-const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-output-schema-runaway-admin";
 const VAULT_SECRET = "test-output-schema-runaway-vault-32b!";
 const DAEMON_TOKEN = "test-output-schema-runaway-daemon-32!";
@@ -170,7 +168,110 @@ describe("unit: provider-agnostic outputSchema withholding & runaway-output guar
     assert.equal(payloadHasTools({ tools: [] }), false);
   });
 
-  it("detectRepetitionLoop catches degenerate cycles, ignores normal varied prose/code, and skips toolcall_delta", () => {
+  it("matches the original suffix scan across seeded random and periodic inputs", () => {
+    function reference(text: string, opts: Parameters<typeof detectRepetitionLoop>[1]) {
+      const { minSpanChars = 3072, maxPeriodChars = 1024, minCycles = 6 } = opts ?? {};
+      if (text.length < minSpanChars) return null;
+      const last = text.length - 1;
+      const upper = Math.min(maxPeriodChars, Math.floor(text.length / minCycles));
+      for (let period = 1; period <= upper; period++) {
+        if (text.charCodeAt(last - period) !== text.charCodeAt(last)) continue;
+        if (period > 1 && text.charCodeAt(last - 1 - period) !== text.charCodeAt(last - 1)) continue;
+        const mid = period >> 1;
+        if (mid > 1 && text.charCodeAt(last - mid) !== text.charCodeAt(last - mid - period)) continue;
+        let matched = 0;
+        while (matched < text.length - period &&
+          text.charCodeAt(last - matched) === text.charCodeAt(last - matched - period)) matched++;
+        const spanChars = matched + period;
+        const cycles = Math.floor(spanChars / period);
+        if (spanChars >= minSpanChars && cycles >= minCycles) return { period, cycles, spanChars };
+      }
+      return null;
+    }
+
+    let seed = 127;
+    const random = (n: number) => Math.floor(((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32) * n);
+    const noise = (length: number) => Array.from({ length }, () => "abcΩ"[random(4)]).join("");
+    for (const opts of [
+      undefined,
+      { minSpanChars: 17, maxPeriodChars: 9, minCycles: 2 },
+      { minSpanChars: 4, maxPeriodChars: 16, minCycles: 1 },
+      { minSpanChars: 90, maxPeriodChars: 7, minCycles: 12 },
+    ]) {
+      const check = (text: string) => assert.deepEqual(detectRepetitionLoop(text, opts), reference(text, opts));
+      const min = opts?.minSpanChars ?? 3072;
+      for (const length of [0, min - 1, min, min + 1]) {
+        check("!".repeat(length));
+        check(noise(length));
+      }
+      for (const period of [1, 2, 3, 7, 9, 10, 31, 511, 512, 513, 1024, 1025]) {
+        const pattern = noise(period);
+        for (let i = 0; i < 8; i++) {
+          const length = i < 4 ? min + i - 2 : period * (opts?.minCycles ?? 6) + i - 5;
+          const suffix = pattern.repeat(Math.ceil(length / period)).slice(0, length);
+          check(noise(random(100)) + suffix);
+          check(noise(length));
+        }
+      }
+    }
+  });
+
+  for (const [type, blockSize] of [["text_delta", 3072], ["thinking_delta", 3071], ["toolcall_delta", 32768]] as const) {
+    it(`handles 1 MiB of near-repetitions in ${type} without tripping`, () => {
+      const guard = new RunawayOutputGuard();
+      const block = "b" + "!".repeat(blockSize - 1);
+      const size = 1 << 20;
+      const stream = block.repeat(Math.ceil(size / blockSize)).slice(0, size);
+      const start = performance.now();
+      for (let offset = 0; offset < size; offset += 512) {
+        const delta = stream.slice(offset, offset + 512);
+        assert.equal(guard.observe({ type, contentIndex: 0, delta, partial: {} as never }), null);
+      }
+      const elapsed = performance.now() - start;
+      assert.ok(elapsed < 1000, `${type} took ${elapsed} ms`);
+    });
+  }
+
+  it("reports only the original scan window even before the lazy trim", () => {
+    const guard = new RunawayOutputGuard();
+    const trip = guard.observe({ type: "text_delta", contentIndex: 0, delta: "!".repeat(12000), partial: {} as never });
+    assert.deepEqual(trip?.repetition, { period: 1, cycles: 8192, spanChars: 8192 });
+  });
+
+  it("keeps interleaved tool arguments separate and checks inside large deltas", () => {
+    const guard = new RunawayOutputGuard();
+    const observe = (contentIndex: number, delta: string) =>
+      guard.observe({ type: "toolcall_delta", contentIndex, delta, partial: {} as never });
+    const half = "? 1".repeat(7000);
+    assert.equal(observe(0, half), null);
+    assert.equal(observe(1, half), null);
+    assert.equal(observe(1, "unrelated"), null);
+    assert.equal(observe(0, half + 'end"}')?.repetition?.period, 3);
+  });
+
+  it("allows large streamed tool arguments, including exact fixture patterns", () => {
+    const rows = (line: (i: number) => string) => Array.from({ length: 4000 }, (_, i) => line(i)).join("\n");
+    const fixtures = {
+      code: rows(i => 'import { item' + i + ' } from "./items/item' + i + '";'),
+      html: rows(i => '<div id="row-' + i + '"><span>value</span></div>'),
+      svg: '<path d="M0 0L1 1"/>'.repeat(5000),
+      json: JSON.stringify(Array.from({ length: 4000 }, (_, id) => ({ id, active: true, label: "example" }))),
+      base64: Buffer.alloc(90_000).toString("base64"),
+      csv: "0,0,0,0,0,0,0,0,0,0\n".repeat(5000),
+      block: " ".repeat(80_000) + rows(i => " ".repeat(80) + "case " + i + ": break;"),
+    };
+    for (const [path, content] of Object.entries(fixtures)) {
+      assert.ok(content.length > 80_000, path);
+      const guard = new RunawayOutputGuard();
+      const args = JSON.stringify({ path, content });
+      for (let off = 0; off < args.length; off += 113) {
+        const delta = args.slice(off, off + 113);
+        assert.equal(guard.observe({ type: "toolcall_delta", contentIndex: 0, delta, partial: {} as never }), null, path);
+      }
+    }
+  });
+
+  it("detectRepetitionLoop catches degenerate cycles, ignores normal varied prose/code, and allows modest tool argument repetition", () => {
     const normal = Array.from({ length: 200 }, (_, i) => `Step ${i}: check file_${i}.ts -> result=${i * 37}\n`).join("");
     assert.equal(detectRepetitionLoop(normal), null);
     assert.equal(detectRepetitionLoop("=".repeat(200)), null, "short divider must not false-positive");
@@ -205,6 +306,21 @@ describe("unit: provider-agnostic outputSchema withholding & runaway-output guar
     }
     assert.ok(largeGuard.estimatedOutputTokens > 35_000);
   });
+
+  it("bounds character reads when all 1024 periods have long partial matches", () => {
+    const tail = ("b" + "!".repeat(3071)).repeat(3).slice(-8192);
+    let reads = 0;
+    const counted = {
+      length: tail.length,
+      charCodeAt(index: number) {
+        reads++;
+        return tail.charCodeAt(index);
+      },
+    };
+    assert.equal(detectRepetitionLoop(counted as unknown as string), null);
+    // Two reads per extension and at most one failed comparison per period.
+    assert.ok(reads <= 2 * (tail.length + 1024), String(reads));
+  });
 });
 
 describe("outputSchema with tools + runaway-output guard (E2E with local camelfsd)", { timeout: 120_000 }, () => {
@@ -234,70 +350,27 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
 
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-schema-runaway-"));
     chmodSync(tempDir, 0o711);
-    const binPath = join(tempDir, "camelfs-cf-containerd");
-    execFileSync("go", ["build", "-o", binPath, "./cmd/camelfs-cf-containerd"], {
-      cwd: join(ROOT, "camelfsd"),
-      stdio: "pipe",
-    });
-    containers = await startLocalCamelfsHarness({
-      binaryPath: binPath,
-      dataDir: tempDir,
-      controlToken: DAEMON_TOKEN,
-      readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
-    });
+    containers = await buildLocalContainers(tempDir, DAEMON_TOKEN, () => workerUrl);
 
-    const baseConfig = JSON.parse(readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""));
-    const testConfigPath = join(tempDir, "wrangler.schema-runaway-test.json");
-    writeFileSync(
-      testConfigPath,
-      JSON.stringify(
-        {
-          ...baseConfig,
-          name: "camelrun-v2-schema-runaway-test",
-          compatibility_date: "2026-11-05",
-          main: join(ROOT, "tests/fixtures/camelfs-container-worker.ts"),
-          vars: {
-            ADMIN_SECRET,
-            VAULT_SECRET,
-            CAMELFS_BACKEND: "cloudflare",
-            ALLOW_MOCK_MODELS: "1",
-            CAMELFS_URL: "",
-            CAMELFS_CONTAINER_URL: containers.controlUrl,
-            CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
-            CAMELFS_CONTAINER_INSTANCE: "standard-2",
-            CAMELFS_PREWARM: "never",
-            CAMELFS_VM_IDLE_TIMEOUT_S: "15",
-            CAMELFS_TEST_HOOKS: "true",
-            DEFAULT_MODEL: "mock/default",
-          },
-          r2_buckets: [
-            ...(baseConfig.r2_buckets ?? []),
-            { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-schema-runaway-test" },
-          ],
-          durable_objects: {
-            bindings: [
-              ...(baseConfig.durable_objects?.bindings ?? []).map((b: { name?: string }) =>
-                b.name === "CODEMODE_SANDBOX" ? { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" } : b,
-              ),
-              { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-              { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
-            ],
-          },
-          migrations: [
-            { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO"] },
-            { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-          ],
-        },
-        null,
-        2,
-      ),
-    );
-    worker = await startTestWorker({
-      config: testConfigPath,
-      dev: {
-        persist: join(tempDir, "wrangler-state"),
-        server: { hostname: "127.0.0.1" },
-        logLevel: "none",
+    worker = await startContainerWorker(tempDir, {
+      config: "wrangler.schema-runaway-test.json",
+      name: "camelrun-v2-schema-runaway-test",
+      bucket: "camelrun-camelfs-schema-runaway-test",
+      compatibility_date: "2026-11-05",
+      codemode: true,
+      vars: {
+        ADMIN_SECRET,
+        VAULT_SECRET,
+        CAMELFS_BACKEND: "cloudflare",
+        ALLOW_MOCK_MODELS: "1",
+        CAMELFS_URL: "",
+        CAMELFS_CONTAINER_URL: containers.controlUrl,
+        CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
+        CAMELFS_CONTAINER_INSTANCE: "standard-2",
+        CAMELFS_PREWARM: "never",
+        CAMELFS_VM_IDLE_TIMEOUT_S: "15",
+        CAMELFS_TEST_HOOKS: "true",
+        DEFAULT_MODEL: "mock/default",
       },
     });
     workerUrl = (await worker.url).origin;
@@ -629,6 +702,45 @@ describe("outputSchema with tools + runaway-output guard (E2E with local camelfs
         (run.usage.outputTokens ?? 0) < 10_000,
         `expected bounded outputTokens, got ${run.usage.outputTokens}`,
       );
+    } finally {
+      await camel.close();
+    }
+  });
+
+  it("aborts a bash argument loop before the provider finishes the call (CE-124)", async () => {
+    capturedRequests.length = 0;
+    const camel = await newClient("runaway-bash");
+    let upstreamDone: ReturnType<typeof streamUntilClientAborts> | undefined;
+    try {
+      activeHandler = async (_body, res) => {
+        const args = JSON.stringify({ command: "echo " + "? 1".repeat(29_000) });
+        function* loop() {
+          for (let off = 0; off < args.length; off += 128) {
+            const slice = args.slice(off, off + 128);
+            const call = {
+              index: 0,
+              ...(off === 0 ? { id: "call_loop", type: "function" } : {}),
+              function: { ...(off === 0 ? { name: "bash" } : {}), arguments: slice },
+            };
+            const delta = { role: off === 0 ? "assistant" : undefined, tool_calls: [call] };
+            yield { chars: slice.length, sse: sseChunk({
+              id: "chatcmpl-bash-loop", choices: [{ index: 0, delta, finish_reason: null }],
+            }) };
+          }
+        }
+        upstreamDone = streamUntilClientAborts(res, loop(), "data: [DONE]\n\n", { gateChars: 45_000 });
+        await upstreamDone;
+      };
+      const agent = await camel.agents.upsert("runaway-bash-agent", {
+        model: "openrouter/deepseek/deepseek-v4.1-flash",
+        builtins: ["bash"],
+      });
+      const run = await agent.run("Trigger bash argument loop", { throwOnError: false });
+      assert.equal(run.status, "failed");
+      assert.equal(errorCodeOf(run.error), "runaway_output");
+      assert.match(JSON.stringify(run.error), /3-char pattern across \d+ chars in toolcall/);
+      assert.equal(capturedRequests.length, 1);
+      assert.ok((await upstreamDone)?.clientAborted);
     } finally {
       await camel.close();
     }

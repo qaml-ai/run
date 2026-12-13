@@ -100,8 +100,8 @@ it("shows the migration notice and dismisses it through the console API", async 
   const notice = within(await screen.findByRole("status"));
   expect(notice.getByText("Your previous camelRun account moved here")).toBeTruthy();
   expect(notice.getByText(/7 agents, 3 definitions, 2 schedules and \$12\.50/)).toBeTruthy();
-  expect(notice.getByRole("link", { name: "Create new API keys" }).getAttribute("href")).toBe("/console/settings/api-keys");
-  expect(notice.getByRole("link", { name: "Models" }).getAttribute("href")).toBe("/console/settings/models");
+  expect(notice.getByRole("link", { name: "Create new API keys" }).getAttribute("href")).toBe("/console/api-keys");
+  expect(notice.getByRole("link", { name: "Models" }).getAttribute("href")).toBe("/console/models");
 
   fireEvent.click(notice.getByRole("button", { name: "Dismiss" }));
 

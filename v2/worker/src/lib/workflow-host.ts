@@ -33,6 +33,8 @@ import { CREDENTIAL_KEY_RE } from "./egress-secrets.ts";
 import { hasScope } from "./scopes.ts";
 import { hasInteractiveWait } from "./codemode-park-policy.ts";
 import { workflowTaskId } from "./workflow-notify.ts";
+import { resolveStarterPresetModel } from "../starter-credit.ts";
+import { platformCreditReserve } from "../tenant/shared.ts";
 
 /** The account's host agent for workflows without a repository. */
 export const WORKFLOW_DEFAULT_HOST_KEY = "workflow-host";
@@ -193,7 +195,12 @@ export async function resolveWorkflowHost(
   }
   assertMayCreateHost(auth, key);
   if (opts.dryRun) return { agentKey: key, agentId: "", created: true, credential };
-  const want = coderAgentInput({ preset: CODER_PRESET, repo, credential, ...(input.model ? { model: input.model } : {}) });
+  const effectiveModel = await resolveStarterPresetModel({
+    explicitModel: input.model,
+    configuredFirstParty: Boolean(platformCreditReserve(deps.env, auth.tenantId)),
+    getProfile: typeof deps.tenantStub.getProfile === "function" ? () => deps.tenantStub.getProfile() : undefined,
+  });
+  const want = coderAgentInput({ preset: CODER_PRESET, repo, credential, ...(effectiveModel ? { model: effectiveModel } : {}) });
   const agent = await deps.upsertAgent(key, want as unknown as AgentUpsertInput);
   return { agentKey: key, agentId: agent.id, created: true, credential };
 }

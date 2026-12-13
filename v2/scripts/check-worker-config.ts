@@ -22,7 +22,7 @@ import { checkEndState } from "./do-split-configs.mjs";
 import { checkManifest, PRODUCTION_WORKERS } from "../worker/src/production-config.ts";
 import { isProductionRuntime } from "../worker/src/lib/runtime-env.ts";
 import { WELCOME_EMAIL_FROM } from "../worker/src/email/templates/welcome.ts";
-import { DEFAULT_SEARCH_PROVIDER, isDirectSearchProvider, isSearchProviderId, SEARCH_KEY_ENV, SEARCH_PROVIDERS } from "../worker/src/pi/web-search.ts";
+import { DEFAULT_SEARCH_PROVIDER, isDirectSearchProvider, isSearchProviderId, SEARCH_KEY_ENV, SEARCH_PROVIDERS } from "../worker/src/pi/web/search.ts";
 
 export interface ConfigReport {
   config: string;
@@ -188,6 +188,13 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
   if (vars.BROWSER_RUN_API_TOKEN !== undefined) {
     report.errors.push("BROWSER_RUN_API_TOKEN is in vars: it is a Cloudflare API token, set it as a secret (wrangler secret put BROWSER_RUN_API_TOKEN) and remove it from the config");
   }
+  if (vars.BROWSER_USE_API_KEY !== undefined) {
+    report.errors.push("BROWSER_USE_API_KEY must be a Worker secret. Remove it from vars.");
+  }
+  const browserUseRate = Number(vars.BROWSER_USE_PRICE_PER_HOUR_USD);
+  if (vars.BROWSER_USE_PRICE_PER_HOUR_USD !== undefined && (!Number.isFinite(browserUseRate) || browserUseRate <= 0)) {
+    report.errors.push("BROWSER_USE_PRICE_PER_HOUR_USD must be a positive hourly rate in USD");
+  }
   const sessionAccount = str("BROWSER_RUN_ACCOUNT_ID");
   const accountId = typeof config.account_id === "string" ? config.account_id : "";
   if (sessionAccount && accountId && sessionAccount !== accountId) {
@@ -279,7 +286,7 @@ export const TENANT_SCRIPT_ENV: readonly string[] = [
   "CAMELFS_DEV_TOKEN", "CAMELFS_LINEAGE_DO", "CAMELFS_SIGNING_KEY",
   "CAMELFS_TEST_HOOKS", "CAMELFS_URL",
   "CAMELFS_VM_IDLE_TIMEOUT_S", "CAMELFS_VM_SIZES", "CANARY_FIRST_COMMAND_MINUTES", "CANARY_TENANT_KEY",
-  "CF_ANALYTICS_ACCOUNT_ID", "CF_ANALYTICS_API_TOKEN", "CODEMODE_SANDBOX", "CONSOLE_SESSION_SECRET", "DEFAULT_MODEL",
+  "CF_ANALYTICS_ACCOUNT_ID", "CF_ANALYTICS_API_TOKEN", "CODEMODE_SANDBOX", "CONSOLE_SESSION_SECRET", "CONTEXT_OAUTH_CLIENT_ID", "CONTEXT_OAUTH_CLIENT_SECRET", "DEFAULT_MODEL",
   "DURABLE_TASK_DO", "DURABLE_TASK_ENGINE", "EMAIL", "EMAIL_FROM", "EMAIL_OUTBOX", "EVENTS_QUEUE", "FREEBUFF_INGEST_KEY", "MEDIA_BUCKET", "NEW_TENANT_DAYS",
   "NEW_TENANT_QUOTAS_ENABLED", "NEW_TENANT_R2_BYTES", "NEW_TENANT_RUNS_PER_DAY", "NEW_TENANT_VM_MINUTES_PER_DAY",
   "OPENAI_AUTOMATION_WORKFLOW", "OPENROUTER_API_KEY", "OPS_ABUSE_ALERT_TENANT_ID", "OPS_INTERNAL_DOMAINS",

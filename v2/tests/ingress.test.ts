@@ -84,10 +84,11 @@ test("returns HTTP 410 V1_OPERATION_RETIRED for retired legacy API paths on API 
 test("serves the v2 onboarding documents from the console assets on both API hosts", async (t) => {
   const docs = [
     { path: "/SKILL.md", type: "text/markdown" },
+    { path: "/llms.txt", type: "text/plain" },
     { path: "/llms-full.txt", type: "text/plain" },
   ];
   const sources = new Map(docs.map(({ path }) => [path, readFileSync(new URL(`../../docs${path}`, import.meta.url), "utf8")]));
-  // npm run build:console copies docs/SKILL.md and docs/llms-full.txt into console/dist (console/vite.config.ts).
+  // npm run build:console copies docs/SKILL.md, docs/llms.txt and docs/llms-full.txt into console/dist (console/vite.config.ts).
   const assetRequests: string[] = [];
   const ASSETS = {
     async fetch(request: Request) {
@@ -114,8 +115,14 @@ test("serves the v2 onboarding documents from the console assets on both API hos
       assert.equal((await worker.fetch(new Request(`https://${host}${path}`, { method: "POST" }), env)).status, 404);
     }
   }
-  assert.equal(assetRequests.length, 8);
-  assert.ok(assetRequests.every((r) => /^(GET|HEAD) \/(SKILL\.md|llms-full\.txt)$/.test(r)), assetRequests.join(", "));
+  assert.equal(assetRequests.length, 12);
+  assert.ok(assetRequests.every((r) => /^(GET|HEAD) \/(SKILL\.md|llms\.txt|llms-full\.txt)$/.test(r)), assetRequests.join(", "));
+  const llmsTxt = sources.get("/llms.txt")!;
+  assert.match(llmsTxt, /azure\/gpt-6-luna/);
+  assert.match(llmsTxt, /\$1.*starter credit/i);
+  const overviewIdx = llmsTxt.indexOf("## Overview and Quickstart");
+  const camelCodeIdx = llmsTxt.indexOf("camelCode");
+  assert.ok(overviewIdx >= 0 && camelCodeIdx > overviewIdx, "llms.txt must lead with camelRun v2 before camelCode");
 
   // A console build without the documents (or no ASSETS binding) is a broken deploy: say so, never a blank 200.
   for (const broken of [{ ...env, ASSETS: { fetch: async () => new Response("not found", { status: 404 }) } }, { ...CAMELAI_INGRESS, V2: { fetch: native } }]) {
@@ -140,10 +147,6 @@ test("handles API-host root/docs redirects, health, and 404 without hitting dead
   const health = await worker.fetch(new Request("https://run.camelai.com/healthz"), env);
   assert.equal(health.status, 200);
   assert.equal(native.mock.callCount(), 1);
-
-  const llms = await worker.fetch(new Request("https://run.camelai.com/llms.txt"), env);
-  assert.equal(llms.status, 302);
-  assert.equal(llms.headers.get("location"), "https://camelai.com/docs/llms.txt");
 
   for (const url of [
     "https://run.camelai.com/v20",

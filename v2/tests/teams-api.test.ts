@@ -219,7 +219,7 @@ test("team routes, permissions, audit and immediate session changes", async t =>
 
     // Re-add guest and create a second team for founder so /v2/me/teams verifies multi-team console vs single-tenant key.
     const extraTeam = await createTenant(h, "Second Team");
-    await dir.changeMembership({ tenantId: extraTeam.tenantId, accountId: founder, action: "add", role: "member", invitedBy: founder, inviteId: "tinv_extra" });
+    await dir.changeMembershipWithOAuthCutoffs({ tenantId: extraTeam.tenantId, accountId: founder, action: "add", role: "member", invitedBy: founder, inviteId: "tinv_extra" });
     const founderTeams = await get<{ teams: Array<{ id: string; name: string; role: string; active: boolean }> }>(admin, "/v2/me/teams");
     assert.equal(founderTeams.teams.length, 2);
     assert.equal(founderTeams.teams.find(tm => tm.id === tenantId)?.active, true);
@@ -301,7 +301,7 @@ test("team routes, permissions, audit and immediate session changes", async t =>
 
     // B1+B2 (directory-first demotion before TenantDO mirror catches up): guest's * key (K1) and its child (K2) CANNOT re-promote self,
     // remove founder, invite, or self-leave (returns 403 synchronously from directory or 401 once alarm revokes it).
-    await dir.changeMembership({ tenantId, accountId: guest, action: "role", role: "member", actorId: founder });
+    await dir.changeMembershipWithOAuthCutoffs({ tenantId, accountId: guest, action: "role", role: "member", actorId: founder });
     for (const candidateKey of [guestStarKey, guestChildKey.token]) {
       for (const [method, path, body] of [
         ["POST", "/v2/team/invites", { emails: ["evil@example.org"] }],
@@ -417,7 +417,7 @@ test("directory accept is single use and revocation and token replacement surviv
   assert.equal((await stub.lookupInvite("unknown")).status, "not_found");
   await assert.rejects(stub.acceptVerifiedInvite("unknown", guest), { code: "team_invite_not_found" });
   assert.equal(sql.exec("SELECT COUNT(*) AS n FROM team_sync WHERE account_id=?", winner).one().n, 1);
-  await stub.changeMembership({ tenantId: teamId, action: "remove", accountId: winner, actorId: founder });
+  await stub.changeMembershipWithOAuthCutoffs({ tenantId: teamId, action: "remove", accountId: winner, actorId: founder });
   await assert.rejects(stub.acceptVerifiedInvite(current, winner), { code: "team_invite_used" });
 
   // trustedAdmin API key actor ("key:...") can create, resend (after cooldown), deliver email, and revoke invites.

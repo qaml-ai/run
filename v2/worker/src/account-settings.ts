@@ -2,7 +2,7 @@ import { assertMockModelAllowed, isMockModel } from "./lib/runtime-env.ts";
 import { assertModelNotRetired, expandModelAlias } from "./model-ids.ts";
 import { listV2Models } from "./models.ts";
 import type { TenantDO } from "./tenant-do.ts";
-import { getTenantStub } from "./tenant-rpc.ts";
+import { callTenantRpcOrPending, getTenantStub } from "./tenant-rpc.ts";
 import { accountSettingsPatch, ApiError, type Env } from "./types.ts";
 
 async function unavailableReason(env: Env, tenantId: string, model: string) {
@@ -55,6 +55,9 @@ export async function updateAccountSettings(env: Env, tenantId: string, body: un
       throw new ApiError(400, "model_unavailable", `Model '${patch.defaultModel}' is unavailable`, { unavailableReason: reason });
     }
   }
-  const settings = await getTenantStub(env, tenantId).patchSettings(patch);
+  const tenant = getTenantStub(env, tenantId);
+  // An older patchSettings would acknowledge the write and silently discard webProviders.
+  const settings = patch.webProviders === undefined ? await tenant.patchSettings(patch)
+    : await callTenantRpcOrPending("patchWebSettings", () => tenant.patchWebSettings(patch));
   return withAvailability(env, tenantId, settings, Boolean(patch.defaultModel));
 }

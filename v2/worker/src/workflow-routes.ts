@@ -23,6 +23,7 @@ import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { normalizeTaskNotify } from "./lib/task-notify.ts";
 import {
   normalizeWorkflowEntryBudget,
+  WORKFLOW_DEFAULT_HOST_KEY,
   resolveWorkflowHost,
   workflowBudgetRequired,
   workflowEntryView,
@@ -242,6 +243,14 @@ export async function validateWorkflowEntry(
       : "repo is owner/name or https://github.com/owner/name; credential is a stored credential's key";
     errors.push({ code: e?.code ?? "invalid_request", message: (err as Error).message, fixHint });
   }
+  const planWarnings: WorkflowIssue[] = [];
+  if (hostKey === WORKFLOW_DEFAULT_HOST_KEY && lint.methods.includes("agent")) {
+    planWarnings.push({
+      code: "workflow_agent_no_tools",
+      message: "camelrun.agent steps run with no tools on workflow-host (no web or shell).",
+      fixHint: 'For lookups use camelrun.run({ config: { builtins: ["web_fetch", "web_search"] } }, prompt).',
+    });
+  }
   const modelsToCheck = new Map<string, number | undefined>();
   for (const m of lint.models) {
     if (!modelsToCheck.has(m.model)) modelsToCheck.set(m.model, m.line);
@@ -282,6 +291,7 @@ export async function validateWorkflowEntry(
     warnings,
     plan: {
       hostAgentKey: hostKey ?? null,
+      ...(planWarnings.length ? { warnings: planWarnings } : {}),
       wfRunCallSites: lint.wfRunCallSites,
       methods: lint.methods,
       definitions: lint.definitions,

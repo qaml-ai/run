@@ -25,7 +25,7 @@ client = CamelRun()  # reads CAMELRUN_API_KEY; or CamelRun(api_key="cr_live_..."
 # (spend_limit_usd -> spendLimitUsd); a dict in the API's own shape works too.
 agent = client.agents.upsert(
     "support",
-    model="openrouter/meta/muse-ember",
+    model="azure/gpt-6-luna",
     instructions="Be concise.",
     builtins=["web_fetch"],
     spend_limit_usd=5,
@@ -42,6 +42,9 @@ for event in stream:
         print(event["data"]["delta"], end="", flush=True)
 print()
 print(stream.result["status"])  # the settled RunRecord
+
+# Default model is `azure/gpt-6-luna` (unless overridden). New accounts get $1 in free starter
+# credit covering only `azure/gpt-6-luna` on platform keys; other models need added balance or BYOK.
 
 # Read the conversation back.
 for message in agent.history(limit=20):
@@ -71,7 +74,7 @@ from camelai_run import AsyncCamelRun
 
 async def main() -> None:
     async with AsyncCamelRun() as client:
-        agent = await client.agents.upsert("support", model="openrouter/meta/muse-ember")
+        agent = await client.agents.upsert("support", model="azure/gpt-6-luna")
         stream = agent.stream("Hello")
         async for event in stream:
             if event["type"] == "text_delta":
@@ -82,6 +85,17 @@ asyncio.run(main())
 ```
 
 ## Stateless runs and decisions
+
+The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `cloudflare/clef-omni`,
+`cloudflare/clef-flash`, `cloudflare/typesafe/jev-1.14.0`, `openrouter/typesafe/jev-1.14` and `openrouter/typesafe/jev-1.13`.
+Pass `model="openrouter/typesafe/jev-1.14"` for Jev. Inside agent codemode or workflow JavaScript use
+`await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
+
+Codemode exposes `camelrun.decide` and `camelrun.extract` by default. An agent or definition with a
+`builtinTools` allowlist gets only the helpers it lists. For example, `{"builtins":["codemode"],"builtinTools":["camelrun.extract"]}`
+keeps extraction and hides decisions, including `wf.decide`. Include any other built-in tools you need in the same list.
+Use `[]` to exclude both helpers and all other tools governed by the list, or `null` to clear it. Runs inherit this setting.
+The Python SDK also accepts the keyword `builtin_tools`.
 
 ```python
 run = client.runs.create("Summarize: ...", output_schema={"type": "object", "properties": {"summary": {"type": "string"}}})

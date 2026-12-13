@@ -1,3 +1,4 @@
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -441,20 +442,8 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
           TOOL_IDENTITY_ISSUER: "http://127.0.0.1:9/v2",
           TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
         },
-        durable_objects: {
-          bindings: [
-            { name: "TENANT_DO", class_name: "TenantDO" },
-            { name: "AGENT_DO", class_name: "AgentDO" },
-            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-            { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-            { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-          ],
-        },
-        migrations: [
-          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-          { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
-          { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-        ],
+        services: [{ binding: "AI", service: "camelrun-codemode-first-test", entrypoint: "FakeClairic" }],
+        ...agentBindings({ lineage: true, codemode: true }),
       }),
     );
 
@@ -496,6 +485,14 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     assert.equal(modelBodies.length, before + 1);
     assert.deepEqual(toolNamesOf(modelBodies.at(-1)!), []);
     assert.doesNotMatch(systemTextOf(modelBodies.at(-1)!), /<codemode>/);
+
+    const scripts = await putAgent("explicit-codemode", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"], history: { enabled: false },
+    });
+    assert.equal((await scripts.run("classify")).status, "completed");
+    const scriptPrompt = systemTextOf(modelBodies.at(-1)!);
+    assert.match(scriptPrompt, /<codemode>[\s\S]*camelrun\.decide[\s\S]*Default cloudflare\/clef-2[\s\S]*<\/codemode>/);
+    assert.doesNotMatch(scriptPrompt, /<decisions>/);
 
     // Agent with builtin suites, all 4 custom tool shapes, and MCP server:
     // model sees ONLY DIRECT_MODEL_TOOL_NAMES + parking custom tools (no grep_files/list_files/spawn_agent/send_message/sync_crm/web_fetch/history_*/MCP/tool_search).
@@ -549,6 +546,8 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       "ws_ping",
     ]);
     const sys = systemTextOf(fullReq);
+    assert.match(sys, /camelrun\.decide/);
+    assert.match(sys, /Default cloudflare\/clef-2/);
     assert.match(sys, /<codemode>/);
     for (const ns of ["coding", "delegate", "history", "mcp", "repo"]) {
       assert.match(sys, new RegExp(`^## ${ns}$`, "m"), `missing ## ${ns} in <codemode>`);
@@ -583,6 +582,99 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     for (const callable of ["grep_files", "list_files", "delete_file"]) {
       assert.match(filesSys, new RegExp(`### \`${callable}\``), `missing ${callable} in <codemode>`);
     }
+  });
+
+  it("renders the four web schemas as JSON text calls in the model's codemode instructions", async t => {
+    const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "web-docs", initialCreditsUsd: 5 });
+    const client = new CamelRun({ baseUrl, apiKey });
+    t.after(() => client.close());
+    await client.providers.set("anthropic", { apiKey: "sk-ant-test-codemode-first", baseUrl: fakeUrl });
+    await client.providers.set("context", { apiKey: "fixture" });
+    const agent = await client.agents.upsert("web-docs", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"],
+    });
+    const before = modelBodies.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        const names = ["web_search", "web_fetch", "web_extract", "web_screenshot"];
+        const docs = await Promise.all(names.map(name => describeTool(name)));
+        return docs.map(doc => doc.split("declare const tools: ")[1]).join("\\n");
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("Inspect web tools")).status, "completed");
+    const prompt = systemTextOf(modelBodies[before]!);
+    // Snapshot pi's generated signatures after removing field comments and whitespace.
+    const declarations = [...prompt.matchAll(/declare const tools: \{ (web_\w+\(args:[\s\S]*?\): Promise<.*?>;) \};/g)];
+    const discovery = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+    for (const [, signature] of declarations) {
+      assert.ok(discovery.includes(JSON.stringify(signature).slice(1, -1)), signature);
+    }
+    const signatures = declarations
+      .map(m => m[1]!.replace(/\/\/[^\n]*/g, "").replace(/\s+/g, " ")).sort();
+    assert.deepEqual(signatures, [
+      "web_extract(args: { prompt?: string; schema: { [key: string]: unknown; }; url?: string; }): Promise<string>;",
+      "web_fetch(args: { maxChars?: number; url: string; }): Promise<string>;",
+      "web_screenshot(args: { fullPage?: boolean; includeImages?: boolean; path?: string; url: string; }): Promise<string>;",
+      "web_search(args: { limit?: number; query: string; }): Promise<string>;",
+    ]);
+    for (const text of ["JSON.parse(await tools.web_search", "Promise.all", "JSON.parse(await tools.web_extract",
+      "512000", "15 MiB", "usage: {credits?: number}", "Context.dev then Firecrawl", "checks every redirect"]) {
+      assert.ok(prompt.includes(text), text);
+    }
+    const limited = await client.agents.upsert("web-limited", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"], builtinTools: ["codemode", "web_fetch"],
+    });
+    const start = modelBodies.length;
+    assert.equal((await limited.run("Inspect web tools")).status, "completed");
+    const limitedPrompt = systemTextOf(modelBodies[start]!);
+    assert.match(limitedPrompt, /tools\.web_fetch/);
+    assert.doesNotMatch(limitedPrompt, /web_search|web_extract|web_screenshot/);
+  });
+
+  it("keeps codemode globals and prompt in sync across builtinTools updates", async () => {
+    for (const builtinTools of [undefined, ["camelrun.decide"], ["camelrun.extract"], [], null]) {
+      const agent = await putAgent("global-policy", {
+        model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "workflows"],
+        builtinTools: builtinTools && [...builtinTools, "run_workflow"], history: { enabled: false },
+      });
+      const before = modelBodies.length;
+      scriptedReplies.push(
+        [{ type: "tool_use", name: "codemode", input: { code: `
+          const host = typeof camelrun === "undefined" ? {} : camelrun;
+          const check = name => name in host ? typeof host[name] : "absent";
+          return "bridge=" + check("decide") + "|" + check("extract");
+        ` } }],
+        [{ type: "text", text: "Done" }],
+      );
+      assert.equal((await agent.run("Inspect the bridge")).status, "completed");
+      const request = modelBodies[before]!;
+      const prompt = systemTextOf(request);
+      const decide = !builtinTools || builtinTools.includes("camelrun.decide");
+      const extract = !builtinTools || builtinTools.includes("camelrun.extract");
+      assert.equal(prompt.includes("camelrun.decide"), decide, prompt);
+      assert.equal(prompt.includes("camelrun.extract"), extract, prompt);
+      assert.equal(prompt.includes("wf.decide"), decide);
+      const expected = [decide, extract].map(enabled => enabled ? "function" : "absent").join("|");
+      const messages = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+      assert.ok(messages.includes("bridge=" + expected), messages);
+    }
+  });
+
+  it("advertises Clairic and returns its typed answer through the codemode sandbox", async () => {
+    const agent = await putAgent("clairic", { model: "anthropic/claude-haiku-5-5", builtins: ["codemode"] });
+    const before = modelBodies.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        const r = await camelrun.extract({ state: "Invoice INV-2291", fields: { invoice: { type: "text" } } });
+        return [r.answers.invoice.value, r.usage.passes, r.costUsd].join("|");
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    const run = await agent.run("Extract the invoice number");
+    assert.equal(run.status, "completed");
+    assert.match(systemTextOf(modelBodies[before]!), /camelrun\.extract/);
+    assert.match(JSON.stringify(modelBodies[before + 1]!.messages), /INV-2291\|3\|0\.0001572/);
   });
 
   it("wraps mock-provider codemode-only directives, persists codemode_nested_calls, and hydrates getHistory()", async () => {

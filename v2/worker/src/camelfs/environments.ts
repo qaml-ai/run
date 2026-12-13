@@ -3,7 +3,7 @@
  * (`CamelfsContainerDO` named `environmentHolderName`), and wait for it before a VM boots from its snapshot.
  */
 import { ApiError, type Env } from "../types.ts";
-import { isBindingPending } from "./transfer-window.ts";
+import { isBindingPending } from "../lib/transfer-window.ts";
 import type { NetworkPolicy } from "../lib/network-policy.ts";
 import { sandboxBuildSpec, sandboxEnvKey, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 import { environmentHolderName, type VmEnvironment } from "./container-do.ts";

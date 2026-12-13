@@ -94,7 +94,11 @@ older grants and unused codes that predate the change and have no account ID.
   starter credit's model while the account has only starter credit, else the platform default. `accountDefaultModel`
   is the account default as set (`null` when none), `platformDefaultModel` the platform's.
 - `GET /v2/settings` (scope `tenant:read`) / `PATCH /v2/settings` (full access): account settings, OAuth refused as on
-  `/v2/me`. Today: the account default model (V2-L15) and Get started's state (V2-L20).
+  `/v2/me`. Includes the default model (V2-L15), setup state (V2-L20) and `webProviders`.
+  PATCH accepts `{"webProviders":{"enabled":true,"order":["context","firecrawl"]}}` or `{"webProviders":null}`.
+  Both properties are optional. A supplied order is a nonempty, unique subset in preference order.
+  The object replaces the previous setting. Null resets it. An older account object refuses the write with
+  `do_update_pending` during rollout.
   ```json
   { "defaultModel": "anthropic/claude-sonnet-5-5", "platformDefaultModel": "azure/gpt-6-luna",
     "effectiveDefaultModel": "anthropic/claude-sonnet-5-5", "defaultModelAvailable": true,
@@ -142,6 +146,25 @@ older grants and unused codes that predate the change and have no account ID.
     that record only, never the platform's key, and costs nothing. An agent with a key scope uses the scope's record
     and, without one, fails with `search_provider_key_missing`; an agent without a key scope and with no record uses
     the platform's key at the platform price. Cloudflare's providers (`cloudflare-*`) always run on camelRun's account.
+  - `PUT /v2/providers/context` or `/v2/providers/firecrawl` takes `{ apiKey }` for the web tools. DELETE removes
+    that key. Both support the same key-scoped routes. GET `/v2/providers/context` returns
+    `{ provider: "context", apiKeyConfigured, oauth: { configured, connected, status, expiresAt } }` without secrets.
+    Timestamps are Unix milliseconds. OAuth is account-wide.
+  - `POST /v2/providers/context/oauth/start` returns a console link `{ authorizeUrl }` or 503
+    `context_oauth_not_configured`. Open the URL and click Connect with Context.dev in the intended team.
+    The console binds the latest attempt to that browser with a ten-minute HttpOnly cookie.
+    `GET /v2/providers/context/oauth/callback` consumes state once and exchanges the code with S256 PKCE.
+    Success redirects to `/console/models`. Invalid state returns 400 and exchange failure returns 502.
+    `DELETE /v2/providers/context/oauth` clears OAuth and pending state, attempts revocation and returns
+    `{ deleted: true, revoked }`. A failed revocation leaves encrypted tokens disabled with status
+    `pending_revocation`. Repeat DELETE to retry. A rejected refresh grant changes `connected` to
+    `reconnect_required` in the status field. Otherwise an unlinked account shows `disconnected`.
+    Context.dev revocation covers other grants on the same connection too.
+  - Hosted MCP uses `admin_providers_read` action `get_context` and `admin_providers_write` actions
+    `put_provider`, `delete_provider` (provider `context` or `firecrawl`), `start_context_oauth` and
+    `disconnect_context_oauth`. Writes require `confirm: true`.
+  - `PUT /v2/providers/browser-use` (or `/v2/key-scopes/:scope/providers/browser-use`) takes `{ apiKey }` for
+    Browser Use Cloud sessions. The key is sealed and write-only. Scoped sessions require their own record.
   - `PUT /v2/providers/cdp` (or `/v2/key-scopes/:scope/providers/cdp`): the account's own browser, for agents with
     `browser: { provider: "cdp" }`. `baseUrl` is its DevTools WebSocket URL (`wss://…/devtools/browser`, a public
     host); `apiKey`, when given, replaces `{apiKey}` in that URL (`wss://connect.steel.dev?apiKey={apiKey}`) or is
@@ -468,8 +491,12 @@ Run-scope credentials and `attachedTo` are deferred until live bindings exist.
 ### Durable Keyed Agents (`/v2/agents`)
 Any `openrouter/<id>` model can be named (`GET /v2/models` lists `cost: null`, `pricingNote: "At cost via OpenRouter"`,
 `pricingUrl: "https://openrouter.ai/models"`). Platform-credit runs bill OpenRouter's reported cost (`costSource:
-"openrouter"`), falling back to `/api/v1/generation` or OpenRouter's live table (cron / 6h cache; `costSource:
-"estimate"`). With no known price the run fails with `400 model_price_unknown`; BYOK runs are unaffected.
+"openrouter"`), using `/api/v1/generation` when the response omits cost. In that case the run's initial cost excludes
+the pending charge. It settles separately on the ledger. Spend limits count that charge during the run,
+using a token estimate until the provider confirms the amount. Only the confirmed amount is billed.
+With no known price a platform-credit run fails with `400 model_price_unknown`.
+On a tenant key (BYOK), usage shows the reported cost or, when absent, the listed token price
+if available (`costSource: "estimate"`). The platform skips generation lookup and charges no model tokens.
 While an earlier call's cost on such a model could not be read from OpenRouter, a platform-credit run on it (started,
 queued or scheduled) fails with `model_cost_unresolved` before any provider call, as `POST /v2/runs` does; runs on the
 tenant's own key go ahead. A run keeps the payer it started with: a run that waited for an answer or recovered after a
@@ -477,10 +504,17 @@ restart finishes on platform credentials if it started on them, even when the te
 next run uses that key). Usage the provider reports on a response it then fails (Azure's `content_filter`) is billed,
 in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's key the platform model charge is $0.
 
+An assistant turn that stops without visible text or a tool call fails with `model_error` unless it follows
+successful tool rounds. In that case the run keeps the latest answer given alongside the calls in this
+submission or completes with the tool actions alone. Provider-tagged commentary is excluded. Untagged
+text is preserved regardless of wording or language. At the output limit,
+an agent can continue twice before failing with `max_output_tokens`. A tool call cut off at that limit fails
+with `model_error` and is never executed. Stateless runs fail on the first empty limit stop.
+
 - `PUT /v2/agents/:key` (`upsert`):
   ```json
   {
-    "model": "openrouter/meta/muse-ember",
+    "model": "azure/gpt-6-luna",
     "instructions": "Be concise.",
     "definition": "optional-slug",
     "tools": [{ "name": "lookupOrder", "description": "...", "parameters": { "type": "object", ... }, "url": "optional-webhook-url", "requiresApproval": false }],
@@ -524,17 +558,21 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   - `idleTtlSeconds` (agents and definitions) is accepted and stored for compatibility with v1 clients, and has no
     effect: v2 never expires or deletes an idle agent. An idle agent costs nothing: its Durable Object hibernates, and
     its workspace container stops after `CAMELFS_VM_IDLE_TIMEOUT_S` (60 seconds by default).
-  - `browser: { provider: "cloudflare", engine?: "kitesurf" | "chromium" } | { provider: "cdp" }` (or `null` to
+  - `browser: { provider: "cloudflare", engine?: "kitesurf" | "chromium" } | { provider: "cdp" } | { provider: "browser-use" }` (or `null` to
     clear) says where the `browser_*` tools run. The default is Cloudflare Browser Run with Kitesurf (a deployment
     can change its default with `BROWSER_DEFAULT_ENGINE`; production sets `kitesurf`); `engine` sets this agent's default, and a tool call's
     own `engine` beats both. `cdp` uses the account's (or the run's key scope's) `cdp` provider record: the tenant
     pays its browser vendor and camelRun bills no browser time. Without that record the tools fail with
     `browser_provider_not_configured`; a failing tenant browser never falls back to Browser Run. Each result says
-    which `provider` and `engine` answered. A definition can set it too. Interactive sessions (`browser_open` and the
+    which `provider` and `engine` answered. `browser-use` runs interactive Chromium sessions only. It accepts
+    `proxyCountryCode` (lowercase ISO-2 or null for no proxy), `profileId` (tenant key only), `solveCaptchas`,
+    `enableRecording` and `timeoutMinutes` (1–240, default 60). `browser_open` can override the country and profile id.
+    Browser Use wall time costs $0 with a tenant key. Unscoped sessions without one require a platform key and
+    a positive `BROWSER_USE_PRICE_PER_HOUR_USD` rate. A definition can set it too. Interactive sessions (`browser_open` and the
     rest, see `docs/guides/browser.md`) take four more fields: `evaluate` (allow `browser_evaluate`; default off on
-    Browser Run, on for `cdp`), `credentials` (names of `browser-credential-<name>` records to apply), `maxSessions`
+    Browser Run and Browser Use, on for `cdp`), `credentials` (names of `browser-credential-<name>` records to apply), `maxSessions`
     (open at once, 1-10, default 3) and `idleTimeoutSeconds` (30-1200, default 300). Every session also closes 4 hours
-    after it opened; the next call on it is `410 browser_session_expired`. An account may hold 20 open Chromium
+    after it opened; the next call on it is `410 browser_session_expired`. An account may hold 20 open Browser Run Chromium
     sessions across its agents (per account: `browserSessionLimit`); past it `browser_open` is `429
     browser_session_limit`, naming the limit. A session's engine is fixed when it
     opens; what Kitesurf cannot do is `browser_engine_unsupported`, never a switch to Chromium. Kitesurf sessions need
@@ -791,10 +829,16 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     echo the `network`, `workspace`, `sandbox` environment, `sandbox.services` and `sandbox.instanceType` they applied (the instance type needs AgentDO policy 7); a missing or different echo (code from before the policy,
     during a rollout) is refused with `503 sandbox_policy_unconfirmed`, before any command runs. An unrestricted,
     writable agent needs no echo.
+  - `webProviders` accepts the account settings shape. Agent order overrides the account order. Either
+    `enabled:false` disables all web tools. Connected credentials enable `web_search`, `web_fetch`,
+    `web_extract` and `web_screenshot`. Child and facade grants and
+    `builtinTools` still apply. See [Web providers](../../docs/guides/tools.md#web-providers) for inputs,
+    output, network restrictions and paid retry rules.
   - `search: { provider?, fallback?: string[] }` (or `null`) picks `web_search`'s provider: `cloudflare-ceramic`,
     `cloudflare-exa`, `cloudflare-linkup` (Cloudflare Web Search), or `exa`, `brave`, `parallel` (their own APIs). The
-    default is the deployment's `WEB_SEARCH_DEFAULT_PROVIDER` (`cloudflare-ceramic` in production, and when unset).
-    A search goes to that provider only; `fallback` (up to 5, opt-in) is tried in order after it fails, and the result
+    agent's explicit choice takes precedence. Otherwise connected Context.dev and Firecrawl accounts are tried
+    in `webProviders.order` (default Context.dev first) before the deployment's `WEB_SEARCH_DEFAULT_PROVIDER` (`cloudflare-ceramic` in production, and when unset).
+    A definite rejection permits `fallback` (up to 5, opt-in) in order. The result
     then has `fallbackFrom: [{ provider, code, message }]`. With nothing left the tool fails with a coded message:
     `search_provider_failed` (the provider answered an error or timed out; its message, scrubbed of the query and
     secrets), `search_provider_not_configured` (no key for a direct provider), `search_not_configured` (Cloudflare
@@ -804,6 +848,8 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   - `builtinTools: string[] | null` (up to 256) narrows the tools the `builtins` suites add: a builtin tool not in the
     list is not registered (the model does not see it; direct and workflow calls cannot reach it). Custom, MCP and
     skill tools are not affected. `null` clears it. It selects tools; it is not a sandbox (`bash` can still write).
+    When codemode is active, this list also governs `camelrun.decide` (including `wf.decide`) and `camelrun.extract`.
+    Include each full helper name you want. Both are enabled by default. There is no per-run override.
   - MCP tools are deferred by default: a server's tools are not in the model request up front, and the model finds
     them with `tool_search` (each found tool then joins the request). Any deferred tool turns `tool_search` on, with
     or without `builtins: ["tool_search"]`, so **every agent with an `mcpServers` entry gets the `tool_search` tool**.
@@ -1007,7 +1053,9 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   `.tox`, `.gradle`, `.m2`, `.rustup`, `.nuget`, or `.pub-cache` directory, or `.local/share/pnpm`,
   `.local/state/pnpm`, `.local/share/uv`, `.yarn/cache`, `.yarn/berry`, `.yarn/unplugged`, `.cargo/registry`,
   `.cargo/git`, `go/pkg/mod`, `.bun/install/cache`, `.bun/cache`).
-  `filesChangedCount` counts every path the run changed, `filesChangedHidden` those left out as caches, and
+  `filesChangedCount` counts distinct sandbox paths written, including Git metadata and files later reverted.
+  Use `task_artifacts` (first page, `filesCount`) for the Git diff against the selected base.
+  On run reads, `filesChangedHidden` counts those left out as caches, and
   `filesChangedTruncated` is `true` when more paths outside caches changed than are listed. The run's changes
   themselves are all in the agent's workspace (repository files, `git status`). Why: one `pnpm install` writes
   thousands of store files (about 1,800 paths, 300 KB of names, in our trial), which made a single run read 100 to
@@ -1102,7 +1150,7 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   JSON is stored without `result`, `output`, and `logs`, `failed` with `workflow_result_too_large`.
 - `POST /v2/agents/:idOrKey/workflows/:workflowId/cancel` -> stops a `running` or `idle` workflow (`status: "stopped"`).
 - `POST /v2/agents/:idOrKey/workflows/:workflowId/resume` -> `{ budgetUsd?: number | null }` resumes an `idle` workflow.
-- `POST /v2/workflows`: `{ code, budgetUsd, repo?, credential?, model?, idempotencyKey?, name?, description?, phases?, timeoutSeconds?, maxChildren?, notify?: { webhook }, wait?, waitSeconds? }` -> runs the workflow on an auto-managed host agent (`coder-<owner>--<repo>` with `repo`, else the account's `workflow-host` with `builtins: []`) and answers its record with `taskId: "workflow:<agentKey>:<workflowId>"`, `agentKey`, `cursor` and `newEvents` (`202` running or idle, `200` completed or stopped, `422` failed). API keys only (OAuth apps use Hosted MCP). The first workflow creates the host (`agent:admin`); an existing host is never changed (`409 workflow_host_conflict`). `budgetUsd` (> 0, counting `wf.run` and `wf.agent` spend) is required for scoped keys (`400 budget_required`); the same `idempotencyKey` with other code is `409 idempotency_conflict` (on the agent route too); a stored credential key only (a raw token is `400`), `404 github_credential_not_found` when none exists. `waitSeconds` 0-45. See [Workflows](../../docs/guides/workflows.md#without-an-agent-post-v2workflows).
+- `POST /v2/workflows`: `{ code, budgetUsd, repo?, credential?, model?, idempotencyKey?, name?, description?, phases?, timeoutSeconds?, maxChildren?, notify?: { webhook }, wait?, waitSeconds? }` -> runs the workflow on an auto-managed host agent (`coder-<owner>--<repo>` with `repo`, else the account's `workflow-host` with `builtins: []`) and answers its record with `taskId: "workflow:<agentKey>:<workflowId>"`, `agentKey`, `cursor` and `newEvents` (`202` running or idle, `200` completed or stopped, `422` failed). API keys only (OAuth apps use Hosted MCP). The first workflow creates the host (`agent:admin`); an existing host is never changed (`409 workflow_host_conflict`). `budgetUsd` (> 0, counting `wf.run`, `wf.agent` and `wf.decide` spend) is required for scoped keys (`400 budget_required`); the same `idempotencyKey` with other code is `409 idempotency_conflict` (on the agent route too); a stored credential key only (a raw token is `400`), `404 github_credential_not_found` when none exists. `waitSeconds` 0-45. See [Workflows](../../docs/guides/workflows.md#without-an-agent-post-v2workflows).
 - `GET /v2/workflows/:taskId?cursor=&waitSeconds=` -> the record after waiting up to `waitSeconds` (0-45) for it to leave `running`; with `cursor`, `newEvents` from `workflow_events` after it (at most 50 / 20 KB), the next `cursor` and `moreEvents`. `POST /v2/workflows/:taskId/cancel` stops it.
 - `POST /v2/workflows/validate` -> `{ valid, errors[{ line?, code, message, fixHint }], warnings[], plan: { hostAgentKey, wfRunCallSites, methods, definitions, budget } }`: compiles the script in the codemode sandbox without running it, lints `wf.*` method names, `Date.now`/`Math.random` and secret-looking literals (a footgun guard, not a security control), and preflights the budget, `notify` URL, `{ definition }` targets and repository credential. No spend.
 - **Swarms (Batch / Fan-out API)**: durable parallel fan-out hosted on an unconfigured `AgentDO` (`swarm:<tenantId>:<swarmId>`) sharing the core `executeSwarmChild` engine:
@@ -1174,12 +1222,22 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks
 - `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools? }` -> one-shot stateless run without persisting an agent. Stateless runs remain on the reject (`429 concurrency_limit_exceeded`) path when over the busy-agents limit (`admission: "queue"` returns `400 invalid_request`; use agent runs for queued fan-out).
 - `POST /v2/decisions`: `{ input, choices: ["billing", "technical", "spam"], instructions?, model? }` -> `{ choice, confidence, scores, costUsd }`.
-  Also `{ state, questions }` and `{ items }` (structured; a batch settles as one charge whose `/v2/usage` `responses` is the number of items the model answered, an answer that then fails validation included). `model` is used exactly; without one it is
-  `typesafe/jev-1.14` (canonical `openrouter/typesafe/jev-1.14`), on OpenRouter's System One API, billed OpenRouter's
-  reported cost (list price $0.042 per million input tokens). No OpenRouter key: `missing_provider_key`. A question left
-  without a usable answer: `502 decision_answer_missing`. Other hosts are named by the id: `cloudflare/typesafe/jev-1.14.0`,
-  `cloudflare/clef`, `cloudflare/clef-omni`, `cloudflare/clef-flash` (Workers AI binding; `503 decision_model_unavailable`
-  without it). `fallbackModels` (opt-in, up to 3) is tried in order on a host failure; answers carry `model`, `host`,
+  Also `{ state, questions }` and `{ items }` (structured; a batch settles as one charge whose `/v2/usage` `responses` is the number of items the model answered, an answer that then fails validation included).
+  In agent codemode or a workflow, use `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
+  Workflows also accept `wf.decide`. Hosted MCP uses `utilities_run` with `action: "classify_decision"`.
+  Codemode exposes `camelrun.decide` and `camelrun.extract` by default. An agent or definition with a
+  `builtinTools` allowlist gets only the helpers it lists. For example, `{"builtins":["codemode"],"builtinTools":["camelrun.extract"]}`
+  keeps extraction and hides decisions, including `wf.decide`. Include any other built-in tools you need in the same list.
+  Use `[]` to exclude both helpers and all other tools governed by the list, or `null` to clear it. Runs inherit this setting.
+  The default is `cloudflare/clef-2` on Workers AI ($0.24 per million input tokens, free output, 65,536-token context).
+  Clef 2 supports up to 32 images or rendered PDF pages on Workers AI. This endpoint sends text or JSON only.
+  Other Workers AI models are `cloudflare/typesafe/jev-1.14.0`, `cloudflare/clef`, `cloudflare/clef-omni` and
+  `cloudflare/clef-flash`. All require the AI binding (`503 decision_model_unavailable` without it).
+  For OpenRouter, specify `openrouter/typesafe/jev-1.14` or `openrouter/typesafe/jev-1.13` (`typesafe/jev-1.x` for short).
+  Jev uses the OpenRouter key (`missing_provider_key` without one) and reported cost ($0.042 per million input tokens).
+  Starter-only accounts without a key scope use their starter model when `model` is omitted.
+  A question without a usable answer fails with `502 decision_answer_missing`.
+  `fallbackModels` (opt-in, up to 3) is tried in order on a host failure; answers carry `model`, `host`,
   `costUsd` and, after a fallback, `fallbackFrom`. See `docs/guides/decisions.md` ("In v2").
 - `POST /v2/voice/sessions`: `{ agentIdOrKey, provider: "openai | elevenlabs", voice?: string }` -> `{ sessionId, provider, clientSecret, wsUrl }` (backed by `VoiceDO`, plus `POST /v2/voice/sessions/:id/tool` bridge to `AgentDO`).
 - Channels: see [Channels](#channels) below.
@@ -1269,9 +1327,13 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
     `404 not_found`; `503 webhook_test_unavailable` while the account's runtime is still updating after a deploy.
   - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source }` (`source` is `"openrouter"` when billed from OpenRouter's request data, `"estimate"` when OpenRouter omitted cost and fell back to estimates, or `"catalog"` for other providers). It never includes a web search's or browser call's cost.
   - `usage.tool_recorded` (opt-in: only an endpoint whose `events` names it gets it; `*` does not) comes once per answered web search, per browser tool call of a run with an `actor`, and once per interactive browser session opened by a run with an `actor` (its browser time, billed when it closes, wherever it closes), from the same outbox and signing. It is retried on 5xx, 429 and transport failures without a cap; any other 4xx is final (logged, not retried). `data`:
-    - `kind: "search"`: `agentId`, `runId`, `actor`, `context`, `keyScope?`, `model` (`web_search:<provider>`), `provider` (the one that answered), `fallbackFrom?` (`[{ provider, code }]`: what failed first when a listed fallback answered), `searches: 1`, `billingMode` (`platform`; `byok` when the tenant's own search key answered, at `costUsd: 0`), `costUsd`, `callId`, `cost: { usd: costUsd, source: "catalog" }`. A search that failed on every provider is no event.
-    - `kind: "browser"`: the same identity, `model` (`browser:<engine>`), `provider` (`cloudflare` or `cdp`), `engine`, `browserMs` (`null` when Browser Run sent no `X-Browser-Ms-Used`; billed nothing), `billingMode` (`platform`; `byok` for the tenant's own CDP browser, at $0), `costUsd`, `callId` (`session:<sessionId>` for a session's time), `cost`. A session's event carries the identity of the run that opened it (`runId`, `actor`, `context`, `keyScope?`, stored when it opened), `closedBy`: `close` (`browser_close`), `idle` (its idle timeout), `run_end` (an ephemeral session at its run's end), `agent_delete` or `max_lifetime` (4 hours after it opened), and `idleMs` (its open time with no browser call in flight); `closedInRunId` names the later run it was closed in, when that is not the opening run. Its time joins the opening run's `usage` only when it closes in that run; otherwise it is settled on its own. A session opened by a run without an `actor` (or outside a run) sends no event.
-    - The envelope `id` (and `X-CamelRun-Delivery`) is stable per call (`evt_usage_search_<callId>_<runId>`, `evt_usage_browser_<callId>_<n>_<runId>`; a session's is `evt_usage_browser_session%3A<sessionId>_0_<runId>`, `runId` being the opening run): a retried delivery or a re-executed call is the same event; count each `id` once. The run's `usage` totals the same costs in `webSearchUsd` and `browserUsd`.
+    - `kind` is `web_fetch`, `web_extract` or `web_screenshot` for the other web tools.
+      These calls have `costUsd: 0`. BYOK calls including search carry `billingMode: "byok"` and `credits` when
+      reported. Direct calls use `platform`. Run counters are `webFetches`, `webExtracts`,
+      `webScreenshots` and `webSearches`.
+    - `kind: "search"`: `agentId`, `runId`, `actor`, `context`, `keyScope?`, `model` (`web_search:<provider>`), `provider` (the one that answered), `fallbackFrom?` (`[{ provider, code }]`: what failed first when a listed fallback answered), `searches: 1`, `billingMode` (`platform`; `byok` when the tenant's own search key answered, at `costUsd: 0`), `costUsd`, `callId`, `cost: { usd: costUsd, source: "catalog" }`. An accepted scraper request counts even if its content is unusable.
+    - `kind: "browser"`: the same identity, `model` (`browser:<engine>`), `provider` (`cloudflare`, `browser-use` or `cdp`), `engine`, `browserMs` (`null` when Browser Run sent no `X-Browser-Ms-Used`; billed nothing), `billingMode` (`platform`; `byok` for tenant CDP or Browser Use keys at $0), `costUsd`, `callId` (`session:<sessionId>` for a session's time), `cost`. Browser Use adds `providerSessionId`, `proxyCountryCode` and, when available, `proxyUsedMb` and `browserCost`. A session's event carries the identity of the run that opened it (`runId`, `actor`, `context`, `keyScope?`, stored when it opened), `closedBy`: `close` (`browser_close`), `idle` (its idle timeout), `run_end` (an ephemeral session at its run's end), `agent_delete` or `max_lifetime` (4 hours after it opened), and `idleMs` (its open time with no browser call in flight); `closedInRunId` names the later run it was closed in, when that is not the opening run. Its time joins the opening run's `usage` only when it closes in that run; otherwise it is settled on its own. A session opened by a run without an `actor` (or outside a run) sends no event.
+    - The envelope `id` (and `X-CamelRun-Delivery`) is stable per call (`evt_usage_search_<callId>_<runId>`, `evt_usage_browser_<callId>_<n>_<runId>`; a session's is `evt_usage_browser_session%3A<sessionId>_<instanceId>_<runId>`, with a new `instanceId` per open and the opening `runId`): a retried delivery or a re-executed call is the same event; count each `id` once. The run's `usage` totals the same costs in `webSearchUsd` and `browserUsd`.
   - **Repository events** (`repo.checkpoint`, `repo.forked`, `repo.restored`; opt-in):
     - Endpoints subscribed to `*` or `[]` do **not** receive `repo.*` events unless they list the event names explicitly, so existing run/usage webhook receivers never see unexpected workspace traffic.
     - `repo.checkpoint` and `repo.restored` require the native Cloudflare camelFS backend (`CAMELFS_BACKEND=cloudflare`; the external HTTP `camelfsd` backend does not emit them). `repo.forked` is emitted by `TenantDO` on repository creation and fires on both backends.

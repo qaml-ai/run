@@ -1,39 +1,19 @@
+import { buildLocalContainers, startContainerWorker } from "./helpers/container-worker.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer as createHttpServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { registerHooks } from "node:module";
+import { prewarmHooks } from "./helpers/worker-hooks.ts";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { createAssistantMessageEventStream, type AssistantMessage, type Model, type ToolCall } from "@earendil-works/pi-ai";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { normalizeVmPrewarm, VM_PREWARM_MODES } from "../worker/src/lib/vm-prewarm.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { waitForWorkerHealth } from "./helpers/test-worker.ts";
 
-const cfHooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workers") {
-      return {
-        url: `data:text/javascript,${encodeURIComponent(`
-          export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
-          export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
-          export class WorkflowEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
-          export class RpcTarget {}
-          export const env = {};
-        `)}`,
-        shortCircuit: true,
-      };
-    }
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+const cfHooks = prewarmHooks();
 after(() => cfHooks.deregister());
 
 const {
@@ -49,7 +29,6 @@ const { wrapStreamsWithOverrides } = await import("../worker/src/pi/models.ts");
  * and zero-VM guarantees for VM-less workers and features.
  */
 
-const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-sandbox-prewarm-admin";
 const VAULT_SECRET = "test-sandbox-prewarm-vault-32b!!";
 const DAEMON_TOKEN = "test-sandbox-prewarm-daemon-32b!";
@@ -330,61 +309,28 @@ describe("sandbox.prewarm & zero-VM workers (E2E with local camelfsd)", () => {
   before(async () => {
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-v2-prewarm-"));
     chmodSync(tempDir, 0o711);
-    const binPath = join(tempDir, "camelfs-cf-containerd");
-    execFileSync("go", ["build", "-o", binPath, "./cmd/camelfs-cf-containerd"], { cwd: join(ROOT, "camelfsd"), stdio: "pipe" });
-    containers = await startLocalCamelfsHarness({
-      binaryPath: binPath,
-      dataDir: tempDir,
-      controlToken: DAEMON_TOKEN,
-      readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
-    });
+    containers = await buildLocalContainers(tempDir, DAEMON_TOKEN, () => workerUrl);
     proxy = await startCountingProxy(containers.controlUrl);
-    const baseConfig = JSON.parse(readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""));
-    const testConfigPath = join(tempDir, "wrangler.prewarm-test.json");
-    writeFileSync(
-      testConfigPath,
-      JSON.stringify(
-        {
-          ...baseConfig,
-          name: "camelrun-v2-sandbox-prewarm-test",
-          compatibility_date: "2026-11-05",
-          main: join(ROOT, "tests/fixtures/camelfs-container-worker.ts"),
-          vars: {
-            ADMIN_SECRET,
-            VAULT_SECRET,
-            CAMELFS_BACKEND: "cloudflare",
-            ALLOW_MOCK_MODELS: "1",
-            CAMELFS_URL: "",
-            CAMELFS_CONTAINER_URL: proxy.url,
-            CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
-            CAMELFS_CONTAINER_INSTANCE: "standard-2",
-            CAMELFS_PREWARM: "on",
-            CAMELFS_VM_IDLE_TIMEOUT_S: "15",
-            CAMELFS_TEST_HOOKS: "true",
-            DEFAULT_MODEL: "mock/default",
-          },
-          r2_buckets: [...(baseConfig.r2_buckets ?? []), { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-prewarm-test" }],
-          durable_objects: {
-            bindings: [
-              ...(baseConfig.durable_objects?.bindings ?? []).map((b: { name?: string }) =>
-                b.name === "CODEMODE_SANDBOX" ? { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" } : b,
-              ),
-              { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-              { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
-            ],
-          },
-          migrations: [
-            { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO"] },
-            { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-          ],
-        },
-        null,
-        2,
-      ),
-    );
-    worker = await startTestWorker({
-      config: testConfigPath,
-      dev: { persist: join(tempDir, "wrangler-state"), server: { hostname: "127.0.0.1" }, logLevel: "none" },
+    worker = await startContainerWorker(tempDir, {
+      config: "wrangler.prewarm-test.json",
+      name: "camelrun-v2-sandbox-prewarm-test",
+      bucket: "camelrun-camelfs-prewarm-test",
+      compatibility_date: "2026-11-05",
+      codemode: true,
+      vars: {
+        ADMIN_SECRET,
+        VAULT_SECRET,
+        CAMELFS_BACKEND: "cloudflare",
+        ALLOW_MOCK_MODELS: "1",
+        CAMELFS_URL: "",
+        CAMELFS_CONTAINER_URL: proxy.url,
+        CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
+        CAMELFS_CONTAINER_INSTANCE: "standard-2",
+        CAMELFS_PREWARM: "on",
+        CAMELFS_VM_IDLE_TIMEOUT_S: "15",
+        CAMELFS_TEST_HOOKS: "true",
+        DEFAULT_MODEL: "mock/default",
+      },
     });
     workerUrl = (await worker.url).origin;
     await waitForWorkerHealth(workerUrl);

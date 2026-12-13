@@ -199,7 +199,7 @@ export interface OutcomeGraderOptions {
   /** An evaluation started, ended or could not be made. Written to the run and broadcast by the host. */
   onEvaluation: (runId: string, evaluation: OutcomeEvaluation) => void;
   /** A grader response, for billing (the same path as the agent's own responses). */
-  onResponse: (message: AssistantMessage, api: HookApi) => void | Promise<void>;
+  onResponse: (message: AssistantMessage, api: HookApi, responseIndex: number) => void | Promise<void>;
 }
 
 export function createCamelRunOutcomeGraderExtension(options: OutcomeGraderOptions): Extension {
@@ -246,7 +246,8 @@ export function createCamelRunOutcomeGraderExtension(options: OutcomeGraderOptio
               continue;
             }
             context.abortSignal?.throwIfAborted();
-            await options.onResponse(message, api);
+            // MONEY: V2-L35. The agent owns index 0 on this task. Keep each grader key stable on replay.
+            await options.onResponse(message, api, attempt + 1);
             const u = message.usage;
             if (u) usage = { input: usage.input + u.input, output: usage.output + u.output, cacheRead: usage.cacheRead + u.cacheRead, cacheWrite: usage.cacheWrite + u.cacheWrite };
             if (message.stopReason === "error" || message.stopReason === "aborted") {

@@ -143,6 +143,7 @@ export interface SwarmWorkerConfig {
   browser?: AgentConfig["browser"] | null;
   search?: AgentConfig["search"] | null;
   network?: AgentConfig["network"] | null;
+  webProviders?: AgentConfig["webProviders"] | null;
   webTools?: AgentConfig["webTools"] | null;
   workspace?: AgentConfig["workspace"] | null;
   sandbox?: AgentUpsertInput["sandbox"];
@@ -284,6 +285,7 @@ export interface SwarmItemRecord extends Partial<BoundedFilesChanged> {
   skipped?: SwarmItemSkippedFile[];
   diff?: RepoDiffResult | null;
   filesChanged: string[];
+  filesChangedSource?: "sandbox_writes";
   filesChangedCount?: number;
   filesChangedHidden?: number;
   filesChangedTruncated?: boolean;

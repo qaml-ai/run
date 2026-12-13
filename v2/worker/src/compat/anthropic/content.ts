@@ -17,7 +17,7 @@ import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "../../lib/ima
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 import type { RunFile } from "../../types.ts";
 import { CompatError, invalid, notSupported } from "./errors.ts";
-import { isObj, UPLOAD_PATH_PREFIX, type Json } from "./mapping.ts";
+import { isObj, UPLOAD_PATH_PREFIX } from "./mapping.ts";
 
 /** The ref of the session lineage that holds `user.message` images. */
 export const UPLOAD_REF = "refs/cma/uploads";

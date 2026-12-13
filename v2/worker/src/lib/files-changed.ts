@@ -50,6 +50,7 @@ export function isNoisePath(path: string): boolean {
 }
 
 export interface BoundedFilesChanged {
+  filesChangedSource: "sandbox_writes";
   /** At most MAX_FILES_CHANGED_LISTED paths, cache directories left out, in the order the run wrote them. */
   filesChanged: string[];
   /** Every path the run changed, cache directories included. */
@@ -64,6 +65,7 @@ export function boundFilesChanged(files: readonly string[] | null | undefined): 
   const all = files ?? [];
   const shown = all.filter((p) => !isNoisePath(p));
   return {
+    filesChangedSource: "sandbox_writes",
     filesChanged: shown.slice(0, MAX_FILES_CHANGED_LISTED),
     filesChangedCount: all.length,
     filesChangedHidden: all.length - shown.length,

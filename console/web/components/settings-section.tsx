@@ -4,7 +4,7 @@ import { TableFrame } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 
 /**
- * One section of a Settings page (Account, API keys, Models, Billing): a 16/600 title, one plain sentence, actions on
+ * One section of Settings, API keys or Models: a 16/600 title, one plain sentence, actions on
  * the right, then its Card or TableFrame. Sections stack 40px apart (`SettingsSections`).
  *
  *   <SettingsSection title="Profile" description="Who you're signed in as.">

@@ -69,7 +69,7 @@ provider "anthropic" {
 
 resource "anthropic_beta_agent" "support" {
   name   = "support"
-  model  = { id = "claude-sonnet-5-5" }
+  model  = { id = "claude-sonnet-5-5" } # needs added balance or BYOK; use "azure/gpt-6-luna" on the $1 starter credit
   system = "You answer customer support questions. Be concise."
   mcp_servers = [
     { url = { name = "docs", url = "https://mcp.example.com/mcp" } },
@@ -114,7 +114,7 @@ set `organization_id` to your camelRun account's, and use a camelRun key. Your r
 
 ### Authenticate
 
-Use a camelRun API key (`cr_live_…`, from [the console](https://run.camelai.com/console/tokens)), not an Anthropic key:
+Use a camelRun API key (`cr_live_…`, from [the console](https://run.camelai.com/console/api-keys)), not an Anthropic key:
 
 ```sh
 export ANTHROPIC_API_KEY=cr_live_...
@@ -271,7 +271,7 @@ provider "camelrun" {} # reads CAMELRUN_API_KEY
 
 resource "camelrun_agent" "support" {
   key          = "support"
-  model        = "anthropic/claude-sonnet-5-5"
+  model        = "anthropic/claude-sonnet-5-5" # needs added balance or BYOK; use "azure/gpt-6-luna" (or omit) on the $1 starter credit
   instructions = "You answer customer support questions. Be concise."
   builtins     = ["files", "web_fetch"]
 
@@ -309,7 +309,7 @@ schedules, definitions, skills, repos, API keys and provider keys.
 
 ### Authenticate
 
-Set `CAMELRUN_API_KEY` to a camelRun API key (`cr_live_…`, from [the console](https://run.camelai.com/console/tokens)),
+Set `CAMELRUN_API_KEY` to a camelRun API key (`cr_live_…`, from [the console](https://run.camelai.com/console/api-keys)),
 or set `api_key` in the provider block. Most resources need a full-access key; `camelrun_token` (API keys) needs one with
 `tokens:write`. `base_url` (or `CAMELRUN_BASE_URL`) is only for a self-hosted camelRun; it defaults to
 `https://run.camelai.com`. There is no `organization_id`: the key decides the account.

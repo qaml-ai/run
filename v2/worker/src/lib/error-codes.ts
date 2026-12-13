@@ -71,6 +71,8 @@ export const API_ERROR_CODES = {
   browser_option_not_found: { status: 409 },
   browser_page_script_failed: { status: 502 },
   browser_profile_too_large: { status: 413 },
+  browser_provider_billing: { status: 402 },
+  browser_provider_forbidden: { status: 403 },
   browser_provider_lookup_failed: { status: 503, retryable: true },
   browser_provider_not_configured: { status: 400 },
   browser_session_closed: { status: 410 },
@@ -89,7 +91,7 @@ export const API_ERROR_CODES = {
   browser_wait_timeout: { status: 504, retryable: true },
   budget_required: { status: 400 },
   builtin_unavailable: { status: 400 },
-  /** A camelFS object woken on a Worker version without its DO bindings (a script transfer; camelfs/transfer-window.ts). */
+  /** A camelFS object woken on a Worker version without its DO bindings (a script transfer; lib/transfer-window.ts). */
   camelfs_binding_pending: { status: 503, retryable: true },
   camelfs_gc_not_configured: { status: 503 },
   camelfs_gc_owner_deleted: { status: 409 },
@@ -120,6 +122,8 @@ export const API_ERROR_CODES = {
   compaction_failed: { status: 502 },
   compat_doc_limit: { status: 429 },
   compat_doc_too_large: { status: 413 },
+  context_oauth_exchange_failed: { status: 502 },
+  context_oauth_not_configured: { status: 503 },
   compute_not_configured: { status: 503 },
   concurrency_limit_exceeded: { status: 429, retryable: true },
   confirmation_required: { status: 400 },
@@ -438,7 +442,7 @@ export const API_ERROR_CODES = {
   swarm_timeout: { status: 504, retryable: true },
   swarm_too_many_items: { status: 400 },
   task_running: { status: 409 },
-  /** A TenantDO object woken on a Worker version without its TENANT_DO binding (a script transfer; tenant/transfer-window.ts). */
+  /** A TenantDO object woken on a Worker version without its TENANT_DO binding (a script transfer; lib/transfer-window.ts). */
   tenant_binding_pending: { status: 503, retryable: true },
   team_change_pending: { status: 503, retryable: true },
   team_full: { status: 409 },

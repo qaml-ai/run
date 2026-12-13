@@ -3,11 +3,12 @@
  * with the deterministic `mock/*` model. Also: cross-tenant isolation, and the importer's key hygiene against a fake
  * api.openai.com (the key never reaches SQLite, logs, responses or any other host).
  */
+import { bundleWorkers, freePort, loadDirModules } from "./helpers/miniflare-bundle.ts";
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
-import { createServer as createNetServer, type AddressInfo } from "node:net";
+import { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -18,21 +19,6 @@ import OpenAI from "openai";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const IMPORT_KEY = "sk-proj-IMPORTKEY0123456789abcdefSECRET";
-
-function loadDirModules(dir: string) {
-  const modules: Record<string, { type: "esm" | "wasm"; contents: string | Uint8Array<ArrayBuffer> }> = {};
-  for (const entry of readdirSync(dir)) {
-    if (entry.endsWith(".map") || entry === "README.md") continue;
-    const full = join(dir, entry);
-    if (entry.endsWith(".wasm")) {
-      const buf = readFileSync(full);
-      modules[entry] = { type: "wasm", contents: new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)) };
-    } else if (entry.endsWith(".js") || entry.endsWith(".mjs")) {
-      modules[entry] = { type: "esm", contents: readFileSync(full, "utf8") };
-    }
-  }
-  return modules;
-}
 
 /**
  * Every file under `dir`. The entry types come from the directory listing itself, with no `stat` per entry: a live
@@ -47,17 +33,6 @@ function filesUnder(dir: string): string[] {
     else out.push(full);
   }
   return out;
-}
-
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.once("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const { port } = srv.address() as AddressInfo;
-      srv.close(() => resolve(port));
-    });
-  });
 }
 
 async function waitFor<T>(read: () => Promise<T>, done: (v: T) => boolean, ms = 30_000): Promise<T> {
@@ -179,17 +154,7 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
   const sandboxOut = join(tmpDir, "sandbox");
   const persist = join(tmpDir, "do");
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
-  const wranglerEnv = { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: join(ROOT, ".wrangler/logs") };
-  execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "worker/wrangler.jsonc", "--outdir", workerOut], {
-    cwd: ROOT,
-    env: wranglerEnv,
-    stdio: "pipe",
-  });
-  execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "codemode-sandbox/wrangler.jsonc", "--outdir", sandboxOut], {
-    cwd: ROOT,
-    env: wranglerEnv,
-    stdio: "pipe",
-  });
+  bundleWorkers(workerOut, sandboxOut);
 
   const adminSecret = "openai-compat-admin";
   const outbound: Outbound[] = [];

@@ -22,6 +22,11 @@ export function getAgentStub(env: Env, agentId: string): RpcStub<AgentDO> {
 
 export const PARK_WATCH_GRACE_MS = 2 * 60_000;
 
+/** Only later deadlines still suppress the run watch. Older rows must not keep waking the alarm. */
+export function parkWatchCutoff(now: number): number {
+  return now - PARK_WATCH_GRACE_MS;
+}
+
 export const RUN_WATCH_INTERVAL_MS = 60_000;
 
 export const RUN_STALL_AFTER_MS = 5 * RUN_WATCH_INTERVAL_MS;

@@ -15,7 +15,7 @@ const submitPatch = defineTool({ // runs HERE, in your process: in real use, `gh
   },
 });
 const agent = await client.agents.upsert("x-demo-coding-snippet", {
-  repoId, builtins: ["files", "bash"], tools: [submitPatch], model: "openrouter/openai/gpt-6-luna",
+  repoId, builtins: ["files", "bash"], tools: [submitPatch], model: "azure/gpt-6-luna",
   instructions: "Run `node --test`, fix the code (never the tests) until it passes, then call submit_patch.",
 });
 const stream = agent.stream("The tests are failing. Fix it.");

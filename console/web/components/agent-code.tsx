@@ -9,7 +9,7 @@ import { Link } from "@/lib/router";
 const SNIPPET = "[&_pre]:text-xs/5";
 const HINT = "text-muted-foreground text-[13px]/5 text-pretty [&_code]:text-foreground [&_code]:font-mono [&_code]:text-xs [&_code]:whitespace-nowrap";
 
-const keys = <Link to="settings/api-keys" className="text-foreground underline underline-offset-4">API keys</Link>;
+const keys = <Link to="api-keys" className="text-foreground underline underline-offset-4">API keys</Link>;
 
 /**
  * One request in three languages, as pill tabs over the code (curl first, as on Get started), each with one line on

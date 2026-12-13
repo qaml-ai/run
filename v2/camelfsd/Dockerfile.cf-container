@@ -11,6 +11,7 @@ FROM node:24-trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash ca-certificates curl fuse3 git gh jq libnss-myhostname procps \
     python3 python3-pip python3-venv build-essential ripgrep unzip util-linux \
+    && ln -sf "$(command -v python3)" /usr/local/bin/python \
     && rm -rf /var/lib/apt/lists/*
 # apt in a limited-network sandbox: the platform's DNS leaves SRV queries unanswered, and apt's SRV lookup before each
 # mirror waited ~28 s for the resolver to give up (the environment build's apt sets this itself, environment_system.go).
@@ -20,7 +21,7 @@ RUN echo 'Acquire::EnableSrvRecords "false";' > /etc/apt/apt.conf.d/99camelrun-n
 # each session links them in (seedPycache). compileall returns 1 for the few files that are not valid Python 3 (test
 # fixtures), so the check is that os.py's bytecode is there.
 RUN PYTHONPYCACHEPREFIX=/opt/camelrun/pycache python3 -m compileall -q -j0 /usr/lib/python3/dist-packages /usr/lib/python3.[0-9]* >/dev/null; \
-    PYTHONPYCACHEPREFIX=/opt/camelrun/pycache python3 -c 'import importlib.util, os, sys; p = importlib.util.cache_from_source(os.__file__); assert p.startswith("/opt/camelrun/pycache/") and os.path.isfile(p), p'
+    PYTHONPYCACHEPREFIX=/opt/camelrun/pycache python -c 'import importlib.util, os, sys; p = importlib.util.cache_from_source(os.__file__); assert p.startswith("/opt/camelrun/pycache/") and os.path.isfile(p), p'
 # The Node base image supplies the unprivileged node user/group at UID/GID 1000.
 RUN test "$(id -u node)" = 1000 && test "$(id -g node)" = 1000
 # uv: environment builds install pip packages with it (environment.go), several times faster than pip; tenants can use it too.

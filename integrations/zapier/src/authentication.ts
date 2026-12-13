@@ -29,7 +29,7 @@ const authentication = {
       type: 'password',
       required: true,
       helpText:
-        'Your camelRun API key. Create one under API keys in the [camelRun console](https://run.camelai.com/console); it starts with `cr_live_`. Use a full-access key: webhooks for the Run Completed trigger need one.',
+        'Your camelRun API key. Create one under API keys in the [camelRun console](https://run.camelai.com/console/api-keys); it starts with `cr_live_`. Use a full-access key: webhooks for the Run Completed trigger need one.',
     },
   ],
   test: testAuth,

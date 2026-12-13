@@ -11,10 +11,11 @@
  *   - 6-hour wall-time limit across resumes and legacy `code = NULL` fallback (`workflow_interrupted`).
  *   - `wait: true` workflow survives client HTTP disconnect and `GET` returns the completed record.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { registerHooks } from "node:module";
+import { workerHooks } from "./helpers/worker-hooks.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, test } from "node:test";
@@ -36,20 +37,7 @@ import {
   type WorkflowRecord,
 } from "../worker/src/workflows.ts";
 
-const cfHooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    if (specifier === "cloudflare:workers") {
-      return {
-        shortCircuit: true,
-        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
-      };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+const cfHooks = workerHooks();
 const { createCamelRunDelegateExtension } = await import("../worker/src/pi/extensions.ts");
 const {
   resumeInterruptedWorkflows,
@@ -490,6 +478,16 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
     const parsed = raw ? (JSON.parse(raw) as { tag?: string; args?: { tag?: string }; input?: { tag?: string } }) : {};
     const tag = parsed.args?.tag ?? parsed.input?.tag ?? parsed.tag ?? "default";
 
+    if (req.url?.endsWith("/systemone")) {
+      toolCounts.set(req.url, (toolCounts.get(req.url) ?? 0) + 1);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        answers: { spam: { type: "noul", noul: 0.2 } },
+        usage: { input_tokens: 1000, output_tokens: 0, cost: 0.000042 },
+      }));
+      return;
+    }
+
     if (req.url === "/tool/count") {
       const n = (toolCounts.get(tag) ?? 0) + 1;
       toolCounts.set(tag, n);
@@ -543,18 +541,7 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
         ALLOW_MOCK_MODEL: "true",
         ALLOW_PRIVATE_TOOL_URLS: "true",
       },
-      durable_objects: {
-        bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
-          { name: "AGENT_DO", class_name: "AgentDO" },
-          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-        ],
-      },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
-        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-      ],
+      ...agentBindings({ codemode: true, singleMigration: true }),
     }),
   );
 
@@ -586,6 +573,7 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
         resumed_at: number | null;
         has_code: number;
         record_json: string;
+        state_json: string;
       }>;
       runs: Array<{ id: string; idempotency_key: string | null; status: string; prompt: string }>;
       children: Array<{ id: string; child_agent_id: string; child_agent_key: string; status: string }>;
@@ -615,6 +603,91 @@ test("durable workflow resume E2E (workerd + mock/default + DO restart)", { time
         { name: "hold_step", description: "Holds until released", parameters: countParams, url: `${toolUrl}/tool/hold` },
       ],
     });
+
+  await t.test("run_workflow decisions keep the parent scope and cached spend across eviction", async () => {
+    const send = async (path: string, method: string, body: unknown) => {
+      const res = await fetch(baseUrl + path, {
+        method, headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      assert.ok(res.ok, `${path} returned ${res.status}`);
+      return res;
+    };
+    for (const scope of ["host", "override", null]) {
+      const prefix = scope ? `/v2/key-scopes/${scope}` : "/v2";
+      await send(`${prefix}/providers/openrouter`, "PUT", {
+        apiKey: "test-only", baseUrl: `${toolUrl}/${scope ?? "tenant"}`,
+      });
+    }
+    for (const keyScope of ["override", null]) {
+      const tag = keyScope ?? "tenant";
+      const path = `/v2/agents/wf-decision-${tag}`;
+      const agent = await (await send(path, "PUT", {
+        model: "mock/default", builtins: ["workflows"], keyScope: "host",
+        tools: [{ name: "hold_step", description: "Hold", parameters: countParams, url: `${toolUrl}/tool/hold` }],
+      })).json() as { id: string };
+      const code = `
+        const ask = state => wf.decide({ model: "typesafe/jev-1.14", state, questions: { spam: { type: "noul", instructions: "Spam?" } } });
+        await ask("before");
+        await wf.tool("hold_step", { tag: "${tag}" });
+        return (await ask("after")).model;
+      `;
+      const gate = armHold();
+      try {
+        const args = JSON.stringify({ code, wait: false, budgetUsd: 1 });
+        await send(path + "/runs", "POST", { prompt: `[CALL:run_workflow(${args})]`, keyScope, wait: true });
+        const row = await until(async () => (await peek(agent.id)).workflows[0],
+          w => !!w && (w.status !== "running" || toolCounts.has("hold:" + tag)), "decision before eviction");
+        assert.equal(row.status, "running", row.record_json);
+        assert.equal(toolCounts.get(`/${tag}/systemone`), 1);
+        const state = JSON.parse(row.state_json);
+        assert.equal(state.decisionKeyScope, keyScope);
+        assert.equal(state.totalCostUsd, 0.000042);
+        assert.equal(JSON.parse(row.record_json).costUsd, 0.000042);
+        await resetAgent(agent.id);
+      } finally {
+        gate.release();
+      }
+      await wakeAgent(agent.id);
+      const done = await until(async () => (await peek(agent.id)).workflows[0],
+        w => !!w && w.status !== "running", "decision after eviction");
+      assert.equal(done.status, "completed", done.record_json);
+      assert.ok(done.resume_count > 0);
+      const record = JSON.parse(done.record_json);
+      assert.equal(record.result, "openrouter/typesafe/jev-1.14");
+      assert.equal(record.costUsd, 0.000084);
+      assert.deepEqual(record.perModel[record.result], { steps: 2, costUsd: 0.000084 });
+      assert.equal(toolCounts.get(`/${tag}/systemone`), 2, "cached decision was not repeated");
+      assert.equal(toolCounts.has("/host/systemone"), false);
+    }
+  });
+
+  await t.test("revoking camelrun.decide stops fresh decisions in a running workflow", async () => {
+    await camel.providers.set("openrouter", { apiKey: "test-only", baseUrl: `${toolUrl}/revocation` });
+    const key = "wf-decision-revocation";
+    const agent = await makeAgent(key);
+    const gate = armHold();
+    const started = await agent.runWorkflow(`
+      const ask = state => wf.decide({ model: "typesafe/jev-1.14", state, questions: { spam: { type: "noul", instructions: "Spam?" } } });
+      await ask("allowed");
+      await wf.tool("hold_step", { tag: "revoke" });
+      return await ask("revoked");
+    `, { wait: false });
+    const poll = () => agent.getWorkflow(started.workflowId!);
+    try {
+      const held = await until(poll, w => w.status !== "running" || toolCounts.has("hold:revoke"), "first decision");
+      assert.equal(held.status, "running", JSON.stringify(held.error));
+      assert.equal(toolCounts.get("/revocation/systemone"), 1);
+      await camel.agents.upsert(key, { builtinTools: [] });
+    } finally {
+      gate.release();
+    }
+    const done = await until(poll, w => w.status !== "running", "revoked decision");
+    assert.equal(done.status, "failed");
+    assert.match(done.error?.message ?? "", /camelrun\.decide is disabled by builtinTools/);
+    assert.equal(toolCounts.get("/revocation/systemone"), 1, "no second provider dispatch");
+    assert.equal(done.costUsd, 0.000042);
+  });
 
   await t.test("wait:false multi-step workflow resumes automatically via DO alarm after mid-run restart, replaying finished steps and reattaching wf.agent", async () => {
     const agent = await makeAgent("wf-resume-idem");

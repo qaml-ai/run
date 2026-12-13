@@ -10,6 +10,8 @@
  * - Outbound URLs (webhooks and channel outboundUrl) reuse assertSafeWebhookUrl SSRF protection.
  * - Destructive / open-access / URL-or-event mutations require explicit `confirm: true`.
  */
+import { headOf, jsonBytes, largestField, replyParts } from "./lib/mcp-reply.ts";
+import type { RegisterFn, ToolAnn } from "./lib/hosted-tool.ts";
 import { z } from "zod";
 import {
   channelEmailDomain,
@@ -56,9 +58,6 @@ const LIST_MAX_LIMIT = 100;
 const EVENTS_MAX_LIMIT = 200;
 const MIN_KEPT_CHARS = 400;
 
-const utf8 = new TextEncoder();
-const jsonBytes = (value: unknown): number => utf8.encode(JSON.stringify(value)).byteLength;
-
 const HEAD_KEYS = [
   "action",
   "channelId",
@@ -86,39 +85,12 @@ const HEAD_KEYS = [
 
 const COMPACT_ITEM_KEYS = ["id", "kind", "adapter", "status", "type", "url", "enabled"] as const;
 
-type ToolAnn = {
-  readOnlyHint: boolean;
-  destructiveHint: boolean;
-  openWorldHint: boolean;
-  idempotentHint?: boolean;
-};
-
-type RegisterFn = <S extends z.ZodRawShape>(
-  name: string,
-  title: string,
-  description: string,
-  inputSchema: z.ZodObject<S>,
-  annotations: ToolAnn,
-  handler: (args: z.infer<z.ZodObject<S>>) => Promise<unknown>,
-  options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean },
-) => void;
-
 export interface IntegrationsToolDeps {
   env: Env;
   auth: AuthContext;
   tenantStub: TenantStub;
   publicOrigin: string;
   register: RegisterFn;
-}
-
-function clipUtf16Safe(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  let cut = maxChars;
-  if (cut > 0) {
-    const code = text.charCodeAt(cut - 1);
-    if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
-  }
-  return `${text.slice(0, cut)}…`;
 }
 
 function compactSingleItem(item: unknown): unknown {
@@ -143,43 +115,11 @@ export function boundJsonReply(
 ): Record<string, unknown> {
   const maxBytes = opts.maxBytes ?? MAX_INTEGRATIONS_REPLY_BYTES;
   const restHint = opts.restHint ?? "use a smaller limit or cursor";
-  const head: Record<string, unknown> = {};
-  const body: Record<string, unknown> = {};
-  for (const key of HEAD_KEYS) {
-    if (reply[key] !== undefined) head[key] = reply[key];
-  }
-  for (const [key, value] of Object.entries(reply)) {
-    if (!(key in head) && value !== undefined) body[key] = value;
-  }
-  const notes: Record<string, string> = { ...(head.truncated as Record<string, string> | undefined) };
-  const original: Record<string, number> = {};
-
-  const assemble = (): Record<string, unknown> => {
-    const out: Record<string, unknown> = {};
-    for (const key of HEAD_KEYS) {
-      if (key === "truncated") {
-        if (Object.keys(notes).length) out.truncated = notes;
-      } else if (head[key] !== undefined) {
-        out[key] = head[key];
-      }
-    }
-    return Object.assign(out, body);
-  };
-
+  const { head, body, notes, original, assemble } = replyParts(reply, HEAD_KEYS);
   let out = assemble();
   while (jsonBytes(out) > maxBytes) {
-    const bodyKeys = Object.keys(body);
-    if (bodyKeys.length === 0) break;
-    let key = bodyKeys[0]!;
-    let maxSize = jsonBytes(body[key]);
-    for (let i = 1; i < bodyKeys.length; i++) {
-      const candidate = bodyKeys[i]!;
-      const sz = jsonBytes(body[candidate]);
-      if (sz > maxSize) {
-        maxSize = sz;
-        key = candidate;
-      }
-    }
+    const key = largestField(body);
+    if (key === undefined) break;
     const value = body[key];
 
     if (Array.isArray(value) && value.length > 1) {
@@ -202,7 +142,7 @@ export function boundJsonReply(
 
     if (typeof value === "string" && value.length >= MIN_KEPT_CHARS) {
       original[key] ??= value.length;
-      const trimmed = clipUtf16Safe(value, Math.floor(value.length / 2));
+      const trimmed = `${headOf(value, Math.floor(value.length / 2))}…`;
       body[key] = trimmed;
       notes[key] = `kept ${trimmed.length - 1} of ${original[key]} chars; ${restHint}`;
       out = assemble();

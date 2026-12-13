@@ -3,16 +3,16 @@
  * tight loops, exit-path invariants (budget, DREAM_MAX_CHUNKS, cancel, error, merge-conflict cap,
  * checkpoint resume / mid-chunk resume without double-billing), and thin CMA adapter mapping.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { startAgentWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-dream-unread";
 const VAULT_SECRET = "test-vault-dream-unread-32-bytes!!";
@@ -172,46 +172,20 @@ describe("Dream unread chunks, per-chunk watermarks, and exit-path audit", { tim
     const llmUrl = `http://127.0.0.1:${(llmServer.address() as { port: number }).port}`;
 
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-dream-unread-"));
-    const configPath = join(tempDir, "wrangler.json");
-    writeFileSync(
-      configPath,
-      JSON.stringify({
-        name: "camelrun-dream-unread-test",
-        main: fileURLToPath(new URL("./fixtures/dream-unread-worker.ts", import.meta.url)),
-        compatibility_date: "2026-11-05",
-        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-        vars: {
-          DURABLE_TASK_ENGINE: "cloudflare_workflows",
-          ADMIN_SECRET,
-          VAULT_SECRET,
-          CAMELFS_URL: "",
-          CAMELFS_VM_PREWARM: "off",
-          DEFAULT_MODEL: "azure/gpt-6.2-sol",
-          AZURE_OPENAI_SOL_ENDPOINT: llmUrl,
-          AZURE_OPENAI_SOL_API_KEY: "fixture-azure-key",
-        },
-        r2_buckets: [
-          { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
-          { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
-        ],
-        durable_objects: {
-          bindings: [
-            { name: "TENANT_DO", class_name: "TenantDO" },
-            { name: "AGENT_DO", class_name: "AgentDO" },
-            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-            { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-          ],
-        },
-        migrations: [
-          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-          { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
-        ],
-      }),
-    );
-
-    worker = await startTestWorker({
-      config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" },
+    worker = await startAgentWorker(tempDir, {
+      name: "camelrun-dream-unread-test",
+      main: "./fixtures/dream-unread-worker.ts",
+      vars: {
+        DURABLE_TASK_ENGINE: "cloudflare_workflows",
+        ADMIN_SECRET,
+        VAULT_SECRET,
+        CAMELFS_URL: "",
+        CAMELFS_VM_PREWARM: "off",
+        DEFAULT_MODEL: "azure/gpt-6.2-sol",
+        AZURE_OPENAI_SOL_ENDPOINT: llmUrl,
+        AZURE_OPENAI_SOL_API_KEY: "fixture-azure-key",
+      },
+      ...agentBindings({ lineage: true, buckets: true }),
     });
     workerUrl = (await worker.url).origin;
     await waitForWorkerHealth(workerUrl);
@@ -573,6 +547,17 @@ describe("Dream unread chunks, per-chunk watermarks, and exit-path audit", { tim
 
     const kv = await fixture<Record<string, string>>(`agent/${agentId}/kv`);
     assert.equal(Number(kv.dream_consolidated_through ?? 0), 0, "failed job must not advance watermark");
+
+    const [failed] = await fixture<Array<{ id: string; status: string; usage_json: string }>>(`agent/${agentId}/dream-jobs`);
+    assert.equal(failed!.status, "failed");
+    assert.equal(JSON.parse(failed!.usage_json).outputTokens, 2_000, "both calls count toward usage");
+    const { chunks } = await fixture<{ chunks: Array<{ status: string; response_text: string | null; ref_id: string }> }>(
+      `agent/${agentId}/dream/${failed!.id}/inspect`,
+    );
+    assert.equal(chunks[1]!.status, "pending", "the failed call is never a successful checkpoint");
+    assert.equal(chunks[1]!.response_text, null);
+    const ledger = await fixture<Array<{ refId: string }>>(`tenant/${tenantId}/ledger`);
+    assert.equal(ledger.filter((row) => row.refId === chunks[1]!.ref_id).length, 1);
 
     // Next pass redoes both chunks cleanly.
     const callsBefore = llmRequests.length;

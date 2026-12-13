@@ -3,9 +3,9 @@
 An agent with the `browser` builtin can drive a real browser across many tool calls: open a session, read the page as
 an accessibility snapshot with element refs, click, type, fill forms, navigate, wait, take screenshots it can see, and
 close it. Logins survive between calls, and with a named profile between sessions. This is the v2 runtime (`/v2`);
-the browser runs on Cloudflare Browser Run, or on your own browser over CDP.
+the browser runs on Cloudflare Browser Run, Browser Use Cloud or your own browser over CDP.
 
-The one-shot tools are still there for a single page load: `browser_markdown`, `browser_extract`, `browser_snapshot`
+On Cloudflare and your own CDP browser, the one-shot tools are still there for a single page load: `browser_markdown`, `browser_extract`, `browser_snapshot`
 and `browser_screenshot` with a `url`.
 
 ## A session, step by step
@@ -45,9 +45,9 @@ to snapshot again. Long pages are paged (`offset`); same-origin frames and open 
 
 | Tool | Inputs | Result |
 | --- | --- | --- |
-| `browser_open` | `url?`, `engine?` (`kitesurf` / `chromium`), `name?`, `viewport?` `{width,height}`, `deviceScaleFactor?`, `mobile?`, `userAgent?`, `colorScheme?`, `profile?`, `ephemeral?` (default false), `idleTimeoutSeconds?` (30-1200, default 300) | session id and the page's snapshot |
+| `browser_open` | `url?`, `engine?` (`kitesurf` / `chromium`), `name?`, `viewport?` `{width,height}`, `deviceScaleFactor?`, `mobile?`, `userAgent?`, `colorScheme?`, `profile?`, `proxyCountryCode?` and `profileId?` (Browser Use), `ephemeral?` (default false), `idleTimeoutSeconds?` (30-1200, default 300) | session id and the page's snapshot |
 | `browser_close` | `session?`, `saveProfile?` | closed, profile saved |
-| `browser_sessions` | `deleteProfile?` | open and recent sessions (an open one's `idleClosesInSeconds` and `expiresAt`, its 4-hour maximum lifetime), saved profiles, the limit |
+| `browser_sessions` | `deleteProfile?` | open and recent sessions (an open one's `idleClosesInSeconds` and `expiresAt`, its maximum lifetime of up to 4 hours), saved profiles, the limit |
 | `browser_snapshot` | `session?`, `ref?` (a subtree), `offset?`, `maxChars?` | the accessibility snapshot |
 | `browser_click` | `ref`, `doubleClick?`, `button?`, `modifiers?`, `force?` | result + page changes |
 | `browser_type` | `ref`, `text`, `clear?`, `submit?`, `slowly?` | keyboard input, as a person types |
@@ -70,7 +70,7 @@ to snapshot again. Long pages are paged (`offset`); same-origin frames and open 
 | `browser_live_view` | `mode?` (`tab` / `full` / `devtools`), `expiresInSeconds?`, `instructions?` | a Live View link for a person (Chromium) |
 
 `session` may be left out while exactly one session is open. `browser_snapshot`, `browser_screenshot` and
-`browser_extract` with a `url` (and no `session`) are the one-shot Quick Actions, as before.
+`browser_extract` with a `url` (and no `session`) are the one-shot Quick Actions on Cloudflare and your own CDP browser.
 
 ## The session model
 
@@ -95,21 +95,67 @@ to snapshot again. Long pages are paged (`offset`); same-origin frames and open 
   there on the next turn. They close on `browser_close`, after `idleTimeoutSeconds` unused (default 300, from 30 to
   1200; the agent's `browser.idleTimeoutSeconds` sets its default; the alarm reaps them), 4 hours after they opened
   however busy (`SESSION_LIMITS.maxLifetimeMs`), and when the agent is deleted. `ephemeral: true` opts a session into
-  also closing when the run that opened it ends. `browser_live_view` raises the session's idle timeout to the link's
+  also closing when the run that opened it ends. On Browser Run, `browser_live_view` raises the session's idle timeout to the link's
   lifetime, up to 20 minutes, so it stays open while a person works in it.
 - A session past its 4 hours is closed by the alarm or, at the latest, by the next call on it, which fails with
   `410 browser_session_expired` (as does every later one): it is never reopened behind the agent's back. Open a new one
   (with the same `profile` to keep a login).
 - An agent may have `browser.maxSessions` open at once (default 3, at most 10); one more is `429
   browser_session_limit`, naming the open ones.
-- An account may have 20 Chromium sessions open at once across all its agents (an operator can change it per account:
+- An account may have 20 Browser Run Chromium sessions open at once across all its agents (an operator can change it per account:
   `browserSessionLimit` on `PATCH /v2/admin/ops/account`). One more is `429 browser_session_limit`, naming the
-  account's limit. Kitesurf sessions and your own CDP browser are not counted. The count is kept in the account's
+  account's limit. Kitesurf, Browser Use and your own CDP browser are excluded. The count is kept in the account's
   TenantDO and freed when a session closes, however it closes.
+
+## Browser Use Cloud
+
+Use `browser-use` to run a session on Browser Use's stealth Chromium with a residential proxy and CAPTCHA solving.
+Store your Browser Use key once with `PUT /v2/providers/browser-use` and body `{ "apiKey": "…" }`. A key scope
+uses `PUT /v2/key-scopes/:scope/providers/browser-use` and needs its own key. Keys are sealed and never returned.
+Set the following on the agent or definition. Leave `engine` out.
+
+```json
+{
+  "builtins": ["browser"],
+  "browser": {
+    "provider": "browser-use",
+    "proxyCountryCode": "us",
+    "solveCaptchas": true,
+    "enableRecording": false,
+    "timeoutMinutes": 15
+  }
+}
+```
+
+For example, to inspect a public Zillow listing page where you have permission, use the interactive tools.
+A site can still deny access. If it does, stop and close the browser.
+
+```text
+browser_open       { name: "homes", url: "https://www.zillow.com/seattle-wa/", ephemeral: true }
+browser_snapshot   { session: "homes" }
+browser_extract    { session: "homes", format: "markdown" }
+browser_close      { session: "homes" }
+```
+
+- `proxyCountryCode` is a lowercase two-letter country code (default `"us"`). Pass `null` to disable the proxy.
+  `solveCaptchas` defaults to true and `enableRecording` to false. Recordings can contain sensitive page content.
+- `profileId` selects an existing Browser Use profile, including its storage and browser fingerprint. It requires a
+  tenant key because the platform account is shared. The agent's own `profile` still saves cookies and localStorage
+  independently. `browser_open` can override `proxyCountryCode` and `profileId` for one session.
+- `viewport` sets the screen at creation (width 320–6144, height 320–3456). Resizing stays off. Browser Use fixes
+  the user agent, scale, mobile mode and color scheme. Requests for overrides get a note.
+- The same browser resumes across turns. `browser_live_view { session: "homes" }` returns the provider's live link.
+  Treat it as a credential. Browser Run modes, link lifetime and handoffs do not apply. The idle timeout still applies.
+- `timeoutMinutes` is the provider lifetime (integer 1–240, default 60). The first of this deadline, idle timeout,
+  run end for ephemeral sessions, explicit close, agent deletion or the four-hour limit closes the browser.
+  Disconnecting CDP leaves it running. camelRun sends a stop request and retries an interrupted or failed stop
+  from the agent's alarm until it succeeds or the timeout ends the session.
+- Use `browser_open` for the URL, then session tools without a URL. One-shot calls such as `browser_markdown`
+  return `browser_engine_unsupported`. No other browser provider takes over.
 
 ## Engines
 
-Kitesurf is the default engine; `engine: "chromium"` (or the agent's `browser.engine`) picks Chromium. The engine is
+On Cloudflare Browser Run, Kitesurf is the default engine; `engine: "chromium"` (or the agent's `browser.engine`) picks Chromium. The engine is
 fixed when the session opens and every result reports it. A session never changes engine on its own: anything Kitesurf
 cannot do fails with `browser_engine_unsupported`, naming the action and suggesting `engine: "chromium"`.
 
@@ -180,7 +226,7 @@ next script where the last one stopped.
 
 ## A person in the loop
 
-`browser_live_view` (Chromium) returns a Browser Run Live View link, valid to connect for up to an hour, that lets a
+On Cloudflare, `browser_live_view` (Chromium) returns a Browser Run Live View link, valid to connect for up to an hour, that lets a
 person watch (and in `tab` mode control) the browser, for a CAPTCHA, a 2FA code or a step the agent should not do.
 With `instructions` it also starts a Browser Run handoff, which the person marks Done or Failed in the Live View. The
 agent gives the link to the person with `ask_human` ("open this link, log in, then reply done") and snapshots when
@@ -188,12 +234,12 @@ they answer. The link is a credential: anyone who has it can use the browser unt
 
 ## Security
 
-- On camelRun's browser, navigations and the page's own document, XHR, fetch and EventSource requests to private,
+- On Browser Run and Browser Use, navigations and the page's own document, XHR, fetch and EventSource requests to private,
   loopback, link-local or metadata addresses are refused (`browser_url_blocked`, the same rules as web_fetch), also
   after a redirect. Only http(s), `data:` pages and `about:blank` open. Your own CDP browser follows its own network.
 - Console and network output is redacted: credential values, secret-named headers (`Authorization`, `Cookie`, …),
   credential-looking query values and common token shapes become `***`.
-- `browser_evaluate` is off on Cloudflare Browser Run unless the agent sets `browser.evaluate: true`, and on by default
+- `browser_evaluate` is off on Cloudflare Browser Run and Browser Use unless the agent sets `browser.evaluate: true`, and on by default
   for your own CDP browser (`browser.evaluate: false` turns it off).
 - Caps: snapshots 60,000 characters a page (12,000 by default), extracts 100,000, screenshots 15 MB, uploads and
   downloads 10 MB, profiles 512 KB.
@@ -211,6 +257,11 @@ it opened (the rate is kept on the session), so a price change never reprices a 
 - **Kitesurf**: only while connected. Its browser is torn down after 30 s without a browser call and between turns,
   then rebuilt; each connection is a span from connect to teardown, and the session is billed on their sum, not on the
   wall time it was open.
+- **Browser Use** records wall time at $0 with your key. Browser Use charges you directly, with unused
+  browser time refunded on stop, rounded to minutes with a one-minute minimum. Without a tenant key an unscoped
+  agent can use the deployment's key only when the operator also sets a positive hourly rate. camelRun meters
+  wall time at that rate. The usage event includes `providerSessionId`, `proxyCountryCode` and, when returned
+  on stop, `proxyUsedMb` and `browserCost`. Vendor figures are informational.
 - **Your own CDP browser**: recorded at the wall time it was open, at $0.
 
 A session's `usage.tool_recorded` event (and its settlement note) says how it closed (`closedBy`: `close`, `idle`,
@@ -231,9 +282,8 @@ session can be billed up to that alarm's delay (about 30 seconds) more than its 
 
 A session name can be used again as soon as its session is closed. The closed session stays in `browser_sessions` for
 24 hours under its own id (`<name>~<8 hex>`), with its own bill; the name opens a new session. If the earlier close is
-still finishing, `browser_open` answers `409 browser_session_closing`: try again. The one limit: when the same run
-closes a name and opens it again, both sessions are billed, but their `usage.tool_recorded` events share the envelope
-`id` (`evt_usage_browser_session%3A<name>_0_<runId>`), so a receiver that counts each `id` once sees the first only.
+still finishing, `browser_open` answers `409 browser_session_closing`. Try again after it finishes.
+Each open gets a distinct `usage.tool_recorded` envelope id even when one run reuses a name. Retries keep that id.
 
 ## Deploying into your own Cloudflare account
 
@@ -241,10 +291,12 @@ New settings and what they are for:
 
 | Name | Kind | Required | How to set it |
 | --- | --- | --- | --- |
-| `BROWSER` | binding (Browser Run) | Required for any browser tool, and for Chromium sessions | Already in every camelRun Worker config: `"browser": { "binding": "BROWSER" }`. Chromium sessions use its `acquire`, `connectSession`, `closeSession`, `getSession` and `history` methods; nothing new to configure. |
+| `BROWSER` | binding (Browser Run) | Required for Cloudflare Browser Run | Already in every camelRun Worker config: `"browser": { "binding": "BROWSER" }`. Chromium sessions use its `acquire`, `connectSession`, `closeSession`, `getSession` and `history` methods; nothing new to configure. |
 | `BROWSER_RUN_ACCOUNT_ID` | var (or secret) | Required for Kitesurf sessions; optional otherwise | The Cloudflare account id the Worker deploys to (the config's `account_id`). Add `"BROWSER_RUN_ACCOUNT_ID": "<account id>"` to the Worker config's `vars`, or `npx wrangler secret put BROWSER_RUN_ACCOUNT_ID -c worker/wrangler.production.jsonc`. `check:config` fails when it differs from `account_id`. |
 | `BROWSER_RUN_API_TOKEN` | secret | Required for Kitesurf sessions; optional otherwise | An account API token with only the **Browser Run Write** permission (below). `npx wrangler secret put BROWSER_RUN_API_TOKEN -c worker/wrangler.production.jsonc`. Never in `vars`: `check:config` fails if it is. |
 | `BROWSER_DEFAULT_ENGINE` | var (existing) | Optional | `kitesurf` (default) or `chromium`: the engine a session or one-shot call gets when neither the call nor the agent picks one. Leaving it `kitesurf` without the two Kitesurf settings makes `browser_open` fail with `browser_engine_unsupported` unless the call asks for Chromium. |
+| `BROWSER_USE_API_KEY` | secret | Optional | Platform Browser Use Cloud key. Set as a Worker secret only. Tenant keys take precedence. |
+| `BROWSER_USE_PRICE_PER_HOUR_USD` | var | Required with the platform key | Positive USD per browser-hour. Without both settings, supply your own key. |
 | `BROWSER_RUN_API_BASE` | var | Tests only | Ignored in production (`CAMELFS_BACKEND=cloudflare` or `STRIPE_MODE=live`). Do not set. |
 | `BROWSER_ALLOW_LOOPBACK` | var | Tests only | `1` lets tests use `http://127.0.0.1` pages and credential origins; ignored in production. Do not set. |
 
@@ -272,6 +324,12 @@ What each engine needs:
   `docs/operations/self-host.md`.
 
 ## Errors
+
+For Browser Use, `browser_provider_not_configured` means a missing or rejected key, `browser_provider_billing`
+means credits or the key's spend limit ran out, and `browser_provider_forbidden` means the provider denied the request.
+A missing profile or invalid options give `invalid_request`. Provider concurrency limits give `browser_session_limit`.
+Open a new session if the provider reports the old one stopped (`browser_session_lost`) or it expired
+(`browser_session_expired`).
 
 `browser_session_required`, `browser_session_not_found`, `browser_session_closed`, `browser_session_exists`,
 `browser_session_closing`, `browser_session_limit`, `browser_session_lost` (the next call reconnects), `browser_stale_ref`,

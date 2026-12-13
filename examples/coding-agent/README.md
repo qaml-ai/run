@@ -13,7 +13,7 @@ node coding-agent.mjs            # --keep leaves the agent and repo in place
 node snippet.mjs                 # the 25-line version
 ```
 
-Node 22 or later. `CAMELRUN_MODEL` overrides the model (default `openrouter/openai/gpt-6-luna`); `CAMELRUN_URL`
+Node 22 or later. `CAMELRUN_MODEL` overrides the model (default `azure/gpt-6-luna`, covered by new accounts' $1 starter credit; other models need added balance or BYOK); `CAMELRUN_URL`
 overrides the API (default `https://run.camelai.com`). `DEBUG_EVENTS=1` prints every raw event.
 
 ## What `coding-agent.mjs` does

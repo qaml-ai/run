@@ -55,7 +55,9 @@ export const SESSION_TOOL_SCHEMAS: LlmToolSchema[] = [
       type: "object",
       properties: {
         url: { type: "string", description: "Optional first page (http(s), or a data:text/html page)" },
-        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out on an agent with its own (cdp) browser" },
+        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out for cdp or browser-use" },
+        proxyCountryCode: { type: ["string", "null"], description: "Browser Use only. Lowercase two-letter country code, or null for no proxy." },
+        profileId: { type: "string", description: "Browser Use vendor profile id (requires your own key). Separate from profile." },
         name: { type: "string", description: "Optional session id to use (letters, digits, _ and -); default a generated one" },
         viewport: { type: "object", properties: { width: { type: "number" }, height: { type: "number" } }, description: "Viewport in CSS pixels (default 1280x720); kept on every reconnect" },
         deviceScaleFactor: { type: "number", description: "1 to 3 (default 1)" },
@@ -200,7 +202,7 @@ export const SESSION_TOOL_SCHEMAS: LlmToolSchema[] = [
   {
     name: "browser_live_view",
     description:
-      "A short-lived Browser Run Live View link (Chromium sessions) a person can open to watch or take over this browser, e.g. to solve a CAPTCHA or enter a 2FA code. Pass instructions to start a handoff the person marks Done. Give the link to the person with ask_human, then snapshot after they reply.",
+      "For Browser Use, call with session only to get the live link. Otherwise, a short-lived Browser Run Live View link (Chromium sessions) a person can open to watch or take over this browser, e.g. to solve a CAPTCHA or enter a 2FA code. Pass instructions to start a handoff the person marks Done. Give the link to the person with ask_human, then snapshot after they reply.",
     parameters: {
       type: "object",
       properties: {
@@ -257,7 +259,7 @@ export interface SessionToolResult {
 
 export function formatOutcome(o: ActionOutcome): SessionToolResult {
   const s = o.session;
-  const where = s.provider === "cdp" ? "the account's CDP browser" : `Browser Run ${s.engine}`;
+  const where = s.provider === "browser-use" ? "Browser Use Chromium" : s.provider === "cdp" ? "the account's CDP browser" : `Browser Run ${s.engine}`;
   const head = [
     o.summary,
     `[session ${s.id} · ${where} · engine ${s.engine}${s.tab ? ` · tab ${s.tab.index}/${s.tab.count}` : ""}${s.url ? ` · ${s.url.slice(0, 200)}` : ""}${s.title ? ` · ${JSON.stringify(s.title.slice(0, 100))}` : ""}]`,
@@ -293,6 +295,8 @@ export async function executeSessionTool(manager: BrowserSessionManager, name: S
             ...(bool(args.mobile) !== undefined ? { mobile: bool(args.mobile) } : {}),
             ...(str(args.userAgent) !== undefined ? { userAgent: str(args.userAgent) } : {}),
             ...(args.colorScheme === "light" || args.colorScheme === "dark" ? { colorScheme: args.colorScheme } : {}),
+            ...(args.proxyCountryCode !== undefined ? { proxyCountryCode: args.proxyCountryCode as string | null } : {}),
+            ...(args.profileId !== undefined ? { profileId: args.profileId as string } : {}),
             ...(args.profile !== undefined ? { profile: args.profile as string } : {}),
             ...(bool(args.ephemeral) !== undefined ? { ephemeral: bool(args.ephemeral) } : {}),
             ...(num(args.idleTimeoutSeconds) !== undefined ? { idleTimeoutSeconds: num(args.idleTimeoutSeconds) } : {}),

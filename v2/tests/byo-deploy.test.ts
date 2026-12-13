@@ -508,6 +508,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     mkdirSync(join(fakeRepo, "console/dist"), { recursive: true });
     writeFileSync(join(fakeRepo, "console/dist/index.html"), "<html></html>");
     writeFileSync(join(fakeRepo, "console/dist/SKILL.md"), "# skill");
+    writeFileSync(join(fakeRepo, "console/dist/llms.txt"), "llms");
     writeFileSync(join(fakeRepo, "console/dist/llms-full.txt"), "llms");
 
     const mock = makeMockRunner({
@@ -631,6 +632,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     mkdirSync(join(fakeRepo, "console/dist"), { recursive: true });
     writeFileSync(join(fakeRepo, "console/dist/index.html"), "<html></html>");
     writeFileSync(join(fakeRepo, "console/dist/SKILL.md"), "# skill");
+    writeFileSync(join(fakeRepo, "console/dist/llms.txt"), "llms");
     writeFileSync(join(fakeRepo, "console/dist/llms-full.txt"), "llms");
 
     const mock = makeMockRunner({ d1AuthError: true });
@@ -672,6 +674,7 @@ describe("byo-deploy preflight, full deploy, upgrade idempotency, smoke, and dry
     mkdirSync(join(fakeRepo, "console/dist"), { recursive: true });
     writeFileSync(join(fakeRepo, "console/dist/index.html"), "<html></html>");
     writeFileSync(join(fakeRepo, "console/dist/SKILL.md"), "# skill");
+    writeFileSync(join(fakeRepo, "console/dist/llms.txt"), "llms");
     writeFileSync(join(fakeRepo, "console/dist/llms-full.txt"), "llms");
     const opts: DeployOptions = {
       instance: "acme",

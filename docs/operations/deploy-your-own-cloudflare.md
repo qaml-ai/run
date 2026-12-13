@@ -345,7 +345,7 @@ npx wrangler deploy -c svg-renderer/wrangler.mine.jsonc
 node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/check-worker-config.ts worker/wrangler.mine.jsonc
 docker version >/dev/null && npx wrangler deploy -c worker/wrangler.mine.jsonc --secrets-file ~/camelrun-secrets/worker.json
 npx wrangler deploy -c ops-mcp/wrangler.mine.jsonc
-(cd .. && npm ci && npm run build:console)      # the ingress serves console/dist, with /SKILL.md and /llms-full.txt
+(cd .. && npm ci && npm run build:console)      # the ingress serves console/dist, with /SKILL.md, /llms.txt and /llms-full.txt
 npx wrangler deploy -c ingress/wrangler.mine.jsonc --secrets-file ~/camelrun-secrets/ingress.json
 ```
 
@@ -458,7 +458,7 @@ All in the example configs; you only change resource names.
 | `IMAGES` | Cloudflare Images | API | Images | WebP and GIF to PNG for tool images and SVG. Missing: `image_conversion_unavailable` |
 | `CF_VERSION_METADATA` | Version metadata | API | Optional | `GET /v2/version` reports the Worker version id and its tag. Deploy with `wrangler deploy --tag <commit>` to report the commit. Missing: `/v2/version` reports `null`s |
 | `SVG_RENDERER` | Service `camelrun-v2-svg-renderer` | API | SVG | Missing: `svg_renderer_unavailable` |
-| `ASSETS` | Static assets `console/dist` | ingress | Console | The console app, the ops dashboard and the onboarding documents (`/SKILL.md`, `/llms-full.txt`) |
+| `ASSETS` | Static assets `console/dist` | ingress | Console | The console app, the ops dashboard and the onboarding documents (`/SKILL.md`, `/llms.txt`, `/llms-full.txt`) |
 | `V2` | Service, the API Worker | ingress, ops-mcp | Required | Everything the ingress forwards, and the ops reports and actions the ops-mcp Worker calls |
 | `OPS_MCP` | Service `camelrun-v2-ops-mcp` | ingress | Ops MCP | `/ops/mcp` and `/ops/scan-login/mcp`. The ingress authorizes the request, then calls this Worker with the operator and the credential it forwards to the API Worker. Missing: those routes answer `503` (`ops_mcp_unconfigured`) |
 
@@ -497,7 +497,7 @@ a model with no key fails with `missing_provider_key` (`model_key_missing` for c
 
 | Name | Kind | What it serves |
 | --- | --- | --- |
-| `OPENROUTER_API_KEY` | secret | `openrouter/*` models, and the default decision model, `openrouter/typesafe/jev-1.14` (TypeSafe Jev on OpenRouter) |
+| `OPENROUTER_API_KEY` | secret | `openrouter/*` models, including the decision alternative `openrouter/typesafe/jev-1.14` (TypeSafe Jev on OpenRouter) |
 | `ANTHROPIC_API_KEY` | secret | `anthropic/*`, and Managed Agents `claude-*` models (without it they go through OpenRouter) |
 | `OPENAI_API_KEY` | secret | `openai/*`, and transcription, speech, image generation and moderation |
 | `GEMINI_API_KEY` | secret | `gemini/*` |
@@ -505,7 +505,7 @@ a model with no key fails with `missing_provider_key` (`model_key_missing` for c
 | `AZURE_OPENAI_LUNA_ENDPOINT`, `AZURE_OPENAI_LUNA_API_KEY` | var or secret, secret | `azure/gpt-6-luna` |
 | `ELEVENLABS_API_KEY` | secret | ElevenLabs voice agents and voice search (`missing_provider_key` without it) |
 
-The `cloudflare/*` decision models (`cloudflare/typesafe/jev-1.14.0`, `cloudflare/clef*`) run on the `AI` binding and
+The default decision model `cloudflare/clef-2` and other Workers AI models (`cloudflare/typesafe/jev-1.14.0`, `cloudflare/clef*`) run on the `AI` binding and
 need no key.
 
 ### Voice
@@ -558,6 +558,8 @@ snapshot, extract) for one-shot calls, and Chromium sessions. A tenant can use i
 | --- | --- | --- | --- |
 | `BROWSER_DEFAULT_ENGINE` | var | `kitesurf` | `kitesurf` or `chromium`: the engine of a call or session when neither it nor the agent picks one. Kitesurf is free while in beta; Chromium is billed per browser-hour |
 | `BROWSER_RUN_ACCOUNT_ID` | var | none | Your account id (the config's `account_id`). Interactive Kitesurf sessions (`browser_open` and the rest) run on Browser Run's CDP endpoint, which the binding does not expose. `check:config` fails when it differs from `account_id` |
+| `BROWSER_USE_API_KEY` | secret | none | Optional platform Browser Use Cloud key. Keep it out of vars. Tenant keys take precedence |
+| `BROWSER_USE_PRICE_PER_HOUR_USD` | var | none | Positive USD per browser-hour. Both settings are required for platform Browser Use sessions. Scoped sessions require their own key |
 | `BROWSER_RUN_API_TOKEN` | secret | none | An account API token with only the **Browser Run Write** permission, for those sessions. Never a var |
 | `BROWSER_RUN_API_BASE`, `BROWSER_ALLOW_LOOPBACK` | var | none | Tests only; ignored in production |
 
@@ -668,6 +670,7 @@ key, so the API Worker reads the identity from the provider's proof rather than 
 | --- | --- | --- |
 | `GOOGLE_CLIENT_ID` | var | The same Google client id as on the ingress: the audience a Google ID token proof must name |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | var, secret | The same GitHub OAuth app as on the ingress: a GitHub proof must be a token GitHub issued to this app (`POST /applications/{client_id}/token`), not any token for the same person. GitHub allows two client secrets, so the Worker can get its own |
+| `CONTEXT_OAUTH_CLIENT_ID`, `CONTEXT_OAUTH_CLIENT_SECRET` | var, secret | Optional [Context.dev server app](https://docs.context.dev/oauth-apps/connect) for web_fetch. Register the HTTPS origin of `VOICE_PUBLIC_URL` followed by `/v2/providers/context/oauth/callback`. Enable `data:execute`. Configure the Worker running TenantDO (in a split deployment, repeat the ID on both API and tenant Workers and put the secret on the tenant Worker). API keys work without OAuth. |
 | `CONSOLE_OAUTH_PROOF` | var | `required`: a Google or GitHub console sign-in without the provider's proof (Google's ID token, or the GitHub access token) is refused with `401 provider_proof_required`. Unset: proof is checked when the ingress sends it, and a sign-in without it is logged (`console_oauth_login_unproven`). Set `GOOGLE_CLIENT_ID`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` first, then deploy an ingress that sends proof, then set this |
 
 ### Long-term analytics

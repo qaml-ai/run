@@ -1,3 +1,4 @@
+import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { assertPlatformFunds, isInternalBilling, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
 import { withFundingReport } from "./funding-guard.ts";
 import { randomId } from "./crypto.ts";
@@ -14,7 +15,7 @@ import {
   warmOpenRouterPrice,
 } from "./pi/models.ts";
 import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model-ids.ts";
-import { canonicalDecisionModel, classifyWithJev, decisionModelSpec, type JevResult } from "./decision-classifiers.ts";
+import { canonicalDecisionModel, classifyWithJev, decisionModelSpec, requireWorkersAi, type JevResult } from "./decision-classifiers.ts";
 import { modelErrorFromProvider } from "./pi/provider-errors.ts";
 import { assertMockModelAllowed } from "./lib/runtime-env.ts";
 import { mapWithConcurrency } from "./lib/reliable.ts";
@@ -23,8 +24,8 @@ import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts"
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, estimateTokens, extractApiError, type CostSource, type Env, type ProviderCredentials } from "./types.ts";
 
-/** TypeSafe Jev 1.14 on OpenRouter's System One API: the fixed default (see decision-classifiers.ts). */
-export const DEFAULT_DECISION_MODEL_ID = "openrouter/typesafe/jev-1.14";
+/** Cloudflare Clef 2 on Workers AI is the default (see decision-classifiers.ts). */
+export const DEFAULT_DECISION_MODEL_ID = "cloudflare/clef-2";
 export const MAX_STATE_CHARS = 64_000;
 export const MAX_QUESTIONS = 32;
 export const MAX_BATCH_ITEMS = 100;
@@ -79,7 +80,11 @@ export type DecisionAnswer =
   /** `probabilities` is absent on a Jev answer: System One reports the score and its confidence only. */
   | { type: "score"; score: number; confidence: number; probabilities?: number[] };
 
+const onDecisionSpend = Symbol("onDecisionSpend");
+type DecisionSpend = (model: string, costUsd: number) => void;
+
 export interface DecisionCommonOptions {
+  [onDecisionSpend]?: DecisionSpend;
   model?: string;
   /**
    * Opt-in: models to try, in order, when `model` (or the default) fails on its host (model_error,
@@ -230,8 +235,8 @@ function normalizeScoreMap(
 }
 
 /**
- * The model a decision runs on: exactly the one named, else DEFAULT_DECISION_MODEL_ID (TypeSafe Jev 1.14), whatever
- * keys this runtime has (no OpenRouter key is a clear missing_provider_key error, never another model). A Jev short id
+ * The model a decision runs on: exactly the one named, else DEFAULT_DECISION_MODEL_ID (Cloudflare Clef 2).
+ * A missing Workers AI binding fails with decision_model_unavailable. A Jev short id
  * (`typesafe/jev-1.14`) is its canonical `openrouter/typesafe/jev-1.14`. The one exception is a test runtime whose
  * DEFAULT_MODEL is a `mock/*` model (mock models are refused in production): decisions use it there too.
  */
@@ -249,7 +254,7 @@ export function resolveDecisionModel(env: Env, rawModel?: unknown): string {
   return DEFAULT_DECISION_MODEL_ID;
 }
 
-/** One Jev classification with the tenant's (or scope's) OpenRouter key, else the platform's. */
+/** One System One classification via Workers AI or an OpenRouter key. */
 async function runJev(
   env: Env,
   model: string,
@@ -289,7 +294,7 @@ async function runJev(
 }
 
 /** A host failure is a 502 model_error with the provider's message; our own errors (unavailable, mismatch) stay. */
-async function mapDecisionHostError<T>(signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> {
+export async function mapDecisionHostError<T>(signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> {
   try {
     return await call();
   } catch (err) {
@@ -305,7 +310,7 @@ function optionalString(value: unknown, field: string): string | undefined {
   return value.trim() || undefined;
 }
 
-function validateCommonOptions(req: DecisionCommonOptions): {
+export function validateCommonOptions(req: DecisionCommonOptions): {
   keyScope: string | null;
   actor: string | undefined;
   maxUsd: number | undefined;
@@ -709,15 +714,20 @@ interface DecisionItemUsage {
   costSource?: CostSource;
 }
 
-interface DecisionContext {
+interface SettlementContext {
+  onSpend?: DecisionSpend;
   env: Env;
   tenantId: string;
   model: string;
-  keyScope: string | null;
   actor?: string;
   isByok: boolean;
-  prefetchedCredentials?: Record<string, ProviderCredentials | null>;
   decisionId: string;
+  surface?: "extraction";
+}
+
+interface DecisionContext extends SettlementContext {
+  keyScope: string | null;
+  prefetchedCredentials?: Record<string, ProviderCredentials | null>;
 }
 
 /** Runs mock, Jev, or streaming LLM evaluation with shared metering and pending-cost handling. */
@@ -834,6 +844,20 @@ async function evaluateStructuredItem(params: {
   });
 }
 
+export async function platformBudgetUsd(
+  env: Env, tenantId: string, model: string, surface: "decision" | "extraction",
+  maxUsd?: number, billing?: PlatformBilling | null,
+): Promise<number | undefined> {
+  const profile = billing ?? await getTenantStub(env, tenantId).getProfile();
+  const available = await withFundingReport(env, { tenantId, model, billing: "platform", surface },
+    () => assertPlatformFunds(profile, model, Boolean(platformCreditReserve(env, tenantId))));
+  return Number.isFinite(available) ? Math.min(maxUsd ?? available, available) : maxUsd;
+}
+
+export function checkEstimatedCost(estimated: number, budgetUsd: number, message: string): void {
+  if (estimated > budgetUsd) throw new ApiError(402, "spend_limit", message);
+}
+
 async function resolveProviderContext(
   env: Env,
   tenantId: string,
@@ -856,13 +880,7 @@ async function resolveProviderContext(
     ? { isByok: false, prefetchedProvider: undefined }
     : await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
   if (resolved.isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, billing?.balanceUsd);
-  let budgetUsd = maxUsd;
-  if (!resolved.isByok) {
-    const profile = billing ?? await getTenantStub(env, tenantId).getProfile();
-    const available = await withFundingReport(env, { tenantId, model, billing: "platform", surface: "decision" },
-      () => assertPlatformFunds(profile, model, Boolean(platformCreditReserve(env, tenantId))));
-    if (Number.isFinite(available)) budgetUsd = Math.min(maxUsd ?? available, available);
-  }
+  const budgetUsd = resolved.isByok ? maxUsd : await platformBudgetUsd(env, tenantId, model, "decision", maxUsd, billing);
   assertPlatformModelPriced(model, resolved.isByok, env);
   await assertModelCostResolved(env, tenantId, model, resolved.isByok);
   return {
@@ -875,7 +893,7 @@ async function resolveProviderContext(
 }
 
 /** A decision call's id: its settlement is `dec:<id>`, and its model calls' analytics carry it as the run id. */
-function decisionId(): string {
+export function decisionId(): string {
   return randomId("d", 8);
 }
 
@@ -890,8 +908,8 @@ async function settleDecisionUsage(params: {
   costSource?: CostSource;
   actor?: string;
   isByok: boolean;
-  /** The decision's id (`decisionId()`), also its model calls' correlation id in analytics. */
-  decisionId: string;
+  refId: string;
+  source: string;
   /** Metered provider responses the charge covers (a batch's items); one when omitted. */
   responseCount?: number;
 }): Promise<void> {
@@ -903,7 +921,7 @@ async function settleDecisionUsage(params: {
   // A BYOK decision paid its provider directly and used no VM time: the platform-paid amount is $0
   // (the catalog cost stays in the response for the caller's information), and usage is recorded as own-key.
   await settleUsageNow(env, tenantId, {
-    refId: `dec:${params.decisionId}`,
+    refId: params.refId,
     ...(params.responseCount !== undefined ? { responseCount: params.responseCount } : {}),
     model,
     inputTokens,
@@ -912,10 +930,10 @@ async function settleDecisionUsage(params: {
     vmMs: 0,
     costUsd: isByok ? 0 : costUsd,
     ...(costSource ? { costSource } : {}),
-    note: "POST /v2/decisions",
+    note: params.source,
     ...(actor ? { actor } : {}),
     ...(isByok ? { byok: true } : {}),
-  }, "POST /v2/decisions");
+  }, params.source);
 }
 
 async function prepareDecisionContext(
@@ -933,16 +951,14 @@ async function prepareDecisionContext(
     const concrete = concreteModelId(model, env);
     await warmOpenRouterPrice(concrete);
     const est = estimateTokensFn();
-    if (estimatePiCostUsd(concrete, est.inputTokens, est.outputTokens) > budgetUsd) {
-      throw new ApiError(402, "spend_limit", budgetMessage);
-    }
+    checkEstimatedCost(estimatePiCostUsd(concrete, est.inputTokens, est.outputTokens), budgetUsd, budgetMessage);
   }
-  return { env, tenantId, model, keyScope, actor, isByok, prefetchedCredentials, decisionId: decisionId() };
+  return { env, tenantId, model, keyScope, actor, isByok, prefetchedCredentials, decisionId: decisionId(), onSpend: req[onDecisionSpend] };
 }
 
 /** Runs a decision body and settles any recorded usage once in `finally` (rethrowing settlement errors on success, logging `settlement_dropped` on failure). */
-async function withDecisionSettlement<T>(
-  ctx: DecisionContext,
+export async function withDecisionSettlement<T>(
+  ctx: SettlementContext,
   fn: (recordUsage: (usage: DecisionItemUsage, responseCount?: number) => void) => Promise<T>,
 ): Promise<T> {
   let hasUsage = false;
@@ -968,6 +984,8 @@ async function withDecisionSettlement<T>(
   } finally {
     const settledCostUsd = responses !== undefined ? Number(costUsd.toFixed(8)) : costUsd;
     if (hasUsage && (settledCostUsd > 0 || inputTokens > 0 || outputTokens > 0)) {
+      const source = ctx.surface === "extraction" ? "codemode camelrun.extract" : "POST /v2/decisions";
+      const refId = `${ctx.surface === "extraction" ? "ext" : "dec"}:${ctx.decisionId}`;
       const settle = settleDecisionUsage({
         env: ctx.env,
         tenantId: ctx.tenantId,
@@ -979,24 +997,27 @@ async function withDecisionSettlement<T>(
         ...(costSource ? { costSource } : {}),
         actor: ctx.actor,
         isByok: ctx.isByok,
-        decisionId: ctx.decisionId,
+        refId,
+        source,
         ...(responses !== undefined ? { responseCount: responses } : {}),
       });
+      // MONEY: decisions settle separately. Include even a metered invalid answer in the enclosing budget.
       if (succeeded) {
         await settle;
       } else {
         await settle.catch((error: unknown) => {
           logSettlementFailure({
             event: "settlement_dropped",
-            source: "POST /v2/decisions",
+            source,
             tenantId: ctx.tenantId,
-            refId: `dec:${ctx.decisionId}`,
+            refId,
             costUsd: ctx.isByok ? 0 : settledCostUsd,
             error,
             analytics: ctx.env.ANALYTICS,
           });
         });
       }
+      ctx.onSpend?.(ctx.model, settledCostUsd);
     }
   }
 }
@@ -1140,6 +1161,9 @@ async function runStructuredBatchDecision(
     },
     "Estimated decision batch cost exceeds available budget",
   );
+  // A missing binding affects the whole batch. Let the request's fallback loop choose another host.
+  const spec = decisionModelSpec(ctx.model);
+  if (spec?.host === "cloudflare") requireWorkersAi(env, spec.wireId);
 
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
@@ -1183,6 +1207,23 @@ async function runStructuredBatchDecision(
   };
 }
 
+/** The script supplies the decision payload. Only its host supplies the account, actor and key scope. */
+export function runCodemodeDecision(
+  env: Env, tenantId: string, input: unknown, keyScope: string | null | undefined, actor: string | null | undefined,
+  signal: AbortSignal | undefined, onSpend: DecisionSpend,
+): Promise<DecisionEndpointResponse> {
+  if (!isPlainObject(input)) throw new ApiError(400, "invalid_request", "Expected a decision request object");
+  const req = {
+    ...input, keyScope: keyScope ?? undefined, actor: actor ?? undefined, subject: undefined, [onDecisionSpend]: onSpend,
+  };
+  for (const model of [input.model, ...parseFallbackModels(input)]) {
+    if (model !== undefined && (typeof model !== "string" || !canonicalDecisionModel(model))) {
+      throw new ApiError(400, "invalid_request", "Use a Clef or Jev decision model");
+    }
+  }
+  return runDecisionClassifier(env, tenantId, req as DecisionEndpointRequest, withDeadline(EGRESS_DEADLINES.decisionsMs, signal));
+}
+
 export async function runDecisionClassifier(
   env: Env,
   tenantId: string,
@@ -1196,12 +1237,12 @@ export async function runDecisionClassifier(
   // The caller's model and every fallback it listed are checked up front: a retired one is refused with
   // model_retired before any call, rather than tried, failed and skipped over to the next.
   for (const m of [req.model, ...fallbacks]) {
-    if (typeof m === "string" && !requestsDefaultModel(m)) assertModelNotRetired(resolveDecisionModel(env, m), env);
+    if (typeof m === "string" && (!m.trim() || !requestsDefaultModel(m))) assertModelNotRetired(resolveDecisionModel(env, m), env);
   }
   const failed: NonNullable<DecisionServedBy["fallbackFrom"]> = [];
   for (let attempt = 0; ; attempt++) {
     const raw = attempt === 0 ? req.model : fallbacks[attempt - 1];
-    const wantsDefault = raw === undefined || (typeof raw === "string" && requestsDefaultModel(raw));
+    const wantsDefault = raw === undefined || (typeof raw === "string" && raw.trim() !== "" && requestsDefaultModel(raw));
     const profile = wantsDefault ? await getTenantStub(env, tenantId).getProfile() : undefined;
     const starterOnly = profile && profile.balanceUsd <= 0 && profile.starterCreditUsd > 0 && !isInternalBilling(profile, !!platformCreditReserve(env, tenantId));
     let model = resolveDecisionModel(env, raw);

@@ -231,7 +231,7 @@ export function BalanceAlert({ billing, hide, hideEmpty, canAddCredit = true }: 
             Add credit
           </Link>
         )}
-        <Link to="settings/models" className={cn(buttonVariants({ size: "sm", variant: "outline" }))}>
+        <Link to="models" className={cn(buttonVariants({ size: "sm", variant: "outline" }))}>
           {infra > 0 ? "Add a model key" : "Use your own model key"}
         </Link>
       </AlertAction>

@@ -3,6 +3,7 @@
  * issuer, no tenant issuers, and `503 wag_unavailable` (never metadata without keys) while the signing key is missing.
  * Its own file: one Worker per test process.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
@@ -39,8 +40,7 @@ describe("wag issuer in deployment mode", () => {
       compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: { ADMIN_SECRET, VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!", CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default", WAG_ISSUER_BASE_URL: `${url}/v2`, WAG_ISSUER_MODE: "deployment" },
-      durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }, { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" }] },
-      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }, { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] }],
+      ...agentBindings(),
     }));
     const second = await unstable_startWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none" } });
     try {

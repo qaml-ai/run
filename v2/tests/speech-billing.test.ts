@@ -1,3 +1,4 @@
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -97,17 +98,7 @@ export default {
       MEDIA_OPENAI_BASE_URL: `${mockOrigin}/v1`,
     },
     r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "speech-test-bucket" }],
-    durable_objects: {
-      bindings: [
-        { name: "TENANT_DO", class_name: "TenantDO" },
-        { name: "AGENT_DO", class_name: "AgentDO" },
-        { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-      ],
-    },
-    migrations: [
-      { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-      { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
-    ],
+    ...agentBindings(),
   }));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 

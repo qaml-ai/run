@@ -30,17 +30,17 @@ export const WATCH_NAV: NavItem[] = [
 
 /** The second group: the building blocks you attach to agents. */
 export const BUILD_NAV: NavItem[] = [
+  { to: "api-keys", label: "API keys", icon: KeyRound },
+  { to: "models", label: "Models", icon: Cpu },
   { to: "definitions", label: "Definitions", icon: FileCode },
   { to: "repos", label: "Repositories", icon: FolderGit2 },
   { to: "integrations/channels", label: "Integrations", icon: Plug },
 ];
 
 /** Opens the Settings area, whose sidebar is SETTINGS_NAV. */
-export const SETTINGS_ITEM: NavItem = { to: "settings/api-keys", label: "Settings", icon: Settings };
+export const SETTINGS_ITEM: NavItem = { to: "settings/billing", label: "Settings", icon: Settings };
 
 export const SETTINGS_NAV: NavItem[] = [
-  { to: "settings/api-keys", label: "API keys", icon: KeyRound },
-  { to: "settings/models", label: "Models", icon: Cpu },
   { to: "settings/billing", label: "Billing", icon: CreditCard },
   { to: "settings/team", label: "Team", icon: Users },
   { to: "settings/account", label: "Account", icon: UserRound },
@@ -78,7 +78,7 @@ export interface Route {
   title: string;
 }
 
-const SETTINGS_PAGES = { account: "Account", "api-keys": "API keys", models: "Models", billing: "Billing", team: "Team" } as const;
+const SETTINGS_PAGES = { account: "Account", billing: "Billing", team: "Team" } as const;
 const NOT_FOUND: Route = { page: "not-found", area: "console", title: "Page not found" };
 
 /**
@@ -116,6 +116,10 @@ export function routeFor(path: string): Route {
       return NOT_FOUND;
     case "usage":
       return one("usage", "usage", "Usage");
+    case "api-keys":
+      return one("api-keys", "api-keys", "API keys");
+    case "models":
+      return one("models", "models", "Models");
     case "definitions":
       return one("definitions", "definitions", "Definitions");
     case "repos":
@@ -142,8 +146,7 @@ export function routeFor(path: string): Route {
 
 /** Old and shorthand sections, and where they live now. Deeper segments are dropped. */
 const MOVED: Record<string, string> = {
-  tokens: "settings/api-keys",
-  models: "settings/models",
+  tokens: "api-keys",
   billing: "settings/billing",
   account: "settings/account",
   team: "settings/team",
@@ -157,26 +160,49 @@ const MOVED: Record<string, string> = {
   signup: "",
 };
 
+function movedSettingsPage(value: string | null) {
+  if (value === "models") return "models";
+  if (value === "api-keys" || value === "keys" || value === "tokens") return "api-keys";
+}
+
 /**
  * Where an old or shorthand URL now lives, or undefined when it is current.
  * `path` is relative to /console/, `search` includes its `?`. The query always travels along
  * (Stripe's checkout returns to /console/billing?checkout=…).
  */
-export function redirectFor(path: string, search: string): string | undefined {
+export function redirectFor(path: string, search: string, hash = ""): string | undefined {
   const [section, id] = path.split("/");
-  const query = new URLSearchParams(search);
-  if (path === "agents" && query.get("show") === "needs-you") {
-    query.set("show", "waiting");
-    return withQuery(path, query);
+  // Needs you became Waiting: old links open the Waiting filter.
+  if (path === "agents") {
+    const query = new URLSearchParams(search);
+    if (query.get("show") === "needs-you") {
+      query.set("show", "waiting");
+      return withQuery(path, query) + hash;
+    }
   }
-  if (section === "settings" && !id) return withQuery(SETTINGS_ITEM.to, query);
-  if (section === "integrations" && !id) return withQuery("integrations/channels", query);
-  if (section === "volumes") return withQuery(id ? `repos/${id}` : "repos", query);
-  if (Object.hasOwn(MOVED, section)) return withQuery(MOVED[section], query);
+  if (section === "settings") {
+    if (id) {
+      const page = movedSettingsPage(id);
+      return page && path === `settings/${id}` ? page + search + hash : undefined;
+    }
+    const query = new URLSearchParams(search);
+    for (const key of ["tab", "section"]) {
+      const page = movedSettingsPage(query.get(key));
+      if (page) {
+        query.delete(key);
+        return withQuery(page, query) + hash;
+      }
+    }
+    const page = movedSettingsPage(hash.slice(1));
+    return page ? page + search : SETTINGS_ITEM.to + search + hash;
+  }
+  if (section === "integrations" && !id) return "integrations/channels" + search + hash;
+  if (section === "volumes") return (id ? `repos/${id}` : "repos") + search + hash;
+  if (Object.hasOwn(MOVED, section)) return MOVED[section] + search + hash;
   return undefined;
 }
 
-/** The browser tab's title: the page's place, then camelRun ("API keys · Settings · camelRun"). */
+/** The browser tab's title: the page's place, then camelRun ("API keys · camelRun"). */
 export function documentTitle(path: string, home = false, name?: string) {
   const route = routeFor(path);
   // A named page's tab leads, so its browser tabs tell apart: "Runs · support-triage · Agents · camelRun".

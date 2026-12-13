@@ -39,7 +39,7 @@ import {
   WebSearchError,
   type DirectSearchProviderId,
   type SearchEnv,
-} from "../worker/src/pi/web-search.ts";
+} from "../worker/src/pi/web/search.ts";
 import type { BrowserShimSessionDO, ShimSessionInfo } from "./browser-sessions.ts";
 
 export interface ShimEnv extends SearchEnv {

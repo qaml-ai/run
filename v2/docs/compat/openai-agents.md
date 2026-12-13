@@ -47,7 +47,7 @@ with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/
 | `reasoning.effort` | `thinkingLevel` (none→off; max passes through) |
 | `text.format: json_schema` | The run's `outputSchema` |
 | `spend_control.limit` (USD) | Each turn gets `spendLimitUsd` = limit − consumed. At the limit the session is `budget_reached` |
-| Model name | `gpt-5.5` → `openai/gpt-5.5`. A name with a `/` (`azure/…`, `openrouter/…`) passes through. A model with no known price fails its turn with `model_price_unknown` |
+| Model name | `gpt-5.5` → `openai/gpt-5.5`. A name with a `/` (`azure/…`, `openrouter/…`) passes through; on a starter-credit account, pass `model: "azure/gpt-6-luna"` (the model covered by the $1 starter credit) or `"camelrun/default"`. A model with no known price fails its turn with `model_price_unknown` |
 | Artifact | An immutable snapshot of a file under `/workspace/outputs` that a turn changed, at the commit the turn ended at (see Artifacts) |
 | Automation | A facade timer in the tenant's TenantDO (`compat_timers`). Each occurrence runs once as a durable task (`auto-<tenant>-<automation>-<dueAt>`, Cloudflare Workflows or the self-host `durable_object` engine): `new_session` creates a session through `POST /agents/sessions`, `existing_session` starts a turn on the session within its spend limit (see Automations) |
 | Automation invocation | A facade document of its own (`oai.automation_invocation`, parent the automation); the last 50 are kept |

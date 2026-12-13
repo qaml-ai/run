@@ -224,10 +224,6 @@ export async function failAbuseStorageWrite(t: Tenant, token:string): Promise<vo
   abuseControls(t).failStorageWrite(token);
 }
 
-export async function recordAbuseStorageSize(t: Tenant, key:string, bytes:number): Promise<void> {
-  abuseControls(t).recordStorageSize(key,bytes);
-}
-
 export async function resetAbuseUsage(t: Tenant, reason?:string, operator?:string): Promise<AbuseStatus> {
   return (await ensureAbuseIdentity(t)).resetUsage(reason,operator);
 }
@@ -246,10 +242,6 @@ export async function admitAbuseVm(t: Tenant, id: string, lineage: string): Prom
 }
 
 export async function finishAbuseVm(t: Tenant, id: string, account = true): Promise<void> { abuseControls(t).finishVm(id,account); }
-
-export async function sampleAbuseVm(t: Tenant, id:string, egressBytes?:number): Promise<AbuseStatus> {
-  return (await ensureAbuseIdentity(t)).sampleVm(id,egressBytes);
-}
 
 /**
  * Operator suspension: blocks every credential, run and VM start at once, whatever
@@ -396,11 +388,6 @@ export async function abuseWorkflowFinished(t: Tenant, instanceId:string, outcom
   // Earliest wins: the alarm delivers what could not be sent now, and rechecks failed VMs a minute out.
   await deliverAbuseAlerts(t);
   await scheduleJob(t, TENANT_ABUSE_JOB,Date.now()+(failed.length?60_000:1_000));
-}
-
-/** The abuse Workflows still running, newest first. */
-export async function listOpenAbuseWorkflows(t: Tenant, kind?:"stop"|"unsuspend"): Promise<string[]> {
-  return ensureAbuseWorkflowTable(t).exec<{instance_id:string}>("SELECT instance_id FROM abuse_workflows WHERE finished_at IS NULL AND (?1 IS NULL OR kind=?1) ORDER BY started_at DESC",kind??null).toArray().map(r=>r.instance_id);
 }
 
 /** One abuse Workflow's record (ops status tool and console), or null. */

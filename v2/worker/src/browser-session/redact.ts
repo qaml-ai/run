@@ -4,7 +4,7 @@
  */
 import { redactUrl } from "../lib/redact.ts";
 
-const SECRET_HEADER_RE = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-csrf-token|x-xsrf-token)$|token|secret|session|password|apikey|api_key/i;
+const SECRET_HEADER_RE = /^(authorization|proxy-authorization|cookie|set-cookie|x-browser-use-api-key|x-api-key|api-key|x-auth-token|x-csrf-token|x-xsrf-token)$|token|secret|session|password|apikey|api_key/i;
 
 const TOKEN_PATTERNS: RegExp[] = [
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, // JWT
@@ -25,9 +25,14 @@ export class Redactor {
     this.secrets = [...new Set(secrets.filter((s) => s.length >= 4))].sort((a, b) => b.length - a.length);
   }
 
-  text(input: string): string {
+  knownSecrets(input: string): string {
     let out = input;
     for (const s of this.secrets) if (out.includes(s)) out = out.split(s).join(REDACTED);
+    return out;
+  }
+
+  text(input: string): string {
+    let out = this.knownSecrets(input);
     for (const re of TOKEN_PATTERNS) out = out.replace(re, (m) => (/^(Bearer|Basic)\s/i.test(m) ? `${m.split(/\s+/)[0]} ${REDACTED}` : REDACTED));
     return out;
   }

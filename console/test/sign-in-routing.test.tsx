@@ -56,6 +56,22 @@ describe("console sign-in routing", () => {
   });
 
   it.each([
+    ["/console/api-keys", "/console/api-keys"],
+    ["/console/settings#models", "/console/models"],
+  ])("keeps %s through provider sign-in", async (url, destination) => {
+    history.replaceState(null, "", url);
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+      if (path === "/console/v2/me") return json({}, 401);
+      if (path === "/console/auth/methods") return json({ github: true });
+      throw new Error(`Unexpected request: ${path}`);
+    }));
+    render(<App />);
+
+    expect((await screen.findByRole("link", { name: "Continue with GitHub" })).getAttribute("href"))
+      .toBe(`/console/auth/github?next=${encodeURIComponent(destination)}`);
+  });
+
+  it.each([
     { name: "legacy", identity: {} },
     { name: "password", identity: { signIn: "password" } },
     { name: "Google", identity: { signIn: "google", email: "operator@camelai.com" } },
@@ -286,12 +302,31 @@ describe("console shell routing", () => {
     cleanup();
     renderAt("/console/tokens");
     expect(await screen.findByRole("heading", { name: "API keys", level: 1 })).toBeTruthy();
-    expect(location.pathname).toBe("/console/settings/api-keys");
+    expect(location.pathname).toBe("/console/api-keys");
 
     cleanup();
     renderAt("/console/channels");
     expect(await screen.findByText("CHANNELS_PAGE")).toBeTruthy();
     expect(location.pathname).toBe("/console/integrations/channels");
+  });
+
+  it("opens old Models links in the main nav and switches to API keys from the mobile sheet", async () => {
+    mockSession({ setup: "done" });
+    const user = userEvent.setup();
+    renderAt("/console/settings/models?from=guide#providers");
+
+    expect(await screen.findByText("MODELS_PAGE")).toBeTruthy();
+    expect(location.pathname + location.search + location.hash).toBe("/console/models?from=guide#providers");
+    const main = within(screen.getByRole("navigation", { name: "Main" }));
+    expect(main.getByRole("link", { name: "Models", current: "page" }).getAttribute("href")).toBe("/console/models");
+
+    await user.click(screen.getByRole("button", { name: "Open navigation" }));
+    const sheet = within(await screen.findByRole("dialog", { name: "Navigation" }));
+    expect(sheet.getByRole("link", { name: "Models", current: "page" })).toBeTruthy();
+    await user.click(sheet.getByRole("link", { name: "API keys" }));
+    expect(await screen.findByRole("heading", { name: "API keys", level: 1 })).toBeTruthy();
+    expect(location.pathname).toBe("/console/api-keys");
+    expect(main.getByRole("link", { name: "API keys", current: "page" })).toBeTruthy();
   });
 
   it("labels keys made by the signed-in account using the account ID from /me", async () => {
@@ -302,7 +337,7 @@ describe("console shell routing", () => {
       accountId: "acct_maya",
       keys: [own, other],
     });
-    renderAt("/console/settings/api-keys");
+    renderAt("/console/api-keys");
 
     const ownRow = within(await screen.findByRole("row", { name: /Build server/ }));
     const otherRow = within(screen.getByRole("row", { name: /Integration/ }));
@@ -316,7 +351,7 @@ describe("console shell routing", () => {
     const own = { ...samKey, createdBy: { accountId: "acct_maya", name: null } };
     const other = { ...own, id: "key_other", name: "Integration", createdBy: { accountId: "acct_other", name: null } };
     mockSession({ setup: "done", accountId: "acct_maya", keys: [own, other] });
-    renderAt("/console/settings/api-keys");
+    renderAt("/console/api-keys");
 
     const ownRow = within(await screen.findByRole("row", { name: /Build server/ }));
     const otherRow = within(screen.getByRole("row", { name: /Integration/ }));
@@ -357,7 +392,7 @@ describe("console shell routing", () => {
     const alert = within(await screen.findByRole("alert"));
     expect(alert.getByText("You're out of credit")).toBeTruthy();
     expect(alert.getByText("Agents on included models can't run until you add more.")).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Use your own model key" }).getAttribute("href")).toBe("/console/settings/models");
+    expect(screen.getByRole("link", { name: "Use your own model key" }).getAttribute("href")).toBe("/console/models");
     expect(screen.getAllByRole("link", { name: "Add credit" }).map(link => link.getAttribute("href")))
       .toContain("/console/settings/billing?add=credit");
 

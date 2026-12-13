@@ -333,7 +333,7 @@ class AsyncDecisions:
         model: Optional[str] = None,
         fallback_models: Optional[Sequence[str]] = None,
     ) -> DecisionResult:
-        """``POST /v2/decisions``: pick one of ``choices`` for ``input``."""
+        """``POST /v2/decisions``: pick one of ``choices`` for ``input`` (default model ``cloudflare/clef-2``)."""
         body = b.decide_body(input, choices, instructions, model, fallback_models)
         return cast(DecisionResult, await self._client._request("POST", "/v2/decisions", json=body))
 

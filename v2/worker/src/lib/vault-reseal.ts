@@ -38,7 +38,7 @@ function failure(r: StepReport, site: string, error: unknown, sealed?: string) {
     r.unopenable++;
     // Verify can discount the same known field in the format scan when an operator accepts a baseline.
     if (sealed && site !== "pi_tasks.record") {
-      const location = site === "kv:console_session_key.sealed" ? "kv:console_session_key" : site;
+      const location = site.startsWith("kv:") ? site.replace(/\.sealed$/, "") : site;
       scanText(r.unopenableFormats, location, sealed, true);
     }
   }
@@ -59,7 +59,7 @@ function scanText(found: Formats, site: string, text: string, wholeField = false
 function scanKv(r: StepReport, key: string, value: unknown) {
   // Only public, static prefixes enter the report. A legacy or customer-selected key can contain an identifier.
   const prefix = key.split(":")[0]!;
-  const site = "kv:" + (["console_session_key", "account_sessions_not_before", "instance", "step", "oauth", "charge"].includes(prefix) ? prefix : "other");
+  const site = "kv:" + (["console_session_key", "context_oauth", "account_sessions_not_before", "instance", "step", "oauth", "charge"].includes(prefix) ? prefix : "other");
   const pending = [value, key];
   const seen = new Set<object>();
   while (pending.length) {
@@ -225,13 +225,13 @@ export async function vaultResealStep(storage: DurableObjectStorage, env: VaultE
       if (site.name !== p.site) advance(site.name);
       if (await known(site.table, site.col)) advance(site.name + "\u0000");
     } else if (p.phase === "console") {
-      if (ns === "TenantDO") {
-        const name = "console_session_key";
+      if (ns === "TenantDO") for (const name of ["console_session_key", "context_oauth",
+        ...Array.from(storage.kv.list({ prefix: "context_revoke:" }), ([key]) => key)]) {
         const old = storage.kv.get<{ sealed: string }>(name)?.sealed;
         if (old) {
           let result: ResealResult | undefined;
           try { result = await resealSecret(old, keys); }
-          catch (err) { failure(r, "kv:console_session_key.sealed", err, input.scan ? old : undefined); }
+          catch (err) { failure(r, `kv:${name.startsWith("context_revoke:") ? "other" : name}.sealed`, err, input.scan ? old : undefined); }
           if (result) {
             count(r.values, result.keyId);
             if (result.changed) {

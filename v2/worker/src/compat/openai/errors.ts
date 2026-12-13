@@ -22,16 +22,25 @@ export class OpenAICompatError extends Error {
   readonly type: OpenAIErrorType;
   readonly code: string | null;
   readonly param: string | null;
+  readonly extra?: Record<string, string>;
   /** OpenAI answers this error with `code: null`: send it so, not defaulted to the type (`openAIError`). */
   nullCode = false;
 
-  constructor(status: number, type: OpenAIErrorType, message: string, code: string | null = null, param: string | null = null) {
+  constructor(
+    status: number,
+    type: OpenAIErrorType,
+    message: string,
+    code: string | null = null,
+    param: string | null = null,
+    extra?: Record<string, string>,
+  ) {
     super(message);
     this.name = "OpenAICompatError";
     this.status = status;
     this.type = type;
     this.code = code;
     this.param = param;
+    if (extra) this.extra = extra;
   }
 }
 
@@ -68,18 +77,19 @@ export function unsupported(what: string, param: string | null = null): OpenAICo
   return new OpenAICompatError(400, "invalid_request_error", `${what}${UNSUPPORTED_SUFFIX}`, UNSUPPORTED_CODE, param);
 }
 
-function errorBody(type: OpenAIErrorType, message: string, code: string | null, param: string | null) {
-  return { error: { message, type, code, param } };
+function errorBody(type: OpenAIErrorType, message: string, code: string | null, param: string | null, extra?: Record<string, string>) {
+  return { error: { message, type, code, param, ...extra } };
 }
 
 export function errorResponse(err: unknown): Response {
   if (err instanceof OpenAICompatError) {
-    return Response.json(errorBody(err.type, err.message, err.nullCode ? null : (err.code ?? err.type), err.param), { status: err.status });
+    return Response.json(errorBody(err.type, err.message, err.nullCode ? null : (err.code ?? err.type), err.param, err.extra), { status: err.status });
   }
   // camelRun's own ApiError (status + code), also when it comes back from a TenantDO/AgentDO RPC.
   const api = extractApiError(err);
   if (api && api.status >= 400 && api.status < 600) {
-    return Response.json(errorBody(typeForStatus(api.status), api.message, api.code, null), { status: api.status });
+    const extra = api.starterCreditModel ? { starter_credit_model: api.starterCreditModel } : undefined;
+    return Response.json(errorBody(typeForStatus(api.status), api.message, api.code, null, extra), { status: api.status });
   }
   console.error({ message: "openai compat: unhandled error", error: err instanceof Error ? err.message : String(err) });
   return Response.json(errorBody("server_error", "The server had an error while processing your request.", "server_error", null), { status: 500 });

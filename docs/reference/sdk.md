@@ -887,7 +887,7 @@ Needs runtime 0.3.0 or later (run.camelai.com has it).
   to `camelai_run`'s code. `camelai_run` is now a package rather than a single
   module; imports are unchanged.
 - A missing API key's error (`new Agents()`, `Agents()`, the CLI) says where to
-  create one, https://run.camelai.com/console/tokens, and points coding agents
+  create one, https://run.camelai.com/console/api-keys, and points coding agents
   at SKILL.md.
 - `npm create @camelai/run-app` writes an `AGENTS.md` (and a `CLAUDE.md` that
   imports it) for coding agents, and its agent names no model, so it gets the

@@ -72,7 +72,7 @@ function harness(opts: {
   let remote = 0;
   const browsers = new Set<string>();
   const sql = opts.sql ?? nodeSqlStorage();
-  const driver = (provider: "cloudflare" | "cdp", eng: string): SessionDriver => ({
+  const driver = (provider: SessionDriver["provider"], eng: string): SessionDriver => ({
     provider,
     engine: eng as SessionDriver["engine"],
     billing: "platform",

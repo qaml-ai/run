@@ -80,10 +80,11 @@ export function errorResponse(
  */
 export function toErrorResponse(err: unknown, requestId?: string): Response {
   if (err instanceof CompatError) return errorResponse(err.status, err.type, err.message, requestId, err.extra);
-  const e = err as { status?: unknown; code?: unknown; message?: unknown } | null;
+  const e = err as { status?: unknown; code?: unknown; message?: unknown; starterCreditModel?: unknown } | null;
   if (e && typeof e.status === "number" && e.status >= 400 && e.status < 600) {
     const code = typeof e.code === "string" ? `${e.code}: ` : "";
-    return errorResponse(e.status, typeForStatus(e.status), `${code}${typeof e.message === "string" ? e.message : "Request failed"}`, requestId);
+    const extra = typeof e.starterCreditModel === "string" ? { starter_credit_model: e.starterCreditModel } : undefined;
+    return errorResponse(e.status, typeForStatus(e.status), `${code}${typeof e.message === "string" ? e.message : "Request failed"}`, requestId, extra);
   }
   console.error({ message: "anthropic compat: unhandled error", error: err instanceof Error ? err.name : typeof err });
   return errorResponse(500, "api_error", "Internal error", requestId);

@@ -641,7 +641,12 @@ export async function approveConsent(stack: Pick<Stack, "ingress">, jar: CookieJ
   return new URL(decided.headers.get("location")!);
 }
 
-export function mcpPost(stack: Stack, token: string, payload: unknown, opts: { path?: string; origin?: string; sessionId?: string } = {}) {
+export function mcpPost(
+  stack: Stack,
+  token: string,
+  payload: unknown,
+  opts: { path?: string; origin?: string; sessionId?: string; headers?: Record<string, string> } = {},
+) {
   return stack.ingress(opts.path ?? "/mcp", {
     origin: opts.origin,
     method: "POST",
@@ -650,6 +655,7 @@ export function mcpPost(stack: Stack, token: string, payload: unknown, opts: { p
       "Content-Type": "application/json",
       Accept: MCP_ACCEPT,
       ...(opts.sessionId ? { "Mcp-Session-Id": opts.sessionId } : {}),
+      ...opts.headers,
     },
     body: JSON.stringify(payload),
   });

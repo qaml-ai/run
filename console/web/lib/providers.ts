@@ -34,6 +34,8 @@ export const PROVIDERS: readonly {
   { id: "baseten", name: "Baseten" },
   { id: "nvidia", name: "NVIDIA" },
   { id: "huggingface", name: "Hugging Face" },
+  { id: "context", name: "Context.dev", hint: "Web tools" },
+  { id: "firecrawl", name: "Firecrawl", hint: "Web tools" },
   { id: "custom", name: "Custom endpoint" },
 ];
 

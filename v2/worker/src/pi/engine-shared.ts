@@ -179,6 +179,7 @@ export interface ActiveRunTracker {
   speedUnsaved?: boolean;
   /** Settled/reported USD spend from delegated child runs; counted against spendLimitUsd without double-billing TenantDO. */
   delegatedCostUsd: number;
+  generationSpend?: import("./models.ts").GenerationSpend;
   /** Per-child-run USD spend already accounted into delegatedCostUsd (tracks deltas across resumed child runs). */
   delegatedRunCosts: Record<string, number>;
   /**

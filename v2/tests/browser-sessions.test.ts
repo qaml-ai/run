@@ -64,7 +64,7 @@ function harness(opts: { persistent?: boolean; engine?: "chromium" | "kitesurf" 
   const reaps: number[] = [];
   const recorded: Harness["recorded"] = { times: null };
   let remote = 0;
-  const driver = (provider: "cloudflare" | "cdp", eng: string): SessionDriver => ({
+  const driver = (provider: SessionDriver["provider"], eng: string): SessionDriver => ({
     provider,
     engine: eng as SessionDriver["engine"],
     billing: provider === "cdp" ? "tenant" : "platform",
@@ -113,7 +113,8 @@ async function code(p: Promise<unknown>): Promise<string> {
 
 /** A bill without its measured idle time (checked to be a number), for exact comparisons. */
 function bare(bill: SessionBill): Omit<SessionBill, "idleMs"> {
-  const { idleMs, ...rest } = bill;
+  const { idleMs, instanceId, ...rest } = bill;
+  assert.ok(instanceId);
   assert.equal(typeof idleMs, "number");
   assert.ok(idleMs >= 0);
   return rest;

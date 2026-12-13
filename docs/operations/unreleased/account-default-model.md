@@ -1,7 +1,7 @@
 ### Accounts choose a default model, and agents made without one follow it
 
 An account can now set its default model (V2-L15): `GET` and `PATCH /v2/settings` (`{ "defaultModel": "<id>" | null }`),
-and Settings › Models in the console. The id must be one the account can run; `null` follows the platform default.
+and Models in the console. The id must be one the account can run; `null` follows the platform default.
 `GET /v2/me` adds `accountDefaultModel` and `platformDefaultModel`, and its `defaultModel` is the one in use.
 
 Agents made from now on without a model store `camelrun/default` and follow the account default, then the platform

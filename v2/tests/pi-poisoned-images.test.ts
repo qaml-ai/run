@@ -607,7 +607,8 @@ test("an empty retry stream does not provide evidence to quarantine", async (t) 
     return out;
   });
   const { result } = await collect(h.wrapped.streamSimple(TEST_MODEL, IMAGE_CONTEXT));
-  assert.equal(result.stopReason, "stop");
+  assert.equal(result.stopReason, "error");
+  assert.match(result.errorMessage!, /without producing an answer/);
   assert.equal(h.seen.length, 2);
   assert.equal(h.blocked.size, 0);
   assert.equal(h.logs.some((log) => log.event === "poisoned_images_quarantined"), false);

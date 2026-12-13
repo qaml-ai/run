@@ -522,6 +522,55 @@ describe("coding task mode, keys, error message, and patch result shape", () => 
     const finished = await waitForCodingRunCapped({ getRun: async () => (++polls >= 2 ? settledRun : runningRun) } as never, runningRun, 10_000);
     assert.equal(finished.status, "completed");
   });
+
+  it("resolves omitted coding-task model to starter-aware default for starter-only accounts while keeping preset model for funded and internal accounts", async () => {
+    const runCase = async (profile: Record<string, unknown>, explicitModel?: string) => {
+      let upsertedModel: string | undefined;
+      const fakeAgentStub = {
+        startRun: async () => ({ id: "run_1", status: "running", text: "", output: null, usage: { costUsd: 0 }, error: null } as unknown as RunRecord),
+      };
+      const fakeTenantStub = {
+        resolveAgent: async () => null,
+        authorizeAndPrepareRun: async () => ({ agentId: "agt_1", slotAcquired: false }),
+        getProfile: async () => profile,
+      };
+      const fakeEnv = {
+        ...env,
+        AGENT_DO: { idFromName: (id: string) => id, get: () => fakeAgentStub },
+        TENANT_DO: { idFromName: (id: string) => id, get: () => fakeTenantStub },
+      } as unknown as Env;
+      const started = await startCodingTask({
+        env: fakeEnv,
+        ctx: { waitUntil: () => {} },
+        auth: { kind: "tenant", tenantId: "tenant-1", scopes: ["agent:admin", "agent:run"] },
+        runCreds: { kind: "tenant", tenantId: "tenant-1", tokenHash: "h" },
+        tenantStub: fakeTenantStub as never,
+        publicOrigin: "https://run.example",
+        upsertAgent: async (args) => {
+          upsertedModel = String(args.model);
+          return { id: "agt_1", key: String(args.key), model: upsertedModel };
+        },
+        probePublicRepo: async () => "public",
+      }, { repo: "acme/public", task: "Public patch task", mode: "patch", ...(explicitModel ? { model: explicitModel } : {}) });
+      return { upsertedModel, startedModel: started.model };
+    };
+
+    const starterOmitted = await runCase({ balanceUsd: 0, starterCreditUsd: 1, effectiveDefaultModel: "azure/gpt-6-luna", starterCreditModel: "azure/gpt-6-luna" });
+    assert.equal(starterOmitted.upsertedModel, "azure/gpt-6-luna");
+    assert.equal(starterOmitted.startedModel, "azure/gpt-6-luna");
+
+    const starterExplicit = await runCase({ balanceUsd: 0, starterCreditUsd: 1, effectiveDefaultModel: "azure/gpt-6-luna", starterCreditModel: "azure/gpt-6-luna" }, CODER_DEFAULT_MODEL);
+    assert.equal(starterExplicit.upsertedModel, CODER_DEFAULT_MODEL);
+    assert.equal(starterExplicit.startedModel, CODER_DEFAULT_MODEL);
+
+    const fundedOmitted = await runCase({ balanceUsd: 5, starterCreditUsd: 1, effectiveDefaultModel: "azure/gpt-6-luna", starterCreditModel: "azure/gpt-6-luna" });
+    assert.equal(fundedOmitted.upsertedModel, CODER_DEFAULT_MODEL);
+    assert.equal(fundedOmitted.startedModel, CODER_DEFAULT_MODEL);
+
+    const internalOmitted = await runCase({ balanceUsd: 0, starterCreditUsd: 1, billingMode: "internal", effectiveDefaultModel: "azure/gpt-6-luna" });
+    assert.equal(internalOmitted.upsertedModel, CODER_DEFAULT_MODEL);
+    assert.equal(internalOmitted.startedModel, CODER_DEFAULT_MODEL);
+  });
 });
 
 describe("repository, agent key, credential lookup, budget, branch, task id", () => {

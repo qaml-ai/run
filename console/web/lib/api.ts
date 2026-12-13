@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+export interface WebProviders { enabled?: boolean; order?: ("context" | "firecrawl")[] }
+
 /** Base prefix proxied by camelrun-v2-ingress to camelrun-v2-prod (/v2/*) using the HttpOnly console session cookie. */
 export const V2_API_BASE = "/console/v2";
 
@@ -16,12 +18,14 @@ export class ApiError extends Error {
   retryAfter?: number;
   /** Where the server says to go instead (a refused sign-in through a team invite names the invite's page). */
   next?: string;
-  constructor(status: number, message: string, code?: string, retryAfter?: number, next?: string) {
+  starterCreditModel?: string;
+  constructor(status: number, message: string, code?: string, retryAfter?: number, next?: string, starterCreditModel?: string) {
     super(message);
     this.status = status;
     this.code = code;
     this.retryAfter = retryAfter;
     this.next = next;
+    this.starterCreditModel = starterCreditModel;
   }
 }
 
@@ -73,6 +77,7 @@ async function request<T>(
       code,
       Number.isFinite(retry) && retry > 0 ? retry : undefined,
       typeof value?.next === "string" ? value.next : undefined,
+      typeof errObj?.starterCreditModel === "string" ? errObj.starterCreditModel : undefined,
     );
   }
   return { value: value as T, headers: response.headers };
@@ -234,7 +239,7 @@ export type BuiltinSuite =
   | "delegate"
   | "workflows"
   | "web_search"
-  | "web_fetch"
+  | "web_fetch" | "web_extract" | "web_screenshot"
   | "human"
   | "skills";
 
@@ -289,6 +294,7 @@ export interface AgentSummary {
 /** `GET` and `PATCH /v2/settings` (V2-L15). Older servers answer 503 `settings_unavailable`. */
 export interface AccountSettings {
   /** The account default; null follows the platform default. */
+  webProviders?: WebProviders | null;
   defaultModel: string | null;
   platformDefaultModel: string;
   /** What an agent that follows the default runs on now. */
@@ -370,6 +376,7 @@ export interface AgentDetail {
   mcpServers: McpServerSpec[];
   builtins: BuiltinSuite[];
   /** Only these tools of the enabled suites (absent: every tool). */
+  webProviders?: WebProviders | null;
   builtinTools?: string[];
   /** Tools that wait for a person's approval before they run. */
   approvalRequired?: string[];
@@ -450,6 +457,7 @@ export interface DefinitionConfig {
   keyScope?: string | null;
   instructions?: string;
   builtins?: BuiltinSuite[];
+  webProviders?: WebProviders | null;
   builtinTools?: string[] | null;
   approvalRequired?: string[];
   network?: NetworkPolicy | null;

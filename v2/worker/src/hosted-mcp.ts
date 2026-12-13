@@ -1,7 +1,7 @@
 import { tenantKeyAuth } from "./lib/scopes.ts";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { ErrorCode, LATEST_PROTOCOL_VERSION, McpError, SUPPORTED_PROTOCOL_VERSIONS, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getAgentStub } from "./agent/shared.ts";
 import { readAgentView } from "./agent/view.ts";
@@ -19,6 +19,7 @@ import {
 import { followSwarmTask, registerSwarmTools, SWARM_MCP_INSTRUCTIONS } from "./hosted-mcp-swarm.ts";
 import { registerAccountTools } from "./hosted-mcp-account.ts";
 import { registerIntegrationTools } from "./hosted-mcp-integrations.ts";
+import { DECIDE_DOC } from "./decision-docs.ts";
 import { followWorkflowTask, registerWorkflowTools, WORKFLOW_MCP_INSTRUCTIONS, RUN_WORKFLOW_DOC } from "./hosted-mcp-workflows.ts";
 import { EVALS_MCP_DOC, EVALS_MCP_INSTRUCTIONS, registerEvalTools } from "./hosted-mcp-evals.ts";
 import { registerMemoryTools } from "./hosted-mcp-memory.ts";
@@ -35,12 +36,13 @@ import { assertTenantScope, hasScope, parseRequestCredentials } from "./auth.ts"
 import { MAX_BILLING_LIMIT, readBillingView } from "./billing-activity.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mcpCredentialOf, recordMcpAnswer, type McpCredential } from "./funnel-analytics.ts";
-import { randomId, sha256Hex } from "./crypto.ts";
+import { sha256Hex } from "./crypto.ts";
 import { redactDefinition } from "./lib/redact.ts";
 import { boundFilesChanged } from "./lib/files-changed.ts";
 import { hasInteractiveWait, isInteractiveWorkflowWait } from "./lib/codemode-park-policy.ts";
 import { DeadlineError, readStreamBounded, StreamTooLargeError, withTimeout } from "./lib/reliable.ts";
 import { listV2ModelsPage, MODELS_PAGE_DEFAULT, MODELS_PAGE_MAX } from "./models.ts";
+import { requestsDefaultModel } from "./starter-credit.ts";
 import {
   OAUTH_ACCESS_PREFIX,
   oauthIssuerFor,
@@ -128,21 +130,22 @@ function parseMcpCursor(cursor?: string): number {
 }
 
 /** Hosted MCP docs; `{{BASE_URL}}` is the deployment's public origin (`withBaseUrl`). */
-const CAMELRUN_DOCS: Record<string, string> = {
+const CAMELRUN_DOCS = {
   index: `# CamelRun v2 Documentation Index
 
-Available topics (call read_docs with topic):
-- overview: Architecture, endpoints, authentication, and core concepts
+Available topics (call read_docs with topic, or read MCP resource camelrun://docs/<topic>):
+- overview: Quickstart, starter credit ($1 for azure/gpt-6-luna), endpoints, and core concepts
 - mcp: Hosted Tenant MCP (/mcp, /v2/mcp) and Per-Agent MCP (/v2/agents/:idOrKey/mcp)
-- agents: Durable keyed agents, definitions, forking, runs, history, inputs
+- agents: Durable keyed agents, definitions, forking, runs, history, inputs, Clairic extraction in codemode
 - schedules: Cron, interval, and one-shot agent schedules
 - camelfs: Versioned CamelFS repositories and file tools
 - skills: Tenant-scoped reusable markdown skills
 - evals: User-defined eval sets, A/B eval runs, and comparisons
 - auth: API keys, agent tokens, and RFC 9728 discovery metadata
+- decisions: Classify inputs in codemode, workflows or utilities_run
 - workflows: run_workflow
 
-Full docs: https://camelai.com/docs/camelrun/overview`,
+Full docs: https://run.camelai.com/llms.txt · https://run.camelai.com/SKILL.md · https://camelai.com/docs/camelrun/overview`,
 
   overview: `# CamelRun v2 Overview
 
@@ -151,8 +154,14 @@ Base URL: {{BASE_URL}}
 - Per-Agent MCP: POST /v2/agents/:idOrKey/mcp (Bearer cr_live_... or agt_tok_...)
 - REST API: /v2/agents, /v2/definitions, /v2/skills, /v2/repos, /v2/models, /v2/billing
 
+New accounts include $1 free starter credit covering azure/gpt-6-luna on platform keys (other models need added balance or BYOK; on BYOK starter/infra credit covers agent time and VM for any model).
 Agents are durable and keyed: the same key always refers to the same agent and its conversation history until deleted.
-Most tools accept either an agent's key or its ID (agt_...).`,
+Most tools accept either an agent's key or its ID (agt_...).
+
+## Quickstart & Starter Credit
+- Check your account defaults and balances with \`whoami\` (\`defaultModel\`, \`starterCreditUsd\`, \`starterCreditModel\`, \`agentCount\`).
+- New signups receive $1 in starter credit (plus $5 in infrastructure credit for BYOK runs). On platform keys, starter credit covers \`azure/gpt-6-luna\` (the default model) with no payment upfront; with your own provider key for any provider, starter credit covers agent time and VM for any model.
+- Create and message your first agent in one call: \`start_agent({ key: "my-first-agent", message: "..." })\` (omit \`model\` to use the account default), or call \`upsert_agent({ key })\` followed by \`send_message({ agent: key, message })\`.`,
 
   mcp: `# CamelRun v2 Hosted MCP
 
@@ -173,7 +182,7 @@ Most tools accept either an agent's key or its ID (agt_...).`,
   returns newEvents since cursor (type, seq, tool name or short text; at most 50 events / 20 KB) and the next cursor.
   Call again with that cursor until status is completed, failed, cancelled or input_required.
   A run reply is at most 40 KB with taskId, status and cursor first; filesChanged lists at most 50 paths (caches such
-  as node_modules and the pnpm store left out, filesChangedCount counts all); a shortened field is named in truncated
+  as node_modules and the pnpm store left out, filesChangedCount counts all sandbox writes including .git); a shortened field is named in truncated
   with where to read the rest.
 - For long work: send_message({ ..., wait: false }), then poll task_status with the returned taskId and cursor.
 - taskId format: run:<agentKey>:<runId>, swarm:<id> or workflow:<agentKey>:<id>. Progress notifications (_meta.progressToken) keep working while a call waits.
@@ -208,10 +217,26 @@ Most tools accept either an agent's key or its ID (agt_...).`,
   Waits (send_message, start_agent, answer_input, get_run, task_status) are capped at 45 s; a run still going returns
   status "running" with taskId and cursor: poll task_status. A run reply is at most 40 KB with taskId, status and
   cursor first; filesChanged lists at most 50 paths (caches such as node_modules left out, filesChangedCount counts
-  all), and anything shortened is named in truncated with where to read the rest.
+  all sandbox writes including .git), and anything shortened is named in truncated with where to read the rest.
   If a run returns status "input_required", inspect pending inputs via list_inputs and resume with answer_input.
   Parked background workflows waiting on ask_human, approval, signed-MCP, or MCP task input_required waits also appear
-  in list_inputs (under workflowWaits[]), and resume via answer_input (using inputId or waitId, and actor if required).`,
+  in list_inputs (under workflowWaits[]), and resume via answer_input (using inputId or waitId, and actor if required).
+
+Both camelrun.decide and camelrun.extract are on whenever codemode is active. If you set builtinTools,
+include each helper you want by its full name alongside other allowed tools. Set null to clear the list.
+
+## Classify inputs in agent codemode
+${DECIDE_DOC}
+
+## Extract values in agent codemode
+Use Clairic to read typed values from text, images or PDFs. Use Clef/Jev decisions for classification or scoring.
+In a codemode script, call \`const r = await camelrun.extract({state: "Invoice INV-2291", fields: {invoice: {type: "text"}}})\`
+and read \`r.answers.invoice.value\`. Fields accept Clairic specs such as {type: "number", decimals: 2, unit: "USD"}.
+Pass reference_date (YYYY-MM-DD) for relative dates. Supply images (PNG/JPEG/WebP) or documents (PDF) as arrays
+of data URLs or {content_type, base64} objects. No remote URLs. State is optional with media.
+The 65,536-token models cloudflare/clairic (default) and cloudflare/clairic-flash cost $0.24 and $0.10 per million
+input tokens on platform credits. Output is free. usage.input_tokens already includes every pass. Check costUsd and
+truncated. At most 32 images and rendered PDF pages combined, 4 MiB each file, 16 MiB request.`,
 
   schedules: `# Agent Schedules
 
@@ -235,7 +260,25 @@ Tools: list_skills, get_skill, upsert_skill, delete_skill.
 - Skills are tenant-scoped markdown bundles (slug like "team/deploy-guide", optional tags and reference files).
 - Attach skills to agents or definitions via skills: ["team/*"] and include "skills" in builtins so agents can discover and read them on demand.`,
 
-  workflows: RUN_WORKFLOW_DOC,
+  decisions: `# Decisions
+Agent codemode and workflows: ${DECIDE_DOC}
+If builtinTools is set, include camelrun.decide to enable this helper and its wf.decide alias.
+Hosted MCP: utilities_run({ action: "classify_decision", input: "refund", choices: ["billing", "support"] }).
+REST: POST /v2/decisions with the same fields except action. Clef 2 costs $0.24 per million input tokens.
+Use an explicit OpenRouter Jev model for your OpenRouter key. Starter-only accounts without a key scope use the starter model by default.`,
+
+  workflows: `# Workflows
+${RUN_WORKFLOW_DOC}
+
+Use agent for synthesis from supplied data. Use run for independent workers. Each worker needs its own tools.
+For example, pass this code to run_workflow with budgetUsd and validateOnly: true. Check plan.warnings, then omit validateOnly to run it.
+
+const rows = await camelrun.map(["hono", "zod"], (pkg, i, itemWf) =>
+  itemWf.run({ config: { builtins: ["web_fetch", "web_search"] } },
+    "Fetch https://registry.npmjs.org/" + pkg + "/latest and report name, version and license."));
+return rows.map(row => row.text);
+
+Inside map, use itemWf for steps after an await. With repo, agent uses the repository's coding agent.`,
 
   evals: EVALS_MCP_DOC,
 
@@ -248,14 +291,97 @@ Tools: list_skills, get_skill, upsert_skill, delete_skill.
   - /.well-known/oauth-protected-resource/mcp (resource: /mcp)
   - /.well-known/oauth-protected-resource/v2/mcp (resource: /v2/mcp)
   - /.well-known/oauth-protected-resource/v2/agents/:idOrKey/mcp`,
+} as const satisfies Record<string, string>;
+
+type CamelRunDocTopic = keyof typeof CAMELRUN_DOCS;
+
+const CAMELRUN_DOC_META: Record<CamelRunDocTopic, { title: string; description: string }> = {
+  index: { title: "CamelRun v2 Documentation Index", description: "Topic index for CamelRun v2 docs and MCP resources." },
+  overview: { title: "CamelRun v2 Overview & Quickstart", description: "Architecture, quickstart, $1 azure/gpt-6-luna starter credit, endpoints, and core concepts." },
+  mcp: { title: "CamelRun v2 Hosted MCP", description: "Tenant and per-agent Hosted MCP endpoints, streaming, fan_out, and task control." },
+  agents: { title: "Agents & Definitions", description: "Keyed durable agents, reusable definitions, runs, and human inputs." },
+  schedules: { title: "Agent Schedules", description: "Cron, interval, and one-shot agent schedules." },
+  camelfs: { title: "CamelFS Versioned Repositories", description: "Versioned CamelFS repositories and file tools." },
+  skills: { title: "Tenant Skills", description: "Tenant-scoped reusable markdown skills and attachment." },
+  decisions: { title: "Decisions", description: "Classify inputs in codemode, workflows, hosted MCP and REST." },
+  workflows: { title: "CamelRun Workflows", description: "Asynchronous durable cloud workflows (run_workflow)." },
+  evals: { title: "Evals and Offline A/B Tests", description: "Versioned eval sets, A/B eval runs, and comparisons." },
+  auth: { title: "Authentication & Discovery", description: "API keys, agent tokens, OAuth 2.1, and RFC 9728 metadata." },
 };
 
-const DOC_ALIASES: Record<string, string> = {
-  "": "index", index: "index", "llms.txt": "index", overview: "overview",
-  mcp: "mcp", "guides/mcp-server": "mcp", "reference/cli": "mcp",
-  agents: "agents", definitions: "agents", "guides/definitions": "agents", "guides/tools": "agents",
-  schedules: "schedules", workflows: "workflows", camelfs: "camelfs", repos: "camelfs", skills: "skills", evals: "evals", auth: "auth",
+const ALL_DOC_TOPICS = Object.keys(CAMELRUN_DOCS) as CamelRunDocTopic[];
+const PER_AGENT_DOC_TOPICS: readonly CamelRunDocTopic[] = ["index", "overview", "mcp"];
+const MCP_RESOURCE_NOT_FOUND = -32002;
+
+// Public guides and reference pages share concise topics. Keep unknown paths unknown.
+const DOC_ALIASES: Partial<Record<CamelRunDocTopic, string[]>> = {
+  index: ["", "readme", "llms.txt", "llms-full.txt"],
+  overview: [
+    "quickstart", "concepts", "compatibility", "pricing", "production", "apply", "errors", "events", "limits", "sdk",
+    "terraform", "end-user-auto-top-up", "end-user-credits", "migrate-from-bedrock-agentcore",
+    "migrate-from-claude-managed-agents", "migrate-from-langgraph-deep-agents", "migrate-from-openai-agents",
+  ],
+  mcp: ["mcp-server", "cli", "swarms-from-mcp", "coding-agent-github"],
+  agents: [
+    "definitions", "tools", "browser", "channels", "custom-models", "codemode", "extraction", "dreaming", "human-input", "images",
+    "multi-agent", "multi-user", "projects", "session-transcripts", "slack", "stateless-runs", "structured-output",
+    "voice-calls", "voice", "webhooks",
+  ],
+  camelfs: ["repos", "files", "computers"],
+  schedules: ["monitors", "triggers"],
+  auth: ["vault", "github-apps", "models-and-keys", "proxied-credentials", "workload-authorization-grants"],
+  workflows: ["camelrun-workflows/skill"],
+  skills: ["skill"],
 };
+
+export function resolveCamelRunDocTopic(raw: string): CamelRunDocTopic | undefined {
+  const slug = raw.trim().toLowerCase().replace(/^(?:\.\/|\/+)?(?:docs\/)?(?:guides\/|reference\/|skills\/)?/, "").replace(/\.md$/, "");
+  return ALL_DOC_TOPICS.find((topic) => topic === slug || DOC_ALIASES[topic]?.includes(slug));
+}
+
+function renderCamelRunDoc(topic: CamelRunDocTopic, publicOrigin: string): string {
+  return withBaseUrl(CAMELRUN_DOCS[topic], publicOrigin);
+}
+
+/** Registers CamelRun doc resources and the `camelrun://docs/{topic}` template from `CAMELRUN_DOCS` with no duplication. */
+function registerMcpDocResources(
+  server: McpServer,
+  publicOrigin: string,
+  topics: readonly CamelRunDocTopic[],
+): void {
+  const allowedTopics = new Set<CamelRunDocTopic>(topics);
+  for (const topic of topics) {
+    const meta = CAMELRUN_DOC_META[topic];
+    server.registerResource(
+      `docs-${topic}`,
+      `camelrun://docs/${topic}`,
+      { title: meta.title, description: meta.description, mimeType: "text/markdown" },
+      async (uri) => ({
+        contents: [{ uri: uri.href, mimeType: "text/markdown", text: renderCamelRunDoc(topic, publicOrigin) }],
+      }),
+    );
+  }
+  server.registerResource(
+    "camelrun-docs",
+    new ResourceTemplate("camelrun://docs/{topic}", {
+      list: undefined,
+      complete: {
+        topic: (value) => topics.filter((t) => t.startsWith(value.trim().toLowerCase())),
+      },
+    }),
+    { title: "CamelRun v2 Docs", description: "Read any CamelRun v2 documentation topic by name or alias.", mimeType: "text/markdown" },
+    async (uri, variables) => {
+      const rawTopic = typeof variables.topic === "string" ? variables.topic : String(variables.topic ?? "");
+      const resolved = resolveCamelRunDocTopic(rawTopic);
+      if (!resolved || !allowedTopics.has(resolved)) {
+        throw new McpError(MCP_RESOURCE_NOT_FOUND, `Resource ${uri.href} not found`, { uri: uri.href });
+      }
+      return {
+        contents: [{ uri: uri.href, mimeType: "text/markdown", text: renderCamelRunDoc(resolved, publicOrigin) }],
+      };
+    },
+  );
+}
 
 interface McpExtra {
   requestId: string | number;
@@ -272,20 +398,20 @@ interface WaitingElicitation {
 
 const waitingElicitations = new Map<string, WaitingElicitation>();
 
-const HOSTED_MCP_INSTRUCTIONS = `First time? Create an agent and talk to it: start_agent({ key, message }) does both in one call (the account default model, paid by the new account's starter credit). Or call upsert_agent({ key }) and then send_message({ agent: key, message }). whoami shows agentCount and, while it is 0, a next_step.
+const HOSTED_MCP_INSTRUCTIONS = `First time? Create an agent with create_agent({ key }), then send one prompt with run_agent({ agent: key, message }). Omit model to use the account default. For new accounts the $1 starter credit covers azure/gpt-6-luna on platform keys; use whoami to check the default model and credit. Use the returned run status or get_run to read the result. Existing agents are not changed by create_agent. On clients exposing start_agent, it creates or updates an agent and sends a prompt in one call; upsert_agent changes configuration and send_message sends a prompt to an existing agent.
 
 Manage durable agents, definitions, skills, schedules, CamelFS repositories, and account billing on CamelRun v2 ({{BASE_URL}}).
 
 - An agent is durable and keyed: the same key refers to the same agent and its conversation history until deleted. Agent tools accept either the agent's key or its id (agt_...).
 - Use start_agent to create an agent and send its first message in one call, upsert_agent to create or update an agent, configure_agent to patch specific settings, fork_agent to branch an agent's history/repo, and send_message to run a prompt. No call here waits on a run longer than 45 s: a run still going returns status "running" with a taskId and cursor; keep polling task_status({ taskId, cursor }) until it settles (or pass wait: false and poll from the start).
-- Omit model in upsert_agent or upsert_definition to use the account default (whoami shows defaultModel and any starterCreditUsd/starterCreditModel; starter credit covers azure/gpt-6-luna on platform keys with no payment upfront; with the account's own provider key for any provider, starter credit covers agent time and VM for any model).
+- Omit model in upsert_agent or upsert_definition to use the account default (whoami shows defaultModel and any starterCreditUsd/starterCreditModel; the $1 starter credit only covers azure/gpt-6-luna on platform keys, other models need added balance or BYOK; with the account's own provider key for any provider, starter credit covers agent time and VM for any model).
 - If a run pauses with status "input_required", inspect pending items with list_inputs and call answer_input with the inputId to resume the turn.
 - Use list_schedules, add_schedule, and delete_schedule to manage cron, interval, or one-shot wake-ups.
 - Use list_repos (paginated), list_files, read_file, write_file, and grep_files to inspect and edit versioned CamelFS repositories, and read_docs for concise API/MCP reference.`;
 
 /** whoami's `next_step` while the account has no agents. */
 const FIRST_AGENT_NEXT_STEP =
-  "No agents yet. Call start_agent({ key: \"my-first-agent\", message: \"...\" }) to create one and send its first message (the default model, covered by the starter credit), or upsert_agent({ key }) and then send_message({ agent: key, message }).";
+  "No agents yet. Call create_agent({ key: \"my-first-agent\" }) and then run_agent({ agent: \"my-first-agent\", message: \"...\" }). Omit model for the account default. Platform-key starter credit covers azure/gpt-6-luna.";
 
 const withBaseUrl = (text: string, origin: string) => text.replaceAll("{{BASE_URL}}", origin);
 const publicOriginFor = (request: Request, env: Env): string =>
@@ -373,7 +499,7 @@ async function authenticateMcpRequest(
 
   const publicOrigin = publicOriginFor(request, env);
   const resourceOrigin = oauthResourceOriginFor(request, env);
-  const authHeader = request.headers.get("authorization") ?? request.headers.get("Authorization");
+  const authHeader = request.headers.get("authorization");
   const rawBearer = authHeader?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || null;
   const fail = (response: Response) => ({ ok: false as const, response });
   const unauthorized = () => fail(mcpUnauthorized(request, resourceOrigin, agentIdOrKey));
@@ -509,15 +635,94 @@ function recordMcpRefusal(
   });
 }
 
+const MCP_PROTOCOL_VERSION_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isWellFormedMcpProtocolVersion(value: string): boolean {
+  if (!MCP_PROTOCOL_VERSION_DATE_RE.test(value)) return false;
+  const [year, month, day] = value.split("-").map(Number) as [number, number, number];
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  return parsed.getUTCFullYear() === year && parsed.getUTCMonth() === month - 1 && parsed.getUTCDate() === day;
+}
+
+const isNotificationOrResponseOnly = (messages: Array<Record<string, any>>) =>
+  messages.length > 0 && messages.every((m) => m && typeof m === "object" && (m.id === undefined || m.method === undefined));
+
+const ACCEPTED_MCP_MEDIA_RANGES = {
+  json: ["*/*", "application/*", "application/json"],
+  sse: ["*/*", "text/*", "text/event-stream"],
+} as const;
+
+const ACCEPT_Q_VALUE_RE = /^(?:\d+(?:\.\d*)?|\.\d+)$/;
+
+function parseAcceptQuality(params: string[]): number {
+  for (const rawParam of params) {
+    const eq = rawParam.indexOf("=");
+    if (eq === -1) continue;
+    if (rawParam.slice(0, eq).trim().toLowerCase() !== "q") continue;
+    const rawValue = rawParam.slice(eq + 1).trim();
+    if (!ACCEPT_Q_VALUE_RE.test(rawValue)) return 0;
+    const q = Number(rawValue);
+    return Number.isFinite(q) && q >= 0 && q <= 1 ? q : 0;
+  }
+  return 1;
+}
+
+function acceptsMcpMediaType(acceptHeader: string | null, kind: "json" | "sse"): boolean {
+  if (acceptHeader === null || !acceptHeader.trim()) return true;
+  const ranges: readonly string[] = ACCEPTED_MCP_MEDIA_RANGES[kind];
+  let bestSpecificity = -1;
+  let bestQ = 0;
+  for (const entry of acceptHeader.split(",")) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const [rawRange, ...params] = trimmed.split(";");
+    const mediaRange = rawRange!.trim().toLowerCase();
+    const specificity = ranges.indexOf(mediaRange);
+    if (specificity === -1) continue;
+    const q = parseAcceptQuality(params);
+    if (specificity > bestSpecificity) {
+      bestSpecificity = specificity;
+      bestQ = q;
+    } else if (specificity === bestSpecificity && q > bestQ) {
+      bestQ = q;
+    }
+  }
+  return bestSpecificity >= 0 && bestQ > 0;
+}
+
+function normalizeStatelessMcpHeaders(
+  requestHeaders: Headers,
+  opts: { stream: boolean; notificationOnly: boolean },
+): Headers {
+  const headers = new Headers(requestHeaders);
+  headers.delete("content-length");
+  const rawVersion = headers.get("mcp-protocol-version");
+  if (rawVersion !== null) {
+    const trimmed = rawVersion.trim();
+    if (!(SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(trimmed) && isWellFormedMcpProtocolVersion(trimmed)) {
+      headers.set("mcp-protocol-version", LATEST_PROTOCOL_VERSION);
+    }
+  }
+  if (opts.notificationOnly || acceptsMcpMediaType(headers.get("accept"), opts.stream ? "sse" : "json")) {
+    headers.set("accept", "application/json, text/event-stream");
+  } else {
+    // Clear an unacceptable Accept header so the SDK transport's substring check still rejects with 406
+    // (e.g. `application/json-seq, text/event-stream` or `application/json;q=0, text/event-stream`).
+    headers.delete("accept");
+  }
+  return headers;
+}
+
 async function handleStatelessTransport(
   request: Request,
   server: McpServer,
   body: string,
   stream: boolean,
+  notificationOnly: boolean,
   extraHeaders: Record<string, string>,
 ): Promise<Response> {
-  const headers = new Headers(request.headers);
-  headers.delete("content-length");
+  const headers = normalizeStatelessMcpHeaders(request.headers, { stream, notificationOnly });
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: !stream });
   await server.connect(transport);
   let streaming = false;
@@ -1015,6 +1220,7 @@ export async function serveHostedTenantMcp(
     server,
     authed.body,
     shouldStream,
+    isNotificationOrResponseOnly(authed.messages),
     hasSensitiveCall ? { "Cache-Control": "no-store" } : {},
   );
   recordMcpAnswer(env, ctx, request, response, {
@@ -1040,8 +1246,75 @@ export function createTenantMcpServer(
 
   const server = new McpServer(
     { name: "camelrun", title: "CamelRun", version: MCP_SERVER_VERSION },
-    { instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}`, publicOrigin) },
+    {
+      capabilities: { resources: {}, prompts: {}, logging: {} },
+      instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}`, publicOrigin),
+    },
   );
+  registerMcpDocResources(server, publicOrigin, ALL_DOC_TOPICS);
+
+  const canReadSkills = auth.kind === "oauth" ? hasScope(auth, ["agents", "mcp"]) : hasScope(auth, "skills:read");
+  if (canReadSkills && typeof env.MEDIA_BUCKET?.list === "function") {
+    const listTenantSkillResources = async () => {
+      try {
+        const skills = await skillStore.listSkills(tenantId);
+        return skills.map((s) => ({
+          uri: `camelrun://skills/${s.slug}`,
+          name: `skill-${s.slug}`,
+          title: s.name || s.slug,
+          description: s.description || `Tenant skill ${s.slug}`,
+          mimeType: "text/markdown",
+        }));
+      } catch {
+        return [];
+      }
+    };
+    server.registerResource(
+      "tenant-skills",
+      new ResourceTemplate("camelrun://skills/{+slug}", {
+        list: async () => ({ resources: await listTenantSkillResources() }),
+        complete: {
+          slug: async (value) => {
+            try {
+              const prefix = value.trim().toLowerCase();
+              const skills = await skillStore.listSkills(tenantId);
+              return skills.map((s) => s.slug).filter((s) => s.startsWith(prefix));
+            } catch {
+              return [];
+            }
+          },
+        },
+      }),
+      { title: "Tenant Skills", description: "Tenant-scoped reusable markdown skills.", mimeType: "text/markdown" },
+      async (uri, variables) => {
+        try {
+          assertTenantScope(auth, auth.kind === "oauth" ? ["agents", "mcp"] : "skills:read");
+          const rawSlug = typeof variables.slug === "string" ? variables.slug : String(variables.slug ?? "");
+          let slug: string;
+          try {
+            slug = decodeURIComponent(rawSlug).trim();
+          } catch {
+            throw new McpError(ErrorCode.InvalidParams, `Invalid skill URI '${uri.href}'`);
+          }
+          const skill = await skillStore.getSkill(tenantId, slug);
+          if (!skill) {
+            throw new McpError(MCP_RESOURCE_NOT_FOUND, `Resource ${uri.href} not found`, { uri: uri.href });
+          }
+          return { contents: [{ uri: uri.href, mimeType: "text/markdown", text: skill.markdown }] };
+        } catch (err) {
+          if (err instanceof McpError) throw err;
+          const apiErr = extractApiError(err);
+          if (apiErr && apiErr.status < 500) {
+            throw new McpError(
+              apiErr.status === 404 ? MCP_RESOURCE_NOT_FOUND : ErrorCode.InvalidParams,
+              apiErr.message,
+            );
+          }
+          throw new McpError(ErrorCode.InternalError, "Unable to read skill resource");
+        }
+      },
+    );
+  }
 
   const readAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
   const addAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
@@ -1178,7 +1451,7 @@ export function createTenantMcpServer(
   if (auth.kind !== "oauth") registerAdminTools({ env, ctx, auth, tenantStub, publicOrigin, rawBearer: session.rawBearer ?? null, dispatch, register: register as never });
 
   register("list_models", "List models",
-    `List LLM models available to this account, ${MODELS_PAGE_DEFAULT} per page by default, with the account's defaultModel and the total that match. Each model is compact (id, provider, modelId, reasoning, contextWindow, cost in USD per million input/output tokens, available); OpenRouter models (\`openrouter/*\`) return cost: null with pricingNote ("At cost via OpenRouter") and pricingUrl ("https://openrouter.ai/models"). Pass detail: true for maxTokens, input types, cache and tiered prices. The same model can be listed under several providers (e.g. azure/, openai/, openrouter/openai/): filter with provider or query. You rarely need this: omit model in upsert_agent or fan_out to use the account default (fan_out with a definition uses the definition's model; delegate_task defaults to its preset's model). Note: on platform keys, starter credit on new accounts covers only starterCreditModel from whoami (with the account's own provider key it covers agent time and VM for any model).`,
+    `List LLM models available to this account, ${MODELS_PAGE_DEFAULT} per page by default, with the account's defaultModel and the total that match. Each model is compact (id, provider, modelId, reasoning, contextWindow, cost in USD per million input/output tokens, available); OpenRouter models (\`openrouter/*\`) return cost: null with pricingNote ("At cost via OpenRouter") and pricingUrl ("https://openrouter.ai/models"). Pass detail: true for maxTokens, input types, cache and tiered prices. The same model can be listed under several providers (e.g. azure/, openai/, openrouter/openai/): filter with provider or query. You rarely need this: omit model in upsert_agent or fan_out to use the account default (fan_out with a definition uses the definition's model; delegate_task defaults to its preset's model (or azure/gpt-6-luna on starter-credit-only accounts)). Note: on platform keys, new accounts' $1 starter credit covers only starterCreditModel from whoami (azure/gpt-6-luna); other models need added balance or BYOK (on your own provider key, starter credit covers agent time and VM for any model).`,
     {
       available: z.boolean().optional()
         .describe("Only models available to this account (default true); false adds the rest, each with its unavailableReason"),
@@ -1196,15 +1469,14 @@ export function createTenantMcpServer(
   register("read_docs", "Read CamelRun docs",
     "Read concise CamelRun v2 API and Hosted MCP documentation. Omit topic for the documentation index.",
     {
-      topic: z.string().optional().describe("Topic name: overview, mcp, agents, workflows, schedules, camelfs, skills, evals, auth (default: index)"),
+      topic: z.string().optional().describe("Topic name: overview, quickstart, mcp, agents, codemode, decisions, workflows, schedules, camelfs, skills, evals, auth (default: index)"),
       path: z.string().optional().describe("Alias for topic (v1 compatibility, e.g. 'llms.txt' or 'guides/definitions.md')"),
     }, readAnn, async ({ topic, path }) => {
       const raw = (topic ?? path ?? "index").trim().toLowerCase();
-      const resolved = DOC_ALIASES[raw.replace(/^\/+/, "").replace(/^docs\//, "").replace(/\.md$/, "")];
-      return withBaseUrl(
-        resolved && CAMELRUN_DOCS[resolved] ? CAMELRUN_DOCS[resolved]! : `Unknown doc topic '${raw}'.\n\n${CAMELRUN_DOCS.index}`,
-        publicOrigin,
-      );
+      const resolved = resolveCamelRunDocTopic(raw);
+      return resolved
+        ? renderCamelRunDoc(resolved, publicOrigin)
+        : withBaseUrl(`Unknown doc topic '${raw}'.\n\n${CAMELRUN_DOCS.index}`, publicOrigin);
     }, { scope: ["mcp", "agent:read", "docs:read"] });
 
   // ---- Definitions ----
@@ -1303,7 +1575,7 @@ export function createTenantMcpServer(
   registerAgent("get_agent", "Get agent",
     "Get an agent's configuration, sandbox defaults/status, active/last run, and pending inputs (credentials redacted).",
     {}, readAnn, async (_args, { entry, stub }) => readAgentView(env, stub, {
-      defaultModel: entry.model === "camelrun/default"
+      defaultModel: requestsDefaultModel(entry.model)
         ? (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
         : undefined,
     }), "agent:read");
@@ -1311,13 +1583,39 @@ export function createTenantMcpServer(
   const upsertAgent = (args: { key: string; ifNoneMatch?: string } & Record<string, unknown>) =>
     upsertMcpAgent(agentConfigDeps, args);
 
+  // The store's published create_agent tool must not overwrite an existing agent.
+  // Use the same atomic create-only check as the v2 API (never read-then-write).
+  register("create_agent", "Create agent",
+    "Create one new durable agent with a unique key. Does not send a message or change an existing agent. To change configuration use configure_agent; to send a prompt use run_agent.",
+    {
+      key: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/).describe("Unique agent key (1–80 letters, digits, underscores, or hyphens)"),
+      definition: z.string().min(1).optional().describe("Definition slug to copy settings from"),
+      model: z.string().min(1).optional().describe("Model ID from list_models (omit for the account default)"),
+      name: z.string().optional().describe("Legacy display name; v2 uses the key to identify the agent"),
+      systemPrompt: z.string().optional().describe("Instructions for an agent without a definition"),
+      systemPromptAppend: z.string().optional().describe("Extra instructions for an agent without a definition"),
+      builtins: z.array(z.string()).optional().describe("Built-in tools for an agent without a definition"),
+      builtinTools: agentUpsertFields.builtinTools,
+      browser: agentUpsertFields.browser,
+      webProviders: agentUpsertFields.webProviders,
+    }, addAnn, async ({ key, definition, model, systemPrompt, systemPromptAppend, builtins, builtinTools, browser, webProviders }) => {
+      if (definition && (systemPrompt !== undefined || systemPromptAppend !== undefined || builtins !== undefined || builtinTools !== undefined)) {
+        throw new ApiError(400, "invalid_request", "Use the definition's instructions and built-ins, or omit definition to supply your own.");
+      }
+      const instructions = [systemPrompt, systemPromptAppend].filter((part) => part !== undefined).join("\n\n");
+      return upsertAgent({ key, ifNoneMatch: "*", ...pickDefined({
+        definition, model, builtins, builtinTools, browser, webProviders,
+        instructions: systemPrompt !== undefined || systemPromptAppend !== undefined ? instructions : undefined,
+      }) });
+    }, { scope: "agent:admin" });
+
   register("upsert_agent", "Create or update agent",
-    "Create or update a keyed agent (keeps history; full PUT /v2/agents/:key config parity).",
-    agentUpsertFields, { ...addAnn, idempotentHint: true }, upsertAgent, { scope: "agent:admin" });
+    "Create an agent or replace selected settings on an existing agent with the same key. Its settings can be overwritten; history is retained. Does not send a message.",
+    agentUpsertFields, { ...destructiveAnn, idempotentHint: true }, upsertAgent, { scope: "agent:admin" });
 
   register("start_agent", "Start an agent",
-    `Create or update a keyed agent (omit model for account default) and send its first prompt. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); running returns taskId/cursor for task_status.`,
-    startAgentFields, { ...addAnn, openWorldHint: true }, async ({ key, message, wait, waitSeconds, ...config }, extra) => {
+    `Create or update a keyed agent (omit model for account default, azure/gpt-6-luna unless overridden; $1 starter credit covers only azure/gpt-6-luna) and send its first prompt. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); running returns taskId/cursor for task_status.`,
+    startAgentFields, { ...destructiveAnn, openWorldHint: true }, async ({ key, message, wait, waitSeconds, ...config }, extra) => {
       // Creating needs agent:admin (checked by register) and the first message agent:run; OAuth sessions hold both.
       if (auth.kind !== "oauth") assertTenantScope(auth, "agent:run");
       const agent = await upsertAgent({ key, ...config });
@@ -1329,7 +1627,7 @@ export function createTenantMcpServer(
 
   registerAgent("configure_agent", "Configure agent",
     "Patch an agent's config (or expectedModel/expectedSpendLimitUsd CAS) while keeping history.",
-    configureAgentFields, { ...addAnn, idempotentHint: true }, (patch, agentCtx) =>
+    configureAgentFields, { ...destructiveAnn, idempotentHint: true }, (patch, agentCtx) =>
       configureMcpAgent(agentConfigDeps, agentCtx, patch),
     "agent:admin");
 
@@ -1357,8 +1655,31 @@ export function createTenantMcpServer(
       id: entry.id, key: entry.key,
     }), "agent:admin");
 
+  const runWaitField = z.number().min(0).max(300).optional()
+    .describe(`Seconds to wait (server caps at ${MAX_WAIT_SECONDS}); zero returns without waiting`);
+  const legacyWaitSeconds = (wait: number | undefined) =>
+    wait === undefined ? undefined : Math.min(MAX_WAIT_SECONDS, wait);
+
+  registerAgent("run_agent", "Send one prompt to an existing agent",
+    "Send one user prompt to an existing agent and return its reply or run ID. This does not create, configure, or schedule an agent. The run uses account credits and the agent can use its configured tools, subject to its existing approvals. If the result is still running, use get_run to read it.",
+    {
+      message: z.string().min(1).describe("Prompt to send"),
+      requestId: z.string().min(1).max(120).optional().describe("Reuse this ID to retry the same prompt without starting a duplicate run"),
+      wait: runWaitField,
+      steer: z.boolean().optional().describe("If true, deliver the prompt to the active run; otherwise queue it"),
+      from: z.string().optional().describe("Legacy sender field; v2 uses the authenticated account identity"),
+      allowDisconnected: z.boolean().optional().describe("Legacy v1 option; v2 does not support bypassing tool availability"),
+    }, { ...addAnn, openWorldHint: true }, async ({ message, requestId, wait, steer, allowDisconnected }, { entry, stub }, extra) => {
+      if (allowDisconnected) throw new ApiError(400, "invalid_request", "V2 does not support allowDisconnected; reconnect the agent's tools instead.");
+      const run = await startPreparedRun(env, ctx, runCreds, entry.id, {
+        prompt: message, idempotencyKey: requestId, whileRunning: steer ? "steer" : "queue", wait: false,
+      });
+      return followAndSummarizeRun(stub, entry, run,
+        resolveWaitMs({ waitSeconds: legacyWaitSeconds(wait) }, DEFAULT_WAIT_SECONDS), extra);
+    }, "agent:run");
+
   registerAgent("send_message", "Send message to agent",
-    `Send a prompt to an agent and wait for its turn to settle (streaming progress when requested). Returns reply text, structured output, usage, filesChanged, and pending inputs if status is input_required. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a turn still going then returns status running with taskId and cursor (not an error): keep polling task_status or get_run with that cursor until it settles. For long work pass wait: false and poll.`,
+    `Send one user prompt to an existing agent. Does not create, configure, or schedule an agent. A run uses account credits and can use the agent's configured tools, subject to its existing approvals. Returns reply text, structured output, usage, filesChanged, and pending inputs if status is input_required. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a turn still going then returns status running with taskId and cursor (not an error): keep polling task_status or get_run with that cursor until it settles. For long work pass wait: false and poll.`,
     {
       message: z.string().min(1).describe("Message / prompt to send to the agent"),
       requestId: z.string().min(1).max(120).optional()
@@ -1385,18 +1706,18 @@ export function createTenantMcpServer(
       requestId: z.string().min(1).optional().describe("Idempotency key / requestId (alternative to runId)"),
       byIdempotencyKey: z.boolean().optional()
         .describe("Look up runId as an idempotency key (default false unless requestId is used)"),
-      wait: z.boolean().optional().describe(`Wait for the run to settle if still running (default false; true waits up to ${DEFAULT_WAIT_SECONDS} s)`),
+      wait: z.union([z.boolean(), z.number().min(0).max(300)]).optional().describe(`Wait for the run to settle, or pass legacy seconds capped at ${MAX_WAIT_SECONDS}`),
       waitSeconds: waitSecondsSchema.optional(),
       cursor: eventCursorSchema.optional(),
     }, readAnn, async ({ runId, requestId, byIdempotencyKey, wait, waitSeconds, cursor }, agentCtx, extra) => {
       const lookupId = (runId ?? requestId)?.trim();
       if (!lookupId) throw new ApiError(400, "invalid_request", "Provide `runId` or `requestId`");
       return pollRun(agentCtx, { id: lookupId, byIdempotencyKey: Boolean(byIdempotencyKey || (!runId && requestId)) },
-        resolveWaitMs({ wait, waitSeconds }, 0), cursor, extra);
+        resolveWaitMs({ wait: typeof wait === "boolean" ? wait : undefined, waitSeconds: waitSeconds ?? (typeof wait === "number" ? legacyWaitSeconds(wait) : undefined) }, 0), cursor, extra);
     }, "agent:read");
 
   register("task_status", "Task status",
-    `Status of a task by its taskId: run:<agentKey>:<runId> (send_message, start_agent, get_run, delegate_task), swarm:<id> (fan_out) or workflow:<agentKey>:<id> (run_workflow). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}). A run returns status, the reply when settled, newEvents since cursor and the next cursor. A swarm returns state, progress { done, total, completed, failed, costUsd }, newItems (index, status, short summary, cost) settled since cursor and the next cursor. Status running is normal: call again with the returned cursor until the task is completed, failed, cancelled, input_required, stopped or idle. A reply is at most 40 KB, taskId, status and cursor first; a shortened field is named in truncated.`,
+    `Status of a task by its taskId: run:<agentKey>:<runId> (send_message, start_agent, get_run, delegate_task), swarm:<id> (fan_out) or workflow:<agentKey>:<id> (run_workflow). Long-polls up to waitSeconds (default ${TASK_STATUS_DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}). A run returns status, the reply when settled, newEvents since cursor and the next cursor. filesChangedCount counts distinct sandbox paths written, including .git. Use task_artifacts filesCount for the Git diff. A swarm returns state, progress { done, total, completed, failed, costUsd }, newItems (index, status, short summary, cost) settled since cursor and the next cursor. Status running is normal: call again with the returned cursor until the task is completed, failed, cancelled, input_required, stopped or idle. A reply is at most 40 KB, taskId, status and cursor first; a shortened field is named in truncated.`,
     {
       taskId: z.string().min(1).max(300).describe("Task handle: run:<agentKey>:<runId>, swarm:<id> or workflow:<agentKey>:<id>"),
       waitSeconds: waitSecondsSchema.optional(),
@@ -1733,11 +2054,17 @@ export async function servePerAgentMcp(
   const agentEntry = await getTenantStub(env, runCreds.tenantId).resolveAgent(agentId).catch(() => null);
   const agentName = agentEntry?.key || idOrKey;
 
-  const server = new McpServer({
-    name: "camelrun-agent",
-    title: agentName ? `CamelRun agent (${agentName})` : "CamelRun agent",
-    version: MCP_SERVER_VERSION,
-  });
+  const server = new McpServer(
+    {
+      name: "camelrun-agent",
+      title: agentName ? `CamelRun agent (${agentName})` : "CamelRun agent",
+      version: MCP_SERVER_VERSION,
+    },
+    {
+      capabilities: { resources: {}, prompts: {}, logging: {} },
+    },
+  );
+  registerMcpDocResources(server, publicOrigin, PER_AGENT_DOC_TOPICS);
 
   server.registerTool(
     "message",
@@ -1817,6 +2144,7 @@ export async function servePerAgentMcp(
     server,
     body,
     messages.some((m) => m?.method === "tools/call"),
+    isNotificationOrResponseOnly(messages),
     initialize && sessionId ? { "Mcp-Session-Id": sessionId } : {},
   );
   recordMcpAnswer(env, ctx, request, response, {

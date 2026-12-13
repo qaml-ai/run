@@ -33,6 +33,8 @@ import { GITHUB_TOKEN_AS_KEY, looksLikeGitHubToken } from "./lib/github-repos.ts
 import { DeadlineError, sleep, withTimeout } from "./lib/reliable.ts";
 import { isRunInFlight } from "./run-poll.ts";
 import { normalizeTaskNotify } from "./lib/task-notify.ts";
+import { resolveStarterPresetModel } from "./starter-credit.ts";
+import { platformCreditReserve } from "./tenant/shared.ts";
 import type { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, extractApiError, type AuthContext, type Env, type RpcStub, type RunRecord } from "./types.ts";
 
@@ -165,7 +167,12 @@ export async function startCodingTask(deps: StartCodingTaskDeps, raw: StartCodin
   });
   const credential = resolvedCred?.key ?? null;
 
-  const want = coderAgentInput({ preset, repo, credential, ...(modelArg ? { model: modelArg } : {}), mode });
+  const effectiveModel = await resolveStarterPresetModel({
+    explicitModel: modelArg,
+    configuredFirstParty: Boolean(platformCreditReserve(deps.env, deps.auth.tenantId)),
+    getProfile: typeof deps.tenantStub.getProfile === "function" ? () => deps.tenantStub.getProfile() : undefined,
+  });
+  const want = coderAgentInput({ preset, repo, credential, ...(effectiveModel ? { model: effectiveModel } : {}), mode });
   let agentId = existing?.id;
   let model = want.model;
   const state = await getState();

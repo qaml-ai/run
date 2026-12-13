@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Read one test path per line. Write shard-N.files in a fresh directory and print shard, seconds, file count.
+# Both runners supply their own discovery list. Timings only affect placement, never membership.
+set -euo pipefail
+export LC_ALL=C
+n=$1 dir=$2 loc=${3:-/dev/null} base=scripts/ci/v2-durations.tsv
+[[ $n =~ ^[1-9][0-9]*$ ]] || exit 2
+[[ -s $loc ]] || loc=/dev/null
+sort > "$dir/files"
+
+# Each file's time: the mean of its last 5 local measurements, else the committed one (ms).
+awk -F'\t' -v files="$dir/files" -v base="$base" '
+  FILENAME == files { want[$1] = 1; next }
+  FILENAME == base { b[$1] = $2; next }
+  { k = ++cnt[$1]; s[$1, k] = $2 }
+  END {
+    for (f in want) {
+      m = cnt[f]
+      if (m) {
+        t = 0
+        samples = m < 5 ? m : 5
+        for (k = m; k > m - samples; k--) t += s[f, k]
+        printf "%d\t%s\n", t / samples, f
+      } else if (f in b) printf "%d\t%s\n", b[f], f
+      else printf "?\t%s\n", f
+    }
+  }' "$dir/files" "$base" "$loc" > "$dir/known"
+# Files never measured get the median known time.
+med=$(awk '$1 != "?" {print $1}' "$dir/known" | sort -n | awk '{ v[NR] = $1 } END { print NR ? v[int((NR + 1) / 2)] : 1000 }')
+# Longest first, onto the least-loaded shard (ties: the lower shard).
+sed "s/^?/$med/" "$dir/known" | sort -t$'\t' -k1,1nr -k2,2 | awk -F'\t' -v n="$n" -v dir="$dir" '
+  { best = 1; for (j = 2; j <= n; j++) if (load[j] < load[best]) best = j
+    load[best] += $1; count[best]++; print $2 > (dir "/shard-" best ".files") }
+  END { for (j = 1; j <= n; j++) printf "%d %.2f %d\n", j, load[j] / 1000, count[j] }'
+
+# Compare the actual manifests with discovery, including multiplicity. An empty list would run node's default suite.
+for (( i = 1; i <= n; i++ )); do
+  [[ -s $dir/shard-$i.files ]] || { echo "Empty shard $i of $n" >&2; exit 1; }
+done
+sort "$dir"/shard-*.files | diff -u "$dir/files" -

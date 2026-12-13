@@ -19,7 +19,7 @@ why. Before, several paths quietly used something else. What changes for callers
   or not, must be priced (`model_price_unknown`). A failed key lookup is `503 provider_key_lookup_failed`.
   `active_seconds` is `null` for sessions with runs that have no recorded agent time, and a failed model request's
   `span.model_request_end` omits `model_usage` instead of reporting zeros.
-- **Decisions.** The default model is TypeSafe Jev 1.14. A question a chat model leaves without usable probabilities is
+- **Decisions.** The default model is `cloudflare/clef-2`. A question a chat model leaves without usable probabilities is
   `502 decision_answer_missing` (in a batch, that item's `error.code`), never a default or uniform answer.
 - **Images, speech, transcription.** No OpenAI key is `503 missing_provider_key` (no placeholder PNG, silent WAV or
   made-up transcript). The image model is the one named (`gpt-image-1` is no longer rewritten to

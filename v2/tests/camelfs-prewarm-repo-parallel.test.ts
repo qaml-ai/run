@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
+import { prewarmHooks } from "./helpers/worker-hooks.ts";
 import { after, describe, it } from "node:test";
 
 /**
@@ -8,26 +8,7 @@ import { after, describe, it } from "node:test";
  * first command's exec, whose commit the repository records, waits for the repository.
  */
 
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workers") {
-      return {
-        url: `data:text/javascript,${encodeURIComponent(`
-          export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
-          export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
-          export class WorkflowEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
-          export class RpcTarget {}
-          export const env = {};
-        `)}`,
-        shortCircuit: true,
-      };
-    }
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+const hooks = prewarmHooks();
 after(() => hooks.deregister());
 
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");

@@ -23,7 +23,7 @@ interface UsageState {
   since: string;
 }
 
-test("TenantDO ops aggregates: running totals via trigger, one-time backfill, daily-row pruning (usage-row prune off by default)", async (t) => {
+test("TenantDO ops aggregates: running totals via trigger, one-time backfill, daily-row pruning", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "camelrun-tenant-ops-agg-"));
   const config = join(dir, "wrangler.json");
   writeFileSync(
@@ -57,7 +57,7 @@ test("TenantDO ops aggregates: running totals via trigger, one-time backfill, da
   assert.match(since, /^\d{13}$/);
   assert.equal(await send<number>("schema-wake"), 0, "reopening the current schema writes no rows");
 
-  // Rows from before the trigger existed: an old agent (120 days, past the 90-day usage retention),
+  // Rows from before the trigger existed: an old agent (120 days),
   // a recent agent, and a purchase that must survive pruning.
   await send("legacy", {
     rows: [
@@ -110,8 +110,7 @@ test("TenantDO ops aggregates: running totals via trigger, one-time backfill, da
   );
   assert.equal(ops.topAgentUsage?.find((u) => u.agentId === "agt_c")?.endUsers, 2);
 
-  // Usage-row pruning is off by default (GET /v2/billing lists the newest 50 rows by age-agnostic
-  // order), so every ledger row is still there; the ops load changed no balance.
+  // Daily pruning leaves the ledger and balance intact.
   const afterOps = await send<ReadState>("read");
   assert.equal(afterOps.aggregates.pendingBackfill, false);
   assert.deepEqual(
@@ -125,7 +124,20 @@ test("TenantDO ops aggregates: running totals via trigger, one-time backfill, da
     "totals come from the aggregates, not a rescan",
   );
 
-  // A second load reads the same figures from the aggregates alone.
+  await t.test("cold snapshots write nothing after backfill or repair of inflated totals", async () => {
+    assert.equal(await send<number>("ops-wake"), 0);
+    assert.deepEqual(await send("read"), afterOps);
+
+    await send("inflate");
+    const inflated = await send<ReadState>("read");
+    assert.equal(inflated.aggregates.totals.find(r => r.kind === "usage")?.total_usd, -16);
+    assert.equal(inflated.aggregates.agentDaily.reduce((n, r) => n + r.responses, 0), 14);
+    assert.ok(await send<number>("ops-wake") > 0);
+    assert.deepEqual(await send("read"), afterOps);
+    assert.equal(await send<number>("ops-wake"), 0);
+    assert.deepEqual(await send("read"), afterOps);
+  });
+
   const ops2 = await send<TenantOpsSnapshot>("ops", { lookbackDays: 400 });
   assert.equal(ops2.ledgerSummary.usageUsd, 8);
   assert.equal(ops2.agentsRanCurrent, 3);

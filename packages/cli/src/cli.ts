@@ -236,7 +236,7 @@ async function login(flags: Flags, io: Io, print: Print) {
   if (!apiKey) {
     if (!process.stdin.isTTY) throw new UsageError("Usage: camelrun login --api-key cr_live_… (or run it in a terminal to paste the key)");
     const rl = createInterface({ input: process.stdin, output: process.stderr });
-    try { apiKey = (await rl.question("API key (create one at https://run.camelai.com/console): ")).trim(); } finally { rl.close(); }
+    try { apiKey = (await rl.question("API key (create one at https://run.camelai.com/console/api-keys): ")).trim(); } finally { rl.close(); }
   }
   if (!apiKey) throw new UsageError("No API key given");
   const url = flags.url || io.env.CAMELRUN_URL || DEFAULT_URL;

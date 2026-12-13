@@ -1060,6 +1060,28 @@ describe("E2E: Hosted Tenant MCP admin tools", () => {
     }
   });
 
+  it("shares masked Context.dev status and key management across REST and admin MCP", async () => {
+    const path = "/v2/providers/context";
+    const request = (method: string, suffix = "", body?: unknown) => h.fetch(path + suffix, {
+      method, bearer: adminKey, body: body ? JSON.stringify(body) : undefined,
+    });
+    assert.equal((await request("PUT", "", { apiKey: " " })).status, 400);
+    assert.equal((await request("PUT", "", { apiKey: "fixture", baseUrl: "https://example.org" })).status, 400);
+    assert.equal((await request("PUT", "", { apiKey: "fixture" })).status, 200);
+    const status = await callAdminTool("admin_providers_read", { action: "get_context" }, adminKey);
+    assert.equal(status.json.apiKeyConfigured, true);
+    assert.ok(!status.text.includes("fixture"));
+    assert.deepEqual(await (await request("GET")).json(), status.json);
+    assert.equal((await request("POST", "/oauth/start")).status, 503);
+    assert.equal((await request("GET", "/oauth/callback?state=invalid")).status, 400);
+    const write = (action: string) => callAdminTool("admin_providers_write", { action, provider: "context", confirm: true }, adminKey);
+    assert.equal((await write("start_context_oauth")).isError, true);
+    assert.equal((await write("disconnect_context_oauth")).json.deleted, true);
+    assert.equal((await write("delete_provider")).json.deleted, true);
+    assert.equal((await callAdminTool("admin_providers_read", { action: "get_context" }, adminKey)).json.apiKeyConfigured, false);
+    assert.equal((await request("DELETE")).status, 200);
+  });
+
   it("handles providers + key-scopes and enforces shared SSRF checks on baseUrl", async () => {
     const putP = await callAdminTool(
       "admin_providers_write",

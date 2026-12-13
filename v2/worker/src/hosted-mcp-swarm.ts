@@ -7,6 +7,7 @@
  * a normal result with where to poll next. A swarm's cursor is its completion sequence (items in the order they
  * settled, swarm/batch-engine.ts `getSwarmCompletions`), so polls resume exactly where the last one stopped.
  */
+import type { RawRegister } from "./lib/hosted-tool.ts";
 import { z } from "zod";
 import type { AgentDO } from "./agent-do.ts";
 import { getAgentStub } from "./agent/shared.ts";
@@ -52,19 +53,12 @@ export interface McpExtraLike {
   sendNotification?(notification: Record<string, unknown>): Promise<void>;
 }
 
-type ToolAnn = { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean; idempotentHint?: boolean };
-type RegisterFn = <S extends z.ZodRawShape>(
-  name: string, title: string, description: string, inputSchema: S, annotations: ToolAnn,
-  handler: (args: z.infer<z.ZodObject<S>>, extra: McpExtraLike) => Promise<unknown>,
-  options: { scope: string | readonly string[]; skipCap?: boolean },
-) => void;
-
 export interface SwarmToolDeps {
   env: Env;
   auth: AuthContext;
   tenantStub: TenantStub;
   publicOrigin: string;
-  register: RegisterFn;
+  register: RawRegister<McpExtraLike>;
   /** hosted-mcp.ts's run poll (as task_status on run: handles): the run's summary, task handle and cursor. */
   pollRunTask: (handle: { agentKey: string; runId: string }, waitMs: number, cursor: number | undefined, extra: McpExtraLike) => Promise<Record<string, unknown>>;
 }
@@ -186,7 +180,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       inputs: z.array(z.unknown()).min(1).max(FAN_OUT_MAX_ITEMS).optional().describe("Alias for items"),
       preset: z.string().min(1).optional().describe(`Worker preset (default ${FAN_OUT_DEFAULT_PRESET}, which can run commands; camelrun/research for web-only lookups; camelrun/plain for no tools)`),
       definition: z.string().min(1).optional().describe("Slug of one of your definitions to run as each worker (instead of a preset)"),
-      model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's or definition's, else the account default)"),
+      model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's or definition's, else the account default; $1 starter credit covers azure/gpt-6-luna)"),
       repo: z.union([
         z.string().min(1),
         z.strictObject({

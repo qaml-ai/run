@@ -1,8 +1,8 @@
 // PiAgentEngine usage and billing: slots, VM time, tool and browser usage, paid-tool admission, run admission, pending costs.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
-import { assertPlatformFunds, isInternalBilling, isStarterCreditModel, requestsDefaultModel } from "../starter-credit.ts";
-import { reportFundingBlocked, withFundingReport } from "../funding-guard.ts";
+import { assertPlatformFunds, isInternalBilling, isStarterCreditModel, requestsDefaultModel, STARTER_CREDIT_MODEL } from "../starter-credit.ts";
+import { reportFundingBlocked, starterCreditRefusal, withFundingReport } from "../funding-guard.ts";
 import { isMockModel } from "../lib/runtime-env.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { BROWSER_PRICE_USD_PER_HOUR, browserCostUsd, cdpBrowserProvider, cdpEndpointFromRecord, cloudflareBrowserProvider, type BrowserProvider, type BrowserUsage } from "../browser.ts";
@@ -16,9 +16,9 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig, type StartRunHints } from "../types.ts";
 import { deliverDueSettlements, enqueueSettlement, readRunBilling, type OwedSettlement } from "./settlement-outbox.ts";
 import type { VmSize } from "../lib/vm-size.ts";
-import { platformSearchCredentials, WebSearchError, type SearchCredentialResolver, type SearchOutcome } from "./web-search.ts";
+import { platformSearchCredentials, WebSearchError, type SearchCredentialResolver, type SearchOutcome } from "./web/search.ts";
 import type { BillingUsageEvent } from "./extensions.ts";
-import { assertPlatformModelPriced, calculateVmCostUsd, assertModelCostResolved, mergeCostSource, resolveTenantByokProvider } from "./models.ts";
+import { assertPlatformModelPriced, byokUsageCost, calculateVmCostUsd, assertModelCostResolved, mergeCostSource, resolveTenantByokProvider } from "./models.ts";
 import { type ActiveRunTracker, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
 import { updateRepoCommit } from "./engine-extensions.ts";
 import { pinLegacyModel } from "./engine-models.ts";
@@ -150,13 +150,28 @@ export function enqueueToolUsageEvent(t: Engine, cfg: AgentConfig, tracker: Acti
   );
 }
 
+// MONEY: provider credits are informational. Direct reads are free.
+export function recordFreeWebTool(t: Engine, tool: "web_fetch" | "web_extract" | "web_screenshot",
+  provider: string, callId: string, tracker: ActiveRunTracker | null, credits?: number) {
+  if (!tracker) return;
+  const counter = { web_fetch: "webFetches", web_extract: "webExtracts", web_screenshot: "webScreenshots" } as const;
+  const field = counter[tool];
+  tracker.usage[field] = (tracker.usage[field] ?? 0) + 1;
+  enqueueToolUsageEvent(t, t.host.getConfig(), tracker, tool + "_" + encodeURIComponent(callId), {
+    kind: tool, model: tool + ":" + provider, provider, callId, costUsd: 0,
+    billingMode: provider === "context" || provider === "firecrawl" ? "byok" : "platform",
+    ...(credits !== undefined ? { credits } : {}),
+  });
+  persistTrackerProgress(t, tracker);
+}
+
 /**
  * MONEY: one answered web search on the platform's key, at its provider's price. It is a platform cost whatever the
  * run's model billing is: in a platform-billed run it joins the run's `costUsd` (settled with the run, counted by its
  * spend limit); a BYOK run's settlement bills only VM and agent time, so there it is owed as its own settlement (and
  * still shown in the run's usage). Outside a run it is owed on its own.
  */
-export function recordWebSearch(t: Engine, outcome: Pick<SearchOutcome, "provider" | "billing" | "priceUsd" | "fallbackFrom">, callId: string, tracker: ActiveRunTracker | null): void {
+export function recordWebSearch(t: Engine, outcome: Pick<SearchOutcome, "provider" | "billing" | "priceUsd" | "fallbackFrom" | "usage">, callId: string, tracker: ActiveRunTracker | null): void {
   const { provider, priceUsd } = outcome;
   const cfg = t.host.readConfigOrNull();
   // $0 is a search on the tenant's own key (counted below, never billed); anything else not billable is logged.
@@ -181,6 +196,7 @@ export function recordWebSearch(t: Engine, outcome: Pick<SearchOutcome, "provide
         ? { fallbackFrom: outcome.fallbackFrom.map((failure) => ({ provider: failure.provider, code: failure.code })) }
         : {}),
       searches: 1,
+      ...outcome.usage,
       billingMode: outcome.billing === "tenant" ? "byok" : "platform",
       costUsd: priceUsd,
       callId,
@@ -304,9 +320,9 @@ export function recordBrowserUsage(t: Engine, usage: BrowserUsage, callId: strin
  * An interactive session's one `usage.tool_recorded` browser event, sent when its time is billed at close wherever that
  * is (the opening run, a later run, the idle reaper, the opening run's end, agent delete), on the identity stored when
  * it opened: `runId` is the opening run, `closedInRunId` a later run it closed in, `closedBy` how it closed, `idleMs`
- * its open time with no action in flight. Its id is
- * the one a close in the opening run always had (`evt_usage_browser_session%3A<id>_0_<openingRunId>`), so a retried
- * bill or delivery is one event. A session opened by a run without an actor sends none, as that run's model responses.
+ * its open time with no action in flight.
+ * The instance id survives retries and distinguishes reopens. Older bills keep their original 0.
+ * Sessions opened without an actor send no event.
  */
 export function enqueueSessionUsageEvent(t: Engine, cfg: AgentConfig, session: SessionBill, fields: { callId: string; costUsd: number } & Record<string, unknown>): void {
   const { identity, ownerRunId, runId } = session;
@@ -322,12 +338,13 @@ export function enqueueSessionUsageEvent(t: Engine, cfg: AgentConfig, session: S
       context: identity.context,
       ...(identity.keyScope ? { keyScope: identity.keyScope } : {}),
       ...fields,
+      ...session.providerUsage,
       closedBy: session.closedBy,
       idleMs: session.idleMs,
       cost: { usd: fields.costUsd, source: "catalog" },
     },
     {
-      eventId: `evt_usage_browser_${encodeURIComponent(fields.callId)}_0_${ownerRunId}`,
+      eventId: `evt_usage_browser_${encodeURIComponent(fields.callId)}_${session.instanceId ?? 0}_${ownerRunId}`,
       retry: "server_errors",
       outlivesAgent: session.closedBy === "agent_delete",
     },
@@ -360,10 +377,19 @@ export async function admitPaidTool(t: Engine, priceUsd = 0): Promise<void> {
   const tracker = toolTracker(t);
   const profile = await getTenantStub(t.host.env, cfg.tenantId).getProfile();
   const billingModel = tracker?.usage.byok ? undefined : tracker?.billingModel;
+  const configuredFirstParty = Boolean(platformCreditReserve(t.host.env, cfg.tenantId));
   await withFundingReport(t.host.env, { tenantId: cfg.tenantId, model: billingModel, billing: tracker?.usage.byok ? "byok" : "platform", surface: "tool" }, () => {
-    const available = assertPlatformFunds(profile, billingModel, Boolean(platformCreditReserve(t.host.env, cfg.tenantId)));
+    const available = assertPlatformFunds(profile, billingModel, configuredFirstParty);
     const incurred = tracker && !tracker.usage.byok ? tracker.usage.costUsd : 0;
     if (incurred >= available || priceUsd > available - incurred) {
+      const starter = profile?.starterCreditUsd ?? 0;
+      const cash = Math.max(0, profile?.balanceUsd ?? 0);
+      const modelFunds = cash + (isStarterCreditModel(billingModel) ? starter : 0);
+      if (!isInternalBilling(profile, configuredFirstParty) && starter > 0 && (incurred >= modelFunds || priceUsd > modelFunds - incurred)) {
+        throw new ApiError(402, "insufficient_credits", starterCreditRefusal(starter, billingModel, STARTER_CREDIT_MODEL), {
+          starterCreditModel: STARTER_CREDIT_MODEL,
+        });
+      }
       throw new ApiError(402, "insufficient_credits", "Insufficient platform credit or monthly headroom for this tool");
     }
   });
@@ -385,6 +411,9 @@ export async function browserProviderFor(t: Engine, cfg: AgentConfig): Promise<B
         return provider.quickAction(action, payload, engine, opts);
       },
     };
+  }
+  if (setting.provider === "browser-use") {
+    throw new ApiError(400, "browser_engine_unsupported", "browser_engine_unsupported: Browser Use requires browser_open with the URL, then session tools without a URL. Finish with browser_close.");
   }
   return cdpBrowserProvider(await cdpEndpointFor(t, cfg));
 }
@@ -531,16 +560,24 @@ export async function assertVmComputeCredits(t: Engine, cfg: AgentConfig) {
     return { isByok, model: cfg.model };
   }
   if (isByok) {
+    if ((profile?.starterCreditUsd ?? 0) > 0) {
+      return { isByok, model: cfg.model };
+    }
     const infra = await tenantStub.getInfraCredit().catch(() => null);
     if ((infra?.remainingUsd ?? 0) > 0) {
       return { isByok, model: cfg.model };
     }
   }
-  const error = new ApiError(
-    402,
-    "insufficient_credits",
-    "Tenant balance is exhausted. Top up credits or add infra credit before running VM compute.",
-  );
+  const starter = profile?.starterCreditUsd ?? 0;
+  const error = !isByok && starter > 0
+    ? new ApiError(402, "insufficient_credits", starterCreditRefusal(starter, cfg.model, STARTER_CREDIT_MODEL), {
+        starterCreditModel: STARTER_CREDIT_MODEL,
+      })
+    : new ApiError(
+        402,
+        "insufficient_credits",
+        "Tenant balance is exhausted. Top up credits or add infra credit before running VM compute.",
+      );
   await reportFundingBlocked(t.host.env, error, report);
   throw error;
 }
@@ -549,24 +586,31 @@ export async function assertVmComputeCredits(t: Engine, cfg: AgentConfig) {
  * MONEY: a platform-billed response whose cost is pending (OpenRouter reported none) or unknown is owed through the
  * outbox; TenantDO reads the exact cost afterwards, or alerts and pauses the model. Never billed at a guess.
  */
-export async function owePendingCost(t: Engine, cfg: AgentConfig, ev: BillingUsageEvent, key: string, actor?: string): Promise<void> {
-  await owe(t, {
-    refId: `cost:${cfg.id}:${key}`,
-    tenantId: cfg.tenantId,
-    kind: "pending_cost",
-    input: {
-      responseCount: 0,
-      model: `${ev.provider}/${ev.model}`,
-      inputTokens: 0,
-      outputTokens: 0,
-      vmMs: 0,
-      costUsd: 0,
-      generationId: ev.costPending?.generationId ?? null,
-      note: `Agent ${cfg.key} (${cfg.id}) ${ev.costPending?.generationId ? `generation ${ev.costPending.generationId}` : "unpriced response"}`,
-      agentId: cfg.id,
-      ...(actor ? { actor } : {}),
-    },
-  });
+export async function owePendingCost(t: Engine, cfg: AgentConfig, ev: BillingUsageEvent, key: string, actor?: string, spend?: ActiveRunTracker["generationSpend"]): Promise<void> {
+  const charges = [ev.costPending ?? { generationId: null }];
+  if (ev.costPending?.retry) charges.push(ev.costPending.retry);
+  // Enqueue both debts before awaiting either delivery. The first keeps its existing idempotency key.
+  await Promise.all(charges.map(({ generationId, estimateUsd }, i) => {
+    const refId = `cost:${cfg.id}:${key}${i ? ":retry" : ""}`;
+    if (spend) spend.estimates[refId] = estimateUsd ?? 0;
+    return owe(t, {
+      refId,
+      tenantId: cfg.tenantId,
+      kind: "pending_cost",
+      input: {
+        responseCount: 0,
+        model: `${ev.provider}/${ev.model}`,
+        inputTokens: 0,
+        outputTokens: 0,
+        vmMs: 0,
+        costUsd: 0,
+        generationId,
+        note: `Agent ${cfg.key} (${cfg.id}) ${generationId ? `generation ${generationId}` : "unpriced response"}`,
+        agentId: cfg.id,
+        ...(actor ? { actor } : {}),
+      },
+    });
+  }));
 }
 
 export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Promise<void> {
@@ -576,7 +620,7 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
   const response = ev.responseIndex ? `:${ev.responseIndex}` : "";
   if (!tracker) {
     if (!ev.standaloneCompaction) return;
-    if (ev.inputTokens <= 0 && ev.outputTokens <= 0 && ev.costUsd <= 0) return;
+    if (ev.inputTokens <= 0 && ev.outputTokens <= 0 && ev.costUsd <= 0 && !ev.costPending) return;
     const cfg = t.host.getConfig();
     const { isByok } = ev.standaloneCompaction;
     const costUsd = isByok ? 0 : ev.costUsd;
@@ -610,11 +654,13 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
   if (ev.cacheWriteTokens) {
     tracker.usage.cacheWriteTokens = (tracker.usage.cacheWriteTokens ?? 0) + ev.cacheWriteTokens;
   }
-  tracker.usage.costUsd = Number((tracker.usage.costUsd + ev.costUsd).toFixed(8));
-  tracker.usage.costSource = mergeCostSource(tracker.usage.costSource, ev.costSource);
+  const { costUsd, costSource } = tracker.usage.byok ? byokUsageCost(`${ev.provider}/${ev.model}`, ev) : ev;
+  tracker.usage.costUsd = Number((tracker.usage.costUsd + costUsd).toFixed(8));
+  tracker.usage.costSource = mergeCostSource(tracker.usage.costSource, costSource);
   if (ev.reasoningRetried) tracker.usage.reasoningRetries = (tracker.usage.reasoningRetries ?? 0) + 1;
   if ((ev.costPending || ev.costUnknown) && !tracker.usage.byok) {
-    await owePendingCost(t, cfg, ev, `${tracker.runId}:${ev.taskId}${response}`, tracker.actor);
+    if (tracker.spendLimitUsd !== null) tracker.generationSpend ??= { estimates: {}, confirmedUsd: 0 };
+    await owePendingCost(t, cfg, ev, `${tracker.runId}:${ev.taskId}${response}`, tracker.actor, tracker.generationSpend);
   }
 
   if (tracker.actor) {
@@ -630,7 +676,7 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
         input: ev.inputTokens,
         output: ev.outputTokens,
         cacheRead: ev.cacheReadTokens,
-        cost: { usd: ev.costUsd, source: ev.costSource ?? "catalog" },
+        cost: { usd: costUsd, source: costSource ?? "catalog" },
       });
     });
     void t.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));

@@ -1,0 +1,1 @@
+CE-115 fixed inflated tenant spending and agent response counts in ops. Cold starts scheduled the same ledger backfill repeatedly. The first ops snapshot rebuilds the totals once from the credit ledger and records completion permanently. Account balances and ledger entries are unchanged.

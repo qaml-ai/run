@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
+import { containerHooks } from "./helpers/worker-hooks.ts";
 import { after, describe, it } from "node:test";
 import type { SandboxEnvironment } from "../worker/src/lib/sandbox-env.ts";
 
@@ -11,24 +11,7 @@ import type { SandboxEnvironment } from "../worker/src/lib/sandbox-env.ts";
  * zero retries.
  */
 
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workers") {
-      return {
-        url: `data:text/javascript,${encodeURIComponent(`
-          export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
-          export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
-          export class RpcTarget {}
-        `)}`,
-        shortCircuit: true,
-      };
-    }
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+const hooks = containerHooks();
 after(() => hooks.deregister());
 
 const { CamelfsContainerDO, DAEMON_PROTOCOL, environmentHolderName } = await import("../worker/src/camelfs/container-do.ts");

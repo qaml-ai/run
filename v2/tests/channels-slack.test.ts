@@ -1,3 +1,4 @@
+import { ctxFor, json, stubFetch } from "./helpers/channel-adapter.ts";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -12,42 +13,12 @@ import {
   slackAdapter, slackInternals, slackManifest, slackManifestUrl,
 } from "../worker/src/channels/adapters/slack.ts";
 import { telegramAdapter } from "../worker/src/channels/adapters/telegram.ts";
-import { createEgressFetch } from "../worker/src/channels/egress.ts";
-import type { ChannelAdapter, Ctx, RawRequest } from "../worker/src/channels/contract.ts";
+import type { Ctx, RawRequest } from "../worker/src/channels/contract.ts";
 
 const TG_TOKEN = "123456:AAbbCCddEEffGGhhIIjjKKllMMnnOOppQQ";
 const SLACK_TOKEN = "xoxb-1111-2222-abcdefghijkl";
 const SLACK_SECRET = "0123456789abcdef0123456789abcdef";
 const OAUTH_URL = "https://auth.example/authorize?state=st_1&client_id=acme&redirect_uri=https%3A%2F%2Fa.example%2Fcb";
-
-type Call = { url: string; method: string; headers: Headers; body: string };
-
-/** A stub platform: records every request (after the egress gateway substituted secrets) and answers from `reply`. */
-function stubFetch(reply: (call: Call) => Response | Promise<Response>) {
-  const calls: Call[] = [];
-  const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const request = new Request(input, init);
-    const call = { url: request.url, method: request.method, headers: request.headers, body: request.body ? await request.text() : "" };
-    calls.push(call);
-    return reply(call);
-  }) as typeof fetch;
-  return { calls, fetcher };
-}
-
-function ctxFor(adapter: ChannelAdapter, secrets: Record<string, string>, fetcher: typeof fetch, extra: Partial<Ctx> = {}): Ctx {
-  return {
-    channelId: "ch_t.1",
-    settings: {},
-    account: {},
-    secret: name => `{{secret.${name}}}`,
-    fetch: createEgressFetch({ manifest: adapter.manifest, secrets, fetcher }),
-    log: () => {},
-    ...extra,
-  };
-}
-
-const json = (body: unknown, init: ResponseInit = {}) =>
-  new Response(JSON.stringify(body), { ...init, headers: { "content-type": "application/json", ...(init.headers ?? {}) } });
 
 describe("slack adapter", () => {
   const sign = (body: string, ts = String(Math.floor(Date.now() / 1000))): RawRequest => ({

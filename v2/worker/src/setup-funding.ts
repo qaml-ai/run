@@ -13,7 +13,7 @@ import { withFundingReport } from "./funding-guard.ts";
 import { isMockModel } from "./lib/runtime-env.ts";
 import { concreteModelId } from "./model-ids.ts";
 import { resolveTenantByokProvider } from "./pi/models.ts";
-import { assertPlatformFunds } from "./starter-credit.ts";
+import { assertPlatformFunds, requestsDefaultModel } from "./starter-credit.ts";
 import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import type { Env } from "./types.ts";
@@ -24,8 +24,19 @@ export async function assertSetupFunding(
   rawModel: string,
   opts: { surface: string; keyScope?: string | null },
 ): Promise<void> {
+  if (platformCreditReserve(env, tenantId)) return;
+  if (requestsDefaultModel(rawModel)) {
+    // Resolve camelrun/default / omitted model through the tenant's starter-aware default before funding checks.
+    const billing = await getTenantStub(env, tenantId).getProfile();
+    const model = concreteModelId(billing?.effectiveDefaultModel ?? billing?.defaultModel, env);
+    if (isMockModel(model)) return;
+    const { isByok } = await resolveTenantByokProvider(env, tenantId, model, undefined, opts.keyScope ?? null);
+    if (isByok) return assertByokInfraFunds(env, tenantId, billing?.balanceUsd);
+    await withFundingReport(env, { tenantId, model, billing: "platform", surface: opts.surface }, () => assertPlatformFunds(billing, model));
+    return;
+  }
   const model = concreteModelId(rawModel, env);
-  if (isMockModel(model) || platformCreditReserve(env, tenantId)) return;
+  if (isMockModel(model)) return;
   // Both reads at once: session create is on the facades' latency path.
   const [{ isByok }, billing] = await Promise.all([
     resolveTenantByokProvider(env, tenantId, model, undefined, opts.keyScope ?? null),

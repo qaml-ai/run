@@ -5,6 +5,7 @@
  * (iss via discovery, signature and alg, typ, aud, nbf/exp, resource, aud_tenant, caller, scope, jti replay).
  * Nothing external is called; keys are generated here.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -646,8 +647,7 @@ describe("wag exchange: a Managed Agents session end to end", () => {
         ADMIN_SECRET, VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!", CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default",
         WAG_ISSUER_BASE_URL: `${workerUrl}/v2`, WAG_SIGNING_PRIVATE_JWK: signer,
       },
-      durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }, { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" }] },
-      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }, { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] }],
+      ...agentBindings(),
     }));
     worker = await unstable_startWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1", port }, logLevel: "none" } });
     for (let i = 0; i < 150 && !(await fetch(`${workerUrl}/healthz`).catch(() => null))?.ok; i++) await new Promise((r) => setTimeout(r, 100));

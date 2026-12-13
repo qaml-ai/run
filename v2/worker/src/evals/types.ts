@@ -155,6 +155,7 @@ export interface EvalVariantConfig {
   thinkingLevel?: string;
   network?: unknown;
   webTools?: unknown;
+  webProviders?: unknown;
   sandbox?: unknown;
   instanceType?: string;
   keyScope?: string | null;

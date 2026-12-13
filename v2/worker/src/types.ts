@@ -20,7 +20,7 @@ import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
 import type { CamelfsObjectIndexDO } from "./camelfs/object-index.ts";
 import type { SignupGuardDO } from "./signup-guard-do.ts";
 import type { BrowserConfig } from "./browser.ts";
-import type { SearchConfig } from "./pi/web-search.ts";
+import type { SearchConfig } from "./pi/web/search.ts";
 import type { NetworkPolicy } from "./lib/network-policy.ts";
 import type { WebToolsPolicy } from "./lib/web-tool-policy.ts";
 
@@ -166,6 +166,8 @@ export interface Env {
   /** Tests only: GitHub API override (default https://api.github.com). */
   GITHUB_API_URL?: string;
   /** The console's GitHub OAuth app (the ingress's values): a GitHub proof must be a token issued to this app. */
+  CONTEXT_OAUTH_CLIENT_ID?: string;
+  CONTEXT_OAUTH_CLIENT_SECRET?: string;
   GITHUB_CLIENT_ID?: string;
   GITHUB_CLIENT_SECRET?: string;
   SCAN_LOGIN_ADMIN_TOKEN?: string;
@@ -244,6 +246,8 @@ export interface Env {
   /** Interactive Kitesurf sessions: Browser Run's CDP endpoint needs the account and an API token (only the Browser Run Write permission). */
   BROWSER_RUN_ACCOUNT_ID?: string;
   BROWSER_RUN_API_TOKEN?: string;
+  BROWSER_USE_API_KEY?: string;
+  BROWSER_USE_PRICE_PER_HOUR_USD?: string;
   OPENAI_API_KEY?: string;
   AZURE_OPENAI_SOL_ENDPOINT?: string;
   AZURE_OPENAI_SOL_API_KEY?: string;
@@ -255,7 +259,7 @@ export interface Env {
   ANTHROPIC_API_KEY?: string;
   GEMINI_API_KEY?: string;
   OPENROUTER_API_KEY?: string;
-  /** web_search's default provider (`v2/worker/src/pi/web-search.ts`); unset: cloudflare-ceramic. */
+  /** web_search's default provider (`v2/worker/src/pi/web/search.ts`); unset: cloudflare-ceramic. */
   WEB_SEARCH_DEFAULT_PROVIDER?: string;
   /** Platform keys of the direct web_search providers `exa`, `brave` and `parallel`. */
   EXA_API_KEY?: string;
@@ -327,6 +331,8 @@ export type BuiltinSuite =
   | "workflows"
   | "web_search"
   | "web_fetch"
+  | "web_extract"
+  | "web_screenshot"
   | "human"
   | "skills"
   | "tool_search"
@@ -559,7 +565,8 @@ export interface AgentConfig {
   builtins: BuiltinSuite[];
   /**
    * When set, a builtin tool (one a `builtins` suite adds) is registered only if its name is listed: the others do not
-   * exist for the model or for direct and workflow tool calls. Custom, MCP and skill tools are not affected.
+   * exist for the model or for direct and workflow tool calls. Includes camelrun.decide and camelrun.extract.
+   * Custom, MCP and skill tools are not affected.
    */
   builtinTools?: string[];
   /** Egress limits for the sandbox, web_fetch and web_search (`lib/network-policy.ts`). Absent: unrestricted. */
@@ -584,8 +591,9 @@ export interface AgentConfig {
   dreaming: DreamingConfig;
   /** Absent: the history tools are on. `{ enabled: false }` turns them (and the index) off. */
   history?: HistoryConfig;
-  /** Where the browser tools run: Cloudflare Browser Run (default; `engine` picks the default engine) or the account's own `cdp` browser. */
+  /** Where the browser tools run: Cloudflare Browser Run (default; `engine` picks the default engine), Browser Use or the account's own `cdp` browser. */
   browser?: BrowserConfig;
+  webProviders?: WebProviders;
   /** Which provider web_search uses (default: WEB_SEARCH_DEFAULT_PROVIDER, else cloudflare-ceramic), and an opt-in fallback list. */
   search?: SearchConfig;
   /** Set on an adapter channel's agents: the channel they answer on (gives them send_channel_message). */
@@ -694,8 +702,9 @@ export interface AgentUpsertInput {
   dreaming?: Partial<DreamingConfig>;
   /** `{ enabled: false }` opts the agent out of the history tools; `{ enabled: true }` or `null` is the default (on). */
   history?: { enabled?: boolean } | null;
-  /** `{ provider: "cloudflare", engine?: "kitesurf" | "chromium" }` or `{ provider: "cdp" }`; `null` clears it. */
+  /** `{ provider: "cloudflare", engine?: "kitesurf" | "chromium" }` or `{ provider: "cdp" | "browser-use" }`; `null` clears it. */
   browser?: BrowserConfig | null;
+  webProviders?: WebProviders | null;
   /** `{ provider?, fallback? }` for web_search; `null` clears it. */
   search?: SearchConfig | null;
   /** `{ readOnly?: boolean, readOnlyPaths?: string[], sessionDir?: boolean, memoryDir?: boolean, rootUsers?: boolean }` (`rootUsers` is deprecated, always-on on Cloudflare sandboxes); `null` makes the workspace writable again. */
@@ -783,6 +792,9 @@ export interface RunUsage {
   agentMs?: number;
   /** web_search calls a provider answered, and what they cost (included in `costUsd`; $0 on the tenant's own key). */
   webSearches?: number;
+  webFetches?: number;
+  webExtracts?: number;
+  webScreenshots?: number;
   webSearchUsd?: number;
   /**
    * Browser tool calls (Browser Run responses), the browser time Cloudflare reported for them, and what it cost at
@@ -943,13 +955,30 @@ export function isConsoleSignInKeyName(name: string): boolean {
 
 export type SetupState = "skipped" | "done";
 
-export type AccountSettingsPatch = { defaultModel?: string | null; setup?: SetupState | null };
+export type WebProvider = "context" | "firecrawl";
+export interface WebProviders { enabled?: boolean; order?: WebProvider[] }
+
+export function normalizeWebProviders(raw: unknown): WebProviders | null {
+  if (raw === null) return null;
+  const v = raw as WebProviders;
+  if (!v || typeof v !== "object" || Array.isArray(v) ||
+      Object.keys(v).some(k => k !== "enabled" && k !== "order") ||
+      (v.enabled !== undefined && typeof v.enabled !== "boolean") ||
+      (v.order !== undefined && (!Array.isArray(v.order) || !v.order.length ||
+        new Set(v.order).size !== v.order.length || v.order.some(p => p !== "context" && p !== "firecrawl")))) {
+    throw new ApiError(400, "invalid_request", "webProviders expects enabled (boolean) and/or order (unique list of context, firecrawl), or null");
+  }
+  return v;
+}
+
+export type AccountSettingsPatch = { webProviders?: WebProviders | null; defaultModel?: string | null; setup?: SetupState | null };
 
 export function accountSettingsPatch(body: unknown): AccountSettingsPatch {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new ApiError(400, "invalid_request", "Settings must be an object");
   }
   const patch: AccountSettingsPatch = {};
+  if ("webProviders" in body) patch.webProviders = normalizeWebProviders(body.webProviders);
   if ("defaultModel" in body) {
     const value = body.defaultModel;
     if (value !== null && (typeof value !== "string" || !value.trim() || value.trim().length > 200)) {
@@ -1156,8 +1185,10 @@ export class ApiError extends Error {
   readonly unavailableReason?: string;
   /** With code `model_retired`: the model to move to (named only; never run in the retired model's place). */
   readonly replacement?: string;
+  /** With code `insufficient_credits` on a starter-credit account: the model covered by starter credit. */
+  readonly starterCreditModel?: string;
 
-  constructor(status: number, code: string, message: string, extra?: { retryAfterSeconds?: number; providerError?: string; unavailableReason?: string; replacement?: string; cause?: unknown }) {
+  constructor(status: number, code: string, message: string, extra?: { retryAfterSeconds?: number; providerError?: string; unavailableReason?: string; replacement?: string; starterCreditModel?: string; cause?: unknown }) {
     super(message, extra?.cause !== undefined ? { cause: extra.cause } : undefined);
     this.name = "ApiError";
     this.status = status;
@@ -1166,6 +1197,7 @@ export class ApiError extends Error {
     if (extra?.unavailableReason) this.unavailableReason = extra.unavailableReason;
     if (extra?.replacement) this.replacement = extra.replacement;
     if (extra?.providerError) this.providerError = extra.providerError;
+    if (extra?.starterCreditModel) this.starterCreditModel = extra.starterCreditModel;
   }
 }
 
@@ -1175,7 +1207,7 @@ export class ApiError extends Error {
  */
 export function extractApiError(
   err: unknown,
-): { status: number; code: string; message: string; retryAfterSeconds?: number; providerError?: string; unavailableReason?: string; replacement?: string } | null {
+): { status: number; code: string; message: string; retryAfterSeconds?: number; providerError?: string; unavailableReason?: string; replacement?: string; starterCreditModel?: string } | null {
   if (err instanceof ApiError) {
     return {
       status: err.status,
@@ -1185,10 +1217,11 @@ export function extractApiError(
       ...(err.unavailableReason ? { unavailableReason: err.unavailableReason } : {}),
       ...(err.replacement ? { replacement: err.replacement } : {}),
       ...(err.providerError ? { providerError: err.providerError } : {}),
+      ...(err.starterCreditModel ? { starterCreditModel: err.starterCreditModel } : {}),
     };
   }
   if (err && typeof err === "object") {
-    const record = err as { status?: unknown; code?: unknown; message?: unknown; retryAfterSeconds?: unknown; providerError?: unknown; unavailableReason?: unknown; replacement?: unknown };
+    const record = err as { status?: unknown; code?: unknown; message?: unknown; retryAfterSeconds?: unknown; providerError?: unknown; unavailableReason?: unknown; replacement?: unknown; starterCreditModel?: unknown };
     if (typeof record.status === "number" && typeof record.code === "string") {
       return {
         status: record.status,
@@ -1201,6 +1234,7 @@ export function extractApiError(
         ...(typeof record.unavailableReason === "string" ? { unavailableReason: record.unavailableReason } : {}),
         ...(typeof record.replacement === "string" ? { replacement: record.replacement } : {}),
         ...(typeof record.providerError === "string" ? { providerError: record.providerError } : {}),
+        ...(typeof record.starterCreditModel === "string" ? { starterCreditModel: record.starterCreditModel } : {}),
       };
     }
   }

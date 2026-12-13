@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { modelPriceStatus } from "../worker/src/pi/models.ts";
+import { isReasoningModel, modelPriceStatus } from "../worker/src/pi/models.ts";
 
 test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1 model catalog", async (t) => {
   const captured: Array<{ path: string; body: Record<string, unknown> }> = [];
@@ -111,6 +111,8 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
       "openai/gpt-5.4",
       "openai/gpt-5.3-codex",
       "openai/gpt-6.2-sol",
+      "openai/gpt-6.3-astra",
+      "gpt-6.3-astra",
       "openai/o3",
       "openai/o4-mini",
       "openai/gpt-4.1",
@@ -447,7 +449,7 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
     });
     const headers = { Authorization: `Bearer ${owner.apiKey}` };
 
-    type View = { id: string; provider: string; available: boolean; unavailableReason?: string };
+    type View = import("../worker/src/models.ts").V2ModelView;
     const list = async (query: string): Promise<View[]> => {
       const res = await worker.fetch(`${origin}/v2/models${query}`, { headers });
       assert.equal(res.status, 200);
@@ -461,6 +463,14 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
     for (const id of ["openai/gpt-5", "openai/gpt-5.4", "openai/gpt-5-mini", "openai/gpt-5.3-codex", "openai/gpt-6.2-sol", "openai/o3", "openai/gpt-4.1"]) {
       assert.ok(openaiModels.some((m) => m.id === id), `missing ${id}`);
     }
+    const astra = openaiModels.find((m) => m.id === "openai/gpt-6.3-astra");
+    assert.ok(astra);
+    assert.equal(astra.provider, "openai");
+    assert.equal(astra.contextWindow, 1_050_000);
+    assert.equal(astra.maxTokens, 128_000);
+    assert.deepEqual(astra.input, ["text", "image"]);
+    assert.equal(astra.reasoning, true);
+    assert.equal(isReasoningModel("gpt-6.3-astra"), true);
     // Retired ids keep their billing rows but are not offered; chat-latest is refused for the platform's key.
     const allOpenai = await list("?provider=openai&include=unavailable");
     for (const id of ["o1", "o1-pro", "o3-mini", "o4-mini", "gpt-4", "gpt-4-turbo", "gpt-4.1-nano", "gpt-4o-2024-05-13", "gpt-5-chat-latest", "gpt-5.3-codex-spark"]) {

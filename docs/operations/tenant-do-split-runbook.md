@@ -39,7 +39,7 @@ namespace ids unchanged, and no `tenant_binding_pending` observed. PR #1699 merg
   (`--main worker/wrangler.production.jsonc --tenant worker/wrangler.production-tenant.jsonc --step f1|f2|r2|r3|cancel`,
   plus `--peer worker/wrangler.production-camelfs.jsonc --step rebind-main|rebind-target`; `f3` and `f4` are the
   committed `main` and `tenant` configs). The rehearsal used the same script.
-- `v2/worker/src/tenant/transfer-window.ts` and `v2/worker/src/tenant-rpc.ts` protect the transfer window: a TenantDO
+- `v2/worker/src/lib/transfer-window.ts` and `v2/worker/src/tenant-rpc.ts` protect the transfer window: a TenantDO
   woken on a version without `TENANT_DO` (step `f2`) answers a retryable `503 tenant_binding_pending` on methods that
   need `TENANT_DO` (`createRoutedChannel`, `deleteRoutedChannel`, `createScanLoginAccount`, `fireCompatTimers`) and
   resets itself once via `ctx.abort` 50 ms later so its next call wakes on step `f4`. Callers using `getTenantStub`

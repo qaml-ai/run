@@ -98,6 +98,7 @@ class AgentConfig(TypedDict, total=False):
     tools: List[ToolDefinition]
     mcpServers: List[McpServerConfig]
     builtins: List[str]
+    builtinTools: Optional[List[str]]  # Includes camelrun.decide and camelrun.extract.
     skills: List[str]
     approvalRequired: List[str]
     queue: JSONObject

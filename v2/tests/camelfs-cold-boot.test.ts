@@ -1,15 +1,13 @@
+import { buildLocalContainers, startContainerWorker } from "./helpers/container-worker.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
-import { startTestWorker } from "./helpers/test-worker.ts";
 
 /**
  * Workspace cold boots on the Cloudflare camelFS backend (local daemon harness, one daemon per container key): every VM
@@ -18,7 +16,6 @@ import { startTestWorker } from "./helpers/test-worker.ts";
  * command boots a new one from the committed files.
  */
 
-const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-cf-cold-boot-admin";
 const VAULT_SECRET = "test-cf-cold-boot-vault-32-bytes!!";
 const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
@@ -69,20 +66,11 @@ describe("camelRun v2 workspace cold boot", () => {
   before(async () => {
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-v2-cold-boot-"));
     chmodSync(tempDir, 0o711);
-    const binPath = join(tempDir, "camelfs-cf-containerd");
-    execFileSync("go", ["build", "-o", binPath, "./cmd/camelfs-cf-containerd"], { cwd: join(ROOT, "camelfsd"), stdio: "pipe" });
-    containers = await startLocalCamelfsHarness({
-      binaryPath: binPath,
-      dataDir: tempDir,
-      controlToken: DAEMON_TOKEN,
-      readBlob: (key, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(key)}/${hash}`),
-    });
-    const baseConfig = JSON.parse(readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""));
-    const testConfigPath = join(tempDir, "wrangler.cold-boot-test.json");
-    writeFileSync(testConfigPath, JSON.stringify({
-      ...baseConfig,
+    containers = await buildLocalContainers(tempDir, DAEMON_TOKEN, () => workerUrl);
+    worker = await startContainerWorker(tempDir, {
+      config: "wrangler.cold-boot-test.json",
       name: "camelrun-v2-cold-boot-test",
-      main: join(ROOT, "tests/fixtures/camelfs-container-worker.ts"),
+      bucket: "camelrun-camelfs-v2-cold-test",
       vars: {
         ADMIN_SECRET,
         VAULT_SECRET,
@@ -96,19 +84,6 @@ describe("camelRun v2 workspace cold boot", () => {
         CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
         DEFAULT_MODEL: "mock/default",
       },
-      r2_buckets: [...(baseConfig.r2_buckets ?? []), { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2-cold-test" }],
-      durable_objects: {
-        bindings: [
-          ...(baseConfig.durable_objects?.bindings ?? []).filter((b: { name?: string }) => b.name !== "CODEMODE_SANDBOX"),
-          { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-          { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
-        ],
-      },
-      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO"] }],
-    }, null, 2));
-    worker = await startTestWorker({
-      config: testConfigPath,
-      dev: { persist: join(tempDir, "wrangler-state"), server: { hostname: "127.0.0.1" }, logLevel: "none" },
     });
     workerUrl = (await worker.url).origin;
     await waitFor("worker health", async () => (await fetch(`${workerUrl}/healthz`).catch(() => null))?.ok);

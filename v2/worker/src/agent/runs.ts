@@ -28,7 +28,7 @@ import { resolveTenantByokProvider } from "../pi/models.ts";
 import { ApiError, emptyUsage, extractApiError, type AgentConfig, type Env, type PendingInputView, type ProviderCredentials, type RunFile, type RunRecord, type RunStatus, type RunUsage, type StartRunHints, type StartRunInput, type ToolCallSummary } from "../types.ts";
 import { needsHeaderSealing } from "../lib/tool-header-seal.ts";
 import { readWatchableRuns } from "./alarm-sources.ts";
-import { PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
+import { parkWatchCutoff, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
 import { drainParentNotifications, parentNotificationsExist, parkedWaitsExist, watchRunForParent } from "./delegation.ts";
 import { broadcastEphemeralEvent } from "./events.ts";
 import { registerRunTaskNotify } from "./delivery.ts";
@@ -1292,7 +1292,7 @@ export function logRunLifecycle(t: Agent, runId: string, event: string, code?: s
 }
 
 export function watchableRuns(t: Agent, now = Date.now()): Array<{ id: string; status: string; started_at: number }> {
-  return readWatchableRuns(t.ctx.storage.sql, parkedWaitsExist(t), now - PARK_WATCH_GRACE_MS, true);
+  return readWatchableRuns(t.ctx.storage.sql, parkedWaitsExist(t), parkWatchCutoff(now), true);
 }
 
 const TERMINAL_RUN_REPORT_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled"]);
@@ -1364,7 +1364,7 @@ export function reportStalledRuns(t: Agent, now: number): void {
           .exec(
             "SELECT 1 FROM parked_waits WHERE run_id = ?1 AND until_at > ?2 LIMIT 1",
             runningPrimary.id,
-            now - PARK_WATCH_GRACE_MS,
+            parkWatchCutoff(now),
           )
           .toArray().length > 0
         ? now
@@ -1401,6 +1401,9 @@ export function reportStalledRuns(t: Agent, now: number): void {
  */
 export const STALLED_RUN_FAIL_AFTER_MS = 25 * 60_000;
 
+/** Stamp the attempt here: a direct periodic alarm skips the opportunistic due check. */
+export const supersedeTickAt = new WeakMap<Agent, number>();
+
 /**
  * Backstop for runs and queues that stopped moving, run by the periodic tick. Each case ends in a drain or an error on
  * the run, never in a silent skip:
@@ -1423,6 +1426,7 @@ export async function unstickRunQueue(t: Agent, now: number): Promise<string | n
     }
   }
   if (queuedRunSupersedingInput(t)) {
+    supersedeTickAt.set(t, now);
     t.ctx.waitUntil(t.drainRunQueue());
     return null;
   }
@@ -1432,7 +1436,7 @@ export async function unstickRunQueue(t: Agent, now: number): Promise<string | n
     )
     .toArray()[0];
   if (!running || now - running.started_at < STALLED_RUN_FAIL_AFTER_MS) return null;
-  if (parkedWaitsExist(t) && sql.exec("SELECT 1 FROM parked_waits WHERE run_id = ?1 AND until_at > ?2 LIMIT 1", running.id, now - PARK_WATCH_GRACE_MS).toArray().length > 0) {
+  if (parkedWaitsExist(t) && sql.exec("SELECT 1 FROM parked_waits WHERE run_id = ?1 AND until_at > ?2 LIMIT 1", running.id, parkWatchCutoff(now)).toArray().length > 0) {
     return null;
   }
   const lastProgressAt = runLastProgressAt(t, running, now, () => readPiProgressAtSql(t));

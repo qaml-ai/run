@@ -1,3 +1,5 @@
+export interface WebProviders { enabled?: boolean; order?: ("context" | "firecrawl")[] }
+
 export interface ByteStreamReaderLike {
   read(): Promise<{ done: boolean; value?: Uint8Array }>;
   releaseLock(): void;
@@ -44,6 +46,7 @@ export interface CreateTenantOptions extends CamelRunAdminOptions { name: string
 export interface CreatedTenant { tenantId: string; name: string; apiKey: string; balanceUsd: number; }
 
 export interface AccountSettings {
+  webProviders?: WebProviders | null;
   agents: { followDefault: number; ownModel: number; ownModelInKeySet: number };
   starterCreditModel?: string;
   defaultModel: string | null;
@@ -137,7 +140,7 @@ export interface BillingInfo {
 export interface AddCreditsInput { amountUsd: number; refId?: string; note?: string; adminKey: string; }
 
 export type BuiltinCategory =
-  | "files" | "images" | "browser" | "bash" | "codemode" | "delegate" | "swarm" | "workflows" | "web_search" | "web_fetch" | "human" | "skills" | "tool_search"
+  | "files" | "images" | "browser" | "bash" | "codemode" | "delegate" | "swarm" | "workflows" | "web_search" | "web_fetch" | "web_extract" | "web_screenshot" | "human" | "skills" | "tool_search"
   | (string & {});
 
 export interface McpServerConfig {
@@ -190,11 +193,10 @@ export interface CompactOnIdleConfig {
 
 export type AgentEngine = "pi";
 
-/** Where the browser tools run: Cloudflare Browser Run (`engine` sets the default engine), or the account's own CDP browser (`PUT /v2/providers/cdp`). */
 /** web_search's provider and an opt-in fallback list (tried in order only after `provider` fails). */
 export type SearchProvider = "cloudflare-ceramic" | "cloudflare-exa" | "cloudflare-linkup" | "exa" | "brave" | "parallel";
 export interface SearchConfig { provider?: SearchProvider; fallback?: SearchProvider[]; }
-/** Interactive browser session settings shared by both providers. */
+/** Interactive browser session settings shared by all browser providers. */
 export interface BrowserSessionConfig {
   /** Allow browser_evaluate (default: off on Cloudflare Browser Run, on for the account's own cdp browser). */
   evaluate?: boolean;
@@ -202,10 +204,21 @@ export interface BrowserSessionConfig {
   credentials?: string[];
   /** Open sessions at a time, 1-10 (default 3). */
   maxSessions?: number;
-  /** Default idle timeout of a session, 30-1200 s (default 600). */
+  /** Default idle timeout of a session, 30-1200 s (default 300). */
   idleTimeoutSeconds?: number;
 }
-export type BrowserConfig = ({ provider: "cloudflare"; engine?: "kitesurf" | "chromium" } | { provider: "cdp" }) & BrowserSessionConfig;
+export type BrowserConfig = (
+  | { provider: "cloudflare"; engine?: "kitesurf" | "chromium" }
+  | { provider: "cdp" }
+  | {
+      provider: "browser-use";
+      proxyCountryCode?: string | null;
+      profileId?: string;
+      solveCaptchas?: boolean;
+      enableRecording?: boolean;
+      timeoutMinutes?: number;
+    }
+) & BrowserSessionConfig;
 /** A short-lived browser token for one run, applied to one exact origin only (`browserCredentials` on a run). */
 export interface RunBrowserCredential { origin: string; headers?: Record<string, string>; cookies?: Record<string, string>; }
 
@@ -226,6 +239,8 @@ export interface AgentConfig {
   mcpServers?: McpServerConfig[];
   toolIdentity?: { subject: string; context?: Record<string, unknown> };
   builtins?: BuiltinCategory[];
+  /** Allowlist including camelrun.decide and camelrun.extract. Null restores all enabled builtins. */
+  builtinTools?: string[] | null;
   skills?: string[];
   queue?: QueueConfig;
   repoId?: string | null;
@@ -236,6 +251,7 @@ export interface AgentConfig {
   compactOnIdle?: CompactOnIdleConfig | null;
   dreaming?: DreamingConfig;
   browser?: BrowserConfig | null;
+  webProviders?: WebProviders | null;
   search?: SearchConfig | null;
   /** Read-only workspace or read-only subtrees, enforced by the sandbox's mounts (bash included); `null` clears it. */
   workspace?: WorkspaceAccess | null;
@@ -488,6 +504,7 @@ export interface AgentSummary {
   compactThresholdTokens?: number;
   compactOnIdle?: CompactOnIdleConfig;
   browser?: BrowserConfig;
+  webProviders?: WebProviders;
   search?: SearchConfig;
   workspace?: WorkspaceAccess;
   /** Concurrency and delegation settings when explicitly configured. */
@@ -585,6 +602,9 @@ export interface RunUsage {
   agentMs?: number;
   /** web_search calls a provider answered, and their cost (included in `costUsd`). */
   webSearches?: number;
+  webFetches?: number;
+  webExtracts?: number;
+  webScreenshots?: number;
   webSearchUsd?: number;
   /** Browser tool calls, the browser time they used, and its cost (Chromium $0.09 per browser-hour, Kitesurf $0 in beta; included in `costUsd`). */
   browserCalls?: number;
@@ -650,7 +670,8 @@ export interface RunRecord<TOutput = unknown> {
    * .cache, the pnpm store and similar). The full set of changes is in the agent's workspace.
    */
   filesChanged: string[];
-  /** Every path the run changed, cache directories included. */
+  filesChangedSource?: "sandbox_writes";
+  /** Distinct sandbox paths written, including .git. Use the artifact's filesCount for Git changes. */
   filesChangedCount?: number;
   /** How many changed paths are in cache directories and so not listed in `filesChanged`. */
   filesChangedHidden?: number;
@@ -755,8 +776,10 @@ export interface RepoTokenCreated {
 }
 export interface RepoTokenRevokeResult { id: string; repoId: string; revoked: true; revokedAt: number; }
 
+/** Defaults to cloudflare/clef-2. Alternatives include cloudflare/clef, cloudflare/clef-omni, cloudflare/clef-flash,
+ * cloudflare/typesafe/jev-1.14.0, openrouter/typesafe/jev-1.14 and openrouter/typesafe/jev-1.13. */
 export interface DecisionRequest<TChoice extends string = string> { input: string; choices: readonly TChoice[]; instructions?: string; model?: string; }
-export interface DecisionResult<TChoice extends string = string> { choice: TChoice; confidence: number; scores: Record<TChoice, number>; costUsd: number; }
+export interface DecisionResult<TChoice extends string = string> { model?: string; choice: TChoice; confidence: number; scores: Record<TChoice, number>; costUsd: number; }
 
 export interface ChannelConfig {
   id?: string;
@@ -899,6 +922,7 @@ export interface SwarmWorkerConfig {
   spendLimitUsd?: number;
   maxSteps?: number;
   browser?: BrowserConfig | null;
+  webProviders?: WebProviders | null;
   search?: SearchConfig | null;
   workspace?: WorkspaceAccess | null;
   sandbox?: SandboxEnvironment | null;
@@ -1026,6 +1050,7 @@ export interface SwarmItemRecord<TOutput = unknown> {
   diffStat?: SwarmItemDiffStat | null;
   skipped?: SwarmItemSkippedFile[];
   filesChanged: string[];
+  filesChangedSource?: "sandbox_writes";
   filesChangedCount?: number;
   filesChangedTruncated?: boolean;
   diff?: RepoDiffResult;

@@ -4,6 +4,7 @@
  * against the real Worker, TenantDO, AgentDO, VoiceCallDO, R2 MEDIA_BUCKET,
  * and mock upstream providers.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -213,17 +214,7 @@ describe("Hosted MCP voice calls, media, presets, and stateless utilities", () =
       },
       r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "mcp-media-test-bucket" }],
       services: [{ binding: "SVG_RENDERER", service: "mcp-media-test", entrypoint: "FakeSvgRenderer" }],
-      durable_objects: {
-        bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
-          { name: "AGENT_DO", class_name: "AgentDO" },
-          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-        ],
-      },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-        { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
-      ],
+      ...agentBindings(),
     }));
 
     const worker = await unstable_startWorker({ config: configPath, dev: { persist: false, logLevel: "none" } });
@@ -339,6 +330,7 @@ describe("Hosted MCP voice calls, media, presets, and stateless utilities", () =
       assert.equal(byName.get("utilities_run")?.annotations?.readOnlyHint, false);
       assert.equal(byName.get("utilities_run")?.annotations?.destructiveHint, false);
       // Verify utilities_run tool schema does not accept secret headers
+      assert.match(byName.get("utilities_run")!.inputSchema.properties.model.description, /Default cloudflare\/clef-2/);
       const toolSchema = byName.get("utilities_run")!.inputSchema.properties.tools.items;
       assert.equal(toolSchema.properties.headers, undefined);
     }

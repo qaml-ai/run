@@ -1,3 +1,4 @@
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -156,17 +157,7 @@ test("POST /v2/decisions supports legacy, structured single, structured batch, n
         AZURE_OPENAI_LUNA_API_KEY: "platform-azure-luna-key",
         CAMELFS_URL: "http://127.0.0.1:8790",
       },
-      durable_objects: {
-        bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
-          { name: "AGENT_DO", class_name: "AgentDO" },
-          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-        ],
-      },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-        { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
-      ],
+      ...agentBindings(),
     }),
   );
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -202,7 +193,7 @@ test("POST /v2/decisions supports legacy, structured single, structured batch, n
         Authorization: `Bearer ${created.apiKey}`,
         "Content-Type": "application/json",
       },
-      // The default decision model is TypeSafe Jev (tests/decisions-jev.test.ts); these cases run on gpt-4.1-mini.
+      // The default decision model is Cloudflare Clef 2 (tests/decisions-jev.test.ts); these cases run on gpt-4.1-mini.
       body: JSON.stringify({ model: "openai/gpt-4.1-mini", ...(payload as object) }),
     });
     const json = (await res.json()) as Record<string, any>;

@@ -149,21 +149,27 @@ test("SQLite format scan is opt-in, skips conversation tables and budgets SQL an
   await assert.rejects(vaultResealStep(storage, env, "AgentDO", { expectSealing, scanRows: 10001 }), /scanRows/);
 });
 
-test("SQLite TenantDO reseals the console session key with the format scan disabled", async t => {
+test("SQLite TenantDO reseals the console session key and Context.dev grant with the format scan disabled", async t => {
   const env = { VAULT_SECRET: fresh(), VAULT_SECRET_NEXT: fresh(), VAULT_SEAL_KEY: "next" };
   const value = fresh();
-  let record = { id: "console", sealed: await sealSecret(value, env.VAULT_SECRET) };
+  const records = new Map([
+    ["console_session_key", { id: "console", sealed: await sealSecret(value, env.VAULT_SECRET) }],
+    ["context_revoke:old", { version: "old", sealed: await sealSecret(value, env.VAULT_SECRET) }],
+    ["context_oauth", { version: "v", sealed: await sealSecret(value, env.VAULT_SECRET) }],
+  ]);
   const sql = nodeSqlStorage();
   t.after(() => sql.db.close());
   const storage = { sql, kv: {
-    get(name: string) { assert.equal(name, "console_session_key"); return record; },
-    put(name: string, next: typeof record) { assert.equal(name, "console_session_key"); record = next; },
+    get(name: string) { assert.ok(records.has(name)); return records.get(name); },
+    list: ({ prefix }: { prefix: string }) => [...records].filter(([key]) => key.startsWith(prefix)),
+    put: records.set.bind(records),
   }, transactionSync: (fn: () => void) => fn() } as unknown as DurableObjectStorage;
   const result = await vaultResealStep(storage, env, "TenantDO", { expectSealing: await vaultKeyId(env.VAULT_SECRET_NEXT) });
   assert.ok(result.done);
-  assert.equal(result.resealed, 1);
+  assert.equal(result.resealed, 3);
   assert.deepEqual(result.found, {});
-  assert.ok(await openSecret(record.sealed, env.VAULT_SECRET_NEXT) === value);
+  for (const record of records.values()) assert.ok(await openSecret(record.sealed, env.VAULT_SECRET_NEXT) === value);
+  assert.equal(records.get("context_oauth")?.version, "v");
 });
 
 test("SQLite scan defaults to 2000 examined rows in pages of at most 500", async t => {
@@ -225,7 +231,7 @@ test("SQLite OAuth refresh keeps fields resealed while the token exchange was in
       refresh: { client_id: "app", token_endpoint: "https://auth.example.com/token", token_endpoint_auth: "client_secret_post" } } };
   sql.exec("INSERT INTO compat_docs VALUES ('cma.vault_credential','credential',?)", JSON.stringify({ credential: initial }));
   const get = () => JSON.parse(sql.exec<{doc_json: string}>("SELECT doc_json FROM compat_docs").one().doc_json);
-  const storage = { sql, kv: { get: () => undefined }, transactionSync: (fn: () => void) => fn() } as unknown as DurableObjectStorage;
+  const storage = { sql, kv: { get: () => undefined, list: () => new Map() }, transactionSync: (fn: () => void) => fn() } as unknown as DurableObjectStorage;
   const result = await refreshVaultCredential({ env: env as Env, get,
     cas: (_ns, _id, _rev, credential) => { sql.exec("UPDATE compat_docs SET doc_json=?", JSON.stringify({ credential })); return true; },
     fetcher: async () => {
@@ -255,7 +261,7 @@ test("a credential CAS detects a re-seal between the read and update", async t =
   sql.exec("INSERT INTO tenant_profile VALUES (1, 'tenant')");
   sql.exec("CREATE TABLE compat_docs(namespace TEXT, id TEXT, parent TEXT, doc_json TEXT, created_at INTEGER, updated_at INTEGER, PRIMARY KEY(namespace,id))");
   sql.exec("INSERT INTO compat_docs VALUES (?, ?, ?, ?, 1, 1)", ns, id, parent, JSON.stringify({ credential: original }));
-  const storage = { sql, kv: { get: () => undefined }, transactionSync: (fn: () => void) => fn() } as unknown as DurableObjectStorage;
+  const storage = { sql, kv: { get: () => undefined, list: () => new Map() }, transactionSync: (fn: () => void) => fn() } as unknown as DurableObjectStorage;
   const tenant = { ctx: { storage } } as unknown as Tenant;
   const read = () => sql.exec<{ doc_json: string }>("SELECT doc_json FROM compat_docs").one().doc_json;
   const step = await vaultResealStep(storage, env, "TenantDO", { expectSealing: await vaultKeyId(env.VAULT_SECRET_NEXT) });
@@ -429,7 +435,7 @@ test("native credentials (v2.credential) are re-sealed under their own id and wr
   sql.exec("INSERT INTO tenant_profile VALUES (1, 'tenant')");
   sql.exec("CREATE TABLE compat_docs(namespace TEXT, id TEXT, parent TEXT, doc_json TEXT, created_at INTEGER, updated_at INTEGER, PRIMARY KEY(namespace,id))");
   sql.exec("INSERT INTO compat_docs VALUES (?, ?, NULL, ?, 1, 1)", ns, id, JSON.stringify({ credential: original }));
-  const storage = { sql, kv: { get: () => undefined }, transactionSync: (fn: () => void) => fn() } as unknown as DurableObjectStorage;
+  const storage = { sql, kv: { get: () => undefined, list: () => new Map() }, transactionSync: (fn: () => void) => fn() } as unknown as DurableObjectStorage;
   const step = await vaultResealStep(storage, env, "TenantDO", { expectSealing: await vaultKeyId(env.VAULT_SECRET_NEXT) });
   assert.equal(step.resealed, 1);
   const read = () => JSON.parse(sql.exec<{ doc_json: string }>("SELECT doc_json FROM compat_docs").one().doc_json).credential;

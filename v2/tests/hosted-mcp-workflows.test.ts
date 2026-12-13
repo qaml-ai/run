@@ -11,40 +11,39 @@
  * - an OAuth grant with scope mcp hosts and runs workflows;
  * - another account's workflow: handle reads and stops nothing; error codes are registered.
  */
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
-import { registerHooks } from "node:module";
+import { workerHooks } from "./helpers/worker-hooks.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { CamelRun } from "../sdk/src/index.ts";
 import { nodeSqlStorage } from "./helpers/node-sql.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { startAgentWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 import { API_ERROR_CODES } from "../worker/src/lib/error-codes.ts";
 import { parseTaskId } from "../worker/src/run-poll.ts";
 import type { Tenant } from "../worker/src/tenant/context.ts";
 import type { WorkflowRecord } from "../worker/src/workflows.ts";
 
-const cfHooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workflows") {
-      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
-    }
-    if (specifier === "cloudflare:workers") {
-      return {
-        shortCircuit: true,
-        url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}",
-      };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+const cfHooks = workerHooks();
 const { waitWorkflowSliced } = await import("../worker/src/hosted-mcp-workflows.ts");
 const { clearWorkflowAgents, markWorkflowAgent } = await import("../worker/src/tenant/task-control.ts");
+const { resolveCamelRunDocTopic } = await import("../worker/src/hosted-mcp.ts");
 cfHooks.deregister();
+
+it("resolves every public guide and reference page to a hosted docs topic", () => {
+  for (const dir of ["guides", "reference"]) {
+    for (const name of readdirSync(new URL(`../../docs/${dir}/`, import.meta.url))) {
+      if (name.endsWith(".md")) assert.ok(resolveCamelRunDocTopic(`docs/${dir}/${name}`), name);
+    }
+  }
+  assert.equal(resolveCamelRunDocTopic("guides/missing.md"), undefined);
+  assert.equal(resolveCamelRunDocTopic("guides/definitions.md"), "agents");
+  assert.equal(resolveCamelRunDocTopic("reference/cli.md"), "mcp");
+});
 
 const ADMIN_SECRET = "test-admin-secret-mcp-workflows";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -157,7 +156,7 @@ describe("workflow handles and error codes", () => {
 type Received = { path: string; headers: IncomingHttpHeaders; body: string };
 
 describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
-  let worker: Awaited<ReturnType<typeof startTestWorker>> | undefined;
+  let worker: Awaited<ReturnType<typeof startAgentWorker>> | undefined;
   let base = "";
   let key = "";
   let otherKey = "";
@@ -208,7 +207,7 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     while (Date.now() < deadline) {
       const v = await fn();
       if (v) return v as T;
-      await sleep(150);
+      await sleep(50);
     }
     throw new Error(`timed out waiting for ${what}`);
   }
@@ -230,8 +229,7 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.equal(m![2], createHmac("sha256", secret).update(`${m![1]}.${first.body}`).digest("hex"), "valid signature");
     return JSON.parse(first.body) as { type: string; data: Record<string, any> };
   };
-  const assertStillOnce = async (path: string) => {
-    await sleep(2_000);
+  const assertStillOnce = (path: string) => {
     assert.equal(hooks(path).length, 1, `${path} delivered exactly once`);
   };
 
@@ -249,33 +247,12 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     hookBase = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
 
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-mcp-workflows-"));
-    const configPath = join(tempDir, "wrangler.json");
-    writeFileSync(configPath, JSON.stringify({
+    worker = await startAgentWorker(tempDir, {
       name: "camelrun-mcp-workflows-test",
-      main: fileURLToPath(new URL("./fixtures/workflows-entry-worker.ts", import.meta.url)),
-      compatibility_date: "2026-11-05",
-      compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+      main: "./fixtures/workflows-entry-worker.ts",
       vars: { DURABLE_TASK_ENGINE: "cloudflare_workflows", ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", DEFAULT_MODEL: "mock/default", ALLOW_MOCK_MODEL: "true" },
-      r2_buckets: [
-        { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
-        { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
-      ],
-      durable_objects: {
-        bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
-          { name: "AGENT_DO", class_name: "AgentDO" },
-          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
-          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-        ],
-      },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-        { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
-        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-      ],
-    }));
-    worker = await startTestWorker({ config: configPath, dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" } });
+      ...agentBindings({ lineage: true, buckets: true, codemode: true }),
+    });
     base = (await worker.url).origin;
     await waitForWorkerHealth(base);
     key = (await CamelRun.createTenant({ baseUrl: base, adminKey: ADMIN_SECRET, name: "mcp-workflows", initialCreditsUsd: 10 })).apiKey;
@@ -314,6 +291,11 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.match(docs.text, /perModel/);
     assert.match(docs.text, /itemWf/);
     assert.match(docs.text, /validateOnly/);
+    assert.match(tool.description, /camelrun.agent has no tools.*web_fetch.*web_search/);
+    assert.match(docs.text, /itemWf.run.*web_fetch/);
+    for (const path of ["guides/workflows.md", "workflows.md", "/docs/guides/Workflows.MD", "skills/camelrun-workflows/SKILL.md"]) {
+      assert.equal((await call("read_docs", { path })).text, docs.text);
+    }
 
     for (const args of [{ code: "return 1;" }, { code: "return 1;", budgetUsd: 51 }, { code: "return 1;", budgetUsd: 0 }]) {
       const refused = await call("run_workflow", args);
@@ -343,6 +325,21 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     // The account key may omit a budget on REST; over MCP it is required and capped, and the plan says so.
     assert.equal(ok.json.plan.budget.required, true);
     assert.equal(ok.json.plan.budget.maxUsd, 50);
+
+    for (const code of ["return camelrun.agent('x')", "return wf.map([1], (x,i,itemWf) => itemWf.agent('x'))"]) {
+      const check = await call("run_workflow", { code, budgetUsd: 1, validateOnly: true });
+      assert.equal(check.json.valid, true, check.text);
+      assert.match(check.json.plan.warnings[0].message, /no tools/);
+      assert.deepEqual(check.json.warnings, []);
+      assert.match(check.json.plan.warnings[0].fixHint, /camelrun.run.*web_fetch/);
+    }
+    const lookup = await call("run_workflow", {
+      code: 'return wf.run({ config: { builtins: ["web_fetch", "web_search"] } }, "lookup")',
+      budgetUsd: 1, validateOnly: true,
+    });
+    assert.equal(lookup.json.valid, true, lookup.text);
+    assert.deepEqual(lookup.json.warnings, []);
+    assert.equal(lookup.json.plan.warnings, undefined);
 
     const badStepModel = await call("run_workflow", {
       code: "return (await camelrun.run({ config: { model: 'nonexistent/step-model' } }, 'x')).text;",
@@ -425,7 +422,8 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.equal(env.type, "task.completed");
     assert.equal(env.data.taskId, taskId);
     assert.match(String(env.data.result.child), /child says hi/);
-    await assertStillOnce("/e2e");
+    await sleep(2_000);
+    assertStillOnce("/e2e");
     // A Hosted MCP caller has no camelRun agent to wake: the webhook (or polling) is its signal, and the host is not
     // charged a follow-up turn.
     const hostRuns = (await peek(hostId)).runs.filter((r) => r.idempotency_key?.startsWith("wfwake:"));
@@ -635,10 +633,11 @@ describe("run_workflow over Hosted MCP (workerd)", { timeout: 300_000 }, () => {
     assert.equal(status.json.status, "stopped");
     // The idle workflow's webhook then hears it was cancelled: one event per outcome.
     await waitFor("task.cancelled after cancel_all", async () => hooks("/idle").length >= 2);
+    // All three paths have delivered. Watch for duplicates together for two seconds.
     await sleep(2_000);
     assert.deepEqual(hooks("/idle").map((r) => r.headers["x-camelrun-event"]), ["task.idle", "task.cancelled"]);
-    await assertStillOnce("/failed");
-    await assertStillOnce("/cancelled");
+    assertStillOnce("/failed");
+    assertStillOnce("/cancelled");
   });
 
   it("an OAuth grant with scope mcp creates the host and runs workflows, as upsert_agent and delegate_task", async () => {

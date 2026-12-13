@@ -112,9 +112,9 @@ function ensurePendingCostTable(t: Tenant): void {
 }
 
 /**
- * Owe a charge whose amount is not known yet: OpenRouter's response for a 0-priced or variable-priced model carried
- * no usage.cost. The exact cost is read from OpenRouter's generation record (GET /api/v1/generation) by the alarm,
- * with backoff, and settled under `refId`. Never guessed: after PENDING_COST_UNRESOLVED_ATTEMPTS failed lookups
+ * Owe a charge whose amount is not known yet: OpenRouter's response for a paid model carried
+ * no usage.cost. Spend checks and the alarm read the generation record (GET /api/v1/generation)
+ * with backoff and settle under `refId`. Never guessed: after PENDING_COST_UNRESOLVED_ATTEMPTS failed lookups
  * (or with no generation id at all) the row is marked unresolved, alerted, and the model is refused for this
  * tenant (assertModelCostResolved) until it settles. Idempotent on refId.
  */
@@ -128,6 +128,8 @@ export async function owePendingCost(t: Tenant, input: {
   }): Promise<{ queued: true }> {
   requireProfile(t);
   ensurePendingCostTable(t);
+  // The outbox may replay after the original row was settled and removed.
+  if (t.ctx.storage.sql.exec("SELECT 1 FROM credit_ledger WHERE ref_id = ?1", input.refId).toArray().length) return { queued: true };
   const now = Date.now();
   t.ctx.storage.sql.exec(
     `INSERT OR IGNORE INTO pending_costs (ref_id, model, generation_id, input_json, created_at, next_attempt_at, attempts, unresolved_at)
@@ -172,14 +174,16 @@ function alertUnresolvedCost(t: Tenant, refId: string, model: string, reason: st
 }
 
 /** Settles the pending costs that are due; returns when the next lookup is due, or null when none waits. */
-export async function resolvePendingCosts(t: Tenant): Promise<number | null> {
+export async function resolvePendingCosts(t: Tenant, refs?: string[]): Promise<number | null> {
   if (!readProfileOrNull(t)) return null;
   ensurePendingCostTable(t);
   const now = Date.now();
   const due = t.ctx.storage.sql
     .exec<{ ref_id: string; model: string; generation_id: string | null; input_json: string; attempts: number; unresolved_at: number | null }>(
-      "SELECT ref_id, model, generation_id, input_json, attempts, unresolved_at FROM pending_costs WHERE generation_id IS NOT NULL AND next_attempt_at <= ?1 ORDER BY next_attempt_at LIMIT 20",
-      now,
+      `SELECT ref_id, model, generation_id, input_json, attempts, unresolved_at FROM pending_costs
+       WHERE generation_id IS NOT NULL AND next_attempt_at <= ?1
+       AND (?2 IS NULL OR ref_id IN (SELECT value FROM json_each(?2))) ORDER BY next_attempt_at LIMIT 20`,
+      now, refs ? JSON.stringify(refs) : null,
     )
     .toArray();
   const apiKey = t.env.OPENROUTER_API_KEY;
@@ -224,6 +228,17 @@ export async function resolvePendingCosts(t: Tenant): Promise<number | null> {
     .exec<{ at: number | null }>("SELECT MIN(next_attempt_at) AS at FROM pending_costs WHERE generation_id IS NOT NULL")
     .one().at;
   return nextDue === null ? null : Math.max(nextDue, now + 1_000);
+}
+
+/** MONEY: V2-L34. A running agent can request the same idempotent settlement as the alarm.
+ * Read the ledger too, since the alarm may already have settled a previous step. */
+export async function runGenerationCosts(t: Tenant, refs: string[]): Promise<Record<string, number>> {
+  await resolvePendingCosts(t, refs);
+  const rows = t.ctx.storage.sql.exec<{ ref_id: string; cost: number }>(
+    `SELECT ref_id, -amount_usd AS cost FROM credit_ledger
+     WHERE kind = 'usage' AND ref_id IN (SELECT value FROM json_each(?1))`, JSON.stringify(refs),
+  );
+  return Object.fromEntries(rows.toArray().map((row) => [row.ref_id, row.cost]));
 }
 
 /** 2 s, doubling. Tests (never production) may shorten it with PENDING_COST_RETRY_BASE_MS. */

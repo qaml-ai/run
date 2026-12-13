@@ -1,5 +1,6 @@
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +14,7 @@ import {
   AGENT_TIME_USD_PER_SECOND,
   calculateAgentTimeCostUsd,
 } from "../worker/src/pi/models.ts";
-import { startTestWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
+import { startAgentWorker, waitForWorkerHealth } from "./helpers/test-worker.ts";
 
 const ADMIN_SECRET = "test-admin-secret-agent-time";
 const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
@@ -80,30 +81,11 @@ describe("agent time billing through TenantDO", () => {
     providerUrl = `http://127.0.0.1:${(providerServer.address() as { port: number }).port}`;
 
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-agent-time-"));
-    const configPath = join(tempDir, "wrangler.json");
-    writeFileSync(configPath, JSON.stringify({
+    worker = await startAgentWorker(tempDir, {
       name: "camelrun-agent-time-test",
-      main: fileURLToPath(new URL("./fixtures/alarm-worker.ts", import.meta.url)),
-      compatibility_date: "2026-11-05",
-      compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+      main: "./fixtures/alarm-worker.ts",
       vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default" },
-      durable_objects: {
-        bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
-          { name: "AGENT_DO", class_name: "AgentDO" },
-          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-        ],
-      },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
-        { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
-        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-      ],
-    }));
-    worker = await startTestWorker({
-      config: configPath,
-      dev: { persist: false, server: { hostname: "127.0.0.1" }, logLevel: "none" },
+      ...agentBindings({ codemode: true }),
     });
     workerUrl = (await worker.url).origin;
     await waitForWorkerHealth(workerUrl, { timeoutMs: 10_000 });
@@ -220,7 +202,9 @@ describe("agent time billing through TenantDO", () => {
       assert.equal(run.usage.inputTokens, 1000, "tokens are metered but not charged");
       const agentMs = run.usage.agentMs ?? 0;
       assert.ok(agentMs >= PROVIDER_DELAY_MS - 100, `agentMs ${agentMs} covers the provider call`);
-      assert.ok(run.usage.costUsd >= calculateAgentTimeCostUsd(agentMs), "run costUsd (catalog tokens + agent time) includes agent time");
+      assert.equal(run.usage.costSource, "estimate");
+      // 1,000 input and 100 output tokens at $0.15 and $0.60 per million.
+      assert.equal(run.usage.costUsd, Number((0.00021 + calculateAgentTimeCostUsd(agentMs)).toFixed(8)));
       // Settlement recomputes a BYOK run's charge as infra cost (vm + agent time) and draws infra credit first:
       // the tenant pays exactly the agent time, never the tokens, and never zero.
       assert.ok(calculateAgentTimeCostUsd(agentMs) > 0);

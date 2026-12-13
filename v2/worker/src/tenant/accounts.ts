@@ -15,7 +15,7 @@ import { countBusyAgents } from "./agents.ts";
 import { countQueuedRuns } from "./admission-queue.ts";
 import { findSealedProviderRow, insertApiKey } from "./keys.ts";
 import { ensureColumns, ensureMemberMirror, ensureSql, neverInitialized } from "./runtime.ts";
-import { refuseTenantBindingPending, tenantBindingPending } from "./transfer-window.ts";
+import { refuseBindingPending, tenantBindingPending } from "../lib/transfer-window.ts";
 import { type BillingMode, type FirstApiRun, type TenantProfile, type V1MigrationClaim, type V1MigrationNotice, type V1MigrationNoticeEntry, type VerifiedApiKey, isScanLoginTenantId, roundUsd } from "./shared.ts";
 
 export type V1MigrationRow = {
@@ -225,6 +225,7 @@ export async function getSettings(t: Tenant) {
   const meta = readProfileWithMeta(t);
   if (!meta) throw new ApiError(404, "tenant_not_found", "Tenant not found");
   const { profile, setupState: setup, firstApiKeyRunAt } = meta;
+  const webProviders = t.ctx.storage.kv.get<import("../types.ts").WebProviders>("webProviders");
   const settings = starterModelSettings(t, profile);
   const isStarterOnly = starterOnly(t, profile, settings.starterCreditUsd);
   const defaultModelBlockedByStarterCredit = isStarterOnly && settings.accountDefaultModel !== null &&
@@ -238,6 +239,7 @@ export async function getSettings(t: Tenant) {
   ).one();
   return {
     agents,
+    ...(webProviders ? { webProviders } : {}),
     defaultModelBlockedByStarterCredit,
     ...(isStarterOnly && { starterCreditModel: settings.starterCreditModel }),
     defaultModel: settings.accountDefaultModel,
@@ -250,21 +252,19 @@ export async function getSettings(t: Tenant) {
 
 export async function patchSettings(t: Tenant, patch: AccountSettingsPatch) {
   requireProfile(t);
-  const { defaultModel, setup } = accountSettingsPatch(patch);
+  const { defaultModel, setup, webProviders } = accountSettingsPatch(patch);
   assertModelNotRetired(defaultModel, t.env);
   t.ctx.storage.transactionSync(() => {
     if (defaultModel !== undefined) {
       t.ctx.storage.sql.exec("UPDATE tenant_profile SET default_model = ?1 WHERE id = 1", defaultModel);
     }
+    if (webProviders === null) t.ctx.storage.kv.delete("webProviders");
+    else if (webProviders !== undefined) t.ctx.storage.kv.put("webProviders", webProviders);
     if (setup !== undefined) {
       t.ctx.storage.sql.exec("UPDATE tenant_profile SET setup_state = ?1 WHERE id = 1", setup);
     }
   });
   return t.getSettings();
-}
-
-export async function updateSettings(t: Tenant, patch: { defaultModel?: string | null }) {
-  return t.patchSettings(patch);
 }
 
 export async function getMe(t: Tenant): Promise<{
@@ -391,7 +391,7 @@ export async function listScanLoginAccounts(t: Tenant) {
 export async function createScanLoginAccount(t: Tenant, tenantId: string) {
   ensureSql(t);
   if (!isScanLoginTenantId(tenantId)) return null;
-  if (tenantBindingPending(t.env)) refuseTenantBindingPending(t.ctx, t.bindingPending, "createScanLoginAccount");
+  if (tenantBindingPending(t.env)) refuseBindingPending(t.ctx, "tenant", t.bindingPending, "createScanLoginAccount");
   if (t.ctx.id.toString() !== t.env.TENANT_DO.idFromName(tenantId).toString()) {
     return null;
   }
@@ -664,13 +664,6 @@ export async function getV1Migration(t: Tenant, v1Tenant: string): Promise<(V1Mi
     v1Tenant: row.v1_tenant, v2Tenant: row.v2_tenant, state: row.state as V1MigrationClaim["state"], at: Number(row.at), apply: false,
     matchedBy: row.matched_by, summary: row.summary_json ? JSON.parse(row.summary_json) : null,
   };
-}
-
-export async function listV1Migrations(t: Tenant): Promise<Array<Omit<V1MigrationClaim, "apply"> & { matchedBy: string | null }>> {
-  ensureConsoleAccountTables(t);
-  return t.ctx.storage.sql.exec<V1MigrationRow>(`SELECT * FROM v1_migrations ORDER BY at`).toArray().map(row => ({
-    v1Tenant: row.v1_tenant, v2Tenant: row.v2_tenant, state: row.state as V1MigrationClaim["state"], at: Number(row.at), matchedBy: row.matched_by,
-  }));
 }
 
 export function readConsoleAccountById(t: Tenant, accountId: string): {

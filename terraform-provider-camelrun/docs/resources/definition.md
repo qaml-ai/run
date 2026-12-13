@@ -44,7 +44,7 @@ resource "camelrun_agent" "triage_eu" {
 > **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
 
 - `approval_required` (List of String) Tools that wait for an approval input before they run: builtins, custom tools, or MCP tools as `server__tool`; a trailing `*` matches a prefix, `!name` exempts one tool.
-- `browser` (Attributes) Where the `browser_*` tools run: Cloudflare Browser Run (`cloudflare`) or the account's own `cdp` browser. (see [below for nested schema](#nestedatt--browser))
+- `browser` (Attributes) Where the `browser_*` tools run: Cloudflare Browser Run (`cloudflare`), Browser Use (`browser-use`) or the account's own `cdp` browser. (see [below for nested schema](#nestedatt--browser))
 - `builtin_tools` (Set of String) Narrows the tools the builtin suites add to these names (up to 256). Left out, every tool of the enabled suites.
 - `builtins` (Set of String) Builtin tool suites: `files`, `images`, `browser`, `bash`, `codemode`, `delegate`, `workflows`, `web_search`, `web_fetch`, `human`, `skills`, `tool_search`, `history`. Left out, agents made from the definition take the default or set it themselves (none).
 - `compact_on_idle` (Attributes) Compacts the history while the prompt cache is still warm, after the agent goes idle. (see [below for nested schema](#nestedatt--compact_on_idle))
@@ -84,15 +84,20 @@ resource "camelrun_agent" "triage_eu" {
 
 Required:
 
-- `provider` (String) `cloudflare` or `cdp`.
+- `provider` (String) `cloudflare`, `browser-use` or `cdp`.
 
 Optional:
 
 - `credentials` (List of String) Names of `browser-credential-<name>` provider keys applied to sessions.
+- `enable_recording` (Boolean) Enable Browser Use recording.
 - `engine` (String) `kitesurf` or `chromium` (Cloudflare only).
 - `evaluate` (Boolean) Allow `browser_evaluate`.
 - `idle_timeout_seconds` (Number) Idle seconds before a session closes (30-1200, default 300).
 - `max_sessions` (Number) Sessions open at once (1-10, default 3).
+- `profile_id` (String) Browser Use profile id (tenant key only).
+- `proxy_country_code` (String) Browser Use proxy country (two lowercase letters).
+- `solve_captchas` (Boolean) Enable Browser Use CAPTCHA solving.
+- `timeout_minutes` (Number) Browser Use timeout in minutes (1-240).
 
 
 <a id="nestedatt--compact_on_idle"></a>

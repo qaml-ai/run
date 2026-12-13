@@ -13,7 +13,7 @@ import { concreteModelId, getProviderLookupCandidates } from "../model-ids.ts";
 import { assertPlatformFunds, isInternalBilling, requestsDefaultModel } from "../starter-credit.ts";
 import { extractApiError, type ProviderCredentials } from "../types.ts";
 import { abuseControls, ensureAbuseIdentity } from "./abuse.ts";
-import { readProfileOrNull, requireProfile } from "./accounts.ts";
+import { readProfileOrNull } from "./accounts.ts";
 import { countBusyAgentsUnprunedSync, prefetchProvider, pruneExpiredLeases, upsertActiveLeaseSync } from "./agents.ts";
 import { findSealedProviderRow } from "./keys.ts";
 import { infraCreditRemainingSync, starterModelSettings } from "./ledger.ts";
@@ -57,8 +57,8 @@ export const ADMISSION_QUEUE_DRAIN_BATCH = 32;
 /** Timeout for a single TenantDO -> AgentDO admitQueuedRun / failQueuedRun RPC during queue drain. */
 const AGENT_DISPATCH_TIMEOUT_MS = 10_000;
 
-const KV_MAX_DEPTH = "admission_queue_max_depth";
-const KV_MAX_AGE_MS = "admission_queue_max_age_ms";
+export const KV_MAX_DEPTH = "admission_queue_max_depth";
+export const KV_MAX_AGE_MS = "admission_queue_max_age_ms";
 
 export function ensureAdmissionQueueSchema(sql: SqlStorage): void {
   sql.exec(`
@@ -100,35 +100,6 @@ export function readAdmissionQueueLimitsSync(t: Tenant): AdmissionQueueLimits {
     if (row.k === KV_MAX_AGE_MS) maxAgeMs = Math.floor(n);
   }
   return { maxDepth, maxAgeMs };
-}
-
-/** Sets per-tenant admission queue bounds (for tests or operator tuning; `null` restores default). */
-export async function setAdmissionQueueLimits(
-  t: Tenant,
-  input: { maxDepth?: number | null; maxAgeMs?: number | null },
-): Promise<AdmissionQueueLimits> {
-  requireProfile(t);
-  t.ctx.storage.transactionSync(() => {
-    if (input.maxDepth !== undefined) {
-      if (input.maxDepth === null) {
-        t.ctx.storage.sql.exec(`DELETE FROM tenant_kv WHERE k = ?1`, KV_MAX_DEPTH);
-      } else if (Number.isInteger(input.maxDepth) && input.maxDepth >= 1) {
-        t.ctx.storage.sql.exec(`INSERT OR REPLACE INTO tenant_kv (k, v) VALUES (?1, ?2)`, KV_MAX_DEPTH, String(input.maxDepth));
-      } else {
-        throw apiError("invalid_request", "maxDepth must be a positive integer or null");
-      }
-    }
-    if (input.maxAgeMs !== undefined) {
-      if (input.maxAgeMs === null) {
-        t.ctx.storage.sql.exec(`DELETE FROM tenant_kv WHERE k = ?1`, KV_MAX_AGE_MS);
-      } else if (Number.isInteger(input.maxAgeMs) && input.maxAgeMs >= 1) {
-        t.ctx.storage.sql.exec(`INSERT OR REPLACE INTO tenant_kv (k, v) VALUES (?1, ?2)`, KV_MAX_AGE_MS, String(input.maxAgeMs));
-      } else {
-        throw apiError("invalid_request", "maxAgeMs must be a positive integer or null");
-      }
-    }
-  });
-  return readAdmissionQueueLimitsSync(t);
 }
 
 /** Fast-path check for whether `admission_queue` may hold any row (`queued` or `dispatching`). */
@@ -801,18 +772,6 @@ export async function executeDrainPlan(t: Tenant, initialPlan: DrainPlan): Promi
     }
     plan = nextPlan;
   }
-}
-
-/** Explicit drain entry point (e.g. when `concurrencyLimit` is raised or triggered by a test/admin). */
-export async function drainAdmissionQueue(t: Tenant): Promise<void> {
-  ensureSql(t);
-  let plan: DrainPlan | null = null;
-  t.ctx.storage.transactionSync(() => {
-    if (hasPendingAdmissionQueueSync(t)) {
-      plan = claimAndScheduleAdmissionDrainSync(t, Date.now());
-    }
-  });
-  if (plan) await executeDrainPlan(t, plan);
 }
 
 /** Alarm handler for `TENANT_ADMISSION_QUEUE_JOB`. */

@@ -138,6 +138,9 @@ export class AgentDO extends RuntimeAgentDO {
       sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", name).toArray().length > 0;
     return {
       alarms: this.alarms,
+      lastIdleCompactedSeq: has("runtime_kv")
+        ? Number(sql.exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = 'last_idle_compacted_seq'").toArray()[0]?.v ?? 0)
+        : 0,
       jobs: has("camelrun_alarm_jobs")
         ? sql.exec<{ id: string; fn: string; time: number; interval_ms: number | null }>(
             "SELECT id, fn, time, interval_ms FROM camelrun_alarm_jobs ORDER BY id",
@@ -168,6 +171,19 @@ export class AgentDO extends RuntimeAgentDO {
   async recoveryTick(): Promise<{ dueAt: number | null; alarm: number | null }> {
     const jobs = (this as unknown as { alarmJobs: AlarmJobs }).alarmJobs;
     return { dueAt: jobs.dueAt(PI_ACTIVE_JOB) ?? null, alarm: await this.ctx.storage.getAlarm() };
+  }
+
+  /** Leave a superseding message pending as if a previous queue drain were still in flight. */
+  holdSupersede(): void {
+    (this as unknown as { queueDrain: Promise<void> }).queueDrain = Promise.resolve();
+    this.ctx.storage.sql.exec("UPDATE runs SET supersedes_inputs = 1 WHERE status = 'queued'");
+  }
+
+  seedParkedWaits(until: number): void {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO parked_waits (task_id, run_id, kind, until_at) VALUES (1, 'old', 'signal', 1), (2, 'next', 'signal', ?1)",
+      until,
+    );
   }
 
   /** Run the alarm handler now, as the platform would. */
@@ -327,6 +343,12 @@ export default {
         return Response.json(await stub.recoveryTick());
       case "fire":
         await stub.fireAlarm();
+        return new Response(null, { status: 204 });
+      case "hold-supersede":
+        await stub.holdSupersede();
+        return new Response(null, { status: 204 });
+      case "seed-waits":
+        await stub.seedParkedWaits(body as number);
         return new Response(null, { status: 204 });
       case "seed-legacy":
         await stub.seedLegacyJobs(body as Parameters<AgentDO["seedLegacyJobs"]>[0]);

@@ -1,3 +1,4 @@
+import { agentBindings } from "./helpers/agent-bindings.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -78,18 +79,7 @@ async function startUnpinnedWorker() {
         TOOL_IDENTITY_ISSUER: "http://127.0.0.1:9/v2",
         TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolKey, kid: "k1" }),
       },
-      durable_objects: {
-        bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
-          { name: "AGENT_DO", class_name: "AgentDO" },
-          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-          { name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" },
-        ],
-      },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] },
-        { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
-      ],
+      ...agentBindings({ codemode: true, singleMigration: true }),
     }),
   );
   const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });

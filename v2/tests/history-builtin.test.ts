@@ -5,35 +5,17 @@
  * the tools are on, the index follows new runs, a facade-shaped agent (an explicit vendor toolset) has them too, and an
  * explicit `history` sent to an object without them is refused (version skew).
  */
+import { bundleWorkers, loadDirModules } from "./helpers/miniflare-bundle.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { CamelRun } from "../sdk/src/index.ts";
 import { normalizeHistoryConfig } from "../worker/src/lib/agent-policy.ts";
 import { camelConfigFor, normalizeTools } from "../worker/src/compat/anthropic/mapping.ts";
 import { filterEnabledToolEntries } from "../worker/src/pi/workflow-guards.ts";
-
-const ROOT = fileURLToPath(new URL("..", import.meta.url));
-
-function loadDirModules(dir: string) {
-  const modules: Record<string, { type: "esm" | "wasm"; contents: string | Uint8Array<ArrayBuffer> }> = {};
-  for (const entry of readdirSync(dir)) {
-    if (entry.endsWith(".map") || entry === "README.md") continue;
-    const full = join(dir, entry);
-    if (entry.endsWith(".wasm")) {
-      const buf = readFileSync(full);
-      modules[entry] = { type: "wasm", contents: new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)) };
-    } else if (entry.endsWith(".js") || entry.endsWith(".mjs")) {
-      modules[entry] = { type: "esm", contents: readFileSync(full, "utf8") };
-    }
-  }
-  return modules;
-}
 
 test("normalizes history config", () => {
   assert.deepEqual(normalizeHistoryConfig(null), { enabled: true });
@@ -67,17 +49,7 @@ test("history tools: on without builtins and with a list, opted out, backfill, s
   const workerOut = join(tmpDir, "worker");
   const sandboxOut = join(tmpDir, "sandbox");
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
-  const wranglerEnv = { ...process.env, XDG_CONFIG_HOME: "/tmp/xdg", WRANGLER_LOG_PATH: join(ROOT, ".wrangler/logs") };
-  execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "worker/wrangler.jsonc", "--outdir", workerOut], {
-    cwd: ROOT,
-    env: wranglerEnv,
-    stdio: "pipe",
-  });
-  execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", "codemode-sandbox/wrangler.jsonc", "--outdir", sandboxOut], {
-    cwd: ROOT,
-    env: wranglerEnv,
-    stdio: "pipe",
-  });
+  bundleWorkers(workerOut, sandboxOut);
   const adminSecret = "history-admin-secret";
   const mf = new Miniflare({
     workers: [

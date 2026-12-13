@@ -145,8 +145,34 @@ describe("computeRepoDiff", () => {
       },
     } as unknown as CamelFsClient;
 
-    return { cfs, readCalls, lsCalls };
+    return { cfs, readCalls, lsCalls, trees };
   }
+
+  it("reports both an edited move into cache and a regular replacement at the source", async () => {
+    const { cfs, trees } = makeMockCfs();
+    const source = trees[c1]![1]!;
+    trees[c1] = [source];
+    trees[c2] = [{ ...source, hash: "replacement" }, { ...source, path: ".cache/app.ts", hash: "edited" }];
+    const result = await computeRepoDiff(cfs, "lin", { from: c1, to: c2, excludeNoise: true, statOnly: true });
+    assert.deepEqual(result.files.map(({ path, status }) => [path, status]), [
+      [".cache/app.ts", "added"], ["app.ts", "modified"],
+    ]);
+  });
+
+  it("reports a moved file and its deletion when a symlink takes the source path", async () => {
+    const { cfs, trees, readCalls } = makeMockCfs();
+    const source = trees[c1]![1]!;
+    trees[c1] = [source];
+    trees[c2] = [
+      { ...source, type: "symlink", hash: "link" },
+      { ...source, path: "node_modules/moved.ts", hash: "edited" },
+    ];
+    const result = await computeRepoDiff(cfs, "lin", { from: c1, to: c2, excludeNoise: true, statOnly: true });
+    assert.deepEqual(result.files.map(({ path, status }) => [path, status]), [
+      ["app.ts", "deleted"], ["node_modules/moved.ts", "added"],
+    ]);
+    assert.deepEqual(readCalls, []);
+  });
 
   it("reads zero blobs for unchanged hashes and skips binary extensions without fetching", async () => {
     const { cfs, readCalls } = makeMockCfs();

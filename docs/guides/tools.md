@@ -221,7 +221,9 @@ a pending input on the run, and the call resumes when it is answered. Plain MCP 
 | `images` | `render_image` (an SVG rendered to a PNG in the workspace, shown to the model) |
 | `browser` | the `browser_*` tools: interactive sessions and one-shot `browser_markdown`, `browser_screenshot`, `browser_snapshot`, `browser_extract`. See [Browser sessions](browser.md) |
 | `web_fetch` | `web_fetch` (`{ url, maxChars? }`: one HTTP(S) URL, up to 5 redirects, 30 seconds) |
-| `web_search` | `web_search` (`{ query, limit? }`; the provider is set by `search`, see the API reference) |
+| `web_search` | `web_search` (`{ query, limit? }`, see [Web providers](#web-providers)) |
+| `web_extract` | `{ url, schema, prompt? }` for structured page data |
+| `web_screenshot` | `{ url, fullPage?, includeImages?, path? }` for a PNG and optional image links |
 | `codemode` | `codemode` (a script that calls the other tools, see [Tools from code](#tools-from-code-codemode)) |
 | `delegate` | `delegate`, `spawn_agent`, `send_message`, `wait_agent` (child agents; a child never gets `delegate`) |
 | `workflows` | `run_workflow` |
@@ -266,6 +268,11 @@ hours), the agent simply has no history tools yet; setting `history` explicitly 
 in the list is not registered: the model does not see it, and scripts and workflows cannot call it. Custom, MCP and
 skill tools, and `tool_search`, are not affected.
 
+Codemode exposes `camelrun.decide` and `camelrun.extract` by default. An agent or definition with a
+`builtinTools` allowlist gets only the helpers it lists. For example, `{"builtins":["codemode"],"builtinTools":["camelrun.extract"]}`
+keeps extraction and hides decisions, including `wf.decide`. Include any other built-in tools you need in the same list.
+Use `[]` to exclude both helpers and all other tools governed by the list, or `null` to clear it. Runs inherit this setting.
+
 ```json
 { "builtins": ["files", "bash"], "builtinTools": ["read", "list_files", "grep_files", "bash"] }
 ```
@@ -297,6 +304,11 @@ the `codemode` result, so the model sees them.
 A script calls the agent's enabled tools as `await tools.<name>(args)` (custom, MCP and builtin alike) and finds
 deferred ones with `searchTools()`. With `files` enabled it also has `fs.readFile`, `fs.writeFile` and `fs.readdir`
 on the repository.
+
+For classification, call `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
+Read `choice`, `confidence` and `scores` from the result. The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `cloudflare/clef-omni`,
+`cloudflare/clef-flash`, `cloudflare/typesafe/jev-1.14.0`, `openrouter/typesafe/jev-1.14` and `openrouter/typesafe/jev-1.13`.
+See [Decisions](decisions.md#in-v2-post-v2decisions) for structured questions and billing.
 
 The model learns these from a `<codemode>` section of the system prompt, which lists the callable tools grouped by
 namespace (`coding`, `repo`, `browser`, `delegate`, `skills`, `mcp`, `channel`). The section appears only when the
@@ -359,9 +371,44 @@ internal address (`invalid_webhook_url`). Webhook tools refuse redirects. MCP se
 the server's own host or `allowedHosts`; a POST follows only `307` and `308`. The `Authorization` header, vault
 credentials and every custom header go only to the server's own origin: a hop to another origin carries only the MCP
 protocol headers, and the run records a `run_warning` (`mcp_redirect_credentials_dropped`). `web_fetch` takes HTTP and HTTPS URLs on public
-hosts, checks each of up to 5 redirects, has 30 seconds, and returns up to `maxChars` characters of the body (default
+hosts, checks up to 5 redirects on direct requests, has 30 seconds, and returns up to `maxChars` characters of the body (default
 16,000), reading at most 2 MiB. The agent's `network` policy limits `web_fetch`, `web_search` and MCP redirects,
 but not webhook tools or an MCP server's configured URL.
+
+## Web providers
+
+Connecting Context.dev or Firecrawl enables search, fetch, extraction and screenshots for native agents,
+including existing agents. An explicit `search.provider` keeps its existing provider and fallback list.
+Otherwise search tries Context.dev, Firecrawl, then the deployment's normal search plan. Page reads try
+the same two providers for Markdown, then a direct GET. Without scraper credentials, explicitly enabled
+`web_search` and `web_fetch` still work. An agent that gains search solely through an Exa, Brave or
+Parallel credential uses that credential by default.
+
+In **Models → Web tools**, or with `PATCH /v2/settings`, choose the scraper order. For example,
+`{"webProviders":{"order":["firecrawl","context"]}}` puts Firecrawl first. A one-element list
+uses only that scraper. An agent's **Settings → Tools** or `PUT /v2/agents/:key` accepts the same field.
+The agent order replaces the account order. Send `webProviders: null` to clear a setting.
+`webProviders: { enabled: false }` at either level disables all four tools. An agent cannot undo an
+account disable. The `builtinTools` allowlist still applies. Swarm children and compatibility sessions
+get only their explicitly granted tools.
+
+The run's key scope applies to every credential lookup. Only an unscoped run can use the account's
+Context.dev OAuth connection. An explicit key takes priority over OAuth. Removing the key restores OAuth.
+A rejected OAuth token can refresh once on HTTP 401.
+
+**Fallback and charges.** A missing credential, a connection refused before sending, or a definite
+HTTP rejection (only a complete 401, 402, 403 or 429 without charge evidence) permits another
+paid attempt. A timeout, any 5xx, an incomplete response, a job or charge receipt, or any 2xx stops paid fallback,
+even for empty or invalid results. Only `web_fetch` can still try the free direct path. A later tool call
+is a new request. Provider credits appear in `usage.credits` when reported. camelRun charges $0 for BYOK.
+
+Results include `provider`, `sources`, `truncated`, `usage` and one of `items`, `pages`, `urls` or `data`.
+Search retains `results` and fetch retains `url`, `status`, `contentType` and `body`.
+Search sends supported domain filters upstream and checks returned links locally. Network policy and
+`webTools.fetch` domain restrictions force direct page reads with checks at every redirect. Extraction
+and screenshots refuse restricted requests because a remote browser controls its own redirects.
+Extraction requires one URL and a JSON Schema object. Unrestricted multi-site answers are disabled.
+Screenshots return an inline PNG. `includeImages` adds page image URLs. A PNG `path` must be writable.
 
 ## Network policy: `network`
 

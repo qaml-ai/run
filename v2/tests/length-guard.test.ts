@@ -22,6 +22,7 @@ import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { buildSessionEvents, type HistoryMessage, type Json } from "../worker/src/compat/anthropic/mapping.ts";
 import {
+  answerAfterTools,
   continuationReasoning,
   isEmptyAtOutputLimit,
   isLengthContinuationInput,
@@ -107,6 +108,33 @@ const answered = (): AssistantMessage => ({
   timestamp: 1,
 });
 const toolResult = (): Message => ({ role: "toolResult", toolCallId: "toolu_1", toolName: "bash", content: [{ type: "text", text: "a.txt" }], isError: false, timestamp: 2 });
+
+test("a quiet end_turn can only reuse an answer from a fully successful tool round", () => {
+  const call = answered();
+  const result = toolResult();
+  assert.equal(answerAfterTools([call, result]), "");
+  const part = { type: "text" as const, text: "The file is a.txt." };
+  call.content.unshift(part);
+  assert.equal(answerAfterTools([call, result]), part.text);
+  assert.equal(answerAfterTools([call, result, userText("new request")]), undefined);
+  assert.equal(answerAfterTools([call]), undefined);
+  assert.ok(result.role === "toolResult");
+  assert.equal(answerAfterTools([call, { ...result, isError: true }]), undefined);
+  assert.equal(answerAfterTools([call, { ...result, toolCallId: "other" }]), undefined);
+  const later = answered();
+  assert.equal(answerAfterTools([call, result, later, result]), part.text);
+  assert.equal(answerAfterTools([call, result, userText("new input"), later, result]), "");
+  assert.equal(answerAfterTools([call, { ...result, isError: true }, later, result]), "");
+  for (const text of ["Checking history", "Reading is my favorite hobby.", "Running water"]) {
+    call.content[0] = { ...part, text };
+    assert.equal(answerAfterTools([call, result]), text);
+  }
+  call.content[0] = { ...part, textSignature: '{"v":1,"id":"msg","phase":"commentary"}' };
+  assert.equal(answerAfterTools([call, result]), undefined);
+  assert.equal(answerAfterTools([call, result, later, result]), undefined);
+  call.content.push({ ...part, text: "Running water", textSignature: '{"v":1,"id":"final","phase":"final_answer"}' });
+  assert.equal(answerAfterTools([call, result]), "Running water");
+});
 
 test("withoutContinuedLengthStops: a continued length stop is left out of the request, nothing else", () => {
   const cont = userText(lengthContinuationMessage(1, MAX_LENGTH_CONTINUATIONS), 4);
@@ -276,6 +304,17 @@ test("length guard: an empty answer at the output limit continues the run, and f
     const next = await agent.run("[LENGTH:1] Try again", { throwOnError: false });
     assert.equal(next.status, "completed", JSON.stringify(next));
     assert.ok(next.text?.trim());
+  });
+
+  await t.test("the output grader cannot extend the length cap", async () => {
+    const agent = await camel.agents.upsert("length-graded", { model: "mock/default" });
+    const run = await agent.run("[LENGTH:9]", {
+      outputSchema: { type: "object", properties: { x: { type: "number" } } }, outputSchemaRetries: 2, throwOnError: false,
+    });
+    assert.ok(run.error && typeof run.error === "object");
+    assert.equal(run.error.code, MAX_OUTPUT_TOKENS_ERROR_CODE);
+    assert.equal((await continuations(agent.id)).length, MAX_LENGTH_CONTINUATIONS);
+    assert.equal((await history(agent.id)).filter((m) => m.role === "assistant").length, MAX_LENGTH_CONTINUATIONS + 1);
   });
 
   await t.test("an ordinary run is untouched: no continuation, no event", async () => {
