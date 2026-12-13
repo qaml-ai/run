@@ -53,7 +53,9 @@ import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { isParkingCustomTool } from "../lib/codemode-park-policy.ts";
 import { applyCodemodeCallers, filterEnabledToolEntries } from "./workflow-guards.ts";
 import { resolveSearchPlan, webSearch } from "./web/search.ts";
-import { writeRepoCommit, createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
+import { fetchGlobals } from "./codemode-bytes.ts";
+import { writeRepoCommit } from "./write-repo.ts";
+import { createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
 import { compactionHistoryHint } from "./history-core.ts";
 import { createCamelRunHistoryExtension } from "./history-extension.ts";
 import { createCamelRunMemoryExtension } from "./memory-extension.ts";
@@ -904,6 +906,17 @@ export async function promoteWaitingDelegateSlots(t: Engine): Promise<void> {
   }
 }
 
+// Host globals cannot park for tool approval. Keep approval-required requests on the tool path.
+function buildCodemodeFetch(t: Engine) {
+  return fetchGlobals(async signal => {
+    const cfg = t.host.getConfig();
+    if (approvalListMatches(cfg.approvalRequired, "web_fetch") || !(await currentWebAccess(t, cfg)).tools.includes("web_fetch")) {
+      throw new Error("Use tools.web_fetch for this agent");
+    }
+    return { signal, network: cfg.network, webTools: cfg.webTools?.fetch };
+  }, id => recordFreeWebTool(t, "web_fetch", "direct", id, toolTracker(t)));
+}
+
 export function buildCodemodeFsGlobals(t: Engine): CodemodeGlobal[] {
   return createCodemodeFsGlobals({
     env: t.host.env,
@@ -1072,7 +1085,6 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   // Install before camelrun-human so nested calls inside codemode are persisted before approval hooks can park them.
   // INVARIANT: never register wrapTool / wraps targeting "codemode" — pi-durable rejects outer parks on wrapped tools (invalid_park).
   if (!snap.extension("pi.codemode") && !snap.extension("codemode")) {
-    const files = buildCodemodeFsGlobals(t);
     const helpers = [buildCodemodeDecision(t), buildCodemodeExtraction(t)];
     t.registry.install(
       createCamelRunCodemodeExtension({
@@ -1081,7 +1093,10 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
         models: false,
         globals: () => {
           const current = t.host.getConfig();
-          return [...files, ...helpers.filter(helper => builtinAllowed(current, helper.name))];
+          const files = current.builtins.includes("files") ? buildCodemodeFsGlobals(t) : [];
+          const web = t.webToolsEnabled?.includes("web_fetch") && !approvalListMatches(current.approvalRequired, "web_fetch")
+            ? buildCodemodeFetch(t) : [];
+          return [...files, ...web, ...helpers.filter(helper => builtinAllowed(current, helper.name))];
         },
       }),
     );

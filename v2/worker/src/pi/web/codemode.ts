@@ -1,3 +1,4 @@
+import { FETCH_BYTES, photoExample } from "../../../../codemode-sandbox/src/guest.ts";
 import { bool, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { BROWSER_LIMITS } from "../../browser.ts";
 import { EGRESS_DEADLINES } from "../../lib/egress.ts";
@@ -47,9 +48,9 @@ export function webDescription(name: WebTool): string {
       ].join(" ");
     case "web_fetch":
       return [
-        "Read a page as Markdown or direct response text.",
+        "Markdown or text. Use codemode fetch for bytes.",
         call("{url, maxChars}", "pages: [Page], url: string, status: number, contentType: string, body: string, note?: string"),
-        "pages[0] repeats url, status, contentType and body. Check the HTTP status before using body.",
+        "pages[0] repeats url, status, contentType and body. Check status.",
         `A network policy or fetch domain list forces a direct GET with checks on every hop (up to ${WEB_FETCH_LIMITS.redirects} redirects). Timeout ${EGRESS_DEADLINES.webFetchMs / 1000}s. maxContentTokens can lower the cap to ${CHARS_PER_TOKEN} characters per token.`,
       ].join(" ");
     case "web_extract":
@@ -70,7 +71,7 @@ export function webDescription(name: WebTool): string {
   }
 }
 
-export function webInstructions(callable: ReadonlySet<string>): string | undefined {
+export function webInstructions(callable: ReadonlySet<string>, direct: boolean, files: boolean): string | undefined {
   const names = webNames.filter(name => callable.has(name));
   if (!names.length) return undefined;
   const lines = [
@@ -81,6 +82,16 @@ export function webInstructions(callable: ReadonlySet<string>): string | undefin
   ];
   if (callable.has("web_search")) lines.push("Search can fall back to the configured search plan (Exa, Brave, Parallel or Cloudflare). An explicit agent search.provider takes priority.");
   if (callable.has("web_fetch")) lines.push("Fetch can fall back to a free direct GET. Under network or fetch domain restrictions it goes direct and checks every redirect.");
+  if (direct && callable.has("web_fetch")) {
+    lines.push(
+      `Use fetch for raw bytes or JSON. Direct public HTTP(S) GET only, no options or scrapers. Same web_fetch access, network and domain checks at every hop. Up to ${WEB_FETCH_LIMITS.redirects} redirects, ${EGRESS_DEADLINES.webFetchMs / 1000} s, ${FETCH_BYTES / 2 ** 20} MiB. Policy, timeout and size errors reject.`,
+      "fetch(url: string): Promise<Response>. Check response.ok, status, url and headers.get(name). Read once with await response.arrayBuffer(), blob(), text() or json().",
+    );
+    if (files && callable.has("read")) lines.push(
+      "Download and inspect a photo", "```js",
+      photoExample, "```",
+    );
+  }
   const remote = names.filter(name => name === "web_extract" || name === "web_screenshot");
   if (remote.length) {
     lines.push(`Network or fetch domain restrictions block ${remote.join(" and ")} because remote redirects cannot be checked.`);

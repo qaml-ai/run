@@ -102,6 +102,17 @@ function assertStreamMatchesHistory(streamed: StreamEvent[], listed: StreamEvent
   assert.deepEqual(all.slice(start, start + sent.length), sent);
 }
 
+// Compile the script-facing declarations without merging them into the Worker's native fetch.
+type Guest = typeof import("../worker/src/pi/codemode.d.ts");
+async function saveBytes({ fetch, fs, tools }: Guest, url: string) {
+  const response = await fetch(url);
+  if (!response.ok) throw Error(String(response.status));
+  const bytes = await response.arrayBuffer();
+  await fs.writeFile("a.bin", bytes);
+  await tools.write({ path: "b.bin", content: new Uint8Array(bytes) });
+  return "bytes=" + await fs.readFile("a.bin") + "|" + await fs.readFile("b.bin");
+}
+
 describe("codemode-first unit invariants", () => {
   it("exports exact DIRECT_MODEL_TOOL_NAMES set", () => {
     assert.deepEqual(
@@ -428,13 +439,12 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       configPath,
       JSON.stringify({
         name: "camelrun-codemode-first-test",
-        main: fileURLToPath(new URL("./fixtures/worker-with-codemode.ts", import.meta.url)),
+        main: fileURLToPath(new URL("./fixtures/codemode-first-worker.ts", import.meta.url)),
         compatibility_date: "2026-11-05",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
         vars: {
           ADMIN_SECRET,
           VAULT_SECRET,
-          CAMELFS_URL: "http://127.0.0.1:9",
           DEFAULT_MODEL: "mock/default",
           WEB_SEARCH_DEFAULT_PROVIDER: "exa",
           EXA_API_KEY: "test-exa-key",
@@ -443,7 +453,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
           TOOL_IDENTITY_PRIVATE_JWK: JSON.stringify({ ...toolIdentityKey, kid: "k1" }),
         },
         services: [{ binding: "AI", service: "camelrun-codemode-first-test", entrypoint: "FakeClairic" }],
-        ...agentBindings({ lineage: true, codemode: true }),
+        ...agentBindings({ lineage: true, codemode: true, buckets: true }),
       }),
     );
 
@@ -591,7 +601,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     await client.providers.set("anthropic", { apiKey: "sk-ant-test-codemode-first", baseUrl: fakeUrl });
     await client.providers.set("context", { apiKey: "fixture" });
     const agent = await client.agents.upsert("web-docs", {
-      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"],
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "files"],
     });
     const before = modelBodies.length;
     scriptedReplies.push(
@@ -619,7 +629,8 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       "web_search(args: { limit?: number; query: string; }): Promise<string>;",
     ]);
     for (const text of ["JSON.parse(await tools.web_search", "Promise.all", "JSON.parse(await tools.web_extract",
-      "512000", "15 MiB", "usage: {credits?: number}", "Context.dev then Firecrawl", "checks every redirect"]) {
+      "fetch(url: string): Promise<Response>", "Uint8Array or ArrayBuffer", "await fs.writeFile(path, await response.arrayBuffer())",
+      "image(await tools.read(path))", "512000", "15 MiB", "usage: {credits?: number}", "Context.dev then Firecrawl", "checks every redirect"]) {
       assert.ok(prompt.includes(text), text);
     }
     const limited = await client.agents.upsert("web-limited", {
@@ -630,6 +641,47 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     const limitedPrompt = systemTextOf(modelBodies[start]!);
     assert.match(limitedPrompt, /tools\.web_fetch/);
     assert.doesNotMatch(limitedPrompt, /web_search|web_extract|web_screenshot/);
+  });
+
+  it("downloads bytes through the sandbox DO and commits both write forms to camelFS", async () => {
+    const agent = await putAgent("fetch-bytes", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "files", "web_fetch"],
+    });
+    const before = modelBodies.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        return await (${saveBytes})({fetch, fs, tools}, "https://example.org/bytes");
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("Download bytes")).status, "completed");
+    const message = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+    assert.ok(message.includes("bytes=AP+AAQ==|AP+AAQ=="), message);
+  });
+
+  it("only exposes guarded fetch with web_fetch access", async () => {
+    for (const [key, options] of Object.entries({
+      enabled: { builtinTools: ["codemode", "web_fetch"] },
+      disabled: { webProviders: { enabled: false } },
+      excluded: { builtinTools: ["codemode"] },
+      approval: { approvalRequired: ["web_*"] },
+    })) {
+      const agent = await putAgent("fetch-" + key, {
+        model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "web_fetch"], ...options,
+      });
+      const before = modelBodies.length;
+      scriptedReplies.push(
+        [{ type: "tool_use", name: "codemode", input: { code: `
+          if (typeof fetch === "undefined") return "no fetch:" + typeof __get;
+          try { await fetch("http://127.0.0.1/"); } catch { return "guard rejected"; }
+        ` } }],
+        [{ type: "text", text: "Done" }],
+      );
+      assert.equal((await agent.run("Check fetch")).status, "completed");
+      assert.equal(systemTextOf(modelBodies[before]!).includes("fetch(url: string)"), key === "enabled");
+      const message = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+      assert.ok(message.includes(key === "enabled" ? "guard rejected" : "no fetch:undefined"), message);
+    }
   });
 
   it("keeps codemode globals and prompt in sync across builtinTools updates", async () => {
