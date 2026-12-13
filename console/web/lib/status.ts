@@ -45,7 +45,7 @@ export function agentStatus(
 /** Its latest run paused for a reply. Who gives it depends on who started the run (`lib/inputs.ts`). */
 export const isWaiting = (agent: Pick<AgentSummary, "running" | "latestRun">) => agentStatus(agent).label === STATUS.waiting.label;
 
-/** Its latest run failed: what Overview's top panel and the count on the sidebar's Agents item hold. */
+/** Its latest run failed: what the count on the sidebar's Agents item holds. */
 export const latestRunFailed = (agent: Pick<AgentSummary, "running" | "latestRun">) => agentStatus(agent).label === STATUS.failed.label;
 
 /**
@@ -55,8 +55,22 @@ export const latestRunFailed = (agent: Pick<AgentSummary, "running" | "latestRun
  */
 export function byAttention(a: AgentSummary, b: AgentSummary) {
   const rank = (agent: AgentSummary) => ({ [STATUS.running.label]: 0, [STATUS.failed.label]: 1 } as Record<string, number>)[agentStatus(agent).label] ?? 2;
+  return rank(a) - rank(b) || byRun(a, b);
+}
+
+/**
+ * Running first, then by last run, as Overview's Agents panel reads: an agent whose latest run failed keeps its place
+ * there, because Overview says failures once, in its Failed · 24h figure.
+ */
+export function byLastRun(a: AgentSummary, b: AgentSummary) {
+  const rank = (agent: AgentSummary) => (agentStatus(agent).label === STATUS.running.label ? 0 : 1);
+  return rank(a) - rank(b) || byRun(a, b);
+}
+
+/** Newest last run first; agents that haven't reported a run go last, by when they were last active. */
+function byRun(a: AgentSummary, b: AgentSummary) {
   const ran = (agent: AgentSummary) => agent.latestRun?.at ?? -Infinity;
-  return rank(a) - rank(b) || (ran(b) === ran(a) ? 0 : ran(b) > ran(a) ? 1 : -1) || b.updatedAt - a.updatedAt;
+  return (ran(b) === ran(a) ? 0 : ran(b) > ran(a) ? 1 : -1) || b.updatedAt - a.updatedAt;
 }
 
 /**

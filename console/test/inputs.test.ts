@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { answerableHere, inputOptions, inputText, newestInput, replyFrom, replyFromShort } from "@/lib/inputs";
-import { agentStatus, byAttention, isWaiting, latestRunFailed, runStatus, STATUS } from "@/lib/status";
+import { agentStatus, byAttention, byLastRun, isWaiting, latestRunFailed, runStatus, STATUS } from "@/lib/status";
 import { agent, failed, pendingRun, waiting } from "./agent-fixtures";
 
 describe("who replies", () => {
@@ -99,5 +99,7 @@ describe("agent and run status", () => {
       waiting("recent", 5), agent("busy", { running: true, latestRun: null }), failed("earlier", 1),
     ];
     expect(rows.sort(byAttention).map(row => row.key)).toEqual(["busy", "broken", "earlier", "recent", "done", "older", "new"]);
+    // Overview's Agents panel lifts only what's running: failures keep their place by last run.
+    expect(rows.sort(byLastRun).map(row => row.key)).toEqual(["busy", "recent", "done", "older", "broken", "earlier", "new"]);
   });
 });

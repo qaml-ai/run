@@ -120,7 +120,8 @@ describe("Agents list (O03, O05, O20, O21)", () => {
 });
 
 describe("Overview (O01, O67)", () => {
-  it("opens with the latest failure and keeps the waiting agent in Agents", async () => {
+  it("keeps the failed and the waiting agent in Agents, each with its status, and links to failures only from the figure", async () => {
+    // Nothing spent: the failed run stopped before its first model call. The figures still show, to say it failed.
     stubAccount([
       agent("support-triage"),
       waiting("pr-reviewer", now - 2 * HOUR),
@@ -128,18 +129,17 @@ describe("Overview (O01, O67)", () => {
     ], { failures: { runs: 1, agents: 1 } });
     render(<OverviewPage />);
 
-    const heading = await screen.findByRole("heading", { name: "Latest run failed" });
-    const panel = within(heading.closest<HTMLElement>("[data-slot=table-frame]")!);
-    expect(panel.getByText("1 agent, newest first.")).toBeTruthy();
-    const row = panel.getByRole("row");
-    expect(row.textContent).toContain("data-janitor");
-    expect(row.textContent).toContain("Model error · 5h ago");
-    expect(within(row).getByRole("link", { name: "Open run" }).getAttribute("href")).toBe("/console/agents/agt_data-janitor/runs?run=run_data-janitor");
-    expect(panel.queryByRole("link", { name: "All failed" })).toBeNull();
+    const panel = within((await screen.findByRole("heading", { name: "Agents" })).closest<HTMLElement>("[data-slot=table-frame]")!);
+    const broken = await panel.findByRole("row", { name: /data-janitor/ });
+    expect(within(broken).getByText("Failed").closest("[data-slot=status-badge]")).toBeTruthy();
+    expect(broken.textContent).toContain("Model error · 5h ago");
+    expect(within(panel.getByRole("row", { name: /pr-reviewer/ })).getByText("Waiting").classList.contains("text-muted-foreground")).toBe(true);
+    expect((await screen.findAllByRole("link", { name: /Show them|All failed|Open run/ })).map(link => link.textContent)).toEqual(["Show them"]);
+    expect(screen.queryByText("Nothing has run yet")).toBeNull();
     expect(screen.getByRole("link", { name: "pr-reviewer" }).getAttribute("href")).toBe("/console/agents/agt_pr-reviewer");
   });
 
-  it("omits the failure panel and waiting link for a running agent and shows its plan limit", async () => {
+  it("omits the waiting link for a running agent and shows its plan limit", async () => {
     // The plan limit lives in the usage figures, which disappear on a quiet account.
     stubAccount([agent("support-triage", { running: true })], {
       extra: path => path.startsWith("/console/v2/usage?") ? json({ days: [
@@ -150,7 +150,6 @@ describe("Overview (O01, O67)", () => {
 
     expect(await screen.findByRole("link", { name: "support-triage" })).toBeTruthy();
     expect(screen.getByText("Your plan runs up to 10 at once")).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Latest run failed" })).toBeNull();
     expect(screen.queryByRole("link", { name: /waiting for a reply/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "About running at once" })).toBeNull();
   });

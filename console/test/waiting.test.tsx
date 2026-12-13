@@ -236,21 +236,13 @@ describe("Waiting on Overview", () => {
     expect(screen.getByRole("button", { name: /^Waiting\s*1$/ })).toBeTruthy();
   });
 
-  it("reserves the first five rows for the newest failures and links separately to waiting agents", async () => {
+  it("links to waiting agents from the Agents panel, where they keep their place, muted", async () => {
     const failures = Array.from({ length: 6 }, (_, i) => failed(`failed-${i}`, now - (i + 1) * HOUR));
     stubAccount([...failures, waiting("reviewer", now), waiting("support", now - HOUR)], { failures: { runs: 6, agents: 6 } });
     render(<OverviewPage />);
 
-    const heading = await screen.findByRole("heading", { name: "Latest run failed" });
-    const panel = within(heading.closest<HTMLElement>("[data-slot=table-frame]")!);
-    expect(panel.getByText("6 agents, newest first.")).toBeTruthy();
-    expect(panel.getAllByRole("link", { name: "Open run" }).map(link => link.getAttribute("href"))).toEqual(
-      failures.slice(0, 5).map(row => `/console/agents/${row.id}/runs?run=${row.latestRun!.id}`),
-    );
-    expect(panel.getByRole("link", { name: "All failed" }).getAttribute("href")).toBe("/console/agents?show=failed");
-    expect(panel.queryByText("Waiting")).toBeNull();
-
-    const agents = within(screen.getByRole("heading", { name: "Agents" }).closest<HTMLElement>("[data-slot=table-frame]")!);
+    const agents = within((await screen.findByRole("heading", { name: "Agents" })).closest<HTMLElement>("[data-slot=table-frame]")!);
+    await agents.findByRole("row", { name: /reviewer/ });
     expect(agents.getByRole("link", { name: "2 waiting for a reply" }).getAttribute("href")).toBe("/console/agents?show=waiting");
     expect(agents.getByRole("link", { name: "All agents" }).getAttribute("href")).toBe("/console/agents");
     for (const name of [/reviewer/, /support/]) {
@@ -258,13 +250,6 @@ describe("Waiting on Overview", () => {
       expect(within(row).getByText("Waiting").classList.contains("text-muted-foreground")).toBe(true);
       expect(row.querySelector("[data-slot=status-badge]")).toBeNull();
     }
-  });
-
-  it("has no failure panel when the only agent is waiting", async () => {
-    stubAccount([waiting("reviewer", now)]);
-    render(<OverviewPage />);
-    expect(await screen.findByRole("link", { name: "1 waiting for a reply" })).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Latest run failed" })).toBeNull();
   });
 });
 

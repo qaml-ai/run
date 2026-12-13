@@ -228,7 +228,12 @@ export const RUNNING_NOTE = "agents at work";
  * drops its provider, since the end of an id ("…-opus-4-1") is the part that tells models apart and an ellipsis would
  * cut it off.
  */
-export function LineLabel({ line, className }: { line: Pick<UsageLine, "label" | "kind">; className?: string }) {
+export function LineLabel({ line, className, short: narrow }: {
+  line: Pick<UsageLine, "label" | "kind">;
+  className?: string;
+  /** A model without its provider at every width, not just on phones: for a narrow panel (Overview's Top models). */
+  short?: boolean;
+}) {
   if (line.kind === "sandbox") {
     return (
       <span className={cn("min-w-0 truncate", className)}>
@@ -240,7 +245,7 @@ export function LineLabel({ line, className }: { line: Pick<UsageLine, "label" |
   const short = line.kind === "model" ? shortModel(line.label) : line.label;
   return (
     <span className={cn("min-w-0 truncate", line.kind === "model" && "font-mono", className)}>
-      {short === line.label ? line.label : <><span className="sm:hidden">{short}</span><span className="hidden sm:inline">{line.label}</span></>}
+      {narrow || short === line.label ? short : <><span className="sm:hidden">{short}</span><span className="hidden sm:inline">{line.label}</span></>}
     </span>
   );
 }

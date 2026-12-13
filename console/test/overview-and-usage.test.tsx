@@ -588,7 +588,7 @@ describe("overview: failed runs", () => {
     const failed = figure("Failed · 24h");
     expect(failed.getByText("1").className).toContain("text-destructive");
     expect(failed.getByText("agent")).toBeTruthy();
-    expect(failed.getByText("3 runs failed ·")).toBeTruthy();
+    expect(failed.queryByText(/runs? failed/)).toBeNull();
     expect(failed.getByRole("link", { name: "Show them" }).getAttribute("href")).toBe("/console/agents?show=failed");
     expect(screen.queryByText("Agents", { selector: "dt" })).toBeNull();
   });
@@ -611,18 +611,29 @@ describe("overview: failed runs", () => {
     expect(screen.queryByText("Failed · 24h")).toBeNull();
   });
 
-  it("lists latest failures first and keeps waiting agents in last-run order in Agents", async () => {
+  it("opens on the figures and says failures once: failed agents keep their last-run place in Agents", async () => {
     stub([
       agent("quiet", { updatedAt: NOW, latestRun: { id: "r1", status: "completed", at: NOW } }),
-      agent("broken", { updatedAt: NOW - 7_200_000, latestRun: { id: "r2", status: "failed", at: NOW - 7_200_000 } }),
+      agent("broken", { failedRuns24h: 1, updatedAt: NOW - 7_200_000, latestRun: { id: "r2", status: "failed", at: NOW - 7_200_000 } }),
       agent("asking", { updatedAt: NOW - 9_000_000, latestRun: { id: "r3", status: "input_required", at: NOW - 9_000_000 } }),
+      agent("busy", { running: true, updatedAt: NOW - 20_000_000, latestRun: { id: "r4", status: "running", at: NOW - 20_000_000 } }),
     ], { runs: 1, agents: 1 });
     render(<OverviewPage />);
 
     await screen.findByRole("link", { name: "quiet" });
-    const names = (heading: string) => [...screen.getByRole("heading", { name: heading }).closest("[data-slot=table-frame]")!
-      .querySelectorAll("tbody [data-slot=table-name]")].map(name => name.textContent);
-    expect(names("Latest run failed")).toEqual(["broken"]);
-    expect(names("Agents")).toEqual(["quiet", "asking"]);
+    // The figures come first, straight under the header, before any panel.
+    const figures = screen.getByText("Failed · 24h", { selector: "dt" }).closest("dl")!;
+    for (const panel of document.querySelectorAll("[data-slot=card], [data-slot=table-frame]")) {
+      expect(figures.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+    expect(screen.getAllByRole("link", { name: /^Show them|All failed/ })).toHaveLength(1);
+    const agents = screen.getByRole("heading", { name: "Agents" }).closest<HTMLElement>("[data-slot=table-frame]")!;
+    expect([...agents.querySelectorAll("tbody [data-slot=table-name]")].map(name => name.textContent)).toEqual(["busy", "quiet", "broken", "asking"]);
+    // A failed row says why in its Last run; model ids drop their provider, as in Top models.
+    const broken = within(agents).getByRole("row", { name: /broken/ });
+    expect(broken.textContent).toContain("Error · ");
+    expect(agents.textContent).toContain("gpt-5");
+    expect(agents.textContent).not.toContain("openai/");
+    expect(screen.getAllByRole("heading").map(heading => heading.textContent)).not.toContain("Latest run failed");
   });
 });

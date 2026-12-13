@@ -73,6 +73,13 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   manage billing" note, no Add credit, no card or change buttons, and notices ask them to ask an admin instead.
 - **Home** (`/console/`) is Get started until its three steps are done or skipped (a per-account flag in localStorage;
   `web/lib/onboarding.ts`), then Overview. `/start` always opens Get started; `?start=code` opens step 3.
+- **Overview** opens on its four figures, straight under the header: Spend · 30 days, Model calls today, Running now,
+  Failed · 24h. Then Daily spend beside Top models (halves at 1024, 2:1 from 1280), then the Agents panel (running
+  first, then by last run). Failures are said once, in Failed · 24h: the number of agents, red above 0, and "Show
+  them" to Agents › Failed · 24h. No panel repeats them and the Agents panel doesn't lift them out of last-run order;
+  a failed row's Last run reads "Model error · 2m ago". Model ids on Overview drop their provider
+  ("claude-sonnet-4-5"). With nothing run in 60 days and no failure, one empty state stands in for the figures and
+  charts.
 - **URLs:** an agent's tabs (`/agents/:id/runs|files|schedules|settings`, none is Chat), a repository's
   (`/repos/:id/files|history`) and Integrations' (`/integrations/channels|webhooks`) are link tabs with their own URLs.
   A run opens as `?run=`, a definition as `definitions?edit=`, a channel as `integrations/channels?channel=<id>`,
@@ -203,8 +210,8 @@ each one's run and input):
   while a question is open says that sending cancels it.
 - The word is **reply** ("Waiting for a reply", "Reply here instead"), never "needs input", "needs you" or "answer".
 
-Until the API says who an input is addressed to, Overview's top panel and the count on the sidebar's Agents item (an
-ink square and the number; a square on the phone's menu button) hold only the agents whose **latest run failed**.
+Until the API says who an input is addressed to, the count on the sidebar's Agents item (an ink square and the
+number; a square on the phone's menu button) holds only the agents whose **latest run failed**.
 
 ## Copy
 

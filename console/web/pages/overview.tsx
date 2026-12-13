@@ -16,7 +16,7 @@ import { listedAgents } from "@/lib/agents";
 import { formatCount, formatUsd } from "@/lib/format";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate } from "@/lib/router";
-import { agentStatus, byAttention, latestRunFailed } from "@/lib/status";
+import { agentStatus, byLastRun, latestRunFailed } from "@/lib/status";
 import { changeWords, shortChange, summarizeUsage, type UsageLine } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 import { errorLabel } from "@/pages/agent/errors";
@@ -26,13 +26,11 @@ const WEEK = 7 * 86_400_000;
 /** Rows in Top models, running time and "N more models" included: as many as fit beside the chart. */
 const TOP_ROWS = 6;
 const AGENT_ROWS = 8;
-/** Rows in the failed panel before "All failed" takes over. */
-const FAILED_ROWS = 5;
 
 /**
- * Home once setup is done: is everything OK, and what is it costing. First the agents whose latest run failed (only
- * while any did), then four figures, the last 30 days of spend beside the models behind it, then the agents, running
- * first, with how many wait for a reply. Credit lives in the sidebar, not here.
+ * Home once setup is done: is everything OK, and what is it costing. First four figures, then the last 30 days of spend
+ * beside the models behind it, then the agents, running first, with how many wait for a reply. Failures are said once,
+ * in the Failed · 24h figure, which links to them: no panel or list order repeats them. Credit lives in the sidebar.
  */
 export function OverviewPage({ billing }: { billing?: Billing }) {
   const usage = useApi<UsageResponse>(`/v2/usage?days=${2 * RANGE}`);
@@ -43,19 +41,17 @@ export function OverviewPage({ billing }: { billing?: Billing }) {
   const setupClosed = useSetupClosed();
   const agents = useMemo(() => index.agents && listedAgents(index.agents), [index.agents]);
   const summary = useMemo(() => (usage.data ? summarizeUsage(usage.data, RANGE) : undefined), [usage.data]);
-  const sorted = useMemo(() => agents && [...agents].sort(byAttention), [agents]);
-  // A server from before run status can't tell which failed: then there's no panel.
-  const attention = index.failures24h !== undefined ? sorted?.filter(latestRunFailed) : undefined;
+  const sorted = useMemo(() => agents && [...agents].sort(byLastRun), [agents]);
   // Waiting for a reply is a normal state, mostly for someone else to end (the person in a channel conversation, a
   // user of the account's app), and the list doesn't say whose: no panel, one quiet link in the agents panel to the
   // Agents list, which reads each one's question and says who replies.
   const waiting = waitingCount(index, agents);
 
-
   // Figures wait for both reads, so spend never flashes $0.00 before the page knows the account is quiet.
   const ready = summary && (agents || index.error) ? summary : undefined;
-  // Nothing at all in 60 days of usage: there is nothing to chart yet.
-  const quiet = ready && agents && ready.lines.length === 0 && ready.prior <= 0;
+  // Nothing at all in 60 days of usage: there is nothing to chart yet. A run that fails before its first model call
+  // spends nothing, so a failure in the last day keeps the figures: Failed · 24h is where Overview says it.
+  const quiet = ready && agents && ready.lines.length === 0 && ready.prior <= 0 && !index.failures24h?.agents;
 
   return (
     <>
@@ -67,28 +63,21 @@ export function OverviewPage({ billing }: { billing?: Billing }) {
         description={`What's running now, and what your agents cost over the last ${RANGE} days.`}
       />
       <ErrorAlert error={usage.error ?? index.error} />
-      {!!attention?.length && <FailedPanel agents={attention} channels={channels} loaded={index.complete ? undefined : agents?.length} />}
 
       {quiet ? (
         <QuietAccount setupClosed={setupClosed} dormant={!!agents?.some(agent => Date.now() - agent.createdAt > 2 * RANGE * 86_400_000)} />
       ) : (
         <>
           <Figures summary={ready} agents={agents} total={index.complete ? undefined : index.total} failures={index.failures24h} billing={billing} />
-          <div className="mb-4 grid grid-cols-1 gap-4 lg:grid-cols-3">
+          {/* Halves at 1024, where a third is too narrow for a model's name beside its change and spend; 2:1 from 1280. */}
+          <div className="mb-4 grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
             <SpendPanel summary={ready} />
             <TopModels summary={ready} />
           </div>
         </>
       )}
 
-      {(!quiet || !!agents?.length) && (
-        <AgentsPanel
-          agents={attention?.length ? sorted?.filter(agent => !attention.includes(agent)) : sorted}
-          channels={channels}
-          failedAbove={!!attention?.length}
-          waiting={waiting}
-        />
-      )}
+      {(!quiet || !!agents?.length) && <AgentsPanel agents={sorted} channels={channels} waiting={waiting} />}
     </>
   );
 }
@@ -137,19 +126,17 @@ function Figures({ summary, agents, total, failures, billing }: {
         // status reports no failures: the slot shows the agent count, as it did.
         failures ? {
           label: "Failed · 24h",
-          // "2 agents" in the figure (agents with a failed run), the runs and the way to them on the line under it.
+          // "2 agents" in the figure (agents with a failed run), and the way to them on the line under it: one number for
+          // one problem, so no count of runs beside it.
           value: (
             <>
               <span className={cn(failures.agents > 0 && "text-destructive")}>{formatCount(failures.agents)}</span>
               <span className="text-muted-foreground text-base font-normal"> {failures.agents === 1 ? "agent" : "agents"}</span>
             </>
           ),
-          extra: failures.agents > 0 ? (
-            <Meta className="flex flex-wrap items-center gap-x-1.5">
-              <span>{formatCount(failures.runs)} {failures.runs === 1 ? "run" : "runs"} failed ·</span>
-              <MoreLink to="agents?show=failed">Show them</MoreLink>
-            </Meta>
-          ) : <Meta>No failed runs</Meta>,
+          extra: failures.agents > 0
+            ? <Meta><MoreLink to="agents?show=failed">Show them</MoreLink></Meta>
+            : <Meta>No failed runs</Meta>,
         } : {
           label: "Agents",
           value: agents ? (
@@ -170,7 +157,7 @@ function Meta({ children, className }: { children: ReactNode; className?: string
 
 function SpendPanel({ summary }: { summary?: Summary }) {
   return (
-    <Card className="lg:col-span-2">
+    <Card className="xl:col-span-2">
       <CardHeader>
         <CardTitle>Daily spend</CardTitle>
         <CardDescription>Last {RANGE} days. Days are UTC.</CardDescription>
@@ -222,10 +209,10 @@ function TopModels({ summary }: { summary?: Summary }) {
         ) : all.length === 0 ? (
           <p className="text-muted-foreground flex min-h-44 flex-1 items-center justify-center text-[13px]">Nothing spent in the last {RANGE} days.</p>
         ) : (
-          <ul className="grid gap-3.5">
+          <ul className="grid grid-cols-1 gap-3.5">
             {shown.map(line => (
               <ModelRow key={line.key} total={summary.totals.cost} cost={line.cost} change={change(line)}>
-                <LineLabel line={line} />
+                <LineLabel line={line} short />
               </ModelRow>
             ))}
             {rest.length > 0 && (
@@ -250,7 +237,9 @@ function ModelRow({ children, cost, total, change, className }: {
   children: ReactNode; cost: number; total: number; change?: string; className?: string;
 }) {
   return (
-    <li className={cn("grid gap-1.5", className)}>
+    // grid-cols-1 is minmax(0, 1fr) (here and on the list): a long model name truncates instead of pushing the change
+    // and the spend past the card's edge, as it did at 1024 and 1280.
+    <li className={cn("grid grid-cols-1 gap-1.5", className)}>
       <div className="flex items-baseline gap-3 text-[13px]/5">
         <span className="flex min-w-0 flex-1">{children}</span>
         {change && <span className="text-muted-foreground shrink-0 text-xs tabular-nums">{change}</span>}
@@ -262,67 +251,13 @@ function ModelRow({ children, cost, total, change, className }: {
 }
 
 /**
- * First on the page, only while an agent's latest run failed: each with its failure's class and time, and the run
- * that failed. Past five, "All failed" opens the Agents list's failures.
- */
-function FailedPanel({ agents, channels, loaded }: { agents: AgentSummary[]; channels?: readonly Channel[]; loaded?: number }) {
-  return (
-    <TableFrame className="mb-4">
-      <div className="flex items-start justify-between gap-3 border-b px-3 py-3.5">
-        <div className="grid gap-0.5">
-          <h2 className="flex items-center gap-2 text-[15px]/[22px] font-semibold">
-            <span aria-hidden="true" className="bg-foreground size-1.5 shrink-0" />
-            Latest run failed
-          </h2>
-          <p className="text-muted-foreground text-[13px]/[18px]">
-            {agents.length === 1 ? "1 agent" : `${formatCount(agents.length)} agents`}, newest first.
-            {loaded !== undefined && ` Among your ${formatCount(loaded)} most recently active agents.`}
-          </p>
-        </div>
-        {agents.length > FAILED_ROWS && <MoreLink to="agents?show=failed">All failed</MoreLink>}
-      </div>
-      <Table>
-        <TableBody>
-          {agents.slice(0, FAILED_ROWS).map(agent => {
-            const run = agent.latestRun;
-            const to = run ? `agents/${agent.id}/runs?run=${encodeURIComponent(run.id)}` : `agents/${agent.id}`;
-            return (
-              <TableRow
-                key={agent.id}
-                lines={2}
-                className="cursor-pointer"
-                onClick={event => {
-                  if ((event.target as HTMLElement).closest("a, button")) return;
-                  navigate(to);
-                }}
-              >
-                <TableCell className="max-w-0">
-                  <TableName to={`agents/${agent.id}`}><AgentName agentKey={agent.key} channels={channels} /></TableName>
-                  {run && <TableMeta>{errorLabel(run.error?.code)} · <RelativeTime value={run.at} /></TableMeta>}
-                </TableCell>
-                <TableCell className="w-0 whitespace-nowrap max-sm:hidden"><Status status={agentStatus(agent)} /></TableCell>
-                <TableCell className="w-0 text-right whitespace-nowrap">
-                  <MoreLink to={to}>Open run</MoreLink>
-                </TableCell>
-              </TableRow>
-            );
-          })}
-        </TableBody>
-      </Table>
-    </TableFrame>
-  );
-}
-
-/**
  * A table's panel: its title row sits at the table's own 12px inset, so the title lines up with the first column.
- * While the failed panel shows above it, the agents there aren't repeated here. Agents waiting for a reply keep their
- * place by last run, with a muted Waiting; the title row says how many and links to them, sorted out by who answers.
+ * Agents waiting for a reply, or whose latest run failed, keep their place by last run; the title row says how many
+ * wait and links to them, sorted out by who answers.
  */
-function AgentsPanel({ agents, channels, failedAbove: above, waiting }: {
+function AgentsPanel({ agents, channels, waiting }: {
   agents?: AgentSummary[];
   channels?: readonly Channel[];
-  /** The failed panel is on the page, holding the agents whose latest run failed. */
-  failedAbove?: boolean;
   /** How many agents wait for a reply; undefined while unknown. */
   waiting?: number;
 }) {
@@ -335,9 +270,7 @@ function AgentsPanel({ agents, channels, failedAbove: above, waiting }: {
       <div className="flex items-start justify-between gap-3 border-b px-3 py-3.5 max-sm:flex-col">
         <div className="grid gap-0.5">
           <h2 className="text-[15px]/[22px] font-semibold">Agents</h2>
-          <p className="text-muted-foreground text-[13px]/[18px]">
-            {above ? "The rest: what's running first, then by last run." : "What's running first, then by last run."}
-          </p>
+          <p className="text-muted-foreground text-[13px]/[18px]">What's running first, then by last run.</p>
         </div>
         <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1 max-sm:justify-start">
           {!!waiting && <MoreLink to="agents?show=waiting">{formatCount(waiting)} waiting for a reply</MoreLink>}
@@ -350,8 +283,6 @@ function AgentsPanel({ agents, channels, failedAbove: above, waiting }: {
           <Skeleton className="h-5 w-full" />
           <Skeleton className="h-5 w-2/3" />
         </div>
-      ) : agents.length === 0 && above ? (
-        <p className="text-muted-foreground px-3 py-5 text-[13px]/5">Every agent's latest run failed: they're all above.</p>
       ) : agents.length === 0 ? (
         <div className="flex flex-col items-start gap-3 px-3 py-5 sm:flex-row sm:items-center sm:justify-between">
           <p className="text-muted-foreground text-[13px]/5">No agents right now. Ones you create here or from your code show up in this list.</p>
@@ -369,24 +300,25 @@ function AgentsPanel({ agents, channels, failedAbove: above, waiting }: {
           </TableHeader>
           <TableBody>
             {agents.slice(0, AGENT_ROWS).map(agent => (
-              // On phones the row carries a second line (last active · model), so it is 52px there.
+              // On phones the row carries a second line (model · last run), so it is 52px there. Model ids drop their
+              // provider, as in Top models above.
               <TableRow key={agent.id} className="cursor-pointer max-sm:h-13" onClick={event => open(event, agent)}>
                 <TableCell className="max-w-0 sm:w-[36%]">
                   <TableName to={`agents/${agent.id}`}><AgentName agentKey={agent.key} channels={channels} /></TableName>
                   {/* The Agents list's order: model, then when it last ran. */}
-                  <TableMeta className="sm:hidden">
-                    <span className="font-mono text-xs"><AgentModel agent={agent} short={shortModel} suffix={false} /></span>
-                    {agent.latestRun && <> · <RelativeTime value={agent.latestRun.at} /></>}
+                  <TableMeta className="flex items-baseline gap-1 sm:hidden">
+                    <span className="min-w-0 truncate font-mono text-xs"><AgentModel agent={agent} short={shortModel} suffix={false} /></span>
+                    {agent.latestRun && <span className="shrink-0">· <LastRun agent={agent} /></span>}
                   </TableMeta>
                 </TableCell>
                 <TableCell className="w-0 text-right sm:w-auto sm:text-left">
                   <Status status={agentStatus(agent)} />
                 </TableCell>
                 <TableCell className="text-muted-foreground hidden max-w-0 truncate font-mono text-xs sm:table-cell">
-                  <AgentModel agent={agent} />
+                  <AgentModel agent={agent} short={shortModel} />
                 </TableCell>
-                <TableCell numeric className="text-muted-foreground hidden sm:table-cell">
-                  {agent.latestRun ? <RelativeTime value={agent.latestRun.at} /> : <EmptyCell label="No run reported yet" />}
+                <TableCell numeric className="text-muted-foreground hidden whitespace-nowrap sm:table-cell">
+                  {agent.latestRun ? <LastRun agent={agent} /> : <EmptyCell label="No run reported yet" />}
                 </TableCell>
               </TableRow>
             ))}
@@ -395,6 +327,13 @@ function AgentsPanel({ agents, channels, failedAbove: above, waiting }: {
       )}
     </TableFrame>
   );
+}
+
+/** When an agent last ran, after its failure's class when that run failed: "Model error · 2m ago". */
+function LastRun({ agent }: { agent: AgentSummary }) {
+  const run = agent.latestRun;
+  if (!run) return null;
+  return latestRunFailed(agent) ? <>{errorLabel(run.error?.code)} · <RelativeTime value={run.at} /></> : <RelativeTime value={run.at} />;
 }
 
 /** A link that names where it goes, with an arrow: "All agents →". */

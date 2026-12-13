@@ -3,7 +3,11 @@
 An agent whose latest run paused for a reply now reads **Waiting**, in muted words like Idle, instead of a Needs input
 badge: the reply is usually someone else's to give (the person in a channel conversation, a user of the account's app).
 It left the Needs you panel on Overview, the Agents list's Needs you line and filter, and the count on the sidebar's
-Agents item, which now hold only the agents whose latest run failed (Overview's panel is titled "Latest run failed").
+Agents item, which now counts only the agents whose latest run failed.
+
+- Overview now opens on its four figures (Spend · 30 days, Model calls today, Running now, Failed · 24h), with no
+  panel above them. Failures are said once there, in Failed · 24h and its "Show them" link to Agents › Failed · 24h;
+  in the Agents panel a failed agent keeps its place by last run, which reads "Model error · 2m ago".
 
 - Overview's Agents panel links "N waiting for a reply" to the Agents list's new **Waiting** filter (`?show=waiting`;
   the old `?show=needs-you` opens it). There, each agent shows its question and who's expected to reply ("You or your
