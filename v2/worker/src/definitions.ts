@@ -20,7 +20,8 @@ import { CREDENTIAL_SCOPES } from "./lib/scopes.ts";
 import { normalizeVmPrewarm } from "./lib/vm-prewarm.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import { assertRootUsersSupported, normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
-import { normalizeSearchConfig } from "./pi/web-search.ts";
+import { normalizeWebProviders } from "./types.ts";
+import { normalizeSearchConfig } from "./pi/web/search.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, normalizeCompactOnIdleConfig, type AgentUpsertInput, type AuthContext, type Env } from "./types.ts";
 
@@ -64,6 +65,7 @@ export async function upsertDefinitionFor(
   normalizeField("browser", normalizeBrowserConfig);
   normalizeField("search", normalizeSearchConfig);
   // Validated here too: a delegated child applies its definition's lists as stored (combineWebTools).
+  normalizeField("webProviders", normalizeWebProviders);
   normalizeField("webTools", normalizeWebTools);
   normalizeField("compactOnIdle", normalizeCompactOnIdleConfig);
   normalizeField("verify", normalizeRunVerify);

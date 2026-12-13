@@ -1597,13 +1597,14 @@ export function createTenantMcpServer(
       builtins: z.array(z.string()).optional().describe("Built-in tools for an agent without a definition"),
       builtinTools: agentUpsertFields.builtinTools,
       browser: agentUpsertFields.browser,
-    }, addAnn, async ({ key, definition, model, systemPrompt, systemPromptAppend, builtins, builtinTools, browser }) => {
+      webProviders: agentUpsertFields.webProviders,
+    }, addAnn, async ({ key, definition, model, systemPrompt, systemPromptAppend, builtins, builtinTools, browser, webProviders }) => {
       if (definition && (systemPrompt !== undefined || systemPromptAppend !== undefined || builtins !== undefined || builtinTools !== undefined)) {
         throw new ApiError(400, "invalid_request", "Use the definition's instructions and built-ins, or omit definition to supply your own.");
       }
       const instructions = [systemPrompt, systemPromptAppend].filter((part) => part !== undefined).join("\n\n");
       return upsertAgent({ key, ifNoneMatch: "*", ...pickDefined({
-        definition, model, builtins, builtinTools, browser,
+        definition, model, builtins, builtinTools, browser, webProviders,
         instructions: systemPrompt !== undefined || systemPromptAppend !== undefined ? instructions : undefined,
       }) });
     }, { scope: "agent:admin" });

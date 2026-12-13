@@ -43,6 +43,7 @@ function objectState(t: TestContext) {
   };
   const ctx = {
     storage: {
+      kv: new Map(),
       sql,
       transactionSync<T>(fn: () => T) {
         db.exec("SAVEPOINT sync_transaction");

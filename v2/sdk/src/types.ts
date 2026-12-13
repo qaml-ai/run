@@ -1,3 +1,5 @@
+export interface WebProviders { enabled?: boolean; order?: ("context" | "firecrawl")[] }
+
 export interface ByteStreamReaderLike {
   read(): Promise<{ done: boolean; value?: Uint8Array }>;
   releaseLock(): void;
@@ -44,6 +46,7 @@ export interface CreateTenantOptions extends CamelRunAdminOptions { name: string
 export interface CreatedTenant { tenantId: string; name: string; apiKey: string; balanceUsd: number; }
 
 export interface AccountSettings {
+  webProviders?: WebProviders | null;
   agents: { followDefault: number; ownModel: number; ownModelInKeySet: number };
   starterCreditModel?: string;
   defaultModel: string | null;
@@ -137,7 +140,7 @@ export interface BillingInfo {
 export interface AddCreditsInput { amountUsd: number; refId?: string; note?: string; adminKey: string; }
 
 export type BuiltinCategory =
-  | "files" | "images" | "browser" | "bash" | "codemode" | "delegate" | "swarm" | "workflows" | "web_search" | "web_fetch" | "human" | "skills" | "tool_search"
+  | "files" | "images" | "browser" | "bash" | "codemode" | "delegate" | "swarm" | "workflows" | "web_search" | "web_fetch" | "web_extract" | "web_screenshot" | "human" | "skills" | "tool_search"
   | (string & {});
 
 export interface McpServerConfig {
@@ -248,6 +251,7 @@ export interface AgentConfig {
   compactOnIdle?: CompactOnIdleConfig | null;
   dreaming?: DreamingConfig;
   browser?: BrowserConfig | null;
+  webProviders?: WebProviders | null;
   search?: SearchConfig | null;
   /** Read-only workspace or read-only subtrees, enforced by the sandbox's mounts (bash included); `null` clears it. */
   workspace?: WorkspaceAccess | null;
@@ -500,6 +504,7 @@ export interface AgentSummary {
   compactThresholdTokens?: number;
   compactOnIdle?: CompactOnIdleConfig;
   browser?: BrowserConfig;
+  webProviders?: WebProviders;
   search?: SearchConfig;
   workspace?: WorkspaceAccess;
   /** Concurrency and delegation settings when explicitly configured. */
@@ -597,6 +602,9 @@ export interface RunUsage {
   agentMs?: number;
   /** web_search calls a provider answered, and their cost (included in `costUsd`). */
   webSearches?: number;
+  webFetches?: number;
+  webExtracts?: number;
+  webScreenshots?: number;
   webSearchUsd?: number;
   /** Browser tool calls, the browser time they used, and its cost (Chromium $0.09 per browser-hour, Kitesurf $0 in beta; included in `costUsd`). */
   browserCalls?: number;
@@ -914,6 +922,7 @@ export interface SwarmWorkerConfig {
   spendLimitUsd?: number;
   maxSteps?: number;
   browser?: BrowserConfig | null;
+  webProviders?: WebProviders | null;
   search?: SearchConfig | null;
   workspace?: WorkspaceAccess | null;
   sandbox?: SandboxEnvironment | null;

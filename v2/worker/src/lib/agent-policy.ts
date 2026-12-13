@@ -8,14 +8,40 @@
  * the result for the policy check, the stored config and provisioning alike. A layer that sets a field wins, an
  * explicit empty list and `null` included; a field no layer sets is absent (the agent keeps what it has).
  */
-import { ApiError, type AgentConfig, type AgentHistoryStoreBinding, type AgentMemoryStoreBinding, type AgentUpsertInput, type DelegateConfig, type Env } from "../types.ts";
+import { ApiError, normalizeWebProviders, type AgentConfig, type AgentHistoryStoreBinding, type AgentMemoryStoreBinding, type AgentUpsertInput, type DelegateConfig, type Env } from "../types.ts";
 import { normalizeNetworkPolicy, type NetworkPolicy } from "./network-policy.ts";
 import { normalizeSandboxEnvironment, sandboxBuildSpec, type SandboxEnvironment } from "./sandbox-env.ts";
 import { normalizeVmIdleTimeout } from "./vm-idle.ts";
 import { normalizeVmPrewarm, type VmPrewarmMode } from "./vm-prewarm.ts";
 import { effectiveVmSize, isVmSize, normalizeInstanceType, VM_SIZES, type VmSize } from "./vm-size.ts";
-import { normalizeWebTools, type WebToolsPolicy } from "./web-tool-policy.ts";
+import { combineWebTools, normalizeWebTools, type WebToolsPolicy } from "./web-tool-policy.ts";
 import { normalizeWorkspaceAccess, type WorkspaceAccess } from "./workspace-access.ts";
+
+type ChildPolicy = Pick<AgentUpsertInput, "builtinTools" | "webProviders" | "webTools" | "keyScope">;
+
+/** Child settings may narrow a grant. Null inherits the restriction instead of clearing it. */
+export function childPolicy(parent?: ChildPolicy | null, definition?: ChildPolicy | null, overrides?: ChildPolicy) {
+  const layers = [parent, definition, overrides];
+  let builtinTools: string[] | undefined;
+  let webTools: WebToolsPolicy | undefined;
+  let disabled = false;
+  let order: NonNullable<AgentConfig["webProviders"]>["order"];
+  for (const layer of layers) {
+    if (!layer) continue;
+    const allowed = layer.builtinTools;
+    if (allowed) builtinTools = builtinTools ? builtinTools.filter(name => allowed.includes(name)) : allowed;
+    webTools = combineWebTools(webTools, layer.webTools ?? undefined);
+    const providers = normalizeWebProviders(layer.webProviders ?? null);
+    disabled ||= providers?.enabled === false;
+    order = providers?.order ?? order;
+  }
+  return {
+    builtinTools,
+    webTools: webTools ?? null,
+    webProviders: disabled ? { enabled: false } : order ? { order } : null,
+    keyScope: parent?.keyScope ?? definition?.keyScope ?? overrides?.keyScope ?? null,
+  };
+}
 
 export interface AgentPolicy {
   builtinTools?: string[] | null;

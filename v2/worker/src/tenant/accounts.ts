@@ -225,6 +225,7 @@ export async function getSettings(t: Tenant) {
   const meta = readProfileWithMeta(t);
   if (!meta) throw new ApiError(404, "tenant_not_found", "Tenant not found");
   const { profile, setupState: setup, firstApiKeyRunAt } = meta;
+  const webProviders = t.ctx.storage.kv.get<import("../types.ts").WebProviders>("webProviders");
   const settings = starterModelSettings(t, profile);
   const isStarterOnly = starterOnly(t, profile, settings.starterCreditUsd);
   const defaultModelBlockedByStarterCredit = isStarterOnly && settings.accountDefaultModel !== null &&
@@ -238,6 +239,7 @@ export async function getSettings(t: Tenant) {
   ).one();
   return {
     agents,
+    ...(webProviders ? { webProviders } : {}),
     defaultModelBlockedByStarterCredit,
     ...(isStarterOnly && { starterCreditModel: settings.starterCreditModel }),
     defaultModel: settings.accountDefaultModel,
@@ -250,12 +252,14 @@ export async function getSettings(t: Tenant) {
 
 export async function patchSettings(t: Tenant, patch: AccountSettingsPatch) {
   requireProfile(t);
-  const { defaultModel, setup } = accountSettingsPatch(patch);
+  const { defaultModel, setup, webProviders } = accountSettingsPatch(patch);
   assertModelNotRetired(defaultModel, t.env);
   t.ctx.storage.transactionSync(() => {
     if (defaultModel !== undefined) {
       t.ctx.storage.sql.exec("UPDATE tenant_profile SET default_model = ?1 WHERE id = 1", defaultModel);
     }
+    if (webProviders === null) t.ctx.storage.kv.delete("webProviders");
+    else if (webProviders !== undefined) t.ctx.storage.kv.put("webProviders", webProviders);
     if (setup !== undefined) {
       t.ctx.storage.sql.exec("UPDATE tenant_profile SET setup_state = ?1 WHERE id = 1", setup);
     }

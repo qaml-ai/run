@@ -19,7 +19,7 @@ import { api as defaultApi, ApiError, type AgentDetail, type BuiltinSuite } from
  * save; whatever saved before it stays saved and is reported.
  */
 
-export type SettingsField = "model" | "spendLimitUsd" | "instructions" | "builtins";
+export type SettingsField = "model" | "spendLimitUsd" | "instructions" | "builtins" | "webProviders";
 
 /** The fields a person changed, already parsed. Leave a field out when it's unchanged. */
 export interface AgentEdits {
@@ -27,6 +27,7 @@ export interface AgentEdits {
   spendLimitUsd?: number;
   instructions?: string;
   builtins?: BuiltinSuite[];
+  webProviders?: AgentDetail["webProviders"];
 }
 
 /** What the form holds that differs from the agent, as typed. The agent page keeps it, so it survives a tab switch. */
@@ -34,6 +35,7 @@ export interface SettingsDraft {
   instructions?: string;
   model?: string;
   builtins?: BuiltinSuite[];
+  webProviders?: AgentDetail["webProviders"];
   spendLimit?: string;
 }
 
@@ -41,6 +43,7 @@ const DRAFT_KEY: Record<SettingsField, keyof SettingsDraft> = {
   instructions: "instructions",
   model: "model",
   builtins: "builtins",
+  webProviders: "webProviders",
   spendLimitUsd: "spendLimit",
 };
 
@@ -72,6 +75,7 @@ export function draftEdits(agent: AgentDetail, draft: SettingsDraft) {
     instructions: draft.instructions,
     model: draft.model,
     builtins: draft.builtins,
+    webProviders: draft.webProviders,
     spendLimitUsd: spend,
   };
   const problems = {
@@ -99,7 +103,7 @@ export interface SaveResult {
   failed?: { fields: SettingsField[]; error: Error };
 }
 
-type AgentForSave = Pick<AgentDetail, "id" | "key" | "model" | "spendLimitUsd" | "instructions" | "builtins">;
+type AgentForSave = Pick<AgentDetail, "id" | "key" | "model" | "spendLimitUsd" | "instructions" | "builtins" | "webProviders">;
 
 /** Same tools, whatever the order or repeats. */
 const sameTools = (a: readonly string[], b: readonly string[]) => {
@@ -115,6 +119,7 @@ export function changedEdits(agent: AgentForSave, edits: AgentEdits): AgentEdits
   if (model && model !== agent.model) out.model = model;
   if (edits.spendLimitUsd !== undefined && edits.spendLimitUsd !== agent.spendLimitUsd) out.spendLimitUsd = edits.spendLimitUsd;
   if (edits.instructions !== undefined && edits.instructions !== agent.instructions) out.instructions = edits.instructions;
+  if (edits.webProviders !== undefined && JSON.stringify(edits.webProviders) !== JSON.stringify(agent.webProviders ?? null)) out.webProviders = edits.webProviders;
   if (edits.builtins !== undefined && !sameTools(edits.builtins, agent.builtins)) out.builtins = edits.builtins;
   return out;
 }
@@ -140,6 +145,10 @@ export function planAgentSave(agent: AgentForSave, edits: AgentEdits): SaveStep[
   if (changed.instructions !== undefined) {
     put.instructions = changed.instructions;
     putFields.push("instructions");
+  }
+  if (changed.webProviders !== undefined) {
+    put.webProviders = changed.webProviders;
+    putFields.push("webProviders");
   }
   if (changed.builtins !== undefined) {
     put.builtins = changed.builtins;

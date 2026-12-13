@@ -230,7 +230,10 @@ platform's. A provider with your own key never uses the platform's. An agent on
 a provider none of these has a key for is still made, and its runs fail with
 `model_key_missing`, naming the key to set. In v2, add a Context.dev or Firecrawl API key under **Models → Add provider key**,
 or select **Connect with Context.dev** to authorize access on your Context.dev credits.
-See [web_fetch](tools.md#outbound-calls) for provider order and key scopes.
+These credentials enable web search, page reads, JSON extraction and screenshots. On existing agents too,
+Context.dev and Firecrawl take priority over the deployment search default. An explicit agent `search.provider`
+still wins. Use **Models → Web tools** to change the order or disable web tools for the account.
+See [Web providers](tools.md#web-providers) for key scopes, agent overrides and fallback billing.
 
 `PUT /v1/providers/:provider/key` checks the key with the provider before it
 stores it, and refuses one the provider rejects. `{"apiKey": "…", "verify": false}`

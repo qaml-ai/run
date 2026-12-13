@@ -18,10 +18,16 @@ import { imageLimits } from "@earendil-works/pi-durable/tools";
 import { arr, bool, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { createCodemodeAttachOutputExtension, createCodemodeAttachmentsExtension, sqlAttachmentStore, sqlNestedCallStore } from "./codemode-attachments.ts";
 import { parsePiModelRef } from "../model-ids.ts";
-import { defaultVmIdleTimeoutS } from "../camelfs.ts";
+import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
+import { assertScreenshotPathExtension } from "../browser.ts";
+import { effectiveBuiltins, webAccess, type WebTool } from "./web/availability.ts";
+import type { WebOptions } from "./web/registry.ts";
+import { webDescription, webParameters } from "./web/codemode.ts";
+import { webExtract, webScreenshot } from "./web/pages.ts";
+import { CamelFsClient, normalizeRepoPath, defaultVmIdleTimeoutS } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { getSkillStore, type SkillRecord } from "../skills.ts";
-import { getTenantStub } from "../tenant-rpc.ts";
+import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
 import { sendsInstructionsVerbatim, systemPromptExtension } from "./agent-change.ts";
 import { createCamelFsExecutionEnv, createCloudflareImageProcessor, prewarmCamelFsVm, prewarmIdleTimeoutS, type CamelFsExecutionEnvOptions } from "./camelfs-env.ts";
@@ -36,7 +42,7 @@ import { allowsNoHost, urlHostAllowed } from "../lib/network-policy.ts";
 import { sandboxBuildSpec, sandboxServices } from "../lib/sandbox-env.ts";
 import type { VmPrewarmMode } from "../lib/vm-prewarm.ts";
 import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
-import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordCommitState, recordFilesChanged, recordWebSearch, renewConcurrencySlotForCommand, searchCredentials, toolKeyScope, toolTracker } from "./engine-billing.ts";
+import { admitPaidTool, browserProviderFor, recordBrowserUsage, recordCommitState, recordFilesChanged, recordFreeWebTool, recordWebSearch, renewConcurrencySlotForCommand, searchCredentials, toolKeyScope, toolTracker } from "./engine-billing.ts";
 import { prepareHistoryIndex } from "./engine-history.ts";
 import { runSpendUsd, accrueTrackerAgentTime, getOrRehydrateActiveTracker, persistTrackerProgress, trackBillingWork } from "./engine-run-tracker.ts";
 import { handleInputCancelled, handleInputRequired, raiseCmaThreadCreated } from "./engine-runs.ts";
@@ -46,8 +52,8 @@ import { executeAsyncWebhookTool, executeClientTool, executeWebSocketTool, type 
 import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { isParkingCustomTool } from "../lib/codemode-park-policy.ts";
 import { applyCodemodeCallers, filterEnabledToolEntries } from "./workflow-guards.ts";
-import { resolveSearchPlan, webSearch } from "./web-search.ts";
-import { createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
+import { resolveSearchPlan, webSearch } from "./web/search.ts";
+import { writeRepoCommit, createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
 import { compactionHistoryHint } from "./history-core.ts";
 import { createCamelRunHistoryExtension } from "./history-extension.ts";
 import { createCamelRunMemoryExtension } from "./memory-extension.ts";
@@ -449,38 +455,88 @@ export function provisionRepoEarly(t: Engine, cfg: AgentConfig, trigger: Prewarm
   ));
 }
 
+function childParentConfig(t: Engine) {
+  const cfg = t.host.getConfig();
+  return { ...cfg, keyScope: toolKeyScope(t, cfg) ?? cfg.keyScope };
+}
+
+async function currentWebAccess(t: Engine, cfg: AgentConfig) {
+  // A deferred TenantDO can still be on the previous release. Keep unrelated tools running.
+  const state = await getTenantStub(t.host.env, cfg.tenantId).webProviderState(toolKeyScope(t, cfg)).catch(error => {
+    if (!isMissingRpcMethod(error, "webProviderState")) throw error;
+    return { context: false, firecrawl: false, search: undefined, settings: { enabled: false } };
+  });
+  return webAccess(cfg, state, sendsInstructionsVerbatim(cfg));
+}
+
 export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extension {
   const tools: ToolRegistration[] = [];
+
+  async function options(tool: WebTool, callId: string, signal?: AbortSignal): Promise<WebOptions> {
+    const config = t.host.getConfig();
+    const access = await currentWebAccess(t, config);
+    if (!access.tools.includes(tool)) throw new Error(tool + " is disabled or lacks a scoped provider credential");
+    const tracker = toolTracker(t);
+    const scope = toolKeyScope(t, config);
+    return {
+      order: access.order, search: access.search, signal, network: config.network, webTools: config.webTools?.fetch,
+      credential: (provider, rejected) => getTenantStub(t.host.env, config.tenantId).scrapeCredential(provider, scope, rejected),
+      onAccepted: (provider, credits) => {
+        if (tool === "web_search") recordWebSearch(t, { provider, billing: "tenant", priceUsd: 0, usage: { credits } }, callId, tracker);
+        else recordFreeWebTool(t, tool, provider, callId, tracker, credits);
+      },
+    };
+  }
+
+  const textResult = (result: unknown) => ({ output: [{ type: "text" as const, text: JSON.stringify(result) }] });
+  tools.push(defineTool({
+    name: "web_extract",
+    description: webDescription("web_extract"),
+    parameters: webParameters.web_extract,
+    execute: async (args, api, context) => textResult(await webExtract(args, await options("web_extract", api.callId, context.abortSignal))),
+  }) as ToolRegistration);
+
+  tools.push(defineTool({
+    name: "web_screenshot",
+    description: webDescription("web_screenshot"),
+    parameters: webParameters.web_screenshot,
+    execute: async (args, api, context) => {
+      const opts = await options("web_screenshot", api.callId, context.abortSignal);
+      const path = args.path ? normalizeRepoPath(args.path) : undefined;
+      if (path) {
+        assertScreenshotPathExtension(path, "image/png");
+        assertWorkspaceWritable(t.host.getConfig().workspace, { puts: [{ path }] });
+      }
+      const { image, ...metadata } = await webScreenshot(args, opts);
+      if (path) {
+        const repo = await t.host.ensureAgentRepository();
+        await writeRepoCommit({
+          cfs: new CamelFsClient(t.host.env, cfg.tenantId), ...repo, agentId: cfg.id,
+          onFilesChanged: files => recordFilesChanged(t, files),
+          onRepoCommit: (repoId, commit) => updateRepoCommit(t, cfg.tenantId, repoId, commit),
+        }, { message: "Web screenshot " + path, puts: [{ path, base64: image.base64, mode: 0o644 }] });
+      }
+      return { output: [
+        { type: "text", text: JSON.stringify({ ...metadata, path, width: image.width, height: image.height }) },
+        { type: "image", mimeType: image.contentType, data: image.base64 },
+      ] };
+    },
+  }) as ToolRegistration);
 
   tools.push(
     defineTool({
       name: "web_fetch",
-      description: ["Fetch an HTTP/HTTPS URL and return its response text.", webToolsNote(cfg.webTools?.fetch)].filter(Boolean).join(" "),
-      parameters: obj(
-        {
-          url: str({ description: "HTTP or HTTPS URL to fetch" }),
-          maxChars: opt(num({ description: "Maximum characters to return (default 16000)" })),
-        },
-        { open: true },
-      ),
-      execute: async (args, _api, context) => {
-        const config = t.host.getConfig();
-        const { network, webTools } = config;
-        const fetched = await executeWebFetch(args, {
-          credential: (provider, rejected) => getTenantStub(t.host.env, config.tenantId)
-            .scrapeCredential(provider, toolKeyScope(t, config), rejected),
-          signal: context.abortSignal,
-          ...(network ? { network } : {}),
-          ...(webTools?.fetch ? { webTools: webTools.fetch } : {}),
-        });
-        return {
-          output: [
-            {
-              type: "text",
-              text: JSON.stringify(fetched),
-            },
-          ],
-        };
+      description: [webDescription("web_fetch"), webToolsNote(cfg.webTools?.fetch)].filter(Boolean).join(" "),
+      parameters: webParameters.web_fetch,
+      execute: async (args, api, context) => {
+        const opts = await options("web_fetch", api.callId, context.abortSignal);
+        let accepted = false;
+        const fetched = await executeWebFetch(args, { ...opts, onAccepted: (provider, credits) => {
+          accepted = true;
+          opts.onAccepted?.(provider, credits);
+        } });
+        if (!accepted) recordFreeWebTool(t, "web_fetch", "direct", api.callId, toolTracker(t));
+        return textResult(fetched);
       },
     }) as ToolRegistration,
   );
@@ -488,54 +544,41 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
   tools.push(
     defineTool({
       name: "web_search",
-      description: [
-        "Search the web for current information. Returns up to `limit` results (title, url, a snippet or highlight, and the published date when known) and the provider that answered; read a page further with web_fetch.",
-        webToolsNote(cfg.webTools?.search),
-      ].filter(Boolean).join(" "),
-      parameters: obj(
-        {
-          query: str({ description: "Search query" }),
-          limit: opt(num({ description: "Maximum number of results (default 5, at most 10)" })),
-        },
-        { open: true },
-      ),
+      description: [webDescription("web_search"), webToolsNote(cfg.webTools?.search)].filter(Boolean).join(" "),
+      parameters: webParameters.web_search,
       execute: async (args, api, context) => {
-        // One named provider (the agent's search.provider, else WEB_SEARCH_DEFAULT_PROVIDER, else cloudflare-ceramic),
-        // then search.fallback only when the agent lists one. Throws WebSearchError (the model sees its code and
-        // message) when the listed providers failed.
+        const web = await options("web_search", api.callId, context.abortSignal);
         const network = t.host.getConfig().network;
         // Limited networking with no allowed host: no search can return a result, so none is run (or billed).
         if (network && allowsNoHost(network)) {
           return {
-            output: [{ type: "text", text: JSON.stringify({ query: (args as { query?: unknown }).query, results: [], note: "network.allowedHosts is empty: web_search returns no results" }) }],
+            output: [{ type: "text", text: JSON.stringify({ query: (args as { query?: unknown }).query, results: [], items: [], provider: null, sources: [], truncated: false, usage: {}, note: "network.allowedHosts is empty: web_search returns no results" }) }],
           };
         }
         // The tool's own lists (`webTools.search`): an allowlist with nothing in common fails every call, unbilled.
         const rules = t.host.getConfig().webTools?.search;
         if (rules?.allowedDomains?.length === 0) throw urlNotAllowed(domainRefusal(rules, "https://example.invalid/")!);
-        const plan = resolveSearchPlan(t.host.env, t.host.getConfig().search);
+        const config = t.host.getConfig();
+        // When a direct key alone enabled search, use that key instead of starting a platform charge.
+        const search = config.search ?? (!config.builtins.includes("web_search") && web.search ? { provider: web.search } : undefined);
+        const plan = resolveSearchPlan(t.host.env, search);
         const tracker = toolTracker(t);
-        const searched = await webSearch(t.host.env, args, plan, {
+        const outcome = await webSearch(t.host.env, args, plan, {
           signal: context.abortSignal,
           admitPlatform: price => admitPaidTool(t, price),
           credentials: searchCredentials(t, t.host.getConfig()),
-          ...(rules
-            ? {
-                restrict: {
-                  ...(rules.allowedDomains ? { include: rules.allowedDomains } : {}),
-                  ...(rules.blockedDomains ? { exclude: rules.blockedDomains } : {}),
-                  ...(rules.allowedDomains || rules.blockedDomains ? { keep: (url: string) => domainRefusal(rules, url) === null } : {}),
-                  ...(rules.userLocation ? { location: rules.userLocation } : {}),
-                },
-              }
-            : {}),
+          web: config.search?.provider ? undefined : web,
+          restrict: {
+            include: rules?.allowedDomains ?? (network?.allowedHosts.length ? network.allowedHosts.map(h => h.replace(/^\*\./, "")) : undefined),
+            exclude: rules?.blockedDomains ?? network?.blockedHosts,
+            keep: network || rules?.allowedDomains || rules?.blockedDomains
+              ? url => (!network || urlHostAllowed(url, network)) && domainRefusal(rules, url) === null
+              : undefined,
+            location: rules?.userLocation,
+          },
         });
-        recordWebSearch(t, searched, api.callId, tracker);
-        // Results on hosts outside the agent's allowed hosts (or on its blocked hosts) are left out, as in Claude
-        // Managed Agents and OpenAI's blocked_domains.
-        const outcome = network
-          ? { ...searched, results: searched.results.filter((r) => urlHostAllowed(r.url, network)) }
-          : searched;
+        // Scraper usage is recorded on acceptance, even if the result is unusable.
+        if (outcome.provider !== "context" && outcome.provider !== "firecrawl") recordWebSearch(t, outcome, api.callId, tracker);
         return {
           output: [
             {
@@ -547,7 +590,8 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
                 ...(outcome.answeredBy ? { answeredBy: outcome.answeredBy } : {}),
                 ...(outcome.fallbackFrom ? { fallbackFrom: outcome.fallbackFrom } : {}),
                 ...(outcome.userLocation ? { userLocation: outcome.userLocation } : {}),
-                results: outcome.results,
+                results: outcome.results, items: outcome.results,
+                sources: outcome.results.map(hit => hit.url), truncated: outcome.truncated ?? false, usage: outcome.usage ?? {},
               }),
             },
           ],
@@ -1230,7 +1274,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
       applyCodemodeCallers(
         createCamelRunDelegateExtension({
         env: t.host.env,
-        getConfig: () => t.host.getConfig(),
+        getConfig: () => childParentConfig(t),
         getRunId: () => getOrRehydrateActiveTracker(t)?.runId ?? "",
         onPark: ({ taskId, kind, until }) => {
           // Standalone workflow tool calls (`taskId === 0`) are not pi tasks and must not write `parked_waits`.
@@ -1391,7 +1435,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
       applyCodemodeCallers(
         createCamelRunSwarmExtension({
           env: t.host.env,
-          getConfig: () => t.host.getConfig(),
+          getConfig: () => childParentConfig(t),
           getRunId: () => getOrRehydrateActiveTracker(t)?.runId ?? "",
           getRunBudgetUsd: () => {
             const tracker = getOrRehydrateActiveTracker(t);
@@ -1424,6 +1468,9 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   }
 
   // The web tools' descriptions name their domain lists: a change to those reinstalls the extension too.
+  const noWebGrant = (cfg.parentAgentId || sendsInstructionsVerbatim(cfg)) && !cfg.builtins.some(name => name.startsWith("web_"));
+  t.webToolsEnabled = noWebGrant || cfg.webProviders?.enabled === false || cfg.builtinTools?.every(name => !name.startsWith("web_"))
+    ? [] : (await currentWebAccess(t, cfg)).tools;
   const customFp = JSON.stringify([cfg.tools ?? [], cfg.webTools ?? null]);
   if (customFp !== t.installedCustomFingerprint || !snap.extension("camelrun-custom-and-web")) {
     const directCustomTools = new Set((cfg.tools ?? []).filter(isParkingCustomTool).map((c) => c.name));
@@ -1572,7 +1619,7 @@ export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Prom
 }
 
 export function resolveEnabledTools(t: Engine, cfg: AgentConfig) {
-  return filterEnabledToolEntries(t.registry.snapshot().tools(), cfg);
+  return filterEnabledToolEntries(t.registry.snapshot().tools(), { ...cfg, builtins: effectiveBuiltins(cfg.builtins, t.webToolsEnabled ?? []) });
 }
 
 export async function resolveDefaultConfig(t: Engine, cfg: AgentConfig, defaultModel?: string): Promise<AgentConfig> {

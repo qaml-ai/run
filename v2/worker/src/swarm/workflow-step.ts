@@ -734,7 +734,7 @@ export function createWorkflowExecutionController(
       : [],
   );
   const definitionCache = new Map<string, { slug: string; config: Partial<SwarmWorkerConfig> } | null>();
-  const projectedParent = projectParentConfig(cfg);
+  const projectedParent = projectParentConfig({ ...cfg, keyScope: decisionKeyScope ?? cfg.keyScope });
   const perModel: Record<string, WorkflowPerModelUsage> = {};
   if (restored?.perModel && typeof restored.perModel === "object" && !Array.isArray(restored.perModel)) {
     for (const [m, u] of Object.entries(restored.perModel)) {
@@ -1243,7 +1243,7 @@ export function createWorkflowExecutionController(
       };
       for (const k of [
         "language", "builtinTools", "approvalRequired", "skills", "tools", "mcpServers",
-        "thinkingLevel", "browser", "search", "network", "webTools", "workspace", "sandbox", "history",
+        "thinkingLevel", "browser", "search", "network", "webTools", "webProviders", "workspace", "sandbox", "history",
       ] as const) {
         if (cfg[k] !== undefined) (workerConfig as Record<string, unknown>)[k] = cfg[k];
       }

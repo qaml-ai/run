@@ -350,6 +350,19 @@ test("Hosted MCP agent/definition/whoami parity, OAuth boundaries, and bounded p
     assert.match(tokenRejected.text, /never accepted over MCP/);
   });
 
+  await t.test("account and agent web provider settings round trip and reject unknown providers", async () => {
+    const webProviders = { order: ["firecrawl", "context"] };
+    const update = await mcpCall(h.origin, apiKey, "account_settings_write", { action: "update_settings", confirm: true, webProviders });
+    assert.equal(update.isError, false, update.text);
+    assert.deepEqual((await mcpCall(h.origin, apiKey, "account_read", { action: "get_settings" })).json.webProviders, webProviders);
+    const key = "web-config";
+    const created = await mcpCall(h.origin, apiKey, "create_agent", { key, webProviders: { enabled: false } });
+    assert.equal(created.isError, false, created.text);
+    assert.deepEqual((await mcpCall(h.origin, apiKey, "get_agent", { agent: key })).json.webProviders, { enabled: false });
+    assert.equal((await mcpCall(h.origin, apiKey, "configure_agent", { agent: key, webProviders: { order: ["none"] } })).isError, true);
+    await mcpCall(h.origin, apiKey, "account_settings_write", { action: "update_settings", confirm: true, webProviders: null });
+  });
+
   await t.test("create_agent stores Browser Use settings and rejects mismatched options", async () => {
     const browser = { provider: "browser-use", proxyCountryCode: null, profileId: "work", timeoutMinutes: 45, solveCaptchas: false, enableRecording: true };
     const key = "browser-config";

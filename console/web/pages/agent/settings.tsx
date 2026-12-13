@@ -1,3 +1,4 @@
+import { WebProviderPicker } from "@/components/web-providers";
 import { useEffect, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Check, ChevronRight, Loader2 } from "lucide-react";
 import { CopyButton } from "@/components/common";
@@ -178,6 +179,9 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
           </Section>
 
           <Section title="Tools" description="What the agent can do while it works.">
+            <WebProviderPicker agent value={draft.webProviders === undefined ? agent.webProviders : draft.webProviders}
+              onChange={webProviders => set({ webProviders })} />
+            <p className="mb-3 text-sm text-muted-foreground">Connected providers enable web tools automatically. An account-wide disable always applies.</p>
             <ToolPicker value={builtins} onChange={next => set({ builtins: next })} />
             {extras.length > 0 && (
               <div className="mt-4">
@@ -413,7 +417,7 @@ function connectedExtras(agent: AgentDetail) {
 
 /** Why a save stopped, in plain words, and what did save before it. */
 function failureText(agent: AgentDetail, saved: SettingsField[], error: Error) {
-  const names: Record<SettingsField, string> = { model: "the model", spendLimitUsd: "the helper agent spend limit", instructions: "the instructions", builtins: "the tools" };
+  const names: Record<SettingsField, string> = { model: "the model", spendLimitUsd: "the helper agent spend limit", instructions: "the instructions", builtins: "the tools", webProviders: "the web providers" };
   const before = saved.length ? `Saved ${saved.map(field => names[field]).join(" and ")}. ` : "";
   const code = error instanceof ApiError ? error.code : undefined;
   const status = error instanceof ApiError ? error.status : undefined;

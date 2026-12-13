@@ -47,7 +47,8 @@ import { effectiveVmSize } from "../lib/vm-size.ts";
 import { normalizeWebTools } from "../lib/web-tool-policy.ts";
 import { assertRootUsersSupported, normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
 import { AGENT_DEFAULT_STORE_PREFIX } from "../memory-stores.ts";
-import { normalizeSearchConfig } from "../pi/web-search.ts";
+import { normalizeWebProviders } from "../types.ts";
+import { normalizeSearchConfig } from "../pi/web/search.ts";
 import { normalizeSkillSelectors } from "../skills.ts";
 import type { getTenantStub } from "../tenant-rpc.ts";
 import {
@@ -144,6 +145,7 @@ export function normalizeAgentUpsertInput(
   if (!opts.skipCoding && input.network !== undefined) {
     input.network = normalizeNetworkPolicy(input.network);
   }
+  if (input.webProviders !== undefined) input.webProviders = normalizeWebProviders(input.webProviders);
   if (input.webTools !== undefined) {
     input.webTools = normalizeWebTools(input.webTools);
   }
@@ -485,6 +487,7 @@ export function buildAgentInitConfigFields(opts: {
         : defCfg?.browser !== undefined && defCfg.browser !== null
           ? normalizeBrowserConfig(defCfg.browser)
           : undefined,
+    webProviders: input.webProviders !== undefined ? input.webProviders : defCfg?.webProviders,
     search:
       input.search !== undefined
         ? input.search

@@ -40,6 +40,7 @@ export interface EngineInternals {
   readonly answeringInputs: Set<string>;
   rootReady: boolean;
   historyIndexesReady: boolean;
+  webToolsEnabled?: import("./web/availability.ts").WebTool[];
   installedCustomFingerprint: string;
   installedMcpFingerprint: string;
   /** The MCP server list the installed `camelrun-mcp` tools were discovered from (set even when discovery failed). */

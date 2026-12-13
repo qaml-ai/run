@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseJsonc } from "../scripts/check-worker-config.ts";
 import {
   checkManifest, checkWorkerConfig, missingWorkerConfig, pendingWorkerConfig, PENDING_OVERDUE_DAYS, PRODUCTION_WORKERS, requiredSecretNames, workerSettings,
@@ -201,5 +202,22 @@ test("secrets.required in the production Wrangler configs lists exactly producti
   for (const file of ["worker/wrangler.example.jsonc", "ingress/wrangler.example.jsonc", "self-host/wrangler.jsonc"]) {
     const config = parseJsonc(readFileSync(new URL(`../${file}`, import.meta.url), "utf8"));
     assert.equal(config.secrets, undefined, `${file} has no secrets.required`);
+  }
+});
+
+test("the split Worker reports the same missing and pending settings as the full manifest", async t => {
+  const { buildSplit } = await import("../scripts/split-build.mjs");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const outdir = mkdtempSync(join(tmpdir(), "health-settings-"));
+  t.after(() => rmSync(outdir, { recursive: true, force: true }));
+  const health = fileURLToPath(new URL("../worker/src/production-config.ts", import.meta.url));
+  await buildSplit({ entryPoints: { health }, outdir });
+  const bundled = await import(pathToFileURL(join(outdir, "health.js")).href);
+  const now = Date.now();
+  for (const env of [{}, { DEPLOYMENT_KIND: "self_host" }, Object.fromEntries(settings.map(s => [s.name, "set"]))]) {
+    assert.deepEqual(bundled.missingWorkerConfig(env), missingWorkerConfig(env));
+    assert.deepEqual(bundled.pendingWorkerConfig(env, now), pendingWorkerConfig(env, now));
   }
 });

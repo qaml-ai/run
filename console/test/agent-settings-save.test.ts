@@ -171,3 +171,9 @@ describe("saveAgentSettings", () => {
     ]);
   });
 });
+
+it("saves and clears only the web provider override", () => {
+  const webProviders = { enabled: false };
+  expect(planAgentSave(agent, { webProviders })[0]?.body).toEqual({ webProviders });
+  expect(planAgentSave({ ...agent, webProviders }, { webProviders: null })[0]?.body).toEqual({ webProviders: null });
+});

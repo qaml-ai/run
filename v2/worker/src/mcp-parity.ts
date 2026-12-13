@@ -54,6 +54,7 @@ export type ConsoleParityEntry =
 export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   // ---- Account & Settings (5) ----
   "GET /v2/me": "whoami",
+  // Both account settings actions include webProviders. Agent overrides use the agent config actions.
   "GET /v2/settings": "account_read/get_settings",
   "PATCH /v2/settings": "account_settings_write/update_settings",
   "GET /v2/me/v1-migration": "account_read/v1_migration",

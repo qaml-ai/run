@@ -12,7 +12,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { resolveAgentPolicy } from "../worker/src/lib/agent-policy.ts";
+import { childPolicy, resolveAgentPolicy } from "../worker/src/lib/agent-policy.ts";
 import type { BuiltinSuite } from "../worker/src/types.ts";
 
 const ADMIN_SECRET = "agent-config-sources-admin";
@@ -28,6 +28,22 @@ const LIMITED = {
 };
 
 describe("resolveAgentPolicy", () => {
+  it("keeps the parent run scope and intersects grants across all child layers", () => {
+    const result = childPolicy(
+      { keyScope: "run", builtinTools: ["web_search", "web_fetch"], webTools: { fetch: { allowedDomains: ["example.org"] } } },
+      { keyScope: "other", webProviders: { enabled: false }, builtinTools: ["web_fetch", "web_extract"],
+        webTools: { fetch: { blockedDomains: ["private.example.org"] } } },
+      { keyScope: null, webProviders: { enabled: true }, builtinTools: ["web_fetch", "web_search", "web_extract"],
+        webTools: { fetch: { allowedDomains: ["docs.example.org", "example.net"] } } },
+    );
+    assert.equal(result.keyScope, "run");
+    assert.deepEqual(result.builtinTools, ["web_fetch"]);
+    assert.deepEqual(result.webProviders, { enabled: false });
+    assert.deepEqual(result.webTools?.fetch?.allowedDomains, ["docs.example.org"]);
+    assert.deepEqual(result.webTools?.fetch?.blockedDomains, ["private.example.org"]);
+    assert.deepEqual(childPolicy({ builtinTools: [] }, {}, { builtinTools: ["web_fetch"] }).builtinTools, []);
+    assert.equal(childPolicy({}, { keyScope: "limited" }, { keyScope: "other" }).keyScope, "limited");
+  });
   // A deployment without instance types (the default only), and one with them (Cloudflare Containers, sizes on).
   const NO_SIZES = {};
   const SIZES = { CAMELFS_VM_SIZES: "on", CAMELFS_CONTAINER_DO: {} as never };
@@ -241,6 +257,59 @@ describe("agents made from definitions, channels and imports", () => {
     const delivery = await call("POST", `/v2/channels/${channel.body.id}/inbound`, { text: "hello" });
     assert.equal(delivery.status, 202, delivery.text);
     assert.deepEqual(await policyOf(delivery.body.agentKey), { ...limited, approvalRequired: ["files*"] });
+  });
+
+  it("swarm overrides cannot reopen a definition's web access or replace its domain rules", async () => {
+    const definition = await call("PUT", "/v2/definitions/web-worker", {
+      model: "mock/echo", builtins: ["web_fetch", "web_search"], builtinTools: ["web_fetch"],
+      webProviders: { enabled: false }, webTools: { fetch: { allowedDomains: ["example.org"] } },
+    });
+    assert.equal(definition.status, 200, definition.text);
+    const swarm = await call("POST", "/v2/swarms", {
+      target: { definition: "web-worker", webProviders: { enabled: true }, builtinTools: ["web_search", "web_fetch"],
+        webTools: { fetch: { allowedDomains: ["docs.example.org", "example.net"] } } },
+      items: ["test"], keepAgents: true, wait: true,
+    });
+    assert.equal(swarm.status, 200, swarm.text);
+    const worker = await call("GET", `/v2/agents/${swarm.body.items[0].agentId}`);
+    assert.equal(worker.status, 200, swarm.text);
+    assert.deepEqual(worker.body.builtinTools, ["web_fetch"]);
+    assert.deepEqual(worker.body.webProviders, { enabled: false });
+    assert.deepEqual(worker.body.webTools.fetch.allowedDomains, ["docs.example.org"]);
+  });
+
+  it("a delegate on an unscoped agent inherits the active run scope over its definition", async () => {
+    await call("PUT", "/v2/definitions/scoped-worker", { model: "mock/default", builtins: ["web_search"], keyScope: "other" });
+    await call("PUT", "/v2/agents/unscoped", { model: "mock/default", builtins: ["delegate"] });
+    const run = await call("POST", "/v2/agents/unscoped/runs", {
+      keyScope: "restricted", wait: true,
+      prompt: 'Delegate [CALL:delegate {"prompt":"hello","definition":"scoped-worker","key":"scoped-child"}]',
+    });
+    assert.equal(run.body.status, "completed", run.text);
+    const child = await call("GET", "/v2/agents/scoped-child");
+    assert.equal(child.status, 200, run.body.text);
+    assert.equal(child.body.keyScope, "restricted");
+  });
+
+  it("applies and clears both web settings on repeat channel deliveries", async () => {
+    const path = "/v2/definitions/web-channel";
+    const webTools = { fetch: { allowedDomains: ["example.org"] } };
+    const webProviders = { enabled: false };
+    await call("PUT", path, { model: "mock/echo", webTools, webProviders });
+    const channel = await call("POST", "/v2/channels", { kind: "http", definition: "web-channel" });
+    const deliver = async (text: string) => {
+      const delivery = await call("POST", `/v2/channels/${channel.body.id}/inbound`, { text });
+      assert.equal(delivery.status, 202, delivery.text);
+      return (await call("GET", `/v2/agents/${encodeURIComponent(delivery.body.agentKey)}`)).body;
+    };
+    const first = await deliver("first");
+    assert.deepEqual(first.webTools, webTools);
+    assert.deepEqual(first.webProviders, webProviders);
+    await call("PUT", path, { model: "mock/echo", webTools: null, webProviders: null });
+    const next = await deliver("next");
+    assert.equal(next.id, first.id);
+    assert.equal(next.webTools ?? null, null);
+    assert.equal(next.webProviders ?? null, null);
   });
 
   it("the Hosted MCP upsert_agent takes its definition's settings", async () => {

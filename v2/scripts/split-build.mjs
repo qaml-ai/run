@@ -56,6 +56,26 @@ export async function buildSplit({ entryPoints = { index: join(V2, "worker/src/i
     alias: npmShims,
     loader: { ".json": "json" },
     define: { "process.env.NODE_ENV": '"production"' },
+    // Only deep health consumes the settings manifest in the deployed Worker. Keep the full
+    // manifest (documentation, source references, deploy checks) in the Node tooling.
+    plugins: [{
+      name: "health-settings",
+      setup(builder) {
+        builder.onLoad({ filter: /settings\.json$/ }, ({ path }) => {
+          if (path !== join(V2, "config/settings.json")) return;
+          const manifest = JSON.parse(readFileSync(path, "utf8"));
+          const settings = manifest.settings.flatMap(({ name, kind, workers, required, production }) => {
+            const needs = Object.entries(production ?? {}).filter(([worker, need]) =>
+              need.pending || (worker === "api" && need.required));
+            if (!needs.length) return [];
+            return [{ name, kind, workers, required, production: Object.fromEntries(needs.map(
+              ([worker, { required, pending, owner, since }]) => [worker, { required, pending, owner, since }],
+            )) }];
+          });
+          return { loader: "json", contents: JSON.stringify({ settings }) };
+        });
+      },
+    }],
     metafile: true,
     logLevel: "warning",
   });

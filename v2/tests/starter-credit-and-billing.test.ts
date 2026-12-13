@@ -1306,7 +1306,7 @@ test("paid tools use their owning run's funding and direct tools require cash", 
   insertRun.run("byok", JSON.stringify({ ...usage, byok: true }), STARTER_CREDIT_MODEL);
   let searches = 0;
   let browserCalls = 0;
-  env.AI = { websearch: async () => { searches++; return Response.json({ results: [] }); } } as unknown as Ai;
+  env.AI = { websearch: async () => { searches++; return Response.json({ items: [] }); } } as unknown as Ai;
   env.BROWSER = {
     quickAction: async () => {
       browserCalls++;

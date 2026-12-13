@@ -116,6 +116,7 @@ export class TenantDO extends DurableObject<Env> {
   initTenant(input: Parameters<typeof accounts.initTenant>[1]): Promise<TenantProfile> { return accounts.initTenant(tenant(this), input); }
   getMonthSpendUsd(now = Date.now()): number { return ledger.getMonthSpendUsd(tenant(this), now); }
   getSettings() { return accounts.getSettings(tenant(this)); }
+  patchWebSettings(patch: AccountSettingsPatch) { return accounts.patchSettings(tenant(this), patch); }
   patchSettings(patch: AccountSettingsPatch) { return accounts.patchSettings(tenant(this), patch); }
   updateSettings(patch: { defaultModel?: string | null }) { return this.patchSettings(patch); }
   getMe(): ReturnType<typeof accounts.getMe> { return accounts.getMe(tenant(this)); }
@@ -235,6 +236,24 @@ export class TenantDO extends DurableObject<Env> {
   }
   finishContextOAuth(state: string, code: string, nonce: string) { return this.contextConnection.finish(state, code, nonce); }
   disconnectContextOAuth() { return this.contextConnection.disconnect(); }
+  async webProviderState(scope: string | null) {
+    // Read presence only, in the same scope as getProviderSecret. Search also supports headers-only credentials.
+    const keyScope = scope?.trim();
+    const rows = this.ctx.storage.sql.exec<{ provider: string }>(
+      `SELECT provider FROM ${keyScope ? "scoped_provider_keys" : "provider_keys"}
+       WHERE ${keyScope ? "scope = ?1 AND" : ""} provider IN ('context','firecrawl','exa','brave','parallel')
+       AND (sealed_api_key <> '' OR (provider IN ('exa','brave','parallel') AND sealed_headers_json IS NOT NULL))`,
+      ...(keyScope ? [keyScope] : []),
+    );
+    const configured = new Set(rows.toArray().map(row => row.provider));
+    const has = (id: string) => configured.has(id);
+    return {
+      settings: this.ctx.storage.kv.get<import("./types.ts").WebProviders>("webProviders"),
+      context: has("context") || (!scope && this.contextConnection.status().connected),
+      firecrawl: has("firecrawl"),
+      search: (["exa", "brave", "parallel"] as const).find(has),
+    };
+  }
   async scrapeCredential(provider: "context" | "firecrawl", scope: string | null, rejected?: string) {
     const key = await this.getProviderSecret(provider, scope);
     if (key?.apiKey) return rejected ? null : { token: key.apiKey, oauth: false };

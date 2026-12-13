@@ -66,7 +66,7 @@ export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhig
 
 export const BUILTIN_SUITES = [
   "files", "images", "browser", "bash", "codemode", "delegate", "swarm", "workflows",
-  "web_search", "web_fetch", "human", "skills", "tool_search", "history",
+  "web_search", "web_fetch", "web_extract", "web_screenshot", "human", "skills", "tool_search", "history",
 ] as const satisfies readonly BuiltinSuite[];
 
 const utf8 = new TextEncoder();
@@ -79,12 +79,12 @@ const ifNoneMatchField = z.string().optional().describe('Set "*" for create-only
  * validation is enforced strictly in `sanitizeMcpConfigInput` and shared core normalizers.
  */
 export const sharedAgentConfigFields = {
-  model: z.string().min(1).optional().describe("Model ID. Omit for account default ($1 starter credit covers azure/gpt-6-luna; others need balance or BYOK)."),
+  model: z.string().min(1).optional().describe("Omit for account default. Luna accepts starter credit."),
   thinkingLevel: z.enum(THINKING_LEVELS).optional(),
   instructions: z.string().optional(),
   language: z.string().nullable().optional().describe("BCP 47 tag or null"),
   builtins: z.array(z.string()).optional(),
-  builtinTools: z.array(z.string()).nullable().optional().describe("Builtin allowlist including camelrun.decide and camelrun.extract. Null clears."),
+  builtinTools: z.array(z.string()).nullable().optional().describe("Allowlist incl. camelrun.decide and camelrun.extract. Null clears."),
   skills: z.array(z.string()).optional(),
   tools: z.array(z.unknown()).optional().describe("Custom tools"),
   mcpServers: z.array(z.unknown()).optional(),
@@ -97,6 +97,7 @@ export const sharedAgentConfigFields = {
   history: z.unknown().optional().describe("History tools"),
   browser: browserConfigSchema.optional(),
   search: z.unknown().optional().describe("Web search"),
+  webProviders: z.unknown().optional().describe("enabled, order (context/firecrawl)"),
   webTools: z.unknown().optional().describe("Web domain policy"),
   workspace: z.unknown().optional().describe("Workspace access"),
   sandbox: codingAgentFieldsSchema.sandbox,

@@ -16,7 +16,7 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig, type StartRunHints } from "../types.ts";
 import { deliverDueSettlements, enqueueSettlement, readRunBilling, type OwedSettlement } from "./settlement-outbox.ts";
 import type { VmSize } from "../lib/vm-size.ts";
-import { platformSearchCredentials, WebSearchError, type SearchCredentialResolver, type SearchOutcome } from "./web-search.ts";
+import { platformSearchCredentials, WebSearchError, type SearchCredentialResolver, type SearchOutcome } from "./web/search.ts";
 import type { BillingUsageEvent } from "./extensions.ts";
 import { assertPlatformModelPriced, byokUsageCost, calculateVmCostUsd, assertModelCostResolved, mergeCostSource, resolveTenantByokProvider } from "./models.ts";
 import { type ActiveRunTracker, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
@@ -150,13 +150,28 @@ export function enqueueToolUsageEvent(t: Engine, cfg: AgentConfig, tracker: Acti
   );
 }
 
+// MONEY: provider credits are informational. Direct reads are free.
+export function recordFreeWebTool(t: Engine, tool: "web_fetch" | "web_extract" | "web_screenshot",
+  provider: string, callId: string, tracker: ActiveRunTracker | null, credits?: number) {
+  if (!tracker) return;
+  const counter = { web_fetch: "webFetches", web_extract: "webExtracts", web_screenshot: "webScreenshots" } as const;
+  const field = counter[tool];
+  tracker.usage[field] = (tracker.usage[field] ?? 0) + 1;
+  enqueueToolUsageEvent(t, t.host.getConfig(), tracker, tool + "_" + encodeURIComponent(callId), {
+    kind: tool, model: tool + ":" + provider, provider, callId, costUsd: 0,
+    billingMode: provider === "context" || provider === "firecrawl" ? "byok" : "platform",
+    ...(credits !== undefined ? { credits } : {}),
+  });
+  persistTrackerProgress(t, tracker);
+}
+
 /**
  * MONEY: one answered web search on the platform's key, at its provider's price. It is a platform cost whatever the
  * run's model billing is: in a platform-billed run it joins the run's `costUsd` (settled with the run, counted by its
  * spend limit); a BYOK run's settlement bills only VM and agent time, so there it is owed as its own settlement (and
  * still shown in the run's usage). Outside a run it is owed on its own.
  */
-export function recordWebSearch(t: Engine, outcome: Pick<SearchOutcome, "provider" | "billing" | "priceUsd" | "fallbackFrom">, callId: string, tracker: ActiveRunTracker | null): void {
+export function recordWebSearch(t: Engine, outcome: Pick<SearchOutcome, "provider" | "billing" | "priceUsd" | "fallbackFrom" | "usage">, callId: string, tracker: ActiveRunTracker | null): void {
   const { provider, priceUsd } = outcome;
   const cfg = t.host.readConfigOrNull();
   // $0 is a search on the tenant's own key (counted below, never billed); anything else not billable is logged.
@@ -181,6 +196,7 @@ export function recordWebSearch(t: Engine, outcome: Pick<SearchOutcome, "provide
         ? { fallbackFrom: outcome.fallbackFrom.map((failure) => ({ provider: failure.provider, code: failure.code })) }
         : {}),
       searches: 1,
+      ...outcome.usage,
       billingMode: outcome.billing === "tenant" ? "byok" : "platform",
       costUsd: priceUsd,
       callId,
