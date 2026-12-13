@@ -122,6 +122,8 @@ export const API_ERROR_CODES = {
   compaction_failed: { status: 502 },
   compat_doc_limit: { status: 429 },
   compat_doc_too_large: { status: 413 },
+  context_oauth_exchange_failed: { status: 502 },
+  context_oauth_not_configured: { status: 503 },
   compute_not_configured: { status: 503 },
   concurrency_limit_exceeded: { status: 429, retryable: true },
   confirmation_required: { status: 400 },

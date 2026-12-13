@@ -338,12 +338,14 @@ const adminToolSchemas = lazy(() => {
       authorizationToken: z.string().optional(),
     }),
     adminProvidersRead: z.object({
-      action: z.enum(["list_providers", "list_key_scope_providers"]),
+      action: z.enum(["list_providers", "list_key_scope_providers", "get_context"]),
       scope: z.string().min(1).optional(),
       ...paginationFields,
     }),
     adminProvidersWrite: z.object({
       action: z.enum([
+        "start_context_oauth",
+        "disconnect_context_oauth",
         "put_provider",
         "delete_provider",
         "put_key_scope_provider",
@@ -757,6 +759,7 @@ export function registerAdminTools(m: AdminMcpContext): void {
     READ_ANN,
     async ({ action, scope, limit, cursor }) => {
       requireAdminScope(auth, "*");
+      if (action === "get_context") return tenantStub.contextStatus();
       const cleanScope = action === "list_key_scope_providers" ? requireField(scope, "scope") : undefined;
       const res = await listProviders(env, auth, cleanScope);
       const page = paginateSlice(res.providers, limit, cursor);
@@ -774,7 +777,7 @@ export function registerAdminTools(m: AdminMcpContext): void {
   reg(
     "admin_providers_write",
     "Write BYOK providers",
-    "Set/delete BYOK provider keys/URLs or key-scope providers (SSRF-checked, confirm: true required).",
+    "Connect or disconnect Context.dev OAuth, set/delete BYOK provider keys (including context and firecrawl)/URLs or key-scope providers (SSRF-checked, confirm: true required).",
     schemas.adminProvidersWrite,
     WRITE_ANN,
     async (args) => {
@@ -790,6 +793,8 @@ export function registerAdminTools(m: AdminMcpContext): void {
           models: args.models,
         });
       switch (args.action) {
+        case "start_context_oauth": return tenantStub.startContextOAuth();
+        case "disconnect_context_oauth": return tenantStub.disconnectContextOAuth();
         case "put_provider":
           return upsertProvider(env, auth, requireField(args.provider, "provider"), providerUpsertBody());
         case "delete_provider":

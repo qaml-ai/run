@@ -12,6 +12,7 @@ import type { AbuseVmOutcome, AbuseWorkflowRecord } from "./abuse-workflow-recor
 import type { InfraCreditRecord } from "./ops-metadata.ts";
 import type { FundingHeadroom } from "./funding-guard.ts";
 import { AlarmJobs } from "./lib/alarm-jobs.ts";
+import { ContextConnection } from "./context-oauth.ts";
 import type { VaultOAuthTokenRequest, VaultOAuthTokenResult } from "./compat/vault-oauth.ts";
 // Types only: the exchange code is loaded on the first `vaultWagToken` (tenant/compat.ts), off the cold-isolate path.
 import type { VaultWagTokenRequest, VaultWagTokenResult, WagTokenBroker } from "./credentials/wag-exchange.ts";
@@ -221,6 +222,27 @@ export class TenantDO extends DurableObject<Env> {
   listApiKeys(): Promise<ApiKeyView[]> { return keys.listApiKeys(tenant(this)); }
   deleteApiKey(keyId: string): Promise<boolean> { return keys.deleteApiKey(tenant(this), keyId); }
   setProviderSecret(provider: string, apiKey: string, baseUrl?: string | null, modelAliases?: Record<string, string>, options?: Parameters<typeof keys.setProviderSecret>[5]): ReturnType<typeof keys.setProviderSecret> { return keys.setProviderSecret(tenant(this), provider, apiKey, baseUrl, modelAliases, options); }
+  private readonly contextConnection = new ContextConnection(this.env, this.ctx.storage.kv);
+  contextStatus() {
+    return {
+      provider: "context",
+      apiKeyConfigured: !!keys.findSealedProviderRow(tenant(this), ["context"])?.sealed_api_key,
+      oauth: this.contextConnection.status(),
+    };
+  }
+  startContextOAuth(nonce?: string) {
+    return nonce ? this.contextConnection.start(accounts.requireProfile(tenant(this)).id, nonce) : this.contextConnection.handoff();
+  }
+  finishContextOAuth(state: string, code: string, nonce: string) { return this.contextConnection.finish(state, code, nonce); }
+  disconnectContextOAuth() { return this.contextConnection.disconnect(); }
+  async scrapeCredential(provider: "context" | "firecrawl", scope: string | null, rejected?: string) {
+    const key = await this.getProviderSecret(provider, scope);
+    if (key?.apiKey) return rejected ? null : { token: key.apiKey, oauth: false };
+    if (scope || provider !== "context") return null;
+    const token = await this.contextConnection.access(rejected);
+    return token ? { token, oauth: true } : null;
+  }
+
   getProviderSecret(provider: string, scope?: string | null): Promise<ProviderCredentials | null> { return keys.getProviderSecret(tenant(this), provider, scope); }
   listProviders(scope?: string | null): ReturnType<typeof keys.listProviders> { return keys.listProviders(tenant(this), scope); }
   deleteProvider(provider: string, scope?: string | null): Promise<void> { return keys.deleteProvider(tenant(this), provider, scope); }

@@ -33,9 +33,14 @@ function renderTokens(tokens: ApiToken[], role: Role = "admin") {
   return fetch;
 }
 
-function renderModels(models: Model[], providers: ProviderEntry[] = []) {
+function renderModels(models: Model[], providers: ProviderEntry[] = [], connected = false, status = "") {
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
     if (path === "/console/v2/providers") return json({ providers });
+    if (path === "/console/v2/providers/context" && init?.method !== "PUT") return json({ oauth: { configured: true, connected, status } });
+    if (path === "/console/v2/providers/context/oauth" && init?.method === "DELETE") {
+      connected = false;
+      return json({ revoked: true });
+    }
     if (path === "/console/v2/models?include=unavailable") return json(models);
     if (path.startsWith("/console/v2/providers/") && init?.method === "PUT") return json({});
     throw new Error(`Unexpected request: ${init?.method} ${path}`);
@@ -237,6 +242,21 @@ describe("API keys page copy", () => {
 });
 
 describe("provider keys", () => {
+  it("offers to reconnect Context.dev", async () => {
+    renderModels([], [], false, "reconnect_required");
+    expect(await screen.findByText(/Reconnect required/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Connect with Context.dev" }).hasAttribute("disabled")).toBe(false);
+  });
+
+  it("confirms Context.dev revocation and reloads connection status", async () => {
+    const fetch = renderModels([], [], true);
+    fireEvent.click(await screen.findByRole("button", { name: "Disconnect Context.dev" }));
+    expect(writes(fetch)).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    expect(await screen.findByRole("button", { name: "Connect with Context.dev" })).toBeTruthy();
+    expect(writes(fetch).map(([path]) => path)).toEqual(["/console/v2/providers/context/oauth"]);
+  });
+
   it("names OpenAI's two kinds of key apart, and drops the duplicate OpenAI Responses", () => {
     const ids = PROVIDERS.map(provider => provider.id);
     expect(ids).not.toContain("openai-responses");
@@ -255,6 +275,8 @@ describe("provider keys", () => {
     fireEvent.click(dialog.getByRole("button", { name: "Provider" }));
 
     const options = (await screen.findAllByRole("option")).map(option => option.textContent);
+    expect(options).toContain("Context.dev · web_fetch");
+    expect(options).toContain("Firecrawl · web_fetch");
     expect(options).toContain("OpenAI · API key");
     expect(options).toContain("ChatGPT plan · access token");
     expect(options.some(option => option?.includes("Responses"))).toBe(false);

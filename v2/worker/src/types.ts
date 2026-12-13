@@ -166,6 +166,8 @@ export interface Env {
   /** Tests only: GitHub API override (default https://api.github.com). */
   GITHUB_API_URL?: string;
   /** The console's GitHub OAuth app (the ingress's values): a GitHub proof must be a token issued to this app. */
+  CONTEXT_OAUTH_CLIENT_ID?: string;
+  CONTEXT_OAUTH_CLIENT_SECRET?: string;
   GITHUB_CLIENT_ID?: string;
   GITHUB_CLIENT_SECRET?: string;
   SCAN_LOGIN_ADMIN_TOKEN?: string;

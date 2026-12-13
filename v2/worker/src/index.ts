@@ -188,6 +188,8 @@ import { createTeamInvitesFor } from "./team-service.ts";
 import { teamRpc, teamsEnabled } from "./teams.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
+import { getCookie, setCookie } from "hono/cookie";
+import { contextTenant } from "./context-oauth.ts";
 import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
 import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, normalizeConsoleEmail, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
@@ -555,6 +557,41 @@ app.get("/v2/tokens", tenantRoute(["tokens:read", "tokens:write", "admin"], { di
 app.delete("/v2/tokens/:id", tenantRoute(["tokens:write", "admin"], { disallowOAuth: true }, async (c, auth) =>
   c.json(await deleteTenantToken(c.env, auth, param(c, "id"))),
 ));
+
+app.get("/v2/providers/context", tenantRoute("*", { disallowOAuth: true }, async (c, auth) =>
+  c.json(await getTenantStub(c.env, auth.tenantId).contextStatus()),
+));
+const contextCookie = "__Host-context-oauth";
+const contextCookieOptions = { httpOnly: true, secure: true, sameSite: "Lax", path: "/" } as const;
+app.post("/v2/providers/context/oauth/start", tenantRoute("*", { disallowOAuth: true }, async (c, auth) => {
+  const tenant = getTenantStub(c.env, auth.tenantId);
+  c.header("Cache-Control", "no-store");
+  // Only the console's authenticated navigation gets a provider redirect. API clients get the console link.
+  if (!verifyAdminHeader(c.env, c.req.raw)) return c.json(await tenant.startContextOAuth());
+  const nonce = crypto.randomUUID();
+  const { authorizeUrl } = await tenant.startContextOAuth(nonce);
+  setCookie(c, contextCookie, nonce, { ...contextCookieOptions, maxAge: 600 });
+  return c.redirect(authorizeUrl, 303);
+}));
+app.delete("/v2/providers/context/oauth", tenantRoute("*", { disallowOAuth: true }, async (c, auth) =>
+  c.json(await getTenantStub(c.env, auth.tenantId).disconnectContextOAuth()),
+));
+app.get("/v2/providers/context/oauth/callback", async c => {
+  const state = c.req.query("state") ?? "";
+  const nonce = getCookie(c, contextCookie) ?? "";
+  c.header("Referrer-Policy", "no-referrer");
+  c.header("Cache-Control", "no-store");
+  setCookie(c, contextCookie, "", { ...contextCookieOptions, maxAge: 0 });
+  try {
+    if (!nonce) throw apiError("invalid_request", "Start Context.dev authorization in this browser.");
+    const tenantId = await contextTenant(c.env, state);
+    await getTenantStub(c.env, tenantId).finishContextOAuth(state, c.req.query("error") ? "" : c.req.query("code") ?? "", nonce);
+  } catch (error) {
+    c.res = toApiErrorResponse(error);
+    return c.res;
+  }
+  return c.redirect("/console/models", 303);
+});
 
 const putProviderHandler = tenantRoute(async (c, auth) => {
   const scope = normalizeProviderScope(c.req.param("scope"), 100);

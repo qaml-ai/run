@@ -228,9 +228,9 @@ the model's provider, else your account's own key for the provider
 charged to your credit. An account that signed up before billing never uses the
 platform's. A provider with your own key never uses the platform's. An agent on
 a provider none of these has a key for is still made, and its runs fail with
-`model_key_missing`, naming the key to set. Web search and `web_fetch`'s page
-rendering take their keys (`exa`, `brave`, `parallel`, `firecrawl`) the same way,
-without key scopes.
+`model_key_missing`, naming the key to set. In v2, add a Context.dev or Firecrawl API key under **Models → Add provider key**,
+or select **Connect with Context.dev** to authorize access on your Context.dev credits.
+See [web_fetch](tools.md#outbound-calls) for provider order and key scopes.
 
 `PUT /v1/providers/:provider/key` checks the key with the provider before it
 stores it, and refuses one the provider rejects. `{"apiKey": "…", "verify": false}`
