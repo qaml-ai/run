@@ -7,6 +7,7 @@
  * `quickjs.wasm` (623 KiB) stays exclusively inside the dedicated
  * `camelrun-v2-codemode-sandbox` Worker.
  */
+import { webInstructions } from "./web/codemode.ts";
 import { DECIDE_DOC } from "../decision-docs.ts";
 import { withAbortSignal, type Context } from "@earendil-works/chord/context";
 import {
@@ -596,8 +597,9 @@ export function gateCodemodeSection<T extends PromptSection>(
         ? DECIDE_DOC + (callable.has("run_workflow") ? WORKFLOW_ALIAS : "")
         : undefined;
       const extraction = globals.some(g => g.name === "camelrun.extract");
-      if (!extraction && !reference) return rendered;
-      return [rendered, extraction && EXTRACT_DOC, reference].filter(Boolean).join("\n\n");
+      const web = webInstructions(callable);
+      if (!extraction && !reference && !web) return rendered;
+      return [rendered, web, extraction && EXTRACT_DOC, reference].filter(Boolean).join("\n\n");
     },
   };
 }

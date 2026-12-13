@@ -22,6 +22,7 @@ import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { assertScreenshotPathExtension } from "../browser.ts";
 import { effectiveBuiltins, webAccess, type WebTool } from "./web/availability.ts";
 import type { WebOptions } from "./web/registry.ts";
+import { webDescription, webParameters } from "./web/codemode.ts";
 import { webExtract, webScreenshot } from "./web/pages.ts";
 import { CamelFsClient, normalizeRepoPath, defaultVmIdleTimeoutS } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
@@ -490,15 +491,15 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
   const textResult = (result: unknown) => ({ output: [{ type: "text" as const, text: JSON.stringify(result) }] });
   tools.push(defineTool({
     name: "web_extract",
-    description: "Extract structured data from one public URL using a JSON Schema object.",
-    parameters: obj({ url: opt(str()), schema: obj({}, { open: true }), prompt: opt(str()) }),
+    description: webDescription("web_extract"),
+    parameters: webParameters.web_extract,
     execute: async (args, api, context) => textResult(await webExtract(args, await options("web_extract", api.callId, context.abortSignal))),
   }) as ToolRegistration);
 
   tools.push(defineTool({
     name: "web_screenshot",
-    description: "Capture a PNG of a public URL. Optionally list page images or save to a workspace PNG path.",
-    parameters: obj({ url: str(), fullPage: opt(bool()), includeImages: opt(bool()), path: opt(str()) }),
+    description: webDescription("web_screenshot"),
+    parameters: webParameters.web_screenshot,
     execute: async (args, api, context) => {
       const opts = await options("web_screenshot", api.callId, context.abortSignal);
       const path = args.path ? normalizeRepoPath(args.path) : undefined;
@@ -525,14 +526,8 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
   tools.push(
     defineTool({
       name: "web_fetch",
-      description: ["Fetch an HTTP/HTTPS URL and return its response text.", webToolsNote(cfg.webTools?.fetch)].filter(Boolean).join(" "),
-      parameters: obj(
-        {
-          url: str({ description: "HTTP or HTTPS URL to fetch" }),
-          maxChars: opt(num({ description: "Maximum characters to return (default 16000)" })),
-        },
-        { open: true },
-      ),
+      description: [webDescription("web_fetch"), webToolsNote(cfg.webTools?.fetch)].filter(Boolean).join(" "),
+      parameters: webParameters.web_fetch,
       execute: async (args, api, context) => {
         const opts = await options("web_fetch", api.callId, context.abortSignal);
         let accepted = false;
@@ -549,17 +544,8 @@ export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extensi
   tools.push(
     defineTool({
       name: "web_search",
-      description: [
-        "Search the web for current information. Returns up to `limit` results (title, url, a snippet or highlight, and the published date when known) and the provider that answered; read a page further with web_fetch.",
-        webToolsNote(cfg.webTools?.search),
-      ].filter(Boolean).join(" "),
-      parameters: obj(
-        {
-          query: str({ description: "Search query" }),
-          limit: opt(num({ description: "Maximum number of results (default 5, at most 10)" })),
-        },
-        { open: true },
-      ),
+      description: [webDescription("web_search"), webToolsNote(cfg.webTools?.search)].filter(Boolean).join(" "),
+      parameters: webParameters.web_search,
       execute: async (args, api, context) => {
         const web = await options("web_search", api.callId, context.abortSignal);
         const network = t.host.getConfig().network;

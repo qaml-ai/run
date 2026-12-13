@@ -14,7 +14,7 @@ import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { ApiError, type AgentConfig, type CustomToolSpec, type Env } from "../types.ts";
 import { fetchMarkdown, restricted, validator, type WebOptions } from "./web/registry.ts";
 
-const MAX_WEB_FETCH_REDIRECTS = 5;
+export const WEB_FETCH_LIMITS = { defaultChars: 16_000, maxChars: 512_000, redirects: 5 } as const;
 const UTF8_DECODER = new TextDecoder("utf-8");
 
 /**
@@ -63,8 +63,8 @@ export async function executeWebFetch(
 ) {
   const requested =
     typeof args.maxChars === "number" && Number.isFinite(args.maxChars) && args.maxChars > 0
-      ? Math.min(Math.floor(args.maxChars), 512_000)
-      : 16_000;
+      ? Math.min(Math.floor(args.maxChars), WEB_FETCH_LIMITS.maxChars)
+      : WEB_FETCH_LIMITS.defaultChars;
   // `maxContentTokens` caps what a call returns, whatever the model asks for (by characters: CHARS_PER_TOKEN each).
   const cap = opts?.webTools?.maxContentTokens;
   const maxChars = cap !== undefined ? Math.min(requested, cap * CHARS_PER_TOKEN) : requested;
@@ -91,7 +91,7 @@ export async function executeWebFetch(
       headers: { "User-Agent": "CamelRun-Worker/2.0" },
       signal,
     },
-    MAX_WEB_FETCH_REDIRECTS,
+    WEB_FETCH_LIMITS.redirects,
   );
   const text = await readResponseTextPrefix(response, maxBytes);
   const page = {

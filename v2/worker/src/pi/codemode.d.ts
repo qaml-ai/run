@@ -28,3 +28,43 @@ declare namespace camelrun {
     ms: number;
   }>;
 }
+
+/**
+ * Only enabled tools are present. Pi renders the same input schemas in the prompt and describeTool().
+ * All four return JSON text. Use JSON.parse(await tools.web_fetch({url})) to read a WebPageResult.
+ * Routing is automatic. Network and domain limits apply to input URLs, redirects and returned links.
+ */
+declare namespace tools {
+  type WebParameters = typeof import("./web/codemode.ts").webParameters;
+  type WebInput<K extends keyof WebParameters> = import("@earendil-works/pi-schema").Static<WebParameters[K]>;
+  type Scraper = import("../types.ts").WebProvider;
+  interface WebResult<P = Scraper> {
+    provider: P;
+    sources: string[];
+    truncated: boolean;
+    usage: { credits?: number };
+  }
+  interface WebSearchResult extends WebResult<Scraper | import("./web/search.ts").SearchProviderId | null> {
+    query: string;
+    items: import("./web/search.ts").SearchHit[];
+    results: WebSearchResult["items"];
+    key?: "account";
+    answeredBy?: string;
+    fallbackFrom?: import("./web/search.ts").SearchFailure[];
+    userLocation?: import("./web/search.ts").SearchOutcome["userLocation"];
+    note?: string;
+  }
+  interface WebPage { url: string; status: number; contentType: string; body: string }
+  interface WebPageResult extends WebResult<Scraper | "direct">, WebPage { pages: [WebPage]; note?: string }
+  interface WebExtractResult<T = unknown> extends WebResult { data: T }
+  interface WebScreenshotResult extends WebResult { urls: string[]; width: number; height: number; path?: string }
+
+  /** Parse as WebSearchResult. items and results contain the same filtered hits. */
+  function web_search(args: WebInput<"web_search">): Promise<string>;
+  /** Parse as WebPageResult. A restricted fetch checks every hop directly. */
+  function web_fetch(args: WebInput<"web_fetch">): Promise<string>;
+  /** Parse as WebExtractResult. Supply url even though the wire schema allows omission. */
+  function web_extract(args: WebInput<"web_extract">): Promise<string>;
+  /** Parse as WebScreenshotResult. The PNG is attached to the model response separately. */
+  function web_screenshot(args: WebInput<"web_screenshot">): Promise<string>;
+}

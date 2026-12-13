@@ -584,6 +584,54 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     }
   });
 
+  it("renders the four web schemas as JSON text calls in the model's codemode instructions", async t => {
+    const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "web-docs", initialCreditsUsd: 5 });
+    const client = new CamelRun({ baseUrl, apiKey });
+    t.after(() => client.close());
+    await client.providers.set("anthropic", { apiKey: "sk-ant-test-codemode-first", baseUrl: fakeUrl });
+    await client.providers.set("context", { apiKey: "fixture" });
+    const agent = await client.agents.upsert("web-docs", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"],
+    });
+    const before = modelBodies.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: `
+        const names = ["web_search", "web_fetch", "web_extract", "web_screenshot"];
+        const docs = await Promise.all(names.map(name => describeTool(name)));
+        return docs.map(doc => doc.split("declare const tools: ")[1]).join("\\n");
+      ` } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("Inspect web tools")).status, "completed");
+    const prompt = systemTextOf(modelBodies[before]!);
+    // Snapshot pi's generated signatures after removing field comments and whitespace.
+    const declarations = [...prompt.matchAll(/declare const tools: \{ (web_\w+\(args:[\s\S]*?\): Promise<.*?>;) \};/g)];
+    const discovery = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+    for (const [, signature] of declarations) {
+      assert.ok(discovery.includes(JSON.stringify(signature).slice(1, -1)), signature);
+    }
+    const signatures = declarations
+      .map(m => m[1]!.replace(/\/\/[^\n]*/g, "").replace(/\s+/g, " ")).sort();
+    assert.deepEqual(signatures, [
+      "web_extract(args: { prompt?: string; schema: { [key: string]: unknown; }; url?: string; }): Promise<string>;",
+      "web_fetch(args: { maxChars?: number; url: string; }): Promise<string>;",
+      "web_screenshot(args: { fullPage?: boolean; includeImages?: boolean; path?: string; url: string; }): Promise<string>;",
+      "web_search(args: { limit?: number; query: string; }): Promise<string>;",
+    ]);
+    for (const text of ["JSON.parse(await tools.web_search", "Promise.all", "JSON.parse(await tools.web_extract",
+      "512000", "15 MiB", "usage: {credits?: number}", "Context.dev then Firecrawl", "checks every redirect"]) {
+      assert.ok(prompt.includes(text), text);
+    }
+    const limited = await client.agents.upsert("web-limited", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode"], builtinTools: ["codemode", "web_fetch"],
+    });
+    const start = modelBodies.length;
+    assert.equal((await limited.run("Inspect web tools")).status, "completed");
+    const limitedPrompt = systemTextOf(modelBodies[start]!);
+    assert.match(limitedPrompt, /tools\.web_fetch/);
+    assert.doesNotMatch(limitedPrompt, /web_search|web_extract|web_screenshot/);
+  });
+
   it("keeps codemode globals and prompt in sync across builtinTools updates", async () => {
     for (const builtinTools of [undefined, ["camelrun.decide"], ["camelrun.extract"], [], null]) {
       const agent = await putAgent("global-policy", {
