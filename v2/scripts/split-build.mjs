@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 const V2 = join(dirname(fileURLToPath(import.meta.url)), "..");
 const outdir = join(V2, "worker/.split");
 
-// V2-L39: a secret edit can drop the version tag. Stamp the code itself, including in git archives.
+// V2-L41: a secret edit can drop the version tag. Stamp the code itself, including in git archives.
 function buildCommit() {
   const archive = "$Format:%H$"; // .gitattributes export-subst
   let sha = process.env.CAMELRUN_COMMIT?.trim() || (archive.startsWith("$") ? undefined : archive);

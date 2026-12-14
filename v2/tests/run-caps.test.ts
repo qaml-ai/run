@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { CamelRun } from "../sdk/src/index.ts";
 import type { AgentConfig, RunRecord } from "../sdk/src/types.ts";
-import { calculateAgentTimeCostUsd } from "../worker/src/pi/models.ts";
+import { calculateAgentTimeCostUsd, calculatePiCostUsd } from "../worker/src/pi/models.ts";
 import { teardownAll } from "./helpers/local-camelfs.ts";
 import { createMcpClient } from "./helpers/mcp-client.ts";
 import { bundleWorkers, freePort, loadDirModules } from "./helpers/miniflare-bundle.ts";
@@ -25,7 +25,7 @@ const ADMIN = "run-caps-test-admin";
 const TOKEN = "run-caps-test-camelfsd";
 const CAP = 0.0001;
 const output = "A short sentence. ".repeat(100);
-type Turn = { data: string; tool?: string; hold?: boolean; trickle?: boolean; tokens?: number };
+type Turn = { data: string; tool?: string; hold?: boolean; trickle?: boolean; tokens?: number; chunkSize?: number; finalOnly?: boolean; slowPrefix?: boolean };
 const answer = { data: "done" };
 const partial = { data: output, hold: true };
 const idle = { data: "first chunk", hold: true };
@@ -40,6 +40,7 @@ let turns: Turn[] = [];
 const capturedRequests: string[] = [];
 function script(...plan: Turn[]) {
   upstream = upstreamState();
+  attempts.length = 0;
   turns = plan;
   capturedRequests.length = 0;
 }
@@ -47,10 +48,12 @@ function upstreamState() {
   return { clientAborted: false, chars: 0, chunks: 0, elapsed: 0 };
 }
 let upstream = upstreamState();
-function stream(res: ServerResponse, turn: Turn, index: number) {
+const attempts: typeof upstream[] = [];
+async function stream(res: ServerResponse, turn: Turn, index: number) {
   const state = upstream = upstreamState();
+  attempts.push(state);
   const start = Date.now();
-  const { tool, data, tokens = 40 } = turn;
+  const { tool, data, tokens = 40, chunkSize = 512 } = turn;
   const item = tool
     ? { type: "function_call", id: "fc_" + index, call_id: "call_" + index, name: tool, arguments: "" }
     : { type: "message", id: "msg_" + index, role: "assistant", status: "in_progress", content: [] };
@@ -64,7 +67,10 @@ function stream(res: ServerResponse, turn: Turn, index: number) {
     event(tool ? "response.function_call_arguments.delta" : "response.output_text.delta", { content_index: 0, delta: value });
   }
   event("response.output_item.added", { item });
-  for (let i = 0; i < data.length; i += 512) delta(data.slice(i, i + 512));
+  for (let i = 0; !turn.finalOnly && i < data.length; i += chunkSize) {
+    delta(data.slice(i, i + chunkSize));
+    if (i === 0 && turn.slowPrefix) await sleep(350);
+  }
   if (turn.hold) {
     const ticker = turn.trickle ? setInterval(() => delta("."), 250) : undefined;
     const fallback = setTimeout(() => res.end("data: [DONE]\n\n"), 15_000);
@@ -88,7 +94,7 @@ const provider = createServer(async (req, res) => {
   for await (const chunk of req) chunks.push(chunk);
   if (req.url === "/ping") { res.end(JSON.stringify({ ok: true })); return; }
   const index = capturedRequests.push(Buffer.concat(chunks).toString());
-  stream(res, turns[index - 1] ?? answer, index);
+  await stream(res, turns[index - 1] ?? answer, index);
 });
 
 let dir: string;
@@ -212,7 +218,7 @@ async function until(label: string, check: () => boolean | Promise<boolean>) {
 function failed(run: RunRecord, code: string, requests = 1) {
   assert.equal(run.status, "failed", JSON.stringify(run.error));
   assert.equal(typeof run.error === "object" && run.error?.code, code, JSON.stringify(run.error));
-  assert.equal(capturedRequests.length, requests, "exact provider turns, no retries");
+  assert.equal(capturedRequests.length, requests, "exact provider attempts");
 }
 async function aborted(run: RunRecord, code: string, requests = 1) {
   failed(run, code, requests);
@@ -285,6 +291,7 @@ test("the agent helper spend limit does not cap its own model turn", async () =>
 
 async function checkDebit(camel: CamelRun, before: number, run: RunRecord) {
   const { inputTokens, outputTokens, costUsd, agentMs } = run.usage;
+  assert.equal(run.usage.costSource, "estimate");
   assert.ok(inputTokens > 0 && outputTokens > 0, JSON.stringify(run.usage));
   assert.ok(costUsd > calculateAgentTimeCostUsd(agentMs ?? 0), "model cost in addition to agent time");
   await until("interrupted run ledger row", async () => (await camel.billing.get()).recent?.some(row =>
@@ -313,15 +320,21 @@ test("turn two exceeds only the remaining run output budget", async () => {
   assert.equal(run.toolCalls[0]?.ok, true);
 });
 
-test("caller cancellation after a live text delta bills the interrupted generation", { timeout: 25_000 }, async () => {
-  const { agent, camel } = await tenant("caller");
+for (const attempt of [1, 2]) test("caller cancellation bills interrupted attempt " + attempt, { timeout: 25_000 }, async () => {
+  const { agent, camel } = await tenant("caller-" + attempt);
   const a = await agent("caller");
   const before = (await camel.me()).balanceUsd;
-  script({ ...partial, trickle: true });
+  const loop = { data: "oops".repeat(768), hold: true, slowPrefix: true };
+  script(...(attempt === 2 ? [loop] : []), { ...partial, trickle: true });
   const events = a.stream("generate");
   let cancelled = false;
+  let current = 1;
   for await (const event of events) {
-    if (!cancelled && event.type === "text_delta") {
+    if (event.type === "runaway.retry") {
+      assert.equal(event.replaceFrom, 0);
+      current++;
+    }
+    if (!cancelled && current === attempt && event.type === "text_delta") {
       assert.ok(event.runId);
       await a.cancelRun(event.runId);
       cancelled = true;
@@ -330,25 +343,94 @@ test("caller cancellation after a live text delta bills the interrupted generati
   const run = await events.result;
   assert.ok(cancelled);
   assert.equal(run.status, "cancelled");
-  assert.equal(capturedRequests.length, 1);
+  assert.equal(capturedRequests.length, attempt);
+  assert.ok(run.usage.outputTokens > (attempt - 1) * 768);
+  assert.doesNotMatch(run.text ?? "", /oopsoops/);
   await until("caller abort", () => upstream.clientAborted);
   await checkDebit(camel, before, run);
 });
 
 for (const [name, command, gate] of [
   ["short", "ls /workspace/out; ", 8192],
-  ["structured", String.raw`cd /workspace/out\nfor file in *.js; do node "$file" >> results.log; done\n`, 26624],
+  ["structured", String.raw`cd /workspace/out\nfor file in *.js; do node "$file" >> results.log; done\n`, 10240],
 ] as const) {
   test(name + " repeated bash arguments stop before the old 32K threshold", async () => {
-    const { agent } = await tenant("bash-" + name);
+    const { agent, camel } = await tenant("bash-" + name);
     const a = await agent("bash", { builtins: ["bash"] });
     const data = ('{"command":"' + command.repeat(500)).slice(0, gate);
-    script({ data, tool: "bash", hold: true });
-    await aborted(await a.run("run command", opts), "runaway_output");
+    const loop = { data, tool: "bash", hold: true };
+    const before = (await camel.me()).balanceUsd;
+    script(loop, loop, loop);
+    const run = await a.run("run command", opts);
+    await aborted(run, "runaway_output", 3);
+    assert.deepEqual(run.toolCalls, []);
+    assert.doesNotMatch(JSON.stringify(await a.history()), /call_[123]|workspace\/out/);
+    assert.equal(run.usage.outputTokens, 3 * gate / 4);
+    const { responses, totals } = await a.getRun(run.id, { include: "responses" });
+    assert.equal(totals?.reconciles, true);
+    assert.deepEqual(responses?.map(r => [r.outputTokens, r.costSource]), Array(3).fill([gate / 4, "estimate"]));
+    const modelCost = calculatePiCostUsd(MODEL, run.usage.inputTokens, run.usage.outputTokens);
+    assert.equal(Number((run.usage.costUsd - calculateAgentTimeCostUsd(run.usage.agentMs ?? 0)).toFixed(8)), modelCost);
+    await checkDebit(camel, before, run);
     assert.equal(upstream.chars, gate);
     assert.ok(upstream.elapsed < 15_000);
   });
 }
+
+test("the shots.py bash loop is cut off and the retry can write a larger non-repeating file", async () => {
+  const { agent, camel } = await tenant("shots-loop");
+  const a = await agent("shots", { builtins: ["bash", "files"] });
+  const command = "head -25 shots.py 2>/dev/null | :;".repeat(2600);
+  const data = JSON.stringify({ command }).slice(0, 81_926);
+  const content = Array.from({ length: 4000 }, (_, i) => `export const shot${i} = ${i * 17};\n`).join("");
+  assert.ok(content.length > data.length);
+  script({ tool: "bash", data, hold: true }, write("shots.ts", content), answer);
+  const run = await a.run("Prepare the shots file");
+  assert.equal(run.status, "completed");
+  await until("first bash stream abort", () => attempts[0]!.clientAborted);
+  assert.equal(capturedRequests.length, 3);
+  assert.equal(capturedRequests[1], capturedRequests[0]);
+  assert.deepEqual(run.toolCalls.map(tc => [tc.name, tc.ok]), [["write", true]]);
+  const retries = (await a.events({ runId: run.id })).filter(e => e.type === "runaway.retry");
+  assert.deepEqual(retries.map(e => [e.attempt, e.channel]), [[2, "toolcall"]]);
+  assert.doesNotMatch(JSON.stringify([await a.history(), capturedRequests]), /head -25 shots\.py/);
+  const repo = (await camel.agents.get(a.id)).repoId!;
+  assert.equal((await camel.repos.read(repo, { path: "shots.ts" })).content, content);
+  assert.equal(run.usage.costSource, "estimate");
+});
+
+test("a final-only bash call with repeated redirects is discarded before tool dispatch", async () => {
+  const { agent } = await tenant("final-loop");
+  const a = await agent("final", { builtins: ["bash"] });
+  const command = "head -35 shots.py 2>/dev/null || :; " + "head -40 shots.py 2>/dev/null || :; ".repeat(2300);
+  script({ tool: "bash", data: JSON.stringify({ command }), finalOnly: true, tokens: 21456 }, answer);
+  const run = await a.run("Check the file");
+  assert.equal(run.text, answer.data);
+  assert.deepEqual(run.toolCalls, []);
+  assert.equal(run.usage.outputTokens, 21456 + 40);
+  const { responses, totals } = await a.getRun(run.id, { include: "responses" });
+  assert.deepEqual(responses?.map(r => r.outputTokens), [21456, 40]);
+  assert.equal(totals?.reconciles, true);
+  assert.equal(run.usage.costSource, undefined);
+  assert.equal(capturedRequests[0], capturedRequests[1]);
+  assert.doesNotMatch(JSON.stringify(await a.history()), /shots\.py/);
+});
+
+test("discarded output counts against the remaining run output limit on retry", async () => {
+  const { agent } = await tenant("loop-output-cap");
+  const a = await agent("loop");
+  script({ data: "oops".repeat(768), hold: true }, partial);
+  const run = await a.run("generate", { ...opts, maxOutputTokens: 800 });
+  await aborted(run, "output_limit_exceeded", 2);
+  assert.equal(run.usage.outputTokens, 768 + 128);
+});
+
+test("a single looping delta that consumes the spend limit cannot launch a retry", async () => {
+  const { agent } = await tenant("loop-spend-cap");
+  const a = await agent("loop");
+  script({ data: "oops".repeat(768), chunkSize: 3072, hold: true });
+  await aborted(await a.run("generate", { ...opts, spendLimitUsd: CAP }), "spend_limit_exceeded");
+});
 
 test("ordinary multi-turn writes of CSV, SVG and indentation complete and execute", async () => {
   const { agent } = await tenant("legitimate");
@@ -391,6 +473,22 @@ for (const [name, paths] of [
     assert.deepEqual(run.toolCalls.map(c => c.ok), paths.map(() => true));
   });
 }
+
+test("POST /v2/runs retries the same request and counts both responses", async () => {
+  const { apiKey } = await tenant("stateless-loop");
+  script({ data: "oops".repeat(768), hold: true }, answer);
+  const response = await fetch(origin + "/v2/runs", {
+    method: "POST", headers: { authorization: "Bearer " + apiKey, "content-type": "application/json" },
+    body: JSON.stringify({ input: "generate", model: MODEL }),
+  });
+  const run = await response.json() as RunRecord;
+  assert.equal(response.status, 200, JSON.stringify(run.error));
+  assert.equal(run.text, "done");
+  assert.equal(capturedRequests.length, 2);
+  assert.equal(capturedRequests[1], capturedRequests[0]);
+  assert.equal(run.usage.outputTokens, 768 + 40);
+  assert.equal(run.usage.costSource, "estimate");
+});
 
 for (const [field, value, turn, status, code] of [
   ["maxCostUsd", CAP, partial, 402, "spend_limit_exceeded"],

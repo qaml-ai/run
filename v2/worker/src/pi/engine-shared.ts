@@ -203,6 +203,7 @@ export interface ActiveRunTracker {
   lastMessageEntryId: number | null;
   generationTaskId: number | null;
   generationAttempt: number;
+  discardedResponses?: number;
   generationTextStart: number;
   attemptTextStart: number;
   partialTextLen: number;

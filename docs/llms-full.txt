@@ -673,8 +673,13 @@ when the response omits cost. Estimates use live rates, including UTC price wind
 
   A stream can stop mid-response with `spend_limit_exceeded` (cost), `output_limit_exceeded` (run or turn
   tokens), `model_stream_stalled` (idle or duration) or `runaway_output` (repetition or model ceiling).
-  Repeated identical or alternating tool rounds stop with `tool_loop_detected`. Usage through interruption
-  is billable, including work that crossed a cap. Missing provider token counts are estimated.
+  On repetition, camelRun discards the response and retries the same request up to twice within run
+  limits. Agent streams emit `runaway.retry` with `runId`, `attempt` (2 or 3), `channel` (`toolcall`, `text`
+  or `thinking`), `reason` and `replaceFrom`. Truncate accumulated text to `replaceFrom` UTF-16 code units
+  before appending new deltas. Only the accepted response can invoke tools. Repeated identical or
+  alternating tool rounds stop with `tool_loop_detected`. Usage includes interrupted attempts. Direct
+  model costs based on missing token counts carry `costSource: "estimate"`. Platform OpenRouter costs
+  use OpenRouter receipts.
 
   **Structured output and the output grader.** With an `outputSchema`, the model is asked for JSON of that shape and the run's `output` is the parsed answer. The final answer is also graded deterministically: it must parse as JSON (one fenced block is accepted) and validate against the JSON Schema. If it does not, the validation errors are sent back to the model as a new user message in the same run and it answers again, at most `outputSchemaRetries` times (default 0, so retries are opt-in; maximum 5). A user message queued meanwhile wins over the retry. Each retry is a normal model call: it is billed, counts toward agent time and `spendLimitUsd`, and `maxSteps` is counted per attempt. An answer that is still invalid after the last retry stands as the run's `text`/`output`, and the run still ends `completed`; read `outputGrade` to tell:
   ```json

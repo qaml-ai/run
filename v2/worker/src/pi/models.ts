@@ -108,7 +108,7 @@ import { createMockProvider } from "./mock-provider.ts";
 import { responsesCodeTools, restoreBashTimeout } from "./responses-code-tools.ts";
 import { answerRoom } from "./output-headroom.ts";
 import { answerAfterTools, continuationReasoning, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit, withoutContinuedLengthStops } from "./length-guard.ts";
-import { classifyStreamGuardError, guardMessage, maxTurnOutputTokens, MODEL_STREAM_STALLED_PREFIX, RunawayOutputGuard } from "./runaway-guard.ts";
+import { classifyStreamGuardError, guardMessage, maxTurnOutputTokens, MODEL_STREAM_STALLED_PREFIX, repeatedBashCommand, RunawayOutputGuard, type RunawayTrip } from "./runaway-guard.ts";
 import { payloadHasTools, stripToolsForStructuredOutput } from "./structured-output.ts";
 
 function tenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
@@ -437,6 +437,7 @@ function receipt({ usage, responseId, stopReason }: AssistantMessage) {
 
 export type RetriedUsage = Usage & {
   imageRetryCost?: ResponseCost;
+  estimated?: boolean;
   attempts?: ReturnType<typeof receipt>[];
 };
 
@@ -480,7 +481,7 @@ export function responseCost(rawModel: string, message: AssistantMessage): Respo
   }
   if (status === "unknown") return { costUsd: 0, unknown: true };
   const costUsd = calculatePiCostUsd(rawModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens);
-  return { costUsd };
+  return (message.usage as RetriedUsage)?.estimated ? { costUsd, costSource: "estimate" } : { costUsd };
 }
 
 /** `responseCost(...).costUsd`: the amount known now (0 while a cost is pending or unknown). */
@@ -1017,6 +1018,7 @@ export interface BlockedImagesStore {
 }
 
 export interface RunStreamLimitsSnapshot {
+  balanceExhausted?: boolean;
   spendLimitUsd: number | null;
   priorRunSpendUsd: number;
   maxOutputTokens: number | null;
@@ -1026,10 +1028,16 @@ export interface RunStreamLimitsSnapshot {
   maxTurnDurationSeconds: number | null;
 }
 
+// Only a GenerationTask streams user-facing progress. Compaction and graders share the same registry.
+const generationTasks = new WeakMap<AbortSignal, number>();
+type StreamRetry = { attempt: number; channel: RunawayTrip["channel"]; reason: string };
+
 interface StreamHooks {
+  onPartial?: (taskId: number, message: AssistantMessage | null) => void;
+  onRunawayRetry?: (retry: StreamRetry) => void;
   getRunStreamLimits?: () => RunStreamLimitsSnapshot | null;
   onAbortSettling?: (done: Promise<void>) => void;
-  onAbortedUsage?: (message: AssistantMessage) => void | Promise<void>;
+  onAbortedUsage?: (message: AssistantMessage, discarded?: boolean) => void | Promise<void>;
 }
 
 type ModelRetryAttemptEvent = import("../observability/call-capture.ts").ModelRetryAttemptEvent;
@@ -1039,7 +1047,7 @@ interface RequestImageStorage extends StreamHooks {
   onImagesOmitted?: (reasons: string[]) => void;
   /** Called once per tool name as soon as a model stream begins emitting a tool call (for lazy VM boot overlap). */
   onToolCallStart?: (toolName: string) => void;
-  /** Called before an intermediate inner retry in runWithPoisonedImageRetry repeats a failed request. */
+  /** Called before an intermediate inner retry in runWithRetries repeats a failed request. */
   onModelRetryAttempt?: (event: ModelRetryAttemptEvent) => void;
   tenantId: string;
   mediaBucket: Env["MEDIA_BUCKET"];
@@ -1235,7 +1243,7 @@ function failedResponseFieldNames(event: unknown): string[] {
     .slice(0, 40);
 }
 
-// MONEY: V2-L32, pi-ai 1.7 throws on response.failed before its Responses usage parser runs.
+// MONEY: V2-L32, V2-L40. Failure or cancellation can interrupt pi-ai's Responses usage parser.
 // Match that parser: cached input and reasoning are subsets of input and output respectively.
 function restoreFailedUsage(message: AssistantMessage, event: unknown, model: Model<Api>): void {
   const response = (event as { response?: { usage?: {
@@ -1263,8 +1271,9 @@ function restoreFailedUsage(message: AssistantMessage, event: unknown, model: Mo
 export function estimateContextInputTokens(context: TranscriptContext): number {
   let chars = 0;
   for (const message of context.messages) {
-    if (message.role === "system" && "toolsAdded" in message && message.toolsAdded) {
-      chars += JSON.stringify(message.toolsAdded).length;
+    if (message.role === "system") {
+      if (message.toolsAdded) chars += JSON.stringify(message.toolsAdded).length;
+      if (message.sections) for (const section of Object.values(message.sections)) chars += section?.length ?? 0;
     }
     if (typeof message.content === "string") chars += message.content.length;
     else for (const part of message.content ?? []) {
@@ -1291,6 +1300,7 @@ export function applyEstimatedStreamUsage(
     totalTokens: estInput + cacheRead + cacheWrite + estOutputTokens,
     cost: msg.usage?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   };
+  (msg.usage as RetriedUsage).estimated = true;
   if (model.provider !== "openrouter" && model.provider !== "mock") calculateCost(model, msg.usage);
 }
 
@@ -1411,7 +1421,7 @@ export function wrapStreamsWithOverrides(
     };
   };
 
-  const runWithPoisonedImageRetry = (
+  const runWithRetries = (
     mode: "stream" | "streamSimple",
     model: Model<Api>,
     context: TranscriptContext,
@@ -1489,6 +1499,7 @@ export function wrapStreamsWithOverrides(
       let reasoningRetried = false;
       let reasoningRetryError: string | undefined;
       let originRetries = 0;
+      let repetitionRetries = 0;
       // MONEY: usage a refused attempt reported (an image the provider's filter rejected after reading the request)
       // rides on the response that ends the call, so the billing hook meters both attempts, once (#1441).
       let carried: AssistantMessage | undefined;
@@ -1499,6 +1510,7 @@ export function wrapStreamsWithOverrides(
           if (!msg) continue;
           const usage: RetriedUsage = carried ? addUsage(msg.usage, carried.usage) : { ...msg.usage };
           usage.attempts = [...attempts, receipt(msg)];
+          if (usage.attempts.some(a => (a.usage as RetriedUsage).estimated)) usage.estimated = true;
           if (carried && model.provider === "openrouter") {
             const id = `${model.provider}/${model.id}`;
             usage.imageRetryCost = combinedCost(responseCost(id, carried), responseCost(id, msg));
@@ -1512,6 +1524,8 @@ export function wrapStreamsWithOverrides(
       let attemptModel = model;
       let attemptOptions = options;
       const callerSignal = options?.signal;
+      const taskId = callerSignal && generationTasks.get(callerSignal);
+      if (callerSignal) generationTasks.delete(callerSignal);
       let abortSettlement: PromiseWithResolvers<void> | undefined;
       // MONEY: register synchronously with the abort, before the stream reader resumes to meter its partial response.
       const registerAbort = () => {
@@ -1531,6 +1545,8 @@ export function wrapStreamsWithOverrides(
           let done: Extract<AssistantMessageEvent, { type: "done" }> | undefined;
           let finalMsg: AssistantMessage | undefined;
           let failedResponseEvent: unknown;
+          let repetition: RunawayTrip | undefined;
+          let partialTimer: ReturnType<typeof setTimeout> | undefined;
           let chatRefusal = false;
           const callerStreamEvent = attemptOptions?.onProviderStreamEvent;
           const turnAbort = new AbortController();
@@ -1568,7 +1584,8 @@ export function wrapStreamsWithOverrides(
               const raw = data as { id?: unknown; response?: { id?: unknown } } | null;
               const id = raw?.response?.id ?? raw?.id;
               if (typeof id === "string" && id) streamResponseId = id;
-              if ((data as { type?: unknown } | null)?.type === "response.failed") failedResponseEvent = data;
+              const type = (data as { type?: unknown } | null)?.type;
+              if (type === "response.failed" || type === "response.incomplete" || type === "response.completed") failedResponseEvent = data;
               // Chat deltas can carry a refusal outside content, which pi-ai otherwise ignores.
               if (eventModel.api === "openai-completions") {
                 const choice = (data as { choices?: Array<{ delta?: { refusal?: unknown } }> } | null)?.choices?.[0];
@@ -1610,7 +1627,10 @@ export function wrapStreamsWithOverrides(
               const trip = runawayGuard.observe(ev);
               if (trip) {
                 turnAbort.abort(new Error(trip.message));
-                void inner.result().catch(() => {});
+                // Give queued terminal usage a turn to arrive even if the transport never settles.
+                callerAbortTimer ??= setTimeout(() => waitAbort.abort(), 0);
+                const terminal = await untilAborted(inner.result(), waitAbort.signal).catch(() => undefined);
+                if (terminal && hasReportedUsage(terminal)) lastPartial = terminal;
                 console.warn(JSON.stringify({
                   event: "runaway_output_stopped",
                   tenantId: imageStorage.tenantId,
@@ -1622,7 +1642,7 @@ export function wrapStreamsWithOverrides(
                   ...(trip.repetition ? { repetition: trip.repetition } : {}),
                 }));
                 failure = errorEvent(new Error(trip.message));
-                failure.error.content = lastPartial?.content ?? [];
+                if (trip.kind === "repetition_loop") repetition = trip;
                 break;
               }
               if (
@@ -1654,6 +1674,15 @@ export function wrapStreamsWithOverrides(
                 emittedOutput = true;
                 flushHeld();
               }
+              // Pi converts its last live partial to an assistant entry on interruption. Keep it out of
+              // that document entirely. Only the run's live subscribers need the provisional text.
+              if (taskId !== undefined && imageStorage.onPartial) {
+                partialTimer ??= setTimeout(() => {
+                  partialTimer = undefined;
+                  if (lastPartial && !turnAbort.signal.aborted) imageStorage.onPartial!(taskId, lastPartial);
+                }, 250);
+                continue;
+              }
               // Hold the preamble (start) until output arrives, so a retried request emits it once.
               if (!emittedOutput) {
                 held.push(ev);
@@ -1663,6 +1692,20 @@ export function wrapStreamsWithOverrides(
             }
             if (!failure) {
               finalMsg ??= await untilAborted(inner.result(), waitAbort.signal);
+              // Some providers send the whole command in the final item without argument deltas.
+              for (const part of finalMsg.stopReason === "toolUse" ? finalMsg.content : []) {
+                if (part.type !== "toolCall" || part.name !== "bash" || typeof part.arguments?.command !== "string") continue;
+                const match = repeatedBashCommand(part.arguments.command);
+                if (match) {
+                  repetition = runawayGuard.repetition("toolcall", match);
+                  repetition.estimatedOutputTokens = Math.max(repetition.estimatedOutputTokens, Math.ceil(part.arguments.command.length / 4));
+                  lastPartial = finalMsg;
+                  failure = errorEvent(new Error(repetition.message));
+                  break;
+                }
+              }
+            }
+            if (!failure && finalMsg) {
               const prior = isBlankStop(finalMsg) ? answerAfterTools(context.messages) : undefined;
               const detail = chatRefusal ? "Provider content_filter: the model refused the request." : invalidTurn(finalMsg, prior);
               if (detail) {
@@ -1676,6 +1719,7 @@ export function wrapStreamsWithOverrides(
           } catch (err) {
             failure = errorEvent(err);
           } finally {
+            clearTimeout(partialTimer);
             clearTimeout(callerAbortTimer);
             timers.clear();
             callerSignal?.removeEventListener("abort", onCallerAbort);
@@ -1708,8 +1752,34 @@ export function wrapStreamsWithOverrides(
             if (!hasReportedUsage(failure.error) && lastPartial && hasReportedUsage(lastPartial)) {
               failure.error.usage = lastPartial.usage;
             }
-            applyEstimatedStreamUsage(failure.error, runawayGuard.estimatedOutputTokens, adaptedContext, attemptModel,
+            applyEstimatedStreamUsage(failure.error, repetition?.estimatedOutputTokens ?? runawayGuard.estimatedOutputTokens, adaptedContext, attemptModel,
               lastPartial?.responseId || streamResponseId);
+            if (repetition) {
+              if (taskId !== undefined) imageStorage.onPartial?.(taskId, null);
+              // V2-L40. Two fresh samples, no prompt changes. Share the budget across image and
+              // transport retries. Only a run with a meter may discard a billable response.
+              if (limits && (taskId !== undefined || !imageStorage.onPartial) && imageStorage.onAbortedUsage &&
+                  repetitionRetries < 2 && !callerSignal?.aborted) {
+                withCarried(failure.error);
+                await imageStorage.onAbortedUsage(failure.error, true);
+                callerSignal?.throwIfAborted();
+                const now = imageStorage.getRunStreamLimits?.();
+                if (!now) throw new Error("Run ended during model retry");
+                if (now.balanceExhausted) throw new Error("insufficient_credits: Tenant balance exhausted during stateless run");
+                if (now.spendLimitUsd !== null && now.priorRunSpendUsd >= now.spendLimitUsd) {
+                  throw new Error(guardMessage(`spend_limit_exceeded: Run spend limit exceeded ($${now.priorRunSpendUsd} >= $${now.spendLimitUsd})`));
+                }
+                if (now.maxOutputTokens !== null && now.priorRunOutputTokens >= now.maxOutputTokens) {
+                  throw new Error(guardMessage(`output_limit_exceeded: Run output limit reached (${now.priorRunOutputTokens} >= ${now.maxOutputTokens} tokens)`));
+                }
+                repetitionRetries++;
+                imageStorage.onRunawayRetry?.({ attempt: repetitionRetries + 1, channel: repetition.channel, reason: repetition.message });
+                held.length = 0;
+                attemptIncluded.length = 0;
+                emittedOutput = false;
+                continue;
+              }
+            }
             const guarded = classifyStreamGuardError(failure.error.errorMessage);
             if (!guarded && failure.error.rawStopReason === "refusal") {
               failure.error.errorMessage = "Provider content_filter: " + (failure.error.errorMessage || "refusal");
@@ -1872,12 +1942,12 @@ export function wrapStreamsWithOverrides(
   };
 
   return {
-    stream: (model, context, options) => runWithPoisonedImageRetry("stream", model, prepareContext(context), options),
+    stream: (model, context, options) => runWithRetries("stream", model, prepareContext(context), options),
     streamSimple: (model, rawContext, options) => {
       const context = prepareContext(rawContext);
       // A request answering an output limit continuation thinks less, to leave room under max_tokens (length-guard.ts).
       const reasoning = continuationReasoning(context.messages, options?.reasoning);
-      return runWithPoisonedImageRetry(
+      return runWithRetries(
         "streamSimple", model, context,
         reasoning === options?.reasoning ? options : { ...options, reasoning: reasoning as SimpleStreamOptions["reasoning"] },
       );
@@ -1907,7 +1977,7 @@ export interface BuildPiModelsOptions extends StreamHooks {
   onImagesOmitted?: (reasons: string[]) => void;
   /** Called once per tool name as soon as a model stream starts emitting a tool call. */
   onToolCallStart?: (toolName: string) => void;
-  /** Called before an inner retry in runWithPoisonedImageRetry repeats a failed request. */
+  /** Called before an inner retry in runWithRetries repeats a failed request. */
   onModelRetryAttempt?: (event: ModelRetryAttemptEvent) => void;
   env: Env;
   tenantId: string;
@@ -1946,6 +2016,8 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     getRunStreamLimits: options.getRunStreamLimits,
     onAbortSettling: options.onAbortSettling,
     onAbortedUsage: options.onAbortedUsage,
+    onRunawayRetry: options.onRunawayRetry,
+    onPartial: options.onPartial,
     getBillingMode: options.getBillingMode,
     ...(options.blockedImages ? { blockedImages: options.blockedImages } : {}),
     ...(options.onImagesOmitted ? { onImagesOmitted: options.onImagesOmitted } : {}),
@@ -2413,6 +2485,10 @@ export function createProviderRequestExtension(options?: ProviderRequestHookOpti
     name: "camelrun-provider-request",
     hooks: [
       hook(GenerationTask, {
+        beforeRequest(_, api, context) {
+          if (context.abortSignal) generationTasks.set(context.abortSignal, api.taskId);
+          return undefined;
+        },
         beforeProviderRequest: createProviderRequestHook(options),
       }),
     ],
@@ -2423,6 +2499,7 @@ export function createProviderRequestExtension(options?: ProviderRequestHookOpti
 
 export interface StreamPiModelRequest {
   getRunStreamLimits?: StreamHooks["getRunStreamLimits"];
+  onDiscard?: (usage: MeteredResponse) => Promise<void>;
   env: Env;
   tenantId: string;
   agentId?: string;
@@ -2513,6 +2590,7 @@ function hasReportedUsage(message: AssistantMessage): boolean {
 
 /** A failed model call as the HTTP error `/v2/runs` and `/v2/decisions` return: the provider's scrubbed message. */
 function modelApiError(raw: string | undefined): ApiError {
+  if (raw?.startsWith("insufficient_credits:")) return new ApiError(402, "insufficient_credits", raw);
   const guard = classifyStreamGuardError(raw);
   if (guard) {
     const status = guard.code === "spend_limit_exceeded" ? 402 : guard.code === "output_limit_exceeded" ? 422
@@ -2535,6 +2613,10 @@ export async function* streamPiModel(
     getBillingMode: () => req.billingMode ?? "",
     getRunId: () => req.runId,
     getRunStreamLimits: req.getRunStreamLimits,
+    onAbortedUsage: req.onDiscard && ((message, discarded) => {
+      if (discarded) return req.onDiscard!(meteredResponse(`${ref.provider}/${ref.modelId}`, message, req.billingMode === "byok"));
+    }),
+    onRunawayRetry: retry => console.warn(JSON.stringify({ event: "runaway.retry", runId: req.runId, ...retry })),
     keyScope: req.keyScope ?? null,
     rawModel: req.model,
     prefetchedCredentials: req.prefetchedCredentials,
