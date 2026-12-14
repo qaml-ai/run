@@ -336,7 +336,7 @@ export class TenantDO extends DurableObject<Env> {
   authorizeAndPrepareNewAgent(params: PrepareAgentParams): Promise<PreparedAgent> { return agents.authorizeAndPrepareNewAgent(tenant(this), params); }
   authorizeAndPrepareRun(params: agents.AuthorizeAndPrepareRunParams): Promise<agents.AuthorizeAndPrepareRunResult> { return agents.authorizeAndPrepareRun(tenant(this), params); }
   upsertAgentIndex(entry: Parameters<typeof agents.upsertAgentIndex>[1]): Promise<void> { return agents.upsertAgentIndex(tenant(this), entry); }
-  updateAgentModel(agentId: string, model: string, revision: number, keyScope?: string | null, configHash?: string): Promise<void> { return agents.updateAgentModel(tenant(this), agentId, model, revision, keyScope, configHash); }
+  updateAgentModel(agentId: string, model: string, revision: number, keyScope?: string | null): Promise<void> { return agents.updateAgentModel(tenant(this), agentId, model, revision, keyScope); }
   updateAgentRepo(agentId: string, repoId: string | null, branch: string): Promise<void> { return agents.updateAgentRepo(tenant(this), agentId, repoId, branch); }
   registerSwarm(input: Parameters<typeof swarms.registerSwarm>[1]): ReturnType<typeof swarms.registerSwarm> { return swarms.registerSwarm(tenant(this), input); }
   getSwarmIndex(swarmId: string): ReturnType<typeof swarms.getSwarmIndex> { return swarms.getSwarmIndex(tenant(this), swarmId); }

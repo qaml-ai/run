@@ -351,7 +351,6 @@ export function ensureSql(t: Tenant): void {
   ) WITHOUT ROWID`);
   sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_started ON runs_index (started_at DESC, run_id DESC)");
   ensureColumns(sql, "agents_index", [
-    ["config_hash", "TEXT"],
     ["model_revision", "INTEGER NOT NULL DEFAULT 0"],
     ["key_scope", "TEXT"],
     ["features_json", "TEXT"],

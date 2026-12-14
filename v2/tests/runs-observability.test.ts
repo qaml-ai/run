@@ -217,6 +217,9 @@ describe("Tenant run observability", () => {
     assert.equal((await api("PUT", agent, { instructions: "Changed." })).status, 200);
     const edited = await read(agent);
     assert.notEqual(edited.configHash, state.configHash);
+    const listedAgent = (await read("/v2/agents")).agents.find((a: { id: string }) => a.id === id);
+    assert.ok(listedAgent);
+    assert.equal("configHash" in listedAgent, false);
     assert.equal(edited.stamps[completed.id], state.configHash);
     assert.deepEqual(edited.hashes, [{ id: completed.id, config_hash: state.configHash }]);
     assert.equal((await read(agent + "/runs/" + completed.id)).configHash, state.configHash);
