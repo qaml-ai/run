@@ -98,6 +98,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
   let lastProviderMessages: ProviderMessage[] | undefined;
   let lastProviderOptions: Record<string, unknown> | undefined;
   const azureRequests: Array<{ body: Record<string, unknown>; key?: string | string[]; authorization?: string }> = [];
+  let customAttempts = 0;
   let textTimeoutEntered: (() => void) | undefined;
   let actorToolGate: { started: () => void; resume: Promise<void> } | undefined;
   const actorTokens = new Map<string, string>();
@@ -229,6 +230,17 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
               ? rawLastContent.map((b) => b.text ?? "").join("\n")
               : undefined;
         if (last === "custom-code-fixture") {
+          if (++customAttempts === 1) {
+            const item = { type: "custom_tool_call", id: "ctc_bad", call_id: "call_bad", name: "bash", input: "" };
+            res.writeHead(200, { "Content-Type": "text/event-stream" });
+            const send = (event: object) => res.write(`data: ${JSON.stringify({ output_index: 0, ...event })}\n\n`);
+            send({ type: "response.output_item.added", item });
+            const delta = "head -25 shots.py 2>/dev/null | :;".repeat(65);
+            for (let i = 0; i < 40; i++) send({ type: "response.custom_tool_call_input.delta", delta });
+            const finish = setTimeout(() => res.end(), 10_000);
+            res.once("close", () => clearTimeout(finish));
+            return;
+          }
           const events = [
             ["bash", "printf 'shell-%s' ok"],
             ["codemode", "return 'js-' + 'ok'"],
@@ -343,6 +355,9 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
                   },
                 },
               ];
+        // An interrupted request can lose the terminal usage frame. Keep this independent
+        // of whether the provider parser reads ahead of the spend guard.
+        if (last === "capped batch member") events.pop();
         res.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
         return;
       }
@@ -590,7 +605,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     ));
   });
 
-  it("executes streamed Azure Responses custom calls through the regular bash and codemode tools", async () => {
+  it("retries looping Azure Responses custom input and executes only the clean bash and codemode calls", async () => {
     const { apiKey } = await CamelRun.createTenant({
       baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "custom tools", initialCreditsUsd: 20,
     });
@@ -600,7 +615,16 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
       const before = azureRequests.length;
       const run = await agent.run("custom-code-fixture");
       assert.equal(run.status, "completed", JSON.stringify(run.error));
-      assert.equal(azureRequests.length, before + 2);
+      assert.equal(azureRequests.length, before + 3);
+      assert.deepEqual(azureRequests[before].body, azureRequests[before + 1].body);
+      assert.equal(run.toolCalls.length, 2);
+      assert.doesNotMatch(JSON.stringify([run.toolCalls, await agent.history(), azureRequests.at(-1)!.body]), /shots\.py|call_bad/);
+      const retries = (await agent.events({ runId: run.id })).filter(e => e.type === "runaway.retry");
+      assert.deepEqual(retries.map(e => [e.attempt, e.channel]), [[2, "toolcall"]]);
+      const { responses, totals } = await agent.getRun(run.id, { include: "responses" });
+      assert.equal(responses?.length, 3);
+      assert.equal(responses?.[0]?.costSource, "estimate");
+      assert.equal(totals?.reconciles, true);
       const tools = azureRequests[before].body.tools as Array<{ name: string; type: string }>;
       const input = azureRequests.at(-1)!.body.input as Array<{ type: string; call_id: string; output?: unknown }>;
       for (const [name, expected] of [["bash", /shell-ok/], ["codemode", /js-ok/]] as const) {
@@ -889,10 +913,13 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
       }),
     ]);
     assert.equal(normal.status, "completed");
+    assert.equal(normal.usage.inputTokens, 160_000);
+    assert.equal(normal.usage.costSource, undefined);
     assert.equal(capped.batchedInto, null);
     assert.ok(capped.error && typeof capped.error === "object");
     assert.equal(capped.error.code, "spend_limit_exceeded");
     assert.ok(capped.usage.costUsd > 0);
+    assert.equal(capped.usage.costSource, "estimate");
     assert.equal((1 - (await camel.billing.get()).balanceUsd).toFixed(8), (normal.usage.costUsd + capped.usage.costUsd).toFixed(8));
     const retried = await agent.run("retry with larger budget", { spendLimitUsd: 1, idempotencyKey: "capped", throwOnError: false });
     assert.equal(retried.id, capped.id);
@@ -921,7 +948,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
       output: capped.usage.outputTokens,
       cacheRead: 0,
       // The event is the response alone; the run total also carries agent time.
-      cost: { usd: Number((capped.usage.costUsd - calculateAgentTimeCostUsd(capped.usage.agentMs ?? 0)).toFixed(8)), source: "catalog" },
+      cost: { usd: Number((capped.usage.costUsd - calculateAgentTimeCostUsd(capped.usage.agentMs ?? 0)).toFixed(8)), source: "estimate" },
     });
     const failures = () => receivedWebhooks.filter(({ headers, body }) =>
       headers["x-camelrun-event"] === "run.failed" && JSON.parse(body).data.runId === capped.id);
