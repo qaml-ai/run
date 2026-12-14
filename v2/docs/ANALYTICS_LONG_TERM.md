@@ -6,13 +6,11 @@ a Basin Pipelines stream, and a pipeline writes it into the Iceberg table `camel
 `camelrun-v2-analytics` (Basin Catalog). The table keeps what we keep; nothing expires it. Setup:
 `docs/operations/deploy-your-own-cloudflare.md#long-term-analytics`.
 
-**Before deploying any Worker that sends v7 fields, you MUST recreate `camelrun_runs_stream` with the v7
-`v2/config/analytics-pipeline-schema.json`.** A structured stream can drop mismatched records. Check the
-pipeline connection and the stream binding on all three writers before rollout.
-
-Production enables the copy on `camelrun-v2-prod`, `camelrun-v2-prod-tenant` and
-`camelrun-v2-prod-camelfs`. The v7 writer targets `camelrun_runs_stream`.
-`camelrun_runs_pipeline` forwards them to `camelrun_runs_sink`, which writes `camelrun.runs` with zstd compression
+The v7 stream `camelrun_runs_stream_v7` (`af3fbaba4cea4d459797008016d53890`) is provisioned with
+`v2/config/analytics-pipeline-schema.json` and bound as `ANALYTICS_PIPELINE` in the production configs for
+`camelrun-v2-prod`, `camelrun-v2-prod-tenant` and `camelrun-v2-prod-camelfs`. The old v5 stream drops
+records with unknown fields. The Iceberg table includes all eight new optional string columns.
+`camelrun_runs_pipeline_v7` forwards records to `camelrun_runs_sink`, which writes `camelrun.runs` with zstd compression
 and a 300 s roll interval in the Basin Catalog warehouse `85bbd288051330fb51ee1c86031a299b_camelrun-v2-analytics`.
 
 ## What is sent

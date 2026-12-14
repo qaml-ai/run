@@ -80,7 +80,7 @@
   "pipelines": [
     {
       "binding": "ANALYTICS_PIPELINE",
-      "stream": "6e46786d412f494a99a4ed8915a6921a"
+      "stream": "af3fbaba4cea4d459797008016d53890"
     }
   ],
   // The ops rollup (src/ops-rollup.ts, v2/docs/OPS_ROLLUP.md): cross-tenant ops reports read this D1, filled by the

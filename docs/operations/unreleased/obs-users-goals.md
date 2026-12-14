@@ -8,6 +8,7 @@ Agent histories, billing records and exported analytics remain.
 Filter admission events by actor in REST and hosted MCP. Refusals and queue events include the actor
 and current user ID when available.
 
-Iceberg schema v7 adds user, goal and event fields. **Before deploying the v7 Worker, recreate
-`camelrun_runs_stream` with `v2/config/analytics-pipeline-schema.json`.** Analytics Engine blob positions
-and lengths are unchanged. See `v2/docs/ANALYTICS_LONG_TERM.md`.
+Iceberg schema v7 adds user, goal and event fields. The v7 stream `camelrun_runs_stream_v7`
+(`af3fbaba4cea4d459797008016d53890`) is provisioned and bound as `ANALYTICS_PIPELINE` in all three
+production Worker configs. Analytics Engine blob positions and lengths are unchanged.
+See `v2/docs/ANALYTICS_LONG_TERM.md`.
