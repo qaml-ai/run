@@ -19,15 +19,16 @@ Use `[]` to exclude both helpers and all other tools governed by the list, or `n
   OpenRouter key. With only starter credit and no key scope, omitting `model` uses the starter model.
 - **Jev.** To use your OpenRouter key, specify `openrouter/typesafe/jev-1.14` or `openrouter/typesafe/jev-1.13`.
   The short ids `typesafe/jev-1.14` and `typesafe/jev-1.13` also work. A missing key gives `missing_provider_key`.
-  A call is billed what OpenRouter reports for it; only if a response reports no cost, its input tokens at Jev's list
-  price, $0.042 per million (output is free). The structured shape (`state`, `questions`, `items`) and the `input` +
+  Calls are billed at the cost OpenRouter reports. If the response omits the cost, camelRun uses the input token
+  rate for that version. See the pricing links below. The structured shape (`state`, `questions`, `items`) and the `input` +
   `choices` shape both work; a `score` answer from Jev has `score` and `confidence` but no `probabilities`. Calls
   take about 200 to 400 ms.
 - **Hosts.** The model id names where it runs, each at its own price, and nothing moves it elsewhere:
 
-  | Model | Host | Price per million input tokens (output free) |
+  | Model | Host | Pricing |
   | --- | --- | --- |
-  | `openrouter/typesafe/jev-1.14`, `openrouter/typesafe/jev-1.13` | OpenRouter's System One API, your OpenRouter key else the platform's | $0.042, billed as OpenRouter reports |
+  | `openrouter/typesafe/jev-1.14` | OpenRouter's System One API, your OpenRouter key else the platform's | [OpenRouter pricing](https://openrouter.ai/typesafe/jev-1.14) |
+  | `openrouter/typesafe/jev-1.13` | OpenRouter's System One API, your OpenRouter key else the platform's | [OpenRouter pricing](https://openrouter.ai/typesafe/jev-1.13) |
   | `cloudflare/typesafe/jev-1.14.0` | Cloudflare Workers AI (zero data retention), the platform's binding | $0.042 |
   | `cloudflare/clef`, `cloudflare/clef-omni`, `cloudflare/clef-flash` | Cloudflare Workers AI | $0.24, $0.15, $0.038 |
   | `cloudflare/clef-2` (default) | Cloudflare Workers AI | $0.24 |
@@ -35,7 +36,8 @@ Use `[]` to exclude both helpers and all other tools governed by the list, or `n
   Clef 2 has a 65,536-token context. Workers AI accepts up to 32 images, including PDF pages rendered as images.
   `/v2/decisions` sends text or JSON state only.
 
-  Workers AI reports no cost, so those bill their input tokens at the list price. The pinned Jev id must be answered by
+  Workers AI prices are per million input tokens. Output is free. Workers AI reports no cost, so camelRun bills
+  input tokens at the list price. The pinned Jev id must be answered by
   that version (`502 decision_model_mismatch` otherwise); a deployment without the Workers AI binding answers `503
   decision_model_unavailable`.
 - **Fallback, only when asked.** `fallbackModels` (or `fallback_models`): up to 3 model ids to try in order when the
@@ -50,8 +52,8 @@ Use `[]` to exclude both helpers and all other tools governed by the list, or `n
   `502 decision_failed`, and a question it left without a usable answer (no probability, no scores) is
   `502 decision_answer_missing` (in a batch, that item's `error.code`); its tokens are still billed. No answer is
   ever filled in with a default or uniform probabilities.
-- **Cost.** A 3-question decision about a short message is about 450 tokens: about $0.00011 on Clef 2, $0.00002 on Jev and $0.0003 on
-  `openai/gpt-4.1-mini` ($0.40/$1.60 per million tokens, plus its prompt and JSON output).
+- **Cost.** Three questions about a short message use about 450 tokens. On Workers AI, that costs about $0.00011
+  on Clef 2 or $0.00002 on Jev. The same decision costs about $0.0003 on `openai/gpt-4.1-mini` ($0.40/$1.60 per million tokens, plus its prompt and JSON output).
 
 ## Extract values in v2 agent codemode
 
@@ -79,11 +81,12 @@ uses `usage.input_tokens`, which already includes all passes.
 
 `POST /v1/decisions` answers typed questions about a state (a message, a record, a document) with a decision model:
 yes/no, one of a set of options, or a level on a scale, each with calibrated probabilities instead of text. It is
-fast (a few hundred milliseconds) and cheap (about $0.00002 for three questions about a short message), so it suits
-moderation, routing, triage, and classifying or scoring a dataset. Every agent has the `decide` tool by default (from
+fast (a few hundred milliseconds), so it suits moderation, routing, triage, and classifying or scoring a dataset.
+Every agent has the `decide` tool by default (from
 `codemode`, `tools.decide`); see [In an agent](#in-an-agent) for who doesn't and how to opt out.
 
-Decisions run on TypeSafe's Jev (`typesafe/jev-1.14`), through OpenRouter's decisions API, with the OpenRouter key a
+Decisions run on TypeSafe's Jev (`typesafe/jev-1.14`), through OpenRouter's decisions API.
+See [OpenRouter pricing](https://openrouter.ai/typesafe/jev-1.14). Decisions use the OpenRouter key a
 model call of yours would use: a [key scope](models-and-keys.md#key-scopes)'s, your own
 (`PUT /v1/providers/openrouter/key`), else the platform's, which a prepaid account pays for at what OpenRouter charges.
 
@@ -236,7 +239,7 @@ only the ones that pass start a turn.
 `costUsd` is what OpenRouter charged. On your own OpenRouter key that is all, and the runtime charges nothing. On the
 platform's key a prepaid account (and an end user's credit) pays it times the OpenRouter credit multiplier, as for
 model calls on that key (see [Pricing](../pricing.md)). A provider answer that reports neither a cost nor tokens is
-billed at the request's estimate, never at nothing. Jev is $0.042 per million input tokens, and output is free. Each question adds about 100
-tokens of the provider's own prompt to the state's, so three questions about a short message come to about 450 tokens
-($0.00002). Usage shows decisions as their own kind (`decision`, `responses` counting the questions answered), and each
+billed at the request's estimate. Each question adds about 100 prompt tokens, so three questions about a short
+message come to about 450 tokens. See [OpenRouter pricing](https://openrouter.ai/typesafe/jev-1.14) for the default model.
+Usage shows decisions as their own kind (`decision`, `responses` counting the questions answered), and each
 request is a `usage.recorded` event with `decisions`.

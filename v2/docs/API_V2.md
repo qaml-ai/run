@@ -1234,7 +1234,9 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
   Other Workers AI models are `cloudflare/typesafe/jev-1.14.0`, `cloudflare/clef`, `cloudflare/clef-omni` and
   `cloudflare/clef-flash`. All require the AI binding (`503 decision_model_unavailable` without it).
   For OpenRouter, specify `openrouter/typesafe/jev-1.14` or `openrouter/typesafe/jev-1.13` (`typesafe/jev-1.x` for short).
-  Jev uses the OpenRouter key (`missing_provider_key` without one) and reported cost ($0.042 per million input tokens).
+  Jev requires an OpenRouter key (`missing_provider_key` without one). Calls are billed at the reported cost.
+  See [OpenRouter pricing](https://openrouter.ai/typesafe/jev-1.14) for Jev 1.14 and
+  [OpenRouter pricing](https://openrouter.ai/typesafe/jev-1.13) for Jev 1.13.
   Starter-only accounts without a key scope use their starter model when `model` is omitted.
   A question without a usable answer fails with `502 decision_answer_missing`.
   `fallbackModels` (opt-in, up to 3) is tried in order on a host failure; answers carry `model`, `host`,
