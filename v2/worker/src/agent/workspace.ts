@@ -121,15 +121,15 @@ export async function ensureDefaultMemoryStore(
 
 /**
  * Syncs the mounted memory stores with the workspace (`reconcileMemoryMounts`): at a turn's end (the alarm job after
- * a run settles) and before a turn starts (the facade, when the store moved). Before a turn it does nothing while a
- * run is active: that run's end syncs. One sync at a time.
+ * a run settles) and before a turn starts (the facade, when the store moved). Before a turn it does nothing while another
+ * run is active: that run's end syncs. The drain passes the id of the turn it just claimed. One sync at a time.
  */
-export async function syncMemoryMounts(t: Agent, reason: "turn_start" | "turn_end"): Promise<{ synced: boolean; saved: number; skipped: number }> {
+export async function syncMemoryMounts(t: Agent, reason: "turn_start" | "turn_end", startingRunId?: string): Promise<{ synced: boolean; saved: number; skipped: number }> {
   t.ensureSql();
   const run = async () => {
     const state = readMemoryMounts(t);
     if (!state) return { synced: false, saved: 0, skipped: 0 };
-    if (reason === "turn_start" && t.activeRunId) return { synced: false, saved: 0, skipped: 0 };
+    if (reason === "turn_start" && t.activeRunId && t.activeRunId !== startingRunId) return { synced: false, saved: 0, skipped: 0 };
     const cfg = t.requireConfig();
     const repo = await t.ensureAgentRepository();
     const out = await reconcileMemoryMounts(
