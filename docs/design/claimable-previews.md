@@ -31,13 +31,19 @@ console SPA assets. It does not test a live Google prompt, a rendered agent dash
    and accepted run. Replay, including a changed variant, gets 409 and cannot recover a secret or reset usage.
    The server gets an inactive scoped integration credential and a browser launch link. Keep the former in
    trusted integration storage. Deliver the latter directly to the visitor outside any model transcript.
-   Treat the one-time fragment as sensitive until exchanged. Never log response bodies or link destinations.
+   The issue response includes the last activation time (`ticketExpires`) and the absolute cutoff
+   (`hardExpires`), in Unix milliseconds. Both are fixed at issuance. Treat the one-time fragment as
+   sensitive until exchanged. Never log response bodies or link destinations.
 3. The page removes the fragment and exchanges it with a same-origin POST. Public ingress strips internal
    headers and attaches the platform client IP. The campaign object atomically limits activations by keyed
    IP digest over ten minutes and consumes the ticket. It stores no raw IP. The partner server IP is irrelevant.
    Only now can either the integration or the HttpOnly, Secure, SameSite=Strict browser cookie run a turn.
    Repeated activation or claim attempts trigger a Turnstile step-up. The referral itself never triggers one.
    See `v2/docs/SIGNUP_ABUSE.md` for the fixture thresholds and optional WAF rollout.
+   The first successful exchange atomically consumes the ticket and sets the browser and integration
+   deadline to activation time plus the shorter of the original and current active windows, capped at
+   `hardExpires`. This is the only transition that starts the active clock. Retry, sign-in, refresh, claim
+   and API calls cannot renew the acceptance, reset the allowance or extend this deadline.
    One active browser preview per origin is supported. The user can refresh in that browser.
 4. The usual Managed Agents facade requires a tenant key. Only a preview-prefixed bearer or x-api-key on
    GET and POST `/anthropic/v1/sessions/{id}/events` can use the adapter. It supports the SDK's single text
@@ -65,7 +71,7 @@ console SPA assets. It does not test a live Google prompt, a rendered agent dash
 
 No live defaults are set. All limits are required positive bounded integers. Suggested first experiment per
 temporary signup is **three total turns** (one smoke reply and two follow-ups), 4,096 input tokens including
-history, 512 output tokens, 20 seconds per request, 30 minutes to claim, two activations per IP per ten minutes,
+history, 512 output tokens, 20 seconds per request, two activations per IP per ten minutes,
 and two concurrent turns campaign-wide. Use only `azure/gpt-6-luna`, the onboarding default. No fallback.
 The checked-in `v2/worker/src/pi-ai-catalog.generated.ts` lists $0.10/$0.50 per million input/output tokens
 for short context. At those assumed rates, three maximum turns cost about $0.002 in model tokens.
@@ -77,9 +83,22 @@ output bounds, cancellation and a hard cost ceiling before enabling traffic. Tes
 for boundary cases. Before production also address interrupted busy slots, retention of replay tombstones,
 lost handoff recovery, IPv6 rotation, shared NAT and link scanners. Require a trusted edge with no direct bypass.
 
+### Delivery and expiry
+
+Proposed fixture timings are **60 minutes to open** from issue (`ticketTtlSeconds=3600`) and **30 minutes
+to use and claim** from first activation (`ttlSeconds=1800`). A link first opened at minute 54 works until
+minute 84. Even a last-second activation ends by minute 90. An unopened ticket is unusable at minute 60.
+Both durations must be positive and together must fit within 24 hours. The existing alarm clears access,
+ticket and browser digests, retry records and history. A late alarm cannot authorize expired requests.
+The fixture clock test advances through these boundaries without real waiting. Actual private delivery
+timing and upstream acceptance validity still need confirmation. Honor any shorter vendor deadline before
+enabling issuance. Measure delivery lag before choosing live values.
+
 ## Attribution and vendor questions
 
-SQLite milestones are unique by preview and event. The first successful response records `preview_succeeded`.
+SQLite milestones are unique by preview and event. Cleanup records `expired_before_activation` at the unused
+ticket deadline with the original verified variant and preview ID, without the ticket or its digest. Report
+that cohort separately from failed runs and unclaimed activated previews. No conversion is sent. The first successful response records `preview_succeeded`.
 Successful workspace creation records `claim_completed`. A tested consumer joins trusted successful run
 records to the exact tenant and new agent for `first_run_after_claim`. Only a fixture invokes this consumer.
 Wire it to durable terminal success records with replay before reporting live conversions. All three use the

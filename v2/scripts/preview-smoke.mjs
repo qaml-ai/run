@@ -25,6 +25,7 @@ for (const elevated of [false, true]) test(`Keep this agent through synthetic Go
         concurrent: 1,
         inputMicrosPerToken: 1,
         outputMicrosPerToken: 1,
+        ticketTtlSeconds: 3600,
         ttlSeconds: 300,
       }),
     },

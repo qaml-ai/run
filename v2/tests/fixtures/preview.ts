@@ -1,6 +1,18 @@
 import { PreviewDO } from "../../worker/src/preview-do.ts";
 
 export class FixturePreviewDO extends PreviewDO {
+  private offsetMs = 0;
+
+  protected override now() {
+    return Date.now() + this.offsetMs;
+  }
+
+  async advance(seconds: number) {
+    if (!Number.isSafeInteger(seconds) || seconds < 0) throw new Error("Invalid fixture time");
+    this.offsetMs += seconds * 1000;
+    await this.alarm();
+  }
+
   protected override async respond(input: string, max: number, signal: AbortSignal) {
     const history = JSON.parse(input);
     const first = history[1].content[0].text;

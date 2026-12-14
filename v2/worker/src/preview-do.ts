@@ -10,6 +10,7 @@ type Limits = {
   runs: number;
   inputTokens: number;
   outputTokens: number;
+  ticketTtlSeconds: number;
   ttlSeconds: number;
   previewMicros: number;
   dailyMicros: number;
@@ -25,6 +26,7 @@ export function limits(raw?: string): Limits | undefined {
     runs: 100,
     inputTokens: 65536,
     outputTokens: 4096,
+    ticketTtlSeconds: 86400,
     ttlSeconds: 86400,
     previewMicros: 100_000_000,
     dailyMicros: 1_000_000_000,
@@ -35,6 +37,7 @@ export function limits(raw?: string): Limits | undefined {
   try {
     const parsed = JSON.parse(raw ?? "") as Limits;
     if (
+      parsed.ticketTtlSeconds + parsed.ttlSeconds <= 86400 &&
       (Object.keys(ceiling) as (keyof Limits)[]).every(
         (k) => Number.isSafeInteger(parsed[k]) && parsed[k] > 0 && parsed[k] <= ceiling[k],
       )
@@ -73,7 +76,7 @@ export class PreviewDO extends DurableObject<Env> {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS previews(
         id TEXT PRIMARY KEY, acceptance TEXT UNIQUE, variant TEXT, access TEXT UNIQUE, launch TEXT UNIQUE, claim TEXT UNIQUE,
-        expires INTEGER, history TEXT DEFAULT '[]', runs INTEGER DEFAULT 0, spent INTEGER DEFAULT 0,
+        expires INTEGER, hard_expires INTEGER NOT NULL, history TEXT DEFAULT '[]', runs INTEGER DEFAULT 0, spent INTEGER DEFAULT 0,
         busy INTEGER DEFAULT 0, tenant TEXT, agent TEXT
       );
       CREATE TABLE IF NOT EXISTS attempts(id TEXT, request TEXT, digest TEXT, event TEXT, status INTEGER, PRIMARY KEY(id,request));
@@ -83,14 +86,26 @@ export class PreviewDO extends DurableObject<Env> {
     `);
   }
 
+  protected now() {
+    return Date.now();
+  }
+
   private sweep() {
+    const now = this.now();
+    // A launch still present at expiry never activated. Count it once before erasing its digest.
+    this.sql.exec(
+      `INSERT OR IGNORE INTO milestones
+      SELECT id,'expired_before_activation',variant,expires FROM previews
+      WHERE expires<=? AND launch IS NOT NULL`,
+      now,
+    );
     // Retain a replay tombstone and attribution, never a reusable credential or transcript.
     this.sql.exec(
       "UPDATE previews SET busy=0, access=NULL, launch=NULL, claim=NULL, history='[]' WHERE expires<=? AND access IS NOT NULL",
-      Date.now(),
+      now,
     );
     this.sql.exec("DELETE FROM attempts WHERE id IN (SELECT id FROM previews WHERE access IS NULL)");
-    this.sql.exec("DELETE FROM admissions WHERE expires<=?", Date.now());
+    this.sql.exec("DELETE FROM admissions WHERE expires<=?", now);
     return this.sql
       .exec<{ next: number | null }>(
         "SELECT min(expires) AS next FROM (SELECT expires FROM previews WHERE access IS NOT NULL UNION ALL SELECT expires FROM admissions)",
@@ -117,19 +132,21 @@ export class PreviewDO extends DurableObject<Env> {
       sha256Hex(ticket),
     ]);
     return this.ctx.blockConcurrencyWhile(async () => {
-      const expires = Date.now() + cap.ttlSeconds * 1000;
+      const expires = this.now() + cap.ticketTtlSeconds * 1000;
+      const hardExpires = expires + cap.ttlSeconds * 1000;
       // Arm before creating any secret-bearing row, including when the previous alarm is overdue.
       await this.ctx.storage.setAlarm(Math.min(this.sweep() ?? expires, expires));
       const inserted = this.sql.exec(
-        "INSERT OR IGNORE INTO previews(id,acceptance,variant,access,launch,expires) VALUES (?,?,?,?,?,?)",
+        "INSERT OR IGNORE INTO previews(id,acceptance,variant,access,launch,expires,hard_expires) VALUES (?,?,?,?,?,?,?)",
         id,
         acceptance,
         source.variant,
         access,
         launch,
         expires,
+        hardExpires,
       ).rowsWritten;
-      return inserted ? { id, apiKey, expires, launchUrl: "/console/preview#" + ticket } : null;
+      return inserted ? { id, apiKey, ticketExpires: expires, hardExpires, launchUrl: "/console/preview#" + ticket } : null;
     });
   }
 
@@ -137,9 +154,18 @@ export class PreviewDO extends DurableObject<Env> {
     const cap = limits(this.env.PREVIEW_LIMITS);
     if (!cap) return null;
     return this.ctx.blockConcurrencyWhile(async () => {
-      const now = Date.now();
+      const now = this.now();
       const until = now + 600_000;
-      await this.ctx.storage.setAlarm(Math.min(this.sweep() ?? until, until));
+      // The interval between ticket and absolute deadlines pins the original active duration.
+      // Arm for the actual deadline even if configuration changed between issuance and exchange.
+      const next = this.sweep();
+      const ticket = this.sql.exec<{ expires: number; hard_expires: number }>(
+        "SELECT expires,hard_expires FROM previews WHERE launch=? AND expires>?", launch, now,
+      ).toArray()[0];
+      if (!ticket) return null;
+      const duration = Math.min(cap.ttlSeconds * 1000, ticket.hard_expires - ticket.expires);
+      const activeUntil = Math.min(now + duration, ticket.hard_expires);
+      await this.ctx.storage.setAlarm(Math.min(next ?? until, until, activeUntil));
       return this.ctx.storage.transactionSync(() => {
         const count = this.sql
           .exec<{ n: number }>("SELECT count(*) n FROM admissions WHERE bucket=? AND expires>?", bucket, now)
@@ -147,20 +173,21 @@ export class PreviewDO extends DurableObject<Env> {
         if (count >= cap.perIp) return "limited" as const;
         const opened = this.sql
           .exec<{ id: string; expires: number }>(
-            "UPDATE previews SET launch=NULL, claim=? WHERE launch=? AND expires>? RETURNING id,expires",
+            "UPDATE previews SET launch=NULL, claim=?, expires=? WHERE launch=? AND expires>? RETURNING id,expires",
             claim,
+            activeUntil,
             launch,
-            now,
+            this.now(),
           )
           .toArray()[0];
         if (opened) this.sql.exec("INSERT INTO admissions VALUES (?,?)", bucket, until);
-        return opened;
+        return opened && { ...opened, maxAge: Math.ceil((opened.expires - now) / 1000) };
       });
     });
   }
 
   private milestone(id: string, event: "preview_succeeded" | "claim_completed") {
-    this.sql.exec("INSERT OR IGNORE INTO milestones SELECT id,?,variant,? FROM previews WHERE id=?", event, Date.now(), id);
+    this.sql.exec("INSERT OR IGNORE INTO milestones SELECT id,?,variant,? FROM previews WHERE id=?", event, this.now(), id);
   }
 
   async events(id: string, access: string, prompt?: string, key?: string) {
@@ -174,7 +201,7 @@ export class PreviewDO extends DurableObject<Env> {
         id,
         access,
         access,
-        Date.now(),
+        this.now(),
       )
       .toArray()[0];
     if (!row) return { status: 401 };
@@ -198,7 +225,7 @@ export class PreviewDO extends DurableObject<Env> {
     if (size > cap.inputTokens) return { status: 413 };
     const cost = size * cap.inputMicrosPerToken + cap.outputTokens * cap.outputMicrosPerToken;
     const admitted = this.ctx.storage.transactionSync(() => {
-      const day = Math.floor(Date.now() / 86400000);
+      const day = Math.floor(this.now() / 86400000);
       if (row.busy || row.runs >= cap.runs || row.spent + cost > cap.previewMicros) return false;
       if (this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM previews WHERE busy=1").one().n >= cap.concurrent)
         return false;
@@ -213,7 +240,7 @@ export class PreviewDO extends DurableObject<Env> {
     try {
       const text = await withTimeout(
         (signal) => this.respond(input, cap.outputTokens, signal),
-        Math.min(cap.runtimeMs, Math.max(1, row.expires - Date.now())),
+        Math.min(cap.runtimeMs, Math.max(1, row.expires - this.now())),
         "preview",
       );
       if (!text.trim() || bytes(text) > cap.outputTokens) return { status: 502 };
@@ -224,7 +251,7 @@ export class PreviewDO extends DurableObject<Env> {
           "UPDATE previews SET history=? WHERE id=? AND expires>? AND access IS NOT NULL",
           JSON.stringify([...history, user, reply, idle]),
           id,
-          Date.now(),
+          this.now(),
         ).rowsWritten;
         if (!saved) return { status: 410 };
         this.sql.exec("UPDATE attempts SET status=200 WHERE id=? AND request=?", id, request);
@@ -252,7 +279,7 @@ export class PreviewDO extends DurableObject<Env> {
         tenant,
         id,
         claim,
-        Date.now(),
+        this.now(),
       )
       .toArray()[0]?.id;
     if (taken) this.sql.exec("DELETE FROM attempts WHERE id=?", taken);
@@ -264,7 +291,7 @@ export class PreviewDO extends DurableObject<Env> {
     this.sql.exec(
       `INSERT OR IGNORE INTO milestones
       SELECT id,'first_run_after_claim',variant,? FROM previews WHERE tenant=? AND agent=?`,
-      Date.now(),
+      this.now(),
       tenant,
       agent,
     );

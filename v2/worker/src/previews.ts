@@ -75,11 +75,13 @@ async function read(request: Request) {
 export function handlePreviewRequest(request: Request, env: Env, ctx: ExecutionContext, create: typeof upsertKeyedAgent) {
   if (env.PREVIEW_ENABLED !== "fixture") return;
   const path = new URL(request.url).pathname;
-  const scoped = request.headers.get("x-api-key")?.startsWith("preview_") ||
+  const scoped =
+    request.headers.get("x-api-key")?.startsWith("preview_") ||
     request.headers.get("authorization")?.startsWith("Bearer preview_");
   if (!path.startsWith("/v2/previews/") && !(scoped && path.startsWith("/anthropic/"))) return;
-  return previewRequest(request, env, ctx, create).catch(err =>
-    errorResponse(err instanceof ApiError ? err.status : 503, "preview_unavailable", "Preview unavailable"));
+  return previewRequest(request, env, ctx, create).catch((err) =>
+    errorResponse(err instanceof ApiError ? err.status : 503, "preview_unavailable", "Preview unavailable"),
+  );
 }
 
 export async function previewRequest(
@@ -158,15 +160,8 @@ export async function previewRequest(
       if (!opened) return result(410);
       return result(
         200,
-        opened,
-        cookie +
-          "=" +
-          opened.id +
-          "." +
-          code +
-          attributes +
-          "; Max-Age=" +
-          Math.max(0, Math.ceil((opened.expires - Date.now()) / 1000)),
+        { id: opened.id, expires: opened.expires },
+        cookie + "=" + opened.id + "." + code + attributes + "; Max-Age=" + opened.maxAge,
       );
     }
     const match = request.headers.get("cookie")?.match(/(?:^|; *)__Host-preview=(sesn_[a-f0-9]+)\.(browser_[a-f0-9]+)/);

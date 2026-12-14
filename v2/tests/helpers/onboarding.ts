@@ -391,8 +391,9 @@ export default {
     if (url.pathname === "/_onboarding/preview" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
       const fixture = env.PREVIEW_DO.getByName("freebuff:" + env.PREVIEW_CAMPAIGN);
       if (request.method === "POST") {
-        const {tenant, agent} = await request.json();
-        await fixture.successfulWorkspaceRun(tenant, agent);
+        const {tenant, agent, advanceSeconds} = await request.json();
+        if (advanceSeconds !== undefined) await fixture.advance(advanceSeconds);
+        else await fixture.successfulWorkspaceRun(tenant, agent);
       }
       return Response.json(await fixture.audit());
     }

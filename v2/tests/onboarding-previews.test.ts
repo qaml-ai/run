@@ -11,6 +11,7 @@ const caps = {
   runs: 2,
   inputTokens: 2048,
   outputTokens: 200,
+  ticketTtlSeconds: 3600,
   ttlSeconds: 120,
   previewMicros: 5000,
   dailyMicros: 10000,
@@ -39,7 +40,7 @@ function issue(stack: Stack, proof: string, key = secret) {
     body: JSON.stringify({ proof, variant: "tampered", bfcid: "untrusted" }),
   });
 }
-type Issued = { id: string; apiKey: string; launchUrl: string };
+type Issued = { ticketExpires: number; hardExpires: number; id: string; apiKey: string; launchUrl: string };
 const path = (p: Issued) => "/anthropic/v1/sessions/" + p.id + "/events";
 const message = (text: string) => ({ events: [{ type: "user.message", content: [{ type: "text", text }] }] });
 function send(stack: Stack, p: Issued, body: unknown = message("hi")) {
@@ -282,4 +283,58 @@ test("preview: missing Turnstile configuration fails closed on step-up", async (
   assert.equal((await visitor.call("/v2/previews/browser", { ticket: p.launchUrl.split("#")[1] })).status, 503);
   assert.equal(stack.turnstile.calls, 0);
   assert.equal((await audit(stack)).usage.active, 0);
+});
+
+test("preview: a 54-minute delivery delay leaves a fresh, nonrenewable 30-minute active window", async (t) => {
+  const stack = await startOnboardingStack(t, {
+    vars: { ...vars, PREVIEW_LIMITS: JSON.stringify({ ...caps, ticketTtlSeconds: 3600, ttlSeconds: 1800 }) },
+  });
+  const advance = async (minutes: number) => {
+    const res = await stack.admin("/_onboarding/preview", { method: "POST", body: { advanceSeconds: minutes * 60 } });
+    assert.equal(res.status, 200);
+  };
+  const visitor = teamBrowser(stack);
+  const open = (p: Issued) => visitor.call("/v2/previews/browser", { ticket: p.launchUrl.split("#")[1] });
+  const p = await (await issue(stack, "one")).json<Issued>();
+  const unused = await (await issue(stack, "two")).json<Issued>();
+  assert.equal(p.hardExpires - p.ticketExpires, 1800_000);
+  await advance(54);
+  assert.equal((await issue(stack, "duplicate")).status, 409);
+  assert.equal((await send(stack, p)).status, 401);
+  const opened = await open(p);
+  assert.equal(opened.status, 200);
+  assert.ok(opened.headers.get("set-cookie")?.includes("Max-Age=1800"));
+  const { expires } = await opened.json<{ expires: number }>();
+  assert.ok(expires > p.ticketExpires && expires < p.hardExpires);
+  assert.equal((await send(stack, p)).status, 200);
+  const spent = (await audit(stack)).usage.spent;
+  await advance(7);
+  assert.equal((await open(unused)).status, 410);
+  assert.equal((await issue(stack, "two")).status, 409);
+  assert.equal((await open(p)).status, 410);
+  assert.equal((await issue(stack, "one")).status, 409);
+  assert.equal((await send(stack, p)).status, 200);
+  assert.equal((await audit(stack)).usage.spent, spent);
+  await advance(22);
+  assert.equal((await send(stack, p, message("second"))).status, 200);
+  assert.equal((await send(stack, p, message("third"))).status, 429);
+  await advance(2);
+  assert.equal((await send(stack, p)).status, 401);
+  assert.equal((await visitor.call("/v2/previews/browser", { id: p.id })).status, 401);
+  stack.idp.signInAs({ provider: "google", id: "expired", email: "expired@example.org" });
+  await browse(stack, visitor.jar, "/console/auth/google");
+  const { tenantId } = await (await visitor.call("/console/v2/me")).json<{ tenantId: string }>();
+  assert.equal((await visitor.call("/console/v2/previews/claim", { id: p.id, tenantId })).status, 410);
+  await advance(10);
+  const final = await audit(stack);
+  assert.ok(final.clean);
+  assert.deepEqual(
+    final.events.map((e) => [e.event, e.variant]),
+    [
+      ["preview_succeeded", "A"],
+      ["expired_before_activation", "B"],
+    ],
+  );
+  assert.equal((await issue(stack, "duplicate")).status, 409);
+  assert.equal(stack.freebuffPosts.length, 0);
 });
