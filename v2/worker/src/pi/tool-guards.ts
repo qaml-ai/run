@@ -256,23 +256,22 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
         return JSON.parse(JSON.stringify(out));
       },
     },
-    {
-      name: "fs.readdir",
+    ...["fs.readdir", "fs.list"].map((name): CodemodeGlobal => ({
+      name,
       spread: true,
       async execute(rawArgs) {
         const cfg = assertFilesEnabled("list_files");
         const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
         const dirPath = String(tuple[0] ?? "");
         const dir = resolveCamelEnvPath(dirPath);
+        const cfs = new CamelFsClient(opts.env, cfg.tenantId);
         if (isTempScratchPath(dir)) {
-          return [...entries].filter(([path]) => path.slice(0, path.lastIndexOf("/")) === dir)
-            .map(([path, entry]) => ({ path, type: entry.kind === "directory" ? "dir" : "file", size: entry.bytes.length }));
+          return (await scratch.ls(cfs, dir, false)).entries;
         }
         const { lineage, branch } = await opts.ensureAgentRepository();
-        const cfs = new CamelFsClient(opts.env, cfg.tenantId);
         const out = await cfs.ls(lineage, { at: branch, path: dirPath, recursive: false });
         return JSON.parse(JSON.stringify(out.entries));
       },
-    },
+    })),
   ];
 }

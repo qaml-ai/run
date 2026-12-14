@@ -1020,6 +1020,34 @@ async function rateFixture(t: Parameters<typeof startQueueWorker>[0], keys: stri
   return { api, apiKey, control, exhaust, empty, submit, fetcher, origin, worker, tenantId, fixture, agentFixture };
 }
 
+test("admission queue: an immediate start reports running before settlement", async t => {
+  const { api, apiKey, submit } = await rateFixture(t, ["immediate", "keyed"]);
+  // No key lets the Worker preacquire a slot. A key routes admission through AgentDO.
+  const started = await submit("immediate");
+  assert.equal(started.status, 200);
+  assert.equal(started.json.status, "running");
+  assert.equal(started.json.queuedAt, undefined);
+  assert.equal(started.json.queuePosition, undefined);
+  const run = await pollUntilTerminal(api, apiKey, `/v2/agents/immediate/runs/${started.json.id}`);
+  assert.equal(run.status, "completed");
+
+  const keyed = await api(apiKey, "/v2/agents/keyed/runs", {
+    body: { prompt: "keyed", idempotencyKey: "keyed", wait: false },
+  });
+  assert.equal(keyed.status, 200);
+  assert.equal(keyed.json.status, "running");
+  assert.equal(keyed.json.queuePosition, undefined);
+  assert.equal((await pollUntilTerminal(api, apiKey, `/v2/agents/keyed/runs/${keyed.json.id}`)).status, "completed");
+
+  const created = await api(apiKey, "/v2/agents/immediate-put", {
+    method: "PUT", body: { model: "mock/default", prompt: "first turn", wait: false },
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.json.run.status, "running");
+  assert.equal(created.json.run.queuePosition, undefined);
+  assert.equal((await pollUntilTerminal(api, apiKey, `/v2/agents/immediate-put/runs/${created.json.run.id}`)).status, "completed");
+});
+
 test("admission queue: real token refills start default agent runs once each in FIFO order", { timeout: 60_000 }, async t => {
   const keys = ["rate-first", "rate-second", "rate-third"];
   const { api, apiKey, control, exhaust, submit, empty } = await rateFixture(t, [...keys, "rate-reject"]);
@@ -1279,6 +1307,13 @@ test("admission queue: Hosted MCP reports queue position and follows rate-limite
     protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "queue-test", version: "1" },
   });
   assert.equal(init.result.protocolVersion, "2025-06-18");
+  const immediate = await mcp.call("send_message", { agent, message: "mcp-immediate", wait: false });
+  assert.equal(immediate.isError, false, immediate.text);
+  assert.equal(immediate.json.status, "running");
+  assert.equal(immediate.json.queuePosition, undefined);
+  const done = await mcp.call("get_run", { agent, runId: immediate.json.runId, waitSeconds: 5 });
+  assert.equal(done.json.status, "completed");
+
   await exhaust(120, 750);
   const sent = await mcp.call("send_message", { agent, message: "mcp-queued", wait: false });
   assert.equal(sent.isError, false, sent.text);
@@ -1325,6 +1360,8 @@ test("admission queue: completed and queued replays bypass admission, invalid st
   const postReplay = await api(apiKey, path, { body: post });
   assert.equal(postReplay.status, 202);
   assert.equal(postReplay.json.id, queued.json.id);
+  assert.equal(postReplay.json.status, "queued");
+  assert.equal(postReplay.json.queuePosition, 1);
 
   await control("queueLimits", { maxDepth: 2 });
   const put = () => api(apiKey, "/v2/agents/idem-put-agent", {

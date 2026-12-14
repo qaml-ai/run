@@ -1144,8 +1144,11 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   a slot held by its parent.
 
   **Migration.** Agent calls that previously sent `"admission": "queue"` without `"wait"` now wait for settlement
-  by default. Pass `"wait": false` to get an immediate `202` with the queued run record.
+  by default. Pass `"wait": false` to get the run record immediately.
 
+  - With `wait: false`, the agent runs POST returns **`200`** with `status: "running"` when the agent starts
+    the turn immediately. A turn waiting behind another turn or in a batch window returns **`200`** with
+    `status: "queued"` and no tenant queue position.
   - With `wait: false`, an agent run waiting for admission returns **`202`**. The run record (under `run` for PUT)
     has `status: "queued"`, `queuedAt` (epoch ms) and `queuePosition` (1-based FIFO position).
   - With `wait: true` (the default on the agent runs POST), the request waits for admission and settlement.

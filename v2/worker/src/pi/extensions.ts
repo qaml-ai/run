@@ -111,7 +111,8 @@ import type {
   McpServerSpec,
   RpcStub,
 } from "../types.ts";
-import { createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
+import { compileGlob } from "../camelfs/objects.ts";
+import { tmpScratch, type TmpScratchEntry, createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { createProviderRequestHook, responseCost, wasReasoningRetried, type RetriedUsage, type PendingCost } from "./models.ts";
@@ -396,6 +397,9 @@ export function createCamelRunCodingExtension(
 // ---- 2. CamelFS Repo Extension (`list_files`, `grep_files`, `delete_file`, checkpoints, `view_image`, `render_image`) ----
 
 export interface CamelRunRepoExtensionOptions {
+  tmpEntries?: Map<string, TmpScratchEntry>;
+  hasLiveVmSession?: () => boolean;
+  ensureLineage?: () => Promise<{ lineage: string; branch: string }>;
   env: Env;
   tenantId: string;
   agentId: string;
@@ -454,7 +458,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
 
   const listFilesTool = defineTool({
     name: "list_files",
-    description: "List files and directories in the repository.",
+    description: "List files and directories in the repository or current /tmp scratch shared with bash.",
     parameters: obj(
       {
         path: opt(str({ description: "Subdirectory path prefix" })),
@@ -465,6 +469,12 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
       { open: true },
     ),
     async execute(args) {
+      const dir = resolveCamelEnvPath(args.path || "");
+      if (isTempScratchPath(dir)) {
+        const scratch = tmpScratch(options.tmpEntries ?? new Map(), options.ensureLineage ?? options.ensureRepo, options.hasLiveVmSession);
+        const glob = args.glob?.trim();
+        return formatToolOutput(await scratch.ls(getCfs(), dir, args.recursive ?? true, glob ? compileGlob(glob) : undefined));
+      }
       const { lineage, branch } = await options.ensureRepo();
       const out = await getCfs().ls(lineage, {
         at: args.at || branch,
