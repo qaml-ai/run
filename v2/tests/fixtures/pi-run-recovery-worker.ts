@@ -69,6 +69,10 @@ export class AgentDO extends RuntimeAgentDO {
     sql.exec("UPDATE pi_entry_meta SET run_id = NULL WHERE entry_id = ? AND run_id = ?", Number(entry), runId);
   }
 
+  dropToolMark(runId: string): void {
+    this.ctx.storage.sql.exec("UPDATE runs SET usage_json = json_remove(usage_json, '$.firstToolMs') WHERE id = ?", runId);
+  }
+
   seedOrphanRun(runId: string): void {
     this.ctx.storage.sql.exec(
       "INSERT INTO runs (id, status, prompt, started_at) VALUES (?, 'running', 'Orphaned run', ?)",
@@ -89,6 +93,15 @@ export class AgentDO extends RuntimeAgentDO {
       ).one(),
       run: runId === null ? null : sql.exec<{ status: string; baseline_entry_id: number | null }>(
         "SELECT status, baseline_entry_id FROM runs WHERE id = ?", runId,
+      ).one(),
+      // Read durable usage, bypassing getRun's in-memory overlay. Each fixture runs one new turn.
+      speed: runId === null ? null : sql.exec(
+        `SELECT json_extract(usage_json, '$.firstTokenMs') AS firstTokenMs,
+                json_extract(usage_json, '$.firstToolMs') AS firstToolMs,
+                (SELECT min(json_extract(record, '$.startedAt')) FROM pi_tasks
+                 WHERE conversation_id = 1 AND json_extract(record, '$.kind') = 'pi.tool'
+                   AND json_extract(record, '$.input.kind') = 'model') - started_at AS taskMs
+         FROM runs WHERE id = ?`, runId,
       ).one(),
     };
   }
@@ -114,6 +127,9 @@ export default {
         break;
       case "legacy":
         await stub.makeBoundaryUnprovable(runId!);
+        break;
+      case "drop-tool-mark":
+        await stub.dropToolMark(runId!);
         break;
       case "orphan":
         await stub.seedOrphanRun(runId!);

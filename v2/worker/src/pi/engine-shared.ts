@@ -177,8 +177,6 @@ export interface ActiveRunTracker {
   outputSchemaRetries: number | null;
   spendLimitUsd: number | null;
   usage: RunUsage;
-  /** A speed mark (`markRunSpeed`) is in `usage` but not yet in the run row; the next progress write saves it. */
-  speedUnsaved?: boolean;
   /** Settled/reported USD spend from delegated child runs; counted against spendLimitUsd without double-billing TenantDO. */
   delegatedCostUsd: number;
   generationSpend?: import("./models.ts").GenerationSpend;
