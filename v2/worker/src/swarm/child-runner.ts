@@ -4,7 +4,7 @@
  * Key invariants:
  * - Ephemeral workers get deterministic keys (`wfw_<hash>` or `swm_<swarmId>_i<idx>`) and deterministic run
  *   idempotency keys so retries / restarts reattach to an in-flight run instead of starting a second one.
- * - Workers sharing a repository get their own branch (`refs/heads/sw-<id>`) by default (or a forked repo when
+ * - Workers sharing a repository get their own branch (`refs/heads/sub/<slug>`) by default (or a forked repo when
  *   `fork`/`forkRepo` is true), preventing `409 ref_leased` collisions between parallel siblings. Pure-LLM
  *   workers with no repository provision zero VMs and zero lineages.
  * - Children queue by default on both concurrency and rate limits. Pass admission: "queue" explicitly
@@ -47,7 +47,6 @@ import {
   normalizeSwarmTarget,
   SWARM_RUNAWAY_SPEND_FACTOR,
   type NormalizedSwarmTarget,
-  type SwarmBranchMode,
   type SwarmChildResult,
   type SwarmRunOptions,
   type SwarmTarget,
@@ -343,6 +342,12 @@ async function resolveOrCreateWorkerAgent(
 }> {
   const { env, tenantId, options, parentContext } = params;
   const tenantStub = getTenantStub(env, tenantId);
+  const parentCfg = parentContext?.parentConfig;
+  const resolveLineage = async (repoId: string | null | undefined) => {
+    if (!repoId) return null;
+    if (parentCfg?.repoId === repoId && parentCfg.lineage) return parentCfg.lineage;
+    return (await tenantStub.getRepo(repoId)).lineage;
+  };
   const concreteModelFor = async (rawModel: string | undefined | null): Promise<string> =>
     requestsDefaultModel(rawModel)
       ? concreteModelId(params.cachedDefaultModel ?? (await tenantStub.getMe()).defaultModel, env)
@@ -364,7 +369,7 @@ async function resolveOrCreateWorkerAgent(
       agentKey: entry.key,
       ephemeral: false,
       repoId: entry.repoId ?? null,
-      lineage: null,
+      lineage: await resolveLineage(entry.repoId),
       branch: entry.branch ?? "refs/heads/main",
       forkCommit: null,
       forkTree: null,
@@ -401,7 +406,7 @@ async function resolveOrCreateWorkerAgent(
       agentKey: existing.key,
       ephemeral: true,
       repoId: existing.repoId ?? null,
-      lineage: null,
+      lineage: await resolveLineage(existing.repoId),
       branch: existing.branch ?? "refs/heads/main",
       forkCommit: null,
       forkTree: null,
@@ -429,7 +434,6 @@ async function resolveOrCreateWorkerAgent(
 
   const overrides: Partial<SwarmWorkerConfig> =
     normalized.kind === "definition" ? normalized.overrides : normalized.config;
-  const parentCfg = parentContext?.parentConfig;
 
   // Validate overrides and definition policies through the exact same SSRF/policy/instanceType guards as PUT /v2/agents/:key.
   validateSwarmWorkerConfig(env, overrides);
@@ -548,22 +552,17 @@ async function resolveOrCreateWorkerAgent(
   const agentId = randomId("agt", 8);
   const swarmFork = params.swarmFork;
   const wantsFork = Boolean(options?.fork || options?.forkRepo || swarmFork);
-  const requestedBranch: SwarmBranchMode | undefined = options?.branch ?? overrides.branch ?? defCfg?.branch;
-
-  // Resolve workspace repository & branch isolation.
-  // If a shared repo is configured (via top-level `swarmFork`, target/definition, or inherited from parent when fork/branch:"new" requested),
-  // default to shallow per-attempt fork (`fork: true` / `repo`) or dedicated branch `refs/heads/sw-<short>`.
-  // Pure-LLM workers with no repo stay repoId:null (0 lineages, 0 VMs).
-  let sourceRepoId: string | null =
-    swarmFork?.baseRepoId
-      ? swarmFork.baseRepoId
-      : overrides.repoId !== undefined
-        ? overrides.repoId
-        : defCfg?.repoId !== undefined
-          ? defCfg.repoId
-          : (wantsFork || options?.branch === "new") && parentCfg?.repoId
-            ? parentCfg.repoId
-            : null;
+  const requestedBranch = (options?.branch ?? overrides.branch ?? defCfg?.branch)?.trim();
+  // Explicit null clears a definition's repository or opts out of parent inheritance.
+  const explicitTargetRepoId = overrides.repoId !== undefined ? overrides.repoId : defCfg?.repoId;
+  if (requestedBranch === "none") {
+    if (wantsFork) throw apiError("invalid_request", 'Cannot combine `branch: "none"` with `fork` / `forkRepo`');
+    if (explicitTargetRepoId) {
+      throw apiError("invalid_request", "Cannot combine `branch: \"none\"` with an explicit `repoId` (pass `repoId: null` to clear a definition's repository)");
+    }
+  }
+  const sourceRepoId = requestedBranch === "none" ? null
+    : swarmFork?.baseRepoId || (explicitTargetRepoId !== undefined ? explicitTargetRepoId : parentCfg?.repoId ?? null);
   let sourceLineage: string | null = swarmFork?.baseLineage ?? null;
   let sourceBranch = swarmFork?.baseRef || "refs/heads/main";
   const sourceAtCommit = swarmFork?.baseCommit || undefined;
@@ -575,7 +574,7 @@ async function resolveOrCreateWorkerAgent(
     } else {
       const repoRec = await tenantStub.getRepo(sourceRepoId);
       sourceLineage = repoRec.lineage;
-      sourceBranch = repoRec.defaultRef || "refs/heads/main";
+      sourceBranch = (parentCfg?.repoId === sourceRepoId && parentCfg.branch) || repoRec.defaultRef || "refs/heads/main";
     }
   }
 

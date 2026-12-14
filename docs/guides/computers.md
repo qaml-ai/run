@@ -51,6 +51,10 @@ which is the agent's camelFS repository. This page says what that workspace is; 
 
 ## Sub-agents and forks
 
-A delegated child works on its parent's repository and branch, or on a fork with `forkRepo: true`
+Native delegation and new workflow and swarm workers inherit the parent's camelFS repository by default.
+Each starts on its own `refs/heads/sub/<slug>` at the parent's current committed head. Use `branch: "shared"`
+to write directly to the parent branch. Claude Managed Agents and OpenAI facade sessions keep this default
+for delegated children so writes land on the session branch. Use `branch: "none"` to skip inheritance or
+`forkRepo: true` (also `fork: true` for workflow and swarm workers) for an isolated fork
 ([multi-agent](multi-agent.md)). `POST /v2/agents/:idOrKey/fork` makes a new agent with a fork of the repository.
 `POST /v2/repos/:repoId/fork` forks a repository on its own (pass `{ shallow: true }` to start from a single root commit at that tree with no history).

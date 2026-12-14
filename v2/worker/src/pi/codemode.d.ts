@@ -1,3 +1,5 @@
+import type { Static } from "@earendil-works/pi-schema";
+
 /** Available by default in codemode. An agent's builtinTools allowlist must include each full helper name. */
 export declare namespace camelrun {
   type ScriptInput<T> = Omit<T, "keyScope" | "actor" | "subject">;
@@ -106,4 +108,50 @@ export declare namespace tools {
   function write(args: { path: string; content: fs.Content }): Promise<string>;
   /** For a workspace image, returns a data URL suitable for image(). */
   function read(path: string): Promise<string>;
+}
+
+export declare namespace tools {
+  /** Delegation tools return JSON text. Parse it with JSON.parse to read the indicated result. */
+  type JsonText<T> = string & { readonly __parsedType?: T };
+  interface SpawnAgentResult {
+    id: string;
+    childAgentId: string;
+    childKey: string;
+    runId: string;
+    status: import("../types.ts").RunStatus;
+    branch: string;
+    repoId?: string;
+    branchNote?: string;
+  }
+  interface DelegateResult extends SpawnAgentResult {
+    text: string;
+    output: unknown;
+    filesChanged: string[];
+    collected?: string[];
+    error?: import("../types.ts").RunErrorShape;
+  }
+  type WaitAgentResult = import("../types.ts").RunRecord & { collected?: string[] };
+  function delegate(args: Static<typeof import("./extensions.ts").DELEGATE_PARAMETERS>): Promise<JsonText<DelegateResult>>;
+  function spawn_agent(args: Static<typeof import("./extensions.ts").SPAWN_AGENT_PARAMETERS>): Promise<JsonText<SpawnAgentResult>>;
+  function wait_agent(args: Static<typeof import("./extensions.ts").WAIT_AGENT_PARAMETERS>): Promise<JsonText<WaitAgentResult>>;
+
+  type CompactSwarmItem = import("../swarm/extension.ts").CompactSwarmItem;
+  interface SwarmBatchResult {
+    swarmId: string;
+    status: import("../swarm/types.ts").SwarmStatus;
+    counts: import("../swarm/types.ts").SwarmProgress;
+    costUsd: number;
+    budgetExceeded: boolean;
+    results: CompactSwarmItem[];
+    compacted?: boolean;
+    omittedResults?: number;
+    note?: string;
+  }
+  function map_agents(args: Static<typeof import("../swarm/extension.ts").MAP_AGENTS_PARAMETERS>): Promise<SwarmBatchResult>;
+  function run_agents(args: Static<typeof import("../swarm/extension.ts").RUN_AGENTS_PARAMETERS>): Promise<SwarmBatchResult>;
+  type SwarmResultArgs = Static<typeof import("../swarm/extension.ts").GET_SWARM_RESULT_PARAMETERS>;
+  function get_swarm_result(args: SwarmResultArgs & { index: number }): Promise<import("../swarm/types.ts").SwarmItemRecord>;
+  function get_swarm_result(args: SwarmResultArgs & { index?: undefined }): Promise<import("../swarm/types.ts").SwarmDetail>;
+  function get_swarm_result(args: SwarmResultArgs): Promise<import("../swarm/types.ts").SwarmItemRecord | import("../swarm/types.ts").SwarmDetail>;
+  function run_workflow(args: Static<typeof import("./engine-extensions.ts").RUN_WORKFLOW_PARAMETERS>): Promise<import("../workflows.ts").WorkflowRecord>;
 }

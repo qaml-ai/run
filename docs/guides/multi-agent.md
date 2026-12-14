@@ -8,12 +8,13 @@ account, made (or found) by the parent, with its own history and runs. The proto
 
 | Tool | What it does |
 | --- | --- |
-| `delegate` | Starts a child run and waits for it; returns `{ id, childAgentId, childKey, runId, status, branch, repoId?, text, output, filesChanged }`. |
+| `delegate` | Starts a child run and waits for it; returns `{ id, childAgentId, childKey, runId, status, branch, repoId?, text, output, filesChanged, collected? }`. |
 | `spawn_agent` | Starts a child run and returns its handle `{ id, childAgentId, childKey, runId, status, branch, repoId? }` at once. |
-| `wait_agent` | `{ childId, runId? }`: waits for a child's run (its latest one by default). |
+| `wait_agent` | `{ childId, runId?, collect?, collectTo? }`: waits for a child's run (its latest one by default). |
 | `send_message` | `{ childId, prompt, whileRunning?: "queue" \| "steer", wait? }`: another prompt to a child, or a steer of its current run. |
 
-`delegate` and `spawn_agent` take `{ prompt, definition?, key?, model?, instructions?, branch?, forkRepo? }`. `wait_agent` and
+`delegate` accepts `{ prompt, definition?, key?, model?, instructions?, branch?, forkRepo?, collect?, collectTo? }`,
+and `spawn_agent` takes `{ prompt, definition?, key?, model?, instructions?, branch?, forkRepo? }`. `wait_agent` and
 `send_message` accept only children this agent made.
 
 `delegate` and `wait_agent` do not hold the parent's Durable Object while they wait: the call parks and the child
@@ -37,7 +38,7 @@ signals the parent when its run settles or needs input. `delegate` gives up afte
   - Inside the parent agent: `read({ path, at: child.branch })`, `list_files({ at: child.branch })`,
     `grep_files({ pattern, at: child.branch })`, or `repo_diff({ from: parentBranch, to: child.branch })`.
   - Over the API: `GET /v2/repos/:repoId/files?at=<child.branch>&path=...` (or `/ls`, `/read-all`, `/diff`).
-  Pass `branch: "shared"` to explicitly opt out and share the parent's branch (subject to single-holder ref leases),
+  Pass `branch: "none"` to skip inheritance, `branch: "shared"` to share the parent's branch (subject to single-holder ref leases),
   pass a name under `refs/heads/sub/` (e.g. `branch: "worker-1"` or `"refs/heads/sub/worker-1"`; refs outside
   `refs/heads/sub/` are rejected so children cannot attach to another agent's branch), or pass `forkRepo: true` to
   fork the parent's repository into an entirely separate repo. When the parent has a read-only `workspace` policy,
@@ -48,6 +49,14 @@ signals the parent when its run settles or needs input. `delegate` gives up afte
   independent repos.
 - **Budget**: the child's spend limit is the smaller of its configured `spendLimitUsd` and what is left of the parent
   run's limit. What the child spends counts toward the parent run's spend limit.
+
+### Bring files back to the parent
+
+Pass `collect: ["reports/**/*.csv"]` to `delegate` or `wait_agent`. After success, camelRun copies matches by
+blob hash within the same repository lineage and returns the parent paths in `collected`. The default path is
+`collected/<child>/<path>`. Set `collectTo` to replace the prefix. Existing destinations fail with
+`collect_path_conflict`. Forks and `branch: "none"` cannot collect. For asynchronous work, pass both options to
+`wait_agent` because `spawn_agent` accepts neither.
 
 ## Parallel children and `delegate.maxParallel`
 
@@ -96,7 +105,7 @@ curl -X POST "$CAMELRUN_URL/v2/swarms" \
 ```
 
 - `POST /v2/swarms` accepts `target` (existing agent key/id, `{ definition }`, or inline `{ config }`), `items`
-  (or `inputs`: strings or `{ prompt?, input?, target?, metadata?, outputSchema?, spendLimitUsd?, timeoutSeconds?, branch?, fork?, keepAgent? }`),
+  (or `inputs`: strings or `{ prompt?, input?, target?, metadata?, outputSchema?, spendLimitUsd?, timeoutSeconds?, branch?, collect?, collectTo?, fork?, keepAgent? }`),
   `concurrency` (`1–100`, default `25`), `spendLimitUsd` (total swarm cap), `itemSpendLimitUsd`, `idempotencyKey`, and `wait` (`true` or `false`).
 - `GET /v2/swarms/:swarmId?limit=100&cursor=...&status=...` returns live `progress` counts (`total`, `pending`, `running`,
   `completed`, `failed`, `cancelled`, `skipped`), cumulative `costUsd` and `usage`, and paginated per-item results.
@@ -110,9 +119,14 @@ Agents with `builtins: ["swarm"]` get three tools (directly callable by the mode
 
 | Tool | What it does |
 | --- | --- |
-| `map_agents` | `{ target, items, concurrency?, outputSchema?, spendLimitUsd?, itemSpendLimitUsd?, branch?, fork?, keepAgents? }`: fans out over up to 2,000 items with bounded concurrency and returns a compact summary (`<= 24,000` chars) plus `swarmId`. |
-| `run_agents` | `{ tasks: [{ target, prompt \| input, ... }], concurrency?, spendLimitUsd? }`: runs heterogeneous tasks across specialist definitions or agents in parallel. |
+| `map_agents` | `{ target, items, concurrency?, outputSchema?, spendLimitUsd?, itemSpendLimitUsd?, branch?, collect?, collectTo?, fork?, keepAgents? }`: fans out over up to 250 items with bounded concurrency and returns a compact summary (`<= 24,000` chars) plus `swarmId`. |
+| `run_agents` | `{ tasks: [{ target, prompt \| input, ... }], concurrency?, spendLimitUsd?, branch?, collect?, collectTo?, fork? }`: runs heterogeneous tasks across specialist definitions or agents in parallel. |
 | `get_swarm_result` | `{ swarmId, index?, cursor?, limit?, status? }`: reads full item outputs on demand without bloating the leader's context window. |
+
+New `map_agents` and `run_agents` workers inherit the leader's repo on `refs/heads/sub/<slug>` from its committed
+head by default. Set `branch: "none"` to opt out or `"shared"` / `"inherit"` to share the branch. Both tools
+accept `collect` and `collectTo` as defaults or per item/task. Check `results[i].collected` for host paths
+copied before cleanup, or read the full item with `get_swarm_result` if the compact response omitted it.
 
 ## Thin adapters: Claude Managed Agents and OpenAI Agents
 

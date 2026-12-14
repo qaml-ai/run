@@ -1,5 +1,5 @@
 import { mintCamelfsToken, randomId } from "./crypto.ts";
-import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
+import type { CamelfsLineageDO, CamelFsVmRow } from "./camelfs/lineage-do.ts";
 import { decodeVmLineage, READ_MANY_MAX_PATHS } from "./camelfs/objects.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
@@ -881,6 +881,10 @@ export class CamelFsClient {
       scopes: ["vm:exec"],
       body: { leaseS },
     });
+  }
+
+  async listVms(lineage: string, opts?: { limit?: number }): Promise<CamelFsVmRow[]> {
+    return this.nativeCloudflare ? this.lineageStub(lineage).listVms(opts) : [];
   }
 
   async stopVm(

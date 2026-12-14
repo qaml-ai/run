@@ -39,7 +39,6 @@ import {
   SWARM_TOOL_SUMMARY_MAX_CHARS,
   swarmDoName,
   truncateSummary,
-  type SwarmBranchMode,
   type SwarmCreateInput,
   type SwarmDetail,
   type SwarmItemInput,
@@ -55,7 +54,8 @@ export interface CamelRunSwarmExtensionOptions {
   recordSwarmSpendUsd?: (costUsd: number, swarmId: string) => void;
 }
 
-interface CompactSwarmItem {
+export interface CompactSwarmItem {
+  collected?: string[];
   index: number;
   status: string;
   agentId?: string | null;
@@ -85,6 +85,7 @@ const swarmCountsSchema = obj({
 const compactSwarmItemSchema = obj(
   {
     index: num(),
+    collected: opt(arr(str())),
     status: str(),
     agentId: opt(nullable(str())),
     runId: opt(nullable(str())),
@@ -116,6 +117,7 @@ export const SWARM_BATCH_OUTPUT_SCHEMA = obj(
 const swarmItemRecordSchema = obj(
   {
     index: num(),
+    collected: opt(arr(str())),
     status: str(),
     agentId: nullable(str()),
     runId: nullable(str()),
@@ -170,6 +172,7 @@ export function buildCompactSwarmPayload(
           ? { agentId: item.agentId, runId: item.runId, costUsd: item.costUsd }
           : {}),
       };
+      if (item.collected !== undefined) entry.collected = item.collected;
       if (hasOutput) {
         if (opts.includeOutput) {
           entry.output = item.output;
@@ -310,6 +313,99 @@ function toToolResult(modelPayload: unknown, structuredPayload: unknown = modelP
   };
 }
 
+const workspaceParams = {
+  fork: opt(bool({ description: "Fork the source repository for each worker" })),
+  branch: opt(str({ description: "'new' (default, separate child branch), 'inherit' / 'shared' (host branch), 'none' (skip host repo inheritance), or 'refs/heads/sub/...'." })),
+  collect: opt(arr(str(), { description: "Child-relative paths or globs to copy to the host branch after success." })),
+  collectTo: opt(str({ description: "Host directory for matches (default collected/<child>, '.' for root)." })),
+};
+
+function workspaceOptions({ branch, fork, collect, collectTo }: Pick<SwarmItemInput, "branch" | "fork" | "collect" | "collectTo">) {
+  return {
+    ...(branch !== undefined ? { branch } : {}),
+    ...(fork !== undefined ? { fork } : {}),
+    ...(collect !== undefined ? { collect } : {}),
+    ...(collectTo !== undefined ? { collectTo } : {}),
+  };
+}
+
+const mapAgentsParams = obj(
+  {
+    target: unknown({
+      description:
+        "Target worker: an existing agent key/id string, `{ definition: 'slug', ...overrides }`, or `{ config: { model?, instructions?, builtins?, ... } }`",
+    }),
+    items: arr(unknown(), {
+      description: `Array of up to ${SWARM_LEADER_MAX_ITEMS} items (strings or \`{ prompt?, input?, metadata?, outputSchema?, spendLimitUsd?, timeoutSeconds?, branch?, collect?, collectTo? }\`)`,
+    }),
+    concurrency: opt(
+      num({
+        description: `Max workers running in parallel (1-${SWARM_MAX_CONCURRENCY}, default ${SWARM_DEFAULT_CONCURRENCY})`,
+      }),
+    ),
+    outputSchema: opt(unknown({ description: "Optional JSON Schema for each worker's structured output" })),
+    spendLimitUsd: opt(num({ description: "Optional total spend budget in USD for the whole swarm" })),
+    itemSpendLimitUsd: opt(num({ description: "Optional per-worker spend limit in USD" })),
+    timeoutSeconds: opt(num({ description: "Optional per-worker timeout in seconds (5-21600)" })),
+    ...workspaceParams,
+    keepAgents: opt(bool({ description: "Keep ephemeral worker agents after completion (default false)" })),
+  },
+  { open: true },
+);
+
+const runAgentsParams = obj(
+  {
+    tasks: arr(
+      obj(
+        {
+          target: unknown({
+            description: "Target worker for this task: agent key/id string, `{ definition }`, or `{ config }`",
+          }),
+          prompt: opt(str({ description: "Task prompt string" })),
+          input: opt(unknown({ description: "Structured input payload (used if prompt is omitted)" })),
+          outputSchema: opt(unknown({ description: "Optional JSON Schema for structured output" })),
+          spendLimitUsd: opt(num({ description: "Optional per-task spend limit in USD" })),
+          timeoutSeconds: opt(num({ description: "Optional per-task timeout in seconds" })),
+          ...workspaceParams,
+          keepAgent: opt(bool({ description: "Keep ephemeral worker agent after completion" })),
+          metadata: opt(unknown({ description: "Optional metadata object attached to the task" })),
+        },
+        { open: true },
+      ),
+      { description: `List of up to ${SWARM_LEADER_MAX_ITEMS} heterogeneous agent tasks to run in parallel` },
+    ),
+    concurrency: opt(
+      num({
+        description: `Max tasks running in parallel (1-${SWARM_MAX_CONCURRENCY}, default ${SWARM_DEFAULT_CONCURRENCY})`,
+      }),
+    ),
+    spendLimitUsd: opt(num({ description: "Optional total spend budget in USD across all tasks" })),
+    ...workspaceParams,
+    timeoutSeconds: opt(num({ description: "Optional default per-task timeout in seconds" })),
+    keepAgents: opt(bool({ description: "Keep ephemeral worker agents after completion (default false)" })),
+  },
+  { open: true },
+);
+
+const getSwarmResultParams = obj(
+  {
+    swarmId: str({ description: "Swarm ID returned by map_agents or run_agents" }),
+    index: opt(num({ description: "Specific 0-based item index to read in full" })),
+    cursor: opt(
+      union([str(), num()], {
+        description: "Pagination cursor (0-based item index offset as string or number) when reading multiple items",
+      }),
+    ),
+    limit: opt(num({ description: `Page size (1-${SWARM_LEADER_MAX_ITEMS}, default 10) when index is omitted` })),
+    status: opt(str({ description: "Optional item status filter: pending, running, completed, failed, cancelled, skipped" })),
+  },
+  { open: true },
+);
+
+export const MAP_AGENTS_PARAMETERS = mapAgentsParams;
+export const RUN_AGENTS_PARAMETERS = runAgentsParams;
+export const GET_SWARM_RESULT_PARAMETERS = getSwarmResultParams;
+
 export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOptions): Extension {
   const resolveEffectiveBudget = (requestedBudget: number | undefined): number | undefined => {
     const parentBudget = options.getRunBudgetUsd?.();
@@ -369,7 +465,23 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
       wait: true,
     };
     // Validate everything before registering a swarm index row (no phantom rows on invalid tool args).
-    validateSwarmCreateInput(options.env, runInput);
+    // The batch validator normalizes defaults and item overrides and checks their effective branch/fork.
+    const validated = validateSwarmCreateInput(options.env, runInput);
+    if (validated.hasCollect && !cfg.repoId) {
+      throw apiError("collect_no_host_repo", "Cannot collect files: host agent has no repository");
+    }
+
+    if (validated.collect !== undefined) runInput.collect = validated.collect;
+    if (validated.collectTo !== undefined) runInput.collectTo = validated.collectTo;
+    runInput.items = input.items.map((item, index) => {
+      if (typeof item === "string") return item;
+      const { collect, collectTo } = validated.normalizedItems[index]!;
+      return {
+        ...item,
+        ...(collect !== undefined ? { collect } : {}),
+        ...(collectTo !== undefined ? { collectTo } : {}),
+      };
+    });
 
     const runId = options.getRunId?.() || "run";
     const memoId = await api.memo<{ swarmId: string }>(
@@ -435,84 +547,10 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
     return toToolResult(modelCompact, structuredCompact);
   };
 
-  const mapAgentsParams = obj(
-    {
-      target: unknown({
-        description:
-          "Target worker: an existing agent key/id string, `{ definition: 'slug', ...overrides }`, or `{ config: { model?, instructions?, builtins?, ... } }`",
-      }),
-      items: arr(unknown(), {
-        description: `Array of up to ${SWARM_LEADER_MAX_ITEMS} items (strings or \`{ prompt?, input?, metadata?, outputSchema?, spendLimitUsd?, timeoutSeconds? }\`)`,
-      }),
-      concurrency: opt(
-        num({
-          description: `Max workers running in parallel (1-${SWARM_MAX_CONCURRENCY}, default ${SWARM_DEFAULT_CONCURRENCY})`,
-        }),
-      ),
-      outputSchema: opt(unknown({ description: "Optional JSON Schema for each worker's structured output" })),
-      spendLimitUsd: opt(num({ description: "Optional total spend budget in USD for the whole swarm" })),
-      itemSpendLimitUsd: opt(num({ description: "Optional per-worker spend limit in USD" })),
-      timeoutSeconds: opt(num({ description: "Optional per-worker timeout in seconds (5-21600)" })),
-      branch: opt(str({ description: "Branch policy for shared repos: 'new' (default), 'inherit', or a branch name" })),
-      fork: opt(bool({ description: "Fork the parent/source repository per worker" })),
-      keepAgents: opt(bool({ description: "Keep ephemeral worker agents after completion (default false)" })),
-    },
-    { open: true },
-  );
-
-  const runAgentsParams = obj(
-    {
-      tasks: arr(
-        obj(
-          {
-            target: unknown({
-              description: "Target worker for this task: agent key/id string, `{ definition }`, or `{ config }`",
-            }),
-            prompt: opt(str({ description: "Task prompt string" })),
-            input: opt(unknown({ description: "Structured input payload (used if prompt is omitted)" })),
-            outputSchema: opt(unknown({ description: "Optional JSON Schema for structured output" })),
-            spendLimitUsd: opt(num({ description: "Optional per-task spend limit in USD" })),
-            timeoutSeconds: opt(num({ description: "Optional per-task timeout in seconds" })),
-            branch: opt(str({ description: "Optional branch mode ('new', 'inherit', or branch name)" })),
-            fork: opt(bool({ description: "Fork the source repository for this worker" })),
-            keepAgent: opt(bool({ description: "Keep ephemeral worker agent after completion" })),
-            metadata: opt(unknown({ description: "Optional metadata object attached to the task" })),
-          },
-          { open: true },
-        ),
-        { description: `List of up to ${SWARM_LEADER_MAX_ITEMS} heterogeneous agent tasks to run in parallel` },
-      ),
-      concurrency: opt(
-        num({
-          description: `Max tasks running in parallel (1-${SWARM_MAX_CONCURRENCY}, default ${SWARM_DEFAULT_CONCURRENCY})`,
-        }),
-      ),
-      spendLimitUsd: opt(num({ description: "Optional total spend budget in USD across all tasks" })),
-      timeoutSeconds: opt(num({ description: "Optional default per-task timeout in seconds" })),
-      keepAgents: opt(bool({ description: "Keep ephemeral worker agents after completion (default false)" })),
-    },
-    { open: true },
-  );
-
-  const getSwarmResultParams = obj(
-    {
-      swarmId: str({ description: "Swarm ID returned by map_agents or run_agents" }),
-      index: opt(num({ description: "Specific 0-based item index to read in full" })),
-      cursor: opt(
-        union([str(), num()], {
-          description: "Pagination cursor (0-based item index offset as string or number) when reading multiple items",
-        }),
-      ),
-      limit: opt(num({ description: `Page size (1-${SWARM_LEADER_MAX_ITEMS}, default 10) when index is omitted` })),
-      status: opt(str({ description: "Optional item status filter: pending, running, completed, failed, cancelled, skipped" })),
-    },
-    { open: true },
-  );
-
   const mapAgentsTool = defineTool({
     name: "map_agents",
     description:
-      "Fan out a task across many worker agents (existing agent, `{ definition }`, or `{ config }`) with bounded concurrency. Returns gathered items in `results` (structured outputs inline in `results[i].output`; in codemode up to 256 KB inline). Call `get_swarm_result` only if `compacted` or `omittedResults` is set or full raw text is needed.",
+      "Fan out a task across many worker agents (existing agent, `{ definition }`, or `{ config }`) with bounded concurrency. New workers inherit the host repo by default (branch: 'none' opts out). Use collect and optional collectTo to copy files back. Returns gathered items in `results` (structured outputs inline in `results[i].output`; in codemode up to 256 KB inline). Call `get_swarm_result` only if `compacted` or `omittedResults` is set or full raw text is needed.",
     parameters: mapAgentsParams,
     structuredOutputSchema: SWARM_BATCH_OUTPUT_SCHEMA,
     replay: "safe",
@@ -529,8 +567,7 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
           ...(args.spendLimitUsd !== undefined ? { spendLimitUsd: args.spendLimitUsd } : {}),
           ...(args.itemSpendLimitUsd !== undefined ? { itemSpendLimitUsd: args.itemSpendLimitUsd } : {}),
           ...(args.timeoutSeconds !== undefined ? { timeoutSeconds: args.timeoutSeconds } : {}),
-          ...(args.branch !== undefined ? { branch: args.branch as SwarmBranchMode } : {}),
-          ...(args.fork !== undefined ? { fork: args.fork } : {}),
+          ...workspaceOptions(args),
           ...(args.keepAgents !== undefined ? { keepAgents: args.keepAgents } : {}),
         },
         api,
@@ -542,7 +579,7 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
   const runAgentsTool = defineTool({
     name: "run_agents",
     description:
-      "Run heterogeneous tasks across specialist agents or ephemeral definitions in parallel with bounded concurrency. Returns gathered items in `results` (structured outputs inline in `results[i].output`). Call `get_swarm_result` only if `compacted` or `omittedResults` is set.",
+      "Run heterogeneous tasks across specialist agents or ephemeral definitions in parallel with bounded concurrency. New workers inherit the host repo by default (branch: 'none' opts out). Use collect and optional collectTo to copy files back. Returns gathered items in `results` (structured outputs inline in `results[i].output`). Call `get_swarm_result` only if `compacted` or `omittedResults` is set.",
     parameters: runAgentsParams,
     structuredOutputSchema: SWARM_BATCH_OUTPUT_SCHEMA,
     replay: "safe",
@@ -554,6 +591,7 @@ export function createCamelRunSwarmExtension(options: CamelRunSwarmExtensionOpti
           ...(args.concurrency !== undefined ? { concurrency: args.concurrency } : {}),
           ...(args.spendLimitUsd !== undefined ? { spendLimitUsd: args.spendLimitUsd } : {}),
           ...(args.timeoutSeconds !== undefined ? { timeoutSeconds: args.timeoutSeconds } : {}),
+          ...workspaceOptions(args),
           ...(args.keepAgents !== undefined ? { keepAgents: args.keepAgents } : {}),
         },
         api,

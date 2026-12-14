@@ -16,6 +16,8 @@ def workflow_map_script(
     spend_limit_usd: Optional[float] = None,
     timeout_seconds: Optional[int] = None,
     branch: Optional[str] = None,
+    collect: Optional[Sequence[str]] = None,
+    collect_to: Optional[str] = None,
     fork: Optional[bool] = None,
     keep_agent: Optional[bool] = None,
     max_steps: Optional[int] = None,
@@ -30,6 +32,10 @@ def workflow_map_script(
         run_opts["timeoutSeconds"] = timeout_seconds
     if branch is not None:
         run_opts["branch"] = branch
+    if collect is not None:
+        run_opts["collect"] = list(collect)
+    if collect_to is not None:
+        run_opts["collectTo"] = collect_to
     if fork is not None:
         run_opts["fork"] = fork
     if keep_agent is not None:

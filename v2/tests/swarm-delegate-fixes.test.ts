@@ -148,6 +148,16 @@ describe("delegate.maxParallel validation (unit)", () => {
       },
     } as unknown as Parameters<typeof provisionChildWorkspace>[0]["tenantStub"];
 
+    const detached = {
+      env, tenantStub, tenantId: "tnt_1", childKey: "detached", handleId: "sub_none", branch: "none",
+      parent: { agentId: "agt_p", repoId: "repo_p", lineage: "lin_p", branch: "refs/heads/topic" },
+    };
+    assert.deepEqual(await provisionChildWorkspace(detached), { repoId: null, lineage: null, branch: "refs/heads/main" });
+    await assert.rejects(provisionChildWorkspace({ ...detached, forkRepo: true }), {
+      name: "ApiError", status: 400, code: "invalid_request",
+    });
+    assert.deepEqual(calls, []);
+
     // Finding 4: must NOT fall back to refs/heads/main-other when exact refs/heads/main is absent.
     await assert.rejects(
       provisionChildWorkspace({

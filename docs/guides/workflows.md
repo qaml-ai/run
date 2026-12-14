@@ -139,7 +139,7 @@ callback (`itemWf`, `branchWf`, `phaseWf`).
 
 | Call | What it does |
 | --- | --- |
-| `wf.run(target, promptOrInput, opts?)` | Runs another agent or an ephemeral worker in parallel with other steps. `target` is an existing agent key/id string, `{ definition, ...overrides }`, or an inline `{ config }` object. Returns `{ id, runId, agentId, agentKey, model, status, text, output, usage, costUsd, branch, filesChanged, error }`. Automatically retries a failed child once on a fresh ephemeral worker (`retries`, default `1`, `0–3`); if all attempts fail it throws a catchable JS error (or returns the failed record when `throwOnFailure: false`). |
+| `wf.run(target, promptOrInput, opts?)` | Runs another agent or an ephemeral worker in parallel with other steps. `target` is an existing agent key/id string, `{ definition, ...overrides }`, or an inline `{ config }` object. Returns `{ id, runId, agentId, agentKey, model, status, text, output, usage, costUsd, branch, collected?, filesChanged, error }`. Automatically retries a failed child once on a fresh ephemeral worker (`retries`, default `1`, `0–3`); if all attempts fail it throws a catchable JS error (or returns the failed record when `throwOnFailure: false`). |
 | `wf.map(items, fn, { concurrency?, settle? })` | Runs `fn(item, index, itemWf)` across `items` with bounded concurrency (`default 25`, `max 100`), preserving input order. With `settle: true`, returns `{ ok: true, value } \| { ok: false, error }` per item instead of failing fast. **After an `await` inside `fn`, call `itemWf`**, not the outer `wf` (see below). |
 | `wf.phase(nameOrId, fn)` | Wraps a logical stage of the workflow, emitting `workflow_phase_started` and `workflow_phase_ended` events (even if the stage throws or the workflow is stopped). |
 | `wf.parallel(tasks, { concurrency?, settle? })` | Runs tasks together (`(index, wf) => ...`, prompt string, or `{ prompt, model?, ... }` for `wf.agent`). Optional `concurrency` (`1–100`) bounds in-flight work. |
@@ -231,14 +231,39 @@ return synthesis.text;
 - **Automatic cleanup:** Ephemeral workers created by `wf.run` (and any forked repos they own) are deleted automatically
   right after their step result is written to `step_cache`. Pass `{ keepAgent: true }` to keep a worker and inspect its
   history or branch afterward.
-- **Per-child branch isolation:** When a worker shares a repository (`repoId`), `wf.run` uses the shared
-  `provisionChildWorkspace` helper to create a dedicated branch (`refs/heads/sub/<slug>`) by default (`branch: "new"`)
-  so parallel children using `bash` or file writes never hit `409 ref_leased`. Pass `branch: "inherit"` (or
-  `"shared"`) to share the parent branch or `fork: true` / `forkRepo: true` for a full forked repository. Pure-LLM
-  workers without a repo create zero lineages and boot zero VMs.
+- **Worker branches.** New `wf.run` workers, including those launched inside `wf.map`, inherit the host's camelFS
+  repository on `refs/heads/sub/<slug>` at its current committed head (`branch: "new"`). Uncommitted changes stay
+  on the host. Use `branch: "shared"` or `"inherit"` to share its branch, `branch: "none"` to skip inheritance,
+  or `fork: true` / `forkRepo: true` for an isolated fork. Explicit target repositories take precedence.
+  Existing agent targets keep their workspace. Without a host repo there is nothing to inherit. Read-only
+  policies still apply and restricted workers reuse the source branch by default.
 - **Durable admission queueing:** If the tenant hits its busy-agents concurrency limit, `wf.run` starts child runs with
   `admission: "queue"` so over-limit children wait durably in the tenant's FIFO admission queue instead of failing with
   `429`, and are cancelled cleanly with zero leaked slots if the workflow is stopped.
+
+### Collect files from workers
+
+Pass `collect?: string[]` and optionally `collectTo?: string` to the run inside each map callback.
+
+```js
+return await wf.map(["east", "west"], (region, i, worker) =>
+  worker.run({ config: { builtins: ["files"] } }, "Write " + region + " totals to totals.csv", {
+    collect: ["totals.csv"],
+    collectTo: "reports/" + region
+  })
+)
+```
+
+After success, camelRun copies matching files by blob hash to the host branch before ephemeral cleanup.
+Paths and globs (`*`, `?`, `**/`) are relative to the child workspace and cannot contain `..` segments.
+By default the destination is `collected/<child>/<path>`. A directory in `collectTo` replaces that prefix
+(`"."` means the host root). Give parallel workers distinct destinations. An existing destination fails with
+`409 collect_path_conflict` without overwriting host files.
+
+`WfRunResult.collected` lists the destination paths, or `[]` for no matches. Omitting `collect` omits the field.
+A nonempty list requires a host repo and the same lineage. Forks, separate repositories and `branch: "none"`
+fail with `400 collect_cross_lineage_unsupported`. After collection, cleanup deletes the ephemeral child
+branch unless you set `keepAgent: true`.
 
 ## Results, lifecycle, and budget pause
 

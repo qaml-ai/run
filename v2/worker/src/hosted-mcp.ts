@@ -177,11 +177,13 @@ Most tools accept either an agent's key or its ID (agt_...).
 - taskId format: run:<agentKey>:<runId>, swarm:<id> or workflow:<agentKey>:<id>. Progress notifications (_meta.progressToken) keep working while a call waits.
 
 ## Parallel work (fan_out) and task control
-- fan_out({ prompt: "... {{item}} ...", items, repo?, budgetUsd?, concurrency?, preset?|definition?, model?, outputSchema?,
+- fan_out({ prompt: "... {{item}} ...", items, repo?, branch?, collect?, collectTo?, budgetUsd?, concurrency?, preset?|definition?, model?, outputSchema?,
   notify?: { webhook }, requestId? }) runs one worker per item (at most 250; concurrency 10 and a $5 budget by
   default) and returns taskId swarm:<id>.
 - Pass repo ("repo_*", GitHub "owner/name", or { id?, github?, ref?, credential? }; requires repo:read) to mount each
   worker's own shallow fork at /workspace (no .git or credentials; edits return as branch, diffStat and bounded diff).
+  These forks reject collect. With a shared definition repoId and repo:write, collect copies paths/globs to the
+  default branch under collectTo or collected/<child>. task_result and task_item report collected paths.
   Push local folders first with \`camelrun repo push\`.
 - Presets: camelrun/shell (default: bash and files in its Linux sandbox plus web tools, for items that run commands; the
   VM boots only on a command), camelrun/research (web only, cheapest for lookups), camelrun/plain (no tools).

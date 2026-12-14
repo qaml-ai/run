@@ -119,6 +119,9 @@ import { concreteModelId } from "../model-ids.ts";
 import { assertDelegateAllowed, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
 import { DEFAULT_HUMAN_INPUT_TTL_MS } from "../lib/codemode-park-policy.ts";
 import { childPolicy, resolveDelegateMaxParallel } from "../lib/agent-policy.ts";
+import {
+  assertCollectBranch, collectChildFiles, normalizeCollectOptions, sanitizeCollectChildSlug, type CollectChildFilesParams,
+} from "../lib/child-collect.ts";
 import { provisionChildWorkspace } from "../lib/child-branch.ts";
 
 function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
@@ -2215,6 +2218,7 @@ const DELEGATE_TOOLS = new Set<string>(["delegate", "spawn_agent", "send_message
 const WAIT_AGENT_TIMEOUT_MS = 30_000;
 
 type RunRecordLike = {
+  commitPending?: boolean;
   id?: string;
   status?: string;
   usage?: { costUsd?: number };
@@ -2248,37 +2252,36 @@ function isSettledChildStatus(status: unknown): boolean {
   return status === "completed" || status === "failed" || status === "cancelled" || status === "input_required";
 }
 
-function waitAgentSchema() {
-  return obj(
-    {
-      childId: str({ description: "Child handle ID or child agent ID" }),
-      runId: opt(str({ description: "Optional specific run ID to wait for" })),
-    },
-    { open: true },
-  );
-}
+const collectFields = {
+  collect: opt(arr(str(), { description: "Child-relative paths/globs to copy back to parent" })),
+  collectTo: opt(str({ description: "Parent destination dir (default collected/<child>, '.' for root)" })),
+};
+
+const spawnFields = {
+  prompt: str({ description: "Task prompt for the child agent" }),
+  definition: opt(str({ description: "Optional named agent definition slug" })),
+  key: opt(str({ description: "Optional child agent key" })),
+  model: opt(str({ description: "Optional model override" })),
+  instructions: opt(str({ description: "Optional system instructions override" })),
+  forkRepo: opt(bool({ description: "Whether to fork the parent repository into a separate repo" })),
+  branch: opt(
+    str({
+      description: "Child branch: 'new' (default sub branch), 'shared', 'none' (no repo), or 'refs/heads/sub/<name>'",
+    }),
+  ),
+};
+
+export const SPAWN_AGENT_PARAMETERS = obj(spawnFields, { open: true });
+export const DELEGATE_PARAMETERS = obj({ ...spawnFields, ...collectFields }, { open: true });
+export const WAIT_AGENT_PARAMETERS = obj({
+  childId: str({ description: "Child handle ID or child agent ID" }),
+  runId: opt(str({ description: "Optional specific run ID to wait for" })),
+  ...collectFields,
+}, { open: true });
 
 export function createCamelRunDelegateExtension(
   options: CamelRunDelegateExtensionOptions,
 ): Extension {
-  const delegateParams = obj(
-    {
-      prompt: str({ description: "Task prompt for the child agent" }),
-      definition: opt(str({ description: "Optional named agent definition slug" })),
-      key: opt(str({ description: "Optional child agent key" })),
-      model: opt(str({ description: "Optional model override" })),
-      instructions: opt(str({ description: "Optional system instructions override" })),
-      forkRepo: opt(bool({ description: "Whether to fork the parent repository into a separate repo" })),
-      branch: opt(
-        str({
-          description:
-            "Branch on the parent repository: 'new' (default, creates refs/heads/sub/<key>), 'shared' (reuse parent branch), or a name under refs/heads/sub/ (e.g. 'worker-1')",
-        }),
-      ),
-    },
-    { open: true },
-  );
-
   const getConfig = () => options.getConfig?.() ?? options.config;
   const requireConfig = (message = "Agent configuration is not available for delegation") => {
     const config = getConfig();
@@ -2778,10 +2781,33 @@ export function createCamelRunDelegateExtension(
     };
   };
 
+  type CollectRequest = ReturnType<typeof normalizeCollectOptions>;
+  const validateCollection = (args: { collect?: string[]; collectTo?: string }) => {
+    const request = normalizeCollectOptions(args.collect, args.collectTo);
+    if (request.collect?.length && !requireConfig().repoId) {
+      throw apiError("collect_no_host_repo", "Cannot collect files: parent agent has no repository");
+    }
+    return request;
+  };
+  const collectForParent = async (
+    request: CollectRequest,
+    child: CollectChildFilesParams["child"],
+    defaultSubdir: string,
+  ) => {
+    const cfg = requireConfig();
+    const { collected } = await collectChildFiles({
+      env: options.env, tenantId: cfg.tenantId,
+      host: { agentId: cfg.id, repoId: cfg.repoId, lineage: cfg.lineage, branch: cfg.branch, workspace: cfg.workspace },
+      child, patterns: request.collect ?? [], collectTo: request.collectTo, defaultSubdir,
+    });
+    return collected;
+  };
+
   const finishDelegate = async (
     api: ToolExecutionApi<JsonValue, JsonValue>,
     started: DelegateStarted,
     rec: RunRecordLike,
+    request: CollectRequest & { key?: string },
   ): Promise<ToolExecutionResult> => {
     unparkRow(api);
     options.releaseDelegateSlot?.(started.handleId);
@@ -2791,7 +2817,15 @@ export function createCamelRunDelegateExtension(
       rec.status === "completed" ? "completed" : "failed",
       true,
     );
-    const branchNote = buildChildBranchNote(started.branch, started.repoId, rec.filesChanged);
+    const collected = rec.status === "completed" && request.collect?.length
+      ? await collectForParent(request, {
+          agentId: started.childAgentId, repoId: started.repoId ?? null, lineage: null,
+          branch: started.branch, commitPending: rec.commitPending,
+        }, sanitizeCollectChildSlug(request.key?.trim() || started.handleId, started.handleId))
+      : request.collect ? [] : undefined;
+    const branchNote = collected?.length
+      ? `Collected files are available on the parent branch. The child branch '${started.branch}' remains available.`
+      : buildChildBranchNote(started.branch, started.repoId, rec.filesChanged);
     return childRunToolResult(rec, {
       id: started.handleId,
       childAgentId: started.childAgentId,
@@ -2804,6 +2838,7 @@ export function createCamelRunDelegateExtension(
       text: rec.text,
       output: rec.output,
       filesChanged: rec.filesChanged,
+      ...(collected !== undefined ? { collected } : {}),
       ...(rec.error ? { error: rec.error } : {}),
     }, started.childKey);
   };
@@ -2814,14 +2849,16 @@ export function createCamelRunDelegateExtension(
       .catch(() => undefined);
   };
 
-  const delegateTool = defineTool<typeof delegateParams, JsonValue, DelegateCheckpoint>({
+  const delegateTool = defineTool<typeof DELEGATE_PARAMETERS, JsonValue, DelegateCheckpoint>({
     name: "delegate",
     description:
-      "Synchronously delegate a task to a child agent and return its result. By default on a shared repo, the child works on its own branch (refs/heads/sub/<key>); inspect child files with read/list_files/grep_files({ at: branch }) or repo_diff({ from, to: branch }). Pass branch:'shared' to share the parent's branch or forkRepo:true for a separate repo.",
-    parameters: delegateParams,
+      "Run a child agent and wait. Copies matching files to parent when collect is set; otherwise read({ path, at: branch }) or repo_diff. Children default to refs/heads/sub/<slug>; branch 'shared', 'none', or forkRepo overrides.",
+    parameters: DELEGATE_PARAMETERS,
     // A rerun finds the same child and run through the memoized plan and the run's idempotency key.
     replay: "safe",
     async execute(args, api, context): Promise<ToolExecutionResult | ToolPark<DelegateCheckpoint>> {
+      const request = { ...validateCollection(args), key: args.key };
+      assertCollectBranch(args.branch?.trim(), Boolean(args.forkRepo), request.collect);
       if (options.onDelegate) {
         return formatToolOutput(await runDelegation(true, args));
       }
@@ -2897,7 +2934,7 @@ export function createCamelRunDelegateExtension(
         );
         // A child that settled before the park (it failed to start, or was instant): no wait.
         if (isSettledChildStatus(first.runRecord.status)) {
-          return finishDelegate(api, started, first.runRecord);
+          return finishDelegate(api, started, first.runRecord, request);
         }
       } else {
         deadline = (await api.memo<DelegatePlan>("delegate.plan", context))?.deadline ?? api.now();
@@ -2912,7 +2949,7 @@ export function createCamelRunDelegateExtension(
         kind: "delegate",
         checkpoint: current,
         checkWake: wasAlreadyStarted,
-        onSettled: (rec) => finishDelegate(api, current, rec),
+        onSettled: (rec) => finishDelegate(api, current, rec, request),
         onError: () => {
           unparkRow(api);
           options.releaseDelegateSlot?.(current.handleId);
@@ -2953,9 +2990,13 @@ export function createCamelRunDelegateExtension(
   const spawnAgentTool = defineTool({
     name: "spawn_agent",
     description:
-      "Start an asynchronous child agent run and return its handle (including its branch). By default on a shared repo, the child works on its own branch (refs/heads/sub/<key>); inspect child files with read/list_files/grep_files({ at: branch }) or repo_diff({ from, to: branch }).",
-    parameters: delegateParams,
+      "Start an async child and return its handle and branch. Rejects collect/collectTo (pass them to wait_agent or use delegate).",
+    parameters: SPAWN_AGENT_PARAMETERS,
     async execute(args, api) {
+      const rawArgs = args as { collect?: unknown; collectTo?: unknown };
+      if (rawArgs.collect !== undefined || rawArgs.collectTo !== undefined) {
+        throw apiError("invalid_request", "`collect` / `collectTo` is not supported on `spawn_agent`: pass them to `delegate` or `wait_agent`");
+      }
       return formatToolOutput(await runDelegation(false, args, api?.callId));
     },
   });
@@ -3012,19 +3053,20 @@ export function createCamelRunDelegateExtension(
   type WaitCheckpoint = { runId: string; childAgentId: string };
 
   const waitAgentTool = defineTool<
-    ReturnType<typeof waitAgentSchema>,
+    typeof WAIT_AGENT_PARAMETERS,
     JsonValue,
     WaitCheckpoint
   >({
     name: "wait_agent",
-    description: "Wait for an asynchronous child agent run to finish and return its output.",
-    parameters: waitAgentSchema(),
+    description: "Wait for a child run; copies collect globs onto parent branch on completion.",
+    parameters: WAIT_AGENT_PARAMETERS,
     replay: "safe",
     async execute(args, api, context): Promise<ToolExecutionResult | ToolPark<WaitCheckpoint>> {
+      const request = validateCollection(args);
       const child = requireChild(args.childId, "awaited");
       const agentId = child.childAgentId;
       const stub = getAgentStub(options.env, agentId);
-      const finish = (rec: RunRecordLike): ToolExecutionResult => {
+      const finish = async (rec: RunRecordLike): Promise<ToolExecutionResult> => {
         unparkRow(api);
         recordChildResult(
           child,
@@ -3032,7 +3074,14 @@ export function createCamelRunDelegateExtension(
           rec.status === "completed" ? "completed" : rec.status === "input_required" ? "running" : "failed",
           true,
         );
-        return childRunToolResult(rec, rec, child.childAgentKey);
+        let collected = request.collect ? [] as string[] : undefined;
+        if (rec.status === "completed" && request.collect?.length) {
+          const { repoId, lineage, branch } = await stub.getState();
+          collected = await collectForParent(request, {
+            agentId, repoId, lineage, branch, commitPending: rec.commitPending,
+          }, sanitizeCollectChildSlug(child.childAgentKey || child.id, child.id));
+        }
+        return childRunToolResult(rec, collected === undefined ? rec : { ...rec, collected }, child.childAgentKey);
       };
 
       // The run to wait for is fixed on the first call; a wake or rerun reads the same one.

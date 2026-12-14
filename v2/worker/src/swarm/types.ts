@@ -169,13 +169,15 @@ export type NormalizedSwarmTarget =
   | { kind: "definition"; definition: string; overrides: Partial<SwarmWorkerConfig> }
   | { kind: "config"; config: SwarmWorkerConfig };
 
-export type SwarmBranchMode = "new" | "inherit" | (string & {});
+export type SwarmBranchMode = "new" | "inherit" | "shared" | "none" | (string & {});
 
 export interface SwarmRunOptions {
   outputSchema?: Record<string, unknown> | null;
   spendLimitUsd?: number;
   timeoutSeconds?: number;
   branch?: SwarmBranchMode;
+  collect?: string[];
+  collectTo?: string;
   fork?: boolean;
   forkRepo?: boolean;
   keepAgent?: boolean;
@@ -195,6 +197,8 @@ export interface SwarmItemInput {
   spendLimitUsd?: number;
   timeoutSeconds?: number;
   branch?: SwarmBranchMode;
+  collect?: string[];
+  collectTo?: string;
   fork?: boolean;
   forkRepo?: boolean;
   keepAgent?: boolean;
@@ -214,6 +218,8 @@ export interface SwarmCreateInput {
   itemSpendLimitUsd?: number;
   timeoutSeconds?: number;
   branch?: SwarmBranchMode;
+  collect?: string[];
+  collectTo?: string;
   fork?: boolean;
   forkRepo?: boolean;
   keepAgents?: boolean;
@@ -278,6 +284,7 @@ export interface SwarmItemRecord extends Partial<BoundedFilesChanged> {
   usage: RunUsage | null;
   costUsd: number;
   branch: string | null;
+  collected?: string[];
   repoId?: string | null;
   forkCommit?: string | null;
   headCommit?: string | null;
@@ -344,6 +351,7 @@ export interface SwarmChildResult {
   usage: RunUsage;
   costUsd: number;
   branch: string | null;
+  collected?: string[];
   repoId: string | null;
   lineage?: string | null;
   forkCommit?: string | null;

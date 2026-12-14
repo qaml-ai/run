@@ -606,8 +606,10 @@ export function gateCodemodeSection<T extends PromptSection>(
       const files = callable.has("write") && globals.some(g => g.name === "fs.writeFile");
       const web = webInstructions(callable, globals.some(g => g.name === "__get"), files);
       const writes = files && "fs.writeFile(path, content) and tools.write({path, content}) accept string, Uint8Array or ArrayBuffer. Await writes to a writable workspace path. For approval use tools.write with text.";
-      if (!extraction && !reference && !web && !writes) return rendered;
-      return [rendered, writes, web, extraction && EXTRACT_DOC, reference].filter(Boolean).join("\n\n");
+      const children = ["delegate", "spawn_agent", "wait_agent", "map_agents", "run_agents", "run_workflow"].some(name => callable.has(name))
+        && 'New workers inherit the host repo on refs/heads/sub/<slug> by default (branch: "none" opts out). Where supported, collect copies matches by blob hash to collected/<child>/... or collectTo before ephemeral cleanup.';
+      if (!extraction && !reference && !web && !writes && !children) return rendered;
+      return [rendered, writes, web, children, extraction && EXTRACT_DOC, reference].filter(Boolean).join("\n\n");
     },
   };
 }

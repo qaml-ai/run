@@ -116,10 +116,11 @@ export function assertNoSwarmRepoConflicts(
   input: SwarmCreateInput,
   repo: NormalizedSwarmRepo,
   defaultTarget: SwarmTarget | null,
-  items: ReadonlyArray<{ idx: number; target: SwarmTarget | null; branch: string | null; forkExplicitFalse?: boolean; keepAgent: boolean | null }>,
+  items: ReadonlyArray<{ idx: number; target: SwarmTarget | null; branch: string | null; collect?: string[]; forkExplicitFalse?: boolean; keepAgent: boolean | null }>,
 ): void {
-  const checkModes = (prefix: string, branch: string | null | undefined, noFork: boolean, keep: boolean | null | undefined) => {
-    if (branch === "inherit" || branch === "shared") throw apiError("invalid_request", `${prefix}branch: "${branch}" conflicts with top-level \`repo\``);
+  const checkModes = (prefix: string, branch: string | null | undefined, noFork: boolean, keep: boolean | null | undefined, collect?: string[]) => {
+    if (collect?.length) throw apiError("collect_cross_lineage_unsupported", `${prefix}collect is not supported with top-level \`repo\` because each worker runs on an isolated fork (different lineage)`);
+    if (branch === "inherit" || branch === "shared" || branch === "none") throw apiError("invalid_request", `${prefix}branch: "${branch}" conflicts with top-level \`repo\``);
     if (noFork) throw apiError("invalid_request", `${prefix}fork: false conflicts with top-level \`repo\``);
     if (keep === true) throw apiError("invalid_request", `${prefix}keepAgent: true conflicts with top-level \`repo\``);
   };
@@ -133,10 +134,10 @@ export function assertNoSwarmRepoConflicts(
       throw apiError("invalid_request", `${where}: \`repoId\` ('${targetRepoId}') conflicts with top-level \`repo\``);
     }
   };
-  checkModes("", input.branch, input.fork === false || input.forkRepo === false, input.keepAgents === true || input.keepAgent === true);
+  checkModes("", input.branch?.trim(), input.fork === false || input.forkRepo === false, input.keepAgents === true || input.keepAgent === true, input.collect);
   if (defaultTarget !== null) checkTarget(defaultTarget, "target");
   for (const item of items) {
-    checkModes(`items[${item.idx}].`, item.branch, Boolean(item.forkExplicitFalse), item.keepAgent);
+    checkModes(`items[${item.idx}].`, item.branch, Boolean(item.forkExplicitFalse), item.keepAgent, item.collect);
     if (item.target !== null) checkTarget(item.target, `items[${item.idx}].target`);
   }
 }

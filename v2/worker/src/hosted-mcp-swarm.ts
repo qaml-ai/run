@@ -45,7 +45,7 @@ const RESULT_MAX_LIMIT = 200;
 
 /** The server instructions' line about swarms and task control (appended to hosted-mcp.ts's). */
 export const SWARM_MCP_INSTRUCTIONS =
-  `- Parallel work: fan_out({ prompt: "... ${ITEM_PLACEHOLDER} ...", items, repo?, budgetUsd }) runs one cloud worker per item (at most ${FAN_OUT_MAX_ITEMS}, ${FAN_OUT_DEFAULT_CONCURRENCY} at a time by default, $${FAN_OUT_DEFAULT_BUDGET_USD} budget by default) and returns taskId swarm:<id>. Pass repo ("repo_*", GitHub "owner/name", or { id?, github?, ref?, credential? }; requires repo:read) to give each worker its own shallow fork mounted at /workspace (no .git or credentials; push a local folder first with camelrun repo push). Workers use preset ${FAN_OUT_DEFAULT_PRESET} by default (bash and files in its sandbox plus web tools); camelrun/research is web-only and camelrun/plain has no tools. Poll task_status({ taskId, cursor }) for progress and newly finished items, then task_result({ taskId }) for the table (including branch & diffStat when repo is set) and task_item({ taskId, index, includeDiff?, diffMaxBytes? }) for one item's output and bounded diff (40 KB max). task_cancel({ taskId }) stops one task; cancel_all({ confirm: true }) stops everything running on the account.`;
+  `- Parallel work: fan_out({ prompt: "... ${ITEM_PLACEHOLDER} ...", items, repo?, branch?, collect?, collectTo?, budgetUsd }) runs one cloud worker per item (at most ${FAN_OUT_MAX_ITEMS}, ${FAN_OUT_DEFAULT_CONCURRENCY} at a time by default, $${FAN_OUT_DEFAULT_BUDGET_USD} budget by default) and returns taskId swarm:<id>. Pass repo ("repo_*", GitHub "owner/name", or { id?, github?, ref?, credential? }; requires repo:read) to give each worker its own shallow fork mounted at /workspace (no .git or credentials; push a local folder first with camelrun repo push). For collected paths use a definition with shared repoId and repo:write. Top-level repo forks reject collect. Workers use preset ${FAN_OUT_DEFAULT_PRESET} by default (bash and files in its sandbox plus web tools); camelrun/research is web-only and camelrun/plain has no tools. Poll task_status({ taskId, cursor }) for progress and newly finished items, then task_result({ taskId }) for the table (including branch & diffStat when repo is set) and task_item({ taskId, index, includeDiff?, diffMaxBytes? }) for one item's output and bounded diff (40 KB max). task_cancel({ taskId }) stops one task; cancel_all({ confirm: true }) stops everything running on the account.`;
 
 export interface McpExtraLike {
   signal: AbortSignal;
@@ -172,6 +172,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
   d.register("fan_out", "Fan out work to parallel cloud workers",
     `Run one prompt over a list of items with parallel cloud workers (a swarm; see run_workflow for steps): each item gets its own worker, and its prompt is the template with ${ITEM_PLACEHOLDER} replaced by the item (or the item appended after a blank line when the template has no ${ITEM_PLACEHOLDER}). ` +
     `At most ${FAN_OUT_MAX_ITEMS} items per call (split longer lists over several calls). Returns at once (or after waitSeconds, at most ${MAX_WAIT_SECONDS}) with taskId swarm:<id> and progress; poll task_status { taskId, cursor }, then task_result { taskId }. ` +
+    `Use branch to select a worker branch. With a shared definition repoId and repo:write, collect copies matching files to the default branch under collectTo or collected/<child>. Top-level repo forks reject collect (collect_cross_lineage_unsupported). ` +
     `Workers: preset, one of ${presets}; or a definition of yours. model overrides the model. ` +
     `budgetUsd caps the whole swarm's spend (default $${FAN_OUT_DEFAULT_BUDGET_USD}, at most $${FAN_OUT_MAX_BUDGET_USD}): new workers stop starting once it is spent. concurrency defaults to ${FAN_OUT_DEFAULT_CONCURRENCY}. Results are kept 30 days.`,
     {
@@ -181,6 +182,9 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       preset: z.string().min(1).optional().describe(`Worker preset (default ${FAN_OUT_DEFAULT_PRESET}, which can run commands; camelrun/research for web-only lookups; camelrun/plain for no tools)`),
       definition: z.string().min(1).optional().describe("Worker definition slug (replaces preset)"),
       model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's or definition's, else the account default; $1 starter credit covers azure/gpt-6-luna)"),
+      branch: z.string().optional().describe("Default 'new' creates a worker branch. 'inherit' / 'shared' reuses the source branch, 'none' skips inheritance, or name a ref under refs/heads/sub/."),
+      collect: z.array(z.string()).optional().describe("Worker-relative paths or globs to copy back by blob hash within one repository lineage. Requires repo:read and repo:write."),
+      collectTo: z.string().optional().describe("Destination directory relative to the host branch root (default collected/<child>, '.' for root). Requires nonempty collect."),
       repo: z.union([
         z.string().min(1),
         z.strictObject({
@@ -224,7 +228,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
     { scope: "agent:run" });
 
   d.register("task_result", "Task result",
-    `A task's result by taskId. For swarm:<id> (fan_out), a page of its table: index, status, a summary of up to 400 characters and the cost of each item, with nextCursor (an item index) while more remain; task_item { taskId, index } reads one item (bounded to 40 KB). For run:<agentKey>:<runId>, the run's reply, structured output, usage and status (as get_run).`,
+    `A task's result by taskId. For swarm:<id> (fan_out), a page of its table: index, status, a summary of up to 400 characters and the cost of each item, collected paths when collect was used, with nextCursor (an item index) while more remain; task_item { taskId, index } reads one item (bounded to 40 KB). For run:<agentKey>:<runId>, the run's reply, structured output, usage and status (as get_run).`,
     {
       taskId: taskIdParam.describe("Task handle: swarm:, run: or workflow:"),
       cursor: z.number().int().min(0).optional().describe("Swarm item index (previous nextCursor)"),
@@ -243,7 +247,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
     { scope: "agent:read" });
 
   d.register("task_item", "Task item",
-    "Read one item of a swarm (fan_out): its text, structured output, files changed (at most 50 paths, caches omitted and counted in filesChangedCount/filesChangedHidden), repoId, branch, forkCommit, headCommit, diffStat, skipped, optional unified diff (requires repo:read; default on up to 16 KB, max 32 KB), usage, cost, error and worker ids. Replies stay under 40 KB of JSON with taskId, index and status first; truncated names any shortened fields and where to read the full item.",
+    "Read one item of a swarm (fan_out): its text, structured output, collected paths when collect was used, files changed (at most 50 paths, caches omitted and counted in filesChangedCount/filesChangedHidden), repoId, branch, forkCommit, headCommit, diffStat, skipped, optional unified diff (requires repo:read; default on up to 16 KB, max 32 KB), usage, cost, error and worker ids. Replies stay under 40 KB of JSON with taskId, index and status first; truncated names any shortened fields and where to read the full item.",
     {
       taskId: taskIdParam.describe("Task handle: swarm:<id>"),
       index: z.number().int().min(0).describe("Zero-based fan_out index"),
@@ -269,6 +273,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
           text: itemRest,
           output: itemRest,
           metadata: itemRest,
+          collected: itemRest,
           summary: itemRest,
           diff: itemDiffRest,
           filesChanged: "at most 50 paths are listed anywhere; filesChangedCount and filesChangedHidden count the rest",
