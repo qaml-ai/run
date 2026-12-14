@@ -6,6 +6,7 @@ import {
   CamelRunError, type AccountSettings, type AccountSettingsPatch, type AddCreditsInput, type AgentConfig, type AgentDeleteOptions, type AgentDeletion, type AgentDefinition, type AgentListPage, type AgentSummary, type ByteStreamLike, type ListAgentsOptions,
   type ApiToken, type BillingInfo, type BillingOptions, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
   type DecisionRequest, type DecisionResult, type DefinitionConfig, type DockerfileTranslation, type FetchLike, type SandboxLayout,
+  type OtelExportInput, type OtelExportView,
   type GenerateImageInput, type ImageRecord, type ListModelsOptions, type ListSkillsOptions, type ModelInfo, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoBlobUploadData, type RepoBlobUploadOptions, type RepoBlobUploadResult, type RepoCommit,
   type RepoDiffOptions, type RepoDiffResult, type RepoEntry, type RepoForkInput, type RepoGrepMatch, type RepoInfo, type RepoLeaseRefInput,
   type RepoLeaseRefResult, type RepoPutFile, type RepoReadResult, type RepoSyncFileEntry, type RepoSyncOptions, type RepoSyncResult, type RepoTokenCreateInput, type RepoTokenCreated, type RepoTokenRevokeResult, type RepoTokenSummary, type RepoUpdateRefInput, type RepoUpdateRefResult,
@@ -552,6 +553,18 @@ export class CamelRun {
     requestJson: (method, path, body, init) => this.requestJson(method, path, body, init),
     requestRaw: (method, path, init) => this.requestRaw(method, path, init),
   });
+
+  /** Manage OTLP/HTTP trace export for the account or a single agent override. Requires admin. */
+  readonly otel = {
+    get: (agentId?: string): Promise<OtelExportView> =>
+      this.requestJson("GET", `/v2/otel${buildQuery({ agentId })}`),
+    set: (input: OtelExportInput, agentId?: string): Promise<OtelExportView> =>
+      this.requestJson("PUT", `/v2/otel${buildQuery({ agentId })}`, input),
+    delete: (agentId?: string): Promise<OtelExportView> =>
+      this.requestJson("DELETE", `/v2/otel${buildQuery({ agentId })}`),
+    test: (agentId?: string): Promise<OtelExportView> =>
+      this.requestJson("POST", `/v2/otel/test${buildQuery({ agentId })}`),
+  };
 
   readonly webhooks = {
     create: (input: { url: string; events?: string[]; secret?: string }): Promise<WebhookEndpoint> => this.requestJson("POST", "/v2/webhooks", input),

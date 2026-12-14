@@ -8,6 +8,7 @@ export const vaultSites: Record<VaultNamespace, Record<string, readonly string[]
     provider_keys: ["sealed_api_key", "sealed_headers_json"],
     scoped_provider_keys: ["sealed_api_key", "sealed_headers_json"],
     webhooks: ["sealed_secret"],
+    otel_config: ["sealed_headers"],
     task_notify_secrets: ["sealed_secret"],
     cma_webhook_endpoints: ["sealed_secret"],
     channels: ["sealed_secret", "sealed_credentials", "sealed_webhook_secret", "agent_config_json"],
@@ -112,6 +113,7 @@ export function fieldsOf(table: string, col: string, row: SiteRow, tenant: strin
     }
   } else {
     let aad: string | undefined;
+    if (table === "otel_config") aad = `otel:${tenant}:${row.scope}`;
     if (table === "team_invites") aad = String(row.id);
     if (table === "ac_access_keys") {
       const id = String(row.access_key_id);

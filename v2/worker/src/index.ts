@@ -2232,6 +2232,28 @@ const makeMediaGetHandler = (allowSpeech: boolean) => async (c: {
 app.get("/v2/images/:id", makeMediaGetHandler(false));
 app.get("/v2/media/:id", makeMediaGetHandler(true));
 
+// A missed agent selector would change export for the whole account. Reject ambiguous scopes.
+function otelRoute(action: "get" | "set" | "delete" | "test") {
+  return tenantRoute("admin", { disallowOAuth: true }, async (c, auth) => {
+    const query = [...new URL(c.req.url).searchParams];
+    const agentId = query[0]?.[1];
+    if (query.length && (query.length !== 1 || query[0][0] !== "agentId" || !agentId?.trim())) {
+      throw apiError("invalid_request", "Use only ?agentId=<id> for an override or omit the query for the account");
+    }
+    const input = action === "get" ? {} : await readOptionalJson(c);
+    if (action !== "set" && Object.keys(input).length) {
+      throw apiError("invalid_request", "Use the agentId query parameter and omit the body");
+    }
+    const tenant = getTenantStub(c.env, auth.tenantId);
+    return c.json(await callTenantRpcOrPending("otelExport", () => tenant.otelExport(action, agentId, input)));
+  });
+}
+
+app.get("/v2/otel", otelRoute("get"));
+app.put("/v2/otel", otelRoute("set"));
+app.delete("/v2/otel", otelRoute("delete"));
+app.post("/v2/otel/test", otelRoute("test"));
+
 // The task notification secret (lib/task-notify.ts): signs every `notify: { webhook }` delivery of this account. The
 // account's own key or an admin's (scope `admin`): never an OAuth session, a team member's key or a narrower scoped key,
 // so never a local agent's MCP session.

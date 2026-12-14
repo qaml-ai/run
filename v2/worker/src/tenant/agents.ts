@@ -1,6 +1,8 @@
 import { normalizeRunLimitsConfig, type RunLimitsConfig } from "../lib/run-limits.ts";
 // TenantDO agent index and definitions, run slots and leases, browser sessions, rate limits and run preparation.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
+import { deleteDestination, enqueueTrace } from "./otel.ts";
+import { isOtelEnabled } from "./otel-outbox.ts";
 import { indexRunReport } from "./runs-index.ts";
 import type { AdmissionOrigin } from "../admission-events.ts";
 import { markRefusal, recordAdmissionEventSync, recordRefusalOnThrow } from "./admission-events.ts";
@@ -746,7 +748,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
   return {
     tenantId: profile.id,
     balanceUsd: profile.balanceUsd,
-    ...(typeof params.input.prompt === "string" ? { billing: billingSnapshot(t, profile, settings.starterCreditUsd) } : {}),
+    ...(typeof params.input.prompt === "string" ? { billing: billingSnapshot(t, profile, settings.starterCreditUsd, txResult.agentId) } : {}),
     created: txResult.created,
     agentId: txResult.agentId,
     canReceiveAgentToken: allowAgentToken,
@@ -910,7 +912,7 @@ export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrep
     agentId,
     defaultModel: settings.defaultModel,
     balanceUsd: profile.balanceUsd,
-    ...(params.operation === "run" ? { billing: billingSnapshot(t, profile, settings.starterCreditUsd) } : {}),
+    ...(params.operation === "run" ? { billing: billingSnapshot(t, profile, settings.starterCreditUsd, agentId) } : {}),
     slotAcquired,
     ...(activeBusyAgents !== undefined ? { activeBusyAgents } : {}),
     prefetchedProvider,
@@ -993,8 +995,9 @@ export async function updateAgentRepo(t: Tenant, agentId: string, repoId: string
   );
 }
 
-function billingSnapshot(t: Tenant, profile: TenantProfile, starterCreditUsd: number): PlatformBilling & { runLimits: RunLimitsConfig | null } {
+function billingSnapshot(t: Tenant, profile: TenantProfile, starterCreditUsd: number, agentId: string): PlatformBilling & { runLimits: RunLimitsConfig | null; otel?: boolean } {
   return {
+    ...(isOtelEnabled(t.ctx.storage.sql, agentId) ? { otel: true } : {}),
     runLimits: t.ctx.storage.kv.get<RunLimitsConfig>("runLimits") ?? null,
     balanceUsd: profile.balanceUsd,
     monthlyCapUsd: profile.monthlyCapUsd,
@@ -1016,6 +1019,7 @@ function applyRunReportsSync(t: Tenant, agentId: string, reports: RunReport[], n
     const { runId, status, at, seq } = report;
     const code = status === "failed" || status === "cancelled" ? report.errorCode?.slice(0, 64) ?? null : null;
     const provider = status === "failed" && code === "model_error" ? report.providerError?.slice(0, 64) ?? null : null;
+    enqueueTrace(t, agentId, report, now);
     indexRunReport(sql, agentId, report, code, provider, now);
     if (status === "failed") {
       const inserted = sql.exec(
@@ -1209,6 +1213,10 @@ export async function deleteAgentIndex(t: Tenant, agentId: string): Promise<void
     const sql = t.ctx.storage.sql;
     // Like usage and ledger records, runs_index (~250 B/row) survives deletion. Tenant purge is deferred to M10.
     sql.exec("DELETE FROM agents_index WHERE id = ?", agentId);
+    deleteDestination(sql, agentId);
+    // The outbox reads calls from the agent. Its account deliveries can no longer be retried.
+    const lost = sql.exec("DELETE FROM otel_outbox WHERE agent_id=?", agentId).rowsWritten;
+    if (lost) sql.exec("UPDATE otel_config SET dropped=dropped+?, last_error='agent deleted' WHERE scope=''", lost);
     sql.exec("DELETE FROM agent_run_failures WHERE agent_id = ?", agentId);
     // A channel that answered as this agent stops, and says why (#1388). Its ChannelDO learns it at its next message.
     disableAgentChannelsSync(t, agentId);

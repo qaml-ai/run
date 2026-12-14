@@ -20,6 +20,7 @@ export interface TenantInternals {
   readonly bindingPending: { abortScheduled?: boolean };
   readonly autoTopUp: AutoTopUp;
   schemaReady: boolean;
+  otelDraining?: boolean;
   readonly alarmJobs: AlarmJobs;
   /** Jobs running in this isolate, with the earliest time a caller asked for while each ran. */
   readonly runningJobs: Map<string, number | null>;

@@ -7,6 +7,7 @@ import { recordCamelRunAnalytics } from "./analytics.ts";
 import { AutoTopUp, AUTO_TOP_UP_JOB, type AutoTopUpAction, type AutoTopUpAuth } from "./auto-top-up.ts";
 import { vaultKeyStatus } from "./crypto.ts";
 import { newActivation } from "./lib/isolate-first.ts";
+import { otelExport } from "./tenant/otel.ts";
 import type { RunReport } from "./pi/run-report-outbox.ts";
 import type { ChannelRuntimeConfig } from "./channels/types.ts";
 import * as cmaWebhooks from "./compat/anthropic/webhook-store.ts";
@@ -139,7 +140,7 @@ export class TenantDO extends DurableObject<Env> {
   patchSettings(patch: AccountSettingsPatch) { return accounts.patchSettings(tenant(this), patch); }
   updateSettings(patch: { defaultModel?: string | null }) { return this.patchSettings(patch); }
   getMe(): ReturnType<typeof accounts.getMe> { return accounts.getMe(tenant(this)); }
-  getProfile(): ReturnType<typeof accounts.getProfile> { return accounts.getProfile(tenant(this)); }
+  getProfile(agentId?: string): ReturnType<typeof accounts.getProfile> { return accounts.getProfile(tenant(this), agentId); }
   protected makeAlarmJobsDue(): Promise<void> { return runtime.makeAlarmJobsDue(tenant(this)); }
   mockModelsAllowed(): Promise<boolean> { return abuse.mockModelsAllowed(tenant(this)); }
   getAbuseRegistration(tenantId:string): Promise<AbuseIdentity|null|undefined> { return abuse.getAbuseRegistration(tenant(this), tenantId); }
@@ -395,6 +396,9 @@ export class TenantDO extends DurableObject<Env> {
   async summarizeRuns(query: RunsSummaryQuery) {
     accounts.requireProfile(tenant(this));
     return summarize(this.ctx.storage.sql, query);
+  }
+  otelExport(action: "get" | "set" | "delete" | "test", agentId?: string, input?: unknown) {
+    return otelExport(tenant(this), action, agentId, input);
   }
   reportRunStates(agentId: string, reports: RunReport[]): Promise<void> { return agents.reportRunStates(tenant(this), agentId, reports); }
 

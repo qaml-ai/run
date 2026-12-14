@@ -30,9 +30,11 @@ import { type ActiveRunRow, type ActiveRunTracker, BG, type RunProgressEvent } f
 import { hasModelOutput, markRunSpeed } from "./run-speed.ts";
 import { flushSettlement } from "./engine-billing.ts";
 import { recordEntryMeta } from "./engine-history.ts";
+import { captureTool } from "../otel-encoder.ts";
 import { runVerification } from "./engine-verify.ts";
 
 interface PiRunProgress {
+  otel?: boolean;
   runLimits?: ActiveRunTracker["runLimits"];
   limitError?: ActiveRunTracker["limitError"];
   lastEntryId: number;
@@ -288,6 +290,7 @@ export function rehydrateTracker(t: Engine, row: ActiveRunRow): ActiveRunTracker
   }
   return {
     runId: row.id,
+    otel: progress?.otel,
     billingKeyScope: row.billing_key_scope,
     billingModel: concreteModelId(row.billing_model ?? t.host.getConfig().model, t.host.env),
     needsLegacyDefault: requestsDefaultModel(row.billing_model ?? t.host.getConfig().model),
@@ -368,11 +371,12 @@ export async function waitForActiveSettlement(t: Engine): Promise<void> {
   }
 }
 
-function serializeStreamProgress(tracker: ActiveRunTracker): string | null {
+export function serializeStreamProgress(tracker: ActiveRunTracker): string | null {
   if (tracker.lastEntryId === null) return null;
   const hasDelegatedRunCosts = Object.keys(tracker.delegatedRunCosts).length > 0;
   const hasReservedDelegatedCosts = Object.keys(tracker.reservedDelegatedCosts).length > 0;
   return JSON.stringify({
+    otel: tracker.otel,
     runLimits: tracker.runLimits,
     limitError: tracker.limitError ?? tracker.spendLimitError,
     lastEntryId: tracker.lastEntryId,
@@ -547,6 +551,7 @@ export function addToolStart(t: Engine, tracker: ActiveRunTracker, events: RunPr
   if (tracker.openToolCalls.has(data.callId) || tracker.seenToolEnds.has(data.callId)) return;
   markRunSpeed(tracker, "firstToolMs");
   tracker.openToolCalls.add(data.callId);
+  if (tracker.otel) captureTool(t.host.ctx.storage.sql, tracker.runId, data);
   const sensitive = isSensitiveMcpTool(data.name);
   const safeData = sensitive && data.args !== undefined
     ? { ...data, args: redactSensitiveToolArgs(data.args) }
@@ -565,6 +570,7 @@ export function addToolEnd(t: Engine, tracker: ActiveRunTracker, events: RunProg
   if (tracker.seenToolEnds.has(data.callId)) return;
   tracker.seenToolEnds.add(data.callId);
   tracker.openToolCalls.delete(data.callId);
+  if (tracker.otel) captureTool(t.host.ctx.storage.sql, tracker.runId, data);
   tracker.toolCalls.push({ id: data.callId, name: data.name, ok: data.ok });
   const sensitive = isSensitiveMcpTool(data.name);
   const safeData = sensitive && data.error !== undefined

@@ -11,13 +11,15 @@ import { replayTeamSync, TEAM_SYNC_JOB } from "./team-members.ts";
 import { END_SESSIONS_JOB, retryAccountSessionsEnd, type SessionRotation } from "./account-sessions.ts";
 import { abuseAlarm } from "./abuse.ts";
 import { readProfileOrNull } from "./accounts.ts";
+import { startTraceDrain } from "./otel.ts";
+import { ensureOtelSchema } from "./otel-outbox.ts";
 import { drainTenantWebhookOutbox } from "./cma-webhooks.ts";
 import { adoptLegacyAutomationSchedules, fireCompatTimers } from "./compat.ts";
 import { resolvePendingCosts } from "./ledger.ts";
 import { ensureOpsAggregates } from "./ops.ts";
 import { ensureAdmissionQueueSchema, runAdmissionQueueAlarm } from "./admission-queue.ts";
 import { drainObsOutbox, ensureObsOutboxSchema } from "./obs-outbox.ts";
-import { FREEBUFF_CONVERSION_JOB, TENANT_ABUSE_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_OBS_OUTBOX_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, TENANT_REPO_DELETIONS_JOB, TENANT_REPO_TOKENS_SWEEP_JOB, TENANT_WEBHOOK_OUTBOX_JOB, type TenantAlarmJobId } from "./shared.ts";
+import { FREEBUFF_CONVERSION_JOB, TENANT_ABUSE_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_OBS_OUTBOX_JOB, TENANT_OTEL_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, TENANT_REPO_DELETIONS_JOB, TENANT_REPO_TOKENS_SWEEP_JOB, TENANT_WEBHOOK_OUTBOX_JOB, type TenantAlarmJobId } from "./shared.ts";
 import { drainPendingRepoLineageDeletions } from "./repos.ts";
 import { isTenantBindingPending } from "../lib/transfer-window.ts";
 
@@ -321,6 +323,7 @@ export function ensureSql(t: Tenant): void {
     ["consecutive_failures", "INTEGER NOT NULL DEFAULT 0"],
   ]);
   cmaWebhooks.ensureCmaWebhookSchema(sql);
+  ensureOtelSchema(sql);
   // `headerSealState` of each stored config (V2-L16): the key ids that sealed its MCP and webhook header values,
   // "plain" while any is plain, "" none. NULL: written by code from before sealing, not yet checked.
   ensureColumns(sql, "definitions", [["headers_sealed_by", "TEXT"]]);
@@ -567,6 +570,7 @@ export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutc
     else if (id === AUTO_TOP_UP_JOB) next = await t.autoTopUp.run();
     else if(id===TENANT_PENDING_COSTS_JOB) next=await resolvePendingCosts(t);
     else if(id===TENANT_COMPAT_TIMERS_JOB) next=await fireCompatTimers(t);
+    else if(id===TENANT_OTEL_JOB) next=startTraceDrain(t);
     else if(id===TENANT_WEBHOOK_OUTBOX_JOB) next=await drainTenantWebhookOutbox(t);
     else if(id===TENANT_ADMISSION_QUEUE_JOB) next=await runAdmissionQueueAlarm(t);
     else if(id===TENANT_OBS_OUTBOX_JOB) next=await drainObsOutbox(t);

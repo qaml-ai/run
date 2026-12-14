@@ -8,10 +8,10 @@ type Receipt = Omit<RunResponseUsage, "index">;
 // V2-L39: the billing hook also sees failed generations and compaction summaries missing from history.
 export function recordRunResponses(
   sql: SqlStorage, runId: string, event: BillingUsageEvent, byok: boolean,
-  costUsd: number, costSource: Receipt["costSource"],
+  costUsd: number, costSource: Receipt["costSource"], trace = false,
 ): void {
   const attempts = event.attempts ?? [event];
-  for (const ev of attempts) {
+  for (const [index, ev] of attempts.entries()) {
     // Retries are billed together. Attribute the first attempt at its own rate and the
     // remainder to the retry, preserving the run's rounding and any combined pricing tier.
     const price = ev === event ? { costUsd, costSource }
@@ -30,7 +30,13 @@ export function recordRunResponses(
       // These charges settle independently in TenantDO and never enter run.usage.costUsd.
       ...(!byok && (ev.costPending || ev.costUnknown) ? { costPending: true } : {}),
     };
-    sql.exec("INSERT INTO run_responses (run_id, usage_json) VALUES (?1, ?2)", runId, JSON.stringify(receipt));
+    // Private timing for the OTLP reader. The public receipt and its total are unchanged.
+    const timing = trace ? JSON.stringify({
+      started: ev.startedAt, ended: ev.endedAt ?? Date.now(), stopReason: ev.stopReason,
+      attempt: event.attempts && index + 1, reasoningRetried: event.reasoningRetried,
+      hasReasoning: ev.reasoningTokens !== undefined,
+    }) : null;
+    sql.exec("INSERT INTO run_responses (run_id, usage_json, trace_json) VALUES (?1, ?2, ?3)", runId, JSON.stringify(receipt), timing);
     costUsd = usd(costUsd - receipt.costUsd);
   }
 }

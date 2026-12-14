@@ -163,6 +163,7 @@ export type RunProgressEvent =
   | { type: "tool_call_start" | "tool_call_end"; data: Record<string, unknown> };
 
 export interface ActiveRunTracker {
+  otel?: boolean;
   runId: string;
   billingModel: string;
   needsLegacyDefault?: boolean;
