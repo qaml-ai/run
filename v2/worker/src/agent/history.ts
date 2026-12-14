@@ -1,5 +1,6 @@
 // AgentDO history: import, reads, compaction, reset and fork.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import { computeConfigHash } from "../lib/config-hash.ts";
 import type { Agent } from "./context.ts";
 import { CamelFsClient, forkTrackedRepo } from "../camelfs.ts";
 import { mintAgentToken, randomId, sealSecret, vaultKeys } from "../crypto.ts";
@@ -351,18 +352,6 @@ export async function forkAgent(t: Agent, body?: {
   const sealedToken = await sealSecret(agentToken, vaultKeys(t.env));
   const now = Date.now();
 
-  await tenantStub.upsertAgentIndex({
-    id: newAgentId,
-    key: newKey,
-    tokenHash,
-    sealedToken,
-    model: sourceCfg.model,
-    keyScope: sourceCfg.keyScope,
-    repoId: forkedRepoId,
-    branch: forkedBranch,
-    definitionSlug: sourceCfg.definition ?? null,
-  });
-
   // Header values travel opened (the child may still run code from before sealing) and the child seals its own.
   // GitHub repos are not carried over: their sealed tokens belong to the source agent (one owner per token row). The
   // fork's workspace keeps the clones; attaching them again (`githubRepos`) gives the fork tokens of its own.
@@ -385,6 +374,19 @@ export async function forkAgent(t: Agent, body?: {
     createdAt: now,
     updatedAt: now,
   };
+
+  await tenantStub.upsertAgentIndex({
+    id: newAgentId,
+    key: newKey,
+    tokenHash,
+    sealedToken,
+    model: sourceCfg.model,
+    configHash: computeConfigHash(followsDefault ? { ...forkedConfig, model: "camelrun/default" } : forkedConfig),
+    keyScope: sourceCfg.keyScope,
+    repoId: forkedRepoId,
+    branch: forkedBranch,
+    definitionSlug: sourceCfg.definition ?? null,
+  });
 
   // The history streams into the forked DO one bounded page per RPC; the whole conversation is
   // never in this DO's memory or in one RPC payload.

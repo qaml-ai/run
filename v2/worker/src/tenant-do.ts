@@ -1,3 +1,5 @@
+import { listRuns, summarize } from "./tenant/runs-index.ts";
+import type { RunsListQuery, RunsSummaryQuery } from "./runs-observability.ts";
 import { DurableObject } from "cloudflare:workers";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { AutoTopUp, AUTO_TOP_UP_JOB, type AutoTopUpAction, type AutoTopUpAuth } from "./auto-top-up.ts";
@@ -334,7 +336,7 @@ export class TenantDO extends DurableObject<Env> {
   authorizeAndPrepareNewAgent(params: PrepareAgentParams): Promise<PreparedAgent> { return agents.authorizeAndPrepareNewAgent(tenant(this), params); }
   authorizeAndPrepareRun(params: agents.AuthorizeAndPrepareRunParams): Promise<agents.AuthorizeAndPrepareRunResult> { return agents.authorizeAndPrepareRun(tenant(this), params); }
   upsertAgentIndex(entry: Parameters<typeof agents.upsertAgentIndex>[1]): Promise<void> { return agents.upsertAgentIndex(tenant(this), entry); }
-  updateAgentModel(agentId: string, model: string, revision: number, keyScope?: string | null): Promise<void> { return agents.updateAgentModel(tenant(this), agentId, model, revision, keyScope); }
+  updateAgentModel(agentId: string, model: string, revision: number, keyScope?: string | null, configHash?: string): Promise<void> { return agents.updateAgentModel(tenant(this), agentId, model, revision, keyScope, configHash); }
   updateAgentRepo(agentId: string, repoId: string | null, branch: string): Promise<void> { return agents.updateAgentRepo(tenant(this), agentId, repoId, branch); }
   registerSwarm(input: Parameters<typeof swarms.registerSwarm>[1]): ReturnType<typeof swarms.registerSwarm> { return swarms.registerSwarm(tenant(this), input); }
   getSwarmIndex(swarmId: string): ReturnType<typeof swarms.getSwarmIndex> { return swarms.getSwarmIndex(tenant(this), swarmId); }
@@ -350,6 +352,14 @@ export class TenantDO extends DurableObject<Env> {
   getTaskNotifySecret(): Promise<string> { return taskControl.getTaskNotifySecret(tenant(this)); }
   revealTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.revealTaskNotifySecret(tenant(this)); }
   rotateTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.rotateTaskNotifySecret(tenant(this)); }
+  async queryRuns(query: RunsListQuery) {
+    accounts.requireProfile(tenant(this));
+    return listRuns(this.ctx.storage.sql, query);
+  }
+  async summarizeRuns(query: RunsSummaryQuery) {
+    accounts.requireProfile(tenant(this));
+    return summarize(this.ctx.storage.sql, query);
+  }
   reportRunStates(agentId: string, reports: RunReport[]): Promise<void> { return agents.reportRunStates(tenant(this), agentId, reports); }
 
   async listAgents(): Promise<AgentListEntry[]>;

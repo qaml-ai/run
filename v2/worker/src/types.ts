@@ -547,6 +547,8 @@ export interface DelegateConfig {
 export type AgentEngine = "pi";
 
 export interface AgentConfig {
+  /** Projected by getState. */
+  configHash?: string;
   id: string;
   tenantId: string;
   key: string;
@@ -854,6 +856,7 @@ export interface RunErrorShape {
 }
 
 export interface RunRecord {
+  configHash?: string;
   id: string;
   agentId: string;
   actor?: string;

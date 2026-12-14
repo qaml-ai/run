@@ -1,5 +1,6 @@
 // TenantDO agent index and definitions, run slots and leases, browser sessions, rate limits and run preparation.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
+import { indexRunReport } from "./runs-index.ts";
 import type { Tenant } from "./context.ts";
 import { isRunReport, type RunReport } from "../pi/run-report-outbox.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
@@ -862,6 +863,7 @@ export async function upsertAgentIndex(t: Tenant, entry: {
     key: string;
     tokenHash: string;
     sealedToken: string;
+    configHash?: string;
     model: string;
     keyScope?: string | null;
     repoId: string | null;
@@ -871,10 +873,11 @@ export async function upsertAgentIndex(t: Tenant, entry: {
   requireProfile(t);
   const now = Date.now();
   t.ctx.storage.sql.exec(
-    `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, created_at, updated_at, agent_key_lc)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?12)
+    `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, created_at, updated_at, agent_key_lc, config_hash)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?12, ?13)
        ON CONFLICT(id) DO UPDATE SET
          model = excluded.model,
+         config_hash = COALESCE(excluded.config_hash, agents_index.config_hash),
          key_scope = CASE WHEN ?11 THEN excluded.key_scope ELSE agents_index.key_scope END,
          repo_id = excluded.repo_id,
          branch = excluded.branch,
@@ -892,26 +895,29 @@ export async function upsertAgentIndex(t: Tenant, entry: {
     now,
     entry.keyScope === undefined ? 0 : 1,
     foldAgentKey(entry.key),
+    entry.configHash ?? null,
   );
 }
 
-export async function updateAgentModel(t: Tenant, agentId: string, model: string, revision: number, keyScope?: string | null): Promise<void> {
+export async function updateAgentModel(t: Tenant, agentId: string, model: string, revision: number, keyScope?: string | null, configHash?: string): Promise<void> {
   requireProfile(t);
   if (keyScope !== undefined) {
     t.ctx.storage.sql.exec(
-      "UPDATE agents_index SET model = ?1, model_revision = ?2, key_scope = ?3 WHERE id = ?4 AND model_revision <= ?2",
+      "UPDATE agents_index SET model = ?1, model_revision = ?2, key_scope = ?3, config_hash = COALESCE(?5, config_hash) WHERE id = ?4 AND model_revision <= ?2",
       model,
       revision,
       keyScope?.trim() || null,
       agentId,
+      configHash ?? null,
     );
     return;
   }
   t.ctx.storage.sql.exec(
-    "UPDATE agents_index SET model = ?1, model_revision = ?2 WHERE id = ?3 AND model_revision <= ?2",
+    "UPDATE agents_index SET model = ?1, model_revision = ?2, config_hash = COALESCE(?4, config_hash) WHERE id = ?3 AND model_revision <= ?2",
     model,
     revision,
     agentId,
+    configHash ?? null,
   );
 }
 
@@ -948,6 +954,7 @@ function applyRunReportsSync(t: Tenant, agentId: string, reports: RunReport[], n
     const { runId, status, at, seq } = report;
     const code = status === "failed" || status === "cancelled" ? report.errorCode?.slice(0, 64) ?? null : null;
     const provider = status === "failed" && code === "model_error" ? report.providerError?.slice(0, 64) ?? null : null;
+    indexRunReport(sql, agentId, report, code, provider, now);
     if (status === "failed") {
       const inserted = sql.exec(
         `INSERT OR IGNORE INTO agent_run_failures (run_id, agent_id, at, error_code)
@@ -958,9 +965,10 @@ function applyRunReportsSync(t: Tenant, agentId: string, reports: RunReport[], n
     }
     sql.exec(
       `UPDATE agents_index SET last_run_id = ?1, last_run_status = ?2, last_run_at = ?3, last_run_error_code = ?4,
-           last_run_provider_error = ?5, last_run_seq = ?6, updated_at = MAX(updated_at, ?3)
+           last_run_provider_error = ?5, last_run_seq = ?6, updated_at = MAX(updated_at, ?3),
+           config_hash = CASE WHEN model_revision <= ?9 THEN COALESCE(?8, config_hash) ELSE config_hash END
          WHERE id = ?7 AND (last_run_seq < ?6 OR ?3 > last_run_at + 60000)`,
-      runId, status, at, code, provider, seq, agentId,
+      runId, status, at, code, provider, seq, agentId, report.configHash ?? null, report.startedAt ?? at,
     );
   }
   if (anyFailureInserted) {
@@ -1138,6 +1146,7 @@ export async function deleteAgentIndex(t: Tenant, agentId: string): Promise<void
   let drainPlan: DrainPlan | null = null;
   t.ctx.storage.transactionSync(() => {
     const sql = t.ctx.storage.sql;
+    // Like usage and ledger records, runs_index (~250 B/row) survives deletion. Tenant purge is deferred to M10.
     sql.exec("DELETE FROM agents_index WHERE id = ?", agentId);
     sql.exec("DELETE FROM agent_run_failures WHERE agent_id = ?", agentId);
     // A channel that answered as this agent stops, and says why (#1388). Its ChannelDO learns it at its next message.

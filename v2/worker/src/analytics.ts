@@ -122,6 +122,7 @@ export interface CamelRunAnalyticsEvent {
   model?: string;
   errorCode?: string;
   errorSummary?: string;
+  configHash?: string;
   definitionSlug?: string;
   billingMode?: "byok" | "platform" | "";
   /** mcp_request only: the MCP protocol version, in blob10 (where run events keep billingMode). */
@@ -315,6 +316,7 @@ export type CamelRunAnalyticsRecord = {
   /** blob17..18: camelFS Durable Object points from schema version 4 ("true", "false" or ""); "" elsewhere. */
   isolate_first: string;
   object_first: string;
+  config_hash: string;
   duration_ms: number;
   input_tokens: number;
   output_tokens: number;
@@ -330,7 +332,7 @@ export type CamelRunAnalyticsRecord = {
   extra: number[];
 };
 
-export const ANALYTICS_RECORD_SCHEMA_VERSION = 4;
+export const ANALYTICS_RECORD_SCHEMA_VERSION = 5;
 
 /** This isolate's long-term copy sends (`analyticsPipelineStats`); failures are also written to Analytics Engine. */
 const pipelineStats = { sent: 0, failed: 0, lastError: "" as string };
@@ -387,6 +389,7 @@ function pipelineOf(target: AnalyticsTarget): Pipeline<CamelRunAnalyticsRecord> 
  *               blob11..14 are "" on these rows.
  * blob17..18 (camelFS Durable Object points from 2026-12-06: camelfs_do_activation, vm_boot): blob17 = isolateFirst,
  *               blob18 = objectFirst, `true` or `false` ("" when not known); blob11..16 are "" on these rows.
+ * blob19 = configHash when supplied (padded through blob18).
  * String limits below are UTF-8 bytes except errorSummary (240 Unicode
  * characters, at most 960 bytes). The first ten blobs total under 1.8 KiB.
  *
@@ -455,6 +458,10 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
       while (point.blobs.length < 16) point.blobs.push("");
       point.blobs.push(boolBlob(input.isolateFirst), boolBlob(input.objectFirst));
     }
+    if (input.configHash) {
+      while (point.blobs.length < 18) point.blobs.push("");
+      point.blobs.push(clipUtf8(input.configHash, 32));
+    }
   } catch {
     return;
   }
@@ -492,6 +499,7 @@ export function analyticsRecordOf(point: { blobs: string[]; doubles: number[] },
     sandbox_size: sandboxSize ?? "",
     isolate_first: isolateFirst ?? "",
     object_first: objectFirst ?? "",
+    config_hash: point.blobs[18] ?? "",
     duration_ms: d[0] ?? 0,
     input_tokens: d[1] ?? 0,
     output_tokens: d[2] ?? 0,

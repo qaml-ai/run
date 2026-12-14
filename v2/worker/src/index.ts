@@ -1,3 +1,4 @@
+import { queryRuns, summarizeRuns } from "./runs-observability.ts";
 import {
   deleteKeyScope,
   deleteProvider,
@@ -1470,6 +1471,12 @@ export async function upsertKeyedAgent(
       : prep.created ? 201 : 200,
   };
 }
+
+app.get("/v2/runs", tenantRoute("agent:read", async (c, auth) =>
+  c.json(await queryRuns(c.env, auth.tenantId, c.req.query()))));
+
+app.get("/v2/runs/summary", tenantRoute("agent:read", async (c, auth) =>
+  c.json(await summarizeRuns(c.env, auth.tenantId, c.req.query()))));
 
 app.get("/v2/agents", tenantRoute("agent:read", async (c, auth) => {
   const tenant = getTenantStub(c.env, auth.tenantId);

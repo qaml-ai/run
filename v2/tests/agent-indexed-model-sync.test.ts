@@ -137,8 +137,8 @@ async function setupHarness(t: TestContext) {
 
   const readIndexRow = (agentId: string) =>
     tenantState.db
-      .prepare("SELECT model, key_scope, model_revision FROM agents_index WHERE id = ?")
-      .get(agentId) as { model: string; key_scope: string | null; model_revision: number } | undefined;
+      .prepare("SELECT model, key_scope, model_revision, config_hash FROM agents_index WHERE id = ?")
+      .get(agentId) as { model: string; key_scope: string | null; model_revision: number; config_hash: string | null } | undefined;
 
   const readSyncJob = (agentId: string) => {
     const state = agentStates.get(agentId)!;
@@ -193,6 +193,8 @@ test("PUT /v2/agents/:key with initialRun updates TenantDO.agents_index before r
   const h = await setupHarness(t);
 
   const created = await (await h.request("/v2/agents/slow-sync", "PUT", { model: "mock/v1" })).json() as { id: string };
+  const firstHash = h.readIndexRow(created.id)?.config_hash;
+  assert.match(firstHash ?? "", /^[0-9a-f]{16}$/);
   assert.equal(h.readIndexRow(created.id)?.model, "mock/v1");
   assert.equal(h.readIndexRow(created.id)?.key_scope, null);
 
@@ -226,6 +228,7 @@ test("PUT /v2/agents/:key with initialRun updates TenantDO.agents_index before r
 
   // Without draining waitUntil, TenantDO.agents_index and GET /v2/agents must ALREADY reflect the new model/keyScope.
   assert.equal(updateCalls, 1);
+  assert.notEqual(h.readIndexRow(created.id)?.config_hash, firstHash);
   assert.equal(h.readIndexRow(created.id)?.model, "mock/v2");
   assert.equal(h.readIndexRow(created.id)?.key_scope, "team-a");
   assert.equal(h.readSyncJob(created.id), undefined, "durable retry job should be cleared once eager sync lands");

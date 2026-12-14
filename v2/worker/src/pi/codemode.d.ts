@@ -91,6 +91,17 @@ export declare namespace fs {
   function readFile(path: string): Promise<string>;
 }
 export declare namespace tools {
+  /**
+   * List tenant runs newest first with status, configuration, usage and timing. Continue with nextCursor.
+   * Filters: agent, status, model, errorCode, configHash, definitionSlug, since, until, limit, cursor.
+   */
+  function query_runs(input: import("../runs-observability.ts").QueryRunsInput): Promise<import("../runs-observability.ts").RunsListResponse>;
+  /**
+   * Summarize tenant runs by model, agent, configHash, errorCode or UTC day over the last 30 days by default.
+   * Filters: agent, status, model, errorCode, configHash, definitionSlug, since, until, limit, groupBy, days.
+   */
+  function summarize_runs(input: import("../runs-observability.ts").SummarizeRunsInput): Promise<import("../runs-observability.ts").RunsSummaryResponse>;
+
   function read(args: { path: string; offset?: number; limit?: number; at?: string }): Promise<string>;
   function write(args: { path: string; content: fs.Content }): Promise<string>;
   /** For a workspace image, returns a data URL suitable for image(). */

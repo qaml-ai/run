@@ -207,6 +207,8 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "POST /v2/sandbox/dockerfile": "utilities_read/translate_dockerfile",
   "PUT /v2/agents/:key": ["upsert_agent","start_agent","configure_agent"],
   "GET /v2/agents": ["list_agents","definition_agents"],
+  "GET /v2/runs": "query_runs",
+  "GET /v2/runs/summary": "summarize_runs",
   "GET /v2/agents/:idOrKey": "get_agent",
   "PATCH /v2/agents/:idOrKey/model": "configure_agent",
   "PATCH /v2/agents/:idOrKey/spend-limit": "configure_agent",

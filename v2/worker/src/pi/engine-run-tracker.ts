@@ -1239,6 +1239,9 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
         tenantId: billingCfg.tenantId,
         agentId: billingCfg.id,
         runId: tracker.runId,
+        configHash: t.host.ctx.storage.sql.exec<{ config_hash: string | null }>(
+          "SELECT config_hash FROM runs WHERE id = ?", tracker.runId,
+        ).one().config_hash ?? undefined,
         status: terminal.status,
         model: tracker.billingModel,
         errorCode: completed ? "" : terminal.error.code,

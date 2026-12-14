@@ -1,3 +1,4 @@
+import { OBSERVABILITY_MCP_DOC, OBSERVABILITY_MCP_INSTRUCTIONS, registerObservabilityTools } from "./hosted-mcp-observability.ts";
 import { tenantKeyAuth } from "./lib/scopes.ts";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -140,6 +141,7 @@ Available topics (call read_docs with topic, or read MCP resource camelrun://doc
 - schedules: Cron, interval, and one-shot agent schedules
 - camelfs: Versioned CamelFS repositories and file tools
 - skills: Tenant-scoped reusable markdown skills
+- observability: Tenant runs, usage and latency
 - evals: User-defined eval sets, A/B eval runs, and comparisons
 - auth: API keys, agent tokens, and RFC 9728 discovery metadata
 - decisions: Classify inputs in codemode, workflows or utilities_run
@@ -280,6 +282,7 @@ return rows.map(row => row.text);
 
 Inside map, use itemWf for steps after an await. With repo, agent uses the repository's coding agent.`,
 
+  observability: OBSERVABILITY_MCP_DOC,
   evals: EVALS_MCP_DOC,
 
   auth: `# Authentication & Discovery
@@ -305,6 +308,7 @@ const CAMELRUN_DOC_META: Record<CamelRunDocTopic, { title: string; description: 
   skills: { title: "Tenant Skills", description: "Tenant-scoped reusable markdown skills and attachment." },
   decisions: { title: "Decisions", description: "Classify inputs in codemode, workflows, hosted MCP and REST." },
   workflows: { title: "CamelRun Workflows", description: "Asynchronous durable cloud workflows (run_workflow)." },
+  observability: { title: "Run observability", description: "Query runs and summarize usage, errors and latency." },
   evals: { title: "Evals and Offline A/B Tests", description: "Versioned eval sets, A/B eval runs, and comparisons." },
   auth: { title: "Authentication & Discovery", description: "API keys, agent tokens, OAuth 2.1, and RFC 9728 metadata." },
 };
@@ -1248,7 +1252,7 @@ export function createTenantMcpServer(
     { name: "camelrun", title: "CamelRun", version: MCP_SERVER_VERSION },
     {
       capabilities: { resources: {}, prompts: {}, logging: {} },
-      instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}`, publicOrigin),
+      instructions: withBaseUrl(`${HOSTED_MCP_INSTRUCTIONS}\n${CODING_MCP_INSTRUCTIONS}\n${SWARM_MCP_INSTRUCTIONS}\n${WORKFLOW_MCP_INSTRUCTIONS}\n${EVALS_MCP_INSTRUCTIONS}\n${OBSERVABILITY_MCP_INSTRUCTIONS}`, publicOrigin),
     },
   );
   registerMcpDocResources(server, publicOrigin, ALL_DOC_TOPICS);
@@ -1469,7 +1473,7 @@ export function createTenantMcpServer(
   register("read_docs", "Read CamelRun docs",
     "Read concise CamelRun v2 API and Hosted MCP documentation. Omit topic for the documentation index.",
     {
-      topic: z.string().optional().describe("Topic name: overview, quickstart, mcp, agents, codemode, decisions, workflows, schedules, camelfs, skills, evals, auth (default: index)"),
+      topic: z.string().optional().describe("Topic name: overview, quickstart, mcp, agents, codemode, decisions, workflows, schedules, camelfs, skills, evals, observability, auth (default: index)"),
       path: z.string().optional().describe("Alias for topic (v1 compatibility, e.g. 'llms.txt' or 'guides/definitions.md')"),
     }, readAnn, async ({ topic, path }) => {
       const raw = (topic ?? path ?? "index").trim().toLowerCase();
@@ -1754,6 +1758,7 @@ export function createTenantMcpServer(
   registerMediaTools({ env, ctx, auth, publicOrigin, register: register as never });
 
   // ---- Evals and A/B tests (hosted-mcp-evals.ts) ----
+  registerObservabilityTools({ env, auth, register: register as never });
   registerEvalTools({ env, auth, register: register as never });
 
   // ---- CamelFS repos, swarm list/delete, and agent maintenance (hosted-mcp-repos.ts) ----

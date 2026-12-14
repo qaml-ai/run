@@ -1,5 +1,6 @@
 // AgentDO init, model and spend-limit updates, fork seeding and state.
 // Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import { computeConfigHash } from "../lib/config-hash.ts";
 import type { Agent } from "./context.ts";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "../analytics.ts";
@@ -373,7 +374,8 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
       throw new ApiError(409, "agent_busy", "The agent was being deleted while its GitHub tokens were sealed; retry the request");
     }
   }
-  const needsIndexSync = Boolean(existing && (incoming.model !== undefined || incoming.keyScope !== undefined));
+  const needsIndexSync = Boolean(t.env.TENANT_DO && (!existing || incoming.model !== undefined ||
+    incoming.keyScope !== undefined || computeConfigHash(existing) !== computeConfigHash(merged)));
   let written: AgentConfig;
   if (needsIndexSync) {
     // Commit config and the durable retry job together so an eviction or transient TenantDO failure cannot leave
@@ -443,6 +445,7 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     const resolved = t.ensurePiEngine().resolveDefaultConfig(written, initialRun?.hints?.defaultModel ?? incoming.defaultModel);
     t.ctx.waitUntil(resolved.then(({ model }) => recordCamelRunAnalytics(t.env, {
       event: "agent_created",
+      configHash: computeConfigHash(written),
       tenantId: written.tenantId,
       agentId: written.id,
       model,
@@ -506,6 +509,7 @@ export async function syncIndexedModel(t: Agent, config: AgentConfig): Promise<v
     config.model,
     config.updatedAt,
     config.keyScope ?? null,
+    computeConfigHash(config),
   );
 }
 
@@ -655,6 +659,7 @@ export async function getState(t: Agent, defaultModel?: string): Promise<
   const historyIndex = cfg.history?.enabled !== false ? t.ensurePiEngine().historyIndexStats() : undefined;
   const defaultMemoryStoreId = readDefaultMemoryStoreId(t);
   return {
+    configHash: computeConfigHash(stored),
     ...(historyIndex ? { historyIndex } : {}),
     ...(defaultMemoryStoreId ? { defaultMemoryStoreId } : {}),
     id: cfg.id,
