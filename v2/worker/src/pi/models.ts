@@ -431,8 +431,8 @@ export interface ResponseCost {
 // MONEY: V2-L33. Capture the two receipts before merging token counts. The engine
 // receives one terminal message, even when both generations need a lookup.
 // V2-L39: keep the individual receipts, without content or error text, until the billing hook runs.
-function receipt({ usage, responseId, stopReason }: AssistantMessage) {
-  return { usage, responseId, stopReason };
+function receipt({ usage, responseId, stopReason, timestamp }: AssistantMessage, start = timestamp) {
+  return { usage, responseId, stopReason, timestamp: start, endedAt: Date.now() };
 }
 
 export type RetriedUsage = Usage & {
@@ -1793,7 +1793,7 @@ export function wrapStreamsWithOverrides(
             const metered = hasReportedUsage(rejected) || (model.provider === "openrouter" && !!rejected.responseId);
             const canCarry = !metered || !carried;
             const recordRetry = (reason: ModelRetryAttemptEvent["reason"]) => {
-              attempts.push(receipt(rejected));
+              attempts.push(receipt(rejected, attemptStartedAt));
               if (metered) carried = rejected;
               const u = rejected.usage;
               const retryCost = hasReportedUsage(rejected) ? (u?.cost?.total ?? 0) : 0;

@@ -692,7 +692,7 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
   const save = () => {
     persistTrackerProgress(t, tracker);
     if (recorded) return;
-    recordRunResponses(t.host.ctx.storage.sql, tracker.runId, ev, !!tracker.usage.byok, costUsd, costSource);
+    recordRunResponses(t.host.ctx.storage.sql, tracker.runId, ev, !!tracker.usage.byok, costUsd, costSource, tracker.otel);
     recorded = true;
   };
   if ((ev.costPending || ev.costUnknown) && !tracker.usage.byok) {

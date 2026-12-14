@@ -920,6 +920,29 @@ export interface RepoRestoredEventData {
   actor?: string;
 }
 
+export interface OtelExportInput {
+  endpoint: string;
+  /** Replaces all stored headers. Omit to clear them. */
+  headers?: Record<string, string>;
+}
+
+export interface OtelExportView {
+  /** Null for the account default. An agent lookup shows the override alone. */
+  agentId: string | null;
+  configured: boolean;
+  endpoint: string | null;
+  /** Values are always masked. */
+  headers: Record<string, string>;
+  status: {
+    pending: number;
+    failed: number;
+    dropped: number;
+    lastError: string | null;
+    lastSuccessAt: number | null;
+  };
+  test?: { ok: boolean; error?: string };
+}
+
 export type WebhookDeliveryError = `http_${number}` | "timeout" | "redirect" | "invalid_webhook_url" | "network";
 export interface WebhookDelivery {
   at: number;

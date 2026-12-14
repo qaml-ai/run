@@ -326,6 +326,7 @@ const DOC_ALIASES: Partial<Record<CamelRunDocTopic, string[]>> = {
     "voice-calls", "voice", "webhooks",
   ],
   camelfs: ["repos", "files", "computers"],
+  observability: ["otel"],
   schedules: ["monitors", "triggers"],
   auth: ["vault", "github-apps", "models-and-keys", "proxied-credentials", "workload-authorization-grants"],
   workflows: ["camelrun-workflows/skill"],

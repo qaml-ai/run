@@ -17,6 +17,7 @@ import { PARENT_NOTIFY_SCHEMA } from "../pi/parent-notify-outbox.ts";
 import { PiAgentEngine } from "../pi/agent-engine.ts";
 import { hasRunningVerification } from "../pi/engine-verify.ts";
 import { ensureRunSettlementColumn, SETTLEMENT_OUTBOX_SCHEMA } from "../pi/settlement-outbox.ts";
+import { OTEL_TOOLS_SCHEMA } from "../otel-encoder.ts";
 import { RUN_REPORT_SCHEMA } from "../pi/run-report-outbox.ts";
 import { ApiError, type AgentConfig } from "../types.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
@@ -399,6 +400,7 @@ export function ensureSql(t: Agent): void {
     `);
   t.ctx.storage.sql.exec(SETTLEMENT_OUTBOX_SCHEMA);
   t.ctx.storage.sql.exec(RUN_REPORT_SCHEMA);
+  t.ctx.storage.sql.exec(OTEL_TOOLS_SCHEMA);
   t.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
   t.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
   // Close any orphaned open rows from the retired #1820 async_tool_calls path on pre-existing DOs.
@@ -453,6 +455,7 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
   ]);
   ensureColumns(t.ctx.storage.sql, "schedules", [["time_zone", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "app_webhook_deliveries", [["required", "INTEGER NOT NULL DEFAULT 1"]]);
+  ensureColumns(t.ctx.storage.sql, "run_responses", [["trace_json", "TEXT"]]);
   ensureColumns(t.ctx.storage.sql, "run_reports", [["meta_json", "TEXT"]]);
   const addedRunsCols = ensureColumns(t.ctx.storage.sql, "runs", [
     ["config_hash", "TEXT"],

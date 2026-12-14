@@ -176,6 +176,12 @@ export class AgentDO extends DurableObject<Env> {
   archiveChildAgent(handleId: string): ReturnType<typeof delegation.archiveChildAgent> { return delegation.archiveChildAgent(agent(this), handleId); }
   deliverChildRunSettled(msg: Parameters<typeof delegation.deliverChildRunSettled>[1]): ReturnType<typeof delegation.deliverChildRunSettled> { return delegation.deliverChildRunSettled(agent(this), msg); }
   appendPassiveNote(text: string, meta?: Record<string, unknown>): Promise<{ ok: true }> { return runs.appendPassiveNote(agent(this), text, meta); }
+  async otelTrace(tenantId: string, runId: string): Promise<string> {
+    const cfg = this.requireConfig();
+    if (cfg.tenantId !== tenantId) throw new Error("Invalid trace scope");
+    const { encodeRunTrace } = await import("./otel-encoder.ts");
+    return encodeRunTrace(this.ctx.storage.sql, tenantId, cfg.id, runId);
+  }
   getRun(runId: string, byIdempotencyKey = false, responseOffset?: number): Promise<RunRecord> { return runs.getRun(agent(this), runId, byIdempotencyKey, responseOffset); }
   getRunState(opts?: { since?: string }): Promise<runs.RunStateRead> { return runs.getRunState(agent(this), opts); }
   getRunRepoCommits(runIds: string[]): Promise<Record<string, string>> { return runs.getRunRepoCommits(agent(this), runIds); }

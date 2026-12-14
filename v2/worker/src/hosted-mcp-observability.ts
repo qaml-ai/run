@@ -13,7 +13,10 @@ export const OBSERVABILITY_MCP_DOC = `# Run observability
 query_runs lists tenant runs newest first. Pass nextCursor back as cursor to continue.
 summarize_runs groups by model, agent, configHash, errorCode or UTC day (default 30d).
 query_issues queries Iceberg errors grouped by issueKey, layer, category, and tool (default 7d).
-Filters include agent, status, model, errorCode, errorLayer, errorCategory, tool, since, until, and limit. All require agent:read and cap replies at 40 KB.`;
+Filters include agent, status, model, errorCode, errorLayer, errorCategory, tool, since, until, and limit. These queries require agent:read and cap replies at 40 KB.
+With an admin API key, use get_otel_export for OTLP status, set_otel_export to replace the endpoint and headers,
+test_otel_export to send a test span and delete_otel_export to remove it. Pass agentId for an override.
+Set confirm to true for writes and test sends. Header values are masked on reads.`;
 
 const time = z.union([z.string(), z.number().int()]).optional();
 const filters = {

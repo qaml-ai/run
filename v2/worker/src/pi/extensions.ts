@@ -1105,6 +1105,8 @@ export interface BillingUsageEvent {
   responseId?: string;
   reasoningTokens?: number;
   attempts?: BillingUsageEvent[];
+  startedAt?: number;
+  endedAt?: number;
   conversationId: number;
   taskId: number;
   provider: string;
@@ -1206,12 +1208,15 @@ export function buildBillingUsageEvent(
 
   return {
     responseId: message.responseId,
-    reasoningTokens: message.usage?.reasoning ?? 0,
-    ...(attempts ? { attempts: attempts.map(part => buildBillingUsageEvent({ ...message, ...part }, api, kind)) } : {}),
+    ...(attempts ? { attempts: attempts.map(part => ({
+      ...buildBillingUsageEvent({ ...message, ...part }, api, kind), endedAt: part.endedAt,
+    })) } : {}),
     conversationId: api.conversationId,
     taskId: api.taskId,
     provider: message.provider,
     model: message.model,
+    startedAt: message.timestamp,
+    reasoningTokens: message.usage?.reasoning,
     inputTokens,
     outputTokens,
     cacheReadTokens,
@@ -1256,6 +1261,8 @@ export interface CamelRunBillingExtensionOptions {
    */
   abortTask?: (taskId: number) => Promise<unknown> | void;
   standaloneCompactionBilling?: (provider: string, modelId: string) => Promise<{ isByok: boolean } | undefined>;
+  /** Direct and nested tool timing, even when no client is watching the run. */
+  onTool?: (callId: string, name: string, ok?: boolean) => void;
   /** Called in `afterResponse` for every terminal provider response. */
   onUsageRecorded?: (event: BillingUsageEvent) => void | Promise<void>;
   /**
@@ -1343,6 +1350,10 @@ export function createCamelRunBillingExtension(
   return defineExtension({
     name: "camelrun-billing",
     hooks: [
+      hook(ToolTask, {
+        beforeTool(call) { options.onTool?.(call.id, call.name); return undefined; },
+        afterTool(call, result) { options.onTool?.(call.id, call.name, !result.isError); return undefined; },
+      }),
       hook(GenerationTask, {
         async beforeRequest(request, api, context) {
           const check = await checkSpendExceeded(api, context);

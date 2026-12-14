@@ -491,6 +491,12 @@ credential's `allowedHosts`, and only in the parts of the request its `inject` a
 
 Run-scope credentials and `attachedTo` are deferred until live bindings exist.
 
+### OpenTelemetry trace export
+
+Use an account API key with `admin` scope for `GET`, `PUT`, and `DELETE /v2/otel` and `POST /v2/otel/test`.
+Add `?agentId=<id>` for an agent override. PUT takes `{ endpoint, headers? }`. Every response masks header
+values and includes delivery status. See the [guide](../../docs/guides/otel.md) and [OpenAPI](../../docs/reference/otel.openapi.yaml).
+
 ### Tenant run history
 
 Both reads require `agent:read` on the authenticated tenant. The index follows AgentDO lifecycle reports, so

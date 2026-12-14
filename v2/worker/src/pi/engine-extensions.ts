@@ -1,5 +1,6 @@
 // PiAgentEngine tools and extensions: execution env, skills, custom/web/codemode/MCP extensions, enabled tools.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
+import { captureTool } from "../otel-encoder.ts";
 import { builtinAllowed } from "../lib/agent-policy.ts";
 import { runCodemodeDecision } from "../decisions.ts";
 import { readReusedGitHubRepos } from "../lib/github-repos.ts";
@@ -1055,6 +1056,14 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   if (!snap.extension("camelrun-billing")) {
     t.registry.install(
       createCamelRunBillingExtension({
+        onTool(callId, name, ok) {
+          try {
+            const tracker = toolTracker(t);
+            if (tracker?.otel) captureTool(t.host.ctx.storage.sql, tracker.runId, { callId, name, ok });
+          } catch {
+            console.warn({ event: "otel_tool_tracker_unavailable" });
+          }
+        },
         getSpendLimitUsd: () => {
           const limit = getOrRehydrateActiveTracker(t)?.spendLimitUsd;
           return limit === null || limit === undefined ? undefined : limit;
