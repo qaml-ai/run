@@ -159,7 +159,7 @@ export class AgentDO extends DurableObject<Env> {
   notifyCompatWatchers(): Promise<number> { return events.notifyCompatWatchers(agent(this)); }
   warm(persist = false): Promise<{ configured: boolean }> { return lifecycle.warm(agent(this), persist); }
   startSessionRun(body: StartRunInput, hints: StartRunHints | undefined, sessionBudgetUsd: number): Promise<RunRecord> { return runs.startSessionRun(agent(this), body, hints, sessionBudgetUsd); }
-  respondToToolCall(toolCallId: string, expect: "client_result" | "approval", body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> { return runs.respondToToolCall(agent(this), toolCallId, expect, body); }
+  respondToToolCall(toolCallId: string, expect: "client_result" | "approval", body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null, budgetUsd?: number | null): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> { return runs.respondToToolCall(agent(this), toolCallId, expect, body, budgetUsd); }
   startRun(body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> { return runs.startRun(agent(this), body, hints, sessionBudgetUsd); }
   startDelegatedRun(body: StartRunInput, parent: { agentId: string; taskId: number; tenantId: string }): Promise<RunRecord> { return runs.startDelegatedRun(agent(this), body, parent); }
   watchChildRun(runId: string, parent: { agentId: string; taskId: number; tenantId: string }): Promise<RunRecord> { return delegation.watchChildRun(agent(this), runId, parent); }

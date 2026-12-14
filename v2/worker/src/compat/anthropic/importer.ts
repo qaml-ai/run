@@ -1128,6 +1128,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         id,
         agent: sessionAgentSnapshot(snapshot.agent),
         archived_at: session.archived_at ?? null,
+        async_tools: { type: (session.async_tools as Json | undefined)?.type === "enabled" ? "enabled" : "disabled" },
         budget: session.budget ?? null,
         created_at: session.created_at ?? now,
         environment_id: session.environment_id,

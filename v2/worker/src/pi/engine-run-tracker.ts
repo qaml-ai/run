@@ -208,7 +208,7 @@ async function pauseTrackerForPendingInputIfParked(
 ): Promise<boolean> {
   if (tracker.settled || tracker.pausedForInput || t.harness.isActive()) return false;
   const rows = t.host.ctx.storage.sql
-    .exec<{ id: string }>(`SELECT id FROM inputs WHERE run_id = ?1 AND status = 'pending'`, tracker.runId)
+    .exec<{ id: string }>(`SELECT id FROM inputs WHERE run_id = ?1 AND status = 'pending' AND pending_turn_json IS NOT NULL`, tracker.runId)
     .toArray();
   if (!rows.some((r) => !t.answeringInputs.has(r.id))) return false;
 

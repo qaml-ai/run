@@ -55,6 +55,7 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
     ...(ev.mcpInput ? { mcpInput: ev.mcpInput } : {}),
   };
 
+  const background = ev.prompt.clientTool === true && ev.prompt.background === true;
   const inserted = t.host.ctx.storage.sql.exec(
     `INSERT OR IGNORE INTO inputs (id, run_id, tool_call_id, kind, prompt_json, status, answer_json, pending_turn_json, expires_at)
        VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, ?7)`,
@@ -63,10 +64,11 @@ export async function handleInputRequired(t: Engine, ev: HumanInputRequiredEvent
     ev.toolCallId,
     ev.kind,
     JSON.stringify(ev.prompt),
-    JSON.stringify(meta),
+    background ? null : JSON.stringify(meta),
     ev.expiresAt,
   );
-  if (!inserted.rowsWritten) return;
+  // A background call has no sleeping pi task. Leave the turn, its time meter and slot alone.
+  if (!inserted.rowsWritten || background) return;
 
   // MONEY: close the running segment (agent time stops while waiting on a human) in the same synchronous block as
   // the status flip: accrue, clear the marker and persist usage first, no await in between.
@@ -566,13 +568,13 @@ export async function supersedePendingInputRuns(t: Engine, actor?: string): Prom
   for (const paused of matching) {
     const pendingInputs = t.host.ctx.storage.sql
       .exec<{ id: string; tool_call_id: string; prompt_json: string | null }>(
-        `SELECT id, tool_call_id, prompt_json FROM inputs WHERE run_id = ?1 AND status = 'pending'`,
+        `SELECT id, tool_call_id, prompt_json FROM inputs WHERE run_id = ?1 AND status = 'pending' AND pending_turn_json IS NOT NULL`,
         paused.id,
       )
       .toArray();
     pendingByRun.set(paused.id, pendingInputs);
     t.host.ctx.storage.sql.exec(
-      `UPDATE inputs SET status = 'superseded', pending_turn_json = NULL WHERE run_id = ?1 AND status = 'pending'`,
+      `UPDATE inputs SET status = 'superseded', pending_turn_json = NULL WHERE run_id = ?1 AND status = 'pending' AND pending_turn_json IS NOT NULL`,
       paused.id,
     );
     await stopActiveTrackerForAbort(t, paused.id);
@@ -793,6 +795,11 @@ export async function abortRuns(t: Engine, body?: { keepQueued?: boolean; supers
   // `failWith`: the open runs end `failed` with that error (the stalled-run backstop), not `cancelled`.
   const endStatus = body?.failWith ? "failed" : "cancelled";
 
+  // A background client call can outlive the run that issued it. An interrupt cancels it too.
+  t.host.ctx.storage.sql.exec(
+    `UPDATE inputs SET status = ?1 WHERE status = 'pending' AND pending_turn_json IS NULL AND json_extract(prompt_json, '$.background') = 1`,
+    inputStatus,
+  );
   const activeOrPaused = t.host.ctx.storage.sql
     .exec<{ id: string }>(
       `SELECT id FROM runs WHERE status IN ('running', 'input_required')`,
