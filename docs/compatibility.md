@@ -8,8 +8,8 @@ a local camelRun Worker on every CI run (`conformance/`).
 
 | API | SDK | Pass | Fail | Unsupported | Total | % |
 |---|---|---:|---:|---:|---:|---:|
-| Claude Managed Agents API | `@anthropic-ai/sdk` 1.17.0 | 162 | 0 | 38 | 200 | 81.0% |
-| OpenAI Agents API | `openai` 7.71.0 | 107 | 0 | 0 | 107 | 100.0% |
+| Claude Managed Agents API | `@anthropic-ai/sdk` 1.20.0 | 142 | 20 | 38 | 200 | 71.0% |
+| OpenAI Agents API | `openai` 7.74.0 | 106 | 1 | 0 | 107 | 99.1% |
 | Anthropic Terraform provider (acceptance tests) | `anthropics/anthropic` 0.1.0 | 38 | 0 | 10 | 48 | 79.2% |
 
 ## How it is measured
@@ -52,15 +52,15 @@ Other vendor material:
 
 ## Claude Managed Agents API
 
-**162/200 cases pass (81.0%)**: 0 fail, 38 unsupported.
-SDK `@anthropic-ai/sdk` 1.17.0; cases from [anthropics/anthropic-sdk-typescript](https://github.com/anthropics/anthropic-sdk-typescript) `tests/api-resources/beta` at `sdk-v1.17.0` (`e63850c48d27`), Apache-2.0.
+**142/200 cases pass (71.0%)**: 20 fail, 38 unsupported.
+SDK `@anthropic-ai/sdk` 1.20.0; cases from [anthropics/anthropic-sdk-typescript](https://github.com/anthropics/anthropic-sdk-typescript) `tests/api-resources/beta` at `sdk-v1.20.0` (`9d82dcc9543e`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
 |---|---:|---:|---:|---:|---:|
 | `agents` | 8 | 0 | 1 | 9 | 88.9% |
 | `agents.versions` | 2 | 0 | 0 | 2 | 100.0% |
 | `deployment_runs` | 4 | 0 | 0 | 4 | 100.0% |
-| `deployments` | 15 | 0 | 0 | 15 | 100.0% |
+| `deployments` | 3 | 12 | 0 | 15 | 20.0% |
 | `dreams` | 10 | 0 | 0 | 10 | 100.0% |
 | `environments` | 10 | 0 | 1 | 11 | 90.9% |
 | `environments.work` | 0 | 0 | 16 | 16 | 0.0% |
@@ -68,7 +68,7 @@ SDK `@anthropic-ai/sdk` 1.17.0; cases from [anthropics/anthropic-sdk-typescript]
 | `memory_stores` | 11 | 0 | 0 | 11 | 100.0% |
 | `memory_stores.memories` | 10 | 0 | 0 | 10 | 100.0% |
 | `memory_stores.memory_versions` | 4 | 0 | 2 | 6 | 66.7% |
-| `sessions` | 11 | 0 | 0 | 11 | 100.0% |
+| `sessions` | 3 | 8 | 0 | 11 | 27.3% |
 | `sessions.events` | 6 | 0 | 0 | 6 | 100.0% |
 | `sessions.resources` | 10 | 0 | 0 | 10 | 100.0% |
 | `sessions.threads` | 10 | 0 | 0 | 10 | 100.0% |
@@ -80,7 +80,26 @@ SDK `@anthropic-ai/sdk` 1.17.0; cases from [anthropics/anthropic-sdk-typescript]
 
 ### Failing
 
-None.
+- `beta.deployments.create#create-only-required-params`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: "deployment"; id: string; agent: { type: "agent"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { content: { ...; }[]; type: "user.message"; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri
+- `beta.deployments.create#create-required-and-optional-params`: 400 invalid_request_error: Failed to parse request body: unknown field "async_tools"
+- `beta.deployments.retrieve#retrieve`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: "deployment"; id: string; agent: { type: "agent"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: "user.message"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri
+- `beta.deployments.retrieve#retrieve-request-options-and-params-are-passed-correctly`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: "deployment"; id: string; agent: { type: "agent"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: "user.message"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri
+- `beta.deployments.update#update`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: "deployment"; id: string; agent: { type: "agent"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: "user.message"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri
+- `beta.deployments.list#list`: response does not decode as the SDK's type: data[0]: Property 'async_tools' is missing in type '{ type: "deployment"; id: string; agent: { type: "agent"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: "user.message"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; agent: { id: string; type: "agent"; version: | data[1]: Property 'async_tools' is missing in type '{ type: "deployment"; id: string; agent: { type: "agent"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: "user.message"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; agent: { id: string; type: "agent"; version: | data[2]: Property 'async_tools' is missing in type '{ type: "deployment"; id: string; agent: { type: "agent"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: "user.message"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; agent: { id: string; type: "agent"; version:
+- `beta.deployments.archive#archive`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: "deployment"; id: string; agent: { type: "agent"; id: string; version: number; }; archived_at: string; created_at: string; description: null; environment_id: string; initial_events: { type: "user.message"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: st
+- `beta.deployments.archive#archive-request-options-and-params-are-passed-correctly`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: "deployment"; id: string; agent: { type: "agent"; id: string; version: number; }; archived_at: string; created_at: string; description: null; environment_id: string; initial_events: { type: "user.message"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: st
+- `beta.deployments.pause#pause`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: "deployment"; id: string; agent: { type: "agent"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: "user.message"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri
+- `beta.deployments.pause#pause-request-options-and-params-are-passed-correctly`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: "deployment"; id: string; agent: { type: "agent"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: "user.message"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri
+- `beta.deployments.unpause#unpause`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: "deployment"; id: string; agent: { type: "agent"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: "user.message"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri
+- `beta.deployments.unpause#unpause-request-options-and-params-are-passed-correctly`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: "deployment"; id: string; agent: { type: "agent"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: "user.message"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri
+- `beta.sessions.create#create-only-required-params`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: "service_account"; }; mcp_servers: never[]; model: { id: "claude-sonnet-5-5"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: "agent"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;
+- `beta.sessions.create#create-required-and-optional-params`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: "service_account"; }; mcp_servers: never[]; model: { id: "claude-sonnet-5-5"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: "agent"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;
+- `beta.sessions.retrieve#retrieve`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: "service_account"; }; mcp_servers: never[]; model: { id: "claude-sonnet-5-5"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: "agent"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;
+- `beta.sessions.retrieve#retrieve-request-options-and-params-are-passed-correctly`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: "service_account"; }; mcp_servers: never[]; model: { id: "claude-sonnet-5-5"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: "agent"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;
+- `beta.sessions.update#update`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: "service_account"; }; mcp_servers: never[]; model: { id: "claude-sonnet-5-5"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: "agent"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;
+- `beta.sessions.list#list`: response does not decode as the SDK's type: data[0]: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: "service_account"; }; mcp_servers: never[]; model: { id: "claude-sonnet-5-5"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: "agent"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string; | data[1]: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: "service_account"; }; mcp_servers: never[]; model: { id: "claude-sonnet-5-5"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: "agent"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string; | data[2]: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: "service_account"; }; mcp_servers: never[]; model: { id: "claude-sonnet-5-5"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: "agent"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;
+- `beta.sessions.archive#archive`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: "service_account"; }; mcp_servers: never[]; model: { id: "claude-sonnet-5-5"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: "agent"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;
+- `beta.sessions.archive#archive-request-options-and-params-are-passed-correctly`: response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: "service_account"; }; mcp_servers: never[]; model: { id: "claude-sonnet-5-5"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: "agent"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;
 
 ### Unsupported
 
@@ -101,8 +120,8 @@ The vendor's own API refuses these examples (its documented rules); camelRun ref
 
 ## OpenAI Agents API
 
-**107/107 cases pass (100.0%)**: 0 fail, 0 unsupported.
-SDK `openai` 7.71.0; cases from [openai/openai-node](https://github.com/openai/openai-node) `tests/api-resources/beta/agents` at `v7.71.0` (`25a69e7b316d`), Apache-2.0.
+**106/107 cases pass (99.1%)**: 1 fail, 0 unsupported.
+SDK `openai` 7.74.0; cases from [openai/openai-node](https://github.com/openai/openai-node) `tests/api-resources/beta/agents` at `v7.74.0` (`c407729b6b24`), Apache-2.0.
 
 | Resource | Pass | Fail | Unsupported | Total | % |
 |---|---:|---:|---:|---:|---:|
@@ -116,7 +135,7 @@ SDK `openai` 7.71.0; cases from [openai/openai-node](https://github.com/openai/o
 | `history_stores.sessions` | 2 | 0 | 0 | 2 | 100.0% |
 | `memory_stores` | 5 | 0 | 0 | 5 | 100.0% |
 | `memory_stores.notes` | 6 | 0 | 0 | 6 | 100.0% |
-| `sessions` | 8 | 0 | 0 | 8 | 100.0% |
+| `sessions` | 7 | 1 | 0 | 8 | 87.5% |
 | `sessions.artifacts` | 5 | 0 | 0 | 5 | 100.0% |
 | `sessions.events` | 4 | 0 | 0 | 4 | 100.0% |
 | `sessions.items` | 2 | 0 | 0 | 2 | 100.0% |
@@ -128,7 +147,7 @@ SDK `openai` 7.71.0; cases from [openai/openai-node](https://github.com/openai/o
 
 ### Failing
 
-None.
+- `beta.agents.sessions.update#update-request-options-and-params-are-passed-correctly`: 400 invalid_request_error: Unknown parameter: 'expires_after'.
 
 ### Unsupported
 

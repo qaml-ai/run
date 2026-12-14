@@ -3,15 +3,15 @@
   "anthropic": {
    "label": "Claude Managed Agents API",
    "sdk": "@anthropic-ai/sdk",
-   "version": "1.17.0",
-   "tag": "sdk-v1.17.0",
-   "commit": "e63850c48d2718df49897f5767f754b91d3d45c2",
+   "version": "1.20.0",
+   "tag": "sdk-v1.20.0",
+   "commit": "9d82dcc9543ea0772980ba8aa00ded6f878b02f6",
    "totals": {
-    "pass": 162,
-    "fail": 0,
+    "pass": 142,
+    "fail": 20,
     "unsupported": 38,
     "total": 200,
-    "percent": 81
+    "percent": 71
    },
    "resources": {
     "agents": {
@@ -36,11 +36,11 @@
      "percent": 100
     },
     "deployments": {
-     "pass": 15,
-     "fail": 0,
+     "pass": 3,
+     "fail": 12,
      "unsupported": 0,
      "total": 15,
-     "percent": 100
+     "percent": 20
     },
     "dreams": {
      "pass": 10,
@@ -92,11 +92,11 @@
      "percent": 66.7
     },
     "sessions": {
-     "pass": 11,
-     "fail": 0,
+     "pass": 3,
+     "fail": 8,
      "unsupported": 0,
      "total": 11,
-     "percent": 100
+     "percent": 27.3
     },
     "sessions.events": {
      "pass": 6,
@@ -339,11 +339,12 @@
      "resource": "deployments",
      "file": "tests/api-resources/beta/deployments.test.ts",
      "test": "create: only required params",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "id: agent_011CZkYpogX7uDKUyvBTophP → <agent>",
       "environment_id: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: \"deployment\"; id: string; agent: { type: \"agent\"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { content: { ...; }[]; type: \"user.message\"; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri"
     },
     {
      "id": "beta.deployments.create#create-required-and-optional-params",
@@ -351,7 +352,8 @@
      "resource": "deployments",
      "file": "tests/api-resources/beta/deployments.test.ts",
      "test": "create: required and optional params",
-     "status": "pass",
+     "status": "fail",
+     "reason": "400 invalid_request_error: Failed to parse request body: unknown field \"async_tools\"",
      "substitutions": [
       "id: agent_011CZkYpogX7uDKUyvBTophP → <agent>",
       "version: 0 → 1",
@@ -367,10 +369,11 @@
      "resource": "deployments",
      "file": "tests/api-resources/beta/deployments.test.ts",
      "test": "retrieve",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: \"deployment\"; id: string; agent: { type: \"agent\"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: \"user.message\"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri"
     },
     {
      "id": "beta.deployments.retrieve#retrieve-request-options-and-params-are-passed-correctly",
@@ -378,11 +381,12 @@
      "resource": "deployments",
      "file": "tests/api-resources/beta/deployments.test.ts",
      "test": "retrieve: request options and params are passed correctly",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>",
       "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: \"deployment\"; id: string; agent: { type: \"agent\"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: \"user.message\"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri"
     },
     {
      "id": "beta.deployments.update#update",
@@ -390,10 +394,11 @@
      "resource": "deployments",
      "file": "tests/api-resources/beta/deployments.test.ts",
      "test": "update",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: \"deployment\"; id: string; agent: { type: \"agent\"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: \"user.message\"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri"
     },
     {
      "id": "beta.deployments.list#list",
@@ -401,8 +406,9 @@
      "resource": "deployments",
      "file": "tests/api-resources/beta/deployments.test.ts",
      "test": "list",
-     "status": "pass",
-     "checked": 10
+     "status": "fail",
+     "checked": 9,
+     "reason": "response does not decode as the SDK's type: data[0]: Property 'async_tools' is missing in type '{ type: \"deployment\"; id: string; agent: { type: \"agent\"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: \"user.message\"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; agent: { id: string; type: \"agent\"; version: | data[1]: Property 'async_tools' is missing in type '{ type: \"deployment\"; id: string; agent: { type: \"agent\"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: \"user.message\"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; agent: { id: string; type: \"agent\"; version: | data[2]: Property 'async_tools' is missing in type '{ type: \"deployment\"; id: string; agent: { type: \"agent\"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: \"user.message\"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; agent: { id: string; type: \"agent\"; version:"
     },
     {
      "id": "beta.deployments.list#list-request-options-and-params-are-passed-correctly",
@@ -425,10 +431,11 @@
      "resource": "deployments",
      "file": "tests/api-resources/beta/deployments.test.ts",
      "test": "archive",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: \"deployment\"; id: string; agent: { type: \"agent\"; id: string; version: number; }; archived_at: string; created_at: string; description: null; environment_id: string; initial_events: { type: \"user.message\"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: st"
     },
     {
      "id": "beta.deployments.archive#archive-request-options-and-params-are-passed-correctly",
@@ -436,11 +443,12 @@
      "resource": "deployments",
      "file": "tests/api-resources/beta/deployments.test.ts",
      "test": "archive: request options and params are passed correctly",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>",
       "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: \"deployment\"; id: string; agent: { type: \"agent\"; id: string; version: number; }; archived_at: string; created_at: string; description: null; environment_id: string; initial_events: { type: \"user.message\"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: st"
     },
     {
      "id": "beta.deployments.pause#pause",
@@ -448,10 +456,11 @@
      "resource": "deployments",
      "file": "tests/api-resources/beta/deployments.test.ts",
      "test": "pause",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: \"deployment\"; id: string; agent: { type: \"agent\"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: \"user.message\"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri"
     },
     {
      "id": "beta.deployments.pause#pause-request-options-and-params-are-passed-correctly",
@@ -459,11 +468,12 @@
      "resource": "deployments",
      "file": "tests/api-resources/beta/deployments.test.ts",
      "test": "pause: request options and params are passed correctly",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>",
       "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: \"deployment\"; id: string; agent: { type: \"agent\"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: \"user.message\"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri"
     },
     {
      "id": "beta.deployments.run#run",
@@ -494,10 +504,11 @@
      "resource": "deployments",
      "file": "tests/api-resources/beta/deployments.test.ts",
      "test": "unpause",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: \"deployment\"; id: string; agent: { type: \"agent\"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: \"user.message\"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri"
     },
     {
      "id": "beta.deployments.unpause#unpause-request-options-and-params-are-passed-correctly",
@@ -505,11 +516,12 @@
      "resource": "deployments",
      "file": "tests/api-resources/beta/deployments.test.ts",
      "test": "unpause: request options and params are passed correctly",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: depl_011CZkZcDH3vPqd7xnEfwTai → <deployment>",
       "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ type: \"deployment\"; id: string; agent: { type: \"agent\"; id: string; version: number; }; archived_at: null; created_at: string; description: null; environment_id: string; initial_events: { type: \"user.message\"; content: { ...; }[]; }[]; ... 7 more ...; vault_ids: never[]; }' but required in type '{ id: string; archived_at: string | null; created_at: stri"
     },
     {
      "id": "beta.dreams.create#create-only-required-params",
@@ -1555,11 +1567,12 @@
      "resource": "sessions",
      "file": "tests/api-resources/beta/sessions/sessions.test.ts",
      "test": "create: only required params",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "agent: agent_011CZkYpogX7uDKUyvBTophP → <agent>",
       "environment_id: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: \"service_account\"; }; mcp_servers: never[]; model: { id: \"claude-sonnet-5-5\"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: \"agent\"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;"
     },
     {
      "id": "beta.sessions.create#create-required-and-optional-params",
@@ -1567,14 +1580,15 @@
      "resource": "sessions",
      "file": "tests/api-resources/beta/sessions/sessions.test.ts",
      "test": "create: required and optional params",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "agent: agent_011CZkYpogX7uDKUyvBTophP → <agent>",
       "environment_id: env_011CZkZ9X2dpNyB7HsEFoRfW → <environment>",
       "file_id: file_011CNha8iCJcU1wXNR6q4V8w → <file>",
       "vault_ids: string → <vault>",
       "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: \"service_account\"; }; mcp_servers: never[]; model: { id: \"claude-sonnet-5-5\"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: \"agent\"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;"
     },
     {
      "id": "beta.sessions.retrieve#retrieve",
@@ -1582,10 +1596,11 @@
      "resource": "sessions",
      "file": "tests/api-resources/beta/sessions/sessions.test.ts",
      "test": "retrieve",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: \"service_account\"; }; mcp_servers: never[]; model: { id: \"claude-sonnet-5-5\"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: \"agent\"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;"
     },
     {
      "id": "beta.sessions.retrieve#retrieve-request-options-and-params-are-passed-correctly",
@@ -1593,11 +1608,12 @@
      "resource": "sessions",
      "file": "tests/api-resources/beta/sessions/sessions.test.ts",
      "test": "retrieve: request options and params are passed correctly",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
       "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: \"service_account\"; }; mcp_servers: never[]; model: { id: \"claude-sonnet-5-5\"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: \"agent\"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;"
     },
     {
      "id": "beta.sessions.update#update",
@@ -1605,10 +1621,11 @@
      "resource": "sessions",
      "file": "tests/api-resources/beta/sessions/sessions.test.ts",
      "test": "update",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: \"service_account\"; }; mcp_servers: never[]; model: { id: \"claude-sonnet-5-5\"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: \"agent\"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;"
     },
     {
      "id": "beta.sessions.list#list",
@@ -1616,8 +1633,9 @@
      "resource": "sessions",
      "file": "tests/api-resources/beta/sessions/sessions.test.ts",
      "test": "list",
-     "status": "pass",
-     "checked": 20
+     "status": "fail",
+     "checked": 20,
+     "reason": "response does not decode as the SDK's type: data[0]: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: \"service_account\"; }; mcp_servers: never[]; model: { id: \"claude-sonnet-5-5\"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: \"agent\"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string; | data[1]: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: \"service_account\"; }; mcp_servers: never[]; model: { id: \"claude-sonnet-5-5\"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: \"agent\"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string; | data[2]: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: \"service_account\"; }; mcp_servers: never[]; model: { id: \"claude-sonnet-5-5\"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: \"agent\"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;"
     },
     {
      "id": "beta.sessions.list#list-request-options-and-params-are-passed-correctly",
@@ -1666,10 +1684,11 @@
      "resource": "sessions",
      "file": "tests/api-resources/beta/sessions/sessions.test.ts",
      "test": "archive",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: \"service_account\"; }; mcp_servers: never[]; model: { id: \"claude-sonnet-5-5\"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: \"agent\"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;"
     },
     {
      "id": "beta.sessions.archive#archive-request-options-and-params-are-passed-correctly",
@@ -1677,11 +1696,12 @@
      "resource": "sessions",
      "file": "tests/api-resources/beta/sessions/sessions.test.ts",
      "test": "archive: request options and params are passed correctly",
-     "status": "pass",
+     "status": "fail",
      "substitutions": [
       "arg: sesn_011CZkZAtmR3yMPDzynEDxu7 → <session>",
       "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
-     ]
+     ],
+     "reason": "response does not decode as the SDK's type: Property 'async_tools' is missing in type '{ id: string; agent: { id: string; description: null; execution_identity: { type: \"service_account\"; }; mcp_servers: never[]; model: { id: \"claude-sonnet-5-5\"; }; multiagent: null; name: string; skills: never[]; system: null; tools: never[]; type: \"agent\"; version: number; }; ... 16 more ...; camelrun_agent_key: str...' but required in type '{ id: string;"
     },
     {
      "id": "beta.sessions.threads.events.list#list-only-required-params",
@@ -2492,15 +2512,15 @@
   "openai": {
    "label": "OpenAI Agents API",
    "sdk": "openai",
-   "version": "7.71.0",
-   "tag": "v7.71.0",
-   "commit": "25a69e7b316de4f171dfbd941cb01f0185a74d53",
+   "version": "7.74.0",
+   "tag": "v7.74.0",
+   "commit": "c407729b6b24a1752ff38ab63407c4bd5703be7d",
    "totals": {
-    "pass": 107,
-    "fail": 0,
+    "pass": 106,
+    "fail": 1,
     "unsupported": 0,
     "total": 107,
-    "percent": 100
+    "percent": 99.1
    },
    "resources": {
     "agents": {
@@ -2574,11 +2594,11 @@
      "percent": 100
     },
     "sessions": {
-     "pass": 8,
-     "fail": 0,
+     "pass": 7,
+     "fail": 1,
      "unsupported": 0,
      "total": 8,
-     "percent": 100
+     "percent": 87.5
     },
     "sessions.artifacts": {
      "pass": 5,
@@ -3461,7 +3481,8 @@
      "resource": "sessions",
      "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
      "test": "update: request options and params are passed correctly",
-     "status": "pass",
+     "status": "fail",
+     "reason": "400 invalid_request_error: Unknown parameter: 'expires_after'.",
      "substitutions": [
       "arg: session_id → <session>",
       "model: \"model\" → \"gpt-5.5\"",

@@ -2,10 +2,10 @@
   "anthropic": {
     "label": "Claude Managed Agents API",
     "sdk": "@anthropic-ai/sdk",
-    "version": "1.17.0",
+    "version": "1.20.0",
     "repo": "https://github.com/anthropics/anthropic-sdk-typescript",
-    "tag": "sdk-v1.17.0",
-    "commit": "e63850c48d2718df49897f5767f754b91d3d45c2",
+    "tag": "sdk-v1.20.0",
+    "commit": "9d82dcc9543ea0772980ba8aa00ded6f878b02f6",
     "license": "Apache-2.0",
     "testsDir": "tests/api-resources/beta",
     "include": [
@@ -55,10 +55,10 @@
   "openai": {
     "label": "OpenAI Agents API",
     "sdk": "openai",
-    "version": "7.71.0",
+    "version": "7.74.0",
     "repo": "https://github.com/openai/openai-node",
-    "tag": "v7.71.0",
-    "commit": "25a69e7b316de4f171dfbd941cb01f0185a74d53",
+    "tag": "v7.74.0",
+    "commit": "c407729b6b24a1752ff38ab63407c4bd5703be7d",
     "license": "Apache-2.0",
     "testsDir": "tests/api-resources/beta/agents",
     "include": [
