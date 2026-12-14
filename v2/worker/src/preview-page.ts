@@ -14,6 +14,7 @@ button{cursor:pointer;background:#18574b;color:white}button:disabled{opacity:.5}
 </style><main><small>camelRun &nbsp; / &nbsp; Synthetic preview</small><h1>Try your agent</h1>
 <p>Test a conversation with sample data. Replies are simulated. Leave out secrets and personal details.</p>
 <section id="thread" aria-live="polite"></section><p id="notice" role="status">Starting your preview…</p>
+<div id="challenge"></div><button id="retry" hidden>Retry security check</button>
 <form hidden><input aria-label="Follow-up" placeholder="Ask a follow-up" required><button>Send</button></form>
 <div id="actions" hidden><p>Keep the agent settings in your workspace. Messages stay here. Future runs use your workspace balance.</p>
 <button id="keep">Keep this agent</button></div></main>
@@ -21,8 +22,56 @@ button{cursor:pointer;background:#18574b;color:white}button:disabled{opacity:.5}
 const $ = s => document.querySelector(s);
 const notice = $('#notice'), form = $('form'), actions = $('#actions');
 let id;
-async function call(path, body) {
+let loading;
+async function check({sitekey, action}) {
+  notice.textContent = 'Complete the security check to continue.';
+  if (!window.turnstile) {
+    loading ??= new Promise((resolve,reject) => {
+      const script = document.createElement('script');
+      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      script.onload = resolve;
+      script.onerror = () => { loading = undefined; reject(503); };
+      document.head.append(script);
+    });
+    await loading;
+  }
+  let widget;
+  try {
+    return await new Promise((resolve,reject) => {
+      const expired = () => reject(403);
+      widget = window.turnstile.render('#challenge', {
+        sitekey, action, callback:resolve, retry:'never', 'response-field':false,
+        'expired-callback':expired, 'timeout-callback':expired, 'error-callback':expired
+      });
+    });
+  } finally {
+    if (widget !== undefined) window.turnstile.remove(widget);
+  }
+}
+async function call(path, body, retry = true) {
   const r = await window.fetch(path, {signal:AbortSignal.timeout(35000),method: body ? 'POST' : 'GET', headers: {'X-Agent-Runtime-Console':'1','Content-Type':'application/json'}, body: JSON.stringify(body)});
+  if (r.status === 403 && retry && body) {
+    const challenge = await r.json().catch(() => null);
+    if (challenge?.error === 'preview_challenge') {
+      const button = $('#retry');
+      for (;;) {
+        try {
+          const turnstileToken = await check(challenge);
+          notice.textContent = 'Checking…';
+          const data = await call(path,{...body,turnstileToken},false);
+          notice.textContent = '';
+          return data;
+        } catch (error) {
+          if (error !== 403 && error !== 503) throw error;
+          notice.textContent = 'Security check expired or unavailable. Try again.';
+          button.hidden = false;
+          await new Promise(resolve => button.onclick = resolve);
+          button.hidden = true;
+          button.onclick = null;
+        }
+      }
+    }
+  }
   if (!r.ok) throw r.status;
   return r.json();
 }
@@ -104,7 +153,7 @@ start().catch(failed);
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer",
-        "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+        "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; style-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
       },
     },
   );

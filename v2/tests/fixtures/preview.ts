@@ -30,6 +30,7 @@ export class FixturePreviewDO extends PreviewDO {
   async audit() {
     const sql = this.ctx.storage.sql;
     return {
+      usage: sql.exec("SELECT count(*) AS pending, coalesce(sum(spent),0) AS spent, count(claim) AS active FROM previews").one(),
       events: sql.exec("SELECT id, event, variant FROM milestones").toArray(),
       clean:
         sql

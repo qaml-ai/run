@@ -14,7 +14,8 @@ node --experimental-strip-types --test tests/onboarding-previews.test.ts
 CHROMIUM_PATH=/usr/bin/chromium node --experimental-strip-types --test scripts/preview-smoke.mjs
 ```
 
-The second test drives the page in Chromium. It intercepts every page request and uses the local ingress and
+The second test drives the page in Chromium twice, once with no widget and once with a mocked expired
+challenge and a successful retry. It intercepts every page request and uses the local ingress and
 Worker. It opens the one-use link, sees an order update, asks which order, clicks **Keep this agent**, substitutes
 the onboarding Google flow for the sign-in screen and checks navigation to the created agent. The harness stubs
 console SPA assets. It does not test a live Google prompt, a rendered agent dashboard or a Freebuff surface.
@@ -35,12 +36,14 @@ console SPA assets. It does not test a live Google prompt, a rendered agent dash
    headers and attaches the platform client IP. The campaign object atomically limits activations by keyed
    IP digest over ten minutes and consumes the ticket. It stores no raw IP. The partner server IP is irrelevant.
    Only now can either the integration or the HttpOnly, Secure, SameSite=Strict browser cookie run a turn.
+   Repeated activation or claim attempts trigger a Turnstile step-up. The referral itself never triggers one.
+   See `v2/docs/SIGNUP_ABUSE.md` for the fixture thresholds and optional WAF rollout.
    One active browser preview per origin is supported. The user can refresh in that browser.
 4. The usual Managed Agents facade requires a tenant key. Only a preview-prefixed bearer or x-api-key on
    GET and POST `/anthropic/v1/sessions/{id}/events` can use the adapter. It supports the SDK's single text
    message and bounded history list, without streaming, tools, files, environment creation or model choice.
    The server supplies the session ID. The browser uses the same ledger and automatically sends the smoke
-   request for an empty session. No CLI, key copy, sign-in, card or CAPTCHA is needed to try it.
+   request for an empty session. Routine visits need no CLI, key copy, sign-in, card or CAPTCHA.
 5. A fixed template and isolated transcript are the responder's entire context. Before starting, a synchronous
    transaction checks the session and campaign budgets, run count, one in-flight turn per session and campaign
    concurrency. It reserves the entire output at UTC admission day prices. A failed or timed-out call consumes

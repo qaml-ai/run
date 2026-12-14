@@ -494,6 +494,17 @@ export default {
           stackState.turnstile.calls++;
           const form = new URLSearchParams(await request.text());
           const response = form.get("response");
+          // Preview fixtures only. Deliberately return success twice to exercise local replay protection.
+          if (response?.startsWith("fixture-preview-")) {
+            if (response.endsWith("-expired")) return Response.json({ success: false, "error-codes": ["timeout-or-duplicate"] });
+            if (response.endsWith("-secret")) return Response.json({ success: false, "error-codes": ["invalid-input-secret"] });
+            if (response.endsWith("-offline")) return new Response(null, { status: 503 });
+            return Response.json({
+              success: true,
+              action: response.startsWith("fixture-preview-claim") ? "preview_claim" : "preview_activate",
+              hostname: response.endsWith("-host") ? "wrong.example" : "run.camelai.com",
+            });
+          }
           const action = response === TURNSTILE_PASS ? "signup" : response === TURNSTILE_PASS_SIGNIN ? "signin"
             : response === TURNSTILE_PASS_RESET ? "password_reset" : null;
           const ok = !stackState.turnstile.failNext && action !== null;

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
 import { ORIGIN, browse, cookieJar, startOnboardingStack } from "../tests/helpers/onboarding.ts";
 
-test("Keep this agent through a synthetic Google sign-in", async (t) => {
+for (const elevated of [false, true]) test(`Keep this agent through synthetic Google sign-in (step-up ${elevated})`, async (t) => {
   const secret = crypto.randomUUID();
   const stack = await startOnboardingStack(t, {
     vars: {
@@ -35,6 +35,13 @@ test("Keep this agent through a synthetic Google sign-in", async (t) => {
     body: JSON.stringify({ proof: "demo" }),
   });
   assert.equal(issued.status, 201);
+  if (elevated) {
+    for (let i = 0; i < 3; i++) await stack.ingress("/v2/previews/browser", {
+      method: "POST", headers: { Origin: ORIGIN, "X-Agent-Runtime-Console": "1" },
+      body: JSON.stringify({ticket:"missing"}),
+    });
+  }
+  let widgetLoads = 0;
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -42,6 +49,20 @@ test("Keep this agent through a synthetic Google sign-in", async (t) => {
   await page.route("**/*", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
+    if (url.href === "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit") {
+      widgetLoads++;
+      return route.fulfill({contentType:"application/javascript",body:`
+        let attempts = 0;
+        window.turnstile = {
+          render(target, options) {
+            if(options.action !== 'preview_activate') throw new Error('unexpected action');
+            options.callback(++attempts === 1 ? 'fixture-preview-expired' : 'fixture-preview-activate');
+            return 'stub';
+          },
+          remove() {}
+        };
+      `});
+    }
     if (url.origin !== ORIGIN) return route.abort();
     if (url.pathname === "/console/sign-in") {
       assert.equal(url.searchParams.get("next"), "/console/preview");
@@ -72,6 +93,7 @@ test("Keep this agent through a synthetic Google sign-in", async (t) => {
     });
   });
   await page.goto(ORIGIN + (await issued.json()).launchUrl);
+  if (elevated) await page.getByRole("button", {name:"Retry security check"}).click();
   await page.getByText(/Order #1042 shipped/).waitFor();
   assert.equal(page.url(), ORIGIN + "/console/preview");
   assert.doesNotMatch(await page.evaluate(() => document.cookie), /browser_/);
@@ -80,6 +102,8 @@ test("Keep this agent through a synthetic Google sign-in", async (t) => {
   await page.getByText(/Latest: Which order.*#1042/).waitFor();
   await page.getByRole("button", { name: "Keep this agent" }).click();
   await page.waitForURL(/\/console\/agents\/agt_/);
+  assert.equal(widgetLoads, elevated ? 1 : 0);
+  assert.equal(stack.turnstile.calls, elevated ? 2 : 0);
   assert.equal(stack.luna.calls, 0);
   assert.equal(stack.freebuffPosts.length, 0);
 });

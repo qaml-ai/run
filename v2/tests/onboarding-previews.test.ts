@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import Anthropic from "@anthropic-ai/sdk";
-import { browse, ORIGIN, startOnboardingStack, teamBrowser, type Stack } from "./helpers/onboarding.ts";
+import { browse, ORIGIN, TURNSTILE_PASS, startOnboardingStack, teamBrowser, type Stack } from "./helpers/onboarding.ts";
 
 const secret = "local-fixture-only-not-a-partner-key";
 const caps = {
@@ -48,6 +48,7 @@ function send(stack: Stack, p: Issued, body: unknown = message("hi")) {
 async function audit(stack: Stack) {
   return (await stack.admin("/_onboarding/preview")).json<{
     events: { event: string; variant: string }[];
+    usage: { pending: number; spent: number; active: number };
     clean: boolean;
   }>();
 }
@@ -134,6 +135,7 @@ test("preview: accepted receipt to SDK events, console OAuth and one new workspa
     (await audit(stack)).events.slice(2).map((e) => [e.event, e.variant]),
     [["first_run_after_claim", "A"]],
   );
+  assert.equal(stack.turnstile.calls, 0);
   assert.equal(stack.luna.calls, 0);
   assert.equal(stack.freebuffPosts.length, 0);
 });
@@ -209,4 +211,75 @@ test("preview: the per-signup budget binds independently of campaign and run cap
 test("preview: production runtime refuses fixtures even with all the test bindings", async (t) => {
   const stack = await startOnboardingStack(t, { vars: { ...vars, CAMELFS_BACKEND: "cloudflare" } });
   assert.equal((await issue(stack, "one")).status, 404);
+});
+
+test("preview: authenticated partner bucket precedes allocation and never asks a server for Turnstile", async (t) => {
+  const stack = await startOnboardingStack(t, { vars });
+  assert.equal(
+    (await stack.ingress("/v2/previews/issue", { method: "POST", body: JSON.stringify({ proof: "one" }) })).status,
+    401,
+  );
+  const attempts = await Promise.all(Array.from({ length: 21 }, () => issue(stack, "unknown")));
+  assert.equal(attempts.filter((r) => r.status === 403).length, 20);
+  assert.equal(attempts.filter((r) => r.status === 429).length, 1);
+  assert.equal((await issue(stack, "one")).status, 429);
+  assert.equal((await audit(stack)).usage.pending, 0);
+  assert.equal(stack.turnstile.calls, 0);
+});
+
+test("preview: elevated activation and claim require separate exact actions and fresh verification", async (t) => {
+  const stack = await startOnboardingStack(t, { vars });
+  const browser = teamBrowser(stack);
+  const activate = (ticket: string, turnstileToken?: string) =>
+    browser.call("/v2/previews/browser", { ticket, turnstileToken });
+  for (let i = 0; i < 3; i++) assert.equal((await activate("missing")).status, 410);
+  const issued = await issue(stack, "one");
+  assert.equal(issued.status, 201);
+  assert.equal(stack.turnstile.calls, 0);
+  const p = await issued.json<Issued>();
+  const ticket = p.launchUrl.split("#")[1];
+  const ask = await activate(ticket);
+  assert.equal(ask.status, 403);
+  assert.equal((await activate(ticket, TURNSTILE_PASS)).status, 403);
+  assert.equal((await ask.json<{ action: string }>()).action, "preview_activate");
+  for (const suffix of ["expired", "host", "claim"])
+    assert.equal((await activate(ticket, "fixture-preview-" + suffix)).status, 403);
+  for (const suffix of ["secret", "offline"])
+    assert.equal((await activate(ticket, "fixture-preview-" + suffix)).status, 503);
+  assert.deepEqual((await audit(stack)).usage, { pending: 1, active: 0, spent: 0 });
+  assert.equal((await send(stack, p)).status, 401);
+  const q = await (await issue(stack, "two")).json<Issued>();
+  const redeemed = await Promise.all(
+    [ticket, q.launchUrl.split("#")[1]].map((value) => activate(value, "fixture-preview-activate")),
+  );
+  assert.deepEqual(redeemed.map((r) => r.status).sort(), [200, 403]);
+  const winner = redeemed[0].status === 200 ? p : q;
+  const loser = winner === p ? q : p;
+  assert.equal((await activate(loser.launchUrl.split("#")[1], "fixture-preview-fresh")).status, 429);
+  assert.equal((await audit(stack)).usage.active, 1);
+  stack.idp.signInAs({ provider: "google", id: "challenge", email: "guard@example.org" });
+  await browse(stack, browser.jar, "/console/auth/google");
+  const { tenantId } = await (await browser.call("/console/v2/me")).json<{ tenantId: string }>();
+  const claim = (turnstileToken?: string) =>
+    browser.call("/console/v2/previews/claim", { id: winner.id, tenantId, turnstileToken });
+  for (let i = 0; i < 3; i++) assert.equal((await claim()).status, 410);
+  assert.equal((await send(stack, winner)).status, 200);
+  const before = await audit(stack);
+  const required = await claim();
+  assert.equal(required.status, 403);
+  assert.equal((await required.json<{ action: string }>()).action, "preview_claim");
+  assert.equal((await claim("fixture-preview-activate-other")).status, 403);
+  assert.deepEqual(await audit(stack), before);
+  assert.equal((await claim("fixture-preview-claim")).status, 201);
+  assert.equal((await send(stack, winner)).status, 401);
+});
+
+test("preview: missing Turnstile configuration fails closed on step-up", async (t) => {
+  const stack = await startOnboardingStack(t, { vars: { ...vars, TURNSTILE_SECRET: "" } });
+  const p = await (await issue(stack, "one")).json<Issued>();
+  const visitor = teamBrowser(stack);
+  for (let i = 0; i < 3; i++) await visitor.call("/v2/previews/browser", { ticket: "missing" });
+  assert.equal((await visitor.call("/v2/previews/browser", { ticket: p.launchUrl.split("#")[1] })).status, 503);
+  assert.equal(stack.turnstile.calls, 0);
+  assert.equal((await audit(stack)).usage.active, 0);
 });

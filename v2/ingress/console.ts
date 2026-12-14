@@ -1400,6 +1400,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       if (val) forwardHeaders.set(name, val);
     }
     if (targetPath === "/v2/previews/claim" && session) {
+      forwardHeaders.set("X-Internal-Preview-IP", authContext(request, url).ip);
       const preview = parseCookies(request.headers.get("cookie"))["__Host-preview"];
       if (preview) forwardHeaders.set("X-Internal-Preview", preview);
     }
