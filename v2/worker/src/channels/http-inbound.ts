@@ -91,12 +91,13 @@ export async function processHttpInbound(
         }
       : undefined;
     const runRecord = await agentStub.startRun({
+      admission: "queue",
       prompt: parsed.promptText,
       ...(actor ? { actor } : {}),
       ...(deliveryKey ? { idempotencyKey: `channel:${record.id}:${deliveryKey}` } : {}),
       ...(origin ? { origin } : {}),
       wait: input.wait,
-    });
+    }, input.wait !== false ? { waitForQueued: true } : undefined);
     if (parsed.replyUrl) {
       const replyBase: Omit<Extract<QueueMessagePayload, { kind: "channel_reply" }>, "replyText"> = {
         kind: "channel_reply", tenantId: record.tenantId, channelId: record.id, channelKind: record.kind,

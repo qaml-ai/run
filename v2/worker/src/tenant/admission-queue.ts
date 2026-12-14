@@ -5,16 +5,16 @@
 import type { Tenant } from "./context.ts";
 import { getAgentStub } from "../agent/shared.ts";
 import { isMockModel } from "../lib/runtime-env.ts";
-import type { ApiErrorCode } from "../lib/error-codes.ts";
-import { apiError, logEvent, withTimeout } from "../lib/reliable.ts";
+import { API_ERROR_CODES, type ApiErrorCode } from "../lib/error-codes.ts";
+import { apiError, logEvent, retry, withTimeout } from "../lib/reliable.ts";
 import { concreteModelId, getProviderLookupCandidates } from "../model-ids.ts";
 import { assertPlatformFunds, isInternalBilling, requestsDefaultModel } from "../starter-credit.ts";
-import { extractApiError, type ProviderCredentials } from "../types.ts";
+import { ApiError, extractApiError, type ProviderCredentials } from "../types.ts";
 import { abuseControls, ensureAbuseIdentity } from "./abuse.ts";
 import { readProfileOrNull } from "./accounts.ts";
 import {
   countBusyAgentsUnprunedSync, nextRateTokenAtSync, peekRateBucketSync, prefetchProvider,
-  pruneExpiredLeases, RUNS_RATE_BUCKET_KEY, upsertActiveLeaseSync, writeRateBucketSync,
+  pruneExpiredLeases, releaseSlot, RUNS_RATE_BUCKET_KEY, upsertActiveLeaseSync, writeRateBucketSync,
 } from "./agents.ts";
 import { findSealedProviderRow } from "./keys.ts";
 import { infraCreditRemainingSync, starterModelSettings } from "./ledger.ts";
@@ -61,6 +61,17 @@ const AGENT_DISPATCH_TIMEOUT_MS = 10_000;
 export const KV_MAX_DEPTH = "admission_queue_max_depth";
 export const KV_MAX_AGE_MS = "admission_queue_max_age_ms";
 
+export const KV_STATELESS_WAITER_TTL_MS = "admission_queue_stateless_waiter_ttl_ms";
+export const DEFAULT_STATELESS_WAITER_TTL_MS = 30_000;
+
+function readStatelessWaiterTtlMsSync(t: Tenant): number {
+  const row = t.ctx.storage.sql.exec<{ v: string }>(
+    "SELECT v FROM tenant_kv WHERE k = ?1", KV_STATELESS_WAITER_TTL_MS,
+  ).toArray()[0];
+  const ttl = Number(row?.v);
+  return Number.isFinite(ttl) && ttl >= 1 ? Math.floor(ttl) : DEFAULT_STATELESS_WAITER_TTL_MS;
+}
+
 export function ensureAdmissionQueueSchema(sql: SqlStorage): void {
   sql.exec(`
     CREATE TABLE IF NOT EXISTS admission_queue (
@@ -76,13 +87,18 @@ export function ensureAdmissionQueueSchema(sql: SqlStorage): void {
       payload_json TEXT,
       reason TEXT,
       dispatch_attempts INTEGER NOT NULL DEFAULT 0,
-      last_dispatch_at INTEGER
+      last_dispatch_at INTEGER,
+      fail_code TEXT,
+      fail_message TEXT,
+      waiter_expires_at INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_admission_queue_agent ON admission_queue(agent_id, seq ASC);
     CREATE INDEX IF NOT EXISTS idx_admission_queue_state_seq ON admission_queue(state, seq ASC);
     CREATE INDEX IF NOT EXISTS idx_admission_queue_expires ON admission_queue(expires_at ASC);
   `);
-  ensureColumns(sql, "admission_queue", [["reason", "TEXT"]]);
+  ensureColumns(sql, "admission_queue", [
+    ["reason", "TEXT"], ["fail_code", "TEXT"], ["fail_message", "TEXT"], ["waiter_expires_at", "INTEGER"],
+  ]);
 }
 
 export type AdmissionQueueReason = "concurrency" | "rate_limit";
@@ -112,7 +128,7 @@ export function readAdmissionQueueLimitsSync(t: Tenant): AdmissionQueueLimits {
   return { maxDepth, maxAgeMs };
 }
 
-/** Fast-path check for whether `admission_queue` may hold any row (`queued` or `dispatching`). */
+/** Fast-path check for whether `admission_queue` may hold any row (including pending dispatches and failures). */
 export function hasPendingAdmissionQueueSync(t: Tenant): boolean {
   if (!t.mayHaveAdmissionQueue) return false;
   const found = t.ctx.storage.sql.exec(`SELECT 1 FROM admission_queue LIMIT 1`).toArray().length > 0;
@@ -139,7 +155,7 @@ export function countQueuedRuns(t: Tenant, now = Date.now()): number {
     .one();
   const cnt = Number(row.cnt ?? 0);
   if (cnt === 0) {
-    // Also check if any dispatching rows remain before flipping the fast-path cache off.
+    // Also check if any dispatching or failing rows remain before flipping the fast-path cache off.
     if (t.ctx.storage.sql.exec(`SELECT 1 FROM admission_queue LIMIT 1`).toArray().length === 0) {
       t.mayHaveAdmissionQueue = false;
     }
@@ -182,12 +198,12 @@ export async function getAdmissionQueuePosition(t: Tenant, runId: string): Promi
   return getAdmissionQueuePositionSync(t, runId);
 }
 
-export function hasRateLimitedAdmissionRowsSync(t: Tenant, now = Date.now()): boolean {
-  if (!t.mayHaveAdmissionQueue) return false;
-  return t.ctx.storage.sql.exec(
-    `SELECT 1 FROM admission_queue WHERE state = 'queued' AND reason = 'rate_limit' AND expires_at > ?1 LIMIT 1`,
+export function admissionHeadSync(t: Tenant, now: number) {
+  if (!t.mayHaveAdmissionQueue) return undefined;
+  return t.ctx.storage.sql.exec<Pick<QueueRow, "kind" | "agent_id">>(
+    `SELECT agent_id, kind FROM admission_queue WHERE state = 'queued' AND expires_at > ?1 ORDER BY seq ASC LIMIT 1`,
     now,
-  ).toArray().length > 0;
+  ).toArray()[0];
 }
 
 export function assertAdmissionQueueNotFullSync(t: Tenant, now = Date.now()) {
@@ -202,7 +218,7 @@ export function assertAdmissionQueueNotFullSync(t: Tenant, now = Date.now()) {
   return { maxDepth, maxAgeMs, queued };
 }
 
-function holdsAgentLease(t: Tenant, kind: AdmissionQueueKind, agentId: string): boolean {
+export function holdsAgentLease(t: Tenant, kind: AdmissionQueueKind, agentId: string): boolean {
   return kind === "agent" &&
     t.ctx.storage.sql.exec("SELECT 1 FROM active_leases WHERE agent_id = ?1 LIMIT 1", agentId).toArray().length > 0;
 }
@@ -216,12 +232,13 @@ function evaluateImmediateAdmissionSync(
   const currentActive = countBusyAgentsUnprunedSync(t);
   const rate = peekRateBucketSync(t, profile, RUNS_RATE_BUCKET_KEY, now);
   const hasToken = rate.tokens >= 1;
-  const queuedAhead = hasQueuedAdmissionRowsSync(t, now);
-  const rateLimitedAhead = queuedAhead && hasRateLimitedAdmissionRowsSync(t, now);
+  // The enqueue reason is historical. Reserve the next token for a head that can use it now.
+  const head = admissionHeadSync(t, now);
+  const headCanUseSlot = Boolean(head && (currentActive < limit || holdsAgentLease(t, head.kind, head.agent_id)));
   const hasSlot = existingAgentLease || currentActive < limit;
-  const canBypassQueue = existingAgentLease && !rateLimitedAhead;
-  const canAdmit = hasToken && hasSlot && (!queuedAhead || canBypassQueue);
-  const reason: AdmissionQueueReason = !hasToken || (hasSlot && rateLimitedAhead) ? "rate_limit" : "concurrency";
+  const canBypassQueue = existingAgentLease && !headCanUseSlot;
+  const canAdmit = hasToken && hasSlot && (!head || canBypassQueue);
+  const reason: AdmissionQueueReason = !hasToken || (hasSlot && headCanUseSlot) ? "rate_limit" : "concurrency";
   const retryAfterMs = hasToken ? undefined : Math.max(1, Math.ceil((1 - rate.tokens) / rate.refillPerMs));
   return { canAdmit, reason, retryAfterMs, rate, limit, currentActive, existingAgentLease };
 }
@@ -328,6 +345,8 @@ async function acquireOrEnqueueInternal(
   const ttlMs = input.ttlMs ?? ADMISSION_SLOT_TTL_MS;
 
   let drainPlan: DrainPlan | null = null;
+  let txConsumedToken = false;
+  let insertedNewRow = false;
   let needRearm = false;
   const txResult = t.ctx.storage.transactionSync((): AcquireOrEnqueueResult => {
     const now = Date.now();
@@ -359,6 +378,10 @@ async function acquireOrEnqueueInternal(
       )
       .toArray()[0];
     if (existingQueueRow) {
+      if (existingQueueRow.state === "failing") {
+        const code = existingQueueRow.fail_code ?? "admission_queue_timeout";
+        throw new ApiError(API_ERROR_CODES[code as ApiErrorCode]?.status ?? 408, code, existingQueueRow.fail_message ?? "Queued run failed.");
+      }
       if (existingQueueRow.state === "dispatching") {
         pruneExpiredLeases(t, now);
         upsertActiveLeaseSync(t, input.runId, input.agentId, now, now + ttlMs);
@@ -366,6 +389,7 @@ async function acquireOrEnqueueInternal(
         needRearm = scheduleAdmissionAlarmSync(t, now);
         return { status: "admitted", balanceUsd, active: countBusyAgentsUnprunedSync(t), limit, defaultModel };
       }
+      needRearm = scheduleAdmissionAlarmSync(t, now);
       const pos = getAdmissionQueuePositionSync(t, input.runId, now);
       return {
         status: "queued",
@@ -380,6 +404,7 @@ async function acquireOrEnqueueInternal(
     const decision = evaluateImmediateAdmissionSync(t, profile, input.agentId, kind, now);
     const { currentActive, reason, retryAfterMs } = decision;
     if (decision.canAdmit) {
+      txConsumedToken = true;
       const active = claimImmediateSync(t, input.runId, input.agentId, now, ttlMs, decision);
       return { status: "admitted", balanceUsd, active, limit, defaultModel };
     }
@@ -401,11 +426,13 @@ async function acquireOrEnqueueInternal(
       ? Math.min(maxAgeMs, Math.max(1, Math.floor(input.maxWaitMs))) : maxAgeMs;
     const expiresAt = now + effectiveMaxAgeMs;
     t.ctx.storage.sql.exec(
-      `INSERT INTO admission_queue (run_id, agent_id, kind, state, enqueued_at, expires_at, key_scope, model, payload_json, reason)
-         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9)`,
+      `INSERT INTO admission_queue (run_id, agent_id, kind, state, enqueued_at, expires_at, key_scope, model, payload_json, reason, waiter_expires_at)
+         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
       input.runId, input.agentId, kind, now, expiresAt, keyScope, effectiveModel,
       kind === "stateless" || input.ttlMs !== undefined ? JSON.stringify({ ttlMs }) : null, reason,
+      kind === "stateless" ? Math.min(expiresAt, now + readStatelessWaiterTtlMsSync(t)) : null,
     );
+    insertedNewRow = true;
     t.statelessAdmissionFailures.delete(input.runId);
     t.mayHaveAdmissionQueue = true;
 
@@ -424,18 +451,21 @@ async function acquireOrEnqueueInternal(
         .exec<{ run_id: string }>(`SELECT run_id FROM active_leases WHERE run_id = ?1 LIMIT 1`, input.runId)
         .toArray();
       if (claimed.length > 0) {
+        txConsumedToken = true;
         // Remove it from drainPlan.toDispatch so TenantDO doesn't also RPC AgentDO while AgentDO is starting it now.
         if (drainPlan) {
           drainPlan.toWakeStateless = drainPlan.toWakeStateless.filter((d) => d.row.run_id !== input.runId);
           drainPlan.toDispatch = drainPlan.toDispatch.filter((d) => d.run_id !== input.runId);
         }
         t.ctx.storage.sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, input.runId);
-        needRearm = scheduleAdmissionAlarmSync(t, now);
+        needRearm = scheduleAdmissionAlarmSync(t, now) || needRearm;
         if (drainPlan) drainPlan.needRearm = needRearm;
         return { status: "admitted", balanceUsd, active: countBusyAgentsUnprunedSync(t), limit, defaultModel };
       }
     }
 
+    // This caller must await the alarm write before acknowledging the enqueue.
+    if (drainPlan) drainPlan.needRearm = false;
     const queuePosition = pos?.queuePosition ?? queuedCount + 1;
     logEvent("admission_queue_enqueued", {
       tenantId: profile?.id, runId: input.runId, agentId: input.agentId, kind, reason, queuePosition,
@@ -450,17 +480,42 @@ async function acquireOrEnqueueInternal(
     };
   });
 
-  if (drainPlan) {
+  if (needRearm && txResult.status === "queued") {
+    try {
+      await rearmAdmissionAlarm(t, { throwOnFailure: true });
+    } catch (err) {
+      if (insertedNewRow) t.ctx.storage.sql.exec("DELETE FROM admission_queue WHERE run_id = ?1 AND state = 'queued'", input.runId);
+      throw err;
+    } finally {
+      // Other claims in the same transaction still need delivery even if this enqueue failed.
+      if (drainPlan) t.ctx.waitUntil(executeDrainPlan(t, drainPlan));
+    }
+  } else if (drainPlan) {
     t.ctx.waitUntil(executeDrainPlan(t, drainPlan));
   } else if (needRearm) {
     await rearmAdmissionAlarm(t);
   }
 
   if (txResult.status === "admitted" && input.includeProviderCredentials) {
-    const prefetchedProvider = await prefetchProvider(t, effectiveModel, keyScope);
-    return { ...txResult, prefetchedProvider };
+    try {
+      const prefetchedProvider = await prefetchProvider(t, effectiveModel, keyScope);
+      return { ...txResult, prefetchedProvider };
+    } catch (err) {
+      // Refund before release so the drain can use the returned token.
+      if (txConsumedToken) refundRunTokenSync(t);
+      await releaseSlot(t, input.runId).catch(() => {});
+      throw err;
+    }
   }
   return txResult;
+}
+
+export function refundRunTokenSync(t: Tenant): void {
+  t.ctx.storage.transactionSync(() => {
+    const now = Date.now();
+    const rate = peekRateBucketSync(t, readProfileOrNull(t), RUNS_RATE_BUCKET_KEY, now);
+    writeRateBucketSync(t, RUNS_RATE_BUCKET_KEY, Math.min(rate.capacity, rate.tokens + 1), now);
+  });
 }
 
 // ---- Drain state machine (atomic SQLite claim + async dispatch + alarm safety net) ----
@@ -471,7 +526,10 @@ type QueueRow = {
   agent_id: string;
   kind: AdmissionQueueKind;
   reason: AdmissionQueueReason | null;
-  state: "queued" | "dispatching";
+  state: "queued" | "dispatching" | "failing";
+  fail_code?: string | null;
+  fail_message?: string | null;
+  waiter_expires_at?: number | null;
   enqueued_at: number;
   expires_at: number;
   key_scope: string | null;
@@ -565,9 +623,10 @@ function computeNextAdmissionAlarmSync(t: Tenant, now: number): number | null {
   const queueStats = t.ctx.storage.sql
     .exec<{ total: number; dispatching: number; queued: number; min_expires: number | null }>(
       `SELECT COUNT(*) AS total,
-              SUM(CASE WHEN state = 'dispatching' THEN 1 ELSE 0 END) AS dispatching,
+              SUM(CASE WHEN state IN ('dispatching', 'failing') THEN 1 ELSE 0 END) AS dispatching,
               SUM(CASE WHEN state = 'queued' THEN 1 ELSE 0 END) AS queued,
-              MIN(expires_at) AS min_expires
+              MIN(CASE WHEN kind = 'stateless' AND waiter_expires_at IS NOT NULL THEN waiter_expires_at ELSE expires_at END)
+                FILTER (WHERE state = 'queued') AS min_expires
          FROM admission_queue`,
     )
     .one();
@@ -581,10 +640,7 @@ function computeNextAdmissionAlarmSync(t: Tenant, now: number): number | null {
     }
     if (Number(queueStats.queued ?? 0) > 0) {
       candidates.push(now + ADMISSION_QUEUE_SAFETY_POLL_MS);
-      const head = t.ctx.storage.sql.exec<Pick<QueueRow, "kind" | "agent_id">>(
-        `SELECT agent_id, kind FROM admission_queue WHERE state = 'queued' AND expires_at > ?1 ORDER BY seq ASC LIMIT 1`,
-        now,
-      ).toArray()[0];
+      const head = admissionHeadSync(t, now);
       const profile = readProfileOrNull(t);
       const busy = countBusyAgentsUnprunedSync(t);
       if (head && (busy < (profile?.concurrencyLimit ?? 25) || holdsAgentLease(t, head.kind, head.agent_id))) {
@@ -610,13 +666,13 @@ export function scheduleAdmissionAlarmSync(t: Tenant, now = Date.now()): boolean
     return t.alarmJobs.cancelSync(TENANT_ADMISSION_QUEUE_JOB);
   }
   const existing = t.alarmJobs.dueAt(TENANT_ADMISSION_QUEUE_JOB);
-  if (existing !== undefined && existing <= nextAt && existing > now) return false;
+  if (existing !== undefined && existing <= nextAt && existing > now) return Boolean(t.admissionAlarmDirty);
   return t.alarmJobs.pushSync({
     id: TENANT_ADMISSION_QUEUE_JOB,
     fn: TENANT_ADMISSION_QUEUE_JOB,
     time: nextAt,
     retry: "retry",
-  });
+  }) || Boolean(t.admissionAlarmDirty);
 }
 
 function queueLeaseTtl(row: QueueRow): number {
@@ -669,10 +725,18 @@ export function claimAndScheduleAdmissionDrainSync(t: Tenant, now = Date.now()):
   const toWakeStateless: DrainPlan["toWakeStateless"] = [];
 
   function recordQueueFailure(row: QueueRow, failure: { code: string; message: string }) {
+    if (row.state === "dispatching") sql.exec("DELETE FROM active_leases WHERE run_id = ?1", row.run_id);
     if (row.kind === "agent") {
+      // Keep the failure durable until AgentDO acknowledges it, even across TenantDO restarts.
+      sql.exec(
+        `UPDATE admission_queue SET state = 'failing', fail_code = ?1, fail_message = ?2,
+           dispatch_attempts = 1, last_dispatch_at = ?3 WHERE run_id = ?4`,
+        failure.code, failure.message, now, row.run_id,
+      );
       toFail.push({ row, ...failure });
       return;
     }
+    sql.exec("DELETE FROM admission_queue WHERE run_id = ?1", row.run_id);
     const failures = t.statelessAdmissionFailures;
     if (failures.size >= 256) failures.delete(failures.keys().next().value!);
     failures.set(row.run_id, failure);
@@ -689,33 +753,50 @@ export function claimAndScheduleAdmissionDrainSync(t: Tenant, now = Date.now()):
 
   pruneExpiredLeases(t, now);
 
-  // 1. Expire queued runs past max queued age (bounded per tick).
+  function abandoned(row: QueueRow): boolean {
+    return row.kind === "stateless" && row.waiter_expires_at != null && row.waiter_expires_at <= now &&
+      !t.statelessAdmissionWaiters.get(row.run_id)?.size;
+  }
+
+  // 1. Expire stale runs and abandoned stateless requests (bounded per tick).
   const expiredRows = sql
     .exec<QueueRow>(
-      `SELECT * FROM admission_queue WHERE state = 'queued' AND expires_at <= ?1 ORDER BY seq ASC LIMIT ?2`,
+      `SELECT * FROM admission_queue WHERE state = 'queued'
+         AND (expires_at <= ?1 OR (kind = 'stateless' AND waiter_expires_at <= ?1))
+       ORDER BY seq ASC LIMIT ?2`,
       now,
       ADMISSION_QUEUE_DRAIN_BATCH,
     )
     .toArray();
   for (const row of expiredRows) {
-    sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, row.run_id);
+    if (row.expires_at > now && !abandoned(row)) continue;
     recordQueueFailure(row, queueTimeout(profile, row, now));
   }
 
-  // 2. Retry stuck `'dispatching'` rows (e.g. isolate restarted mid-RPC before AgentDO ACKed).
+  // 2. Retry unacknowledged dispatches and failures.
   const retryCutoff = now - ADMISSION_QUEUE_DISPATCH_RETRY_MS;
   const stuckRows = sql
     .exec<QueueRow>(
-      `SELECT * FROM admission_queue WHERE state = 'dispatching' AND COALESCE(last_dispatch_at, 0) <= ?1 ORDER BY seq ASC LIMIT ?2`,
+      `SELECT * FROM admission_queue WHERE state IN ('dispatching', 'failing') AND COALESCE(last_dispatch_at, 0) <= ?1 ORDER BY seq ASC LIMIT ?2`,
       retryCutoff,
       ADMISSION_QUEUE_DRAIN_BATCH,
     )
     .toArray();
   for (const row of stuckRows) {
+    if (row.state === "failing") {
+      if (row.dispatch_attempts >= ADMISSION_QUEUE_MAX_DISPATCH_ATTEMPTS) {
+        sql.exec("DELETE FROM admission_queue WHERE run_id = ?1", row.run_id);
+        continue;
+      }
+      sql.exec(
+        `UPDATE admission_queue SET dispatch_attempts = dispatch_attempts + 1, last_dispatch_at = ?1 WHERE run_id = ?2`,
+        now, row.run_id,
+      );
+      toFail.push({ row, code: row.fail_code ?? "admission_queue_timeout", message: row.fail_message ?? "Queued run failed." });
+      continue;
+    }
     const maxAttempts = row.kind === "stateless" ? 3 : ADMISSION_QUEUE_MAX_DISPATCH_ATTEMPTS;
     if (row.dispatch_attempts >= maxAttempts || row.expires_at <= now) {
-      sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, row.run_id);
-      sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, row.run_id);
       recordQueueFailure(row, queueTimeout(profile, row, now));
       continue;
     }
@@ -756,9 +837,12 @@ export function claimAndScheduleAdmissionDrainSync(t: Tenant, now = Date.now()):
   let availableTokens = rate.tokens;
   let tokensConsumed = 0;
   for (const row of candidates) {
+    if (abandoned(row)) {
+      recordQueueFailure(row, queueTimeout(profile, row, now));
+      continue;
+    }
     const failure = suspendedError ?? checkQueuedEntryFundingSync(t, fundingCtx, row, now);
     if (failure) {
-      sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, row.run_id);
       recordQueueFailure(row, failure);
       continue;
     }
@@ -795,34 +879,46 @@ export function claimAndScheduleAdmissionDrainSync(t: Tenant, now = Date.now()):
   return { toDispatch, toFail, toWakeStateless, needRearm, hasMoreQueued };
 }
 
-async function rearmAdmissionAlarm(t: Tenant): Promise<void> {
-  await t.alarmJobs.rearm().catch((error: unknown) => {
+async function rearmAdmissionAlarm(t: Tenant, opts?: { throwOnFailure?: boolean }): Promise<void> {
+  // A concurrent enqueue must not mistake a pending alarm write for a successful one.
+  t.admissionAlarmDirty = true;
+  try {
+    await retry(() => t.alarmJobs.rearm(), {
+      attempts: 3, baseMs: 25, maxMs: 100, jitter: false, retryOn: () => true, label: "admission alarm rearm",
+    });
+    t.admissionAlarmDirty = false;
+  } catch (error) {
+    t.admissionAlarmDirty = true;
     logEvent("admission_queue_alarm_rearm_failed", { error }, { level: "warn" });
-  });
+    if (opts?.throwOnFailure) throw apiError("admission_alarm_unavailable", "Unable to arm admission queue wake alarm");
+  }
 }
 
-function acknowledgeStatelessClaim(t: Tenant, runId: string): boolean {
-  return t.ctx.storage.transactionSync(() => {
+export function confirmStatelessAdmission(t: Tenant, runId: string): { confirmed: boolean } {
+  ensureSql(t);
+  let needRearm = false;
+  const confirmed = t.ctx.storage.transactionSync(() => {
     const deleted = t.ctx.storage.sql.exec(
       `DELETE FROM admission_queue WHERE run_id = ?1 AND kind = 'stateless' AND state = 'dispatching'`, runId,
     );
-    return deleted.rowsWritten > 0 && scheduleAdmissionAlarmSync(t);
+    const removed = deleted.rowsWritten > 0;
+    if (removed) needRearm = scheduleAdmissionAlarmSync(t);
+    return removed;
   });
+  if (needRearm) t.ctx.waitUntil(rearmAdmissionAlarm(t));
+  return { confirmed };
 }
 
 export function wakeStatelessWaiter(t: Tenant, runId: string, outcome: StatelessWaitOutcome): void {
   const waiters = t.statelessAdmissionWaiters.get(runId);
   if (!waiters?.size) return;
-  if (outcome.status === "admitted" && acknowledgeStatelessClaim(t, runId)) {
-    t.ctx.waitUntil(rearmAdmissionAlarm(t));
-  }
   t.statelessAdmissionWaiters.delete(runId);
   t.statelessAdmissionFailures.delete(runId);
   for (const resolve of waiters) resolve(outcome);
 }
 
 export async function waitForQueuedStatelessRun(
-  t: Tenant, runId: string, waitSliceMs = 20_000,
+  t: Tenant, runId: string, waitSliceMs = 15_000,
 ): Promise<StatelessWaitOutcome | { status: "waiting" }> {
   ensureSql(t);
   const sql = t.ctx.storage.sql;
@@ -834,17 +930,22 @@ export async function waitForQueuedStatelessRun(
       "SELECT * FROM admission_queue WHERE run_id = ?1 AND kind = 'stateless'", runId,
     ).toArray()[0];
     if (row) {
-      if (row.state === "dispatching" || row.expires_at <= now) {
-        sql.exec("DELETE FROM admission_queue WHERE run_id = ?1", runId);
-        const profile = readProfileOrNull(t);
-        if (row.state === "dispatching") {
-          upsertActiveLeaseSync(t, runId, row.agent_id, now, now + queueLeaseTtl(row));
-          needRearm = scheduleAdmissionAlarmSync(t, now);
-          return statelessAdmission(t, profile);
-        }
-        needRearm = scheduleAdmissionAlarmSync(t, now);
-        return { status: "failed", ...queueTimeout(profile, row, now) };
+      if (row.state === "dispatching") {
+        // A dropped wake reply is recoverable until the caller confirms receipt.
+        upsertActiveLeaseSync(t, runId, row.agent_id, now, now + queueLeaseTtl(row));
+        return statelessAdmission(t, readProfileOrNull(t));
       }
+      if (row.expires_at <= now) {
+        sql.exec("DELETE FROM admission_queue WHERE run_id = ?1", runId);
+        needRearm = scheduleAdmissionAlarmSync(t, now);
+        return { status: "failed", ...queueTimeout(readProfileOrNull(t), row, now) };
+      }
+      const waiterTtl = readStatelessWaiterTtlMsSync(t);
+      const ttl = Math.max(waiterTtl, waitSliceMs + Math.min(10_000, waiterTtl));
+      sql.exec(
+        "UPDATE admission_queue SET waiter_expires_at = ?1 WHERE run_id = ?2 AND state = 'queued'",
+        Math.min(row.expires_at, now + ttl), runId,
+      );
       needRearm = scheduleAdmissionAlarmSync(t, now);
       return null;
     }
@@ -874,9 +975,7 @@ export async function waitForQueuedStatelessRun(
   }, Math.min(Math.max(50, waitSliceMs), 25_000));
   try {
     if (needRearm) await rearmAdmissionAlarm(t);
-    const outcome = await promise;
-    if (outcome.status === "admitted" && acknowledgeStatelessClaim(t, runId)) await rearmAdmissionAlarm(t);
-    return outcome;
+    return await promise;
   } finally {
     clearTimeout(timer);
     waiters.delete(resolve);
@@ -886,8 +985,8 @@ export async function waitForQueuedStatelessRun(
 
 function dropQueuedRunAndLeaseSync(t: Tenant, runId: string): void {
   t.ctx.storage.transactionSync(() => {
-    t.ctx.storage.sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, runId);
-    t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, runId);
+    const removed = t.ctx.storage.sql.exec("DELETE FROM admission_queue WHERE run_id = ?1 AND state = 'dispatching'", runId);
+    if (removed.rowsWritten) t.ctx.storage.sql.exec("DELETE FROM active_leases WHERE run_id = ?1", runId);
   });
 }
 
@@ -915,7 +1014,8 @@ async function dispatchSingleAgentEntry(
       "admit queued run",
     );
     if (res.ok) {
-      t.ctx.storage.sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, row.run_id);
+      // A late dispatch ACK must not erase a failure awaiting delivery.
+      t.ctx.storage.sql.exec("DELETE FROM admission_queue WHERE run_id = ?1 AND state = 'dispatching'", row.run_id);
       return "acked";
     }
     // Agent deleted or run already cancelled/terminal: drop queue entry AND release claimed lease!
@@ -958,13 +1058,20 @@ export async function executeDrainPlan(t: Tenant, initialPlan: DrainPlan): Promi
     if (plan.toFail.length > 0) {
       await Promise.allSettled(
         plan.toFail.map(async ({ row, code, message }) => {
-          await withTimeout(
-            () => getAgentStub(t.env, row.agent_id).failQueuedRun(row.run_id, code, message),
-            AGENT_DISPATCH_TIMEOUT_MS,
-            "fail queued run",
-          ).catch((err: unknown) => {
-            logEvent("admission_queue_fail_notify_error", { runId: row.run_id, agentId: row.agent_id, code, error: err }, { level: "warn" });
-          });
+          try {
+            await withTimeout(
+              () => getAgentStub(t.env, row.agent_id).failQueuedRun(row.run_id, code, message),
+              AGENT_DISPATCH_TIMEOUT_MS,
+              "fail queued run",
+            );
+          } catch (err) {
+            const api = extractApiError(err);
+            if (api?.status !== 404 && api?.code !== "agent_deleting" && api?.code !== "agent_deleted") {
+              logEvent("admission_queue_fail_notify_error", { runId: row.run_id, agentId: row.agent_id, code, error: err }, { level: "warn" });
+              return;
+            }
+          }
+          t.ctx.storage.sql.exec("DELETE FROM admission_queue WHERE run_id = ?1 AND state = 'failing'", row.run_id);
         }),
       );
     }
@@ -993,7 +1100,7 @@ export async function executeDrainPlan(t: Tenant, initialPlan: DrainPlan): Promi
       }
     });
     if (rearmAfter) {
-      await t.alarmJobs.rearm().catch(() => {});
+      await rearmAdmissionAlarm(t);
     }
     plan = nextPlan;
   }

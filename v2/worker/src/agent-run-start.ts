@@ -108,7 +108,7 @@ async function prepareAndStart(
   body: StartRunInput,
   startFn?: StartFn,
 ): Promise<RunRecord> {
-  const preacquireRunId = body.whileRunning !== "steer" ? randomId("run", 8) : undefined;
+  const preacquireRunId = body.whileRunning !== "steer" && !body.idempotencyKey?.trim() ? randomId("run", 8) : undefined;
   const prep = await prepareCredsRun(env, creds, idOrKey, body, preacquireRunId);
   return startPreparedRun(
     env,
@@ -116,7 +116,13 @@ async function prepareAndStart(
     creds.tenantId,
     prep,
     preacquireRunId,
-    startFn ?? ((stub, hints) => stub.startRun(body, hints)),
+    (stub, hints) => {
+      // Older AgentDOs default to rejection and need an explicit opt-in to wait.
+      if (body.whileRunning !== "steer" && body.wait !== false && body.admission !== "reject") {
+        hints.waitForQueued = true;
+      }
+      return startFn ? startFn(stub, hints) : stub.startRun({ ...body, admission: body.admission ?? "queue" }, hints);
+    },
   );
 }
 
@@ -198,6 +204,6 @@ export async function startAgentRun(
         runBody = { ...body, verify: restoreVerifySpec(normalized, [current.verify], { requireSameCommandAndCwd: true }) };
       }
     }
-    return stub.startRun(runBody, hints);
+    return stub.startRun({ ...runBody, admission: runBody.admission ?? "queue" }, hints);
   });
 }

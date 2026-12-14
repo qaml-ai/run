@@ -570,6 +570,47 @@ describe("Hosted MCP voice calls, media, presets, and stateless utilities", () =
     assert.equal(statelessQueueOk.json.status, "completed");
     assert.match(String(statelessQueueOk.json.text ?? ""), /hi/);
 
+    const owner = new CamelRun({ baseUrl: origin, apiKey: funded.apiKey, fetch: fetcher });
+    t.after(() => owner.close());
+    const originalLimit = (await owner.me()).busyAgents.limit;
+    const setLimit = async (concurrencyLimit: number) => {
+      const res = await worker.fetch(`${origin}/v2/admin/ops/account`, {
+        method: "PATCH",
+        headers: { "X-Admin-Key": adminKey, "X-Ops-Viewer": "ops@camelai.com", "Content-Type": "application/json" },
+        body: JSON.stringify({ tenantId: funded.tenantId, concurrencyLimit }),
+      });
+      assert.equal(res.status, 200, await res.text());
+    };
+    const waitForBusy = async (queued: number) => {
+      const deadline = Date.now() + 3_000;
+      for (;;) {
+        const busy = (await owner.me()).busyAgents;
+        assert.equal(busy.limit, 1);
+        if (busy.active === 1 && busy.queued === queued) return;
+        assert.ok(Date.now() < deadline, `expected one active and ${queued} queued, saw ${JSON.stringify(busy)}`);
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    };
+    await setLimit(1);
+    try {
+      const slow = call("utilities_run", { action: "run_stateless", model: "mock/default", input: "[DELAY:600] sat-holder" });
+      await waitForBusy(0);
+      let queuedDone = false;
+      const pending = call("utilities_run", {
+        action: "run_stateless", model: "mock/default", input: "sat-ok", admission: "queue",
+      }).finally(() => { queuedDone = true; });
+      await waitForBusy(1);
+      assert.equal(queuedDone, false);
+      const [holder, follower] = await Promise.all([slow, pending]);
+      assert.equal(holder.isError, false, holder.text);
+      assert.equal(holder.json.status, "completed");
+      assert.equal(follower.isError, false, follower.text);
+      assert.equal(follower.json.status, "completed");
+      assert.match(follower.json.text, /sat-ok/);
+    } finally {
+      await setLimit(originalLimit);
+    }
+
     const statelessBadQueue = await call("utilities_run", {
       action: "run_stateless",
       model: "mock/default",

@@ -6,6 +6,9 @@ FIFO queue when the account reaches its runs-per-minute limit (`rateLimitRpm`) o
 and slots open. Delegated children, workflows, swarms and turns in Claude Managed Agents and OpenAI Agents
 sessions use the same default (`"admission": "queue"`).
 
+**Migration.** Agent calls that previously sent `"admission": "queue"` without `"wait"` now wait for settlement
+by default. Pass `"wait": false` to get an immediate `202` with the queued run record.
+
 Pass `"admission": "reject"` on `POST /v2/agents/:idOrKey/runs`, `PUT /v2/agents/:key` with a `prompt`, or
 `POST /v2/runs` for an immediate `429 rate_limited` or `429 concurrency_limit_exceeded`.
 

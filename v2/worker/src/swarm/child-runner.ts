@@ -7,11 +7,8 @@
  * - Workers sharing a repository get their own branch (`refs/heads/sw-<id>`) by default (or a forked repo when
  *   `fork`/`forkRepo` is true), preventing `409 ref_leased` collisions between parallel siblings. Pure-LLM
  *   workers with no repository provision zero VMs and zero lineages.
- * - Over-limit concurrency queuing: `startSwarmChildRun` passes `admission: "queue"` directly to
- *   `childStub.startRun` (backed by `#1745`'s durable per-tenant FIFO admission queue in `TenantDO`) and
- *   waits via `{ wait: true }`. No pre-acquired tenant slots
- *   are held in the caller, eliminating pre-acquire slot leaks and removing an extra `TenantDO` subrequest
- *   per child.
+ * - Children queue by default on both concurrency and rate limits. Pass admission: "queue" explicitly
+ *   for deferred AgentDO rollouts. The caller starts asynchronously and waits without pre-acquiring a slot.
  * - Spend limits (AGENTS.md): budget is never reserved up front; real spend is checked as it arrives, new launches
  *   stop once `spentUsd >= totalBudgetUsd`, and in-flight children are aborted at `SWARM_RUNAWAY_SPEND_FACTOR` (2x).
  */
@@ -854,7 +851,10 @@ async function waitForChildRun(
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     return await withTimeout(
-      () => childStub.startRun({ ...body, wait: true }),
+      () => childStub.startRun(
+        { ...body, wait: true, admission: body.admission ?? "queue" },
+        body.admission !== "reject" ? { waitForQueued: true } : undefined,
+      ),
       remainingMs,
       "swarm child run",
       { signal },

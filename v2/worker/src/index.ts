@@ -1198,7 +1198,7 @@ export async function upsertKeyedAgent(
     throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
   }
   const preacquireRunId =
-    hasInitialPrompt && input.whileRunning !== "steer" ? randomId("run", 8) : undefined;
+    hasInitialPrompt && input.whileRunning !== "steer" && !input.idempotencyKey?.trim() ? randomId("run", 8) : undefined;
 
   const tenantStub = getTenantStub(env, creds.tenantId);
   const params = {
@@ -1380,7 +1380,7 @@ export async function upsertKeyedAgent(
               prompt: input.prompt!,
               idempotencyKey: input.idempotencyKey,
               whileRunning: input.whileRunning,
-              ...(input.admission !== undefined ? { admission: input.admission } : {}),
+              admission: input.admission ?? "queue",
               wait: input.wait,
               outputSchema: input.outputSchema,
               maxSteps: input.maxSteps,
@@ -1389,6 +1389,7 @@ export async function upsertKeyedAgent(
             },
             hints: {
               runId: preacquireRunId,
+              ...(input.whileRunning !== "steer" && input.wait !== false && input.admission !== "reject" ? { waitForQueued: true } : {}),
               preacquiredSlot: prep.slotAcquired,
               defaultModel: prep.defaultModel,
               prefetchedProvider: prep.prefetchedProvider,

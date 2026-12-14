@@ -286,9 +286,9 @@ export function waitForRunSettlement(t: Agent, runId: string): Promise<RunRecord
   if (isTerminalRunStatus(row.status) || row.status === "input_required") {
     return Promise.resolve(materializeRunRecord(t, runId));
   }
-  return new Promise<RunRecord>((resolve) => {
+  return new Promise<RunRecord>((resolve, reject) => {
     const list = t.runWaiters.get(runId) ?? [];
-    list.push(resolve);
+    list.push({ resolve, reject });
     t.runWaiters.set(runId, list);
   });
 }
@@ -311,9 +311,14 @@ export function notifyRunWaiters(t: Agent, runId: string, record?: RunRecord): v
   if (!waiters || waiters.length === 0) return;
   t.runWaiters.delete(runId);
   const rec = record ?? materializeRunRecord(t, runId);
-  for (const w of waiters) {
-    w(rec);
-  }
+  for (const w of waiters) w.resolve(rec);
+}
+
+function rejectRunWaiters(t: Agent, runId: string, err: unknown): void {
+  const waiters = t.runWaiters.get(runId);
+  if (!waiters) return;
+  t.runWaiters.delete(runId);
+  for (const w of waiters) w.reject(err);
 }
 
 const UNUSED_SLOT_RELEASE_ALARM_FALLBACK_MS = 5_000;
@@ -602,16 +607,17 @@ function storePreRunHints(
         runId,
       )
       .toArray().length > 0;
+  const { waitForQueued: _wfq, ...cleanHints } = hints;
   if (queuedBehind && requestsDefaultModel(cfg.model)) {
     t.preRunHints.set(runId, {
       runId, preacquiredSlot: hints.preacquiredSlot, refreshSlot: true,
       ...(hints.queueReason !== undefined ? { queueReason: hints.queueReason, queueWaitMs: hints.queueWaitMs } : {}),
     });
   } else if (queuedBehind) {
-    const { prefetchedBilling: _b, prefetchedBalanceUsd: _bal, ...freshBillingHints } = hints;
+    const { prefetchedBilling: _b, prefetchedBalanceUsd: _bal, ...freshBillingHints } = cleanHints;
     t.preRunHints.set(runId, freshBillingHints);
   } else {
-    t.preRunHints.set(runId, hints);
+    t.preRunHints.set(runId, cleanHints);
   }
 }
 
@@ -849,6 +855,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
             await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId);
           } catch (abuseErr) {
             deleteQueuedRunTx(t, runId, "status = 'queued'");
+            rejectRunWaiters(t, runId, abuseErr);
             throw abuseErr;
           }
         }
@@ -865,6 +872,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       }
 
       deleteQueuedRunTx(t, runId, "status = 'queued' AND admission_state = 'enqueuing'");
+      rejectRunWaiters(t, runId, err);
       throw err;
     } finally {
       t.enqueuingRuns.delete(runId);

@@ -675,6 +675,9 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     const queued = call("native-text-fixture", 3000).finally(() => { queuedDone = true; });
     await new Promise(resolve => setTimeout(resolve, 150));
     assert.equal(queuedDone, false, "the admitted call holds the single tenant slot");
+    const me = await new CamelRun({ baseUrl: workerUrl, apiKey }).me();
+    assert.equal(me.busyAgents.active, 1);
+    assert.equal(me.busyAgents.queued, 1);
     assert.equal((await timed).status, 408);
     assert.equal((await queued).status, 200, "the timed out run releases its slot");
   });

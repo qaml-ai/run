@@ -18,6 +18,7 @@ export const API_ERROR_CODES = {
   account_email_unavailable: { status: 503, retryable: true },
   account_link_required: { status: 409 },
   account_not_found: { status: 404 },
+  admission_alarm_unavailable: { status: 503, retryable: true },
   admission_queue_full: { status: 429, retryable: true },
   admission_queue_timeout: { status: 408, retryable: true },
   agent_busy: { status: 409, retryable: true },

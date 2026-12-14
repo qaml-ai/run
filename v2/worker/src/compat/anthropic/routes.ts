@@ -1595,7 +1595,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         // A session budget is cumulative; camelRun limits each run, so each run gets what is left: the agent sums
         // the cost of its runs and starts the run in the same call.
         const budgetUsd = budgetToUsd(doc.session.budget);
-        const body = { prompt, whileRunning: "queue" as const, wait: false, ...(files.length > 0 ? { files } : {}) };
+        const body = { prompt, whileRunning: "queue" as const, admission: "queue" as const, wait: false, ...(files.length > 0 ? { files } : {}) };
         // Memory stores: the mount takes what others wrote to the store since the last turn (memory.ts).
         if ((doc.resources ?? []).some((r) => r.resource.type === "memory_store")) {
           await getAgentStub(cma.env, doc.camelAgentId).syncMemoryMounts("turn_start");
@@ -1735,6 +1735,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         const body = {
           prompt: outcomePrompt(def.description, rubric),
           whileRunning: "queue" as const,
+          admission: "queue" as const,
           wait: false,
           outcome: { id: outcomeId, description: def.description, rubric, maxIterations: def.maxIterations ?? DEFAULT_MAX_ITERATIONS },
         };

@@ -1081,9 +1081,15 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   and deploys. A token refill alarm or a slot release wakes the queue.
 
   This applies to `POST /v2/agents/:idOrKey/runs`, `PUT /v2/agents/:key` with a `prompt`, `POST /v2/runs` and
-  Builder's `POST /v2/runs/text`. Delegated runs (`delegate`, `spawn_agent`, `send_message`), workflows, `/v2/swarms`,
+  Builder's `POST /v2/runs/text`. Delegated runs (`delegate`, `spawn_agent`, async `send_message`), workflows, `/v2/swarms`,
   Hosted MCP, the Console and session turns under `/anthropic/v1/sessions` and `/openai/v1/agents/sessions` share
   the queue. It holds **2,000 runs per account**. A full queue returns `429 admission_queue_full`.
+
+  The in-run `send_message` tool with `wait: true` returns `429` at either limit so the child cannot wait on
+  a slot held by its parent.
+
+  **Migration.** Agent calls that previously sent `"admission": "queue"` without `"wait"` now wait for settlement
+  by default. Pass `"wait": false` to get an immediate `202` with the queued run record.
 
   - With `wait: false`, an agent run waiting for admission returns **`202`**. The run record (under `run` for PUT)
     has `status: "queued"`, `queuedAt` (epoch ms) and `queuePosition` (1-based FIFO position).

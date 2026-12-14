@@ -75,7 +75,7 @@ wait out `Retry-After` and retry. `GET /v1/billing` has the account's run limit
 | `spendLimit.usd` | 0 to 1,000,000 |
 | `subject` | a string; `context`: at most 4 KB |
 | Mounts | at most 16 per agent |
-| Agents busy at once per account | by [usage tier](#usage-tiers), across the whole runtime (not per node). An agent is busy while it has a run open, running or queued; a busy agent queues more runs without another slot. A run past the limit gets 429 `BUSY_AGENT_LIMIT` (below) |
+| Agents busy at once per account | By [usage tier](#usage-tiers), across the whole runtime. [v2 queues by default](#admission-queue-v2). The retired v1 API returned `429 BUSY_AGENT_LIMIT` when another agent needed a slot. |
 | Tools in an agent's catalog | 4,096 tools, 16 MiB of schemas; at most 64 declared directly to the model (the rest are reached from codemode) |
 
 ### Usage tiers
@@ -111,7 +111,8 @@ An account whose limit the operator set (the tenants file's `maxAgents`, or `max
 billed by the runtime has the deployment's defaults. Self-hosted runtimes set the tiers with
 `AGENT_USAGE_TIERS` ([configuration](../operations/configuration.md)).
 
-At the limit, a run (a prompt, `continue` or `execute`) gets 429 with `Retry-After`:
+[v2 queues runs by default](#admission-queue-v2) at the limit. The example below shows the retired v1
+response to a prompt, `continue` or `execute` at the limit (HTTP 429 with `Retry-After`).
 
 ```json
 {

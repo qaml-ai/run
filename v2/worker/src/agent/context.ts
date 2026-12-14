@@ -59,7 +59,7 @@ export interface AgentInternals {
   /** Set for good once a deletion begins: the marker is persisted (`agent_deletion`), so it survives eviction. */
   destroying: boolean;
   storageGeneration: number;
-  runWaiters: Map<string, Array<(rec: RunRecord) => void>>;
+  runWaiters: Map<string, Array<{ resolve: (rec: RunRecord) => void; reject: (err: unknown) => void }>>;
   lastDreamedSeq: number;
   lastIdleCompactedSeq: number;
   lastEventSeq: number;

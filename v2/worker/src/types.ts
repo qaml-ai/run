@@ -1000,6 +1000,8 @@ export function accountSettingsPatch(body: unknown): AccountSettingsPatch {
 }
 
 export interface StartRunHints {
+  /** Deferred rollout compatibility. New AgentDOs always wait for queued runs when wait is true. */
+  waitForQueued?: boolean;
   /** Concrete account default at admission. Older TenantDOs omit it. */
   defaultModel?: string;
   runId?: string;

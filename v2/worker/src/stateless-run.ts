@@ -18,12 +18,13 @@ import { flattenMessagesForStructuredOutput, structuredOutputFinalizationMessage
 import { logSettlementFailure, settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
 import { API_ERROR_CODES, type ApiErrorCode, apiError } from "./lib/error-codes.ts";
-import { logEvent, withTimeout } from "./lib/reliable.ts";
+import { logEvent, sleep, withTimeout } from "./lib/reliable.ts";
 import type { TenantDO } from "./tenant-do.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import {
   ApiError,
   emptyUsage,
+  extractApiError,
   type CustomToolSpec,
   type Env,
   type LlmToolSchema,
@@ -110,6 +111,33 @@ export interface StatelessRunInput {
   admission?: "reject" | "queue";
 }
 
+function parseStatelessSpendLimit(body: StatelessRunInput): number | null {
+  if (body.spendLimitUsd !== undefined && body.spendLimitUsd !== null) {
+    const parsedSpendLimit = Number(body.spendLimitUsd);
+    if (!Number.isFinite(parsedSpendLimit) || parsedSpendLimit < 0) {
+      throw new ApiError(400, "invalid_request", "`spendLimitUsd` must be a finite non-negative number");
+    }
+    if (parsedSpendLimit <= 0) {
+      throw new ApiError(
+        402,
+        "spend_limit_exceeded",
+        `Run spend limit exceeded ($0.000000 >= $${parsedSpendLimit.toFixed(6)})`,
+      );
+    }
+    return parsedSpendLimit;
+  }
+  return null;
+}
+
+function validateStatelessInput(body: StatelessRunInput) {
+  if (typeof body.input !== "string") {
+    throw new ApiError(400, "invalid_request", "`input` must be a string");
+  }
+  const language = body.language !== undefined ? languageInput(body.language) : null;
+  const parsedImages = parseStatelessRunImages(body.images);
+  return { language, parsedImages, spendLimitUsd: parseStatelessSpendLimit(body) };
+}
+
 export async function executeStatelessRun(
   env: Env,
   tenantId: string,
@@ -118,12 +146,9 @@ export async function executeStatelessRun(
   confirmUsage = false,
   onCacheRead?: (tokens: number) => void,
   defaultModel?: string,
+  validated = validateStatelessInput(body),
 ) {
-  if (typeof body.input !== "string") {
-    throw new ApiError(400, "invalid_request", "`input` must be a string");
-  }
-  const language = body.language !== undefined ? languageInput(body.language) : null;
-  const parsedImages = parseStatelessRunImages(body.images);
+  const { language, parsedImages, spendLimitUsd } = validated;
   const effectiveInstructions = composeInstructionsWithLanguage(body.instructions, language) ?? undefined;
 
   const runId = randomId("run", 8);
@@ -137,21 +162,6 @@ export async function executeStatelessRun(
   const maxSteps = Number.isFinite(parsedMaxSteps)
     ? Math.min(MAX_STATELESS_RUN_MAX_STEPS, Math.max(1, Math.trunc(parsedMaxSteps)))
     : DEFAULT_STATELESS_RUN_MAX_STEPS;
-  let spendLimitUsd: number | null = null;
-  if (body.spendLimitUsd !== undefined && body.spendLimitUsd !== null) {
-    const parsedSpendLimit = Number(body.spendLimitUsd);
-    if (!Number.isFinite(parsedSpendLimit) || parsedSpendLimit < 0) {
-      throw new ApiError(400, "invalid_request", "`spendLimitUsd` must be a finite non-negative number");
-    }
-    if (parsedSpendLimit <= 0) {
-      throw new ApiError(
-        402,
-        "spend_limit_exceeded",
-        `Run spend limit exceeded ($0.000000 >= $${parsedSpendLimit.toFixed(6)})`,
-      );
-    }
-    spendLimitUsd = parsedSpendLimit;
-  }
   const customTools = body.tools ?? [];
 
   // MONEY: admission, exactly as an agent run (`executeRun`). A BYOK tenant's own key is resolved once here and
@@ -476,10 +486,11 @@ export async function withStatelessRunAdmission<T>(
   },
   fn: (defaultModel?: string) => Promise<T>,
 ): Promise<T> {
-  const tenant = getTenantStub(env, tenantId);
+  let tenant = getTenantStub(env, tenantId);
   const { leaseId, signal } = opts;
   const deadlineAt = opts.maxWaitMs === undefined ? Infinity : Date.now() + opts.maxWaitMs;
   let acquiredOrQueued = false;
+  let mayNeedRelease = false;
   try {
     await opts.onBeforeAcquire?.(tenant);
     signal?.throwIfAborted();
@@ -491,7 +502,12 @@ export async function withStatelessRunAdmission<T>(
         allowQueue: opts.allowQueue, maxWaitMs: opts.maxWaitMs,
       });
     } catch (err) {
-      if (!isMissingRpcMethod(err, "acquireOrEnqueueStatelessRun")) throw err;
+      if (!isMissingRpcMethod(err, "acquireOrEnqueueStatelessRun")) {
+        const api = extractApiError(err);
+        // The transaction may have committed before the reply was lost.
+        mayNeedRelease = !api || api.status >= 500;
+        throw err;
+      }
       // Deferred rollout: older TenantDOs only support immediate admission.
       await tenant.checkRateLimit("runs");
       const slot = await tenant.acquireSlot(leaseId, leaseId, opts.ttlMs);
@@ -504,15 +520,37 @@ export async function withStatelessRunAdmission<T>(
     if (result.status === "admitted") {
       defaultModel = result.defaultModel;
     } else {
+      let retries = 0;
       for (;;) {
         signal?.throwIfAborted();
-        const sliceMs = Math.min(20_000, Math.max(50, deadlineAt - Date.now()));
-        const outcome = await withTimeout(
-          () => tenant.waitForQueuedStatelessRun(leaseId, sliceMs),
-          sliceMs + 5_000, "wait for queued run", { signal },
-        );
+        const sliceMs = Math.min(15_000, Math.max(50, deadlineAt - Date.now()));
+        let outcome;
+        try {
+          outcome = await withTimeout(
+            () => tenant.waitForQueuedStatelessRun(leaseId, sliceMs),
+            sliceMs + 5_000, "wait for queued run", { signal },
+          );
+        } catch (err) {
+          if (extractApiError(err) || signal?.aborted || Date.now() >= deadlineAt || retries >= 2) throw err;
+          retries++;
+          await sleep(50, signal);
+          tenant = getTenantStub(env, tenantId);
+          continue;
+        }
         if (outcome.status === "waiting") continue;
         if (outcome.status === "admitted") {
+          // Only queued claims need confirmation. A retry may find the first ACK already committed.
+          for (let attempt = 0; ; attempt++) {
+            try {
+              await tenant.confirmStatelessAdmission(leaseId);
+              break;
+            } catch (err) {
+              if (isMissingRpcMethod(err, "confirmStatelessAdmission")) break;
+              if (attempt || extractApiError(err) || signal?.aborted) throw err;
+              await sleep(50, signal);
+              tenant = getTenantStub(env, tenantId);
+            }
+          }
           defaultModel = outcome.defaultModel;
           break;
         }
@@ -527,8 +565,8 @@ export async function withStatelessRunAdmission<T>(
     signal?.throwIfAborted();
     return await fn(defaultModel);
   } finally {
-    if (acquiredOrQueued || signal?.aborted) {
-      const p = tenant.releaseSlot(leaseId).catch((error) => {
+    if (acquiredOrQueued || mayNeedRelease || signal?.aborted) {
+      const p = getTenantStub(env, tenantId).releaseSlot(leaseId).catch((error) => {
         logEvent("stateless_run_slot_release_failed", { leaseId, error }, { level: "warn" });
       });
       opts.waitUntil?.(p);
@@ -562,10 +600,11 @@ export async function runStateless(
   if (body.browserCredentials !== undefined) {
     throw new ApiError(400, "invalid_request", "`browserCredentials` apply to an agent's browser sessions (POST /v2/agents/:id/runs); a stateless run has none");
   }
-  if (body.language !== undefined) {
-    body.language = languageInput(body.language);
+  const validated = validateStatelessInput(body);
+  if (typeof body.model === "string" && !requestsDefaultModel(body.model)) {
+    assertModelNotRetired(concreteModelId(body.model, env), env);
   }
   return withStatelessRunAdmission(env, tenantId, {
     leaseId: randomId("srun", 8), model: body.model, allowQueue: rawAdmission !== "reject", signal, waitUntil,
-  }, (defaultModel) => executeStatelessRun(env, tenantId, body, signal, false, undefined, defaultModel));
+  }, (defaultModel) => executeStatelessRun(env, tenantId, body, signal, false, undefined, defaultModel, validated));
 }

@@ -114,6 +114,7 @@ export class TenantDO extends DurableObject<Env> {
   /** Vault `wag` credentials' access tokens, per (credential, agent), in memory only (credentials/wag-exchange.ts). */
   private wagBroker: WagTokenBroker | null = null;
   private mayHaveAdmissionQueue = true;
+  private admissionAlarmDirty = false;
   private readonly statelessAdmissionWaiters = new Map<string, Set<(outcome: admissionQueue.StatelessWaitOutcome) => void>>();
   private readonly statelessAdmissionFailures = new Map<string, { code: string; message: string }>();
   private ensureSql(): void { return runtime.ensureSql(tenant(this)); }
@@ -303,6 +304,9 @@ export class TenantDO extends DurableObject<Env> {
   }
   acquireOrEnqueueStatelessRun(input: Parameters<typeof admissionQueue.acquireOrEnqueueStatelessRun>[1]) {
     return admissionQueue.acquireOrEnqueueStatelessRun(tenant(this), input);
+  }
+  confirmStatelessAdmission(runId: string) {
+    return admissionQueue.confirmStatelessAdmission(tenant(this), runId);
   }
   waitForQueuedStatelessRun(runId: string, waitSliceMs?: number) {
     return admissionQueue.waitForQueuedStatelessRun(tenant(this), runId, waitSliceMs);

@@ -987,7 +987,7 @@ async function waitForQueued(api: ReturnType<typeof makeHelpers>["api"], apiKey:
 
 async function rateFixture(t: Parameters<typeof startQueueWorker>[0], keys: string[], builder = false) {
   const { worker, origin, admin } = await startQueueWorker(t);
-  const { api, fetcher, fixture } = makeHelpers(worker, origin);
+  const { api, fetcher, fixture, agentFixture } = makeHelpers(worker, origin);
   async function seedTextTenant() {
     const seed = await fetcher(`${origin}/_queue_text_tenant`, { method: "POST" });
     assert.equal(seed.status, 200);
@@ -1017,7 +1017,7 @@ async function rateFixture(t: Parameters<typeof startQueueWorker>[0], keys: stri
     }, "no admission rows or active leases");
   };
   const submit = (key: string) => api(apiKey, `/v2/agents/${key}/runs`, { body: { prompt: key, wait: false } });
-  return { api, apiKey, control, exhaust, empty, submit, fetcher, origin, worker };
+  return { api, apiKey, control, exhaust, empty, submit, fetcher, origin, worker, tenantId, fixture, agentFixture };
 }
 
 test("admission queue: real token refills start default agent runs once each in FIFO order", { timeout: 60_000 }, async t => {
@@ -1299,4 +1299,418 @@ test("admission queue: Hosted MCP reports queue position and follows rate-limite
   assert.equal(waited.isError, false, waited.text);
   assert.equal(waited.json.status, "completed");
   assert.match(waited.json.text, /mcp-wait/);
+});
+
+test("admission queue: completed and queued replays bypass admission, invalid stateless input precedes depth checks", async t => {
+  const { api, apiKey, control } = await rateFixture(t, ["idem-replay-agent"]);
+  const path = "/v2/agents/idem-replay-agent/runs";
+  await control("rateLimit", { rateLimitRpm: 120 });
+  const completed = { prompt: "k", idempotencyKey: "k-complete" };
+  const first = await api(apiKey, path, { body: completed });
+  assert.equal(first.status, 200);
+  assert.equal(first.json.status, "completed");
+  await control("setRateTokens", { rateTokens: 1, rateUpdatedAt: Date.now() + 60_000 });
+  const replay = await api(apiKey, path, { body: completed });
+  assert.equal(replay.status, 200);
+  assert.equal(replay.json.id, first.json.id);
+  assert.equal((await control("inspectRateTokens")).tokens, 1);
+
+  await control("queueLimits", { maxDepth: 1, maxAgeMs: 60_000 });
+  await control("setRateTokens", { rateTokens: 0, rateUpdatedAt: Date.now() + 10_000 });
+  const post = { prompt: "q1", wait: false, idempotencyKey: "k-queued-post" };
+  const queued = await api(apiKey, path, { body: post });
+  assert.equal(queued.status, 202);
+  assert.equal(queued.json.status, "queued");
+  assert.equal((await control("inspectRateTokens")).queueRows, 1);
+  const postReplay = await api(apiKey, path, { body: post });
+  assert.equal(postReplay.status, 202);
+  assert.equal(postReplay.json.id, queued.json.id);
+
+  await control("queueLimits", { maxDepth: 2 });
+  const put = () => api(apiKey, "/v2/agents/idem-put-agent", {
+    method: "PUT", body: { model: "mock/default", prompt: "q-put", wait: false, idempotencyKey: "k-queued-put" },
+  });
+  const created = await put();
+  assert.equal(created.status, 202);
+  assert.equal(created.json.run.status, "queued");
+  assert.equal(created.json.run.queuePosition, 2);
+  const before = await control("inspectQueue");
+  assert.deepEqual(before.queueRows.map((r: { run_id: string }) => r.run_id), [queued.json.id, created.json.run.id]);
+  const putReplay = await put();
+  assert.ok([200, 202].includes(putReplay.status), JSON.stringify(putReplay.json));
+  assert.equal(putReplay.json.run.id, created.json.run.id);
+
+  for (const [body, status, code] of [
+    [{ input: 123 }, 400, "invalid_request"],
+    [{ input: "ok", images: "not-an-array" }, 400, "invalid_request"],
+    [{ input: "ok", spendLimitUsd: 0 }, 402, "spend_limit_exceeded"],
+    [{ input: "ok", spendLimitUsd: -1 }, 400, "invalid_request"],
+  ] as const) {
+    const res = await api(apiKey, "/v2/runs", { body });
+    assert.equal(res.status, status, JSON.stringify(res.json));
+    assert.equal(res.json.error.code, code);
+    assert.equal((await control("inspectRateTokens")).tokens, 0);
+    assert.deepEqual(await control("inspectQueue"), before);
+  }
+});
+
+test("admission queue: enqueue rollback rejects the original caller and its duplicate waiter", { timeout: 15_000 }, async t => {
+  const { api, apiKey, control } = await rateFixture(t, ["dup-rollback"]);
+  const path = "/v2/agents/dup-rollback/runs";
+  await control("delayAcquire", { delayMs: 250 });
+  await control("failAcquire", { mode: "queue_full" });
+  const send = () => api(apiKey, path, { body: { prompt: "first", idempotencyKey: "dup-fail-key", wait: true } });
+  const first = send();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  await eventually(async () => {
+    const mid = await api(apiKey, path);
+    assert.equal(mid.status, 200);
+    return mid.json.runs.length === 1 && mid.json.runs[0].status === "queued";
+  }, "the first caller to persist its pending run");
+  for (const res of await Promise.all([first, send()])) {
+    assert.equal(res.status, 429, JSON.stringify(res.json));
+    assert.equal(res.json.error.code, "admission_queue_full");
+  }
+  assert.equal((await control("acquireStats")).acquireCalls, 1, "both callers shared one enqueue attempt");
+  assert.deepEqual((await api(apiKey, path)).json.runs, []);
+});
+
+test("admission queue: provider authentication failure refunds the token and lease on POST, PUT and direct acquire", async t => {
+  const { api, apiKey, control, fixture, tenantId } = await rateFixture(t, []);
+  await control("rateLimit", { rateLimitRpm: 120 });
+  const model = "anthropic/claude-sonnet-5-5";
+  assert.equal((await api(apiKey, "/v2/providers/anthropic", {
+    method: "PUT", body: { apiKey: "sk-ant-nb3" },
+  })).status, 200);
+  assert.equal((await control("corruptProviderKey", { provider: "anthropic" })).changes, 1);
+  const agent = await api(apiKey, "/v2/agents/nb3-agent", { method: "PUT", body: { model } });
+  assert.equal(agent.status, 201);
+  for (const attempt of [
+    () => api(apiKey, "/v2/agents/nb3-agent/runs", { body: { prompt: "x" } }),
+    () => api(apiKey, "/v2/agents/nb3-agent-put", { method: "PUT", body: { model, prompt: "x" } }),
+    () => fixture(tenantId, "acquireOrEnqueue", {
+      runId: "nb3-direct", agentId: agent.json.id, model, includeProviderCredentials: true,
+    }),
+  ]) {
+    await control("setRateTokens", { rateTokens: 5, rateUpdatedAt: Date.now() + 60_000 });
+    const before = await control("inspectRateTokens");
+    assert.equal(before.tokens, 5);
+    const started = Date.now();
+    const res = await attempt();
+    assert.equal(res.status, 500, JSON.stringify(res.json));
+    const after = await control("inspectRateTokens");
+    assert.equal(after.activeLeases, 0);
+    assert.equal(after.queueRows, 0);
+    // A refund writes updated_at = now, so fractional refill resumes after the debit.
+    assert.ok(after.tokens >= before.tokens && after.tokens <= before.tokens + (Date.now() - started + 1) * 120 / 60_000,
+      `expected one refund, got ${after.tokens} tokens`);
+  }
+});
+
+test("admission queue: POST and prompted PUT explicitly queue and wait on a deferred legacy AgentDO", async t => {
+  const { api, apiKey, control, agentFixture, exhaust, empty } = await rateFixture(t, []);
+  for (const method of ["POST", "PUT"]) {
+    const path = "/v2/agents/legacy-" + method.toLowerCase();
+    const agent = await api(apiKey, path, { method: "PUT", body: { model: "mock/default" } });
+    assert.equal(agent.status, 201);
+    assert.equal((await agentFixture(agent.json.id, "legacyDefaultRejectMode", { enabled: true })).status, 200);
+    await exhaust(120, 800);
+    const prompt = "legacy-" + method.toLowerCase() + "-ok";
+    const request = method === "POST"
+      ? api(apiKey, path + "/runs", { body: { prompt, wait: true } })
+      : api(apiKey, path, { method, body: { model: "mock/default", prompt, wait: true } });
+    await waitForQueued(api, apiKey);
+    assert.equal((await control("inspectQueue")).queueRows[0].agent_id, agent.json.id);
+    const res = await request;
+    assert.equal(res.status, 200, JSON.stringify(res.json));
+    const run = method === "POST" ? res.json : res.json.run;
+    assert.equal(run.status, "completed");
+    assert.match(run.text, new RegExp(prompt));
+    await empty();
+  }
+});
+
+test("admission queue: failed timeout delivery survives TenantDO eviction and emits one failure", { timeout: 60_000 }, async t => {
+  const persistDir = mkdtempSync(join(tmpdir(), "queue-failure-retry-"));
+  t.after(() => rmSync(persistDir, { recursive: true, force: true }));
+  const { worker, origin, admin } = await startQueueWorker(t, { persistDir });
+  const { fetcher, api, fixture, agentFixture } = makeHelpers(worker, origin);
+  const { apiKey, tenantId } = await CamelRun.createTenant({
+    baseUrl: origin, fetch: fetcher, adminKey: admin, name: "queue-retry", initialCreditsUsd: 10,
+  });
+  const control = async (action: string, body?: Record<string, unknown>) => {
+    const res = await fixture(tenantId, action, body);
+    assert.equal(res.status, 200, action);
+    return res.json;
+  };
+  await control("limit", { limit: 1 });
+  await control("acquire", { runId: "hold-retry", agentId: "dummy", ttlMs: 60_000 });
+  await control("queueLimits", { maxAgeMs: 120 });
+  const path = "/v2/agents/fail-retry-agt";
+  const agent = await api(apiKey, path, { method: "PUT", body: { model: "mock/default" } });
+  assert.equal(agent.status, 201);
+  // Arm before enqueue because workerd can deliver the expiry alarm on its own.
+  assert.equal((await agentFixture(agent.json.id, "failNextFailQueuedRun", { count: 1 })).json.failQueuedCalls, 0);
+  const queued = await api(apiKey, path + "/runs", { body: { prompt: "will-expire", wait: false, admission: "queue" } });
+  assert.equal(queued.status, 202);
+  assert.equal(queued.json.status, "queued");
+  const runId = queued.json.id;
+  const runPath = path + "/runs/" + runId;
+  await new Promise(resolve => setTimeout(resolve, 180));
+  await control("alarm");
+  const { queueRows } = await control("inspectQueue");
+  assert.equal(queueRows.length, 1);
+  assert.equal(queueRows[0].run_id, runId);
+  assert.equal(queueRows[0].state, "failing");
+  assert.equal(queueRows[0].fail_code, "admission_queue_timeout");
+  assert.equal((await agentFixture(agent.json.id, "failQueuedStats")).json.failQueuedCalls, 1);
+  assert.equal((await api(apiKey, runPath)).json.status, "queued");
+
+  // abort tears down the RPC too. Prove a new instance loaded the same SQLite row.
+  assert.ok((await control("failNextAlarmRearm", { count: 0 })).setAlarmCalls > 0);
+  await fixture(tenantId, "evict").catch(() => {});
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal((await control("failNextAlarmRearm", { count: 0 })).setAlarmCalls, 0);
+  assert.deepEqual((await control("inspectQueue")).queueRows, queueRows);
+  await control("ageQueueRow", { runId, lastDispatchAt: Date.now() - 10_000 });
+  await control("alarm");
+  const failed = await pollUntilTerminal(api, apiKey, runPath);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error.code, "admission_queue_timeout");
+  assert.deepEqual((await control("inspectQueue")).queueRows, []);
+  assert.ok((await agentFixture(agent.json.id, "failQueuedStats")).json.failQueuedCalls >= 2);
+  const events = await api(apiKey, path + "/events");
+  assert.equal(events.status, 200);
+  const failures = events.json.events.filter((e: { type: string }) => e.type === "run_failed");
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].runId, runId);
+  await control("release", { runId: "hold-retry" });
+});
+
+test("admission queue: lost stateless acquire reply releases the committed lease", async t => {
+  const { api, apiKey, control, empty } = await rateFixture(t, []);
+  await control("rateLimit", { rateLimitRpm: 120 });
+  await control("failNextAcquireStatelessAfterCommit");
+  const result = await api(apiKey, "/v2/runs", { body: { input: "ambig", model: "mock/default" } });
+  assert.equal(result.status, 500, JSON.stringify(result.json));
+  assert.equal((await control("acquireStats")).lostAcquireStatus, "admitted");
+  await empty();
+});
+
+test("admission queue: an abandoned stateless waiter leaves the only token for its follower", async t => {
+  const { api, apiKey, control, exhaust, empty } = await rateFixture(t, ["after-abandoned"]);
+  await exhaust(60, 60_000);
+  await control("setStatelessWaiterTtl", { ttlMs: 150 });
+  const abandoned = await control("acquireOrEnqueue", {
+    runId: "srun_abandoned", agentId: "srun_abandoned", kind: "stateless", model: "mock/default",
+  });
+  assert.equal(abandoned.status, "queued");
+  const path = "/v2/agents/after-abandoned/runs";
+  const next = await api(apiKey, path, { body: { prompt: "healthy-next", wait: false } });
+  assert.equal(next.status, 202);
+  assert.equal(next.json.queuePosition, 2);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  await control("setRateTokens", { rateTokens: 1, rateUpdatedAt: Date.now() + 60_000 });
+  await control("alarm");
+  const state = await control("inspectQueue");
+  assert.deepEqual(state.queueRows, []);
+  assert.ok(state.activeLeases.every((row: { run_id: string }) => row.run_id === next.json.id));
+  const done = await pollUntilTerminal(api, apiKey, path + "/" + next.json.id);
+  assert.equal(done.status, "completed");
+  assert.match(done.text, /healthy-next/);
+  await empty();
+});
+
+test("admission queue: a dropped stateless wake is replayed and the dispatch is acknowledged exactly once", async t => {
+  const { api, apiKey, control, exhaust, empty } = await rateFixture(t, []);
+  const immediate = await api(apiKey, "/v2/runs", { body: { input: "stateless-immediate", model: "mock/default" } });
+  assert.equal(immediate.status, 200);
+  assert.equal(immediate.json.status, "completed");
+  await empty();
+  assert.deepEqual(await control("statelessStats"), { admittedWaitReplies: 0, confirmationCalls: 0, confirmedClaims: 0 });
+
+  await exhaust(120, 700);
+  await control("dropNextStatelessWaitReply");
+  const pending = api(apiKey, "/v2/runs", { body: { input: "stateless-recover", model: "mock/default" } });
+  await waitForQueued(api, apiKey);
+  const done = await pending;
+  assert.equal(done.status, 200, JSON.stringify(done.json));
+  assert.equal(done.json.status, "completed");
+  assert.match(done.json.text, /stateless-recover/);
+  await empty();
+  assert.deepEqual(await control("statelessStats"), { admittedWaitReplies: 2, confirmationCalls: 1, confirmedClaims: 1 });
+});
+
+test("admission queue: send_message rejects an inline wait on the parent's only slot but queues async work", { timeout: 20_000 }, async t => {
+  const { api, apiKey, control, empty } = await rateFixture(t, []);
+  await control("limit", { limit: 2 });
+  const path = "/v2/agents/deadlock-leader";
+  assert.equal((await api(apiKey, path, {
+    method: "PUT", body: { model: "mock/default", builtins: ["delegate"] },
+  })).status, 201);
+  const turn = async (prompt: string) => {
+    const res = await api(apiKey, path + "/runs", { body: { prompt, wait: true } });
+    assert.equal(res.status, 200, JSON.stringify(res.json));
+    assert.equal(res.json.status, "completed");
+    return res.json;
+  };
+  const lastTool = async () => {
+    const history = await api(apiKey, path + "/history");
+    assert.equal(history.status, 200);
+    const tool = history.json.messages.findLast((m: { role: string }) => m.role === "tool" || m.role === "toolResult");
+    assert.ok(tool);
+    return tool.content.text;
+  };
+  const spawned = await turn('[CALL:spawn_agent({"key":"wait-child","prompt":"init-child"})]');
+  assert.equal(spawned.toolCalls[0].ok, true);
+  const childRuns = "/v2/agents/wait-child/runs";
+  await empty();
+  const initial = await api(apiKey, childRuns);
+  assert.equal(initial.status, 200);
+  assert.equal(initial.json.runs.length, 1);
+  assert.equal(initial.json.runs[0].status, "completed");
+
+  await control("limit", { limit: 1 });
+  const sync = await turn('[DELAY:100] [CALL:send_message({"childId":"wait-child","prompt":"should-fail-fast","wait":true})]');
+  assert.ok(["send_message", "codemode"].includes(sync.toolCalls[0].name), sync.toolCalls[0].name);
+  assert.equal(sync.toolCalls[0].ok, false);
+  assert.match(await lastTool(), /concurrency_limit_exceeded|Busy agent concurrency limit reached \(1\/1\)/);
+  assert.equal((await api(apiKey, childRuns)).json.runs.length, 1);
+  await empty();
+
+  const asyncTurn = await turn('[CALL:send_message({"childId":"wait-child","prompt":"async-queued-ok","wait":false})]');
+  assert.ok(["send_message", "codemode"].includes(asyncTurn.toolCalls[0].name), asyncTurn.toolCalls[0].name);
+  assert.equal(asyncTurn.toolCalls[0].ok, true);
+  const rawReply = await lastTool();
+  const marker = "\nOutput:\n";
+  const outputAt = rawReply.indexOf(marker);
+  const reply = JSON.parse(outputAt === -1 ? rawReply : rawReply.slice(outputAt + marker.length));
+  assert.equal(reply.status, "queued");
+  assert.equal(reply.queuePosition, 1);
+  const child = await pollUntilTerminal(api, apiKey, childRuns + "/" + reply.id);
+  assert.equal(child.status, "completed");
+  assert.match(child.text, /async-queued-ok/);
+  await empty();
+});
+
+async function runStartedAt(api: ReturnType<typeof makeHelpers>["api"], apiKey: string, key: string, id: string) {
+  const events = await api(apiKey, `/v2/agents/${key}/events`);
+  assert.equal(events.status, 200);
+  const starts = events.json.events.filter((e: { type: string; runId: string }) => e.type === "run_started" && e.runId === id);
+  assert.equal(starts.length, 1, key);
+  assert.equal(typeof starts[0].createdAt, "number");
+  return starts[0].createdAt as number;
+}
+
+test("admission queue: a head blocked on concurrency gets the next token before a lease holder", async t => {
+  const { api, apiKey, control, submit, empty } = await rateFixture(t, ["nb1-a", "nb1-b", "nb1-c"]);
+  await control("limit", { limit: 2 });
+  await control("rateLimit", { rateLimitRpm: 10 });
+  for (const key of ["nb1-a", "nb1-b"]) {
+    const agent = await api(apiKey, "/v2/agents/" + key);
+    assert.equal(agent.status, 200);
+    await control("acquire", { runId: key, agentId: agent.json.id, ttlMs: 60_000 });
+  }
+  const head = await submit("nb1-c");
+  assert.equal(head.status, 202);
+  assert.equal(head.json.queuePosition, 1);
+  assert.equal((await control("inspectQueue")).queueRows[0].reason, "concurrency");
+  await control("setRateTokens", { rateTokens: 0, rateUpdatedAt: Date.now() + 60_000 });
+  await control("release", { runId: "nb1-b" });
+  const follower = await submit("nb1-a");
+  assert.equal(follower.status, 202);
+  assert.equal(follower.json.queuePosition, 2);
+  const state = await control("inspectQueue");
+  assert.equal(state.activeLeases.length, 1);
+  assert.equal(state.activeLeases[0].run_id, "nb1-a");
+  assert.deepEqual(state.queueRows.map((r: { run_id: string; reason: string }) => [r.run_id, r.reason]),
+    [[head.json.id, "concurrency"], [follower.json.id, "rate_limit"]]);
+
+  // With a token actually available, the reject path must also respect the eligible head.
+  await control("setRateTokens", { rateTokens: 1, rateUpdatedAt: Date.now() + 60_000 });
+  // An idempotency key moves this check from Worker preacquisition to AgentDO's acquireOrEnqueueRun.
+  for (const idempotencyKey of [undefined, "nb1-direct"]) {
+    const bypass = await api(apiKey, "/v2/agents/nb1-a/runs", {
+      body: { prompt: "bypass", admission: "reject", wait: false, idempotencyKey },
+    });
+    assert.equal(bypass.status, 429);
+    assert.equal(bypass.json.error.code, "rate_limited");
+    assert.equal((await control("inspectRateTokens")).tokens, 1);
+  }
+  await control("alarm");
+  const first = await pollUntilTerminal(api, apiKey, "/v2/agents/nb1-c/runs/" + head.json.id);
+  assert.equal(first.status, "completed");
+  const tail = "/v2/agents/nb1-a/runs/" + follower.json.id;
+  assert.equal((await api(apiKey, tail)).json.status, "queued");
+  await control("setRateTokens", { rateTokens: 1, rateUpdatedAt: Date.now() + 60_000 });
+  await control("alarm");
+  assert.equal((await pollUntilTerminal(api, apiKey, tail)).status, "completed");
+  const headStart = await runStartedAt(api, apiKey, "nb1-c", head.json.id);
+  const followerStart = await runStartedAt(api, apiKey, "nb1-a", follower.json.id);
+  assert.ok(headStart < followerStart);
+  await control("release", { runId: "nb1-a" });
+  await empty();
+});
+
+test("admission queue: transient setAlarm failure retries before accepting and drains on refill", async t => {
+  const { api, apiKey, control, exhaust, empty } = await rateFixture(t, ["nb4-retry"]);
+  await exhaust(120, 600);
+  const before = await control("failNextAlarmRearm", { count: 1 });
+  const path = "/v2/agents/nb4-retry/runs";
+  const queued = await api(apiKey, path, { body: { prompt: "nb4-ok", wait: false } });
+  assert.equal(queued.status, 202, JSON.stringify(queued.json));
+  assert.equal(queued.json.status, "queued");
+  const after = await control("failNextAlarmRearm", { count: 0 });
+  assert.equal(after.setAlarmCalls - before.setAlarmCalls, 2);
+  // No manual drain or polling during the refill.
+  await new Promise(resolve => setTimeout(resolve, 2_000));
+  const done = await api(apiKey, path + "/" + queued.json.id);
+  assert.equal(done.status, 200);
+  assert.equal(done.json.status, "completed");
+  assert.match(done.json.text, /nb4-ok/);
+  await empty();
+});
+
+test("admission queue: exhausted alarm retries roll back only the new tenant and agent rows", async t => {
+  const { api, apiKey, control, exhaust, submit } = await rateFixture(t, ["existing-q", "nb4-fail"]);
+  await exhaust(10, 60_000);
+  const existing = await submit("existing-q");
+  assert.equal(existing.status, 202);
+  const before = await control("inspectQueue");
+  assert.equal(before.queueRows.length, 1);
+  assert.equal(before.queueRows[0].run_id, existing.json.id);
+  assert.equal(before.queueRows[0].state, "queued");
+  // An earlier expiry forces a new alarm write even with the head's refill alarm already armed.
+  await control("queueLimits", { maxAgeMs: 2_000 });
+  const armed = await control("failNextAlarmRearm", { count: 4 });
+  const failed = await submit("nb4-fail");
+  assert.equal(failed.status, 503, JSON.stringify(failed.json));
+  assert.equal(failed.json.error.code, "admission_alarm_unavailable");
+  const after = await control("failNextAlarmRearm", { count: 0 });
+  assert.equal(after.setAlarmCalls - armed.setAlarmCalls, 3);
+  assert.deepEqual(await control("inspectQueue"), before);
+  const runs = await api(apiKey, "/v2/agents/nb4-fail/runs");
+  assert.equal(runs.status, 200);
+  assert.deepEqual(runs.json.runs, []);
+});
+
+test("admission queue: a slow FIFO head starts before a fast follower", async t => {
+  const { api, apiKey, exhaust, submit, empty } = await rateFixture(t, ["slow-head", "fast-follower"]);
+  await exhaust(300, 800);
+  const head = await api(apiKey, "/v2/agents/slow-head/runs", { body: { prompt: "[DELAY:250] slow-head", wait: false } });
+  const tail = await submit("fast-follower");
+  assert.equal(head.status, 202);
+  assert.equal(tail.status, 202);
+  assert.equal(head.json.queuePosition, 1);
+  assert.equal(tail.json.queuePosition, 2);
+  const [first, second] = await Promise.all([
+    pollUntilTerminal(api, apiKey, "/v2/agents/slow-head/runs/" + head.json.id),
+    pollUntilTerminal(api, apiKey, "/v2/agents/fast-follower/runs/" + tail.json.id),
+  ]);
+  assert.equal(first.status, "completed");
+  assert.equal(second.status, "completed");
+  const headStart = await runStartedAt(api, apiKey, "slow-head", first.id);
+  const followerStart = await runStartedAt(api, apiKey, "fast-follower", second.id);
+  assert.ok(headStart < followerStart);
+  await empty();
 });
