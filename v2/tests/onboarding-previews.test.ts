@@ -1,0 +1,212 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import Anthropic from "@anthropic-ai/sdk";
+import { browse, ORIGIN, startOnboardingStack, teamBrowser, type Stack } from "./helpers/onboarding.ts";
+
+const secret = "local-fixture-only-not-a-partner-key";
+const caps = {
+  runtimeMs: 2000,
+  perIp: 3,
+  runs: 2,
+  inputTokens: 2048,
+  outputTokens: 200,
+  ttlSeconds: 120,
+  previewMicros: 5000,
+  dailyMicros: 10000,
+  concurrent: 1,
+  inputMicrosPerToken: 1,
+  outputMicrosPerToken: 1,
+};
+const vars = {
+  CAMELFS_BACKEND: "http",
+  PREVIEW_ENABLED: "fixture",
+  PREVIEW_CAMPAIGN: "pilot",
+  TEAMS_ENABLED: "true",
+  PREVIEW_LIMITS: JSON.stringify(caps),
+  PREVIEW_PARTNER_SECRET: secret,
+  PREVIEW_FIXTURES: JSON.stringify({
+    one: { campaign: "pilot", acceptedRun: "first", variant: "A" },
+    duplicate: { campaign: "pilot", acceptedRun: "first", variant: "B" },
+    two: { campaign: "pilot", acceptedRun: "second", variant: "B" },
+    wrong: { campaign: "other", acceptedRun: "third", variant: "B" },
+  }),
+};
+function issue(stack: Stack, proof: string, key = secret) {
+  return stack.ingress("/v2/previews/issue", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + key },
+    body: JSON.stringify({ proof, variant: "tampered", bfcid: "untrusted" }),
+  });
+}
+type Issued = { id: string; apiKey: string; launchUrl: string };
+const path = (p: Issued) => "/anthropic/v1/sessions/" + p.id + "/events";
+const message = (text: string) => ({ events: [{ type: "user.message", content: [{ type: "text", text }] }] });
+function send(stack: Stack, p: Issued, body: unknown = message("hi")) {
+  return stack.ingress(path(p), { method: "POST", headers: { "x-api-key": p.apiKey }, body: JSON.stringify(body) });
+}
+async function audit(stack: Stack) {
+  return (await stack.admin("/_onboarding/preview")).json<{
+    events: { event: string; variant: string }[];
+    clean: boolean;
+  }>();
+}
+
+test("preview: accepted receipt to SDK events, console OAuth and one new workspace agent", async (t) => {
+  const stack = await startOnboardingStack(t, { vars });
+  assert.equal((await issue(stack, "one", "bad")).status, 401);
+  for (const proof of ["wrong", "unknown"]) assert.equal((await issue(stack, proof)).status, 403);
+  const pair = await Promise.all([issue(stack, "one"), issue(stack, "one")]);
+  assert.deepEqual(pair.map((r) => r.status).sort(), [201, 409]);
+  const p = await pair.find((r) => r.status === 201)!.json<Issued>();
+  assert.equal((await issue(stack, "duplicate")).status, 409);
+  assert.doesNotMatch(p.launchUrl, /preview_|cr_live_/);
+  const q = await (await issue(stack, "two")).json<Issued>();
+  assert.equal((await send(stack, p)).status, 401);
+  const browser = teamBrowser(stack);
+  const open = () => browser.call("/v2/previews/browser", { ticket: p.launchUrl.split("#")[1] });
+  assert.equal((await open()).status, 200);
+  assert.equal((await open()).status, 410);
+  assert.equal((await send(stack, { ...q, apiKey: p.apiKey })).status, 401);
+  assert.equal((await send(stack, p, { ...message("hi"), model: "other" })).status, 400);
+  assert.equal((await send(stack, p, message("x".repeat(3000)))).status, 413);
+  assert.equal((await send(stack, p, { events: [{ type: "user.tool_result", content: [] }] })).status, 400);
+  assert.equal((await stack.ingress("/v2/me", { headers: { Authorization: "Bearer " + p.apiKey } })).status, 401);
+  const client = new Anthropic({
+    baseURL: ORIGIN + "/anthropic",
+    apiKey: p.apiKey,
+    maxRetries: 0,
+    fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      return stack.ingress(url.pathname + url.search, {
+        method: req.method,
+        headers: req.headers,
+        body: req.method === "GET" ? undefined : await req.arrayBuffer(),
+      });
+    }) as typeof fetch,
+  });
+  await client.beta.sessions.events.send(p.id, message("synthetic-blue") as never);
+  await client.beta.sessions.events.send(p.id, message("synthetic-blue") as never);
+  const list = await client.beta.sessions.events.list(p.id);
+  assert.equal(list.data.length, 3);
+  assert.match(JSON.stringify(list.data), /agent.message.*synthetic-blue/);
+  assert.equal((await browser.call("/v2/previews/browser", { id: p.id, prompt: "remember?" })).status, 200);
+  assert.match(await (await browser.call("/v2/previews/browser", {})).text(), /synthetic-blue .*remember/);
+  assert.equal((await send(stack, p)).status, 429);
+  const claim = (tenantId: string) => browser.call("/console/v2/previews/claim", { tenantId, id: p.id });
+  assert.equal((await claim("unknown")).status, 401);
+  stack.idp.signInAs({ provider: "google", id: "preview", email: "preview@example.org" });
+  const returned = await browse(stack, browser.jar, "/console/auth/google?next=%2Fconsole%2Fpreview");
+  assert.equal(returned.url.pathname, "/console/preview");
+  assert.match(await returned.res.text(), /Keep this agent/);
+  const { tenantId } = await (await browser.call("/console/v2/me")).json<{ tenantId: string }>();
+  assert.equal((await claim("other")).status, 403);
+  const claims = await Promise.all([claim(tenantId), claim(tenantId)]);
+  assert.deepEqual(claims.map((r) => r.status).sort(), [201, 410]);
+  const kept = await claims.find((r) => r.status === 201)!.json<{ agentId: string }>();
+  assert.deepEqual(Object.keys(kept), ["agentId"]);
+  assert.match(kept.agentId, /^agt_/);
+  assert.equal((await send(stack, p)).status, 401);
+  assert.deepEqual(
+    (await audit(stack)).events.map((e) => [e.event, e.variant]),
+    [
+      ["preview_succeeded", "A"],
+      ["claim_completed", "A"],
+    ],
+  );
+  // Retrieve fresh scoped access only via the normal authorized keyed-agent endpoint.
+  const upsert = await browser.call("/console/v2/agents/preview-" + p.id, {}, "PUT");
+  assert.equal(upsert.status, 200);
+  const { agentToken, model } = await upsert.json<{ agentToken: string; model: string }>();
+  assert.equal(model, "azure/gpt-6-luna");
+  assert.ok(agentToken && agentToken !== p.apiKey);
+  const history = await stack.api(agentToken, "/v2/agents/" + kept.agentId + "/history");
+  assert.equal(history.status, 200);
+  assert.doesNotMatch(await history.text(), /synthetic-blue|remember|preview_/);
+  assert.equal((await stack.api(agentToken, "/v2/agents")).status, 403);
+  const terminal = (tenant: string) =>
+    stack.admin("/_onboarding/preview", { method: "POST", body: { tenant, agent: kept.agentId } });
+  await terminal("other");
+  assert.equal((await audit(stack)).events.length, 2);
+  await Promise.all([terminal(tenantId), terminal(tenantId)]);
+  assert.deepEqual(
+    (await audit(stack)).events.slice(2).map((e) => [e.event, e.variant]),
+    [["first_run_after_claim", "A"]],
+  );
+  assert.equal(stack.luna.calls, 0);
+  assert.equal(stack.freebuffPosts.length, 0);
+});
+
+test("preview: global admission, daily ceiling, expiry and alarm cleanup", async (t) => {
+  const stack = await startOnboardingStack(t, {
+    vars: { ...vars, PREVIEW_LIMITS: JSON.stringify({ ...caps, ttlSeconds: 3, dailyMicros: 800 }) },
+  });
+  const [a, b] = await Promise.all(["one", "two"].map(async (k) => (await issue(stack, k)).json<Issued>()));
+  for (const p of [a, b])
+    assert.equal((await teamBrowser(stack).call("/v2/previews/browser", { ticket: p.launchUrl.split("#")[1] })).status, 200);
+  assert.deepEqual((await Promise.all([send(stack, a), send(stack, b)])).map((r) => r.status).sort(), [200, 429]);
+  assert.equal((await send(stack, b, message("different"))).status, 429);
+  await delay(3200);
+  assert.equal((await send(stack, a)).status, 401);
+  for (let i = 0; i < 30 && !(await audit(stack)).clean; i++) await delay(100);
+  assert.ok((await audit(stack)).clean);
+  assert.equal((await issue(stack, "one")).status, 409);
+});
+
+test("preview: absent flag leaves no provisioning endpoint", async (t) => {
+  const stack = await startOnboardingStack(t);
+  assert.equal((await issue(stack, "one")).status, 404);
+});
+
+test("preview: activation is atomic per edge IP, provider failure and timeout never refund retries", async (t) => {
+  const stack = await startOnboardingStack(t, {
+    vars: { ...vars, PREVIEW_LIMITS: JSON.stringify({ ...caps, perIp: 1, runtimeMs: 500 }) },
+  });
+  const pair = await Promise.all(["one", "two"].map(async (k) => (await issue(stack, k)).json<Issued>()));
+  const activate = (p: Issued, ip: string, spoof: string) =>
+    stack.ingress("/v2/previews/browser", {
+      method: "POST",
+      ip,
+      headers: { Origin: ORIGIN, "X-Agent-Runtime-Console": "1", "X-Forwarded-For": spoof, "X-Internal-Preview-IP": spoof },
+      body: JSON.stringify({ ticket: p.launchUrl.split("#")[1] }),
+    });
+  const result = await Promise.all(pair.map((p, i) => activate(p, "192.0.2.3", "192.0.2." + i)));
+  assert.deepEqual(result.map((r) => r.status).sort(), [200, 429]);
+  const second = pair[result.findIndex((r) => r.status === 429)];
+  assert.equal((await activate(second, "", "192.0.2.1")).status, 403);
+  assert.equal((await activate(second, "192.0.2.4", "192.0.2.3")).status, 200);
+  for (const text of ["fail", "fail", "slow", "slow"]) assert.equal((await send(stack, second, message(text))).status, 502);
+  assert.equal((await send(stack, second, message("another"))).status, 429);
+  assert.deepEqual((await audit(stack)).events, []);
+  const first = pair.find((p) => p !== second)!;
+  assert.deepEqual(
+    (await Promise.all([send(stack, first), send(stack, first, message("again"))])).map((r) => r.status).sort(),
+    [200, 429],
+  );
+});
+
+test("preview: missing atomic limits fail closed", async (t) => {
+  const stack = await startOnboardingStack(t, {
+    vars: { ...vars, PREVIEW_LIMITS: JSON.stringify({ ...caps, dailyMicros: undefined }) },
+  });
+  assert.equal((await issue(stack, "one")).status, 404);
+});
+
+test("preview: the per-signup budget binds independently of campaign and run caps", async (t) => {
+  const stack = await startOnboardingStack(t, {
+    vars: { ...vars, PREVIEW_LIMITS: JSON.stringify({ ...caps, previewMicros: 800 }) },
+  });
+  for (const proof of ["one", "two"]) {
+    const p = await (await issue(stack, proof)).json<Issued>();
+    const visitor = teamBrowser(stack);
+    assert.equal((await visitor.call("/v2/previews/browser", { ticket: p.launchUrl.split("#")[1] })).status, 200);
+    assert.equal((await send(stack, p)).status, 200);
+    assert.equal((await send(stack, p, message("another"))).status, 429);
+  }
+});
+
+test("preview: production runtime refuses fixtures even with all the test bindings", async (t) => {
+  const stack = await startOnboardingStack(t, { vars: { ...vars, CAMELFS_BACKEND: "cloudflare" } });
+  assert.equal((await issue(stack, "one")).status, 404);
+});

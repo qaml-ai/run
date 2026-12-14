@@ -3071,6 +3071,13 @@ export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {
     warnAbuseConfiguration(env);
     const pathname = new URL(request.url).pathname;
+    if (env.PREVIEW_ENABLED === "fixture" && (pathname.startsWith("/v2/previews/") ||
+        (pathname.startsWith("/anthropic/") && (request.headers.get("x-api-key")?.startsWith("preview_") ||
+          request.headers.get("authorization")?.startsWith("Bearer preview_"))))) {
+      return import("./previews.ts").then(({ previewRequest }) =>
+        previewRequest(request, env, ctx, upsertKeyedAgent)).catch(err =>
+          errorResponse(err instanceof ApiError ? err.status : 503, "preview_unavailable", "Preview unavailable"));
+    }
     if (pathname === SCAN_LOGIN_PATH) return handleScanLogin(request, env);
     if (pathname === SCAN_LOGIN_ADMIN_PATH) return handleScanLoginAdmin(request, env);
     // AWS Bedrock AgentCore compatibility; AGENTCORE_COMPAT_ENABLED=false turns every route into a 404.

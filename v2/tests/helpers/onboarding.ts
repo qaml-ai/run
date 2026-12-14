@@ -375,6 +375,7 @@ export class TenantDO extends ProductionTenant {
   }
 }
 export * from ${entry};
+export { FixturePreviewDO } from ${JSON.stringify(fileURLToPath(new URL("../fixtures/preview.ts", import.meta.url)))};
 export { CodemodeSandbox } from ${sandboxEntry};
 async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
@@ -384,6 +385,14 @@ export default {
   ...worker,
   async fetch(request: Request, env: any, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/_onboarding/preview" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
+      const fixture = env.PREVIEW_DO.getByName("freebuff:" + env.PREVIEW_CAMPAIGN);
+      if (request.method === "POST") {
+        const {tenant, agent} = await request.json();
+        await fixture.successfulWorkspaceRun(tenant, agent);
+      }
+      return Response.json(await fixture.audit());
+    }
     if (url.pathname === "/_onboarding/verify-password-email" && request.method === "POST" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
       const directory = env.TENANT_DO.getByName("__console_accounts__");
       const { email, hook } = await request.json();
@@ -449,6 +458,7 @@ export default {
     ],
     durable_objects: {
       bindings: [
+        { name: "PREVIEW_DO", class_name: "FixturePreviewDO" },
         { name: "TENANT_DO", class_name: "TenantDO" },
         { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
         { name: "AGENT_DO", class_name: "AgentDO" },
@@ -462,7 +472,7 @@ export default {
       { name: "onboarding-openai-automation", binding: "OPENAI_AUTOMATION_WORKFLOW", class_name: "OpenAIAutomationWorkflow" },
     ],
     migrations: [
-      { tag: "v1", new_sqlite_classes: ["SignupGuardDO", "TenantDO", "AgentDO"] },
+      { tag: "v1", new_sqlite_classes: ["FixturePreviewDO", "SignupGuardDO", "TenantDO", "AgentDO"] },
       { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
       { tag: "codemode-sandbox-v1", new_classes: ["CodemodeSandbox"] },
     ],

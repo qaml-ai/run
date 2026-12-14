@@ -1,0 +1,94 @@
+# A temporary agent signup for Freebuff
+
+**Local prototype only.** The onboarding harness supplies the only SQLite binding, accepted receipts and responder.
+The production runtime refuses the fixture flag. No live Freebuff verifier, provider, deployment configuration,
+tenant provisioning or postback is connected. The browser labels simulated output. A real reply remains a launch gate.
+
+## Try it
+
+From `v2/` with the usual dependencies installed, run the following.
+
+```sh
+node --experimental-strip-types --test tests/onboarding-previews.test.ts
+# Optional, with playwright-core available and a local Chromium executable
+CHROMIUM_PATH=/usr/bin/chromium node --experimental-strip-types --test scripts/preview-smoke.mjs
+```
+
+The second test drives the page in Chromium. It intercepts every page request and uses the local ingress and
+Worker. It opens the one-use link, sees an order update, asks which order, clicks **Keep this agent**, substitutes
+the onboarding Google flow for the sign-in screen and checks navigation to the created agent. The harness stubs
+console SPA assets. It does not test a live Google prompt, a rendered agent dashboard or a Freebuff surface.
+
+## Boundaries and sequence
+
+1. Console signup normally creates a tenant, enforces signup protections and handles starter credit.
+   The preview never invokes these paths. A server with the dedicated synthetic partner secret posts a proof
+   to `/v2/previews/issue`. The injected verifier interface returns a trusted accepted run, campaign and variant.
+   The fixture looks up an opaque receipt in a server-owned map. Neither a click ID, UTM, a run ID nor a
+   conversion can open an allowance. The only partner is Freebuff and exactly one campaign is configured.
+2. One SQLite Durable Object per campaign reserves a pending record keyed by a digest of partner, campaign
+   and accepted run. Replay, including a changed variant, gets 409 and cannot recover a secret or reset usage.
+   The server gets an inactive scoped integration credential and a browser launch link. Keep the former in
+   trusted integration storage. Deliver the latter directly to the visitor outside any model transcript.
+   Treat the one-time fragment as sensitive until exchanged. Never log response bodies or link destinations.
+3. The page removes the fragment and exchanges it with a same-origin POST. Public ingress strips internal
+   headers and attaches the platform client IP. The campaign object atomically limits activations by keyed
+   IP digest over ten minutes and consumes the ticket. It stores no raw IP. The partner server IP is irrelevant.
+   Only now can either the integration or the HttpOnly, Secure, SameSite=Strict browser cookie run a turn.
+   One active browser preview per origin is supported. The user can refresh in that browser.
+4. The usual Managed Agents facade requires a tenant key. Only a preview-prefixed bearer or x-api-key on
+   GET and POST `/anthropic/v1/sessions/{id}/events` can use the adapter. It supports the SDK's single text
+   message and bounded history list, without streaming, tools, files, environment creation or model choice.
+   The server supplies the session ID. The browser uses the same ledger and automatically sends the smoke
+   request for an empty session. No CLI, key copy, sign-in, card or CAPTCHA is needed to try it.
+5. A fixed template and isolated transcript are the responder's entire context. Before starting, a synchronous
+   transaction checks the session and campaign budgets, run count, one in-flight turn per session and campaign
+   concurrency. It reserves the entire output at UTC admission day prices. A failed or timed-out call consumes
+   the reservation and does not append history. An identical retry replays the outcome, with 409 while busy.
+   Provide a new Idempotency-Key to intentionally repeat a prompt. Without one, the text digest identifies the
+   turn. The browser supplies a request ID for each new follow-up. An alarm erases credentials, attempts and
+   history on expiry. Reads and writes independently check expiry. Replay tombstones and milestones remain.
+6. Keep uses existing console sign-in with fixed `next=/console/preview` and a non-secret pending session ID
+   in sessionStorage. After sign-in it uses the active workspace or offers a team choice. Console CSRF checks,
+   the current session, matching tenant ID, agent:admin and the one-time browser capability are required.
+   Claim locks to that tenant and erases preview access and messages before create-only `upsertKeyedAgent`.
+   A fresh agent gets only fixed instructions, model and empty tool lists. Only its ID returns. Normal authorized
+   keyed-agent access can return a fresh token scoped to agent read, run and input. No preview credit follows
+   the user. Existing workspace entitlement and normal new-account rules apply. No run starts at claim.
+   If a cross-object write fails ambiguously, the claim stays consumed. Reconcile by tenant and deterministic
+   agent key before any repair. Never unlock for another workspace.
+
+## Pilot proposal for approval
+
+No live defaults are set. All limits are required positive bounded integers. Suggested first experiment per
+temporary signup is **three total turns** (one smoke reply and two follow-ups), 4,096 input tokens including
+history, 512 output tokens, 20 seconds per request, 30 minutes to claim, two activations per IP per ten minutes,
+and two concurrent turns campaign-wide. Use only `azure/gpt-6-luna`, the onboarding default. No fallback.
+The checked-in `v2/worker/src/pi-ai-catalog.generated.ts` lists $0.10/$0.50 per million input/output tokens
+for short context. At those assumed rates, three maximum turns cost about $0.002 in model tokens.
+For conservative testing, one microdollar per input and output token reserves $0.004608 per full turn.
+Example ceilings for discussion are $0.015 per signup and $5 per UTC day across the campaign. These are
+model-only examples. Reprice before any pilot, including hidden reasoning, retries, metering and infrastructure.
+The fixture counts UTF-8 bytes as synthetic tokens. A real provider must enforce verified token accounting,
+output bounds, cancellation and a hard cost ceiling before enabling traffic. Test fixtures use smaller limits
+for boundary cases. Before production also address interrupted busy slots, retention of replay tombstones,
+lost handoff recovery, IPv6 rotation, shared NAT and link scanners. Require a trusted edge with no direct bypass.
+
+## Attribution and vendor questions
+
+SQLite milestones are unique by preview and event. The first successful response records `preview_succeeded`.
+Successful workspace creation records `claim_completed`. A tested consumer joins trusted successful run
+records to the exact tenant and new agent for `first_run_after_claim`. Only a fixture invokes this consumer.
+Wire it to durable terminal success records with replay before reporting live conversions. All three use the
+original variant. The existing `freebuff-conversions.ts` outbox is specific to verified new-account
+`signup_completed`. It stays independent. Existing users can claim, and vendor assessments prove neither
+signup nor successful inference.
+
+- What signed server assertion or read-only check proves an accepted run, and how do we verify audience,
+  freshness, replay, revocation and key rotation? Which immutable fields identify the acceptance and variant?
+- Can Freebuff deliver a one-use fragment privately to the human, outside transcripts, analytics and link
+  scanners, with a direct browser visit? Can its trusted adapter hold scoped integration credentials?
+  No pause/resume feature is assumed.
+- How does a signed click correlate to the accepted run and original variant across login? Which event names,
+  deduplication keys, consent requirements, retry windows and sandbox endpoints apply to each milestone?
+  Never test acceptance by submitting a conversion.

@@ -767,6 +767,9 @@ In camelRun's production the secret goes on `camelrun-v2-prod-tenant`:
 
 ### Tests only
 
+The local onboarding fixture supplies `PREVIEW_DO`, `PREVIEW_ENABLED`, `PREVIEW_FIXTURES`,
+`PREVIEW_PARTNER_SECRET`, `PREVIEW_CAMPAIGN` and `PREVIEW_LIMITS`. Leave all six absent in deployments.
+
 `EMAIL_OUTBOX=memory` captures the latest 100 product emails per isolate. Use `GET /v2/admin/email/outbox` to read them
 and `DELETE` on the same path to clear them. Both require `X-Admin-Key`. Production rejects this setting.
 
