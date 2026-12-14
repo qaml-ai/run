@@ -186,6 +186,9 @@ export function purgeUser(sql: SqlStorage, id: string): PurgeUserResult {
   const deletedEvents = changes(sql);
   sql.exec(`DELETE FROM agent_actors_daily WHERE ${actorFilter}`, actors);
   const deletedDailyActors = changes(sql);
+  // Preserve queue state and refusal counts while removing the user's identity.
+  sql.exec(`UPDATE admission_queue SET actor = NULL WHERE ${actorFilter}`, actors);
+  sql.exec(`UPDATE admission_events SET actor = NULL WHERE ${actorFilter}`, actors);
   sql.exec(`DELETE FROM obs_user_aliases WHERE user_id = ?1 OR actor IN (SELECT value FROM json_each(?2))`, userId, actors);
   const aliasesPurged = changes(sql);
   sql.exec(`DELETE FROM obs_actors WHERE ${actorFilter}`, actors);

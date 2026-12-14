@@ -473,12 +473,12 @@ export function ensureSql(t: Tenant): void {
     id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL,
     error_code TEXT, agent_id TEXT, run_id TEXT, limit_value INTEGER, observed_value INTEGER,
     wait_ms INTEGER, origin TEXT NOT NULL DEFAULT 'api', detail TEXT,
-    entry_kind TEXT, queue_position INTEGER, retry_after_ms INTEGER
+    entry_kind TEXT, queue_position INTEGER, retry_after_ms INTEGER, actor TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_admission_events_at ON admission_events (at DESC, id DESC);
   CREATE UNIQUE INDEX IF NOT EXISTS idx_admission_expired_run ON admission_events(run_id) WHERE kind = 'queue_expired';`);
   ensureColumns(sql, "admission_events", [
-    ["entry_kind", "TEXT"], ["queue_position", "INTEGER"], ["retry_after_ms", "INTEGER"],
+    ["entry_kind", "TEXT"], ["queue_position", "INTEGER"], ["retry_after_ms", "INTEGER"], ["actor", "TEXT"],
   ]);
   ensureAdmissionQueueSchema(sql);
   ensureObsOutboxSchema(sql);

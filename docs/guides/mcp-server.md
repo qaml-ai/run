@@ -274,6 +274,7 @@ The hosted tenant MCP server (`https://run.camelai.com/v2/mcp`, `/mcp`) also exp
 With `agent:read`, call `summarize_admission_events({ days: 7, groupBy: "kind" })` to see this account's
 refusals, queue entries, expirations and waits. Group by `agent` or `day` to narrow the search.
 Then call `query_admission_events({ agent: "builder", kind: "browser_limit,agent_busy" })`.
+Both tools accept an exact `actor` filter. Events with an actor include its current `userId`.
 Use the same filters and pass `nextCursor` as `cursor` for the next page. Replies fit within 40 KB.
 The summary keeps full totals when it truncates groups. Both tools read the latest 50,000 events within
-30 days. Recording is best effort. Tenant rate, concurrency and queue reporting is pending integration.
+30 days. Recording is best effort.

@@ -123,7 +123,7 @@ export function acquireSlotSync(
 
 export async function acquireSlot(
   t: Tenant, runId: string, agentId: string, ttlMs = 600_000,
-  prefetchDefaultFor?: { keyScope: string | null }, opts?: { consumeRateToken?: boolean; origin?: AdmissionOrigin },
+  prefetchDefaultFor?: { keyScope: string | null }, opts?: { consumeRateToken?: boolean; origin?: AdmissionOrigin; actor?: string },
 ): Promise<{
     acquired: true; balanceUsd: number; active: number; limit: number; defaultModel?: string; runLimits?: RunLimitsConfig | null;
     prefetchedProvider?: { model: string; keyScope: string | null; credentials: ProviderCredentials | null };
@@ -148,7 +148,7 @@ export async function acquireSlot(
       ...(prefetchedProvider && { prefetchedProvider }),
     };
   } catch (err) {
-    recordRefusalOnThrow(t, err, { origin: opts?.origin, runId, agentId });
+    recordRefusalOnThrow(t, err, { origin: opts?.origin, actor: opts?.actor, runId, agentId });
   }
 }
 
@@ -783,6 +783,7 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
  * pre-acquires a concurrency slot, and loads provider credentials in one TenantDO call.
  */
 export interface AuthorizeAndPrepareRunParams {
+  actor?: string;
   origin?: AdmissionOrigin;
   credKind: "tenant" | "agent" | "admin";
   tokenHash?: string;
@@ -907,7 +908,7 @@ export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrep
       if (runAdmitted && auth.kind === "agent") recordFirstApiKeyRun(t, "agent_token");
       else if (runAdmitted && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
     } catch (err) {
-      recordRefusalOnThrow(t, err, { origin: params.origin, runId, agentId, entryKind: "agent" });
+      recordRefusalOnThrow(t, err, { origin: params.origin, actor: params.actor, runId, agentId, entryKind: "agent" });
     }
   }
 

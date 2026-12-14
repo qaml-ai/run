@@ -43,6 +43,7 @@ Alias changes and user purges in TenantDO do not rewrite Iceberg history.
 - `goal_hit` (status `hit`) records each new goal/run pair, including later tool checks and customer events.
   Use these rows for outcomes that arrive after indexing. A customer hit carries the triggering `event_id`.
 - `customer_event` (status `recorded`) records each new customer event. Deduplicated retries add no points.
+- `admission_event` carries the actor when available. The admission API resolves the current user on read.
 
 The stream's schema is `v2/config/analytics-pipeline-schema.json`; `tests/analytics.test.ts` checks it has the
 record's fields. A new column is added to both, with a `schema_version` bump; a structured stream drops records that

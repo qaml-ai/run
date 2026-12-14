@@ -44,6 +44,8 @@ function database(t: TestContext) {
   sql.exec(runtime.match(/CREATE TABLE IF NOT EXISTS agent_actors_daily [\s\S]+?;/)![0]);
   sql.db.exec(`
     CREATE TABLE agents_index (id TEXT PRIMARY KEY, agent_key TEXT);
+    CREATE TABLE admission_events (actor TEXT);
+    CREATE TABLE admission_queue (actor TEXT);
     INSERT INTO agents_index VALUES ('a','shop');
     ALTER TABLE runs_index ADD COLUMN actor TEXT NOT NULL DEFAULT '';
     ALTER TABLE runs_index ADD COLUMN user_id TEXT NOT NULL DEFAULT '';

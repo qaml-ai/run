@@ -6,6 +6,7 @@ import type { RunLimitsConfig } from "../lib/run-limits.ts";
 import type { Tenant } from "./context.ts";
 import type { AdmissionOrigin } from "../admission-events.ts";
 import { markRefusal, recordQueueAdmissionEventSync, recordRefusalOnThrow, type QueueAdmissionEventFields } from "./admission-events.ts";
+import { normalizeActorValue } from "./users.ts";
 import { getAgentStub } from "../agent/shared.ts";
 import { isMockModel } from "../lib/runtime-env.ts";
 import { API_ERROR_CODES, type ApiErrorCode } from "../lib/error-codes.ts";
@@ -102,14 +103,14 @@ export function ensureAdmissionQueueSchema(sql: SqlStorage): void {
       fail_code TEXT,
       fail_message TEXT,
       waiter_expires_at INTEGER,
-      origin TEXT
+      origin TEXT, actor TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_admission_queue_agent ON admission_queue(agent_id, seq ASC);
     CREATE INDEX IF NOT EXISTS idx_admission_queue_state_seq ON admission_queue(state, seq ASC);
     CREATE INDEX IF NOT EXISTS idx_admission_queue_expires ON admission_queue(expires_at ASC);
   `);
   ensureColumns(sql, "admission_queue", [
-    ["reason", "TEXT"], ["fail_code", "TEXT"], ["fail_message", "TEXT"], ["waiter_expires_at", "INTEGER"], ["origin", "TEXT"],
+    ["reason", "TEXT"], ["fail_code", "TEXT"], ["fail_message", "TEXT"], ["waiter_expires_at", "INTEGER"], ["origin", "TEXT"], ["actor", "TEXT"],
   ]);
 }
 
@@ -302,6 +303,7 @@ interface AdmissionInput {
 }
 
 interface AgentAdmissionInput extends AdmissionInput {
+  actor?: string;
   agentId: string;
   keyScope?: string | null;
   skipAbuseAdmit?: boolean;
@@ -339,7 +341,7 @@ async function acquireOrEnqueueInternal(
     } catch (error) {
       const api = extractApiError(error);
       if (api && api.status >= 400 && api.status < 500) {
-        recordRefusalOnThrow(t, error, { origin: input.origin, runId: input.runId, agentId: input.agentId, entryKind: kind });
+        recordRefusalOnThrow(t, error, { origin: input.origin, actor: input.actor, runId: input.runId, agentId: input.agentId, entryKind: kind });
       }
       console.warn({ event: "abuse_admission_fail_open", tenantId: readProfileOrNull(t)?.id, method: "acquireOrEnqueueRun" });
     }
@@ -453,12 +455,12 @@ async function acquireOrEnqueueInternal(
           ? Math.min(maxAgeMs, Math.max(1, Math.floor(input.maxWaitMs))) : maxAgeMs;
         const expiresAt = now + effectiveMaxAgeMs;
         sql.exec(
-          `INSERT INTO admission_queue (run_id, agent_id, kind, state, enqueued_at, expires_at, key_scope, model, payload_json, reason, waiter_expires_at, origin)
-             VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+          `INSERT INTO admission_queue (run_id, agent_id, kind, state, enqueued_at, expires_at, key_scope, model, payload_json, reason, waiter_expires_at, origin, actor)
+             VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
           input.runId, input.agentId, kind, now, expiresAt, keyScope, effectiveModel,
           kind === "stateless" || input.ttlMs !== undefined ? JSON.stringify({ ttlMs }) : null, reason,
           kind === "stateless" ? Math.min(expiresAt, now + readStatelessWaiterTtlMsSync(t)) : null,
-          input.origin ?? null,
+          input.origin ?? null, normalizeActorValue(input.actor),
         );
         insertedNewRow = true;
         t.statelessAdmissionFailures.delete(input.runId);
@@ -498,7 +500,7 @@ async function acquireOrEnqueueInternal(
         enqueuedEvent = {
           tenantId: profile?.id, runId: input.runId, agentId: input.agentId, kind, reason, queuePosition,
           ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-          origin: input.origin,
+          origin: input.origin, actor: input.actor,
           limitValue: reason === "rate_limit" ? decision.rate.capacity : limit,
           ...(reason === "concurrency" ? { observedValue: currentActive } : {}),
         };
@@ -532,7 +534,7 @@ async function acquireOrEnqueueInternal(
       }
       return res;
     } catch (err) {
-      recordRefusalOnThrow(t, err, { origin: input.origin, runId: input.runId, agentId: input.agentId, entryKind: kind }, effectiveModel);
+      recordRefusalOnThrow(t, err, { origin: input.origin, actor: input.actor, runId: input.runId, agentId: input.agentId, entryKind: kind }, effectiveModel);
     }
   })();
 
@@ -581,6 +583,7 @@ type QueueRow = {
   dispatch_attempts: number;
   last_dispatch_at: number | null;
   origin?: AdmissionOrigin | null;
+  actor?: string | null;
 };
 
 export interface DrainPlan {
@@ -732,6 +735,10 @@ function queueLeaseTtl(row: QueueRow): number {
 }
 
 function queueEventFields(profile: TenantProfile | null, row: QueueRow, now: number): QueueAdmissionEventFields {
+  return { ...queueLogFields(profile, row, now), actor: row.actor ?? undefined };
+}
+
+function queueLogFields(profile: TenantProfile | null, row: QueueRow, now: number): QueueAdmissionEventFields {
   return {
     tenantId: profile?.id, runId: row.run_id, agentId: row.agent_id, kind: row.kind,
     reason: row.reason ?? "concurrency", waitMs: Math.max(0, now - row.enqueued_at),
@@ -741,7 +748,7 @@ function queueEventFields(profile: TenantProfile | null, row: QueueRow, now: num
 
 function queueTimeout(profile: TenantProfile | null, row: QueueRow, now: number) {
   const code = "admission_queue_timeout";
-  logEvent("admission_queue_expired", { ...queueEventFields(profile, row, now), code }, { level: "warn" });
+  logEvent("admission_queue_expired", { ...queueLogFields(profile, row, now), code }, { level: "warn" });
   const prefix = "Run exceeded the maximum wait time in the tenant admission queue before ";
   const message = row.state === "dispatching"
     ? "Run could not be dispatched from the tenant admission queue before timing out."
@@ -924,7 +931,7 @@ export function claimAndScheduleAdmissionDrainSync(t: Tenant, now = Date.now()):
       now,
       row.run_id,
     );
-    logEvent("admission_queue_dequeued", queueEventFields(profile, row, now));
+    logEvent("admission_queue_dequeued", queueLogFields(profile, row, now));
     dispatch({
       ...row,
       state: "dispatching",

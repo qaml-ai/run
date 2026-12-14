@@ -320,6 +320,7 @@ test("v7 identity, goals and customer properties reach only Iceberg", () => {
   };
   for (const [event, status] of [
     ["run_completed", "completed"], ["run_indexed", "completed"], ["goal_hit", "hit"], ["customer_event", "recorded"],
+    ["admission_event", "recorded"],
   ] as const) {
     const base = { ...RUN, event, configHash: event === "run_indexed" ? "hash" : undefined };
     recordCamelRunAnalytics(analytics, base);

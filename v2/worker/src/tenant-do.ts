@@ -153,7 +153,7 @@ export class TenantDO extends DurableObject<Env> {
   async checkOAuthAccess(input: OAuthAccess) { return abuse.checkOAuthAccess(tenant(this), input); }
   oauthGrantMayUseCredentials(accountId: string | null) { return abuse.oauthGrantMayUseCredentials(tenant(this), accountId); }
   assertAccountAccess(): Promise<void> { return abuse.assertAccountAccess(tenant(this)); }
-  admitAbuseRun(id: string, origin?: AdmissionOrigin, agentId?: string): Promise<void> { return abuse.admitAbuseRun(tenant(this), id, origin, agentId); }
+  admitAbuseRun(id: string, origin?: AdmissionOrigin, agentId?: string, actor?: string): Promise<void> { return abuse.admitAbuseRun(tenant(this), id, origin, agentId, actor); }
   admitAbuseStorage(objects: Array<{key:string;bytes:number}>): Promise<void> { return abuse.admitAbuseStorage(tenant(this), objects); }
   preserveAbuseStorage(objects:Array<{key:string;bytes:number}>): Promise<void> { return abuse.preserveAbuseStorage(tenant(this), objects); }
   beginAbuseStorageWrite(key:string, bytes:number): Promise<string> { return abuse.beginAbuseStorageWrite(tenant(this), key, bytes); }
@@ -310,14 +310,14 @@ export class TenantDO extends DurableObject<Env> {
   getInfraCredit(): Promise<InfraCreditRecord | null> { return ledger.getInfraCredit(tenant(this)); }
   grantInfraCredit(input: Parameters<typeof ledger.grantInfraCredit>[1]): Promise<InfraCreditRecord> { return ledger.grantInfraCredit(tenant(this), input); }
   settleUsage(input: Parameters<typeof ledger.settleUsage>[1]): Promise<{ settled: true; infraCoveredUsd?: number }> { return ledger.settleUsage(tenant(this), input); }
-  acquireSlot(runId: string, agentId: string, ttlMs = 600_000, prefetchDefaultFor?: { keyScope: string | null }, opts?: { consumeRateToken?: boolean; origin?: AdmissionOrigin }): ReturnType<typeof agents.acquireSlot> { return agents.acquireSlot(tenant(this), runId, agentId, ttlMs, prefetchDefaultFor, opts); }
+  acquireSlot(runId: string, agentId: string, ttlMs = 600_000, prefetchDefaultFor?: { keyScope: string | null }, opts?: { consumeRateToken?: boolean; origin?: AdmissionOrigin; actor?: string }): ReturnType<typeof agents.acquireSlot> { return agents.acquireSlot(tenant(this), runId, agentId, ttlMs, prefetchDefaultFor, opts); }
   renewSlot(runId: string, agentId: string, ttlMs = 600_000): Promise<{ expiresAt: number }> { return agents.renewSlot(tenant(this), runId, agentId, ttlMs); }
   releaseSlot(runId: string, reportOpts?: agents.ReleaseSlotReportOpts): Promise<agents.ReleaseSlotResult> {
     return agents.releaseSlot(tenant(this), runId, reportOpts);
   }
   acquireOrEnqueueRun(input: Parameters<typeof admissionQueue.acquireOrEnqueueRun>[1] & { origin?: AdmissionOrigin }): ReturnType<typeof admissionQueue.acquireOrEnqueueRun> {
     return admissionQueue.acquireOrEnqueueRun(tenant(this), input)
-      .catch(error => abuse.rethrowQuota(tenant(this), error, input.origin, input.runId, input.agentId));
+      .catch(error => abuse.rethrowQuota(tenant(this), error, input.origin, input.runId, input.agentId, input.actor));
   }
   acquireOrEnqueueStatelessRun(input: Parameters<typeof admissionQueue.acquireOrEnqueueStatelessRun>[1]) {
     return admissionQueue.acquireOrEnqueueStatelessRun(tenant(this), input);
@@ -365,7 +365,7 @@ export class TenantDO extends DurableObject<Env> {
   authorizeAndPrepareNewAgent(params: PrepareAgentParams): Promise<PreparedAgent> { return agents.authorizeAndPrepareNewAgent(tenant(this), params); }
   authorizeAndPrepareRun(params: agents.AuthorizeAndPrepareRunParams & { origin?: AdmissionOrigin }): Promise<agents.AuthorizeAndPrepareRunResult> {
     return agents.authorizeAndPrepareRun(tenant(this), params)
-      .catch(error => abuse.rethrowQuota(tenant(this), error, params.origin, params.preacquireRunId));
+      .catch(error => abuse.rethrowQuota(tenant(this), error, params.origin, params.preacquireRunId, undefined, params.actor));
   }
   upsertAgentIndex(entry: Parameters<typeof agents.upsertAgentIndex>[1]): Promise<void> { return agents.upsertAgentIndex(tenant(this), entry); }
   updateAgentModel(agentId: string, model: string, revision: number, keyScope?: string | null): Promise<void> { return agents.updateAgentModel(tenant(this), agentId, model, revision, keyScope); }

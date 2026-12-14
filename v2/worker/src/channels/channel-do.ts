@@ -992,7 +992,7 @@ export class ChannelDO extends DurableObject<Env> {
     const limit = this.overLimit(cfg, event.sender.id, event.mentionsBot);
     if (limit.over) {
       forwardAdmission({ ctx: this.ctx, env: this.env }, cfg.tenantId,
-        { kind: "rate_limited", errorCode: "rate_limited", origin: "channel", detail: "rate_limited" });
+        { kind: "rate_limited", errorCode: "rate_limited", origin: "channel", actor: `channel:${cfg.adapter}:${event.sender.id}`, detail: "rate_limited" });
       this.log("inbound", "rate_limited", { eventId: event.id, conversation: target.conversation, detail: limit.which, who });
       if (limit.notify) {
         this.upsertThread(tkey, target, event.meta);

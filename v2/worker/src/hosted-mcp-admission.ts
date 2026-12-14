@@ -6,8 +6,8 @@ import { callTenantRpcOrPending, getTenantStub } from "./tenant-rpc.ts";
 
 export const ADMISSION_MCP_INSTRUCTIONS = "Use summarize_admission_events for limits and queue waits. Inspect individual refusals with query_admission_events.";
 export const ADMISSION_MCP_DOC = `# Limits
-Both tools require agent:read. Filter by agent key or ID, origin, comma-separated kind, since or until (ISO or UTC milliseconds).
-query_admission_events returns newest first. Pass nextCursor as cursor to continue.
+Both tools require agent:read. Filter by agent key or ID, exact actor, origin, comma-separated kind, since or until (ISO or UTC milliseconds).
+query_admission_events returns newest first with actor and current userId when available. Pass nextCursor as cursor to continue.
 summarize_admission_events groups by kind, agent or UTC day. Wait statistics include dequeued and expired runs.
 The tenant retains up to 50,000 events for 30 days. Recording is best effort.`;
 
@@ -15,7 +15,7 @@ export const admissionToolSchemas = lazy(() => {
   const time = z.union([z.string().min(1), z.number().int().nonnegative()]).optional();
   const common = {
     kind: z.string().refine(s => s.split(",").every(k => admissionKinds.some(v => v === k))).optional(),
-    agent: z.string().min(1).optional(), origin: z.enum(admissionOrigins).optional(),
+    agent: z.string().min(1).optional(), actor: z.string().min(1).optional(), origin: z.enum(admissionOrigins).optional(),
     since: time, until: time, limit: z.number().int().min(1).max(200).optional(),
   };
   return {

@@ -607,7 +607,8 @@ one user to group activity across channels. URL-encode each path component. User
 - `DELETE /v2/users/:userId/aliases/:alias` detaches one actor. Both alias operations return the updated
   user, `reboundRows` and `rebindTruncated`. Queries resolve current aliases even if stored rows lag.
 - `DELETE /v2/users/:userId` purges the user, aliases, indexed runs, events, goal hits and daily actor rows
-  from TenantDO and returns deletion counts. Agent histories, billing records and exported analytics remain.
+  from TenantDO and returns deletion counts. It also clears the actor on matching admission events and queue
+  entries. Agent histories, billing records and exported analytics remain.
 
 #### Goals
 
@@ -1844,12 +1845,15 @@ Both reads require `agent:read` and use the authenticated tenant. Unknown or inv
   ends now and begins `days` days earlier (1–90, default 30). Explicit bounds override those defaults.
   Groups have a `key` and the same metrics as totals. Groups sort by descending event count. Totals cover
   the full filtered window even when `truncated` is true.
-- Both accept `kind` (one or comma-separated), `agent` (ID or key), `origin`, inclusive `since` and `until`
+- Both accept `kind` (one or comma-separated), `agent` (ID or key), `actor` (exact), `origin`, inclusive `since` and `until`
   (ISO 8601 or Unix milliseconds), and `limit` (1–200, default 50).
 - Each event has `id`, `tenantId`, `at` (Unix milliseconds), `kind` and `origin`. Optional fields are
   `agentId`, `runId`, `errorCode`, `limitValue`, `observedValue`, `waitMs`, `detail`, `entryKind` (agent or stateless),
   `queuePosition` and `retryAfterMs`. Queue details distinguish `concurrency` and `rate_limit`. Origins are
   `api`, `mcp`, `compat`, `channel`, `schedule`, `swarm`, `workflow`, `internal` and `agent`.
+- When the request has an actor, the event includes `actor` and the current `userId` (the actor itself
+  unless linked). Both fields are omitted for older rows and when the actor is unavailable, including
+  rate limits checked before the request body is read.
 - `events` counts all rows. `refused` counts `concurrency_refused`, `rate_limited`, `queue_full`, `browser_limit`,
   `agent_busy` and `quota_refused`. `queued` counts queue entries and `expired` counts `queue_expired`.
   `avgWaitMs`, `p90WaitMs` (nearest rank) and `maxWaitMs` use measured waits, including `dequeued` and
