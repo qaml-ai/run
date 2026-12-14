@@ -14,6 +14,7 @@ import type {
   CamelFsLsResponse,
   CamelFsReadResponse,
   CamelFsRefInfo,
+  CamelFsTmpOp,
   CamelFsVmExecRequest,
   CamelFsVmExecResult,
   CamelFsVmInfo,
@@ -624,6 +625,16 @@ function logVmBootFailed(env: Env, boot: VmBootRef, totalMs: number, bootFrom: V
 
 function isVmLostError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 410 && err.code === "vm_lost";
+}
+
+// Older daemons return container_404 for an unknown endpoint. A missing file is a real error.
+function isVmTmpUnavailable(err: unknown): boolean {
+  return isVmLostError(err) || (err instanceof ApiError && err.status === 404 && err.code !== "not_found");
+}
+
+function sameTreeEntry(a: TreeEntry | undefined, b: TreeEntry | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.type === b.type && a.hash === b.hash && a.mode === b.mode && a.size === b.size;
 }
 
 function isVmUnavailableError(err: unknown): boolean {
@@ -2896,36 +2907,23 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
     }
 
-    const latestRef = this.getRefRow(refName)!;
+    let latestRef = this.getRefRow(refName)!;
+    if (req.expectedCommit && latestRef.commit_hash !== req.expectedCommit) {
+      throw new ApiError(409, "cas_conflict", `concurrent write on ref "${refName}"`);
+    }
     const entries = await this.getTreeFast(latestRef.tree_hash);
     const treeMap = new Map<string, TreeEntry>(entries.map((e) => [e.path, e]));
-    const tracker = changeTracker(this.ctx.storage.kv, now, treeMap, !req.suppressEvent);
-
+    const initialTouched = new Map<string, TreeEntry | undefined>();
+    const touch = (raw: string) => {
+      const path = normalizeRelPath(raw, false);
+      initialTouched.set(path, treeMap.get(path));
+      return path;
+    };
+    const moves = (req.moves ?? []).map((mv) => ({ from: touch(mv.from), to: touch(mv.to) }));
+    const deletes = (req.deletes ?? []).map(touch);
     const vmOps: WorkspaceFileOp[] = [];
-    const changedSet = new Set<string>();
-    let totalBytes = 0;
-
-    for (const mv of req.moves ?? []) {
-      const from = normalizeRelPath(mv.from, false);
-      const to = normalizeRelPath(mv.to, false);
-      const src = treeMap.get(from);
-      if (!src) throw new ApiError(404, "not_found", `move source "${from}" does not exist`);
-      tracker.mark(from);
-      tracker.mark(to);
-      treeMap.delete(from);
-      treeMap.set(to, { ...src, path: to });
-      changedSet.add(from);
-      changedSet.add(to);
-      vmOps.push({ kind: "move", from, path: to });
-    }
-
-    for (const d of req.deletes ?? []) {
-      const norm = normalizeRelPath(d, false);
-      tracker.mark(norm);
-      treeMap.delete(norm);
-      changedSet.add(norm);
-      vmOps.push({ kind: "delete", path: norm });
-    }
+    for (const { from, to } of moves) vmOps.push({ kind: "move", from, path: to });
+    for (const path of deletes) vmOps.push({ kind: "delete", path });
 
     // A put carries its bytes (`content` or `base64`) or names a blob uploaded to this repo (`blob`): those bytes are
     // already in R2 and never pass through here, so only their size is looked up.
@@ -2934,7 +2932,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       | { norm: string; mode: number; data: null; blob: string; size: number };
     const preparedPuts: PreparedPut[] = [];
     for (const p of req.puts ?? []) {
-      const norm = normalizeRelPath(p.path, false);
+      const norm = touch(p.path);
       const mode = p.mode || DEFAULT_FILE_MODE;
       if (p.blob != null) {
         if (p.base64 != null || p.content != null) {
@@ -2948,43 +2946,61 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
 
     const blobHashes = await Promise.all(preparedPuts.map((item) => item.data ? hashObject("blob", item.data) : item.blob));
-    preparedPuts.forEach((item, idx) => {
-      tracker.mark(item.norm);
-      treeMap.set(item.norm, {
-        path: item.norm,
-        type: "file",
-        size: item.size,
-        mode: item.mode,
-        hash: blobHashes[idx],
-      });
+    let totalBytes = 0;
+    for (const item of preparedPuts) {
       totalBytes += item.size;
-      changedSet.add(item.norm);
       vmOps.push(item.data
         ? { kind: "put", path: item.norm, mode: item.mode, base64: item.b64 ?? bytesToBase64(item.data) }
         : { kind: "put", path: item.norm, mode: item.mode, blob: item.blob, size: item.size });
-    });
+    }
 
-    const newTreeEntries = [...treeMap.values()];
-    const changes = tracker.done(changedSet);
-    // Refused before anything is written: the ref keeps its head.
-    assertMountableTree(newTreeEntries);
-    const newTreeBytes = encodeTreeBytes(newTreeEntries);
-    const newTreeHash = await hashObject("tree", newTreeBytes);
-    const newCommitObj: CommitObject = {
-      tree: newTreeHash,
-      parents: [latestRef.commit_hash],
-      author,
-      message,
-      createdAt: now,
+    // Only tree and commit metadata depend on the head. Reuse the prepared blobs and VM operations on a rebase.
+    const buildHead = async (tree: Map<string, TreeEntry>, parent: string) => {
+      const tracker = changeTracker(this.ctx.storage.kv, now, tree, !req.suppressEvent);
+      const changedSet = new Set<string>();
+      for (const { from, to } of moves) {
+        const src = tree.get(from);
+        if (!src) throw new ApiError(404, "not_found", `move source "${from}" does not exist`);
+        tracker.mark(from);
+        tracker.mark(to);
+        tree.delete(from);
+        tree.set(to, { ...src, path: to });
+        changedSet.add(from);
+        changedSet.add(to);
+      }
+      for (const path of deletes) {
+        tracker.mark(path);
+        tree.delete(path);
+        changedSet.add(path);
+      }
+      preparedPuts.forEach(({ norm, size, mode }, idx) => {
+        tracker.mark(norm);
+        tree.set(norm, { path: norm, type: "file", size, mode, hash: blobHashes[idx] });
+        changedSet.add(norm);
+      });
+      const newTreeEntries = [...tree.values()];
+      const changes = tracker.done(changedSet);
+      assertMountableTree(newTreeEntries);
+      const newTreeBytes = encodeTreeBytes(newTreeEntries);
+      const newTreeHash = await hashObject("tree", newTreeBytes);
+      const newCommitObj: CommitObject = { tree: newTreeHash, parents: [parent], author, message, createdAt: now };
+      const newCommitBytes = encodeCommitBytes(newCommitObj);
+      const newCommitHash = await hashObject("commit", newCommitBytes);
+      const objects = [
+        { kind: "tree" as const, hash: newTreeHash, data: newTreeBytes },
+        { kind: "commit" as const, hash: newCommitHash, data: newCommitBytes },
+      ];
+      return { newTreeEntries, newTreeHash, newCommitObj, newCommitHash, objects, changes, tracker, changedSet };
     };
-    const newCommitBytes = encodeCommitBytes(newCommitObj);
-    const newCommitHash = await hashObject("commit", newCommitBytes);
+    let head = await buildHead(treeMap, latestRef.commit_hash);
 
     // Uploaded blobs were counted when they were stored (the upload route), so only bytes this write stores count here.
-    const writeObjects = [
-      ...preparedPuts.flatMap((item,index)=>item.data ? [{hash:blobHashes[index]!,data:item.data}] : []),
-      {hash:newTreeHash,data:newTreeBytes}, {hash:newCommitHash,data:newCommitBytes},
-    ];
+    const blobObjects = preparedPuts.flatMap((item, index) => item.data ? [{ hash: blobHashes[index]!, data: item.data }] : []);
+    const blobReservationCount = blobObjects.length;
+    const writeObjects = [...blobObjects, ...head.objects];
+    const storageObject = ({ hash, data }: { hash: string; data: Uint8Array }) => ({
+      key: `objects/${hash.slice(0, 2)}/${hash}`, bytes: data.byteLength,
+    });
     const meta = this.requireLineage();
     const tenant = getTenantStub(this.env, meta.tenant_id);
     let reservations: string[] = [];
@@ -2996,9 +3012,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       // Large blobs go to R2 below: their owner is recorded in the object index first (gcRegister), alongside the
       // reservation this write already waits for. Small ones and the tree and commit register when the outbox flushes.
       const [reserved, registered] = await Promise.allSettled([
-        tenant.beginAbuseStorageWrites(writeObjects.map(object=>({
-          key:`objects/${object.hash.slice(0, 2)}/${object.hash}`, bytes:object.data.byteLength,
-        }))),
+        tenant.beginAbuseStorageWrites(writeObjects.map(storageObject)),
         // (A put naming an uploaded blob has no bytes here: its upload registered it.)
         this.gcRegister(preparedPuts.flatMap((item, idx) =>
           item.data && item.data.byteLength > HOT_BLOB_MAX_BYTES ? [{ hash: blobHashes[idx]!, bytes: item.data.byteLength }] : [])),
@@ -3019,20 +3033,45 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       if (largeBlobs.length > 0) {
         await putObjectsParallel(this.bucket, largeBlobs, 6);
       }
-      outboxToEnqueue.push(
-        { kind: "tree", hash: newTreeHash, data: newTreeBytes },
-        { kind: "commit", hash: newCommitHash, data: newCommitBytes },
-      );
-
       // The live write and its ref update hold the ref's lock: a checkpoint cannot publish between them, so a write
       // that reached the VM always reaches the ref (and the checkpoint sees it as newer, see stalePaths).
       await this.withRefLock(refName, async () => {
         const before = this.getRefRow(refName);
-        if (!before || before.commit_hash !== latestRef.commit_hash) {
-          // Nothing reached the VM yet: the caller retries on the new head.
+        if (!before || (req.expectedCommit && before.commit_hash !== latestRef.commit_hash)) {
           throw new ApiError(409, "cas_conflict", `concurrent write on ref "${refName}"`);
         }
+        const rebasing = before.commit_hash !== latestRef.commit_hash;
+        if (rebasing) {
+          if (before.lease_holder && before.lease_expires_at > now && before.lease_holder !== holder) {
+            throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${before.lease_holder}"`);
+          }
+          const currentEntries = await this.getTreeFast(before.tree_hash);
+          const currentTreeMap = new Map<string, TreeEntry>(currentEntries.map((e) => [e.path, e]));
+          for (const [path, initial] of initialTouched) {
+            if (!sameTreeEntry(initial, currentTreeMap.get(path))) {
+              throw new ApiError(409, "cas_conflict", `concurrent write on ref "${refName}" (path "${path}" modified concurrently)`);
+            }
+          }
+          head = await buildHead(currentTreeMap, before.commit_hash);
+          if (reservations.length) {
+            const oldMeta = reservations.slice(blobReservationCount);
+            const newMeta = await tenant.beginAbuseStorageWrites(head.objects.map(storageObject));
+            // Keep both sets visible to finally until cancellation succeeds.
+            reservations.push(...newMeta);
+            await tenant.cancelAbuseStorageWrites(oldMeta);
+            reservations = [...reservations.slice(0, blobReservationCount), ...newMeta];
+          }
+          latestRef = before;
+        }
+        outboxToEnqueue.push(...head.objects);
+        const { newTreeEntries, newTreeHash, newCommitObj, newCommitHash, changes, tracker } = head;
         let liveVm = this.getRunningVmByRef(refName);
+        if (rebasing) {
+          for (const access of this.holderPolicies(holder, liveVm)) {
+            const denied = deniedWritePath(access, req);
+            if (denied !== null) throw workspaceReadOnlyError(denied || undefined);
+          }
+        }
         if (liveVm && liveVm.holder === holder && vmOps.length > 0) {
           // Uploaded blobs reach the VM by hash: its daemon fetches them through the blob gateway (blob_index has
           // them), so a large file never rides this call. A daemon from before /apply_blob_ops answers 404: nothing
@@ -3121,9 +3160,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       await this.afterRepoEvent(checkpointDueAt, outboxToEnqueue.length > 0, false);
 
       return {
-        commit: newCommitHash,
-        tree: newTreeHash,
-        changed: [...changedSet],
+        commit: head.newCommitHash,
+        tree: head.newTreeHash,
+        changed: [...head.changedSet],
         totalBytes,
       };
     } finally {
@@ -3135,6 +3174,48 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           console.error({ code: "abuse_storage_cancel_failed", message: "Failed to release rejected write reservations" });
         }
       }
+    }
+  }
+
+  async readVmTmp(params: { ref?: string; path: string; offset?: number; limit?: number }): Promise<CamelFsReadResponse | null> {
+    this.requireLineage();
+    const refName = this.resolveRefName(params.ref);
+    if (!refName) return null;
+    const vm = this.getRunningVmByRef(refName);
+    if (!vm) return null;
+    const path = normalizeRelPath(params.path, false);
+    try {
+      const live = await this.vmDaemon<CamelFsReadResponse>(vm.vm_id, "/tmp_read", {
+        vmId: vm.vm_id, path, offset: params.offset ?? 0, limit: params.limit ?? 0,
+      });
+      return { ...live, commit: vm.head_commit };
+    } catch (err) {
+      if (isVmTmpUnavailable(err)) return null;
+      throw err;
+    }
+  }
+
+  async writeVmTmp(params: { ref?: string; vmId?: string; ops: CamelFsTmpOp[] }): Promise<{ applied: boolean }> {
+    this.requireLineage();
+    let row: VmRow | null;
+    if (params.vmId !== undefined) {
+      row = this.getVmRow(params.vmId);
+    } else {
+      const refName = this.resolveRefName(params.ref);
+      row = refName ? this.getRunningVmByRef(refName) : null;
+    }
+    if (!row || row.state !== "running") return { applied: false };
+    const ops = params.ops.map((op) => ({
+      ...op,
+      path: normalizeRelPath(op.path, false),
+      from: op.kind === "move" ? normalizeRelPath(op.from ?? "", false) : undefined,
+    }));
+    try {
+      await this.vmDaemon(row.vm_id, "/tmp_write", { vmId: row.vm_id, ops });
+      return { applied: true };
+    } catch (err) {
+      if (isVmTmpUnavailable(err)) return { applied: false };
+      throw err;
     }
   }
 

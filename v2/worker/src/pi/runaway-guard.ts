@@ -1,4 +1,5 @@
 import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
+import { defineExtension, hook, ToolTask, type Extension } from "@earendil-works/pi-durable";
 
 /**
  * Provider-agnostic mid-stream runaway output guard.
@@ -167,9 +168,13 @@ interface ChannelState {
 
 // CE-124: check inside large deltas before closing JSON obscures a repeated tail.
 const TOOL_INTERVAL = 2_048;
-const toolTiers = [
+type ToolTier = { window: number; minSpanChars: number; maxPeriodChars: number; minCycles: number; structured: boolean };
+const toolTiers: readonly ToolTier[] = [
   { window: 12_288, minSpanChars: 6_144, maxPeriodChars: 256, minCycles: 24, structured: false },
   { window: 32_768, minSpanChars: 24_576, maxPeriodChars: 1_024, minCycles: 24, structured: true },
+];
+const bashLoopTiers: readonly ToolTier[] = [
+  { window: 8_192, minSpanChars: 4_096, maxPeriodChars: 64, minCycles: 128, structured: false },
 ];
 
 function exemptToolSample(sample: string, period: number, structured: boolean): boolean {
@@ -188,6 +193,16 @@ function exemptToolSample(sample: string, period: number, structured: boolean): 
   return /^(?:[A-Za-z0-9_.\-+ ]+(?:[,\t][A-Za-z0-9_.\-+ ]+)+(?:\r?\n|(?:\\r)?\\n))+$/.test(linePeriod);
 }
 
+function matchToolTiers(tail: string, tiers: readonly ToolTier[]): RepetitionMatch | null {
+  for (const tier of tiers) {
+    const match = detectTail(tail, tier.window, tier);
+    if (!match) continue;
+    const sample = tail.slice(-2 * match.period);
+    if (!exemptToolSample(sample, match.period, tier.structured)) return match;
+  }
+  return null;
+}
+
 function observeToolArgs(state: ChannelState, delta: string): RepetitionMatch | null {
   for (let offset = 0; offset < delta.length;) {
     const size = Math.min(TOOL_INTERVAL - state.charsSinceCheck, delta.length - offset);
@@ -197,13 +212,8 @@ function observeToolArgs(state: ChannelState, delta: string): RepetitionMatch | 
     if (state.charsSinceCheck < TOOL_INTERVAL) break;
     state.charsSinceCheck = 0;
     if (state.tail.length > 65_536) state.tail = state.tail.slice(-32_768);
-    for (const tier of toolTiers) {
-      const match = detectTail(state.tail, tier.window, tier);
-      if (!match) continue;
-      const sample = state.tail.slice(-2 * match.period);
-      if (exemptToolSample(sample, match.period, tier.structured)) continue;
-      return match;
-    }
+    const match = matchToolTiers(state.tail, toolTiers);
+    if (match) return match;
   }
   return null;
 }
@@ -314,4 +324,136 @@ export class RunawayOutputGuard {
     }
     return null;
   }
+}
+
+export interface DegenerateToolCallMatch {
+  kind: "repeated_shell_stage" | "repetition_loop";
+  reason: string;
+}
+
+function* unquotedPositions(text: string, state = { quote: "" }): Generator<number> {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\\" && state.quote !== "'") i++;
+    else if (state.quote) {
+      if (ch === state.quote) state.quote = "";
+    } else if (ch === "'" || ch === '"') state.quote = ch;
+    else yield i;
+  }
+}
+
+function stripHeredocs(command: string): string {
+  if (!command.includes("<<")) return command;
+  const lines = command.split("\n");
+  const state = { quote: "" };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    for (const pos of unquotedPositions(line, state)) {
+      if (!line.startsWith("<<", pos) || line[pos - 1] === "<") continue;
+      const opener = /^<<(-?)\s*(?:'([A-Za-z0-9_]+)'|"([A-Za-z0-9_]+)"|([A-Za-z_][A-Za-z0-9_]*))/.exec(line.slice(pos));
+      if (!opener) continue;
+      const delim = opener[2] ?? opener[3] ?? opener[4];
+      let end = i + 1;
+      while (end < lines.length) {
+        const candidate = lines[end]!;
+        if ((opener[1] ? candidate.replace(/^\t+/, "") : candidate.trim()) === delim) break;
+        end++;
+      }
+      if (end === lines.length) return lines.join("\n");
+      lines.fill("", i + 1, end);
+      i = end;
+      state.quote = "";
+      break;
+    }
+  }
+  return lines.join("\n");
+}
+
+function repeatedShellStage(command: string): DegenerateToolCallMatch | null {
+  let start = 0;
+  let connector = "";
+  let previousConnector = "";
+  let previousStage = "";
+  let count = 0;
+  function finishStage(end: number): DegenerateToolCallMatch | null {
+    const stage = command.slice(start, end).replace(/\s+/g, " ").trim();
+    if (!stage) return null;
+    count = connector && stage.length <= 40
+      ? (connector === previousConnector && stage === previousStage ? count + 1 : 1)
+      : 0;
+    previousConnector = connector;
+    previousStage = stage;
+    return count >= 64 ? {
+      kind: "repeated_shell_stage",
+      reason: `stage "${connector}${stage}" repeated ${count} times consecutively`,
+    } : null;
+  }
+  for (const pos of unquotedPositions(command)) {
+    if (pos < start) continue;
+    const ch = command[pos]!;
+    const paired = (ch === "&" || ch === "|") && command[pos + 1] === ch;
+    if (!paired && ch !== "|" && ch !== ";" && ch !== "\n") continue;
+    const match = finishStage(pos);
+    if (match) return match;
+    connector = paired ? ch + ch : ch === "\n" ? ";" : ch;
+    start = pos + connector.length;
+  }
+  return finishStage(command.length);
+}
+
+function scanTextAtIntervals(text: string, tiers: readonly ToolTier[]): RepetitionMatch | null {
+  const minSpan = Math.min(...tiers.map(t => t.minSpanChars));
+  if (text.length < minSpan) return null;
+  const maxWindow = Math.max(...tiers.map(t => t.window));
+  for (let pos = TOOL_INTERVAL; ; pos += TOOL_INTERVAL) {
+    pos = Math.min(pos, text.length);
+    const match = matchToolTiers(text.slice(Math.max(0, pos - maxWindow), pos), tiers);
+    if (match) return match;
+    if (pos === text.length) return null;
+  }
+}
+
+function scanToolValues(args: unknown): RepetitionMatch | null {
+  const pending = [args];
+  while (pending.length) {
+    const value = pending.pop();
+    if (typeof value === "string") {
+      const match = scanTextAtIntervals(value, toolTiers);
+      if (match) return match;
+    } else if (value && typeof value === "object") {
+      for (const item of Object.values(value)) pending.push(item);
+    }
+  }
+  return null;
+}
+
+// Providers can deliver complete calls without streaming enough argument deltas for CE-124.
+export function detectDegenerateToolCall(toolName: string, args: unknown): DegenerateToolCallMatch | null {
+  let loop: RepetitionMatch | null;
+  if (toolName === "bash" && args && typeof args === "object" && "command" in args && typeof args.command === "string") {
+    const stripped = stripHeredocs(args.command);
+    const stage = repeatedShellStage(stripped);
+    if (stage) return stage;
+    loop = scanTextAtIntervals(stripped, bashLoopTiers);
+  } else {
+    loop = scanToolValues(args);
+  }
+  return loop ? {
+    kind: "repetition_loop",
+    reason: `${loop.cycles} consecutive repeats of a ${loop.period}-char pattern`,
+  } : null;
+}
+
+export function createDegenerateToolGuardExtension(): Extension {
+  return defineExtension({
+    name: "camelrun-degenerate-tool-guard",
+    hooks: [hook(ToolTask, {
+      beforeTool(call) {
+        const match = detectDegenerateToolCall(call.name, call.arguments);
+        if (match) return {
+          block: `Rejected degenerate repeated command (${match.reason}). The command was not executed; retry with a concise non-repetitive command.`,
+        };
+      },
+    })],
+  });
 }

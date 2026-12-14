@@ -150,6 +150,8 @@ func (d *daemonServer) handler(token string) http.Handler {
 	mux.HandleFunc("POST /delta_blob", d.handleDeltaBlob)
 	mux.HandleFunc("POST /delta_blob_upload", d.handleDeltaBlobUpload)
 	mux.HandleFunc("POST /check_delta", d.handleCheckDelta)
+	mux.HandleFunc("POST /tmp_read", d.handleTmpRead)
+	mux.HandleFunc("POST /tmp_write", d.handleTmpWrite)
 	mux.HandleFunc("POST /apply_ops", d.handleApplyOps)
 	mux.HandleFunc("POST /apply_blob_ops", d.handleApplyBlobOps)
 	mux.HandleFunc("POST /read_file", d.handleReadFile)

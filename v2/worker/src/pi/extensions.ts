@@ -337,9 +337,27 @@ export function createCamelRunCodingExtension(
       if (!env) throw new Error("No execution environment available");
       const absRes = await env.absolutePath(args.path, context);
       if (!absRes.ok) throw absRes.error;
-      const readRes = await env.readTextFile(absRes.value, context);
-      if (!readRes.ok) throw readRes.error;
-      return formatBoundedLineRange(args.path, readRes.value, args.start_line, args.end_line, args.limit);
+      const readerRes = await env.openBinaryReader(absRes.value, undefined, context);
+      if (!readerRes.ok) throw readerRes.error;
+      const reader = readerRes.value;
+      let bytes: Uint8Array;
+      try {
+        const info = await reader.info(context);
+        if (!info.ok) throw info.error;
+        const read = await reader.read(0, info.value.size, context);
+        if (!read.ok) throw read.error;
+        bytes = read.value;
+      } finally {
+        await reader.close(context);
+      }
+      // JPEG frame headers can follow large EXIF segments. Inspect the full file before decoding text.
+      const hdr = imageHeader(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+      if (hdr !== undefined) {
+        return base.execute({ path: args.path, ...(at ? { at } : {}) } as never,
+          (env === api.env ? api : { ...api, env }) as never, context);
+      }
+      const fullText = new TextDecoder("utf-8").decode(bytes);
+      return formatBoundedLineRange(args.path, fullText, args.start_line, args.end_line, args.limit);
     }
     return base.execute(args as never, (env === api.env ? api : { ...api, env }) as never, context);
   };

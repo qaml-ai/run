@@ -1,4 +1,4 @@
-import { assertSafeBrowserUrl } from "../../browser.ts";
+import { assertSafeFetchUrl } from "../../browser.ts";
 import { EGRESS_DEADLINES } from "../../lib/egress.ts";
 import { assertUrlHostAllowed, type NetworkPolicy } from "../../lib/network-policy.ts";
 import type { Fetcher } from "../../lib/no-redirect.ts";
@@ -9,6 +9,7 @@ import type { WebProvider } from "../../types.ts";
 export const defaultOrder: WebProvider[] = ["context", "firecrawl"];
 export type ScrapeCredential = (provider: WebProvider, rejected?: string) => Promise<{ token: string; oauth: boolean } | null>;
 export interface WebOptions {
+  scrapeTools?: readonly ("web_fetch" | "web_extract" | "web_screenshot")[];
   order?: WebProvider[];
   search?: import("./search.ts").DirectSearchProviderId;
   credential?: ScrapeCredential;
@@ -22,7 +23,7 @@ export interface WebOptions {
 
 export function validator({ network, webTools }: WebOptions) {
   return (raw: string) => {
-    const url = assertSafeBrowserUrl(raw);
+    const url = assertSafeFetchUrl(raw);
     if (network) assertUrlHostAllowed(url, network);
     const refused = domainRefusal(webTools, url);
     if (refused) throw urlNotAllowed(refused);

@@ -32,7 +32,7 @@ const VAULT_SECRET = "test-vault-secret-codemode-first-32b!";
 interface MessagesBody {
   model?: string;
   system?: string | Array<{ type: string; text?: string }>;
-  tools?: Array<{ name: string; defer_loading?: boolean }>;
+  tools?: Array<{ name: string; description?: string; defer_loading?: boolean }>;
   messages?: Array<{ role: string; content: unknown }>;
 }
 
@@ -460,11 +460,24 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
 
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-codemode-first-"));
     const configPath = join(tempDir, "wrangler.json");
+    const fixture = JSON.stringify(fileURLToPath(new URL("./fixtures/codemode-first-worker.ts", import.meta.url)));
+    const main = join(tempDir, "web-worker.ts");
+    writeFileSync(main, `
+      export * from ${fixture};
+      export { default } from ${fixture};
+      const original = globalThis.fetch;
+      globalThis.fetch = (input, init) => {
+        for (const status of [403, 429]) {
+          if (String(input) === "https://example.org/" + status) return Promise.resolve(new Response("blocked", {status}));
+        }
+        return original(input, init);
+      };
+    `);
     writeFileSync(
       configPath,
       JSON.stringify({
         name: "camelrun-codemode-first-test",
-        main: fileURLToPath(new URL("./fixtures/codemode-first-worker.ts", import.meta.url)),
+        main,
         compatibility_date: "2026-11-05",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
         vars: {
@@ -482,7 +495,7 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       }),
     );
 
-    worker = await unstable_startWorker({ config: configPath, dev: { persist: false, logLevel: "none" } });
+    worker = await unstable_startWorker({ config: configPath, dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false } });
     baseUrl = (await worker.url).origin;
     const tenant = await CamelRun.createTenant({
       baseUrl,
@@ -526,6 +539,8 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
       model: "anthropic/claude-haiku-5-5", builtins: ["codemode"], history: { enabled: false },
     });
     assert.equal((await scripts.run("classify")).status, "completed");
+    const description = modelBodies.at(-1)!.tools?.find(tool => tool.name === "codemode")?.description ?? "";
+    assert.match(description, /262,144.*store only extracted data/);
     const scriptPrompt = systemTextOf(modelBodies.at(-1)!);
     assert.doesNotMatch(scriptPrompt, childGuidance);
     assert.match(scriptPrompt, /<codemode>[\s\S]*camelrun\.decide[\s\S]*Default cloudflare\/clef-2[\s\S]*<\/codemode>/);
@@ -642,6 +657,8 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     );
     assert.equal((await agent.run("Inspect web tools")).status, "completed");
     const prompt = systemTextOf(modelBodies[before]!);
+    assert.match(prompt, /web pages, listings, page content or page image URLs, use tools\.web_fetch \(Markdown\), tools\.web_extract\(\{url, schema\}\), tools\.web_screenshot/);
+    assert.match(prompt, /fetch\(\) only for downloading binaries\/bytes and JSON APIs/);
     // Snapshot pi's generated signatures after removing field comments and whitespace.
     const declarations = [...prompt.matchAll(/declare const tools: \{ (web_\w+\(args:[\s\S]*?\): Promise<.*?>;) \};/g)];
     const discovery = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
@@ -667,8 +684,56 @@ describe("codemode-first tools & facade projection e2e", { timeout: 240_000 }, (
     const start = modelBodies.length;
     assert.equal((await limited.run("Inspect web tools")).status, "completed");
     const limitedPrompt = systemTextOf(modelBodies[start]!);
-    assert.match(limitedPrompt, /tools\.web_fetch/);
+    assert.match(limitedPrompt, /page image URLs, use tools\.web_fetch/);
     assert.doesNotMatch(limitedPrompt, /web_search|web_extract|web_screenshot/);
+  });
+
+  it("explains failed script side effects and missing store keys on the next call", async () => {
+    const agent = await putAgent("store-failure", {
+      model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "web_fetch"],
+    });
+    const before = modelBodies.length;
+    scriptedReplies.push(
+      [{ type: "tool_use", name: "codemode", input: { code: 'await fetch("https://example.org/bytes"); store("photos", [1]); throw Error("stop")' } }],
+      [{ type: "tool_use", name: "codemode", input: { code: 'return load("photos").length' } }],
+      [{ type: "text", text: "Done" }],
+    );
+    assert.equal((await agent.run("Check failed store")).status, "completed");
+    const failure = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+    assert.match(failure, /No registered tools called; fetch\(\) requests or file operations in the script may already have happened\./);
+    assert.match(failure, /store\(\) changes made during this failed script were discarded/);
+    assert.match(JSON.stringify(modelBodies[before + 2]!.messages?.at(-1)), /Missing store\(\) key\(s\): \\"photos\\"/);
+  });
+
+  it("only hints at available scrapers on raw fetch denials", async t => {
+    const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "fetch-hints", initialCreditsUsd: 5 });
+    const client = new CamelRun({ baseUrl, apiKey });
+    t.after(() => client.close());
+    await client.providers.set("anthropic", { apiKey: "sk-ant-test-codemode-first", baseUrl: fakeUrl });
+    for (const enabled of [false, true]) {
+      if (enabled) await client.providers.set("context", { apiKey: "fixture" });
+      const agent = await client.agents.upsert("hints-" + enabled, {
+        model: "anthropic/claude-haiku-5-5", builtins: ["codemode", "web_fetch"],
+      });
+      const before = modelBodies.length;
+      scriptedReplies.push(
+        [{ type: "tool_use", name: "codemode", input: { code: `
+          const out = [];
+          for (const status of [403, 429]) {
+            const res = await fetch("https://example.org/" + status);
+            const header = res.headers.get("x-camelrun-hint");
+            if ((res.hint ?? null) !== header) throw Error("header mismatch");
+            out.push(res.status + "=" + (res.hint ?? "absent"));
+          }
+          return out.join("|");
+        ` } }],
+        [{ type: "text", text: "Done" }],
+      );
+      assert.equal((await agent.run("Check web hints")).status, "completed");
+      const message = JSON.stringify(modelBodies[before + 1]!.messages?.at(-1));
+      for (const status of [403, 429]) assert.ok(message.includes(status + "=" +
+        (enabled ? "HTTP " + status + " on raw fetch(); for web pages use tools.web_fetch" : "absent")), message);
+    }
   });
 
   it("downloads bytes through the sandbox DO and commits both write forms to camelFS", async () => {
