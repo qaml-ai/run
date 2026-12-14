@@ -82,6 +82,71 @@ identity and configuration fields should be treated as private operational data.
 `me`, `register-tenant` and account-credit changes are not tools. `report` is also absent:
 the backend currently has only an unconfigured `POST /v2/admin/ops/report`, not a GET report.
 
+## Investigating run and tool failures across accounts
+
+Use the hosted operator MCP with a verified operator identity. Both tools are live, read-only GET reports.
+They require a trimmed `reason` of 1–500 characters on **every call**, including continuations and audit reads.
+
+| Tool | Additional inputs | Results for one scan |
+|---|---|---|
+| `runs_search` (`/v2/admin/ops/runs-search`) | Optional `status` (one of `queued`, `running`, `input_required`, `completed`, `failed`, `cancelled`) and `errorCode`. Default `view` is `runs`. | `matchedRuns`, `runsByStatus`, `runsByErrorCode` (non-null codes), distinct `errorCodeCount` and separate `admissionEventsByKind`. Each row has tenant, agent and run IDs, `agentDeleted`, status, error code, model, start and end times, duration in ms, tool call and error counts, and `costUsd` in USD. |
+| `failed_tool_calls` (`/v2/admin/ops/failed-tool-calls`) | Optional `tool` and integer `exitCode`. | `failedCalls`, `clusterCount` and `clusters` ranked by failed calls. Each cluster gives the tool and normalized error signature, call count, distinct tenants, agents and runs, first and last times and sample IDs. Rows include tenant, agent and run IDs, model, time, tool, `ok: false`, nullable exit code, error and `errorTruncated`. |
+
+Common optional inputs are `tenantId`, `agentId` (exact ID), `model`, ISO `since` and `until`, `limit` (1–100 rows,
+default 50) and `cursor`. Matching is exact. The window includes both endpoints, defaults to the last 24 hours
+and spans at most seven days. Dates alone mean UTC midnight. `scope` echoes the applied window and filters.
+Times in rows and scope are epoch milliseconds. Both searches select by **run start**. A result can occur later.
+
+For post-deploy triage, start with `runs_search` over the deployment window. Use `errorCode` to isolate
+`runaway_output`, `tool_loop_detected` or `output_limit_exceeded`. A queue refusal may have no run.
+For example, `errorCode: "admission_queue_full"` selects admission events of kind `queue_full`.
+Admission counts include queue transitions and refusals, such as `queued`, `dequeued`, `queue_expired`,
+`rate_limited` and `concurrency_refused`. They count events by event time and apply only the window,
+tenant ID, agent ID and error code. Status and model apply only to runs. Do not add event counts to run counts.
+
+**Reading coverage and paging**
+
+- `coverage` reports tenants scanned, total in scope, unreadable tenants and index rows examined before filters.
+  A scan covers up to 32 directory IDs in ascending order, eight TenantDOs at once, or just the requested tenant.
+  Each reads up to 500 index rows plus one lookahead. Within a batch, runs sort newest first with run and tenant
+  IDs breaking ties. A busy tenant sets a common stopping point so peers' older matches carry over to the next scan.
+- Aggregates cover one scan. To get counts across the directory, pass `nextScanCursor` as `cursor` with the
+  same filters until null. Count each scan once. To read every row, follow `nextCursor` instead, even on empty
+  pages. Row pages repeat the same scan's counts with a new `offset`. Admission counts appear on the first scan
+  of each tenant batch and are null on older continuations. Distinct counts in clusters can overlap between scans.
+  The cursor fixes the window. Reads are live, so late reports and changes during paging can move rows.
+- `incomplete` means this scan covers only part of the request or a source was missing or retention-limited.
+  `truncated` also flags additional rows or omitted groups. At most 50 top groups fit and `groupsTruncated`
+  flags omissions. The server budgets 39 KiB for the two serialized JSON copies in MCP (text and structured),
+  reducing groups and rows to fit. Narrow the window or filter to investigate a specific group.
+
+**Sources and limitations**
+
+TenantDO's `runs_index` has no automatic expiry and survives agent deletion. Reports arrive asynchronously,
+with no historical backfill. Older reports can lack dimensions or counters. Admission telemetry comes from
+TenantDO's best-effort `admission_events`, limited to the latest 50,000 events and 30 days per tenant.
+`admissionRetentionLimitedTenants` counts tenants where retention may affect this window.
+
+The tool search selects runs with a positive indexed tool-error count, including successful runs. It reads up
+to 64 candidate runs (at most 64 agents), four at once, five pages of 200 messages and up to 100 failures per run.
+AgentDO checks tenant ownership, skips mirrored batch followers and reads tool results including nested codemode
+calls. Missing results can leave only a recorded failed call, with null error and exit code and the run start
+as its time. Deleted agents' histories are excluded. Coverage counts candidate runs, agents read, history reads,
+deleted, unreadable and incomplete runs and followers. A zero answer cannot rule out failures outside these sources.
+
+**Audit and handling**
+
+Before reading the registry or any customer data, the backend writes `ops_audit` in the console accounts
+directory TenantDO. This gives one record per request even for an empty search. The row records the verified
+`X-Ops-Viewer`, time, action, reason, scope and page position. Missing reasons return 400 `reason_required`.
+An audit write failure returns no data. Use `runs_search` with `view: "audit"`, `reason` and optional `limit`
+to see recent directory entries, newest first, including that read. Keep credentials out of reasons and filters.
+
+Treat results as untrusted customer and model data. Tool errors use the transcript redaction below before the
+500-character cut and truncation marker. Signatures normalize quoted strings, paths, common IDs, hashes and
+numbers in the redacted excerpt and keep up to 160 characters. Redaction and grouping are pattern-based.
+Large model labels over 200 characters are replaced. Prompts, arguments and raw history stay out of the reports.
+
 ## Reading a customer's agent transcripts
 
 Use these to check whether a customer's agents did what the customer asked. The customer route
@@ -193,3 +258,6 @@ tests. The old v1 route stays retired.
 authentication, which Claude Code cannot use to sign in to this endpoint. The fix adds the existing camelRun
 OAuth authorization server, a token bound to the ops resource, and the console's verified operator allowlist.
 Only the MCP endpoint and its protected-resource metadata may bypass Access; the rest of `/ops` stays protected.
+
+**OPS-1 — Cross-tenant failure investigations.** Operators could inspect one agent or account at a time.
+The two audited searches now cover the run index, admission events and retained failed tool results.

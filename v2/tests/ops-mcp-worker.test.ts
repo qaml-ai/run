@@ -131,8 +131,16 @@ test("ops MCP runs in workerd behind the ingress over the OPS_MCP service bindin
   });
   assert.equal(initialized.result.serverInfo?.name, "camelrun-ops");
   const listed = await rpc("tools/list");
-  assert.equal(listed.result.tools?.length, 26);
+  assert.equal(listed.result.tools?.length, 28);
   assert.ok(listed.result.tools?.some((tool) => tool.name === "suspend_account"));
+  for (const [name, path] of [["runs_search", "runs-search"], ["failed_tool_calls", "failed-tool-calls"]]) {
+    assert.ok(listed.result.tools?.some(tool => tool.name === name));
+    const search = await rpc("tools/call", { name, arguments: { reason: "Check deploy & queue" } });
+    assert.equal(search.result.isError ?? false, false);
+    assert.deepEqual(search.result.structuredContent, {
+      method: "GET", path: `/v2/admin/ops/${path}?reason=Check+deploy+%26+queue`, viewer: "workerd-operator", authorized: true,
+    });
+  }
   // Both suspension actions forward the admin key and the operator identity as an explicit POST.
   for (const [name, path] of [["suspend_account", "/v2/admin/ops/account/suspend"], ["unsuspend_account", "/v2/admin/ops/account/unsuspend"]]) {
     const action = await rpc("tools/call", { name, arguments: { tenantId: "tnt_fixture", reason: "Reviewed" } });

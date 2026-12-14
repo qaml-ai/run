@@ -193,3 +193,35 @@ export function summarize(sql: SqlStorage, q: RunsSummaryQuery): RunsSummaryResp
     groups: ranked.slice(0, q.limit).map(finish),
   };
 }
+
+export type OpsRunKey = { startedAt: number; runId: string; tenantId: string };
+type OpsRun = Pick<RunIndexItem, "runId" | "agentId" | "startedAt" | "endedAt" | "durationMs" |
+  "model" | "status" | "errorCode" | "costUsd" | "toolCallCount" | "toolErrorCount">;
+
+/** OPS-1. Read an ordered slice before applying any selective filter, even for a very rare error. */
+export function scanOpsRuns(sql: SqlStorage, tenantId: string, q: {
+  since: number; until: number; after?: OpsRunKey; agentId?: string; model?: string;
+  status?: string; errorCode?: string; failures: boolean;
+}) {
+  const { after } = q;
+  const op = after && tenantId < after.tenantId ? "<=" : "<";
+  const rows = sql.exec<Omit<OpsRun, "model"> & { deleted: number; model: string | null }>(`
+    SELECT r.run_id AS runId, r.agent_id AS agentId, a.id IS NULL AS deleted,
+      r.started_at AS startedAt, r.ended_at AS endedAt, r.duration_ms AS durationMs,
+      CASE WHEN length(r.model) <= 200 THEN r.model END AS model, r.status, r.error_code AS errorCode, r.cost_usd AS costUsd,
+      r.tool_call_count AS toolCallCount, r.tool_error_count AS toolErrorCount
+    FROM runs_index r LEFT JOIN agents_index a ON a.id = r.agent_id
+    WHERE r.started_at BETWEEN ? AND ?
+      ${after ? `AND (r.started_at, r.run_id) ${op} (?, ?)` : ""}
+    ORDER BY r.started_at DESC, r.run_id DESC LIMIT 501`,
+    q.since, q.until, ...(after ? [after.startedAt, after.runId] : [])).toArray();
+  const more = rows.length > 500;
+  if (more) rows.pop();
+  const last = rows.at(-1);
+  const boundary = more && last ? { tenantId, startedAt: last.startedAt, runId: last.runId } : undefined;
+  const runs = rows.filter(r => (!q.failures || r.toolErrorCount > 0) &&
+    (!q.agentId || r.agentId === q.agentId) && (!q.model || r.model === q.model) &&
+    (!q.status || r.status === q.status) && (!q.errorCode || r.errorCode === q.errorCode))
+    .map(({ deleted, ...r }) => ({ ...r, tenantId, agentDeleted: !!deleted, model: r.model ?? "[oversized model]" }));
+  return { runs, boundary, scanned: rows.length };
+}

@@ -1,4 +1,4 @@
-import { listRuns, summarize } from "./tenant/runs-index.ts";
+import { listRuns, scanOpsRuns, summarize } from "./tenant/runs-index.ts";
 import type { RunsListQuery, RunsSummaryQuery } from "./runs-observability.ts";
 import * as admission from "./tenant/admission-events.ts";
 import type { AdmissionInput, AdmissionOrigin, AdmissionParams } from "./admission-events.ts";
@@ -382,6 +382,12 @@ export class TenantDO extends DurableObject<Env> {
   getTaskNotifySecret(): Promise<string> { return taskControl.getTaskNotifySecret(tenant(this)); }
   revealTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.revealTaskNotifySecret(tenant(this)); }
   rotateTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.rotateTaskNotifySecret(tenant(this)); }
+  async scanOpsRuns(q: Parameters<typeof scanOpsRuns>[2]) {
+    if (runtime.neverInitialized(tenant(this))) return null;
+    const { id } = accounts.requireProfile(tenant(this));
+    const sql = this.ctx.storage.sql;
+    return { ...scanOpsRuns(sql, id, q), admission: q.failures || q.after ? null : admission.opsAdmissionCounts(sql, q) };
+  }
   async queryRuns(query: RunsListQuery) {
     accounts.requireProfile(tenant(this));
     return listRuns(this.ctx.storage.sql, query);
@@ -540,6 +546,7 @@ export class TenantDO extends DurableObject<Env> {
   saveConsoleAccount(input: Parameters<typeof accounts.saveConsoleAccount>[1]): ReturnType<typeof accounts.saveConsoleAccount> { return accounts.saveConsoleAccount(tenant(this), input); }
   linkConsoleAccountToTenant(input: Parameters<typeof accounts.linkConsoleAccountToTenant>[1]): ReturnType<typeof accounts.linkConsoleAccountToTenant> { return accounts.linkConsoleAccountToTenant(tenant(this), input); }
   registerOpsTenant(input: Parameters<typeof ops.registerOpsTenant>[1]): Promise<OpsRegisteredTenant> { return ops.registerOpsTenant(tenant(this), input); }
+  listOpsSearchTenants(start: string, limit: number) { return ops.listOpsSearchTenants(tenant(this), start, limit); }
   listOpsTenants(): Promise<OpsRegisteredTenant[]> { return ops.listOpsTenants(tenant(this)); }
   getOpsRollup(req: { lookbackDays: number; usageSinceDay: string; windows: OpsRollupWindow[] }): Promise<OpsRollupCapture | null> { return ops.getOpsRollup(tenant(this), req); }
   getOpsSnapshot(lookbackDays = 400, opts?: { currentFromMs?: number; currentUntilMs?: number; previousFromMs?: number }): ReturnType<typeof ops.getOpsSnapshot> { return ops.getOpsSnapshot(tenant(this), lookbackDays, opts); }

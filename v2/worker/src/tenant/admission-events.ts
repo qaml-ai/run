@@ -92,10 +92,10 @@ export function recordAdmissionEventSync(t: Tenant, input: AdmissionInput, conte
   } catch { /* Best effort, including storage pressure. */ }
 }
 
-function filter(q: AdmissionParams) {
+function filter(q: Pick<AdmissionParams, "since" | "until"> & Partial<AdmissionParams>) {
   const clauses = ["at BETWEEN ? AND ?", "id > (SELECT COALESCE(MAX(id),0) FROM admission_events) - ?"];
   const args: (string | number)[] = [Math.max(q.since, Date.now() - ADMISSION_EVENT_RETENTION_MS), q.until, ADMISSION_EVENT_MAX_ROWS];
-  if (q.kinds.length) {
+  if (q.kinds?.length) {
     clauses.push("kind IN (" + q.kinds.map(() => "?").join(",") + ")");
     args.push(...q.kinds);
   }
@@ -156,4 +156,17 @@ export function summarizeAdmissionEvents(t: Tenant, q: AdmissionParams): Admissi
   const groups = [...buckets].sort(([a,x],[b,y]) => y.events-x.events || a.localeCompare(b))
     .slice(0,q.limit).map(([key,b]) => ({ key, ...counts(b) }));
   return { window: { since: q.since, until: q.until }, groupBy: q.groupBy, truncated: buckets.size > q.limit, totals: counts(total), groups };
+}
+
+/** Ops searches use the exact agent id even if another agent has that id as its key. */
+export function opsAdmissionCounts(sql: SqlStorage, q: { since: number; until: number; agentId?: string; errorCode?: string }) {
+  const { where, args } = filter(q);
+  const counts = sql.exec<{ kind: string; events: number }>(`
+    SELECT kind, COUNT(*) AS events FROM admission_events WHERE ${where}
+    ${q.agentId ? "AND agent_id = ?" : ""} GROUP BY kind`, ...args, ...(q.agentId ? [q.agentId] : [])).toArray();
+  const oldest = sql.exec<{ at: number }>(
+    "SELECT at FROM admission_events WHERE id = (SELECT MAX(id) FROM admission_events) - ? + 1",
+    ADMISSION_EVENT_MAX_ROWS,
+  ).toArray()[0];
+  return { counts, incomplete: q.since < Date.now() - ADMISSION_EVENT_RETENTION_MS || (!!oldest && oldest.at >= q.since) };
 }
