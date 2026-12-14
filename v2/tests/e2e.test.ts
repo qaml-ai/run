@@ -228,6 +228,25 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
             : Array.isArray(rawLastContent)
               ? rawLastContent.map((b) => b.text ?? "").join("\n")
               : undefined;
+        if (last === "custom-code-fixture") {
+          const events = [
+            ["bash", "printf 'shell-%s' ok"],
+            ["codemode", "return 'js-' + 'ok'"],
+          ].flatMap(([name, input], output_index) => {
+            const item = { type: "custom_tool_call", name, id: "ctc_" + name, call_id: "call_" + name };
+            return [
+              { type: "response.output_item.added", output_index, item: { ...item, input: "" } },
+              ...[input.slice(0, 4), input.slice(4)].map(delta => ({ type: "response.custom_tool_call_input.delta", output_index, delta })),
+              { type: "response.output_item.done", output_index, item: { ...item, input } },
+            ];
+          });
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.end([...events, {
+            type: "response.completed",
+            response: { id: "resp_code", status: "completed", output: [], usage: { input_tokens: 10, output_tokens: 12 } },
+          }].map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+          return;
+        }
         if (last === "native-text-timeout") {
           res.writeHead(200, { "Content-Type": "text/event-stream" });
           res.flushHeaders();
@@ -569,6 +588,30 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.ok((azureRequests[1].body.input as Array<{ type?: string; call_id?: string }>).some(
       (item) => (item.type === "function_call_output" || item.type === "custom_tool_call_output") && item.call_id === "call_azure_test",
     ));
+  });
+
+  it("executes streamed Azure Responses custom calls through the regular bash and codemode tools", async () => {
+    const { apiKey } = await CamelRun.createTenant({
+      baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "custom tools", initialCreditsUsd: 20,
+    });
+    const client = new CamelRun({ baseUrl: workerUrl, apiKey });
+    try {
+      const agent = await client.agents.upsert("custom-code", { model: "azure/gpt-6.2-sol", builtins: ["bash", "codemode", "files"] });
+      const before = azureRequests.length;
+      const run = await agent.run("custom-code-fixture");
+      assert.equal(run.status, "completed", JSON.stringify(run.error));
+      assert.equal(azureRequests.length, before + 2);
+      const tools = azureRequests[before].body.tools as Array<{ name: string; type: string }>;
+      const input = azureRequests.at(-1)!.body.input as Array<{ type: string; call_id: string; output?: unknown }>;
+      for (const [name, expected] of [["bash", /shell-ok/], ["codemode", /js-ok/]] as const) {
+        assert.equal(tools.find(t => t.name === name)?.type, "custom", name);
+        const items = input.filter(i => i.call_id === "call_" + name);
+        assert.deepEqual(items.map(i => i.type), ["custom_tool_call", "custom_tool_call_output"]);
+        assert.match(JSON.stringify(items[1].output), expected);
+      }
+    } finally {
+      await client.close();
+    }
   });
 
   it("sends images from MCP, SDK, webhook and repo tools in Azure Responses tool output", async () => {

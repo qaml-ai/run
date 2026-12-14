@@ -105,6 +105,7 @@ import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts
 import { assertMockModelAllowed, isProductionRuntime } from "../lib/runtime-env.ts";
 import { readStoredPiImage } from "./image-storage.ts";
 import { createMockProvider } from "./mock-provider.ts";
+import { responsesCodeTools, restoreBashTimeout } from "./responses-code-tools.ts";
 import { answerRoom } from "./output-headroom.ts";
 import { answerAfterTools, continuationReasoning, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit, withoutContinuedLengthStops } from "./length-guard.ts";
 import { classifyStreamGuardError, guardMessage, maxTurnOutputTokens, MODEL_STREAM_STALLED_PREFIX, RunawayOutputGuard } from "./runaway-guard.ts";
@@ -1327,6 +1328,7 @@ export function wrapStreamsWithOverrides(
   ): Promise<{
     model: Model<Api>;
     context: TranscriptContext;
+    customBash?: boolean;
     options: ApiStreamOptions<Api> | SimpleStreamOptions;
     includedImageIds: string[];
   }> => {
@@ -1383,8 +1385,7 @@ export function wrapStreamsWithOverrides(
     }
 
     return {
-      model: nextModel,
-      context: prepared.context,
+      ...responsesCodeTools(nextModel, prepared.context),
       includedImageIds: prepared.includedImageIds,
       options: {
         ...(options ?? {}),
@@ -1614,6 +1615,7 @@ export function wrapStreamsWithOverrides(
               if (
                 ev.type === "toolcall_start" || ev.type === "toolcall_delta" || ev.type === "toolcall_end"
               ) {
+                if (adapted.customBash && ev.type === "toolcall_end") restoreBashTimeout(ev.toolCall);
                 if (imageStorage.onToolCallStart) {
                   const toolName =
                     ev.type === "toolcall_end"
