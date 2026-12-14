@@ -1,5 +1,7 @@
 import type { RunReport } from "../pi/run-report-outbox.ts";
-import { FetchError } from "../lib/reliable.ts";
+import type { Tenant } from "./context.ts";
+import { TENANT_OTEL_JOB } from "./shared.ts";
+import { FetchError, retry } from "../lib/reliable.ts";
 import { drainSqlOutbox, outboxBackoffMs } from "../lib/sql-outbox.ts";
 
 export const OTEL_QUEUE_SIZE = 1024;
@@ -76,5 +78,25 @@ export function isOtelEnabled(sql: SqlStorage, agentId: string): boolean {
     return sql.exec("SELECT 1 FROM otel_config WHERE scope IN ('', ?) LIMIT 1", agentId).toArray().length > 0;
   } catch {
     return false;
+  }
+}
+
+export function deleteDestination(sql: SqlStorage, scope: string) {
+  sql.exec("DELETE FROM otel_outbox WHERE scope=?", scope);
+  sql.exec("DELETE FROM otel_config WHERE scope=?", scope);
+}
+
+export function enqueueTrace(t: Tenant, agentId: string, report: RunReport, now: number) {
+  try {
+    if (!queueTrace(t.ctx.storage.sql, agentId, report, now)) return;
+    // Persist the wake with the report. Re-arm after the enclosing transaction, outside the run's RPC.
+    if ((t.alarmJobs.dueAt(TENANT_OTEL_JOB) ?? Infinity) > now) {
+      t.alarmJobs.pushSync({ id: TENANT_OTEL_JOB, fn: TENANT_OTEL_JOB, time: now, retry: "retry" });
+    }
+    t.ctx.waitUntil(retry(() => t.alarmJobs.rearm(), {
+      attempts: 3, baseMs: 25, retryOn: () => true, label: "OTLP alarm rearm",
+    }).catch(() => console.warn("OTLP rearm failed")));
+  } catch {
+    console.warn("OTLP enqueue failed");
   }
 }
