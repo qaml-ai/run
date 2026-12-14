@@ -57,6 +57,7 @@ An agent that names no `model` uses the account's default (`azure/gpt-6-luna` un
 | `client.decisions.decide` | a choice with confidence and scores (`POST /v2/decisions`) |
 | `client.models.list` | the models the account can use (`{ includeUnavailable: true }` for all) |
 | `client.tokens` | API keys: `create`, `list`, `delete` |
+| `client.otel` | `get()`, `set({ endpoint, headers? })`, `delete()`, `test()` manage account OTLP trace export with an admin key. Pass an agent ID as the last argument for an override. Reads include delivery status and mask header values. |
 | `client.webhooks` | `create`, `list`, `update` (`url`, `events`, `enabled: false` to pause), `delete`, `test` (one signed `webhook.test` event), and `verify` (also exported as `verifyWebhook`) |
 | also | `definitions`, `skills`, `repos`, `providers`, `billing`, `channels`, `media`, `images`, `me()` |
 

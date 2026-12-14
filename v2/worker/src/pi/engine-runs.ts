@@ -19,7 +19,7 @@ import { cmaSessionIdOfKey, cmaThreadIdOfHandle } from "../compat/anthropic/webh
 import { type ActiveRunRow, type ActiveRunTracker, type PiPendingInputMetadata, SLOT_LEASE_TTL_MS } from "./engine-shared.ts";
 import { ensureMcpExtensionReady, provisionRepoEarly } from "./engine-extensions.ts";
 import { buildUserInputWithFiles, pinLegacyModel, refreshModels, syncConversationConfig } from "./engine-models.ts";
-import { accrueTrackerAgentTime, getOrRehydrateActiveTracker, latestRootEntryId, persistTrackerProgress, reattachActiveTracker, rehydrateTracker, runHasParkedWaits, startWatchForTracker } from "./engine-run-tracker.ts";
+import { accrueTrackerAgentTime, getOrRehydrateActiveTracker, latestRootEntryId, persistTrackerProgress, reattachActiveTracker, rehydrateTracker, runHasParkedWaits, serializeStreamProgress, startWatchForTracker } from "./engine-run-tracker.ts";
 
 function isPiPendingInputMetadata(value: unknown): value is PiPendingInputMetadata {
   return Boolean(
@@ -267,7 +267,7 @@ export async function executeRun(t: Engine, params: {
     // Platform funding always needs fresh balances. Reuse that read for account defaults.
     const prefetched = hints?.prefetchedBilling;
     const platform = !isMockModel(cfg.model) && !isByok;
-    const billing = platform || prefetched?.runLimits === undefined ? await tenantStub.getProfile() : prefetched;
+    const billing = platform || prefetched?.runLimits === undefined ? await tenantStub.getProfile(cfg.id) : prefetched;
     const runLimits = resolveRunLimits({ run: params.runLimitsOverride, agent: cfg.runLimits, tenant: billing?.runLimits });
     spendLimitUsd ??= runLimits.maxCostUsd;
 
@@ -345,6 +345,7 @@ export async function executeRun(t: Engine, params: {
     const baselineEntryId = latestRootEntryId(t);
     const tracker: ActiveRunTracker = {
       runId,
+      otel: billing?.otel,
       billingModel: cfg.model,
       billingKeyScope: effectiveScope,
       startedAt: runRow?.started_at ?? Date.now(),
@@ -393,7 +394,8 @@ export async function executeRun(t: Engine, params: {
     const started = t.host.ctx.storage.transactionSync(() => {
       const updated = t.host.ctx.storage.sql.exec(
         `UPDATE runs SET status = 'running', baseline_entry_id = ?1, usage_json = ?2, agent_seg_started_at = ?4,
-               billing_model = ?5, spend_limit_usd = ?6, billing_key_scope = ?7, run_limits_json = ?8
+               billing_model = ?5, spend_limit_usd = ?6, billing_key_scope = ?7, run_limits_json = ?8,
+               pi_progress_json = coalesce(?9, pi_progress_json)
            WHERE id = ?3 AND status = 'queued'`,
         baselineEntryId,
         JSON.stringify(tracker.usage),
@@ -403,6 +405,8 @@ export async function executeRun(t: Engine, params: {
         tracker.spendLimitUsd,
         tracker.billingKeyScope,
         JSON.stringify(tracker.runLimits),
+        // Preserve call capture if the isolate disappears before the first response.
+        tracker.otel ? serializeStreamProgress(tracker) : null,
       );
       if (updated.rowsWritten === 0) return false;
       slotAcquired = false; // Ownership transferred to tracker

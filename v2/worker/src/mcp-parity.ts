@@ -178,6 +178,12 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "GET /v2/workflows/:handle": ["task_status","task_result"],
   "POST /v2/workflows/:handle/cancel": "task_cancel",
 
+  // ---- OpenTelemetry trace export ----
+  "GET /v2/otel": "get_otel_export",
+  "PUT /v2/otel": "set_otel_export",
+  "DELETE /v2/otel": "delete_otel_export",
+  "POST /v2/otel/test": "test_otel_export",
+
   // ---- CamelFS Repos, Tokens & Webhooks (26) ----
   "POST /v2/repos": "repos_write/create",
   "GET /v2/repos": "list_repos",

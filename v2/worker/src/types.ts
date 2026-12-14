@@ -1041,7 +1041,7 @@ export interface StartRunHints {
    */
   prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
   prefetchedBalanceUsd?: number;
-  prefetchedBilling?: import("./starter-credit.ts").PlatformBilling & { runLimits?: RunLimitsConfig | null };
+  prefetchedBilling?: import("./starter-credit.ts").PlatformBilling & { runLimits?: RunLimitsConfig | null; otel?: boolean };
   /** `runId` was admitted by `TenantDO.authorizeAndPrepareRun` (abuse controls); the agent does not admit it again. */
   runAdmitted?: boolean;
   /** Busy agent count reported by `TenantDO.acquireSlot` at run admission (used by `"auto"` VM prewarm burst gating). */

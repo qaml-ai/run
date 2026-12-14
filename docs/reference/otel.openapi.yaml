@@ -1,0 +1,95 @@
+openapi: 3.1.0
+info:
+  title: camelRun OpenTelemetry export
+  version: '2'
+servers:
+  - url: https://run.camelai.com
+security:
+  - adminKey: []
+paths:
+  /v2/otel:
+    parameters:
+      - $ref: '#/components/parameters/agentId'
+    get:
+      operationId: getOtelExport
+      summary: Read masked configuration and delivery status for this scope
+      responses:
+        '200': { $ref: '#/components/responses/view' }
+    put:
+      operationId: setOtelExport
+      summary: Replace the destination and all headers
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [endpoint]
+              properties:
+                endpoint:
+                  type: string
+                  format: uri
+                  maxLength: 2048
+                  description: Public HTTPS base URL or full traces URL
+                headers:
+                  type: object
+                  writeOnly: true
+                  additionalProperties: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/view' }
+    delete:
+      operationId: deleteOtelExport
+      summary: Remove the selected destination and cancel its queue
+      responses:
+        '200': { $ref: '#/components/responses/view' }
+  /v2/otel/test:
+    parameters:
+      - $ref: '#/components/parameters/agentId'
+    post:
+      operationId: testOtelExport
+      summary: Send a single test span and inspect test.ok for the outcome
+      responses:
+        '200': { $ref: '#/components/responses/view' }
+components:
+  securitySchemes:
+    adminKey:
+      type: http
+      scheme: bearer
+      description: Account API key with admin scope
+  parameters:
+    agentId:
+      name: agentId
+      in: query
+      description: Agent ID for an override. Omit for the account default.
+      schema: { type: string, minLength: 1 }
+  responses:
+    view:
+      description: Selected configuration with masked headers and delivery status
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [agentId, configured, endpoint, headers, status]
+            properties:
+              agentId: { type: [string, 'null'] }
+              configured: { type: boolean }
+              endpoint: { type: [string, 'null'] }
+              headers:
+                type: object
+                additionalProperties: { type: string, const: '***' }
+              status:
+                type: object
+                required: [pending, failed, dropped, lastError, lastSuccessAt]
+                properties:
+                  pending: { type: integer }
+                  failed: { type: integer }
+                  dropped: { type: integer }
+                  lastError: { type: [string, 'null'] }
+                  lastSuccessAt: { type: [integer, 'null'], description: Unix milliseconds }
+              test:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean }
+                  error: { type: string }

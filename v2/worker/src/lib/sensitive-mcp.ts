@@ -18,6 +18,7 @@ export const SENSITIVE_MCP_TOOLS: ReadonlySet<string> = /* @__PURE__ */ new Set(
   "admin_team_write",
   "admin_billing_write",
   "admin_import",
+  "set_otel_export",
 ]);
 
 /**

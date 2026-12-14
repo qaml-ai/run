@@ -625,6 +625,8 @@ export const TENANT_PENDING_COSTS_JOB = "tenant:pending-costs";
 
 export const TENANT_COMPAT_TIMERS_JOB = "tenant:compat-timers";
 
+export const TENANT_OTEL_JOB = "tenant:otel";
+
 export const TENANT_WEBHOOK_OUTBOX_JOB = "tenant:webhook-outbox";
 /** Freebuff signup conversions in `__console_accounts__` (freebuff-conversions.ts, loaded only when there is one). */
 export const FREEBUFF_CONVERSION_JOB = "directory:freebuff-conversions";
@@ -641,6 +643,7 @@ export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TE
 
 export type TenantAlarmJobId =
   | (typeof TENANT_ALARM_JOBS)[number]
+  | typeof TENANT_OTEL_JOB
   | typeof AUTO_TOP_UP_JOB
   | typeof TENANT_REPO_TOKENS_SWEEP_JOB
   | typeof TENANT_REPO_DELETIONS_JOB
