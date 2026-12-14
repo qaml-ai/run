@@ -56,6 +56,7 @@ test("pi-durable read: large file truncation, offset/limit, at-commit reads, ima
     "refs/heads/main": {
       "contact.jpg": { base64: contact.toString("base64"), binary: true },
       "big.log": { content: largeText },
+      "empty.txt": { content: "" },
       "src/app.ts": { content: "export const version = 2;\nconsole.log('v2');\n" },
       "assets/pixel.png": { base64: TINY_PNG_BASE64, binary: true },
     },
@@ -129,7 +130,15 @@ test("pi-durable read: large file truncation, offset/limit, at-commit reads, ima
   });
   const sqlSkill = (await skillStore.getSkill(tenantId, "camel-bots/sql-storage"))!;
 
-  const coding = createCamelRunCodingExtension();
+  const envAt = (at?: string) => createCamelFsExecutionEnv({
+    env: fakeEnv,
+    tenantId,
+    agentId: "agt_pi_unit",
+    ensureRepo,
+    getResolvedSkills: async () => [sqlSkill],
+    at,
+  });
+  const coding = createCamelRunCodingExtension({ envAt });
   const base = coding.tools!.find(tool => tool.name === "read")!;
   const wrapper = coding.wraps!.find(w => w.kind === "tool" && w.tool === "read");
   assert.ok(wrapper?.kind === "tool");
@@ -138,17 +147,10 @@ test("pi-durable read: large file truncation, offset/limit, at-commit reads, ima
   const runRead = async (args: {
     path: string; offset?: number; limit?: number; start_line?: number; end_line?: number; at?: string;
   }) => {
-    const execEnv = createCamelFsExecutionEnv({
-      env: fakeEnv,
-      tenantId,
-      agentId: "agt_pi_unit",
-      ensureRepo,
-      getResolvedSkills: async () => [sqlSkill],
-    });
     const out = await readTool.execute(
       args as never,
       {
-        env: execEnv,
+        env: envAt(),
         callId: "test_read",
         agent: async () => ({ model: undefined }),
         models: { getModel: () => undefined },
@@ -156,16 +158,20 @@ test("pi-durable read: large file truncation, offset/limit, at-commit reads, ima
       BACKGROUND_CONTEXT,
     );
     const result = out as {
+      structuredOutput?: unknown;
       output: Array<{ type: string; text?: string; mimeType?: string; data?: string }>;
       diagnostics?: Array<{ message: string }>;
     };
     if (result.output.some((b) => b.type === "image")) {
+      assert.deepEqual(result.structuredOutput, result.output.find(b => b.type === "image"));
       return { content: result.output };
     }
     const text = result.output
       .filter((b) => b.type === "text" && typeof b.text === "string")
       .map((b) => b.text)
       .join("\n");
+    const ranged = args.start_line !== undefined || args.end_line !== undefined;
+    assert.equal(result.structuredOutput, ranged ? JSON.parse(text).content : text);
     const diagText = (result.diagnostics ?? []).map((d) => d.message).join("\n");
     return diagText ? `${text}\n${diagText}` : text;
   };
@@ -219,6 +225,17 @@ test("pi-durable read: large file truncation, offset/limit, at-commit reads, ima
   const line = await runRead({ path: "src/app.ts", start_line: 1, end_line: 1 });
   assert.ok(typeof line === "string");
   assert.equal(JSON.parse(line).content, "1: export const version = 2;");
+  for (const args of [{ path: "empty.txt", end_line: 1 }, { path: "src/app.ts", start_line: 3 }]) {
+    const empty = await runRead(args);
+    assert.ok(typeof empty === "string");
+    assert.equal(JSON.parse(empty).content, "");
+  }
+  const old = { path: "src/app.ts", at: "commit-v1" };
+  assert.equal(await runRead(old), "export const version = 1;\nconsole.log('v1');\n");
+  const historical = await runRead({ ...old, start_line: 2 });
+  assert.ok(typeof historical === "string");
+  assert.equal(JSON.parse(historical).content, "2: console.log('v1');");
+  await assert.rejects(runRead({ ...old, start_line: 2, end_line: 1 }), /end_line \(1\) must be >= start_line \(2\)/);
 
   // (d) Virtual /.skills/<slug>/SKILL.md & nested reference file reads without touching CamelFS or ensureRepo!
   const repoCallsBeforeSkills = ensureRepoCalls;
