@@ -187,6 +187,16 @@ export class PiAgentEngine {
       },
     });
   }
+  /** Build declarations in a disposable registry. Never open the harness or run discovery, hooks or tools. */
+  async replayBuiltins(cfg: AgentConfig) {
+    const catalog = engine(new PiAgentEngine(this.host));
+    await extensions.ensureExtensionsInstalled(catalog, { ...cfg, tools: [], mcpServers: [], webProviders: { enabled: false } });
+    return catalog.registry.snapshot().tools().map(({ extension, tool }) => ({
+      extension: { name: extension.name },
+      tool: { name: tool.name, description: tool.description, parameters: tool.parameters, callers: tool.callers },
+    }));
+  }
+
   ensureStarted(): Promise<void> { return models.ensureStarted(engine(this)); }
 
   private historyTablesReady = false;

@@ -35,6 +35,7 @@ import {
 import { apiError } from "./lib/error-codes.ts";
 import { lazy } from "./lib/lazy.ts";
 import { MAX_RUN_REPLY_BYTES } from "./run-poll.ts";
+import type { ReplayPoint } from "./pi/replay-history.ts";
 import type { AuthContext, Env } from "./types.ts";
 
 export const MAX_EVAL_REPLY_BYTES = MAX_RUN_REPLY_BYTES;
@@ -53,6 +54,7 @@ export const EVALS_MCP_DOC = `# Evals and Offline A/B Tests
 - eval_set_upsert({ slug, name?, description?, defaults?, cases }): creates or updates a versioned eval set (same content keeps version). Code-grader env values are redacted as "***" on read; sending "***" back keeps the saved value (same case, grader id, command and cwd).
 - eval_set_get({ slug?, version?, limit?, cursor? }): reads a set (paged) or lists all sets when slug is omitted.
 - eval_run_start({ evalSet, version?, variants, trials?, budget: { maxSpendUsd }, maxConcurrency?, trialSpendLimitUsd?, trialTimeoutSeconds?, label? }): starts 1-5 variants (inline config or existing agent + overrides; agent variants require agent:admin).
+- get_run({ agent, runId, include: "replayPoints" }) lists decision boundaries. replay_run({ agent, runId, turn, overrides?, trials?, budget: { maxSpendUsd } }) uses the recorded prompt and tools with the current model by default. Compare replay.original with results in eval_run_get.
 - eval_run_get({ id, results?, resultsLimit?, resultsCursor? }): returns status, spend, summary, comparison and paged trial results. Pass results: false while polling.
 - eval_runs_list({ evalSet?, limit?, cursor? }), eval_run_cancel({ id }), eval_compare({ runs, variants?, limit?, cursor? }).
 - Replies are capped at 40 KB (cursor, summary and comparison first; excerpts/explanations clipped and results paged). Full records are on GET /v2/evals/*.`;
@@ -88,6 +90,17 @@ function fitPrefix<T>(items: readonly T[], minKeep: number, fits: (k: number) =>
     else hi = mid - 1;
   }
   return lo;
+}
+
+/** Page decision boundaries independently of the event cursor and provider response offsets. */
+export function boundReplayPointsReply(runId: string, points: readonly ReplayPoint[], offset = 0) {
+  const remaining = points.slice(offset).map(p => ({ ...p, after: clipText(p.after, MCP_EXCERPT_CHARS).text }));
+  const page = (n: number) => ({
+    runId,
+    nextReplayOffset: n < remaining.length ? offset + n : null,
+    replayPoints: remaining.slice(0, n),
+  });
+  return page(fitPrefix(remaining, 1, (n) => prettyBytes(page(n)) <= MAX_RUN_REPLY_BYTES));
 }
 
 function compactError(
@@ -160,6 +173,7 @@ export function boundEvalRunReply(
 
   const rawResults = includeResults ? (run.results ?? []) : [];
   const compactedResults = includeResults ? rawResults.map((r) => compactCaseResult(r, run.id, notes)) : [];
+  const replay = run.replay;
 
   const assemble = (
     keptResults: CaseResult[],
@@ -168,6 +182,10 @@ export function boundEvalRunReply(
     extraNotes: Record<string, string>,
   ): Record<string, unknown> => {
     const mergedNotes = { ...notes, ...extraNotes };
+    const results = notes.replay ? keptResults.map(r => {
+      const divergence = r.replay?.divergence;
+      return { ...r, replay: divergence ? { divergence: { turn: divergence.turn } } : undefined };
+    }) : keptResults;
     return {
       id: run.id,
       evalSet: run.evalSet,
@@ -183,13 +201,14 @@ export function boundEvalRunReply(
       maxConcurrency: run.maxConcurrency,
       budget: run.budget,
       spend: run.spend,
+      ...(replay && { replay: notes.replay ? { ...replay, original: { text: replay.original.text } } : replay }),
       variants: run.variants,
       createdAt: run.createdAt,
       endedAt: run.endedAt,
       error: runErr.value ?? null,
       summary: run.summary,
       comparison,
-      ...(includeResults ? { results: keptResults } : {}),
+      ...(includeResults ? { results } : {}),
     };
   };
 
@@ -267,6 +286,11 @@ export function boundEvalRunReply(
       }
     }
 
+    // A single replay can have a long trace on both sides. Keep the cut and divergence location.
+    if (replay && prettyBytes(assemble(keptResults, nextCursor, comparisonVal, extraNotes)) > maxBytes) {
+      notes.replay = `call lists omitted (40 KB cap); GET /v2/evals/runs/${run.id} has full lists`;
+    }
+
     if (prettyBytes(assemble(keptResults, nextCursor, comparisonVal, extraNotes)) > maxBytes && keptResults.length === 1) {
       const only = keptResults[0]!;
       keptResults = [{
@@ -291,7 +315,8 @@ export function boundEvalRunsListReply(
 ): Record<string, unknown> {
   const notes: Record<string, string> = {};
   const compactRuns = page.runs.map((r) => {
-    const { results: _res, resultsNextCursor: _nc, ...rest } = r;
+    const { results: _res, resultsNextCursor: _nc, replay, ...rest } = r;
+    const { original: _original, ...source } = replay ?? {};
     const err = compactError(r.error);
     if (err.clipped) notes.error = `clipped to ${MCP_ERROR_CHARS} characters; GET /v2/evals/runs/<id> has full errors`;
     const comparison = r.comparison
@@ -302,7 +327,7 @@ export function boundEvalRunsListReply(
           ungradedCaseCount: r.comparison.ungradedCases.length,
         }
       : null;
-    return { ...rest, error: err.value ?? null, comparison };
+    return { ...rest, ...(replay && { replay: source }), error: err.value ?? null, comparison };
   });
 
   const assemble = (runs: typeof compactRuns, nextCursor: string | null, extra?: string): Record<string, unknown> => {

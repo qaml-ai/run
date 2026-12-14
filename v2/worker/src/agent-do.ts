@@ -2,6 +2,8 @@ import { DurableObject } from "cloudflare:workers";
 import { AlarmJobs } from "./lib/alarm-jobs.ts";
 import { singleFlight } from "./lib/reliable.ts";
 import { PiAgentEngine } from "./pi/agent-engine.ts";
+import { replayPoints } from "./pi/replay-history.ts";
+import { prepareRecordedCase } from "./evals/replay.ts";
 import type { AgentConfig, AgentEventRecord, Env, QueueMessagePayload, RunRecord, ScheduleRecord, StartRunHints, StartRunInput } from "./types.ts";
 import type { WorkflowRecord } from "./workflows.ts";
 import type { AgentDeletionRecord } from "./agent-deletion-record.ts";
@@ -190,6 +192,13 @@ export class AgentDO extends DurableObject<Env> {
     const { encodeRunTrace } = await import("./otel-encoder.ts");
     return encodeRunTrace(this.ctx.storage.sql, tenantId, cfg.id, runId);
   }
+  replayPoints(runId: string) {
+    this.ensureSql();
+    return replayPoints(this.ctx.storage.sql, runId);
+  }
+  recordedCase(tenantId: string, runId: string, cut: { turn?: number; atSeq?: number }, overrides: Parameters<typeof prepareRecordedCase>[4]) {
+    return prepareRecordedCase(agent(this), tenantId, runId, cut, overrides);
+  }
   getRun(runId: string, byIdempotencyKey = false, responseOffset?: number): Promise<RunRecord> { return runs.getRun(agent(this), runId, byIdempotencyKey, responseOffset); }
   getRunState(opts?: { since?: string }): Promise<runs.RunStateRead> { return runs.getRunState(agent(this), opts); }
   getRunRepoCommits(runIds: string[]): Promise<Record<string, string>> { return runs.getRunRepoCommits(agent(this), runIds); }
@@ -259,7 +268,7 @@ export class AgentDO extends DurableObject<Env> {
   evalStartRun(runId: string, swarmIds: Record<string, string>): ReturnType<typeof evalStore.startEvalRun> { return evalStore.startEvalRun(agent(this), runId, swarmIds); }
   evalFailRun(runId: string, error: { code: string; message: string }, swarmIds: string[]): ReturnType<typeof evalStore.failEvalRun> { return evalStore.failEvalRun(agent(this), runId, error, swarmIds); }
   evalCancelRun(runId: string): ReturnType<typeof evalStore.cancelEvalRun> { return evalStore.cancelEvalRun(agent(this), runId); }
-  evalGetRun(runId: string, opts: Parameters<typeof evalStore.getEvalRun>[2]): ReturnType<typeof evalStore.getEvalRun> { return evalStore.getEvalRun(agent(this), runId, opts); }
+  evalGetRun(runId: string, opts: Parameters<typeof evalStore.readEvalRun>[2]) { return evalStore.readEvalRun(agent(this), runId, opts); }
   evalListRuns(opts: Parameters<typeof evalStore.listEvalRuns>[1]): ReturnType<typeof evalStore.listEvalRuns> { return evalStore.listEvalRuns(agent(this), opts); }
   evalRunVariantResults(runId: string, variant: string): ReturnType<typeof evalStore.getEvalRunVariantResults> { return evalStore.getEvalRunVariantResults(agent(this), runId, variant); }
   triggerDream(): ReturnType<typeof maintenance.triggerDream> { return maintenance.triggerDream(agent(this)); }

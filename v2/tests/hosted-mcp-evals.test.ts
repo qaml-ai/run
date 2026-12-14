@@ -46,6 +46,7 @@ const {
   boundEvalRunsListReply,
   boundEvalSetReply,
   boundEvalSetsListReply,
+  boundReplayPointsReply,
   MAX_EVAL_REPLY_BYTES,
   MCP_ERROR_CHARS,
   MCP_EXCERPT_CHARS,
@@ -133,6 +134,35 @@ function makeRun(overrides: Partial<EvalRunView> = {}): EvalRunView {
 }
 
 describe("Hosted MCP eval reply bounds (hosted-mcp-evals.ts)", () => {
+  it("pages replay points without dropping a turn or splitting JSON", () => {
+    const points = Array.from({ length: 800 }, (_, i) => ({ turn: i + 1, atSeq: 2 * i + 1, after: "read" }));
+    const seen: unknown[] = [];
+    while (seen.length < points.length) {
+      const page = boundReplayPointsReply("run_1", points, seen.length);
+      assert.ok(utf8Bytes(page) <= MAX_EVAL_REPLY_BYTES);
+      assert.ok(page.replayPoints.length > 0);
+      seen.push(...page.replayPoints);
+      assert.equal(page.nextReplayOffset, seen.length < points.length ? seen.length : null);
+    }
+    assert.deepEqual(seen, points);
+  });
+
+  it("keeps the divergence turn when a replay's call lists exceed the reply budget", () => {
+    const calls = Array<string>(5_000).fill("lookup");
+    const run = makeRun({
+      replay: { agentId: "agt_1", runId: "run_1", turn: 2, atSeq: 4, original: { calls, text: "Done" } },
+      results: [{
+        ...makeResult(1), status: "diverged", score: null, graders: [],
+        replay: { calls, divergence: { turn: 3, expected: calls, actual: ["new_tool"] } },
+      }],
+    });
+    const out = boundEvalRunReply(run);
+    assert.ok(utf8Bytes(out) <= MAX_EVAL_REPLY_BYTES);
+    assert.ok((out.truncated as Record<string, string>).replay);
+    assert.equal((out.results as CaseResult[])[0]!.replay?.divergence?.turn, 3);
+    assert.ok(utf8Bytes(boundEvalRunsListReply({ runs: [run], nextCursor: null })) <= MAX_EVAL_REPLY_BYTES);
+  });
+
   it("keeps small eval runs untouched without truncated metadata and orders head fields before results", () => {
     const small = makeRun();
     const out = boundEvalRunReply(small, { includeResults: true });
@@ -470,6 +500,8 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
       assert.ok(tool, `Missing tool ${name}`);
       assert.equal(tool.inputSchema.type, "object", `${name} inputSchema.type`);
     }
+    assert.deepEqual(byName.get("replay_run")!.inputSchema.required, ["agent", "runId", "budget"]);
+    assert.ok(byName.get("get_run")!.inputSchema.properties.include.enum.includes("replayPoints"));
     assert.deepEqual(byName.get("eval_set_upsert")!.inputSchema.required, ["slug", "cases"]);
     assert.deepEqual(byName.get("eval_run_start")!.inputSchema.required, ["evalSet", "variants", "budget"]);
     assert.deepEqual(byName.get("eval_run_get")!.inputSchema.required, ["id"]);
@@ -488,6 +520,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
 
     const docs = await call("read_docs", { topic: "evals" });
     assert.ok(!docs.isError, docs.text);
+    assert.match(docs.text, /replay_run/);
     assert.match(docs.text, /eval_set_upsert/);
     assert.match(docs.text, /eval_compare/);
     assert.match(docs.text, /eval_suggestions/);
@@ -699,6 +732,35 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
     assert.equal(agent.json.model, "mock/echo");
   });
 
+  it("discovers a run's cut, replays it with a model override and reads both outputs", async () => {
+    const agent = "replay-bot";
+    const created = await call("upsert_agent", { key: agent, model: "mock/echo", builtins: [] });
+    assert.ok(!created.isError, created.text);
+    const original = await call("send_message", { agent, message: "support ticket" });
+    assert.ok(!original.isError, original.text);
+    const runId = original.json.runId;
+    const points = await call("get_run", { agent, runId, include: "replayPoints" });
+    assert.ok(!points.isError, points.text);
+    assert.equal(points.json.replayPoints.length, 1);
+    const detail = await api("GET", `/v2/agents/${agent}/runs/${runId}?include=replayPoints`);
+    assert.deepEqual(points.json.replayPoints, detail.json.replayPoints);
+    const { turn, atSeq } = points.json.replayPoints[0];
+    assert.equal(turn, 1);
+    const input = { agent, runId, atSeq, budget: { maxSpendUsd: 1 }, overrides: { model: "mock/default" } };
+    assert.ok((await call("replay_run", input, otherKey)).isError);
+    assert.ok((await call("replay_run", { ...input, turn })).isError);
+    const started = await call("replay_run", input);
+    assert.ok(!started.isError, started.text);
+    const { id } = started.json;
+    await waitForRun(id);
+    const result = await call("eval_run_get", { id });
+    assert.ok(!result.isError, result.text);
+    assert.equal(result.json.replay.atSeq, atSeq);
+    assert.equal(result.json.replay.original.text, "support ticket");
+    assert.equal(result.json.results[0].outputExcerpt, "[mock/default] support ticket");
+    assert.deepEqual(result.json.results[0].replay.calls, []);
+  });
+
   it("cancels an in-flight run via eval_run_cancel", async () => {
     const up = await call("eval_set_upsert", {
       slug: "slow",
@@ -775,6 +837,7 @@ describe("Evals over Hosted MCP (/v2/mcp)", () => {
       ["eval_suggestions", { action: "generate", agent: "triage-bot" }],
       ["eval_set_upsert", { slug: "denied", cases: [{ id: "a", input: { prompt: "x" }, graders: [{ type: "contains", value: "x" }] }] }],
       ["eval_run_start", { evalSet: "triage", budget: { maxSpendUsd: 1 }, variants: [{ name: "a", config: { model: "mock/echo" } }] }],
+      ["replay_run", { agent: "triage-bot", runId: "run_any", turn: 1, budget: { maxSpendUsd: 1 } }],
       ["eval_run_cancel", { id: abRunId }],
     ] as const) {
       const denied = await call(name, args as Record<string, unknown>, readOnlyKey);

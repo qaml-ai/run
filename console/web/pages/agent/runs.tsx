@@ -19,6 +19,7 @@ import { inputText } from "@/lib/inputs";
 import { runStatus } from "@/lib/status";
 import { cn } from "@/lib/utils";
 import { errorLabel } from "./errors";
+import { Replay } from "./replay";
 import { firstLine, newestFirst, runDuration, transcriptsByRun, type RunToolCall, type RunTranscript } from "./run-history";
 
 type RunList = { cursor: number; activeRunId: string | null; runs: RunRecord[] };
@@ -244,6 +245,7 @@ function RunDetail({ agent, run, transcript }: { agent: AgentDetail; run: RunRec
         </SheetDescription>
       </SheetHeader>
       <SheetBody className="gap-7">
+        {!live && <Replay key={run.id} agent={agent} runId={run.id} />}
         {run.status === "failed" && (
           <Alert variant="destructive">
             <AlertTriangle />

@@ -1668,7 +1668,8 @@ app.get("/v2/agents/:idOrKey/runs/:runId", agentRoute("read", async (c, { stub }
   if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) {
     throw new ApiError(400, "invalid_request", "responseOffset must be a non-negative integer");
   }
-  return c.json(publicRunRecord(await stub.getRun(param(c, "runId"), c.req.query("by") === "idempotency-key", offset)));
+  const run = publicRunRecord(await stub.getRun(param(c, "runId"), c.req.query("by") === "idempotency-key", offset));
+  return c.json(c.req.query("include") === "replayPoints" ? { ...run, replayPoints: await stub.replayPoints(run.id) } : run);
 }));
 
 // A settled run's changes in the agent's git working copy: a diff or a format-patch mbox, paged (lib/run-artifacts.ts).

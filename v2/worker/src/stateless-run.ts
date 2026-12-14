@@ -137,6 +137,16 @@ function validateStatelessInput(body: StatelessRunInput) {
   return { language, parsedImages, runLimitsOverride };
 }
 
+/** Internal only. Recorded calls replace the entire webhook dispatch path. */
+export interface RecordedContinuation {
+  prefix: PiAiMessage[];
+  keyScope?: string | null;
+  thinkingLevel?: import("./types.ts").AgentConfig["thinkingLevel"];
+  dispatch(calls: import("@earendil-works/pi-ai").ToolCall[]): PiAiMessage[] | null;
+  rounds: number;
+  metered(usage: ReturnType<typeof emptyUsage>, estimates: Record<string, number>): void;
+}
+
 export async function executeStatelessRun(
   env: Env,
   tenantId: string,
@@ -148,6 +158,7 @@ export async function executeStatelessRun(
   validated = validateStatelessInput(body),
   prefetchedRunLimits?: RunLimitsConfig | null,
   origin?: import("./admission-events.ts").AdmissionOrigin,
+  recorded?: RecordedContinuation,
 ) {
   const { language, parsedImages, runLimitsOverride } = validated;
   const effectiveInstructions = composeInstructionsWithLanguage(body.instructions, language) ?? undefined;
@@ -165,7 +176,7 @@ export async function executeStatelessRun(
   const model = concreteModelId(useDefault ? defaultModel ?? profile?.effectiveDefaultModel ?? profile?.defaultModel : body.model, env);
   const parsedMaxSteps =
     body.maxSteps !== undefined && body.maxSteps !== null ? Number(body.maxSteps) : Number.NaN;
-  const maxSteps = Number.isFinite(parsedMaxSteps)
+  const maxSteps = recorded ? recorded.rounds + 1 : Number.isFinite(parsedMaxSteps)
     ? Math.min(MAX_STATELESS_RUN_MAX_STEPS, Math.max(1, Math.trunc(parsedMaxSteps)))
     : DEFAULT_STATELESS_RUN_MAX_STEPS;
   if (spendLimitUsd === 0) {
@@ -183,7 +194,11 @@ export async function executeStatelessRun(
   let admittedBalanceUsd: number | null = null;
   let prefetchedCredentials: Record<string, ProviderCredentials | null> | undefined;
   if (ref.provider !== "mock") {
-    const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, null);
+    const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, recorded?.keyScope ?? null);
+    const credentials = resolved.prefetchedProvider?.credentials;
+    if (recorded && (credentials?.baseUrl || credentials?.modelAliases?.[ref.modelId])) {
+      throw apiError("invalid_request", "Replay does not support custom model endpoints or deployments");
+    }
     isByok = resolved.isByok;
     prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
     if (isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, (await readProfile())?.balanceUsd);
@@ -201,7 +216,7 @@ export async function executeStatelessRun(
     description: t.description || `Tool ${t.name}`,
     parameters: t.parameters ?? { type: "object", properties: {} },
   }));
-  const toolByName = new Map(customTools.map((t) => [t.name, t]));
+  const toolByName = new Map((recorded ? [] : customTools).map((t) => [t.name, t]));
 
   const initialUserContent: string | (TextContent | ImageContent)[] = parsedImages
     ? [
@@ -214,7 +229,7 @@ export async function executeStatelessRun(
       ]
     : body.input;
 
-  const messages: PiAiMessage[] = [
+  const messages: PiAiMessage[] = recorded ? [...recorded.prefix] : [
     {
       role: "user",
       content: initialUserContent,
@@ -305,7 +320,7 @@ export async function executeStatelessRun(
     for (let step = 0; step < maxSteps; step++) {
       // A tool may have taken long enough for a pending generation to settle.
       if (step && pendingCount && await overLimit(true)) break;
-      const loop = detectToolCallLoop(messages, limits.maxIdenticalToolCalls);
+      const loop = detectToolCallLoop(recorded ? messages.slice(recorded.prefix.length) : messages, limits.maxIdenticalToolCalls);
       if (loop) {
         error = { code: TOOL_LOOP_ERROR_CODE, message: loop.message };
         break;
@@ -318,6 +333,7 @@ export async function executeStatelessRun(
         tenantId,
         model,
         instructions: effectiveInstructions,
+        recorded: !!recorded, keyScope: recorded?.keyScope, thinkingLevel: recorded?.thinkingLevel,
         messages,
         getRunStreamLimits, onDiscard,
         tools: toolSchemas,
@@ -344,6 +360,18 @@ export async function executeStatelessRun(
         messages.push(assistantMessage);
       }
 
+      // Record divergence even when this response also exhausts the budget.
+      if (recorded && assistantMessage?.role === "assistant") {
+        const calls = assistantMessage.content.filter(b => b.type === "toolCall");
+        if (calls.length) {
+          const results = recorded.dispatch(calls);
+          if (!results) {
+            await overLimit(false);
+            break;
+          }
+          messages.push(...results);
+        }
+      }
       if (await overLimit(stepCalls.length > 0)) break;
 
       if (stepCalls.length === 0) {
@@ -412,6 +440,7 @@ export async function executeStatelessRun(
         break;
       }
 
+      if (recorded) continue;
       for (const tc of stepCalls) {
         try {
           const spec = toolByName.get(tc.name);
@@ -464,6 +493,8 @@ export async function executeStatelessRun(
     }
     succeeded = true;
   } finally {
+    // The replay budget also sees unsettled generations. Settlement below still charges only known cost.
+    recorded?.metered({ ...usage, costUsd: spentUsd() }, generations.estimates);
     if (responseCount > 0 || usage.inputTokens > 0 || usage.outputTokens > 0 || usage.costUsd > 0) {
       if (succeeded) {
         // MONEY: the run result is the terminal state; it is not returned until TenantDO acknowledged the charge.

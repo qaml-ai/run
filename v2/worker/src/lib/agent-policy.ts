@@ -8,7 +8,7 @@
  * the result for the policy check, the stored config and provisioning alike. A layer that sets a field wins, an
  * explicit empty list and `null` included; a field no layer sets is absent (the agent keeps what it has).
  */
-import { ApiError, normalizeWebProviders, type AgentConfig, type AgentHistoryStoreBinding, type AgentMemoryStoreBinding, type AgentUpsertInput, type DelegateConfig, type Env } from "../types.ts";
+import { ApiError, normalizeWebProviders, type AgentConfig, type BuiltinSuite, type AgentHistoryStoreBinding, type AgentMemoryStoreBinding, type AgentUpsertInput, type DelegateConfig, type Env } from "../types.ts";
 import { normalizeNetworkPolicy, type NetworkPolicy } from "./network-policy.ts";
 import { normalizeSandboxEnvironment, sandboxBuildSpec, type SandboxEnvironment } from "./sandbox-env.ts";
 import { normalizeVmIdleTimeout } from "./vm-idle.ts";
@@ -16,6 +16,13 @@ import { normalizeVmPrewarm, type VmPrewarmMode } from "./vm-prewarm.ts";
 import { effectiveVmSize, isVmSize, normalizeInstanceType, VM_SIZES, type VmSize } from "./vm-size.ts";
 import { combineWebTools, normalizeWebTools, type WebToolsPolicy } from "./web-tool-policy.ts";
 import { normalizeWorkspaceAccess, type WorkspaceAccess } from "./workspace-access.ts";
+
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+export const BUILTIN_SUITES = [
+  "files", "images", "browser", "bash", "codemode", "delegate", "swarm", "workflows",
+  "web_search", "web_fetch", "web_extract", "web_screenshot", "human", "skills", "tool_search", "history",
+] as const satisfies readonly BuiltinSuite[];
 
 type ChildPolicy = Pick<AgentUpsertInput, "builtinTools" | "webProviders" | "webTools" | "keyScope">;
 

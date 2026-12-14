@@ -1,0 +1,219 @@
+// V2-L47. The source supplies model-visible data. The trial has no agent, workspace or executable tools.
+import type { Message, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
+import { getCurrentSystemPrompt } from "@earendil-works/pi-ai/utils/transcript";
+import * as z from "zod";
+import type { Agent } from "../agent/context.ts";
+import { randomId } from "../crypto.ts";
+import { BUILTIN_SUITES, normalizeBuiltinTools, THINKING_LEVELS } from "../lib/agent-policy.ts";
+import { canonicalJson } from "../lib/config-hash.ts";
+import { apiError } from "../lib/error-codes.ts";
+import { composeInstructionsWithLanguage } from "../lib/language.ts";
+import { redactSecretPatterns } from "../lib/secret-patterns.ts";
+import { parsePiModelRef } from "../model-ids.ts";
+import { sendsInstructionsVerbatim } from "../pi/agent-change.ts";
+import { replayFixture, type ReplayFixture } from "../pi/replay-history.ts";
+import { filterEnabledToolEntries } from "../pi/workflow-guards.ts";
+import { getSkillStore, normalizeSkillSelectors } from "../skills.ts";
+import { executeStatelessRun, withStatelessRunAdmission } from "../stateless-run.ts";
+import { extractApiError, type AgentConfig, type Env, type LlmToolSchema } from "../types.ts";
+import { EVAL_OUTPUT_EXCERPT_CHARS, type CaseResult, type ReplaySource } from "./types.ts";
+
+export type ReplayOverrides = Partial<Pick<AgentConfig,
+  "instructions" | "model" | "thinkingLevel" | "skills" | "builtins" | "tools">> & { builtinTools?: string[] | null };
+
+export function replayOverrides(raw: unknown): ReplayOverrides {
+  const result = z.strictObject({
+    instructions: z.string().optional(),
+    model: z.string().trim().min(1).optional(),
+    thinkingLevel: z.enum(THINKING_LEVELS).optional(),
+    builtins: z.array(z.enum(BUILTIN_SUITES)).optional(),
+    builtinTools: z.array(z.string()).nullable().optional(),
+    skills: z.array(z.string()).optional(),
+    tools: z.array(z.strictObject({
+      name: z.string().regex(/^[\w.-]{1,128}$/),
+      description: z.string().optional(),
+      parameters: z.record(z.string(), z.unknown()).optional(),
+    })).optional(),
+  }).safeParse(raw === undefined ? {} : raw);
+  if (!result.success) throw apiError("invalid_request", "Invalid replay overrides. Custom tools accept only name, description and parameters.");
+  const o = result.data;
+  if (o.skills) o.skills = normalizeSkillSelectors(o.skills);
+  if (o.builtinTools !== undefined) o.builtinTools = normalizeBuiltinTools(o.builtinTools);
+  return o;
+}
+
+export function assertReplayModel(env: Env, model: string) {
+  // Server-side search cannot be intercepted by a recorded tool dispatcher. Require a concrete
+  // inference model and disable the OpenRouter account's web plugin on every request (pi/models.ts).
+  const { provider, modelId } = parsePiModelRef(model, env);
+  if (!["mock", "azure", "openai", "anthropic", "gemini", "openrouter", "xai", "openai-codex"].includes(provider) ||
+      /:online|search|sonar|perplexity|@preset/i.test(modelId) ||
+      (provider === "openrouter" && (!modelId.includes("/") || /^(openrouter|typesafe)\//i.test(modelId)))) {
+    throw apiError("invalid_request", "Replay requires an inference model without provider-side search or automatic routing");
+  }
+}
+
+/** Private input for one recorded eval case. Serialize once, then start each trial with a fresh message list. */
+export interface RecordedCase {
+  source: ReplaySource;
+  prefix: Message[];
+  rounds: ReplayFixture["rounds"];
+  model: string;
+  keyScope?: string | null;
+  thinkingLevel?: AgentConfig["thinkingLevel"];
+  instructions: string;
+  tools: LlmToolSchema[];
+  changed: string[];
+}
+
+export async function prepareRecordedCase(
+  t: Agent, tenantId: string, runId: string, cut: { turn?: number; atSeq?: number }, overrides: ReplayOverrides,
+): Promise<RecordedCase> {
+  t.ensureSql();
+  const cfg = t.requireConfig();
+  if (cfg.tenantId !== tenantId) throw apiError("agent_not_found", "Agent not found");
+  const { point, system, prefix, rounds } = replayFixture(t.ctx.storage.sql, runId, cut);
+  const sections = { ...system?.sections };
+  if (overrides.instructions !== undefined) {
+    const prompt = composeInstructionsWithLanguage(overrides.instructions, cfg.language) ?? "";
+    if (sendsInstructionsVerbatim(cfg)) sections.system_prompt = prompt;
+    else sections.instructions = prompt ? `<instructions>\n${prompt}\n</instructions>` : null;
+  }
+  if (overrides.skills) {
+    const skills = await getSkillStore(t.env).resolveSkills(tenantId, overrides.skills);
+    if (overrides.skills.some(s => !s.includes("*") && !skills.some(skill => skill.slug === s))) {
+      throw apiError("invalid_request", "Unknown replay skill");
+    }
+    // Pin the selected instructions inline. No trial can read a skill or mount files at runtime.
+    sections.skills = skills.map(s => `<skill name="${s.slug}">\n${s.markdown}\n</skill>`).join("\n") || null;
+  }
+  const recorded = system?.toolsAdded ?? [];
+  let tools = recorded.map(({ name, description, parameters }) => ({ name, description, parameters: parameters as Record<string, unknown> }));
+  const changed: string[] = [];
+  if (overrides.builtins || overrides.builtinTools !== undefined || overrides.tools) {
+    // A changed catalog is flat. Drop the old codemode namespace listing and never discover MCP servers.
+    delete sections.codemode;
+    delete sections.memory_stores;
+    delete sections.memory_file;
+    const builtins = overrides.builtins ?? cfg.builtins;
+    const builtinTools = overrides.builtinTools === undefined ? cfg.builtinTools : overrides.builtinTools ?? undefined;
+    const declarations = await t.ensurePiEngine().replayBuiltins(cfg);
+    const entries = filterEnabledToolEntries(declarations, {
+      builtins, builtinTools, tools: [], mcpServers: [], skills: overrides.skills ?? cfg.skills,
+      history: { enabled: builtins.includes("history") },
+    });
+    tools = entries.filter(({ tool }) => (!builtinTools || builtinTools.includes(tool.name)) &&
+      (tool.name !== "codemode" || builtins.includes("codemode")))
+      .map(({ tool: { name, description, parameters } }) => ({ name, description, parameters: parameters as Record<string, unknown> }));
+    if (!tools.some(t => t.name === "history_search")) delete sections.history;
+    for (const spec of overrides.tools ?? cfg.tools) {
+      if (tools.some(t => t.name === spec.name)) throw apiError("invalid_request", "Duplicate replay tool name");
+      tools.push({ name: spec.name, description: spec.description ?? spec.name, parameters: spec.parameters ?? { type: "object", properties: {} } });
+    }
+    for (const tool of tools) {
+      const old = recorded.find(d => d.name === tool.name);
+      if (!old || tool.name === "codemode" || canonicalJson(old.parameters) !== canonicalJson(tool.parameters)) changed.push(tool.name);
+    }
+  }
+  const prompt: Message = { role: "system", content: system?.content ?? "", sections, timestamp: 0 };
+  const instructions = getCurrentSystemPrompt([prompt]);
+  const run = await t.getRun(runId);
+  const input = {
+    source: {
+      agentId: cfg.id, runId, turn: point.turn, atSeq: point.atSeq,
+      original: { text: redactSecretPatterns(run.text ?? "").slice(0, EVAL_OUTPUT_EXCERPT_CHARS), calls: rounds.flat().map(r => r.call.name) },
+    },
+    model: overrides.model ?? cfg.model, keyScope: cfg.keyScope, thinkingLevel: overrides.thinkingLevel ?? cfg.thinkingLevel,
+    instructions, tools, prefix, rounds, changed,
+  };
+  const json = JSON.stringify(input);
+  if (new TextEncoder().encode(json).length > 1_900_000) throw apiError("payload_too_large", "Replay exceeds the SQLite row limit");
+  if (redactSecretPatterns(json) !== json) throw apiError("invalid_request", "Cannot replay secret-bearing data");
+  return input;
+}
+
+function malformed(calls: ToolCall[]) {
+  return calls.some(c => !c.id || c.argumentsError) || new Set(calls.map(c => c.id)).size !== calls.length;
+}
+
+function identity(call: ToolCall) {
+  return canonicalJson([call.namespace ?? null, call.name, call.arguments]);
+}
+
+/** One round is atomic. Duplicate calls bind in source order even if results arrived out of order. */
+export function matchRound(expected: RecordedCase["rounds"][number], calls: ToolCall[]): ToolResultMessage[] | null {
+  if (expected.length !== calls.length || malformed(calls)) return null;
+  const remaining = new Map<string, ToolResultMessage[]>();
+  for (const { call, result } of expected) {
+    const key = identity(call);
+    const queue = remaining.get(key) ?? [];
+    queue.push(result);
+    remaining.set(key, queue);
+  }
+  const answers: ToolResultMessage[] = [];
+  for (const call of calls) {
+    const result = remaining.get(identity(call))?.shift();
+    if (!result) return null;
+    answers.push({ ...result, toolCallId: call.id });
+  }
+  return answers;
+}
+
+export type ReplayTrial = CaseResult & { estimates?: Record<string, number> };
+
+export async function runRecordedTrial(
+  env: Env, tenantId: string, input: RecordedCase, trial: number, spendLimitUsd: number, signal: AbortSignal,
+): Promise<ReplayTrial> {
+  const started = Date.now();
+  const replay: NonNullable<CaseResult["replay"]> = { calls: [] };
+  const result: ReplayTrial = {
+    variant: "replay", caseId: input.source.runId, trial, score: null, graders: [], status: "run_error", replay,
+    metrics: { durationMs: null, costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
+    runRef: null, outputExcerpt: null,
+  };
+  let index = 0;
+  const { model, prefix, instructions, tools, keyScope, thinkingLevel } = input;
+  const allowed = new Set(tools.map(t => t.name).filter(name => !input.changed.includes(name)));
+  try {
+    assertReplayModel(env, model);
+    const run = await withStatelessRunAdmission(env, tenantId, {
+      leaseId: randomId("srun", 8), model, allowQueue: true, signal, origin: "internal",
+    }, (defaultModel, limits) => executeStatelessRun(env, tenantId, {
+      input: "", model, instructions, tools, spendLimitUsd,
+    }, signal, false, undefined, defaultModel, undefined, limits, "internal", {
+      prefix, keyScope, thinkingLevel, rounds: input.rounds.length,
+      dispatch(calls) {
+        const expected = input.rounds[index] ?? [];
+        const actual = calls.map(c => redactSecretPatterns(c.name).slice(0, 128));
+        replay.calls.push(...actual);
+        const available = calls.every(c => allowed.has(c.name));
+        const answers = available ? matchRound(expected, calls) : null;
+        if (!answers) {
+          const names = expected.map(r => r.call.name);
+          const qualified = (c: ToolCall) => canonicalJson([c.namespace ?? null, c.name]);
+          const reason = !available ? "Tool unavailable or its definition changed."
+            : malformed(calls) ? "Malformed tool calls."
+            : canonicalJson(expected.map(r => qualified(r.call)).sort()) !== canonicalJson(calls.map(qualified).sort()) ? "Different tool calls."
+            : "Tool arguments changed.";
+          replay.divergence = { turn: input.source.turn + index, expected: names, actual, reason };
+        }
+        index++;
+        return answers;
+      },
+      metered({ inputTokens, outputTokens, cacheReadTokens, costUsd }, estimates) {
+        const costPending = Object.keys(estimates).length > 0;
+        if (costPending) result.estimates = estimates;
+        Object.assign(result.metrics, { inputTokens, outputTokens, cacheReadTokens, costUsd, costPending });
+      },
+    }));
+    result.status = replay.divergence ? "diverged" : run.error ? "run_error" : "completed";
+    result.runRef = { agentId: null, agentKey: null, runId: run.id };
+    result.outputExcerpt = redactSecretPatterns(run.text).slice(0, EVAL_OUTPUT_EXCERPT_CHARS);
+    result.error = run.error;
+  } catch (err) {
+    const api = extractApiError(err);
+    result.error = { code: api?.code ?? "replay_failed", message: redactSecretPatterns(api?.message ?? "Replay interrupted").slice(0, 500) };
+  }
+  result.metrics.durationMs = Date.now() - started;
+  return result;
+}
