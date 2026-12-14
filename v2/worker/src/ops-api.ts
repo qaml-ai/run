@@ -2265,8 +2265,9 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
 
   // Audited, redacted transcript reads and run outcomes (`ops-transcripts.ts`).
   registerOpsTranscriptRoutes(app);
-  app.get("/v2/admin/ops/runs-search", c => opsSearch(c, false));
-  app.get("/v2/admin/ops/failed-tool-calls", c => opsSearch(c, true));
+  app.get("/v2/admin/ops/runs-search", c => opsSearch(c, "runs_search"));
+  app.get("/v2/admin/ops/failed-tool-calls", c => opsSearch(c, "failed_tool_calls"));
+  app.get("/v2/admin/ops/issues-search", c => opsSearch(c, "issues_search"));
   registerCustomerHealthRoutes(app);
   registerRunFollowupRoutes(app);
   registerOpsTenantCredentialRoutes(app);

@@ -84,36 +84,50 @@ the backend currently has only an unconfigured `POST /v2/admin/ops/report`, not 
 
 ## Investigating run and tool failures across accounts
 
-Use the hosted operator MCP with a verified operator identity. Both tools are live, read-only GET reports.
+Use the hosted operator MCP with a verified operator identity. These three read-only tools use GET reports.
 They require a trimmed `reason` of 1–500 characters on **every call**, including continuations and audit reads.
 
 | Tool | Additional inputs | Results for one scan |
 |---|---|---|
-| `runs_search` (`/v2/admin/ops/runs-search`) | Optional `status` (one of `queued`, `running`, `input_required`, `completed`, `failed`, `cancelled`) and `errorCode`. Default `view` is `runs`. | `matchedRuns`, `runsByStatus`, `runsByErrorCode` (non-null codes), distinct `errorCodeCount` and separate `admissionEventsByKind`. Each row has tenant, agent and run IDs, `agentDeleted`, status, error code, model, start and end times, duration in ms, tool call and error counts, and `costUsd` in USD. |
+| `runs_search` (`/v2/admin/ops/runs-search`) | Optional `status` (one of `queued`, `running`, `input_required`, `completed`, `failed`, `cancelled`), `errorCode`, `errorLayer`, `errorCategory` and `failedTool`. Default `view` is `runs`. | `matchedRuns`, `runsByStatus`, `runsByErrorCode` (non-null codes), distinct `errorCodeCount`, `runsByErrorLayer`, `runsByErrorCategory` and separate `admissionEventsByKind`. Each row has tenant, agent and run IDs, `agentDeleted`, status, error code, normalized `error`, model, start and end times, duration in ms, tool call and error counts, and `costUsd` in USD. |
 | `failed_tool_calls` (`/v2/admin/ops/failed-tool-calls`) | Optional `tool` and integer `exitCode`. | `failedCalls`, `clusterCount` and `clusters` ranked by failed calls. Each cluster gives the tool and normalized error signature, call count, distinct tenants, agents and runs, first and last times and sample IDs. Rows include tenant, agent and run IDs, model, time, tool, `ok: false`, nullable exit code, error and `errorTruncated`. |
+| `issues_search` (`/v2/admin/ops/issues-search`) | Optional `layer`, `category`, `tool` and `recovered` (string `true`, `false` or `all`, default `all`). Default `view` is `issues`. Use `view: "calls"` with both `tenantId` and `runId` to inspect one run. | Iceberg issue groups or individual model and tool calls. See the delivery notes below. |
 
 Common optional inputs are `tenantId`, `agentId` (exact ID), `model`, ISO `since` and `until`, `limit` (1–100 rows,
-default 50) and `cursor`. Matching is exact. The window includes both endpoints, defaults to the last 24 hours
-and spans at most seven days. Dates alone mean UTC midnight. `scope` echoes the applied window and filters.
-Times in rows and scope are epoch milliseconds. Both searches select by **run start**. A result can occur later.
+default 50) and `cursor`. Matching is exact. The window defaults to the last 24 hours and spans at most seven days. Dates alone mean UTC midnight. `scope` echoes the applied window and filters.
+`runs_search` and `failed_tool_calls` are live. Both select by **run start** with inclusive endpoints and
+epoch milliseconds in results. A tool result can occur later. `issues_search` selects by **event time**,
+including `since` and excluding `until`. It returns ISO event timestamps and epoch milliseconds in scope.
 
 For post-deploy triage, start with `runs_search` over the deployment window. Use `errorCode` to isolate
 `runaway_output`, `tool_loop_detected` or `output_limit_exceeded`. A queue refusal may have no run.
 For example, `errorCode: "admission_queue_full"` selects admission events of kind `queue_full`.
 Admission counts include queue transitions and refusals, such as `queued`, `dequeued`, `queue_expired`,
 `rate_limited` and `concurrency_refused`. They count events by event time and apply only the window,
-tenant ID, agent ID and error code. Status and model apply only to runs. Do not add event counts to run counts.
+tenant ID, agent ID and error code. Status, model, normalized error filters and failed tool apply only to runs.
+Do not add event counts to run counts.
 
-**Reading coverage and paging**
+For example, use `errorLayer: "model"` and `errorCategory: "runaway_output"` together to count that failure.
+Valid layers are `api`, `admission`, `model`, `tool`, `harness` and `delivery`. A row's `error` gives layer, category,
+retryability, raw code and optional provider error, or null for a run without an error. Older rows can have an
+inferred classification based on codes. Layer and category filters require the stored dimensions. `failedTool`
+matches an exact element of the run's recorded failed tool names, including on a completed run. Older reports
+with no list cannot match this filter. Use `failed_tool_calls` for live redacted excerpts.
 
-- `coverage` reports tenants scanned, total in scope, unreadable tenants and index rows examined before filters.
-  A scan covers up to 32 directory IDs in ascending order, eight TenantDOs at once, or just the requested tenant.
-  Each reads up to 500 index rows plus one lookahead. Within a batch, runs sort newest first with run and tenant
-  IDs breaking ties. A busy tenant sets a common stopping point so peers' older matches carry over to the next scan.
+**Live coverage and paging**
+
+- `coverage` reports the total tenants in scope, scanned and unreadable tenants and `indexMatchesRead`
+  (matching rows returned by TenantDOs before merging). A scan visits up to 2,048 directory IDs in ascending
+  order, six at once, or just the requested tenant. Each TenantDO applies the run filters in SQL before taking
+  up to 500 matches plus one lookahead. A rare error can require examining the entire indexed time range.
+- To bound memory, the server checks after every 16 tenants and stops adding tenants at 8,000 matches.
+  One such group adds at most 8,000, keeping a scan below 16,000. The cursor carries that batch width.
+  Within a batch, runs sort newest first with run and tenant IDs breaking ties. A busy tenant sets a
+  common stopping point so peers' older matches carry over to the next scan.
 - Aggregates cover one scan. To get counts across the directory, pass `nextScanCursor` as `cursor` with the
   same filters until null. Count each scan once. To read every row, follow `nextCursor` instead, even on empty
-  pages. Row pages repeat the same scan's counts with a new `offset`. Admission counts appear on the first scan
-  of each tenant batch and are null on older continuations. Distinct counts in clusters can overlap between scans.
+  pages. Row pages repeat the same scan's counts with a new `offset`. Admission counts repeat on **every page**
+  of a tenant batch. Count them once per distinct `coverage.start` across the search. Distinct counts in clusters can overlap between scans.
   The cursor fixes the window. Reads are live, so late reports and changes during paging can move rows.
 - `incomplete` means this scan covers only part of the request or a source was missing or retention-limited.
   `truncated` also flags additional rows or omitted groups. At most 50 top groups fit and `groupsTruncated`
@@ -133,6 +147,32 @@ AgentDO checks tenant ownership, skips mirrored batch followers and reads tool r
 calls. Missing results can leave only a recorded failed call, with null error and exit code and the run start
 as its time. Deleted agents' histories are excluded. Coverage counts candidate runs, agents read, history reads,
 deleted, unreadable and incomplete runs and followers. A zero answer cannot rule out failures outside these sources.
+
+**Iceberg issues and individual calls**
+
+`issues_search` groups delivered `camelrun.errors` records by issue key, layer, category and tool name.
+`errorCount` counts records, including recovered errors unless filtered. `recoveredCount` counts recovered
+records. `affectedTenants` counts distinct tenant IDs. `affectedUsers` counts distinct tenant and nonempty
+user ID pairs. Each group includes first and last times and one sample with tenant, agent and run IDs
+and a redacted summary from the same event. Some events have no agent or run. Groups sort by decreasing
+error count, then latest occurrence and group key.
+
+With `view: "calls"`, supply the exact tenant and run IDs, reason and optionally a window, limit and cursor.
+Rows from `camelrun.calls` include call and parent IDs, retry links, attempts, kind, model, tool, timing, success, error fields,
+redacted summary and USD cost with pricing status. They sort by event time and record ID. These rows stay
+separate from live tool results, including nested calls.
+
+`countName` identifies the page count as issue groups or call records. Follow `nextCursor` with unchanged
+filters. The same byte budget applies. `offsetLimited` means the next page would exceed the issues API's
+10,000 offset limit. Narrow the window to continue. Late arrivals can move rows between pages.
+
+Iceberg queries cover delivered records across all tenants unless filtered. Delivery diagnostics sample at
+most the first 2,048 directory tenants or the one requested tenant. Coverage gives tenant counts, stream,
+configured tenant count, current queue depth, oldest queued time and lifetime delivery failures and drops
+for that stream. These counters span the stream's history regardless of the selected time window.
+`incomplete` flags gaps in diagnostics, missing configuration, queued records or drops. Ingestion can still lag.
+Missing Basin configuration, denied access (including 403) or unavailability returns
+503 `analytics_backend_unavailable`. Both live tools continue to work independently.
 
 **Audit and handling**
 
@@ -260,4 +300,4 @@ OAuth authorization server, a token bound to the ops resource, and the console's
 Only the MCP endpoint and its protected-resource metadata may bypass Access; the rest of `/ops` stays protected.
 
 **OPS-1 — Cross-tenant failure investigations.** Operators could inspect one agent or account at a time.
-The two audited searches now cover the run index, admission events and retained failed tool results.
+The three audited searches cover the run index, admission events, retained failed tool results and delivered Iceberg errors and calls.

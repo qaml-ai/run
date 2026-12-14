@@ -131,9 +131,9 @@ test("ops MCP runs in workerd behind the ingress over the OPS_MCP service bindin
   });
   assert.equal(initialized.result.serverInfo?.name, "camelrun-ops");
   const listed = await rpc("tools/list");
-  assert.equal(listed.result.tools?.length, 28);
+  assert.equal(listed.result.tools?.length, 29);
   assert.ok(listed.result.tools?.some((tool) => tool.name === "suspend_account"));
-  for (const [name, path] of [["runs_search", "runs-search"], ["failed_tool_calls", "failed-tool-calls"]]) {
+  for (const [name, path] of [["runs_search", "runs-search"], ["failed_tool_calls", "failed-tool-calls"], ["issues_search", "issues-search"]]) {
     assert.ok(listed.result.tools?.some(tool => tool.name === name));
     const search = await rpc("tools/call", { name, arguments: { reason: "Check deploy & queue" } });
     assert.equal(search.result.isError ?? false, false);

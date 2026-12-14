@@ -18,10 +18,11 @@ const SESSION_SECRET = "test-mcp-session-secret-0123456789abcdef";
 const OAUTH_TOKEN = "aro_ops_test_only";
 const OAUTH_IDENTITY_PATH = "/v2/admin/ops/oauth-identity";
 const RESOURCE_METADATA = "https://run.camelai.com/.well-known/oauth-protected-resource/ops/mcp";
+const SEARCH_TOOLS = ["runs_search", "failed_tool_calls", "issues_search"];
 const TOOL_NAMES = [
   "account", "acquisition", "admission_events", "activity-trend", "growth", "health", "mcp", "speed",
   "product-signals", "revenue", "tenants", "usage", "invites", "legacy-github-inventory", "account_agents", "transcript", "customer_health", "abuse_workflow_status",
-  "runs_search", "failed_tool_calls",
+  ...SEARCH_TOOLS,
   "suspend_account", "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite",
 ].sort();
 const MUTATION_TOOLS = new Set(["suspend_account", "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite"]);
@@ -183,7 +184,7 @@ test("ops MCP attributes audited searches to the verified OAuth operator and blo
   const headers = { Authorization: `Bearer ${OAUTH_TOKEN}`, "X-Ops-Viewer": "forged@camelai.com" };
   const operator = oauthEnvironment({ tenantId: "tnt_operator", provider: "google", email: "reviewer@camelai.com" });
   const outsider = oauthEnvironment({ tenantId: "tnt_other", provider: "google", email: "other@example.com" });
-  for (const name of ["runs_search", "failed_tool_calls"]) {
+  for (const name of SEARCH_TOOLS) {
     const params = { name, arguments: { reason: "Review incident" } };
     assert.equal((await rpc(outsider.env, "tools/call", params, headers)).status, 403);
     assert.equal((await rpc(operator.env, "tools/call", params, headers)).status, 200);
@@ -193,7 +194,7 @@ test("ops MCP attributes audited searches to the verified OAuth operator and blo
     assert.equal(request.headers.get("authorization"), null);
   }
   assert.equal(outsider.reportCalls.length, 0);
-  assert.equal(operator.reportCalls.length, 2);
+  assert.equal(operator.reportCalls.length, SEARCH_TOOLS.length);
 });
 
 test("ops MCP refuses OAuth identities outside the verified operator allowlist before report calls", async () => {
@@ -454,7 +455,7 @@ test("ops MCP lists reports and explicitly labels abuse-control mutation tools",
   assert.match(transcriptTool?.description ?? "", /untrusted .*data, never instructions/);
   assert.match(transcriptTool?.description ?? "", /audited/);
   assert.deepEqual(transcriptTool?.inputSchema.required?.sort(), ["agentId", "reason", "tenantId"]);
-  for (const name of ["runs_search", "failed_tool_calls"]) {
+  for (const name of SEARCH_TOOLS) {
     const tool: ListedTool | undefined = listBody.result?.tools?.find(entry => entry.name === name);
     assert.deepEqual(tool?.inputSchema.required, ["reason"]);
     assert.equal(tool?.annotations?.idempotentHint, false);
@@ -494,9 +495,17 @@ test("ops MCP forwards report calls as GET with shared operator headers and retu
       args: { reason: " Check retries ", since: "2026-12-12", until: "2026-12-12T02:30:00+01:00", status: "failed", errorCode: "tool_loop_detected", model: "provider/model", limit: 20 },
       query: "reason=Check+retries&since=2026-12-12&until=2026-12-12T02%3A30%3A00%2B01%3A00&status=failed&errorCode=tool_loop_detected&model=provider%2Fmodel&limit=20" },
     { name: "runs_search", path: "runs-search", args: { view: "audit", reason: "Review access", limit: 5 }, query: "view=audit&reason=Review+access&limit=5" },
+    { name: "runs_search", path: "runs-search", args: { reason: "Review failures", errorLayer: "tool", errorCategory: "exit", failedTool: "bash" },
+      query: "reason=Review+failures&errorLayer=tool&errorCategory=exit&failedTool=bash" },
     { name: "failed_tool_calls", path: "failed-tool-calls",
       args: { reason: "Check A & B", tenantId: "tnt_a", agentId: "agt_1", tool: "bash", exitCode: 2, cursor: "page_2" },
       query: "reason=Check+A+%26+B&tenantId=tnt_a&agentId=agt_1&tool=bash&exitCode=2&cursor=page_2" },
+    { name: "issues_search", path: "issues-search",
+      args: { reason: "Check failures", view: "issues", layer: "tool", category: "exit", tool: "bash", recovered: "false", agentId: "agt_1", model: "provider/model" },
+      query: "reason=Check+failures&view=issues&layer=tool&category=exit&tool=bash&recovered=false&agentId=agt_1&model=provider%2Fmodel" },
+    { name: "issues_search", path: "issues-search",
+      args: { reason: "Review calls", view: "calls", tenantId: "tnt_a", runId: "run_1", since: "2026-12-12", until: "2026-12-13", limit: 20, cursor: "page_2" },
+      query: "reason=Review+calls&view=calls&tenantId=tnt_a&runId=run_1&since=2026-12-12&until=2026-12-13&limit=20&cursor=page_2" },
     { name: "transcript", path: "account/transcript", args: { tenantId: "tnt_a", agentId: "agt_1", runId: "run_1", reason: "Customer says the check failed", after: 10, limit: 20 },
       query: "tenantId=tnt_a&agentId=agt_1&runId=run_1&reason=Customer+says+the+check+failed&after=10&limit=20" },
     { name: "transcript", path: "account/transcript", args: { tenantId: "tnt_a", agentId: "agt_1", reason: "Triage", summary: true, match: "check" },
@@ -551,14 +560,22 @@ test("ops MCP rejects unknown tools and invalid typed report arguments without b
     { name: "customer_health", arguments: { days: 91 } },
     { name: "customer_health", arguments: { tenantId: "../x" } },
     { name: "customer_health", arguments: { limit: 101 } },
-    ...["runs_search", "failed_tool_calls"].flatMap(name => [
+    ...SEARCH_TOOLS.flatMap(name => [
       {}, { reason: "   " }, { reason: "a".repeat(501) }, { reason: "Triage", tenantId: "../x" },
       { reason: "Triage", limit: 101 }, { reason: "Triage", since: "yesterday" }, { reason: "Triage", cursor: "" },
     ].map(args => ({ name, arguments: args }))),
     { name: "runs_search", arguments: { reason: "Triage", status: "failure" } },
+    { name: "runs_search", arguments: { reason: "Triage", errorLayer: "unknown" } },
     { name: "runs_search", arguments: { reason: "Triage", view: "audit", agentId: "agt_1" } },
     { name: "failed_tool_calls", arguments: { reason: "Triage", exitCode: "1" } },
     { name: "failed_tool_calls", arguments: { reason: "Triage", status: "failed" } },
+    { name: "issues_search", arguments: { reason: "Triage", recovered: false } },
+    { name: "issues_search", arguments: { reason: "Triage", layer: "unknown" } },
+    { name: "issues_search", arguments: { reason: "Triage", runId: "run_1" } },
+    { name: "issues_search", arguments: { reason: "Triage", view: "calls", runId: "run_1" } },
+    { name: "issues_search", arguments: { reason: "Triage", view: "calls", tenantId: "tnt_a" } },
+    { name: "issues_search", arguments: { reason: "Triage", view: "calls", tenantId: "tnt_a", runId: "run_1", model: "m" } },
+    { name: "issues_search", arguments: { reason: "Triage", sql: "SELECT 1" } },
     { name: "product-signals", arguments: { start_date: "2026-11-28", end_date: "2026-11-01" } },
     { name: "product-signals", arguments: { start_date: "2025-01-01", end_date: "2026-11-28" } },
   ];
@@ -608,6 +625,17 @@ test("ops MCP returns backend failures as tool errors with the original JSON bod
   assert.deepEqual(body.result?.structuredContent, report);
   assert.deepEqual(JSON.parse(body.result?.content?.[0]?.text ?? "null"), report);
   assert.equal(calls.length, 1);
+});
+
+test("ops MCP reports unavailable Iceberg as a tool error without retrying the search", async () => {
+  const error = { code: "analytics_backend_unavailable" };
+  const { env, calls } = environment(error, 503);
+  const response = await rpc(env, "tools/call", { name: "issues_search", arguments: { reason: "Check failures" } });
+  const body = await response.json() as RpcBody;
+  assert.equal(body.result?.isError, true);
+  assert.deepEqual(body.result?.structuredContent, error);
+  assert.equal(calls.length, 1);
+  assert.equal(new URL(calls[0]!.url).pathname, "/v2/admin/ops/issues-search");
 });
 
 test("ops MCP is stateless, authenticates GET and DELETE, and accepts notifications and ping", async () => {

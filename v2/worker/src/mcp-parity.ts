@@ -84,6 +84,7 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "GET /v2/admission-events/summary": "summarize_admission_events",
   "GET /v2/admin/ops/admission-events": { allow: "N/A: Operator /ops admin route (X-Admin-Key + CF Access).", category: "na" },
   "GET /v2/admin/ops/runs-search": { allow: "N/A: Operator /ops admin route (X-Admin-Key + CF Access).", category: "na" },
+  "GET /v2/admin/ops/issues-search": { allow: "N/A: Operator /ops admin route (X-Admin-Key + CF Access).", category: "na" },
   "GET /v2/admin/ops/failed-tool-calls": { allow: "N/A: Operator /ops admin route (X-Admin-Key + CF Access).", category: "na" },
   "GET /v2/usage": "account_read/get_usage",
   "GET /v2/billing": "get_billing",

@@ -386,7 +386,7 @@ export class TenantDO extends DurableObject<Env> {
     if (runtime.neverInitialized(tenant(this))) return null;
     const { id } = accounts.requireProfile(tenant(this));
     const sql = this.ctx.storage.sql;
-    return { ...scanOpsRuns(sql, id, q), admission: q.failures || q.after ? null : admission.opsAdmissionCounts(sql, q) };
+    return { ...scanOpsRuns(sql, id, q), admission: q.failures ? null : admission.opsAdmissionCounts(sql, q) };
   }
   async queryRuns(query: RunsListQuery) {
     accounts.requireProfile(tenant(this));

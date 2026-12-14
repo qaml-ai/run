@@ -1,20 +1,23 @@
-/** OPS-1. Live, audited searches. The caller is behind registerOpsRoutes' admin middleware. */
+/** OPS-1. Audited searches. The caller is behind registerOpsRoutes' admin middleware. */
 import { Buffer } from "node:buffer";
 import type { Context } from "hono";
 import { getAgentStub } from "./agent/shared.ts";
 import { sha256Hex } from "./crypto.ts";
 import { apiError, mapWithConcurrency } from "./lib/reliable.ts";
-import { intParam, OPS_ID_RE, redactTranscriptText, UNTRUSTED_NOTICE } from "./ops-transcripts.ts";
+import { capTranscriptText, intParam, OPS_ID_RE, redactTranscriptText, UNTRUSTED_NOTICE } from "./ops-transcripts.ts";
 import { parseRunsList } from "./runs-observability.ts";
-import { getTenantStub } from "./tenant-rpc.ts";
+import { parseIssuesQuery, queryOpsCalls, queryOpsIssues, type ParsedIssuesQuery } from "./observability/issues.ts";
+import { getRawTenantStub, getTenantStub } from "./tenant-rpc.ts";
 import type { OpsRunKey, scanOpsRuns } from "./tenant/runs-index.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "./tenant/shared.ts";
 import type { Env } from "./types.ts";
 
 type Run = ReturnType<typeof scanOpsRuns>["runs"][number];
-type Cursor = { start: string; after?: OpsRunKey; offset: number; until: number; hash: string };
+type Cursor = { start: string; width?: number; after?: OpsRunKey; offset: number; until: number; hash: string };
 const DAY = 86_400_000;
-const TENANTS_PER_SCAN = 32;
+// One RPC per tenant, leaving headroom for audit, registry, histories and ingress.
+const TENANTS_PER_SCAN = 2048;
+const CONCURRENCY = 6;
 const HISTORIES_PER_SCAN = 64;
 
 function invalid(): never { throw apiError("invalid_request", "Invalid observability filters, window or cursor"); }
@@ -25,6 +28,7 @@ function decode(raw: string): Cursor {
     const c = JSON.parse(Buffer.from(raw, "base64url").toString());
     const id = (v: unknown) => typeof v === "string" && OPS_ID_RE.test(v);
     if (Number.isSafeInteger(c.until) && c.until >= 0 && c.until <= 8.64e15 &&
+        (c.width === undefined || (Number.isInteger(c.width) && c.width > 0 && c.width <= TENANTS_PER_SCAN)) &&
         Number.isSafeInteger(c.offset) && c.offset >= 0 && (c.start === "" || id(c.start)) &&
         (c.after === undefined || (id(c.after.runId) && id(c.after.tenantId) &&
           Number.isSafeInteger(c.after.startedAt) && Object.keys(c.after).length === 3))) return c;
@@ -97,38 +101,59 @@ function fits(body: unknown) {
   return Buffer.byteLength(json) + Buffer.byteLength(JSON.stringify(json)) <= 39 * 1024;
 }
 
-export async function opsSearch(c: Context<{ Bindings: Env }>, failures: boolean) {
+type OpsContext = Context<{ Bindings: Env }>;
+type Search = "runs_search" | "failed_tool_calls" | "issues_search";
+
+export async function opsSearch(c: OpsContext, kind: Search) {
+  const failures = kind === "failed_tool_calls";
+  const iceberg = kind === "issues_search";
   const raw = c.req.query();
   const reason = raw.reason?.trim();
   if (!reason) throw apiError("reason_required", "Give a reason for the search");
   if (reason.length > 500) invalid();
-  const auditView = !failures && raw.view === "audit";
-  const allowed = ["reason", "limit", ...(auditView ? ["view"] : [
-    "since", "until", "model", "tenantId", "agentId", "cursor", ...(failures ? ["tool", "exitCode"] : ["status", "errorCode", "view"]),
-  ])];
+  const auditView = kind === "runs_search" && raw.view === "audit";
+  const calls = iceberg && raw.view === "calls";
+  const allowed = ["reason", "limit"];
+  if (!failures) allowed.push("view");
+  if (!auditView) {
+    allowed.push("since", "until", "tenantId", "cursor");
+    if (!calls) allowed.push("agentId", "model");
+    if (iceberg) {
+      if (calls) allowed.push("runId");
+      else allowed.push("layer", "category", "tool", "recovered");
+    } else if (failures) allowed.push("tool", "exitCode");
+    else allowed.push("status", "errorCode", "errorLayer", "errorCategory", "failedTool");
+  }
   for (const [k, v] of Object.entries(raw)) {
-    if (!allowed.includes(k) || !v?.trim() || (k !== "reason" && k !== "cursor" && v.length > 200)) invalid();
+    if (!allowed.includes(k) || !v?.trim() || v.includes("\0") || (k !== "reason" && k !== "cursor" && v.length > 200)) invalid();
   }
   const limit = intParam(raw.limit, "limit", 50, 1, 100);
-  const { tenantId, agentId, model, status, errorCode, tool } = raw;
+  const { tenantId, agentId, model, status, errorCode, errorLayer, errorCategory, failedTool, tool,
+    layer, category, recovered, runId } = raw;
   if ((tenantId && !OPS_ID_RE.test(tenantId)) || (agentId && !OPS_ID_RE.test(agentId)) ||
-      (raw.view && !auditView && raw.view !== "runs") || status?.includes(",")) invalid();
+      (calls && (!tenantId || !runId || !OPS_ID_RE.test(runId))) ||
+      (raw.view && !auditView && !calls && raw.view !== (iceberg ? "issues" : "runs")) || status?.includes(",")) invalid();
   const exitCode = raw.exitCode === undefined ? undefined : Number(raw.exitCode);
   if (exitCode !== undefined && !Number.isSafeInteger(exitCode)) invalid();
   const cursor = raw.cursor ? decode(raw.cursor) : null;
-  const window = parseRunsList({ since: raw.since, until: raw.until, status });
+  const window = parseRunsList({ since: raw.since, until: raw.until, status, errorLayer });
   const until = window.until ?? cursor?.until ?? Date.now();
   const since = window.since ?? Math.max(0, until - DAY);
   if (since < 0 || since > until || until - since > 7 * DAY) invalid();
-  const filters = { tenantId, agentId, model, status, errorCode, tool, exitCode };
-  const action = auditView ? "observability_audit" : failures ? "failed_tool_calls" : "runs_search";
-  const scope = auditView ? { view: "audit" } : { since, until, filters };
+  const filters = { tenantId, agentId, model, status, errorCode, errorLayer, errorCategory, failedTool, tool, exitCode,
+    layer, category, recovered, runId };
+  const action = auditView ? "observability_audit" : kind;
+  const scope = auditView ? { view: "audit" } : { since, until, filters,
+    ...(iceberg ? { view: calls ? "calls" : "issues", halfOpen: true } : {}) };
   const hash = (await sha256Hex(JSON.stringify({ action, scope }))).slice(0, 24);
   if (cursor && cursor.hash !== hash) invalid();
-  const { start = "", after, offset = 0 } = cursor ?? {};
+  const { start = "", after, offset = 0, width } = cursor ?? {};
+  const q = iceberg ? parseIssuesQuery({ since, until, limit, offset, model, agentId, tool, layer, category, recovered }) : null;
+  const next = (pos: Pick<Cursor, "start" | "after" | "width">, offset = 0) =>
+    Buffer.from(JSON.stringify({ hash, until, ...pos, offset })).toString("base64url");
   const actor = (c.req.header("x-ops-viewer")?.trim() || "operator").slice(0, 200);
   const directory = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);
-  const detail = JSON.stringify({ start, after, offset, limit, ...scope });
+  const detail = JSON.stringify({ start, width, after, offset, limit, ...scope });
   const { at } = await directory.recordOpsRead({ action, field: "observability", actor, reason, detail })
     .catch(() => { throw apiError("analytics_unavailable", "Cannot record search audit"); });
   const base = { audit: { at: new Date(at).toISOString(), actor, reason }, scope, limit, notice: UNTRUSTED_NOTICE };
@@ -142,12 +167,30 @@ export async function opsSearch(c: Context<{ Bindings: Env }>, failures: boolean
     return c.json(body);
   }
 
-  const batch = tenantId ? { ids: [tenantId], total: 1, next: undefined } : await directory.listOpsSearchTenants(start, TENANTS_PER_SCAN);
-  const pages = await mapWithConcurrency(batch.ids, 8, async id => {
-    try {
-      return await getTenantStub(c.env, id).scanOpsRuns({ since, until, agentId, model, status, errorCode, failures, after });
-    } catch { return null; }
-  });
+  if (q) return icebergPage(c, q, base, tenantId, runId, n => next({ start: "" }, n));
+
+  const batch = tenantId ? { ids: [tenantId], total: 1, next: undefined } :
+    await directory.listOpsSearchTenants(start, width ?? TENANTS_PER_SCAN);
+  // Sparse windows can cover thousands of tenants. Check the budget between 16-tenant
+  // waves (at most 8,000 more matches), and pin the batch width across continuations.
+  const pages = [];
+  let matched = 0;
+  for (let i = 0; i < batch.ids.length; i += 16) {
+    const wave = await mapWithConcurrency(batch.ids.slice(i, i + 16), CONCURRENCY, async id => {
+      try {
+        return await getRawTenantStub(c.env, id).scanOpsRuns({
+          since, until, agentId, model, status, errorCode, errorLayer, errorCategory, failedTool, failures, after,
+        });
+      } catch { return null; }
+    });
+    pages.push(...wave);
+    for (const page of wave) matched += page?.scanned ?? 0;
+    if (!width && matched >= 8000) break;
+    // A live rescan can grow if late reports arrive. Never lose the rest of a pinned batch.
+    if (matched > 16000) throw apiError("invalid_request", "Scan changed during paging. Restart with a narrower window.");
+  }
+  const nextTenant = batch.ids[pages.length] ?? batch.next;
+  const position = { start, width: pages.length, after };
   const scanned = pages.filter(p => p !== null);
   // A full shard sets a common stop key for this batch. Re-read its peers below that key on
   // the next scan. Advancing past the oldest row from every shard would skip busy tenants' runs.
@@ -168,28 +211,28 @@ export async function opsSearch(c: Context<{ Bindings: Env }>, failures: boolean
   for (const page of scanned) for (const { kind, events } of page.admission?.counts ?? []) {
     admissionEventsByKind[kind] = (admissionEventsByKind[kind] ?? 0) + events;
   }
-  const counts = (field: "status" | "errorCode") => {
+  const counts = (field: "status" | "errorCode" | "layer" | "category") => {
     const values: Record<string, number> = Object.create(null);
     for (const run of runs) {
-      const value = run[field];
+      const value = field === "layer" || field === "category" ? run.error?.[field] : run[field];
       if (value) values[value] = (values[value] ?? 0) + 1;
     }
     return values;
   };
   const runsByStatus = counts("status");
+  const runsByErrorLayer = counts("layer");
+  const runsByErrorCategory = counts("category");
   const codes = Object.entries(counts("errorCode")).sort((a, b) => b[1] - a[1]);
   const admissionRetentionLimitedTenants = scanned.filter(p => p.admission?.incomplete).length;
   const coverage = {
     tenantsTotal: batch.total, tenantsScanned: scanned.length, tenantsUnreadable: pages.length - scanned.length,
-    indexRowsScanned: scanned.reduce((n, p) => n + p.scanned, 0), start, after, through: boundary,
+    indexMatchesRead: matched, start, after, through: boundary,
     ...(history ? history.coverage : { admissionRetentionLimitedTenants }),
     note: "Live run starts (ms), no index expiry or historical backfill. Reports may lag. Deleted agents remain indexed. " +
       (failures ? "History excludes deleted agents and batch followers. Missing output uses run start."
-        : "Admission events are best effort, latest 50k/30 days per tenant. Only window, tenant, agent and error code apply. Counted on first scan of each tenant batch."),
+        : "Admission events are best effort, latest 50k/30 days per tenant. Only window, tenant, agent and error code apply. Count once per batch (coverage.start). Older reports can lack indexed layer, category or failed tools."),
   };
-  const next = (start: string, after?: OpsRunKey, offset = 0) =>
-    Buffer.from(JSON.stringify({ hash, until, start, after, offset })).toString("base64url");
-  const nextScan = boundary ? next(start, boundary) : batch.next ? next(batch.next) : null;
+  const nextScan = boundary ? next({ ...position, after: boundary }) : nextTenant ? next({ start: nextTenant }) : null;
   const incomplete = !!(start || after || nextScan || coverage.tenantsUnreadable || history?.incomplete || admissionRetentionLimitedTenants);
   const groups = history ? history.clusters.length : codes.length;
   let take = Math.min(limit, Math.max(0, rows.length - offset));
@@ -198,14 +241,85 @@ export async function opsSearch(c: Context<{ Bindings: Env }>, failures: boolean
     const moreRows = offset + take < rows.length;
     const body = { ...base, coverage, incomplete, offset,
       ...(history ? { failedCalls: rows.length, clusterCount: groups, clusters: history.clusters.slice(0, show) }
-        : { matchedRuns: runs.length, runsByStatus, errorCodeCount: groups, runsByErrorCode: Object.fromEntries(codes.slice(0, show)),
-          admissionEventsByKind: after ? null : admissionEventsByKind }),
+        : { matchedRuns: runs.length, runsByStatus, runsByErrorLayer, runsByErrorCategory, errorCodeCount: groups, runsByErrorCode: Object.fromEntries(codes.slice(0, show)),
+          admissionEventsByKind }),
       groupsTruncated: show < groups, truncated: incomplete || show < groups || moreRows, nextScanCursor: nextScan,
-      rows: rows.slice(offset, offset + take), nextCursor: moreRows ? next(start, after, offset + take) : nextScan };
+      rows: rows.slice(offset, offset + take), nextCursor: moreRows ? next(position, offset + take) : nextScan };
     if (fits(body)) return c.json(body);
     if (show > 1 && (show >= take || take <= 1)) show >>= 1;
     else if (take > 1) take >>= 1;
     else if (show) show = 0;
     else throw apiError("payload_too_large", "Search row exceeds response budget");
+  }
+}
+
+/** Only delivery diagnostics are bounded by the directory scan. Iceberg sees all delivered rows in scope. */
+async function deliveryCoverage(env: Env, tenantId: string | undefined, stream: "errors" | "calls") {
+  const directory = getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME);
+  const batch = tenantId ? { ids: [tenantId], total: 1 } : await directory.listOpsSearchTenants("", TENANTS_PER_SCAN);
+  const stats = await mapWithConcurrency(batch.ids, CONCURRENCY, async id => {
+    try {
+      const delivery = await getRawTenantStub(env, id).getObsCoverage();
+      const s = delivery.streams[stream];
+      return { configured: delivery.pipelineConfigured[stream], ...s };
+    } catch { return null; }
+  });
+  const read = stats.filter(s => s !== null);
+  const sum = (key: "queueDepth" | "failedCount" | "droppedCount") => read.reduce((n, s) => n + s[key], 0);
+  const oldest = read.flatMap(s => s.oldestQueuedAt == null ? [] : [s.oldestQueuedAt]);
+  return {
+    source: "iceberg", stream, tenantsTotal: batch.total, tenantsScanned: read.length,
+    tenantsUnreadable: stats.length - read.length, configuredTenants: read.filter(s => s.configured).length,
+    queueDepth: sum("queueDepth"), deliveryFailures: sum("failedCount"), deliveryDrops: sum("droppedCount"),
+    oldestQueuedAt: oldest.length ? new Date(Math.min(...oldest)).toISOString() : null,
+    note: "Delivered records only. Delivery diagnostics cover scanned tenants, with current queue and lifetime failures and drops for this stream. Iceberg may lag.",
+  };
+}
+
+function label(value: unknown) {
+  return capTranscriptText(String(value ?? ""), 200).text;
+}
+
+function issueRow(r: Record<string, unknown>) {
+  const [tenant, agent, run, ...summary] = String(r.sample ?? "").split("/");
+  const sample = capTranscriptText(summary.join("/"), 500);
+  return {
+    issueKey: label(r.issue_key), layer: label(r.layer), category: label(r.category), toolName: label(r.tool_name),
+    errorCount: Number(r.error_count), recoveredCount: Number(r.recovered_count),
+    affectedTenants: Number(r.affected_tenants), affectedUsers: Number(r.affected_users),
+    firstSeen: r.first_seen, lastSeen: r.last_seen,
+    sample: { tenantId: label(tenant), agentId: label(agent), runId: label(run) },
+    sampleSummary: sample.text, summaryTruncated: sample.truncated,
+  };
+}
+
+function callRow(r: Record<string, unknown>) {
+  const summary = capTranscriptText(String(r.error_summary ?? ""), 500);
+  return {
+    time: r.ts, agentId: label(r.agent_id), callId: label(r.call_id), parentCallId: label(r.parent_call_id),
+    kind: r.call_kind, attempt: r.attempt, retryOf: label(r.retry_of), tool: label(r.tool_name), model: label(r.model), durationMs: r.duration_ms,
+    ok: r.ok, errorLayer: r.error_layer, errorCategory: r.error_category, errorCode: label(r.error_raw_code),
+    errorSummary: summary.text, summaryTruncated: summary.truncated, costUsd: r.cost_usd, costStatus: r.cost_status,
+  };
+}
+
+async function icebergPage(c: OpsContext, q: ParsedIssuesQuery, base: object, tenantId: string | undefined,
+  runId: string | undefined, next: (offset: number) => string) {
+  // Let executeBasinSql propagate analytics_backend_unavailable. Never mix live data into an Iceberg result.
+  const rows = runId
+    ? (await queryOpsCalls(c.env, q, tenantId!, runId)).map(callRow)
+    : (await queryOpsIssues(c.env, q, tenantId)).map(issueRow);
+  const coverage = await deliveryCoverage(c.env, tenantId, runId ? "calls" : "errors");
+  const incomplete = coverage.configuredTenants < coverage.tenantsTotal || coverage.queueDepth > 0 || coverage.deliveryDrops > 0;
+  let take = Math.min(q.limit, rows.length);
+  for (;;) {
+    const truncated = rows.length > take;
+    const offsetLimited = truncated && q.offset + take > 10_000;
+    const body = { ...base, coverage, incomplete, truncated, offsetLimited, offset: q.offset,
+      countName: runId ? "callRecordsOnPage" : "issueGroupsOnPage", count: take, rows: rows.slice(0, take),
+      nextCursor: truncated && !offsetLimited ? next(q.offset + take) : null };
+    if (fits(body)) return c.json(body);
+    if (take <= 1) throw apiError("payload_too_large", "Search row exceeds response budget");
+    take >>= 1;
   }
 }
