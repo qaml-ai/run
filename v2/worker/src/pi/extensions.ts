@@ -114,7 +114,7 @@ import type {
 import { createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
-import { createProviderRequestHook, responseCost, wasReasoningRetried, type PendingCost } from "./models.ts";
+import { createProviderRequestHook, responseCost, wasReasoningRetried, type RetriedUsage, type PendingCost } from "./models.ts";
 import { concreteModelId } from "../model-ids.ts";
 import { assertDelegateAllowed, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
 import { DEFAULT_HUMAN_INPUT_TTL_MS } from "../lib/codemode-park-policy.ts";
@@ -1102,6 +1102,9 @@ export class SpendLimitExceededError extends Error {
 }
 
 export interface BillingUsageEvent {
+  responseId?: string;
+  reasoningTokens?: number;
+  attempts?: BillingUsageEvent[];
   conversationId: number;
   taskId: number;
   provider: string;
@@ -1199,8 +1202,12 @@ export function buildBillingUsageEvent(
   // wins. Missing cost goes to generation lookup. See responseCost().
   const cost = responseCost(`${message.provider}/${message.model}`, message);
   const costUsd = cost.costUsd;
+  const attempts = (message.usage as RetriedUsage | undefined)?.attempts;
 
   return {
+    responseId: message.responseId,
+    reasoningTokens: message.usage?.reasoning ?? 0,
+    ...(attempts ? { attempts: attempts.map(part => buildBillingUsageEvent({ ...message, ...part }, api, kind)) } : {}),
     conversationId: api.conversationId,
     taskId: api.taskId,
     provider: message.provider,
