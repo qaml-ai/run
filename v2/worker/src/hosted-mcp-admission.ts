@@ -1,8 +1,8 @@
 import * as z from "zod";
-import { admissionCursor, admissionKinds, admissionOrigins, admissionParams } from "./admission-events.ts";
+import { admissionCursor, admissionKinds, admissionOrigins, admissionParams, queryAdmissionEvents, summarizeAdmissionEvents } from "./admission-events.ts";
 import type { EvalToolDeps } from "./hosted-mcp-evals.ts";
 import { lazy } from "./lib/lazy.ts";
-import { callTenantRpcOrPending, getTenantStub } from "./tenant-rpc.ts";
+import { apiError } from "./lib/error-codes.ts";
 
 export const ADMISSION_MCP_INSTRUCTIONS = "Use summarize_admission_events for limits and queue waits. Inspect individual refusals with query_admission_events.";
 export const ADMISSION_MCP_DOC = `# Limits
@@ -25,28 +25,32 @@ export const admissionToolSchemas = lazy(() => {
 });
 
 const fits = (value: unknown) => new TextEncoder().encode(JSON.stringify(value, null, 2)).length <= 40_000;
-export function registerAdmissionTools({ env, auth, register }: EvalToolDeps) {
+export function registerAdmissionTools({ env, auth, register, publicOrigin }: EvalToolDeps & { publicOrigin: string }) {
   const schemas = admissionToolSchemas();
   const read = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
   const opts = { scope: "agent:read", skipCap: true };
   register("query_admission_events", "Query admission events", "List refusals and queue events, newest first. Continue with nextCursor.",
     schemas.query, read, async args => {
       const q = admissionParams(args, false);
-      const page = await callTenantRpcOrPending("queryAdmissionEvents", () => getTenantStub(env, auth.tenantId).queryAdmissionEvents(q));
+      const page = await queryAdmissionEvents(env, auth.tenantId, q, publicOrigin);
       while (page.events.length > 1 && !fits(page)) {
         page.events.length = Math.ceil(page.events.length / 2);
         page.nextCursor = admissionCursor(page.events.at(-1)!);
+        page.count = page.events.length;
+        page.coverage.truncated = page.cut = true;
       }
+      if (!fits(page)) throw apiError("invalid_request", "Entry exceeds MCP reply size");
       return page;
     }, opts);
   register("summarize_admission_events", "Summarize admission events", "Count refusals and waits by kind, agent or UTC day.",
     schemas.summary, read, async args => {
       const q = admissionParams(args, true);
-      const summary = await callTenantRpcOrPending("summarizeAdmissionEvents", () => getTenantStub(env, auth.tenantId).summarizeAdmissionEvents(q));
+      const summary = await summarizeAdmissionEvents(env, auth.tenantId, q, publicOrigin);
       while (!fits(summary) && summary.groups.length) {
         summary.groups.length = Math.floor(summary.groups.length / 2);
-        summary.truncated = true;
+        summary.coverage.truncated = summary.cut = summary.truncated = true;
       }
+      if (!fits(summary)) throw apiError("invalid_request", "Entry exceeds MCP reply size");
       return summary;
     }, opts);
 }

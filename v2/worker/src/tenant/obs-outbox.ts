@@ -24,6 +24,7 @@ export type ObsStreamDeliveryStats = {
 
 export type ObsDeliveryCoverage = {
   dataStartAt: string | null;
+  latestRunAt: number | null;
   freshnessLagMs: number | null;
   queueDepth: number;
   oldestQueuedAt: string | null;
@@ -252,10 +253,11 @@ export function readObsDeliveryCoverage(t: Tenant, options?: { now?: number }): 
     if (row.oldestQueuedAt != null && (oldest == null || row.oldestQueuedAt < oldest)) oldest = row.oldestQueuedAt;
   }
 
-  let earliest: number | null = null;
+  let earliest: number | null = null, latestRunAt: number | null = null;
   let pendingCostsCount = 0, unresolvedCostsCount = 0;
   try {
     earliest = sql.exec<{ earliest_run: number | null }>("SELECT MIN(started_at) AS earliest_run FROM runs_index").one().earliest_run;
+    latestRunAt = sql.exec<{ latest: number | null }>("SELECT MAX(started_at) AS latest FROM runs_index").one().latest;
   } catch { /* runs_index may not exist yet. */ }
   try {
     const costs = sql.exec<{ pending_cnt: number; unresolved_cnt: number | null }>(`
@@ -267,6 +269,7 @@ export function readObsDeliveryCoverage(t: Tenant, options?: { now?: number }): 
 
   const enabled = t.env.ANALYTICS_PIPELINE_ENABLED === "true";
   return {
+    latestRunAt,
     dataStartAt: earliest == null ? null : new Date(earliest).toISOString(),
     freshnessLagMs: oldest != null ? Math.max(0, now - oldest) : sentCount > 0 ? 0 : null,
     oldestQueuedAt: oldest == null ? null : new Date(oldest).toISOString(),

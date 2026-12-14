@@ -13,7 +13,7 @@ import { recordCamelRunAnalytics } from "../worker/src/analytics.ts";
 import { observabilityToolSchemas } from "../worker/src/hosted-mcp-observability.ts";
 import { ObsCaptureCoordinator, drainAgentObsRecords, ensureObsPendingSchema, finalizeRunObsRecords } from "../worker/src/observability/call-capture.ts";
 import { buildIssueKey, extractToolErrorCode, normalizeError } from "../worker/src/observability/error-normalizer.ts";
-import { parseIssuesQuery, type IssuesQueryInput } from "../worker/src/observability/issues.ts";
+import { parseIssuesQuery, queryIssues, type IssuesQueryInput } from "../worker/src/observability/issues.ts";
 import { buildCallRecord, buildErrorRecord, callRecordId, errorRecordId, type CallAnalyticsRecord, type ErrorAnalyticsRecord } from "../worker/src/observability/records.ts";
 import { drainObsOutbox, enqueueObsRecords, ensureObsOutboxSchema, readObsDeliveryCoverage, resolveActorUserIdSync } from "../worker/src/tenant/obs-outbox.ts";
 import type { Tenant } from "../worker/src/tenant/context.ts";
@@ -287,6 +287,9 @@ test("parseIssuesQuery enforces half-open bounds and strict enum/integer validat
   assert.equal(parsed.recovered, "false");
   for (const bad of [
     { layer: "bogus" },
+    { actor: "\\' OR TRUE --" },
+    { userId: "bob\\" },
+    { model: "a\0b" },
     { recovered: "yes" },
     { since: "2026-12-08", until: "2026-12-08" },
     { since: "2026-12-09", until: "2026-12-08" },
@@ -296,6 +299,40 @@ test("parseIssuesQuery enforces half-open bounds and strict enum/integer validat
   ] as Array<Record<string, string | number | undefined>>) {
     assert.throws(() => parseIssuesQuery(bad));
   }
+});
+
+test("issue coverage uses tenant Iceberg history, counts distinct failed runs and keeps OAuth summaries private", async t => {
+  const authToken = crypto.randomUUID();
+  const basin = await startBasinSqlStandin({ authToken });
+  t.after(() => basin.close());
+  const env = { BASIN_SQL_ENDPOINT: basin.url, BASIN_SQL_WAREHOUSE: basin.warehouse, BASIN_SQL_AUTH_TOKEN: authToken };
+  const ts = new Date(1000).toISOString();
+  const actor = "O'Hare";
+  const record = {
+    tenant_id: "tenant_a", issue_key: "admission:quota_or_budget", layer: "admission",
+    category: "quota_or_budget", actor, run_id: "r", run_status: "failed", ts, error_summary: "Spend exceeded ($1.50)",
+  };
+  basin.ingestErrors([
+    buildErrorRecord({ ...record, record_id: "first" }),
+    buildErrorRecord({ ...record, record_id: "retry" }),
+    buildErrorRecord({ ...record, record_id: "refusal", run_id: "other", run_status: "" }),
+    buildErrorRecord({ ...record, record_id: "older", actor: "someone else", ts: new Date(500).toISOString() }),
+    buildErrorRecord({ ...record, record_id: "foreign", tenant_id: "tenant_b", ts: new Date(0).toISOString() }),
+  ]);
+  const query = { since: 0, until: 2000, actor };
+  const result = await queryIssues(env, "tenant_a", query, { oauthTotalsOnly: true });
+  assert.equal(result.coverage.dataStartAt, new Date(500).toISOString());
+  assert.equal(basin.recordedQueries.length, 2);
+  assert.equal(result.totalErrors, 3);
+  assert.equal(result.issues[0].failedRunCount, 1);
+  assert.ok(!("sampleSummary" in result.issues[0]));
+  assert.doesNotMatch(JSON.stringify(result), /Spend exceeded/);
+  assert.ok(basin.recordedQueries.every(sql => sql.includes("tenant_id = 'tenant_a'")));
+  const regular = await queryIssues(env, "tenant_a", query);
+  assert.equal(regular.issues[0].sampleSummary, record.error_summary);
+  const injected = await queryIssues(env, "tenant_a", { ...query, actor: "' OR TRUE --" });
+  assert.equal(injected.count, 0);
+  assert.equal(injected.coverage.dataStartAt, result.coverage.dataStartAt);
 });
 
 test("E2E Worker -> AgentDO/TenantDO outbox -> Basin SQL stand-in -> GET /v2/issues and MCP query_issues", { timeout: 60_000 }, async () => {

@@ -1,0 +1,100 @@
+# Analytics SQL
+
+Use Hosted MCP `query_sql` or `POST /v2/analytics/sql` to read your tenant's R2 Iceberg data.
+Both accept the same JSON object. A tenant API key needs `agent:read`. OAuth limits spend reads to
+account totals. Prefer `query_runs` for live run metadata and `query_issues` for the grouped inbox.
+
+## Count failures
+
+This request counts failed tool calls by tool, including retries and failures the run recovered from.
+A tool can fail more than once in a run. The second count gives the number of distinct runs affected.
+
+```json
+{
+  "sql": "SELECT tool_name, COUNT(*) AS failures, COUNT(DISTINCT run_id) AS affected_runs FROM calls WHERE call_kind = 'tool' AND ok = FALSE AND ts >= '2026-01-01T00:00:00Z' AND ts < '2026-02-01T00:00:00Z' GROUP BY 1 ORDER BY failures DESC",
+  "limit": 25
+}
+```
+
+For an issue ranking with an affected-user count, group errors by normalized cause and tool.
+Users are end users identified by an actor. Skip unknown identities when counting users.
+
+```sql
+SELECT issue_key, layer, category, tool_name, COUNT(*) AS error_count,
+       COUNT(DISTINCT NULLIF(user_id, '')) AS affected_users
+FROM errors
+GROUP BY 1, 2, 3, 4
+ORDER BY error_count DESC
+```
+
+## Tables and columns
+
+Use the short table names below. The server supplies the schema and selects only rows with the
+authenticated tenant ID. Each reference has its own filter, including references in subqueries.
+
+| Table | What one row means | Columns |
+| --- | --- | --- |
+| `runs` | A terminal run event (`run_completed`, `run_failed`, `run_cancelled`) | `schema_version`, `ts`, `event`, `tenant_id`, `agent_id`, `run_id`, `status`, `model`, `error_code`, `error_summary`, `definition_slug`, `billing_mode`, `boot_source`, `sandbox_size`, `isolate_first`, `object_first`, `config_hash`, `duration_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `vm_ms`, `tool_call_count`, `files_changed_count`, `image_count`, `agent_ms`, `extra` |
+| `calls` | A model attempt or tool call, with retries linked by `retry_of` | `schema_version`, `record_id`, `ts`, `tenant_id`, `agent_id`, `run_id`, `call_id`, `parent_call_id`, `retry_of`, `attempt`, `call_kind`, `provider`, `model`, `tool_name`, `started_at`, `ended_at`, `duration_ms`, `ok`, `error_layer`, `error_category`, `error_retryable`, `error_raw_code`, `error_summary`, `stop_reason`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `cost_estimate_usd`, `cost_status`, `billing_mode`, `actor`, `user_id`, `config_hash`, `definition_slug` |
+| `errors` | A recorded failure in the API, admission, model, tool, harness or delivery layer | `schema_version`, `record_id`, `ts`, `tenant_id`, `agent_id`, `run_id`, `call_id`, `issue_key`, `layer`, `category`, `retryable`, `raw_code`, `provider_error`, `error_summary`, `tool_name`, `provider`, `model`, `recovered`, `run_status`, `actor`, `user_id`, `config_hash`, `definition_slug` |
+| `admission_events` | Planned admission decision | `ts`, `tenant_id`, `agent_id`, `run_id`, `kind`, `decision`, `reason`, `code`, `actor`, `user_id`, `model`, `queue_depth`, `wait_ms` |
+| `outcomes` | Planned goal hit | `ts`, `tenant_id`, `goal_slug`, `run_id`, `agent_id`, `actor`, `user_id`, `source`, `hit_at`, `event_id`, `created_at` |
+| `events` | Planned customer event | `ts`, `tenant_id`, `id`, `name`, `actor`, `user_id`, `agent`, `run_id`, `timestamp`, `properties_json`, `dedupe_id`, `created_at` |
+
+The last three tables have no Iceberg stream yet. Any valid query referencing one returns HTTP 200
+with `rows: []` and `coverage.unavailableTables[].status = "not_available_yet"`, even for a join or count.
+Report that data as unavailable. For refusals and waits use `query_admission_events` and
+`summarize_admission_events`, which read the tenant's recent admission log.
+
+Actor and user IDs in calls and errors follow Iceberg retention. They have no automatic expiry.
+Deleting an agent keeps its historical records. These tools cannot delete data for an actor. See [long-term analytics](ANALYTICS_LONG_TERM.md).
+
+## Limits and SQL subset
+
+- Send a single `SELECT` of up to 8,192 characters. The default is 100 result rows. Use `limit` or
+  SQL `LIMIT` for 1–1,000 rows. An explicit request `limit` caps SQL `LIMIT`. SQL `OFFSET` allows 0–10,000.
+  Use a stable `ORDER BY` and advance by the number of returned rows. HTTP replies fit 256 KiB and
+  MCP replies fit 40,000 bytes. If a page is empty and `cut` is true, select fewer columns.
+- The parser accepts `DISTINCT`, non-recursive `WITH`, inner and left joins with `ON`, `WHERE`,
+  `GROUP BY`, `HAVING`, `ORDER BY`, and scalar, `IN` and `EXISTS` subqueries. Use one-based result
+  positions in `GROUP BY` and `ORDER BY`. Name expressions with `AS` and qualify ambiguous columns.
+  Projection wildcards expand to permitted columns.
+- Aggregates include `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `APPROX_DISTINCT`. Scalar expressions
+  include `CASE WHEN`, `CAST`, `COALESCE`, `NULLIF`, `LOWER`, `UPPER`, `SUBSTR`, `SUBSTRING`,
+  `LENGTH`, `TRIM`, `ABS`, `ROUND` and `DATE_TRUNC`.
+- The parser rejects writes, multiple statements, comments, schema-qualified names, system tables,
+  table functions, window functions, set operations and unlisted functions. Basin SQL may reject
+  additional syntax. A rejected query returns `400 sql_query_rejected`. A missing, unauthorized or
+  unavailable backend returns `503 analytics_backend_unavailable`. Queries never switch stores.
+
+## Coverage and spend
+
+`countName: "rows"` and `count` describe the returned page. Use SQL aggregates for total counts.
+`scope` echoes the query, tables, tenant and effective limit. Use `ts >= since AND ts < until` for
+half-open windows. Select `agent_id` and `run_id` together for a run's `consoleUrl`. An issue or user
+without an agent ID links to the agents list.
+
+Check `cut`, `truncated` and `coverage.truncated` before reporting a complete result. Coverage describes
+the tenant's source tables, independent of the SQL filters. `dataStartAt` reports the first timestamp
+and `freshnessLagMs` the age of the newest timestamp. For multiple tables, coverage takes the latest
+start and the oldest last observation. A null value means unknown, including when a table is empty.
+Iceberg is unsampled (`sampled: false`), but writes can be delayed or dropped. Check delivery counters
+and `coverage.note`.
+
+`calls.cost_status` can be `billed`, `estimated`, `pending`, `unpriced` or `free`. Check `coverage.costs`
+alongside totals. For queries over `calls`, `pendingCount`, `unpricedCount` and `estimatedCount` count
+call records across this tenant. Final OpenRouter charges come from OpenRouter's billed data. Pending or unpriced
+calls can still have a zero recorded charge. `cost_estimate_usd` is an estimate, including for BYOK.
+
+OAuth callers can read an ungrouped account total for a single table. Optional time bounds must
+use one column (`ts`, `started_at` or `ended_at`) and UTC midnight literals, with `>=` for the start
+and `<` for the end. This query sums recorded spend on terminal runs for January.
+
+```sql
+SELECT SUM(cost_usd) AS total_spend
+FROM runs
+WHERE ts >= '2026-01-01T00:00:00Z' AND ts < '2026-02-01T00:00:00Z'
+```
+
+OAuth wildcards omit cost columns, `extra` and `error_summary`. Requests for restricted fields or
+spend breakdowns return `403 forbidden`. Do not add call costs to run costs. They overlap.

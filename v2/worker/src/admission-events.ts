@@ -1,5 +1,6 @@
 import { apiError } from "./lib/reliable.ts";
-import { getTenantStub } from "./tenant-rpc.ts";
+import { normalizeHostedOrigin } from "../../shared/public-hosts.ts";
+import { callTenantRpcOrPending, getTenantStub } from "./tenant-rpc.ts";
 import type { Env } from "./types.ts";
 
 export const admissionKinds = ["concurrency_refused", "rate_limited", "queue_full", "queued", "dequeued", "queue_expired", "browser_limit", "agent_busy", "quota_refused"] as const;
@@ -35,7 +36,9 @@ export function normalizeAdmissionEvent(input: AdmissionInput): AdmissionInput &
   return { ...input, origin: input.origin && admissionOrigins.includes(input.origin) ? input.origin : "api",
     detail: input.detail && details.has(input.detail) ? input.detail : undefined };
 }
-export type AdmissionPage = { events: AdmissionEvent[]; nextCursor: string | null };
+export type AdmissionPage = ReturnType<typeof admissionMetadata> & {
+  events: (AdmissionEvent & { consoleUrl?: string })[]; nextCursor: string | null;
+};
 export type AdmissionQuery = {
   kind?: string; agent?: string; actor?: string; origin?: AdmissionOrigin; since?: string | number; until?: string | number;
   limit?: number; errorCode?: string; cursor?: string;
@@ -45,9 +48,9 @@ export type AdmissionCounts = {
   events: number; refused: number; queued: number; expired: number;
   avgWaitMs: number | null; p90WaitMs: number | null; maxWaitMs: number | null;
 };
-export type AdmissionSummary = {
+export type AdmissionSummary = ReturnType<typeof admissionMetadata> & {
   window: { since: number; until: number }; groupBy: "kind" | "agent" | "day"; truncated: boolean;
-  totals: AdmissionCounts; groups: Array<AdmissionCounts & { key: string }>;
+  totals: AdmissionCounts; groups: Array<AdmissionCounts & { key: string; consoleUrl?: string }>;
 };
 
 export function forwardAdmission(host: { ctx: Pick<ExecutionContext, "waitUntil">; env: Env }, tenantId: string, input: AdmissionInput) {
@@ -107,3 +110,43 @@ export function admissionParams(raw: Record<string, string | number | undefined>
     origin: q.origin, agent: q.agent, actor: q.actor?.trim(), errorCode: q.errorCode, cursor: q.cursor ? decodeAdmissionCursor(q.cursor) : undefined };
 }
 export type AdmissionParams = ReturnType<typeof admissionParams>;
+
+function admissionMetadata(tenantId: string, q: AdmissionParams, first: number | undefined, last: number | undefined,
+  count: number, cut: boolean, summary: boolean) {
+  const { agent, origin, kinds, errorCode, groupBy, since, until } = q;
+  return {
+    countName: "admission_events" as const, count, cut,
+    scope: {
+      tenantId, since: new Date(since).toISOString(), until: new Date(until + 1).toJSON(), halfOpen: true as const,
+      filters: { agent, actor: q.actor, origin, kind: kinds.length ? kinds : undefined, errorCode },
+      groupBy: summary ? groupBy : undefined,
+    },
+    coverage: {
+      source: "admission_events" as const, sampled: false as const, truncated: cut, costs: null,
+      dataStartAt: first == null ? null : new Date(first).toISOString(),
+      freshnessLagMs: last == null ? null : Math.max(0, Date.now() - last),
+    },
+  };
+}
+
+export async function queryAdmissionEvents(env: Env, tenantId: string, q: AdmissionParams, origin: string): Promise<AdmissionPage> {
+  const { events, nextCursor, first, last } = await callTenantRpcOrPending("queryAdmissionEvents",
+    () => getTenantStub(env, tenantId).queryAdmissionEvents(q));
+  const agents = normalizeHostedOrigin(origin, env) + "/console/agents/";
+  return {
+    ...admissionMetadata(tenantId, q, first, last, events.length, !!nextCursor, false), nextCursor,
+    events: events.map(e => e.agentId ? {
+      ...e, consoleUrl: agents + encodeURIComponent(e.agentId) + (e.runId ? "/runs?run=" + encodeURIComponent(e.runId) : ""),
+    } : e),
+  };
+}
+
+export async function summarizeAdmissionEvents(env: Env, tenantId: string, q: AdmissionParams, origin: string): Promise<AdmissionSummary> {
+  const { first, last, ...result } = await callTenantRpcOrPending("summarizeAdmissionEvents",
+    () => getTenantStub(env, tenantId).summarizeAdmissionEvents(q));
+  const agents = normalizeHostedOrigin(origin, env) + "/console/agents/";
+  return {
+    ...result, ...admissionMetadata(tenantId, q, first, last, result.totals.events, result.truncated, true),
+    groups: result.groups.map(g => q.groupBy === "agent" && g.key ? { ...g, consoleUrl: agents + encodeURIComponent(g.key) } : g),
+  };
+}

@@ -1,4 +1,4 @@
-import { normalizeAdmissionEvent, admissionCursor, type AdmissionInput, type AdmissionEvent, type AdmissionPage, type AdmissionParams, type AdmissionCounts, type AdmissionSummary } from "../admission-events.ts";
+import { normalizeAdmissionEvent, admissionCursor, type AdmissionInput, type AdmissionEvent, type AdmissionParams, type AdmissionCounts } from "../admission-events.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { buildIssueKey, normalizeError } from "../observability/error-normalizer.ts";
 import { buildErrorRecord } from "../observability/records.ts";
@@ -95,6 +95,16 @@ export function recordAdmissionEventSync(t: Tenant, input: AdmissionInput, conte
   } catch { /* Best effort, including storage pressure. */ }
 }
 
+// Use both retention constraints, independent of the caller's filters. Separate
+// ordered lookups let SQLite stop at each end of idx_admission_events_at.
+function observations(t: Tenant) {
+  const at = (dir: "ASC" | "DESC") => t.ctx.storage.sql.exec<{ at: number }>(
+    `SELECT at FROM admission_events WHERE at >= ? AND id > (SELECT COALESCE(MAX(id),0) FROM admission_events) - ?
+     ORDER BY at ${dir} LIMIT 1`, Date.now() - ADMISSION_EVENT_RETENTION_MS, ADMISSION_EVENT_MAX_ROWS,
+  ).toArray()[0]?.at;
+  return { first: at("ASC"), last: at("DESC") };
+}
+
 function filter(q: Pick<AdmissionParams, "since" | "until"> & Partial<AdmissionParams>) {
   const clauses = ["at BETWEEN ? AND ?", "id > (SELECT COALESCE(MAX(id),0) FROM admission_events) - ?"];
   const args: (string | number)[] = [Math.max(q.since, Date.now() - ADMISSION_EVENT_RETENTION_MS), q.until, ADMISSION_EVENT_MAX_ROWS];
@@ -113,7 +123,7 @@ function filter(q: Pick<AdmissionParams, "since" | "until"> & Partial<AdmissionP
   return { where: clauses.join(" AND "), args };
 }
 
-export function queryAdmissionEvents(t: Tenant, q: AdmissionParams): AdmissionPage {
+export function queryAdmissionEvents(t: Tenant, q: AdmissionParams) {
   ensureSql(t);
   const { where, args } = filter(q);
   const rows = t.ctx.storage.sql.exec<AdmissionEvent & Record<string, SqlStorageValue>>(`SELECT id,at,kind,origin,(SELECT tenant_id FROM tenant_profile LIMIT 1) AS tenantId,error_code AS errorCode,agent_id AS agentId,
@@ -125,7 +135,7 @@ export function queryAdmissionEvents(t: Tenant, q: AdmissionParams): AdmissionPa
   for (const row of events) {
     for (const field of Object.keys(row)) if (row[field] === null) delete row[field];
   }
-  return { events, nextCursor: rows.length > q.limit ? admissionCursor(events.at(-1)!) : null };
+  return { ...observations(t), events, nextCursor: rows.length > q.limit ? admissionCursor(events.at(-1)!) : null };
 }
 
 function accumulator() {
@@ -140,7 +150,7 @@ function counts({ events, expired, waits, queued, refused }: Bucket): AdmissionC
     p90WaitMs: waits[Math.ceil(n * 0.9)-1] ?? null, maxWaitMs: waits.at(-1) ?? null };
 }
 
-export function summarizeAdmissionEvents(t: Tenant, q: AdmissionParams): AdmissionSummary {
+export function summarizeAdmissionEvents(t: Tenant, q: AdmissionParams) {
   ensureSql(t);
   const { where, args } = filter(q);
   const key = q.groupBy === "day" ? "date(at/1000,'unixepoch')" : q.groupBy === "agent" ? "COALESCE(agent_id,'')" : "kind";
@@ -160,7 +170,7 @@ export function summarizeAdmissionEvents(t: Tenant, q: AdmissionParams): Admissi
   }
   const groups = [...buckets].sort(([a,x],[b,y]) => y.events-x.events || a.localeCompare(b))
     .slice(0,q.limit).map(([key,b]) => ({ key, ...counts(b) }));
-  return { window: { since: q.since, until: q.until }, groupBy: q.groupBy, truncated: buckets.size > q.limit, totals: counts(total), groups };
+  return { ...observations(t), window: { since: q.since, until: q.until }, groupBy: q.groupBy, truncated: buckets.size > q.limit, totals: counts(total), groups };
 }
 
 /** Ops searches use the exact agent id even if another agent has that id as its key. */

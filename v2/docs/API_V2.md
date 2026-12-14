@@ -583,8 +583,38 @@ another store.
 | `since`, `until` | Half-open `[since, until)` time bounds (default last 7 days), in epoch ms or ISO-8601 timestamps. |
 | `limit`, `offset` | Page size (1–200, default 50) and offset (0–10,000). |
 
-Each issue includes `count`, `failedRunCount`, `recoveredCount`, `firstSeen`, `lastSeen`, `affectedUsers`,
-`exampleRuns` (with `consoleUrl`), `consoleUrl`, plus top-level `countName`, `scope` and delivery `coverage`.
+The top-level `count` is the number of issues on the page. `totalErrors` counts their errors.
+Each issue includes an error `count`, distinct `failedRunCount`, `recoveredCount` (errors on runs that
+completed), `firstSeen`, `lastSeen`, `affectedUsers`, `exampleRuns` with console links and a `consoleUrl`.
+OAuth sessions omit the sample error message.
+
+#### POST /v2/analytics/sql
+
+Send a single read-only query such as `{"sql":"SELECT model, COUNT(*) AS run_count FROM runs GROUP BY 1","limit":25}`.
+A tenant API key needs `agent:read`. SQL reads R2 Iceberg through Basin SQL and always filters each table
+by the authenticated tenant. The response includes `columns`, `rows`, `countName: "rows"`, `count`,
+`scope` with the submitted SQL, `limit`, `cut`, `truncated` and `coverage`. The default is 100 rows, with
+a maximum of 1,000 rows and 256 KiB per HTTP reply (40,000 bytes over MCP).
+
+Use `runs` for terminal events, `calls` for attempts and `errors` for failures. `admission_events`,
+`outcomes` and `events` return an empty page with `coverage.unavailableTables[].status = "not_available_yet"`.
+Queries fail with `400 sql_query_rejected` for unsupported SQL, `403 forbidden` for restricted spend
+reads, or `503 analytics_backend_unavailable` for an unavailable or unauthorized backend.
+See [Analytics SQL](ANALYTICS_SQL.md) for the catalog, accepted syntax, spend rules and examples.
+
+#### Coverage and OAuth spend
+
+Run, issue, admission and SQL reads include `countName`, `scope`, `cut` and `coverage`. Run and admission
+requests still take inclusive millisecond bounds. Their scope echoes a half-open interval with one
+millisecond added to the inclusive end. Check `coverage.truncated` for omitted rows or groups and
+`coverage.sampled` for sampling. `dataStartAt` and `freshnessLagMs` describe the tenant's source,
+with null for unknown values. Runs use indexed start times. Issues and SQL use Iceberg timestamps.
+Check `coverage.costs` before reporting spend. OpenRouter's billed data determines the final charge.
+
+Over OAuth, `costUsd` is omitted on individual runs and summary groups. `totals.costUsd` is available
+only on a complete account scan with no filters beyond time. Use the default window, `days`, or whole
+UTC days (`since` at 00:00:00.000Z and inclusive `until` at 23:59:59.999Z). SQL allows an ungrouped
+account `SUM(cost_usd)` with optional UTC midnight bounds.
 
 ### End users, goals and customer events
 
@@ -1868,5 +1898,7 @@ Both reads require `agent:read` and use the authenticated tenant. Unknown or inv
   `avgWaitMs`, `p90WaitMs` (nearest rank) and `maxWaitMs` use measured waits, including `dequeued` and
   `queue_expired`. They are null without samples. One run may have several events.
 
-Reads cover at most 30 days and the latest 50,000 events. The tenant rate, concurrency and queue producers
-are pending integration. Channel rate refusals and orphan queue expirations can already appear.
+Coverage describes this tenant's retained admission log. Admission events carry no charges
+(`coverage.costs` is null). Reads cover at most 30 days and the latest 50,000 events. The tenant rate,
+concurrency and queue producers are pending integration. Channel rate refusals and orphan queue
+expirations can already appear.

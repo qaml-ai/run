@@ -1,0 +1,190 @@
+import { Buffer } from "node:buffer";
+import { normalizeHostedOrigin, type PublicHostsEnv } from "../../../shared/public-hosts.ts";
+import { apiError } from "../lib/error-codes.ts";
+import type { Env } from "../types.ts";
+import { executeBasinSql, type BasinSqlColumn, type BasinSqlEnv } from "./basin-sql.ts";
+import { buildObsCoverage, readIcebergCoverage, readTenantObsDelivery, type ObsCoverage, type ObsUnavailableTableNote } from "./coverage.ts";
+import { guardAndRewriteSql, SQL_MAX_LIMIT, SQL_MAX_QUERY_CHARS } from "./sql-guard.ts";
+import { SQL_TABLE_SPECS, type LogicalSqlTableName } from "./sql-tables.ts";
+
+export const SQL_MCP_MAX_BYTES = 40_000;
+export const SQL_HTTP_MAX_BYTES = 256 * 1024;
+
+export type SqlQueryInput = {
+  sql: string;
+  limit?: number;
+};
+
+export type SqlQueryResponse = {
+  countName: "rows";
+  count: number;
+  scope: {
+    tenantId: string;
+    tables: LogicalSqlTableName[];
+    limit: number;
+    sql: string;
+    oauthTotalsOnly: boolean;
+  };
+  columns: BasinSqlColumn[];
+  rows: Array<Record<string, unknown>>;
+  limit: number;
+  truncated: boolean;
+  cut: boolean;
+  coverage: ObsCoverage;
+};
+
+type SqlQueryEnv = BasinSqlEnv & PublicHostsEnv & Partial<Pick<Env, "TENANT_DO">>;
+
+function parseSqlInput(raw: unknown): SqlQueryInput {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw apiError("invalid_request", "Expected a JSON object with sql");
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (key !== "sql" && key !== "limit") {
+      throw apiError("invalid_request", "Only sql and limit are supported");
+    }
+  }
+  if (typeof obj.sql !== "string" || !obj.sql.trim() || obj.sql.length > SQL_MAX_QUERY_CHARS) {
+    throw apiError("sql_query_rejected", `sql must be a non-empty string up to ${SQL_MAX_QUERY_CHARS} chars`);
+  }
+  let limit: number | undefined;
+  if (obj.limit !== undefined) {
+    if (typeof obj.limit !== "number" || !Number.isSafeInteger(obj.limit) || obj.limit < 1 || obj.limit > SQL_MAX_LIMIT) {
+      throw apiError("invalid_request", `limit must be an integer between 1 and ${SQL_MAX_LIMIT}`);
+    }
+    limit = obj.limit;
+  }
+  return { sql: obj.sql, limit };
+}
+
+function attachConsoleUrls(rows: Array<Record<string, unknown>>, origin: string): Array<Record<string, unknown>> {
+  const agents = `${origin}/console/agents`;
+  return rows.map((row) => {
+    const agentId = typeof row.agent_id === "string" && row.agent_id ? row.agent_id : "";
+    const runId = typeof row.run_id === "string" && row.run_id ? row.run_id : "";
+    if (!agentId && !runId && !row.user_id && !row.actor && !row.issue_key) return row;
+    const consoleUrl = agentId && runId
+      ? `${agents}/${encodeURIComponent(agentId)}/runs?run=${encodeURIComponent(runId)}`
+      : agentId
+        ? `${agents}/${encodeURIComponent(agentId)}`
+        : agents;
+    return { ...row, consoleUrl };
+  });
+}
+
+export function boundSqlReply(res: SqlQueryResponse, maxBytes = SQL_HTTP_MAX_BYTES): SqlQueryResponse {
+  const prefix = (n: number): SqlQueryResponse => n === res.rows.length
+    ? res
+    : {
+        ...res,
+        count: n,
+        rows: res.rows.slice(0, n),
+        truncated: true,
+        cut: true,
+        coverage: { ...res.coverage, truncated: true },
+      };
+  const fits = (n: number) => Buffer.byteLength(JSON.stringify(prefix(n))) <= maxBytes;
+  if (fits(res.rows.length)) return res;
+  if (!fits(0)) throw apiError("sql_query_rejected", "SQL metadata exceeds reply size. Select fewer columns.");
+  let lo = 0;
+  let hi = res.rows.length - 1;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fits(mid)) lo = mid;
+    else hi = mid - 1;
+  }
+  return prefix(lo);
+}
+
+export async function executeAnalyticsSql(
+  env: SqlQueryEnv,
+  tenantId: string,
+  raw: unknown,
+  opts: { publicOrigin?: string; oauthTotalsOnly?: boolean; maxBytes?: number } = {},
+): Promise<SqlQueryResponse> {
+  const { sql, limit } = parseSqlInput(raw);
+  const oauthTotalsOnly = opts.oauthTotalsOnly === true;
+  const guarded = guardAndRewriteSql(sql, {
+    tenantId,
+    defaultLimit: limit,
+    maxLimit: limit,
+    oauthTotalsOnly,
+  });
+
+  const scope = {
+    tenantId,
+    tables: guarded.referencedTables,
+    limit: guarded.limit,
+    sql,
+    oauthTotalsOnly,
+  };
+
+  if (guarded.unavailableTables.length > 0) {
+    const delivery = await readTenantObsDelivery(env, tenantId);
+    const unavailableTables: ObsUnavailableTableNote[] = guarded.unavailableTables.map((table) => ({
+      table,
+      status: "not_available_yet",
+      reason: `${SQL_TABLE_SPECS[table].physicalName} is defined in the SQL catalog but is not materialized in R2 Iceberg yet.`,
+    }));
+    const note = `Table(s) not available in Iceberg yet: ${guarded.unavailableTables.join(", ")}.`;
+    return boundSqlReply({
+      countName: "rows",
+      count: 0,
+      scope,
+      columns: [],
+      rows: [],
+      limit: guarded.limit,
+      truncated: false,
+      cut: false,
+      coverage: buildObsCoverage({
+        source: "iceberg",
+        truncated: false,
+        delivery,
+        oauthTotalsOnly,
+        unavailableTables,
+        note,
+      }),
+    }, opts.maxBytes);
+  }
+
+  const [basin, delivery, iceberg] = await Promise.all([
+    executeBasinSql(env, guarded.sql).catch(error => {
+      // Warehouse diagnostics can contain physical schema details or values from failed casts.
+      if (error?.code === "sql_query_rejected") throw apiError("sql_query_rejected", "Basin SQL rejected the query");
+      throw error;
+    }),
+    readTenantObsDelivery(env, tenantId),
+    readIcebergCoverage(env, tenantId, guarded.referencedTables),
+  ]);
+  const rowTruncated = basin.rows.length > guarded.limit;
+  const origin = normalizeHostedOrigin(opts.publicOrigin ?? "", env);
+  const rows = attachConsoleUrls(basin.rows.slice(0, guarded.limit), origin);
+  const missingStreams = guarded.referencedTables.filter((t) =>
+    (t === "runs" && delivery && !delivery.pipelineConfigured.runs)
+    || (t === "calls" && delivery && !delivery.pipelineConfigured.calls)
+    || (t === "errors" && delivery && !delivery.pipelineConfigured.errors),
+  );
+  const note = missingStreams.length
+    ? `Pipeline binding(s) not configured yet for: ${missingStreams.map((t) => `camelrun.${t}`).join(", ")}.`
+    : undefined;
+
+  return boundSqlReply({
+    countName: "rows",
+    count: rows.length,
+    scope,
+    columns: basin.schema,
+    rows,
+    limit: guarded.limit,
+    truncated: rowTruncated,
+    cut: rowTruncated,
+    coverage: buildObsCoverage({
+      source: "iceberg",
+      truncated: rowTruncated,
+      delivery,
+      iceberg,
+      oauthTotalsOnly,
+      note,
+    }),
+  }, opts.maxBytes);
+}
