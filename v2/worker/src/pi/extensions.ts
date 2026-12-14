@@ -2629,10 +2629,10 @@ export function createCamelRunDelegateExtension(
     const childStub = getAgentStub(env, childAgent.id);
     const stepIdempotencyKey = park ? park.plan.idempotencyKey : ids?.idempotencyKey;
     const startBody = {
+      admission: "queue" as const,
       ...(policy.keyScope ? { keyScope: policy.keyScope } : {}),
       prompt: args.prompt,
       wait: false,
-      admission: "queue" as const,
       ...(stepIdempotencyKey ? { idempotencyKey: stepIdempotencyKey } : {}),
       ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
     };
@@ -2972,7 +2972,8 @@ export function createCamelRunDelegateExtension(
         prompt: args.prompt,
         ...(parent?.keyScope ? { keyScope: parent.keyScope } : {}),
         whileRunning,
-        ...(args.wait ? {} : { admission: "queue" as const }),
+        // An inline wait holds the parent's slot and could otherwise wait on itself.
+        admission: args.wait ? "reject" : "queue",
         wait: Boolean(args.wait ?? false),
         ...(typeof api?.callId === "string" && api.callId.startsWith("wftool_")
           ? { idempotencyKey: `wf:${api.callId}` }

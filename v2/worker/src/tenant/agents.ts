@@ -16,7 +16,10 @@ import { referencesGitHubCredential, refuseGitHubRepos } from "../lib/github-rep
 import { type AgentIndexEntry, type AgentListEntry, type AgentListOptions, type AgentListPage, type PrepareAgentParams, type PreparedAgent, type SealedProviderRow, type TenantProfile, type VerifiedApiKey, extractAgentFeatureKeys, parsePaginationCursor } from "./shared.ts";
 import { ensureAbuseIdentity } from "./abuse.ts";
 import { readProfileOrNull, recordFirstApiKeyRun, requireProfile } from "./accounts.ts";
-import { claimAndScheduleAdmissionDrainSync, executeDrainPlan, hasPendingAdmissionQueueSync, hasQueuedAdmissionRowsSync, tryAcquireSlotFastPathSync, type DrainPlan } from "./admission-queue.ts";
+import {
+  assertAdmissionQueueNotFullSync, claimAndScheduleAdmissionDrainSync, executeDrainPlan, hasPendingAdmissionQueueSync,
+  admissionHeadSync, holdsAgentLease, refundRunTokenSync, tryAcquireSlotFastPathSync, wakeStatelessWaiter, type DrainPlan,
+} from "./admission-queue.ts";
 import { compatPutSync } from "./compat.ts";
 import { findSealedProviderRow, openProviderCredentials, verifyAgentTokenSync, verifyApiKeySync } from "./keys.ts";
 import { starterModelSettings } from "./ledger.ts";
@@ -55,10 +58,15 @@ export function upsertActiveLeaseSync(t: Tenant, runId: string, agentId: string,
   );
 }
 
-export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId: string, agentId: string, ttlMs = 600_000): { acquired: true; balanceUsd: number; active: number; limit: number } {
+export function acquireSlotSync(
+  t: Tenant, profile: TenantProfile | null, runId: string, agentId: string, ttlMs = 600_000,
+  opts?: { consumeRateToken?: boolean },
+): { acquired: true; balanceUsd: number; active: number; limit: number } {
   const limit = profile?.concurrencyLimit ?? 25;
   const balanceUsd = profile?.balanceUsd ?? 0;
   const now = Date.now();
+  const rate = opts?.consumeRateToken ? peekRateBucketSync(t, profile, RUNS_RATE_BUCKET_KEY, now) : null;
+  if (rate && rate.tokens < 1) throw new ApiError(429, "rate_limited", "Tenant rate limit exceeded");
   pruneExpiredLeases(t, now);
 
   const existingAgentLease = t.ctx.storage.sql
@@ -69,7 +77,12 @@ export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId:
     .toArray();
 
   const currentActive = countBusyAgentsUnprunedSync(t);
-  if (existingAgentLease.length === 0 && (currentActive >= limit || hasQueuedAdmissionRowsSync(t, now))) {
+  const head = admissionHeadSync(t, now);
+  const headCanUseSlot = Boolean(head && (currentActive < limit || holdsAgentLease(t, head.kind, head.agent_id)));
+  if (rate && headCanUseSlot && (existingAgentLease.length > 0 || currentActive < limit)) {
+    throw new ApiError(429, "rate_limited", "Tenant rate limit exceeded");
+  }
+  if (existingAgentLease.length === 0 && (currentActive >= limit || head)) {
     throw new ApiError(
       429,
       "concurrency_limit_exceeded",
@@ -77,6 +90,9 @@ export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId:
     );
   }
 
+  if (rate) {
+    writeRateBucketSync(t, RUNS_RATE_BUCKET_KEY, rate.tokens - 1, now);
+  }
   upsertActiveLeaseSync(t, runId, agentId, now, now + ttlMs);
 
   return {
@@ -87,7 +103,10 @@ export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId:
   };
 }
 
-export async function acquireSlot(t: Tenant, runId: string, agentId: string, ttlMs = 600_000, prefetchDefaultFor?: { keyScope: string | null }): Promise<{
+export async function acquireSlot(
+  t: Tenant, runId: string, agentId: string, ttlMs = 600_000,
+  prefetchDefaultFor?: { keyScope: string | null }, opts?: { consumeRateToken?: boolean },
+): Promise<{
     acquired: true; balanceUsd: number; active: number; limit: number; defaultModel?: string;
     prefetchedProvider?: { model: string; keyScope: string | null; credentials: ProviderCredentials | null };
   }> {
@@ -102,8 +121,9 @@ export async function acquireSlot(t: Tenant, runId: string, agentId: string, ttl
   const defaultModel = profile ? starterModelSettings(t, profile).defaultModel : concreteModelId("camelrun/default", t.env);
   // A delayed turn needs the credential for its scope at execution time. Read it with the lease.
   const prefetchedProvider = prefetchDefaultFor && await prefetchProvider(t, defaultModel, prefetchDefaultFor.keyScope);
+  const acquire = () => acquireSlotSync(t, profile, runId, agentId, ttlMs, opts);
   return {
-    ...acquireSlotSync(t, profile, runId, agentId, ttlMs),
+    ...(opts?.consumeRateToken ? t.ctx.storage.transactionSync(acquire) : acquire()),
     defaultModel,
     ...(prefetchedProvider && { prefetchedProvider }),
   };
@@ -161,6 +181,7 @@ export async function releaseSlot(
       drainPlan = claimAndScheduleAdmissionDrainSync(t, now);
     }
   });
+  wakeStatelessWaiter(t, runId, { status: "cancelled" });
   if (drainPlan) {
     t.ctx.waitUntil(executeDrainPlan(t, drainPlan));
   }
@@ -235,12 +256,15 @@ export async function claimTextRun(t: Tenant, key: string): Promise<void> {
   if (rows.length === 0) throw new ApiError(409, "duplicate_request", "This text run has already been requested");
 }
 
-export async function checkRateLimit(t: Tenant, bucketKey = "api", cost = 1): Promise<void> {
-  const profile = readProfileOrNull(t);
-  const capacity = Math.max(10, profile?.rateLimitRpm ?? 600);
-  const refillPerMs = capacity / 60_000;
-  const now = Date.now();
+export const RUNS_RATE_BUCKET_KEY = "runs";
 
+export function rateLimitCapacity(profile: Pick<TenantProfile, "rateLimitRpm"> | null): number {
+  return Math.max(10, profile?.rateLimitRpm ?? 600);
+}
+
+export function peekRateBucketSync(t: Tenant, profile: TenantProfile | null, bucketKey = "api", now = Date.now()) {
+  const capacity = rateLimitCapacity(profile);
+  const refillPerMs = capacity / 60_000;
   const row = t.ctx.storage.sql
     .exec<{ tokens: number; updated_at: number }>(
       `SELECT tokens, updated_at FROM rate_buckets WHERE bucket_key = ?1`,
@@ -248,25 +272,34 @@ export async function checkRateLimit(t: Tenant, bucketKey = "api", cost = 1): Pr
     )
     .toArray()[0];
 
-  let tokens = capacity;
-  if (row) {
-    const elapsed = Math.max(0, now - row.updated_at);
-    tokens = Math.min(capacity, row.tokens + elapsed * refillPerMs);
-  }
+  const tokens = row ? Math.min(capacity, row.tokens + Math.max(0, now - row.updated_at) * refillPerMs) : capacity;
+  return { tokens, capacity, refillPerMs };
+}
 
-  if (tokens < cost) {
-    throw new ApiError(429, "rate_limited", "Tenant rate limit exceeded");
-  }
-
-  tokens -= cost;
+export function writeRateBucketSync(t: Tenant, bucketKey: string, tokens: number, now: number): void {
   t.ctx.storage.sql.exec(
     `INSERT INTO rate_buckets (bucket_key, tokens, updated_at)
        VALUES (?1, ?2, ?3)
        ON CONFLICT(bucket_key) DO UPDATE SET tokens = excluded.tokens, updated_at = excluded.updated_at`,
     bucketKey,
-    tokens,
+    Math.max(0, tokens),
     now,
   );
+}
+
+export function nextRateTokenAtSync(t: Tenant, profile: TenantProfile | null, bucketKey = RUNS_RATE_BUCKET_KEY, cost = 1, now = Date.now()): number {
+  const { tokens, refillPerMs } = peekRateBucketSync(t, profile, bucketKey, now);
+  return tokens >= cost ? now : now + Math.ceil((cost - tokens) / refillPerMs);
+}
+
+export async function checkRateLimit(t: Tenant, bucketKey = "api", cost = 1): Promise<void> {
+  const profile = readProfileOrNull(t);
+  const now = Date.now();
+  const { tokens } = peekRateBucketSync(t, profile, bucketKey, now);
+  if (tokens < cost) {
+    throw new ApiError(429, "rate_limited", "Tenant rate limit exceeded");
+  }
+  writeRateBucketSync(t, bucketKey, tokens - cost, now);
 }
 
 // ---- 4. Definitions ----
@@ -445,7 +478,7 @@ export async function resolveAgent(t: Tenant, idOrKey: string): Promise<AgentInd
 /**
  * Single-RPC fast path for `PUT /v2/agents/:key`:
  * verifies tenant API key + loads optional definition & repo + upserts `agents_index`
- * inside one `transactionSync()`, plus pre-reads provider secret if `preacquireRunId` is set.
+ * inside one `transactionSync()`, plus pre-reads the provider secret for prompted runs.
  */
 export async function authorizeAndPrepareAgent(t: Tenant, params: PrepareAgentParams): Promise<PreparedAgent> {
   return prepareAgentUpsert(t, params, false);
@@ -628,10 +661,12 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
         slotAcquired = fast.acquired;
         if (fast.acquired) activeBusyAgents = fast.active;
       } else {
-        const slot = acquireSlotSync(t, profile, params.preacquireRunId, agentId);
+        const slot = acquireSlotSync(t, profile, params.preacquireRunId, agentId, undefined, { consumeRateToken: true });
         slotAcquired = true;
         activeBusyAgents = slot.active;
       }
+    }
+    if (params.preacquireRunId || typeof params.input.prompt === "string") {
       const lookup = getProviderLookupCandidates(t.env, concrete, keyScope);
       if (!lookup.isMock) {
         sealedProviderRow = findSealedProviderRow(t, lookup.candidates, keyScope);
@@ -659,13 +694,21 @@ export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, 
   if (txResult.slotAcquired && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
 
   let prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
-  if (params.preacquireRunId) {
+  if (params.preacquireRunId || typeof params.input.prompt === "string") {
     const row = txResult.sealedProviderRow;
-    prefetchedProvider = {
-      model: txResult.concrete,
-      keyScope: txResult.keyScope,
-      credentials: row && await openProviderCredentials(t, row),
-    };
+    try {
+      prefetchedProvider = {
+        model: txResult.concrete,
+        keyScope: txResult.keyScope,
+        credentials: row && await openProviderCredentials(t, row),
+      };
+    } catch (err) {
+      if (txResult.slotAcquired && params.preacquireRunId) {
+        refundRunTokenSync(t);
+        await releaseSlot(t, params.preacquireRunId).catch(() => {});
+      }
+      throw err;
+    }
   }
 
   return {
@@ -798,46 +841,32 @@ export async function authorizeAndPrepareRun(t: Tenant, params: AuthorizeAndPrep
     keyScope = params.keyScopeOverride?.trim() || null;
   }
 
+  const wantProvider = params.includeProviderCredentials ?? Boolean(params.preacquireRunId);
+  const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
+  const prefetchedProvider = wantProvider ? await prefetchProvider(t, concrete, keyScope) : undefined;
+
   // A run start is admitted here, in the same call, instead of by the agent's own admitAbuseRun round trip. Before
   // the slot: a refused run must not hold one. When allowQueue is true, check queue capacity first so a full queue
   // doesn't consume daily run quota.
   let slotAcquired = false;
   let activeBusyAgents: number | undefined;
   let runAdmitted = false;
-  if (params.preacquireRunId && params.allowQueue) {
-    const fast = tryAcquireSlotFastPathSync(t, profile, params.preacquireRunId, agentId);
-    slotAcquired = fast.acquired;
-    if (fast.acquired) activeBusyAgents = fast.active;
-    if (params.operation === "run") {
-      try {
-        (await ensureAbuseIdentity(t)).admitRun(params.preacquireRunId);
-        runAdmitted = true;
-      } catch (err) {
-        if (slotAcquired) {
-          t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, params.preacquireRunId);
-        }
-        throw err;
-      }
-    }
-    if (runAdmitted && auth.kind === "agent") recordFirstApiKeyRun(t, "agent_token");
-    else if (runAdmitted && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
-  } else {
-    if (params.operation === "run" && params.preacquireRunId) {
-      (await ensureAbuseIdentity(t)).admitRun(params.preacquireRunId);
+  const runId = params.preacquireRunId;
+  if (runId) {
+    const abuse = params.operation === "run" ? await ensureAbuseIdentity(t) : null;
+    if (params.allowQueue) assertAdmissionQueueNotFullSync(t);
+    if (abuse) {
+      abuse.admitRun(runId);
       runAdmitted = true;
     }
-    if (params.preacquireRunId) {
-      const slot = acquireSlotSync(t, profile, params.preacquireRunId, agentId);
-      if (runAdmitted && auth.kind === "agent") recordFirstApiKeyRun(t, "agent_token");
-      else if (runAdmitted && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
-      slotAcquired = true;
-      activeBusyAgents = slot.active;
-    }
+    const slot = t.ctx.storage.transactionSync(() => params.allowQueue
+      ? tryAcquireSlotFastPathSync(t, profile, runId, agentId)
+      : acquireSlotSync(t, profile, runId, agentId, undefined, { consumeRateToken: true }));
+    slotAcquired = slot.acquired;
+    if (slot.acquired) activeBusyAgents = slot.active;
+    if (runAdmitted && auth.kind === "agent") recordFirstApiKeyRun(t, "agent_token");
+    else if (runAdmitted && verifiedKey) recordFirstApiKeyRun(t, verifiedKey);
   }
-
-  const wantProvider = params.includeProviderCredentials ?? Boolean(params.preacquireRunId);
-  const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
-  const prefetchedProvider = wantProvider ? await prefetchProvider(t, concrete, keyScope) : undefined;
 
   return {
     auth,

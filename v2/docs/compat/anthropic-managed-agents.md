@@ -1355,8 +1355,11 @@ are `@anthropic-ai/sdk` 1.14.0's (`depl_…`, `drun_…`); the code is `worker/s
   (`anthropic-deployment:<id>`, created with the deployment and deleted when it is archived or deleted), through the
   same routes as a client: the same admission, slots, billing and the deployment's `budget` copied onto the session.
   A month at its monthly cap records `session_creation_rejected_error` (`monthly_cap_exceeded: …`) before any session
-  is made; a suspended account records `organization_disabled_error` and pauses the deployment; a rate limit records
-  `session_rate_limited_error`. A session whose first turn is refused is removed, so a run has a `session_id` or an
+  is made. A suspended account records `organization_disabled_error` and pauses the deployment. Turns that hit the
+  account's runs-per-minute or busy-agent limit enter the FIFO admission queue by default. A full queue returns
+  `429 admission_queue_full`, which the deployment records as `session_rate_limited_error`. If an accepted turn
+  waits an hour in the queue, the turn fails with `admission_queue_timeout`.
+  A session whose first turn is refused is removed, so a run has a `session_id` or an
   `error`, never both. Exhausted credits are the session's own: its turn fails with `insufficient_credits`, as for
   any session.
 - **Failures, as at Anthropic.** An archived or deleted agent archives the deployment and records no run. An archived

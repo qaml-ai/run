@@ -111,9 +111,11 @@ Every swarm also raises `swarm.completed`, `swarm.failed` or `swarm.cancelled` o
 
 ## Errors
 
-A refusal names what to do. `402 insufficient_credits` and `402 monthly_cap_exceeded` say nothing was started and that
-the account's person must add credit or raise the cap; a `429` says how long to wait and, for busy-agent limits, to
-lower `concurrency` or stop some tasks. A local agent should not retry those in a loop.
+At the account's runs-per-minute or busy-agent limit, swarm workers queue automatically in FIFO order.
+Keep polling the task. A full account queue returns `429 admission_queue_full`. Run requests that explicitly
+set `"admission": "reject"` can also return `429` immediately. Avoid retry loops.
+
+For `402 insufficient_credits` or `402 monthly_cap_exceeded`, ask the account owner to add credit or raise the cap.
 
 ## Not yet
 

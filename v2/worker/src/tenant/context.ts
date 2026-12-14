@@ -1,3 +1,4 @@
+import type { StatelessWaitOutcome } from "./admission-queue.ts";
 import type { AutoTopUp } from "../auto-top-up.ts";
 import type { AbuseControlsOptions, AbuseStatus, TenantAbuseControls } from "../abuse-controls.ts";
 import type { VaultOAuthTokenResult } from "../compat/vault-oauth.ts";
@@ -42,4 +43,7 @@ export interface TenantInternals {
   wagBroker: WagTokenBroker | null;
   /** Fast-path flag: false once a probe found `admission_queue` empty; set true on every enqueue. */
   mayHaveAdmissionQueue: boolean;
+  admissionAlarmDirty?: boolean;
+  readonly statelessAdmissionWaiters: Map<string, Set<(outcome: StatelessWaitOutcome) => void>>;
+  readonly statelessAdmissionFailures: Map<string, { code: string; message: string }>;
 }

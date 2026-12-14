@@ -4,6 +4,10 @@ export function errorLabel(code: string | undefined): string {
     case undefined:
     case "":
       return "Error";
+    case "admission_queue_timeout":
+      return "Queue wait timed out";
+    case "admission_queue_full":
+      return "Queue full";
     case "model_error":
       return "Model error";
     case "tool_error":

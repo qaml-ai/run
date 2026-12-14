@@ -26,7 +26,7 @@ import { assertByokInfraFunds, platformCreditReserve } from "../tenant/shared.ts
 import { isMockModel } from "../lib/runtime-env.ts";
 import { apiError, withTimeout } from "../lib/reliable.ts";
 import { resolveTenantByokProvider } from "../pi/models.ts";
-import { ApiError, emptyUsage, extractApiError, type AgentConfig, type Env, type PendingInputView, type ProviderCredentials, type RunFile, type RunRecord, type RunStatus, type RunUsage, type StartRunHints, type StartRunInput, type ToolCallSummary } from "../types.ts";
+import { ApiError, emptyUsage, extractApiError, parseAdmissionMode, type AgentConfig, type Env, type PendingInputView, type ProviderCredentials, type RunFile, type RunRecord, type RunStatus, type RunUsage, type StartRunHints, type StartRunInput, type ToolCallSummary } from "../types.ts";
 import { needsHeaderSealing } from "../lib/tool-header-seal.ts";
 import { readWatchableRuns } from "./alarm-sources.ts";
 import { parkWatchCutoff, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
@@ -286,9 +286,9 @@ export function waitForRunSettlement(t: Agent, runId: string): Promise<RunRecord
   if (isTerminalRunStatus(row.status) || row.status === "input_required") {
     return Promise.resolve(materializeRunRecord(t, runId));
   }
-  return new Promise<RunRecord>((resolve) => {
+  return new Promise<RunRecord>((resolve, reject) => {
     const list = t.runWaiters.get(runId) ?? [];
-    list.push(resolve);
+    list.push({ resolve, reject });
     t.runWaiters.set(runId, list);
   });
 }
@@ -311,9 +311,14 @@ export function notifyRunWaiters(t: Agent, runId: string, record?: RunRecord): v
   if (!waiters || waiters.length === 0) return;
   t.runWaiters.delete(runId);
   const rec = record ?? materializeRunRecord(t, runId);
-  for (const w of waiters) {
-    w(rec);
-  }
+  for (const w of waiters) w.resolve(rec);
+}
+
+function rejectRunWaiters(t: Agent, runId: string, err: unknown): void {
+  const waiters = t.runWaiters.get(runId);
+  if (!waiters) return;
+  t.runWaiters.delete(runId);
+  for (const w of waiters) w.reject(err);
 }
 
 const UNUSED_SLOT_RELEASE_ALARM_FALLBACK_MS = 5_000;
@@ -602,13 +607,17 @@ function storePreRunHints(
         runId,
       )
       .toArray().length > 0;
+  const { waitForQueued: _wfq, ...cleanHints } = hints;
   if (queuedBehind && requestsDefaultModel(cfg.model)) {
-    t.preRunHints.set(runId, { runId, preacquiredSlot: hints.preacquiredSlot, refreshSlot: true });
+    t.preRunHints.set(runId, {
+      runId, preacquiredSlot: hints.preacquiredSlot, refreshSlot: true,
+      ...(hints.queueReason !== undefined ? { queueReason: hints.queueReason, queueWaitMs: hints.queueWaitMs } : {}),
+    });
   } else if (queuedBehind) {
-    const { prefetchedBilling: _b, prefetchedBalanceUsd: _bal, ...freshBillingHints } = hints;
+    const { prefetchedBilling: _b, prefetchedBalanceUsd: _bal, ...freshBillingHints } = cleanHints;
     t.preRunHints.set(runId, freshBillingHints);
   } else {
-    t.preRunHints.set(runId, hints);
+    t.preRunHints.set(runId, cleanHints);
   }
 }
 
@@ -623,10 +632,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   const cfg = t.requireConfig();
   const prompt = String(body.prompt ?? "");
   const whileRunning = body.whileRunning === "steer" ? "steer" : "queue";
-  if (body.admission !== undefined && body.admission !== "reject" && body.admission !== "queue") {
-    throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
-  }
-  const admission = body.admission ?? "reject";
+  const admission = parseAdmissionMode(body.admission);
   const wait = body.wait !== undefined ? Boolean(body.wait) : true;
   // 0 = unlimited turns (stored in NOT NULL max_steps column for backwards-compatible DO SQLite schema);
   // explicit positive maxSteps still enforces a per-run turn cap (any positive integer).
@@ -691,7 +697,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     if (existing[0]) {
       releaseUnusedPreacquiredHint(t, cfg.tenantId, hints);
       if (
-        (!wait || (admission === "queue" && !hints?.waitForQueued)) &&
+        !wait &&
         existing[0].status === "queued" &&
         (existing[0].admission_state === "waiting_slot" || existing[0].admission_state === "enqueuing")
       ) {
@@ -782,9 +788,8 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   }
 
   const runId = hints?.runId ?? randomId("run", 8);
-  const useTenantQueue = admission === "queue" && !hints?.preacquiredSlot;
-
-  if (useTenantQueue) {
+  // A steer without a target becomes a new run and has no Worker-side preacquisition.
+  if (!hints?.preacquiredSlot) {
     // Also guard BYOK runs with zero funds so an unfunded BYOK tenant cannot queue unbounded runs.
     const resolvedCfg = await engine.resolveDefaultConfig(cfg, hints?.defaultModel);
     if (!isMockModel(resolvedCfg.model) && !platformCreditReserve(t.env, cfg.tenantId)) {
@@ -826,6 +831,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         agentId: cfg.id,
         keyScope,
         model: resolvedCfg.model,
+        ...(admission === "reject" ? { allowQueue: false } : {}),
         skipAbuseAdmit: Boolean(hints?.runAdmitted && hints.runId === runId),
         includeProviderCredentials: !hints?.prefetchedProvider,
       });
@@ -846,6 +852,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
             await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId);
           } catch (abuseErr) {
             deleteQueuedRunTx(t, runId, "status = 'queued'");
+            rejectRunWaiters(t, runId, abuseErr);
             throw abuseErr;
           }
         }
@@ -862,6 +869,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
       }
 
       deleteQueuedRunTx(t, runId, "status = 'queued' AND admission_state = 'enqueuing'");
+      rejectRunWaiters(t, runId, err);
       throw err;
     } finally {
       t.enqueuingRuns.delete(runId);
@@ -882,7 +890,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         const current = readRunRowOrNull(t, runId);
         if (!current || isTerminalRunStatus(current.status)) {
           releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId, preacquiredSlot: true });
-        } else if (wait && hints?.waitForQueued) {
+        } else if (wait) {
           return waitForRunSettlement(t, runId);
         }
         return current ? materializeRunRecordFromRow(t, current, cfg) : materializeRunRecord(t, runId);
@@ -892,9 +900,10 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         queueMode: cfg.queue.mode,
         queuedAt: adm.queuedAt,
         queuePosition: adm.queuePosition,
+        ...(adm.reason ? { reason: adm.reason } : {}),
       });
       if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live" });
-      if (wait && hints?.waitForQueued) {
+      if (wait) {
         return waitForRunSettlement(t, runId);
       }
       const row = readRunRowOrThrow(t, runId);
@@ -1589,7 +1598,7 @@ export async function startDelegatedRun(t: Agent, body: StartRunInput, parent: {
   if (parent.tenantId !== cfg.tenantId) {
     throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only delegate within its own tenant");
   }
-  const rec = await t.startRun({ ...body, wait: false, admission: body.admission ?? "queue" });
+  const rec = await t.startRun({ ...body, wait: false });
   if (!isParentWaitSettled(rec.status)) watchRunForParent(t, rec.id, parent, cfg.tenantId);
   return rec;
 }
@@ -1915,6 +1924,8 @@ export async function admitQueuedRun(
   hints?: {
     defaultModel?: string;
     balanceUsd?: number;
+    queueReason?: "concurrency" | "rate_limit";
+    queueWaitMs?: number;
     prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
   },
 ): Promise<{ ok: true; status: "started" | "already_started" } | { ok: false; reason: "gone" | "already_terminal" }> {
@@ -1963,6 +1974,7 @@ export async function admitQueuedRun(
         preacquiredSlot: true,
         defaultModel: hints?.defaultModel,
         prefetchedBalanceUsd: hints?.balanceUsd,
+        ...(hints?.queueReason !== undefined ? { queueReason: hints.queueReason, queueWaitMs: hints.queueWaitMs } : {}),
         prefetchedProvider: hints?.prefetchedProvider,
       },
       {

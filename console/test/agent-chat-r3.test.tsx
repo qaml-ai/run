@@ -91,6 +91,40 @@ describe("agent header follows a run's start (O08)", () => {
   });
 });
 
+it("shows an idle agent's queued prompt until the stream reports run_started", async () => {
+  const queued = run("run_queued", { status: "queued", queuedAt: Date.now(), endedAt: undefined });
+  let sent = false;
+  let events: ReadableStreamDefaultController<Uint8Array>;
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === `${agentApi}/runs`) {
+      if (init?.method === "POST") {
+        sent = true;
+        return Response.json(queued, { status: 202 });
+      }
+      return json({ cursor: 1, activeRunId: null, runs: sent ? [queued] : [] });
+    }
+    if (path.startsWith(`${agentApi}/history`)) return json({ messages: [], compaction: null });
+    if (path === `${agentApi}/inputs`) return json({ runs: [] });
+    if (path.startsWith(`${agentApi}/events?`)) {
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) { events = controller; },
+      }), { headers: { "Content-Type": "text/event-stream" } });
+    }
+    return json({});
+  }));
+
+  render(<ConsoleAgentChat agentId="agt_1" repoId={null} branch="refs/heads/main" />);
+  fireEvent.click(await screen.findByRole("button", { name: CHAT_STARTERS[0] }));
+  expect(await screen.findByText("Queued…")).toBeTruthy();
+  expect(screen.queryByText(/Working…/)).toBeNull();
+
+  const event = { seq: 2, runId: queued.id, type: "run_started", data: {}, createdAt: Date.now() };
+  events!.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+  expect(await screen.findByText("Working…")).toBeTruthy();
+  expect(screen.queryByText("Queued…")).toBeNull();
+  expect(screen.queryByText(/more queued/)).toBeNull();
+});
+
 describe("empty chat suggestions (O09)", () => {
   it("offers first messages that suit any agent, never its own instructions, and sends the one you pick", async () => {
     const sent: unknown[] = [];

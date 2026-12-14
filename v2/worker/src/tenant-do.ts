@@ -114,6 +114,9 @@ export class TenantDO extends DurableObject<Env> {
   /** Vault `wag` credentials' access tokens, per (credential, agent), in memory only (credentials/wag-exchange.ts). */
   private wagBroker: WagTokenBroker | null = null;
   private mayHaveAdmissionQueue = true;
+  private admissionAlarmDirty = false;
+  private readonly statelessAdmissionWaiters = new Map<string, Set<(outcome: admissionQueue.StatelessWaitOutcome) => void>>();
+  private readonly statelessAdmissionFailures = new Map<string, { code: string; message: string }>();
   private ensureSql(): void { return runtime.ensureSql(tenant(this)); }
   initTenant(input: Parameters<typeof accounts.initTenant>[1]): Promise<TenantProfile> { return accounts.initTenant(tenant(this), input); }
   getMonthSpendUsd(now = Date.now()): number { return ledger.getMonthSpendUsd(tenant(this), now); }
@@ -291,13 +294,22 @@ export class TenantDO extends DurableObject<Env> {
   getInfraCredit(): Promise<InfraCreditRecord | null> { return ledger.getInfraCredit(tenant(this)); }
   grantInfraCredit(input: Parameters<typeof ledger.grantInfraCredit>[1]): Promise<InfraCreditRecord> { return ledger.grantInfraCredit(tenant(this), input); }
   settleUsage(input: Parameters<typeof ledger.settleUsage>[1]): Promise<{ settled: true; infraCoveredUsd?: number }> { return ledger.settleUsage(tenant(this), input); }
-  acquireSlot(runId: string, agentId: string, ttlMs = 600_000, prefetchDefaultFor?: { keyScope: string | null }): ReturnType<typeof agents.acquireSlot> { return agents.acquireSlot(tenant(this), runId, agentId, ttlMs, prefetchDefaultFor); }
+  acquireSlot(runId: string, agentId: string, ttlMs = 600_000, prefetchDefaultFor?: { keyScope: string | null }, opts?: { consumeRateToken?: boolean }): ReturnType<typeof agents.acquireSlot> { return agents.acquireSlot(tenant(this), runId, agentId, ttlMs, prefetchDefaultFor, opts); }
   renewSlot(runId: string, agentId: string, ttlMs = 600_000): Promise<{ expiresAt: number }> { return agents.renewSlot(tenant(this), runId, agentId, ttlMs); }
   releaseSlot(runId: string, reportOpts?: agents.ReleaseSlotReportOpts): Promise<agents.ReleaseSlotResult> {
     return agents.releaseSlot(tenant(this), runId, reportOpts);
   }
   acquireOrEnqueueRun(input: Parameters<typeof admissionQueue.acquireOrEnqueueRun>[1]): ReturnType<typeof admissionQueue.acquireOrEnqueueRun> {
     return admissionQueue.acquireOrEnqueueRun(tenant(this), input);
+  }
+  acquireOrEnqueueStatelessRun(input: Parameters<typeof admissionQueue.acquireOrEnqueueStatelessRun>[1]) {
+    return admissionQueue.acquireOrEnqueueStatelessRun(tenant(this), input);
+  }
+  confirmStatelessAdmission(runId: string) {
+    return admissionQueue.confirmStatelessAdmission(tenant(this), runId);
+  }
+  waitForQueuedStatelessRun(runId: string, waitSliceMs?: number) {
+    return admissionQueue.waitForQueuedStatelessRun(tenant(this), runId, waitSliceMs);
   }
   getAdmissionQueuePosition(runId: string): ReturnType<typeof admissionQueue.getAdmissionQueuePosition> {
     return admissionQueue.getAdmissionQueuePosition(tenant(this), runId);

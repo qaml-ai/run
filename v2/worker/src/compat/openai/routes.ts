@@ -1770,6 +1770,7 @@ async function deliverExistingSession(env: Env, o: AutomationOccurrence, d: Auto
   const format = doc.config.text.format;
   try {
     await stub.startRun({
+      admission: "queue",
       prompt: String((d.automation.target as Json).instructions),
       wait: false,
       whileRunning: "queue",

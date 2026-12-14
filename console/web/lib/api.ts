@@ -351,6 +351,8 @@ export interface RunRecord {
   startedAt: number;
   endedAt?: number;
   status: RunStatus;
+  queuedAt?: number;
+  queuePosition?: number;
   text: string;
   output: unknown;
   batchedInto: string | null;

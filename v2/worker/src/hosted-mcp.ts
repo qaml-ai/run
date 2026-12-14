@@ -1057,7 +1057,7 @@ export async function followAndSummarizeRun(
     ...summarizeRun(agent, current),
     taskId: runTaskId(agent.key, current.id),
     ...pickDefined(events),
-    ...(isRunInFlight(current.status) ? stillRunningFields(agent.key, current.id, waitMs) : {}),
+    ...(isRunInFlight(current.status) ? stillRunningFields(agent.key, current.id, waitMs, current.status) : {}),
     ...shape.extend?.(current),
   }, MAX_RUN_REPLY_BYTES, shape.wrap);
 }
@@ -1081,6 +1081,8 @@ function summarizeRun(agent: { id: string; key: string }, run: RunRecord): Recor
     agentKey: agent.key,
     runId: run.id,
     status: run.status,
+    queuedAt: run.queuedAt,
+    queuePosition: run.status === "queued" ? run.queuePosition : undefined,
     text: run.text || undefined,
     output: run.output ?? undefined,
     usage: run.usage,

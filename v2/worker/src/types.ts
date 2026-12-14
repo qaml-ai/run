@@ -733,7 +733,7 @@ export interface AgentUpsertInput {
   prompt?: string;
   idempotencyKey?: string;
   whileRunning?: "queue" | "steer";
-  /** Over the tenant's busy-agents limit: `"reject"` (default, 429) or `"queue"` (202, FIFO per tenant). */
+  /** Queue by default at the tenant rate or concurrency limit. Use `"reject"` for an immediate 429. */
   admission?: RunAdmissionMode;
   wait?: boolean;
   outputSchema?: Record<string, unknown> | null;
@@ -749,6 +749,12 @@ export interface AgentUpsertInput {
 }
 
 export type RunAdmissionMode = "reject" | "queue";
+
+export function parseAdmissionMode(raw: unknown): RunAdmissionMode {
+  if (raw === undefined || raw === "queue") return "queue";
+  if (raw === "reject") return "reject";
+  throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
+}
 
 export type RunStatus =
   | "queued"
@@ -923,7 +929,7 @@ export interface StartRunInput {
   files?: RunFile[];
   idempotencyKey?: string;
   whileRunning?: "queue" | "steer";
-  /** Over the tenant's busy-agents limit: `"reject"` (default, 429) or `"queue"` (202, FIFO per tenant). */
+  /** Queue by default at the tenant rate or concurrency limit. Use `"reject"` for an immediate 429. */
   admission?: RunAdmissionMode;
   wait?: boolean;
   outputSchema?: Record<string, unknown> | null;
@@ -1000,6 +1006,8 @@ export function accountSettingsPatch(body: unknown): AccountSettingsPatch {
 }
 
 export interface StartRunHints {
+  /** Deferred rollout compatibility. New AgentDOs always wait for queued runs when wait is true. */
+  waitForQueued?: boolean;
   /** Concrete account default at admission. Older TenantDOs omit it. */
   defaultModel?: string;
   runId?: string;
@@ -1015,8 +1023,8 @@ export interface StartRunHints {
   runAdmitted?: boolean;
   /** Busy agent count reported by `TenantDO.acquireSlot` at run admission (used by `"auto"` VM prewarm burst gating). */
   activeBusyAgents?: number;
-  /** Internal: when `admission: "queue"` and `wait: true`, await settlement instead of returning `queued` (used by `wf.agent`). */
-  waitForQueued?: boolean;
+  queueReason?: "concurrency" | "rate_limit";
+  queueWaitMs?: number;
 }
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";

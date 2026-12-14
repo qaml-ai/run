@@ -982,6 +982,7 @@ const ERROR_CODES: Record<string, string> = {
   monthly_cap_exceeded: "organization_spend_limit_exceeded",
   model_price_unknown: "invalid_request",
   rate_limited: "rate_limit_exceeded",
+  admission_queue_timeout: "rate_limit_exceeded",
   context_length_exceeded: "context_length_exceeded",
   // The model kept stopping at its output token limit with no answer (length-guard.ts); OpenAI's own name for that stop.
   max_output_tokens: "max_output_tokens",

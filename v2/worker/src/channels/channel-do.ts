@@ -1045,6 +1045,7 @@ export class ChannelDO extends DurableObject<Env> {
       };
       this.throwIfOff();
       const run: RunRecord = await agentStub.startRun({
+        admission: "queue",
         prompt: framePrompt(event, origin, notes, trigger, this.threadOf(cfg, event, target)),
         actor: `channel:${cfg.adapter}:${event.sender.id}`,
         idempotencyKey: `channel:${cfg.id}:${event.id}`,

@@ -75,6 +75,29 @@ export async function buildSplit({ entryPoints = { index: join(V2, "worker/src/i
           return { loader: "json", contents: JSON.stringify({ settings }) };
         });
       },
+    }, {
+      name: "compact-disposable-domains",
+      setup(builder) {
+        builder.onLoad({ filter: /disposable-email-domains\.ts$/ }, ({ path }) => {
+          if (path !== join(V2, "worker/src/data/disposable-email-domains.ts")) return;
+          const src = readFileSync(path, "utf8");
+          const list = JSON.parse(src.slice(src.indexOf("["), src.lastIndexOf("]") + 1));
+          // Group shared suffixes, then store one base-36 digit for the prefix shared with the previous line.
+          const rev = list.map((d) => d.split(".").reverse().join(".")).sort();
+          let prev = "";
+          const packed = rev.map((s) => {
+            let p = 0;
+            while (p < prev.length && p < s.length && p < 35 && prev[p] === s[p]) p++;
+            prev = s;
+            return p.toString(36) + s.slice(p);
+          }).join("\n");
+          if (!packed) return { loader: "js", contents: "export const disposableEmailDomains=[];" };
+          const contents =
+            `let p="";export const disposableEmailDomains=${JSON.stringify(packed)}.split("\\n").map(l=>` +
+            `(p=p.slice(0,parseInt(l[0],36))+l.slice(1)).split(".").reverse().join("."));`;
+          return { loader: "js", contents };
+        });
+      },
     }],
     metafile: true,
     logLevel: "warning",
