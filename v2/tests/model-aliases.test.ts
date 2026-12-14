@@ -1,3 +1,5 @@
+import { camelModelFor } from "../worker/src/compat/anthropic/mapping.ts";
+import { camelModel } from "../worker/src/compat/openai/mapping.ts";
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import {
@@ -74,4 +76,22 @@ test("camelrun/default is admitted and billed as the model it runs on", async ()
   assert.equal(cost, 0.6);
   assert.equal(costSource, "openrouter");
   assert.notEqual(cost, calculatePiCostUsd(DEFAULT_MODEL_ID, 1_000_000, 1_000_000));
+});
+
+test("ds-flash passes both facades and selects only OpenRouter credentials", () => {
+  const alias = "camelrun/ds-flash";
+  const modelId = "deepseek/deepseek-v4.1-flash-1214";
+  for (const model of [alias, camelModel(alias), camelModelFor(alias, false), camelModelFor(alias, true)]) {
+    assert.equal(expandModelAlias(model), "openrouter/" + modelId);
+    assert.deepEqual(parsePiModelRef(model), { provider: "openrouter", modelId });
+    assert.deepEqual(getProviderLookupCandidates({} as never, model).candidates, ["openrouter"]);
+  }
+  assert.deepEqual(getProviderLookupCandidates({} as never, "deepseek/deepseek-flash").candidates, ["deepseek"]);
+  for (const suffix of ["", ":nitro", ":vetted"]) {
+    const old = "deepseek/deepseek-v4.1-flash-1017" + suffix;
+    assert.deepEqual(parsePiModelRef("openrouter/" + old), { provider: "openrouter", modelId: old });
+  }
+  for (const bare of ["deepseek-flash", "ds-flash", "unknown-model"]) {
+    assert.throws(() => parsePiModelRef(bare), { status: 400, code: "model_provider_required" });
+  }
 });

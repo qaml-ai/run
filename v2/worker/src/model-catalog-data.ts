@@ -158,6 +158,7 @@ const STATIC_CATALOG_ROWS: readonly CompactModelRow[] = [
   ["openrouter","deepseek/deepseek-v4-pro",1,1048576,393216,0,1.6,3.2,0.135],
   ["openrouter","deepseek/deepseek-v4-pro-0813",1,1048576,943718,0,0.115,4,0.11],
   ["openrouter","deepseek/deepseek-v4.1-flash-1017",1,1048576,131072,1,0.15,0.6,0.003],
+  ["openrouter","deepseek/deepseek-v4.1-flash-1214",1,1048576,393216,1,0.15,0.6,0.003],
   ["openrouter","deepseek/deepseek-v4.1-flash:batch",1,1048576,384000,1,0.05,0.15,0.004],
   ["openrouter","dots-studio/dots-3-note-preview:free",1,512000,460800,1,0,0],
   ["openrouter","elorian/glimpse",1,262144,256000,1,0.6,3,0.06],

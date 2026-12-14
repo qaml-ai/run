@@ -109,7 +109,7 @@ older grants and unused codes that predate the change and have no account ID.
   credit pays for (`starterCreditModel` is set then). `agents` counts every agent of the account: those that follow
   the default, those with a model of their own, and how many of those use a model key set. `PATCH` takes `{ "defaultModel": "<model id>" | null }`; a field
   left out is unchanged. The id must be in `GET /v2/models` and available to the account itself (a key in a model key
-  set does not count); `camelrun/fast` and `camelrun/strong` work, `camelrun/default` does not (use `null`). Errors:
+  set does not count); `camelrun/fast`, `camelrun/strong` and `camelrun/ds-flash` work, `camelrun/default` does not (use `null`). Errors:
   `400 invalid_request`, `400 model_not_found`, `400 model_unavailable` (with `unavailableReason`, as in
   `GET /v2/models`), `400 model_retired` (a model its provider retired; `replacement` names the model to use, which is
   never used for you), `503 settings_unavailable` while the account's runtime is still updating after a deploy. When the
@@ -303,14 +303,14 @@ older grants and unused codes that predate the change and have no account ID.
     before. For up to a day after a deploy, an account whose data still runs older code answers a create-only `PUT`
     with `503 create_only_unavailable` and saves nothing.
 - `GET /v2/models` (scope `models:read` or `agent:read`): the models the account can use now, as one array of full
-  objects `{ id, provider, modelId, reasoning, contextWindow, maxTokens, input, cost, pricingNote?, pricingUrl?, available, unavailableReason? }`
-  (`cost` in USD per million tokens, or `null` for `openrouter/*` models with `pricingNote: "At cost via OpenRouter"` and `pricingUrl: "https://openrouter.ai/models"`). Filters, all optional: `provider`, `q` (case-insensitive text the id must
+  objects `{ id, aliases?, provider, modelId, reasoning, contextWindow, maxTokens, input, cost, pricingNote?, pricingUrl?, available, unavailableReason? }`
+  (`cost` in USD per million tokens, or `null` for `openrouter/*` models with `pricingNote: "At cost via OpenRouter"` and `pricingUrl: "https://openrouter.ai/models"`). Filters, all optional: `provider`, `q` (case-insensitive text the id or an alias must
   contain), `reasoning=true|false`, `keyScope`, and `include=unavailable` (or `available=false`) to add the models the
   account cannot use, each with its `unavailableReason` (see docs/guides/models-and-keys.md). `?limit=` or `?cursor=`
   opts into a page instead of the array: `{ defaultModel, total, nextCursor?, models }`, `limit` 1–100 (larger is
   capped at 100, default 30), `nextCursor` passed back as `cursor` (absent on the last page), `total` the count that
   match the filters, `defaultModel` the model an agent that names none runs on. `detail=false` (paged or not) gives compact
-  entries `{ id, provider, modelId, reasoning, contextWindow, cost: { input, output } | null, pricingNote?, pricingUrl?, available, unavailableReason?,
+  entries `{ id, aliases?, provider, modelId, reasoning, contextWindow, cost: { input, output } | null, pricingNote?, pricingUrl?, available, unavailableReason?,
   replacement? }`. A page is an offset in catalog order, so it can shift if your provider keys change while you page.
   A bad `limit`, `reasoning` or `detail` is `400 invalid_request`; a bad `cursor` is `400 invalid_cursor`. Hosted MCP
   `list_models` takes `provider`, `query`, `reasoning`, `available`, `keyScope`, `limit`, `cursor` and `detail` and always returns

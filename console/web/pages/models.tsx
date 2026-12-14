@@ -597,7 +597,7 @@ function ModelList({ models, own, keySet, onAddKey }: {
       .filter(model =>
         (provider === "all" || model.provider === provider) &&
         (show === "all" || model.available) &&
-        (!search || `${model.id} ${providerName(model.provider)}`.toLowerCase().includes(search)))
+        (!search || `${model.id} ${model.aliases?.join(" ") ?? ""} ${providerName(model.provider)}`.toLowerCase().includes(search)))
       // Usable models first; otherwise the API's order. (Array.sort is stable.)
       .sort((a, b) => Number(b.available) - Number(a.available)),
     [models, provider, show, search],
@@ -666,7 +666,7 @@ function ModelList({ models, own, keySet, onAddKey }: {
                         />
                       </div>
                       <TableMeta>
-                        {[providerName(model.provider), model.reasoning && "Reasoning", model.input.includes("image") && "Reads images"].filter(Boolean).join(" · ")}
+                        {[providerName(model.provider), ...(model.aliases ?? []), model.reasoning && "Reasoning", model.input.includes("image") && "Reads images"].filter(Boolean).join(" · ")}
                         {/* Below 1024px the Max output column gives its width to the id, and says it here. */}
                         {model.maxTokens ? <span className="lg:hidden"> · {formatTokens(model.maxTokens)} max output</span> : null}
                       </TableMeta>

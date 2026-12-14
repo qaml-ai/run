@@ -797,6 +797,7 @@ export interface ModelInfo {
   id: string;
   provider: string;
   available: boolean;
+  aliases?: string[];
   pricingNote?: string;
   pricingUrl?: string;
   unavailableReason?: string;

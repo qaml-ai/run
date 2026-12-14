@@ -5,7 +5,7 @@ import {
   type ModelCostTier,
   type V2ModelCatalogEntry,
 } from "./model-catalog-data.ts";
-import { DEFAULT_MODEL_ID, modelRetirement } from "./model-ids.ts";
+import { DEFAULT_MODEL_ID, modelRetirement, VIRTUAL_MODEL_ALIASES } from "./model-ids.ts";
 import { modelUnavailableReason, type ModelUnavailableReason } from "./model-availability.ts";
 import { ensureOpenRouterPrices } from "./pi/openrouter-prices.ts";
 import { parsePaginationCursor } from "./tenant/shared.ts";
@@ -21,6 +21,7 @@ export interface V2ModelView extends Omit<V2ModelCatalogEntry, "contextWindow" |
   /** Null only for a tenant's alias it declared nothing about. */
   contextWindow: number | null;
   maxTokens: number | null;
+  aliases?: string[];
   pricingNote?: string;
   pricingUrl?: string;
   available: boolean;
@@ -35,7 +36,7 @@ export interface V2ModelFilters {
   provider?: string | null;
   availableOnly?: boolean;
   keyScope?: string | null;
-  /** Case-insensitive substring of the id (which ends in the provider's model id), e.g. "luna" or "gpt-6". */
+  /** Case-insensitive substring of the id or an alias, e.g. "luna" or "gpt-6". */
   query?: string | null;
   /** Only models with (true) or without (false) reasoning support. */
   reasoning?: boolean | null;
@@ -59,11 +60,18 @@ export async function listV2Models(
   ]);
   const configured = new Set(tenantProviders.map((p) => p.provider.toLowerCase()));
 
+  // Only fixed aliases. camelrun/default depends on the account and deployment.
+  const aliases = new Map<string, string[]>();
+  for (const [id, target] of Object.entries(VIRTUAL_MODEL_ALIASES)) {
+    if (id !== "camelrun/default") aliases.set(target, [...(aliases.get(target) ?? []), id]);
+  }
   const models: V2ModelView[] = v2ModelCatalog().map((m) => {
+    const names = aliases.get(m.id);
     const reason = modelUnavailableReason(m, env, configured, keyScope);
     const retirement = reason === "model_retired" ? modelRetirement(m.id) : undefined;
     return {
       ...m,
+      ...(names ? { aliases: names } : {}),
       ...(m.provider === "openrouter" ? { pricingNote: OPENROUTER_PRICING_NOTE, pricingUrl: OPENROUTER_PRICING_URL } : {}),
       available: !reason,
       ...(reason ? { unavailableReason: reason } : {}),
@@ -99,7 +107,7 @@ export async function listV2Models(
     (m) =>
       (!providerFilter || m.provider === providerFilter) &&
       (!availableOnly || m.available) &&
-      (!query || m.id.toLowerCase().includes(query)) &&
+      (!query || m.id.toLowerCase().includes(query) || m.aliases?.some(a => a.includes(query))) &&
       (reasoning === null || m.reasoning === reasoning),
   );
 }
@@ -116,7 +124,7 @@ export const MODELS_PAGE_MAX = 100;
 /** The fields an agent needs to pick a model (`cost` is null with `pricingNote` for OpenRouter). */
 export type V2ModelCompactView = Pick<
   V2ModelView,
-  "id" | "provider" | "modelId" | "reasoning" | "contextWindow" | "pricingNote" | "pricingUrl" | "available" | "unavailableReason" | "replacement"
+  "id" | "aliases" | "provider" | "modelId" | "reasoning" | "contextWindow" | "pricingNote" | "pricingUrl" | "available" | "unavailableReason" | "replacement"
 > & {
   cost: { input: number; output: number } | null;
 };
@@ -124,6 +132,7 @@ export type V2ModelCompactView = Pick<
 export function compactModelView(m: V2ModelView): V2ModelCompactView {
   return {
     id: m.id,
+    ...(m.aliases ? { aliases: m.aliases } : {}),
     provider: m.provider,
     modelId: m.modelId,
     reasoning: m.reasoning,

@@ -345,9 +345,10 @@ describe("provider keys", () => {
 
   it("displays 'At cost via OpenRouter' linking to openrouter.ai/models for OpenRouter models", async () => {
     const deepseek: Model = {
-      id: "openrouter/deepseek/deepseek-v4.1-flash",
+      id: "openrouter/deepseek/deepseek-v4.1-flash-1214",
+      aliases: ["camelrun/ds-flash"],
       provider: "openrouter",
-      modelId: "deepseek/deepseek-v4.1-flash",
+      modelId: "deepseek/deepseek-v4.1-flash-1214",
       input: ["text"],
       cost: null,
       pricingNote: "At cost via OpenRouter",
@@ -356,6 +357,7 @@ describe("provider keys", () => {
     };
     renderModels([deepseek]);
     const row = within(await screen.findByRole("row", { name: /openrouter\/deepseek\/deepseek-v4\.1-flash/ }));
+    expect(row.getByText(/camelrun\/ds-flash/)).toBeTruthy();
     const links = row.getAllByRole("link", { name: "At cost via OpenRouter" });
     expect(links.length).toBeGreaterThanOrEqual(1);
     for (const link of links) {
@@ -364,8 +366,12 @@ describe("provider keys", () => {
     expect(await row.findByRole("cell", { name: "Included" })).toBeTruthy();
 
     cleanup();
-    render(<ModelCombobox value="" onChange={() => {}} models={[deepseek]} aria-label="Pick model" />);
+    const pick = vi.fn();
+    render(<ModelCombobox value="" onChange={pick} models={[deepseek]} aria-label="Pick model" />);
     fireEvent.click(screen.getByRole("combobox", { name: "Pick model" }));
-    expect(await screen.findByText("At cost via OpenRouter")).toBeTruthy();
+    const alias = await screen.findByRole("option", { name: /camelrun\/ds-flash/ });
+    expect(within(alias).getByText("At cost via OpenRouter")).toBeTruthy();
+    fireEvent.click(alias);
+    expect(pick).toHaveBeenCalledWith("camelrun/ds-flash");
   });
 });
