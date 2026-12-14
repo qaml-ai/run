@@ -315,7 +315,6 @@ const MCP_RESOURCE_NOT_FOUND = -32002;
 // Public guides and reference pages share concise topics. Keep unknown paths unknown.
 const DOC_ALIASES: Partial<Record<CamelRunDocTopic, string[]>> = {
   index: ["", "readme", "llms.txt", "llms-full.txt"],
-  observability: ["users", "goals", "customer-events"],
   overview: [
     "quickstart", "concepts", "compatibility", "pricing", "production", "apply", "errors", "events", "limits", "sdk",
     "terraform", "end-user-auto-top-up", "end-user-credits", "migrate-from-bedrock-agentcore",
@@ -328,7 +327,7 @@ const DOC_ALIASES: Partial<Record<CamelRunDocTopic, string[]>> = {
     "voice-calls", "voice", "webhooks",
   ],
   camelfs: ["repos", "files", "computers"],
-  observability: ["otel"],
+  observability: ["otel", "users", "goals", "customer-events"],
   schedules: ["monitors", "triggers"],
   auth: ["vault", "github-apps", "models-and-keys", "proxied-credentials", "workload-authorization-grants"],
   workflows: ["camelrun-workflows/skill"],

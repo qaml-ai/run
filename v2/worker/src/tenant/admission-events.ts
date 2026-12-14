@@ -3,7 +3,7 @@ import { recordCamelRunAnalytics } from "../analytics.ts";
 import { buildIssueKey, normalizeError } from "../observability/error-normalizer.ts";
 import { buildErrorRecord } from "../observability/records.ts";
 import { enqueueObsRecords } from "./obs-outbox.ts";
-import { normalizeActorValue } from "./users.ts";
+import { normalizeActorValue } from "./obs-schema.ts";
 import { ensureSql } from "./runtime.ts";
 import type { Tenant } from "./context.ts";
 

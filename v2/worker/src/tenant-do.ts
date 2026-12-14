@@ -28,8 +28,8 @@ import * as accountEmail from "./tenant/account-email.ts";
 import * as accountSessions from "./tenant/account-sessions.ts";
 import * as accounts from "./tenant/accounts.ts";
 import * as admissionQueue from "./tenant/admission-queue.ts";
-import * as users from "./tenant/users.ts";
-import * as goals from "./tenant/goals.ts";
+import type * as users from "./tenant/users.ts";
+import type * as goals from "./tenant/goals.ts";
 import * as agents from "./tenant/agents.ts";
 import * as channels from "./tenant/channels.ts";
 import * as cmaEndpoints from "./tenant/cma-webhooks.ts";
@@ -391,46 +391,57 @@ export class TenantDO extends DurableObject<Env> {
     return { ...scanOpsRuns(sql, id, q), admission: q.failures ? null : admission.opsAdmissionCounts(sql, q) };
   }
   async listUsers(query: users.UsersListQuery = {}) {
+    const users = await import("./tenant/users.ts");
     accounts.requireProfile(tenant(this));
     return users.listUsers(this.ctx.storage.sql, query);
   }
   async getUser(id: string) {
+    const users = await import("./tenant/users.ts");
     accounts.requireProfile(tenant(this));
     return users.getUser(this.ctx.storage.sql, id);
   }
   async linkUserAliases(userId: string, aliases: string[]) {
+    const users = await import("./tenant/users.ts");
     accounts.requireProfile(tenant(this));
     return this.ctx.storage.transactionSync(() => users.linkUserAliases(this.ctx.storage.sql, userId, aliases));
   }
   async unlinkUserAlias(userId: string, alias: string) {
+    const users = await import("./tenant/users.ts");
     accounts.requireProfile(tenant(this));
     return this.ctx.storage.transactionSync(() => users.unlinkUserAlias(this.ctx.storage.sql, userId, alias));
   }
   async purgeUser(userId: string) {
+    const users = await import("./tenant/users.ts");
     accounts.requireProfile(tenant(this));
     return this.ctx.storage.transactionSync(() => users.purgeUser(this.ctx.storage.sql, userId));
   }
   async listGoals(opts?: Parameters<typeof goals.listGoals>[1]) {
+    const goals = await import("./tenant/goals.ts");
     accounts.requireProfile(tenant(this));
     return goals.listGoals(this.ctx.storage.sql, opts);
   }
   async getGoal(slug: string) {
+    const goals = await import("./tenant/goals.ts");
     accounts.requireProfile(tenant(this));
     return goals.getGoal(this.ctx.storage.sql, slug);
   }
   async upsertGoal(slug: string, raw: unknown) {
+    const goals = await import("./tenant/goals.ts");
     accounts.requireProfile(tenant(this));
     return this.ctx.storage.transactionSync(() => goals.upsertGoal(this.ctx.storage.sql, slug, raw));
   }
   async deleteGoal(slug: string) {
+    const goals = await import("./tenant/goals.ts");
     accounts.requireProfile(tenant(this));
     return goals.deleteGoal(this.ctx.storage.sql, slug);
   }
   async recordCustomerEvent(input: unknown) {
+    const goals = await import("./tenant/goals.ts");
     accounts.requireProfile(tenant(this));
     return goals.recordCustomerEvent(tenant(this), input);
   }
   async listCustomerEvents(query: goals.EventsListQuery = {}) {
+    const goals = await import("./tenant/goals.ts");
     accounts.requireProfile(tenant(this));
     return goals.listEvents(this.ctx.storage.sql, query);
   }

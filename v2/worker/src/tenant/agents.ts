@@ -1,11 +1,7 @@
 import { normalizeRunLimitsConfig, type RunLimitsConfig } from "../lib/run-limits.ts";
 // TenantDO agent index and definitions, run slots and leases, browser sessions, rate limits and run preparation.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
-import { deleteDestination, enqueueTrace, isOtelEnabled } from "./otel-outbox.ts";
-import { normalizeActorValue, observeActorSync, resolveUserIdSync } from "./users.ts";
-import { recordCamelRunAnalytics, type CamelRunAnalyticsEvent } from "../analytics.ts";
-import { emitGoalHits, evaluatePendingToolGoalsAsync, evaluateRunGoalsSync, type PendingToolGoalEval } from "./goals.ts";
-import { indexRunReport } from "./index-run-report.ts";
+import { deleteDestination, isOtelEnabled } from "./otel-outbox.ts";
 import type { AdmissionOrigin } from "../admission-events.ts";
 import { markRefusal, recordAdmissionEventSync, recordRefusalOnThrow } from "./admission-events.ts";
 import type { Tenant } from "./context.ts";
@@ -183,6 +179,8 @@ export async function releaseSlot(
   runId: string,
   reportOpts?: ReleaseSlotReportOpts,
 ): Promise<ReleaseSlotResult> {
+  // Load before reading any state. Slot release and report indexing must commit together.
+  const writer = reportOpts ? await import("./index-run-report.ts") : null;
   ensureSql(t);
   const now = Date.now();
   const reportProfile = reportOpts && !neverInitialized(t) ? readProfileOrNull(t) : null;
@@ -197,8 +195,8 @@ export async function releaseSlot(
     for (const [k, v] of t.ctx.storage.kv.list<number>({ prefix: "slot_released:" })) {
       if (v <= now) t.ctx.storage.kv.delete(k);
     }
-    if (reportProfile && reportOpts) {
-      afterCommit = applyRunReportsSync(t, reportProfile.id, reportOpts.agentId, [reportOpts.report], now);
+    if (writer && reportProfile && reportOpts) {
+      afterCommit = writer.applyRunReportsSync(t, reportProfile.id, reportOpts.agentId, [reportOpts.report], now);
       reportAckSeq = reportOpts.report.seq;
     }
     if (hasPendingAdmissionQueueSync(t)) {
@@ -1013,82 +1011,10 @@ function billingSnapshot(t: Tenant, profile: TenantProfile, starterCreditUsd: nu
   };
 }
 
-/**
- * Each agent's latest run (V2-L14). A report needs a newer seq, or a time more than a minute newer: an agent
- * destroyed and recreated under the same id (a delete whose index step failed) starts its seq again.
- */
-function applyRunReportsSync(t: Tenant, tenantId: string, agentId: string, reports: RunReport[], now = Date.now()) {
-  const analytics = t.env.ANALYTICS || t.env.ANALYTICS_PIPELINE;
-  const indexed: CamelRunAnalyticsEvent[] = [];
-  const hits: ReturnType<typeof evaluateRunGoalsSync>["newHits"] = [];
-  const pending: PendingToolGoalEval[] = [];
-  const sql = t.ctx.storage.sql;
-  let anyFailureInserted = false;
-  for (const report of reports.slice().sort((a, b) => a.seq - b.seq)) {
-    const { runId, status, at, seq } = report;
-    const code = status === "failed" || status === "cancelled" ? report.errorCode?.slice(0, 64) ?? null : null;
-    const provider = status === "failed" && code === "model_error" ? report.providerError?.slice(0, 64) ?? null : null;
-    enqueueTrace(t, agentId, report, now);
-    const actor = normalizeActorValue(report.actor);
-    const userId = actor ? observeActorSync(sql, actor, at, now) : null;
-    const terminal = status === "completed" || status === "failed" || status === "cancelled";
-    const previous = terminal && analytics
-      ? sql.exec<{ status: string }>("SELECT status FROM runs_index WHERE run_id = ?", runId).toArray()[0]?.status
-      : undefined;
-    if (indexRunReport(sql, agentId, report, code, provider, now, actor, userId) && terminal) {
-      const run = sql.exec<{ agent_key: string; actor: string }>(
-        "SELECT agent_key, actor FROM runs_index WHERE run_id = ?", runId).one();
-      const owner = userId ?? (run.actor ? resolveUserIdSync(sql, run.actor) : null);
-      const { newHits, pendingToolGoals } = evaluateRunGoalsSync(sql, agentId, run.agent_key, report, run.actor, owner, now);
-      pending.push(...pendingToolGoals);
-      hits.push(...newHits);
-      // Equal-sequence retries can refresh the index. Count only the first terminal transition.
-      if (analytics && previous !== "completed" && previous !== "failed" && previous !== "cancelled") {
-        const goalHits = t.env.ANALYTICS_PIPELINE && sql.exec<{ goal_hits_json: string }>(
-          "SELECT goal_hits_json FROM runs_index WHERE run_id = ?", runId).one().goal_hits_json;
-        indexed.push({
-          event: "run_indexed", tenantId, agentId, runId, status, actor: run.actor, userId: owner ?? "", goalHits,
-          model: report.model, configHash: report.configHash, definitionSlug: report.definitionSlug,
-          billingMode: report.billingMode === "byok" || report.billingMode === "platform" ? report.billingMode : "",
-          errorCode: code ?? undefined, durationMs: report.durationMs, costUsd: report.costUsd,
-          inputTokens: report.inputTokens, outputTokens: report.outputTokens, cacheReadTokens: report.cacheReadTokens,
-          cacheWriteTokens: report.cacheWriteTokens, vmMs: report.vmMs, agentMs: report.agentMs,
-          toolCallCount: report.toolCallCount, filesChangedCount: report.filesChangedCount,
-        });
-      }
-    }
-    if (status === "failed") {
-      const inserted = sql.exec(
-        `INSERT OR IGNORE INTO agent_run_failures (run_id, agent_id, at, error_code)
-           SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM agents_index WHERE id = ?2)`,
-        runId, agentId, at, code,
-      );
-      if (inserted.rowsWritten) anyFailureInserted = true;
-    }
-    sql.exec(
-      `UPDATE agents_index SET last_run_id = ?1, last_run_status = ?2, last_run_at = ?3, last_run_error_code = ?4,
-           last_run_provider_error = ?5, last_run_seq = ?6, updated_at = MAX(updated_at, ?3)
-         WHERE id = ?7 AND (last_run_seq < ?6 OR ?3 > last_run_at + 60000)`,
-      runId, status, at, code, provider, seq, agentId,
-    );
-  }
-  if (anyFailureInserted) {
-    sql.exec(
-      `DELETE FROM agent_run_failures WHERE rowid IN (
-           SELECT rowid FROM agent_run_failures WHERE at < ? ORDER BY at LIMIT 500
-         )`,
-      now - 48 * 3_600_000,
-    );
-  }
-  return () => {
-    for (const event of indexed) recordCamelRunAnalytics(t.env, event);
-    emitGoalHits(t, tenantId, hits);
-    if (pending.length) t.ctx.waitUntil?.(evaluatePendingToolGoalsAsync(t, pending));
-  };
-}
-
 export async function reportRunStates(t: Tenant, agentId: string, reports: RunReport[]): Promise<void> {
-  if (!Array.isArray(reports) || !reports.length || reports.length > 50 || neverInitialized(t)) return;
+  if (!Array.isArray(reports) || !reports.length || reports.length > 50) return;
+  const { applyRunReportsSync } = await import("./index-run-report.ts");
+  if (neverInitialized(t)) return;
   const profile = readProfileOrNull(t);
   if (!profile) return;
   const validReports = reports.filter(isRunReport);

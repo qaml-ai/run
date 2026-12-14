@@ -6,7 +6,7 @@ import type { RunLimitsConfig } from "../lib/run-limits.ts";
 import type { Tenant } from "./context.ts";
 import type { AdmissionOrigin } from "../admission-events.ts";
 import { markRefusal, recordQueueAdmissionEventSync, recordRefusalOnThrow, type QueueAdmissionEventFields } from "./admission-events.ts";
-import { normalizeActorValue } from "./users.ts";
+import { normalizeActorValue } from "./obs-schema.ts";
 import { getAgentStub } from "../agent/shared.ts";
 import { isMockModel } from "../lib/runtime-env.ts";
 import { API_ERROR_CODES, type ApiErrorCode } from "../lib/error-codes.ts";

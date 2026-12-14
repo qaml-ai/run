@@ -81,6 +81,7 @@ test("terminal outbox preserves typed evidence and evaluates only successful cal
   assert.ok(enqueueRunReport(sql, "r", 2, "run_completed", 2, null));
   const report = JSON.parse(sql.exec<{ meta_json: string }>("SELECT meta_json FROM run_reports").one().meta_json);
   assert.ok(Array.isArray(report.succeededTools));
+  assert.deepEqual(report.failedTools, ["other"]);
   assert.deepEqual([report.actor, report.outcomeId, report.outcomeResult, report.succeededTools, report.model],
     [slack, "review", "satisfied", ["history_list"], "mock/default"]);
   const terminal = { ...report, runId: "r", status: "completed", seq: 2, at: 2 };
@@ -90,6 +91,8 @@ test("terminal outbox preserves typed evidence and evaluates only successful cal
     upsertGoal(sql, slug, { matcher });
   }
   const { newHits, pendingToolGoals } = observe(sql, slack, 2, terminal);
+  const combined = listRuns(sql, parseRunsList({ actor: slack, tool: "other", goal: "tool" }));
+  assert.deepEqual(combined.runs.map(r => [r.runId, r.userId, r.failedTools]), [["r", slack, ["other"]]]);
   assert.deepEqual(newHits.map(h => [h.goalSlug, h.source]),
     [["done", "runtime"], ["graded", "model"], ["review", "model"], ["tool", "runtime"]]);
   const agent = { ensureSql() {}, ctx: { storage: { sql } } } as unknown as Parameters<typeof evaluateToolGoals>[0];

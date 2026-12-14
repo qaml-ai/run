@@ -1,24 +1,11 @@
+import { normalizeActorValue, resolveUserIdSync } from "./obs-schema.ts";
+export { normalizeActorValue, resolveUserIdSync };
 import { fromBase64Url, toBase64Url } from "../crypto.ts";
 import { apiError } from "../lib/error-codes.ts";
 
 export const MAX_REBIND_ROWS = 5_000;
 
-export function ensureUsersSchema(sql: SqlStorage) {
-  sql.exec(`
-    CREATE TABLE IF NOT EXISTS obs_users (
-      user_id TEXT PRIMARY KEY, first_seen INTEGER, last_seen INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-    ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS idx_obs_users_last_seen ON obs_users(last_seen DESC, user_id DESC);
-    CREATE INDEX IF NOT EXISTS idx_obs_users_first_seen ON obs_users(first_seen DESC, user_id DESC);
-    CREATE TABLE IF NOT EXISTS obs_actors (
-      actor TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL
-    ) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS obs_user_aliases (
-      actor TEXT PRIMARY KEY, user_id TEXT NOT NULL, linked_at INTEGER NOT NULL
-    ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS idx_obs_user_aliases_user ON obs_user_aliases(user_id, actor);
-  `);
-}
+export { ensureUsersSchema } from "./obs-schema.ts";
 
 export type UserRecord = {
   userId: string; aliases: string[]; firstSeen: number | null; lastSeen: number | null;
@@ -40,19 +27,10 @@ type RebindResult = { user: UserRecord; reboundRows: number; rebindTruncated: bo
 export type UserLinkResult = RebindResult & { linkedAliases: string[] };
 export type UserUnlinkResult = RebindResult & { unlinkedAlias: string };
 
-export function normalizeActorValue(raw: unknown): string | null {
-  const value = typeof raw === "string" && raw.trim();
-  return value && value.length <= 200 ? value : null;
-}
-
 function required(raw: unknown) {
   const value = normalizeActorValue(raw);
   if (!value) throw apiError("invalid_request", "Expected a user or actor of 1 to 200 characters");
   return value;
-}
-
-export function resolveUserIdSync(sql: SqlStorage, id: string): string {
-  return sql.exec<{ user_id: string }>("SELECT user_id FROM obs_user_aliases WHERE actor = ?", id).toArray()[0]?.user_id ?? id;
 }
 
 function aliasesFor(sql: SqlStorage, id: string) {

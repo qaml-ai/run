@@ -1309,13 +1309,17 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
       );
     }
   });
-  if (didFinish && billingCfg && t.host.env.ANALYTICS_PIPELINE_ENABLED === "true") {
-    let runConfigHash = "";
-    try {
-      runConfigHash = t.host.ctx.storage.sql.exec<{ config_hash: string | null }>(
-        "SELECT config_hash FROM runs WHERE id = ?", tracker.runId,
-      ).one().config_hash ?? "";
-    } catch {}
+  if (!didFinish || !billingCfg) return;
+  const { env } = t.host;
+  const capture = env.ANALYTICS_PIPELINE_ENABLED === "true";
+  if (!capture && !env.ANALYTICS && !env.ANALYTICS_PIPELINE) return;
+  let runConfigHash = "";
+  try {
+    runConfigHash = t.host.ctx.storage.sql.exec<{ config_hash: string | null }>(
+      "SELECT config_hash FROM runs WHERE id = ?", tracker.runId,
+    ).one().config_hash ?? "";
+  } catch {}
+  if (capture) {
     const obsErr = completed ? null : terminal.error;
     t.obsCapture?.clearRun(tracker.runId);
     finalizeRunObsRecords(t.host.ctx.storage.sql, {
@@ -1340,18 +1344,15 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
       })().catch(() => {}));
     }
   }
-  if (didFinish && (t.host.env.ANALYTICS || t.host.env.ANALYTICS_PIPELINE)) {
+  if (env.ANALYTICS || env.ANALYTICS_PIPELINE) {
     try {
-      if (!billingCfg) return;
       recordCamelRunAnalytics(t.host.env, {
         event: completed ? "run_completed" : terminal.status === "cancelled" ? "run_cancelled" : "run_failed",
         tenantId: billingCfg.tenantId,
         agentId: billingCfg.id,
         runId: tracker.runId,
         actor: tracker.actor,
-        configHash: t.host.ctx.storage.sql.exec<{ config_hash: string | null }>(
-          "SELECT config_hash FROM runs WHERE id = ?", tracker.runId,
-        ).one().config_hash ?? undefined,
+        configHash: runConfigHash || undefined,
         status: terminal.status,
         model: tracker.billingModel,
         errorCode: completed ? "" : terminal.error.code,
