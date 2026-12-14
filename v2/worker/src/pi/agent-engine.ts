@@ -17,6 +17,7 @@ import { parsePiModelRef } from "../model-ids.ts";
 import { approvalListMatches } from "../lib/approval.ts";
 import { type ActiveRunTracker, BG, FORK_PAGE_BYTES, FORK_PAGE_ENTRIES, type ForkEntryMeta, type ForkPage, type ForkPlan, type PiAgentHost } from "./engine-shared.ts";
 import type { Engine } from "./engine-context.ts";
+import { ObsCaptureCoordinator } from "../observability/call-capture.ts";
 import * as billing from "./engine-billing.ts";
 import * as compaction from "./engine-compaction.ts";
 import * as extensions from "./engine-extensions.ts";
@@ -65,9 +66,37 @@ export class PiAgentEngine {
   private vmPrewarm: Promise<void> | null = null;
   private prewarmBootSource: import("../types.ts").VmBootSource | null = null;
   private vmWarmUntil = 0;
+  readonly obsCapture: ObsCaptureCoordinator;
 
   constructor(host: PiAgentHost) {
     this.host = host;
+    const configHashByRun = new Map<string, string>();
+    this.obsCapture = new ObsCaptureCoordinator({
+      sql: host.ctx.storage.sql,
+      getRunContext: () => {
+        const tracker = this.activeTracker;
+        const cfg = this.host.readConfigOrNull();
+        if (!tracker || !cfg) return null;
+        let configHash = configHashByRun.get(tracker.runId);
+        if (configHash === undefined) {
+          configHash = host.ctx.storage.sql.exec<{ config_hash: string | null }>(
+            "SELECT config_hash FROM runs WHERE id = ?", tracker.runId,
+          ).toArray()[0]?.config_hash ?? "";
+          if (configHashByRun.size > 32) configHashByRun.clear();
+          configHashByRun.set(tracker.runId, configHash);
+        }
+        return {
+          runId: tracker.runId,
+          tenantId: cfg.tenantId,
+          agentId: cfg.id,
+          actor: tracker.actor ?? "",
+          definitionSlug: cfg.definition ?? "",
+          configHash,
+          billingMode: tracker.usage.byok ? "byok" : "platform",
+          byok: Boolean(tracker.usage.byok),
+        };
+      },
+    });
     this.harness = new PiHarnessHost({
       ctx: host.ctx,
       jobs: host.alarmJobs,

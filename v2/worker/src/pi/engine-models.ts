@@ -281,6 +281,7 @@ export async function refreshModels(t: Engine, cfg: AgentConfig, opts?: {
     onToolCallStart: (toolName) => {
       if (toolName === "bash") t.prewarmVm(t.host.getConfig(), "toolcall");
     },
+    onModelRetryAttempt: (event) => t.obsCapture.recordModelRetryAttempt(event),
   });
   t.currentModelId = cfg.model;
   t.modelsNeedRefresh = false;

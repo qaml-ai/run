@@ -33,6 +33,7 @@ export const API_ERROR_CODES = {
   agent_not_wiped: { status: 409 },
   agent_on_another_channel: { status: 409 },
   agent_seeding: { status: 409 },
+  analytics_backend_unavailable: { status: 503, retryable: true },
   /** An ops report that reads Analytics Engine without `CF_ANALYTICS_API_TOKEN`, or whose query failed (speed.ts). */
   analytics_unavailable: { status: 503 },
   anthropic_key_required: { status: 400 },
@@ -431,6 +432,7 @@ export const API_ERROR_CODES = {
   source_unauthorized: { status: 400 },
   source_unreachable: { status: 502 },
   speech_failed: { status: 502 },
+  sql_query_rejected: { status: 400 },
   spend_limit: { status: 402 },
   spend_limit_changed: { status: 409 },
   spend_limit_exceeded: { status: 402 },

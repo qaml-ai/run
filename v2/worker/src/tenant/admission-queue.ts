@@ -532,7 +532,7 @@ async function acquireOrEnqueueInternal(
       }
       return res;
     } catch (err) {
-      recordRefusalOnThrow(t, err, { origin: input.origin, runId: input.runId, agentId: input.agentId, entryKind: kind });
+      recordRefusalOnThrow(t, err, { origin: input.origin, runId: input.runId, agentId: input.agentId, entryKind: kind }, effectiveModel);
     }
   })();
 
@@ -779,6 +779,7 @@ export function claimAndScheduleAdmissionDrainSync(t: Tenant, now = Date.now()):
     expiredEvents.push({
       ...queueEventFields(profile, row, now),
       code: failure.code,
+      errorContext: { model: row.model ?? undefined, message: failure.message },
       limitValue: Math.max(0, row.expires_at - row.enqueued_at),
     });
     recordQueueFailure(row, failure);
@@ -1013,6 +1014,7 @@ export async function waitForQueuedStatelessRun(
         expiredEvent = {
           ...queueEventFields(profile, row, now),
           code: failure.code,
+          errorContext: { model: row.model ?? undefined, message: failure.message },
           limitValue: Math.max(0, row.expires_at - row.enqueued_at),
         };
         return { status: "failed", ...failure };

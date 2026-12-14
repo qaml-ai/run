@@ -77,8 +77,16 @@ export interface Env {
   ANALYTICS?: AnalyticsEngineDataset;
   /** Basin Pipelines stream for the long-term copy of every ANALYTICS point (`analytics.ts`, docs/ANALYTICS_LONG_TERM.md). */
   ANALYTICS_PIPELINE?: import("cloudflare:pipelines").Pipeline<import("./analytics.ts").CamelRunAnalyticsRecord>;
+  /** Basin Pipelines stream for per-call model & tool analytics (`camelrun.calls`). */
+  ANALYTICS_CALLS_PIPELINE?: import("cloudflare:pipelines").Pipeline<import("./observability/records.ts").CallAnalyticsRecord>;
+  /** Basin Pipelines stream for normalized error analytics (`camelrun.errors`). */
+  ANALYTICS_ERRORS_PIPELINE?: import("cloudflare:pipelines").Pipeline<import("./observability/records.ts").ErrorAnalyticsRecord>;
   /** "true": send each ANALYTICS point to ANALYTICS_PIPELINE as well. Off by default and when unbound. */
   ANALYTICS_PIPELINE_ENABLED?: string;
+  /** Basin SQL warehouse / account-bucket endpoint overrides for analytics queries. */
+  BASIN_SQL_ENDPOINT?: string;
+  BASIN_SQL_WAREHOUSE?: string;
+  BASIN_SQL_AUTH_TOKEN?: string;
   /** The ops rollup's D1 database (`ops-rollup.ts`, schema in worker/migrations/ops). */
   OPS_DB?: D1Database;
   /** The Workflow `ops-rollup` (`OpsRollupWorkflow`), started by the 15-minute cron. */

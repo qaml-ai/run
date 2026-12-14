@@ -98,16 +98,23 @@ export declare namespace fs {
 export declare namespace tools {
   /**
    * List tenant runs newest first with status, configuration, usage and timing. Continue with nextCursor.
-   * Filters: agent, status, model, errorCode, configHash, definitionSlug, since, until, limit, cursor.
+   * Filters: agent, status, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, since, until, limit, cursor.
    */
   function query_runs(input: import("../runs-observability.ts").QueryRunsInput): Promise<import("../runs-observability.ts").RunsListResponse>;
   /**
    * Summarize tenant runs by model, agent, configHash, errorCode or UTC day over the last 30 days by default.
-   * Filters: agent, status, model, errorCode, configHash, definitionSlug, since, until, limit, groupBy, days.
+   * Filters: agent, status, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, since, until, limit, groupBy, days.
    */
   function summarize_runs(input: import("../runs-observability.ts").SummarizeRunsInput): Promise<import("../runs-observability.ts").RunsSummaryResponse>;
   function query_admission_events(args: import("../admission-events.ts").AdmissionQuery): Promise<import("../admission-events.ts").AdmissionPage>;
   function summarize_admission_events(args: import("../admission-events.ts").AdmissionSummaryQuery): Promise<import("../admission-events.ts").AdmissionSummary>;
+
+  /**
+   * Group tenant errors by normalized cause and tool across api, admission, model, tool, harness and delivery layers.
+   * Filters: layer, category, tool, model, agentId, actor, userId, recovered, since, until, limit, offset.
+   */
+  function query_issues(input: import("../observability/issues.ts").IssuesQueryInput): Promise<import("../observability/issues.ts").IssuesResponse>;
+
   function read(args: { path: string; offset?: number; limit?: number; at?: string }): Promise<string>;
   function write(args: { path: string; content: fs.Content }): Promise<string>;
   /** For a workspace image, returns a data URL suitable for image(). */

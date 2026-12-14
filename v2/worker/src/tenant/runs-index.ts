@@ -1,41 +1,56 @@
 import type { RunReport } from "../pi/run-report-outbox.ts";
 import {
-  encodeRunsCursor, SUMMARY_MAX_ROWS, type RunIndexItem, type RunsListQuery, type RunsListResponse,
+  encodeRunsCursor, normalizeIndexedRunError, SUMMARY_MAX_ROWS, type RunIndexItem, type RunsListQuery, type RunsListResponse,
   type RunsSummaryQuery, type RunsSummaryResponse, type SummaryEntry,
 } from "../runs-observability.ts";
+
+function parseStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
 
 // Bind optional metrics twice by slot: NULL means missing on an older sender, zero is a real sample.
 export function indexRunReport(sql: SqlStorage, agentId: string, r: RunReport, code: string | null,
   provider: string | null, now: number): void {
+  const cause = normalizeIndexedRunError(r.status, code, provider);
   sql.exec(`INSERT INTO runs_index (
     run_id, agent_id, agent_key, status, started_at, ended_at, duration_ms, model, definition_slug,
-    config_hash, billing_mode, error_code, provider_error, cost_usd, input_tokens, output_tokens,
+    config_hash, billing_mode, error_code, provider_error, error_layer, error_category, cost_usd, input_tokens, output_tokens,
     cache_read_tokens, cache_write_tokens, vm_ms, agent_ms, first_token_ms, first_tool_ms,
-    tool_call_count, tool_error_count, files_changed_count, last_seq, updated_at
+    tool_call_count, tool_error_count, failed_tools_json, files_changed_count, last_seq, updated_at
   ) VALUES (
     ?1, ?2, COALESCE((SELECT agent_key FROM agents_index WHERE id = ?2), ''), ?3, COALESCE(?4, ?5),
-    ?6, ?7, COALESCE(?8, ''), COALESCE(?9, ''), COALESCE(?10, ''), COALESCE(?11, ''), ?12, ?13,
+    ?6, ?7, COALESCE(?8, ''), COALESCE(?9, ''), COALESCE(?10, ''), COALESCE(?11, ''), ?12, ?13, ?29, ?30,
     COALESCE(?14, 0), COALESCE(?15, 0), COALESCE(?16, 0), COALESCE(?17, 0), COALESCE(?18, 0),
-    COALESCE(?19, 0), COALESCE(?20, 0), ?21, ?22, COALESCE(?23, 0), COALESCE(?24, 0), COALESCE(?25, 0), ?26, ?27
+    COALESCE(?19, 0), COALESCE(?20, 0), ?21, ?22, COALESCE(?23, 0), COALESCE(?24, 0), COALESCE(?28, '[]'), COALESCE(?25, 0), ?26, ?27
   ) ON CONFLICT(run_id) DO UPDATE SET
     agent_key = COALESCE(NULLIF(excluded.agent_key, ''), agent_key), status = excluded.status,
     started_at = COALESCE(?4, started_at), ended_at = COALESCE(?6, ended_at), duration_ms = COALESCE(?7, duration_ms),
     model = COALESCE(?8, model), definition_slug = COALESCE(?9, definition_slug),
     config_hash = COALESCE(?10, config_hash), billing_mode = COALESCE(?11, billing_mode),
     error_code = excluded.error_code, provider_error = excluded.provider_error,
+    error_layer = excluded.error_layer, error_category = excluded.error_category,
     cost_usd = COALESCE(?14, cost_usd), input_tokens = COALESCE(?15, input_tokens),
     output_tokens = COALESCE(?16, output_tokens), cache_read_tokens = COALESCE(?17, cache_read_tokens),
     cache_write_tokens = COALESCE(?18, cache_write_tokens), vm_ms = COALESCE(?19, vm_ms),
     agent_ms = COALESCE(?20, agent_ms), first_token_ms = COALESCE(?21, first_token_ms),
     first_tool_ms = COALESCE(?22, first_tool_ms), tool_call_count = COALESCE(?23, tool_call_count),
-    tool_error_count = COALESCE(?24, tool_error_count), files_changed_count = COALESCE(?25, files_changed_count),
+    tool_error_count = COALESCE(?24, tool_error_count),
+    failed_tools_json = COALESCE(?28, CASE WHEN excluded.status IN ('completed', 'failed', 'cancelled') THEN '[]' ELSE runs_index.failed_tools_json END),
+    files_changed_count = COALESCE(?25, files_changed_count),
     last_seq = excluded.last_seq, updated_at = excluded.updated_at
   WHERE excluded.last_seq >= runs_index.last_seq`,
     r.runId, agentId, r.status, r.startedAt ?? null, r.at, r.endedAt ?? null, r.durationMs ?? null,
     r.model ?? null, r.definitionSlug ?? null, r.configHash ?? null, r.billingMode ?? null, code, provider,
     r.costUsd ?? null, r.inputTokens ?? null, r.outputTokens ?? null, r.cacheReadTokens ?? null,
     r.cacheWriteTokens ?? null, r.vmMs ?? null, r.agentMs ?? null, r.firstTokenMs ?? null, r.firstToolMs ?? null,
-    r.toolCallCount ?? null, r.toolErrorCount ?? null, r.filesChangedCount ?? null, r.seq, now);
+    r.toolCallCount ?? null, r.toolErrorCount ?? null, r.filesChangedCount ?? null, r.seq, now,
+    r.failedTools ? JSON.stringify(r.failedTools) : null, cause?.layer ?? "", cause?.category ?? "");
 }
 
 type ScanState = { truncated: boolean; rows: number; oldestStartedAt: number };
@@ -60,6 +75,9 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: Scan
   if (q.status) filter("r.status IN (SELECT value FROM json_each(?))", JSON.stringify(q.status));
   if (q.model) filter("r.model = ?", q.model);
   if (q.errorCode) filter("r.error_code = ?", q.errorCode);
+  if (q.errorLayer) filter("r.error_layer = ?", q.errorLayer);
+  if (q.errorCategory) filter("r.error_category = ?", q.errorCategory);
+  if (q.tool) filter("EXISTS (SELECT 1 FROM json_each(r.failed_tools_json) WHERE value = ?)", q.tool);
   if (q.configHash) filter("r.config_hash = ?", q.configHash);
   if (q.definitionSlug) filter("r.definition_slug = ?", q.definitionSlug);
   // A selective status/model must not turn a summary into an unbounded table scan. For summaries
@@ -68,7 +86,9 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: Scan
   if (q.since !== undefined) filter("r.started_at >= ?", q.since);
   if (q.until !== undefined) filter("r.started_at <= ?", q.until);
   if (q.cursor) filter("(r.started_at, r.run_id) < (?, ?)", q.cursor.startedAt, q.cursor.runId);
-  const rows = sql.exec<Omit<RunIndexItem, "agentDeleted"> & { agentDeleted: number; matches: number }>(`
+  const rows = sql.exec<Omit<RunIndexItem, "agentDeleted" | "failedTools" | "error"> & {
+    agentDeleted: number; failedToolsJson: string; matches: number;
+  }>(`
     SELECT (${predicate}) AS matches, r.run_id AS runId, r.agent_id AS agentId, COALESCE(a.agent_key, r.agent_key) AS agentKey,
       a.id IS NULL AS agentDeleted, r.status, r.started_at AS startedAt, r.ended_at AS endedAt,
       r.duration_ms AS durationMs, r.model, r.definition_slug AS definitionSlug, r.config_hash AS configHash,
@@ -76,12 +96,13 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: Scan
       r.cost_usd AS costUsd, r.input_tokens AS inputTokens, r.output_tokens AS outputTokens,
       r.cache_read_tokens AS cacheReadTokens, r.cache_write_tokens AS cacheWriteTokens,
       r.vm_ms AS vmMs, r.agent_ms AS agentMs, r.first_token_ms AS firstTokenMs, r.first_tool_ms AS firstToolMs,
-      r.tool_call_count AS toolCallCount, r.tool_error_count AS toolErrorCount, r.files_changed_count AS filesChangedCount
+      r.tool_call_count AS toolCallCount, r.tool_error_count AS toolErrorCount,
+      r.failed_tools_json AS failedToolsJson, r.files_changed_count AS filesChangedCount
     FROM runs_index r LEFT JOIN agents_index a ON a.id = r.agent_id
     ${where.length ? "WHERE " + where.join(" AND ") : ""}
     ORDER BY r.started_at DESC, r.run_id DESC LIMIT ?`, ...values, limit);
   let seen = 0;
-  for (const { matches, ...row } of rows) {
+  for (const { matches, failedToolsJson, ...row } of rows) {
     if (scan) {
       if (++seen > SUMMARY_MAX_ROWS) {
         scan.truncated = true;
@@ -90,7 +111,14 @@ function* matching(sql: SqlStorage, q: RunsListQuery, limit: number, scan?: Scan
       scan.rows = seen;
       if (row.startedAt < scan.oldestStartedAt) scan.oldestStartedAt = row.startedAt;
     }
-    if (matches) yield { ...row, agentDeleted: Boolean(row.agentDeleted) };
+    if (matches) {
+      yield {
+        ...row,
+        agentDeleted: Boolean(row.agentDeleted),
+        failedTools: parseStringArray(failedToolsJson),
+        error: normalizeIndexedRunError(row.status, row.errorCode, row.providerError),
+      };
+    }
   }
 }
 

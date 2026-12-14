@@ -16,7 +16,8 @@ import { adoptLegacyAutomationSchedules, fireCompatTimers } from "./compat.ts";
 import { resolvePendingCosts } from "./ledger.ts";
 import { ensureOpsAggregates } from "./ops.ts";
 import { ensureAdmissionQueueSchema, runAdmissionQueueAlarm } from "./admission-queue.ts";
-import { FREEBUFF_CONVERSION_JOB, TENANT_ABUSE_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, TENANT_REPO_DELETIONS_JOB, TENANT_REPO_TOKENS_SWEEP_JOB, TENANT_WEBHOOK_OUTBOX_JOB, type TenantAlarmJobId } from "./shared.ts";
+import { drainObsOutbox, ensureObsOutboxSchema } from "./obs-outbox.ts";
+import { FREEBUFF_CONVERSION_JOB, TENANT_ABUSE_JOB, TENANT_ADMISSION_QUEUE_JOB, TENANT_OBS_OUTBOX_JOB, TENANT_ALARM_JOBS, TENANT_COMPAT_TIMERS_JOB, TENANT_PENDING_COSTS_JOB, TENANT_REPO_DELETIONS_JOB, TENANT_REPO_TOKENS_SWEEP_JOB, TENANT_WEBHOOK_OUTBOX_JOB, type TenantAlarmJobId } from "./shared.ts";
 import { drainPendingRepoLineageDeletions } from "./repos.ts";
 import { isTenantBindingPending } from "../lib/transfer-window.ts";
 
@@ -342,13 +343,19 @@ export function ensureSql(t: Tenant): void {
     run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, agent_key TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER, duration_ms INTEGER,
     model TEXT NOT NULL DEFAULT '', definition_slug TEXT NOT NULL DEFAULT '', config_hash TEXT NOT NULL DEFAULT '',
-    billing_mode TEXT NOT NULL DEFAULT '', error_code TEXT, provider_error TEXT, cost_usd REAL NOT NULL DEFAULT 0,
+    billing_mode TEXT NOT NULL DEFAULT '', error_code TEXT, provider_error TEXT, error_layer TEXT NOT NULL DEFAULT '', error_category TEXT NOT NULL DEFAULT '', cost_usd REAL NOT NULL DEFAULT 0,
     input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
     cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
     vm_ms INTEGER NOT NULL DEFAULT 0, agent_ms INTEGER NOT NULL DEFAULT 0, first_token_ms INTEGER, first_tool_ms INTEGER,
     tool_call_count INTEGER NOT NULL DEFAULT 0, tool_error_count INTEGER NOT NULL DEFAULT 0,
+    failed_tools_json TEXT NOT NULL DEFAULT '[]',
     files_changed_count INTEGER NOT NULL DEFAULT 0, last_seq INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
   ) WITHOUT ROWID`);
+  ensureColumns(sql, "runs_index", [
+    ["failed_tools_json", "TEXT NOT NULL DEFAULT '[]'"],
+    ["error_layer", "TEXT NOT NULL DEFAULT ''"],
+    ["error_category", "TEXT NOT NULL DEFAULT ''"],
+  ]);
   sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_started ON runs_index (started_at DESC, run_id DESC)");
   ensureColumns(sql, "agents_index", [
     ["model_revision", "INTEGER NOT NULL DEFAULT 0"],
@@ -455,6 +462,7 @@ export function ensureSql(t: Tenant): void {
     ["entry_kind", "TEXT"], ["queue_position", "INTEGER"], ["retry_after_ms", "INTEGER"],
   ]);
   ensureAdmissionQueueSchema(sql);
+  ensureObsOutboxSchema(sql);
   t.schemaReady = true;
   if (t.runningJobs.size === 0 && typeof t.ctx.storage.getAlarm === "function") {
     t.ctx.waitUntil(t.alarmJobs.start().catch((error: unknown) => {
@@ -554,6 +562,7 @@ export async function runAlarmJob(t: Tenant, job:AlarmJob): Promise<AlarmJobOutc
     else if(id===TENANT_COMPAT_TIMERS_JOB) next=await fireCompatTimers(t);
     else if(id===TENANT_WEBHOOK_OUTBOX_JOB) next=await drainTenantWebhookOutbox(t);
     else if(id===TENANT_ADMISSION_QUEUE_JOB) next=await runAdmissionQueueAlarm(t);
+    else if(id===TENANT_OBS_OUTBOX_JOB) next=await drainObsOutbox(t);
     else if(id===TENANT_REPO_TOKENS_SWEEP_JOB) next=neverInitialized(t)||!readProfileOrNull(t)?null:(await import("./repo-tokens.ts")).sweepExpiredRepoTokens(t);
     else if(id===TENANT_REPO_DELETIONS_JOB) next=neverInitialized(t)||!readProfileOrNull(t)?null:await drainPendingRepoLineageDeletions(t);
     else {

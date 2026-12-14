@@ -1757,7 +1757,7 @@ export function createTenantMcpServer(
   registerAdmissionTools({ env, auth, register: register as never });
 
   // ---- Evals and A/B tests (hosted-mcp-evals.ts) ----
-  registerObservabilityTools({ env, auth, register: register as never });
+  registerObservabilityTools({ env, auth, publicOrigin, register: register as never });
   registerEvalTools({ env, auth, register: register as never });
 
   // ---- CamelFS repos, swarm list/delete, and agent maintenance (hosted-mcp-repos.ts) ----

@@ -198,6 +198,32 @@
       "note": "Basin Pipelines stream: a long-term copy of every ANALYTICS point, into an Iceberg table in R2 (v2/docs/ANALYTICS_LONG_TERM.md). Used only with ANALYTICS_PIPELINE_ENABLED=true"
     },
     {
+      "name": "ANALYTICS_CALLS_PIPELINE",
+      "kind": "binding",
+      "binding": "pipeline",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "analytics",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#long-term-analytics",
+      "note": "Basin Pipelines stream for per-call model and tool records (camelrun.calls). Used only with ANALYTICS_PIPELINE_ENABLED=true"
+    },
+    {
+      "name": "ANALYTICS_ERRORS_PIPELINE",
+      "kind": "binding",
+      "binding": "pipeline",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "analytics",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#long-term-analytics",
+      "note": "Basin Pipelines stream for normalized failure and recovered error records (camelrun.errors). Used only with ANALYTICS_PIPELINE_ENABLED=true"
+    },
+    {
       "name": "ANALYTICS_PIPELINE_ENABLED",
       "kind": "var",
       "workers": [
@@ -207,7 +233,43 @@
       "feature": "analytics",
       "default": "false",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#long-term-analytics",
-      "note": "true: send each Analytics Engine point to ANALYTICS_PIPELINE too (best effort: a failed send is counted, logged and never blocks)"
+      "note": "true: send Analytics Engine points plus calls and errors records to Basin Pipelines (with TenantDO outbox fallback on send failure)"
+    },
+    {
+      "name": "BASIN_SQL_ENDPOINT",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "analytics",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#long-term-analytics",
+      "note": "Optional Basin SQL query URL override (defaults to https://api.sql.cloudflarestorage.com/api/v1/accounts/<CF_ANALYTICS_ACCOUNT_ID>/basin-sql/query/camelrun-v2-analytics)"
+    },
+    {
+      "name": "BASIN_SQL_WAREHOUSE",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "analytics",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#long-term-analytics",
+      "note": "Basin R2 Data Catalog warehouse UUID passed to Basin SQL queries (defaults to the production camelrun-v2-analytics warehouse)"
+    },
+    {
+      "name": "BASIN_SQL_AUTH_TOKEN",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "analytics",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#long-term-analytics",
+      "note": "Bearer token with R2 SQL permission for Basin SQL queries"
     },
     {
       "name": "OPS_DB",
