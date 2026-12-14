@@ -49,7 +49,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics, type AnalyticsTarget } from "../analytics.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
-import { sleep } from "../lib/reliable.ts";
+import { sleep, untilAborted } from "../lib/reliable.ts";
 import { DEFAULT_VM_SIZE, vmUsdPerSecond, type VmSize } from "../lib/vm-size.ts";
 import { lookupJevCost } from "../decision-classifiers.ts";
 import { catalogThinkingLevelMap, declaredModelCatalogBase, lookupCatalogModel, v2ModelCatalog, type ModelCostSpec } from "../model-catalog-data.ts";
@@ -107,7 +107,7 @@ import { readStoredPiImage } from "./image-storage.ts";
 import { createMockProvider } from "./mock-provider.ts";
 import { answerRoom } from "./output-headroom.ts";
 import { answerAfterTools, continuationReasoning, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit, withoutContinuedLengthStops } from "./length-guard.ts";
-import { isRunawayOutputError, maxTurnOutputTokens, RunawayOutputGuard, runawayOutputError } from "./runaway-guard.ts";
+import { classifyStreamGuardError, guardMessage, maxTurnOutputTokens, MODEL_STREAM_STALLED_PREFIX, RunawayOutputGuard } from "./runaway-guard.ts";
 import { payloadHasTools, stripToolsForStructuredOutput } from "./structured-output.ts";
 
 function tenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
@@ -343,6 +343,18 @@ export function calculatePiCostUsd(
 
 /** Floor USD/1M-token ceiling when an OpenRouter model has no per-token table price and the live table is cold/cheaper. */
 export const OPENROUTER_CONSERVATIVE_ESTIMATE_COST = { input: 30, output: 180 } as const;
+
+/** For stopping a stream only. OpenRouter settlement still uses the actual generation cost. */
+export function estimateModelOutputPricePerMillion(rawModel: string, piModel?: Model<Api>): number | null {
+  const id = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
+  if (id === "mock" || id.startsWith("mock/") || id.endsWith(":free")) return null;
+  if (id.startsWith("openrouter/") && modelPriceStatus(id) === "cost_reported") {
+    return Math.max(OPENROUTER_CONSERVATIVE_ESTIMATE_COST.output, getMaxOpenRouterPrice()?.output ?? 0);
+  }
+  const price = lookupPiAiModel(id)?.cost.output ?? lookupDynamicOpenRouter(id)?.output ??
+    lookupStaticModel(id)?.cost?.output ?? piModel?.cost?.output ?? lookupJevCost(id)?.output;
+  return price && price > 0 ? price : null;
+}
 
 /** Pre-run token cost estimate: live/catalog price when known, 0 for `:free`, max live OpenRouter rate (floored at $30/$180) for unpriced/variable OpenRouter models. */
 export function estimatePiCostUsd(model: string, inputTokens: number, outputTokens: number): number {
@@ -995,7 +1007,23 @@ export interface BlockedImagesStore {
   block(imageIds: readonly string[], reason: string): void;
 }
 
-interface RequestImageStorage {
+export interface RunStreamLimitsSnapshot {
+  spendLimitUsd: number | null;
+  priorRunSpendUsd: number;
+  maxOutputTokens: number | null;
+  priorRunOutputTokens: number;
+  maxTurnOutputTokens: number | null;
+  streamIdleTimeoutSeconds: number | null;
+  maxTurnDurationSeconds: number | null;
+}
+
+interface StreamHooks {
+  getRunStreamLimits?: () => RunStreamLimitsSnapshot | null;
+  onAbortSettling?: (done: Promise<void>) => void;
+  onAbortedUsage?: (message: AssistantMessage) => void | Promise<void>;
+}
+
+interface RequestImageStorage extends StreamHooks {
   /** Called with the reasons when a request leaves images out (the model sees "[image omitted: ...]"). */
   onImagesOmitted?: (reasons: string[]) => void;
   /** Called once per tool name as soon as a model stream begins emitting a tool call (for lazy VM boot overlap). */
@@ -1219,6 +1247,68 @@ function restoreFailedUsage(message: AssistantMessage, event: unknown, model: Mo
   calculateCost(model, message.usage);
 }
 
+export function estimateContextInputTokens(context: TranscriptContext): number {
+  let chars = 0;
+  for (const message of context.messages) {
+    if (message.role === "system" && "toolsAdded" in message && message.toolsAdded) {
+      chars += JSON.stringify(message.toolsAdded).length;
+    }
+    if (typeof message.content === "string") chars += message.content.length;
+    else for (const part of message.content ?? []) {
+      if (part.type === "image") chars += 4_000;
+      else if (part.type === "text") chars += part.text.length;
+      else if (part.type === "thinking") chars += part.thinking.length;
+      else if (part.type === "toolCall") chars += part.name.length + JSON.stringify(part.arguments).length;
+    }
+  }
+  return Math.ceil(chars / 4);
+}
+
+// MONEY: keep provider counts when present. A cut stream can lack its entire terminal usage chunk.
+export function applyEstimatedStreamUsage(
+  msg: AssistantMessage, estOutputTokens: number, context: TranscriptContext, model: Model<Api>, fallbackResponseId?: string,
+): void {
+  msg.responseId ||= fallbackResponseId;
+  if (estOutputTokens <= 0 || (msg.usage?.output ?? 0) !== 0) return;
+  const { input = 0, cacheRead = 0, cacheWrite = 0 } = msg.usage ?? {};
+  const totalIn = input + cacheRead + cacheWrite;
+  const estInput = totalIn === 0 ? estimateContextInputTokens(context) : input;
+  msg.usage = {
+    ...msg.usage, input: estInput, cacheRead, cacheWrite, output: estOutputTokens,
+    totalTokens: estInput + cacheRead + cacheWrite + estOutputTokens,
+    cost: msg.usage?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  if (model.provider !== "openrouter" && model.provider !== "mock") calculateCost(model, msg.usage);
+}
+
+function streamTimers(limits: RunStreamLimitsSnapshot | null | undefined, controller: AbortController, waitAbort: AbortController) {
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let durationTimer: ReturnType<typeof setTimeout> | undefined;
+  let trip: { reason: "idle" | "duration"; seconds: number; message: string } | undefined;
+  const stall = (reason: "idle" | "duration", seconds: number) => {
+    if (controller.signal.aborted) return;
+    const detail = reason === "idle" ? `Model stream stalled without activity for ${seconds}s`
+      : `Single model turn exceeded ${seconds}s stream limit`;
+    trip = { reason, seconds, message: guardMessage(`${MODEL_STREAM_STALLED_PREFIX} ${detail}`) };
+    controller.abort(new Error(trip.message));
+    waitAbort.abort(controller.signal.reason);
+  };
+  const idle = limits?.streamIdleTimeoutSeconds;
+  const duration = limits?.maxTurnDurationSeconds;
+  const resetIdle = () => {
+    if (!idle || controller.signal.aborted) return;
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => stall("idle", idle), idle * 1000);
+  };
+  resetIdle();
+  if (duration) durationTimer = setTimeout(() => stall("duration", duration), duration * 1000);
+  return {
+    resetIdle,
+    get trip() { return trip; },
+    clear() { clearTimeout(idleTimer); clearTimeout(durationTimer); },
+  };
+}
+
 export function wrapStreamsWithOverrides(
   streams: ProviderStreams,
   resolvePerModel: (
@@ -1405,7 +1495,17 @@ export function wrapStreamsWithOverrides(
       };
       let attemptModel = model;
       let attemptOptions = options;
+      const callerSignal = options?.signal;
+      let abortSettlement: PromiseWithResolvers<void> | undefined;
+      // MONEY: register synchronously with the abort, before the stream reader resumes to meter its partial response.
+      const registerAbort = () => {
+        if (abortSettlement || !imageStorage.onAbortSettling) return;
+        abortSettlement = Promise.withResolvers<void>();
+        imageStorage.onAbortSettling(abortSettlement.promise);
+      };
       try {
+        if (callerSignal?.aborted) registerAbort();
+        else callerSignal?.addEventListener("abort", registerAbort, { once: true });
         for (let attempt = 0; attempt < 2; ) {
           attemptIncluded = attempt === 0 ? included : [];
           let failure: Extract<AssistantMessageEvent, { type: "error" }> | undefined;
@@ -1414,20 +1514,41 @@ export function wrapStreamsWithOverrides(
           let failedResponseEvent: unknown;
           let chatRefusal = false;
           const callerStreamEvent = attemptOptions?.onProviderStreamEvent;
-          const callerSignal = attemptOptions?.signal;
           const turnAbort = new AbortController();
-          const onCallerAbort = () => turnAbort.abort(callerSignal?.reason);
+          // Cancel the transport now, but drain queued provider errors and usage before abandoning the iterator.
+          const waitAbort = new AbortController();
+          let callerAbortTimer: ReturnType<typeof setTimeout> | undefined;
+          const onCallerAbort = () => {
+            turnAbort.abort(callerSignal?.reason);
+            callerAbortTimer ??= setTimeout(() => waitAbort.abort(callerSignal?.reason), 0);
+          };
           if (callerSignal) {
             if (callerSignal.aborted) turnAbort.abort(callerSignal.reason);
             else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
           }
+          let streamResponseId: string | undefined;
+          let lastPartial: AssistantMessage | undefined;
+          let adaptedContext = context;
+          const limits = imageStorage.getRunStreamLimits?.();
           const runawayGuard = new RunawayOutputGuard({
+            maxTurnOutputTokens: limits?.maxTurnOutputTokens,
+            maxRunOutputTokens: limits?.maxOutputTokens,
+            priorRunOutputTokens: limits?.priorRunOutputTokens,
+            spendLimitUsd: limits?.spendLimitUsd,
+            priorRunSpendUsd: limits?.priorRunSpendUsd,
+            outputUsdPerMillionTokens: limits?.spendLimitUsd == null ? null
+              : estimateModelOutputPricePerMillion(`${attemptModel.provider}/${attemptModel.id}`, attemptModel),
             maxOutputTokens: maxTurnOutputTokens(attemptModel.maxTokens, attemptOptions?.maxTokens),
           });
+          const timers = streamTimers(limits, turnAbort, waitAbort);
           const observedOptions = {
             ...(attemptOptions ?? {}),
             signal: turnAbort.signal,
             onProviderStreamEvent: async (data: unknown, eventModel: Model<Api>) => {
+              timers.resetIdle();
+              const raw = data as { id?: unknown; response?: { id?: unknown } } | null;
+              const id = raw?.response?.id ?? raw?.id;
+              if (typeof id === "string" && id) streamResponseId = id;
               if ((data as { type?: unknown } | null)?.type === "response.failed") failedResponseEvent = data;
               // Chat deltas can carry a refusal outside content, which pi-ai otherwise ignores.
               if (eventModel.api === "openai-completions") {
@@ -1439,15 +1560,25 @@ export function wrapStreamsWithOverrides(
           } as typeof attemptOptions;
           try {
             const seenToolCalls = new Set<string>();
-            const adapted = await adapt(
+            turnAbort.signal.throwIfAborted();
+            const adapted = await untilAborted(adapt(
               attemptModel, context, observedOptions,
               attempt === 0 ? undefined : new Set(included),
               attemptIncluded,
-            );
+            ), turnAbort.signal);
+            adaptedContext = adapted.context;
             const inner = mode === "stream"
               ? streams.stream(adapted.model, adapted.context, adapted.options as ApiStreamOptions<Api>)
               : streams.streamSimple(adapted.model, adapted.context, adapted.options as SimpleStreamOptions);
-            for await (const ev of inner) {
+            // A provider may leave its iterator pending even after aborting the transport.
+            const iterator = inner[Symbol.asyncIterator]();
+            for (;;) {
+              waitAbort.signal.throwIfAborted();
+              const next = await untilAborted(iterator.next(), waitAbort.signal);
+              if (next.done) break;
+              const ev = next.value;
+              timers.resetIdle();
+              if ("partial" in ev) lastPartial = ev.partial;
               if (ev.type === "error") {
                 failure = ev;
                 break;
@@ -1461,44 +1592,18 @@ export function wrapStreamsWithOverrides(
               if (trip) {
                 turnAbort.abort(new Error(trip.message));
                 void inner.result().catch(() => {});
-                const partial = "partial" in ev ? ev.partial : undefined;
-                const baseUsage = partial?.usage ?? {
-                  input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-                };
-                const estOut = Math.max(baseUsage.output ?? 0, trip.estimatedOutputTokens);
-                const usage: Usage = {
-                  ...baseUsage,
-                  output: estOut,
-                  totalTokens:
-                    (baseUsage.input ?? 0) + estOut + (baseUsage.cacheRead ?? 0) + (baseUsage.cacheWrite ?? 0),
-                };
                 console.warn(JSON.stringify({
                   event: "runaway_output_stopped",
                   tenantId: imageStorage.tenantId,
                   model: `${model.provider}/${model.id}`,
                   kind: trip.kind,
                   channel: trip.channel,
-                  estimatedOutputTokens: estOut,
+                  estimatedOutputTokens: trip.estimatedOutputTokens,
                   maxOutputTokens: trip.maxOutputTokens,
                   ...(trip.repetition ? { repetition: trip.repetition } : {}),
                 }));
-                failure = {
-                  type: "error",
-                  reason: "error",
-                  error: {
-                    role: "assistant",
-                    content: partial?.content ?? [],
-                    api: model.api,
-                    provider: model.provider,
-                    model: model.id,
-                    usage,
-                    responseId: partial?.responseId,
-                    stopReason: "error",
-                    errorMessage: trip.message,
-                    timestamp: Date.now(),
-                  },
-                };
+                failure = errorEvent(new Error(trip.message));
+                failure.error.content = lastPartial?.content ?? [];
                 break;
               }
               if (
@@ -1537,7 +1642,7 @@ export function wrapStreamsWithOverrides(
               }
             }
             if (!failure) {
-              finalMsg ??= await inner.result();
+              finalMsg ??= await untilAborted(inner.result(), waitAbort.signal);
               const prior = isBlankStop(finalMsg) ? answerAfterTools(context.messages) : undefined;
               const detail = chatRefusal ? "Provider content_filter: the model refused the request." : invalidTurn(finalMsg, prior);
               if (detail) {
@@ -1551,9 +1656,23 @@ export function wrapStreamsWithOverrides(
           } catch (err) {
             failure = errorEvent(err);
           } finally {
+            clearTimeout(callerAbortTimer);
+            timers.clear();
             callerSignal?.removeEventListener("abort", onCallerAbort);
           }
 
+          const stall = timers.trip;
+          if (stall && !callerSignal?.aborted) {
+            failure ??= errorEvent(new Error(stall.message));
+            failure.reason = "error";
+            failure.error.stopReason = "error";
+            failure.error.errorMessage = stall.message;
+            failure.error.content = lastPartial?.content ?? failure.error.content ?? [];
+            console.warn(JSON.stringify({
+              event: "model_stream_stalled", tenantId: imageStorage.tenantId,
+              model: `${model.provider}/${model.id}`, reason: stall.reason, seconds: stall.seconds,
+            }));
+          }
           if (failure && failedResponseEvent !== undefined) restoreFailedUsage(failure.error, failedResponseEvent, attemptModel);
           if (failure && failedResponseEvent !== undefined && failure.error.errorMessage?.includes(NO_ERROR_DETAILS)) {
             const detail = describeFailedResponse(failedResponseEvent);
@@ -1566,7 +1685,13 @@ export function wrapStreamsWithOverrides(
             }));
           }
           if (failure) {
-            if (failure.error.rawStopReason === "refusal") {
+            if (!hasReportedUsage(failure.error) && lastPartial && hasReportedUsage(lastPartial)) {
+              failure.error.usage = lastPartial.usage;
+            }
+            applyEstimatedStreamUsage(failure.error, runawayGuard.estimatedOutputTokens, adaptedContext, attemptModel,
+              lastPartial?.responseId || streamResponseId);
+            const guarded = classifyStreamGuardError(failure.error.errorMessage);
+            if (!guarded && failure.error.rawStopReason === "refusal") {
               failure.error.errorMessage = "Provider content_filter: " + (failure.error.errorMessage || "refusal");
             }
             const errMsg = failure.error.errorMessage ?? "";
@@ -1577,7 +1702,7 @@ export function wrapStreamsWithOverrides(
               // Only a level that was never set: a reasoning model with no level already runs at "low"
               // (agentThinkingLevel), so no `reasoning` on a reasoning model means an explicit "off", which is
               // never overridden (the run fails with reasoning_required).
-              mode === "streamSimple" && !reasoningRetried && !emittedOutput && !aborted &&
+              !guarded && mode === "streamSimple" && !reasoningRetried && !emittedOutput && !aborted &&
               requested === undefined && !attemptModel.reasoning && isReasoningRequiredError(errMsg)
             ) {
               reasoningRetried = true;
@@ -1595,7 +1720,7 @@ export function wrapStreamsWithOverrides(
               continue;
             }
             if (
-              !emittedOutput && !aborted && originRetries < ORIGIN_UNREACHABLE_RETRIES &&
+              !guarded && !emittedOutput && !aborted && originRetries < ORIGIN_UNREACHABLE_RETRIES &&
               isOriginUnreachableError(errMsg)
             ) {
               // Same model, same provider, same request: it never reached the model, so this is billed once.
@@ -1607,7 +1732,7 @@ export function wrapStreamsWithOverrides(
               await sleep(delayMs, options?.signal);
               continue;
             }
-            const willRetry = attempt === 0 && Boolean(imageStorage.blockedImages) &&
+            const willRetry = !guarded && attempt === 0 && Boolean(imageStorage.blockedImages) &&
               included.length > 0 && !emittedOutput && !aborted && isRetryableWithoutImagesError(errMsg);
             if (!aborted) logError(errMsg, willRetry);
             if (willRetry) {
@@ -1629,6 +1754,11 @@ export function wrapStreamsWithOverrides(
               }));
             }
             withCarried(failure.error);
+            // MONEY: only caller abort skips pi-durable's afterResponse hook.
+            if (callerSignal?.aborted && (hasReportedUsage(failure.error) ||
+                (attemptModel.provider === "openrouter" && failure.error.responseId))) {
+              await imageStorage.onAbortedUsage?.(failure.error);
+            }
             flushHeld();
             out.push(failure);
             out.end(failure.error);
@@ -1676,6 +1806,9 @@ export function wrapStreamsWithOverrides(
         flushHeld();
         out.push(failure);
         out.end(failure.error);
+      } finally {
+        callerSignal?.removeEventListener("abort", registerAbort);
+        abortSettlement?.resolve();
       }
     })();
     return out;
@@ -1722,7 +1855,7 @@ export function compactReserveTokens(contextWindow: number): number {
   return Math.max(PI_COMPACT_RESERVE_TOKENS, Math.floor(contextWindow * PI_COMPACT_RESERVE_FRACTION));
 }
 
-export interface BuildPiModelsOptions {
+export interface BuildPiModelsOptions extends StreamHooks {
   /** A request left images out: agent runs record a visible run_warning. */
   onImagesOmitted?: (reasons: string[]) => void;
   /** Called once per tool name as soon as a model stream starts emitting a tool call. */
@@ -1761,6 +1894,9 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     agentId: options.agentId,
     definitionSlug: options.definitionSlug,
     getRunId: options.getRunId,
+    getRunStreamLimits: options.getRunStreamLimits,
+    onAbortSettling: options.onAbortSettling,
+    onAbortedUsage: options.onAbortedUsage,
     getBillingMode: options.getBillingMode,
     ...(options.blockedImages ? { blockedImages: options.blockedImages } : {}),
     ...(options.onImagesOmitted ? { onImagesOmitted: options.onImagesOmitted } : {}),
@@ -2236,6 +2372,7 @@ export function createProviderRequestExtension(options?: ProviderRequestHookOpti
 // ---- Stateless Pi Model Streaming (`POST /v2/runs`, `POST /v2/decisions`, dreaming) ----
 
 export interface StreamPiModelRequest {
+  getRunStreamLimits?: StreamHooks["getRunStreamLimits"];
   env: Env;
   tenantId: string;
   agentId?: string;
@@ -2326,9 +2463,11 @@ function hasReportedUsage(message: AssistantMessage): boolean {
 
 /** A failed model call as the HTTP error `/v2/runs` and `/v2/decisions` return: the provider's scrubbed message. */
 function modelApiError(raw: string | undefined): ApiError {
-  if (isRunawayOutputError(raw)) {
-    const err = runawayOutputError(raw!);
-    return new ApiError(502, err.code, err.message);
+  const guard = classifyStreamGuardError(raw);
+  if (guard) {
+    const status = guard.code === "spend_limit_exceeded" ? 402 : guard.code === "output_limit_exceeded" ? 422
+      : guard.code === "model_stream_stalled" ? 504 : 502;
+    return new ApiError(status, guard.code, guard.message);
   }
   const shape = modelErrorFromProvider(raw);
   return new ApiError(502, shape.code, shape.message, shape.providerError ? { providerError: shape.providerError } : undefined);
@@ -2345,6 +2484,7 @@ export async function* streamPiModel(
     definitionSlug: req.definitionSlug,
     getBillingMode: () => req.billingMode ?? "",
     getRunId: () => req.runId,
+    getRunStreamLimits: req.getRunStreamLimits,
     keyScope: req.keyScope ?? null,
     rawModel: req.model,
     prefetchedCredentials: req.prefetchedCredentials,

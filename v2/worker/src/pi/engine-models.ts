@@ -19,7 +19,8 @@ import { parsePiModelRef } from "../model-ids.ts";
 import { type ActiveRunTracker, BG } from "./engine-shared.ts";
 import { ensureExtensionsInstalled, getBlockedImagesStore, resolveEnabledTools, warnImagesOmitted } from "./engine-extensions.ts";
 import { hasPiRootConversation, recordEntryMeta } from "./engine-history.ts";
-import { getOrRehydrateActiveTracker, reattachActiveTracker } from "./engine-run-tracker.ts";
+import { buildBillingUsageEvent } from "./extensions.ts";
+import { getOrRehydrateActiveTracker, reattachActiveTracker, runSpendUsd, trackBillingWork } from "./engine-run-tracker.ts";
 
 export async function ensureStarted(t: Engine): Promise<void> {
   if (!t.harness.isOpen()) await t.harness.pi();
@@ -250,6 +251,25 @@ export async function refreshModels(t: Engine, cfg: AgentConfig, opts?: {
     agentId: cfg.id,
     definitionSlug: cfg.definition ?? "",
     getRunId: () => t.activeTracker?.runId,
+    getRunStreamLimits: () => {
+      const tracker = getOrRehydrateActiveTracker(t);
+      if (!tracker) return null;
+      const { maxOutputTokens, maxTurnOutputTokens, streamIdleTimeoutSeconds, maxTurnDurationSeconds } = tracker.runLimits;
+      return {
+        spendLimitUsd: tracker.spendLimitUsd, priorRunSpendUsd: runSpendUsd(tracker),
+        maxOutputTokens, priorRunOutputTokens: tracker.usage.outputTokens,
+        maxTurnOutputTokens, streamIdleTimeoutSeconds, maxTurnDurationSeconds,
+      };
+    },
+    onAbortSettling: (done) => { trackBillingWork(t, done); },
+    onAbortedUsage: async (message) => {
+      const tracker = getOrRehydrateActiveTracker(t);
+      if (!tracker) return;
+      await trackBillingWork(t, t.handleBillingUsage({
+        ...buildBillingUsageEvent(message, { conversationId: 0, taskId: tracker.generationTaskId ?? 0 }, "response"),
+        responseIndex: tracker.generationAttempt > 0 ? `aborted-${tracker.generationAttempt}` : "aborted",
+      }));
+    },
     getBillingMode: () => t.activeTracker ? (t.activeTracker.usage.byok ? "byok" : "platform") : "",
     keyScope,
     rawModel: cfg.model,

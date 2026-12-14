@@ -18,6 +18,8 @@ Every new signup receives $1 in starter credit and $5 in infrastructure credit f
 
 Choose a key for the job, write a short set of `instructions`, and run a representative prompt. Use `azure/gpt-6-luna` to try the starter credit. Keep the key for follow-up prompts and check the returned `status` and `text` before reporting success.
 
+Set `runLimits` on the account or agent, or pass `spendLimitUsd` and `maxOutputTokens` on one run. Guards stop stalled streams and repeated tool calls. Set an individual limit to `null` to opt out.
+
 ### HTTP
 
 ```sh

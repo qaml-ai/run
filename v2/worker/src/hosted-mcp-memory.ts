@@ -336,11 +336,11 @@ const DREAMS_WRITE_ANN: ToolAnn = { readOnlyHint: false, destructiveHint: true, 
 
 const memoryToolSchemas = lazy(() => {
   const dreamInputItemSchema = z.strictObject({
-    type: z.enum(["memory_store", "sessions", "agent", "history_store"]).describe("Input source type"),
-    memoryStoreId: z.string().min(1).optional().describe("Store id or agent:<keyOrId> (when type is memory_store)"),
-    agentIds: z.array(z.string().min(1)).min(1).optional().describe("Agent ids or keys (when type is sessions)"),
-    agentId: z.string().min(1).optional().describe("Agent id or key (when type is agent)"),
-    historyStoreId: z.string().min(1).optional().describe("History store id (when type is history_store)"),
+    type: z.enum(["memory_store", "sessions", "agent", "history_store"]),
+    memoryStoreId: z.string().min(1).optional().describe("Store id or agent:<keyOrId> (memory_store)"),
+    agentIds: z.array(z.string().min(1)).min(1).optional().describe("Agent IDs or keys (sessions)"),
+    agentId: z.string().min(1).optional().describe("Agent id or key (agent)"),
+    historyStoreId: z.string().min(1).optional().describe("History store id (history_store)"),
   });
 
   return {
@@ -353,9 +353,9 @@ const memoryToolSchemas = lazy(() => {
       depth: z.enum(["0", "1"]).optional().describe("0 = all matching memories (default), 1 = immediate children + prefixes"),
       operation: z.enum(["created", "modified", "deleted"]).optional().describe("Filter list_versions by operation"),
       includeContent: z.boolean().optional().describe("Include content (default false on lists, true on get)"),
-      includeArchived: z.boolean().optional().describe("Include archived stores in list_stores (default false)"),
+      includeArchived: z.boolean().optional().describe("List archived stores too (default false)"),
       limit: z.number().int().min(1).max(100).optional().describe("Page size (1-100; max 20 when includeContent is true)"),
-      cursor: z.string().min(1).optional().describe("nextCursor from previous page"),
+      cursor: z.string().min(1).optional().describe("Previous nextCursor"),
     }),
     memoryStoresWrite: z.object({
       action: z.enum([
@@ -373,10 +373,10 @@ const memoryToolSchemas = lazy(() => {
       description: z.string().nullable().optional().describe("Store description (up to 1024 chars)"),
       metadata: z.record(z.string(), z.string().nullable()).nullable().optional().describe("Up to 16 key/value pairs (null deletes key)"),
       path: z.string().min(1).optional().describe("Memory path (e.g. /prefs/theme.md)"),
-      content: z.string().nullable().optional().describe("Memory text content"),
+      content: z.string().nullable().optional(),
       includeContent: z.boolean().optional().describe("Include content in reply (default true)"),
-      expectedRevision: z.number().int().min(0).nullable().optional().describe("Optimistic concurrency revision guard"),
-      expectedSha256: z.string().nullable().optional().describe("Optimistic concurrency SHA-256 hex guard"),
+      expectedRevision: z.number().int().min(0).nullable().optional().describe("Expected revision"),
+      expectedSha256: z.string().nullable().optional().describe("Expected SHA-256 hex"),
       confirm: z.boolean().optional().describe("Must be true for delete_store and delete_memory"),
     }),
     historyStoresRead: z.object({
@@ -390,12 +390,12 @@ const memoryToolSchemas = lazy(() => {
       before: z
         .union([z.string().min(1), z.number().int().min(0)])
         .optional()
-        .describe("Upper time bound (ISO-8601 string) for search, or entry position (int) for read"),
+        .describe("Search end (ISO-8601) or read position (integer)"),
       position: z.number().int().min(0).optional().describe("Transcript entry position to read around"),
       runId: z.string().min(1).optional().describe("Filter read to a single run id"),
       maxCharsPerMessage: z.number().int().min(1).optional().describe("Max chars per message in read"),
       limit: z.number().int().min(1).max(100).optional().describe("Page/result limit (1-100; search caps at 30)"),
-      cursor: z.string().min(1).optional().describe("nextCursor from previous page"),
+      cursor: z.string().min(1).optional().describe("Previous nextCursor"),
     }),
     historyStoresWrite: z.object({
       action: z.enum(["create", "update", "delete", "attach_agent", "detach_agent"]),
@@ -405,14 +405,14 @@ const memoryToolSchemas = lazy(() => {
       metadata: z.record(z.string(), z.string().nullable()).nullable().optional().describe("Up to 16 key/value pairs (null deletes key)"),
       agentId: z.string().min(1).optional().describe("Agent id (agt_...)"),
       agentKey: z.string().min(1).optional().describe("Agent key (alternative to agentId)"),
-      externalId: z.string().min(1).optional().describe("Optional external session identifier"),
+      externalId: z.string().min(1).optional().describe("External session identifier"),
       confirm: z.boolean().optional().describe("Must be true for delete"),
     }),
     dreamsRead: z.object({
       action: z.enum(["list", "get"]),
       dreamId: z.string().min(1).optional().describe("Dream job id (drm_...)"),
-      limit: z.number().int().min(1).max(100).optional().describe("Page size for list (1-100, default 20)"),
-      cursor: z.string().min(1).optional().describe("nextCursor from previous list"),
+      limit: z.number().int().min(1).max(100).optional().describe("Page size for list (default 20)"),
+      cursor: z.string().min(1).optional().describe("Previous nextCursor"),
       includeArchived: z.boolean().optional().describe("Include archived dreams in list (default false)"),
       statuses: z
         .array(z.enum(["pending", "running", "completed", "failed", "cancelled"]))
@@ -431,9 +431,9 @@ const memoryToolSchemas = lazy(() => {
       inputs: z.array(dreamInputItemSchema).min(1).optional().describe("Input sources for create"),
       targetStoreId: z.string().min(1).nullable().optional().describe("Target memory store id or agent:<keyOrId>"),
       model: z.string().min(1).nullable().optional().describe("Model id (default camelrun/default)"),
-      keyScope: z.string().min(1).nullable().optional().describe("Optional BYOK key scope"),
+      keyScope: z.string().min(1).nullable().optional().describe("BYOK key scope"),
       instructions: z.string().nullable().optional().describe("Consolidation instructions"),
-      budgetUsd: z.number().positive().nullable().optional().describe("Optional spend budget in USD"),
+      budgetUsd: z.number().positive().nullable().optional().describe("Spend budget in USD"),
     }),
   };
 });

@@ -179,7 +179,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       items: z.array(z.unknown()).min(1).max(FAN_OUT_MAX_ITEMS).optional().describe(`The items, one worker each (1-${FAN_OUT_MAX_ITEMS})`),
       inputs: z.array(z.unknown()).min(1).max(FAN_OUT_MAX_ITEMS).optional().describe("Alias for items"),
       preset: z.string().min(1).optional().describe(`Worker preset (default ${FAN_OUT_DEFAULT_PRESET}, which can run commands; camelrun/research for web-only lookups; camelrun/plain for no tools)`),
-      definition: z.string().min(1).optional().describe("Slug of one of your definitions to run as each worker (instead of a preset)"),
+      definition: z.string().min(1).optional().describe("Worker definition slug (replaces preset)"),
       model: z.string().min(1).optional().describe("Model ID from list_models (default: the preset's or definition's, else the account default; $1 starter credit covers azure/gpt-6-luna)"),
       repo: z.union([
         z.string().min(1),
@@ -197,10 +197,10 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
       itemBudgetUsd: z.number().positive().max(FAN_OUT_MAX_BUDGET_USD).optional().describe("Spend limit of each worker in USD (at most budgetUsd)"),
       timeoutSeconds: z.number().int().min(SWARM_MIN_ITEM_TIMEOUT_SECONDS).max(SWARM_MAX_ITEM_TIMEOUT_SECONDS).optional()
         .describe(`Per-worker timeout in seconds (${SWARM_MIN_ITEM_TIMEOUT_SECONDS}-${SWARM_MAX_ITEM_TIMEOUT_SECONDS}, default 3600)`),
-      outputSchema: z.record(z.string(), z.unknown()).optional().describe("JSON Schema each worker's answer must match (structured output per item)"),
+      outputSchema: z.record(z.string(), z.unknown()).optional().describe("JSON Schema for each worker answer"),
       notify: z.strictObject({ webhook: z.string().url() }).optional()
         .describe("Completion notification: one signed POST (task.completed, task.failed or task.cancelled) to this https URL when the swarm settles; the receiver verifies X-CamelRun-Signature with the account's notify secret (a person reads it from GET /v2/webhooks/notify-secret)"),
-      requestId: z.string().min(1).max(120).optional().describe("Idempotency key: retrying with the same requestId returns the same swarm"),
+      requestId: z.string().min(1).max(120).optional().describe("Reuse to retry the same swarm"),
       wait: z.boolean().optional().describe(`Wait up to ${MAX_WAIT_SECONDS} s for the swarm to finish (same as waitSeconds: ${MAX_WAIT_SECONDS})`),
       waitSeconds: waitSecondsSchema.optional().describe(`Seconds to wait for the swarm to finish before returning (0-${MAX_WAIT_SECONDS}, default 0); it keeps running either way`),
     },
@@ -227,7 +227,7 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
     `A task's result by taskId. For swarm:<id> (fan_out), a page of its table: index, status, a summary of up to 400 characters and the cost of each item, with nextCursor (an item index) while more remain; task_item { taskId, index } reads one item (bounded to 40 KB). For run:<agentKey>:<runId>, the run's reply, structured output, usage and status (as get_run).`,
     {
       taskId: taskIdParam.describe("Task handle: swarm:, run: or workflow:"),
-      cursor: z.number().int().min(0).optional().describe("Swarms: the item index to start at (nextCursor from the last page)"),
+      cursor: z.number().int().min(0).optional().describe("Swarm item index (previous nextCursor)"),
       limit: z.number().int().min(1).max(RESULT_MAX_LIMIT).optional().describe(`Swarms: items per page (default ${RESULT_DEFAULT_LIMIT}, max ${RESULT_MAX_LIMIT})`),
       status: z.enum(["pending", "running", "completed", "failed", "cancelled", "skipped"]).optional().describe("Swarms: only items with this status"),
     }, readAnn,
@@ -246,8 +246,8 @@ export function registerSwarmTools(d: SwarmToolDeps): void {
     "Read one item of a swarm (fan_out): its text, structured output, files changed (at most 50 paths, caches omitted and counted in filesChangedCount/filesChangedHidden), repoId, branch, forkCommit, headCommit, diffStat, skipped, optional unified diff (requires repo:read; default on up to 16 KB, max 32 KB), usage, cost, error and worker ids. Replies stay under 40 KB of JSON with taskId, index and status first; truncated names any shortened fields and where to read the full item.",
     {
       taskId: taskIdParam.describe("Task handle: swarm:<id>"),
-      index: z.number().int().min(0).describe("Item index (0-based, the order of fan_out's items)"),
-      includeDiff: z.boolean().optional().describe("Include unified diff of worker edits (default true when caller holds repo:read; explicit true without repo:read fails 403)"),
+      index: z.number().int().min(0).describe("Zero-based fan_out index"),
+      includeDiff: z.boolean().optional().describe("Unified diff (default with repo:read, true without it returns 403)"),
       diffMaxBytes: z.number().int().min(0).max(32_768).optional().describe("Maximum unified diff bytes to inline (default 16384, max 32768)"),
     }, readAnn,
     async ({ taskId, index, includeDiff, diffMaxBytes }) => {

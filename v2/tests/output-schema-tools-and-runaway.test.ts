@@ -216,7 +216,7 @@ describe("unit: provider-agnostic outputSchema withholding & runaway-output guar
     }
   });
 
-  for (const [type, blockSize] of [["text_delta", 3072], ["thinking_delta", 3071], ["toolcall_delta", 32768]] as const) {
+  for (const [type, blockSize] of [["text_delta", 3072], ["thinking_delta", 3071], ["toolcall_delta", 6144]] as const) {
     it(`handles 1 MiB of near-repetitions in ${type} without tripping`, () => {
       const guard = new RunawayOutputGuard();
       const block = "b" + "!".repeat(blockSize - 1);
@@ -242,7 +242,7 @@ describe("unit: provider-agnostic outputSchema withholding & runaway-output guar
     const guard = new RunawayOutputGuard();
     const observe = (contentIndex: number, delta: string) =>
       guard.observe({ type: "toolcall_delta", contentIndex, delta, partial: {} as never });
-    const half = "? 1".repeat(7000);
+    const half = "? 1".repeat(1500);
     assert.equal(observe(0, half), null);
     assert.equal(observe(1, half), null);
     assert.equal(observe(1, "unrelated"), null);

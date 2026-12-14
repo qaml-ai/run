@@ -608,6 +608,7 @@ export function createMockProvider(options?: {
     );
   };
 
+  const streams = { stream: runStream, streamSimple: runStream };
   return createProvider({
     id: "mock",
     name: "Mock",
@@ -621,6 +622,6 @@ export function createMockProvider(options?: {
       },
     },
     models,
-    api: { stream: runStream, streamSimple: runStream },
+    api: streams,
   });
 }

@@ -1,3 +1,4 @@
+import type { ResolvedRunLimits } from "../lib/run-limits.ts";
 // Types and helpers the engine modules share (and agent-engine.ts re-exports).
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationWatch, EntryId, EntryRecord, SubmissionId } from "@earendil-works/pi-durable";
@@ -216,6 +217,8 @@ export interface ActiveRunTracker {
   settled: boolean;
   submitting?: boolean;
   pausedForInput: boolean;
+  runLimits: ResolvedRunLimits;
+  limitError: { code: string; message: string } | null;
   spendLimitError: { code: "spend_limit_exceeded"; message: string } | null;
   aborted: boolean;
   recovered: boolean;

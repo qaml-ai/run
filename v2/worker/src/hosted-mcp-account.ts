@@ -64,6 +64,7 @@ const accountToolSchemas = lazy(() => ({
   accountSettingsWrite: z.object({
     action: z.enum(["update_settings", "dismiss_v1_migration"]),
     defaultModel: z.string().min(1).nullable().optional().describe("update_settings: account default model ID or null"),
+    runLimits: z.unknown().optional().describe("Run defaults; null clears"),
     webProviders: z.object({ enabled: z.boolean().optional(), order: z.array(z.enum(["context", "firecrawl"])).optional() }).strict().nullable().optional(),
     setup: z.enum(["skipped", "done"]).nullable().optional().describe("update_settings: onboarding setup state or null"),
     confirm: z.boolean().optional().describe("Required true for update_settings"),
@@ -378,7 +379,7 @@ export function registerAccountTools(d: AccountToolDeps): void {
   d.register(
     "account_settings_write",
     "Update account settings",
-    "Update account settings (update_settings: requires confirm: true, sets defaultModel, setup or webProviders) or dismiss the v1 migration notice (dismiss_v1_migration). Tenant API keys only.",
+    "Update account settings (update_settings: requires confirm: true, sets defaultModel, setup, runLimits or webProviders) or dismiss the v1 migration notice (dismiss_v1_migration). Tenant API keys only.",
     schemas.accountSettingsWrite,
     WRITE_ANN,
     async (args) => {
@@ -393,6 +394,7 @@ export function registerAccountTools(d: AccountToolDeps): void {
           }
           const patch: Record<string, unknown> = {};
           if (args.defaultModel !== undefined) patch.defaultModel = args.defaultModel;
+          if (args.runLimits !== undefined) patch.runLimits = args.runLimits;
           if (args.webProviders !== undefined) patch.webProviders = args.webProviders;
           if (args.setup !== undefined) patch.setup = args.setup;
           const updated = await updateAccountSettings(d.env, tenantId, patch);

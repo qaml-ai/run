@@ -1046,6 +1046,18 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
           if (tracker) accrueTrackerAgentTime(tracker);
           return tracker ? runSpendUsd(tracker) : 0;
         },
+        getRunOutputLimits: () => {
+          const tracker = getOrRehydrateActiveTracker(t);
+          if (tracker) return { maxOutputTokens: tracker.runLimits.maxOutputTokens, outputTokens: tracker.usage.outputTokens };
+        },
+        getMaxIdenticalToolCalls: () => getOrRehydrateActiveTracker(t)?.runLimits.maxIdenticalToolCalls,
+        onRunLimitExceeded: ({ code, message }) => {
+          const tracker = getOrRehydrateActiveTracker(t);
+          if (tracker) {
+            tracker.limitError = { code, message };
+            persistTrackerProgress(t, tracker);
+          }
+        },
         onSpendLimitExceeded: (ev) => {
           const tracker = getOrRehydrateActiveTracker(t);
           if (tracker) {

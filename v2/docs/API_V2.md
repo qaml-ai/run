@@ -105,6 +105,9 @@ older grants and unused codes that predate the change and have no account ID.
     "agents": { "followDefault": 12, "ownModel": 430, "ownModelInKeySet": 3 },
     "setup": "done", "firstApiKeyRunAt": 1796310245000 }
   ```
+  `GET /v2/settings` includes `runLimits` when set. `PATCH /v2/settings` accepts just
+  `{"runLimits":{"maxCostUsd":2,"maxOutputTokens":20000}}`. This replaces the account's run defaults.
+  Send `{"runLimits":null}` to clear them or omit `runLimits` to keep them.
   `defaultModel: null` follows the platform default, or, while the account has only starter credit, the model that
   credit pays for (`starterCreditModel` is set then). `agents` counts every agent of the account: those that follow
   the default, those with a model of their own, and how many of those use a model key set. `PATCH` takes `{ "defaultModel": "<model id>" | null }`; a field
@@ -577,6 +580,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     "branch": "refs/heads/main",
     "githubRepos": [{ "url": "https://github.com/acme/app", "token": "github_pat_...", "mountPath": "/workspace/app", "checkout": { "type": "branch", "name": "main" } }],
     "spendLimitUsd": 10,
+    "runLimits": { "maxCostUsd": 2 },
     "idleTtlSeconds": 86400,
     "delegate": { "maxParallel": 16 },
     "dreaming": { "enabled": false, "idleSeconds": 3600 }
@@ -1041,7 +1045,35 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   URL (`task.completed`, `task.failed`, `task.cancelled`, `task.input_required`; see "Task notifications" under
   Webhooks). The URL passes the same SSRF check as account webhooks when the run is created (`400
   invalid_webhook_url`) and again at each send. Not with `whileRunning: "steer"` (400).
-  The optional `spendLimitUsd` stops a run when metered usage reaches the limit. Charges from a model response or VM command that crosses the limit still count. A limit of zero stops the run before calling the model. A request that supplies a limit must use `whileRunning: "queue"`. Steering an active run keeps its existing limit.
+  **Run limits.** Set `runLimits` on a definition or with `PUT /v2/agents/:key` for the agent's own runs.
+  The object replaces the saved overrides. Send `runLimits: null` to clear them. The agent's separate
+  `spendLimitUsd` applies to helper agents.
+
+  Both `POST /v2/agents/:idOrKey/runs` and stateless `POST /v2/runs` accept `runLimits` or any of its
+  fields at the top level. Each field uses the first value supplied in this order — flat run override,
+  nested run override, agent (if any), account, platform. For example, `{"prompt":"Summarize","maxOutputTokens":500}`
+  changes only the output budget. An agent's `RunRecord.runLimits` shows the overrides while queued and the
+  resolved limits once started. Use `whileRunning: "queue"` for overrides. Steering keeps the active limits.
+
+  Platform defaults and accepted values
+
+  | Field | Default | Range |
+  | --- | --- | --- |
+  | `maxCostUsd` | `null` | Positive USD, or zero on one run to stop before the model call |
+  | `maxOutputTokens` | `null` (unlimited) | 1–10000000 across all turns |
+  | `maxTurnOutputTokens` | `null` | 1–10000000 per model turn |
+  | `streamIdleTimeoutSeconds` | 300 | 1–3600 seconds without provider stream activity |
+  | `maxTurnDurationSeconds` | 600 | 1–7200 seconds per model stream |
+  | `maxIdenticalToolCalls` | 4 | 2–100 consecutive identical tool rounds |
+
+  All fields except cost take integers. A field set to `null` disables its inherited limit. Model ceilings
+  and account funding still apply. On a run, `spendLimitUsd` aliases flat `maxCostUsd` and both must agree
+  if supplied together. Use `spendLimitUsd: null` or `maxCostUsd: null` to opt out of the cost cap.
+
+  A stream can stop mid-response with `spend_limit_exceeded` (cost), `output_limit_exceeded` (run or turn
+  tokens), `model_stream_stalled` (idle or duration) or `runaway_output` (repetition or model ceiling).
+  Repeated identical or alternating tool rounds stop with `tool_loop_detected`. Usage through interruption
+  is billable, including work that crossed a cap. Missing provider token counts are estimated.
 
   A new message normally supersedes a run parked on a pending input (`input_required`): the input is closed and the
   new run starts. With `"whileRunning": "steer"` and `"supersedeInputs": false` it joins the parked run instead: the

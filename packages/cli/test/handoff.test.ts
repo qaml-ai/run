@@ -281,6 +281,17 @@ describe("camelrun install, github connect and task against the stub", () => {
     assert.equal(errorHint(404, "agent_not_found"), undefined);
   });
 
+  it("forwards numeric and disabled limits through the SDK", async () => {
+    const result = await cli(["run", "worker", "go", "--spend-limit", "none", "--max-output-tokens", "123",
+      "--max-turn-output-tokens", "unlimited", "--stream-idle-timeout", "10", "--max-turn-duration", "20",
+      "--max-identical-tool-calls", "3"]);
+    assert.equal(result.code, 0, result.err);
+    const body = stub.requests.findLast(r => r.method === "POST" && r.path.endsWith("/runs"))!.body!;
+    assert.deepEqual([body.spendLimitUsd, body.maxOutputTokens, body.maxTurnOutputTokens,
+      body.streamIdleTimeoutSeconds, body.maxTurnDurationSeconds, body.maxIdenticalToolCalls], [null, 123, null, 10, 20, 3]);
+    assert.equal((await cli(["run", "worker", "go", "--max-identical-tool-calls", "1"])).code, 1);
+  });
+
   it("task refuses bad usage", async () => {
     for (const bad of [["--budget", "Infinity"], ["--budget", ""], ["--budget=-1"], ["--spend-limit", "Infinity"], ["--spend-limit", ""]]) {
       const result = await cli(["task", "start", "worker", "x", ...bad]);

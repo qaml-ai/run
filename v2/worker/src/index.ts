@@ -1914,7 +1914,7 @@ app.post("/v2/runs/text", tenantRoute("agent:run", async (c, auth) => {
       waitUntil,
       model: trimmedModel ?? null,
       onBeforeAcquire: (tenant) => tenant.claimTextRun(key),
-    }, (defaultModel) => executeStatelessRun(c.env, auth.tenantId, {
+    }, (defaultModel, runLimits) => executeStatelessRun(c.env, auth.tenantId, {
       input,
       instructions,
       ...(validatedLanguage !== undefined ? { language: validatedLanguage } : {}),
@@ -1924,7 +1924,7 @@ app.post("/v2/runs/text", tenantRoute("agent:run", async (c, auth) => {
         ? { images: validatedImages.map(({ contentType, base64 }) => ({ mediaType: contentType, data: base64 })) }
         : {}),
       maxSteps: 1,
-    }, signal, true, undefined, defaultModel));
+    }, signal, true, undefined, defaultModel, undefined, runLimits));
     signal.throwIfAborted();
     return c.json(reply);
   } catch (error) {

@@ -2,6 +2,7 @@
 //
 // A run needs a rate token and a busy-agent slot. Claim both in one transaction on
 // immediate admission or FIFO dequeue. Dispatch retries reuse the original claim.
+import type { RunLimitsConfig } from "../lib/run-limits.ts";
 import type { Tenant } from "./context.ts";
 import { getAgentStub } from "../agent/shared.ts";
 import { isMockModel } from "../lib/runtime-env.ts";
@@ -112,7 +113,7 @@ export function ensureAdmissionQueueSchema(sql: SqlStorage): void {
 export type AdmissionQueueReason = "concurrency" | "rate_limit";
 export type AdmissionQueueKind = "agent" | "stateless";
 export type StatelessWaitOutcome =
-  | { status: "admitted"; defaultModel: string; balanceUsd: number }
+  | { status: "admitted"; defaultModel: string; balanceUsd: number; runLimits?: RunLimitsConfig | null }
   | { status: "failed"; code: string; message: string }
   | { status: "cancelled" };
 
@@ -274,6 +275,7 @@ export type AcquireOrEnqueueResult =
       active: number;
       limit: number;
       defaultModel: string;
+      runLimits?: RunLimitsConfig | null;
       prefetchedProvider?: { model: string; keyScope: string | null; credentials: ProviderCredentials | null };
     }
   | {
@@ -337,6 +339,7 @@ async function acquireOrEnqueueInternal(
     }
   }
   const profile = readProfileOrNull(t);
+  const runLimits = t.ctx.storage.kv.get<RunLimitsConfig>("runLimits") ?? null;
   const defaultModel = profile ? starterModelSettings(t, profile).defaultModel : concreteModelId("camelrun/default", t.env);
   const requestedModel = typeof input.model === "string" ? input.model.trim() || null : null;
   const effectiveModel = requestsDefaultModel(requestedModel) ? defaultModel : concreteModelId(requestedModel!, t.env);
@@ -366,7 +369,7 @@ async function acquireOrEnqueueInternal(
       pruneExpiredLeases(t, now);
       sql.exec(`UPDATE active_leases SET expires_at = ?1 WHERE run_id = ?2`, now + ttlMs, input.runId);
       sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, input.runId);
-      return { status: "admitted", balanceUsd, active: countBusyAgentsUnprunedSync(t), limit, defaultModel };
+      return { status: "admitted", balanceUsd, active: countBusyAgentsUnprunedSync(t), limit, defaultModel, runLimits };
     }
 
     // Idempotency: already present in admission_queue?
@@ -386,7 +389,7 @@ async function acquireOrEnqueueInternal(
         upsertActiveLeaseSync(t, input.runId, input.agentId, now, now + ttlMs);
         sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, input.runId);
         needRearm = scheduleAdmissionAlarmSync(t, now);
-        return { status: "admitted", balanceUsd, active: countBusyAgentsUnprunedSync(t), limit, defaultModel };
+        return { status: "admitted", balanceUsd, active: countBusyAgentsUnprunedSync(t), limit, defaultModel, runLimits };
       }
       needRearm = scheduleAdmissionAlarmSync(t, now);
       const pos = getAdmissionQueuePositionSync(t, input.runId, now);
@@ -405,7 +408,7 @@ async function acquireOrEnqueueInternal(
     if (decision.canAdmit) {
       txConsumedToken = true;
       const active = claimImmediateSync(t, input.runId, input.agentId, now, ttlMs, decision);
-      return { status: "admitted", balanceUsd, active, limit, defaultModel };
+      return { status: "admitted", balanceUsd, active, limit, defaultModel, runLimits };
     }
     if (input.allowQueue === false) {
       if (reason === "rate_limit") throw apiError("rate_limited", "Tenant rate limit exceeded");
@@ -459,7 +462,7 @@ async function acquireOrEnqueueInternal(
         sql.exec(`DELETE FROM admission_queue WHERE run_id = ?1`, input.runId);
         needRearm = scheduleAdmissionAlarmSync(t, now) || needRearm;
         if (drainPlan) drainPlan.needRearm = needRearm;
-        return { status: "admitted", balanceUsd, active: countBusyAgentsUnprunedSync(t), limit, defaultModel };
+        return { status: "admitted", balanceUsd, active: countBusyAgentsUnprunedSync(t), limit, defaultModel, runLimits };
       }
     }
 
@@ -707,6 +710,7 @@ function queueTimeout(profile: TenantProfile | null, row: QueueRow, now: number)
 function statelessAdmission(t: Tenant, profile: TenantProfile | null): StatelessWaitOutcome {
   return {
     status: "admitted",
+    runLimits: t.ctx.storage.kv.get<RunLimitsConfig>("runLimits") ?? null,
     defaultModel: profile ? starterModelSettings(t, profile).defaultModel : concreteModelId("camelrun/default", t.env),
     balanceUsd: profile?.balanceUsd ?? 0,
   };
