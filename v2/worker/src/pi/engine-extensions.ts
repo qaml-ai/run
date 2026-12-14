@@ -1186,6 +1186,9 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
     t.registry.install(
       applyCodemodeCallers(
         createCamelRunRepoExtension({
+          tmpEntries: t.tmpEntries,
+          hasLiveVmSession: () => hasLiveVmSession(t),
+          ...(t.host.ensureAgentLineage ? { ensureLineage: () => t.host.ensureAgentLineage!() } : {}),
           env: t.host.env,
           tenantId: cfg.tenantId,
           agentId: cfg.id,

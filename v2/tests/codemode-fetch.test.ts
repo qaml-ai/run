@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createCamelFsExecutionEnv } from "../worker/src/pi/camelfs-env.ts";
+import { createCamelRunRepoExtension } from "../worker/src/pi/extensions.ts";
 import { ApiError } from "../worker/src/types.ts";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { CHUNK, FETCH_BYTES, scriptWithBytes } from "../codemode-sandbox/src/guest.ts";
@@ -132,6 +133,7 @@ test("host file globals enforce current allowlists and approvals before staging 
     }
     await assert.rejects(call("fs.readFile", ["a"]), approval ? /tools\.read/ : /builtinTools/);
     await assert.rejects(call("fs.readdir", [""]), approval ? /tools\.list_files/ : /builtinTools/);
+    await assert.rejects(call("fs.list", ["/tmp"]), approval ? /tools\.list_files/ : /builtinTools/);
   }
   policy = { builtinTools: ["write"], approvalRequired: ["*", "!write"] };
   await assert.rejects(call("__part", { data: data.slice(1) + "=" }), /Invalid upload/);
@@ -280,4 +282,109 @@ test("scratch spills stay local until exec and flush again when the cached VM di
   const result = await env.exec("true", undefined, ctx);
   assert.ok(result.ok, JSON.stringify(result));
   assert.deepEqual(calls, ["flush old", "exec old", "flush new", "exec new"]);
+});
+
+test("recursive scratch listing merges live files with pending writes and falls back during upgrades", async () => {
+  let live = false;
+  let status = 0;
+  let calls = 0;
+  const lineage = {
+    async listVmTmp(params: { ref: string; path: string; recursive: boolean }) {
+      calls++;
+      assert.equal(params.ref, "main");
+      assert.equal(params.recursive, true);
+      assert.equal(params.path, "sub");
+      if (status === 410) return null;
+      if (status) throw new ApiError(status, "container_" + status, "daemon error");
+      return { entries: [
+        { path: "pending", kind: "file", size: 7 },
+        { path: "nested", kind: "directory", size: 0 },
+        { path: "nested/bash", kind: "file", size: 3 },
+      ], truncated: true };
+    },
+  };
+  const env = createCamelFsExecutionEnv({
+    tenantId: "tenant", agentId: "agent",
+    env: { CAMELFS_BACKEND: "cloudflare", CAMELFS_LINEAGE_DO: { idFromName: String, get: () => lineage } } as never,
+    ensureRepo: async () => ({ repoId: "repo", lineage: "repo", branch: "main" }),
+    hasLiveVmSession: () => live,
+  });
+  const ctx = BACKGROUND_CONTEXT;
+  assert.ok((await env.writeFile("/tmp/sub/pending", "new", ctx)).ok);
+  const listFiles = env.listFiles;
+  assert.ok(listFiles);
+  const list = async (maxEntries = 10) => {
+    const result = await listFiles("/tmp/sub", { maxEntries }, ctx);
+    assert.ok(result.ok, JSON.stringify(result));
+    return result.value;
+  };
+  const local = { entries: [{ path: "pending", kind: "file" }], truncated: false };
+  assert.deepEqual(await list(), local);
+  assert.equal(calls, 0);
+  live = true;
+  const entries = [...local.entries, { path: "nested", kind: "directory" }, { path: "nested/bash", kind: "file" }];
+  assert.deepEqual(await list(), { entries, truncated: true });
+  assert.deepEqual(await list(2), { entries: entries.slice(0, 2), truncated: true });
+  for (status of [404, 405, 410]) assert.deepEqual(await list(), local);
+  status = 500;
+  assert.equal((await listFiles("/tmp/sub", undefined, ctx)).ok, false);
+});
+
+test("codemode fs.list and fs.readdir show direct bash children with sizes and prefer pending bytes", async t => {
+  const lineage = {
+    async listVmTmp(params: { path: string; recursive: boolean }) {
+      assert.equal(params.recursive, false);
+      return { entries: params.path === "" ? [
+        { path: "x", kind: "file", size: 3 },
+        { path: "dir", kind: "directory", size: 0 },
+      ] : [{ path: "child", kind: "file", size: 4 }], truncated: false };
+    },
+  };
+  let live = false;
+  const globals = createCodemodeFsGlobals({
+    env: { CAMELFS_BACKEND: "cloudflare", CAMELFS_LINEAGE_DO: { idFromName: String, get: () => lineage } } as never,
+    getConfig: () => ({ builtins: ["files"] }) as never,
+    ensureAgentRepository: async () => ({ lineage: "repo", branch: "main", repoId: "repo" }),
+    hasLiveVmSession: () => live,
+    onFilesChanged() {}, async onRepoCommit() {},
+  });
+  const vm = new CodemodeSandbox({
+    globals: globals.map(g => ({ ...g, execute: (args: unknown) => g.execute(args, {} as never, {} as never) })),
+  });
+  t.after(() => vm.close());
+  assert.ok((await vm.execute('await fs.writeFile("/tmp/dir/child", "hi")')).ok);
+  live = true;
+  const result = await vm.execute('return [await fs.list("/tmp"), await fs.readdir("/tmp/dir")]');
+  if (!result.ok) assert.fail(result.error.message);
+  assert.deepEqual(result.value, [
+    [{ path: "/tmp/dir", type: "dir", size: 0 }, { path: "/tmp/x", type: "file", size: 3 }],
+    [{ path: "/tmp/dir/child", type: "file", size: 2 }],
+  ]);
+});
+
+test("list_files applies globs to recursive /tmp listings and reports truncation", async () => {
+  const lineage = {
+    async listVmTmp(params: { path: string; recursive: boolean }) {
+      assert.equal(params.path, "build");
+      assert.equal(params.recursive, true);
+      return { entries: [
+        { path: "out", kind: "directory", size: 0 },
+        { path: "out/result.txt", kind: "file", size: 3 },
+      ], truncated: true };
+    },
+  };
+  const extension = createCamelRunRepoExtension({
+    tenantId: "tenant", agentId: "agent",
+    env: { CAMELFS_BACKEND: "cloudflare", CAMELFS_LINEAGE_DO: { idFromName: String, get: () => lineage } } as never,
+    ensureRepo: async () => ({ repoId: "repo", lineage: "repo", branch: "main" }),
+    hasLiveVmSession: () => true,
+  });
+  const tool = extension.tools?.find(t => t.name === "list_files");
+  assert.ok(tool);
+  const result = await tool.execute({ path: "/tmp/build", glob: "**/*.txt" }, {} as never, {} as never);
+  const block = result.output?.[0];
+  assert.ok(block?.type === "text");
+  assert.deepEqual(JSON.parse(block.text), {
+    entries: [{ path: "/tmp/build/out/result.txt", type: "file", size: 3 }], truncated: true,
+  });
 });

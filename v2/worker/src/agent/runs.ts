@@ -39,7 +39,7 @@ import { broadcastEphemeralEvent } from "./events.ts";
 import { registerRunTaskNotify } from "./delivery.ts";
 import { normalizeTaskNotify } from "../lib/task-notify.ts";
 import { assertNotForkSeeding, sealStoredHeaders } from "./storage.ts";
-import { readMemoryMounts } from "./workspace.ts";
+import { readMemoryMounts, syncMemoryMounts } from "./workspace.ts";
 import { deliverWorkflowHostRunSettled } from "./workflows.ts";
 
 const EXPECTED_RUN_FAILURES = new Set([
@@ -226,8 +226,11 @@ function materializeRunRecordFromRow(t: Agent, row: RunRecordRow, cfg: AgentConf
     expiresAt: ir.expires_at,
   }));
 
+  // The drain claims the active turn before Pi can persist "running". Admission alone
+  // doesn't count: another turn or a batch window can still hold an admitted run.
+  const status = row.status === "queued" && t.activeRunId === runId ? "running" : row.status as RunStatus;
   const liveOverlay =
-    row.status === "running" || row.status === "input_required"
+    status === "running" || status === "input_required"
       ? t.piEngine?.getActiveRunOverlay(runId) ?? null
       : null;
 
@@ -248,8 +251,8 @@ function materializeRunRecordFromRow(t: Agent, row: RunRecordRow, cfg: AgentConf
     startedAt: row.started_at,
     ...(row.ended_at === null ? {} : { endedAt: row.ended_at }),
     ...(queuedAt !== undefined ? { queuedAt } : {}),
-    ...(row.status === "queued" && queuePosition !== undefined ? { queuePosition } : {}),
-    status: row.status as RunStatus,
+    ...(status === "queued" && queuePosition !== undefined ? { queuePosition } : {}),
+    status,
     text: liveOverlay ? liveOverlay.text : row.text,
     output: row.output_json ? JSON.parse(row.output_json) : null,
     ...(row.output_grade_json ? { outputGrade: JSON.parse(row.output_grade_json) as OutputGrade } : {}),
@@ -1188,16 +1191,14 @@ export async function executeSingleRunWithLease(t: Agent, runId: string, prompt:
   let slotAcquired = false;
   let parked = false;
   let settledRecord: RunRecord | undefined;
-  // Sync mounted memory stores (including /workspace/MEMORY.md view) before the turn starts when mounts exist.
-  if (readMemoryMounts(t)) {
-    await t.syncMemoryMounts("turn_start");
-  }
+  // Claim the turn synchronously, including when startup needs to sync memory.
   t.activeRunId = runId;
   let hints = t.preRunHints.get(runId);
   t.preRunHints.delete(runId);
 
   try {
     slotAcquired = hints?.preacquiredSlot ?? false;
+    if (readMemoryMounts(t)) await syncMemoryMounts(t, "turn_start", runId);
     if (!slotAcquired || hints?.refreshSlot) {
       try {
         const slot = hints?.refreshSlot

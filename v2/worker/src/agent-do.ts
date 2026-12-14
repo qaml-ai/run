@@ -18,6 +18,7 @@ import * as history from "./agent/history.ts";
 import * as lifecycle from "./agent/lifecycle.ts";
 import * as maintenance from "./agent/maintenance.ts";
 import * as ops from "./agent/ops.ts";
+import { readFailedCalls } from "./ops-transcripts.ts";
 import * as runs from "./agent/runs.ts";
 import * as schedules from "./agent/schedules.ts";
 import * as storage from "./agent/storage.ts";
@@ -196,6 +197,7 @@ export class AgentDO extends DurableObject<Env> {
   async runFollowupBackfill(opts: { sample?: number } = {}): Promise<followup.FollowupPass | null> {
     return followup.emitRunFollowups(agent(this), { source: "backfill", sample: opts.sample });
   }
+  getOpsFailedCalls(tenantId: string, runId: string) { return readFailedCalls(this, tenantId, runId); }
   getOpsTranscriptPage(opts: Parameters<typeof ops.getOpsTranscriptPage>[1]): ReturnType<typeof ops.getOpsTranscriptPage> { return ops.getOpsTranscriptPage(agent(this), opts); }
   compactHistory(body?: Parameters<typeof history.compactHistory>[1]): ReturnType<typeof history.compactHistory> { return history.compactHistory(agent(this), body); }
   resetContext(body?: Parameters<typeof history.resetContext>[1]): ReturnType<typeof history.resetContext> { return history.resetContext(agent(this), body); }

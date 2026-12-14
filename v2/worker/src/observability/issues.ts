@@ -149,16 +149,16 @@ async function coverage(env: IssuesEnv, tenantId: string, truncated: boolean): P
   };
 }
 
-export async function queryIssues(
-  env: IssuesEnv, tenantId: string, raw: Raw, opts: { publicOrigin?: string; now?: number } = {},
-): Promise<IssuesResponse> {
-  const q = parseIssuesQuery(raw, opts.now);
+// Only the audited ops entry point can omit the tenant predicate. A single aggregate keeps
+// sample ids and text from the same event. Generated tenant, agent and run ids contain no slash.
+async function issueGroups(env: IssuesEnv, q: ParsedIssuesQuery,
+  scope: { ops: false; tenantId: string } | { ops: true; tenantId?: string }) {
   const since = new Date(q.since).toISOString();
   const until = new Date(q.until).toISOString();
-  const origin = normalizeHostedOrigin(opts.publicOrigin ?? "", env);
-  const agents = `${origin}/console/agents`;
   const filters: Record<string, string> = {};
-  let where = `tenant_id = ${sqlLit(tenantId)} AND ts >= ${sqlLit(since)} AND ts < ${sqlLit(until)}`;
+  let where = `ts >= ${sqlLit(since)} AND ts < ${sqlLit(until)}`;
+  if (scope.tenantId !== undefined) where = `tenant_id = ${sqlLit(scope.tenantId)} AND ${where}`;
+  else if (!scope.ops) invalid("tenantId");
   for (const field of fields) {
     const value = q[field];
     if (value === undefined) continue;
@@ -175,12 +175,39 @@ export async function queryIssues(
       SUM(CASE WHEN recovered = false THEN 1 ELSE 0 END) AS failed_run_count,
       SUM(CASE WHEN recovered = true THEN 1 ELSE 0 END) AS recovered_count,
       MIN(ts) AS first_seen, MAX(ts) AS last_seen,
-      COUNT(DISTINCT CASE WHEN user_id <> '' THEN user_id END) AS affected_users,
-      MIN(raw_code) AS min_raw_code, MAX(raw_code) AS max_raw_code, MAX(error_summary) AS sample_summary
+      COUNT(DISTINCT CASE WHEN user_id <> '' THEN ${scope.ops ? "tenant_id || '/' || user_id" : "user_id"} END) AS affected_users,
+      ${scope.ops ? `COUNT(DISTINCT tenant_id) AS affected_tenants,
+        MAX(tenant_id || '/' || COALESCE(agent_id, '') || '/' || COALESCE(run_id, '') || '/' || COALESCE(error_summary, '')) AS sample`
+        : "MIN(raw_code) AS min_raw_code, MAX(raw_code) AS max_raw_code, MAX(error_summary) AS sample_summary"}
     FROM camelrun.errors WHERE ${where}
     GROUP BY issue_key, layer, category, tool_name
-    ORDER BY error_count DESC, last_seen DESC, issue_key ASC
+    ORDER BY error_count DESC, last_seen DESC, issue_key ASC, layer, category, tool_name
     LIMIT ${q.limit + 1} OFFSET ${q.offset}`);
+  return { rows, where, since, until, filters };
+}
+
+/** Fixed SELECTs only. Called after directory audit, with a validated window and pagination. */
+export async function queryOpsIssues(env: IssuesEnv, q: ParsedIssuesQuery, tenantId?: string) {
+  return (await issueGroups(env, q, { ops: true, tenantId })).rows;
+}
+
+export async function queryOpsCalls(env: IssuesEnv, q: ParsedIssuesQuery, tenantId: string, runId: string) {
+  return (await executeBasinSql(env, `
+    SELECT ts, agent_id, call_id, parent_call_id, call_kind, retry_of, attempt, tool_name, model, duration_ms, ok,
+      error_layer, error_category, error_raw_code, error_summary, cost_usd, cost_status
+    FROM camelrun.calls
+    WHERE tenant_id = ${sqlLit(tenantId)} AND run_id = ${sqlLit(runId)}
+      AND ts >= ${sqlLit(new Date(q.since).toISOString())} AND ts < ${sqlLit(new Date(q.until).toISOString())}
+    ORDER BY ts, record_id LIMIT ${q.limit + 1} OFFSET ${q.offset}`)).rows;
+}
+
+export async function queryIssues(
+  env: IssuesEnv, tenantId: string, raw: Raw, opts: { publicOrigin?: string; now?: number } = {},
+): Promise<IssuesResponse> {
+  const q = parseIssuesQuery(raw, opts.now);
+  const { rows, where, since, until, filters } = await issueGroups(env, q, { ops: false, tenantId });
+  const origin = normalizeHostedOrigin(opts.publicOrigin ?? "", env);
+  const agents = `${origin}/console/agents`;
   const truncated = rows.length > q.limit;
   const page = rows.slice(0, q.limit);
   const examples = new Map<string, IssueExampleRun[]>();

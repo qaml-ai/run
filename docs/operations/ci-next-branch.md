@@ -55,8 +55,8 @@ gh run view <run id> -R qaml-ai/run --json jobs --jq '.jobs[] | "\(.name): \(.co
 curl -s https://run.camelai.com/v2/version | jq -r .commit                                    # the deployed main commit
 ```
 
-`/v2/version`'s `.commit` is the `--tag` of the live `camelrun-v2-prod` version, so it moves only when that Worker
-deploys; a run that ships only ingress, the console or another Worker leaves it on the older commit. The fix is live
+`/v2/version` reports the commit built into the live `camelrun-v2-prod` bundle. A secret change can clear
+`.tag` without changing `.commit`. Deploying only ingress, the console or another Worker also leaves it unchanged. The fix is live
 when that commit is the fix's commit or contains it (`git merge-base --is-ancestor <fix sha> <commit>`).
 
 ## A red tip

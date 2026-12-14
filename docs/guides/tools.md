@@ -303,7 +303,8 @@ the `codemode` result, so the model sees them.
 
 A script calls the agent's enabled tools as `await tools.<name>(args)` (custom, MCP and builtin alike) and finds
 deferred ones with `searchTools()`. With `files` enabled it also has `fs.readFile`, `fs.writeFile` and `fs.readdir`
-on the repository.
+on the repository. `await fs.list("/tmp")` (an alias for `fs.readdir`) lists immediate children, including files
+created by bash while the VM is running. Use `list_files` for recursive listings. Large listings can be truncated.
 
 For classification, call `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.
 Read `choice`, `confidence` and `scores` from the result. The default is `cloudflare/clef-2`. Alternatives include `cloudflare/clef`, `cloudflare/clef-omni`,
