@@ -12,7 +12,7 @@ import { assertModelNotRetired, concreteModelId, parsePiModelRef } from "./model
 import {
   addModelUsage, assertModelCostResolved, assertPlatformModelPriced, generationSpendUsd, mergeCostSource,
   owePendingModelCost, refreshGenerationSpend, resolveTenantByokProvider, streamPiModel, wasReasoningRetried,
-  type GenerationSpend,
+  type GenerationSpend, type MeteredResponse,
 } from "./pi/models.ts";
 import { answerAfterTools, extractAssistantText, isBlankStop } from "./pi/length-guard.ts";
 import { gradeAnswer } from "./pi/output-grader.ts";
@@ -232,6 +232,7 @@ export async function executeStatelessRun(
   const generations: GenerationSpend = { estimates: {}, confirmedUsd: 0 };
   const spentUsd = () => Number((usage.costUsd + generationSpendUsd(generations)).toFixed(8));
   const getRunStreamLimits = () => ({
+    balanceExhausted: !isByok && admittedBalanceUsd !== null && usage.costUsd + generations.confirmedUsd >= admittedBalanceUsd,
     ...limits, spendLimitUsd, priorRunSpendUsd: spentUsd(), priorRunOutputTokens: usage.outputTokens,
   });
   const overLimit = async (moreWork: boolean) => {
@@ -273,7 +274,7 @@ export async function executeStatelessRun(
     ReturnType<typeof streamPiModel> extends AsyncIterable<infer C> ? C : never,
     { type: "done" | "metered" }
   >;
-  const recordStreamUsage = async (chunk: StreamUsageChunk): Promise<PiAiMessage | null> => {
+  const recordStreamUsage = async (chunk: StreamUsageChunk, retrying = false): Promise<PiAiMessage | null> => {
     // `metered`: a failed response the provider billed; counted here, settled with the run, then it throws.
     responseCount += 1;
     const cacheRead = chunk.cacheReadTokens ?? 0;
@@ -287,7 +288,7 @@ export async function executeStatelessRun(
         refId, model: `${chunk.message.provider}/${chunk.message.model}`,
         generationId: chunk.costPending?.generationId ?? null, note: "POST /v2/runs",
       }).catch((err: unknown) => {
-        if (chunk.type !== "metered") throw err;
+        if (retrying || chunk.type !== "metered") throw err;
         console.error(JSON.stringify({ event: "pending_cost_owe_failed", tenantId, refId }));
       });
     }
@@ -295,6 +296,10 @@ export async function executeStatelessRun(
     if (chunk.type === "metered") return null;
     if (wasReasoningRetried(chunk.message)) usage.reasoningRetries = (usage.reasoningRetries ?? 0) + 1;
     return chunk.message;
+  };
+  const onDiscard = async (usage: MeteredResponse) => {
+    await recordStreamUsage({ type: "metered", ...usage }, true);
+    if (pendingCount && (spendLimitUsd !== null || admittedBalanceUsd !== null)) await refreshGenerationSpend(env, tenantId, generations);
   };
   try {
     for (let step = 0; step < maxSteps; step++) {
@@ -314,7 +319,7 @@ export async function executeStatelessRun(
         model,
         instructions: effectiveInstructions,
         messages,
-        getRunStreamLimits,
+        getRunStreamLimits, onDiscard,
         tools: toolSchemas,
         outputSchema: body.outputSchema ?? null,
         signal,
@@ -363,7 +368,7 @@ export async function executeStatelessRun(
                 model,
                 instructions: effectiveInstructions,
                 messages: finalMessages,
-                getRunStreamLimits,
+                getRunStreamLimits, onDiscard,
                 outputSchema: body.outputSchema,
                 signal,
                 prefetchedCredentials,

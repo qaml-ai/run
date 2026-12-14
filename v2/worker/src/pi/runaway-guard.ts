@@ -164,6 +164,7 @@ function detectTail(
 interface ChannelState {
   tail: string;
   charsSinceCheck: number;
+  whitespace?: number;
 }
 
 // CE-124: check inside large deltas before closing JSON obscures a repeated tail.
@@ -173,7 +174,12 @@ const toolTiers: readonly ToolTier[] = [
   { window: 12_288, minSpanChars: 6_144, maxPeriodChars: 256, minCycles: 24, structured: false },
   { window: 32_768, minSpanChars: 24_576, maxPeriodChars: 1_024, minCycles: 24, structured: true },
 ];
+// V2-L40. Redirections contain ">" and skip the short, markup-sensitive tier.
+// Eight full 1,024-char periods fit before the next 2 KiB probe, even with a JSON prefix.
+const bashTail = { window: 16_384, minSpanChars: 8_192, maxPeriodChars: 1_024, minCycles: 8, structured: true };
+const bashStreamTiers = [toolTiers[0]!, bashTail];
 const bashLoopTiers: readonly ToolTier[] = [
+  bashTail,
   { window: 8_192, minSpanChars: 4_096, maxPeriodChars: 64, minCycles: 128, structured: false },
 ];
 
@@ -203,16 +209,28 @@ function matchToolTiers(tail: string, tiers: readonly ToolTier[]): RepetitionMat
   return null;
 }
 
-function observeToolArgs(state: ChannelState, delta: string): RepetitionMatch | null {
+export function repeatedBashCommand(command: string): RepetitionMatch | null {
+  return scanTextAtIntervals(stripHeredocs(command), [bashTail]);
+}
+
+function observeToolArgs(state: ChannelState, delta: string, name?: string): RepetitionMatch | "padding" | null {
   for (let offset = 0; offset < delta.length;) {
     const size = Math.min(TOOL_INTERVAL - state.charsSinceCheck, delta.length - offset);
-    state.tail += delta.slice(offset, offset + size);
+    const chunk = delta.slice(offset, offset + size);
+    // Bound leading JSON padding on any tool and whitespace storms inside executable input.
+    // File contents (including long indentation) are data and must not have a size cutoff.
+    if (name === "bash" || name === "codemode" || state.tail.length === (state.whitespace ?? 0)) {
+      const prefix = chunk.length - chunk.trimStart().length;
+      if ((state.whitespace ?? 0) + prefix >= 4096) return "padding";
+      state.whitespace = prefix === size ? (state.whitespace ?? 0) + size : size - chunk.trimEnd().length;
+    }
+    state.tail += chunk;
     offset += size;
     state.charsSinceCheck += size;
     if (state.charsSinceCheck < TOOL_INTERVAL) break;
     state.charsSinceCheck = 0;
     if (state.tail.length > 65_536) state.tail = state.tail.slice(-32_768);
-    const match = matchToolTiers(state.tail, toolTiers);
+    const match = matchToolTiers(state.tail, name === "bash" ? bashStreamTiers : toolTiers);
     if (match) return match;
   }
   return null;
@@ -257,14 +275,15 @@ export class RunawayOutputGuard {
     const channel = ev.type === "text_delta" ? "text" : ev.type === "thinking_delta" ? "thinking" : "toolcall";
     this.totalChars += delta.length;
 
-    let match: RepetitionMatch | null = null;
+    let match: RepetitionMatch | "padding" | null = null;
     if (channel === "toolcall") {
       let state = this.toolArgs.get(ev.contentIndex);
       if (!state) {
         state = { tail: "", charsSinceCheck: 0 };
         this.toolArgs.set(ev.contentIndex, state);
       }
-      match = observeToolArgs(state, delta);
+      const block = ev.partial?.content?.[ev.contentIndex];
+      match = observeToolArgs(state, delta, block?.type === "toolCall" ? block.name : undefined);
     } else {
       const state = this.channels[channel];
       state.tail += delta;
@@ -278,19 +297,6 @@ export class RunawayOutputGuard {
         match = detectTail(state.tail, REPEAT_WINDOW_CHARS);
       }
     }
-    if (match) {
-      return {
-        errorCode: "runaway_output",
-        kind: "repetition_loop",
-        channel,
-        estimatedOutputTokens: this.estimatedOutputTokens,
-        ...(this.maxOutputTokens !== undefined ? { maxOutputTokens: this.maxOutputTokens } : {}),
-        repetition: match,
-        // Avoid retryable-error substrings such as "terminated" or "timeout" so pi-durable fails cleanly once.
-        message: guardMessage(`${RUNAWAY_OUTPUT_ERROR_PREFIX} repeated output (${match.cycles} consecutive repeats of a ${match.period}-char pattern across ${match.spanChars} chars in ${channel})`),
-      };
-    }
-
     const estTokens = this.estimatedOutputTokens;
     const { maxTurnOutputTokens: turnCap, maxRunOutputTokens: runCap, spendLimitUsd, outputUsdPerMillionTokens: price } = this.options;
     const base = { channel, estimatedOutputTokens: estTokens } as const;
@@ -322,7 +328,24 @@ export class RunawayOutputGuard {
         };
       }
     }
-    return null;
+    if (match === "padding") return {
+      ...base, errorCode: "runaway_output", kind: "repetition_loop",
+      message: `${RUNAWAY_OUTPUT_ERROR_PREFIX} repeated output (4096 consecutive whitespace characters in toolcall)`,
+    };
+    return match ? this.repetition(channel, match) : null;
+  }
+
+  repetition(channel: RunawayChannel, match: RepetitionMatch): RunawayTrip {
+    return {
+      errorCode: "runaway_output",
+      kind: "repetition_loop",
+      channel,
+      estimatedOutputTokens: this.estimatedOutputTokens,
+      ...(this.maxOutputTokens !== undefined ? { maxOutputTokens: this.maxOutputTokens } : {}),
+      repetition: match,
+      // Avoid retryable-error substrings such as "terminated" or "timeout" so pi-durable fails cleanly once.
+      message: guardMessage(`${RUNAWAY_OUTPUT_ERROR_PREFIX} repeated output (${match.cycles} consecutive repeats of a ${match.period}-char pattern across ${match.spanChars} chars in ${channel})`),
+    };
   }
 }
 
