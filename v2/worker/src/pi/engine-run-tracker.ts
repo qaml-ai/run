@@ -39,6 +39,7 @@ interface PiRunProgress {
   lastMessageEntryId: number | null;
   generationTaskId: number | null;
   generationAttempt: number;
+  discardedResponses?: number;
   generationTextStart: number;
   attemptTextStart: number;
   partialTextLen: number;
@@ -315,6 +316,7 @@ export function rehydrateTracker(t: Engine, row: ActiveRunRow): ActiveRunTracker
     lastEntryId: progress?.lastEntryId ?? row.baseline_entry_id,
     lastMessageEntryId: progress?.lastMessageEntryId ?? null,
     generationTaskId: progress?.generationTaskId ?? null,
+    discardedResponses: progress?.discardedResponses,
     generationAttempt: progress?.generationAttempt ?? -1,
     generationTextStart: progress?.generationTextStart ?? 0,
     attemptTextStart: progress?.attemptTextStart ?? 0,
@@ -377,6 +379,7 @@ function serializeStreamProgress(tracker: ActiveRunTracker): string | null {
     lastMessageEntryId: tracker.lastMessageEntryId,
     generationTaskId: tracker.generationTaskId,
     generationAttempt: tracker.generationAttempt,
+    discardedResponses: tracker.discardedResponses,
     generationTextStart: tracker.generationTextStart,
     attemptTextStart: tracker.attemptTextStart,
     partialTextLen: tracker.partialTextLen,
@@ -706,6 +709,33 @@ export async function syncRunEntriesFromPi(t: Engine, tracker: ActiveRunTracker,
   } while (cursor && !tracker.settled);
 }
 
+// A looping attempt can be replaced even after clients saw its prefix. Keep the same
+// cursor as the Pi watch for reconnects, but never make this partial a transcript entry.
+export function streamPartial(t: Engine, taskId: number, message: AssistantMessage | null): void {
+  const tracker = t.activeTracker;
+  if (!tracker || tracker.settled) return;
+  if (!message) {
+    if (tracker.generationTaskId === taskId) {
+      tracker.accumulatedText = tracker.accumulatedText.slice(0, tracker.attemptTextStart);
+      tracker.partialTextLen = 0;
+    }
+    return;
+  }
+  if (!tracker.watchHandle || tracker.aborted || tracker.settling) return;
+  const events: RunProgressEvent[] = [];
+  appendPartial(t, tracker, taskId, message.timestamp, message, events);
+  if ((events.length || tracker.speedUnsaved) && persistStreamProgress(t, tracker, events)) {
+    broadcastRunProgress(t, tracker, events);
+  }
+}
+
+function appendPartial(t: Engine, tracker: ActiveRunTracker, taskId: number, attempt: number, message: AssistantMessage, events: RunProgressEvent[]) {
+  startGenerationAttempt(tracker, taskId, attempt);
+  if (hasModelOutput(message)) markRunSpeed(tracker, "firstTokenMs");
+  signalThinking(t, tracker, taskId, tracker.generationAttempt, message);
+  appendGenerationText(tracker, extractAssistantText(message), events, false);
+}
+
 function processLiveProgress(t: Engine, tracker: ActiveRunTracker, live: LiveState | undefined): void {
   if (tracker.submissionId === null || !live?.run?.inputs.includes(tracker.submissionId)) return;
   const events: RunProgressEvent[] = [];
@@ -713,10 +743,7 @@ function processLiveProgress(t: Engine, tracker: ActiveRunTracker, live: LiveSta
   if (live.generation?.message) {
     const taskId = Number(live.run.taskId);
     const { attempt, message } = live.generation;
-    startGenerationAttempt(tracker, taskId, attempt);
-    if (hasModelOutput(message as unknown as AssistantMessage)) markRunSpeed(tracker, "firstTokenMs");
-    signalThinking(t, tracker, taskId, attempt, message as unknown as AssistantMessage);
-    appendGenerationText(tracker, extractAssistantText(message as unknown as AssistantMessage), events, false);
+    appendPartial(t, tracker, taskId, attempt, message as unknown as AssistantMessage, events);
   }
 
   for (const slot of live.tools ?? []) {
@@ -826,7 +853,7 @@ function countRunModelResponses(t: Engine, tracker: ActiveRunTracker): number | 
          )`,
     ROOT_CONVERSATION_ID, tracker.baselineEntryId, until,
   ).one();
-  return Number(row.responses);
+  return Number(row.responses) + (tracker.discardedResponses ?? 0);
 }
 
 export function trackSubmissionSettlement(t: Engine, tracker: ActiveRunTracker, attachWatch = false): Promise<void> {

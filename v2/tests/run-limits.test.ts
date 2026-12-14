@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type Message, type Model, type ToolCall } from "@earendil-works/pi-ai";
 import { extractRunLimitsOverride, normalizeRunLimitsConfig, parseAccountSettingsPatch, resolveRunLimits } from "../worker/src/lib/run-limits.ts";
 import { classifyStreamGuardError, guardMessage, RunawayOutputGuard } from "../worker/src/pi/runaway-guard.ts";
-import { applyEstimatedStreamUsage, wrapStreamsWithOverrides } from "../worker/src/pi/models.ts";
+import { applyEstimatedStreamUsage, estimateContextInputTokens, wrapStreamsWithOverrides } from "../worker/src/pi/models.ts";
 import { detectToolCallLoop } from "../worker/src/pi/tool-loop-guard.ts";
 
 test("run defaults inherit by field and explicit null disables a higher default", () => {
@@ -123,6 +123,41 @@ test("caller abort registers settlement synchronously and waits for partial usag
   assert.deepEqual(order, ["output 2", "settled"]);
 });
 
+test("a queued response.incomplete bills reported tokens before retry and can exhaust the cap", async () => {
+  const model = { id: "test", provider: "openai", api: "openai-responses", input: ["text"], maxTokens: 8192,
+    cost: { input: 1, output: 4, cacheRead: 1, cacheWrite: 0 } } as Model<Api>;
+  let output = 0;
+  let requests = 0;
+  const streams = wrapStreamsWithOverrides({
+    stream: () => { throw new Error("unexpected stream"); },
+    streamSimple(_, __, opts) {
+      requests++;
+      const provider = createAssistantMessageEventStream();
+      opts!.signal!.addEventListener("abort", () => {
+        void opts!.onProviderStreamEvent!({ type: "response.incomplete", response: {
+          id: "resp_partial", usage: { input_tokens: 100, output_tokens: 944, input_tokens_details: { cached_tokens: 50 } },
+        } }, model);
+      });
+      provider.push({ type: "text_delta", delta: "oops".repeat(768), contentIndex: 0, partial: {} as never });
+      return provider;
+    },
+  }, () => ({}), {
+    tenantId: "test", mediaBucket: undefined as never,
+    getRunStreamLimits: () => ({
+      ...resolveRunLimits({}), maxOutputTokens: 900, spendLimitUsd: null, priorRunSpendUsd: 0, priorRunOutputTokens: output,
+    }),
+    onAbortedUsage(message) {
+      assert.equal(message.responseId, "resp_partial");
+      assert.deepEqual([message.usage.input, message.usage.cacheRead], [50, 50]);
+      output += message.usage.output;
+    },
+  });
+  const result = await streams.streamSimple(model, normalizeContext({ messages: [] })).result();
+  assert.match(result.errorMessage!, /^output_limit_exceeded:/);
+  assert.equal(output, 944);
+  assert.equal(requests, 1);
+});
+
 test("tenant, agent, nested run and flat fields resolve independently in increasing priority", () => {
   assert.deepEqual(resolveRunLimits({
     tenant: { maxCostUsd: 9, maxOutputTokens: 100, maxTurnDurationSeconds: 30, maxIdenticalToolCalls: 8 },
@@ -157,6 +192,24 @@ test("integer limits accept both endpoints and reject values outside each range"
       assert.throws(() => extractRunLimitsOverride(limits), { code: "invalid_request" });
     }
   }
+});
+
+test("cap raw argument padding without limiting whitespace inside file contents", () => {
+  const guard = new RunawayOutputGuard();
+  assert.equal(observe(guard, " \t".repeat(2047) + " "), null);
+  assert.match(observe(guard, "\n")?.message ?? "", /4096 consecutive whitespace/);
+  const bash = new RunawayOutputGuard();
+  const delta = (value: string) => bash.observe({
+    type: "toolcall_delta", delta: value, contentIndex: 0,
+    partial: { content: [{ type: "toolCall", name: "bash" }] } as never,
+  });
+  assert.equal(delta('{"command":"echo ' + " ".repeat(4094)), null);
+  assert.match(delta("  ")?.message ?? "", /4096 consecutive whitespace/);
+});
+
+test("interrupted input estimates include named Pi prompt sections", () => {
+  const context = normalizeContext({ messages: [{ role: "system", content: "", sections: { instructions: "a".repeat(400) }, timestamp: 0 }] });
+  assert.equal(estimateContextInputTokens(context), 100);
 });
 
 test("structured tool loops trip at the second tier, including the longest supported period", () => {
