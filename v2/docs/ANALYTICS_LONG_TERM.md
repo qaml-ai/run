@@ -6,6 +6,11 @@ a Basin Pipelines stream, and a pipeline writes it into the Iceberg table `camel
 `camelrun-v2-analytics` (Basin Catalog). The table keeps what we keep; nothing expires it. Setup:
 `docs/operations/deploy-your-own-cloudflare.md#long-term-analytics`.
 
+Production enables the copy on all three analytics writers, `camelrun-v2-prod`, `camelrun-v2-prod-tenant` and
+`camelrun-v2-prod-camelfs`. They send schema v5 records to `camelrun_runs_stream` (`6e46786d412f494a99a4ed8915a6921a`).
+`camelrun_runs_pipeline` forwards them to `camelrun_runs_sink`, which writes `camelrun.runs` with zstd compression
+and a 300 s roll interval in the Basin Catalog warehouse `85bbd288051330fb51ee1c86031a299b_camelrun-v2-analytics`.
+
 ## What is sent
 
 The same point Analytics Engine gets, with names instead of positions, one record per point:
