@@ -105,6 +105,7 @@ import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts
 import { assertMockModelAllowed, isProductionRuntime } from "../lib/runtime-env.ts";
 import { readStoredPiImage } from "./image-storage.ts";
 import { createMockProvider } from "./mock-provider.ts";
+import { responsesCodeTools, restoreBashTimeout } from "./responses-code-tools.ts";
 import { answerRoom } from "./output-headroom.ts";
 import { answerAfterTools, continuationReasoning, extractAssistantText, invalidTurn, isBlankStop, isEmptyAtOutputLimit, withoutContinuedLengthStops } from "./length-guard.ts";
 import { classifyStreamGuardError, guardMessage, maxTurnOutputTokens, MODEL_STREAM_STALLED_PREFIX, RunawayOutputGuard } from "./runaway-guard.ts";
@@ -429,7 +430,15 @@ export interface ResponseCost {
 
 // MONEY: V2-L33. Capture the two receipts before merging token counts. The engine
 // receives one terminal message, even when both generations need a lookup.
-type RetriedUsage = Usage & { imageRetryCost?: ResponseCost };
+// V2-L39: keep the individual receipts, without content or error text, until the billing hook runs.
+function receipt({ usage, responseId, stopReason }: AssistantMessage) {
+  return { usage, responseId, stopReason };
+}
+
+export type RetriedUsage = Usage & {
+  imageRetryCost?: ResponseCost;
+  attempts?: ReturnType<typeof receipt>[];
+};
 
 function combinedCost(first: ResponseCost, retry: ResponseCost): ResponseCost {
   const pending = first.pending && retry.pending
@@ -1023,13 +1032,15 @@ interface StreamHooks {
   onAbortedUsage?: (message: AssistantMessage) => void | Promise<void>;
 }
 
+type ModelRetryAttemptEvent = import("../observability/call-capture.ts").ModelRetryAttemptEvent;
+
 interface RequestImageStorage extends StreamHooks {
   /** Called with the reasons when a request leaves images out (the model sees "[image omitted: ...]"). */
   onImagesOmitted?: (reasons: string[]) => void;
   /** Called once per tool name as soon as a model stream begins emitting a tool call (for lazy VM boot overlap). */
   onToolCallStart?: (toolName: string) => void;
   /** Called before an intermediate inner retry in runWithPoisonedImageRetry repeats a failed request. */
-  onModelRetryAttempt?: (event: import("../observability/call-capture.ts").ModelRetryAttemptEvent) => void;
+  onModelRetryAttempt?: (event: ModelRetryAttemptEvent) => void;
   tenantId: string;
   mediaBucket: Env["MEDIA_BUCKET"];
   blockedImages?: BlockedImagesStore;
@@ -1327,6 +1338,7 @@ export function wrapStreamsWithOverrides(
   ): Promise<{
     model: Model<Api>;
     context: TranscriptContext;
+    customBash?: boolean;
     options: ApiStreamOptions<Api> | SimpleStreamOptions;
     includedImageIds: string[];
   }> => {
@@ -1383,8 +1395,7 @@ export function wrapStreamsWithOverrides(
     }
 
     return {
-      model: nextModel,
-      context: prepared.context,
+      ...responsesCodeTools(nextModel, prepared.context),
       includedImageIds: prepared.includedImageIds,
       options: {
         ...(options ?? {}),
@@ -1474,25 +1485,28 @@ export function wrapStreamsWithOverrides(
       };
 
       // One retry at "low" when the provider refuses reasoning off (see isReasoningRequiredError). It happens only
-      // before any output streamed, and the refused request carried no usage, so the call is billed once.
+      // before any output streamed. Usually the refusal is unmetered.
       let reasoningRetried = false;
       let reasoningRetryError: string | undefined;
       let originRetries = 0;
       // MONEY: usage a refused attempt reported (an image the provider's filter rejected after reading the request)
       // rides on the response that ends the call, so the billing hook meters both attempts, once (#1441).
       let carried: AssistantMessage | undefined;
+      const attempts: ReturnType<typeof receipt>[] = [];
       const withCarried = (...messages: Array<AssistantMessage | undefined>) => {
-        if (!carried) return;
+        if (!attempts.length) return;
         for (const msg of new Set(messages)) {
           if (!msg) continue;
-          const usage: RetriedUsage = addUsage(msg.usage, carried.usage);
-          if (model.provider === "openrouter") {
+          const usage: RetriedUsage = carried ? addUsage(msg.usage, carried.usage) : { ...msg.usage };
+          usage.attempts = [...attempts, receipt(msg)];
+          if (carried && model.provider === "openrouter") {
             const id = `${model.provider}/${model.id}`;
             usage.imageRetryCost = combinedCost(responseCost(id, carried), responseCost(id, msg));
             usage.cost.total = usage.imageRetryCost.costUsd;
           }
           msg.usage = usage;
         }
+        attempts.length = 0;
         carried = undefined;
       };
       let attemptModel = model;
@@ -1614,6 +1628,7 @@ export function wrapStreamsWithOverrides(
               if (
                 ev.type === "toolcall_start" || ev.type === "toolcall_delta" || ev.type === "toolcall_end"
               ) {
+                if (adapted.customBash && ev.type === "toolcall_end") restoreBashTimeout(ev.toolCall);
                 if (imageStorage.onToolCallStart) {
                   const toolName =
                     ev.type === "toolcall_end"
@@ -1703,12 +1718,39 @@ export function wrapStreamsWithOverrides(
             const aborted = options?.signal?.aborted || failure.reason === "aborted" ||
               failure.error.stopReason === "aborted";
             const requested = (attemptOptions as SimpleStreamOptions | undefined)?.reasoning;
+            // Both views see the same attempts. Only a metered failure adds to the final bill.
+            const rejected = failure.error;
+            const metered = hasReportedUsage(rejected) || (model.provider === "openrouter" && !!rejected.responseId);
+            const canCarry = !metered || !carried;
+            const recordRetry = (reason: ModelRetryAttemptEvent["reason"]) => {
+              attempts.push(receipt(rejected));
+              if (metered) carried = rejected;
+              const u = rejected.usage;
+              const retryCost = hasReportedUsage(rejected) ? (u?.cost?.total ?? 0) : 0;
+              imageStorage.onModelRetryAttempt?.({
+                reason,
+                provider: attemptModel.provider,
+                model: attemptModel.id,
+                attempt: callAttempt,
+                startedAt: attemptStartedAt,
+                endedAt: Date.now(),
+                errorMessage: errMsg,
+                errorCode: reason === "reasoning_required" ? reason : "model_error",
+                inputTokens: u?.input ?? 0,
+                outputTokens: u?.output ?? 0,
+                cacheReadTokens: u?.cacheRead ?? 0,
+                cacheWriteTokens: u?.cacheWrite ?? 0,
+                costUsd: retryCost,
+                costEstimateUsd: retryCost,
+                costStatus: retryCost > 0 ? (attemptModel.provider === "openrouter" ? "estimated" : "billed") : "free",
+              });
+            };
             if (
               // Only a level that was never set: a reasoning model with no level already runs at "low"
               // (agentThinkingLevel), so no `reasoning` on a reasoning model means an explicit "off", which is
               // never overridden (the run fails with reasoning_required).
               !guarded && mode === "streamSimple" && !reasoningRetried && !emittedOutput && !aborted &&
-              requested === undefined && !attemptModel.reasoning && isReasoningRequiredError(errMsg)
+              requested === undefined && !attemptModel.reasoning && isReasoningRequiredError(errMsg) && canCarry
             ) {
               reasoningRetried = true;
               reasoningRetryError = errMsg;
@@ -1722,69 +1764,30 @@ export function wrapStreamsWithOverrides(
                 error: scrubProviderError(errMsg),
               }));
               recordModelAnalytics("model_reasoning_retry", errMsg);
-              imageStorage.onModelRetryAttempt?.({
-                reason: "reasoning_required",
-                provider: attemptModel.provider,
-                model: attemptModel.id,
-                attempt: callAttempt,
-                startedAt: attemptStartedAt,
-                endedAt: Date.now(),
-                errorMessage: errMsg,
-                errorCode: "reasoning_required",
-              });
+              recordRetry("reasoning_required");
               continue;
             }
             if (
               !guarded && !emittedOutput && !aborted && originRetries < ORIGIN_UNREACHABLE_RETRIES &&
-              isOriginUnreachableError(errMsg)
+              isOriginUnreachableError(errMsg) && canCarry
             ) {
               // Same model, same provider, same request: it never reached the model, so this is billed once.
               const delayMs = ORIGIN_UNREACHABLE_BASE_DELAY_MS * 2 ** originRetries;
               originRetries++;
               logError(errMsg, true);
-              imageStorage.onModelRetryAttempt?.({
-                reason: "origin_unreachable",
-                provider: attemptModel.provider,
-                model: attemptModel.id,
-                attempt: callAttempt,
-                startedAt: attemptStartedAt,
-                endedAt: Date.now(),
-                errorMessage: errMsg,
-                errorCode: "model_error",
-              });
+              recordRetry("origin_unreachable");
               held.length = 0;
               attemptIncluded.length = 0;
               await sleep(delayMs, options?.signal);
               continue;
             }
-            const willRetry = !guarded && attempt === 0 && Boolean(imageStorage.blockedImages) &&
+            const willRetry = !guarded && canCarry && attempt === 0 && Boolean(imageStorage.blockedImages) &&
               included.length > 0 && !emittedOutput && !aborted && isRetryableWithoutImagesError(errMsg);
             if (!aborted) logError(errMsg, willRetry);
             if (willRetry) {
-              const retryUsage = failure.error.usage;
-              const retryCost = hasReportedUsage(failure.error) ? (retryUsage?.cost?.total ?? 0) : 0;
-              imageStorage.onModelRetryAttempt?.({
-                reason: "poisoned_image",
-                provider: attemptModel.provider,
-                model: attemptModel.id,
-                attempt: callAttempt,
-                startedAt: attemptStartedAt,
-                endedAt: Date.now(),
-                errorMessage: errMsg,
-                errorCode: "model_error",
-                inputTokens: retryUsage?.input ?? 0,
-                outputTokens: retryUsage?.output ?? 0,
-                cacheReadTokens: retryUsage?.cacheRead ?? 0,
-                cacheWriteTokens: retryUsage?.cacheWrite ?? 0,
-                costUsd: retryCost,
-                costEstimateUsd: retryCost,
-                costStatus: retryCost > 0 ? (attemptModel.provider === "openrouter" ? "estimated" : "billed") : "free",
-              });
+              recordRetry("poisoned_image");
               retryReason = errMsg;
               held.length = 0;
-              if (hasReportedUsage(failure.error) || (model.provider === "openrouter" && failure.error.responseId)) {
-                carried = failure.error;
-              }
               attempt++;
               continue;
             }
@@ -1905,7 +1908,7 @@ export interface BuildPiModelsOptions extends StreamHooks {
   /** Called once per tool name as soon as a model stream starts emitting a tool call. */
   onToolCallStart?: (toolName: string) => void;
   /** Called before an inner retry in runWithPoisonedImageRetry repeats a failed request. */
-  onModelRetryAttempt?: (event: import("../observability/call-capture.ts").ModelRetryAttemptEvent) => void;
+  onModelRetryAttempt?: (event: ModelRetryAttemptEvent) => void;
   env: Env;
   tenantId: string;
   keyScope?: string | null;

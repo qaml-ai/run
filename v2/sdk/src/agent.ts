@@ -2,7 +2,7 @@ import { isTerminalAgentEvent, normalizeAgentEvent, streamAgentEvents } from "./
 import { ToolSession, type ToolEventSubscriber } from "./tools.ts";
 import {
   CamelRunError, type AgentDeleteOptions, type AnswerInputPayload, type AgentDeletion, type AgentEvent, type AgentSchedule, type AgentSummary, type HistoryMessage,
-  type LocalTool, type ResponseLike, type RunOptions, type RunRecord, type ScheduleCreateInput,
+  type LocalTool, type ResponseLike, type RunOptions, type RunReadOptions, type RunRecord, type ScheduleCreateInput,
   type WebSocketConstructorLike, type WorkflowRunResult,
 } from "./types.ts";
 
@@ -262,12 +262,13 @@ export class AgentHandle {
     return Object.assign(gen(), { result: resultPromise });
   }
 
-  getRun<TOutput = unknown>(runId: string): Promise<RunRecord<TOutput>> {
-    return this.transport.requestJson("GET", `${this.basePath}/runs/${encodeURIComponent(runId)}`);
+  getRun<TOutput = unknown>(runId: string, options?: RunReadOptions): Promise<RunRecord<TOutput>> {
+    return this.transport.requestJson("GET", `${this.basePath}/runs/${encodeURIComponent(runId)}${buildQuery({ ...options })}`);
   }
 
-  getRunByKey<TOutput = unknown>(idempotencyKey: string): Promise<RunRecord<TOutput>> {
-    return this.transport.requestJson("GET", `${this.basePath}/runs/${encodeURIComponent(idempotencyKey)}?by=idempotency-key`);
+  getRunByKey<TOutput = unknown>(idempotencyKey: string, options?: RunReadOptions): Promise<RunRecord<TOutput>> {
+    const query = buildQuery({ by: "idempotency-key", ...options });
+    return this.transport.requestJson("GET", `${this.basePath}/runs/${encodeURIComponent(idempotencyKey)}${query}`);
   }
 
   cancelRun<TOutput = unknown>(runId: string): Promise<RunRecord<TOutput>> {

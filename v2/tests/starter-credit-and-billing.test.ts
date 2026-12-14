@@ -1434,6 +1434,42 @@ test("paid tools use their owning run's funding and direct tools require cash", 
   assert.equal(Number((after.starterCreditUsd - later.starterCreditUsd).toFixed(8)), 0.12);
 });
 
+test("in-run compaction survives a wake and reconciles with the whole run on every page", async t => {
+  const { env } = await setup(t, 5);
+  const state = objectState(t);
+  const agent = new AgentDO(state.ctx, env);
+  await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: STARTER_CREDIT_MODEL });
+  state.db.exec(`INSERT INTO runs (id, status, prompt, started_at, records_responses) VALUES
+    ('old', 'completed', '', 1, NULL), ('active', 'input_required', '', 2, 1)`);
+  const old = await agent.getRun("old", false, 0);
+  assert.equal(old.responses, null);
+  assert.equal(old.totals, null);
+  const engine = (agent as unknown as { ensurePiEngine(): { handleBillingUsage(ev: import("../worker/src/pi/extensions.ts").BillingUsageEvent): Promise<void> } }).ensurePiEngine();
+  for (let i = 0; i < 51; i++) {
+    await engine.handleBillingUsage({
+      conversationId: 1, taskId: i, provider: "azure", model: "gpt-6-luna", kind: i === 50 ? "compaction" : "response",
+      inputTokens: 100, cacheReadTokens: 40, cacheWriteTokens: 10, outputTokens: 20, reasoningTokens: 7,
+      stopReason: "stop", costUsd: 0.0001,
+    });
+  }
+  const woken = new AgentDO(state.ctx, env);
+  const first = await woken.getRun("active", false, 0);
+  assert.equal(first.responses?.length, 50);
+  assert.equal(first.nextResponseOffset, 50);
+  assert.equal(first.totals?.reconciles, true);
+  assert.equal(first.totals?.modelTokensCostUsd, 0.0051);
+  assert.equal(first.totals?.reasoningTokens, 357);
+  assert.equal(first.totals?.uncachedInputTokens, 2550);
+  const last = await woken.getRun("active", false, first.nextResponseOffset);
+  assert.equal(last.nextResponseOffset, undefined);
+  assert.deepEqual(last.totals, first.totals);
+  assert.deepEqual(last.responses, [{
+    index: 50, kind: "compaction", provider: "azure", model: "gpt-6-luna", byok: false,
+    inputTokens: 100, cachedInputTokens: 40, cacheWriteTokens: 10, uncachedInputTokens: 50,
+    outputTokens: 20, reasoningTokens: 7, costUsd: 0.0001,
+  }]);
+});
+
 test("a standalone compaction's paid responses each settle once, replays included (#1440)", async t => {
   const { env, tenant } = await setup(t, 5);
   const state = objectState(t);

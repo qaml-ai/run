@@ -69,7 +69,7 @@ function sse(chunks: unknown[], done = true) {
 
 function generation(id: string, finish: string, cost?: number, text = "answer") {
   const delta = { role: "assistant", content: finish === "stop" ? text : "" };
-  const usage = { prompt_tokens: 10, completion_tokens: 80, total_tokens: 90, cost, is_byok: false };
+  const usage = { prompt_tokens: 10, completion_tokens: 80, completion_tokens_details: { reasoning_tokens: finish === "content_filter" ? 30 : 10 }, total_tokens: 90, cost, is_byok: false };
   return sse([{ id, choices: [{ index: 0, delta, finish_reason: finish }], usage }]);
 }
 
@@ -493,6 +493,14 @@ test("an image rejection and retry each settle once with any combination of inli
     assert.equal(lookups[id + "-retry"] ?? 0, Number(second === "lookup"));
     const time = calculateAgentTimeCostUsd(run.usage?.agentMs ?? 0);
     assert.equal(Number((run.usage!.costUsd - time).toFixed(8)), (2 - pending) * 0.23);
+    const { responses, totals } = await agent.getRun(run.id, { include: "responses" });
+    assert.deepEqual(responses?.map(r => [r.responseId, r.outputTokens, r.reasoningTokens, r.costUsd, r.costSource, r.costPending]), [
+      [id + "-original", 80, 30, first === "lookup" ? 0 : 0.23, first === "lookup" ? undefined : "openrouter", first === "lookup" || undefined],
+      [id + "-retry", 80, 10, second === "lookup" ? 0 : 0.23, second === "lookup" ? undefined : "openrouter", second === "lookup" || undefined],
+    ]);
+    assert.equal(totals?.reasoningTokens, 40);
+    assert.equal(totals?.reconciles, true);
+    assert.equal(totals?.costPending, pending ? true : undefined);
   }
 });
 

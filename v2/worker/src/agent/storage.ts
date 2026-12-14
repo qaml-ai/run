@@ -258,6 +258,11 @@ export function ensureSql(t: Agent): void {
         billing_key_scope TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, started_at ASC);
+      CREATE TABLE IF NOT EXISTS run_responses (
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        usage_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_run_responses ON run_responses(run_id);
       CREATE TABLE IF NOT EXISTS run_files (
         run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
         files_json TEXT NOT NULL
@@ -464,6 +469,8 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["verification_json", "TEXT"],
     ["output_grade_json", "TEXT"],
     ["outcome_json", "TEXT"],
+    // NULL on runs created before per-response metering.
+    ["records_responses", "INTEGER"],
     ["billing_model", "TEXT"],
     ["billing_key_scope", "TEXT"],
     ["agent_seg_started_at", "INTEGER"],

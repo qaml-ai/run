@@ -127,7 +127,9 @@ function harness(
     },
     streamSimple: (model, context, options) => inner.stream(model, context, options),
   };
+  const retries: import("../worker/src/observability/call-capture.ts").ModelRetryAttemptEvent[] = [];
   const wrapped = wrapStreamsWithOverrides(inner, () => ({ apiKey: "test-key" }), {
+    onModelRetryAttempt: event => retries.push(event),
     tenantId: "ten_1",
     mediaBucket,
     analytics,
@@ -138,7 +140,7 @@ function harness(
     ...analyticsContext,
     ...(withStore ? { blockedImages: store } : {}),
   });
-  return { wrapped, blocked, reasons, seen, logs };
+  return { wrapped, blocked, reasons, seen, logs, retries };
 }
 
 async function collect(stream: ReturnType<ProviderStreams["stream"]>) {
@@ -619,6 +621,20 @@ test("isRetryableWithoutImagesError matches Azure opaque response.failed without
   assert.equal(isRetryableWithoutImagesError("Unknown error (no error details in response)"), true);
   assert.equal(isRetryableWithoutImagesError("An unknown error occurred"), true);
   assert.equal(isRetryableWithoutImagesError(""), false);
+});
+
+test("a metered reasoning refusal keeps its own usage on the low-reasoning retry", async (t) => {
+  const h = harness(t, (_, call) => call === 1
+    ? errorStream("Reasoning is mandatory for this endpoint and cannot be disabled.")
+    : successStream());
+  const { result } = await collect(h.wrapped.streamSimple(TEST_MODEL, TEXT_CONTEXT));
+  assert.equal(result.stopReason, "stop");
+  assert.equal(result.usage.output, 10);
+  const { buildBillingUsageEvent } = await import("../worker/src/pi/extensions.ts");
+  const event = buildBillingUsageEvent(result, { conversationId: 1, taskId: 1 }, "response");
+  assert.deepEqual(event.attempts?.map(a => a.outputTokens), [5, 5]);
+  assert.deepEqual(h.retries.map(r => [r.reason, r.inputTokens, r.outputTokens]), [["reasoning_required", 10, 5]]);
+  assert.equal(event.outputTokens - h.retries[0]!.outputTokens!, event.attempts![1]!.outputTokens);
 });
 
 test("an image-free retry bills the refused attempt's reported usage once, on the response that ends the call (#1441)", async (t) => {

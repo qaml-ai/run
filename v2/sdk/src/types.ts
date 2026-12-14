@@ -668,6 +668,41 @@ export interface AnswerInputPayload {
   actor?: string;
 }
 
+interface ResponseTokens {
+  /** All input, including cache reads and writes. */
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteTokens: number;
+  uncachedInputTokens: number;
+  /** All output, including provider-reported reasoning. */
+  outputTokens: number;
+  reasoningTokens: number;
+  costUsd: number;
+  costPending?: true;
+}
+
+export interface RunResponseUsage extends ResponseTokens {
+  /** Zero-based position within the run. */
+  index: number;
+  kind: "response" | "compaction";
+  provider: string;
+  model: string;
+  byok: boolean;
+  responseId?: string;
+  costSource?: RunUsage["costSource"];
+}
+
+/** Whole-run totals, independent of the page returned. */
+export interface RunResponseTotals extends ResponseTokens {
+  modelTokensCostUsd: number;
+  vmUsd: number;
+  agentTimeUsd: number;
+  toolCostUsd: number;
+  reconciles: boolean;
+}
+
+export type RunReadOptions = { include: "responses"; responseOffset?: number };
+
 export interface RunRecord<TOutput = unknown> {
   runLimits?: RunLimitsConfig | null;
   actor?: string;
@@ -704,6 +739,10 @@ export interface RunRecord<TOutput = unknown> {
   /** True when more paths outside cache directories changed than `filesChanged` lists. */
   filesChangedTruncated?: boolean;
   usage: RunUsage;
+  /** Opt in with include: "responses". Null when response usage is unavailable. */
+  responses?: RunResponseUsage[] | null;
+  totals?: RunResponseTotals | null;
+  nextResponseOffset?: number;
   error: string | { code?: string; message: string } | null;
 }
 
