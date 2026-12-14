@@ -9,9 +9,13 @@ its first command got a VM:
 - `warm`: a VM that was already running;
 - `unknown`: a backend that does not report it.
 
-These sit next to `vmBootMs` and `environmentWaitMs`. A field is absent when the run never got there: no tool call, no
-output or no command. The times come from the runtime's progress updates, so they are accurate to about 250 ms. While
-the release rolls out, an agent that has not updated yet answers without them.
+These sit next to `vmBootMs` and `environmentWaitMs`. A field is absent when the run never reaches that point.
+The runtime records the first output on the root model stream and the first time Pi starts a top-level tool task
+requested by the model. Both include queue time and survive retries and pauses, even without a live subscriber.
+A partial tool call counts as output but only a started task gets a tool time.
+
+Samples from before the fix are not comparable. Replaying progress could record both times at the end of the run
+and count an incomplete call as a tool start. Reports can mix old and new samples during rollout.
 
 The same numbers, with the sandbox size, go to Analytics Engine on every run. The ops `speed` report and the `health`
 report show p50, p90 and p99 over 1 h, 24 h and 7 d, split by boot source and sandbox size. An hourly alert fires when

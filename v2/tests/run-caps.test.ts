@@ -364,6 +364,11 @@ for (const [name, command, gate] of [
     const run = await a.run("run command", opts);
     await aborted(run, "runaway_output", 3);
     assert.deepEqual(run.toolCalls, []);
+    const speed = run.usage as typeof run.usage & { firstTokenMs?: number; firstToolMs?: number };
+    const retryAt = (await a.events({ runId: run.id })).find(e => e.type === "runaway.retry")?.createdAt;
+    assert.ok(retryAt !== undefined && speed.firstTokenMs !== undefined && run.startedAt + speed.firstTokenMs <= retryAt,
+      "the first partial tool call counts as output before any retries");
+    assert.equal(speed.firstToolMs, undefined, "no aborted tool call started a task");
     assert.doesNotMatch(JSON.stringify(await a.history()), /call_[123]|workspace\/out/);
     assert.equal(run.usage.outputTokens, 3 * gate / 4);
     const { responses, totals } = await a.getRun(run.id, { include: "responses" });

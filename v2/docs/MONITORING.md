@@ -354,10 +354,15 @@ How fast a run gets going, as a tracked number (`worker/src/speed.ts`).
 | `blob16` | sandbox size: the instance type that ran most of the run's VM time; empty without a VM |
 
 The same four numbers and the boot source are on the run itself (`usage.firstToolMs`, `usage.firstTokenMs`,
-`usage.vmBootSource`, next to `usage.vmBootMs` and `usage.environmentWaitMs`). The first tool and first token are
-seen through pi's live progress, so they are accurate to its 250 ms partial interval. AgentDOs update up to 24 h after
-a deploy, so for a day some runs are still written without these columns; queries select `blob15 != ''` and leave
-them out rather than reading zeros.
+`usage.vmBootSource`, next to `usage.vmBootMs` and `usage.environmentWaitMs`). Both firsts include queue and setup
+time from `runs.started_at`. `firstTokenMs` measures the first text, thinking or tool call observed on the root
+generation's model stream, even if that attempt is retried. `firstToolMs` uses Pi's persisted start of the first
+top-level model-issued tool task, before validation and approval. A partial call can count as output. A pending
+slot or a call that never starts has no tool time. Neither mark requires a subscriber.
+
+Samples before V2-L42 are not comparable. Transcript replay could stamp either mark at settlement and count
+incomplete calls as starts. AgentDOs can run the previous version for up to 24 hours after deployment, so windows
+covering rollout can mix both measurements. The `blob15 != ''` filter only excludes rows missing the speed columns.
 
 **Report.** `GET /v2/admin/ops/speed` (the `speed` tool of the camelrun-ops MCP server), and the `speed` section of
 the `health` report: p50, p90 and p99 over 1 h, 24 h and 7 d for boot, time to first tool and time to first token,

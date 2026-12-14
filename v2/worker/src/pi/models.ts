@@ -43,6 +43,7 @@ import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
 import {
   defineExtension,
   GenerationTask,
+  ROOT_CONVERSATION_ID,
   hook,
   type Extension,
   type GenerationHooks,
@@ -104,6 +105,7 @@ import { streamingFetch } from "./image-request-stream.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
 import { assertMockModelAllowed, isProductionRuntime } from "../lib/runtime-env.ts";
 import { readStoredPiImage } from "./image-storage.ts";
+import { generationTasks, hasModelOutput, takeGeneration } from "./run-speed.ts";
 import { createMockProvider } from "./mock-provider.ts";
 import { responsesCodeTools, restoreBashTimeout } from "./responses-code-tools.ts";
 import { answerRoom } from "./output-headroom.ts";
@@ -1028,8 +1030,6 @@ export interface RunStreamLimitsSnapshot {
   maxTurnDurationSeconds: number | null;
 }
 
-// Only a GenerationTask streams user-facing progress. Compaction and graders share the same registry.
-const generationTasks = new WeakMap<AbortSignal, number>();
 type StreamRetry = { attempt: number; channel: RunawayTrip["channel"]; reason: string };
 
 interface StreamHooks {
@@ -1524,8 +1524,15 @@ export function wrapStreamsWithOverrides(
       let attemptModel = model;
       let attemptOptions = options;
       const callerSignal = options?.signal;
-      const taskId = callerSignal && generationTasks.get(callerSignal);
-      if (callerSignal) generationTasks.delete(callerSignal);
+      const generation = takeGeneration(callerSignal);
+      const taskId = generation?.taskId;
+      let onOutput = generation?.onOutput;
+      const observeOutput = (message: AssistantMessage) => {
+        if (onOutput && !callerSignal?.aborted && hasModelOutput(message)) {
+          onOutput();
+          onOutput = undefined;
+        }
+      };
       let abortSettlement: PromiseWithResolvers<void> | undefined;
       // MONEY: register synchronously with the abort, before the stream reader resumes to meter its partial response.
       const registerAbort = () => {
@@ -1614,8 +1621,12 @@ export function wrapStreamsWithOverrides(
               if (next.done) break;
               const ev = next.value;
               timers.resetIdle();
-              if ("partial" in ev) lastPartial = ev.partial;
+              if ("partial" in ev) {
+                lastPartial = ev.partial;
+                if (onOutput) observeOutput(lastPartial);
+              }
               if (ev.type === "error") {
+                observeOutput(ev.error);
                 failure = ev;
                 break;
               }
@@ -1692,6 +1703,7 @@ export function wrapStreamsWithOverrides(
             }
             if (!failure) {
               finalMsg ??= await untilAborted(inner.result(), waitAbort.signal);
+              observeOutput(finalMsg);
               // Some providers send the whole command in the final item without argument deltas.
               for (const part of finalMsg.stopReason === "toolUse" ? finalMsg.content : []) {
                 if (part.type !== "toolCall" || part.name !== "bash" || typeof part.arguments?.command !== "string") continue;
@@ -2372,6 +2384,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
 // ---- `beforeProviderRequest` Hook (outputSchema, OpenRouter privacy) ----
 
 export interface ProviderRequestHookOptions {
+  firstOutput?: () => (() => void) | undefined;
   /** Returns the active run's JSON Schema for structured output, if any. */
   getOutputSchema?: () => Record<string, unknown> | null | undefined;
 }
@@ -2486,7 +2499,10 @@ export function createProviderRequestExtension(options?: ProviderRequestHookOpti
     hooks: [
       hook(GenerationTask, {
         beforeRequest(_, api, context) {
-          if (context.abortSignal) generationTasks.set(context.abortSignal, api.taskId);
+          if (context.abortSignal) generationTasks.set(context.abortSignal, {
+            taskId: api.taskId,
+            onOutput: api.conversationId === ROOT_CONVERSATION_ID ? options?.firstOutput?.() : undefined,
+          });
           return undefined;
         },
         beforeProviderRequest: createProviderRequestHook(options),
