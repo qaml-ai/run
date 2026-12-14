@@ -147,10 +147,11 @@ export function enqueueRunReport(
          'outcomeResult', CASE WHEN outcome_json IS NOT NULL AND json_valid(outcome_json)
            AND json_type(outcome_json, '$.evaluations[#-1].result') = 'text'
            THEN substr(json_extract(outcome_json, '$.evaluations[#-1].result'), 1, 32) END,
-         'succeededTools', CASE WHEN ?3 IN ('completed', 'failed', 'cancelled') THEN
-           (SELECT CASE WHEN count(*) > 0 THEN json(json_group_array(name)) END FROM (
+         -- V2-L43: restore the JSON subtype after the scalar subquery so json_object embeds an array.
+         'succeededTools', json(CASE WHEN ?3 IN ('completed', 'failed', 'cancelled') THEN
+           (SELECT CASE WHEN count(*) > 0 THEN json_group_array(name) END FROM (
              SELECT DISTINCT substr(json_extract(value, '$.name'), 1, 128) AS name FROM json_each(tool_calls_json)
-             WHERE json_extract(value, '$.ok') = 1 AND json_type(value, '$.name') = 'text' LIMIT 64)) END,
+             WHERE json_extract(value, '$.ok') = 1 AND json_type(value, '$.name') = 'text' LIMIT 64)) END),
          'startedAt', started_at, 'endedAt', ended_at, 'durationMs', max(0, ended_at - started_at),
          'model', coalesce(billing_model, json_extract(config_json, '$.model')),
          'definitionSlug', json_extract(config_json, '$.definition'), 'configHash', config_hash,
