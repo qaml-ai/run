@@ -2,8 +2,8 @@
 // docs/operations/tenant-do-split-runbook.md): TenantDO and SignupGuardDO, plus TenantDO's facade timer handlers
 // (OpenAI automations and Managed Agents deployments). A cold isolate of this script loads ~330 KiB instead of the API
 // Worker's ~4.5 MB (cutting cold TenantDO re-wake p50 from ~280 ms to ~100 ms). Nothing here may import agent-do.ts,
-// pi/models.ts, pi-ai or zod: tests/do-script-split.test.ts keeps it small. The API Worker (src/index.ts) still exports
-// both classes: their tombstones there, and a rollback by reverse transfer, need them.
+// pi/models.ts, pi-ai or zod: tests/do-script-split.test.ts keeps it small. The full src/index.ts entry exports
+// both classes for single-script deployments and rollback by reverse transfer.
 import { registerCompatTimer } from "./lib/compat-timers.ts";
 
 export { TenantDO } from "./tenant-do.ts";

@@ -163,8 +163,7 @@ npx wrangler deploy -c worker/wrangler.production.jsonc --tag "$SHA" \
 
 What each does:
 - **Step 3 (`camelrun-v2-prod`)**: commits `Transferred (committed): TenantDO -> camelrun-v2-prod-tenant` and
-  `SignupGuardDO -> camelrun-v2-prod-tenant` (with expected `[tombstone_class_still_in_code]` warnings; the classes
-  stay in `src/index.ts` for rollback) and binds `TENANT_DO` and `SIGNUP_GUARD_DO` to `camelrun-v2-prod-tenant`.
+  `SignupGuardDO -> camelrun-v2-prod-tenant` and binds `TENANT_DO` and `SIGNUP_GUARD_DO` to `camelrun-v2-prod-tenant`.
 - **Step 4 (`camelrun-v2-prod-tenant`)**: clears `[transfer_receive_cleanup_complete]` and binds `TENANT_DO` and
   `SIGNUP_GUARD_DO` locally.
 - **Step 5 (`camelrun-v2-prod-camelfs`)**: updates `TENANT_DO` from `camelrun-v2-prod` to `camelrun-v2-prod-tenant`
@@ -183,7 +182,7 @@ by the reset) with a fresh stub and backoff up to 30 s.
 2. Merge the PR (squash) into `next`, let `main` promote, and re-enable deploys:
    `gh workflow enable deploy.yml --repo qaml-ai/run`.
 3. `shred -u "$SECRETS"`.
-4. Keep the tombstones and both classes' code in `camelrun-v2-prod` (rollback needs them). Never use a `deleted` state
+4. Keep the tombstones and both classes' exports in `src/index.ts` for rollback. Never use a `deleted` state
    on either script.
 
 ## Verification
@@ -242,8 +241,8 @@ gh workflow enable deploy.yml --repo qaml-ai/run
 ## Rollback after step 3: the reverse transfer
 
 The same flow in reverse (`camelrun-v2-prod-tenant` -> `camelrun-v2-prod`), followed by rebinding
-`camelrun-v2-prod-camelfs` back to `camelrun-v2-prod`. No code change is needed because `camelrun-v2-prod` still
-exports both classes:
+`camelrun-v2-prod-camelfs` back to `camelrun-v2-prod`. The generated r2 and r4 configs build the full
+`src/index.ts` entry with both classes. The normal production entry `src/entry-api.ts` omits them.
 
 ```sh
 peer_main=$(node scripts/do-split-configs.mjs \
