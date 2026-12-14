@@ -98,6 +98,18 @@ export async function buildSplit({ entryPoints = { index: join(V2, "worker/src/i
           return { loader: "js", contents };
         });
       },
+    }, {
+      // Worker and @modelcontextprotocol/sdk types use Zod v4 exclusively; omit the SDK's unused Zod v3 fallback.
+      name: "drop-zod-v3",
+      setup(builder) {
+        builder.onResolve({ filter: /^(?:zod\/v3|zod-to-json-schema)$/ }, ({ path }) => ({ path, namespace: "drop-zod-v3" }));
+        builder.onLoad({ filter: /.*/, namespace: "drop-zod-v3" }, ({ path }) => ({
+          loader: "js",
+          contents: path === "zod/v3"
+            ? 'export function object(){throw new Error("Zod v3 schemas are not bundled in the Worker");}'
+            : 'export function zodToJsonSchema(){throw new Error("Zod v3 schemas are not bundled in the Worker");}',
+        }));
+      },
     }],
     metafile: true,
     logLevel: "warning",
