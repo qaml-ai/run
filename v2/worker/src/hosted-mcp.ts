@@ -1,4 +1,5 @@
 import { parseOffsetCursor as parseMcpCursor } from "./lib/mcp-repos-bound.ts";
+import { apiError } from "./lib/error-codes.ts";
 import { OBSERVABILITY_MCP_DOC, OBSERVABILITY_MCP_INSTRUCTIONS, registerObservabilityTools } from "./hosted-mcp-observability.ts";
 import { ADMISSION_MCP_DOC, ADMISSION_MCP_INSTRUCTIONS, registerAdmissionTools } from "./hosted-mcp-admission.ts";
 import { tenantKeyAuth } from "./lib/scopes.ts";
@@ -302,7 +303,7 @@ const CAMELRUN_DOC_META: Record<CamelRunDocTopic, { title: string; description: 
   skills: { title: "Tenant Skills", description: "Tenant-scoped reusable markdown skills and attachment." },
   decisions: { title: "Decisions", description: "Classify inputs in codemode, workflows, hosted MCP and REST." },
   workflows: { title: "CamelRun Workflows", description: "Asynchronous durable cloud workflows (run_workflow)." },
-  observability: { title: "Run observability", description: "Query runs and summarize usage, errors and latency." },
+  observability: { title: "Run observability", description: "Query runs, users, goal conversions and customer events." },
   evals: { title: "Evals and Offline A/B Tests", description: "Versioned eval sets, A/B eval runs, and comparisons." },
   auth: { title: "Authentication & Discovery", description: "API keys, agent tokens, OAuth 2.1, and RFC 9728 metadata." },
 };
@@ -314,6 +315,7 @@ const MCP_RESOURCE_NOT_FOUND = -32002;
 // Public guides and reference pages share concise topics. Keep unknown paths unknown.
 const DOC_ALIASES: Partial<Record<CamelRunDocTopic, string[]>> = {
   index: ["", "readme", "llms.txt", "llms-full.txt"],
+  observability: ["users", "goals", "customer-events"],
   overview: [
     "quickstart", "concepts", "compatibility", "pricing", "production", "apply", "errors", "events", "limits", "sdk",
     "terraform", "end-user-auto-top-up", "end-user-credits", "migrate-from-bedrock-agentcore",
@@ -1627,11 +1629,12 @@ export function createTenantMcpServer(
 
   register("start_agent", "Start an agent",
     `Create or update a keyed agent (omit model for account default, azure/gpt-6-luna unless overridden; $1 starter credit covers only azure/gpt-6-luna) and send its first prompt. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); running returns taskId/cursor for task_status.`,
-    startAgentFields, { ...destructiveAnn, openWorldHint: true }, async ({ key, message, wait, waitSeconds, ...config }, extra) => {
+    startAgentFields, { ...destructiveAnn, openWorldHint: true }, async ({ key, message, actor, wait, waitSeconds, ...config }, extra) => {
       // Creating needs agent:admin (checked by register) and the first message agent:run; OAuth sessions hold both.
       if (auth.kind !== "oauth") assertTenantScope(auth, "agent:run");
+      if (actor !== undefined && runCreds.kind !== "tenant") throw apiError("forbidden", "A tenant credential is required to set the run actor");
       const agent = await upsertAgent({ key, ...config });
-      const run = await startPreparedRun(env, ctx, runCreds, agent.id, { prompt: message, wait: false });
+      const run = await startPreparedRun(env, ctx, runCreds, agent.id, { prompt: message, wait: false, ...(actor !== undefined ? { actor } : {}) });
       const waitMs = resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS);
       const wrap = (r: Record<string, unknown>) => ({ agent, run: r });
       return wrap(await followAndSummarizeRun(getAgentStub(env, agent.id), { id: agent.id, key: agent.key }, run, waitMs, extra, undefined, { wrap }));
@@ -1693,6 +1696,7 @@ export function createTenantMcpServer(
   registerAgent("send_message", "Send message to agent",
     `Send one user prompt to an existing agent. Does not create, configure, or schedule an agent. A run uses account credits and can use the agent's configured tools, subject to its existing approvals. Returns reply text, structured output, usage, filesChanged, and pending inputs if status is input_required. Waits at most waitSeconds (default ${DEFAULT_WAIT_SECONDS}, max ${MAX_WAIT_SECONDS}); a turn still going then returns status running with taskId and cursor (not an error): keep polling task_status or get_run with that cursor until it settles. For long work pass wait: false and poll.`,
     {
+      actor: startAgentFields.actor,
       message: z.string().min(1),
       requestId: z.string().min(1).max(120).optional()
         .describe("Reuse to retry the same run"),
@@ -1704,9 +1708,10 @@ export function createTenantMcpServer(
       ...runLimitFields,
       outputSchema: z.record(z.string(), z.unknown()).optional(),
     }, { ...addAnn, openWorldHint: true },
-    async ({ message, requestId, whileRunning, wait, waitSeconds, runLimits, ...options }, { entry, stub }, extra) => {
+    async ({ message, actor, requestId, whileRunning, wait, waitSeconds, runLimits, ...options }, { entry, stub }, extra) => {
+      if (actor !== undefined && runCreds.kind !== "tenant") throw apiError("forbidden", "A tenant credential is required to set the run actor");
       const run = await startPreparedRun(env, ctx, runCreds, entry.id, {
-        prompt: message, idempotencyKey: requestId, whileRunning, wait: false, ...options,
+        prompt: message, ...(actor !== undefined ? { actor } : {}), idempotencyKey: requestId, whileRunning, wait: false, ...options,
         runLimits: normalizeRunLimitsConfig(runLimits, { allowZeroCost: true }),
       });
       return followAndSummarizeRun(stub, entry, run, resolveWaitMs({ wait, waitSeconds }, DEFAULT_WAIT_SECONDS), extra);

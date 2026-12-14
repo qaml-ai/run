@@ -46,6 +46,10 @@ export interface RunReport {
   configHash?: string;
   billingMode?: string;
   failedTools?: string[];
+  actor?: string;
+  outcomeId?: string;
+  outcomeResult?: string;
+  succeededTools?: string[];
 }
 
 const numericFields = ["startedAt", "endedAt", "durationMs", "costUsd", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "vmMs", "agentMs", "firstTokenMs", "firstToolMs", "toolCallCount", "toolErrorCount", "filesChangedCount"] as const;
@@ -59,6 +63,10 @@ const statuses = new Set(lifecycle.values());
 const MAX_AGE_MS = 7 * 24 * 3_600_000;
 const BATCH = 20;
 
+function bounded(value: unknown, max: number) {
+  return typeof value === "string" && value.length <= max;
+}
+
 export function isRunReport(value: unknown): value is RunReport {
   if (!value || typeof value !== "object") return false;
   const r = value as Partial<RunReport>;
@@ -67,7 +75,12 @@ export function isRunReport(value: unknown): value is RunReport {
     numericFields.every(k => r[k] === undefined || Number.isFinite(r[k])) &&
     textFields.every(k => r[k] === undefined || typeof r[k] === "string") &&
     (r.failedTools === undefined || (Array.isArray(r.failedTools) && r.failedTools.length <= 64 &&
-      r.failedTools.every(name => typeof name === "string" && name.length <= 128))) &&
+      r.failedTools.every(name => bounded(name, 128)))) &&
+    (r.actor === undefined || bounded(r.actor, 200)) &&
+    (r.outcomeId === undefined || bounded(r.outcomeId, 128)) &&
+    (r.outcomeResult === undefined || bounded(r.outcomeResult, 32)) &&
+    (r.succeededTools === undefined || (Array.isArray(r.succeededTools) && r.succeededTools.length <= 64 &&
+      r.succeededTools.every(name => bounded(name, 128)))) &&
     (r.errorCode === undefined || typeof r.errorCode === "string") &&
     (r.providerError === undefined || typeof r.providerError === "string");
 }
@@ -119,7 +132,7 @@ export function enqueueRunReport(
   }
   // Claim the first attempt in the event's own write. Only this isolate can send it immediately.
   // A cancel event carries no error; its code ("cancelled", "superseded") is on the run row, written first.
-  // Project only counts, codes and configuration dimensions. Never copy raw event, error or usage JSON.
+  // Project bounded dimensions and measurements. Never copy raw event, error or usage JSON.
   return sql.exec(
     `INSERT INTO run_reports (run_id, seq, status, at, error_code, provider_error, created_at, next_attempt_at, meta_json)
      SELECT ?1, ?2, ?3, ?4,
@@ -128,6 +141,16 @@ export function enqueueRunReport(
            THEN substr(json_extract(error_json, '$.code'), 1, 64) END) END,
        ?6, ?4, ?7,
        json_patch('{}', json_object(
+         'actor', CASE WHEN actor IS NOT NULL AND trim(actor) != '' THEN substr(trim(actor), 1, 200) END,
+         'outcomeId', CASE WHEN outcome_json IS NOT NULL AND json_valid(outcome_json) AND json_type(outcome_json, '$.id') = 'text'
+           THEN substr(json_extract(outcome_json, '$.id'), 1, 128) END,
+         'outcomeResult', CASE WHEN outcome_json IS NOT NULL AND json_valid(outcome_json)
+           AND json_type(outcome_json, '$.evaluations[#-1].result') = 'text'
+           THEN substr(json_extract(outcome_json, '$.evaluations[#-1].result'), 1, 32) END,
+         'succeededTools', CASE WHEN ?3 IN ('completed', 'failed', 'cancelled') THEN
+           (SELECT CASE WHEN count(*) > 0 THEN json(json_group_array(name)) END FROM (
+             SELECT DISTINCT substr(json_extract(value, '$.name'), 1, 128) AS name FROM json_each(tool_calls_json)
+             WHERE json_extract(value, '$.ok') = 1 AND json_type(value, '$.name') = 'text' LIMIT 64)) END,
          'startedAt', started_at, 'endedAt', ended_at, 'durationMs', max(0, ended_at - started_at),
          'model', coalesce(billing_model, json_extract(config_json, '$.model')),
          'definitionSlug', json_extract(config_json, '$.definition'), 'configHash', config_hash,
@@ -145,7 +168,8 @@ export function enqueueRunReport(
          'failedTools', CASE WHEN ?8 IS NOT NULL THEN json(?8) END,
          'filesChangedCount', json_array_length(files_changed_json)
        ))
-     FROM runs LEFT JOIN config ON config.id = 1 WHERE runs.id = ?1 AND batched_into IS NULL
+     -- SQLite keeps the first column of each name. Older runs schemas get NULL defaults.
+     FROM (SELECT *, NULL AS actor, NULL AS outcome_json FROM runs) runs LEFT JOIN config ON config.id = 1 WHERE runs.id = ?1 AND batched_into IS NULL
      ON CONFLICT(run_id) DO UPDATE SET seq = excluded.seq, status = excluded.status, at = excluded.at,
        error_code = excluded.error_code, provider_error = excluded.provider_error, created_at = excluded.created_at,
        meta_json = excluded.meta_json, next_attempt_at = excluded.next_attempt_at, attempts = 0 WHERE excluded.seq > run_reports.seq`,

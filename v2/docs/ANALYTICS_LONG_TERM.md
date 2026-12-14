@@ -6,18 +6,22 @@ a Basin Pipelines stream, and a pipeline writes it into the Iceberg table `camel
 `camelrun-v2-analytics` (Basin Catalog). The table keeps what we keep; nothing expires it. Setup:
 `docs/operations/deploy-your-own-cloudflare.md#long-term-analytics`.
 
-Production enables the copy on all three analytics writers, `camelrun-v2-prod`, `camelrun-v2-prod-tenant` and
-`camelrun-v2-prod-camelfs`. They send schema v5 records to `camelrun_runs_stream` (`6e46786d412f494a99a4ed8915a6921a`).
+**Before deploying any Worker that sends v7 fields, you MUST recreate `camelrun_runs_stream` with the v7
+`v2/config/analytics-pipeline-schema.json`.** A structured stream can drop mismatched records. Check the
+pipeline connection and the stream binding on all three writers before rollout.
+
+Production enables the copy on `camelrun-v2-prod`, `camelrun-v2-prod-tenant` and
+`camelrun-v2-prod-camelfs`. The v7 writer targets `camelrun_runs_stream`.
 `camelrun_runs_pipeline` forwards them to `camelrun_runs_sink`, which writes `camelrun.runs` with zstd compression
 and a 300 s roll interval in the Basin Catalog warehouse `85bbd288051330fb51ee1c86031a299b_camelrun-v2-analytics`.
 
 ## What is sent
 
-The same point Analytics Engine gets, with names instead of positions, one record per point:
+Each record names the Analytics Engine fields and adds optional Iceberg-only strings. The positions and lengths of `blob1` through `blob19` stay unchanged.
 
 | Column | Analytics Engine | Type |
 | --- | --- | --- |
-| `schema_version` | (none) | int32, 5 (3 added `boot_source` and `sandbox_size`, 2026-12-04; 4 added `isolate_first` and `object_first`, 2026-12-06; 5 added `config_hash`, 2026-12-14) |
+| `schema_version` | (none) | int32, 7 (3 added `boot_source` and `sandbox_size`, 2026-12-04; 4 added `isolate_first` and `object_first`, 2026-12-06; 5 added `config_hash`, 7 adds users, goals and events) |
 | `ts` | `timestamp` | timestamp (the Worker's clock at the write) |
 | `event`, `tenant_id`, `agent_id`, `run_id`, `status`, `model`, `error_code`, `error_summary`, `definition_slug`, `billing_mode` | `blob1`..`blob10` | string |
 | `stripe_event_id`, `stripe_event_type`, `stripe_payment_intent_id`, `stripe_object_id` | `blob11`..`blob14` | string (Stripe webhooks) |
@@ -26,6 +30,19 @@ The same point Analytics Engine gets, with names instead of positions, one recor
 | `config_hash` | `blob19` | optional string: agent configuration digest at creation or run submission. Empty on earlier writers and points; `blob1`..`blob18` stay in place for backward compatibility. |
 | `duration_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `vm_ms`, `tool_call_count`, `files_changed_count`, `image_count`, `agent_ms` | `double1`..`double11` | float64 |
 | `extra` | `double12`..`double20` | list of float64 (run_report_flush: `[itemCount]`; vm_boot: the phase ms; run events: `[vmBootMs, environmentWaitMs, firstToolMs, firstTokenMs]`) |
+| `actor`, `user_id` | (none) | Original actor and resolved end user at write time |
+| `goal_slug`, `goal_source`, `goal_hits` | (none) | Goal identity and source on a hit, JSON summary on an indexed run (1,024 UTF-8 bytes) |
+| `event_name`, `event_id`, `event_properties` | (none) | Customer event name, stored ID and JSON properties (2,048 UTF-8 bytes) |
+
+The Worker redacts recognized credentials and email addresses and scrubs control characters from properties
+before clipping. Clipped JSON may be incomplete. Use opaque identifiers and keep sensitive data out of events.
+Alias changes and user purges in TenantDO do not rewrite Iceberg history.
+
+- AgentDO terminal events carry `actor`. TenantDO sends `run_indexed` on the first terminal transition with
+  the run status, usage, resolved user and hits known then. Select one event family when counting runs or spend.
+- `goal_hit` (status `hit`) records each new goal/run pair, including later tool checks and customer events.
+  Use these rows for outcomes that arrive after indexing. A customer hit carries the triggering `event_id`.
+- `customer_event` (status `recorded`) records each new customer event. Deduplicated retries add no points.
 
 The stream's schema is `v2/config/analytics-pipeline-schema.json`; `tests/analytics.test.ts` checks it has the
 record's fields. A new column is added to both, with a `schema_version` bump; a structured stream drops records that
@@ -38,14 +55,14 @@ Analytics Engine samples at high volume (`_sample_interval`); the Iceberg copy i
 
 The send is not awaited and never delays or fails the caller. A failed send is counted per isolate
 (`analyticsPipelineStats()`), logged as `analytics_pipeline_failed` (the first, then every 100th) and written to
-Analytics Engine as the event `analytics_pipeline_failed`, with the lost event's name in `blob7` (error_code) and the
-redacted error in `blob8`. How many were lost in a day:
+Analytics Engine as the event `analytics_pipeline_failed`, with the original event's name in `blob7` (error_code) and the
+redacted error in `blob8`. TenantDO queues the original record and a delivery error for retry when its binding is available. Count initial failures in a day with
 
 ```sql
-SELECT blob7 AS lost_event, sum(_sample_interval) AS lost
+SELECT blob7 AS failed_event, sum(_sample_interval) AS failures
 FROM camelrun_runs_prod
 WHERE blob1 = 'analytics_pipeline_failed' AND timestamp > NOW() - INTERVAL '1' DAY
-GROUP BY lost_event
+GROUP BY failed_event
 ```
 
 ## Querying

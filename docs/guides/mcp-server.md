@@ -66,19 +66,49 @@ connector, with the agent's URL. Cursor and other clients configured with JSON:
 
 ## Tenant run history
 
+With a tenant key, pass `actor` (1–200 characters) to `send_message` or `start_agent` to attribute the run
+to an end user. Use a stable, opaque ID. Link aliases when one person uses multiple channels.
+
 Both read-only tools require `agent:read`. Results are limited to the authenticated tenant and 40 KB of JSON.
 
 - `query_runs({ agent, status, model, errorCode, configHash, definitionSlug, since, until, limit, cursor })`
-  lists run metadata newest first. All arguments are optional. Pass `nextCursor` as `cursor` until it is null.
+  lists run metadata newest first, including `actor`, `userId`, `goals` and the agent's `consoleUrl`.
+  Filter by `actor`, `userId` (includes aliases), `userFirstSeenSince`, `userFirstSeenUntil`, `goal` or `goalHit`.
+  A goal slug alone selects hits. Add `goalHit: false` for misses. All arguments are optional. Pass `nextCursor` as `cursor` until it is null.
   The recorded key still finds a deleted agent unless reused by a live agent (query `agentId` for archived runs). Prompts and tool payloads are excluded.
 - `summarize_runs({ groupBy, days, limit })` accepts the same filters except `cursor`. Group by `model` (default),
-  `agent`, `configHash`, `errorCode` or UTC `day` to compare failures, costs, token use and latency percentiles.
+  `agent`, `configHash`, `errorCode`, `actor`, `userId` or UTC `day` to compare failures, costs, token use and latency percentiles.
   Use `days` (1–365, default 30) or explicit bounds. Narrow the window if `truncated` is true; `scannedRows` and
   `scannedWindow` report how much of `window` the 20,000-row scan cap covered (and the reply can omit groups to fit).
 
 For example, use `summarize_runs({ groupBy: "configHash", agent: "support", days: 7 })` to compare revisions,
 then pass a hash and `status: "failed,cancelled"` to `query_runs`. Both tools accept ISO dates or epoch
 milliseconds for `since` and `until`. The default limit is 50 and the maximum is 200.
+
+For conversion, call `summarize_runs({ goal: "paid", groupBy: "agent", days: 7 })`. Leave out `goalHit`
+to include eligible misses. Each group's `conversion` reports run and user rates and hits by source.
+`scope` shows the applied filters and window. Summary `counts` includes matched runs, distinct users and goal hits.
+
+## End users, goals and customer events
+
+Reads require `agent:read`. OAuth clients can read goals and list events. User tools and all writes below
+require a tenant key. Writes need `agent:write` or `agent:admin`.
+
+- `users_read({ action: "list", goal: "paid", goalHit: true })` lists converted users. Filter by first or last
+  observation with `firstSeenSince`, `firstSeenUntil`, `lastSeenSince`, `lastSeenUntil`. Use `action: "get"`
+  with `userId` for aliases and counts.
+- `users_write({ action: "link", userId: "u42", aliases: ["web-42", "chat-7"] })` groups actors.
+  Use `unlink` with one `alias` or `purge` with `userId` and `confirm: true` to delete the user's tenant
+  observability data. Agent histories, billing records and exported analytics remain.
+- `goals_read({ action: "list" })` accepts `agent` and `enabled`. Use `action: "get"` with a `slug` for one goal.
+- `goals_write({ action: "set", slug: "paid", matcher: { kind: "customer_event", event: "paid" } })`
+  creates or replaces a goal. Other matcher kinds are `run_status`, `tool_call` and `rubric_outcome`.
+  Use `action: "delete"` with the slug to remove the definition.
+- `events_record({ name: "paid", actor: "web-42", dedupeId: "order-9" })` records an event and returns
+  matching goal hits. Reuse `dedupeId` on retries. Optional fields are `agent`, `runId`, `timestamp`
+  (epoch milliseconds) and `properties`. Keep sensitive data out of properties.
+- `events_list({ userId: "u42" })` lists recent events. Other filters are `name`, `actor`, `agent`, `runId`,
+  `since` and `until`. Both user and event lists accept `limit` and `cursor`.
 
 ## Per-response usage on Hosted MCP (v2)
 

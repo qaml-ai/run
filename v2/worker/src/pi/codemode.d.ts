@@ -101,22 +101,72 @@ export declare namespace fs {
 export declare namespace tools {
   /**
    * List tenant runs newest first with status, configuration, usage and timing. Continue with nextCursor.
-   * Filters: agent, status, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, since, until, limit, cursor.
+   * Filters: agent, status, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, actor, userId, goal, goalHit, userFirstSeenSince, userFirstSeenUntil, since, until, limit, cursor.
    */
   function query_runs(input: import("../runs-observability.ts").QueryRunsInput): Promise<import("../runs-observability.ts").RunsListResponse>;
   /**
-   * Summarize tenant runs by model, agent, configHash, errorCode or UTC day over the last 30 days by default.
-   * Filters: agent, status, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, since, until, limit, groupBy, days.
+   * Summarize tenant runs by model, agent, configHash, errorCode, UTC day, actor or userId over the last 30 days by default.
+   * Filters: agent, status, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, actor, userId, goal, goalHit, userFirstSeenSince, userFirstSeenUntil, since, until, limit, groupBy, days.
    */
   function summarize_runs(input: import("../runs-observability.ts").SummarizeRunsInput): Promise<import("../runs-observability.ts").RunsSummaryResponse>;
   function query_admission_events(args: import("../admission-events.ts").AdmissionQuery): Promise<import("../admission-events.ts").AdmissionPage>;
   function summarize_admission_events(args: import("../admission-events.ts").AdmissionSummaryQuery): Promise<import("../admission-events.ts").AdmissionSummary>;
 
   /**
-   * Group tenant errors by normalized cause and tool across api, admission, model, tool, harness and delivery layers.
+   * Group tenant errors across api, admission, model, tool, harness and delivery layers with recovered counts and example runs.
    * Filters: layer, category, tool, model, agentId, actor, userId, recovered, since, until, limit, offset.
    */
   function query_issues(input: import("../observability/issues.ts").IssuesQueryInput): Promise<import("../observability/issues.ts").IssuesResponse>;
+
+  type ObservabilityReply<K extends keyof typeof import("../runs-observability.ts")> =
+    (typeof import("../runs-observability.ts"))[K] extends (...args: never[]) => infer R ? R : never;
+  /**
+   * List users by activity or conversion, or get one user by userId.
+   * Filters: action, userId, firstSeenSince, firstSeenUntil, lastSeenSince, lastSeenUntil, goal, goalHit, limit, cursor.
+   */
+  function users_read(input: {
+    action: "list" | "get"; userId?: string; firstSeenSince?: string | number; firstSeenUntil?: string | number;
+    lastSeenSince?: string | number; lastSeenUntil?: string | number;
+    goal?: string; goalHit?: boolean; limit?: number; cursor?: string;
+  }): ObservabilityReply<"listTenantUsers" | "getTenantUser">;
+  /**
+   * Link aliases, unlink one alias or purge a user and their observability data with confirm=true.
+   * Filters: action, userId, aliases, alias, confirm.
+   */
+  function users_write(input: {
+    action: "link" | "unlink" | "purge"; userId: string; aliases?: string[]; alias?: string; confirm?: boolean;
+  }): ObservabilityReply<"linkTenantUserAliases" | "unlinkTenantUserAlias" | "purgeTenantUser">;
+  /**
+   * List goal definitions or get one by slug.
+   * Filters: action, slug, agent, enabled.
+   */
+  function goals_read(input: {
+    action: "list" | "get"; slug?: string; agent?: string; enabled?: boolean;
+  }): ObservabilityReply<"listTenantGoals" | "getTenantGoal">;
+  /**
+   * Set a goal with a matcher or delete it by slug.
+   * Filters: action, slug, name, description, agent, enabled, matcher.
+   */
+  function goals_write(input: {
+    action: "set" | "delete"; slug: string; name?: string; description?: string; agent?: string; enabled?: boolean;
+    matcher?: import("../lib/goal-matcher.ts").GoalMatcher | Record<string, unknown>;
+  }): ObservabilityReply<"upsertTenantGoal" | "deleteTenantGoal">;
+  /**
+   * List customer events newest first. Continue with nextCursor.
+   * Filters: name, actor, userId, agent, runId, since, until, limit, cursor.
+   */
+  function events_list(input: {
+    name?: string; actor?: string; userId?: string; agent?: string; runId?: string;
+    since?: string | number; until?: string | number; limit?: number; cursor?: string;
+  }): ObservabilityReply<"listTenantEvents">;
+  /**
+   * Record a customer event for an actor. Use dedupeId for retries.
+   * Filters: name, actor, agent, runId, timestamp, properties, dedupeId.
+   */
+  function events_record(input: {
+    name: string; actor: string; agent?: string; runId?: string; timestamp?: number;
+    properties?: Record<string, unknown>; dedupeId?: string;
+  }): ObservabilityReply<"recordTenantEvent">;
 
   function read(args: { path: string; offset?: number; limit?: number; at?: string }): Promise<string>;
   function write(args: { path: string; content: fs.Content }): Promise<string>;

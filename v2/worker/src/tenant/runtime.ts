@@ -1,5 +1,7 @@
 // TenantDO schema (ensureSql) and alarm jobs.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
+import { ensureUsersSchema } from "./users.ts";
+import { ensureGoalsSchema } from "./goals.ts";
 import type { Tenant } from "./context.ts";
 import { AUTO_TOP_UP_JOB } from "../auto-top-up.ts";
 import * as cmaWebhooks from "../compat/anthropic/webhook-store.ts";
@@ -375,6 +377,14 @@ export function ensureSql(t: Tenant): void {
     ["error_category", "TEXT NOT NULL DEFAULT ''"],
   ]);
   sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_started ON runs_index (started_at DESC, run_id DESC)");
+  ensureUsersSchema(sql);
+  ensureGoalsSchema(sql);
+  ensureColumns(sql, "runs_index", [
+    ["actor", "TEXT NOT NULL DEFAULT ''"], ["user_id", "TEXT NOT NULL DEFAULT ''"],
+    ["goal_hits_json", "TEXT NOT NULL DEFAULT '[]'"],
+  ]);
+  sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_actor ON runs_index(actor, started_at DESC, run_id DESC) WHERE actor != ''");
+  sql.exec("CREATE INDEX IF NOT EXISTS idx_runs_index_user ON runs_index(user_id, started_at DESC, run_id DESC) WHERE user_id != ''");
   ensureColumns(sql, "agents_index", [
     ["model_revision", "INTEGER NOT NULL DEFAULT 0"],
     ["key_scope", "TEXT"],

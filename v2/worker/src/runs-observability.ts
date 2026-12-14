@@ -1,3 +1,6 @@
+import { GOAL_SLUG_RE, type GoalSource, type RunGoalHit } from "./lib/goal-matcher.ts";
+import type { UsersListQuery } from "./tenant/users.ts";
+import type { EventsListQuery } from "./tenant/goals.ts";
 import { Buffer } from "node:buffer";
 import { apiError } from "./lib/error-codes.ts";
 import { callTenantRpcOrPending, getTenantStub } from "./tenant-rpc.ts";
@@ -5,9 +8,11 @@ import { normalizeError, type ErrorLayer, type NormalizedCause } from "./observa
 import type { Env, RunStatus } from "./types.ts";
 
 export const SUMMARY_MAX_ROWS = 20_000;
-export const groupings = ["model", "agent", "configHash", "errorCode", "day"] as const;
+export const groupings = ["model", "agent", "configHash", "errorCode", "day", "actor", "userId"] as const;
 export type RunsSummaryGroupBy = typeof groupings[number];
 type Filters = {
+  actor?: string; userId?: string; goal?: string; goalHit?: boolean | "true" | "false";
+  userFirstSeenSince?: string | number; userFirstSeenUntil?: string | number;
   agent?: string;
   status?: string;
   model?: string;
@@ -21,11 +26,14 @@ type Filters = {
   until?: string | number;
   limit?: number;
 };
-export type QueryRunsInput = Filters & { cursor?: string };
-export type SummarizeRunsInput = Filters & { days?: number; groupBy?: RunsSummaryGroupBy };
+// HTTP accepts string flags. Hosted tools take a boolean.
+type ToolFilters = Filters & { goalHit?: boolean };
+export type QueryRunsInput = ToolFilters & { cursor?: string };
+export type SummarizeRunsInput = ToolFilters & { days?: number; groupBy?: RunsSummaryGroupBy };
 
 type Cursor = { startedAt: number; runId: string };
-type ParsedFilters = Omit<Filters, "status" | "since" | "until" | "limit"> & {
+type ParsedFilters = Omit<ToolFilters, "status" | "since" | "until" | "limit"> & {
+  userFirstSeenSince?: number; userFirstSeenUntil?: number;
   status?: RunStatus[]; since?: number; until?: number; limit: number;
 };
 export type RunsListQuery = ParsedFilters & { cursor?: Cursor };
@@ -35,6 +43,7 @@ type Usage = {
   costUsd: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number;
 };
 export type RunIndexItem = Usage & Cursor & {
+  actor: string; userId: string; goals: RunGoalHit[]; consoleUrl?: string | null;
   agentId: string; agentKey: string; agentDeleted: boolean; status: RunStatus;
   endedAt: number | null; durationMs: number | null; model: string; definitionSlug: string;
   configHash: string; billingMode: string; errorCode: string | null; providerError: string | null;
@@ -56,14 +65,25 @@ export function normalizeIndexedRunError(
   }
   return inferred;
 }
-export type RunsListResponse = { runs: RunIndexItem[]; nextCursor: string | null };
+
+type Scope<T = number | null> = { timeRange: { since: T; untilExclusive: T }; filters: Record<string, unknown> };
+export type RunsListResponse = { count: number; truncated: boolean; scope: Scope; runs: RunIndexItem[]; nextCursor: string | null };
 type Percentiles = { p50: number | null; p90: number | null };
 export type SummaryEntry = Usage & {
+  consoleUrl?: string | null;
+  distinctUsers: number; distinctActors: number; goalHits: number;
+  firstSeen?: number | null; lastSeen?: number | null; aliasCount?: number;
+  conversion?: {
+    goal: string; eligibleRuns: number; convertedRuns: number; runConversionRate: number;
+    eligibleUsers: number; convertedUsers: number; userConversionRate: number; hitsBySource: Record<GoalSource, number>;
+  };
   key: string; agentKey?: string; agentDeleted?: boolean;
   runs: number; completed: number; failed: number; cancelled: number; active: number; failureRate: number;
   toolCalls: number; toolErrors: number; durationMs: Percentiles; firstTokenMs: Percentiles;
 };
 export type RunsSummaryResponse = {
+  scope: Scope<number> & { groupBy: RunsSummaryGroupBy };
+  counts: { matchedRuns: number; failedRuns: number; distinctUsers: number; goalHits: number; groupsReturned: number; groupsTotal: number };
   window: { since: number; until: number };
   scannedWindow: { since: number; until: number };
   scannedRows: number;
@@ -86,50 +106,80 @@ export function decodeRunsCursor(value: string): Cursor {
   throw apiError("invalid_request", "Invalid run cursor");
 }
 
-type Raw = Record<string, string | number | undefined>;
+type Raw = Record<string, string | number | boolean | undefined>;
 function invalid(field: string): never {
-  throw apiError("invalid_request", `Invalid run query parameter: ${field}`);
+  throw apiError("invalid_request", `Invalid query parameter: ${field}`);
 }
 
-function positive(value: string | number, max: number, field: string): number {
+function positive(value: string | number | boolean, max: number, field: string): number {
   if (!/^\d+$/.test(String(value)) || +value < 1 || +value > max) invalid(field);
   return +value;
 }
 
-function timestamp(value: string | number, field: string): number {
+function timestamp(value: unknown, field: string): number {
   const s = String(value);
   if (/^\d+$/.test(s) && +s <= 8.64e15) return +s;
   const date = /^\d{4}-\d\d-\d\d/.exec(s)?.[0];
-  if (date && /^\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d))?$/.test(s)
+  if (date && Number.isFinite(Date.parse(date)) && /^\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d))?$/.test(s)
       && Number.isFinite(Date.parse(s)) && new Date(date).toISOString().startsWith(date)) return Date.parse(s);
   return invalid(field);
 }
 
 const statuses = new Set<RunStatus>(["queued", "running", "input_required", "completed", "failed", "cancelled"]);
-function filters(raw: Raw, extra: string[]): ParsedFilters {
-  const allowed = ["agent", "status", "model", "errorCode", "errorLayer", "errorCategory", "tool", "configHash", "definitionSlug", "since", "until", "limit", ...extra];
+function validate(raw: Raw, keys: string) {
+  const allowed = keys.split(" ");
   for (const [key, value] of Object.entries(raw)) {
     if (!allowed.includes(key) || (typeof value === "string" && !value.trim())) invalid(key);
   }
+}
+
+function flag(value: unknown, key: string) {
+  if (value === undefined) return;
+  if (value === true || value === "true") return true;
+  if (value === false || value === "false") return false;
+  return invalid(key);
+}
+
+function goalFilters({ goal, goalHit }: Raw) {
+  if (goal !== undefined && (typeof goal !== "string" || !GOAL_SLUG_RE.test(goal))) invalid("goal");
+  return { goal, goalHit: flag(goalHit, "goalHit") };
+}
+
+function field(value: unknown, key: string, max = 200) {
+  if (value === undefined) return;
+  if (typeof value !== "string" || !value.trim() || value.trim().length > max) invalid(key);
+  return value.trim();
+}
+
+function range(raw: Raw, start = "since", end = "until") {
+  const since = raw[start] === undefined ? undefined : timestamp(raw[start], start);
+  const until = raw[end] === undefined ? undefined : timestamp(raw[end], end);
+  if (since !== undefined && until !== undefined && since > until) invalid(start);
+  return { since, until };
+}
+
+function filters(raw: Raw, extra: string): ParsedFilters {
+  validate(raw, "agent status model errorCode errorLayer errorCategory tool configHash definitionSlug since until limit actor user userId goal goalHit userFirstSeenSince userFirstSeenUntil " + extra);
+  if (raw.user !== undefined && raw.userId !== undefined) invalid("user");
+  const first = range(raw, "userFirstSeenSince", "userFirstSeenUntil");
   const status = raw.status === undefined ? undefined : String(raw.status).split(",") as RunStatus[];
   if (status?.some(s => !statuses.has(s))) invalid("status");
-  const since = raw.since === undefined ? undefined : timestamp(raw.since, "since");
-  const until = raw.until === undefined ? undefined : timestamp(raw.until, "until");
-  if (since !== undefined && until !== undefined && since > until) invalid("since");
   const { agent, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug } = raw as Filters;
   if (errorLayer !== undefined && !["api", "admission", "model", "tool", "harness", "delivery"].includes(errorLayer)) {
     invalid("errorLayer");
   }
-  return { agent, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, status, since, until,
+  return { agent, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, status, ...range(raw), ...goalFilters(raw),
+    actor: field(raw.actor, "actor"), userId: field(raw.userId ?? raw.user, "userId"),
+    userFirstSeenSince: first.since, userFirstSeenUntil: first.until,
     limit: positive(raw.limit ?? 50, 200, "limit") };
 }
 
 export function parseRunsList(raw: Raw): RunsListQuery {
-  return { ...filters(raw, ["cursor"]), cursor: raw.cursor === undefined ? undefined : decodeRunsCursor(String(raw.cursor)) };
+  return { ...filters(raw, "cursor"), cursor: raw.cursor === undefined ? undefined : decodeRunsCursor(String(raw.cursor)) };
 }
 
 export function parseRunsSummary(raw: Raw, now = Date.now()): RunsSummaryQuery {
-  const q = filters(raw, ["days", "groupBy"]);
+  const q = filters(raw, "days groupBy");
   const groupBy = (raw.groupBy ?? "model") as RunsSummaryGroupBy;
   if (!groupings.includes(groupBy)) invalid("groupBy");
   if (raw.days !== undefined && (q.since !== undefined || q.until !== undefined)) invalid("days");
@@ -139,12 +189,105 @@ export function parseRunsSummary(raw: Raw, now = Date.now()): RunsSummaryQuery {
   return { ...q, groupBy, since, until };
 }
 
-export function queryRuns(env: Env, tenantId: string, raw: Raw) {
-  const query = parseRunsList(raw);
-  return callTenantRpcOrPending("queryRuns", () => getTenantStub(env, tenantId).queryRuns(query));
+function timeRange(since?: number, until?: number) {
+  return { since: since ?? null, untilExclusive: until === undefined ? null : until + 1 };
 }
 
-export function summarizeRuns(env: Env, tenantId: string, raw: Raw) {
+export function queryScope(q: (RunsListQuery | EventsListQuery) & { groupBy?: RunsSummaryGroupBy }) {
+  const { since, until, limit, cursor, groupBy, ...filters } = q;
+  return { timeRange: timeRange(since, until), filters };
+}
+
+function consoleUrl(origin: string, id: string, deleted?: boolean) {
+  return deleted ? null : `${origin}/console/agents/${encodeURIComponent(id)}/runs`;
+}
+
+export async function queryRuns(env: Env, tenantId: string, raw: Raw, publicOrigin?: string) {
+  const query = parseRunsList(raw);
+  const res = await callTenantRpcOrPending("queryRuns", () => getTenantStub(env, tenantId).queryRuns(query));
+  if (publicOrigin) for (const r of res.runs) r.consoleUrl = consoleUrl(publicOrigin, r.agentId, r.agentDeleted);
+  return res;
+}
+
+export async function summarizeRuns(env: Env, tenantId: string, raw: Raw, publicOrigin?: string) {
   const query = parseRunsSummary(raw);
-  return callTenantRpcOrPending("summarizeRuns", () => getTenantStub(env, tenantId).summarizeRuns(query));
+  const res = await callTenantRpcOrPending("summarizeRuns", () => getTenantStub(env, tenantId).summarizeRuns(query));
+  if (publicOrigin && res.groupBy === "agent") {
+    for (const g of res.groups) g.consoleUrl = consoleUrl(publicOrigin, g.key, g.agentDeleted);
+  }
+  return res;
+}
+
+function page(raw: Raw) {
+  return { limit: positive(raw.limit ?? 50, 200, "limit"), cursor: raw.cursor as string | undefined };
+}
+
+export function parseUsersList(raw: Raw): UsersListQuery {
+  validate(raw, "firstSeenSince firstSeenUntil lastSeenSince lastSeenUntil goal goalHit limit cursor");
+  const first = range(raw, "firstSeenSince", "firstSeenUntil");
+  const last = range(raw, "lastSeenSince", "lastSeenUntil");
+  if (raw.goalHit !== undefined && !raw.goal) invalid("goalHit");
+  return { firstSeenSince: first.since, firstSeenUntil: first.until, lastSeenSince: last.since,
+    lastSeenUntil: last.until, ...goalFilters(raw), ...page(raw) };
+}
+
+export function parseEventsList(raw: Raw): EventsListQuery {
+  validate(raw, "name actor userId agent runId since until limit cursor");
+  return { name: field(raw.name, "name", 128), actor: field(raw.actor, "actor"), userId: field(raw.userId, "userId"),
+    agent: field(raw.agent, "agent", 128), runId: field(raw.runId, "runId", 128), ...range(raw), ...page(raw) };
+}
+
+export async function listTenantUsers(env: Env, id: string, raw: Raw) {
+  const q = parseUsersList(raw);
+  const res = await callTenantRpcOrPending("listUsers", () => getTenantStub(env, id).listUsers(q));
+  const { limit, cursor, ...filters } = q;
+  const first = q.firstSeenSince !== undefined || q.firstSeenUntil !== undefined;
+  const bounds = first ? timeRange(q.firstSeenSince, q.firstSeenUntil) : timeRange(q.lastSeenSince, q.lastSeenUntil);
+  return { ...res, users: res.users.map(u => ({ ...u, consoleUrl: null })), count: res.users.length,
+    truncated: res.nextCursor !== null, scope: { timeRange: bounds, filters } };
+}
+
+export async function getTenantUser(env: Env, id: string, userId: string) {
+  const user = await callTenantRpcOrPending("getUser", () => getTenantStub(env, id).getUser(userId));
+  return { ...user, consoleUrl: null };
+}
+
+export function linkTenantUserAliases(env: Env, id: string, userId: string, aliases: string[]) {
+  return callTenantRpcOrPending("linkUserAliases", () => getTenantStub(env, id).linkUserAliases(userId, aliases));
+}
+
+export function unlinkTenantUserAlias(env: Env, id: string, userId: string, alias: string) {
+  return callTenantRpcOrPending("unlinkUserAlias", () => getTenantStub(env, id).unlinkUserAlias(userId, alias));
+}
+
+export function purgeTenantUser(env: Env, id: string, userId: string) {
+  return callTenantRpcOrPending("purgeUser", () => getTenantStub(env, id).purgeUser(userId));
+}
+
+export async function listTenantGoals(env: Env, id: string, raw: Raw) {
+  validate(raw, "agent enabled");
+  const q = { agent: field(raw.agent, "agent"), enabled: flag(raw.enabled, "enabled") };
+  return { goals: await callTenantRpcOrPending("listGoals", () => getTenantStub(env, id).listGoals(q)) };
+}
+
+export function getTenantGoal(env: Env, id: string, slug: string) {
+  return callTenantRpcOrPending("getGoal", () => getTenantStub(env, id).getGoal(slug));
+}
+
+export function upsertTenantGoal(env: Env, id: string, slug: string, body: unknown) {
+  return callTenantRpcOrPending("upsertGoal", () => getTenantStub(env, id).upsertGoal(slug, body));
+}
+
+export function deleteTenantGoal(env: Env, id: string, slug: string) {
+  return callTenantRpcOrPending("deleteGoal", () => getTenantStub(env, id).deleteGoal(slug));
+}
+
+export function recordTenantEvent(env: Env, id: string, body: unknown) {
+  return callTenantRpcOrPending("recordCustomerEvent", () => getTenantStub(env, id).recordCustomerEvent(body));
+}
+
+export async function listTenantEvents(env: Env, id: string, raw: Raw) {
+  const q = parseEventsList(raw);
+  const res = await callTenantRpcOrPending("listCustomerEvents", () => getTenantStub(env, id).listCustomerEvents(q));
+  return { ...res, count: res.events.length, truncated: res.nextCursor !== null, scope: queryScope(q) };
 }

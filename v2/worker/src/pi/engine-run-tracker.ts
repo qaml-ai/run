@@ -1340,7 +1340,7 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
       })().catch(() => {}));
     }
   }
-  if (didFinish && t.host.env.ANALYTICS) {
+  if (didFinish && (t.host.env.ANALYTICS || t.host.env.ANALYTICS_PIPELINE)) {
     try {
       if (!billingCfg) return;
       recordCamelRunAnalytics(t.host.env, {
@@ -1348,6 +1348,7 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
         tenantId: billingCfg.tenantId,
         agentId: billingCfg.id,
         runId: tracker.runId,
+        actor: tracker.actor,
         configHash: t.host.ctx.storage.sql.exec<{ config_hash: string | null }>(
           "SELECT config_hash FROM runs WHERE id = ?", tracker.runId,
         ).one().config_hash ?? undefined,

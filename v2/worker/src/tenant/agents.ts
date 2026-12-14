@@ -2,6 +2,9 @@ import { normalizeRunLimitsConfig, type RunLimitsConfig } from "../lib/run-limit
 // TenantDO agent index and definitions, run slots and leases, browser sessions, rate limits and run preparation.
 // Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
 import { deleteDestination, enqueueTrace, isOtelEnabled } from "./otel-outbox.ts";
+import { normalizeActorValue, observeActorSync, resolveUserIdSync } from "./users.ts";
+import { recordCamelRunAnalytics, type CamelRunAnalyticsEvent } from "../analytics.ts";
+import { emitGoalHits, evaluatePendingToolGoalsAsync, evaluateRunGoalsSync, type PendingToolGoalEval } from "./goals.ts";
 import { indexRunReport } from "./runs-index.ts";
 import type { AdmissionOrigin } from "../admission-events.ts";
 import { markRefusal, recordAdmissionEventSync, recordRefusalOnThrow } from "./admission-events.ts";
@@ -182,7 +185,8 @@ export async function releaseSlot(
 ): Promise<ReleaseSlotResult> {
   ensureSql(t);
   const now = Date.now();
-  const canApplyReport = Boolean(reportOpts && !neverInitialized(t) && readProfileOrNull(t));
+  const reportProfile = reportOpts && !neverInitialized(t) ? readProfileOrNull(t) : null;
+  let afterCommit: (() => void) | undefined;
   let reportAckSeq: number | undefined;
   let drainPlan: DrainPlan | null = null;
   t.ctx.storage.transactionSync(() => {
@@ -193,14 +197,15 @@ export async function releaseSlot(
     for (const [k, v] of t.ctx.storage.kv.list<number>({ prefix: "slot_released:" })) {
       if (v <= now) t.ctx.storage.kv.delete(k);
     }
-    if (canApplyReport && reportOpts) {
-      applyRunReportsSync(t, reportOpts.agentId, [reportOpts.report], now);
+    if (reportProfile && reportOpts) {
+      afterCommit = applyRunReportsSync(t, reportProfile.id, reportOpts.agentId, [reportOpts.report], now);
       reportAckSeq = reportOpts.report.seq;
     }
     if (hasPendingAdmissionQueueSync(t)) {
       drainPlan = claimAndScheduleAdmissionDrainSync(t, now);
     }
   });
+  afterCommit?.();
   wakeStatelessWaiter(t, runId, { status: "cancelled" });
   if (drainPlan) {
     t.ctx.waitUntil(executeDrainPlan(t, drainPlan));
@@ -1011,7 +1016,11 @@ function billingSnapshot(t: Tenant, profile: TenantProfile, starterCreditUsd: nu
  * Each agent's latest run (V2-L14). A report needs a newer seq, or a time more than a minute newer: an agent
  * destroyed and recreated under the same id (a delete whose index step failed) starts its seq again.
  */
-function applyRunReportsSync(t: Tenant, agentId: string, reports: RunReport[], now = Date.now()): void {
+function applyRunReportsSync(t: Tenant, tenantId: string, agentId: string, reports: RunReport[], now = Date.now()) {
+  const analytics = t.env.ANALYTICS || t.env.ANALYTICS_PIPELINE;
+  const indexed: CamelRunAnalyticsEvent[] = [];
+  const hits: ReturnType<typeof evaluateRunGoalsSync>["newHits"] = [];
+  const pending: PendingToolGoalEval[] = [];
   const sql = t.ctx.storage.sql;
   let anyFailureInserted = false;
   for (const report of reports.slice().sort((a, b) => a.seq - b.seq)) {
@@ -1019,7 +1028,34 @@ function applyRunReportsSync(t: Tenant, agentId: string, reports: RunReport[], n
     const code = status === "failed" || status === "cancelled" ? report.errorCode?.slice(0, 64) ?? null : null;
     const provider = status === "failed" && code === "model_error" ? report.providerError?.slice(0, 64) ?? null : null;
     enqueueTrace(t, agentId, report, now);
-    indexRunReport(sql, agentId, report, code, provider, now);
+    const actor = normalizeActorValue(report.actor);
+    const userId = actor ? observeActorSync(sql, actor, at, now) : null;
+    const terminal = status === "completed" || status === "failed" || status === "cancelled";
+    const previous = terminal && analytics
+      ? sql.exec<{ status: string }>("SELECT status FROM runs_index WHERE run_id = ?", runId).toArray()[0]?.status
+      : undefined;
+    if (indexRunReport(sql, agentId, report, code, provider, now, actor, userId) && terminal) {
+      const run = sql.exec<{ agent_key: string; actor: string }>(
+        "SELECT agent_key, actor FROM runs_index WHERE run_id = ?", runId).one();
+      const owner = userId ?? (run.actor ? resolveUserIdSync(sql, run.actor) : null);
+      const { newHits, pendingToolGoals } = evaluateRunGoalsSync(sql, agentId, run.agent_key, report, run.actor, owner, now);
+      pending.push(...pendingToolGoals);
+      hits.push(...newHits);
+      // Equal-sequence retries can refresh the index. Count only the first terminal transition.
+      if (analytics && previous !== "completed" && previous !== "failed" && previous !== "cancelled") {
+        const goalHits = t.env.ANALYTICS_PIPELINE && sql.exec<{ goal_hits_json: string }>(
+          "SELECT goal_hits_json FROM runs_index WHERE run_id = ?", runId).one().goal_hits_json;
+        indexed.push({
+          event: "run_indexed", tenantId, agentId, runId, status, actor: run.actor, userId: owner ?? "", goalHits,
+          model: report.model, configHash: report.configHash, definitionSlug: report.definitionSlug,
+          billingMode: report.billingMode === "byok" || report.billingMode === "platform" ? report.billingMode : "",
+          errorCode: code ?? undefined, durationMs: report.durationMs, costUsd: report.costUsd,
+          inputTokens: report.inputTokens, outputTokens: report.outputTokens, cacheReadTokens: report.cacheReadTokens,
+          cacheWriteTokens: report.cacheWriteTokens, vmMs: report.vmMs, agentMs: report.agentMs,
+          toolCallCount: report.toolCallCount, filesChangedCount: report.filesChangedCount,
+        });
+      }
+    }
     if (status === "failed") {
       const inserted = sql.exec(
         `INSERT OR IGNORE INTO agent_run_failures (run_id, agent_id, at, error_code)
@@ -1043,15 +1079,21 @@ function applyRunReportsSync(t: Tenant, agentId: string, reports: RunReport[], n
       now - 48 * 3_600_000,
     );
   }
+  return () => {
+    for (const event of indexed) recordCamelRunAnalytics(t.env, event);
+    emitGoalHits(t, tenantId, hits);
+    if (pending.length) t.ctx.waitUntil?.(evaluatePendingToolGoalsAsync(t, pending));
+  };
 }
 
 export async function reportRunStates(t: Tenant, agentId: string, reports: RunReport[]): Promise<void> {
-  if (!Array.isArray(reports) || !reports.length || reports.length > 50 || neverInitialized(t) || !readProfileOrNull(t)) return;
+  if (!Array.isArray(reports) || !reports.length || reports.length > 50 || neverInitialized(t)) return;
+  const profile = readProfileOrNull(t);
+  if (!profile) return;
   const validReports = reports.filter(isRunReport);
   if (!validReports.length) return;
-  t.ctx.storage.transactionSync(() => {
-    applyRunReportsSync(t, agentId, validReports);
-  });
+  const afterCommit = t.ctx.storage.transactionSync(() => applyRunReportsSync(t, profile.id, agentId, validReports));
+  afterCommit();
 }
 
 export async function listAgents(t: Tenant, opts?: AgentListOptions): Promise<AgentListEntry[] | AgentListPage> {

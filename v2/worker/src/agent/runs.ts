@@ -122,7 +122,7 @@ export function recordTerminalRunAnalytics(t: Agent, runId: string, defaultModel
   // Terminal paths outside pi's run settlement (admission failures, cancellations) also keep the object resident while
   // the agent's VM is up (maintenance.ts); pi's settled runs do it in onRunSettled.
   scheduleKeepResident(t);
-  if (!t.env.ANALYTICS) return;
+  if (!t.env.ANALYTICS && !t.env.ANALYTICS_PIPELINE) return;
   const pending = emitTerminalRunAnalytics(t, runId, defaultModel);
   if (pending) t.ctx.waitUntil(pending);
 }
@@ -135,6 +135,7 @@ function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string
     // Followers mirror another run's usage. Count only the run that executed it.
     const row = t.ctx.storage.sql.exec<{
       status: string;
+      actor: string | null;
       started_at: number;
       ended_at: number | null;
       usage_json: string;
@@ -144,7 +145,7 @@ function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string
       config_hash: string | null;
       billing_model: string | null;
     }>(
-      `SELECT status, config_hash, billing_model, started_at, ended_at, usage_json, error_json,
+      `SELECT status, actor, config_hash, billing_model, started_at, ended_at, usage_json, error_json,
                 json_array_length(tool_calls_json) AS tool_call_count,
                 json_array_length(files_changed_json) AS files_changed_count
          FROM runs WHERE id = ?1 AND batched_into IS NULL LIMIT 1`,
@@ -161,6 +162,7 @@ function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string
       runId,
       status,
       model,
+      actor: row.actor ?? undefined,
       configHash: row.config_hash ?? undefined,
       definitionSlug: cfg.definition ?? "",
       billingMode: usage.byok ? "byok" : "platform",
