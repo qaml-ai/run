@@ -165,6 +165,7 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
     assert.equal(xai.json.modelId, "grok-4.7");
 
     const providerExpectations: Array<[string, string, string]> = [
+      ["deepseek/deepseek-flash", "openai-chat", "https://api.deepseek.com"],
       ["deepseek/deepseek-chat", "openai-chat", "https://api.deepseek.com"],
       ["groq/llama-3.3-70b-versatile", "openai-chat", "https://api.groq.com/openai/v1"],
       ["mistral/mistral-large-latest", "openai-chat", "https://api.mistral.ai/v1"],

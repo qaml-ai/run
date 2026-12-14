@@ -15,7 +15,7 @@ async function unavailableReason(env: Env, tenantId: string, model: string) {
     }
     return undefined;
   }
-  const id = model === "camelrun/fast" || model === "camelrun/strong" ? expandModelAlias(model, env) : model;
+  const id = model.startsWith("camelrun/") ? expandModelAlias(model, env) : model;
   const row = (await listV2Models(env, tenantId)).find(m => m.id === id);
   if (!row) return "model_not_found";
   return row.available ? undefined : row.unavailableReason ?? "model_unavailable";

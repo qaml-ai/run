@@ -211,6 +211,7 @@ export interface Model {
   input: string[];
   /** Null for a tenant's own model alias or an OpenRouter model (which carries `pricingNote`). */
   cost: { input: number; output: number } | null;
+  aliases?: string[];
   pricingNote?: string;
   pricingUrl?: string;
   available: boolean;

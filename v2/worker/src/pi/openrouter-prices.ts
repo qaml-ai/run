@@ -1,5 +1,5 @@
 /**
- * OpenRouter price table for `openrouter/<id>` models that are not in the static catalog.
+ * OpenRouter price table for `openrouter/<id>` models, including those in the static catalog.
  *
  * Source: GET https://openrouter.ai/api/v1/models (public; https://openrouter.ai/docs/api-reference/list-available-models).
  * `pricing.*` are USD per token; we store USD per 1M tokens like the static catalog.
@@ -14,12 +14,16 @@
 
 import { fetchChecked } from "../lib/reliable.ts";
 
-export interface DynamicOpenRouterPrice {
+interface Rates {
   input: number;
   output: number;
   cacheRead: number;
   cacheWrite: number;
-  tiers?: Array<{ inputTokensAbove: number; input: number; output: number; cacheRead: number; cacheWrite: number }>;
+}
+
+export interface DynamicOpenRouterPrice extends Rates {
+  tiers?: Array<Rates & { inputTokensAbove: number }>;
+  windows?: Array<{ days?: string[]; start: number; end: number; rates: Rates }>;
   contextWindow: number;
   maxTokens: number;
   reasoning: boolean;
@@ -27,7 +31,7 @@ export interface DynamicOpenRouterPrice {
 }
 
 const MODELS_URL = "https://openrouter.ai/api/v1/models";
-const CACHE_KEY = "https://camelrun-cache.internal/openrouter-models-v1";
+const CACHE_KEY = "https://camelrun-cache.internal/openrouter-models-v2";
 const REFRESH_MS = 6 * 60 * 60 * 1000;
 const RETRY_AFTER_FAILURE_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 8000;
@@ -73,19 +77,24 @@ function parseRow(row: any): [string, DynamicOpenRouterPrice] | null {
   // A missing cache rate bills at the plain input rate: never cheaper than reality.
   const cacheRead = perMillion(p.input_cache_read) ?? input;
   const cacheWrite = perMillion(p.input_cache_write) ?? input;
-  const tiers = Array.isArray(p.overrides)
-    ? p.overrides.flatMap((o: any) =>
-        typeof o?.min_prompt_tokens === "number" && o.utc_start === undefined && o.utc_end === undefined && o.utc_days === undefined
-          ? [{
-              inputTokensAbove: o.min_prompt_tokens as number,
-              input: perMillion(o.prompt) ?? input,
-              output: perMillion(o.completion) ?? output,
-              cacheRead: perMillion(o.input_cache_read) ?? cacheRead,
-              cacheWrite: perMillion(o.input_cache_write) ?? cacheWrite,
-            }]
-          : [],
-      )
-    : [];
+  const tiers: NonNullable<DynamicOpenRouterPrice["tiers"]> = [];
+  const windows: NonNullable<DynamicOpenRouterPrice["windows"]> = [];
+  for (const o of Array.isArray(p.overrides) ? p.overrides : []) {
+    if (!o) continue;
+    const timed = o.utc_start != null || o.utc_end != null || o.utc_days != null;
+    const rates = {
+      input: perMillion(o.prompt) ?? input,
+      output: perMillion(o.completion) ?? output,
+      cacheRead: perMillion(o.input_cache_read) ?? cacheRead,
+      cacheWrite: perMillion(o.input_cache_write) ?? cacheWrite,
+    };
+    if (typeof o.min_prompt_tokens === "number") {
+      if (!timed) tiers.push({ inputTokensAbove: o.min_prompt_tokens, ...rates });
+    } else if (timed) {
+      // OpenRouter uses numeric HHMM. An end of 0 means midnight.
+      windows.push({ days: o.utc_days, start: o.utc_start ?? 0, end: o.utc_end || 2400, rates });
+    }
+  }
   const ctx = Number(row.context_length ?? row.top_provider?.context_length);
   const maxOut = Number(row.top_provider?.max_completion_tokens);
   const modalities: unknown = row.architecture?.input_modalities;
@@ -99,6 +108,7 @@ function parseRow(row: any): [string, DynamicOpenRouterPrice] | null {
       cacheRead,
       cacheWrite,
       ...(tiers.length > 0 ? { tiers } : {}),
+      ...(windows.length ? { windows } : {}),
       contextWindow: Number.isFinite(ctx) && ctx > 0 ? ctx : 128_000,
       maxTokens: Number.isFinite(maxOut) && maxOut > 0 ? maxOut : 32_768,
       reasoning: Array.isArray(params) && params.includes("reasoning"),
@@ -125,7 +135,7 @@ function computeMaxRate(models: Record<string, DynamicOpenRouterPrice>): { input
   for (const p of Object.values(models)) {
     if (p.input > input) input = p.input;
     if (p.output > output) output = p.output;
-    for (const t of p.tiers ?? []) {
+    for (const t of [...(p.tiers ?? []), ...(p.windows ?? []).map(w => w.rates)]) {
       if (t.input > input) input = t.input;
       if (t.output > output) output = t.output;
     }
@@ -203,7 +213,16 @@ export async function ensureOpenRouterPrices(): Promise<void> {
 /** Sync lookup against the warmed table; `openRouterModelId` is the id after `openrouter/` (e.g. `acme/foo-1`). */
 export function getDynamicOpenRouterPrice(openRouterModelId: string): DynamicOpenRouterPrice | undefined {
   // A routing variant (`:nitro`, ...) is its base model with a routing preference.
-  return memo?.models[openRouterModelId] ?? memo?.models[openRouterModelId.replace(/:(nitro|floor|online|exacto)$/, "")];
+  const price = memo?.models[openRouterModelId] ?? memo?.models[openRouterModelId.replace(/:(nitro|floor|online|exacto)$/, "")];
+  // V2-L38: the six-hour snapshot can span several windows. Select at estimate time.
+  if (!price?.windows) return price;
+  const now = new Date();
+  const day = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"][now.getUTCDay()]!;
+  const time = now.getUTCHours() * 100 + now.getUTCMinutes();
+  const window = price.windows.find(({ days, start, end }) =>
+    (!days || days.includes(day)) && (start <= end ? time >= start && time < end : time >= start || time < end),
+  );
+  return window ? { ...price, ...window.rates } : price;
 }
 
 /**

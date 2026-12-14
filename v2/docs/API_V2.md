@@ -109,7 +109,7 @@ older grants and unused codes that predate the change and have no account ID.
   credit pays for (`starterCreditModel` is set then). `agents` counts every agent of the account: those that follow
   the default, those with a model of their own, and how many of those use a model key set. `PATCH` takes `{ "defaultModel": "<model id>" | null }`; a field
   left out is unchanged. The id must be in `GET /v2/models` and available to the account itself (a key in a model key
-  set does not count); `camelrun/fast` and `camelrun/strong` work, `camelrun/default` does not (use `null`). Errors:
+  set does not count); `camelrun/fast`, `camelrun/strong` and `camelrun/deepseek-flash` work, `camelrun/default` does not (use `null`). Errors:
   `400 invalid_request`, `400 model_not_found`, `400 model_unavailable` (with `unavailableReason`, as in
   `GET /v2/models`), `400 model_retired` (a model its provider retired; `replacement` names the model to use, which is
   never used for you), `503 settings_unavailable` while the account's runtime is still updating after a deploy. When the
@@ -303,14 +303,14 @@ older grants and unused codes that predate the change and have no account ID.
     before. For up to a day after a deploy, an account whose data still runs older code answers a create-only `PUT`
     with `503 create_only_unavailable` and saves nothing.
 - `GET /v2/models` (scope `models:read` or `agent:read`): the models the account can use now, as one array of full
-  objects `{ id, provider, modelId, reasoning, contextWindow, maxTokens, input, cost, pricingNote?, pricingUrl?, available, unavailableReason? }`
-  (`cost` in USD per million tokens, or `null` for `openrouter/*` models with `pricingNote: "At cost via OpenRouter"` and `pricingUrl: "https://openrouter.ai/models"`). Filters, all optional: `provider`, `q` (case-insensitive text the id must
+  objects `{ id, aliases?, provider, modelId, reasoning, contextWindow, maxTokens, input, cost, pricingNote?, pricingUrl?, available, unavailableReason? }`
+  (`cost` in USD per million tokens, or `null` for `openrouter/*` models with `pricingNote: "At cost via OpenRouter"` and `pricingUrl: "https://openrouter.ai/models"`). Filters, all optional: `provider`, `q` (case-insensitive text the id or an alias must
   contain), `reasoning=true|false`, `keyScope`, and `include=unavailable` (or `available=false`) to add the models the
   account cannot use, each with its `unavailableReason` (see docs/guides/models-and-keys.md). `?limit=` or `?cursor=`
   opts into a page instead of the array: `{ defaultModel, total, nextCursor?, models }`, `limit` 1–100 (larger is
   capped at 100, default 30), `nextCursor` passed back as `cursor` (absent on the last page), `total` the count that
   match the filters, `defaultModel` the model an agent that names none runs on. `detail=false` (paged or not) gives compact
-  entries `{ id, provider, modelId, reasoning, contextWindow, cost: { input, output } | null, pricingNote?, pricingUrl?, available, unavailableReason?,
+  entries `{ id, aliases?, provider, modelId, reasoning, contextWindow, cost: { input, output } | null, pricingNote?, pricingUrl?, available, unavailableReason?,
   replacement? }`. A page is an offset in catalog order, so it can shift if your provider keys change while you page.
   A bad `limit`, `reasoning` or `detail` is `400 invalid_request`; a bad `cursor` is `400 invalid_cursor`. Hosted MCP
   `list_models` takes `provider`, `query`, `reasoning`, `available`, `keyScope`, `limit`, `cursor` and `detail` and always returns
@@ -1325,7 +1325,7 @@ See [Evals and offline A/B tests](EVALS.md) for request and response examples, g
     webhook's `lastDelivery` (a failure adds to `consecutiveFailures`, a success resets it); recording it is best
     effort and never changes the answer. No other event has the type `webhook.test`, so `*` never gets it.
     `404 not_found`; `503 webhook_test_unavailable` while the account's runtime is still updating after a deploy.
-  - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source }` (`source` is `"openrouter"` when billed from OpenRouter's request data, `"estimate"` when OpenRouter omitted cost and fell back to estimates, or `"catalog"` for other providers). It never includes a web search's or browser call's cost.
+  - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source }` (`source` is `"openrouter"` when billed from OpenRouter's request data, `"estimate"` for informational BYOK estimates when OpenRouter omitted cost, or `"catalog"` for other providers). Platform charges missing inline cost settle from the OpenRouter generation record. The event excludes web search and browser costs.
   - `usage.tool_recorded` (opt-in: only an endpoint whose `events` names it gets it; `*` does not) comes once per answered web search, per browser tool call of a run with an `actor`, and once per interactive browser session opened by a run with an `actor` (its browser time, billed when it closes, wherever it closes), from the same outbox and signing. It is retried on 5xx, 429 and transport failures without a cap; any other 4xx is final (logged, not retried). `data`:
     - `kind` is `web_fetch`, `web_extract` or `web_screenshot` for the other web tools.
       These calls have `costUsd: 0`. BYOK calls including search carry `billingMode: "byok"` and `credits` when
