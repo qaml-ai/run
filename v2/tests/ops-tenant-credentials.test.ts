@@ -5,12 +5,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
+import { opsMcpService } from "../ops-mcp/service.ts";
 
 const ADMIN_KEY = "test-admin-secret-ops-credentials";
 const VAULT_SECRET = "test-vault-secret-ops-credentials";
 const STORED_SECRET = "sk-or-stored-secret-value-0123456789";
 
-test("operator credential management: Access door only, audited, never returns stored values", async (t) => {
+test("operator credential management: Access door and ops MCP only, audited, never returns stored values", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "camelrun-ops-credentials-"));
   const config = join(dir, "wrangler.json");
   writeFileSync(config, JSON.stringify({
@@ -76,15 +77,16 @@ test("operator credential management: Access door only, audited, never returns s
   const noDoor = await req(listPath, { headers: { "X-Ops-Viewer": "cookie-operator@camelai.com" } });
   assert.equal(noDoor.status, 403);
   assert.equal((await noDoor.json() as { error: { code: string } }).error.code, "access_required");
-  assert.equal((await req(`${base}/api-keys`, { method: "POST", body: { name: "x", reason: "r" }, headers: { "X-Ops-Viewer": "op" } })).status, 403);
-  assert.equal((await req(`${base}/api-keys`, { method: "POST", body: { name: "x", reason: "r" }, headers: { "X-Internal-Ops-Door": "access" } })).status, 403,
+  assert.equal((await req(`${base}/api-keys?reason=r`, { headers: { "X-Ops-Viewer": "op" } })).status, 403);
+  assert.equal((await req(`${base}/api-keys?reason=r`, { headers: { "X-Internal-Ops-Door": "access" } })).status, 403,
     "the door also needs an operator identity");
+  assert.equal((await req(`${base}/api-keys?reason=r`, { headers: { "X-Internal-Ops-Door": "cookie", "X-Ops-Viewer": "op" } })).status, 403,
+    "only the Access and MCP door marks open it");
 
   // A reason is required on reads and writes.
   assert.equal((await ops(`${base}/provider-keys`)).status, 400);
   assert.equal((await ops(`${base}/api-keys`)).status, 400);
   assert.equal((await ops(`${base}/provider-keys/openrouter`, { method: "DELETE", body: {} })).status, 400);
-  assert.equal((await ops(`${base}/api-keys`, { method: "POST", body: { name: "rotated" } })).status, 400);
   assert.equal((await ops(`/v2/admin/ops/tenants/tnt_doesnotexist/provider-keys?reason=x`)).status, 404);
 
   // Listing provider keys: names, scope and host only.
@@ -108,7 +110,7 @@ test("operator credential management: Access door only, audited, never returns s
   const delScoped = await ops(`${base}/provider-keys/openai?scope=team-a`, { method: "DELETE", body: { reason: "cleanup scoped" } });
   assert.equal(delScoped.status, 200, await delScoped.clone().text());
 
-  // API keys: list (no values), mint (token once), revoke; console sign-in style keys are not revocable here.
+  // API keys: list (no values) and revoke. There is no operator mint: the tenant rotates its own keys (/v2/tokens).
   const apiList = await ops(`${base}/api-keys?reason=rotation`);
   assert.equal(apiList.status, 200, await apiList.clone().text());
   const apiListText = await apiList.text();
@@ -117,15 +119,13 @@ test("operator credential management: Access door only, audited, never returns s
   assert.equal(original.length, 1);
   assert.equal(original[0]!.revocable, true);
 
-  assert.equal((await ops(`${base}/api-keys`, { method: "POST", body: { name: "console-session", reason: "r" } })).status, 400);
-  const minted = await ops(`${base}/api-keys`, { method: "POST", body: { name: "camelai-production", reason: "scheduled rotation" } });
-  assert.equal(minted.status, 201, await minted.clone().text());
-  const mintedBody = await minted.json() as { token: string; apiKey: { id: string; name: string; scopes: string[] } };
-  assert.equal(mintedBody.apiKey.name, "ops:camelai-production", "the tenant sees an operator issued it");
-  assert.ok(mintedBody.token.startsWith(`cr_live_${tenant.tenantId}.`));
-  assert.deepEqual(mintedBody.apiKey.scopes, ["*"]);
-  const asNew = await worker.fetch("https://ops-credentials.test/v2/me", { headers: { Authorization: `Bearer ${mintedBody.token}` } });
-  assert.equal(asNew.status, 200, "the minted key authenticates as the tenant");
+  for (const method of ["POST", "PUT"]) {
+    const mint = await ops(`${base}/api-keys`, { method, body: { name: "camelai-production", reason: "scheduled rotation" } });
+    assert.equal(mint.status, 404, `${method} api-keys: the operator mint is gone`);
+  }
+  const rotated = await asTenant("/v2/tokens", { method: "POST", body: { name: "camelai-production" } });
+  assert.equal(rotated.status, 201, await rotated.clone().text());
+  const rotatedBody = await rotated.json() as { id: string; token: string };
 
   assert.equal((await ops(`${base}/api-keys/key_000000000000/revoke`, { method: "POST", body: { reason: "r" } })).status, 404);
   assert.equal((await ops(`${base}/api-keys/${original[0]!.id}/revoke`, { method: "POST", body: {} })).status, 400);
@@ -133,14 +133,14 @@ test("operator credential management: Access door only, audited, never returns s
   assert.equal(revoked.status, 200, await revoked.clone().text());
   const asOld = await worker.fetch("https://ops-credentials.test/v2/me", { headers: { Authorization: `Bearer ${tenant.apiKey}` } });
   assert.equal(asOld.status, 401, "the revoked key no longer authenticates");
-  const asNewAgain = await worker.fetch("https://ops-credentials.test/v2/me", { headers: { Authorization: `Bearer ${mintedBody.token}` } });
-  assert.equal(asNewAgain.status, 200);
+  const asRotated = await worker.fetch("https://ops-credentials.test/v2/me", { headers: { Authorization: `Bearer ${rotatedBody.token}` } });
+  assert.equal(asRotated.status, 200);
 
   // Audit: every call above that reached the tenant is in ops_audit with the operator identity and its reason.
   const detail = await req(`/v2/admin/ops/account?tenant=${tenant.tenantId}`, { headers: { "X-Ops-Viewer": "reader" } });
   assert.equal(detail.status, 200, await detail.clone().text());
   const detailText = await detail.text();
-  assert.ok(!detailText.includes(mintedBody.token) && !detailText.includes(STORED_SECRET), "the audit holds no secret");
+  assert.ok(!detailText.includes(rotatedBody.token) && !detailText.includes(STORED_SECRET), "the audit holds no secret");
   const audit = (JSON.parse(detailText) as { audit: Array<{ actor: string; action: string; field: string; reason: string | null }> }).audit;
   const mine = audit.filter((a) => a.actor === "svc-token-client.access").map((a) => [a.action, a.field, a.reason]).reverse();
   assert.deepEqual(mine, [
@@ -148,7 +148,105 @@ test("operator credential management: Access door only, audited, never returns s
     ["provider_key_deleted", "provider_key::openrouter", "stale after rotation"],
     ["provider_key_deleted", "provider_key:team-a:openai", "cleanup scoped"],
     ["api_keys_listed", "api_keys", "rotation"],
-    ["key_minted", mintedBody.apiKey.id, "scheduled rotation"],
     ["key_revoked", original[0]!.id, "rotated out"],
+  ]);
+
+  // The ops MCP tools reach the same routes under the operator's own identity (the ingress hands it the operator and
+  // whether it may mutate; tests/ops-mcp-ingress.test.ts covers that decision).
+  const OPERATOR = "operator@camelai.com";
+  const mcp = opsMcpService({
+    V2: {
+      fetch: async (request) => await worker.fetch(request.url, {
+        method: request.method,
+        headers: Object.fromEntries(request.headers),
+        ...(request.method === "GET" ? {} : { body: await request.text() }),
+      }) as unknown as Response,
+    },
+  });
+  const tool = async (name: string, args: Record<string, unknown>, canMutate = true, verifiedOperator = true) => {
+    const response = await mcp.opsMcp(new Request("https://run.camelai.com/ops/mcp", {
+      method: "POST",
+      headers: { Accept: "application/json, text/event-stream", "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    }), { viewer: OPERATOR, canMutate, verifiedOperator, adminKey: ADMIN_KEY });
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    const body = JSON.parse(text) as { result: { isError?: boolean; structuredContent?: Record<string, unknown> } };
+    return { text, isError: body.result.isError ?? false, data: body.result.structuredContent ?? {} };
+  };
+  const auditOf = async (actor: string) => {
+    const report = await req(`/v2/admin/ops/account?tenant=${tenant.tenantId}`, { headers: { "X-Ops-Viewer": "reader" } });
+    const text = await report.text();
+    assert.ok(!text.includes(STORED_SECRET), "the audit holds no secret");
+    return (JSON.parse(text) as { audit: Array<{ actor: string; action: string; field: string; reason: string | null }> }).audit
+      .filter((a) => a.actor === actor).map((a) => [a.action, a.field, a.reason]).reverse();
+  };
+
+  // An operator the ingress did not allow to mutate, or a bare admin-key caller, gets nothing, reads included, and nothing
+  // is audited.
+  for (const [name, args] of [
+    ["list_api_keys", { tenantId: tenant.tenantId, reason: "look" }],
+    ["list_provider_keys", { tenantId: tenant.tenantId, reason: "look" }],
+    ["grant_credits", { tenantId: tenant.tenantId, amountUsd: 1, kind: "grant", reason: "goodwill" }],
+  ] as const) {
+    for (const [canMutate, verified] of [[false, true], [true, false]]) {
+      const refused = await tool(name, args, canMutate, verified);
+      assert.equal(refused.isError, true, name);
+      assert.ok(!refused.text.includes("apiKeys") && !refused.text.includes("balanceUsd"), name);
+    }
+  }
+  assert.deepEqual(await auditOf(OPERATOR), []);
+
+  const reput = await worker.fetch("https://ops-credentials.test/v2/providers/openrouter", {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${rotatedBody.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ apiKey: STORED_SECRET, baseUrl: "https://openrouter.ai/api/v1" }),
+  });
+  assert.equal(reput.status, 200, await reput.clone().text());
+  const providerList = await tool("list_provider_keys", { tenantId: tenant.tenantId, reason: "mcp check keys" });
+  assert.equal(providerList.isError, false, providerList.text);
+  assert.ok(!providerList.text.includes(STORED_SECRET) && !providerList.text.includes("sk-or-"));
+  assert.deepEqual((providerList.data.providerKeys as Array<Record<string, unknown>>).map((k) => [k.provider, k.scope, k.baseUrlHost, k.hasApiKey]),
+    [["openrouter", null, "openrouter.ai", true]]);
+  const removed = await tool("delete_provider_key", { tenantId: tenant.tenantId, provider: "openrouter", reason: "mcp stale key" });
+  assert.equal(removed.isError, false, removed.text);
+  assert.ok(!removed.text.includes(STORED_SECRET));
+  assert.equal((await tool("delete_provider_key", { tenantId: tenant.tenantId, provider: "openrouter", reason: "again" })).isError, true);
+
+  const spare = await worker.fetch("https://ops-credentials.test/v2/tokens", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${rotatedBody.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "spare" }),
+  });
+  assert.equal(spare.status, 201, await spare.clone().text());
+  const spareBody = await spare.json() as { id: string; token: string };
+  const keyList = await tool("list_api_keys", { tenantId: tenant.tenantId, reason: "mcp rotation" });
+  assert.equal(keyList.isError, false, keyList.text);
+  assert.ok(!keyList.text.includes(rotatedBody.token) && !keyList.text.includes(spareBody.token) && !/key_?hash/i.test(keyList.text));
+  assert.deepEqual((keyList.data.apiKeys as Array<{ id: string; revocable: boolean }>).map((k) => [k.id, k.revocable]).sort(),
+    [[rotatedBody.id, true], [spareBody.id, true]].sort());
+  const revokedByMcp = await tool("revoke_api_key", { tenantId: tenant.tenantId, keyId: spareBody.id, reason: "mcp revoke spare" });
+  assert.equal(revokedByMcp.isError, false, revokedByMcp.text);
+  assert.equal((await worker.fetch("https://ops-credentials.test/v2/me", { headers: { Authorization: `Bearer ${spareBody.token}` } })).status, 401);
+  assert.equal((await worker.fetch("https://ops-credentials.test/v2/me", { headers: { Authorization: `Bearer ${rotatedBody.token}` } })).status, 200);
+  assert.equal((await tool("revoke_api_key", { tenantId: tenant.tenantId, keyId: spareBody.id, reason: "again" })).isError, true);
+
+  // Credits: the existing account/credits path; a refId makes a retry add nothing, and stripe: references are refused.
+  const granted = await tool("grant_credits", { tenantId: tenant.tenantId, amountUsd: 7, kind: "grant", reason: "mcp goodwill", refId: "ops:test-grant-1" });
+  assert.equal(granted.isError, false, granted.text);
+  const retried = await tool("grant_credits", { tenantId: tenant.tenantId, amountUsd: 7, kind: "grant", reason: "mcp goodwill", refId: "ops:test-grant-1" });
+  assert.equal(retried.data.balanceUsd, granted.data.balanceUsd, "a retry with the same refId adds nothing");
+  const stripe = await tool("grant_credits", { tenantId: tenant.tenantId, amountUsd: 7, kind: "topup", reason: "x", refId: "stripe:pi_fake" });
+  assert.equal(stripe.isError, true);
+  assert.match(stripe.text, /invalid_credit_ref/);
+  assert.equal(retried.data.balanceUsd, (await tool("grant_credits", { tenantId: tenant.tenantId, amountUsd: 7, kind: "grant", reason: "y", refId: "ops:test-grant-1" })).data.balanceUsd);
+  assert.equal((await tool("grant_credits", { tenantId: "tnt_doesnotexist", amountUsd: 1, kind: "grant", reason: "x" })).isError, true);
+
+  assert.deepEqual(await auditOf(OPERATOR), [
+    ["provider_keys_listed", "provider_keys", "mcp check keys"],
+    ["provider_key_deleted", "provider_key::openrouter", "mcp stale key"],
+    ["api_keys_listed", "api_keys", "mcp rotation"],
+    ["key_revoked", spareBody.id, "mcp revoke spare"],
+    ["credit_grant", "balance_usd", "mcp goodwill"],
   ]);
 });

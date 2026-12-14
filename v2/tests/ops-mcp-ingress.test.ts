@@ -22,8 +22,10 @@ const TOOL_NAMES = [
   "account", "acquisition", "activity-trend", "growth", "health", "mcp", "speed",
   "product-signals", "revenue", "tenants", "usage", "invites", "legacy-github-inventory", "account_agents", "transcript", "customer_health", "abuse_workflow_status",
   "suspend_account", "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite",
+  "grant_credits", "list_provider_keys", "delete_provider_key", "list_api_keys", "revoke_api_key",
 ].sort();
-const MUTATION_TOOLS = new Set(["suspend_account", "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite"]);
+const MUTATION_TOOLS = new Set(["suspend_account", "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite",
+  "grant_credits", "list_provider_keys", "delete_provider_key", "list_api_keys", "revoke_api_key"]);
 
 interface RpcBody {
   jsonrpc: string;
@@ -775,9 +777,9 @@ test("ops MCP cookie mutations require the browser CSRF header while reads still
 
 test("ops MCP authorizes in the ingress and hands the ops-mcp Worker only the operator, mutation right and admin key", async () => {
   const { env } = environment();
-  const seen: Array<{ url: string; viewer: string; canMutate: boolean; adminKey: string }> = [];
+  const seen: Array<{ url: string; viewer: string; canMutate: boolean; verifiedOperator: boolean; adminKey: string }> = [];
   const binding = {
-    async opsMcp(request: Request, context: { viewer: string; canMutate: boolean; adminKey: string }) {
+    async opsMcp(request: Request, context: { viewer: string; canMutate: boolean; verifiedOperator: boolean; adminKey: string }) {
       seen.push({ url: request.url, ...context });
       return Response.json({ ok: true });
     },
@@ -796,8 +798,8 @@ test("ops MCP authorizes in the ingress and hands the ops-mcp Worker only the op
   assert.equal((await post({ ...env, OPS_MCP: binding }, { "X-Admin-Key": ADMIN_SECRET, "X-Ops-Viewer": "script" })).status, 200);
   assert.equal((await post({ ...env, OPS_MCP: binding }, { Cookie: await sessionCookie("operator@camelai.com") })).status, 200);
   assert.deepEqual(seen, [
-    { url: ENDPOINT, viewer: "script", canMutate: true, adminKey: ADMIN_SECRET },
-    { url: ENDPOINT, viewer: "operator@camelai.com", canMutate: false, adminKey: ADMIN_SECRET },
+    { url: ENDPOINT, viewer: "script", canMutate: true, verifiedOperator: false, adminKey: ADMIN_SECRET },
+    { url: ENDPOINT, viewer: "operator@camelai.com", canMutate: false, verifiedOperator: true, adminKey: ADMIN_SECRET },
   ]);
 
   // Wrong origin or method is rejected in the ingress; the binding is never called and no admin key is sent.
@@ -834,4 +836,100 @@ test("OAuth operator eligibility ignores the cookie's identity claims and follow
   const response = await rpc(env, "tools/call", { name: "tenants" }, { Cookie: `cr_console=${token}` });
   assert.equal(response.status, 403);
   assert.equal(calls.length, 1);
+});
+
+test("ops MCP credit and credential tools: operator gate, door mark, explicit requests, no stored values", async () => {
+  const leaked = "sk-or-should-never-surface-0123456789";
+  const backend = {
+    providerKeys: [{ provider: "openrouter", scope: null, baseUrlHost: "openrouter.ai", apiStyle: null, hasApiKey: true, hasHeaders: false,
+      modelAliasCount: 0, updatedAt: "2026-12-09T00:00:00.000Z", apiKey: leaked }],
+    apiKeys: [{ id: "key_abc", name: "prod", prefix: "cr_live_t", scopes: ["*"], createdAt: "2026-12-01T00:00:00.000Z", lastUsedAt: null,
+      revocable: true, accountId: null, createdByAccountId: null, keyHash: leaked }],
+    deleted: { provider: "openrouter", scope: null, baseUrlHost: "openrouter.ai", updatedAt: "2026-12-09T00:00:00.000Z", sealed: leaked },
+    tenantId: "tnt_a", ok: true,
+  };
+  const { env, calls } = environment(backend);
+  const cookie = { Cookie: await sessionCookie("operator@camelai.com"), Origin: "https://run.camelai.com" };
+  const signedIn = { ...cookie, "X-Agent-Runtime-Console": "1" };
+  const cases = [
+    { name: "grant_credits", args: { tenantId: "tnt_a", amountUsd: 25, kind: "grant", reason: "Goodwill", refId: "ops:ticket-1" },
+      method: "POST", path: "/v2/admin/ops/account/credits", door: null,
+      body: { tenantId: "tnt_a", amountUsd: 25, kind: "grant", note: "Goodwill", refId: "ops:ticket-1" } },
+    { name: "list_provider_keys", args: { tenantId: "tnt_a", reason: "Stale key report" },
+      method: "GET", path: "/v2/admin/ops/tenants/tnt_a/provider-keys?reason=Stale+key+report", door: "mcp", body: null },
+    { name: "delete_provider_key", args: { tenantId: "tnt_a", provider: "openrouter", scope: "team-a", reason: "Rotated" },
+      method: "DELETE", path: "/v2/admin/ops/tenants/tnt_a/provider-keys/openrouter?scope=team-a", door: "mcp", body: { reason: "Rotated" } },
+    { name: "list_api_keys", args: { tenantId: "legacy:user@example.com", reason: "Rotation" },
+      method: "GET", path: "/v2/admin/ops/tenants/legacy%3Auser%40example.com/api-keys?reason=Rotation", door: "mcp", body: null },
+    { name: "revoke_api_key", args: { tenantId: "tnt_a", keyId: "key_abc", reason: "Leaked in a log" },
+      method: "POST", path: "/v2/admin/ops/tenants/tnt_a/api-keys/key_abc/revoke", door: "mcp", body: { reason: "Leaked in a log" } },
+  ];
+  for (const item of cases) {
+    const response = await rpc(env, "tools/call", { name: item.name, arguments: item.args }, signedIn);
+    const text = await response.text();
+    const body = JSON.parse(text) as RpcBody;
+    assert.equal(body.result?.isError ?? false, false, text);
+    assert.ok(!text.includes(leaked), `${item.name} passes on only the listed fields`);
+    const forwarded = calls.at(-1)!;
+    const url = new URL(forwarded.url);
+    assert.equal(url.pathname + url.search, item.path, item.name);
+    assert.equal(forwarded.method, item.method);
+    assert.equal(forwarded.headers.get("x-admin-key"), ADMIN_SECRET);
+    assert.equal(forwarded.headers.get("x-ops-viewer"), "operator@camelai.com");
+    assert.equal(forwarded.headers.get("x-internal-ops-door"), item.door, item.name);
+    const sent = await forwarded.text();
+    assert.deepEqual(sent ? JSON.parse(sent) : null, item.body, item.name);
+  }
+  assert.equal(calls.length, cases.length);
+
+  // Descriptions say values are never returned; no tool mints an API key.
+  const listed = await (await rpc(env, "tools/list")).json() as RpcBody;
+  for (const name of ["list_provider_keys", "delete_provider_key", "list_api_keys", "revoke_api_key"]) {
+    const description = (listed.result?.tools?.find((tool) => tool.name === name) as { description?: string } | undefined)?.description ?? "";
+    assert.match(description, /never returned/, name);
+  }
+  assert.ok(!listed.result?.tools?.some((tool) => /mint_api_key|create_api_key/.test(tool.name)));
+
+  // Not allowed to mutate (a cookie session without the console header), or allowed but not signed in (the bare admin
+  // key, whose operator name is self-asserted): none of them, reads included, reaches the backend.
+  for (const headers of [cookie, { "X-Admin-Key": ADMIN_SECRET, "X-Ops-Viewer": "reviewer@camelai.com" }]) {
+    for (const item of cases) {
+      const refused = await rpc(env, "tools/call", { name: item.name, arguments: item.args }, headers);
+      assert.equal((await refused.json() as RpcBody).result?.isError, true, item.name);
+    }
+  }
+  assert.equal(calls.length, cases.length);
+
+  // Typed inputs: a reason is required, ids cannot escape their path segment, and amounts are positive.
+  const before = calls.length;
+  for (const params of [
+    { name: "list_api_keys", arguments: { tenantId: "tnt_a" } },
+    { name: "list_api_keys", arguments: { tenantId: "tnt_a", reason: "  " } },
+    { name: "list_api_keys", arguments: { tenantId: "..", reason: "r" } },
+    { name: "list_provider_keys", arguments: { tenantId: ".", reason: "r" } },
+    { name: "delete_provider_key", arguments: { tenantId: "tnt_a", provider: "../x", reason: "r" } },
+    { name: "delete_provider_key", arguments: { tenantId: "tnt_a", provider: "openrouter" } },
+    { name: "revoke_api_key", arguments: { tenantId: "tnt_a", keyId: "key_abc/../../x", reason: "r" } },
+    { name: "revoke_api_key", arguments: { tenantId: "tnt_a", keyId: "key_abc" } },
+    { name: "grant_credits", arguments: { tenantId: "tnt_a", amountUsd: -5, kind: "grant", reason: "r" } },
+    { name: "grant_credits", arguments: { tenantId: "tnt_a", amountUsd: 0, kind: "grant", reason: "r" } },
+    { name: "grant_credits", arguments: { tenantId: "tnt_a", amountUsd: 5, reason: "r" } },
+    { name: "grant_credits", arguments: { tenantId: "tnt_a", amountUsd: 5, kind: "purchase", reason: "r" } },
+    { name: "grant_credits", arguments: { tenantId: "tnt_a", amountUsd: 5, kind: "grant" } },
+    { name: "grant_credits", arguments: { tenantId: "tnt_a", amountUsd: 5, kind: "grant", reason: "r", creditType: "infra" } },
+  ]) {
+    const body = await (await rpc(env, "tools/call", params, signedIn)).json() as RpcBody;
+    assert.ok(body.error || body.result?.isError, JSON.stringify(params));
+  }
+  assert.equal(calls.length, before);
+});
+
+test("ops MCP credential tools pass backend refusals through as tool errors", async () => {
+  const { env } = environment({ error: { code: "not_revocable", message: "That key belongs to a console sign-in or team member" }, extra: "sk-or-hidden" }, 409);
+  const response = await rpc(env, "tools/call", { name: "revoke_api_key", arguments: { tenantId: "tnt_a", keyId: "key_console", reason: "r" } }, {
+    Cookie: await sessionCookie("operator@camelai.com"), Origin: "https://run.camelai.com", "X-Agent-Runtime-Console": "1",
+  });
+  const body = await response.json() as RpcBody;
+  assert.equal(body.result?.isError, true);
+  assert.deepEqual(body.result?.structuredContent, { error: { code: "not_revocable", message: "That key belongs to a console sign-in or team member" } });
 });
