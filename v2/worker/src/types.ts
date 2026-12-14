@@ -750,6 +750,12 @@ export interface AgentUpsertInput {
 
 export type RunAdmissionMode = "reject" | "queue";
 
+export function parseAdmissionMode(raw: unknown): RunAdmissionMode {
+  if (raw === undefined || raw === "queue") return "queue";
+  if (raw === "reject") return "reject";
+  throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
+}
+
 export type RunStatus =
   | "queued"
   | "running"

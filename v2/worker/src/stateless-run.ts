@@ -17,7 +17,8 @@ import { gradeAnswer } from "./pi/output-grader.ts";
 import { flattenMessagesForStructuredOutput, structuredOutputFinalizationMessage } from "./pi/structured-output.ts";
 import { logSettlementFailure, settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
-import { API_ERROR_CODES, type ApiErrorCode, apiError } from "./lib/error-codes.ts";
+import { codedApiError } from "./tenant/admission-queue.ts";
+import { apiError } from "./lib/error-codes.ts";
 import { logEvent, sleep, withTimeout } from "./lib/reliable.ts";
 import type { TenantDO } from "./tenant-do.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
@@ -25,6 +26,7 @@ import {
   ApiError,
   emptyUsage,
   extractApiError,
+  parseAdmissionMode,
   type CustomToolSpec,
   type Env,
   type LlmToolSchema,
@@ -111,31 +113,27 @@ export interface StatelessRunInput {
   admission?: "reject" | "queue";
 }
 
-function parseStatelessSpendLimit(body: StatelessRunInput): number | null {
-  if (body.spendLimitUsd !== undefined && body.spendLimitUsd !== null) {
-    const parsedSpendLimit = Number(body.spendLimitUsd);
-    if (!Number.isFinite(parsedSpendLimit) || parsedSpendLimit < 0) {
-      throw new ApiError(400, "invalid_request", "`spendLimitUsd` must be a finite non-negative number");
-    }
-    if (parsedSpendLimit <= 0) {
-      throw new ApiError(
-        402,
-        "spend_limit_exceeded",
-        `Run spend limit exceeded ($0.000000 >= $${parsedSpendLimit.toFixed(6)})`,
-      );
-    }
-    return parsedSpendLimit;
-  }
-  return null;
-}
-
 function validateStatelessInput(body: StatelessRunInput) {
   if (typeof body.input !== "string") {
     throw new ApiError(400, "invalid_request", "`input` must be a string");
   }
   const language = body.language !== undefined ? languageInput(body.language) : null;
   const parsedImages = parseStatelessRunImages(body.images);
-  return { language, parsedImages, spendLimitUsd: parseStatelessSpendLimit(body) };
+  let spendLimitUsd: number | null = null;
+  if (body.spendLimitUsd !== undefined && body.spendLimitUsd !== null) {
+    spendLimitUsd = Number(body.spendLimitUsd);
+    if (!Number.isFinite(spendLimitUsd) || spendLimitUsd < 0) {
+      throw new ApiError(400, "invalid_request", "`spendLimitUsd` must be a finite non-negative number");
+    }
+    if (spendLimitUsd <= 0) {
+      throw new ApiError(
+        402,
+        "spend_limit_exceeded",
+        `Run spend limit exceeded ($0.000000 >= $${spendLimitUsd.toFixed(6)})`,
+      );
+    }
+  }
+  return { language, parsedImages, spendLimitUsd };
 }
 
 export async function executeStatelessRun(
@@ -489,6 +487,12 @@ export async function withStatelessRunAdmission<T>(
   let tenant = getTenantStub(env, tenantId);
   const { leaseId, signal } = opts;
   const deadlineAt = opts.maxWaitMs === undefined ? Infinity : Date.now() + opts.maxWaitMs;
+  async function retryTenantRpc(err: unknown, canRetry: boolean) {
+    if (!canRetry || extractApiError(err) || signal?.aborted) throw err;
+    await sleep(50, signal);
+    tenant = getTenantStub(env, tenantId);
+  }
+
   let acquiredOrQueued = false;
   let mayNeedRelease = false;
   try {
@@ -531,10 +535,8 @@ export async function withStatelessRunAdmission<T>(
             sliceMs + 5_000, "wait for queued run", { signal },
           );
         } catch (err) {
-          if (extractApiError(err) || signal?.aborted || Date.now() >= deadlineAt || retries >= 2) throw err;
+          await retryTenantRpc(err, retries < 2 && Date.now() < deadlineAt);
           retries++;
-          await sleep(50, signal);
-          tenant = getTenantStub(env, tenantId);
           continue;
         }
         if (outcome.status === "waiting") continue;
@@ -546,9 +548,7 @@ export async function withStatelessRunAdmission<T>(
               break;
             } catch (err) {
               if (isMissingRpcMethod(err, "confirmStatelessAdmission")) break;
-              if (attempt || extractApiError(err) || signal?.aborted) throw err;
-              await sleep(50, signal);
-              tenant = getTenantStub(env, tenantId);
+              await retryTenantRpc(err, attempt < 1);
             }
           }
           defaultModel = outcome.defaultModel;
@@ -558,8 +558,7 @@ export async function withStatelessRunAdmission<T>(
         if (outcome.status === "cancelled") {
           throw apiError("cancelled", "Run was cancelled while waiting in the admission queue");
         }
-        const status = API_ERROR_CODES[outcome.code as ApiErrorCode]?.status ?? 500;
-        throw new ApiError(status, outcome.code, outcome.message);
+        throw codedApiError(outcome.code, outcome.message);
       }
     }
     signal?.throwIfAborted();
@@ -590,10 +589,7 @@ export async function runStateless(
     throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
   }
   const body = { ...(rawBody as StatelessRunInput & Record<string, unknown>) };
-  const rawAdmission = body.admission as unknown;
-  if (rawAdmission !== undefined && rawAdmission !== "reject" && rawAdmission !== "queue") {
-    throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
-  }
+  const admission = parseAdmissionMode(body.admission);
   if (body.notify !== undefined && body.notify !== null) {
     throw new ApiError(400, "invalid_request", "`notify` applies to agent runs (POST /v2/agents/:idOrKey/runs) and swarms; a stateless run answers in its response");
   }
@@ -605,6 +601,6 @@ export async function runStateless(
     assertModelNotRetired(concreteModelId(body.model, env), env);
   }
   return withStatelessRunAdmission(env, tenantId, {
-    leaseId: randomId("srun", 8), model: body.model, allowQueue: rawAdmission !== "reject", signal, waitUntil,
+    leaseId: randomId("srun", 8), model: body.model, allowQueue: admission !== "reject", signal, waitUntil,
   }, (defaultModel) => executeStatelessRun(env, tenantId, body, signal, false, undefined, defaultModel, validated));
 }

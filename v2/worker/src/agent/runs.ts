@@ -26,7 +26,7 @@ import { assertByokInfraFunds, platformCreditReserve } from "../tenant/shared.ts
 import { isMockModel } from "../lib/runtime-env.ts";
 import { apiError, withTimeout } from "../lib/reliable.ts";
 import { resolveTenantByokProvider } from "../pi/models.ts";
-import { ApiError, emptyUsage, extractApiError, type AgentConfig, type Env, type PendingInputView, type ProviderCredentials, type RunFile, type RunRecord, type RunStatus, type RunUsage, type StartRunHints, type StartRunInput, type ToolCallSummary } from "../types.ts";
+import { ApiError, emptyUsage, extractApiError, parseAdmissionMode, type AgentConfig, type Env, type PendingInputView, type ProviderCredentials, type RunFile, type RunRecord, type RunStatus, type RunUsage, type StartRunHints, type StartRunInput, type ToolCallSummary } from "../types.ts";
 import { needsHeaderSealing } from "../lib/tool-header-seal.ts";
 import { readWatchableRuns } from "./alarm-sources.ts";
 import { parkWatchCutoff, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
@@ -632,10 +632,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   const cfg = t.requireConfig();
   const prompt = String(body.prompt ?? "");
   const whileRunning = body.whileRunning === "steer" ? "steer" : "queue";
-  if (body.admission !== undefined && body.admission !== "reject" && body.admission !== "queue") {
-    throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
-  }
-  const admission = body.admission ?? "queue";
+  const admission = parseAdmissionMode(body.admission);
   const wait = body.wait !== undefined ? Boolean(body.wait) : true;
   // 0 = unlimited turns (stored in NOT NULL max_steps column for backwards-compatible DO SQLite schema);
   // explicit positive maxSteps still enforces a per-run turn cap (any positive integer).

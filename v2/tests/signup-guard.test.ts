@@ -3,9 +3,10 @@ import { test } from "node:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { assertSignupEmailAllowed, authRateLimitIp, verifyTurnstile, signupMode, enforceAuthRateLimit } from "../worker/src/signup-guard.ts";
+import { disposableEmailDomains } from "../worker/src/data/disposable-email-domains.ts";
 import type { Env } from "../worker/src/types.ts";
 
 test("signup configuration and vendored disposable domains", async () => {
@@ -19,6 +20,20 @@ test("signup configuration and vendored disposable domains", async () => {
   await assert.rejects(() => assertSignupEmailAllowed({}, "person@sub.mailinator.com"), /Disposable/);
   await assert.rejects(() => assertSignupEmailAllowed({ DISPOSABLE_DOMAINS_EXTRA: "temporary.example" }, "person@SUB.TEMPORARY.EXAMPLE"), /Disposable/);
   await assertSignupEmailAllowed({ DISPOSABLE_EMAIL_BLOCK_ENABLED: "false" }, "person@mailinator.com");
+});
+
+test("the split build preserves every disposable email domain", async () => {
+  const { buildSplit } = await import("../scripts/split-build.mjs");
+  const domains = fileURLToPath(new URL("../worker/src/data/disposable-email-domains.ts", import.meta.url));
+  const out = mkdtempSync(join(tmpdir(), "camelrun-split-domains-"));
+  try {
+    await buildSplit({ entryPoints: { domains }, outdir: out });
+    const { disposableEmailDomains: decoded } = await import(pathToFileURL(join(out, "domains.js")).href);
+    assert.equal(decoded.length, disposableEmailDomains.length);
+    assert.deepEqual([...decoded].sort(), [...disposableEmailDomains].sort());
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
 });
 
 test("Turnstile verifies success, action and hostname and never logs secrets", async t => {

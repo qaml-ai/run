@@ -5,7 +5,7 @@ import { logEvent, withTimeout } from "./lib/reliable.ts";
 import { normalizeRunVerify } from "./lib/run-verify.ts";
 import { DEFAULT_MODEL_ID } from "./model-ids.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
-import { ApiError, type Env, type RunRecord, type StartRunHints, type StartRunInput } from "./types.ts";
+import { ApiError, parseAdmissionMode, type Env, type RunRecord, type StartRunHints, type StartRunInput } from "./types.ts";
 
 /** Bound for awaiting a preacquired concurrency slot release on an error/refusal path before falling back to the 600 s TTL. */
 const PREACQUIRED_SLOT_RELEASE_TIMEOUT_MS = 2_000;
@@ -186,9 +186,7 @@ export async function startAgentRun(
   idOrKey: string,
   body: StartRunInput,
 ): Promise<RunRecord> {
-  if (body.admission !== undefined && body.admission !== "reject" && body.admission !== "queue") {
-    throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
-  }
+  const admission = parseAdmissionMode(body.admission);
   if (body.actor !== undefined && creds.kind !== "tenant") {
     throw new ApiError(403, "forbidden", "A tenant credential is required to set the run actor");
   }
@@ -204,6 +202,6 @@ export async function startAgentRun(
         runBody = { ...body, verify: restoreVerifySpec(normalized, [current.verify], { requireSameCommandAndCwd: true }) };
       }
     }
-    return stub.startRun({ ...runBody, admission: runBody.admission ?? "queue" }, hints);
+    return stub.startRun({ ...runBody, admission }, hints);
   });
 }

@@ -226,6 +226,7 @@ import {
   ApiError,
   errorResponse,
   extractApiError,
+  parseAdmissionMode,
   toApiErrorResponse,
   type AgentUpsertInput,
   type AuthContext,
@@ -1194,9 +1195,7 @@ export async function upsertKeyedAgent(
   const candidateSealedToken = await sealSecret(minted.token, vaultKeys(env));
 
   const hasInitialPrompt = typeof input.prompt === "string";
-  if (input.admission !== undefined && input.admission !== "reject" && input.admission !== "queue") {
-    throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
-  }
+  const admission = parseAdmissionMode(input.admission);
   const preacquireRunId =
     hasInitialPrompt && input.whileRunning !== "steer" && !input.idempotencyKey?.trim() ? randomId("run", 8) : undefined;
 
@@ -1215,7 +1214,7 @@ export async function upsertKeyedAgent(
     candidateTokenHash: minted.tokenHash,
     candidateSealedToken,
     preacquireRunId,
-    ...(input.admission !== "reject" ? { allowQueue: true } : {}),
+    ...(admission !== "reject" ? { allowQueue: true } : {}),
     ...(opts.compatPut ? { compatPut: opts.compatPut } : {}),
   };
   const prep = opts.createOnly
@@ -1380,7 +1379,7 @@ export async function upsertKeyedAgent(
               prompt: input.prompt!,
               idempotencyKey: input.idempotencyKey,
               whileRunning: input.whileRunning,
-              admission: input.admission ?? "queue",
+              admission,
               wait: input.wait,
               outputSchema: input.outputSchema,
               maxSteps: input.maxSteps,
@@ -1389,7 +1388,7 @@ export async function upsertKeyedAgent(
             },
             hints: {
               runId: preacquireRunId,
-              ...(input.whileRunning !== "steer" && input.wait !== false && input.admission !== "reject" ? { waitForQueued: true } : {}),
+              ...(input.whileRunning !== "steer" && input.wait !== false && admission !== "reject" ? { waitForQueued: true } : {}),
               preacquiredSlot: prep.slotAcquired,
               defaultModel: prep.defaultModel,
               prefetchedProvider: prep.prefetchedProvider,

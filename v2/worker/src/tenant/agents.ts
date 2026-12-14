@@ -287,22 +287,19 @@ export function writeRateBucketSync(t: Tenant, bucketKey: string, tokens: number
   );
 }
 
-export function tryConsumeRateTokenSync(t: Tenant, profile: TenantProfile | null, bucketKey = "api", cost = 1, now = Date.now()): boolean {
-  const { tokens } = peekRateBucketSync(t, profile, bucketKey, now);
-  if (tokens < cost) return false;
-  writeRateBucketSync(t, bucketKey, tokens - cost, now);
-  return true;
-}
-
 export function nextRateTokenAtSync(t: Tenant, profile: TenantProfile | null, bucketKey = RUNS_RATE_BUCKET_KEY, cost = 1, now = Date.now()): number {
   const { tokens, refillPerMs } = peekRateBucketSync(t, profile, bucketKey, now);
   return tokens >= cost ? now : now + Math.ceil((cost - tokens) / refillPerMs);
 }
 
 export async function checkRateLimit(t: Tenant, bucketKey = "api", cost = 1): Promise<void> {
-  if (!tryConsumeRateTokenSync(t, readProfileOrNull(t), bucketKey, cost)) {
+  const profile = readProfileOrNull(t);
+  const now = Date.now();
+  const { tokens } = peekRateBucketSync(t, profile, bucketKey, now);
+  if (tokens < cost) {
     throw new ApiError(429, "rate_limited", "Tenant rate limit exceeded");
   }
+  writeRateBucketSync(t, bucketKey, tokens - cost, now);
 }
 
 // ---- 4. Definitions ----
