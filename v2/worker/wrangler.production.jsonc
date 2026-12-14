@@ -16,6 +16,7 @@
   ],
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    "ANALYTICS_PIPELINE_ENABLED": "true",
     "EMAIL_FROM": "camelRun <no-reply@mail.camelai.com>",
     "WELCOME_EMAIL_ENABLED": "true",
     "TEAMS_ENABLED": "true",
@@ -75,9 +76,13 @@
       "dataset": "camelrun_runs_prod"
     }
   ],
-  // Long-term analytics (v2/docs/ANALYTICS_LONG_TERM.md): once the Basin Pipelines stream exists, add
-  //   "pipelines": [{ "binding": "ANALYTICS_PIPELINE", "stream": "<stream id>" }],
-  // and the var "ANALYTICS_PIPELINE_ENABLED": "true". Until then only Analytics Engine (3 months) is written.
+  // Long-term analytics (v2/docs/ANALYTICS_LONG_TERM.md): Basin Pipelines stream camelrun_runs_stream -> R2 Iceberg camelrun.runs.
+  "pipelines": [
+    {
+      "binding": "ANALYTICS_PIPELINE",
+      "stream": "6e46786d412f494a99a4ed8915a6921a"
+    }
+  ],
   // The ops rollup (src/ops-rollup.ts, v2/docs/OPS_ROLLUP.md): cross-tenant ops reports read this D1, filled by the
   // Workflow below from the 15-minute cron. Its migrations are applied by .github/workflows/deploy.yml before the deploy.
   "d1_databases": [

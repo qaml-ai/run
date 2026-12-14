@@ -274,7 +274,9 @@ describe("example configs (wrangler.example.jsonc) match production", () => {
           .filter(([, e]) => e.type === "durable-object" && (e.state ?? "created") === "created" && e.storage === "sqlite").map(([c]) => c).sort();
         assert.deepEqual(migrated, live, `${example}: its migrated classes differ from ${production}'s Durable Object classes`);
       }
-      assert.deepEqual(declaredNames(ex, example).bindings.sort(), declaredNames(prod, production).bindings.sort(), `${example}: bindings differ`);
+      // The example omits the optional stream (docs/operations/deploy-your-own-cloudflare.md#bindings).
+      const prodBindings = declaredNames(prod, production).bindings.filter((n) => n !== "ANALYTICS_PIPELINE");
+      assert.deepEqual(declaredNames(ex, example).bindings.sort(), prodBindings.sort(), `${example}: bindings differ`);
       const dos = (c: Record<string, unknown>) => (c.durable_objects as { bindings?: unknown[]; code_update_strategy?: unknown } | undefined);
       assert.deepEqual(dos(ex)?.bindings, dos(prod)?.bindings, `${example}: durable_objects.bindings differ`);
       assert.deepEqual(dos(ex)?.code_update_strategy, dos(prod)?.code_update_strategy, `${example}: code_update_strategy differs`);
@@ -284,7 +286,7 @@ describe("example configs (wrangler.example.jsonc) match production", () => {
       assert.deepEqual(containers(ex), containers(prod), `${example}: containers differ (other than name)`);
       // Every production var an operator outside camelAI needs is in the example (camelAI-only ones are not).
       const exVars = Object.keys((ex.vars ?? {}) as object);
-      const skip = (n: string) => ["internal", "test-only"].includes(byName.get(n)?.required ?? "") || ["STRIPE_BILLING_URL", "AGENT_ADMIN_ACCESS_TEAM", "AGENT_ADMIN_ACCESS_AUD", "FREEBUFF_TAG_ID"].includes(n);
+      const skip = (n: string) => ["internal", "test-only"].includes(byName.get(n)?.required ?? "") || ["STRIPE_BILLING_URL", "AGENT_ADMIN_ACCESS_TEAM", "AGENT_ADMIN_ACCESS_AUD", "FREEBUFF_TAG_ID", "ANALYTICS_PIPELINE_ENABLED"].includes(n);
       const missing = Object.keys((prod.vars ?? {}) as object).filter((n) => !skip(n) && !exVars.includes(n));
       assert.deepEqual(missing, [], `${example} lacks production vars: ${missing.join(", ")}`);
     });

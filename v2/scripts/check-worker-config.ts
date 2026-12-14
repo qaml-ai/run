@@ -316,6 +316,12 @@ function classOwner(main: Record<string, unknown>, cls: string): string {
   return entry?.state === "transferred" && entry.transferred_to ? entry.transferred_to : String(main.name);
 }
 
+function pipelineStream(c: Record<string, unknown>) {
+  const binding = ((c.pipelines ?? []) as Array<{ binding?: string; stream?: string; pipeline?: string }>)
+    .find((b) => b.binding === "ANALYTICS_PIPELINE");
+  return binding?.stream ?? binding?.pipeline;
+}
+
 /**
  * The API Worker config and its camelfs script's config, as a pair: the same runtime, account, bucket and dataset;
  * the camelfs vars are the API config's values; every var the camelfs code reads that the API config sets is set;
@@ -346,6 +352,7 @@ export function checkCamelfsPair(main: Record<string, unknown>, camelfs: Record<
   if (bucket(main) !== bucket(camelfs)) errors.push(`${name}: CAMELFS_BUCKET is ${bucket(camelfs)}, ${mainName} has ${bucket(main)}`);
   const dataset = (c: Record<string, unknown>) => ((c.analytics_engine_datasets ?? []) as Array<{ binding?: string; dataset?: string }>).find((b) => b.binding === "ANALYTICS")?.dataset;
   if (dataset(main) !== dataset(camelfs)) errors.push(`${name}: ANALYTICS is ${dataset(camelfs)}, ${mainName} has ${dataset(main)}`);
+  if (pipelineStream(main) !== pipelineStream(camelfs)) errors.push(`${name}: ANALYTICS_PIPELINE stream is ${pipelineStream(camelfs)}, ${mainName} has ${pipelineStream(main)}`);
   const dos = (c: Record<string, unknown>) => (c.durable_objects ?? {}) as { code_update_strategy?: unknown; bindings?: DoBinding[] };
   if (JSON.stringify(dos(camelfs).code_update_strategy) !== JSON.stringify(dos(main).code_update_strategy)) {
     errors.push(`${name}: durable_objects.code_update_strategy differs from ${mainName} (both deferred, AGENTS.md)`);
@@ -398,6 +405,7 @@ export function checkTenantPair(main: Record<string, unknown>, tenant: Record<st
   const dataset = (c: Record<string, unknown>) =>
     ((c.analytics_engine_datasets ?? []) as Array<{ binding?: string; dataset?: string }>).find((b) => b.binding === "ANALYTICS")?.dataset;
   if (dataset(main) !== dataset(tenant)) errors.push(`${name}: ANALYTICS is ${dataset(tenant)}, ${mainName} has ${dataset(main)}`);
+  if (pipelineStream(main) !== pipelineStream(tenant)) errors.push(`${name}: ANALYTICS_PIPELINE stream is ${pipelineStream(tenant)}, ${mainName} has ${pipelineStream(main)}`);
   const queueOf = (c: Record<string, unknown>) =>
     ((c.queues as { producers?: Array<{ binding?: string; queue?: string }> } | undefined)?.producers ?? []).find((q) => q.binding === "EVENTS_QUEUE")?.queue;
   if (queueOf(main) !== queueOf(tenant)) errors.push(`${name}: EVENTS_QUEUE is ${queueOf(tenant)}, ${mainName} has ${queueOf(main)}`);
