@@ -13,7 +13,7 @@ why. Before, several paths quietly used something else. What changes for callers
   only a level that was never set is retried at `low`.
 - **Router models** (`openrouter/openrouter/auto` and other 0 or variable prices): a response without a reported cost
   is settled later from OpenRouter's generation record. If that cannot be read, the model answers `503
-  model_cost_unresolved` for the account until it is settled (there is no $15/$75 estimate).
+  model_cost_unresolved` for the account until it is settled. See [OpenRouter pricing](https://openrouter.ai/models).
 - **Managed Agents facade.** A `claude-…` model with no Anthropic key (yours or the platform's) is `400
   anthropic_key_required`; name `openrouter/anthropic/…` to use OpenRouter. On the platform's key the exact id, dated
   or not, must be priced (`model_price_unknown`). A failed key lookup is `503 provider_key_lookup_failed`.
