@@ -102,6 +102,7 @@ export const API_ERROR_CODES = {
   camelfs_unhealthy: { status: 503, retryable: true },
   camelfs_unreachable: { status: 502, retryable: true },
   camelfs_updating: { status: 503, retryable: true },
+  cancelled: { status: 409 },
   cannot_revoke_active_key: { status: 409 },
   card_required: { status: 409 },
   card_setup_mismatch: { status: 409 },

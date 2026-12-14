@@ -547,7 +547,7 @@ export interface RunOptions {
   files?: RunFile[];
   idempotencyKey?: string;
   whileRunning?: "queue" | "steer";
-  /** Over the tenant's busy-agents limit: `"reject"` (default, 429) or `"queue"` (202, FIFO per tenant). */
+  /** Queue by default at the tenant rate or concurrency limit. Use `"reject"` for an immediate 429. */
   admission?: RunAdmissionMode;
   wait?: boolean;
   outputSchema?: Record<string, unknown>;
@@ -564,6 +564,7 @@ export interface RunOptions {
   signal?: AbortSignal;
 }
 export interface StatelessRunOptions {
+  admission?: RunAdmissionMode;
   input: string;
   model?: string;
   instructions?: string;

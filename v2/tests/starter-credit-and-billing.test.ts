@@ -454,10 +454,15 @@ test("stateless routes reuse the leased default and fall back to the profile wit
   const key = await mintTenantApiKey("test");
   await tenant.createApiKey({ id: key.id, name: "owner", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
   const profile = t.mock.method(tenant, "getProfile");
+  const admission = t.mock.method(tenant, "acquireOrEnqueueStatelessRun");
   const acquire = tenant.acquireSlot.bind(tenant);
+  const legacy = t.mock.method(tenant, "acquireSlot");
   for (const old of [false, true]) {
     if (old) {
-      t.mock.method(tenant, "acquireSlot", async (...args: Parameters<typeof acquire>) => {
+      admission.mock.mockImplementation(async () => {
+        throw new Error('RPC receiver does not implement the method "acquireOrEnqueueStatelessRun"');
+      });
+      legacy.mock.mockImplementation(async (...args: Parameters<typeof acquire>) => {
         const slot = await acquire(...args);
         delete slot.defaultModel;
         return slot;
@@ -465,12 +470,16 @@ test("stateless routes reuse the leased default and fall back to the profile wit
     }
     for (const path of ["/v2/runs", "/v2/runs/text"]) {
       profile.mock.resetCalls();
+      admission.mock.resetCalls();
+      legacy.mock.resetCalls();
       const one = await app.fetch(new Request("https://test" + path, {
         method: "POST", headers: { authorization: `Bearer ${key.token}`, "idempotency-key": crypto.randomUUID(), "content-type": "application/json" },
         body: JSON.stringify({ input: "hello", timeoutMs: 5000 }),
       }), env, ctx as unknown as ExecutionContext);
       assert.equal(one.status, 200);
       assert.match((await one.json() as { text: string }).text, /mock\/account/);
+      assert.equal(admission.mock.callCount(), 1);
+      assert.equal(legacy.mock.callCount(), old ? 1 : 0);
       assert.equal(profile.mock.callCount(), old ? 1 : 0);
     }
   }

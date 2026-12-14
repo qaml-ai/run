@@ -670,10 +670,13 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.deepEqual(await new CamelRun({ baseUrl: workerUrl, apiKey }).billing.get(), billing);
     const entered = new Promise<void>(resolve => { textTimeoutEntered = resolve; });
     const timed = call("native-text-timeout", 1000);
-    await Promise.race([entered, timed]);
-    assert.equal((await call("native-text-fixture", 2000)).status, 429, "the admitted call holds the single tenant slot");
+    await Promise.race([entered, timed.then(() => assert.fail("timeout finished before provider entry"))]);
+    let queuedDone = false;
+    const queued = call("native-text-fixture", 3000).finally(() => { queuedDone = true; });
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(queuedDone, false, "the admitted call holds the single tenant slot");
     assert.equal((await timed).status, 408);
-    assert.equal((await call("native-text-fixture", 2000)).status, 200, "the timed out run releases its slot");
+    assert.equal((await queued).status, 200, "the timed out run releases its slot");
   });
 
   it("runs Chiridion chat at zero shared balance and records usage", async t => {

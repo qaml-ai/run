@@ -603,7 +603,10 @@ function storePreRunHints(
       )
       .toArray().length > 0;
   if (queuedBehind && requestsDefaultModel(cfg.model)) {
-    t.preRunHints.set(runId, { runId, preacquiredSlot: hints.preacquiredSlot, refreshSlot: true });
+    t.preRunHints.set(runId, {
+      runId, preacquiredSlot: hints.preacquiredSlot, refreshSlot: true,
+      ...(hints.queueReason !== undefined ? { queueReason: hints.queueReason, queueWaitMs: hints.queueWaitMs } : {}),
+    });
   } else if (queuedBehind) {
     const { prefetchedBilling: _b, prefetchedBalanceUsd: _bal, ...freshBillingHints } = hints;
     t.preRunHints.set(runId, freshBillingHints);
@@ -626,7 +629,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   if (body.admission !== undefined && body.admission !== "reject" && body.admission !== "queue") {
     throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
   }
-  const admission = body.admission ?? "reject";
+  const admission = body.admission ?? "queue";
   const wait = body.wait !== undefined ? Boolean(body.wait) : true;
   // 0 = unlimited turns (stored in NOT NULL max_steps column for backwards-compatible DO SQLite schema);
   // explicit positive maxSteps still enforces a per-run turn cap (any positive integer).
@@ -691,7 +694,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     if (existing[0]) {
       releaseUnusedPreacquiredHint(t, cfg.tenantId, hints);
       if (
-        (!wait || (admission === "queue" && !hints?.waitForQueued)) &&
+        !wait &&
         existing[0].status === "queued" &&
         (existing[0].admission_state === "waiting_slot" || existing[0].admission_state === "enqueuing")
       ) {
@@ -782,9 +785,8 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
   }
 
   const runId = hints?.runId ?? randomId("run", 8);
-  const useTenantQueue = admission === "queue" && !hints?.preacquiredSlot;
-
-  if (useTenantQueue) {
+  // A steer without a target becomes a new run and has no Worker-side preacquisition.
+  if (!hints?.preacquiredSlot) {
     // Also guard BYOK runs with zero funds so an unfunded BYOK tenant cannot queue unbounded runs.
     const resolvedCfg = await engine.resolveDefaultConfig(cfg, hints?.defaultModel);
     if (!isMockModel(resolvedCfg.model) && !platformCreditReserve(t.env, cfg.tenantId)) {
@@ -826,6 +828,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         agentId: cfg.id,
         keyScope,
         model: resolvedCfg.model,
+        ...(admission === "reject" ? { allowQueue: false } : {}),
         skipAbuseAdmit: Boolean(hints?.runAdmitted && hints.runId === runId),
         includeProviderCredentials: !hints?.prefetchedProvider,
       });
@@ -882,7 +885,7 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         const current = readRunRowOrNull(t, runId);
         if (!current || isTerminalRunStatus(current.status)) {
           releaseUnusedPreacquiredHint(t, cfg.tenantId, { runId, preacquiredSlot: true });
-        } else if (wait && hints?.waitForQueued) {
+        } else if (wait) {
           return waitForRunSettlement(t, runId);
         }
         return current ? materializeRunRecordFromRow(t, current, cfg) : materializeRunRecord(t, runId);
@@ -892,9 +895,10 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
         queueMode: cfg.queue.mode,
         queuedAt: adm.queuedAt,
         queuePosition: adm.queuePosition,
+        ...(adm.reason ? { reason: adm.reason } : {}),
       });
       if (runFollowupEnabled(t.env, cfg.tenantId)) emitRunFollowups(t, { source: "live" });
-      if (wait && hints?.waitForQueued) {
+      if (wait) {
         return waitForRunSettlement(t, runId);
       }
       const row = readRunRowOrThrow(t, runId);
@@ -1589,7 +1593,7 @@ export async function startDelegatedRun(t: Agent, body: StartRunInput, parent: {
   if (parent.tenantId !== cfg.tenantId) {
     throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only delegate within its own tenant");
   }
-  const rec = await t.startRun({ ...body, wait: false, admission: body.admission ?? "queue" });
+  const rec = await t.startRun({ ...body, wait: false });
   if (!isParentWaitSettled(rec.status)) watchRunForParent(t, rec.id, parent, cfg.tenantId);
   return rec;
 }
@@ -1915,6 +1919,8 @@ export async function admitQueuedRun(
   hints?: {
     defaultModel?: string;
     balanceUsd?: number;
+    queueReason?: "concurrency" | "rate_limit";
+    queueWaitMs?: number;
     prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
   },
 ): Promise<{ ok: true; status: "started" | "already_started" } | { ok: false; reason: "gone" | "already_terminal" }> {
@@ -1963,6 +1969,7 @@ export async function admitQueuedRun(
         preacquiredSlot: true,
         defaultModel: hints?.defaultModel,
         prefetchedBalanceUsd: hints?.balanceUsd,
+        ...(hints?.queueReason !== undefined ? { queueReason: hints.queueReason, queueWaitMs: hints.queueWaitMs } : {}),
         prefetchedProvider: hints?.prefetchedProvider,
       },
       {

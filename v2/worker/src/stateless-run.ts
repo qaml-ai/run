@@ -17,7 +17,10 @@ import { gradeAnswer } from "./pi/output-grader.ts";
 import { flattenMessagesForStructuredOutput, structuredOutputFinalizationMessage } from "./pi/structured-output.ts";
 import { logSettlementFailure, settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, platformCreditReserve } from "./tenant/shared.ts";
-import { getTenantStub } from "./tenant-rpc.ts";
+import { API_ERROR_CODES, type ApiErrorCode, apiError } from "./lib/error-codes.ts";
+import { logEvent, withTimeout } from "./lib/reliable.ts";
+import type { TenantDO } from "./tenant-do.ts";
+import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import {
   ApiError,
   emptyUsage,
@@ -25,6 +28,7 @@ import {
   type Env,
   type LlmToolSchema,
   type ProviderCredentials,
+  type RpcStub,
   type ToolCallInvocation,
   type ToolCallSummary,
 } from "./types.ts";
@@ -102,8 +106,8 @@ export interface StatelessRunInput {
   tools?: CustomToolSpec[];
   maxSteps?: number;
   spendLimitUsd?: number;
-  /** Stateless runs only support `"reject"` (429 when over limit); `"queue"` is supported on agent runs. */
-  admission?: "reject";
+  /** Queue by default when rate or concurrency limited. Use "reject" for an immediate 429. */
+  admission?: "reject" | "queue";
 }
 
 export async function executeStatelessRun(
@@ -457,6 +461,82 @@ export async function executeStatelessRun(
   };
 }
 
+export async function withStatelessRunAdmission<T>(
+  env: Env,
+  tenantId: string,
+  opts: {
+    leaseId: string;
+    model?: string | null;
+    ttlMs?: number;
+    allowQueue: boolean;
+    maxWaitMs?: number;
+    signal?: AbortSignal;
+    waitUntil?: (p: Promise<unknown>) => void;
+    onBeforeAcquire?: (tenant: RpcStub<TenantDO>) => Promise<void>;
+  },
+  fn: (defaultModel?: string) => Promise<T>,
+): Promise<T> {
+  const tenant = getTenantStub(env, tenantId);
+  const { leaseId, signal } = opts;
+  const deadlineAt = opts.maxWaitMs === undefined ? Infinity : Date.now() + opts.maxWaitMs;
+  let acquiredOrQueued = false;
+  try {
+    await opts.onBeforeAcquire?.(tenant);
+    signal?.throwIfAborted();
+    let defaultModel: string | undefined;
+    let result;
+    try {
+      result = await tenant.acquireOrEnqueueStatelessRun({
+        runId: leaseId, model: opts.model ?? null, ttlMs: opts.ttlMs,
+        allowQueue: opts.allowQueue, maxWaitMs: opts.maxWaitMs,
+      });
+    } catch (err) {
+      if (!isMissingRpcMethod(err, "acquireOrEnqueueStatelessRun")) throw err;
+      // Deferred rollout: older TenantDOs only support immediate admission.
+      await tenant.checkRateLimit("runs");
+      const slot = await tenant.acquireSlot(leaseId, leaseId, opts.ttlMs);
+      acquiredOrQueued = true;
+      signal?.throwIfAborted();
+      return await fn(slot.defaultModel);
+    }
+    if (result.status === "cancelled") throw apiError("cancelled", "Run was cancelled before admission");
+    acquiredOrQueued = true;
+    if (result.status === "admitted") {
+      defaultModel = result.defaultModel;
+    } else {
+      for (;;) {
+        signal?.throwIfAborted();
+        const sliceMs = Math.min(20_000, Math.max(50, deadlineAt - Date.now()));
+        const outcome = await withTimeout(
+          () => tenant.waitForQueuedStatelessRun(leaseId, sliceMs),
+          sliceMs + 5_000, "wait for queued run", { signal },
+        );
+        if (outcome.status === "waiting") continue;
+        if (outcome.status === "admitted") {
+          defaultModel = outcome.defaultModel;
+          break;
+        }
+        acquiredOrQueued = false;
+        if (outcome.status === "cancelled") {
+          throw apiError("cancelled", "Run was cancelled while waiting in the admission queue");
+        }
+        const status = API_ERROR_CODES[outcome.code as ApiErrorCode]?.status ?? 500;
+        throw new ApiError(status, outcome.code, outcome.message);
+      }
+    }
+    signal?.throwIfAborted();
+    return await fn(defaultModel);
+  } finally {
+    if (acquiredOrQueued || signal?.aborted) {
+      const p = tenant.releaseSlot(leaseId).catch((error) => {
+        logEvent("stateless_run_slot_release_failed", { leaseId, error }, { level: "warn" });
+      });
+      opts.waitUntil?.(p);
+      await p;
+    }
+  }
+}
+
 /**
  * Shared rate-limit, concurrency-slot, and validation wrapper for stateless runs
  * (`POST /v2/runs` and Hosted MCP `utilities_run`).
@@ -466,21 +546,15 @@ export async function runStateless(
   tenantId: string,
   rawBody: unknown,
   signal?: AbortSignal,
+  waitUntil?: (p: Promise<unknown>) => void,
 ) {
   if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
     throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
   }
   const body = { ...(rawBody as StatelessRunInput & Record<string, unknown>) };
   const rawAdmission = body.admission as unknown;
-  if (rawAdmission === "queue") {
-    throw new ApiError(
-      400,
-      "invalid_request",
-      'Stateless runs (POST /v2/runs) do not support admission: "queue"; use an agent run (POST /v2/agents/:idOrKey/runs) or omit admission',
-    );
-  }
-  if (rawAdmission !== undefined && rawAdmission !== "reject") {
-    throw new ApiError(400, "invalid_request", '`admission` on stateless runs must be "reject"');
+  if (rawAdmission !== undefined && rawAdmission !== "reject" && rawAdmission !== "queue") {
+    throw new ApiError(400, "invalid_request", '`admission` must be "reject" or "queue"');
   }
   if (body.notify !== undefined && body.notify !== null) {
     throw new ApiError(400, "invalid_request", "`notify` applies to agent runs (POST /v2/agents/:idOrKey/runs) and swarms; a stateless run answers in its response");
@@ -491,18 +565,7 @@ export async function runStateless(
   if (body.language !== undefined) {
     body.language = languageInput(body.language);
   }
-  // Same gate as an agent run: tenant rate limit and a busy slot for the run's duration. Balance and BYOK
-  // resolution happen inside executeStatelessRun.
-  const tenant = getTenantStub(env, tenantId);
-  const leaseId = randomId("srun", 8);
-  await tenant.checkRateLimit("runs");
-  const slot = await tenant.acquireSlot(leaseId, leaseId);
-  try {
-    return await executeStatelessRun(env, tenantId, body, signal, false, undefined, slot.defaultModel);
-  } finally {
-    // The lease expires on its own (600 s) if this release is lost; nothing about money depends on it.
-    await tenant.releaseSlot(leaseId).catch((error) => {
-      console.warn(JSON.stringify({ event: "stateless_run_slot_release_failed", leaseId, error: error instanceof Error ? error.message : String(error) }));
-    });
-  }
+  return withStatelessRunAdmission(env, tenantId, {
+    leaseId: randomId("srun", 8), model: body.model, allowQueue: rawAdmission !== "reject", signal, waitUntil,
+  }, (defaultModel) => executeStatelessRun(env, tenantId, body, signal, false, undefined, defaultModel));
 }

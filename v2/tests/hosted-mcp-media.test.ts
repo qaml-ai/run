@@ -560,11 +560,21 @@ describe("Hosted MCP voice calls, media, presets, and stateless utilities", () =
     assert.equal(statelessOk.json.status, "completed");
     assert.ok(statelessOk.json.output && typeof statelessOk.json.output.greeting === "string");
 
-    const statelessBadQueue = await call("utilities_run", {
+    const statelessQueueOk = await call("utilities_run", {
       action: "run_stateless",
       model: "mock/default",
       input: "hi",
       admission: "queue",
+    });
+    assert.equal(statelessQueueOk.isError, false, statelessQueueOk.text);
+    assert.equal(statelessQueueOk.json.status, "completed");
+    assert.match(String(statelessQueueOk.json.text ?? ""), /hi/);
+
+    const statelessBadQueue = await call("utilities_run", {
+      action: "run_stateless",
+      model: "mock/default",
+      input: "hi",
+      admission: "bogus",
     });
     assert.equal(statelessBadQueue.isError, true);
     assert.match(statelessBadQueue.text, /admission/);

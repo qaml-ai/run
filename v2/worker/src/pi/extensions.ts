@@ -2632,7 +2632,6 @@ export function createCamelRunDelegateExtension(
       ...(policy.keyScope ? { keyScope: policy.keyScope } : {}),
       prompt: args.prompt,
       wait: false,
-      admission: "queue" as const,
       ...(stepIdempotencyKey ? { idempotencyKey: stepIdempotencyKey } : {}),
       ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
     };
@@ -2972,7 +2971,6 @@ export function createCamelRunDelegateExtension(
         prompt: args.prompt,
         ...(parent?.keyScope ? { keyScope: parent.keyScope } : {}),
         whileRunning,
-        ...(args.wait ? {} : { admission: "queue" as const }),
         wait: Boolean(args.wait ?? false),
         ...(typeof api?.callId === "string" && api.callId.startsWith("wftool_")
           ? { idempotencyKey: `wf:${api.callId}` }

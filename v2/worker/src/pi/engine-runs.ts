@@ -397,6 +397,10 @@ export async function executeRun(t: Engine, params: {
       t.host.setActiveRunId(runId);
       t.host.recordAndBroadcastEvent(runId, "run_started", {
         runId,
+        ...(hints?.queueReason ? {
+          queueReason: hints.queueReason,
+          ...(hints.queueWaitMs !== undefined ? { queueWaitMs: hints.queueWaitMs } : {}),
+        } : {}),
         prompt,
         ...(actor ? { actor } : {}),
       });

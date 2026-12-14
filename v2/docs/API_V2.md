@@ -1023,7 +1023,7 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
     "actor": "optional-app-user-id",
     "idempotencyKey": "optional",
     "whileRunning": "queue | steer",
-    "admission": "reject | queue",
+    "admission": "queue | reject",
     "wait": true,
     "outputSchema": { ... },
     "outputSchemaRetries": 0,
@@ -1074,7 +1074,40 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
 
   A tenant credential can set `actor` to an application user it has authenticated. Signed tool calls (calls to MCP servers with `auth: { type: "runtime" }`, the only tool calls that carry the tool identity token) include that actor in `act` and keep the configured agent subject in `sub`. Webhook tool calls are not signed: they carry `X-CamelRun-Agent` and `X-CamelRun-Run` and the tool's own `headers`, so authenticate them with a secret in `headers`. Runs with a limit or an actor execute individually in batch mode. A steer from a different actor queues as its own run.
 
-  **Admission queue (`admission: "queue"`).** By default (`admission: "reject"`), a run that would push the account past its busy-agents concurrency limit fails with `429 concurrency_limit_exceeded`. With `"admission": "queue"` on `POST /v2/agents/:idOrKey/runs` or `PUT /v2/agents/:key` with a `prompt` (and enabled by default for delegated sub-agents via `delegate`, `spawn_agent`, and async `send_message`), an over-limit run is accepted with HTTP **`202`** and `status: "queued"`, carrying `queuedAt` (epoch ms) and `queuePosition` (1-based FIFO position). The queue is durable in the tenant's Durable Object SQLite storage (`admission_queue`), survives deploys/restarts, and drains FIFO as busy slots free (with an alarm safety net). Funding and `spendLimitUsd` checks apply at enqueue time (unfunded accounts get `402` and cannot queue) and again when dequeued (if balance or monthly cap runs out while queued, the run fails with `insufficient_credits` or `monthly_cap_exceeded`). Bounds: at most **2,000** queued runs per tenant (`429 admission_queue_full`) and a **1-hour** maximum wait (`failed` with `admission_queue_timeout`). Stateless runs (`POST /v2/runs`) remain on the reject (`429`) path for now and return `400 invalid_request` if passed `admission: "queue"`.
+  **Admission queue (default).** With `"admission": "queue"`, runs wait in FIFO order when the account runs out
+  of tokens in its runs-per-minute bucket (`rateLimitRpm`, `reason: "rate_limit"`) or reaches its busy-agent limit
+  (`concurrencyLimit`, `reason: "concurrency"`). New accounts default to 6,000 runs/min. The bucket falls back to
+  600 runs/min if the profile has no rate. `TenantDO` stores the queue in SQLite (`admission_queue`) across restarts
+  and deploys. A token refill alarm or a slot release wakes the queue.
+
+  This applies to `POST /v2/agents/:idOrKey/runs`, `PUT /v2/agents/:key` with a `prompt`, `POST /v2/runs` and
+  Builder's `POST /v2/runs/text`. Delegated runs (`delegate`, `spawn_agent`, `send_message`), workflows, `/v2/swarms`,
+  Hosted MCP, the Console and session turns under `/anthropic/v1/sessions` and `/openai/v1/agents/sessions` share
+  the queue. It holds **2,000 runs per account**. A full queue returns `429 admission_queue_full`.
+
+  - With `wait: false`, an agent run waiting for admission returns **`202`**. The run record (under `run` for PUT)
+    has `status: "queued"`, `queuedAt` (epoch ms) and `queuePosition` (1-based FIFO position).
+  - With `wait: true` (the default on the agent runs POST), the request waits for admission and settlement.
+    After **1 hour** in the queue the run fails. The POST returns `200` with `status: "failed"` and
+    `error.code: "admission_queue_timeout"`.
+  - Stateless runs wait inline and return `408 admission_queue_timeout` after 1 hour in the queue.
+    Builder text runs count the wait against `timeoutMs` and return `408 deadline_exceeded` if it elapses.
+
+  Live SSE (`GET /v2/agents/:idOrKey/events?runId=...`) emits an ephemeral `run_queued` with
+  `{ runId, queueMode, queuedAt, queuePosition, reason? }`. When the run starts, the durable `run_started` event
+  can include `queueReason` and `queueWaitMs`. Hosted MCP `send_message` and `get_run` report the queue fields
+  and a hint beginning `Queued.` if the run is still waiting after `waitSeconds`. The Console shows the queue position.
+
+  To fail immediately, pass `"admission": "reject"` on either agent endpoint above or `POST /v2/runs`.
+  The response is `429 rate_limited` or `429 concurrency_limit_exceeded`. For `rate_limited`, back off before
+  retrying and honor `Retry-After` if present. Resuming an `input_required` run
+  (`POST /v2/agents/:idOrKey/inputs`, `resumeRunAfterInput`) still returns `429 concurrency_limit_exceeded`
+  immediately if no slot is available. The input stays pending so you can retry. Internal GitHub imports also
+  request a slot directly, so batch callers must handle immediate `429` responses.
+
+  Funding is checked on enqueue (`402` for insufficient credit or a monthly cap) and again before dispatch.
+  A run can fail with `insufficient_credits` or `monthly_cap_exceeded` while waiting. The run keeps its
+  `spendLimitUsd` through admission. Queuing reserves no spend.
 
   Returns `RunRecord`:
   ```json
@@ -1271,7 +1304,11 @@ covers agent and judge spend. When it runs out, new trials stop launching. The r
 See [Evals and offline A/B tests](EVALS.md) for request and response examples, graders, limits and a curl walkthrough.
 
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks
-- `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools? }` -> one-shot stateless run without persisting an agent. Stateless runs remain on the reject (`429 concurrency_limit_exceeded`) path when over the busy-agents limit (`admission: "queue"` returns `400 invalid_request`; use agent runs for queued fan-out).
+- `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools?, admission? }` -> one-shot stateless run
+  without persisting an agent. The request waits inline by default when the account reaches its runs-per-minute
+  or busy-agent limit. Hosted MCP `utilities_run` with `action: "run_stateless"` uses the same queue. A full queue
+  returns `429 admission_queue_full` and a 1-hour wait returns `408 admission_queue_timeout`. Pass `"admission": "reject"`
+  for an immediate `429 rate_limited` or `429 concurrency_limit_exceeded`.
 - `POST /v2/decisions`: `{ input, choices: ["billing", "technical", "spam"], instructions?, model? }` -> `{ choice, confidence, scores, costUsd }`.
   Also `{ state, questions }` and `{ items }` (structured; a batch settles as one charge whose `/v2/usage` `responses` is the number of items the model answered, an answer that then fails validation included).
   In agent codemode or a workflow, use `await camelrun.decide({ input: "refund", choices: ["billing", "support"] })`.

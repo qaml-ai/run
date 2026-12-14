@@ -191,7 +191,7 @@ const mediaToolSchemas = lazy(() => {
       tools: z.array(statelessToolSchema).optional().describe("Custom webhook tools without secret headers (run_stateless)"),
       maxSteps: z.number().int().min(1).max(100).optional().describe("Max tool-call steps for run_stateless"),
       spendLimitUsd: z.number().min(0).optional().describe("Run spend cap in USD for run_stateless"),
-      admission: z.string().optional().describe("Only 'reject' supported for run_stateless"),
+      admission: z.string().optional().describe("Queue when rate/concurrency limited ('queue', default) or fail immediately ('reject')"),
       choices: z.array(z.string()).optional().describe("Legacy choice labels for classify_decision"),
       state: z.union([z.string(), z.record(z.string(), z.unknown()), z.array(z.unknown())]).optional().describe("Structured state for classify_decision"),
       questions: z.record(z.string(), decisionQuestionSchema).optional().describe("Structured noul/choice/score questions for classify_decision"),
@@ -560,7 +560,7 @@ export function registerMediaTools(d: MediaToolDeps): void {
           maxSteps: args.maxSteps,
           spendLimitUsd: args.spendLimitUsd,
           admission: args.admission,
-        }), extra.signal);
+        }), extra.signal, (p) => ctx.waitUntil(p));
         return boundMediaJsonReply({ action: "run_stateless", ...out });
       }
       const req = pickDefined({

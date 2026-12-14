@@ -236,13 +236,13 @@ export const isRunInFlight = (status: RunRecord["status"]): boolean => status ==
  * Fields added to a result whose run is still going (at the wait deadline, or when the caller did not wait): where to
  * poll next. `nextPollSeconds` is 0 when the caller can long-poll again right away, else a modest interval.
  */
-export function stillRunningFields(agentKey: string, runId: string, waitedMs: number): {
+export function stillRunningFields(agentKey: string, runId: string, waitedMs: number, status?: RunRecord["status"]): {
   taskId: string; nextPollSeconds: number; hint: string;
 } {
   return {
     taskId: runTaskId(agentKey, runId),
     nextPollSeconds: waitedMs > 0 ? 0 : 5,
-    hint: `Still running. Call get_run (agent, runId, cursor, waitSeconds up to ${MAX_WAIT_SECONDS}) or task_status (taskId, cursor) to keep waiting; each call returns within ${MAX_WAIT_SECONDS} s.`,
+    hint: `${status === "queued" ? "Queued." : "Still running."} Call get_run (agent, runId, cursor, waitSeconds up to ${MAX_WAIT_SECONDS}) or task_status (taskId, cursor) to keep waiting; each call returns within ${MAX_WAIT_SECONDS} s.`,
   };
 }
 
@@ -264,7 +264,7 @@ const MIN_KEPT_TEXT = 200;
  * truncates the reply itself.
  */
 const RUN_REPLY_HEAD = [
-  "taskId", "index", "status", "cursor", "moreEvents", "nextPollSeconds", "agentId", "agentKey", "runId",
+  "taskId", "index", "status", "queuedAt", "queuePosition", "cursor", "moreEvents", "nextPollSeconds", "agentId", "agentKey", "runId",
   "repoId", "branch", "forkCommit", "headCommit", "diffStat", "skipped", "costUsd", "usage",
   "filesChangedCount", "filesChangedSource", "filesChangedHidden", "filesChangedTruncated", "truncated", "hint", "note", "error",
 ];

@@ -77,12 +77,12 @@ async function prepareCredsRun(
       operation: "run",
       includeProviderCredentials: true,
       preacquireRunId,
-      ...(body.admission === "queue" ? { allowQueue: true } : {}),
+      ...(body.admission !== "reject" ? { allowQueue: true } : {}),
     });
   }
   const entry = await tenantStub.resolveAgent(idOrKey);
   if (!entry) throw new ApiError(404, "agent_not_found", `Agent '${idOrKey}' not found`);
-  if (!preacquireRunId || body.admission === "queue") {
+  if (!preacquireRunId || body.admission !== "reject") {
     const profile = await tenantStub.getProfile();
     return {
       agentId: entry.id,
@@ -90,7 +90,7 @@ async function prepareCredsRun(
       defaultModel: profile?.effectiveDefaultModel ?? profile?.defaultModel,
     };
   }
-  const lease = await tenantStub.acquireSlot(preacquireRunId, entry.id);
+  const lease = await tenantStub.acquireSlot(preacquireRunId, entry.id, undefined, undefined, { consumeRateToken: true });
   return {
     agentId: entry.id,
     slotAcquired: true,

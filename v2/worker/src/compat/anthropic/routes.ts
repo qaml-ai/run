@@ -1461,7 +1461,7 @@ function firstEventPrep(events: unknown): { prep: Omit<NonNullable<AuthorizePara
   // The internal routes each event used to call, and their scope checks: POST runs (agent:run) for a message;
   // GET inputs (agent:read), then POST inputs/:id (agent:input) for a tool result or confirmation.
   if (type === "user.message" || type === "user.define_outcome") {
-    return { kind: "run", prep: { operations: ["run"], includeProviderCredentials: true, preacquireRunId: randomId("run", 8) } };
+    return { kind: "run", prep: { operations: ["run"], includeProviderCredentials: true, allowQueue: true, preacquireRunId: randomId("run", 8) } };
   }
   if (type === "user.custom_tool_result" || type === "user.tool_confirmation") return { kind: "input", prep: { operations: ["read", "input"] } };
   return undefined;
@@ -1488,7 +1488,7 @@ async function prepareEvent(cma: Cma, doc: SessionDoc, kind: PreparedKind): Prom
       defaultModel: cma.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
       operation: operations[i],
       includeProviderCredentials: last && kind === "run",
-      ...(last && preacquireRunId ? { preacquireRunId } : {}),
+      ...(last && preacquireRunId ? { preacquireRunId, allowQueue: true } : {}),
     });
   }
   return { kind, run: run!, ...(preacquireRunId ? { preacquireRunId } : {}) };

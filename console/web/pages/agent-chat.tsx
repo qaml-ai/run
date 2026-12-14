@@ -674,6 +674,7 @@ export function ConsoleAgentChat({
       switch (ev.type) {
         case "run_started":
         case "run_resumed":
+          if (ev.type === "run_started") setQueuedCount(c => Math.max(0, c - 1));
           setIsRunning(true);
           setStreamingText("");
           setLiveTools([]);
@@ -815,9 +816,10 @@ export function ConsoleAgentChat({
       setDraft("");
       setFiles([]);
       setMode("queue");
+      const wasRunning = isRunning;
       setIsRunning(true);
 
-      await api<RunRecord>(`/v2/agents/${encodeURIComponent(agentId)}/runs`, {
+      const created = await api<RunRecord>(`/v2/agents/${encodeURIComponent(agentId)}/runs`, {
         method: "POST",
         body: {
           prompt: clean,
@@ -826,6 +828,11 @@ export function ConsoleAgentChat({
           ...(attachedFiles ? { files: attachedFiles } : {}),
         },
       });
+      if (created.status === "queued" && created.queuedAt !== undefined) {
+        setIsRunning(wasRunning);
+        setQueuedCount(c => Math.max(1, c));
+        void loadSnapshot();
+      }
     } catch (caught) {
       setSendError((caught as Error).message);
       void loadSnapshot();
@@ -965,6 +972,11 @@ export function ConsoleAgentChat({
               <span aria-hidden="true" className="bg-chart-1 size-1.5 motion-safe:animate-pulse" />
               Working…
               {queuedCount > 0 && <span>· {queuedCount} more queued</span>}
+            </p>
+          )}
+          {!working && queuedCount > 0 && pendingInputs.length === 0 && (
+            <p role="status" className="text-muted-foreground text-[13px]/5">
+              {queuedCount === 1 ? "Queued…" : `${queuedCount} runs queued…`}
             </p>
           )}
           {!loading && !connected && (

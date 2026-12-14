@@ -9,7 +9,7 @@
  *   workers with no repository provision zero VMs and zero lineages.
  * - Over-limit concurrency queuing: `startSwarmChildRun` passes `admission: "queue"` directly to
  *   `childStub.startRun` (backed by `#1745`'s durable per-tenant FIFO admission queue in `TenantDO`) and
- *   waits via `{ wait: true, admission: "queue" }, { waitForQueued: true }`. No pre-acquired tenant slots
+ *   waits via `{ wait: true }`. No pre-acquired tenant slots
  *   are held in the caller, eliminating pre-acquire slot leaks and removing an extra `TenantDO` subrequest
  *   per child.
  * - Spend limits (AGENTS.md): budget is never reserved up front; real spend is checked as it arrives, new launches
@@ -854,7 +854,7 @@ async function waitForChildRun(
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     return await withTimeout(
-      () => childStub.startRun({ ...body, wait: true, admission: "queue" }, { waitForQueued: true }),
+      () => childStub.startRun({ ...body, wait: true }),
       remainingMs,
       "swarm child run",
       { signal },

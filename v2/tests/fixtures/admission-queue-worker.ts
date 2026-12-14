@@ -2,6 +2,8 @@ import { KV_MAX_AGE_MS, KV_MAX_DEPTH } from "../../worker/src/tenant/admission-q
 import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
 export { CodemodeSandbox } from "../../codemode-sandbox/src/index.ts";
 import { nextEnqueuingRecoveryAt } from "../../worker/src/agent/runs.ts";
+import { mintTenantApiKey } from "../../worker/src/crypto.ts";
+import { getTenantStub } from "../../worker/src/tenant-do.ts";
 import { apiError } from "../../worker/src/lib/reliable.ts";
 import { toApiErrorResponse, type AgentConfig, type Env } from "../../worker/src/types.ts";
 
@@ -35,6 +37,9 @@ export class TenantDO extends RuntimeTenantDO {
       agentId?: string;
       ttlMs?: number;
       limit?: number;
+      rateLimitRpm?: number;
+      rateTokens?: number;
+      rateUpdatedAt?: number;
       maxDepth?: number | null;
       maxAgeMs?: number | null;
       costUsd?: number;
@@ -47,6 +52,15 @@ export class TenantDO extends RuntimeTenantDO {
     switch (action) {
       case "limit":
         return this.updateTenantLimits({ concurrencyLimit: body.limit });
+      case "rateLimit":
+        return this.updateTenantLimits({ rateLimitRpm: body.rateLimitRpm });
+      case "setRateTokens":
+        this.ctx.storage.sql.exec(
+          `INSERT INTO rate_buckets (bucket_key, tokens, updated_at) VALUES ('runs', ?1, ?2)
+           ON CONFLICT(bucket_key) DO UPDATE SET tokens = excluded.tokens, updated_at = excluded.updated_at`,
+          body.rateTokens ?? 0, body.rateUpdatedAt ?? Date.now(),
+        );
+        return { ok: true };
       case "queueLimits":
         this.ctx.storage.transactionSync(() => {
           for (const [key, value] of [[KV_MAX_DEPTH, body.maxDepth], [KV_MAX_AGE_MS, body.maxAgeMs]] as const) {
@@ -91,7 +105,9 @@ export class TenantDO extends RuntimeTenantDO {
           .exec<{ run_id: string; agent_id: string }>(`SELECT run_id, agent_id FROM active_leases`)
           .toArray();
         const queueRows = this.ctx.storage.sql
-          .exec<{ run_id: string; agent_id: string; state: string }>(`SELECT run_id, agent_id, state FROM admission_queue`)
+          .exec<{ run_id: string; agent_id: string; state: string; kind: string; reason: string }>(
+            `SELECT run_id, agent_id, state, kind, reason FROM admission_queue`,
+          )
           .toArray();
         return { activeLeases, queueRows };
       }
@@ -194,10 +210,30 @@ export class AgentDO extends RuntimeAgentDO {
   }
 }
 
+const fixtureAborts = new Map<string, AbortController>();
+
 export default {
   ...app,
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const pathname = new URL(request.url).pathname;
+    if (pathname.startsWith("/_queue_fixture_abort/") && request.method === "POST") {
+      const id = decodeURIComponent(pathname.slice("/_queue_fixture_abort/".length));
+      const ctl = fixtureAborts.get(id);
+      if (ctl) {
+        fixtureAborts.delete(id);
+        ctl.abort(new DOMException("Client aborted", "AbortError"));
+      }
+      return Response.json({ aborted: Boolean(ctl) });
+    }
+    if (pathname === "/_queue_text_tenant" && request.method === "POST") {
+      const tenantId = env.BUILDER_CUTOVER_CREDIT_TENANT_ID!;
+      const minted = await mintTenantApiKey(tenantId);
+      await getTenantStub(env, tenantId).initTenant({
+        tenantId, name: "queue text", initialCreditsUsd: 0, concurrencyLimit: 1,
+        keyId: minted.id, keyPrefix: minted.prefix, keyHash: minted.keyHash,
+      });
+      return Response.json({ tenantId, apiKey: minted.token });
+    }
     const tenantMatch = /^\/_queue_fixture\/([^/]+)\/([^/]+)$/.exec(pathname);
     if (tenantMatch) {
       const tenant = env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantMatch[1]!)) as unknown as TenantDO;
@@ -216,6 +252,19 @@ export default {
         return Response.json(await agent.agentFixture(agentMatch[2]!, body));
       } catch (error) {
         return toApiErrorResponse(error);
+      }
+    }
+    const abortId = request.headers.get("x-fixture-abort-id");
+    if (abortId) {
+      const ctl = new AbortController();
+      fixtureAborts.set(abortId, ctl);
+      const wrapped = new Request(request, {
+        signal: AbortSignal.any([request.signal, ctl.signal]),
+      });
+      try {
+        return await app.fetch(wrapped, env, ctx);
+      } finally {
+        if (fixtureAborts.get(abortId) === ctl) fixtureAborts.delete(abortId);
       }
     }
     return app.fetch(request, env, ctx);
