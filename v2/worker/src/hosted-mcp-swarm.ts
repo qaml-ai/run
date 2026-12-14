@@ -8,7 +8,7 @@
  * settled, swarm/batch-engine.ts `getSwarmCompletions`), so polls resume exactly where the last one stopped.
  */
 import type { RawRegister } from "./lib/hosted-tool.ts";
-import { z } from "zod";
+import * as z from "zod";
 import type { AgentDO } from "./agent-do.ts";
 import { getAgentStub } from "./agent/shared.ts";
 import {

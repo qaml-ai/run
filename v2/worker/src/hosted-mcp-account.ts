@@ -7,7 +7,7 @@
  */
 import { jsonBytes, largestField, replyParts } from "./lib/mcp-reply.ts";
 import type { RegisterFn, ToolAnn } from "./lib/hosted-tool.ts";
-import { z } from "zod";
+import * as z from "zod";
 import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
 import { readAutoTopUp } from "./billing-stripe.ts";
 import {

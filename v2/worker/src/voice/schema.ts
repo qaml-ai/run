@@ -1,4 +1,4 @@
-import { z } from "zod";
+import * as z from "zod";
 import { lazy } from "../lib/lazy.ts";
 
 export const VOICE_LIMITS = {

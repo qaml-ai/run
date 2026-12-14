@@ -5,7 +5,7 @@ import { tenantKeyAuth } from "./lib/scopes.ts";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { ErrorCode, LATEST_PROTOCOL_VERSION, McpError, SUPPORTED_PROTOCOL_VERSIONS, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { z } from "zod";
+import * as z from "zod";
 import { pickDefined } from "./lib/pick-defined.ts";
 import { getAgentStub } from "./agent/shared.ts";
 import { readAgentView } from "./agent/view.ts";

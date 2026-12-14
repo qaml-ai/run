@@ -97,6 +97,19 @@ test("the production API exports just its local classes and restores transferred
   for (const gateway of ["CamelfsEgressGateway", "CamelfsBlobGateway"]) assert.ok(full.includes(gateway));
 });
 
+test("the production API includes only Zod's default English error messages", async () => {
+  // Use import * as z from "zod". The named { z } re-export pulls in the whole locales namespace.
+  const api = await build("api", "worker/src/entry-api.ts");
+  const locales = new Set<string>();
+  for (const output of Object.values(api)) {
+    for (const [path, input] of Object.entries(output.inputs)) {
+      const locale = /\/zod\/v4\/locales\/([^/]+)\.js$/.exec(path);
+      if (locale && input.bytesInOutput > 0) locales.add(locale[1]!);
+    }
+  }
+  assert.deepEqual([...locales], ["en"]);
+});
+
 test("the camelfs script's cold isolate loads only camelfs code, within the budget", async () => {
   const { inputs, kib } = staticClosure(await build("camelfs", "worker/src/entry-camelfs.ts"));
   for (const heavy of ["@earendil-works/pi-ai", "@earendil-works/pi-durable", "@google/genai", "zod/", "worker/src/tenant-do.ts", "worker/src/agent-do.ts", "worker/src/pi/models.ts"]) {

@@ -7,7 +7,7 @@
  * code-grader `env` redaction/restoration all run in the core. Every MCP reply is bounded to 40 KB of pretty-printed
  * JSON (`MAX_RUN_REPLY_BYTES`), with identifiers, cursors, summary, and comparison before paged items.
  */
-import { z } from "zod";
+import * as z from "zod";
 import { pickDefined } from "./lib/pick-defined.ts";
 import {
   cancelEvalRunForTenant,

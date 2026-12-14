@@ -1,4 +1,4 @@
-import { z } from "zod";
+import * as z from "zod";
 import { admissionCursor, admissionKinds, admissionOrigins, admissionParams } from "./admission-events.ts";
 import type { EvalToolDeps } from "./hosted-mcp-evals.ts";
 import { lazy } from "./lib/lazy.ts";

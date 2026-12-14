@@ -5,7 +5,7 @@
  * `agent/import-history-input.ts`, and `AgentDO`, returning cursor-bounded JSON <= 40-48 KB.
  */
 import type { RegisterFn, Signal, ToolAnn } from "./lib/hosted-tool.ts";
-import { z } from "zod";
+import * as z from "zod";
 import { pickDefined } from "./lib/pick-defined.ts";
 import { readAgentDeletionForTenant } from "./agent-deletion.ts";
 import { normalizeImportHistoryInput } from "./agent/import-history-input.ts";

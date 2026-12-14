@@ -7,7 +7,7 @@
  * names a stored credential (`credential`, `PUT /v2/credentials/:key`), which the person stores themselves.
  */
 import type { CodingRegister, Signal as McpExtraLike, ToolAnn } from "./lib/hosted-tool.ts";
-import { z } from "zod";
+import * as z from "zod";
 import type { AgentDO } from "./agent-do.ts";
 import { getAgentStub } from "./agent/shared.ts";
 import { type RunCredentials } from "./agent-run-start.ts";

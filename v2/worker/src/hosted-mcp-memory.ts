@@ -10,7 +10,7 @@
 import { headOf, jsonBytes, replyParts } from "./lib/mcp-reply.ts";
 import { withStoreErrors } from "./store-routes.ts";
 import type { RegisterFn, Signal, ToolAnn } from "./lib/hosted-tool.ts";
-import { z } from "zod";
+import * as z from "zod";
 import { getAgentStub } from "./agent/shared.ts";
 import { assertTenantScope } from "./auth.ts";
 import {
