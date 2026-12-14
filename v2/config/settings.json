@@ -2656,7 +2656,7 @@
       "note": "fixture only"
     },
     {
-      "name": "PREVIEW_FIXTURES",
+      "name": "PREVIEW_FIXTURE_PUBLIC_KEY",
       "kind": "var",
       "workers": [
         "api"
@@ -2665,7 +2665,7 @@
       "feature": "claimable previews",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
-      "note": "Opaque acceptance fixture map"
+      "note": "Ephemeral public JWK for signed synthetic acceptances"
     },
     {
       "name": "PREVIEW_PARTNER_SECRET",

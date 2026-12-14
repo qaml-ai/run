@@ -7,4 +7,4 @@ The fixture checks provider usage against the reservation and exercises campaign
 See `docs/design/claimable-previews.md`, `docs/operations/claimable-preview-launch.md` and `v2/docs/SIGNUP_ABUSE.md`.
 
 Config changes: `PREVIEW_ENABLED`, `PREVIEW_DO`, `PREVIEW_CAMPAIGN`, `PREVIEW_PARTNER_SECRET`,
-`PREVIEW_FIXTURES` and `PREVIEW_LIMITS` are test-only. No deployment needs any of them.
+`PREVIEW_FIXTURE_PUBLIC_KEY` and `PREVIEW_LIMITS` are test-only. No deployment needs any of them.

@@ -31,7 +31,7 @@ export type RpcStub<T extends DurableObject<Env>> = DurableObjectStub<undefined>
 export interface Env {
   PREVIEW_DO?: DurableObjectNamespace<import("./preview-do.ts").PreviewDO>;
   PREVIEW_LIMITS?: string;
-  PREVIEW_FIXTURES?: string;
+  PREVIEW_FIXTURE_PUBLIC_KEY?: string;
   PREVIEW_PARTNER_SECRET?: string;
   PREVIEW_CAMPAIGN?: string;
   PREVIEW_ENABLED?: string;

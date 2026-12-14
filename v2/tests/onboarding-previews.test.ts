@@ -1,3 +1,4 @@
+import { fixturePublicKey, signAcceptance } from "./helpers/preview-acceptance.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -14,6 +15,8 @@ const caps = {
   ticketTtlSeconds: 3600,
   ttlSeconds: 120,
   previewMicros: 5000,
+  maxSignups: 10,
+  campaignMicros: 20000,
   dailyMicros: 10000,
   concurrent: 1,
   inputMicrosPerToken: 1,
@@ -26,14 +29,17 @@ const vars = {
   TEAMS_ENABLED: "true",
   PREVIEW_LIMITS: JSON.stringify(caps),
   PREVIEW_PARTNER_SECRET: secret,
-  PREVIEW_FIXTURES: JSON.stringify({
-    one: { campaign: "pilot", acceptedRun: "first", variant: "A" },
-    duplicate: { campaign: "pilot", acceptedRun: "first", variant: "B" },
-    two: { campaign: "pilot", acceptedRun: "second", variant: "B" },
-    wrong: { campaign: "other", acceptedRun: "third", variant: "B" },
-  }),
+  PREVIEW_FIXTURE_PUBLIC_KEY: fixturePublicKey,
 };
-function issue(stack: Stack, proof: string, key = secret) {
+const receipts: Record<string, { campaign: string; acceptedRun: string; variant: string }> = {
+  one: { campaign: "pilot", acceptedRun: "first", variant: "A" },
+  duplicate: { campaign: "pilot", acceptedRun: "first", variant: "B" },
+  two: { campaign: "pilot", acceptedRun: "second", variant: "B" },
+  third: { campaign: "pilot", acceptedRun: "third", variant: "C" },
+  wrong: { campaign: "other", acceptedRun: "third", variant: "B" },
+};
+async function issue(stack: Stack, alias: string, key = secret) {
+  const proof = Object.hasOwn(receipts, alias) ? await signAcceptance(receipts[alias]) : alias;
   return stack.ingress("/v2/previews/issue", {
     method: "POST",
     headers: { Authorization: "Bearer " + key },
@@ -60,7 +66,8 @@ test("preview: accepted receipt to SDK events, console OAuth and one new workspa
   const stack = await startOnboardingStack(t, { vars });
   assert.equal((await issue(stack, "one", "bad")).status, 401);
   for (const proof of ["wrong", "unknown"]) assert.equal((await issue(stack, proof)).status, 403);
-  const pair = await Promise.all([issue(stack, "one"), issue(stack, "one")]);
+  const signed = await signAcceptance(receipts.one);
+  const pair = await Promise.all([issue(stack, signed), issue(stack, signed)]);
   assert.deepEqual(pair.map((r) => r.status).sort(), [201, 409]);
   const p = await pair.find((r) => r.status === 201)!.json<Issued>();
   assert.equal((await issue(stack, "duplicate")).status, 409);
@@ -271,6 +278,7 @@ test("preview: elevated activation and claim require separate exact actions and 
   const required = await claim();
   assert.equal(required.status, 403);
   assert.equal((await required.json<{ action: string }>()).action, "preview_claim");
+  assert.equal((await claim("fixture-preview-claim-host")).status, 403);
   assert.equal((await claim("fixture-preview-activate-other")).status, 403);
   assert.deepEqual(await audit(stack), before);
   assert.equal((await claim("fixture-preview-claim")).status, 201);
@@ -371,7 +379,22 @@ test("preview: neither a valid widget nor attribution can authorize a partner re
         turnstileToken: "fixture-preview-activate",
       }),
     });
-  assert.equal((await request("invalid", "one")).status, 401);
+  const signed = await signAcceptance(receipts.one);
+  assert.equal((await request("invalid", signed)).status, 401);
+  assert.equal((await request(secret, "one")).status, 403);
+  const [header, , signature] = signed.split(".");
+  const forged = (await signAcceptance(receipts.two)).split(".")[1];
+  assert.equal((await request(secret, [header, forged, signature].join("."))).status, 403);
+  for (const invalid of [
+    { accepted: false },
+    { partner: "other" },
+    { iss: "other" },
+    { aud: "other" },
+    { exp: 1 },
+    { iat: 1 },
+  ]) {
+    assert.equal((await request(secret, await signAcceptance(receipts.one, invalid))).status, 403);
+  }
   assert.equal((await request(secret)).status, 403);
   assert.equal((await request(secret, "first")).status, 403);
   assert.equal((await request(secret, "one", "unapproved")).status, 400);
@@ -412,6 +435,25 @@ test("preview: concurrent browser and SDK approvals cannot exceed the daily rese
   assert.equal(ledger.reserved, usage.spent);
   assert.equal((await send(stack, results[0].ok ? b.p : a.p, message("hello"))).status, 429);
   assert.deepEqual((await audit(stack)).ledger, ledger);
+});
+
+test("preview: expiry and UTC rollover cannot replenish the cohort or campaign budget", async (t) => {
+  const cap = { ...caps, maxSignups: 2, campaignMicros: 800 };
+  const stack = await startOnboardingStack(t, { vars: { ...vars, PREVIEW_LIMITS: JSON.stringify(cap) } });
+  const first = await activated(stack, "one");
+  assert.equal((await send(stack, first.p)).status, 200);
+  const before = await audit(stack);
+  assert.ok(before.ledger.reserved * 2 > cap.campaignMicros);
+  const advanced = await stack.admin("/_onboarding/preview", { method: "POST", body: { advanceSeconds: 86400 } });
+  assert.equal(advanced.status, 200);
+  assert.equal((await audit(stack)).clean, true);
+  const pair = await Promise.all(["two", "third"].map((alias) => issue(stack, alias)));
+  assert.deepEqual(pair.map((r) => r.status).sort(), [201, 429]);
+  const p = await pair.find((r) => r.ok)!.json<Issued>();
+  const open = await teamBrowser(stack).call("/v2/previews/browser", { ticket: p.launchUrl.split("#")[1] });
+  assert.equal(open.status, 200);
+  assert.equal((await send(stack, p)).status, 429);
+  assert.deepEqual((await audit(stack)).ledger, before.ledger);
 });
 
 test("preview: uncertain, cancelled and invalid provider results stay charged and cannot enter history", async (t) => {
@@ -470,15 +512,7 @@ test("preview: a timed-out provider holds its slot until cancellation is acknowl
 });
 
 test("preview: stopping the campaign revokes outstanding grants without resetting spend or stopping console access", async (t) => {
-  const stack = await startOnboardingStack(t, {
-    vars: {
-      ...vars,
-      PREVIEW_FIXTURES: JSON.stringify({
-        ...JSON.parse(vars.PREVIEW_FIXTURES),
-        third: { campaign: "pilot", acceptedRun: "third", variant: "C" },
-      }),
-    },
-  });
+  const stack = await startOnboardingStack(t, { vars });
   const stop = async (stopped: boolean) => {
     assert.equal((await stack.admin("/_onboarding/preview", { method: "POST", body: { stopped } })).status, 200);
   };

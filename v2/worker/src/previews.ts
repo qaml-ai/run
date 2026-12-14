@@ -1,3 +1,4 @@
+import { importJWK, jwtVerify } from "jose";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "./auth.ts";
 import { computeRawHmacHex, constantTimeEqual, randomId, sha256Hex } from "./crypto.ts";
 import { readStreamBounded } from "./lib/reliable.ts";
@@ -11,11 +12,26 @@ import type { upsertKeyedAgent } from "./index.ts";
 type Verifier = (proof: string) => Promise<Acceptance | undefined>;
 const identifier = (v: unknown): v is string => typeof v === "string" && /^[a-zA-Z0-9_-]{1,96}$/.test(v);
 
-// An opaque receipt indexes server-controlled fixtures. No interpretation of ad clicks or UTM parameters.
+// Internal synthetic protocol only. A live partner verifier needs a separately confirmed contract.
 function fixtures(raw: string): Verifier {
   return async (proof) => {
-    const entries = JSON.parse(raw);
-    if (Object.hasOwn(entries, proof)) return entries[proof];
+    try {
+      const key = JSON.parse(raw);
+      if (key.kty !== "EC" || key.crv !== "P-256" || "d" in key) return;
+      const { payload } = await jwtVerify(proof, await importJWK(key, "ES256"), {
+        algorithms: ["ES256"],
+        typ: "preview-fixture+jwt",
+        issuer: "urn:camelrun:fixture",
+        audience: "urn:camelrun:preview",
+        requiredClaims: ["iat", "exp"],
+        maxTokenAge: 120,
+      });
+      const { partner, accepted, campaign, acceptedRun, variant } = payload;
+      if (partner !== "freebuff" || accepted !== true) return;
+      if (identifier(campaign) && identifier(acceptedRun) && identifier(variant)) return { campaign, acceptedRun, variant };
+    } catch {
+      // Missing, invalid, or stale fixture evidence cannot open a grant.
+    }
   };
 }
 
@@ -100,7 +116,7 @@ export async function previewRequest(
     !identifier(env.PREVIEW_CAMPAIGN) ||
     !secret ||
     secret.trim().length < 32 ||
-    (!env.PREVIEW_FIXTURES && !verify) ||
+    (!env.PREVIEW_FIXTURE_PUBLIC_KEY && !verify) ||
     !limits(env.PREVIEW_LIMITS)
   )
     return result(404);
@@ -112,7 +128,10 @@ export async function previewRequest(
     if (!(await allowed(env, "issue:freebuff:" + env.PREVIEW_CAMPAIGN, 20))) return result(429);
     const { proof, model } = await read(request);
     if (model !== undefined && model !== template.model) return result(400);
-    const source = identifier(proof) && (await (verify ?? fixtures(env.PREVIEW_FIXTURES!))(proof));
+    const source =
+      typeof proof === "string" &&
+      proof.length <= 2048 &&
+      (await (verify ?? fixtures(env.PREVIEW_FIXTURE_PUBLIC_KEY!))(proof));
     if (
       !source ||
       source.campaign !== env.PREVIEW_CAMPAIGN ||
@@ -121,6 +140,7 @@ export async function previewRequest(
     )
       return result(403);
     const issued = await ledger.issue(source);
+    if (issued === "full") return result(429);
     if (issued === "stopped") return result(503);
     return issued ? result(201, issued) : result(409);
   }

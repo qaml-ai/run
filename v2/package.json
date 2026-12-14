@@ -16,6 +16,7 @@
     "build:svg-renderer": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs wrangler deploy --dry-run -c svg-renderer/wrangler.jsonc --outdir dist/svg-renderer",
     "build:codemode-sandbox": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs wrangler deploy --dry-run -c codemode-sandbox/wrangler.jsonc --outdir dist/codemode-sandbox",
     "test:go": "cd camelfsd && go test -timeout 4m ./...",
+    "test:preview-staging": "NODE_ENV=test WRANGLER_SEND_METRICS=false XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs node --experimental-strip-types --disable-warning=ExperimentalWarning --test --test-concurrency=2 tests/config-docs.test.ts tests/preview-rate-limits.test.ts tests/onboarding-console-api.test.ts tests/onboarding-previews.test.ts tests/signup-guard.test.ts scripts/preview-smoke.mjs",
     "test:onboarding": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs node --experimental-strip-types --disable-warning=ExperimentalWarning --test --test-concurrency=2 'tests/onboarding-*.test.ts'",
     "test:ts": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs node --experimental-strip-types --disable-warning=ExperimentalWarning --test 'tests/*.test.ts'",
     "test": "npm run typecheck && npm run test:go && npm run test:ts",
@@ -45,6 +46,7 @@
     "@types/node": "^22",
     "miniflare": "*",
     "openai": "7.66.0",
+    "playwright-core": "1.64.1",
     "typescript": "^5.9.3",
     "wrangler": "4.157.0"
   }

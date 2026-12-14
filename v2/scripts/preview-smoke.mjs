@@ -1,6 +1,7 @@
 // Optional local click-through. All requests go to the onboarding fixture, including the sign-in redirect.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { fixturePublicKey, signAcceptance } from "../tests/helpers/preview-acceptance.ts";
 import { chromium } from "playwright-core";
 import { ORIGIN, browse, cookieJar, startOnboardingStack } from "../tests/helpers/onboarding.ts";
 
@@ -13,7 +14,7 @@ for (const elevated of [false, true]) test(`Keep this agent through synthetic Go
       PREVIEW_CAMPAIGN: "demo",
       TEAMS_ENABLED: "true",
       PREVIEW_PARTNER_SECRET: secret,
-      PREVIEW_FIXTURES: JSON.stringify({ demo: { campaign: "demo", acceptedRun: "sample", variant: "A" } }),
+      PREVIEW_FIXTURE_PUBLIC_KEY: fixturePublicKey,
       PREVIEW_LIMITS: JSON.stringify({
         perIp: 1,
         runs: 3,
@@ -21,6 +22,8 @@ for (const elevated of [false, true]) test(`Keep this agent through synthetic Go
         outputTokens: 512,
         runtimeMs: 2000,
         previewMicros: 15000,
+        maxSignups: 1,
+        campaignMicros: 15000,
         dailyMicros: 15000,
         concurrent: 1,
         inputMicrosPerToken: 1,
@@ -33,7 +36,7 @@ for (const elevated of [false, true]) test(`Keep this agent through synthetic Go
   const issued = await stack.ingress("/v2/previews/issue", {
     method: "POST",
     headers: { Authorization: "Bearer " + secret },
-    body: JSON.stringify({ proof: "demo" }),
+    body: JSON.stringify({ proof: await signAcceptance({ campaign: "demo", acceptedRun: "sample", variant: "A" }) }),
   });
   assert.equal(issued.status, 201);
   if (elevated) {

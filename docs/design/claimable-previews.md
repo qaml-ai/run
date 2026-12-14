@@ -12,8 +12,8 @@ From `v2/` with the usual dependencies installed, run the following.
 
 ```sh
 node --experimental-strip-types --test tests/onboarding-previews.test.ts
-# Optional, with playwright-core available and a local Chromium executable
-CHROMIUM_PATH=/usr/bin/chromium node --experimental-strip-types --test scripts/preview-smoke.mjs
+# Full readiness check including both browser journeys
+CHROMIUM_PATH=/usr/bin/chromium npm run test:preview-staging
 ```
 
 The second test drives the page in Chromium twice, once with no widget and once with a mocked expired
@@ -27,7 +27,9 @@ console SPA assets. It does not test a live Google prompt, a rendered agent dash
 1. Console signup normally creates a tenant, enforces signup protections and handles starter credit.
    The preview never invokes these paths. A server with the dedicated synthetic partner secret posts a proof
    to `/v2/previews/issue`. The injected verifier interface returns a trusted accepted run, campaign and variant.
-   The fixture looks up an opaque receipt in a server-owned map. Neither a click ID, UTM, a run ID nor a
+   The test issuer signs a two-minute ES256 acceptance with an ephemeral key. The Worker checks the
+   configured public key, issuer, audience, type, age, expiry, partner and acceptance before issuance.
+   Re-signing a run cannot refresh its ticket. This synthetic format makes no assumption about Freebuff. Neither a click ID, UTM, a run ID nor a
    conversion can open an allowance. The only partner is Freebuff and exactly one campaign is configured.
 2. One SQLite Durable Object per campaign reserves a pending record keyed by a digest of partner, campaign
    and accepted run. Replay, including a changed variant, gets 409 and cannot recover a secret or reset usage.
@@ -81,7 +83,8 @@ and two concurrent turns campaign-wide. Use only `azure/gpt-6-luna`, the onboard
 The checked-in `v2/worker/src/pi-ai-catalog.generated.ts` lists $0.10/$0.50 per million input/output tokens
 for short context. At those assumed rates, three maximum turns cost about $0.002 in model tokens.
 For conservative testing, one microdollar per input and output token reserves $0.004608 per full turn.
-Example ceilings for discussion are $0.015 per signup and $5 per UTC day across the campaign. These are
+For the proposed ten-signup cohort, reserve at most $0.015 per signup and $0.15 across the entire
+campaign. The same $0.15 daily ceiling applies independently. Neither expiry nor midnight frees a cohort slot. These are
 model-only examples. Reprice before any pilot, including hidden reasoning, retries, metering and infrastructure.
 The fixture counts UTF-8 bytes as synthetic tokens. A real provider must enforce verified token accounting,
 output bounds, cancellation and a hard cost ceiling before enabling traffic. Test fixtures use smaller limits

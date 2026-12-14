@@ -13,6 +13,8 @@ type Limits = {
   ticketTtlSeconds: number;
   ttlSeconds: number;
   previewMicros: number;
+  maxSignups: number;
+  campaignMicros: number;
   dailyMicros: number;
   concurrent: number;
   inputMicrosPerToken: number;
@@ -29,6 +31,8 @@ export function limits(raw?: string): Limits | undefined {
     ticketTtlSeconds: 86400,
     ttlSeconds: 86400,
     previewMicros: 100_000_000,
+    maxSignups: 100,
+    campaignMicros: 1_000_000_000,
     dailyMicros: 1_000_000_000,
     concurrent: 100,
     inputMicrosPerToken: 1000,
@@ -162,6 +166,9 @@ export class PreviewDO extends DurableObject<Env> {
     ]);
     return this.ctx.blockConcurrencyWhile(async () => {
       if (this.sql.exec("SELECT id FROM stop").toArray().length) return "stopped" as const;
+      // Replay tombstones also keep expired or claimed signups in the lifetime cohort.
+      if (this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM previews").one().n >= cap.maxSignups)
+        return "full" as const;
       const expires = this.now() + cap.ticketTtlSeconds * 1000;
       const hardExpires = expires + cap.ttlSeconds * 1000;
       // Arm before creating any secret-bearing row, including when the previous alarm is overdue.
@@ -265,7 +272,8 @@ export class PreviewDO extends DurableObject<Env> {
         return false;
       const total =
         this.sql.exec<{ reserved: number }>("SELECT reserved FROM daily WHERE day=?", day).toArray()[0]?.reserved ?? 0;
-      if (total + cost > cap.dailyMicros) return false;
+      const lifetime = this.sql.exec<{ n: number }>("SELECT coalesce(sum(reserved),0) AS n FROM daily").one().n;
+      if (total + cost > cap.dailyMicros || lifetime + cost > cap.campaignMicros) return false;
       this.sql.exec("INSERT INTO attempts VALUES (?,?,?,?,409)", id, request, digest, user.id);
       this.sql.exec(
         `INSERT INTO daily(day,reserved,admitted) VALUES (?,?,1)
