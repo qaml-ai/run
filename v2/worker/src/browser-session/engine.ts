@@ -12,7 +12,7 @@ import { ApiError, type AgentConfig, type Env, type RpcStub } from "../types.ts"
 import { credentialFromRecord, CREDENTIAL_PROVIDER_PREFIX } from "./origin-credentials.ts";
 import { browserUseDriver } from "./providers/browser-use.ts";
 import { cdpDriver, chromiumBindingDriver, kitesurfDriver, type BrowserSessionEnv } from "./drivers.ts";
-import { BrowserSessionManager, type BrowserSessionSettings, type SessionBill } from "./manager.ts";
+import { type SessionManagerHost, BrowserSessionManager, type BrowserSessionSettings, type SessionBill } from "./manager.ts";
 import type { SessionUsageIdentity } from "./store.ts";
 
 export type { BrowserSessionManager };
@@ -21,6 +21,7 @@ export type { BrowserSessionManager };
 export const BROWSER_REAP_JOB = "camelrun_browser_reap";
 
 export interface BrowserSessionEngineDeps {
+  onLimitRefusal?: SessionManagerHost["onLimitRefusal"];
   env: Env;
   sql: SqlStorage;
   alarmJobs: AlarmJobs;
@@ -49,9 +50,11 @@ export function createBrowserSessionManager(d: BrowserSessionEngineDeps): Browse
     env,
     allowLoopback,
     settings: (): BrowserSessionSettings => d.getConfig().browser ?? { provider: "cloudflare" },
-    async driver(provider, engine, state, options) {
+    onLimitRefusal: d.onLimitRefusal,
+    async driver(provider, engine, state, options, runId) {
       if (provider === "browser-use") {
-        return browserUseDriver(env, options ?? {}, d.keyScope(), (scope) => tenant().getProviderSecret(provider, scope), state);
+        return browserUseDriver(env, options ?? {}, d.keyScope(), (scope) => tenant().getProviderSecret(provider, scope), state, {},
+          () => d.onLimitRefusal?.(runId ?? null, "browser_use_limit"));
       }
       if (provider === "cdp") return cdpDriver(await d.cdpEndpoint());
       if (engine === "chromium") return chromiumBindingDriver(env);

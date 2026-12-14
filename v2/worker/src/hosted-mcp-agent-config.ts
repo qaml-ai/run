@@ -395,6 +395,7 @@ export async function upsertMcpAgent(
   const candidateSealedToken = await sealSecret(minted.token, vaultKeys(env));
 
   const prepareParams = {
+    origin: "mcp" as const,
     credKind: "tenant" as const,
     tokenHash: runCreds.kind === "tenant" ? runCreds.tokenHash : undefined,
     key: trimmedKey,

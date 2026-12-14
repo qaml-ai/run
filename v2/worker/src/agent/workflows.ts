@@ -2980,6 +2980,7 @@ function launchWorkflowAttempt(
                   ...(idempotencyKey ? { idempotencyKey } : {}),
                   outputSchema,
                 },
+                { origin: "workflow" },
               );
               if (isParentWaitSettled(startedRec.status)) {
                 return startedRec;
@@ -3013,6 +3014,7 @@ function launchWorkflowAttempt(
                 ...(idempotencyKey ? { idempotencyKey } : {}),
                 outputSchema,
               },
+              { origin: "workflow" },
             );
           });
         },

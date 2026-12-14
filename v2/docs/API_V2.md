@@ -1711,3 +1711,29 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
 - `GET /v2/me/v1-migration`: the one-time notice of what moved from a previous (v1) camelRun account, or
   `{ "notice": null }`. `POST /v2/me/v1-migration/dismiss` hides it.
 - Operators: `GET` (dry run) and `POST` (claim) `/v2/admin/ops/v1-migration/:v1tenant`. See `docs/V1_MIGRATION.md`.
+
+## Admission events
+
+Both reads require `agent:read` and use the authenticated tenant. Unknown or invalid parameters return
+`400 invalid_request`. Recording is best effort. A missing event does not prove a request succeeded.
+
+- `GET /v2/admission-events` returns `{ events, nextCursor }` in descending `(at,id)` order. Pass the opaque
+  `nextCursor` as `cursor` with the same filters. A null cursor ends the list. Filter by `errorCode` or the common filters below.
+- `GET /v2/admission-events/summary` returns `{ window: { since, until }, groupBy, truncated, totals, groups }`.
+  Choose `groupBy=kind` (default), `agent` (ID, empty for tenant-wide events) or `day` (UTC). The default window
+  ends now and begins `days` days earlier (1–90, default 30). Explicit bounds override those defaults.
+  Groups have a `key` and the same metrics as totals. Groups sort by descending event count. Totals cover
+  the full filtered window even when `truncated` is true.
+- Both accept `kind` (one or comma-separated), `agent` (ID or key), `origin`, inclusive `since` and `until`
+  (ISO 8601 or Unix milliseconds), and `limit` (1–200, default 50).
+- Each event has `id`, `tenantId`, `at` (Unix milliseconds), `kind` and `origin`. Optional fields are
+  `agentId`, `runId`, `errorCode`, `limitValue`, `observedValue`, `waitMs`, `detail`, `entryKind` (agent or stateless),
+  `queuePosition` and `retryAfterMs`. Queue details distinguish `concurrency` and `rate_limit`. Origins are
+  `api`, `mcp`, `compat`, `channel`, `schedule`, `swarm`, `workflow`, `internal` and `agent`.
+- `events` counts all rows. `refused` counts `concurrency_refused`, `rate_limited`, `queue_full`, `browser_limit`,
+  `agent_busy` and `quota_refused`. `queued` counts queue entries and `expired` counts `queue_expired`.
+  `avgWaitMs`, `p90WaitMs` (nearest rank) and `maxWaitMs` use measured waits, including `dequeued` and
+  `queue_expired`. They are null without samples. One run may have several events.
+
+Reads cover at most 30 days and the latest 50,000 events. The tenant rate, concurrency and queue producers
+are pending integration. Channel rate refusals and orphan queue expirations can already appear.

@@ -80,6 +80,9 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "GET /v2/models": "list_models",
 
   // ---- Usage & Billing (9) ----
+  "GET /v2/admission-events": "query_admission_events",
+  "GET /v2/admission-events/summary": "summarize_admission_events",
+  "GET /v2/admin/ops/admission-events": { allow: "N/A: Operator /ops admin route (X-Admin-Key + CF Access).", category: "na" },
   "GET /v2/usage": "account_read/get_usage",
   "GET /v2/billing": "get_billing",
   "PATCH /v2/billing": "admin_billing_write/update_billing",
@@ -639,6 +642,7 @@ export const CONSOLE_ACTION_PARITY: Record<string, ConsoleParityEntry> = {
   "PUT /v2/key-scopes/:scope/providers/:provider": "PUT /v2/key-scopes/:scope/providers/:provider",
   "DELETE /v2/key-scopes/:scope/providers/:provider": "DELETE /v2/key-scopes/:scope/providers/:provider",
   "GET /v2/models": "GET /v2/models",
+  "GET /v2/admission-events/summary": "GET /v2/admission-events/summary",
   "GET /v2/usage": "GET /v2/usage",
   "GET /v2/billing": "GET /v2/billing",
   "PATCH /v2/billing": "PATCH /v2/billing",

@@ -147,13 +147,14 @@ export async function executeStatelessRun(
   defaultModel?: string,
   validated = validateStatelessInput(body),
   prefetchedRunLimits?: RunLimitsConfig | null,
+  origin?: import("./admission-events.ts").AdmissionOrigin,
 ) {
   const { language, parsedImages, runLimitsOverride } = validated;
   const effectiveInstructions = composeInstructionsWithLanguage(body.instructions, language) ?? undefined;
 
   const runId = randomId("run", 8);
   const tenant = getTenantStub(env, tenantId);
-  await tenant.admitAbuseRun(runId);
+  await tenant.admitAbuseRun(runId, origin);
   const useDefault = requestsDefaultModel(body.model);
   let profilePromise: Promise<Awaited<ReturnType<typeof tenant.getProfile>> | null> | undefined;
   const readProfile = () =>
@@ -508,6 +509,7 @@ export async function withStatelessRunAdmission<T>(
     maxWaitMs?: number;
     signal?: AbortSignal;
     waitUntil?: (p: Promise<unknown>) => void;
+    origin?: import("./admission-events.ts").AdmissionOrigin;
     onBeforeAcquire?: (tenant: RpcStub<TenantDO>) => Promise<void>;
   },
   fn: (defaultModel?: string, runLimits?: RunLimitsConfig | null) => Promise<T>,
@@ -533,6 +535,7 @@ export async function withStatelessRunAdmission<T>(
       result = await tenant.acquireOrEnqueueStatelessRun({
         runId: leaseId, model: opts.model ?? null, ttlMs: opts.ttlMs,
         allowQueue: opts.allowQueue, maxWaitMs: opts.maxWaitMs,
+        ...(opts.origin ? { origin: opts.origin } : {}),
       });
     } catch (err) {
       if (!isMissingRpcMethod(err, "acquireOrEnqueueStatelessRun")) {
@@ -542,8 +545,8 @@ export async function withStatelessRunAdmission<T>(
         throw err;
       }
       // Deferred rollout: older TenantDOs only support immediate admission.
-      await tenant.checkRateLimit("runs");
-      const slot = await tenant.acquireSlot(leaseId, leaseId, opts.ttlMs);
+      await tenant.checkRateLimit("runs", 1, opts.origin);
+      const slot = await tenant.acquireSlot(leaseId, leaseId, opts.ttlMs, undefined, { origin: opts.origin });
       acquiredOrQueued = true;
       signal?.throwIfAborted();
       return await fn(slot.defaultModel, slot.runLimits);
@@ -615,6 +618,7 @@ export async function runStateless(
   rawBody: unknown,
   signal?: AbortSignal,
   waitUntil?: (p: Promise<unknown>) => void,
+  origin?: import("./admission-events.ts").AdmissionOrigin,
 ) {
   if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
     throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
@@ -632,6 +636,6 @@ export async function runStateless(
     assertModelNotRetired(concreteModelId(body.model, env), env);
   }
   return withStatelessRunAdmission(env, tenantId, {
-    leaseId: randomId("srun", 8), model: body.model, allowQueue: admission !== "reject", signal, waitUntil,
-  }, (defaultModel, runLimits) => executeStatelessRun(env, tenantId, body, signal, false, undefined, defaultModel, validated, runLimits));
+    leaseId: randomId("srun", 8), model: body.model, allowQueue: admission !== "reject", signal, waitUntil, origin,
+  }, (defaultModel, runLimits) => executeStatelessRun(env, tenantId, body, signal, false, undefined, defaultModel, validated, runLimits, origin));
 }

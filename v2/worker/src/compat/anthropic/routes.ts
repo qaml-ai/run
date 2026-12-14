@@ -1482,6 +1482,7 @@ async function prepareEvent(cma: Cma, doc: SessionDoc, kind: PreparedKind): Prom
   for (let i = 0; i < operations.length; i++) {
     const last = i === operations.length - 1;
     run = await cma.tenant.authorizeAndPrepareRun({
+      origin: "compat",
       credKind: "tenant",
       tokenHash: cma.tokenHash,
       idOrKey: doc.camelKey,
@@ -1608,7 +1609,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         }
         const p = await prepFor("run");
         const run = await startPreparedRun(cma.env, cma.exec, cma.auth.tenantId, p.run, p.preacquireRunId, (stub, hints) =>
-          budgetUsd !== undefined ? stub.startSessionRun(body, hints, budgetUsd) : stub.startRun(body, hints));
+          budgetUsd !== undefined ? stub.startSessionRun(body, { ...hints, origin: "compat" }, budgetUsd) : stub.startRun(body, { ...hints, origin: "compat" }));
         timing?.mark("run");
         // Support traces an SDK request to the camelRun agent and run with this line.
         console.log({
@@ -1752,7 +1753,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         let run: RunRecord;
         try {
           run = await startPreparedRun(cma.env, cma.exec, cma.auth.tenantId, p.run, p.preacquireRunId, (stub, hints) =>
-            budgetUsd !== undefined ? stub.startSessionRun(body, hints, budgetUsd) : stub.startRun(body, hints));
+            budgetUsd !== undefined ? stub.startSessionRun(body, { ...hints, origin: "compat" }, budgetUsd) : stub.startRun(body, { ...hints, origin: "compat" }));
         } catch (err) {
           await cma.tenant.compatDelete(NS_OUTCOME, outcomeId).catch(() => false);
           throw err;

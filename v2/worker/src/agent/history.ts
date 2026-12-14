@@ -9,7 +9,7 @@ import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { ApiError, type AgentConfig, type StoredMessage } from "../types.ts";
 import { startAgentDeletion } from "../agent-deletion.ts";
-import { type SourceImportProgress, getAgentStub } from "./shared.ts";
+import { type SourceImportProgress, getAgentStub, recordAgentBusyEvent } from "./shared.ts";
 import { assertNotDeleting } from "./deletion.ts";
 import { trackAuxiliaryWork } from "./maintenance.ts";
 import { configForRpc } from "./storage.ts";
@@ -40,10 +40,12 @@ export async function importHistory(t: Agent, body: ImportHistoryBody): Promise<
       .exec("SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') LIMIT 1")
       .toArray().length > 0;
   if (t.destroying || t.activeRunId || t.queueDrain || t.inputResumeWork || pending) {
+    recordAgentBusyEvent(t, "history_import");
     throw new ApiError(409, "agent_busy", "The agent has work in progress");
   }
 
   if (t.importingHistory) {
+    recordAgentBusyEvent(t, "history_import");
     throw new ApiError(409, "agent_busy", "Another history import is in progress on this agent");
   }
   t.importingHistory = true;

@@ -90,13 +90,17 @@ function createOpsMcpServer(env: OpsMcpEnv, origin: string, { viewer, canMutate,
   }));
   report("product-signals", "Signups, activations, payments and paying accounts, daily totals and activation coverage for an inclusive date range of at most 366 days. amount_minor is USD cents, not micros.", signalInput);
   report("tenants", "Registered tenant IDs, names, account kinds, sign-in providers, email/login metadata and timestamps, including configured operator tenants.", z.strictObject({}));
+  const tenantId = z.string().regex(/^[A-Za-z0-9_.:@-]{1,200}$/);
+  report("admission_events", "Admission counts and p90 wait by account and kind. Defaults to seven days in Analytics Engine. A tenant ID selects live data.", z.strictObject({
+    tenantId: tenantId.optional(), kind: z.string().optional(), days: z.number().int().min(1).max(90).optional(),
+    source: z.enum(["wae", "live"]).optional(),
+  }), "admission-events");
   report("account", "One account's identity, limits (concurrency, rate limit, monthly cap, browser_session_limit: open Chromium sessions across its agents, default 20, and browser_sessions_open), balances, usage by model/day, agents, masked system-prompt previews, channels, counts (API keys, definitions, repos, schedules; volumes is a deprecated alias of repos), integration counts and MCP clients. Money is integer USD micros except monthly_cap_usd, which is USD. Provider names are returned without credentials.", z.strictObject({
     tenant: z.string().regex(/^[A-Za-z0-9_.:@-]{1,200}$/).describe("Account (tenant) ID from tenants or another ops report."),
     days,
   }));
   report("invites", "Signup invites with expiry, remaining uses and revocation state. Secret codes are returned only when minted.", z.strictObject({}));
   report("legacy-github-inventory", "Read-only count of legacy GitHub accounts that have a username alias but no immutable provider ID.", z.strictObject({}));
-  const tenantId = z.string().regex(/^[A-Za-z0-9_.:@-]{1,200}$/);
   const opsId = z.string().regex(/^[A-Za-z0-9_.:@-]{1,200}$/);
   report("account_agents", "One account's agents with run counts by status and the newest runs' outcomes (status, error code, tool call and error counts, files changed, cost in USD). No prompts, answers or tool output; use transcript for those.", z.strictObject({
     tenantId: opsId.describe("Account (tenant) ID."),

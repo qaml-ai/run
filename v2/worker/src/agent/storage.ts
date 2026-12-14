@@ -470,6 +470,7 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
     ["supersedes_inputs", "INTEGER"],
     // Per-tenant admission queue state: 'enqueuing' | 'waiting_slot' | 'admitted' | NULL.
     ["admission_state", "TEXT"],
+    ["admission_origin", "TEXT NOT NULL DEFAULT 'api'"],
     // Epoch ms when the run entered the per-tenant admission queue.
     ["queued_at", "INTEGER"],
     // Workspace checkpoint state (`{ pending?: boolean; skipped?: Array<{ path, size, limit? }> }`) for swarm settle.

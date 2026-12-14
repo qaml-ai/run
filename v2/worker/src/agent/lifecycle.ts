@@ -23,7 +23,7 @@ import { syncAgentMemoryStoreRefs } from "../memory-stores.ts";
 import { noteConfigEdit } from "./followup.ts";
 import { assertNotDeleting } from "./deletion.ts";
 import { materializeRunRecord, reportedActiveRunId } from "./runs.ts";
-import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB } from "./shared.ts";
+import { INDEX_MODEL_SYNC_FALLBACK_MS, INDEX_MODEL_SYNC_FN, INDEX_MODEL_SYNC_JOB, recordAgentBusyEvent } from "./shared.ts";
 import { configForRpc, sealStoredHeaders } from "./storage.ts";
 import { readDefaultMemoryStoreId } from "./workspace.ts";
 
@@ -106,7 +106,10 @@ async function sealGitHubRepoTokens(t: Agent, merged: AgentConfig, existing: Age
     const written: string[] = [];
     try {
       assertNotDeleting(t);
-      if (changed()) throw new ApiError(409, "agent_busy", "The agent's config changed while this request was prepared; retry the request");
+      if (changed()) {
+        recordAgentBusyEvent(t, "agent_config", "api", merged);
+        throw new ApiError(409, "agent_busy", "The agent's config changed while this request was prepared; retry the request");
+      }
       t.ctx.storage.sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, '1')", GITHUB_TOKENS_WRITTEN_KV);
       await withTimeout(async (signal) => {
         for (const { id, token, credential, readOnly, repoUrl } of plan.tokens) {
@@ -119,11 +122,17 @@ async function sealGitHubRepoTokens(t: Agent, merged: AgentConfig, existing: Age
       }, SEAL_TIMEOUT_MS, "seal GitHub tokens").catch((err: unknown) => {
         // At most the one write in flight lands late: a new id is unreferenced (no config binds it) and goes with the
         // agent (GITHUB_TOKENS_WRITTEN_KV).
-        if (err instanceof DeadlineError) throw new ApiError(409, "agent_busy", "Sealing the GitHub tokens took too long; retry the request");
+        if (err instanceof DeadlineError) {
+          recordAgentBusyEvent(t, "agent_config", "api", merged);
+          throw new ApiError(409, "agent_busy", "Sealing the GitHub tokens took too long; retry the request");
+        }
         throw err;
       });
       assertNotDeleting(t);
-      if (changed()) throw new ApiError(409, "agent_busy", "The agent's config changed while its GitHub tokens were sealed; retry the request");
+      if (changed()) {
+        recordAgentBusyEvent(t, "agent_config", "api", merged);
+        throw new ApiError(409, "agent_busy", "The agent's config changed while its GitHub tokens were sealed; retry the request");
+      }
       return null;
     } catch (err) {
       // One budget for the whole rollback (in parallel), so the block stays well under the platform's 30 s.
@@ -373,6 +382,7 @@ export async function initAgent(t: Agent, incoming: InitAgentIncoming, initialRu
     // A deletion of the still unconfigured agent between the seal and this write deleted its tokens (and the flag):
     // refused, never a config that binds deleted tokens. Nothing awaits from here to the write.
     if (repoPlan.tokens.length > 0 && t.ctx.storage.sql.exec("SELECT 1 FROM runtime_kv WHERE k = ?1 LIMIT 1", GITHUB_TOKENS_WRITTEN_KV).toArray().length === 0) {
+      recordAgentBusyEvent(t, "agent_config", initialRun?.hints?.origin, merged);
       throw new ApiError(409, "agent_busy", "The agent was being deleted while its GitHub tokens were sealed; retry the request");
     }
   }
@@ -551,6 +561,7 @@ export async function updateModelIfIdle(t: Agent, concreteModel: string, expecte
       .exec("SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') LIMIT 1")
       .toArray().length > 0;
   if (t.activeRunId || pending) {
+    recordAgentBusyEvent(t, "agent_config");
     throw new ApiError(409, "agent_busy", "The agent has work in progress");
   }
   const updated: AgentConfig = { ...cfg, model, keyScope: nextScope, updatedAt: Date.now() };
@@ -596,6 +607,7 @@ export function updateSpendLimitIfIdle(t: Agent, scope: { tenantId: string; agen
       .exec("SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') LIMIT 1")
       .toArray().length > 0;
   if (t.destroying || t.activeRunId || t.queueDrain || t.inputResumeWork || pending) {
+    recordAgentBusyEvent(t, "agent_config");
     throw new ApiError(409, "agent_busy", "The agent has work in progress");
   }
   t.writeConfig({ ...cfg, spendLimitUsd });

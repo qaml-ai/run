@@ -3,6 +3,7 @@ import { redactSecretPatterns } from "./lib/secret-patterns.ts";
 import type { VmBootSource } from "./types.ts";
 
 export type CamelRunAnalyticsEventName =
+  | "admission_event"
   | "run_completed"
   | "run_failed"
   | "run_cancelled"
@@ -102,6 +103,7 @@ export type CamelRunAnalyticsEventName =
   | "codemode_resume_incompatible_total";
 
 export type CamelRunAnalyticsStatus =
+  | import("./admission-events.ts").AdmissionKind | "recorded"
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
   | "cold" | "limited" | "environment" | "blocked"
   /** compat_request: the HTTP status. */
@@ -188,6 +190,7 @@ function msOrNone(value: number | undefined): number {
 }
 
 const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatus> = {
+  admission_event: "recorded",
   run_completed: "completed",
   run_failed: "failed",
   run_cancelled: "cancelled",

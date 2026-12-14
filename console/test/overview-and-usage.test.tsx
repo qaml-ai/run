@@ -36,7 +36,10 @@ function stubOverview(days: UsageDay[], agents: AgentSummary[]) {
 }
 
 function stubUsage(days: UsageDay[]) {
-  const fetch = vi.fn(async () => json({ days }));
+  const fetch = vi.fn(async (path: string) => {
+    if (path.startsWith("/console/v2/admission-events/summary?")) return json({ totals: { events: 0 }, groups: [] });
+    return json({ days });
+  });
   vi.stubGlobal("fetch", fetch);
   return fetch;
 }

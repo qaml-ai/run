@@ -511,6 +511,7 @@ export async function compatAuthorize(t: Tenant, params: CompatAuthorizeParams):
     for (let i = 0; i < run.operations.length; i++) {
       const last = i === run.operations.length - 1;
       out.run = await t.authorizeAndPrepareRun({
+        origin: "compat",
         credKind: "tenant",
         tokenHash: params.tokenHash,
         idOrKey: run.idOrKey,

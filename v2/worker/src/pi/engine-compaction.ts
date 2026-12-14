@@ -1,3 +1,4 @@
+import { recordAgentBusyEvent } from "../agent/shared.ts";
 // PiAgentEngine idle and manual compaction, context reset, dreams.
 // Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
 import type { Engine } from "./engine-context.ts";
@@ -220,6 +221,7 @@ export async function compactHistory(t: Engine, body?: {
   }
 
   if (activeRunRow(t)) {
+    recordAgentBusyEvent(t.host, "compaction", "api", cfg);
     throw new ApiError(
       409,
       "agent_busy",

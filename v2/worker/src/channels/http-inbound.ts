@@ -97,7 +97,7 @@ export async function processHttpInbound(
       ...(deliveryKey ? { idempotencyKey: `channel:${record.id}:${deliveryKey}` } : {}),
       ...(origin ? { origin } : {}),
       wait: input.wait,
-    }, input.wait !== false ? { waitForQueued: true } : undefined);
+    }, { origin: "channel", ...(input.wait !== false ? { waitForQueued: true } : {}) });
     if (parsed.replyUrl) {
       const replyBase: Omit<Extract<QueueMessagePayload, { kind: "channel_reply" }>, "replyText"> = {
         kind: "channel_reply", tenantId: record.tenantId, channelId: record.id, channelKind: record.kind,
