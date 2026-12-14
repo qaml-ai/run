@@ -64,6 +64,7 @@ export function billedInstanceType(
 import type { SkillRecord } from "../skills.ts";
 import { deniesRemove, deniesWrite, hasWorkspacePolicy, isRestricted, workspaceAccessKey, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { ApiError, extractApiError, type Env, type VmBootSource } from "../types.ts";
+import { heredocTimeoutHint } from "./bash-heredoc.ts";
 import { vmBootSourceOf } from "./run-speed.ts";
 
 /** Longest bash command the platform runs (matches camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S); bounds what a model can ask for. */
@@ -1347,6 +1348,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           }));
         }
 
+        const timeoutHint = heredocTimeoutHint(commandStr);
         const execRequest: CamelFsVmExecRequest = {
           execId: opts.execId || randomId("exec", 8),
           command: commandStr,
@@ -1513,6 +1515,11 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           execRes = { ...execRes, stderr: `${execRes.stderr ?? ""}${note}` };
         }
 
+        // Pi's bash tool rebuilds timeout errors from the duration alone. Keep the hint in
+        // stderr for the model as well as in the ExecutionError for direct exec callers.
+        if (execRes.timedOut && timeoutHint) {
+          execRes = { ...execRes, stderr: `${execRes.stderr ?? ""}${timeoutHint}\n` };
+        }
         if (execRes.stdout) {
           options?.onOutput?.(execRes.stdout, context, { stream: "stdout" });
         }
@@ -1543,7 +1550,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         if (execRes.timedOut) {
           const timeoutErr = new ExecutionError(
             "timeout",
-            `Command timed out after ${execRequest.timeoutS} seconds`,
+            `Command timed out after ${execRequest.timeoutS} seconds${timeoutHint}`,
           );
           if (spillPath) timeoutErr.spillPath = spillPath;
           return err(timeoutErr);
