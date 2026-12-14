@@ -5,7 +5,7 @@ import { deleteDestination, enqueueTrace, isOtelEnabled } from "./otel-outbox.ts
 import { normalizeActorValue, observeActorSync, resolveUserIdSync } from "./users.ts";
 import { recordCamelRunAnalytics, type CamelRunAnalyticsEvent } from "../analytics.ts";
 import { emitGoalHits, evaluatePendingToolGoalsAsync, evaluateRunGoalsSync, type PendingToolGoalEval } from "./goals.ts";
-import { indexRunReport } from "./runs-index.ts";
+import { indexRunReport } from "./index-run-report.ts";
 import type { AdmissionOrigin } from "../admission-events.ts";
 import { markRefusal, recordAdmissionEventSync, recordRefusalOnThrow } from "./admission-events.ts";
 import type { Tenant } from "./context.ts";

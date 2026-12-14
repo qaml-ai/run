@@ -1,4 +1,3 @@
-import { listRuns, scanOpsRuns, summarize } from "./tenant/runs-index.ts";
 import type { RunsListQuery, RunsSummaryQuery } from "./runs-observability.ts";
 import * as admission from "./tenant/admission-events.ts";
 import type { AdmissionInput, AdmissionOrigin, AdmissionParams } from "./admission-events.ts";
@@ -384,7 +383,8 @@ export class TenantDO extends DurableObject<Env> {
   getTaskNotifySecret(): Promise<string> { return taskControl.getTaskNotifySecret(tenant(this)); }
   revealTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.revealTaskNotifySecret(tenant(this)); }
   rotateTaskNotifySecret(): Promise<{ secret: string }> { return taskControl.rotateTaskNotifySecret(tenant(this)); }
-  async scanOpsRuns(q: Parameters<typeof scanOpsRuns>[2]) {
+  async scanOpsRuns(q: Parameters<typeof import("./tenant/runs-index.ts").scanOpsRuns>[2]) {
+    const { scanOpsRuns } = await import("./tenant/runs-index.ts");
     if (runtime.neverInitialized(tenant(this))) return null;
     const { id } = accounts.requireProfile(tenant(this));
     const sql = this.ctx.storage.sql;
@@ -434,12 +434,15 @@ export class TenantDO extends DurableObject<Env> {
     accounts.requireProfile(tenant(this));
     return goals.listEvents(this.ctx.storage.sql, query);
   }
+  // Keep listing and aggregation off the cold path. Report ingestion imports only the synchronous writer.
   async queryRuns(query: RunsListQuery) {
     accounts.requireProfile(tenant(this));
+    const { listRuns } = await import("./tenant/runs-index.ts");
     return listRuns(this.ctx.storage.sql, query);
   }
   async summarizeRuns(query: RunsSummaryQuery) {
     accounts.requireProfile(tenant(this));
+    const { summarize } = await import("./tenant/runs-index.ts");
     return summarize(this.ctx.storage.sql, query);
   }
   async otelExport(action: "get" | "set" | "delete" | "test", agentId?: string, input?: unknown) {
