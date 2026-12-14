@@ -113,11 +113,13 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
         const timer = await (env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as TenantDO).fireTimerNow(q.get("id")!);
         return Response.json({ timer });
       }
+      case "age-session":
       case "spend": {
-        // A session that already spent `usd` on turns that ended (as the facade records them).
+        // Simulate prior activity in the facade document without changing the agent's real run records.
         const stub = env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RuntimeTenantDO;
         const doc = (await stub.compatGet("oai.session", q.get("id")!)) as Record<string, unknown> & { costs: Record<string, number>; agent_id: string; created_at: number };
-        doc.costs = { ...doc.costs, run_fixture_spent: Number(q.get("usd")) };
+        if (fixture[1] === "age-session") doc.last_active_at = Date.now() - 65_000;
+        else doc.costs = { ...doc.costs, run_fixture_spent: Number(q.get("usd")) };
         await stub.compatPut("oai.session", q.get("id")!, doc, doc.agent_id, { createdAt: doc.created_at });
         return Response.json({ ok: true });
       }
