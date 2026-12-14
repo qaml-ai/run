@@ -7,7 +7,7 @@ import { describe, it, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createCodingTools } from "@earendil-works/pi-durable/tools";
+import { createCamelRunCodingExtension } from "../worker/src/pi/extensions.ts";
 import { CamelRun } from "../sdk/src/index.ts";
 import {
   createCamelFsExecutionEnv,
@@ -46,9 +46,15 @@ test("pi-durable read: large file truncation, offset/limit, at-commit reads, ima
   );
   const largeText = largeLines.join("\n") + "\n"; // ~250 KB
 
+  // Insert an APP1 segment after SOI to push the JPEG frame header beyond a short sniff.
+  const jpeg = Buffer.from("/9j/4AAQSkZJRgABAQAAAAAAAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAABAAEDAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAVAQEBAAAAAAAAAAAAAAAAAAAHCf/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/ADoDFU3/2Q==", "base64");
+  const contact = Buffer.concat([
+    jpeg.subarray(0, 2), Buffer.from([0xff, 0xe1, 0, 136]), Buffer.from("Exif\0\0"), Buffer.alloc(128), jpeg.subarray(2),
+  ]);
   const repoReads: Array<{ path: string; at: string }> = [];
   const filesByCommit: Record<string, Record<string, { content?: string; base64?: string; binary?: boolean }>> = {
     "refs/heads/main": {
+      "contact.jpg": { base64: contact.toString("base64"), binary: true },
       "big.log": { content: largeText },
       "src/app.ts": { content: "export const version = 2;\nconsole.log('v2');\n" },
       "assets/pixel.png": { base64: TINY_PNG_BASE64, binary: true },
@@ -123,10 +129,15 @@ test("pi-durable read: large file truncation, offset/limit, at-commit reads, ima
   });
   const sqlSkill = (await skillStore.getSkill(tenantId, "camel-bots/sql-storage"))!;
 
-  const codingExt = createCodingTools();
-  const readTool = codingExt.tools!.find((tool) => tool.name === "read")!;
+  const coding = createCamelRunCodingExtension();
+  const base = coding.tools!.find(tool => tool.name === "read")!;
+  const wrapper = coding.wraps!.find(w => w.kind === "tool" && w.tool === "read");
+  assert.ok(wrapper?.kind === "tool");
+  const readTool = wrapper.wrap(base);
 
-  const runRead = async (args: { path: string; offset?: number; limit?: number }) => {
+  const runRead = async (args: {
+    path: string; offset?: number; limit?: number; start_line?: number; end_line?: number; at?: string;
+  }) => {
     const execEnv = createCamelFsExecutionEnv({
       env: fakeEnv,
       tenantId,
@@ -196,6 +207,18 @@ test("pi-durable read: large file truncation, offset/limit, at-commit reads, ima
   assert.ok(imgBlock);
   assert.equal(imgBlock.mimeType, "image/png");
   assert.equal(imgBlock.data, TINY_PNG_BASE64);
+
+  const range = { start_line: 1, end_line: 1, offset: 1, limit: 1 };
+  const jpg = await runRead({ path: "contact.jpg", ...range, at: "" });
+  assert.ok(typeof jpg !== "string");
+  assert.ok(jpg.content.some(b => b.type === "image" && b.mimeType === "image/jpeg"));
+  assert.ok(!jpg.content.some(b => b.type === "text" && b.text === "1"));
+  const png = await runRead({ path: "assets/pixel.png", ...range });
+  assert.ok(typeof png !== "string");
+  assert.ok(png.content.some(b => b.type === "image" && b.mimeType === "image/png"));
+  const line = await runRead({ path: "src/app.ts", start_line: 1, end_line: 1 });
+  assert.ok(typeof line === "string");
+  assert.equal(JSON.parse(line).content, "1: export const version = 2;");
 
   // (d) Virtual /.skills/<slug>/SKILL.md & nested reference file reads without touching CamelFS or ensureRepo!
   const repoCallsBeforeSkills = ensureRepoCalls;

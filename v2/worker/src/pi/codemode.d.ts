@@ -73,7 +73,9 @@ export declare namespace tools {
 
 /**
  * Available with web_fetch. Direct public GET, 5 validated redirects, 30 s and 15 MiB.
- * Check ok and read the body once. Use tools.web_fetch for rendered Markdown.
+ * For web pages, listings, page content or page image URLs use tools.web_fetch (Markdown),
+ * tools.web_extract({url, schema}) or tools.web_screenshot when enabled.
+ * Use plain fetch for downloading binaries/bytes and JSON APIs. Check ok and read the body once.
  * @example
  * const getPhoto = fetch;
  * const response = await getPhoto("https://example.org/photo.jpg");
@@ -84,6 +86,7 @@ export declare namespace tools {
  */
 export declare function fetch(url: string): Promise<CodemodeResponse>;
 export interface CodemodeResponse extends Pick<Response, "ok" | "status" | "statusText" | "url" | "bodyUsed" | "arrayBuffer" | "text" | "json"> {
+  readonly hint?: string;
   readonly headers: Pick<Headers, "get" | "has" | "entries" | "keys" | "values" | typeof Symbol.iterator>;
   blob(): Promise<Pick<Blob, "size" | "type" | "arrayBuffer" | "text">>;
 }
@@ -155,3 +158,8 @@ export declare namespace tools {
   function get_swarm_result(args: SwarmResultArgs): Promise<import("../swarm/types.ts").SwarmItemRecord | import("../swarm/types.ts").SwarmDetail>;
   function run_workflow(args: Static<typeof import("./engine-extensions.ts").RUN_WORKFLOW_PARAMETERS>): Promise<import("../workflows.ts").WorkflowRecord>;
 }
+
+/** Max 262,144 characters of JSON per value. Store only extracted data. Changes commit on success. */
+export declare function store(key: string, value: unknown): void;
+/** Missing keys return undefined. Max 262,144 characters of JSON per value, store only extracted data. */
+export declare function load(key: string): unknown;

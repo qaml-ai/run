@@ -21,7 +21,7 @@ import { parsePiModelRef } from "../model-ids.ts";
 import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { assertScreenshotPathExtension } from "../browser.ts";
 import { effectiveBuiltins, webAccess, type WebTool } from "./web/availability.ts";
-import type { WebOptions } from "./web/registry.ts";
+import { restricted, type WebOptions } from "./web/registry.ts";
 import { webDescription, webParameters } from "./web/codemode.ts";
 import { webExtract, webScreenshot } from "./web/pages.ts";
 import { CamelFsClient, normalizeRepoPath, defaultVmIdleTimeoutS } from "../camelfs.ts";
@@ -33,6 +33,7 @@ import { sendsInstructionsVerbatim, systemPromptExtension } from "./agent-change
 import { createCamelFsExecutionEnv, createCloudflareImageProcessor, prewarmCamelFsVm, prewarmIdleTimeoutS, type CamelFsExecutionEnvOptions } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
 import { createCamelRunLengthGuardExtension } from "./length-guard.ts";
+import { createDegenerateToolGuardExtension } from "./runaway-guard.ts";
 import { outputHeadroomExtension } from "./output-headroom.ts";
 import { createCamelRunOutputGraderExtension, normalizeOutputSchemaRetries } from "./output-grader.ts";
 import { createCamelRunOutcomeGraderExtension, type OutcomeEvaluation } from "./outcome-grader.ts";
@@ -162,6 +163,12 @@ export function buildExecutionEnv(t: Engine, opts?: {
   return createCamelFsExecutionEnv(executionEnvOptions(t, opts));
 }
 
+function hasLiveVmSession(t: Engine) {
+  try {
+    return t.host.ctx.storage.sql.exec("SELECT 1 FROM vm_session WHERE lease_expires_at > ?1 LIMIT 1", Date.now()).toArray().length > 0;
+  } catch { return false; }
+}
+
 /** The options of the agent's camelFS execution env (`buildExecutionEnv`), also what a prewarm boots with. */
 function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionEnv>[1]): CamelFsExecutionEnvOptions {
   const cfg = t.host.getConfig();
@@ -171,6 +178,7 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
     tenantId: cfg.tenantId,
     agentId: cfg.id,
     tmpEntries: t.tmpEntries,
+    hasLiveVmSession: () => hasLiveVmSession(t),
     ensureRepo: () => t.host.ensureAgentRepository(),
     ...(t.host.ensureAgentLineage ? { ensureLineage: () => t.host.ensureAgentLineage!() } : {}),
     getNetwork: () => t.host.getConfig().network,
@@ -912,15 +920,22 @@ export async function promoteWaitingDelegateSlots(t: Engine): Promise<void> {
 function buildCodemodeFetch(t: Engine) {
   return fetchGlobals(async signal => {
     const cfg = t.host.getConfig();
-    if (approvalListMatches(cfg.approvalRequired, "web_fetch") || !(await currentWebAccess(t, cfg)).tools.includes("web_fetch")) {
+    const access = await currentWebAccess(t, cfg);
+    if (approvalListMatches(cfg.approvalRequired, "web_fetch") || !access.tools.includes("web_fetch")) {
       throw new Error("Use tools.web_fetch for this agent");
     }
-    return { signal, network: cfg.network, webTools: cfg.webTools?.fetch };
+    const webTools = cfg.webTools?.fetch;
+    const scrapeTools = access.order.length && !restricted({ network: cfg.network, webTools })
+      ? access.tools.filter(n => n !== "web_search") : undefined;
+    return { signal, network: cfg.network, webTools, ...(scrapeTools?.length ? { scrapeTools } : {}) };
   }, id => recordFreeWebTool(t, "web_fetch", "direct", id, toolTracker(t)));
 }
 
 export function buildCodemodeFsGlobals(t: Engine): CodemodeGlobal[] {
   return createCodemodeFsGlobals({
+    tmpEntries: t.tmpEntries,
+    hasLiveVmSession: () => hasLiveVmSession(t),
+    ...(t.host.ensureAgentLineage ? { ensureLineage: () => t.host.ensureAgentLineage!() } : {}),
     env: t.host.env,
     getConfig: () => t.host.getConfig(),
     ensureAgentRepository: () => t.host.ensureAgentRepository(),
@@ -986,6 +1001,7 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   }
 
   // Before the graders: `onYield` takes the first result, and an empty answer at the output limit is not one to grade.
+  if (!snap.extension("camelrun-degenerate-tool-guard")) t.registry.install(createDegenerateToolGuardExtension());
   if (!snap.extension("camelrun-length-guard")) {
     t.registry.install(
       createCamelRunLengthGuardExtension({

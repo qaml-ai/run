@@ -30,6 +30,7 @@ import (
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/cfcontainer"
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/repo"
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/safepath"
+	"golang.org/x/sys/unix"
 )
 
 const blobBaseURL = "http://camelfs.internal/objects"
@@ -1484,6 +1485,92 @@ func (d *daemonServer) applyOps(w http.ResponseWriter, r *http.Request, byHash b
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, "apply_ops_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *vmSession) tmpDir() string {
+	if s.sandbox != nil {
+		return filepath.Join(s.sandbox.root, "tmp")
+	}
+	return "/tmp"
+}
+
+func (d *daemonServer) handleTmpRead(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		VMID   string `json:"vmId"`
+		Path   string `json:"path"`
+		Offset int64  `json:"offset"`
+		Limit  int64  `json:"limit"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	sess, ok := d.getSession(req.VMID)
+	if !ok {
+		writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
+		return
+	}
+	resp, err := repo.DirReadFile(sess.tmpDir(), "", req.Path, req.Offset, req.Limit)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (d *daemonServer) handleTmpWrite(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		VMID string `json:"vmId"`
+		Ops  []struct {
+			Kind   string `json:"kind"`
+			Path   string `json:"path"`
+			From   string `json:"from"`
+			Mode   uint32 `json:"mode"`
+			Base64 string `json:"base64"`
+		} `json:"ops"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	sess, ok := d.getSession(req.VMID)
+	if !ok {
+		writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
+		return
+	}
+	remaining := 32 << 20
+	ops := make([]cfcontainer.LiveOp, 0, len(req.Ops))
+	for _, op := range req.Ops {
+		live := cfcontainer.LiveOp{Kind: op.Kind, Path: op.Path, From: op.From, Mode: op.Mode}
+		switch op.Kind {
+		case "put":
+			data, err := io.ReadAll(io.LimitReader(base64.NewDecoder(base64.StdEncoding, strings.NewReader(op.Base64)), int64(remaining)+1))
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			if len(data) > remaining {
+				writeErr(w, http.StatusRequestEntityTooLarge, "payload_too_large", "tmp write exceeds 32 MiB")
+				return
+			}
+			remaining -= len(data)
+			live.Data = data
+		case "delete", "move":
+		default:
+			writeErr(w, http.StatusBadRequest, "invalid_request", "unknown tmp operation")
+			return
+		}
+		ops = append(ops, live)
+	}
+	if err := cfcontainer.ApplyOpsToDir(sess.tmpDir(), tenantFileOwner(), ops); err != nil {
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, cfcontainer.ErrInvalidWorkspacePath) {
+			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "tmp_write_failed", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

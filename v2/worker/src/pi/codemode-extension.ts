@@ -7,7 +7,7 @@
  * `quickjs.wasm` (623 KiB) stays exclusively inside the dedicated
  * `camelrun-v2-codemode-sandbox` Worker.
  */
-import { scriptWithBytes, VM_HEAP } from "../../../codemode-sandbox/src/guest.ts";
+import { guestFetch, scriptWithBytes, VM_HEAP } from "../../../codemode-sandbox/src/guest.ts";
 import { webInstructions } from "./web/codemode.ts";
 import { DECIDE_DOC } from "../decision-docs.ts";
 import { withAbortSignal, type Context } from "@earendil-works/chord/context";
@@ -22,6 +22,7 @@ import { parseCodemodeSource } from "@earendil-works/pi-codemode/source";
 import {
   CODEMODE_TOOL_NAME,
   createCodemodeExtension,
+  CodemodeStoreDoc,
   createCodemodeTool,
   type CodemodeGlobal,
   type CodemodeToolInput,
@@ -158,7 +159,10 @@ export function createCamelRunCodemodeExtension(
     tool.name === CODEMODE_TOOL_NAME
       ? ({
           ...tool,
-          description: tool.description.replace("No Node, file system, network, or timers.", "No Node, raw network or timers. See enabled fetch and file helpers in the system prompt."),
+          description: tool.description.replace(
+            "`store(key, value)` and `load(key)` keep JSON values across codemode calls.",
+            "`store(key, value)` and `load(key)` keep JSON values across codemode calls (max 262,144 characters of JSON per value; store only extracted data; changes commit only if the script succeeds).",
+          ).replace("No Node, file system, network, or timers.", "No Node, raw network or timers. See enabled fetch and file helpers in the system prompt."),
           execute: (args, api, context) =>
             executeParkableCodemode(args as CodemodeToolInput, api, context, {
               sandbox,
@@ -234,6 +238,33 @@ function logIfResumeIncompatible(result: ToolExecutionResult | ToolPark, api: To
   }
 }
 
+export function rewriteCodemodeFailureOutput(
+  result: ToolExecutionResult, code?: string, storeValues?: Readonly<Record<string, unknown>>,
+): ToolExecutionResult {
+  if (result.isError !== true || !result.output?.length) return result;
+  const output = result.output.map(block => block.type !== "text" ? block : {
+    ...block, text: block.text.replaceAll("No tool calls were made.",
+      `No registered tools called; ${guestFetch} requests or file operations in the script may already have happened.`),
+  });
+  const text = output.map(b => b.type === "text" ? b.text : "").join("\n");
+  const note = "Note: Any store() changes made during this failed script were discarded.";
+  let suffix = text.includes(note) ? "" : "\n" + note;
+  if (code && /\bundefined\b/i.test(text) && !text.includes("Missing store() key(s):")) {
+    const missing = new Set<string>();
+    for (const match of code.matchAll(/\bload\s*\(\s*(?:"([^"\\]+)"|'([^'\\]+)')\s*\)/g)) {
+      const key = match[1] ?? match[2]!;
+      if (!Object.hasOwn(storeValues ?? {}, key)) missing.add(key);
+      if (missing.size === 5) break;
+    }
+    if (missing.size) suffix += "\nMissing store() key(s): " + [...missing].map(k => JSON.stringify(k)).join(", ") +
+      " (load() returns undefined when a key is missing or its earlier script failed).";
+  }
+  const last = output.findLast(b => b.type === "text");
+  if (last?.type === "text") last.text += suffix;
+  else output.push({ type: "text", text: suffix.trimStart() });
+  return { ...result, output };
+}
+
 async function executeParkableCodemode(
   args: CodemodeToolInput,
   api: ToolExecutionApi,
@@ -246,6 +277,14 @@ async function executeParkableCodemode(
     barrierPollMs: number;
   },
 ): Promise<ToolExecutionResult | ToolPark> {
+  const finish = async (result: ToolExecutionResult | ToolPark) => {
+    logIfResumeIncompatible(result, api);
+    if (result.kind !== undefined || result.isError !== true) return result;
+    const code = typeof args.code === "string" ? args.code : undefined;
+    const values = code && /\bload\s*\(/.test(code)
+      ? (await api.snapshot(CodemodeStoreDoc, api.conversationId, context).catch(() => undefined))?.values : undefined;
+    return rewriteCodemodeFailureOutput(result, code, values);
+  };
   const stripped = typeof args.code === "string" ? stripTimeoutOption(args.code) : { code: args.code };
   const sanitizedArgs = stripped.code === args.code ? args : { ...args, code: stripped.code };
   const effectiveMaxActiveMs =
@@ -261,10 +300,9 @@ async function executeParkableCodemode(
     const existing = await api.snapshot(CodemodeRunReadDoc, api.taskId, context);
     if (existing?.result !== undefined) {
       const existingResult = existing.result as unknown as ToolExecutionResult;
-      logIfResumeIncompatible(existingResult, api);
-      return existingResult;
+      return finish(existingResult);
     }
-    return activeTimeoutResult(effectiveMaxActiveMs);
+    return finish(activeTimeoutResult(effectiveMaxActiveMs));
   }
 
   const innerController = new AbortController();
@@ -527,8 +565,7 @@ async function executeParkableCodemode(
   const baseTool = createCodemodeTool({ sandbox: instrumentedSandbox, ...opts.baseToolOptions });
   try {
     const result = await baseTool.execute(sanitizedArgs, wrappedApi, innerContext);
-    logIfResumeIncompatible(result, api);
-    return result;
+    return finish(result);
   } catch (error) {
     // Test signal.aborted (not error instanceof) because in-flight call rejection can throw first.
     if (context.abortSignal?.aborted || !innerController.signal.aborted || (!parked && !timedOut)) {
@@ -541,18 +578,17 @@ async function executeParkableCodemode(
     const runDoc = await api.snapshot(CodemodeRunReadDoc, api.taskId, context);
     if (runDoc?.result !== undefined) {
       const decidedResult = runDoc.result as unknown as ToolExecutionResult;
-      logIfResumeIncompatible(decidedResult, api);
-      return decidedResult;
+      return finish(decidedResult);
     }
     if (timedOut) {
-      return activeTimeoutResult(effectiveMaxActiveMs);
+      return finish(activeTimeoutResult(effectiveMaxActiveMs));
     }
     if (parkedTaskIds.length === 0) {
       throw error;
     }
     const activeMs = priorActiveMs + Math.max(0, api.now() - attemptStartedAt);
     if (activeMs >= effectiveMaxActiveMs) {
-      return activeTimeoutResult(effectiveMaxActiveMs);
+      return finish(activeTimeoutResult(effectiveMaxActiveMs));
     }
     return {
       kind: "wait",
@@ -605,7 +641,7 @@ export function gateCodemodeSection<T extends PromptSection>(
       const extraction = globals.some(g => g.name === "camelrun.extract");
       const files = callable.has("write") && globals.some(g => g.name === "fs.writeFile");
       const web = webInstructions(callable, globals.some(g => g.name === "__get"), files);
-      const writes = files && "fs.writeFile(path, content) and tools.write({path, content}) accept string, Uint8Array or ArrayBuffer. Await writes to a writable workspace path. For approval use tools.write with text.";
+      const writes = files && "fs.writeFile(path, content) and tools.write({path, content}) accept string, Uint8Array or ArrayBuffer. Await writes to a writable workspace path (/tmp is ephemeral scratch shared with bash while the VM runs; save persistent files under /workspace). For approval use tools.write with text.";
       const children = ["delegate", "spawn_agent", "wait_agent", "map_agents", "run_agents", "run_workflow"].some(name => callable.has(name))
         && 'New workers inherit the host repo on refs/heads/sub/<slug> by default (branch: "none" opts out). Where supported, collect copies matches by blob hash to collected/<child>/... or collectTo before ephemeral cleanup.';
       if (!extraction && !reference && !web && !writes && !children) return rendered;

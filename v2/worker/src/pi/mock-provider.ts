@@ -155,7 +155,8 @@ function unwrapMockCodemodeOutput(text: string): string {
   const failed = /^Script failed\nWall time [^\n]+\nOutput:\n\n?([\s\S]*)$/.exec(text);
   if (failed) {
     let body = failed[1]!.replace(/^\s*Script error:\n/, "");
-    body = body.replace(/\n\n(?:No tool calls were made\.|Tool calls made before the failure[\s\S]*)$/, "");
+    body = body.replace(/\n(?:Note: Any store\(\) changes made during this failed script were discarded\.|Missing store\(\) key\(s\):.*)(?:\nMissing store\(\) key\(s\):.*)?\s*$/, "");
+    body = body.replace(/\n+(?:No tool calls were made\.|No registered tools called;.*|Tool calls made before the failure[\s\S]*)\s*$/, "");
     return body.trim() || text;
   }
   return text;

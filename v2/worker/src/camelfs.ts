@@ -68,6 +68,14 @@ export interface CamelFsWriteResponse {
   totalBytes: number;
 }
 
+export interface CamelFsTmpOp {
+  kind: "put" | "delete" | "move";
+  path: string;
+  from?: string;
+  mode?: number;
+  base64?: string;
+}
+
 export interface CamelFsReadResponse {
   commit: string;
   path: string;
@@ -593,6 +601,32 @@ export class CamelFsClient {
       scopes: ["repo:write"],
       body: req,
     });
+  }
+
+  async readVmTmp(
+    lineage: string,
+    params: { ref?: string; path: string; offset?: number; limit?: number },
+  ): Promise<CamelFsReadResponse | null> {
+    if (!this.nativeCloudflare) return null;
+    try {
+      return await this.lineageStub(lineage).readVmTmp(params);
+    } catch (err) {
+      if (isMissingRpcMethod(err, "readVmTmp")) return null;
+      throw err;
+    }
+  }
+
+  async writeVmTmp(
+    lineage: string,
+    params: { ref?: string; vmId?: string; ops: CamelFsTmpOp[] },
+  ): Promise<{ applied: boolean }> {
+    if (!this.nativeCloudflare) return { applied: false };
+    try {
+      return await this.lineageStub(lineage).writeVmTmp(params);
+    } catch (err) {
+      if (isMissingRpcMethod(err, "writeVmTmp")) return { applied: false };
+      throw err;
+    }
   }
 
   async read(
