@@ -28,6 +28,7 @@ import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import { assertByokInfraFunds, platformCreditReserve } from "../tenant/shared.ts";
 import { isMockModel } from "../lib/runtime-env.ts";
 import { apiError, withTimeout } from "../lib/reliable.ts";
+import { readRunResponses } from "./run-responses.ts";
 import { resolveTenantByokProvider } from "../pi/models.ts";
 import { ApiError, emptyUsage, extractApiError, parseAdmissionMode, type AgentConfig, type Env, type PendingInputView, type ProviderCredentials, type RunFile, type RunRecord, type RunStatus, type RunUsage, type StartRunHints, type StartRunInput, type ToolCallSummary } from "../types.ts";
 import { needsHeaderSealing } from "../lib/tool-header-seal.ts";
@@ -76,6 +77,7 @@ type RunRecordRow = {
 };
 
 type RunRow = RunRecordRow & {
+  records_responses: number | null;
   while_running: string;
   prompt: string;
   output_schema_json: string | null;
@@ -493,8 +495,8 @@ function insertQueuedRunTx(
   const verifyJson = params.verify ? JSON.stringify(params.verify) : null;
   t.ctx.storage.transactionSync(() => {
     t.ctx.storage.sql.exec(
-      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at, config_hash, run_limits_json, admission_origin)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)`,
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd, supersedes_inputs, verify_json, admission_state, queued_at, config_hash, run_limits_json, admission_origin, records_responses)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 1)`,
       params.runId,
       params.idempotencyKey,
       params.whileRunning,
@@ -771,8 +773,8 @@ export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: Star
     const now = Date.now();
 
     t.ctx.storage.sql.exec(
-      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, batched_into, text, usage_json, max_steps, started_at, ended_at, spend_limit_usd, actor)
-         VALUES (?1, ?2, ?3, 'steer', ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11)`,
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, batched_into, text, usage_json, max_steps, started_at, ended_at, spend_limit_usd, actor, records_responses)
+         VALUES (?1, ?2, ?3, 'steer', ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, 1)`,
       steerRunId,
       idempotencyKey,
       wait ? "running" : "completed",
@@ -1640,7 +1642,7 @@ export async function appendPassiveNote(t: Agent, text: string, meta?: Record<st
   return { ok: true };
 }
 
-export async function getRun(t: Agent, runId: string, byIdempotencyKey = false): Promise<RunRecord> {
+export async function getRun(t: Agent, runId: string, byIdempotencyKey = false, responseOffset?: number): Promise<RunRecord> {
   t.ensureSql();
   const row = byIdempotencyKey
     ? t.ctx.storage.sql.exec<RunRow>(`SELECT * FROM runs WHERE idempotency_key = ?1 LIMIT 1`, runId).toArray()[0]
@@ -1653,16 +1655,21 @@ export async function getRun(t: Agent, runId: string, byIdempotencyKey = false):
     );
   }
   const cfg = t.requireConfig();
-  let queuePosition: number | undefined;
+  const run = materializeRunRecordFromRow(t, row, cfg);
+  if (responseOffset !== undefined) {
+    Object.assign(run, row.records_responses
+      ? readRunResponses(t.ctx.storage.sql, run, responseOffset)
+      : { responses: null, totals: null });
+  }
   if (row.status === "queued" && row.admission_state === "waiting_slot") {
     const pos = await withTimeout(
       () => getTenantStub(t.env, cfg.tenantId).getAdmissionQueuePosition(row.id),
       2_000,
       "get admission queue position",
     ).catch(() => null);
-    if (pos) queuePosition = pos.queuePosition;
+    if (pos) run.queuePosition = pos.queuePosition;
   }
-  return materializeRunRecordFromRow(t, row, cfg, undefined, queuePosition);
+  return run;
 }
 
 /** What getRunState answers. With `since`: `runs` holds only the window's runs changed since that version (and every

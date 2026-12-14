@@ -309,6 +309,9 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
     assert.equal(resumed.usage?.vmMs, 100_000);
     assert.ok((resumed.usage?.costUsd ?? 0) >= 0.003584);
     assert.equal(resumed.usage?.vmUsd, 0.003584);
+    const { totals } = await agent.getRun(paused.id, { include: "responses" });
+    assert.equal(totals?.vmUsd, 0.003584);
+    assert.equal(totals?.reconciles, true);
     assert.deepEqual(resumed.usage?.vmMsByInstanceType, { "standard-2": 100_000 });
 
     await bash();

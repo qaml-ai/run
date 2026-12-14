@@ -24,6 +24,8 @@ import type { BrowserConfig } from "./browser.ts";
 import type { SearchConfig } from "./pi/web/search.ts";
 import type { NetworkPolicy } from "./lib/network-policy.ts";
 import type { WebToolsPolicy } from "./lib/web-tool-policy.ts";
+import type { RunResponseUsage, RunResponseTotals } from "../../sdk/src/types.ts";
+export type { RunResponseUsage, RunResponseTotals };
 
 export type RpcStub<T extends DurableObject<Env>> = DurableObjectStub<undefined> & {
   [K in Exclude<keyof T, keyof DurableObject<Env>>]: T[K];
@@ -827,7 +829,7 @@ export interface RunUsage {
   byok?: boolean;
   /**
    * Responses whose provider refused reasoning off and were retried once at "low" (same model and provider). The
-   * refused request carried no usage, so each counts once in the tokens and cost above.
+   * usual unmetered refusal adds no tokens or cost. A metered refusal counts alongside the retry.
    */
   reasoningRetries?: number;
   /**
@@ -904,6 +906,9 @@ export interface RunRecord {
   commitPending?: boolean;
   skippedFiles?: Array<{ path: string; size: number; limit?: number }>;
   usage: RunUsage;
+  responses?: RunResponseUsage[] | null;
+  totals?: RunResponseTotals | null;
+  nextResponseOffset?: number;
   error: RunErrorShape | null;
 }
 

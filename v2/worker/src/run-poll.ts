@@ -265,7 +265,7 @@ const MIN_KEPT_TEXT = 200;
  */
 const RUN_REPLY_HEAD = [
   "taskId", "index", "status", "queuedAt", "queuePosition", "cursor", "moreEvents", "nextPollSeconds", "agentId", "agentKey", "runId",
-  "repoId", "branch", "forkCommit", "headCommit", "diffStat", "skipped", "costUsd", "usage",
+  "repoId", "branch", "forkCommit", "headCommit", "diffStat", "skipped", "costUsd", "usage", "totals", "nextResponseOffset",
   "filesChangedCount", "filesChangedSource", "filesChangedHidden", "filesChangedTruncated", "truncated", "hint", "note", "error",
 ];
 /** Where a trimmed field can be read in full. */
@@ -276,6 +276,7 @@ export const RUN_REPLY_REST: Record<string, string> = {
   text: "get_history, or GET /v2/agents/<agent>/runs/<runId>, returns the full reply",
   inputs: "list_inputs lists every pending input",
   newEvents: "poll again with the returned cursor for the rest",
+  responses: "pass nextResponseOffset as responseOffset for the rest",
 };
 
 const prettyBytes = (value: unknown) => utf8.encode(JSON.stringify(value, null, 2)).byteLength;
@@ -333,7 +334,8 @@ export function boundRunReply(
   };
   const original: Record<string, number> = {};
   while (prettyBytes(wrap(assemble())) > maxBytes) {
-    const others = Object.keys(body).filter((k) => k !== "newEvents");
+    const others = Object.keys(body).filter((k) => k !== "newEvents" &&
+      (k !== "responses" || (Array.isArray(body.responses) && body.responses.length > 1)));
     const key = others.length
       ? others.reduce((a, b) => (prettyBytes(body[b]) > prettyBytes(body[a]) ? b : a))
       : "newEvents";
@@ -365,6 +367,8 @@ export function boundRunReply(
     } else if (Array.isArray(value) && value.length > 1) {
       original[key] ??= value.length;
       body[key] = value.slice(0, Math.floor(value.length / 2));
+      // Resume at the first omitted response, even when the original page had no successor.
+      if (key === "responses") head.nextResponseOffset = value[Math.floor(value.length / 2)].index;
       // The file list is already the first 50 of a longer list: name the total outside caches, not 50.
       const of = key === "filesChanged" && typeof head.filesChangedCount === "number"
         ? `${head.filesChangedCount - Number(head.filesChangedHidden ?? 0)} paths outside caches`

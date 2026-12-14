@@ -1221,6 +1221,19 @@ with `model_error` and is never executed. Stateless runs fail on the first empty
   agent's `browser_close` joins that run's usage; a close outside a run (idle timeout, maximum lifetime, agent delete)
   is the agent's own settlement. Sessions persist across runs unless opened with `ephemeral: true`.
 - `GET /v2/agents/:idOrKey/runs/:runId` (while `status` is `"queued"` in the tenant admission queue, includes `queuedAt` and live 1-based `queuePosition`)
+  - Add `?include=responses` for the model usage behind `usage`. Hosted MCP accepts `include: "responses"` on
+    `get_run` and `task_status` for runs. In the TypeScript SDK use `agent.getRun(runId, { include: "responses" })`.
+    Without this option the run has no extra fields. Runs from before recording began return `responses: null`
+    and `totals: null`. Stateless `POST /v2/runs` has no stored agent run to read.
+  - `responses` lists up to 50 model responses in billing order, including compactions and failed attempts with
+    metered usage. An unmetered retry attempt has zero tokens and cost. Each has a zero-based `index`, `kind` (`response` or `compaction`), `provider`, `model`, `byok`,
+    `costUsd` and, when available, `responseId` and `costSource` (`openrouter` or `estimate`). BYOK model costs
+    use the run's valuation. For more, pass `nextResponseOffset` as `responseOffset` with the same `include`.
+  - In each response and the whole-run `totals`, `inputTokens` equals `uncachedInputTokens` + `cachedInputTokens`
+    (cache reads) + `cacheWriteTokens`. `outputTokens` includes `reasoningTokens` (zero if unreported).
+    `totals.costUsd` adds `modelTokensCostUsd`, `vmUsd`, `agentTimeUsd` and `toolCostUsd` (web and browser).
+    `totals.reconciles` checks the tokens and cost against `usage`. A response and its totals carry
+    `costPending: true` when the platform settles a provider cost separately from `usage.costUsd`.
 - `GET /v2/agents/:idOrKey/runs/:runId/artifacts?kind=diff|patch&base=&branch=&mountPath=&offset=&limit=` (scope
   `agent:read`): a settled run's changes in its agent's git working copy, for any run (not only `delegate_task`), so
   repository work done in the cloud comes back without a push. The working copy is the agent's `githubRepos`
