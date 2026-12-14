@@ -280,7 +280,7 @@ search and page rendering, on both backends (`chargesPlatform` in `src/core/key-
 A **prepaid tenant** pays for:
 
 - **Model usage** on the platform's keys, at the provider's reported cost (for OpenRouter,
-  **at cost via OpenRouter** — see [openrouter.ai/models](https://openrouter.ai/models)), or the
+  **at cost via OpenRouter** — see [OpenRouter pricing](https://openrouter.ai/models)), or the
   model catalog's estimate when no cost is reported, turns and compaction alike.
   Responses on the tenant's own key cost no credit. For model calls, `/v1/usage`
   reports raw usage `cost` and `platformCost`.
@@ -354,7 +354,7 @@ A **prepaid tenant** pays for:
 **at cost via OpenRouter** from OpenRouter's `usage.cost` (or `/api/v1/generation?id=`,
 else `/api/v1/models` estimates; `costSource: "openrouter" | "estimate"`). The retired v1
 `AGENT_OPENROUTER_CREDIT_MULTIPLIER` setting has no effect in v2; only the 5.5% Stripe
-processing fee applies when purchasing account credit. See [openrouter.ai/models](https://openrouter.ai/models).
+processing fee applies when purchasing account credit. See [OpenRouter pricing](https://openrouter.ai/models).
 
 Every movement is an entry in `credit_ledger` (grant, purchase, usage, storage,
 adjustment, refund), in integer micro-USD, under an idempotency key naming its

@@ -43,8 +43,7 @@ Both take text and images with a 1,048,576-token context and up to 393,216 outpu
 OpenRouter defaults to high. camelRun requests low unless you set a level. The direct
 `deepseek/deepseek-flash` still uses your DeepSeek key.
 
-Off-peak estimates per million tokens are $0.15 input, $0.60 output and $0.003 cache reads. Rates double
-Monday through Friday from 01:00 until 04:00 and 06:00 until 10:00 UTC. End times and weekends are off-peak.
+[OpenRouter pricing](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214) can vary by time of day.
 Platform credits pay the amount OpenRouter reports. The console, `GET /v2/models` and `list_models` show
 **At cost via OpenRouter** and list the short name alongside the full id in `aliases`.
 
@@ -163,7 +162,7 @@ should pick a model that says `true`.
 
 Any model OpenRouter serves can be named as `openrouter/<its id>`, including one
 released today and not in `GET /v2/models` (OpenRouter models show as **At cost via
-OpenRouter**, [openrouter.ai/models](https://openrouter.ai/models)).
+OpenRouter**, [OpenRouter pricing](https://openrouter.ai/models)).
 On platform credits every `openrouter/*` call bills what OpenRouter reports (`usage.cost`,
 or `/api/v1/generation` if omitted). A missing charge is settled separately when the
 generation record arrives. Spend limits count a provisional token estimate while a
@@ -212,7 +211,7 @@ better or cheaper model without touching agents:
 - `camelrun/strong`, for judgment (review, plan, decide, final answers):
   `openrouter/google/gemini-4-carbon` on OpenRouter's flex
   [service tier](https://openrouter.ai/docs/guides/features/service-tiers) (slower, lower cost tier; billed
-  **at cost via OpenRouter** — see [openrouter.ai/models](https://openrouter.ai/models)).
+  **at cost via OpenRouter** — see [OpenRouter pricing](https://openrouter.ai/models)).
   When flex has no capacity, a request waits for it, asking again with backoff for up to 30
   seconds, then is made on the default tier; the rest of that turn stays there. `GET /v1/models`
   lists each route's tier as `serviceTiers`.
