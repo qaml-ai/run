@@ -1028,6 +1028,8 @@ interface RequestImageStorage extends StreamHooks {
   onImagesOmitted?: (reasons: string[]) => void;
   /** Called once per tool name as soon as a model stream begins emitting a tool call (for lazy VM boot overlap). */
   onToolCallStart?: (toolName: string) => void;
+  /** Called before an intermediate inner retry in runWithPoisonedImageRetry repeats a failed request. */
+  onModelRetryAttempt?: (event: import("../observability/call-capture.ts").ModelRetryAttemptEvent) => void;
   tenantId: string;
   mediaBucket: Env["MEDIA_BUCKET"];
   blockedImages?: BlockedImagesStore;
@@ -1503,10 +1505,13 @@ export function wrapStreamsWithOverrides(
         abortSettlement = Promise.withResolvers<void>();
         imageStorage.onAbortSettling(abortSettlement.promise);
       };
+      let callAttempt = 0;
       try {
         if (callerSignal?.aborted) registerAbort();
         else callerSignal?.addEventListener("abort", registerAbort, { once: true });
         for (let attempt = 0; attempt < 2; ) {
+          callAttempt++;
+          const attemptStartedAt = Date.now();
           attemptIncluded = attempt === 0 ? included : [];
           let failure: Extract<AssistantMessageEvent, { type: "error" }> | undefined;
           let done: Extract<AssistantMessageEvent, { type: "done" }> | undefined;
@@ -1717,6 +1722,16 @@ export function wrapStreamsWithOverrides(
                 error: scrubProviderError(errMsg),
               }));
               recordModelAnalytics("model_reasoning_retry", errMsg);
+              imageStorage.onModelRetryAttempt?.({
+                reason: "reasoning_required",
+                provider: attemptModel.provider,
+                model: attemptModel.id,
+                attempt: callAttempt,
+                startedAt: attemptStartedAt,
+                endedAt: Date.now(),
+                errorMessage: errMsg,
+                errorCode: "reasoning_required",
+              });
               continue;
             }
             if (
@@ -1727,6 +1742,16 @@ export function wrapStreamsWithOverrides(
               const delayMs = ORIGIN_UNREACHABLE_BASE_DELAY_MS * 2 ** originRetries;
               originRetries++;
               logError(errMsg, true);
+              imageStorage.onModelRetryAttempt?.({
+                reason: "origin_unreachable",
+                provider: attemptModel.provider,
+                model: attemptModel.id,
+                attempt: callAttempt,
+                startedAt: attemptStartedAt,
+                endedAt: Date.now(),
+                errorMessage: errMsg,
+                errorCode: "model_error",
+              });
               held.length = 0;
               attemptIncluded.length = 0;
               await sleep(delayMs, options?.signal);
@@ -1736,6 +1761,25 @@ export function wrapStreamsWithOverrides(
               included.length > 0 && !emittedOutput && !aborted && isRetryableWithoutImagesError(errMsg);
             if (!aborted) logError(errMsg, willRetry);
             if (willRetry) {
+              const retryUsage = failure.error.usage;
+              const retryCost = hasReportedUsage(failure.error) ? (retryUsage?.cost?.total ?? 0) : 0;
+              imageStorage.onModelRetryAttempt?.({
+                reason: "poisoned_image",
+                provider: attemptModel.provider,
+                model: attemptModel.id,
+                attempt: callAttempt,
+                startedAt: attemptStartedAt,
+                endedAt: Date.now(),
+                errorMessage: errMsg,
+                errorCode: "model_error",
+                inputTokens: retryUsage?.input ?? 0,
+                outputTokens: retryUsage?.output ?? 0,
+                cacheReadTokens: retryUsage?.cacheRead ?? 0,
+                cacheWriteTokens: retryUsage?.cacheWrite ?? 0,
+                costUsd: retryCost,
+                costEstimateUsd: retryCost,
+                costStatus: retryCost > 0 ? (attemptModel.provider === "openrouter" ? "estimated" : "billed") : "free",
+              });
               retryReason = errMsg;
               held.length = 0;
               if (hasReportedUsage(failure.error) || (model.provider === "openrouter" && failure.error.responseId)) {
@@ -1860,6 +1904,8 @@ export interface BuildPiModelsOptions extends StreamHooks {
   onImagesOmitted?: (reasons: string[]) => void;
   /** Called once per tool name as soon as a model stream starts emitting a tool call. */
   onToolCallStart?: (toolName: string) => void;
+  /** Called before an inner retry in runWithPoisonedImageRetry repeats a failed request. */
+  onModelRetryAttempt?: (event: import("../observability/call-capture.ts").ModelRetryAttemptEvent) => void;
   env: Env;
   tenantId: string;
   keyScope?: string | null;
@@ -1901,6 +1947,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     ...(options.blockedImages ? { blockedImages: options.blockedImages } : {}),
     ...(options.onImagesOmitted ? { onImagesOmitted: options.onImagesOmitted } : {}),
     ...(options.onToolCallStart ? { onToolCallStart: options.onToolCallStart } : {}),
+    ...(options.onModelRetryAttempt ? { onModelRetryAttempt: options.onModelRetryAttempt } : {}),
   };
   const normScope = options.keyScope?.trim() || null;
   const prefetched = options.prefetchedCredentials ?? {};

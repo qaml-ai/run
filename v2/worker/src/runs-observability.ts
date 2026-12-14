@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { apiError } from "./lib/error-codes.ts";
 import { callTenantRpcOrPending, getTenantStub } from "./tenant-rpc.ts";
+import { normalizeError, type ErrorLayer, type NormalizedCause } from "./observability/error-normalizer.ts";
 import type { Env, RunStatus } from "./types.ts";
 
 export const SUMMARY_MAX_ROWS = 20_000;
@@ -11,6 +12,9 @@ type Filters = {
   status?: string;
   model?: string;
   errorCode?: string;
+  errorLayer?: ErrorLayer;
+  errorCategory?: string;
+  tool?: string;
   configHash?: string;
   definitionSlug?: string;
   since?: string | number;
@@ -34,9 +38,24 @@ export type RunIndexItem = Usage & Cursor & {
   agentId: string; agentKey: string; agentDeleted: boolean; status: RunStatus;
   endedAt: number | null; durationMs: number | null; model: string; definitionSlug: string;
   configHash: string; billingMode: string; errorCode: string | null; providerError: string | null;
+  error?: NormalizedCause | null;
+  failedTools: string[];
   vmMs: number; agentMs: number; firstTokenMs: number | null; firstToolMs: number | null;
   toolCallCount: number; toolErrorCount: number; filesChangedCount: number;
 };
+
+export function normalizeIndexedRunError(
+  status: RunStatus,
+  errorCode: string | null,
+  providerError: string | null,
+): NormalizedCause | null {
+  if (status !== "failed" && !errorCode && !providerError) return null;
+  const inferred = normalizeError({ code: errorCode, providerError });
+  if (inferred.layer === "api") {
+    return normalizeError({ code: errorCode, providerError, source: "harness" });
+  }
+  return inferred;
+}
 export type RunsListResponse = { runs: RunIndexItem[]; nextCursor: string | null };
 type Percentiles = { p50: number | null; p90: number | null };
 export type SummaryEntry = Usage & {
@@ -88,7 +107,7 @@ function timestamp(value: string | number, field: string): number {
 
 const statuses = new Set<RunStatus>(["queued", "running", "input_required", "completed", "failed", "cancelled"]);
 function filters(raw: Raw, extra: string[]): ParsedFilters {
-  const allowed = ["agent", "status", "model", "errorCode", "configHash", "definitionSlug", "since", "until", "limit", ...extra];
+  const allowed = ["agent", "status", "model", "errorCode", "errorLayer", "errorCategory", "tool", "configHash", "definitionSlug", "since", "until", "limit", ...extra];
   for (const [key, value] of Object.entries(raw)) {
     if (!allowed.includes(key) || (typeof value === "string" && !value.trim())) invalid(key);
   }
@@ -97,8 +116,11 @@ function filters(raw: Raw, extra: string[]): ParsedFilters {
   const since = raw.since === undefined ? undefined : timestamp(raw.since, "since");
   const until = raw.until === undefined ? undefined : timestamp(raw.until, "until");
   if (since !== undefined && until !== undefined && since > until) invalid("since");
-  const { agent, model, errorCode, configHash, definitionSlug } = raw as Filters;
-  return { agent, model, errorCode, configHash, definitionSlug, status, since, until,
+  const { agent, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug } = raw as Filters;
+  if (errorLayer !== undefined && !["api", "admission", "model", "tool", "harness", "delivery"].includes(errorLayer)) {
+    invalid("errorLayer");
+  }
+  return { agent, model, errorCode, errorLayer, errorCategory, tool, configHash, definitionSlug, status, since, until,
     limit: positive(raw.limit ?? 50, 200, "limit") };
 }
 

@@ -59,6 +59,7 @@ import { writeRepoCommit } from "./write-repo.ts";
 import { createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, formatToolOutput, HumanInputSignal } from "./extensions.ts";
 import { compactionHistoryHint } from "./history-core.ts";
 import { createCamelRunHistoryExtension } from "./history-extension.ts";
+import { createCamelRunObservabilityExtension } from "../observability/call-capture.ts";
 import { createCamelRunMemoryExtension } from "./memory-extension.ts";
 import { docsFromEntries } from "./history-index.ts";
 import { MEMORY_FILE_PROMPT_LINE } from "./dream-core.ts";
@@ -1539,6 +1540,9 @@ export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Pr
   }
   if (!snap.extension("camelrun-codemode-attach-output")) {
     t.registry.install(createCodemodeAttachOutputExtension({ store: codemodeAttachmentStore }));
+  }
+  if (t.obsCapture && !snap.extension("camelrun-observability")) {
+    t.registry.install(createCamelRunObservabilityExtension(t.obsCapture));
   }
   // The output limit and the answer headroom under it, for an adaptive-thinking Claude model at xhigh or max
   // (output-headroom.ts). Facade agents get it too: camelRun, not their system prompt, sets the request's max_tokens.

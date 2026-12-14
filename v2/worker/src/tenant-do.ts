@@ -39,6 +39,7 @@ import * as members from "./tenant/team-members.ts";
 import type { MemberRevision, MembershipChange, OAuthAccess, OAuthCutoffs } from "./teams.ts";
 import * as keys from "./tenant/keys.ts";
 import * as ledger from "./tenant/ledger.ts";
+import * as obsOutbox from "./tenant/obs-outbox.ts";
 import * as ops from "./tenant/ops.ts";
 import * as repos from "./tenant/repos.ts";
 import * as runtime from "./tenant/runtime.ts";
@@ -551,4 +552,17 @@ export class TenantDO extends DurableObject<Env> {
   claimNewCustomerAlerts(input: { signup: boolean; now?: number; dryRun?: boolean }): Promise<{ signup: boolean; firstApiRun: FirstApiRun | null }> { return ops.claimNewCustomerAlerts(tenant(this), input); }
   checkFundingAlerts(options: { operator?: boolean; now?: number } = {}): Promise<FundingHeadroom | null> { return ledger.checkFundingAlerts(tenant(this), options); }
   noteFundingBlocked(input: Parameters<typeof ledger.noteFundingBlocked>[1]): Promise<{ alerted: boolean }> { return ledger.noteFundingBlocked(tenant(this), input); }
+  async enqueueObsRecords(envelopes: import("./observability/records.ts").ObsOutboxEnvelope[], options?: { now?: number; flushNow?: boolean }): Promise<{ enqueued: number; deduplicated: number; dropped: number }> {
+    const res = await obsOutbox.enqueueObsRecords(tenant(this), envelopes, options);
+    if (res.enqueued > 0 && !options?.flushNow) {
+      this.ctx.waitUntil(obsOutbox.drainObsOutbox(tenant(this)).catch(() => {}));
+    }
+    return res;
+  }
+  flushObsOutbox(options?: { now?: number }): Promise<number | null> {
+    return obsOutbox.drainObsOutbox(tenant(this), options);
+  }
+  getObsCoverage(options?: { now?: number }): Promise<ReturnType<typeof obsOutbox.readObsDeliveryCoverage>> {
+    return Promise.resolve(obsOutbox.readObsDeliveryCoverage(tenant(this), options));
+  }
 }

@@ -1,0 +1,227 @@
+import { normalizeHostedOrigin, type PublicHostsEnv } from "../../../shared/public-hosts.ts";
+import { apiError } from "../lib/error-codes.ts";
+import type { ObsDeliveryCoverage } from "../tenant/obs-outbox.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
+import type { Env } from "../types.ts";
+import { executeBasinSql, type BasinSqlEnv } from "./basin-sql.ts";
+import type { ErrorLayer } from "./error-normalizer.ts";
+
+export const ISSUES_DEFAULT_LIMIT = 50;
+export const ISSUES_MAX_LIMIT = 200;
+export const ISSUES_DEFAULT_WINDOW_DAYS = 7;
+
+type IssueFilters = {
+  layer?: ErrorLayer;
+  category?: string;
+  tool?: string;
+  model?: string;
+  agentId?: string;
+  actor?: string;
+  userId?: string;
+};
+type Recovery = "true" | "false" | "all";
+export type IssuesQueryInput = IssueFilters & {
+  recovered?: Recovery;
+  since?: string | number;
+  until?: string | number;
+  limit?: number;
+  offset?: number;
+};
+export type ParsedIssuesQuery = IssueFilters & {
+  recovered: Recovery;
+  since: number;
+  until: number;
+  limit: number;
+  offset: number;
+};
+export type IssueExampleRun = {
+  runId: string; agentId: string; ts: string; recovered: boolean; runStatus: string; consoleUrl: string;
+};
+export type IssueItem = {
+  issueKey: string; layer: string; category: string; toolName: string; rawCodes: string[];
+  count: number; failedRunCount: number; recoveredCount: number;
+  firstSeen: string; lastSeen: string; affectedUsers: number;
+  exampleRuns: IssueExampleRun[]; consoleUrl: string; sampleSummary: string;
+};
+export type IssuesCoverage = {
+  source: "iceberg";
+  dataStartAt: string | null;
+  freshnessLagMs: number | null;
+  queueDepth: number;
+  deliveryFailures: number;
+  deliveryDrops: number;
+  truncated: boolean;
+  sampled: false;
+  pipelineConfigured: { runs: boolean; calls: boolean; errors: boolean };
+  note?: string;
+};
+export type IssuesResponse = {
+  countName: "issues";
+  count: number;
+  totalErrors: number;
+  scope: {
+    tenantId: string; since: string; until: string; halfOpen: true;
+    groupBy: ["issueKey", "layer", "category", "tool"]; filters: Record<string, string>;
+  };
+  limit: number; offset: number; truncated: boolean; cut: boolean;
+  issues: IssueItem[];
+  coverage: IssuesCoverage;
+};
+
+type Raw = Record<string, string | number | undefined>;
+type IssuesEnv = BasinSqlEnv & PublicHostsEnv & Partial<Pick<Env, "TENANT_DO">>;
+const columns = {
+  layer: "layer", category: "category", tool: "tool_name", model: "model",
+  agentId: "agent_id", actor: "actor", userId: "user_id",
+};
+const fields = Object.keys(columns) as (keyof IssueFilters)[];
+const allowed = [...fields, "recovered", "since", "until", "limit", "offset"];
+const layers = new Set<ErrorLayer>(["api", "admission", "model", "tool", "harness", "delivery"]);
+
+function invalid(field: string): never {
+  throw apiError("invalid_request", `Invalid issues query parameter: ${field}`);
+}
+
+function timestamp(value: string | number, field: string): number {
+  const s = String(value);
+  if (/^\d+$/.test(s) && +s <= 8.64e15) return +s;
+  const date = /^\d{4}-\d\d-\d\d/.exec(s)?.[0];
+  if (date && /^\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d))?$/.test(s)
+      && Number.isFinite(Date.parse(s)) && new Date(date).toISOString().startsWith(date)) return Date.parse(s);
+  return invalid(field);
+}
+
+function integer(value: string | number, field: string, min: number, max: number): number {
+  if (!/^\d+$/.test(String(value)) || +value < min || +value > max) invalid(field);
+  return +value;
+}
+
+export function parseIssuesQuery(raw: Raw, now = Date.now()): ParsedIssuesQuery {
+  for (const [key, value] of Object.entries(raw)) {
+    if (!allowed.includes(key) || (typeof value === "string" && !value.trim())) invalid(key);
+  }
+  const filters: IssueFilters = {};
+  for (const field of fields) {
+    const value = raw[field];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || value.length > 512) invalid(field);
+    const clean = value.replaceAll("\0", "");
+    if (!clean.trim()) invalid(field);
+    if (field === "layer") {
+      if (!layers.has(value as ErrorLayer)) invalid(field);
+      filters.layer = value as ErrorLayer;
+    } else filters[field] = clean;
+  }
+  const recovered = raw.recovered === undefined ? "all" : raw.recovered;
+  if (recovered !== "true" && recovered !== "false" && recovered !== "all") invalid("recovered");
+  const since = raw.since === undefined ? now - ISSUES_DEFAULT_WINDOW_DAYS * 86_400_000 : timestamp(raw.since, "since");
+  const until = raw.until === undefined ? now : timestamp(raw.until, "until");
+  if (since >= until) invalid("since");
+  return {
+    ...filters, recovered, since, until,
+    limit: integer(raw.limit ?? ISSUES_DEFAULT_LIMIT, "limit", 1, ISSUES_MAX_LIMIT),
+    offset: integer(raw.offset ?? 0, "offset", 0, 10_000),
+  };
+}
+
+function sqlLit(value: string): string {
+  if (value.length > 512) invalid("SQL literal");
+  return `'${value.replaceAll("\0", "").replaceAll("'", "''")}'`;
+}
+
+function groupKey(row: Record<string, unknown>): string {
+  return JSON.stringify([row.issue_key, row.layer, row.category, row.tool_name]);
+}
+
+async function coverage(env: IssuesEnv, tenantId: string, truncated: boolean): Promise<IssuesCoverage> {
+  let cov: ObsDeliveryCoverage | undefined;
+  try {
+    if (env.TENANT_DO) cov = await getTenantStub(env as Env, tenantId).getObsCoverage();
+  } catch {
+    // Coverage can be unavailable during a deferred TenantDO update.
+  }
+  return {
+    source: "iceberg", dataStartAt: cov?.dataStartAt ?? null, freshnessLagMs: cov?.freshnessLagMs ?? null,
+    queueDepth: cov?.queueDepth ?? 0, deliveryFailures: cov?.failedCount ?? 0, deliveryDrops: cov?.droppedCount ?? 0,
+    truncated, sampled: false,
+    pipelineConfigured: cov?.pipelineConfigured ?? { runs: false, calls: false, errors: false },
+    ...(cov && !cov.pipelineConfigured.errors ? { note: "camelrun.errors stream binding is not configured yet in this environment." } : {}),
+  };
+}
+
+export async function queryIssues(
+  env: IssuesEnv, tenantId: string, raw: Raw, opts: { publicOrigin?: string; now?: number } = {},
+): Promise<IssuesResponse> {
+  const q = parseIssuesQuery(raw, opts.now);
+  const since = new Date(q.since).toISOString();
+  const until = new Date(q.until).toISOString();
+  const origin = normalizeHostedOrigin(opts.publicOrigin ?? "", env);
+  const agents = `${origin}/console/agents`;
+  const filters: Record<string, string> = {};
+  let where = `tenant_id = ${sqlLit(tenantId)} AND ts >= ${sqlLit(since)} AND ts < ${sqlLit(until)}`;
+  for (const field of fields) {
+    const value = q[field];
+    if (value === undefined) continue;
+    filters[field] = value;
+    where += ` AND ${columns[field]} = ${sqlLit(value)}`;
+  }
+  if (q.recovered !== "all") {
+    filters.recovered = q.recovered;
+    where += ` AND recovered = ${q.recovered}`;
+  }
+
+  const { rows } = await executeBasinSql(env, `
+    SELECT issue_key, layer, category, tool_name, COUNT(*) AS error_count,
+      SUM(CASE WHEN recovered = false THEN 1 ELSE 0 END) AS failed_run_count,
+      SUM(CASE WHEN recovered = true THEN 1 ELSE 0 END) AS recovered_count,
+      MIN(ts) AS first_seen, MAX(ts) AS last_seen,
+      COUNT(DISTINCT CASE WHEN user_id <> '' THEN user_id END) AS affected_users,
+      MIN(raw_code) AS min_raw_code, MAX(raw_code) AS max_raw_code, MAX(error_summary) AS sample_summary
+    FROM camelrun.errors WHERE ${where}
+    GROUP BY issue_key, layer, category, tool_name
+    ORDER BY error_count DESC, last_seen DESC, issue_key ASC
+    LIMIT ${q.limit + 1} OFFSET ${q.offset}`);
+  const truncated = rows.length > q.limit;
+  const page = rows.slice(0, q.limit);
+  const examples = new Map<string, IssueExampleRun[]>();
+  if (page.length) {
+    const keys = [...new Set(page.map(row => sqlLit(String(row.issue_key))))];
+    const runs = await executeBasinSql(env, `
+      SELECT issue_key, layer, category, tool_name, run_id, agent_id,
+        MAX(ts) AS ts,
+        MAX(CASE WHEN recovered = true THEN 1 ELSE 0 END) AS recovered,
+        MAX(run_status) AS run_status
+      FROM camelrun.errors WHERE ${where} AND issue_key IN (${keys.join(", ")}) AND run_id <> ''
+      GROUP BY issue_key, layer, category, tool_name, run_id, agent_id
+      ORDER BY ts DESC LIMIT ${Math.min(1000, page.length * 10)}`);
+    for (const row of runs.rows) {
+      const key = groupKey(row);
+      const list = examples.get(key) ?? [];
+      const runId = String(row.run_id);
+      if (list.length >= 5 || list.some(run => run.runId === runId)) continue;
+      const agentId = String(row.agent_id ?? "");
+      list.push({
+        runId, agentId, ts: String(row.ts), recovered: row.recovered === true || row.recovered === 1 || row.recovered === "true",
+        runStatus: String(row.run_status ?? ""),
+        consoleUrl: agentId ? `${agents}/${encodeURIComponent(agentId)}/runs?run=${encodeURIComponent(runId)}` : agents,
+      });
+      examples.set(key, list);
+    }
+  }
+
+  const issues = page.map((row): IssueItem => {
+    const exampleRuns = examples.get(groupKey(row)) ?? [];
+    return {
+      issueKey: String(row.issue_key), layer: String(row.layer), category: String(row.category), toolName: String(row.tool_name ?? ""),
+      rawCodes: [...new Set([row.min_raw_code, row.max_raw_code].filter(Boolean).map(String))],
+      count: Number(row.error_count), failedRunCount: Number(row.failed_run_count), recoveredCount: Number(row.recovered_count),
+      firstSeen: String(row.first_seen), lastSeen: String(row.last_seen), affectedUsers: Number(row.affected_users),
+      exampleRuns, consoleUrl: exampleRuns[0]?.consoleUrl ?? agents, sampleSummary: String(row.sample_summary ?? ""),
+    };
+  });
+  return {
+    countName: "issues", count: issues.length, totalErrors: issues.reduce((sum, issue) => sum + issue.count, 0),
+    scope: { tenantId, since, until, halfOpen: true, groupBy: ["issueKey", "layer", "category", "tool"], filters },
+    limit: q.limit, offset: q.offset, truncated, cut: truncated, issues, coverage: await coverage(env, tenantId, truncated),
+  };
+}

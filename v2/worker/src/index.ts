@@ -1,3 +1,5 @@
+import { normalizeHostedOrigin } from "../../shared/public-hosts.ts";
+import { queryIssues } from "./observability/issues.ts";
 import { queryRuns, summarizeRuns } from "./runs-observability.ts";
 import {
   deleteKeyScope,
@@ -25,6 +27,8 @@ import {
 } from "./svg-render.ts";
 import { Hono, type Context } from "hono";
 import { rethrowNonErrorThrow } from "./lib/hono-compat.ts";
+import { FUNDING_BLOCK_CODES } from "./funding-guard.ts";
+import { emitObsError } from "./observability/emit-error.ts";
 import { parseBillingLimit, readBillingView } from "./billing-activity.ts";
 import { billingPatch } from "./billing-controls.ts";
 import { changeAutoTopUp, createStripeCheckout, handleStripeWebhook } from "./billing-stripe.ts";
@@ -344,6 +348,10 @@ async function readOptionalJson<T extends object = Record<string, unknown>>(c: C
 type TenantRouteOpts = { disallowOAuth?: boolean; allowAdmin?: boolean };
 type TenantHandler = (c: Context<{ Bindings: Env }>, auth: AuthContext) => Response | Promise<Response>;
 
+function safeWaitUntil(c: Context, p: Promise<unknown>): void {
+  try { c.executionCtx.waitUntil(p); } catch { /* Hono test request without ExecutionContext */ }
+}
+
 function tenantRoute(fn: TenantHandler): (c: Context<{ Bindings: Env }>) => Promise<Response>;
 function tenantRoute(scope: string | readonly string[], fn: TenantHandler): (c: Context<{ Bindings: Env }>) => Promise<Response>;
 function tenantRoute(scope: string | readonly string[], opts: TenantRouteOpts, fn: TenantHandler): (c: Context<{ Bindings: Env }>) => Promise<Response>;
@@ -361,7 +369,24 @@ function tenantRoute(
     if (opts?.allowAdmin && !auth.tenantId.trim()) {
       throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
     }
-    return fn(c, auth);
+    try {
+      return await fn(c, auth);
+    } catch (err) {
+      if (!(err instanceof Error)) throw err;
+      const apiErr = extractApiError(err);
+      if (auth.tenantId && !FUNDING_BLOCK_CODES.has(apiErr?.code ?? "")) {
+        emitObsError(c.env, {
+          source: "api",
+          sourceId: `${c.req.method}:${c.req.path}:${crypto.randomUUID()}`,
+          tenantId: auth.tenantId,
+          code: apiErr?.code ?? "internal_error",
+          message: err.message,
+          errorLayer: "api",
+          httpStatus: apiErr?.status ?? 500,
+        }, (p) => safeWaitUntil(c, p));
+      }
+      throw err;
+    }
   };
 }
 
@@ -1490,6 +1515,9 @@ app.get("/v2/admission-events/summary", tenantRoute("agent:read", async (c, auth
   const q = admissionParams(c.req.query(), true);
   return c.json(await callTenantRpcOrPending("summarizeAdmissionEvents", () => getTenantStub(c.env, auth.tenantId).summarizeAdmissionEvents(q)));
 }));
+
+app.get("/v2/issues", tenantRoute("agent:read", async (c, auth) =>
+  c.json(await queryIssues(c.env, auth.tenantId, c.req.query(), { publicOrigin: normalizeHostedOrigin(c.req.url, c.env) }))));
 
 app.get("/v2/agents", tenantRoute("agent:read", async (c, auth) => {
   const tenant = getTenantStub(c.env, auth.tenantId);

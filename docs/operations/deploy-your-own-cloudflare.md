@@ -682,7 +682,12 @@ Basin Pipelines (formerly Cloudflare Pipelines) stream, and a pipeline writes it
 | Name | Kind | What it does |
 | --- | --- | --- |
 | `ANALYTICS_PIPELINE` | Pipelines binding | `"pipelines": [{ "binding": "ANALYTICS_PIPELINE", "stream": "<stream id>" }]` |
-| `ANALYTICS_PIPELINE_ENABLED` | var | `true` sends each point to the stream too. Default `false`. `true` without the binding logs `analytics_pipeline_unbound` once and writes Analytics Engine only |
+| `ANALYTICS_CALLS_PIPELINE` | Pipelines binding | Basin Pipelines binding for `camelrun.calls` per-call model and tool records |
+| `ANALYTICS_ERRORS_PIPELINE` | Pipelines binding | Basin Pipelines binding for `camelrun.errors` normalized failure and recovered error records |
+| `ANALYTICS_PIPELINE_ENABLED` | var | `true` sends each point (plus `calls`/`errors` records) to Basin Pipelines with TenantDO outbox fallback. Default `false` |
+| `BASIN_SQL_ENDPOINT` | var | Optional full Basin SQL query endpoint URL override (used for self-hosted or test query gateways) |
+| `BASIN_SQL_WAREHOUSE` | var | Basin R2 Data Catalog warehouse UUID passed in Basin SQL query requests |
+| `BASIN_SQL_AUTH_TOKEN` | secret | API token with Cloudflare R2 SQL read permission for Basin SQL queries |
 
 The send is not awaited: it never delays or fails a run. A failed send is counted, logged as
 `analytics_pipeline_failed` (the first, then every 100th in an isolate) and written to Analytics Engine as the event

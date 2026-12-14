@@ -1,5 +1,7 @@
 import type { Pipeline } from "cloudflare:pipelines";
 import { redactSecretPatterns } from "./lib/secret-patterns.ts";
+import { buildErrorRecord } from "./observability/records.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import type { VmBootSource } from "./types.ts";
 
 export type CamelRunAnalyticsEventName =
@@ -287,7 +289,10 @@ function finite(value: number | undefined): number {
 export interface AnalyticsSinks {
   ANALYTICS?: AnalyticsEngineDataset;
   ANALYTICS_PIPELINE?: Pipeline<CamelRunAnalyticsRecord>;
+  ANALYTICS_CALLS_PIPELINE?: Pipeline<import("./observability/records.ts").CallAnalyticsRecord>;
+  ANALYTICS_ERRORS_PIPELINE?: Pipeline<import("./observability/records.ts").ErrorAnalyticsRecord>;
   ANALYTICS_PIPELINE_ENABLED?: string;
+  TENANT_DO?: DurableObjectNamespace<import("./tenant-do.ts").TenantDO>;
 }
 export type AnalyticsTarget = AnalyticsSinks | AnalyticsEngineDataset | undefined;
 
@@ -402,6 +407,7 @@ function pipelineOf(target: AnalyticsTarget): Pipeline<CamelRunAnalyticsRecord> 
  */
 export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRunAnalyticsEvent): void {
   const analytics = isDataset(target) ? target : target?.ANALYTICS;
+  const tenantDo = isDataset(target) ? undefined : target?.TENANT_DO;
   let pipeline: Pipeline<CamelRunAnalyticsRecord> | undefined;
   try {
     pipeline = pipelineOf(target);
@@ -473,7 +479,7 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
   } catch {
     // Analytics is best-effort and must never affect execution or settlement.
   }
-  if (pipeline && input.event !== "analytics_pipeline_failed") sendToPipeline(pipeline, analytics, point);
+  if (pipeline && input.event !== "analytics_pipeline_failed") sendToPipeline(pipeline, analytics, point, tenantDo);
 }
 
 /** The Analytics Engine point as a named record (`CamelRunAnalyticsRecord`). */
@@ -522,7 +528,9 @@ function sendToPipeline(
   pipeline: Pipeline<CamelRunAnalyticsRecord>,
   analytics: AnalyticsEngineDataset | undefined,
   point: { blobs: string[]; doubles: number[] },
+  tenantDo?: DurableObjectNamespace<import("./tenant-do.ts").TenantDO>,
 ): void {
+  const record = analyticsRecordOf(point);
   const failed = (error: unknown) => {
     pipelineStats.failed++;
     const message = sanitizeAnalyticsError(error instanceof Error ? error.message : String(error));
@@ -534,10 +542,50 @@ function sendToPipeline(
       event: "analytics_pipeline_failed", tenantId: point.blobs[1] ?? "", agentId: point.blobs[2] ?? "",
       runId: point.blobs[3], errorCode: point.blobs[0], errorSummary: message,
     });
+    if (tenantDo && record.tenant_id && record.event !== "analytics_pipeline_failed") {
+      void enqueueRunPipelineFallback(tenantDo, record, message);
+    }
   };
   try {
-    pipeline.send([analyticsRecordOf(point)]).then(() => { pipelineStats.sent++; }, failed);
+    pipeline.send([record]).then(() => { pipelineStats.sent++; }, failed);
   } catch (error) {
     failed(error);
+  }
+}
+
+async function enqueueRunPipelineFallback(
+  tenantDo: DurableObjectNamespace<import("./tenant-do.ts").TenantDO>,
+  record: CamelRunAnalyticsRecord,
+  errorMessage: string,
+): Promise<void> {
+  try {
+    const stub = getTenantStub({ TENANT_DO: tenantDo }, record.tenant_id) as {
+      enqueueObsRecords?: (envelopes: unknown[]) => Promise<unknown>;
+    };
+    if (typeof stub?.enqueueObsRecords !== "function") return;
+    await stub.enqueueObsRecords([
+      { stream: "runs", record },
+      {
+        stream: "errors",
+        record: buildErrorRecord({
+          source: "analytics_pipeline",
+          source_id: `${record.run_id}:${record.event}:${record.ts}`,
+          ts: record.ts,
+          tenant_id: record.tenant_id,
+          agent_id: record.agent_id,
+          run_id: record.run_id,
+          issue_key: "delivery:delivery_failed",
+          layer: "delivery",
+          category: "delivery_failed",
+          retryable: true,
+          raw_code: "analytics_pipeline_failed",
+          error_summary: errorMessage,
+          config_hash: record.config_hash,
+          definition_slug: record.definition_slug,
+        }),
+      },
+    ]);
+  } catch {
+    // Best-effort fallback must never surface an unhandled rejection.
   }
 }

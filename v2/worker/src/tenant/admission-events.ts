@@ -1,5 +1,8 @@
 import { normalizeAdmissionEvent, admissionCursor, type AdmissionInput, type AdmissionEvent, type AdmissionPage, type AdmissionParams, type AdmissionCounts, type AdmissionSummary } from "../admission-events.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
+import { buildIssueKey, normalizeError } from "../observability/error-normalizer.ts";
+import { buildErrorRecord } from "../observability/records.ts";
+import { enqueueObsRecords } from "./obs-outbox.ts";
 import { ensureSql } from "./runtime.ts";
 import type { Tenant } from "./context.ts";
 
@@ -8,7 +11,10 @@ import type { Tenant } from "./context.ts";
 export const ADMISSION_EVENT_RETENTION_MS = 30 * 86_400_000;
 export const ADMISSION_EVENT_MAX_ROWS = 50_000;
 
+type AdmissionErrorContext = { model?: string; message?: string };
+
 export type QueueAdmissionEventFields = {
+  errorContext?: AdmissionErrorContext;
   tenantId?: string;
   runId: string;
   agentId: string;
@@ -28,11 +34,12 @@ export function markRefusal<E extends Error>(error: E, input: AdmissionInput): E
   refusalDetails.set(error, input);
   return error;
 }
-export function recordRefusalOnThrow(t: Tenant, error: unknown, defaults?: Partial<AdmissionInput>): never {
+export function recordRefusalOnThrow(t: Tenant, error: unknown, defaults?: Partial<AdmissionInput>, model?: string): never {
   const detail = error instanceof Error ? refusalDetails.get(error) : undefined;
   if (detail) {
     refusalDetails.delete(error as Error);
-    recordAdmissionEventSync(t, { ...defaults, ...detail, origin: detail.origin ?? defaults?.origin });
+    recordAdmissionEventSync(t, { ...defaults, ...detail, origin: detail.origin ?? defaults?.origin },
+      { model, message: error instanceof Error ? error.message : undefined });
   }
   throw error;
 }
@@ -44,10 +51,10 @@ export function recordQueueAdmissionEventSync(t: Tenant, event: "enqueued" | "de
     agentId: fields.agentId, runId: fields.runId, entryKind: fields.kind, detail: fields.reason,
     waitMs: fields.waitMs, queuePosition: fields.queuePosition, retryAfterMs: fields.retryAfterMs,
     errorCode: fields.code, origin: fields.origin, limitValue: fields.limitValue, observedValue: fields.observedValue,
-  });
+  }, fields.errorContext);
 }
 
-export function recordAdmissionEventSync(t: Tenant, input: AdmissionInput): void {
+export function recordAdmissionEventSync(t: Tenant, input: AdmissionInput, context?: AdmissionErrorContext): void {
   try {
     ensureSql(t);
     const sql = t.ctx.storage.sql;
@@ -71,6 +78,17 @@ export function recordAdmissionEventSync(t: Tenant, input: AdmissionInput): void
     const tenantId = sql.exec<{ tenant_id: string }>("SELECT tenant_id FROM tenant_profile LIMIT 1").toArray()[0]?.tenant_id;
     if (tenantId) recordCamelRunAnalytics(t.env, { event: "admission_event", tenantId, agentId: agentId ?? "", runId,
       status: kind, model: origin, errorCode, errorSummary: detail, durationMs: waitMs ?? 0, phaseMs: [limitValue ?? 0, observedValue ?? 0] });
+
+    // Record after the admission transaction has unwound so a refusal cannot roll back its outbox row.
+    if (tenantId && errorCode && kind !== "queued" && kind !== "dequeued" && t.env.ANALYTICS_PIPELINE_ENABLED === "true") {
+      const cause = normalizeError({ source: "admission", code: errorCode });
+      const record = buildErrorRecord({
+        source: "admission", source_id: String(id), tenant_id: tenantId, agent_id: agentId, run_id: runId,
+        issue_key: buildIssueKey(cause), layer: cause.layer, category: cause.category, retryable: cause.retryable,
+        raw_code: cause.rawCode, error_summary: context?.message ?? detail ?? kind, model: context?.model,
+      });
+      t.ctx.waitUntil(enqueueObsRecords(t, [{ stream: "errors", record }]).catch(() => {}));
+    }
   } catch { /* Best effort, including storage pressure. */ }
 }
 

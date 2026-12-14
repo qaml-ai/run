@@ -86,3 +86,21 @@ without `ANALYTICS`, nothing). Under `wrangler dev`, Miniflare simulates the `pi
 
 One Pipelines send per point (a run writes a few). A stream takes 5 MB per request and 1 GB/s; an account has 20
 streams, sinks and pipelines. The sink rolls a file every 300 s by default.
+
+## Per-call and normalized error streams (`calls` and `errors`)
+
+Two companion Basin Pipelines streams capture exact per-call execution and normalized errors without altering
+`camelrun.runs`:
+
+- **`ANALYTICS_CALLS_PIPELINE` (`config/analytics-calls-schema.json`, Iceberg table `camelrun.calls`):** one row per model
+  attempt (with inner/outer `retry_of`, `attempt` counter, tokens, `cost_usd`, `cost_estimate_usd`, `cost_status`:
+  `billed | estimated | pending | unpriced | free`) and one row per tool call (`call_id`, `parent_call_id` for nested
+  codemode calls, normalized error cause), carrying both `actor` and resolved `user_id` (`obs_user_aliases`).
+- **`ANALYTICS_ERRORS_PIPELINE` (`config/analytics-errors-schema.json`, Iceberg table `camelrun.errors`):** normalized
+  failures across all six layers (`api`, `admission`, `model`, `tool`, `harness`, `delivery`) keyed by `issue_key`
+  (`layer:category` or `layer:category:tool_name`), distinguishing recovered call errors (`recovered: true`) on
+  completed runs from failed runs (`recovered: false`).
+
+Failed pipeline sends (including `ANALYTICS_PIPELINE` run points) fall back to `TenantDO` SQLite outbox
+(`obs_pipeline_outbox`, `obs_delivery_stats`, alarm retries with exponential backoff and `(stream, record_id)`
+dedupe), while `GET /v2/issues` and MCP `query_issues` query `camelrun.errors` through Basin SQL.

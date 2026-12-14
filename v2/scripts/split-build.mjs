@@ -110,6 +110,14 @@ export async function buildSplit({ entryPoints = { index: join(V2, "worker/src/i
             : 'export function zodToJsonSchema(){throw new Error("Zod v3 schemas are not bundled in the Worker");}',
         }));
       },
+    }, {
+      name: "zod-en-locale-only",
+      setup(builder) {
+        builder.onLoad({ filter: /zod[\\/]v4[\\/]locales[\\/]index\.js$/ }, () => ({
+          loader: "js",
+          contents: 'export { default as en } from "./en.js";',
+        }));
+      },
     }],
     metafile: true,
     logLevel: "warning",
