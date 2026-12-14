@@ -276,7 +276,7 @@ function extractNestedResultText(result: ToolExecutionResult): string {
       .filter(Boolean)
       .join("\n");
   }
-  return text.length > MAX_NESTED_OUTPUT_CHARS ? text.slice(0, MAX_NESTED_OUTPUT_CHARS) : text;
+  return text;
 }
 
 /** The codemode call's options line `timeout_ms`, when it sets one. */
@@ -371,7 +371,7 @@ export function createCodemodeAttachmentsExtension(options: {
               callId: call.id,
               name: call.name,
               args: asArgsObject(call.arguments),
-              text: extractNestedResultText(result),
+              text: extractNestedResultText(result).slice(0, MAX_NESTED_OUTPUT_CHARS),
               ...(toolImages ? { toolImages } : {}),
               isError: result.isError === true,
             });
@@ -397,6 +397,29 @@ export function createCodemodeAttachmentsExtension(options: {
 }
 
 /**
+ * Pi bounds output *after* afterTool, then derives a schema-less nested call's value from
+ * that preview. Move the text into the same durable call's details instead. The codemode
+ * waiter restores it on first delivery and replay. Do this last, after history and images
+ * saw the original blocks. Match Pi's textOf (newlines between text blocks, no images).
+ */
+function nestedTextResult(result: ToolExecutionResult): ToolExecutionResult | undefined {
+  if (result.isError || result.structuredOutput !== undefined || !result.output?.length) return;
+  const text = extractNestedResultText(result);
+  if (!text) return;
+  const details = { camelRunNestedText: text, ...(result.details === undefined ? {} : { original: result.details }) };
+  // Pi writes NestedCallDoc as one JSON row. Leave room in the 2 MiB DO SQLite row
+  // for the revision envelope and count JSON escaping as well as UTF-8.
+  if (Buffer.byteLength(JSON.stringify({ details, diagnostics: result.diagnostics, usage: result.usage })) > 2_000_000) {
+    return {
+      ...result,
+      isError: true,
+      output: [{ type: "text", text: "Tool succeeded but its result exceeds the SQLite replay limit. Request fewer fields or smaller pages." }],
+    };
+  }
+  return { ...result, output: [], details };
+}
+
+/**
  * Attaches stored nested tool images onto the top-level `codemode` result AFTER `fit-images` and
  * `camelrun-image-storage` have run, so pre-persisted R2 `imageRef` blocks (`data: ""`) are never re-fed to
  * `fitImages` or re-persisted.
@@ -411,7 +434,8 @@ export function createCodemodeAttachOutputExtension(options: {
     hooks: [
       hook(ToolTask, {
         afterTool(call: ToolHookCall, result: ToolExecutionResult) {
-          if (call.parent || call.name !== codemode) return;
+          if (call.parent) return nestedTextResult(result);
+          if (call.name !== codemode) return;
           return attachCodemodeImages(call.id, result, options.store);
         },
       }),

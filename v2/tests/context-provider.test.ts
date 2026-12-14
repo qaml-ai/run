@@ -83,6 +83,8 @@ test("concurrent pre-expiry refresh rotates once, then a 401 retries once with f
   assert.deepEqual(sent, ["Bearer access2", "Bearer access3"]);
   assert.equal(calls[2]!.form.get("refresh_token"), "refresh2");
   assert.equal(page.body, "hell");
+  assert.equal(page.truncated, true);
+  assert.equal(page.pages[0]?.body, page.body);
   assert.equal(page.url, "https://example.org/final");
   assert.equal(await conn.access("access2"), "access3");
   assert.equal(calls.length, 3);
