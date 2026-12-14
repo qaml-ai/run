@@ -5,7 +5,7 @@ import { isProductionRuntime } from "./lib/runtime-env.ts";
 import { limits, template, type Acceptance } from "./preview-do.ts";
 import { previewPage } from "./preview-page.ts";
 import { authRateLimitIp, verifyTurnstile } from "./signup-guard.ts";
-import { ApiError, type Env } from "./types.ts";
+import { ApiError, errorResponse, type Env } from "./types.ts";
 import type { upsertKeyedAgent } from "./index.ts";
 
 type Verifier = (proof: string) => Promise<Acceptance | undefined>;
@@ -69,6 +69,17 @@ async function read(request: Request) {
     /* malformed or too large */
   }
   return {};
+}
+
+// Only the onboarding entry point installs this adapter. No dependency from the deployed Worker.
+export function handlePreviewRequest(request: Request, env: Env, ctx: ExecutionContext, create: typeof upsertKeyedAgent) {
+  if (env.PREVIEW_ENABLED !== "fixture") return;
+  const path = new URL(request.url).pathname;
+  const scoped = request.headers.get("x-api-key")?.startsWith("preview_") ||
+    request.headers.get("authorization")?.startsWith("Bearer preview_");
+  if (!path.startsWith("/v2/previews/") && !(scoped && path.startsWith("/anthropic/"))) return;
+  return previewRequest(request, env, ctx, create).catch(err =>
+    errorResponse(err instanceof ApiError ? err.status : 503, "preview_unavailable", "Preview unavailable"));
 }
 
 export async function previewRequest(

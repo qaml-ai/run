@@ -366,7 +366,8 @@ export async function startOnboardingStack(t: TestContext, options: {
   const teamsEntry = JSON.stringify(fileURLToPath(new URL("../../worker/src/console-teams.ts", import.meta.url)));
   const emailFixture = JSON.stringify(fileURLToPath(new URL("../fixtures/onboarding-email.ts", import.meta.url)));
   writeFileSync(wrapper, `
-import worker, { TenantDO as ProductionTenant } from ${entry};
+import worker, { TenantDO as ProductionTenant, upsertKeyedAgent } from ${entry};
+import { handlePreviewRequest } from ${JSON.stringify(fileURLToPath(new URL("../../worker/src/previews.ts", import.meta.url)))};
 import { acceptPendingInviteOnVerified } from ${teamsEntry};
 import { fetchWithTestEmail } from ${emailFixture};
 export class TenantDO extends ProductionTenant {
@@ -385,6 +386,8 @@ export default {
   ...worker,
   async fetch(request: Request, env: any, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const preview = handlePreviewRequest(request, env, ctx, upsertKeyedAgent);
+    if (preview) return preview;
     if (url.pathname === "/_onboarding/preview" && request.headers.get("x-admin-key") === env.ADMIN_SECRET) {
       const fixture = env.PREVIEW_DO.getByName("freebuff:" + env.PREVIEW_CAMPAIGN);
       if (request.method === "POST") {

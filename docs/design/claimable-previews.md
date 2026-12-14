@@ -1,7 +1,7 @@
 # A temporary agent signup for Freebuff
 
 **Local prototype only.** The onboarding harness supplies the only SQLite binding, accepted receipts and responder.
-The production runtime refuses the fixture flag. No live Freebuff verifier, provider, deployment configuration,
+Only the onboarding Worker entry installs the preview adapter. Its runtime guard also refuses production settings. No live Freebuff verifier, provider, deployment configuration,
 tenant provisioning or postback is connected. The browser labels simulated output. A real reply remains a launch gate.
 
 ## Try it
