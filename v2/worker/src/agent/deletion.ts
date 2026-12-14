@@ -14,6 +14,7 @@ import { ApiError, extractApiError } from "../types.ts";
 import type { AgentDeletionRecord } from "../agent-deletion-record.ts";
 import { waitForAllBillableWork } from "./maintenance.ts";
 import { flushOutlivingWebhooks } from "./delivery.ts";
+import { drainAgentObsRecords } from "../observability/call-capture.ts";
 import { releaseUnusedPreacquiredHint } from "./runs.ts";
 import { rejectAllWorkflowWaiters } from "./workflows.ts";
 
@@ -276,6 +277,7 @@ async function wipeForRecord(
   }
   await flushOwedSettlements(t);
   await flushOutlivingWebhooks(t);
+  await drainAgentObsRecords({ sql: t.ctx.storage.sql, env: t.env, tenantId: record.tenantId }).catch(() => {});
   const cfgBeforeWipe = t.readConfigOrNull();
   if (cfgBeforeWipe) {
     const attachedIds = (cfgBeforeWipe.memoryStores ?? []).map((b) => b.storeId);

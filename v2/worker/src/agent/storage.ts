@@ -12,6 +12,7 @@ import { deliverWorkflowDelegateSlot, resumeInterruptedWorkflows } from "./workf
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { BROWSER_REAP_JOB } from "../browser-session/engine.ts";
 import type { AlarmJob } from "../lib/alarm-jobs.ts";
+import { ensureObsPendingSchema } from "../observability/call-capture.ts";
 import { PARENT_NOTIFY_SCHEMA } from "../pi/parent-notify-outbox.ts";
 import { PiAgentEngine } from "../pi/agent-engine.ts";
 import { hasRunningVerification } from "../pi/engine-verify.ts";
@@ -504,6 +505,7 @@ function ensureColumns(sql: SqlStorage, table: string, specs: ReadonlyArray<read
   t.ctx.storage.sql.exec(
     `CREATE INDEX IF NOT EXISTS idx_step_cache_delivery ON step_cache(scope, delivery_seq) WHERE delivery_seq IS NOT NULL`,
   );
+  ensureObsPendingSchema(t.ctx.storage.sql);
   t.sqlReady = true;
   startAlarmJobs(t);
 

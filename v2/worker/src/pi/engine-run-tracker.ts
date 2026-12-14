@@ -6,6 +6,7 @@ import { requestsDefaultModel } from "../starter-credit.ts";
 import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
 import { AssistantEntry, CompactionEntry, LiveDoc, ROOT_CONVERSATION_ID, ToolResultEntry, type EntryId, type EntryRecord, type LiveState } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "../analytics.ts";
+import { drainAgentObsRecords, finalizeRunObsRecords, OBS_FLUSH_FN, OBS_FLUSH_JOB } from "../observability/call-capture.ts";
 import { logSettlementFailure } from "../settlement.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { extractApiError, type RunErrorShape, type RunUsage, type ToolCallSummary } from "../types.ts";
@@ -1238,6 +1239,37 @@ export function finishTrackedRun(t: Engine, tracker: ActiveRunTracker, terminal:
       );
     }
   });
+  if (didFinish && billingCfg && t.host.env.ANALYTICS_PIPELINE_ENABLED === "true") {
+    let runConfigHash = "";
+    try {
+      runConfigHash = t.host.ctx.storage.sql.exec<{ config_hash: string | null }>(
+        "SELECT config_hash FROM runs WHERE id = ?", tracker.runId,
+      ).one().config_hash ?? "";
+    } catch {}
+    const obsErr = completed ? null : terminal.error;
+    t.obsCapture?.clearRun(tracker.runId);
+    finalizeRunObsRecords(t.host.ctx.storage.sql, {
+      tenantId: billingCfg.tenantId,
+      agentId: billingCfg.id,
+      runId: tracker.runId,
+      status: terminal.status,
+      errorCode: obsErr?.code ?? null,
+      errorMessage: obsErr?.message ?? null,
+      providerError: obsErr && "providerError" in obsErr ? (obsErr as { providerError?: string }).providerError ?? null : null,
+      model: tracker.billingModel,
+      actor: tracker.actor,
+      configHash: runConfigHash,
+      definitionSlug: billingCfg.definition ?? "",
+    });
+    if (t.host.env.TENANT_DO) {
+      t.host.ctx.waitUntil((async () => {
+        const next = await drainAgentObsRecords({ sql: t.host.ctx.storage.sql, env: t.host.env, tenantId: billingCfg.tenantId });
+        if (next != null) {
+          await t.host.alarmJobs.push({ id: OBS_FLUSH_JOB, fn: OBS_FLUSH_FN, time: Math.max(next, Date.now() + 1_000) });
+        }
+      })().catch(() => {}));
+    }
+  }
   if (didFinish && t.host.env.ANALYTICS) {
     try {
       if (!billingCfg) return;

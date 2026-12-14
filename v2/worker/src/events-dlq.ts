@@ -8,6 +8,7 @@
  * that just failed it is the one the alert would go to.
  */
 import { recordCamelRunAnalytics } from "./analytics.ts";
+import { emitObsError } from "./observability/emit-error.ts";
 import { sendOpsAlert } from "./canary.ts";
 import { describeQueueMessage } from "./webhooks.ts";
 import type { Env, QueueMessagePayload } from "./types.ts";
@@ -35,6 +36,16 @@ export async function processDeadLetterBatch(batch: MessageBatch<QueueMessagePay
         errorCode: about.eventType ?? about.kind ?? "",
         errorSummary: `${batch.queue} ${msg.id}`,
       });
+      if (msg.body.tenantId) {
+        emitObsError(env, {
+          source: "delivery",
+          sourceId: `dlq:${msg.id}`,
+          tenantId: msg.body.tenantId,
+          code: "event_dead_lettered",
+          message: `Dead lettered delivery ${batch.queue} ${msg.id}: ${about.eventType ?? about.kind ?? "event"}`,
+          errorLayer: "delivery",
+        });
+      }
     }
     if (forOpsReceiver) {
       msg.ack();

@@ -515,10 +515,11 @@ base64url JSON cursor (`{ startedAt, runId }`) back as `cursor` with the same fi
 | `model`, `errorCode`, `configHash`, `definitionSlug` | Exact matches. |
 | `since`, `until` | Inclusive start-time bounds in epoch milliseconds, ISO dates or ISO timestamps with zone. No default list window. |
 | `limit` | 1–200, default 50. |
+| `tool`, `errorLayer`, `errorCategory` | Filter by failed tool name, normalized error layer (`api`, `admission`, `model`, `tool`, `harness`, `delivery`), or normalized error category. |
 
 Each item includes `runId`, `agentId`, `agentKey`, `agentDeleted`, `status`, `startedAt`, `endedAt`, `durationMs`,
-`model`, `definitionSlug`, `configHash`, `billingMode`, `errorCode`, `providerError`, `costUsd`, `inputTokens`,
-`outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `vmMs`, `agentMs`, `firstTokenMs`, `firstToolMs`,
+`model`, `definitionSlug`, `configHash`, `billingMode`, `errorCode`, `providerError`, `error` (`{ layer, category, retryable, rawCode, providerError? }` or null), `failedTools`, `costUsd`, `inputTokens`, `outputTokens`,
+`cacheReadTokens`, `cacheWriteTokens`, `vmMs`, `agentMs`, `firstTokenMs`, `firstToolMs`,
 `toolCallCount`, `toolErrorCount` and `filesChangedCount`. Times are epoch milliseconds. Missing end times,
 latencies and error codes are null. Older reports may have empty dimensions or zero counters. Errors include
 only codes of up to 64 characters. Prompts, outputs, tool arguments, error messages and actors stay out of the index.
@@ -541,6 +542,23 @@ include `key` (`all` for totals), `runs`, `completed`, `failed`, `cancelled`, `a
 by runs, zero for no runs), `costUsd`, the four token counts, `toolCalls`, `toolErrors` and `{ p50, p90 }` for
 both `durationMs` and `firstTokenMs`. Percentiles use nearest rank over measured samples, with null for each
 percentile when none were measured. Agent groups also include `agentKey` and `agentDeleted`.
+
+#### GET /v2/issues
+
+Queries `camelrun.errors` in R2 Iceberg via Basin SQL, grouped by normalized `(issueKey, layer, category, toolName)`.
+Returns `503 analytics_backend_unavailable` when Basin SQL is unconfigured or unreachable rather than falling back to
+another store.
+
+| Parameter | Meaning |
+| --- | --- |
+| `layer` | One of `api`, `admission`, `model`, `tool`, `harness`, `delivery`. |
+| `category`, `tool`, `model`, `agentId`, `actor`, `userId` | Exact filter values. |
+| `recovered` | `true`, `false`, or `all` (default). Recovered failures are call errors where the run still completed. |
+| `since`, `until` | Half-open `[since, until)` time bounds (default last 7 days), in epoch ms or ISO-8601 timestamps. |
+| `limit`, `offset` | Page size (1–200, default 50) and offset (0–10,000). |
+
+Each issue includes `count`, `failedRunCount`, `recoveredCount`, `firstSeen`, `lastSeen`, `affectedUsers`,
+`exampleRuns` (with `consoleUrl`), `consoleUrl`, plus top-level `countName`, `scope` and delivery `coverage`.
 
 ### Durable Keyed Agents (`/v2/agents`)
 Any `openrouter/<id>` model can be named (`GET /v2/models` lists `cost: null`, `pricingNote: "At cost via OpenRouter"`,

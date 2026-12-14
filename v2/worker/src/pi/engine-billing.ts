@@ -235,6 +235,7 @@ export function recordWebSearch(t: Engine, outcome: Pick<SearchOutcome, "provide
   tracker.usage.webSearches = (tracker.usage.webSearches ?? 0) + 1;
   tracker.usage.webSearchUsd = Number(((tracker.usage.webSearchUsd ?? 0) + priceUsd).toFixed(8));
   tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
+  t.obsCapture?.onToolCost(callId, priceUsd);
   renewConcurrencySlotIfDue(t, tracker);
   persistTrackerProgress(t, tracker);
 }
@@ -313,6 +314,7 @@ export function recordBrowserUsage(t: Engine, usage: BrowserUsage, callId: strin
   if (priceUsd > 0) {
     tracker.usage.browserUsd = Number(((tracker.usage.browserUsd ?? 0) + priceUsd).toFixed(8));
     tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
+    t.obsCapture?.onToolCost(callId, priceUsd);
   }
   renewConcurrencySlotIfDue(t, tracker);
   persistTrackerProgress(t, tracker);
@@ -666,6 +668,23 @@ export async function handleBillingUsage(t: Engine, ev: BillingUsageEvent): Prom
   tracker.usage.costUsd = Number((tracker.usage.costUsd + costUsd).toFixed(8));
   tracker.usage.costSource = mergeCostSource(tracker.usage.costSource, costSource);
   if (ev.reasoningRetried) tracker.usage.reasoningRetries = (tracker.usage.reasoningRetries ?? 0) + 1;
+  const estimateUsd = (ev.costPending?.estimateUsd ?? 0) + (ev.costPending?.retry?.estimateUsd ?? 0);
+  const obsCostStatus: import("../observability/records.ts").CostStatus = tracker.usage.byok
+    ? "free"
+    : ev.costPending
+      ? "pending"
+      : ev.costUnknown
+        ? "unpriced"
+        : ev.costSource === "estimate"
+          ? "estimated"
+          : costUsd > 0
+            ? "billed"
+            : "free";
+  t.obsCapture?.recordModelBilling({
+    costUsd: tracker.usage.byok || obsCostStatus === "pending" ? 0 : costUsd,
+    costEstimateUsd: Number((ev.costPending ? costUsd + estimateUsd : costUsd).toFixed(8)),
+    costStatus: obsCostStatus,
+  });
   if ((ev.costPending || ev.costUnknown) && !tracker.usage.byok) {
     if (tracker.spendLimitUsd !== null) tracker.generationSpend ??= { estimates: {}, confirmedUsd: 0 };
     // MONEY: make the token counts durable before the pending-cost RPC yields to cancellation.

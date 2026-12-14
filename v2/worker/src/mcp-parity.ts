@@ -212,6 +212,7 @@ export const MCP_ROUTE_PARITY: Record<string, RouteParityEntry> = {
   "GET /v2/agents": ["list_agents","definition_agents"],
   "GET /v2/runs": "query_runs",
   "GET /v2/runs/summary": "summarize_runs",
+  "GET /v2/issues": "query_issues",
   "GET /v2/agents/:idOrKey": "get_agent",
   "PATCH /v2/agents/:idOrKey/model": "configure_agent",
   "PATCH /v2/agents/:idOrKey/spend-limit": "configure_agent",

@@ -45,6 +45,7 @@ export interface RunReport {
   definitionSlug?: string;
   configHash?: string;
   billingMode?: string;
+  failedTools?: string[];
 }
 
 const numericFields = ["startedAt", "endedAt", "durationMs", "costUsd", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "vmMs", "agentMs", "firstTokenMs", "firstToolMs", "toolCallCount", "toolErrorCount", "filesChangedCount"] as const;
@@ -65,6 +66,8 @@ export function isRunReport(value: unknown): value is RunReport {
     !!r.status && statuses.has(r.status) && Number.isSafeInteger(r.at) &&
     numericFields.every(k => r[k] === undefined || Number.isFinite(r[k])) &&
     textFields.every(k => r[k] === undefined || typeof r[k] === "string") &&
+    (r.failedTools === undefined || (Array.isArray(r.failedTools) && r.failedTools.length <= 64 &&
+      r.failedTools.every(name => typeof name === "string" && name.length <= 128))) &&
     (r.errorCode === undefined || typeof r.errorCode === "string") &&
     (r.providerError === undefined || typeof r.providerError === "string");
 }
@@ -79,6 +82,41 @@ export function enqueueRunReport(
     ? detail.code.slice(0, 64) : null;
   const provider = status === "failed" && code === "model_error" && typeof detail?.providerError === "string"
     ? detail.providerError.slice(0, 64) : null;
+  let failedToolsJson: string | null = null;
+  if (status === "completed" || status === "failed" || status === "cancelled") {
+    const failed = new Set<string>();
+    const runRow = sql.exec<{ tool_calls_json: string }>(
+      "SELECT tool_calls_json FROM runs WHERE id = ? AND batched_into IS NULL",
+      runId,
+    ).toArray()[0];
+    if (runRow?.tool_calls_json) {
+      try {
+        const calls = JSON.parse(runRow.tool_calls_json) as Array<{ name?: unknown; ok?: unknown }>;
+        if (Array.isArray(calls)) {
+          for (const call of calls) {
+            if (call && (call.ok === false || call.ok === 0) && typeof call.name === "string" && call.name) {
+              failed.add(call.name.slice(0, 128));
+            }
+          }
+        }
+      } catch { /* Ignore malformed tool_calls_json. */ }
+    }
+    try {
+      for (const row of sql.exec<{ payload_json: string }>(
+        "SELECT payload_json FROM obs_pending_records WHERE run_id = ? AND stream = 'errors'",
+        runId,
+      ).toArray()) {
+        try {
+          const toolName = (JSON.parse(row.payload_json) as { tool_name?: unknown }).tool_name;
+          if (typeof toolName === "string" && toolName) failed.add(toolName.slice(0, 128));
+        } catch { /* Ignore malformed pending error payload. */ }
+      }
+    } catch (err) {
+      // Older agents may not have the optional capture table.
+      if (!/no such table: obs_pending_records\b/i.test(String(err))) throw err;
+    }
+    if (failed.size > 0) failedToolsJson = JSON.stringify([...failed].slice(0, 64));
+  }
   // Claim the first attempt in the event's own write. Only this isolate can send it immediately.
   // A cancel event carries no error; its code ("cancelled", "superseded") is on the run row, written first.
   // Project only counts, codes and configuration dimensions. Never copy raw event, error or usage JSON.
@@ -104,13 +142,14 @@ export function enqueueRunReport(
          'firstToolMs', json_extract(usage_json, '$.firstToolMs'),
          'toolCallCount', json_array_length(tool_calls_json),
          'toolErrorCount', (SELECT count(*) FROM json_each(tool_calls_json) WHERE json_extract(value, '$.ok') = 0),
+         'failedTools', CASE WHEN ?8 IS NOT NULL THEN json(?8) END,
          'filesChangedCount', json_array_length(files_changed_json)
        ))
      FROM runs LEFT JOIN config ON config.id = 1 WHERE runs.id = ?1 AND batched_into IS NULL
      ON CONFLICT(run_id) DO UPDATE SET seq = excluded.seq, status = excluded.status, at = excluded.at,
        error_code = excluded.error_code, provider_error = excluded.provider_error, created_at = excluded.created_at,
        meta_json = excluded.meta_json, next_attempt_at = excluded.next_attempt_at, attempts = 0 WHERE excluded.seq > run_reports.seq`,
-    runId, seq, status, at, code, provider, at + DEFAULT_OUTBOX_CLAIM_MS,
+    runId, seq, status, at, code, provider, at + DEFAULT_OUTBOX_CLAIM_MS, failedToolsJson,
   ).rowsWritten > 0;
 }
 

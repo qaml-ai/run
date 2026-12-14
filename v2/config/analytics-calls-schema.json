@@ -1,0 +1,184 @@
+{
+  "fields": [
+    {
+      "name": "schema_version",
+      "type": "int32",
+      "required": true
+    },
+    {
+      "name": "record_id",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "ts",
+      "type": "timestamp",
+      "required": true
+    },
+    {
+      "name": "tenant_id",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "agent_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "run_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "call_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "parent_call_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "retry_of",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "attempt",
+      "type": "int32",
+      "required": false
+    },
+    {
+      "name": "call_kind",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "provider",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "model",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "tool_name",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "started_at",
+      "type": "timestamp",
+      "required": false
+    },
+    {
+      "name": "ended_at",
+      "type": "timestamp",
+      "required": false
+    },
+    {
+      "name": "duration_ms",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "ok",
+      "type": "boolean",
+      "required": true
+    },
+    {
+      "name": "error_layer",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "error_category",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "error_retryable",
+      "type": "boolean",
+      "required": false
+    },
+    {
+      "name": "error_raw_code",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "error_summary",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "stop_reason",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "input_tokens",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "output_tokens",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "cache_read_tokens",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "cache_write_tokens",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "cost_usd",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "cost_estimate_usd",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "cost_status",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "billing_mode",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "actor",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "user_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "config_hash",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "definition_slug",
+      "type": "string",
+      "required": false
+    }
+  ]
+}
